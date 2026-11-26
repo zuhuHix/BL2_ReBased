@@ -72,7 +72,7 @@ Installed Off strict `--slice-gate` (release build, under the machine lock, on 0
 stops at its hit, link 4 (`enemy_attacks_maya`) passes its spawn step (1/2) and stops at its first swing, both at the
 unbound `DamagePipeline.GetBarrelSourceTime()` (the note's section 5, first item). Link 5 is blocked by link 3, link 13
 stops at the same native on link 4's world (0/4), and link 14 is blocked by 13. Link 7 is at the line check's decoy
-`NotRead` (ruling 4); 1, 2, 6 and 8 to 12 ok, 8 ok as before. UNVERIFIED in game. Decision 2026-11-26-NNN.
+`NotRead` (ruling 4); 1, 2, 6 and 8 to 12 ok, 8 ok as before. UNVERIFIED in game. Decision 2026-11-26-72.
 
 **ANALYST-LINK3-CONTROLLER-LIST-AND-NSE (2026-12-04, pc-hummer, docs only, on docs/native-link3-controller-list from
 main 3afdfe61):** AI-assisted (Antigravity / Claude Opus 5.5, Gemini 4 Neon). NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md
