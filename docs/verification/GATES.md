@@ -72,6 +72,11 @@ classes' starting-value attributes (`Attribute_EnemyNonWeaponDamageMultiplier`,
 `Attribute_DamageToVehiclesOnCollisionMultiplier`, `Attribute_HealthMultiplier`, `Attribute_ExperienceMultiplier`),
 their resolvers and the XP multiplier definitions, each logged. Link 7 is at the HUD's pickup targeting (#810 is not on
 this base); 1, 2, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-11-26-NNN.
+With #811's fixed note (0b0a1e6): the preload runs on `ow-attr`'s shared preflight walk (`walk_set_base_value`), a
+looping parent chain stops, and the set-up copy is logged. `cargo test --workspace` 4,063 passed / 0 failed / 59
+ignored. Installed Off strict `--slice-gate` (release build, under the machine lock, on 07a60ed6): 8 ok / 6 not ok,
+8.500/14 = 60.7%, the same. Links 3, 4 and 13 stop at the unbound `ApplyGradeCustomizations` (5 and 14 blocked), with
+four set-up copies and 16 objects preloaded (none failed), each logged.
 
 **ANALYST-LINK3-CONTROLLER-LIST-AND-NSE (2026-12-04, pc-hummer, docs only, on docs/native-link3-controller-list from
 main 3afdfe61):** AI-assisted (Antigravity / Claude Opus 5.5, Gemini 4 Neon). NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md
