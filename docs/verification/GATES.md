@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**IMPL-SPAWN-SETBASEVALUE (2026-11-26, pc-hummer, on fix/rust-spawn-setbasevalue from main c1058de):** AI-assisted
+(Claude Code, Opus 5.5). The combat world's set-up preload of the attribute starting values' definitions, Off.
+`cargo test --workspace` 4,057 passed / 0 failed / 59 ignored; `crate_edges_test.py` OK. Installed Off strict
+`--slice-gate` (release build, under the machine lock): 8 ok / 6 not ok, 8.500/14 = 60.7%. **Links 3, 4, 5, 13 and 14
+move past `SetBaseValue`**: both spawns now stop at the unbound `BaseBalanceDefinition.ApplyGradeCustomizations(object,int)`
+(graded error, as an unbound native is; #808 binds it), as the note's section 8 predicts. The preload loaded the AI
+classes' starting-value attributes (`Attribute_EnemyNonWeaponDamageMultiplier`,
+`Attribute_DamageToVehiclesOnCollisionMultiplier`, `Attribute_HealthMultiplier`, `Attribute_ExperienceMultiplier`),
+their resolvers and the XP multiplier definitions, each logged. Link 7 is at the HUD's pickup targeting (#810 is not on
+this base); 1, 2, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-11-26-NNN.
+
 **ANALYST-LINK3-CONTROLLER-LIST-AND-NSE (2026-12-04, pc-hummer, docs only, on docs/native-link3-controller-list from
 main 3afdfe61):** AI-assisted (Antigravity / Claude Opus 5.5, Gemini 4 Neon). NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md
 closes NATIVE_LINKS_5_13_14_TAIL.md open question 5: every controller class joins the head of `WorldInfo.ControllerList`
