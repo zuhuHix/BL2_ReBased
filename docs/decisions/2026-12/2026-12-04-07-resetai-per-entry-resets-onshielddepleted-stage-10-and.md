@@ -51,3 +51,10 @@ no dependency, and no bounds check changed.
   (`crates/ow-combat/src/combat_music.rs`) to `CombatMusicManager`'s shield-down threat call inside
   `WillowPawn.OnShieldDepleted`; (2) whether a follow-up lane should populate `Engine.TargetableList` in `ow-combat` so
   link 14 runs `ResetAI` over the live adult bullymong instead of taking the empty-list path.
+- **Hub rulings (2026-12-04):**
+  - **Approved** (Off only, gated by the existing explicit `ThreatModelNoOp` setting, logged as a harness input,
+    Reference unchanged, UNVERIFIED): extend `#801`'s `ThreatModelNoOp` stand-in to `CombatMusicManager`'s shield-down
+    threat call inside `WillowPawn.OnShieldDepleted`.
+  - **Approved** (Off only, logged as a harness input, Reference unchanged, UNVERIFIED): wire `Engine.TargetableList`
+    registration into the `ow-combat` spawn harness so link 14 exercises `WillowGameInfo.ResetAI` over the live adult
+    bullymong instead of taking an artificially empty list.
