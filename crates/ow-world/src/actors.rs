@@ -44,6 +44,8 @@ pub const RECORD_CONTROLLER: &str = "NATIVE_ACTOR_DESTROY.md (the controller and
 /// The record of a controller's and a pawn's destroy, the kill's unlinking (lane IMPL-ACTOR-DESTROY-CONTROLLER,
 /// decision 2026-11-19-92).
 pub const RECORD_UNLINK: &str = "docs/verification/NATIVE_ACTOR_DESTROY_CONTROLLER.md";
+/// The record of the controller list's join (lane IMPL-CONTROLLER-LIST-JOIN, decision 2026-12-04-01).
+pub const RECORD_CONTROLLER_JOIN: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (sections 2, 4)";
 /// The mark of a failure after state was written (the hub's ruling; the same text as the other crates' marks).
 pub const PARTIAL_WRITES: &str = "stopped after partial writes";
 
@@ -322,6 +324,182 @@ fn link_head(space: &mut ObjectSpace, holder: ObjRef, list: WorldList, o: ObjRef
     let head = object(space, holder, list.head())?;
     set_field(space, o, list.next(), Value::Object(head))?;
     set_field(space, holder, list.head(), Value::Object(Some(o)))
+}
+
+/// Residency check for the controller-list join (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.1): an unloaded
+/// stand-in, failed load, or short-slot object is a typed `NotRead`, never loaded.
+fn resident_for_join(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm.defs.handle_path(o).unwrap_or_else(|| crate::pools::object_path(&vm.space, o));
+        return Err(NotYet::not_read(
+            format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD_CONTROLLER_JOIN,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// A scalar object property `name` on `o`: declared as `PropKind::Object` with `array_dim == 1` and holding
+/// `Value::Object`, else `VmError::Script`. Reads only.
+fn declared_object_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
+    let p = prop_of(space, o, name)?;
+    match space.classes.decl(p) {
+        Some(d) if matches!(d.kind, PropKind::Object { .. }) && d.array_dim == 1 => {}
+        other => {
+            return Err(rule_error(
+                name,
+                format!(
+                    "{}.{name} is declared as {:?}, expected a scalar object",
+                    ow_attr::eval::class_path(space, o),
+                    other.map(|d| (&d.kind, d.array_dim))
+                ),
+            ));
+        }
+    }
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok((p, *r)),
+        other => Err(wrong_kind(space, o, name, "an object", other)),
+    }
+}
+
+/// A scalar bool property `name` on `o`: declared as `PropKind::Bool` with `array_dim == 1` and holding `Value::Bool`,
+/// else `VmError::Script`. Reads only.
+fn declared_bool_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(PropId, bool), VmError> {
+    let p = prop_of(space, o, name)?;
+    match space.classes.decl(p) {
+        Some(d) if matches!(d.kind, PropKind::Bool) && d.array_dim == 1 => {}
+        other => {
+            return Err(rule_error(
+                name,
+                format!(
+                    "{}.{name} is declared as {:?}, expected a scalar bool",
+                    ow_attr::eval::class_path(space, o),
+                    other.map(|d| (&d.kind, d.array_dim))
+                ),
+            ));
+        }
+    }
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok((p, *b)),
+        other => Err(wrong_kind(space, o, name, "a bool", other)),
+    }
+}
+
+/// Validated write plan for [`join_controller`].
+struct ControllerJoinPlan {
+    holder: ObjRef,
+    head_prop: PropId,
+    next_prop: PropId,
+    old_head: Option<ObjRef>,
+}
+
+/// Write-free, load-free preflight of adding controller `c` to the head of `WorldInfo.ControllerList`
+/// (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.1; UNVERIFIED in game):
+/// 1. No `Actors` service or no placed `WorldInfo`: `Ok(None)` (no-op).
+/// 2. Placed `WorldInfo` residency checked first (`NotRead` if unloaded/failed/short-slot); only if the resident
+///    `WorldInfo` declares no `ControllerList` is it a no-op (`Ok(None)`).
+/// 3. `c` resident (`NotRead`), `holder.ControllerList` and `c.NextController` declared as scalar objects and
+///    `c.bDeleteMe` as a scalar bool (`VmError::Script`).
+/// 4. Existing chain walked from `ControllerList`: every entry resident (`NotRead`) with scalar object
+///    `NextController` (`VmError::Script`); loop, chain longer than the heap, or `c` already present: `VmError::Script`.
+/// 5. `c.bDeleteMe` set: `Ok(None)` (not linked).
+/// 6. Dry-run both exact writes via `Heap::check_write_in` (`c.NextController := old_head`,
+///    `holder.ControllerList := Some(c)`), reporting any mismatch as `VmError::Script` before either write runs.
+fn plan_controller_join(vm: &Vm, c: ObjRef) -> Result<Option<ControllerJoinPlan>, VmError> {
+    let Some(actors) = vm.service::<Actors>() else {
+        return Ok(None);
+    };
+    let Some(holder) = actors.try_borrow().map_err(borrow_err)?.world_info else {
+        return Ok(None);
+    };
+    resident_for_join(vm, holder)?;
+    let holder_class = vm.space.heap.get(holder)?.class;
+    if vm.space.prop(holder_class, "ControllerList").is_none() {
+        return Ok(None);
+    }
+    resident_for_join(vm, c)?;
+    let (head_prop, old_head) = declared_object_prop(&vm.space, holder, "ControllerList")?;
+    let (next_prop, _) = declared_object_prop(&vm.space, c, "NextController")?;
+    let (_, deleted) = declared_bool_prop(&vm.space, c, "bDeleteMe")?;
+
+    let mut visited = FixedHashSet::default();
+    let mut cursor = old_head;
+    while let Some(cur) = cursor {
+        if cur == c {
+            return Err(rule_error(
+                "ControllerList",
+                format!("controller {c:?} is already in ControllerList"),
+            ));
+        }
+        if !visited.insert(cur) || visited.len() > vm.space.heap.len() {
+            return Err(rule_error(
+                "ControllerList",
+                format!("ControllerList loops through {cur:?}"),
+            ));
+        }
+        resident_for_join(vm, cur)?;
+        let (_, next) = declared_object_prop(&vm.space, cur, "NextController")?;
+        cursor = next;
+    }
+
+    if deleted {
+        return Ok(None);
+    }
+
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, c, PropAddr::scalar(next_prop), &[], &Value::Object(old_head))
+        .map_err(|e| rule_error("ControllerList", format!("writing NextController: {e}")))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, holder, PropAddr::scalar(head_prop), &[], &Value::Object(Some(c)))
+        .map_err(|e| rule_error("ControllerList", format!("writing ControllerList: {e}")))?;
+
+    Ok(Some(ControllerJoinPlan {
+        holder,
+        head_prop,
+        next_prop,
+        old_head,
+    }))
+}
+
+/// Inserts controller `c` at the head of the placed `WorldInfo.ControllerList` after a full write-free, load-free
+/// preflight ([`plan_controller_join`], NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.1; UNVERIFIED in game).
+/// Returns `Ok(true)` if linked, `Ok(false)` on a permitted no-op (no `Actors`, no `WorldInfo`, resident `WorldInfo`
+/// without `ControllerList`, or `c.bDeleteMe` set).
+pub fn join_controller(vm: &mut Vm, c: ObjRef) -> Result<bool, VmError> {
+    let Some(plan) = plan_controller_join(vm, c)? else {
+        return Ok(false);
+    };
+    vm.space.write(c, PropAddr::scalar(plan.next_prop), Value::Object(plan.old_head))?;
+    vm.space.write(plan.holder, PropAddr::scalar(plan.head_prop), Value::Object(Some(c)))?;
+    Ok(true)
+}
+
+/// The harness log line recorded when [`harness_join_controller`] links a controller in `Off` mode.
+pub fn harness_join_line(path: &str) -> String {
+    format!(
+        "harness input: {path} joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+         post-begin-play step does (UNVERIFIED)"
+    )
+}
+
+/// Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): links `c` via [`join_controller`] and logs
+/// [`harness_join_line`] when linked. No-op in `ParityMode::Reference`.
+pub fn harness_join_controller(vm: &mut Vm, c: ObjRef) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let joined = join_controller(vm, c)?;
+    if joined {
+        let path = crate::pools::object_path(&vm.space, c);
+        vm.log.push(harness_join_line(&path));
+    }
+    Ok(joined)
 }
 
 /// Unlinks `o` from `list`: the head, or its predecessor's link, takes `o`'s link. A member not in the list is left
@@ -857,19 +1035,27 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     for name in ["CreationTime", "WorldInfo", "Location", "Rotation", "Instigator", "Owner"] {
         prop_of(&vm.space, source, name)?;
     }
-    // The world list the actor will join, checked before anything is made (review r1 of #481, item 4): its link field
-    // declared and the list walkable. A world that does not hold the list keeps none (no refusal at spawn).
-    let joins = match (vm.parity, WorldList::of(&vm.space, source)?) {
-        (ParityMode::Off, Some(list)) => {
-            let holder = list_holder(&vm.space, &*actors.try_borrow().map_err(borrow_err)?, list)?;
-            if let Some(holder) = holder {
-                prop_of(&vm.space, source, list.next())?;
-                list_members(&vm.space, holder, list)?;
-                if list == WorldList::Controllers {
-                    prop_of(&vm.space, source, "bPendingDelete")?;
-                }
+    // The world list the actor will join, checked before anything is made (review r1 of #481, item 4;
+    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): controllers preflight `ControllerList`, `NextController`,
+    // `bDeleteMe`, chain residency/cycles, and write compatibility via `plan_controller_join` (and re-check right
+    // before writing after `SetInitialState` and the base search); pawns keep their pre-`PostBeginPlay` join.
+    let mut joins_controller = false;
+    let joins_pawn = match (vm.parity, WorldList::of(&vm.space, source)?) {
+        (ParityMode::Off, Some(WorldList::Controllers)) => {
+            if plan_controller_join(vm, source)?.is_some() {
+                joins_controller = true;
+            } else if let Some(wi) = actors.try_borrow().map_err(borrow_err)?.world_info {
+                joins_controller = vm.space.prop(vm.space.heap.get(wi)?.class, "ControllerList").is_some();
             }
-            holder.map(|h| (list, h))
+            None
+        }
+        (ParityMode::Off, Some(WorldList::Pawns)) => {
+            let holder = list_holder(&vm.space, &*actors.try_borrow().map_err(borrow_err)?, WorldList::Pawns)?;
+            if let Some(holder) = holder {
+                prop_of(&vm.space, source, WorldList::Pawns.next())?;
+                list_members(&vm.space, holder, WorldList::Pawns)?;
+            }
+            holder
         }
         _ => None,
     };
@@ -910,7 +1096,7 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     // The actor is registered: in Off, every error from here on goes through the partial-write rule (review r1 of
     // #463, item 1): a `NotYet` is terminal and prefixed, its kind kept; any other error propagates unchanged; the actor
     // stays (no rollback). Reference keeps its errors as they were.
-    let rest = after_insertion(vm, actor, begun, off, req, time, world_info, location, rotation, instigator, joins, attach);
+    let rest = after_insertion(vm, actor, begun, off, req, time, world_info, location, rotation, instigator, joins_pawn, joins_controller, attach);
     if off {
         rest.map_err(crate::pools::after_partial_writes)
     } else {
@@ -968,7 +1154,8 @@ fn after_insertion(
     location: Value,
     rotation: Value,
     instigator: Option<ObjRef>,
-    joins: Option<(WorldList, ObjRef)>,
+    joins_pawn: Option<ObjRef>,
+    joins_controller: bool,
     attach: Option<(component_attach::Plan, Vec<(ObjRef, ObjRef)>)>,
 ) -> Result<Option<ObjRef>, VmError> {
     set_field(&mut vm.space, actor, "CreationTime", Value::Float(time))?;
@@ -1015,15 +1202,12 @@ fn after_insertion(
         // by the spawn's post-insertion boundary; no encroachment goes on to PostBeginPlay.
         crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated)?;
     }
-    // The world's lists (decision 2026-11-19-92; NATIVE_ACTOR_DESTROY_CONTROLLER.md section 4): a native begin-play
-    // step adds a controller (unless it is being deleted) or a pawn at the head. Which step, and so where among the
-    // begin-play events, was not identified: here, after PreBeginPlay and the encroachment check (review r1 of #481,
-    // item 4), so a refused actor is not reachable through a list (UNVERIFIED). Off only; checked before the actor
-    // was made.
-    if let Some((list, holder)) = joins
-        && !(list == WorldList::Controllers && flag(&vm.space, actor, "bPendingDelete")?)
-    {
-        link_head(&mut vm.space, holder, list, actor)?;
+    // The world's pawn list (decision 2026-11-19-92; NATIVE_ACTOR_DESTROY_CONTROLLER.md section 4): the pawn's join
+    // step is not read in NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md, so it stays here, after PreBeginPlay and the
+    // encroachment check (UNVERIFIED). Controllers now join below, after PostBeginPlay, SetInitialState and the base
+    // search.
+    if let Some(holder) = joins_pawn {
+        link_head(&mut vm.space, holder, WorldList::Pawns, actor)?;
     }
     send_event(vm, actor, "PostBeginPlay", Vec::new())?;
     if is_destroyed(&vm.space, actor)? {
@@ -1037,6 +1221,13 @@ fn after_insertion(
         return Err(collision(
             "the base search of an actor that its begin-play events made need one",
         ));
+    }
+    // Controller post-begin-play step (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md sections 2 and 4.2; UNVERIFIED):
+    // re-reads the live `ControllerList` head and re-runs all section 4.1 checks right before writing, since
+    // `PreBeginPlay`, `PostBeginPlay` or `SetInitialState` may have spawned or destroyed controllers. Any `NotYet`
+    // inherits `after_insertion`'s partial-writes prefix.
+    if joins_controller {
+        join_controller(vm, actor)?;
     }
     Ok(Some(actor))
 }

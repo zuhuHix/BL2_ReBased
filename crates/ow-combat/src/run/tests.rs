@@ -3591,3 +3591,119 @@ fn timer_pass_marks_not_yet_after_partial_writes_and_latches_sticky_stop() {
     run.apply("tick:5.0");
     assert_eq!(run.world_now().unwrap(), time_when_stopped, "sticky stop blocks subsequent steps");
 }
+
+/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, items 7 & 8:
+/// - On an Off combat world (including with a pre-existing map-spawned local player already at `ControllerList` head),
+///   `spawn:` (AI mind) and `player:` (extra player controller) prepend newest-first without dropping the existing
+///   head and log the approved harness-join line. Reference leaves `ControllerList` untouched.
+/// - Note: PR #824's Off `WorldController` / `ControllerPool` handlers on `WorldQuery` are a separate prerequisite
+///   not yet on `origin/main`; this test verifies the populated `WorldInfo.ControllerList` order directly.
+/// - `player:` and `spawn:` steps encountering an unloaded link in `ControllerList` return `NotRead` carrying the
+///   partial-writes prefix (preserving `Missing::NotRead` and `RECORD_CONTROLLER_JOIN`) and latch `Run::sticky_stop`.
+#[test]
+fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
+    use ow_world::actors::{RECORD_CONTROLLER_JOIN, WorldList, harness_join_line, list_members};
+
+    // 1. Pre-existing map-spawned player head + spawn: (AI mind) + player: (extra player) in Off -> newest first.
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    let wi = run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    let map_player = {
+        let vm = &mut run.world().vm;
+        let cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+        let c = ow_vm::interp::instantiate_from_defaults(vm, cls).unwrap();
+        assert!(ow_world::actors::join_controller(vm, c).unwrap());
+        c
+    };
+    run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    let mind = run.pawns[0].enemy.mind;
+    assert_eq!(
+        list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap(),
+        vec![mind, map_player],
+        "AI mind prepended ahead of map-spawned local player"
+    );
+    let expected_suffix = harness_join_line("X");
+    let suffix = expected_suffix.strip_prefix("harness input: X").unwrap();
+    assert!(
+        run.world().vm.log.iter().any(|l| l.starts_with("harness input: ") && l.ends_with(suffix)),
+        "expected harness join line for AI mind"
+    );
+
+    run.apply("player:5");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    let extra_player = run.players[0].controller;
+    assert_eq!(
+        list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap(),
+        vec![extra_player, mind, map_player],
+        "extra player prepended ahead of mind and map-spawned local player"
+    );
+    assert_eq!(
+        run.world()
+            .vm
+            .log
+            .iter()
+            .filter(|l| l.starts_with("harness input: ") && l.ends_with(suffix))
+            .count(),
+        2,
+        "harness join logged for both mind and extra player"
+    );
+
+    // 2. Reference leaves ControllerList untouched and logs no harness-join line.
+    let (mut r_run, _r_dir) = fresh(ParityMode::Reference);
+    let r_wi = r_run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    r_run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    r_run.apply("player:5");
+    assert_eq!(r_run.errors(), Vec::<String>::new());
+    assert!(list_members(&r_run.world().vm.space, r_wi, WorldList::Controllers).unwrap().is_empty());
+    assert!(!r_run.world().vm.log.iter().any(|l| l.contains("joins WorldInfo.ControllerList")));
+
+    // 3. `player:` encountering an unloaded link in ControllerList -> NotRead + partial-writes prefix + sticky stop.
+    let (mut p_run, _p_dir) = fresh(ParityMode::Off);
+    let p_wi = p_run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    {
+        let vm = &mut p_run.world().vm;
+        let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+        let lazy = vm.space.alloc_stand_in(ctrl_cls, "LazyHead", ow_object::heap::Origin::Default { class: ctrl_cls }).unwrap();
+        crate::hit::access::set(vm, p_wi, "ControllerList", Value::Object(Some(lazy))).unwrap();
+    }
+    p_run.apply("player:5");
+    match p_run.sticky_stop() {
+        Some(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+        }
+        other => panic!("expected sticky NotRead after partial writes on player:, got {other:?}"),
+    }
+    p_run.apply("tick:0.1");
+    assert!(
+        p_run.results.last().unwrap().contains("stopped after partial writes"),
+        "later step blocked after player: sticky stop: {:?}",
+        p_run.results.last()
+    );
+
+    // 4. `spawn:` encountering an unloaded link in ControllerList -> NotRead + partial-writes prefix + sticky stop.
+    let (mut s_run, _s_dir) = fresh(ParityMode::Off);
+    let s_wi = s_run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    {
+        let vm = &mut s_run.world().vm;
+        let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+        let lazy = vm.space.alloc_stand_in(ctrl_cls, "LazyHead", ow_object::heap::Origin::Default { class: ctrl_cls }).unwrap();
+        crate::hit::access::set(vm, s_wi, "ControllerList", Value::Object(Some(lazy))).unwrap();
+    }
+    s_run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    match s_run.sticky_stop() {
+        Some(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+        }
+        other => panic!("expected sticky NotRead after partial writes on spawn:, got {other:?}"),
+    }
+    s_run.apply("tick:0.1");
+    assert!(
+        s_run.results.last().unwrap().contains("stopped after partial writes"),
+        "later step blocked after spawn: sticky stop: {:?}",
+        s_run.results.last()
+    );
+}

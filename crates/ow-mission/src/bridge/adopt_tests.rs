@@ -305,3 +305,51 @@ fn the_map_route_makes_no_director_and_takes_the_placed_waypoint() {
     assert_eq!(script.inner.state.borrow().waypoint, Some(placed), "the map's own actor");
     assert_eq!(m.world.vm.space.heap.len(), objects, "nothing made");
 }
+
+/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, item 8:
+/// - `MissionScript::new` joins its player controller into `WorldInfo.ControllerList` in `Off` (and logs the harness
+///   input line), and leaves `ControllerList` untouched in `Reference`;
+/// - `MissionScript::adopt` on the map route does NOT re-join the map-spawned local player already in `ControllerList`
+///   (no duplicate-controller error, no harness-join log line).
+#[test]
+fn mission_script_new_joins_in_off_only_and_adopt_does_not_rejoin() {
+    use ow_world::actors::{WorldList, harness_join_line, join_controller, list_members};
+
+    // 1. MissionScript::new in Off (as cmd/mission.rs and MissionBridge::new use it).
+    let off_env = Env::with_mode(false, ParityMode::Off);
+    let wi = off_env.script.inner.o.world_info;
+    let ctrl = off_env.script.inner.o.controller;
+    assert_eq!(
+        list_members(&off_env.world.vm.space, wi, WorldList::Controllers).unwrap(),
+        vec![ctrl],
+        "MissionScript::new joins controller in Off"
+    );
+    let expected_suffix = harness_join_line("X");
+    let suffix = expected_suffix.strip_prefix("harness input: X").unwrap();
+    assert!(
+        off_env.world.vm.log.iter().any(|l| l.starts_with("harness input: ") && l.ends_with(suffix)),
+        "expected harness join log line in {:?}",
+        off_env.world.vm.log
+    );
+
+    // 2. MissionScript::new in Reference: untouched.
+    let ref_env = Env::with_mode(false, ParityMode::Reference);
+    let r_wi = ref_env.script.inner.o.world_info;
+    assert!(list_members(&ref_env.world.vm.space, r_wi, WorldList::Controllers).unwrap().is_empty());
+    assert!(!ref_env.world.vm.log.iter().any(|l| l.contains("joins WorldInfo.ControllerList")));
+
+    // 3. MissionScript::adopt in Off: map-spawned local player already at head is kept without re-joining.
+    let mut m = map_world(ParityMode::Off, Without::Nothing);
+    assert!(join_controller(&mut m.world.vm, m.controller).unwrap());
+    let log_before = m.world.vm.log.len();
+    let _script = MissionScript::adopt(&mut m.world, &m.mission).expect("adopt must not re-join");
+    assert_eq!(
+        list_members(&m.world.vm.space, m.world_info, WorldList::Controllers).unwrap(),
+        vec![m.controller],
+        "map-spawned controller stays sole head"
+    );
+    assert!(
+        !m.world.vm.log[log_before..].iter().any(|l| l.contains("joins WorldInfo.ControllerList")),
+        "adopt logs no harness join"
+    );
+}

@@ -103,10 +103,12 @@ fn engine() -> Vec<u8> {
     t.prop("Byte", actor, "Role", 0, 0);
     t.prop("Object", actor, "WorldInfo", 0, object);
     t.prop("Object", actor, "Owner", 0, object);
+    t.prop("Bool", actor, "bDeleteMe", 0, 0);
     toy_array_of(&mut t, actor, "Touching", "Object", object);
     native(&mut t, actor, "IsPlayerOwned", &[], Some(("Bool", 0)), NATIVE);
     enum_export(&mut t, actor, "ENetRole", &ROLES);
     let controller = t.class("PlayerController", actor);
+    t.prop("Object", controller, "NextController", 0, object);
     native(&mut t, controller, "IsPrimaryPlayer", &[], Some(("Bool", 0)), NATIVE);
     let pawn = t.class("Pawn", actor);
     t.prop("Object", pawn, "Controller", 0, object);
@@ -121,6 +123,7 @@ fn engine() -> Vec<u8> {
     t.prop("Object", mesh, "Owner", 0, object);
     let world = t.class("WorldInfo", actor);
     t.prop("Object", world, "GRI", 0, object);
+    t.prop("Object", world, "ControllerList", 0, object);
     t.prop("Bool", world, "bIsMenuLevel", 0, 0);
     t.prop("Float", world, "TimeSeconds", 0, 0);
     native(&mut t, world, "IsMenuLevel", &[param("Str", "MapName", CPF_OPT, 0)], Some(("Bool", 0)), NATIVE | STATIC);
@@ -1692,4 +1695,20 @@ fn a_failed_dialog_setup_is_marked_and_the_dummy_is_not_published() {
         assert!(n.what.contains("Pawn_Body"), "attempt {attempt}: the body class's load: {n}");
         assert!(env.slice.dummy_pawn().is_none(), "attempt {attempt}: not published");
     }
+}
+
+/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, item 8: `FireMissionSlice::new` stays green with its bridge
+/// player controller joined into `WorldInfo.ControllerList` in `Off`, and unjoined in `Reference`.
+#[test]
+fn fire_mission_slice_stays_green_with_joined_controller_in_off() {
+    use ow_world::actors::{WorldList, list_members};
+
+    let off = Env::new(Map::default(), ParityMode::Off);
+    let wi = off.world.actors().borrow().world_info().expect("placed WorldInfo");
+    let ctrl = off.world.actors().borrow().local_players()[0];
+    assert_eq!(list_members(&off.world.vm.space, wi, WorldList::Controllers).unwrap(), vec![ctrl]);
+
+    let ref_env = Env::new(Map::default(), ParityMode::Reference);
+    let r_wi = ref_env.world.actors().borrow().world_info().expect("placed WorldInfo");
+    assert!(list_members(&ref_env.world.vm.space, r_wi, WorldList::Controllers).unwrap().is_empty());
 }

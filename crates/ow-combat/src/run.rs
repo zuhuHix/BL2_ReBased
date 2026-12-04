@@ -1267,7 +1267,14 @@ impl Run {
                 .ok_or_else(|| error("invalid vector subscript"))
         };
         match verb {
-            "spawn" => self.spawn(parts),
+            "spawn" => {
+                // Review r1 of #823 (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): mark any escaping NotYet
+                // with the partial-writes prefix when #518's counters moved so `Run::apply` latches its sticky stop.
+                let mark = ow_world::world::mapload::game_info::WriteMark::now(&self.world.vm);
+                let off = self.world.vm.parity == ParityMode::Off;
+                self.spawn(parts)
+                    .map_err(|e| if off { mark.mark(&self.world.vm, e) } else { e })
+            }
             "base" => {
                 let index = self.pawn(at(1)?)?;
                 let (package, pawn, level) = {
@@ -1412,13 +1419,20 @@ impl Run {
                 Ok("{}".to_string())
             }
             "player" => {
-                let level = stoi(at(1)?)?;
-                let player = hit::spawn_player(&mut self.world.vm, level)?;
-                self.players.push(player);
-                if self.players.len() == 1 {
-                    self.one_local_player()?;
-                }
-                Ok(format!("{{\"player\":{}}}", self.players.len() - 1))
+                // Review r1 of #823 (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): mark any escaping NotYet
+                // with the partial-writes prefix when #518's counters moved so `Run::apply` latches its sticky stop.
+                let mark = ow_world::world::mapload::game_info::WriteMark::now(&self.world.vm);
+                let off = self.world.vm.parity == ParityMode::Off;
+                let res = (|| {
+                    let level = stoi(at(1)?)?;
+                    let player = hit::spawn_player(&mut self.world.vm, level)?;
+                    self.players.push(player);
+                    if self.players.len() == 1 {
+                        self.one_local_player()?;
+                    }
+                    Ok(format!("{{\"player\":{}}}", self.players.len() - 1))
+                })();
+                res.map_err(|e| if off { mark.mark(&self.world.vm, e) } else { e })
             }
             "maya" => self.maya(parts),
             "tick" => self.tick(parts),

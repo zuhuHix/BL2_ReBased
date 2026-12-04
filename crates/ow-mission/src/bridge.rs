@@ -891,6 +891,10 @@ impl MissionScript {
             .place_world_info(world_info)?;
         let controller = new_object(vm, "WillowGame.WillowPlayerController")?;
         set(&mut vm.space, controller, "WorldInfo", Value::Object(Some(world_info)))?;
+        // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+        // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): links the bridge's player controller into
+        // WorldInfo.ControllerList right after its WorldInfo is set and before any Possess-like wiring.
+        ow_world::actors::harness_join_controller(vm, controller)?;
         // The one local player (`Actor.LocalPlayerControllers`, decision 2026-11-16-81).
         actors
             .try_borrow_mut()

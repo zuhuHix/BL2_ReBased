@@ -500,6 +500,11 @@ fn package() -> Vec<u8> {
     void(&mut t, willow_mind, "PawnDied", &[], |_, a| {
         a.stmt().final_function(ids.destroy, |_| {});
     });
+    // Controller subclass for testing Off spawn's PostBeginPlay / SetInitialState join place
+    // (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, item 6).
+    let join_probe_ctrl = t.class("JoinProbeController", controller);
+    native(&mut t, join_probe_ctrl, "PostBeginPlay", &[], None, NATIVE);
+    native(&mut t, join_probe_ctrl, "SetInitialState", &[], None, NATIVE);
     let pawn = t.class("Pawn", actor);
     t.prop("Object", pawn, "NextPawn", 0, actor);
     t.prop("Object", pawn, "Controller", 0, actor);
@@ -4685,6 +4690,393 @@ mod link6 {
             let mut r = fx_in(true, ParityMode::Reference);
             let a = in_state(&mut r, "StatedActor", "Bare");
             assert!(matches!(missing(WorldError::Vm(crate::actors::destroy(&mut r.w.vm, a).unwrap_err())), Missing::LayerAbsent(_)));
+        });
+    }
+}
+
+/// Synthetic tests for `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 7 ("The join", items 1–6).
+mod controller_list_join_tests {
+    use super::*;
+    use crate::actors::{
+        RECORD_CONTROLLER_JOIN, SpawnRequest, WorldList, destroy, harness_join_controller, harness_join_line,
+        join_controller, list_members, spawn,
+    };
+    use ow_core::Missing;
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    fn counters(x: &Fx) -> (u64, u64, u64, usize) {
+        (
+            x.w.vm.space.heap.committed_writes(),
+            x.w.vm.defs.load_transitions(),
+            x.w.vm.rng.draws(),
+            x.w.vm.space.heap.len(),
+        )
+    }
+
+    /// Item 1 & Item 2: two harness joins put the second at head, then the first, logging both lines in Off;
+    /// Reference links nothing and logs nothing.
+    #[test]
+    fn harness_join_links_newest_first_in_off_and_is_noop_in_reference() {
+        run(|| {
+            let mut x = fx_in(false, ParityMode::Off);
+            let ctrl_cls = x.class("Controller");
+            let c1 = x.w.vm.instantiate(ctrl_cls, "CtrlOne").unwrap();
+            let c2 = x.w.vm.instantiate(ctrl_cls, "CtrlTwo").unwrap();
+            assert!(harness_join_controller(&mut x.w.vm, c1).unwrap());
+            assert!(harness_join_controller(&mut x.w.vm, c2).unwrap());
+            let wi = x.wi;
+            assert_eq!(obj(&x, wi, "ControllerList"), Some(c2));
+            assert_eq!(obj(&x, c2, "NextController"), Some(c1));
+            assert_eq!(obj(&x, c1, "NextController"), None);
+            assert_eq!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(), vec![c2, c1]);
+            let p1 = crate::pools::object_path(&x.w.vm.space, c1);
+            let p2 = crate::pools::object_path(&x.w.vm.space, c2);
+            assert!(x.w.vm.log.iter().any(|l| l == &harness_join_line(&p1)));
+            assert!(x.w.vm.log.iter().any(|l| l == &harness_join_line(&p2)));
+
+            // Item 2: Reference links nothing and logs nothing.
+            let mut r = fx_in(false, ParityMode::Reference);
+            let r_cls = r.class("Controller");
+            let rc1 = r.w.vm.instantiate(r_cls, "RefCtrl").unwrap();
+            let log_before = r.w.vm.log.len();
+            assert!(!harness_join_controller(&mut r.w.vm, rc1).unwrap());
+            let rwi = r.wi;
+            assert_eq!(obj(&r, rwi, "ControllerList"), None);
+            assert_eq!(obj(&r, rc1, "NextController"), None);
+            assert_eq!(r.w.vm.log.len(), log_before);
+        });
+    }
+
+    /// Item 3: resident WorldInfo without `ControllerList`, world with no WorldInfo, and VM with no `Actors` service
+    /// are no-ops; an unloaded/short-slot `WorldInfo` holder is a typed `NotRead`, never treated as a no-op.
+    #[test]
+    fn holder_missing_list_or_world_info_is_noop_but_unloaded_holder_is_not_read() {
+        run(|| {
+            let mut x = fx_in(false, ParityMode::Off);
+            let actor_cls = x.class("Actor");
+            let ctrl_cls = x.class("Controller");
+            let no_list_cls = x.w.vm.space.classes.define("Test.WorldInfoNoList", Some(actor_cls), vec![]).unwrap();
+            let no_list_wi = x.w.vm.instantiate(no_list_cls, "NoListWI").unwrap();
+            let c = x.w.vm.instantiate(ctrl_cls, "Ctrl").unwrap();
+
+            // Replace world's Actors service with one whose resident WorldInfo declares no ControllerList.
+            let mut fresh_actors = crate::actors::Actors::new(actor_cls);
+            fresh_actors.place_world_info(no_list_wi).unwrap();
+            *x.w.actors().borrow_mut() = fresh_actors;
+            let before = counters(&x);
+            assert!(!join_controller(&mut x.w.vm, c).unwrap());
+            assert_eq!(counters(&x), before);
+
+            // World with no placed WorldInfo: no-op.
+            *x.w.actors().borrow_mut() = crate::actors::Actors::new(actor_cls);
+            let before = counters(&x);
+            assert!(!join_controller(&mut x.w.vm, c).unwrap());
+            assert_eq!(counters(&x), before);
+
+            // Unloaded/short-slot WorldInfo holder (even on a class with no ControllerList!): NotRead, zero loads.
+            let unloaded_wi = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(no_list_cls, "LazyWI", ow_object::heap::Origin::Default { class: no_list_cls })
+                .unwrap();
+            let mut lazy_actors = crate::actors::Actors::new(actor_cls);
+            lazy_actors.place_world_info(unloaded_wi).unwrap();
+            *x.w.actors().borrow_mut() = lazy_actors;
+            let before = counters(&x);
+            match join_controller(&mut x.w.vm, c) {
+                Err(VmError::NotYet(n)) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+                }
+                other => panic!("expected NotRead for unloaded WorldInfo holder, got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "no writes or loads");
+        });
+    }
+
+    /// Item 4 & Item 5: missing `NextController`, mistyped `ControllerList`, incompatible `ControllerList` class
+    /// (`Heap::check_write_in`), looping list, duplicate controller, unloaded link in `ControllerList`, and `bDeleteMe`.
+    #[test]
+    fn join_preflight_refuses_bad_declarations_incompatible_class_cycles_duplicates_unloaded_and_skips_deleted() {
+        run(|| {
+            let mut x = fx_in(false, ParityMode::Off);
+            let actor_cls = x.class("Actor");
+            let ctrl_cls = x.class("Controller");
+            let player_cls = x.class("PlayerController");
+            let wi = x.wi;
+
+            // 4a. Controller class without NextController -> VmError::Script, zero writes.
+            let probe_cls = x.class("Probe");
+            let probe = x.w.vm.instantiate(probe_cls, "NoNext").unwrap();
+            let before = counters(&x);
+            assert!(matches!(join_controller(&mut x.w.vm, probe), Err(VmError::Script { .. })));
+            assert_eq!(counters(&x), before);
+            assert_eq!(obj(&x, wi, "ControllerList"), None);
+
+            // 4b. Existing head + looping list + duplicate controller -> VmError::Script, zero writes.
+            let c1 = x.w.vm.instantiate(ctrl_cls, "C1").unwrap();
+            let c2 = x.w.vm.instantiate(ctrl_cls, "C2").unwrap();
+            let c3 = x.w.vm.instantiate(ctrl_cls, "C3").unwrap();
+            assert!(join_controller(&mut x.w.vm, c1).unwrap());
+            // Duplicate c1:
+            let before = counters(&x);
+            assert!(matches!(join_controller(&mut x.w.vm, c1), Err(VmError::Script { .. })));
+            assert_eq!(counters(&x), before);
+            // Loop c1 -> c2 -> c1:
+            set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(c2))).unwrap();
+            set_field(&mut x.w.vm.space, c2, "NextController", Value::Object(Some(c1))).unwrap();
+            let before = counters(&x);
+            assert!(matches!(join_controller(&mut x.w.vm, c3), Err(VmError::Script { .. })));
+            assert_eq!(counters(&x), before);
+            assert_eq!(obj(&x, c3, "NextController"), None);
+            // Break loop back to [c1].
+            set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(None)).unwrap();
+
+            // 4c. Unloaded link in ControllerList -> NotRead, zero writes / zero loads.
+            let lazy = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(ctrl_cls, "LazyCtrl", ow_object::heap::Origin::Default { class: ctrl_cls })
+                .unwrap();
+            set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(lazy))).unwrap();
+            let before = counters(&x);
+            match join_controller(&mut x.w.vm, c3) {
+                Err(VmError::NotYet(n)) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+                }
+                other => panic!("expected NotRead for unloaded link, got {other:?}"),
+            }
+            assert_eq!(counters(&x), before);
+            assert_eq!(obj(&x, c3, "NextController"), None);
+            set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(None)).unwrap();
+
+            // 5. bDeleteMe set -> not linked, returns Ok(false), zero writes.
+            set_field(&mut x.w.vm.space, c3, "bDeleteMe", Value::Bool(true)).unwrap();
+            let before = counters(&x);
+            assert!(!join_controller(&mut x.w.vm, c3).unwrap());
+            assert_eq!(counters(&x), before);
+            assert_eq!(obj(&x, wi, "ControllerList"), Some(c1));
+            assert_eq!(obj(&x, c3, "NextController"), None);
+
+            // 4d. Mistyped ControllerList (Int instead of Object) -> VmError::Script, zero writes.
+            let int_list_name = x.w.vm.space.names.intern("ControllerList");
+            let bad_wi_cls = x
+                .w
+                .vm
+                .space
+                .classes
+                .define(
+                    "Test.WorldInfoIntList",
+                    Some(actor_cls),
+                    vec![PropertyDecl::new(int_list_name, PropKind::Int)],
+                )
+                .unwrap();
+            let bad_wi = x.w.vm.instantiate(bad_wi_cls, "BadWI").unwrap();
+            let mut a_bad = crate::actors::Actors::new(actor_cls);
+            a_bad.place_world_info(bad_wi).unwrap();
+            *x.w.actors().borrow_mut() = a_bad;
+            let c4 = x.w.vm.instantiate(ctrl_cls, "C4").unwrap();
+            let before = counters(&x);
+            assert!(matches!(join_controller(&mut x.w.vm, c4), Err(VmError::Script { .. })));
+            assert_eq!(counters(&x), before);
+
+            // 4e. ControllerList declared as PlayerController rejects plain Controller via Heap::check_write_in
+            // BEFORE mutating EITHER c4.NextController OR holder.ControllerList!
+            let strict_wi_cls = x
+                .w
+                .vm
+                .space
+                .classes
+                .define(
+                    "Test.WorldInfoStrictList",
+                    Some(actor_cls),
+                    vec![PropertyDecl::new(int_list_name, PropKind::Object { class: player_cls })],
+                )
+                .unwrap();
+            let strict_wi = x.w.vm.instantiate(strict_wi_cls, "StrictWI").unwrap();
+            let p1 = x.w.vm.instantiate(player_cls, "P1").unwrap();
+            let strict_head = x.w.vm.space.prop(strict_wi_cls, "ControllerList").unwrap();
+            x.w.vm.space.write(strict_wi, PropAddr::scalar(strict_head), Value::Object(Some(p1))).unwrap();
+            let mut a_strict = crate::actors::Actors::new(actor_cls);
+            a_strict.place_world_info(strict_wi).unwrap();
+            *x.w.actors().borrow_mut() = a_strict;
+            let before = counters(&x);
+            assert!(matches!(join_controller(&mut x.w.vm, c4), Err(VmError::Script { .. })));
+            assert_eq!(counters(&x), before, "neither NextController nor ControllerList mutated");
+            assert_eq!(obj(&x, c4, "NextController"), None, "NextController untouched");
+            assert_eq!(
+                x.w.vm.space.read(strict_wi, PropAddr::scalar(strict_head)).unwrap(),
+                &Value::Object(Some(p1)),
+                "ControllerList untouched"
+            );
+        });
+    }
+
+    /// Item 6: Off spawn join place (after `PostBeginPlay`, `SetInitialState`, and base search) and `bDeleteMe` guard.
+    #[test]
+    fn spawn_joins_controller_after_post_begin_play_set_initial_state_and_base_search() {
+        run(|| {
+            let bind_noop = |x: &mut Fx, name: &str| {
+                let fid = x.w.vm.find_function(&format!("Engine.JoinProbeController.{name}")).unwrap();
+                x.w.vm.register_native_for(fid, Rc::new(|_| Ok(Value::None))).unwrap();
+            };
+
+            // 6a. PostBeginPlay and SetInitialState both see the controller absent; head after spawn.
+            let mut x = fx_in(true, ParityMode::Off);
+            let ctrl_cls = x.class("JoinProbeController");
+            let wi = x.wi;
+            let seen: Rc<RefCell<Vec<(&'static str, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+            for (method, tag) in [("PostBeginPlay", "PostBeginPlay"), ("SetInitialState", "SetInitialState")] {
+                let fid = x.w.vm.find_function(&format!("Engine.JoinProbeController.{method}")).unwrap();
+                let log = Rc::clone(&seen);
+                x.w.vm
+                    .register_native_for(
+                        fid,
+                        Rc::new(move |c| {
+                            let me = c.this.unwrap();
+                            let in_list = list_members(&c.vm.space, wi, WorldList::Controllers)?.contains(&me);
+                            log.borrow_mut().push((tag, in_list));
+                            Ok(Value::None)
+                        }),
+                    )
+                    .unwrap();
+            }
+            let c = spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))).unwrap().unwrap();
+            assert_eq!(*seen.borrow(), vec![("PostBeginPlay", false), ("SetInitialState", false)]);
+            assert_eq!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(), vec![c]);
+
+            // 6b. Nested spawn inside PostBeginPlay: both end up in ControllerList, outer at head [outer, inner].
+            let mut x = fx_in(true, ParityMode::Off);
+            let ctrl_cls = x.class("JoinProbeController");
+            let wi = x.wi;
+            bind_noop(&mut x, "SetInitialState");
+            let nested_inner: Rc<RefCell<Option<ObjRef>>> = Rc::new(RefCell::new(None));
+            let inner_slot = Rc::clone(&nested_inner);
+            let pbp = x.w.vm.find_function("Engine.JoinProbeController.PostBeginPlay").unwrap();
+            x.w.vm
+                .register_native_for(
+                    pbp,
+                    Rc::new(move |c| {
+                        if inner_slot.borrow().is_none() {
+                            *inner_slot.borrow_mut() = Some(c.this.unwrap());
+                            let inner = spawn(c.vm, wi, &SpawnRequest::new(Some(ctrl_cls)))?.unwrap();
+                            *inner_slot.borrow_mut() = Some(inner);
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            let outer = spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))).unwrap().unwrap();
+            let inner = nested_inner.borrow().unwrap();
+            assert_ne!(outer, inner);
+            assert_eq!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(), vec![outer, inner]);
+
+            // 6c. PostBeginPlay sets bPendingDelete ONLY -> still linked (guard is bDeleteMe, not bPendingDelete).
+            let mut x = fx_in(true, ParityMode::Off);
+            let ctrl_cls = x.class("JoinProbeController");
+            let wi = x.wi;
+            bind_noop(&mut x, "SetInitialState");
+            let pbp = x.w.vm.find_function("Engine.JoinProbeController.PostBeginPlay").unwrap();
+            x.w.vm
+                .register_native_for(
+                    pbp,
+                    Rc::new(move |c| {
+                        let me = c.this.unwrap();
+                        set_field(&mut c.vm.space, me, "bPendingDelete", Value::Bool(true))?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            let pending = spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))).unwrap().unwrap();
+            assert_eq!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(), vec![pending]);
+
+            // 6d. PostBeginPlay destroys the controller (bDeleteMe + heap destroyed, as a completed Destroy() leaves)
+            // -> SetInitialState and join do not run, not linked, spawn returns None.
+            let mut x = fx_in(true, ParityMode::Off);
+            let ctrl_cls = x.class("JoinProbeController");
+            let wi = x.wi;
+            let sis_ran = Rc::new(std::cell::Cell::new(false));
+            let sis_flag = Rc::clone(&sis_ran);
+            let sis = x.w.vm.find_function("Engine.JoinProbeController.SetInitialState").unwrap();
+            x.w.vm
+                .register_native_for(
+                    sis,
+                    Rc::new(move |_| {
+                        sis_flag.set(true);
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            let pbp = x.w.vm.find_function("Engine.JoinProbeController.PostBeginPlay").unwrap();
+            x.w.vm
+                .register_native_for(
+                    pbp,
+                    Rc::new(move |c| {
+                        let me = c.this.unwrap();
+                        set_field(&mut c.vm.space, me, "bDeleteMe", Value::Bool(true))?;
+                        c.vm.space.heap.destroy(me)?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            assert_eq!(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))).unwrap(), None);
+            assert!(!sis_ran.get(), "SetInitialState skipped when destroyed in PostBeginPlay");
+            assert!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap().is_empty());
+
+            // 6d (also): calling destroy() in PostBeginPlay (which currently refuses NOTIFICATION_NOT_READ in Off)
+            // propagates the refusal and leaves the controller out of ControllerList.
+            let mut x = fx_in(true, ParityMode::Off);
+            let ctrl_cls = x.class("JoinProbeController");
+            let wi = x.wi;
+            bind_noop(&mut x, "SetInitialState");
+            let pbp = x.w.vm.find_function("Engine.JoinProbeController.PostBeginPlay").unwrap();
+            x.w.vm
+                .register_native_for(
+                    pbp,
+                    Rc::new(move |c| {
+                        let me = c.this.unwrap();
+                        set_field(&mut c.vm.space, me, "Role", Value::Byte(crate::actors::ROLE_AUTHORITY))?;
+                        destroy(c.vm, me)?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            match spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))) {
+                Err(VmError::NotYet(n)) => {
+                    assert!(n.what.contains(crate::actors::NOTIFICATION_NOT_READ), "{n}");
+                }
+                other => panic!("expected destroy's NotRead refusal, got {other:?}"),
+            }
+            assert!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap().is_empty());
+
+            // 6e. SetInitialState triggers base-search refusal -> NotYet (partial writes), stays out of ControllerList.
+            let mut x = fx_in(true, ParityMode::Off);
+            let ctrl_cls = x.class("JoinProbeController");
+            let wi = x.wi;
+            bind_noop(&mut x, "PostBeginPlay");
+            let sis = x.w.vm.find_function("Engine.JoinProbeController.SetInitialState").unwrap();
+            x.w.vm
+                .register_native_for(
+                    sis,
+                    Rc::new(move |c| {
+                        let me = c.this.unwrap();
+                        set_field(&mut c.vm.space, me, "bCollideWorld", Value::Bool(true))?;
+                        set_field(&mut c.vm.space, me, "bShouldBaseAtStartup", Value::Bool(true))?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            match spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))) {
+                Err(VmError::NotYet(n)) => {
+                    assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+                }
+                other => panic!("expected NotYet from base search, got {other:?}"),
+            }
+            assert!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap().is_empty());
         });
     }
 }

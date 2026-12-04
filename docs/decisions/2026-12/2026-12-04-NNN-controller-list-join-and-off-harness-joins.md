@@ -1,0 +1,66 @@
+## 2026-12-04: Controller list join and Off harness joins
+
+AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-CONTROLLER-LIST-JOIN, branched from `origin/main` (`665e14e5`).
+Clean room: implemented from `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` (#823 as landed, sections 2,
+3, and 4 only; section 5 `NotifySkillEvent` is owned by Lane E and untouched here) and hub ruling 2026-12-04
+(`decision 2026-12-04-01`). This lane did not read the executable or `local/analysis/`. No real-game session was run.
+**Every rule here is UNVERIFIED in the running game.** Off only; `ParityMode::Reference` unchanged.
+
+- **Problem:** Previously, controllers joined `WorldInfo.ControllerList` only in `ow_world::actors::spawn` right after
+  `PreBeginPlay` (guarded on `bPendingDelete`, before `PostBeginPlay`, `SetInitialState`, and the base search), and the
+  combat world's harness-made controllers (`MissionScript::new`, `hit::spawn_player`, `hit::adopt`) never joined at all,
+  leaving `WorldInfo.ControllerList` empty on the combat world.
+- **What changed:**
+  - **Shared write-free, load-free preflighted join helper (`crates/ow-world/src/actors.rs`):**
+    - Added `join_controller`, `harness_join_controller`, `harness_join_line`, and `RECORD_CONTROLLER_JOIN`.
+    - `plan_controller_join` checks in order without loading or mutating anything:
+      1. no `Actors` service or no placed `WorldInfo` -> permitted no-op (`Ok(None)`);
+      2. placed `WorldInfo` residency checked first (unloaded stand-in, failed load, or short-slot object -> typed
+         `NotRead`, never treated as a missing-`ControllerList` no-op);
+      3. resident `WorldInfo` class without `ControllerList` -> permitted no-op (`Ok(None)`);
+      4. controller `c` resident (`NotRead`), `holder.ControllerList` and `c.NextController` declared as scalar objects
+         and `c.bDeleteMe` as a scalar bool (`VmError::Script`);
+      5. existing `ControllerList` chain walked through `NextController`: each entry resident (`NotRead`) with scalar
+         object `NextController` (`VmError::Script`), loops / length > heap / `c` already in list (`VmError::Script`);
+      6. `c.bDeleteMe` set -> not linked (`Ok(None)`);
+      7. both exact writes (`c.NextController := old_head`, `holder.ControllerList := Some(c)`) dry-run via
+         `Heap::check_write_in` (`VmError::Script` before either field mutates).
+    - `harness_join_controller` runs only in `ParityMode::Off` (no-op in `Reference`) and logs
+      `harness input: <path> joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play
+      step does (UNVERIFIED)` when linked.
+  - **Off spawn join place and guard (`crates/ow-world/src/actors.rs`):**
+    - Moved controller join in `after_insertion` from before `PostBeginPlay` to **after** `PostBeginPlay`,
+      `SetInitialState`, and the base-search check, guarding on `bDeleteMe` instead of `bPendingDelete`.
+    - Keeps the pre-allocation preflight in `spawn_from` (`plan_controller_join`), and re-runs `join_controller`
+      against the live `ControllerList` head right before writing after `SetInitialState` and the base search (inheriting
+      `after_insertion`'s partial-writes prefix on any `NotYet`). Pawns stay unchanged.
+  - **Approved Off-only harness joins (hub ruling 2026-12-04, decision 2026-12-04-01):**
+    - `crates/ow-mission/src/bridge.rs` (`MissionScript::new`): calls `harness_join_controller(vm, controller)?` right
+      after setting `controller.WorldInfo` (covering `MissionBridge::new`, `cmd/mission.rs`, and
+      `FireMissionSlice::new`). `MissionScript::adopt` does **not** re-join the map-spawned controller.
+    - `crates/ow-combat/src/hit.rs`: calls `harness_join_controller(vm, controller)?` in `spawn_player` and
+      `harness_join_controller(vm, mind)?` in `adopt`, right after setting `WorldInfo` and before Possess-like writes.
+    - `crates/ow-combat/src/run.rs`: wraps `"spawn"` and `"player"` in `Run::step` with `WriteMark::now(&self.world.vm)`
+      in `Off` so any `NotYet` escaping after writes (such as an unloaded link in `ControllerList`) carries the
+      partial-writes prefix (preserving `Missing` kind and record) and latches `Run`'s sticky stop.
+- **Prerequisite note:** PR #824's Off `WorldController` and `ControllerPool` handlers on `WorldQuery` are a separate
+  prerequisite not yet landed on `origin/main` (`665e14e5`), so drop-weight query evaluation over `ControllerList`
+  activates once #824 lands; synthetic tests here verify the populated `WorldInfo.ControllerList` ordering directly.
+- **Tests (synthetic fixtures, section 7 "The join" items 1–8):**
+  - `crates/ow-world/src/world/tests.rs` (`controller_list_join_tests`): newest-first harness joins + log line,
+    Reference no-op, missing `ControllerList` / missing `WorldInfo` no-ops vs unloaded `WorldInfo` holder `NotRead`,
+    missing `NextController`, mistyped `ControllerList`, incompatible `ControllerList` class via `Heap::check_write_in`
+    with zero writes, loop, duplicate, unloaded chain link `NotRead`, `bDeleteMe` skip, and Off spawn place
+    (`PostBeginPlay` & `SetInitialState` see controller absent, nested `PostBeginPlay` spawn links `[outer, inner]`,
+    `bPendingDelete`-only linked, `bDeleteMe`/destroy not linked, base-search refusal stays out of list).
+  - `crates/ow-combat/src/run/tests.rs` (`controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky`):
+    map-route pre-existing head preserved newest-first across `spawn:` and `player:` (`[extra_player, mind, map_player]`),
+    Reference untouched, and `player:` / `spawn:` unloaded-link `NotRead` with partial-writes prefix latching
+    `Run::sticky_stop`.
+  - `crates/ow-mission/src/bridge/adopt_tests.rs` (`mission_script_new_joins_in_off_only_and_adopt_does_not_rejoin`) and
+    `crates/ow-mission/src/slice/tests.rs` (`fire_mission_slice_stays_green_with_joined_controller_in_off`):
+    `MissionScript::new` and `FireMissionSlice::new` join in `Off` only, and `MissionScript::adopt` does not re-join.
+- **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
+  `tools/decisions_index.py` (counts in the lane hand-back).
+- **Not verified:** everything in the running game.
+- **Sensitive files:** none.
