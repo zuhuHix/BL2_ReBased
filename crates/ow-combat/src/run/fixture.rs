@@ -293,7 +293,9 @@ pub fn engine() -> Vec<u8> {
     e.prop("Byte", world, "NetMode", 0, 0);
     e.prop("Object", world, "Game", 0, 0);
     e.prop("Object", world, "GRI", 0, 0);
+    e.prop("Object", world, "ControllerList", 0, 0);
     let controller = e.cls("Controller", actor);
+    e.prop("Object", controller, "NextController", 0, 0);
     e.prop("Object", controller, "Pawn", 0, 0);
     e.prop("Bool", controller, "bIsPlayer", 0, 0);
     // The class the recalculation's class-level part reads (NATIVE_LINKS_13_14.md section 4; lane IMPL-LINKS-13-14).

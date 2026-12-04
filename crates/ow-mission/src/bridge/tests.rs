@@ -131,11 +131,13 @@ fn engine() -> Vec<u8> {
     native(&mut t, actor, "IsPlayerOwned", &[], Some(("Bool", 0)), NATIVE);
     enum_export(&mut t, actor, "ENetRole", &ROLES);
     let controller = t.class("PlayerController", actor);
+    t.prop("Object", controller, "NextController", 0, object);
     native(&mut t, controller, "IsPrimaryPlayer", &[], Some(("Bool", 0)), NATIVE);
     let pawn = t.class("Pawn", actor);
     t.prop("Object", pawn, "Controller", 0, object);
     let world = t.class("WorldInfo", actor);
     t.prop("Object", world, "GRI", 0, object);
+    t.prop("Object", world, "ControllerList", 0, object);
     t.prop("Bool", world, "bIsMenuLevel", 0, 0);
     t.prop("Float", world, "TimeSeconds", 0, 0);
     t.prop("Byte", world, "NetMode", 0, 0);

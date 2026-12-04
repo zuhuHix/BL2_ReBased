@@ -1259,6 +1259,10 @@ pub fn spawn_player(vm: &mut Vm, level: i32) -> Result<Player, VmError> {
         set_required(vm, actor, "Role", Value::Byte(authority), unit)?;
         set_required(vm, actor, "WorldInfo", Value::Object(world), unit)?;
     }
+    // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): right after the controller's WorldInfo is set and before
+    // any write standing for Possess.
+    ow_world::actors::harness_join_controller(vm, controller)?;
     set_required(
         vm,
         controller,
@@ -1486,6 +1490,10 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     let mind = instantiate_from_defaults(vm, mind_class)?;
     set_required(vm, mind, "Role", Value::Byte(authority), unit)?;
     set_required(vm, mind, "WorldInfo", Value::Object(world), unit)?;
+    // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): right after the mind's WorldInfo is set and before any
+    // write standing for Possess (Pawn, pawn.Controller).
+    ow_world::actors::harness_join_controller(vm, mind)?;
     set_required(vm, mind, "AIClass", Value::Object(Some(class)), unit)?;
     set_required(vm, mind, "Pawn", Value::Object(Some(pawn)), unit)?;
     if get(vm, mind, "AIComponent")?.is_some()
