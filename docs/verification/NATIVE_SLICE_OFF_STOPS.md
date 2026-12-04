@@ -26,6 +26,8 @@ Reference, until a fresh implementer codes them from this note alone (decision 2
 - **With the flag set**, a second pass walks the mission's objectives. Each objective with `bAllOrNothing` that fails
   one test (a routine of the objective, read as "is not complete", not proven) gets its entry, at its index in
   `ObjectiveDefs`, set to 0. So an all-or-nothing objective shows 0 until it is done. Other objectives keep their value.
+  *(Read since, 2026-12-04: [NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md](NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md)
+  section 2.4.3: the test is `MissionTracker.IsMissionObjectiveComplete`.)*
 - **Edge cases:** an objective missing from `ObjectiveDefs` changes nothing; an index past the array's length is
   skipped.
 - **Live confirmation:** with bl-sdk, call `GetObjectivesProgress` on the Fire mission before and after the range

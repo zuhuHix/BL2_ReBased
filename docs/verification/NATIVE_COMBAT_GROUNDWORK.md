@@ -460,7 +460,7 @@ Does nothing without a world and a game replication info. With them:
   2026-11-19: no override, section 1.11.)
 - The FName identities of the three pool script functions called from native (read as `InitializeAuthoritative`, `Reinitialize`, `ShutDown` from their arguments and effect).
 - The vehicle provider path of `Controller.GetResourcePoolForResourceDefinition`; `WillowVehicle` pool natives; the replicated mirrors of the manager.
-- The kill filter helper that derives the damage causer type; the multimap that keys objectives by stat name and its population; the mission-weapon comparison.
+- The kill filter helper that derives the damage causer type; the multimap that keys objectives by stat name and its population; the mission-weapon comparison. *(Read since, 2026-12-04: [NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md](NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md) sections 2.2 and 2.3.)*
 - `ExpEarn` body and the floating XP notification; the exact source of the playthrough index and the level cap in the XP multiplier helper.
 - The `WillowPawn` allegiance override details; the player and dummy allegiance data.
 - Not native, so not read: `TeleporterDestination.GetNextExitPoint` (script). Already covered elsewhere: `WillowPlayerReplicationInfo.GetCurrencyOnHand` / `AddCurrencyOnHand` (NATIVE_CONTROLLER_HELPERS).

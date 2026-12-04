@@ -60,6 +60,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
+docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
+/ Gemini 4 Neon). NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md supplies the evidence for future Off implementations of
+(1) `MissionTracker.NotifyPawnDied` kill-stat multimap registration/unregistration and full `KillRestrictions`
+(`DamageCauserType` classifier with swapped SMG/AssaultRifle table and Melee/minion overrides, plus `bMissionWeapon`);
+(2) `ow-mission` `NotRead` closures (`CanStartMission` and `SetMissionStatus` for `Complete` missions with
+`bRepeatable`, `SetActiveMission` plot-critical `PendingMissionKickoff` overwrite, `GetObjectivesProgress`
+`bAllOrNothing` reset via `IsMissionObjectiveComplete`, `TranslateObjectiveCount` popcount,
+`ShouldGrantAlternateReward`, and `GetItemRewardsForPlayer`'s max-level cap and Leviathan telemetry); and (3) FFYL
+Second Wind exit and kill-skill trigger (`Actor.SetCanTarget`, `WillowPawn` / `WillowPlayerPawn` / `WillowAIPawn`
+`SetRevivePct` and `GetRevivePct`, `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)`,
+`WillowPlayerStats.IncrementPlayerSecondWindStat`, and pure presentation hooks `DisplaySecondWind`,
+`DisplayGenericRevive`, `SetInstanceDataOwnerVisibility`, and `UpdateInjuredOverrideAnimNode`). No code changed, so no
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-NNN (hub numbers on publish).
+
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3
