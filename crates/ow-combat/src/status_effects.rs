@@ -1,0 +1,2507 @@
+//! Owner: lane IMPL-STATUS-EFFECTS-LIFECYCLE. Clean-room `ParityMode::Off` implementation of
+//! `StatusEffectsComponent` lifecycle natives (`RollChanceForStatusEffect`, `IsAffectedWithStatusEffectType`,
+//! `IsRegionAffectedWithStatusEffect`), the native per-frame update helper (`tick_status_effects`), and Hub Ruling 1
+//! explicit headless presentation stand-ins (`GetEmitterForSocketRegion`,
+//! `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, `UpdateAudio`, `StartEffectSound`,
+//! `StopEffectSound`), from `docs/verification/NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` (§2, §5.1, §6, §8;
+//! decision `2026-12-04-17`). AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! **Clean room.** Implemented solely from tracked own-words docs (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`,
+//! `NATIVE_DAMAGE_DEATH.md` §8, `NATIVE_WEAPON_FIRING.md` §4.2). **Every rule is UNVERIFIED in the running game.**
+//! `ParityMode::Reference` binds nothing and stays unchanged.
+//!
+//! **Preflight & partial-writes discipline:**
+//! - Every receiver and referenced object is checked resident without loading (`NotRead` on cold/failed/slotless).
+//! - Every scalar property and struct field checks `array_dim == 1` and exact declared kind (`VmError::Script` on
+//!   mismatch), rejecting non-finite floats (`NaN` / `±Inf`).
+//! - All method lookups use load-free `Vm::find_loaded_method` (`NotRead` when code is unloaded).
+//! - All heap writes, out-parameter writes, and call-entry checks (`Vm::check_call`) are dry-run before the first
+//!   write or RNG draw; refusals after the first counted write / RNG draw / load transition carry
+//!   `PARTIAL_WRITES_PREFIX` via `NotYet::after_partial_writes`.
+//! - On owner death or `bStatusEffectsCleared` during a DoT tick, [`tick_status_effects`] returns immediately
+//!   (skipping remaining active entries, step 5 `LastPrimaryStatusEffect`, and step 6 `UpdateAudio`).
+
+use std::collections::BTreeSet;
+
+use ow_attr::api::EvalCx;
+use ow_core::rand::{CrtStream, frand_f32};
+use ow_core::{NotYet, ParityMode};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::value::Value;
+use ow_vm::api::{NativeCall, Vm};
+use ow_vm::error::VmError;
+
+use crate::hit::{acquire_pipeline, bind_fn, release_pipeline, this, with_state};
+
+/// Where these rules are recorded.
+pub const RECORD: &str = "docs/verification/NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md";
+
+/// Number of `OngoingEffects` slots (`EStatusEffectType` 0..6, `STATUS_EFFECT_MAX` = 7).
+pub const ONGOING_EFFECT_SLOTS: usize = crate::bleed_natives::ONGOING_EFFECT_SLOTS;
+/// DoT cadence threshold in seconds (§2.4).
+pub const DOT_TICK_INTERVAL: f32 = 0.33;
+/// Minimum status-effect chance required to draw RNG and attempt application (§2.1).
+pub const CHANCE_EPSILON: f32 = 0.0001;
+/// Minimum `SpreadTimeInterval` for active status-effect spreading (§2.4, §5.1).
+pub const SPREAD_INTERVAL_EPSILON: f32 = 0.0001;
+/// Skill event ID fired when the last active entry of a status-effect type expires naturally (§2.4).
+pub const SKILL_EVENT_STATUS_EFFECT_TYPE_END: u8 = 41;
+/// `EDamageSurfaceType` slot for shields (`DamageDealtToShields > 0.0`).
+pub const SURFACE_SHIELD: u8 = 3;
+/// World-seeded CRT RNG stream used for status-effect chance rolls.
+pub const STATUS_EFFECT_STREAM: CrtStream = CrtStream::StatusEffect;
+
+/// Native paths bound by this module in `ParityMode::Off` (keep-existing).
+pub const ROLL_CHANCE_FOR_STATUS_EFFECT: &str =
+    "WillowGame.StatusEffectsComponent.RollChanceForStatusEffect";
+pub const IS_AFFECTED_WITH_STATUS_EFFECT_TYPE: &str =
+    "WillowGame.StatusEffectsComponent.IsAffectedWithStatusEffectType";
+pub const IS_REGION_AFFECTED_WITH_STATUS_EFFECT: &str =
+    "WillowGame.StatusEffectsComponent.IsRegionAffectedWithStatusEffect";
+
+/// Hub Ruling 1 (`2026-12-04-17`) headless presentation native paths (Off only, keep-existing).
+pub const GET_EMITTER_FOR_SOCKET_REGION: &str =
+    "WillowGame.StatusEffectsComponent.GetEmitterForSocketRegion";
+pub const EMITTER_UPDATE_EFFECT: &str =
+    "WillowGame.StatusEffectReplicatedEmitter.UpdateEffect";
+pub const UPDATE_BODY_CONSUMPTION_PERCENT: &str =
+    "WillowGame.StatusEffectsComponent.UpdateBodyConsumptionPercent";
+pub const UPDATE_AUDIO: &str = "WillowGame.StatusEffectsComponent.UpdateAudio";
+pub const START_EFFECT_SOUND: &str = "WillowGame.StatusEffectsComponent.StartEffectSound";
+pub const STOP_EFFECT_SOUND: &str = "WillowGame.StatusEffectsComponent.StopEffectSound";
+
+/// All nine native keys bound by [`register`] in `ParityMode::Off`.
+pub const ALL_NATIVE_PATHS: [&str; 9] = [
+    ROLL_CHANCE_FOR_STATUS_EFFECT,
+    IS_AFFECTED_WITH_STATUS_EFFECT_TYPE,
+    IS_REGION_AFFECTED_WITH_STATUS_EFFECT,
+    GET_EMITTER_FOR_SOCKET_REGION,
+    EMITTER_UPDATE_EFFECT,
+    UPDATE_BODY_CONSUMPTION_PERCENT,
+    UPDATE_AUDIO,
+    START_EFFECT_SOUND,
+    STOP_EFFECT_SOUND,
+];
+
+/// Setup harness-input log line for [`enable_headless_status_effect_presentation`].
+pub const HEADLESS_STATUS_EFFECT_PRESENTATION_INPUT: &str =
+    "harness input: the world turns on headless status-effect presentation stand-ins for \
+     GetEmitterForSocketRegion, StatusEffectReplicatedEmitter.UpdateEffect, \
+     UpdateBodyConsumptionPercent, and UpdateAudio/StartEffectSound/StopEffectSound \
+     (hub ruling 2026-12-04-17; UNVERIFIED)";
+
+/// Per-call harness-input log lines for Hub Ruling 1 presentation stand-ins.
+pub const GET_EMITTER_HEADLESS_LINE: &str =
+    "harness input: StatusEffectsComponent.GetEmitterForSocketRegion returned None \
+     (headless presentation stand-in, hub ruling 2026-12-04-17; UNVERIFIED)";
+pub const EMITTER_UPDATE_EFFECT_HEADLESS_LINE: &str =
+    "harness input: StatusEffectReplicatedEmitter.UpdateEffect skipped particle update \
+     (headless presentation stand-in, hub ruling 2026-12-04-17; UNVERIFIED)";
+pub const UPDATE_BODY_CONSUMPTION_HEADLESS_LINE: &str =
+    "harness input: StatusEffectsComponent.UpdateBodyConsumptionPercent skipped material update \
+     (headless presentation stand-in, hub ruling 2026-12-04-17; UNVERIFIED)";
+pub const UPDATE_AUDIO_HEADLESS_LINE: &str =
+    "harness input: StatusEffectsComponent.UpdateAudio cleared bUpdateAudio=false and skipped \
+     Wwise audio update (headless presentation stand-in, hub ruling 2026-12-04-17; UNVERIFIED)";
+pub const START_EFFECT_SOUND_HEADLESS_LINE: &str =
+    "harness input: StatusEffectsComponent.StartEffectSound skipped Wwise sound start \
+     (headless presentation stand-in, hub ruling 2026-12-04-17; UNVERIFIED)";
+pub const STOP_EFFECT_SOUND_HEADLESS_LINE: &str =
+    "harness input: StatusEffectsComponent.StopEffectSound skipped Wwise sound stop \
+     (headless presentation stand-in, hub ruling 2026-12-04-17; UNVERIFIED)";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Explicit Off headless presentation setting (Hub Ruling 1, decision 2026-12-04-17)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Explicit Off-only VM service enabling headless status-effect presentation stand-ins
+/// (hub ruling 1 of decision `2026-12-04-17`, extending `2026-12-04-05`'s
+/// [`crate::bleed_natives::HeadlessPresentation`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessStatusEffectPresentation;
+
+/// Enables [`HeadlessStatusEffectPresentation`] in `ParityMode::Off`, logging
+/// [`HEADLESS_STATUS_EFFECT_PRESENTATION_INPUT`]. Refuses in `Reference` or if already enabled.
+pub fn enable_headless_status_effect_presentation(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessStatusEffectPresentation".to_string(),
+            reason: "headless status-effect presentation stand-ins are an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessStatusEffectPresentation)?;
+    vm.log.push(HEADLESS_STATUS_EFFECT_PRESENTATION_INPUT.to_string());
+    Ok(())
+}
+
+/// Whether headless status-effect presentation stand-ins are explicitly enabled in `ParityMode::Off`.
+/// Satisfied by either [`HeadlessStatusEffectPresentation`] or [`crate::bleed_natives::HeadlessPresentation`].
+pub fn headless_presentation_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off
+        && (vm.service::<HeadlessStatusEffectPresentation>().is_some()
+            || vm.service::<crate::bleed_natives::HeadlessPresentation>().is_some())
+}
+
+/// Binds all `StatusEffectsComponent` lifecycle natives and Hub Ruling 1 presentation stand-ins in
+/// `ParityMode::Off` (keep-existing). `ParityMode::Reference` binds nothing.
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    bind_fn(vm, ROLL_CHANCE_FOR_STATUS_EFFECT, roll_chance_for_status_effect)?;
+    bind_fn(vm, IS_AFFECTED_WITH_STATUS_EFFECT_TYPE, is_affected_with_status_effect_type)?;
+    bind_fn(vm, IS_REGION_AFFECTED_WITH_STATUS_EFFECT, is_region_affected_with_status_effect)?;
+    bind_fn(vm, GET_EMITTER_FOR_SOCKET_REGION, get_emitter_for_socket_region)?;
+    bind_fn(vm, EMITTER_UPDATE_EFFECT, emitter_update_effect)?;
+    bind_fn(vm, UPDATE_BODY_CONSUMPTION_PERCENT, update_body_consumption_percent)?;
+    bind_fn(vm, UPDATE_AUDIO, update_audio)?;
+    bind_fn(vm, START_EFFECT_SOUND, start_effect_sound)?;
+    bind_fn(vm, STOP_EFFECT_SOUND, stop_effect_sound)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared strict load-free / write-free / name-intern-free helpers
+// ---------------------------------------------------------------------------------------------------------------
+
+fn bad(what: &str, message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: what.to_string(),
+        message: message.into(),
+    }
+}
+
+fn map_out_err(what: &str, err: VmError) -> VmError {
+    match err {
+        VmError::NotYet(n) => VmError::NotYet(n),
+        other => bad(what, format!("out parameter write check failed: {other}")),
+    }
+}
+
+fn path_of(vm: &Vm, o: ObjRef) -> String {
+    vm.space
+        .heap
+        .get(o)
+        .ok()
+        .and_then(|x| vm.space.classes.get_layout(x.class))
+        .map_or_else(String::new, |l| l.path().to_string())
+}
+
+fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm.defs.handle_path(o).unwrap_or_else(|| path_of(vm, o));
+        return Err(NotYet::not_read(
+            format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
+}
+
+fn after_counted_writes(vm: &Vm, before: (u64, u64, u64, u64), err: VmError) -> VmError {
+    match err {
+        VmError::NotYet(n) if marks(vm) != before => VmError::NotYet(n.after_partial_writes()),
+        other => other,
+    }
+}
+
+fn finite_f32(what: &str, name: &str, v: f32) -> Result<f32, VmError> {
+    if !v.is_finite() {
+        return Err(bad(what, format!("{name} holds a non-finite float")));
+    }
+    Ok(v)
+}
+
+fn finite_f64(what: &str, name: &str, v: f64) -> Result<f64, VmError> {
+    if !v.is_finite() {
+        return Err(bad(what, format!("{name} produced a non-finite float")));
+    }
+    Ok(v)
+}
+
+fn prop_decl(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropertyDecl), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| bad(what, format!("{} declares no {name}", path_of(vm, o))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .cloned()
+        .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+    Ok((p, decl))
+}
+
+fn has_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    Ok(vm.space.prop(class, name).is_some())
+}
+
+fn read_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, bool), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar bool")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok((p, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn read_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, u8), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Byte { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar byte")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => Ok((p, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn read_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Int) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar int")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(n) => Ok((p, *n)),
+        other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn read_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Float) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar float")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Float(f) => Ok((p, finite_f32(what, name, *f)?)),
+        other => Err(bad(what, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn read_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Object { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar object")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok((p, *r)),
+        other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn read_obj_or_iface(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Object { .. } | PropKind::Interface { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar object or interface")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) | Value::Interface(r) => Ok((p, *r)),
+        other => Err(bad(
+            what,
+            format!("{name} holds {}, not an object or interface", other.kind_name()),
+        )),
+    }
+}
+
+fn read_struct_array(
+    vm: &Vm,
+    o: ObjRef,
+    name: &str,
+    what: &str,
+) -> Result<(PropId, StructId, Vec<Value>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    let PropKind::Array(inner) = &d.kind else {
+        return Err(bad(what, format!("{name} is not declared as an array of structs")));
+    };
+    let PropKind::Struct(sid) = **inner else {
+        return Err(bad(what, format!("{name} is not declared as an array of structs")));
+    };
+    if d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a dynamic array of structs")));
+    }
+    let Value::Array(items) = vm.space.read(o, PropAddr::scalar(p))? else {
+        return Err(bad(what, format!("{name} does not hold an array")));
+    };
+    for item in items.iter() {
+        match item {
+            Value::Struct(s) if s.ty == sid => {}
+            Value::Struct(_) => {
+                return Err(bad(what, format!("{name} contains a struct of the wrong type")));
+            }
+            other => {
+                return Err(bad(
+                    what,
+                    format!("{name} contains {}, not a struct", other.kind_name()),
+                ));
+            }
+        }
+    }
+    Ok((p, sid, items.as_ref().clone()))
+}
+
+fn read_obj_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Value, Vec<Option<ObjRef>>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    match &d.kind {
+        PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }) && d.array_dim == 1 => {}
+        _ => return Err(bad(what, format!("{name} is not declared as a dynamic array of objects"))),
+    }
+    let raw = vm.space.read(o, PropAddr::scalar(p))?.clone();
+    let Value::Array(ref items) = raw else {
+        return Err(bad(what, format!("{name} does not hold an array")));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        match item {
+            Value::Object(r) => out.push(*r),
+            other => {
+                return Err(bad(
+                    what,
+                    format!("{name} contains {}, not an object", other.kind_name()),
+                ));
+            }
+        }
+    }
+    Ok((p, raw, out))
+}
+
+fn check_write(vm: &Vm, o: ObjRef, p: PropId, v: &Value, what: &str) -> Result<(), VmError> {
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, o, PropAddr::scalar(p), &[], v)
+        .map_err(|e| bad(what, format!("write preflight failed: {e}")))
+}
+
+fn struct_field_decl<'a>(
+    vm: &'a Vm,
+    sid: StructId,
+    name: &str,
+    what: &str,
+) -> Result<(usize, &'a PropertyDecl), VmError> {
+    let id = vm
+        .space
+        .names
+        .find(name)
+        .ok_or_else(|| bad(what, format!("struct declares no {name}")))?;
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad(what, format!("struct {sid:?} has no layout")))?;
+    let (idx, decl) = layout
+        .field(id)
+        .ok_or_else(|| bad(what, format!("struct {} declares no {name}", layout.path())))?;
+    Ok((idx as usize, decl))
+}
+
+fn struct_has_field(vm: &Vm, sid: StructId, name: &str) -> bool {
+    let Some(id) = vm.space.names.find(name) else {
+        return false;
+    };
+    vm.space
+        .classes
+        .struct_layout(sid)
+        .and_then(|l| l.field(id))
+        .is_some()
+}
+
+fn struct_field<'a>(
+    vm: &'a Vm,
+    v: &'a Value,
+    name: &str,
+    what: &str,
+) -> Result<(usize, &'a PropertyDecl, &'a Value), VmError> {
+    let s = v.as_struct().ok_or_else(|| bad(what, format!("{name} holder is not a struct")))?;
+    let (idx, decl) = struct_field_decl(vm, s.ty, name, what)?;
+    let val = s
+        .fields
+        .get(idx)
+        .ok_or_else(|| bad(what, format!("struct slot {name} out of range")))?;
+    Ok((idx, decl, val))
+}
+
+fn struct_bool(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, bool), VmError> {
+    let (idx, d, val) = struct_field(vm, v, name, what)?;
+    if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar bool")));
+    }
+    match val {
+        Value::Bool(b) => Ok((idx, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn struct_byte(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, u8), VmError> {
+    let (idx, d, val) = struct_field(vm, v, name, what)?;
+    if !matches!(d.kind, PropKind::Byte { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar byte")));
+    }
+    match val {
+        Value::Byte(b) => Ok((idx, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn struct_float(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, f32), VmError> {
+    let (idx, d, val) = struct_field(vm, v, name, what)?;
+    if !matches!(d.kind, PropKind::Float) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar float")));
+    }
+    match val {
+        Value::Float(f) => Ok((idx, finite_f32(what, name, *f)?)),
+        other => Err(bad(what, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn struct_obj(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, Option<ObjRef>), VmError> {
+    let (idx, d, val) = struct_field(vm, v, name, what)?;
+    if !matches!(d.kind, PropKind::Object { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar object")));
+    }
+    match val {
+        Value::Object(r) => Ok((idx, *r)),
+        other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn struct_obj_or_iface(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, Option<ObjRef>), VmError> {
+    let (idx, d, val) = struct_field(vm, v, name, what)?;
+    if !matches!(d.kind, PropKind::Object { .. } | PropKind::Interface { .. }) || d.array_dim != 1 {
+        return Err(bad(
+            what,
+            format!("{name} is not declared as a scalar object or interface"),
+        ));
+    }
+    match val {
+        Value::Object(r) | Value::Interface(r) => Ok((idx, *r)),
+        other => Err(bad(
+            what,
+            format!("{name} holds {}, not an object or interface", other.kind_name()),
+        )),
+    }
+}
+
+fn struct_class(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, Option<ClassId>), VmError> {
+    let (idx, d, val) = struct_field(vm, v, name, what)?;
+    if !matches!(d.kind, PropKind::Class { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar class")));
+    }
+    match val {
+        Value::Class(c) => Ok((idx, *c)),
+        other => Err(bad(what, format!("{name} holds {}, not a class", other.kind_name()))),
+    }
+}
+
+fn set_struct_field(v: &mut Value, idx: usize, new_val: Value, what: &str) -> Result<(), VmError> {
+    let Value::Struct(rc) = v else {
+        return Err(bad(what, "expected struct value"));
+    };
+    let s = std::rc::Rc::make_mut(rc);
+    let slot = s
+        .fields
+        .get_mut(idx)
+        .ok_or_else(|| bad(what, "struct field index out of range"))?;
+    *slot = new_val;
+    Ok(())
+}
+
+/// Strictly load-free method lookup: returns `NotRead` if the class's code is not loaded.
+fn find_loaded_method_strict(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<FuncId>, VmError> {
+    let entry = vm.space.heap.get(o)?;
+    match vm.find_loaded_method(entry.class, name, entry.state) {
+        None => Err(NotYet::not_read(
+            format!("{what}: {}.{name} code is not loaded (a load is a write)", path_of(vm, o)),
+            RECORD,
+        )
+        .into()),
+        Some(found) => Ok(found),
+    }
+}
+
+fn opt_obj_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if i >= c.arg_count() || !c.has(i) {
+        return Ok(None);
+    }
+    match c.arg(i)? {
+        Value::None => Ok(None),
+        Value::Object(r) | Value::Interface(r) => Ok(*r),
+        other => Err(bad(
+            what,
+            format!("argument {i} holds {}, not an object", other.kind_name()),
+        )),
+    }
+}
+
+fn opt_struct_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Option<Value>, VmError> {
+    if i >= c.arg_count() || !c.has(i) {
+        return Ok(None);
+    }
+    match c.arg(i)? {
+        Value::None => Ok(None),
+        v @ Value::Struct(_) => Ok(Some(v.clone())),
+        other => Err(bad(
+            what,
+            format!("argument {i} holds {}, not a struct", other.kind_name()),
+        )),
+    }
+}
+
+fn opt_float_arg(c: &NativeCall<'_>, i: usize, default: f32, what: &str) -> Result<f32, VmError> {
+    if i >= c.arg_count() || !c.has(i) {
+        return Ok(default);
+    }
+    match c.arg(i)? {
+        Value::None => Ok(default),
+        Value::Float(f) => finite_f32(what, "ChanceModifier", *f),
+        other => Err(bad(
+            what,
+            format!("argument {i} holds {}, not a float", other.kind_name()),
+        )),
+    }
+}
+
+/// Evaluates either a scalar `Float` or a scalar `AttributeInitializationData` struct without loading unloaded
+/// handles. Refuses `NotRead` if any referenced attribute or initialization definition is unloaded.
+fn eval_float_or_init_value(
+    vm: &mut Vm,
+    kind: &PropKind,
+    val: &Value,
+    context_source: Option<ObjRef>,
+    name: &str,
+    what: &str,
+) -> Result<f32, VmError> {
+    match (kind, val) {
+        (PropKind::Float, Value::Float(f)) => finite_f32(what, name, *f),
+        (PropKind::Struct(_), Value::Struct(_)) => {
+            let init = ow_attr::eval::init_data(&vm.space, val)
+                .map_err(|e| bad(what, format!("{name} is not valid AttributeInitializationData: {e}")))?;
+            finite_f32(what, "BaseValueConstant", init.base_value_constant)?;
+            finite_f32(what, "BaseValueScaleConstant", init.base_value_scale_constant)?;
+            if let Some(attr) = init.base_value_attribute {
+                resident(vm, attr)?;
+            }
+            if let Some(def) = init.initialization_definition {
+                resident(vm, def)?;
+            }
+            if init.base_value_attribute.is_none() && init.initialization_definition.is_none() {
+                let prod = f64::from(init.base_value_constant) * f64::from(init.base_value_scale_constant);
+                return finite_f32(what, name, finite_f64(what, name, prod)? as f32);
+            }
+            let attrs = vm.attrs.clone();
+            if let Some(attr) = init.base_value_attribute {
+                attrs.preflight_read(attr, &mut EvalCx::new(vm))?;
+            }
+            let result = attrs.evaluate_init(&init, context_source, None, &mut EvalCx::new(vm))?;
+            finite_f32(what, name, result)
+        }
+        _ => Err(bad(
+            what,
+            format!("{name} is declared as {kind:?} holding {}, expected float or AttributeInitializationData", val.kind_name()),
+        )),
+    }
+}
+
+fn eval_float_or_init_prop(
+    vm: &mut Vm,
+    o: ObjRef,
+    name: &str,
+    context_source: Option<ObjRef>,
+    what: &str,
+) -> Result<f32, VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar")));
+    }
+    let val = vm.space.read(o, PropAddr::scalar(p))?.clone();
+    eval_float_or_init_value(vm, &d.kind, &val, context_source, name, what)
+}
+
+/// Strictly load-free lookup of a resident `GlobalsDefinition` (never calls `stock_object` which loads).
+fn resident_globals(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+    if vm.service::<crate::hit::CombatState>().is_some()
+        && let Some(g) = with_state(vm, |s| s.globals)?
+    {
+        resident(vm, g)?;
+        return Ok(Some(g));
+    }
+    Ok(None)
+}
+
+/// Strictly load-free read of an actor's experience level (`ExpLevel`, or via `Pawn`/`PlayerReplicationInfo`).
+fn load_free_exp_level(vm: &Vm, actor: ObjRef, what: &str) -> Result<Option<i32>, VmError> {
+    resident(vm, actor)?;
+    if has_prop(vm, actor, "PlayerReplicationInfo")?
+        && let Some(pri) = read_obj(vm, actor, "PlayerReplicationInfo", what)?.1
+    {
+        resident(vm, pri)?;
+        if has_prop(vm, pri, "ExpLevel")? {
+            return Ok(Some(read_int(vm, pri, "ExpLevel", what)?.1));
+        }
+    }
+    if has_prop(vm, actor, "Pawn")?
+        && let Some(pawn) = read_obj(vm, actor, "Pawn", what)?.1
+    {
+        resident(vm, pawn)?;
+        if has_prop(vm, pawn, "ExpLevel")? {
+            return Ok(Some(read_int(vm, pawn, "ExpLevel", what)?.1));
+        }
+    }
+    if has_prop(vm, actor, "ExpLevel")? {
+        return Ok(Some(read_int(vm, actor, "ExpLevel", what)?.1));
+    }
+    Ok(None)
+}
+
+/// Resolves `WorldInfo` load-free (from actor's `WorldInfo`, `Actors` service, or `CombatState.world`).
+fn resolve_world_info(vm: &Vm, actor: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if has_prop(vm, actor, "WorldInfo")?
+        && let Some(w) = read_obj(vm, actor, "WorldInfo", what)?.1
+    {
+        return Ok(Some(w));
+    }
+    if let Some(actors) = vm.service::<ow_world::actors::Actors>()
+        && let Some(w) = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info()
+    {
+        return Ok(Some(w));
+    }
+    if vm.service::<crate::hit::CombatState>().is_some() {
+        return with_state(vm, |s| s.world);
+    }
+    Ok(None)
+}
+
+/// Validates every element of `ActiveStatusEffects` for query helpers (`StatusEffectDefinition` + `StatusEffectType`,
+/// and optionally `HitRegion`). Strictly write-free and load-free.
+fn inspect_active_for_queries(
+    vm: &Vm,
+    comp: ObjRef,
+    need_region: bool,
+    what: &str,
+) -> Result<Vec<(Option<u8>, Option<ObjRef>)>, VmError> {
+    let (_, sid, items) = read_struct_array(vm, comp, "ActiveStatusEffects", what)?;
+    // Validate struct declaration even when empty.
+    let (_, def_decl) = struct_field_decl(vm, sid, "StatusEffectDefinition", what)?;
+    if !matches!(def_decl.kind, PropKind::Object { .. }) || def_decl.array_dim != 1 {
+        return Err(bad(what, "ActiveStatusEffect.StatusEffectDefinition is not declared as a scalar object"));
+    }
+    if need_region {
+        let (_, reg_decl) = struct_field_decl(vm, sid, "HitRegion", what)?;
+        if !matches!(reg_decl.kind, PropKind::Object { .. }) || reg_decl.array_dim != 1 {
+            return Err(bad(what, "ActiveStatusEffect.HitRegion is not declared as a scalar object"));
+        }
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for entry in &items {
+        let (_, def_opt) = struct_obj(vm, entry, "StatusEffectDefinition", what)?;
+        let ty = if let Some(def) = def_opt {
+            resident(vm, def)?;
+            Some(read_byte(vm, def, "StatusEffectType", what)?.1)
+        } else {
+            None
+        };
+        let region = if need_region {
+            let (_, r) = struct_obj(vm, entry, "HitRegion", what)?;
+            if let Some(reg) = r {
+                resident(vm, reg)?;
+            }
+            r
+        } else {
+            None
+        };
+        out.push((ty, region));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §2.2 Query helpers (native): IsAffectedWithStatusEffectType, IsRegionAffectedWithStatusEffect
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `StatusEffectsComponent.IsAffectedWithStatusEffectType(EStatusEffectType Type) -> bool` (§2.2).
+fn is_affected_with_status_effect_type(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.IsAffectedWithStatusEffectType";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !c.has(0) {
+        return Err(bad(WHAT, "missing byte argument 0 (Type)"));
+    }
+    let target_type = match c.arg(0)? {
+        Value::Byte(b) => *b,
+        other => {
+            return Err(bad(
+                WHAT,
+                format!("argument 0 (Type) holds {}, not a byte", other.kind_name()),
+            ));
+        }
+    };
+    let entries = inspect_active_for_queries(c.vm, me, false, WHAT)?;
+    let found = entries.iter().any(|(ty, _)| *ty == Some(target_type));
+    Ok(Value::Bool(found))
+}
+
+/// `StatusEffectsComponent.IsRegionAffectedWithStatusEffect(BodyHitRegionDefinition Region,
+/// StatusEffectDefinition StatusEffect, optional out int AffectedIndex) -> bool` (§2.2).
+fn is_region_affected_with_status_effect(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.IsRegionAffectedWithStatusEffect";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+
+    let region = opt_obj_arg(c, 0, WHAT)?;
+    if let Some(r) = region {
+        resident(c.vm, r)?;
+    }
+    let status_def = opt_obj_arg(c, 1, WHAT)?;
+    let want_type = if let Some(def) = status_def {
+        resident(c.vm, def)?;
+        Some(read_byte(c.vm, def, "StatusEffectType", WHAT)?.1)
+    } else {
+        None
+    };
+
+    // Preflight optional `out int AffectedIndex` when supplied so malformed out slots fail deterministically.
+    let has_out = c.arg_count() > 2 && c.has(2);
+    if has_out {
+        c.check_out(2, &Value::Int(0)).map_err(|e| map_out_err(WHAT, e))?;
+    }
+
+    let entries = inspect_active_for_queries(c.vm, me, true, WHAT)?;
+    let Some(want_type) = want_type else {
+        return Ok(Value::Bool(false));
+    };
+    if entries.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+
+    for (idx, (ty, entry_region)) in entries.iter().enumerate() {
+        if *ty == Some(want_type) && *entry_region == region {
+            let idx_i32 = i32::try_from(idx)
+                .map_err(|_| bad(WHAT, "ActiveStatusEffects index exceeds i32"))?;
+            if has_out {
+                c.set_out(2, Value::Int(idx_i32))
+                    .map_err(|e| map_out_err(WHAT, e))?;
+            }
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §2.1 StatusEffectsComponent.RollChanceForStatusEffect (native)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn element_chance_field(status_type: u8) -> Option<&'static str> {
+    match status_type {
+        1 => Some("InstigatedIncendiaryStatusChanceModifier"),
+        2 => Some("InstigatedCorrosiveStatusChanceModifier"),
+        3 => Some("InstigatedShockStatusChanceModifier"),
+        4 => Some("InstigatedAmpStatusChanceModifier"),
+        _ => None,
+    }
+}
+
+fn call_causer_f32(
+    vm: &mut Vm,
+    causer: ObjRef,
+    method: &str,
+    args: Vec<Value>,
+    what: &str,
+) -> Result<f32, VmError> {
+    let f = find_loaded_method_strict(vm, causer, method, what)?
+        .ok_or_else(|| bad(what, format!("{} declares no {method}", path_of(vm, causer))))?;
+    vm.check_call(f, args.clone())?;
+    let ret = vm.call(f, Some(causer), args)?.ret;
+    match ret {
+        Value::Float(v) => finite_f32(what, method, v),
+        other => Err(bad(what, format!("{method} returned {}, not a float", other.kind_name()))),
+    }
+}
+
+fn build_apply_args(
+    vm: &Vm,
+    apply_fn: FuncId,
+    instigated_by: Option<ObjRef>,
+    hit_location: Option<&Value>,
+    momentum: Option<&Value>,
+    damage_type: &Value,
+    status_def: ObjRef,
+    damage_summary: Option<&Value>,
+    hit_info: Option<&Value>,
+    damage_causer: Option<ObjRef>,
+    hit_region: Option<ObjRef>,
+) -> Vec<Value> {
+    let params = vm
+        .function(apply_fn)
+        .map(|d| d.params.clone())
+        .unwrap_or_default();
+    let mut args = Vec::with_capacity(params.len());
+    for p in &params {
+        let lower = vm.space.names.text(p.name).to_ascii_lowercase();
+        let val = match lower.as_str() {
+            "instigatedby" | "eventinstigator" => Value::Object(instigated_by),
+            "hitlocation" => hit_location
+                .cloned()
+                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "momentum" => momentum
+                .cloned()
+                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "damagetype" => {
+                if matches!(damage_type, Value::None) {
+                    vm.space.classes.zero_value(&p.kind)
+                } else {
+                    damage_type.clone()
+                }
+            }
+            "statuseffectdefinition" | "in_statuseffectdefinition" | "statuseffect" => {
+                Value::Object(Some(status_def))
+            }
+            "damagesummary" => damage_summary
+                .cloned()
+                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "hitinfo" => hit_info
+                .cloned()
+                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "damagecauser" => crate::hit::causer_arg(vm, &p.kind, damage_causer),
+            "hitregion" => Value::Object(hit_region),
+            "bisfromspreading" => Value::Bool(false),
+            _ => vm.space.classes.zero_value(&p.kind),
+        };
+        args.push(val);
+    }
+    args
+}
+
+/// `StatusEffectsComponent.RollChanceForStatusEffect(InstigatedBy, HitLocation, Momentum, DamageType,
+/// StatusEffectDefinition, DamageSummary, HitInfo, DamageCauser, HitRegion, optional ChanceModifier)` (§2.1).
+fn roll_chance_for_status_effect(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.RollChanceForStatusEffect";
+    let before = marks(c.vm);
+
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+
+    // Validate all arguments before any call or RNG draw.
+    let instigated_by = opt_obj_arg(c, 0, WHAT)?;
+    if let Some(inst) = instigated_by {
+        resident(c.vm, inst)?;
+    }
+    let hit_location = opt_struct_arg(c, 1, WHAT)?;
+    let momentum = opt_struct_arg(c, 2, WHAT)?;
+    let damage_type = if c.arg_count() > 3 && c.has(3) {
+        match c.arg(3)? {
+            v @ (Value::Class(_) | Value::Object(None) | Value::None) => v.clone(),
+            other => {
+                return Err(bad(
+                    WHAT,
+                    format!("argument 3 (DamageType) holds {}, not a class", other.kind_name()),
+                ));
+            }
+        }
+    } else {
+        Value::None
+    };
+    let status_def = opt_obj_arg(c, 4, WHAT)?;
+    if let Some(def) = status_def {
+        resident(c.vm, def)?;
+    }
+    let damage_summary = opt_struct_arg(c, 5, WHAT)?;
+    let hit_info = opt_struct_arg(c, 6, WHAT)?;
+    let damage_causer = opt_obj_arg(c, 7, WHAT)?;
+    if let Some(causer) = damage_causer {
+        resident(c.vm, causer)?;
+    }
+    let hit_region = opt_obj_arg(c, 8, WHAT)?;
+    if let Some(hr) = hit_region {
+        resident(c.vm, hr)?;
+    }
+    let chance_modifier = opt_float_arg(c, 9, 1.0, WHAT)?;
+
+    // Validate receiver state fields.
+    let (_, enabled) = read_bool(c.vm, me, "bEnabled", WHAT)?;
+    let (_, owner_died) = read_bool(c.vm, me, "bOwnerDied", WHAT)?;
+    let (_, can_apply) = read_bool(c.vm, me, "bCanApplyStatusEffects", WHAT)?;
+    let (_, owner) = read_obj(c.vm, me, "Owner", WHAT)?;
+    if let Some(o) = owner {
+        resident(c.vm, o)?;
+    }
+    let owner_target = if has_prop(c.vm, me, "OwnerTarget")? {
+        let (_, t) = read_obj_or_iface(c.vm, me, "OwnerTarget", WHAT)?;
+        if let Some(target) = t {
+            resident(c.vm, target)?;
+        }
+        t
+    } else {
+        None
+    };
+    let guaranteed = if has_prop(c.vm, me, "bAlwaysApplyStatusEffects")? {
+        read_bool(c.vm, me, "bAlwaysApplyStatusEffects", WHAT)?.1
+    } else {
+        false
+    };
+
+    // Step 1: Entry gates.
+    if !enabled || owner_died || !can_apply {
+        return Ok(Value::None);
+    }
+    let (Some(status_def), Some(owner)) = (status_def, owner) else {
+        return Ok(Value::None);
+    };
+
+    if let Some(target) = owner_target {
+        let can_recv_fn = find_loaded_method_strict(c.vm, target, "CanReceiveStatusEffects", WHAT)?
+            .ok_or_else(|| bad(WHAT, format!("{} declares no CanReceiveStatusEffects", path_of(c.vm, target))))?;
+        let args = vec![Value::Object(Some(status_def))];
+        c.vm.check_call(can_recv_fn, args.clone())?;
+        let ret = c
+            .vm
+            .call(can_recv_fn, Some(target), args)
+            .map_err(|e| after_counted_writes(c.vm, before, e))?
+            .ret;
+        match ret {
+            Value::Bool(true) => {}
+            Value::Bool(false) => return Ok(Value::None),
+            other => {
+                return Err(bad(
+                    WHAT,
+                    format!("CanReceiveStatusEffects returned {}, not a bool", other.kind_name()),
+                ));
+            }
+        }
+    }
+
+    // Resolve attribute context source from OwnerTarget.GetAttributeContextSource() when declared.
+    let context_source = if let Some(target) = owner_target {
+        if let Some(ctx_fn) = find_loaded_method_strict(c.vm, target, "GetAttributeContextSource", WHAT)? {
+            c.vm.check_call(ctx_fn, Vec::new())?;
+            let ret = c
+                .vm
+                .call(ctx_fn, Some(target), Vec::new())
+                .map_err(|e| after_counted_writes(c.vm, before, e))?
+                .ret;
+            match ret {
+                Value::Object(src) => {
+                    if let Some(s) = src {
+                        resident(c.vm, s).map_err(|e| after_counted_writes(c.vm, before, e))?;
+                    }
+                    src
+                }
+                other => {
+                    return Err(bad(
+                        WHAT,
+                        format!("GetAttributeContextSource returned {}, not an object", other.kind_name()),
+                    ));
+                }
+            }
+        } else {
+            Some(owner)
+        }
+    } else {
+        Some(owner)
+    };
+
+    // Step 2: Chance calculation.
+    let (_, status_type) = read_byte(c.vm, status_def, "StatusEffectType", WHAT)?;
+
+    // 2a. Hit surface (shield override when shields absorbed damage).
+    let shield_damage = if let Some(ref summary) = damage_summary {
+        let Value::Struct(s) = summary else { unreachable!() };
+        if struct_has_field(c.vm, s.ty, "DamageDealtToShields") {
+            struct_float(c.vm, summary, "DamageDealtToShields", WHAT)?.1
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let surface = if shield_damage > 0.0 {
+        SURFACE_SHIELD
+    } else if let Some(hr) = hit_region {
+        if has_prop(c.vm, hr, "DefaultDamageSurfaceType")? {
+            read_byte(c.vm, hr, "DefaultDamageSurfaceType", WHAT)?.1
+        } else if has_prop(c.vm, hr, "DamageSurfaceType")? {
+            read_byte(c.vm, hr, "DamageSurfaceType", WHAT)?.1
+        } else {
+            0
+        }
+    } else if has_prop(c.vm, owner, "DefaultDamageSurfaceType")? {
+        read_byte(c.vm, owner, "DefaultDamageSurfaceType", WHAT)?.1
+    } else {
+        0
+    };
+
+    // 2b. Surface base chance, overridden by HitRegion when StatusEffectResistanceOverride matches.
+    let mut base_chance_override: Option<f32> = None;
+    if let Some(hr) = hit_region
+        && has_prop(c.vm, hr, "StatusEffectResistanceOverride")?
+    {
+        let (p_ov, d_ov) = prop_decl(c.vm, hr, "StatusEffectResistanceOverride", WHAT)?;
+        if d_ov.array_dim != 1 {
+            return Err(bad(WHAT, "StatusEffectResistanceOverride is not declared as a scalar"));
+        }
+        let val_ov = c.vm.space.read(hr, PropAddr::scalar(p_ov))?.clone();
+        match (&d_ov.kind, &val_ov) {
+            (PropKind::Object { .. }, Value::Object(Some(ov_def))) => {
+                resident(c.vm, *ov_def).map_err(|e| after_counted_writes(c.vm, before, e))?;
+                if *ov_def == status_def {
+                    if has_prop(c.vm, hr, "StatusEffectChanceOverride")? {
+                        let v = eval_float_or_init_prop(
+                            c.vm,
+                            hr,
+                            "StatusEffectChanceOverride",
+                            context_source,
+                            WHAT,
+                        )
+                        .map_err(|e| after_counted_writes(c.vm, before, e))?;
+                        base_chance_override = Some(v);
+                    } else {
+                        return Err(after_counted_writes(
+                            c.vm,
+                            before,
+                            NotYet::not_read(
+                                "StatusEffectsComponent.RollChanceForStatusEffect: HitRegion resistance override chance field is unread",
+                                RECORD,
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+            }
+            (PropKind::Object { .. }, Value::Object(None)) => {}
+            (PropKind::Struct(ov_sid), Value::Struct(_)) => {
+                let (_, ov_def) = struct_obj(c.vm, &val_ov, "StatusEffectDefinition", WHAT)?;
+                if let Some(d) = ov_def {
+                    resident(c.vm, d).map_err(|e| after_counted_writes(c.vm, before, e))?;
+                }
+                if ov_def == Some(status_def) {
+                    let field_name = if struct_has_field(c.vm, *ov_sid, "BaseChance") {
+                        "BaseChance"
+                    } else if struct_has_field(c.vm, *ov_sid, "ChanceModifier") {
+                        "ChanceModifier"
+                    } else {
+                        return Err(after_counted_writes(
+                            c.vm,
+                            before,
+                            NotYet::not_read(
+                                "StatusEffectsComponent.RollChanceForStatusEffect: HitRegion resistance override struct chance field is unread",
+                                RECORD,
+                            )
+                            .into(),
+                        ));
+                    };
+                    let (_, f_decl, f_val) = struct_field(c.vm, &val_ov, field_name, WHAT)?;
+                    let f_kind = f_decl.kind.clone();
+                    let f_dim = f_decl.array_dim;
+                    let f_val = f_val.clone();
+                    if f_dim != 1 {
+                        return Err(bad(WHAT, format!("{field_name} is not declared as a scalar")));
+                    }
+                    let v = eval_float_or_init_value(c.vm, &f_kind, &f_val, context_source, field_name, WHAT)
+                        .map_err(|e| after_counted_writes(c.vm, before, e))?;
+                    base_chance_override = Some(v);
+                }
+            }
+            _ => {
+                return Err(bad(
+                    WHAT,
+                    format!(
+                        "StatusEffectResistanceOverride holds {}, not an object or struct",
+                        val_ov.kind_name()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let (_, surf_sid, surf_entries) =
+        read_struct_array(c.vm, status_def, "DamageSurfaceChanceModifiers", WHAT)?;
+    // Validate surface-modifier struct fields even when overridden or empty.
+    let (_, st_decl) = struct_field_decl(c.vm, surf_sid, "SurfaceType", WHAT)?;
+    if !matches!(st_decl.kind, PropKind::Byte { .. }) || st_decl.array_dim != 1 {
+        return Err(bad(WHAT, "SurfaceType is not declared as a scalar byte"));
+    }
+    let (_, bc_decl) = struct_field_decl(c.vm, surf_sid, "BaseChance", WHAT)?;
+    let bc_kind = bc_decl.kind.clone();
+    if bc_decl.array_dim != 1 || !matches!(bc_kind, PropKind::Float | PropKind::Struct(_)) {
+        return Err(bad(
+            WHAT,
+            "BaseChance is not declared as a scalar float or AttributeInitializationData",
+        ));
+    }
+
+    let mut matched: Option<f32> = None;
+    for entry in &surf_entries {
+        let (_, entry_surface) = struct_byte(c.vm, entry, "SurfaceType", WHAT)?;
+        let (_, _, bc_val) = struct_field(c.vm, entry, "BaseChance", WHAT)?;
+        let bc_val = bc_val.clone();
+        if let Value::Float(f) = bc_val {
+            finite_f32(WHAT, "BaseChance", f)?;
+        }
+        if base_chance_override.is_none() && entry_surface == surface && matched.is_none() {
+            matched = Some(
+                eval_float_or_init_value(c.vm, &bc_kind, &bc_val, context_source, "BaseChance", WHAT)
+                    .map_err(|e| after_counted_writes(c.vm, before, e))?,
+            );
+        }
+    }
+    let base_chance = base_chance_override.unwrap_or_else(|| matched.unwrap_or(0.0));
+
+    // 2c. Target resistance modifier.
+    let target_mod = eval_float_or_init_prop(
+        c.vm,
+        status_def,
+        "TargetStatusEffectChanceModifier",
+        context_source,
+        WHAT,
+    )
+    .map_err(|e| after_counted_writes(c.vm, before, e))?;
+
+    // 2d. DamageCauser factors (fire-interval, base chance, chance modifier).
+    // Preflight all three load-free lookups before calling any of them.
+    let (causer_fire, causer_base, causer_chance) = if let Some(causer) = damage_causer {
+        for m in [
+            "GetFireIntervalChanceModifier",
+            "GetStatusEffectBaseChanceModifier",
+            "GetStatusEffectChanceModifier",
+        ] {
+            if find_loaded_method_strict(c.vm, causer, m, WHAT)?.is_none() {
+                return Err(bad(WHAT, format!("{} declares no {m}", path_of(c.vm, causer))));
+            }
+        }
+        let fire = call_causer_f32(c.vm, causer, "GetFireIntervalChanceModifier", Vec::new(), WHAT)
+            .map_err(|e| after_counted_writes(c.vm, before, e))?;
+        let base = call_causer_f32(
+            c.vm,
+            causer,
+            "GetStatusEffectBaseChanceModifier",
+            vec![Value::Object(Some(status_def))],
+            WHAT,
+        )
+        .map_err(|e| after_counted_writes(c.vm, before, e))?;
+        let ch = call_causer_f32(
+            c.vm,
+            causer,
+            "GetStatusEffectChanceModifier",
+            vec![Value::Object(Some(status_def))],
+            WHAT,
+        )
+        .map_err(|e| after_counted_writes(c.vm, before, e))?;
+        (fire, base, ch)
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+
+    // 2e. Friendly / PvP scale when target is a pawn distinct from instigator's pawn and friendly.
+    let mut friendly_scale = 1.0f32;
+    if let Some(inst) = instigated_by
+        && is_a(c.vm, owner, "Engine.Pawn")?
+    {
+        let inst_pawn = if is_a(c.vm, inst, "Engine.Controller")? {
+            if has_prop(c.vm, inst, "Pawn")? {
+                let p = read_obj(c.vm, inst, "Pawn", WHAT)?.1;
+                if let Some(ip) = p {
+                    resident(c.vm, ip).map_err(|e| after_counted_writes(c.vm, before, e))?;
+                }
+                p
+            } else {
+                None
+            }
+        } else if is_a(c.vm, inst, "Engine.Pawn")? {
+            Some(inst)
+        } else {
+            None
+        };
+        if let Some(ip) = inst_pawn
+            && ip != owner
+            && let Some(is_friendly_fn) = find_loaded_method_strict(c.vm, owner, "IsFriendly", WHAT)?
+        {
+            let args = vec![Value::Object(Some(ip))];
+            c.vm.check_call(is_friendly_fn, args.clone())?;
+            let ret = c
+                .vm
+                .call(is_friendly_fn, Some(owner), args)
+                .map_err(|e| after_counted_writes(c.vm, before, e))?
+                .ret;
+            let friendly = match ret {
+                Value::Bool(b) => b,
+                other => {
+                    return Err(bad(
+                        WHAT,
+                        format!("IsFriendly returned {}, not a bool", other.kind_name()),
+                    ));
+                }
+            };
+            if friendly {
+                let Some(g) = resident_globals(c.vm)
+                    .map_err(|e| after_counted_writes(c.vm, before, e))?
+                else {
+                    return Err(after_counted_writes(
+                        c.vm,
+                        before,
+                        NotYet::not_read(
+                            "StatusEffectsComponent.RollChanceForStatusEffect: resident GlobalsDefinition for FriendlyStatusEffectChanceModifier",
+                            RECORD,
+                        )
+                        .into(),
+                    ));
+                };
+                friendly_scale = read_float(c.vm, g, "FriendlyStatusEffectChanceModifier", WHAT)?.1;
+            }
+        }
+    }
+
+    // 2f. Instigator controller modifiers (global + per-element).
+    let (inst_global, inst_elem) = if let Some(inst) = instigated_by {
+        let is_wpc = is_a(c.vm, inst, "WillowGame.WillowPlayerController")?;
+        let g = if has_prop(c.vm, inst, "InstigatedStatusEffectStatusChanceModifier")? {
+            read_float(c.vm, inst, "InstigatedStatusEffectStatusChanceModifier", WHAT)?.1
+        } else if has_prop(c.vm, inst, "InstigatedStatusEffectChanceModifier")? {
+            read_float(c.vm, inst, "InstigatedStatusEffectChanceModifier", WHAT)?.1
+        } else if is_wpc {
+            return Err(bad(
+                WHAT,
+                format!(
+                    "{} declares no InstigatedStatusEffectStatusChanceModifier",
+                    path_of(c.vm, inst)
+                ),
+            ));
+        } else {
+            1.0
+        };
+        let e = if let Some(elem_name) = element_chance_field(status_type) {
+            if has_prop(c.vm, inst, elem_name)? {
+                read_float(c.vm, inst, elem_name, WHAT)?.1
+            } else if is_wpc {
+                return Err(bad(
+                    WHAT,
+                    format!("{} declares no {elem_name}", path_of(c.vm, inst)),
+                ));
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        (g, e)
+    } else {
+        (1.0, 1.0)
+    };
+
+    // 2g. Level-difference scale: equal levels -> 1.0; unequal levels -> NotRead (direction A vs B unsettled in
+    // NATIVE_WEAPON_FIRING.md §4.2).
+    if let Some(inst) = instigated_by {
+        let target_lvl = load_free_exp_level(c.vm, owner, WHAT)
+            .map_err(|e| after_counted_writes(c.vm, before, e))?;
+        let inst_lvl = load_free_exp_level(c.vm, inst, WHAT)
+            .map_err(|e| after_counted_writes(c.vm, before, e))?;
+        if let (Some(tl), Some(il)) = (target_lvl, inst_lvl)
+            && tl != il
+        {
+            return Err(after_counted_writes(
+                c.vm,
+                before,
+                NotYet::not_read(
+                    "StatusEffectsComponent.RollChanceForStatusEffect: unequal-level StatusEffectChanceScales direction is unread",
+                    RECORD,
+                )
+                .into(),
+            ));
+        }
+    }
+
+    // 2h. Combine all factors, scale by 0.01, clamp to [0.0, 1.0].
+    let raw = f64::from(base_chance)
+        * f64::from(target_mod)
+        * f64::from(causer_fire)
+        * f64::from(causer_base)
+        * f64::from(causer_chance)
+        * f64::from(friendly_scale)
+        * f64::from(inst_global)
+        * f64::from(inst_elem)
+        * f64::from(chance_modifier)
+        * 0.01;
+    let raw = finite_f64(WHAT, "chance", raw)?;
+    let chance = raw.clamp(0.0, 1.0) as f32;
+
+    // Step 3: Roll and dispatch ApplyStatusEffect with bIsFromSpreading = false.
+    if !(chance > CHANCE_EPSILON || guaranteed) {
+        return Ok(Value::None);
+    }
+
+    // Preflight ApplyStatusEffect lookup and call-entry checks BEFORE drawing RNG.
+    let apply_fn = find_loaded_method_strict(c.vm, me, "ApplyStatusEffect", WHAT)?
+        .ok_or_else(|| bad(WHAT, format!("{} declares no ApplyStatusEffect", path_of(c.vm, me))))?;
+    let apply_args = build_apply_args(
+        c.vm,
+        apply_fn,
+        instigated_by,
+        hit_location.as_ref(),
+        momentum.as_ref(),
+        &damage_type,
+        status_def,
+        damage_summary.as_ref(),
+        hit_info.as_ref(),
+        damage_causer,
+        hit_region,
+    );
+    c.vm.check_call(apply_fn, apply_args.clone())?;
+
+    let passes = if guaranteed {
+        true
+    } else {
+        let roll = frand_f32(c.vm.rng.crt(STATUS_EFFECT_STREAM));
+        roll <= chance
+    };
+
+    if passes {
+        c.vm.call(apply_fn, Some(me), apply_args)
+            .map_err(|e| after_counted_writes(c.vm, before, e))?;
+    }
+
+    Ok(Value::None)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §2.4 & §5.1 Native StatusEffectsComponent::Tick helper (`tick_status_effects`)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ActiveEntryInfo {
+    status_def: Option<ObjRef>,
+    status_type: Option<u8>,
+    does_dot: bool,
+    damage_type_def: Option<ObjRef>,
+    on_duration_end: Option<Value>,
+    duration: f32,
+    total_elapsed: f32,
+    accumulated: f32,
+    dps: f32,
+    instigator: Option<ObjRef>,
+    causer: Option<ObjRef>,
+    damage_source: Option<ClassId>,
+    hit_info: Option<Value>,
+    is_infinite: bool,
+    can_spread: bool,
+    spread_interval: f32,
+    idx_total_elapsed: usize,
+    idx_accumulated: usize,
+}
+
+fn validate_active_struct_schema(vm: &Vm, sid: StructId, what: &str) -> Result<(), VmError> {
+    for (name, check) in [
+        ("StatusEffectDefinition", "object"),
+        ("HitRegion", "object"),
+        ("Duration", "float"),
+        ("TotalElapsedTime", "float"),
+        ("AccumulatedTime", "float"),
+        ("DamagePerSecond", "float"),
+        ("EventInstigator", "object"),
+        ("DamageCauser", "obj_or_iface"),
+        ("DamageSource", "class"),
+        ("bIsInfiniteDuration", "bool"),
+        ("bCanSpread", "bool"),
+        ("SpreadTimeInterval", "float"),
+        ("AccumulatedSpreadTime", "float"),
+    ] {
+        let (_, d) = struct_field_decl(vm, sid, name, what)?;
+        if d.array_dim != 1 {
+            return Err(bad(what, format!("ActiveStatusEffect.{name} is not scalar")));
+        }
+        let ok = match check {
+            "object" => matches!(d.kind, PropKind::Object { .. }),
+            "obj_or_iface" => matches!(d.kind, PropKind::Object { .. } | PropKind::Interface { .. }),
+            "float" => matches!(d.kind, PropKind::Float),
+            "bool" => matches!(d.kind, PropKind::Bool),
+            "class" => matches!(d.kind, PropKind::Class { .. }),
+            _ => false,
+        };
+        if !ok {
+            return Err(bad(what, format!("ActiveStatusEffect.{name} has wrong declared kind")));
+        }
+    }
+    if struct_has_field(vm, sid, "HitInfo") {
+        let (_, d) = struct_field_decl(vm, sid, "HitInfo", what)?;
+        if !matches!(d.kind, PropKind::Struct(_)) || d.array_dim != 1 {
+            return Err(bad(what, "ActiveStatusEffect.HitInfo is not a scalar struct"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_active_entry(vm: &Vm, entry: &Value, what: &str) -> Result<ActiveEntryInfo, VmError> {
+    let (_, status_def) = struct_obj(vm, entry, "StatusEffectDefinition", what)?;
+    let (status_type, does_dot, damage_type_def, on_duration_end) = if let Some(def) = status_def {
+        resident(vm, def)?;
+        let (_, ty) = read_byte(vm, def, "StatusEffectType", what)?;
+        let (_, dot) = read_bool(vm, def, "bDoesDamageOverTime", what)?;
+        let (_, dt) = read_obj(vm, def, "DamageTypeDefinition", what)?;
+        if let Some(d) = dt {
+            resident(vm, d)?;
+        }
+        let (_, end_val, end_objs) = read_obj_array(vm, def, "OnDurationEnd", what)?;
+        for b in end_objs.into_iter().flatten() {
+            resident(vm, b)?;
+        }
+        (Some(ty), dot, dt, Some(end_val))
+    } else {
+        (None, false, None, None)
+    };
+
+    let (_, hit_region) = struct_obj(vm, entry, "HitRegion", what)?;
+    if let Some(r) = hit_region {
+        resident(vm, r)?;
+    }
+    let (_, duration) = struct_float(vm, entry, "Duration", what)?;
+    let (idx_total_elapsed, total_elapsed) = struct_float(vm, entry, "TotalElapsedTime", what)?;
+    let (idx_accumulated, accumulated) = struct_float(vm, entry, "AccumulatedTime", what)?;
+    let (_, dps) = struct_float(vm, entry, "DamagePerSecond", what)?;
+    let (_, instigator) = struct_obj(vm, entry, "EventInstigator", what)?;
+    if let Some(i) = instigator {
+        resident(vm, i)?;
+    }
+    let (_, causer) = struct_obj_or_iface(vm, entry, "DamageCauser", what)?;
+    if let Some(c) = causer {
+        resident(vm, c)?;
+    }
+    let (_, damage_source) = struct_class(vm, entry, "DamageSource", what)?;
+    let hit_info = {
+        let s = entry.as_struct().ok_or_else(|| bad(what, "ActiveStatusEffect is not a struct"))?;
+        if struct_has_field(vm, s.ty, "HitInfo") {
+            Some(struct_field(vm, entry, "HitInfo", what)?.2.clone())
+        } else {
+            None
+        }
+    };
+    let (_, is_infinite) = struct_bool(vm, entry, "bIsInfiniteDuration", what)?;
+    let (_, can_spread) = struct_bool(vm, entry, "bCanSpread", what)?;
+    let (_, spread_interval) = struct_float(vm, entry, "SpreadTimeInterval", what)?;
+    let _ = struct_float(vm, entry, "AccumulatedSpreadTime", what)?;
+
+    Ok(ActiveEntryInfo {
+        status_def,
+        status_type,
+        does_dot,
+        damage_type_def,
+        on_duration_end,
+        duration,
+        total_elapsed,
+        accumulated,
+        dps,
+        instigator,
+        causer,
+        damage_source,
+        hit_info,
+        is_infinite,
+        can_spread,
+        spread_interval,
+        idx_total_elapsed,
+        idx_accumulated,
+    })
+}
+
+fn validate_ongoing_schema(vm: &Vm, sid: StructId, items: &[Value], what: &str) -> Result<(usize, usize, usize), VmError> {
+    if items.len() < ONGOING_EFFECT_SLOTS {
+        return Err(bad(
+            what,
+            format!(
+                "OngoingEffects length {} is less than required {ONGOING_EFFECT_SLOTS}",
+                items.len()
+            ),
+        ));
+    }
+    let (idx_health, d_h) = struct_field_decl(vm, sid, "TotalDamageDealtToHealth", what)?;
+    if !matches!(d_h.kind, PropKind::Float) || d_h.array_dim != 1 {
+        return Err(bad(what, "OngoingEffectInfo.TotalDamageDealtToHealth is not a scalar float"));
+    }
+    let (idx_shields, d_s) = struct_field_decl(vm, sid, "TotalDamageDealtToShields", what)?;
+    if !matches!(d_s.kind, PropKind::Float) || d_s.array_dim != 1 {
+        return Err(bad(what, "OngoingEffectInfo.TotalDamageDealtToShields is not a scalar float"));
+    }
+    let (idx_duration, d_d) = struct_field_decl(vm, sid, "Duration", what)?;
+    if !matches!(d_d.kind, PropKind::Float) || d_d.array_dim != 1 {
+        return Err(bad(what, "OngoingEffectInfo.Duration is not a scalar float"));
+    }
+    for item in items.iter().take(ONGOING_EFFECT_SLOTS) {
+        let _ = struct_float(vm, item, "TotalDamageDealtToHealth", what)?;
+        let _ = struct_float(vm, item, "TotalDamageDealtToShields", what)?;
+        let _ = struct_float(vm, item, "Duration", what)?;
+    }
+    Ok((idx_health, idx_shields, idx_duration))
+}
+
+fn build_take_damage_args(
+    vm: &Vm,
+    take_fn: FuncId,
+    damage: f32,
+    instigator: Option<ObjRef>,
+    source: Option<ClassId>,
+    hit_info: Option<&Value>,
+    causer: Option<ObjRef>,
+    pipeline: ObjRef,
+) -> Vec<Value> {
+    let params = vm
+        .function(take_fn)
+        .map(|d| d.params.clone())
+        .unwrap_or_default();
+    let mut args = Vec::with_capacity(params.len());
+    for p in &params {
+        let name = vm.space.names.text(p.name).to_ascii_lowercase();
+        let v = match name.as_str() {
+            "damage" | "damageamount" => Value::Float(damage),
+            "instigatedby" | "eventinstigator" => Value::Object(instigator),
+            "damagetype" => Value::Class(source),
+            "hitinfo" => hit_info
+                .cloned()
+                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "damagecauser" => crate::hit::causer_arg(vm, &p.kind, causer),
+            "pipeline" => Value::Object(Some(pipeline)),
+            _ => vm.space.classes.zero_value(&p.kind),
+        };
+        args.push(v);
+    }
+    args
+}
+
+fn build_notify_skill_event_args(
+    vm: &Vm,
+    func: FuncId,
+    event_type: u8,
+    instigator: Option<ObjRef>,
+    recipient: Option<ObjRef>,
+    status_def: Option<ObjRef>,
+) -> Vec<Value> {
+    let params = vm
+        .function(func)
+        .map(|d| d.params.clone())
+        .unwrap_or_default();
+    let mut args = Vec::with_capacity(params.len());
+    for (idx, p) in params.iter().enumerate() {
+        let v = match idx {
+            0 => Value::Byte(event_type),
+            1 => Value::Object(instigator),
+            2 => Value::Object(recipient),
+            3 => Value::Object(None),
+            4 => Value::Object(None),
+            5 => Value::Object(status_def),
+            _ => vm.space.classes.zero_value(&p.kind),
+        };
+        args.push(v);
+    }
+    args
+}
+
+fn resolve_owner_skill_manager(vm: &mut Vm, wpc: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if let Some(f) = find_loaded_method_strict(vm, wpc, "GetSkillManager", what)? {
+        vm.check_call(f, Vec::new())?;
+        let ret = vm.call(f, Some(wpc), Vec::new())?.ret;
+        return match ret {
+            Value::Object(mgr) => {
+                if let Some(m) = mgr {
+                    resident(vm, m)?;
+                }
+                Ok(mgr)
+            }
+            other => Err(bad(
+                what,
+                format!("GetSkillManager returned {}, not an object", other.kind_name()),
+            )),
+        };
+    }
+    // Fallback to direct WorldInfo.Game.GlobalSkillManager lookup when GetSkillManager isn't declared on the
+    // synthetic controller class.
+    if let Some(wi) = resolve_world_info(vm, wpc, what)? {
+        resident(vm, wi)?;
+        if has_prop(vm, wi, "Game")?
+            && let Some(game) = read_obj(vm, wi, "Game", what)?.1
+        {
+            resident(vm, game)?;
+            if is_a(vm, game, "WillowGame.WillowGameInfo")?
+                && has_prop(vm, game, "GlobalSkillManager")?
+            {
+                let mgr = read_obj(vm, game, "GlobalSkillManager", what)?.1;
+                if let Some(m) = mgr {
+                    resident(vm, m)?;
+                }
+                return Ok(mgr);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn owner_died_or_cleared(vm: &Vm, comp: ObjRef, what: &str) -> Result<bool, VmError> {
+    let (_, owner_died) = read_bool(vm, comp, "bOwnerDied", what)?;
+    let (_, cleared) = read_bool(vm, comp, "bStatusEffectsCleared", what)?;
+    if owner_died || cleared {
+        return Ok(true);
+    }
+    let (_, owner) = read_obj(vm, comp, "Owner", what)?;
+    let Some(o) = owner else {
+        return Ok(true);
+    };
+    resident(vm, o)?;
+    if has_prop(vm, o, "bIsDead")? && read_bool(vm, o, "bIsDead", what)?.1 {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Native `StatusEffectsComponent::Tick(DeltaTime)` in `ParityMode::Off` (§2.4, §5.1).
+///
+/// Runs a strictly write-free / load-free / RNG-free preflight before committing in exact §2.4 order:
+/// 1. Entry gate: returns immediately if `!bEnabled || bOwnerDied`.
+/// 2. Once-per-type `OngoingEffects[type].Duration += DeltaTime`.
+/// 3. Clears `bStatusEffectsCleared = false`.
+/// 4. Per-entry loop: clamped `step_dt`, 0.33 s / expiration DoT `TakeDamage` (clearing and restoring
+///    `bCanApplyStatusEffects`, accumulating `OngoingEffects` shield/health damage, and returning immediately on
+///    owner death or `bStatusEffectsCleared` — skipping remaining entries, step 5, and step 6), then expiration
+///    (`OnStatusEffectEnd`, `OnDurationEnd`, removal, last-of-type `RemoveDenStat` + `NotifySkillEvent(41, OwnerWPC,
+///    OwnerWPC, None, None, StatusEffectDefinition)`).
+/// 5. Tail-entry `LastPrimaryStatusEffect` update + `OwnerTarget.ReactToPrimaryStatusEffect` on change.
+/// 6. `UpdateAudio()` dispatch when `bUpdateAudio` is true.
+pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result<(), VmError> {
+    const WHAT: &str = "StatusEffectsComponent::Tick";
+
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "StatusEffectsComponent::Tick is Off-only; Reference is unchanged",
+            RECORD,
+        )
+        .into());
+    }
+    let delta_time = finite_f32(WHAT, "DeltaTime", delta_time)?;
+    if delta_time < 0.0 {
+        return Err(bad(WHAT, "DeltaTime must be non-negative"));
+    }
+
+    resident(vm, comp)?;
+
+    // --- Strictly write-free / load-free / RNG-free preflight ---
+    let (_, enabled) = read_bool(vm, comp, "bEnabled", WHAT)?;
+    let (_, owner_died) = read_bool(vm, comp, "bOwnerDied", WHAT)?;
+    let (p_cleared, _) = read_bool(vm, comp, "bStatusEffectsCleared", WHAT)?;
+    let (p_can_apply, _) = read_bool(vm, comp, "bCanApplyStatusEffects", WHAT)?;
+    let (_, initial_update_audio) = read_bool(vm, comp, "bUpdateAudio", WHAT)?;
+    let (_, initial_owner) = read_obj(vm, comp, "Owner", WHAT)?;
+    if let Some(o) = initial_owner {
+        resident(vm, o)?;
+    }
+    let initial_owner_target = if has_prop(vm, comp, "OwnerTarget")? {
+        let (_, t) = read_obj_or_iface(vm, comp, "OwnerTarget", WHAT)?;
+        if let Some(target) = t {
+            resident(vm, target)?;
+        }
+        t
+    } else {
+        None
+    };
+    let (p_last_primary, initial_last_primary) = read_obj(vm, comp, "LastPrimaryStatusEffect", WHAT)?;
+    if let Some(lp) = initial_last_primary {
+        resident(vm, lp)?;
+    }
+    let (p_active, ase_sid, initial_active) = read_struct_array(vm, comp, "ActiveStatusEffects", WHAT)?;
+    validate_active_struct_schema(vm, ase_sid, WHAT)?;
+    let (p_ongoing, ongoing_sid, initial_ongoing) = read_struct_array(vm, comp, "OngoingEffects", WHAT)?;
+    let (idx_health, idx_shields, idx_duration) =
+        validate_ongoing_schema(vm, ongoing_sid, &initial_ongoing, WHAT)?;
+
+    // Entry gate (§2.4 step 1): inactive or dead owner returns immediately with zero writes.
+    if !enabled || owner_died {
+        return Ok(());
+    }
+
+    // Dry-run all top-level heap writes before any mutation.
+    check_write(vm, comp, p_cleared, &Value::Bool(false), WHAT)?;
+    check_write(vm, comp, p_can_apply, &Value::Bool(false), WHAT)?;
+    check_write(vm, comp, p_last_primary, &Value::Object(None), WHAT)?;
+    check_write(vm, comp, p_active, &Value::array(initial_active.clone()), WHAT)?;
+    check_write(vm, comp, p_ongoing, &Value::array(initial_ongoing.clone()), WHAT)?;
+
+    let has_active_emitters_nonempty = if has_prop(vm, comp, "ActiveEmitters")? {
+        let (p_em, d_em) = prop_decl(vm, comp, "ActiveEmitters", WHAT)?;
+        if !matches!(d_em.kind, PropKind::Array(_)) || d_em.array_dim != 1 {
+            return Err(bad(WHAT, "ActiveEmitters is not declared as a dynamic array"));
+        }
+        match vm.space.read(comp, PropAddr::scalar(p_em))? {
+            Value::Array(items) => !items.is_empty(),
+            other => {
+                return Err(bad(
+                    WHAT,
+                    format!("ActiveEmitters holds {}, not an array", other.kind_name()),
+                ));
+            }
+        }
+    } else {
+        false
+    };
+
+    // Preflight every active entry, DoT call targets, expiration handlers, spreading, and audio/primary transitions.
+    let mut parsed = Vec::with_capacity(initial_active.len());
+    let mut any_will_expire = false;
+    let mut predicted_surviving: Vec<Option<ObjRef>> = Vec::new();
+    let mut expiring_types: BTreeSet<u8> = BTreeSet::new();
+    let mut surviving_types: BTreeSet<u8> = BTreeSet::new();
+
+    for raw in &initial_active {
+        let info = parse_active_entry(vm, raw, WHAT)?;
+        if let Some(ty) = info.status_type
+            && usize::from(ty) >= initial_ongoing.len()
+        {
+            return Err(bad(
+                WHAT,
+                format!("StatusEffectType {ty} out of OngoingEffects bounds"),
+            ));
+        }
+        if info.can_spread && info.spread_interval > SPREAD_INTERVAL_EPSILON {
+            return Err(NotYet::not_read(
+                "StatusEffectsComponent::Tick: inter-actor status spreading is not ported",
+                RECORD,
+            )
+            .into());
+        }
+        let (step_dt, expired) = if !info.is_infinite && (info.total_elapsed + delta_time >= info.duration) {
+            (info.duration - info.total_elapsed, true)
+        } else {
+            (delta_time, false)
+        };
+        finite_f32(WHAT, "step_dt", step_dt)?;
+        let next_elapsed = finite_f32(WHAT, "TotalElapsedTime", info.total_elapsed + step_dt)?;
+        let _ = next_elapsed;
+        let next_accum = finite_f32(WHAT, "AccumulatedTime", info.accumulated + step_dt)?;
+
+        // DoT preflight
+        if info.status_def.is_some()
+            && info.does_dot
+            && info.damage_type_def.is_some()
+            && !info.is_infinite
+            && (expired || next_accum > DOT_TICK_INTERVAL)
+        {
+            let dot_damage = finite_f32(WHAT, "dot_damage", next_accum * info.dps)?;
+            if dot_damage > 0.0 {
+                if vm.service::<crate::hit::CombatState>().is_none() {
+                    return Err(NotYet::layer_absent(
+                        "the combat state",
+                        "ow-combat (hit::Pack)",
+                        RECORD,
+                    )
+                    .into());
+                }
+                let owner = initial_owner
+                    .ok_or_else(|| bad(WHAT, "DoT tick requires a non-None Owner"))?;
+                let take_fn = find_loaded_method_strict(vm, owner, "TakeDamage", WHAT)?
+                    .ok_or_else(|| bad(WHAT, format!("{} declares no TakeDamage", path_of(vm, owner))))?;
+                // Pipeline class must be defined in the class table (no cold load).
+                let pipe_ok = vm
+                    .space
+                    .classes
+                    .by_path("WillowGame.WillowDamagePipeline")
+                    .is_some_and(|c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()));
+                if !pipe_ok {
+                    return Err(NotYet::not_read(
+                        "StatusEffectsComponent::Tick: WillowGame.WillowDamagePipeline class is not loaded",
+                        RECORD,
+                    )
+                    .into());
+                }
+                let damage_source = info.damage_source.or_else(|| {
+                    vm.space
+                        .classes
+                        .by_path("WillowGame.WillowDmgSource_StatusEffect")
+                });
+                let pre_args = build_take_damage_args(
+                    vm,
+                    take_fn,
+                    dot_damage,
+                    info.instigator,
+                    damage_source,
+                    info.hit_info.as_ref(),
+                    info.causer,
+                    comp, // placeholder ObjRef for call-entry type validation only
+                );
+                vm.check_call(take_fn, pre_args)?;
+            }
+        }
+
+        if expired {
+            any_will_expire = true;
+            if let Some(ty) = info.status_type {
+                expiring_types.insert(ty);
+            }
+            if has_active_emitters_nonempty {
+                return Err(NotYet::not_read(
+                    "StatusEffectsComponent::Tick: non-empty ActiveEmitters teardown",
+                    RECORD,
+                )
+                .into());
+            }
+            // Preflight OnStatusEffectEnd if declared on comp.
+            if let Some(end_fn) = find_loaded_method_strict(vm, comp, "OnStatusEffectEnd", WHAT)? {
+                vm.check_call(end_fn, vec![raw.clone()])?;
+            }
+            // Preflight OnDurationEnd behaviors.
+            if let Some(Value::Array(ref behs)) = info.on_duration_end {
+                for b in behs.iter() {
+                    if let Value::Object(Some(bo)) = b {
+                        let _ = find_loaded_method_strict(vm, *bo, "ApplyBehavior", WHAT)?;
+                    }
+                }
+            }
+        } else {
+            predicted_surviving.push(info.status_def);
+            if let Some(ty) = info.status_type {
+                surviving_types.insert(ty);
+            }
+        }
+        parsed.push(info);
+    }
+
+    // Preflight last-of-type expiration handlers (RemoveDenStat + skill event 41).
+    let any_last_of_type = expiring_types.iter().any(|ty| !surviving_types.contains(ty));
+    if any_last_of_type {
+        let remove_den_fn = find_loaded_method_strict(vm, comp, "RemoveDenStat", WHAT)?;
+        if remove_den_fn.is_none()
+            && let Some(o) = initial_owner
+            && is_a(vm, o, "WillowGame.WillowAIPawn")?
+            && has_prop(vm, o, "MyWillowMind")?
+            && read_obj(vm, o, "MyWillowMind", WHAT)?.1.is_some()
+        {
+            return Err(NotYet::not_read(
+                "StatusEffectsComponent::Tick: RemoveDenStat on WillowAIPawn den",
+                RECORD,
+            )
+            .into());
+        }
+        if let Some(o) = initial_owner
+            && is_a(vm, o, "Engine.Pawn")?
+            && has_prop(vm, o, "Controller")?
+            && let Some(ctrl) = read_obj(vm, o, "Controller", WHAT)?.1
+        {
+            resident(vm, ctrl)?;
+            if is_a(vm, ctrl, "WillowGame.WillowPlayerController")? {
+                if let Some(get_mgr_fn) = find_loaded_method_strict(vm, ctrl, "GetSkillManager", WHAT)? {
+                    vm.check_call(get_mgr_fn, Vec::new())?;
+                }
+                // Check resident GlobalSkillManager if available via WorldInfo.
+                if let Some(wi) = resolve_world_info(vm, ctrl, WHAT)? {
+                    resident(vm, wi)?;
+                    if has_prop(vm, wi, "Game")?
+                        && let Some(game) = read_obj(vm, wi, "Game", WHAT)?.1
+                    {
+                        resident(vm, game)?;
+                        if is_a(vm, game, "WillowGame.WillowGameInfo")?
+                            && has_prop(vm, game, "GlobalSkillManager")?
+                            && let Some(mgr) = read_obj(vm, game, "GlobalSkillManager", WHAT)?.1
+                        {
+                            resident(vm, mgr)?;
+                            let _ = find_loaded_method_strict(vm, mgr, "NotifySkillEvent", WHAT)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Preflight step 5 (`ReactToPrimaryStatusEffect`) when predicted primary changes.
+    let predicted_primary = predicted_surviving.last().copied().flatten();
+    if predicted_primary != initial_last_primary
+        && let Some(target) = initial_owner_target
+    {
+        let Some(react_fn) = find_loaded_method_strict(vm, target, "ReactToPrimaryStatusEffect", WHAT)? else {
+            return Err(NotYet::not_read(
+                "StatusEffectsComponent::Tick: OwnerTarget.ReactToPrimaryStatusEffect on unsupported target class",
+                RECORD,
+            )
+            .into());
+        };
+        vm.check_call(react_fn, vec![Value::Object(predicted_primary)])?;
+    }
+
+    // Preflight step 6 (`UpdateAudio`) when already scheduled (bUpdateAudio == true).
+    if initial_update_audio {
+        match find_loaded_method_strict(vm, comp, "UpdateAudio", WHAT)? {
+            Some(f) => {
+                vm.check_call(f, Vec::new())?;
+                if vm.function(f).is_some_and(|d| d.is_native()) && !headless_presentation_enabled(vm) {
+                    return Err(NotYet::not_ported(
+                        "StatusEffectsComponent.UpdateAudio: Wwise status-effect audio (enable HeadlessStatusEffectPresentation in Off)",
+                        RECORD,
+                    )
+                    .into());
+                }
+            }
+            None => {
+                if !headless_presentation_enabled(vm) {
+                    return Err(NotYet::not_ported(
+                        "StatusEffectsComponent.UpdateAudio: Wwise status-effect audio (enable HeadlessStatusEffectPresentation in Off)",
+                        RECORD,
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    let _ = any_will_expire;
+
+    // --- Commit phase (exact §2.4 order + LOW-4 early return) ---
+    let before = marks(vm);
+
+    // Step 2: Once-per-type OngoingEffects[type].Duration += DeltaTime.
+    let mut distinct_types: BTreeSet<u8> = BTreeSet::new();
+    for info in &parsed {
+        if let Some(ty) = info.status_type
+            && usize::from(ty) < ONGOING_EFFECT_SLOTS
+        {
+            distinct_types.insert(ty);
+        }
+    }
+    if !distinct_types.is_empty() {
+        let mut ongoing = initial_ongoing;
+        for ty in distinct_types {
+            let slot = &mut ongoing[usize::from(ty)];
+            let (_, cur_dur) = struct_float(vm, slot, "Duration", WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            let next_dur = finite_f32(WHAT, "OngoingEffects.Duration", cur_dur + delta_time)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            set_struct_field(slot, idx_duration, Value::Float(next_dur), WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+        }
+        vm.space
+            .write(comp, PropAddr::scalar(p_ongoing), Value::array(ongoing))
+            .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+    }
+
+    // Step 3: Clear re-entry sentinel.
+    vm.space
+        .write(comp, PropAddr::scalar(p_cleared), Value::Bool(false))
+        .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+
+    // Step 4: Per-entry update loop over live ActiveStatusEffects.
+    let mut idx: usize = 0;
+    loop {
+        let (_, _, mut active) = read_struct_array(vm, comp, "ActiveStatusEffects", WHAT)
+            .map_err(|e| after_counted_writes(vm, before, e))?;
+        if idx >= active.len() {
+            break;
+        }
+        let info = parse_active_entry(vm, &active[idx], WHAT)
+            .map_err(|e| after_counted_writes(vm, before, e))?;
+
+        let (step_dt, expired) = if !info.is_infinite && (info.total_elapsed + delta_time >= info.duration) {
+            (info.duration - info.total_elapsed, true)
+        } else {
+            (delta_time, false)
+        };
+        let next_elapsed = finite_f32(WHAT, "TotalElapsedTime", info.total_elapsed + step_dt)
+            .map_err(|e| after_counted_writes(vm, before, e))?;
+        let next_accum = finite_f32(WHAT, "AccumulatedTime", info.accumulated + step_dt)
+            .map_err(|e| after_counted_writes(vm, before, e))?;
+
+        set_struct_field(&mut active[idx], info.idx_total_elapsed, Value::Float(next_elapsed), WHAT)
+            .map_err(|e| after_counted_writes(vm, before, e))?;
+        set_struct_field(&mut active[idx], info.idx_accumulated, Value::Float(next_accum), WHAT)
+            .map_err(|e| after_counted_writes(vm, before, e))?;
+        vm.space
+            .write(comp, PropAddr::scalar(p_active), Value::array(active))
+            .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+
+        // DoT tick (0.33 s cadence plus final partial tick on expiration).
+        if info.status_def.is_some()
+            && info.does_dot
+            && let Some(dt_def) = info.damage_type_def
+            && !info.is_infinite
+            && (expired || next_accum > DOT_TICK_INTERVAL)
+        {
+            let dot_damage = finite_f32(WHAT, "dot_damage", next_accum * info.dps)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            if dot_damage > 0.0 {
+                let owner = read_obj(vm, comp, "Owner", WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?
+                    .1
+                    .ok_or_else(|| after_counted_writes(vm, before, bad(WHAT, "DoT tick requires non-None Owner")))?;
+                resident(vm, owner).map_err(|e| after_counted_writes(vm, before, e))?;
+                let take_fn = find_loaded_method_strict(vm, owner, "TakeDamage", WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?
+                    .ok_or_else(|| {
+                        after_counted_writes(
+                            vm,
+                            before,
+                            bad(WHAT, format!("{} declares no TakeDamage", path_of(vm, owner))),
+                        )
+                    })?;
+
+                let (_, saved_can_apply) = read_bool(vm, comp, "bCanApplyStatusEffects", WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                vm.space
+                    .write(comp, PropAddr::scalar(p_can_apply), Value::Bool(false))
+                    .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+
+                let pipeline = acquire_pipeline(
+                    vm,
+                    Value::Object(Some(dt_def)),
+                    Value::Object(None),
+                    false,
+                    Value::Object(None),
+                )
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+
+                let damage_source = info.damage_source.or_else(|| {
+                    vm.space
+                        .classes
+                        .by_path("WillowGame.WillowDmgSource_StatusEffect")
+                });
+                let take_args = build_take_damage_args(
+                    vm,
+                    take_fn,
+                    dot_damage,
+                    info.instigator,
+                    damage_source,
+                    info.hit_info.as_ref(),
+                    info.causer,
+                    pipeline,
+                );
+                let call_res = vm.call(take_fn, Some(owner), take_args);
+
+                // Always restore bCanApplyStatusEffects and read summary / release pipeline.
+                let restore_res = vm
+                    .space
+                    .write(comp, PropAddr::scalar(p_can_apply), Value::Bool(saved_can_apply))
+                    .map_err(VmError::from);
+                if let Err(e) = call_res {
+                    let _ = release_pipeline(vm, pipeline);
+                    return Err(after_counted_writes(vm, before, e));
+                }
+                if let Err(e) = restore_res {
+                    let _ = release_pipeline(vm, pipeline);
+                    return Err(after_counted_writes(vm, before, e));
+                }
+
+                // Accumulate DamageDealtToShields and FinalDamage into OngoingEffects[type].
+                if let Some(ty) = info.status_type
+                    && usize::from(ty) < ONGOING_EFFECT_SLOTS
+                    && has_prop(vm, pipeline, "DamageSummary")
+                        .map_err(|e| after_counted_writes(vm, before, e))?
+                {
+                    let (p_sum, d_sum) = prop_decl(vm, pipeline, "DamageSummary", WHAT)
+                        .map_err(|e| after_counted_writes(vm, before, e))?;
+                    if matches!(d_sum.kind, PropKind::Struct(_)) && d_sum.array_dim == 1 {
+                        let sum_val = vm
+                            .space
+                            .read(pipeline, PropAddr::scalar(p_sum))
+                            .map_err(|e| after_counted_writes(vm, before, e.into()))?
+                            .clone();
+                        let s_ty = sum_val
+                            .as_struct()
+                            .map(|s| s.ty)
+                            .ok_or_else(|| after_counted_writes(vm, before, bad(WHAT, "DamageSummary is not a struct")))?;
+                        let dealt_shields = if struct_has_field(vm, s_ty, "DamageDealtToShields") {
+                            struct_float(vm, &sum_val, "DamageDealtToShields", WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?
+                                .1
+                        } else {
+                            0.0
+                        };
+                        let final_damage = if struct_has_field(vm, s_ty, "FinalDamage") {
+                            struct_float(vm, &sum_val, "FinalDamage", WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?
+                                .1
+                        } else {
+                            0.0
+                        };
+                        let (_, _, mut ongoing) = read_struct_array(vm, comp, "OngoingEffects", WHAT)
+                            .map_err(|e| after_counted_writes(vm, before, e))?;
+                        if usize::from(ty) < ongoing.len() {
+                            let slot = &mut ongoing[usize::from(ty)];
+                            let (_, cur_s) = struct_float(vm, slot, "TotalDamageDealtToShields", WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?;
+                            let (_, cur_h) = struct_float(vm, slot, "TotalDamageDealtToHealth", WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?;
+                            let next_s = finite_f32(WHAT, "TotalDamageDealtToShields", cur_s + dealt_shields)
+                                .map_err(|e| after_counted_writes(vm, before, e))?;
+                            let next_h = finite_f32(WHAT, "TotalDamageDealtToHealth", cur_h + final_damage)
+                                .map_err(|e| after_counted_writes(vm, before, e))?;
+                            set_struct_field(slot, idx_shields, Value::Float(next_s), WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?;
+                            set_struct_field(slot, idx_health, Value::Float(next_h), WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?;
+                            vm.space
+                                .write(comp, PropAddr::scalar(p_ongoing), Value::array(ongoing))
+                                .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+                        }
+                    }
+                }
+
+                release_pipeline(vm, pipeline).map_err(|e| after_counted_writes(vm, before, e))?;
+
+                // LOW-4 (commit 672bce4): on owner death/None or bStatusEffectsCleared, return immediately
+                // from StatusEffectsComponent::Tick (skipping remaining entries, step 5, and step 6).
+                if owner_died_or_cleared(vm, comp, WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?
+                {
+                    return Ok(());
+                }
+            }
+
+            // Subtract 0.33 s from AccumulatedTime on live entry.
+            let (_, _, mut active_after) = read_struct_array(vm, comp, "ActiveStatusEffects", WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            if idx < active_after.len() {
+                let (_, cur_acc) = struct_float(vm, &active_after[idx], "AccumulatedTime", WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                let dec_acc = finite_f32(WHAT, "AccumulatedTime", cur_acc - DOT_TICK_INTERVAL)
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                set_struct_field(&mut active_after[idx], info.idx_accumulated, Value::Float(dec_acc), WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                vm.space
+                    .write(comp, PropAddr::scalar(p_active), Value::array(active_after))
+                    .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+            }
+        }
+
+        // Mid-tick spreading check (in case a callback mutated bCanSpread).
+        if info.can_spread && info.spread_interval > SPREAD_INTERVAL_EPSILON {
+            return Err(after_counted_writes(
+                vm,
+                before,
+                NotYet::not_read(
+                    "StatusEffectsComponent::Tick: inter-actor status spreading is not ported",
+                    RECORD,
+                )
+                .into(),
+            ));
+        }
+
+        // Expiration (`expired == true`).
+        if expired {
+            let (_, _, active_now) = read_struct_array(vm, comp, "ActiveStatusEffects", WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            if idx >= active_now.len() {
+                break;
+            }
+            let expiring_entry = active_now[idx].clone();
+
+            // 1. Invoke script OnStatusEffectEnd(entry) when declared.
+            if let Some(end_fn) = find_loaded_method_strict(vm, comp, "OnStatusEffectEnd", WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?
+            {
+                vm.call(end_fn, Some(comp), vec![expiring_entry])
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+            }
+
+            // 2. Run StatusEffectDefinition.OnDurationEnd behaviors with Owner.
+            if let Some(ref end_behaviors) = info.on_duration_end
+                && end_behaviors.elements().is_some_and(|e| !e.is_empty())
+            {
+                let cur_owner = read_obj(vm, comp, "Owner", WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?
+                    .1;
+                ow_behavior::kernel::run::run_behaviors_counted(
+                    vm,
+                    end_behaviors,
+                    cur_owner,
+                    info.instigator,
+                )
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            }
+
+            // 3. Remove entry from ActiveStatusEffects.
+            let (_, _, mut active_rem) = read_struct_array(vm, comp, "ActiveStatusEffects", WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            if idx < active_rem.len() {
+                active_rem.remove(idx);
+                vm.space
+                    .write(comp, PropAddr::scalar(p_active), Value::array(active_rem.clone()))
+                    .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+            }
+
+            // 4. If no remaining entry shares StatusEffectType: RemoveDenStat + skill event 41 (OwnerWPC, OwnerWPC).
+            if let (Some(def), Some(ty)) = (info.status_def, info.status_type) {
+                let mut still_has_type = false;
+                for rem in &active_rem {
+                    let (_, rem_def) = struct_obj(vm, rem, "StatusEffectDefinition", WHAT)
+                        .map_err(|e| after_counted_writes(vm, before, e))?;
+                    if let Some(rd) = rem_def {
+                        resident(vm, rd).map_err(|e| after_counted_writes(vm, before, e))?;
+                        if read_byte(vm, rd, "StatusEffectType", WHAT)
+                            .map_err(|e| after_counted_writes(vm, before, e))?
+                            .1
+                            == ty
+                        {
+                            still_has_type = true;
+                            break;
+                        }
+                    }
+                }
+                if !still_has_type {
+                    if let Some(rem_den_fn) = find_loaded_method_strict(vm, comp, "RemoveDenStat", WHAT)
+                        .map_err(|e| after_counted_writes(vm, before, e))?
+                    {
+                        vm.call(rem_den_fn, Some(comp), vec![Value::Byte(ty)])
+                            .map_err(|e| after_counted_writes(vm, before, e))?;
+                    }
+                    let cur_owner = read_obj(vm, comp, "Owner", WHAT)
+                        .map_err(|e| after_counted_writes(vm, before, e))?
+                        .1;
+                    if let Some(o) = cur_owner {
+                        resident(vm, o).map_err(|e| after_counted_writes(vm, before, e))?;
+                        if is_a(vm, o, "Engine.Pawn")
+                            .map_err(|e| after_counted_writes(vm, before, e))?
+                            && has_prop(vm, o, "Controller")
+                                .map_err(|e| after_counted_writes(vm, before, e))?
+                            && let Some(ctrl) = read_obj(vm, o, "Controller", WHAT)
+                                .map_err(|e| after_counted_writes(vm, before, e))?
+                                .1
+                        {
+                            resident(vm, ctrl).map_err(|e| after_counted_writes(vm, before, e))?;
+                            if is_a(vm, ctrl, "WillowGame.WillowPlayerController")
+                                .map_err(|e| after_counted_writes(vm, before, e))?
+                                && let Some(mgr) = resolve_owner_skill_manager(vm, ctrl, WHAT)
+                                    .map_err(|e| after_counted_writes(vm, before, e))?
+                            {
+                                // Natural expiration passes OwnerWPC as BOTH EventInstigator and EventRecipient (§2.4).
+                                if let Some(notify_fn) =
+                                    find_loaded_method_strict(vm, mgr, "NotifySkillEvent", WHAT)
+                                        .map_err(|e| after_counted_writes(vm, before, e))?
+                                {
+                                    let args = build_notify_skill_event_args(
+                                        vm,
+                                        notify_fn,
+                                        SKILL_EVENT_STATUS_EFFECT_TYPE_END,
+                                        Some(ctrl),
+                                        Some(ctrl),
+                                        Some(def),
+                                    );
+                                    vm.call(notify_fn, Some(mgr), args)
+                                        .map_err(|e| after_counted_writes(vm, before, e))?;
+                                } else {
+                                    crate::skill_event::notify_skill_event(
+                                        vm,
+                                        mgr,
+                                        SKILL_EVENT_STATUS_EFFECT_TYPE_END,
+                                        Some(ctrl),
+                                        false,
+                                    )
+                                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Do not increment `idx`; next element shifted into `idx`.
+        } else {
+            idx += 1;
+        }
+    }
+
+    // Step 5: `LastPrimaryStatusEffect` tail-entry priority & ReactToPrimaryStatusEffect on change.
+    let (_, _, final_active) = read_struct_array(vm, comp, "ActiveStatusEffects", WHAT)
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+    let new_primary = if let Some(last) = final_active.last() {
+        struct_obj(vm, last, "StatusEffectDefinition", WHAT)
+            .map_err(|e| after_counted_writes(vm, before, e))?
+            .1
+    } else {
+        None
+    };
+    let (_, current_last_primary) = read_obj(vm, comp, "LastPrimaryStatusEffect", WHAT)
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+    if new_primary != current_last_primary {
+        vm.space
+            .write(comp, PropAddr::scalar(p_last_primary), Value::Object(new_primary))
+            .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+        let target = if has_prop(vm, comp, "OwnerTarget")
+            .map_err(|e| after_counted_writes(vm, before, e))?
+        {
+            read_obj_or_iface(vm, comp, "OwnerTarget", WHAT)
+                .map_err(|e| after_counted_writes(vm, before, e))?
+                .1
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            resident(vm, target).map_err(|e| after_counted_writes(vm, before, e))?;
+            let Some(react_fn) =
+                find_loaded_method_strict(vm, target, "ReactToPrimaryStatusEffect", WHAT)
+                    .map_err(|e| after_counted_writes(vm, before, e))?
+            else {
+                return Err(after_counted_writes(
+                    vm,
+                    before,
+                    NotYet::not_read(
+                        "StatusEffectsComponent::Tick: OwnerTarget.ReactToPrimaryStatusEffect on unsupported target class",
+                        RECORD,
+                    )
+                    .into(),
+                ));
+            };
+            vm.call(react_fn, Some(target), vec![Value::Object(new_primary)])
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+        }
+    }
+
+    // Step 6: Audio update when bUpdateAudio is true.
+    let (_, need_audio) = read_bool(vm, comp, "bUpdateAudio", WHAT)
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+    if need_audio {
+        match find_loaded_method_strict(vm, comp, "UpdateAudio", WHAT)
+            .map_err(|e| after_counted_writes(vm, before, e))?
+        {
+            Some(audio_fn) => {
+                vm.call(audio_fn, Some(comp), Vec::new())
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+            }
+            None => {
+                update_audio_inner(vm, comp).map_err(|e| after_counted_writes(vm, before, e))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hub Ruling 1 (decision 2026-12-04-17): Explicit headless status-effect presentation stand-ins (Off only)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn get_emitter_for_socket_region(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.GetEmitterForSocketRegion";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !headless_presentation_enabled(c.vm) {
+        return Err(NotYet::not_ported(
+            "StatusEffectsComponent.GetEmitterForSocketRegion: particle emitter lookup (enable HeadlessStatusEffectPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    c.vm.log.push(GET_EMITTER_HEADLESS_LINE.to_string());
+    Ok(Value::Object(None))
+}
+
+fn emitter_update_effect(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectReplicatedEmitter.UpdateEffect";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !headless_presentation_enabled(c.vm) {
+        return Err(NotYet::not_ported(
+            "StatusEffectReplicatedEmitter.UpdateEffect: particle effect update (enable HeadlessStatusEffectPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    c.vm.log.push(EMITTER_UPDATE_EFFECT_HEADLESS_LINE.to_string());
+    Ok(Value::None)
+}
+
+fn update_body_consumption_percent(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.UpdateBodyConsumptionPercent";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !headless_presentation_enabled(c.vm) {
+        return Err(NotYet::not_ported(
+            "StatusEffectsComponent.UpdateBodyConsumptionPercent: body material update (enable HeadlessStatusEffectPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    c.vm.log.push(UPDATE_BODY_CONSUMPTION_HEADLESS_LINE.to_string());
+    Ok(Value::None)
+}
+
+fn update_audio_inner(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    const WHAT: &str = "StatusEffectsComponent.UpdateAudio";
+    resident(vm, me)?;
+    let (p_audio, _) = read_bool(vm, me, "bUpdateAudio", WHAT)?;
+    check_write(vm, me, p_audio, &Value::Bool(false), WHAT)?;
+    if !headless_presentation_enabled(vm) {
+        return Err(NotYet::not_ported(
+            "StatusEffectsComponent.UpdateAudio: Wwise status-effect audio (enable HeadlessStatusEffectPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    vm.space.write(me, PropAddr::scalar(p_audio), Value::Bool(false))?;
+    vm.log.push(UPDATE_AUDIO_HEADLESS_LINE.to_string());
+    Ok(())
+}
+
+fn update_audio(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.UpdateAudio";
+    let me = this(c, WHAT)?;
+    update_audio_inner(c.vm, me)?;
+    Ok(Value::None)
+}
+
+fn start_effect_sound(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.StartEffectSound";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !headless_presentation_enabled(c.vm) {
+        return Err(NotYet::not_ported(
+            "StatusEffectsComponent.StartEffectSound: Wwise sound start (enable HeadlessStatusEffectPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    c.vm.log.push(START_EFFECT_SOUND_HEADLESS_LINE.to_string());
+    Ok(Value::None)
+}
+
+fn stop_effect_sound(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.StopEffectSound";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !headless_presentation_enabled(c.vm) {
+        return Err(NotYet::not_ported(
+            "StatusEffectsComponent.StopEffectSound: Wwise sound stop (enable HeadlessStatusEffectPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    c.vm.log.push(STOP_EFFECT_SOUND_HEADLESS_LINE.to_string());
+    Ok(Value::None)
+}
+
+#[cfg(test)]
+#[path = "status_effects_tests.rs"]
+mod tests;

@@ -41,4 +41,5 @@ pub mod spawn_balance;
 pub mod starting_values;
 pub mod spawn_positions;
 pub mod stance;
+pub mod status_effects;
 pub mod xp;
