@@ -605,8 +605,9 @@ pub fn set_current(vm: &mut Vm, pool: ObjRef, value: f32) -> Result<(), VmError>
 }
 
 /// Off mode: `NotYet` for an authoritative pool whose class is not one of the [`KNOWN_HOOK_CLASSES`] (the hook
-/// `SetCurrentValue` ends with). Reference mode skips every hook, as the C++.
-fn current_hook_refusal(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
+/// `SetCurrentValue` ends with). Reference mode skips every hook, as the C++. Public so a caller can check it before it
+/// writes anything ahead of [`set_current`] (ow-combat's shield stage, review r1 of #822). Reads only.
+pub fn current_hook_refusal(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off || !flag(&vm.space, pool, "bIsAuthoritative")? {
         return Ok(());
     }

@@ -5,19 +5,27 @@
 //! stage rules of NATIVE_DAMAGE_DEATH.md section 1 (stages 10 and 15) and NATIVE_DOWN_TIMERS.md (the protection timer's
 //! fields), alone; this lane did not read the executable. **UNVERIFIED in the running game.**
 //!
-//! **Stage 10** ([`plan_shield`], reads only): a victim whose `ShieldArmor` (a pool reference, declared) resolves to a
-//! resident pool with `CurrentValue` above 0, and a damage that is not healing. The effective shield damage is the damage
-//! times the damage type's `ShieldDamageModifier` (an initialization data value, evaluated with the instigator) times the
-//! pawn damage-type modifier (`damage::resistance`, with its own Off refusal); the shield absorbs
-//! `min(effective, shield)`; `DamageDealtToShields` is that; the damage that carries on is `(effective - absorbed) /
-//! factor` (0 for a factor not above 0); `ShieldReduction` is the difference. Decided in the plan, before anything of
-//! either stage is written:
+//! **Stage 10** ([`plan_shield`], reads only, loads nothing): a victim whose `ShieldArmor` (a pool reference, declared)
+//! resolves to a resident pool with `CurrentValue` above 0, and a damage that is not healing. The resolve is the pools
+//! rule's with the residency checks first ([`resolve_resident`]: the manager, then the slot's pool before its `PoolGUID`
+//! is read). A reference that resolves to no pool falls back to the victim's `ShieldVar` (an int, declared): above 0 is
+//! [`SHIELD_VAR`] (`NotRead`), else the stage does not apply. The effective shield damage is the damage times the damage
+//! type's `ShieldDamageModifier` times the pawn damage-type modifier (`damage::resistance`, with its own Off refusal).
+//! The modifier is an initialization data value, taken here only as a constant (`BaseValueConstant` ×
+//! `BaseValueScaleConstant`, no attribute, no initialization definition); anything else is [`SHIELD_FACTOR`]
+//! (`NotRead`), because evaluating it may load, write a resolver or draw. The shield absorbs `min(effective, shield)`;
+//! `DamageDealtToShields` is that; the damage that carries on is `(effective - absorbed) / factor` (0 for a factor not
+//! above 0); `ShieldReduction` is the difference. Every input and computed number must be finite, else
+//! `VmError::Script`. With anything absorbed, the pool write is checked here too ([`commit_shield`]'s preflight: the
+//! slots it writes declared, the current-value hook, the resource definition and the world time readable without a
+//! load). Decided in the plan, before anything of either stage is written:
 //! - a player instigator (its controller's damage-number notification and the shield-penetration roll): [`NOTIFY`];
 //! - a shield that would reach 0: [`DEPLETED`] (`OnShieldDepleted`);
 //! - any damage absorbed: [`TRACKER`], because the victim's recent-damage record of the shield side names a tracker
-//!   field the note does not name.
+//!   field the note does not name (kept `NotRead` by the hub's ruling on review r1 of #822).
 //!
-//! The pool's new value is written by [`commit_shield`] at the end of the pass, after stage 15's decision.
+//! The pool's new value is written by [`commit_shield`] at the end of the pass, after stage 15's decision, and only when
+//! something was absorbed (a zero-factor hit writes nothing).
 //!
 //! **Stage 15** ([`protection`], reads only): a `WillowPlayerPawn` victim hit by an AI instigator. The globals
 //! definition resident (else `NotRead`), its three protection-timer fields declared as floats. With the timer not active
@@ -28,11 +36,13 @@
 use ow_core::NotYet;
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
+use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
+use ow_world::pools::PoolRef;
 
 use crate::combat_music::{bad, is_a, object, read};
-use crate::links34_tail::{boolean, float, resident};
+use crate::links34_tail::{boolean, finite, float, resident};
 
 /// The record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_LINKS_3_4_TAIL.md (section 9); NATIVE_DAMAGE_DEATH.md stages 10 and 15";
@@ -41,9 +51,14 @@ pub const DEPLETED: &str = "AdjustDamage stage 10: the shield-depleted handler (
 pub const TRACKER: &str =
     "AdjustDamage stage 10: the victim's recent-damage record of the shield side (the tracker field is not named)";
 pub const TIMER_START: &str = "AdjustDamage stage 15: the protection timer's start (EnableProtectionTimer)";
+pub const SHIELD_FACTOR: &str = "AdjustDamage stage 10: the damage type's ShieldDamageModifier beyond a constant (an \
+     attribute or initialization definition, whose evaluation may load, write a resolver or draw)";
+pub const SHIELD_VAR: &str =
+    "AdjustDamage stage 10: a shield held in ShieldVar with no pool (the stage's rule for it is not read)";
 const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
 
 /// Stage 10's numbers: the pool, its new value, and the damage that carries on.
+#[derive(Debug)]
 pub struct ShieldPlan {
     pub pool: ObjRef,
     pub new_value: f32,
@@ -51,11 +66,76 @@ pub struct ShieldPlan {
     pub carry: f32,
 }
 
+/// The pool a reference names, resolved loading nothing (review r1 of #822, item 1): the pools rule's resolve
+/// (`ow_world::pools::resolve`: the manager's slot holds a pool whose `PoolGUID` is the reference's), with the manager
+/// resident before its slot is read and the slot's pool resident before its `PoolGUID` is read, else `NotRead`. Reads
+/// only.
+pub(crate) fn resolve_resident(vm: &Vm, r: PoolRef) -> Result<Option<ObjRef>, VmError> {
+    let Some(manager) = r.manager else { return Ok(None) };
+    resident(vm, manager)?;
+    if r.index >= ow_world::pools::POOL_SLOTS {
+        return Ok(None);
+    }
+    let Some(pool) = ow_world::pools::slot(&vm.space, manager, r.index)? else { return Ok(None) };
+    resident(vm, pool)?;
+    let guid = match read(vm, pool, "PoolGUID", WHAT)? {
+        (Value::Byte(b), PropKind::Byte { .. }) => b,
+        (_, kind) => return Err(bad(WHAT, format!("PoolGUID is declared as {kind:?}, not a byte"))),
+    };
+    Ok((guid == r.guid).then_some(pool))
+}
+
+/// The damage type's `ShieldDamageModifier` as a constant (module documentation): declared as a struct, else
+/// `VmError::Script`; an attribute or initialization definition in it is [`SHIELD_FACTOR`]. Reads only, loads nothing.
+fn shield_factor(vm: &Vm, t: ObjRef) -> Result<f32, VmError> {
+    let (data, kind) = read(vm, t, "ShieldDamageModifier", WHAT)?;
+    if !matches!(kind, PropKind::Struct(_)) {
+        return Err(bad(WHAT, "ShieldDamageModifier is not declared as a struct"));
+    }
+    let init = ow_attr::eval::init_data(&vm.space, &data)?;
+    if init.base_value_attribute.is_some() || init.initialization_definition.is_some() {
+        return Err(NotYet::not_read(SHIELD_FACTOR, RECORD).into());
+    }
+    finite(WHAT, "ShieldDamageModifier", init.base_value_constant * init.base_value_scale_constant)
+}
+
+/// What [`commit_shield`] needs, checked before anything is written (review r1 of #822, item 2): the pool's slots it
+/// reads and writes declared with their kinds; for an authoritative pool, its current-value hook
+/// (`ow_world::pools::current_hook_refusal`), its resource definition and that definition's resource resident (the
+/// setter reads `bIntegerOnlyUpdates` through them, loading what is cold), `RateRemainder` declared for an integer-only
+/// resource, and the world info resident with its `TimeSeconds` a float. Reads only.
+fn preflight_commit(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
+    for name in ["CurrentValue", "MaxValue", "MinValue", "PoolIdleDelayStartTime"] {
+        float(vm, pool, name, WHAT)?;
+    }
+    if !boolean(vm, pool, "bIsAuthoritative", WHAT)? {
+        return Ok(());
+    }
+    ow_world::pools::current_hook_refusal(vm, pool)?;
+    if let Some(definition) = object(vm, pool, "Definition", WHAT)? {
+        resident(vm, definition)?;
+        if let Some(resource) = object(vm, definition, "Resource", WHAT)? {
+            resident(vm, resource)?;
+            if boolean(vm, resource, "bIntegerOnlyUpdates", WHAT)? {
+                float(vm, pool, "RateRemainder", WHAT)?;
+            }
+        }
+    }
+    let info = match vm.service::<ow_world::actors::Actors>() {
+        Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
+        None => None,
+    };
+    if let Some(info) = info {
+        resident(vm, info)?;
+        float(vm, info, "TimeSeconds", WHAT)?;
+    }
+    Ok(())
+}
+
 /// Stage 10's plan (module documentation); `Ok(None)` when the stage does not apply. Reads only.
 pub fn plan_shield(
     vm: &mut Vm,
     victim: ObjRef,
-    instigator: Option<ObjRef>,
     player_instigator: bool,
     type_definition: Option<ObjRef>,
     damage: f32,
@@ -66,15 +146,22 @@ pub fn plan_shield(
         return Err(bad(WHAT, "ShieldArmor is not declared as a struct"));
     }
     let r = ow_world::pools::read_ref(&vm.space, &reference)?;
-    if let Some(manager) = r.manager {
-        resident(vm, manager)?;
-    }
-    let (_, Some(pool)) = ow_world::pools::resolve(&vm.space, r)? else { return Ok(None) };
-    resident(vm, pool)?;
-    let shield = float(vm, pool, "CurrentValue", WHAT)?;
+    let Some(pool) = resolve_resident(vm, r)? else {
+        // The plain field the shield getters fall back to (review r1 of #822, item 4).
+        let var = match read(vm, victim, "ShieldVar", WHAT)? {
+            (Value::Int(i), PropKind::Int) => i,
+            (_, kind) => return Err(bad(WHAT, format!("ShieldVar is declared as {kind:?}, not an int"))),
+        };
+        if var > 0 {
+            return Err(NotYet::not_read(SHIELD_VAR, RECORD).into());
+        }
+        return Ok(None);
+    };
+    let shield = finite(WHAT, "the shield pool's CurrentValue", float(vm, pool, "CurrentValue", WHAT)?)?;
     if shield <= 0.0 {
         return Ok(None);
     }
+    let damage = finite(WHAT, "the damage", damage)?;
     if let Some(t) = type_definition {
         resident(vm, t)?;
         if crate::link34::is_healing(vm, t)? {
@@ -85,23 +172,20 @@ pub fn plan_shield(
         return Err(NotYet::not_read(NOTIFY, RECORD).into());
     }
     let factor = match type_definition {
-        Some(t) => {
-            let (_, kind) = read(vm, t, "ShieldDamageModifier", WHAT)?;
-            if !matches!(kind, PropKind::Struct(_)) {
-                return Err(bad(WHAT, "ShieldDamageModifier is not declared as a struct"));
-            }
-            crate::damage::surface_modifier(vm, t, 3, instigator)?
-        }
+        Some(t) => shield_factor(vm, t)?,
         None => 1.0,
     };
     let pawn_modifier = match type_definition {
-        Some(t) => crate::damage::resistance(vm, victim, t)?,
+        Some(t) => finite(WHAT, "the pawn damage-type modifier", crate::damage::resistance(vm, victim, t)?)?,
         None => 1.0,
     };
-    let effective = damage * factor * pawn_modifier;
+    let effective = finite(WHAT, "the effective shield damage", damage * factor * pawn_modifier)?;
     let absorbed = effective.min(shield);
-    let new_value = shield - absorbed;
-    let carry = if factor > 0.0 { (effective - absorbed) / factor } else { 0.0 };
+    let new_value = finite(WHAT, "the new shield value", shield - absorbed)?;
+    let carry = finite(WHAT, "the carried damage", if factor > 0.0 { (effective - absorbed) / factor } else { 0.0 })?;
+    if absorbed != 0.0 {
+        preflight_commit(vm, pool)?;
+    }
     if new_value <= 0.0 {
         return Err(NotYet::not_read(DEPLETED, RECORD).into());
     }
@@ -111,8 +195,14 @@ pub fn plan_shield(
     Ok(Some(ShieldPlan { pool, new_value, absorbed, carry }))
 }
 
-/// Stage 10's write: the pool's new value (the pools rule's setter).
+/// Stage 10's write: the pool's new value (the pools rule's setter), checked by the plan and again before writing
+/// ([`preflight_commit`]). Nothing when nothing was absorbed (review r1 of #822, item 2): a zero-factor hit leaves the
+/// pool as it was.
 pub fn commit_shield(vm: &mut Vm, plan: &ShieldPlan) -> Result<(), VmError> {
+    if plan.absorbed == 0.0 {
+        return Ok(());
+    }
+    preflight_commit(vm, plan.pool)?;
     ow_world::pools::set_current(vm, plan.pool, plan.new_value)
 }
 
@@ -140,19 +230,36 @@ pub fn protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_health:
     if !is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
         return Ok(damage);
     }
+    let damage = finite(WHAT, "the damage", damage)?;
+    let health = finite(WHAT, "the victim's health", health)?;
+    let max_health = finite(WHAT, "the victim's maximum health", max_health)?;
     let definition = globals_definition(vm)?;
-    let threshold = float(vm, definition, "ProtectionTimerThreshold", WHAT)?;
-    float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct", WHAT)?;
-    float(vm, definition, "ProtectionTimerDurationInSeconds", WHAT)?;
+    let threshold = finite(WHAT, "ProtectionTimerThreshold", float(vm, definition, "ProtectionTimerThreshold", WHAT)?)?;
+    finite(
+        WHAT,
+        "ProtectionTimerMaintainedMaxHealthPct",
+        float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct", WHAT)?,
+    )?;
+    finite(
+        WHAT,
+        "ProtectionTimerDurationInSeconds",
+        float(vm, definition, "ProtectionTimerDurationInSeconds", WHAT)?,
+    )?;
+    let remaining = finite(WHAT, "the post-hit health", health - damage)?;
     if !boolean(vm, victim, "bIsProtectionTimerActive", WHAT)? {
-        if health - damage < max_health * threshold {
+        let cutoff = finite(WHAT, "the protection timer threshold health", max_health * threshold)?;
+        if remaining < cutoff {
             return Err(NotYet::not_read(TIMER_START, RECORD).into());
         }
         return Ok(damage);
     }
-    let floor = float(vm, victim, "MinimumHealthMaintainedByProtectionTimer", WHAT)?;
-    if health - damage < floor {
-        return Ok((health - floor).max(0.0));
+    let floor = finite(
+        WHAT,
+        "MinimumHealthMaintainedByProtectionTimer",
+        float(vm, victim, "MinimumHealthMaintainedByProtectionTimer", WHAT)?,
+    )?;
+    if remaining < floor {
+        return Ok(finite(WHAT, "the capped damage", health - floor)?.max(0.0));
     }
     Ok(damage)
 }

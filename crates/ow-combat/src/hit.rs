@@ -114,7 +114,7 @@ pub struct CombatState {
     /// The pool of pipeline objects (NATIVE_COMBAT_GROUNDWORK.md section 3.1) and whether each is in use.
     pipelines: Vec<(ObjRef, bool)>,
     /// `GD_Globals.General.Globals`, found on first use.
-    globals: Option<ObjRef>,
+    pub(crate) globals: Option<ObjRef>,
     /// Stock objects by path (damage types), loaded once.
     by_path: DetMap<String, ObjRef>,
     /// AI component -> the reasons of its demigod holds (the Reference stand-in; Off keeps `DemigodHolds`).

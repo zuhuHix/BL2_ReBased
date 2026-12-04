@@ -31,7 +31,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use crate::combat_music::{bad, is_a, member, object, path, read};
-use crate::links34_tail::{boolean, float, resident};
+use crate::links34_tail::{boolean, finite, float, resident};
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_LINKS_3_4_TAIL.md (section 4)";
@@ -129,8 +129,8 @@ fn region(vm: &Vm, r: ObjRef) -> Result<Region, VmError> {
     Ok(Region {
         scale_health: boolean(vm, r, "bScaleHealthWithAttribute", WHAT)?,
         independent: boolean(vm, r, "bUseIndependentHealth", WHAT)?,
-        owner_percent: float(vm, r, "OwnerHealthPercent", WHAT)?,
-        limit: float(vm, r, "PercentOfMaxHealthLimit", WHAT)?,
+        owner_percent: finite(WHAT, "OwnerHealthPercent", float(vm, r, "OwnerHealthPercent", WHAT)?)?,
+        limit: finite(WHAT, "PercentOfMaxHealthLimit", float(vm, r, "PercentOfMaxHealthLimit", WHAT)?)?,
         allowed: objects(vm, r, "AllowedDamageTypes")?,
         reactions,
         healing_len: healing.len(),
@@ -140,16 +140,16 @@ fn region(vm: &Vm, r: ObjRef) -> Result<Region, VmError> {
     })
 }
 
-/// What the commit writes.
-struct Plan {
+/// What the commit writes (returned by [`plan_cap`] and written by [`commit_cap`]).
+pub struct CapPlan {
     helper: ObjRef,
     list: Vec<Value>,
-    d: f32,
+    pub d: f32,
 }
 
 /// The plan (module documentation). Reads only; `Ok(None)` is "nothing" (`D` unchanged, nothing written).
 #[allow(clippy::too_many_arguments)]
-fn plan(
+pub fn plan_cap(
     vm: &Vm,
     victim: ObjRef,
     r: ObjRef,
@@ -158,7 +158,7 @@ fn plan(
     d: f32,
     health: f32,
     max_health: f32,
-) -> Result<Option<Plan>, VmError> {
+) -> Result<Option<CapPlan>, VmError> {
     resident(vm, r)?;
     if !boolean(vm, r, "bTrackDamage", WHAT)? {
         return Ok(None);
@@ -205,8 +205,12 @@ fn plan(
         }
     };
     let record = list[at].clone();
-    let damage0 = m_float(vm, &record, "Damage")?;
-    let recent0 = m_float(vm, &record, "RecentDamage")?;
+    // Every number finite before it is compared or written (review r1 of #822, item 5).
+    let d = finite(WHAT, "the damage", d)?;
+    let health = finite(WHAT, "the owner's health", health)?;
+    let max_health = finite(WHAT, "the owner's maximum health", max_health)?;
+    let damage0 = finite(WHAT, "the record's Damage", m_float(vm, &record, "Damage")?)?;
+    let recent0 = finite(WHAT, "the record's RecentDamage", m_float(vm, &record, "RecentDamage")?)?;
     let gored = m_bool(vm, &record, "bHasGored")?;
     let last = m_floats(vm, &record, "LastPctHealthForRunDamageTriggeredBehaviors")?;
     m_floats(vm, &record, "LastPctHealthForRunHealingTriggeredBehaviors")?;
@@ -215,7 +219,9 @@ fn plan(
     if reg.scale_health {
         let (v, kind) = read(vm, victim, "HitRegionHealthScaleAttribute", WHAT)?;
         match (v, kind) {
-            (Value::Float(s), PropKind::Float | PropKind::FloatAttribute) => m *= s,
+            (Value::Float(s), PropKind::Float | PropKind::FloatAttribute) => {
+                m *= finite(WHAT, "HitRegionHealthScaleAttribute", s)?;
+            }
             (_, kind) => return Err(bad(WHAT, format!("HitRegionHealthScaleAttribute is declared as {kind:?}, not a float"))),
         }
     }
@@ -224,8 +230,9 @@ fn plan(
     } else if reg.limit > 0.0 {
         m *= reg.limit;
     }
+    let m = finite(WHAT, "the region's share of the health", m)?;
     // 4 to 7.
-    let mut left = m - damage0;
+    let mut left = finite(WHAT, "the remaining region damage", m - damage0)?;
     let unlimited = !reg.independent && reg.limit == 0.0;
     let mut d = d;
     if gored && recent0 == 0.0 && !unlimited {
@@ -233,7 +240,7 @@ fn plan(
     }
     if !reg.independent && m > 0.0 && reg.limit > 0.0 {
         if left > 0.01 {
-            if left - d <= 0.01 {
+            if finite(WHAT, "the remaining region damage after the hit", left - d)? <= 0.01 {
                 d = left;
             }
         } else {
@@ -245,22 +252,26 @@ fn plan(
     }
     // 9. The bookkeeping, the reactions and the region's death.
     if m > 0.0 {
-        let before = 1.0 - left / m;
-        let damage1 = damage0 + d;
-        let recent1 = recent0 + d;
-        left -= d;
-        let after = 1.0 - left / m;
-        let dies = health - d < 0.01;
+        let before = finite(WHAT, "the region's fraction before the hit", 1.0 - left / m)?;
+        let damage1 = finite(WHAT, "the record's new Damage", damage0 + d)?;
+        let recent1 = finite(WHAT, "the record's new RecentDamage", recent0 + d)?;
+        left = finite(WHAT, "the remaining region damage after the hit", left - d)?;
+        let after = finite(WHAT, "the region's fraction after the hit", 1.0 - left / m)?;
+        let dies = finite(WHAT, "the owner's remaining health", health - d)? < 0.01;
         for (i, reaction) in reg.reactions.iter().enumerate() {
             let only_death = m_bool(vm, reaction, "bOnlyTriggeredOnOwnerDeath")?;
-            let trigger = m_float(vm, reaction, "PercentOfHealthTrigger")?;
+            let trigger = finite(WHAT, "PercentOfHealthTrigger", m_float(vm, reaction, "PercentOfHealthTrigger")?)?;
             let threshold = m_bool(vm, reaction, "bDamageThreshold")?;
             let repeatable = m_bool(vm, reaction, "bRepeatableEvent")?;
             m_array_len(vm, reaction, "DamageTriggers")?;
             if only_death && !dies {
                 continue;
             }
-            let previous = last.get(i).copied().unwrap_or(0.0);
+            let previous = finite(
+                WHAT,
+                "LastPctHealthForRunDamageTriggeredBehaviors",
+                last.get(i).copied().unwrap_or(0.0),
+            )?;
             if trigger <= after && (before < trigger || !threshold) && (previous == 0.0 || repeatable) {
                 return Err(NotYet::not_read(format!("{BEHAVIORS} (a damage reaction that would fire)"), RECORD).into());
             }
@@ -294,7 +305,15 @@ fn plan(
         }
         d = 0.0;
     }
-    Ok(Some(Plan { helper, list, d }))
+    Ok(Some(CapPlan { helper, list, d }))
+}
+
+/// Writes [`plan_cap`]'s record list onto the victim's hit-region helper.
+pub fn commit_cap(vm: &mut Vm, p: CapPlan) -> Result<(), VmError> {
+    let class = vm.space.heap.get(p.helper)?.class;
+    let prop = vm.space.prop(class, "HitRegionDamageList").ok_or_else(|| bad(WHAT, "no HitRegionDamageList"))?;
+    vm.space.write(p.helper, PropAddr::scalar(prop), Value::array(p.list))?;
+    Ok(())
 }
 
 /// Stage 13 for a hit on `victim` in region `r` (module documentation): the capped damage. Off only (the caller's).
@@ -309,11 +328,10 @@ pub fn cap(
     health: f32,
     max_health: f32,
 ) -> Result<f32, VmError> {
-    let Some(p) = plan(vm, victim, r, instigator, type_definition, d, health, max_health)? else { return Ok(d) };
-    let class = vm.space.heap.get(p.helper)?.class;
-    let prop = vm.space.prop(class, "HitRegionDamageList").ok_or_else(|| bad(WHAT, "no HitRegionDamageList"))?;
-    vm.space.write(p.helper, PropAddr::scalar(prop), Value::array(p.list))?;
-    Ok(p.d)
+    let Some(p) = plan_cap(vm, victim, r, instigator, type_definition, d, health, max_health)? else { return Ok(d) };
+    let out = p.d;
+    commit_cap(vm, p)?;
+    Ok(out)
 }
 
 #[cfg(test)]

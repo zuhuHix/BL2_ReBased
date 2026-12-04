@@ -2797,13 +2797,12 @@ impl MissionScript {
             bind(vm, path, self.native(path, body))?;
         }
         if self.inner.state.borrow().dialog_component.is_some() {
-            const DIALOG: [(&str, Body); 2] = [
-                ("WillowGame.WillowDialogGlobalsDefinition.Get", MissionScript::n_dialog_globals),
-                ("GearboxFramework.GearboxDialogComponent.TriggerEvent", MissionScript::n_trigger_event),
-            ];
-            for (path, body) in DIALOG {
-                bind(vm, path, self.native(path, body))?;
-            }
+            // `Get` has one owner, ow-combat's (review r1 of #822, item 8): the bridge routes its body there, so a
+            // combat world registered first keeps working and this body answers.
+            let path = "WillowGame.WillowDialogGlobalsDefinition.Get";
+            ow_combat::links34_tail::route_dialog_globals(vm, self.native(path, MissionScript::n_dialog_globals))?;
+            let path = "GearboxFramework.GearboxDialogComponent.TriggerEvent";
+            bind(vm, path, self.native(path, MissionScript::n_trigger_event))?;
         }
         // The client RPC that opens a movie is presentation: not run, reported (the host answers it).
         let path = "WillowGame.WillowPlayerController.ClientGFxPlayMovie";

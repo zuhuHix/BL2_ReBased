@@ -181,7 +181,7 @@ fn get_display_name_at_grade_by_its_own_playthrough_source() {
     assert!(not_read(display_name(&mut x.vm, other)).starts_with(OTHER_BALANCE));
 }
 
-// Test 3.
+// Test 3, with review r1 of #822, item 7: `PlayerStats` None is nothing before the globals are looked at.
 #[test]
 fn notify_killed_enemy_s_gates() {
     let mut x = fx();
@@ -189,20 +189,22 @@ fn notify_killed_enemy_s_gates() {
     let controller = x.make("WillowGame.WillowPlayerController");
     let info = x.make("Engine.WorldInfo");
     x.set(controller, "WorldInfo", Value::Object(Some(info)));
-    // No globals definition yet: its first load, NotRead.
+    // PlayerStats None: nothing, even with the globals cold (no definition yet, then a lazy one).
     let before = x.marks();
-    assert_eq!(not_read(notify_killed_enemy(&x.vm, controller)), DEFINITION_COLD);
-    // A definition not built (a stand-in short of its slots): NotRead naming it.
+    notify_killed_enemy(&x.vm, controller).unwrap();
     let lazy = x.lazy("WillowGame.GlobalsDefinition");
     x.set(globals, "TheGlobalsDefinition", Value::Object(Some(lazy)));
-    assert!(not_read(notify_killed_enemy(&x.vm, controller)).contains("WillowGame.GlobalsDefinition"));
-    assert_eq!((x.marks().1, x.marks().2), (before.1, before.2), "nothing drawn or loaded");
-    let definition = x.make("WillowGame.GlobalsDefinition");
-    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(definition)));
-    // PlayerStats None: nothing; set: NotRead; nothing written either way.
     notify_killed_enemy(&x.vm, controller).unwrap();
+    // PlayerStats set with cold globals: the definition's NotRead, nothing drawn or loaded.
     let stats = x.make("Core.Object");
     x.set(controller, "PlayerStats", Value::Object(Some(stats)));
+    assert!(not_read(notify_killed_enemy(&x.vm, controller)).contains("WillowGame.GlobalsDefinition"));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(None));
+    assert_eq!(not_read(notify_killed_enemy(&x.vm, controller)), DEFINITION_COLD, "its first load");
+    assert_eq!((x.marks().1, x.marks().2), (before.1, before.2), "nothing drawn or loaded");
+    // A built definition: the bookkeeping's NotRead, nothing written.
+    let definition = x.make("WillowGame.GlobalsDefinition");
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(definition)));
     let before_set = x.marks();
     assert_eq!(not_read(notify_killed_enemy(&x.vm, controller)), KILL_BOOKKEEPING);
     assert_eq!(x.marks(), before_set);
@@ -251,4 +253,50 @@ fn the_dialog_globals_from_the_globals_definition() {
     // Reference: the set-up preload does nothing.
     x.vm.parity = ParityMode::Reference;
     assert_eq!(preload_dialog_globals(&mut x.vm).unwrap(), 0);
+}
+
+/// A VM over the combat run's fixture (which declares `WillowDialogGlobalsDefinition.Get`), no pack registered.
+fn fixture_vm(dir: &std::path::Path) -> Vm {
+    let files = crate::run::fixture::files();
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let defs =
+        DefStore::from_synthetic(dir, &refs, ow_defs::identity::IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    vm
+}
+
+fn call_get(vm: &mut Vm) -> Value {
+    let f = vm.find_function(DIALOG_GLOBALS_GET).unwrap();
+    vm.call(f, None, Vec::new()).unwrap().ret
+}
+
+/// Review r1 of #822, item 8: `Get` has one owner. The mission bridge's body, routed before or after the combat world
+/// registers, answers in both orders, and neither registration fails on a duplicate key.
+#[test]
+fn the_dialog_globals_get_has_one_owner_in_either_registration_order() {
+    let dir = std::env::temp_dir().join(format!("ow-combat-dialog-get-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let body = |tag: i32| -> ow_vm::api::NativeFn { Rc::new(move |_| Ok(Value::Int(tag))) };
+    // Combat first, then the mission route.
+    let mut vm = fixture_vm(&dir.join("a"));
+    register(&mut vm).unwrap();
+    route_dialog_globals(&mut vm, body(7)).unwrap();
+    assert_eq!(call_get(&mut vm), Value::Int(7));
+    // The mission route first, then the combat world (keep-existing: no duplicate registration).
+    let mut vm = fixture_vm(&dir.join("b"));
+    route_dialog_globals(&mut vm, body(8)).unwrap();
+    register(&mut vm).unwrap();
+    assert_eq!(call_get(&mut vm), Value::Int(8));
+    // Combat alone: its own rule (no globals object in this VM: None).
+    let mut vm = fixture_vm(&dir.join("c"));
+    register(&mut vm).unwrap();
+    ow_world::query::install(&mut vm).unwrap();
+    assert_eq!(call_get(&mut vm), Value::Object(None));
+    // Another owner bound it first: the route refuses as the bridge's own binding did.
+    let mut vm = fixture_vm(&dir.join("d"));
+    let f = vm.find_function(DIALOG_GLOBALS_GET).unwrap();
+    vm.register_native_for(f, body(9)).unwrap();
+    assert!(matches!(route_dialog_globals(&mut vm, body(10)), Err(VmError::Registration { .. })));
+    let _ = std::fs::remove_dir_all(&dir);
 }
