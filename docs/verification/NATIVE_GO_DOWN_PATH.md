@@ -162,8 +162,9 @@ It answers an index into the pawn's `MyDeathDef.TechDeaths`, or -1.
 
 **The test of step 3 was not read.** Each of the four values maps to one of four status-effect kinds, and the test
 asks something about that kind (most likely whether the pawn is under that effect). *(Read since, 2026-12-04:
-[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 3: calls
-`StatusEffectComp.IsAffectedWithStatusEffectFromDamageType`, mapping `DamageType` 1 to 1, 2 to 3, 4 to 2, 7 to 4.)*
+[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 3 reads
+`StatusEffectComp.IsAffectedWithStatusEffectFromDamageType`, mapping `DamageType` 1 to 1, 2 to 3, 4 to 2, 7 to 4 and
+scanning `ActiveStatusEffects`; current Off code still returns `NotRead` until an implementer lane wires it.)*
 
 **Off answer.** Steps 1, 2 and 4 are pure reads and can be implemented. The answer is -1 whenever steps 1 to 3 say so
 without the test. When the test would decide the answer, it is `NotRead`, "GetTechDeathIndexForDamageType: the
@@ -267,8 +268,11 @@ declared `CastShadow` and `bCastDynamicShadow` exactly, so their identity is **n
 
 **Off answer:** with no entry to visit (the headless pawn has no instance data), it does nothing. An entry that would
 be visited answers `NotRead`, "SetShadowCasting: which component flags it sets". *(Read since, 2026-12-04:
-[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 4 confirms `PrimitiveComponent`
-cast, `CastShadow` bit 20, `bCastDynamicShadow` bit 22, and `BeginDeferredReattach`.)*
+[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 4 reads the `PrimitiveComponent`
+cast, shadow-word bits 20 and 22 [fitted as `CastShadow` and `bCastDynamicShadow`, `UNVERIFIED`], and
+`BeginDeferredReattach`. Current Off code still returns `NotRead` on non-empty `InstanceDataState.Data` until an
+implementer lane applies the approved Option A contract in decision `2026-12-04-19`: write those two flags and log
+`BeginDeferredReattach` as a headless presentation stand-in under `2026-12-04-05`, `Reference` unchanged, UNVERIFIED.)*
 
 ### 4.5 `Actor.Trace` and the native iterators (not read)
 
