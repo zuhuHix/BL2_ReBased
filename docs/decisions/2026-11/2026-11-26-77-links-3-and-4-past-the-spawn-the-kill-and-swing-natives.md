@@ -13,8 +13,7 @@ was run. Every rule is UNVERIFIED in the running game. Off only; Reference uncha
     `VmError::Script`. `IsPlayingAny` was unbound in Off before; `ow-skills`' special-move test now expects the read;
   - **`GameInfo.IsFriendlyFire`'s interface argument** (#812 section 3, a hub question): option (B), in its own commit so
     it can be swapped: an `Object` whose class implements the declared interface is accepted (`Vm::implements_read_only`;
-    a table that would need resolving first is `NotRead`). Option (A), the VM-wide conversion, is not done. **Pending the
-    hub's ruling**;
+    a table that would need resolving first is `NotRead`). Option (A), the VM-wide conversion, is not done. **Hub ruling (2026-12-04):** option (B) approved (Off only, UNVERIFIED, no VM-wide conversion);
   - **`AdjustDamage`'s hit-region cap** (stage 13, `hit_region_cap`): `AddDamageToHitRegion` as section 4 reads it, a
     read-only plan that makes every refusal (the consumer of a non-Willow pawn, the Kismet event, a reaction that would
     fire, the region's death with behaviours or provider sequences, the damage-number notification, an object not

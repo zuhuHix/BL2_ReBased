@@ -73,7 +73,7 @@ at "engine query WorldController { index: 0 }" (an attribute context resolver ne
 `AddKillStreakScore`'s attribute reads, which #812 did not read), a `NotYet` after partial writes. That sticky stop of
 the shared combat run also stops link 4 at its spawn step (0/2; on #815 the unbound-native error left that step ok),
 which is the half step lost; link 4's own next stop (the shield stage's plan) is not measured. Link 5 is blocked by 3;
-13 and 14 behind 4; link 7 at the decoy line check; 1, 2, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-11-26-NNN.
+13 and 14 behind 4; link 7 at the decoy line check; 1, 2, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-11-26-77.
 
 **IMPL-SPAWN-SETBASEVALUE (2026-11-26, pc-hummer, on fix/rust-spawn-setbasevalue, rebased onto main f80b68e, which has
 #808 and #810):** AI-assisted (Claude Code, Opus 5.5). The combat world's set-up preload of the attribute starting
