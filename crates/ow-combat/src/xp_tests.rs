@@ -1,5 +1,5 @@
 //! Synthetic unit tests for Off kill XP & level-up natives (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` sections 2, 5.1,
-//! and 7; decision `2026-12-04-NNN`; AGENTS.md rule 9). Every value is invented. AI-assisted (Antigravity / Gemini 4 Neon).
+//! and 7; decision `2026-12-04-30`; AGENTS.md rule 9). Every value is invented. AI-assisted (Antigravity / Gemini 4 Neon).
 
 use std::cell::RefCell;
 use std::rc::Rc;

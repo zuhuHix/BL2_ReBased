@@ -1,4 +1,4 @@
-//! Owner: lane W6-COMBAT / IMPL-KILL-XP-AND-LEVEL-UP-OFF (decision 2026-12-04-NNN). The kill-experience glue and
+//! Owner: lane W6-COMBAT / IMPL-KILL-XP-AND-LEVEL-UP-OFF (decision 2026-12-04-30). The kill-experience glue and
 //! clean-room Phase 4 Off kill XP & level-up natives. AI-assisted (Claude Code; Off extensions by Antigravity /
 //! Gemini 4 Neon).
 //!
