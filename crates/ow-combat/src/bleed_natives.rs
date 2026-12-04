@@ -7,30 +7,40 @@
 //! property and argument kinds (`VmError::Script` on mismatch), and dry-runs all heap/out writes via
 //! `Heap::check_write_in` / `NativeCall::check_out` before mutating anything.
 //!
-//! **Explicit Off headless settings (hub ruling 2026-12-04, decision `2026-12-04-05`):**
+//! **Explicit Off headless settings (hub rulings 2026-12-04, decisions `2026-12-04-05`, `2026-12-04-09`, `2026-12-04-13`):**
 //! - [`HeadlessPresentation`] ([`enable_headless_presentation`]): enables logged presentation stand-ins in `Off` for
-//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh (retaining
-//!   `SetHidden`'s `bHidden`/`bNetDirty` writes). Default off; without it each refuses with typed `NotPorted` before
-//!   writing.
+//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, `Actor.SetHidden`'s component refresh (retaining
+//!   `SetHidden`'s `bHidden`/`bNetDirty` writes), `WillowPlayerController.PlayUIAkEvent` /
+//!   `WillowPlayerPawn.PlayUIAkEvent` (without loading the `AkEvent`), and `StatusEffectsComponent.ClearAllStatusEffects`'s
+//!   `ActiveEffectSounds` Wwise audio stop/fade (retaining array clearing). Default off; without it each refuses with
+//!   typed `NotPorted` before writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
-//!   touch stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation` and `Actor.SetRotation` ONLY when no
-//!   collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with
-//!   typed `NotRead` whenever geometry is held or the setting is off. Never applies to `Actor.SetLocation`.
+//!   touch/spot stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
+//!   `Actor.SetLocation` (when `Base` is None, `Attached` is empty, and `Touching` is empty) ONLY when no collision
+//!   geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with typed
+//!   `NotRead` / `LayerAbsent` whenever geometry is held or the setting is off.
 //!
 //! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
 //! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use crate::hit::{bind_fn, this, with_state};
+use crate::reset_ai::{
+    DenRemovalPlan, commit_remove_den_stats, preflight_remove_den_stats_for_ai_pawn, translate_status_to_den_stat,
+};
 
 /// Where these rules are recorded.
 pub const RECORD: &str = "docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md";
+/// Record for `Actor.SetLocation` and `PlayUIAkEvent` (#831, decision `2026-12-04-09`).
+pub const RECORD_SETLOC: &str = "docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md";
+/// Record for non-empty `StatusEffectsComponent.ClearAllStatusEffects` (#835, decision `2026-12-04-13`).
+pub const RECORD_STATUS_CLEAR: &str = "docs/verification/NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md";
 
 /// Native paths bound by this module in `ParityMode::Off` (keep-existing).
 pub const CLEAR_ALL_STATUS_EFFECTS: &str = "WillowGame.StatusEffectsComponent.ClearAllStatusEffects";
@@ -49,6 +59,8 @@ pub const SET_ROTATION: &str = "Engine.Actor.SetRotation";
 pub const MARK_DLES_FOR_UPDATE: &str = "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate";
 pub const REFRESH_GEAR_LIKENESS: &str = "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents";
 pub const SET_HIDDEN: &str = "Engine.Actor.SetHidden";
+pub const PLAY_UI_AK_EVENT_PC: &str = "WillowGame.WillowPlayerController.PlayUIAkEvent";
+pub const PLAY_UI_AK_EVENT_PAWN: &str = "WillowGame.WillowPlayerPawn.PlayUIAkEvent";
 
 /// Setup log lines for the two explicit Off headless settings.
 pub const HEADLESS_PRESENTATION_INPUT: &str = "harness input: the world turns on headless presentation stand-ins \
@@ -65,8 +77,15 @@ pub const SET_HIDDEN_HEADLESS_LINE: &str = "harness input: Actor.SetHidden commi
      ForceUpdateComponents render refresh (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const NO_FAIL_TELEPORT_HEADLESS_LINE: &str = "harness input: WillowPlayerController.NoFailSetPawnLocation skipped \
      collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const SET_LOCATION_HEADLESS_LINE: &str = "harness input: Actor.SetLocation skipped world/actor collision and touch \
+     updates (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-09; UNVERIFIED)";
 pub const SET_ROTATION_HEADLESS_LINE: &str = "harness input: Actor.SetRotation skipped collision touch update (no \
      collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const PLAY_UI_AK_EVENT_HEADLESS_LINE: &str = "harness input: PlayUIAkEvent skipped Wwise UI audio event without \
+     loading AkEvent (headless presentation stand-in, hub ruling 2026-12-04-09; UNVERIFIED)";
+pub const CLEAR_STATUS_SOUNDS_HEADLESS_LINE: &str = "harness input: StatusEffectsComponent.ClearAllStatusEffects \
+     skipped Wwise ActiveEffectSounds audio stop/fade and cleared array (headless presentation stand-in, hub ruling \
+     2026-12-04-13; UNVERIFIED)";
 
 /// Number of zeroed `OngoingEffectInfo` structs `ClearAllStatusEffects` refills `OngoingEffects` with (§5.1).
 pub const ONGOING_EFFECT_SLOTS: usize = 7;
@@ -134,6 +153,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, MARK_DLES_FOR_UPDATE, mark_dles_for_update)?;
     bind_fn(vm, REFRESH_GEAR_LIKENESS, refresh_pawn_gear_likeness)?;
     bind_fn(vm, SET_HIDDEN, set_hidden)?;
+    bind_fn(vm, PLAY_UI_AK_EVENT_PC, play_ui_ak_event_pc)?;
+    bind_fn(vm, PLAY_UI_AK_EVENT_PAWN, play_ui_ak_event_pawn)?;
     Ok(())
 }
 
@@ -448,49 +469,170 @@ fn net_mode_matches(vm: &Vm, world: ObjRef, want: &str, what: &str) -> Result<bo
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// §5.1 StatusEffectsComponent.ClearAllStatusEffects(optional bool bInstant)
+// §5.1 / #835 §2 StatusEffectsComponent.ClearAllStatusEffects(optional bool bFadeOut)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Validated, preflighted write plan for `StatusEffectsComponent.ClearAllStatusEffects` (shared with `crate::reset_ai`).
+/// One active status-effect entry planned for teardown during `ClearAllStatusEffects`.
+struct ActiveEffectStep {
+    def: ObjRef,
+    on_duration_end: Option<Value>,
+    notify_skill_event: Option<(ObjRef, FuncId, ObjRef, Value)>,
+}
+
+/// Validated, preflighted write & dispatch plan for `StatusEffectsComponent.ClearAllStatusEffects` (shared with
+/// `crate::reset_ai`).
 pub(crate) struct ClearAllStatusEffectsPlan {
     comp: ObjRef,
+    owner: Option<ObjRef>,
     p_ongoing: PropId,
     refilled: Value,
     p_cleared: PropId,
+    p_active: PropId,
+    clear_active: bool,
+    p_emitters: PropId,
+    clear_emitters: bool,
+    p_sounds: PropId,
+    clear_sounds: bool,
+    log_sound_headless: bool,
+    p_last_primary: PropId,
+    clear_last_primary: bool,
+    react_target: Option<(ObjRef, FuncId)>,
+    active_steps: Vec<ActiveEffectStep>,
+    den_plan: Option<DenRemovalPlan>,
 }
 
-/// Strictly write-free, load-free, dispatch-free preflight for `StatusEffectsComponent.ClearAllStatusEffects`.
+fn read_opt_interface_or_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(None);
+    }
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Interface { .. } | PropKind::Object { .. }) || d.array_dim != 1 {
+        return Err(bad(
+            what,
+            format!("{name} is not declared as a scalar interface or object"),
+        ));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Interface(r) | Value::Object(r) => Ok(*r),
+        other => Err(bad(
+            what,
+            format!("{name} holds {}, not an interface or object", other.kind_name()),
+        )),
+    }
+}
+
+/// Returns `true` if `emitters` contains any non-None emitter actor (or any non-empty element without an all-empty
+/// inner `Emitters` object array).
+fn active_emitters_has_live_actor(vm: &Vm, emitters: &[Value]) -> bool {
+    if emitters.is_empty() {
+        return false;
+    }
+    for elem in emitters {
+        let Value::Struct(st) = elem else {
+            return true;
+        };
+        let Some(layout) = vm.space.classes.struct_layout(st.ty) else {
+            return true;
+        };
+        let Some(field_name) = vm.space.names.find("Emitters") else {
+            return true;
+        };
+        let Some((idx, _)) = layout.field(field_name) else {
+            return true;
+        };
+        let Some(Value::Array(inner)) = st.fields.get(idx as usize) else {
+            return true;
+        };
+        if inner.iter().any(|v| !matches!(v, Value::Object(None) | Value::None)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly write-free, load-free, dispatch-free preflight for `StatusEffectsComponent.ClearAllStatusEffects`
+/// (`#827` §5.1 + `#835` §2 + hub ruling `2026-12-04-13`).
 pub(crate) fn preflight_clear_all_status_effects(
     vm: &Vm,
     me: ObjRef,
     what: &str,
 ) -> Result<ClearAllStatusEffectsPlan, VmError> {
     resident(vm, me)?;
-    let (_, emitters) = read_any_array(vm, me, "ActiveEmitters", what)?;
-    let (_, sounds) = read_any_array(vm, me, "ActiveEffectSounds", what)?;
-    let (_, active) = read_any_array(vm, me, "ActiveStatusEffects", what)?;
+    let (p_emitters, emitters) = read_any_array(vm, me, "ActiveEmitters", what)?;
+    let (p_sounds, sounds) = read_any_array(vm, me, "ActiveEffectSounds", what)?;
+    let (p_active, active_sid, active) = read_struct_array(vm, me, "ActiveStatusEffects", what)?;
     let (p_ongoing, ongoing_sid, _) = read_struct_array(vm, me, "OngoingEffects", what)?;
     let (p_cleared, _) = read_bool(vm, me, "bStatusEffectsCleared", what)?;
-    let (_, last_primary) = read_obj(vm, me, "LastPrimaryStatusEffect", what)?;
+    let (p_last_primary, last_primary) = read_obj(vm, me, "LastPrimaryStatusEffect", what)?;
+    let owner_target = read_opt_interface_or_obj(vm, me, "OwnerTarget", what)?;
 
-    if !emitters.is_empty() || !sounds.is_empty() || !active.is_empty() || last_primary.is_some() {
-        return Err(NotYet::not_read(
-            "StatusEffectsComponent.ClearAllStatusEffects: non-empty status effects or active emitters",
-            RECORD,
-        )
-        .into());
+    // Validate ActiveStatusEffects element struct declares scalar object StatusEffectDef / StatusEffectDefinition.
+    let active_layout = vm
+        .space
+        .classes
+        .struct_layout(active_sid)
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element struct has no layout"))?;
+    let (def_idx, def_decl) = ["StatusEffectDef", "StatusEffectDefinition"]
+        .iter()
+        .find_map(|n| vm.space.names.find(n).and_then(|id| active_layout.field(id)))
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element declares no StatusEffectDef"))?;
+    if !matches!(def_decl.kind, PropKind::Object { .. }) || def_decl.array_dim != 1 {
+        return Err(bad(
+            what,
+            "ActiveStatusEffects.StatusEffectDef is not declared as a scalar object",
+        ));
     }
 
+    // Dry-run heap writes up front via Heap::check_write_in.
     let zero_info = vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
     let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
     check_write(vm, me, p_ongoing, &refilled, what)?;
     check_write(vm, me, p_cleared, &Value::Bool(true), what)?;
+    if !active.is_empty() {
+        check_write(vm, me, p_active, &Value::array(Vec::new()), what)?;
+    }
+    if !emitters.is_empty() {
+        check_write(vm, me, p_emitters, &Value::array(Vec::new()), what)?;
+    }
+    if !sounds.is_empty() {
+        check_write(vm, me, p_sounds, &Value::array(Vec::new()), what)?;
+    }
+    if last_primary.is_some() {
+        check_write(vm, me, p_last_primary, &Value::Object(None), what)?;
+    }
+
+    // §2.3 step 4 (hub ruling 2026-12-04-13): non-empty ActiveEmitters stays typed NotRead.
+    if active_emitters_has_live_actor(vm, &emitters) {
+        return Err(NotYet::not_read(
+            "StatusEffectsComponent.ClearAllStatusEffects: non-empty ActiveEmitters actor destroy/TearOff",
+            RECORD_STATUS_CLEAR,
+        )
+        .into());
+    }
+
+    // §2.3 step 5 (hub ruling 2026-12-04-13): non-empty ActiveEffectSounds uses HeadlessPresentation stand-in
+    // when enabled, else refuses with typed NotPorted before any write.
+    let mut log_sound_headless = false;
+    if !sounds.is_empty() {
+        if headless_presentation(vm) {
+            log_sound_headless = true;
+        } else {
+            return Err(NotYet::not_ported(
+                "StatusEffectsComponent.ClearAllStatusEffects: ActiveEffectSounds Wwise audio stop",
+                RECORD_STATUS_CLEAR,
+            )
+            .into());
+        }
+    }
 
     // Inspect Owner -> Controller -> WorldInfo -> Game -> GlobalSkillManager without calling GetSkillManager.
-    if let Some(owner) = read_opt_obj(vm, me, "Owner", what)? {
-        resident(vm, owner)?;
-        if is_a(vm, owner, "Engine.Pawn")?
-            && let Some(controller) = read_obj(vm, owner, "Controller", what)?.1
+    let owner = read_opt_obj(vm, me, "Owner", what)?;
+    let mut skill_mgr: Option<(ObjRef, ObjRef)> = None;
+    if let Some(o) = owner {
+        resident(vm, o)?;
+        if is_a(vm, o, "Engine.Pawn")?
+            && let Some(controller) = read_obj(vm, o, "Controller", what)?.1
         {
             resident(vm, controller)?;
             if is_a(vm, controller, "WillowGame.WillowPlayerController")? {
@@ -509,7 +651,10 @@ pub(crate) fn preflight_clear_all_status_effects(
                                 )
                                 .into());
                             }
-                            Some(mgr) => resident(vm, mgr)?,
+                            Some(mgr) => {
+                                resident(vm, mgr)?;
+                                skill_mgr = Some((mgr, controller));
+                            }
                         }
                     }
                 }
@@ -517,22 +662,207 @@ pub(crate) fn preflight_clear_all_status_effects(
         }
     }
 
+    // §2.3 step 6: preflight non-empty ActiveStatusEffects (`OnDurationEnd`, deduplicated `NotifySkillEvent(41)`,
+    // and `ClearDenStats`).
+    let mut active_steps = Vec::new();
+    let mut den_plan = None;
+    if !active.is_empty() {
+        let notify_fn = if let Some((mgr, wpc)) = skill_mgr {
+            let func_id = match ow_vm::states::find_loaded_event(vm, mgr, "NotifySkillEvent")? {
+                Some(Some(f)) => f,
+                Some(None) => {
+                    return Err(bad(
+                        what,
+                        format!("{} declares no NotifySkillEvent", path_of(vm, mgr)),
+                    ));
+                }
+                None => {
+                    return Err(NotYet::not_read(
+                        "StatusEffectsComponent.ClearAllStatusEffects: SkillEffectManager.NotifySkillEvent is not loaded",
+                        RECORD_STATUS_CLEAR,
+                    )
+                    .into());
+                }
+            };
+            let dmg_source_zero = vm
+                .function(func_id)
+                .and_then(|f| f.params.get(3))
+                .map_or(Value::Class(None), |p| vm.space.classes.zero_value(&p.kind));
+            Some((mgr, func_id, wpc, dmg_source_zero))
+        } else {
+            None
+        };
+
+        let mut notified_types: Vec<u8> = Vec::new();
+        let mut den_present = [false; 7];
+
+        for elem in &active {
+            let Value::Struct(st) = elem else {
+                return Err(bad(what, "ActiveStatusEffects element is not a struct"));
+            };
+            let def = match st.fields.get(def_idx as usize) {
+                Some(Value::Object(Some(d))) => *d,
+                Some(Value::Object(None)) => {
+                    return Err(bad(
+                        what,
+                        "ActiveStatusEffects element holds None StatusEffectDef",
+                    ));
+                }
+                Some(other) => {
+                    return Err(bad(
+                        what,
+                        format!("StatusEffectDef holds {}, not an object", other.kind_name()),
+                    ));
+                }
+                None => return Err(bad(what, "StatusEffectDef missing from ActiveStatusEffects element")),
+            };
+            resident(vm, def)?;
+            let (_, _, eff_type) = read_byte(vm, def, "StatusEffectType", what)?;
+            if (1..=6).contains(&eff_type) {
+                den_present[eff_type as usize] = true;
+            }
+
+            let on_duration_end = if vm.space.prop(vm.space.heap.get(def)?.class, "OnDurationEnd").is_some() {
+                let (p_beh, beh_objs) = read_obj_array(vm, def, "OnDurationEnd", what)?;
+                for b in beh_objs.iter().copied().flatten() {
+                    resident(vm, b)?;
+                }
+                if beh_objs.iter().any(Option::is_some) {
+                    Some(vm.space.read(def, PropAddr::scalar(p_beh))?.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let notify_skill_event = if let Some((mgr, func_id, wpc, ref dmg_zero)) = notify_fn
+                && !notified_types.contains(&eff_type)
+            {
+                notified_types.push(eff_type);
+                Some((mgr, func_id, wpc, dmg_zero.clone()))
+            } else {
+                None
+            };
+
+            active_steps.push(ActiveEffectStep {
+                def,
+                on_duration_end,
+                notify_skill_event,
+            });
+        }
+
+        if let Some(o) = owner
+            && is_a(vm, o, "WillowGame.WillowAIPawn")?
+        {
+            let mut den_stats = Vec::new();
+            for t in 1u8..=6u8 {
+                if den_present[t as usize] {
+                    den_stats.push(translate_status_to_den_stat(t));
+                }
+            }
+            den_plan = preflight_remove_den_stats_for_ai_pawn(vm, o, &den_stats, what)?;
+        }
+    }
+
+    // §2.3 step 7: LastPrimaryStatusEffect and OwnerTarget.ReactToPrimaryStatusEffect(None).
+    let react_target = if last_primary.is_some() {
+        if let Some(target) = owner_target {
+            resident(vm, target)?;
+            match ow_vm::states::find_loaded_event(vm, target, "ReactToPrimaryStatusEffect")? {
+                Some(Some(f)) if vm.is_bound(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
+                    Some((target, f))
+                }
+                _ => {
+                    return Err(NotYet::not_read(
+                        "IStatusEffectTarget.ReactToPrimaryStatusEffect",
+                        RECORD_STATUS_CLEAR,
+                    )
+                    .into());
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(ClearAllStatusEffectsPlan {
         comp: me,
+        owner,
         p_ongoing,
         refilled,
         p_cleared,
+        p_active,
+        clear_active: !active.is_empty(),
+        p_emitters,
+        clear_emitters: !emitters.is_empty(),
+        p_sounds,
+        clear_sounds: !sounds.is_empty(),
+        log_sound_headless,
+        p_last_primary,
+        clear_last_primary: last_primary.is_some(),
+        react_target,
+        active_steps,
+        den_plan,
     })
 }
 
-/// Commits a preflighted [`ClearAllStatusEffectsPlan`].
+/// Commits a preflighted [`ClearAllStatusEffectsPlan`] in `#835` §2.1 order.
 pub(crate) fn commit_clear_all_status_effects(
     vm: &mut Vm,
     plan: ClearAllStatusEffectsPlan,
 ) -> Result<(), VmError> {
-    vm.space.write(plan.comp, PropAddr::scalar(plan.p_ongoing), plan.refilled)?;
+    const WHAT: &str = "StatusEffectsComponent.ClearAllStatusEffects";
+    for step in plan.active_steps {
+        if let Some(behaviors) = step.on_duration_end {
+            ow_behavior::kernel::run::run_behaviors_counted(vm, &behaviors, plan.owner, None)?;
+        }
+        if let Some((mgr, func_id, wpc, dmg_zero)) = step.notify_skill_event {
+            vm.call(
+                func_id,
+                Some(mgr),
+                vec![
+                    Value::Byte(41),
+                    Value::Object(None),
+                    Value::Object(Some(wpc)),
+                    dmg_zero,
+                    Value::Object(None),
+                    Value::Object(Some(step.def)),
+                ],
+            )?;
+        }
+    }
+    if let Some(den_plan) = plan.den_plan {
+        commit_remove_den_stats(vm, den_plan, WHAT)?;
+    }
+    vm.space
+        .write(plan.comp, PropAddr::scalar(plan.p_ongoing), plan.refilled)?;
+    if plan.clear_active {
+        vm.space
+            .write(plan.comp, PropAddr::scalar(plan.p_active), Value::array(Vec::new()))?;
+    }
+    if plan.clear_emitters {
+        vm.space
+            .write(plan.comp, PropAddr::scalar(plan.p_emitters), Value::array(Vec::new()))?;
+    }
+    if plan.clear_sounds {
+        if plan.log_sound_headless {
+            vm.log.push(CLEAR_STATUS_SOUNDS_HEADLESS_LINE.to_string());
+        }
+        vm.space
+            .write(plan.comp, PropAddr::scalar(plan.p_sounds), Value::array(Vec::new()))?;
+    }
     vm.space
         .write(plan.comp, PropAddr::scalar(plan.p_cleared), Value::Bool(true))?;
+    if plan.clear_last_primary {
+        vm.space
+            .write(plan.comp, PropAddr::scalar(plan.p_last_primary), Value::Object(None))?;
+        if let Some((target, func_id)) = plan.react_target {
+            vm.call(func_id, Some(target), vec![Value::Object(None)])?;
+        }
+    }
     Ok(())
 }
 
@@ -540,10 +870,14 @@ fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "StatusEffectsComponent.ClearAllStatusEffects";
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
-    let _instant = opt_bool_arg(c, 0, false, WHAT)?;
+    let _fade_out = opt_bool_arg(c, 0, false, WHAT)?;
     let plan = preflight_clear_all_status_effects(c.vm, me, WHAT)?;
-    commit_clear_all_status_effects(c.vm, plan)?;
-    Ok(Value::None)
+    let entry_marks = marks(c.vm);
+    match commit_clear_all_status_effects(c.vm, plan) {
+        Ok(()) => Ok(Value::None),
+        Err(e) if marks(c.vm) != entry_marks => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -831,12 +1165,35 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
     let (p_loc, loc_sid, _) = read_struct(vm, target, "Location", what)?;
     let (_, base) = read_obj(vm, target, "Base", what)?;
     let (_, attached) = read_obj_array(vm, target, "Attached", what)?;
+    let touching = if !no_check {
+        if vm.space.prop(vm.space.heap.get(target)?.class, "bCollideComplex").is_some() {
+            let _ = read_bool(vm, target, "bCollideComplex", what)?;
+        }
+        Some(read_obj_array(vm, target, "Touching", what)?.1)
+    } else {
+        None
+    };
 
     validate_vector(vm, &new_loc, loc_sid, what)?;
 
     if (b_static || !b_movable) && world_begun_play(vm)? {
         return Ok(false);
     }
+
+    if base.is_some() {
+        return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), RECORD).into());
+    }
+    if !attached.is_empty() {
+        return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
+    }
+    if let Some(ref touch_list) = touching
+        && touch_list.iter().any(Option::is_some)
+    {
+        return Err(NotYet::not_read("Actor.SetLocation: FindTouchingActors un-touch", RECORD_SETLOC).into());
+    }
+
+    let mut dest = new_loc;
+    let mut log_line: Option<&'static str> = None;
 
     if !no_check {
         let is_client = match resolve_world_info(vm, target, what)? {
@@ -850,37 +1207,47 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
             }
             None => false,
         };
-        if b_collide_world || (b_collide_placing && !is_client) || !b_no_encroach {
-            if ow_world::placement::collision_model(vm)?.is_none() {
+        let find_spot_needed = b_collide_world || (b_collide_placing && !is_client);
+        let encroach_needed = !b_no_encroach && b_collide_actors;
+        let touch_needed = b_collide_actors;
+
+        if find_spot_needed || encroach_needed || touch_needed {
+            let model = ow_world::placement::collision_model(vm)?;
+            let holds_geometry = model.as_ref().is_some_and(|m| !m.holds_no_geometry());
+            if holds_geometry {
+                if find_spot_needed {
+                    match ow_world::placement::spot_search(vm, target, &dest)? {
+                        None => return Ok(false),
+                        Some(adjusted) => dest = adjusted,
+                    }
+                }
+                if encroach_needed || touch_needed {
+                    return Err(NotYet::not_read(
+                        "Actor.SetLocation: encroachment or collision touch update with collision geometry",
+                        RECORD_SETLOC,
+                    )
+                    .into());
+                }
+            } else if headless_no_geometry_teleport(vm)? {
+                log_line = Some(SET_LOCATION_HEADLESS_LINE);
+            } else if model.is_none() && (find_spot_needed || encroach_needed) {
                 return Err(NotYet::layer_absent(
                     "Actor.SetLocation: spot search and encroachment check",
-                    "collision (the world's collision hash is not modelled)",
-                    RECORD,
+                    "collision (the world's collision service, a SpawnCollision)",
+                    RECORD_SETLOC,
+                )
+                .into());
+            } else {
+                return Err(NotYet::not_read(
+                    "Actor.SetLocation: spot search, encroachment, or collision touch update",
+                    RECORD_SETLOC,
                 )
                 .into());
             }
-            return Err(NotYet::not_read(
-                "Actor.SetLocation: spot search and encroachment check",
-                RECORD,
-            )
-            .into());
         }
-    }
-
-    if base.is_some() {
-        return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), RECORD).into());
-    }
-    if !attached.is_empty() {
-        return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
-    }
-
-    let mut log_teleport = false;
-    if b_collide_actors {
-        if !no_check {
-            return Err(NotYet::not_read("Actor.SetLocation: collision touch update", RECORD).into());
-        }
+    } else if b_collide_actors {
         if headless_no_geometry_teleport(vm)? {
-            log_teleport = true;
+            log_line = Some(NO_FAIL_TELEPORT_HEADLESS_LINE);
         } else {
             return Err(NotYet::not_read(
                 "WillowPlayerController.NoFailSetPawnLocation: collision touch update",
@@ -891,13 +1258,13 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
     }
 
     check_write(vm, target, p_teleported, &Value::Bool(true), what)?;
-    check_write(vm, target, p_loc, &new_loc, what)?;
+    check_write(vm, target, p_loc, &dest, what)?;
 
-    if log_teleport {
-        vm.log.push(NO_FAIL_TELEPORT_HEADLESS_LINE.to_string());
+    if let Some(line) = log_line {
+        vm.log.push(line.to_string());
     }
     vm.space.write(target, PropAddr::scalar(p_teleported), Value::Bool(true))?;
-    vm.space.write(target, PropAddr::scalar(p_loc), new_loc)?;
+    vm.space.write(target, PropAddr::scalar(p_loc), dest)?;
     Ok(true)
 }
 
@@ -1172,6 +1539,60 @@ fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     c.vm.space.write(me, PropAddr::scalar(p_hidden), Value::Bool(new_hidden))?;
     c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
     Ok(Value::None)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// #831 §5 WillowPlayerController.PlayUIAkEvent / WillowPlayerPawn.PlayUIAkEvent
+// ---------------------------------------------------------------------------------------------------------------
+
+fn req_opt_event_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if !c.has(0) {
+        return Ok(None);
+    }
+    match c.arg(0)? {
+        Value::None | Value::Object(None) => Ok(None),
+        Value::Object(Some(o)) => Ok(Some(*o)),
+        other => Err(bad(
+            what,
+            format!("argument 0 holds {}, not an AkEvent object", other.kind_name()),
+        )),
+    }
+}
+
+fn play_ui_ak_event_pc(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPlayerController.PlayUIAkEvent";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let Some(_ev) = req_opt_event_arg(c, WHAT)? else {
+        return Ok(Value::None);
+    };
+    if headless_presentation(c.vm) {
+        c.vm.log.push(PLAY_UI_AK_EVENT_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_ported("WillowPlayerController.PlayUIAkEvent: Wwise UI audio", RECORD_SETLOC).into())
+}
+
+fn play_ui_ak_event_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPlayerPawn.PlayUIAkEvent";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, ctrl) = read_obj(c.vm, me, "Controller", WHAT)?;
+    let Some(_ev) = req_opt_event_arg(c, WHAT)? else {
+        return Ok(Value::None);
+    };
+    let Some(ctrl) = ctrl else {
+        return Ok(Value::None);
+    };
+    resident(c.vm, ctrl)?;
+    if !is_a(c.vm, ctrl, "WillowGame.WillowPlayerController")? {
+        return Ok(Value::None);
+    }
+    if headless_presentation(c.vm) {
+        c.vm.log.push(PLAY_UI_AK_EVENT_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_ported("WillowPlayerController.PlayUIAkEvent: Wwise UI audio", RECORD_SETLOC).into())
 }
 
 #[cfg(test)]

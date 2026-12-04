@@ -1312,6 +1312,14 @@ fn prepare_den_stat_removed(
     }
 }
 
+/// Validated, preflighted den-stat removal plan (shared with `crate::bleed_natives::clear_all_status_effects`).
+pub(crate) struct DenRemovalPlan {
+    pawn: ObjRef,
+    stats: Vec<u8>,
+    primary_den: ObjRef,
+    shared_order: Vec<ObjRef>,
+}
+
 fn read_den_fields(vm: &Vm, den: ObjRef, what: &str) -> Result<DenFields, VmError> {
     let (_, tracked_stat) = read_byte(vm, den, "TrackedStat", what)?;
     let (p_stat_value, stat_value) = read_int(vm, den, "StatValue", what)?;
@@ -1334,31 +1342,36 @@ fn read_den_fields(vm: &Vm, den: ObjRef, what: &str) -> Result<DenFields, VmErro
     })
 }
 
-/// Shared write-free/load-free/dispatch-free preflight + live-order commit for removing one or more `EDenStat`
-/// values on a resident `WillowAIPawn` (§4.1–§4.2).
-fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &str) -> Result<(), VmError> {
+/// Strictly write-free, load-free, dispatch-free preflight for removing one or more `EDenStat` values on a
+/// resident `WillowAIPawn` (§4.1–§4.2).
+pub(crate) fn preflight_remove_den_stats_for_ai_pawn(
+    vm: &Vm,
+    pawn: ObjRef,
+    stats: &[u8],
+    what: &str,
+) -> Result<Option<DenRemovalPlan>, VmError> {
     if stats.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(mind) = read_obj(vm, pawn, "MyWillowMind", what)?.1 else {
-        return Ok(());
+        return Ok(None);
     };
     resident(vm, mind)?;
     let (_, opp_index) = read_int(vm, mind, "PopulationOpportunityIndex", what)?;
 
     let Some(master) = vm.service::<PopulationMaster>() else {
-        return Ok(());
+        return Ok(None);
     };
     let opportunity = master
         .try_borrow()
         .map_err(|_| VmError::ServiceBorrowed("PopulationMaster"))?
         .get_opportunity(opp_index);
     let Some(opp) = opportunity else {
-        return Ok(());
+        return Ok(None);
     };
     resident(vm, opp)?;
     if !is_a(vm, opp, "WillowGame.PopulationOpportunityDen")? {
-        return Ok(());
+        return Ok(None);
     }
     let primary_den = opp;
 
@@ -1426,44 +1439,60 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
         check_write(vm, den, p_val, &Value::Int(final_val), what)?;
     }
 
-    // Commit in exact live engine order (one-hop shared dens in order, then primary den): re-evaluate live
-    // TrackedStat, StatValue, Aspect/Aspects, and state-resolved DenStatRemoved on each den so a shared-den
-    // callback mutating a later den's TrackedStat or aspects takes effect cleanly without stale targets.
-    let entry_marks = marks(vm);
-    let outcome = (|| -> Result<(), VmError> {
-        for &stat in stats {
-            if stat == 0 {
+    Ok(Some(DenRemovalPlan {
+        pawn,
+        stats: stats.to_vec(),
+        primary_den,
+        shared_order,
+    }))
+}
+
+/// Commits a preflighted [`DenRemovalPlan`] in exact live engine order (one-hop shared dens in order, then primary
+/// den): re-evaluates live `TrackedStat`, `StatValue`, `Aspect`/`Aspects`, and state-resolved `DenStatRemoved` on
+/// each den so a shared-den callback mutating a later den's `TrackedStat` or aspects takes effect cleanly without
+/// stale targets.
+pub(crate) fn commit_remove_den_stats(vm: &mut Vm, plan: DenRemovalPlan, what: &str) -> Result<(), VmError> {
+    for &stat in &plan.stats {
+        if stat == 0 {
+            continue;
+        }
+        for target_den in plan.shared_order.iter().copied().chain(std::iter::once(plan.primary_den)) {
+            resident(vm, target_den)?;
+            let live = read_den_fields(vm, target_den, what)?;
+            if live.tracked_stat != stat {
                 continue;
             }
-            for target_den in shared_order.iter().copied().chain(std::iter::once(primary_den)) {
-                resident(vm, target_den)?;
-                let live = read_den_fields(vm, target_den, what)?;
-                if live.tracked_stat != stat {
-                    continue;
-                }
-                let next = live.stat_value.checked_sub(1).ok_or_else(|| {
-                    bad(
-                        what,
-                        format!("PopulationOpportunityDen.StatValue underflow on {}", path_of(vm, target_den)),
-                    )
-                })?;
-                let mut prepared_calls: Vec<(ObjRef, FuncId, Vec<Value>)> =
-                    Vec::with_capacity(live.aspects.len());
-                for aspect in live.aspects {
-                    if let Some((func_id, args)) = prepare_den_stat_removed(vm, aspect, pawn, what)? {
-                        prepared_calls.push((aspect, func_id, args));
-                    }
-                }
-                vm.space
-                    .write(target_den, PropAddr::scalar(live.p_stat_value), Value::Int(next))?;
-                for (aspect, func_id, args) in prepared_calls {
-                    vm.call(func_id, Some(aspect), args)?;
+            let next = live.stat_value.checked_sub(1).ok_or_else(|| {
+                bad(
+                    what,
+                    format!("PopulationOpportunityDen.StatValue underflow on {}", path_of(vm, target_den)),
+                )
+            })?;
+            let mut prepared_calls: Vec<(ObjRef, FuncId, Vec<Value>)> =
+                Vec::with_capacity(live.aspects.len());
+            for aspect in live.aspects {
+                if let Some((func_id, args)) = prepare_den_stat_removed(vm, aspect, plan.pawn, what)? {
+                    prepared_calls.push((aspect, func_id, args));
                 }
             }
+            vm.space
+                .write(target_den, PropAddr::scalar(live.p_stat_value), Value::Int(next))?;
+            for (aspect, func_id, args) in prepared_calls {
+                vm.call(func_id, Some(aspect), args)?;
+            }
         }
-        Ok(())
-    })();
-    match outcome {
+    }
+    Ok(())
+}
+
+/// Shared write-free/load-free/dispatch-free preflight + commit for removing one or more `EDenStat` values on a
+/// resident `WillowAIPawn` (§4.1–§4.2).
+fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &str) -> Result<(), VmError> {
+    let Some(plan) = preflight_remove_den_stats_for_ai_pawn(vm, pawn, stats, what)? else {
+        return Ok(());
+    };
+    let entry_marks = marks(vm);
+    match commit_remove_den_stats(vm, plan, what) {
         Ok(()) => Ok(()),
         Err(e) if marks(vm) != entry_marks => Err(ow_world::pools::after_partial_writes(e)),
         Err(e) => Err(e),

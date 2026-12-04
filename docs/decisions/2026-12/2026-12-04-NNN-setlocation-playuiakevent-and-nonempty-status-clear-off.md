@@ -1,0 +1,55 @@
+## 2026-12-04: Actor.SetLocation, PlayUIAkEvent, and non-empty ClearAllStatusEffects (Off)
+
+AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-SETLOCATION-AND-PLAYUIAKEVENT, stacked on
+`origin/fix/rust-reset-ai-and-clear-den-stats` (`b37d76b`). Clean room: implemented strictly from
+`docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` (#831 §§3, 5; decision `2026-12-04-09`) and
+`docs/verification/NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` (#835 §2; decision `2026-12-04-13`). This lane did
+not read the executable or `local/analysis/`. No real-game session was run. **Every rule here is UNVERIFIED in the
+running game.** `ParityMode::Reference` stays completely unchanged.
+
+- **What was decided**, in `crates/ow-combat/src/bleed_natives.rs` (with shared `DenRemovalPlan` preflight/commit in
+  `crates/ow-combat/src/reset_ai.rs`, registered in `ParityMode::Off`, keep-existing):
+  - **`Actor.SetLocation`** (#831 §3 + hub ruling `2026-12-04-09`):
+    - Validates `Touching` (object array) and optional `bCollideComplex` (scalar bool) alongside existing actor flags;
+      returns `false` with zero writes for static/immovable actors after play began; refuses non-None `Base`, non-empty
+      `Attached`, or non-empty `Touching` with typed `NotRead` before any write.
+    - Non-colliding actors commit `bJustTeleported := true` and `Location := NewLocation` without requiring a collision
+      service.
+    - When collision checks apply and collision geometry IS held (`collision_model` present with
+      `!holds_no_geometry()`): runs shared `ow_world::placement::spot_search` when `bCollideWorld` or off-client
+      `bCollideWhenPlacing` (returning `false` with zero writes on a blocked spot so `ResurrectAtLocation` can fall
+      through to `NoFailSetPawnLocation`), commits when `!bCollideActors`, and refuses with typed `NotRead` when
+      `bCollideActors` requires encroachment/touch checks.
+    - When no collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`): under explicit Off
+      `HeadlessNoGeometryTeleport` (and with `Base == None`, `Attached` empty, `Touching` empty), dry-runs and commits
+      `bJustTeleported := true` and `Location := NewLocation`, logs [`SET_LOCATION_HEADLESS_LINE`], and returns `true`;
+      when `HeadlessNoGeometryTeleport` is off, preserves `LayerAbsent` (when no `SpawnCollision` service is installed)
+      or `NotRead`.
+  - **`WillowPlayerController.PlayUIAkEvent` and `WillowPlayerPawn.PlayUIAkEvent`** (#831 §5 + hub ruling
+    `2026-12-04-09`):
+    - `Event == None` (and on `WillowPlayerPawn`, `Controller == None` or resident non-`WillowPlayerController`) is an
+      exact no-op with zero writes and no harness log.
+    - Non-None `Event` (never loading the `AkEvent` asset) returns a logged no-op ([`PLAY_UI_AK_EVENT_HEADLESS_LINE`])
+      when `HeadlessPresentation` is enabled, else refuses with typed `NotPorted` before any write.
+  - **`StatusEffectsComponent.ClearAllStatusEffects` non-empty path** (#835 §2 + hub ruling `2026-12-04-13`):
+    - Non-empty `ActiveEmitters` (any live emitter actor) remains typed `NotRead` before any write.
+    - Non-empty `ActiveEffectSounds` skips Wwise audio stop/fade, logs [`CLEAR_STATUS_SOUNDS_HEADLESS_LINE`], and clears
+      `ActiveEffectSounds` when `HeadlessPresentation` is enabled, else refuses with typed `NotPorted` before any write.
+    - Non-empty `ActiveStatusEffects` preflights every `StatusEffectDef` (`StatusEffectType`, `OnDurationEnd` behavior
+      residency), `SkillEffectManager.NotifySkillEvent`, and `WillowAIPawn` den stats (`ClearDenStats` via shared
+      `reset_ai::preflight_remove_den_stats_for_ai_pawn`), then commits `OnDurationEnd` via `run_behaviors_counted`,
+      deduplicated `NotifySkillEvent(41, None, WPC, ...)` per unique `StatusEffectType`, `ClearDenStats`, 7 zeroed
+      `OngoingEffects`, empty arrays, and `bStatusEffectsCleared := true`.
+    - Non-None `LastPrimaryStatusEffect` clears to `None` when `OwnerTarget` is `None`, dispatches
+      `OwnerTarget.ReactToPrimaryStatusEffect(None)` when bound/scripted (marking mid-commit `NotYet` with
+      `after_partial_writes`), or refuses with typed `NotRead` (`IStatusEffectTarget.ReactToPrimaryStatusEffect`) before
+      any write when unread/unbound.
+- **Tests (synthetic fixtures):** expanded `crates/ow-combat/src/bleed_natives_tests.rs` and updated
+  `crates/ow-combat/src/reset_ai_tests.rs` covering all three items (no-geometry vs held-geometry/blocked
+  `Actor.SetLocation`, non-empty `Touching`, `PlayUIAkEvent` with unloaded `AkEvent`, non-empty `ActiveStatusEffects` /
+  `ActiveEffectSounds` / `LastPrimaryStatusEffect` / `OwnerTarget` vs non-empty `ActiveEmitters` `NotRead`, and
+  Reference unchanged).
+- **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
+  `tools/decisions_index.py` (counts in the lane hand-back).
+- **Not verified:** everything in the running game.
+- **Sensitive files:** none.
