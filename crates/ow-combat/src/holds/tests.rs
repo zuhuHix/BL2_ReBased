@@ -761,3 +761,91 @@ fn phase_lock_on_hold_checks_the_field_before_the_unloaded_receiver() {
         assert!(e.vm.defs.is_unloaded(&e.vm.space, lazy), "{field:?}: still not loaded");
     }
 }
+
+/// Lane IMPL-PHASELOCK-TARGETING-AND-HOLDS (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4, decision
+/// `2026-12-04-17`): `WillowAIBlackboardComponent`, `WillowAIDenComponent`, and `WillowAIEncounterComponent` behave
+/// identically to `WillowAIComponent` across `HoldPhaseLock` / `PhaseLockOnHold` / `ReleasePhaseLock` /
+/// `HeadLookOnHold` and the `AIComponent` hold lists, while unknown subclasses still refuse with `NotRead`.
+#[test]
+fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_refuse() {
+    let mut e = Env::new(ParityMode::Off);
+    let obj = e.vm.find_class("Toy.ToyObject").unwrap();
+    let o = PropKind::Object { class: obj };
+    let obj_arr = PropKind::Array(Box::new(o.clone()));
+    let wc = class(
+        &mut e.vm,
+        WILLOW_COMPONENT,
+        e.component,
+        &[("PhaseLockHolds", obj_arr.clone()), ("HeadLookHolds", obj_arr)],
+    );
+    let bb = class(&mut e.vm, WILLOW_COMPONENT_SUBCLASSES[0], wc, &[]);
+    let den = class(&mut e.vm, WILLOW_COMPONENT_SUBCLASSES[1], wc, &[]);
+    let enc = class(&mut e.vm, WILLOW_COMPONENT_SUBCLASSES[2], den, &[]);
+    let unknown = class(&mut e.vm, "WillowGame.ToyUnknownSubAIComponent", wc, &[]);
+
+    let pl_on = declare(&mut e.vm, wc, PHASE_LOCK_ON_HOLD, vec![], Some(PropKind::Bool));
+    let p_hold = vec![decl(&mut e.vm, "Holder", o.clone())];
+    let pl_hold = declare(&mut e.vm, wc, HOLD_PHASE_LOCK, p_hold, None);
+    let p_rel = vec![decl(&mut e.vm, "Holder", o)];
+    let pl_rel = declare(&mut e.vm, wc, RELEASE_PHASE_LOCK, p_rel, None);
+    let hl_on = declare(&mut e.vm, wc, HEAD_LOOK_ON_HOLD, vec![], Some(PropKind::Bool));
+    register(&mut e.vm).unwrap();
+
+    let tag1 = e.vm.instantiate(e.thing, "Tag1").unwrap();
+    let tag2 = e.vm.instantiate(e.thing, "Tag2").unwrap();
+    let demigod_hold = e.natives.iter().find(|(k, _)| k == "HoldDemigod").unwrap().1;
+    let demigod_on = e.natives.iter().find(|(k, _)| k == "DemigodOnHold").unwrap().1;
+    let demigod_rel = e.natives.iter().find(|(k, _)| k == "ReleaseDemigod").unwrap().1;
+
+    for (label, cls) in [
+        ("WillowAIComponent", wc),
+        ("WillowAIBlackboardComponent", bb),
+        ("WillowAIDenComponent", den),
+        ("WillowAIEncounterComponent", enc),
+    ] {
+        let comp = e.vm.instantiate(cls, label).unwrap();
+        // PhaseLockHolds: initially false; None holder ignored; deduped append; release removes entry.
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+        let writes = e.vm.space.heap.committed_writes();
+        e.vm.call(pl_hold, Some(comp), vec![Value::Object(None)]).unwrap();
+        assert_eq!(e.vm.space.heap.committed_writes(), writes, "{label}: None holder writes nothing");
+        e.vm.call(pl_hold, Some(comp), vec![Value::Object(Some(tag1))]).unwrap();
+        e.vm.call(pl_hold, Some(comp), vec![Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(array(&mut e.vm, comp, "PhaseLockHolds").unwrap(), vec![Value::Object(Some(tag1))], "{label} dedup");
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+        e.vm.call(pl_hold, Some(comp), vec![Value::Object(Some(tag2))]).unwrap();
+        e.vm.call(pl_rel, Some(comp), vec![Value::Object(None)]).unwrap();
+        e.vm.call(pl_rel, Some(comp), vec![Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(array(&mut e.vm, comp, "PhaseLockHolds").unwrap(), vec![Value::Object(Some(tag2))], "{label}");
+        e.vm.call(pl_rel, Some(comp), vec![Value::Object(Some(tag2))]).unwrap();
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+
+        // HeadLookOnHold: reflects HeadLookHolds.
+        assert_eq!(e.vm.call(hl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+        set(&mut e.vm, comp, "HeadLookHolds", Value::array(vec![Value::Object(Some(tag1))])).unwrap();
+        assert_eq!(e.vm.call(hl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+
+        // Inherited AIComponent typed holds (Demigod) also admit all three subclasses.
+        let hold_name = Value::Name(e.vm.space.names.intern("TestHold"));
+        e.vm.call(demigod_hold, Some(comp), vec![hold_name.clone(), Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(e.vm.call(demigod_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+        e.vm.call(demigod_rel, Some(comp), vec![hold_name, Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(e.vm.call(demigod_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+    }
+
+    // Unknown subclass still refuses with NotRead on every hold native.
+    let unk = e.vm.instantiate(unknown, "Unknown").unwrap();
+    for f in [pl_on, hl_on] {
+        phase_not_read(e.vm.call(f, Some(unk), vec![]).map(|r| r.ret), "ToyUnknownSubAIComponent is not read");
+    }
+    for f in [pl_hold, pl_rel] {
+        phase_not_read(
+            e.vm.call(f, Some(unk), vec![Value::Object(Some(tag1))]).map(|r| r.ret),
+            "ToyUnknownSubAIComponent is not read",
+        );
+    }
+    assert!(matches!(
+        e.vm.call(demigod_on, Some(unk), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+}
