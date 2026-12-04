@@ -1131,6 +1131,7 @@ pub fn willow_game() -> Vec<u8> {
         "HitRegionReduction",
         "ShieldReduction",
         "DamageDealtToShields",
+        "DamageSeverityPercent",
         "IntrinsicArmorReduction",
         "DamageSurfaceReduction",
         "HitRegionCapReduction",

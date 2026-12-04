@@ -286,6 +286,25 @@ pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> 
     Ok(())
 }
 
+/// Requires `DamageSeverityPercent` to be declared as a scalar float (`array_dim == 1`) on `DamageEventSummary`
+/// (review r1 of #834, finding 5: checked before committing a positive shield hit so severity is never silently
+/// dropped). Reads only.
+pub fn check_severity_field(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> Result<(), VmError> {
+    let bad = |m: String| VmError::Script { function: what.to_string(), message: m };
+    let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| bad("DamageSummary's struct has no layout".into()))?;
+    let d = vm
+        .space
+        .names
+        .find("DamageSeverityPercent")
+        .and_then(|n| layout.field(n))
+        .map(|(_, d)| d)
+        .ok_or_else(|| bad("DamageEventSummary declares no DamageSeverityPercent".into()))?;
+    if !matches!(d.kind, ow_object::layout::PropKind::Float) || d.array_dim != 1 {
+        return Err(bad(format!("DamageSeverityPercent is declared as {:?}[{}], not a scalar float", d.kind, d.array_dim)));
+    }
+    Ok(())
+}
+
 /// Stage 15's entry guards in Off (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2.1, reviews r1 and r2 of #837):
 /// non-None resident `Engine.Controller` instigator with scalar `bIsPlayer == false`, NOT an instigator whose scalar
 /// `Pawn` is an `Engine.Vehicle` (`IsA(Engine.Vehicle)`), AND a resident `WillowGame.WillowPawn` victim whose class
@@ -677,12 +696,15 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         && let Some(v) = victim
     {
         let before = damage;
-        shield_plan = crate::shield_stage::plan_shield(vm, v, instigator, player_instigator, source, type_definition, damage)?;
+        shield_plan =
+            crate::shield_stage::plan_shield(vm, Some(pipeline), v, instigator, player_instigator, source, type_definition, damage)?;
         if let Some(p) = &shield_plan {
             damage = p.carry;
             store(vm, &mut summary, "ShieldReduction", Value::Float(before - damage));
             store(vm, &mut summary, "DamageDealtToShields", Value::Float(p.absorbed));
             if let Some(sev) = p.severity_percent {
+                let (sum_ty, _) = summary_schema(vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
+                check_severity_field(vm, sum_ty, "WillowDamagePipeline.AdjustDamage")?;
                 store(vm, &mut summary, "DamageSeverityPercent", Value::Float(sev));
             }
         }

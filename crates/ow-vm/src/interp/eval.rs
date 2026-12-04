@@ -149,6 +149,57 @@ pub(crate) fn alias_value<'a>(vm: &'a Vm, alias: &'a Alias) -> Result<&'a Value,
     place_ref(vm, &alias.0)
 }
 
+/// The declared `array_dim` of the property or struct field an `out` argument aliases (review r1 of #834):
+/// - `Place::Prop(_, at)`: `classes.decl(at.prop).array_dim`.
+/// - `Place::In(base, path)`: for a `Place::Prop(_, at)` base, walks declared `PropKind`s along `path` (`Step::Field(e)`
+///   reads `entry_field(e).1.array_dim`, `Step::Element(_)` resets `array_dim` to `1`); for any other base (e.g. a
+///   local struct `LocalHolder.Trackers[0]`), when `path` ends in `Step::Field(e)` inside a `Value::Struct(st)`, reads
+///   `struct_layout(st.ty).entry_field(e).1.array_dim`.
+/// Returns `None` for temporaries or undeclared storage. Read only.
+pub(crate) fn alias_array_dim(vm: &Vm, alias: &Alias) -> Option<i32> {
+    let classes = &vm.space.classes;
+    match &alias.0 {
+        Place::Prop(_, at) => classes.decl(at.prop).map(|d| d.array_dim),
+        Place::In(base, path) => {
+            if path.is_empty() {
+                return match base.as_ref() {
+                    Place::Prop(_, at) => classes.decl(at.prop).map(|d| d.array_dim),
+                    _ => None,
+                };
+            }
+            if let Place::Prop(_, at) = base.as_ref() {
+                let d = classes.decl(at.prop)?;
+                let mut kind = d.kind.clone();
+                let mut dim = d.array_dim;
+                for &s in path {
+                    match (kind, s) {
+                        (PropKind::Array(inner), Step::Element(_)) => {
+                            kind = *inner;
+                            dim = 1;
+                        }
+                        (PropKind::Struct(ty), Step::Field(e)) => {
+                            let fd = classes.struct_layout(ty)?.entry_field(e)?.1;
+                            kind = fd.kind.clone();
+                            dim = fd.array_dim;
+                        }
+                        _ => return None,
+                    }
+                }
+                return Some(dim);
+            }
+            let parent = aggregate::walk(place_ref(vm, base).ok()?, &path[..path.len() - 1]).ok()?;
+            match (parent, path[path.len() - 1]) {
+                (Value::Struct(st), Step::Field(e)) => {
+                    classes.struct_layout(st.ty)?.entry_field(e).map(|(_, d)| d.array_dim)
+                }
+                (Value::Array(_), Step::Element(_)) => Some(1),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ the frame
 
 /// Before the depth check, as the C++ `invoke`: a function that cannot run says why, and its script is decoded.
