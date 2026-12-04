@@ -1129,14 +1129,21 @@ pub fn pool_for_resource(
 }
 
 /// The pool manager `m` already holds for `res`, by the resource map, resolved (invalid when none). Reads only.
-fn existing_pool(vm: &Vm, m: ObjRef, res: ObjRef) -> Result<PoolRef, VmError> {
-    Ok(match map_slot(vm, m, res)? {
+pub fn existing_pool(vm: &Vm, m: ObjRef, res: ObjRef) -> Result<PoolRef, VmError> {
+    existing_pool_in(&vm.space, map_slot(vm, m, res)?, m)
+}
+
+/// [`existing_pool`] with the map's slot for the resource already looked up (`PoolMaps::slot`), for a caller that
+/// holds the object space and the map but not the VM (an engine-query handler; lane IMPL-LINKS-5-13-14-TAIL). Reads
+/// only.
+pub fn existing_pool_in(space: &ObjectSpace, map_slot: Option<u8>, m: ObjRef) -> Result<PoolRef, VmError> {
+    Ok(match map_slot {
         Some(i) if i < POOL_SLOTS => {
-            let guid = match slot(&vm.space, m, i)? {
-                Some(p) => byte(&vm.space, p, "PoolGUID")?,
+            let guid = match slot(space, m, i)? {
+                Some(p) => byte(space, p, "PoolGUID")?,
                 None => INVALID_BYTE,
             };
-            resolve(&vm.space, PoolRef::new(Some(m), i, guid, None))?.0
+            resolve(space, PoolRef::new(Some(m), i, guid, None))?.0
         }
         _ => PoolRef::INVALID,
     })

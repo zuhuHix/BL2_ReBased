@@ -22,6 +22,7 @@ pub mod combat_music;
 pub mod link34;
 pub mod shield_stage;
 pub mod links34_tail;
+pub mod links5_13_14;
 pub mod links1314;
 pub mod loot;
 pub mod maya9;

@@ -121,16 +121,23 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
     let all = world.vm.native_shadows();
     let shadows: Vec<_> = all.iter().filter(|s| !shared_wrapper_shadow(s)).collect();
     assert!(shadows.is_empty(), "keys one pack bound and another gave up: {shadows:#?}");
-    // Both allowance arms are met here, each key once: the helper's #[track_caller] names the action skill file.
+    // The allowance arms met here: the helper's #[track_caller] names the action skill file. `ResolveContext` is the
+    // combat world's own binding (lane IMPL-LINKS-5-13-14-TAIL), which both later packs give up, so it shows twice.
     let mut allowed: Vec<&str> = all.iter().filter(|s| shared_wrapper_shadow(s)).map(|s| s.key.as_str()).collect();
     allowed.sort_unstable();
     let mut want = vec![
         ow_inventory::equip::natives::ADD_MODIFIER,
         super::super::ACTOR_TRACE_KEY,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
+        ow_inventory::equip::natives::RESOLVE_CONTEXT,
     ];
     want.sort_unstable();
-    assert_eq!(allowed, want, "the three allowed shadows, met by this test's packs");
+    assert_eq!(allowed, want, "the allowed shadows, met by this test's packs");
+    let combat_bound = all
+        .iter()
+        .filter(|s| s.key == ow_inventory::equip::natives::RESOLVE_CONTEXT)
+        .all(|s| s.bound_by.replace('\\', "/").ends_with("ow-combat/src/links5_13_14.rs"));
+    assert!(combat_bound, "the combat world binds ResolveContext first: {all:#?}");
     // The key answers with the kernel pack's rule: its declaration check, not a placeholder's NotRead.
     let class = world.vm.find_class("WillowGame.WillowPawn").unwrap();
     let pawn = world.vm.instantiate(class, "Pawn").unwrap();

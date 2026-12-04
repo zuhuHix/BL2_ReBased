@@ -744,6 +744,11 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         ow_combat::combat_music::preload_manager_inputs(&mut world.vm)?;
         // The dialog globals `AddKillStreakScore` reads (lane IMPL-LINKS-3-4-TAIL; a logged UNVERIFIED harness input).
         ow_combat::links34_tail::preload_dialog_globals(&mut world.vm)?;
+        // Lane IMPL-LINKS-5-13-14-TAIL (NATIVE_LINKS_5_13_14_TAIL.md section 7): the AI mind class chain's interface
+        // tables resolved at set-up, and the hub's ruling of 2026-12-04 on the down telemetry call's no-op stand-in
+        // (each a logged UNVERIFIED harness input).
+        ow_combat::links5_13_14::resolve_mind_tables(&mut world.vm)?;
+        ow_combat::links5_13_14::enable_down_telemetry_no_op(&mut world.vm)?;
         // Lane IMPL-PLAYER-PAWN-FLAG: the player set-up's Pawn, deferred until #805's three natives, is on (UNVERIFIED;
         // it logs its own set-up line).
         ow_combat::run::enable_player_pawn_during_set_up(&mut world.vm)?;
