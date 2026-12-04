@@ -1180,6 +1180,7 @@ impl MissionScript {
             for (path, body) in OFF_ONLY {
                 bind_optional(vm, path, self.native(path, body))?;
             }
+            crate::dialog::register_trigger_group_event(vm)?;
         }
         bind(
             vm,

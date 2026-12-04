@@ -1966,6 +1966,18 @@ fn dialog_vocabulary(t: &mut ScriptToy, object: i32) {
     t.prop("Object", behavior, "EventTag", 0, object);
     t.prop("Object", behavior, "Group", 0, object);
     t.prop("Bool", behavior, "bForcePlayImmediate", 0, 0);
+    let mgr = t.class("GearboxDialogManager", object);
+    native(
+        t,
+        mgr,
+        "TriggerGroupEvent",
+        &[
+            Param { type_ref: object, ..Param::new("Object", "Group") },
+            Param { type_ref: object, ..Param::new("Object", "EventTag") },
+        ],
+        Some(("Object", object)),
+        NATIVE,
+    );
 }
 
 /// The dialog objects of the mission package: a name tag, an audio event, two tags (`Tag_Use` for the director's
@@ -2748,4 +2760,15 @@ fn the_bridge_re_evaluates_kernel_registered_conditions_after_its_observers() {
         other => panic!("{other:?}"),
     }
     assert_eq!(*counts.borrow(), ["load", "status", "status"]);
+}
+
+#[test]
+fn mission_bridge_wires_trigger_group_event_in_off_only() {
+    let mut off = Env::with_mode(false, ParityMode::Off);
+    let f_off = off.vm().find_function(crate::dialog::TRIGGER_GROUP_EVENT_GEARBOX).unwrap();
+    assert!(off.vm().is_bound(f_off), "MissionScript::bind_natives binds TriggerGroupEvent in Off");
+
+    let mut rf = Env::with_mode(false, ParityMode::Reference);
+    let f_ref = rf.vm().find_function(crate::dialog::TRIGGER_GROUP_EVENT_GEARBOX).unwrap();
+    assert!(!rf.vm().is_bound(f_ref), "MissionScript::bind_natives leaves TriggerGroupEvent unbound in Reference");
 }

@@ -331,10 +331,25 @@ fn live_dialog_manager_and_unloaded_objects_refuse_and_malformed_decls_are_scrip
     let arr_group_dlg = x.make("Test.ArrayGroupDialogGlobals");
     script(x.vm.call(x.instance_fn, Some(arr_group_dlg), vec![Value::Object(Some(tag))]));
 
-    // Wrong receiver class or non-object EventTag -> VmError::Script.
+    // Wrong receiver class or non-object EventTag / optional args -> VmError::Script.
     let plain = x.make("Core.Object");
     script(x.vm.call(x.instance_fn, Some(plain), vec![Value::Object(Some(tag))]));
     script(x.vm.call(x.static_fn, None, vec![Value::Int(7)]));
+    script(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag)), Value::Int(3)]));
+}
+
+#[test]
+fn hit_pack_wires_dialog_templates_in_off_only() {
+    use ow_vm::api::NativePack;
+    let mut off = fx_in(ParityMode::Off);
+    crate::hit::Pack.register(&mut off.vm).unwrap();
+    assert!(off.vm.is_bound(off.static_fn));
+    assert!(off.vm.is_bound(off.instance_fn));
+
+    let mut rf = fx_in(ParityMode::Reference);
+    crate::hit::Pack.register(&mut rf.vm).unwrap();
+    assert!(!rf.vm.is_bound(rf.static_fn));
+    assert!(!rf.vm.is_bound(rf.instance_fn));
 }
 
 #[test]

@@ -164,8 +164,21 @@ fn world_globals(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
 }
 
 fn arg_event_tag(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
-    if !c.has(0) {
+    if c.arg_count() < 1 || !c.has(0) {
         return Err(bad(what, "expected EventTag argument"));
+    }
+    for i in 1..4 {
+        if i < c.arg_count() && c.has(i) {
+            match c.arg(i)? {
+                Value::None | Value::Object(_) | Value::Interface(_) => {}
+                other => {
+                    return Err(bad(
+                        what,
+                        format!("argument {i} holds {}, not an object or None", other.kind_name()),
+                    ));
+                }
+            }
+        }
     }
     match c.arg(0)? {
         Value::None | Value::Object(None) => Ok(None),

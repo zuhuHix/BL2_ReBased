@@ -838,11 +838,14 @@ impl DialogSystem {
             let mut seen = BTreeSet::new();
             seen.insert(o);
             let mut cursor = o;
+            let mut terminated = false;
             for _ in 0..MAX_TAG_PARENT_DEPTH {
                 let Some(parent) = prop(vm, cursor, "ParentTag")? else {
+                    terminated = true;
                     break;
                 };
                 if object(vm, &parent)?.is_none() {
+                    terminated = true;
                     break;
                 }
                 let loaded = self.load(vm, &parent)?;
@@ -854,6 +857,11 @@ impl DialogSystem {
                     ancestors.push(p);
                 }
                 cursor = loaded;
+            }
+            if !terminated {
+                return Err(DialogError::Malformed(
+                    "dialog tag ParentTag chain exceeds depth limit".to_string(),
+                ));
             }
         }
         Ok(Tag {
@@ -1968,6 +1976,32 @@ fn is_net_mode_client_off(vm: &Vm, world_info: ObjRef, what: &str) -> Result<boo
     Ok(*mode == client_val)
 }
 
+fn validate_dialog_events_schema(
+    vm: &Vm,
+    group: ObjRef,
+    what: &str,
+) -> Result<(PropId, StructId, usize, usize), VmError> {
+    let (p_events, d_events) = prop_decl_off(vm, group, "DialogEvents", what)?;
+    let PropKind::Array(inner) = &d_events.kind else {
+        return Err(bad_group_trigger(what, "DialogEvents is not declared as an array of structs"));
+    };
+    let PropKind::Struct(sid) = **inner else {
+        return Err(bad_group_trigger(what, "DialogEvents is not declared as an array of structs"));
+    };
+    if d_events.array_dim != 1 {
+        return Err(bad_group_trigger(what, "DialogEvents is not declared as a dynamic array"));
+    }
+    let (idx_tag, d_tag) = struct_field_off(vm, sid, "Tag", what)?;
+    if !matches!(d_tag.kind, PropKind::Object { .. }) || d_tag.array_dim != 1 {
+        return Err(bad_group_trigger(what, "DialogEvent.Tag is not declared as a scalar object"));
+    }
+    let (idx_enabled, d_enabled) = struct_field_off(vm, sid, "bEnabled", what)?;
+    if !matches!(d_enabled.kind, PropKind::Bool) || d_enabled.array_dim != 1 {
+        return Err(bad_group_trigger(what, "DialogEvent.bEnabled is not declared as a scalar bool"));
+    }
+    Ok((p_events, sid, idx_tag, idx_enabled))
+}
+
 /// Strictly load-free, write-free `Group.FindEvent(Tag, bAllowDisabled = false)` scan in `ParityMode::Off`
 /// (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md section 3.1-3.2; UNVERIFIED).
 ///
@@ -1980,17 +2014,20 @@ pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Optio
     resident_off(vm, group)?;
     resident_off(vm, tag)?;
 
-    // Collect tag ancestors via ParentTag (if declared), strictly load-free with cycle detection.
+    // Collect tag ancestors via ParentTag (if declared), strictly load-free with cycle and depth detection.
     let mut ancestors: BTreeSet<ObjRef> = BTreeSet::new();
     let mut visited: BTreeSet<ObjRef> = BTreeSet::new();
     visited.insert(tag);
     let mut cursor = tag;
+    let mut terminated = false;
     for _ in 0..MAX_TAG_PARENT_DEPTH {
         let class = vm.space.heap.get(cursor)?.class;
         if vm.space.prop(class, "ParentTag").is_none() {
+            terminated = true;
             break;
         }
         let Some(parent) = scalar_obj_off(vm, cursor, "ParentTag", WHAT)? else {
+            terminated = true;
             break;
         };
         resident_off(vm, parent)?;
@@ -2000,26 +2037,12 @@ pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Optio
         ancestors.insert(parent);
         cursor = parent;
     }
+    if !terminated {
+        return Err(bad_group_trigger(WHAT, "dialog tag ParentTag chain exceeds depth limit"));
+    }
 
     // Validate DialogEvents declaration and element struct fields even when empty.
-    let (p_events, d_events) = prop_decl_off(vm, group, "DialogEvents", WHAT)?;
-    let PropKind::Array(inner) = &d_events.kind else {
-        return Err(bad_group_trigger(WHAT, "DialogEvents is not declared as an array of structs"));
-    };
-    let PropKind::Struct(sid) = **inner else {
-        return Err(bad_group_trigger(WHAT, "DialogEvents is not declared as an array of structs"));
-    };
-    if d_events.array_dim != 1 {
-        return Err(bad_group_trigger(WHAT, "DialogEvents is not declared as a dynamic array"));
-    }
-    let (idx_tag, d_tag) = struct_field_off(vm, sid, "Tag", WHAT)?;
-    if !matches!(d_tag.kind, PropKind::Object { .. }) || d_tag.array_dim != 1 {
-        return Err(bad_group_trigger(WHAT, "DialogEvent.Tag is not declared as a scalar object"));
-    }
-    let (idx_enabled, d_enabled) = struct_field_off(vm, sid, "bEnabled", WHAT)?;
-    if !matches!(d_enabled.kind, PropKind::Bool) || d_enabled.array_dim != 1 {
-        return Err(bad_group_trigger(WHAT, "DialogEvent.bEnabled is not declared as a scalar bool"));
-    }
+    let (p_events, sid, idx_tag, idx_enabled) = validate_dialog_events_schema(vm, group, WHAT)?;
 
     let Value::Array(items) = vm.space.read(group, PropAddr::scalar(p_events))? else {
         return Err(bad_group_trigger(WHAT, "DialogEvents does not hold an array"));
@@ -2113,8 +2136,10 @@ fn trigger_group_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     resident_off(c.vm, group)?;
     resident_off(c.vm, tag)?;
 
-    // Step 3 preflight: required group and tag declarations (`array_dim == 1`).
+    // Step 3 preflight: required group and tag declarations (`array_dim == 1`), including `DialogEvents` schema
+    // before step 4/5 short-circuits (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md §3.2 step 3).
     let _ = scalar_obj_off(c.vm, group, "SharedDialogEvent", WHAT)?;
+    let _ = validate_dialog_events_schema(c.vm, group, WHAT)?;
     let sound_effect = scalar_bool_off(c.vm, tag, "bSoundEffect", WHAT)?;
 
     // Step 4: Evaluate WillowDialogEventTag.IsValid() read-only.

@@ -1741,6 +1741,13 @@ fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_r
         ];
         let bad_grp = vm.space.classes.define("Test.BadSharedEventGroup", Some(obj), bad_grp_props).unwrap();
 
+        // Bad DialogEvents kind group class for step-3 schema preflight check before step 4/5 short-circuits.
+        let bad_ev_props = vec![
+            PropertyDecl::new(vm.space.names.intern("SharedDialogEvent"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("DialogEvents"), PropKind::Int),
+        ];
+        let bad_ev_grp = vm.space.classes.define("Test.BadDialogEventsGroup", Some(obj), bad_ev_props).unwrap();
+
         let mk_fn = |vm: &mut Vm, path: &str, owner| {
             let params = ["Group", "Tag", "Instigator", "Other", "ObjectParameter", "Reuse"]
                 .iter()
@@ -1755,16 +1762,17 @@ fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_r
         let f_g = mk_fn(&mut vm, TRIGGER_GROUP_EVENT_GEARBOX, gdm);
         let f_w = mk_fn(&mut vm, TRIGGER_GROUP_EVENT_WILLOW, wdm);
         register_trigger_group_event(&mut vm).unwrap();
-        (vm, wi, gi, wdm, w_tag, grp, bad_grp, ev_sid, f_g, f_w)
+        (vm, wi, gi, wdm, w_tag, grp, bad_grp, bad_ev_grp, ev_sid, f_g, f_w)
     };
 
     // 1. ParityMode::Reference binds nothing.
-    let (vm_ref, _, _, _, _, _, _, _, fg_r, fw_r) = build_vm(ParityMode::Reference);
+    let (vm_ref, _, _, _, _, _, _, _, _, fg_r, fw_r) = build_vm(ParityMode::Reference);
     assert!(!vm_ref.is_bound(fg_r));
     assert!(!vm_ref.is_bound(fw_r));
 
     // 2. ParityMode::Off binds both and enforces strict preflight & gates.
-    let (mut vm, wi_c, gi_c, wdm_c, w_tag_c, grp_c, bad_grp_c, ev_sid, f_g, f_w) = build_vm(ParityMode::Off);
+    let (mut vm, wi_c, gi_c, wdm_c, w_tag_c, grp_c, bad_grp_c, bad_ev_grp_c, ev_sid, f_g, f_w) =
+        build_vm(ParityMode::Off);
     assert!(vm.is_bound(f_g));
     assert!(vm.is_bound(f_w));
 
@@ -1863,4 +1871,13 @@ fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_r
     let err_cyc = find_event_match_off(&vm, grp, tag_child).unwrap_err();
     assert!(matches!(err_cyc, VmError::Script { .. }), "{err_cyc:?}");
     assert_eq!(marks(&vm), m7);
+
+    // Step-3 DialogEvents schema preflight catches malformed DialogEvents BEFORE bMultiplayerOnly / NM_Client short-circuits!
+    set_p(&mut vm, tag_parent, "ParentTag", Value::Object(None));
+    set_p(&mut vm, tag_child, "bMultiplayerOnly", Value::Bool(true));
+    let bad_ev_grp = vm.space.alloc(bad_ev_grp_c, "BadEvGrp", None, Origin::Runtime).unwrap();
+    let m8 = marks(&vm);
+    let err_ev = vm.call(f_w, Some(mgr), vec![Value::Object(Some(bad_ev_grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_ev, VmError::Script { .. }), "{err_ev:?}");
+    assert_eq!(marks(&vm), m8);
 }
