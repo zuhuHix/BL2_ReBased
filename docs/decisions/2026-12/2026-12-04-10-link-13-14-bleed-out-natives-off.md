@@ -59,3 +59,22 @@ here is UNVERIFIED in the running game.** `ParityMode::Reference` stays complete
   `tools/decisions_index.py` (counts in the lane hand-back).
 - **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Review r1 (#832, 2026-12-04):**
+  - Rebased cleanly onto `origin/main` (`ad1c96578`).
+  - `is_local_controller`: on networked `PlayerController`, queries `ow_world::world::is_local_player` directly
+    (read-only, load-free) instead of `Vm::find_method` / `call_script`, so read-only behavior preflight never loads
+    class code or dispatches an unchecked `IsLocalPlayerController` override.
+  - `reset_ai`: refuses with typed `NotRead` when no `AiRegistry` service is installed (unknown membership) as well as
+    when non-empty; only an explicitly installed empty `AiRegistry` returns `Ok(Value::None)`.
+  - `slice_gate.rs`: limited `enable_headless_no_geometry_teleport` to the mapless combat route (`map.is_none()`),
+    leaving `--map` worlds without automatic teleport opt-in.
+  - `set_collision`: dispatches the exact preflighted `FuncId` returned by `ow_vm::states::find_loaded_event` instead
+    of re-looking up via `send_event`, with a test verifying that a failing `CollisionChanged` preserves its typed
+    stop and carries `after_partial_writes`.
+  - `is_using_vehicle_ex`: requires argument 0 (`bCheckDrivenVehicle`, rejecting omitted or explicit `Value::None`) and
+    validates that parameter 1 (`Vehicle`) is declared as a scalar `out` object (`array_dim == 1`,
+    `PropKind::Object`) before `check_out`.
+  - `far_move` / `set_rotation` / `holstered_slots_all_empty`: reject any non-empty `Attached` array (even all-`None`
+    entries) before writes, and require `HolsteredWeaponSlots` / `HolsteredWeaponDisplaySlots` to be declared as
+    3-entry fixed arrays (`array_dim == 3`).
+  - `bleed_natives_tests.rs`: asserted literal `7` for `OngoingEffects` length and added tests for all review fixes.

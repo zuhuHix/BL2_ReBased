@@ -317,6 +317,7 @@ fn fx(mode: ParityMode) -> Fx {
 
     let mut wpc_props = actor_props(&mut vm);
     wpc_props.push(decl(&mut vm, "Pawn", o.clone()));
+    wpc_props.push(decl(&mut vm, "Player", o.clone()));
     wpc_props.push(decl(&mut vm, "CameraAnimPlayer", o.clone()));
     wpc_props.push(decl(
         &mut vm,
@@ -536,7 +537,7 @@ fn clear_all_status_effects_empty_path_refusals_and_no_preflight_dispatch() {
     assert_eq!(get(&mut x.vm, comp, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
     match get(&mut x.vm, comp, "OngoingEffects").unwrap() {
         Some(Value::Array(items)) => {
-            assert_eq!(items.len(), ONGOING_EFFECT_SLOTS);
+            assert_eq!(items.len(), 7);
             for item in items.iter() {
                 assert_eq!(item, &x.vm.space.classes.zero_value(&PropKind::Struct(x.ongoing_sid)));
             }
@@ -684,16 +685,55 @@ fn is_local_controller_handles_ai_standalone_and_networked_delegation() {
     set(&mut x.vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
     assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(true));
 
-    // Networked -> delegates to IsLocalPlayerController.
-    let is_local_flag = Rc::new(Cell::new(false));
-    let fl = Rc::clone(&is_local_flag);
+    // Networked -> uses the read-only world local-player query, NEVER loads class code or dispatches an override.
+    let override_called = Rc::new(Cell::new(false));
+    let called_flag = Rc::clone(&override_called);
     let ilpc = x.vm.find_function("Engine.PlayerController.IsLocalPlayerController").unwrap();
-    x.vm.register_native_for(ilpc, Rc::new(move |_| Ok(Value::Bool(fl.get())))).unwrap();
+    x.vm.register_native_for(
+        ilpc,
+        Rc::new(move |_| {
+            called_flag.set(true);
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
 
     set(&mut x.vm, wi, "NetMode", Value::Byte(3)).unwrap(); // NM_Client
+    // Without Actors service -> LayerAbsent, zero writes/loads, override NOT invoked.
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_pc_local, Some(wpc), vec![]),
+        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert!(!override_called.get());
+
+    // With Actors service: unlisted WPC with Player=None -> false; listed WPC -> true; zero writes/loads.
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    let actors_svc = x.vm.add_service(actors).unwrap();
+    let before = counters(&x.vm);
     assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(false));
-    is_local_flag.set(true);
+    assert_eq!(counters(&x.vm), before);
+    assert!(!override_called.get());
+
+    // Unlisted WPC with non-None Player -> NotPorted, zero writes/loads.
+    let player_obj = make(&mut x.vm, x.object, "RemoteConn");
+    set(&mut x.vm, wpc, "Player", Value::Object(Some(player_obj))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_pc_local, Some(wpc), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert!(!override_called.get());
+
+    // Listed local player -> true, zero writes/loads, override still NOT invoked.
+    actors_svc.borrow_mut().add_local_player(wpc).unwrap();
+    let before = counters(&x.vm);
     assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(counters(&x.vm), before);
+    assert!(!override_called.get());
 }
 
 /// §7 item 6: `WillowPawn.StopSounds` and `WillowPlayerPawn.MarkDLEsForUpdate`
@@ -814,6 +854,38 @@ fn set_collision_handles_noop_block_toggle_event_and_collide_actors_refusal() {
     ));
     assert_eq!(counters(&x.vm), before);
     assert_eq!(changed_calls.get(), 1);
+
+    // Failing CollisionChanged preserves typed stop kind and attaches partial-writes evidence mark.
+    let mut x2 = fx(ParityMode::Off);
+    let p2 = make(&mut x2.vm, x2.willow_player_pawn, "PawnFail");
+    set(&mut x2.vm, p2, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut x2.vm, p2, "bBlockActors", Value::Bool(true)).unwrap();
+    set(&mut x2.vm, p2, "bIgnoreEncroachers", Value::Bool(false)).unwrap();
+    let f_cc2 = x2.vm.find_function("Engine.Actor.CollisionChanged").unwrap();
+    x2.vm
+        .register_native_for(
+            f_cc2,
+            Rc::new(|_| Err(NotYet::not_read("CollisionChanged body stop", RECORD).into())),
+        )
+        .unwrap();
+    match x2.vm.call(
+        x2.f_set_collision,
+        Some(p2),
+        vec![Value::Bool(true), Value::Bool(false), Value::Bool(true)],
+    ) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.contains(ow_world::actors::PARTIAL_WRITES),
+                "expected partial-writes mark, got: {}",
+                n.what
+            );
+        }
+        other => panic!("expected NotRead with partial-writes mark, got {other:?}"),
+    }
+    assert_eq!(get(&mut x2.vm, p2, "bBlockActors").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(&mut x2.vm, p2, "bIgnoreEncroachers").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x2.vm, p2, "bNetDirty").unwrap(), Some(Value::Bool(false)));
 }
 
 /// §7 item 8: `Controller.IsUsingVehicleEx`
@@ -856,7 +928,20 @@ fn is_using_vehicle_ex_checks_out_false_flag_and_driven_vehicle() {
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
 
-    // Non-out parameter failing NativeCall::check_out -> VmError::Script, nothing written.
+    // Omitted or explicit None bCheckDrivenVehicle -> VmError::Script, zero writes.
+    set(&mut x.vm, ctrl, "Pawn", Value::Object(None)).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_is_using_veh, Some(ctrl), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert!(matches!(
+        x.vm.call(x.f_is_using_veh, Some(ctrl), vec![Value::None, Value::Object(None)]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Non-out parameter failing declaration / check_out -> VmError::Script, nothing written.
     let bad_fn = def_native(
         &mut x.vm,
         "Test.BadCtrl.IsUsingVehicleEx",
@@ -868,10 +953,52 @@ fn is_using_vehicle_ex_checks_out_false_flag_and_driven_vehicle() {
         Some(PropKind::Bool),
     );
     x.vm.register_native_for(bad_fn, Rc::new(is_using_vehicle_ex)).unwrap();
-    set(&mut x.vm, ctrl, "Pawn", Value::Object(None)).unwrap();
     let before = counters(&x.vm);
     assert!(matches!(
         x.vm.call(bad_fn, Some(ctrl), vec![Value::Bool(true), Value::Object(None)]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Non-object out parameter declaration -> VmError::Script, nothing written.
+    let bad_kind_fn = def_native(
+        &mut x.vm,
+        "Test.BadKindCtrl.IsUsingVehicleEx",
+        x.controller,
+        &[
+            ("bCheckDrivenVehicle", PropKind::Bool, 0),
+            ("Vehicle", PropKind::Int, PropertyDecl::OUT),
+        ],
+        Some(PropKind::Bool),
+    );
+    x.vm.register_native_for(bad_kind_fn, Rc::new(is_using_vehicle_ex)).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(bad_kind_fn, Some(ctrl), vec![Value::Bool(true), Value::Int(0)]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Fixed-array out parameter declaration (array_dim != 1) -> VmError::Script, nothing written.
+    let p_check = PropertyDecl::new(x.vm.space.names.intern("bCheckDrivenVehicle"), PropKind::Bool);
+    let p_veh_arr = PropertyDecl::new(
+        x.vm.space.names.intern("Vehicle"),
+        PropKind::Object { class: x.object },
+    )
+    .with_flags(PropertyDecl::OUT)
+    .with_array_dim(2);
+    let bad_arr_decl = FunctionDecl::native(
+        ObjectPath::parse("Test.BadArrCtrl.IsUsingVehicleEx").unwrap(),
+        "Test.BadArrCtrl.IsUsingVehicleEx",
+    )
+    .with_owner(x.controller)
+    .with_params(vec![p_check, p_veh_arr])
+    .with_result(PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Bool));
+    let bad_arr_fn = x.vm.declare_function(bad_arr_decl).unwrap();
+    x.vm.register_native_for(bad_arr_fn, Rc::new(is_using_vehicle_ex)).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(bad_arr_fn, Some(ctrl), vec![Value::Bool(true), Value::Object(None)]),
         Err(VmError::Script { .. })
     ));
     assert_eq!(counters(&x.vm), before);
@@ -1021,6 +1148,31 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     ));
     assert_eq!(counters(&g.vm), before);
 
+    // 10h. Non-empty Attached array containing only None entries -> NotRead, zero writes on SetLocation,
+    // NoFailSetPawnLocation, and SetRotation.
+    let mut a = fx(ParityMode::Off);
+    let awpc = make(&mut a.vm, a.willow_player_controller, "AWPC");
+    let apawn = make(&mut a.vm, a.willow_player_pawn, "APawn");
+    set(&mut a.vm, apawn, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut a.vm, apawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut a.vm, apawn, "Attached", Value::array(vec![Value::Object(None)])).unwrap();
+    let aloc = vec_val(a.vector_sid, 9.0, 8.0, 7.0);
+    let arot = rot_val(a.rotator_sid, 11, 22, 33);
+    let before = counters(&a.vm);
+    assert!(matches!(
+        a.vm.call(a.f_set_loc, Some(apawn), vec![aloc.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        a.vm.call(a.f_no_fail_loc, Some(awpc), vec![Value::Object(Some(apawn)), aloc]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        a.vm.call(a.f_set_rot, Some(apawn), vec![arot]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&a.vm), before);
+
     // Reference refuses enabling headless teleport and binds none of the three.
     let mut r = fx(ParityMode::Reference);
     assert!(matches!(enable_headless_no_geometry_teleport(&mut r.vm), Err(VmError::Registration { .. })));
@@ -1042,19 +1194,26 @@ fn reset_ai_checks_registered_ai_list_directly_without_scanning_live_actors() {
     actors.place(mind).unwrap();
     x.vm.add_service(actors).unwrap();
 
-    // No AI context service -> no-op.
-    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
-
-    // Empty registered AI list -> no-op.
-    let reg = ai_registry(&mut x.vm).unwrap();
-    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
-
-    // Non-empty registered AI list -> typed NotRead.
-    reg.borrow_mut().register_ai(mind);
+    // Absent AiRegistry (unknown membership) -> typed NotRead, zero writes.
+    let before = counters(&x.vm);
     assert!(matches!(
         x.vm.call(x.f_reset_ai, Some(gi), vec![]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Explicitly installed empty registered AI list -> no-op (proves it reads AiRegistry, not live Actors).
+    let reg = ai_registry(&mut x.vm).unwrap();
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+
+    // Non-empty registered AI list -> typed NotRead, zero writes.
+    reg.borrow_mut().register_ai(mind);
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_reset_ai, Some(gi), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
 }
 
 /// §7 item 12: `WillowPawn.RefreshPawnGearLikenessComponents`
@@ -1091,6 +1250,44 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
     assert!(matches!(
         x.vm.call(x.f_refresh_gear, Some(pawn), vec![]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Malformed scalar HolsteredWeaponSlots / HolsteredWeaponDisplaySlots (array_dim != 3) -> VmError::Script, zero writes.
+    let o = PropKind::Object { class: x.object };
+    let bad_slots_props = vec![
+        decl(&mut x.vm, "InvManager", o.clone()),
+        decl(&mut x.vm, "Mesh", o.clone()),
+        decl(&mut x.vm, "HolsteredWeaponSlotUsed", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "CurrentNumOfHolsteredWeaponSlots", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "HolsteredWeaponSlots", PropKind::Struct(x.holster_sid)), // scalar (array_dim == 1)!
+        decl_arr(&mut x.vm, "HolsteredWeaponDisplaySlots", PropKind::Struct(x.holster_sid), 3),
+    ];
+    let bad_slots_cls = def_class(&mut x.vm, "Test.BadHolsterSlotsPawn", x.object, bad_slots_props);
+    let bad_slots_pawn = make(&mut x.vm, bad_slots_cls, "BadSlotsPawn");
+    set(&mut x.vm, bad_slots_pawn, "HolsteredWeaponSlotUsed", Value::Byte(2)).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(bad_slots_pawn), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    let bad_disp_props = vec![
+        decl(&mut x.vm, "InvManager", o.clone()),
+        decl(&mut x.vm, "Mesh", o),
+        decl(&mut x.vm, "HolsteredWeaponSlotUsed", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "CurrentNumOfHolsteredWeaponSlots", PropKind::Byte { enum_: None }),
+        decl_arr(&mut x.vm, "HolsteredWeaponSlots", PropKind::Struct(x.holster_sid), 3),
+        decl(&mut x.vm, "HolsteredWeaponDisplaySlots", PropKind::Struct(x.holster_sid)), // scalar (array_dim == 1)!
+    ];
+    let bad_disp_cls = def_class(&mut x.vm, "Test.BadHolsterDispPawn", x.object, bad_disp_props);
+    let bad_disp_pawn = make(&mut x.vm, bad_disp_cls, "BadDispPawn");
+    set(&mut x.vm, bad_disp_pawn, "HolsteredWeaponSlotUsed", Value::Byte(2)).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(bad_disp_pawn), vec![]),
+        Err(VmError::Script { .. })
     ));
     assert_eq!(counters(&x.vm), before);
 }
