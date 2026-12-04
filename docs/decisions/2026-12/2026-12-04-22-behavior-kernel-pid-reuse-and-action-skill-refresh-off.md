@@ -93,3 +93,13 @@ No real-game session was run. **UNVERIFIED in the running game.**
     evaluation (`calculate_state`) so constraint callbacks see it and post-write refusals carry `after_partial_writes`.
   - `ow-skills/src/action_skill/refresh_tests.rs`: replaced mocked pool/augment checks with a real refresh-driven
     deactivation test over a heap `SkillCooldownPool` object and added synthetic tests for all review fixes.
+- **Review r2 (#844, 2026-12-04):**
+  - `ow-skills/src/action_skill/refresh.rs` & `refresh_tests.rs`: dropped cached `wants_fn` / `blocked_fn` from `Plan`
+    (keeping preflight lookups as presence checks only) and re-resolved `OnActionSkillWantsToDeactivate` and
+    `IsDeactivateBlocked` against the action skill's current class and state in `commit` via
+    `find_loaded_method_or_not_read`, plus preflighted `Deactivate` / `Resume` / `Pause` class-code presence before
+    any write; added synthetic test coverage for state changes during `OnActionSkillWantsToDeactivate` and unloaded
+    transition methods.
+  - `ow-behavior/src/kernel/natives.rs` & `tests/allocators.rs`: moved `c.set_out(0, invalid)?` before the
+    sequence-owner cleanup callback loop in `force_unregister` and marked callback `NotYet` errors with
+    `after_partial_writes()`, with a synthetic out-alias test proving the handle is already `-1` on callback failure.

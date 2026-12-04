@@ -6,10 +6,11 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use ow_core::ParityMode;
+use ow_core::{NotYet, ParityMode};
+use ow_object::ids::PropAddr;
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
-use ow_vm::api::{FunctionDecl, NativePack};
+use ow_vm::api::{Arg, FunctionDecl, NativeCall, NativePack};
 use ow_vm::error::VmError;
 
 use super::super::{
@@ -566,4 +567,82 @@ fn register_consumer_requires_arg_and_force_unregister_validates_canonical_handl
     let err = t.vm.call(bad_unreg_fn, None, vec![bad_handle_val]).unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "{err:?}");
     assert_eq!(owner_of(&t.vm, pid).unwrap(), Some(Owner::Kernel));
+}
+
+/// Review r2 (#844) LOW-2: `ForceUnregisterBehaviorConsumer` writes `INVALID_PID` (`-1`) to the caller's out
+/// handle BEFORE invoking sequence-owner cleanup callbacks, and marks any callback `NotYet` with
+/// `after_partial_writes()`, so a failing callback never leaves the caller's handle pointing at the old PID.
+#[test]
+fn force_unregister_invalidates_handle_before_cleanup_and_marks_cleanup_not_yet_partial_writes() {
+    let mut t = toy(ParityMode::Off);
+    Pack.register(&mut t.vm).unwrap();
+
+    let def = t.definition("TestBpd", PROVIDER);
+    let consumer = t.object(t.bare, "Skill_CleanupFail");
+    let h = t.call(REGISTER_CONSUMER, None, vec![Value::Object(Some(consumer))]).unwrap();
+    let pid = t.pid_of(&h);
+    t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), Value::Object(Some(def))]).unwrap();
+
+    // Store the canonical handle in an instance property to exercise real out-alias write-through.
+    let handle_ty = h.as_struct().unwrap().ty;
+    let obj_cls = t.vm.space.classes.by_path("Core.Object").unwrap();
+    let holder_decl = PropertyDecl::new(t.vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_ty));
+    let holder_cls = t
+        .vm
+        .space
+        .classes
+        .define("ToyKernel.HandleHolder", Some(obj_cls), vec![holder_decl])
+        .unwrap();
+    let holder = t.object(holder_cls, "Holder0");
+    let handle_prop = t.vm.space.prop(holder_cls, "ConsumerHandle").unwrap();
+    t.vm.space.write(holder, PropAddr::scalar(handle_prop), h.clone()).unwrap();
+
+    let observed_pid_in_cb: Rc<RefCell<Option<i32>>> = Rc::new(RefCell::new(None));
+    let obs = Rc::clone(&observed_pid_in_cb);
+    set_sequence_owner_cleanup(
+        &mut t.vm,
+        def,
+        Rc::new(move |vm, _, _, _| {
+            let cur = vm.space.read(holder, PropAddr::scalar(handle_prop))?;
+            let seen_pid = match cur.as_struct().and_then(|s| s.fields.first()) {
+                Some(Value::Int(n)) => *n,
+                other => panic!("unexpected handle in callback: {other:?}"),
+            };
+            *obs.borrow_mut() = Some(seen_pid);
+            Err(NotYet::not_read("cleanup callback failed", "test").into())
+        }),
+    )
+    .unwrap();
+
+    let f_unreg = t.vm.find_function(FORCE_UNREGISTER).unwrap();
+    let mut call = NativeCall::new(
+        &mut t.vm,
+        f_unreg,
+        None,
+        vec![Arg::aliasing_property(holder, PropAddr::scalar(handle_prop), h)],
+    );
+    let err = super::super::force_unregister(&mut call).unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, ow_core::notyet::Missing::NotRead);
+            assert!(
+                ow_core::notyet::is_partial_writes(&n.what),
+                "cleanup NotYet must carry after_partial_writes: {n}"
+            );
+        }
+        other => panic!("expected NotYet(NotRead) after partial writes, got {other:?}"),
+    }
+
+    assert_eq!(
+        *observed_pid_in_cb.borrow(),
+        Some(INVALID_PID),
+        "caller handle must already hold -1 when cleanup callback runs"
+    );
+    let after = t.vm.space.read(holder, PropAddr::scalar(handle_prop)).unwrap();
+    assert_eq!(
+        t.pid_of(after),
+        INVALID_PID,
+        "caller handle must remain -1 after failing cleanup callback"
+    );
+    assert_eq!(owner_of(&t.vm, pid).unwrap(), Some(Owner::Released));
 }

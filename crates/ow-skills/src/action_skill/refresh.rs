@@ -236,8 +236,6 @@ struct Plan {
     cached_as_prop: PropId,
     cached_as: Option<ObjRef>,
     resolved_as: Option<ObjRef>,
-    wants_fn: Option<FuncId>,
-    blocked_fn: Option<FuncId>,
     now: f32,
     duration_type: u8,
     do_not_shift: bool,
@@ -325,8 +323,6 @@ fn preflight(vm: &Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmError
     let timed_expired = duration_type != 0 && effective_start + effective_duration <= now;
 
     let mut resolved_as = cached_as;
-    let mut wants_fn = None;
-    let mut blocked_fn = None;
     if timed_expired && has_archetype {
         if let Some(act) = cached_as {
             require_resident(vm, act, "CachedActionSkill", what)?;
@@ -350,19 +346,20 @@ fn preflight(vm: &Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmError
             check_write(vm, skill, cached_as_prop, &Value::Object(Some(act)))?;
             check_write(vm, skill, cached_as_prop, &Value::Object(None))?;
             check_write(vm, skill, wants_deact_prop, &Value::Bool(true))?;
+            // Presence check only; `commit` re-resolves each method against the action skill's current state.
             if !wants_deact {
-                wants_fn = Some(find_loaded_method_or_not_read(
-                    vm,
-                    act,
-                    "OnActionSkillWantsToDeactivate",
-                    what,
-                )?);
+                let _ = find_loaded_method_or_not_read(vm, act, "OnActionSkillWantsToDeactivate", what)?;
             }
-            blocked_fn = Some(find_loaded_method_or_not_read(vm, act, "IsDeactivateBlocked", what)?);
+            let _ = find_loaded_method_or_not_read(vm, act, "IsDeactivateBlocked", what)?;
         }
     }
 
-    // 6. Dry-run writes to `StartTime`, `bForceRefreshModifiersNextTick`, and `NextContextUpdateTime`.
+    // 6. Check that `Skill` state-transition script methods are loaded before any write.
+    for method in ["Deactivate", "Resume", "Pause"] {
+        let _ = find_loaded_method_or_not_read(vm, skill, method, what)?;
+    }
+
+    // 7. Dry-run writes to `StartTime`, `bForceRefreshModifiersNextTick`, and `NextContextUpdateTime`.
     check_write(vm, skill, start_time_prop, &Value::Float(effective_start))?;
     check_write(vm, skill, force_flag_prop, &Value::Bool(true))?;
     check_write(vm, skill, force_flag_prop, &Value::Bool(false))?;
@@ -381,8 +378,6 @@ fn preflight(vm: &Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmError
         cached_as_prop,
         cached_as,
         resolved_as,
-        wants_fn,
-        blocked_fn,
         now,
         duration_type,
         do_not_shift,
@@ -450,11 +445,12 @@ fn commit(vm: &mut Vm, skill: ObjRef, force: bool, plan: Plan, what: &str) -> Re
                 // jump past expiration (do NOT deactivate on the timer alone).
                 if let Some(act) = plan.resolved_as {
                     if !plan.wants_deact {
-                        let f_wants = plan.wants_fn.expect("preflight resolved OnActionSkillWantsToDeactivate");
+                        let f_wants =
+                            find_loaded_method_or_not_read(vm, act, "OnActionSkillWantsToDeactivate", what)?;
                         vm.call(f_wants, Some(act), Vec::new())?;
                         write_scalar(vm, skill, plan.wants_deact_prop, Value::Bool(true))?;
                     }
-                    let f_blocked = plan.blocked_fn.expect("preflight resolved IsDeactivateBlocked");
+                    let f_blocked = find_loaded_method_or_not_read(vm, act, "IsDeactivateBlocked", what)?;
                     let blocked = call_bool_fn(vm, act, f_blocked, "IsDeactivateBlocked", what)?;
                     if !blocked {
                         write_scalar(vm, skill, plan.cached_as_prop, Value::Object(None))?;

@@ -945,10 +945,15 @@ fn force_unregister(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             _ => {}
         }
     }
-    for (cb, p, def, seq_name) in cleanups {
-        cb(c.vm, p, def, &seq_name)?;
-    }
     c.set_out(0, invalid)?;
+    for (cb, p, def, seq_name) in cleanups {
+        if let Err(err) = cb(c.vm, p, def, &seq_name) {
+            return Err(match err {
+                VmError::NotYet(n) => n.after_partial_writes().into(),
+                other => other,
+            });
+        }
+    }
     Ok(Value::None)
 }
 

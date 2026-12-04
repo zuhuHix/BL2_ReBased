@@ -13,7 +13,8 @@ use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, EnumId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
-use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+use ow_package::testkit::script::{Asm, FunctionSpec, ScriptToy};
+use ow_package::testkit::{Export, ints};
 use ow_vm::api::{FunctionDecl, NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::Actors;
@@ -826,6 +827,12 @@ fn plain_float_duration_short_slots_and_unloaded_action_skill_code_refused_clean
         .classes
         .define("WillowGame.Skill", Some(obj_cls), sk_decls)
         .unwrap();
+    for method in ["Deactivate", "Resume", "Pause"] {
+        let path = format!("WillowGame.Skill.{method}");
+        let decl = FunctionDecl::native(ObjectPath::parse(&path).unwrap(), &path).with_owner(sk_cls);
+        let f = vm.declare_function(decl).unwrap();
+        vm.declare_method(sk_cls, method, None, f).unwrap();
+    }
 
     let wi = vm.instantiate(wi_cls, "WI").unwrap();
     let mut actors = Actors::new(actor_cls);
@@ -852,8 +859,412 @@ fn plain_float_duration_short_slots_and_unloaded_action_skill_code_refused_clean
     let before_loads = vm.defs.load_transitions();
     let before_code_loads = vm.class_code_loads();
     match refresh(&mut vm, sk) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("WillowActionSkill"), "{n}");
+        }
         other => panic!("expected NotRead for unloaded WillowActionSkill code, got {other:?}"),
+    }
+    assert_eq!(vm.class_code_loads(), before_code_loads, "preflight must not load class code");
+    assert_eq!(vm.defs.load_transitions(), before_loads, "preflight must not load defs");
+    assert_eq!(vm.space.heap.committed_writes(), before_writes, "preflight must not write");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review r2 (#844) MED & LOW-1:
+/// - MED: if `OnActionSkillWantsToDeactivate` changes the action skill's state, `commit` looks up
+///   `IsDeactivateBlocked` against the new state instead of calling a stale preflight `FuncId`;
+/// - LOW-1: unloaded `Skill.Deactivate`/`Resume`/`Pause` class code refuses `NotRead` in preflight before any write
+///   (including `ForceRefresh`'s `bForceRefreshModifiersNextTick = true`) and with zero class-code loads.
+#[test]
+fn state_change_re_resolves_is_deactivate_blocked_and_unloaded_transition_methods_refuse_in_preflight() {
+    // 1. MED: synthetic package with both class-level `IsDeactivateBlocked` (returns false, would deactivate) and
+    //    state `BlockingDeactivate:IsDeactivateBlocked` (returns true, blocks deactivation).
+    //    `OnActionSkillWantsToDeactivate` transitions the action skill into `BlockingDeactivate`.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-skills-refresh-state-switch-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = {
+            let mut s = ScriptToy::new(&[]);
+            s.class("Object", 0);
+            s.build()
+        };
+        let willow = {
+            const SCRIPT_FLAGS: u32 = 0x1 | 0x2 | 0x20000;
+            let mut s = ScriptToy::with_imports(&["Class", "Function", "State", "BoolProperty"]);
+            let c = s.p.add_import("Core", "Package", 0, "Core");
+            let obj = s.p.add_import("Core", "Class", c, "Object");
+            let was = s.class("WillowActionSkill", obj);
+            s.function(
+                was,
+                "OnActionSkillWantsToDeactivate",
+                &[],
+                None,
+                &[],
+                &FunctionSpec::new(NATIVE_FLAGS, "OnActionSkillWantsToDeactivate"),
+                |_| None,
+            );
+            s.function(
+                was,
+                "IsDeactivateBlocked",
+                &[],
+                Some(("Bool", 0)),
+                &[],
+                &FunctionSpec::new(SCRIPT_FLAGS, "IsDeactivateBlocked"),
+                |_| {
+                    let mut a = Asm::new();
+                    // Return(False)
+                    a.stmt().raw(&[0x04]).false_();
+                    a.end();
+                    Some(a)
+                },
+            );
+            let mut st = Export::new(s.import("State"), "BlockingDeactivate", ints(&[0, 0, 0, 0]));
+            st.outer = was;
+            let state_block = s.p.add_export_with(st);
+            s.function(
+                state_block,
+                "IsDeactivateBlocked",
+                &[],
+                Some(("Bool", 0)),
+                &[],
+                &FunctionSpec::new(SCRIPT_FLAGS, "IsDeactivateBlocked"),
+                |_| {
+                    let mut a = Asm::new();
+                    // Return(True)
+                    a.stmt().raw(&[0x04, 0x27]);
+                    a.end();
+                    Some(a)
+                },
+            );
+            s.build()
+        };
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let obj_cls = vm.find_class("Core.Object").unwrap();
+        let was_cls = vm.find_class("WillowGame.WillowActionSkill").unwrap();
+        let block_state = vm.space.names.intern("BlockingDeactivate");
+
+        let f_wants = vm
+            .find_method(was_cls, "OnActionSkillWantsToDeactivate", None)
+            .unwrap()
+            .unwrap();
+        let f_base_blocked = vm
+            .find_method(was_cls, "IsDeactivateBlocked", None)
+            .unwrap()
+            .unwrap();
+        let f_state_blocked = vm
+            .find_method(was_cls, "IsDeactivateBlocked", Some(block_state))
+            .unwrap()
+            .unwrap();
+        assert_ne!(f_base_blocked, f_state_blocked);
+
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let c1 = Rc::clone(&calls);
+        vm.register_native_for(
+            f_wants,
+            Rc::new(move |c| {
+                let me = c.this.unwrap();
+                c.vm.space.heap.get_mut(me)?.state = Some(block_state);
+                c1.borrow_mut().push("ActionSkill.OnActionSkillWantsToDeactivate".to_string());
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let obj_kind = PropKind::Object { class: obj_cls };
+        let objs_kind = PropKind::Array(Box::new(obj_kind.clone()));
+        let actor_cls = vm.space.classes.define("Engine.Actor", Some(obj_cls), vec![]).unwrap();
+        let wi_decls = vec![PropertyDecl::new(vm.space.names.intern("TimeSeconds"), PropKind::Float)];
+        let wi_cls = vm
+            .space
+            .classes
+            .define("Engine.WorldInfo", Some(actor_cls), wi_decls)
+            .unwrap();
+        let effect_s = vm
+            .space
+            .classes
+            .define_struct("WillowGame.SkillDefinition.SkillEffectData", None, vec![])
+            .unwrap();
+        let constraint_s = vm
+            .space
+            .classes
+            .define_struct("WillowGame.SkillDefinition.SkillConstraintData", None, vec![])
+            .unwrap();
+        let enum_ = |space: &mut ObjectSpace, path: &str, names: &[&str]| -> EnumId {
+            let entries = names.iter().map(|n| space.names.intern(n)).collect();
+            space.classes.define_enum(path, entries).unwrap()
+        };
+        let skill_type = enum_(
+            &mut vm.space,
+            "WillowGame.SkillDefinition.ESkillType",
+            &[
+                "SKILL_TYPE_Passive",
+                "SKILL_TYPE_Action",
+                "SKILL_TYPE_ActionAugment",
+                "SKILL_TYPE_Kill",
+                "SKILL_TYPE_Proficiency",
+            ],
+        );
+        let duration_type = enum_(
+            &mut vm.space,
+            "WillowGame.SkillDefinition.EEffectDurationType",
+            &["DURATION_Infinite", "DURATION_Timed"],
+        );
+        let skill_state = enum_(
+            &mut vm.space,
+            "WillowGame.Skill.ESkillState",
+            &["SKILL_Deactivated", "SKILL_Active", "SKILL_Paused"],
+        );
+        let def_decls = vec![
+            PropertyDecl::new(vm.space.names.intern("SkillName"), PropKind::Str),
+            PropertyDecl::new(vm.space.names.intern("SkillType"), PropKind::Byte { enum_: Some(skill_type) }),
+            PropertyDecl::new(vm.space.names.intern("MaxGrade"), PropKind::Int),
+            PropertyDecl::new(vm.space.names.intern("bSubjectToGradeRules"), PropKind::Bool),
+            PropertyDecl::new(
+                vm.space.names.intern("DurationType"),
+                PropKind::Byte { enum_: Some(duration_type) },
+            ),
+            PropertyDecl::new(vm.space.names.intern("InitialDuration"), PropKind::Float),
+            PropertyDecl::new(vm.space.names.intern("DefaultStartingGrade"), PropKind::Int),
+            PropertyDecl::new(vm.space.names.intern("bCanBeToggledOff"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("bDoNotShiftPastCurrentTime"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("bAutoUpdateContexts"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("SkillEffectUpdateIterval"), PropKind::Float),
+            PropertyDecl::new(vm.space.names.intern("ActionSkillArchetype"), obj_kind.clone()),
+            PropertyDecl::new(
+                vm.space.names.intern("SkillEffectDefinitions"),
+                PropKind::Array(Box::new(PropKind::Struct(effect_s))),
+            ),
+            PropertyDecl::new(
+                vm.space.names.intern("SkillConstraints"),
+                PropKind::Array(Box::new(PropKind::Struct(constraint_s))),
+            ),
+            PropertyDecl::new(vm.space.names.intern("SkillEffectPresentations"), objs_kind),
+        ];
+        let def_cls = vm
+            .space
+            .classes
+            .define("WillowGame.SkillDefinition", Some(obj_cls), def_decls)
+            .unwrap();
+        let sk_decls = vec![
+            PropertyDecl::new(vm.space.names.intern("SkillState"), PropKind::Byte { enum_: Some(skill_state) }),
+            PropertyDecl::new(vm.space.names.intern("Definition"), obj_kind.clone()),
+            PropertyDecl::new(vm.space.names.intern("StartTime"), PropKind::Float),
+            PropertyDecl::new(vm.space.names.intern("Duration"), PropKind::FloatAttribute)
+                .with_flags(PropertyDecl::STACK_ATTRIBUTE),
+            PropertyDecl::new(vm.space.names.intern("NextContextUpdateTime"), PropKind::Float),
+            PropertyDecl::new(vm.space.names.intern("bForceRefreshModifiersNextTick"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("bWantsToDeactivate"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("SkillInstigator"), obj_kind.clone()),
+            PropertyDecl::new(vm.space.names.intern("CachedActionSkill"), obj_kind),
+        ];
+        let sk_cls = vm
+            .space
+            .classes
+            .define("WillowGame.Skill", Some(obj_cls), sk_decls)
+            .unwrap();
+        for method in ["Deactivate", "Resume", "Pause"] {
+            let path = format!("WillowGame.Skill.{method}");
+            let decl = FunctionDecl::native(ObjectPath::parse(&path).unwrap(), &path).with_owner(sk_cls);
+            let f = vm.declare_function(decl).unwrap();
+            vm.declare_method(sk_cls, method, None, f).unwrap();
+            let cm = Rc::clone(&calls);
+            let m_name = method.to_string();
+            vm.register_native_for(
+                f,
+                Rc::new(move |_| {
+                    cm.borrow_mut().push(format!("Skill.{m_name}"));
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+        }
+
+        let wi = vm.instantiate(wi_cls, "WI").unwrap();
+        let mut actors = Actors::new(actor_cls);
+        actors.place_world_info(wi).unwrap();
+        vm.add_service(actors).unwrap();
+        let act = vm.instantiate(was_cls, "AS").unwrap();
+        let def = vm.instantiate(def_cls, "Def").unwrap();
+        let sk = vm.instantiate(sk_cls, "Sk").unwrap();
+        let set_p = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+            let cls = vm.space.heap.get(o).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+        };
+        let get_p = |vm: &Vm, o: ObjRef, name: &str| -> Value {
+            let cls = vm.space.heap.get(o).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+        };
+        set_p(&mut vm, wi, "TimeSeconds", Value::Float(20.0));
+        set_p(&mut vm, def, "DurationType", Value::Byte(1));
+        set_p(&mut vm, def, "ActionSkillArchetype", Value::Object(Some(act)));
+        set_p(&mut vm, sk, "SkillState", Value::Byte(SkillState::Active.byte()));
+        set_p(&mut vm, sk, "Definition", Value::Object(Some(def)));
+        set_p(&mut vm, sk, "StartTime", Value::Float(10.0));
+        set_p(&mut vm, sk, "Duration", Value::Float(5.0));
+        set_p(&mut vm, sk, "CachedActionSkill", Value::Object(Some(act)));
+
+        refresh(&mut vm, sk).unwrap();
+
+        // Base IsDeactivateBlocked returns false (would deactivate), while state `BlockingDeactivate`'s override
+        // returns true. With the state switch during `OnActionSkillWantsToDeactivate`, deactivation MUST be blocked
+        // (Skill.Deactivate not called, SkillState stays Active, CachedActionSkill preserved).
+        assert_eq!(
+            *calls.borrow(),
+            vec!["ActionSkill.OnActionSkillWantsToDeactivate"],
+            "new state's IsDeactivateBlocked (true) must block Skill.Deactivate"
+        );
+        assert_eq!(vm.space.heap.get(act).unwrap().state, Some(block_state));
+        assert_eq!(get_p(&vm, sk, "SkillState"), Value::Byte(SkillState::Active.byte()));
+        assert_eq!(get_p(&vm, sk, "bWantsToDeactivate"), Value::Bool(true));
+        assert_eq!(get_p(&vm, sk, "CachedActionSkill"), Value::Object(Some(act)));
+
+        // Returning the action skill to base state (None) lets the next refresh invoke base IsDeactivateBlocked (false)
+        // and deactivate cleanly.
+        vm.space.heap.get_mut(act).unwrap().state = None;
+        refresh(&mut vm, sk).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            vec!["ActionSkill.OnActionSkillWantsToDeactivate", "Skill.Deactivate"],
+            "base IsDeactivateBlocked (false) allows deactivation on next refresh"
+        );
+        assert_eq!(get_p(&vm, sk, "CachedActionSkill"), Value::Object(None));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. LOW-1: unloaded Skill transition methods (`Deactivate`/`Resume`/`Pause`) refuse NotRead in preflight
+    //    before any write (even on ForceRefresh) and with zero class-code loads.
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-refresh-cold-skill-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = {
+        let mut s = ScriptToy::new(&[]);
+        s.class("Object", 0);
+        s.build()
+    };
+    let willow = {
+        let mut s = ScriptToy::new(&["Byte", "Object", "Float", "Bool"]);
+        let c = s.p.add_import("Core", "Package", 0, "Core");
+        let obj = s.p.add_import("Core", "Class", c, "Object");
+        let sk = s.class("Skill", obj);
+        for method in ["Deactivate", "Resume", "Pause"] {
+            s.function(sk, method, &[], None, &[], &FunctionSpec::new(NATIVE_FLAGS, method), |_| None);
+        }
+        s.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    // Define WillowGame.Skill layout WITHOUT loading its class code, then add a subclass with the scalar fields
+    // so `WillowGame.Skill` has unloaded method code in `vm.defs`.
+    let cold_skill_base = {
+        let (code, store) = vm.defs.code_mut();
+        let key = code.find_class(store, "WillowGame.Skill").unwrap();
+        code.define_layout(store, &mut vm.space.names, &mut vm.space.classes, key)
+            .unwrap()
+    };
+    assert_eq!(vm.find_loaded_method(cold_skill_base, "Deactivate", None), None);
+
+    let obj_kind = PropKind::Object { class: obj_cls };
+    let actor_cls = vm.space.classes.define("Engine.Actor", Some(obj_cls), vec![]).unwrap();
+    let wi_decls = vec![PropertyDecl::new(vm.space.names.intern("TimeSeconds"), PropKind::Float)];
+    let wi_cls = vm
+        .space
+        .classes
+        .define("Engine.WorldInfo", Some(actor_cls), wi_decls)
+        .unwrap();
+    let def_decls = vec![
+        PropertyDecl::new(vm.space.names.intern("DurationType"), PropKind::Byte { enum_: None }),
+        PropertyDecl::new(vm.space.names.intern("bDoNotShiftPastCurrentTime"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("bAutoUpdateContexts"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("SkillEffectUpdateIterval"), PropKind::Float),
+        PropertyDecl::new(vm.space.names.intern("ActionSkillArchetype"), obj_kind.clone()),
+    ];
+    let def_cls = vm
+        .space
+        .classes
+        .define("WillowGame.SkillDefinition", Some(obj_cls), def_decls)
+        .unwrap();
+    let sk_decls = vec![
+        PropertyDecl::new(vm.space.names.intern("SkillState"), PropKind::Byte { enum_: None }),
+        PropertyDecl::new(vm.space.names.intern("Definition"), obj_kind.clone()),
+        PropertyDecl::new(vm.space.names.intern("StartTime"), PropKind::Float),
+        PropertyDecl::new(vm.space.names.intern("Duration"), PropKind::FloatAttribute)
+            .with_flags(PropertyDecl::STACK_ATTRIBUTE),
+        PropertyDecl::new(vm.space.names.intern("NextContextUpdateTime"), PropKind::Float),
+        PropertyDecl::new(vm.space.names.intern("bForceRefreshModifiersNextTick"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("bWantsToDeactivate"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("SkillInstigator"), obj_kind.clone()),
+        PropertyDecl::new(vm.space.names.intern("CachedActionSkill"), obj_kind),
+    ];
+    let cold_skill_sub = vm
+        .space
+        .classes
+        .define("WillowGame.ColdSubSkill", Some(cold_skill_base), sk_decls)
+        .unwrap();
+
+    let wi = vm.instantiate(wi_cls, "WI").unwrap();
+    let mut actors = Actors::new(actor_cls);
+    actors.place_world_info(wi).unwrap();
+    vm.add_service(actors).unwrap();
+    let def = vm.instantiate(def_cls, "Def").unwrap();
+    let sk = vm.instantiate(cold_skill_sub, "ColdSk").unwrap();
+    let set_p = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    set_p(&mut vm, wi, "TimeSeconds", Value::Float(20.0));
+    set_p(&mut vm, def, "DurationType", Value::Byte(1));
+    set_p(&mut vm, sk, "SkillState", Value::Byte(SkillState::Active.byte()));
+    set_p(&mut vm, sk, "Definition", Value::Object(Some(def)));
+    set_p(&mut vm, sk, "StartTime", Value::Float(10.0));
+    set_p(&mut vm, sk, "Duration", Value::Float(5.0));
+
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    let before_code_loads = vm.class_code_loads();
+    match force_refresh(&mut vm, sk) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(!ow_core::notyet::is_partial_writes(&n.what), "preflight refusal must not be partial: {n}");
+            assert!(n.what.contains("Deactivate"), "{n}");
+        }
+        other => panic!("expected NotRead in preflight for unloaded Skill.Deactivate, got {other:?}"),
     }
     assert_eq!(vm.class_code_loads(), before_code_loads, "preflight must not load class code");
     assert_eq!(vm.defs.load_transitions(), before_loads, "preflight must not load defs");
