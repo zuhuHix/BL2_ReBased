@@ -570,6 +570,9 @@ impl NativePack for Pack {
             vm,
             state,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return effects_lifecycle::calculate_state_off(c);
+                }
                 let me = this(c, state)?;
                 let activation = matches!(c.arg(0)?, Value::Bool(true));
                 Ok(Value::Byte(calculate_state(c.vm, me, activation)?.byte()))
@@ -696,7 +699,8 @@ impl NativePack for Pack {
         register_attach_component(vm)?;
         register_cast_trace(vm)?;
         register_cast_class_achievement(vm)?;
-        register_cast_add_modifier(vm)
+        register_cast_add_modifier(vm)?;
+        effects_lifecycle::register(vm)
     }
 }
 
@@ -1221,6 +1225,10 @@ pub mod flag_expression;
 /// `ActionSkill.GetBehaviorProviderDefinition` in Off (lane IMPL-GET-BEHAVIOR-PROVIDER-DEFINITION).
 pub mod provider_definition;
 
+/// `Skill.Refresh` context tail, constraint evaluation, `CompoundExpressionEvaluator`, skill/manager lifecycle, and
+/// headless Off presentation stand-ins (`NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md`, decision `2026-12-04-24`), Off only.
+pub mod effects_lifecycle;
+
 #[cfg(test)]
 mod tests;
 
@@ -1237,3 +1245,6 @@ mod sm_component_tests;
 mod attach_component_tests;
 #[cfg(test)]
 mod class_achievement_tests;
+
+#[cfg(test)]
+mod effects_lifecycle_tests;
