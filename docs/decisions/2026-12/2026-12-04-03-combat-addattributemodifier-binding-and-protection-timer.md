@@ -49,3 +49,10 @@ is not edited here (owned by lane D in #822 r1); stage 15's call into `enable_pr
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
 - **Hub ruling (2026-12-04):** approved drawing `EnableProtectionTimer`'s C-runtime `rand()` from `CrtStream::StatusEffect` (deterministic, counted by #518's draw counter, avoids `ow-core` churn; UNVERIFIED in game).
+- **Review r1 (#825):**
+  1. `ow-combat/src/run.rs` (`tick` and `bleed`): run `ow_world::timers::update_pass` for the bridge pawn in Off whenever `TimeSeconds` advances (`seconds > 0`), so armed protection timers expire through the combat driver (Reference unchanged; driver-step expiry test added in `run/tests.rs`).
+  2. `ow-cli/src/cmd/combat.rs` (`MissionBridge::new`) and `slice_gate.rs`: extracted shared logged `preload_globals_definition` so Off `--combat-run` preloads `TheGlobalsDefinition` identically to `--slice-gate` and second wind does not silently skip protection.
+  3. `protection_timer.rs` (`TheGlobalsDefinition`) and `links5_13_14.rs` (`victim_health_off` `HealthPool`): enforce `array_dim == 1` so fixed-array declarations return `VmError::Script` without mutating flag, timer list, or counters (tests added for both).
+  4. `protection_timer.rs`: refuse `duration <= 0.0` (including `0.0`) with `NotRead` (`NON_POSITIVE_DURATION`) in preflight before writing or drawing RNG (tests for `0.0` and `-1.0`).
+  5. `protection_timer.rs`: acquire and hold the mutable `Timers` borrow only when `!bStatic` so a static pawn cannot fail with `ServiceBorrowed("Timers")` (tested with `Timers` already borrowed).
+  6. `protection_timer_tests.rs`: added a bound combat `AddAttributeModifier` test with a mutating resolver before a `NotPorted` resolver verifying mutation persistence, single `PARTIAL_WRITES_PREFIX`, and preserved refusal kind and record.

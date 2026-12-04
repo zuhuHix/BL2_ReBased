@@ -2058,7 +2058,11 @@ impl Run {
     fn tick(&mut self, parts: &[&str]) -> Result<String, VmError> {
         let b = self.bridge_or("combat-run: tick needs the mission bridge")?;
         let seconds = stod(parts.get(1).copied().ok_or_else(|| error("invalid vector subscript"))?)?;
-        self.advance_time(seconds)?;
+        let advanced = self.advance_time(seconds)?;
+        if advanced {
+            let pawn = self.bridge_pawn(&*b)?;
+            self.update_bridge_timers(pawn, seconds)?;
+        }
         b.update_experience_pool(&mut self.world.vm)?;
         let gains: Vec<String> = b
             .take_gains()
@@ -2141,17 +2145,28 @@ impl Run {
         player::number_of(vm, world, "TimeSeconds")
     }
 
-    /// Game time passes (C++ `MissionScript::advanceTime`: the sum in double, stored as the float).
-    fn advance_time(&mut self, seconds: f64) -> Result<(), VmError> {
+    /// Game time passes (C++ `MissionScript::advanceTime`: the sum in double, stored as the float). Returns whether
+    /// `TimeSeconds` was updated.
+    fn advance_time(&mut self, seconds: f64) -> Result<bool, VmError> {
         let vm = &mut self.world.vm;
         let Some(world) = with_state(vm, |s| s.world)? else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(t) = get(vm, world, "TimeSeconds")? {
             let sum = crate::hit::access::to_f32(number(&t) + seconds);
             set(vm, world, "TimeSeconds", Value::Float(sum))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Off: runs `Timers::update_pass` for the bridge pawn when `TimeSeconds` moved forward, so armed timers (such as
+    /// the second-wind protection timer) expire through the driver's `tick` and `bleed` steps. Reference unchanged.
+    fn update_bridge_timers(&mut self, pawn: ObjRef, seconds: f64) -> Result<(), VmError> {
+        if self.world.vm.parity != ParityMode::Off || !(seconds > 0.0 && seconds.is_finite()) {
+            return Ok(());
+        }
+        ow_world::timers::update_pass(&mut self.world.vm, pawn, crate::hit::access::to_f32(seconds))
     }
 
     /// The bridge's player as JSON (C++ `playerJson`).
@@ -2213,7 +2228,7 @@ impl Run {
         }
         let frames = player::frames(seconds, dt)?;
         for _ in 0..frames.max(0) {
-            self.advance_time(dt)?;
+            let advanced = self.advance_time(dt)?;
             let now = self.world_now()?;
             self.track_down()?;
             let n = self.episode.number.to_string();
@@ -2223,7 +2238,7 @@ impl Run {
             if saved.is_some() {
                 set(&mut self.world.vm, controller, "Pawn", Value::Object(Some(pawn)))?;
             }
-            let frame = self.bleed_frame(b, pawn, now, dt, &n);
+            let frame = self.bleed_frame(b, pawn, now, dt, advanced, &n);
             if let Some(v) = saved {
                 set(&mut self.world.vm, controller, "Pawn", v)?;
             }
@@ -2238,7 +2253,18 @@ impl Run {
     }
 
     /// One frame's body of [`Run::bleed`], with the controller's `Pawn` set to the player's.
-    fn bleed_frame(&mut self, b: &dyn PlayerBridge, pawn: ObjRef, now: f64, dt: f64, n: &str) -> Result<(), VmError> {
+    fn bleed_frame(
+        &mut self,
+        b: &dyn PlayerBridge,
+        pawn: ObjRef,
+        now: f64,
+        dt: f64,
+        advanced: bool,
+        n: &str,
+    ) -> Result<(), VmError> {
+        if advanced {
+            self.update_bridge_timers(pawn, dt)?;
+        }
         let injured = |run: &Run| player::is_injured_state(&run.world.vm, pawn);
         if self.episode.active && injured(self)? {
             if !self.episode.targeted && now - self.episode.down_at >= player::SPECIAL_MOVE_END - player::EPSILON {

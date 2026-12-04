@@ -306,6 +306,37 @@ fn mission_error(e: BehaviorError) -> VmError {
     }
 }
 
+/// Off: loads the stock `GlobalsDefinition` into the world globals' `TheGlobalsDefinition` when that slot is None,
+/// logged as an UNVERIFIED harness input (shared by `--combat-run` and `--slice-gate`, so second wind does not
+/// silently skip protection when the bridge leaves `TheGlobalsDefinition` unset).
+pub(crate) fn preload_globals_definition(world: &mut World) -> Result<(), VmError> {
+    if world.vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let globals = world
+        .query()
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?
+        .globals();
+    if let Some(globals) = globals
+        && matches!(
+            ow_inventory::equip::read_prop(&world.vm, globals, "TheGlobalsDefinition"),
+            Some(ow_object::value::Value::Object(None))
+        )
+    {
+        crate::cmd::inventory::equip_run::preload_globals_definition(
+            &mut world.vm,
+            globals,
+            "the combat world's set-up",
+        )?;
+        world.vm.log.push(format!(
+            "harness input: preload {} into the globals' TheGlobalsDefinition (UNVERIFIED stand-in for its first load; no challenge numbering)",
+            crate::cmd::inventory::equip_run::GLOBALS_DEFINITION
+        ));
+    }
+    Ok(())
+}
+
 impl MissionBridge {
     /// Builds the bridge on `world` (which must have no actors yet) over the C++ mission
     /// (`ow_combat::run::BRIDGE_MISSION`).
@@ -318,12 +349,18 @@ impl MissionBridge {
         let mission = MissionSystem::new(&mut world.vm, &package, path).map_err(mission_error)?;
         let script = MissionScript::new(world, &mission).map_err(mission_error)?;
         // Off: the globals set-up step for the pawn data manager, where the bridge made the globals and before the
-        // player's script runs (NATIVE_PAWN_DATA.md; its timing is the note's open question 1, UNVERIFIED).
+        // player's script runs (NATIVE_PAWN_DATA.md; its timing is the note's open question 1, UNVERIFIED), plus the
+        // logged `TheGlobalsDefinition` preload so `--combat-run` does not silently skip second-wind protection.
         if world.vm.parity == ParityMode::Off {
-            let globals = world.query().borrow().globals();
+            let globals = world
+                .query()
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?
+                .globals();
             if let Some(globals) = globals {
                 ow_world::world::pawn_data::set_up(&mut world.vm, globals)?;
             }
+            preload_globals_definition(world)?;
         }
         Ok(MissionBridge { script })
     }

@@ -3155,3 +3155,106 @@ fn the_player_set_up_sets_the_controller_s_pawn_and_keeps_it() {
     let line = crate::run::player::player_pawn_line(vm, fake.pawn);
     assert!(!vm.log.contains(&line), "Reference: not logged");
 }
+
+/// Review r1 (#825): the Off driver's `tick` and `bleed` steps run `Timers::update_pass` for the bridge pawn when
+/// `TimeSeconds` advances, so an armed protection timer actually expires through the combat driver. Reference unchanged.
+#[test]
+fn the_combat_driver_tick_and_bleed_expire_an_armed_protection_timer() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    fn arm_bridge_run(mode: ParityMode) -> (Run, ObjRef, Dir) {
+        let (mut w, dir) = world_with(mode, vec![("ToyInjured.upk", fixture::toy_injured())]);
+        let (info, controller, pawn, globals) = {
+            let vm = &mut w.vm;
+            let player_base = vm.find_class("ToyInjured.ToyInjuredPawn").unwrap();
+            let p_decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+            let prot_props = vec![
+                p_decl(vm, "bIsProtectionTimerActive", PropKind::Bool),
+                p_decl(vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+                p_decl(vm, "bStatic", PropKind::Bool),
+                p_decl(vm, "HealthVar", PropKind::Float),
+                p_decl(vm, "HealthMaxVar", PropKind::Float),
+            ];
+            let prot_cls = vm.space.classes.define("Test.ProtPlayerPawn", Some(player_base), prot_props).unwrap();
+            let elapsed = FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.ProtectionTimerElapsed").unwrap(),
+                "WillowPlayerPawn.ProtectionTimerElapsed()",
+            )
+            .with_owner(prot_cls);
+            let elapsed_id = vm.declare_function(elapsed).unwrap();
+            vm.declare_method(prot_cls, crate::protection_timer::TIMER_CALLBACK, None, elapsed_id).unwrap();
+            crate::protection_timer::register(vm).unwrap();
+            let gdef_props = vec![
+                p_decl(vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
+                p_decl(vm, "ProtectionTimerMaintainedMaxHealthPct", PropKind::Float),
+            ];
+            let gdef_cls = vm.space.classes.define("Test.ProtGlobalsDef", None, gdef_props).unwrap();
+            let g_props = vec![p_decl(vm, "TheGlobalsDefinition", PropKind::Object { class: gdef_cls })];
+            let g_cls = vm.space.classes.define("Test.ProtGlobals", None, g_props).unwrap();
+
+            let info = make(vm, "Engine.WorldInfo");
+            let controller = make(vm, "WillowGame.WillowPlayerController");
+            let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+            set(vm, controller, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+            set(vm, pri, "Owner", Value::Object(Some(controller))).unwrap();
+            let pawn = vm.space.alloc(prot_cls, "ProtPawn", None, Origin::Runtime).unwrap();
+            set(vm, pawn, "Controller", Value::Object(Some(controller))).unwrap();
+            set(vm, pawn, "HealthVar", Value::Float(100.0)).unwrap();
+            set(vm, pawn, "HealthMaxVar", Value::Float(200.0)).unwrap();
+            let gdef = vm.space.alloc(gdef_cls, "GDef", None, Origin::Runtime).unwrap();
+            set(vm, gdef, "ProtectionTimerDurationInSeconds", Value::Float(2.0)).unwrap();
+            set(vm, gdef, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.25)).unwrap();
+            let globals = vm.space.alloc(g_cls, "Globals", None, Origin::Runtime).unwrap();
+            set(vm, globals, "TheGlobalsDefinition", Value::Object(Some(gdef))).unwrap();
+            (info, controller, pawn, globals)
+        };
+        w.actors().borrow_mut().place_world_info(info).unwrap();
+        w.query().borrow_mut().set_globals(globals);
+        let fake = Rc::new(FakeBridge {
+            controller,
+            pawn,
+            class: None,
+            level: std::cell::Cell::new(1),
+            pool: Rc::new(std::cell::Cell::new(0.0f32)),
+            set: std::cell::RefCell::new(Vec::new()),
+            select_stop: std::cell::RefCell::new(None),
+            selects: std::cell::Cell::new(0),
+        });
+        let bridge: Rc<dyn PlayerBridge> = fake;
+        (Run::with_bridge(w, Some(bridge)).unwrap(), pawn, dir)
+    }
+
+    // Off: `tick` and `bleed` both expire the armed protection timer once TimeSeconds passes its 2.0s duration.
+    let (mut run, pawn, _dir) = arm_bridge_run(ParityMode::Off);
+    crate::protection_timer::enable_protection_timer(&mut run.world().vm, pawn).unwrap();
+    let floor = crate::protection_timer::minimum_health_maintained(&run.world().vm, pawn).unwrap();
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap());
+    run.apply("tick:1.0");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "not due yet");
+    run.apply("tick:1.1");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(!crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "expired by tick");
+    assert_eq!(crate::protection_timer::minimum_health_maintained(&run.world().vm, pawn).unwrap(), floor);
+
+    // Re-arm and expire through `bleed`.
+    crate::protection_timer::enable_protection_timer(&mut run.world().vm, pawn).unwrap();
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap());
+    run.apply("bleed:1.0:0.5");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "not due yet");
+    run.apply("bleed:1.5:0.5");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(!crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "expired by bleed");
+
+    // Reference: `tick` and `bleed` leave actor timers untouched.
+    let (mut run_ref, pawn_ref, _dir_ref) = arm_bridge_run(ParityMode::Reference);
+    let cb = run_ref.world().vm.space.names.intern(crate::protection_timer::TIMER_CALLBACK);
+    ow_world::timers::timers_of(&run_ref.world().vm).unwrap().borrow_mut().set(pawn_ref, 2.0, false, cb, pawn_ref);
+    set(&mut run_ref.world().vm, pawn_ref, "bIsProtectionTimerActive", Value::Bool(true)).unwrap();
+    run_ref.apply("tick:3.0");
+    run_ref.apply("bleed:3.0:0.5");
+    assert!(crate::protection_timer::is_protection_timer_active(&run_ref.world().vm, pawn_ref).unwrap());
+}
