@@ -76,7 +76,10 @@ With rows 1 to 14 stubbed, **link 1 completes both steps**. Section 5 gives the 
 
 The exec only calls the pawn's virtual:
 - **`WillowPawn`'s body:** nothing;
-- **`WillowAIPawn`'s:** not read; it keeps `NotRead`;
+- **`WillowAIPawn`'s:** not read; it keeps `NotRead`; *(read since, 2026-12-04:
+  [NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 5: overrides `WillowPawn`'s
+  no-op, picking `CrouchStance`, `SprintStance` on `bIsCharging`, `InjuredStance` on `bInjured`, `PatrolStance` on
+  `bIsPatrolling`, else `RunStance`, then calling `WillowAIPawn`'s overridden `SetStance`)*
 - **`WillowPlayerPawn`'s body:**
   1. **the stance source:** the pawn's `BodyClass`, then its `AnimationParentBody` for as long as the source has
      `bUseParentStances` set and a parent. With no `BodyClass`: nothing;

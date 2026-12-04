@@ -186,6 +186,9 @@ self-inflicted damage by `GlobalsDefinition.SelfInflictedDamageMultiplier` (0.5 
          in the data, and the timer is not already running); while it is running, damage cannot take health below the
          pawn's `MinimumHealthMaintainedByProtectionTimer` (`max x ProtectionTimerMaintainedMaxHealthPct`, 0.1 in the data;
          duration `ProtectionTimerDurationInSeconds` 2 in the data). The reduction is written to a summary field.
+         *(Read in full since, 2026-12-04: [NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md)
+         section 2: excludes `Vehicle` AI instigators and arms only when `cutoff > 1.0`, pre-hit `health >= cutoff`,
+         and `health - working < cutoff`, preventing re-arm after expiry.)*
   4. *Tail.* The victim's `NotifyDamageTaken` (interface) receives the summary, and the instigator player controller gets a
      "damage dealt" callback. The summary returned has `FinalDamage` = what remains for health, `PreviousHealth` and the
      flags (`bWasCrit`, `bWasInjured`, `bWasMaxShield`, `bWasMaxHealth`, `bWasOneShotKill`; the last three are set from the

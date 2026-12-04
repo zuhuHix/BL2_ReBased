@@ -161,7 +161,9 @@ It answers an index into the pawn's `MyDeathDef.TechDeaths`, or -1.
    `DamageTypeTriggers` holds this damage type. With none, -1.
 
 **The test of step 3 was not read.** Each of the four values maps to one of four status-effect kinds, and the test
-asks something about that kind (most likely whether the pawn is under that effect).
+asks something about that kind (most likely whether the pawn is under that effect). *(Read since, 2026-12-04:
+[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 3: calls
+`StatusEffectComp.IsAffectedWithStatusEffectFromDamageType`, mapping `DamageType` 1 to 1, 2 to 3, 4 to 2, 7 to 4.)*
 
 **Off answer.** Steps 1, 2 and 4 are pure reads and can be implemented. The answer is -1 whenever steps 1 to 3 say so
 without the test. When the test would decide the answer, it is `NotRead`, "GetTechDeathIndexForDamageType: the
@@ -264,7 +266,9 @@ refreshes the component. The two flags fit the shadow-casting flags, but the fie
 declared `CastShadow` and `bCastDynamicShadow` exactly, so their identity is **not proven**. Writes: those flags only.
 
 **Off answer:** with no entry to visit (the headless pawn has no instance data), it does nothing. An entry that would
-be visited answers `NotRead`, "SetShadowCasting: which component flags it sets".
+be visited answers `NotRead`, "SetShadowCasting: which component flags it sets". *(Read since, 2026-12-04:
+[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 4 confirms `PrimitiveComponent`
+cast, `CastShadow` bit 20, `bCastDynamicShadow` bit 22, and `BeginDeferredReattach`.)*
 
 ### 4.5 `Actor.Trace` and the native iterators (not read)
 
