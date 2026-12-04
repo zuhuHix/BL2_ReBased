@@ -416,22 +416,7 @@ fn the_identifier_is_the_balance_definition_s_or_the_archetype_s_name() {
     script(balanced_actor_type_identifier(&x.vm, swapped));
 }
 
-// --- Test 4a: NotifySkillEvent and ResolveContext's prefix ----------------------------------------------------------
-
-#[test]
-fn notify_skill_event_refuses_before_the_dirty_bit() {
-    let mut x = fx();
-    let manager = x.make("WillowGame.SkillEffectManager");
-    x.set(manager, "bDirty", Value::Bool(true));
-    let before = x.marks();
-    assert_eq!(not_read(notify_skill_event(&x.vm, manager)), SKILL_EVENT);
-    assert_eq!(x.get(manager, "bDirty"), Value::Bool(true), "the dirty bit unchanged");
-    assert_eq!(x.marks(), before);
-    let bad = x.make("Test.BadSkillManager");
-    script(notify_skill_event(&x.vm, bad));
-    let bad_elem = x.make("Test.BadSkillElemManager");
-    script(notify_skill_event(&x.vm, bad_elem));
-}
+// --- Test 4a: ResolveContext's prefix (NotifySkillEvent's full tests moved to skill_event_tests.rs) -----------------
 
 #[test]
 fn resolve_context_s_prefix_follows_the_counters() {
