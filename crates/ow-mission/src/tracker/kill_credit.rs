@@ -449,9 +449,18 @@ impl SetStatLifecycle {
                 && let Some(subs) = optional_scalar_array(vm, primary, "SubObjectiveSets", WHAT)?
             {
                 for item in subs.iter().take(MAX_COLLECTION_SUB_SETS) {
-                    if let Value::Object(Some(sub)) = item {
-                        new_add.extend(collect_set_stat_entries(vm, *sub)?);
-                        new_subs.push(*sub);
+                    match item {
+                        Value::Object(Some(sub)) => {
+                            new_add.extend(collect_set_stat_entries(vm, *sub)?);
+                            new_subs.push(*sub);
+                        }
+                        Value::Object(None) => {}
+                        other => {
+                            return Err(script_err(
+                                WHAT,
+                                format!("SubObjectiveSets element holds {}, expected Object", other.kind_name()),
+                            ));
+                        }
                     }
                 }
             }
@@ -825,17 +834,36 @@ fn lookup_hit_region_name(
         && let Some(list) = optional_scalar_array(vm, body, "HitRegionList", what)?
     {
         for entry in list.iter() {
-            let Value::Object(Some(region)) = entry else {
-                continue;
+            let region = match entry {
+                Value::Object(Some(region)) => *region,
+                Value::Object(None) => continue,
+                other => {
+                    return Err(script_err(
+                        what,
+                        format!("HitRegionList element holds {}, expected Object", other.kind_name()),
+                    ));
+                }
             };
-            resident(vm, *region, what, RECORD)?;
-            let bones = scalar_array(vm, *region, "RegionBoneNames", what)?;
-            let matches_bone = bones.iter().any(|b| match b {
-                Value::Name(n) => vm.space.names.text(*n).eq_ignore_ascii_case(&bone),
-                _ => false,
-            });
+            resident(vm, region, what, RECORD)?;
+            let bones = scalar_array(vm, region, "RegionBoneNames", what)?;
+            let mut matches_bone = false;
+            for b in &bones {
+                match b {
+                    Value::Name(n) => {
+                        if vm.space.names.text(*n).eq_ignore_ascii_case(&bone) {
+                            matches_bone = true;
+                        }
+                    }
+                    other => {
+                        return Err(script_err(
+                            what,
+                            format!("RegionBoneNames element holds {}, expected Name", other.kind_name()),
+                        ));
+                    }
+                }
+            }
             if matches_bone {
-                found_region = Some(*region);
+                found_region = Some(region);
                 break;
             }
         }

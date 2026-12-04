@@ -1103,7 +1103,13 @@ fn build_closure_env(parity: ParityMode, cyclic_next_set: bool) -> ClosureEnv {
         t.function(
             lev,
             "RecordItemSpawnedEventForPlayer",
-            &[param("Object", "PC", 0, obj), param("Object", "Item", 0, obj), param("Byte", "Source", CPF_OPT, 0)],
+            &[
+                param("Object", "ForPlayer", 0, obj),
+                param("Byte", "Location", 0, 0),
+                param("Object", "Inv", 0, obj),
+                param("Name", "SourceResponsible", CPF_OPT, 0),
+                param("Name", "SourceDefinition", CPF_OPT, 0),
+            ],
             None,
             &[],
             &spec,
@@ -1533,10 +1539,29 @@ fn item_reward_playthrough_max_level_cap_and_leviathan_telemetry_standin() {
         &mut env.world.vm,
         "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
         Some(lev),
-        vec![Value::Object(None), Value::Object(None), Value::Byte(3)],
+        vec![Value::Object(None), Value::Byte(3), Value::Object(None)],
     )
     .unwrap();
     assert_eq!(env.world.vm.log.last().map(String::as_str), Some(ITEM_SPAWNED_TELEMETRY_LINE));
+    // Malformed Location byte (non-byte or out of u8 range) is strictly refused instead of defaulting to 3.
+    assert!(matches!(
+        call_native(
+            &mut env.world.vm,
+            "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
+            Some(lev),
+            vec![Value::Object(None), Value::Int(300), Value::Object(None)],
+        ),
+        Err(VmError::Script { .. })
+    ));
+    assert!(matches!(
+        call_native(
+            &mut env.world.vm,
+            "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
+            Some(lev),
+            vec![Value::Object(None), Value::Str("bad".into()), Value::Object(None)],
+        ),
+        Err(VmError::Script { .. })
+    ));
 
     // Reference mode refuses enablement and leaves the native unbound.
     let mut ref_env = build_closure_env(ParityMode::Reference, false);

@@ -68,6 +68,26 @@ checks):
   section 5), especially `OffHandWeapon` in Case B, Case C's immediate return without a balance check, and bitmask
   `ShouldGrantAlternateReward`.
 - Removing `ow-combat/src/death.rs`'s placeholder `MissionTracker.NotifyPawnDied` binding (or wiring `ow-mission`'s
-  binding ahead of `ow-combat`) is deferred to a follow-up integration lane outside this `ow-mission`-only scope.
+  binding ahead of `ow-combat`) and reconciling `WillowLeviathanService.RecordItemSpawnedEventForPlayer` ownership with
+  `ow-combat/src/l5_pickup_spawn.rs` are deferred to a follow-up integration lane outside this `ow-mission`-only scope.
 - `DefendMissions` handling in `NotifyPawnDied` and item-reward balance generation / pool rolls (`LOOT_LAYER`) remain
   typed `NotYet`.
+
+### Pre-review 6-point self-audit (2026-12-04)
+
+Rebased onto `origin/main` (`5ecc6d8`) and audited against reconciled PR #851 (`ad90929`,
+`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`):
+
+- Aligned `MissionScript::n_record_item_spawned_telemetry` (`crates/ow-mission/src/bridge.rs`) and its synthetic
+  declaration in `kill_credit_tests.rs` to `WillowGame.upk`'s actual 5-parameter signature
+  `RecordItemSpawnedEventForPlayer(ForPlayer, Location, Inv, optional SourceResponsible, optional SourceDefinition)`
+  (`Location` at index 1 instead of index 2), strictly validating `ForPlayer`/`Inv` residency and `Location` byte range
+  (never silently defaulting corrupt arguments to `3`).
+- Hardened `SetStatLifecycle::set_primary_set` (`SubObjectiveSets`), `lookup_hit_region_name` (`HitRegionList` and
+  `RegionBoneNames`), and `n_item_rewards` (`RewardItems` / `RewardItemPools` `PropKind::Array` check) to reject
+  malformed elements/kinds with `VmError::Script` instead of silently ignoring them.
+- Ordered `ShouldGrantAlternateReward` to check `final_objective_set_readonly` before reading `ObjectiveDefs` so a
+  missing `InitialObjectiveSet` returns `false` immediately (matching reconciled `ad90929` LOW-6), and confirmed
+  `bMissionWeapon` Case C matches `ad90929` LOW-7.
+- Allowed omitted optional `arg(2)` in `GetObjectivesProgress` while still strictly requiring `Value::Bool` when
+  supplied. `ParityMode::Reference` remains unchanged; all rules remain `UNVERIFIED` in game.

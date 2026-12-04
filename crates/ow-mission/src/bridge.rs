@@ -2283,7 +2283,6 @@ impl MissionScript {
         if c.vm.parity != ParityMode::Reference {
             const WHAT: &str = "MissionDefinition.ShouldGrantAlternateReward";
             kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
-            let defs = kill_credit::scalar_array(c.vm, def, "ObjectiveDefs", WHAT)?;
             let progress_vals = match c.arg(0)? {
                 Value::Array(items) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -2312,6 +2311,7 @@ impl MissionScript {
             let Some(final_set) = kill_credit::final_objective_set_readonly(c.vm, def, WHAT)? else {
                 return Ok(Value::Bool(false));
             };
+            let defs = kill_credit::scalar_array(c.vm, def, "ObjectiveDefs", WHAT)?;
             let members = kill_credit::scalar_array(c.vm, final_set, "ObjectiveDefinitions", WHAT)?;
             // Preflight all final-set objective declarations before deciding.
             let mut checked: Vec<Option<(ObjRef, i32, bool)>> = Vec::with_capacity(members.len());
@@ -2417,8 +2417,14 @@ impl MissionScript {
             kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
             let reward_prop = if alternate { "AlternativeReward" } else { "Reward" };
             let reward = kill_credit::scalar_struct(c.vm, def, reward_prop, WHAT)?;
-            let (items, _) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItems", WHAT)?;
-            let (pools, _) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItemPools", WHAT)?;
+            let (items, items_kind) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItems", WHAT)?;
+            if !matches!(items_kind, ow_object::layout::PropKind::Array(_)) {
+                return Err(kill_credit::script_err(WHAT, "RewardItems is not an Array").into());
+            }
+            let (pools, pools_kind) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItemPools", WHAT)?;
+            if !matches!(pools_kind, ow_object::layout::PropKind::Array(_)) {
+                return Err(kill_credit::script_err(WHAT, "RewardItemPools is not an Array").into());
+            }
             let _max_level_cap = self.item_reward_max_level_cap(c.vm)?;
             let has_items = items.elements().is_some_and(|e| !e.is_empty());
             let has_pools = pools.elements().is_some_and(|e| !e.is_empty());
@@ -2452,18 +2458,45 @@ impl MissionScript {
         Ok(Value::None)
     }
 
-    // Off-only `WillowLeviathanService.RecordItemSpawnedEventForPlayer` telemetry stand-in (Hub ruling 2 in
-    // `2026-12-04-29`, UNVERIFIED): logs and no-ops when `ItemSpawnedTelemetryNoOp` is enabled, else `NotPorted`.
+    // Off-only `WillowLeviathanService.RecordItemSpawnedEventForPlayer(ForPlayer, Location, Inv, optional
+    // SourceResponsible, optional SourceDefinition)` telemetry stand-in (Hub ruling 2 in `2026-12-04-29`, UNVERIFIED):
+    // validates argument types and object residency, then logs and no-ops when `ItemSpawnedTelemetryNoOp` is enabled,
+    // else refuses `NotPorted`.
     fn n_record_item_spawned_telemetry(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
-        let source = if c.has(2) {
-            match c.arg(2)? {
-                Value::Byte(b) => *b,
-                Value::Int(i) => u8::try_from(*i).unwrap_or(MISSION_REWARD_TELEMETRY_SOURCE),
-                _ => MISSION_REWARD_TELEMETRY_SOURCE,
+        const WHAT: &str = "WillowLeviathanService.RecordItemSpawnedEventForPlayer";
+        match c.arg(0)? {
+            Value::Object(Some(pc)) => kill_credit::resident(c.vm, *pc, WHAT, RECORD_KILL_CREDIT)?,
+            Value::Object(None) | Value::None => {}
+            other => {
+                return Err(
+                    kill_credit::script_err(WHAT, format!("ForPlayer holds {}, expected Object or None", other.kind_name()))
+                        .into(),
+                );
             }
-        } else {
-            MISSION_REWARD_TELEMETRY_SOURCE
+        }
+        let source = match c.arg(1)? {
+            Value::Byte(b) => *b,
+            Value::Int(i) => u8::try_from(*i).map_err(|_| {
+                kill_credit::script_err(WHAT, format!("Location ({i}) out of byte range"))
+            })?,
+            other => {
+                return Err(
+                    kill_credit::script_err(WHAT, format!("Location holds {}, expected Byte", other.kind_name())).into(),
+                );
+            }
         };
+        if c.has(2) {
+            match c.arg(2)? {
+                Value::Object(Some(inv)) => kill_credit::resident(c.vm, *inv, WHAT, RECORD_KILL_CREDIT)?,
+                Value::Object(None) | Value::None => {}
+                other => {
+                    return Err(
+                        kill_credit::script_err(WHAT, format!("Inv holds {}, expected Object or None", other.kind_name()))
+                            .into(),
+                    );
+                }
+            }
+        }
         record_item_spawned_telemetry(c.vm, source)?;
         Ok(Value::None)
     }
@@ -2608,15 +2641,19 @@ impl MissionScript {
         if !self.is_mission(c.vm, &arg0)? {
             return Ok(Value::None);
         }
-        let reset_flag = match c.arg(2)? {
-            Value::Bool(b) => *b,
-            other => {
-                return Err(kill_credit::script_err(
-                    WHAT,
-                    format!("bResetIncompleteAllOrNothingObjectives holds {}, expected Bool", other.kind_name()),
-                )
-                .into());
+        let reset_flag = if c.has(2) {
+            match c.arg(2)? {
+                Value::Bool(b) => *b,
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("bResetIncompleteAllOrNothingObjectives holds {}, expected Bool", other.kind_name()),
+                    )
+                    .into());
+                }
             }
+        } else {
+            false
         };
         let def = self.inner.mission.definition();
         kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
