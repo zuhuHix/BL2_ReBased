@@ -269,3 +269,50 @@ fn a_mistyped_field_is_a_data_error() {
     x.set(x.pawn, "MyHitRegionHelper", Value::Object(Some(helper)));
     assert!(matches!(x.hit(10.0, 100.0), Err(VmError::Script { .. })));
 }
+
+/// Review r1 of #822, item 5: NaN or overflow in the inputs or computed totals is a data error, and nothing is written
+/// into `HitRegionDamageList`.
+#[test]
+fn non_finite_inputs_or_overflow_are_data_errors_and_write_nothing() {
+    // NaN damage: refuses before writing a record.
+    let mut x = fx();
+    let before = x.writes();
+    assert!(matches!(x.hit(f32::NAN, 100.0), Err(VmError::Script { .. })));
+    assert_eq!(x.writes(), before);
+    assert_eq!(x.record(), None);
+
+    // Overflowing region share `m` (`max_health * limit`).
+    let mut x = fx();
+    x.set(x.region, "PercentOfMaxHealthLimit", Value::Float(2.0));
+    let before = x.writes();
+    assert!(matches!(x.hit(10.0, f32::MAX), Err(VmError::Script { .. })));
+    assert_eq!(x.writes(), before);
+    assert_eq!(x.record(), None);
+
+    // Seed a valid record, then overflow `damage0 + d` and `recent0 + d` and test NaN in `damage0` / `recent0`.
+    let mut x = fx();
+    assert_eq!(x.hit(10.0, 100.0).unwrap(), 10.0);
+    let list_val = x.get(x.helper, "HitRegionDamageList");
+    let Value::Array(items) = list_val else { panic!() };
+    let mut items = (*items).clone();
+    with_field(&x.vm, &mut items[0], "Damage", Value::Float(f32::MAX)).unwrap();
+    with_field(&x.vm, &mut items[0], "RecentDamage", Value::Float(10.0)).unwrap();
+    x.set(x.helper, "HitRegionDamageList", Value::array(items.clone()));
+    let before = x.writes();
+    assert!(matches!(x.hit(f32::MAX, 100.0), Err(VmError::Script { .. })), "damage0 + d overflows");
+    assert_eq!(x.writes(), before);
+
+    // NaN in existing record's `Damage` or `RecentDamage`.
+    with_field(&x.vm, &mut items[0], "Damage", Value::Float(f32::NAN)).unwrap();
+    x.set(x.helper, "HitRegionDamageList", Value::array(items.clone()));
+    let before = x.writes();
+    assert!(matches!(x.hit(10.0, 100.0), Err(VmError::Script { .. })), "NaN damage0");
+    assert_eq!(x.writes(), before);
+
+    with_field(&x.vm, &mut items[0], "Damage", Value::Float(10.0)).unwrap();
+    with_field(&x.vm, &mut items[0], "RecentDamage", Value::Float(f32::INFINITY)).unwrap();
+    x.set(x.helper, "HitRegionDamageList", Value::array(items));
+    let before = x.writes();
+    assert!(matches!(x.hit(10.0, 100.0), Err(VmError::Script { .. })), "Inf recent0");
+    assert_eq!(x.writes(), before);
+}

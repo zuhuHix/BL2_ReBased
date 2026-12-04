@@ -15,13 +15,16 @@
 //!   engine's pure-virtual log); an `AIPawnBalanceDefinition` ignores the grade: the playthrough from the getter's own
 //!   source ([`display_playthrough`]); above 1 [`NAME_FIXUP`] (`NotRead`); else capped at the list's last entry, and
 //!   out of range an empty string, else that entry's `DisplayName`. Another balance class: [`OTHER_BALANCE`].
-//! - **`WillowPlayerController.NotifyKilledEnemy(EnemyName)`** (section 6): no `WorldInfo`, or no globals object,
-//!   nothing; the globals definition not resident (None is its first load, a handle its lazy load) `NotRead`;
-//!   `PlayerStats` None nothing; set [`KILL_BOOKKEEPING`] (`NotRead`).
+//! - **`WillowPlayerController.NotifyKilledEnemy(EnemyName)`** (section 6): the declarations first; `PlayerStats` None
+//!   nothing (before anything else is looked at, review r1 of #822, item 7: both of the body's gates need it); no
+//!   `WorldInfo`, or no globals object, nothing; the globals definition not resident (None is its first load, a handle
+//!   its lazy load) `NotRead`; else [`KILL_BOOKKEEPING`] (`NotRead`).
 //! - **`WillowPawn.IsActionSkillRunning()`** (section 7): `MyActionSkill` is not None.
 //! - **`WillowDialogGlobalsDefinition.Get()`** (section 8): the world's globals object, its `TheGlobalsDefinition`, that
 //!   definition's `Dialog`, as a `WillowDialogGlobalsDefinition`; any link None, or another class, None. Each object
-//!   resident, else `NotRead`. Bound where no world bound it first (the mission bridge binds its own).
+//!   resident, else `NotRead`. One owner binds the native (review r1 of #822, item 8): [`register`] binds it where no
+//!   other owner bound it first, and the mission bridge routes its own body through [`route_dialog_globals`] in
+//!   either order. The mission body, when routed, answers; else the combat world's rule (Off only).
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
@@ -82,6 +85,16 @@ pub(crate) fn boolean(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool
     match read(vm, o, name, what)? {
         (Value::Bool(b), PropKind::Bool) => Ok(b),
         (_, kind) => Err(bad(what, format!("{name} is declared as {kind:?}, not a bool"))),
+    }
+}
+
+/// `x` when it is finite, else `VmError::Script` naming it (review r1 of #822, item 5): a NaN or an infinity read or
+/// computed is a data error, so it never reaches a comparison or a write.
+pub(crate) fn finite(what: &str, name: &str, x: f32) -> Result<f32, VmError> {
+    if x.is_finite() {
+        Ok(x)
+    } else {
+        Err(bad(what, format!("{name} is not finite ({x})")))
     }
 }
 
@@ -202,6 +215,10 @@ pub fn notify_killed_enemy(vm: &Vm, controller: ObjRef) -> Result<(), VmError> {
             return Err(bad(WHAT, format!("{name} is declared as {kind:?}, not {want}")));
         }
     }
+    // `PlayerStats` None: nothing, whatever the globals (both of the body's gates need it; review r1 of #822, item 7).
+    if object(vm, controller, "PlayerStats", WHAT)?.is_none() {
+        return Ok(());
+    }
     let Some(_info) = object(vm, controller, "WorldInfo", WHAT)? else { return Ok(()) };
     let Some(globals) = world_globals(vm)? else { return Ok(()) };
     resident(vm, globals)?;
@@ -211,9 +228,6 @@ pub fn notify_killed_enemy(vm: &Vm, controller: ObjRef) -> Result<(), VmError> {
             return Err(NotYet::not_read(DEFINITION_COLD, RECORD).into());
         }
         Some(d) => resident(vm, d)?,
-    }
-    if object(vm, controller, "PlayerStats", WHAT)?.is_none() {
-        return Ok(());
     }
     Err(NotYet::not_read(KILL_BOOKKEEPING, RECORD).into())
 }
@@ -267,6 +281,71 @@ pub fn preload_dialog_globals(vm: &mut Vm) -> Result<usize, VmError> {
     }
 }
 
+/// The one owner of `WillowDialogGlobalsDefinition.Get` (review r1 of #822, item 8): present exactly when
+/// [`dialog_get_native`] is the native's binding; `mission` is the mission bridge's body once it routed it.
+#[derive(Default)]
+struct DialogGet {
+    mission: Option<ow_vm::api::NativeFn>,
+}
+
+/// The binding of `WillowDialogGlobalsDefinition.Get`: the mission bridge's body when it routed one, else the combat
+/// world's rule ([`dialog_globals`], Off only; Reference has no combat body).
+fn dialog_get_native(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+    let mission = match c.vm.service::<DialogGet>() {
+        Some(s) => s.try_borrow().map_err(|_| VmError::ServiceBorrowed("DialogGet"))?.mission.clone(),
+        None => None,
+    };
+    if let Some(f) = mission {
+        return f(c);
+    }
+    if c.vm.parity != ParityMode::Off {
+        return Err(NotYet::layer_absent(
+            "WillowDialogGlobalsDefinition.Get in Reference without the mission bridge's body",
+            "ow-mission bridge (route_dialog_globals)",
+            RECORD,
+        )
+        .into());
+    }
+    Ok(Value::Object(dialog_globals(c.vm)?))
+}
+
+/// Makes [`dialog_get_native`] the binding of `WillowDialogGlobalsDefinition.Get` when nothing else is: true when it
+/// is (now or already), false when the native is not declared or another owner bound it first.
+fn own_dialog_get(vm: &mut Vm) -> Result<bool, VmError> {
+    if vm.service::<DialogGet>().is_some() {
+        return Ok(true);
+    }
+    let Ok(id) = vm.find_function(DIALOG_GLOBALS_GET) else { return Ok(false) };
+    if !vm.function(id).is_some_and(|d| d.is_native()) || vm.is_bound(id) {
+        return Ok(false);
+    }
+    vm.register_native_for(id, std::rc::Rc::new(dialog_get_native))?;
+    vm.add_service(DialogGet::default())?;
+    Ok(true)
+}
+
+/// The mission bridge's route for `WillowDialogGlobalsDefinition.Get` (review r1 of #822, item 8): `body` answers the
+/// native from now on, whether [`register`] ran before or after. A native another owner bound, or one not declared, is
+/// the registration error the bridge's own binding gave before.
+pub fn route_dialog_globals(vm: &mut Vm, body: ow_vm::api::NativeFn) -> Result<(), VmError> {
+    if !own_dialog_get(vm)? {
+        return Err(VmError::Registration {
+            key: DIALOG_GLOBALS_GET.to_string(),
+            reason: "not declared, or bound by another owner",
+        });
+    }
+    let service = vm.service::<DialogGet>().ok_or_else(|| bad("route_dialog_globals", "no DialogGet service"))?;
+    let mut slot = service.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DialogGet"))?;
+    if slot.mission.is_some() {
+        return Err(VmError::Registration {
+            key: DIALOG_GLOBALS_GET.to_string(),
+            reason: "duplicate mission dialog globals route",
+        });
+    }
+    slot.mission = Some(body);
+    Ok(())
+}
+
 /// Binds the natives in Off (keep-existing).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
@@ -303,7 +382,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         resident(c.vm, me)?;
         Ok(Value::Bool(object(c.vm, me, "MyActionSkill", WHAT)?.is_some()))
     })?;
-    bind_fn(vm, DIALOG_GLOBALS_GET, |c| Ok(Value::Object(dialog_globals(c.vm)?)))?;
+    // The one owner's binding (keep-existing: another owner's binding stays).
+    own_dialog_get(vm)?;
     Ok(())
 }
 

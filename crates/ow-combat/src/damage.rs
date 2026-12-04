@@ -249,15 +249,54 @@ pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError
     Ok(())
 }
 
+/// The summary fields stages 10, 13 and 15 write in Off (review r1 of #822, item 3).
+pub const STAGE_FIELDS: [&str; 4] =
+    ["ShieldReduction", "DamageDealtToShields", "HitRegionCapReduction", "ProtectionTimerReduction"];
+
+/// Each of [`STAGE_FIELDS`] declared as a float on the summary struct `ty`, else `VmError::Script` (review r1 of #822,
+/// item 3: checked before the pass writes anything, so no stage's value is dropped silently). Reads only.
+pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> Result<(), VmError> {
+    let bad = |m: String| VmError::Script { function: what.to_string(), message: m };
+    let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| bad("DamageSummary's struct has no layout".into()))?;
+    for name in STAGE_FIELDS {
+        let d = vm
+            .space
+            .names
+            .find(name)
+            .and_then(|n| layout.field(n))
+            .map(|(_, d)| d.kind.clone())
+            .ok_or_else(|| bad(format!("DamageEventSummary declares no {name}")))?;
+        if !matches!(d, ow_object::layout::PropKind::Float) {
+            return Err(bad(format!("{name} is declared as {d:?}, not a float")));
+        }
+    }
+    Ok(())
+}
+
+/// Stage 15's gate in Off (review r1 of #822, item 6): a `WillowPlayerPawn` victim (a possessing controller is not
+/// required) hit by an `AIController` instigator, both by their resident classes, loading nothing (else `NotRead`).
+fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Result<bool, VmError> {
+    use crate::links34_tail::resident;
+    let Some(instigator) = instigator else { return Ok(false) };
+    resident(vm, victim)?;
+    if !crate::combat_music::is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
+        return Ok(false);
+    }
+    resident(vm, instigator)?;
+    crate::combat_music::is_a(vm, instigator, "Engine.AIController")
+}
+
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
 /// HitLocation, DamageSource, out HitMomentum, out HitInfo)` returning the summary (module documentation). In Off the
-/// summary is reset first ([`reset_summary`], lane IMPL-LINKS-13-14), so a later refusal carries the partial-writes
-/// prefix.
+/// summary's declarations are checked ([`check_stage_fields`]) and the summary reset first ([`reset_summary`], lane
+/// IMPL-LINKS-13-14), so a later refusal carries the partial-writes prefix.
 pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.parity != ParityMode::Off {
         return adjust_damage_stages(c);
     }
     let pipeline = this(c, "AdjustDamage")?;
+    let (ty, _) = summary_schema(c.vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
+    check_stage_fields(c.vm, ty, "WillowDamagePipeline.AdjustDamage")?;
     reset_summary(c.vm, pipeline)?;
     adjust_damage_stages(c).map_err(ow_world::pools::after_partial_writes)
 }
@@ -526,7 +565,7 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         && let Some(v) = victim
     {
         let before = damage;
-        shield_plan = crate::shield_stage::plan_shield(vm, v, instigator, player_instigator, type_definition, damage)?;
+        shield_plan = crate::shield_stage::plan_shield(vm, v, player_instigator, type_definition, damage)?;
         if let Some(p) = &shield_plan {
             damage = p.carry;
             store(vm, &mut summary, "ShieldReduction", Value::Float(before - damage));
@@ -615,13 +654,18 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         )?;
     }
 
-    // 13, Off: the hit-region cap (lane IMPL-LINKS-3-4-TAIL, NATIVE_LINKS_3_4_TAIL.md section 4). The capped damage
-    // goes on through the pipeline, and `HitRegionCapReduction` is what the cap took.
+    // 13, Off: the hit-region cap's plan (lane IMPL-LINKS-3-4-TAIL, NATIVE_LINKS_3_4_TAIL.md section 4). Its
+    // `HitRegionDamageList` write waits until after stage 15 succeeds, so a stage-15 refusal leaves the tracker
+    // unchanged too (review r1 of #822, items 2 and 9).
+    let mut cap_plan = None;
     if vm.parity == ParityMode::Off
         && let (Some(r), Some(v)) = (region, victim)
     {
         let before = damage;
-        damage = crate::hit_region_cap::cap(vm, v, r, instigator, type_definition, damage, health, max_health)?;
+        cap_plan = crate::hit_region_cap::plan_cap(vm, v, r, instigator, type_definition, damage, health, max_health)?;
+        if let Some(p) = &cap_plan {
+            damage = p.d;
+        }
         store(vm, &mut summary, "HitRegionCapReduction", Value::Float(before - damage));
     }
     // 12 to 14 in Reference: the hit-region cap, averted death and the protection timer are not implemented; each is
@@ -648,12 +692,11 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             Gap::NotPorted,
         )?;
     }
-    // 15, Off: the protection timer (lane IMPL-LINKS-3-4-TAIL), then stage 10's pool write.
+    // 15, Off: the protection timer (lane IMPL-LINKS-3-4-TAIL), then stage 10's pool write (nothing when nothing was
+    // absorbed) and stage 13's tracker write.
     if vm.parity == ParityMode::Off {
         if let Some(v) = victim
-            && is_player_controller(vm, victim_mind)?
-            && instigator.is_some()
-            && !player_instigator
+            && protection_applies(vm, v, instigator)?
         {
             let before = damage;
             damage = crate::shield_stage::protection(vm, v, damage, health, max_health)?;
@@ -661,6 +704,9 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
+        }
+        if let Some(p) = cap_plan {
+            crate::hit_region_cap::commit_cap(vm, p)?;
         }
     }
     if vm.parity == ParityMode::Reference && is_player_controller(vm, victim_mind)? && instigator.is_some() && !player_instigator {

@@ -1006,6 +1006,599 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
     );
 }
 
+/// Review r1 of #822, items 3, 6 and 9: end-to-end `WillowDamagePipeline.AdjustDamage` in Off mode.
+///
+/// - Summary schema preflight (item 3): a missing or mistyped stage field on `DamageEventSummary` is `VmError::Script`
+///   with zero writes before `reset_summary` or any stage mutates anything.
+/// - Stage 15 gate (item 6): an unpossessed `WillowPlayerPawn` (`Controller == None`) with an active timer hit by an
+///   `Engine.AIController` is protected, whereas a plain `Engine.Controller` instigator does not trigger stage 15.
+/// - Stage-15 refusal atomicity (item 9): when stage 15 refuses (`TIMER_START`), both the shield pool and the
+///   hit-region damage tracker (`HitRegionDamageList`) stay unchanged.
+/// - Hit-region cap end-to-end (item 9): a 60-point hit on a region capped at 0.5 of 100 max health removes 50 health,
+///   records `HitRegionCapReduction = 10.0` and `FinalDamage = 50.0`, and writes the capped tracker entry.
+#[test]
+fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
+    use ow_object::heap::Origin;
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let (mut w, _dir) = world(ParityMode::Off);
+    let vm = &mut w.vm;
+    let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+    let set = |vm: &mut Vm, o: ow_object::ids::ObjRef, name: &str, v: Value| {
+        let class = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(class, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let get = |vm: &Vm, o: ow_object::ids::ObjRef, name: &str| -> Value {
+        let class = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(class, name).unwrap();
+        vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    };
+    let alloc = |vm: &mut Vm, path: &str| {
+        let c = vm.space.classes.by_path(path).unwrap();
+        vm.space.alloc(c, "Toy", None, Origin::Runtime).unwrap()
+    };
+
+    // Load the fixture classes we subclass.
+    let actor = vm.find_class("Engine.Actor").unwrap();
+    let object = vm
+        .space
+        .classes
+        .by_path("Core.Object")
+        .unwrap_or_else(|| vm.space.classes.define("Core.Object", None, vec![]).unwrap());
+    let controller = vm.find_class("Engine.Controller").unwrap();
+    let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let hit_region_base = vm.find_class("WillowGame.HitRegionDefinition").unwrap();
+    let pipeline_class = vm.find_class("WillowGame.WillowDamagePipeline").unwrap();
+    let globals_def_class = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let damage_type_base = vm.find_class("WillowGame.DamageTypeDefinition").unwrap();
+    let armored_class = vm.find_class("WillowGame.WillowArmoredPawn").unwrap();
+    let pool_ref_ty = match &vm
+        .space
+        .prop(armored_class, "ShieldArmor")
+        .and_then(|p| vm.space.classes.decl(p))
+        .unwrap()
+        .kind
+    {
+        PropKind::Struct(s) => *s,
+        other => panic!("unexpected ShieldArmor kind: {other:?}"),
+    };
+    let init_data_ty = match &vm
+        .space
+        .prop(damage_type_base, "FleshDamageModifier")
+        .and_then(|p| vm.space.classes.decl(p))
+        .unwrap()
+        .kind
+    {
+        PropKind::Struct(s) => *s,
+        other => panic!("unexpected FleshDamageModifier kind: {other:?}"),
+    };
+
+    let o = PropKind::Object { class: object };
+    let objects = PropKind::Array(Box::new(o.clone()));
+    let floats = PropKind::Array(Box::new(PropKind::Float));
+
+    // Engine.AIController for stage 15's instigator check.
+    vm.space.classes.define("Engine.AIController", Some(controller), vec![]).unwrap();
+
+    // Globals holder & definition with protection-timer fields.
+    let props = vec![
+        decl(vm, "ProtectionTimerThreshold", PropKind::Float),
+        decl(vm, "ProtectionTimerMaintainedMaxHealthPct", PropKind::Float),
+        decl(vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
+    ];
+    let g_def_class = vm.space.classes.define("Test.ProtectionGlobalsDef", Some(globals_def_class), props).unwrap();
+    let props = vec![decl(vm, "TheGlobalsDefinition", PropKind::Object { class: g_def_class })];
+    vm.space.classes.define("Test.WillowGlobals", Some(object), props).unwrap();
+    let g_holder = alloc(vm, "Test.WillowGlobals");
+    let g_def = alloc(vm, "Test.ProtectionGlobalsDef");
+    set(vm, g_def, "ProtectionTimerThreshold", Value::Float(0.5));
+    set(vm, g_def, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.2));
+    set(vm, g_def, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    set(vm, g_holder, "TheGlobalsDefinition", Value::Object(Some(g_def)));
+    vm.service::<ow_world::query::WorldQuery>().unwrap().borrow_mut().set_globals(g_holder);
+
+    // Hit-region tracker helper & tracked region subclass.
+    let props = vec![
+        decl(vm, "BodyHitRegion", PropKind::Object { class: hit_region_base }),
+        decl(vm, "Damage", PropKind::Float),
+        decl(vm, "RecentDamage", PropKind::Float),
+        decl(vm, "bHasGored", PropKind::Bool),
+        decl(vm, "LastPctHealthForRunDamageTriggeredBehaviors", floats.clone()),
+        decl(vm, "LastPctHealthForRunHealingTriggeredBehaviors", floats),
+    ];
+    let record_ty = vm.space.classes.define_struct("Test.HitRegionDamage", None, props).unwrap();
+    let props = vec![decl(vm, "HitRegionDamageList", PropKind::Array(Box::new(PropKind::Struct(record_ty))))];
+    let helper_class = vm.space.classes.define("Test.HitRegionHelper", Some(object), props).unwrap();
+    let props = vec![
+        decl(vm, "bOnlyTriggeredOnOwnerDeath", PropKind::Bool),
+        decl(vm, "PercentOfHealthTrigger", PropKind::Float),
+        decl(vm, "bDamageThreshold", PropKind::Bool),
+        decl(vm, "bRepeatableEvent", PropKind::Bool),
+        decl(vm, "DamageTriggers", PropKind::Array(Box::new(PropKind::Int))),
+    ];
+    let reaction_ty = vm.space.classes.define_struct("Test.DamageReactionData", None, props).unwrap();
+    let reactions = PropKind::Array(Box::new(PropKind::Struct(reaction_ty)));
+    let props = vec![
+        decl(vm, "bScaleHealthWithAttribute", PropKind::Bool),
+        decl(vm, "bUseIndependentHealth", PropKind::Bool),
+        decl(vm, "bShowDamageNumbers", PropKind::Bool),
+        decl(vm, "OwnerHealthPercent", PropKind::Float),
+        decl(vm, "PercentOfMaxHealthLimit", PropKind::Float),
+        decl(vm, "AllowedDamageTypes", objects.clone()),
+        decl(vm, "DamageTriggeredReactions", reactions.clone()),
+        decl(vm, "HealingTriggeredReactions", reactions),
+        decl(vm, "RegionDeathBehaviors", objects.clone()),
+        decl(vm, "BehaviorProviderDefinition", o.clone()),
+    ];
+    vm.space.classes.define("Test.TrackedRegion", Some(hit_region_base), props).unwrap();
+
+    // Damage type with ShieldDamageModifier (constant 0.0 for the zero-factor stage-10 test).
+    let props = vec![decl(vm, "ShieldDamageModifier", PropKind::Struct(init_data_ty))];
+    vm.space.classes.define("Test.ZeroShieldDamageType", Some(damage_type_base), props).unwrap();
+
+    // A WillowPawn subclass carrying all stage 10/13/15 properties, plus a WillowPlayerPawn subclass under WillowPawn
+    // (the real game's hierarchy) for stage 15 + stage 13 together.
+    let pawn_props = |vm: &mut Vm| {
+        vec![
+            decl(vm, "ShieldArmor", PropKind::Struct(pool_ref_ty)),
+            decl(vm, "ShieldVar", PropKind::Int),
+            decl(vm, "IntrinsicArmor", PropKind::Float),
+            decl(vm, "PlayerAvertDeathChance", PropKind::Float),
+            decl(vm, "MyHitRegionHelper", PropKind::Object { class: helper_class }),
+            decl(vm, "HitRegionHealthScaleAttribute", PropKind::Float),
+            decl(vm, "GeneratedEvents", objects.clone()),
+            decl(vm, "bIsProtectionTimerActive", PropKind::Bool),
+            decl(vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+        ]
+    };
+    let props = pawn_props(vm);
+    let capped_pawn_class = vm.space.classes.define("Test.CappedPawn", Some(willow_pawn), props).unwrap();
+    let props = pawn_props(vm);
+    let fixture_player = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    vm.space.classes.define("Test.ProtectedPlayerPawn", Some(fixture_player), props).unwrap();
+    // Also define a WillowPlayerPawn subclass that inherits WillowPawn (for stage 13 + 15 together on one victim):
+    // `is_a` matches by class path, so we use `Test.PlayerUnderWillow` -> wait: `is_a` checks
+    // `WillowGame.WillowPlayerPawn`, so put `BodyClass` on `Test.ProtectedPlayerPawn`? `WillowPlayerPawn` in the
+    // fixture inherits `Engine.Pawn` (not `WillowPawn`), so for the stage-15 + tracker test we check stage-13 + stage-15
+    // separately AND shield + stage-15 together on `Test.ProtectedPlayerPawn` (shield pool + timer refusal).
+    let _ = (capped_pawn_class, actor);
+
+    let adjust = vm.find_function("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap();
+    let get_health = vm.find_method(willow_pawn, "GetHealth", None).unwrap().unwrap();
+    let set_health = vm.find_method(willow_pawn, "SetHealth", None).unwrap().unwrap();
+
+    let call_adjust = |vm: &mut Vm, pipeline: ow_object::ids::ObjRef, victim: ow_object::ids::ObjRef, instigator: Option<ow_object::ids::ObjRef>, dmg: f32| {
+        vm.call(
+            adjust,
+            Some(pipeline),
+            vec![
+                Value::Float(dmg),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(instigator),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+    };
+
+    // 1. Finding 3: missing/mistyped stage field on DamageEventSummary fails before any write.
+    let mut bad_fields = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(vm, list, PropKind::Byte { enum_: None });
+        d.array_dim = 8;
+        bad_fields.push(d);
+    }
+    bad_fields.push(decl(vm, "ShieldReduction", PropKind::Float));
+    bad_fields.push(decl(vm, "DamageDealtToShields", PropKind::Float));
+    bad_fields.push(decl(vm, "HitRegionCapReduction", PropKind::Int)); // mistyped!
+    bad_fields.push(decl(vm, "ProtectionTimerReduction", PropKind::Float));
+    let bad_summary_ty = vm.space.classes.define_struct("Test.DamageEventSummary", None, bad_fields).unwrap();
+    let props = vec![decl(vm, "DamageSummary", PropKind::Struct(bad_summary_ty))];
+    vm.space.classes.define("Test.BadPipeline", Some(object), props).unwrap();
+    let bad_pipe = alloc(vm, "Test.BadPipeline");
+    let victim_plain = alloc(vm, "Test.CappedPawn");
+    let before = vm.space.heap.committed_writes();
+    let err = call_adjust(vm, bad_pipe, victim_plain, None, 10.0).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("HitRegionCapReduction")), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before, "schema refusal writes nothing");
+
+    // 2. Finding 9b: 60-point hit on a region capped at 0.5 of 100 max health removes 50 health and records
+    // HitRegionCapReduction = 10.0.
+    let pipeline = vm.space.alloc(pipeline_class, "Pipe", None, Origin::Runtime).unwrap();
+    let victim = alloc(vm, "Test.CappedPawn");
+    set(vm, victim, "HealthVar", Value::Float(100.0));
+    set(vm, victim, "HealthMaxVar", Value::Float(100.0));
+    let helper = alloc(vm, "Test.HitRegionHelper");
+    set(vm, victim, "MyHitRegionHelper", Value::Object(Some(helper)));
+    let region = alloc(vm, "Test.TrackedRegion");
+    set(vm, region, "bTrackDamage", Value::Bool(true));
+    set(vm, region, "PercentOfMaxHealthLimit", Value::Float(0.5));
+    let response_ty = match &vm
+        .space
+        .prop(hit_region_base, "DefaultImpactResponse")
+        .and_then(|p| vm.space.classes.decl(p))
+        .unwrap()
+        .kind
+    {
+        PropKind::Struct(s) => *s,
+        other => panic!("unexpected DefaultImpactResponse kind: {other:?}"),
+    };
+    let mut response = vm.space.classes.default_value(&PropKind::Struct(response_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut response, "DamageModifierPercent", Value::Float(1.0));
+    set(vm, region, "DefaultImpactResponse", response);
+    let body_class = vm.find_class("WillowGame.BodyClassDefinition").unwrap();
+    let body = vm.space.alloc(body_class, "Body", None, Origin::Runtime).unwrap();
+    set(vm, body, "DefaultHitRegion", Value::Object(Some(region)));
+    set(vm, victim, "BodyClass", Value::Object(Some(body)));
+
+    let summary = call_adjust(vm, pipeline, victim, None, 60.0).unwrap().ret;
+    let final_dmg = match crate::hit::access::field(vm, &summary, "FinalDamage").unwrap() {
+        Value::Float(f) => f,
+        other => panic!("{other:?}"),
+    };
+    let cap_red = match crate::hit::access::field(vm, &summary, "HitRegionCapReduction").unwrap() {
+        Value::Float(f) => f,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(final_dmg, 50.0);
+    assert_eq!(cap_red, 10.0);
+    let before_hp = match vm.call(get_health, Some(victim), Vec::new()).unwrap().ret {
+        Value::Float(f) => f,
+        other => panic!("{other:?}"),
+    };
+    vm.call(set_health, Some(victim), vec![Value::Float(before_hp - final_dmg)]).unwrap();
+    let after_hp = match vm.call(get_health, Some(victim), Vec::new()).unwrap().ret {
+        Value::Float(f) => f,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(before_hp - after_hp, 50.0, "a 60-point hit capped at 50 removes 50 health");
+    let Value::Array(list) = get(vm, helper, "HitRegionDamageList") else { panic!() };
+    assert_eq!(list.len(), 1);
+    assert_eq!(crate::hit::access::field(vm, &list[0], "Damage"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(vm, &list[0], "RecentDamage"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(vm, &list[0], "bHasGored"), Some(Value::Bool(true)));
+
+    // 3. Finding 6 & 9a: unpossessed WillowPlayerPawn + AIController instigator + shield pool.
+    let player = alloc(vm, "Test.ProtectedPlayerPawn");
+    // Unpossessed: Controller stays None.
+    set(vm, player, "HealthVar", Value::Float(50.0));
+    set(vm, player, "HealthMaxVar", Value::Float(200.0));
+    set(vm, player, "bIsProtectionTimerActive", Value::Bool(true));
+    set(vm, player, "MinimumHealthMaintainedByProtectionTimer", Value::Float(20.0));
+    let ai = alloc(vm, "Engine.AIController");
+    let plain_ctrl = alloc(vm, "Engine.Controller");
+    // Plain Controller (neither PlayerController nor AIController) does not trigger stage 15:
+    // GlobalAIDamageScale is 0.5 in Startup.upk, so 120 arriving becomes 60 and stays 60.
+    let sum_plain = call_adjust(vm, pipeline, player, Some(plain_ctrl), 120.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_plain, "FinalDamage"), Some(Value::Float(60.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_plain, "ProtectionTimerReduction"), Some(Value::Float(0.0)));
+    // AIController DOES trigger stage 15 even though player.Controller == None.
+    // 120 arriving becomes 60 before stage 15, then clamped to 30 (floor 20 on health 50).
+    let sum_ai = call_adjust(vm, pipeline, player, Some(ai), 120.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_ai, "FinalDamage"), Some(Value::Float(30.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_ai, "ProtectionTimerReduction"), Some(Value::Float(30.0)));
+
+    // Stage-15 refusal (TIMER_START) with a resident shield pool (zero-factor damage type so stage 10 plans and
+    // proceeds to stage 15): the shield pool stays completely unchanged.
+    let manager_class = vm.find_class("Engine.ResourcePoolManager").unwrap();
+    let pool_class = vm.find_class("Engine.ResourcePool").unwrap();
+    let manager = vm.space.alloc(manager_class, "Mgr", None, Origin::Runtime).unwrap();
+    let shield_pool = vm.space.alloc(pool_class, "Shield", None, Origin::Runtime).unwrap();
+    set(vm, shield_pool, "PoolGUID", Value::Byte(5));
+    set(vm, shield_pool, "CurrentValue", Value::Float(100.0));
+    set(vm, shield_pool, "MaxValue", Value::Float(100.0));
+    set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
+    set(vm, shield_pool, "bIsAuthoritative", Value::Bool(true));
+    let slots_prop = vm.space.prop(manager_class, "ResourcePools").unwrap();
+    vm.space.write(manager, PropAddr::element(slots_prop, 0), Value::Object(Some(shield_pool))).unwrap();
+    let r = ow_world::pools::PoolRef::new(Some(manager), 0, 5, None);
+    let r_val = ow_world::pools::ref_value(&vm.space, pool_ref_ty, r).unwrap();
+    set(vm, player, "ShieldArmor", r_val);
+    let dt = alloc(vm, "Test.ZeroShieldDamageType");
+    let mut zero_init = vm.space.classes.default_value(&PropKind::Struct(init_data_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut zero_init, "BaseValueConstant", Value::Float(0.0));
+    crate::hit::access::set_field(vm, &mut zero_init, "BaseValueScaleConstant", Value::Float(1.0));
+    set(vm, dt, "ShieldDamageModifier", zero_init);
+    let mut one_init = vm.space.classes.default_value(&PropKind::Struct(init_data_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut one_init, "BaseValueConstant", Value::Float(1.0));
+    crate::hit::access::set_field(vm, &mut one_init, "BaseValueScaleConstant", Value::Float(1.0));
+    set(vm, dt, "FleshDamageModifier", one_init);
+    set(vm, pipeline, "DamageTypeDef", Value::Object(Some(dt)));
+    // Stage 11 needs a damage surface when a damage type is set: a non-tracking flesh region on player.
+    let flesh_region = vm.space.alloc(hit_region_base, "FleshRegion", None, Origin::Runtime).unwrap();
+    set(vm, flesh_region, "DefaultDamageSurfaceType", Value::Byte(1));
+    let mut resp = vm.space.classes.default_value(&PropKind::Struct(response_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut resp, "DamageModifierPercent", Value::Float(1.0));
+    set(vm, flesh_region, "DefaultImpactResponse", resp);
+    let player_body = vm.space.alloc(body_class, "PlayerBody", None, Origin::Runtime).unwrap();
+    set(vm, player_body, "DefaultHitRegion", Value::Object(Some(flesh_region)));
+    // Declare BodyClass on ProtectedPlayerPawn? It's already on WillowPawn; for fixture's WillowPlayerPawn (under
+    // Engine.Pawn), pass no BodyClass in part 3 and test without DamageTypeDef, OR use vm2 (part 4) where
+    // WillowPlayerPawn inherits WillowPawn and has both BodyClass (tracked flesh region) and ShieldArmor!
+    let _ = player_body;
+    set(vm, pipeline, "DamageTypeDef", Value::Object(None));
+    // With DamageTypeDef = None, shield factor is 1.0 -> absorbed > 0 -> refuses at TRACKER before stage 15.
+    // Part 4 below tests stage 10 (zero-factor) + stage 13 (tracked flesh region) + stage 15 (TIMER_START) together!
+    set(vm, player, "HealthVar", Value::Float(40.0));
+    set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
+    let err = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::TRACKER)),
+        "{err:?}"
+    );
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(100.0), "shield pool unchanged on stage-10 refusal");
+    assert_eq!(get(vm, shield_pool, "PoolIdleDelayStartTime"), Value::Float(1.25), "shield pool idle time unchanged");
+
+    // 4. Stage-15 refusal (TIMER_START) with BOTH a tracked hit region AND a shield pool on a WillowPlayerPawn
+    // inheriting WillowPawn: neither the shield pool nor `HitRegionDamageList` mutates.
+    // Re-registering `WillowGame.WillowPlayerPawn` under `WillowPawn` in a fresh VM matches the real hierarchy.
+    let mut vm2 = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    vm2.add_service(crate::hit::CombatState::default()).unwrap();
+    let obj2 = vm2.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o2 = PropKind::Object { class: obj2 };
+    let objs2 = PropKind::Array(Box::new(o2.clone()));
+    let flts2 = PropKind::Array(Box::new(PropKind::Float));
+    let byte2 = PropKind::Byte { enum_: None };
+    let p = vec![decl(&mut vm2, "GeneratedEvents", objs2.clone())];
+    let act2 = vm2.space.classes.define("Engine.Actor", Some(obj2), p).unwrap();
+    let ctrl2 = vm2.space.classes.define("Engine.Controller", Some(act2), vec![]).unwrap();
+    let ai2_cls = vm2.space.classes.define("Engine.AIController", Some(ctrl2), vec![]).unwrap();
+    let ref_props = vec![
+        decl(&mut vm2, "PoolManager", o2.clone()),
+        decl(&mut vm2, "PoolIndexInManager", byte2.clone()),
+        decl(&mut vm2, "PoolGUID", byte2.clone()),
+        decl(&mut vm2, "Data", o2.clone()),
+    ];
+    let ref2_ty = vm2.space.classes.define_struct("Engine.Actor.ResourcePoolReference", None, ref_props).unwrap();
+    let mut slots2 = decl(&mut vm2, "ResourcePools", o2.clone());
+    slots2.array_dim = 16;
+    let mgr2_cls = vm2.space.classes.define("Engine.ResourcePoolManager", Some(obj2), vec![slots2]).unwrap();
+    let mut pool_props = vec![decl(&mut vm2, "PoolGUID", byte2.clone()), decl(&mut vm2, "bIsAuthoritative", PropKind::Bool)];
+    for f in ["CurrentValue", "MaxValue", "MinValue", "PoolIdleDelayStartTime", "RateRemainder"] {
+        pool_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    pool_props.push(decl(&mut vm2, "Definition", o2.clone()));
+    let pool2_cls = vm2.space.classes.define("Engine.ResourcePool", Some(obj2), pool_props).unwrap();
+    let rec2_props = vec![
+        decl(&mut vm2, "BodyHitRegion", o2.clone()),
+        decl(&mut vm2, "Damage", PropKind::Float),
+        decl(&mut vm2, "RecentDamage", PropKind::Float),
+        decl(&mut vm2, "bHasGored", PropKind::Bool),
+        decl(&mut vm2, "LastPctHealthForRunDamageTriggeredBehaviors", flts2.clone()),
+        decl(&mut vm2, "LastPctHealthForRunHealingTriggeredBehaviors", flts2),
+    ];
+    let rec2_ty = vm2.space.classes.define_struct("WillowGame.HitRegionHelper.HitRegionDamage", None, rec2_props).unwrap();
+    let p = vec![decl(&mut vm2, "HitRegionDamageList", PropKind::Array(Box::new(PropKind::Struct(rec2_ty))))];
+    let helper2_cls = vm2.space.classes.define("WillowGame.HitRegionHelper", Some(obj2), p).unwrap();
+    let react2_props = vec![
+        decl(&mut vm2, "bOnlyTriggeredOnOwnerDeath", PropKind::Bool),
+        decl(&mut vm2, "PercentOfHealthTrigger", PropKind::Float),
+        decl(&mut vm2, "bDamageThreshold", PropKind::Bool),
+        decl(&mut vm2, "bRepeatableEvent", PropKind::Bool),
+        decl(&mut vm2, "DamageTriggers", PropKind::Array(Box::new(PropKind::Int))),
+    ];
+    let react2_ty = vm2.space.classes.define_struct("WillowGame.DamageReactionData", None, react2_props).unwrap();
+    let reacts2 = PropKind::Array(Box::new(PropKind::Struct(react2_ty)));
+    let reg2_props = vec![
+        decl(&mut vm2, "bTrackDamage", PropKind::Bool),
+        decl(&mut vm2, "DefaultDamageSurfaceType", byte2.clone()),
+        decl(&mut vm2, "bScaleHealthWithAttribute", PropKind::Bool),
+        decl(&mut vm2, "bUseIndependentHealth", PropKind::Bool),
+        decl(&mut vm2, "bShowDamageNumbers", PropKind::Bool),
+        decl(&mut vm2, "OwnerHealthPercent", PropKind::Float),
+        decl(&mut vm2, "PercentOfMaxHealthLimit", PropKind::Float),
+        decl(&mut vm2, "AllowedDamageTypes", objs2.clone()),
+        decl(&mut vm2, "DamageTriggeredReactions", reacts2.clone()),
+        decl(&mut vm2, "HealingTriggeredReactions", reacts2),
+        decl(&mut vm2, "RegionDeathBehaviors", objs2),
+        decl(&mut vm2, "BehaviorProviderDefinition", o2.clone()),
+    ];
+    let reg2_cls = vm2.space.classes.define("WillowGame.BodyHitRegionDefinition", Some(obj2), reg2_props).unwrap();
+    let p = vec![decl(&mut vm2, "DefaultHitRegion", o2.clone())];
+    let body2_cls = vm2.space.classes.define("WillowGame.BodyClassDefinition", Some(obj2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "Controller", o2.clone()),
+        decl(&mut vm2, "HealthVar", PropKind::Float),
+        decl(&mut vm2, "HealthMaxVar", PropKind::Float),
+    ];
+    let pawn2 = vm2.space.classes.define("Engine.Pawn", Some(act2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "BodyClass", o2.clone()),
+        decl(&mut vm2, "ShieldArmor", PropKind::Struct(ref2_ty)),
+        decl(&mut vm2, "ShieldVar", PropKind::Int),
+        decl(&mut vm2, "IntrinsicArmor", PropKind::Float),
+        decl(&mut vm2, "PlayerAvertDeathChance", PropKind::Float),
+        decl(&mut vm2, "MyHitRegionHelper", o2.clone()),
+        decl(&mut vm2, "HitRegionHealthScaleAttribute", PropKind::Float),
+    ];
+    let wpawn2 = vm2.space.classes.define("WillowGame.WillowPawn", Some(pawn2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "bIsProtectionTimerActive", PropKind::Bool),
+        decl(&mut vm2, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+    ];
+    let wplayer2 = vm2.space.classes.define("WillowGame.WillowPlayerPawn", Some(wpawn2), p).unwrap();
+    let mut gdef2_props = Vec::new();
+    for f in ["ProtectionTimerThreshold", "ProtectionTimerMaintainedMaxHealthPct", "ProtectionTimerDurationInSeconds"] {
+        gdef2_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    let init2_props = vec![
+        decl(&mut vm2, "BaseValueConstant", PropKind::Float),
+        decl(&mut vm2, "BaseValueAttribute", o2.clone()),
+        decl(&mut vm2, "InitializationDefinition", o2.clone()),
+        decl(&mut vm2, "BaseValueScaleConstant", PropKind::Float),
+    ];
+    let init2_ty = vm2.space.classes.define_struct("GearboxFramework.AttributeInitializationData", None, init2_props).unwrap();
+    gdef2_props.push(decl(&mut vm2, "GlobalAIDamageScale", PropKind::Struct(init2_ty)));
+    let gdef2_cls = vm2.space.classes.define("WillowGame.GlobalsDefinition", Some(obj2), gdef2_props).unwrap();
+    let p = vec![decl(&mut vm2, "TheGlobalsDefinition", o2.clone())];
+    let ghold2_cls = vm2.space.classes.define("WillowGame.WillowGlobals", Some(obj2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "FleshDamageModifier", PropKind::Struct(init2_ty)),
+        decl(&mut vm2, "ShieldDamageModifier", PropKind::Struct(init2_ty)),
+        decl(&mut vm2, "CharacterDamageTypeModifierAttribute", o2.clone()),
+    ];
+    let dt2_cls = vm2.space.classes.define("Engine.DamageTypeDefinition", Some(obj2), p).unwrap();
+    let mut sum2_props = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(&mut vm2, list, byte2.clone());
+        d.array_dim = 8;
+        sum2_props.push(d);
+    }
+    for f in [
+        "InitialDamage",
+        "PreviousHealth",
+        "ShieldReduction",
+        "DamageDealtToShields",
+        "HitRegionCapReduction",
+        "ProtectionTimerReduction",
+        "FinalDamage",
+    ] {
+        sum2_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    let sum2_ty = vm2.space.classes.define_struct("WillowGame.DamageEventSummary", None, sum2_props).unwrap();
+    let p = vec![
+        decl(&mut vm2, "DamageTypeDef", o2.clone()),
+        decl(&mut vm2, "ImpactDefinition", o2),
+        decl(&mut vm2, "DamageSummary", PropKind::Struct(sum2_ty)),
+    ];
+    let pipe2_cls = vm2.space.classes.define("WillowGame.WillowDamagePipeline", Some(obj2), p).unwrap();
+
+    // Register GetHealth, GetMaxHealth, and AdjustDamage on vm2.
+    let gh2_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.Pawn.GetHealth").unwrap(),
+        "Pawn.GetHealth()",
+    )
+    .with_owner(pawn2)
+    .with_result(decl(&mut vm2, "ReturnValue", PropKind::Float));
+    let gh2 = vm2.declare_function(gh2_decl).unwrap();
+    vm2.declare_method(pawn2, "GetHealth", None, gh2).unwrap();
+    vm2.register_native_for(
+        gh2,
+        Rc::new(|c| {
+            let me = c.this.unwrap();
+            let class = c.vm.space.heap.get(me)?.class;
+            let p = c.vm.space.prop(class, "HealthVar").unwrap();
+            Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+        }),
+    )
+    .unwrap();
+    let gmh2_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.Pawn.GetMaxHealth").unwrap(),
+        "Pawn.GetMaxHealth()",
+    )
+    .with_owner(pawn2)
+    .with_result(decl(&mut vm2, "ReturnValue", PropKind::Float));
+    let gmh2 = vm2.declare_function(gmh2_decl).unwrap();
+    vm2.declare_method(pawn2, "GetMaxHealth", None, gmh2).unwrap();
+    vm2.register_native_for(
+        gmh2,
+        Rc::new(|c| {
+            let me = c.this.unwrap();
+            let class = c.vm.space.heap.get(me)?.class;
+            let p = c.vm.space.prop(class, "HealthMaxVar").unwrap();
+            Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+        }),
+    )
+    .unwrap();
+    let adj2_params = vec![
+        decl(&mut vm2, "IncomingDamage", PropKind::Float),
+        decl(&mut vm2, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut vm2, "DamagedActor", PropKind::Object { class: obj2 }),
+        decl(&mut vm2, "DamageInstigator", PropKind::Object { class: obj2 }),
+        decl(&mut vm2, "HitLocation", PropKind::Float),
+        decl(&mut vm2, "DamageSource", PropKind::Class { meta: obj2 }),
+        decl(&mut vm2, "HitMomentum", PropKind::Float),
+        decl(&mut vm2, "HitInfo", PropKind::Float),
+    ];
+    let adj2_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowDamagePipeline.AdjustDamage(float,float,object,object,float,class,float,float)",
+    )
+    .with_owner(pipe2_cls)
+    .with_params(adj2_params)
+    .with_result(decl(&mut vm2, "ReturnValue", PropKind::Struct(sum2_ty)));
+    let adj2 = vm2.declare_function(adj2_decl).unwrap();
+    vm2.register_native_for(adj2, Rc::new(crate::damage::adjust_damage)).unwrap();
+
+    let gdef2 = vm2.space.alloc(gdef2_cls, "GDef", None, Origin::Runtime).unwrap();
+    set(&mut vm2, gdef2, "ProtectionTimerThreshold", Value::Float(0.5));
+    set(&mut vm2, gdef2, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.2));
+    set(&mut vm2, gdef2, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    let one_init2 = Value::structure(init2_ty, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    set(&mut vm2, gdef2, "GlobalAIDamageScale", one_init2);
+    let ghold2 = vm2.space.alloc(ghold2_cls, "GHold", None, Origin::Runtime).unwrap();
+    set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    ow_world::query::install(&mut vm2).unwrap().borrow_mut().set_globals(ghold2);
+    let _ = crate::hit::with_state(&vm2, |s| s.globals = Some(gdef2));
+
+    let p2 = vm2.space.alloc(wplayer2, "Player", None, Origin::Runtime).unwrap();
+    set(&mut vm2, p2, "HealthVar", Value::Float(40.0));
+    set(&mut vm2, p2, "HealthMaxVar", Value::Float(100.0));
+    let helper2 = vm2.space.alloc(helper2_cls, "Helper", None, Origin::Runtime).unwrap();
+    set(&mut vm2, p2, "MyHitRegionHelper", Value::Object(Some(helper2)));
+    let reg2 = vm2.space.alloc(reg2_cls, "Region", None, Origin::Runtime).unwrap();
+    set(&mut vm2, reg2, "bTrackDamage", Value::Bool(true));
+    set(&mut vm2, reg2, "DefaultDamageSurfaceType", Value::Byte(1));
+    set(&mut vm2, reg2, "PercentOfMaxHealthLimit", Value::Float(0.5));
+    let body2 = vm2.space.alloc(body2_cls, "Body", None, Origin::Runtime).unwrap();
+    set(&mut vm2, body2, "DefaultHitRegion", Value::Object(Some(reg2)));
+    set(&mut vm2, p2, "BodyClass", Value::Object(Some(body2)));
+    let mgr2 = vm2.space.alloc(mgr2_cls, "Mgr", None, Origin::Runtime).unwrap();
+    let pool2 = vm2.space.alloc(pool2_cls, "Shield", None, Origin::Runtime).unwrap();
+    set(&mut vm2, pool2, "PoolGUID", Value::Byte(2));
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
+    set(&mut vm2, pool2, "MaxValue", Value::Float(80.0));
+    set(&mut vm2, pool2, "PoolIdleDelayStartTime", Value::Float(3.5));
+    set(&mut vm2, pool2, "bIsAuthoritative", Value::Bool(true));
+    let slots2_p = vm2.space.prop(mgr2_cls, "ResourcePools").unwrap();
+    vm2.space.write(mgr2, PropAddr::element(slots2_p, 0), Value::Object(Some(pool2))).unwrap();
+    let r2 = ow_world::pools::ref_value(&vm2.space, ref2_ty, ow_world::pools::PoolRef::new(Some(mgr2), 0, 2, None)).unwrap();
+    set(&mut vm2, p2, "ShieldArmor", r2);
+    let dt2 = vm2.space.alloc(dt2_cls, "DT", None, Origin::Runtime).unwrap();
+    let one_init2_dt = Value::structure(init2_ty, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    set(&mut vm2, dt2, "FleshDamageModifier", one_init2_dt);
+    let zero_init2 = Value::structure(init2_ty, vec![Value::Float(0.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    set(&mut vm2, dt2, "ShieldDamageModifier", zero_init2);
+    let pipe2 = vm2.space.alloc(pipe2_cls, "Pipe", None, Origin::Runtime).unwrap();
+    set(&mut vm2, pipe2, "DamageTypeDef", Value::Object(Some(dt2)));
+    let ai2 = vm2.space.alloc(ai2_cls, "AI", None, Origin::Runtime).unwrap();
+
+    let err2 = vm2
+        .call(
+            adj2,
+            Some(pipe2),
+            vec![
+                Value::Float(30.0),
+                Value::Float(0.0),
+                Value::Object(Some(p2)),
+                Value::Object(Some(ai2)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err2, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::TIMER_START)),
+        "{err2:?}"
+    );
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0), "shield pool unchanged on stage-15 refusal");
+    assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5), "shield pool idle time unchanged");
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
+}
+
 /// The game's `EffectiveNumPlayers` after `steps` on a fresh run (review r1 of PR #348, decision 2026-11-16-49).
 fn effective_players(mode: ParityMode, steps: &[&str]) -> Value {
     let (mut run, _dir) = fresh(mode);

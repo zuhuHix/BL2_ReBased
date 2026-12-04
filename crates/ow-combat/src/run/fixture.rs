@@ -1103,6 +1103,10 @@ pub fn willow_game() -> Vec<u8> {
         },
     );
 
+    // WillowDialogGlobalsDefinition.Get, for its one-owner registration (review r1 of #822, item 8).
+    let dialog = w.cls("WillowDialogGlobalsDefinition", 0);
+    w.native(dialog, "Get", &[], Some(("Object", 0)));
+
     // The pipeline and the damage sources.
     let pipeline = w.cls("WillowDamagePipeline", 0);
     for n in ["DamageTypeDef", "ImpactDefinition", "DirectHitObject"] {
@@ -1126,6 +1130,8 @@ pub fn willow_game() -> Vec<u8> {
         "DamageDealtToShields",
         "IntrinsicArmorReduction",
         "DamageSurfaceReduction",
+        "HitRegionCapReduction",
+        "ProtectionTimerReduction",
         "FinalDamage",
     ] {
         w.prop("Float", summary, n, 0, 0);
@@ -1173,6 +1179,8 @@ pub fn willow_game() -> Vec<u8> {
     // A shield pool reference (the shield stage of AdjustDamage looks for a valid one).
     let pool_reference = w.import_full("ScriptStruct", actor, "ResourcePoolReference");
     w.prop("Struct", armored, "ShieldArmor", 0, pool_reference);
+    // The plain shield field the stage falls back to without a pool (review r1 of #822, item 4).
+    w.prop("Int", armored, "ShieldVar", 0, 0);
     for n in ["ResistToy", "ResistToyBaseValue"] {
         w.prop("Float", armored, n, 0, 0);
     }
