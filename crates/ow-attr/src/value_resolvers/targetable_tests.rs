@@ -145,19 +145,34 @@ impl Off {
         let state = space.classes.define_struct("WillowGame.WillowAIPawn.BalanceDefinitionState", None, vec![bdd]).unwrap();
         let actor = define(space, "Engine.Actor", object, vec![], false);
         let pawn = define(space, "Engine.Pawn", actor, vec![], true);
-        let willow = define(space, "WillowGame.WillowPawn", pawn, vec![], true);
+        let game_pawn = define(space, "GameFramework.GamePawn", pawn, vec![], true);
+        let gbx_pawn = define(space, "GearboxFramework.GearboxPawn", game_pawn, vec![], true);
+        let willow = define(space, "WillowGame.WillowPawn", gbx_pawn, vec![], true);
         define(space, "WillowGame.WillowPlayerPawn", willow, vec![], true);
         let ai = define(space, "WillowGame.WillowAIPawn", willow, vec![("BalanceDefinitionState", PropKind::Struct(state))], true);
+        define(space, "WillowGame.WillowAICranePawn", ai, vec![], true);
+        define(space, "WillowGame.DeployableTurretActor", ai, vec![], true);
         // A script subclass, as a population's pawn class is: its first native class is the AI pawn.
         define(space, "Toy.ToyAIPawn", ai, vec![], false);
-        define(space, "WillowGame.WillowVehicle", pawn, vec![], true);
+        let vehicle_base = define(space, "WillowGame.WillowVehicleBase", pawn, vec![], true);
+        define(space, "WillowGame.WillowWeaponPawn", vehicle_base, vec![], true);
+        define(space, "WillowGame.WillowVehicle", vehicle_base, vec![("BalanceDefinitionState", PropKind::Struct(state))], true);
         define(space, "WillowGame.WillowProjectile", actor, vec![], true);
-        define(space, "WillowGame.WillowInteractiveObject", actor, vec![], true);
+        let io = define(space, "WillowGame.WillowInteractiveObject", actor, vec![], true);
+        define(space, "WillowGame.WillowVendingMachine", io, vec![], true);
+        define(space, "Toy.UnknownNativeTargetable", pawn, vec![], true);
         let controller = define(space, "Engine.Controller", actor, vec![], true);
         define(space, "WillowGame.WillowMind", controller, vec![], true);
-        let base = define(space, "GearboxFramework.BaseBalanceDefinition", object, vec![("ToyField", PropKind::Bool)], true);
+        let base = define(space, "Engine.BaseBalanceDefinition", object, vec![("ToyField", PropKind::Bool)], true);
         define(space, "WillowGame.AIPawnBalanceDefinition", base, vec![("Champion", PropKind::Bool)], true);
+        define(space, "WillowGame.VehicleBalanceDefinition", base, vec![("Champion", PropKind::Bool)], true);
+        define(space, "WillowGame.InteractiveObjectBalanceDefinition", base, vec![], true);
         define(space, "WillowGame.InventoryBalanceDefinition", base, vec![], true);
+        define(space, "WillowGame.ItemBalanceDefinition", base, vec![], true);
+        define(space, "WillowGame.WeaponBalanceDefinition", base, vec![], true);
+        define(space, "WillowGame.ClassModBalanceDefinition", base, vec![], true);
+        define(space, "WillowGame.MissionWeaponBalanceDefinition", base, vec![], true);
+        define(space, "Toy.UnknownBalanceDefinition", base, vec![], true);
         Off { fx, champion, resolver }
     }
 
@@ -266,25 +281,66 @@ fn off_a_value_to_resolve_other_than_is_champion_answers_zero() {
     assert_eq!(x.ask(pawn).unwrap(), 0.0, "TARGETABLE_MAX");
 }
 
-// 5.
+// 5. All cooked targetable classes are now read; only an unknown synthetic native class hits IS_CHAMPION NotRead.
 #[test]
-fn off_is_champion_of_a_class_not_read_is_named() {
+fn off_all_cooked_targetable_classes_resolve_and_unknown_native_is_named() {
     let mut x = Off::new(true);
-    for class in ["WillowGame.WillowVehicle", "WillowGame.WillowProjectile", "WillowGame.WillowInteractiveObject"] {
+    // Cooked never-champion classes (vehicles base/weapon pawn, interactive objects, projectiles, pawns).
+    for class in [
+        "GameFramework.GamePawn",
+        "GearboxFramework.GearboxPawn",
+        "WillowGame.WillowVehicleBase",
+        "WillowGame.WillowWeaponPawn",
+        "WillowGame.WillowInteractiveObject",
+        "WillowGame.WillowVendingMachine",
+        "WillowGame.WillowProjectile",
+    ] {
         let o = x.make(class);
-        assert_eq!(x.refused(o), format!("{} {class}", super::targetable::IS_CHAMPION));
+        assert_eq!(x.ask(o).unwrap(), 0.0, "{class}");
     }
+    // Cooked balance-checking classes: WillowVehicle with VehicleBalanceDefinition, plus crane/turret with AI balance.
+    let v_champ = x.balance("WillowGame.VehicleBalanceDefinition", Some(true));
+    let v_plain = x.balance("WillowGame.VehicleBalanceDefinition", Some(false));
+    let veh_c = x.ai("WillowGame.WillowVehicle", Some(v_champ));
+    let veh_p = x.ai("WillowGame.WillowVehicle", Some(v_plain));
+    let veh_n = x.ai("WillowGame.WillowVehicle", None);
+    assert_eq!(x.ask(veh_c).unwrap(), 1.0);
+    assert_eq!(x.ask(veh_p).unwrap(), 0.0);
+    assert_eq!(x.ask(veh_n).unwrap(), 0.0);
+
+    let ai_champ = x.balance("WillowGame.AIPawnBalanceDefinition", Some(true));
+    for class in ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"] {
+        let o = x.ai(class, Some(ai_champ));
+        assert_eq!(x.ask(o).unwrap(), 1.0, "{class}");
+    }
+    // Unknown synthetic native targetable class still refuses with IS_CHAMPION NotRead.
+    let odd = x.make("Toy.UnknownNativeTargetable");
+    assert_eq!(x.refused(odd), format!("{} Toy.UnknownNativeTargetable", super::targetable::IS_CHAMPION));
 }
 
-// 6.
+// 6. All cooked balance classes resolve (Hub ruling R2 -> 0.0 for base/inventory/item/weapon/class-mod);
+// unknown synthetic balance class and lazy objects remain NotRead.
 #[test]
-fn off_another_balance_class_and_lazy_objects_are_not_read() {
+fn off_all_cooked_balance_classes_resolve_and_unknown_or_lazy_are_not_read() {
     let mut x = Off::new(true);
-    let other = x.balance("WillowGame.InventoryBalanceDefinition", None);
-    let pawn = x.ai("WillowGame.WillowAIPawn", Some(other));
+    for class in [
+        "WillowGame.InteractiveObjectBalanceDefinition",
+        "Engine.BaseBalanceDefinition",
+        "WillowGame.InventoryBalanceDefinition",
+        "WillowGame.ItemBalanceDefinition",
+        "WillowGame.WeaponBalanceDefinition",
+        "WillowGame.ClassModBalanceDefinition",
+        "WillowGame.MissionWeaponBalanceDefinition",
+    ] {
+        let b = x.balance(class, None);
+        let pawn = x.ai("WillowGame.WillowAIPawn", Some(b));
+        assert_eq!(x.ask(pawn).unwrap(), 0.0, "{class}");
+    }
+    let unknown = x.balance("Toy.UnknownBalanceDefinition", None);
+    let pawn = x.ai("WillowGame.WillowAIPawn", Some(unknown));
     assert_eq!(
         x.refused(pawn),
-        format!("{} WillowGame.InventoryBalanceDefinition", super::targetable::DOES_SPAWN_CHAMPION)
+        format!("{} Toy.UnknownBalanceDefinition", super::targetable::DOES_SPAWN_CHAMPION)
     );
     let lazy_balance = x.lazy("WillowGame.AIPawnBalanceDefinition");
     let pawn = x.ai("WillowGame.WillowAIPawn", Some(lazy_balance));
@@ -310,33 +366,36 @@ fn off_an_unloaded_resolver_is_not_read_and_not_loaded() {
 }
 
 #[test]
-fn writes_are_not_yet_in_both_modes() {
-    for (m, expected) in [
-        (ParityMode::Reference, "the C++ has no write"),
-        (ParityMode::Off, "its native is not read"),
-    ] {
-        let mut fx = Fx::new();
-        mode(&mut fx, m);
-        let champion = attr(&mut fx, "Targetable_Is_Champion", true);
-        let source = fx.no_context();
-        let sys = system();
-        let resolver = {
-            let p =
-                fx.w.space
-                    .prop(fx.c.attribute, "ValueResolverChain")
-                    .unwrap();
-            let chain = fx.w.space.read(champion, PropAddr::scalar(p)).unwrap();
-            let Value::Object(Some(r)) = chain.elements().unwrap()[0] else {
-                panic!("no resolver")
-            };
-            r
+fn writes_refuse_in_reference_and_return_none_in_off() {
+    let mut fx = Fx::new();
+    mode(&mut fx, ParityMode::Reference);
+    let champion = attr(&mut fx, "Targetable_Is_Champion", true);
+    let source = fx.no_context();
+    let sys = system();
+    let resolver = {
+        let p = fx.w.space.prop(fx.c.attribute, "ValueResolverChain").unwrap();
+        let chain = fx.w.space.read(champion, PropAddr::scalar(p)).unwrap();
+        let Value::Object(Some(r)) = chain.elements().unwrap()[0] else {
+            panic!("no resolver")
         };
-        let r = sys.value_resolver(&fx.w.space, resolver).unwrap();
-        let e = r
-            .storage(&sys, resolver, source, &mut EvalCx::new(&mut fx.w))
-            .unwrap_err();
-        assert!(text(&e).contains(expected), "{m:?}: {e}");
-    }
+        r
+    };
+    let r = sys.value_resolver(&fx.w.space, resolver).unwrap();
+    let e = r
+        .storage(&sys, resolver, source, &mut EvalCx::new(&mut fx.w))
+        .unwrap_err();
+    assert!(text(&e).contains("the C++ has no write"), "{e}");
+
+    // Off: all three native write virtuals point to the shared return-false stub -> storage() == Ok(None).
+    mode(&mut fx, ParityMode::Off);
+    assert_eq!(
+        r.storage(&sys, resolver, source, &mut EvalCx::new(&mut fx.w)).unwrap(),
+        None
+    );
+    assert_eq!(
+        sys.set_base(champion, Some(source), 1.0, false, &mut EvalCx::new(&mut fx.w)).unwrap(),
+        false
+    );
 }
 
 /// Review of #786, item 4: an ancestry that stops, short of `Core.Object`, at a class with no super class (an

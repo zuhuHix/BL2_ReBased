@@ -55,7 +55,8 @@ use ow_core::NotYet;
 use ow_core::num::{RoundingMode, round_mode};
 use ow_core::rand::CrtStream;
 use ow_object::heap::{ObjectSpace, Origin};
-use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, AttrValue, EvalCx, ExprMode, InitData, WorldParts};
@@ -750,6 +751,138 @@ pub(crate) fn resident_field(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Re
         Some(p) => Ok(space.read(obj, PropAddr::scalar(p))?.clone()),
         None => Err(AttrError::BadData { reason: format!("{} has no property {name}", class_path(space, obj)).into() }),
     }
+}
+
+/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots. Pure read:
+/// writes, loads, and interns nothing.
+pub(crate) fn not_resident(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+) -> Result<bool, AttrError> {
+    let x = space.heap.get(o)?;
+    let stand_in = x.slots.is_empty()
+        && space
+            .classes
+            .get_layout(x.class)
+            .is_some_and(|l| l.slot_count() > 0);
+    Ok(stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
+}
+
+/// Scalar property `name` of resident `o` with its declared [`PropKind`] (`BadData` when undeclared, missing a
+/// declaration, or `array_dim != 1`). Pure read: loads and interns nothing.
+pub(crate) fn scalar_field<'s>(
+    space: &'s ObjectSpace,
+    o: ObjRef,
+    name: &str,
+) -> Result<(&'s Value, &'s PropKind), AttrError> {
+    let class = space.heap.get(o)?.class;
+    let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
+        reason: format!("{} declares no {name}", class_path(space, o)).into(),
+    })?;
+    let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
+        reason: format!("{name} has no declaration").into(),
+    })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!("{name} is not a scalar property (array_dim == {})", decl.array_dim).into(),
+        });
+    }
+    Ok((space.read(o, PropAddr::scalar(p))?, &decl.kind))
+}
+
+/// Scalar field `name` of struct value `v` with its declared [`PropKind`] (`BadData` when `v` is not a struct, the
+/// field is missing, or `array_dim != 1`). Pure read: loads and interns nothing.
+pub(crate) fn scalar_struct_field<'s>(
+    space: &'s ObjectSpace,
+    v: &'s Value,
+    name: &str,
+) -> Result<(&'s Value, &'s PropKind), AttrError> {
+    let s = v.as_struct().ok_or_else(|| AttrError::BadData {
+        reason: format!("expected a struct with field {name}, found {}", v.kind_name()).into(),
+    })?;
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {:?} has no layout", s.ty).into(),
+        })?;
+    let (index, decl) = space
+        .names
+        .find(name)
+        .and_then(|id| layout.field(id))
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {} has no field {name}", layout.path().as_str()).into(),
+        })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!(
+                "struct {} field {name} is not a scalar field (array_dim == {})",
+                layout.path().as_str(),
+                decl.array_dim
+            )
+            .into(),
+        });
+    }
+    let val = usize::try_from(index)
+        .ok()
+        .and_then(|i| s.fields.get(i))
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {} value lacks field {name}", layout.path().as_str()).into(),
+        })?;
+    Ok((val, &decl.kind))
+}
+
+/// Walks `class`'s superclass chain (capped at 256 classes) looking for any path in `targets` (ASCII case-insensitive).
+/// Returns `Ok(true)` on the first match. If no match is found, returns `Ok(false)` only when the chain cleanly reaches
+/// `Core.Object` without hitting an engine-native stand-in (`ClassTable::is_native`), an unknown super class, a missing
+/// layout, or the 256-class cap; otherwise returns `NotYet { NotRead }` naming `who` and `record`.
+pub(crate) fn is_a_complete(
+    space: &ObjectSpace,
+    class: ClassId,
+    targets: &[&str],
+    who: &str,
+    record: &'static str,
+) -> Result<bool, AttrError> {
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry longer than 256 classes"),
+                record,
+            )
+            .into());
+        }
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry hit a class with no layout ({c:?})"),
+                record,
+            )
+            .into());
+        };
+        let path = layout.path().as_str();
+        if targets.iter().any(|t| t.eq_ignore_ascii_case(path)) {
+            return Ok(true);
+        }
+        if space.classes.is_native(c) {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry runs through the engine-native stand-in {path}"),
+                record,
+            )
+            .into());
+        }
+        if layout.super_class().is_none() && !path.eq_ignore_ascii_case("Core.Object") {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry stops at {path}, whose super class is not known"),
+                record,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
 /// The mark of a refusal after committed writes (the hub's ruling, the same text the script-native wrappers use).

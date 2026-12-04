@@ -1,50 +1,227 @@
-//! `WillowGame.AttributeSlotEffectAttributeValueResolver` (NATIVE_ATTRIBUTES.md sections 6 and 9, high confidence
-//! for the shape): the context item's slot named `SlotName`, its grade (`SlotProperty` 0,
-//! `ATTRSLOTEFFECTPROP_Grade`) or its `ComputedModifierValue` (1), through the item's `IAttributeSlotEffectProvider`
-//! interface; 0 without the interface.
+//! `WillowGame.AttributeSlotEffectAttributeValueResolver` (`NATIVE_ATTR_RESOLVER_GAPS.md` section 3, clean room;
+//! **UNVERIFIED in the running game**): reads the context inventory item's first activated attribute slot matching
+//! `SlotName`, returning its `EffectGrade` (`SlotProperty == 0`, `ATTRSLOTEFFECTPROP_Grade`) as float or its stored
+//! `ComputedModifierValue` (`SlotProperty == 1`, `ATTRSLOTEFFECTPROP_ComputedModifierValue`).
 //!
-//! The interface bodies are not resolved (section 9): which slot answers for a name, and how
-//! `ComputedModifierValue` is computed (real-game question 5), are unread. The resolver checks its own fields and
-//! answers `NotYet { NotRead }`; it does not pick a slot by a guessed rule.
+//! - **`ParityMode::Reference`** stays unchanged: checks `SlotName` and `SlotProperty` (`>= 2` is `BadData`) and
+//!   answers `NotYet { NotRead }` ("NATIVE_ATTRIBUTES.md section 9").
+//! - **`ParityMode::Off`** (Hub ruling R1 applied): write-free and load-free on resolver, context, and definition.
+//!   Validates `SlotName` (scalar `Name`) and `SlotProperty` (scalar `Byte`); returns `0.0` when `SlotProperty >= 2`,
+//!   when `SlotName == NAME_None`, when `context` is not an `Engine.WillowInventory` subclass, when the inventory
+//!   definition is `None` (including bare `Engine.WillowInventory` / `Engine.Weapon`), or when no activated slot in
+//!   `AttributeSlots[0..max_slots]` matches. Refuses unloaded/failed/slotless objects or incomplete class chains with
+//!   `NotYet { NotRead }`. `base_value` forwards to `value`; `storage` returns `Ok(None)` (writes answer `false`).
 
-use ow_core::NotYet;
-use ow_object::ids::ObjRef;
+use ow_core::{NotYet, ParityMode};
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
 
-use crate::api::{AttrError, EvalCx, ValueResolver};
-use crate::eval::{byte, name, required};
+use crate::api::{AttrError, EvalCx, ValueResolver, WorldParts};
+use crate::eval::{
+    byte, class_path, is_a_complete, name, not_resident, parity, required, scalar_field,
+    scalar_struct_field,
+};
 use crate::registry::AttributeSystem;
 
+const WHO: &str = "AttributeSlotEffectAttributeValueResolver";
+const RECORD_GAPS: &str = "NATIVE_ATTR_RESOLVER_GAPS.md section 3";
+
+const WILLOW_INVENTORY: &str = "Engine.WillowInventory";
+const ENGINE_WEAPON: &str = "Engine.Weapon";
+const WILLOW_WEAPON: &str = "WillowGame.WillowWeapon";
+const WILLOW_ITEM: &str = "WillowGame.WillowItem";
+
+/// Fixed size of `WillowInventory.AttributeSlots` (`NATIVE_ATTR_RESOLVER_GAPS.md` section 3.2; UNVERIFIED in game).
+const MAX_SLOTS: i32 = 19;
+
 pub(crate) struct AttributeSlotEffect;
+
+fn bad(reason: String) -> AttrError {
+    AttrError::BadData {
+        reason: reason.into(),
+    }
+}
+
+fn value_reference(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<f32, AttrError> {
+    name("SlotName", &required(cx, resolver, "SlotName")?)?;
+    let raw = byte("SlotProperty", &required(cx, resolver, "SlotProperty")?)?;
+    let what = match raw {
+        0 => "grade",
+        1 => "ComputedModifierValue",
+        other => {
+            return Err(bad(format!(
+                "AttributeSlotEffectAttributeValueResolver SlotProperty {other} is outside the enum"
+            )));
+        }
+    };
+    Err(NotYet::not_read(
+        format!(
+            "AttributeSlotEffectAttributeValueResolver: the slot {what} the item's IAttributeSlotEffectProvider answers"
+        ),
+        "NATIVE_ATTRIBUTES.md section 9",
+    )
+    .into())
+}
+
+/// Reads `DefinitionData.<field_name>` on a resident `WillowWeapon` or `WillowItem` without loading anything.
+fn inventory_definition(
+    space: &ObjectSpace,
+    context: ObjRef,
+    field_name: &str,
+) -> Result<Option<ObjRef>, AttrError> {
+    let def_data = match scalar_field(space, context, "DefinitionData")? {
+        (v, PropKind::Struct(_)) => v,
+        _ => {
+            return Err(bad(format!(
+                "{WHO}: {}.DefinitionData is not declared as a scalar struct",
+                class_path(space, context)
+            )));
+        }
+    };
+    match scalar_struct_field(space, def_data, field_name)? {
+        (Value::Object(r), PropKind::Object { .. }) => Ok(*r),
+        _ => Err(bad(format!(
+            "{WHO}: DefinitionData.{field_name} is not declared as a scalar object reference"
+        ))),
+    }
+}
+
+/// Off read (`NATIVE_ATTR_RESOLVER_GAPS.md` section 3.3, Hub ruling R1; UNVERIFIED in game). Pure read: writes, loads,
+/// and interns nothing.
+fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, AttrError> {
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    let (space, defs): (&ObjectSpace, Option<&ow_defs::DefStore>) = (space, defs.as_deref());
+    if not_resident(space, defs, resolver)? {
+        return Err(NotYet::not_read(
+            format!("{WHO}: resolver is not loaded (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let slot_name = match scalar_field(space, resolver, "SlotName")? {
+        (Value::Name(n), PropKind::Name) => *n,
+        _ => return Err(bad(format!("{WHO}: SlotName is not declared as a scalar name"))),
+    };
+    let slot_prop = match scalar_field(space, resolver, "SlotProperty")? {
+        (Value::Byte(b), PropKind::Byte { .. }) => *b,
+        _ => return Err(bad(format!("{WHO}: SlotProperty is not declared as a scalar byte"))),
+    };
+    let context_class = space.heap.get(context)?.class;
+    // Hub ruling R1: out-of-range SlotProperty (>= 2) matches native Ok(0.0); NAME_None matches native Ok(0.0).
+    if slot_prop >= 2 || slot_name == NameId::NONE {
+        return Ok(0.0);
+    }
+    if !is_a_complete(space, context_class, &[WILLOW_INVENTORY], WHO, RECORD_GAPS)? {
+        return Ok(0.0);
+    }
+    if not_resident(space, defs, context)? {
+        return Err(NotYet::not_read(
+            format!("{WHO}: context {} is not loaded (a load is a write)", class_path(space, context)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    // Virtual WillowInventory.GetInventoryDefinition() (UNVERIFIED fitted layout match).
+    let def_opt = if is_a_complete(space, context_class, &[WILLOW_WEAPON], WHO, RECORD_GAPS)? {
+        inventory_definition(space, context, "WeaponTypeDefinition")?
+    } else if is_a_complete(space, context_class, &[WILLOW_ITEM], WHO, RECORD_GAPS)? {
+        inventory_definition(space, context, "ItemDefinition")?
+    } else {
+        let path = class_path(space, context);
+        if path.eq_ignore_ascii_case(WILLOW_INVENTORY) || path.eq_ignore_ascii_case(ENGINE_WEAPON) {
+            return Ok(0.0);
+        }
+        return Err(NotYet::not_read(
+            format!("{WHO}: GetInventoryDefinition for subclass {path}"),
+            RECORD_GAPS,
+        )
+        .into());
+    };
+    let Some(def) = def_opt else {
+        return Ok(0.0);
+    };
+    if not_resident(space, defs, def)? {
+        return Err(NotYet::not_read(
+            format!("{WHO}: inventory definition {} is not loaded (a load is a write)", class_path(space, def)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let raw_max = match scalar_field(space, def, "AttributeSlotMaxActivated")? {
+        (Value::Int(n), PropKind::Int) => *n,
+        _ => {
+            return Err(bad(format!(
+                "{WHO}: {}.AttributeSlotMaxActivated is not declared as a scalar int",
+                class_path(space, def)
+            )));
+        }
+    };
+    let max_slots = if (1..=MAX_SLOTS).contains(&raw_max) {
+        u32::try_from(raw_max).unwrap_or(MAX_SLOTS as u32)
+    } else {
+        MAX_SLOTS as u32
+    };
+    let slots_prop = space.prop(context_class, "AttributeSlots").ok_or_else(|| {
+        bad(format!("{WHO}: {} declares no AttributeSlots", class_path(space, context)))
+    })?;
+    let slots_decl = space
+        .classes
+        .decl(slots_prop)
+        .ok_or_else(|| bad(format!("{WHO}: AttributeSlots has no declaration")))?;
+    if !matches!(slots_decl.kind, PropKind::Struct(_)) || slots_decl.array_dim != MAX_SLOTS {
+        return Err(bad(format!(
+            "{WHO}: {}.AttributeSlots is not a {MAX_SLOTS}-element struct array (kind {}, array_dim {})",
+            class_path(space, context),
+            slots_decl.kind.kind_name(),
+            slots_decl.array_dim
+        )));
+    }
+    for i in 0..max_slots {
+        let slot = space.read(context, PropAddr::element(slots_prop, i))?;
+        let entry_name = match scalar_struct_field(space, slot, "SlotName")? {
+            (Value::Name(n), PropKind::Name) => *n,
+            _ => return Err(bad(format!("{WHO}: AttributeSlots[{i}].SlotName is not a scalar name"))),
+        };
+        let activated = match scalar_struct_field(space, slot, "bActivated")? {
+            (Value::Bool(b), PropKind::Bool) => *b,
+            _ => return Err(bad(format!("{WHO}: AttributeSlots[{i}].bActivated is not a scalar bool"))),
+        };
+        if entry_name == slot_name && activated {
+            return match slot_prop {
+                0 => match scalar_struct_field(space, slot, "EffectGrade")? {
+                    (Value::Int(grade), PropKind::Int) => Ok(*grade as f32),
+                    _ => Err(bad(format!("{WHO}: AttributeSlots[{i}].EffectGrade is not a scalar int"))),
+                },
+                1 => match scalar_struct_field(space, slot, "ComputedModifierValue")? {
+                    (Value::Float(v), PropKind::Float) if v.is_finite() => Ok(*v),
+                    (Value::Float(v), PropKind::Float) => Err(bad(format!(
+                        "{WHO}: AttributeSlots[{i}].ComputedModifierValue is not finite ({v})"
+                    ))),
+                    _ => Err(bad(format!(
+                        "{WHO}: AttributeSlots[{i}].ComputedModifierValue is not a scalar float"
+                    ))),
+                },
+                _ => Ok(0.0),
+            };
+        }
+    }
+    Ok(0.0)
+}
 
 impl ValueResolver for AttributeSlotEffect {
     fn value(
         &self,
         _sys: &AttributeSystem,
         resolver: ObjRef,
-        _context: ObjRef,
+        context: ObjRef,
         _previous: f32,
         cx: &mut EvalCx<'_>,
     ) -> Result<f32, AttrError> {
-        name("SlotName", &required(cx, resolver, "SlotName")?)?;
-        let raw = byte("SlotProperty", &required(cx, resolver, "SlotProperty")?)?;
-        let what = match raw {
-            0 => "grade",
-            1 => "ComputedModifierValue",
-            other => {
-                return Err(AttrError::BadData {
-                    reason: format!(
-                        "AttributeSlotEffectAttributeValueResolver SlotProperty {other} is outside the enum"
-                    )
-                    .into(),
-                });
-            }
-        };
-        Err(NotYet::not_read(
-            format!(
-                "AttributeSlotEffectAttributeValueResolver: the slot {what} the item's IAttributeSlotEffectProvider answers"
-            ),
-            "NATIVE_ATTRIBUTES.md section 9",
-        )
-        .into())
+        if parity(cx) == ParityMode::Reference {
+            return value_reference(cx, resolver);
+        }
+        value_off(cx, resolver, context)
     }
 }

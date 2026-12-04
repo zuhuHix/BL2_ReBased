@@ -1,29 +1,38 @@
-//! Owner: lane W3-ATTRCTX; the Off rules are lane IMPL-INVENTORY-CONTEXT's (decision 2026-11-19-67), coded from
-//! NATIVE_INVENTORY_CONTEXT.md alone (the analyst was lane ANALYST-INVENTORY-CONTEXT). The inventory resolvers:
-//! EquippedInventory and Inventory. UNVERIFIED in the running game.
+//! Owner: lane W3-ATTRCTX; the Off rules were started by lane IMPL-INVENTORY-CONTEXT (decision 2026-11-19-67) from
+//! NATIVE_INVENTORY_CONTEXT.md and closed by lane IMPL-ATTR-RESOLVER-GAPS (NATIVE_ATTR_RESOLVER_GAPS.md section 2,
+//! clean room). The inventory resolvers: EquippedInventory and Inventory. **UNVERIFIED in the running game.**
 //!
-//! - **`ParityMode::Off`.** `InventoryAttributeContextResolver.GetAttributeContext` is script (the note's section 2),
-//!   so Off runs it through the world (`AttrWorld::script_context`), a None source included; what it reaches, the
-//!   manager's `ItemActors` iterator among it, answers as the VM answers any call. The equipped resolver has no script
-//!   override (section 4): [`equipped_off`] is its rule.
-//! - **`ParityMode::Reference`** keeps what these resolvers did before that lane: the inventory resolver answers
-//!   `NotYet { NotRead }` for a source and None for a None source, and the equipped resolver asks the world's
-//!   [`EngineQuery::EquippedInventory`].
+//! - **`ParityMode::Off`.** `InventoryAttributeContextResolver.GetAttributeContext` is script
+//!   (`NATIVE_INVENTORY_CONTEXT.md` section 2), so Off runs it through the world (`AttrWorld::script_context`), a None
+//!   source included; what it reaches, the manager's `ItemActors` iterator among it, answers as the VM answers any
+//!   call. The equipped resolver has no script override: [`equipped_off`] implements its native `IBodyPawn` rule
+//!   (`NATIVE_ATTR_RESOLVER_GAPS.md` section 2):
+//!   - `None` source -> `Ok(None)`;
+//!   - `WillowGame.WillowEquipAbleItem` subclass -> `Ok(Some(source))` without reading `EquipmentLocation`;
+//!   - native `WillowGame.IBodyPawn` cast by class ancestry (`WillowGame.WillowPawn` or
+//!     `WillowGame.WillowVehicleBase`): `WillowPawn` resolves to itself, `WillowVehicleBase` forwards through `Driver`
+//!     with a cycle guard (16 hops max) without loading the vehicle, driver, or pawn;
+//!   - reads scalar byte `EquipmentLocation` (`>= 4` is `BadData`), then `EquippedItems[location]` on the resolved
+//!     `WillowPawn`.
+//! - **`ParityMode::Reference`** stays unchanged: the inventory resolver answers `NotYet { NotRead }` for a source and
+//!   None for a None source, and the equipped resolver asks the world's [`EngineQuery::EquippedInventory`].
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
-use ow_defs::store::DefError;
-use ow_object::reflect::ReflectError;
-use ow_package::store::StoreError;
-
 use super::{RECORD, ensure_loaded, is_a, native_stand_in, not_declared};
-use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
+use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx, WorldParts};
+use crate::eval::{class_path, not_resident, scalar_field};
 use crate::registry::AttributeSystem;
 
 /// The record of the Off rules.
 pub const RECORD_INVENTORY_CONTEXT: &str = "NATIVE_INVENTORY_CONTEXT.md section 4";
+
+/// The record of the `IBodyPawn` accessor and hierarchy rules (`UNVERIFIED` in the running game).
+pub const RECORD_BODY_PAWN: &str = "NATIVE_ATTR_RESOLVER_GAPS.md section 2";
 
 /// The interface the equipped resolver asks a source for (`WillowGame.upk` exports the interface class `IBodyPawn`).
 pub const BODY_PAWN_INTERFACE: &str = "WillowGame.IBodyPawn";
@@ -31,8 +40,17 @@ pub const BODY_PAWN_INTERFACE: &str = "WillowGame.IBodyPawn";
 /// The class whose objects the equipped resolver answers as themselves.
 pub const EQUIP_ABLE_ITEM: &str = "WillowGame.WillowEquipAbleItem";
 
+/// The native `IBodyPawn` pawn hierarchy (`GetAWillowPawn` returns self).
+pub const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
+
+/// The native `IBodyPawn` vehicle hierarchy (`GetAWillowPawn` forwards through `Driver`).
+pub const WILLOW_VEHICLE_BASE: &str = "WillowGame.WillowVehicleBase";
+
 /// The slots of `WillowPawn.EquippedItems` (a static array of four); a location of this or more is a data error.
 pub const EQUIPPED_SLOTS: u8 = 4;
+
+/// Maximum `Vehicle.Driver` hops allowed before refusing as a cycle (`BadData`).
+const MAX_DRIVER_HOPS: usize = 16;
 
 const WHO: &str = "EquippedInventoryAttributeContextResolver";
 
@@ -41,7 +59,13 @@ const WHO: &str = "EquippedInventoryAttributeContextResolver";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EquippedInventory;
 
-/// The resolver's `EquipmentLocation` byte.
+fn bad(reason: String) -> AttrError {
+    AttrError::BadData {
+        reason: reason.into(),
+    }
+}
+
+/// The resolver's `EquipmentLocation` byte (Reference path, kept unchanged).
 fn equipment_location(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<u8, AttrError> {
     let parts = cx.world.parts();
     let space = &*parts.space;
@@ -51,66 +75,105 @@ fn equipment_location(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<u8, AttrE
     };
     match space.read(resolver, prop.into())? {
         Value::Byte(b) => Ok(*b),
-        other => Err(AttrError::BadData {
-            reason: format!("EquipmentLocation holds {}, not a byte", other.kind_name()).into(),
-        }),
+        other => Err(bad(format!(
+            "EquipmentLocation holds {}, not a byte",
+            other.kind_name()
+        ))),
     }
 }
 
-/// Whether the class of `source` implements [`BODY_PAWN_INTERFACE`] by its package declaration, by the strict lookup
-/// (`CodeIndex::implements_declared`, review r1 of #455): confirmed present, confirmed absent, or unreadable. It has no
-/// structural fallback and drops no unresolved table entry. Unreadable, and anything else that keeps the answer from
-/// being established, is the note's named `NotYet { NotRead }`: "whether the source class implements `IBodyPawn`",
-/// with the reason after it, never a "no". Those cases are: no definition store, a class with no package export
-/// behind it, the interface's package missing from a store that holds packages, a table that cannot be read (an
-/// entry or a chain that does not resolve, review r2 of #455), and an ancestry through an engine-native stand-in. A
-/// store with packages but no `IBodyPawn` class has no implementer. Any other lookup failure (a table entry naming a
-/// non-class export, a package that fails to load) is its typed error, not this `NotYet`.
-fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrError> {
-    let unknown = |why: String| -> AttrError {
-        NotYet::not_read(
-            format!("{WHO}: whether the source class implements IBodyPawn ({why})"),
-            RECORD_INVENTORY_CONTEXT,
+/// Which native `WillowGame.IBodyPawn` hierarchy `obj` belongs to (`NATIVE_ATTR_RESOLVER_GAPS.md` section 2.2).
+/// Pure class-table check: loads nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyPawnKind {
+    Pawn,
+    Vehicle,
+    None,
+}
+
+fn body_pawn_kind(space: &ObjectSpace, obj: ObjRef) -> Result<BodyPawnKind, AttrError> {
+    if is_a(space, obj, WILLOW_PAWN)? {
+        return Ok(BodyPawnKind::Pawn);
+    }
+    if is_a(space, obj, WILLOW_VEHICLE_BASE)? {
+        return Ok(BodyPawnKind::Vehicle);
+    }
+    let class = space.heap.get(obj)?.class;
+    if let Some(path) = native_stand_in(space, class) {
+        return Err(NotYet::not_read(
+            format!("{WHO}: whether the native stand-in class {path} implements IBodyPawn"),
+            RECORD_BODY_PAWN,
         )
-        .into()
-    };
-    let parts = cx.world.parts();
-    let space = &*parts.space;
-    let class = space.heap.get(source)?.class;
-    let class_path = crate::eval::class_path(space, source);
-    let Some(defs) = parts.defs else {
-        return Err(unknown("this world has no definition store".into()));
-    };
-    let (code, store) = defs.code_mut();
-    let Some(key) = code.key_of(class) else {
-        return Err(unknown(format!("the class {class_path} has no package export behind it")));
-    };
-    let iface = match code.find_class(store, BODY_PAWN_INTERFACE) {
-        Ok(iface) => iface,
-        Err(ReflectError::ClassNotFound(_)) => return Ok(false),
-        Err(ReflectError::Store(StoreError::PackageNotFound(_))) if store.indexed_package_count() == 0 => {
-            return Ok(false);
+        .into());
+    }
+    Ok(BodyPawnKind::None)
+}
+
+/// Resolves `IBodyPawn.GetAWillowPawn()` for `source` without loading the source, any vehicle, or any driver
+/// (`NATIVE_ATTR_RESOLVER_GAPS.md` section 2.4, UNVERIFIED in game).
+fn get_a_willow_pawn(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    source: ObjRef,
+) -> Result<Option<ObjRef>, AttrError> {
+    let mut cur = source;
+    let mut visited = Vec::new();
+    loop {
+        match body_pawn_kind(space, cur)? {
+            BodyPawnKind::Pawn => return Ok(Some(cur)),
+            BodyPawnKind::None => return Ok(None),
+            BodyPawnKind::Vehicle => {
+                if not_resident(space, defs, cur)? {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{WHO}: vehicle {} is not loaded (a load is a write)",
+                            class_path(space, cur)
+                        ),
+                        RECORD_BODY_PAWN,
+                    )
+                    .into());
+                }
+                visited.push(cur);
+                let driver = match scalar_field(space, cur, "Driver")? {
+                    (Value::Object(r), PropKind::Object { .. }) => *r,
+                    _ => {
+                        return Err(bad(format!(
+                            "{WHO}: {}.Driver is not declared as an object reference",
+                            class_path(space, cur)
+                        )));
+                    }
+                };
+                let Some(next) = driver else {
+                    return Ok(None);
+                };
+                if visited.contains(&next) || visited.len() >= MAX_DRIVER_HOPS {
+                    return Err(bad(format!(
+                        "{WHO}: vehicle Driver chain cycled or exceeded {MAX_DRIVER_HOPS} hops"
+                    )));
+                }
+                if not_resident(space, defs, next)? {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{WHO}: vehicle driver {} is not loaded (a load is a write)",
+                            class_path(space, next)
+                        ),
+                        RECORD_BODY_PAWN,
+                    )
+                    .into());
+                }
+                cur = next;
+            }
         }
-        Err(ReflectError::Store(StoreError::PackageNotFound(name))) => {
-            return Err(unknown(format!("the package {name} is not in the store")));
-        }
-        Err(e) => return Err(DefError::from(e).into()),
-    };
-    match code.implements_declared(store, key, iface).map_err(DefError::from)? {
-        Some(true) => Ok(true),
-        None => Err(unknown(format!("the interface tables on the ancestry of {class_path} cannot be read"))),
-        Some(false) => match native_stand_in(space, class) {
-            Some(path) => Err(unknown(format!("the ancestry runs through the engine-native stand-in {path}"))),
-            None => Ok(false),
-        },
     }
 }
 
-/// The Off rule (NATIVE_INVENTORY_CONTEXT.md section 4): a None source is None; a `WillowEquipAbleItem` (or below) is
-/// itself, at any location; any other source must implement `IBodyPawn`, and one whose class does not is None. One
-/// that does would be read through an `IBodyPawn` accessor, and which of the three the native calls is not settled, so
-/// that is `NotYet { NotRead }` ("which IBodyPawn accessor the equipped resolver calls") after the location is checked
-/// (a location of 4 or more is a data error, the note's "refuse rather than guess").
+/// The Off rule (`NATIVE_ATTR_RESOLVER_GAPS.md` section 2.4; **UNVERIFIED in the running game**):
+/// - `None` source -> `Ok(None)`;
+/// - `WillowEquipAbleItem` (or subclass) -> `Ok(Some(source))` without reading `EquipmentLocation`;
+/// - `WillowPawn` or `WillowVehicleBase` -> resolves `IBodyPawn.GetAWillowPawn()` (following `Vehicle.Driver` with a
+///   cycle guard and no loads), reads scalar byte `EquipmentLocation` (`>= 4` is `BadData`), then reads
+///   `EquippedItems[location]` on the resolved resident `WillowPawn`;
+/// - any other non-`IBodyPawn` class -> `Ok(None)`.
 pub fn equipped_off(
     resolver: ObjRef,
     source: Option<ObjRef>,
@@ -118,26 +181,65 @@ pub fn equipped_off(
 ) -> Result<Option<ObjRef>, AttrError> {
     let Some(s) = source else { return Ok(None) };
     ensure_loaded(cx, resolver)?;
-    if is_a(cx.world.parts().space, s, EQUIP_ABLE_ITEM)? {
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    let (space, defs): (&ObjectSpace, Option<&ow_defs::DefStore>) = (space, defs.as_deref());
+    if is_a(space, s, EQUIP_ABLE_ITEM)? {
         return Ok(Some(s));
     }
-    if !declares_body_pawn(cx, s)? {
+    let Some(pawn) = get_a_willow_pawn(space, defs, s)? else {
         return Ok(None);
-    }
-    let location = equipment_location(cx, resolver)?;
+    };
+    let location = match scalar_field(space, resolver, "EquipmentLocation")? {
+        (Value::Byte(b), PropKind::Byte { .. }) => *b,
+        _ => {
+            return Err(bad(format!(
+                "{WHO}: EquipmentLocation is not declared as a byte"
+            )));
+        }
+    };
     if location >= EQUIPPED_SLOTS {
-        return Err(AttrError::BadData {
-            reason: format!(
-                "{WHO}: EquipmentLocation {location} is past WillowPawn.EquippedItems' {EQUIPPED_SLOTS} slots"
-            )
-            .into(),
-        });
+        return Err(bad(format!(
+            "{WHO}: EquipmentLocation {location} is past WillowPawn.EquippedItems' {EQUIPPED_SLOTS} slots"
+        )));
     }
-    Err(NotYet::not_read(
-        format!("{WHO}: which IBodyPawn accessor the equipped resolver calls"),
-        RECORD_INVENTORY_CONTEXT,
-    )
-    .into())
+    if not_resident(space, defs, pawn)? {
+        return Err(NotYet::not_read(
+            format!(
+                "{WHO}: resolved pawn {} is not loaded (a load is a write)",
+                class_path(space, pawn)
+            ),
+            RECORD_BODY_PAWN,
+        )
+        .into());
+    }
+    let pawn_class = space.heap.get(pawn)?.class;
+    let prop = space.prop(pawn_class, "EquippedItems").ok_or_else(|| {
+        bad(format!(
+            "{WHO}: {} declares no EquippedItems",
+            class_path(space, pawn)
+        ))
+    })?;
+    let decl = space
+        .classes
+        .decl(prop)
+        .ok_or_else(|| bad(format!("{WHO}: EquippedItems has no declaration")))?;
+    if !matches!(decl.kind, PropKind::Object { .. })
+        || decl.array_dim != i32::from(EQUIPPED_SLOTS)
+    {
+        return Err(bad(format!(
+            "{WHO}: {}.EquippedItems is not a {EQUIPPED_SLOTS}-element object array (kind {}, array_dim {})",
+            class_path(space, pawn),
+            decl.kind.kind_name(),
+            decl.array_dim
+        )));
+    }
+    match space.read(pawn, PropAddr::element(prop, u32::from(location)))? {
+        Value::Object(item) => Ok(*item),
+        other => Err(bad(format!(
+            "{WHO}: EquippedItems[{location}] holds {}, not an object reference",
+            other.kind_name()
+        ))),
+    }
 }
 
 impl ContextResolver for EquippedInventory {

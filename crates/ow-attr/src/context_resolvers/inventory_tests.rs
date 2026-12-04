@@ -1,10 +1,13 @@
-//! The inventory resolvers' Off rules over a synthetic `WillowGame.upk` (AGENTS.md rule 9: invented classes; only the
-//! names `IBodyPawn` and `WillowEquipAbleItem` are the game's, as the resolver looks them up). Lane
-//! IMPL-INVENTORY-CONTEXT, decision 2026-11-19-67, from NATIVE_INVENTORY_CONTEXT.md sections 2 and 4. A child of the
-//! context-resolver tests, so it walks chains through their scene.
+//! The inventory resolvers' Off rules over synthetic `WillowGame` hierarchies (AGENTS.md rule 9: invented objects;
+//! only the class and field names are the game's, as the resolver looks them up). Started by lane
+//! IMPL-INVENTORY-CONTEXT (decision 2026-11-19-67) and closed by lane IMPL-ATTR-RESOLVER-GAPS from
+//! NATIVE_ATTR_RESOLVER_GAPS.md section 2. A child of the context-resolver tests, so it walks chains through their
+//! scene.
 
 use ow_core::ParityMode;
 use ow_defs::identity::IdentityPolicy;
+use ow_object::ids::PropAddr;
+use ow_object::layout::PropertyDecl;
 use ow_package::testkit::reflect::{CLASS_INTERFACE, ClassBodySpec, Declarations, class_body};
 
 use super::*;
@@ -12,9 +15,8 @@ use super::*;
 const EQUIPPED: &str = "WillowGame.EquippedInventoryAttributeContextResolver";
 const INVENTORY: &str = "WillowGame.InventoryAttributeContextResolver";
 
-/// An invented `WillowGame.upk`: a base class; the interface `IBodyPawn` when `with_interface`; `WillowEquipAbleItem`
-/// and `TestEquipChild` below it; `TestBodyPawn` naming `IBodyPawn` in its table and `TestBodyPawnChild` inheriting
-/// it; `TestPlain` naming nothing.
+/// An invented `WillowGame.upk`: a base class; `WillowEquipAbleItem` and `TestEquipChild` below it; `TestPlain`
+/// naming nothing.
 fn willow_package(with_interface: bool) -> Vec<u8> {
     let mut d = Declarations::with_imports(&["Class", "Function", "StructProperty"]);
     let base_body = class_body(&mut d.p, &ClassBodySpec::new(0, 1, 2));
@@ -28,9 +30,6 @@ fn willow_package(with_interface: bool) -> Vec<u8> {
         d.real_class("TestBodyPawnChild", pawn, base, 2, &[], None);
     }
     d.real_class("TestPlain", base, base, 2, &[], None);
-    // A class whose body does not decode (a 16-byte stand-in): its interface table cannot be read (review r1 of
-    // #455).
-    d.p.add_export(0, "TestOpaque", vec![0u8; 16]);
     d.build()
 }
 
@@ -74,8 +73,176 @@ fn not_read_text(e: Result<Option<ObjRef>, AttrError>) -> String {
     }
 }
 
-/// Section 4: a None source is None; an equipable item (or below) is itself, at any location, even one past the
-/// slots (the item path reads no slot); a class that implements no `IBodyPawn` by its package declaration is None.
+/// A fresh scene carrying the cooked `IBodyPawn` hierarchies (`WillowPawn` with 4-slot `EquippedItems`,
+/// `WillowPlayerPawn`, `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`, `WillowVehicleBase` with
+/// `Driver`, `WillowVehicle`, `WillowWeaponPawn`) plus `WillowEquipAbleItem` and non-`IBodyPawn` actors.
+struct BodyPawnScene {
+    sys: AttributeSystem,
+    w: World,
+    object: ClassId,
+    r: ObjRef,
+    player_pawn: ObjRef,
+    ai_pawn: ObjRef,
+    turret: ObjRef,
+    vehicle: ObjRef,
+    weapon_pawn: ObjRef,
+    equip_item: ObjRef,
+    weapon: ObjRef,
+    bare_pawn: ObjRef,
+    controller: ObjRef,
+    mind: ObjRef,
+    shield: ObjRef,
+    grenade: ObjRef,
+    class_mod: ObjRef,
+    artifact: ObjRef,
+    vehicle_class: ClassId,
+    player_class: ClassId,
+}
+
+fn body_pawn_scene() -> BodyPawnScene {
+    let mut space = ObjectSpace::new();
+    let object = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let actor = space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
+    let pawn = space.classes.define("Engine.Pawn", Some(actor), vec![]).unwrap();
+    let equipped_decl = PropertyDecl::new(
+        space.names.intern("EquippedItems"),
+        PropKind::Object { class: object },
+    )
+    .with_array_dim(4);
+    let willow_pawn = space
+        .classes
+        .define("WillowGame.WillowPawn", Some(pawn), vec![equipped_decl])
+        .unwrap();
+    let player_class = space
+        .classes
+        .define("WillowGame.WillowPlayerPawn", Some(willow_pawn), vec![])
+        .unwrap();
+    let ai_class = space
+        .classes
+        .define("WillowGame.WillowAIPawn", Some(willow_pawn), vec![])
+        .unwrap();
+    let turret_class = space
+        .classes
+        .define("WillowGame.DeployableTurretActor", Some(ai_class), vec![])
+        .unwrap();
+    let driver_decl = PropertyDecl::new(
+        space.names.intern("Driver"),
+        PropKind::Object { class: pawn },
+    );
+    let vehicle_base = space
+        .classes
+        .define("WillowGame.WillowVehicleBase", Some(pawn), vec![driver_decl])
+        .unwrap();
+    let vehicle_class = space
+        .classes
+        .define("WillowGame.WillowVehicle", Some(vehicle_base), vec![])
+        .unwrap();
+    let weapon_pawn_class = space
+        .classes
+        .define("WillowGame.WillowWeaponPawn", Some(vehicle_base), vec![])
+        .unwrap();
+    let equip_item_class = space
+        .classes
+        .define("WillowGame.WillowEquipAbleItem", Some(actor), vec![])
+        .unwrap();
+    let weapon_class = space
+        .classes
+        .define("WillowGame.WillowWeapon", Some(actor), vec![])
+        .unwrap();
+    let controller_class = space
+        .classes
+        .define("WillowGame.WillowPlayerController", Some(actor), vec![])
+        .unwrap();
+    let mind_class = space
+        .classes
+        .define("WillowGame.WillowMind", Some(actor), vec![])
+        .unwrap();
+    let chain_kind = PropKind::Array(Box::new(PropKind::Object { class: object }));
+    let def_props = vec![
+        PropertyDecl::new(space.names.intern("ContextResolverChain"), chain_kind.clone()),
+        PropertyDecl::new(space.names.intern("ValueResolverChain"), chain_kind),
+    ];
+    let attribute = space
+        .classes
+        .define("Test.AttributeDefinition", Some(object), def_props)
+        .unwrap();
+    let loc_decl = PropertyDecl::new(
+        space.names.intern("EquipmentLocation"),
+        PropKind::Byte { enum_: None },
+    );
+    let r_class = space
+        .classes
+        .define(EQUIPPED, Some(object), vec![loc_decl])
+        .unwrap();
+    let globals = space.alloc(object, "Globals", None, Origin::Runtime).unwrap();
+    let attr = space.alloc(attribute, "Attr", None, Origin::Runtime).unwrap();
+    let mut w = World {
+        space,
+        defs: None,
+        globals: Some(globals),
+        attr,
+        game_info: None,
+        queries: Vec::new(),
+        slots: GlobalSlots::default(),
+        scripts: Vec::new(),
+        script_calls: Vec::new(),
+    };
+
+    let r = w.obj(r_class, "EquippedResolver");
+    let shield = w.obj(equip_item_class, "Shield");
+    let grenade = w.obj(equip_item_class, "Grenade");
+    let class_mod = w.obj(equip_item_class, "ClassMod");
+    let artifact = w.obj(equip_item_class, "Artifact");
+    let player_pawn = w.obj(player_class, "Maya");
+    let ai_pawn = w.obj(ai_class, "Bandit");
+    let turret = w.obj(turret_class, "Turret");
+    let vehicle = w.obj(vehicle_class, "Runner");
+    let weapon_pawn = w.obj(weapon_pawn_class, "TurretSeat");
+    let equip_item = w.obj(equip_item_class, "LoneShield");
+    let weapon = w.obj(weapon_class, "Pistol");
+    let bare_pawn = w.obj(pawn, "BarePawn");
+    let controller = w.obj(controller_class, "PC");
+    let mind = w.obj(mind_class, "Mind");
+
+    let eq_prop = w.space.prop(player_class, "EquippedItems").unwrap();
+    for (i, item) in [shield, grenade, class_mod, artifact].into_iter().enumerate() {
+        w.space
+            .write(player_pawn, PropAddr::element(eq_prop, i as u32), Value::Object(Some(item)))
+            .unwrap();
+    }
+    w.space
+        .write(ai_pawn, PropAddr::element(eq_prop, 0), Value::Object(Some(shield)))
+        .unwrap();
+    w.space
+        .write(turret, PropAddr::element(eq_prop, 2), Value::Object(Some(class_mod)))
+        .unwrap();
+
+    BodyPawnScene {
+        sys: AttributeSystem::standard().unwrap(),
+        w,
+        object,
+        r,
+        player_pawn,
+        ai_pawn,
+        turret,
+        vehicle,
+        weapon_pawn,
+        equip_item,
+        weapon,
+        bare_pawn,
+        controller,
+        mind,
+        shield,
+        grenade,
+        class_mod,
+        artifact,
+        vehicle_class,
+        player_class,
+    }
+}
+
+/// Section 2: a None source is None; an equipable item (or below) is itself, at any location, even one past the
+/// slots (the item path reads no slot); a non-`IBodyPawn` class is None.
 #[test]
 fn off_equipped_answers_an_item_itself_and_none_without_the_interface() {
     let (mut s, dir) = scene_with_store(ParityMode::Off, true, "equipped-item");
@@ -96,7 +263,8 @@ fn off_equipped_answers_an_item_itself_and_none_without_the_interface() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Section 4: a store whose packages hold no `IBodyPawn` class has no implementer, so a non-item source is None.
+/// Section 2: a store whose packages hold no `WillowPawn` or `WillowVehicleBase` has no implementer, so a non-item
+/// source is None.
 #[test]
 fn off_equipped_without_the_interface_class_is_none() {
     let (mut s, dir) = scene_with_store(ParityMode::Off, false, "equipped-noiface");
@@ -106,49 +274,117 @@ fn off_equipped_without_the_interface_class_is_none() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Section 4: a source that implements `IBodyPawn` (its own table or a super class's) needs the accessor, which is not
-/// settled: the named `NotYet`. A location of 4 or more is a data error before that.
+/// Section 2: `WillowPlayerPawn`, `WillowAIPawn`, and `DeployableTurretActor` resolve via `GetAWillowPawn()` to their
+/// own `EquippedItems[location]` for `0..=3`, `None` for empty slots, and `BadData` for `location >= 4`.
 #[test]
-fn off_equipped_through_the_interface_waits_for_the_accessor() {
-    let (mut s, dir) = scene_with_store(ParityMode::Off, true, "equipped-iface");
-    let pawn = package_object(&mut s, "TestBodyPawn");
-    let child = package_object(&mut s, "TestBodyPawnChild");
-    let r = equipped(&mut s, 2);
-    for o in [pawn, child] {
-        let text = not_read_text(walk(&s.sys, &[Some(r)], Some(o), &mut s.w));
-        assert!(text.contains("which IBodyPawn accessor the equipped resolver calls"), "{text}");
+fn off_equipped_reads_willow_pawn_slots_and_rejects_out_of_range_location() {
+    let mut bp = body_pawn_scene();
+    for (loc, want) in [
+        (0u8, Some(bp.shield)),
+        (1, Some(bp.grenade)),
+        (2, Some(bp.class_mod)),
+        (3, Some(bp.artifact)),
+    ] {
+        bp.w.set(bp.r, "EquipmentLocation", Value::Byte(loc));
+        assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.player_pawn), &mut bp.w), Ok(want));
     }
-    s.w.set(r, "EquipmentLocation", Value::Byte(4));
-    match walk(&s.sys, &[Some(r)], Some(pawn), &mut s.w) {
+    bp.w.set(bp.r, "EquipmentLocation", Value::Byte(0));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.ai_pawn), &mut bp.w), Ok(Some(bp.shield)));
+    bp.w.set(bp.r, "EquipmentLocation", Value::Byte(1));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.ai_pawn), &mut bp.w), Ok(None));
+    bp.w.set(bp.r, "EquipmentLocation", Value::Byte(2));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.turret), &mut bp.w), Ok(Some(bp.class_mod)));
+    // EquipAbleItem ignores EquipmentLocation even when >= 4.
+    bp.w.set(bp.r, "EquipmentLocation", Value::Byte(4));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.equip_item), &mut bp.w), Ok(Some(bp.equip_item)));
+    // Pawn with EquipmentLocation >= 4 is BadData.
+    match walk(&bp.sys, &[Some(bp.r)], Some(bp.player_pawn), &mut bp.w) {
         Err(AttrError::BadData { reason }) => assert!(reason.contains("EquipmentLocation 4"), "{reason}"),
-        other => panic!("expected a data error, got {other:?}"),
+        other => panic!("expected BadData, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    // Non-IBodyPawn sources return None.
+    bp.w.set(bp.r, "EquipmentLocation", Value::Byte(0));
+    for other in [bp.weapon, bp.controller, bp.mind] {
+        assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(other), &mut bp.w), Ok(None));
+    }
 }
 
-/// Section 4 (review r2 of #445): when it cannot be established whether the source class implements `IBodyPawn`, the
-/// answer is that named `NotYet`, never None: a class with no package export behind it, a world without a
-/// definition store, and a class whose interface table cannot be read.
+/// Section 2: `WillowVehicle` and `WillowWeaponPawn` forward `GetAWillowPawn()` through `Driver`; `Driver == None` or
+/// non-`IBodyPawn` returns `Ok(None)`; a driver cycle returns `BadData`; unloaded vehicle, driver, or pawn returns
+/// `NotRead` without loading.
 #[test]
-fn off_equipped_with_an_unreadable_interface_list_is_its_own_not_yet() {
-    const NAMED: &str = "whether the source class implements IBodyPawn";
-    // No store (the scene's own world, Off).
+fn off_equipped_forwards_vehicles_guards_cycles_and_refuses_unloaded() {
+    let mut bp = body_pawn_scene();
+    bp.w.set(bp.r, "EquipmentLocation", Value::Byte(2));
+    // Driver = None -> Ok(None).
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w), Ok(None));
+    // Driver = WillowPlayerPawn -> forwards to player's EquippedItems[2].
+    bp.w.set(bp.vehicle, "Driver", Value::Object(Some(bp.player_pawn)));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w), Ok(Some(bp.class_mod)));
+    // Nested WillowWeaponPawn -> WillowVehicle -> WillowPlayerPawn.
+    bp.w.set(bp.weapon_pawn, "Driver", Value::Object(Some(bp.vehicle)));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.weapon_pawn), &mut bp.w), Ok(Some(bp.class_mod)));
+    // Driver = non-IBodyPawn (Engine.Pawn has no native IBodyPawn table) -> Ok(None).
+    bp.w.set(bp.vehicle, "Driver", Value::Object(Some(bp.bare_pawn)));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w), Ok(None));
+    // Driver cycle (vehicle -> weapon_pawn -> vehicle) -> BadData.
+    bp.w.set(bp.vehicle, "Driver", Value::Object(Some(bp.weapon_pawn)));
+    match walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w) {
+        Err(AttrError::BadData { reason }) => assert!(reason.contains("cycled"), "{reason}"),
+        other => panic!("expected BadData on cycle, got {other:?}"),
+    }
+    // Unloaded vehicle, driver, and pawn each refuse with NotRead without loading.
+    let lazy_vehicle = bp
+        .w
+        .space
+        .alloc_stand_in(bp.vehicle_class, "LazyVehicle", Origin::Default { class: bp.vehicle_class })
+        .unwrap();
+    let text = not_read_text(walk(&bp.sys, &[Some(bp.r)], Some(lazy_vehicle), &mut bp.w));
+    assert!(text.contains("is not loaded"), "{text}");
+
+    let lazy_pawn = bp
+        .w
+        .space
+        .alloc_stand_in(bp.player_class, "LazyPawn", Origin::Default { class: bp.player_class })
+        .unwrap();
+    let text = not_read_text(walk(&bp.sys, &[Some(bp.r)], Some(lazy_pawn), &mut bp.w));
+    assert!(text.contains("is not loaded"), "{text}");
+
+    bp.w.set(bp.vehicle, "Driver", Value::Object(Some(lazy_pawn)));
+    let text = not_read_text(walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w));
+    assert!(text.contains("vehicle driver") && text.contains("is not loaded"), "{text}");
+}
+
+/// Section 2: an ancestry running through an engine-native stand-in cannot prove non-`IBodyPawn` and returns
+/// `NotYet { NotRead }`. A corrupt `EquipmentLocation` (`array_dim != 1`) returns `BadData`.
+#[test]
+fn off_equipped_refuses_native_stand_in_and_non_scalar_location() {
+    let mut bp = body_pawn_scene();
+    let stand_in = bp
+        .w
+        .space
+        .classes
+        .define("Engine.UnknownNativeBody", Some(bp.object), vec![])
+        .unwrap();
+    bp.w.space.classes.mark_native(stand_in).unwrap();
+    let odd = bp.w.obj(stand_in, "Odd");
+    let text = not_read_text(walk(&bp.sys, &[Some(bp.r)], Some(odd), &mut bp.w));
+    assert!(text.contains("native stand-in"), "{text}");
+
+    // Non-scalar EquipmentLocation declaration (array_dim == 2) -> BadData.
     let mut s = scene();
-    let r = equipped(&mut s, 0);
+    let bad_loc = PropertyDecl::new(
+        s.w.space.names.intern("EquipmentLocation"),
+        PropKind::Byte { enum_: None },
+    )
+    .with_array_dim(2);
+    let rc = s.w.space.classes.define(EQUIPPED, Some(s.c.object), vec![bad_loc]).unwrap();
+    let r = s.w.obj(rc, "BadResolver");
     let player = s.player;
-    let text = not_read_text(walk(&s.sys, &[Some(r)], Some(player), &mut s.w));
-    assert!(text.contains(NAMED), "{text}");
-    // A store, and a hand-made class with no package export.
-    let (mut s, dir) = scene_with_store(ParityMode::Off, true, "equipped-unknown");
-    let r = equipped(&mut s, 0);
-    let player = s.player;
-    let text = not_read_text(walk(&s.sys, &[Some(r)], Some(player), &mut s.w));
-    assert!(text.contains(NAMED) && text.contains("no package export"), "{text}");
-    // A class whose table cannot be read: the strict lookup has no structural fallback (review r1 of #455).
-    let opaque = package_object(&mut s, "TestOpaque");
-    let text = not_read_text(walk(&s.sys, &[Some(r)], Some(opaque), &mut s.w));
-    assert!(text.contains(NAMED) && text.contains("cannot be read"), "{text}");
-    let _ = std::fs::remove_dir_all(&dir);
+    match walk(&s.sys, &[Some(r)], Some(player), &mut s.w) {
+        Err(AttrError::BadData { reason }) => assert!(reason.contains("array_dim == 2"), "{reason}"),
+        other => panic!("expected BadData, got {other:?}"),
+    }
 }
 
 /// Reference keeps the engine query, as before the lane.

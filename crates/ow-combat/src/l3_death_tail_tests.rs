@@ -141,7 +141,19 @@ impl Toy {
             ],
             true,
         );
-        let vehicle = def_cls("WillowGame.WillowVehicle", pawn, vec![], true);
+        let vehicle = def_cls(
+            "WillowGame.WillowVehicle",
+            pawn,
+            vec![("BalanceDefinitionState", PropKind::Struct(bal_state_struct))],
+            true,
+        );
+        let vehicle_balance = def_cls(
+            "WillowGame.VehicleBalanceDefinition",
+            object,
+            vec![("Champion", PropKind::Bool)],
+            true,
+        );
+        let _ = vehicle_balance;
         let ai_balance = def_cls(
             "WillowGame.AIPawnBalanceDefinition",
             object,
@@ -445,15 +457,18 @@ fn is_champion_delegates_to_targetable_rule_and_refuses_unread_vehicle() {
     assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(true));
     assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(true));
 
+    // WillowVehicle.IsChampion now delegates to BalanceDefinitionState.BalanceDefinition -> DoesSpawnChampion()
+    // (NATIVE_ATTR_RESOLVER_GAPS.md section 5.2).
     let veh = t.make(t.vehicle, "Runner");
-    match t.call_method(veh, "IsChampion", vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead via inherited lookup for WillowVehicle.IsChampion, got {other:?}"),
-    }
-    match t.call(VEHICLE_IS_CHAMPION, veh, vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead via explicit binding for WillowVehicle.IsChampion, got {other:?}"),
-    }
+    assert_eq!(t.call_method(veh, "IsChampion", vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(t.call(VEHICLE_IS_CHAMPION, veh, vec![]).unwrap(), Value::Bool(false));
+    let vbal_cls = t.vm.space.classes.by_path("WillowGame.VehicleBalanceDefinition").unwrap();
+    let vbal = t.make(vbal_cls, "VehBalDef");
+    t.set(vbal, "Champion", Value::Bool(true));
+    let vst = t.make_struct(t.bal_state_struct, &[("BalanceDefinition", Value::Object(Some(vbal)))]);
+    t.set(veh, "BalanceDefinitionState", vst);
+    assert_eq!(t.call_method(veh, "IsChampion", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(t.call(VEHICLE_IS_CHAMPION, veh, vec![]).unwrap(), Value::Bool(true));
 }
 
 /// `#841` section 3: verifies the exact swapped Shock/Corrosive mapping (`1->1, 2->3, 4->2, 7->4`).
