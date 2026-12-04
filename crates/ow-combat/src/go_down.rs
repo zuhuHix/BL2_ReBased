@@ -119,6 +119,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Lane IMPL-L3-DEATH-TAIL: IsCharmed, IsChampion, PlayTechDeath, ActivateEventRule, CheckInjured,
     // AIComponent.SetTarget, WillowAIComponent.ClearState, and GetTechDeathIndexForDamageType (#843, #841 §3).
     crate::l3_death_tail::register(vm)?;
+    // Per-entry ResetAI and ClearDenStats (lane IMPL-RESET-AI-AND-CLEAR-DEN-STATS, NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md §2, §4).
+    crate::reset_ai::register(vm)?;
     // Link 13-14 bleed-out natives (lane IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5).
     crate::bleed_natives::register(vm)?;
     crate::phaselock_target::register(vm)?;
