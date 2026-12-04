@@ -288,9 +288,14 @@ struct DialogGet {
     mission: Option<ow_vm::api::NativeFn>,
 }
 
-/// The binding of `WillowDialogGlobalsDefinition.Get`: the mission bridge's body when it routed one, else the combat
-/// world's rule ([`dialog_globals`], Off only; Reference has no combat body).
+/// The binding of `WillowDialogGlobalsDefinition.Get` (review r2 of #822, item 1): in `Off`, whenever `WorldQuery` is
+/// present, prefer the resident load-free world lookup ([`dialog_globals`]) so a combined Off world never falls into
+/// the mission bridge's lazy-loading callback or returns a different object from the world's `Dialog` field. Keep the
+/// routed mission callback for `Reference` and standalone mission worlds without `WorldQuery`.
 fn dialog_get_native(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+    if c.vm.parity == ParityMode::Off && c.vm.service::<ow_world::query::WorldQuery>().is_some() {
+        return Ok(Value::Object(dialog_globals(c.vm)?));
+    }
     let mission = match c.vm.service::<DialogGet>() {
         Some(s) => s.try_borrow().map_err(|_| VmError::ServiceBorrowed("DialogGet"))?.mission.clone(),
         None => None,

@@ -308,6 +308,17 @@ pub fn plan_cap(
     Ok(Some(CapPlan { helper, list, d }))
 }
 
+/// Dry-runs the pending `HitRegionDamageList` write (`Heap::check_write_in`), catching any element or field type
+/// mismatch (including a fresh record's `BodyHitRegion` class compatibility) before any stage commits (review r2 of
+/// #822, item 2). Reads only.
+pub fn check_commit(vm: &Vm, p: &CapPlan) -> Result<(), VmError> {
+    let class = vm.space.heap.get(p.helper)?.class;
+    let prop = vm.space.prop(class, "HitRegionDamageList").ok_or_else(|| bad(WHAT, "no HitRegionDamageList"))?;
+    let value = Value::array(p.list.clone());
+    vm.space.heap.check_write_in(&vm.space.classes, p.helper, PropAddr::scalar(prop), &[], &value)?;
+    Ok(())
+}
+
 /// Writes [`plan_cap`]'s record list onto the victim's hit-region helper.
 pub fn commit_cap(vm: &mut Vm, p: CapPlan) -> Result<(), VmError> {
     let class = vm.space.heap.get(p.helper)?.class;
