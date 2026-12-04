@@ -1,5 +1,5 @@
 //! The player class's injured definition and its attribute/behavior definition handles, preloaded at the `maya` step's
-//! Off set-up (lane IMPL-L13-INJURED-ATTR-PRELOAD, decision 2026-12-04-NNN). AI-assisted (Antigravity / Gemini 4 Neon).
+//! Off set-up (lane IMPL-L13-INJURED-ATTR-PRELOAD, decision 2026-12-04-27). AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! In the game, `WillowCharacterClassDefinition.CharacterInjuredDefinition` and the attribute definitions, resolvers,
 //! resources, and behaviors its `Injured` state entry (`WillowPawn.injured.BeginState` ->
