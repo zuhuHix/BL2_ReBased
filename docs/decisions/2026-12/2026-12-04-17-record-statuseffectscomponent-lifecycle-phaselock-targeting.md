@@ -47,7 +47,7 @@ Record the clean-room analysis and proposed `ParityMode::Off` implementer contra
 
 - **Verified:** nothing in the running game; every rule stays `UNVERIFIED` until confirmed via bl-sdk (section 7 of
   the verification note). On `WillowAIPawn`, the `bInjured` and auto-aim override fields sit past a `MapProperty` and
-  match the executable layout with a 4-byte shift (`UNVERIFIED` in game).
+  are fitted by layout order (`UNVERIFIED` in game).
 - **Hub rulings recorded (2026-12-04, `ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game):**
   1. **Approved (status-effect presentation stand-ins in Off):** extend `2026-12-04-05` and `2026-12-04-13`'s explicit
      headless Off presentation stand-in (logged as harness input) to `GetEmitterForSocketRegion`,
@@ -59,3 +59,6 @@ Record the clean-room analysis and proposed `ParityMode::Off` implementer contra
      when `Mesh == None`, while keeping the unread static socket `FName` lookup refused (`NotRead`) whenever both
      `Mesh` and `BodyClass` are non-None.
 - **No code changed**, so no runtime test or measured gate baseline moved.
+- **Pre-review hygiene (#839):** rebased onto `origin/main` (`418bc9673`), stripped the exact byte-displacement string
+  from the verification note and this decision, explicitly labeled fitted `WillowAIPawn` fields `UNVERIFIED`, and
+  inlined both settled hub rulings into `NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`.

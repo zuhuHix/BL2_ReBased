@@ -140,9 +140,9 @@ script callers; `StatusEffectsComponent.RollChanceForStatusEffect` has no other 
 ### 2.4 Per-frame update (`StatusEffectsComponent::Tick`, native)
 
 1. **Entry gate:** returns immediately unless `bEnabled` is true and `bOwnerDied` is false.
-2. **`OngoingEffects` duration accumulation:** for each `type` in `0..7`, if at least one entry in
-   `ActiveStatusEffects` has `StatusEffectType == type`, adds `DeltaTime` **once** to `OngoingEffects[type].Duration`
-   (multiple region entries of the same type do not multiply the duration increment).
+2. **`OngoingEffects` duration accumulation:** for each distinct status-effect type (`0` through `6`), if at least one
+   entry in `ActiveStatusEffects` has that `StatusEffectType`, adds `DeltaTime` **once** to
+   `OngoingEffects[type].Duration` (multiple region entries of the same type do not multiply the duration increment).
 3. **Clear re-entry sentinel:** sets `bStatusEffectsCleared = false`.
 4. **Per-entry update loop** over `ActiveStatusEffects`:
    - **Time step and expiration flag:** if `bIsInfiniteDuration` is false and `TotalElapsedTime + DeltaTime >=
@@ -212,8 +212,8 @@ This confirms `NATIVE_PHASELOCK_TARGETING.md` section 4's inference ("alive and 
 order. `Pawn` itself defines the base `ITargetable` subobject (`GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and
 `WillowAIPawn` implement it; `WillowAIPawn` overrides four of the five slots). Note that on `WillowAIPawn`, the
 override flags and values (`bInjured`, `bOverrideAutoAimRange`, `bOverrideAutoAimOrigin`, `AutoAimRangeOverride`,
-`AutoAimOriginOverride`) sit past a `MapProperty` in the class layout; their positions in the executable match the
-package property layout shifted by one 4-byte slot (`UNVERIFIED` in game).
+`AutoAimOriginOverride`) sit past a `MapProperty` in the class layout; those field identities are fitted by layout
+order past `MapProperty` and remain `UNVERIFIED` in the running game.
 
 | Order | `ITargetable` query | `GearboxPawn` / `WillowPawn` / `WillowPlayerPawn` | `WillowAIPawn` override |
 |---|---|---|---|
@@ -275,10 +275,12 @@ continuing to refuse any unknown future subclass.
   that each non-None `StatusEffectDefinition` exposes `StatusEffectType` as a byte. Zero writes, loads, or draws.
 - **Script `ApplyStatusEffect` and `UpdateRegionData`:** execute the shipped UnrealScript bytecode once the native
   helpers it calls are wired.
-  - Under explicit headless Off presentation stand-ins (proposed extension of `2026-12-04-05` and `2026-12-04-13`,
-    pending hub ruling): `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`,
-    `UpdateBodyConsumptionPercent`, and `UpdateAudio` / `StartEffectSound` / `StopEffectSound` may no-op and log as
-    harness presentation stand-ins, while still clearing `bUpdateAudio = false`.
+  - Under settled hub ruling `2026-12-04-17` (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in
+    game; extending `2026-12-04-05` and `2026-12-04-13`'s explicit headless Off presentation stand-in):
+    `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, and
+    `UpdateAudio` / `StartEffectSound` / `StopEffectSound` may no-op and log as harness presentation stand-ins when
+    enabled (still clearing `bUpdateAudio = false`), keeping typed `NotRead`/`NotPorted` when the headless presentation
+    setting is off.
   - Keep `BehaviorBase.RunBehaviors` (`OnDurationBegin`, `OnApplication`, `OnDurationEnd`), non-empty `ActiveEmitters`
     actor teardown, and `AddDenStat` / `RemoveDenStat` on non-empty dens explicit or `NotRead` until ported.
 - **Native `StatusEffectsComponent::Tick` (Off only):**
@@ -308,7 +310,9 @@ continuing to refuse any unknown future subclass.
   - Auto-aim center and radius: implement `WillowAIPawn`'s `bOverrideAutoAimOrigin` / `AutoAimOriginOverride` (rotated
     by `Actor.Rotation` plus `Actor.Location`) and `bOverrideAutoAimRange` / `AutoAimRangeOverride` overrides first;
     otherwise read `Mesh.Bounds.Origin` / `Mesh.Bounds.SphereRadius` when `Mesh` is non-None, else `Actor.Location` /
-    `0.0`.
+    `0.0`. Under settled hub ruling `2026-12-04-17` (Off only, `Reference` unchanged, UNVERIFIED), `ow-combat`'s Off
+    headless harness may populate `Mesh.Bounds` (`Origin` / `SphereRadius`) or `AutoAimRangeOverride` as an explicit
+    logged harness input when `Mesh == None`.
   - LOS aim point: on `Pawn` / `GearboxPawn`, return `Actor.Location + (0, 0, BaseEyeHeight)`. On `WillowPawn` /
     `WillowPlayerPawn` / `WillowAIPawn`, return `Actor.Location + (0, 0, BaseEyeHeight)` directly when either `Mesh` or
     `BodyClass` is None; refuse `NotRead` when both `Mesh` and `BodyClass` are non-None until the static cached socket
@@ -373,21 +377,19 @@ continuing to refuse any unknown future subclass.
 4. **Subclass holds:** call `HoldPhaseLock` / `PhaseLockOnHold` / `ReleasePhaseLock` on a live
    `WillowAIDenComponent` / `WillowAIBlackboardComponent` instance and confirm `PhaseLockHolds` mutates identically.
 
-## 8. Open items and hub questions
+## 8. Settled hub rulings and open items
 
-1. **Hub question (headless status-effect presentation stand-ins in Off):** `ApplyStatusEffect`, `OnStatusEffectEnd`,
-   and `StatusEffectsComponent::Tick` invoke emitter/mesh/audio presentation helpers (`GetEmitterForSocketRegion`,
-   `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, `UpdateAudio` / `StartEffectSound` /
-   `StopEffectSound`). Recommend extending `2026-12-04-05` and `2026-12-04-13`'s explicit headless Off presentation
-   stand-in (logged as harness input, `Reference` unchanged, `UNVERIFIED`) to cover these presentation calls while
-   keeping `BehaviorBase.RunBehaviors`, non-empty `ActiveEmitters` teardown, and inter-actor spreading as typed
-   `NotRead`.
-2. **Hub question (headless `ITargetable` bounds in Off):** When a headless combat pawn has `Mesh == None` and no
-   `WillowAIPawn` override flags, auto-aim radius returns `0.0` (while center falls back to `Actor.Location` and LOS
-   aim point to `Actor.Location + (0, 0, BaseEyeHeight)`). Recommend confirming whether `ow-combat`'s Off headless
-   harness may populate `Mesh.Bounds` (`Origin` / `SphereRadius`) or `AutoAimRangeOverride` as a logged harness input
-   (keeping `Reference` unchanged) for Phaselock targeting runs, while keeping the unread static socket `FName` lookup
-   refused (`NotRead`) whenever both `Mesh` and `BodyClass` are populated.
+1. **Settled hub ruling 1 (headless status-effect presentation stand-ins in Off, decision `2026-12-04-17`):** approved
+   (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game) extending `2026-12-04-05` and
+   `2026-12-04-13`'s explicit headless Off presentation stand-in (logged as harness input) to
+   `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, and
+   `UpdateAudio` / `StartEffectSound` / `StopEffectSound` (while still clearing `bUpdateAudio = false`, and keeping
+   `BehaviorBase.RunBehaviors`, non-empty `ActiveEmitters` teardown, and inter-actor spreading as typed `NotRead`).
+2. **Settled hub ruling 2 (headless `ITargetable` bounds in Off, decision `2026-12-04-17`):** approved
+   (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game): `ow-combat`'s Off headless harness
+   may populate `Mesh.Bounds` (`Origin` / `SphereRadius`) or `AutoAimRangeOverride` as an explicit logged harness input
+   for Phaselock targeting when `Mesh == None`, while keeping the unread static socket `FName` lookup refused
+   (`NotRead`) whenever both `Mesh` and `BodyClass` are non-None.
 3. **Unread items left intentionally out of scope:** the static cached socket `FName` global read by `WillowPawn`'s
    LOS aim point when `Mesh` and `BodyClass` are both non-None; `Vehicle` virtual auto-aim checks when
    `DrivenVehicle` is non-None; inter-actor status spreading (`SpreadCap` / `SpreadRadius` neighbor walk); and
