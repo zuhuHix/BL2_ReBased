@@ -1,0 +1,1657 @@
+//! Synthetic unit tests for `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 4 test oracles 1–5,
+//! `GetItemRewardsForPlayer` playthrough max-level cap and Leviathan telemetry stand-in (Hub ruling 2 in
+//! `2026-12-04-29`), strict read-only/load-free preflight, `array_dim == 1` checks, finite checks, and
+//! `ParityMode::Reference` invariance. AI-assisted (Antigravity / Gemini 4 Neon).
+
+use std::rc::Rc;
+
+use ow_attr::registry::AttributeSystem;
+use ow_balance::types::{
+    AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapPack, LevelCapUpgrades, OpLevel, PlayerCount,
+    Playthrough,
+};
+use ow_core::{DetSet, Missing, PackageName, ParityMode};
+use ow_defs::DefStore;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ObjRef, PropAddr, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::names::NameTable;
+use ow_object::value::Value;
+use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+use ow_package::testkit::script::{Asm, CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
+use ow_package::testkit::{Export, PackageBuilder};
+use ow_vm::api::{CallResult, Vm};
+use ow_vm::error::VmError;
+use ow_world::world::{BalanceState, World};
+
+use crate::bridge::{
+    self, ITEM_SPAWNED_TELEMETRY_INPUT, ITEM_SPAWNED_TELEMETRY_LINE, MISSION_REWARD_TELEMETRY_SOURCE, MissionScript,
+    enable_item_spawned_telemetry_no_op, item_reward_max_level_cap_for, record_item_spawned_telemetry,
+};
+use crate::tracker::kill_credit::{
+    KillEvent, KillStatEntry, KillStatMultimap, SetStatLifecycle, check_finite_f32, classify_damage_causer,
+    damage_causer_type, passes_kill_restrictions, plan_pawn_died, projectile_type, weapon_type,
+    weapon_type_to_damage_causer_type,
+};
+use crate::tracker::{MissionSystem, translate_objective_count};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Minimal in-memory VM fixture for pure kill-credit / classifier / multimap / preflight tests
+// ---------------------------------------------------------------------------------------------------------------
+
+struct ToyVm {
+    vm: Vm,
+    kill_restrictions_ty: StructId,
+    weapon_def_data_ty: StructId,
+    hit_info_ty: StructId,
+}
+
+fn decl(names: &mut NameTable, name: &str, kind: PropKind) -> PropertyDecl {
+    PropertyDecl::new(names.intern(name), kind)
+}
+
+fn decl_dim(names: &mut NameTable, name: &str, kind: PropKind, array_dim: i32) -> PropertyDecl {
+    let mut d = PropertyDecl::new(names.intern(name), kind);
+    d.array_dim = array_dim;
+    d
+}
+
+fn toy_vm(parity: ParityMode) -> ToyVm {
+    let mut space = ObjectSpace::new();
+    let object = space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        parity,
+    );
+    let obj_prop = PropKind::Object { class: object };
+    let cls_prop = PropKind::Class { meta: object };
+
+    // Structs
+    let kr_props = vec![
+        decl(&mut vm.space.names, "bUseKillRestrictions", PropKind::Bool),
+        decl(&mut vm.space.names, "DamageCauserType", PropKind::Byte { enum_: None }),
+        decl(&mut vm.space.names, "DamageType", PropKind::Byte { enum_: None }),
+        decl(&mut vm.space.names, "bCriticalHit", PropKind::Bool),
+        decl(&mut vm.space.names, "bNotCriticalHit", PropKind::Bool),
+        decl(&mut vm.space.names, "HitRegionName", PropKind::Name),
+        decl(&mut vm.space.names, "bNotHitRegion", PropKind::Bool),
+        decl(&mut vm.space.names, "bMissionWeapon", PropKind::Bool),
+    ];
+    let kill_restrictions_ty = vm
+        .space
+        .classes
+        .define_struct("WillowGame.MissionObjectiveDefinition.KillMissionData", None, kr_props)
+        .unwrap();
+
+    let wd_props = vec![
+        decl(&mut vm.space.names, "BalanceDefinition", obj_prop.clone()),
+        decl(&mut vm.space.names, "WeaponTypeDefinition", obj_prop.clone()),
+        decl(&mut vm.space.names, "BarrelPartDefinition", obj_prop.clone()),
+        decl(&mut vm.space.names, "ElementalPartDefinition", obj_prop.clone()),
+    ];
+    let weapon_def_data_ty = vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowWeaponTypes.WeaponDefinitionData", None, wd_props)
+        .unwrap();
+
+    let hit_info_ty = vm
+        .space
+        .classes
+        .define_struct("Engine.Actor.TraceHitInfo", None, vec![decl(&mut vm.space.names, "BoneName", PropKind::Name)])
+        .unwrap();
+
+    // Actor hierarchy
+    let actor_props = vec![
+        decl(&mut vm.space.names, "Owner", obj_prop.clone()),
+        decl(&mut vm.space.names, "Instigator", obj_prop.clone()),
+    ];
+    let actor = vm.space.classes.define("Engine.Actor", Some(object), actor_props).unwrap();
+    let controller_props = vec![
+        decl(&mut vm.space.names, "Pawn", obj_prop.clone()),
+        decl(&mut vm.space.names, "CharacterClass", obj_prop.clone()),
+    ];
+    let _controller = vm.space.classes.define("Engine.Controller", Some(actor), controller_props).unwrap();
+    let pawn_props = vec![
+        decl(&mut vm.space.names, "Controller", obj_prop.clone()),
+        decl(&mut vm.space.names, "Weapon", obj_prop.clone()),
+        decl(&mut vm.space.names, "OffHandWeapon", obj_prop.clone()),
+        decl(&mut vm.space.names, "Allegiance", obj_prop.clone()),
+        decl(&mut vm.space.names, "BodyClass", obj_prop.clone()),
+        decl(&mut vm.space.names, "MissionObjectiveToUpdateOnDeath", obj_prop.clone()),
+    ];
+    let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), pawn_props).unwrap();
+    let wpawn = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn), Vec::new()).unwrap();
+    let _ai_pawn = vm
+        .space
+        .classes
+        .define("WillowGame.WillowAIPawn", Some(wpawn), vec![decl(&mut vm.space.names, "PlayerMaster", obj_prop.clone())])
+        .unwrap();
+    let _vehicle = vm.space.classes.define("Engine.Vehicle", Some(pawn), Vec::new()).unwrap();
+
+    // Weapons, projectiles, damage areas, firing modes, balances
+    let _wtype = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WeaponTypeDefinition",
+            Some(object),
+            vec![
+                decl(&mut vm.space.names, "WeaponType", PropKind::Byte { enum_: None }),
+                decl(&mut vm.space.names, "DefaultFiringModeDefinition", obj_prop.clone()),
+            ],
+        )
+        .unwrap();
+    let _wpart = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WeaponPartDefinition",
+            Some(object),
+            vec![decl(&mut vm.space.names, "CustomFiringModeDefinition", obj_prop.clone())],
+        )
+        .unwrap();
+    let _fmode = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.FiringModeDefinition",
+            Some(object),
+            vec![decl(&mut vm.space.names, "ProjectileDefinition", obj_prop.clone())],
+        )
+        .unwrap();
+    let _pdef = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.ProjectileDefinition",
+            Some(object),
+            vec![decl(&mut vm.space.names, "ProjectileType", PropKind::Byte { enum_: None })],
+        )
+        .unwrap();
+    let weapon = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowWeapon",
+            Some(actor),
+            vec![decl(&mut vm.space.names, "DefinitionData", PropKind::Struct(weapon_def_data_ty))],
+        )
+        .unwrap();
+    let _vweapon = vm.space.classes.define("WillowGame.WillowVehicleWeapon", Some(weapon), Vec::new()).unwrap();
+    let _tweapon = vm.space.classes.define("WillowGame.WillowTurretWeapon", Some(weapon), Vec::new()).unwrap();
+    let proj = vm.space.classes.define("Engine.Projectile", Some(actor), Vec::new()).unwrap();
+    let _wproj = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowProjectile",
+            Some(proj),
+            vec![
+                decl(&mut vm.space.names, "Definition", obj_prop.clone()),
+                decl(&mut vm.space.names, "GearLikenessActor", obj_prop.clone()),
+            ],
+        )
+        .unwrap();
+    let _darea = vm.space.classes.define("WillowGame.WillowDamageArea", Some(actor), Vec::new()).unwrap();
+    let _beh = vm.space.classes.define("Engine.BehaviorBase", Some(object), Vec::new()).unwrap();
+
+    let bal = vm.space.classes.define("WillowGame.WeaponBalanceDefinition", Some(object), Vec::new()).unwrap();
+    let _mbal = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.MissionWeaponBalanceDefinition",
+            Some(bal),
+            vec![decl(&mut vm.space.names, "MissionObjective", obj_prop.clone())],
+        )
+        .unwrap();
+
+    // Damage types & sources
+    let dmg_src = vm.space.classes.define("Engine.DamageType", Some(object), Vec::new()).unwrap();
+    let melee = vm.space.classes.define("WillowGame.WillowDmgSource_Melee", Some(dmg_src), Vec::new()).unwrap();
+    let _melee_sub = vm.space.classes.define("WillowGame.WillowDmgSource_MeleeOverride", Some(melee), Vec::new()).unwrap();
+    let _bullet = vm.space.classes.define("WillowGame.WillowDmgSource_Bullet", Some(dmg_src), Vec::new()).unwrap();
+    let _wdtd = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowDamageTypeDefinition",
+            Some(object),
+            vec![decl(&mut vm.space.names, "DamageType", PropKind::Byte { enum_: None })],
+        )
+        .unwrap();
+    let _other_dtd = vm.space.classes.define("Engine.DamageTypeDefinition", Some(object), Vec::new()).unwrap();
+
+    // CharacterClass, Allegiance, BodyClass, HitRegion
+    let _cclass = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowCharacterClassDefinition",
+            Some(object),
+            vec![decl(&mut vm.space.names, "KilledStatID", PropKind::Name)],
+        )
+        .unwrap();
+    let _allegiance = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.PawnAllegiance",
+            Some(object),
+            vec![decl(&mut vm.space.names, "AllegianceKilledStat", PropKind::Name)],
+        )
+        .unwrap();
+    let _hreg = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.HitRegionDefinition",
+            Some(object),
+            vec![
+                decl(&mut vm.space.names, "RegionName", PropKind::Name),
+                decl(&mut vm.space.names, "RegionBoneNames", PropKind::Array(Box::new(PropKind::Name))),
+            ],
+        )
+        .unwrap();
+    let _body = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.BodyClassDefinition",
+            Some(object),
+            vec![
+                decl(&mut vm.space.names, "HitRegionList", PropKind::Array(Box::new(obj_prop.clone()))),
+                decl(&mut vm.space.names, "DefaultHitRegion", obj_prop.clone()),
+            ],
+        )
+        .unwrap();
+
+    // Mission definitions, sets, objectives, tracker
+    let obj_props = vec![
+        decl(&mut vm.space.names, "StatId", PropKind::Name),
+        decl(&mut vm.space.names, "ObjectiveCount", PropKind::Byte { enum_: None }),
+        decl(&mut vm.space.names, "bRememberItemsWithinObjective", PropKind::Bool),
+        decl(&mut vm.space.names, "bAllOrNothing", PropKind::Bool),
+        decl(&mut vm.space.names, "KillRestrictions", PropKind::Struct(kill_restrictions_ty)),
+    ];
+    let _mobj = vm
+        .space
+        .classes
+        .define("WillowGame.MissionObjectiveDefinition", Some(object), obj_props)
+        .unwrap();
+    let set_props = vec![
+        decl(&mut vm.space.names, "ObjectiveDefinitions", PropKind::Array(Box::new(obj_prop.clone()))),
+        decl(&mut vm.space.names, "NextSet", obj_prop.clone()),
+    ];
+    let mset = vm
+        .space
+        .classes
+        .define("WillowGame.MissionObjectiveSetDefinition", Some(object), set_props)
+        .unwrap();
+    let _bset = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.MissionObjectiveSetBranchingDefinition",
+            Some(mset),
+            vec![decl(&mut vm.space.names, "BranchedObjectiveDefinitions", PropKind::Array(Box::new(obj_prop.clone())))],
+        )
+        .unwrap();
+    let _cset = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.MissionObjectiveSetCollectionDefinition",
+            Some(mset),
+            vec![decl(&mut vm.space.names, "SubObjectiveSets", PropKind::Array(Box::new(obj_prop.clone())))],
+        )
+        .unwrap();
+    let _tracker = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.MissionTracker",
+            Some(actor),
+            vec![
+                decl(&mut vm.space.names, "DefendMissions", PropKind::Array(Box::new(obj_prop.clone()))),
+                decl(&mut vm.space.names, "UnusedClassRef", cls_prop),
+            ],
+        )
+        .unwrap();
+
+    ToyVm {
+        vm,
+        kill_restrictions_ty,
+        weapon_def_data_ty,
+        hit_info_ty,
+    }
+}
+
+impl ToyVm {
+    fn make(&mut self, class_path: &str, name: &str) -> ObjRef {
+        let cls = self.vm.space.classes.by_path(class_path).unwrap();
+        self.vm.space.alloc(cls, name, None, Origin::Runtime).unwrap()
+    }
+
+    fn make_with_outer(&mut self, class_path: &str, name: &str, outer: ObjRef) -> ObjRef {
+        let cls = self.vm.space.classes.by_path(class_path).unwrap();
+        self.vm.space.alloc(cls, name, Some(outer), Origin::Runtime).unwrap()
+    }
+
+    fn set(&mut self, o: ObjRef, prop: &str, v: Value) {
+        let cls = self.vm.space.heap.get(o).unwrap().class;
+        let p = self.vm.space.prop(cls, prop).unwrap();
+        self.vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    }
+
+    fn name(&mut self, s: &str) -> Value {
+        Value::Name(self.vm.space.names.intern(s))
+    }
+
+    fn weapon_with_type(&mut self, class_path: &str, wt: u8, balance: Option<ObjRef>) -> ObjRef {
+        let wtd = self.make("WillowGame.WeaponTypeDefinition", "WT");
+        self.set(wtd, "WeaponType", Value::Byte(wt));
+        let w = self.make(class_path, "Wep");
+        let data = Value::structure(
+            self.weapon_def_data_ty,
+            vec![
+                Value::Object(balance),
+                Value::Object(Some(wtd)),
+                Value::Object(None),
+                Value::Object(None),
+            ],
+        );
+        self.set(w, "DefinitionData", data);
+        w
+    }
+
+    fn kill_restrictions(
+        &mut self,
+        use_kr: bool,
+        causer_type: u8,
+        dmg_type: u8,
+        crit: bool,
+        not_crit: bool,
+        hit_region: &str,
+        not_hit_region: bool,
+        mission_weapon: bool,
+    ) -> Value {
+        let hr = self.name(hit_region);
+        Value::structure(
+            self.kill_restrictions_ty,
+            vec![
+                Value::Bool(use_kr),
+                Value::Byte(causer_type),
+                Value::Byte(dmg_type),
+                Value::Bool(crit),
+                Value::Bool(not_crit),
+                hr,
+                Value::Bool(not_hit_region),
+                Value::Bool(mission_weapon),
+            ],
+        )
+    }
+
+    fn hit_info(&mut self, bone: &str) -> Value {
+        let b = self.name(bone);
+        Value::structure(self.hit_info_ty, vec![b])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Oracle 5A: Kill-stat multimap (primary, sub-sets up to 4 + advance, branching sets, reset)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn kill_stat_multimap_primary_sub_and_branching_lifecycle() {
+    let mut t = toy_vm(ParityMode::Off);
+    let o_prim = t.make("WillowGame.MissionObjectiveDefinition", "ObjPrim");
+    let s_prim = t.name("STAT_KILL_BANDIT");
+    t.set(o_prim, "StatId", s_prim);
+    let o_none = t.make("WillowGame.MissionObjectiveDefinition", "ObjNoStat");
+    let s_none = t.name("None");
+    t.set(o_none, "StatId", s_none);
+    let o_branch = t.make("WillowGame.MissionObjectiveDefinition", "ObjBranch");
+    let s_branch = t.name("STAT_KILL_BRANCH");
+    t.set(o_branch, "StatId", s_branch);
+
+    // Branching set registers both ObjectiveDefinitions and BranchedObjectiveDefinitions; ignores None and duplicates.
+    let bset = t.make("WillowGame.MissionObjectiveSetBranchingDefinition", "BranchSet");
+    t.set(
+        bset,
+        "ObjectiveDefinitions",
+        Value::array(vec![
+            Value::Object(Some(o_prim)),
+            Value::Object(Some(o_prim)), // duplicate ignored
+            Value::Object(Some(o_none)),
+        ]),
+    );
+    t.set(bset, "BranchedObjectiveDefinitions", Value::array(vec![Value::Object(Some(o_branch))]));
+
+    let mut life = SetStatLifecycle::new();
+    life.set_primary_set(&t.vm, Some(bset)).unwrap();
+    assert_eq!(life.multimap.len(), 2);
+    assert_eq!(life.multimap.snapshot("stat_kill_bandit").len(), 1, "case-insensitive FName match");
+    assert_eq!(life.multimap.snapshot("STAT_KILL_BANDIT")[0].object, o_prim);
+    assert_eq!(life.multimap.snapshot("STAT_KILL_BRANCH")[0].object, o_branch);
+    assert!(life.multimap.snapshot("None").is_empty());
+
+    // Collection set registers up to 4 sub-sets (5th ignored per section 2.2) and unregisters previous branching set.
+    let mut subs = Vec::new();
+    let mut sub_objs = Vec::new();
+    for i in 0..5 {
+        let obj = t.make("WillowGame.MissionObjectiveDefinition", &format!("SubObj{i}"));
+        let stat = t.name(&format!("STAT_SUB_{i}"));
+        t.set(obj, "StatId", stat);
+        let sub = t.make("WillowGame.MissionObjectiveSetDefinition", &format!("SubSet{i}"));
+        t.set(sub, "ObjectiveDefinitions", Value::array(vec![Value::Object(Some(obj))]));
+        subs.push(sub);
+        sub_objs.push(obj);
+    }
+    let next_sub_obj = t.make("WillowGame.MissionObjectiveDefinition", "SubNextObj");
+    let next_stat = t.name("STAT_SUB_NEXT");
+    t.set(next_sub_obj, "StatId", next_stat);
+    let next_sub = t.make("WillowGame.MissionObjectiveSetDefinition", "SubSet0Next");
+    t.set(next_sub, "ObjectiveDefinitions", Value::array(vec![Value::Object(Some(next_sub_obj))]));
+    t.set(subs[0], "NextSet", Value::Object(Some(next_sub)));
+
+    let cset = t.make("WillowGame.MissionObjectiveSetCollectionDefinition", "CollSet");
+    t.set(
+        cset,
+        "SubObjectiveSets",
+        Value::array(subs.iter().map(|&s| Value::Object(Some(s))).collect()),
+    );
+    life.set_primary_set(&t.vm, Some(cset)).unwrap();
+    assert!(life.multimap.snapshot("STAT_KILL_BANDIT").is_empty(), "old primary unregistered");
+    assert!(life.multimap.snapshot("STAT_KILL_BRANCH").is_empty(), "old branch unregistered");
+    assert_eq!(life.active_sub_sets.len(), 4, "capped at 4 sub-sets");
+    for i in 0..4 {
+        assert_eq!(life.multimap.snapshot(&format!("STAT_SUB_{i}"))[0].object, sub_objs[i]);
+    }
+    assert!(life.multimap.snapshot("STAT_SUB_4").is_empty(), "5th sub-set not registered");
+
+    // Advance sub-set 0 -> unregisters STAT_SUB_0 and registers STAT_SUB_NEXT.
+    assert!(life.advance_sub_set(&t.vm, subs[0]).unwrap());
+    assert!(life.multimap.snapshot("STAT_SUB_0").is_empty());
+    assert_eq!(life.multimap.snapshot("STAT_SUB_NEXT")[0].object, next_sub_obj);
+
+    // Clear active sets (Complete / Failed / repeatable reset) unregisters everything.
+    life.clear_active_sets(&t.vm).unwrap();
+    assert!(life.multimap.is_empty());
+    assert!(life.active_primary.is_none());
+    assert!(life.active_sub_sets.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Oracle 5C: DamageCauserType classifier (swapped SMG/AR, Melee, minion, rocket, DamageArea, vehicle)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn damage_causer_type_classifier_covers_all_rules() {
+    // Pure weapon-type mapping table (section 2.3): SMG (2) -> 5 and AssaultRifle (4) -> 3 swap positions.
+    assert_eq!(weapon_type_to_damage_causer_type(weapon_type::PISTOL), damage_causer_type::PISTOL);
+    assert_eq!(weapon_type_to_damage_causer_type(weapon_type::SHOTGUN), damage_causer_type::SHOTGUN);
+    assert_eq!(weapon_type_to_damage_causer_type(weapon_type::SMG), damage_causer_type::SMG);
+    assert_eq!(weapon_type_to_damage_causer_type(weapon_type::SNIPER_RIFLE), damage_causer_type::SNIPER_RIFLE);
+    assert_eq!(weapon_type_to_damage_causer_type(weapon_type::ASSAULT_RIFLE), damage_causer_type::ASSAULT_RIFLE);
+    assert_eq!(weapon_type_to_damage_causer_type(weapon_type::ROCKET_LAUNCHER), damage_causer_type::LAUNCHER);
+    assert_eq!(weapon_type_to_damage_causer_type(99), damage_causer_type::UNKNOWN);
+
+    let mut t = toy_vm(ParityMode::Off);
+    let smg = t.weapon_with_type("WillowGame.WillowWeapon", weapon_type::SMG, None);
+    let ar = t.weapon_with_type("WillowGame.WillowWeapon", weapon_type::ASSAULT_RIFLE, None);
+    let v_wep = t.weapon_with_type("WillowGame.WillowVehicleWeapon", weapon_type::PISTOL, None);
+    let t_wep = t.weapon_with_type("WillowGame.WillowTurretWeapon", weapon_type::PISTOL, None);
+    let vehicle = t.make("Engine.Vehicle", "Runner");
+    let pawn = t.make("WillowGame.WillowPawn", "Maya");
+
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(smg)).unwrap(), 5);
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(ar)).unwrap(), 3);
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(v_wep)).unwrap(), 9);
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(t_wep)).unwrap(), 11);
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(vehicle)).unwrap(), 8);
+
+    // Rocket projectile -> Launcher (12); Frag -> 6; Protean -> 7; Unknown -> GearLikenessActor/Owner weapon.
+    let rocket_def = t.make("WillowGame.ProjectileDefinition", "RocketDef");
+    t.set(rocket_def, "ProjectileType", Value::Byte(projectile_type::ROCKET));
+    let rocket = t.make("WillowGame.WillowProjectile", "RocketProj");
+    t.set(rocket, "Instigator", Value::Object(Some(pawn)));
+    t.set(rocket, "Definition", Value::Object(Some(rocket_def)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(rocket)).unwrap(), 12);
+
+    let frag_def = t.make("WillowGame.ProjectileDefinition", "FragDef");
+    t.set(frag_def, "ProjectileType", Value::Byte(projectile_type::FRAG_GRENADE));
+    let frag = t.make("WillowGame.WillowProjectile", "FragProj");
+    t.set(frag, "Instigator", Value::Object(Some(pawn)));
+    t.set(frag, "Definition", Value::Object(Some(frag_def)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(frag)).unwrap(), 6);
+
+    let prot_def = t.make("WillowGame.ProjectileDefinition", "ProtDef");
+    t.set(prot_def, "ProjectileType", Value::Byte(projectile_type::PROTEAN_GRENADE));
+    let prot = t.make("WillowGame.WillowProjectile", "ProtProj");
+    t.set(prot, "Instigator", Value::Object(Some(pawn)));
+    t.set(prot, "Definition", Value::Object(Some(prot_def)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(prot)).unwrap(), 7);
+
+    let unk_def = t.make("WillowGame.ProjectileDefinition", "UnkDef");
+    t.set(unk_def, "ProjectileType", Value::Byte(projectile_type::UNKNOWN));
+    let unk_proj = t.make("WillowGame.WillowProjectile", "UnkProj");
+    t.set(unk_proj, "Instigator", Value::Object(Some(pawn)));
+    t.set(unk_proj, "Definition", Value::Object(Some(unk_def)));
+    t.set(unk_proj, "Owner", Value::Object(Some(smg)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(unk_proj)).unwrap(), 5);
+
+    // Projectile with vehicle instigator -> VehicleWeapon (9).
+    let v_proj = t.make("WillowGame.WillowProjectile", "VehProj");
+    t.set(v_proj, "Instigator", Value::Object(Some(vehicle)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(v_proj)).unwrap(), 9);
+
+    // WillowDamageArea owner promotion: projectile owner -> projectile result (12); vehicle owner -> VehicleWeapon (9).
+    let area_proj = t.make("WillowGame.WillowDamageArea", "RocketSplash");
+    t.set(area_proj, "Owner", Value::Object(Some(rocket)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(area_proj)).unwrap(), 12);
+
+    let area_veh = t.make("WillowGame.WillowDamageArea", "VehSplash");
+    t.set(area_veh, "Owner", Value::Object(Some(vehicle)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(area_veh)).unwrap(), 9);
+
+    // Post-classification override 1: WillowDmgSource_Melee (and subclass) -> Melee (10), even with SMG causer.
+    let melee_cls = t.vm.space.classes.by_path("WillowGame.WillowDmgSource_MeleeOverride").unwrap();
+    assert_eq!(classify_damage_causer(&t.vm, &Value::Class(Some(melee_cls)), Some(smg)).unwrap(), 10);
+
+    // Post-classification override 2: minion WillowAIPawn with PlayerMaster -> Turret (11).
+    let minion = t.make("WillowGame.WillowAIPawn", "Deathtrap");
+    let master = t.make("Engine.Controller", "MasterPC");
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(minion)).unwrap(), 0, "no PlayerMaster");
+    t.set(minion, "PlayerMaster", Value::Object(Some(master)));
+    assert_eq!(classify_damage_causer(&t.vm, &Value::None, Some(minion)).unwrap(), 11, "minion override");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Oracle 5D: Full KillRestrictions clauses (DamageType, crit, HitRegionName, bMissionWeapon Cases A/B/C)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn kill_restrictions_clauses_and_mission_weapon_cases() {
+    let mut t = toy_vm(ParityMode::Off);
+    let dead = t.make("WillowGame.WillowAIPawn", "Bandit");
+    let obj = t.make("WillowGame.MissionObjectiveDefinition", "KillObj");
+    let other_obj = t.make("WillowGame.MissionObjectiveDefinition", "OtherObj");
+
+    // Body + hit regions: Head region matches bone "HeadBone"; Body is DefaultHitRegion.
+    let head_reg = t.make("WillowGame.HitRegionDefinition", "HeadRegionObj");
+    let head_name = t.name("Head");
+    let head_bone = t.name("HeadBone");
+    t.set(head_reg, "RegionName", head_name);
+    t.set(head_reg, "RegionBoneNames", Value::array(vec![head_bone]));
+    let body_reg = t.make("WillowGame.HitRegionDefinition", "BodyRegionObj");
+    let body_name = t.name("Body");
+    t.set(body_reg, "RegionName", body_name);
+    let body_cls = t.make("WillowGame.BodyClassDefinition", "BanditBody");
+    t.set(body_cls, "HitRegionList", Value::array(vec![Value::Object(Some(head_reg))]));
+    t.set(body_cls, "DefaultHitRegion", Value::Object(Some(body_reg)));
+    t.set(dead, "BodyClass", Value::Object(Some(body_cls)));
+
+    // Elemental DamageTypeDefinition (Incendiary = 1) vs non-WillowDamageTypeDefinition (treated as 0).
+    let fire_dtd = t.make("WillowGame.WillowDamageTypeDefinition", "FireDmg");
+    t.set(fire_dtd, "DamageType", Value::Byte(1));
+    let shock_dtd = t.make("WillowGame.WillowDamageTypeDefinition", "ShockDmg");
+    t.set(shock_dtd, "DamageType", Value::Byte(2));
+    let generic_dtd = t.make("Engine.DamageTypeDefinition", "GenericDmg");
+
+    // Mission weapon balance linked to `obj`, plus another linked to `other_obj`.
+    let mbal_match = t.make("WillowGame.MissionWeaponBalanceDefinition", "MatchBal");
+    t.set(mbal_match, "MissionObjective", Value::Object(Some(obj)));
+    let mbal_wrong = t.make("WillowGame.MissionWeaponBalanceDefinition", "WrongBal");
+    t.set(mbal_wrong, "MissionObjective", Value::Object(Some(other_obj)));
+
+    // Case A: WillowWeapon directly with SMG + Fire + Critical + Head + bMissionWeapon.
+    let match_smg = t.weapon_with_type("WillowGame.WillowWeapon", weapon_type::SMG, Some(mbal_match));
+    let wrong_smg = t.weapon_with_type("WillowGame.WillowWeapon", weapon_type::SMG, Some(mbal_wrong));
+    let kr = t.kill_restrictions(true, damage_causer_type::SMG, 1, true, false, "Head", false, true);
+    t.set(obj, "KillRestrictions", kr);
+    let head_hit = t.hit_info("HeadBone");
+    let torso_hit = t.hit_info("SpineBone");
+
+    let mut ev = KillEvent {
+        killed_pawn: dead,
+        instigated_by: None,
+        damage_type_class: Value::None,
+        damage_type_def: Some(fire_dtd),
+        damage_causer: Some(match_smg),
+        killed_by_critical: true,
+        hit_info: Some(head_hit.clone()),
+    };
+    assert!(passes_kill_restrictions(&t.vm, obj, &ev).unwrap(), "all 5 clauses match");
+
+    // Failing DamageType
+    ev.damage_type_def = Some(shock_dtd);
+    assert!(!passes_kill_restrictions(&t.vm, obj, &ev).unwrap());
+    ev.damage_type_def = Some(generic_dtd);
+    assert!(!passes_kill_restrictions(&t.vm, obj, &ev).unwrap());
+    ev.damage_type_def = Some(fire_dtd);
+
+    // Failing critical flag
+    ev.killed_by_critical = false;
+    assert!(!passes_kill_restrictions(&t.vm, obj, &ev).unwrap());
+    ev.killed_by_critical = true;
+
+    // Failing HitRegionName (falls back to DefaultHitRegion "Body" != "Head")
+    ev.hit_info = Some(torso_hit.clone());
+    assert!(!passes_kill_restrictions(&t.vm, obj, &ev).unwrap());
+    ev.hit_info = Some(head_hit.clone());
+
+    // Failing bMissionWeapon (wrong balance objective)
+    ev.damage_causer = Some(wrong_smg);
+    assert!(!passes_kill_restrictions(&t.vm, obj, &ev).unwrap());
+
+    // bNotHitRegion: accepts torso and missing body/region, rejects Head.
+    let kr_not_head = t.kill_restrictions(true, 0, 0, false, true, "Head", true, false);
+    t.set(obj, "KillRestrictions", kr_not_head);
+    ev.killed_by_critical = false;
+    ev.hit_info = Some(head_hit.clone());
+    assert!(!passes_kill_restrictions(&t.vm, obj, &ev).unwrap(), "bNotHitRegion rejects Head");
+    ev.hit_info = Some(torso_hit);
+    assert!(passes_kill_restrictions(&t.vm, obj, &ev).unwrap(), "bNotHitRegion accepts Body");
+    let no_body_pawn = t.make("WillowGame.WillowAIPawn", "NoBody");
+    ev.killed_pawn = no_body_pawn;
+    assert!(passes_kill_restrictions(&t.vm, obj, &ev).unwrap(), "bNotHitRegion accepts missing region");
+    ev.killed_pawn = dead;
+
+    // Case B (WillowProjectile): matches Instigator's OffHandWeapon (fitted) firing mode ProjectileDefinition.
+    let pdef = t.make("WillowGame.ProjectileDefinition", "MissionProjDef");
+    let fmode = t.make("WillowGame.FiringModeDefinition", "MissionFM");
+    t.set(fmode, "ProjectileDefinition", Value::Object(Some(pdef)));
+    let wtd = t.make("WillowGame.WeaponTypeDefinition", "PistolWT");
+    t.set(wtd, "DefaultFiringModeDefinition", Value::Object(Some(fmode)));
+    let offhand = t.make("WillowGame.WillowWeapon", "OffHandMissionWep");
+    let off_data = Value::structure(
+        t.weapon_def_data_ty,
+        vec![
+            Value::Object(Some(mbal_match)),
+            Value::Object(Some(wtd)),
+            Value::Object(None),
+            Value::Object(None),
+        ],
+    );
+    t.set(offhand, "DefinitionData", off_data);
+    let shooter = t.make("WillowGame.WillowPawn", "Sal");
+    t.set(shooter, "Weapon", Value::Object(Some(wrong_smg)));
+    t.set(shooter, "OffHandWeapon", Value::Object(Some(offhand)));
+    let proj = t.make("WillowGame.WillowProjectile", "MissionProj");
+    t.set(proj, "Instigator", Value::Object(Some(shooter)));
+    t.set(proj, "Definition", Value::Object(Some(pdef)));
+
+    let kr_mw = t.kill_restrictions(true, 0, 0, false, false, "None", false, true);
+    t.set(obj, "KillRestrictions", kr_mw);
+    ev.damage_causer = Some(proj);
+    assert!(passes_kill_restrictions(&t.vm, obj, &ev).unwrap(), "Case B matches OffHandWeapon");
+
+    // Case C (BehaviorBase whose Outer is FiringModeDefinition matching InstigatedBy.Pawn's weapon).
+    let beh = t.make_with_outer("Engine.BehaviorBase", "FireBeh", fmode);
+    let pc = t.make("Engine.Controller", "PC");
+    t.set(pc, "Pawn", Value::Object(Some(shooter)));
+    ev.instigated_by = Some(pc);
+    ev.damage_causer = Some(beh);
+    assert!(passes_kill_restrictions(&t.vm, obj, &ev).unwrap(), "Case C matches firing mode");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Oracle 5B + strict preflight / array_dim == 1 / finite checks
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn notify_pawn_died_plan_uses_killed_stat_allegiance_and_death_objective_and_preflights_strictly() {
+    let mut t = toy_vm(ParityMode::Off);
+    let tracker = t.make("WillowGame.MissionTracker", "Tracker");
+    let dead = t.make("WillowGame.WillowAIPawn", "Psycho");
+    let ctrl = t.make("Engine.Controller", "PsychoCtrl");
+    let cclass = t.make("WillowGame.WillowCharacterClassDefinition", "CharClass_Psycho");
+    let stat_psycho = t.name("STAT_PSYCHO");
+    t.set(cclass, "KilledStatID", stat_psycho);
+    t.set(ctrl, "CharacterClass", Value::Object(Some(cclass)));
+    t.set(dead, "Controller", Value::Object(Some(ctrl)));
+
+    let allegiance = t.make("WillowGame.PawnAllegiance", "BanditAllegiance");
+    let stat_bandit = t.name("STAT_BANDIT");
+    t.set(allegiance, "AllegianceKilledStat", stat_bandit);
+    t.set(dead, "Allegiance", Value::Object(Some(allegiance)));
+
+    let obj_death = t.make("WillowGame.MissionObjectiveDefinition", "ObjDeath");
+    let obj_class = t.make("WillowGame.MissionObjectiveDefinition", "ObjClass");
+    let obj_alleg = t.make("WillowGame.MissionObjectiveDefinition", "ObjAlleg");
+    t.set(dead, "MissionObjectiveToUpdateOnDeath", Value::Object(Some(obj_death)));
+
+    let mut multimap = KillStatMultimap::new();
+    multimap.insert(
+        "STAT_PSYCHO",
+        KillStatEntry {
+            name: "ObjClass".into(),
+            path: "M.ObjClass".into(),
+            object: obj_class,
+        },
+    );
+    multimap.insert(
+        "STAT_BANDIT",
+        KillStatEntry {
+            name: "ObjAlleg".into(),
+            path: "M.ObjAlleg".into(),
+            object: obj_alleg,
+        },
+    );
+
+    let ev = KillEvent {
+        killed_pawn: dead,
+        instigated_by: None,
+        damage_type_class: Value::None,
+        damage_type_def: None,
+        damage_causer: None,
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    let planned = plan_pawn_died(
+        &t.vm,
+        tracker,
+        &multimap,
+        |o| (o == obj_death).then(|| "M.ObjDeath".to_string()),
+        &ev,
+    )
+    .unwrap();
+    assert_eq!(planned, vec!["M.ObjDeath", "M.ObjClass", "M.ObjAlleg"]);
+
+    // DefendMissions non-empty -> NotYet { NotPorted } write-free before any enqueue.
+    t.set(tracker, "DefendMissions", Value::array(vec![Value::Object(Some(obj_death))]));
+    let err = plan_pawn_died(&t.vm, tracker, &multimap, |_| None, &ev).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err}");
+    t.set(tracker, "DefendMissions", Value::array(Vec::new()));
+
+    // Unloaded (slotless stand-in) KilledPawn -> NotYet { NotRead } without loading.
+    let pawn_cls = t.vm.space.classes.by_path("WillowGame.WillowAIPawn").unwrap();
+    let cold_pawn = t
+        .vm
+        .space
+        .alloc_stand_in(pawn_cls, "ColdPawn", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    let mut cold_ev = ev.clone();
+    cold_ev.killed_pawn = cold_pawn;
+    let err = plan_pawn_died(&t.vm, tracker, &multimap, |_| None, &cold_ev).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
+
+    // Non-scalar array_dim > 1 on KilledStatID -> VmError::Script.
+    let bad_prop = decl_dim(&mut t.vm.space.names, "KilledStatID", PropKind::Name, 2);
+    let bad_cclass_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadCharClass",
+            t.vm.space.classes.by_path("WillowGame.WillowCharacterClassDefinition"),
+            vec![bad_prop],
+        )
+        .unwrap();
+    let bad_cclass = t.vm.space.alloc(bad_cclass_cls, "BadCC", None, Origin::Runtime).unwrap();
+    t.set(ctrl, "CharacterClass", Value::Object(Some(bad_cclass)));
+    let err = plan_pawn_died(&t.vm, tracker, &multimap, |_| None, &ev).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err}");
+
+    // Finite check helper rejects NaN and infinity.
+    assert_eq!(check_finite_f32(42.5, "test").unwrap(), 42.5);
+    assert!(matches!(check_finite_f32(f32::NAN, "test"), Err(VmError::Script { .. })));
+    assert!(matches!(check_finite_f32(f32::INFINITY, "test"), Err(VmError::Script { .. })));
+    assert!(matches!(check_finite_f32(f32::NEG_INFINITY, "test"), Err(VmError::Script { .. })));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// End-to-end MissionSystem + MissionScript synthetic package tests (Oracles 3, 4, 5 + ItemRewards cap & telemetry)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn object_import(p: &mut PackageBuilder) -> i32 {
+    let core = p.add_import("Core", "Package", 0, "Core");
+    p.add_import("Core", "Class", core, "Object")
+}
+
+struct ClosureEnv {
+    world: World,
+    mission: MissionSystem,
+    script: MissionScript,
+    _dir: std::path::PathBuf,
+}
+
+impl Drop for ClosureEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self._dir);
+    }
+}
+
+/// Builds a synthetic package set with:
+/// - `SetA` -> `NextSet = SetB` (final set)
+/// - `SetA`: `KillStatObj` (`StatId = STAT_TEST`, count 2, `bAllOrNothing = true`) + `MaskObj`
+///   (`bRememberItemsWithinObjective = true`, `bAllOrNothing = true`, count 2)
+/// - `SetB`: `FinalCount` (count 3) + `FinalMask` (`bRememberItemsWithinObjective = true`, count 3, where
+///   `TranslateObjectiveCount(3) == 2` in Off vs `(1 << 3) - 1 == 7` in Reference!)
+/// - Full `NotifyPawnDied`, `GetObjectivesProgress`, `ShouldGrantAlternateReward`, `GetItemRewardsForPlayer`,
+///   `WillowLeviathanService.RecordItemSpawnedEventForPlayer`.
+fn param(kind: &str, name: &str, flags: u64, type_ref: i32) -> Param {
+    let mut p = Param::new(kind, name);
+    p.flags = flags;
+    p.type_ref = type_ref;
+    p
+}
+
+fn enum_export(t: &mut ScriptToy, outer: i32, name: &str, values: &[&str]) -> i32 {
+    let mut payload = 0i32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&t.none);
+    payload.extend(0i32.to_le_bytes());
+    payload.extend((values.len() as i32).to_le_bytes());
+    for v in values {
+        payload.extend(t.p.fname(v, 0));
+    }
+    let mut e = Export::new(t.import("Enum"), name, payload);
+    e.outer = outer;
+    t.p.add_export_with(e)
+}
+
+fn empty_script(t: &mut ScriptToy, owner: i32, name: &str, params: &[Param]) {
+    const SCRIPT_FLAGS: u32 = 0x1 | 0x2 | 0x20000;
+    t.function(owner, name, params, None, &[], &FunctionSpec::new(SCRIPT_FLAGS, name), |_| {
+        let mut a = Asm::new();
+        a.stmt().return_nothing();
+        a.end();
+        Some(a)
+    });
+}
+
+fn build_closure_env(parity: ParityMode, cyclic_next_set: bool) -> ClosureEnv {
+    const NATIVE: u32 = 0x400 | 0x20000;
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ow-kill-credit-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        let obj = t.class("Object", 0);
+        t.class("Package", obj);
+        t.class("Component", obj);
+        t.build()
+    };
+
+    let kinds = ["Float", "Object", "Struct", "Bool", "Array", "Int", "Name", "Str", "Byte", "Class"];
+    let engine = {
+        let mut t = ScriptToy::new(&kinds);
+        let obj = object_import(&mut t.p);
+        let actor = t.class("Actor", obj);
+        t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        t.prop("Byte", actor, "Role", 0, 0);
+        t.prop("Object", actor, "WorldInfo", 0, obj);
+        t.prop("Object", actor, "Owner", 0, obj);
+        enum_export(&mut t, actor, "ENetRole", &["ROLE_None", "ROLE_SimulatedProxy", "ROLE_AutonomousProxy", "ROLE_Authority"]);
+        let spec = FunctionSpec::new(NATIVE, "IsPlayerOwned");
+        t.function(actor, "IsPlayerOwned", &[], Some(("Bool", 0)), &[], &spec, |_| None);
+        let wi = t.class("WorldInfo", actor);
+        t.prop("Object", wi, "GRI", 0, obj);
+        t.prop("Bool", wi, "bIsMenuLevel", 0, 0);
+        t.prop("Object", wi, "ControllerList", 0, obj);
+        let spec = FunctionSpec::new(NATIVE, "IsMenuLevel");
+        t.function(wi, "IsMenuLevel", &[], Some(("Bool", 0)), &[], &spec, |_| None);
+        let ctrl = t.class("Controller", actor);
+        t.prop("Object", ctrl, "Pawn", 0, obj);
+        t.prop("Object", ctrl, "PlayerReplicationInfo", 0, obj);
+        t.prop("Object", ctrl, "CharacterClass", 0, obj);
+        t.prop("Object", ctrl, "NextController", 0, obj);
+        let pc = t.class("PlayerController", ctrl);
+        let spec = FunctionSpec::new(NATIVE, "IsPrimaryPlayer");
+        t.function(pc, "IsPrimaryPlayer", &[], Some(("Bool", 0)), &[], &spec, |_| None);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "Controller", 0, obj);
+        t.prop("Object", pawn, "Allegiance", 0, obj);
+        t.prop("Object", pawn, "MissionObjectiveToUpdateOnDeath", 0, obj);
+        let beh = t.class("BehaviorBase", obj);
+        let spec = FunctionSpec::new(NATIVE, "GetWorldInfo");
+        t.function(beh, "GetWorldInfo", &[], Some(("Object", obj)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "RunBehaviors");
+        t.function(beh, "RunBehaviors", &[], None, &[], &spec, |_| None);
+        t.build()
+    };
+
+    let gearbox = {
+        let mut t = ScriptToy::new(&kinds);
+        let obj = object_import(&mut t.p);
+        let gg = t.class("GearboxGlobals", obj);
+        t.prop("Object", gg, "TheBehaviorKernel", 0, obj);
+        let spec = FunctionSpec::new(NATIVE, "GetGearboxGlobals");
+        t.function(gg, "GetGearboxGlobals", &[], Some(("Object", obj)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "GetBehaviorKernel");
+        t.function(gg, "GetBehaviorKernel", &[], Some(("Object", obj)), &[], &spec, |_| None);
+        t.build()
+    };
+
+    let willowgame = {
+        let mut t = ScriptToy::new(&kinds);
+        let obj = object_import(&mut t.p);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pc_base = t.p.add_import("Core", "Class", eng, "PlayerController");
+        let pawn_base = t.p.add_import("Core", "Class", eng, "Pawn");
+        let gb = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let gg = t.p.add_import("Core", "Class", gb, "GearboxGlobals");
+
+        let wg = t.class("WillowGlobals", gg);
+        t.prop("Object", wg, "TheGlobalsDefinition", 0, obj);
+        let spec = FunctionSpec::new(NATIVE, "GetWillowGlobals");
+        t.function(wg, "GetWillowGlobals", &[], Some(("Object", obj)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "GetGlobalsDefinition");
+        t.function(wg, "GetGlobalsDefinition", &[], Some(("Object", obj)), &[], &spec, |_| None);
+
+        let mission = t.class("MissionDefinition", obj);
+        toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "ObjectiveDefs", "Object", obj);
+        t.prop("Object", mission, "InitialObjectiveSet", 0, obj);
+        t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+        t.prop("Bool", mission, "bPlotCritical", 0, 0);
+        t.prop("Bool", mission, "bRepeatable", 0, 0);
+        toy_array_of(&mut t, mission, "Dependencies", "Object", obj);
+        let aid = toy_struct(&mut t, 0, "AttributeInitializationData", None);
+        t.prop("Float", aid, "BaseValueConstant", 0, 0);
+        t.prop("Object", aid, "BaseValueAttribute", 0, obj);
+        t.prop("Object", aid, "InitializationDefinition", 0, obj);
+        t.prop("Float", aid, "BaseValueScaleConstant", 0, 0);
+        let reward = toy_struct(&mut t, 0, "MissionRewardData", None);
+        t.prop("Byte", reward, "CurrencyRewardType", 0, 0);
+        t.prop("Struct", reward, "CreditRewardMultiplier", 0, aid);
+        t.prop("Struct", reward, "OtherCurrencyReward", 0, aid);
+        toy_array_of(&mut t, reward, "RewardItems", "Object", obj);
+        toy_array_of(&mut t, reward, "RewardItemPools", "Object", obj);
+        t.prop("Struct", mission, "Reward", 0, reward);
+        t.prop("Struct", mission, "AlternativeReward", 0, reward);
+        let spec = FunctionSpec::new(NATIVE, "GetExperienceReward");
+        t.function(mission, "GetExperienceReward", &[param("Object", "InWPC", 0, obj), param("Bool", "bAlt", 0, 0)], Some(("Int", 0)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "GetGameStage");
+        t.function(mission, "GetGameStage", &[], Some(("Int", 0)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "GetCurrencyRewardType");
+        t.function(mission, "GetCurrencyRewardType", &[param("Bool", "bAlt", 0, 0)], Some(("Byte", 0)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "GetCurrencyReward");
+        t.function(mission, "GetCurrencyReward", &[param("Object", "InWPC", 0, obj), param("Bool", "bAlt", 0, 0)], Some(("Int", 0)), &[], &spec, |_| None);
+        let alt_inner = t.prop("Int", 0, "AltInner", 0, 0);
+        let alt_spec = FunctionSpec::new(NATIVE, "ShouldGrantAlternateReward");
+        let alt_ids = t.function(mission, "ShouldGrantAlternateReward", &[param("Array", "ObjectivesProgress", CPF_OUT, alt_inner)], Some(("Bool", 0)), &[], &alt_spec, |_| None);
+        t.p.set_outer(alt_inner, alt_ids.get("ObjectivesProgress"));
+        let spec = FunctionSpec::new(NATIVE, "GetItemRewardsForPlayer");
+        t.function(mission, "GetItemRewardsForPlayer", &[param("Object", "WillowPC", 0, obj), param("Object", "MissionReward", CPF_OUT, obj)], None, &[], &spec, |_| None);
+
+        let set = t.class("MissionObjectiveSetDefinition", obj);
+        toy_array_of(&mut t, set, "ObjectiveDefinitions", "Object", obj);
+        t.prop("Object", set, "NextSet", 0, obj);
+        t.prop("Bool", set, "bCanCompleteMission", 0, 0);
+        t.prop("Bool", set, "bAutoEnableNextSet", 0, 0);
+
+        let objective = t.class("MissionObjectiveDefinition", obj);
+        t.prop("Int", objective, "ObjectiveCount", 0, 0);
+        t.prop("Bool", objective, "bRememberItemsWithinObjective", 0, 0);
+        t.prop("Bool", objective, "bObjectiveIsOptional", 0, 0);
+        t.prop("Bool", objective, "bAllOrNothing", 0, 0);
+        t.prop("Name", objective, "StatId", 0, 0);
+
+        let tracker = t.class("MissionTracker", actor);
+        t.prop("Bool", tracker, "bDataValidated", 0, 0);
+        toy_array_of(&mut t, tracker, "DefendMissions", "Object", obj);
+        for (nm, ret) in [
+            ("ActivateMission", None),
+            ("CompleteMission", None),
+            ("PlayTurnIn", None),
+            ("GetMissionStatus", Some(("Byte", 0))),
+            ("CanStartMission", Some(("Bool", 0))),
+            ("CanEndMission", Some(("Bool", 0))),
+            ("GetCompletedBranch", Some(("Byte", 0))),
+            ("IsMissionObjectiveActive", Some(("Bool", 0))),
+            ("IsMissionObjectiveComplete", Some(("Bool", 0))),
+            ("IsObjectiveSetActive", Some(("Bool", 0))),
+            ("RegisterMissionObserver", None),
+        ] {
+            let spec = FunctionSpec::new(NATIVE, nm);
+            t.function(tracker, nm, &[param("Object", "M", 0, obj)], ret, &[], &spec, |_| None);
+        }
+        let spec = FunctionSpec::new(NATIVE, "IsDataValid");
+        t.function(tracker, "IsDataValid", &[], Some(("Bool", 0)), &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "ValidateData");
+        t.function(tracker, "ValidateData", &[], None, &[], &spec, |_| None);
+        let spec = FunctionSpec::new(NATIVE, "UpdateObjective");
+        t.function(tracker, "UpdateObjective", &[param("Object", "Obj", 0, obj), param("Int", "Bit", CPF_OPT, 0)], None, &[], &spec, |_| None);
+        let prog_inner = t.prop("Int", 0, "ProgInner", 0, 0);
+        let prog_spec = FunctionSpec::new(NATIVE, "GetObjectivesProgress");
+        let prog_ids = t.function(
+            tracker,
+            "GetObjectivesProgress",
+            &[param("Object", "Mission", 0, obj), param("Array", "Progress", CPF_OUT, prog_inner), param("Bool", "bReset", 0, 0)],
+            None,
+            &[],
+            &prog_spec,
+            |_| None,
+        );
+        t.p.set_outer(prog_inner, prog_ids.get("Progress"));
+        let spec = FunctionSpec::new(NATIVE, "NotifyPawnDied");
+        t.function(
+            tracker,
+            "NotifyPawnDied",
+            &[
+                param("Object", "KilledPawn", 0, obj),
+                param("Object", "InstigatedBy", 0, obj),
+                param("Object", "DamageTypeClass", 0, obj),
+                param("Object", "DamageTypeDefinition", 0, obj),
+                param("Object", "DamageCauser", 0, obj),
+                param("Bool", "bKilledByCritical", 0, 0),
+                param("Object", "HitInfo", CPF_OPT, obj),
+            ],
+            None,
+            &[],
+            &spec,
+            |_| None,
+        );
+        // Empty script delegate functions called by hooks
+        for sfn in ["TriggerMissionStatusChangedDelegates", "TriggerMissionObjectivesChangedDelegates"] {
+            empty_script(&mut t, tracker, sfn, &[param("Object", "M", CPF_OPT, obj)]);
+        }
+
+        let gri = t.class("WillowGameReplicationInfo", actor);
+        t.prop("Object", gri, "MissionTracker", 0, obj);
+        t.prop("Int", gri, "CurrentPlaythrough", 0, 0);
+
+        let pri = t.class("WillowPlayerReplicationInfo", actor);
+        t.prop("Int", pri, "ExpLevel", 0, 0);
+        t.prop("Int", pri, "ExpPointsNextLevelAt", 0, 0);
+        t.prop("Int", pri, "GeneralSkillPoints", 0, 0);
+
+        let pt_struct = toy_struct(&mut t, 0, "MissionPlaythroughData", None);
+        let mstatus = toy_struct(&mut t, 0, "MissionStatusPlayerData", None);
+        t.prop("Object", mstatus, "MissionDef", 0, obj);
+        t.prop("Byte", mstatus, "Status", 0, 0);
+        t.prop("Bool", mstatus, "bNeedsRewards", 0, 0);
+        toy_array_of(&mut t, pt_struct, "MissionList", "Struct", mstatus);
+
+        let wpc = t.class("WillowPlayerController", pc_base);
+        toy_array_of(&mut t, wpc, "MissionPlaythroughs", "Struct", pt_struct);
+        for (nm, ps, ret) in [
+            ("NativeGetMissionIndex", vec![param("Object", "M", 0, obj)], Some(("Int", 0))),
+            ("GetCurrentPlaythrough", vec![], Some(("Int", 0))),
+            ("GetHUDMovie", vec![], Some(("Object", obj))),
+            ("UpdateLcdMissionStatus", vec![], None),
+            ("PlayUIAkEvent", vec![], None),
+            ("ExpEarn", vec![param("Int", "A", 0, 0), param("Int", "S", 0, 0)], None),
+            ("GetMaxExpLevel", vec![], Some(("Int", 0))),
+            ("GetExpPointsRequiredForLevel", vec![param("Int", "L", 0, 0)], Some(("Int", 0))),
+        ] {
+            let spec = FunctionSpec::new(NATIVE, nm);
+            t.function(wpc, nm, &ps, ret, &[], &spec, |_| None);
+        }
+        for sfn in ["ClientValidateMissionData", "UpdateMissionStatus", "UpdateMissionObjective", "IsMissionMoviePlaying"] {
+            empty_script(&mut t, wpc, sfn, &[param("Object", "A", CPF_OPT, obj), param("Int", "B", CPF_OPT, 0)]);
+        }
+
+        let wpawn = t.class("WillowPawn", pawn_base);
+        let _ai = t.class("WillowAIPawn", wpawn);
+        let cclass = t.class("WillowCharacterClassDefinition", obj);
+        t.prop("Name", cclass, "KilledStatID", 0, 0);
+        let alleg = t.class("PawnAllegiance", obj);
+        t.prop("Name", alleg, "AllegianceKilledStat", 0, 0);
+
+        let lev = t.class("WillowLeviathanService", obj);
+        let spec = FunctionSpec::new(NATIVE, "RecordItemSpawnedEventForPlayer");
+        t.function(
+            lev,
+            "RecordItemSpawnedEventForPlayer",
+            &[param("Object", "PC", 0, obj), param("Object", "Item", 0, obj), param("Byte", "Source", CPF_OPT, 0)],
+            None,
+            &[],
+            &spec,
+            |_| None,
+        );
+
+        t.build()
+    };
+
+    let mission_pkg = {
+        let mut p = PackageBuilder::new_empty();
+        let none = p.none();
+        let willow = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls = |p: &mut PackageBuilder, name: &str| p.add_import("Core", "Class", willow, name);
+        let c_mission = cls(&mut p, "MissionDefinition");
+        let c_set = cls(&mut p, "MissionObjectiveSetDefinition");
+        let c_obj = cls(&mut p, "MissionObjectiveDefinition");
+
+        let m_exp = p.add_export(c_mission, "ClosureMission", Vec::new());
+
+        // SetA objectives: KillStatObj (count 3, bAllOrNothing, StatId=STAT_TEST), MaskObj (count 2, bRememberItemsWithinObjective, bAllOrNothing)
+        let mut k_pay = 0i32.to_le_bytes().to_vec();
+        k_pay.extend(p.int_tag("ObjectiveCount", 3));
+        k_pay.extend(p.bool_tag("bAllOrNothing", true));
+        k_pay.extend(p.name_tag("StatId", "STAT_TEST"));
+        k_pay.extend_from_slice(&none);
+        let o_kill = p.add_export(c_obj, "KillStatObj", k_pay);
+        p.set_outer(o_kill, m_exp);
+
+        let mut m_pay = 0i32.to_le_bytes().to_vec();
+        m_pay.extend(p.int_tag("ObjectiveCount", 2));
+        m_pay.extend(p.bool_tag("bRememberItemsWithinObjective", true));
+        m_pay.extend(p.bool_tag("bAllOrNothing", true));
+        m_pay.extend_from_slice(&none);
+        let o_mask = p.add_export(c_obj, "MaskObj", m_pay);
+        p.set_outer(o_mask, m_exp);
+
+        // SetB (final set) objectives: FinalCount (count 3), FinalMask (count 3 -> popcount(3) == 2 in Off vs (1<<3)-1 == 7 in Reference)
+        let mut fc_pay = 0i32.to_le_bytes().to_vec();
+        fc_pay.extend(p.int_tag("ObjectiveCount", 3));
+        fc_pay.extend_from_slice(&none);
+        let o_fc = p.add_export(c_obj, "FinalCount", fc_pay);
+        p.set_outer(o_fc, m_exp);
+
+        let mut fm_pay = 0i32.to_le_bytes().to_vec();
+        fm_pay.extend(p.int_tag("ObjectiveCount", 3));
+        fm_pay.extend(p.bool_tag("bRememberItemsWithinObjective", true));
+        fm_pay.extend_from_slice(&none);
+        let o_fm = p.add_export(c_obj, "FinalMask", fm_pay);
+        p.set_outer(o_fm, m_exp);
+
+        let set_a = p.add_export(c_set, "SetA", Vec::new());
+        p.set_outer(set_a, m_exp);
+        let set_b = p.add_export(c_set, "SetB", Vec::new());
+        p.set_outer(set_b, m_exp);
+
+        let mut sa_pay = 0i32.to_le_bytes().to_vec();
+        let mut sa_refs = Vec::new();
+        sa_refs.extend(o_kill.to_le_bytes());
+        sa_refs.extend(o_mask.to_le_bytes());
+        sa_pay.extend(p.array_tag("ObjectiveDefinitions", 2, &sa_refs));
+        sa_pay.extend(p.object_tag("NextSet", set_b));
+        sa_pay.extend(p.bool_tag("bCanCompleteMission", false));
+        sa_pay.extend(p.bool_tag("bAutoEnableNextSet", true));
+        sa_pay.extend_from_slice(&none);
+        p.set_payload(set_a, sa_pay);
+
+        let mut sb_pay = 0i32.to_le_bytes().to_vec();
+        let mut sb_refs = Vec::new();
+        sb_refs.extend(o_fc.to_le_bytes());
+        sb_refs.extend(o_fm.to_le_bytes());
+        sb_pay.extend(p.array_tag("ObjectiveDefinitions", 2, &sb_refs));
+        if cyclic_next_set {
+            sb_pay.extend(p.object_tag("NextSet", set_a));
+        }
+        sb_pay.extend(p.bool_tag("bCanCompleteMission", true));
+        sb_pay.extend_from_slice(&none);
+        p.set_payload(set_b, sb_pay);
+
+        let mut m_tags = 0i32.to_le_bytes().to_vec();
+        let mut set_refs = Vec::new();
+        set_refs.extend(set_a.to_le_bytes());
+        set_refs.extend(set_b.to_le_bytes());
+        m_tags.extend(p.array_tag("ObjectiveSetDefs", 2, &set_refs));
+        let mut obj_refs = Vec::new();
+        for o in [o_kill, o_mask, o_fc, o_fm] {
+            obj_refs.extend(o.to_le_bytes());
+        }
+        m_tags.extend(p.array_tag("ObjectiveDefs", 4, &obj_refs));
+        m_tags.extend(p.object_tag("InitialObjectiveSet", set_a));
+        m_tags.extend(p.bool_tag("bActivateInitialObjectiveSet", true));
+        m_tags.extend(p.bool_tag("bRepeatable", true));
+        m_tags.extend_from_slice(&none);
+        p.set_payload(m_exp, m_tags);
+
+        p.build()
+    };
+
+    for (name, bytes) in [
+        ("Core.upk", core),
+        ("Engine.upk", engine),
+        ("GearboxFramework.upk", gearbox),
+        ("WillowGame.upk", willowgame),
+        ("Closures.upk", mission_pkg),
+    ] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    let defs = DefStore::open(dir.clone(), ow_defs::identity::IdentityPolicy::FirstInScanOrder, parity).unwrap();
+    let attrs = Rc::new(AttributeSystem::standard().unwrap());
+    let vm = Vm::new(ObjectSpace::new(), defs, attrs, parity);
+    let mut world = bridge::world(vm).unwrap();
+    let pkg = PackageName::parse("Closures").unwrap();
+    let mission = MissionSystem::new(&mut world.vm, &pkg, "ClosureMission").unwrap();
+    let script = MissionScript::new(&mut world, &mission).unwrap();
+    ClosureEnv {
+        world,
+        mission,
+        script,
+        _dir: dir,
+    }
+}
+
+fn call_native(vm: &mut Vm, path: &str, this: Option<ObjRef>, args: Vec<Value>) -> Result<CallResult, VmError> {
+    let f = vm.find_function(path)?;
+    vm.call(f, this, args)
+}
+
+#[test]
+fn oracle3_get_objectives_progress_all_or_nothing_count_and_bitmask() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    let def = env.mission.definition();
+    let gri = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let tracker = {
+        let cls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    // KillStatObj: 2 of 3 (incomplete bAllOrNothing); MaskObj: 0b001 = 1 (1 bit of 2 -> incomplete bAllOrNothing).
+    env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+    env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+    env.mission.update_objective(&mut env.world.vm, "MaskObj", 0b001).unwrap();
+
+    let res_false = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.GetObjectivesProgress",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::array(Vec::new()), Value::Bool(false)],
+    )
+    .unwrap();
+    assert_eq!(
+        res_false.outs[1],
+        Value::array(vec![Value::Int(2), Value::Int(1), Value::Int(0), Value::Int(0)]),
+        "flag false returns raw counts/masks"
+    );
+
+    let res_true = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.GetObjectivesProgress",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::array(Vec::new()), Value::Bool(true)],
+    )
+    .unwrap();
+    assert_eq!(
+        res_true.outs[1],
+        Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)]),
+        "flag true zeroes incomplete active bAllOrNothing slots (both count and bitmask)"
+    );
+
+    // MaskObj gets bit 0b100 -> stored mask 0b101 (5), popcount = 2 == ObjectiveCount -> COMPLETE!
+    // KillStatObj still at 2 of 3 -> incomplete -> zeroed; MaskObj stays 5!
+    env.mission.update_objective(&mut env.world.vm, "MaskObj", 0b100).unwrap();
+    let res_mask_done = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.GetObjectivesProgress",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::array(Vec::new()), Value::Bool(true)],
+    )
+    .unwrap();
+    assert_eq!(
+        res_mask_done.outs[1],
+        Value::array(vec![Value::Int(0), Value::Int(5), Value::Int(0), Value::Int(0)]),
+        "complete bitmask bAllOrNothing (0b101, 2 bits == 2) keeps its stored mask"
+    );
+
+    // Complete KillStatObj (3 of 3): SetA auto-advances to SetB, so SetA is no longer active; progress is [3, 5, 0, 0].
+    env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+    assert_eq!(env.mission.active_set(), "ClosureMission.SetB");
+    let res_done = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.GetObjectivesProgress",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::array(Vec::new()), Value::Bool(true)],
+    )
+    .unwrap();
+    assert_eq!(
+        res_done.outs[1],
+        Value::array(vec![Value::Int(3), Value::Int(5), Value::Int(0), Value::Int(0)])
+    );
+}
+
+#[test]
+fn oracle4_translate_objective_count_and_should_grant_alternate_reward_by_mode() {
+    // TranslateObjectiveCount pure checks
+    assert_eq!(translate_objective_count(5, false), 5);
+    assert_eq!(translate_objective_count(0b101, true), 2);
+    assert_eq!(translate_objective_count(0b1111, true), 4);
+    assert_eq!(translate_objective_count(0, true), 0);
+
+    // Off mode: SetB has FinalCount (count 3 -> req 3) and FinalMask (count 3, remember=true -> popcount(3) == 2).
+    let mut off = build_closure_env(ParityMode::Off, false);
+    let def = off.mission.definition();
+    let ask = |vm: &mut Vm, progress: &[i32]| -> Value {
+        call_native(
+            vm,
+            "WillowGame.MissionDefinition.ShouldGrantAlternateReward",
+            Some(def),
+            vec![Value::array(progress.iter().map(|&n| Value::Int(n)).collect())],
+        )
+        .unwrap()
+        .ret
+    };
+    // Both at required ([0, 0, 3, 2]) -> false
+    assert_eq!(ask(&mut off.world.vm, &[0, 0, 3, 2]), Value::Bool(false));
+    // FinalCount below 3 ([0, 0, 2, 2]) -> true
+    assert_eq!(ask(&mut off.world.vm, &[0, 0, 2, 2]), Value::Bool(true));
+    // FinalMask below TranslateObjectiveCount(3) == 2 ([0, 0, 3, 1]) -> true
+    assert_eq!(ask(&mut off.world.vm, &[0, 0, 3, 1]), Value::Bool(true));
+    // Out-of-range progress array (length 3, FinalMask at index 3) -> false
+    assert_eq!(ask(&mut off.world.vm, &[0, 0, 3]), Value::Bool(false));
+    // Non-int element in ObjectivesProgress -> VmError::Script
+    let bad = call_native(
+        &mut off.world.vm,
+        "WillowGame.MissionDefinition.ShouldGrantAlternateReward",
+        Some(def),
+        vec![Value::array(vec![Value::Bool(true)])],
+    );
+    assert!(matches!(bad, Err(VmError::Script { .. })));
+
+    // Reference mode invariance: FinalMask uses old C++ full mask (1 << 3) - 1 == 7, so progress 2 < 7 returns true!
+    let mut ref_env = build_closure_env(ParityMode::Reference, false);
+    let rdef = ref_env.mission.definition();
+    let r_got = call_native(
+        &mut ref_env.world.vm,
+        "WillowGame.MissionDefinition.ShouldGrantAlternateReward",
+        Some(rdef),
+        vec![Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(3), Value::Int(2)])],
+    )
+    .unwrap()
+    .ret;
+    assert_eq!(r_got, Value::Bool(true), "Reference preserves C++ bit-mask formula (2 < 7)");
+
+    // Cyclic NextSet chain refused cleanly in Off with VmError::Script.
+    let mut cyclic = build_closure_env(ParityMode::Off, true);
+    let cdef = cyclic.mission.definition();
+    let c_err = call_native(
+        &mut cyclic.world.vm,
+        "WillowGame.MissionDefinition.ShouldGrantAlternateReward",
+        Some(cdef),
+        vec![Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(3), Value::Int(2)])],
+    );
+    assert!(matches!(c_err, Err(VmError::Script { .. })), "cyclic NextSet chain refused: {c_err:?}");
+}
+
+#[test]
+fn oracle5_end_to_end_notify_pawn_died_registration_and_unregistration() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    let gri = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let tracker = {
+        let cls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Spawn an AI pawn whose CharacterClass.KilledStatID = STAT_TEST.
+    let ai_cls = env.world.vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let ctrl_cls = env.world.vm.find_class("Engine.Controller").unwrap();
+    let cc_cls = env.world.vm.find_class("WillowGame.WillowCharacterClassDefinition").unwrap();
+    let pawn = env.world.vm.space.alloc(ai_cls, "Bandit", None, Origin::Runtime).unwrap();
+    let ctrl = env.world.vm.space.alloc(ctrl_cls, "BanditCtrl", None, Origin::Runtime).unwrap();
+    let cc = env.world.vm.space.alloc(cc_cls, "BanditCC", None, Origin::Runtime).unwrap();
+    let stat = Value::Name(env.world.vm.space.names.intern("STAT_TEST"));
+    let p_stat = env.world.vm.space.prop(cc_cls, "KilledStatID").unwrap();
+    env.world.vm.space.write(cc, PropAddr::scalar(p_stat), stat).unwrap();
+    let p_cc = env.world.vm.space.prop(ctrl_cls, "CharacterClass").unwrap();
+    env.world.vm.space.write(ctrl, PropAddr::scalar(p_cc), Value::Object(Some(cc))).unwrap();
+    let p_ctrl = env.world.vm.space.prop(ai_cls, "Controller").unwrap();
+    env.world.vm.space.write(pawn, PropAddr::scalar(p_ctrl), Value::Object(Some(ctrl))).unwrap();
+
+    // Before accepting mission: multimap empty, killing pawn does nothing.
+    assert!(env.mission.kill_stat_snapshot("STAT_TEST").is_empty());
+    call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.NotifyPawnDied",
+        Some(tracker),
+        vec![
+            Value::Object(Some(pawn)),
+            Value::Object(None),
+            Value::Object(None),
+            Value::Object(None),
+            Value::Object(None),
+            Value::Bool(false),
+        ],
+    )
+    .unwrap();
+    assert_eq!(env.mission.objective_progress("KillStatObj"), 0);
+
+    // Accept mission -> SetA active -> STAT_TEST registered.
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    assert_eq!(env.mission.kill_stat_snapshot("STAT_TEST").len(), 1);
+
+    // Kill via native NotifyPawnDied -> increments KillStatObj!
+    for expected in 1..=3 {
+        call_native(
+            &mut env.world.vm,
+            "WillowGame.MissionTracker.NotifyPawnDied",
+            Some(tracker),
+            vec![
+                Value::Object(Some(pawn)),
+                Value::Object(None),
+                Value::Class(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Bool(false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(env.mission.objective_progress("KillStatObj"), expected);
+    }
+
+    // Complete MaskObj -> SetA finishes and auto-advances to SetB -> STAT_TEST unregistered!
+    env.mission.update_objective(&mut env.world.vm, "MaskObj", 0b011).unwrap();
+    assert_eq!(env.mission.active_set(), "ClosureMission.SetB");
+    assert!(env.mission.kill_stat_snapshot("STAT_TEST").is_empty(), "advancing set unregisters old stat");
+
+    // Reference mode does NOT bind MissionTracker.NotifyPawnDied on MissionScript.
+    let ref_env = build_closure_env(ParityMode::Reference, false);
+    assert!(!ref_env.world.vm.has_native("MissionTracker.NotifyPawnDied(object,object,object,object,object,bool,object)"));
+}
+
+#[test]
+fn item_reward_playthrough_max_level_cap_and_leviathan_telemetry_standin() {
+    // Playthrough max-level cap helper (section 2.5): 50 on playthroughs 0 and 1; UVHM scales with DLC + OP.
+    let op5 = OpLevel::new(5).unwrap();
+    let op10 = OpLevel::new(10).unwrap();
+    let partial = LevelCapUpgrades::NONE.with(LevelCapPack::First).with(LevelCapPack::Second);
+
+    assert_eq!(item_reward_max_level_cap_for(0, LevelCapUpgrades::ALL, op10), 50);
+    assert_eq!(item_reward_max_level_cap_for(1, LevelCapUpgrades::ALL, op10), 50);
+    assert_eq!(item_reward_max_level_cap_for(2, LevelCapUpgrades::NONE, OpLevel::NONE), 50);
+    assert_eq!(item_reward_max_level_cap_for(2, partial, op5), 72, "OP not added without full DLC cap");
+    assert_eq!(item_reward_max_level_cap_for(2, LevelCapUpgrades::ALL, OpLevel::NONE), 80);
+    assert_eq!(item_reward_max_level_cap_for(2, LevelCapUpgrades::ALL, op10), 90);
+
+    // Bridge method reads current playthrough & BalanceState.
+    let mut env = build_closure_env(ParityMode::Off, false);
+    assert_eq!(env.script.item_reward_max_level_cap(&env.world.vm).unwrap(), 50);
+    let gri = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let gri_cls = env.world.vm.space.heap.get(gri).unwrap().class;
+    let p_pt = env.world.vm.space.prop(gri_cls, "CurrentPlaythrough").unwrap();
+    env.world.vm.space.write(gri, PropAddr::scalar(p_pt), Value::Int(1)).unwrap();
+    assert_eq!(env.script.item_reward_max_level_cap(&env.world.vm).unwrap(), 50, "TVHM is 50");
+
+    env.world.vm.space.write(gri, PropAddr::scalar(p_pt), Value::Int(2)).unwrap();
+    let uvhm_snap = BalanceSnapshot::new(
+        Playthrough::UVHM,
+        op5,
+        PlayerCount::SINGLE,
+        ExpLevel::new(80),
+        GameStage(80),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::ALL,
+    )
+    .unwrap();
+    env.world.vm.service::<BalanceState>().unwrap().borrow_mut().snapshot = uvhm_snap;
+    assert_eq!(env.script.item_reward_max_level_cap(&env.world.vm).unwrap(), 85, "UVHM full DLC + OP5 = 85");
+
+    // Hub ruling 2: Leviathan item-spawned telemetry stand-in.
+    // Disabled in Off -> NotYet { NotPorted }.
+    let err = record_item_spawned_telemetry(&mut env.world.vm, MISSION_REWARD_TELEMETRY_SOURCE).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err}");
+
+    // Enable in Off -> logged; duplicate enable -> Registration error.
+    enable_item_spawned_telemetry_no_op(&mut env.world.vm).unwrap();
+    assert_eq!(env.world.vm.log.last().map(String::as_str), Some(ITEM_SPAWNED_TELEMETRY_INPUT));
+    assert!(matches!(enable_item_spawned_telemetry_no_op(&mut env.world.vm), Err(VmError::Registration { .. })));
+
+    // Calling via helper and via native logs ITEM_SPAWNED_TELEMETRY_LINE and succeeds with no gameplay writes.
+    record_item_spawned_telemetry(&mut env.world.vm, MISSION_REWARD_TELEMETRY_SOURCE).unwrap();
+    assert_eq!(env.world.vm.log.last().map(String::as_str), Some(ITEM_SPAWNED_TELEMETRY_LINE));
+
+    let lev_cls = env.world.vm.find_class("WillowGame.WillowLeviathanService").unwrap();
+    let lev = env.world.vm.space.alloc(lev_cls, "Leviathan", None, Origin::Runtime).unwrap();
+    call_native(
+        &mut env.world.vm,
+        "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
+        Some(lev),
+        vec![Value::Object(None), Value::Object(None), Value::Byte(3)],
+    )
+    .unwrap();
+    assert_eq!(env.world.vm.log.last().map(String::as_str), Some(ITEM_SPAWNED_TELEMETRY_LINE));
+
+    // Reference mode refuses enablement and leaves the native unbound.
+    let mut ref_env = build_closure_env(ParityMode::Reference, false);
+    assert!(matches!(
+        enable_item_spawned_telemetry_no_op(&mut ref_env.world.vm),
+        Err(VmError::Registration { .. })
+    ));
+    assert!(matches!(
+        record_item_spawned_telemetry(&mut ref_env.world.vm, MISSION_REWARD_TELEMETRY_SOURCE),
+        Err(VmError::Registration { .. })
+    ));
+}
+
+#[test]
+fn preflight_unloaded_sets_missing_initial_set_and_repeatable_kill_stat_reset() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    let def = env.mission.definition();
+    let gri = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let tracker = {
+        let cls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Complete the repeatable mission, confirm kill-stat multimap cleared on Complete, then restart and verify
+    // STAT_TEST is registered again and credits from 0.
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    assert_eq!(env.mission.kill_stat_snapshot("STAT_TEST").len(), 1);
+    for _ in 0..3 {
+        env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+    }
+    env.mission.update_objective(&mut env.world.vm, "MaskObj", 0b011).unwrap();
+    for _ in 0..3 {
+        env.mission.update_objective(&mut env.world.vm, "FinalCount", 0).unwrap();
+    }
+    env.mission.update_objective(&mut env.world.vm, "FinalMask", 0b111).unwrap();
+    assert_eq!(env.mission.status(), crate::tracker::Status::ReadyToTurnIn);
+    assert!(env.mission.turn_in_mission(&mut env.world.vm).unwrap());
+    assert_eq!(env.mission.status(), crate::tracker::Status::Complete);
+    assert!(env.mission.kill_stat_snapshot("STAT_TEST").is_empty(), "Complete unregisters active sets");
+
+    // Repeatable restart re-activates SetA and re-registers STAT_TEST with fresh zeroed progress.
+    assert!(env.mission.can_start(&DetSet::new(), &env.world.vm).unwrap());
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    assert_eq!(env.mission.status(), crate::tracker::Status::Active);
+    assert_eq!(env.mission.active_set(), "ClosureMission.SetA");
+    assert_eq!(env.mission.objective_progress("KillStatObj"), 0);
+    assert_eq!(env.mission.kill_stat_snapshot("STAT_TEST").len(), 1);
+
+    // ShouldGrantAlternateReward with InitialObjectiveSet == None returns false.
+    let m_cls = env.world.vm.space.heap.get(def).unwrap().class;
+    let p_init = env.world.vm.space.prop(m_cls, "InitialObjectiveSet").unwrap();
+    let saved_init = env.world.vm.space.read(def, PropAddr::scalar(p_init)).unwrap().clone();
+    env.world
+        .vm
+        .space
+        .write(def, PropAddr::scalar(p_init), Value::Object(None))
+        .unwrap();
+    let got = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionDefinition.ShouldGrantAlternateReward",
+        Some(def),
+        vec![Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)])],
+    )
+    .unwrap()
+    .ret;
+    assert_eq!(got, Value::Bool(false), "missing InitialObjectiveSet returns false");
+
+    // Unloaded (slotless stand-in) InitialObjectiveSet refuses with NotYet { NotRead } without loading.
+    let set_cls = env
+        .world
+        .vm
+        .find_class("WillowGame.MissionObjectiveSetDefinition")
+        .unwrap();
+    let cold_set = env
+        .world
+        .vm
+        .space
+        .alloc_stand_in(set_cls, "ColdSet", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    env.world
+        .vm
+        .space
+        .write(def, PropAddr::scalar(p_init), Value::Object(Some(cold_set)))
+        .unwrap();
+    let err = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionDefinition.ShouldGrantAlternateReward",
+        Some(def),
+        vec![Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)])],
+    )
+    .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
+    // Restore InitialObjectiveSet and check GetObjectivesProgress on tracker residency.
+    env.world.vm.space.write(def, PropAddr::scalar(p_init), saved_init).unwrap();
+    let res = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.GetObjectivesProgress",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::array(Vec::new()), Value::Bool(true)],
+    )
+    .unwrap();
+    assert_eq!(
+        res.outs[1],
+        Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)])
+    );
+}

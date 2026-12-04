@@ -77,6 +77,8 @@ use ow_vm::error::VmError;
 
 use crate::dialog::{self, DialogSystem, Line};
 
+pub mod kill_credit;
+
 #[cfg(test)]
 mod tests;
 
@@ -284,6 +286,14 @@ struct Hooks {
     objective: Option<ObjectiveHook>,
 }
 
+/// Pending kickoff record (`MissionTracker.PendingMissionKickoff`, UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingKickoff {
+    pub mission: Option<ObjRef>,
+    pub player: Option<ObjRef>,
+    pub from_activation: bool,
+}
+
 #[derive(Debug, Clone)]
 struct ObjectiveSet {
     path: String,
@@ -294,11 +304,13 @@ struct ObjectiveSet {
     auto_next: bool,
     objectives: Vec<String>,
     objective_paths: Vec<String>,
+    objective_refs: Vec<ObjRef>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Objective {
     path: String,
+    stat_id: String,
     message: String,
     count: i32,
     mask: bool,
@@ -346,6 +358,7 @@ impl Data {
 struct State {
     status: Option<Status>,
     active_set: String,
+    active_sub_sets: Vec<String>,
     progress: DetMap<String, i32>,
     completed_objectives: DetSet<String>,
     completed_sets: DetSet<String>,
@@ -353,7 +366,10 @@ struct State {
     draining: bool,
     kickoff_pending: bool,
     kickoff_from_activation: bool,
+    kickoff_mission: Option<ObjRef>,
+    kickoff_player: Option<ObjRef>,
     heard_kickoff: bool,
+    kill_stats: kill_credit::KillStatMultimap,
     effects: Vec<Effect>,
     now: f64,
     errors: Vec<String>,
@@ -520,6 +536,13 @@ pub fn find_object(vm: &mut Vm, package: &PackageName, path: &str) -> Result<Opt
 fn bits(mask: i32) -> i32 {
     // count_ones of a u32 is at most 32, which fits.
     mask.count_ones() as i32
+}
+
+/// `MissionObjectiveDefinition.TranslateObjectiveCount(Count)` (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`
+/// section 2.5, UNVERIFIED): returns the popcount of the unsigned 32-bit value of `count` when
+/// `bRememberItemsWithinObjective` is set, else `count` unchanged.
+pub fn translate_objective_count(count: i32, remember_items: bool) -> i32 {
+    if remember_items { bits(count) } else { count }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -762,6 +785,7 @@ fn read_set(vm: &mut Vm, d: &mut Data, reference: &Value, object: ObjRef) -> Res
         auto_next: flag(vm, object, "bAutoEnableNextSet", false)?,
         objectives: Vec::new(),
         objective_paths: Vec::new(),
+        objective_refs: Vec::new(),
     };
     if set.name.is_empty() {
         set.name = object_name(vm, object)?;
@@ -777,13 +801,17 @@ fn read_set(vm: &mut Vm, d: &mut Data, reference: &Value, object: ObjRef) -> Res
             let path = ref_path(vm, Some(reference))?;
             set.objectives.push(name.clone());
             set.objective_paths.push(path.clone());
+            set.objective_refs.push(objective);
             let count = match prop(&vm.space, objective, "ObjectiveCount")? {
                 // The C++ `int(count->integer())`.
                 Some(v) => integer32(&v),
                 None => 1,
             };
+            let stat_raw = text_prop(vm, objective, "StatId")?;
+            let stat_id = if kill_credit::is_none_name(&stat_raw) { String::new() } else { stat_raw };
             let parsed = Objective {
                 path,
+                stat_id,
                 message: text_prop(vm, objective, "ProgressMessage")?,
                 count,
                 mask: flag(vm, objective, "bRememberItemsWithinObjective", false)?,
@@ -897,6 +925,78 @@ impl MissionSystem {
         self.inner.state.borrow().kickoff_pending
     }
 
+    /// Pending kickoff record (`MissionTracker.PendingMissionKickoff`, UNVERIFIED), or `None` when none is pending.
+    pub fn pending_kickoff(&self) -> Option<PendingKickoff> {
+        let s = self.inner.state.borrow();
+        s.kickoff_pending.then_some(PendingKickoff {
+            mission: s.kickoff_mission,
+            player: s.kickoff_player,
+            from_activation: s.kickoff_from_activation,
+        })
+    }
+
+    /// Snapshot of currently registered `(StatId, Objective)` entries for `stat_id` (section 2.2, UNVERIFIED).
+    pub fn kill_stat_snapshot(&self, stat_id: &str) -> Vec<kill_credit::KillStatEntry> {
+        self.inner.state.borrow().kill_stats.snapshot(stat_id)
+    }
+
+    /// Active primary and sub-set objectives as `(path, ObjRef)` in deterministic order (used by Off
+    /// `GetObjectivesProgress` and `NotifyPawnDied`).
+    pub(crate) fn active_objective_refs(&self) -> Vec<(String, ObjRef)> {
+        let d = self.data();
+        let s = self.inner.state.borrow();
+        let mut seen = DetSet::new();
+        let mut out = Vec::new();
+        let mut collect = |set_path: &str| {
+            if let Some(set) = d.find_set(set_path) {
+                for (path, &obj) in set.objective_paths.iter().zip(set.objective_refs.iter()) {
+                    if seen.insert(obj) {
+                        out.push((path.clone(), obj));
+                    }
+                }
+            }
+        };
+        if !s.active_set.is_empty() {
+            collect(&s.active_set);
+        }
+        for sub in &s.active_sub_sets {
+            collect(sub);
+        }
+        out
+    }
+
+    /// Whether `obj` can be updated now (`CanUpdateObjective`: mission Active, objective in active primary/sub-set,
+    /// translated progress strictly below `ObjectiveCount`; B1 / section 2.2, UNVERIFIED). Returns its path if so.
+    pub(crate) fn can_update_objective_object(&self, obj: ObjRef) -> Option<String> {
+        if self.status() != Status::Active {
+            return None;
+        }
+        let d = self.data();
+        let s = self.inner.state.borrow();
+        let active_name = |set_path: &str| -> Option<(&str, &str)> {
+            let set = d.find_set(set_path)?;
+            for ((name, path), &r) in set
+                .objectives
+                .iter()
+                .zip(set.objective_paths.iter())
+                .zip(set.objective_refs.iter())
+            {
+                if r == obj {
+                    return Some((name.as_str(), path.as_str()));
+                }
+            }
+            None
+        };
+        let found = active_name(&s.active_set).or_else(|| s.active_sub_sets.iter().find_map(|sub| active_name(sub)));
+        let (name, path) = found?;
+        let objective = d.objectives.get(name)?;
+        if progress_of(d, &s, name) < objective.count {
+            Some(path.to_string())
+        } else {
+            None
+        }
+    }
+
     /// Whether this set (by path) is the active set (collection sets and sub-sets are not modelled).
     pub fn set_active(&self, path: &str) -> bool {
         !path.is_empty() && self.inner.state.borrow().active_set == path
@@ -918,13 +1018,26 @@ impl MissionSystem {
         }
     }
 
-    /// `CanStartMission` (NATIVE_MISSION_SCRIPT_BRIDGE.md, "Availability queries", UNVERIFIED): NotStarted and the
-    /// dependencies met. Failed and the blocked-mission test are not modelled. A Complete mission with `bRepeatable`
-    /// (restarting it is not read): `NotYet` in `ParityMode::Off`; Reference answers the C++ false. The mode is the
-    /// VM's (`vm.parity`, the one source, architecture R3).
+    /// `CanStartMission` (NATIVE_MISSION_SCRIPT_BRIDGE.md; `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section
+    /// 2.4.1, UNVERIFIED): in `ParityMode::Off`, accepts `NotStarted` or `Complete` when `bRepeatable` is true, with
+    /// dependencies met (after a strict read-only, load-free preflight on the mission definition). `Reference` keeps
+    /// the C++ rule (`NotStarted` only, `Complete` returns false even when repeatable).
     pub fn can_start(&self, completed: &DetSet<String>, vm: &Vm) -> Result<bool, MissionError> {
-        if vm.parity == ParityMode::Off && self.data().repeatable && self.status() == Status::Complete {
-            return Err(NotYet::not_read("CanStartMission of a Complete mission with bRepeatable", BRIDGE_RECORD).into());
+        if vm.parity == ParityMode::Off {
+            const WHAT: &str = "MissionTracker.CanStartMission";
+            let def = self.inner.definition;
+            kill_credit::resident(vm, def, WHAT, kill_credit::RECORD)?;
+            let status = self.status();
+            let repeatable = if status == Status::Complete {
+                kill_credit::scalar_bool(vm, def, "bRepeatable", WHAT)?
+            } else {
+                kill_credit::optional_scalar_bool(vm, def, "bRepeatable", WHAT)?.unwrap_or(false)
+            };
+            let _ = kill_credit::optional_scalar_array(vm, def, "Dependencies", WHAT)?;
+            let _ = kill_credit::optional_scalar_array(vm, def, "ObjectiveSetDefs", WHAT)?;
+            let _ = kill_credit::optional_scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
+            let status_ok = status == Status::NotStarted || (status == Status::Complete && repeatable);
+            return Ok(status_ok && self.available(completed, &DetMap::new()));
         }
         Ok(self.status() == Status::NotStarted && self.available(completed, &DetMap::new()))
     }
@@ -1087,9 +1200,56 @@ fn progress_of(d: &Data, state: &State, name: &str) -> i32 {
     let Some(&value) = state.progress.get(name) else {
         return 0;
     };
-    match d.objectives.get(name) {
-        Some(o) if o.mask => bits(value),
-        _ => value,
+    let mask = d.objectives.get(name).is_some_and(|o| o.mask);
+    translate_objective_count(value, mask)
+}
+
+fn register_parsed_set(d: &Data, s: &mut State, set_path: &str) {
+    let Some(set) = d.find_set(set_path) else {
+        return;
+    };
+    for ((name, path), &object) in set
+        .objectives
+        .iter()
+        .zip(set.objective_paths.iter())
+        .zip(set.objective_refs.iter())
+    {
+        if let Some(obj) = d.objectives.get(name)
+            && !obj.stat_id.is_empty()
+        {
+            s.kill_stats.insert(
+                &obj.stat_id,
+                kill_credit::KillStatEntry {
+                    name: name.clone(),
+                    path: path.clone(),
+                    object,
+                },
+            );
+        }
+    }
+}
+
+fn unregister_parsed_set(d: &Data, s: &mut State, set_path: &str) {
+    let Some(set) = d.find_set(set_path) else {
+        return;
+    };
+    for (name, &object) in set.objectives.iter().zip(set.objective_refs.iter()) {
+        if let Some(obj) = d.objectives.get(name)
+            && !obj.stat_id.is_empty()
+        {
+            s.kill_stats.remove(&obj.stat_id, object);
+        }
+    }
+}
+
+fn clear_active_sets_and_stats(d: &Data, s: &mut State) {
+    if !s.active_set.is_empty() {
+        let old = std::mem::take(&mut s.active_set);
+        unregister_parsed_set(d, s, &old);
+    }
+    let old_subs = std::mem::take(&mut s.active_sub_sets);
+    for sub in old_subs {
+        unregister_parsed_set(d, s, &sub);
     }
 }
 
@@ -1266,36 +1426,62 @@ impl MissionSystem {
         }
     }
 
-    /// B4 (UNVERIFIED): ReadyToTurnIn only from Active, Complete only from ReadyToTurnIn; every accepted change fires
+    /// B4 (UNVERIFIED): ReadyToTurnIn only from Active, Complete only from ReadyToTurnIn; in `ParityMode::Off`, Active
+    /// also accepts `Complete` when `bRepeatable` is true (clearing active sets, stat listeners and progress before
+    /// reactivating; `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.1). Every accepted change fires
     /// `Default` with id 6 + the status number. Inside the branch, in order: the state, the script hook
-    /// (`UpdateMissionStatus`), the pending kickoff record (Active), the status effect, the lent weapon (granted inside
+    /// (`UpdateMissionStatus`), the pending kickoff record (Active; in Off a `bPlotCritical` mission unconditionally
+    /// overwrites any pending kickoff record, section 2.4.2), the status effect, the lent weapon (granted inside
     /// Active, removed inside Complete: observed in the real game, FIRE_MISSION_GOLDEN_TRACE.md lane L2), the
     /// observers, the event.
     fn set_status(&self, vm: &mut Vm, status: Status) -> Result<bool, MissionError> {
+        // Off-only write-free, load-free preflight before any mutation (section 4.1(1)/(2)).
+        let (off_repeatable, off_plot_critical) = if vm.parity == ParityMode::Off && status == Status::Active {
+            const WHAT: &str = "MissionTracker.SetMissionStatus";
+            let def = self.inner.definition;
+            kill_credit::resident(vm, def, WHAT, kill_credit::RECORD)?;
+            let (cur, pending) = {
+                let s = self.inner.state.borrow();
+                (s.status.unwrap_or(Status::NotStarted), s.kickoff_pending)
+            };
+            let rep = if cur == Status::Complete {
+                kill_credit::scalar_bool(vm, def, "bRepeatable", WHAT)?
+            } else {
+                kill_credit::optional_scalar_bool(vm, def, "bRepeatable", WHAT)?.unwrap_or(false)
+            };
+            let plot = if pending {
+                kill_credit::scalar_bool(vm, def, "bPlotCritical", WHAT)?
+            } else {
+                kill_credit::optional_scalar_bool(vm, def, "bPlotCritical", WHAT)?.unwrap_or(false)
+            };
+            (rep, plot)
+        } else {
+            (self.inner.data.repeatable, self.inner.data.plot_critical)
+        };
         {
             let mut s = self.inner.state.borrow_mut();
             let current = s.status.unwrap_or(Status::NotStarted);
-            let allowed = matches!(
-                (status, current),
-                (Status::Active, Status::NotStarted)
-                    | (Status::ReadyToTurnIn, Status::Active)
-                    | (Status::Complete, Status::ReadyToTurnIn)
-            );
+            let repeatable_restart =
+                vm.parity == ParityMode::Off && status == Status::Active && current == Status::Complete && off_repeatable;
+            let allowed = repeatable_restart
+                || matches!(
+                    (status, current),
+                    (Status::Active, Status::NotStarted)
+                        | (Status::ReadyToTurnIn, Status::Active)
+                        | (Status::Complete, Status::ReadyToTurnIn)
+                );
             if !allowed {
                 return Ok(false);
             }
-            // Rules neither side models, decided before anything changes (Off mode; Reference keeps the C++).
-            if vm.parity == ParityMode::Off {
-                let d = &self.inner.data;
-                if status == Status::Active && d.plot_critical && s.kickoff_pending {
-                    return Err(
-                        NotYet::not_read("a plot-critical mission overwriting a pending kickoff record", RECORD).into()
-                    );
-                }
+            if repeatable_restart {
+                clear_active_sets_and_stats(&self.inner.data, &mut s);
+                s.progress.clear();
+                s.completed_objectives.clear();
+                s.completed_sets.clear();
             }
             s.status = Some(status);
             if status == Status::Complete {
-                s.active_set.clear();
+                clear_active_sets_and_stats(&self.inner.data, &mut s);
             }
         }
         self.update_tracked_mission()?;
@@ -1303,12 +1489,16 @@ impl MissionSystem {
             f(vm, status.number())?;
         }
         {
-            // SetActiveMission(mission, fromActivation): a record only when the kickoff was not heard and none is
-            // pending.
+            // SetActiveMission(mission, fromActivation): in Off, a bPlotCritical mission unconditionally overwrites
+            // any existing PendingMissionKickoff; non-plot-critical only writes when empty (section 2.4.2).
+            // Reference keeps the C++ rule (write only when none is pending).
             let mut s = self.inner.state.borrow_mut();
-            if status == Status::Active && !s.heard_kickoff && !s.kickoff_pending {
+            let overwrite = vm.parity == ParityMode::Off && off_plot_critical;
+            if status == Status::Active && !s.heard_kickoff && (!s.kickoff_pending || overwrite) {
                 s.kickoff_pending = true;
                 s.kickoff_from_activation = true;
+                s.kickoff_mission = Some(self.inner.definition);
+                s.kickoff_player = None;
             }
         }
         self.emit(EffectKind::StatusChanged, status.name().to_string(), String::new(), String::new());
@@ -1333,6 +1523,81 @@ impl MissionSystem {
         self.notify(vm, Notification::StatusChanged)?;
         self.fire(vm, "Default", link::STATUS_BASE + i32::from(status.number()))?;
         Ok(true)
+    }
+
+    /// `MissionTracker.SetActiveMission(Mission, bFromActivation, ActivatingPlayer)` pending-kickoff record rule in
+    /// `ParityMode::Off` (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.2 / 4.1(2), UNVERIFIED).
+    ///
+    /// Write-free, load-free preflight checks `mission` residency and scalar `bPlotCritical` (`Bool`, `array_dim == 1`).
+    /// When `heard_kickoff` is false and the tracker status is not `NotStarted`, a `bPlotCritical` mission
+    /// unconditionally overwrites `PendingMissionKickoff`, whereas a non-plot-critical mission only writes when the
+    /// pending slot is empty. Returns `true` when `PendingMissionKickoff` was written. `Reference` is a no-op.
+    pub fn set_active_mission(
+        &self,
+        vm: &Vm,
+        mission: Option<ObjRef>,
+        from_activation: bool,
+        activating_player: Option<ObjRef>,
+    ) -> Result<bool, MissionError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(false);
+        }
+        let Some(mission_obj) = mission else {
+            return Ok(false);
+        };
+        const WHAT: &str = "MissionTracker.SetActiveMission";
+        kill_credit::resident(vm, mission_obj, WHAT, kill_credit::RECORD)?;
+        let plot_critical = kill_credit::scalar_bool(vm, mission_obj, "bPlotCritical", WHAT)?;
+        let mut s = self.inner.state.borrow_mut();
+        let status = s.status.unwrap_or(Status::NotStarted);
+        if status == Status::NotStarted || s.heard_kickoff {
+            return Ok(false);
+        }
+        if !plot_critical && s.kickoff_pending {
+            return Ok(false);
+        }
+        s.kickoff_pending = true;
+        s.kickoff_mission = Some(mission_obj);
+        s.kickoff_player = activating_player;
+        s.kickoff_from_activation = from_activation;
+        Ok(true)
+    }
+
+    /// `MissionTracker.NotifyPawnDied` in `ParityMode::Off` (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections
+    /// 2.2, 2.3 and 4.1(5), UNVERIFIED): runs a strict write-free, load-free preflight over `DefendMissions`, the dead
+    /// pawn's `MissionObjectiveToUpdateOnDeath`, `CharacterClass.KilledStatID`, `Allegiance.AllegianceKilledStat`, and
+    /// `KillRestrictions`, then enqueues every passing objective update with bit 0. Returns the number of enqueued
+    /// updates. `Reference` is a no-op.
+    pub fn notify_pawn_died(
+        &self,
+        vm: &mut Vm,
+        tracker_obj: ObjRef,
+        event: &kill_credit::KillEvent,
+    ) -> Result<usize, MissionError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(0);
+        }
+        self.usable()?;
+        let multimap = self.inner.state.borrow().kill_stats.clone();
+        let planned = kill_credit::plan_pawn_died(
+            vm,
+            tracker_obj,
+            &multimap,
+            |obj| self.can_update_objective_object(obj),
+            event,
+        )?;
+        let before = ow_world::pools::Counters::read(vm);
+        let mut count = 0usize;
+        for path in planned {
+            let step = self.update_objective_by_path(vm, &path, 0).map_err(|e| match e {
+                BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_counted_writes(vm, before, v)),
+                other => other,
+            })?;
+            if step {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     /// B3 (UNVERIFIED): only the active set's `NextSet`, or the initial set while no set is active; anything else is
@@ -1374,7 +1639,16 @@ impl MissionSystem {
                 .push(format!("unsupported objective set class {} ({})", set.cls, set.name));
             return Ok(false);
         }
-        self.inner.state.borrow_mut().active_set = path.to_string();
+        {
+            let mut s = self.inner.state.borrow_mut();
+            if vm.parity == ParityMode::Off {
+                clear_active_sets_and_stats(d, &mut s);
+                s.active_set = path.to_string();
+                register_parsed_set(d, &mut s, path);
+            } else {
+                s.active_set = path.to_string();
+            }
+        }
         self.emit(EffectKind::ObjectiveSetActive, set.name.clone(), String::new(), String::new());
         self.notify(vm, Notification::ObjectiveSetChanged)?;
         self.fire(vm, &set.name, link::SET_ACTIVATED)?;
@@ -1453,6 +1727,8 @@ impl MissionSystem {
             let mut s = self.inner.state.borrow_mut();
             s.heard_kickoff = true;
             s.kickoff_pending = false;
+            s.kickoff_mission = None;
+            s.kickoff_player = None;
         }
         self.collect();
         Ok(true)
@@ -1629,6 +1905,8 @@ impl MissionSystem {
             let mut s = self.inner.state.borrow_mut();
             s.heard_kickoff = true;
             s.kickoff_pending = false;
+            s.kickoff_mission = None;
+            s.kickoff_player = None;
         }
         // The dialog clock follows the kernel's time (its time hook), or the frame's without a provider (the C++).
         if self.inner.has_provider {
@@ -1731,11 +2009,18 @@ impl MissionSystem {
         }
         let mut s = self.inner.state.borrow_mut();
         s.status = Some(status);
-        s.active_set = active;
+        s.active_set = active.clone();
+        s.active_sub_sets.clear();
+        s.kill_stats.clear();
+        if status == Status::Active && !active.is_empty() {
+            register_parsed_set(d, &mut s, &active);
+        }
         s.completed_objectives = objectives;
         s.completed_sets = sets;
         s.progress = progress;
         s.kickoff_pending = false;
+        s.kickoff_mission = None;
+        s.kickoff_player = None;
         s.heard_kickoff = status != Status::NotStarted;
         drop(s);
         // The C++ updateTrackedMission; a dialog in use (no path) leaves the floor as it was.

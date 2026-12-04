@@ -1,0 +1,73 @@
+## 2026-12-04: Implement mission kill-credit, `ow-mission` `NotRead` closures, and reward telemetry stand-in in Off
+
+AI-assisted (Antigravity / Gemini 4 Neon). Clean-room implementation (`IMPL-MISSION-KILL-CREDIT-AND-CLOSURES`)
+strictly inside `crates/ow-mission/` from `docs/verification/NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` (PR #851,
+decision `2026-12-04-29`, sections 2 and 4) alone; no decompiler or raw analysis files were read. `ParityMode::Reference`
+is unchanged. **Every implemented rule remains `UNVERIFIED` in the running game.**
+
+### Context
+
+The Phase 4 Sanctuary and Maya vertical slice had five remaining `ow-mission` `NotRead` / kill-credit gaps recorded in
+`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`:
+
+1. `MissionTracker` kill-stat multimap `(StatId, Objective)` lifecycle and `MissionTracker.NotifyPawnDied` with full
+   `KillRestrictions` (`DamageCauserType`, `DamageType`, critical flags, `HitRegionName`, `bMissionWeapon`).
+2. `MissionTracker.CanStartMission` and `SetMissionStatus(..., Active)` accepting `Complete` repeatable missions.
+3. `MissionTracker.SetActiveMission` letting `bPlotCritical` missions unconditionally overwrite
+   `PendingMissionKickoff`.
+4. `MissionTracker.GetObjectivesProgress` with the reset flag true calling `IsMissionObjectiveComplete` (with
+   `TranslateObjectiveCount`) and zeroing incomplete active `bAllOrNothing` slots.
+5. `MissionDefinition.ShouldGrantAlternateReward` using `TranslateObjectiveCount(ObjectiveCount)`, plus
+   `MissionDefinition.GetItemRewardsForPlayer` playthrough max-level cap (50 on playthroughs 0/1) and explicit opt-in
+   headless Off telemetry stand-in for `WillowLeviathanService` item-spawned telemetry (Hub ruling 2 in `2026-12-04-29`).
+
+### Decision
+
+Implement all five items in `ParityMode::Off` only, keeping `ParityMode::Reference` unchanged and every preflight
+strictly read-only and load-free (`array_dim == 1` scalar checks, residency checks without lazy loads, finite float
+checks):
+
+- **`crates/ow-mission/src/tracker/kill_credit.rs`:** adds `KillStatMultimap` and `SetStatLifecycle` (primary,
+  collection sub-sets capped at 4 with `advance_sub_set`, and `MissionObjectiveSetBranchingDefinition`
+  `BranchedObjectiveDefinitions` symmetric register/unregister), `classify_damage_causer` (including swapped
+  `WT_SMG` -> 5 and `WT_AssaultRifle` -> 3, `WillowDamageArea` owner promotion, projectile types, vehicle/turret
+  weapons, `WillowDmgSource_Melee` override 10, and minion `PlayerMaster` override 11), `passes_kill_restrictions`
+  (all five clauses including `bMissionWeapon` Cases A, B with fitted `OffHandWeapon`, and C), and read-only
+  `plan_pawn_died` (leaving non-empty `DefendMissions` as `NotYet { NotPorted }`).
+- **`crates/ow-mission/src/tracker.rs`:** wires the kill-stat multimap into set activation/completion/repeatable
+  reset/restore; adds `translate_objective_count`; closes the `bRepeatable` `Complete` `NotRead` in `can_start` and
+  `set_status` (clearing active sets, stat listeners, progress, completed objectives, and completed sets before
+  reactivating); closes the `bPlotCritical` pending-kickoff `NotRead` in `set_status` and adds `set_active_mission`
+  and `notify_pawn_died`.
+- **`crates/ow-mission/src/bridge.rs`:** closes `GetObjectivesProgress`'s `bAllOrNothing` reset-flag `NotRead` with
+  load-free active-objective preflight and `check_out`; updates `ShouldGrantAlternateReward` in Off to walk `NextSet`
+  load-free (refusing cycles cleanly) and compare against `TranslateObjectiveCount(ObjectiveCount)`; adds
+  `item_reward_max_level_cap_for` / `MissionScript::item_reward_max_level_cap` (50 on playthroughs 0 and 1, UVHM DLC +
+  OP cap on playthrough 2) and the explicit opt-in Off-only `ItemSpawnedTelemetryNoOp` /
+  `enable_item_spawned_telemetry_no_op` / `record_item_spawned_telemetry` stand-in (Hub ruling 2, refused in
+  `Reference`, logged when enabled); binds `MissionTracker.NotifyPawnDied` and
+  `WillowLeviathanService.RecordItemSpawnedEventForPlayer` in Off when declared and unbound (using
+  `is_bound_unaudited` so existing `ow-combat` worlds keep first-wins without a duplicate error or shadow); adds finite
+  float checks in Off `GetCurrencyReward`.
+- **`crates/ow-mission/src/tracker/kill_credit_tests.rs`, `tracker/tests.rs`, `bridge/tests.rs`:** updates the three
+  closed `NotRead` tests and adds synthetic unit tests covering section 4 test oracles 1–5, preflight/residency/scalar
+  `array_dim == 1`/finite checks, playthrough cap, Hub ruling 2 telemetry stand-in, and `Reference` invariance.
+
+### Verification
+
+- Automated synthetic checks only (no live `bl-sdk` session run; every rule remains `UNVERIFIED` in game):
+  - `cargo build --workspace -j 8` (0 warnings)
+  - `cargo test --workspace -j 8 --no-fail-fast`
+  - `python tests/crate_edges_test.py`
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`
+  - Zero CR bytes verified across all touched files.
+
+### Open items
+
+- Every rule awaits live `bl-sdk` confirmation against the running game (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`
+  section 5), especially `OffHandWeapon` in Case B, Case C's immediate return without a balance check, and bitmask
+  `ShouldGrantAlternateReward`.
+- Removing `ow-combat/src/death.rs`'s placeholder `MissionTracker.NotifyPawnDied` binding (or wiring `ow-mission`'s
+  binding ahead of `ow-combat`) is deferred to a follow-up integration lane outside this `ow-mission`-only scope.
+- `DefendMissions` handling in `NotifyPawnDied` and item-reward balance generation / pool rolls (`LOOT_LAYER`) remain
+  typed `NotYet`.
