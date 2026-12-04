@@ -1,4 +1,4 @@
-//! Owner: lane IMPL-NOTIFY-SKILL-EVENT-OFF (decision 2026-12-04-NNN). `SkillEffectManager.NotifySkillEvent` in
+//! Owner: lane IMPL-NOTIFY-SKILL-EVENT-OFF (decision 2026-12-04-06). `SkillEffectManager.NotifySkillEvent` in
 //! `ParityMode::Off`. AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! **Clean room.** Implemented from `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` (#823) section 5
