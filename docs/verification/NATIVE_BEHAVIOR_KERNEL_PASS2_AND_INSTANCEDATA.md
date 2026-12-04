@@ -1,7 +1,7 @@
 # Behavior kernel pass 2, `IInstanceData`, `RunBehaviors` callers, and pawn providers (2026-12-04)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-BEHAVIOR-KERNEL-PASS2-AND-INSTANCEDATA (decision
-`2026-12-04-NNN`, placeholder pending hub numbering), analyst half of the clean room: **another lane implements this
+`2026-12-04-48`), analyst half of the clean room: **another lane implements this
 note.** Docs only: zero production code edits; `ParityMode::Reference` unchanged. Raw output stays under ignored
 `local/analysis/behpass2/`. Written in our own words: no decompiler output, pseudo-code, addresses, byte offsets,
 struct widths, alignments, vtable indices, cross-reference counts, or listing structure. **Every rule here is
@@ -187,7 +187,7 @@ This settles `NATIVE_BEHAVIOR_KERNEL_PASS2.md` open question 3 ("the per-instanc
     step fails (no kernel, unresolvable consumer, or no `IMissionObjective`), returns **false** immediately.
   - Otherwise evaluates the shared mission/objective verdict (passing `Bit = 0` when not per-instance) and returns it.
 
-### 2.5 Waypoint hooks (`bCreateWaypoint`, UNVERIFIED) and Proposed Hub Ruling R1
+### 2.5 Waypoint hooks (`bCreateWaypoint`, UNVERIFIED) and Approved Hub Ruling R1
 
 This settles `NATIVE_BEHAVIOR_KERNEL_PASS2.md` open question 3 ("the waypoint hooks' own work") and `pass2.rs:340`.
 All three hooks on `BehaviorSequenceEnableByMission` run only on non-client net modes (`NetMode != NM_Client`) when
@@ -210,15 +210,14 @@ All three hooks on `BehaviorSequenceEnableByMission` run only on non-client net 
   `Actor.Components` for an existing `MissionObjectiveWaypointComponent` matching `LinkedObjective`; if none is
   present, calls `CreateWaypoint(actor)`.
 
-**Proposed Hub Ruling R1 (pending Hub approval; extends `2026-12-04-05`, `ParityMode::Off` only, `Reference`
-unchanged):** `MissionObjectiveWaypointComponent` is a HUD/compass presentation marker, and none of the three
-`bCreateWaypoint` hooks can ever veto sequence enable/disable or change mission/objective state. In headless
-`ParityMode::Off`, **approve skipping `MissionObjectiveWaypointComponent` creation, registration, and destruction in
-`BeforeEnable` / `BeforeDisable` / `AlreadyEnabled`**, logging each skipped waypoint hook as a presentation stand-in
-under `2026-12-04-05` (with an explicit opt-out or `LayerAbsent` when presentation stand-ins are disabled). This
-unblocks sequences with `bCreateWaypoint == true` (such as the Fire target dummy's `FireDamage`, `AmpDamage`, and
-`Slagged` sequences) without constructing HUD waypoint components. Until Hub approves R1, keep `bCreateWaypoint`
-refusal on state changes in `Off`.
+**Hub Ruling R1 (approved 2026-12-04, decision `2026-12-04-48`; extends `2026-12-04-05`, `ParityMode::Off` only,
+`Reference` unchanged, UNVERIFIED):** `MissionObjectiveWaypointComponent` is a HUD/compass presentation marker, and
+none of the three `bCreateWaypoint` hooks can ever veto sequence enable/disable or change mission/objective state.
+In headless `ParityMode::Off`, skipping `MissionObjectiveWaypointComponent` creation, registration, and destruction
+in `BeforeEnable` / `BeforeDisable` / `AlreadyEnabled` is approved when presentation stand-ins are enabled, logging
+each skipped waypoint hook as a presentation stand-in under `2026-12-04-05` (and returning `NotYet::LayerAbsent`
+when presentation stand-ins are disabled). This unblocks sequences with `bCreateWaypoint == true` (such as the Fire
+target dummy's `FireDamage`, `AmpDamage`, and `Slagged` sequences) without constructing HUD waypoint components.
 
 ### 2.6 `WorldInfo == None`, running providers, and complete `pass2.rs` disposition
 
@@ -245,7 +244,7 @@ refusal on state changes in `Off`.
 | `:360` | Linked record whose provider is lent out / running | **Settled (§2.6):** port borrow artifact; keep sequence activation bits readable/writable on `Process` during execution |
 | `:399` (`other_condition`) | Non-`BehaviorSequenceEnableByMission` condition class | **Settled (§2.1–2.3):** implement base `BehaviorSequenceCustomEnableCondition` and `BehaviorSequenceEnableByMultipleConditions`; keep `NotRead` only for unexpected synthetic/unrecognized subclasses |
 | `:299` (`PER_INSTANCE`) | `LinkedObjective.bRememberItemsWithinObjective` | **Settled (§2.4):** implement `IMissionObjective.GetObjectiveBit()` + `IsObjectiveBitSet` per-record verdict |
-| `:340` (`WAYPOINT`) | `bCreateWaypoint` state transition | **Settled (§2.5):** pure HUD waypoint hook, never vetoes; close via **Proposed Hub Ruling R1** (presentation stand-in under `2026-12-04-05`) |
+| `:340` (`WAYPOINT`) | `bCreateWaypoint` state transition | **Settled (§2.5):** pure HUD waypoint hook, never vetoes; close via **Approved Hub Ruling R1 (`2026-12-04-48`)** (presentation stand-in under `2026-12-04-05`) |
 
 ## 3. Out-of-kernel runner, `Engine.IInstanceData`, anim events, and `CanPlayBehaviorData` (`run.rs`)
 
@@ -548,12 +547,11 @@ in the running game until live checks confirm them.
      `GetObjectiveBit()` (or for write-free preflight, validate that `GetObjectiveBit` is loaded and on the read-only
      stock `WillowInteractiveObject` / `WillowUsableItem` body returning `ObjectiveBit`, or execute during commit with
      partial-writes marking on refusal).
-3. **Waypoints (`bCreateWaypoint`) — subject to Hub Ruling R1:**
-   - Once R1 is approved by the Hub: when `bCreateWaypoint` is true and presentation stand-ins are enabled in headless
-     `Off`, skip `MissionObjectiveWaypointComponent` creation, registration, and destruction, and log each skipped hook
-     as a presentation stand-in (`2026-12-04-05`). When presentation stand-ins are disabled, return
-     `NotYet::LayerAbsent` ("HUD waypoint components").
-   - Before R1 approval: retain the existing `bCreateWaypoint` `NotYet::NotRead` on state transitions.
+3. **Waypoints (`bCreateWaypoint`, approved Hub Ruling R1, decision `2026-12-04-48`):**
+   - When `bCreateWaypoint` is true and presentation stand-ins are enabled in headless `Off`, skip
+     `MissionObjectiveWaypointComponent` creation, registration, and destruction, and log each skipped hook as a
+     presentation stand-in (`2026-12-04-05`). When presentation stand-ins are disabled, return `NotYet::LayerAbsent`
+     ("HUD waypoint components").
 4. **Re-entrant running provider (`linked_states`) and `WorldInfo == None`:**
    - Keep per-sequence activation flags on `Process` outside the lent-out execution handle so `linked_states` and
      enable/disable never fail because a provider is running.

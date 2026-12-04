@@ -50,11 +50,10 @@ only: no code, no dependency, and no bounds check changed.
     registration on one consumer is idempotent (consumes a deferred registration if pending, else no-op); recorded
     `ProcessReplicatedBehaviorConsumerState` deterministic bit-index (`0..31` / `32`) apply step and suspension toggle;
     confirmed `DefaultHitRegion` list membership and `StanceTypeDefinition.GetBehaviorProviderDefinition` directly.
-- **Proposed Hub ruling (pending approval; Off only, `Reference` unchanged, UNVERIFIED):**
+- **Hub ruling approved (2026-12-04, decision `2026-12-04-48`, Off only, `Reference` unchanged, UNVERIFIED):**
   - **R1 (extending `2026-12-04-05`):** allow skipping `MissionObjectiveWaypointComponent` creation, registration, and
     destruction in `BehaviorSequenceEnableByMission`'s `bCreateWaypoint` hooks under headless `ParityMode::Off`
     (logged as a presentation stand-in; `LayerAbsent` when presentation stand-ins are disabled), since waypoints are
     HUD markers and never veto sequence activation.
 - **Verification:** `git diff --check origin/main..HEAD`, `python -I -S tools/leak_gate.py --range origin/main..HEAD`,
-  and `python tools/decisions_index.py --check --baseline origin/main` (tested with temporary number `99`, restored to
-  `NNN` placeholder for hub numbering).
+  and `python tools/decisions_index.py --check --baseline origin/main` (verified under final number `2026-12-04-48`).
