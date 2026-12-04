@@ -968,6 +968,57 @@ fn a_failed_run_leaves_the_shared_definition_as_it_was() {
     );
 }
 
+/// Review r2 of #826 (MED 4): if a behavior handler panics after `bind_context_inputs`, temporary `BehaviorContextData`
+/// writes on the shared behavior definition are restored on unwind just as on a typed error.
+#[test]
+fn a_panicking_behavior_restores_its_context_inputs_on_unwind() {
+    let mut env = Env::of(&variables_spec("BVAR_Int"));
+    let mut p = env.provider("P");
+    let pawn = toy_object(&mut env, "Pawn");
+    let object = p.behaviors("S")[0].object;
+    let class = env.vm.space.heap.get(object).unwrap().class;
+    let ctx = PropAddr::scalar(env.vm.space.prop(class, "Ctx").unwrap());
+    let cooked = env.vm.space.read(object, ctx).unwrap().clone();
+    assert_eq!(
+        env.vm.defs.origin(object, ctx),
+        ow_defs::overlay::ValueOrigin::Cooked
+    );
+
+    let seen = Rc::new(Cell::new(false));
+    let sink = seen.clone();
+    p.handle(
+        "WillowGame.Behavior_ToyInputs",
+        Handler::run(move |vm, p, id, _| {
+            let o = p.behavior(id).object;
+            let val = provider::property(&vm.space, o, "Ctx")?.unwrap();
+            sink.set(
+                provider::field(&vm.space, &val, "ContextObject") != Some(&Value::Object(None)),
+            );
+            panic!("simulated behavior panic after bind_context_inputs");
+        }),
+    );
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = p.fire_event(&mut env.vm, "Go", &DetMap::new(), -1, &[None, Some(pawn)]);
+    }));
+    assert!(caught.is_err(), "handler panic must propagate");
+    assert!(seen.get(), "the handler ran with ContextObject bound");
+    assert_eq!(
+        env.vm.space.read(object, ctx).unwrap(),
+        &cooked,
+        "shared behavior definition restored to cooked value on unwind"
+    );
+    assert_eq!(
+        env.vm.defs.origin(object, ctx),
+        ow_defs::overlay::ValueOrigin::Cooked
+    );
+
+    // Subsequent normal execution still works cleanly.
+    p.report_at_boundary("WillowGame.Behavior_ToyInputs", None, Vec::new());
+    p.fire_event(&mut env.vm, "Go", &DetMap::new(), -1, &[None, Some(pawn)])
+        .unwrap();
+}
+
 #[test]
 fn a_failed_disabled_event_leaves_the_sequence_enabled() {
     let mut env = Env::of(&enabling());

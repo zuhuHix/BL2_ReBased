@@ -1530,18 +1530,21 @@ fn a_caught_panic_during_nested_reentry_restores_provider_and_collector_frames()
     settled(&vm, 2);
 }
 
-/// Review r1 of #826, item 3: `set_sequence` in `Off` marks any `NotYet` escaping after a committed sequence bit or
-/// callback write with `after_partial_writes` (preserving committed state and original `Missing` kind), leaves a clean
-/// pre-write `NotYet` unmarked, and causes `Run::apply` to latch its sticky stop.
+/// Review r1 (item 3) and r2 (MED 1) of #826: `set_sequence` in `Off` marks any `NotYet` escaping after a committed
+/// provider mutation (including a consumed event trigger count on a failed disable), sequence bit, or callback write
+/// with `after_partial_writes` (preserving committed state and original `Missing` kind), and causes `Run::apply` to
+/// latch its sticky stop so a retry cannot skip a `MaxTriggerCount = 1` event.
 #[test]
 fn set_sequence_marks_not_yet_after_committed_bit_or_callback_write_and_stops_run() {
     use ow_behavior::registry::{Handler, register};
     use packages::{Seq, Spec, beh, ev, install, provider_package};
 
+    let mut main_disable = ev("OnBehaviorSequenceDisabled", (0, 1));
+    main_disable.max = Some(1);
     let main_seq = Seq {
         name: "Main",
         enabled_on_spawn: Some(true),
-        events: vec![ev("OnBehaviorSequenceDisabled", (0, 1))],
+        events: vec![main_disable],
         behaviors: vec![beh("Dis", "Behavior_ToySame", (0, 0))],
         links: vec![(0, -1, 0.0)],
         ..Seq::default()
@@ -1605,15 +1608,37 @@ fn set_sequence_marks_not_yet_after_committed_bit_or_callback_write_and_stops_ru
     // Warm up provider creation with a no-op sequence name so `Main` starts enabled and `Aux` disabled.
     assert!(!set_sequence(&mut vm, pawn, "NoSuch", true).unwrap());
 
-    // 1. Clean pre-write NotYet on disable (no bit flipped, no heap write): NOT marked partial writes.
-    let clean = set_sequence(&mut vm, pawn, "Main", false).unwrap_err();
+    // 1. Failed disable that consumed an event trigger count (no bit flipped, no heap write): MUST be marked
+    // partial writes because provider state mutated (trigger_count 0 -> 1 on a MaxTriggerCount=1 event).
+    let after_trigger = set_sequence(&mut vm, pawn, "Main", false).unwrap_err();
     assert!(
-        matches!(&clean, VmError::NotYet(n) if matches!(n.missing, ow_core::Missing::NotRead) && !ow_core::notyet::is_partial_writes(&n.what)),
-        "{clean:?}"
+        matches!(&after_trigger, VmError::NotYet(n) if matches!(n.missing, ow_core::Missing::NotRead) && ow_core::notyet::is_partial_writes(&n.what)),
+        "{after_trigger:?}"
     );
-    assert!(providers(&vm).unwrap().borrow().held[&(pawn, Which::Class)].provider.as_ref().unwrap().sequence_enabled("Main"));
+    {
+        let service = providers(&vm).unwrap();
+        let s = service.borrow();
+        let p = s.held[&(pawn, Which::Class)].provider.as_ref().unwrap();
+        assert!(p.sequence_enabled("Main"), "Main remains enabled after failed disable");
+        assert_eq!(p.event_trigger_count("OnBehaviorSequenceDisabled"), 1);
+    }
 
-    // 2. Callback heap write before NotYet on disable: marked partial writes, write preserved, Main still enabled.
+    // 2. Callback heap write before NotYet on disable (fresh provider where MaxTriggerCount is not yet spent):
+    // marked partial writes, heap write preserved, Main still enabled.
+    {
+        let seq_data = {
+            let service = providers(&vm).unwrap();
+            service.borrow().held[&(pawn, Which::Class)]
+                .provider
+                .as_ref()
+                .unwrap()
+                .data()
+                .clone()
+        };
+        let service = providers(&vm).unwrap();
+        service.borrow_mut().held.get_mut(&(pawn, Which::Class)).unwrap().provider =
+            Some(Box::new(Provider::from_data(seq_data)));
+    }
     write_before_fail.set(true);
     let after_write = set_sequence(&mut vm, pawn, "Main", false).unwrap_err();
     assert!(
@@ -1632,17 +1657,59 @@ fn set_sequence_marks_not_yet_after_committed_bit_or_callback_write_and_stops_ru
     assert!(providers(&vm).unwrap().borrow().held[&(pawn, Which::Class)].provider.as_ref().unwrap().sequence_enabled("Aux"));
     settled(&vm, 1);
 
-    // 4. End-to-end Run::apply latches sticky_stop on a set_sequence NotYet after partial writes and blocks later steps.
-    let (mut run, _run_dir) = fresh(ParityMode::Off);
-    run.apply("spawn:ToyPawns/Pawn_Armored:4");
-    let spawned = run.pawns[0].enemy.pawn;
-    // Give the spawned pawn a synthetic class provider whose OnBehaviorSequenceEnabled refuses NotYet(NotRead) after
-    // setting `Aux` to true, wired via a fresh provider directly in `Providers.held`.
+    // 4. End-to-end Run::apply latches sticky_stop on a failed disable that consumed a MaxTriggerCount=1 event, so a
+    // retry cannot skip the disabled event and clear `Main`.
     let seq_data = {
         let service = providers(&vm).unwrap();
         let s = service.borrow();
         s.held[&(pawn, Which::Class)].provider.as_ref().unwrap().data().clone()
     };
+    {
+        let (mut run, _run_dir) = fresh(ParityMode::Off);
+        run.apply("spawn:ToyPawns/Pawn_Armored:4");
+        let spawned = run.pawns[0].enemy.pawn;
+        let mut run_provider = Provider::from_data(seq_data.clone());
+        run_provider.handle(
+            "WillowGame.Behavior_ToySame",
+            Handler::run(|_, _, _, _| Err(BehaviorError::Vm(NotYet::not_read("disable stop", "test").into()))),
+        );
+        providers(&run.world().vm).unwrap().borrow_mut().held.insert(
+            (spawned, Which::Class),
+            Held {
+                provider: Some(Box::new(run_provider)),
+                reported: 0,
+                active: 0,
+            },
+        );
+        run.apply("sequence:0:Main:off");
+        match run.sticky_stop() {
+            Some(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, ow_core::Missing::NotRead);
+                assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+            }
+            other => panic!("expected sticky NotYet(NotRead) after failed disable, got {other:?}"),
+        }
+        // Retry must be blocked by sticky_stop rather than skipping the exhausted MaxTriggerCount=1 event.
+        run.apply("sequence:0:Main:off");
+        assert!(
+            run.results.last().unwrap().contains("stopped after partial writes"),
+            "retry blocked by sticky stop: {:?}",
+            run.results.last().unwrap()
+        );
+        assert!(
+            providers(&run.world().vm).unwrap().borrow().held[&(spawned, Which::Class)]
+                .provider
+                .as_ref()
+                .unwrap()
+                .sequence_enabled("Main"),
+            "Main stays enabled because sticky_stop blocked the retry"
+        );
+    }
+
+    // 5. End-to-end Run::apply also latches sticky_stop on a set_sequence NotYet after a committed enable bit.
+    let (mut run, _run_dir) = fresh(ParityMode::Off);
+    run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    let spawned = run.pawns[0].enemy.pawn;
     let mut run_provider = Provider::from_data(seq_data);
     run_provider.handle(
         "WillowGame.Behavior_ToySame",
@@ -1683,6 +1750,123 @@ fn set_sequence_marks_not_yet_after_committed_bit_or_callback_write_and_stops_ru
         "later step blocked by sticky stop: {:?}",
         run.results.last().unwrap()
     );
+}
+
+/// Review r2 of #826 (MED 2): if an outer handler catches a panic from a nested `as_raise` (`depth > 1`),
+/// `RaiseGuard::drop` truncates `s.deferred` back to its entry length — preserving events deferred by the outer raise
+/// while dropping events queued by the aborted nested raise.
+#[test]
+fn a_caught_nested_panic_preserves_outer_deferred_events_and_drops_inner_ones() {
+    use ow_behavior::registry::{Handler, register};
+    use packages::{Seq, Spec, beh, ev, install, provider_package};
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let death_seq = Seq {
+            name: "Main",
+            enabled_on_spawn: Some(true),
+            events: vec![
+                ev("Outer", (0, 1)),
+                ev("OuterDeferred", (1, 1)),
+                ev("InnerAborted", (2, 1)),
+            ],
+            behaviors: vec![
+                beh("OuterHandler", "Behavior_ToySame", (0, 0)),
+                beh("OuterRan", "Behavior_ToySame", (0, 0)),
+                beh("InnerShouldNotRun", "Behavior_ToySame", (0, 0)),
+            ],
+            links: vec![(0, -1, 0.0), (1, -1, 0.0), (2, -1, 0.0)],
+            ..Seq::default()
+        };
+        let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core, "Object");
+        let pawn_class = d.cls("ToyNestedPawn", object);
+        d.prop("Object", pawn_class, "MyDeathDef", object);
+        let holder = d.cls("ToyNestedHolder", object);
+        d.prop("Object", holder, "BehaviorProviderDefinition", object);
+
+        let mut files = install(&[(
+            "ToyNestedDeath",
+            provider_package(&Spec::new("ToyNestedDeath", vec![death_seq], vec![])),
+        )]);
+        files.push(("NestedPanic.upk".into(), d.build()));
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-nested-panic-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = Dir(dir.clone());
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
+        ow_vm::natives_core::register(&mut vm).unwrap();
+        crate::hit::Pack.register(&mut vm).unwrap();
+        vm.add_service(Providers::default()).unwrap();
+
+        let pawn = make(&mut vm, "NestedPanic.ToyNestedPawn");
+        let bpd = def(&mut vm, "ToyNestedDeath");
+        let death_holder = make(&mut vm, "NestedPanic.ToyNestedHolder");
+        crate::hit::access::set(&mut vm, death_holder, "BehaviorProviderDefinition", Value::Object(Some(bpd)))
+            .unwrap();
+        crate::hit::access::set(&mut vm, pawn, "MyDeathDef", Value::Object(Some(death_holder))).unwrap();
+
+        register(
+            &mut vm,
+            "WillowGame.Behavior_ToySame",
+            Handler::run(move |vm, _, _, event| {
+                if event != "Outer" {
+                    return Ok(Vec::new());
+                }
+                // 1. Outer handler defers `OuterDeferred` on the running death provider.
+                let outer_ev = BehaviorEvent {
+                    pawn,
+                    definition: Some(death_holder),
+                    killer: None,
+                    name: "OuterDeferred".into(),
+                    broadcast: false,
+                };
+                raise_behavior_event(vm, &outer_ev).map_err(BehaviorError::Vm)?;
+
+                // 2. Nested `as_raise` queues `InnerAborted` on the same running provider and panics; outer catches it.
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = as_raise(vm, |vm| {
+                        let inner_ev = BehaviorEvent {
+                            pawn,
+                            definition: Some(death_holder),
+                            killer: None,
+                            name: "InnerAborted".into(),
+                            broadcast: false,
+                        };
+                        raise_behavior_event(vm, &inner_ev)?;
+                        panic!("simulated panic in nested raise");
+                    });
+                }));
+                assert!(caught.is_err(), "nested raise panic must unwind to catch_unwind");
+                Ok(Vec::new())
+            }),
+        )
+        .unwrap();
+
+        let top = BehaviorEvent {
+            pawn,
+            definition: Some(death_holder),
+            killer: None,
+            name: "Outer".into(),
+            broadcast: false,
+        };
+        raise_behavior_event(&mut vm, &top).unwrap();
+        let lines = behavior_lines(&vm);
+        assert_eq!(
+            lines,
+            [
+                "behavior Outer -> OuterHandler",
+                "behavior OuterDeferred -> OuterRan",
+            ],
+            "{mode:?}: outer deferred event must run while aborted nested deferred event must be dropped: {lines:?}"
+        );
+        settled(&vm, 1);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

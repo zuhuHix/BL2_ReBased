@@ -310,6 +310,20 @@ struct ThreadAt {
     ran: usize,
 }
 
+/// Snapshot of committed state on a [`Provider`], for detecting whether a failing operation left provider-side
+/// mutations behind (a consumed event trigger count, flipped sequence bit, written variable, parked thread, or
+/// trace/error/boundary entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderMark {
+    mutations: u64,
+    trace: usize,
+    errors: usize,
+    not_yet: usize,
+    boundary: usize,
+    boundary_calls: usize,
+    waiting: usize,
+}
+
 /// The kernel over one provider (module documentation).
 pub struct Provider {
     data: ProviderData,
@@ -322,6 +336,7 @@ pub struct Provider {
     work: Vec<Work>,
     now: f64,
     order: u64,
+    mutations: u64,
     budget: usize,
     depth: u32,
     registered: bool,
@@ -389,6 +404,7 @@ impl Provider {
             work: Vec::new(),
             now: 0.0,
             order: 0,
+            mutations: 0,
             budget: 0,
             depth: 0,
             registered: false,
@@ -415,6 +431,24 @@ impl Provider {
             values_decoded: false,
             diagnostics: Vec::new(),
         })
+    }
+
+    /// Snapshot of committed state on this provider (`ProviderMark`), for callers checking whether a failing call
+    /// left provider-side state mutated behind.
+    pub fn state_mark(&self) -> ProviderMark {
+        ProviderMark {
+            mutations: self.mutations,
+            trace: self.trace.len(),
+            errors: self.errors.len(),
+            not_yet: self.not_yet.len(),
+            boundary: self.boundary.len(),
+            boundary_calls: self.boundary_calls.len(),
+            waiting: self.waiting.len(),
+        }
+    }
+
+    fn note_mutation(&mut self) {
+        self.mutations = self.mutations.wrapping_add(1);
     }
 
     // ---- handlers ------------------------------------------------------------------------------------------------
@@ -682,12 +716,14 @@ impl Provider {
                     }
                     // The enabled event is delivered after the bit is set ...
                     p.enabled[s] = true;
+                    p.note_mutation();
                     p.fire_in(vm, s, SEQUENCE_ENABLED_EVENT, &DetMap::new(), -1, Payload::Absent)
                 } else {
                     // ... the disabled event before it is cleared.
                     // A failed event leaves the bit set, as the C++ exception skips the clear.
                     p.fire_in(vm, s, SEQUENCE_DISABLED_EVENT, &DetMap::new(), -1, Payload::Absent)?;
                     p.enabled[s] = false;
+                    p.note_mutation();
                     Ok(())
                 }
             })?;
@@ -704,6 +740,7 @@ impl Provider {
         }
         self.registered = true;
         self.enabled.iter_mut().for_each(|e| *e = false);
+        self.note_mutation();
         let on_spawn: Vec<String> = self
             .data
             .sequences
@@ -731,6 +768,7 @@ impl Provider {
                 self.kismet.remove(name);
             }
         }
+        self.note_mutation();
     }
 
     /// The objects variable link `link` of behavior `id` resolves to: a named-variable reference resolves to the
@@ -1257,6 +1295,7 @@ impl Provider {
             // The event publishes its outputs into the variables it links.
             let links: Vec<VariableLink> = entry.variables.clone();
             let (start, length) = (entry.start, entry.length);
+            self.note_mutation();
             for link in links.iter().filter(|l| l.link_type == "BVARLINK_Output") {
                 if let Some((payload, typed)) = payload.elements() {
                     // By connection index, then by type (section 2, item 3); a link past the payload is skipped.
@@ -1345,6 +1384,7 @@ impl Provider {
             state,
         });
         self.order += 1;
+        self.note_mutation();
     }
 
     /// Advances the kernel's time by `seconds`, running the threads that fall due in due-time order (module
@@ -1376,6 +1416,7 @@ impl Provider {
                 if p.now < thread.due {
                     p.now = thread.due;
                 }
+                p.note_mutation();
                 if let Some(hook) = p.on_time.clone() {
                     hook(vm, p.now);
                 }
@@ -1394,7 +1435,10 @@ impl Provider {
                 });
                 p.drain(vm, base)?;
             }
-            p.now = target;
+            if p.now != target {
+                p.now = target;
+                p.note_mutation();
+            }
             if let Some(hook) = p.on_time.clone() {
                 hook(vm, p.now);
             }
@@ -1561,18 +1605,42 @@ impl Provider {
             wait: -1.0,
             state,
         };
-        // The bind writes into the shared behavior definition: whatever fails after the first write (the bind
-        // itself, the handler, the description, the clear), the properties it wrote get their earlier values back
-        // before the error is returned, so a failed run leaves the definition as it found it.
-        let mut saved = Vec::new();
-        let result = match self.bind_context_inputs(vm, id, &mut saved) {
-            Ok(()) => self.call_handler(vm, handler, id, &event, &class, &name),
+        // The bind writes into the shared behavior definition: whatever fails or unwinds after the first write (the
+        // bind itself, the handler, the description, the clear), the properties it wrote get their earlier values back
+        // before returning or unwinding, so a failed or panicking run leaves the definition as it found it.
+        struct ContextInputGuard<'a> {
+            vm: &'a mut Vm,
+            object: ObjRef,
+            saved: Vec<(PropId, Value)>,
+            disarmed: bool,
+        }
+        impl Drop for ContextInputGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let saved = std::mem::take(&mut self.saved);
+                    Provider::restore_context_inputs(self.vm, self.object, saved);
+                }
+            }
+        }
+        let object = self.behavior(id).object;
+        let mut input_guard = ContextInputGuard {
+            vm,
+            object,
+            saved: Vec::new(),
+            disarmed: false,
+        };
+        let result = match self.bind_context_inputs(input_guard.vm, id, &mut input_guard.saved) {
+            Ok(()) => self.call_handler(input_guard.vm, handler, id, &event, &class, &name),
             Err(e) => Err(e),
         };
-        let mut ids = match result.and_then(|ids| self.clear_context_inputs(vm, id).map(|()| ids)) {
-            Ok(ids) => ids,
+        let mut ids = match result.and_then(|ids| self.clear_context_inputs(input_guard.vm, id).map(|()| ids)) {
+            Ok(ids) => {
+                input_guard.disarmed = true;
+                drop(input_guard);
+                ids
+            }
             Err(e) => {
-                Self::restore_context_inputs(vm, self.behavior(id).object, saved);
+                drop(input_guard);
                 return Err(e);
             }
         };

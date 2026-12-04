@@ -939,6 +939,7 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     struct RaiseGuard {
         service: Rc<RefCell<Providers>>,
         depth: u32,
+        deferred_len: usize,
         disarmed: bool,
     }
     impl Drop for RaiseGuard {
@@ -948,6 +949,8 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
             {
                 if self.depth == 1 {
                     s.deferred.clear();
+                } else {
+                    s.deferred.truncate(self.deferred_len);
                 }
                 s.depth = s.depth.saturating_sub(1);
             }
@@ -955,21 +958,17 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     }
 
     let service = providers(vm)?;
-    let step = |service: &Rc<RefCell<Providers>>, enter: bool| -> Result<u32, VmError> {
+    let (depth, deferred_len) = {
         let mut s = service
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
-        s.depth = if enter {
-            s.depth.saturating_add(1)
-        } else {
-            s.depth.saturating_sub(1)
-        };
-        Ok(s.depth)
+        s.depth = s.depth.saturating_add(1);
+        (s.depth, s.deferred.len())
     };
-    let depth = step(&service, true)?;
     let mut guard = RaiseGuard {
         service: Rc::clone(&service),
         depth,
+        deferred_len,
         disarmed: false,
     };
     let mut result = f(vm);
@@ -977,13 +976,21 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
         result = drain(vm, &service);
     }
     if result.is_err()
-        && depth == 1
         && let Ok(mut s) = service.try_borrow_mut()
     {
-        s.deferred.clear();
+        if depth == 1 {
+            s.deferred.clear();
+        } else {
+            s.deferred.truncate(deferred_len);
+        }
     }
     guard.disarmed = true;
-    step(&service, false)?;
+    {
+        let mut s = service
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
+        s.depth = s.depth.saturating_sub(1);
+    }
     result
 }
 
@@ -1133,9 +1140,10 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
 /// That run is not the C++ one, so when the step leaves such an event deferred: `Off` answers `NotYet { NotPorted }`
 /// (the sequence change itself has happened; the deferred event is dropped, not run), and `Reference` logs the
 /// labelled note [`SEQUENCE_DEFERRAL_NOTE`] and runs it as before.
-/// Snapshot of held providers and their sequence enabled bits, so [`set_sequence`] can detect any committed
-/// provider creation or sequence-bit change before an escaping `NotYet` (review r1 of #826).
-fn sequence_bits(vm: &Vm) -> Vec<((ObjRef, Which), Vec<bool>)> {
+/// Snapshot of held providers and their committed kernel state, so [`set_sequence`] can detect any committed
+/// provider creation, sequence-bit change, event trigger consumption, variable write, parked thread, or trace/error
+/// mutation before an escaping `NotYet` (review r1 and r2 of #826).
+fn provider_marks(vm: &Vm) -> Vec<((ObjRef, Which), Option<ow_behavior::kernel::ProviderMark>)> {
     let Ok(service) = providers(vm) else {
         return Vec::new();
     };
@@ -1144,21 +1152,13 @@ fn sequence_bits(vm: &Vm) -> Vec<((ObjRef, Which), Vec<bool>)> {
     };
     s.held
         .iter()
-        .map(|(&k, h)| {
-            let bits = match &h.provider {
-                Some(p) => (0..p.data().sequences.len())
-                    .map(|i| p.index_enabled(i))
-                    .collect(),
-                None => Vec::new(),
-            };
-            (k, bits)
-        })
+        .map(|(&k, h)| (k, h.provider.as_ref().map(|p| p.state_mark())))
         .collect()
 }
 
 fn set_sequence(vm: &mut Vm, pawn: ObjRef, name: &str, on: bool) -> Result<bool, VmError> {
     let mark = ow_world::world::mapload::game_info::WriteMark::now(vm);
-    let before_bits = sequence_bits(vm);
+    let before_providers = provider_marks(vm);
     let before_events = with_state(vm, |st| st.events.len()).unwrap_or(0);
     let mut changed = false;
     let outcome = as_raise(vm, |vm| {
@@ -1194,7 +1194,7 @@ fn set_sequence(vm: &mut Vm, pawn: ObjRef, name: &str, on: bool) -> Result<bool,
         Ok(()) => Ok(changed),
         Err(VmError::NotYet(n)) if vm.parity == ParityMode::Off => {
             let after_events = with_state(vm, |st| st.events.len()).unwrap_or(before_events);
-            if mark.moved(vm) || sequence_bits(vm) != before_bits || after_events != before_events {
+            if mark.moved(vm) || provider_marks(vm) != before_providers || after_events != before_events {
                 Err(VmError::NotYet(n.after_partial_writes()))
             } else {
                 Err(VmError::NotYet(n))

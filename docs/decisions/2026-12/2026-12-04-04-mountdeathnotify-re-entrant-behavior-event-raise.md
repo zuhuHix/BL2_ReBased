@@ -65,6 +65,26 @@ decision `2026-11-16-54`, and the C++ reference (`src/combat_run.cpp`) alone; th
   - **Collector test (`crates/ow-combat/src/run/tests.rs`):** outer `ApplyBehaviorToContext` selects link `0` before
     the nested `MountDeathNotify` raise (with decoy link `1`), inner selects distinct link `1` (with decoy link `0`),
     asserting exact execution order.
+- **Review r2 (#826, 2026-12-04):**
+  - **`set_sequence` provider-mutation tracking (`crates/ow-behavior/src/kernel.rs`, `crates/ow-combat/src/run.rs`):**
+    added `Provider::state_mark() -> ProviderMark` tracking committed provider-side mutations (sequence bits, event
+    trigger counts, Kismet bindings, parked threads, time, trace/errors/boundary counts) and replaced `sequence_bits`
+    in `set_sequence` with `provider_marks` so a failed disable that consumed an event trigger count returns
+    `after_partial_writes` and latches `Run::apply`'s sticky stop (preventing a retry from skipping a
+    `MaxTriggerCount = 1` event). Updated `set_sequence_marks_not_yet_after_committed_bit_or_callback_write_and_stops_run`.
+  - **Nested raise unwind cleanup (`crates/ow-combat/src/run.rs`):** `RaiseGuard` records `s.deferred.len()` on entry
+    and truncates `s.deferred` back to `deferred_len` on unwind (`!disarmed`) or error at `depth > 1`, preserving
+    outer deferred events while dropping events queued by an aborted nested raise. Added
+    `a_caught_nested_panic_preserves_outer_deferred_events_and_drops_inner_ones`.
+  - **VM call/frame unwind safety (`crates/ow-vm/src/api.rs`, `crates/ow-vm/src/interp/eval.rs`,
+    `crates/ow-vm/src/interp/aggregate.rs`):** added RAII drop guards (`ActiveCallGuard`, `ScriptDepthGuard`,
+    `FrameGuard`, `NestingGuard`) so a caught panic inside a VM call unwinds `active_calls`, `script_depth`,
+    `code.frames`, `code.live_slots`, `code.stack`, and `code.nesting`, giving the next top-level call a fresh
+    `steps = 0` budget. Added `a_caught_panic_unwinds_active_calls_depth_frames_and_resets_next_step_budget`.
+  - **Behavior context-input unwind restoration (`crates/ow-behavior/src/kernel.rs`):** replaced manual `Err`-only
+    restoration in `Provider::run_behavior` with `ContextInputGuard` so a panicking behavior handler restores saved
+    `BehaviorContextData` inputs on unwind matching the typed-error path. Added
+    `a_panicking_behavior_restores_its_context_inputs_on_unwind`.
 - **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
   `tools/decisions_index.py` (counts in the lane hand-back).
 - **Not verified:** every rule remains UNVERIFIED in the running game; installed `--slice-gate` links 3 and 5 need
