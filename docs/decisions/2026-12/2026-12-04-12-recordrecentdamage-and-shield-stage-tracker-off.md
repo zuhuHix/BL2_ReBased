@@ -36,3 +36,15 @@ touched here.
   Reference unchanged).
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Review r1 (#834):** rebased cleanly onto `origin/main` (`8bda5b94f`, keeping both `protection_timer` and
+  `recent_damage` in `crates/ow-combat/src/lib.rs`); gated shield-stage `RecentDamage` and resist feedback on the cast
+  `WillowGame.WillowDamageTypeDefinition` (`WillowDamageTypeDef`), not base `Engine.DamageTypeDefinition`; read
+  `WillowDamagePipeline.ResistDamageReductionThreshold` as a strict scalar float and evaluated resist feedback
+  independently of positive absorption, emitting resist-then-absorption headless log lines in order; derived
+  `RecentDamage`, `DamageSeverityPercent`, and absorption notify from the preflighted actual stored shield delta
+  `S_before - S_after` (matching `ow_world::pools::stored_value` clamping, integer truncation, and authority); required
+  `DamageSeverityPercent` as a declared scalar float (`array_dim == 1`) on `DamageEventSummary` before committing a
+  positive shield hit (`check_severity_field`); added `NativeCall::arg_out_array_dim` in `ow-vm/src/api.rs` so nested
+  `Place::In` fixed-array aliases (`Holder.Trackers[0]`) are also rejected as `VmError::Script`; and exercised
+  production `hit::Pack` in the Reference-mode test. Reference remains unchanged; every rule remains UNVERIFIED in
+  game.

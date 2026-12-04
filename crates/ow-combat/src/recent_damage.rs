@@ -43,7 +43,10 @@ pub const HUD_FEEDBACK: &str = "WillowPlayerController.NotifyRecentDamage: the H
 /// Refusal text for `Controller.NotifyRecentDamage` on an unknown/unread controller class.
 pub const NOTIFY_OTHER_CONTROLLER: &str =
     "Controller.NotifyRecentDamage: a controller class outside Controller, WillowMind and WillowPlayerController";
-/// Harness log line per headless `WillowPlayerController.NotifyRecentDamage` no-op (hub ruling `2026-12-04-05`).
+/// Harness log line per headless `WillowPlayerController.NotifyRecentDamage` resist-flag no-op (hub ruling `2026-12-04-05`).
+pub const HEADLESS_RESIST_NOTIFY_LINE: &str = "harness input: WillowPlayerController.NotifyRecentDamage (resist): \
+     headless Off presentation no-op (hub ruling 2026-12-04-05; UNVERIFIED)";
+/// Harness log line per headless `WillowPlayerController.NotifyRecentDamage` post-absorption no-op (hub ruling `2026-12-04-05`).
 pub const HEADLESS_NOTIFY_LINE: &str = "harness input: WillowPlayerController.NotifyRecentDamage: headless Off \
      presentation no-op (hub ruling 2026-12-04-05; UNVERIFIED)";
 /// Harness set-up log line when [`enable_headless_recent_damage_hud_no_op`] turns the setting on.
@@ -176,17 +179,15 @@ pub fn record_recent_damage_off(c: &mut NativeCall<'_>) -> Result<Value, VmError
     if c.arg_count() < 2 {
         return Err(bad(WHAT_RECORD, format!("expected at least 2 arguments, got {}", c.arg_count())));
     }
-    // Reject fixed-array destination properties (`array_dim > 1`) when aliased to a property.
-    if let Some((_, at)) = c.arg_property(0) {
-        match c.vm.space.classes.decl(at.prop) {
-            Some(d) if d.array_dim == 1 => {}
-            other => {
-                return Err(bad(
-                    WHAT_RECORD,
-                    format!("out RecentDamage aliases property declared as {other:?}, not scalar (array_dim == 1)"),
-                ));
-            }
-        }
+    // Reject fixed-array destinations (`array_dim > 1`), including nested `Place::In` aliases such as `Holder.Trackers[0]`
+    // (review r1 of #834, finding 6).
+    if let Some(dim) = c.arg_out_array_dim(0)
+        && dim != 1
+    {
+        return Err(bad(
+            WHAT_RECORD,
+            format!("out RecentDamage aliases storage declared with array_dim == {dim}, not scalar (array_dim == 1)"),
+        ));
     }
     let tracker = c.arg(0).map_err(|e| map_out_err(WHAT_RECORD, e))?;
     let damage = match c.arg(1).map_err(|e| map_out_err(WHAT_RECORD, e))? {
@@ -313,7 +314,14 @@ pub fn plan_notify_recent_damage(vm: &Vm, instigator: Option<ObjRef>, what: &str
     Err(NotYet::not_read(NOTIFY_OTHER_CONTROLLER, RECORD).into())
 }
 
-/// Commits [`NotifyAction`]: logs [`HEADLESS_NOTIFY_LINE`] when [`NotifyAction::HeadlessHudNoOp`], else nothing.
+/// Commits the resist-flag [`NotifyAction`]: logs [`HEADLESS_RESIST_NOTIFY_LINE`] when [`NotifyAction::HeadlessHudNoOp`].
+pub fn commit_resist_notify_recent_damage(vm: &mut Vm, action: NotifyAction) {
+    if action == NotifyAction::HeadlessHudNoOp {
+        vm.log.push(HEADLESS_RESIST_NOTIFY_LINE.to_string());
+    }
+}
+
+/// Commits the post-absorption [`NotifyAction`]: logs [`HEADLESS_NOTIFY_LINE`] when [`NotifyAction::HeadlessHudNoOp`].
 pub fn commit_notify_recent_damage(vm: &mut Vm, action: NotifyAction) {
     if action == NotifyAction::HeadlessHudNoOp {
         vm.log.push(HEADLESS_NOTIFY_LINE.to_string());

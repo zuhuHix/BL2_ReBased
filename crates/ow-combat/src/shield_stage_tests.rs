@@ -735,12 +735,14 @@ fn shield_world(constant: f32) -> Shield {
         decl(&mut vm, "ShieldDamageModifier", PropKind::Struct(init)),
         decl(&mut vm, "CharacterDamageTypeModifierAttribute", o),
     ];
-    vm.space.classes.define("Engine.DamageTypeDefinition", Some(object), props).unwrap();
+    let dt_cls = vm.space.classes.define("Engine.DamageTypeDefinition", Some(object), props).unwrap();
+    let wdt_props = vec![decl(&mut vm, "DamageType", PropKind::Byte { enum_: None })];
+    vm.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dt_cls), wdt_props).unwrap();
     let (victim, manager, pool, damage_type) = (
         make(&mut vm, "WillowGame.WillowPawn"),
         make(&mut vm, "Engine.ResourcePoolManager"),
         make(&mut vm, "Engine.ResourcePool"),
-        make(&mut vm, "Engine.DamageTypeDefinition"),
+        make(&mut vm, "WillowGame.WillowDamageTypeDefinition"),
     );
     let mut x = Shield { vm, victim, manager, pool, damage_type, reference, init };
     x.slot(pool);
@@ -773,7 +775,7 @@ impl Shield {
     }
     fn plan(&mut self, damage: f32) -> Result<Option<ShieldPlan>, VmError> {
         let (victim, t) = (self.victim, self.damage_type);
-        plan_shield(&mut self.vm, victim, None, false, None, Some(t), damage)
+        plan_shield(&mut self.vm, None, victim, None, false, None, Some(t), damage)
     }
     fn marks(&self) -> (u64, u64, u64) {
         (self.vm.space.heap.committed_writes(), self.vm.rng.draws(), self.vm.defs.load_transitions())

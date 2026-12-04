@@ -93,6 +93,10 @@ fn fx_in(mode: ParityMode) -> Fx {
     }
     pool_props.push(decl(&mut vm, "Definition", o.clone()));
     vm.space.classes.define("Engine.ResourcePool", Some(object), pool_props).unwrap();
+    let rdef_props = vec![decl(&mut vm, "bIntegerOnlyUpdates", PropKind::Bool)];
+    vm.space.classes.define("Engine.ResourceDefinition", Some(object), rdef_props).unwrap();
+    let pdef_props = vec![decl(&mut vm, "Resource", o.clone())];
+    vm.space.classes.define("Engine.ResourcePoolDefinition", Some(object), pdef_props).unwrap();
 
     // Pawns (plus BodyClass / HitRegion for end-to-end AdjustDamage stage 11).
     let resp_props = vec![decl(&mut vm, "DamageModifierPercent", PropKind::Float)];
@@ -152,6 +156,8 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "CharacterDamageTypeModifierAttribute", o.clone()),
     ];
     let dt_cls = vm.space.classes.define("Engine.DamageTypeDefinition", Some(object), dt_props).unwrap();
+    let wdt_props = vec![decl(&mut vm, "DamageType", byte.clone())];
+    vm.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dt_cls), wdt_props).unwrap();
     let gdef_props = vec![decl(&mut vm, "GlobalAIDamageScale", PropKind::Struct(init_data))];
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), gdef_props).unwrap();
 
@@ -179,6 +185,7 @@ fn fx_in(mode: ParityMode) -> Fx {
     let pipe_props = vec![
         decl(&mut vm, "DamageSummary", PropKind::Struct(sum_struct)),
         decl(&mut vm, "DamageTypeDef", o.clone()),
+        decl(&mut vm, "ResistDamageReductionThreshold", PropKind::Float),
     ];
     let pipe_cls = vm.space.classes.define("WillowGame.WillowDamagePipeline", Some(object), pipe_props).unwrap();
 
@@ -283,6 +290,16 @@ impl Fx {
         (victim, mgr, pool)
     }
     fn damage_type(&mut self, shield_mult: f32) -> ObjRef {
+        let dt = self.make("WillowGame.WillowDamageTypeDefinition");
+        let init = Value::structure(
+            self.init_data,
+            vec![Value::Float(shield_mult), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+        );
+        self.set(dt, "ShieldDamageModifier", init.clone());
+        self.set(dt, "FleshDamageModifier", init);
+        dt
+    }
+    fn base_damage_type(&mut self, shield_mult: f32) -> ObjRef {
         let dt = self.make("Engine.DamageTypeDefinition");
         let init = Value::structure(
             self.init_data,
@@ -291,6 +308,11 @@ impl Fx {
         self.set(dt, "ShieldDamageModifier", init.clone());
         self.set(dt, "FleshDamageModifier", init);
         dt
+    }
+    fn pipeline_with_threshold(&mut self, threshold: f32) -> ObjRef {
+        let pipe = self.make("WillowGame.WillowDamagePipeline");
+        self.set(pipe, "ResistDamageReductionThreshold", Value::Float(threshold));
+        pipe
     }
 }
 
@@ -459,6 +481,11 @@ fn record_recent_damage_rejects_malformed_inputs_and_declarations() {
         let scalar_prop = e.prop("Struct", dt_cls, "ScalarTracker", 0, tracker_s);
         let arr_prop = e.prop_dim("Struct", dt_cls, "ArrayTrackers", 2, tracker_s);
         let wrong_prop = e.prop("Int", dt_cls, "BadOutSlot", 0, 0);
+        // Nested struct holder (`Holder.ScalarTracker` vs `Holder.Trackers[0]`, review r1 of #834, finding 6).
+        let holder_s = e.strukt(dt_cls, "TrackerHolder");
+        let holder_scalar = e.prop("Struct", holder_s, "ScalarTracker", 0, tracker_s);
+        let holder_trackers = e.prop_dim("Struct", holder_s, "Trackers", 2, tracker_s);
+        let holder_prop = e.prop("Struct", dt_cls, "Holder", 0, holder_s);
         for (fname, target_prop, is_elem) in
             [("CallScalar", scalar_prop, false), ("CallArray", arr_prop, true), ("CallWrong", wrong_prop, false)]
         {
@@ -478,6 +505,32 @@ fn record_recent_damage_rejects_malformed_inputs_and_declarations() {
                 Some(a)
             });
         }
+        e.function(dt_cls, "CallNestedScalar", &[], None, SCRIPT, |_| {
+            let mut a = Asm::new();
+            a.stmt().final_function(rec_exp, |a| {
+                a.struct_member(holder_scalar, holder_s, |a| {
+                    a.instance(holder_prop);
+                });
+                a.float_const(5.0);
+                a.raw(&[EX_NOTHING, EX_NOTHING, EX_NOTHING]);
+            });
+            a.stmt().raw(&[EX_RETURN, EX_NOTHING]);
+            a.raw(&[EX_END_OF_SCRIPT]);
+            Some(a)
+        });
+        e.function(dt_cls, "CallNestedArray", &[], None, SCRIPT, |_| {
+            let mut a = Asm::new();
+            a.stmt().final_function(rec_exp, |a| {
+                a.raw(&[EX_ARRAY_ELEMENT]).int_const(0).struct_member(holder_trackers, holder_s, |a| {
+                    a.instance(holder_prop);
+                });
+                a.float_const(5.0);
+                a.raw(&[EX_NOTHING, EX_NOTHING, EX_NOTHING]);
+            });
+            a.stmt().raw(&[EX_RETURN, EX_NOTHING]);
+            a.raw(&[EX_END_OF_SCRIPT]);
+            Some(a)
+        });
         let bytes = e.t.p.build();
         let dir = std::env::temp_dir().join(format!("ow-recent-dmg-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -495,6 +548,10 @@ fn record_recent_damage_rejects_malformed_inputs_and_declarations() {
         vm.space.write(host, PropAddr::scalar(sp), init.clone()).unwrap();
         let ap = vm.space.prop(cls, "ArrayTrackers").unwrap();
         vm.space.write(host, PropAddr::element(ap, 0), init.clone()).unwrap();
+        let hp = vm.space.prop(cls, "Holder").unwrap();
+        let holder_ty = vm.space.classes.struct_by_path("Engine.DamageTypeDefinition.TrackerHolder").unwrap();
+        let holder_val = Value::structure(holder_ty, vec![init.clone(), init.clone(), init.clone()]);
+        vm.space.write(host, PropAddr::scalar(hp), holder_val).unwrap();
         // Corrupt BadOutSlot (declared Int) to hold a tracker struct so read succeeds but `check_out` fails `check_write_in`.
         let wp_name = vm.space.names.find("BadOutSlot").unwrap();
         let wp_slot = vm
@@ -514,11 +571,25 @@ fn record_recent_damage_rejects_malformed_inputs_and_declarations() {
         assert_eq!(crate::hit::access::field(&vm, &after, "HealthDamage"), Some(Value::Float(5.5)));
         assert_eq!(crate::hit::access::field(&vm, &after, "ShieldDamage"), Some(Value::Float(0.5)));
 
-        // 2. Fixed-array out property (`array_dim == 2`) -> VmError::Script, zero writes.
+        // 2. Top-level fixed-array out property (`array_dim == 2`) -> VmError::Script, zero writes.
         let f_arr = vm.find_function("Engine.DamageTypeDefinition.CallArray").unwrap();
         let before_arr = vm.space.heap.committed_writes();
         script(vm.call(f_arr, Some(host), vec![]));
         assert_eq!(vm.space.heap.committed_writes(), before_arr);
+
+        // 2b. Nested scalar field (`Holder.ScalarTracker`, `Place::In` with `array_dim == 1`) succeeds through alias.
+        let f_nested_ok = vm.find_function("Engine.DamageTypeDefinition.CallNestedScalar").unwrap();
+        vm.call(f_nested_ok, Some(host), vec![]).unwrap();
+        let after_holder = vm.space.read(host, PropAddr::scalar(hp)).unwrap().clone();
+        let nested_scalar = crate::hit::access::field(&vm, &after_holder, "ScalarTracker").unwrap();
+        assert_eq!(crate::hit::access::field(&vm, &nested_scalar, "TotalDamage"), Some(Value::Float(6.0)));
+        assert_eq!(crate::hit::access::field(&vm, &nested_scalar, "HealthDamage"), Some(Value::Float(5.5)));
+
+        // 2c. Nested fixed-array field (`Holder.Trackers[0]`, `Place::In` with `array_dim == 2`) -> VmError::Script, zero writes!
+        let f_nested_arr = vm.find_function("Engine.DamageTypeDefinition.CallNestedArray").unwrap();
+        let before_nested = vm.space.heap.committed_writes();
+        script(vm.call(f_nested_arr, Some(host), vec![]));
+        assert_eq!(vm.space.heap.committed_writes(), before_nested);
 
         // 3. Malformed out storage failing `check_out` -> VmError::Script, zero writes.
         let f_bad = vm.find_function("Engine.DamageTypeDefinition.CallWrong").unwrap();
@@ -557,7 +628,7 @@ fn shield_stage_updates_recent_damage_and_severity_on_ai_hit() {
     let ai_pawn = x.make("WillowGame.WillowAIPawn");
     let mind = x.make("WillowGame.WillowMind");
     x.set(mind, "MyWillowPawn", Value::Object(Some(ai_pawn)));
-    let pipe = x.make("WillowGame.WillowDamagePipeline");
+    let pipe = x.pipeline_with_threshold(0.8);
     x.set(pipe, "DamageTypeDef", Value::Object(Some(dt)));
 
     // Positive non-depleting shield hit (20 of 100, max 200) from AI WillowMind with no PlayerMaster:
@@ -582,12 +653,36 @@ fn shield_stage_updates_recent_damage_and_severity_on_ai_hit() {
     assert_eq!(crate::hit::access::field(&x.vm, &res.ret, "DamageDealtToShields"), Some(Value::Float(20.0)));
     assert_eq!(crate::hit::access::field(&x.vm, &res.ret, "DamageSeverityPercent"), Some(Value::Float(0.1)));
     assert_eq!(crate::hit::access::field(&x.vm, &res.ret, "FinalDamage"), Some(Value::Float(0.0)));
+
+    // Review r1 of #834 (finding 2): base `Engine.DamageTypeDefinition` (not `WillowGame.WillowDamageTypeDefinition`)
+    // absorbs shield and computes severity, but produces `WillowDamageTypeDef == None` so `RecentDamage` is untouched.
+    let base_dt = x.base_damage_type(1.0);
+    x.set(pipe, "DamageTypeDef", Value::Object(Some(base_dt)));
+    let res_base = x
+        .vm
+        .call(
+            x.adjust_fn,
+            Some(pipe),
+            vec![
+                Value::Float(10.0),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(Some(mind)),
+                Value::Float(0.0),
+                Value::Class(None),
+            ],
+        )
+        .unwrap();
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(70.0));
+    assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(25.0, 2.0, 23.0), "base DamageTypeDefinition skips RecentDamage");
+    assert_eq!(crate::hit::access::field(&x.vm, &res_base.ret, "DamageSeverityPercent"), Some(Value::Float(0.05)));
 }
 
 #[test]
 fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     let mut x = fx();
     let (victim, _mgr, pool) = x.shielded_victim(100.0, 100.0);
+    let pipe = x.pipeline_with_threshold(0.8);
     let dt = x.damage_type(1.0);
     let mind = x.make("WillowGame.WillowMind");
     let ai_pawn = x.make("WillowGame.WillowAIPawn");
@@ -596,7 +691,7 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     let plain_ctrl = x.make("Engine.Controller");
 
     // 1. WillowDamageTypeDef None -> RecentDamage untouched (pool absorbs, recent_damage is None).
-    let plan = plan_shield(&mut x.vm, victim, Some(plain_ctrl), false, None, None, 20.0).unwrap().unwrap();
+    let plan = plan_shield(&mut x.vm, Some(pipe), victim, Some(plain_ctrl), false, None, None, 20.0).unwrap().unwrap();
     assert!(plan.recent_damage.is_none());
     assert_eq!(plan.severity_percent, Some(0.2));
     commit_shield(&mut x.vm, &plan).unwrap();
@@ -607,8 +702,8 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     let cold_pawn = x.lazy("WillowGame.WillowPawn");
     let cold_ctrl = x.lazy("Engine.Controller");
     let before = x.marks();
-    not_read(plan_shield(&mut x.vm, cold_pawn, Some(mind), false, None, Some(dt), 10.0));
-    not_read(plan_shield(&mut x.vm, victim, Some(cold_ctrl), false, None, Some(dt), 10.0));
+    not_read(plan_shield(&mut x.vm, Some(pipe), cold_pawn, Some(mind), false, None, Some(dt), 10.0));
+    not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(cold_ctrl), false, None, Some(dt), 10.0));
     assert_eq!(x.marks(), before);
 
     // 3. WillowPlayerController instigator (non-bullet source):
@@ -617,7 +712,7 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     //    - bullet source STILL refuses with NotRead(SHIELD_PENETRATION) even when headless HUD setting is ON!
     let before_wpc = x.marks();
     assert_eq!(
-        not_read(plan_shield(&mut x.vm, victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0)),
+        not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0)),
         HUD_FEEDBACK
     );
     assert_eq!(x.marks(), before_wpc);
@@ -625,7 +720,7 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     x.set(ai_pawn, "PlayerMaster", Value::Object(Some(wpc)));
     let before_mind_master = x.marks();
     assert_eq!(
-        not_read(plan_shield(&mut x.vm, victim, Some(mind), false, Some(x.melee_src), Some(dt), 10.0)),
+        not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(mind), false, Some(x.melee_src), Some(dt), 10.0)),
         HUD_FEEDBACK
     );
     assert_eq!(x.marks(), before_mind_master);
@@ -634,16 +729,16 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     // Bullet source from player instigator MUST still refuse at SHIELD_PENETRATION even with headless HUD on.
     let before_pen = x.marks();
     assert_eq!(
-        not_read(plan_shield(&mut x.vm, victim, Some(wpc), true, Some(x.bullet_src), Some(dt), 10.0)),
+        not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.bullet_src), Some(dt), 10.0)),
         SHIELD_PENETRATION
     );
     assert_eq!(x.marks(), before_pen);
     // Non-bullet source from player instigator succeeds under headless HUD and logs HEADLESS_NOTIFY_LINE.
     let log_before = x.vm.log.len();
-    let plan_wpc = plan_shield(&mut x.vm, victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0).unwrap().unwrap();
-    assert_eq!(plan_wpc.notify_action, NotifyAction::HeadlessHudNoOp);
+    let plan_wpc = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0).unwrap().unwrap();
+    assert_eq!((plan_wpc.resist_notify, plan_wpc.absorb_notify), (NotifyAction::None, NotifyAction::HeadlessHudNoOp));
     commit_shield(&mut x.vm, &plan_wpc).unwrap();
-    assert!(x.vm.log[log_before..].iter().any(|l| l == HEADLESS_NOTIFY_LINE));
+    assert_eq!(&x.vm.log[log_before..], &[HEADLESS_NOTIFY_LINE]);
     assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(15.0, 2.0, 13.0));
     x.set(pool, "CurrentValue", Value::Float(100.0));
     x.set(victim, "RecentDamage", x.tracker_val(5.0, 2.0, 3.0));
@@ -652,7 +747,7 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     for bad_max in [0.0f32, -10.0, f32::NAN, f32::INFINITY] {
         x.set(pool, "MaxValue", Value::Float(bad_max));
         let b = x.marks();
-        script(plan_shield(&mut x.vm, victim, Some(plain_ctrl), false, None, Some(dt), 10.0));
+        script(plan_shield(&mut x.vm, Some(pipe), victim, Some(plain_ctrl), false, None, Some(dt), 10.0));
         assert_eq!(x.marks(), b, "max_shield {bad_max} wrote nothing");
     }
     x.set(pool, "MaxValue", Value::Float(100.0));
@@ -662,7 +757,7 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     x.set(pool, "CurrentValue", Value::Float(f32::MAX));
     x.set(pool, "MaxValue", Value::Float(f32::MAX));
     let b_ovf2 = x.marks();
-    script(plan_shield(&mut x.vm, victim, Some(plain_ctrl), false, None, Some(dt), 1.0e38));
+    script(plan_shield(&mut x.vm, Some(pipe), victim, Some(plain_ctrl), false, None, Some(dt), 1.0e38));
     assert_eq!(x.marks(), b_ovf2);
     x.set(pool, "CurrentValue", Value::Float(100.0));
     x.set(pool, "MaxValue", Value::Float(100.0));
@@ -673,8 +768,183 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
         let sref = x.get(victim, "ShieldArmor");
         x.set(bad_v, "ShieldArmor", sref);
         let b = x.marks();
-        script(plan_shield(&mut x.vm, bad_v, Some(plain_ctrl), false, None, Some(dt), 10.0));
+        script(plan_shield(&mut x.vm, Some(pipe), bad_v, Some(plain_ctrl), false, None, Some(dt), 10.0));
         assert_eq!(x.marks(), b);
+    }
+}
+
+/// Review r1 of #834 (findings 2, 3, 4, 5):
+/// - Resist feedback compares against `WillowDamagePipeline.ResistDamageReductionThreshold` independently of positive
+///   absorption, emitting resist-then-absorption log lines in order; base `Engine.DamageTypeDefinition` skips both
+///   resist feedback and `RecentDamage`.
+/// - Actual shield delta `S_before - S_after` governs `RecentDamage`, `DamageSeverityPercent`, and absorption notify
+///   (rounding back to `S_before`, `MinValue` clamping, and `bIntegerOnlyUpdates` truncation).
+/// - Missing or fixed-array `DamageSeverityPercent` on `DamageEventSummary` fails before pool and tracker commit.
+#[test]
+fn shield_stage_resist_threshold_order_actual_delta_and_severity_schema() {
+    let mut x = fx();
+    enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
+    let (victim, _mgr, pool) = x.shielded_victim(100.0, 100.0);
+    let wpc = x.make("WillowGame.WillowPlayerController");
+    let pipe = x.pipeline_with_threshold(0.8);
+
+    // 1. Resisted with 0 absorption (factor 0.0 < threshold 0.8): emits ONLY resist log line.
+    let dt_zero = x.damage_type(0.0);
+    let log0 = x.vm.log.len();
+    let plan0 = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_zero), 20.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan0.dealt, plan0.resist_notify, plan0.absorb_notify), (0.0, NotifyAction::HeadlessHudNoOp, NotifyAction::None));
+    commit_shield(&mut x.vm, &plan0).unwrap();
+    assert_eq!(&x.vm.log[log0..], &[HEADLESS_RESIST_NOTIFY_LINE]);
+
+    // 2. Resisted with positive absorption (factor 0.5 < threshold 0.8, dealt 10.0 > 0): emits resist THEN absorption!
+    let dt_half = x.damage_type(0.5);
+    let log1 = x.vm.log.len();
+    let plan1 = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_half), 20.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (plan1.dealt, plan1.resist_notify, plan1.absorb_notify),
+        (10.0, NotifyAction::HeadlessHudNoOp, NotifyAction::HeadlessHudNoOp)
+    );
+    commit_shield(&mut x.vm, &plan1).unwrap();
+    assert_eq!(&x.vm.log[log1..], &[HEADLESS_RESIST_NOTIFY_LINE, HEADLESS_NOTIFY_LINE]);
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(90.0));
+    assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(15.0, 2.0, 13.0));
+
+    // 3. Non-resisted (factor 0.8 >= threshold 0.8, even though < 1.0!): emits ONLY absorption log line.
+    let dt_eq = x.damage_type(0.8);
+    let log2 = x.vm.log.len();
+    let plan2 = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_eq), 20.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan2.resist_notify, plan2.absorb_notify), (NotifyAction::None, NotifyAction::HeadlessHudNoOp));
+    commit_shield(&mut x.vm, &plan2).unwrap();
+    assert_eq!(&x.vm.log[log2..], &[HEADLESS_NOTIFY_LINE]);
+
+    // 4. Base `Engine.DamageTypeDefinition` with factor 0.0 (< threshold 0.8): skips resist notify (and RecentDamage).
+    let base_zero = x.base_damage_type(0.0);
+    let plan_base = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(base_zero), 20.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan_base.resist_notify, plan_base.absorb_notify), (NotifyAction::None, NotifyAction::None));
+
+    // 5. Actual shield delta `S_before - S_after` (finding 4):
+    // 5a. Floating-point rounding back to `S_before`: 1e8 - 1.0 == 1e8 in f32 -> dealt == 0.0 -> no severity/RecentDamage/notify.
+    x.set(pool, "CurrentValue", Value::Float(1.0e8));
+    x.set(pool, "MaxValue", Value::Float(1.0e8));
+    x.set(pool, "MinValue", Value::Float(0.0));
+    let dt_one = x.damage_type(1.0);
+    let plan_round = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_one), 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_round.dealt, 0.0);
+    assert_eq!(plan_round.severity_percent, None);
+    assert!(plan_round.recent_damage.is_none());
+    assert_eq!(plan_round.absorb_notify, NotifyAction::None);
+
+    // 5b. `MinValue` clamping: shield 50, MinValue 20, MaxValue 100, damage 40 -> stored 20, actual delta 30 (not 40)!
+    x.set(victim, "RecentDamage", x.tracker_val(5.0, 2.0, 3.0));
+    x.set(pool, "CurrentValue", Value::Float(50.0));
+    x.set(pool, "MinValue", Value::Float(20.0));
+    x.set(pool, "MaxValue", Value::Float(100.0));
+    let plan_clamp = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_one), 40.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_clamp.absorbed, 40.0);
+    assert_eq!(plan_clamp.dealt, 30.0);
+    assert_eq!(plan_clamp.severity_percent, Some(0.3));
+    commit_shield(&mut x.vm, &plan_clamp).unwrap();
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(20.0));
+    assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(35.0, 2.0, 33.0));
+
+    // 5c. `bIntegerOnlyUpdates` truncation: shield 100, MinValue 0, MaxValue 100, damage 10.6 -> trunc(89.4)=89 -> delta 11!
+    let rdef = x.make("Engine.ResourceDefinition");
+    x.set(rdef, "bIntegerOnlyUpdates", Value::Bool(true));
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    x.set(pdef, "Resource", Value::Object(Some(rdef)));
+    x.set(pool, "Definition", Value::Object(Some(pdef)));
+    x.set(pool, "CurrentValue", Value::Float(100.0));
+    x.set(pool, "MinValue", Value::Float(0.0));
+    x.set(victim, "RecentDamage", x.tracker_val(5.0, 2.0, 3.0));
+    let plan_trunc = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_one), 10.6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_trunc.dealt, 11.0);
+    assert_eq!(plan_trunc.severity_percent, Some(0.11));
+    commit_shield(&mut x.vm, &plan_trunc).unwrap();
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(89.0));
+    assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(16.0, 2.0, 14.0));
+    x.set(pool, "Definition", Value::Object(None));
+
+    // 6. Missing or fixed-array `DamageSeverityPercent` on `DamageEventSummary` fails before pool/tracker commit (finding 5).
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: object };
+    let byte = PropKind::Byte { enum_: None };
+    let gdef = x.make("WillowGame.GlobalsDefinition");
+    let one_init = Value::structure(
+        x.init_data,
+        vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+    );
+    x.set(gdef, "GlobalAIDamageScale", one_init);
+    x.vm.service::<crate::hit::CombatState>().unwrap().borrow_mut().globals = Some(gdef);
+    let region = x.make("WillowGame.HitRegionDefinition");
+    x.set(region, "DefaultDamageSurfaceType", Value::Byte(1));
+    let resp_ty = x.vm.space.classes.struct_by_path("WillowGame.HitRegionImpactResponse").unwrap();
+    x.set(region, "DefaultImpactResponse", Value::structure(resp_ty, vec![Value::Float(1.0)]));
+    let body = x.make("WillowGame.BodyClassDefinition");
+    x.set(body, "DefaultHitRegion", Value::Object(Some(region)));
+    x.set(victim, "BodyClass", Value::Object(Some(body)));
+    let plain_ctrl = x.make("Engine.Controller");
+
+    for (tag, severity_dim) in [("MissingSev", None), ("ArraySev", Some(2i32))] {
+        let mut sfields = vec![
+            decl(&mut x.vm, crate::damage::TAG_LISTS[0], byte.clone()).with_array_dim(8),
+            decl(&mut x.vm, crate::damage::TAG_LISTS[1], byte.clone()).with_array_dim(8),
+            decl(&mut x.vm, "InitialDamage", PropKind::Float),
+            decl(&mut x.vm, "PreviousHealth", PropKind::Float),
+            decl(&mut x.vm, "ShieldReduction", PropKind::Float),
+            decl(&mut x.vm, "DamageDealtToShields", PropKind::Float),
+            decl(&mut x.vm, "HitRegionCapReduction", PropKind::Float),
+            decl(&mut x.vm, "ProtectionTimerReduction", PropKind::Float),
+            decl(&mut x.vm, "FinalDamage", PropKind::Float),
+        ];
+        if let Some(dim) = severity_dim {
+            sfields.push(decl(&mut x.vm, "DamageSeverityPercent", PropKind::Float).with_array_dim(dim));
+        }
+        let s_ty = x.vm.space.classes.define_struct(&format!("Test.{tag}.DamageEventSummary"), None, sfields).unwrap();
+        let p_props = vec![
+            decl(&mut x.vm, "DamageSummary", PropKind::Struct(s_ty)),
+            decl(&mut x.vm, "DamageTypeDef", o.clone()),
+            decl(&mut x.vm, "ResistDamageReductionThreshold", PropKind::Float),
+        ];
+        let p_cls = x.vm.space.classes.define(&format!("Test.{tag}Pipeline"), Some(object), p_props).unwrap();
+        let bad_pipe = x.vm.space.alloc(p_cls, tag, None, Origin::Runtime).unwrap();
+        x.set(bad_pipe, "DamageTypeDef", Value::Object(Some(dt_one)));
+        x.set(pool, "CurrentValue", Value::Float(100.0));
+        x.set(victim, "RecentDamage", x.tracker_val(5.0, 2.0, 3.0));
+        let err = x
+            .vm
+            .call(
+                x.adjust_fn,
+                Some(bad_pipe),
+                vec![
+                    Value::Float(20.0),
+                    Value::Float(0.0),
+                    Value::Object(Some(victim)),
+                    Value::Object(Some(plain_ctrl)),
+                    Value::Float(0.0),
+                    Value::Class(None),
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, VmError::Script { message, .. } if message.contains("DamageSeverityPercent")),
+            "{tag}: expected DamageSeverityPercent script error, got {err:?}"
+        );
+        assert_eq!(x.get(pool, "CurrentValue"), Value::Float(100.0), "{tag}: shield pool untouched");
+        assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(5.0, 2.0, 3.0), "{tag}: RecentDamage untouched");
     }
 }
 
@@ -689,4 +959,23 @@ fn reference_binds_nothing_and_refuses_headless_setting() {
         enable_headless_recent_damage_hud_no_op(&mut x.vm),
         Err(VmError::Registration { .. })
     ));
+    // Review r1 of #834 (finding 7): exercise the production `hit.rs` (`crate::hit::Pack`) Reference binding directly.
+    use ow_vm::api::NativePack;
+    crate::hit::Pack.register(&mut x.vm).unwrap();
+    assert!(x.vm.is_bound(x.record_fn));
+    let dt = x.make("Engine.DamageTypeDefinition");
+    let t0 = x.tracker_val(10.0, 4.0, 6.0);
+    let out_h = x
+        .vm
+        .call(x.record_fn, Some(dt), vec![t0.clone(), Value::Float(2.5), Value::Object(None), Value::Object(None), Value::Bool(false)])
+        .unwrap();
+    assert_eq!(out_h.outs[0], x.tracker_val(12.5, 6.5, 6.0));
+    let out_s = x
+        .vm
+        .call(x.record_fn, Some(dt), vec![t0, Value::Float(5.0), Value::Object(None), Value::Object(None), Value::Bool(true)])
+        .unwrap();
+    assert_eq!(out_s.outs[0], x.tracker_val(15.0, 4.0, 11.0));
+    let events = x.vm.service::<crate::hit::CombatState>().unwrap().borrow().events.clone();
+    assert!(events.iter().any(|n| n == "RecordRecentDamage damage=2.5"), "{events:?}");
+    assert!(events.iter().any(|n| n == "RecordRecentDamage damage=5"), "{events:?}");
 }

@@ -477,6 +477,14 @@ impl<'a> NativeCall<'a> {
         }
     }
 
+    /// The declared `array_dim` of the destination property or nested struct field that `out` argument `i` aliases
+    /// (covering both top-level `Place::Prop` and nested `Place::In` aliases such as `Holder.Trackers[0]`, review r1 of
+    /// #834); `None` for host calls, temporaries, or undeclared storage. Read only.
+    pub fn arg_out_array_dim(&self, i: usize) -> Option<i32> {
+        let alias = self.args.get(i)?.alias.as_ref()?;
+        crate::interp::alias_array_dim(self.vm, alias)
+    }
+
     /// How many arguments the call has (one per declared parameter).
     pub fn arg_count(&self) -> usize {
         self.args.len()
