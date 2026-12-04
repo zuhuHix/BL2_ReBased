@@ -1,90 +1,108 @@
-//! Owner: lane IMPL-SETANIMTREETEMPLATE. AI-assisted (Claude Code). `SkeletalMeshComponent.SetAnimTreeTemplate` in
-//! Off, coded from NATIVE_SET_ANIM_TREE_TEMPLATE.md alone (analyst lane ANALYST-SETANIMTREETEMPLATE, the note at
-//! df863aff), with the hub's rulings: the review of #492, and the ruling on the note's section 5 (466350b). This lane did not
-//! read the native. Every rule is the note's reading of the executable, **UNVERIFIED** in the running game.
+//! Owner: lane IMPL-SETANIMTREETEMPLATE, closed by lane IMPL-INVENTORY-EQUIP-AND-ANIM-TREE from
+//! `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 6 (clean room). `SkeletalMeshComponent.SetAnimTreeTemplate` in
+//! `ParityMode::Off`. Every rule is **UNVERIFIED in the running game.**
 //!
-//! On the slice path (links 6 and 7, `make`), `WillowWeapon.AttachMeshToPickup` calls it with None on a mesh component
-//! it made one statement earlier (the note's section 1). The port's `new` does not copy the template, so that
-//! component holds its class defaults: `Owner` None and empty lists, so no event is sent.
+//! **Teardown (`ClearAnimTree`, sections 6.1-6.3):**
+//! 1. **`AnimTickArray` camera-anim stop (`TICK_NODES` retired):** walks `AnimTickArray` in ascending index order; for
+//!    each `Engine.AnimNodeSequence` subclass whose `ActiveCameraAnimInstance` is non-`None`, stops the instance
+//!    (`bFinished = true`, clears `MoveTrack`/`MoveInst`/`SourceAnimNode`, sets `bAutoReleaseWhenFinished = true`,
+//!    clears `node.ActiveCameraAnimInstance = None`). An `InterpGroupInst` with non-`None` `Group` returns a narrow
+//!    `NotYet { NotRead }` (`CAMERA_INTERP_GROUP`) before any write.
+//! 2. **Pooled `AnimNodeSequence` registry (`REGISTRY_ENTRY` retired):** requires the [`ComponentRegistry`] service on
+//!    the VM (else `NotYet { LayerAbsent }`), then runs Pass 1 (`state == 2` matching `component`: unlinks first
+//!    matching child in each `Engine.AnimNodeSlot` parent's `Children`, clearing `Anim`/`bMirrorSkeleton`/`bIsAdditive`,
+//!    and transitions `2 -> 3`) followed immediately by Pass 2 (`state == 3` matching `component`: sets `state = 0`,
+//!    resets sequence node fields, and clears matching `AnimGroups` `SynchMaster`/`NotifyMaster` with
+//!    `SynchPctPosition = 0.0`).
+//! 3. **`Animations` tree hook (`CURRENT_TREE` retired):** `GetAnimTree()`'s teardown hook is a pure no-op. Teardown
+//!    clears `bAnimTreeInitialised = false`, `Animations = None`, empties `LISTS`, and leaves `MorphTargetIndexMap`
+//!    untouched.
 //!
-//! **The preflight** (the note's section 4, step 1), before any write, in the note's order:
-//! 1. a template other than None: [`WITH_TEMPLATE`], `NotYet { NotRead }`;
-//! 2. a non-empty `AnimTickArray`: [`TICK_NODES`], `NotYet { NotRead }`;
-//! 3. a set `Animations`: [`CURRENT_TREE`], `NotYet { NotRead }`;
-//! 4. the engine-wide registry walk (section 3, step 2), over the world's [`ComponentRegistry`]:
-//!    - no registry layer on the world: [`REGISTRY`], `NotYet { LayerAbsent }`;
-//!    - an entry naming this component: [`REGISTRY_ENTRY`], `NotYet { NotRead }` (the two handlers were not read);
-//!    - otherwise the walk finds nothing (the hub's section 5 ruling: a port Off answer, UNVERIFIED).
+//! **Post-teardown & template install (`WITH_TEMPLATE`, section 6.4):**
+//! 1. Unconditionally clears `component.bForceNonThreadedSkelUpdate = false`.
+//! 2. When `NewTemplate == None`: sets `component.AnimTreeTemplate = None`.
+//! 3. When `NewTemplate != None`: checks [`AnimTreePool`] when `bEnablePooling == true` (reusing a matching pooled
+//!    tree whose node/morph/skel-control counts match `NewTemplate`) or duplicates `NewTemplate` and all reachable
+//!    `AnimNode` / `MorphNodeBase` / `SkelControlBase` objects, remapping internal links; sets `component.Animations`
+//!    and `component.AnimTreeTemplate = NewTemplate`; runs `InitAnimTree(bForceReinit = true)` (clearing
+//!    `AnimNodeSlot.Children[1..]` if `bRebuildAnimTickArray`, rebuilding `ParentNodes`, rebuilding `AnimTickArray` and
+//!    `SkelControlTickArray`, dispatching `Owner.PostInitAnimTree(component)`, and setting `bAnimTreeInitialised =
+//!    true`).
+//! 4. Finally, if `component.Owner != None`, dispatches `Owner.AnimTreeUpdated(component)`.
 //!
-//! The declarations it reads and writes are checked before item 2 (a data error, `VmError::Script`, names the field).
-//! The preflight's `NotYet`s are returned **unmarked**: the native has written nothing yet, and the caller's write
-//! tracking adds "stopped after partial writes: " when earlier steps wrote (the `make` step's `new`).
-//!
-//! **The writes** (section 4, step 2), in order:
-//! 1. `bAnimTreeInitialised` false;
-//! 2. `Animations` None;
-//! 3. `AnimTickArray`, `AnimAlwaysTickArray`, `SkelControlTickArray`, `ActiveMorphs` and `ActiveCurveMorphs` emptied;
-//! 4. `MorphTargetIndexMap`: a no-op, because the port's layout gives a native map no script-visible value (it reads as
-//!    None);
-//! 5. then `AnimTreeTemplate` None.
-//!
-//! None of them loads a definition.
-//!
-//! **The owner's event** (section 4, step 3): only with `Owner` set, `AnimTreeUpdated(component)` is dispatched as
-//! script on the owner's class and state. Any `NotYet` after the first write is terminal, marked once with the
-//! partial-writes prefix, its kind and record kept; nothing is rolled back. An owner class without the event is
-//! [`NO_EVENT`], a data error: `Owner` is declared as an `Actor` and `Actor` declares the event (the note's
-//! section 2), so a class without it is an inconsistent class chain, not an unread rule (hub, review of #495).
-//!
-//! **Only in `ParityMode::Off`.** The C++ reference binds nothing here, so Reference keeps the VM's stub policy.
+//! **Only in `ParityMode::Off`.** `ParityMode::Reference` binds nothing (unchanged).
 
 use std::rc::Rc;
 
-use ow_core::{NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{NameId, ObjRef, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
-use crate::equip::{bad, object_of, required, write};
+use crate::equip::{bad, field, object_of, read, required, write};
 
-/// The record this native follows.
+/// The original teardown record.
 pub const RECORD: &str = "docs/verification/NATIVE_SET_ANIM_TREE_TEMPLATE.md";
+/// The updated clean-room record closing all remaining `SetAnimTreeTemplate` gaps.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md";
 
 /// The native key [`register`] binds in Off.
 pub const SET_ANIM_TREE_TEMPLATE: &str = "SkeletalMeshComponent.SetAnimTreeTemplate(object)";
 
-/// The named `NotYet`s.
-pub const WITH_TEMPLATE: &str = "SetAnimTreeTemplate with a template: the tree copy and its initialisation";
-pub const TICK_NODES: &str = "the tree teardown's per-node call";
-pub const CURRENT_TREE: &str = "the tree teardown's calls on the current tree";
-pub const REGISTRY: &str = "the engine's registry of entries that name a skeletal mesh component";
+/// Narrow `NotYet { NotRead }` for an active `CameraAnimInst` carrying a non-`None` Matinee `InterpGroupInst.Group`.
+pub const CAMERA_INTERP_GROUP: &str =
+    "SkeletalMeshComponent.SetAnimTreeTemplate: terminating CameraAnimInst.InterpGroupInst with a non-None Group requires Matinee teardown";
 /// The absent layer the registry walk names, for a world without a [`ComponentRegistry`].
+pub const REGISTRY: &str = "the engine's registry of entries that name a skeletal mesh component";
 pub const REGISTRY_LAYER: &str = "an engine-wide registry of component entries (the port holds none)";
-/// A registry entry naming the component: its handlers were not read.
-pub const REGISTRY_ENTRY: &str = "the tree teardown's handlers for a registry entry that names this component";
-/// An owner whose class chain declares no event: a data error (module documentation).
+/// An owner whose class chain declares no `AnimTreeUpdated` event: a data error.
 pub const NO_EVENT: &str = "SetAnimTreeTemplate's owner event on a class that declares no AnimTreeUpdated";
+/// An owner whose class chain declares no `PostInitAnimTree` event: a data error.
+pub const NO_POST_INIT_EVENT: &str =
+    "SetAnimTreeTemplate's owner event on a class that declares no PostInitAnimTree";
 
-/// The event sent to the owner.
+/// The events sent to the owner.
+pub const POST_INIT_EVENT: &str = "PostInitAnimTree";
 pub const EVENT: &str = "AnimTreeUpdated";
 
+const ANIM_TREE_CLASS: &str = "Engine.AnimTree";
+const ANIM_NODE_SEQUENCE_CLASS: &str = "Engine.AnimNodeSequence";
+const ANIM_NODE_SLOT_CLASS: &str = "Engine.AnimNodeSlot";
+
 /// The lists the teardown empties, in the note's order.
-const LISTS: [&str; 5] = ["AnimTickArray", "AnimAlwaysTickArray", "SkelControlTickArray", "ActiveMorphs", "ActiveCurveMorphs"];
+const LISTS: [&str; 5] = [
+    "AnimTickArray",
+    "AnimAlwaysTickArray",
+    "SkelControlTickArray",
+    "ActiveMorphs",
+    "ActiveCurveMorphs",
+];
 const MORPH_MAP: &str = "MorphTargetIndexMap";
 
-/// The engine-wide registry of component entries that the tree teardown walks (the note's section 3, step 2), as an
-/// explicit layer on the world (a VM service). The hub's section 5 ruling: a world that holds it empty answers
-/// "nothing" for the walk (a port Off answer, UNVERIFIED in game). A world without it is `NotYet { LayerAbsent }`.
-///
-/// **A lane that binds a native which adds entries to the game's registry must add them here**; the walk then reads
-/// them, and any entry naming the component is `NotYet { NotRead }` until the handlers are read. No native the port
-/// binds adds an entry today.
+/// One entry in the engine-wide pooled `AnimNodeSequence` registry (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md`
+/// section 6.2; UNVERIFIED in game): `state == 0` free in pool, `state == 2` active in an `AnimNodeSlot`, `state == 3`
+/// detached / pending return to pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PooledSequenceEntry {
+    pub node: ObjRef,
+    pub state: u8,
+}
+
+/// The engine-wide pooled `AnimNodeSequence` registry walked during `ClearAnimTree` (section 6.2), as an explicit VM
+/// service. A world without it returns `NotYet { LayerAbsent }`.
 #[derive(Debug, Default)]
 pub struct ComponentRegistry {
-    /// The components the entries name, in the order they were added.
-    pub entries: Vec<ObjRef>,
+    pub entries: Vec<PooledSequenceEntry>,
+}
+
+/// Optional world-level `AnimTreePool` service for `SetAnimTreeTemplate` when `NewTemplate.bEnablePooling` is true
+/// (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 6.4; UNVERIFIED in game).
+#[derive(Debug, Default)]
+pub struct AnimTreePool {
+    pub trees: Vec<ObjRef>,
 }
 
 /// Adds an empty [`ComponentRegistry`] to `vm`'s world unless one is there (world set-up).
@@ -95,77 +113,823 @@ pub fn add_empty_registry(vm: &mut Vm) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Adds an empty [`AnimTreePool`] to `vm`'s world unless one is there.
+pub fn add_empty_anim_tree_pool(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<AnimTreePool>().is_none() {
+        vm.add_service(AnimTreePool::default())?;
+    }
+    Ok(())
+}
+
 const WHAT: &str = "SkeletalMeshComponent.SetAnimTreeTemplate";
 
-fn declared(vm: &Vm, o: ObjRef, name: &str) -> Result<PropKind, VmError> {
+fn is_not_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let x = vm.space.heap.get(o)?;
+    let stand_in = x.slots.is_empty()
+        && vm
+            .space
+            .classes
+            .get_layout(x.class)
+            .is_some_and(|l| l.slot_count() > 0);
+    Ok(stand_in || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o))
+}
+
+fn require_resident(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
+    if is_not_resident(vm, o)? {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {label} ({}) is not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_a_path(space: &ObjectSpace, o: ObjRef, target: &str) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    Ok(match space.classes.by_path(target) {
+        Some(base) => space.classes.is_child_of(class, base),
+        None => false,
+    })
+}
+
+fn declared_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm
         .space
         .prop(class, name)
         .ok_or_else(|| bad(WHAT, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
-    vm.space
+    let decl = vm
+        .space
         .classes
         .decl(p)
-        .map(|d| d.kind.clone())
-        .ok_or_else(|| bad(WHAT, format!("{name} has no declaration")))
+        .ok_or_else(|| bad(WHAT, format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            format!("{}.{name} is not scalar (array_dim {})", ow_attr::eval::class_path(&vm.space, o), decl.array_dim),
+        ));
+    }
+    Ok((p, decl.kind.clone()))
 }
 
-/// The declarations the native reads and writes, each of the expected kind, else a data error naming the field.
+fn want_scalar(vm: &Vm, o: ObjRef, name: &str, ok: fn(&PropKind) -> bool, as_: &str) -> Result<PropId, VmError> {
+    let (p, kind) = declared_scalar(vm, o, name)?;
+    if ok(&kind) {
+        Ok(p)
+    } else {
+        Err(bad(
+            WHAT,
+            format!("{}.{name} is declared as {kind:?}, not {as_}", ow_attr::eval::class_path(&vm.space, o)),
+        ))
+    }
+}
+
+fn set_struct_field(space: &ObjectSpace, v: &mut Value, name: &str, x: Value) -> Result<(), VmError> {
+    let kind = v.kind_name();
+    let s = v
+        .struct_mut()
+        .ok_or_else(|| bad(WHAT, format!("expected a struct setting {name}, found {kind}")))?;
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| bad(WHAT, format!("struct {:?} has no layout", s.ty)))?;
+    let (i, decl) = space
+        .names
+        .find(name)
+        .and_then(|id| layout.field(id))
+        .ok_or_else(|| bad(WHAT, format!("struct {} declares no {name}", layout.path().as_str())))?;
+    if decl.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            format!("struct {} field {name} is not scalar (array_dim {})", layout.path().as_str(), decl.array_dim),
+        ));
+    }
+    let slot = s
+        .fields
+        .get_mut(usize::try_from(i).map_err(|_| bad(WHAT, "struct field index past usize"))?)
+        .ok_or_else(|| bad(WHAT, format!("struct {} lacks field {name}", layout.path().as_str())))?;
+    *slot = x;
+    Ok(())
+}
+
+/// Component declarations checked before any write.
 fn schemas(vm: &Vm, component: ObjRef) -> Result<(), VmError> {
-    let want = |name: &str, ok: fn(&PropKind) -> bool, as_: &str| -> Result<(), VmError> {
-        let kind = declared(vm, component, name)?;
-        if ok(&kind) { Ok(()) } else { Err(bad(WHAT, format!("{name} is declared as {kind:?}, not {as_}"))) }
-    };
     for name in ["AnimTreeTemplate", "Animations", "Owner"] {
-        want(name, |k| matches!(k, PropKind::Object { .. }), "an object reference")?;
+        want_scalar(vm, component, name, |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
     }
-    want("bAnimTreeInitialised", |k| matches!(k, PropKind::Bool), "a bool")?;
+    want_scalar(vm, component, "bAnimTreeInitialised", |k| matches!(k, PropKind::Bool), "a scalar bool")?;
+    want_scalar(vm, component, "bForceNonThreadedSkelUpdate", |k| matches!(k, PropKind::Bool), "a scalar bool")?;
     for name in LISTS {
-        want(name, |k| matches!(k, PropKind::Array(_)), "a dynamic array")?;
+        want_scalar(vm, component, name, |k| matches!(k, PropKind::Array(_)), "a dynamic array")?;
     }
-    want(MORPH_MAP, |k| matches!(k, PropKind::Map { .. }), "a map")
+    want_scalar(vm, component, MORPH_MAP, |k| matches!(k, PropKind::Map { .. }), "a map")?;
+    Ok(())
 }
 
-/// The preflight (module documentation): nothing is written.
-fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<(), VmError> {
-    if template.is_some() {
-        return Err(NotYet::not_read(WITH_TEMPLATE, RECORD).into());
-    }
-    schemas(vm, component)?;
-    match required(vm, component, "AnimTickArray", WHAT)? {
-        Value::Array(a) if a.is_empty() => {}
-        Value::Array(_) => return Err(NotYet::not_read(TICK_NODES, RECORD).into()),
-        other => return Err(bad(WHAT, format!("AnimTickArray holds {}, not an array", other.kind_name()))),
-    }
-    if object_of(&required(vm, component, "Animations", WHAT)?, WHAT)?.is_some() {
-        return Err(NotYet::not_read(CURRENT_TREE, RECORD).into());
-    }
-    let Some(registry) = vm.service::<ComponentRegistry>() else {
-        return Err(NotYet::layer_absent(REGISTRY, REGISTRY_LAYER, RECORD).into());
+/// Reachable graph gathered from an `AnimTree` (template or pooled tree) without modifying the heap.
+struct GatheredTree {
+    /// All reachable `AnimNode`s in DFS order, starting with `root` at index 0.
+    nodes: Vec<ObjRef>,
+    /// All reachable `MorphNodeBase`s in DFS order.
+    morphs: Vec<ObjRef>,
+    /// All reachable `SkelControlBase`s in `SkelControlLists` order (walking `ControlHead` -> `NextControl`).
+    controls: Vec<ObjRef>,
+}
+
+fn child_anims(vm: &Vm, node: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let Some(v) = read(vm, node, "Children")? else {
+        return Ok(Vec::new());
     };
-    let named = registry
-        .try_borrow()
-        .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
-        .entries
-        .contains(&component);
-    if named {
-        return Err(NotYet::not_read(REGISTRY_ENTRY, RECORD).into());
+    let mut out = Vec::new();
+    for entry in ow_attr::eval::elements("Children", &v)? {
+        if let Some(child) = object_of(&field(vm, entry, "Anim")?, WHAT)? {
+            out.push(child);
+        }
+    }
+    Ok(out)
+}
+
+fn gather_tree(vm: &Vm, root: ObjRef) -> Result<GatheredTree, VmError> {
+    require_resident(vm, root, "AnimTree root")?;
+    let mut nodes = Vec::new();
+    let mut seen_nodes = DetSet::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if !seen_nodes.insert(n) {
+            continue;
+        }
+        require_resident(vm, n, "AnimNode")?;
+        nodes.push(n);
+        let children = child_anims(vm, n)?;
+        for c in children.into_iter().rev() {
+            if !seen_nodes.contains(&c) {
+                stack.push(c);
+            }
+        }
+    }
+
+    let mut morphs = Vec::new();
+    let mut seen_morphs = DetSet::new();
+    if let Some(v) = read(vm, root, "RootMorphNodes")? {
+        let mut mstack = Vec::new();
+        for elem in ow_attr::eval::elements("RootMorphNodes", &v)?.iter().rev() {
+            if let Some(m) = object_of(elem, WHAT)? {
+                mstack.push(m);
+            }
+        }
+        while let Some(m) = mstack.pop() {
+            if !seen_morphs.insert(m) {
+                continue;
+            }
+            require_resident(vm, m, "MorphNodeBase")?;
+            morphs.push(m);
+            if let Some(conns) = read(vm, m, "NodeConns")? {
+                for conn in ow_attr::eval::elements("NodeConns", &conns)?.iter().rev() {
+                    if let Ok(cn) = field(vm, conn, "ChildNodes") {
+                        for child in ow_attr::eval::elements("ChildNodes", &cn)?.iter().rev() {
+                            if let Some(cm) = object_of(child, WHAT)? {
+                                if !seen_morphs.contains(&cm) {
+                                    mstack.push(cm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut controls = Vec::new();
+    let mut seen_controls = DetSet::new();
+    if let Some(v) = read(vm, root, "SkelControlLists")? {
+        for head_entry in ow_attr::eval::elements("SkelControlLists", &v)? {
+            let mut cur = object_of(&field(vm, head_entry, "ControlHead")?, WHAT)?;
+            while let Some(ctrl) = cur {
+                if !seen_controls.insert(ctrl) {
+                    break;
+                }
+                require_resident(vm, ctrl, "SkelControlBase")?;
+                controls.push(ctrl);
+                cur = match read(vm, ctrl, "NextControl")? {
+                    Some(nv) => object_of(&nv, WHAT)?,
+                    None => None,
+                };
+            }
+        }
+    }
+
+    Ok(GatheredTree { nodes, morphs, controls })
+}
+
+/// Planned camera-anim stops from `AnimTickArray` (`TICK_NODES`, section 6.1).
+struct PlannedCameraStop {
+    node: ObjRef,
+    cam: ObjRef,
+}
+
+/// Planned teardown & optional template install, fully validated before any write.
+struct Plan {
+    camera_stops: Vec<PlannedCameraStop>,
+    has_registry_matches: bool,
+    template: Option<TemplatePlan>,
+}
+
+struct TemplatePlan {
+    template: ObjRef,
+    pooling: bool,
+    gathered: GatheredTree,
+    /// Pool index if a matching pooled tree was found and validated in `AnimTreePool`.
+    pool_hit: Option<(usize, ObjRef, GatheredTree)>,
+}
+
+fn validate_sequence_reset_schema(vm: &Vm, node: ObjRef) -> Result<(), VmError> {
+    want_scalar(vm, node, "SkelComponent", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+    want_scalar(vm, node, "ParentNodes", |k| matches!(k, PropKind::Array(_)), "a dynamic array")?;
+    want_scalar(vm, node, "AnimSeqName", |k| matches!(k, PropKind::Name), "a scalar name")?;
+    want_scalar(vm, node, "AnimSeq", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+    want_scalar(vm, node, "MetaDataSkelControlList", |k| matches!(k, PropKind::Array(_)), "a dynamic array")?;
+    for b in ["bPlaying", "bRelevant", "bJustBecameRelevant", "bTickDuringPausedAnims", "bDisableCaching"] {
+        want_scalar(vm, node, b, |k| matches!(k, PropKind::Bool), "a scalar bool")?;
+    }
+    want_scalar(vm, node, "ActiveCameraAnimInstance", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+    for f in ["CurrentTime", "PreviousTime", "NodeTotalWeight"] {
+        want_scalar(vm, node, f, |k| matches!(k, PropKind::Float | PropKind::FloatAttribute), "a scalar float")?;
     }
     Ok(())
 }
 
-/// The writes, in the note's order (module documentation).
-fn writes(vm: &mut Vm, component: ObjRef) -> Result<(), VmError> {
+fn validate_anim_groups_schema(vm: &Vm, tree: ObjRef) -> Result<(), VmError> {
+    let Some(v) = read(vm, tree, "AnimGroups")? else {
+        return Ok(());
+    };
+    for g in ow_attr::eval::elements("AnimGroups", &v)? {
+        let _ = object_of(&field(vm, g, "SynchMaster")?, WHAT)?;
+        let _ = object_of(&field(vm, g, "NotifyMaster")?, WHAT)?;
+        match field(vm, g, "SynchPctPosition")? {
+            Value::Float(_) => {}
+            other => return Err(bad(WHAT, format!("AnimGroups.SynchPctPosition holds {}, not float", other.kind_name()))),
+        }
+    }
+    Ok(())
+}
+
+/// Write-free, load-free preflight of `SetAnimTreeTemplate(NewTemplate)`.
+fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Plan, VmError> {
+    require_resident(vm, component, "component")?;
+    schemas(vm, component)?;
+
+    // 1. Registry layer presence (must exist even if empty).
+    let Some(registry) = vm.service::<ComponentRegistry>() else {
+        return Err(NotYet::layer_absent(REGISTRY, REGISTRY_LAYER, RECORD).into());
+    };
+
+    // 2. Preflight TICK_NODES (section 6.1): AnimNodeSequence elements in AnimTickArray with ActiveCameraAnimInstance.
+    let mut camera_stops = Vec::new();
+    let tick_array = required(vm, component, "AnimTickArray", WHAT)?;
+    for elem in ow_attr::eval::elements("AnimTickArray", &tick_array)? {
+        let Some(node) = object_of(elem, WHAT)? else {
+            continue;
+        };
+        if !is_a_path(&vm.space, node, ANIM_NODE_SEQUENCE_CLASS)? {
+            continue;
+        }
+        require_resident(vm, node, "AnimTickArray sequence node")?;
+        want_scalar(vm, node, "ActiveCameraAnimInstance", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+        let Some(cam) = object_of(&required(vm, node, "ActiveCameraAnimInstance", WHAT)?, WHAT)? else {
+            continue;
+        };
+        require_resident(vm, cam, "ActiveCameraAnimInstance")?;
+        for b in ["bFinished", "bAutoReleaseWhenFinished"] {
+            want_scalar(vm, cam, b, |k| matches!(k, PropKind::Bool), "a scalar bool")?;
+        }
+        for o in ["MoveTrack", "MoveInst", "SourceAnimNode", "InterpGroupInst"] {
+            want_scalar(vm, cam, o, |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+        }
+        if let Some(igi) = object_of(&required(vm, cam, "InterpGroupInst", WHAT)?, WHAT)? {
+            require_resident(vm, igi, "InterpGroupInst")?;
+            want_scalar(vm, igi, "Group", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+            if object_of(&required(vm, igi, "Group", WHAT)?, WHAT)?.is_some() {
+                return Err(NotYet::not_read(CAMERA_INTERP_GROUP, RECORD_GAPS).into());
+            }
+        }
+        camera_stops.push(PlannedCameraStop { node, cam });
+    }
+
+    // 3. Preflight REGISTRY_ENTRY (section 6.2): validate matching state 2 / state 3 pooled entries.
+    let reg_entries: Vec<PooledSequenceEntry> = registry
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+        .entries
+        .clone();
+    let mut has_registry_matches = false;
+    for entry in &reg_entries {
+        if entry.state != 2 && entry.state != 3 {
+            continue;
+        }
+        require_resident(vm, entry.node, "pooled AnimNodeSequence")?;
+        want_scalar(vm, entry.node, "SkelComponent", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
+        if object_of(&required(vm, entry.node, "SkelComponent", WHAT)?, WHAT)? != Some(component) {
+            continue;
+        }
+        has_registry_matches = true;
+        validate_sequence_reset_schema(vm, entry.node)?;
+        if entry.state == 2 {
+            let parents = required(vm, entry.node, "ParentNodes", WHAT)?;
+            for pe in ow_attr::eval::elements("ParentNodes", &parents)? {
+                let Some(parent) = object_of(pe, WHAT)? else {
+                    continue;
+                };
+                if !is_a_path(&vm.space, parent, ANIM_NODE_SLOT_CLASS)? {
+                    continue;
+                }
+                require_resident(vm, parent, "AnimNodeSlot parent")?;
+                let children = required(vm, parent, "Children", WHAT)?;
+                for ch in ow_attr::eval::elements("Children", &children)? {
+                    let _ = object_of(&field(vm, ch, "Anim")?, WHAT)?;
+                    match field(vm, ch, "bMirrorSkeleton")? {
+                        Value::Bool(_) => {}
+                        other => return Err(bad(WHAT, format!("Children.bMirrorSkeleton holds {}, not bool", other.kind_name()))),
+                    }
+                    match field(vm, ch, "bIsAdditive")? {
+                        Value::Bool(_) => {}
+                        other => return Err(bad(WHAT, format!("Children.bIsAdditive holds {}, not bool", other.kind_name()))),
+                    }
+                }
+            }
+        }
+    }
+    if has_registry_matches
+        && let Some(anim) = object_of(&required(vm, component, "Animations", WHAT)?, WHAT)?
+        && is_a_path(&vm.space, anim, ANIM_TREE_CLASS)?
+    {
+        require_resident(vm, anim, "current AnimTree")?;
+        validate_anim_groups_schema(vm, anim)?;
+    }
+
+    // 4. Preflight WITH_TEMPLATE (section 6.4).
+    let template_plan = if let Some(t) = template {
+        require_resident(vm, t, "NewTemplate")?;
+        if !is_a_path(&vm.space, t, ANIM_TREE_CLASS)? {
+            return Err(bad(
+                WHAT,
+                format!("NewTemplate {} is not an {ANIM_TREE_CLASS}", ow_attr::eval::class_path(&vm.space, t)),
+            ));
+        }
+        let pooling = match read(vm, t, "bEnablePooling")? {
+            Some(Value::Bool(b)) => b,
+            Some(other) => return Err(bad(WHAT, format!("bEnablePooling holds {}, not bool", other.kind_name()))),
+            None => false,
+        };
+        let gathered = gather_tree(vm, t)?;
+        let mut pool_hit = None;
+        if pooling
+            && let Some(pool_svc) = vm.service::<AnimTreePool>()
+        {
+            let pool_trees = pool_svc
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("AnimTreePool"))?
+                .trees
+                .clone();
+            for (idx, pt) in pool_trees.into_iter().enumerate() {
+                require_resident(vm, pt, "pooled AnimTree")?;
+                if let Some(v) = read(vm, pt, "AnimTreeTemplate")?
+                    && object_of(&v, WHAT)? == Some(t)
+                {
+                    let pg = gather_tree(vm, pt)?;
+                    let same_classes = |a: &[ObjRef], b: &[ObjRef]| -> Result<bool, VmError> {
+                        if a.len() != b.len() {
+                            return Ok(false);
+                        }
+                        for (&x, &y) in a.iter().zip(b.iter()) {
+                            if vm.space.heap.get(x)?.class != vm.space.heap.get(y)?.class {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    };
+                    if same_classes(&pg.nodes, &gathered.nodes)?
+                        && same_classes(&pg.morphs, &gathered.morphs)?
+                        && same_classes(&pg.controls, &gathered.controls)?
+                    {
+                        pool_hit = Some((idx, pt, pg));
+                        break;
+                    }
+                }
+            }
+        }
+        Some(TemplatePlan {
+            template: t,
+            pooling,
+            gathered,
+            pool_hit,
+        })
+    } else {
+        None
+    };
+
+    Ok(Plan {
+        camera_stops,
+        has_registry_matches,
+        template: template_plan,
+    })
+}
+
+/// Runs `ClearAnimTree` teardown writes (sections 6.1-6.3).
+fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), VmError> {
+    // 1. StopCameraAnim on AnimTickArray AnimNodeSequence entries (section 6.1).
+    for stop in &plan.camera_stops {
+        write(vm, stop.cam, "bFinished", Value::Bool(true), WHAT)?;
+        write(vm, stop.cam, "MoveTrack", Value::Object(None), WHAT)?;
+        write(vm, stop.cam, "MoveInst", Value::Object(None), WHAT)?;
+        write(vm, stop.cam, "SourceAnimNode", Value::Object(None), WHAT)?;
+        write(vm, stop.cam, "bAutoReleaseWhenFinished", Value::Bool(true), WHAT)?;
+        write(vm, stop.node, "ActiveCameraAnimInstance", Value::Object(None), WHAT)?;
+    }
+
+    // 2. Pooled AnimNodeSequence registry Pass 1 (state 2 -> 3) and Pass 2 (state 3 -> 0) (section 6.2).
+    if plan.has_registry_matches {
+        let current_tree = match object_of(&required(vm, component, "Animations", WHAT)?, WHAT)? {
+            Some(a) if is_a_path(&vm.space, a, ANIM_TREE_CLASS)? => Some(a),
+            _ => None,
+        };
+        let len = vm
+            .service::<ComponentRegistry>()
+            .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+            .entries
+            .len();
+
+        // Pass 1: state == 2 matching component.
+        for i in 0..len {
+            let entry = vm
+                .service::<ComponentRegistry>()
+                .unwrap()
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+                .entries[i];
+            if entry.state != 2 {
+                continue;
+            }
+            if object_of(&required(vm, entry.node, "SkelComponent", WHAT)?, WHAT)? != Some(component) {
+                continue;
+            }
+            let parents: Vec<ObjRef> = ow_attr::eval::elements("ParentNodes", &required(vm, entry.node, "ParentNodes", WHAT)?)?
+                .iter()
+                .filter_map(|v| object_of(v, WHAT).ok().flatten())
+                .collect();
+            for parent in parents {
+                if !is_a_path(&vm.space, parent, ANIM_NODE_SLOT_CLASS)? {
+                    continue;
+                }
+                let mut children = ow_attr::eval::elements("Children", &required(vm, parent, "Children", WHAT)?)?.to_vec();
+                let mut changed = false;
+                for ch in &mut children {
+                    if object_of(&field(vm, ch, "Anim")?, WHAT)? == Some(entry.node) {
+                        set_struct_field(&vm.space, ch, "Anim", Value::Object(None))?;
+                        set_struct_field(&vm.space, ch, "bMirrorSkeleton", Value::Bool(false))?;
+                        set_struct_field(&vm.space, ch, "bIsAdditive", Value::Bool(false))?;
+                        changed = true;
+                        break;
+                    }
+                }
+                if changed {
+                    write(vm, parent, "Children", Value::array(children), WHAT)?;
+                }
+            }
+            vm.service::<ComponentRegistry>()
+                .unwrap()
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+                .entries[i]
+                .state = 3;
+        }
+
+        // Pass 2: state == 3 matching component (including entries transitioned 2 -> 3 in Pass 1).
+        for i in 0..len {
+            let entry = vm
+                .service::<ComponentRegistry>()
+                .unwrap()
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+                .entries[i];
+            if entry.state != 3 {
+                continue;
+            }
+            if object_of(&required(vm, entry.node, "SkelComponent", WHAT)?, WHAT)? != Some(component) {
+                continue;
+            }
+            vm.service::<ComponentRegistry>()
+                .unwrap()
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+                .entries[i]
+                .state = 0;
+            write(vm, entry.node, "AnimSeqName", Value::Name(NameId::NONE), WHAT)?;
+            write(vm, entry.node, "AnimSeq", Value::Object(None), WHAT)?;
+            write(vm, entry.node, "SkelComponent", Value::Object(None), WHAT)?;
+            write(vm, entry.node, "ParentNodes", Value::array(Vec::new()), WHAT)?;
+            write(vm, entry.node, "MetaDataSkelControlList", Value::array(Vec::new()), WHAT)?;
+            for b in ["bPlaying", "bRelevant", "bJustBecameRelevant", "bTickDuringPausedAnims", "bDisableCaching"] {
+                write(vm, entry.node, b, Value::Bool(false), WHAT)?;
+            }
+            write(vm, entry.node, "ActiveCameraAnimInstance", Value::Object(None), WHAT)?;
+            for f in ["CurrentTime", "PreviousTime", "NodeTotalWeight"] {
+                write(vm, entry.node, f, Value::Float(0.0), WHAT)?;
+            }
+            if let Some(tree) = current_tree
+                && let Some(groups_val) = read(vm, tree, "AnimGroups")?
+            {
+                let mut groups = ow_attr::eval::elements("AnimGroups", &groups_val)?.to_vec();
+                for g in &mut groups {
+                    if object_of(&field(vm, g, "SynchMaster")?, WHAT)? == Some(entry.node) {
+                        set_struct_field(&vm.space, g, "SynchMaster", Value::Object(None))?;
+                    }
+                    if object_of(&field(vm, g, "NotifyMaster")?, WHAT)? == Some(entry.node) {
+                        set_struct_field(&vm.space, g, "NotifyMaster", Value::Object(None))?;
+                    }
+                    set_struct_field(&vm.space, g, "SynchPctPosition", Value::Float(0.0))?;
+                }
+                write(vm, tree, "AnimGroups", Value::array(groups), WHAT)?;
+            }
+        }
+    }
+
+    // 3. GetAnimTree() teardown hook is a pure no-op (section 6.3). Clear component fields.
     write(vm, component, "bAnimTreeInitialised", Value::Bool(false), WHAT)?;
     write(vm, component, "Animations", Value::Object(None), WHAT)?;
     for name in LISTS {
         write(vm, component, name, Value::array(Vec::new()), WHAT)?;
     }
-    // MORPH_MAP: no write. The port's layout gives a native map no script-visible value (module documentation).
-    write(vm, component, "AnimTreeTemplate", Value::Object(None), WHAT)
+    // MORPH_MAP: no write (port's layout gives a native map no script-visible value).
+    Ok(())
 }
 
-/// The owner's event (module documentation), after the writes.
+/// Duplicates `src` with `outer`, copying its slot values (fresh instantiation).
+fn duplicate_object(vm: &mut Vm, src: ObjRef, outer: Option<ObjRef>) -> Result<ObjRef, VmError> {
+    let (class, slots) = {
+        let x = vm.space.heap.get(src)?;
+        (x.class, x.slots.clone())
+    };
+    let copy = vm.space.heap.alloc(&vm.space.classes, class, NameId::NONE, outer, Origin::Runtime)?;
+    vm.space.heap.get_mut(copy)?.slots = slots;
+    Ok(copy)
+}
+
+/// Remaps internal tree references (`Children`, `ParentNodes`, `SkelControlLists` / `NextControl`, `RootMorphNodes` /
+/// `NodeConns.ChildNodes`) on the duplicated or re-initialized tree according to `map`.
+fn remap_tree_links(vm: &mut Vm, root: ObjRef, gathered_copies: &GatheredTree, map: &DetMap<ObjRef, ObjRef>) -> Result<(), VmError> {
+    let remap_ref = |o: Option<ObjRef>| o.map(|x| map.get(&x).copied().unwrap_or(x));
+    for &n in &gathered_copies.nodes {
+        if let Some(ch_v) = read(vm, n, "Children")? {
+            let mut ch = ow_attr::eval::elements("Children", &ch_v)?.to_vec();
+            for entry in &mut ch {
+                let anim = object_of(&field(vm, entry, "Anim")?, WHAT)?;
+                set_struct_field(&vm.space, entry, "Anim", Value::Object(remap_ref(anim)))?;
+            }
+            write(vm, n, "Children", Value::array(ch), WHAT)?;
+        }
+        if let Some(pv) = read(vm, n, "ParentNodes")? {
+            let parents: Vec<Value> = ow_attr::eval::elements("ParentNodes", &pv)?
+                .iter()
+                .map(|e| Ok(Value::Object(remap_ref(object_of(e, WHAT)?))))
+                .collect::<Result<_, VmError>>()?;
+            write(vm, n, "ParentNodes", Value::array(parents), WHAT)?;
+        }
+    }
+    if let Some(rm_v) = read(vm, root, "RootMorphNodes")? {
+        let roots: Vec<Value> = ow_attr::eval::elements("RootMorphNodes", &rm_v)?
+            .iter()
+            .map(|e| Ok(Value::Object(remap_ref(object_of(e, WHAT)?))))
+            .collect::<Result<_, VmError>>()?;
+        write(vm, root, "RootMorphNodes", Value::array(roots), WHAT)?;
+    }
+    for &m in &gathered_copies.morphs {
+        if let Some(conns_v) = read(vm, m, "NodeConns")? {
+            let mut conns = ow_attr::eval::elements("NodeConns", &conns_v)?.to_vec();
+            for conn in &mut conns {
+                if let Ok(cn) = field(vm, conn, "ChildNodes") {
+                    let remapped: Vec<Value> = ow_attr::eval::elements("ChildNodes", &cn)?
+                        .iter()
+                        .map(|e| Ok(Value::Object(remap_ref(object_of(e, WHAT)?))))
+                        .collect::<Result<_, VmError>>()?;
+                    set_struct_field(&vm.space, conn, "ChildNodes", Value::array(remapped))?;
+                }
+            }
+            write(vm, m, "NodeConns", Value::array(conns), WHAT)?;
+        }
+    }
+    if let Some(scl_v) = read(vm, root, "SkelControlLists")? {
+        let mut scl = ow_attr::eval::elements("SkelControlLists", &scl_v)?.to_vec();
+        for entry in &mut scl {
+            let head = object_of(&field(vm, entry, "ControlHead")?, WHAT)?;
+            set_struct_field(&vm.space, entry, "ControlHead", Value::Object(remap_ref(head)))?;
+        }
+        write(vm, root, "SkelControlLists", Value::array(scl), WHAT)?;
+    }
+    for &c in &gathered_copies.controls {
+        if let Some(nv) = read(vm, c, "NextControl")? {
+            let next = object_of(&nv, WHAT)?;
+            write(vm, c, "NextControl", Value::Object(remap_ref(next)), WHAT)?;
+        }
+    }
+    Ok(())
+}
+
+/// Instantiates or reuses a pooled `AnimTree` from `tp` and runs `InitAnimTree(bForceReinit = true)` (section 6.4).
+fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<(), VmError> {
+    let template_ref = match read(vm, tp.template, "AnimTreeTemplate")? {
+        Some(v) => object_of(&v, WHAT)?.unwrap_or(tp.template),
+        None => tp.template,
+    };
+
+    let (tree, copies) = if let Some((pool_idx, pooled_tree, pooled_gathered)) = tp.pool_hit {
+        // Pop from AnimTreePool and re-initialize every node/morph/control from the template.
+        vm.service::<AnimTreePool>()
+            .unwrap()
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("AnimTreePool"))?
+            .trees
+            .remove(pool_idx);
+        let mut map = DetMap::new();
+        for (&src, &dst) in tp.gathered.nodes.iter().zip(&pooled_gathered.nodes) {
+            let slots = vm.space.heap.get(src)?.slots.clone();
+            vm.space.heap.get_mut(dst)?.slots = slots;
+            map.insert(src, dst);
+        }
+        for (&src, &dst) in tp.gathered.morphs.iter().zip(&pooled_gathered.morphs) {
+            let slots = vm.space.heap.get(src)?.slots.clone();
+            vm.space.heap.get_mut(dst)?.slots = slots;
+            map.insert(src, dst);
+        }
+        for (&src, &dst) in tp.gathered.controls.iter().zip(&pooled_gathered.controls) {
+            let slots = vm.space.heap.get(src)?.slots.clone();
+            vm.space.heap.get_mut(dst)?.slots = slots;
+            map.insert(src, dst);
+        }
+        remap_tree_links(vm, pooled_tree, &pooled_gathered, &map)?;
+        if read(vm, pooled_tree, "AnimTreeTemplate")?.is_some() {
+            write(vm, pooled_tree, "AnimTreeTemplate", Value::Object(Some(template_ref)), WHAT)?;
+        }
+        (pooled_tree, pooled_gathered)
+    } else {
+        // Fresh instantiation: outer is WorldInfo if bEnablePooling (standing in for UWorld), else component.
+        let tree_outer = if tp.pooling {
+            vm.service::<ow_world::actors::Actors>()
+                .and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()))
+        } else {
+            Some(component)
+        };
+        let tree = duplicate_object(vm, tp.template, tree_outer)?;
+        let mut map = DetMap::new();
+        map.insert(tp.template, tree);
+        let mut node_copies = vec![tree];
+        for &n in tp.gathered.nodes.iter().skip(1) {
+            let c = duplicate_object(vm, n, Some(tree))?;
+            map.insert(n, c);
+            node_copies.push(c);
+        }
+        let mut morph_copies = Vec::with_capacity(tp.gathered.morphs.len());
+        for &m in &tp.gathered.morphs {
+            let c = duplicate_object(vm, m, Some(tree))?;
+            map.insert(m, c);
+            morph_copies.push(c);
+        }
+        let mut control_copies = Vec::with_capacity(tp.gathered.controls.len());
+        for &sc in &tp.gathered.controls {
+            let c = duplicate_object(vm, sc, Some(tree))?;
+            map.insert(sc, c);
+            control_copies.push(c);
+        }
+        let copies = GatheredTree {
+            nodes: node_copies,
+            morphs: morph_copies,
+            controls: control_copies,
+        };
+        remap_tree_links(vm, tree, &copies, &map)?;
+        if read(vm, tree, "AnimTreeTemplate")?.is_some() {
+            write(vm, tree, "AnimTreeTemplate", Value::Object(Some(template_ref)), WHAT)?;
+        }
+        (tree, copies)
+    };
+
+    // Store tree in component.Animations and set AnimTreeTemplate = NewTemplate.
+    write(vm, component, "Animations", Value::Object(Some(tree)), WHAT)?;
+    write(vm, component, "AnimTreeTemplate", Value::Object(Some(tp.template)), WHAT)?;
+
+    // InitAnimTree(bForceReinit = true) (section 6.4):
+    // 1. Early return if ParentAnimComponent != None.
+    if let Some(v) = read(vm, component, "ParentAnimComponent")?
+        && object_of(&v, WHAT)?.is_some()
+    {
+        return Ok(());
+    }
+
+    // 2. If bRebuildAnimTickArray is true: clear Children[1..] on every AnimNodeSlot and clear the flag.
+    let rebuilding = match read(vm, tree, "bRebuildAnimTickArray")? {
+        Some(Value::Bool(true)) => {
+            for &n in &copies.nodes {
+                if is_a_path(&vm.space, n, ANIM_NODE_SLOT_CLASS)?
+                    && let Some(ch_v) = read(vm, n, "Children")?
+                {
+                    let mut ch = ow_attr::eval::elements("Children", &ch_v)?.to_vec();
+                    if ch.len() > 1 {
+                        ch.truncate(1);
+                        write(vm, n, "Children", Value::array(ch), WHAT)?;
+                    }
+                }
+            }
+            write(vm, tree, "bRebuildAnimTickArray", Value::Bool(false), WHAT)?;
+            true
+        }
+        _ => false,
+    };
+
+    // 3. Rebuild ParentNodes unless bParentNodeArrayBuilt is already true and not rebuilding.
+    let parents_built = matches!(read(vm, tree, "bParentNodeArrayBuilt")?, Some(Value::Bool(true)));
+    if rebuilding || !parents_built {
+        let mut parent_map: DetMap<ObjRef, Vec<Value>> = DetMap::new();
+        for &n in &copies.nodes {
+            parent_map.insert(n, Vec::new());
+        }
+        for &n in &copies.nodes {
+            for ch in child_anims(vm, n)? {
+                parent_map.entry(ch).or_default().push(Value::Object(Some(n)));
+            }
+        }
+        for (&n, plist) in &parent_map {
+            if read(vm, n, "ParentNodes")?.is_some() {
+                write(vm, n, "ParentNodes", Value::array(plist.clone()), WHAT)?;
+            }
+        }
+        if read(vm, tree, "bParentNodeArrayBuilt")?.is_some() {
+            write(vm, tree, "bParentNodeArrayBuilt", Value::Bool(true), WHAT)?;
+        }
+    }
+
+    // 4. Rebuild component.AnimTickArray: increment TickTag, walk reachable nodes in tree order, set SkelComponent /
+    //    NodeTickTag / TickArrayIndex, cache on AnimTree.AnimTickArray, and run basic InitAnim flag reset.
+    let tag = match read(vm, component, "TickTag")? {
+        Some(Value::Int(t)) => {
+            let next = t.wrapping_add(1);
+            write(vm, component, "TickTag", Value::Int(next), WHAT)?;
+            next
+        }
+        _ => 1,
+    };
+    let mut tick_list = Vec::with_capacity(copies.nodes.len());
+    for (idx, &n) in copies.nodes.iter().enumerate() {
+        if read(vm, n, "SkelComponent")?.is_some() {
+            write(vm, n, "SkelComponent", Value::Object(Some(component)), WHAT)?;
+        }
+        if read(vm, n, "NodeTickTag")?.is_some() {
+            write(vm, n, "NodeTickTag", Value::Int(tag), WHAT)?;
+        }
+        if read(vm, n, "TickArrayIndex")?.is_some() {
+            let idx_i32 = i32::try_from(idx).map_err(|_| bad(WHAT, "AnimTickArray index past i32"))?;
+            write(vm, n, "TickArrayIndex", Value::Int(idx_i32), WHAT)?;
+        }
+        if read(vm, n, "bRelevant")?.is_some() {
+            write(vm, n, "bRelevant", Value::Bool(false), WHAT)?;
+        }
+        if read(vm, n, "bJustBecameRelevant")?.is_some() {
+            write(vm, n, "bJustBecameRelevant", Value::Bool(false), WHAT)?;
+        }
+        tick_list.push(Value::Object(Some(n)));
+    }
+    write(vm, component, "AnimTickArray", Value::array(tick_list.clone()), WHAT)?;
+    if read(vm, tree, "AnimTickArray")?.is_some() {
+        write(vm, tree, "AnimTickArray", Value::array(tick_list), WHAT)?;
+    }
+
+    // 5. Rebuild SkelControlTickArray from SkelControlLists when SkeletalMesh != None.
+    let has_mesh = match read(vm, component, "SkeletalMesh")? {
+        Some(v) => object_of(&v, WHAT)?.is_some(),
+        None => false,
+    };
+    if has_mesh && !copies.controls.is_empty() {
+        let ctrl_vals: Vec<Value> = copies.controls.iter().map(|&c| Value::Object(Some(c))).collect();
+        write(vm, component, "SkelControlTickArray", Value::array(ctrl_vals), WHAT)?;
+    }
+
+    // 6. Dispatch Owner.PostInitAnimTree(component) when Owner != None (section 6.4 step 6).
+    if let Some(owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? {
+        let (class, state) = {
+            let x = vm.space.heap.get(owner)?;
+            (x.class, x.state)
+        };
+        let Some(f) = vm.find_method(class, POST_INIT_EVENT, state)? else {
+            return Err(bad(WHAT, NO_POST_INIT_EVENT));
+        };
+        vm.call(f, Some(owner), vec![Value::Object(Some(component))])?;
+    }
+
+    // 7. Mark component initialized.
+    write(vm, component, "bAnimTreeInitialised", Value::Bool(true), WHAT)
+}
+
+/// The owner's `AnimTreeUpdated(component)` event (section 6.4 step 4), after teardown/install.
 fn notify_owner(vm: &mut Vm, component: ObjRef) -> Result<(), VmError> {
     let Some(owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? else {
         return Ok(());
@@ -191,9 +955,18 @@ fn after_writes(e: VmError) -> VmError {
 
 /// `SetAnimTreeTemplate(NewTemplate)` on `component` in Off (module documentation).
 pub fn set_anim_tree_template(vm: &mut Vm, component: ObjRef, template: Option<ObjRef>) -> Result<(), VmError> {
-    preflight(vm, component, template)?;
-    writes(vm, component).map_err(after_writes)?;
-    notify_owner(vm, component).map_err(after_writes)
+    let plan = preflight(vm, component, template)?;
+    let run = |vm: &mut Vm| -> Result<(), VmError> {
+        clear_anim_tree(vm, component, &plan)?;
+        // Section 6.4 step 1: unconditionally clear bForceNonThreadedSkelUpdate right after ClearAnimTree.
+        write(vm, component, "bForceNonThreadedSkelUpdate", Value::Bool(false), WHAT)?;
+        match plan.template {
+            Some(tp) => install_template(vm, component, tp)?,
+            None => write(vm, component, "AnimTreeTemplate", Value::Object(None), WHAT)?,
+        }
+        notify_owner(vm, component)
+    };
+    run(vm).map_err(after_writes)
 }
 
 fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

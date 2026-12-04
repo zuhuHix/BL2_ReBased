@@ -1,8 +1,9 @@
-//! Tests of `SkeletalMeshComponent.SetAnimTreeTemplate` in Off (NATIVE_SET_ANIM_TREE_TEMPLATE.md; lane
-//! IMPL-SETANIMTREETEMPLATE) on one invented `Engine` package built with `ow_package::testkit` (AGENTS.md rule 9):
-//! `Actor`, `ActorComponent` (`Owner`), `SkeletalMeshComponent` with the note's fields and the native, and `ToyOwner`,
-//! an actor whose `AnimTreeUpdated` event calls the invented native `ToyRecord(SkelMesh)` that the tests bind. Every
-//! call goes through the VM, and every refusal is graded by its `NotYet` kind.
+//! Tests of `SkeletalMeshComponent.SetAnimTreeTemplate` in Off (`NATIVE_SET_ANIM_TREE_TEMPLATE.md` and
+//! `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 6) on one invented `Engine` package built with
+//! `ow_package::testkit` (AGENTS.md rule 9): `Actor`, `ActorComponent` (`Owner`), `SkeletalMeshComponent` with the
+//! note's fields and the native, and `ToyOwner`, an actor whose `PostInitAnimTree` and `AnimTreeUpdated` events call
+//! invented natives that the tests bind. Every call goes through the VM, and every refusal is graded by its `NotYet`
+//! kind.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -13,8 +14,9 @@ use ow_attr::AttributeSystem;
 use ow_core::{Missing, NotYet, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
-use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{NameId, ObjRef, PropAddr, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
 use ow_vm::api::{NativeCall, StubPolicy, Vm};
@@ -26,12 +28,27 @@ const NATIVE: u32 = 0x400 | 0x20000;
 const EVENT_FLAGS: u32 = 0x1 | 0x2 | 0x800 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-const IMPORTS: [&str; 6] = ["Class", "Function", "ObjectProperty", "BoolProperty", "ArrayProperty", "MapProperty"];
+const IMPORTS: [&str; 7] = [
+    "Class",
+    "Function",
+    "ObjectProperty",
+    "BoolProperty",
+    "IntProperty",
+    "ArrayProperty",
+    "MapProperty",
+];
 
 const PATH: &str = "Engine.SkeletalMeshComponent.SetAnimTreeTemplate";
 const RECORD_KEY: &str = "ToyOwner.ToyRecord(object)";
+const POST_INIT_KEY: &str = "ToyOwner.ToyPostInit(object)";
 /// Fields the teardown writes, checked unchanged after a preflight refusal.
-const WRITTEN: [&str; 4] = ["AnimTreeTemplate", "bAnimTreeInitialised", "ActiveMorphs", "SkelControlTickArray"];
+const WRITTEN: [&str; 5] = [
+    "AnimTreeTemplate",
+    "bAnimTreeInitialised",
+    "bForceNonThreadedSkelUpdate",
+    "ActiveMorphs",
+    "SkelControlTickArray",
+];
 
 fn engine() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
@@ -42,7 +59,10 @@ fn engine() -> Vec<u8> {
     let mesh = t.class("SkeletalMeshComponent", component);
     t.prop("Object", mesh, "AnimTreeTemplate", 0, object);
     t.prop("Object", mesh, "Animations", 0, object);
+    t.prop("Object", mesh, "SkeletalMesh", 0, object);
     t.prop("Bool", mesh, "bAnimTreeInitialised", 0, 0);
+    t.prop("Bool", mesh, "bForceNonThreadedSkelUpdate", 0, 0);
+    t.prop("Int", mesh, "TickTag", 0, 0);
     for name in LISTS {
         let array = t.p.next_export();
         t.prop("Array", mesh, name, 0, array + 1);
@@ -54,6 +74,16 @@ fn engine() -> Vec<u8> {
     let owner = t.class("ToyOwner", actor);
     let skel = || Param { type_ref: component, ..Param::new("Object", "SkelMesh") };
     let record = t.function(owner, "ToyRecord", &[skel()], None, &[], &FunctionSpec::new(NATIVE, "ToyRecord"), |_| None);
+    let post_init = t.function(owner, "ToyPostInit", &[skel()], None, &[], &FunctionSpec::new(NATIVE, "ToyPostInit"), |_| None);
+    t.function(owner, "PostInitAnimTree", &[skel()], None, &[], &FunctionSpec::new(EVENT_FLAGS, "PostInitAnimTree"), |f| {
+        let mut a = Asm::new();
+        a.stmt().final_function(post_init.function, |a| {
+            a.local(f.get("SkelMesh"));
+        });
+        a.stmt().return_nothing();
+        a.end();
+        Some(a)
+    });
     t.function(owner, "AnimTreeUpdated", &[skel()], None, &[], &FunctionSpec::new(EVENT_FLAGS, "AnimTreeUpdated"), |f| {
         let mut a = Asm::new();
         a.stmt().final_function(record.function, |a| {
@@ -66,22 +96,126 @@ fn engine() -> Vec<u8> {
     t.build()
 }
 
-/// What `ToyRecord` saw, and whether it refuses.
+/// What `ToyPostInit` and `ToyRecord` saw, and whether `ToyRecord` refuses.
 #[derive(Default)]
 struct Seen {
     calls: Vec<(Option<ObjRef>, Value)>,
+    events: Vec<(&'static str, bool)>,
     refuse: bool,
+}
+
+struct AnimClasses {
+    anim_blend_child: StructId,
+    anim_group: StructId,
+    skel_control_list_head: StructId,
 }
 
 struct Fx {
     vm: Vm,
     dir: PathBuf,
     seen: Rc<RefCell<Seen>>,
+    anim: AnimClasses,
 }
 
 impl Drop for Fx {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn pdecl(space: &mut ObjectSpace, name: &str, kind: PropKind) -> PropertyDecl {
+    PropertyDecl::new(space.names.intern(name), kind)
+}
+
+fn struct_fields(v: &Value) -> &[Value] {
+    match v {
+        Value::Struct(s) => &s.fields,
+        other => panic!("expected Value::Struct, got {other:?}"),
+    }
+}
+
+fn define_anim_classes(space: &mut ObjectSpace) -> AnimClasses {
+    let object = space.classes.by_path("Engine.Object").unwrap();
+    let obj = PropKind::Object { class: object };
+    let arr_obj = PropKind::Array(Box::new(obj.clone()));
+
+    let fields = vec![
+        pdecl(space, "Anim", obj.clone()),
+        pdecl(space, "bMirrorSkeleton", PropKind::Bool),
+        pdecl(space, "bIsAdditive", PropKind::Bool),
+    ];
+    let anim_blend_child = space.classes.define_struct("Engine.AnimBlendChild", None, fields).unwrap();
+
+    let fields = vec![
+        pdecl(space, "SynchMaster", obj.clone()),
+        pdecl(space, "NotifyMaster", obj.clone()),
+        pdecl(space, "SynchPctPosition", PropKind::Float),
+    ];
+    let anim_group = space.classes.define_struct("Engine.AnimGroup", None, fields).unwrap();
+
+    let fields = vec![pdecl(space, "ControlHead", obj.clone())];
+    let skel_control_list_head = space.classes.define_struct("Engine.SkelControlListHead", None, fields).unwrap();
+
+    let fields = vec![
+        pdecl(space, "SkelComponent", obj.clone()),
+        pdecl(space, "ParentNodes", arr_obj.clone()),
+        pdecl(space, "NodeTickTag", PropKind::Int),
+        pdecl(space, "TickArrayIndex", PropKind::Int),
+        pdecl(space, "bRelevant", PropKind::Bool),
+        pdecl(space, "bJustBecameRelevant", PropKind::Bool),
+        pdecl(space, "NodeTotalWeight", PropKind::Float),
+        pdecl(space, "bTickDuringPausedAnims", PropKind::Bool),
+        pdecl(space, "bDisableCaching", PropKind::Bool),
+    ];
+    let anim_node = space.classes.define("Engine.AnimNode", Some(object), fields).unwrap();
+
+    let fields = vec![
+        pdecl(space, "AnimSeqName", PropKind::Name),
+        pdecl(space, "AnimSeq", obj.clone()),
+        pdecl(space, "MetaDataSkelControlList", arr_obj.clone()),
+        pdecl(space, "bPlaying", PropKind::Bool),
+        pdecl(space, "ActiveCameraAnimInstance", obj.clone()),
+        pdecl(space, "CurrentTime", PropKind::Float),
+        pdecl(space, "PreviousTime", PropKind::Float),
+    ];
+    let _anim_seq = space.classes.define("Engine.AnimNodeSequence", Some(anim_node), fields).unwrap();
+
+    let fields = vec![pdecl(space, "Children", PropKind::Array(Box::new(PropKind::Struct(anim_blend_child))))];
+    let anim_blend = space.classes.define("Engine.AnimNodeBlendBase", Some(anim_node), fields).unwrap();
+    let _anim_slot = space.classes.define("Engine.AnimNodeSlot", Some(anim_blend), vec![]).unwrap();
+
+    let fields = vec![
+        pdecl(space, "AnimGroups", PropKind::Array(Box::new(PropKind::Struct(anim_group)))),
+        pdecl(space, "bEnablePooling", PropKind::Bool),
+        pdecl(space, "bRebuildAnimTickArray", PropKind::Bool),
+        pdecl(space, "bParentNodeArrayBuilt", PropKind::Bool),
+        pdecl(space, "AnimTreeTemplate", obj.clone()),
+        pdecl(space, "AnimTickArray", arr_obj.clone()),
+        pdecl(space, "RootMorphNodes", arr_obj.clone()),
+        pdecl(space, "SkelControlLists", PropKind::Array(Box::new(PropKind::Struct(skel_control_list_head)))),
+    ];
+    let _anim_tree = space.classes.define("Engine.AnimTree", Some(anim_blend), fields).unwrap();
+
+    let fields = vec![pdecl(space, "NextControl", obj.clone())];
+    let _skel_ctrl = space.classes.define("Engine.SkelControlBase", Some(object), fields).unwrap();
+
+    let fields = vec![pdecl(space, "Group", obj.clone())];
+    let _interp_group_inst = space.classes.define("Engine.InterpGroupInst", Some(object), fields).unwrap();
+
+    let fields = vec![
+        pdecl(space, "bFinished", PropKind::Bool),
+        pdecl(space, "bAutoReleaseWhenFinished", PropKind::Bool),
+        pdecl(space, "MoveTrack", obj.clone()),
+        pdecl(space, "MoveInst", obj.clone()),
+        pdecl(space, "SourceAnimNode", obj.clone()),
+        pdecl(space, "InterpGroupInst", obj),
+    ];
+    let _cam_anim_inst = space.classes.define("Engine.CameraAnimInst", Some(object), fields).unwrap();
+
+    AnimClasses {
+        anim_blend_child,
+        anim_group,
+        skel_control_list_head,
     }
 }
 
@@ -101,6 +235,7 @@ fn fx(mode: ParityMode, registry: bool) -> Fx {
     for c in ["Engine.SkeletalMeshComponent", "Engine.ToyOwner"] {
         vm.find_class(c).unwrap();
     }
+    let anim = define_anim_classes(&mut vm.space);
     register(&mut vm).unwrap();
     if registry {
         add_empty_registry(&mut vm).unwrap();
@@ -112,7 +247,16 @@ fn fx(mode: ParityMode, registry: bool) -> Fx {
         RECORD_KEY,
         Rc::new(move |c: &mut NativeCall<'_>| {
             let arg = c.arg(0)?.clone();
+            let init = match &arg {
+                Value::Object(Some(m)) => {
+                    let cl = c.vm.space.heap.get(*m)?.class;
+                    let p = c.vm.space.prop(cl, "bAnimTreeInitialised").unwrap();
+                    matches!(c.vm.space.read(*m, PropAddr::scalar(p))?, Value::Bool(true))
+                }
+                _ => false,
+            };
             s.borrow_mut().calls.push((c.this, arg));
+            s.borrow_mut().events.push(("AnimTreeUpdated", init));
             if s.borrow().refuse {
                 return Err(NotYet::not_read("an invented owner refusal", "toy").into());
             }
@@ -120,13 +264,46 @@ fn fx(mode: ParityMode, registry: bool) -> Fx {
         }),
     )
     .unwrap();
-    Fx { vm, dir, seen }
+    let s2 = seen.clone();
+    vm.register_native(
+        POST_INIT_KEY,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let arg = c.arg(0)?.clone();
+            let init = match &arg {
+                Value::Object(Some(m)) => {
+                    let cl = c.vm.space.heap.get(*m)?.class;
+                    let p = c.vm.space.prop(cl, "bAnimTreeInitialised").unwrap();
+                    matches!(c.vm.space.read(*m, PropAddr::scalar(p))?, Value::Bool(true))
+                }
+                _ => false,
+            };
+            s2.borrow_mut().events.push(("PostInitAnimTree", init));
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    Fx { vm, dir, seen, anim }
 }
 
 impl Fx {
     fn obj(&mut self, class: &str) -> ObjRef {
+        if let Some(c) = self.vm.space.classes.by_path(class) {
+            return self.vm.space.alloc(c, "Obj", None, Origin::Runtime).unwrap();
+        }
         let c = self.vm.find_class(class).unwrap();
         ow_vm::interp::instantiate_from_defaults(&mut self.vm, c).unwrap()
+    }
+
+    fn make_struct(&mut self, ty: StructId, fields: Vec<(&str, Value)>) -> Value {
+        let mut v = self.vm.space.classes.zero_value(&PropKind::Struct(ty));
+        let layout = self.vm.space.classes.struct_layout(ty).unwrap().clone();
+        let sv = v.struct_mut().unwrap();
+        for (name, val) in fields {
+            let id = self.vm.space.names.intern(name);
+            let (i, _) = layout.field(id).unwrap();
+            sv.fields[usize::try_from(i).unwrap()] = val;
+        }
+        v
     }
 
     fn set(&mut self, o: ObjRef, name: &str, v: Value) {
@@ -156,6 +333,7 @@ impl Fx {
         let thing = self.obj("Engine.Actor");
         self.set(mesh, "AnimTreeTemplate", Value::Object(Some(thing)));
         self.set(mesh, "bAnimTreeInitialised", Value::Bool(true));
+        self.set(mesh, "bForceNonThreadedSkelUpdate", Value::Bool(true));
         for name in ["AnimAlwaysTickArray", "SkelControlTickArray", "ActiveMorphs", "ActiveCurveMorphs"] {
             self.set(mesh, name, Value::array(vec![Value::Object(Some(thing))]));
         }
@@ -190,56 +368,271 @@ fn without_the_registry_layer_the_walk_is_layer_absent() {
     assert_eq!(x.written(mesh), before);
 }
 
-/// Items 1-3 come before the walk, in the note's order, each a `NotRead` that writes nothing: a template first
-/// (whatever the component holds), then a non-empty tick list, then a set `Animations`.
+/// `TICK_NODES` retired (section 6.1): `AnimNodeSequence` entries in `AnimTickArray` with an active `CameraAnimInst`
+/// stop the camera anim (when `InterpGroupInst` is `None` or has `Group == None`); a non-`None` `InterpGroupInst.Group`
+/// refuses with narrow `CAMERA_INTERP_GROUP` before any write.
 #[test]
-fn items_one_to_three_are_not_read_in_the_notes_order() {
+fn tick_nodes_stops_camera_anim_and_refuses_non_none_interp_group() {
     let mut x = fx(ParityMode::Off, true);
     let mesh = x.dirty_mesh();
-    let node = x.obj("Engine.Actor");
-    x.set(mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(node))]));
-    x.set(mesh, "Animations", Value::Object(Some(node)));
+    let seq = x.obj("Engine.AnimNodeSequence");
+    let cam = x.obj("Engine.CameraAnimInst");
+    let igi = x.obj("Engine.InterpGroupInst");
+    let grp = x.obj("Engine.Actor");
+    let dummy = x.obj("Engine.Actor");
+    x.set(cam, "MoveTrack", Value::Object(Some(dummy)));
+    x.set(cam, "MoveInst", Value::Object(Some(dummy)));
+    x.set(cam, "SourceAnimNode", Value::Object(Some(seq)));
+    x.set(cam, "InterpGroupInst", Value::Object(Some(igi)));
+    x.set(igi, "Group", Value::Object(Some(grp)));
+    x.set(seq, "ActiveCameraAnimInstance", Value::Object(Some(cam)));
+    x.set(mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(seq))]));
+
+    // Non-None InterpGroupInst.Group refuses cleanly before any write.
     let before = x.written(mesh);
-    let template = x.obj("Engine.Actor");
-    let n = not_yet(x.call(mesh, Some(template)));
-    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, WITH_TEMPLATE, RECORD));
     let n = not_yet(x.call(mesh, None));
-    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, TICK_NODES));
-    x.set(mesh, "AnimTickArray", Value::array(Vec::new()));
-    let n = not_yet(x.call(mesh, None));
-    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, CURRENT_TREE));
+    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, CAMERA_INTERP_GROUP, RECORD_GAPS));
     assert!(!ow_core::notyet::is_partial_writes(&n.what));
-    assert_eq!(x.written(mesh), before, "nothing written");
-}
-
-/// A registry entry that names the component: the handlers are not read, `NotYet { NotRead }` before any write. An
-/// entry naming another component is passed over.
-#[test]
-fn a_registry_entry_naming_the_component_is_not_read() {
-    let mut x = fx(ParityMode::Off, true);
-    let other = x.obj("Engine.SkeletalMeshComponent");
-    let registry = x.vm.service::<ComponentRegistry>().unwrap();
-    registry.borrow_mut().entries.push(other);
-    let passed = x.dirty_mesh();
-    assert_eq!(x.call(passed, None).unwrap(), Value::None, "an entry for another component is passed over");
-    let mesh = x.dirty_mesh();
-    registry.borrow_mut().entries.push(mesh);
-    let before = x.written(mesh);
-    let n = not_yet(x.call(mesh, None));
-    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, REGISTRY_ENTRY, RECORD));
     assert_eq!(x.written(mesh), before);
+    assert_eq!(x.get(cam, "bFinished"), Value::Bool(false));
+
+    // Clearing InterpGroupInst.Group allows StopCameraAnim to complete.
+    x.set(igi, "Group", Value::Object(None));
+    assert_eq!(x.call(mesh, None).unwrap(), Value::None);
+    assert_eq!(x.get(cam, "bFinished"), Value::Bool(true));
+    assert_eq!(x.get(cam, "bAutoReleaseWhenFinished"), Value::Bool(true));
+    assert_eq!(x.get(cam, "MoveTrack"), Value::Object(None));
+    assert_eq!(x.get(cam, "MoveInst"), Value::Object(None));
+    assert_eq!(x.get(cam, "SourceAnimNode"), Value::Object(None));
+    assert_eq!(x.get(seq, "ActiveCameraAnimInstance"), Value::Object(None));
+    assert_eq!(len(&x.get(mesh, "AnimTickArray")), 0);
 }
 
-/// The slice's case (the ruling): an empty registry, `Owner` None. Every write in the note's order, the map left
-/// as it is, and no event.
+/// `REGISTRY_ENTRY` retired (section 6.2): Pass 1 transitions matching state `2 -> 3` and unlinks the first matching
+/// `AnimNodeSlot` child (`Anim = None, bMirrorSkeleton = false, bIsAdditive = false`); Pass 2 transitions matching
+/// state `3 -> 0`, resets sequence fields, and cleans `AnimGroups` entries referencing the node. Entries for another
+/// component are left untouched.
+#[test]
+fn registry_entry_two_pass_unlinks_slot_and_resets_sequence() {
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    let other_mesh = x.obj("Engine.SkeletalMeshComponent");
+
+    let tree = x.obj("Engine.AnimTree");
+    let slot = x.obj("Engine.AnimNodeSlot");
+    let seq = x.obj("Engine.AnimNodeSequence");
+    let other_seq = x.obj("Engine.AnimNodeSequence");
+    let dummy = x.obj("Engine.Actor");
+
+    let name_id = x.vm.space.names.intern("RunAnim");
+    x.set(seq, "SkelComponent", Value::Object(Some(mesh)));
+    x.set(seq, "ParentNodes", Value::array(vec![Value::Object(Some(slot))]));
+    x.set(seq, "AnimSeqName", Value::Name(name_id));
+    x.set(seq, "AnimSeq", Value::Object(Some(dummy)));
+    x.set(seq, "MetaDataSkelControlList", Value::array(vec![Value::Object(Some(dummy))]));
+    x.set(seq, "bPlaying", Value::Bool(true));
+    x.set(seq, "bRelevant", Value::Bool(true));
+    x.set(seq, "bJustBecameRelevant", Value::Bool(true));
+    x.set(seq, "bTickDuringPausedAnims", Value::Bool(true));
+    x.set(seq, "bDisableCaching", Value::Bool(true));
+    x.set(seq, "CurrentTime", Value::Float(1.5));
+    x.set(seq, "PreviousTime", Value::Float(1.0));
+    x.set(seq, "NodeTotalWeight", Value::Float(0.75));
+    x.set(seq, "ActiveCameraAnimInstance", Value::Object(Some(dummy)));
+
+    x.set(other_seq, "SkelComponent", Value::Object(Some(other_mesh)));
+    x.set(other_seq, "bPlaying", Value::Bool(true));
+
+    let ch_ty = x.anim.anim_blend_child;
+    let c0 = x.make_struct(
+        ch_ty,
+        vec![
+            ("Anim", Value::Object(Some(seq))),
+            ("bMirrorSkeleton", Value::Bool(true)),
+            ("bIsAdditive", Value::Bool(true)),
+        ],
+    );
+    let c1 = x.make_struct(
+        ch_ty,
+        vec![
+            ("Anim", Value::Object(Some(seq))),
+            ("bMirrorSkeleton", Value::Bool(true)),
+            ("bIsAdditive", Value::Bool(true)),
+        ],
+    );
+    x.set(slot, "Children", Value::array(vec![c0, c1]));
+
+    let grp_ty = x.anim.anim_group;
+    let grp = x.make_struct(
+        grp_ty,
+        vec![
+            ("SynchMaster", Value::Object(Some(seq))),
+            ("NotifyMaster", Value::Object(Some(seq))),
+            ("SynchPctPosition", Value::Float(0.5)),
+        ],
+    );
+    x.set(tree, "AnimGroups", Value::array(vec![grp]));
+    x.set(mesh, "Animations", Value::Object(Some(tree)));
+
+    let registry = x.vm.service::<ComponentRegistry>().unwrap();
+    registry.borrow_mut().entries.push(PooledSequenceEntry { node: other_seq, state: 2 });
+    registry.borrow_mut().entries.push(PooledSequenceEntry { node: seq, state: 2 });
+
+    assert_eq!(x.call(mesh, None).unwrap(), Value::None);
+
+    // Registry state: other untouched (2), ours transitioned 2 -> 3 -> 0.
+    let entries = registry.borrow().entries.clone();
+    assert_eq!(entries[0], PooledSequenceEntry { node: other_seq, state: 2 });
+    assert_eq!(entries[1], PooledSequenceEntry { node: seq, state: 0 });
+    assert_eq!(x.get(other_seq, "bPlaying"), Value::Bool(true));
+
+    // Only the FIRST matching slot child was cleared.
+    let ch = x.get(slot, "Children");
+    let elems = ch.elements().unwrap();
+    assert_eq!(struct_fields(&elems[0]), &[Value::Object(None), Value::Bool(false), Value::Bool(false)]);
+    assert_eq!(struct_fields(&elems[1]), &[Value::Object(Some(seq)), Value::Bool(true), Value::Bool(true)]);
+
+    // Sequence reset fields.
+    assert_eq!(x.get(seq, "AnimSeqName"), Value::Name(NameId::NONE));
+    assert_eq!(x.get(seq, "AnimSeq"), Value::Object(None));
+    assert_eq!(x.get(seq, "SkelComponent"), Value::Object(None));
+    assert_eq!(len(&x.get(seq, "ParentNodes")), 0);
+    assert_eq!(len(&x.get(seq, "MetaDataSkelControlList")), 0);
+    assert_eq!(x.get(seq, "bPlaying"), Value::Bool(false));
+    assert_eq!(x.get(seq, "bRelevant"), Value::Bool(false));
+    assert_eq!(x.get(seq, "bJustBecameRelevant"), Value::Bool(false));
+    assert_eq!(x.get(seq, "bTickDuringPausedAnims"), Value::Bool(false));
+    assert_eq!(x.get(seq, "bDisableCaching"), Value::Bool(false));
+    assert_eq!(x.get(seq, "CurrentTime"), Value::Float(0.0));
+    assert_eq!(x.get(seq, "PreviousTime"), Value::Float(0.0));
+    assert_eq!(x.get(seq, "NodeTotalWeight"), Value::Float(0.0));
+    assert_eq!(x.get(seq, "ActiveCameraAnimInstance"), Value::Object(None));
+
+    // AnimGroups cleaned on the previous tree.
+    let ag = x.get(tree, "AnimGroups");
+    assert_eq!(struct_fields(&ag.elements().unwrap()[0]), &[Value::Object(None), Value::Object(None), Value::Float(0.0)]);
+}
+
+/// `WITH_TEMPLATE` retired (section 6.4): fresh template instantiation duplicates nodes and skel controls, remaps
+/// internal links, truncates `AnimNodeSlot.Children[1..]` when `bRebuildAnimTickArray` is set, rebuilds `ParentNodes`,
+/// populates `AnimTickArray` and `SkelControlTickArray`, clears `bForceNonThreadedSkelUpdate`, dispatches
+/// `Owner.PostInitAnimTree` BEFORE `bAnimTreeInitialised = true`, and finally dispatches `Owner.AnimTreeUpdated`.
+#[test]
+fn with_template_duplicates_initializes_and_runs_events_in_order() {
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    let owner = x.obj("Engine.ToyOwner");
+    let skel_mesh = x.obj("Engine.Actor");
+    x.set(mesh, "Owner", Value::Object(Some(owner)));
+    x.set(mesh, "SkeletalMesh", Value::Object(Some(skel_mesh)));
+
+    // Build a template AnimTree -> AnimNodeSlot (2 children) -> AnimNodeSequence + SkelControlBase.
+    let tmpl = x.obj("Engine.AnimTree");
+    let tmpl_slot = x.obj("Engine.AnimNodeSlot");
+    let tmpl_seq0 = x.obj("Engine.AnimNodeSequence");
+    let tmpl_seq1 = x.obj("Engine.AnimNodeSequence");
+    let tmpl_ctrl = x.obj("Engine.SkelControlBase");
+    let ch_ty = x.anim.anim_blend_child;
+    let sc_ty = x.anim.skel_control_list_head;
+    let sc0 = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(tmpl_seq0)))]);
+    let sc1 = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(tmpl_seq1)))]);
+    x.set(tmpl_slot, "Children", Value::array(vec![sc0, sc1]));
+    let root_ch = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(tmpl_slot)))]);
+    x.set(tmpl, "Children", Value::array(vec![root_ch]));
+    x.set(tmpl, "bRebuildAnimTickArray", Value::Bool(true));
+    let head = x.make_struct(sc_ty, vec![("ControlHead", Value::Object(Some(tmpl_ctrl)))]);
+    x.set(tmpl, "SkelControlLists", Value::array(vec![head]));
+
+    assert_eq!(x.call(mesh, Some(tmpl)).unwrap(), Value::None);
+
+    // Component fields.
+    assert_eq!(x.get(mesh, "AnimTreeTemplate"), Value::Object(Some(tmpl)));
+    assert_eq!(x.get(mesh, "bForceNonThreadedSkelUpdate"), Value::Bool(false));
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+    let inst_tree = match x.get(mesh, "Animations") {
+        Value::Object(Some(t)) => t,
+        other => panic!("expected instanced AnimTree, got {other:?}"),
+    };
+    assert_ne!(inst_tree, tmpl, "fresh copy duplicated, not template itself");
+    assert_eq!(x.get(inst_tree, "bRebuildAnimTickArray"), Value::Bool(false));
+    assert_eq!(x.get(inst_tree, "bParentNodeArrayBuilt"), Value::Bool(true));
+
+    // Slot child list was truncated to 1 because bRebuildAnimTickArray was true; child link was remapped!
+    let inst_slot = match struct_fields(&x.get(inst_tree, "Children").elements().unwrap()[0])[0] {
+        Value::Object(Some(s)) => s,
+        ref other => panic!("expected instanced slot, got {other:?}"),
+    };
+    assert_ne!(inst_slot, tmpl_slot);
+    let slot_children = x.get(inst_slot, "Children");
+    assert_eq!(slot_children.elements().unwrap().len(), 1, "Children[1..] truncated");
+    let inst_seq0 = match struct_fields(&slot_children.elements().unwrap()[0])[0] {
+        Value::Object(Some(s)) => s,
+        ref other => panic!("expected instanced seq0, got {other:?}"),
+    };
+    assert_ne!(inst_seq0, tmpl_seq0);
+
+    // ParentNodes rebuilt on inst_slot and inst_seq0.
+    assert_eq!(x.get(inst_slot, "ParentNodes"), Value::array(vec![Value::Object(Some(inst_tree))]));
+    assert_eq!(x.get(inst_seq0, "ParentNodes"), Value::array(vec![Value::Object(Some(inst_slot))]));
+    assert_eq!(x.get(inst_seq0, "SkelComponent"), Value::Object(Some(mesh)));
+
+    // AnimTickArray has all duplicated nodes and SkelControlTickArray has the duplicated control.
+    assert_eq!(len(&x.get(mesh, "AnimTickArray")), 4);
+    let ctrl_arr = x.get(mesh, "SkelControlTickArray");
+    assert_eq!(ctrl_arr.elements().unwrap().len(), 1);
+    assert_ne!(ctrl_arr.elements().unwrap()[0], Value::Object(Some(tmpl_ctrl)));
+
+    // Event order: PostInitAnimTree runs while bAnimTreeInitialised == false, then AnimTreeUpdated while true!
+    assert_eq!(
+        x.seen.borrow().events,
+        vec![("PostInitAnimTree", false), ("AnimTreeUpdated", true)]
+    );
+}
+
+/// `AnimTreePool` reuse (section 6.4): when `bEnablePooling` is true and a pooled tree matches `NewTemplate` and
+/// structure, the pooled tree is popped and reused rather than allocating a fresh copy.
+#[test]
+fn with_template_reuses_pooled_anim_tree() {
+    let mut x = fx(ParityMode::Off, true);
+    add_empty_anim_tree_pool(&mut x.vm).unwrap();
+    let mesh = x.dirty_mesh();
+
+    let tmpl = x.obj("Engine.AnimTree");
+    let tmpl_seq = x.obj("Engine.AnimNodeSequence");
+    let ch_ty = x.anim.anim_blend_child;
+    let tch = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(tmpl_seq)))]);
+    x.set(tmpl, "Children", Value::array(vec![tch]));
+    x.set(tmpl, "bEnablePooling", Value::Bool(true));
+
+    let pooled_tree = x.obj("Engine.AnimTree");
+    let pooled_seq = x.obj("Engine.AnimNodeSequence");
+    let pch = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(pooled_seq)))]);
+    x.set(pooled_tree, "Children", Value::array(vec![pch]));
+    x.set(pooled_tree, "AnimTreeTemplate", Value::Object(Some(tmpl)));
+
+    x.vm.service::<AnimTreePool>().unwrap().borrow_mut().trees.push(pooled_tree);
+
+    assert_eq!(x.call(mesh, Some(tmpl)).unwrap(), Value::None);
+    assert_eq!(x.get(mesh, "Animations"), Value::Object(Some(pooled_tree)), "pooled tree reused");
+    assert!(x.vm.service::<AnimTreePool>().unwrap().borrow().trees.is_empty(), "popped from pool");
+    let child_ref = struct_fields(&x.get(pooled_tree, "Children").elements().unwrap()[0])[0].clone();
+    assert_eq!(child_ref, Value::Object(Some(pooled_seq)), "internal link remapped to pooled sequence");
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+}
+
+/// The slice's case (the ruling): an empty registry, `Owner` None, `Animations` set to a current `AnimTree` (`CURRENT_TREE`
+/// retired). Every write in the note's order, `bForceNonThreadedSkelUpdate` cleared, the map left as it is, and no event.
 #[test]
 fn with_an_empty_registry_and_no_owner_it_clears_the_tree_and_sends_nothing() {
     let mut x = fx(ParityMode::Off, true);
     let mesh = x.dirty_mesh();
+    let cur_tree = x.obj("Engine.AnimTree");
+    x.set(mesh, "Animations", Value::Object(Some(cur_tree)));
     assert_eq!(x.call(mesh, None).unwrap(), Value::None);
     assert_eq!(x.get(mesh, "AnimTreeTemplate"), Value::Object(None));
     assert_eq!(x.get(mesh, "Animations"), Value::Object(None));
     assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(false));
+    assert_eq!(x.get(mesh, "bForceNonThreadedSkelUpdate"), Value::Bool(false));
     for name in LISTS {
         assert_eq!(len(&x.get(mesh, name)), 0, "{name}");
     }

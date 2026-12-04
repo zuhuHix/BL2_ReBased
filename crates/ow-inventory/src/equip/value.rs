@@ -36,13 +36,16 @@
 //!   definition's init value (`NormalizedInstantHitDamage`, `NormalizedMeleeDamage`) evaluated with **the weapon** as
 //!   context;
 //! - the value (`NormalizedInstantHitDamage`, `NormalizedMeleeDamage`) is that base with the copied stack applied by
-//!   the stack formula, as a float, nothing rounded. The combine is the single-precision form this VM's attribute let
-//!   uses (`super::let_forms`); which form the game uses is architecture 5.3's open question (UNVERIFIED). Modifiers
-//!   are read as `ow-attr` reads a stack: a None element and a modifier type outside the three are skipped.
+//!   [`combine_normalized_damage`] (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 4.2, clean room; **UNVERIFIED**
+//!   in game): `MT_Scale` (`> 0.0` into `pos_scale`, `<= 0.0` into `neg_scale`), `MT_PreAdd`, and `MT_PostAdd`
+//!   accumulate in **single precision**, then `((pre_add + base) * ((pos_scale + 1.0) / (1.0 - neg_scale)) + post_add)`
+//!   evaluates in **double precision** and rounds once to single precision. Modifiers outside `0..=2` and `None`
+//!   elements are skipped.
 //!
-//! Both values are computed before anything is written. The writes are plain property writes: whether the native
-//! sends an attribute-change notification is not in the note (UNVERIFIED; none is sent). A weapon without a
-//! `WeaponTypeDefinition` is `NotYet { NotRead }` (the note does not say what the native does then).
+//! Both values are computed before anything is written. All six writes are plain property writes with **zero**
+//! attribute-change notifications (confirmed by `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 4.2). A weapon
+//! without a `WeaponTypeDefinition` returns `VmError::Script` before any write (Hub ruling R1,
+//! `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 4.1).
 //!
 //! **Only in `ParityMode::Off`.** The C++ reference has no stand-in, so under Reference both stay unbound and the stub
 //! policy answers them (architecture R3).
@@ -53,9 +56,8 @@
 use std::rc::Rc;
 
 use ow_attr::api::{EvalCx, modifier_id_of};
-use ow_attr::stack::{Modifier, ModifierType, NumKind, combine};
+use ow_attr::stack::{Modifier, ModifierType};
 use ow_core::ParityMode;
-use ow_core::notyet::NotYet;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -268,13 +270,40 @@ fn modifiers(vm: &Vm, stack: &Value, what: &str) -> Result<Vec<Modifier>, VmErro
     Ok(mods)
 }
 
+/// Native stack combine for `RecomputeNormalizedDamageValues` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 4.2;
+/// UNVERIFIED in game): accumulates positive scales (`> 0.0`), non-positive scales (`<= 0.0`), pre-add, and post-add
+/// in single precision, then evaluates `((pre_add + base) * ((pos_scale + 1.0) / (1.0 - neg_scale)) + post_add)` in
+/// double precision and rounds once to single precision.
+pub fn combine_normalized_damage(base: f32, mods: &[Modifier]) -> f32 {
+    let mut pos_scale = 0.0_f32;
+    let mut neg_scale = 0.0_f32;
+    let mut pre_add = 0.0_f32;
+    let mut post_add = 0.0_f32;
+    for m in mods {
+        match m.kind {
+            ModifierType::Scale => {
+                if m.value > 0.0 {
+                    pos_scale += m.value;
+                } else {
+                    neg_scale += m.value;
+                }
+            }
+            ModifierType::PreAdd => pre_add += m.value,
+            ModifierType::PostAdd => post_add += m.value,
+        }
+    }
+    let pre = f64::from(pre_add) + f64::from(base);
+    let scale = (f64::from(pos_scale) + 1.0_f64) / (1.0_f64 - f64::from(neg_scale));
+    (pre * scale + f64::from(post_add)) as f32
+}
+
 /// `RecomputeNormalizedDamageValues()` on `weapon` (module documentation).
 ///
-/// Everything that can refuse is settled before the first write (reviews of #428 and #446), in this order: the six
-/// output addresses (each declared and readable on the weapon), then every stack's modifiers, then the bases (the only
-/// step that runs a resolver), then each staged value against its output's declaration, and only then the writes. So
-/// a class missing an output is refused before any resolver runs, and a base resolver that changes a modifier does
-/// not change this recompute.
+/// Everything that can refuse is settled before the first write (reviews of #428 and #446), in this order:
+/// `WeaponTypeDefinition != None` (Hub ruling R1: `VmError::Script` when `None`), the six output addresses (each
+/// declared scalar and readable on the weapon), every stack's modifiers, the bases (the only step that runs a
+/// resolver), each staged value against its output's declaration, and only then the plain writes (zero attribute-change
+/// notifications).
 fn recompute_normalized_damage(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmError> {
     let what = NORMALIZED_DAMAGE;
     let data = required(vm, weapon, "DefinitionData", what)?;
@@ -284,14 +313,12 @@ fn recompute_normalized_damage(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmErro
         v => object_of(&v, what)?,
     };
     let Some(definition) = definition else {
-        return Err(NotYet::not_read(
-            "RecomputeNormalizedDamageValues on a weapon without a WeaponTypeDefinition",
-            RECORD,
-        )
-        .into());
+        // Hub ruling R1 (NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md section 4.1): native dereferences null unguarded;
+        // Off returns VmError::Script before any write.
+        return Err(bad(what, "RecomputeNormalizedDamageValues on a weapon without a WeaponTypeDefinition"));
     };
     loaded(vm, definition)?;
-    // 1. The six output addresses.
+    // 1. The six output addresses (each declared scalar).
     let class = vm.space.heap.get(weapon)?.class;
     let mut outputs = Vec::with_capacity(NORMALIZED.len());
     for n in &NORMALIZED {
@@ -300,6 +327,14 @@ fn recompute_normalized_damage(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmErro
             let Some(p) = vm.space.prop(class, name) else {
                 return Err(bad(what, format!("the weapon declares no {name}")));
             };
+            let decl = vm
+                .space
+                .classes
+                .decl(p)
+                .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+            if decl.array_dim != 1 {
+                return Err(bad(what, format!("{name} is not scalar (array_dim {})", decl.array_dim)));
+            }
             let a = PropAddr::scalar(p);
             vm.space.read(weapon, a)?;
             at.push(a);
@@ -314,13 +349,12 @@ fn recompute_normalized_damage(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmErro
         stacks.push((stack, mods));
     }
     // 3. The bases.
-    let form = super::let_forms().combine;
     let mut writes = Vec::with_capacity(NORMALIZED.len() * 3);
     for ((n, at), (stack, mods)) in NORMALIZED.iter().zip(outputs).zip(stacks) {
         let Some(base) = init_value(vm, definition, n.definition, weapon)? else {
             return Err(bad(what, format!("the weapon type definition declares no {}", n.definition)));
         };
-        let value = combine(base, &mods, form, NumKind::Float).to_f32();
+        let value = combine_normalized_damage(base, &mods);
         writes.push((at[0], stack));
         writes.push((at[1], Value::Float(base)));
         writes.push((at[2], Value::Float(value)));
@@ -335,7 +369,7 @@ fn recompute_normalized_damage(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmErro
             .kind;
         vm.space.heap.check_value(&vm.space.classes, kind, v)?;
     }
-    // 5. The writes.
+    // 5. The plain property writes (zero attribute-change notifications).
     for (a, v) in writes {
         vm.space.write(weapon, a, v)?;
     }

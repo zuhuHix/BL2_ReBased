@@ -25,20 +25,21 @@
 //!    name parts; None skipped), `WeaponAttributeEffects` into the first map and `ExternalAttributeEffects` into the
 //!    second, each `BaseModifierValue` evaluated with the weapon as context. A record is made on an attribute's first
 //!    sight; a negative scale goes to its own sum, a zero value adds nothing.
-//! 5. **The visits** (section 3.2): the type and the eleven slots, each `WeaponCardAttributes` entry's presentation added
-//!    with its `PriorityIncrease` and a record required, then its `CustomPresentations`; then the damage type's
-//!    `WeaponCardPresentations`. A visited definition that is neither a weapon type nor a weapon part is `NotYet
-//!    { NotRead }` [`VISIT`] (its own visit is not read). Adding: an existing entry gains the increase; a new one takes
-//!    its record by the presentation's `Attribute` (the first map's, else the second's), is skipped when a record is
-//!    required and none exists, and starts at `BasePriority` plus the increase.
-//! 6. **The order** (NATIVE_CARD_BODY_REST.md section 2, lane IMPL-CARD-BODY-REST): a NaN priority among all the
-//!    entries is `NotYet { NotRead }` [`UNORDERED`]; otherwise the whole list, in first-insertion order, is sorted by
-//!    [`sort_entries`] (the engine's unstable sort, as the note's rules give it), and only then are the entries with a
-//!    priority of at least 0.0001 appended, in the sorted order.
-//! 7. **The values** (body note section 3.3; NATIVE_CARD_BODY_REST.md section 3): each appended entry's base value B,
-//!    then with no record `ModifierValue` 0 and `bShouldDisplay` true; with a record the value V ([`value_of`]) and
-//!    `bShouldDisplay` from the presentation's displayed form of V ([`shows`]), with the rest note's typed refusals
-//!    ([`REMAP_CONTEXT`], [`RANGE`], [`PRECISION`], [`CUTOFF`]), all raised before the first card write.
+//! 5. **The visits** (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.2): the type (`WeaponTypeDefinition` or its
+//!    three subclasses) and the eleven part/name-part slots (`WeaponPartDefinition` / `WeaponNamePartDefinition`); any
+//!    other class in a visited slot is `VmError::Script` (retiring `VISIT`). Each `WeaponCardAttributes` entry's
+//!    presentation is added with its `PriorityIncrease` and a record required, then `CustomPresentations`; then the
+//!    damage type's `WeaponCardPresentations`.
+//! 6. **The order** (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.3, Hub ruling R3): the whole list is sorted
+//!    by [`sort_entries`] (left cursor skips NaN, right cursor stops at NaN, small-range selection sort keeps initial
+//!    NaN as `low`), and then entries passing [`passes_threshold`] (`!(0.0001_f64 > f64::from(priority))`, passing NaN)
+//!    are appended in sorted order (retiring `UNORDERED`).
+//! 7. **The values** (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` sections 5.4 and 5.5, Hub ruling R2): each appended
+//!    entry's base value B, then with no record `ModifierValue` 0 and `bShouldDisplay` true; with a record the value V
+//!    ([`value_of`]) and `bShouldDisplay` from [`shows`] (default remap context `WorldInfo.GRI`, single-precision
+//!    percentage scaling and modes 0-3 rounding with x86 float-to-int indefinite, `1e-8f > abs(displayed)` cutoff),
+//!    retiring `REMAP_CONTEXT`, `RANGE`, `PRECISION`, and `CUTOFF`. All calculations complete before the first card
+//!    write.
 //! 8. **The writes**, in order: `WeaponCardModifierStats` emptied; each planned slot flag cleared; the slot entries
 //!    and the appended entries written; on the authority (`Role` is `ROLE_Authority`), the displayed entries after the
 //!    slot entries fill the first `ReplicatedWeaponCardModifierValues` (at most 5), the rest left as they were.
@@ -77,45 +78,35 @@ use super::{WEAPON_PART_FIELDS, bad, effects_in, field, object_of, required};
 pub const RECORD: &str = "docs/verification/NATIVE_CACHE_WEAPON_CARD_BODY.md";
 /// The record of the slot count and the unloaded weapon type (lane IMPL-CARD-SLOT-COUNT).
 pub const SLOT_COUNT_RECORD: &str = "docs/verification/NATIVE_CARD_SLOT_COUNT.md";
+/// The record closing the remaining card gaps (`VISIT`, `UNORDERED`, `REMAP_CONTEXT`, `RANGE`, `PRECISION`, `CUTOFF`).
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md";
 
 /// The native's script function.
 pub const CACHE_WEAPON_CARD: &str = "WillowGame.WillowWeapon.CacheWeaponCard";
 
-/// The refusal texts (body note section 4, step 3; each names the native).
-/// The record of the order and the displayed value (#532), and its typed refusals (its section 4, item 3; each text
-/// is the note's, with the class name before it as #521's are).
+/// The record of the order and the displayed value (#532).
 pub const REST_RECORD: &str = "docs/verification/NATIVE_CARD_BODY_REST.md";
-pub const UNORDERED: &str = "WillowWeapon.CacheWeaponCard: an unordered card priority";
-pub const REMAP_CONTEXT: &str =
-    "WillowWeapon.CacheWeaponCard: the remap's default context (the first local player's controller, by fit)";
-pub const RANGE: &str = "WillowWeapon.CacheWeaponCard: a displayed value outside the integer range";
-pub const PRECISION: &str = "WillowWeapon.CacheWeaponCard: the display rounding's intermediate precision";
-pub const CUTOFF: &str = "WillowWeapon.CacheWeaponCard: a displayed value at the display cutoff";
-pub const VISIT: &str =
-    "WillowWeapon.CacheWeaponCard: the card visit of a definition that is neither a weapon type nor a weapon part";
+/// Layer-absent refusal when a non-override remap needs `WorldInfo.GRI` on a world without `ow_world::actors::Actors`.
+pub const REMAP_WORLD_LAYER: &str = "ow-world (Actors / WorldInfo.GRI)";
+pub const REMAP_NO_WORLD: &str =
+    "WillowWeapon.CacheWeaponCard: reading WorldInfo.GRI for remap default context (no Actors service on this VM)";
 
 const NATIVE: &str = "WillowWeapon.CacheWeaponCard";
 const SCHEMA: &str = "WillowWeapon.CacheWeaponCard (the card schema)";
 
-/// The lowest priority an appended entry has (section 3.3).
+/// The lowest priority an appended entry has (`0.0001` in double precision; section 5.3).
 pub const THRESHOLD: f32 = 0.0001;
+const THRESHOLD_F64: f64 = 0.0001;
 /// How many entries replication fills at most (the outline's step 7).
 pub const REPLICATED: usize = 5;
 
 const GLOBALS_CLASS: &str = "WillowGame.WillowGlobals";
 const STATUS_PRESENTATION: &str = "WeaponStatusEffectAttributePresentationDefinition";
+const STATUS_PRESENTATION_PATH: &str = "WillowGame.WeaponStatusEffectAttributePresentationDefinition";
 const PRESENTATION: &str = "AttributePresentationDefinition";
 const ATTRIBUTE: &str = "AttributeDefinition";
 const REMAP_STRUCT: &str = "AttributePresentationValueRemappingData";
 const LISTS: [&str; 2] = ["WeaponAttributePresentationOverride", "DefaultAttributePresentation"];
-
-fn not_read(what: &'static str) -> VmError {
-    NotYet::not_read(what, RECORD).into()
-}
-
-fn rest(what: &'static str) -> VmError {
-    NotYet::not_read(what, REST_RECORD).into()
-}
 
 // ---- the setup, the preflight and the card schema --------------------------------------------------------------
 
@@ -613,7 +604,11 @@ fn presentation(vm: &mut Vm, lk: &Lookup, a: Option<ObjRef>) -> Result<Option<Ob
     }
     let Some(p) = found else { return Ok(None) };
     let class = vm.space.heap.get(p)?.class;
-    if !named(vm, class, STATUS_PRESENTATION) {
+    let is_status = match vm.space.classes.by_path(STATUS_PRESENTATION_PATH) {
+        Some(sc) => vm.space.classes.is_child_of(class, sc),
+        None => named(vm, class, STATUS_PRESENTATION),
+    };
+    if !is_status {
         return Ok(Some(p));
     }
     for m in values(vm, p, "MappingData")? {
@@ -753,14 +748,29 @@ pub fn compute(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Card>, VmError> {
         }
     }
     let maps = accumulate(vm, weapon, &visited)?;
-    // 5. The visits.
+    // 5. The visits (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.2): slot 0 must be a WeaponTypeDefinition
+    // subclass and slots 1.. must be WeaponPartDefinition / WeaponNamePartDefinition subclasses; any other class is a
+    // schema/type violation (`VmError::Script`), retiring `VISIT`.
     let type_class = defined_class(vm, WEAPON_TYPE_CLASS, NATIVE)?;
     let part_class = defined_class(vm, WEAPON_PART_CLASS, NATIVE)?;
+    let name_part_class = vm.space.classes.by_path(super::name_parts::NAME_PART_CLASS);
     let mut entries = Vec::new();
-    for &d in &visited {
+    for (idx, &d) in visited.iter().enumerate() {
         let c = vm.space.heap.get(d)?.class;
-        if !vm.space.classes.is_child_of(c, type_class) && !vm.space.classes.is_child_of(c, part_class) {
-            return Err(not_read(VISIT));
+        let legal = if idx == 0 {
+            vm.space.classes.is_child_of(c, type_class)
+        } else {
+            vm.space.classes.is_child_of(c, part_class)
+                || name_part_class.is_some_and(|nc| vm.space.classes.is_child_of(c, nc))
+        };
+        if !legal {
+            return Err(bad(
+                NATIVE,
+                format!(
+                    "visited definition slot {idx} holds unexpected class {}",
+                    ow_attr::eval::class_path(&vm.space, d)
+                ),
+            ));
         }
         for row in values(vm, d, "WeaponCardAttributes")? {
             let a = object_of(&field(vm, &row, "Attribute")?, NATIVE)?;
@@ -778,15 +788,11 @@ pub fn compute(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Card>, VmError> {
             add(vm, &mut entries, &maps, p, 0.0, false)?;
         }
     }
-    // 6. The order (NATIVE_CARD_BODY_REST.md section 2): a NaN priority is refused over all entries, before the sort;
-    // the whole list is sorted in first-insertion order, and only then filtered (the note's example H).
-    if entries.iter().any(|e| e.priority.is_nan()) {
-        return Err(rest(UNORDERED));
-    }
+    // 6. The order (Hub ruling R3, `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.3): sort all entries including
+    // NaN priorities, then append entries passing `!(0.0001 > double(priority))` (NaN passes).
     sort_entries(&mut entries, |e| e.priority);
-    // 7. In append order: the base value B (body note section 3.3, step 1), read for each entry so a refusal of its
-    // read passes through typed (review r1 of #521, item 5); then V and `bShouldDisplay` (the rest note's section 3).
-    for e in entries.into_iter().filter(|e| e.priority >= THRESHOLD) {
+    // 7. In append order: the base value B, then V and `bShouldDisplay`.
+    for e in entries.into_iter().filter(|e| passes_threshold(e.priority)) {
         let b = base_value(vm, weapon, e.presentation)?;
         let (value, display) = match e.record {
             None => (0.0, true),
@@ -794,7 +800,7 @@ pub fn compute(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Card>, VmError> {
                 let percent = flag(required(vm, e.presentation, "bDisplayAsPercentage", NATIVE)?, "bDisplayAsPercentage")?;
                 let v = value_of(r, b, percent);
                 let d = display_of(vm, e.presentation, percent)?;
-                (v, shows(&d, v)?)
+                (v, shows(&d, v))
             }
         };
         stats.push(Stat { presentation: Some(e.presentation), constraint: None, value, display });
@@ -841,20 +847,20 @@ fn base_value(vm: &mut Vm, weapon: ObjRef, p: ObjRef) -> Result<f32, VmError> {
     })
 }
 
-// ---- the order and the displayed form (NATIVE_CARD_BODY_REST.md, #532; UNVERIFIED in the running game) ----------
+// ---- the order and the displayed form (NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md s5.3-5.5; UNVERIFIED in game) ----
 
-/// "a is lower than b" (the rest note's section 2.1).
-fn lower(a: f32, b: f32) -> bool {
-    a < b
+/// Native threshold filter (Hub ruling R3, section 5.3): skips only when `0.0001 > double(priority)` (strictly
+/// ordered); NaN passes the filter.
+pub fn passes_threshold(priority: f32) -> bool {
+    !(THRESHOLD_F64 > f64::from(priority))
 }
 
-/// The card's sort (the rest note's section 2.1): descending by `p` for ordered values, not stable. `p(a) < p(b)` is
-/// "a is lower than b". A range of 8 or fewer: repeatedly the first lowest entry goes to the range's last place, and
-/// the range shrinks by one from the right. A range of 9 or more: the entry at offset `count / 2` is the pivot, moved
-/// to the front; a left cursor stops at entries strictly lower than the pivot, a right cursor (from the end) at
-/// entries not lower, each pair exchanged until the cursors cross; the pivot goes where the right cursor stopped, and
-/// the entries before it and those from the left cursor's stop onward are each sorted by the same rules. The caller
-/// refuses a NaN first ([`UNORDERED`]), so every comparison here is ordered.
+/// The card's sort (Hub ruling R3, `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.3; UNVERIFIED in game):
+/// - Small-range selection sort (`n <= 8`): updates `low` only when `priority(low) - priority(i) > 0.0` (strictly
+///   ordered); a NaN candidate never replaces `low`, and an initial NaN `low` stays `low` and swaps to `last`.
+/// - Quicksort partition (`n >= 9`), `diff = pivot - candidate` in single precision:
+///   - left cursor advances while `!(diff > 0.0)` (skips `<= 0.0` and NaN);
+///   - right cursor advances while `diff > 0.0` (strictly ordered; stops at NaN or `>= pivot`).
 pub fn sort_entries<T>(v: &mut [T], p: impl Fn(&T) -> f32 + Copy) {
     let n = v.len();
     if n <= 1 {
@@ -864,7 +870,7 @@ pub fn sort_entries<T>(v: &mut [T], p: impl Fn(&T) -> f32 + Copy) {
         for last in (1..n).rev() {
             let mut low = 0;
             for i in 1..=last {
-                if lower(p(&v[i]), p(&v[low])) {
+                if p(&v[low]) - p(&v[i]) > 0.0 {
                     low = i;
                 }
             }
@@ -876,10 +882,10 @@ pub fn sort_entries<T>(v: &mut [T], p: impl Fn(&T) -> f32 + Copy) {
     let pivot = p(&v[0]);
     let (mut left, mut right) = (1, n - 1);
     loop {
-        while left < n && !lower(p(&v[left]), pivot) {
+        while left < n && !(pivot - p(&v[left]) > 0.0) {
             left += 1;
         }
-        while right > 0 && lower(p(&v[right]), pivot) {
+        while right > 0 && (pivot - p(&v[right]) > 0.0) {
             right -= 1;
         }
         if left >= right {
@@ -931,24 +937,57 @@ fn int_of(v: Value, name: &str) -> Result<i32, VmError> {
     }
 }
 
-/// Presentation `p`'s display fields, the remap evaluated when it applies (the rest note's section 3, "The remap").
-/// The card passes no context object, so a remap without `bUseContextOverride` needs the engine's default source,
-/// which is not read: [`REMAP_CONTEXT`]. With the override, the source is the call's context, None, and the four
-/// fields are evaluated in the order `InputValueMn`, `InputValueMx`, `OutputValueMn`, `OutputValueMx`, each refusal of
-/// the attribute layer passed through.
+/// Reads `WorldInfo.GRI` as the default remap context (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.4;
+/// UNVERIFIED in game): surfaces `NotYet { LayerAbsent }` if the VM has no `Actors` service; returns `Ok(None)`
+/// if `WorldInfo` or `WorldInfo.GRI` is `None`.
+fn remap_default_context(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+    let Some(actors) = vm.service::<ow_world::actors::Actors>() else {
+        return Err(NotYet::layer_absent(REMAP_NO_WORLD, REMAP_WORLD_LAYER, GAPS_RECORD).into());
+    };
+    let wi = actors
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+        .world_info();
+    let Some(wi) = wi else {
+        return Ok(None);
+    };
+    let class = vm.space.heap.get(wi)?.class;
+    let p = vm
+        .space
+        .prop(class, "GRI")
+        .ok_or_else(|| bad(NATIVE, format!("{} declares no GRI", ow_attr::eval::class_path(&vm.space, wi))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(NATIVE, "WorldInfo.GRI has no declaration"))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(bad(
+            NATIVE,
+            format!("WorldInfo.GRI is {:?} (array_dim {}), not a scalar object reference", decl.kind, decl.array_dim),
+        ));
+    }
+    object_of(vm.space.read(wi, PropAddr::scalar(p))?, NATIVE)
+}
+
+/// Presentation `p`'s display fields, evaluating `RemappingData` when enabled and not a percentage
+/// (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.4): `bUseContextOverride == true` passes `None`;
+/// `bUseContextOverride == false` passes `WorldInfo.GRI`.
 fn display_of(vm: &mut Vm, p: ObjRef, percent: bool) -> Result<Display, VmError> {
     let get = |vm: &Vm, name: &str| required(vm, p, name, NATIVE);
     let enabled = flag(get(vm, "bValueRemappingEnabled")?, "bValueRemappingEnabled")?;
     let remap = if enabled && !percent {
         let data = get(vm, "RemappingData")?;
-        if !flag(field(vm, &data, "bUseContextOverride")?, "bUseContextOverride")? {
-            return Err(rest(REMAP_CONTEXT));
-        }
+        let ctx = if flag(field(vm, &data, "bUseContextOverride")?, "bUseContextOverride")? {
+            None
+        } else {
+            remap_default_context(vm)?
+        };
         let mut out = [0.0; 4];
         for (slot, name) in out.iter_mut().zip(["InputValueMn", "InputValueMx", "OutputValueMn", "OutputValueMx"]) {
             let init = ow_attr::eval::init_data(&vm.space, &field(vm, &data, name)?)?;
             let sys = vm.attrs.clone();
-            *slot = sys.evaluate_init(&init, None, None, &mut ow_attr::api::EvalCx::new(vm))?;
+            *slot = sys.evaluate_init(&init, ctx, None, &mut ow_attr::api::EvalCx::new(vm))?;
         }
         Some(out)
     } else {
@@ -965,63 +1004,38 @@ fn display_of(vm: &mut Vm, p: ObjRef, percent: bool) -> Result<Display, VmError>
     })
 }
 
-/// The remap of `v` by `a`, `b`, `c`, `d` (the rest note's section 3): computed in double, rounded to single; the
-/// comparisons are between single values, so with a NaN among the four the last form applies.
+/// The remap of `v` by `a`, `b`, `c`, `d` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.4; UNVERIFIED in game):
+/// clamps `v` to `[a, b]` using single-precision ordered comparisons; returns `c` on ordered `a >= b`; otherwise
+/// computes single-precision `slope = (d - c) / (b - a)` and double-precision `((clamped - a) * slope + c)` rounded
+/// to single precision.
 pub fn remap(v: f32, [a, b, c, d]: [f32; 4]) -> f32 {
-    let (a64, b64, c64, d64) = (f64::from(a), f64::from(b), f64::from(c), f64::from(d));
-    let slope = if a < b { (d64 - c64) / (b64 - a64) } else { 0.0 };
-    if v < a {
-        c
-    } else if v < b {
-        ((f64::from(v) - a64) * slope + c64) as f32
+    let clamped = if v < a {
+        a
+    } else if v > b {
+        b
     } else {
-        ((b64 - a64) * slope + c64) as f32
-    }
-}
-
-/// 10 to the power 0 to 10, each exact in single precision.
-const POW10: [f64; 11] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
-
-/// The integer n of rounding modes 0 to 3 from `w` at precision `p` (the rest note's section 3, step 5): the doubled
-/// sum converted to the nearest integer (ties to even), halved toward minus infinity, and negated for mode 3. With
-/// `single`, every step is rounded to single precision (the product of mode 0, then the doubled sum). `None` when the
-/// converted value is NaN, infinite or outside the signed 32-bit range. The double-precision sum is not exact for a
-/// small X (in mode 0 below about 1/32, in modes 1 to 3 below about 1e-9): it rounds, and that rounding does not move n
-/// except for |X| below about 1e-16 (the rest note's precision notes).
-fn rounded(mode: u8, w: f32, p: usize, single: bool) -> Option<i64> {
-    let sum = if single {
-        let x = if mode == 0 { POW10[p] as f32 * w } else { w };
-        f64::from(match mode {
-            0 | 1 => 2.0 * x + 0.5,
-            2 => 2.0 * x - 0.5,
-            _ => -0.5 - 2.0 * x,
-        })
-    } else {
-        let x = if mode == 0 { POW10[p] * f64::from(w) } else { f64::from(w) };
-        match mode {
-            0 | 1 => 2.0 * x + 0.5,
-            2 => 2.0 * x - 0.5,
-            _ => -0.5 - 2.0 * x,
-        }
+        v
     };
-    let k = sum.round_ties_even();
-    if k.is_nan() || k < f64::from(i32::MIN) || k > f64::from(i32::MAX) {
-        return None;
+    if a >= b {
+        return c;
     }
-    let half = (k as i64).div_euclid(2);
-    Some(if mode == 3 { -half } else { half })
+    let slope = (d - c) / (b - a);
+    ((f64::from(clamped) - f64::from(a)) * f64::from(slope) + f64::from(c)) as f32
 }
 
-/// Whether value `v` shows under presentation `d` in the card's mode (the rest note's section 3, steps 1 to 6, and the
-/// typed refusals of its section 4, item 3). Reads only.
-pub fn shows(d: &Display, v: f32) -> Result<bool, VmError> {
+/// 10 to the power 0 to 10 in single precision.
+const POW10_F32: [f32; 11] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+
+/// Computes the displayed value for `v` under presentation `d` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 5.5,
+/// Hub ruling R2; UNVERIFIED in game).
+pub fn displayed_value(d: &Display, v: f32) -> f32 {
     // 1. The zero snap (a NaN fails the test and snaps too).
     let zero = v.is_nan() || v.abs() < SIZE;
-    let mut w = if zero { 0.0 } else { v };
-    // 2. Scale or remap.
+    let mut w = if zero { 0.0_f32 } else { v };
+    // 2. Percentage scaling in single precision, or remap.
     if d.percent {
         if !zero {
-            w = (f64::from(w) * 100.0) as f32;
+            w *= 100.0_f32;
         }
     } else if let Some(r) = d.remap {
         w = remap(w, r);
@@ -1037,57 +1051,42 @@ pub fn shows(d: &Display, v: f32) -> Result<bool, VmError> {
     if negate {
         w = -w;
     }
-    // 5. The rounding (4, the inverse, is not in the card's mode; 6, no minimum of 1, leaves n as it is).
+    // 4. Single-precision rounding modes 0..=3 with x86 float-to-int indefinite (Hub ruling R2).
     let mode = if d.percent && d.rounding == 0 && !d.percent_as_float { 1 } else { d.rounding };
     let p = usize::try_from(d.precision.clamp(0, 10)).unwrap_or(0);
-    if mode > 3 {
-        return Ok(w.abs() >= SIZE);
-    }
-    let n = rounded(mode, w, p, false).ok_or_else(|| rest(RANGE))?;
-    let single = rounded(mode, w, p, true);
-    judge(mode, p, n, single)
-}
-
-/// Where n puts a value in the card's mode (the rest note's section 3, the cutoff).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Hidden,
-    /// Mode 0 at precision 8 or more, |n| strictly between half and twice 10^(P−8): the division's precision decides.
-    Band,
-    Shown,
-}
-
-fn outcome(mode: u8, p: usize, n: i64) -> Outcome {
-    if mode != 0 || p <= 7 {
-        return if n != 0 { Outcome::Shown } else { Outcome::Hidden };
-    }
-    // Mode 0 at precision 8 or more: the size |n| / 10^P against 0.00000001, boundary t = 10^(P−8).
-    let t = POW10[p - 8] as i64;
-    let m = n.abs();
-    if m >= 2 * t {
-        Outcome::Shown
-    } else if 2 * m <= t {
-        Outcome::Hidden
-    } else {
-        Outcome::Band
+    match mode {
+        0 => {
+            let scale = POW10_F32[p];
+            let t = scale * w + 0.5_f32;
+            let s = t * 2.0_f32 - 0.5_f32;
+            let n = super::slots::x86_cvtss2si(s) >> 1;
+            (f64::from(n) / f64::from(scale)) as f32
+        }
+        1 => {
+            let s = w * 2.0_f32 + 0.5_f32;
+            let n = super::slots::x86_cvtss2si(s) >> 1;
+            n as f32
+        }
+        2 => {
+            let s = w * 2.0_f32 - 0.5_f32;
+            let n = super::slots::x86_cvtss2si(s) >> 1;
+            n as f32
+        }
+        3 => {
+            let s = -0.5_f32 - (w * 2.0_f32);
+            let n = -(super::slots::x86_cvtss2si(s) >> 1);
+            n as f32
+        }
+        _ => w,
     }
 }
 
-/// The display decision from `n`, the double-precision rule's integer, and `single`, the same with every step rounded to
-/// single (`None` when that conversion leaves the integer range). The precision refusal ([`PRECISION`]) comes when the
-/// two disagree on the outcome: in modes 1 to 3, and in mode 0 below precision 8, that is whether n is 0; in mode 0 at
-/// precision 8 or more it is hidden, in the band or shown (the hub's ruling on #532: single rounding can move n by one
-/// into or out of the band without crossing 0). Then a value in the band is the cutoff refusal ([`CUTOFF`]).
-fn judge(mode: u8, p: usize, n: i64, single: Option<i64>) -> Result<bool, VmError> {
-    let found = outcome(mode, p, n);
-    if single.is_none_or(|s| outcome(mode, p, s) != found) {
-        return Err(rest(PRECISION));
-    }
-    match found {
-        Outcome::Shown => Ok(true),
-        Outcome::Hidden => Ok(false),
-        Outcome::Band => Err(rest(CUTOFF)),
-    }
+/// Whether value `v` shows under presentation `d` in the card's mode (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md`
+/// section 5.5, Hub ruling R2): `bShouldDisplay` is `false` iff `1e-8f > abs(displayed)` (strictly ordered in single
+/// precision), so `abs(displayed) == 1e-8f` and `NaN` both yield `true`. Reads only.
+pub fn shows(d: &Display, v: f32) -> bool {
+    let displayed = displayed_value(d, v);
+    !(SIZE > displayed.abs())
 }
 
 /// `ModifierValuePresentationData` values of `stats`, of the declared element struct `ty`.

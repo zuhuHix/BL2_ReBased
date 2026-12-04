@@ -270,21 +270,31 @@ fn item_actors_ends_after_more_than_one_hundred_skipped_entries() {
     }
 }
 
-/// Section 3: a None `BaseClass` falls back to a class the note does not identify (`NotYet`); a chain that comes back
-/// to an entry is refused (a Rust-only data error); Reference binds nothing.
+/// Section 2.1 (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md`): a None `BaseClass` resolves load-free to
+/// `Engine.Inventory`; a chain that comes back to an entry is refused (a Rust-only data error); an unloaded handle is
+/// refused load-free (`ITEM_ACTORS_NOT_LOADED`); Reference binds nothing.
 #[test]
-fn item_actors_refuses_a_none_base_class_and_a_looped_chain_and_is_off_only() {
+fn item_actors_none_base_class_falls_back_to_engine_inventory_and_is_off_only() {
     let mut w = World::new();
     let f = item_actors_fn(&mut w);
     register_iterators(&mut w.vm).unwrap();
     let [a, b] = ["A", "B"].map(|n| w.obj("WillowGame.WillowItem", n));
-    item_chain(&mut w, &[a, b]);
-    let e = iterate(&mut w, f, Value::Class(None), None).unwrap_err();
-    assert_eq!(missing(e), Missing::NotRead);
+    let c = w.obj("WillowGame.WillowWeapon", "W");
+    item_chain(&mut w, &[a, c, b]);
+    // BaseClass == None falls back to Engine.Inventory and matches both WillowItem and WillowWeapon (subclasses).
+    assert_eq!(iterate(&mut w, f, Value::Class(None), None).unwrap(), vec![a, c, b]);
+    // A looped chain is still refused.
     w.set(b, "Inventory", Value::Object(Some(a)));
     let base = item_class(&w);
-    let e = iterate(&mut w, f, base, None).unwrap_err();
+    let e = iterate(&mut w, f, base.clone(), None).unwrap_err();
     assert!(e.to_string().contains("comes back to an entry"), "{e}");
+    // An unloaded handle in ItemChain is refused before reading its fields, without loading it.
+    let inv_class = w.vm.space.classes.by_path("WillowGame.WillowItem").unwrap();
+    let lazy = w.vm.space.alloc_stand_in(inv_class, "LazyItem", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
+    item_chain(&mut w, &[a, lazy]);
+    let e = iterate(&mut w, f, base, None).unwrap_err();
+    assert_eq!(missing(e), Missing::NotRead);
+    // Reference binds nothing.
     let mut w = World::new();
     let f = item_actors_fn(&mut w);
     w.vm.parity = ow_core::ParityMode::Reference;

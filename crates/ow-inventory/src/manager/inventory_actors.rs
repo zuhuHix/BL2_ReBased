@@ -54,14 +54,18 @@ const WHAT: &str = "InventoryActors";
 const FALLBACK: &str = "Engine.Inventory";
 const MANAGER: &str = "Engine.InventoryManager";
 
-/// The object `o` holds in `name`, which its class must declare as an object reference.
+/// The object `o` holds in `name`, which its class must declare as a scalar object reference.
 fn object_link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let path = || ow_attr::eval::class_path(space, o);
     let p = space.prop(class, name).ok_or_else(|| bad(WHAT, format!("{} declares no {name}", path())))?;
-    if !matches!(space.classes.decl(p).map(|d| &d.kind), Some(PropKind::Object { .. })) {
-        return Err(bad(WHAT, format!("{} declares {name} as something other than an object reference", path())));
+    let decl = space.classes.decl(p).ok_or_else(|| bad(WHAT, format!("{name} has no declaration")))?;
+    if !matches!(decl.kind, PropKind::Object { .. }) || decl.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            format!("{} declares {name} as something other than a scalar object reference (array_dim {})", path(), decl.array_dim),
+        ));
     }
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
@@ -69,14 +73,18 @@ fn object_link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError
     }
 }
 
-/// `entry`'s `bReadied`, which its class must declare as a bool.
+/// `entry`'s `bReadied`, which its class must declare as a scalar bool.
 fn readied(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
     let space = &vm.space;
     let class = space.heap.get(entry)?.class;
     let path = || ow_attr::eval::class_path(space, entry);
     let p = space.prop(class, "bReadied").ok_or_else(|| bad(WHAT, format!("{} declares no bReadied", path())))?;
-    if !matches!(space.classes.decl(p).map(|d| &d.kind), Some(PropKind::Bool)) {
-        return Err(bad(WHAT, format!("{} declares bReadied as something other than a bool", path())));
+    let decl = space.classes.decl(p).ok_or_else(|| bad(WHAT, format!("bReadied has no declaration")))?;
+    if !matches!(decl.kind, PropKind::Bool) || decl.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            format!("{} declares bReadied as something other than a scalar bool (array_dim {})", path(), decl.array_dim),
+        ));
     }
     match space.read(entry, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
