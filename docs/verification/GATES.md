@@ -150,7 +150,7 @@ pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across th
 `ObjectVariables` allocators). UNVERIFIED in game.
 
 **ANALYST-ITEM-POOL-ROLL-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-item-pool-roll-gaps from main
-5ecc6d82):** AI-assisted (Antigravity). NATIVE_ITEM_POOL_ROLL_GAPS.md supplies evidence for future `ParityMode::Off`
+5ecc6d82, rebased onto ef0b55b3e):** AI-assisted (Antigravity). NATIVE_ITEM_POOL_ROLL_GAPS.md supplies evidence for future `ParityMode::Off`
 implementation of all seven remaining `NotYet::NotRead` loot-pool roll gaps in `crates/ow-items/src/pools.rs`: (1)
 `KeyedItemPoolDefinition` runtime build via `WillowGlobals` (`PlayerClassIdentifiers` + `LegacyPlayerClassIdentifiers`
 `CharacterCustomizations` keyed by `Key`, empty fallback on unmatched keys); (2) class mod pool runtime fill triggers
@@ -163,7 +163,7 @@ level 50 in PT3, no `1e-8` clamp); (5) `WillowPawn.AddPoolItems` readied roll (`
 spawn for that iteration, sets overall return `false`, no retry or last-entry fallback); and (7) cooked class and
 `UScriptStruct` defaults (`ItemPoolInfo.PoolProbability = 0.0`, `BalancedInventoryData.Probability = 1.0`,
 `bDropOnDeath = true`, `Default__ItemPoolDefinition.Quantity = 1.0`). No Hub rulings required; no code changed, so no
-measured number moved. UNVERIFIED in game. Decision 2026-12-04-NNN (placeholder pending hub numbering).
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-49.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /

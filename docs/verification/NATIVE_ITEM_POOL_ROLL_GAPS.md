@@ -1,7 +1,7 @@
 # Item pool roll gaps: keyed pools, class mod pool fill, balance modifiers, readied rolls, interval miss, and untagged defaults (2026-12-04)
 
 AI-assisted (Antigravity), analyst lane `ANALYST-ITEM-POOL-ROLL-GAPS`, decision
-`docs/decisions/2026-12/2026-12-04-NNN-record-item-pool-roll-gaps.md`. Read from the game executable with Ghidra
+`docs/decisions/2026-12/2026-12-04-49-record-item-pool-roll-gaps.md`. Read from the game executable with Ghidra
 (`tools/ghidra/run.ps1 -ReadOnly` under the machine lock), from UnrealScript bytecode with `research/script_disasm.py`,
 and from cooked packages (`WillowGame.upk`, `Engine.upk`, `Startup.upk`, and installed DLC packages) with `ow-package`
 and `tools/ghidra/class_layout.py`. Written in our own words: no decompiler output, pseudo-code, addresses, or listing
