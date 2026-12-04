@@ -229,9 +229,18 @@ their branch. Nothing in them is a native rule to port, beyond the pool native, 
 2. The context the `MonetaryValue` evaluation is given. Answered by NATIVE_INVENTORY_VALUE.md section 3: the inventory
    itself.
 3. Which rotation the `WillowPawn` toss uses (facing, view or controller), and the vector returned for a toss time
-   under 0.0001.
+   under 0.0001. **Read since (2026-12-04,**
+   **[NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md](NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md), decision `2026-12-04-NNN`,
+   UNVERIFIED):** `WillowPawn.GetItemTossVelocity` calls `IWorldBody.GetWorldBodyRotation()` (`Actor.Rotation` on
+   `Actor`/`Pawn`/`WillowPawn`/`WillowAIPawn`; horizontal `(0, Controller.Rotation.Yaw, 0)` or
+   `(0, RemoteViewYaw * 256, 0)` on `WillowPlayerPawn`). `WillowAIPawn.GetItemTossVelocity` confirms `ItemTossSpeed`
+   and returns the read-only zero vector `(0, 0, 0)` when flight time is below `0.0001`.
 4. `WillowPickup.InitializeDropLifespan`, `SetPickupability` and `InitializePickupForRBPhysics`: lifespans and
-   physics, not read.
+   physics, not read. **Read since (2026-12-04):** `InitializePickupForRBPhysics` is read in
+   [NATIVE_PICKUP_RB_MINIMAL.md](NATIVE_PICKUP_RB_MINIMAL.md); `InitializeDropLifespan`, `SetPickupability`,
+   `WillowPickup.InitializeRBPhysics`, and the remaining L5 `DropLootOnDeath` -> pickup-spawn natives are read in
+   [NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md](NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md) (decision `2026-12-04-NNN`,
+   UNVERIFIED).
 5. Where the pool native spawns the inventory actor, and by whom.
 
 ## Live checks that would confirm these rules (bl-sdk, the RTSE way)
