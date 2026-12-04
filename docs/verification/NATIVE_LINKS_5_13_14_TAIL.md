@@ -105,6 +105,9 @@ type, a further virtual runs with that type (not read). **With `ActiveStatusEffe
 
 **Proposed Off answer:** load-free; `ActiveStatusEffects` declared as an array, else `VmError::Script`; empty: nothing;
 not empty: `NotRead`, "ClearDenStats: the per-type clear". On the slice the bullet kill leaves the list empty.
+**Read since** (2026-12-04, [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 4):
+the per-type virtual is `RemoveDenStat`, which ignores non-`WillowAIPawn` owners, maps types `1..=6` to `EDenStat`
+`2..=7`, resolves `WillowMind.GetDen()`, and decrements `StatValue` (one-hop `SharedThreatDens` + `DenStatRemoved`).
 
 ## 5. The `MountDeathNotify` order tripwire (links 3 and 5)
 
