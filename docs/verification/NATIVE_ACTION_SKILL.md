@@ -291,6 +291,9 @@ timers as absolute times from the cast; an early target kill shortens the end to
   filter; up to five trailing optional arguments (damage data, an object, an extra object).
 - **Manager version does:** clear a "dirty" bit, then for every active skill whose instigator is the given controller and whose
   definition exists, call the skill's own `NotifySkillEvent` with the same event; finally a trailing bookkeeping call.
+  (Read since, 2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5: the "dirty" bit is
+  `bAllowSkillActivation`, and the trailing call switches it on and drains `DeferredSkillActivationList` through script
+  `ActivateSkill`; event 37 is `OnDownStateBegin`.)
 - **Skill version does:** ignore the event unless the skill has a definition and is not Deactivated; **a Paused skill reacts
   only to events 1 (deactivated) and 2 (paused)**. When a damage-data argument accompanies the event it also derives an amount
   (the damage amount minus a second value of the same record, floored at 0) and stores it in a field of the instigator controller (use not read).
@@ -468,7 +471,9 @@ only when an authority-side target exists (section 10, as read), a cast with no 
 - `Pawn.IsAliveAndWell` body (still), response-filter details of skill damage events.
 
 ## Not read yet
-`SkillEffectManager.DeferActivateSkill` consumer and the `bAllowSkillActivation` switch owner; the HUD tracked-skill update
+`SkillEffectManager.DeferActivateSkill` consumer and the `bAllowSkillActivation` switch owner (both read since in
+NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5, for `NotifySkillEvent`; other switches not read); the HUD
+tracked-skill update
 called from the manager tick; `ActionSkill.HandleTimerEvent` / `ITimerBehavior` timers; `Behavior_AIProvoke`, `Behavior_SetAIFlag`,
 `Behavior_AttributeEffect` (other lanes); `LiftActionSkill.Ruin` and the upgrade paths; the replication of the action skill actor
 (`ReplicatedEvent`, custom event replication) beyond what NATIVE_PHASELOCK_PRESENTATION covers.

@@ -94,6 +94,8 @@ in with `NoPoolWeight`, so the death roll it ran is not the rule's. **A later pr
 #815 and links 3-4 rows merged locally, the two queries answered by this rule) found the combat world's
 `WorldInfo.ControllerList` **empty**: the walk ended at index 0, so the rule also gives `NoPoolWeight` there, and link 3
 went on to section 4. Why the port's combat world links no controller into that list is not read (open question 5).
+**Read since** (2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md sections 2 to 4): the combat world's controllers
+are made by the harness, never spawned, so nothing joins them; that note gives the game's join and the Off rule.
 
 ## 4. `StatusEffectsComponent.ClearDenStats()` (links 3 and 5)
 
@@ -167,7 +169,9 @@ third swing (the probe). **Its contract** (review r1 of #821):
   preflight, write-free and load-free, checks the active-skill list (declared, else `VmError::Script`) and decides
   before the dirty-bit write: any matching skill (the event-37 handler is not read) or the trailing bookkeeping (not
   read) is a typed `NotRead`, "NotifySkillEvent: the skill handlers and the trailing bookkeeping". So until the
-  trailing call is read, the stop is that `NotRead`, decided first;
+  trailing call is read, the stop is that `NotRead`, decided first. **Read since** (2026-12-04,
+  NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5): the trailing call drains the deferred skill activations, and
+  event 37 is `OnDownStateBegin`; that note's section 5.1 replaces this Off answer;
 - **`AttributeEffect.ApplyAttributeEffects`** then reaches `AttributeDefinitionBase.ResolveContext`, read and
   implemented (NATIVE_RESOLVE_CONTEXT.md) but not bound in the combat world. **Off:** bind it there. The binding adds
   the partial-writes prefix only when one of #518's write marks really changed between entry and the refusal, and
@@ -219,7 +223,8 @@ Past these the probe did not go. **Link 14's bleed is not reached**; its natives
 3. **Not read:** `ClearDenStats`' per-type clear; the telemetry service; the vehicle pool fallback.
 4. **By fit:** the provider fallback's identity; "no game state changes" for the telemetry call.
 5. **Not read:** why the port's combat world links no controller into `WorldInfo.ControllerList` (the later probe,
-   section 3); `NotifySkillEvent`'s trailing bookkeeping and its event-37 handler (section 8).
+   section 3); `NotifySkillEvent`'s trailing bookkeeping and its event-37 handler (section 8). Both read since in
+   NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (2026-12-04).
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 

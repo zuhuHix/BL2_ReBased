@@ -234,7 +234,9 @@ variant was not read in detail and does not matter for single-player.
   10. Script `PostBeginPlay` (probe rule), then script `SetInitialState` (unconditional), then, if the actor has no `Base`,
      collides with the world, wants to be based at startup and has `Physics` none or rotating, the engine tries to find a
      base (the base-finding step). A subclass may override the step that wraps these (one `StaticMeshActor` override only
-     sets a flag instead). If the actor is destroyed after `PostBeginPlay` the spawn returns None.
+     sets a flag instead). If the actor is destroyed after `PostBeginPlay` the spawn returns None. (Read since,
+     2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 2: `SetInitialState` and the base search are
+     skipped when `bDeleteMe` is set; every controller class's override then adds it to `ControllerList`.)
   11. The new actor is appended to the world's list of newly spawned actors and the generic spawn callback fires; the
      remaining code is debug bookkeeping (a spawn log and a loader-map trace for "WillowMissionItem"), not behaviour.
 - **Calls into script, in order:** `GainedChild(newActor)` on the owner (from `SetOwner`), `PreBeginPlay()`,
