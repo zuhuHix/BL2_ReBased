@@ -761,11 +761,10 @@ pub(crate) fn not_resident(
     o: ObjRef,
 ) -> Result<bool, AttrError> {
     let x = space.heap.get(o)?;
-    let stand_in = x.slots.is_empty()
-        && space
-            .classes
-            .get_layout(x.class)
-            .is_some_and(|l| l.slot_count() > 0);
+    let stand_in = space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     Ok(stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
 }
 
