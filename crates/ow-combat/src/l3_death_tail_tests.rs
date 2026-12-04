@@ -232,9 +232,14 @@ impl Toy {
             mode,
         );
 
-        // Declare native functions on their owning classes AND register them in class method tables so both
-        // inherited lookup (`find_method`) and load-free lookup (`find_loaded_method`) resolve them cleanly.
-        let mut declare = |path: &str, owner: ClassId, params: Vec<(&str, PropKind)>, ret: Option<PropKind>| {
+        // Declare native functions on their owning classes; register base class methods in class method tables
+        // (unwrapped, never discarding errors) so inherited lookup (`find_method`) and load-free lookup
+        // (`find_loaded_method`) resolve them cleanly, while subclass overrides remain directly callable by path.
+        let mut declare = |path: &str,
+                           owner: ClassId,
+                           params: Vec<(&str, PropKind)>,
+                           ret: Option<PropKind>,
+                           register_method: bool| {
             let pdecls = params
                 .into_iter()
                 .map(|(n, k)| PropertyDecl::new(vm.space.names.intern(n), k))
@@ -246,53 +251,66 @@ impl Toy {
                 d = d.with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), rk));
             }
             let f = vm.declare_function(d).unwrap();
-            let short = path.rsplit('.').next().unwrap();
-            let _ = vm.declare_method(owner, short, None, f);
+            if register_method {
+                let short = path.rsplit('.').next().unwrap();
+                vm.declare_method(owner, short, None, f).unwrap();
+            }
             f
         };
 
-        declare(IS_CHARMED, willow_pawn, vec![], Some(PropKind::Bool));
-        declare(PAWN_IS_CHAMPION, pawn, vec![], Some(PropKind::Bool));
-        declare(AI_PAWN_IS_CHAMPION, ai_pawn, vec![], Some(PropKind::Bool));
-        declare(VEHICLE_IS_CHAMPION, vehicle, vec![], Some(PropKind::Bool));
+        declare(IS_CHARMED, willow_pawn, vec![], Some(PropKind::Bool), true);
+        declare(PAWN_IS_CHAMPION, pawn, vec![], Some(PropKind::Bool), true);
+        declare(AI_PAWN_IS_CHAMPION, ai_pawn, vec![], Some(PropKind::Bool), false);
+        declare(VEHICLE_IS_CHAMPION, vehicle, vec![], Some(PropKind::Bool), false);
         declare(
             GET_TECH_DEATH_INDEX,
             willow_pawn,
             vec![("DamageType", obj.clone())],
             Some(PropKind::Int),
+            true,
         );
         declare(
             PLAY_TECH_DEATH,
             willow_pawn,
             vec![("DamageType", obj.clone())],
             Some(PropKind::Bool),
+            true,
         );
         declare(
             GEARBOX_ACTIVATE_EVENT_RULE,
             gbx_mind,
             vec![("EventName", PropKind::Name)],
             Some(PropKind::Bool),
+            true,
         );
         declare(
             WILLOW_ACTIVATE_EVENT_RULE,
             willow_mind,
             vec![("EventName", PropKind::Name)],
             Some(PropKind::Bool),
+            false,
         );
-        declare(CHECK_INJURED, ai_pawn, vec![], None);
-        declare(AI_SET_TARGET, ai_comp, vec![("NewTarget", obj.clone())], None);
-        declare(AI_CLEAR_STATE, ai_comp, vec![], None);
-        declare(WILLOW_AI_CLEAR_STATE, willow_ai_comp, vec![], None);
+        declare(CHECK_INJURED, ai_pawn, vec![], None, true);
+        declare(AI_SET_TARGET, ai_comp, vec![("NewTarget", obj.clone())], None, true);
+        declare(AI_CLEAR_STATE, ai_comp, vec![], None, true);
+        declare(WILLOW_AI_CLEAR_STATE, willow_ai_comp, vec![], None, false);
 
         // Bind GetHealth / GetMaxHealth on WillowPawn for CheckInjured tests.
         let health = Rc::new(Cell::new(100.0f32));
         let max_health = Rc::new(Cell::new(100.0f32));
-        let hf = declare("WillowGame.WillowPawn.GetHealth", willow_pawn, vec![], Some(PropKind::Float));
+        let hf = declare(
+            "WillowGame.WillowPawn.GetHealth",
+            willow_pawn,
+            vec![],
+            Some(PropKind::Float),
+            true,
+        );
         let mhf = declare(
             "WillowGame.WillowPawn.GetMaxHealth",
             willow_pawn,
             vec![],
             Some(PropKind::Float),
+            true,
         );
         let h_ref = Rc::clone(&health);
         vm.register_native_for(hf, Rc::new(move |_| Ok(Value::Float(h_ref.get()))))
@@ -414,20 +432,27 @@ fn is_champion_delegates_to_targetable_rule_and_refuses_unread_vehicle() {
     }
 
     let ai = t.make(t.ai_pawn, "Bullymong");
+    // Exercise both inherited lookup AND the explicit WillowAIPawn.IsChampion subclass binding.
     assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(false));
 
     let bal = t.make(t.ai_balance, "BalDef");
     let st = t.make_struct(t.bal_state_struct, &[("BalanceDefinition", Value::Object(Some(bal)))]);
     t.set(ai, "BalanceDefinitionState", st);
-    assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(false));
 
     t.set(bal, "Champion", Value::Bool(true));
     assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(true));
 
     let veh = t.make(t.vehicle, "Runner");
     match t.call_method(veh, "IsChampion", vec![]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead for WillowVehicle.IsChampion, got {other:?}"),
+        other => panic!("expected NotRead via inherited lookup for WillowVehicle.IsChampion, got {other:?}"),
+    }
+    match t.call(VEHICLE_IS_CHAMPION, veh, vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead via explicit binding for WillowVehicle.IsChampion, got {other:?}"),
     }
 }
 
@@ -610,7 +635,8 @@ fn activate_event_rule_returns_false_when_empty_and_refuses_populated_paths() {
         Value::Bool(false)
     );
 
-    // AIComponent with bound IAIInterface object and non-None AIDef -> NotRead.
+    // AIComponent with bound IAIInterface object and non-None AIDef -> NotRead (via both inherited and explicit
+    // WillowMind.ActivateEventRule bindings).
     let ai_def = t.make(t.object, "AIDef_0");
     let iai_cls = t.vm.space.classes.by_path("GearboxFramework.IAIInterface").unwrap();
     let iai_obj = t.make(iai_cls, "BoundAI_0");
@@ -618,7 +644,11 @@ fn activate_event_rule_returns_false_when_empty_and_refuses_populated_paths() {
     t.set(comp, "AIDef", Value::Object(Some(ai_def)));
     match t.call_method(mind, "ActivateEventRule", vec![died.clone()]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead for populated AIComponent, got {other:?}"),
+        other => panic!("expected NotRead via inherited lookup for populated AIComponent, got {other:?}"),
+    }
+    match t.call(WILLOW_ACTIVATE_EVENT_RULE, mind, vec![died.clone()]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead via explicit WillowMind binding for populated AIComponent, got {other:?}"),
     }
 
     // MyRuleEngine != None -> NotRead even on bare GearboxMind.
@@ -688,12 +718,14 @@ fn ai_set_target_and_clear_state_noop_when_idle_and_refuse_active_changes() {
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // ClearState on idle WillowAIComponent with no self-pointing leader links -> exact no-op, zero writes.
+    // ClearState on idle WillowAIComponent with no self-pointing leader links -> exact no-op, zero writes (both
+    // inherited AIComponent.ClearState and explicit WillowAIComponent.ClearState bindings).
     let other_comp = t.make(t.willow_ai_comp, "OtherAIComp");
     t.set(comp, "TargetLeader", Value::Interface(Some(other_comp)));
     t.set(comp, "FormationLeader", Value::Interface(None));
     let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(comp, "ClearState", vec![]).unwrap(), Value::None);
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
     assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(other_comp)));
 
@@ -702,7 +734,7 @@ fn ai_set_target_and_clear_state_noop_when_idle_and_refuse_active_changes() {
     t.set(comp, "TargetLeader", Value::Interface(Some(comp)));
     t.set(comp, "FormationLeader", Value::Interface(Some(comp)));
     let before = t.vm.space.heap.committed_writes();
-    match t.call_method(comp, "ClearState", vec![]) {
+    match t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
         other => panic!("expected NotRead for self-pointing leader shutdown gate, got {other:?}"),
     }
@@ -829,6 +861,75 @@ fn activate_event_rule_verifies_iai_interface_before_refusing() {
     assert_eq!(vm.space.heap.committed_writes(), before_writes);
     assert_eq!(vm.defs.load_transitions(), before_loads);
 
+    // 3. Review r2 (#847) Finding 1: cold/declared-only `GearboxFramework.IAIInterface` (undefined layout) must
+    // return `NotRead` with ZERO loads and ZERO writes (never treat missing reflection key as a negative cast).
+    let dir2 = std::env::temp_dir().join(format!(
+        "ow-combat-l3-iai-cold-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let defs2 = DefStore::from_synthetic(
+        &dir2,
+        &[
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm2 = Vm::new(
+        ObjectSpace::new(),
+        defs2,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let object2 = vm2.find_class("GearboxFramework.Object").unwrap();
+    // Only declare IAIInterface (cold / undefined layout -> is_defined() is false).
+    let cold_iai = vm2.space.classes.declare("GearboxFramework.IAIInterface").unwrap();
+    assert!(!vm2.space.classes.get_layout(cold_iai).unwrap().is_defined());
+    let wmind2 = vm2.find_class("WillowGame.WillowMind").unwrap();
+    let ai_comp2_cls = vm2
+        .space
+        .classes
+        .define(
+            "GearboxFramework.AIComponent",
+            Some(object2),
+            vec![
+                PropertyDecl::new(vm2.space.names.intern("AI"), PropKind::Interface { class: cold_iai }),
+                PropertyDecl::new(vm2.space.names.intern("AIDef"), PropKind::Object { class: object2 }),
+            ],
+        )
+        .unwrap();
+    let d_act2 = FunctionDecl::native(
+        ObjectPath::parse(WILLOW_ACTIVATE_EVENT_RULE).unwrap(),
+        WILLOW_ACTIVATE_EVENT_RULE,
+    )
+    .with_owner(wmind2)
+    .with_params(vec![PropertyDecl::new(vm2.space.names.intern("EventName"), PropKind::Name)])
+    .with_result(PropertyDecl::new(vm2.space.names.intern("ReturnValue"), PropKind::Bool));
+    let f_act2 = vm2.declare_function(d_act2).unwrap();
+    crate::go_down::register(&mut vm2).unwrap();
+    let mind2 = vm2.instantiate(wmind2, "Mind2").unwrap();
+    let comp2 = vm2.instantiate(ai_comp2_cls, "AIComp2").unwrap();
+    let ai_def2 = vm2.instantiate(object2, "AIDef2").unwrap();
+    set_prop(&mut vm2, mind2, "AIComponent", Value::Object(Some(comp2)));
+    set_prop(&mut vm2, comp2, "AI", Value::Interface(Some(mind2)));
+    set_prop(&mut vm2, comp2, "AIDef", Value::Object(Some(ai_def2)));
+    let died2 = Value::Name(vm2.space.names.intern("Died"));
+    let before_writes = vm2.space.heap.committed_writes();
+    let before_loads = vm2.defs.load_transitions();
+    let before_code_loads = vm2.class_code_loads();
+    match vm2.call(f_act2, Some(mind2), vec![died2]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead for cold IAIInterface layout, got {other:?}"),
+    }
+    assert_eq!(vm2.space.heap.committed_writes(), before_writes);
+    assert_eq!(vm2.defs.load_transitions(), before_loads);
+    assert_eq!(vm2.class_code_loads(), before_code_loads);
+
+    let _ = std::fs::remove_dir_all(&dir2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -957,6 +1058,90 @@ fn check_injured_refuses_unloaded_health_getters_without_loading() {
     assert_eq!(vm.class_code_loads(), before_code_loads, "must not load class code");
     assert_eq!(vm.defs.load_transitions(), before_loads, "must not load defs");
     assert_eq!(vm.space.heap.committed_writes(), before_writes, "must not write");
+
+    // Review r2 (#847) Finding 2: callable GetHealth (spy) + unavailable GetMaxHealth -> CheckInjured must resolve
+    // BOTH getters before invoking either, so GetHealth is called 0 times with 0 class-code loads and 0 writes.
+    let mut vm_half = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let h_obj = vm_half.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let h_okind = PropKind::Object { class: h_obj };
+    let h_body_cls = vm_half
+        .space
+        .classes
+        .define(
+            "WillowGame.BodyClassDefinition",
+            Some(h_obj),
+            vec![
+                PropertyDecl::new(vm_half.space.names.intern("bInjuredUseParent"), PropKind::Bool),
+                PropertyDecl::new(vm_half.space.names.intern("AnimationParentBody"), h_okind.clone()),
+                PropertyDecl::new(vm_half.space.names.intern("bCanBeInjured"), PropKind::Bool),
+                PropertyDecl::new(vm_half.space.names.intern("InjuredHealthPct"), PropKind::Float),
+            ],
+        )
+        .unwrap();
+    let h_ai_cls = vm_half
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowAIPawn",
+            Some(h_obj),
+            vec![
+                PropertyDecl::new(vm_half.space.names.intern("bDeleteMe"), PropKind::Bool),
+                PropertyDecl::new(vm_half.space.names.intern("bIsDead"), PropKind::Bool),
+                PropertyDecl::new(vm_half.space.names.intern("BodyClass"), h_okind.clone()),
+                PropertyDecl::new(vm_half.space.names.intern("MyWillowMind"), h_okind),
+                PropertyDecl::new(vm_half.space.names.intern("bInjured"), PropKind::Byte { enum_: None }),
+            ],
+        )
+        .unwrap();
+    let f_check_h = vm_half
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(CHECK_INJURED).unwrap(), CHECK_INJURED).with_owner(h_ai_cls),
+        )
+        .unwrap();
+    vm_half.register_native_for(f_check_h, Rc::new(check_injured)).unwrap();
+    // Register ONLY GetHealth (with a call counter spy); GetMaxHealth is unavailable.
+    let d_get_health = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowAIPawn.GetHealth").unwrap(),
+        "WillowGame.WillowAIPawn.GetHealth",
+    )
+    .with_owner(h_ai_cls)
+    .with_result(PropertyDecl::new(vm_half.space.names.intern("ReturnValue"), PropKind::Float));
+    let f_get_health = vm_half.declare_function(d_get_health).unwrap();
+    vm_half.declare_method(h_ai_cls, "GetHealth", None, f_get_health).unwrap();
+    let get_health_calls = Rc::new(Cell::new(0u32));
+    let spy = Rc::clone(&get_health_calls);
+    vm_half
+        .register_native_for(
+            f_get_health,
+            Rc::new(move |_| {
+                spy.set(spy.get() + 1);
+                Ok(Value::Float(50.0))
+            }),
+        )
+        .unwrap();
+
+    let h_pawn = vm_half.instantiate(h_ai_cls, "HalfPawn").unwrap();
+    let h_mind = vm_half.instantiate(h_obj, "HalfMind").unwrap();
+    let h_body = vm_half.instantiate(h_body_cls, "HalfBody").unwrap();
+    set_prop(&mut vm_half, h_body, "bCanBeInjured", Value::Bool(true));
+    set_prop(&mut vm_half, h_body, "InjuredHealthPct", Value::Float(0.25));
+    set_prop(&mut vm_half, h_pawn, "BodyClass", Value::Object(Some(h_body)));
+    set_prop(&mut vm_half, h_pawn, "MyWillowMind", Value::Object(Some(h_mind)));
+
+    let before_writes = vm_half.space.heap.committed_writes();
+    let before_code_loads = vm_half.class_code_loads();
+    match vm_half.call(f_check_h, Some(h_pawn), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead when GetMaxHealth is unavailable, got {other:?}"),
+    }
+    assert_eq!(get_health_calls.get(), 0, "GetHealth must NOT run before GetMaxHealth is resolved");
+    assert_eq!(vm_half.class_code_loads(), before_code_loads);
+    assert_eq!(vm_half.space.heap.committed_writes(), before_writes);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -487,7 +487,13 @@ fn activate_event_rule(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             let (_, ai_def) = read_obj(c.vm, ai_comp, "AIDef", WHAT)?;
             if let (Some(ai_obj), Some(_)) = (ai_iface, ai_def) {
                 require_resident(c.vm, ai_obj, "AIComponent.AI", WHAT, RECORD)?;
-                let Some(iface_class) = c.vm.space.classes.by_path(crate::pawn_interface::AI_INTERFACE) else {
+                let Some(iface_class) = c
+                    .vm
+                    .space
+                    .classes
+                    .by_path(crate::pawn_interface::AI_INTERFACE)
+                    .filter(|&id| c.vm.space.classes.get_layout(id).is_some_and(|l| l.is_defined()))
+                else {
                     return Err(NotYet::not_read(
                         "WillowMind.ActivateEventRule: GearboxFramework.IAIInterface class not loaded",
                         RECORD,
