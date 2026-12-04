@@ -22,6 +22,7 @@ use ow_vm::error::VmError;
 use super::super::{shared_wrapper_shadow, world};
 
 const NATIVE: u32 = 0x400 | 0x20000;
+const NATIVE_ITERATOR: u32 = 0x400 | 0x20000 | 0x4;
 const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -41,7 +42,7 @@ fn native_function(t: &mut ScriptToy, owner: i32, name: &str) {
 /// `WillowGame`: `WillowPawn` with its native `InitializeBehaviorProviders()`, `WillowPlayerController` with its native
 /// `UpdateInputContext()`, and `WillowWeapon` with the script `CalculateWeaponBaseValues()`.
 fn willow_game() -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function"]);
+    let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
     let object = t.class("Object", 0);
     let pawn = t.class("WillowPawn", object);
     native_function(&mut t, pawn, "InitializeBehaviorProviders");
@@ -49,6 +50,15 @@ fn willow_game() -> Vec<u8> {
     native_function(&mut t, controller, "UpdateInputContext");
     let weapon = t.class("WillowWeapon", object);
     script_function(&mut t, weapon, "CalculateWeaponBaseValues");
+    // Lane IMPL-COMBAT-INVENTORY-ITERATORS: ItemActors declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_iterators with zero duplicate registration.
+    let inv_mgr = t.class("WillowInventoryManager", object);
+    let item_params = vec![
+        Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+        Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", "Item") },
+        Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+    ];
+    t.function(inv_mgr, "ItemActors", &item_params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, "ItemActors"), |_| None);
     t.build()
 }
 
@@ -64,7 +74,7 @@ fn native_with(t: &mut ScriptToy, owner: i32, name: &str, params: &[(&str, &str,
 /// `AttributeDefinitionBase.ResolveContext(object)`, `AttributeDefinitionBase.AddAttributeModifier(object,object,bool)`
 /// and `Actor.Trace` with the game's ten parameters (the `Vector` and `TraceHitInfo` structs invented here).
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Struct"]);
+    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Struct", "Class"]);
     let object = t.class("Object", 0);
     let vector = toy_struct(&mut t, object, "Vector", None);
     for f in ["X", "Y", "Z"] {
@@ -96,6 +106,23 @@ fn engine() -> Vec<u8> {
         ("Object", "Modifier", 0, object),
         ("Bool", "bAllowDuplicate", 0, 0),
     ]);
+    // Lane IMPL-COMBAT-INVENTORY-ITERATORS: InventoryActors declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_iterators with zero duplicate registration.
+    let inv_mgr = t.class("InventoryManager", object);
+    let inv_params = vec![
+        Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+        Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", "Inv") },
+        Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+    ];
+    t.function(
+        inv_mgr,
+        "InventoryActors",
+        &inv_params,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_ITERATOR, "InventoryActors"),
+        |_| None,
+    );
     t.build()
 }
 

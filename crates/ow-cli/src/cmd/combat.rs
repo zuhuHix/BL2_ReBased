@@ -153,6 +153,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // bound as the cast's worlds bind it (Engine's function only, keep-existing); it needs the scene layer the
         // combat run installs. Off only.
         ow_inventory::attach_mesh::bind_engine_attach(&mut world.vm)?;
+        // InventoryManager.InventoryActors and WillowInventoryManager.ItemActors (NATIVE_INVENTORY_ACTORS.md,
+        // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
+        // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
+        ow_inventory::manager::register_iterators(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
