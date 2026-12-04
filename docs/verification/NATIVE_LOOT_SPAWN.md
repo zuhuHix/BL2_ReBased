@@ -73,14 +73,17 @@ Two rules. `WillowAIPawn` overrides the `WillowPawn` one.
   - With no target, the `WillowPawn` rule below runs. The stock bullymong's `ItemTossTargetActors` is empty, so its
     drops take that rule.
   - With a target, the answer is a ballistic toss from the pawn's location to the target's location. The flight time
-    `t` is the distance divided by `ItemTossSpeed` (the field is identified by meaning, as above; the bullymong's
-    default is 1024). Gravity `g` is the pawn's `WorldInfo.WorldGravityZ`, or -500 when the pawn has no `WorldInfo`.
+    `t` is the distance divided by `ItemTossSpeed` (identified by layout fit, UNVERIFIED (fitted); the bullymong's
+    default is 1024; see NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md §2). Gravity `g` is the pawn's
+    `WorldInfo.WorldGravityZ`, or -500 when the pawn has no `WorldInfo`.
     - Horizontal velocity: the horizontal direction to the target times (horizontal distance / `t`).
     - Vertical velocity: ((target Z - pawn Z) - `g` × 0.5 × `t`²) / `t`.
-    - With `t` below 0.0001, the answer is a fixed engine vector (read as zero: UNVERIFIED).
+    - With `t` below 0.0001, the answer is a fixed engine vector (read as zero: UNVERIFIED; see
+      NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md §2).
 - **`WillowPawn`:**
   - The forward direction `F` is the unit vector of a rotation the pawn reports through one of its engine interfaces
-    (read as its facing: UNVERIFIED). It is built with the engine's usual pitch and yaw conversion.
+    (read as its facing: UNVERIFIED; see NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md §2). It is built with the engine's
+    usual pitch and yaw conversion.
   - With the bool argument set: velocity = `F` × 200 + (0, 0, 150), with no randomness.
   - Without it, which is what `DropLootOnDeath` uses:
     1. a random direction `R`: three C-runtime `rand()` draws per try, the first for x, the second for y and the third
@@ -233,8 +236,9 @@ their branch. Nothing in them is a native rule to port, beyond the pool native, 
    **[NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md](NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md), decision `2026-12-04-32`,
    UNVERIFIED):** `WillowPawn.GetItemTossVelocity` calls `IWorldBody.GetWorldBodyRotation()` (`Actor.Rotation` on
    `Actor`/`Pawn`/`WillowPawn`/`WillowAIPawn`; horizontal `(0, Controller.Rotation.Yaw, 0)` or
-   `(0, RemoteViewYaw * 256, 0)` on `WillowPlayerPawn`). `WillowAIPawn.GetItemTossVelocity` confirms `ItemTossSpeed`
-   and returns the read-only zero vector `(0, 0, 0)` when flight time is below `0.0001`.
+   `(0, RemoteViewYaw * 256, 0)` on `WillowPlayerPawn`). `WillowAIPawn.GetItemTossVelocity` reads `ItemTossSpeed`
+   (identified by layout fit, UNVERIFIED (fitted)) and returns the read-only zero vector `(0, 0, 0)` when flight time is
+   below `0.0001`.
 4. `WillowPickup.InitializeDropLifespan`, `SetPickupability` and `InitializePickupForRBPhysics`: lifespans and
    physics, not read. **Read since (2026-12-04):** `InitializePickupForRBPhysics` is read in
    [NATIVE_PICKUP_RB_MINIMAL.md](NATIVE_PICKUP_RB_MINIMAL.md); `InitializeDropLifespan`, `SetPickupability`,
