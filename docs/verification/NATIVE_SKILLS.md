@@ -460,6 +460,10 @@ Phaselock lock time itself is a different number (the designer attribute `Att_Ph
   for them (data question, `AttributeDefinitionBase.bIsSimpleAttribute`).
 - Context collection for non-self targets (4.6), the action-skill wait in the expiry test (4.5), `HandleSkillTreeReset` native
   body on the controller, `DeferActivateSkill` queue consumer, the exact event name sent after a reset.
+  *(Read since, 2026-12-04: [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) sections
+  2 to 5 detail the `Skill::Refresh` non-empty `SkillEffects` context-refresh loop, `SkillAttributeContextResolver`
+  shortcut, `GatherEffectTargets` structure, `CalculateStateBasedOnConstraints` precedence,
+  `CompoundExpressionEvaluator`, full `Skill`/`SkillEffectManager` lifecycle ordering, and Maya's class-name census.)*
 - Whether the native tier unlock really opens at most one tier per call in normal play (data with `PointsToUnlockNextTier` 0
   tiers would matter; the three Maya trees use 5 per tier, the root 1).
 - `SkillDefinition.PlayerLevelRequirement` (no use found); the level-5 rule exists only in the UI check.

@@ -483,6 +483,12 @@ called from the manager tick; `ActionSkill.HandleTimerEvent` / `ITimerBehavior` 
 `Behavior_AttributeEffect` (other lanes); `LiftActionSkill.Ruin` and the upgrade paths; the replication of the action skill actor
 (`ReplicatedEvent`, custom event replication) beyond what NATIVE_PHASELOCK_PRESENTATION covers.
 
+Read since (2026-12-04): [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) documents
+`Skill.Refresh` non-empty `SkillEffects` context refreshes, `Skill.CalculateStateBasedOnConstraints`,
+`CompoundExpressionEvaluator.Evaluate`, and the full `Skill` and `SkillEffectManager` lifecycle methods
+(`Initialize`, `Activate`, `Deactivate`, `Pause`, `Resume`, `ActivateSkill`, `DeactivateSkill`, and the
+`RefreshSkillsForInstigator` / `RefreshSkillsAffectingInstigator` re-entry guards).
+
 ## Corrections to earlier notes
 - **NATIVE_SKILLS 5.2** says `ServerStartActionSkill` "refuses to start while on cooldown (except the special-cased
   `Skill_Gunzerking`)". The script refuses on cooldown for every skill; the Gunzerking name only changes the `coolingDown` flag
