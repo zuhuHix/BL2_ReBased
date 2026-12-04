@@ -240,8 +240,12 @@ read directly from script):**
 
 ## Not read yet
 
-- The instance-data entry layout used by the named-context path; the array-property form of the `BehaviorContextData` input
-  binding (more than one object); `Behavior_AddMissionDirectives`; the process-table allocator.
+- The instance-data entry layout used by the named-context path (read since 2026-12-04:
+  [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md) sections 3.2-3.3,
+  which also confirm `StaticGetAllBehaviorContexts` appends without clearing and correct its signature: `out
+  array<Object> Contexts` is parameter index 1 right after `DebugCaller`, not parameter index 6); the array-property
+  form of the `BehaviorContextData` input binding (more than one object); `Behavior_AddMissionDirectives`; the
+  process-table allocator.
 - The Talk act of `VO_NPC_OnUse_NoMissions` in the generic group and the null-output-action pairing for MissionComplete.
 - Replication of `GetBehaviorConsumerHandle` and of the consumer state (single player ignores it).
 

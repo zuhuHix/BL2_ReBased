@@ -323,10 +323,18 @@ So no stop is predicted inside it. Which native after it stops maya:8 was not re
    objects when `InitializeBehaviorProviders` runs. In the game, the packages that `GD_Siren_Streaming` references are
    loaded with it.
 3. **Not read:**
-   - the per-instance objective key;
-   - the waypoint hooks' own work;
-   - the kernel's deferred-registration branch (#740's second branch);
-   - `BehaviorSequenceEnableByMultipleConditions`;
+   - the per-instance objective key (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 2.4);
+   - the waypoint hooks' own work (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 2.5);
+   - the kernel's deferred-registration branch (#740's second branch; read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.2);
+   - `BehaviorSequenceEnableByMultipleConditions` (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     sections 2.1-2.3);
    - whether anything re-registers a condition that met no tracker.
 4. **Ruled by the hub** (review of #771):
    - one VM service trait (section 3);

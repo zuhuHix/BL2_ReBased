@@ -148,6 +148,23 @@ typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `Tri
 pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
 `ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
 `ObjectVariables` allocators). UNVERIFIED in game.
+**ANALYST-BEHAVIOR-KERNEL-PASS2-AND-INSTANCEDATA (2026-12-04, pc-hummer, docs only, on
+docs/native-behavior-kernel-pass2-and-instancedata from main 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md resolves all remaining unread native rules across `ow-behavior`'s
+`pass2.rs` (`BehaviorSequenceCustomEnableCondition` exhaustive 3-class census including
+`BehaviorSequenceEnableByMultipleConditions` `EMCL_OR`/`EMCL_AND` veto hooks, per-instance objectives via
+`IMissionObjective.GetObjectiveBit()` + `MissionTracker.IsObjectiveBitSet`, `bCreateWaypoint`
+`MissionObjectiveWaypointComponent` hooks with proposed Hub ruling R1 extending `2026-12-04-05`, `WorldInfo == None`,
+and running-provider state), `run.rs` (`BehaviorBase.RunBehaviors` discards `NextExecutionDelayTime`,
+`Engine.IInstanceData` / `Engine.InstanceDataHelper` entry kinds and script dispatch, `StaticGetAllBehaviorContexts`
+append semantics plus parameter-order correction putting `Contexts` at index 1, `GearboxFramework.GearboxAnimDefinition`
+`OnStart`/`OnServerStart` notifying `Actor.GeneratedEvents` rather than advancing due threads, and
+`SpecialMoveComponent.CanPlayBehaviorData` `PlayLocal` using `Actor.GetAPawn()` + direct C++
+`Controller.IsLocalPlayerController()`), and `pawn_providers.rs` (`WillowAIPawn.InitializeBehaviorProviders`,
+idempotent duplicate provider registration, `ProcessReplicatedBehaviorConsumerState` deterministic bit-index apply
+step, and direct confirmation of `DefaultHitRegion` list membership and
+`StanceTypeDefinition.GetBehaviorProviderDefinition`). No code changed, so no measured number moved. UNVERIFIED in
+game. Decision `2026-12-04-NNN` (placeholder pending hub numbering).
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
