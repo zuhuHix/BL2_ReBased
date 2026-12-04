@@ -486,6 +486,12 @@ registered AI list is empty: return nothing (no-op). When the registered AI list
 "WillowGameInfo.ResetAI: per-entry AI reset on non-empty registered AI list" (hub ruling `2026-12-04-05` declined a
 slice no-op over non-empty AI lists; Reference stays unchanged).
 
+*(Read since, 2026-12-04: [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 2
+and decision `2026-12-04-07` read the full per-entry loop over `TargetableList.FullTargetableList` [`IHealable`,
+`bBossesRegenHealthOnReset` / `IsBoss`, `AIDef.bHealOnReset`, `FullyReplenishLife` / `FullyReplenishShields` /
+`RemoveAllStatusEffects`, `AIDefinition.OnReset`], replacing this non-empty `NotRead` once implemented, and record
+hub approval for Off `Engine.TargetableList` spawn-harness registration.)*
+
 ### 5.13 `WillowPlayerPawn.MarkDLEsForUpdate()`
 
 Resolved on `WillowPlayerPawn`'s virtual table: walks `Actor.Components`; for each non-None

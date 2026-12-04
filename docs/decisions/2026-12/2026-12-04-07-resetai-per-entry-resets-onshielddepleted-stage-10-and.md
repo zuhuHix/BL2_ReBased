@@ -58,3 +58,11 @@ no dependency, and no bounds check changed.
   - **Approved** (Off only, logged as a harness input, Reference unchanged, UNVERIFIED): wire `Engine.TargetableList`
     registration into the `ow-combat` spawn harness so link 14 exercises `WillowGameInfo.ResetAI` over the live adult
     bullymong instead of taking an artificially empty list.
+- **Review r1 (#829):** rebased onto current `origin/main` (`4995de804`) resolving `GATES.md` and `NATIVE_INDEX.md`
+  with all rows preserved; synced both approved hub rulings into `NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` as settled
+  (not open); aligned stage 10's proposed commit order with the native sequence (`RecentDamage` / severity before
+  `SetShieldStrength`, damage-summary tail after `OnShieldDepleted`); marked `NATIVE_DOWN_TIMERS.md`'s slice no-op
+  guidance superseded (empty list only) and added a forward pointer from `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`;
+  rewrote `ClearDenStats` as an own-words behavioral rule without loop-variable narration; and explicitly labeled the
+  three fitted `GearboxMind`/`WillowMind` field identities `UNVERIFIED` with callee types noted as evidence for the
+  fit.

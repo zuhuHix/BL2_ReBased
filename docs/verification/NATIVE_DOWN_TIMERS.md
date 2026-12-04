@@ -269,11 +269,15 @@ The player pawn carries a small interface (`IProtectionTimer`, three natives) im
   for that pawn as the consumer. The script calls it in `HandlePlayerDeathResurrection` before the resurrection when one player dies. This is the
   least certain section: the per-entry conditions (a registry entry flag, a definition flag, the target-record check) and the exact AI resets were not identified.
   For the slice (Maya respawns, no AI reset needed to observe the respawn itself) a no-op is acceptable; the visible effect is AI dropping targets and replaying "reset" behaviors.
-  **Read since** (2026-12-04, [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 2):
-  walks `TargetableList.FullTargetableList`, checks `IHealable`, `bBossesRegenHealthOnReset` / `IsBoss`, and
-  `AIDef.bHealOnReset`, runs `FullyReplenishLife` (refilling `HealthPool`, clearing `HitRegionDamageList` and AI
-  `bInjured`), `FullyReplenishShields` (unless `BodyClass.bHideEmptyShieldBar`), and `RemoveAllStatusEffects`, then
-  fires `AIDefinition.OnReset(ConsumerHandle)` (target clearing comes from behaviors on `OnReset`, not direct C++).
+  *(Superseded, 2026-12-04: hub ruling `2026-12-04-05` declined a slice no-op over non-empty AI lists; no-op applies
+  to an empty `TargetableList` only. Full per-entry rule read in
+  [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 2: walks
+  `TargetableList.FullTargetableList`, checks `IHealable`, `bBossesRegenHealthOnReset` / `IsBoss`, and
+  `AIDef.bHealOnReset`, runs `FullyReplenishLife` [refilling `HealthPool`, clearing `HitRegionDamageList` and AI
+  `bInjured`], `FullyReplenishShields` [unless `BodyClass.bHideEmptyShieldBar`], and `RemoveAllStatusEffects`, then
+  fires `AIDefinition.OnReset(ConsumerHandle)` [target clearing comes from behaviors on `OnReset`, not direct C++].
+  Hub ruling `2026-12-04-07` approved Off `Engine.TargetableList` spawn-harness registration so link 14 exercises
+  `ResetAI` over the live adult bullymong.)*
 - **Pawn.SetAnchor(NewAnchor):** if the pawn already has an anchor whose "anchored pawn" back-reference points at this pawn, the back-reference is
   cleared and a "last anchor release time" is written on that old anchor. Then the pawn's anchor is set to the argument. If the argument is not None,
   the pawn records the world time of the change, the "last valid anchor" and, unless its controller (or the controller of the pawn it is driving) has the

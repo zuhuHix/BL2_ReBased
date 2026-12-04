@@ -72,10 +72,10 @@ listing structure. **Every rule here is UNVERIFIED in the running game.**
   - `Engine.ActorComponent` (`Owner`), `WillowGame.StatusEffectsComponent` (`ActiveStatusEffects`),
     `WillowGame.StatusEffectDefinition` (`StatusEffectType`), `GearboxFramework.PopulationOpportunity` (`Aspect`,
     `Aspects`), `WillowGame.PopulationOpportunityDen` (`SharedThreatDens`, `TrackedStat`, `StatValue`).
-  - **By fit** (`class_layout.py` stops on `GearboxMind.DynamicFlagDefLookup`, a `MapProperty`):
-    `GearboxMind.AIComponent`, `GearboxMind.PopulationOpportunityIndex` and `WillowMind.AIClass` (names confirmed from
-    package property exports; roles confirmed from the exact callee types `AIComponent`, `PopulationMaster` opportunity
-    lookup, and `AIClassDefinition.bBoss`).
+  - **By fit (`UNVERIFIED`):** `class_layout.py` stops on `GearboxMind.DynamicFlagDefLookup` (a `MapProperty`), so
+    the field identities `GearboxMind.AIComponent`, `GearboxMind.PopulationOpportunityIndex`, and `WillowMind.AIClass`
+    are fitted and remain `UNVERIFIED` (names come from package property exports; the callee types `AIComponent`,
+    `PopulationMaster` opportunity lookup, and `AIClassDefinition.bBoss` are evidence for the fit, not live proof).
 
 ## 2. `WillowGameInfo.ResetAI()` (per-entry AI reset)
 
@@ -183,10 +183,12 @@ actors for `TargetableList` registration).
   clear, `bInjured := 0` (on `WillowAIPawn`), `ShieldArmor` refill (and primed-state update if applicable),
   `ClearAllStatusEffects(false)`, and `AIDef.OnReset(ConsumerHandle)` behavior dispatch. Any escaping `NotYet` after
   the first committed write preserves its typed kind, record and partial-writes evidence mark.
-- **Combat-world note (link 14):** `ow-combat` does not yet populate an `Engine.TargetableList` when spawning Maya or
-  the adult bullymong. With no `TargetableList` installed, `ResetAI` is an honest empty-list no-op under this rule;
-  once `ow-combat` registers targetable pawns into `TargetableList.FullTargetableList` (a separate follow-up lane), the
-  same binding runs the real per-entry reset over the live adult bullymong on link 14.
+- **Combat-world note (link 14, hub ruling `2026-12-04-07`):** `ow-combat` does not yet populate an
+  `Engine.TargetableList` when spawning Maya or the adult bullymong. With no `TargetableList` installed, `ResetAI` is
+  an honest empty-list no-op under this rule; under settled hub ruling `2026-12-04-07` (Off only, logged as a harness
+  input, Reference unchanged, UNVERIFIED), an approved Off-only spawn-harness follow-up registers targetable pawns into
+  `TargetableList.FullTargetableList` so the same binding runs the real per-entry reset over the live adult bullymong
+  on link 14.
 
 ## 3. `WillowPawn.OnShieldDepleted` and Stage 10 Shield Depletion
 
@@ -326,10 +328,11 @@ skills and empty `DeferredSkillActivationList` -> sets `bAllowSkillActivation :=
     `LastTimeAddedShieldDownThreat` (`array_dim == 1`, float, finite). If `CombatMusicParams` is None: no-op.
     Otherwise validate `TimeBetweenShieldDownThreats` and `ThreatFromShieldDown` (`array_dim == 1`, float, finite) and
     `WorldInfo.TimeSeconds` (finite). If `TimeSeconds - LastTimeAddedShieldDownThreat < TimeBetweenShieldDownThreats`:
-    no-op. If cooldown has elapsed: dry-run `LastTimeAddedShieldDownThreat := TimeSeconds` via `Heap::check_write_in`,
-    and for the unread threat-addition virtual return typed `NotRead`, "CombatMusicManager.AddShieldDownThreat: the
-    threat model" (unless the hub extends `#801`'s Off-only `ThreatModelNoOp` logged harness setting to shield-down
-    threat as well).
+    no-op. If cooldown has elapsed: dry-run `LastTimeAddedShieldDownThreat := TimeSeconds` via `Heap::check_write_in`;
+    when `#801`'s explicit Off-only `ThreatModelNoOp` harness setting is **off**, return typed `NotRead`,
+    "CombatMusicManager.AddShieldDownThreat: the threat model"; when `ThreatModelNoOp` is **enabled** (settled hub
+    ruling `2026-12-04-07`, Off only, Reference unchanged, UNVERIFIED), proceed to commit the cooldown timestamp and
+    log the harness input.
 - **Cloak path:** validate `BodyClass` (`array_dim == 1`, object, resident if non-None) and `bCloaked` (`array_dim ==
   1`, byte). When `BodyClass` is None or `bCloaked == 0` (and for `WillowAIPawn`, `BodyClass` is None or
   `!BodyClass.bVehicleBlockingActor`): clean no-op! Otherwise: typed `NotRead`, "WillowPawn.Uncloak: active cloak or
@@ -342,15 +345,20 @@ skills and empty `DeferredSkillActivationList` -> sets `bAllowSkillActivation :=
   "WillowAIPawn.OnShieldDepleted: LostShieldAnim special move" (before any write, or delegate to
   `SpecialMoveComponent.Play` in commit).
 
-**Commit** (in exact engine order, only after preflight passes):
-1. Write `ShieldArmor` pool `CurrentValue` (and `LastUpdateTime` if tracked), plus `WillowShield.bPrimed` /
-   `ShieldPrimedStateChanged` if wired.
-2. Commit stage 10 `RecentDamage`, `DamageSeverityPercent`, `DamageDealtToShields`, `ShieldReduction` and
-   `IncomingDamage` (when called from `AdjustDamage`).
-3. Run `NotifySkillEvent` for event 10 (if `bHasPoolBeenFullSinceLastBeingDepleted`) and event 31.
-4. When human-controlled and cooldown elapsed (if threat-model stand-in is approved and enabled): write
+**Commit** (in exact native order matching section 3.1, only after preflight passes):
+1. When called from `AdjustDamage` stage 10: commit `DamageSeverityPercent`, `RecentDamage`, and
+   `Controller.NotifyRecentDamage` first (in their native pre-`SetShieldStrength` place, preserving existing
+   tracker and notification guards).
+2. Commit `DamageableInt.SetShieldStrength(S_after)`: write `ShieldArmor` pool `CurrentValue` (and `LastUpdateTime` if
+   tracked), plus `WillowShield.bPrimed` / `ShieldPrimedStateChanged` if wired.
+3. When `S_after <= 0.0`, run `OnShieldDepleted` side effects: `NotifySkillEvent` for event 10 (if
+   `bHasPoolBeenFullSinceLastBeingDepleted`) and event 31; then when human-controlled and cooldown has elapsed (only
+   when `ThreatModelNoOp` is enabled under settled hub ruling `2026-12-04-07`), write
    `LastTimeAddedShieldDownThreat := TimeSeconds` and log the harness input.
-5. Any escaping `NotYet` after the first committed write preserves its typed kind, record and partial-writes mark.
+4. When called from `AdjustDamage` stage 10: commit the stage 10 damage-summary tail
+   (`DamageSummary.DamageDealtToShields := dealt`, `DamageSummary.ShieldReduction := raw_before - raw_after`, and
+   working `IncomingDamage := raw_after`) **after** `OnShieldDepleted` side effects complete.
+5. Any escaping `NotYet` after the first committed write preserves its typed kind, record, and partial-writes mark.
 
 ## 4. `StatusEffectsComponent.ClearDenStats()` (per-type clear)
 
@@ -359,10 +367,11 @@ per-type virtual unread).
 
 ### 4.1 What `ClearDenStats` -> `RemoveDenStat` -> `PopulationOpportunityDen.RemoveStat` does
 
-1. **`StatusEffectsComponent.ClearDenStats()`:** loops `t` from `0` to `6` (`EStatusEffectType`:
-   `STATUS_EFFECT_Unknown` through `STATUS_EFFECT_Healing`). For each `t`, scans `ActiveStatusEffects` in order; as
-   soon as an entry has a non-None `StatusEffectDef` whose `StatusEffectType == t`, calls
-   `StatusEffectsComponent.RemoveDenStat(t)` once for that `t` and advances to `t + 1`.
+1. **`StatusEffectsComponent.ClearDenStats()`:** considers each `EStatusEffectType` in ascending enum order from
+   `STATUS_EFFECT_Unknown` (0) through `STATUS_EFFECT_Healing` (6). Whenever at least one entry in
+   `ActiveStatusEffects` holds a non-None `StatusEffectDef` of that type, it invokes
+   `StatusEffectsComponent.RemoveDenStat` once for that distinct type (so duplicate active entries of the same type
+   trigger only a single removal for that type, and types not present in `ActiveStatusEffects` are skipped).
 2. **`StatusEffectsComponent.RemoveDenStat(EStatusEffectType Type)`:**
    - Casts `ActorComponent.Owner` to `WillowAIPawn`. If `Owner` is None or not a `WillowAIPawn` (for example Maya's
      `WillowPlayerPawn`), returns immediately with no writes.
@@ -468,8 +477,8 @@ Keep `ParityMode::Reference` unchanged. Replaces NATIVE_LINKS_5_13_14_TAIL.md se
    does not change -> passes; when `bPrimed` would toggle -> typed `NotPorted` before any write (or updates `bPrimed`
    and runs `ShieldPrimedStateChanged` in commit).
 4. Human-controlled pawn with `CombatMusicParams` set: inside `TimeBetweenShieldDownThreats` cooldown -> no-op; past
-   cooldown -> typed `NotRead` before any write (or writes `LastTimeAddedShieldDownThreat` and logs harness input if
-   the hub extends `#801`'s `ThreatModelNoOp` ruling).
+   cooldown with `ThreatModelNoOp` off -> typed `NotRead` before any write; past cooldown with `ThreatModelNoOp`
+   enabled (settled hub ruling `2026-12-04-07`) -> writes `LastTimeAddedShieldDownThreat` and logs harness input.
 5. Cloaked pawn (`bCloaked != 0`) or `WillowAIPawn` with `BodyClass.bVehicleBlockingActor = true`: typed `NotRead`
    before any write.
 6. `WillowAIPawn` with `LostShieldAnim` (direct or via `AnimationParentBody`) and matching `DamageType` in
@@ -496,24 +505,27 @@ Keep `ParityMode::Reference` unchanged. Replaces NATIVE_LINKS_5_13_14_TAIL.md se
    `array_dim > 1` -> `VmError::Script`; `i32::MIN` underflow -> `VmError::Script`, nothing written.
 7. Reference: unchanged.
 
-## Open questions
+## Open questions and settled hub rulings
 
 1. **UNVERIFIED:** every rule above, including `EShieldPrimeMechanism` case 2 (`SPM_PrimeOnEmptyAfterFullRecharge`)
    primed-state polarity observed in the binary.
-2. **By fit:** `GearboxMind.AIComponent`, `GearboxMind.PopulationOpportunityIndex` and `WillowMind.AIClass` (all sit
-   after `GearboxMind.DynamicFlagDefLookup`, where `class_layout.py` stops on `MapProperty`).
+2. **By fit (`UNVERIFIED`):** `GearboxMind.AIComponent`, `GearboxMind.PopulationOpportunityIndex`, and
+   `WillowMind.AIClass` (all sit after `GearboxMind.DynamicFlagDefLookup`, where `class_layout.py` stops on
+   `MapProperty`; callee types are evidence for the fit, not live proof).
 3. **Not read:** `IHealable` overrides on `WillowVehicle` and `WillowInteractiveObject`; `IDamageable.OnShieldDepleted`
    overrides on `WillowVehicle` and `WillowInteractiveObject`; `CombatMusicManager`'s threat-addition virtual (shared
    with `PlayerDamagedByEnemy`); `WillowPawn.Uncloak`'s coordinated effect and visibility refresh when `bCloaked != 0`;
    where `ResourcePool.bHasPoolBeenFullSinceLastBeingDepleted` is cleared after depletion (not inside
    `SetCurrentValue`).
-4. **For the hub:**
-   - whether to extend `#801`'s Off-only `ThreatModelNoOp` logged harness setting
+4. **Settled hub rulings (decision `2026-12-04-07`, `ParityMode::Off` only, `ParityMode::Reference` unchanged,
+   UNVERIFIED in game):**
+   - **Approved (`ThreatModelNoOp` extension):** extend `#801`'s explicit Off-only `ThreatModelNoOp` harness setting
      (`crates/ow-combat/src/combat_music.rs`) to `CombatMusicManager`'s shield-down threat call inside
-     `WillowPawn.OnShieldDepleted` (keeps `NotRead` when off, logs a harness input and records
-     `LastTimeAddedShieldDownThreat` when on, Reference unchanged, UNVERIFIED);
-   - whether a follow-up lane should wire `Engine.TargetableList` registration into `ow-combat`'s spawn harness so
-     link 14 exercises `WillowGameInfo.ResetAI` over the live adult bullymong instead of taking the empty-list path.
+     `WillowPawn.OnShieldDepleted`: keeps typed `NotRead` when `ThreatModelNoOp` is off, and when enabled writes
+     `LastTimeAddedShieldDownThreat := TimeSeconds` and logs a harness input.
+   - **Approved (`Engine.TargetableList` spawn-harness follow-up):** an approved Off-only spawn-harness follow-up
+     registers targetable pawns into `Engine.TargetableList` (logged as a harness input) so link 14 exercises
+     `WillowGameInfo.ResetAI` over the live adult bullymong instead of taking an artificially empty list.
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
