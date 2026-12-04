@@ -21,20 +21,24 @@
 //!   answer today, and the note leaves both open (its question 2): `NotYet { LayerAbsent }` naming the navigation mesh.
 //! - `FinishPath()`: no handle is no wait; with one, the handle's "finished" answer is the nav mesh's
 //!   (`NotYet { LayerAbsent }`).
-//! - `WaitForPawnToTurn()`: always waits. With `MyWillowPawn` set the direction the pawn query returns is not read (the
-//!   note's question 3): `NotYet { NotRead }`. Without one, the first poll ends it (no pawn). The poll's end rule
-//!   itself (within 255 units, or an overshoot within a quarter turn) is [`turn_wait_continues`].
+//! - `WaitForPawnToTurn()`: always waits. With `MyWillowPawn` set, computes `WillowPawn.GetAimDirection()` (or
+//!   `Controller.Rotation` on `WillowPlayerPawn`) from `AimOffset` (or `Actor.Rotation`, refusing
+//!   `bArbitraryOrientation && bUseLikeHeadLookAt` with `NotYet { LayerAbsent }` naming skeletal mesh socket
+//!   transforms), records `LastYawCheck`, and polls with [`turn_wait_continues`] and `FacingPolicy == FACE_NoChange`
+//!   (`NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` section 2.1, decision `2026-12-04-39`, **UNVERIFIED**).
 //! - `WaitForPawnToStop()`: always waits; ends when every component of `MyGearboxPawn`'s `Velocity` and
-//!   `Acceleration` is exactly 0. With no `MyGearboxPawn` the native reads through a missing object; that is refused
-//!   (`NotYet { NotRead }`), as the note asks.
+//!   `Acceleration` is exactly 0 (checked finite). A `None` `MyGearboxPawn` is a `VmError::Script` precondition error
+//!   (section 2.2, confirmed).
 //! - `ActionSequence.InterruptLatentAction()`: the end routine at once: the wait ends and `LatentFloat` becomes 0.
 //!
-//! **The state step** ([`step_action`]): `ow_vm::states::process_action_sequence` (the fifth state change ends the
-//! step; code runs only while `bInitialized` stays set), then, when the step ran the code out on an action with a
-//! `ParentSequence`, the parent's notice, which is not read for a tree action (`NotYet { NotRead }`). **Nothing calls
-//! it from the brain yet:** which entry point the AI component uses for a running tree action, with which delta and in
-//! what order against the action's `Update`, is the note's open question 1. So the bullymong's state code does not run
-//! in any world yet, and the waits above are reached only by a caller of [`step_action`].
+//! **The state steps** (section 2.3, **UNVERIFIED**):
+//! - [`step_tree_action`]: called by `actions::tick_brain` / `tick_brain_with_delta` in Off after `Update()` with raw
+//!   `DeltaTime`, gated on `bInitialized && !bDoWorkFinished && StateFrame.Code != None`, never notifying
+//!   `ParentSequence`.
+//! - [`step_action`]: rule-engine state step (`ow_vm::states::process_action_sequence`); when state code runs out on an
+//!   action with `ParentSequence`, runs child-finished cleanup (`ChildSequence.ParentSequence = None`, `StopSequence()`,
+//!   `parent.ChildSequence = None`, `AttachedRule.CurrentSequence = parent`, and `parent.EndLatentAction()` ending poll
+//!   1001; non-empty `FlagValuesToSetOnEnd` with `MyRuleEngine` stays `NotYet { NotPorted }`).
 //!
 //! **Target records** (`AIComponent.GetTargetRecord(optional bParent)`, `GetTargetRecordFor(A, optional bParent)`):
 //! the first non-empty record of the component's `Targets` whose `Target` is `A` (for `GetTargetRecord`, `A` is
@@ -45,11 +49,19 @@
 //! why the attacks' `Target_Acquired` finds no record (the note's explanation). Mirroring the records as VM objects
 //! needs the record's fields as the game fills them, which the note does not give: an open item.
 //!
-//! **The mind's queries** (`WillowMind`): `IsTooFarFromHome` is false with no `Pawn`; otherwise it needs the den.
-//! `GetPopOpDen` needs the world's population master and its opportunity list, which the note names only as "read as"
-//! (`NotYet { NotRead }`). `IsInScriptedMovement` is the note's answer when `FollowActor` is None, and `NotYet` when it
-//! is set (the check that clears it, question 5). `ShouldLookAtPlayer` is false with no `MyWillowPawn` or `AIClass`,
-//! else `NotYet` (question 4 and the global condition). `CheckForPerch` is `NotYet` (question 6).
+//! **The mind's queries** (`WillowMind`, sections 2.4–2.5, decision `2026-12-04-39`, **UNVERIFIED**):
+//! - `GetPopOpDen`: reads `GearboxGlobals.ThePopulationMaster.OpportunityList[PopulationOpportunityIndex].LoadedOpportunity`
+//!   via `WorldQuery` and casts to `PopulationOpportunityDen`.
+//! - `IsTooFarFromHome`: false with no `Pawn` or den; else strict 2D distance `> PatrolRadius`.
+//! - `IsInScriptedMovement`: clears `FollowActor = None` only when it is an `Engine.Pawn` with `bDeleteMe || bIsDead`,
+//!   then checks `ScriptedMoveTarget`, `ScriptedFocus`, `bScriptedHoldPosition`, or `FollowActor`.
+//! - `ShouldLookAtPlayer`: evaluates/expires `LookAtPlayer` (`Object.Flag`), prunes `PawnsUsingMe` (clearing
+//!   `MissionsAcceptedByPrimaryUser` and calling `OnNewPrimaryUser` when entries are removed with a live front), and
+//!   falls back to `AIClass.bWatchPlayerWhenUsed && LastUsedTime > 0.0 && now - LastUsedTime < AIClass.WatchPlayerTime`.
+//! - `CheckForPerch`: drops `bDeleteMe` slot perch, refuses `!bFoundPerches` with `NotYet { LayerAbsent }` naming
+//!   world actor spatial query, filters `Den.Perches` (`User`, `PerchDef`, `bEnabled`, `!bDeleteMe`, `!IsOnCooldown`,
+//!   `bCombatPerch`, `BodyTag` in `AnimMap`, `TargetVolumes`, combat `UseHeight`/`UseRadius`, `CanUseExpression`), and
+//!   selects closest 2D or `CrtStream::AiDecision` random.
 
 use std::rc::Rc;
 
@@ -247,13 +259,21 @@ fn n_finish_path(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .into())
 }
 
-/// The name of byte enum field `name` of `o`.
+/// The name of scalar byte enum field `name` of `o` (checks `array_dim == 1`).
 fn enum_name(vm: &mut Vm, o: ObjRef, name: &str) -> Result<String, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| error(format!("the object declares no {name}")))?;
-    let Some(PropKind::Byte { enum_: Some(e) }) = vm.space.classes.decl(p).map(|d| d.kind.clone()) else {
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| error(format!("{name} has no declaration")))?;
+    let PropKind::Byte { enum_: Some(e) } = decl.kind else {
         return Err(error(format!("{name} is not an enum byte")));
     };
+    if decl.array_dim != 1 {
+        return Err(error(format!("{name} is not a scalar enum byte (array_dim {})", decl.array_dim)));
+    }
     let b = match get(vm, o, name)? {
         Some(Value::Byte(b)) => b,
         _ => return Err(error(format!("{name} does not hold a byte"))),

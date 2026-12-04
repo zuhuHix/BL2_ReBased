@@ -23,19 +23,18 @@
 //! naming the action: a `Start` that calls `Finish` at once, with no `TimedReset`, would be selected again for ever
 //! (a Rust-only bound).
 //!
-//! **Stopping.** After `Stop`, the engine puts the action back in its default state; that call is not read
-//! (NATIVE_AI_AWARENESS.md, "Not read yet"). The rest state here is the action's state once built and initialised:
-//! an action that `Stop` left there needs nothing more, and one left in another state is `NotYet`, with the running
-//! state left as it was (the selection pass of a state update, or a failed `Finish`'s `LastFailTime`, may have run
-//! before the stop).
+//! **Stopping.** In `ParityMode::Off` (`NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` section 1.3, decision
+//! `2026-12-04-39`, **UNVERIFIED**), `StopState` clears `CurrentState` before raising `Stop`, then when `Owner` is
+//! live (`!bDeleteMe && !destroyed`) clears `bInAtomicSection` (when `bInitialized`) and calls
+//! `GotoState('Auto', '', false, false)`. Under `ParityMode::Reference`, the rest-state `NotYet { NotRead }` check
+//! stays unchanged.
 //!
-//! **Building the actions** (G26, "the AI initialisation hook ... creates one action object per action node, raises
-//! `Init` on each"). Each action node's `Action` archetype is copied; on the copy `MyWillowPawn` is the pawn (live, L8:
-//! "each `Action_AnimAttack` carries its pawn in `MyWillowPawn`") and `MyWillowMind` the mind (its own `Init` script
-//! reads it, so the creator sets it; UNVERIFIED). The other context fields (`AI`, `MyGearboxMind`, `MyGearboxPawn`,
-//! `WillowAI`) and the flags (`bInitialized`, `bDoWorkFinished`) are set by native code that is not read
-//! (NATIVE_AI_ACTION_SEQUENCE.md, "Not read"): they stay at the archetype's values. The tree's run state starts as a
-//! reset tree (every `ActiveChild` -1); what the first-run reset writes is not read.
+//! **Building the actions** (G26; `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` section 1.2, decision `2026-12-04-39`,
+//! **UNVERIFIED**). In `ParityMode::Off`, `init_ai` / `read_tree_of` clones `AIDef` per-AI, replaces each node's
+//! `Action` with a per-AI copy, sets `bInitialized = true`, `AI`, and `InitSequence` fields (`MyGearboxMind`,
+//! `MyGearboxPawn`, `MyWillowMind`, `MyWillowPawn`, `WillowAI`), resets per-node tree indices, and raises `Init()`.
+//! Under `ParityMode::Reference`, the earlier archetype-copy behavior (`MyWillowPawn` and `MyWillowMind` only) is
+//! unchanged.
 //!
 //! **What the actions reach** ([`Pack`]):
 //! - `ActionSequence.Finish` (G26) and `TriggerBehavior` (G25: the event for the pawn's behavior consumer; sent through
@@ -43,25 +42,25 @@
 //!   handle, decision 2026-11-16-50);
 //! - the AI component's holds (G26: `Hold` / `Release` / `OnHold` on `Holds`, and the same on `TargetHolds`).
 //!   `WillowAIComponent` declares its own native `Hold`, `Release` and `OnHold` (other native keys, checked in the
-//!   installed packages). In Off they are `NotYet { NotRead }`: the note's second reading (decision 2026-11-19-43)
-//!   found they replace the base kind, and the replacement is not read. Under Reference they keep the base rule, as
-//!   before (Willow's `Hold` and `Release` also send the pawn a head-look change, `SetLookAtTarget`, presentation that
-//!   is not sent; Willow's `OnHold` is also true in one case reached through the pawn that is not decoded, G26:
-//!   **UNVERIFIED**). Its other kinds are `AIComponent`'s own (`ow_combat::holds`);
+//!   installed packages). In `ParityMode::Off` (decision `2026-12-04-39`, **UNVERIFIED**), `WillowAIComponent.OnHold`
+//!   delegates recursively up hard-attached parents via `WillowAIPawn.GetParent` (leaving `DrivenVehicle` live-driver
+//!   virtuals `NotRead`), and `Hold`/`Release` dispatch pure-script `WillowPawn.SetLookAtTarget` on the matching
+//!   polarity even when step 1 is a no-op. Under `ParityMode::Reference`, they keep the base rule unchanged. Its other
+//!   kinds are `AIComponent`'s own (`ow_combat::holds`);
+//! - `InitAI` (`AIComponent`, `WillowAIComponent`, `WillowAIDenComponent`) and `InitSequence` (`GearboxMind`,
+//!   `WillowMind`), bound in `ParityMode::Off` only (`ParityMode::Reference` leaves them unbound);
 //! - movement, through the host ([`Locomotion`]): path creation on the navigation handle, path validity, arrival,
-//!   `CanMoveTo`, the movement speed and the nearest nav-mesh point. The latent ones (`FollowPath`, `WaitForPath`,
-//!   `FinishPath`, `WaitForPawnToTurn`, `WaitForPawnToStop`) answer `NotYet`: the VM's latent actions are `Sleep`
-//!   only, and a host-driven latent action is an `ow-vm` seam. Path creation, as the installed packages declare it:
-//!   `GearboxNavigationHandle.CreatePathToLocation(out PathData, DestLocation, optional DestPoly, optional
-//!   bAdjustStartForMotion)` and `WillowNavigationHandle.CreateConstrainedPath(out PathData, DestLocation,
+//!   `CanMoveTo`, the movement speed and the nearest nav-mesh point, plus [`super::movement`] in `ParityMode::Off`
+//!   (leaving nav-mesh `FollowPath`/`FinishPath` as `NotYet { LayerAbsent }`). Path creation, as the installed
+//!   packages declare it: `GearboxNavigationHandle.CreatePathToLocation(out PathData, DestLocation, optional DestPoly,
+//!   optional bAdjustStartForMotion)` and `WillowNavigationHandle.CreateConstrainedPath(out PathData, DestLocation,
 //!   Constraints)`, both returning whether a path was made; the destination is argument 1 of each.
 //!   `WillowActionSequencePawn.CreateVectorPath` (and `CreateActorPath`, `CreateBackupFlyerPath`) are script that
 //!   reach `CreatePathToLocation`, so they run in the VM and need no binding. `PathData` is not written: the path is
 //!   the host's, and what the engine stores in that struct is not read;
 //! - `StartAtomic`, `StopAtomic`, `IsAtomic`, `IsRunning`, `IsActionReadyToFinish`, `RangeIsValid` and
-//!   `GetRangeValue`, read by W7-AI part 2 as analyst (NATIVE_AI_ACTION_SEQUENCE.md) and implemented from that note
-//!   alone by lane W7-AI-LOCK (decision 2026-11-16-72) in `ParityMode::Off`; under Reference they stay unbound (the
-//!   stub policy: there is no C++ AI). See [`LOCK`] for their rules and the tree's "locked" question.
+//!   `GetRangeValue`, bound in `ParityMode::Off` only; under `ParityMode::Reference` they stay unbound (the stub
+//!   policy: there is no C++ AI). See [`LOCK`] for their rules and the tree's "locked" question.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -96,30 +95,24 @@ pub const RECORD_ACTIONS: &str = "docs/verification/NATIVE_AI_ACTION_SEQUENCE.md
 /// Re-exported analyst note for Off AI holds, action-sequence lifecycle, and scripted movement.
 pub const RECORD_HOLDS_MOVEMENT: &str = RECORD_HOLDS_AND_MOVEMENT;
 
-/// Lane W7-AI-LOCK (decision 2026-11-16-72), the fresh implementer of NATIVE_AI_ACTION_SEQUENCE.md: the action-sequence
-/// natives, in `ParityMode::Off` (Reference keeps the stub policy), and the tree's "locked" question, in both modes.
-/// Every rule is the note's, UNVERIFIED in the running game:
+/// Action-sequence lock/lifecycle natives (`NATIVE_AI_ACTION_SEQUENCE.md`, decision 2026-11-16-72, completed in
+/// `ParityMode::Off` by decision `2026-12-04-39` from `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` sections 1.2–1.5;
+/// Reference keeps the stub policy and earlier `locked` behavior). Every rule is **UNVERIFIED in the running game**:
 ///
-/// - **`StartAtomic` / `StopAtomic` / `IsAtomic`:** on an action whose `bInitialized` is set, start and stop set and clear
-///   `bInAtomicSection` (no nesting, no count), and `IsAtomic` is true when both flags are set. On an action whose
-///   `bInitialized` is not set, the note's answer (nothing changes; false) is not given: who sets `bInitialized` when the
-///   AI creates its actions is not read (the note's "Not read"), and this port never sets it, so an action the game
-///   would have initialised cannot be told apart. That case is `NotYet { NotRead }`.
-/// - **`IsRunning`:** requires the action's `AI` interface and that AI's component/current-state link. This port
-///   does not represent that setup: owned actions answer `NotYet { NotRead }`, even if a caller assigns `AI`.
-///   An action no brain made answers false when its `AI` is unset (the note's first condition) and `NotYet`
-///   otherwise. A missing brains service is not evidence that an action is unowned (decision 2026-11-17-05).
-/// - **`IsActionReadyToFinish`:** true when no latent action is pending in the action's state code and, up its
-///   `ParentSequence` chain, each parent answers true. An action of `WillowGame.WillowActionSequencePawn` (or a
-///   subclass), whose override the note did not read, is `NotYet { NotRead }`.
+/// - **`StartAtomic` / `StopAtomic` / `IsAtomic`:** when `bInitialized` is set, start and stop set and clear
+///   `bInAtomicSection` (no nesting, no count), and `IsAtomic` returns `bInitialized && bInAtomicSection`. When
+///   `bInitialized` is clear, start/stop are no-ops and `IsAtomic` returns `false`.
+/// - **`IsRunning`:** true iff `action.AI` is set and that AI's component has `CurrentState.Action == action`
+///   (represented by `Brains::running`; a non-zero `CurrentState.Dummy` without a represented `Brain` stays `NotRead`).
+/// - **`IsActionReadyToFinish`:** shared identically by all 13 native `ActionSequence` classes (including
+///   `WillowActionSequencePawn`): returns `false` while `StateFrame.Code != None`, refuses an uninitialized action
+///   with no state frame (`VmError::Script`), and recursively checks `ParentSequence` with cycle/depth bound 32.
 /// - **`RangeIsValid` / `GetRangeValue`** on the `Range` struct (`MinVal`, `MaxVal`): valid when both ends are above zero
 ///   and the minimum is not above the maximum; the value is 0 for an invalid range (no draw), else `min + (max - min) *
 ///   r / 32767` in single precision, `r` one 15-bit draw of the AI stream (`CrtStream::AiDecision`; which C `rand()`
 ///   stream the engine's call shares is UNVERIFIED).
-/// - **The tree's "locked" question** (the periodic update leaves a running action alone when "both its running and its
-///   non-interruptible flag" are set; the note reads the non-interruptible flag as `bInAtomicSection` and leaves which
-///   flag is "running" open): with `bInAtomicSection` clear the action is not locked, whatever the other flag; with it
-///   set, `NotYet { NotRead }` (the question stands in decision 72). In both modes: there is no C++ reading.
+/// - **The tree's "locked" check:** in `ParityMode::Off`, returns `bInitialized && bInAtomicSection`; under
+///   `ParityMode::Reference`, stays unchanged (`NotYet { NotRead }` when `bInAtomicSection` is set).
 pub const LOCK: &str = "W7-AI-LOCK, decision 2026-11-16-72";
 
 /// The class whose override of `IsActionReadyToFinish` was not read (the note).
@@ -507,11 +500,16 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
         }
     }
 
-    // Preflight blackboard lookup if WillowAIComponent has MyBlackboard and game has GetAIBlackboard.
+    // Preflight blackboard lookup and fallback Allegiance field BEFORE any write.
     let blackboard_fn = if let (Some(game_obj), Some(_), Some(ai_obj)) = (willow_game, my_blackboard_prop, ai) {
         if let Some(f) = find_loaded_method_ro(vm, game_obj, "GetAIBlackboard")? {
             let alleg_fn = find_loaded_method_ro(vm, ai_obj, "GetAllegiance")?;
-            Some((f, alleg_fn))
+            let fallback_alleg = if alleg_fn.is_none() {
+                read_opt_obj(vm, ai_obj, "Allegiance", WHAT)?.and_then(|(_, o)| o)
+            } else {
+                None
+            };
+            Some((f, alleg_fn, fallback_alleg))
         } else {
             None
         }
@@ -519,12 +517,18 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
         None
     };
 
+    // Preflight AI's Pawn / Driver / AIComponent residency before any write (used by InitSequence).
+    if let Some(ai_obj) = ai {
+        resident(vm, ai_obj)?;
+        let _ = resolve_init_sequence_pawn(vm, ai_obj, WHAT)?;
+        if let Some((_, Some(c))) = read_opt_obj(vm, ai_obj, "AIComponent", WHAT)? {
+            resident(vm, c)?;
+        }
+    }
+
     // Resolve template AIDefinition (preflight).
     let get_aidef_fn = match ai {
-        Some(ai_obj) => {
-            resident(vm, ai_obj)?;
-            find_loaded_method_ro(vm, ai_obj, "GetAIDefinition")?
-        }
+        Some(ai_obj) => find_loaded_method_ro(vm, ai_obj, "GetAIDefinition")?,
         None => None,
     };
 
@@ -553,7 +557,7 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
 
     // WillowAIComponent prefix: MyBlackboard and MyWillowMind before base InitAI.
     if is_willow {
-        if let (Some(game_obj), Some(bb_prop), Some((bb_fn, alleg_fn)), Some(ai_obj)) =
+        if let (Some(game_obj), Some(bb_prop), Some((bb_fn, alleg_fn, fallback_alleg)), Some(ai_obj)) =
             (willow_game, my_blackboard_prop, blackboard_fn, ai)
         {
             let allegiance = if let Some(af) = alleg_fn {
@@ -561,8 +565,7 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
                     .map_err(|e| map_partial_writes(vm, entry, e))?
                     .ret
             } else {
-                let a = read_opt_obj(vm, ai_obj, "Allegiance", WHAT)?.and_then(|(_, o)| o);
-                Value::Object(a)
+                Value::Object(fallback_alleg)
             };
             let bb = vm
                 .call(bb_fn, Some(game_obj), vec![allegiance])

@@ -1,5 +1,5 @@
 //! Strict read-only, load-free preflight and scalar property helpers shared by `actions` and `movement`
-//! in `ParityMode::Off` (decision `2026-12-04-NNN`, clean room from
+//! in `ParityMode::Off` (decision `2026-12-04-39`, clean room from
 //! `docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md`).
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 
