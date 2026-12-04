@@ -1,0 +1,461 @@
+//! Owner: lane IMPL-LINKS-5-13-14-TAIL (decision 2026-12-04-NNN). The natives and set-up steps links 3, 5 and 13 meet
+//! past link 4's swing, in `ParityMode::Off`. AI-assisted (Antigravity / Claude Opus 5.5).
+//!
+//! **Clean room.** Implemented from docs/verification/NATIVE_LINKS_5_13_14_TAIL.md (#821 as landed) sections 3, 4, 6, 7
+//! and 8 alone; this lane did not read the executable. Section 5 (the `MountDeathNotify` order tripwire) is lane D's.
+//! **Every rule is UNVERIFIED in the running game.** Reference binds nothing and installs nothing. Each field is read
+//! with its declared kind, else `VmError::Script`; each object read must be resident, else `NotRead`.
+//!
+//! - **The death roll's engine queries** (section 3, `AmmoDropWeightAttributeValueResolver`), answered in the combat
+//!   world ([`install_queries`]), load-free and write-free:
+//!   - `WorldController { index }`: the world info's `ControllerList`, then each controller's `NextController`; the
+//!     controller at `index`, `Ok(None)` past the end; an unloaded link [`LINK_COLD`] (`NotRead`), a loop
+//!     `VmError::Script`;
+//!   - `ControllerPool { resource }` of one controller: `Ok(None)` unless it is a `PlayerController` (or below, by the
+//!     class table only); then the read-only `pools::existing_pool` path on its `ResourcePoolManager` (never
+//!     `pools::controller_pool`, which writes the field). No manager: `Ok(None)`. A manager with no valid pool: the
+//!     further provider (by fit, a driven vehicle's) is `pools::VEHICLE_POOL_LOOKUP` (`NotRead`) when the pawn is a
+//!     `Vehicle`, else `Ok(None)`. A found pool's `Definition` and that definition's `Resource` must be declared
+//!     objects (checked, not compared: the identity is the map's). An unloaded manager, slot pool or definition:
+//!     `NotRead`.
+//! - **`StatusEffectsComponent.ClearDenStats()`** (section 4): `ActiveStatusEffects` declared an array; empty does
+//!   nothing; not empty [`DEN_CLEAR`] (`NotRead`).
+//! - **`AdjustDamage`'s instigator factors** (section 6, stage 3 of `crate::damage`): read only from the pipeline's
+//!   `DamageInstigatorWPC`, the instigator when its resident class is `WillowGame.WillowPlayerController` or below
+//!   (by the class table's lookup, never a load); else 1, reading nothing ([`damage_instigator_wpc`],
+//!   [`melee_factor`], [`gun_factor`]).
+//! - **`PlayInjured`'s telemetry call** (section 7): the AI mind class chain's interface tables resolved at set-up
+//!   ([`resolve_mind_tables`], a logged load); `GetBalancedActorTypeIdentifier()` ([`balanced_actor_type_identifier`]);
+//!   `WillowLeviathanService.RecordCharacterDownEventForPlayer` under the Off-only [`DownTelemetryNoOp`] setting (the
+//!   hub's ruling of 2026-12-04) a logged no-op writing nothing, else [`DOWN_TELEMETRY`] (`NotRead`).
+//! - **The `injured` state's set-up** (section 8): `SkillEffectManager.NotifySkillEvent` checks `ActiveSkills`'
+//!   declaration, then answers [`SKILL_EVENT`] (`NotRead`) before the dirty-bit write, since the trailing bookkeeping
+//!   is not read ([`notify_skill_event`]); `AttributeDefinitionBase.ResolveContext` bound in the combat world
+//!   ([`bind_resolve_context`]) with the partial-writes prefix only when one of #518's counters moved.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ow_attr::api::{AttrError, EngineQuery, WorldParts};
+use ow_core::notyet::PARTIAL_WRITES_PREFIX;
+use ow_core::{NotYet, ParityMode};
+use ow_defs::DefStore;
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
+use ow_vm::api::{NativeCall, Vm};
+use ow_vm::error::VmError;
+use ow_world::actors::Actors;
+use ow_world::pools::{Counters, PoolMaps};
+use ow_world::query::{QueryFn, QueryKind, WorldQuery};
+
+use crate::combat_music::{bad, member, object, read, resident, this};
+use crate::hit::bind_fn;
+
+/// The record of the rules.
+pub const RECORD: &str = "docs/verification/NATIVE_LINKS_5_13_14_TAIL.md";
+
+pub const LINK_COLD: &str = "the controller list: a controller the store has not loaded (a load is a write)";
+pub const DEN_CLEAR: &str = "ClearDenStats: the per-type clear";
+pub const DOWN_TELEMETRY: &str = "WillowLeviathanService.RecordCharacterDownEventForPlayer: the telemetry record";
+pub const SKILL_EVENT: &str = "NotifySkillEvent: the skill handlers and the trailing bookkeeping";
+
+pub const CLEAR_DEN_STATS: &str = "WillowGame.StatusEffectsComponent.ClearDenStats";
+pub const IDENTIFIER_BALANCE: [&str; 2] =
+    ["WillowGame.WillowPawn.GetBalancedActorTypeIdentifier", "WillowGame.WillowAIPawn.GetBalancedActorTypeIdentifier"];
+pub const IDENTIFIER_PLAYER: &str = "WillowGame.WillowPlayerPawn.GetBalancedActorTypeIdentifier";
+pub const RECORD_DOWN: &str = "WillowGame.WillowLeviathanService.RecordCharacterDownEventForPlayer";
+pub const NOTIFY_SKILL_EVENT: &str = "WillowGame.SkillEffectManager.NotifySkillEvent";
+/// The AI mind class whose chain [`resolve_mind_tables`] resolves.
+pub const MIND_CLASS: &str = "WillowGame.WillowMind";
+const PLAYER_CONTROLLER: &str = "Engine.PlayerController";
+const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
+const VEHICLE: &str = "Engine.Vehicle";
+/// The longest controller chain walked (a Rust-only bound against a list that never ends).
+const MAX_CONTROLLERS: usize = 65_536;
+
+/// The harness line of [`DownTelemetryNoOp`]'s call, once per call.
+pub const DOWN_LINE: &str = "harness input: WillowLeviathanService.RecordCharacterDownEventForPlayer: no telemetry \
+     service in the port (no-op; the hub's ruling of 2026-12-04; UNVERIFIED)";
+/// The set-up line of [`enable_down_telemetry_no_op`].
+pub const DOWN_INPUT: &str = "harness input: the world turns on the character-down telemetry call's no-op stand-in \
+     (the hub's ruling of 2026-12-04; UNVERIFIED)";
+/// The text that starts [`resolve_mind_tables`]'s line.
+pub const MIND_TABLES_INPUT: &str = "harness input: set-up interface tables of the AI mind class chain";
+
+// --- Shared reads ---------------------------------------------------------------------------------------------------
+
+/// `o` resident in a world given as parts (an engine-query handler): an unloaded or failed handle, or an object short
+/// of its slots, is `NotRead` naming `what`.
+fn resident_in(space: &ObjectSpace, defs: Option<&DefStore>, o: ObjRef, what: &'static str) -> Result<(), VmError> {
+    let x = space.heap.get(o)?;
+    let short = space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let cold = defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o));
+    if cold || short {
+        return Err(NotYet::not_read(what, RECORD).into());
+    }
+    Ok(())
+}
+
+/// The object field `name` of `o`, declared as an object, else `VmError::Script`.
+fn link(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    match (space.classes.decl(p).map(|d| &d.kind), space.read(o, PropAddr::scalar(p))?) {
+        (Some(PropKind::Object { .. }), Value::Object(x)) => Ok(*x),
+        _ => Err(bad(what, format!("{name} is not declared as an object"))),
+    }
+}
+
+/// Whether `class` is the class at `path` or below it, by the class table's lookup only (no load).
+fn class_is(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
+    space.classes.by_path(path).is_some_and(|b| space.classes.is_child_of(class, b))
+}
+
+/// That the class of `o` declares `name` with a kind `fits` accepts, else `VmError::Script`.
+fn declared(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let kind = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
+    match kind {
+        Some(k) if fits(&k) => Ok(()),
+        other => Err(bad(what, format!("{name} is declared as {other:?}, not {want}"))),
+    }
+}
+
+// --- Section 3: the death roll's engine queries ---------------------------------------------------------------------
+
+/// The controller at `index` of the world info's controller chain (module documentation). Reads only.
+pub fn world_controller(space: &ObjectSpace, defs: Option<&DefStore>, info: ObjRef, index: u32) -> Result<Option<ObjRef>, VmError> {
+    const WHAT: &str = "the world-controller query";
+    resident_in(space, defs, info, "the controller list: the world info is not loaded (a load is a write)")?;
+    let mut seen: Vec<ObjRef> = Vec::new();
+    let mut cursor = link(space, info, "ControllerList", WHAT)?;
+    while let Some(c) = cursor {
+        if seen.contains(&c) || seen.len() >= MAX_CONTROLLERS {
+            return Err(bad(WHAT, "the controller list loops"));
+        }
+        resident_in(space, defs, c, LINK_COLD)?;
+        if seen.len() == index as usize {
+            return Ok(Some(c));
+        }
+        seen.push(c);
+        cursor = link(space, c, "NextController", WHAT)?;
+    }
+    Ok(None)
+}
+
+/// The pool `controller` provides for `resource` (module documentation). `slot_of` is the resource map's lookup
+/// (`PoolMaps::slot`). Reads only: the controller's `ResourcePoolManager` is never written.
+pub fn controller_pool(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    slot_of: impl Fn(ObjRef) -> Option<u8>,
+    controller: ObjRef,
+) -> Result<Option<ObjRef>, VmError> {
+    const WHAT: &str = "the controller-pool query";
+    resident_in(space, defs, controller, "the controller-pool query: a controller the store has not loaded (a load is a write)")?;
+    let class = space.heap.get(controller)?.class;
+    if !class_is(space, class, PLAYER_CONTROLLER) {
+        return Ok(None);
+    }
+    let Some(manager) = link(space, controller, "ResourcePoolManager", WHAT)? else {
+        return Ok(None);
+    };
+    resident_in(space, defs, manager, "the controller-pool query: a pool manager the store has not loaded (a load is a write)")?;
+    let map_slot = slot_of(manager);
+    if let Some(i) = map_slot.filter(|i| *i < ow_world::pools::POOL_SLOTS)
+        && let Some(pool) = ow_world::pools::slot(space, manager, i)?
+    {
+        resident_in(space, defs, pool, "the controller-pool query: a pool the store has not loaded (a load is a write)")?;
+    }
+    let reference = ow_world::pools::existing_pool_in(space, map_slot, manager)?;
+    match reference.data {
+        Some(pool) => {
+            if let Some(definition) = link(space, pool, "Definition", WHAT)? {
+                resident_in(space, defs, definition, "the controller-pool query: a pool definition the store has not loaded (a load is a write)")?;
+                link(space, definition, "Resource", WHAT)?;
+            }
+            Ok(Some(pool))
+        }
+        None => {
+            // The further provider (by fit, a driven vehicle's) is not read.
+            if let Some(pawn) = link(space, controller, "Pawn", WHAT)?
+                && class_is(space, space.heap.get(pawn)?.class, VEHICLE)
+            {
+                return Err(NotYet::not_read(ow_world::pools::VEHICLE_POOL_LOOKUP, RECORD).into());
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Registers the two engine-query handlers of section 3 in the combat world (Off only; a kind already handled keeps
+/// its handler, first-wins). Needs the world's query, actor and pool-map services; a missing one registers nothing.
+/// The number registered.
+pub fn install_queries(vm: &mut Vm) -> Result<usize, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(0);
+    }
+    let (Some(query), Some(actors), Some(maps)) = (vm.service::<WorldQuery>(), vm.service::<Actors>(), vm.service::<PoolMaps>()) else {
+        return Ok(0);
+    };
+    let mut q = query.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?;
+    let mut n = 0;
+    if !q.has_handler(QueryKind::WorldController) {
+        q.register(QueryKind::WorldController, world_controller_handler(actors))?;
+        n += 1;
+    }
+    if !q.has_handler(QueryKind::ControllerPool) {
+        q.register(QueryKind::ControllerPool, controller_pool_handler(maps))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn world_controller_handler(actors: Rc<RefCell<Actors>>) -> QueryFn {
+    Rc::new(move |q, _source, w: WorldParts<'_>| -> Result<Option<ObjRef>, AttrError> {
+        let EngineQuery::WorldController { index } = q else {
+            return Err(NotYet::not_ported(format!("engine query {q:?} sent to the world-controller handler"), RECORD).into());
+        };
+        let info = actors.try_borrow().map_err(|_| AttrError::World("the world-controller query: the actor list is borrowed".into()))?.world_info();
+        let Some(info) = info else {
+            return Err(NotYet::layer_absent("the world's WorldInfo (the controller list's owner)", "ow-world (World::new)", RECORD).into());
+        };
+        world_controller(w.space, w.defs.as_deref(), info, index).map_err(VmError::into_attr_typed)
+    })
+}
+
+fn controller_pool_handler(maps: Rc<RefCell<PoolMaps>>) -> QueryFn {
+    Rc::new(move |q, source, w: WorldParts<'_>| -> Result<Option<ObjRef>, AttrError> {
+        let EngineQuery::ControllerPool { resource } = q else {
+            return Err(NotYet::not_ported(format!("engine query {q:?} sent to the controller-pool handler"), RECORD).into());
+        };
+        let maps = maps.try_borrow().map_err(|_| AttrError::World("the controller-pool query: the pool map is borrowed".into()))?;
+        controller_pool(w.space, w.defs.as_deref(), |m| maps.slot(m, resource), source).map_err(VmError::into_attr_typed)
+    })
+}
+
+// --- Section 4: ClearDenStats ---------------------------------------------------------------------------------------
+
+/// `ClearDenStats()` on `component` (module documentation): `Ok(())` is "nothing". Reads only.
+pub fn clear_den_stats(vm: &Vm, component: ObjRef) -> Result<(), VmError> {
+    const WHAT: &str = "StatusEffectsComponent.ClearDenStats";
+    resident(vm, component)?;
+    match read(vm, component, "ActiveStatusEffects", WHAT)? {
+        (Value::Array(items), PropKind::Array(_)) if items.is_empty() => Ok(()),
+        (Value::Array(_), PropKind::Array(_)) => Err(NotYet::not_read(DEN_CLEAR, RECORD).into()),
+        (_, kind) => Err(bad(WHAT, format!("ActiveStatusEffects is declared as {kind:?}, not an array"))),
+    }
+}
+
+// --- Section 6: AdjustDamage's instigator factors -------------------------------------------------------------------
+
+/// The pipeline's `DamageInstigatorWPC`: `instigator` when its class is a `WillowPlayerController` (the class table's
+/// lookup only), resident, else `NotRead`; any other instigator, or none, None. Reads only, never loads.
+pub fn damage_instigator_wpc(vm: &Vm, instigator: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
+    let Some(inst) = instigator else { return Ok(None) };
+    let class = vm.space.heap.get(inst)?.class;
+    if !class_is(&vm.space, class, WILLOW_PLAYER_CONTROLLER) {
+        return Ok(None);
+    }
+    resident(vm, inst)?;
+    // The three factors' declarations, checked once the factors may be read.
+    let float = |k: &PropKind| matches!(k, PropKind::Float);
+    for name in ["AttackInjuredMeleeDamageModifier", "TargetMinHealthDamageBoostPercent", "TargetOverMinHealthGunDamageMultiplier"] {
+        declared(vm, inst, name, "a float", float, "WillowDamagePipeline.AdjustDamage")?;
+    }
+    Ok(Some(inst))
+}
+
+fn controller_float(vm: &Vm, wpc: ObjRef, name: &str) -> Result<f32, VmError> {
+    crate::links34_tail::float(vm, wpc, name, "WillowDamagePipeline.AdjustDamage")
+}
+
+/// The melee factor: `AttackInjuredMeleeDamageModifier` of `wpc` when it is set and the victim's health is below 30% of
+/// its maximum; otherwise 1, reading nothing more. The victim must be resident. Reads only.
+pub fn melee_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health: f32, max_health: f32) -> Result<f32, VmError> {
+    let (Some(wpc), Some(victim)) = (wpc, victim) else { return Ok(1.0) };
+    resident(vm, victim)?;
+    if max_health > 0.0 && health < crate::damage::INJURED_SHARE * max_health {
+        return controller_float(vm, wpc, "AttackInjuredMeleeDamageModifier");
+    }
+    Ok(1.0)
+}
+
+/// The bullet factor: with `wpc` set and the victim's health share above its `TargetMinHealthDamageBoostPercent`,
+/// its `TargetOverMinHealthGunDamageMultiplier`; otherwise 1 (with no `wpc` the stage's bullet branch is skipped).
+/// The victim must be resident. Reads only.
+pub fn gun_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health: f32, max_health: f32) -> Result<f32, VmError> {
+    let (Some(wpc), Some(victim)) = (wpc, victim) else { return Ok(1.0) };
+    resident(vm, victim)?;
+    if max_health > 0.0 && health / max_health > controller_float(vm, wpc, "TargetMinHealthDamageBoostPercent")? {
+        return controller_float(vm, wpc, "TargetOverMinHealthGunDamageMultiplier");
+    }
+    Ok(1.0)
+}
+
+// --- Section 7: PlayInjured's telemetry call ------------------------------------------------------------------------
+
+/// The combat world's set-up for the killer's `QueryInterface(IBalancedActor)` (section 7, step 1): the interface
+/// entries of [`MIND_CLASS`]'s chain resolved ([`Vm::resolve_interface_tables`], a load), logged as an UNVERIFIED
+/// harness input. A class not in the class table resolves nothing (logged). Off only. The number resolved.
+pub fn resolve_mind_tables(vm: &mut Vm) -> Result<usize, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(0);
+    }
+    let Some(class) = vm.space.classes.by_path(MIND_CLASS) else {
+        vm.log.push(format!("{MIND_TABLES_INPUT} ({MIND_CLASS}): the class is not loaded, nothing resolved"));
+        return Ok(0);
+    };
+    let n = vm.resolve_interface_tables(class);
+    let left = vm.unresolved_interface_entries(class);
+    vm.log.push(format!(
+        "{MIND_TABLES_INPUT} ({MIND_CLASS}): {n} entries resolved at set-up, {left} left unresolved (a load; UNVERIFIED \
+         stand-in for the game having them resolved)"
+    ));
+    Ok(n)
+}
+
+/// The name `o`'s identifier gives: None for none; a resident object's name (every object of the port's heap is
+/// registered, so the engine's "<uninitialized>" text does not arise here). Reads only.
+fn identifier_of(vm: &Vm, o: Option<ObjRef>) -> Result<Option<String>, VmError> {
+    let Some(o) = o else { return Ok(None) };
+    resident(vm, o)?;
+    Ok(Some(vm.space.names.text(vm.space.heap.get(o)?.name).into_owned()))
+}
+
+/// `GetBalancedActorTypeIdentifier()` (section 7, step 2). `player`: `WillowPlayerPawn`'s own body, the name of its
+/// `ObjectArchetype` (declared an object); else the `WillowPawn` and `WillowAIPawn` body, the name of
+/// `BalanceDefinitionState.BalanceDefinition` (a struct whose first field, `BalanceDefinition`, is an object). Reads
+/// only.
+pub fn balanced_actor_type_identifier(vm: &Vm, pawn: ObjRef, player: bool) -> Result<Option<String>, VmError> {
+    const WHAT: &str = "WillowPawn.GetBalancedActorTypeIdentifier";
+    resident(vm, pawn)?;
+    if player {
+        return identifier_of(vm, object(vm, pawn, "ObjectArchetype", WHAT)?);
+    }
+    let (state, kind) = read(vm, pawn, "BalanceDefinitionState", WHAT)?;
+    let PropKind::Struct(ty) = kind else {
+        return Err(bad(WHAT, format!("BalanceDefinitionState is declared as {kind:?}, not a struct")));
+    };
+    let first = vm.space.classes.struct_layout(ty).and_then(|l| l.fields().next().map(|(_, d)| (d.name, d.kind.clone())));
+    let fits = first.is_some_and(|(n, k)| vm.space.names.text(n) == "BalanceDefinition" && matches!(k, PropKind::Object { .. }));
+    if !fits {
+        return Err(bad(WHAT, "BalanceDefinitionState's first field is not an object BalanceDefinition"));
+    }
+    let (definition, _) = member(vm, &state, "BalanceDefinition", WHAT)?;
+    let Value::Object(definition) = definition else {
+        return Err(bad(WHAT, "BalanceDefinitionState.BalanceDefinition does not hold an object"));
+    };
+    identifier_of(vm, definition)
+}
+
+/// The answer as the declared function returns it: a name (None as `None`) or a string (None as empty).
+fn identifier_value(c: &mut NativeCall<'_>, id: Option<String>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPawn.GetBalancedActorTypeIdentifier";
+    let kind = c.vm.function(c.function).and_then(|d| d.result.as_ref()).map(|r| r.kind.clone());
+    match kind {
+        Some(PropKind::Name) => Ok(Value::Name(c.vm.space.names.intern(id.as_deref().unwrap_or("None")))),
+        Some(PropKind::Str) => Ok(Value::Str(id.unwrap_or_default().into())),
+        other => Err(bad(WHAT, format!("the function returns {other:?}, not a name or a string"))),
+    }
+}
+
+/// The hub's ruling of 2026-12-04 on section 7, step 3: the character-down telemetry call is a logged no-op (a VM
+/// service; its presence turns it on). Off only; the slice's combat set-up turns it on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DownTelemetryNoOp;
+
+/// Turns [`DownTelemetryNoOp`] on, logging [`DOWN_INPUT`] (Off only, else a registration refusal; twice is a
+/// registration refusal too).
+pub fn enable_down_telemetry_no_op(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "DownTelemetryNoOp".to_string(),
+            reason: "the down telemetry no-op is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(DownTelemetryNoOp)?;
+    vm.log.push(DOWN_INPUT.to_string());
+    Ok(())
+}
+
+/// `RecordCharacterDownEventForPlayer(...)` (static): with [`DownTelemetryNoOp`], [`DOWN_LINE`] logged and nothing
+/// written; without it [`DOWN_TELEMETRY`] (`NotRead`).
+pub fn record_character_down(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<DownTelemetryNoOp>().is_none() {
+        return Err(NotYet::not_read(DOWN_TELEMETRY, RECORD).into());
+    }
+    vm.log.push(DOWN_LINE.to_string());
+    Ok(())
+}
+
+// --- Section 8: the injured state's set-up --------------------------------------------------------------------------
+
+/// `SkillEffectManager.NotifySkillEvent(...)` on `manager` (module documentation): `ActiveSkills` declared an array,
+/// else `VmError::Script`; then [`SKILL_EVENT`] (`NotRead`), decided before the dirty-bit write. Reads only.
+pub fn notify_skill_event(vm: &Vm, manager: ObjRef) -> Result<(), VmError> {
+    const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
+    resident(vm, manager)?;
+    declared(vm, manager, "ActiveSkills", "an array", |k| matches!(k, PropKind::Array(_)), WHAT)?;
+    Err(NotYet::not_read(SKILL_EVENT, RECORD).into())
+}
+
+/// `e` with the partial-writes prefix decided by #518's counters (section 8): a `NotYet` loses a prefix it carries,
+/// then gets it once iff a counter moved since `before`; its kind and record are kept. Any other error as it is.
+pub fn counted_prefix(vm: &Vm, before: Counters, e: VmError) -> VmError {
+    let VmError::NotYet(n) = e else { return e };
+    let bare = match n.what.strip_prefix(PARTIAL_WRITES_PREFIX) {
+        Some(rest) => NotYet::new(rest.to_string(), n.missing, n.record),
+        None => n,
+    };
+    let bare: VmError = bare.into();
+    ow_world::pools::after_counted_writes(vm, before, bare)
+}
+
+/// Binds `AttributeDefinitionBase.ResolveContext` in the combat world (Off only, keep-existing): the shared wrapper
+/// (`ow_inventory::equip::natives::resolve_context_native`) with its refusal's prefix decided by [`counted_prefix`].
+pub fn bind_resolve_context(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    use ow_inventory::equip::natives::{RESOLVE_CONTEXT_FUNCTION, resolve_context_native};
+    bind_fn(vm, RESOLVE_CONTEXT_FUNCTION, |c| {
+        let before = Counters::read(c.vm);
+        resolve_context_native(c).map_err(|e| counted_prefix(c.vm, before, e))
+    })
+}
+
+/// Binds the natives of sections 4, 7 and 8 in Off (keep-existing).
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    bind_fn(vm, CLEAR_DEN_STATS, |c| {
+        clear_den_stats(c.vm, this(c, "ClearDenStats")?)?;
+        Ok(Value::None)
+    })?;
+    for key in IDENTIFIER_BALANCE {
+        bind_fn(vm, key, |c| {
+            let id = balanced_actor_type_identifier(c.vm, this(c, "GetBalancedActorTypeIdentifier")?, false)?;
+            identifier_value(c, id)
+        })?;
+    }
+    bind_fn(vm, IDENTIFIER_PLAYER, |c| {
+        let id = balanced_actor_type_identifier(c.vm, this(c, "GetBalancedActorTypeIdentifier")?, true)?;
+        identifier_value(c, id)
+    })?;
+    bind_fn(vm, RECORD_DOWN, |c| {
+        record_character_down(c.vm)?;
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, NOTIFY_SKILL_EVENT, |c| {
+        notify_skill_event(c.vm, this(c, "NotifySkillEvent")?)?;
+        Ok(Value::None)
+    })
+}
+
+#[cfg(test)]
+#[path = "links5_13_14_tests.rs"]
+mod tests;

@@ -459,14 +459,27 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 damage *= attribute(vm, mind, &format!("Received{name}DamageModifier"), 1.0)?;
             }
         }
-        if let Some(inst) = instigator
+        if vm.parity == ParityMode::Off {
+            // Off (lane IMPL-LINKS-5-13-14-TAIL, NATIVE_LINKS_5_13_14_TAIL.md section 6): the three instigator factors
+            // only from the pipeline's DamageInstigatorWPC; an AI's hit reads neither.
+            let wpc = crate::links5_13_14::damage_instigator_wpc(vm, instigator)?;
+            if kind == Some(0) {
+                damage *= crate::links5_13_14::gun_factor(vm, wpc, victim, health, max_health)?;
+            }
+            if kind == Some(1) {
+                damage *= crate::links5_13_14::melee_factor(vm, wpc, victim, health, max_health)?;
+            }
+        }
+        if vm.parity == ParityMode::Reference
+            && let Some(inst) = instigator
             && kind == Some(0)
             && max_health > 0.0
             && health / max_health > attribute(vm, inst, "TargetMinHealthDamageBoostPercent", 2.0)?
         {
             damage *= attribute(vm, inst, "TargetOverMinHealthGunDamageMultiplier", 1.0)?;
         }
-        if let Some(inst) = instigator
+        if vm.parity == ParityMode::Reference
+            && let Some(inst) = instigator
             && kind == Some(1)
             && max_health > 0.0
             && health < INJURED_SHARE * max_health

@@ -157,6 +157,11 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
         ow_combat::starting_values::preload_kinds(&mut world.vm)?;
+        // Lane IMPL-LINKS-5-13-14-TAIL (NATIVE_LINKS_5_13_14_TAIL.md sections 3 and 8): the death roll's two engine
+        // queries (the controller list, a player controller's pool; read-only) and `ResolveContext` with its prefix
+        // decided by #518's counters. Off only, first-wins.
+        ow_combat::links5_13_14::install_queries(&mut world.vm)?;
+        ow_combat::links5_13_14::bind_resolve_context(&mut world.vm)?;
     }
     Ok(world)
 }
@@ -1111,6 +1116,12 @@ pub mod owner_setup;
 /// `ow-combat/src/go_down.rs` and `ow-skills/src/action_skill.rs` both bind through the helper to the one
 /// implementation, `ow_world::world::actor_trace::trace`. Before, both sides were recorded as `hit.rs`, the blind spot
 /// decision 2026-11-26-07 stated. Exactly that key (by its function's native key) between exactly those two files.
+///
+/// **A fourth** (lane IMPL-LINKS-5-13-14-TAIL, NATIVE_LINKS_5_13_14_TAIL.md section 8): the combat world binds
+/// `ResolveContext` itself (`ow-combat/src/links5_13_14.rs`, `bind_resolve_context`), the same shared wrapper with the
+/// partial-writes prefix decided by #518's counters. In a world that also registers the inventory or action skill pack
+/// (only this test and the after-login census do; the slice's cast and equip worlds do not use the combat world), those
+/// packs give the key up to it. Exactly that key between that file and those two.
 #[cfg(test)]
 pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     use ow_inventory::equip::natives::{ADD_MODIFIER, RESOLVE_CONTEXT};
@@ -1118,10 +1129,13 @@ pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     let wrappers = (s.key == RESOLVE_CONTEXT || s.key == ADD_MODIFIER)
         && file(s.bound_by, "ow-inventory/src/equip/natives.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
+    let combat_resolve = s.key == RESOLVE_CONTEXT
+        && file(s.bound_by, "ow-combat/src/links5_13_14.rs")
+        && (file(s.checked_by, "ow-inventory/src/equip/natives.rs") || file(s.checked_by, "ow-skills/src/action_skill.rs"));
     let trace = s.key == ACTOR_TRACE_KEY
         && file(s.bound_by, "ow-combat/src/go_down.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
-    wrappers || trace
+    wrappers || combat_resolve || trace
 }
 
 /// `Actor.Trace`'s native key, as the shadow audit records it.
