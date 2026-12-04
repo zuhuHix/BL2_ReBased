@@ -1,7 +1,7 @@
 # Native skill-event dispatch, status-effect clear, dialog TriggerGroupEvent, and ActionSkill completion (2026-12-04)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR, decision
-2026-12-04-NNN. Read from the game executable with Ghidra (`tools/ghidra/run.ps1 -ReadOnly`, under the machine lock),
+2026-12-04-13. Read from the game executable with Ghidra (`tools/ghidra/run.ps1 -ReadOnly`, under the machine lock),
 cooked package scripts (`research/script_disasm.py`), and `tools/ghidra/class_layout.py`, written in our own words. No
 decompiler output, pseudo-code, addresses, offsets or listing structure is reproduced here, and raw output stays under
 ignored `local/analysis/sedsc/`. **Every rule is UNVERIFIED in the running game.** No live bl-sdk session was taken.

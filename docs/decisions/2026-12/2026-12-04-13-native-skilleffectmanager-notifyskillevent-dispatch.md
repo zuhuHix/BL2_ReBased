@@ -61,3 +61,8 @@ taken).
   - Unread items kept `NotRead`: `WillowPlayerController` overkill float write past `MapProperty`,
     `IStatusEffectTarget.ReactToPrimaryStatusEffect(None)`, AI den removal when den is set, `bOncePerSession` lookup,
     and full dialog graph runner for matched events.
+- **Hub ruling (2026-12-04):** Agreed with the analyst recommendation for `StatusEffectsComponent.ClearAllStatusEffects`
+  (Off only, Reference unchanged, UNVERIFIED): approve adding `ActiveEffectSounds` Wwise audio stop/fade to decision
+  `2026-12-04-05`'s explicit headless Off presentation stand-in (logged as a harness input, skipping Wwise stop/fade
+  while still clearing `ActiveEffectSounds`), and keep non-empty `ActiveEmitters` (`TearOff` / `DestroyActor`) as typed
+  `NotRead` until emitter actor teardown is ported.

@@ -64,7 +64,7 @@ Update this file in the commit that changes a number. Paste real output in repor
 docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
 Gemini 4 Neon). Docs only: no code, no test and no measured number changed. Evidence for future Off implementation in
 [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) (decision
-2026-12-04-NNN): `SkillEffectManager.NotifySkillEvent` matching-skill loop, `bAllowSkillActivation` guard, and FIFO
+2026-12-04-13): `SkillEffectManager.NotifySkillEvent` matching-skill loop, `bAllowSkillActivation` guard, and FIFO
 empty-delegate `DeferredSkillActivationList` drain (plus `KillEvents` / `DamageEvents` filters),
 `StatusEffectsComponent.ClearAllStatusEffects` non-empty teardown and `ClearDenStats`,
 `WillowDialogManager.TriggerGroupEvent` (inherited from `GearboxDialogManager`), and `ActionSkillArchetype` expiry
