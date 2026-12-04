@@ -320,11 +320,11 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
     let controller = def_class(&mut vm, "Engine.Controller", actor, ctrl_props);
 
     let wpc_props = vec![
-        decl(&mut vm, "InstigatedStatusEffectStatusChanceModifier", PropKind::Float),
-        decl(&mut vm, "InstigatedIncendiaryStatusChanceModifier", PropKind::Float),
-        decl(&mut vm, "InstigatedCorrosiveStatusChanceModifier", PropKind::Float),
-        decl(&mut vm, "InstigatedShockStatusChanceModifier", PropKind::Float),
-        decl(&mut vm, "InstigatedAmpStatusChanceModifier", PropKind::Float),
+        decl(&mut vm, "InstigatedStatusEffectStatusChanceModifier", PropKind::FloatAttribute),
+        decl(&mut vm, "InstigatedIncendiaryStatusChanceModifier", PropKind::FloatAttribute),
+        decl(&mut vm, "InstigatedCorrosiveStatusChanceModifier", PropKind::FloatAttribute),
+        decl(&mut vm, "InstigatedShockStatusChanceModifier", PropKind::FloatAttribute),
+        decl(&mut vm, "InstigatedAmpStatusChanceModifier", PropKind::FloatAttribute),
     ];
     let wpc = def_class(&mut vm, "WillowGame.WillowPlayerController", controller, wpc_props);
 
@@ -383,7 +383,7 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
     let hr_props = vec![
         decl(&mut vm, "DefaultDamageSurfaceType", byte.clone()),
         decl(&mut vm, "StatusEffectResistanceOverride", o.clone()),
-        decl(&mut vm, "StatusEffectChanceOverride", PropKind::Struct(init_data_sid)),
+        decl(&mut vm, "StatusEffectBaseChanceOverride", PropKind::Struct(init_data_sid)),
     ];
     let hit_region = def_class(&mut vm, "WillowGame.BodyHitRegionDefinition", object, hr_props);
 
@@ -447,14 +447,39 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
         &mut vm,
         GET_EMITTER_FOR_SOCKET_REGION,
         status_comp,
-        &[],
+        &[
+            ("HitRegion", o.clone(), 0),
+            ("SocketName", PropKind::Name, 0),
+            ("bCreateNew", PropKind::Bool, CPF_OPTIONAL_PARM),
+        ],
         Some(o.clone()),
     );
-    let f_emitter_update = def_native(&mut vm, EMITTER_UPDATE_EFFECT, emitter_cls, &[], None);
+    let f_emitter_update = def_native(
+        &mut vm,
+        EMITTER_UPDATE_EFFECT,
+        emitter_cls,
+        &[("Type", byte.clone(), 0), ("bEnabled", PropKind::Bool, 0)],
+        None,
+    );
     let f_update_body = def_native(&mut vm, UPDATE_BODY_CONSUMPTION_PERCENT, status_comp, &[], None);
     let f_update_audio = def_native(&mut vm, UPDATE_AUDIO, status_comp, &[], None);
-    let f_start_sound = def_native(&mut vm, START_EFFECT_SOUND, status_comp, &[], None);
-    let f_stop_sound = def_native(&mut vm, STOP_EFFECT_SOUND, status_comp, &[], None);
+    let f_start_sound = def_native(
+        &mut vm,
+        START_EFFECT_SOUND,
+        status_comp,
+        &[("StatusEffectType", byte.clone(), 0)],
+        None,
+    );
+    let f_stop_sound = def_native(
+        &mut vm,
+        STOP_EFFECT_SOUND,
+        status_comp,
+        &[
+            ("StatusEffectType", byte.clone(), 0),
+            ("bCleanly", PropKind::Bool, CPF_OPTIONAL_PARM),
+        ],
+        None,
+    );
 
     // Register UpdateAudio as method on status_comp so tick_status_effects finds it via find_loaded_method.
     vm.declare_method(status_comp, "UpdateAudio", None, f_update_audio).unwrap();
@@ -544,7 +569,7 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
             willow_pawn,
             "WillowGame.WillowPawn",
             "CanReceiveStatusEffects",
-            &[("StatusEffectDefinition", o.clone(), 0)],
+            &[],
             Some(PropKind::Bool),
             move |_| Ok(Value::Bool(s.borrow().can_receive)),
         );
@@ -678,9 +703,9 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
                 ("EventType", byte.clone(), 0),
                 ("EventInstigator", o.clone(), 0),
                 ("EventRecipient", o.clone(), 0),
-                ("EventData", o.clone(), 0),
-                ("Pipeline", o.clone(), 0),
-                ("StatusEffectDef", o.clone(), 0),
+                ("DamageSource", cls_kind.clone(), CPF_OPTIONAL_PARM),
+                ("Pipeline", o.clone(), CPF_OPTIONAL_PARM),
+                ("ContextObject", o.clone(), CPF_OPTIONAL_PARM),
             ],
             None,
             move |c| {
@@ -1256,7 +1281,7 @@ fn roll_chance_gates_and_multiplicative_factors() {
     // HitRegion resistance override: overrides even 0% shield surface to 100% -> 1 draw, applies with bIsFromSpreading=false!
     set(&mut x.vm, reg, "StatusEffectResistanceOverride", Value::Object(Some(ignite))).unwrap();
     let ov_init = init_const(&x.vm, x.init_data_sid, 100.0, 1.0);
-    set(&mut x.vm, reg, "StatusEffectChanceOverride", ov_init).unwrap();
+    set(&mut x.vm, reg, "StatusEffectBaseChanceOverride", ov_init).unwrap();
     call_roll(&mut x, Some(wpc), Some(ignite), 12.0, Some(causer), Some(reg), None).unwrap();
     assert_eq!(x.vm.rng.draws(), d0 + 1);
     assert_eq!(x.spy.borrow().apply_calls.len(), 1);
@@ -1539,16 +1564,17 @@ fn hub_ruling_1_presentation_standins_refuse_by_default_and_log_when_opted_in() 
     set(&mut x.vm, comp, "bUpdateAudio", Value::Bool(true)).unwrap();
 
     // Default OFF: all 6 refuse typed NotPorted with zero writes/loads/draws/names!
+    let sock = x.vm.space.names.intern("HeadSocket");
     let m0 = marks_all(&x.vm);
-    for (func, recv) in [
-        (x.f_get_emitter, comp),
-        (x.f_emitter_update, em),
-        (x.f_update_body, comp),
-        (x.f_update_audio, comp),
-        (x.f_start_sound, comp),
-        (x.f_stop_sound, comp),
+    for (func, recv, args) in [
+        (x.f_get_emitter, comp, vec![Value::Object(None), Value::Name(sock), Value::Bool(true)]),
+        (x.f_emitter_update, em, vec![Value::Byte(1), Value::Bool(true)]),
+        (x.f_update_body, comp, Vec::new()),
+        (x.f_update_audio, comp, Vec::new()),
+        (x.f_start_sound, comp, vec![Value::Byte(1)]),
+        (x.f_stop_sound, comp, vec![Value::Byte(1), Value::Bool(false)]),
     ] {
-        let err = x.vm.call(func, Some(recv), Vec::new()).unwrap_err();
+        let err = x.vm.call(func, Some(recv), args).unwrap_err();
         assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
     }
     assert_eq!(marks_all(&x.vm), m0);
@@ -1564,14 +1590,14 @@ fn hub_ruling_1_presentation_standins_refuse_by_default_and_log_when_opted_in() 
 
     // All 6 succeed and log harness input; UpdateAudio still clears bUpdateAudio = false.
     assert_eq!(
-        x.vm.call(x.f_get_emitter, Some(comp), Vec::new()).unwrap().ret,
+        x.vm.call(x.f_get_emitter, Some(comp), vec![Value::Object(None), Value::Name(sock), Value::Bool(true)]).unwrap().ret,
         Value::Object(None)
     );
-    x.vm.call(x.f_emitter_update, Some(em), Vec::new()).unwrap();
+    x.vm.call(x.f_emitter_update, Some(em), vec![Value::Byte(1), Value::Bool(true)]).unwrap();
     x.vm.call(x.f_update_body, Some(comp), Vec::new()).unwrap();
     x.vm.call(x.f_update_audio, Some(comp), Vec::new()).unwrap();
-    x.vm.call(x.f_start_sound, Some(comp), Vec::new()).unwrap();
-    x.vm.call(x.f_stop_sound, Some(comp), Vec::new()).unwrap();
+    x.vm.call(x.f_start_sound, Some(comp), vec![Value::Byte(1)]).unwrap();
+    x.vm.call(x.f_stop_sound, Some(comp), vec![Value::Byte(1), Value::Bool(false)]).unwrap();
 
     assert_eq!(get(&mut x.vm, comp, "bUpdateAudio").unwrap(), Some(Value::Bool(false)));
     for expected in [
@@ -1713,4 +1739,178 @@ fn tick_infinite_duration_and_per_element_chance_modifiers_and_preflight_vs_part
         }
         other => panic!("expected NotYet, got {other:?}"),
     }
+
+    // 6. Expiring entry with bUpdateAudio=false initially + OnStatusEffectEnd + headless presentation OFF
+    //    must refuse NotPorted in PREFLIGHT (0 writes, NO partial-writes prefix)!
+    let comp_exp_audio = make_comp(&mut x, Some(pawn), Some(pawn));
+    let non_dot = make_def(&mut x, "DefNonDot", 4, false, None, &[], 1.0);
+    let e_exp = make_ase(&x, Some(non_dot), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
+    set(&mut x.vm, comp_exp_audio, "ActiveStatusEffects", Value::array(vec![e_exp])).unwrap();
+    set(&mut x.vm, comp_exp_audio, "bUpdateAudio", Value::Bool(false)).unwrap();
+    let m_exp = marks_all(&x.vm);
+    let err_exp = tick_status_effects(&mut x.vm, comp_exp_audio, 0.2).unwrap_err();
+    match err_exp {
+        VmError::NotYet(ref n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert!(
+                !n.what.starts_with(PARTIAL_WRITES_PREFIX),
+                "expiring UpdateAudio preflight refusal must not carry prefix: {n}"
+            );
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
+    assert_eq!(marks_all(&x.vm), m_exp);
+}
+
+#[test]
+fn cooked_script_presentation_functions_override_in_off_and_stay_bytecode_in_reference() {
+    use ow_package::testkit::script::{Asm, CPF_OPT, Param};
+
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_status_effects_script_ov_{}_{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        t.class("Object", 0);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::new(&["Bool", "Byte", "Name", "Object"]);
+        let c = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", c, "Object");
+        let comp = t.class("StatusEffectsComponent", obj);
+        t.prop("Bool", comp, "bUpdateAudio", 0, 0);
+        t.function(
+            comp,
+            "GetEmitterForSocketRegion",
+            &[
+                Param { type_ref: obj, ..Param::new("Object", "HitRegion") },
+                Param::new("Name", "SocketName"),
+                Param { flags: CPF_OPT, ..Param::new("Bool", "bCreateNew") },
+            ],
+            Some(("Object", obj)),
+            &[],
+            &FunctionSpec::new(SCRIPT, "GetEmitterForSocketRegion"),
+            |_| {
+                let mut a = Asm::new();
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        t.function(
+            comp,
+            "UpdateAudio",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(SCRIPT, "UpdateAudio"),
+            |_| {
+                let mut a = Asm::new();
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        let emitter = t.class("StatusEffectReplicatedEmitter", obj);
+        t.function(
+            emitter,
+            "UpdateEffect",
+            &[Param::new("Byte", "Type"), Param::new("Bool", "bEnabled")],
+            None,
+            &[],
+            &FunctionSpec::new(SCRIPT, "UpdateEffect"),
+            |_| {
+                let mut a = Asm::new();
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        t.build()
+    };
+
+    let files = [("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice())];
+
+    // 1. ParityMode::Off: hit::Pack overrides all 3 cooked script functions via override_script.
+    let defs_off =
+        DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_off = Vm::new(ObjectSpace::new(), defs_off, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    crate::hit::Pack.register(&mut vm_off).unwrap();
+    let comp_cls = vm_off.find_class("WillowGame.StatusEffectsComponent").unwrap();
+    let em_cls = vm_off.find_class("WillowGame.StatusEffectReplicatedEmitter").unwrap();
+    let comp = vm_off.space.alloc(comp_cls, "Comp", None, Origin::Runtime).unwrap();
+    let em = vm_off.space.alloc(em_cls, "Em", None, Origin::Runtime).unwrap();
+    set(&mut vm_off, comp, "bUpdateAudio", Value::Bool(true)).unwrap();
+    let f_get = vm_off.find_function(GET_EMITTER_FOR_SOCKET_REGION).unwrap();
+    let f_upd = vm_off.find_function(EMITTER_UPDATE_EFFECT).unwrap();
+    let f_aud = vm_off.find_function(UPDATE_AUDIO).unwrap();
+    let sock = vm_off.space.names.intern("Sock");
+
+    // Default Off -> all 3 refuse NotPorted with zero writes!
+    let m0 = marks_all(&vm_off);
+    assert!(matches!(
+        vm_off.call(f_get, Some(comp), vec![Value::Object(None), Value::Name(sock), Value::Bool(true)]),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert!(matches!(
+        vm_off.call(f_upd, Some(em), vec![Value::Byte(1), Value::Bool(true)]),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert!(matches!(
+        vm_off.call(f_aud, Some(comp), Vec::new()),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(marks_all(&vm_off), m0);
+
+    // Opt in -> all 3 succeed and log; UpdateAudio clears bUpdateAudio = false.
+    enable_headless_status_effect_presentation(&mut vm_off).unwrap();
+    assert_eq!(
+        vm_off
+            .call(f_get, Some(comp), vec![Value::Object(None), Value::Name(sock), Value::Bool(true)])
+            .unwrap()
+            .ret,
+        Value::Object(None)
+    );
+    vm_off.call(f_upd, Some(em), vec![Value::Byte(1), Value::Bool(true)]).unwrap();
+    vm_off.call(f_aud, Some(comp), Vec::new()).unwrap();
+    assert_eq!(get(&mut vm_off, comp, "bUpdateAudio").unwrap(), Some(Value::Bool(false)));
+    assert!(vm_off.log.iter().any(|l| l == GET_EMITTER_HEADLESS_LINE));
+    assert!(vm_off.log.iter().any(|l| l == EMITTER_UPDATE_EFFECT_HEADLESS_LINE));
+    assert!(vm_off.log.iter().any(|l| l == UPDATE_AUDIO_HEADLESS_LINE));
+
+    // 2. ParityMode::Reference: hit::Pack does NOT override any of the 3 script functions; their bytecode runs!
+    let defs_ref =
+        DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm_ref = Vm::new(
+        ObjectSpace::new(),
+        defs_ref,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Reference,
+    );
+    crate::hit::Pack.register(&mut vm_ref).unwrap();
+    let comp_cls_r = vm_ref.find_class("WillowGame.StatusEffectsComponent").unwrap();
+    let em_cls_r = vm_ref.find_class("WillowGame.StatusEffectReplicatedEmitter").unwrap();
+    let comp_r = vm_ref.space.alloc(comp_cls_r, "Comp", None, Origin::Runtime).unwrap();
+    let em_r = vm_ref.space.alloc(em_cls_r, "Em", None, Origin::Runtime).unwrap();
+    set(&mut vm_ref, comp_r, "bUpdateAudio", Value::Bool(true)).unwrap();
+    let f_get_r = vm_ref.find_function(GET_EMITTER_FOR_SOCKET_REGION).unwrap();
+    let f_upd_r = vm_ref.find_function(EMITTER_UPDATE_EFFECT).unwrap();
+    let f_aud_r = vm_ref.find_function(UPDATE_AUDIO).unwrap();
+    let sock_r = vm_ref.space.names.intern("Sock");
+    vm_ref
+        .call(f_get_r, Some(comp_r), vec![Value::Object(None), Value::Name(sock_r), Value::Bool(true)])
+        .unwrap();
+    vm_ref.call(f_upd_r, Some(em_r), vec![Value::Byte(1), Value::Bool(true)]).unwrap();
+    vm_ref.call(f_aud_r, Some(comp_r), Vec::new()).unwrap();
+    assert_eq!(get(&mut vm_ref, comp_r, "bUpdateAudio").unwrap(), Some(Value::Bool(true)));
+    assert!(vm_ref.log.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
