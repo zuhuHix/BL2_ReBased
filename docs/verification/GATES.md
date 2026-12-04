@@ -60,6 +60,18 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-STATUS-EFFECTS-APPLY-AND-PHASELOCK-GAPS (2026-12-04, pc-hummer, docs only, on
+docs/native-status-effects-apply-and-phaselock-gaps from main 8bda5b94, rebased onto 0c70b77e):** AI-assisted
+(Antigravity / Gemini 4 Neon). NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md supplies evidence for future implementation
+of (1) `StatusEffectsComponent` application, stacking, ticking, and expiration (`RollChanceForStatusEffect`,
+`IsAffectedWithStatusEffectType`, `IsRegionAffectedWithStatusEffect`, script `ApplyStatusEffect` + `UpdateRegionData`,
+and native `StatusEffectsComponent::Tick` including `OngoingEffects`, natural-expiration event 41, and tail-entry
+`LastPrimaryStatusEffect`); (2) Phaselock targeting unread items (`Pawn.IsAliveAndWell` shared across `Pawn` through
+`WillowAIPawn`, plus `ITargetable` `IsAutoAimTarget`, `IsTargetable`, auto-aim center, radius, and LOS aim point); and
+(3) `WillowAIComponent` subclass hold virtuals (read from native analysis: `WillowAIBlackboardComponent`,
+`WillowAIDenComponent`, and script-only `WillowAIEncounterComponent` inherit every hold virtual unchanged). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-17.
+
 **ANALYST-SKILL-EFFECTS-AND-CONSTRAINTS (2026-12-04, pc-hummer, docs only, on docs/native-skill-effects-and-constraints
 from main 8bda5b94, rebased onto 418bc967):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md supplies evidence for future implementation of (1) `Skill.Refresh` non-empty
