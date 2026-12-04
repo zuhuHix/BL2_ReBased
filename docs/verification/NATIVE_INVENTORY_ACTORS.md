@@ -5,6 +5,10 @@ clean room: **another lane implements this note.** Raw output stays under ignore
 note is in our own words: no decompiler output, pseudo-code, addresses, offsets or listing structure. **Every rule
 here is UNVERIFIED in the running game.**
 
+**Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
+section 2 (decision `2026-12-04-NNN`) settles the remaining iterator edge cases (`bDeleteMe` not checked, cycle cap vs
+`ItemActors`, `out` parameter on `break`, and `AddInventory` chain insertion order).
+
 **Why.** With #710 (the pickup world's game info) and #713 (`GetInventorySpaceRequirement`), link 6's next stop after
 the skeletal bounds is the unbound `InventoryManager.InventoryActors(class, object, bool)`. Lane E's throwaway stack
 showed it. `native_index_find.py InventoryActors` has no row. Its sibling `WillowInventoryManager.ItemActors` has one

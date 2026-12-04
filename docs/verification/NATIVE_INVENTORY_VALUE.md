@@ -9,6 +9,11 @@ addresses, offsets or listing structure is reproduced here. Field names come fro
 **Every rule is UNVERIFIED in the running game**, except where section 4 names the earlier card match. The last
 section lists the live observations that would confirm the rest.
 
+**Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
+section 4 (decision `2026-12-04-NNN`) settles `RecomputeNormalizedDamageValues` with `WeaponTypeDefinition == None`
+(unguarded null dereference), confirms zero attribute-change notifications, and records the exact single-accumulation
+/ double-final stack combine precision.
+
 **Clean room.** This lane implements nothing. The natives stay unbound (or `NotYet`) in Off until a fresh implementer
 codes them from this note alone.
 

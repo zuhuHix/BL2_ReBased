@@ -148,6 +148,21 @@ typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `Tri
 pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
 `ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
 `ObjectVariables` allocators). UNVERIFIED in game.
+**ANALYST-INVENTORY-EQUIP-AND-ANIM-TREE (2026-12-04, pc-hummer, docs only, on
+docs/native-inventory-equip-and-anim-tree from main 0c70b77e, rebased onto 5ecc6d82):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md closes the remaining unread native rules behind `NotRead`
+guards in `crates/ow-inventory/`: (1) `InventoryActors` / `ItemActors` (`BaseClass == None` resolves `Engine.Inventory`
+for both; 100-examined vs 100-skipped caps; no `bDeleteMe` check; FIFO vs LIFO `AddInventory`); (2)
+`InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` across all 15 `WillowInventory` classes (`(item,
+None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot write and last-slot name-part
+seeding, 3-tier `RF_Transient` runtime `SkillDefinition` factory, unguarded null definition and 32-bit wrap/indefinite);
+(3) `RecomputeNormalizedDamageValues` (unguarded null `WeaponTypeDefinition`, zero notifications, single-accum /
+double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONTEXT` corrected to `WorldInfo.GRI`,
+single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter pass); and (5)
+`SkeletalMeshComponent.SetAnimTreeTemplate` (`AnimNodeSequence.StopCameraAnim`, pooled `AnimNodeSlot` registry passes
+1-2, no-op `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, `AnimTreePool`/duplication, `InitAnimTree(true)` +
+`Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Submits Hub rulings R1-R3. No code changed, so no measured number
+moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
