@@ -602,7 +602,7 @@ No live game session was run. The following `bl-sdk` observations (the RTSE way,
 
 ---
 
-## 6. Open items and hub rulings requested
+## 6. Open items and hub rulings
 
 1. **`UNVERIFIED` in game:** every rule in this note awaits live `bl-sdk` confirmation (section 5).
 2. **`UNVERIFIED` (fitted) field identities:** `WillowAIPawn.RevivePct` (section 3.2.2), `WillowPawn`'s off-hand
@@ -615,7 +615,7 @@ No live game session was run. The following `bl-sdk` observations (the RTSE way,
    - `LocalPlayer.ClearPostProcessSettingsOverride` (`ULocalPlayer` virtual body not resolved; script only calls it
      when `Controller.Player` is a `LocalPlayer`).
    - `MissionCreditRewardFormula` package attribute default values (data decoding, not native code).
-4. **Hub rulings requested (extending `2026-12-04-05`, Off only, logged as harness input, `Reference` unchanged,
+4. **Hub rulings (approved 2026-12-04, extending `2026-12-04-05`, Off only, logged as harness input, `Reference` unchanged,
    `UNVERIFIED`):**
    - **Ruling 1 (Second Wind presentation stand-ins):** approve explicit headless Off presentation stand-ins for
      `WillowHUDGFxMovie.DisplaySecondWind`, `WillowHUDGFxMovie.DisplayGenericRevive`,

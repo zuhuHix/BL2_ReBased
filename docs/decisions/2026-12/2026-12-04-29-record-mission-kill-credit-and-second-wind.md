@@ -61,7 +61,7 @@ Recorded in
     `DisplaySecondWind`, `DisplayGenericRevive`, `SetInstanceDataOwnerVisibility`, and `UpdateInjuredOverrideAnimNode`
     are pure HUD/render/animation presentation hooks.
 
-### Hub rulings requested (pending before merge)
+### Hub rulings (approved 2026-12-04)
 
 1. **Ruling 1 (Second Wind presentation stand-ins under `2026-12-04-05`):** approve explicit headless Off presentation
    stand-ins (logged as harness inputs, `Reference` unchanged, `UNVERIFIED`) for `WillowHUDGFxMovie.DisplaySecondWind`,

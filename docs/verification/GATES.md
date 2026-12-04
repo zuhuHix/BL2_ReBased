@@ -73,7 +73,7 @@ Second Wind exit and kill-skill trigger (`Actor.SetCanTarget`, `WillowPawn` / `W
 `SetRevivePct` and `GetRevivePct`, `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)`,
 `WillowPlayerStats.IncrementPlayerSecondWindStat`, and pure presentation hooks `DisplaySecondWind`,
 `DisplayGenericRevive`, `SetInstanceDataOwnerVisibility`, and `UpdateInjuredOverrideAnimNode`). No code changed, so no
-measured number moved. UNVERIFIED in game. Decision 2026-12-04-NNN (hub numbers on publish).
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-29.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
