@@ -48,6 +48,16 @@ fn fx_in(mode: ParityMode) -> Fx {
         .unwrap();
     let other_props = vec![decl(&mut vm, "X", PropKind::Int)];
     let other_struct = vm.space.classes.define_struct("Test.OtherStruct", None, other_props).unwrap();
+    let foreign_same_name_props = vec![
+        decl(&mut vm, "Instigator", o.clone()),
+        decl(&mut vm, "Definition", o.clone()),
+        decl(&mut vm, "Grade", PropKind::Int),
+    ];
+    let foreign_same_name_struct = vm
+        .space
+        .classes
+        .define_struct("Test.DeferredSkillActivationData", None, foreign_same_name_props)
+        .unwrap();
     let mgr_props = vec![
         decl(&mut vm, "bAllowSkillActivation", PropKind::Bool),
         decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o.clone()))),
@@ -75,6 +85,19 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space
         .classes
         .define("Test.WrongStructDeferredManager", Some(object), wrong_struct_deferred)
+        .unwrap();
+    let foreign_same_name_deferred = vec![
+        decl(&mut vm, "bAllowSkillActivation", PropKind::Bool),
+        decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o.clone()))),
+        decl(
+            &mut vm,
+            "DeferredSkillActivationList",
+            PropKind::Array(Box::new(PropKind::Struct(foreign_same_name_struct))),
+        ),
+    ];
+    vm.space
+        .classes
+        .define("Test.ForeignSameNameDeferredManager", Some(object), foreign_same_name_deferred)
         .unwrap();
     let bad_allow = vec![
         decl(&mut vm, "bAllowSkillActivation", PropKind::Bool).with_array_dim(2),
@@ -300,12 +323,14 @@ fn malformed_data_and_unloaded_objects_refuse_without_writing() {
     assert_eq!(x.marks(), before);
     x.set(mgr, "ActiveSkills", Value::array(vec![]));
 
-    // Mistyped ActiveSkills, DeferredSkillActivationList (not array of structs OR unrelated struct type on an empty
-    // array, review r1 of #828), and non-scalar bAllowSkillActivation.
+    // Mistyped ActiveSkills, DeferredSkillActivationList (not array of structs, unrelated struct type, OR same-name
+    // foreign `Test.DeferredSkillActivationData` on an empty array; reviews r1 and r2 of #828), and non-scalar
+    // bAllowSkillActivation.
     for bad_path in [
         "Test.BadActiveSkillsManager",
         "Test.BadDeferredManager",
         "Test.WrongStructDeferredManager",
+        "Test.ForeignSameNameDeferredManager",
         "Test.ArrayAllowManager",
     ] {
         let bad = x.make(bad_path);
@@ -313,6 +338,34 @@ fn malformed_data_and_unloaded_objects_refuse_without_writing() {
         script(notify_skill_event(&mut x.vm, bad, 37, Some(inst), false));
         assert_eq!(x.marks(), before_bad);
         assert_eq!(x.get(bad, "bAllowSkillActivation"), Value::Bool(false));
+    }
+
+    // Review r2 of #828 (finding 1): canonical struct path with `:` separator and differing case is accepted via
+    // `ClassTable::struct_by_path`.
+    {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: object };
+        let ds_props = vec![
+            decl(&mut vm, "Instigator", o.clone()),
+            decl(&mut vm, "Definition", o.clone()),
+            decl(&mut vm, "Grade", PropKind::Int),
+        ];
+        let ds = vm
+            .space
+            .classes
+            .define_struct("willowgame.skilleffectmanager:DeferredSkillActivationData", None, ds_props)
+            .unwrap();
+        let m_props = vec![
+            decl(&mut vm, "bAllowSkillActivation", PropKind::Bool),
+            decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o))),
+            decl(&mut vm, "DeferredSkillActivationList", PropKind::Array(Box::new(PropKind::Struct(ds)))),
+        ];
+        let m_cls = vm.space.classes.define("WillowGame.SkillEffectManager", Some(object), m_props).unwrap();
+        let m_obj = vm.space.alloc(m_cls, "Mgr", None, Origin::Runtime).unwrap();
+        notify_skill_event(&mut vm, m_obj, 37, None, false).unwrap();
+        let allow_p = vm.space.prop(m_cls, "bAllowSkillActivation").unwrap();
+        assert_eq!(vm.space.read(m_obj, PropAddr::scalar(allow_p)).unwrap(), &Value::Bool(true));
     }
 
     // Stored non-struct value inside DeferredSkillActivationList (corrupted heap slot) -> VmError::Script.

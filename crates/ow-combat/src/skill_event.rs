@@ -15,9 +15,12 @@
 //! - `ActiveSkills` dynamic array of objects + stored `Value::Array` of `Value::Object`; `None` entry is
 //!   `VmError::Script`; non-resident entry is typed `NotRead` ([`SKILL_NOT_LOADED`]); each entry declares scalar
 //!   `SkillInstigator` and `Definition` objects with stored `Value::Object` slots;
-//! - `DeferredSkillActivationList` dynamic array of structs + stored `Value::Array` of matching `Value::Struct`;
+//! - `DeferredSkillActivationList` dynamic array of `WillowGame.SkillEffectManager.DeferredSkillActivationData`
+//!   structs (matched by canonical `StructId` via `ClassTable::struct_by_path`) + stored `Value::Array` of matching
+//!   `Value::Struct`;
 //! - any matching skill (`SkillInstigator == EventInstigator`, including both `None`, and `Definition` set): unread
-//!   event (`10, 11, 14, 17..=22, 27..=36, 38..=42`) or non-None `Pipeline` -> typed `NotRead`; otherwise -> typed
+//!   event (`10, 11, 14, 17..=22, 27..=29, 31..=33, 35, 36, 40..=42`) or non-None `Pipeline` -> typed `NotRead`;
+//!   read/no-handler event (`0..=9, 12, 13, 15, 16, 23..=26, 30, 34, 37..=39, 43..=255`) with no damage data -> typed
 //!   `NotPorted` ([`SKILL_HANDLER`]);
 //! - non-empty `DeferredSkillActivationList` -> typed `NotPorted` ([`DEFERRED_ACTIVATIONS`]);
 //! - supported path (no matching skill and empty deferred queue): writes `bAllowSkillActivation = true` and returns
@@ -37,6 +40,8 @@ use crate::hit::bind_fn;
 pub const RECORD: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (section 5)";
 /// The script function path bound in Off.
 pub const NOTIFY_SKILL_EVENT: &str = "WillowGame.SkillEffectManager.NotifySkillEvent";
+/// Canonical struct path of `DeferredSkillActivationList`'s element.
+pub const DEFERRED_ACTIVATION_STRUCT: &str = "WillowGame.SkillEffectManager.DeferredSkillActivationData";
 
 pub const MANAGER_NOT_LOADED: &str = "NotifySkillEvent: the skill effect manager is not loaded";
 pub const SKILL_NOT_LOADED: &str = "NotifySkillEvent: an active skill that is not loaded";
@@ -131,16 +136,22 @@ pub fn notify_skill_event(
         },
         _ => unreachable!("checked above"),
     };
-    let struct_layout = vm
+    // Review r2 of #828 (finding 1): compare declared `StructId` against the canonical `StructId` resolved via
+    // `ClassTable::struct_by_path` (handles `:` separator and casing while rejecting foreign same-name structs).
+    let canonical_struct = vm
         .space
         .classes
-        .struct_layout(expected_struct)
-        .ok_or_else(|| bad(WHAT, "DeferredSkillActivationList's struct has no layout"))?;
-    let spath = struct_layout.path().as_str();
-    if !spath.ends_with(".DeferredSkillActivationData") && spath != "DeferredSkillActivationData" {
+        .struct_by_path(DEFERRED_ACTIVATION_STRUCT)
+        .ok_or_else(|| bad(WHAT, format!("{DEFERRED_ACTIVATION_STRUCT} is not declared")))?;
+    if expected_struct != canonical_struct {
+        let got = vm
+            .space
+            .classes
+            .struct_layout(expected_struct)
+            .map_or_else(|| format!("{expected_struct:?}"), |l| l.path().to_string());
         return Err(bad(
             WHAT,
-            format!("DeferredSkillActivationList element struct is {spath}, not DeferredSkillActivationData"),
+            format!("DeferredSkillActivationList element struct is {got}, expected {DEFERRED_ACTIVATION_STRUCT}"),
         ));
     }
     let deferred_non_empty = match vm.space.read(manager, PropAddr::scalar(deferred_prop))? {
