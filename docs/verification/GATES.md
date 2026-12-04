@@ -70,7 +70,7 @@ depletion (`SetShieldStrength` then `ShieldResourcePool` `WillowShield.bPrimed` 
 `LostShieldAnim`), supplying the evidence to clear `#822`'s `DEPLETED` refusal; and (3)
 `StatusEffectsComponent.ClearDenStats`'s per-type `RemoveDenStat` path through `WillowAIPawn` and
 `PopulationOpportunityDen.RemoveStat`. No code changed, so no measured number moved. UNVERIFIED in game. Decision
-2026-12-04-NNN.
+2026-12-04-07.
 
 **ANALYST-STAGE15-ARM-AND-TECH-DEATH (2026-12-04, pc-hummer, docs only, on docs/native-stage15-arm-and-tech-death from
 main 8bda5b94):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_STAGE15_ARM_AND_TECH_DEATH.md supplies evidence for

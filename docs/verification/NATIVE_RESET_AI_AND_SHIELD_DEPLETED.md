@@ -1,6 +1,6 @@
 # `WillowGameInfo.ResetAI`, `WillowPawn.OnShieldDepleted`, and `StatusEffectsComponent.ClearDenStats` (2026-12-04)
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-RESET-AI-AND-SHIELD-DEPLETED (decision 2026-12-04-NNN), the
+AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-RESET-AI-AND-SHIELD-DEPLETED (decision 2026-12-04-07), the
 analyst half of the clean room: **another lane implements this note.** Raw output stays under ignored
 `local/analysis/raisd/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or
 listing structure. **Every rule here is UNVERIFIED in the running game.**
