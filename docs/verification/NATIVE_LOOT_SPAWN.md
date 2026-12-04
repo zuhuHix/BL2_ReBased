@@ -59,9 +59,9 @@ The item game stage comes from `GetGameStageForSpawnedInventory()`, and the awes
 ### WillowAIPawn.GetGameStageForSpawnedInventory
 
 A plain read of the pawn's `GameStageForSpawnedInventory`. The setter and the population script write it
-(NATIVE_LOOT.md). Read since (with the setter clamp, base/player overrides, and SIMD `FQuat` alignment padding on
-`WillowPawn.InterpRelRotStart` explaining the layout lag; field identities fitted and `UNVERIFIED`):
-[NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 2 (UNVERIFIED).
+(NATIVE_LOOT.md). Read since (with the setter clamp and base/player overrides; field identified by layout fit,
+UNVERIFIED (fitted)): [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md)
+section 2 (UNVERIFIED).
 
 ### GetItemTossVelocity(optional bool)
 

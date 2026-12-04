@@ -14,7 +14,7 @@ rules from this note alone, keeping `ParityMode::Reference` unchanged.
 | Native / path | Script / internal shape | Slice relevance | Confidence | Status |
 |---|---|---|---|---|
 | `WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent` / `TriggerTemplateEvent` | `static native function StaticTriggerTemplateEvent(GearboxDialogEventTag EventTag, optional Object Instigator, optional Object Other, optional Object ObjectParameter)` and virtual instance `TriggerTemplateEvent(...)` | Link 3 (`AddKillStreakScore`), Link 14 (`StartInjuredDeathSequence`) | high | UNVERIFIED |
-| `WillowPawn.GetGameStageForSpawnedInventory` / `SetGameStageForSpawnedInventory` | `native function int GetGameStageForSpawnedInventory()` and `native function SetGameStageForSpawnedInventory(int NewGameStage)` (`WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`) | Link 3 / Link 5 enemy loot level | high (base, AI, non-UVHM player), medium (field match past alignment shift) | UNVERIFIED |
+| `WillowPawn.GetGameStageForSpawnedInventory` / `SetGameStageForSpawnedInventory` | `native function int GetGameStageForSpawnedInventory()` and `native function SetGameStageForSpawnedInventory(int NewGameStage)` (`WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`) | Link 3 / Link 5 enemy loot level | high (base, AI, non-UVHM player), medium (fields identified by layout fit, UNVERIFIED (fitted)) | UNVERIFIED |
 | `WillowDamagePipeline.AdjustDamage` stage 10 `ShieldVar` fallback | `WillowPawn` `IDamageable` shield accessors when `ShieldArmor` resolves to no pool and `ShieldVar` is positive | `crates/ow-combat/src/shield_stage.rs` `SHIELD_VAR` refusal | high | UNVERIFIED |
 | `BehaviorKernel` slot counter 32, `ProcessDeathList` drain, `PID` reuse, unregister sweep, `Providers` and `ObjectVariables` allocators | Internal kernel tables and tick order behind `BeginNondeterministicProviderRegistration`, `ForceUnregisterBehaviorConsumer`, `RegisterBehaviorConsumer` | Maya Phaselock (`Skill.Activate` / `Skill.Deactivate`), `NATIVE_BEHAVIOR_PROVIDERS.md` open questions 1 to 3 | high (tick drain, LIFO reuse, refcounted providers, per-consumer sweep), medium-high (slot readers) | UNVERIFIED |
 
@@ -109,15 +109,15 @@ Extends [NATIVE_LOOT.md](NATIVE_LOOT.md) and [NATIVE_LOOT_SPAWN.md](NATIVE_LOOT_
 
 ### 2.1 Exact C++ behavior across `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn`
 
-Both script execs dispatch through virtual slots on `WillowPawn`:
+Both script entry points dispatch virtually on `WillowPawn`:
 
 - **`WillowPawn` (base implementation):**
   - `SetGameStageForSpawnedInventory(int NewGameStage)`: empty no-op; writes nothing.
-  - `GetGameStageForSpawnedInventory()`: tail-calls `IBalancedActor.GetGameStage()`. On `WillowPawn`, that returns
+  - `GetGameStageForSpawnedInventory()`: delegates to `IBalancedActor.GetGameStage()`. On `WillowPawn`, that returns
     the pawn's `GameStage` integer field.
 - **`WillowPlayerPawn`:**
   - `SetGameStageForSpawnedInventory(int NewGameStage)`: inherits `WillowPawn`'s empty no-op.
-  - `GetGameStageForSpawnedInventory()`: inherits `WillowPawn`'s thunk to `IBalancedActor.GetGameStage()`, which
+  - `GetGameStageForSpawnedInventory()`: inherits `WillowPawn`'s delegation to `IBalancedActor.GetGameStage()`, which
     `WillowPlayerPawn` overrides:
     1. Checks that the world exists, `WorldInfo` exists, and `WorldInfo.GRI` casts to `WillowGameReplicationInfo`.
     2. Calls `GRI.GetCurrPlaythrough()` (which reads `WillowGameReplicationInfo.CurrentPlaythrough`,
@@ -137,11 +137,8 @@ Both script execs dispatch through virtual slots on `WillowPawn`:
   - `SetGameStageForSpawnedInventory(int NewGameStage)`: clamps values below 2 to 1 (if `NewGameStage < 2`, stores
     1, else stores `NewGameStage`) and writes `WillowAIPawn.GameStageForSpawnedInventory`.
 
-**Field layout note (fitted, `UNVERIFIED`):** `tools/ghidra/class_layout.py` places `WillowPawn.GameStage` and
-`WillowAIPawn.GameStageForSpawnedInventory` slightly early because `WillowPawn.InterpRelRotStart` (`Object.Quat`)
-precedes them and MSVC adds SIMD alignment padding for `FQuat`. That explains the layout lag noted in
-[NATIVE_LOOT_SPAWN.md](NATIVE_LOOT_SPAWN.md); matching both integer fields past that alignment padding remains a layout
-fit and `UNVERIFIED` in the running game.
+**Field identification note:** `WillowPawn.GameStage` and `WillowAIPawn.GameStageForSpawnedInventory` are identified by
+layout fit, UNVERIFIED (fitted) (extends [NATIVE_LOOT_SPAWN.md](NATIVE_LOOT_SPAWN.md)).
 
 ### 2.2 Off preflight and commit contract
 
@@ -293,14 +290,13 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
 
 ### 4.2 Open question 2: `ProcessDeathList` drain timing, `Processes` allocator, and `PID` reuse
 
-- **`Processes` table layout and allocator:** `Processes` is a chunked stable array (584 consumer records per chunk)
-  with a per-chunk occupancy bitmap, an active process count, a high-water mark, and an **intrusive LIFO free list**
-  (`FirstFreeIndex`, `-1` when empty).
+- **`Processes` table and `PID` allocator:** `Processes` tracks occupied consumer slots, an active process count, a
+  high-water mark, and a **LIFO free list** (`FirstFreeIndex`, `-1` when empty).
 - **`RegisterBehaviorConsumer` allocation:**
-  1. If `FirstFreeIndex != -1`, pops `FirstFreeIndex` (advancing `FirstFreeIndex` to the next free index stored in
-     the freed slot), marks the slot occupied, increments the active process count, and returns that `PID`.
-  2. Otherwise increments the high-water mark (allocating a new 584-slot chunk when crossing a chunk boundary), marks
-     the slot occupied, increments the active process count, and returns the new `PID`.
+  1. If `FirstFreeIndex != -1`, pops `FirstFreeIndex`, marks the slot occupied, increments the active process count,
+     and returns that `PID`.
+  2. Otherwise increments the high-water mark, marks the new slot occupied, increments the active process count, and
+     returns the new `PID`.
 - **What `ForceUnregisterBehaviorConsumer` does immediately (with two terminology corrections to
   `NATIVE_BEHAVIOR_PROVIDERS.md`):**
   1. If the consumer's state is already 1 (unregistered), does nothing to the kernel (still writes `-1` to the
@@ -310,8 +306,8 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
      `NATIVE_BEHAVIOR_PROVIDERS.md`: the console commands `bwatch` and `bunwatch` confirm this field is the debug
      watch `PID`, not an active-execution "current consumer `PID`".)
   4. Stops every running thread for `PID` (releases per-thread state and sets thread state to 2).
-  5. If the consumer's pending-removal counter byte is non-zero, removes every entry for `PID` from
-     `ProviderRemovalList` and sets the counter byte to 0. (Correction to `NATIVE_BEHAVIOR_PROVIDERS.md`: this queue
+  5. If the consumer's pending-removal counter is non-zero, removes every entry for `PID` from
+     `ProviderRemovalList` and sets the counter to 0. (Correction to `NATIVE_BEHAVIOR_PROVIDERS.md`: this queue
      holds pending provider removals queued by `RemoveBehaviorProviderFromConsumer`, not deferred registrations.)
   6. Runs the per-consumer unregister sweep (section 4.3).
   7. Writes `-1` into the caller's by-reference handle (even when the handle had no live consumer).
@@ -319,12 +315,11 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
   1. **Drain `ProviderRemovalList`:** for each queued `(PID, ProviderIndex)` whose consumer is still active, stops
      threads belonging to that provider, notifies sequence owners, clears that provider's dynamic behaviors and
      object variables, decrements `Providers[ProviderIndex]` refcount, removes the provider's sequences from the
-     consumer, and resets each touched consumer's pending-removal counter byte to 0.
+     consumer, and resets each touched consumer's pending-removal counter to 0.
   2. **Drain `ProcessDeathList`:** walks `ProcessDeathList` head to tail. For each `PID` still in range and marked
-     occupied in its chunk bitmap: sets `state := 0`, sets `record.PID := -1`, clears the consumer pointer and any
-     remaining per-consumer lists (sequences, dynamic behaviors, variables), decrements the active process count,
-     marks the slot free, and **pushes `PID` onto the head of `Processes`'s intrusive LIFO free list
-     (`FirstFreeIndex`)**. Empties `ProcessDeathList`.
+     occupied: sets `state := 0`, sets `record.PID := -1`, clears the consumer pointer and any remaining per-consumer
+     lists (sequences, dynamic behaviors, variables), decrements the active process count, marks the slot free, and
+     **pushes `PID` onto the head of `Processes`'s LIFO free list (`FirstFreeIndex`)**. Empties `ProcessDeathList`.
   3. **Tick `ActiveThreads`:** removes threads already in state 2 or whose consumer slot is no longer occupied, and
      advances the rest.
 - **Consequence for `PID` reuse (Maya's Phaselock `Skill.Activate` / `Skill.Deactivate`):**
@@ -351,14 +346,13 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
     1. Nulls the consumer object pointer on the consumer record.
     2. Walks the consumer's sequence list: for each sequence whose provider definition has a non-None sequence
        owner/callback object, invokes its cleanup notification virtual with `(PID, sequence)`.
-    3. Walks the consumer's sequence list again, deduplicating provider indices into a local list: releases each
-       unique provider index once (decrementing `RefCount`, and freeing into `ProvidersIndexFreeList` when
-       `RefCount <= 0`), and sets every sequence's provider index to `-1`.
-    4. Walks the consumer's variable list: for every object-typed variable (type tag 5), clears its slot in
-       `ObjectVariables` and pushes its index onto `ObjectVariablesIndexFreeList`.
-    5. Walks the consumer's dynamic-behavior/event list: releases each non-None runtime object entry and zeroes its
-       pointer.
-  - The list container nodes and the `Processes` slot itself are freed during the next kernel tick's
+    3. Releases each unique provider index referenced by the consumer's sequences once (decrementing `RefCount`, and
+       freeing into `ProvidersIndexFreeList` when `RefCount <= 0`), and sets every sequence's provider index to `-1`.
+    4. Walks the consumer's variable list: for every object-typed variable, clears its slot in `ObjectVariables` and
+       pushes its index onto `ObjectVariablesIndexFreeList`.
+    5. Walks the consumer's dynamic-behavior/event list: releases each non-None runtime object entry and clears its
+       reference.
+  - The per-consumer list storage and the `Processes` slot itself are freed during the next kernel tick's
     `ProcessDeathList` drain (section 4.2).
 
 ### 4.4 Off contract for `ow-behavior`
