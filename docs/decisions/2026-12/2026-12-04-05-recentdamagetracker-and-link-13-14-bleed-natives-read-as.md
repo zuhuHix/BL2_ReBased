@@ -48,3 +48,6 @@ code, no dependency, and no bounds check changed.
   NotifyRecentDamage`, `WillowPawn.StopSounds`, `MarkDLEsForUpdate`, and `SetHidden`'s component refresh, (b) a slice
   no-op for `WillowGameInfo.ResetAI`, and (c) collision-free teleport for `NoFailSetPawnLocation` / `SetRotation` when
   no collision world is installed.
+- **Hub rulings (2026-12-04):**
+  - **Approved** (Off only, gated by an explicit headless setting, logged as harness inputs, Reference unchanged, UNVERIFIED): presentation no-ops for `WillowPlayerController.NotifyRecentDamage`, `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh; and collision-free teleport for `NoFailSetPawnLocation` / `Actor.SetRotation` ONLY when no collision geometry is installed (refuse with `NotRead` when geometry is held).
+  - **Declined** for `WillowGameInfo.ResetAI` over non-empty AI lists: implement only the read empty-AI-list / no-AI-context no-op path, and return typed `NotRead` when registered AI entries exist.
