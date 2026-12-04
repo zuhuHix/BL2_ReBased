@@ -162,6 +162,9 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // decided by #518's counters. Off only, first-wins.
         ow_combat::links5_13_14::install_queries(&mut world.vm)?;
         ow_combat::links5_13_14::bind_resolve_context(&mut world.vm)?;
+        // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (NATIVE_ADD_ATTRIBUTE_MODIFIER.md): bind `AddAttributeModifier`
+        // in the combat world with #518's counter-decided partial-writes prefix. Off only, first-wins.
+        ow_combat::protection_timer::bind_add_modifier(&mut world.vm)?;
     }
     Ok(world)
 }
@@ -1122,6 +1125,10 @@ pub mod owner_setup;
 /// partial-writes prefix decided by #518's counters. In a world that also registers the inventory or action skill pack
 /// (only this test and the after-login census do; the slice's cast and equip worlds do not use the combat world), those
 /// packs give the key up to it. Exactly that key between that file and those two.
+/// **A fifth** (lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md): the combat world
+/// binds `AddAttributeModifier` itself (`ow-combat/src/protection_timer.rs`, `bind_add_modifier`), the same shared
+/// wrapper with the partial-writes prefix decided by #518's counters. In a world that also registers the inventory or
+/// action skill pack, those packs give the key up to it. Exactly that key between that file and those two.
 #[cfg(test)]
 pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     use ow_inventory::equip::natives::{ADD_MODIFIER, RESOLVE_CONTEXT};
@@ -1132,10 +1139,13 @@ pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     let combat_resolve = s.key == RESOLVE_CONTEXT
         && file(s.bound_by, "ow-combat/src/links5_13_14.rs")
         && (file(s.checked_by, "ow-inventory/src/equip/natives.rs") || file(s.checked_by, "ow-skills/src/action_skill.rs"));
+    let combat_add = s.key == ADD_MODIFIER
+        && file(s.bound_by, "ow-combat/src/protection_timer.rs")
+        && (file(s.checked_by, "ow-inventory/src/equip/natives.rs") || file(s.checked_by, "ow-skills/src/action_skill.rs"));
     let trace = s.key == ACTOR_TRACE_KEY
         && file(s.bound_by, "ow-combat/src/go_down.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
-    wrappers || combat_resolve || trace
+    wrappers || combat_resolve || combat_add || trace
 }
 
 /// `Actor.Trace`'s native key, as the shadow audit records it.

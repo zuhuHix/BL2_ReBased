@@ -125,6 +125,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Lane IMPL-LINKS-5-13-14-TAIL: ClearDenStats, GetBalancedActorTypeIdentifier, the down telemetry call and
     // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 4, 7 and 8).
     crate::links5_13_14::register(vm)?;
+    // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER: the four protection-timer natives (NATIVE_DOWN_TIMERS.md).
+    crate::protection_timer::register(vm)?;
     crate::links1314::register(vm)?;
     // The lazy creation of `GetCombatMusicManager` before `bcyl_tail`'s read (lane IMPL-COMBAT-MUSIC-AND-AFTER).
     crate::combat_music::register(vm)?;

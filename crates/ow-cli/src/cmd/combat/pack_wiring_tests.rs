@@ -121,11 +121,13 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
     let all = world.vm.native_shadows();
     let shadows: Vec<_> = all.iter().filter(|s| !shared_wrapper_shadow(s)).collect();
     assert!(shadows.is_empty(), "keys one pack bound and another gave up: {shadows:#?}");
-    // The allowance arms met here: the helper's #[track_caller] names the action skill file. `ResolveContext` is the
-    // combat world's own binding (lane IMPL-LINKS-5-13-14-TAIL), which both later packs give up, so it shows twice.
+    // The allowance arms met here: the helper's #[track_caller] names the action skill file. `ResolveContext` (lane
+    // IMPL-LINKS-5-13-14-TAIL) and `AddAttributeModifier` (lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER) are the combat
+    // world's own bindings, which both later packs give up, so each shows twice.
     let mut allowed: Vec<&str> = all.iter().filter(|s| shared_wrapper_shadow(s)).map(|s| s.key.as_str()).collect();
     allowed.sort_unstable();
     let mut want = vec![
+        ow_inventory::equip::natives::ADD_MODIFIER,
         ow_inventory::equip::natives::ADD_MODIFIER,
         super::super::ACTOR_TRACE_KEY,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
@@ -138,6 +140,11 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
         .filter(|s| s.key == ow_inventory::equip::natives::RESOLVE_CONTEXT)
         .all(|s| s.bound_by.replace('\\', "/").ends_with("ow-combat/src/links5_13_14.rs"));
     assert!(combat_bound, "the combat world binds ResolveContext first: {all:#?}");
+    let combat_add_bound = all
+        .iter()
+        .filter(|s| s.key == ow_inventory::equip::natives::ADD_MODIFIER)
+        .all(|s| s.bound_by.replace('\\', "/").ends_with("ow-combat/src/protection_timer.rs"));
+    assert!(combat_add_bound, "the combat world binds AddAttributeModifier first: {all:#?}");
     // The key answers with the kernel pack's rule: its declaration check, not a placeholder's NotRead.
     let class = world.vm.find_class("WillowGame.WillowPawn").unwrap();
     let pawn = world.vm.instantiate(class, "Pawn").unwrap();
