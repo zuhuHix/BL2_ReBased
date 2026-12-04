@@ -104,8 +104,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::default_physics::register(vm)?;
     crate::link34::register(vm)?;
     crate::links34_tail::register(vm)?;
-    // Lane IMPL-LINKS-5-13-14-TAIL: ClearDenStats, GetBalancedActorTypeIdentifier, the down telemetry call and
-    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 4, 7 and 8).
+    // Lane IMPL-LINKS-5-13-14-TAIL: GetBalancedActorTypeIdentifier, the down telemetry call and
+    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 7 and 8; ClearDenStats moved to `crate::reset_ai`).
     crate::links5_13_14::register(vm)?;
     // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER: the four protection-timer natives (NATIVE_DOWN_TIMERS.md).
     crate::protection_timer::register(vm)?;

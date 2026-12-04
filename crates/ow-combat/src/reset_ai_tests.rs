@@ -295,6 +295,10 @@ fn counters(vm: &Vm) -> (u64, u64, u64) {
 }
 
 fn fx(mode: ParityMode) -> Fx {
+    fx_with(mode, register)
+}
+
+fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let dir = temp_dir("fx");
     let (core_bytes, willow_bytes, aspect_bytes) = build_synthetic_packages();
     let files = [
@@ -576,7 +580,7 @@ fn fx(mode: ParityMode) -> Fx {
         Some(PropKind::Byte { enum_: None }),
     );
 
-    register(&mut vm).unwrap();
+    reg(&mut vm).unwrap();
 
     Fx {
         vm,
@@ -1602,4 +1606,76 @@ fn reset_ai_refuses_unresolved_interface_table_without_loading() {
     ));
     assert_eq!(counters(&vm), before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Production registration (`go_down::register`, without calling `reset_ai::register` directly) wires BOTH
+/// `WillowGameInfo.ResetAI` and `StatusEffectsComponent.ClearDenStats` without shadowing from `links5_13_14` or
+/// `bleed_natives`, and `EventData2` fixed-array `EventName` (`array_dim != 1`) is rejected as `VmError::Script`.
+#[test]
+fn go_down_register_wires_reset_ai_and_clear_den_stats_without_shadow() {
+    let mut x = fx_with(ParityMode::Off, crate::go_down::register);
+
+    // 1. `StatusEffectsComponent.ClearDenStats` through `go_down::register` decrements a live den on non-empty
+    //    `ActiveStatusEffects` (proving `links5_13_14` does not shadow `reset_ai`).
+    let ai = make(&mut x.vm, x.willow_ai_pawn, "ProdAI");
+    let mind = make(&mut x.vm, x.willow_mind, "ProdMind");
+    let sc = make(&mut x.vm, x.status_comp, "ProdSC");
+    let ignite = make(&mut x.vm, x.status_effect_def, "ProdIgnite");
+    set(&mut x.vm, ignite, "StatusEffectType", Value::Byte(1)).unwrap(); // STATUS_EFFECT_Ignite -> DenStat_OnFire (2)
+    set(&mut x.vm, mind, "PopulationOpportunityIndex", Value::Int(11)).unwrap();
+    set(&mut x.vm, ai, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut x.vm, sc, "Owner", Value::Object(Some(ai))).unwrap();
+    let eff_row = make_active_effect(&mut x, Some(ignite));
+    set(&mut x.vm, sc, "ActiveStatusEffects", Value::array(vec![eff_row])).unwrap();
+
+    let den = make(&mut x.vm, x.pop_den, "ProdDen");
+    set(&mut x.vm, den, "TrackedStat", Value::Byte(2)).unwrap(); // DenStat_OnFire
+    set(&mut x.vm, den, "StatValue", Value::Int(3)).unwrap();
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(11, den);
+
+    x.vm.call(x.f_clear_den_stats, Some(sc), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, den, "StatValue").unwrap(), Some(Value::Int(2)));
+
+    // 2. `WillowGameInfo.ResetAI` through `go_down::register` resets a damaged AI pawn.
+    let d2 = make_damaged_ai(&mut x, "ProdResetAI", false, true, false);
+    let gi = make(&mut x.vm, x.game_info, "ProdGI");
+    targetable_list(&mut x.vm).unwrap().borrow_mut().register(d2.pawn);
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, d2.hp, "CurrentValue").unwrap(), Some(Value::Float(100.0)));
+    assert_eq!(get(&mut x.vm, d2.pawn, "bInjured").unwrap(), Some(Value::Byte(0)));
+
+    // 3. Fixed-array `EventName` (`array_dim == 2`) in `BehaviorSequences.EventData2` refuses with `VmError::Script`.
+    let bad_ev_prop = decl_arr(&mut x.vm, "EventName", PropKind::Name, 2);
+    let bad_ev_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Test.BadEventData", None, vec![bad_ev_prop])
+        .unwrap();
+    let bad_seq_prop = decl(
+        &mut x.vm,
+        "EventData2",
+        PropKind::Array(Box::new(PropKind::Struct(bad_ev_sid))),
+    );
+    let bad_seq_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Test.BadSeq", None, vec![bad_seq_prop])
+        .unwrap();
+    let bad_prov_prop = decl(
+        &mut x.vm,
+        "BehaviorSequences",
+        PropKind::Array(Box::new(PropKind::Struct(bad_seq_sid))),
+    );
+    let bad_prov_cls = def_class(&mut x.vm, "Test.BadEventProvider", x.object, vec![bad_prov_prop]);
+    let bad_prov = make(&mut x.vm, bad_prov_cls, "BadProv");
+    let ev_val = x.vm.space.classes.struct_defaults(bad_ev_sid).unwrap();
+    let mut seq_val = x.vm.space.classes.struct_defaults(bad_seq_sid).unwrap();
+    if let Some(sv) = seq_val.struct_mut() {
+        sv.fields[0] = Value::array(vec![ev_val]);
+    }
+    set(&mut x.vm, bad_prov, "BehaviorSequences", Value::array(vec![seq_val])).unwrap();
+    let err = provider_has_on_reset(&x.vm, bad_prov, "test").unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error, got {err:?}");
 }

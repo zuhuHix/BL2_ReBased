@@ -8,8 +8,8 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-RESET-AI-AND-CLEAR-DEN-STAT
 **Every rule here is UNVERIFIED in the running game.** `ParityMode::Reference` stays completely unchanged.
 
 - **What was decided**, in `crates/ow-combat/src/reset_ai.rs` (registered in `ParityMode::Off`, keep-existing, called
-  from `go_down::register` ahead of `bleed_natives::register`, replacing `bleed_natives`'s `AiRegistry` stub for
-  `WillowGameInfo.ResetAI`):
+  from `go_down::register`, replacing `bleed_natives`'s `AiRegistry` stub for `WillowGameInfo.ResetAI` and removing
+  `links5_13_14::register`'s old empty-only `StatusEffectsComponent.ClearDenStats` binding so neither key is shadowed):
   - **`WillowGameInfo.ResetAI` and `IHealable` resets** (§2):
     - Walks the [`TargetableList`] VM service directly (reading an attached live `Engine.TargetableList`'s
       `FullTargetableList` array when present, else the harness entry list; never scanning `Actors::list()`).
@@ -47,9 +47,11 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-RESET-AI-AND-CLEAR-DEN-STAT
       checks `PopulationAspect.DenStatRemoved` residency and loaded event lookup via `find_loaded_event`, then commits
       decrements and `DenStatRemoved(Pawn)` dispatch on `Aspect` and `Aspects` in engine order (marking any escaping
       `NotYet` after partial writes via `ow_world::pools::after_partial_writes`).
-- **Tests (synthetic fixtures):** `crates/ow-combat/src/reset_ai_tests.rs` covers `#829` §5 `ResetAI` items 1–7 and
-  `ClearDenStats` items 1–7 on invented classes, plus unresolved interface-table refusal and Reference unchanged.
-- **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
-  `tools/decisions_index.py` (counts in the lane hand-back).
+- **Tests (synthetic fixtures):** 16 synthetic unit tests in `crates/ow-combat/src/reset_ai_tests.rs` covering `#829` §5
+  `ResetAI` items 1–7 and `ClearDenStats` items 1–7 on invented classes, unresolved interface-table refusal, production
+  `go_down::register` wiring without shadowing, fixed-array `EventData2.EventName` rejection, and Reference unchanged.
+- **Verified:** `cargo build --workspace -j 8` (0 warnings), `cargo test --workspace -j 8 --no-fail-fast` (4,254 passed,
+  0 failed, 59 ignored), `python tests/crate_edges_test.py` (19/19 OK), `tools/leak_gate.py` (0 errors, 0 warnings), and
+  `tools/decisions_index.py --check --baseline origin/main` (OK).
 - **Not verified:** everything in the running game.
 - **Sensitive files:** none.

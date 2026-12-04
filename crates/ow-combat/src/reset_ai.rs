@@ -961,6 +961,9 @@ fn event_struct_is_on_reset(
         let PropKind::Struct(ud_sid) = ud_decl.kind else {
             return Err(bad(what, "EventData2.UserData is not declared as a struct"));
         };
+        if ud_decl.array_dim != 1 {
+            return Err(bad(what, "EventData2.UserData is not declared as a scalar struct"));
+        }
         let ud_layout = vm
             .space
             .classes
@@ -983,9 +986,12 @@ fn struct_event_name_is_on_reset(
     let Some(en_name) = vm.space.names.find("EventName") else {
         return Ok(false);
     };
-    let Some((en_idx, _)) = layout.field(en_name) else {
+    let Some((en_idx, en_decl)) = layout.field(en_name) else {
         return Ok(false);
     };
+    if !matches!(en_decl.kind, PropKind::Name | PropKind::Str) || en_decl.array_dim != 1 {
+        return Err(bad(what, "EventName is not declared as a scalar name or string"));
+    }
     match fields.get(en_idx as usize) {
         Some(Value::Name(id)) => Ok(vm.space.names.text(*id).eq_ignore_ascii_case("OnReset")),
         Some(Value::Str(s)) => Ok(s.eq_ignore_ascii_case("OnReset")),
@@ -1218,8 +1224,12 @@ fn willow_pawn_remove_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value
     let Some(plan) = preflight_remove_all_status_effects(c.vm, me, is_ai, WHAT)? else {
         return Ok(Value::None);
     };
-    commit_clear_all_status_effects(c.vm, plan)?;
-    Ok(Value::None)
+    let entry_marks = marks(c.vm);
+    match commit_clear_all_status_effects(c.vm, plan) {
+        Ok(()) => Ok(Value::None),
+        Err(e) if marks(c.vm) != entry_marks => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) => Err(e),
+    }
 }
 
 fn willow_ai_pawn_remove_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -1229,8 +1239,12 @@ fn willow_ai_pawn_remove_all_status_effects(c: &mut NativeCall<'_>) -> Result<Va
     let Some(plan) = preflight_remove_all_status_effects(c.vm, me, true, WHAT)? else {
         return Ok(Value::None);
     };
-    commit_clear_all_status_effects(c.vm, plan)?;
-    Ok(Value::None)
+    let entry_marks = marks(c.vm);
+    match commit_clear_all_status_effects(c.vm, plan) {
+        Ok(()) => Ok(Value::None),
+        Err(e) if marks(c.vm) != entry_marks => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
