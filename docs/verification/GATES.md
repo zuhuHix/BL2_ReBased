@@ -161,8 +161,8 @@ double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONT
 single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter pass); and (5)
 `SkeletalMeshComponent.SetAnimTreeTemplate` (`AnimNodeSequence.StopCameraAnim`, pooled `AnimNodeSlot` registry passes
 1-2, no-op `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, `AnimTreePool`/duplication, `InitAnimTree(true)` +
-`Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Submits Hub rulings R1-R3. No code changed, so no measured number
-moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
+`Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Records approved Hub rulings R1-R3. No code changed, so no measured number
+moved. UNVERIFIED in game. Decision 2026-12-04-42.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /

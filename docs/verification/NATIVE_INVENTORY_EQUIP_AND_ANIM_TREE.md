@@ -1,7 +1,7 @@
 # Native rules for remaining `ow-inventory` equip, iterator, and anim-tree gaps (2026-12-04)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-INVENTORY-EQUIP-AND-ANIM-TREE` (docs only, clean
-room; decision `2026-12-04-NNN`, number pending from the hub). This note records our own-words reading of the remaining
+room; decision `2026-12-04-42`). This note records our own-words reading of the remaining
 unread native behaviour behind `NotYet` (`NotRead`) guards in `crates/ow-inventory/` (supporting Maya's weapons,
 equip/card flow, L3/L5 `InventoryActors`/`ItemActors`, and `SkeletalMeshComponent.SetAnimTreeTemplate`). No production
 code is edited in this lane; separate implementer lanes code the `ParityMode::Off` changes from this note alone.
@@ -132,7 +132,7 @@ Confirmed across both entry points:
 - Base `Engine.WillowInventory` and `Engine.Weapon` always return `None` from `GetInventoryDefinition()` and hit the
   exact same unguarded null dereference.
 
-No valid game result exists when `GetInventoryDefinition()` is `None` (Hub ruling R1 requested in section 9).
+No valid game result exists when `GetInventoryDefinition()` is `None` (approved Hub ruling R1 in section 9: `VmError::Script`).
 
 ### 3.3 `IAS-BASE-GRADE-CONTEXT` and `IAS-VALUE-CONTEXT`: exact evaluation contexts
 
@@ -191,7 +191,7 @@ deterministically:
   execute in wrapping two's-complement signed 32-bit integer arithmetic (no saturation, no trap).
 
 Whether `ParityMode::Off` reproduces the native wrapping / integer-indefinite results or retains `IAS-ROUNDING-RANGE`
-as a port restriction is submitted as Hub ruling R2 (section 9).
+is settled by approved Hub ruling R2 (section 9): Off matches native.
 
 ### 3.6 `IAS-RUNTIME-SKILL`: exact construction, enums, and class overrides
 
@@ -274,7 +274,7 @@ Confirmed unguarded in the native executable. `RecomputeNormalizedDamageValues` 
 `InstantHitDamageModifierStack` into `NormalizedInstantHitDamageModifierStack` as a plain array copy, then passes a
 pointer derived from the null `WeaponTypeDefinition` directly to the `AttributeInitializationData` evaluator, which
 dereferences it unconditionally (null-pointer crash). No valid game behaviour exists when `WeaponTypeDefinition` is
-`None` (Hub ruling R1 requested in section 9).
+`None` (approved Hub ruling R1 in section 9: `VmError::Script`).
 
 ### 4.2 Notifications and stack combine precision
 
@@ -351,7 +351,7 @@ Instruction-level inspection of the card sort and threshold filter corrects `NAT
   **NaN priority passes the filter** in the native executable and is appended to the card.
 
 Whether `ParityMode::Off` reproduces this exact NaN behaviour or retains `UNORDERED` as a port restriction is submitted
-as Hub ruling R3 (section 9).
+is settled by approved Hub ruling R3 (section 9): Off matches native.
 
 ### 5.4 `REMAP_CONTEXT`: exact default context and remap arithmetic
 
@@ -612,25 +612,19 @@ None of the rules above have been confirmed in the running game (no live session
    `AnimTreeUpdated`), `bForceNonThreadedSkelUpdate` clearing, and `AnimNodeSlot` pooled sequence reset on template
    swap.
 
-## 9. Open items and Hub rulings requested
+## 9. Settled Hub rulings (2026-12-04, decision `2026-12-04-42`)
 
-No unread native gaps remain in the five scoped areas of `crates/ow-inventory/`. Three policy questions are submitted
-for Hub ruling before implementer lanes land:
+No unread native gaps remain in the five scoped areas of `crates/ow-inventory/`. All three rulings below are approved
+for `ParityMode::Off` only (`ParityMode::Reference` unchanged; every rule remains **UNVERIFIED** in game):
 
-- **R1 (unguarded null definitions — `slots.rs` `IAS-NO-DEFINITION` and `value.rs` `WeaponTypeDefinition == None`):**
-  In the native executable, `InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` with
-  `GetInventoryDefinition() == None` (including base `WillowInventory` and `Engine.Weapon`) and
-  `RecomputeNormalizedDamageValues` with `WeaponTypeDefinition == None` dereference null unguarded (crash). Should
-  `ParityMode::Off` retain typed `NotYet` refusals for these invalid states, or classify them as `VmError::Script`
-  data errors (matching other schema/null-object violations)?
-- **R2 (integer wrap and float-to-int indefinite — `slots.rs` `IAS-ROUNDING-RANGE` and `card.rs` `RANGE`):**
-  In the native executable, grade arithmetic wraps in 32-bit two's-complement, and out-of-range / NaN / infinite
-  float-to-int conversions produce the signed 32-bit indefinite value `-2147483648` (shifted right by 1 to
-  `-1073741824`, negated to `+1073741824` in card rounding mode 3). Should `ParityMode::Off` reproduce the exact native
-  wrap and integer-indefinite values (retiring `IAS-ROUNDING-RANGE` and `RANGE`), or retain them as explicit port
-  restrictions?
-- **R3 (NaN card priority — `card.rs` `UNORDERED`):**
-  Instruction-level NaN behaviour in `CacheWeaponCard`'s sort and threshold filter is now settled (left cursor skips
-  NaN, right cursor stops at NaN, selection sort keeps initial NaN as `low`, and `0.0001 > double(priority)` passes
-  NaN). Should `ParityMode::Off` reproduce that exact native NaN behaviour (retiring `UNORDERED`), or keep `UNORDERED`
-  as a port restriction?
+- **R1 (unguarded null definitions, `slots.rs` `IAS-NO-DEFINITION` and `value.rs` `WeaponTypeDefinition == None`):**
+  **Approved: `VmError::Script` data error before any write.** Native dereferences null unguarded (crash); Off retires
+  `NotRead` and returns `VmError::Script` (never emulates a crash or invents a silent zero).
+- **R2 (integer wrap and float-to-int indefinite, `slots.rs` `IAS-ROUNDING-RANGE` and `card.rs` `RANGE`):**
+  **Approved: match native in Off.** Off reproduces 32-bit two's-complement grade wrap and the x86 float-to-int
+  indefinite value `-2147483648` (`>> 1 = -1073741824`, negated to `+1073741824` in card rounding mode 3), retiring
+  `IAS-ROUNDING-RANGE` and `RANGE` in Off.
+- **R3 (NaN card priority, `card.rs` `UNORDERED`):**
+  **Approved: match native in Off.** Off reproduces the native NaN sort (left cursor skips NaN, right cursor stops at
+  NaN, selection sort keeps initial NaN as `low`) and `0.0001 > double(priority)` filter (passes NaN), retiring
+  `UNORDERED` in Off.

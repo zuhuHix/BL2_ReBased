@@ -80,7 +80,13 @@ confirmation checks in
 
 - Closes all remaining `NotRead` native analysis gaps across `crates/ow-inventory/` without changing production code or
   `ParityMode::Reference`.
-- Submits three policy questions (Hub rulings R1–R3 in section 9 of the note) on unguarded null definitions, native
-  integer wrap / float-to-int indefinite values, and NaN weapon-card priority handling.
+- **Hub rulings approved (2026-12-04, Off only, Reference unchanged, UNVERIFIED in game):**
+  - **R1 (unguarded null definitions):** classify `IAS-NO-DEFINITION` (`GetInventoryDefinition() == None`) and
+    `WeaponTypeDefinition == None` in `RecomputeNormalizedDamageValues` as `VmError::Script` data errors before any
+    write (retiring `NotRead`; never emulate a null-dereference crash or silent zero).
+  - **R2 (integer wrap and float-to-int indefinite):** match native 32-bit two's-complement wrap and x86 float-to-int
+    indefinite (`-2147483648 >> 1 = -1073741824`, `+1073741824` in mode 3) in Off.
+  - **R3 (NaN card priority):** match native NaN sort (left cursor skips NaN, right cursor stops, selection sort keeps
+    initial NaN as `low`) and `0.0001` threshold filter (passes NaN) in Off.
 - Every rule remains **UNVERIFIED** in the running game until checked with live `bl-sdk` sessions per section 8 of the
   note.
