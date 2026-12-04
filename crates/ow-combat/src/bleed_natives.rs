@@ -17,7 +17,7 @@
 //!   collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with
 //!   typed `NotRead` whenever geometry is held or the setting is off. Never applies to `Actor.SetLocation`.
 //! - [`AiRegistry`]: the registered AI list checked directly by `WillowGameInfo.ResetAI` (never a live-actor scan).
-//!   Empty or absent -> no-op; non-empty -> typed `NotRead`.
+//!   Explicitly installed and empty -> no-op; absent (unknown membership) or non-empty -> typed `NotRead`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -618,24 +618,7 @@ fn is_local_controller(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if net_mode_matches(c.vm, world, "NM_Standalone", WHAT)? {
         return Ok(Value::Bool(true));
     }
-    let (class, state) = {
-        let x = c.vm.space.heap.get(me)?;
-        (x.class, x.state)
-    };
-    let Some(f) = c.vm.find_method(class, "IsLocalPlayerController", state)? else {
-        return Err(bad(
-            WHAT,
-            format!("{} declares no IsLocalPlayerController", path_of(c.vm, me)),
-        ));
-    };
-    let r = c.call_script(f, Some(me), Vec::new())?;
-    match r.ret {
-        Value::Bool(b) => Ok(Value::Bool(b)),
-        other => Err(bad(
-            WHAT,
-            format!("IsLocalPlayerController returned {}, not a bool", other.kind_name()),
-        )),
-    }
+    Ok(Value::Bool(ow_world::world::is_local_player(c.vm, me)?))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -691,8 +674,8 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         )
         .into());
     }
-    let has_event = match ow_vm::states::find_loaded_event(c.vm, me, "CollisionChanged")? {
-        Some(f) => f.is_some(),
+    let event_fn = match ow_vm::states::find_loaded_event(c.vm, me, "CollisionChanged")? {
+        Some(f) => f,
         None => {
             return Err(NotYet::not_read(
                 "Actor.SetCollision: the code of CollisionChanged is not loaded",
@@ -709,8 +692,8 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let outcome = (|| -> Result<(), VmError> {
         c.vm.space.write(me, PropAddr::scalar(p_block), Value::Bool(new_block))?;
         c.vm.space.write(me, PropAddr::scalar(p_ignore), Value::Bool(new_ignore))?;
-        if has_event {
-            ow_world::actors::send_event(c.vm, me, "CollisionChanged", Vec::new())?;
+        if let Some(f) = event_fn {
+            c.vm.call(f, Some(me), Vec::new())?;
         }
         c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
         Ok(())
@@ -732,21 +715,31 @@ fn is_using_vehicle_ex(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     resident(c.vm, me)?;
     let (_, pawn) = read_obj(c.vm, me, "Pawn", WHAT)?;
 
-    let check_driven = if !c.has(0) {
-        false
-    } else {
-        match c.arg(0)? {
-            Value::None => false,
-            Value::Bool(b) => *b,
-            Value::Byte(b) => *b != 0,
-            other => {
-                return Err(bad(
-                    WHAT,
-                    format!("argument 0 holds {}, not a bool", other.kind_name()),
-                ));
-            }
+    if !c.has(0) {
+        return Err(bad(WHAT, "missing bCheckDrivenVehicle argument"));
+    }
+    let check_driven = match c.arg(0)? {
+        Value::Bool(b) => *b,
+        Value::Byte(b) => *b != 0,
+        other => {
+            return Err(bad(
+                WHAT,
+                format!("argument 0 holds {}, not a bool", other.kind_name()),
+            ));
         }
     };
+
+    let out_param = c
+        .vm
+        .function(c.function)
+        .and_then(|f| f.params.get(1))
+        .ok_or_else(|| bad(WHAT, "function declares no out Vehicle parameter at index 1"))?;
+    if !out_param.is_out() || !matches!(out_param.kind, PropKind::Object { .. }) || out_param.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            "parameter 1 (Vehicle) must be declared as a scalar out object",
+        ));
+    }
 
     c.check_out(1, &Value::Object(None))
         .map_err(|e| bad(WHAT, format!("out Vehicle check failed: {e}")))?;
@@ -883,7 +876,7 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
     if base.is_some() {
         return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), RECORD).into());
     }
-    if attached.iter().any(Option::is_some) {
+    if !attached.is_empty() {
         return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
     }
 
@@ -1033,7 +1026,7 @@ fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Bool(true));
     }
     let rigid_or_interp = physics_is_rigid_or_interpolating(c.vm, &phys_decl, phys_byte, WHAT)?;
-    if attached.iter().any(Option::is_some) || (b_collide_actors && (rigid_or_interp || b_collide_encroacher)) {
+    if !attached.is_empty() || (b_collide_actors && (rigid_or_interp || b_collide_encroacher)) {
         return Err(NotYet::not_read(
             "Actor.SetRotation: attached actors or encroacher collision",
             RECORD,
@@ -1067,7 +1060,11 @@ fn reset_ai(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
     let Some(registry) = c.vm.service::<AiRegistry>() else {
-        return Ok(Value::None);
+        return Err(NotYet::not_read(
+            "WillowGameInfo.ResetAI: registered AI membership is unknown (no AiRegistry service installed)",
+            RECORD,
+        )
+        .into());
     };
     let empty = registry
         .try_borrow()
@@ -1136,17 +1133,19 @@ fn value_is_empty(vm: &Vm, v: &Value) -> bool {
 
 fn holstered_slots_all_empty(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
-    if d.array_dim > 1 {
-        for i in 0..d.array_dim {
-            let v = vm.space.read(o, PropAddr::element(p, i as u32))?;
-            if !value_is_empty(vm, v) {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
+    if d.array_dim != 3 {
+        return Err(bad(
+            what,
+            format!("{name} must be declared as a 3-entry fixed array (array_dim == 3), found {}", d.array_dim),
+        ));
     }
-    let v = vm.space.read(o, PropAddr::scalar(p))?;
-    Ok(value_is_empty(vm, v))
+    for i in 0..3 {
+        let v = vm.space.read(o, PropAddr::element(p, i))?;
+        if !value_is_empty(vm, v) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
