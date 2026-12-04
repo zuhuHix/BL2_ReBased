@@ -314,8 +314,10 @@ timers as absolute times from the cast; an early target kill shortens the end to
 - **Edge cases:** an unknown number does nothing.
 - **Implementer checklist:** skill-level events 0 and 1 are delivered to that skill's provider with the instigator as the one
   parameter; events 23 and 24 carry (instigator, action-skill target).
-- **Open:** events 4 to 9, 11 to 16 response filters (only the shape was read), and which cases of 10 to 42 beyond those named
-  have handlers.
+- **Open:** events 4 to 9, 11 to 16 response filters (only the shape was read), and which cases of 10 to 42 beyond
+  those named have handlers. Read since (`KillEvents` / `DamageEvents` filters, `NotifySkillDamagedEvent`, and FIFO
+  empty-delegate drain):
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.
 
 ## 9. The `ActionSkill` event natives (native, behavior-event senders)
 
@@ -403,7 +405,10 @@ Reload abort and the weapon-busy state are not in this list; they come from the 
 - **Constants:** none (Phaselock: Duration 120).
 - **Implementer checklist:** the 120 s limit exists but is shadowed by the actor's schedule (ends at 6.7 s); keep it as a
   backstop, with the want-to-deactivate / blocked handshake, so a blocking subclass would be honoured.
-- **Open:** per-frame reset of the "wants to deactivate" flag when the skill is re-activated.
+- **Open:** per-frame reset of the "wants to deactivate" flag when the skill is re-activated. Read since (with the
+  `CachedActionSkill == None` skip correction and the `WillowHUDGFxMovie.UpdateActionSkill` caller of
+  `ActionSkillCooldownComplete`):
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4.
 
 ### 12b. Cast special move blocks weapon actions (script; resolves "why the reload aborts")
 `Phaselock_1st3rd_SM` and `Phaselock_Fizzle_1st3rd_SM` are `SpecialMove_FirstAndThirdPersonAnimation` data with

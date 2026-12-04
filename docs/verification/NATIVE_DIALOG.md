@@ -117,8 +117,10 @@ G4 (AI hold tokens, pawn helpers), G5 (echo HUD, subtitles), C1 (mission tracker
 - **Pool:** the manager keeps `EventDataPool` (initial size 5, from the ini key `DialogEventDataPoolSize` in section
   `GearboxDialog`). The first pooled data that is not active is reset, bound to the event, and its `UseCount` incremented
   (20-bit wrap); if all are active a new one is created and appended.
-- **Implementer checklist:** the last enabled matching entry wins; the chain runs inside the call; return value is the data
-  even when nothing started; `UseCount` increments on reuse.
+- **Implementer checklist:** the last enabled matching entry wins (read since: exact match returns early, ancestor
+  match keeps scanning, and `WillowDialogManager` inherits `TriggerGroupEvent` directly:
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 3); the
+  chain runs inside the call; return value is the data even when nothing started; `UseCount` increments on reuse.
 
 ## Graph flow: node outputs and the Activate natives
 - **ActivateOutput(n)** (node): if output `n` has a direct link in the node's own link list, its first target is activated.
