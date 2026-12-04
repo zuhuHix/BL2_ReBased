@@ -44,6 +44,19 @@ Docs only: no code, no dependency, and no bounds check changed.
     matching skills and non-empty deferred queues with typed `NotRead` / `NotPorted` before any write; writing
     `bAllowSkillActivation` true on the supported empty path), letting link 13 advance to `ResolveContext` and
     `AddAttributeModifier`;
-  - **needs the hub:** confirm the three logged harness joins in `MissionScript::new`, `hit::spawn_player` and
-    `spawn_enemy`'s adopt as Off harness inputs.
+  - **harness joins:** approved by the hub ruling below (2026-12-04).
 - **Hub ruling (2026-12-04):** approved the three logged Off-only harness joins (`MissionScript::new`, `hit::spawn_player`, `spawn_enemy` adopt) as harness inputs, using the shared write-free/load-free preflighted join helper in `ow-world` (UNVERIFIED, Reference unchanged).
+- **Review r1 (#823):**
+  - the join preflight checks the placed `WorldInfo` holder's residency before treating a missing `ControllerList` as a
+    no-op, and dry-runs both exact writes (`NextController` and `ControllerList`) through `Heap::check_write_in` before
+    either commit (`VmError::Script` on incompatible declarations);
+  - `WorldController` and `ControllerPool` Off handlers (PR #824) are an explicit prerequisite for drop-weight
+    evaluation, tested through production combat-world `WorldQuery` registration (`query.rs` `engine_query`);
+  - `player:` and `spawn:` caller boundaries (`run.rs`) use counted-write `WriteMark` handling preserving refusal kind
+    and record so a `NotRead` latches `Run`'s sticky stop; `MissionScript::new` keeps its discard-on-failure contract;
+  - caller scope is explicit across `MissionScript::new`'s three callers (`cmd/combat.rs`, `cmd/mission.rs`,
+    `FireMissionSlice::new`) and the map route's shared `player:` / `spawn:` steps;
+  - `NotifySkillEvent` specifies argument 4 (`Pipeline`) VM optional/null representation, requires struct-array
+    declaration and stored-kind checks (plus `bAllowSkillActivation` write dry-run) before committing, and reconciles
+    `NATIVE_ACTION_SKILL.md`'s parameter count and direct script `ActivateSkill` call;
+  - open question 4 and this file's harness-join bullet now cite the recorded 2026-12-04 hub ruling.

@@ -287,8 +287,11 @@ timers as absolute times from the cast; an early target kill shortens the end to
 
 ## 8. `Skill.NotifySkillEvent` and `SkillEffectManager.NotifySkillEvent` (native)
 
-- **Signature:** `(ESkillEventType event, Controller instigator, ...)` and the skill's own variant without the instigator
-  filter; up to five trailing optional arguments (damage data, an object, an extra object).
+- **Signature:** `(ESkillEventType EventType, Controller EventInstigator, Object EventRecipient, optional
+  class<DamageType> DamageSource, optional DamagePipeline Pipeline, optional Object ContextObject)` on
+  `SkillEffectManager` (six parameters: four trailing after instigator, three optional; `Pipeline` is the damage-data
+  argument), and the skill's own five-parameter variant without `EventInstigator` (corrected 2026-12-04,
+  NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5).
 - **Manager version does:** clear a "dirty" bit, then for every active skill whose instigator is the given controller and whose
   definition exists, call the skill's own `NotifySkillEvent` with the same event; finally a trailing bookkeeping call.
   (Read since, 2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5: the "dirty" bit is
@@ -304,7 +307,9 @@ timers as absolute times from the cast; an early target kill shortens the end to
   the definition's `EventResponses` list and fire one event per response of the matching kind that passes its target-criteria
   filter. Events 4 to 9, 10, 12, 13, 15 to 22, 25 to 42 each have their own handler (or are ignored); only the shapes were
   seen, not each name.
-- **Calls into script:** none directly; the behavior kernel runs the linked behaviors.
+- **Calls into script:** none directly from `Skill.NotifySkillEvent` (the behavior kernel runs the linked behaviors);
+  `SkillEffectManager.NotifySkillEvent`'s trailing step calls script `ActivateSkill` directly while draining
+  `DeferredSkillActivationList` (read since, 2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5).
 - **Constants:** none.
 - **Edge cases:** an unknown number does nothing.
 - **Implementer checklist:** skill-level events 0 and 1 are delivered to that skill's provider with the instigator as the one
