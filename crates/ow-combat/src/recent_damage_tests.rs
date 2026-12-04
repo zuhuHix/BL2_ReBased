@@ -53,7 +53,7 @@ fn fx_in(mode: ParityMode) -> Fx {
     let actor = vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
 
     // Controllers.
-    let ctrl_props = vec![decl(&mut vm, "Pawn", o.clone())];
+    let ctrl_props = vec![decl(&mut vm, "bIsPlayer", PropKind::Bool), decl(&mut vm, "Pawn", o.clone())];
     let controller = vm.space.classes.define("Engine.Controller", Some(actor), ctrl_props).unwrap();
     let player_ctrl = vm.space.classes.define("Engine.PlayerController", Some(controller), vec![]).unwrap();
     let wpc = vm.space.classes.define("WillowGame.WillowPlayerController", Some(player_ctrl), vec![]).unwrap();
@@ -151,12 +151,14 @@ fn fx_in(mode: ParityMode) -> Fx {
         .define_struct("GearboxFramework.AttributeInitializationData", None, init_props)
         .unwrap();
     let dt_props = vec![
-        decl(&mut vm, "ShieldDamageModifier", PropKind::Struct(init_data)),
         decl(&mut vm, "FleshDamageModifier", PropKind::Struct(init_data)),
         decl(&mut vm, "CharacterDamageTypeModifierAttribute", o.clone()),
     ];
     let dt_cls = vm.space.classes.define("Engine.DamageTypeDefinition", Some(object), dt_props).unwrap();
-    let wdt_props = vec![decl(&mut vm, "DamageType", byte.clone())];
+    let wdt_props = vec![
+        decl(&mut vm, "ShieldDamageModifier", PropKind::Struct(init_data)),
+        decl(&mut vm, "DamageType", byte.clone()),
+    ];
     vm.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dt_cls), wdt_props).unwrap();
     let gdef_props = vec![decl(&mut vm, "GlobalAIDamageScale", PropKind::Struct(init_data))];
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), gdef_props).unwrap();
@@ -299,13 +301,12 @@ impl Fx {
         self.set(dt, "FleshDamageModifier", init);
         dt
     }
-    fn base_damage_type(&mut self, shield_mult: f32) -> ObjRef {
+    fn base_damage_type(&mut self) -> ObjRef {
         let dt = self.make("Engine.DamageTypeDefinition");
         let init = Value::structure(
             self.init_data,
-            vec![Value::Float(shield_mult), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+            vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)],
         );
-        self.set(dt, "ShieldDamageModifier", init.clone());
         self.set(dt, "FleshDamageModifier", init);
         dt
     }
@@ -654,9 +655,10 @@ fn shield_stage_updates_recent_damage_and_severity_on_ai_hit() {
     assert_eq!(crate::hit::access::field(&x.vm, &res.ret, "DamageSeverityPercent"), Some(Value::Float(0.1)));
     assert_eq!(crate::hit::access::field(&x.vm, &res.ret, "FinalDamage"), Some(Value::Float(0.0)));
 
-    // Review r1 of #834 (finding 2): base `Engine.DamageTypeDefinition` (not `WillowGame.WillowDamageTypeDefinition`)
-    // absorbs shield and computes severity, but produces `WillowDamageTypeDef == None` so `RecentDamage` is untouched.
-    let base_dt = x.base_damage_type(1.0);
+    // Review r1/r2 of #834: base `Engine.DamageTypeDefinition` (no `ShieldDamageModifier`, not
+    // `WillowGame.WillowDamageTypeDefinition`) absorbs shield with factor 1.0 and computes severity, but produces
+    // `WillowDamageTypeDef == None` so `RecentDamage` is untouched.
+    let base_dt = x.base_damage_type();
     x.set(pipe, "DamageTypeDef", Value::Object(Some(base_dt)));
     let res_base = x
         .vm
@@ -823,12 +825,24 @@ fn shield_stage_resist_threshold_order_actual_delta_and_severity_schema() {
     commit_shield(&mut x.vm, &plan2).unwrap();
     assert_eq!(&x.vm.log[log2..], &[HEADLESS_NOTIFY_LINE]);
 
-    // 4. Base `Engine.DamageTypeDefinition` with factor 0.0 (< threshold 0.8): skips resist notify (and RecentDamage).
-    let base_zero = x.base_damage_type(0.0);
-    let plan_base = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(base_zero), 20.0)
+    // 4. Review r2 of #834: base `Engine.DamageTypeDefinition` (no `ShieldDamageModifier` declared) uses factor 1.0,
+    // absorbs 20.0, and skips both resist notify (even with threshold 2.0 > 1.0) and `RecentDamage`.
+    x.set(pool, "CurrentValue", Value::Float(100.0));
+    x.set(victim, "RecentDamage", x.tracker_val(5.0, 2.0, 3.0));
+    x.set(pipe, "ResistDamageReductionThreshold", Value::Float(2.0));
+    let base_dt = x.base_damage_type();
+    let log3 = x.vm.log.len();
+    let plan_base = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(base_dt), 20.0)
         .unwrap()
         .unwrap();
-    assert_eq!((plan_base.resist_notify, plan_base.absorb_notify), (NotifyAction::None, NotifyAction::None));
+    assert_eq!((plan_base.absorbed, plan_base.dealt, plan_base.carry), (20.0, 20.0, 0.0));
+    assert!(plan_base.recent_damage.is_none());
+    assert_eq!((plan_base.resist_notify, plan_base.absorb_notify), (NotifyAction::None, NotifyAction::HeadlessHudNoOp));
+    commit_shield(&mut x.vm, &plan_base).unwrap();
+    assert_eq!(&x.vm.log[log3..], &[HEADLESS_NOTIFY_LINE]);
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(80.0));
+    assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(5.0, 2.0, 3.0));
+    x.set(pipe, "ResistDamageReductionThreshold", Value::Float(0.8));
 
     // 5. Actual shield delta `S_before - S_after` (finding 4):
     // 5a. Floating-point rounding back to `S_before`: 1e8 - 1.0 == 1e8 in f32 -> dealt == 0.0 -> no severity/RecentDamage/notify.
@@ -945,6 +959,42 @@ fn shield_stage_resist_threshold_order_actual_delta_and_severity_schema() {
         );
         assert_eq!(x.get(pool, "CurrentValue"), Value::Float(100.0), "{tag}: shield pool untouched");
         assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(5.0, 2.0, 3.0), "{tag}: RecentDamage untouched");
+    }
+
+    // 7. Review r2 of #834: `WillowDamagePipeline.ResistDamageReductionThreshold` rejects fixed arrays, non-float
+    // declarations, and non-finite values with `VmError::Script` and zero writes.
+    x.set(pool, "CurrentValue", Value::Float(100.0));
+    x.set(victim, "RecentDamage", x.tracker_val(5.0, 2.0, 3.0));
+    for (tag, thresh_decl) in [
+        ("ArrayThresh", decl(&mut x.vm, "ResistDamageReductionThreshold", PropKind::Float).with_array_dim(2)),
+        ("IntThresh", decl(&mut x.vm, "ResistDamageReductionThreshold", PropKind::Int)),
+    ] {
+        let p_cls = x
+            .vm
+            .space
+            .classes
+            .define(&format!("Test.{tag}Pipeline"), Some(object), vec![thresh_decl])
+            .unwrap();
+        let bad_pipe = x.vm.space.alloc(p_cls, tag, None, Origin::Runtime).unwrap();
+        let before = x.marks();
+        let err = plan_shield(&mut x.vm, Some(bad_pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_one), 10.0)
+            .unwrap_err();
+        assert!(
+            matches!(&err, VmError::Script { message, .. } if message.contains("ResistDamageReductionThreshold")),
+            "{tag}: expected ResistDamageReductionThreshold script error, got {err:?}"
+        );
+        assert_eq!(x.marks(), before, "{tag}: zero writes");
+    }
+    for bad_thresh in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        x.set(pipe, "ResistDamageReductionThreshold", Value::Float(bad_thresh));
+        let before = x.marks();
+        let err = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt_one), 10.0)
+            .unwrap_err();
+        assert!(
+            matches!(&err, VmError::Script { message, .. } if message.contains("ResistDamageReductionThreshold")),
+            "threshold {bad_thresh}: expected ResistDamageReductionThreshold script error, got {err:?}"
+        );
+        assert_eq!(x.marks(), before, "threshold {bad_thresh}: zero writes");
     }
 }
 
