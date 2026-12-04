@@ -40,6 +40,9 @@ struct Env {
     damage_type: ClassId,
     dialog: ClassId,
     event_data: ClassId,
+    prim_comp: ClassId,
+    comp_data_sid: StructId,
+    union_sid: StructId,
     data_set: StructId,
 }
 
@@ -92,7 +95,26 @@ fn env(mode: ParityMode) -> Env {
     ]);
     let game_info = vm.find_class("WillowGame.WillowGameInfo").unwrap();
     let pawn = class(&mut vm, "Engine.Pawn", actor, &[("Controller", o.clone()), ("DrivenVehicle", o.clone())]);
-    let data = decl(&mut vm, "Data", PropKind::Array(Box::new(PropKind::Int)));
+    let prim_comp = class(&mut vm, "Engine.PrimitiveComponent", object, &[
+        ("CastShadow", PropKind::Bool),
+        ("bCastDynamicShadow", PropKind::Bool),
+    ]);
+    let cd_fields = vec![decl(&mut vm, "Component", o.clone())];
+    let comp_data_sid = vm
+        .space
+        .classes
+        .define_struct("Engine.IInstanceData.ComponentData", None, cd_fields)
+        .unwrap();
+    let union_fields = vec![
+        decl(&mut vm, "BodyCompositionIndex", PropKind::Int),
+        decl(&mut vm, "ComponentData", PropKind::Struct(comp_data_sid)),
+    ];
+    let union_sid = vm
+        .space
+        .classes
+        .define_struct("Engine.IInstanceData.InstanceDataUnion", None, union_fields)
+        .unwrap();
+    let data = decl(&mut vm, "Data", PropKind::Array(Box::new(PropKind::Struct(union_sid))));
     let data_set = vm.space.classes.define_struct("Engine.IInstanceData.InstanceDataSet", None, vec![data]).unwrap();
     let willow_pawn = class(&mut vm, "WillowGame.WillowPawn", pawn, &[
         ("bGibbed", PropKind::Bool),
@@ -126,6 +148,9 @@ fn env(mode: ParityMode) -> Env {
         damage_type,
         dialog,
         event_data,
+        prim_comp,
+        comp_data_sid,
+        union_sid,
         data_set,
     }
 }
@@ -324,17 +349,133 @@ fn the_small_getters() {
     assert_eq!(e.vm.call(vehicles, Some(g), vec![]).unwrap().ret, Value::Object(Some(m)));
 }
 
-/// Section 4.4.
+/// Section 4.4 & `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §4 (Option A, decision `2026-12-04-19` extending `2026-12-04-05`).
 #[test]
 fn shadow_casting_does_nothing_without_instance_data() {
+    use ow_vm::api::NativePack;
     let mut e = env(ParityMode::Off);
-    let f = native(&mut e.vm, "WillowGame.WillowPlayerPawn.SetShadowCasting", e.player_pawn, &[("bCast", PropKind::Bool, 0)], None);
-    super::register(&mut e.vm).unwrap();
+    let f = native(&mut e.vm, "WillowGame.WillowPlayerPawn.SetShadowCasting", e.player_pawn, &[("Value", PropKind::Bool, 0)], None);
+    crate::hit::Pack.register(&mut e.vm).unwrap();
     let p = make(&mut e.vm, e.player_pawn, "Maya_2");
+    // Empty InstanceDataState.Data -> exact no-op even with HeadlessPresentation OFF.
+    let w0 = e.vm.space.heap.committed_writes();
     assert_eq!(e.vm.call(f, Some(p), vec![Value::Bool(true)]).unwrap().ret, Value::None);
-    let filled = Value::structure(e.data_set, vec![Value::array(vec![Value::Int(5)])]);
+    assert_eq!(e.vm.space.heap.committed_writes(), w0);
+    assert!(e.vm.log.is_empty());
+
+    let entry = |e: &Env, body_idx: i32, comp: Option<ObjRef>| {
+        let cd = Value::structure(e.comp_data_sid, vec![Value::Object(comp)]);
+        Value::structure(e.union_sid, vec![Value::Int(body_idx), cd])
+    };
+    let mesh_sub = class(&mut e.vm, "Toy.SkeletalPartComponent", e.prim_comp, &[]);
+    let non_prim_cls = class(&mut e.vm, "Engine.ActorComponent", e.object, &[]);
+    let prim_a = make(&mut e.vm, e.prim_comp, "PrimA");
+    let prim_b = make(&mut e.vm, mesh_sub, "PrimB");
+    let prim_zero = make(&mut e.vm, e.prim_comp, "PrimZero");
+    let non_prim = make(&mut e.vm, non_prim_cls, "ActorComp");
+    for c in [prim_a, prim_b, prim_zero] {
+        set(&mut e.vm, c, "CastShadow", Value::Bool(true)).unwrap();
+        set(&mut e.vm, c, "bCastDynamicShadow", Value::Bool(true)).unwrap();
+    }
+
+    // Only BodyCompositionIndex == 0, None, or non-PrimitiveComponent entries -> exact no-op even with HeadlessPresentation OFF!
+    let skip_only = Value::structure(
+        e.data_set,
+        vec![Value::array(vec![
+            entry(&e, 0, Some(prim_zero)),
+            entry(&e, 1, None),
+            entry(&e, 2, Some(non_prim)),
+        ])],
+    );
+    set(&mut e.vm, p, "InstanceDataState", skip_only).unwrap();
+    let w1 = e.vm.space.heap.committed_writes();
+    assert_eq!(e.vm.call(f, Some(p), vec![Value::Bool(false)]).unwrap().ret, Value::None);
+    assert_eq!(e.vm.space.heap.committed_writes(), w1);
+    assert_eq!(crate::hit::access::get(&mut e.vm, prim_zero, "CastShadow").unwrap(), Some(Value::Bool(true)));
+    assert!(e.vm.log.is_empty());
+
+    // Matching PrimitiveComponent entries with HeadlessPresentation OFF -> NotPorted before any write!
+    let filled = Value::structure(
+        e.data_set,
+        vec![Value::array(vec![
+            entry(&e, 0, Some(prim_zero)),
+            entry(&e, 1, Some(prim_a)),
+            entry(&e, 2, Some(non_prim)),
+            entry(&e, 3, Some(prim_b)),
+        ])],
+    );
     set(&mut e.vm, p, "InstanceDataState", filled).unwrap();
-    assert!(not_read(&e.vm.call(f, Some(p), vec![Value::Bool(true)]).unwrap_err()));
+    let w2 = e.vm.space.heap.committed_writes();
+    let err = e.vm.call(f, Some(p), vec![Value::Bool(false)]).unwrap_err();
+    match err {
+        VmError::NotYet(ref n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what, super::SET_SHADOW_CASTING_REATTACH);
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
+    assert_eq!(e.vm.space.heap.committed_writes(), w2);
+    assert_eq!(crate::hit::access::get(&mut e.vm, prim_a, "CastShadow").unwrap(), Some(Value::Bool(true)));
+    assert!(e.vm.log.is_empty());
+
+    // Enable HeadlessPresentation (hub ruling 2026-12-04-19 extending 2026-12-04-05) -> writes CastShadow and
+    // bCastDynamicShadow on matching PrimitiveComponent entries, leaves BodyCompositionIndex == 0 untouched, logs once!
+    crate::bleed_natives::enable_headless_presentation(&mut e.vm).unwrap();
+    e.vm.log.clear();
+    assert_eq!(e.vm.call(f, Some(p), vec![Value::Bool(false)]).unwrap().ret, Value::None);
+    for c in [prim_a, prim_b] {
+        assert_eq!(crate::hit::access::get(&mut e.vm, c, "CastShadow").unwrap(), Some(Value::Bool(false)));
+        assert_eq!(crate::hit::access::get(&mut e.vm, c, "bCastDynamicShadow").unwrap(), Some(Value::Bool(false)));
+    }
+    assert_eq!(crate::hit::access::get(&mut e.vm, prim_zero, "CastShadow").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(crate::hit::access::get(&mut e.vm, prim_zero, "bCastDynamicShadow").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(e.vm.log, vec![super::SET_SHADOW_CASTING_HEADLESS_LINE.to_string()]);
+
+    // Toggle back to true cleanly.
+    assert_eq!(e.vm.call(f, Some(p), vec![Value::Bool(true)]).unwrap().ret, Value::None);
+    for c in [prim_a, prim_b] {
+        assert_eq!(crate::hit::access::get(&mut e.vm, c, "CastShadow").unwrap(), Some(Value::Bool(true)));
+        assert_eq!(crate::hit::access::get(&mut e.vm, c, "bCastDynamicShadow").unwrap(), Some(Value::Bool(true)));
+    }
+
+    // Cold/slotless PrimitiveComponent -> NotRead with zero writes even with HeadlessPresentation ON!
+    let cold_prim = e.vm.space.alloc_stand_in(e.prim_comp, "ColdPrim", Origin::Default { class: e.prim_comp }).unwrap();
+    let with_cold = Value::structure(
+        e.data_set,
+        vec![Value::array(vec![entry(&e, 1, Some(prim_a)), entry(&e, 2, Some(cold_prim))])],
+    );
+    set(&mut e.vm, p, "InstanceDataState", with_cold).unwrap();
+    let w3 = e.vm.space.heap.committed_writes();
+    assert!(not_read(&e.vm.call(f, Some(p), vec![Value::Bool(false)]).unwrap_err()));
+    assert_eq!(e.vm.space.heap.committed_writes(), w3, "preflight must refuse before writing earlier target");
+    assert_eq!(crate::hit::access::get(&mut e.vm, prim_a, "CastShadow").unwrap(), Some(Value::Bool(true)));
+
+    // Corrupt array_dim != 1 on CastShadow or missing/non-bool arg 0 -> VmError::Script with zero writes!
+    let bad_prim_fields = vec![decl(&mut e.vm, "CastShadow", PropKind::Bool).with_array_dim(2)];
+    let bad_prim_cls = e
+        .vm
+        .space
+        .classes
+        .define("Toy.BadArrayShadowPrim", Some(e.prim_comp), bad_prim_fields)
+        .unwrap();
+    let bad_prim = make(&mut e.vm, bad_prim_cls, "BadPrim");
+    let bad_state = Value::structure(e.data_set, vec![Value::array(vec![entry(&e, 1, Some(bad_prim))])]);
+    set(&mut e.vm, p, "InstanceDataState", bad_state).unwrap();
+    assert!(matches!(e.vm.call(f, Some(p), vec![Value::Bool(false)]), Err(VmError::Script { .. })));
+    assert!(matches!(e.vm.call(f, Some(p), vec![Value::Int(1)]), Err(VmError::Script { .. })));
+    assert!(matches!(e.vm.call(f, Some(p), vec![]), Err(VmError::Script { .. })));
+
+    // ParityMode::Reference leaves SetShadowCasting unbound!
+    let mut e_ref = env(ParityMode::Reference);
+    let f_ref = native(
+        &mut e_ref.vm,
+        "WillowGame.WillowPlayerPawn.SetShadowCasting",
+        e_ref.player_pawn,
+        &[("Value", PropKind::Bool, 0)],
+        None,
+    );
+    crate::hit::Pack.register(&mut e_ref.vm).unwrap();
+    assert!(!e_ref.vm.is_bound(f_ref));
 }
 
 /// NATIVE_RESPAWN_STATIONS.md 3.1 and NATIVE_DIALOG.md, as section 4 points to them.

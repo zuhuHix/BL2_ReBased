@@ -1,13 +1,28 @@
-//! Owner: lane IMPL-MAYA9-NATIVES (decision 2026-11-26-39). `WillowPawn.SetDefaultStance()` and
-//! `WillowPlayerPawn.SetDefaultStance()` in `ParityMode::Off`. AI-assisted (Claude Code).
+//! Owner: lane IMPL-MAYA9-NATIVES (decision 2026-11-26-39), extended by lane
+//! IMPL-AI-DEFAULT-STANCE-AND-SHADOW-CASTING (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5, decision `2026-12-04-19`).
+//! `WillowPawn.SetDefaultStance()`, `WillowPlayerPawn.SetDefaultStance()`, and `WillowAIPawn.SetDefaultStance()` in
+//! `ParityMode::Off`. AI-assisted (Claude Code; Antigravity / Gemini 4 Neon).
 //!
-//! **Clean room.** Implemented from docs/verification/NATIVE_MAYA9_AND_AFTER.md section 3.1 alone (lane
-//! ANALYST-MAYA9-AND-AFTER, #776) and the hub's rulings; this lane did not read the executable. **Every rule is
-//! UNVERIFIED in the running game.** Reference binds nothing (the stub policy answers). `WillowAIPawn`'s own body was
-//! not read and keeps go_down's `NotRead`.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_MAYA9_AND_AFTER.md` section 3.1 (#776),
+//! `docs/verification/NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 5 (#841), and hub rulings; this lane did not read
+//! the executable. **Every rule is UNVERIFIED in the running game.** Reference binds nothing (the stub policy answers).
 //!
 //! **`WillowPawn`'s body**, dispatched on the receiver (the hub's ruling on review of #781): a `WillowPlayerPawn` gets
-//! the player body's rule below, a `WillowAIPawn` [`AI_PAWN`] (`NotRead`), any other pawn nothing. **`WillowPlayerPawn`'s** (the note's section 3.1):
+//! the player body's rule below, a `WillowAIPawn` gets the AI body's rule below, any other pawn nothing.
+//!
+//! **`WillowAIPawn`'s body** (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5; `UNVERIFIED`):
+//! 1. the stance source: `BodyClass`, then `AnimationParentBody` while `bUseParentStances` is set (cycle/depth guarded);
+//!    no `BodyClass` is a no-op;
+//! 2. the 5-way AI pick (`bIsCharging`, `bInjured`, and `bIsPatrolling` sit past a `MapProperty` and are `UNVERIFIED (fitted)`):
+//!    `bIsCrouched` -> `CrouchStance`; else `bIsCharging` -> `SprintStance`; else `bInjured != 0` -> `InjuredStance`;
+//!    else `bIsPatrolling` -> `PatrolStance`; else `RunStance`;
+//! 3. `WillowAIPawn`'s `SetStance` early-exit gates (§5.2): when `Mesh` or the picked stance is None, `Role` is not
+//!    `ROLE_Authority`, `CurrentStance == stance`, or a non-override stance is blocked by `OverrideStance`,
+//!    `WillowPawn::SetStance` returns false and `WillowAIPawn::SetStance` exits immediately with zero writes;
+//! 4. otherwise (a `WillowAIPawn` with a non-None `Mesh` that would transition stance), refuses typed `NotRead`
+//!    ([`AI_STANCE_POST_BASE_HOOKS`]) before any write because the four post-base AI hooks in §5.2 were not read.
+//!
+//! **`WillowPlayerPawn`'s** (the note's section 3.1):
 //! 1. the stance source: `BodyClass`, then `AnimationParentBody` while the source has `bUseParentStances` and a parent.
 //!    No `BodyClass`: nothing;
 //! 2. the pick: `bIsInjured` the `InjuredStance`; else `bIsCrouched` the `CrouchStance`; else `bIsSprinting` not 0 the
@@ -43,6 +58,8 @@
 //! controls' plan, all before the first write. A refusal from a behavior an event runs comes after writes and carries
 //! the "stopped after partial writes" prefix. **Fitted, UNVERIFIED:** the two stance fields are named by their use.
 
+use std::collections::BTreeSet;
+
 use ow_core::{DetMap, NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
@@ -50,35 +67,57 @@ use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
-/// The record of the rule.
+/// The record of the player stance rule.
 pub const RECORD: &str = "docs/verification/NATIVE_MAYA9_AND_AFTER.md (section 3.1)";
+/// The record of the `WillowAIPawn` stance rule (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5, decision `2026-12-04-19`).
+pub const RECORD_STAGE15: &str = "docs/verification/NATIVE_STAGE15_ARM_AND_TECH_DEATH.md (section 5)";
 /// The natives bound here.
 pub const PAWN_SET_DEFAULT_STANCE: &str = "WillowGame.WillowPawn.SetDefaultStance";
 pub const PLAYER_SET_DEFAULT_STANCE: &str = "WillowGame.WillowPlayerPawn.SetDefaultStance";
+pub const AI_SET_DEFAULT_STANCE: &str = "WillowGame.WillowAIPawn.SetDefaultStance";
 pub const ROTATION: &str = "WillowPlayerPawn.SetDefaultStance: the controller's rotation set";
 pub const NOT_LOADED: &str = "WillowPlayerPawn.SetDefaultStance: an object the store has not loaded (a load is a write)";
-pub const AI_PAWN: &str = "WillowPawn.SetDefaultStance on a WillowAIPawn: its own body is not read";
+/// Refusal text when a `WillowAIPawn` with a non-None `Mesh` would transition stance, reaching the four unread
+/// post-base AI hooks in `WillowAIPawn::SetStance` (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5.2; `UNVERIFIED`).
+pub const AI_STANCE_POST_BASE_HOOKS: &str =
+    "WillowAIPawn.SetDefaultStance: WillowAIPawn::SetStance post-base AI hooks";
 pub const CRATE_OWNED: &str = "WillowPlayerPawn.SetDefaultStance: a stance event on a consumer another crate owns";
 /// The stance events.
 pub const ENTER: &str = "OnEnterStance";
 pub const EXIT: &str = "OnExitStance";
 const WHAT: &str = "WillowPlayerPawn.SetDefaultStance";
+const WHAT_AI: &str = "WillowAIPawn.SetDefaultStance";
 const FIVE: [&str; 5] = ["RunStance", "PatrolStance", "SprintStance", "InjuredStance", "CrouchStance"];
+const MAX_BODY_PARENT_DEPTH: usize = 64;
 
 fn bad(message: impl Into<String>) -> VmError {
     VmError::Script { function: WHAT.to_string(), message: message.into() }
+}
+
+fn bad_ai(message: impl Into<String>) -> VmError {
+    VmError::Script { function: WHAT_AI.to_string(), message: message.into() }
 }
 
 fn not_loaded() -> VmError {
     NotYet::not_read(NOT_LOADED, RECORD).into()
 }
 
-/// `o`'s `name` with its declared kind, else a script error naming it.
+/// `o`'s scalar (`array_dim == 1`) `name` with its declared kind, else a script error naming it.
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", class_path(vm, o))))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(format!("{name} has no declaration")))?;
-    Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), kind))
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("{name} is not declared as a scalar (array_dim={})", decl.array_dim)));
+    }
+    Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
+}
+
+fn byte(vm: &Vm, o: ObjRef, name: &str) -> Result<u8, VmError> {
+    match read(vm, o, name)? {
+        (Value::Byte(b), PropKind::Byte { .. }) => Ok(b),
+        _ => Err(bad(format!("{name} is not declared as a byte"))),
+    }
 }
 
 fn class_path(vm: &Vm, o: ObjRef) -> String {
@@ -222,8 +261,46 @@ struct Plan {
     controls: Vec<ControlWrite>,
 }
 
+/// Resolves `BodyClass` via `bUseParentStances` / `AnimationParentBody` (strictly load-free, cycle- and depth-guarded).
+fn resolve_stance_source(vm: &Vm, pawn: ObjRef, check_aim_node_name: bool) -> Result<Option<ObjRef>, VmError> {
+    let Some(body) = object(vm, pawn, "BodyClass")? else {
+        return Ok(None);
+    };
+    resident(vm, body)?;
+    let mut source = body;
+    let mut seen = BTreeSet::new();
+    seen.insert(source);
+    let mut resolved = false;
+    for _ in 0..MAX_BODY_PARENT_DEPTH {
+        for f in FIVE.iter().chain(["AnimationParentBody"].iter()) {
+            object(vm, source, f)?;
+        }
+        if check_aim_node_name {
+            name(vm, source, "AimOffsetNodeName")?;
+        }
+        if !boolean(vm, source, "bUseParentStances")? {
+            resolved = true;
+            break;
+        }
+        let Some(parent) = object(vm, source, "AnimationParentBody")? else {
+            resolved = true;
+            break;
+        };
+        resident(vm, parent)?;
+        if !seen.insert(parent) {
+            return Err(bad("BodyClass AnimationParentBody cycle"));
+        }
+        source = parent;
+    }
+    if !resolved {
+        return Err(bad("BodyClass AnimationParentBody chain exceeds depth limit"));
+    }
+    Ok(Some(source))
+}
+
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
 fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
+    resident(vm, pawn)?;
     // The pawn's declarations.
     for f in ["bIsInjured", "bIsCrouched", "bNetDirty", "bCanCrouch"] {
         boolean(vm, pawn, f)?;
@@ -232,30 +309,16 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
         object(vm, pawn, f)?;
     }
     let sprinting = match read(vm, pawn, "bIsSprinting")? {
-        (Value::Int(i), _) => i,
+        (Value::Int(i), PropKind::Int | PropKind::IntAttribute) => i,
         (other, _) => return Err(bad(format!("bIsSprinting holds {}, not an int", other.kind_name()))),
     };
     if !matches!(read(vm, pawn, "LeftHandIKHolds")?, (_, PropKind::Array(_))) {
         return Err(bad("LeftHandIKHolds is not declared as an array"));
     }
     // 1. The source.
-    let Some(body) = object(vm, pawn, "BodyClass")? else {
+    let Some(source) = resolve_stance_source(vm, pawn, true)? else {
         return Ok(None);
     };
-    resident(vm, body)?;
-    let mut source = body;
-    for _ in 0..64 {
-        for f in FIVE.iter().chain(["AnimationParentBody"].iter()) {
-            object(vm, source, f)?;
-        }
-        name(vm, source, "AimOffsetNodeName")?;
-        if !boolean(vm, source, "bUseParentStances")? {
-            break;
-        }
-        let Some(parent) = object(vm, source, "AnimationParentBody")? else { break };
-        resident(vm, parent)?;
-        source = parent;
-    }
     // 2. The pick.
     let field = if boolean(vm, pawn, "bIsInjured")? {
         "InjuredStance"
@@ -483,25 +546,112 @@ fn apply(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<(), VmError> {
     }
 }
 
+/// `WillowAIPawn.SetDefaultStance()` (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5, decision `2026-12-04-19`;
+/// `ParityMode::Off` only, `UNVERIFIED` in game):
+///
+/// 1. Validates receiver residency (`NotRead`), `WillowAIPawn` class (`VmError::Script`), and scalar (`array_dim == 1`)
+///    declarations of `BodyClass`, `Mesh`, `CurrentStance`, `OverrideStance`, `Role`, `bIsCrouched`, and the three
+///    layout-fitted `WillowAIPawn` fields past `MapProperty` (`bIsCharging` bool, `bInjured` byte, `bIsPatrolling` bool;
+///    all three `UNVERIFIED (fitted)`).
+/// 2. Resolves `BodyClass` via `bUseParentStances` / `AnimationParentBody`; returns cleanly when `BodyClass == None`.
+/// 3. Picks stance in exact §5.1 5-way AI priority order:
+///    `bIsCrouched` -> `CrouchStance`, else `bIsCharging` (`UNVERIFIED (fitted)`) -> `SprintStance`,
+///    else `bInjured != 0` (`UNVERIFIED (fitted)`) -> `InjuredStance`,
+///    else `bIsPatrolling` (`UNVERIFIED (fitted)`) -> `PatrolStance`, else `RunStance`.
+/// 4. Runs `WillowPawn::SetStance` early-exit gates (§5.2): `Mesh == None`, picked stance `None`, `Role != ROLE_Authority`,
+///    `CurrentStance == stance`, or non-override stance with `OverrideStance != None` return cleanly with zero writes.
+/// 5. Otherwise (would transition stance on a non-None `Mesh`), refuses typed `NotRead` ([`AI_STANCE_POST_BASE_HOOKS`])
+///    before any write because the four post-base AI hooks in `WillowAIPawn::SetStance` were not read.
+pub fn ai_set_default_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pawn = c.this.ok_or_else(|| bad_ai("called without a pawn"))?;
+    resident(c.vm, pawn)?;
+    if !is_a(c.vm, pawn, "WillowGame.WillowAIPawn")? {
+        return Err(bad_ai("receiver is not a WillowAIPawn"));
+    }
+
+    // Strict scalar (`array_dim == 1`) preflight of all required AI stance fields before any early exit.
+    let mesh = object(c.vm, pawn, "Mesh")?;
+    let current = object(c.vm, pawn, "CurrentStance")?;
+    let override_stance = object(c.vm, pawn, "OverrideStance")?;
+    let is_crouched = boolean(c.vm, pawn, "bIsCrouched")?;
+    // UNVERIFIED (fitted): `bIsCharging`, `bInjured`, and `bIsPatrolling` sit past a `MapProperty` on `WillowAIPawn`
+    // and were fitted by layout order in `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5.1.
+    let is_charging = boolean(c.vm, pawn, "bIsCharging")?;
+    let injured_byte = byte(c.vm, pawn, "bInjured")?;
+    let is_patrolling = boolean(c.vm, pawn, "bIsPatrolling")?;
+    let is_authority = is_enum_value(c.vm, pawn, "Role", "ROLE_Authority")?;
+
+    // 1. Resolve stance source BodyClassDefinition.
+    let Some(source) = resolve_stance_source(c.vm, pawn, false)? else {
+        return Ok(Value::None);
+    };
+
+    // 2. Exact §5.1 5-way AI stance priority order.
+    let picked_field = if is_crouched {
+        "CrouchStance"
+    } else if is_charging {
+        "SprintStance"
+    } else if injured_byte != 0 {
+        "InjuredStance"
+    } else if is_patrolling {
+        "PatrolStance"
+    } else {
+        "RunStance"
+    };
+    let stance = object(c.vm, source, picked_field)?;
+
+    // 3. `WillowPawn::SetStance` early-exit gates (§5.2 step 2): when `WillowPawn::SetStance` returns false,
+    //    `WillowAIPawn::SetStance` returns false immediately without touching the unread post-base AI hooks.
+    let (Some(mesh), Some(stance)) = (mesh, stance) else {
+        return Ok(Value::None);
+    };
+    if !is_authority || Some(stance) == current {
+        return Ok(Value::None);
+    }
+    let mut five = Vec::with_capacity(FIVE.len());
+    for f in FIVE {
+        if let Some(s) = object(c.vm, source, f)? {
+            five.push(s);
+        }
+    }
+    let is_override = !five.contains(&stance);
+    if !is_override && override_stance.is_some() {
+        return Ok(Value::None);
+    }
+
+    // 4. Transition on non-None Mesh would reach the four unread post-base AI hooks (§5.2 step 3): check residency
+    //    first, then refuse typed `NotRead` with zero writes.
+    resident(c.vm, mesh)?;
+    resident(c.vm, stance)?;
+    if let Some(cur) = current {
+        resident(c.vm, cur)?;
+    }
+    Err(NotYet::not_read(AI_STANCE_POST_BASE_HOOKS, RECORD_STAGE15).into())
+}
+
 /// `WillowPawn.SetDefaultStance()`, dispatched on the receiver's class (the hub's ruling on review of #781, item 3):
-/// a `WillowPlayerPawn` gets the player body's rule, a `WillowAIPawn` [`AI_PAWN`] (`NotRead`), any other pawn nothing.
+/// a `WillowPlayerPawn` gets the player body's rule, a `WillowAIPawn` gets the AI body's rule (§5), any other pawn
+/// nothing.
 pub fn pawn_set_default_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| bad("called without a pawn"))?;
+    resident(c.vm, pawn)?;
     if is_a(c.vm, pawn, "WillowGame.WillowPlayerPawn")? {
         return set_default_stance(c);
     }
     if is_a(c.vm, pawn, "WillowGame.WillowAIPawn")? {
-        return Err(NotYet::not_read(AI_PAWN, RECORD).into());
+        return ai_set_default_stance(c);
     }
     Ok(Value::None)
 }
 
-/// Binds both bodies in Off (keep-existing; go_down's placeholders give way, `WillowAIPawn`'s stays).
+/// Binds `WillowPlayerPawn`, `WillowAIPawn`, and `WillowPawn` `SetDefaultStance` in Off (keep-existing).
+/// `ParityMode::Reference` binds nothing.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
     crate::hit::bind_fn(vm, PLAYER_SET_DEFAULT_STANCE, set_default_stance)?;
+    crate::hit::bind_fn(vm, AI_SET_DEFAULT_STANCE, ai_set_default_stance)?;
     crate::hit::bind_fn(vm, PAWN_SET_DEFAULT_STANCE, pawn_set_default_stance)?;
     Ok(())
 }
