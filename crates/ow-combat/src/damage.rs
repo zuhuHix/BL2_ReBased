@@ -296,6 +296,14 @@ pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return adjust_damage_stages(c);
     }
     let pipeline = this(c, "AdjustDamage")?;
+    // Review of #824 (Sol, high): enforce Off residency before any write or class-loading read.
+    crate::links5_13_14::check_resident(c.vm, pipeline)?;
+    if let Some(v) = arg_object(c, 2)? {
+        crate::links5_13_14::check_resident(c.vm, v)?;
+    }
+    if let Some(inst) = arg_object(c, 3)? {
+        crate::links5_13_14::check_resident(c.vm, inst)?;
+    }
     let (ty, _) = summary_schema(c.vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
     check_stage_fields(c.vm, ty, "WillowDamagePipeline.AdjustDamage")?;
     reset_summary(c.vm, pipeline)?;
@@ -331,6 +339,7 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
     // Setup: the victim's health before, the hit's source kind.
     let (health, max_health) = match victim {
+        Some(v) if vm.parity == ParityMode::Off => crate::links5_13_14::victim_health_off(vm, v)?,
         Some(v) => (
             call_method(vm, v, "GetHealth", Vec::new())?.map_or(0.0, |x| to_f32(number(&x))),
             call_method(vm, v, "GetMaxHealth", Vec::new())?.map_or(0.0, |x| to_f32(number(&x))),
@@ -353,7 +362,11 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     );
     let kind = source_kind(vm, source);
     let type_definition = object(vm, pipeline, "DamageTypeDef")?;
-    let player_instigator = is_player_controller(vm, instigator)?;
+    let player_instigator = if vm.parity == ParityMode::Off {
+        crate::links5_13_14::damage_instigator_wpc(vm, instigator)?.is_some()
+    } else {
+        is_player_controller(vm, instigator)?
+    };
     let victim_mind = match victim {
         Some(v) => object(vm, v, "Controller")?,
         None => None,
@@ -461,13 +474,16 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
         if vm.parity == ParityMode::Off {
             // Off (lane IMPL-LINKS-5-13-14-TAIL, NATIVE_LINKS_5_13_14_TAIL.md section 6): the three instigator factors
-            // only from the pipeline's DamageInstigatorWPC; an AI's hit reads neither.
+            // only from the pipeline's DamageInstigatorWPC; an AI's hit reads neither. Each branch validates only its
+            // own declarations and rejects non-finite inputs or products.
             let wpc = crate::links5_13_14::damage_instigator_wpc(vm, instigator)?;
             if kind == Some(0) {
-                damage *= crate::links5_13_14::gun_factor(vm, wpc, victim, health, max_health)?;
+                let factor = crate::links5_13_14::gun_factor(vm, wpc, victim, health, max_health)?;
+                damage = crate::links5_13_14::scale_damage(damage, factor)?;
             }
             if kind == Some(1) {
-                damage *= crate::links5_13_14::melee_factor(vm, wpc, victim, health, max_health)?;
+                let factor = crate::links5_13_14::melee_factor(vm, wpc, victim, health, max_health)?;
+                damage = crate::links5_13_14::scale_damage(damage, factor)?;
             }
         }
         if vm.parity == ParityMode::Reference

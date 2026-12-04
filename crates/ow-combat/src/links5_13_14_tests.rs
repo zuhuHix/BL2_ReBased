@@ -63,6 +63,16 @@ fn fx_with(mode: ParityMode, melee: PropKind) -> Fx {
     vm.space.classes.define("Test.BadManager", Some(actor), props).unwrap();
     let props = vec![decl(&mut vm, "PoolGUID", PropKind::Byte { enum_: None }), decl(&mut vm, "Definition", o.clone())];
     vm.space.classes.define("Engine.ResourcePool", Some(object), props).unwrap();
+    let props = vec![
+        decl(&mut vm, "PoolGUID", PropKind::ByteAttribute { enum_: None }),
+        decl(&mut vm, "Definition", o.clone()),
+    ];
+    vm.space.classes.define("Test.ByteAttrPool", Some(object), props).unwrap();
+    let props = vec![
+        decl(&mut vm, "PoolGUID", PropKind::Byte { enum_: None }).with_array_dim(4),
+        decl(&mut vm, "Definition", o.clone()),
+    ];
+    vm.space.classes.define("Test.ArrayGuidPool", Some(object), props).unwrap();
     let props = vec![decl(&mut vm, "Resource", o.clone())];
     vm.space.classes.define("Engine.ResourcePoolDefinition", Some(object), props).unwrap();
     vm.space.classes.define("Engine.ResourceDefinition", Some(object), vec![]).unwrap();
@@ -353,8 +363,16 @@ fn an_unloaded_or_mistyped_player_controller_is_refused() {
     not_read(damage_instigator_wpc(&x.vm, Some(cold_mind)));
     assert_eq!(x.marks(), before, "nothing loaded (the class-code load counter included)");
     let mut bad = fx_with(ParityMode::Off, PropKind::Int);
-    let player = bad.make("WillowGame.WillowPlayerController");
-    script(damage_instigator_wpc(&bad.vm, Some(player)));
+    let bad_player = bad.make("WillowGame.WillowPlayerController");
+    let victim = bad.make("Engine.Pawn");
+    // Review of #824 (finding 3): damage_instigator_wpc and the gun branch do NOT fail on an unused mistyped melee
+    // declaration; only the melee branch fails on AttackInjuredMeleeDamageModifier.
+    let wpc = damage_instigator_wpc(&bad.vm, Some(bad_player)).unwrap();
+    assert_eq!(wpc, Some(bad_player));
+    bad.set(bad_player, "TargetMinHealthDamageBoostPercent", Value::Float(0.5));
+    bad.set(bad_player, "TargetOverMinHealthGunDamageMultiplier", Value::Float(1.5));
+    assert_eq!(gun_factor(&bad.vm, wpc, Some(victim), 90.0, 100.0).unwrap(), 1.5);
+    script(melee_factor(&bad.vm, wpc, Some(victim), 10.0, 100.0));
 }
 
 // --- Test 4: GetBalancedActorTypeIdentifier -------------------------------------------------------------------------
@@ -548,4 +566,172 @@ fn reference_binds_and_installs_nothing() {
     assert_eq!(resolve_mind_tables(&mut x.vm).unwrap(), 0);
     assert!(enable_down_telemetry_no_op(&mut x.vm).is_err());
     assert_eq!(x.vm.log.len(), before, "nothing logged");
+}
+
+// --- Review of #824 (Sol xhigh r1) tests ----------------------------------------------------------------------------
+
+#[test]
+fn review_824_adjust_damage_native_refuses_cold_victim_and_instigator_without_loading() {
+    use ow_core::ObjectPath;
+    use ow_vm::api::FunctionDecl;
+
+    let mut x = fx();
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: object };
+    let sum_props = vec![
+        decl(&mut x.vm, "DamageTypeTags", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, "CustomDamageTypeTags", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, "InitialDamage", PropKind::Float),
+        decl(&mut x.vm, "FinalDamage", PropKind::Float),
+    ];
+    let sum_struct = x.vm.space.classes.define_struct("WillowGame.DamageSummary", None, sum_props).unwrap();
+    let pipe_props = vec![
+        decl(&mut x.vm, "DamageSummary", PropKind::Struct(sum_struct)),
+        decl(&mut x.vm, "DamageTypeDef", o.clone()),
+    ];
+    let pipe_class = x.vm.space.classes.define("WillowGame.WillowDamagePipeline", Some(object), pipe_props).unwrap();
+    let f = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowDamagePipeline.AdjustDamage",
+    )
+    .with_owner(pipe_class)
+    .with_params(vec![
+        decl(&mut x.vm, "IncomingDamage", PropKind::Float),
+        decl(&mut x.vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut x.vm, "DamagedActor", o.clone()),
+        decl(&mut x.vm, "DamageInstigator", o.clone()),
+        decl(&mut x.vm, "HitLocation", PropKind::Float),
+        decl(&mut x.vm, "DamageSource", PropKind::Class { meta: object }),
+    ]);
+    let fid = x.vm.declare_function(f).unwrap();
+    x.vm.declare_method(pipe_class, "AdjustDamage", None, fid).unwrap();
+    x.vm.register_native("WillowDamagePipeline.AdjustDamage", Rc::new(crate::damage::adjust_damage)).unwrap();
+
+    let pipeline = x.make("WillowGame.WillowDamagePipeline");
+    let live_victim = x.make("Engine.Pawn");
+    let live_inst = x.make("WillowGame.WillowMind");
+    let cold_victim = x.lazy("Engine.Pawn");
+    let cold_inst = x.lazy("WillowGame.WillowPlayerController");
+
+    // Cold victim through the native entry point: NotRead, zero writes/draws/loads/code loads.
+    let before = x.marks();
+    not_read(x.vm.call(
+        fid,
+        Some(pipeline),
+        vec![
+            Value::Float(10.0),
+            Value::Float(0.0),
+            Value::Object(Some(cold_victim)),
+            Value::Object(Some(live_inst)),
+            Value::None,
+            Value::Class(None),
+        ],
+    ));
+    assert_eq!(x.marks(), before, "cold victim wrote or loaded nothing");
+
+    // Cold instigator through the native entry point: NotRead, zero writes/draws/loads/code loads.
+    not_read(x.vm.call(
+        fid,
+        Some(pipeline),
+        vec![
+            Value::Float(10.0),
+            Value::Float(0.0),
+            Value::Object(Some(live_victim)),
+            Value::Object(Some(cold_inst)),
+            Value::None,
+            Value::Class(None),
+        ],
+    ));
+    assert_eq!(x.marks(), before, "cold instigator wrote or loaded nothing");
+
+    // Non-float HealthVar declaration is refused as VmError::Script, never coerced via number().
+    let pawn_class = x.vm.space.classes.by_path("Engine.Pawn").unwrap();
+    let hp_props = vec![decl(&mut x.vm, "HealthVar", PropKind::Int), decl(&mut x.vm, "HealthMaxVar", PropKind::Float)];
+    let bad_health = x.vm.space.classes.define("Test.IntHealthPawn", Some(pawn_class), hp_props).unwrap();
+    let bad_v = x.vm.space.alloc(bad_health, "BadV", None, Origin::Runtime).unwrap();
+    script(victim_health_off(&x.vm, bad_v));
+}
+
+#[test]
+fn review_824_player_identifier_uses_spawn_heap_archetype_over_copied_slot() {
+    let mut x = fx();
+    let template = x.named("WillowGame.WillowPlayerPawn", "Toy_SpawnTemplate");
+    let grandparent = x.named("WillowGame.WillowPlayerPawn", "Toy_Grandparent");
+    // Mirrors `ow_mission::bridge::spawn_player_pawn`: slots copied from template (its ObjectArchetype slot is None),
+    // and the template itself recorded in `heap.archetype`.
+    let spawned = x.make("WillowGame.WillowPlayerPawn");
+    x.vm.space.heap.get_mut(spawned).unwrap().archetype = Some(template);
+    assert_eq!(balanced_actor_type_identifier(&x.vm, spawned).unwrap().as_deref(), Some("Toy_SpawnTemplate"));
+    // Even if the template's copied ObjectArchetype slot holds the template's own archetype (grandparent), the spawn
+    // template recorded in `heap.archetype` wins.
+    x.set(spawned, "ObjectArchetype", Value::Object(Some(grandparent)));
+    assert_eq!(balanced_actor_type_identifier(&x.vm, spawned).unwrap().as_deref(), Some("Toy_SpawnTemplate"));
+    // An unloaded spawn template in `heap.archetype`: NotRead, nothing loaded.
+    let cold_template = x.lazy("WillowGame.WillowPlayerPawn");
+    x.vm.space.heap.get_mut(spawned).unwrap().archetype = Some(cold_template);
+    let before = x.marks();
+    not_read(balanced_actor_type_identifier(&x.vm, spawned));
+    assert_eq!(x.marks(), before);
+    // Mistyped `ObjectArchetype` declaration is still rejected even when `heap.archetype` is set.
+    let bad_player = x.make("Test.BadPlayerPawn");
+    x.vm.space.heap.get_mut(bad_player).unwrap().archetype = Some(template);
+    script(balanced_actor_type_identifier(&x.vm, bad_player));
+}
+
+#[test]
+fn review_824_non_finite_factors_health_and_overflow_are_rejected() {
+    let mut x = fx();
+    let player = x.make("WillowGame.WillowPlayerController");
+    let victim = x.make("Engine.Pawn");
+    let wpc = Some(player);
+    // NaN threshold does not silently disable the gun boost.
+    x.set(player, "TargetMinHealthDamageBoostPercent", Value::Float(f32::NAN));
+    x.set(player, "TargetOverMinHealthGunDamageMultiplier", Value::Float(1.5));
+    script(gun_factor(&x.vm, wpc, Some(victim), 90.0, 100.0));
+    // NaN / Inf gun multiplier refused.
+    x.set(player, "TargetMinHealthDamageBoostPercent", Value::Float(0.5));
+    x.set(player, "TargetOverMinHealthGunDamageMultiplier", Value::Float(f32::NAN));
+    script(gun_factor(&x.vm, wpc, Some(victim), 90.0, 100.0));
+    x.set(player, "TargetOverMinHealthGunDamageMultiplier", Value::Float(f32::INFINITY));
+    script(gun_factor(&x.vm, wpc, Some(victim), 90.0, 100.0));
+    // NaN / Inf melee multiplier refused.
+    x.set(player, "AttackInjuredMeleeDamageModifier", Value::Float(f32::NAN));
+    script(melee_factor(&x.vm, wpc, Some(victim), 10.0, 100.0));
+    x.set(player, "AttackInjuredMeleeDamageModifier", Value::Float(f32::INFINITY));
+    script(melee_factor(&x.vm, wpc, Some(victim), 10.0, 100.0));
+    // Non-finite health / max_health refused.
+    x.set(player, "AttackInjuredMeleeDamageModifier", Value::Float(1.5));
+    script(melee_factor(&x.vm, wpc, Some(victim), f32::NAN, 100.0));
+    script(gun_factor(&x.vm, wpc, Some(victim), 90.0, f32::INFINITY));
+    // Multiplication overflow (finite * finite -> Inf) and non-finite damage refused.
+    script(scale_damage(f32::MAX, 2.0));
+    script(scale_damage(f32::NAN, 1.0));
+    assert_eq!(scale_damage(10.0, 1.5).unwrap(), 15.0);
+}
+
+#[test]
+fn review_824_pool_guid_rejects_byte_attribute_and_static_array_and_world_controller_catches_mid_cycle() {
+    let mut x = fx();
+    let player = x.make("WillowGame.WillowPlayerController");
+    let manager = x.make("Engine.ResourcePoolManager");
+    x.set(player, "ResourcePoolManager", Value::Object(Some(manager)));
+    // ByteAttribute PoolGUID -> VmError::Script.
+    let attr_pool = x.make("Test.ByteAttrPool");
+    x.set(attr_pool, "PoolGUID", Value::Byte(3));
+    x.set_at(manager, "ResourcePools", 1, Value::Object(Some(attr_pool)));
+    script(controller_pool(&x.vm.space, Some(&x.vm.defs), |_| Some(1), player));
+    // Static byte array PoolGUID[4] -> VmError::Script.
+    let arr_pool = x.make("Test.ArrayGuidPool");
+    x.set_at(arr_pool, "PoolGUID", 0, Value::Byte(3));
+    x.set_at(manager, "ResourcePools", 1, Value::Object(Some(arr_pool)));
+    script(controller_pool(&x.vm.space, Some(&x.vm.defs), |_| Some(1), player));
+    // Multi-node cycle a -> b -> c -> b caught by BTreeSet while preserving order up to c.
+    let a = x.make("WillowGame.WillowMind");
+    let b = x.make("WillowGame.WillowMind");
+    let c = x.make("WillowGame.WillowMind");
+    let info = x.world(&[a, b, c]);
+    x.set(c, "NextController", Value::Object(Some(b)));
+    assert_eq!(world_controller(&x.vm.space, Some(&x.vm.defs), info, 0).unwrap(), Some(a));
+    assert_eq!(world_controller(&x.vm.space, Some(&x.vm.defs), info, 2).unwrap(), Some(c));
+    script(world_controller(&x.vm.space, Some(&x.vm.defs), info, 3));
 }
