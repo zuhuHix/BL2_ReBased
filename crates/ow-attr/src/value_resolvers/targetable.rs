@@ -150,20 +150,25 @@ pub(super) fn targetable(space: &ObjectSpace, class: ClassId) -> Result<bool, At
     Ok(false)
 }
 
-/// `name` of `o` with its declared kind (`BadData` when undeclared).
+/// Scalar `name` of `o` with its declared kind (`BadData` when undeclared or fixed-array).
 fn field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(Value, PropKind), AttrError> {
     let class = space.heap.get(o)?.class;
     let p = space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", class_path(space, o))))?;
-    let kind =
-        space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(format!("{name} has no declaration")))?;
-    Ok((space.read(o, PropAddr::scalar(p))?.clone(), kind))
+    let decl = space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("{name} is not a scalar property (array_dim == {})", decl.array_dim)));
+    }
+    Ok((space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
-/// Field `name` of the struct value `v`, by its layout.
+/// Scalar field `name` of the struct value `v`, by its layout (`None` when missing or fixed-array).
 fn struct_field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
     let s = v.as_struct()?;
     let id = space.names.find(name)?;
-    let (i, _) = space.classes.struct_layout(s.ty)?.field(id)?;
+    let (i, decl) = space.classes.struct_layout(s.ty)?.field(id)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
     s.fields.get(usize::try_from(i).ok()?)
 }
 

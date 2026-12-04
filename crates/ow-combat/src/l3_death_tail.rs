@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use ow_attr::api::AttrError;
 use ow_attr::value_resolvers::targetable::is_champion_off;
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -219,9 +219,15 @@ fn struct_field<'v>(vm: &Vm, v: &'v Value, name: &str, what: &str) -> Result<&'v
         .classes
         .struct_layout(s.ty)
         .ok_or_else(|| script_err(what, format!("struct layout missing for {name}")))?;
-    let (idx, _) = layout
+    let (idx, decl) = layout
         .field(id)
         .ok_or_else(|| script_err(what, format!("struct declares no field {name}")))?;
+    if decl.array_dim != 1 {
+        return Err(script_err(
+            what,
+            format!("{name}: expected scalar struct field (array_dim == 1), found {}", decl.array_dim),
+        ));
+    }
     let i = usize::try_from(idx).map_err(|_| script_err(what, format!("bad field index for {name}")))?;
     s.fields
         .get(i)
@@ -479,7 +485,18 @@ fn activate_event_rule(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             require_resident(c.vm, ai_comp, "AIComponent", WHAT, RECORD)?;
             let (_, ai_iface) = read_obj_or_iface(c.vm, ai_comp, "AI", WHAT)?;
             let (_, ai_def) = read_obj(c.vm, ai_comp, "AIDef", WHAT)?;
-            if ai_iface.is_some() && ai_def.is_some() {
+            if let (Some(ai_obj), Some(_)) = (ai_iface, ai_def) {
+                require_resident(c.vm, ai_obj, "AIComponent.AI", WHAT, RECORD)?;
+                let Some(iface_class) = c.vm.space.classes.by_path(crate::pawn_interface::AI_INTERFACE) else {
+                    return Err(NotYet::not_read(
+                        "WillowMind.ActivateEventRule: GearboxFramework.IAIInterface class not loaded",
+                        RECORD,
+                    )
+                    .into());
+                };
+                if c.vm.plain_interface_read_only(ai_obj, iface_class)?.is_none() {
+                    return Ok(Value::Bool(false));
+                }
                 return Err(NotYet::not_read(
                     "WillowMind.ActivateEventRule: AIComponent state-list event dispatch",
                     RECORD,
@@ -495,29 +512,21 @@ fn activate_event_rule(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // 6. WillowAIPawn.CheckInjured(...) (NATIVE_L3_DEATH_TAIL.md section 6)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn call_pawn_method(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
+fn find_loaded_pawn_method(vm: &Vm, o: ObjRef, name: &str) -> Result<FuncId, VmError> {
     let entry = vm.space.heap.get(o)?;
-    let (class, state) = (entry.class, entry.state);
-    if let Some(f) = vm.find_method(class, name, state)? {
-        return Ok(Some(vm.call(f, Some(o), Vec::new())?.ret));
+    match vm.find_loaded_method(entry.class, name, entry.state) {
+        Some(Some(f)) => Ok(f),
+        Some(None) => Err(NotYet::not_read(
+            format!("WillowAIPawn.CheckInjured: {name} not declared"),
+            RECORD,
+        )
+        .into()),
+        None => Err(NotYet::not_read(
+            format!("WillowAIPawn.CheckInjured: {name} code is not loaded (a load is a write)"),
+            RECORD,
+        )
+        .into()),
     }
-    let mut cursor = Some(class);
-    let mut steps = 0usize;
-    while let Some(c) = cursor {
-        if steps >= 256 {
-            break;
-        }
-        steps += 1;
-        let Some(layout) = vm.space.classes.get_layout(c) else {
-            break;
-        };
-        let path = format!("{}.{name}", layout.path().as_str());
-        cursor = layout.super_class();
-        if let Ok(f) = vm.find_function(&path) {
-            return Ok(Some(vm.call(f, Some(o), Vec::new())?.ret));
-        }
-    }
-    Ok(None)
 }
 
 fn check_injured(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -566,28 +575,26 @@ fn check_injured(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, injured_byte) = read_byte(c.vm, me, "bInjured", WHAT)?;
     let was_injured = injured_byte != 0;
 
-    let health = match call_pawn_method(c.vm, me, "GetHealth")? {
-        Some(Value::Float(f)) if f.is_finite() => f,
-        Some(other) => {
+    // Resolve both health getters through load-free lookup BEFORE invoking either (zero loads on no-op or refusal).
+    let f_get_health = find_loaded_pawn_method(c.vm, me, "GetHealth")?;
+    let f_get_max_health = find_loaded_pawn_method(c.vm, me, "GetMaxHealth")?;
+
+    let health = match c.vm.call(f_get_health, Some(me), Vec::new())?.ret {
+        Value::Float(f) if f.is_finite() => f,
+        other => {
             return Err(script_err(
                 WHAT,
                 format!("GetHealth returned {}, expected finite float", other.kind_name()),
             ));
         }
-        None => {
-            return Err(NotYet::not_read("WillowAIPawn.CheckInjured: GetHealth not declared", RECORD).into());
-        }
     };
-    let max_health = match call_pawn_method(c.vm, me, "GetMaxHealth")? {
-        Some(Value::Float(f)) if f.is_finite() => f,
-        Some(other) => {
+    let max_health = match c.vm.call(f_get_max_health, Some(me), Vec::new())?.ret {
+        Value::Float(f) if f.is_finite() => f,
+        other => {
             return Err(script_err(
                 WHAT,
                 format!("GetMaxHealth returned {}, expected finite float", other.kind_name()),
             ));
-        }
-        None => {
-            return Err(NotYet::not_read("WillowAIPawn.CheckInjured: GetMaxHealth not declared", RECORD).into());
         }
     };
     let now_below = (health / max_health) < injured_pct;
@@ -671,26 +678,26 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .into());
     }
 
-    // WillowAIComponent tail (NATIVE_AI_AWARENESS.md "Leaders, forced target, formations"): clears self-pointing
-    // target-leader and formation-leader links when they point at this component.
+    // WillowAIComponent tail (NATIVE_AI_AWARENESS.md "Leaders, forced target, formations"): clearing self-pointing
+    // TargetLeader / FormationLeader links is gated on the component's shutdown state ("unless the object is flagged
+    // in a shutdown style way"). That shutdown flag is not decoded/modelled yet, so if either link points at `me`,
+    // refuse with NotRead before either write; when neither points at `me`, no write occurs in either state.
     if is_a_loaded(c.vm, me, "WillowGame.WillowAIComponent")? {
-        let mut to_clear: Vec<(PropId, Value)> = Vec::new();
+        let mut needs_self_clear = false;
         for field_name in ["TargetLeader", "FormationLeader"] {
             if c.vm.space.prop(class, field_name).is_some() {
-                let (prop, cur) = read_obj_or_iface(c.vm, me, field_name, WHAT)?;
+                let (_, cur) = read_obj_or_iface(c.vm, me, field_name, WHAT)?;
                 if cur == Some(me) {
-                    let kind = c.vm.space.classes.decl(prop).map(|d| d.kind.clone());
-                    let none_val = match kind {
-                        Some(PropKind::Interface { .. }) => Value::Interface(None),
-                        _ => Value::Object(None),
-                    };
-                    check_write(c.vm, me, prop, &none_val, WHAT)?;
-                    to_clear.push((prop, none_val));
+                    needs_self_clear = true;
                 }
             }
         }
-        for (prop, val) in to_clear {
-            c.vm.space.write(me, PropAddr::scalar(prop), val)?;
+        if needs_self_clear {
+            return Err(NotYet::not_read(
+                "WillowAIComponent.ClearState: shutdown-state gate for clearing self-pointing TargetLeader/FormationLeader",
+                RECORD_AI_AWARENESS,
+            )
+            .into());
         }
     }
     Ok(Value::None)

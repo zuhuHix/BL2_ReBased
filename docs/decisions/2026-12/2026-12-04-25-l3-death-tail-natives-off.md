@@ -57,3 +57,17 @@ the running game.** `ParityMode::Reference` is unchanged.
   `RuleEngine` / `AIDef.States` dispatch, live `CheckInjured` transitions, and active `SetTarget` / `ClearState`
   teardown remain `NotRead`.
 - **Sensitive files:** none.
+- **Review r1 (#847, 2026-12-04):**
+  - `l3_death_tail.rs` (`ai_clear_state`): gated clearing self-pointing `TargetLeader` / `FormationLeader` links on
+    `NATIVE_AI_AWARENESS.md`'s shutdown-state condition; because that shutdown flag is not yet decoded/modelled,
+    self-pointing links return `NotRead` before either write, while non-self-pointing links remain a zero-write no-op.
+  - `l3_death_tail.rs` (`activate_event_rule`): verifies `AIComponent.AI` residency and read-only `IAIInterface`
+    implementation (`Vm::plain_interface_read_only`) before refusing with `NotRead`, returning `false` cleanly when
+    the referenced object does not implement `IAIInterface`.
+  - `l3_death_tail.rs` (`check_injured`): resolves both `GetHealth` and `GetMaxHealth` through load-free
+    `Vm::find_loaded_method` before invoking either, returning `NotRead` without loading class code when unloaded.
+  - `l3_death_tail.rs` (`struct_field`) & `targetable.rs` (`field`, `struct_field`): validate `array_dim == 1` on
+    nested tech-death struct fields and champion helper fields before reading slots.
+  - `l3_death_tail_tests.rs`: switched subclass tests to inherited method lookup (`find_method`), started the
+    `PlayTechDeath` normal-kill test at non-255 (`5`) asserting committed write count `+1`, and added synthetic tests
+    for all four MED findings.
