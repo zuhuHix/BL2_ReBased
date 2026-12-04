@@ -974,8 +974,8 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
         }
         other => panic!("{other:?}"),
     }
-    // A shield large enough not to deplete: the plan refuses at the recent-damage record (its tracker field is not
-    // named), the pool unchanged.
+    // A shield large enough not to deplete (DamageTypeDef = None): stage 10 succeeds (RecentDamage untouched), and
+    // Pawn_Armored then reaches stage 14's averted-death refusal before committing the shield pool.
     let big = |run: &mut Run, victim| {
         shield(run, victim);
         let vm = &mut run.world().vm;
@@ -983,9 +983,10 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
         let r = ow_world::pools::read_ref(&vm.space, &reference).unwrap();
         let pool = ow_world::pools::resolve(&vm.space, r).unwrap().1.unwrap();
         crate::hit::access::set(vm, pool, "CurrentValue", Value::Float(1000.0)).unwrap();
+        crate::hit::access::set(vm, pool, "MaxValue", Value::Float(1000.0)).unwrap();
     };
     match bare_hit(ParityMode::Off, "Pawn_Armored", None, big) {
-        Err(VmError::NotYet(n)) => assert!(n.to_string().contains(crate::shield_stage::TRACKER), "{n}"),
+        Err(VmError::NotYet(n)) => assert!(n.to_string().contains("PlayerAvertDeathChance"), "{n}"),
         other => panic!("{other:?}"),
     }
     let r = bare_hit(ParityMode::Reference, "Pawn_Armored", None, shield).unwrap();
@@ -1397,13 +1398,13 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     // WillowPlayerPawn inherits WillowPawn and has both BodyClass (tracked flesh region) and ShieldArmor!
     let _ = player_body;
     set(vm, pipeline, "DamageTypeDef", Value::Object(None));
-    // With DamageTypeDef = None, shield factor is 1.0 -> absorbed > 0 -> refuses at TRACKER before stage 15.
-    // Part 4 below tests stage 10 (zero-factor) + stage 13 (tracked flesh region) + stage 15 (TIMER_START) together!
+    // With DamageTypeDef = None, shield absorbs 20.0 (carry = 0.0, RecentDamage untouched), and stage 15 then sees
+    // health 40.0 < cutoff 50.0 and refuses at TIMER_START before committing the shield pool (pool stays unchanged).
     set(vm, player, "HealthVar", Value::Float(40.0));
     set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
     let err = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap_err();
     assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::TRACKER)),
+        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::TIMER_START)),
         "{err:?}"
     );
     assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(100.0), "shield pool unchanged on stage-10 refusal");
