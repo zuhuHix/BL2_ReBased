@@ -117,6 +117,8 @@ pub const BEGIN_NONDETERMINISTIC: &str =
     "GearboxFramework.BehaviorKernel.BeginNondeterministicProviderRegistration";
 pub const FORCE_UNREGISTER: &str = "GearboxFramework.BehaviorKernel.ForceUnregisterBehaviorConsumer";
 pub const RECORD_PROVIDERS: &str = "docs/verification/NATIVE_BEHAVIOR_PROVIDERS.md";
+/// Record of `BehaviorKernel` allocators, `PID` reuse, `ProcessDeathList` drain, and unregister sweep (#833 §4).
+pub const RECORD_ALLOCATORS: &str = "docs/verification/NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md (section 4)";
 /// `WillowWeapon.OnCreate` (lane IMPL-WEAPON-ONCREATE, NATIVE_WEAPON_ON_CREATE.md section 4).
 pub const ON_CREATE: &str = "WillowGame.WillowWeapon.OnCreate";
 pub const RECORD_ON_CREATE: &str = "docs/verification/NATIVE_WEAPON_ON_CREATE.md";
@@ -155,21 +157,40 @@ pub enum Owner {
     Kernel,
     /// A crate that hands out its own handles (`"ow-mission"`, `"ow-combat"`).
     Crate(&'static str),
-    /// A kernel process that `ForceUnregisterBehaviorConsumer` released. No consumer answers for it (a handle nobody
-    /// owns), and its `PID` stays out of the allocator: when the game hands a released `PID` out again is not read
-    /// (NATIVE_BEHAVIOR_PROVIDERS.md, open question 2).
+    /// A kernel process that `ForceUnregisterBehaviorConsumer` released and queued onto `ProcessDeathList`. No
+    /// consumer answers for it (a handle nobody owns), and its `PID` is NOT reused in the same tick; the next
+    /// [`tick`] drains `ProcessDeathList` onto the LIFO `free_pids` stack for reuse (#833 §4.2).
     Released,
 }
 
-/// A consumer the kernel registered: its object and its providers in registration order (path, provider; the
-/// provider is `None` while it is lent out).
-struct Process {
-    consumer: ObjRef,
-    providers: Vec<(String, Option<Provider>)>,
+/// One initialized provider binding on a kernel [`Process`]: its stock path, its shared slot index in
+/// `Kernel.providers_table`, and its [`Provider`] instance (`None` while lent out).
+pub(super) struct ProviderBinding {
+    pub(super) path: String,
+    pub(super) provider_index: usize,
+    pub(super) provider: Option<Provider>,
+}
+
+/// Shared provider table slot (`Providers` + `ProvidersIndexFreeList`, #833 §4.3).
+struct ProviderSlot {
+    path: String,
+    #[allow(dead_code)]
+    definition: ObjRef,
+    ref_count: u32,
+}
+
+/// A consumer the kernel registered: its object, its providers in registration order, its owned object-variable
+/// slots, its dynamic behavior runtime objects, and whether `BeginNondeterministicProviderRegistration` capped its
+/// replication slot counter to 32 (#833 §4.1–§4.4).
+pub(super) struct Process {
+    pub(super) consumer: ObjRef,
+    pub(super) providers: Vec<ProviderBinding>,
+    object_var_slots: Vec<usize>,
+    dynamic_behaviors: Vec<ObjRef>,
+    nondeterministic: bool,
 }
 
 /// The pack's VM service (module documentation).
-#[derive(Default)]
 pub struct Kernel {
     /// The keys this pack bound.
     bound: DetSet<String>,
@@ -180,11 +201,53 @@ pub struct Kernel {
     routes: DetMap<(&'static str, &'static str), NativeFn>,
     /// native path -> the crates' Reference bodies for a handle nobody owns, by owner.
     fallbacks: DetMap<&'static str, DetMap<&'static str, NativeFn>>,
-    processes: DetMap<i32, Process>,
+    pub(super) processes: DetMap<i32, Process>,
+    /// High-water mark for `RegisterBehaviorConsumer` when `free_pids` is empty (#833 §4.2).
+    next_pid: i32,
+    /// Intrusive LIFO free list (`FirstFreeIndex`) populated when [`tick`] drains `process_death_list` (#833 §4.2).
+    free_pids: Vec<i32>,
+    /// FIFO queue of unregistered kernel `PID`s awaiting the next [`tick`] drain (#833 §4.2).
+    process_death_list: Vec<i32>,
+    /// Debug watch `PID` (`bwatch` / `bunwatch`, `-1` when none; cleared on unregister of that `PID`, #833 §4.2).
+    watched_pid: i32,
+    /// Queued `(PID, provider_index)` provider removals drained before `process_death_list` on [`tick`] (#833 §4.2).
+    provider_removal_list: Vec<(i32, usize)>,
+    /// Shared `(ProviderDef, RefCount)` table (`Providers`, #833 §4.3).
+    providers_table: Vec<Option<ProviderSlot>>,
+    /// Free indices in `providers_table` (`ProvidersIndexFreeList`, #833 §4.3).
+    providers_free_list: Vec<usize>,
+    /// Consumer-owned object-typed variable slots (`ObjectVariables`, #833 §4.3): `None` = free slot, `Some(val)` =
+    /// occupied slot holding `val`.
+    object_variables: Vec<Option<Option<ObjRef>>>,
+    /// Free indices in `object_variables` (`ObjectVariablesIndexFreeList`, #833 §4.3).
+    object_variables_free_list: Vec<usize>,
     /// Pass 2's links (lane IMPL-BEHAVIOR-KERNEL-PASS2): per `CustomEnableCondition` object, the state records linked
     /// to it, in link order. Native state, shared by every consumer of the condition's definition; one kernel per
     /// world plays the instance tag's part (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 4, commit step A).
     condition_links: DetMap<ObjRef, Vec<pass2::Record>>,
+}
+
+impl Default for Kernel {
+    fn default() -> Self {
+        Kernel {
+            bound: DetSet::new(),
+            frames: Vec::new(),
+            owners: DetMap::new(),
+            routes: DetMap::new(),
+            fallbacks: DetMap::new(),
+            processes: DetMap::new(),
+            next_pid: 0,
+            free_pids: Vec::new(),
+            process_death_list: Vec::new(),
+            watched_pid: INVALID_PID,
+            provider_removal_list: Vec::new(),
+            providers_table: Vec::new(),
+            providers_free_list: Vec::new(),
+            object_variables: Vec::new(),
+            object_variables_free_list: Vec::new(),
+            condition_links: DetMap::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Kernel {
@@ -359,7 +422,7 @@ pub fn provider_paths(vm: &Vm, pid: i32) -> Result<Option<Vec<String>>, VmError>
         Some(k) => Ok(borrow(&k)?
             .processes
             .get(&pid)
-            .map(|p| p.providers.iter().map(|(q, _)| q.clone()).collect())),
+            .map(|p| p.providers.iter().map(|b| b.path.clone()).collect())),
         None => Ok(None),
     }
 }
@@ -381,10 +444,194 @@ pub fn with_provider<T>(
     let slot = borrow(&k)?
         .processes
         .get(&pid)
-        .and_then(|p| p.providers.iter().position(|(q, _)| q == path));
+        .and_then(|p| p.providers.iter().position(|b| b.path == path));
     match slot {
         Some(slot) => lend(vm, pid, slot, |vm, p| Ok(f(vm, p))).map(Some),
         None => Ok(None),
+    }
+}
+
+/// Runs one `BehaviorKernel` tick (#833 §4.2, §4.4; UNVERIFIED):
+/// 1. drains `ProviderRemovalList` (removing pending providers from still-active consumers and releasing their
+///    `Providers` refcounts into `ProvidersIndexFreeList`);
+/// 2. drains `ProcessDeathList` head to tail (freeing each `Released` `PID` and pushing it onto the LIFO `free_pids`
+///    stack so the last drained `PID` is reused first on subsequent `RegisterBehaviorConsumer` calls);
+/// 3. ticks active threads on all remaining live kernel consumers' providers in deterministic order.
+pub fn tick(vm: &mut Vm, seconds: f64) -> Result<(), VmError> {
+    let k = kernel(vm)?;
+    let to_tick: Vec<(i32, String)> = {
+        let mut guard = borrow(&k)?;
+        // Phase 1: drain ProviderRemovalList.
+        let removals = std::mem::take(&mut guard.provider_removal_list);
+        for (pid, provider_index) in removals {
+            if guard.owners.get(&pid) != Some(&Owner::Kernel) {
+                continue;
+            }
+            let mut removed_paths = Vec::new();
+            let mut removed_any = false;
+            if let Some(proc) = guard.processes.get_mut(&pid) {
+                let mut i = 0;
+                while i < proc.providers.len() {
+                    if proc.providers[i].provider_index == provider_index {
+                        let b = proc.providers.remove(i);
+                        removed_paths.push(b.path);
+                        removed_any = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if removed_any {
+                release_provider_slot(&mut guard, provider_index);
+                for path in &removed_paths {
+                    for records in guard.condition_links.values_mut() {
+                        records.retain(|r| !(r.pid == pid && r.path == *path));
+                    }
+                }
+            }
+        }
+        // Phase 2: drain ProcessDeathList head-to-tail onto LIFO `free_pids`.
+        let deaths = std::mem::take(&mut guard.process_death_list);
+        for pid in deaths {
+            if guard.owners.get(&pid) == Some(&Owner::Released) {
+                guard.owners.remove(&pid);
+                guard.free_pids.push(pid);
+            }
+        }
+        // Snapshot live (pid, provider_path) pairs for Phase 3 thread tick.
+        let mut list = Vec::new();
+        for (&pid, proc) in &guard.processes {
+            for b in &proc.providers {
+                list.push((pid, b.path.clone()));
+            }
+        }
+        list
+    };
+    // Phase 3: tick active threads on remaining live consumers.
+    for (pid, path) in to_tick {
+        // Re-check liveness by path in case an earlier provider's thread unregistered `pid` or removed a provider.
+        let slot = {
+            let guard = borrow(&k)?;
+            guard
+                .processes
+                .get(&pid)
+                .and_then(|p| p.providers.iter().position(|b| b.path == path))
+        };
+        let Some(slot) = slot else {
+            continue;
+        };
+        lend(vm, pid, slot, |vm, p| p.tick(vm, seconds).map_err(to_vm))?;
+    }
+    Ok(())
+}
+
+/// Sets the kernel's debug watch `PID` (`bwatch` / `bunwatch`; cleared to `-1` when that `PID` unregisters).
+pub fn set_watched_pid(vm: &mut Vm, pid: i32) -> Result<(), VmError> {
+    let k = kernel(vm)?;
+    borrow(&k)?.watched_pid = pid;
+    Ok(())
+}
+
+/// Returns the kernel's debug watch `PID` (`-1` when none).
+pub fn watched_pid(vm: &Vm) -> Result<i32, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?.watched_pid),
+        None => Ok(INVALID_PID),
+    }
+}
+
+/// Queues `(pid, provider_index)` onto `ProviderRemovalList` for drain at the next [`tick`] (or dropped on
+/// `ForceUnregisterBehaviorConsumer`). Returns `false` if `pid` is not an active kernel process.
+pub fn queue_provider_removal(vm: &mut Vm, pid: i32, provider_index: usize) -> Result<bool, VmError> {
+    let k = kernel(vm)?;
+    let mut guard = borrow(&k)?;
+    if guard.owners.get(&pid) != Some(&Owner::Kernel) || !guard.processes.contains_key(&pid) {
+        return Ok(false);
+    }
+    guard.provider_removal_list.push((pid, provider_index));
+    Ok(true)
+}
+
+/// Returns `(provider_index, ref_count)` for an active provider stock path in `Providers`, or `None`.
+pub fn provider_slot_of(vm: &Vm, path: &str) -> Result<Option<(usize, u32)>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => {
+            let guard = borrow(&k)?;
+            Ok(guard
+                .providers_table
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| s.as_ref().filter(|e| e.path == path).map(|e| (i, e.ref_count))))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Snapshot of `ProvidersIndexFreeList`.
+pub fn provider_free_list(vm: &Vm) -> Result<Vec<usize>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?.providers_free_list.clone()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Allocates an `ObjectVariables` slot for consumer `pid` (popping `ObjectVariablesIndexFreeList` if non-empty, else
+/// appending). Returns `None` if `pid` is not an active kernel process.
+pub fn alloc_object_variable(vm: &mut Vm, pid: i32, obj: Option<ObjRef>) -> Result<Option<usize>, VmError> {
+    let k = kernel(vm)?;
+    let mut guard = borrow(&k)?;
+    if !guard.processes.contains_key(&pid) {
+        return Ok(None);
+    }
+    let slot = match guard.object_variables_free_list.pop() {
+        Some(idx) => {
+            guard.object_variables[idx] = Some(obj);
+            idx
+        }
+        None => {
+            let idx = guard.object_variables.len();
+            guard.object_variables.push(Some(obj));
+            idx
+        }
+    };
+    if let Some(proc) = guard.processes.get_mut(&pid) {
+        proc.object_var_slots.push(slot);
+    }
+    Ok(Some(slot))
+}
+
+/// Reads an `ObjectVariables` slot (`None` if freed or out of bounds; `Some(val)` if occupied).
+pub fn object_variable_at(vm: &Vm, slot: usize) -> Result<Option<Option<ObjRef>>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?.object_variables.get(slot).copied().flatten()),
+        None => Ok(None),
+    }
+}
+
+/// Snapshot of `ObjectVariablesIndexFreeList`.
+pub fn object_variable_free_list(vm: &Vm) -> Result<Vec<usize>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?.object_variables_free_list.clone()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Records a dynamic behavior/event object owned by consumer `pid` (cleared on `ForceUnregisterBehaviorConsumer`).
+pub fn add_dynamic_behavior(vm: &mut Vm, pid: i32, obj: ObjRef) -> Result<bool, VmError> {
+    let k = kernel(vm)?;
+    let mut guard = borrow(&k)?;
+    let Some(proc) = guard.processes.get_mut(&pid) else {
+        return Ok(false);
+    };
+    proc.dynamic_behaviors.push(obj);
+    Ok(true)
+}
+
+/// Whether `BeginNondeterministicProviderRegistration` capped consumer `pid`'s replication slot counter to 32.
+pub fn is_nondeterministic(vm: &Vm, pid: i32) -> Result<bool, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?.processes.get(&pid).is_some_and(|p| p.nondeterministic)),
+        None => Ok(false),
     }
 }
 
@@ -433,7 +680,9 @@ fn consumer_handle_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     dispatch(c, CONSUMER_HANDLE, pid)
 }
 
-// RegisterBehaviorConsumer(Consumer) -> BehaviorConsumerHandle (Off only).
+// RegisterBehaviorConsumer(Consumer) -> BehaviorConsumerHandle (Off only, #833 §4.2).
+// Allocates from the LIFO `free_pids` stack (populated by `tick` draining `process_death_list`), else advances
+// `next_pid` high-water mark (skipping any PID already claimed by a crate or still awaiting drain).
 fn register_consumer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let consumer = match c.arg(0)? {
         Value::Object(o) | Value::Interface(o) => *o,
@@ -447,13 +696,16 @@ fn register_consumer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             if k.processes.values().any(|p| p.consumer == o) {
                 return Err(registered_twice());
             }
-            let pid = free_pid(&k, 0)?;
+            let pid = allocate_kernel_pid(&mut k)?;
             claim_in(&mut k, pid, Owner::Kernel)?;
             k.processes.insert(
                 pid,
                 Process {
                     consumer: o,
                     providers: Vec::new(),
+                    object_var_slots: Vec::new(),
+                    dynamic_behaviors: Vec::new(),
+                    nondeterministic: false,
                 },
             );
             pid
@@ -462,28 +714,71 @@ fn register_consumer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     handle_value(c, pid)
 }
 
-// BeginNondeterministicProviderRegistration(out ConsumerHandle), Off only (NATIVE_BEHAVIOR_PROVIDERS.md sections 2
-// and 4): the game caps the consumer's replication slot counter, which nothing in this port reads (no slot numbers, no
-// replication), so nothing changes and the handle is not written, for any PID.
-fn begin_nondeterministic(_c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+// BeginNondeterministicProviderRegistration(out ConsumerHandle), Off only (#833 §4.1, NATIVE_BEHAVIOR_PROVIDERS.md):
+// replication-only slot counter cap (32 = no slot); recorded on live kernel processes without affecting single-player
+// execution, and the caller's handle is never written.
+fn begin_nondeterministic(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pid = c.arg(0).ok().and_then(|v| handle_pid(c.vm, v));
+    if let Some(p) = pid
+        && let Ok(k) = kernel(c.vm)
+        && let Ok(mut guard) = borrow(&k)
+        && guard.owners.get(&p) == Some(&Owner::Kernel)
+        && let Some(proc) = guard.processes.get_mut(&p)
+    {
+        proc.nondeterministic = true;
+    }
     Ok(Value::None)
 }
 
-// ForceUnregisterBehaviorConsumer(out ConsumerHandle), Off only (NATIVE_BEHAVIOR_PROVIDERS.md sections 3 and 4).
-// A kernel process is unregistered: it leaves the process table with its providers, so their running threads and
-// pending work never run again, and its PID is marked released (kept out of the allocator, no consumer answers for
-// it). A crate's handle is `NotYet` (that crate's teardown is not ported here). Then the caller's handle reads -1, in
-// every case that does not refuse: unknown, -1 and released PIDs only get the write.
+// ForceUnregisterBehaviorConsumer(out ConsumerHandle), Off only (#833 §4.2–§4.4, NATIVE_BEHAVIOR_PROVIDERS.md).
+// Preflights handle shape and out-write writability BEFORE mutating kernel state. For a kernel process: queues PID
+// onto `process_death_list` (marked `Owner::Released`, NOT pushed to `free_pids` until next `tick`), clears debug
+// `watched_pid` if equal, drops pending `provider_removal_list` entries, stops threads by removing the process,
+// refcount-releases unique `Providers` slots into `providers_free_list`, frees owned `ObjectVariables` slots into
+// `object_variables_free_list`, clears dynamic behaviors, prunes stale pass-2 condition links, and writes `-1` to
+// the caller's handle. A crate's handle is `NotYet { NotPorted }` before any write.
 fn force_unregister(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let handle = c.arg(0)?.clone();
     let pid = handle_pid(c.vm, &handle);
+    // Preflight handle shape and by-ref writability BEFORE touching kernel state (#833 §4.4).
+    let invalid = with_pid(c.vm, handle, INVALID_PID)?;
+    c.check_out(0, &invalid)?;
     let k = kernel(c.vm)?;
     {
         let mut k = borrow(&k)?;
         match pid.and_then(|p| k.owners.get(&p).copied().map(|o| (p, o))) {
             Some((p, Owner::Kernel)) => {
-                k.processes.remove(&p);
+                if let Some(removed) = k.processes.remove(&p) {
+                    if k.watched_pid == p {
+                        k.watched_pid = INVALID_PID;
+                    }
+                    k.provider_removal_list.retain(|&(q, _)| q != p);
+                    // Deduplicate provider indices on this consumer and release each once (#833 §4.3 step 3).
+                    let mut unique_providers: Vec<usize> = Vec::new();
+                    for b in &removed.providers {
+                        if !unique_providers.contains(&b.provider_index) {
+                            unique_providers.push(b.provider_index);
+                        }
+                    }
+                    for idx in unique_providers {
+                        release_provider_slot(&mut k, idx);
+                    }
+                    // Release owned object-variable slots into ObjectVariablesIndexFreeList (#833 §4.3 step 4).
+                    for slot in removed.object_var_slots {
+                        if let Some(entry) = k.object_variables.get_mut(slot)
+                            && entry.take().is_some()
+                        {
+                            k.object_variables_free_list.push(slot);
+                        }
+                    }
+                    // Prune pass-2 condition links belonging to this dead PID so next-tick PID reuse is clean.
+                    for records in k.condition_links.values_mut() {
+                        records.retain(|r| r.pid != p);
+                    }
+                    // `removed` drops here, stopping running threads and releasing dynamic_behaviors.
+                }
                 k.owners.insert(p, Owner::Released);
+                k.process_death_list.push(p);
             }
             Some((p, Owner::Crate(name))) => {
                 return Err(NotYet::not_ported(
@@ -495,7 +790,6 @@ fn force_unregister(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             _ => {}
         }
     }
-    let invalid = with_pid(c.vm, handle, INVALID_PID)?;
     c.set_out(0, invalid)?;
     Ok(Value::None)
 }
@@ -814,7 +1108,7 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         };
         (
             process.consumer,
-            process.providers.iter().any(|(q, _)| *q == path),
+            process.providers.iter().any(|b| b.path == path),
         )
     };
     if known {
@@ -838,33 +1132,45 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
     p.set_consumer(Some(consumer));
     // Pass 1 runs with the provider in its slot, lent out, so a behavior that reaches its own provider is refused
     // (module documentation) instead of finding it missing.
-    if let Some(process) = borrow(&k)?.processes.get_mut(&pid) {
-        process.providers.push((path.clone(), None));
-    }
+    let provider_index = {
+        let mut held = borrow(&k)?;
+        let idx = acquire_provider_slot(&mut held, &path, definition);
+        if let Some(process) = held.processes.get_mut(&pid) {
+            process.providers.push(ProviderBinding {
+                path: path.clone(),
+                provider_index: idx,
+                provider: None,
+            });
+        }
+        idx
+    };
     let slot = borrow(&k)?
         .processes
         .get(&pid)
         .map_or(0, |p| p.providers.len().saturating_sub(1));
     let result = p.register_consumer(vm).map_err(to_vm);
     let mut held = borrow(&k)?;
-    if let Some(process) = held.processes.get_mut(&pid) {
-        match &result {
-            // Registered: the provider goes into its slot.
-            Ok(()) => {
-                if let Some(entry) = process.providers.get_mut(slot) {
-                    entry.1 = Some(p);
-                }
+    match &result {
+        // Registered: the provider goes into its slot.
+        Ok(()) => {
+            if let Some(process) = held.processes.get_mut(&pid)
+                && let Some(entry) = process.providers.get_mut(slot)
+            {
+                entry.provider = Some(p);
             }
-            // A failed pass 1 registers nothing: the slot goes, so the call can be made again.
-            Err(_) => {
-                if process
+        }
+        // A failed pass 1 registers nothing: the slot goes and the provider refcount is released, so the call can be
+        // made again.
+        Err(_) => {
+            if let Some(process) = held.processes.get_mut(&pid)
+                && process
                     .providers
                     .get(slot)
-                    .is_some_and(|(q, held)| held.is_none() && *q == path)
-                {
-                    process.providers.remove(slot);
-                }
+                    .is_some_and(|b| b.provider.is_none() && b.path == path)
+            {
+                process.providers.remove(slot);
             }
+            release_provider_slot(&mut held, provider_index);
         }
     }
     drop(held);
@@ -1049,6 +1355,67 @@ fn claim_in(k: &mut Kernel, pid: i32, owner: Owner) -> Result<(), VmError> {
     }
 }
 
+pub(super) fn allocate_kernel_pid(k: &mut Kernel) -> Result<i32, VmError> {
+    while let Some(pid) = k.free_pids.pop() {
+        if !k.owners.contains_key(&pid) {
+            return Ok(pid);
+        }
+    }
+    let mut pid = k.next_pid.max(0);
+    while k.owners.contains_key(&pid) {
+        pid = pid.checked_add(1).ok_or(VmError::Registration {
+            key: "consumer PID".to_string(),
+            reason: "no free consumer handle",
+        })?;
+    }
+    k.next_pid = pid.checked_add(1).unwrap_or(i32::MAX);
+    Ok(pid)
+}
+
+fn acquire_provider_slot(k: &mut Kernel, path: &str, definition: ObjRef) -> usize {
+    for (idx, slot) in k.providers_table.iter_mut().enumerate() {
+        if let Some(entry) = slot.as_mut()
+            && entry.path == path
+        {
+            entry.ref_count = entry.ref_count.saturating_add(1);
+            return idx;
+        }
+    }
+    let entry = ProviderSlot {
+        path: path.to_string(),
+        definition,
+        ref_count: 1,
+    };
+    match k.providers_free_list.pop() {
+        Some(idx) => {
+            k.providers_table[idx] = Some(entry);
+            idx
+        }
+        None => {
+            let idx = k.providers_table.len();
+            k.providers_table.push(Some(entry));
+            idx
+        }
+    }
+}
+
+fn release_provider_slot(k: &mut Kernel, index: usize) {
+    let Some(slot) = k.providers_table.get_mut(index) else {
+        return;
+    };
+    let should_free = match slot.as_mut() {
+        Some(entry) => {
+            entry.ref_count = entry.ref_count.saturating_sub(1);
+            entry.ref_count == 0
+        }
+        None => false,
+    };
+    if should_free {
+        *slot = None;
+        k.providers_free_list.push(index);
+    }
+}
+
 fn free_pid(k: &Kernel, from: i32) -> Result<i32, VmError> {
     let mut pid = from.max(0);
     while k.owners.contains_key(&pid) {
@@ -1147,7 +1514,7 @@ fn registered(c: &mut NativeCall<'_>, pid: i32) -> Result<Option<usize>, VmError
     let k = borrow(&k)?;
     Ok(k.processes
         .get(&pid)
-        .and_then(|p| p.providers.iter().position(|(q, _)| *q == path)))
+        .and_then(|p| p.providers.iter().position(|b| b.path == path)))
 }
 
 /// Runs `f` on provider `slot` of process `pid`, taken out of its slot, and puts it back (dropped if the process
@@ -1163,22 +1530,42 @@ fn lend<T>(
         .processes
         .get_mut(&pid)
         .and_then(|p| p.providers.get_mut(slot))
-        .and_then(|(_, p)| p.take());
-    let Some(mut p) = taken else {
+        .and_then(|b| b.provider.take().map(|p| (b.path.clone(), p)));
+    let Some((path, p)) = taken else {
         return Err(NotYet::not_read(
             "a kernel native reaching a provider whose behavior is running (re-entrant use is not modelled)",
             RECORD,
         )
         .into());
     };
-    let result = f(vm, &mut p);
-    if let Some(entry) = borrow(&k)?
-        .processes
-        .get_mut(&pid)
-        .and_then(|q| q.providers.get_mut(slot))
-    {
-        entry.1 = Some(p);
+    struct Restore {
+        k: Rc<RefCell<Kernel>>,
+        pid: i32,
+        path: String,
+        provider: Option<Provider>,
     }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(p) = self.provider.take()
+                && let Ok(mut guard) = self.k.try_borrow_mut()
+                && let Some(entry) = guard
+                    .processes
+                    .get_mut(&self.pid)
+                    .and_then(|q| q.providers.iter_mut().find(|b| b.path == self.path))
+                && entry.provider.is_none()
+            {
+                entry.provider = Some(p);
+            }
+        }
+    }
+    let mut restore = Restore {
+        k: Rc::clone(&k),
+        pid,
+        path,
+        provider: Some(p),
+    };
+    let result = f(vm, restore.provider.as_mut().expect("provider held"));
+    drop(restore);
     result
 }
 
