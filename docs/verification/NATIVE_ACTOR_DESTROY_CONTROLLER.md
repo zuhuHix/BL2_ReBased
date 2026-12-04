@@ -118,6 +118,9 @@ The dead pawn is destroyed later, by its life span or its corpse timers (`Update
 - **Adding, for reference** (read with medium confidence): a controller is added to the head of `ControllerList` by a
   native begin-play step, unless it is already being deleted; a pawn is first removed and then added to the head of
   `PawnList`. So `ControllerList` runs newest first. The step that adds them was not identified by name (UNVERIFIED).
+  **Read since** (2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 2): every controller class's
+  post-begin-play step adds it at the head after `PostBeginPlay`, `SetInitialState` and the base search, unless
+  `bDeleteMe`; the pawn's step is still not read.
 
 ## 5. Off answers, step by step, with the writes in order
 
@@ -227,7 +230,8 @@ when a player controller does take the generic path: a network player, not the s
 2. **UNVERIFIED:** the actor step's engine notification and `GearboxMind`'s two lookups (no game state was seen to
    change; their targets were not read).
 3. **UNVERIFIED:** which native begin-play step adds a controller to `ControllerList`, and whether the port's
-   `AllControllers` iteration must follow its newest-first order.
+   `AllControllers` iteration must follow its newest-first order. (The controller's step read since:
+   NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 2, 2026-12-04.)
 4. **UNVERIFIED:** whether `InteractionProxy` is left pointing at the destroyed proxy (the field is not cleared).
 5. **UNVERIFIED:** whether the mind and the corpse are in a script state at their destroy's entry (5.3), and whether
    `EndState` runs for either.

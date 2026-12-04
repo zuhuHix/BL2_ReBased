@@ -60,6 +60,15 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-LINK3-CONTROLLER-LIST-AND-NSE (2026-12-04, pc-hummer, docs only, on docs/native-link3-controller-list from
+main 3afdfe61):** AI-assisted (Antigravity / Claude Opus 5.5, Gemini 4 Neon). NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md
+closes NATIVE_LINKS_5_13_14_TAIL.md open question 5: every controller class joins the head of `WorldInfo.ControllerList`
+in its shared post-begin-play step after `PostBeginPlay`, `SetInitialState` and the base search unless `bDeleteMe` (the
+combat world's list is empty because its harness makers bypass spawn); and `SkillEffectManager.NotifySkillEvent`'s
+trailing step switches `bAllowSkillActivation` on and drains `DeferredSkillActivationList` through script
+`ActivateSkill` (with an empty delegate), while event 37 fires `OnDownStateBegin`. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
+
 **IMPL-LINK7-LINE-CHECK (2026-11-26, pc-hummer, on fix/rust-link7-line-check, stacked on #816, on main c876a397):**
 AI-assisted (Claude Code, Opus 5.5). NATIVE_LINK7_LINE_CHECK.md section 5 in Off (the hub's ruling in decision 2026-11-26-71): the HUD
 targeting's line check from the view point with the HUD as the source, every primitive through the point-line filter,
