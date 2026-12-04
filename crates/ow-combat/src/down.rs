@@ -180,49 +180,48 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::None)
     })?;
 
-    // GetRevivePct / SetRevivePct: the percentage the HUD shows, stored on the player's replication info when the
-    // pawn has one (dropped otherwise).
-    for path in [
-        "WillowGame.WillowPawn.SetRevivePct",
-        "WillowGame.WillowPlayerPawn.SetRevivePct",
-    ] {
-        bind_fn(vm, path, |c| {
-            let me = this(c, "SetRevivePct")?;
-            let pct = arg_number(c, 0)?;
-            if let Some(info) = object(c.vm, me, "PlayerReplicationInfo")? {
-                set(
-                    c.vm,
-                    info,
-                    "RevivePct",
-                    Value::Float(crate::hit::access::to_f32(pct)),
-                )?;
-            }
+    // GetRevivePct / SetRevivePct and Actor.SetCanTarget: lenient Reference stand-ins only (ParityMode::Reference
+    // stays unchanged; ParityMode::Off binds strict rules in `crate::second_wind` via `go_down::register`).
+    if vm.parity == ow_core::ParityMode::Reference {
+        for path in [
+            "WillowGame.WillowPawn.SetRevivePct",
+            "WillowGame.WillowPlayerPawn.SetRevivePct",
+        ] {
+            bind_fn(vm, path, |c| {
+                let me = this(c, "SetRevivePct")?;
+                let pct = arg_number(c, 0)?;
+                if let Some(info) = object(c.vm, me, "PlayerReplicationInfo")? {
+                    set(
+                        c.vm,
+                        info,
+                        "RevivePct",
+                        Value::Float(crate::hit::access::to_f32(pct)),
+                    )?;
+                }
+                Ok(Value::None)
+            })?;
+        }
+        for path in [
+            "WillowGame.WillowPawn.GetRevivePct",
+            "WillowGame.WillowPlayerPawn.GetRevivePct",
+        ] {
+            bind_fn(vm, path, |c| {
+                let me = this(c, "GetRevivePct")?;
+                let pct = match object(c.vm, me, "PlayerReplicationInfo")? {
+                    Some(info) => get(c.vm, info, "RevivePct")?.map_or(0.0, |v| number(&v)),
+                    None => 0.0,
+                };
+                Ok(Value::Float(crate::hit::access::to_f32(pct)))
+            })?;
+        }
+        bind_fn(vm, "Engine.Actor.SetCanTarget", |c| {
+            let me = this(c, "SetCanTarget")?;
+            let on = arg_truth(c, 0)?;
+            set(c.vm, me, "bCanTarget", Value::Bool(on))?;
+            note(c.vm, format!("SetCanTarget {on}"))?;
             Ok(Value::None)
         })?;
     }
-    for path in [
-        "WillowGame.WillowPawn.GetRevivePct",
-        "WillowGame.WillowPlayerPawn.GetRevivePct",
-    ] {
-        bind_fn(vm, path, |c| {
-            let me = this(c, "GetRevivePct")?;
-            let pct = match object(c.vm, me, "PlayerReplicationInfo")? {
-                Some(info) => get(c.vm, info, "RevivePct")?.map_or(0.0, |v| number(&v)),
-                None => 0.0,
-            };
-            Ok(Value::Float(crate::hit::access::to_f32(pct)))
-        })?;
-    }
-
-    // Actor.SetCanTarget(bool) / CanTarget() / GetCanTarget(): the actor's bCanTarget flag (the cheat flag is not
-    // read). Stand-in for the targeting layer, as the C++.
-    bind_fn(vm, "Engine.Actor.SetCanTarget", |c| {
-        let me = this(c, "SetCanTarget")?;
-        let on = arg_truth(c, 0)?;
-        set(c.vm, me, "bCanTarget", Value::Bool(on))?;
-        note(c.vm, format!("SetCanTarget {on}"))?;
-        Ok(Value::None)
-    })?;
     for path in ["Engine.Actor.CanTarget", "Engine.Actor.GetCanTarget"] {
         bind_fn(vm, path, |c| {
             let me = this(c, "CanTarget")?;

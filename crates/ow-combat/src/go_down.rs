@@ -121,6 +121,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::l3_death_tail::register(vm)?;
     // Link 13-14 bleed-out natives (lane IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5).
     crate::bleed_natives::register(vm)?;
+    // Second Wind exit, kill-skill activation, and headless stand-ins (lane IMPL-SECOND-WIND-EXIT-AND-KILL-SKILLS,
+    // decision 2026-12-04-33).
+    crate::second_wind::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");

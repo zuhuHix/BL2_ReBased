@@ -885,6 +885,11 @@ fn register_hit(vm: &mut Vm) -> Result<(), VmError> {
         },
     )?;
     for path in PRESENTATION_NO_OPS {
+        // Off binds `WillowPlayerController.NotifyInstinctSkillAction` in `crate::second_wind` via `go_down::register`;
+        // Reference keeps the no-op stand-in unchanged.
+        if vm.parity == ParityMode::Off && path == crate::second_wind::NOTIFY_INSTINCT_SKILL_ACTION {
+            continue;
+        }
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     if vm.parity == ParityMode::Reference {

@@ -41,6 +41,7 @@ struct Fx {
     st_inst_set: StructId,
     st_inst_union: StructId,
     st_comp_data: StructId,
+    st_weapon_def_data: StructId,
     has_kill_skill: Rc<Cell<bool>>,
     update_kill_calls: Rc<RefCell<Vec<bool>>>,
     update_kill_return: Rc<Cell<bool>>,
@@ -142,6 +143,8 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "bNetDirty", PropKind::Bool),
         decl(&mut vm, "Role", PropKind::Byte { enum_: Some(enet_role) }),
         decl(&mut vm, "WorldInfo", obj.clone()),
+        decl(&mut vm, "Owner", obj.clone()),
+        decl(&mut vm, "Instigator", obj.clone()),
     ];
     let actor = vm.space.classes.define(ACTOR_CLASS, Some(object), actor_props).unwrap();
 
@@ -165,7 +168,10 @@ fn fx_in(mode: ParityMode) -> Fx {
         .define(WILLOW_PLAYER_PAWN_CLASS, Some(willow_pawn), player_pawn_props)
         .unwrap();
 
-    let ai_pawn_props = vec![decl(&mut vm, "RevivePct", PropKind::Float)];
+    let ai_pawn_props = vec![
+        decl(&mut vm, "RevivePct", PropKind::Float),
+        decl(&mut vm, "PlayerMaster", obj.clone()),
+    ];
     let ai_pawn = vm
         .space
         .classes
@@ -185,44 +191,24 @@ fn fx_in(mode: ParityMode) -> Fx {
         .define(WILLOW_PRI_CLASS, Some(pri_base), willow_pri_props)
         .unwrap();
 
-    // WorldInfo, GameInfo, GlobalsDefinition, WillowGlobals, Dialog classes.
+    // WorldInfo, GameInfo, GlobalsDefinition, WillowGlobals.
     let wi_props = vec![decl(&mut vm, "Game", obj.clone())];
     vm.space.classes.define("Engine.WorldInfo", Some(actor), wi_props).unwrap();
 
     let gi_props = vec![decl(&mut vm, "EffectiveNumPlayers", PropKind::Int)];
     vm.space.classes.define("Engine.GameInfo", Some(actor), gi_props).unwrap();
 
-    let dlg_props = vec![
-        decl(&mut vm, "DET_HealedPlayer", obj.clone()),
-        decl(&mut vm, "HealedPlayerReviveTriggerValue", PropKind::Float),
-    ];
-    vm.space
-        .classes
-        .define(DIALOG_GLOBALS_CLASS, Some(object), dlg_props)
-        .unwrap();
-    let mgr_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
-    vm.space
-        .classes
-        .define(DIALOG_MANAGER_CLASS, Some(object), mgr_props)
-        .unwrap();
-
-    let gdef_props = vec![
-        decl(&mut vm, "Dialog", obj.clone()),
-        decl(
-            &mut vm,
-            "KillSkillDurationsPerPlayers",
-            PropKind::Array(Box::new(PropKind::Float)),
-        ),
-    ];
+    let gdef_props = vec![decl(
+        &mut vm,
+        "KillSkillDurationsPerPlayers",
+        PropKind::Array(Box::new(PropKind::Float)),
+    )];
     vm.space
         .classes
         .define("WillowGame.GlobalsDefinition", Some(object), gdef_props)
         .unwrap();
 
-    let globals_props = vec![
-        decl(&mut vm, "TheGlobalsDefinition", obj.clone()),
-        decl(&mut vm, "TheDialogManager", obj.clone()),
-    ];
+    let globals_props = vec![decl(&mut vm, "TheGlobalsDefinition", obj.clone())];
     vm.space
         .classes
         .define("WillowGame.WillowGlobals", Some(object), globals_props)
@@ -297,13 +283,56 @@ fn fx_in(mode: ParityMode) -> Fx {
         .classes
         .define(WILLOW_DAMAGE_TYPE_DEF_CLASS, Some(object), dt_props)
         .unwrap();
+    let wt_def_props = vec![decl(&mut vm, "WeaponType", PropKind::Byte { enum_: None })];
     vm.space
         .classes
-        .define(WILLOW_WEAPON_CLASS, Some(actor), vec![])
+        .define("WillowGame.WeaponTypeDefinition", Some(object), wt_def_props)
+        .unwrap();
+    let st_weapon_def_data_fields = vec![decl(&mut vm, "WeaponTypeDefinition", obj.clone())];
+    let st_weapon_def_data = vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowWeapon.WeaponDefinitionData", None, st_weapon_def_data_fields)
+        .unwrap();
+    let weapon_props = vec![decl(&mut vm, "DefinitionData", PropKind::Struct(st_weapon_def_data))];
+    let willow_weapon = vm
+        .space
+        .classes
+        .define(WILLOW_WEAPON_CLASS, Some(actor), weapon_props)
         .unwrap();
     vm.space
         .classes
-        .define(WILLOW_PROJECTILE_CLASS, Some(actor), vec![])
+        .define(WILLOW_VEHICLE_WEAPON_CLASS, Some(willow_weapon), vec![])
+        .unwrap();
+    vm.space
+        .classes
+        .define(WILLOW_TURRET_WEAPON_CLASS, Some(willow_weapon), vec![])
+        .unwrap();
+    let proj_def_props = vec![decl(&mut vm, "ProjectileType", PropKind::Byte { enum_: None })];
+    vm.space
+        .classes
+        .define("WillowGame.ProjectileDefinition", Some(object), proj_def_props)
+        .unwrap();
+    let engine_proj = vm
+        .space
+        .classes
+        .define(ENGINE_PROJECTILE_CLASS, Some(actor), vec![])
+        .unwrap();
+    let wproj_props = vec![
+        decl(&mut vm, "Definition", obj.clone()),
+        decl(&mut vm, "GearLikenessActor", obj.clone()),
+    ];
+    vm.space
+        .classes
+        .define(WILLOW_PROJECTILE_CLASS, Some(engine_proj), wproj_props)
+        .unwrap();
+    vm.space
+        .classes
+        .define(ENGINE_VEHICLE_CLASS, Some(pawn), vec![])
+        .unwrap();
+    vm.space
+        .classes
+        .define(WILLOW_DAMAGE_AREA_CLASS, Some(actor), vec![])
         .unwrap();
     let toy_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
     vm.space.classes.define("Test.ToyAsset", Some(object), toy_props).unwrap();
@@ -559,6 +588,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         st_inst_set,
         st_inst_union,
         st_comp_data,
+        st_weapon_def_data,
         has_kill_skill,
         update_kill_calls,
         update_kill_return,
@@ -609,27 +639,28 @@ impl Fx {
         )
     }
 
-    fn install_globals(&mut self, durations: Vec<f32>, dialog_threshold: Option<f32>, with_mgr: bool) -> (ObjRef, ObjRef) {
+    fn install_globals(&mut self, durations: Vec<f32>) -> (ObjRef, ObjRef) {
         let globals = self.make("WillowGame.WillowGlobals");
         let gdef = self.make("WillowGame.GlobalsDefinition");
         let arr: Vec<Value> = durations.into_iter().map(Value::Float).collect();
         self.set(gdef, "KillSkillDurationsPerPlayers", Value::Array(Rc::new(arr)));
-        if let Some(th) = dialog_threshold {
-            let dlg = self.make(DIALOG_GLOBALS_CLASS);
-            let ev = self.make("Test.ToyAsset");
-            self.set(dlg, "DET_HealedPlayer", Value::Object(Some(ev)));
-            self.set(dlg, "HealedPlayerReviveTriggerValue", Value::Float(th));
-            self.set(gdef, "Dialog", Value::Object(Some(dlg)));
-        }
         self.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
-        if with_mgr {
-            let mgr = self.make(DIALOG_MANAGER_CLASS);
-            self.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
-        }
         let mut q = WorldQuery::new();
         q.set_globals(globals);
         self.vm.add_service(q).unwrap();
         (globals, gdef)
+    }
+
+    fn make_weapon_with_type(&mut self, weapon_type: u8) -> ObjRef {
+        let wt_def = self.make("WillowGame.WeaponTypeDefinition");
+        self.set(wt_def, "WeaponType", Value::Byte(weapon_type));
+        let weapon = self.make(WILLOW_WEAPON_CLASS);
+        let def_data = Value::Struct(Rc::new(StructValue {
+            ty: self.st_weapon_def_data,
+            fields: vec![Value::Object(Some(wt_def))],
+        }));
+        self.set(weapon, "DefinitionData", def_data);
+        weapon
     }
 
     fn install_world_info(&mut self, effective_players: i32) -> (ObjRef, ObjRef) {
@@ -675,16 +706,66 @@ fn all_keys_are_unique_and_register_idempotently_in_off() {
     let unique: BTreeSet<&str> = ALL_KEYS.into_iter().collect();
     assert_eq!(unique.len(), ALL_KEYS.len());
 
+    // Register crate::hit::Pack ALONE (no direct second_wind::register first) and prove all 14 keys bind in Off
+    // and execute second_wind's strict Off implementations (not the old lenient Reference stand-ins).
     let mut x = fx_in(ParityMode::Off);
-    register(&mut x.vm).unwrap();
     for path in ALL_KEYS {
         let id = x.vm.find_function(path).unwrap();
-        assert!(x.vm.is_bound(id), "{path} should be bound in Off");
+        assert!(!x.vm.is_bound(id), "{path} must start unbound before hit::Pack");
     }
-    // Second registration succeeds cleanly (keep-existing / first-wins), and registering crate::hit::Pack
-    // afterwards succeeds with zero duplicate-key errors.
-    register(&mut x.vm).unwrap();
     crate::hit::Pack.register(&mut x.vm).unwrap();
+    for path in ALL_KEYS {
+        let id = x.vm.find_function(path).unwrap();
+        assert!(x.vm.is_bound(id), "hit::Pack alone must bind {path} in Off");
+    }
+    // Idempotent re-registration succeeds cleanly (keep-existing / first-wins).
+    register(&mut x.vm).unwrap();
+
+    // Prove strict Off implementations are the active bindings (not down.rs / hit.rs lenient stand-ins):
+    let actor = x.make(ACTOR_CLASS);
+    let err = x.vm.call(x.fn_set_can_target, Some(actor), vec![Value::Int(1)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "Off SetCanTarget must reject non-bool: {err:?}");
+
+    let player = x.make(WILLOW_PLAYER_PAWN_CLASS);
+    let err = x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(f32::NAN)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "Off SetRevivePct must reject NaN: {err:?}");
+
+    let not_pc = x.make("Test.ToyAsset");
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(not_pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { .. }),
+        "Off NotifyInstinctSkillAction must run strict preflight, not no-op: {err:?}"
+    );
+
+    // Reference mode: hit::Pack binds the 6 old lenient stand-ins and leaves the 8 new Off-only keys unbound.
+    let mut r = fx_in(ParityMode::Reference);
+    crate::hit::Pack.register(&mut r.vm).unwrap();
+    let old_ref_keys: BTreeSet<&str> = [
+        ACTOR_SET_CAN_TARGET,
+        PAWN_SET_REVIVE_PCT,
+        PAWN_GET_REVIVE_PCT,
+        PLAYER_PAWN_SET_REVIVE_PCT,
+        PLAYER_PAWN_GET_REVIVE_PCT,
+        NOTIFY_INSTINCT_SKILL_ACTION,
+    ]
+    .into_iter()
+    .collect();
+    for path in ALL_KEYS {
+        let id = r.vm.find_function(path).unwrap();
+        let expected = old_ref_keys.contains(path);
+        assert_eq!(r.vm.is_bound(id), expected, "Reference hit::Pack binding for {path}");
+    }
+    let ref_not_pc = r.make("Test.ToyAsset");
+    assert_eq!(
+        r.vm.call(r.fn_notify_instinct, Some(ref_not_pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap()
+            .ret,
+        Value::None,
+        "Reference NotifyInstinctSkillAction stays the lenient no-op"
+    );
 }
 
 #[test]
@@ -829,8 +910,7 @@ fn oracle7_revive_pct_base_player_and_ai_pawns() {
         .unwrap();
     assert_eq!(x.marks(), before);
 
-    // WillowPlayerPawn with WillowPlayerReplicationInfo + dialog threshold configured.
-    x.install_globals(vec![7.0], Some(0.5), true);
+    // WillowPlayerPawn with WillowPlayerReplicationInfo.
     let wpri = x.make(WILLOW_PRI_CLASS);
     x.set(wpri, "RevivePct", Value::Float(0.25));
     x.set(player, "PlayerReplicationInfo", Value::Object(Some(wpri)));
@@ -839,7 +919,7 @@ fn oracle7_revive_pct_base_player_and_ai_pawns() {
         Value::Float(0.25)
     );
 
-    // Second Wind exit (-1.0) NEVER triggers upward dialog threshold even with headless opt-in OFF.
+    // Second Wind exit (-1.0) and non-increasing writes NEVER trigger upward dialog even with headless opt-in OFF.
     x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(-1.0)])
         .unwrap();
     assert_eq!(x.get(wpri, "RevivePct"), Value::Float(-1.0));
@@ -847,21 +927,20 @@ fn oracle7_revive_pct_base_player_and_ai_pawns() {
         x.vm.call(x.fn_pawn_get_revive, Some(player), vec![]).unwrap().ret,
         Value::Float(-1.0)
     );
-
-    // Upward step still below threshold (0.25 < 0.5) commits cleanly with headless OFF.
-    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.25)])
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(-1.0)])
         .unwrap();
-    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.25));
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(-1.0));
 
-    // Authority upward crossing (0.25 < 0.5 <= 0.5): refuses write-free with NotPorted when headless OFF.
+    // MED-3: authority upward crossing (new_pct > old_pct) refuses write-free with typed NotRead when headless OFF
+    // (threshold/dialog fields are unread in #851 §3.2.2).
     let before = x.marks();
     let err = x
         .vm
-        .call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.5)])
+        .call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.25)])
         .unwrap_err();
-    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(x.marks(), before);
-    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.25));
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(-1.0));
 
     // Non-authority upward crossing commits without triggering dialog even when headless OFF.
     x.set(player, "Role", Value::Byte(1)); // ROLE_SimulatedProxy
@@ -869,7 +948,7 @@ fn oracle7_revive_pct_base_player_and_ai_pawns() {
         .unwrap();
     assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.6));
 
-    // Authority upward crossing with headless opt-in ON: logs harness line AND commits PRI.RevivePct.
+    // Authority upward crossing with headless opt-in ON: logs Ruling 1 stand-in (noting unread threshold) AND commits.
     x.set(player, "Role", Value::Byte(ROLE_AUTHORITY));
     x.set(wpri, "RevivePct", Value::Float(0.2));
     enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
@@ -879,6 +958,7 @@ fn oracle7_revive_pct_base_player_and_ai_pawns() {
     assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.55));
     assert_eq!(x.vm.log.len(), log_before + 1);
     assert_eq!(x.vm.log[log_before], SET_REVIVE_PCT_DIALOG_HEADLESS_LINE);
+    assert!(x.vm.log[log_before].contains("UNVERIFIED: threshold field unread in #851 §3.2.2"));
 
     // WillowAIPawn: reads/writes its own RevivePct (UNVERIFIED fitted) via both base and AI paths.
     let ai = x.make(WILLOW_AI_PAWN_CLASS);
@@ -967,7 +1047,7 @@ fn oracle7_revive_pct_preflight_refuses_nan_mistyped_unloaded_and_array_decls() 
 #[test]
 fn oracle8_notify_instinct_non_kill_action_is_write_free_noop() {
     let mut x = fx();
-    x.install_globals(vec![7.0, 8.0, 9.0, 10.0], None, false);
+    x.install_globals(vec![7.0, 8.0, 9.0, 10.0]);
     x.install_world_info(1);
     let pc = x.make(WILLOW_PC_CLASS);
     let tree = x.make(PLAYER_SKILL_TREE_CLASS);
@@ -1017,7 +1097,7 @@ fn oracle8_notify_instinct_no_kill_skill_zeroes_and_deactivates_only_when_positi
 #[test]
 fn oracle8_notify_instinct_activates_refreshes_and_rolls_back_kill_skills() {
     let mut x = fx();
-    x.install_globals(vec![7.0, 8.0, 9.0, 10.0], None, false);
+    x.install_globals(vec![7.0, 8.0, 9.0, 10.0]);
     let (_wi, game) = x.install_world_info(3);
     let pc = x.make(WILLOW_PC_CLASS);
     let tree = x.make(PLAYER_SKILL_TREE_CLASS);
@@ -1073,7 +1153,7 @@ fn oracle8_notify_instinct_activates_refreshes_and_rolls_back_kill_skills() {
 #[test]
 fn oracle8_notify_instinct_preflight_and_partial_writes_prefix() {
     let mut x = fx();
-    x.install_globals(vec![7.0], None, false);
+    x.install_globals(vec![7.0]);
     x.install_world_info(1);
 
     // Mistyped receiver -> VmError::Script, 0 writes.
@@ -1155,7 +1235,22 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     let stats = x.make(PLAYER_STATS_CLASS);
     let dt_def = x.make(WILLOW_DAMAGE_TYPE_DEF_CLASS);
     x.set(dt_def, "DamageType", Value::Byte(2)); // Shock
-    let weapon = x.make(WILLOW_WEAPON_CLASS);
+    let dt_other = x.make(WILLOW_DAMAGE_TYPE_DEF_CLASS);
+    x.set(dt_other, "DamageType", Value::Byte(7)); // non-1/2/4 element -> silent no-op
+    let pistol = x.make_weapon_with_type(0); // WT_Pistol -> 1
+    let smg = x.make_weapon_with_type(2); // WT_SMG -> 5
+    let ar = x.make_weapon_with_type(4); // WT_AssaultRifle -> 3
+    let launcher = x.make_weapon_with_type(5); // WT_RocketLauncher -> 12
+    let veh = x.make(ENGINE_VEHICLE_CLASS);
+    let veh_wpn = x.make(WILLOW_VEHICLE_WEAPON_CLASS);
+    let turret_wpn = x.make(WILLOW_TURRET_WEAPON_CLASS);
+    let minion = x.make(WILLOW_AI_PAWN_CLASS);
+    x.set(minion, "PlayerMaster", Value::Object(Some(player_pawn)));
+    let frag_def = x.make("WillowGame.ProjectileDefinition");
+    x.set(frag_def, "ProjectileType", Value::Byte(1)); // Frag grenade -> 6
+    let frag_proj = x.make(WILLOW_PROJECTILE_CLASS);
+    x.set(frag_proj, "Instigator", Value::Object(Some(player_pawn)));
+    x.set(frag_proj, "Definition", Value::Object(Some(frag_def)));
     let lp = x.make(LOCAL_PLAYER_CLASS);
 
     // Clean no-op paths with headless opt-in OFF:
@@ -1170,6 +1265,24 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     // 2. UpdateInjuredOverrideAnimNode with Mesh == None -> Ok, 0 log, 0 writes.
     let before = x.marks();
     x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap();
+    assert_eq!(x.marks(), before);
+
+    // 3. MED-4: IncrementPlayerSecondWindStat non-incrementing cases (status elements other than 1/2/4,
+    //    missing status def, Unknown=0, Vehicle=8, VehicleWeapon=9, Melee=10, Turret/minion=11) are silent no-ops
+    //    even with headless opt-in OFF!
+    let before = x.marks();
+    for args in [
+        vec![Value::Class(Some(x.cls_status_effect_src)), Value::Object(Some(dt_other)), Value::Interface(None)],
+        vec![Value::Class(Some(x.cls_status_effect_src)), Value::Object(None), Value::Interface(None)],
+        vec![Value::Class(None), Value::Object(None), Value::Interface(None)],
+        vec![Value::Class(None), Value::Object(None), Value::Interface(Some(veh))],
+        vec![Value::Class(None), Value::Object(None), Value::Interface(Some(veh_wpn))],
+        vec![Value::Class(Some(x.cls_melee_src)), Value::Object(None), Value::Interface(Some(pistol))],
+        vec![Value::Class(None), Value::Object(None), Value::Interface(Some(turret_wpn))],
+        vec![Value::Class(None), Value::Object(None), Value::Interface(Some(minion))],
+    ] {
+        x.vm.call(x.fn_inc_sw_stat, Some(stats), args).unwrap();
+    }
     assert_eq!(x.marks(), before);
 
     // Populate non-empty presentation inputs.
@@ -1195,7 +1308,7 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
             vec![
                 Value::Class(Some(x.cls_status_effect_src)),
                 Value::Object(Some(dt_def)),
-                Value::Interface(Some(weapon)),
+                Value::Interface(Some(pistol)),
             ],
         ),
     ] {
@@ -1252,22 +1365,41 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     assert!(stat_line.starts_with(INCREMENT_SECOND_WIND_STAT_HEADLESS_PREFIX), "{stat_line}");
     assert!(stat_line.contains("status_effect:shock") && stat_line.contains("UNVERIFIED"), "{stat_line}");
 
-    // Also verify melee and weapon causer categories.
+    // MED-4: verify #851 §2.3 weapon-type (incl. SMG=5 / AssaultRifle=3 swap), frag grenade, and launcher categories;
+    // and verify Melee / non-1,2,4 status element produce ZERO log lines even with opt-in ON.
+    for (causer, want) in [
+        (pistol, "causer:pistol"),
+        (smg, "causer:smg"),
+        (ar, "causer:assault_rifle"),
+        (launcher, "causer:launcher"),
+        (frag_proj, "causer:frag_grenade"),
+    ] {
+        x.vm.call(
+            x.fn_inc_sw_stat,
+            Some(stats),
+            vec![Value::Class(None), Value::Object(None), Value::Interface(Some(causer))],
+        )
+        .unwrap();
+        assert!(x.vm.log.last().unwrap().contains(want), "expected {want} in {:?}", x.vm.log.last());
+    }
+    let log_before_silent = x.vm.log.len();
     x.vm.call(
         x.fn_inc_sw_stat,
         Some(stats),
         vec![Value::Class(Some(x.cls_melee_src)), Value::Object(None), Value::Interface(None)],
     )
     .unwrap();
-    assert!(x.vm.log.last().unwrap().contains("causer:melee"));
-
     x.vm.call(
         x.fn_inc_sw_stat,
         Some(stats),
-        vec![Value::Class(None), Value::Object(None), Value::Interface(Some(weapon))],
+        vec![
+            Value::Class(Some(x.cls_status_effect_src)),
+            Value::Object(Some(dt_other)),
+            Value::Interface(None),
+        ],
     )
     .unwrap();
-    assert!(x.vm.log.last().unwrap().contains("causer:weapon"));
+    assert_eq!(x.vm.log.len(), log_before_silent, "non-incrementing stats must be silent no-ops");
 
     assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
 
@@ -1383,7 +1515,7 @@ fn oracle9_stand_ins_and_local_player_preflight_refuse_mistyped_and_unloaded() {
 fn oracle8_notify_instinct_worldinfo_and_globals_fallbacks() {
     // 1. No WorldInfo / Actors -> EffectiveNumPlayers falls back to 1 (index 0: 7.0 * 1.5 = 10.5).
     let mut x = fx();
-    x.install_globals(vec![7.0, 8.0, 9.0, 10.0], None, false);
+    x.install_globals(vec![7.0, 8.0, 9.0, 10.0]);
     let pc = x.make(WILLOW_PC_CLASS);
     let tree = x.make(PLAYER_SKILL_TREE_CLASS);
     x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));

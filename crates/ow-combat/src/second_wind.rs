@@ -16,8 +16,10 @@
 //! - `Actor.SetCanTarget(bool)`: writes `Actor.bCanTarget` with no other side effects.
 //! - `WillowPawn.SetRevivePct(float)` / `GetRevivePct()`: virtual pair dispatched by resident class:
 //!   - base `WillowPawn`: `GetRevivePct` returns `0.0`, `SetRevivePct` is a no-op;
-//!   - `WillowPlayerPawn`: reads/writes `WillowPlayerReplicationInfo.RevivePct`, with the authority upward
-//!     dialog-threshold crossing gated by Hub ruling 1 (always committing `PRI.RevivePct` when allowed);
+//!   - `WillowPlayerPawn`: reads/writes `WillowPlayerReplicationInfo.RevivePct`; non-increasing writes (including
+//!     `-1.0` on Second Wind exit) and non-authority writes commit directly, while authority upward crossings
+//!     (`pct > old_pct`) refuse `NotRead` when opt-in is off and log Hub ruling 1 (`UNVERIFIED: threshold field
+//!     unread in #851 §3.2.2`) + commit when enabled;
 //!   - `WillowAIPawn`: reads/writes its own `RevivePct` float (`UNVERIFIED` (fitted)).
 //! - `WillowPlayerController.NotifyInstinctSkillAction(byte)`: action `!= 2` (`ISA_KilledEnemy`) is a
 //!   write-free no-op; action `2` queries `PlayerSkillTree.HasTrainedASkillOfType(3)` (Kill skill),
@@ -29,15 +31,17 @@
 //! **Explicit opt-in headless Off stand-ins (Hub rulings 1 and 2 in `2026-12-04-29`):**
 //! - [`HeadlessSecondWindPresentationNoOp`] ([`enable_headless_second_wind_presentation_no_op`]): Off-only
 //!   opt-in VM service (refused in `Reference`, refused if enabled twice). When disabled, each stand-in
-//!   refuses with typed `NotYet { NotPorted }`; when enabled, each logs a labelled `UNVERIFIED` harness-input
-//!   line and performs no presentation/telemetry mutation:
+//!   refuses with typed `NotYet { NotPorted }` (or `NotRead` for the unread upward-crossing dialog trigger in
+//!   `WillowPlayerPawn.SetRevivePct`); when enabled, each logs a labelled `UNVERIFIED` harness-input line and
+//!   performs no presentation/telemetry mutation:
 //!   - `WillowHUDGFxMovie.DisplaySecondWind()`
 //!   - `WillowHUDGFxMovie.DisplayGenericRevive(ReviveDef, OtherPRI, bIsOtherEventParticipant)`
 //!   - `WillowPawn.SetInstanceDataOwnerVisibility(bool)` (clean no-op when no `PrimitiveComponent` entries
-//!     exist in `InstanceDataState.Data`)
+//!     exist in `InstanceDataState.Data`; `#851` §3.2.5's per-entry ignore flag name is unread)
 //!   - `WillowPlayerPawn.UpdateInjuredOverrideAnimNode()` (clean no-op when `Mesh` is `None`)
 //!   - `WillowPlayerStats.IncrementPlayerSecondWindStat(DamageTypeClass, DamageTypeDef, DamageCauser)`
-//!   - the authority upward-threshold dialog trigger inside `WillowPlayerPawn.SetRevivePct(float)`
+//!     (classifies `#851` §2.3 `DamageCauserType` and §3.2.4 status elements; non-incrementing cases are silent no-ops)
+//!   - the authority upward-crossing dialog trigger inside `WillowPlayerPawn.SetRevivePct(float)`
 //! - `LocalPlayer.ClearPostProcessSettingsOverride(optional float)`: ALWAYS stays typed `NotYet { NotRead }`
 //!   whenever a resident `LocalPlayer` is present, even when [`HeadlessSecondWindPresentationNoOp`] is enabled.
 
@@ -105,7 +109,8 @@ pub const HEADLESS_SECOND_WIND_INPUT: &str =
 /// Per-call harness-input log lines written when [`HeadlessSecondWindPresentationNoOp`] is enabled.
 pub const SET_REVIVE_PCT_DIALOG_HEADLESS_LINE: &str =
     "harness input: WillowPlayerPawn.SetRevivePct committed PRI.RevivePct and skipped authority \
-     upward-threshold revive dialog trigger (headless presentation stand-in, hub ruling 1 of 2026-12-04-29; UNVERIFIED)";
+     upward-crossing revive dialog trigger (headless presentation stand-in, hub ruling 1 of 2026-12-04-29; \
+     UNVERIFIED: threshold field unread in #851 §3.2.2)";
 pub const DISPLAY_SECOND_WIND_HEADLESS_LINE: &str =
     "harness input: WillowHUDGFxMovie.DisplaySecondWind skipped Flash timeline and PlayUISound presentation \
      (headless presentation stand-in, hub ruling 1 of 2026-12-04-29; UNVERIFIED)";
@@ -120,8 +125,8 @@ pub const INCREMENT_SECOND_WIND_STAT_HEADLESS_PREFIX: &str =
     "harness input: WillowPlayerStats.IncrementPlayerSecondWindStat skipped player stat/challenge increment";
 
 /// Refusal texts for `NotYet` returns.
-pub const SET_REVIVE_PCT_DIALOG_NOT_PORTED: &str =
-    "WillowPlayerPawn.SetRevivePct: authority upward-threshold revive dialog trigger";
+pub const SET_REVIVE_PCT_DIALOG_NOT_READ: &str =
+    "WillowPlayerPawn.SetRevivePct: upward-crossing revive dialog trigger (threshold field unread in #851 §3.2.2)";
 pub const DISPLAY_SECOND_WIND_NOT_PORTED: &str =
     "WillowHUDGFxMovie.DisplaySecondWind: Flash HUD movie timeline and UI sound presentation";
 pub const DISPLAY_GENERIC_REVIVE_NOT_PORTED: &str =
@@ -136,14 +141,14 @@ pub const CLEAR_POST_PROCESS_OVERRIDE_NOT_READ: &str =
     "LocalPlayer.ClearPostProcessSettingsOverride: ULocalPlayer virtual body not read";
 
 const ACTOR_CLASS: &str = "Engine.Actor";
+const ENGINE_PROJECTILE_CLASS: &str = "Engine.Projectile";
+const ENGINE_VEHICLE_CLASS: &str = "Engine.Vehicle";
 const WILLOW_PAWN_CLASS: &str = "WillowGame.WillowPawn";
 const WILLOW_PLAYER_PAWN_CLASS: &str = "WillowGame.WillowPlayerPawn";
 const WILLOW_AI_PAWN_CLASS: &str = "WillowGame.WillowAIPawn";
 const WILLOW_PRI_CLASS: &str = "WillowGame.WillowPlayerReplicationInfo";
 const WILLOW_PC_CLASS: &str = "WillowGame.WillowPlayerController";
 const PLAYER_SKILL_TREE_CLASS: &str = "WillowGame.PlayerSkillTree";
-const DIALOG_GLOBALS_CLASS: &str = "WillowGame.WillowDialogGlobalsDefinition";
-const DIALOG_MANAGER_CLASS: &str = "WillowGame.WillowDialogManager";
 const HUD_GFX_MOVIE_CLASS: &str = "WillowGame.WillowHUDGFxMovie";
 const PRIMITIVE_COMPONENT_CLASS: &str = "Engine.PrimitiveComponent";
 const PLAYER_STATS_CLASS: &str = "WillowGame.WillowPlayerStats";
@@ -151,7 +156,10 @@ const LOCAL_PLAYER_CLASS: &str = "Engine.LocalPlayer";
 const STATUS_EFFECT_SOURCE_CLASS: &str = "WillowGame.WillowDmgSource_StatusEffect";
 const MELEE_SOURCE_CLASS: &str = "WillowGame.WillowDmgSource_Melee";
 const WILLOW_DAMAGE_TYPE_DEF_CLASS: &str = "WillowGame.WillowDamageTypeDefinition";
+const WILLOW_DAMAGE_AREA_CLASS: &str = "WillowGame.WillowDamageArea";
 const WILLOW_WEAPON_CLASS: &str = "WillowGame.WillowWeapon";
+const WILLOW_VEHICLE_WEAPON_CLASS: &str = "WillowGame.WillowVehicleWeapon";
+const WILLOW_TURRET_WEAPON_CLASS: &str = "WillowGame.WillowTurretWeapon";
 const WILLOW_PROJECTILE_CLASS: &str = "WillowGame.WillowProjectile";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -588,62 +596,14 @@ pub fn get_revive_pct(vm: &Vm, pawn: ObjRef) -> Result<f32, VmError> {
     Ok(0.0)
 }
 
-/// Checks whether writing `new_pct` over `old_pct` on `WillowPlayerPawn` crosses the authority upward revive
-/// dialog threshold with a configured `DET_HealedPlayer` event and resident `WillowDialogManager`. Read-only,
-/// load-free.
-fn player_revive_triggers_dialog(
-    vm: &Vm,
-    pawn: ObjRef,
-    old_pct: f32,
-    new_pct: f32,
-    what: &str,
-) -> Result<bool, VmError> {
-    // Only upward transitions can cross old_pct < threshold <= new_pct (e.g. -1.0 on Second Wind exit never fires).
-    if new_pct <= old_pct {
-        return Ok(false);
-    }
-    if !is_authority_role(vm, pawn, what)? {
-        return Ok(false);
-    }
-    let Some(globals) = world_globals(vm)? else {
-        return Ok(false);
-    };
-    resident(vm, globals, what)?;
-    let (_, gdef) = read_object(vm, globals, "TheGlobalsDefinition", what)?;
-    let Some(gdef) = gdef else {
-        return Ok(false);
-    };
-    resident(vm, gdef, what)?;
-    let (_, dialog) = read_object(vm, gdef, "Dialog", what)?;
-    let Some(dialog) = dialog else {
-        return Ok(false);
-    };
-    resident(vm, dialog, what)?;
-    if !is_a(vm, dialog, DIALOG_GLOBALS_CLASS)? {
-        return Ok(false);
-    }
-    let (_, event) = read_object(vm, dialog, "DET_HealedPlayer", what)?;
-    if event.is_none() {
-        return Ok(false);
-    }
-    let (_, threshold) = read_finite_float(vm, dialog, "HealedPlayerReviveTriggerValue", what)?;
-    if !(old_pct < threshold && new_pct >= threshold) {
-        return Ok(false);
-    }
-    let (_, mgr) = read_object(vm, globals, "TheDialogManager", what)?;
-    let Some(mgr) = mgr else {
-        return Ok(false);
-    };
-    resident(vm, mgr, what)?;
-    Ok(is_a(vm, mgr, DIALOG_MANAGER_CLASS)?)
-}
-
 /// `WillowPawn.SetRevivePct(float)` dispatched on the receiver's resident class (UNVERIFIED in game;
 /// `WillowAIPawn.RevivePct` is `UNVERIFIED` (fitted)).
 ///
-/// On `WillowPlayerPawn`, if an authority upward threshold crossing would trigger dialog, refuses write-free
-/// with typed `NotPorted` when [`HeadlessSecondWindPresentationNoOp`] is off, or logs the Hub ruling 1
-/// harness-input line and commits `PRI.RevivePct` when enabled.
+/// On `WillowPlayerPawn`, non-increasing writes (including `-1.0` on Second Wind exit) and non-authority writes
+/// commit `PRI.RevivePct` directly. On an authority upward crossing (`pct > old_pct`), the dialog/threshold fields
+/// are unread in `#851` §3.2.2: when [`HeadlessSecondWindPresentationNoOp`] is off, refuses write-free with typed
+/// `NotRead`; when enabled, logs the Hub ruling 1 presentation stand-in (`UNVERIFIED: threshold field unread in
+/// #851 §3.2.2`) without reading unread fields and commits `PRI.RevivePct`.
 pub fn set_revive_pct(vm: &mut Vm, pawn: ObjRef, pct: f32) -> Result<(), VmError> {
     const WHAT: &str = "WillowPawn.SetRevivePct";
     if !pct.is_finite() {
@@ -665,10 +625,9 @@ pub fn set_revive_pct(vm: &mut Vm, pawn: ObjRef, pct: f32) -> Result<(), VmError
         let (p_revive, old_pct) = read_finite_float(vm, pri, "RevivePct", WHAT)?;
         let val = Value::Float(pct);
         check_write(vm, pri, p_revive, &val, WHAT)?;
-        let triggers_dialog = player_revive_triggers_dialog(vm, pawn, old_pct, pct, WHAT)?;
-        if triggers_dialog {
+        if pct > old_pct && is_authority_role(vm, pawn, WHAT)? {
             if !headless_enabled(vm) {
-                return Err(NotYet::not_ported(SET_REVIVE_PCT_DIALOG_NOT_PORTED, RECORD).into());
+                return Err(NotYet::not_read(SET_REVIVE_PCT_DIALOG_NOT_READ, RECORD).into());
             }
             vm.log.push(SET_REVIVE_PCT_DIALOG_HEADLESS_LINE.to_string());
         }
@@ -858,6 +817,7 @@ pub fn notify_instinct_skill_action(vm: &mut Vm, controller: ObjRef, action: u8)
             if !is_a(vm, tree, PLAYER_SKILL_TREE_CLASS)? {
                 return Err(bad(WHAT, "PlayerSkillTree is not a WillowGame.PlayerSkillTree"));
             }
+            // Note: `HasTrainedASkillOfType` runs before write dry-runs under the assumption its target native is read-only.
             let f_has_trained = find_loaded_method(vm, tree, "HasTrainedASkillOfType", WHAT)?;
             match vm.call(f_has_trained, Some(tree), vec![Value::Byte(SKILL_TYPE_KILL)])?.ret {
                 Value::Bool(b) => b,
@@ -1110,6 +1070,9 @@ fn count_instance_data_primitive_components(vm: &Vm, pawn: ObjRef, what: &str) -
             continue;
         };
         resident(vm, comp, what)?;
+        // UNVERIFIED: `#851` §3.2.5 notes an owner-visibility ignore flag per ComponentData entry, but its property
+        // name is unread in tracked records; conservatively count every resident PrimitiveComponent entry rather than
+        // inventing a field name.
         if is_a(vm, comp, PRIMITIVE_COMPONENT_CLASS)? {
             primitive_count += 1;
         }
@@ -1119,7 +1082,9 @@ fn count_instance_data_primitive_components(vm: &Vm, pawn: ObjRef, what: &str) -
 
 /// `WillowPawn.SetInstanceDataOwnerVisibility(bool)` (§3.2.5, §4.2, Hub ruling 1, UNVERIFIED):
 /// clean no-op when no `PrimitiveComponent` entries exist; when present, refuses with typed `NotPorted` unless
-/// [`HeadlessSecondWindPresentationNoOp`] is enabled (in which case it logs and no-ops).
+/// [`HeadlessSecondWindPresentationNoOp`] is enabled (in which case it logs and no-ops). The per-entry
+/// owner-visibility ignore flag from `#851` §3.2.5 has no recorded field name (unread), so all resident
+/// `PrimitiveComponent` entries conservatively count.
 pub fn set_instance_data_owner_visibility(vm: &mut Vm, pawn: ObjRef, visible: bool) -> Result<(), VmError> {
     const WHAT: &str = "WillowPawn.SetInstanceDataOwnerVisibility";
     resident(vm, pawn, WHAT)?;
@@ -1181,59 +1146,197 @@ fn update_injured_override_anim_node_native(c: &mut NativeCall<'_>) -> Result<Va
     Ok(Value::None)
 }
 
-/// Classifies the resolved Second Wind stat category for harness logging (read-only, load-free; §3.2.4).
+fn read_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
+    let (prop, kind) = scalar_prop(vm, o, name, what)?;
+    if !matches!(kind, PropKind::Byte { .. }) {
+        return Err(bad(what, format!("{name} is declared as {kind:?}, not a byte")));
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Byte(b) => Ok(*b),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+/// Maps `WillowWeapon.DefinitionData.WeaponTypeDefinition.WeaponType` (`EWeaponType`) to `EDamageCauserType`
+/// (`#851` §2.3, UNVERIFIED). Notice `WT_SMG (2) -> 5` and `WT_AssaultRifle (4) -> 3`.
+fn weapon_causer_type(vm: &Vm, weapon: ObjRef, what: &str) -> Result<u8, VmError> {
+    let (p_def, kind) = scalar_prop(vm, weapon, "DefinitionData", what)?;
+    if !matches!(kind, PropKind::Struct(_)) {
+        return Err(bad(what, format!("DefinitionData is declared as {kind:?}, not a struct")));
+    }
+    let def_data = vm.space.read(weapon, PropAddr::scalar(p_def))?;
+    let (wt_val, wt_kind) = struct_field(vm, def_data, "WeaponTypeDefinition", what)?;
+    if !matches!(wt_kind, PropKind::Object { .. }) {
+        return Err(bad(
+            what,
+            format!("DefinitionData.WeaponTypeDefinition is declared as {wt_kind:?}, not an object"),
+        ));
+    }
+    let wt_def = match wt_val {
+        Value::Object(o) => *o,
+        Value::None => None,
+        other => {
+            return Err(bad(
+                what,
+                format!("DefinitionData.WeaponTypeDefinition holds {}, not an object", other.kind_name()),
+            ));
+        }
+    };
+    let Some(wt_def) = wt_def else {
+        return Ok(0);
+    };
+    resident(vm, wt_def, what)?;
+    let wt = read_byte(vm, wt_def, "WeaponType", what)?;
+    Ok(match wt {
+        0 => 1,  // WT_Pistol -> DAMAGE_CAUSER_TYPE_Pistol
+        1 => 2,  // WT_Shotgun -> DAMAGE_CAUSER_TYPE_Shotgun
+        2 => 5,  // WT_SMG -> DAMAGE_CAUSER_TYPE_SMG
+        3 => 4,  // WT_SniperRifle -> DAMAGE_CAUSER_TYPE_SniperRifle
+        4 => 3,  // WT_AssaultRifle -> DAMAGE_CAUSER_TYPE_AssaultRifle
+        5 => 12, // WT_RocketLauncher -> DAMAGE_CAUSER_TYPE_Launcher
+        _ => 0,  // DAMAGE_CAUSER_TYPE_Unknown
+    })
+}
+
+/// Shared `DamageCauserType` (`EDamageCauserType`) classifier from `#851` §2.3 (read-only, load-free, UNVERIFIED).
+fn classify_damage_causer_type(
+    vm: &Vm,
+    damage_type_class: Option<ClassId>,
+    damage_causer: Option<ObjRef>,
+    what: &str,
+) -> Result<u8, VmError> {
+    let mut causer_type: u8 = 0;
+    let mut cand = damage_causer;
+
+    if let Some(actor) = cand
+        && !is_a(vm, actor, ENGINE_PROJECTILE_CLASS)?
+        && is_a(vm, actor, WILLOW_DAMAGE_AREA_CLASS)?
+    {
+        if let (_, Some(owner)) = read_object(vm, actor, "Owner", what)? {
+            resident(vm, owner, what)?;
+            if is_a(vm, owner, ENGINE_PROJECTILE_CLASS)? {
+                cand = Some(owner);
+            } else if is_a(vm, owner, ENGINE_VEHICLE_CLASS)? {
+                causer_type = 9; // DAMAGE_CAUSER_TYPE_VehicleWeapon
+            }
+        }
+    }
+
+    if causer_type == 0
+        && let Some(actor) = cand
+    {
+        if is_a(vm, actor, ENGINE_PROJECTILE_CLASS)? {
+            if let (_, Some(inst)) = read_object(vm, actor, "Instigator", what)? {
+                resident(vm, inst, what)?;
+                if is_a(vm, inst, ENGINE_VEHICLE_CLASS)? {
+                    causer_type = 9; // DAMAGE_CAUSER_TYPE_VehicleWeapon
+                } else if is_a(vm, actor, WILLOW_PROJECTILE_CLASS)? {
+                    if let (_, Some(pdef)) = read_object(vm, actor, "Definition", what)? {
+                        resident(vm, pdef, what)?;
+                        let ptype = read_byte(vm, pdef, "ProjectileType", what)?;
+                        causer_type = match ptype {
+                            0 => {
+                                let likeness = read_object(vm, actor, "GearLikenessActor", what)?.1;
+                                let src = match likeness {
+                                    Some(a) => Some(a),
+                                    None => read_object(vm, actor, "Owner", what)?.1,
+                                };
+                                if let Some(w) = src {
+                                    resident(vm, w, what)?;
+                                    if is_a(vm, w, WILLOW_WEAPON_CLASS)? {
+                                        weapon_causer_type(vm, w, what)?
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    0
+                                }
+                            }
+                            1 => 6,  // PROJECTILE_TYPE_Frag_Grenade
+                            2 => 7,  // PROJECTILE_TYPE_Protean_Grenade
+                            3 => 12, // PROJECTILE_TYPE_Rocket -> Launcher
+                            _ => 0,
+                        };
+                    }
+                }
+            }
+        } else if is_a(vm, actor, WILLOW_WEAPON_CLASS)? {
+            if is_a(vm, actor, WILLOW_VEHICLE_WEAPON_CLASS)? {
+                causer_type = 9; // DAMAGE_CAUSER_TYPE_VehicleWeapon
+            } else if is_a(vm, actor, WILLOW_TURRET_WEAPON_CLASS)? {
+                causer_type = 11; // DAMAGE_CAUSER_TYPE_Turret
+            } else {
+                causer_type = weapon_causer_type(vm, actor, what)?;
+            }
+        } else if is_a(vm, actor, ENGINE_VEHICLE_CLASS)? {
+            causer_type = 8; // DAMAGE_CAUSER_TYPE_Vehicle
+        }
+    }
+
+    // Overrides applied after actor classification (#851 §2.3).
+    if let Some(cls) = damage_type_class
+        && class_is_loaded(vm, cls, MELEE_SOURCE_CLASS)
+    {
+        causer_type = 10; // DAMAGE_CAUSER_TYPE_Melee
+    }
+    if let Some(actor) = cand
+        && is_a(vm, actor, WILLOW_AI_PAWN_CLASS)?
+        && read_object(vm, actor, "PlayerMaster", what)?.1.is_some()
+    {
+        causer_type = 11; // DAMAGE_CAUSER_TYPE_Turret (minion)
+    }
+
+    Ok(causer_type)
+}
+
+/// Classifies the resolved Second Wind stat category (`#851` §2.3 & §3.2.4, read-only, load-free, UNVERIFIED).
+/// Returns `Ok(None)` when the kill produces no Second Wind stat increment (status elements other than 1/2/4 or
+/// missing definition; `DamageCauserType` 0 or 8-11), which is a silent no-op.
 fn second_wind_stat_category(
     vm: &Vm,
     damage_type_class: Option<ClassId>,
     damage_type_def: Option<ObjRef>,
     damage_causer: Option<ObjRef>,
     what: &str,
-) -> Result<&'static str, VmError> {
+) -> Result<Option<&'static str>, VmError> {
     if let Some(cls) = damage_type_class
         && class_is_loaded(vm, cls, STATUS_EFFECT_SOURCE_CLASS)
     {
-        if let Some(def) = damage_type_def
-            && is_a(vm, def, WILLOW_DAMAGE_TYPE_DEF_CLASS)?
-        {
-            let (p_dt, kind) = scalar_prop(vm, def, "DamageType", what)?;
-            if !matches!(kind, PropKind::Byte { .. }) {
-                return Err(bad(what, format!("DamageType is declared as {kind:?}, not a byte")));
-            }
-            let Value::Byte(elem) = *vm.space.read(def, PropAddr::scalar(p_dt))? else {
-                return Err(bad(what, "DamageType does not hold a byte"));
-            };
-            return Ok(match elem {
-                1 => "status_effect:incendiary",
-                2 => "status_effect:shock",
-                4 => "status_effect:corrosive",
-                _ => "status_effect:other",
-            });
+        let Some(def) = damage_type_def else {
+            return Ok(None);
+        };
+        if !is_a(vm, def, WILLOW_DAMAGE_TYPE_DEF_CLASS)? {
+            return Ok(None);
         }
-        return Ok("status_effect:none");
+        let elem = read_byte(vm, def, "DamageType", what)?;
+        return Ok(match elem {
+            1 => Some("status_effect:incendiary"),
+            2 => Some("status_effect:shock"),
+            4 => Some("status_effect:corrosive"),
+            _ => None,
+        });
     }
-    if let Some(cls) = damage_type_class
-        && class_is_loaded(vm, cls, MELEE_SOURCE_CLASS)
-    {
-        return Ok("causer:melee");
-    }
-    if let Some(causer) = damage_causer {
-        if is_a(vm, causer, WILLOW_WEAPON_CLASS)? {
-            return Ok("causer:weapon");
-        }
-        if is_a(vm, causer, WILLOW_PROJECTILE_CLASS)? {
-            return Ok("causer:projectile");
-        }
-        if is_a(vm, causer, WILLOW_AI_PAWN_CLASS)? {
-            return Ok("causer:ai_pawn");
-        }
-        return Ok("causer:other");
-    }
-    Ok("causer:unknown")
+    let causer_type = classify_damage_causer_type(vm, damage_type_class, damage_causer, what)?;
+    Ok(match causer_type {
+        1 => Some("causer:pistol"),
+        2 => Some("causer:shotgun"),
+        3 => Some("causer:assault_rifle"),
+        4 => Some("causer:sniper_rifle"),
+        5 => Some("causer:smg"),
+        6 => Some("causer:frag_grenade"),
+        7 => Some("causer:protean_grenade"),
+        12 => Some("causer:launcher"),
+        13..=16 => Some("causer:special"),
+        // Values 0 (Unknown) and 8-11 (Vehicle, VehicleWeapon, Melee, Turret/minion) do nothing (§3.2.4).
+        _ => None,
+    })
 }
 
-/// `WillowPlayerStats.IncrementPlayerSecondWindStat(DamageTypeClass, DamageTypeDef, DamageCauser)` (§3.2.4, §4.2,
-/// Hub ruling 2, UNVERIFIED): refuses with typed `NotPorted` when [`HeadlessSecondWindPresentationNoOp`] is off;
-/// logs the resolved stat category and no-ops when enabled.
+/// `WillowPlayerStats.IncrementPlayerSecondWindStat(DamageTypeClass, DamageTypeDef, DamageCauser)` (§2.3, §3.2.4,
+/// §4.2, Hub ruling 2, UNVERIFIED): non-incrementing classifications (non-1/2/4 status elements, missing status
+/// definition, `DamageCauserType` 0 and 8-11) are silent no-ops even when opt-in is off; incrementing
+/// classifications (status elements 1/2/4, `DamageCauserType` 1-7 and 12-16) refuse with typed `NotPorted` when
+/// [`HeadlessSecondWindPresentationNoOp`] is off, or log the resolved stat category and no-op when enabled.
 pub fn increment_player_second_wind_stat(
     vm: &mut Vm,
     stats: ObjRef,
@@ -1252,7 +1355,9 @@ pub fn increment_player_second_wind_stat(
     if let Some(causer) = damage_causer {
         resident(vm, causer, WHAT)?;
     }
-    let category = second_wind_stat_category(vm, damage_type_class, damage_type_def, damage_causer, WHAT)?;
+    let Some(category) = second_wind_stat_category(vm, damage_type_class, damage_type_def, damage_causer, WHAT)? else {
+        return Ok(());
+    };
     if !headless_enabled(vm) {
         return Err(NotYet::not_ported(INCREMENT_SECOND_WIND_STAT_NOT_PORTED, RECORD).into());
     }
