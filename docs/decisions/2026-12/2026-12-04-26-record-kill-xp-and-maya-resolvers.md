@@ -47,9 +47,10 @@ Record the clean-room analysis and proposed `ParityMode::Off` implementer contra
 - **Verified:** nothing in the running game; every rule stays `UNVERIFIED` until confirmed via bl-sdk (section 6 of the
   verification note). Two `WillowPlayerController` guard fields in `ApplyExpPointsToExpLevel` (`PlayerClass` check and
   suppress-level-up-count flag bit) are fitted by layout order and stay `UNVERIFIED`.
-- **Pending hub ruling (section 7 of the verification note):** extend `2026-12-04-05`'s explicit headless Off
-  presentation stand-in (`Reference` unchanged, UNVERIFIED) to cover Leviathan telemetry, HUD/LCD XP updates,
-  `BroadcastLocalizedMessage`, `ClientOnExpLevelChange`, and `SetNeedsUpdateOnlineGameSettings` during XP award and
-  level-up while keeping all XP math, pool state, skill points, second-wind reason, game stage, and level-up behaviors
-  strict.
+- **Hub ruling recorded (2026-12-04, `ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game):**
+  approved extending `2026-12-04-05`'s explicit headless Off presentation stand-in to cover Leviathan telemetry
+  (`RecordPointsEarnedEventForPlayer` and native XP events), HUD/LCD XP updates (`UpdateLcdExp`,
+  `BroadcastLocalizedMessage`, `ClientOnExpLevelChange`), and `SetNeedsUpdateOnlineGameSettings` during XP award and
+  level-up while keeping all XP math, truncation, pool state, skill points, second-wind reason, game stage, and
+  level-up behaviors strict.
 - **No code changed**, so no runtime test or measured gate baseline moved.

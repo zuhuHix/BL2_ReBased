@@ -1,7 +1,7 @@
 # Kill XP, level-up trigger, Maya unread context resolvers, and evaluator gaps (2026-12-04)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane ANALYST-KILL-XP-AND-MAYA-RESOLVERS, decision
-`docs/decisions/2026-12/2026-12-04-NNN-record-kill-xp-and-maya-resolvers.md`. Read from the game executable with Ghidra
+`docs/decisions/2026-12/2026-12-04-26-record-kill-xp-and-maya-resolvers.md`. Read from the game executable with Ghidra
 (read-only headless scripts under `tools/ue_lock.ps1`) and from the installed packages (`WillowGame.upk`,
 `GearboxFramework.upk`, `Engine.upk`) with `research/script_disasm.py` and `tools/ghidra/class_layout.py`. Written in
 our own words: no decompiler output, pseudo-code, addresses, byte offsets, byte displacements, listing structure, or
@@ -395,15 +395,13 @@ Fields: `Skill` (`SkillDefinition`), `SkillState` (`ESkillRunState`: `0 = ESS_Ru
 
 ## 7. Open items and hub questions
 
-1. **Hub question (headless Off telemetry / HUD / online-settings hooks in XP and level-up):**
-   `AwardCombatExperienceToParty`, `ExperienceResourcePool::EarnExp`, `ExpEarn`, `ExpLevelUp`, and `OnExpLevelChange`
-   invoke Leviathan telemetry (`RecordPointsEarnedEventForPlayer` and native XP events), HUD/LCD presentation hooks
-   (`UpdateLcdExp`, `BroadcastLocalizedMessage`, `ClientOnExpLevelChange`), and `SetNeedsUpdateOnlineGameSettings`.
-   Recommend extending `2026-12-04-05`'s explicit headless Off presentation stand-in (`Reference` unchanged, UNVERIFIED)
-   to cover these non-gameplay telemetry/presentation/online-settings calls during XP award and level-up, while keeping
-   XP arithmetic, truncation, `ExpPool.CurrentValue`, `ExpLevel`, `ExpPointsNextLevelAt`, `GeneralSkillPoints`,
-   `SpecialistSkillPoints`, `SetSecondWindReason(2)`, `SetGameStage`, and `OnLevelUp`/`OnLevelUpNaturally` behaviors
-   strict.
+1. **Hub ruling recorded (2026-12-04, `ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game):**
+   approved extending `2026-12-04-05`'s explicit headless Off presentation stand-in to cover Leviathan telemetry
+   (`RecordPointsEarnedEventForPlayer` and native XP events), HUD/LCD presentation hooks (`UpdateLcdExp`,
+   `BroadcastLocalizedMessage`, `ClientOnExpLevelChange`), and `SetNeedsUpdateOnlineGameSettings` during XP award and
+   level-up, while keeping XP arithmetic, truncation, `ExpPool.CurrentValue`, `ExpLevel`, `ExpPointsNextLevelAt`,
+   `GeneralSkillPoints`, `SpecialistSkillPoints`, `SetSecondWindReason(2)`, `SetGameStage`, and
+   `OnLevelUp`/`OnLevelUpNaturally` behaviors strict.
 2. **Unread items left out of scope:** DLC level-cap expansion ownership predicate inside `GetMaxExpLevel` (base cap
    `50` suffices for the Phase 4 vertical slice) and `ExperienceResourcePool`'s HUD replication notification helper
    after `PRI.LevelUpCount += 1`.
