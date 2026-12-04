@@ -1056,6 +1056,7 @@ fn class_inputs(vm: &mut Vm, controller: ObjRef, class: Option<ObjRef>) -> Resul
                     other.kind_name()
                 )),
             }
+            injured_attr_preload::preload_injured_attributes(vm, definition)?;
         }
     }
     owner_setup::special_move_owner_setup(vm, pawn_class)?;
@@ -1142,6 +1143,7 @@ fn execute(args: &[String], mode: ParityMode) -> Result<(String, bool), Failure>
 }
 
 pub mod body_class_preload;
+pub mod injured_attr_preload;
 pub mod map_route;
 pub mod owner_setup;
 
