@@ -269,17 +269,17 @@ fn toy_with(mode: ParityMode, extra: &[(&str, &[u8])]) -> Toy {
     ];
     declare(&mut vm, RUN_BEHAVIORS, base, ps, None);
     let resolver = |vm: &mut Vm, all: bool| {
-        let mut ps = vec![
-            param(vm, "DebugCaller", o.clone(), 0),
+        let mut ps = vec![param(vm, "DebugCaller", o.clone(), 0)];
+        if all {
+            ps.push(param(vm, "Contexts", PropKind::Array(Box::new(o.clone())), PropertyDecl::OUT));
+        }
+        ps.extend([
             param(vm, "ContextData", PropKind::Struct(context), 0),
             param(vm, "SelfObject", o.clone(), 0),
             param(vm, "MyInstigatorObject", o.clone(), 0),
             param(vm, "OtherEventParticipantObject", o.clone(), 0),
             param(vm, "EventData", PropKind::Struct(params), PropertyDecl::OPTIONAL),
-        ];
-        if all {
-            ps.push(param(vm, "Contexts", PropKind::Array(Box::new(o.clone())), PropertyDecl::OUT));
-        }
+        ]);
         ps
     };
     let ps = resolver(&mut vm, false);
@@ -578,22 +578,120 @@ fn the_static_context_resolvers_pick_by_selector() {
     for (selector, want) in [(0, Some(me)), (1, Some(inst)), (2, Some(other)), (3, None), (4, Some(own)), (9, None)] {
         let mut args = vec![Value::Object(None), data(&t, selector, "None")];
         args.extend(objects());
-        assert_eq!(t.call(STATIC_CONTEXT, None, args.clone()).unwrap().ret, Value::Object(want), "selector {selector}");
+        assert_eq!(t.call(STATIC_CONTEXT, None, args).unwrap().ret, Value::Object(want), "selector {selector}");
         let empty = t.vm.space.classes.default_value(&PropKind::Struct(t.params)).unwrap();
-        args.push(empty);
-        args.push(Value::Array(Rc::new(Vec::new())));
-        let r = t.call(STATIC_ALL_CONTEXTS, None, args).unwrap();
+        let mut all_args = vec![
+            Value::Object(None),
+            Value::Array(Rc::new(Vec::new())),
+            data(&t, selector, "None"),
+        ];
+        all_args.extend(objects());
+        all_args.push(empty);
+        let r = t.call(STATIC_ALL_CONTEXTS, None, all_args).unwrap();
         assert_eq!(r.ret, Value::Bool(want.is_some()));
-        assert_eq!(r.outs[6], Value::Array(Rc::new(want.into_iter().map(|o| Value::Object(Some(o))).collect())));
+        assert_eq!(r.outs[1], Value::Array(Rc::new(want.into_iter().map(|o| Value::Object(Some(o))).collect())));
     }
     let mut args = vec![Value::Object(None), data(&t, 0, "ToyData")];
     args.extend(objects());
     assert_eq!(t.call(STATIC_CONTEXT, None, args).unwrap().ret, Value::Object(None), "no instance data");
-    let mut args = vec![Value::Object(None), data(&t, 0, "None")];
-    args.extend(objects());
-    args.push(t.vm.space.classes.default_value(&PropKind::Struct(t.params)).unwrap());
-    args.push(Value::Array(Rc::new(vec![Value::Object(Some(own))])));
-    assert!(matches!(t.call(STATIC_ALL_CONTEXTS, None, args).unwrap_err(), VmError::NotYet(_)));
+    let mut all_args = vec![
+        Value::Object(None),
+        Value::Array(Rc::new(vec![Value::Object(Some(own))])),
+        data(&t, 0, "None"),
+    ];
+    all_args.extend(objects());
+    all_args.push(t.vm.space.classes.default_value(&PropKind::Struct(t.params)).unwrap());
+    assert!(matches!(t.call(STATIC_ALL_CONTEXTS, None, all_args).unwrap_err(), VmError::NotYet(_)));
+}
+
+/// `StaticGetAllBehaviorContexts` matches `Engine.upk`'s parameter order (`Contexts` at index 1, `ContextData` at 2,
+/// `Self`/`Instigator`/`Other` at 3..=5, optional `EventData` at 6): omitting optional `EventData` works, a non-array
+/// in slot 1 is refused cleanly instead of misreading `ContextData`, and a non-`out` `Contexts` fails preflight before
+/// touching instance-data resolution.
+#[test]
+fn static_all_contexts_matches_engine_parameter_order_and_preflights_out() {
+    let mut t = toy(ParityMode::Off);
+    let [caller, me, inst, other] = ["Caller", "Me", "Inst", "Other"].map(|n| t.make("Engine.Object", n));
+    let zero = t.vm.space.classes.default_value(&PropKind::Struct(t.context)).unwrap();
+    let none = t.vm.space.names.intern("None");
+    let ctx_data = |t: &Toy, selector: u8| {
+        let d = with(&t.vm, &zero, "BehaviorContext", Value::Byte(selector));
+        with(&t.vm, &d, "InstancedDataContextName", Value::Name(none))
+    };
+
+    // Optional EventData omitted (6 arguments): OtherEventParticipantObject at arg 5 resolves cleanly into outs[1].
+    let r = t
+        .call(
+            STATIC_ALL_CONTEXTS,
+            None,
+            vec![
+                Value::Object(Some(caller)),
+                Value::Array(Rc::new(Vec::new())),
+                ctx_data(&t, 2),
+                Value::Object(Some(me)),
+                Value::Object(Some(inst)),
+                Value::Object(Some(other)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(true));
+    assert_eq!(r.outs[1], Value::Array(Rc::new(vec![Value::Object(Some(other))])));
+
+    // Passing ContextData at index 1 (the old shifted call shape) is rejected cleanly as a non-array Contexts argument.
+    let e = t
+        .call(
+            STATIC_ALL_CONTEXTS,
+            None,
+            vec![
+                Value::Object(Some(caller)),
+                ctx_data(&t, 0),
+                Value::Object(Some(me)),
+                Value::Object(Some(inst)),
+                Value::Object(Some(other)),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(e, VmError::Script { .. }) && e.to_string().contains("not an array"), "{e}");
+
+    // Preflight checks `Contexts` is an `out` parameter before `resolve` runs (even when the base object implements
+    // `Engine.IInstanceData` with a non-None `InstancedDataContextName`, which `resolve` would otherwise reject as
+    // `NotYet`).
+    let base = t.vm.find_class("Engine.BehaviorBase").unwrap();
+    let object = t.vm.find_class("Engine.Object").unwrap();
+    let o = PropKind::Object { class: object };
+    let bad_path = "Engine.BehaviorBase.ToyNonOutAllContexts";
+    let bad_params = vec![
+        param(&mut t.vm, "DebugCaller", o.clone(), 0),
+        param(&mut t.vm, "Contexts", PropKind::Array(Box::new(o.clone())), 0),
+        param(&mut t.vm, "ContextData", PropKind::Struct(t.context), 0),
+        param(&mut t.vm, "SelfObject", o.clone(), 0),
+        param(&mut t.vm, "MyInstigatorObject", o.clone(), 0),
+        param(&mut t.vm, "OtherEventParticipantObject", o, 0),
+    ];
+    let bad_f = declare(&mut t.vm, bad_path, base, bad_params, Some(PropKind::Bool));
+    t.vm.register_native_for(bad_f, Rc::new(static_all_contexts)).unwrap();
+    let instanced = t.make("Engine.ToyInstanced", "Instanced");
+    let named_sym = t.vm.space.names.intern("ToyData");
+    let named_data = with(&t.vm, &with(&t.vm, &zero, "BehaviorContext", Value::Byte(0)), "InstancedDataContextName", Value::Name(named_sym));
+    let e = t
+        .vm
+        .call(
+            bad_f,
+            None,
+            vec![
+                Value::Object(Some(caller)),
+                Value::Array(Rc::new(Vec::new())),
+                named_data,
+                Value::Object(Some(instanced)),
+                Value::Object(None),
+                Value::Object(None),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, VmError::BadArgument { index: 1, .. }) && e.to_string().contains("not an out parameter"),
+        "expected out-parameter preflight refusal before resolve, got {e}"
+    );
 }
 
 /// `GetFirstInstanceDataObject` answers the default without a name, a context, or instance data on the context.

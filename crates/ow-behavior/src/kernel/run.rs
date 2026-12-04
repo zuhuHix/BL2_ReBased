@@ -177,11 +177,14 @@ fn arg_object(c: &NativeCall<'_>, i: usize) -> Result<Option<ObjRef>, VmError> {
     Ok(object_of(c.arg(i)?))
 }
 
-/// The field `name` of struct value `v`, or None when it is not a struct or has no such field.
+/// The field `name` of struct value `v`, or None when it is not a struct, has no such field, or is a fixed-size array.
 fn struct_field<'v>(vm: &Vm, v: &'v Value, name: &str) -> Option<&'v Value> {
     let s = v.as_struct()?;
     let layout = vm.space.classes.struct_layout(s.ty)?;
-    let (entry, _) = layout.field(vm.space.names.find(name)?)?;
+    let (entry, decl) = layout.field(vm.space.names.find(name)?)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
     s.fields.get(usize::try_from(entry).ok()?)
 }
 
@@ -557,22 +560,39 @@ fn static_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 fn static_all_contexts(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const CONTEXTS: usize = 6;
+    // Engine.upk parameter order (BehaviorBase.StaticGetAllBehaviorContexts and BehaviorBase.ApplyBehavior):
+    // 0: DebugCaller, 1: out array<Object> Contexts, 2: ContextData,
+    // 3: SelfObject, 4: MyInstigatorObject, 5: OtherEventParticipantObject, 6: optional EventData.
+    const CONTEXTS: usize = 1;
+    const CONTEXT_DATA: usize = 2;
     if c.arg_count() <= CONTEXTS {
         return Err(script(STATIC_ALL_CONTEXTS, "no Contexts out parameter"));
     }
-    if matches!(c.arg(CONTEXTS)?, Value::Array(a) if !a.is_empty()) {
-        return Err(NotYet::not_read(
-            "StaticGetAllBehaviorContexts with a Contexts array that is not empty (whether it is cleared first)",
-            RECORD_CONTEXT,
-        )
-        .into());
+    match c.arg(CONTEXTS)? {
+        Value::Array(a) if a.is_empty() => {}
+        Value::Array(_) => {
+            return Err(NotYet::not_read(
+                "StaticGetAllBehaviorContexts with a Contexts array that is not empty (whether it is cleared first)",
+                RECORD_CONTEXT,
+            )
+            .into());
+        }
+        other => {
+            return Err(script(
+                STATIC_ALL_CONTEXTS,
+                format!("Contexts holds {}, not an array", other.kind_name()),
+            ));
+        }
     }
-    let data = c.arg(1)?.clone();
-    let objects = [arg_object(c, 2)?, arg_object(c, 3)?, arg_object(c, 4)?];
+    // Preflight out-parameter writability before resolve (which may query Engine.IInstanceData).
+    let empty = Value::Array(Rc::new(Vec::new()));
+    c.check_out(CONTEXTS, &empty)?;
+    let data = c.arg(CONTEXT_DATA)?.clone();
+    let objects = [arg_object(c, 3)?, arg_object(c, 4)?, arg_object(c, 5)?];
     let found = resolve(c.vm, STATIC_ALL_CONTEXTS, &data, objects)?;
     let any = !found.is_empty();
     let array = Value::Array(Rc::new(found.into_iter().map(|o| Value::Object(Some(o))).collect()));
+    c.check_out(CONTEXTS, &array)?;
     c.set_out(CONTEXTS, array)?;
     Ok(Value::Bool(any))
 }

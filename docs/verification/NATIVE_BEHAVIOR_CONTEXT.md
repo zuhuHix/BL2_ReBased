@@ -25,7 +25,7 @@ runner has to do that struct fill; with only one of the two, Marcus's dialog sta
 |---|---|---|---|---|
 | BehaviorBase.GetBehaviorContext | `native final function Object GetBehaviorContext(BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData)` | Marcus use chain: finds the player for the on-use dialog | high (selector, plain path), medium (named instance-data path) | UNVERIFIED |
 | BehaviorBase.StaticGetBehaviorContext | `native static final function Object StaticGetBehaviorContext(Object DebugCaller, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData)` | same resolver, no instance | high | UNVERIFIED |
-| BehaviorBase.StaticGetAllBehaviorContexts | `native static final function bool StaticGetAllBehaviorContexts(Object DebugCaller, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData, out array<Object> Contexts)` | same resolver, all results | medium-high | UNVERIFIED |
+| BehaviorBase.StaticGetAllBehaviorContexts | `native static final function bool StaticGetAllBehaviorContexts(Object DebugCaller, out array<Object> Contexts, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData)` | same resolver, all results | medium-high | UNVERIFIED |
 | BehaviorBase.GetBehaviorContextInterface | `native function Interface GetBehaviorContextInterface(Class InterfaceClass, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData, optional out Object ContextObject)` | same resolver, then an interface of the result | medium | UNVERIFIED |
 | WillowPawn.GetBehaviorConsumerHandle | `native function BehaviorConsumerHandle GetBehaviorConsumerHandle()` (the only function of `IBehaviorConsumer`) | Marcus's consumer handle for every kernel call | high | UNVERIFIED |
 | WillowPawn.InitializeBehaviorProviders | `native function InitializeBehaviorProviders()` | assigns the handle (spawn); open question 2 | medium-high | UNVERIFIED |
@@ -87,8 +87,10 @@ flags such as `final` and `static` were not checked and do not matter for a port
 - **`StaticGetBehaviorContext`:** same resolution; the first parameter in declaration order is a `DebugCaller` object that
   is read and ignored by the resolver. Returns the first object or `None`.
 - **`StaticGetAllBehaviorContexts`:** same resolution, writes **every** contributed object into the `Contexts` out array
-  and returns true when at least one object was produced (the plain path always produces one when the base object is
-  set). Whether the array is cleared first was not read; the out array arrives empty from script.
+  (parameter 2, immediately after `DebugCaller`, as declared in `Engine.upk` and called by `BehaviorBase.ApplyBehavior`;
+  an earlier draft of this table mis-listed `Contexts` last) and returns true when at least one object was produced (the
+  plain path always produces one when the base object is set). Whether the array is cleared first was not read; the out
+  array arrives empty from script.
 - **`GetBehaviorContextInterface`:** resolves the first object as above, writes that object into the optional out
   parameter `ContextObject`, then asks it for the interface named by `InterfaceClass`; with no object (or an object
   without that interface) both the object and the interface result are empty. Used by many behaviors (for example the
