@@ -88,3 +88,11 @@ Clean room: implemented from `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL
   `tools/decisions_index.py` (counts in the lane hand-back).
 - **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Review r2 (#830, 2026-12-04):**
+  - `crates/ow-combat/src/run/tests.rs` & `crates/ow-cli/src/cmd/combat/tests.rs`: updated both `ControllerPool`
+    assertions to query the AI mind's actual mapped health resource (`ResourcePoolManager` -> `Definition.Resource`),
+    asserting `ow_world::pools::existing_pool` finds the pool first and then asserting
+    `EngineQuery::ControllerPool` skips the AI mind (`Ok(None)`).
+  - `crates/ow-combat/src/run/tests.rs`, `crates/ow-cli/src/cmd/mission.rs`, &
+    `crates/ow-mission/src/bridge/adopt_tests.rs`: compared the full exact expected harness-join log line (including
+    each joined controller's `object_path`) rather than prefix/suffix checks.

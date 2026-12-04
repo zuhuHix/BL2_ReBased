@@ -324,16 +324,23 @@ fn mission_script_new_joins_in_off_only_and_adopt_does_not_rejoin() {
         vec![ctrl],
         "MissionScript::new joins controller in Off"
     );
-    let expected_suffix =
-        " joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play step does (UNVERIFIED)";
+    let ctrl_path = {
+        let mut parts = Vec::new();
+        let mut cur = Some(ctrl);
+        while let Some(c) = cur {
+            let x = off_env.world.vm.space.heap.get(c).unwrap();
+            parts.push(off_env.world.vm.space.names.text(x.name).into_owned());
+            cur = x.outer;
+        }
+        parts.reverse();
+        parts.join(".")
+    };
+    let expected_line = format!(
+        "harness input: {ctrl_path} joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play step does (UNVERIFIED)",
+    );
     assert!(
-        off_env
-            .world
-            .vm
-            .log
-            .iter()
-            .any(|l| l.starts_with("harness input: ") && l.ends_with(expected_suffix)),
-        "expected literal harness join log line ending with {expected_suffix:?} in {:?}",
+        off_env.world.vm.log.contains(&expected_line),
+        "expected exact harness join log line {expected_line:?} in {:?}",
         off_env.world.vm.log
     );
 

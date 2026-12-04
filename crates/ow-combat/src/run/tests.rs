@@ -3629,13 +3629,24 @@ fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
         vec![mind, map_player],
         "AI mind prepended ahead of map-spawned local player"
     );
+    let obj_path = |space: &ow_object::heap::ObjectSpace, o: ObjRef| -> String {
+        let mut parts = Vec::new();
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            let x = space.heap.get(c).unwrap();
+            parts.push(space.names.text(x.name).into_owned());
+            cur = x.outer;
+        }
+        parts.reverse();
+        parts.join(".")
+    };
+    let expected_mind_line = format!(
+        "harness input: {}{EXPECTED_SUFFIX}",
+        obj_path(&run.world().vm.space, mind)
+    );
     assert!(
-        run.world()
-            .vm
-            .log
-            .iter()
-            .any(|l| l.starts_with("harness input: ") && l.ends_with(EXPECTED_SUFFIX)),
-        "expected literal harness join line for AI mind: {:?}",
+        run.world().vm.log.contains(&expected_mind_line),
+        "expected exact harness join line {expected_mind_line:?} in {:?}",
         run.world().vm.log
     );
 
@@ -3647,18 +3658,28 @@ fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
         vec![extra_player, mind, map_player],
         "extra player prepended ahead of mind and map-spawned local player"
     );
+    let expected_player_line = format!(
+        "harness input: {}{EXPECTED_SUFFIX}",
+        obj_path(&run.world().vm.space, extra_player)
+    );
+    assert!(
+        run.world().vm.log.contains(&expected_player_line),
+        "expected exact harness join line {expected_player_line:?} in {:?}",
+        run.world().vm.log
+    );
     assert_eq!(
         run.world()
             .vm
             .log
             .iter()
-            .filter(|l| l.starts_with("harness input: ") && l.ends_with(EXPECTED_SUFFIX))
+            .filter(|l| **l == expected_mind_line || **l == expected_player_line)
             .count(),
         2,
-        "harness join logged for both mind and extra player"
+        "harness join logged once each for mind and extra player"
     );
 
-    // Production `WorldController` queries at indices 0..=3 and `ControllerPool` skipping the AI mind.
+    // Production `WorldController` queries at indices 0..=3 and `ControllerPool` skipping the AI mind even though
+    // the mind's ResourcePoolManager has a mapped health pool.
     {
         let vm = &mut run.world().vm;
         assert_eq!(
@@ -3681,10 +3702,27 @@ fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
             None,
             "index 3 past end"
         );
+        let Some(Value::Object(Some(mind_mgr))) = crate::hit::access::get(vm, mind, "ResourcePoolManager").unwrap() else {
+            panic!("AI mind must have a ResourcePoolManager");
+        };
+        let mind_pool = (0..ow_world::pools::POOL_SLOTS)
+            .find_map(|i| ow_world::pools::slot(&vm.space, mind_mgr, i).unwrap())
+            .expect("AI mind must have a mapped health pool");
+        let Some(Value::Object(Some(pool_def))) = crate::hit::access::get(vm, mind_pool, "Definition").unwrap() else {
+            panic!("mind health pool must have a Definition");
+        };
+        let Some(Value::Object(Some(health_res))) = crate::hit::access::get(vm, pool_def, "Resource").unwrap() else {
+            panic!("mind health pool Definition must have a Resource");
+        };
         assert_eq!(
-            vm.engine_query(EngineQuery::ControllerPool { resource: wi }, mind).unwrap(),
+            ow_world::pools::existing_pool(vm, mind_mgr, health_res).unwrap().data,
+            Some(mind_pool),
+            "sanity: AI mind's ResourcePoolManager actually maps health_res to mind_pool"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::ControllerPool { resource: health_res }, mind).unwrap(),
             None,
-            "ControllerPool skips AI mind (not a PlayerController)"
+            "ControllerPool skips AI mind (not a PlayerController) even for its mapped health resource"
         );
     }
 
