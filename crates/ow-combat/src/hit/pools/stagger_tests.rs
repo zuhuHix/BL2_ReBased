@@ -228,12 +228,17 @@ fn the_ai_rule_reads_the_stagger_bool_and_a_plain_willow_pawn_is_false() {
     assert_eq!(x.call("WillowPawn", plain).unwrap(), Value::Bool(false), "a stagger-like field changes nothing");
 }
 
-/// S2: `WillowPlayerPawn`, another `WillowPawn` subclass and a script-only child of `WillowPawn`, whose virtual was not
-/// read (a script-only child of `WillowPawn` is not assumed to answer false).
+/// S2 closure (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): `WillowPlayerPawn` inherits `WillowPawn.IsStaggered`
+/// and returns false with no writes, loads, or draws; unknown direct subclasses of `WillowPawn` (`ToyOtherPawn`,
+/// `ToyPawnChild`) remain S2.
 #[test]
 fn another_pawn_class_is_s2() {
     let mut x = fx();
-    for class in ["WillowPlayerPawn", "ToyOtherPawn", "ToyPawnChild"] {
+    let player = x.pawn("WillowPlayerPawn");
+    let before = x.counters();
+    assert!(!is_staggered(&x.vm, player).unwrap(), "WillowPlayerPawn returns false");
+    assert_eq!(x.counters(), before, "WillowPlayerPawn writes, loads and draws nothing");
+    for class in ["ToyOtherPawn", "ToyPawnChild"] {
         let pawn = x.pawn(class);
         x.refuses(pawn, &format!("the stagger rule of WillowGame.{class}"));
     }
@@ -254,14 +259,23 @@ fn a_native_descendant_of_willow_ai_pawn_is_s2() {
     );
 }
 
-/// S2 through the list carried with the binding: `WillowAICranePawn` and `DeployableTurretActor`, and an invented
-/// child of each (a native class at or above the receiver, below `WillowAIPawn`, holds its own slot).
+/// S2 closure (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): `WillowAICranePawn` and `DeployableTurretActor`, and
+/// their children, inherit `WillowAIPawn.IsStaggered` unchanged and read `StaggerState.bIsStaggered` with zero writes,
+/// loads, or draws. Passing them in an explicit `native` slice to `is_staggered_with` still exercises the unread-native
+/// guard.
 #[test]
 fn the_listed_native_descendants_and_their_children_are_s2() {
     let mut x = fx();
     for class in ["WillowAICranePawn", "ToyCraneChild", "DeployableTurretActor", "ToyTurretChild"] {
         let pawn = x.pawn(class);
-        x.refuses(pawn, &format!("the stagger rule of WillowGame.{class}"));
+        let before = x.counters();
+        assert!(!is_staggered(&x.vm, pawn).unwrap(), "{class}: clear");
+        assert_eq!(x.counters(), before, "{class}: zero writes/loads/draws");
+        x.set_staggered(pawn, true);
+        let before = x.counters();
+        assert!(is_staggered(&x.vm, pawn).unwrap(), "{class}: set");
+        assert_eq!(x.counters(), before, "{class}: zero writes/loads/draws");
+        x.refuses_with(pawn, &NATIVE_AI_PAWN_DESCENDANTS, &format!("the stagger rule of WillowGame.{class}"));
     }
 }
 

@@ -65,11 +65,14 @@
 //! hits at all), ammunition. Actors that forward a hit to an owner are not separated: the enemy pawn takes the direct
 //! path, as the live rows show for bullymongs.
 
-use ow_core::NotYet;
-use ow_object::ids::{ClassId, ObjRef};
+use ow_core::{NotYet, ParityMode};
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
+use ow_world::pools::{Counters, after_counted_writes};
 
 use super::ShotParts;
 use super::access::{
@@ -79,6 +82,15 @@ use super::access::{
 /// The records behind the rules (module documentation).
 pub const RECORD: &str = "NATIVE_WEAPON_TRIGGER_AMMO.md (FiringModeDefinitionFire, ProcessInstantHitBullet); \
      NATIVE_WEAPON_FIRING.md sections 1.1, 1.7 and 6; decision 2026-11-19-06";
+/// The note closing multi-pellet shots, no-firing-mode return, firing-mode `DamageTypeDefinition` override, and
+/// `ImpactResponses` / `RunBehaviorsForImpact` (PR #845, decision 2026-12-04-23). Every rule is UNVERIFIED in game.
+pub const RECORD_GUN_SHOTS: &str = "docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md";
+/// Surface interface queried by `WillowWeapon.GetDamageSurfaceTypeFromImpact`.
+pub const DAMAGE_SURFACE_INTERFACE: &str = "Engine.IDamageSurface";
+/// Named behavior variable key packed by `FiringModeDefinition.RunBehaviorsForImpact`.
+pub const IMPACT_DATA_VAR_NAME: &str = "ImpactData";
+/// `EDamageSurfaceType.SURFACE_Default` (returned when `HitActor` is None or does not implement `IDamageSurface`).
+pub const SURFACE_DEFAULT: u8 = 0;
 
 /// `FiringModeDefinition.EWillowWeaponFireType` (NATIVE_WEAPON_FIRING.md section 1.1, decoded from the package).
 pub const FIRE_TYPES: [&str; 4] = ["Bullet", "Beam", "Rocket", "HitScan"];
@@ -229,7 +241,80 @@ fn not_read(what: impl Into<String>) -> VmError {
 }
 
 /// One pellet of `weapon`'s shot with the firing mode `mode` (module documentation): the checks, then the values.
+///
+/// In `ParityMode::Reference`, every earlier `NotRead` refusal is preserved unchanged. In `ParityMode::Off`,
+/// `FiringModeDef.DamageTypeDefinition` is resolved as a pure override via [`damage_type_for_firing_mode`]
+/// (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §3.3, UNVERIFIED); callers needing multi-pellet shots, no-firing-mode zero-hit
+/// handling, ammo consumption, or `ImpactResponses` / `RunBehaviorsForImpact` use [`plan_shot`],
+/// [`fire_shot_with_ammo`], and [`process_instant_hit_bullet`].
 pub fn shot(vm: &mut Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Shot, VmError> {
+    if vm.parity == ParityMode::Reference {
+        return reference_shot(vm, weapon, mode);
+    }
+    let fire_mode = integer(&required(vm, weapon, "CurrentFireMode", UNIT)?);
+    if fire_mode != 0 {
+        return Err(not_read(format!(
+            "a shot in fire mode {fire_mode} (the weapon's setup script fills fire mode 0 only)"
+        )));
+    }
+    let projectiles = integer(&required(vm, weapon, "ProjectilesPerShot", UNIT)?);
+    if projectiles != 1 {
+        return Err(not_read(format!(
+            "the damage each of {projectiles} projectiles carries (use plan_shot for multi-pellet Off shots)"
+        )));
+    }
+    let Some(mode) = mode else {
+        return Err(not_read(
+            "a shot from a weapon with no firing mode (use plan_shot / fire_shot_with_ammo for Off zero-pellet shots)",
+        ));
+    };
+    let mode = loaded(vm, mode)?;
+    let fire_type = read_fire_type(vm, mode)?;
+    if !required_array(vm, mode, "ImpactResponses")?.is_empty() {
+        return Err(not_read(
+            "a firing mode's ImpactResponses (use process_instant_hit_bullet with an ImpactRecord in Off)",
+        ));
+    }
+    if !required_array(vm, mode, "OnAnyImpact")?.is_empty() {
+        return Err(not_read(
+            "a firing mode's OnAnyImpact behaviors (use process_instant_hit_bullet with an ImpactRecord in Off)",
+        ));
+    }
+    let suppress = required(vm, mode, "bSuppressImpactEffects", UNIT)?;
+    let impact = if truth(vm, &suppress) {
+        None
+    } else {
+        array(vm, weapon, "InstantHitImpactDefinitions")?
+            .first()
+            .and_then(super::access::object_of)
+    };
+    let source = match array(vm, weapon, "InstantHitDamageTypes")?.first() {
+        Some(Value::Class(Some(c))) => *c,
+        _ => {
+            return Err(error(
+                "combat shot: the weapon's InstantHitDamageTypes has no damage class for fire mode 0",
+            ));
+        }
+    };
+    // Off (§3.3): pure override — FiringModeDef.DamageTypeDefinition if non-None, else InstantHitDamageTypeDefinitions[0].
+    let damage_type = damage_type_for_firing_mode(vm, weapon, Some(mode))?;
+    let damage = get(vm, weapon, "InstantHitDamage")?
+        .map(|v| number(&v))
+        .ok_or_else(|| error("combat shot: the weapon has no InstantHitDamage"))?;
+    if !damage.is_finite() {
+        return Err(error("combat shot: the weapon's InstantHitDamage is not finite"));
+    }
+    Ok(Shot {
+        damage,
+        source,
+        damage_type,
+        parts: ShotParts::new(impact, Some(weapon)),
+        fire_type,
+    })
+}
+
+/// `ParityMode::Reference` shot path, unchanged from before PR #845 closures.
+fn reference_shot(vm: &mut Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Shot, VmError> {
     let fire_mode = integer(&required(vm, weapon, "CurrentFireMode", UNIT)?);
     if fire_mode != 0 {
         return Err(not_read(format!(
@@ -253,23 +338,7 @@ pub fn shot(vm: &mut Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Shot, V
     let mut impact = None;
     {
         let mode = loaded(vm, mode)?;
-        let kind = integer(&required(vm, mode, "FireType", UNIT)?);
-        let index = usize::try_from(kind)
-            .ok()
-            .filter(|i| *i < FIRE_TYPES.len())
-            .ok_or_else(|| error(format!("combat shot: the firing mode's FireType {kind} is not one of the four")))?;
-        if matches!(index, 1 | 2) {
-            return Err(NotYet::not_ported(
-                format!(
-                    "a {} shot (its own path, not a bullet's impact: {})",
-                    FIRE_TYPES[index],
-                    path_of(vm, Some(mode))
-                ),
-                RECORD,
-            )
-            .into());
-        }
-        fire_type = index;
+        fire_type = read_fire_type(vm, mode)?;
         if object_of(&required(vm, mode, "DamageTypeDefinition", UNIT)?).is_some() {
             return Err(not_read(
                 "a firing mode with its own DamageTypeDefinition (how it combines with the weapon's is not read)",
@@ -316,4 +385,1135 @@ pub fn shot(vm: &mut Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Shot, V
         fire_type,
     })
 }
+
+fn read_fire_type(vm: &mut Vm, mode: ObjRef) -> Result<usize, VmError> {
+    let kind = integer(&required(vm, mode, "FireType", UNIT)?);
+    let index = usize::try_from(kind)
+        .ok()
+        .filter(|i| *i < FIRE_TYPES.len())
+        .ok_or_else(|| error(format!("combat shot: the firing mode's FireType {kind} is not one of the four")))?;
+    if matches!(index, 1 | 2) {
+        return Err(NotYet::not_ported(
+            format!(
+                "a {} shot (its own path, not a bullet's impact: {})",
+                FIRE_TYPES[index],
+                path_of(vm, Some(mode))
+            ),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(index)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Off multi-pellet, firing-mode DamageTypeDefinition, ammo, and ImpactResponses / RunBehaviorsForImpact
+// (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§1-4, UNVERIFIED in game; Reference unchanged)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Result of [`plan_shot`]: the pellet count and per-pellet [`Shot`] parameters.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotBatch {
+    /// Number of pellets (`ProjectilesPerShot`, clamped to `>= 0`).
+    pub pellets: i32,
+    /// Per-pellet damage and hit-chain parameters.
+    pub shot: Shot,
+}
+
+/// Result of [`fire_shot_with_ammo`]: ammo deducted once per trigger pull plus the planned pellet batch (if any).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiredShot {
+    /// Amount of ammo spent once per trigger pull (`0` when `InvManager.bInfiniteAmmo` is true).
+    pub ammo_spent: i32,
+    /// `None` when `GetFiringModeDefinition()` is `None` (no pellets fired, ammo still spent).
+    pub batch: Option<ShotBatch>,
+}
+
+/// Impact record supplied to [`damage_surface_type_from_impact`], [`run_behaviors_for_impact`], and
+/// [`process_instant_hit_bullet`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImpactRecord {
+    /// `Impact.HitActor`.
+    pub hit_actor: Option<ObjRef>,
+    /// `Impact.HitInfo` (passed to `IDamageSurface.GetDamageSurfaceTypeFromHit`).
+    pub hit_info: Option<Value>,
+    /// Full `Impact` struct value packed into named variable `"ImpactData"` for `RunBehaviorsForImpact`.
+    pub impact_value: Option<Value>,
+}
+
+impl ImpactRecord {
+    pub fn new(hit_actor: Option<ObjRef>, hit_info: Option<Value>, impact_value: Option<Value>) -> Self {
+        Self { hit_actor, hit_info, impact_value }
+    }
+}
+
+/// Result of [`process_instant_hit_bullet`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulletImpactOutcome {
+    /// Resolved `EDamageSurfaceType` (`0` = `SURFACE_Default`).
+    pub surface: u8,
+    /// First matching index in `FiringModeDef.ImpactResponses`, if any.
+    pub response_index: Option<usize>,
+    /// Whether `TakeDamage` ran (`false` when `mode == None` or `bDisableRegularBulletDamage` is true).
+    pub regular_damage_applied: bool,
+    /// Number of non-empty behavior lists dispatched (`OnAnyImpact` and/or `ImpactResponses[idx].Behaviors`).
+    pub behavior_batches_run: usize,
+}
+
+fn check_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let space = &vm.space;
+    let obj = space
+        .heap
+        .get(o)
+        .map_err(|e| error(format!("{what}: object is not live ({e})")))?;
+    let path = ow_attr::eval::class_path(space, o);
+    let label = format!("{path} {}", space.names.text(obj.name));
+    if vm.defs.is_unloaded(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {label} is an unloaded handle (a load is a write)"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(space, o) {
+        return Err(NotYet::not_read(format!("{what}: {label} failed to load"), RECORD_GUN_SHOTS).into());
+    }
+    let slots = space.classes.get_layout(obj.class).map_or(0, |l| l.slot_count());
+    if obj.slots.is_empty() && slots > 0 {
+        return Err(NotYet::not_read(
+            format!("{what}: {label} is a stand-in with no properties"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn scalar_prop(
+    space: &ObjectSpace,
+    class: ClassId,
+    name: &str,
+    what: &str,
+    want: &str,
+    ok: fn(&PropKind) -> bool,
+) -> Result<PropId, VmError> {
+    let cls_path = space.classes.get_layout(class).map(|l| l.path().to_string()).unwrap_or_default();
+    let p = space
+        .prop(class, name)
+        .ok_or_else(|| error(format!("{what}: {cls_path} has no property {name}")))?;
+    match space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && ok(&d.kind) => Ok(p),
+        Some(d) if d.array_dim != 1 => Err(error(format!(
+            "{what}: {cls_path}.{name} is a static array of {} (expected scalar)",
+            d.array_dim
+        ))),
+        _ => Err(error(format!("{what}: {cls_path}.{name} is not {want}"))),
+    }
+}
+
+fn struct_scalar_field(
+    space: &ObjectSpace,
+    ty: StructId,
+    name: &str,
+    what: &str,
+    want: &str,
+    ok: fn(&PropKind) -> bool,
+) -> Result<usize, VmError> {
+    let layout = space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| error(format!("{what}: struct has no layout")))?;
+    let id = space
+        .names
+        .find(name)
+        .ok_or_else(|| error(format!("{what}: struct declares no {name}")))?;
+    let (index, decl) = layout
+        .field(id)
+        .ok_or_else(|| error(format!("{what}: struct declares no {name}")))?;
+    if decl.array_dim != 1 {
+        return Err(error(format!(
+            "{what}: struct.{name} is a static array of {} (expected scalar)",
+            decl.array_dim
+        )));
+    }
+    if !ok(&decl.kind) {
+        return Err(error(format!("{what}: struct.{name} is not {want}")));
+    }
+    usize::try_from(index).map_err(|_| error(format!("{what}: struct.{name} index out of range")))
+}
+
+fn read_scalar_float_finite(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<f64, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = scalar_prop(space, class, name, what, "a float", |k| {
+        matches!(k, PropKind::Float | PropKind::FloatAttribute)
+    })?;
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Float(f) if f.is_finite() => Ok(f64::from(*f)),
+        Value::Float(_) => Err(error(format!("{what}: {name} is not finite"))),
+        other => Err(error(format!("{what}: {name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn read_scalar_int(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = scalar_prop(space, class, name, what, "an int", |k| {
+        matches!(k, PropKind::Int | PropKind::IntAttribute)
+    })?;
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Int(i) => Ok(*i),
+        other => Err(error(format!("{what}: {name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn read_scalar_byte(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = scalar_prop(space, class, name, what, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => Ok(*b),
+        other => Err(error(format!("{what}: {name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn read_scalar_bool(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = scalar_prop(space, class, name, what, "a bool", |k| matches!(k, PropKind::Bool))?;
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(error(format!("{what}: {name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn read_scalar_object(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = scalar_prop(space, class, name, what, "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Object(v) => Ok(*v),
+        other => Err(error(format!("{what}: {name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn read_object_array(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<Vec<Value>, VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = scalar_prop(space, class, name, what, "an array of objects", |k| {
+        matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    })?;
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Array(items) => Ok((**items).clone()),
+        other => Err(error(format!("{what}: {name} holds {}, not an array", other.kind_name()))),
+    }
+}
+
+/// `Pawn.IsPlayerPawn()` for `WillowLightProjectileManager.AddProj` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §2.2,
+/// UNVERIFIED). Strictly read-only and load-free:
+/// - `None` -> `false`;
+/// - `WillowGame.WillowPlayerPawn` (or subclass) -> unconditionally `true`;
+/// - `Engine.Pawn` (or subclass, covering `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowAIPawn`) -> `true` iff
+///   `Controller != None` and `Controller.bIsPlayer == true`;
+/// - non-`Pawn` -> `VmError::Script`.
+pub fn is_player_pawn(vm: &Vm, shooter: Option<ObjRef>) -> Result<bool, VmError> {
+    const WHAT: &str = "Pawn.IsPlayerPawn";
+    let Some(shooter) = shooter else { return Ok(false) };
+    check_resident(vm, shooter, WHAT)?;
+    let space = &vm.space;
+    let class = space.heap.get(shooter)?.class;
+    if space
+        .classes
+        .by_path("WillowGame.WillowPlayerPawn")
+        .is_some_and(|p| space.classes.is_child_of(class, p))
+    {
+        return Ok(true);
+    }
+    let is_pawn = space
+        .classes
+        .by_path("Engine.Pawn")
+        .is_some_and(|p| space.classes.is_child_of(class, p))
+        || space
+            .classes
+            .by_path("WillowGame.WillowPawn")
+            .is_some_and(|p| space.classes.is_child_of(class, p));
+    if !is_pawn {
+        return Err(error(format!(
+            "{WHAT}: {} is not a Pawn",
+            ow_attr::eval::class_path(space, shooter)
+        )));
+    }
+    let Some(ctrl) = read_scalar_object(space, shooter, "Controller", WHAT)? else {
+        return Ok(false);
+    };
+    check_resident(vm, ctrl, WHAT)?;
+    read_scalar_bool(space, ctrl, "bIsPlayer", WHAT)
+}
+
+/// `WillowWeapon.GetMultiProjectileDamage()` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §2.2, UNVERIFIED).
+/// Strictly read-only and load-free. Walks `InstantHitDamageModifierStack`:
+/// - `MT_Scale` (`0`): `val > 0.0` summed into `scale_pos`, `val <= 0.0` summed into `scale_neg`,
+///   `scale_factor = (1.0 + scale_pos) / (1.0 - scale_neg)`;
+/// - `MT_PreAdd` (`1`): summed into `pre_add`;
+/// - `MT_PostAdd` (`2`): summed into `post_add`;
+/// - returns `(pre_add * scale_factor + post_add) / ProjectilesPerShot + InstantHitDamageBaseValue * scale_factor`.
+pub fn get_multi_projectile_damage(vm: &Vm, weapon: ObjRef) -> Result<f64, VmError> {
+    const WHAT: &str = "WillowWeapon.GetMultiProjectileDamage";
+    check_resident(vm, weapon, WHAT)?;
+    let space = &vm.space;
+    let projectiles = read_scalar_int(space, weapon, "ProjectilesPerShot", WHAT)?;
+    if projectiles <= 0 {
+        return Err(error(format!("{WHAT}: ProjectilesPerShot must be > 0, got {projectiles}")));
+    }
+    let base = read_scalar_float_finite(space, weapon, "InstantHitDamageBaseValue", WHAT)?;
+    let stack = read_object_array(space, weapon, "InstantHitDamageModifierStack", WHAT)?;
+    let (mut scale_pos, mut scale_neg, mut pre_add, mut post_add) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for entry in &stack {
+        let m = match entry {
+            Value::Object(Some(m)) => *m,
+            Value::Object(None) => continue,
+            other => {
+                return Err(error(format!(
+                    "{WHAT}: InstantHitDamageModifierStack entry holds {}, not an object",
+                    other.kind_name()
+                )));
+            }
+        };
+        check_resident(vm, m, WHAT)?;
+        let kind = read_scalar_byte(space, m, "Type", WHAT)?;
+        let val = read_scalar_float_finite(space, m, "Value", WHAT)?;
+        match kind {
+            0 => {
+                if val > 0.0 {
+                    scale_pos += val;
+                } else {
+                    scale_neg += val;
+                }
+            }
+            1 => pre_add += val,
+            2 => post_add += val,
+            other => return Err(error(format!("{WHAT}: unknown AttributeModifier.Type {other}"))),
+        }
+    }
+    let denom = 1.0 - scale_neg;
+    if !denom.is_finite() || denom == 0.0 {
+        return Err(error(format!("{WHAT}: non-finite or zero scale denominator")));
+    }
+    let scale_factor = (1.0 + scale_pos) / denom;
+    let per_pellet = (pre_add * scale_factor + post_add) / f64::from(projectiles) + base * scale_factor;
+    if !(scale_factor.is_finite() && per_pellet.is_finite()) {
+        return Err(error(format!("{WHAT}: computed per-pellet damage is not finite")));
+    }
+    Ok(per_pellet)
+}
+
+/// Per-pellet damage in Off (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §2.2, UNVERIFIED):
+/// - `HitScan` (`fire_type == 3`): always full `InstantHitDamage`;
+/// - `Bullet` (`fire_type == 0`): full `InstantHitDamage` when `projectiles <= 1`, `shooter == None`, or
+///   `!is_player_pawn(shooter)`; [`get_multi_projectile_damage`] when `projectiles > 1` and `is_player_pawn(shooter)`.
+pub fn pellet_damage(
+    vm: &Vm,
+    weapon: ObjRef,
+    fire_type: usize,
+    projectiles: i32,
+    shooter: Option<ObjRef>,
+) -> Result<f64, VmError> {
+    const WHAT: &str = "combat shot";
+    check_resident(vm, weapon, WHAT)?;
+    let full = read_scalar_float_finite(&vm.space, weapon, "InstantHitDamage", WHAT)?;
+    if fire_type == 3 || projectiles <= 1 || shooter.is_none() {
+        return Ok(full);
+    }
+    if is_player_pawn(vm, shooter)? {
+        get_multi_projectile_damage(vm, weapon)
+    } else {
+        Ok(full)
+    }
+}
+
+/// `WillowWeapon.GetDamageTypeDefinitionForFiringMode(FiringModeDef)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §3.3,
+/// UNVERIFIED). Strictly read-only and load-free. Pure override:
+/// 1. `FiringModeDef.DamageTypeDefinition` when `mode` is `Some` and its field is non-None;
+/// 2. else `weapon.InstantHitDamageTypeDefinitions[0]` when non-empty (always index `0`, not `CurrentFireMode`);
+/// 3. else `None`.
+pub fn damage_type_for_firing_mode(vm: &Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
+    const WHAT: &str = "WillowWeapon.GetDamageTypeDefinitionForFiringMode";
+    check_resident(vm, weapon, WHAT)?;
+    let space = &vm.space;
+    let defs = read_object_array(space, weapon, "InstantHitDamageTypeDefinitions", WHAT)?;
+    if let Some(mode) = mode {
+        check_resident(vm, mode, WHAT)?;
+        if let Some(dt) = read_scalar_object(space, mode, "DamageTypeDefinition", WHAT)? {
+            return Ok(Some(dt));
+        }
+    }
+    match defs.first() {
+        Some(Value::Object(o)) => Ok(*o),
+        Some(other) => Err(error(format!(
+            "{WHAT}: InstantHitDamageTypeDefinitions[0] holds {}, not an object",
+            other.kind_name()
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Preflight for [`consume_shot_ammo`]: returns `Ok(None)` if infinite ammo (`bInfiniteAmmo == true`), or
+/// `Ok(Some((add_ammo_fn, shot_cost)))` after validating residency, scalar declarations, finite floats, and VM call
+/// entry (`check_call`) with zero writes/loads.
+fn preflight_consume_ammo(vm: &Vm, weapon: ObjRef) -> Result<Option<(FuncId, i32)>, VmError> {
+    const WHAT: &str = "WillowWeapon.ConsumeAmmo";
+    check_resident(vm, weapon, WHAT)?;
+    let space = &vm.space;
+    let class = space.heap.get(weapon)?.class;
+    let cost_p = scalar_prop(space, class, "ShotCost", WHAT, "an int or float", |k| {
+        matches!(k, PropKind::Int | PropKind::IntAttribute | PropKind::Float | PropKind::FloatAttribute)
+    })?;
+    let shot_cost = match space.read(weapon, PropAddr::scalar(cost_p))? {
+        Value::Int(i) => *i,
+        Value::Float(f) if f.is_finite() => ow_core::num::trunc_i32_f64(f64::from(*f)),
+        Value::Float(_) => return Err(error(format!("{WHAT}: ShotCost is not finite"))),
+        other => return Err(error(format!("{WHAT}: ShotCost holds {}, not an int or float", other.kind_name()))),
+    };
+    if let Some(mgr) = read_scalar_object(space, weapon, "InvManager", WHAT)? {
+        check_resident(vm, mgr, WHAT)?;
+        if read_scalar_bool(space, mgr, "bInfiniteAmmo", WHAT)? {
+            return Ok(None);
+        }
+    }
+    let state = space.heap.get(weapon)?.state;
+    let f = match vm.find_loaded_method(class, "AddAmmo", state) {
+        None => {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: code of AddAmmo on {} is not loaded (a load is a write)", ow_attr::eval::class_path(space, weapon)),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        }
+        Some(None) => return Err(error(format!("{WHAT}: {} has no AddAmmo", ow_attr::eval::class_path(space, weapon)))),
+        Some(Some(f)) => f,
+    };
+    let delta = shot_cost.checked_neg().ok_or_else(|| error(format!("{WHAT}: ShotCost overflow")))?;
+    vm.check_call(f, vec![Value::Int(delta)])?;
+    Ok(Some((f, shot_cost)))
+}
+
+/// `WillowWeapon.ConsumeAmmo(CurrentFireMode)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §2.1 step 1, Off only, UNVERIFIED):
+/// deducts `ShotCost` ONCE per trigger pull via `AddAmmo(-ShotCost)` unless `InvManager.bInfiniteAmmo` is true.
+pub fn consume_shot_ammo(vm: &mut Vm, weapon: ObjRef) -> Result<i32, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read("WillowWeapon.ConsumeAmmo is Off-only (Reference unchanged)", RECORD_GUN_SHOTS).into());
+    }
+    let Some((f, shot_cost)) = preflight_consume_ammo(vm, weapon)? else {
+        return Ok(0);
+    };
+    let before = Counters::read(vm);
+    let delta = -shot_cost;
+    vm.call(f, Some(weapon), vec![Value::Int(delta)])
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+    Ok(shot_cost)
+}
+
+/// Plans a full trigger pull's pellets in `ParityMode::Off` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§2-3, UNVERIFIED).
+/// Strictly read-only and load-free in Off; in `ParityMode::Reference` delegates to [`reference_shot`] unchanged.
+///
+/// - When `mode == None` in Off: returns `Ok(None)` (`InstantFire` returns immediately without firing any pellets).
+/// - When `mode == Some(m)` in Off: resolves `FireType` (`Bullet` 0 or `HitScan` 3; `Beam`/`Rocket` -> `NotPorted`),
+///   `ProjectilesPerShot` (0..N), per-pellet damage (`GetMultiProjectileDamage` for player multi-pellet `Bullet`, full
+///   `InstantHitDamage` for AI, single-pellet, or `HitScan`), and pure-override `DamageTypeDefinition`.
+pub fn plan_shot(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    mode: Option<ObjRef>,
+    shooter: Option<ObjRef>,
+) -> Result<Option<ShotBatch>, VmError> {
+    if vm.parity == ParityMode::Reference {
+        let s = reference_shot(vm, weapon, mode)?;
+        return Ok(Some(ShotBatch { pellets: 1, shot: s }));
+    }
+    const WHAT: &str = "combat shot";
+    check_resident(vm, weapon, WHAT)?;
+    let fire_mode = read_scalar_byte(&vm.space, weapon, "CurrentFireMode", WHAT)?;
+    if fire_mode != 0 {
+        return Err(not_read(format!(
+            "a shot in fire mode {fire_mode} (the weapon's setup script fills fire mode 0 only)"
+        )));
+    }
+    let Some(mode) = mode else {
+        // §3.1: InstantFire returns immediately when GetFiringModeDefinition() is None (zero pellets, zero hits).
+        return Ok(None);
+    };
+    check_resident(vm, mode, WHAT)?;
+    let fire_type_byte = read_scalar_byte(&vm.space, mode, "FireType", WHAT)?;
+    let fire_type = usize::from(fire_type_byte);
+    if fire_type >= FIRE_TYPES.len() {
+        return Err(error(format!(
+            "{WHAT}: the firing mode's FireType {fire_type_byte} is not one of the four"
+        )));
+    }
+    if matches!(fire_type, 1 | 2) {
+        return Err(NotYet::not_ported(
+            format!("a {} shot (its own path, not a bullet's impact: {})", FIRE_TYPES[fire_type], path_of(vm, Some(mode))),
+            RECORD,
+        )
+        .into());
+    }
+    let projectiles = read_scalar_int(&vm.space, weapon, "ProjectilesPerShot", WHAT)?;
+    let suppress = read_scalar_bool(&vm.space, mode, "bSuppressImpactEffects", WHAT)?;
+    let damage_type = damage_type_for_firing_mode(vm, weapon, Some(mode))?;
+    // Validate ImpactResponses and OnAnyImpact schemas (non-empty arrays are handled by process_instant_hit_bullet).
+    let _ = read_impact_responses(&vm.space, mode, WHAT)?;
+    let _ = read_object_array(&vm.space, mode, "OnAnyImpact", WHAT)?;
+    let impact = if suppress {
+        None
+    } else {
+        read_object_array(&vm.space, weapon, "InstantHitImpactDefinitions", WHAT)?
+            .first()
+            .and_then(object_of)
+    };
+    let source = {
+        let class = vm.space.heap.get(weapon)?.class;
+        let p = scalar_prop(&vm.space, class, "InstantHitDamageTypes", WHAT, "an array of classes", |k| {
+            matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Class { .. }))
+        })?;
+        match vm.space.read(weapon, PropAddr::scalar(p))? {
+            Value::Array(items) => match items.first() {
+                Some(Value::Class(Some(c))) => *c,
+                _ => {
+                    return Err(error(
+                        "combat shot: the weapon's InstantHitDamageTypes has no damage class for fire mode 0",
+                    ));
+                }
+            },
+            other => return Err(error(format!("{WHAT}: InstantHitDamageTypes holds {}, not an array", other.kind_name()))),
+        }
+    };
+    let damage = pellet_damage(vm, weapon, fire_type, projectiles, shooter)?;
+    let pellets = projectiles.max(0);
+    Ok(Some(ShotBatch {
+        pellets,
+        shot: Shot {
+            damage,
+            source,
+            damage_type,
+            parts: ShotParts::new(impact, Some(weapon)),
+            fire_type,
+        },
+    }))
+}
+
+/// `WillowWeapon.SharedFireAmmunition` -> `ConsumeAmmo` + `InstantFire` in `ParityMode::Off`
+/// (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§2.1, 3.1, UNVERIFIED): preflights both ammo consumption and shot planning
+/// before any write, consumes `ShotCost` ONCE per trigger pull (even when `ProjectilesPerShot > 1` or `mode == None`),
+/// and returns `batch: None` when `mode == None`.
+pub fn fire_shot_with_ammo(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    mode: Option<ObjRef>,
+    shooter: Option<ObjRef>,
+) -> Result<FiredShot, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read(
+            "fire_shot_with_ammo is Off-only (Reference unchanged)",
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    // Preflight both ammo consumption and shot planning before mutating anything.
+    let ammo_plan = preflight_consume_ammo(vm, weapon)?;
+    let batch = plan_shot(vm, weapon, mode, shooter)?;
+    let before = Counters::read(vm);
+    let ammo_spent = match ammo_plan {
+        Some((f, shot_cost)) => {
+            vm.call(f, Some(weapon), vec![Value::Int(-shot_cost)])
+                .map_err(|e| after_counted_writes(vm, before, e))?;
+            shot_cost
+        }
+        None => 0,
+    };
+    Ok(FiredShot { ammo_spent, batch })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ImpactResponses & RunBehaviorsForImpact (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4, UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Parsed `FiringModeDefinition.BulletImpactEventData` entry.
+struct ParsedImpactResponse {
+    damage_surface_type: u8,
+    disable_regular_bullet_damage: bool,
+    behaviors: Vec<Value>,
+}
+
+fn read_impact_responses(space: &ObjectSpace, mode: ObjRef, what: &str) -> Result<Vec<ParsedImpactResponse>, VmError> {
+    let class = space.heap.get(mode)?.class;
+    let p = scalar_prop(space, class, "ImpactResponses", what, "an array of structs", |k| {
+        matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_)))
+    })?;
+    let items = match space.read(mode, PropAddr::scalar(p))? {
+        Value::Array(items) => items.clone(),
+        other => return Err(error(format!("{what}: ImpactResponses holds {}, not an array", other.kind_name()))),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items.iter() {
+        let Some(s) = entry.as_struct() else {
+            return Err(error(format!("{what}: ImpactResponses entry holds {}, not a struct", entry.kind_name())));
+        };
+        let surf_i = struct_scalar_field(space, s.ty, "DamageSurfaceType", what, "a byte", |k| {
+            matches!(k, PropKind::Byte { .. })
+        })?;
+        let dis_i = struct_scalar_field(space, s.ty, "bDisableRegularBulletDamage", what, "a bool", |k| {
+            matches!(k, PropKind::Bool)
+        })?;
+        let beh_i = struct_scalar_field(space, s.ty, "Behaviors", what, "an array of objects", |k| {
+            matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+        })?;
+        let damage_surface_type = match s.fields.get(surf_i) {
+            Some(Value::Byte(b)) => *b,
+            _ => return Err(error(format!("{what}: BulletImpactEventData.DamageSurfaceType is not a byte"))),
+        };
+        let disable_regular_bullet_damage = match s.fields.get(dis_i) {
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(error(format!("{what}: BulletImpactEventData.bDisableRegularBulletDamage is not a bool"))),
+        };
+        let behaviors = match s.fields.get(beh_i) {
+            Some(Value::Array(list)) => (**list).clone(),
+            _ => return Err(error(format!("{what}: BulletImpactEventData.Behaviors is not an array"))),
+        };
+        out.push(ParsedImpactResponse {
+            damage_surface_type,
+            disable_regular_bullet_damage,
+            behaviors,
+        });
+    }
+    Ok(out)
+}
+
+/// `WillowWeapon.GetDamageSurfaceTypeFromImpact(Impact)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.1, UNVERIFIED):
+/// returns `SURFACE_Default` (`0`) when `hit_actor` is `None` or proven not to implement `Engine.IDamageSurface`;
+/// otherwise calls `GetDamageSurfaceTypeFromHit(HitInfo)` on `hit_actor` after load-free preflight.
+pub fn damage_surface_type_from_impact(
+    vm: &mut Vm,
+    hit_actor: Option<ObjRef>,
+    hit_info: Option<&Value>,
+) -> Result<u8, VmError> {
+    const WHAT: &str = "WillowWeapon.GetDamageSurfaceTypeFromImpact";
+    let Some(actor) = hit_actor else { return Ok(SURFACE_DEFAULT) };
+    check_resident(vm, actor, WHAT)?;
+    let Some(iface) = vm.space.classes.by_path(DAMAGE_SURFACE_INTERFACE) else {
+        return Ok(SURFACE_DEFAULT);
+    };
+    let class = vm.space.heap.get(actor)?.class;
+    let implements = match vm.implements_read_only(class, iface)? {
+        Some(yes) => yes,
+        None => {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: IDamageSurface interface table is not resolved (a load is a write)"),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        }
+    };
+    if !implements {
+        return Ok(SURFACE_DEFAULT);
+    }
+    let state = vm.space.heap.get(actor)?.state;
+    let f = match vm.find_loaded_method(class, "GetDamageSurfaceTypeFromHit", state) {
+        None => {
+            return Err(NotYet::not_read(
+                format!(
+                    "{WHAT}: code of GetDamageSurfaceTypeFromHit on {} is not loaded (a load is a write)",
+                    ow_attr::eval::class_path(&vm.space, actor)
+                ),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        }
+        Some(None) => {
+            return Err(NotYet::not_read(
+                format!(
+                    "{WHAT}: {} implements IDamageSurface but has no GetDamageSurfaceTypeFromHit",
+                    ow_attr::eval::class_path(&vm.space, actor)
+                ),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        }
+        Some(Some(f)) => f,
+    };
+    let params_len = vm.function(f).map(|d| d.params.len()).unwrap_or(0);
+    let args = if params_len == 0 {
+        Vec::new()
+    } else {
+        let Some(info) = hit_info else {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: Impact.HitInfo is absent for IDamageSurface.GetDamageSurfaceTypeFromHit"),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        };
+        vec![info.clone()]
+    };
+    vm.check_call(f, args.clone())?;
+    let before = Counters::read(vm);
+    let ret = vm
+        .call(f, Some(actor), args)
+        .map_err(|e| after_counted_writes(vm, before, e))?
+        .ret;
+    match ret {
+        Value::Byte(b) => Ok(b),
+        other => Err(error(format!(
+            "{WHAT}: GetDamageSurfaceTypeFromHit returned {}, expected a byte",
+            other.kind_name()
+        ))),
+    }
+}
+
+/// `FiringModeDefinition.GetImpactResponseIndex(SurfaceType)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.1, UNVERIFIED).
+/// Strictly read-only and load-free: linearly scans `ImpactResponses` from index `0`, returning the first matching
+/// index or `None` (`-1`).
+pub fn impact_response_index(vm: &Vm, mode: ObjRef, surface_type: u8) -> Result<Option<usize>, VmError> {
+    const WHAT: &str = "FiringModeDefinition.GetImpactResponseIndex";
+    check_resident(vm, mode, WHAT)?;
+    let responses = read_impact_responses(&vm.space, mode, WHAT)?;
+    Ok(responses.iter().position(|r| r.damage_surface_type == surface_type))
+}
+
+fn is_behavior_explode(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    for path in ["WillowGame.Behavior_Explode", "GearboxFramework.Behavior_Explode"] {
+        if space.classes.by_path(path).is_some_and(|b| space.classes.is_child_of(class, b)) {
+            return Ok(true);
+        }
+    }
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else { break };
+        if layout.path().name().eq_ignore_ascii_case("Behavior_Explode") {
+            return Ok(true);
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// Packs `impact_value` into named behavior variable `"ImpactData"` inside `EventData` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.2).
+fn pack_impact_event_data(
+    vm: &mut Vm,
+    event_ty: StructId,
+    base: Option<Value>,
+    impact_value: Option<&Value>,
+    what: &str,
+) -> Result<Value, VmError> {
+    let mut event_val = match base {
+        Some(v) => {
+            if v.as_struct().is_none_or(|s| s.ty != event_ty) {
+                return Err(error(format!("{what}: supplied EventData struct type does not match RunBehaviors parameter")));
+            }
+            v
+        }
+        None => vm
+            .space
+            .classes
+            .struct_defaults(event_ty)
+            .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?,
+    };
+    let impact_var_name = vm.space.names.intern(IMPACT_DATA_VAR_NAME);
+    let layout_fields: Option<(usize, StructId)> = {
+        let layout = vm.space.classes.struct_layout(event_ty);
+        layout.and_then(|l| {
+            for candidate in ["NamedVariables", "Variables"] {
+                if let Some(id) = vm.space.names.find(candidate)
+                    && let Some((idx, decl)) = l.field(id)
+                    && decl.array_dim == 1
+                    && let PropKind::Array(inner) = &decl.kind
+                    && let PropKind::Struct(var_ty) = **inner
+                {
+                    return usize::try_from(idx).ok().map(|i| (i, var_ty));
+                }
+            }
+            None
+        })
+    };
+    if let Some((arr_idx, var_ty)) = layout_fields {
+        let mut entry = vm
+            .space
+            .classes
+            .struct_defaults(var_ty)
+            .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?;
+        let (name_idx, payload_idx) = {
+            let vlayout = vm
+                .space
+                .classes
+                .struct_layout(var_ty)
+                .ok_or_else(|| error(format!("{what}: NamedVariable struct has no layout")))?;
+            let name_idx = ["Name", "VarName"]
+                .iter()
+                .find_map(|n| vm.space.names.find(n).and_then(|id| vlayout.field(id)))
+                .filter(|(_, d)| d.array_dim == 1 && matches!(d.kind, PropKind::Name))
+                .and_then(|(i, _)| usize::try_from(i).ok());
+            let payload_ty = impact_value.and_then(|v| v.as_struct()).map(|s| s.ty);
+            let payload_idx = payload_ty.and_then(|pty| {
+                ["ImpactData", "Value", "StructValue"]
+                    .iter()
+                    .find_map(|n| vm.space.names.find(n).and_then(|id| vlayout.field(id)))
+                    .filter(|(_, d)| d.array_dim == 1 && matches!(d.kind, PropKind::Struct(t) if t == pty))
+                    .and_then(|(i, _)| usize::try_from(i).ok())
+            });
+            (name_idx, payload_idx)
+        };
+        if let Some(s) = entry.struct_mut() {
+            if let Some(ni) = name_idx
+                && ni < s.fields.len()
+            {
+                s.fields[ni] = Value::Name(impact_var_name);
+            }
+            if let (Some(pi), Some(iv)) = (payload_idx, impact_value)
+                && pi < s.fields.len()
+            {
+                s.fields[pi] = iv.clone();
+            }
+        }
+        if let Some(ev_s) = event_val.struct_mut()
+            && let Some(Value::Array(existing)) = ev_s.fields.get(arr_idx)
+        {
+            let mut list = (**existing).clone();
+            list.push(entry);
+            ev_s.fields[arr_idx] = Value::array(list);
+        }
+    }
+    Ok(event_val)
+}
+
+struct PreparedImpactBehaviors {
+    run_behaviors_fn: FuncId,
+    event_ty: StructId,
+    override_def: Option<ObjRef>,
+    batches: Vec<(Vec<Value>, Vec<(ObjRef, PropId)>)>,
+}
+
+/// Strictly read-only, load-free preflight for [`run_behaviors_for_impact`].
+#[allow(clippy::too_many_arguments)]
+fn preflight_impact_behaviors(
+    vm: &Vm,
+    mode: ObjRef,
+    response_index: Option<usize>,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    other: Option<ObjRef>,
+    event_data: Option<&Value>,
+) -> Result<Option<PreparedImpactBehaviors>, VmError> {
+    const WHAT: &str = "FiringModeDefinition.RunBehaviorsForImpact";
+    check_resident(vm, mode, WHAT)?;
+    let space = &vm.space;
+    let on_any = read_object_array(space, mode, "OnAnyImpact", WHAT)?;
+    let responses = read_impact_responses(space, mode, WHAT)?;
+    let resp_behaviors = match response_index {
+        Some(idx) => {
+            let entry = responses
+                .get(idx)
+                .ok_or_else(|| error(format!("{WHAT}: ImpactResponses index {idx} out of range ({})", responses.len())))?;
+            Some(entry.behaviors.clone())
+        }
+        None => None,
+    };
+    let mut raw_batches: Vec<Vec<Value>> = Vec::new();
+    if on_any.iter().any(|v| object_of(v).is_some()) {
+        raw_batches.push(on_any);
+    }
+    if let Some(rb) = resp_behaviors
+        && rb.iter().any(|v| object_of(v).is_some())
+    {
+        raw_batches.push(rb);
+    }
+    if raw_batches.is_empty() {
+        return Ok(None);
+    }
+    // Locate BehaviorBase.RunBehaviors load-free.
+    let Some(base_cls) = space.classes.by_path("Engine.BehaviorBase") else {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: Engine.BehaviorBase is not loaded (a load is a write)"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    };
+    let run_behaviors_fn = match vm.find_loaded_method(base_cls, "RunBehaviors", None) {
+        None => {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: code of Engine.BehaviorBase.RunBehaviors is not loaded (a load is a write)"),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        }
+        Some(None) => return Err(error(format!("{WHAT}: Engine.BehaviorBase has no RunBehaviors"))),
+        Some(Some(f)) => f,
+    };
+    if vm.function(run_behaviors_fn).and_then(|d| d.native_key.as_ref()).is_some() && !vm.is_bound_unaudited(run_behaviors_fn) {
+        return Err(NotYet::not_ported(
+            format!("{WHAT}: Engine.BehaviorBase.RunBehaviors is unbound"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    let rb_params = vm
+        .function(run_behaviors_fn)
+        .map(|d| d.params.clone())
+        .ok_or_else(|| error(format!("{WHAT}: RunBehaviors not in VM")))?;
+    if rb_params.len() < 5 {
+        return Err(error(format!("{WHAT}: RunBehaviors has {} parameters, expected 5", rb_params.len())));
+    }
+    let PropKind::Struct(event_ty) = rb_params[4].kind else {
+        return Err(error(format!("{WHAT}: RunBehaviors EventData parameter is not a struct")));
+    };
+    if let Some(ev) = event_data
+        && ev.as_struct().is_none_or(|s| s.ty != event_ty)
+    {
+        return Err(error(format!("{WHAT}: EventData struct type does not match RunBehaviors parameter")));
+    }
+    // Check mode.ExplosionOverrideDefinition if declared (required when any Behavior_Explode is present).
+    let mode_cls = space.heap.get(mode)?.class;
+    let has_override_prop = space.prop(mode_cls, "ExplosionOverrideDefinition").is_some();
+    let override_def = if has_override_prop {
+        read_scalar_object(space, mode, "ExplosionOverrideDefinition", WHAT)?
+    } else {
+        None
+    };
+
+    let mut batches = Vec::with_capacity(raw_batches.len());
+    for batch in raw_batches {
+        let mut explodes = Vec::new();
+        for entry in &batch {
+            let b = match entry {
+                Value::Object(Some(b)) => *b,
+                Value::Object(None) => continue,
+                other => {
+                    return Err(error(format!("{WHAT}: behavior entry holds {}, not an object", other.kind_name())));
+                }
+            };
+            check_resident(vm, b, WHAT)?;
+            if is_behavior_explode(space, b)? {
+                if !has_override_prop {
+                    return Err(error(format!(
+                        "{WHAT}: {} declares no ExplosionOverrideDefinition for Behavior_Explode",
+                        ow_attr::eval::class_path(space, mode)
+                    )));
+                }
+                let b_cls = space.heap.get(b)?.class;
+                let ov_p = scalar_prop(space, b_cls, "ExplosionOverrideDefinition", WHAT, "an object", |k| {
+                    matches!(k, PropKind::Object { .. })
+                })?;
+                space.heap.check_write_in(&space.classes, b, PropAddr::scalar(ov_p), &[], &Value::Object(override_def))?;
+                space.heap.check_write_in(&space.classes, b, PropAddr::scalar(ov_p), &[], &Value::Object(None))?;
+                explodes.push((b, ov_p));
+            }
+            // Preflight ApplyBehavior load-free before writing ExplosionOverrideDefinition or dispatching.
+            let b_obj = space.heap.get(b)?;
+            let apply_fn = match vm.find_loaded_method(b_obj.class, "ApplyBehavior", b_obj.state) {
+                None => {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{WHAT}: code of ApplyBehavior on {} is not loaded (a load is a write)",
+                            ow_attr::eval::class_path(space, b)
+                        ),
+                        RECORD_GUN_SHOTS,
+                    )
+                    .into());
+                }
+                Some(None) => {
+                    return Err(error(format!(
+                        "{WHAT}: {} has no ApplyBehavior",
+                        ow_attr::eval::class_path(space, b)
+                    )));
+                }
+                Some(Some(f)) => f,
+            };
+            let apply_params = vm
+                .function(apply_fn)
+                .map(|d| d.params.clone())
+                .ok_or_else(|| error(format!("{WHAT}: ApplyBehavior not in VM")))?;
+            if apply_params.len() < 5 {
+                return Err(error(format!("{WHAT}: ApplyBehavior has {} parameters, expected 5", apply_params.len())));
+            }
+            let record_zero = space.classes.zero_value(&apply_params[1].kind);
+            let event_zero = space.classes.zero_value(&apply_params[4].kind);
+            vm.check_call(
+                apply_fn,
+                vec![
+                    Value::Object(self_object),
+                    record_zero,
+                    Value::Object(instigator),
+                    Value::Object(other),
+                    event_zero,
+                ],
+            )?;
+        }
+        batches.push((batch, explodes));
+    }
+    Ok(Some(PreparedImpactBehaviors {
+        run_behaviors_fn,
+        event_ty,
+        override_def,
+        batches,
+    }))
+}
+
+/// `FiringModeDefinition.RunBehaviorsForImpact(idx, Impact, ...)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.2, Off only,
+/// UNVERIFIED): packs `"ImpactData"` into `EventData`, brackets every `Behavior_Explode` with
+/// `mode.ExplosionOverrideDefinition` (clearing back to `None` afterwards), and runs `OnAnyImpact` then
+/// `ImpactResponses[idx].Behaviors` via `Engine.BehaviorBase.RunBehaviors`. Empty lists are exact no-ops.
+#[allow(clippy::too_many_arguments)]
+pub fn run_behaviors_for_impact(
+    vm: &mut Vm,
+    mode: ObjRef,
+    response_index: Option<usize>,
+    impact: &ImpactRecord,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    other: Option<ObjRef>,
+    event_data: Option<Value>,
+) -> Result<usize, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read(
+            "FiringModeDefinition.RunBehaviorsForImpact is Off-only (Reference unchanged)",
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    let Some(prepared) = preflight_impact_behaviors(
+        vm,
+        mode,
+        response_index,
+        self_object,
+        instigator,
+        other,
+        event_data.as_ref(),
+    )?
+    else {
+        return Ok(0);
+    };
+    let packed_event = pack_impact_event_data(
+        vm,
+        prepared.event_ty,
+        event_data,
+        impact.impact_value.as_ref(),
+        "FiringModeDefinition.RunBehaviorsForImpact",
+    )?;
+    let before = Counters::read(vm);
+    let mut ran = 0usize;
+    for (batch, explodes) in prepared.batches {
+        // Bracket: temporarily write FiringModeDef.ExplosionOverrideDefinition onto every Behavior_Explode.
+        for &(b, ov_p) in &explodes {
+            vm.space
+                .write(b, PropAddr::scalar(ov_p), Value::Object(prepared.override_def))
+                .map_err(|e| after_counted_writes(vm, before, e.into()))?;
+        }
+        let call_res = vm.call(
+            prepared.run_behaviors_fn,
+            None,
+            vec![
+                Value::array(batch),
+                Value::Object(self_object),
+                Value::Object(instigator),
+                Value::Object(other),
+                packed_event.clone(),
+            ],
+        );
+        // Always clear ExplosionOverrideDefinition back to None afterwards.
+        for &(b, ov_p) in &explodes {
+            let _ = vm.space.write(b, PropAddr::scalar(ov_p), Value::Object(None));
+        }
+        call_res.map_err(|e| after_counted_writes(vm, before, e))?;
+        ran += 1;
+    }
+    Ok(ran)
+}
+
+/// `WillowWeapon.ProcessInstantHitBullet` impact-response & behavior orchestration in `ParityMode::Off`
+/// (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§3.3, 4.2, UNVERIFIED):
+/// 1. Early return when `mode == None` (no `TakeDamage`, no behaviors);
+/// 2. Computes `surface = GetDamageSurfaceTypeFromImpact(Impact)` and `idx = GetImpactResponseIndex(surface)`;
+/// 3. Preflights `RunBehaviorsForImpact` and shot parameters before any write;
+/// 4. Skips `TakeDamage` when `ImpactResponses[idx].bDisableRegularBulletDamage` is true; otherwise invokes
+///    `take_damage(vm, &shot)` using `GetDamageTypeDefinitionForFiringMode(mode)` and `bSuppressImpactEffects`;
+/// 5. Unconditionally invokes `RunBehaviorsForImpact(idx, Impact, ...)`.
+///
+/// In `ParityMode::Reference`, delegates to [`reference_shot`] (keeping all existing `NotRead` refusals unchanged).
+#[allow(clippy::too_many_arguments)]
+pub fn process_instant_hit_bullet(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    mode: Option<ObjRef>,
+    shooter: Option<ObjRef>,
+    impact: &ImpactRecord,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    other: Option<ObjRef>,
+    event_data: Option<Value>,
+    take_damage: impl FnOnce(&mut Vm, &Shot) -> Result<(), VmError>,
+) -> Result<BulletImpactOutcome, VmError> {
+    if vm.parity == ParityMode::Reference {
+        let s = reference_shot(vm, weapon, mode)?;
+        take_damage(vm, &s)?;
+        return Ok(BulletImpactOutcome {
+            surface: SURFACE_DEFAULT,
+            response_index: None,
+            regular_damage_applied: true,
+            behavior_batches_run: 0,
+        });
+    }
+    let Some(mode) = mode else {
+        return Ok(BulletImpactOutcome {
+            surface: SURFACE_DEFAULT,
+            response_index: None,
+            regular_damage_applied: false,
+            behavior_batches_run: 0,
+        });
+    };
+    let surface = damage_surface_type_from_impact(vm, impact.hit_actor, impact.hit_info.as_ref())?;
+    let response_index = impact_response_index(vm, mode, surface)?;
+    let responses = read_impact_responses(&vm.space, mode, "ProcessInstantHitBullet")?;
+    let disable_regular = response_index.is_some_and(|i| responses[i].disable_regular_bullet_damage);
+    // Preflight both shot resolution (when regular damage will run) and behavior dispatch before any write.
+    let planned_shot = if disable_regular {
+        None
+    } else {
+        plan_shot(vm, weapon, Some(mode), shooter)?.map(|b| b.shot)
+    };
+    let _ = preflight_impact_behaviors(
+        vm,
+        mode,
+        response_index,
+        self_object,
+        instigator,
+        other,
+        event_data.as_ref(),
+    )?;
+    let before = Counters::read(vm);
+    let regular_damage_applied = if let Some(s) = planned_shot {
+        take_damage(vm, &s).map_err(|e| after_counted_writes(vm, before, e))?;
+        true
+    } else {
+        false
+    };
+    let behavior_batches_run = run_behaviors_for_impact(
+        vm,
+        mode,
+        response_index,
+        impact,
+        self_object,
+        instigator,
+        other,
+        event_data,
+    )
+    .map_err(|e| after_counted_writes(vm, before, e))?;
+    Ok(BulletImpactOutcome {
+        surface,
+        response_index,
+        regular_damage_applied,
+        behavior_batches_run,
+    })
+}
+
+#[cfg(test)]
+#[path = "shot_tests.rs"]
+mod shot_tests;
 

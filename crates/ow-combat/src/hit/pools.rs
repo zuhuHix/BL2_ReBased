@@ -3,12 +3,14 @@
 //! Reference retains its existing bindings and stubs. No regeneration is implemented here.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, StructId};
-use ow_object::value::Value;
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::PropKind;
+use ow_object::value::{StructValue, Value};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
-
-use ow_object::layout::PropKind;
+use ow_world::actors::{Actors, SpawnRequest};
+use ow_world::pools::{Counters, POOL_SLOTS, after_counted_writes};
 
 use super::access::{get, object, object_of, required, set_required};
 use super::{bind_fn, this};
@@ -22,6 +24,75 @@ pub const PLAYER_STARTING_VALUES: &str = "WillowGame.WillowPlayerController.Appl
 /// The note both natives are implemented from (lane FIX-CLASS-STARTING-VALUES, decision 2026-11-19-57; the analyst was
 /// lane ANALYST-CLASS-STARTING-VALUES, decision 2026-11-19-50).
 pub const RECORD_CLASS_STARTING: &str = "docs/verification/NATIVE_CLASS_STARTING_VALUES.md";
+/// The note closing duplicate-resource / non-authority `ApplyCharacterClassStartingValues`, `IsStaggered` S2, and
+/// `DropCombatPerch` D2/D3 (PR #857, decision 2026-12-04-35, hub rulings R1 and R2).
+pub const RECORD_POOL_PERCH_CLOSURES: &str = "docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md";
+
+/// Explicit Off-only VM service enabling hub ruling R2's headless no-op stand-in for `ResourcePoolManager.CreatePool`'s
+/// 5-second on-screen 16-slot overflow debug warning (extending `2026-12-04-05`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessPoolOverflowWarning;
+
+/// Setup log line when [`enable_headless_pool_overflow_warning`] turns on R2 in `ParityMode::Off`.
+pub const POOL_OVERFLOW_INPUT: &str = "harness input: the world turns on the headless no-op stand-in for \
+     ResourcePoolManager.CreatePool 16-slot overflow debug warnings (hub ruling 2026-12-04 R2; UNVERIFIED)";
+
+/// Per-call harness input log line when a 16-slot overflow skips its on-screen debug warning under R2.
+pub const POOL_OVERFLOW_HEADLESS_LINE: &str = "harness input: ResourcePoolManager.CreatePool skipped the 5-second \
+     on-screen 16-slot overflow debug warning and returned an invalid ResourcePoolReference (headless stand-in, \
+     hub ruling 2026-12-04 R2; UNVERIFIED)";
+
+/// Typed `NotPorted` refusal when a 16-slot overflow is reached in `Off` without [`HeadlessPoolOverflowWarning`].
+pub const POOL_OVERFLOW_REFUSAL: &str = "ResourcePoolManager.CreatePool: 16-slot overflow 5-second on-screen debug \
+     warning (enable HeadlessPoolOverflowWarning for R2 headless stand-in)";
+
+/// Enables [`HeadlessPoolOverflowWarning`] in `ParityMode::Off`, logging [`POOL_OVERFLOW_INPUT`].
+/// Refuses in `Reference` or if already enabled.
+pub fn enable_headless_pool_overflow_warning(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessPoolOverflowWarning".to_string(),
+            reason: "headless pool overflow stand-in is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessPoolOverflowWarning)?;
+    vm.log.push(POOL_OVERFLOW_INPUT.to_string());
+    Ok(())
+}
+
+/// Explicit Off-only VM service enabling hub ruling R1's headless presentation stand-ins for
+/// `WillowAIPawn.DropCombatPerch` D3 (`UpdatePerchState(false)` `"CombatPerch"` mesh-attachment detach,
+/// `MatchCombatPerch` snap, and `WillowProjectile.InitializeProjectile` visual/FX hooks; extending `2026-12-04-05`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessPerchDropVisuals;
+
+/// Setup log line when [`enable_headless_perch_drop_visuals`] turns on R1 in `ParityMode::Off`.
+pub const PERCH_DROP_VISUALS_INPUT: &str = "harness input: the world turns on headless presentation stand-ins for \
+     WillowAIPawn.DropCombatPerch D3 (CombatPerch mesh-attachment detach, MatchCombatPerch snap, and \
+     InitializeProjectile visual/FX hooks; hub ruling 2026-12-04 R1; UNVERIFIED)";
+
+/// Per-call harness input log line when D3 executes under R1.
+pub const PERCH_DROP_VISUALS_HEADLESS_LINE: &str = "harness input: WillowAIPawn.DropCombatPerch skipped CombatPerch \
+     IInstanceData detach/snap and InitializeProjectile visual/FX hooks (headless presentation stand-in, \
+     hub ruling 2026-12-04 R1; UNVERIFIED)";
+
+/// Typed `NotPorted` refusal when D3 is reached in `Off` without [`HeadlessPerchDropVisuals`].
+pub const PERCH_DROP_VISUALS_REFUSAL: &str = "WillowAIPawn.DropCombatPerch: D3 CombatPerch mesh-attachment detach, \
+     MatchCombatPerch, and InitializeProjectile visual/FX hooks (enable HeadlessPerchDropVisuals for R1 headless stand-in)";
+
+/// Enables [`HeadlessPerchDropVisuals`] in `ParityMode::Off`, logging [`PERCH_DROP_VISUALS_INPUT`].
+/// Refuses in `Reference` or if already enabled.
+pub fn enable_headless_perch_drop_visuals(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessPerchDropVisuals".to_string(),
+            reason: "headless perch-drop visuals stand-in is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessPerchDropVisuals)?;
+    vm.log.push(PERCH_DROP_VISUALS_INPUT.to_string());
+    Ok(())
+}
 
 fn float(vm: &mut Vm, pool: ObjRef, name: &str) -> Result<f32, VmError> {
     match required(vm, pool, name, "resource pool")? {
@@ -364,17 +435,32 @@ pub fn apply_class_starting_values(vm: &mut Vm, controller: ObjRef, class: Optio
     } else {
         "Controller.ApplyCharacterClassStartingValues"
     };
+    // Validate controller's ResourcePoolManager scalar object declaration up front.
+    let mgr_prop = scalar_prop(&vm.space, vm.space.heap.get(controller)?.class, "ResourcePoolManager", unit, "an object", |k| {
+        matches!(k, PropKind::Object { .. })
+    })?;
+    let initial_manager = match vm.space.read(controller, PropAddr::scalar(mgr_prop))? {
+        Value::Object(m) => *m,
+        other => {
+            return Err(super::access::error(format!(
+                "{unit}: ResourcePoolManager holds {}, not an object",
+                other.kind_name()
+            )));
+        }
+    };
     let base = base_plan(vm, class, unit)?;
     let (authority, extra) = if player { override_plan(vm, controller, unit)? } else { (false, Vec::new()) };
     let all: Vec<Step> = base.iter().chain(&extra).copied().collect();
-    let types = check_plan(vm, controller, &all, unit)?;
+    let creates_before = manager_can_create(vm, controller, initial_manager)?;
+    let types = check_plan(vm, controller, &all, unit, &[], creates_before)?;
     if player && authority {
         check_event(vm, controller, unit)?;
     }
     check_deletes(vm, controller)?;
     // The first delete: from here on a refusal is terminal.
+    let before = Counters::read(vm);
     let committed = (|| -> Result<(), VmError> {
-        let mut manager = object(vm, controller, "ResourcePoolManager")?;
+        let mut manager = initial_manager;
         ow_world::pools::delete_all_pools(vm, manager)?;
         for (&(def, field), ty) in base.iter().zip(&types) {
             create(vm, controller, &mut manager, def, field, *ty, unit)?;
@@ -382,22 +468,18 @@ pub fn apply_class_starting_values(vm: &mut Vm, controller: ObjRef, class: Optio
         if !player {
             return Ok(());
         }
-        // The override is decided from the controller after the base (the note's order), checked again when the base
-        // changed what the plan was made from.
+        // The override is decided from the controller after the base (the note's order), checked against the live
+        // manager state (existing pools and authority) before creating override pools.
         let (authority_now, extra_now) = override_plan(vm, controller, unit)?;
-        let extra_types = if (authority_now, &extra_now) == (authority, &extra) {
-            types[base.len()..].to_vec()
+        let creates_now = manager_can_create(vm, controller, manager)?;
+        let existing_now = if creates_now {
+            live_pool_identities(vm, manager)?
         } else {
-            let all: Vec<Step> = base.iter().chain(&extra_now).copied().collect();
-            let types = check_plan(vm, controller, &all, unit)?;
-            if authority_now {
-                check_event(vm, controller, unit)?;
-            }
-            types[base.len()..].to_vec()
+            Vec::new()
         };
-        // The manager the override's pools go into, checked again after the base (review r2 of #444, item 4).
-        if !extra_now.is_empty() {
-            check_creation(vm, controller)?;
+        let extra_types = check_plan(vm, controller, &extra_now, unit, &existing_now, creates_now)?;
+        if authority_now && !authority {
+            check_event(vm, controller, unit)?;
         }
         for (&(def, field), ty) in extra_now.iter().zip(&extra_types) {
             create(vm, controller, &mut manager, def, field, *ty, unit)?;
@@ -407,11 +489,54 @@ pub fn apply_class_starting_values(vm: &mut Vm, controller: ObjRef, class: Optio
         }
         Ok(())
     })();
-    committed.map_err(ow_world::pools::after_partial_writes)
+    committed.map_err(|e| after_counted_writes(vm, before, e))
 }
 
 /// One pool to make: its definition and the controller field that stores its reference (none for `ResourcePools`).
 type Step = (ObjRef, Option<&'static str>);
+
+/// Scalar property declaration check (`array_dim == 1`) with expected kind.
+fn scalar_prop(
+    space: &ObjectSpace,
+    class: ClassId,
+    name: &str,
+    what: &str,
+    want: &str,
+    ok: fn(&PropKind) -> bool,
+) -> Result<PropId, VmError> {
+    let class_path_str = space.classes.get_layout(class).map(|l| l.path().to_string()).unwrap_or_default();
+    let bad = |why: String| super::access::error(format!("{what}: {class_path_str}.{name} {why}"));
+    let p = space.prop(class, name).ok_or_else(|| bad("is not declared".to_string()))?;
+    match space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && ok(&d.kind) => Ok(p),
+        Some(d) if d.array_dim != 1 => Err(bad(format!("is a static array of {} (expected scalar)", d.array_dim))),
+        _ => Err(bad(format!("is not {want}"))),
+    }
+}
+
+/// Scalar struct field check (`array_dim == 1`) returning field index.
+fn struct_scalar_field(
+    space: &ObjectSpace,
+    ty: StructId,
+    name: &str,
+    what: &str,
+    want: &str,
+    ok: fn(&PropKind) -> bool,
+) -> Result<usize, VmError> {
+    let layout = space.classes.struct_layout(ty).ok_or_else(|| super::access::error(format!("{what}: struct has no layout")))?;
+    let id = space.names.find(name).ok_or_else(|| super::access::error(format!("{what}: struct has no {name}")))?;
+    let (index, decl) = layout.field(id).ok_or_else(|| super::access::error(format!("{what}: struct declares no {name}")))?;
+    if decl.array_dim != 1 {
+        return Err(super::access::error(format!(
+            "{what}: struct.{name} is a static array of {} (expected scalar)",
+            decl.array_dim
+        )));
+    }
+    if !ok(&decl.kind) {
+        return Err(super::access::error(format!("{what}: struct.{name} is not {want}")));
+    }
+    usize::try_from(index).map_err(|_| super::access::error(format!("{what}: struct.{name} index out of range")))
+}
 
 /// The base's pools from the class argument: its `ResourcePools` in order (None entries skipped: `CreatePool` makes
 /// nothing for one), then the two accuracy definitions when set. The three fields must be declared with their kinds.
@@ -419,10 +544,10 @@ fn base_plan(vm: &mut Vm, class: Option<ObjRef>, unit: &str) -> Result<Vec<Step>
     let Some(class) = class else { return Ok(Vec::new()) };
     let class = super::access::loaded(vm, class)?;
     let mut plan = Vec::new();
-    // The declared element kind, checked even for an empty array (review r2 of #444, item 5).
+    // The declared element kind, checked even for an empty array (review r2 of #444, item 5), with scalar array_dim == 1.
     let own = vm.space.heap.get(class)?.class;
-    let declared = vm.space.prop(own, "ResourcePools").and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
-    if !matches!(&declared, Some(PropKind::Array(inner)) if matches!(**inner, PropKind::Object { .. })) {
+    let decl = vm.space.prop(own, "ResourcePools").and_then(|p| vm.space.classes.decl(p));
+    if !matches!(decl, Some(d) if d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))) {
         return Err(super::access::error(format!(
             "{unit}: {} does not declare ResourcePools as an array of objects",
             super::access::class_name(vm, class)
@@ -462,8 +587,10 @@ fn base_plan(vm: &mut Vm, class: Option<ObjRef>, unit: &str) -> Result<Vec<Step>
 /// it will make (none off the authority or without a `PlayerClass`).
 fn override_plan(vm: &mut Vm, controller: ObjRef, unit: &str) -> Result<(bool, Vec<Step>), VmError> {
     let authority = super::with_state(vm, |s| s.authority)?;
-    let authority = match required(vm, controller, "Role", unit)? {
-        Value::Byte(r) => i64::from(r) == i64::from(authority),
+    let own = vm.space.heap.get(controller)?.class;
+    let role_p = scalar_prop(&vm.space, own, "Role", unit, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+    let authority = match vm.space.read(controller, PropAddr::scalar(role_p))? {
+        Value::Byte(r) => i64::from(*r) == i64::from(authority),
         other => return Err(super::access::error(format!("{unit}: Role holds {}, not a byte", other.kind_name()))),
     };
     if !authority {
@@ -485,10 +612,32 @@ fn override_plan(vm: &mut Vm, controller: ObjRef, unit: &str) -> Result<(bool, V
     Ok((true, plan))
 }
 
-/// A declared object field of `o`: its object, or None when unset; undeclared or of another kind is bad data.
+/// A declared scalar object field of `o` (`array_dim == 1`): its object, or None when unset; undeclared or of another
+/// kind is bad data.
 fn object_field(vm: &mut Vm, o: ObjRef, name: &str, unit: &str) -> Result<Option<ObjRef>, VmError> {
-    match required(vm, o, name, unit)? {
-        Value::Object(v) => Ok(v),
+    let o = super::access::loaded(vm, o)?;
+    let own = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(own, name).ok_or_else(|| {
+        super::access::error(format!("{unit}: {} has no property {name}", super::access::class_name(vm, o)))
+    })?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
+        Some(d) if d.array_dim != 1 => {
+            return Err(super::access::error(format!(
+                "{unit}: {} {name} is a static array of {} (expected scalar object)",
+                super::access::class_name(vm, o),
+                d.array_dim
+            )));
+        }
+        _ => {
+            return Err(super::access::error(format!(
+                "{unit}: {} {name} is not an object",
+                super::access::class_name(vm, o)
+            )));
+        }
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(v) => Ok(*v),
         other => Err(super::access::error(format!(
             "{unit}: {} {name} holds {}, not an object",
             super::access::class_name(vm, o),
@@ -497,27 +646,84 @@ fn object_field(vm: &mut Vm, o: ObjRef, name: &str, unit: &str) -> Result<Option
     }
 }
 
-/// The checks on a plan that change nothing (reviews r1 and r2 of #444):
-/// - one resource twice is `NotYet { NotRead }`;
-/// - every pool to make: its pool class's `InitializeAuthoritative` must exist (else `NotYet { NotRead }` naming it) and
-///   must not be a native nothing binds (`NotYet { NotPorted }`);
-/// - every reference field to be written must be a pool reference struct (its type is returned) whose `PoolManager`
-///   can hold the manager the pools go into and whose `Data` can hold the pool class (else bad data);
-/// - any pool to make needs an authoritative manager, or one that would be spawned ([`check_creation`]).
-fn check_plan(vm: &mut Vm, controller: ObjRef, plan: &[Step], unit: &str) -> Result<Vec<Option<StructId>>, VmError> {
-    let mut resources = Vec::new();
-    let mut types = Vec::new();
+/// Whether `CreatePool` will create pools on `manager` (authoritative) or spawn an authoritative manager for
+/// `controller`.
+fn manager_can_create(vm: &Vm, controller: ObjRef, manager: Option<ObjRef>) -> Result<bool, VmError> {
+    match manager {
+        Some(m) => ow_world::pools::is_authoritative(&vm.space, m),
+        None => ow_world::pools::can_spawn_manager(vm, controller),
+    }
+}
+
+/// Live `(definition, resource)` pairs currently occupying slots in `manager` (for override preflight after base).
+fn live_pool_identities(vm: &mut Vm, manager: Option<ObjRef>) -> Result<Vec<(ObjRef, Option<ObjRef>)>, VmError> {
+    let Some(m) = manager else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for (_, pool) in ow_world::pools::pools_of(&vm.space, m)? {
+        if let Some(def) = object(vm, pool, "Definition")? {
+            let def = super::access::loaded(vm, def)?;
+            let resource = object(vm, def, "Resource")?;
+            out.push((def, resource));
+        }
+    }
+    Ok(out)
+}
+
+/// Checks a plan before writing (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1, hub ruling R2):
+/// - duplicate resources (`bReinitializeExistingPool = false`): leaves existing pools untouched and returns the
+///   invalid `ResourcePoolReference` (written to stored reference fields; skipped for `ResourcePools[i]`);
+/// - non-authoritative or unspawned manager (`creates_in_manager == false`): creates nothing, returns invalid
+///   `ResourcePoolReference` (written to stored reference fields);
+/// - 16-slot overflow on a distinct non-duplicate pool: requires [`HeadlessPoolOverflowWarning`] (R2), else
+///   `NotYet { NotPorted }` before any write;
+/// - every pool that will actually be created: checks `InitializeAuthoritative` (else `NotRead` / `NotPorted`) and
+///   reference struct compatibility.
+fn check_plan(
+    vm: &mut Vm,
+    controller: ObjRef,
+    plan: &[Step],
+    unit: &str,
+    existing: &[(ObjRef, Option<ObjRef>)],
+    creates_in_manager: bool,
+) -> Result<Vec<Option<StructId>>, VmError> {
+    let mut seen_defs: Vec<ObjRef> = existing.iter().map(|(d, _)| *d).collect();
+    let mut seen_resources: Vec<ObjRef> = existing.iter().filter_map(|(_, r)| *r).collect();
+    let mut occupied = existing.len();
+    let mut types = Vec::with_capacity(plan.len());
     for &(def, field) in plan {
         let def = super::access::loaded(vm, def)?;
-        let resource = object(vm, def, "Resource")?;
-        if resource.is_some() && resources.contains(&resource) {
-            return Err(NotYet::not_read(
-                "ApplyCharacterClassStartingValues for pools that name one resource twice (CreatePool's reinitialise flag is not given)",
-                RECORD_CLASS_STARTING,
-            )
-            .into());
+        if !creates_in_manager {
+            // Non-authoritative / unspawned manager: CreatePool creates nothing and returns PoolRef::INVALID.
+            let ty = match field {
+                Some(field) => Some(reference_type(vm, controller, field, unit)?),
+                None => None,
+            };
+            types.push(ty);
+            continue;
         }
-        resources.push(resource);
+        let resource = object(vm, def, "Resource")?;
+        let is_dup = seen_defs.contains(&def) || resource.is_some_and(|r| seen_resources.contains(&r));
+        if is_dup {
+            // bReinitializeExistingPool = false: existing pool untouched, returns PoolRef::INVALID.
+            let ty = match field {
+                Some(field) => Some(reference_type(vm, controller, field, unit)?),
+                None => None,
+            };
+            types.push(ty);
+            continue;
+        }
+        if occupied >= usize::from(POOL_SLOTS) {
+            // 16-slot overflow (no matching slot, no empty slot): R2 explicit opt-in headless stand-in.
+            if vm.service::<HeadlessPoolOverflowWarning>().is_none() {
+                return Err(NotYet::not_ported(POOL_OVERFLOW_REFUSAL, RECORD_POOL_PERCH_CLOSURES).into());
+            }
+            let ty = match field {
+                Some(field) => Some(reference_type(vm, controller, field, unit)?),
+                None => None,
+            };
+            types.push(ty);
+            continue;
+        }
         let pool_class = ow_world::pools::pool_class_of(vm, def)?;
         if let Some(class) = pool_class {
             let Some(f) = vm.find_method(class, "InitializeAuthoritative", None)? else {
@@ -531,6 +737,11 @@ fn check_plan(vm: &mut Vm, controller: ObjRef, plan: &[Step], unit: &str) -> Res
                 .into());
             };
             unbound_native(vm, f, "a pool's InitializeAuthoritative")?;
+            occupied += 1;
+            seen_defs.push(def);
+            if let Some(r) = resource {
+                seen_resources.push(r);
+            }
         }
         types.push(match field {
             Some(field) => {
@@ -541,29 +752,7 @@ fn check_plan(vm: &mut Vm, controller: ObjRef, plan: &[Step], unit: &str) -> Res
             None => None,
         });
     }
-    if !plan.is_empty() {
-        check_creation(vm, controller)?;
-    }
     Ok(types)
-}
-
-/// Pools are made only on an authoritative manager, or one that would be spawned: else `NotYet { NotRead }`, what
-/// creation does there being the note's open question 3. Checked before the first delete and again before the
-/// override's pools (review r2 of #444, item 4).
-fn check_creation(vm: &mut Vm, controller: ObjRef) -> Result<(), VmError> {
-    let creates = match object(vm, controller, "ResourcePoolManager")? {
-        Some(m) => ow_world::pools::is_authoritative(&vm.space, m)?,
-        None => ow_world::pools::can_spawn_manager(vm, controller)?,
-    };
-    if creates {
-        return Ok(());
-    }
-    Err(NotYet::not_read(
-        "ApplyCharacterClassStartingValues making pools on a manager that is not the authority, or with no manager and \
-         none spawned (NATIVE_CLASS_STARTING_VALUES.md open question 3)",
-        RECORD_CLASS_STARTING,
-    )
-    .into())
 }
 
 /// The existing pools' `ShutDown`, which the delete runs (review r2 of #444, item 1): a class without one is skipped
@@ -669,7 +858,9 @@ fn check_event(vm: &mut Vm, controller: ObjRef, unit: &str) -> Result<(), VmErro
     Ok(())
 }
 
-/// Makes one pool through `CreatePool`, writes the manager back, and stores the reference in `field` when there is one.
+/// Makes one pool through `CreatePool` (`bReinitializeExistingPool = false`), writes the manager back if changed,
+/// and stores the reference in `field` when there is one. On 16-slot overflow of a non-duplicate resource, logs
+/// [`POOL_OVERFLOW_HEADLESS_LINE`] under [`HeadlessPoolOverflowWarning`] (R2) or refuses with `NotPorted`.
 fn create(
     vm: &mut Vm,
     controller: ObjRef,
@@ -679,9 +870,26 @@ fn create(
     ty: Option<StructId>,
     unit: &str,
 ) -> Result<(), VmError> {
+    let before_manager = *manager;
+    if let Some(m) = before_manager
+        && ow_world::pools::is_authoritative(&vm.space, m)?
+    {
+        let existing = live_pool_identities(vm, Some(m))?;
+        let def_loaded = super::access::loaded(vm, def)?;
+        let resource = object(vm, def_loaded, "Resource")?;
+        let is_dup = existing.iter().any(|(d, r)| *d == def_loaded || (resource.is_some() && *r == resource));
+        if !is_dup && existing.len() >= usize::from(POOL_SLOTS) {
+            if vm.service::<HeadlessPoolOverflowWarning>().is_none() {
+                return Err(NotYet::not_ported(POOL_OVERFLOW_REFUSAL, RECORD_POOL_PERCH_CLOSURES).into());
+            }
+            vm.log.push(POOL_OVERFLOW_HEADLESS_LINE.to_string());
+        }
+    }
     let made = ow_world::pools::create_pool(vm, *manager, Some(controller), Some(def), false)?;
     *manager = made.manager;
-    set_required(vm, controller, "ResourcePoolManager", Value::Object(*manager), unit)?;
+    if *manager != before_manager {
+        set_required(vm, controller, "ResourcePoolManager", Value::Object(*manager), unit)?;
+    }
     if let (Some(field), Some(ty)) = (field, ty) {
         let v = ow_world::pools::ref_value(&vm.space, ty, made.reference)?;
         set_required(vm, controller, field, v, unit)?;
@@ -689,7 +897,7 @@ fn create(
     Ok(())
 }
 
-/// The struct type of the controller's pool reference field `field`, checked to be a pool reference struct.
+/// The struct type of the controller's scalar pool reference field `field`, checked to be a pool reference struct.
 fn reference_type(vm: &Vm, controller: ObjRef, field: &str, unit: &str) -> Result<StructId, VmError> {
     let class_id = vm.space.heap.get(controller)?.class;
     let ty = vm
@@ -697,7 +905,7 @@ fn reference_type(vm: &Vm, controller: ObjRef, field: &str, unit: &str) -> Resul
         .prop(class_id, field)
         .and_then(|p| vm.space.classes.decl(p))
         .and_then(|d| match d.kind {
-            PropKind::Struct(t) => Some(t),
+            PropKind::Struct(t) if d.array_dim == 1 => Some(t),
             _ => None,
         })
         .ok_or_else(|| super::access::error(format!("{unit}: the controller has no struct property {field}")))?;
@@ -789,27 +997,28 @@ pub const NATIVE_AI_PAWN_DESCENDANTS: [&str; 2] = ["WillowGame.WillowAICranePawn
 /// The struct type the AI rule reads.
 pub const STAGGER_STATE_DATA: &str = "WillowGame.WillowAIPawn.StaggerStateData";
 
-/// `IsStaggered()` on a pawn in Off (NATIVE_IS_STAGGERED.md section 3, the note as final at b8b22422; lane
-/// IMPL-IS-STAGGERED, coded from that note alone, clean room). **UNVERIFIED in the running game.** It writes, loads and
-/// draws nothing. [`is_staggered_with`] with [`NATIVE_AI_PAWN_DESCENDANTS`].
+/// `IsStaggered()` on a pawn in Off (NATIVE_IS_STAGGERED.md section 3 + NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md
+/// section 3.2 S2 closure). **UNVERIFIED in the running game.** It writes, loads and draws nothing. Both
+/// `WillowAICranePawn` and `DeployableTurretActor` inherit `WillowAIPawn.IsStaggered`, and `WillowPlayerPawn` inherits
+/// `WillowPawn.IsStaggered` (returns false).
 pub fn is_staggered(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
-    is_staggered_with(vm, pawn, &NATIVE_AI_PAWN_DESCENDANTS)
+    is_staggered_with(vm, pawn, &[])
 }
 
-/// [`is_staggered`] with `native` as the native descendants of `WillowAIPawn`. The preflight, in order, the first
-/// failure the answer:
+/// [`is_staggered`] with `native` as any unread native descendants of `WillowAIPawn`. The preflight, in order, the
+/// first failure the answer:
 /// 1. the receiver's class is `WillowPawn` or a child (the class table's `by_path` and `is_child_of` only): otherwise a
 ///    `VmError::Script`;
-/// 2. **S1**, `NotYet { NotRead }`: an unloaded handle, or a slotless stand-in the store does not load (two texts);
+/// 2. **S1**, `NotYet { NotRead }`: an unloaded handle, failed handle, or a slotless stand-in the store does not load;
 /// 3. the class:
-///    - exactly `WillowAIPawn`, or a script-only child of it (no class between it and `WillowAIPawn`, itself included,
-///      is in `native`): the AI rule;
-///    - a native descendant of `WillowAIPawn`: **S2** (its slot was not read);
-///    - exactly `WillowPawn`: false (its virtual's stub);
-///    - any other child of `WillowPawn` (`WillowPlayerPawn`, a script-only child of `WillowPawn` too): **S2**;
-/// 4. the AI rule reads by name, no offset: `StaggerState` declared as a struct of type `WillowAIPawn.StaggerStateData`
-///    ([`STAGGER_STATE_DATA`]), its member `bIsStaggered` a bool. Otherwise a `VmError::Script` naming the field. The
-///    answer is that bool, from the resident pawn's slot.
+///    - `WillowAIPawn` or a child (including `WillowAICranePawn` and `DeployableTurretActor`, unless listed in
+///      `native`): the AI rule;
+///    - a class in `native` (or child of one) below `WillowAIPawn`: **S2** (its slot was not read);
+///    - `WillowPawn` or `WillowPlayerPawn` (and children of `WillowPlayerPawn`): false;
+///    - any other child of `WillowPawn`: **S2**;
+/// 4. the AI rule reads by name, no offset: scalar `StaggerState` (`array_dim == 1`) declared as a struct of type
+///    `WillowAIPawn.StaggerStateData` ([`STAGGER_STATE_DATA`]), its scalar member `bIsStaggered` (`array_dim == 1`) a
+///    bool. Otherwise a `VmError::Script` naming the field. The answer is that bool, from the resident pawn's slot.
 pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool, VmError> {
     let space = &vm.space;
     let path = ow_attr::eval::class_path(space, pawn);
@@ -824,6 +1033,13 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool,
     if vm.defs.is_unloaded(space, pawn) {
         return Err(NotYet::not_read(
             format!("WillowPawn.IsStaggered: the pawn {object} is an unloaded handle (a load is a write)"),
+            RECORD_STAGGER,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(space, pawn) {
+        return Err(NotYet::not_read(
+            format!("WillowPawn.IsStaggered: the pawn {object} failed to load"),
             RECORD_STAGGER,
         )
         .into());
@@ -849,7 +1065,7 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool,
     };
     let ai = space.classes.by_path("WillowGame.WillowAIPawn");
     if let Some(ai) = ai.filter(|&a| space.classes.is_child_of(class, a)) {
-        // A native class at or above the receiver, below WillowAIPawn, holds its own slot.
+        // A listed unread native class at or above the receiver, below WillowAIPawn, holds its own slot.
         let natives: Vec<_> = native.iter().filter_map(|p| space.classes.by_path(p)).collect();
         let mut cursor = Some(class);
         while let Some(c) = cursor.filter(|&c| c != ai) {
@@ -860,21 +1076,44 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool,
         }
         let bad = |why: &str| super::access::error(format!("WillowAIPawn.IsStaggered: {path}.StaggerState {why}"));
         let p = space.prop(class, "StaggerState").ok_or_else(|| bad("is not declared"))?;
-        let Some(PropKind::Struct(sid)) = space.classes.decl(p).map(|d| &d.kind) else {
+        let Some(decl) = space.classes.decl(p) else {
             return Err(bad("is not a struct"));
         };
-        let typed = space.classes.struct_layout(*sid).is_some_and(|l| l.path().as_str().eq_ignore_ascii_case(STAGGER_STATE_DATA));
+        if decl.array_dim != 1 {
+            return Err(bad("is not a scalar struct"));
+        }
+        let PropKind::Struct(sid) = decl.kind else {
+            return Err(bad("is not a struct"));
+        };
+        let typed = space.classes.struct_layout(sid).is_some_and(|l| l.path().as_str().eq_ignore_ascii_case(STAGGER_STATE_DATA));
         if !typed {
             return Err(bad(&format!("is not a {STAGGER_STATE_DATA}")));
         }
-        let state = space.read(pawn, ow_object::ids::PropAddr::scalar(p))?;
-        return match ow_combat_field(vm, state, "bIsStaggered") {
-            Some(Value::Bool(b)) => Ok(b),
+        let layout = space.classes.struct_layout(sid).ok_or_else(|| bad("has no layout"))?;
+        let flag_id = space.names.find("bIsStaggered").ok_or_else(|| bad("has no bIsStaggered"))?;
+        let (idx, flag_decl) = layout.field(flag_id).ok_or_else(|| bad("has no bIsStaggered"))?;
+        if flag_decl.array_dim != 1 {
+            return Err(bad("has a non-scalar bIsStaggered"));
+        }
+        if !matches!(flag_decl.kind, PropKind::Bool) {
+            return Err(bad(&format!("has a bIsStaggered of kind {}, not a bool", flag_decl.kind.kind_name())));
+        }
+        let state = space.read(pawn, PropAddr::scalar(p))?;
+        let Some(s) = state.as_struct() else {
+            return Err(bad("is not a struct"));
+        };
+        return match s.fields.get(usize::try_from(idx).unwrap_or(usize::MAX)) {
+            Some(Value::Bool(b)) => Ok(*b),
             Some(other) => Err(bad(&format!("has a bIsStaggered of kind {}, not a bool", other.kind_name()))),
             None => Err(bad("has no bIsStaggered")),
         };
     }
     if willow_pawn == Some(class) {
+        return Ok(false);
+    }
+    // S2 closure (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): WillowPlayerPawn inherits WillowPawn.IsStaggered (false).
+    let player = space.classes.by_path("WillowGame.WillowPlayerPawn");
+    if player.is_some_and(|p| space.classes.is_child_of(class, p)) {
         return Ok(false);
     }
     Err(s2())
@@ -884,89 +1123,511 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool,
 pub const RECORD_PERCH: &str = "docs/verification/NATIVE_DROP_COMBAT_PERCH.md";
 /// The declaration bound to [`drop_combat_perch`].
 pub const DROP_COMBAT_PERCH: &str = "WillowGame.WillowAIPawn.DropCombatPerch";
-/// D3's text: the drop itself, read only to its edge.
+/// D3's earlier text (retained as a constant; D3 is now implemented under R1 and refuses with
+/// [`PERCH_DROP_VISUALS_REFUSAL`] when [`HeadlessPerchDropVisuals`] is disabled).
 pub const PERCH_DROP: &str = "WillowAIPawn.DropCombatPerch: the perch projectile's spawn and launch (not read)";
 /// `ROLE_Authority` as the raw byte the guard compares (the stock enum, UNVERIFIED).
 pub const ROLE_AUTHORITY: u8 = 3;
+/// `EPhysics.PHYS_RigidBody` raw byte value (UE3 stock enum, UNVERIFIED).
+const PHYS_RIGID_BODY: u8 = 10;
+/// `DropCombatPerch` launch speed along pawn facing in Unreal units per second (§3.3 step 5, UNVERIFIED).
+pub const PERCH_LAUNCH_SPEED: f64 = 100.0;
 
-/// `WillowAIPawn.DropCombatPerch()` in Off (NATIVE_DROP_COMBAT_PERCH.md section 3; lane IMPL-DROPCOMBATPERCH, coded from
-/// that note alone, clean room). **UNVERIFIED in the running game.** [`drop_combat_perch_with`] with
-/// [`NATIVE_AI_PAWN_DESCENDANTS`].
-pub fn drop_combat_perch(vm: &Vm, pawn: ObjRef) -> Result<(), VmError> {
-    drop_combat_perch_with(vm, pawn, &NATIVE_AI_PAWN_DESCENDANTS)
+/// `WillowAIPawn.DropCombatPerch()` in Off (NATIVE_DROP_COMBAT_PERCH.md section 3 +
+/// NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md sections 3.2-3.3 and hub ruling R1). **UNVERIFIED in the running game.**
+/// Both `WillowAICranePawn` and `DeployableTurretActor` inherit `WillowAIPawn.DropCombatPerch` unchanged (D2 closed).
+pub fn drop_combat_perch(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
+    drop_combat_perch_with(vm, pawn, &[])
 }
 
-/// [`drop_combat_perch`] with `native` as the native descendants of `WillowAIPawn`. Write-free, load-free and RNG-free;
-/// the first failure is the answer:
-/// 1. the receiver's class is `WillowAIPawn` or a child (`by_path` and `is_child_of` only): otherwise a `VmError::Script`;
-/// 2. **D1**, `NotYet { NotRead }`: an unloaded handle, or a slotless stand-in (two texts);
-/// 3. **D2**, `NotYet { NotRead }`: a native descendant of `WillowAIPawn`, or a child of one (its slot was not read).
-///    Script-only children take `WillowAIPawn`'s rule;
-/// 4. the declarations, by name: `Role` a byte, `PerchProjectile` an object, `bPerchAttached` a bool. A missing field
-///    or a wrong kind is a `VmError::Script` naming it;
-/// 5. the guard, in order: `Role` not [`ROLE_AUTHORITY`], or `PerchProjectile` None, or `bPerchAttached` clear: the
-///    answer, with nothing written;
-/// 6. **D3** (the guard holds): `NotYet { NotRead }` ([`PERCH_DROP`]), before any write.
-pub fn drop_combat_perch_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<(), VmError> {
+/// [`drop_combat_perch`] with `native` as any unread native descendants of `WillowAIPawn`.
+/// Preflight is strictly write-free, load-free and RNG-free; the first failure is the answer:
+/// 1. the receiver's class is `WillowAIPawn` or a child (`by_path` and `is_child_of` only): otherwise `VmError::Script`;
+/// 2. **D1**, `NotYet { NotRead }`: an unloaded handle, failed handle, or slotless stand-in;
+/// 3. **D2**, `NotYet { NotRead }`: a class in `native` (or child of one) below `WillowAIPawn`;
+/// 4. guard declarations, by name (`array_dim == 1`): `Role` byte, `PerchProjectile` object, `bPerchAttached` bool;
+/// 5. the guard, in order: `Role != 3`, or `PerchProjectile == None`, or `bPerchAttached == false` -> returns `Ok(())`
+///    with nothing written, loaded, or drawn;
+/// 6. **D3** (guard holds): requires opt-in [`HeadlessPerchDropVisuals`] (hub ruling R1, else `NotYet { NotPorted }`
+///    before any write); spawns `PerchProjectile.ProjectileClass` at pawn's `Location`/`Rotation`, clears
+///    `PerchState.AttachmentName`, runs `UpdatePerchState(false)` (clearing `bPerchAttached` only when `Mesh != None`),
+///    runs `InitializeProjectile(PerchProjectile, ExpLevel)` gameplay state (`Definition`, `GameStage = max(ExpLevel, 1)`),
+///    launches at 100 uu/s along pawn facing (`Velocity`, facing `Rotation`, `Acceleration`), skips `MatchCombatPerch`
+///    and visual/FX hooks under R1, and clears `PerchProjectile = None`.
+pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, native: &[&str]) -> Result<(), VmError> {
+    const WHAT: &str = "WillowAIPawn.DropCombatPerch";
+    let (class, proj_def, role_p, proj_p, attached_p) = {
+        let space = &vm.space;
+        // A receiver the heap does not hold (a freed handle) is an invalid receiver: a script error, as the note says
+        // for one outside `WillowAIPawn` (review r1 of #626).
+        let obj = space
+            .heap
+            .get(pawn)
+            .map_err(|e| super::access::error(format!("{WHAT}: the receiver is not a live object ({e})")))?;
+        let path = ow_attr::eval::class_path(space, pawn);
+        let class = obj.class;
+        let Some(ai) = space.classes.by_path("WillowGame.WillowAIPawn").filter(|&a| space.classes.is_child_of(class, a)) else {
+            return Err(super::access::error(format!("{WHAT}: {path} is not a WillowAIPawn")));
+        };
+        // D1 names the object (class path and name) and uses ow-attr's stand-in condition, as IsStaggered's S1 does.
+        let object = format!("{path} {}", space.names.text(obj.name));
+        if vm.defs.is_unloaded(space, pawn) {
+            return Err(NotYet::not_read(format!("{WHAT}: the pawn {object} is an unloaded handle (a load is a write)"), RECORD_PERCH).into());
+        }
+        if vm.defs.is_failed(space, pawn) {
+            return Err(NotYet::not_read(format!("{WHAT}: the pawn {object} failed to load"), RECORD_PERCH).into());
+        }
+        let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
+        if obj.slots.is_empty() && fields > 0 {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: the pawn {object} is a stand-in with no properties (an object the store cannot load)"),
+                RECORD_PERCH,
+            )
+            .into());
+        }
+        let natives: Vec<_> = native.iter().filter_map(|p| space.classes.by_path(p)).collect();
+        let mut cursor = Some(class);
+        while let Some(c) = cursor.filter(|&c| c != ai) {
+            if natives.contains(&c) {
+                return Err(NotYet::not_read(format!("{WHAT}: the perch rule of {path} (its virtual was not read)"), RECORD_PERCH).into());
+            }
+            cursor = space.classes.get_layout(c).and_then(|l| l.super_class());
+        }
+        // Every guard declaration is checked before any slot is read; then the slots are read and tested in the guard's
+        // order, and the first failing guard answers, so a later slot is never read (review r1 of #626).
+        let role_p = scalar_prop(space, class, "Role", WHAT, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+        let proj_p = scalar_prop(space, class, "PerchProjectile", WHAT, "an object", |k| matches!(k, PropKind::Object { .. }))?;
+        let attached_p = scalar_prop(space, class, "bPerchAttached", WHAT, "a bool", |k| matches!(k, PropKind::Bool))?;
+        let read = |p| space.read(pawn, PropAddr::scalar(p));
+        if !matches!(read(role_p)?, Value::Byte(ROLE_AUTHORITY)) {
+            return Ok(());
+        }
+        let proj_def = match read(proj_p)? {
+            Value::Object(Some(def)) => *def,
+            _ => return Ok(()),
+        };
+        if !matches!(read(attached_p)?, Value::Bool(true)) {
+            return Ok(());
+        }
+        (class, proj_def, role_p, proj_p, attached_p)
+    };
+    let _ = role_p;
+    // D3 (guard holds): opt-in Off headless stand-in under hub ruling R1.
+    if vm.service::<HeadlessPerchDropVisuals>().is_none() {
+        return Err(NotYet::not_ported(PERCH_DROP_VISUALS_REFUSAL, RECORD_POOL_PERCH_CLOSURES).into());
+    }
+    // Strict write-free, load-free, RNG-free D3 preflight before any spawn or write.
+    let plan = plan_perch_drop(vm, pawn, class, proj_def, proj_p, attached_p)?;
+    let Some(plan) = plan else {
+        // ProjectileClass is None: spawn fails immediately without modifying PerchState, bPerchAttached, or PerchProjectile.
+        return Ok(());
+    };
+    let before = Counters::read(vm);
+    let outcome = execute_perch_drop(vm, pawn, proj_def, &plan);
+    outcome.map_err(|e| after_counted_writes(vm, before, e))
+}
+
+struct PerchDropPlan {
+    proj_class: ClassId,
+    pawn_loc: Value,
+    pawn_rot: Value,
+    perch_state_p: PropId,
+    cleared_perch_state: Value,
+    attached_p: PropId,
+    proj_p: PropId,
+    has_mesh: bool,
+    exp_level: i32,
+    launch_vel: [f64; 3],
+    launch_rot: [i32; 3],
+    proj_vel_p: PropId,
+    proj_vel_ty: StructId,
+    proj_rot_p: PropId,
+    proj_rot_ty: StructId,
+    proj_accel_p: PropId,
+    proj_accel_ty: StructId,
+    proj_def_p: PropId,
+    proj_gamestage_p: PropId,
+    proj_physics_p: PropId,
+    proj_accel_rate_p: Option<PropId>,
+    proj_collision_p: Option<PropId>,
+    proj_instigator_p: Option<PropId>,
+}
+
+/// Strictly read-only, load-free preflight for D3. Returns `Ok(None)` if `PerchProjectile.ProjectileClass` is `None`.
+fn plan_perch_drop(
+    vm: &Vm,
+    pawn: ObjRef,
+    pawn_class: ClassId,
+    proj_def: ObjRef,
+    proj_p: PropId,
+    attached_p: PropId,
+) -> Result<Option<PerchDropPlan>, VmError> {
     const WHAT: &str = "WillowAIPawn.DropCombatPerch";
     let space = &vm.space;
-    // A receiver the heap does not hold (a freed handle) is an invalid receiver: a script error, as the note says for
-    // one outside `WillowAIPawn` (review r1 of #626).
-    let obj = space
+    // 1. Verify PerchProjectile definition residency (no load).
+    let def_obj = space
         .heap
-        .get(pawn)
-        .map_err(|e| super::access::error(format!("{WHAT}: the receiver is not a live object ({e})")))?;
-    let path = ow_attr::eval::class_path(space, pawn);
-    let class = obj.class;
-    let Some(ai) = space.classes.by_path("WillowGame.WillowAIPawn").filter(|&a| space.classes.is_child_of(class, a)) else {
-        return Err(super::access::error(format!("{WHAT}: {path} is not a WillowAIPawn")));
-    };
-    // D1 names the object (class path and name) and uses ow-attr's stand-in condition, as IsStaggered's S1 does (review
-    // r1 of #619).
-    let object = format!("{path} {}", space.names.text(obj.name));
-    if vm.defs.is_unloaded(space, pawn) {
-        return Err(NotYet::not_read(format!("{WHAT}: the pawn {object} is an unloaded handle (a load is a write)"), RECORD_PERCH).into());
-    }
-    let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
-    if obj.slots.is_empty() && fields > 0 {
+        .get(proj_def)
+        .map_err(|e| super::access::error(format!("{WHAT}: PerchProjectile is not a live object ({e})")))?;
+    let def_path = ow_attr::eval::class_path(space, proj_def);
+    let def_label = format!("{def_path} {}", space.names.text(def_obj.name));
+    if vm.defs.is_unloaded(space, proj_def) {
         return Err(NotYet::not_read(
-            format!("{WHAT}: the pawn {object} is a stand-in with no properties (an object the store cannot load)"),
-            RECORD_PERCH,
+            format!("{WHAT}: PerchProjectile {def_label} is an unloaded handle (a load is a write)"),
+            RECORD_POOL_PERCH_CLOSURES,
         )
         .into());
     }
-    let natives: Vec<_> = native.iter().filter_map(|p| space.classes.by_path(p)).collect();
-    let mut cursor = Some(class);
-    while let Some(c) = cursor.filter(|&c| c != ai) {
-        if natives.contains(&c) {
-            return Err(NotYet::not_read(format!("{WHAT}: the perch rule of {path} (its virtual was not read)"), RECORD_PERCH).into());
-        }
-        cursor = space.classes.get_layout(c).and_then(|l| l.super_class());
+    if vm.defs.is_failed(space, proj_def) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: PerchProjectile {def_label} failed to load"),
+            RECORD_POOL_PERCH_CLOSURES,
+        )
+        .into());
     }
-    // Every declaration is checked before any slot is read; then the slots are read and tested in the guard's order,
-    // and the first failing guard answers, so a later slot is never read (review r1 of #626).
-    let decl = |name: &str, want: &str, ok: fn(&PropKind) -> bool| -> Result<_, VmError> {
-        let bad = |why: String| super::access::error(format!("{WHAT}: {path}.{name} {why}"));
-        let p = space.prop(class, name).ok_or_else(|| bad("is not declared".to_string()))?;
-        match space.classes.decl(p).map(|d| &d.kind) {
-            Some(k) if ok(k) => Ok(p),
-            _ => Err(bad(format!("is not {want}"))),
+    let def_fields = space.classes.get_layout(def_obj.class).map_or(0, |l| l.slot_count());
+    if def_obj.slots.is_empty() && def_fields > 0 {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: PerchProjectile {def_label} is a stand-in with no properties"),
+            RECORD_POOL_PERCH_CLOSURES,
+        )
+        .into());
+    }
+    // 2. Read PerchProjectile.ProjectileClass (scalar class property).
+    let pc_p = scalar_prop(space, def_obj.class, "ProjectileClass", WHAT, "a class", |k| matches!(k, PropKind::Class { .. }))?;
+    let proj_class = match space.read(proj_def, PropAddr::scalar(pc_p))? {
+        Value::Class(Some(c)) => *c,
+        Value::Class(None) | Value::None => return Ok(None),
+        other => {
+            return Err(super::access::error(format!(
+                "{WHAT}: ProjectileClass holds {}, not a class",
+                other.kind_name()
+            )));
         }
     };
-    let role = decl("Role", "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
-    let projectile = decl("PerchProjectile", "an object", |k| matches!(k, PropKind::Object { .. }))?;
-    let attached = decl("bPerchAttached", "a bool", |k| matches!(k, PropKind::Bool))?;
-    let read = |p| space.read(pawn, ow_object::ids::PropAddr::scalar(p));
-    if !matches!(read(role)?, Value::Byte(ROLE_AUTHORITY)) {
-        return Ok(());
+    if space.classes.get_layout(proj_class).is_none() {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: ProjectileClass layout is not loaded (a load is a write)"),
+            RECORD_POOL_PERCH_CLOSURES,
+        )
+        .into());
     }
-    if !matches!(read(projectile)?, Value::Object(Some(_))) {
-        return Ok(());
+    // 3. Check world / Actors layer presence before any write.
+    let actors = vm.service::<Actors>().ok_or_else(|| {
+        NotYet::layer_absent("WillowAIPawn.DropCombatPerch spawn requires Actors service", "ow-world", RECORD_POOL_PERCH_CLOSURES)
+    })?;
+    let world_info = actors
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+        .world_info()
+        .ok_or_else(|| {
+            NotYet::layer_absent(
+                "WillowAIPawn.DropCombatPerch spawn in a level without WorldInfo",
+                "the map load (Actors::place_world_info)",
+                RECORD_POOL_PERCH_CLOSURES,
+            )
+        })?;
+    if vm.defs.is_unloaded(space, world_info) || vm.defs.is_failed(space, world_info) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: WorldInfo is not resident (a load is a write)"),
+            RECORD_POOL_PERCH_CLOSURES,
+        )
+        .into());
     }
-    if !matches!(read(attached)?, Value::Bool(true)) {
-        return Ok(());
+    // 4. Validate pawn fields: Location, Rotation, PerchState.AttachmentName, Mesh, ExpLevel.
+    let loc_p = scalar_prop(space, pawn_class, "Location", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+    let pawn_loc = space.read(pawn, PropAddr::scalar(loc_p))?.clone();
+    let _ = read_vector_finite(space, &pawn_loc, WHAT, "Location")?;
+
+    let rot_p = scalar_prop(space, pawn_class, "Rotation", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+    let pawn_rot = space.read(pawn, PropAddr::scalar(rot_p))?.clone();
+    let [pitch, yaw, _roll] = read_rotator(space, &pawn_rot, WHAT, "Rotation")?;
+
+    let perch_state_p = scalar_prop(space, pawn_class, "PerchState", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+    let perch_state_val = space.read(pawn, PropAddr::scalar(perch_state_p))?.clone();
+    let Some(ps_struct) = perch_state_val.as_struct() else {
+        return Err(super::access::error(format!("{WHAT}: PerchState holds {}, not a struct", perch_state_val.kind_name())));
+    };
+    let attach_idx = struct_scalar_field(space, ps_struct.ty, "AttachmentName", WHAT, "a name", |k| matches!(k, PropKind::Name))?;
+    let none_name = space
+        .names
+        .find("None")
+        .ok_or_else(|| super::access::error(format!("{WHAT}: name table lacks None")))?;
+    let mut cleared = StructValue::clone(ps_struct);
+    if attach_idx >= cleared.fields.len() {
+        return Err(super::access::error(format!("{WHAT}: PerchState lacks AttachmentName slot")));
     }
-    Err(NotYet::not_read(PERCH_DROP, RECORD_PERCH).into())
+    cleared.fields[attach_idx] = Value::Name(none_name);
+    let cleared_perch_state = Value::Struct(std::rc::Rc::new(cleared));
+
+    let mesh_p = scalar_prop(space, pawn_class, "Mesh", WHAT, "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    let has_mesh = match space.read(pawn, PropAddr::scalar(mesh_p))? {
+        Value::Object(m) => m.is_some(),
+        other => return Err(super::access::error(format!("{WHAT}: Mesh holds {}, not an object", other.kind_name()))),
+    };
+
+    let exp_p = scalar_prop(space, pawn_class, "ExpLevel", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
+    let exp_level = match space.read(pawn, PropAddr::scalar(exp_p))? {
+        Value::Int(n) => *n,
+        other => return Err(super::access::error(format!("{WHAT}: ExpLevel holds {}, not an int", other.kind_name()))),
+    };
+
+    // Dry-run pawn heap writes before any mutation.
+    space.heap.check_write_in(&space.classes, pawn, PropAddr::scalar(perch_state_p), &[], &cleared_perch_state)?;
+    if has_mesh {
+        space.heap.check_write_in(&space.classes, pawn, PropAddr::scalar(attached_p), &[], &Value::Bool(false))?;
+    }
+    space.heap.check_write_in(&space.classes, pawn, PropAddr::scalar(proj_p), &[], &Value::Object(None))?;
+
+    // 5. Compute launch velocity (100 uu/s along pawn facing) and facing rotation (finite checked).
+    let (launch_vel, launch_rot) = compute_perch_launch(pitch, yaw, WHAT)?;
+
+    // 6. Validate projectile class fields (all scalar array_dim == 1).
+    let proj_struct_prop = |name: &str| -> Result<(PropId, StructId), VmError> {
+        let p = scalar_prop(space, proj_class, name, WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+        let Some(PropKind::Struct(ty)) = space.classes.decl(p).map(|d| d.kind.clone()) else {
+            unreachable!();
+        };
+        Ok((p, ty))
+    };
+    let (_proj_loc_p, proj_loc_ty) = proj_struct_prop("Location")?;
+    validate_vector_layout(space, proj_loc_ty, WHAT, "Projectile.Location")?;
+    let (proj_rot_p, proj_rot_ty) = proj_struct_prop("Rotation")?;
+    validate_rotator_layout(space, proj_rot_ty, WHAT, "Projectile.Rotation")?;
+    let (proj_vel_p, proj_vel_ty) = proj_struct_prop("Velocity")?;
+    validate_vector_layout(space, proj_vel_ty, WHAT, "Projectile.Velocity")?;
+    let (proj_accel_p, proj_accel_ty) = proj_struct_prop("Acceleration")?;
+    validate_vector_layout(space, proj_accel_ty, WHAT, "Projectile.Acceleration")?;
+
+    let proj_def_p = scalar_prop(space, proj_class, "Definition", WHAT, "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    if let Some(PropKind::Object { class: target_cls }) = space.classes.decl(proj_def_p).map(|d| &d.kind)
+        && !space.classes.is_child_of(def_obj.class, *target_cls)
+    {
+        return Err(super::access::error(format!(
+            "{WHAT}: Projectile.Definition cannot hold {def_path}"
+        )));
+    }
+    let proj_gamestage_p = scalar_prop(space, proj_class, "GameStage", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
+    let proj_physics_p = scalar_prop(space, proj_class, "Physics", WHAT, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+
+    let opt_scalar = |name: &str, want: &str, ok: fn(&PropKind) -> bool| -> Result<Option<PropId>, VmError> {
+        if space.prop(proj_class, name).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(scalar_prop(space, proj_class, name, WHAT, want, ok)?))
+    };
+    let proj_accel_rate_p = opt_scalar("AccelRate", "a float", |k| matches!(k, PropKind::Float | PropKind::FloatAttribute))?;
+    let proj_collision_p = opt_scalar("CollisionComponent", "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    let proj_instigator_p = opt_scalar("Instigator", "an object", |k| matches!(k, PropKind::Object { .. }))?;
+
+    Ok(Some(PerchDropPlan {
+        proj_class,
+        pawn_loc,
+        pawn_rot,
+        perch_state_p,
+        cleared_perch_state,
+        attached_p,
+        proj_p,
+        has_mesh,
+        exp_level,
+        launch_vel,
+        launch_rot,
+        proj_vel_p,
+        proj_vel_ty,
+        proj_rot_p,
+        proj_rot_ty,
+        proj_accel_p,
+        proj_accel_ty,
+        proj_def_p,
+        proj_gamestage_p,
+        proj_physics_p,
+        proj_accel_rate_p,
+        proj_collision_p,
+        proj_instigator_p,
+    }))
+}
+
+fn execute_perch_drop(vm: &mut Vm, pawn: ObjRef, proj_def: ObjRef, plan: &PerchDropPlan) -> Result<(), VmError> {
+    const WHAT: &str = "WillowAIPawn.DropCombatPerch";
+    // Step 1: Spawn actor of PerchProjectile.ProjectileClass at pawn's Location and Rotation (null owner/template).
+    let req = SpawnRequest::new(Some(plan.proj_class))
+        .with_location(plan.pawn_loc.clone())
+        .with_rotation(plan.pawn_rot.clone());
+    let Some(proj) = ow_world::actors::spawn(vm, pawn, &req)? else {
+        // Spawn failed: return immediately without modifying PerchState, bPerchAttached, or PerchProjectile.
+        return Ok(());
+    };
+    // Null instigator per §3.3 step 1.
+    if let Some(inst_p) = plan.proj_instigator_p {
+        vm.space.write(proj, PropAddr::scalar(inst_p), Value::Object(None))?;
+    }
+    // Step 2: Clear PerchState.AttachmentName = None.
+    vm.space.write(pawn, PropAddr::scalar(plan.perch_state_p), plan.cleared_perch_state.clone())?;
+    // Step 3: UpdatePerchState(false) — clears bPerchAttached only when Mesh != None (CombatPerch detach skipped under R1).
+    if plan.has_mesh {
+        vm.space.write(pawn, PropAddr::scalar(plan.attached_p), Value::Bool(false))?;
+    }
+    // Step 4: WillowProjectile.InitializeProjectile(PerchProjectile, ExpLevel) gameplay state (visual/FX skipped under R1).
+    let game_stage = plan.exp_level.max(1);
+    vm.space.write(proj, PropAddr::scalar(plan.proj_def_p), Value::Object(Some(proj_def)))?;
+    vm.space.write(proj, PropAddr::scalar(plan.proj_gamestage_p), Value::Int(game_stage))?;
+    // Step 5: WillowProjectile.Init(100 * forward(pawn.Rotation)).
+    let physics = match vm.space.read(proj, PropAddr::scalar(plan.proj_physics_p))? {
+        Value::Byte(b) => *b,
+        other => {
+            return Err(super::access::error(format!(
+                "{WHAT}: Projectile.Physics holds {}, not a byte",
+                other.kind_name()
+            )));
+        }
+    };
+    let has_collision = match plan.proj_collision_p {
+        Some(col_p) => matches!(vm.space.read(proj, PropAddr::scalar(col_p))?, Value::Object(Some(_))),
+        None => false,
+    };
+    if physics == PHYS_RIGID_BODY && has_collision {
+        return Err(NotYet::layer_absent(
+            "WillowProjectile.Init rigid-body impulse (PHYS_RigidBody)",
+            "physics",
+            RECORD_POOL_PERCH_CLOSURES,
+        )
+        .into());
+    }
+    let accel_mag = match plan.proj_accel_rate_p {
+        Some(acc_p) => match vm.space.read(proj, PropAddr::scalar(acc_p))? {
+            Value::Float(f) if f.is_finite() => f64::from(*f),
+            Value::Float(_) => return Err(super::access::error(format!("{WHAT}: Projectile.AccelRate is not finite"))),
+            other => {
+                return Err(super::access::error(format!(
+                    "{WHAT}: Projectile.AccelRate holds {}, not a float",
+                    other.kind_name()
+                )));
+            }
+        },
+        None => 0.0,
+    };
+    let [vx, vy, vz] = plan.launch_vel;
+    let speed = ow_core::num::sqrt_f64(vx * vx + vy * vy + vz * vz);
+    let (ax, ay, az) = if speed > 0.0 {
+        (vx / speed * accel_mag, vy / speed * accel_mag, vz / speed * accel_mag)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    if !(ax.is_finite() && ay.is_finite() && az.is_finite()) {
+        return Err(super::access::error(format!("{WHAT}: computed Acceleration is not finite")));
+    }
+    let vel_val = make_vector(&vm.space, plan.proj_vel_ty, [vx as f32, vy as f32, vz as f32], WHAT)?;
+    let rot_val = make_rotator(&vm.space, plan.proj_rot_ty, plan.launch_rot, WHAT)?;
+    let accel_val = make_vector(&vm.space, plan.proj_accel_ty, [ax as f32, ay as f32, az as f32], WHAT)?;
+    vm.space.write(proj, PropAddr::scalar(plan.proj_vel_p), vel_val)?;
+    vm.space.write(proj, PropAddr::scalar(plan.proj_rot_p), rot_val)?;
+    vm.space.write(proj, PropAddr::scalar(plan.proj_accel_p), accel_val)?;
+    // Step 6: MatchCombatPerch(proj) — no-op under R1 when no visual CombatPerch attachment is resident.
+    // Step 7: Clear PerchProjectile = None.
+    vm.space.write(pawn, PropAddr::scalar(plan.proj_p), Value::Object(None))?;
+    vm.log.push(PERCH_DROP_VISUALS_HEADLESS_LINE.to_string());
+    Ok(())
+}
+
+/// Computes `(100.0 * forward(Pitch, Yaw), facing_rotator)` from UE3 rotator units (65536 per turn).
+fn compute_perch_launch(pitch: i32, yaw: i32, what: &str) -> Result<([f64; 3], [i32; 3]), VmError> {
+    let rad_per_unit = std::f64::consts::TAU / 65536.0;
+    let units_per_rad = 65536.0 / std::f64::consts::TAU;
+    let pr = f64::from(pitch) * rad_per_unit;
+    let yr = f64::from(yaw) * rad_per_unit;
+    let cos_p = ow_core::num::cos_f64(pr);
+    let vx = PERCH_LAUNCH_SPEED * cos_p * ow_core::num::cos_f64(yr);
+    let vy = PERCH_LAUNCH_SPEED * cos_p * ow_core::num::sin_f64(yr);
+    let vz = PERCH_LAUNCH_SPEED * ow_core::num::sin_f64(pr);
+    if !(vx.is_finite() && vy.is_finite() && vz.is_finite()) {
+        return Err(super::access::error(format!("{what}: computed launch velocity is not finite")));
+    }
+    let yaw_out = (ow_core::num::atan2_f64(vy, vx) * units_per_rad).round();
+    let horiz = ow_core::num::sqrt_f64(vx * vx + vy * vy);
+    let pitch_out = (ow_core::num::atan2_f64(vz, horiz) * units_per_rad).round();
+    if !(yaw_out.is_finite() && pitch_out.is_finite()) {
+        return Err(super::access::error(format!("{what}: computed launch rotation is not finite")));
+    }
+    Ok((
+        [vx, vy, vz],
+        [ow_core::num::trunc_i32_f64(pitch_out), ow_core::num::trunc_i32_f64(yaw_out), 0],
+    ))
+}
+
+fn validate_vector_layout(space: &ObjectSpace, ty: StructId, what: &str, label: &str) -> Result<[usize; 3], VmError> {
+    let mut out = [0usize; 3];
+    for (slot, axis) in out.iter_mut().zip(["X", "Y", "Z"]) {
+        *slot = struct_scalar_field(space, ty, axis, &format!("{what} ({label})"), "a float", |k| matches!(k, PropKind::Float))?;
+    }
+    Ok(out)
+}
+
+fn read_vector_finite(space: &ObjectSpace, v: &Value, what: &str, label: &str) -> Result<[f32; 3], VmError> {
+    let s = v
+        .as_struct()
+        .ok_or_else(|| super::access::error(format!("{what}: {label} holds {}, not a Vector struct", v.kind_name())))?;
+    let idxs = validate_vector_layout(space, s.ty, what, label)?;
+    let mut out = [0.0f32; 3];
+    for ((slot, idx), axis) in out.iter_mut().zip(idxs).zip(["X", "Y", "Z"]) {
+        match s.fields.get(idx) {
+            Some(Value::Float(f)) if f.is_finite() => *slot = *f,
+            Some(Value::Float(_)) => return Err(super::access::error(format!("{what}: {label}.{axis} is not finite"))),
+            _ => return Err(super::access::error(format!("{what}: {label}.{axis} is not a float"))),
+        }
+    }
+    Ok(out)
+}
+
+fn make_vector(space: &ObjectSpace, ty: StructId, vals: [f32; 3], what: &str) -> Result<Value, VmError> {
+    let idxs = validate_vector_layout(space, ty, what, "Vector")?;
+    let mut v = space
+        .classes
+        .struct_defaults(ty)
+        .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?;
+    let s = v.struct_mut().ok_or_else(|| super::access::error(format!("{what}: Vector default is not a struct")))?;
+    for (idx, val) in idxs.into_iter().zip(vals) {
+        if !val.is_finite() {
+            return Err(super::access::error(format!("{what}: Vector component is not finite")));
+        }
+        s.fields[idx] = Value::Float(val);
+    }
+    Ok(v)
+}
+
+fn validate_rotator_layout(space: &ObjectSpace, ty: StructId, what: &str, label: &str) -> Result<[usize; 3], VmError> {
+    let mut out = [0usize; 3];
+    for (slot, axis) in out.iter_mut().zip(["Pitch", "Yaw", "Roll"]) {
+        *slot = struct_scalar_field(space, ty, axis, &format!("{what} ({label})"), "an int", |k| matches!(k, PropKind::Int))?;
+    }
+    Ok(out)
+}
+
+fn read_rotator(space: &ObjectSpace, v: &Value, what: &str, label: &str) -> Result<[i32; 3], VmError> {
+    let s = v
+        .as_struct()
+        .ok_or_else(|| super::access::error(format!("{what}: {label} holds {}, not a Rotator struct", v.kind_name())))?;
+    let idxs = validate_rotator_layout(space, s.ty, what, label)?;
+    let mut out = [0i32; 3];
+    for ((slot, idx), axis) in out.iter_mut().zip(idxs).zip(["Pitch", "Yaw", "Roll"]) {
+        match s.fields.get(idx) {
+            Some(Value::Int(n)) => *slot = *n,
+            _ => return Err(super::access::error(format!("{what}: {label}.{axis} is not an int"))),
+        }
+    }
+    Ok(out)
+}
+
+fn make_rotator(space: &ObjectSpace, ty: StructId, vals: [i32; 3], what: &str) -> Result<Value, VmError> {
+    let idxs = validate_rotator_layout(space, ty, what, "Rotator")?;
+    let mut v = space
+        .classes
+        .struct_defaults(ty)
+        .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?;
+    let s = v.struct_mut().ok_or_else(|| super::access::error(format!("{what}: Rotator default is not a struct")))?;
+    for (idx, val) in idxs.into_iter().zip(vals) {
+        s.fields[idx] = Value::Int(val);
+    }
+    Ok(v)
 }
 
 #[cfg(test)]

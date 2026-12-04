@@ -658,3 +658,228 @@ mod shield_hook_tests {
         });
     }
 }
+
+/// NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1 & hub ruling R2: duplicate-resource `CreatePool`
+/// (`bReinitializeExistingPool = false`), `NextPoolGUID` invariance, and opt-in 16-slot overflow headless stand-in.
+mod r2_overflow_and_duplicate_tests {
+    use super::*;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+
+    fn overflow_engine() -> Vec<u8> {
+        let mut t = ScriptToy::new(&["Int", "Byte", "Float", "Bool", "Object", "Class", "Array", "Struct", "ScriptStruct"]);
+        let object = t.class("Object", 0);
+        let actor = t.class("Actor", object);
+        t.prop("Byte", actor, "Role", 0, 0);
+        t.prop("Bool", actor, "bStatic", 0, 0);
+        t.prop("Bool", actor, "bNoDelete", 0, 0);
+        t.prop("Bool", actor, "bCollideWorld", 0, 0);
+        t.prop("Bool", actor, "bCollideWhenPlacing", 0, 0);
+        t.prop("Bool", actor, "bCollideActors", 0, 0);
+        t.prop("Bool", actor, "bShouldBaseAtStartup", 0, 0);
+        t.prop("Float", actor, "CreationTime", 0, 0);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Instigator", 0, actor);
+        t.prop("Object", actor, "WorldInfo", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        toy_array_of(&mut t, actor, "Components", "Object", object);
+        toy_array_of(&mut t, actor, "AllComponents", "Object", object);
+        let vec_ty = toy_struct(&mut t, object, "Vector", None);
+        for axis in ["X", "Y", "Z"] {
+            t.prop("Float", vec_ty, axis, 0, 0);
+        }
+        let rot_ty = toy_struct(&mut t, object, "Rotator", None);
+        for axis in ["Pitch", "Yaw", "Roll"] {
+            t.prop("Int", rot_ty, axis, 0, 0);
+        }
+        t.prop("Struct", actor, "Location", 0, vec_ty);
+        t.prop("Struct", actor, "Rotation", 0, rot_ty);
+        let world_info = t.class("WorldInfo", actor);
+        t.prop("Byte", world_info, "NetMode", 0, 0);
+        t.prop("Float", world_info, "TimeSeconds", 0, 0);
+        let res = t.class("ResourceDefinition", object);
+        t.prop_tail("Class", res, "DefaultResourcePoolClass", 0, &ints(&[object, object]));
+        t.prop("Bool", res, "bIntegerOnlyUpdates", 0, 0);
+        let def = t.class("ResourcePoolDefinition", object);
+        t.prop("Object", def, "Resource", 0, res);
+        let pool = t.class("ResourcePool", object);
+        t.prop("Byte", pool, "PoolGUID", 0, 0);
+        t.prop("Object", pool, "Definition", 0, def);
+        t.prop("Object", pool, "AssociatedProvider", 0, object);
+        t.prop("Bool", pool, "bIsAuthoritative", 0, 0);
+        t.function(
+            pool,
+            "InitializeAuthoritative",
+            &[Param { type_ref: def, ..Param::new("Object", "InDef") }, Param { type_ref: object, ..Param::new("Object", "InOwner") }],
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "InitializeAuthoritative"),
+            |_| None,
+        );
+        // Set Definition inside native hook to keep pool Definition populated for duplicate detection.
+        let manager = t.class("ResourcePoolManager", actor);
+        t.prop("Byte", manager, "NextPoolGUID", 0, 0);
+        let payload = property_payload(&t.none, 16, 0, &ints(&[pool]));
+        let mut slots = Export::new(t.import("ObjectProperty"), "ResourcePools", payload);
+        slots.outer = manager;
+        t.p.add_export_with(slots);
+        let pref = toy_struct(&mut t, object, "ResourcePoolReference", None);
+        t.prop("Object", pref, "PoolManager", 0, manager);
+        t.prop("Byte", pref, "PoolIndexInManager", 0, 0);
+        t.prop("Byte", pref, "PoolGUID", 0, 0);
+        t.prop("Object", pref, "Data", 0, pool);
+        let char_cls = t.class("CharacterClass", object);
+        toy_array_of(&mut t, char_cls, "ResourcePools", "Object", def);
+        t.prop("Object", char_cls, "AccuracyPoolDefinition", 0, def);
+        t.prop("Object", char_cls, "OffHandAccuracyPoolDefinition", 0, def);
+        let controller = t.class("Controller", actor);
+        t.prop("Object", controller, "ResourcePoolManager", 0, manager);
+        t.prop("Struct", controller, "AccuracyPool", 0, pref);
+        t.prop("Struct", controller, "OffHandAccuracyPool", 0, pref);
+        t.p.build()
+    }
+
+    struct OverflowFx {
+        world: World,
+        _dir: crate::run::tests::Dir,
+    }
+
+    impl OverflowFx {
+        fn new(mode: ParityMode) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ow-pool-r2-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let bytes = overflow_engine();
+            let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, mode).unwrap();
+            let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
+            let snapshot = BalanceSnapshot::new(
+                Playthrough::NORMAL,
+                OpLevel::NONE,
+                PlayerCount::SINGLE,
+                ExpLevel::new(1),
+                GameStage(1),
+                AwesomeLevel::new(0),
+                LevelCapUpgrades::ALL,
+            )
+            .unwrap();
+            let mut world = World::new(vm, BalanceState::new(snapshot), &[&crate::hit::Pack]).unwrap();
+            let wi_cls = world.vm.find_class("Engine.WorldInfo").unwrap();
+            let wi = ow_vm::interp::instantiate_from_defaults(&mut world.vm, wi_cls).unwrap();
+            world.actors().borrow_mut().place_world_info(wi).unwrap();
+            let mgr_cdo = world.vm.defs.class_default(&mut world.vm.space, "Engine.ResourcePoolManager").unwrap();
+            set_required(&mut world.vm, mgr_cdo, "Role", Value::Byte(ROLE_AUTHORITY), "test").unwrap();
+            // Bind InitializeAuthoritative to write Definition onto the pool.
+            let f = world.vm.find_function("Engine.ResourcePool.InitializeAuthoritative").unwrap();
+            world
+                .vm
+                .register_native_for(
+                    f,
+                    Rc::new(|c: &mut ow_vm::api::NativeCall<'_>| {
+                        let pool = c.this.unwrap();
+                        let def = c.arg(0)?.clone();
+                        set_required(c.vm, pool, "Definition", def, "test")?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            Self { world, _dir: crate::run::tests::Dir(dir) }
+        }
+
+        fn make(&mut self, name: &str) -> ObjRef {
+            let c = self.world.vm.find_class(&format!("Engine.{name}")).unwrap();
+            ow_vm::interp::instantiate_from_defaults(&mut self.world.vm, c).unwrap()
+        }
+
+        fn make_pool_def(&mut self) -> (ObjRef, ObjRef) {
+            let pool_cls = self.world.vm.find_class("Engine.ResourcePool").unwrap();
+            let res = self.make("ResourceDefinition");
+            set_required(&mut self.world.vm, res, "DefaultResourcePoolClass", Value::Class(Some(pool_cls)), "test").unwrap();
+            let def = self.make("ResourcePoolDefinition");
+            set_required(&mut self.world.vm, def, "Resource", Value::Object(Some(res)), "test").unwrap();
+            (def, res)
+        }
+    }
+
+    #[test]
+    fn duplicate_resource_leaves_pool_and_next_guid_untouched_and_writes_invalid_ref() {
+        run(|| {
+            let mut x = OverflowFx::new(ParityMode::Off);
+            let ctrl = x.make("Controller");
+            set_required(&mut x.world.vm, ctrl, "Role", Value::Byte(ROLE_AUTHORITY), "test").unwrap();
+            let (def1, res1) = x.make_pool_def();
+            let def1_dup = x.make("ResourcePoolDefinition");
+            set_required(&mut x.world.vm, def1_dup, "Resource", Value::Object(Some(res1)), "test").unwrap();
+            let cls = x.make("CharacterClass");
+            set_required(&mut x.world.vm, cls, "ResourcePools", Value::array(vec![Value::Object(Some(def1)), Value::Object(Some(def1_dup))]), "test").unwrap();
+            set_required(&mut x.world.vm, cls, "AccuracyPoolDefinition", Value::Object(Some(def1_dup)), "test").unwrap();
+            apply_class_starting_values(&mut x.world.vm, ctrl, Some(cls)).unwrap();
+            let mgr = object(&mut x.world.vm, ctrl, "ResourcePoolManager").unwrap().unwrap();
+            let pools = ow_world::pools::pools_of(&x.world.vm.space, mgr).unwrap();
+            assert_eq!(pools.len(), 1, "only first pool created");
+            assert_eq!(get(&mut x.world.vm, mgr, "NextPoolGUID").unwrap(), Some(Value::Byte(1)), "NextPoolGUID not incremented for duplicates");
+            let acc_v = get(&mut x.world.vm, ctrl, "AccuracyPool").unwrap().unwrap();
+            assert_eq!(ow_world::pools::read_ref(&x.world.vm.space, &acc_v).unwrap(), ow_world::pools::PoolRef::INVALID);
+        });
+    }
+
+    #[test]
+    fn sixteen_slot_overflow_requires_r2_opt_in_and_returns_invalid_ref_when_enabled() {
+        run(|| {
+            let mut x = OverflowFx::new(ParityMode::Off);
+            let ctrl = x.make("Controller");
+            set_required(&mut x.world.vm, ctrl, "Role", Value::Byte(ROLE_AUTHORITY), "test").unwrap();
+            let mut defs = Vec::new();
+            for _ in 0..17 {
+                defs.push(x.make_pool_def().0);
+            }
+            let cls = x.make("CharacterClass");
+            set_required(
+                &mut x.world.vm,
+                cls,
+                "ResourcePools",
+                Value::array(defs[..16].iter().map(|&d| Value::Object(Some(d))).collect()),
+                "test",
+            )
+            .unwrap();
+            set_required(&mut x.world.vm, cls, "AccuracyPoolDefinition", Value::Object(Some(defs[16])), "test").unwrap();
+            // Without R2 opt-in: refuses with NotPorted before any writes.
+            let before_writes = x.world.vm.space.heap.committed_writes();
+            let err = apply_class_starting_values(&mut x.world.vm, ctrl, Some(cls)).unwrap_err();
+            let VmError::NotYet(n) = &err else { panic!("expected NotYet, got {err}") };
+            assert_eq!((n.missing, n.record), (ow_core::Missing::NotPorted, RECORD_POOL_PERCH_CLOSURES));
+            assert_eq!(x.world.vm.space.heap.committed_writes(), before_writes, "zero writes before refusal");
+
+            // A 17th entry that IS a duplicate of slot 0 does NOT overflow and succeeds even without R2!
+            let cls_dup = x.make("CharacterClass");
+            set_required(
+                &mut x.world.vm,
+                cls_dup,
+                "ResourcePools",
+                Value::array(defs[..16].iter().map(|&d| Value::Object(Some(d))).collect()),
+                "test",
+            )
+            .unwrap();
+            set_required(&mut x.world.vm, cls_dup, "AccuracyPoolDefinition", Value::Object(Some(defs[0])), "test").unwrap();
+            apply_class_starting_values(&mut x.world.vm, ctrl, Some(cls_dup)).unwrap();
+            let mgr = object(&mut x.world.vm, ctrl, "ResourcePoolManager").unwrap().unwrap();
+            assert_eq!(ow_world::pools::pools_of(&x.world.vm.space, mgr).unwrap().len(), 16);
+            assert_eq!(get(&mut x.world.vm, mgr, "NextPoolGUID").unwrap(), Some(Value::Byte(16)));
+
+            // Enable R2 opt-in: 17th distinct pool logs harness input line, leaves 16 slots & NextPoolGUID untouched,
+            // and writes PoolRef::INVALID to AccuracyPool.
+            enable_headless_pool_overflow_warning(&mut x.world.vm).unwrap();
+            apply_class_starting_values(&mut x.world.vm, ctrl, Some(cls)).unwrap();
+            let mgr = object(&mut x.world.vm, ctrl, "ResourcePoolManager").unwrap().unwrap();
+            assert_eq!(ow_world::pools::pools_of(&x.world.vm.space, mgr).unwrap().len(), 16);
+            assert_eq!(get(&mut x.world.vm, mgr, "NextPoolGUID").unwrap(), Some(Value::Byte(32)), "16 more GUIDs spent, not 17");
+            let acc_v = get(&mut x.world.vm, ctrl, "AccuracyPool").unwrap().unwrap();
+            assert_eq!(ow_world::pools::read_ref(&x.world.vm.space, &acc_v).unwrap(), ow_world::pools::PoolRef::INVALID);
+            assert!(x.world.vm.log.iter().any(|l| l == POOL_OVERFLOW_HEADLESS_LINE));
+
+            // Reference rejects enabling R2.
+            let mut ref_fx = OverflowFx::new(ParityMode::Reference);
+            assert!(enable_headless_pool_overflow_warning(&mut ref_fx.world.vm).is_err());
+        });
+    }
+}
