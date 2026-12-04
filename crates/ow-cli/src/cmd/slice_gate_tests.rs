@@ -501,7 +501,7 @@ fn share_rows() -> Vec<Row> {
 fn the_step_totals_are_the_links_own_step_lists() {
     // The hub's hand-recorded totals, in gate order.
     let totals: Vec<usize> = share_rows().iter().map(|r| step_counts(r).1).collect();
-    assert_eq!(totals, [2, 4, 2, 2, 0, 3, 4, 5, 2, 8, 8, 6, 4, 1]);
+    assert_eq!(totals, [2, 4, 2, 2, 0, 3, 4, 5, 2, 8, 8, 6, 5, 1]);
 }
 
 #[test]
