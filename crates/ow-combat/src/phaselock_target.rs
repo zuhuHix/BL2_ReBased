@@ -59,6 +59,7 @@ pub const DRIVEN_VEHICLE_AUTO_AIM: &str =
 pub const LOS_SOCKET_LOOKUP: &str =
     "ITargetable.GetTargetLocation: WillowPawn static socket FName lookup (Mesh and BodyClass non-None)";
 pub const CLOAK_PARENT_CYCLE: &str = "ITargetable.IsTargetable: cycle in BodyClass.AnimationParentBody";
+pub const CLOAK_MISSING_FIELD: &str = "ITargetable.IsTargetable: missing cloak field on WillowAIPawn or BodyClass";
 pub const UNSUPPORTED_TARGET_CLASS: &str = "ITargetable: target class outside Pawn";
 pub const UNSUPPORTED_ALIVE_CLASS: &str = "Pawn.IsAliveAndWell: receiver class outside Pawn";
 
@@ -264,11 +265,59 @@ pub fn is_alive_and_well(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
 
 // --- 2. ITargetable queries -----------------------------------------------------------------------------------------
 
-/// `ITargetable.IsAutoAimTarget()` (`#839` section 3.2, query 1). Zero writes, loads, or draws.
+fn cloak_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool) -> Result<PropId, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Err(NotYet::not_read(CLOAK_MISSING_FIELD, RECORD).into());
+    };
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
+        other => Err(bad(WHAT_TARGETABLE, format!("{name} is declared as {other:?}, not a scalar {want}"))),
+    }
+}
+
+fn cloak_scalar_bool(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let p = cloak_prop(vm, o, name, "bool", |k| matches!(k, PropKind::Bool))?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad(WHAT_TARGETABLE, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn cloak_scalar_byte(vm: &Vm, o: ObjRef, name: &str) -> Result<(u8, Option<ow_object::ids::EnumId>), VmError> {
+    let p = cloak_prop(vm, o, name, "byte", |k| matches!(k, PropKind::Byte { .. }))?;
+    let enum_id = match vm.space.classes.decl(p) {
+        Some(d) => match d.kind {
+            PropKind::Byte { enum_ } => enum_,
+            _ => None,
+        },
+        None => None,
+    };
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => Ok((*b, enum_id)),
+        other => Err(bad(WHAT_TARGETABLE, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn cloak_scalar_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let p = cloak_prop(vm, o, name, "object", |k| matches!(k, PropKind::Object { .. }))?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok(*r),
+        other => Err(bad(WHAT_TARGETABLE, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+/// `ITargetable.IsAutoAimTarget()` (`#839` section 3.2, query 1; review r1 of #842, finding 4). Refuses `NotRead`
+/// whenever `DrivenVehicle` is non-None BEFORE returning `false` on hidden AI pawn or `!bAutoAimTarget`. Zero writes,
+/// loads, or draws.
 pub fn is_auto_aim_target(vm: &Vm, target: ObjRef) -> Result<bool, VmError> {
     resident(vm, target)?;
     if !is_a(vm, target, PAWN)? {
         return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
+    }
+    if let Some(vehicle) = scalar_object(vm, target, "DrivenVehicle", WHAT_AUTO_AIM)? {
+        resident(vm, vehicle)?;
+        return Err(NotYet::not_read(DRIVEN_VEHICLE_AUTO_AIM, RECORD).into());
     }
     if is_a(vm, target, WILLOW_AI_PAWN)? && scalar_bool(vm, target, "bHidden", WHAT_AUTO_AIM)? {
         return Ok(false);
@@ -276,49 +325,46 @@ pub fn is_auto_aim_target(vm: &Vm, target: ObjRef) -> Result<bool, VmError> {
     if !scalar_bool(vm, target, "bAutoAimTarget", WHAT_AUTO_AIM)? {
         return Ok(false);
     }
-    if let Some(vehicle) = scalar_object(vm, target, "DrivenVehicle", WHAT_AUTO_AIM)? {
-        resident(vm, vehicle)?;
-        return Err(NotYet::not_read(DRIVEN_VEHICLE_AUTO_AIM, RECORD).into());
-    }
     Ok(true)
 }
 
-/// `ITargetable.IsTargetable(bIgnoreCloak)` (`#839` section 3.2, query 2). Zero writes, loads, or draws.
+/// `ITargetable.IsTargetable(bIgnoreCloak)` (`#839` section 3.2, query 2 & section 5.2; review r1 of #842, finding 5).
+/// Skips cloak reads when `ignore_cloak` is true, skips `AnimationParentBody` when `bCloakUseParentData` is false, and
+/// returns `NotRead` (`CLOAK_MISSING_FIELD`) when a required cloak field is missing. Zero writes, loads, or draws.
 pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool, VmError> {
     resident(vm, target)?;
     if !is_a(vm, target, PAWN)? {
         return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
     }
     if is_a(vm, target, WILLOW_AI_PAWN)? {
-        let body_class = scalar_object(vm, target, "BodyClass", WHAT_TARGETABLE)?;
-        let (cloaked, _) = scalar_byte(vm, target, "bCloaked", WHAT_TARGETABLE)?;
-        if !ignore_cloak
-            && cloaked != 0
-            && let Some(bc) = body_class
-        {
-            let mut visited: Vec<ObjRef> = vec![bc];
-            let mut cur = bc;
-            loop {
-                resident(vm, cur)?;
-                let use_parent = scalar_bool(vm, cur, "bCloakUseParentData", WHAT_TARGETABLE)?;
-                let parent = scalar_object(vm, cur, "AnimationParentBody", WHAT_TARGETABLE)?;
-                if use_parent
-                    && let Some(next) = parent
-                {
-                    if visited.contains(&next) || visited.len() >= 256 {
-                        return Err(NotYet::not_read(CLOAK_PARENT_CYCLE, RECORD).into());
+        if !ignore_cloak {
+            let (cloaked, _) = cloak_scalar_byte(vm, target, "bCloaked")?;
+            if cloaked != 0
+                && let Some(bc) = cloak_scalar_object(vm, target, "BodyClass")?
+            {
+                let mut visited: Vec<ObjRef> = vec![bc];
+                let mut cur = bc;
+                loop {
+                    resident(vm, cur)?;
+                    let use_parent = cloak_scalar_bool(vm, cur, "bCloakUseParentData")?;
+                    if use_parent
+                        && let Some(next) = cloak_scalar_object(vm, cur, "AnimationParentBody")?
+                    {
+                        if visited.contains(&next) || visited.len() >= 256 {
+                            return Err(NotYet::not_read(CLOAK_PARENT_CYCLE, RECORD).into());
+                        }
+                        visited.push(next);
+                        cur = next;
+                        continue;
                     }
-                    visited.push(next);
-                    cur = next;
-                    continue;
+                    break;
                 }
-                break;
-            }
-            let (style, enum_id) = scalar_byte(vm, cur, "CloakStyle", WHAT_TARGETABLE)?;
-            let enum_id = enum_id.ok_or_else(|| bad(WHAT_TARGETABLE, "CloakStyle is not declared as an enum byte"))?;
-            let visible_hud = enum_value_by_name(vm, enum_id, "CLOAKSTYLE_VisibleHUD", WHAT_TARGETABLE)?;
-            if style != visible_hud {
-                return Ok(false);
+                let (style, enum_id) = cloak_scalar_byte(vm, cur, "CloakStyle")?;
+                let enum_id = enum_id.ok_or_else(|| bad(WHAT_TARGETABLE, "CloakStyle is not declared as an enum byte"))?;
+                let visible_hud = enum_value_by_name(vm, enum_id, "CLOAKSTYLE_VisibleHUD", WHAT_TARGETABLE)?;
+                if style != visible_hud {
+                    return Ok(false);
+                }
             }
         }
         let delete_me = scalar_bool(vm, target, "bDeleteMe", WHAT_TARGETABLE)?;
@@ -416,10 +462,13 @@ pub fn los_aim_point(vm: &Vm, target: ObjRef) -> Result<[f32; 3], VmError> {
 
 // --- 3. Headless Off harness inputs (hub ruling 2 of 2026-12-04-17) -------------------------------------------------
 
-/// Populates `mesh.Bounds.Origin` and `mesh.Bounds.SphereRadius` as an explicit logged Off harness input for Phaselock
-/// targeting (hub ruling 2 of `2026-12-04-17`). Requires [`HeadlessTargetBoundsHarness`] and `ParityMode::Off`.
+/// Populates `mesh.Bounds.Origin` / `mesh.Bounds.SphereRadius` and attaches `mesh` to `pawn.Mesh` as an explicit
+/// logged Off harness input for Phaselock targeting (hub ruling 2 of `2026-12-04-17`, review r1 of #842, finding 6).
+/// Requires [`HeadlessTargetBoundsHarness`], `ParityMode::Off`, `pawn.Mesh == None`, an unattached `mesh`, and strict
+/// scalar (`array_dim == 1`) nested `Bounds` / `Origin` / `SphereRadius` / `X` / `Y` / `Z` declarations.
 pub fn set_headless_mesh_bounds(
     vm: &mut Vm,
+    pawn: ObjRef,
     mesh: ObjRef,
     origin: [f32; 3],
     sphere_radius: f32,
@@ -428,7 +477,22 @@ pub fn set_headless_mesh_bounds(
     if vm.parity != ParityMode::Off || vm.service::<HeadlessTargetBoundsHarness>().is_none() {
         return Err(bad(WHAT, "requires ParityMode::Off with HeadlessTargetBoundsHarness enabled"));
     }
+    resident(vm, pawn)?;
+    if !is_a(vm, pawn, PAWN)? {
+        return Err(bad(WHAT, "target is not a Pawn"));
+    }
+    let mesh_prop = scalar_prop(vm, pawn, "Mesh", "object", |k| matches!(k, PropKind::Object { .. }), WHAT)?;
+    if scalar_object(vm, pawn, "Mesh", WHAT)?.is_some() {
+        return Err(bad(WHAT, "hub ruling 2 restricts headless mesh bounds setup to pawns with Mesh == None"));
+    }
     resident(vm, mesh)?;
+    let mesh_class = vm.space.heap.get(mesh)?.class;
+    if vm.space.prop(mesh_class, "bAttached").is_some() && scalar_bool(vm, mesh, "bAttached", WHAT)? {
+        return Err(bad(WHAT, "cannot overwrite Bounds on an already-attached mesh"));
+    }
+    if vm.space.prop(mesh_class, "Owner").is_some() && scalar_object(vm, mesh, "Owner", WHAT)?.is_some() {
+        return Err(bad(WHAT, "cannot overwrite Bounds on an already-owned mesh"));
+    }
     for (axis, v) in ["X", "Y", "Z"].into_iter().zip(origin) {
         finite(WHAT, axis, v)?;
     }
@@ -439,8 +503,18 @@ pub fn set_headless_mesh_bounds(
         let layout = vm.space.classes.struct_layout(s.ty).ok_or_else(|| bad(WHAT, "Bounds has no layout"))?;
         let origin_id = vm.space.names.find("Origin").ok_or_else(|| bad(WHAT, "Bounds declares no Origin"))?;
         let radius_id = vm.space.names.find("SphereRadius").ok_or_else(|| bad(WHAT, "Bounds declares no SphereRadius"))?;
-        let (o_idx, _) = layout.field(origin_id).ok_or_else(|| bad(WHAT, "Bounds declares no Origin"))?;
-        let (r_idx, _) = layout.field(radius_id).ok_or_else(|| bad(WHAT, "Bounds declares no SphereRadius"))?;
+        let (o_idx, o_decl) = layout.field(origin_id).ok_or_else(|| bad(WHAT, "Bounds declares no Origin"))?;
+        if o_decl.array_dim != 1 || !matches!(o_decl.kind, PropKind::Struct(_)) {
+            return Err(bad(WHAT, format!("Bounds.Origin is declared as {:?}[{}], not a scalar struct", o_decl.kind, o_decl.array_dim)));
+        }
+        let (r_idx, r_decl) = layout.field(radius_id).ok_or_else(|| bad(WHAT, "Bounds declares no SphereRadius"))?;
+        if r_decl.array_dim != 1 || !matches!(r_decl.kind, PropKind::Float) {
+            return Err(bad(WHAT, format!("Bounds.SphereRadius is declared as {:?}[{}], not a scalar float", r_decl.kind, r_decl.array_dim)));
+        }
+        let r_slot = r_idx as usize;
+        if !matches!(s.fields.get(r_slot), Some(Value::Float(_))) {
+            return Err(bad(WHAT, "Bounds.SphereRadius slot is missing or not a float"));
+        }
         {
             let ov = s
                 .fields
@@ -448,19 +522,35 @@ pub fn set_headless_mesh_bounds(
                 .and_then(|v| v.struct_mut())
                 .ok_or_else(|| bad(WHAT, "Bounds.Origin is not a struct"))?;
             let ol = vm.space.classes.struct_layout(ov.ty).ok_or_else(|| bad(WHAT, "Bounds.Origin has no layout"))?;
-            for (axis, val) in ["X", "Y", "Z"].into_iter().zip(origin) {
+            let mut axis_slots = [0usize; 3];
+            for (slot_out, axis) in axis_slots.iter_mut().zip(["X", "Y", "Z"]) {
                 let id = vm.space.names.find(axis).ok_or_else(|| bad(WHAT, format!("Origin declares no {axis}")))?;
-                let (i, _) = ol.field(id).ok_or_else(|| bad(WHAT, format!("Origin declares no {axis}")))?;
-                ov.fields[i as usize] = Value::Float(val);
+                let (i, d) = ol.field(id).ok_or_else(|| bad(WHAT, format!("Origin declares no {axis}")))?;
+                if d.array_dim != 1 || !matches!(d.kind, PropKind::Float) {
+                    return Err(bad(WHAT, format!("Origin.{axis} is declared as {:?}[{}], not a scalar float", d.kind, d.array_dim)));
+                }
+                let idx = i as usize;
+                if !matches!(ov.fields.get(idx), Some(Value::Float(_))) {
+                    return Err(bad(WHAT, format!("Origin.{axis} slot is missing or not a float")));
+                }
+                *slot_out = idx;
+            }
+            for (idx, val) in axis_slots.into_iter().zip(origin) {
+                ov.fields[idx] = Value::Float(val);
             }
         }
-        s.fields[r_idx as usize] = Value::Float(sphere_radius);
+        s.fields[r_slot] = Value::Float(sphere_radius);
     }
     vm.space
         .heap
         .check_write_in(&vm.space.classes, mesh, PropAddr::scalar(bounds_prop), &[], &bounds)
         .map_err(|e| bad(WHAT, e.to_string()))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(mesh_prop), &[], &Value::Object(Some(mesh)))
+        .map_err(|e| bad(WHAT, e.to_string()))?;
     vm.space.write(mesh, PropAddr::scalar(bounds_prop), bounds)?;
+    vm.space.write(pawn, PropAddr::scalar(mesh_prop), Value::Object(Some(mesh)))?;
     vm.log.push(format!(
         "harness input: Mesh.Bounds set to Origin=({}, {}, {}) SphereRadius={} (hub ruling 2026-12-04-17; UNVERIFIED)",
         origin[0], origin[1], origin[2], sphere_radius
@@ -469,7 +559,8 @@ pub fn set_headless_mesh_bounds(
 }
 
 /// Populates `ai_pawn.bOverrideAutoAimRange = true` and `ai_pawn.AutoAimRangeOverride = range` as an explicit logged
-/// Off harness input (hub ruling 2 of `2026-12-04-17`). Requires [`HeadlessTargetBoundsHarness`] and `ParityMode::Off`.
+/// Off harness input (hub ruling 2 of `2026-12-04-17`, review r1 of #842, finding 6). Requires
+/// [`HeadlessTargetBoundsHarness`], `ParityMode::Off`, and `ai_pawn.Mesh == None`.
 pub fn set_headless_auto_aim_range_override(vm: &mut Vm, ai_pawn: ObjRef, range: f32) -> Result<(), VmError> {
     const WHAT: &str = "set_headless_auto_aim_range_override";
     if vm.parity != ParityMode::Off || vm.service::<HeadlessTargetBoundsHarness>().is_none() {
@@ -478,6 +569,9 @@ pub fn set_headless_auto_aim_range_override(vm: &mut Vm, ai_pawn: ObjRef, range:
     resident(vm, ai_pawn)?;
     if !is_a(vm, ai_pawn, WILLOW_AI_PAWN)? {
         return Err(bad(WHAT, "target is not a WillowAIPawn"));
+    }
+    if scalar_object(vm, ai_pawn, "Mesh", WHAT)?.is_some() {
+        return Err(bad(WHAT, "hub ruling 2 restricts headless range override to pawns with Mesh == None"));
     }
     finite(WHAT, "AutoAimRangeOverride", range)?;
     let flag_prop = scalar_prop(vm, ai_pawn, "bOverrideAutoAimRange", "bool", |k| matches!(k, PropKind::Bool), WHAT)?;
@@ -499,29 +593,24 @@ pub fn set_headless_auto_aim_range_override(vm: &mut Vm, ai_pawn: ObjRef, range:
     Ok(())
 }
 
-fn alive_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+/// Shared strict, load-free Off native body of `Engine.Pawn.IsAliveAndWell` (review r1 of #842, finding 2: single
+/// implementation used by both `ow-combat` and `ow-skills::action_skill::special_move`).
+pub fn alive_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| bad(WHAT_ALIVE, "called without a receiver"))?;
     Ok(Value::Bool(is_alive_and_well(c.vm, pawn)?))
 }
 
-/// Binds the four subclass `IsAliveAndWell` keys in Off (avoiding shadowing `ow-skills`'s `Engine.Pawn.IsAliveAndWell`
-/// in combined slice-gate worlds). Reference binds nothing.
+/// Binds `Engine.Pawn.IsAliveAndWell` (and any declared subclass keys) in Off to the single strict, load-free
+/// [`alive_native`] implementation. Reference binds nothing.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
+    bind_fn(vm, BASE_IS_ALIVE_AND_WELL_KEY, alive_native)?;
     for key in SUBCLASS_IS_ALIVE_AND_WELL_KEYS {
         bind_fn(vm, key, alive_native)?;
     }
     Ok(())
-}
-
-/// Also binds `Engine.Pawn.IsAliveAndWell` in Off for standalone combat VMs that do not register `ow-skills`.
-pub fn register_base_is_alive_and_well(vm: &mut Vm) -> Result<(), VmError> {
-    if vm.parity != ParityMode::Off {
-        return Ok(());
-    }
-    bind_fn(vm, BASE_IS_ALIVE_AND_WELL_KEY, alive_native)
 }
 
 #[cfg(test)]

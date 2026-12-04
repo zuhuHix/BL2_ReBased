@@ -100,9 +100,11 @@ pub const TEMPLATE_COMPONENT: &str =
 /// IMPL-WILLOWAICOMPONENT-QUERYINTERFACE; extended to the three verified subclasses by lane
 /// IMPL-PHASELOCK-TARGETING-AND-HOLDS).
 pub const PHASE_LOCK_ON_HOLD: &str = "WillowGame.WillowAIComponent.PhaseLockOnHold";
-/// `WillowAIComponent.HoldPhaseLock(Object Holder)` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4).
+/// `WillowAIComponent.HoldPhaseLock(name HoldName, Object Tag)` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4,
+/// `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2).
 pub const HOLD_PHASE_LOCK: &str = "WillowGame.WillowAIComponent.HoldPhaseLock";
-/// `WillowAIComponent.ReleasePhaseLock(Object Holder)` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4).
+/// `WillowAIComponent.ReleasePhaseLock(name HoldName, Object Tag)` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4,
+/// `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2).
 pub const RELEASE_PHASE_LOCK: &str = "WillowGame.WillowAIComponent.ReleasePhaseLock";
 /// `WillowAIComponent.HeadLookOnHold()` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4).
 pub const HEAD_LOOK_ON_HOLD: &str = "WillowGame.WillowAIComponent.HeadLookOnHold";
@@ -493,16 +495,100 @@ fn release(list: &'static str) -> NativeFn {
 /// The record of `PhaseLockOnHold` and of the AI components' `QueryInterface`.
 pub const RECORD_PHASE_LOCK: &str = "docs/verification/NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md";
 
+/// Load-free, write-free Off check shared by `AIComponent`'s five typed hold queries (`MovementOnHold`,
+/// `DemigodOnHold`, `GodOnHold`, `DialogOnHold`, and `TargetOnHold` in `ow-ai`; review r1 of #842, finding 3):
+/// 1. receiver present (`VmError::Script`);
+/// 2. receiver class is exact `GearboxFramework.AIComponent`, `WillowGame.WillowAIComponent`, or one of
+///    [`WILLOW_COMPONENT_SUBCLASSES`], checked from the class table without loading (else `NotRead`);
+/// 3. receiver is resident (not unloaded, failed, or short-slot; else `NotRead`, never loaded);
+/// 4. `list` is declared as a scalar dynamic array (`array_dim == 1`, `PropKind::Array(_)`, else `VmError::Script`);
+/// 5. stored slot holds `Value::Array` (else `VmError::Script`), returning `!items.is_empty()`.
+pub fn typed_hold_query_off(vm: &Vm, this_obj: Option<ObjRef>, list: &str) -> Result<bool, VmError> {
+    let me = this_obj.ok_or_else(|| error(format!("{list}: hold query called without an object")))?;
+    let x = vm.space.heap.get(me)?;
+    let class = x.class;
+    if vm.space.classes.by_path(COMPONENT) != Some(class) && !is_admitted_willow_component(vm, class) {
+        return Err(NotYet::not_read(
+            "AI hold virtual overrides of a component class other than AIComponent, WillowAIComponent and its three verified subclasses are unread",
+            RECORD_HOLDS,
+        )
+        .into());
+    }
+    let short = vm.space.classes.get_layout(class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, me) || vm.defs.is_failed(&vm.space, me) || short {
+        return Err(NotYet::not_read(
+            format!("{list}: the component is an unloaded definition handle (a load is a write)"),
+            RECORD_HOLDS,
+        )
+        .into());
+    }
+    let Some(p) = vm.space.prop(class, list) else {
+        return Err(error(format!("AIComponent has no {list} array")));
+    };
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Array(_)) => {}
+        other => {
+            return Err(error(format!(
+                "AIComponent.{list} is declared as {other:?}, not a scalar dynamic array"
+            )));
+        }
+    }
+    match vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Array(items) => Ok(!items.is_empty()),
+        other => Err(error(format!("AIComponent.{list} holds {}, not an array", other.kind_name()))),
+    }
+}
+
+/// Validates that `ty` is a struct declaring scalar `HoldName` (`Name`) and scalar `Tag` (`Object`) (`AIHoldData`),
+/// returning their field entry indices. Write-free and load-free.
+fn ai_hold_data_slots(vm: &Vm, ty: ow_object::ids::StructId, unit: &str, field: &str) -> Result<(usize, usize), VmError> {
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field}'s struct has no layout")))?;
+    let hold_name_id = vm
+        .space
+        .names
+        .find("HoldName")
+        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no HoldName")))?;
+    let tag_id = vm
+        .space
+        .names
+        .find("Tag")
+        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no Tag")))?;
+    let (name_slot, name_decl) = layout
+        .field(hold_name_id)
+        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no HoldName")))?;
+    if name_decl.array_dim != 1 || !matches!(name_decl.kind, ow_object::layout::PropKind::Name) {
+        return Err(error(format!(
+            "{unit}: {WILLOW_COMPONENT}.{field} struct HoldName is {:?}[{}], not a scalar Name",
+            name_decl.kind, name_decl.array_dim
+        )));
+    }
+    let (tag_slot, tag_decl) = layout
+        .field(tag_id)
+        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no Tag")))?;
+    if tag_decl.array_dim != 1 || !matches!(tag_decl.kind, ow_object::layout::PropKind::Object { .. }) {
+        return Err(error(format!(
+            "{unit}: {WILLOW_COMPONENT}.{field} struct Tag is {:?}[{}], not a scalar Object",
+            tag_decl.kind, tag_decl.array_dim
+        )));
+    }
+    Ok((name_slot as usize, tag_slot as usize))
+}
+
 /// Load-free, write-free preflight shared by `PhaseLockOnHold`, `HoldPhaseLock`, `ReleasePhaseLock`, and
 /// `HeadLookOnHold`: checks receiver presence, admitted `WillowAIComponent` class (or one of the three verified
-/// subclasses), scalar array declaration (`array_dim == 1`), and receiver residency without loading.
+/// subclasses), scalar array declaration (`array_dim == 1`; and `array<AIHoldData>` when `require_ai_hold_data`),
+/// and receiver residency without loading.
 fn willow_hold_list_prop(
     vm: &Vm,
     this_obj: Option<ObjRef>,
     unit: &str,
     field: &str,
-    require_object_elements: bool,
-) -> Result<(ObjRef, ow_object::ids::PropId), VmError> {
+    require_ai_hold_data: bool,
+) -> Result<(ObjRef, ow_object::ids::PropId, Option<(ow_object::ids::StructId, usize, usize)>), VmError> {
     let me = this_obj.ok_or_else(|| error(format!("{unit} called without an object")))?;
     let x = vm.space.heap.get(me)?;
     let class = x.class;
@@ -516,18 +602,23 @@ fn willow_hold_list_prop(
     let Some(p) = vm.space.prop(class, field) else {
         return Err(error(format!("{unit}: {WILLOW_COMPONENT} declares no {field}")));
     };
-    let valid_kind = match vm.space.classes.decl(p) {
+    let struct_info = match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 => match &d.kind {
             ow_object::layout::PropKind::Array(inner) => {
-                !require_object_elements || matches!(**inner, ow_object::layout::PropKind::Object { .. })
+                if require_ai_hold_data {
+                    let ow_object::layout::PropKind::Struct(ty) = **inner else {
+                        return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array of AIHoldData structs")));
+                    };
+                    let (name_slot, tag_slot) = ai_hold_data_slots(vm, ty, unit, field)?;
+                    Some((ty, name_slot, tag_slot))
+                } else {
+                    None
+                }
             }
-            _ => false,
+            _ => return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array"))),
         },
-        _ => false,
+        _ => return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array"))),
     };
-    if !valid_kind {
-        return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array")));
-    }
     let short = vm.space.classes.get_layout(class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, me) || vm.defs.is_failed(&vm.space, me) || short {
         return Err(NotYet::not_read(
@@ -536,7 +627,7 @@ fn willow_hold_list_prop(
         )
         .into());
     }
-    Ok((me, p))
+    Ok((me, p, struct_info))
 }
 
 /// `WillowAIComponent.PhaseLockOnHold()` in Off (NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md +
@@ -545,7 +636,7 @@ fn willow_hold_list_prop(
 /// `WillowAIDenComponent`, `WillowAIEncounterComponent`) while refusing any other subclass as `NotRead`.
 fn phase_lock_on_hold(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "PhaseLockOnHold";
-    let (me, p) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", false)?;
+    let (me, p, _) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", false)?;
     match c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
         Value::Array(items) => Ok(Value::Bool(!items.is_empty())),
         other => Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.PhaseLockHolds holds {}, not an array", other.kind_name()))),
@@ -556,39 +647,96 @@ fn phase_lock_on_hold(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// whether `HeadLookHolds` has an entry, write-free and load-free.
 fn head_look_on_hold(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "HeadLookOnHold";
-    let (me, p) = willow_hold_list_prop(c.vm, c.this, UNIT, "HeadLookHolds", false)?;
+    let (me, p, _) = willow_hold_list_prop(c.vm, c.this, UNIT, "HeadLookHolds", false)?;
     match c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
         Value::Array(items) => Ok(Value::Bool(!items.is_empty())),
         other => Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.HeadLookHolds holds {}, not an array", other.kind_name()))),
     }
 }
 
-fn holder_arg(c: &NativeCall<'_>, unit: &str) -> Result<Option<ObjRef>, VmError> {
-    if c.arg_count() < 1 {
-        return Err(error(format!("{unit}: expected holder object argument")));
+/// Parses `(name HoldName, Object Tag)` for `HoldPhaseLock` / `ReleasePhaseLock` using `c.has(...)` so an omitted
+/// argument is rejected as `VmError::Script` rather than silently treated as an explicit `None` tag (review r1 of
+/// #842, finding 1).
+fn phase_lock_pair_arg(c: &NativeCall<'_>, unit: &str) -> Result<(Value, Option<ObjRef>), VmError> {
+    if c.arg_count() < 2 || !c.has(0) || !c.has(1) {
+        return Err(error(format!("{unit}: expected HoldName and Tag arguments")));
     }
-    match c.arg(0)? {
-        Value::None | Value::Object(None) => Ok(None),
-        Value::Object(Some(o)) => Ok(Some(*o)),
-        other => Err(error(format!("{unit}: holder argument holds {}, not an object", other.kind_name()))),
-    }
+    let name = match c.arg(0)? {
+        v @ Value::Name(_) => v.clone(),
+        other => return Err(error(format!("{unit}: HoldName argument holds {}, not a name", other.kind_name()))),
+    };
+    let tag = match c.arg(1)? {
+        Value::None | Value::Object(None) => None,
+        Value::Object(Some(o)) => Some(*o),
+        other => return Err(error(format!("{unit}: Tag argument holds {}, not an object", other.kind_name()))),
+    };
+    Ok((name, tag))
 }
 
-/// `WillowAIComponent.HoldPhaseLock(Object Holder)` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4,
-/// UNVERIFIED): deduped append to `PhaseLockHolds`, ignoring `None` holder.
+fn read_phase_lock_entries(
+    vm: &Vm,
+    me: ObjRef,
+    p: ow_object::ids::PropId,
+    hold_ty: ow_object::ids::StructId,
+    unit: &str,
+) -> Result<Vec<Value>, VmError> {
+    let items = match vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Array(items) => (**items).clone(),
+        other => {
+            return Err(error(format!(
+                "{unit}: {WILLOW_COMPONENT}.PhaseLockHolds holds {}, not an array",
+                other.kind_name()
+            )));
+        }
+    };
+    for item in &items {
+        match item {
+            Value::Struct(s) if s.ty == hold_ty => {}
+            Value::Struct(_) => {
+                return Err(error(format!(
+                    "{unit}: {WILLOW_COMPONENT}.PhaseLockHolds contains a struct of the wrong type"
+                )));
+            }
+            other => {
+                return Err(error(format!(
+                    "{unit}: {WILLOW_COMPONENT}.PhaseLockHolds contains {}, not an AIHoldData struct",
+                    other.kind_name()
+                )));
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// `WillowAIComponent.HoldPhaseLock(name HoldName, Object Tag)` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`
+/// section 4, `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2; review r1 of #842, finding 1): deduped append of
+/// `(HoldName, Tag)` to `PhaseLockHolds` (`array<AIHoldData>`), ignoring explicit `None` tag.
 fn hold_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "HoldPhaseLock";
-    let (me, p) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", true)?;
-    let Some(holder) = holder_arg(c, UNIT)? else {
+    let (me, p, struct_info) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", true)?;
+    let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
+    let (name, tag) = phase_lock_pair_arg(c, UNIT)?;
+    let Some(tag) = tag else {
         return Ok(Value::None);
     };
-    let mut items = match c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
-        Value::Array(items) => (**items).clone(),
-        other => return Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.PhaseLockHolds holds {}, not an array", other.kind_name()))),
-    };
-    let entry = Value::Object(Some(holder));
-    if items.iter().any(|v| v == &entry) {
+    let mut items = read_phase_lock_entries(c.vm, me, p, hold_ty, UNIT)?;
+    let tag_val = Value::Object(Some(tag));
+    let exists = items.iter().any(|v| {
+        let Value::Struct(s) = v else { return false };
+        s.fields.get(name_slot) == Some(&name) && s.fields.get(tag_slot) == Some(&tag_val)
+    });
+    if exists {
         return Ok(Value::None);
+    }
+    let mut entry = c
+        .vm
+        .space
+        .classes
+        .struct_defaults(hold_ty)
+        .map_err(ow_object::heap::HeapError::from)?;
+    if let Some(s) = entry.struct_mut() {
+        s.fields[name_slot] = name;
+        s.fields[tag_slot] = tag_val;
     }
     items.push(entry);
     let updated = Value::Array(Rc::new(items));
@@ -600,24 +748,38 @@ fn hold_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-/// `WillowAIComponent.ReleasePhaseLock(Object Holder)` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4,
-/// UNVERIFIED): removes matching entry from `PhaseLockHolds`, ignoring `None` holder.
+/// `WillowAIComponent.ReleasePhaseLock(name HoldName, Object Tag)` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`
+/// section 4, `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2; review r1 of #842, finding 1): removes matching
+/// `(HoldName, Tag)` pair from `PhaseLockHolds` (`array<AIHoldData>`), ignoring explicit `None` tag and refusing
+/// non-last removal as `NotRead` (consistent with `release`).
 fn release_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "ReleasePhaseLock";
-    let (me, p) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", true)?;
-    let Some(holder) = holder_arg(c, UNIT)? else {
+    let (me, p, struct_info) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", true)?;
+    let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
+    let (name, tag) = phase_lock_pair_arg(c, UNIT)?;
+    let Some(tag) = tag else {
         return Ok(Value::None);
     };
-    let mut items = match c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
-        Value::Array(items) => (**items).clone(),
-        other => return Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.PhaseLockHolds holds {}, not an array", other.kind_name()))),
-    };
-    let target = Value::Object(Some(holder));
-    let before = items.len();
-    items.retain(|v| v != &target);
-    if items.len() == before {
+    let mut items = read_phase_lock_entries(c.vm, me, p, hold_ty, UNIT)?;
+    let tag_val = Value::Object(Some(tag));
+    let Some(at) = items.iter().position(|v| {
+        let Value::Struct(s) = v else { return false };
+        s.fields.get(name_slot) == Some(&name) && s.fields.get(tag_slot) == Some(&tag_val)
+    }) else {
         return Ok(Value::None);
+    };
+    if at + 1 != items.len() {
+        return Err(NotYet::not_read(
+            format!(
+                "PhaseLockHolds: removing entry {at} of {} (whether the entries after a removed hold keep their order is \
+                 not read)",
+                items.len()
+            ),
+            RECORD_HOLDS,
+        )
+        .into());
     }
+    items.pop();
     let updated = Value::Array(Rc::new(items));
     c.vm.space
         .heap
@@ -627,12 +789,10 @@ fn release_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-/// `<Kind>OnHold` on `list`.
+/// `<Kind>OnHold` on `list` (review r1 of #842, finding 3: load-free, write-free, resident, scalar dynamic array,
+/// exact-class admission).
 fn on_hold(list: &'static str) -> NativeFn {
-    Rc::new(move |c: &mut NativeCall<'_>| {
-        let me = this(c)?;
-        Ok(Value::Bool(!read_list(c.vm, me, list)?.is_empty()))
-    })
+    Rc::new(move |c: &mut NativeCall<'_>| Ok(Value::Bool(typed_hold_query_off(c.vm, c.this, list)?)))
 }
 
 #[cfg(test)]

@@ -77,7 +77,11 @@ fn fx_in(mode: ParityMode) -> Fx {
         .define_struct("Core.Object.BoxSphereBounds", None, bounds_props)
         .unwrap();
 
-    let mesh_props = vec![decl(&mut vm, "Bounds", PropKind::Struct(bounds_ty))];
+    let mesh_props = vec![
+        decl(&mut vm, "Bounds", PropKind::Struct(bounds_ty)),
+        decl(&mut vm, "bAttached", PropKind::Bool),
+        decl(&mut vm, "Owner", o.clone()),
+    ];
     vm.space
         .classes
         .define("Engine.SkeletalMeshComponent", Some(obj), mesh_props)
@@ -118,7 +122,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "InjuredDeadState", PropKind::Byte { enum_: Some(injured_enum) }),
     ];
     let wpawn = vm.space.classes.define("WillowGame.WillowPawn", Some(gpawn), wp_props).unwrap();
-    let wplayer = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(wpawn), vec![]).unwrap();
+    let _wplayer = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(wpawn), vec![]).unwrap();
     let ai_props = vec![
         decl(&mut vm, "bOverrideAutoAimOrigin", PropKind::Bool),
         decl(&mut vm, "AutoAimOriginOverride", PropKind::Struct(vec_ty)),
@@ -132,19 +136,15 @@ fn fx_in(mode: ParityMode) -> Fx {
     bad_del.array_dim = 2;
     vm.space.classes.define("Test.ArrayDeletePawn", Some(pawn), vec![bad_del]).unwrap();
 
-    // Declare IsAliveAndWell on all five classes so register() tests binding cleanly.
-    for (owner, key) in [
-        (pawn, BASE_IS_ALIVE_AND_WELL_KEY),
-        (gpawn, SUBCLASS_IS_ALIVE_AND_WELL_KEYS[0]),
-        (wpawn, SUBCLASS_IS_ALIVE_AND_WELL_KEYS[1]),
-        (wplayer, SUBCLASS_IS_ALIVE_AND_WELL_KEYS[2]),
-        (wai, SUBCLASS_IS_ALIVE_AND_WELL_KEYS[3]),
-    ] {
-        let f = FunctionDecl::native(ObjectPath::parse(key).unwrap(), key)
-            .with_owner(owner)
-            .with_result(decl(&mut vm, "ReturnValue", PropKind::Bool));
-        vm.declare_function(f).unwrap();
-    }
+    // Declare IsAliveAndWell ONLY on `Engine.Pawn` (matching cooked packages, review r1 of #842, finding 2) so
+    // subclass calls exercise inherited VM method dispatch rather than separate subclass native declarations!
+    let f = FunctionDecl::native(ObjectPath::parse(BASE_IS_ALIVE_AND_WELL_KEY).unwrap(), BASE_IS_ALIVE_AND_WELL_KEY)
+        .with_owner(pawn)
+        .with_result(decl(&mut vm, "ReturnValue", PropKind::Bool));
+    let alive_id = vm.declare_function(f).unwrap();
+    vm.declare_method(pawn, "IsAliveAndWell", None, alive_id).unwrap();
+    // Script-only subclass of WillowAIPawn to verify inherited dispatch reaches it too.
+    vm.space.classes.define("Test.CustomAIPawn", Some(wai), vec![]).unwrap();
 
     Fx {
         vm,
@@ -204,42 +204,45 @@ fn not_read<T: std::fmt::Debug>(r: Result<T, VmError>) -> String {
 fn is_alive_and_well_matches_three_flags_across_all_five_pawn_classes() {
     let mut x = fx_in(ParityMode::Off);
     register(&mut x.vm).unwrap();
-    register_base_is_alive_and_well(&mut x.vm).unwrap();
+    // Review r1 of #842 (finding 2): inherited VM dispatch through `Engine.Pawn.IsAliveAndWell` on every subclass!
     for path in [
         "Engine.Pawn",
         "GearboxFramework.GearboxPawn",
         "WillowGame.WillowPawn",
         "WillowGame.WillowPlayerPawn",
         "WillowGame.WillowAIPawn",
+        "Test.CustomAIPawn",
     ] {
+        let cls = x.vm.space.classes.by_path(path).unwrap();
+        let method = x.vm.find_method(cls, "IsAliveAndWell", None).unwrap().expect("inherited method");
         let p = x.make(path);
         let before = x.marks();
-        assert!(is_alive_and_well(&x.vm, p).unwrap(), "{path} healthy");
+        assert_eq!(x.vm.call(method, Some(p), vec![]).unwrap().ret, Value::Bool(true), "{path} healthy via VM dispatch");
         assert_eq!(x.marks(), before);
 
         for flag in ["bDeleteMe", "bIsInjured", "bIsDead"] {
             x.set(p, flag, Value::Bool(true));
-            assert!(!is_alive_and_well(&x.vm, p).unwrap(), "{path} with {flag}=true");
+            assert_eq!(x.vm.call(method, Some(p), vec![]).unwrap().ret, Value::Bool(false), "{path} with {flag}=true");
             x.set(p, flag, Value::Bool(false));
         }
     }
 
-    // Non-pawn -> NotRead; cold pawn -> NotRead; array_dim != 1 -> VmError::Script.
+    // Non-pawn -> NotRead; cold pawn -> NotRead (never loads); array_dim != 1 -> VmError::Script.
+    let pawn_method = x.vm.find_function(BASE_IS_ALIVE_AND_WELL_KEY).unwrap();
     let actor = x.make("Engine.Actor");
-    assert_eq!(not_read(is_alive_and_well(&x.vm, actor)), UNSUPPORTED_ALIVE_CLASS);
+    assert_eq!(not_read(x.vm.call(pawn_method, Some(actor), vec![])), UNSUPPORTED_ALIVE_CLASS);
     let cold = x.lazy("WillowGame.WillowAIPawn");
-    not_read(is_alive_and_well(&x.vm, cold));
+    let before_cold = x.marks();
+    not_read(x.vm.call(pawn_method, Some(cold), vec![]));
+    assert_eq!(x.marks(), before_cold, "cold receiver stays unloaded");
     let bad_arr = x.make("Test.ArrayDeletePawn");
-    assert!(matches!(is_alive_and_well(&x.vm, bad_arr), Err(VmError::Script { .. })));
+    assert!(matches!(x.vm.call(pawn_method, Some(bad_arr), vec![]), Err(VmError::Script { .. })));
 
     // Reference binds nothing.
     let mut rfx = fx_in(ParityMode::Reference);
     register(&mut rfx.vm).unwrap();
-    register_base_is_alive_and_well(&mut rfx.vm).unwrap();
-    for key in SUBCLASS_IS_ALIVE_AND_WELL_KEYS.into_iter().chain([BASE_IS_ALIVE_AND_WELL_KEY]) {
-        let f = rfx.vm.find_function(key).unwrap();
-        assert!(!rfx.vm.is_bound_unaudited(f), "{key} must stay unbound in Reference");
-    }
+    let f = rfx.vm.find_function(BASE_IS_ALIVE_AND_WELL_KEY).unwrap();
+    assert!(!rfx.vm.is_bound_unaudited(f), "{BASE_IS_ALIVE_AND_WELL_KEY} must stay unbound in Reference");
 }
 
 #[test]
@@ -261,14 +264,21 @@ fn is_auto_aim_target_checks_hidden_on_ai_and_refuses_driven_vehicle() {
     assert!(!is_auto_aim_target(&x.vm, ai).unwrap());
     assert!(is_auto_aim_target(&x.vm, player).unwrap());
 
-    x.set(ai, "bHidden", Value::Bool(false));
-    assert!(is_auto_aim_target(&x.vm, ai).unwrap());
-
-    // Non-None DrivenVehicle -> NotRead (unread vehicle virtual).
-    x.set(player, "DrivenVehicle", Value::Object(Some(veh)));
-    assert_eq!(not_read(is_auto_aim_target(&x.vm, player)), DRIVEN_VEHICLE_AUTO_AIM);
+    // Review r1 of #842 (finding 4): non-None DrivenVehicle refuses NotRead BEFORE returning false on hidden AI pawn
+    // or bAutoAimTarget == false!
     x.set(ai, "DrivenVehicle", Value::Object(Some(veh)));
-    assert_eq!(not_read(is_auto_aim_target(&x.vm, ai)), DRIVEN_VEHICLE_AUTO_AIM);
+    assert_eq!(not_read(is_auto_aim_target(&x.vm, ai)), DRIVEN_VEHICLE_AUTO_AIM, "hidden AI + DrivenVehicle -> NotRead");
+    x.set(ai, "bHidden", Value::Bool(false));
+    x.set(ai, "bAutoAimTarget", Value::Bool(false));
+    assert_eq!(not_read(is_auto_aim_target(&x.vm, ai)), DRIVEN_VEHICLE_AUTO_AIM, "!bAutoAimTarget AI + DrivenVehicle -> NotRead");
+    x.set(player, "bAutoAimTarget", Value::Bool(false));
+    x.set(player, "DrivenVehicle", Value::Object(Some(veh)));
+    assert_eq!(not_read(is_auto_aim_target(&x.vm, player)), DRIVEN_VEHICLE_AUTO_AIM, "!bAutoAimTarget player + DrivenVehicle -> NotRead");
+
+    // Clear DrivenVehicle -> normal true/false behavior.
+    x.set(ai, "DrivenVehicle", Value::Object(None));
+    x.set(ai, "bAutoAimTarget", Value::Bool(true));
+    assert!(is_auto_aim_target(&x.vm, ai).unwrap());
 }
 
 #[test]
@@ -324,6 +334,69 @@ fn is_targetable_checks_ai_cloak_parent_walk_and_injured_fallback() {
     x.set(gpawn, "bIsDead", Value::Bool(true));
     x.set(gpawn, "bIsInjured", Value::Bool(true));
     assert!(is_targetable(&x.vm, gpawn, false).unwrap());
+
+    // Review r1 of #842 (finding 5): guarded cloak skips + missing cloak field -> NotRead (per #839 §5.2).
+    let mut vm2 = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj2 = vm2.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o2 = PropKind::Object { class: obj2 };
+    let cloak_entries2 = [
+        vm2.space.names.intern("CLOAKSTYLE_None"),
+        vm2.space.names.intern("CLOAKSTYLE_Hide"),
+        vm2.space.names.intern("CLOAKSTYLE_VisibleHUD"),
+    ];
+    let cloak_enum2 = vm2
+        .space
+        .classes
+        .define_enum("WillowGame.BodyClassDefinition.ECloakStyle", cloak_entries2.to_vec())
+        .unwrap();
+    let p_del = vec![decl(&mut vm2, "bDeleteMe", PropKind::Bool)];
+    let act2 = vm2.space.classes.define("Engine.Actor", Some(obj2), p_del).unwrap();
+    let p_dead = vec![decl(&mut vm2, "bIsDead", PropKind::Bool)];
+    let pawn2 = vm2.space.classes.define("Engine.Pawn", Some(act2), p_dead).unwrap();
+    // Minimal WillowAIPawn missing bCloaked and BodyClass:
+    let ai_min_cls = vm2.space.classes.define("WillowGame.WillowAIPawn", Some(pawn2), vec![]).unwrap();
+    let ai_min = vm2.space.alloc(ai_min_cls, "MinAI", None, Origin::Runtime).unwrap();
+    // With ignore_cloak=true, skips bCloaked/BodyClass and returns true!
+    assert!(is_targetable(&vm2, ai_min, true).unwrap());
+    // With ignore_cloak=false, missing bCloaked returns NotRead (NOT Script)!
+    assert_eq!(not_read(is_targetable(&vm2, ai_min, false)), CLOAK_MISSING_FIELD);
+
+    // BodyClass without AnimationParentBody: bCloakUseParentData=false skips AnimationParentBody and succeeds;
+    // bCloakUseParentData=true refuses NotRead on missing AnimationParentBody; missing CloakStyle refuses NotRead.
+    let p_ai_full = vec![
+        decl(&mut vm2, "bCloaked", PropKind::Byte { enum_: None }),
+        decl(&mut vm2, "BodyClass", o2),
+    ];
+    let ai_full_cls = vm2.space.classes.define("Test.CloakedAI", Some(ai_min_cls), p_ai_full).unwrap();
+    let p_bc_np = vec![
+        decl(&mut vm2, "bCloakUseParentData", PropKind::Bool),
+        decl(&mut vm2, "CloakStyle", PropKind::Byte { enum_: Some(cloak_enum2) }),
+    ];
+    let bc_no_parent_cls = vm2.space.classes.define("Test.BodyNoParent", Some(obj2), p_bc_np).unwrap();
+    let p_bc_ns = vec![decl(&mut vm2, "bCloakUseParentData", PropKind::Bool)];
+    let bc_no_style_cls = vm2.space.classes.define("Test.BodyNoStyle", Some(obj2), p_bc_ns).unwrap();
+    let ai_c = vm2.space.alloc(ai_full_cls, "CloakedAI", None, Origin::Runtime).unwrap();
+    let bc_np = vm2.space.alloc(bc_no_parent_cls, "NoParent", None, Origin::Runtime).unwrap();
+    let bc_ns = vm2.space.alloc(bc_no_style_cls, "NoStyle", None, Origin::Runtime).unwrap();
+    let set2 = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    set2(&mut vm2, ai_c, "bCloaked", Value::Byte(1));
+    set2(&mut vm2, ai_c, "BodyClass", Value::Object(Some(bc_np)));
+    set2(&mut vm2, bc_np, "bCloakUseParentData", Value::Bool(false));
+    set2(&mut vm2, bc_np, "CloakStyle", Value::Byte(2));
+    assert!(is_targetable(&vm2, ai_c, false).unwrap(), "bCloakUseParentData=false skips AnimationParentBody");
+    set2(&mut vm2, bc_np, "bCloakUseParentData", Value::Bool(true));
+    assert_eq!(not_read(is_targetable(&vm2, ai_c, false)), CLOAK_MISSING_FIELD);
+    set2(&mut vm2, ai_c, "BodyClass", Value::Object(Some(bc_ns)));
+    assert_eq!(not_read(is_targetable(&vm2, ai_c, false)), CLOAK_MISSING_FIELD);
 }
 
 #[test]
@@ -372,18 +445,80 @@ fn center_radius_los_and_headless_harness_bounds_follow_contract() {
     x.set(gpawn, "Mesh", Value::Object(Some(mesh)));
     assert_eq!(los_aim_point(&x.vm, gpawn).unwrap(), [1.0, 2.0, 43.0]);
 
-    // Hub ruling 2 (2026-12-04-17): headless harness bounds/override helpers require HeadlessTargetBoundsHarness
-    // (Off only), log harness input, and never bypass LOS_SOCKET_LOOKUP!
-    assert!(set_headless_mesh_bounds(&mut x.vm, mesh, [5.0, 6.0, 7.0], 33.0).is_err());
+    // Hub ruling 2 (2026-12-04-17; review r1 of #842, finding 6): headless harness bounds/override helpers require
+    // HeadlessTargetBoundsHarness (Off only), enforce `pawn.Mesh == None` and unattached mesh, validate nested scalar
+    // (`array_dim == 1`) fields, log harness input, and never bypass LOS_SOCKET_LOOKUP!
+    let ai_nomesh = x.make("WillowGame.WillowAIPawn");
+    let standin_mesh = x.make("Engine.SkeletalMeshComponent");
+    assert!(set_headless_mesh_bounds(&mut x.vm, ai_nomesh, standin_mesh, [5.0, 6.0, 7.0], 33.0).is_err());
     enable_headless_target_bounds_harness(&mut x.vm).unwrap();
+
+    // Pawn that ALREADY has a mesh: BOTH `set_headless_mesh_bounds` and `set_headless_auto_aim_range_override` refuse!
+    let other_mesh = x.make("Engine.SkeletalMeshComponent");
+    let before_attached = x.marks();
+    assert!(matches!(
+        set_headless_mesh_bounds(&mut x.vm, ai, other_mesh, [5.0, 6.0, 7.0], 33.0),
+        Err(VmError::Script { .. })
+    ));
+    assert!(matches!(
+        set_headless_auto_aim_range_override(&mut x.vm, ai, 77.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_attached, "existing Mesh refuses with zero writes");
+
+    // Already-attached mesh (`bAttached == true`) refuses with zero writes even when pawn.Mesh == None.
+    x.set(other_mesh, "bAttached", Value::Bool(true));
+    let before_att_flag = x.marks();
+    assert!(matches!(
+        set_headless_mesh_bounds(&mut x.vm, ai_nomesh, other_mesh, [5.0, 6.0, 7.0], 33.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_att_flag);
+
+    // Valid headless setup when `Mesh == None`:
     let log_before = x.vm.log.len();
-    set_headless_mesh_bounds(&mut x.vm, mesh, [5.0, 6.0, 7.0], 33.0).unwrap();
-    set_headless_auto_aim_range_override(&mut x.vm, ai, 77.0).unwrap();
-    assert_eq!(auto_aim_center(&x.vm, ai).unwrap(), [5.0, 6.0, 7.0]);
-    assert_eq!(auto_aim_radius(&x.vm, ai).unwrap(), 77.0);
+    set_headless_auto_aim_range_override(&mut x.vm, ai_nomesh, 77.0).unwrap();
+    assert_eq!(auto_aim_radius(&x.vm, ai_nomesh).unwrap(), 77.0);
+    set_headless_mesh_bounds(&mut x.vm, ai_nomesh, standin_mesh, [5.0, 6.0, 7.0], 33.0).unwrap();
+    assert_eq!(auto_aim_center(&x.vm, ai_nomesh).unwrap(), [5.0, 6.0, 7.0]);
     assert!(x.vm.log[log_before..].iter().any(|l| l.contains("Mesh.Bounds")));
     assert!(x.vm.log[log_before..].iter().any(|l| l.contains("AutoAimRangeOverride")));
-    assert_eq!(not_read(los_aim_point(&x.vm, ai)), LOS_SOCKET_LOOKUP);
+    // Once `standin_mesh` is attached to `ai_nomesh`, LOS_SOCKET_LOOKUP still refuses when BodyClass is set!
+    x.set(ai_nomesh, "BodyClass", Value::Object(Some(bc)));
+    assert_eq!(not_read(los_aim_point(&x.vm, ai_nomesh)), LOS_SOCKET_LOOKUP);
+
+    // Fixed-array nested Bounds fields (`SphereRadius[2]` and `Origin.X[2]`) refuse as VmError::Script with zero writes!
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut bad_rad_decl = decl(&mut x.vm, "SphereRadius", PropKind::Float);
+    bad_rad_decl.array_dim = 2;
+    let bad_b_fields = vec![decl(&mut x.vm, "Origin", PropKind::Struct(x.vec_ty)), bad_rad_decl];
+    let bad_b_ty = x.vm.space.classes.define_struct("Test.BadBoundsRad", None, bad_b_fields).unwrap();
+    let bad_m_props = vec![decl(&mut x.vm, "Bounds", PropKind::Struct(bad_b_ty))];
+    let bad_mesh_cls = x.vm.space.classes.define("Test.BadBoundsMesh", Some(obj_cls), bad_m_props).unwrap();
+    let bad_mesh = x.vm.space.alloc(bad_mesh_cls, "BadMesh", None, Origin::Runtime).unwrap();
+    let fresh_ai = x.make("WillowGame.WillowAIPawn");
+    let before_bad_m = x.marks();
+    assert!(matches!(
+        set_headless_mesh_bounds(&mut x.vm, fresh_ai, bad_mesh, [1.0, 2.0, 3.0], 10.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_bad_m);
+
+    let mut bad_x_decl = decl(&mut x.vm, "X", PropKind::Float);
+    bad_x_decl.array_dim = 2;
+    let bad_vec_fields = vec![bad_x_decl, decl(&mut x.vm, "Y", PropKind::Float), decl(&mut x.vm, "Z", PropKind::Float)];
+    let bad_vec_ty = x.vm.space.classes.define_struct("Test.BadVecArrX", None, bad_vec_fields).unwrap();
+    let bad_b2_fields = vec![decl(&mut x.vm, "Origin", PropKind::Struct(bad_vec_ty)), decl(&mut x.vm, "SphereRadius", PropKind::Float)];
+    let bad_b2_ty = x.vm.space.classes.define_struct("Test.BadBoundsOriginX", None, bad_b2_fields).unwrap();
+    let bad_m2_props = vec![decl(&mut x.vm, "Bounds", PropKind::Struct(bad_b2_ty))];
+    let bad_mesh2_cls = x.vm.space.classes.define("Test.BadBoundsMesh2", Some(obj_cls), bad_m2_props).unwrap();
+    let bad_mesh2 = x.vm.space.alloc(bad_mesh2_cls, "BadMesh2", None, Origin::Runtime).unwrap();
+    let before_bad_m2 = x.marks();
+    assert!(matches!(
+        set_headless_mesh_bounds(&mut x.vm, fresh_ai, bad_mesh2, [1.0, 2.0, 3.0], 10.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_bad_m2);
 
     // WillowPlayerPawn cannot use set_headless_auto_aim_range_override (AI only).
     assert!(set_headless_auto_aim_range_override(&mut x.vm, player, 10.0).is_err());
