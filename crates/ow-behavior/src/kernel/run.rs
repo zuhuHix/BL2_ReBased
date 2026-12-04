@@ -117,11 +117,12 @@ pub const ANIM_EVENTS: [&str; 4] = [
 /// The side tests' read-only queries: the only functions a preflight may call (review r3 of #439, item 1), by their
 /// resolved path, compared case-insensitively (review r1 of #519, item 1: the bare key `Controller.IsLocalController()`
 /// is shared by any package that declares a `Controller` class, whose binding could write). The stock
-/// `Engine.Controller.IsLocalController`, a query. In Off it is bound (`ow_combat::go_down`, lane
-/// IMPL-GO-DOWN-NATIVES) to a `NotYet { NotRead }` that writes nothing, so `PlayLocal` gets that `NotRead` in the
-/// preflight. The separate `PlayerController.IsLocalController` key is not listed: a preflight that resolves it refuses
-/// `NotYet` before invoking it, the same kind its binding would answer.
-pub const READ_ONLY_QUERIES: [&str; 1] = ["Engine.Controller.IsLocalController"];
+/// `Engine.Controller.IsLocalController` and `Engine.PlayerController.IsLocalController` are read-only queries
+/// (`ow_combat::bleed_natives`, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.5).
+pub const READ_ONLY_QUERIES: [&str; 2] = [
+    "Engine.Controller.IsLocalController",
+    "Engine.PlayerController.IsLocalController",
+];
 /// The instance-data interface (NATIVE_BEHAVIOR_CONTEXT.md: the Engine `IInstanceData` interface).
 pub const INSTANCE_DATA_INTERFACE: &str = "Engine.IInstanceData";
 

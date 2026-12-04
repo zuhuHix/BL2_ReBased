@@ -1,0 +1,1215 @@
+//! Owner: lane IMPL-LINK14-BLEED-NATIVES. Clean-room `ParityMode::Off` bindings for section 5 of
+//! `docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` (#827, decision 2026-12-04-05), excluding section 5.2
+//! (`Skill.NotifySkillEvent`, owned by Lane E / #828). AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! **Every rule here is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing and stays unchanged.
+//! Every native checks receiver/argument residency without loading (unloaded -> typed `NotRead`), validates declared
+//! property and argument kinds (`VmError::Script` on mismatch), and dry-runs all heap/out writes via
+//! `Heap::check_write_in` / `NativeCall::check_out` before mutating anything.
+//!
+//! **Explicit Off headless settings (hub ruling 2026-12-04, decision `2026-12-04-05`):**
+//! - [`HeadlessPresentation`] ([`enable_headless_presentation`]): enables logged presentation stand-ins in `Off` for
+//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh (retaining
+//!   `SetHidden`'s `bHidden`/`bNetDirty` writes). Default off; without it each refuses with typed `NotPorted` before
+//!   writing.
+//! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
+//!   touch stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation` and `Actor.SetRotation` ONLY when no
+//!   collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with
+//!   typed `NotRead` whenever geometry is held or the setting is off. Never applies to `Actor.SetLocation`.
+//! - [`AiRegistry`]: the registered AI list checked directly by `WillowGameInfo.ResetAI` (never a live-actor scan).
+//!   Empty or absent -> no-op; non-empty -> typed `NotRead`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ow_core::{NotYet, ParityMode};
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::value::Value;
+use ow_vm::api::{NativeCall, Vm};
+use ow_vm::error::VmError;
+
+use crate::hit::{bind_fn, this, with_state};
+
+/// Where these rules are recorded.
+pub const RECORD: &str = "docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md";
+
+/// Native paths bound by this module in `ParityMode::Off` (keep-existing).
+pub const CLEAR_ALL_STATUS_EFFECTS: &str = "WillowGame.StatusEffectsComponent.ClearAllStatusEffects";
+pub const CLEAR_POST_PROCESS_OVERLAY_QUEUE: &str = "WillowGame.WillowPlayerController.ClearPostProcessOverlayQueue";
+pub const PLAY_CAMERA_ANIM: &str = "WillowGame.WillowPlayerController.PlayCameraAnim";
+pub const STOP_CAMERA_ANIM: &str = "WillowGame.WillowPlayerController.StopCameraAnim";
+pub const CONTROLLER_IS_LOCAL: &str = "Engine.Controller.IsLocalController";
+pub const PLAYER_CONTROLLER_IS_LOCAL: &str = "Engine.PlayerController.IsLocalController";
+pub const STOP_SOUNDS: &str = "WillowGame.WillowPawn.StopSounds";
+pub const SET_COLLISION: &str = "Engine.Actor.SetCollision";
+pub const IS_USING_VEHICLE_EX: &str = "Engine.Controller.IsUsingVehicleEx";
+pub const TERM_RAGDOLL: &str = "Engine.Pawn.TermRagdoll";
+pub const SET_LOCATION: &str = "Engine.Actor.SetLocation";
+pub const NO_FAIL_SET_PAWN_LOCATION: &str = "WillowGame.WillowPlayerController.NoFailSetPawnLocation";
+pub const SET_ROTATION: &str = "Engine.Actor.SetRotation";
+pub const RESET_AI: &str = "WillowGame.WillowGameInfo.ResetAI";
+pub const MARK_DLES_FOR_UPDATE: &str = "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate";
+pub const REFRESH_GEAR_LIKENESS: &str = "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents";
+pub const SET_HIDDEN: &str = "Engine.Actor.SetHidden";
+
+/// Setup log lines for the two explicit Off headless settings.
+pub const HEADLESS_PRESENTATION_INPUT: &str = "harness input: the world turns on headless presentation stand-ins \
+     for StopSounds, MarkDLEsForUpdate, and SetHidden's component refresh (hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const HEADLESS_TELEPORT_INPUT: &str = "harness input: the world turns on headless no-geometry teleport stand-in \
+     for NoFailSetPawnLocation and Actor.SetRotation when no collision geometry is held (hub ruling 2026-12-04-05; UNVERIFIED)";
+
+/// Per-call harness input log lines under the approved headless stand-ins.
+pub const STOP_SOUNDS_HEADLESS_LINE: &str = "harness input: WillowPawn.StopSounds skipped AkComponent Wwise audio \
+     stop (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const MARK_DLES_HEADLESS_LINE: &str = "harness input: WillowPlayerPawn.MarkDLEsForUpdate skipped \
+     DynamicLightEnvironmentComponent render update (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const SET_HIDDEN_HEADLESS_LINE: &str = "harness input: Actor.SetHidden committed bHidden/bNetDirty and skipped \
+     ForceUpdateComponents render refresh (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const NO_FAIL_TELEPORT_HEADLESS_LINE: &str = "harness input: WillowPlayerController.NoFailSetPawnLocation skipped \
+     collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const SET_ROTATION_HEADLESS_LINE: &str = "harness input: Actor.SetRotation skipped collision touch update (no \
+     collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+
+/// Number of zeroed `OngoingEffectInfo` structs `ClearAllStatusEffects` refills `OngoingEffects` with (§5.1).
+pub const ONGOING_EFFECT_SLOTS: usize = 7;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Explicit Off headless settings & AI registry service
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Explicit Off-only VM service enabling headless presentation stand-ins (hub ruling `2026-12-04-05`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessPresentation;
+
+/// Enables [`HeadlessPresentation`] in `ParityMode::Off`, logging [`HEADLESS_PRESENTATION_INPUT`].
+/// Refuses in `Reference` or if already enabled.
+pub fn enable_headless_presentation(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessPresentation".to_string(),
+            reason: "headless presentation stand-ins are an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessPresentation)?;
+    vm.log.push(HEADLESS_PRESENTATION_INPUT.to_string());
+    Ok(())
+}
+
+/// Explicit Off-only VM service enabling no-geometry teleport touch stand-ins for `NoFailSetPawnLocation` and
+/// `Actor.SetRotation` (hub ruling `2026-12-04-05`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessNoGeometryTeleport;
+
+/// Enables [`HeadlessNoGeometryTeleport`] in `ParityMode::Off`, logging [`HEADLESS_TELEPORT_INPUT`].
+/// Refuses in `Reference` or if already enabled.
+pub fn enable_headless_no_geometry_teleport(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessNoGeometryTeleport".to_string(),
+            reason: "headless no-geometry teleport is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessNoGeometryTeleport)?;
+    vm.log.push(HEADLESS_TELEPORT_INPUT.to_string());
+    Ok(())
+}
+
+/// The world's registered AI list read directly by `WillowGameInfo.ResetAI` (§5.12; never a live-actor scan).
+#[derive(Debug, Default)]
+pub struct AiRegistry {
+    entries: Vec<ObjRef>,
+}
+
+impl AiRegistry {
+    pub fn register_ai(&mut self, ai: ObjRef) {
+        if !self.entries.contains(&ai) {
+            self.entries.push(ai);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Gets or installs the VM's [`AiRegistry`] service.
+pub fn ai_registry(vm: &mut Vm) -> Result<Rc<RefCell<AiRegistry>>, VmError> {
+    match vm.service::<AiRegistry>() {
+        Some(r) => Ok(r),
+        None => vm.add_service(AiRegistry::default()),
+    }
+}
+
+/// Binds all section 5 link 13–14 natives (except §5.2 `Skill.NotifySkillEvent`) in `ParityMode::Off` (keep-existing).
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    bind_fn(vm, CLEAR_ALL_STATUS_EFFECTS, clear_all_status_effects)?;
+    bind_fn(vm, CLEAR_POST_PROCESS_OVERLAY_QUEUE, clear_post_process_overlay_queue)?;
+    bind_fn(vm, PLAY_CAMERA_ANIM, camera_anim_noop)?;
+    bind_fn(vm, STOP_CAMERA_ANIM, camera_anim_noop)?;
+    bind_fn(vm, CONTROLLER_IS_LOCAL, is_local_controller)?;
+    bind_fn(vm, PLAYER_CONTROLLER_IS_LOCAL, is_local_controller)?;
+    bind_fn(vm, STOP_SOUNDS, stop_sounds)?;
+    bind_fn(vm, SET_COLLISION, set_collision)?;
+    bind_fn(vm, IS_USING_VEHICLE_EX, is_using_vehicle_ex)?;
+    bind_fn(vm, TERM_RAGDOLL, term_ragdoll)?;
+    bind_fn(vm, SET_LOCATION, set_location)?;
+    bind_fn(vm, NO_FAIL_SET_PAWN_LOCATION, no_fail_set_pawn_location)?;
+    bind_fn(vm, SET_ROTATION, set_rotation)?;
+    bind_fn(vm, RESET_AI, reset_ai)?;
+    bind_fn(vm, MARK_DLES_FOR_UPDATE, mark_dles_for_update)?;
+    bind_fn(vm, REFRESH_GEAR_LIKENESS, refresh_pawn_gear_likeness)?;
+    bind_fn(vm, SET_HIDDEN, set_hidden)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared preflight & property helpers
+// ---------------------------------------------------------------------------------------------------------------
+
+fn bad(what: &str, message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: what.to_string(),
+        message: message.into(),
+    }
+}
+
+fn path_of(vm: &Vm, o: ObjRef) -> String {
+    vm.space
+        .heap
+        .get(o)
+        .ok()
+        .and_then(|x| vm.space.classes.get_layout(x.class))
+        .map_or_else(String::new, |l| l.path().to_string())
+}
+
+fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm.defs.handle_path(o).unwrap_or_else(|| path_of(vm, o));
+        return Err(NotYet::not_read(
+            format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn class_named_in_chain(vm: &Vm, o: ObjRef, leaf: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        let p = l.path().as_str();
+        let tail = p.rsplit('.').next().unwrap_or(p);
+        if tail.eq_ignore_ascii_case(leaf) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn prop_decl(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropertyDecl), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| bad(what, format!("{} declares no {name}", path_of(vm, o))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .cloned()
+        .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+    Ok((p, decl))
+}
+
+fn read_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, bool), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar bool")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok((p, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn read_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropertyDecl, u8), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Byte { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar byte")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => Ok((p, d, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn read_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Object { .. }) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar object")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok((p, *r)),
+        other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn read_opt_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(None);
+    }
+    Ok(read_obj(vm, o, name, what)?.1)
+}
+
+fn read_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Value), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    let PropKind::Struct(sid) = d.kind else {
+        return Err(bad(what, format!("{name} is not declared as a struct")));
+    };
+    if d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar struct")));
+    }
+    let v = vm.space.read(o, PropAddr::scalar(p))?.clone();
+    if !matches!(v, Value::Struct(_)) {
+        return Err(bad(what, format!("{name} holds {}, not a struct", v.kind_name())));
+    }
+    Ok((p, sid, v))
+}
+
+fn read_any_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Vec<Value>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Array(_)) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a dynamic array")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Array(items) => Ok((p, items.as_ref().clone())),
+        other => Err(bad(what, format!("{name} holds {}, not an array", other.kind_name()))),
+    }
+}
+
+fn read_obj_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Vec<Option<ObjRef>>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    match &d.kind {
+        PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }) && d.array_dim == 1 => {}
+        _ => return Err(bad(what, format!("{name} is not declared as an array of objects"))),
+    }
+    let Value::Array(items) = vm.space.read(o, PropAddr::scalar(p))? else {
+        return Err(bad(what, format!("{name} does not hold an array")));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        match item {
+            Value::Object(r) => out.push(*r),
+            other => {
+                return Err(bad(
+                    what,
+                    format!("{name} contains {}, not an object", other.kind_name()),
+                ));
+            }
+        }
+    }
+    Ok((p, out))
+}
+
+fn read_struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Vec<Value>), VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    let PropKind::Array(inner) = &d.kind else {
+        return Err(bad(what, format!("{name} is not declared as an array of structs")));
+    };
+    let PropKind::Struct(sid) = **inner else {
+        return Err(bad(what, format!("{name} is not declared as an array of structs")));
+    };
+    if d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a dynamic array of structs")));
+    }
+    let Value::Array(items) = vm.space.read(o, PropAddr::scalar(p))? else {
+        return Err(bad(what, format!("{name} does not hold an array")));
+    };
+    for item in items.iter() {
+        if !matches!(item, Value::Struct(_)) {
+            return Err(bad(
+                what,
+                format!("{name} contains {}, not a struct", item.kind_name()),
+            ));
+        }
+    }
+    Ok((p, sid, items.as_ref().clone()))
+}
+
+fn check_write(vm: &Vm, o: ObjRef, p: PropId, v: &Value, what: &str) -> Result<(), VmError> {
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, o, PropAddr::scalar(p), &[], v)
+        .map_err(|e| bad(what, format!("write preflight failed: {e}")))
+}
+
+fn opt_bool_arg(c: &NativeCall<'_>, i: usize, default: bool, what: &str) -> Result<bool, VmError> {
+    if !c.has(i) {
+        return Ok(default);
+    }
+    match c.arg(i)? {
+        Value::None => Ok(default),
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad(what, format!("argument {i} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn req_bool_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<bool, VmError> {
+    if !c.has(i) {
+        return Err(bad(what, format!("missing bool argument {i}")));
+    }
+    match c.arg(i)? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad(what, format!("argument {i} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn req_int_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<i32, VmError> {
+    if !c.has(i) {
+        return Err(bad(what, format!("missing int argument {i}")));
+    }
+    match c.arg(i)? {
+        Value::Int(n) => Ok(*n),
+        other => Err(bad(what, format!("argument {i} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn marks(vm: &Vm) -> (u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+    )
+}
+
+fn headless_presentation(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<HeadlessPresentation>().is_some()
+}
+
+fn headless_no_geometry_teleport(vm: &Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off || vm.service::<HeadlessNoGeometryTeleport>().is_none() {
+        return Ok(false);
+    }
+    Ok(match ow_world::placement::collision_model(vm)? {
+        None => true,
+        Some(m) => m.holds_no_geometry(),
+    })
+}
+
+fn world_begun_play(vm: &Vm) -> Result<bool, VmError> {
+    if let Some(actors) = vm.service::<ow_world::actors::Actors>() {
+        return Ok(actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .begun_play());
+    }
+    Ok(false)
+}
+
+fn resolve_world_info(vm: &Vm, actor: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if let Some(w) = read_opt_obj(vm, actor, "WorldInfo", what)? {
+        return Ok(Some(w));
+    }
+    if let Some(actors) = vm.service::<ow_world::actors::Actors>()
+        && let Some(w) = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info()
+    {
+        return Ok(Some(w));
+    }
+    if vm.service::<crate::hit::CombatState>().is_some() {
+        return with_state(vm, |s| s.world);
+    }
+    Ok(None)
+}
+
+fn net_mode_matches(vm: &Vm, world: ObjRef, want: &str, what: &str) -> Result<bool, VmError> {
+    let (_, decl, mode) = read_byte(vm, world, "NetMode", what)?;
+    let PropKind::Byte { enum_: Some(e) } = decl.kind else {
+        return Err(bad(what, "WorldInfo.NetMode is not declared with its enum"));
+    };
+    let target = vm
+        .space
+        .classes
+        .enum_layout(e)
+        .and_then(|l| {
+            l.values()
+                .iter()
+                .position(|v| vm.space.names.text(*v).eq_ignore_ascii_case(want))
+        })
+        .and_then(|i| u8::try_from(i).ok())
+        .ok_or_else(|| bad(what, format!("WorldInfo.NetMode enum has no {want}")))?;
+    Ok(mode == target)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.1 StatusEffectsComponent.ClearAllStatusEffects(optional bool bInstant)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.ClearAllStatusEffects";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let _instant = opt_bool_arg(c, 0, false, WHAT)?;
+
+    // Strictly write-free, load-free, dispatch-free preflight: validate declarations and build writes first.
+    let (_, emitters) = read_any_array(c.vm, me, "ActiveEmitters", WHAT)?;
+    let (_, sounds) = read_any_array(c.vm, me, "ActiveEffectSounds", WHAT)?;
+    let (_, active) = read_any_array(c.vm, me, "ActiveStatusEffects", WHAT)?;
+    let (p_ongoing, ongoing_sid, _) = read_struct_array(c.vm, me, "OngoingEffects", WHAT)?;
+    let (p_cleared, _) = read_bool(c.vm, me, "bStatusEffectsCleared", WHAT)?;
+    let (_, last_primary) = read_obj(c.vm, me, "LastPrimaryStatusEffect", WHAT)?;
+
+    if !emitters.is_empty() || !sounds.is_empty() || !active.is_empty() || last_primary.is_some() {
+        return Err(NotYet::not_read(
+            "StatusEffectsComponent.ClearAllStatusEffects: non-empty status effects or active emitters",
+            RECORD,
+        )
+        .into());
+    }
+
+    let zero_info = c.vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
+    let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
+    check_write(c.vm, me, p_ongoing, &refilled, WHAT)?;
+    check_write(c.vm, me, p_cleared, &Value::Bool(true), WHAT)?;
+
+    // Inspect Owner -> Controller -> WorldInfo -> Game -> GlobalSkillManager without calling GetSkillManager.
+    if let Some(owner) = read_opt_obj(c.vm, me, "Owner", WHAT)? {
+        resident(c.vm, owner)?;
+        if is_a(c.vm, owner, "Engine.Pawn")?
+            && let Some(controller) = read_obj(c.vm, owner, "Controller", WHAT)?.1
+        {
+            resident(c.vm, controller)?;
+            if is_a(c.vm, controller, "WillowGame.WillowPlayerController")? {
+                let Some(wi) = resolve_world_info(c.vm, controller, WHAT)? else {
+                    return Err(NotYet::layer_absent("the world's WorldInfo", "ow-world (World::new)", RECORD).into());
+                };
+                resident(c.vm, wi)?;
+                if let Some(game) = read_obj(c.vm, wi, "Game", WHAT)?.1 {
+                    resident(c.vm, game)?;
+                    if is_a(c.vm, game, "WillowGame.WillowGameInfo")? {
+                        match read_obj(c.vm, game, "GlobalSkillManager", WHAT)?.1 {
+                            None => {
+                                return Err(NotYet::not_read(
+                                    "StatusEffectsComponent.ClearAllStatusEffects: lazy GlobalSkillManager creation",
+                                    RECORD,
+                                )
+                                .into());
+                            }
+                            Some(mgr) => resident(c.vm, mgr)?,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Commit both validated writes.
+    c.vm.space.write(me, PropAddr::scalar(p_ongoing), refilled)?;
+    c.vm.space.write(me, PropAddr::scalar(p_cleared), Value::Bool(true))?;
+    Ok(Value::None)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.3 WillowPlayerController.ClearPostProcessOverlayQueue(int IndexToKeep)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn clear_post_process_overlay_queue(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPlayerController.ClearPostProcessOverlayQueue";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let index_to_keep = req_int_arg(c, 0, WHAT)?;
+    let (prop, _, mut items) = read_struct_array(c.vm, me, "PostProcessOverlayList", WHAT)?;
+
+    if index_to_keep < 0 {
+        items.clear();
+    } else {
+        let keep = index_to_keep as usize;
+        if keep > 0 && keep < items.len() {
+            items.drain(0..keep);
+        }
+        if items.len() > 1 {
+            items.truncate(1);
+        }
+    }
+
+    let next = Value::array(items);
+    check_write(c.vm, me, prop, &next, WHAT)?;
+    c.vm.space.write(me, PropAddr::scalar(prop), next)?;
+    Ok(Value::None)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.4 WillowPlayerController.PlayCameraAnim / StopCameraAnim
+// ---------------------------------------------------------------------------------------------------------------
+
+fn camera_anim_noop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPlayerController.PlayCameraAnim / StopCameraAnim";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, player) = read_obj(c.vm, me, "CameraAnimPlayer", WHAT)?;
+    if player.is_none() {
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_read(
+        "WillowPlayerController.PlayCameraAnim / StopCameraAnim: active CameraAnimPlayer",
+        RECORD,
+    )
+    .into())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.5 Controller.IsLocalController / PlayerController.IsLocalController
+// ---------------------------------------------------------------------------------------------------------------
+
+fn is_local_controller(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Controller.IsLocalController";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !is_a(c.vm, me, "Engine.PlayerController")? {
+        return Ok(Value::Bool(true));
+    }
+    let Some(world) = resolve_world_info(c.vm, me, WHAT)? else {
+        return Err(NotYet::layer_absent("the world's WorldInfo", "ow-world (World::new)", RECORD).into());
+    };
+    resident(c.vm, world)?;
+    if net_mode_matches(c.vm, world, "NM_Standalone", WHAT)? {
+        return Ok(Value::Bool(true));
+    }
+    let (class, state) = {
+        let x = c.vm.space.heap.get(me)?;
+        (x.class, x.state)
+    };
+    let Some(f) = c.vm.find_method(class, "IsLocalPlayerController", state)? else {
+        return Err(bad(
+            WHAT,
+            format!("{} declares no IsLocalPlayerController", path_of(c.vm, me)),
+        ));
+    };
+    let r = c.call_script(f, Some(me), Vec::new())?;
+    match r.ret {
+        Value::Bool(b) => Ok(Value::Bool(b)),
+        other => Err(bad(
+            WHAT,
+            format!("IsLocalPlayerController returned {}, not a bool", other.kind_name()),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.6 WillowPawn.StopSounds()
+// ---------------------------------------------------------------------------------------------------------------
+
+fn stop_sounds(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPawn.StopSounds";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, comps) = read_obj_array(c.vm, me, "Components", WHAT)?;
+    let mut has_ak = false;
+    for comp in comps.into_iter().flatten() {
+        resident(c.vm, comp)?;
+        if class_named_in_chain(c.vm, comp, "AkComponent")? {
+            has_ak = true;
+        }
+    }
+    if !has_ak {
+        return Ok(Value::None);
+    }
+    if headless_presentation(c.vm) {
+        c.vm.log.push(STOP_SOUNDS_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_ported("WillowPawn.StopSounds: AkComponent audio stop", RECORD).into())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.7 Actor.SetCollision(optional bNewColActors, optional bNewBlockActors, optional bNewIgnoreEncroachers)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetCollision";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, cur_col) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
+    let (p_block, cur_block) = read_bool(c.vm, me, "bBlockActors", WHAT)?;
+    let (p_ignore, cur_ignore) = read_bool(c.vm, me, "bIgnoreEncroachers", WHAT)?;
+    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
+
+    let new_col = opt_bool_arg(c, 0, cur_col, WHAT)?;
+    let new_block = opt_bool_arg(c, 1, cur_block, WHAT)?;
+    let new_ignore = opt_bool_arg(c, 2, cur_ignore, WHAT)?;
+
+    if new_col == cur_col && new_block == cur_block && new_ignore == cur_ignore {
+        return Ok(Value::None);
+    }
+    if new_col != cur_col {
+        return Err(NotYet::not_read(
+            "Actor.SetCollision: the collision hash and touch updates",
+            RECORD,
+        )
+        .into());
+    }
+    let has_event = match ow_vm::states::find_loaded_event(c.vm, me, "CollisionChanged")? {
+        Some(f) => f.is_some(),
+        None => {
+            return Err(NotYet::not_read(
+                "Actor.SetCollision: the code of CollisionChanged is not loaded",
+                RECORD,
+            )
+            .into());
+        }
+    };
+    check_write(c.vm, me, p_block, &Value::Bool(new_block), WHAT)?;
+    check_write(c.vm, me, p_ignore, &Value::Bool(new_ignore), WHAT)?;
+    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
+
+    let entry = marks(c.vm);
+    let outcome = (|| -> Result<(), VmError> {
+        c.vm.space.write(me, PropAddr::scalar(p_block), Value::Bool(new_block))?;
+        c.vm.space.write(me, PropAddr::scalar(p_ignore), Value::Bool(new_ignore))?;
+        if has_event {
+            ow_world::actors::send_event(c.vm, me, "CollisionChanged", Vec::new())?;
+        }
+        c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok(Value::None),
+        Err(e) if marks(c.vm) != entry => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.8 Controller.IsUsingVehicleEx(bool bCheckDrivenVehicle, out Vehicle)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn is_using_vehicle_ex(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Controller.IsUsingVehicleEx";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, pawn) = read_obj(c.vm, me, "Pawn", WHAT)?;
+
+    let check_driven = if !c.has(0) {
+        false
+    } else {
+        match c.arg(0)? {
+            Value::None => false,
+            Value::Bool(b) => *b,
+            Value::Byte(b) => *b != 0,
+            other => {
+                return Err(bad(
+                    WHAT,
+                    format!("argument 0 holds {}, not a bool", other.kind_name()),
+                ));
+            }
+        }
+    };
+
+    c.check_out(1, &Value::Object(None))
+        .map_err(|e| bad(WHAT, format!("out Vehicle check failed: {e}")))?;
+
+    let Some(p) = pawn else {
+        c.set_out(1, Value::Object(None))?;
+        return Ok(Value::Bool(false));
+    };
+
+    resident(c.vm, p)?;
+    if is_a(c.vm, p, "Engine.Vehicle")? || !is_a(c.vm, p, "Engine.Pawn")? {
+        return Err(NotYet::not_read(
+            "Controller.IsUsingVehicleEx: vehicle pawn or DrivenVehicle",
+            RECORD,
+        )
+        .into());
+    }
+    if check_driven {
+        let (_, driven) = read_obj(c.vm, p, "DrivenVehicle", WHAT)?;
+        if driven.is_some() {
+            return Err(NotYet::not_read(
+                "Controller.IsUsingVehicleEx: vehicle pawn or DrivenVehicle",
+                RECORD,
+            )
+            .into());
+        }
+    }
+    c.set_out(1, Value::Object(None))?;
+    Ok(Value::Bool(false))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.9 Pawn.TermRagdoll()
+// ---------------------------------------------------------------------------------------------------------------
+
+fn term_ragdoll(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Pawn.TermRagdoll";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, deleted) = read_bool(c.vm, me, "bDeleteMe", WHAT)?;
+    let (_, mesh) = read_obj(c.vm, me, "Mesh", WHAT)?;
+    let (_, col) = read_obj(c.vm, me, "CollisionComponent", WHAT)?;
+    if deleted || mesh.is_none() || mesh != col {
+        return Ok(Value::Bool(false));
+    }
+    Err(NotYet::not_read("Pawn.TermRagdoll: active PhysicsAssetInstance teardown", RECORD).into())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.10 Actor.SetLocation / WillowPlayerController.NoFailSetPawnLocation
+// ---------------------------------------------------------------------------------------------------------------
+
+fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<(), VmError> {
+    let Value::Struct(st) = v else {
+        return Err(bad(what, format!("expected a Vector struct, got {}", v.kind_name())));
+    };
+    if st.ty != expected {
+        return Err(bad(what, "argument struct type does not match Location's Vector struct"));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(st.ty)
+        .ok_or_else(|| bad(what, "Vector struct has no layout"))?;
+    for axis in ["X", "Y", "Z"] {
+        let name = vm
+            .space
+            .names
+            .find(axis)
+            .ok_or_else(|| bad(what, format!("Vector declares no {axis}")))?;
+        let (idx, decl) = layout
+            .field(name)
+            .ok_or_else(|| bad(what, format!("Vector declares no {axis}")))?;
+        if !matches!(decl.kind, PropKind::Float) || decl.array_dim != 1 {
+            return Err(bad(what, format!("Vector.{axis} is not a scalar float")));
+        }
+        match st.fields.get(idx as usize) {
+            Some(Value::Float(f)) if f.is_finite() => {}
+            Some(Value::Float(_)) => return Err(bad(what, format!("Vector.{axis} is not finite"))),
+            _ => return Err(bad(what, format!("Vector.{axis} is not a float"))),
+        }
+    }
+    Ok(())
+}
+
+fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &str) -> Result<bool, VmError> {
+    resident(vm, target)?;
+    let (_, b_static) = read_bool(vm, target, "bStatic", what)?;
+    let (_, b_movable) = read_bool(vm, target, "bMovable", what)?;
+    let (_, b_collide_world) = read_bool(vm, target, "bCollideWorld", what)?;
+    let (_, b_collide_placing) = read_bool(vm, target, "bCollideWhenPlacing", what)?;
+    let (_, b_no_encroach) = read_bool(vm, target, "bNoEncroachCheck", what)?;
+    let (_, b_collide_actors) = read_bool(vm, target, "bCollideActors", what)?;
+    let (p_teleported, _) = read_bool(vm, target, "bJustTeleported", what)?;
+    let (p_loc, loc_sid, _) = read_struct(vm, target, "Location", what)?;
+    let (_, base) = read_obj(vm, target, "Base", what)?;
+    let (_, attached) = read_obj_array(vm, target, "Attached", what)?;
+
+    validate_vector(vm, &new_loc, loc_sid, what)?;
+
+    if (b_static || !b_movable) && world_begun_play(vm)? {
+        return Ok(false);
+    }
+
+    if !no_check {
+        let is_client = match resolve_world_info(vm, target, what)? {
+            Some(wi) => {
+                resident(vm, wi)?;
+                if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
+                    net_mode_matches(vm, wi, "NM_Client", what)?
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if b_collide_world || (b_collide_placing && !is_client) || !b_no_encroach {
+            if ow_world::placement::collision_model(vm)?.is_none() {
+                return Err(NotYet::layer_absent(
+                    "Actor.SetLocation: spot search and encroachment check",
+                    "collision (the world's collision hash is not modelled)",
+                    RECORD,
+                )
+                .into());
+            }
+            return Err(NotYet::not_read(
+                "Actor.SetLocation: spot search and encroachment check",
+                RECORD,
+            )
+            .into());
+        }
+    }
+
+    if base.is_some() {
+        return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), RECORD).into());
+    }
+    if attached.iter().any(Option::is_some) {
+        return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
+    }
+
+    let mut log_teleport = false;
+    if b_collide_actors {
+        if !no_check {
+            return Err(NotYet::not_read("Actor.SetLocation: collision touch update", RECORD).into());
+        }
+        if headless_no_geometry_teleport(vm)? {
+            log_teleport = true;
+        } else {
+            return Err(NotYet::not_read(
+                "WillowPlayerController.NoFailSetPawnLocation: collision touch update",
+                RECORD,
+            )
+            .into());
+        }
+    }
+
+    check_write(vm, target, p_teleported, &Value::Bool(true), what)?;
+    check_write(vm, target, p_loc, &new_loc, what)?;
+
+    if log_teleport {
+        vm.log.push(NO_FAIL_TELEPORT_HEADLESS_LINE.to_string());
+    }
+    vm.space.write(target, PropAddr::scalar(p_teleported), Value::Bool(true))?;
+    vm.space.write(target, PropAddr::scalar(p_loc), new_loc)?;
+    Ok(true)
+}
+
+fn set_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetLocation";
+    let me = this(c, WHAT)?;
+    if !c.has(0) {
+        return Err(bad(WHAT, "missing NewLocation argument"));
+    }
+    let new_loc = c.arg(0)?.clone();
+    Ok(Value::Bool(far_move(c.vm, me, new_loc, false, WHAT)?))
+}
+
+fn no_fail_set_pawn_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPlayerController.NoFailSetPawnLocation";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !c.has(0) {
+        return Err(bad(WHAT, "missing Pawn argument"));
+    }
+    let pawn = match c.arg(0)? {
+        Value::Object(p) => *p,
+        other => {
+            return Err(bad(
+                WHAT,
+                format!("argument 0 holds {}, not an object", other.kind_name()),
+            ));
+        }
+    };
+    let Some(p) = pawn else {
+        return Ok(Value::Bool(false));
+    };
+    if !c.has(1) {
+        return Err(bad(WHAT, "missing Loc argument"));
+    }
+    let new_loc = c.arg(1)?.clone();
+    Ok(Value::Bool(far_move(c.vm, p, new_loc, true, WHAT)?))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.11 Actor.SetRotation(Rotator NewRotation)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn rotator_components(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<[i32; 3], VmError> {
+    let Value::Struct(st) = v else {
+        return Err(bad(what, format!("expected a Rotator struct, got {}", v.kind_name())));
+    };
+    if st.ty != expected {
+        return Err(bad(what, "argument struct type does not match Rotation's Rotator struct"));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(st.ty)
+        .ok_or_else(|| bad(what, "Rotator struct has no layout"))?;
+    let mut out = [0i32; 3];
+    for (i, field) in ["Pitch", "Yaw", "Roll"].iter().enumerate() {
+        let name = vm
+            .space
+            .names
+            .find(field)
+            .ok_or_else(|| bad(what, format!("Rotator declares no {field}")))?;
+        let (idx, decl) = layout
+            .field(name)
+            .ok_or_else(|| bad(what, format!("Rotator declares no {field}")))?;
+        if !matches!(decl.kind, PropKind::Int) || decl.array_dim != 1 {
+            return Err(bad(what, format!("Rotator.{field} is not a scalar int")));
+        }
+        match st.fields.get(idx as usize) {
+            Some(Value::Int(n)) => out[i] = *n,
+            _ => return Err(bad(what, format!("Rotator.{field} is not an int"))),
+        }
+    }
+    Ok(out)
+}
+
+fn physics_is_rigid_or_interpolating(vm: &Vm, decl: &PropertyDecl, mode: u8, what: &str) -> Result<bool, VmError> {
+    let PropKind::Byte { enum_: Some(eid) } = decl.kind else {
+        // Without a declared enum, only 0 (PHYS_None) is known not to be rigid-body / interpolating.
+        return Ok(mode != 0);
+    };
+    let layout = vm
+        .space
+        .classes
+        .enum_layout(eid)
+        .ok_or_else(|| bad(what, "Physics enum has no layout"))?;
+    let Some(name_id) = layout.values().get(mode as usize) else {
+        return Err(bad(what, format!("Physics byte {mode} is out of enum range")));
+    };
+    let text = vm.space.names.text(*name_id);
+    Ok(text.eq_ignore_ascii_case("PHYS_RigidBody") || text.eq_ignore_ascii_case("PHYS_Interpolating"))
+}
+
+fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetRotation";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !c.has(0) {
+        return Err(bad(WHAT, "missing NewRotation argument"));
+    }
+    let new_rot = c.arg(0)?.clone();
+
+    let (_, b_delete_me) = read_bool(c.vm, me, "bDeleteMe", WHAT)?;
+    let (_, b_static) = read_bool(c.vm, me, "bStatic", WHAT)?;
+    let (_, b_movable) = read_bool(c.vm, me, "bMovable", WHAT)?;
+    let (_, b_always_encroach) = read_bool(c.vm, me, "bAlwaysEncroachCheck", WHAT)?;
+    let (_, b_collide_actors) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
+    let (_, b_collide_encroacher) = read_bool(c.vm, me, "bCollideAsEncroacher", WHAT)?;
+    let (_, phys_decl, phys_byte) = read_byte(c.vm, me, "Physics", WHAT)?;
+    let (p_rot, rot_sid, cur_rot) = read_struct(c.vm, me, "Rotation", WHAT)?;
+    let (_, attached) = read_obj_array(c.vm, me, "Attached", WHAT)?;
+
+    let new_parts = rotator_components(c.vm, &new_rot, rot_sid, WHAT)?;
+    let cur_parts = rotator_components(c.vm, &cur_rot, rot_sid, WHAT)?;
+
+    if b_delete_me || ((b_static || !b_movable) && world_begun_play(c.vm)?) {
+        return Ok(Value::Bool(false));
+    }
+    if new_parts == cur_parts && !b_always_encroach {
+        return Ok(Value::Bool(true));
+    }
+    let rigid_or_interp = physics_is_rigid_or_interpolating(c.vm, &phys_decl, phys_byte, WHAT)?;
+    if attached.iter().any(Option::is_some) || (b_collide_actors && (rigid_or_interp || b_collide_encroacher)) {
+        return Err(NotYet::not_read(
+            "Actor.SetRotation: attached actors or encroacher collision",
+            RECORD,
+        )
+        .into());
+    }
+
+    let mut log_teleport = false;
+    if b_collide_actors {
+        if headless_no_geometry_teleport(c.vm)? {
+            log_teleport = true;
+        } else {
+            return Err(NotYet::not_read("Actor.SetRotation: collision touch update", RECORD).into());
+        }
+    }
+
+    check_write(c.vm, me, p_rot, &new_rot, WHAT)?;
+    if log_teleport {
+        c.vm.log.push(SET_ROTATION_HEADLESS_LINE.to_string());
+    }
+    c.vm.space.write(me, PropAddr::scalar(p_rot), new_rot)?;
+    Ok(Value::Bool(true))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.12 WillowGameInfo.ResetAI()
+// ---------------------------------------------------------------------------------------------------------------
+
+fn reset_ai(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowGameInfo.ResetAI";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let Some(registry) = c.vm.service::<AiRegistry>() else {
+        return Ok(Value::None);
+    };
+    let empty = registry
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("AiRegistry"))?
+        .is_empty();
+    if empty {
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_read(
+        "WillowGameInfo.ResetAI: per-entry AI reset on non-empty registered AI list",
+        RECORD,
+    )
+    .into())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.13 WillowPlayerPawn.MarkDLEsForUpdate()
+// ---------------------------------------------------------------------------------------------------------------
+
+fn mark_dles_for_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPlayerPawn.MarkDLEsForUpdate";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, comps) = read_obj_array(c.vm, me, "Components", WHAT)?;
+    let mut has_dle = false;
+    for comp in comps.into_iter().flatten() {
+        resident(c.vm, comp)?;
+        if class_named_in_chain(c.vm, comp, "DynamicLightEnvironmentComponent")? {
+            has_dle = true;
+        }
+    }
+    if !has_dle {
+        return Ok(Value::None);
+    }
+    if headless_presentation(c.vm) {
+        c.vm.log.push(MARK_DLES_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_ported(
+        "WillowPlayerPawn.MarkDLEsForUpdate: DynamicLightEnvironmentComponent render update",
+        RECORD,
+    )
+    .into())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.14 WillowPawn.RefreshPawnGearLikenessComponents()
+// ---------------------------------------------------------------------------------------------------------------
+
+fn value_is_empty(vm: &Vm, v: &Value) -> bool {
+    match v {
+        Value::None => true,
+        Value::Bool(b) => !*b,
+        Value::Byte(b) => *b == 0,
+        Value::Int(n) => *n == 0,
+        Value::Float(f) => *f == 0.0,
+        Value::Str(s) => s.is_empty(),
+        Value::Name(n) => vm.space.names.text(*n).eq_ignore_ascii_case("None"),
+        Value::Object(o) | Value::Interface(o) => o.is_none(),
+        Value::Class(c) => c.is_none(),
+        Value::Array(items) => items.iter().all(|x| value_is_empty(vm, x)),
+        Value::Struct(st) => st.fields.iter().all(|x| value_is_empty(vm, x)),
+        Value::Delegate(_) => false,
+    }
+}
+
+fn holstered_slots_all_empty(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    let (p, d) = prop_decl(vm, o, name, what)?;
+    if d.array_dim > 1 {
+        for i in 0..d.array_dim {
+            let v = vm.space.read(o, PropAddr::element(p, i as u32))?;
+            if !value_is_empty(vm, v) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let v = vm.space.read(o, PropAddr::scalar(p))?;
+    Ok(value_is_empty(vm, v))
+}
+
+fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowPawn.RefreshPawnGearLikenessComponents";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let (_, inv_mgr) = read_obj(c.vm, me, "InvManager", WHAT)?;
+    let (_, mesh) = read_obj(c.vm, me, "Mesh", WHAT)?;
+    let (p_used, _, _) = read_byte(c.vm, me, "HolsteredWeaponSlotUsed", WHAT)?;
+    let (p_count, _, _) = read_byte(c.vm, me, "CurrentNumOfHolsteredWeaponSlots", WHAT)?;
+    let slots_empty = holstered_slots_all_empty(c.vm, me, "HolsteredWeaponSlots", WHAT)?;
+    let display_empty = holstered_slots_all_empty(c.vm, me, "HolsteredWeaponDisplaySlots", WHAT)?;
+
+    if inv_mgr.is_some() || mesh.is_some() || !slots_empty || !display_empty {
+        return Err(NotYet::not_read(
+            "WillowPawn.RefreshPawnGearLikenessComponents: active inventory or likeness meshes",
+            RECORD,
+        )
+        .into());
+    }
+
+    check_write(c.vm, me, p_used, &Value::Byte(0), WHAT)?;
+    check_write(c.vm, me, p_count, &Value::Byte(0), WHAT)?;
+    c.vm.space.write(me, PropAddr::scalar(p_used), Value::Byte(0))?;
+    c.vm.space.write(me, PropAddr::scalar(p_count), Value::Byte(0))?;
+    Ok(Value::None)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §5.15 Actor.SetHidden(bool bNewHidden)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetHidden";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let new_hidden = req_bool_arg(c, 0, WHAT)?;
+    let (p_hidden, cur_hidden) = read_bool(c.vm, me, "bHidden", WHAT)?;
+    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
+    let (_, comps) = read_obj_array(c.vm, me, "Components", WHAT)?;
+
+    if cur_hidden == new_hidden {
+        return Ok(Value::None);
+    }
+    let mut log_headless = false;
+    if !comps.is_empty() {
+        if headless_presentation(c.vm) {
+            log_headless = true;
+        } else {
+            return Err(NotYet::not_ported("Actor.SetHidden: ForceUpdateComponents", RECORD).into());
+        }
+    }
+
+    check_write(c.vm, me, p_hidden, &Value::Bool(new_hidden), WHAT)?;
+    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
+    if log_headless {
+        c.vm.log.push(SET_HIDDEN_HEADLESS_LINE.to_string());
+    }
+    c.vm.space.write(me, PropAddr::scalar(p_hidden), Value::Bool(new_hidden))?;
+    c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+    Ok(Value::None)
+}
+
+#[cfg(test)]
+#[path = "bleed_natives_tests.rs"]
+mod tests;

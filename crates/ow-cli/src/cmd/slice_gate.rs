@@ -729,6 +729,10 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // The hub's ruling on review of #801 (lane IMPL-COMBAT-MUSIC-AND-AFTER): the combat music threat model past
         // its gates is a logged no-op (UNVERIFIED stand-in; it logs its own set-up line).
         ow_combat::combat_music::enable_threat_model_no_op(&mut world.vm)?;
+        // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): headless presentation and no-geometry teleport
+        // stand-ins for link 13-14 bleed-out natives (Off only; each logs its own set-up line; UNVERIFIED).
+        ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
+        ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
         // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,

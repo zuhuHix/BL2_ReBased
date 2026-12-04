@@ -283,20 +283,23 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         },
     )?;
 
-    // WillowPlayerController.NoFailSetPawnLocation(Pawn, Location): puts the pawn at the location whatever is there.
-    // Stand-in, as the C++: the Location is written and the call succeeds; no collision test, no anchor.
-    bind_fn(
-        vm,
-        "WillowGame.WillowPlayerController.NoFailSetPawnLocation",
-        |c| {
-            if let Some(pawn) = arg_object(c, 0)? {
-                let location = c.arg(1)?.clone();
-                set(c.vm, pawn, "Location", location)?;
-            }
-            note(c.vm, "NoFailSetPawnLocation")?;
-            Ok(Value::Bool(true))
-        },
-    )?;
+    // WillowPlayerController.NoFailSetPawnLocation(Pawn, Location): in Reference, the C++ stand-in puts the pawn at
+    // the location whatever is there; Off binds the read far-move rule in `crate::bleed_natives` (lane
+    // IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.10).
+    if vm.parity != ParityMode::Off {
+        bind_fn(
+            vm,
+            "WillowGame.WillowPlayerController.NoFailSetPawnLocation",
+            |c| {
+                if let Some(pawn) = arg_object(c, 0)? {
+                    let location = c.arg(1)?.clone();
+                    set(c.vm, pawn, "Location", location)?;
+                }
+                note(c.vm, "NoFailSetPawnLocation")?;
+                Ok(Value::Bool(true))
+            },
+        )?;
+    }
     // Pawn.IsInjured() (module documentation).
     bind_fn(vm, "Engine.Pawn.IsInjured", |c| {
         let me = this(c, "IsInjured")?;

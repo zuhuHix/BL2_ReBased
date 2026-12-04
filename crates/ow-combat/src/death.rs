@@ -82,6 +82,11 @@ pub(crate) fn bind_presentation_no_ops(vm: &mut Vm) -> Result<(), VmError> {
         if path == SET_RB_CHANNEL_PATH && vm.parity == ow_core::ParityMode::Off {
             continue;
         }
+        // In Off, StopSounds has its own rule (crate::bleed_natives, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.6;
+        // lane IMPL-LINK14-BLEED-NATIVES); Reference keeps this no-op.
+        if path == crate::bleed_natives::STOP_SOUNDS && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     Ok(())

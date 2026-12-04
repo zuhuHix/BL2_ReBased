@@ -1,0 +1,1139 @@
+//! Synthetic fixture tests for `bleed_natives` (`docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` §7,
+//! "Link 13-14 natives" items 1 and 3-13). Invented classes and values only (AGENTS.md rule 9).
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ow_attr::registry::AttributeSystem;
+use ow_core::{Missing, ObjectPath, ParityMode};
+use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::value::Value;
+use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+use ow_vm::api::{FunctionDecl, Vm};
+use ow_vm::error::VmError;
+use ow_world::actors::Actors;
+use ow_world::placement::{Mode, NoLevel, SpawnCollision, Sweep, Test, install_collision};
+
+use super::*;
+use crate::hit::CombatState;
+use crate::hit::access::{get, set};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+const NATIVE: u32 = 0x400 | 0x20000;
+
+struct WithGeometry;
+impl SpawnCollision for WithGeometry {
+    fn box_test(&self, _extent: [f32; 3], _at: [f32; 3], _mode: Mode) -> Result<Test, VmError> {
+        Ok(Test::Clear)
+    }
+    fn box_sweep(&self, _extent: [f32; 3], _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+        Ok(Sweep::Clear)
+    }
+    fn point_sweep(&self, _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+        Ok(Sweep::Clear)
+    }
+    fn holds_no_geometry(&self) -> bool {
+        false
+    }
+}
+
+struct Fx {
+    vm: Vm,
+    dir: PathBuf,
+    object: ClassId,
+    actor: ClassId,
+    world_info: ClassId,
+    game_info: ClassId,
+    controller: ClassId,
+    willow_player_controller: ClassId,
+    willow_mind: ClassId,
+    willow_player_pawn: ClassId,
+    vehicle: ClassId,
+    status_comp: ClassId,
+    ak_component: ClassId,
+    dle_component: ClassId,
+    other_component: ClassId,
+    vector_sid: StructId,
+    rotator_sid: StructId,
+    ongoing_sid: StructId,
+    overlay_sid: StructId,
+    holster_sid: StructId,
+    // Functions
+    f_clear_status: FuncId,
+    f_clear_overlay: FuncId,
+    f_play_cam: FuncId,
+    f_stop_cam: FuncId,
+    f_ctrl_local: FuncId,
+    f_pc_local: FuncId,
+    f_stop_sounds: FuncId,
+    f_set_collision: FuncId,
+    f_is_using_veh: FuncId,
+    f_term_ragdoll: FuncId,
+    f_set_loc: FuncId,
+    f_no_fail_loc: FuncId,
+    f_set_rot: FuncId,
+    f_reset_ai: FuncId,
+    f_mark_dles: FuncId,
+    f_refresh_gear: FuncId,
+    f_set_hidden: FuncId,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
+    PropertyDecl::new(vm.space.names.intern(name), kind)
+}
+
+fn decl_arr(vm: &mut Vm, name: &str, kind: PropKind, dim: i32) -> PropertyDecl {
+    PropertyDecl::new(vm.space.names.intern(name), kind).with_array_dim(dim)
+}
+
+fn def_class(vm: &mut Vm, path: &str, base: ClassId, props: Vec<PropertyDecl>) -> ClassId {
+    vm.space.classes.define(path, Some(base), props).unwrap()
+}
+
+fn def_native(
+    vm: &mut Vm,
+    path: &str,
+    owner: ClassId,
+    params: &[(&str, PropKind, u64)],
+    ret: Option<PropKind>,
+) -> FuncId {
+    let params = params
+        .iter()
+        .map(|(n, k, flags)| PropertyDecl::new(vm.space.names.intern(n), k.clone()).with_flags(*flags))
+        .collect();
+    let d = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path)
+        .with_owner(owner)
+        .with_params(params);
+    let d = match ret {
+        Some(k) => d.with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), k)),
+        None => d,
+    };
+    vm.declare_function(d).unwrap()
+}
+
+fn make(vm: &mut Vm, class: ClassId, name: &str) -> ObjRef {
+    vm.space.alloc(class, name, None, Origin::Runtime).unwrap()
+}
+
+fn vec_val(sid: StructId, x: f32, y: f32, z: f32) -> Value {
+    Value::structure(sid, vec![Value::Float(x), Value::Float(y), Value::Float(z)])
+}
+
+fn rot_val(sid: StructId, p: i32, y: i32, r: i32) -> Value {
+    Value::structure(sid, vec![Value::Int(p), Value::Int(y), Value::Int(r)])
+}
+
+fn counters(vm: &Vm) -> (u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+    )
+}
+
+fn fx(mode: ParityMode) -> Fx {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-bleed-natives-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        t.class("Object", 0);
+        t.build()
+    };
+    // Minimal Engine.upk declaring Actor (with CollisionChanged), Controller, PlayerController (with
+    // IsLocalPlayerController), and Pawn so find_method / find_loaded_event resolve them through the package loader.
+    let engine = {
+        let mut t = ScriptToy::new(&["Bool"]);
+        let c = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", c, "Object");
+        let a = t.class("Actor", obj);
+        t.function(a, "CollisionChanged", &[], None, &[], &FunctionSpec::new(NATIVE, "CollisionChanged"), |_| None);
+        let ctrl = t.class("Controller", a);
+        let pc = t.class("PlayerController", ctrl);
+        t.function(
+            pc,
+            "IsLocalPlayerController",
+            &[],
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "IsLocalPlayerController"),
+            |_| None,
+        );
+        t.class("Pawn", a);
+        t.build()
+    };
+    // Minimal WillowGame.upk declaring WillowGameInfo.GetSkillManager, WillowPawn, WillowPlayerPawn,
+    // and WillowPlayerController.
+    let willow = {
+        let mut t = ScriptToy::new(&["Object"]);
+        let c = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", c, "Object");
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let eng_pc = t.p.add_import("Core", "Class", eng, "PlayerController");
+        let eng_pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+        let gi = t.class("WillowGameInfo", obj);
+        t.function(
+            gi,
+            "GetSkillManager",
+            &[],
+            Some(("Object", obj)),
+            &[],
+            &FunctionSpec::new(NATIVE, "GetSkillManager"),
+            |_| None,
+        );
+        t.class("WillowPlayerController", eng_pc);
+        let wp = t.class("WillowPawn", eng_pawn);
+        t.class("WillowPlayerPawn", wp);
+        t.build()
+    };
+    let files = [
+        ("Core.upk", core.as_slice()),
+        ("Engine.upk", engine.as_slice()),
+        ("WillowGame.upk", willow.as_slice()),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
+    vm.add_service(CombatState::default()).unwrap();
+
+    let object = vm.find_class("Core.Object").unwrap();
+    let o = PropKind::Object { class: object };
+    let o_arr = PropKind::Array(Box::new(o.clone()));
+
+    let net_mode_names = ["NM_Standalone", "NM_DedicatedServer", "NM_ListenServer", "NM_Client"]
+        .map(|n| vm.space.names.intern(n))
+        .to_vec();
+    let net_mode = vm
+        .space
+        .classes
+        .define_enum("Engine.WorldInfo.ENetMode", net_mode_names)
+        .unwrap();
+    let phys_names = ["PHYS_None", "PHYS_Walking", "PHYS_Falling", "PHYS_Interpolating", "PHYS_RigidBody"]
+        .map(|n| vm.space.names.intern(n))
+        .to_vec();
+    let phys_enum = vm.space.classes.define_enum("Engine.Actor.EPhysics", phys_names).unwrap();
+
+    let vec_fields = vec![
+        decl(&mut vm, "X", PropKind::Float),
+        decl(&mut vm, "Y", PropKind::Float),
+        decl(&mut vm, "Z", PropKind::Float),
+    ];
+    let vector_sid = vm.space.classes.define_struct("Core.Object.Vector", None, vec_fields).unwrap();
+    let rot_fields = vec![
+        decl(&mut vm, "Pitch", PropKind::Int),
+        decl(&mut vm, "Yaw", PropKind::Int),
+        decl(&mut vm, "Roll", PropKind::Int),
+    ];
+    let rotator_sid = vm.space.classes.define_struct("Core.Object.Rotator", None, rot_fields).unwrap();
+    let ongoing_fields = vec![
+        decl(&mut vm, "Severity", PropKind::Float),
+        decl(&mut vm, "Active", PropKind::Bool),
+    ];
+    let ongoing_sid = vm
+        .space
+        .classes
+        .define_struct("WillowGame.StatusEffectsComponent.OngoingEffectInfo", None, ongoing_fields)
+        .unwrap();
+    let overlay_fields = vec![decl(&mut vm, "Tag", PropKind::Int)];
+    let overlay_sid = vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowPlayerController.PostProcessOverlayInfo", None, overlay_fields)
+        .unwrap();
+    let holster_fields = vec![
+        decl(&mut vm, "Mesh", o.clone()),
+        decl(&mut vm, "State", PropKind::Byte { enum_: None }),
+    ];
+    let holster_sid = vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowPawn.HolsterSlot", None, holster_fields)
+        .unwrap();
+
+    let actor_props = |vm: &mut Vm| -> Vec<PropertyDecl> {
+        vec![
+            decl(vm, "WorldInfo", o.clone()),
+            decl(vm, "Owner", o.clone()),
+            decl(vm, "Base", o.clone()),
+            decl(vm, "Attached", o_arr.clone()),
+            decl(vm, "Components", o_arr.clone()),
+            decl(vm, "Location", PropKind::Struct(vector_sid)),
+            decl(vm, "Rotation", PropKind::Struct(rotator_sid)),
+            decl(vm, "Physics", PropKind::Byte { enum_: Some(phys_enum) }),
+            decl(vm, "bStatic", PropKind::Bool),
+            decl(vm, "bMovable", PropKind::Bool),
+            decl(vm, "bDeleteMe", PropKind::Bool),
+            decl(vm, "bHidden", PropKind::Bool),
+            decl(vm, "bNetDirty", PropKind::Bool),
+            decl(vm, "bCollideActors", PropKind::Bool),
+            decl(vm, "bBlockActors", PropKind::Bool),
+            decl(vm, "bIgnoreEncroachers", PropKind::Bool),
+            decl(vm, "bCollideWorld", PropKind::Bool),
+            decl(vm, "bCollideWhenPlacing", PropKind::Bool),
+            decl(vm, "bNoEncroachCheck", PropKind::Bool),
+            decl(vm, "bCollideAsEncroacher", PropKind::Bool),
+            decl(vm, "bJustTeleported", PropKind::Bool),
+            decl(vm, "bAlwaysEncroachCheck", PropKind::Bool),
+            decl(vm, "CollisionComponent", o.clone()),
+        ]
+    };
+
+    let base_actor = vm.find_class("Engine.Actor").unwrap();
+    let base_ctrl = vm.find_class("Engine.Controller").unwrap();
+    let base_pc = vm.find_class("Engine.PlayerController").unwrap();
+    let base_pawn = vm.find_class("Engine.Pawn").unwrap();
+    let base_gi = vm.find_class("WillowGame.WillowGameInfo").unwrap();
+    let base_wpc = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let base_wp = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let base_wpp = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+
+    let wi_props = vec![
+        decl(&mut vm, "NetMode", PropKind::Byte { enum_: Some(net_mode) }),
+        decl(&mut vm, "Game", o.clone()),
+    ];
+    let world_info = def_class(&mut vm, "Engine.WorldInfo", base_actor, wi_props);
+
+    let gi_props = vec![decl(&mut vm, "GlobalSkillManager", o.clone())];
+    let game_info = def_class(&mut vm, "WillowGame.TestWillowGameInfo", base_gi, gi_props);
+
+    let mut ctrl_props = actor_props(&mut vm);
+    ctrl_props.push(decl(&mut vm, "Pawn", o.clone()));
+    let controller = def_class(&mut vm, "Test.Controller", base_ctrl, ctrl_props);
+    let willow_mind = def_class(&mut vm, "WillowGame.WillowMind", controller, vec![]);
+
+    let mut wpc_props = actor_props(&mut vm);
+    wpc_props.push(decl(&mut vm, "Pawn", o.clone()));
+    wpc_props.push(decl(&mut vm, "CameraAnimPlayer", o.clone()));
+    wpc_props.push(decl(
+        &mut vm,
+        "PostProcessOverlayList",
+        PropKind::Array(Box::new(PropKind::Struct(overlay_sid))),
+    ));
+    let willow_player_controller = def_class(&mut vm, "Test.WillowPlayerController", base_wpc, wpc_props);
+
+    let vehicle = def_class(&mut vm, "Engine.Vehicle", base_pawn, vec![]);
+
+    let mut wpp_props = actor_props(&mut vm);
+    wpp_props.push(decl(&mut vm, "Controller", o.clone()));
+    wpp_props.push(decl(&mut vm, "DrivenVehicle", o.clone()));
+    wpp_props.push(decl(&mut vm, "Mesh", o.clone()));
+    wpp_props.push(decl(&mut vm, "InvManager", o.clone()));
+    wpp_props.push(decl(&mut vm, "HolsteredWeaponSlotUsed", PropKind::Byte { enum_: None }));
+    wpp_props.push(decl(&mut vm, "CurrentNumOfHolsteredWeaponSlots", PropKind::Byte { enum_: None }));
+    wpp_props.push(decl_arr(&mut vm, "HolsteredWeaponSlots", PropKind::Struct(holster_sid), 3));
+    wpp_props.push(decl_arr(
+        &mut vm,
+        "HolsteredWeaponDisplaySlots",
+        PropKind::Struct(holster_sid),
+        3,
+    ));
+    let willow_player_pawn = def_class(&mut vm, "Test.WillowPlayerPawn", base_wpp, wpp_props);
+
+    let sc_props = vec![
+        decl(&mut vm, "Owner", o.clone()),
+        decl(&mut vm, "ActiveEmitters", o_arr.clone()),
+        decl(&mut vm, "ActiveEffectSounds", o_arr.clone()),
+        decl(&mut vm, "ActiveStatusEffects", o_arr.clone()),
+        decl(
+            &mut vm,
+            "OngoingEffects",
+            PropKind::Array(Box::new(PropKind::Struct(ongoing_sid))),
+        ),
+        decl(&mut vm, "bStatusEffectsCleared", PropKind::Bool),
+        decl(&mut vm, "LastPrimaryStatusEffect", o.clone()),
+    ];
+    let status_comp = def_class(&mut vm, "WillowGame.StatusEffectsComponent", object, sc_props);
+
+    let ak_props = vec![decl(&mut vm, "Tag", PropKind::Int)];
+    let ak_component = def_class(&mut vm, "Engine.AkComponent", object, ak_props);
+    let dle_props = vec![decl(&mut vm, "Tag", PropKind::Int)];
+    let dle_component = def_class(&mut vm, "Engine.DynamicLightEnvironmentComponent", object, dle_props);
+    let other_component = def_class(&mut vm, "Engine.OtherComponent", object, vec![]);
+
+    let f_clear_status = def_native(
+        &mut vm,
+        CLEAR_ALL_STATUS_EFFECTS,
+        status_comp,
+        &[("bInstant", PropKind::Bool, PropertyDecl::OPTIONAL)],
+        None,
+    );
+    let f_clear_overlay = def_native(
+        &mut vm,
+        CLEAR_POST_PROCESS_OVERLAY_QUEUE,
+        base_wpc,
+        &[("IndexToKeep", PropKind::Int, 0)],
+        None,
+    );
+    let f_play_cam = def_native(&mut vm, PLAY_CAMERA_ANIM, base_wpc, &[], None);
+    let f_stop_cam = def_native(
+        &mut vm,
+        STOP_CAMERA_ANIM,
+        base_wpc,
+        &[("bImmediate", PropKind::Bool, PropertyDecl::OPTIONAL)],
+        None,
+    );
+    let f_ctrl_local = def_native(&mut vm, CONTROLLER_IS_LOCAL, base_ctrl, &[], Some(PropKind::Bool));
+    let f_pc_local = def_native(
+        &mut vm,
+        PLAYER_CONTROLLER_IS_LOCAL,
+        base_pc,
+        &[],
+        Some(PropKind::Bool),
+    );
+    let f_stop_sounds = def_native(&mut vm, STOP_SOUNDS, base_wp, &[], None);
+    let f_set_collision = def_native(
+        &mut vm,
+        SET_COLLISION,
+        base_actor,
+        &[
+            ("bNewColActors", PropKind::Bool, PropertyDecl::OPTIONAL),
+            ("bNewBlockActors", PropKind::Bool, PropertyDecl::OPTIONAL),
+            ("bNewIgnoreEncroachers", PropKind::Bool, PropertyDecl::OPTIONAL),
+        ],
+        None,
+    );
+    let f_is_using_veh = def_native(
+        &mut vm,
+        IS_USING_VEHICLE_EX,
+        base_ctrl,
+        &[
+            ("bCheckDrivenVehicle", PropKind::Bool, PropertyDecl::OPTIONAL),
+            ("Vehicle", o.clone(), PropertyDecl::OUT),
+        ],
+        Some(PropKind::Bool),
+    );
+    let f_term_ragdoll = def_native(&mut vm, TERM_RAGDOLL, base_pawn, &[], Some(PropKind::Bool));
+    let f_set_loc = def_native(
+        &mut vm,
+        SET_LOCATION,
+        base_actor,
+        &[("NewLocation", PropKind::Struct(vector_sid), 0)],
+        Some(PropKind::Bool),
+    );
+    let f_no_fail_loc = def_native(
+        &mut vm,
+        NO_FAIL_SET_PAWN_LOCATION,
+        base_wpc,
+        &[("P", o.clone(), 0), ("Loc", PropKind::Struct(vector_sid), 0)],
+        Some(PropKind::Bool),
+    );
+    let f_set_rot = def_native(
+        &mut vm,
+        SET_ROTATION,
+        base_actor,
+        &[("NewRotation", PropKind::Struct(rotator_sid), 0)],
+        Some(PropKind::Bool),
+    );
+    let f_reset_ai = def_native(&mut vm, RESET_AI, base_gi, &[], None);
+    let f_mark_dles = def_native(&mut vm, MARK_DLES_FOR_UPDATE, base_wpp, &[], None);
+    let f_refresh_gear = def_native(&mut vm, REFRESH_GEAR_LIKENESS, base_wp, &[], None);
+    let f_set_hidden = def_native(
+        &mut vm,
+        SET_HIDDEN,
+        base_actor,
+        &[("bNewHidden", PropKind::Bool, 0)],
+        None,
+    );
+
+    register(&mut vm).unwrap();
+
+    Fx {
+        vm,
+        dir,
+        object,
+        actor: base_actor,
+        world_info,
+        game_info,
+        controller,
+        willow_player_controller,
+        willow_mind,
+        willow_player_pawn,
+        vehicle,
+        status_comp,
+        ak_component,
+        dle_component,
+        other_component,
+        vector_sid,
+        rotator_sid,
+        ongoing_sid,
+        overlay_sid,
+        holster_sid,
+        f_clear_status,
+        f_clear_overlay,
+        f_play_cam,
+        f_stop_cam,
+        f_ctrl_local,
+        f_pc_local,
+        f_stop_sounds,
+        f_set_collision,
+        f_is_using_veh,
+        f_term_ragdoll,
+        f_set_loc,
+        f_no_fail_loc,
+        f_set_rot,
+        f_reset_ai,
+        f_mark_dles,
+        f_refresh_gear,
+        f_set_hidden,
+    }
+}
+
+/// §7 item 1: `StatusEffectsComponent.ClearAllStatusEffects`
+#[test]
+fn clear_all_status_effects_empty_path_refusals_and_no_preflight_dispatch() {
+    let mut x = fx(ParityMode::Off);
+    // Spy on WillowGameInfo.GetSkillManager to prove preflight NEVER dispatches it.
+    let dispatched = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&dispatched);
+    let gsm = x.vm.find_function("WillowGame.WillowGameInfo.GetSkillManager").unwrap();
+    x.vm.register_native_for(
+        gsm,
+        Rc::new(move |_| {
+            flag.set(true);
+            Ok(Value::Object(None))
+        }),
+    )
+    .unwrap();
+
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let gi = make(&mut x.vm, x.game_info, "GI");
+    let mgr = make(&mut x.vm, x.object, "SkillMgr");
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    let comp = make(&mut x.vm, x.status_comp, "Comp");
+    set(&mut x.vm, wi, "Game", Value::Object(Some(gi))).unwrap();
+    set(&mut x.vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
+    set(&mut x.vm, comp, "Owner", Value::Object(Some(pawn))).unwrap();
+
+    // 1a. GlobalSkillManager None -> lazy creation refused write-free, GetSkillManager NOT dispatched.
+    let before = counters(&x.vm);
+    match x.vm.call(x.f_clear_status, Some(comp), vec![Value::Bool(true)]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead for lazy GlobalSkillManager, got {other:?}"),
+    }
+    assert!(!dispatched.get(), "GetSkillManager must not be dispatched during preflight");
+    assert_eq!(counters(&x.vm), before, "no writes");
+
+    // 1b. Resident GlobalSkillManager -> commits 7 zeroed OngoingEffectInfo structs and bStatusEffectsCleared=true.
+    set(&mut x.vm, gi, "GlobalSkillManager", Value::Object(Some(mgr))).unwrap();
+    x.vm.call(x.f_clear_status, Some(comp), vec![Value::Bool(true)]).unwrap();
+    assert!(!dispatched.get());
+    assert_eq!(get(&mut x.vm, comp, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
+    match get(&mut x.vm, comp, "OngoingEffects").unwrap() {
+        Some(Value::Array(items)) => {
+            assert_eq!(items.len(), ONGOING_EFFECT_SLOTS);
+            for item in items.iter() {
+                assert_eq!(item, &x.vm.space.classes.zero_value(&PropKind::Struct(x.ongoing_sid)));
+            }
+        }
+        other => panic!("expected 7 zeroed structs, got {other:?}"),
+    }
+
+    // 1c. No WillowPlayerController (Owner None) -> also succeeds.
+    let comp2 = make(&mut x.vm, x.status_comp, "Comp2");
+    x.vm.call(x.f_clear_status, Some(comp2), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, comp2, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
+
+    // 1d. Non-empty ActiveStatusEffects or non-None LastPrimaryStatusEffect -> NotRead, nothing written.
+    let comp3 = make(&mut x.vm, x.status_comp, "Comp3");
+    let eff = make(&mut x.vm, x.object, "Eff");
+    set(&mut x.vm, comp3, "ActiveStatusEffects", Value::array(vec![Value::Object(Some(eff))])).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp3), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    set(&mut x.vm, comp3, "ActiveStatusEffects", Value::array(vec![])).unwrap();
+    set(&mut x.vm, comp3, "LastPrimaryStatusEffect", Value::Object(Some(eff))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp3), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // 1e. Mistyped field -> VmError::Script, zero writes, GetSkillManager not dispatched.
+    let bad_props = vec![
+        decl(&mut x.vm, "ActiveEmitters", PropKind::Array(Box::new(PropKind::Int))),
+        decl(&mut x.vm, "ActiveEffectSounds", PropKind::Array(Box::new(PropKind::Int))),
+        decl(&mut x.vm, "ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Int))),
+        decl(&mut x.vm, "OngoingEffects", PropKind::Int), // mistyped!
+        decl(&mut x.vm, "bStatusEffectsCleared", PropKind::Bool),
+        decl(&mut x.vm, "LastPrimaryStatusEffect", PropKind::Object { class: x.object }),
+    ];
+    let bad_cls = def_class(&mut x.vm, "Test.BadStatusComp", x.object, bad_props);
+    let bad_comp = make(&mut x.vm, bad_cls, "BadComp");
+    let before = counters(&x.vm);
+    assert!(matches!(x.vm.call(x.f_clear_status, Some(bad_comp), vec![]), Err(VmError::Script { .. })));
+    assert_eq!(counters(&x.vm), before);
+    assert!(!dispatched.get());
+
+    // 1f. Unloaded Game on WorldInfo -> NotRead, zero writes/loads.
+    let comp4 = make(&mut x.vm, x.status_comp, "Comp4");
+    set(&mut x.vm, comp4, "Owner", Value::Object(Some(pawn))).unwrap();
+    let lazy_gi = x
+        .vm
+        .space
+        .alloc_stand_in(x.game_info, "LazyGI", Origin::Default { class: x.game_info })
+        .unwrap();
+    set(&mut x.vm, wi, "Game", Value::Object(Some(lazy_gi))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp4), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+}
+
+/// §7 item 3: `WillowPlayerController.ClearPostProcessOverlayQueue`
+#[test]
+fn clear_post_process_overlay_queue_edits_array_and_checks_type() {
+    let mut x = fx(ParityMode::Off);
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let item = |tag: i32| Value::structure(x.overlay_sid, vec![Value::Int(tag)]);
+
+    // -1 clears all.
+    set(&mut x.vm, wpc, "PostProcessOverlayList", Value::array(vec![item(10), item(20), item(30)])).unwrap();
+    x.vm.call(x.f_clear_overlay, Some(wpc), vec![Value::Int(-1)]).unwrap();
+    assert_eq!(get(&mut x.vm, wpc, "PostProcessOverlayList").unwrap(), Some(Value::array(vec![])));
+
+    // 1 on 3 entries leaves only former index 1 at index 0.
+    set(&mut x.vm, wpc, "PostProcessOverlayList", Value::array(vec![item(10), item(20), item(30)])).unwrap();
+    x.vm.call(x.f_clear_overlay, Some(wpc), vec![Value::Int(1)]).unwrap();
+    assert_eq!(
+        get(&mut x.vm, wpc, "PostProcessOverlayList").unwrap(),
+        Some(Value::array(vec![item(20)]))
+    );
+
+    // 0 on 3 entries leaves only index 0.
+    set(&mut x.vm, wpc, "PostProcessOverlayList", Value::array(vec![item(10), item(20), item(30)])).unwrap();
+    x.vm.call(x.f_clear_overlay, Some(wpc), vec![Value::Int(0)]).unwrap();
+    assert_eq!(
+        get(&mut x.vm, wpc, "PostProcessOverlayList").unwrap(),
+        Some(Value::array(vec![item(10)]))
+    );
+
+    // Non-struct array -> VmError::Script, nothing written.
+    let bad_props = vec![decl(&mut x.vm, "PostProcessOverlayList", PropKind::Array(Box::new(PropKind::Int)))];
+    let bad_cls = def_class(&mut x.vm, "Test.BadOverlayWPC", x.object, bad_props);
+    let bad_wpc = make(&mut x.vm, bad_cls, "BadWPC");
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_overlay, Some(bad_wpc), vec![Value::Int(-1)]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+}
+
+/// §7 item 4: `PlayCameraAnim` / `StopCameraAnim`
+#[test]
+fn play_and_stop_camera_anim_noop_when_none_and_refuse_when_active() {
+    let mut x = fx(ParityMode::Off);
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let before = counters(&x.vm);
+    x.vm.call(x.f_play_cam, Some(wpc), vec![]).unwrap();
+    x.vm.call(x.f_stop_cam, Some(wpc), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(counters(&x.vm), before);
+
+    let player = make(&mut x.vm, x.object, "CamPlayer");
+    set(&mut x.vm, wpc, "CameraAnimPlayer", Value::Object(Some(player))).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_play_cam, Some(wpc), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        x.vm.call(x.f_stop_cam, Some(wpc), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+}
+
+/// §7 item 5: `Controller.IsLocalController` / `PlayerController.IsLocalController`
+#[test]
+fn is_local_controller_handles_ai_standalone_and_networked_delegation() {
+    let mut x = fx(ParityMode::Off);
+    // Allow-listed in ow-behavior READ_ONLY_QUERIES.
+    assert!(ow_behavior::kernel::run::READ_ONLY_QUERIES.contains(&CONTROLLER_IS_LOCAL));
+    assert!(ow_behavior::kernel::run::READ_ONLY_QUERIES.contains(&PLAYER_CONTROLLER_IS_LOCAL));
+
+    // Plain Controller & WillowMind: always true (even without a WorldInfo).
+    let c = make(&mut x.vm, x.controller, "Ctrl");
+    let mind = make(&mut x.vm, x.willow_mind, "Mind");
+    assert_eq!(x.vm.call(x.f_ctrl_local, Some(c), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(x.vm.call(x.f_ctrl_local, Some(mind), vec![]).unwrap().ret, Value::Bool(true));
+
+    // WillowPlayerController standalone -> true.
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    set(&mut x.vm, wi, "NetMode", Value::Byte(0)).unwrap(); // NM_Standalone
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    set(&mut x.vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(true));
+
+    // Networked -> delegates to IsLocalPlayerController.
+    let is_local_flag = Rc::new(Cell::new(false));
+    let fl = Rc::clone(&is_local_flag);
+    let ilpc = x.vm.find_function("Engine.PlayerController.IsLocalPlayerController").unwrap();
+    x.vm.register_native_for(ilpc, Rc::new(move |_| Ok(Value::Bool(fl.get())))).unwrap();
+
+    set(&mut x.vm, wi, "NetMode", Value::Byte(3)).unwrap(); // NM_Client
+    assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(false));
+    is_local_flag.set(true);
+    assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(true));
+}
+
+/// §7 item 6: `WillowPawn.StopSounds` and `WillowPlayerPawn.MarkDLEsForUpdate`
+#[test]
+fn stop_sounds_and_mark_dles_follow_headless_presentation_setting() {
+    let mut x = fx(ParityMode::Off);
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    let other = make(&mut x.vm, x.other_component, "Other");
+    let ak = make(&mut x.vm, x.ak_component, "Ak");
+    let dle = make(&mut x.vm, x.dle_component, "DLE");
+
+    // Empty / non-matching Components -> no-op, no log.
+    x.vm.call(x.f_stop_sounds, Some(pawn), vec![]).unwrap();
+    x.vm.call(x.f_mark_dles, Some(pawn), vec![]).unwrap();
+    set(&mut x.vm, pawn, "Components", Value::array(vec![Value::Object(Some(other))])).unwrap();
+    x.vm.call(x.f_stop_sounds, Some(pawn), vec![]).unwrap();
+    x.vm.call(x.f_mark_dles, Some(pawn), vec![]).unwrap();
+    assert!(x.vm.log.is_empty());
+
+    // Unloaded component entry -> NotRead, zero loads.
+    let lazy = x
+        .vm
+        .space
+        .alloc_stand_in(x.ak_component, "LazyComp", Origin::Default { class: x.ak_component })
+        .unwrap();
+    set(&mut x.vm, pawn, "Components", Value::array(vec![Value::Object(Some(lazy))])).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_stop_sounds, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        x.vm.call(x.f_mark_dles, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Matching components with headless presentation OFF -> NotPorted.
+    set(
+        &mut x.vm,
+        pawn,
+        "Components",
+        Value::array(vec![Value::Object(Some(ak)), Value::Object(Some(dle))]),
+    )
+    .unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_stop_sounds, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert!(matches!(
+        x.vm.call(x.f_mark_dles, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+
+    // Headless presentation ON -> logged no-op.
+    enable_headless_presentation(&mut x.vm).unwrap();
+    assert!(matches!(enable_headless_presentation(&mut x.vm), Err(VmError::Registration { .. })));
+    x.vm.call(x.f_stop_sounds, Some(pawn), vec![]).unwrap();
+    x.vm.call(x.f_mark_dles, Some(pawn), vec![]).unwrap();
+    assert!(x.vm.log.iter().any(|l| l == STOP_SOUNDS_HEADLESS_LINE));
+    assert!(x.vm.log.iter().any(|l| l == MARK_DLES_HEADLESS_LINE));
+
+    // Reference refuses enabling headless presentation and binds nothing.
+    let mut r = fx(ParityMode::Reference);
+    assert!(matches!(enable_headless_presentation(&mut r.vm), Err(VmError::Registration { .. })));
+    assert!(!r.vm.is_bound(r.f_stop_sounds));
+    assert!(!r.vm.is_bound(r.f_mark_dles));
+}
+
+/// §7 item 7: `Actor.SetCollision`
+#[test]
+fn set_collision_handles_noop_block_toggle_event_and_collide_actors_refusal() {
+    let mut x = fx(ParityMode::Off);
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut x.vm, pawn, "bBlockActors", Value::Bool(true)).unwrap();
+    set(&mut x.vm, pawn, "bIgnoreEncroachers", Value::Bool(false)).unwrap();
+
+    // Hook CollisionChanged to verify when it runs.
+    let changed_calls = Rc::new(Cell::new(0u32));
+    let calls_flag = Rc::clone(&changed_calls);
+    let f_cc = x.vm.find_function("Engine.Actor.CollisionChanged").unwrap();
+    x.vm.register_native_for(
+        f_cc,
+        Rc::new(move |_| {
+            calls_flag.set(calls_flag.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    // No flag change (and omitted args) -> no-op, no event, bNetDirty still false.
+    let before = counters(&x.vm);
+    x.vm.call(x.f_set_collision, Some(pawn), vec![Value::Bool(true), Value::Bool(true), Value::Bool(false)])
+        .unwrap();
+    x.vm.call(x.f_set_collision, Some(pawn), vec![]).unwrap();
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(changed_calls.get(), 0);
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(false)));
+
+    // bBlockActors toggled with bCollideActors unchanged -> writes bBlockActors, raises CollisionChanged, sets bNetDirty.
+    x.vm.call(
+        x.f_set_collision,
+        Some(pawn),
+        vec![Value::Bool(true), Value::Bool(false), Value::Bool(true)],
+    )
+    .unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "bBlockActors").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(&mut x.vm, pawn, "bIgnoreEncroachers").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(changed_calls.get(), 1);
+
+    // bCollideActors changed -> NotRead, nothing written.
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_collision, Some(pawn), vec![Value::Bool(false), Value::Bool(true)]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(changed_calls.get(), 1);
+}
+
+/// §7 item 8: `Controller.IsUsingVehicleEx`
+#[test]
+fn is_using_vehicle_ex_checks_out_false_flag_and_driven_vehicle() {
+    let mut x = fx(ParityMode::Off);
+    let ctrl = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Maya");
+    let stale = make(&mut x.vm, x.vehicle, "StaleVeh");
+    set(&mut x.vm, ctrl, "Pawn", Value::Object(Some(pawn))).unwrap();
+
+    // bCheckDrivenVehicle == false: sets out Vehicle to None and returns false WITHOUT reading DrivenVehicle!
+    set(&mut x.vm, pawn, "DrivenVehicle", Value::Object(Some(stale))).unwrap();
+    let r = x
+        .vm
+        .call(x.f_is_using_veh, Some(ctrl), vec![Value::Bool(false), Value::Object(Some(stale))])
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(false));
+    assert_eq!(r.outs.get(1), Some(&Value::Object(None)));
+
+    // bCheckDrivenVehicle == true with DrivenVehicle non-None -> NotRead, no out write.
+    assert!(matches!(
+        x.vm.call(x.f_is_using_veh, Some(ctrl), vec![Value::Bool(true), Value::Object(Some(stale))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+
+    // bCheckDrivenVehicle == true with DrivenVehicle None -> sets out Vehicle to None and returns false.
+    set(&mut x.vm, pawn, "DrivenVehicle", Value::Object(None)).unwrap();
+    let r = x
+        .vm
+        .call(x.f_is_using_veh, Some(ctrl), vec![Value::Bool(true), Value::Object(Some(stale))])
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(false));
+    assert_eq!(r.outs.get(1), Some(&Value::Object(None)));
+
+    // Vehicle subclass pawn -> NotRead.
+    set(&mut x.vm, ctrl, "Pawn", Value::Object(Some(stale))).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_is_using_veh, Some(ctrl), vec![Value::Bool(false), Value::Object(None)]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+
+    // Non-out parameter failing NativeCall::check_out -> VmError::Script, nothing written.
+    let bad_fn = def_native(
+        &mut x.vm,
+        "Test.BadCtrl.IsUsingVehicleEx",
+        x.controller,
+        &[
+            ("bCheckDrivenVehicle", PropKind::Bool, 0),
+            ("Vehicle", PropKind::Object { class: x.object }, 0), // NOT out!
+        ],
+        Some(PropKind::Bool),
+    );
+    x.vm.register_native_for(bad_fn, Rc::new(is_using_vehicle_ex)).unwrap();
+    set(&mut x.vm, ctrl, "Pawn", Value::Object(None)).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(bad_fn, Some(ctrl), vec![Value::Bool(true), Value::Object(None)]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+}
+
+/// §7 item 9: `Pawn.TermRagdoll`
+#[test]
+fn term_ragdoll_returns_false_without_active_mesh_and_refuses_when_matching_collision() {
+    let mut x = fx(ParityMode::Off);
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    let mesh = make(&mut x.vm, x.other_component, "Mesh");
+    let cyl = make(&mut x.vm, x.other_component, "Cyl");
+
+    // Mesh None -> false, zero writes.
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_term_ragdoll, Some(pawn), vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(counters(&x.vm), before);
+
+    // Mesh != CollisionComponent -> false, zero writes.
+    set(&mut x.vm, pawn, "Mesh", Value::Object(Some(mesh))).unwrap();
+    set(&mut x.vm, pawn, "CollisionComponent", Value::Object(Some(cyl))).unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_term_ragdoll, Some(pawn), vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(counters(&x.vm), before);
+
+    // Mesh == CollisionComponent -> NotRead.
+    set(&mut x.vm, pawn, "CollisionComponent", Value::Object(Some(mesh))).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_term_ragdoll, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+
+    // bDeleteMe true -> false even if Mesh == CollisionComponent.
+    set(&mut x.vm, pawn, "bDeleteMe", Value::Bool(true)).unwrap();
+    assert_eq!(x.vm.call(x.f_term_ragdoll, Some(pawn), vec![]).unwrap().ret, Value::Bool(false));
+}
+
+/// §7 item 10: `Actor.SetLocation`, `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`
+#[test]
+fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_rules() {
+    let mut x = fx(ParityMode::Off);
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    actors.begin_play();
+    x.vm.add_service(actors).unwrap();
+
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    set(&mut x.vm, wpc, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+
+    // 10a. Static / immovable after play began -> false, zero writes.
+    set(&mut x.vm, pawn, "bStatic", Value::Bool(true)).unwrap();
+    let target_loc = vec_val(x.vector_sid, 10.0, 20.0, 30.0);
+    let target_rot = rot_val(x.rotator_sid, 0, 16384, 0);
+    let before = counters(&x.vm);
+    assert_eq!(
+        x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), target_loc.clone()])
+            .unwrap()
+            .ret,
+        Value::Bool(false)
+    );
+    assert_eq!(x.vm.call(x.f_set_rot, Some(pawn), vec![target_rot.clone()]).unwrap().ret, Value::Bool(false));
+    assert_eq!(counters(&x.vm), before);
+    set(&mut x.vm, pawn, "bStatic", Value::Bool(false)).unwrap();
+
+    // 10b. SetRotation with identical rotation -> true, zero writes.
+    let zero_rot = rot_val(x.rotator_sid, 0, 0, 0);
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_set_rot, Some(wpc), vec![zero_rot]).unwrap().ret, Value::Bool(true));
+    assert_eq!(counters(&x.vm), before);
+
+    // 10c. SetRotation on !bCollideActors controller -> writes Rotation, returns true, no headless log.
+    assert_eq!(x.vm.call(x.f_set_rot, Some(wpc), vec![target_rot.clone()]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(&mut x.vm, wpc, "Rotation").unwrap(), Some(target_rot.clone()));
+    assert!(x.vm.log.is_empty());
+
+    // 10d. NoFailSetPawnLocation on !bCollideActors unbased empty-Attached pawn -> writes bJustTeleported + Location.
+    assert_eq!(
+        x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), target_loc.clone()])
+            .unwrap()
+            .ret,
+        Value::Bool(true)
+    );
+    assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(target_loc.clone()));
+
+    // 10e. bCollideActors true with headless teleport OFF -> NotRead on both NoFailSetPawnLocation and SetRotation.
+    set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
+    let loc2 = vec_val(x.vector_sid, 40.0, 50.0, 60.0);
+    let rot2 = rot_val(x.rotator_sid, 100, 200, 300);
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), loc2.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        x.vm.call(x.f_set_rot, Some(pawn), vec![rot2.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // 10f. Headless teleport ON + NoLevel (holds_no_geometry == true) -> NoFailSetPawnLocation and SetRotation
+    // commit and log; Actor.SetLocation STILL refuses!
+    install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
+    enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+    assert_eq!(
+        x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), loc2.clone()])
+            .unwrap()
+            .ret,
+        Value::Bool(true)
+    );
+    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc2.clone()));
+    assert!(x.vm.log.iter().any(|l| l == NO_FAIL_TELEPORT_HEADLESS_LINE));
+    assert_eq!(x.vm.call(x.f_set_rot, Some(pawn), vec![rot2.clone()]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(&mut x.vm, pawn, "Rotation").unwrap(), Some(rot2.clone()));
+    assert!(x.vm.log.iter().any(|l| l == SET_ROTATION_HEADLESS_LINE));
+    // Actor.SetLocation refusal ALWAYS preserved even with headless teleport ON!
+    let loc3 = vec_val(x.vector_sid, 70.0, 80.0, 90.0);
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc3.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // 10g. Headless teleport ON + collision service WITH geometry -> BOTH NoFailSetPawnLocation and SetRotation refuse!
+    let mut g = fx(ParityMode::Off);
+    install_collision(&mut g.vm, Rc::new(WithGeometry)).unwrap();
+    enable_headless_no_geometry_teleport(&mut g.vm).unwrap();
+    let gwpc = make(&mut g.vm, g.willow_player_controller, "WPC");
+    let gpawn = make(&mut g.vm, g.willow_player_pawn, "Pawn");
+    set(&mut g.vm, gpawn, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut g.vm, gpawn, "bCollideActors", Value::Bool(true)).unwrap();
+    let gloc = vec_val(g.vector_sid, 1.0, 2.0, 3.0);
+    let grot = rot_val(g.rotator_sid, 1, 2, 3);
+    let before = counters(&g.vm);
+    assert!(matches!(
+        g.vm.call(g.f_no_fail_loc, Some(gwpc), vec![Value::Object(Some(gpawn)), gloc]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        g.vm.call(g.f_set_rot, Some(gpawn), vec![grot]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&g.vm), before);
+
+    // Reference refuses enabling headless teleport and binds none of the three.
+    let mut r = fx(ParityMode::Reference);
+    assert!(matches!(enable_headless_no_geometry_teleport(&mut r.vm), Err(VmError::Registration { .. })));
+    assert!(!r.vm.is_bound(r.f_set_loc));
+    assert!(!r.vm.is_bound(r.f_no_fail_loc));
+    assert!(!r.vm.is_bound(r.f_set_rot));
+}
+
+/// §7 item 11: `WillowGameInfo.ResetAI`
+#[test]
+fn reset_ai_checks_registered_ai_list_directly_without_scanning_live_actors() {
+    let mut x = fx(ParityMode::Off);
+    let gi = make(&mut x.vm, x.game_info, "GI");
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let mind = make(&mut x.vm, x.willow_mind, "LiveMind");
+    // Place a live WillowMind actor in Actors::list() to prove ResetAI does NOT substitute a live-actor scan.
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    actors.place(mind).unwrap();
+    x.vm.add_service(actors).unwrap();
+
+    // No AI context service -> no-op.
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+
+    // Empty registered AI list -> no-op.
+    let reg = ai_registry(&mut x.vm).unwrap();
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+
+    // Non-empty registered AI list -> typed NotRead.
+    reg.borrow_mut().register_ai(mind);
+    assert!(matches!(
+        x.vm.call(x.f_reset_ai, Some(gi), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+}
+
+/// §7 item 12: `WillowPawn.RefreshPawnGearLikenessComponents`
+#[test]
+fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_mesh() {
+    let mut x = fx(ParityMode::Off);
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    set(&mut x.vm, pawn, "HolsteredWeaponSlotUsed", Value::Byte(2)).unwrap();
+    set(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots", Value::Byte(3)).unwrap();
+
+    // Empty inventory, mesh, and slots -> zeroes both byte counters.
+    x.vm.call(x.f_refresh_gear, Some(pawn), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(0)));
+    assert_eq!(get(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots").unwrap(), Some(Value::Byte(0)));
+
+    // Non-None Mesh -> NotRead, counters untouched.
+    set(&mut x.vm, pawn, "HolsteredWeaponSlotUsed", Value::Byte(1)).unwrap();
+    let mesh = make(&mut x.vm, x.other_component, "Mesh");
+    set(&mut x.vm, pawn, "Mesh", Value::Object(Some(mesh))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(1)));
+
+    // Active holstered display slot -> NotRead, counters untouched.
+    set(&mut x.vm, pawn, "Mesh", Value::Object(None)).unwrap();
+    let p_disp = x.vm.space.prop(x.willow_player_pawn, "HolsteredWeaponDisplaySlots").unwrap();
+    let active_slot = Value::structure(x.holster_sid, vec![Value::Object(None), Value::Byte(1)]);
+    x.vm.space.write(pawn, PropAddr::element(p_disp, 1), active_slot).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+}
+
+/// §7 item 13: `Actor.SetHidden`
+#[test]
+fn set_hidden_handles_noop_empty_components_and_headless_presentation_setting() {
+    let mut x = fx(ParityMode::Off);
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+
+    // Unchanged -> no-op, zero writes.
+    let before = counters(&x.vm);
+    x.vm.call(x.f_set_hidden, Some(pawn), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(false)));
+
+    // Changed with empty Components -> writes bHidden and bNetDirty, no log.
+    x.vm.call(x.f_set_hidden, Some(pawn), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "bHidden").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(true)));
+    assert!(x.vm.log.is_empty());
+
+    // Changed with non-empty Components and headless presentation OFF -> NotPorted BEFORE any write.
+    let comp = make(&mut x.vm, x.other_component, "Comp");
+    set(&mut x.vm, pawn, "bNetDirty", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "Components", Value::array(vec![Value::Object(Some(comp))])).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_hidden, Some(pawn), vec![Value::Bool(false)]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, pawn, "bHidden").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(false)));
+
+    // Headless presentation ON -> commits BOTH bHidden and bNetDirty and logs harness input.
+    enable_headless_presentation(&mut x.vm).unwrap();
+    x.vm.call(x.f_set_hidden, Some(pawn), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "bHidden").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(true)));
+    assert!(x.vm.log.iter().any(|l| l == SET_HIDDEN_HEADLESS_LINE));
+
+    // Reference unchanged.
+    let r = fx(ParityMode::Reference);
+    assert!(!r.vm.is_bound(r.f_set_hidden));
+}

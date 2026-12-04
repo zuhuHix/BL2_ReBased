@@ -254,8 +254,9 @@ fn unresolved_natives_refuse_by_kind_and_the_player_ragdoll_is_presented() {
     );
     super::register(&mut e.vm).unwrap();
     let c = make(&mut e.vm, e.controller, "Controller_1");
-    let err = e.vm.call(local, Some(c), vec![]).unwrap_err();
-    assert!(not_read(&err), "{err:?}");
+    // Controller.IsLocalController now has its read rule (lane IMPL-LINK14-BLEED-NATIVES, `crate::bleed_natives`):
+    // non-PlayerController always returns true.
+    assert_eq!(e.vm.call(local, Some(c), vec![]).unwrap().ret, Value::Bool(true));
     let p = make(&mut e.vm, e.player_pawn, "Maya_1");
     // The shared Off implementation (lane IMPL-ACTOR-TRACE), not the bare layer-absent refusal it replaced: this toy
     // declaration has no parameters, so it refuses on the missing TraceEnd before any layer is asked. Its own tests
@@ -263,8 +264,10 @@ fn unresolved_natives_refuse_by_kind_and_the_player_ragdoll_is_presented() {
     let err = e.vm.call(trace, Some(p), vec![]).unwrap_err();
     assert!(kind(&err).is_none(), "not a NotYet: {err:?}");
     assert_eq!(e.vm.call(ragdoll, Some(p), vec![]).unwrap().ret, Value::Bool(true));
+    // ClearAllStatusEffects now has its read rule (lane IMPL-LINK14-BLEED-NATIVES): a bare Object lacks its fields,
+    // so it refuses with the rule's own script error rather than the old placeholder's NotRead.
     let comp = make(&mut e.vm, e.object, "Effects_2");
-    assert!(not_read(&e.vm.call(clear, Some(comp), vec![Value::Bool(false)]).unwrap_err()));
+    assert!(matches!(e.vm.call(clear, Some(comp), vec![Value::Bool(false)]), Err(VmError::Script { .. })));
 }
 
 /// Section 3.5.
@@ -358,6 +361,11 @@ fn the_vehicle_test_and_the_dialog_stop() {
     assert_eq!(e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap().ret, Value::Bool(false));
     let p = make(&mut e.vm, e.pawn, "Pawn_5");
     set(&mut e.vm, c, "Pawn", Value::Object(Some(p))).unwrap();
+    // IsUsingVehicleEx now reads Pawn's vehicle virtual (None on Engine.Pawn) and DrivenVehicle (None -> false;
+    // lane IMPL-LINK14-BLEED-NATIVES). Setting DrivenVehicle non-None still refuses NotRead.
+    assert_eq!(e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap().ret, Value::Bool(false));
+    let veh = make(&mut e.vm, e.pawn, "Veh_5");
+    set(&mut e.vm, p, "DrivenVehicle", Value::Object(Some(veh))).unwrap();
     assert!(not_read(&e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap_err()));
     let d = make(&mut e.vm, e.dialog, "Dialog_0");
     let none = e.vm.space.names.intern("None");
@@ -495,7 +503,8 @@ fn the_out_vehicle_the_half_line_and_the_named_kinds() {
         matches!(e.vm.call(stance, Some(p), vec![]), Err(VmError::Script { .. })),
         "SetDefaultStance"
     );
-    assert!(not_read(&e.vm.call(hidden, Some(p), vec![Value::Bool(true)]).unwrap_err()), "SetHidden");
+    // SetHidden now has its rule (`crate::bleed_natives`): this toy pawn lacks bHidden/bNetDirty/Components -> Script.
+    assert!(matches!(e.vm.call(hidden, Some(p), vec![Value::Bool(true)]), Err(VmError::Script { .. })), "SetHidden");
 }
 
 /// Hub ruling R3 (review of #504, NATIVE_MISSION_TEXT_LIST.md section 6): the revived and killed events share the
