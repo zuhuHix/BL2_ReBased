@@ -15,12 +15,13 @@ unchanged. `ow-behavior`, `ow-world`, `damage.rs`, `shield_stage.rs`, `run.rs`, 
       `Dialog`), while keeping unknown subclasses refused as `NotRead`.
     - Bound `WillowAIComponent.HoldPhaseLock`, `ReleasePhaseLock`, and `HeadLookOnHold` in Off with load-free,
       write-free preflight and strict scalar (`array_dim == 1`) array checks.
-  - **`Pawn.IsAliveAndWell` and `ITargetable` Phaselock targeting queries (`phaselock_target.rs`, wired from
-    `go_down.rs`):**
+  - **`Pawn.IsAliveAndWell` (wired from `go_down.rs` and shared with `ow-skills`) and standalone `ITargetable`
+    Phaselock targeting helper queries (`phaselock_target.rs`, no production caller yet):**
     - `is_alive_and_well`: `!bDeleteMe && !bIsInjured && !bIsDead`, ignoring `HealthPool`, across `Pawn`,
-      `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` (binds the four subclass keys in `go_down.rs`
-      so `ow-skills`'s `Engine.Pawn.IsAliveAndWell` has zero shadow in `pack_wiring_tests`, with a standalone helper
-      for combat-only VMs).
+      `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` (one single strict, load-free owner
+      `ow_combat::phaselock_target::alive_native` bound on `Engine.Pawn.IsAliveAndWell` from `go_down.rs` and shared by
+      `ow-skills::action_skill::special_move` so combined, combat-only, and Phaselock-only worlds all run the exact
+      same load-free body).
     - `is_auto_aim_target`: checks `bAutoAimTarget` (plus `!bHidden` on `WillowAIPawn`) and refuses `NotRead` when
       `DrivenVehicle` is non-None.
     - `is_targetable(bIgnoreCloak)`: on `WillowAIPawn`, walks `BodyClass` along `AnimationParentBody` while
@@ -40,3 +41,16 @@ unchanged. `ow-behavior`, `ow-world`, `damage.rs`, `shield_stage.rs`, `run.rs`, 
 - **Tests:** synthetic unit tests in `phaselock_target_tests.rs` and `holds/tests.rs`.
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Review r1 (#842):** updated `HoldPhaseLock` and `ReleasePhaseLock` in `holds.rs` to operate on `array<AIHoldData>`
+  (`HoldName`, `Tag`) matching `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md:64`, using `c.has(0)` / `c.has(1)` to reject
+  omitted arguments distinctly from explicit `None`; unified `Engine.Pawn.IsAliveAndWell` onto one strict, load-free
+  implementation (`ow_combat::phaselock_target::alive_native`) bound from `go_down.rs` and shared by
+  `ow-skills::action_skill::special_move`; shared load-free, resident, scalar (`array_dim == 1`), exact-class
+  `typed_hold_query_off` across all five Off typed hold queries (`Movement`, `Demigod`, `God`, `Dialog`, and
+  `TargetOnHold` in `ow-ai`); moved non-`None` `DrivenVehicle` -> `NotRead` ahead of hidden / `!bAutoAimTarget` checks
+  in `is_auto_aim_target`; guarded `is_targetable` cloak reads behind `!bIgnoreCloak` and `bCloakUseParentData` and
+  returned `NotRead` (`CLOAK_MISSING_FIELD`) on missing cloak fields per `#839` section 5.2; restricted
+  `HeadlessTargetBoundsHarness` (`set_headless_mesh_bounds` and `set_headless_auto_aim_range_override`) strictly to
+  `Mesh == None` (unattached mesh) with strict scalar (`array_dim == 1`) nested field validation; and clarified above
+  that the five `ITargetable` queries are standalone helpers. Reference remains unchanged; every rule stays UNVERIFIED
+  in the running game.

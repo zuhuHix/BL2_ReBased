@@ -97,6 +97,8 @@ fn engine() -> Vec<u8> {
     ]);
     // Lane FIX-IS-PLAYER-PAWN-AND-UNBOUND-KEYS: the arms' attach, which the combat world now binds itself.
     native_with(&mut t, actor, "AttachComponent", &[("Object", "NewComponent", 0, object)]);
+    let pawn = t.class("Pawn", actor);
+    native_with(&mut t, pawn, "IsAliveAndWell", &[]);
     let effect = t.class("AttributeEffect", object);
     script_function(&mut t, effect, "ApplyAttributeEffects");
     let attribute = t.class("AttributeDefinitionBase", object);
@@ -157,6 +159,7 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
         ow_inventory::equip::natives::ADD_MODIFIER,
         ow_inventory::equip::natives::ADD_MODIFIER,
         super::super::ACTOR_TRACE_KEY,
+        super::super::PAWN_IS_ALIVE_AND_WELL_KEY,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
     ];

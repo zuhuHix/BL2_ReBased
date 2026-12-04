@@ -1186,12 +1186,20 @@ pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     let trace = s.key == ACTOR_TRACE_KEY
         && file(s.bound_by, "ow-combat/src/go_down.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
-    wrappers || combat_resolve || combat_add || trace
+    let alive = s.key == PAWN_IS_ALIVE_AND_WELL_KEY
+        && file(s.bound_by, "ow-combat/src/phaselock_target.rs")
+        && file(s.checked_by, "ow-skills/src/action_skill/special_move.rs");
+    wrappers || combat_resolve || combat_add || trace || alive
 }
 
 /// `Actor.Trace`'s native key, as the shadow audit records it.
 #[cfg(test)]
 pub(crate) const ACTOR_TRACE_KEY: &str = "Actor.Trace(vector,vector,vector,vector,bool,vector,tracehitinfo,int,bool,object)";
+
+/// `Pawn.IsAliveAndWell`'s native key, as the shadow audit records it (single implementation in
+/// `ow_combat::phaselock_target::alive_native`, bound by `ow-combat` and shared by `ow-skills`).
+#[cfg(test)]
+pub(crate) const PAWN_IS_ALIVE_AND_WELL_KEY: &str = "Pawn.IsAliveAndWell()";
 
 #[cfg(test)]
 mod tests;
