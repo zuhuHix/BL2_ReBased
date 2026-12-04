@@ -46,6 +46,14 @@ use crate::links34_tail::{boolean, finite, float, resident};
 
 /// The record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_LINKS_3_4_TAIL.md (section 9); NATIVE_DAMAGE_DEATH.md stages 10 and 15";
+/// The interface stage 15 requires on the victim (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2.1).
+pub const PROTECTION_TIMER_INTERFACE: &str = "WillowGame.IProtectionTimer";
+/// The player pawn class whose interface tables [`resolve_player_pawn_tables`] resolves at set-up.
+pub const PLAYER_PAWN_CLASS: &str = "WillowGame.WillowPlayerPawn";
+/// Harness log prefix for [`resolve_player_pawn_tables`].
+pub const PLAYER_PAWN_TABLES_INPUT: &str = "harness input: stage 15 interface tables";
+pub const PROTECTION_INTERFACE_UNRESOLVED: &str =
+    "AdjustDamage stage 15: the victim's IProtectionTimer interface table is not resolved (resolving it is a load)";
 pub const NOTIFY: &str = "AdjustDamage stage 10: a player instigator's damage-number notification (and the shield-penetration roll)";
 pub const DEPLETED: &str = "AdjustDamage stage 10: the shield-depleted handler (OnShieldDepleted)";
 pub const TRACKER: &str =
@@ -250,6 +258,49 @@ pub struct ProtectionPlan {
     pub(crate) start: Option<crate::protection_timer::PreparedProtectionStart>,
 }
 
+/// Set-up step for stage 15's read-only `IProtectionTimer` check (review r2 of #837): loads
+/// [`PROTECTION_TIMER_INTERFACE`] if present and resolves [`PLAYER_PAWN_CLASS`]'s interface-table entries
+/// ([`Vm::resolve_interface_tables`], a load), logged as an UNVERIFIED harness input. Off only.
+pub fn resolve_player_pawn_tables(vm: &mut Vm) -> Result<usize, VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Ok(0);
+    }
+    let _ = vm.find_class_if_present(PROTECTION_TIMER_INTERFACE)?;
+    let Some(class) = vm.find_class_if_present(PLAYER_PAWN_CLASS)? else {
+        vm.log.push(format!("{PLAYER_PAWN_TABLES_INPUT} ({PLAYER_PAWN_CLASS}): the class is not loaded, nothing resolved"));
+        return Ok(0);
+    };
+    let n = vm.resolve_interface_tables(class);
+    let left = vm.unresolved_interface_entries(class);
+    vm.log.push(format!(
+        "{PLAYER_PAWN_TABLES_INPUT} ({PLAYER_PAWN_CLASS}): {n} entries resolved at set-up, {left} left unresolved (a load; \
+         UNVERIFIED stand-in for the game having them resolved)"
+    ));
+    Ok(n)
+}
+
+/// Stage 15's victim guards (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2.1, review r2 of #837):
+/// resident `WillowGame.WillowPawn` (`DamagedWillowPawn` non-None) whose class resolves `WillowGame.IProtectionTimer`
+/// via [`Vm::implements_read_only`] without loading. An unresolved interface-table entry on the victim's chain is
+/// refused as `NotRead`.
+pub(crate) fn has_protection_timer_victim(vm: &Vm, victim: ObjRef) -> Result<bool, VmError> {
+    resident(vm, victim)?;
+    if !is_a(vm, victim, "WillowGame.WillowPawn")? {
+        return Ok(false);
+    }
+    let class = vm.space.heap.get(victim)?.class;
+    let Some(iface) = vm.space.classes.by_path(PROTECTION_TIMER_INTERFACE) else {
+        if vm.unresolved_interface_entries(class) > 0 {
+            return Err(NotYet::not_read(PROTECTION_INTERFACE_UNRESOLVED, RECORD).into());
+        }
+        return Ok(false);
+    };
+    match vm.implements_read_only(class, iface)? {
+        Some(yes) => Ok(yes),
+        None => Err(NotYet::not_read(PROTECTION_INTERFACE_UNRESOLVED, RECORD).into()),
+    }
+}
+
 fn stage15_scalar_float(vm: &Vm, o: ObjRef, name: &str) -> Result<f32, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
@@ -263,52 +314,44 @@ fn stage15_scalar_float(vm: &Vm, o: ObjRef, name: &str) -> Result<f32, VmError> 
     }
 }
 
-fn stage15_scalar_bool(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
-    match vm.space.classes.decl(p) {
-        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
-        other => return Err(bad(WHAT, format!("{name} is declared as {other:?}, not a scalar bool"))),
-    }
-    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
-        Value::Bool(b) => Ok(*b),
-        other => Err(bad(WHAT, format!("{name} holds {}, not a bool", other.kind_name()))),
-    }
-}
-
 fn clamp_protection_damage(damage: f32, health: f32, floor: f32) -> Result<f32, VmError> {
     let cap = finite(WHAT, "the capped damage", health - floor)?;
     let clamped = if damage < cap { damage } else { cap };
     Ok(if clamped <= 0.0 { 0.0 } else { clamped })
 }
 
-/// Stage 15's preflight (write-free, load-free, RNG-free; `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2, review r1
-/// of #837): when `!bIsProtectionTimerActive`, prepares `EnableProtectionTimer` iff `cutoff > 1.0`, pre-hit
-/// `health >= cutoff`, and post-hit `health - damage < cutoff` (`cutoff = max_health * ProtectionTimerThreshold`).
-/// When already active, clamps `damage` to `max(0.0, min(damage, health - floor))`.
+/// Stage 15's preflight (write-free, load-free, RNG-free; `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2, reviews
+/// r1 and r2 of #837): requires a resident `WillowGame.WillowPawn` implementing `WillowGame.IProtectionTimer`. Checks
+/// `IsProtectionTimerActive` BEFORE touching `GlobalsDefinition` or any arming field so an already-active timer clamps
+/// using only health and `MinimumHealthMaintainedByProtectionTimer`. When inactive, reads `GlobalsDefinition` and
+/// `ProtectionTimerThreshold` and prepares `EnableProtectionTimer` iff `f64::from(max_health) * f64::from(threshold) > 1.0`,
+/// pre-hit `health >= cutoff`, and post-hit `health - damage < cutoff` (`cutoff = max_health * threshold`, finite).
 pub fn plan_protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_health: f32) -> Result<ProtectionPlan, VmError> {
-    if !is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
+    if !has_protection_timer_victim(vm, victim)? {
         return Ok(ProtectionPlan { damage, start: None });
     }
     let damage = finite(WHAT, "the damage", damage)?;
     let health = finite(WHAT, "the victim's health", health)?;
     let max_health = finite(WHAT, "the victim's maximum health", max_health)?;
+    if crate::protection_timer::is_protection_timer_active(vm, victim)? {
+        let floor = finite(
+            WHAT,
+            "MinimumHealthMaintainedByProtectionTimer",
+            crate::protection_timer::minimum_health_maintained(vm, victim)?,
+        )?;
+        let clamped = clamp_protection_damage(damage, health, floor)?;
+        return Ok(ProtectionPlan { damage: clamped, start: None });
+    }
     let definition = globals_definition(vm)?;
     let threshold = stage15_scalar_float(vm, definition, "ProtectionTimerThreshold")?;
-    stage15_scalar_float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct")?;
-    stage15_scalar_float(vm, definition, "ProtectionTimerDurationInSeconds")?;
+    let cutoff_f64 = f64::from(max_health) * f64::from(threshold);
+    let cutoff = finite(WHAT, "the protection timer threshold health", max_health * threshold)?;
     let remaining = finite(WHAT, "the post-hit health", health - damage)?;
-    if !stage15_scalar_bool(vm, victim, "bIsProtectionTimerActive")? {
-        let cutoff = finite(WHAT, "the protection timer threshold health", max_health * threshold)?;
-        if cutoff > 1.0 && health >= cutoff && remaining < cutoff {
-            let start = crate::protection_timer::preflight_enable_with_health(vm, victim, definition, health, max_health, WHAT)?;
-            return Ok(ProtectionPlan { damage, start: Some(start) });
-        }
-        return Ok(ProtectionPlan { damage, start: None });
+    if cutoff_f64 > 1.0 && health >= cutoff && remaining < cutoff {
+        let start = crate::protection_timer::preflight_enable_with_health(vm, victim, definition, health, max_health, WHAT)?;
+        return Ok(ProtectionPlan { damage, start: Some(start) });
     }
-    let floor = stage15_scalar_float(vm, victim, "MinimumHealthMaintainedByProtectionTimer")?;
-    let clamped = clamp_protection_damage(damage, health, floor)?;
-    Ok(ProtectionPlan { damage: clamped, start: None })
+    Ok(ProtectionPlan { damage, start: None })
 }
 
 /// Dry-runs stage 15's pending `EnableProtectionTimer` commit before any stage commits.

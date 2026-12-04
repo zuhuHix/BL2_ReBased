@@ -740,6 +740,7 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // tables resolved at set-up, and the hub's ruling of 2026-12-04 on the down telemetry call's no-op stand-in
         // (each a logged UNVERIFIED harness input).
         ow_combat::links5_13_14::resolve_mind_tables(&mut world.vm)?;
+        ow_combat::shield_stage::resolve_player_pawn_tables(&mut world.vm)?;
         ow_combat::links5_13_14::enable_down_telemetry_no_op(&mut world.vm)?;
         // Lane IMPL-PLAYER-PAWN-FLAG: the player set-up's Pawn, deferred until #805's three natives, is on (UNVERIFIED;
         // it logs its own set-up line).

@@ -1322,7 +1322,7 @@ pub fn willow_game() -> Vec<u8> {
             Some(a)
         },
     );
-    let player_pawn = w.cls("WillowPlayerPawn", pawn);
+    let player_pawn = w.cls("WillowPlayerPawn", willow_pawn);
     w.function(
         player_pawn,
         "TakeDamage",

@@ -45,11 +45,13 @@ fn world() -> (Vm, ObjRef, ObjRef, ObjRef) {
     let o = PropKind::Object { class: object };
     let actor_props = vec![decl(&mut vm, "bStatic", PropKind::Bool)];
     let actor = vm.space.classes.define("Engine.Actor", Some(object), actor_props).unwrap();
+    let wpawn = vm.space.classes.define("WillowGame.WillowPawn", Some(actor), vec![]).unwrap();
+    let iprot = vm.space.classes.define("WillowGame.IProtectionTimer", Some(wpawn), vec![]).unwrap();
     let props = vec![
         decl(&mut vm, "bIsProtectionTimerActive", PropKind::Bool),
         decl(&mut vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
     ];
-    vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(actor), props).unwrap();
+    vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(iprot), props).unwrap();
     let mut props = Vec::new();
     for f in ["ProtectionTimerThreshold", "ProtectionTimerMaintainedMaxHealthPct", "ProtectionTimerDurationInSeconds"] {
         props.push(decl(&mut vm, f, PropKind::Float));
@@ -129,11 +131,14 @@ fn the_protection_timer_s_start_arms_and_an_active_timer_keeps_the_floor() {
     assert_eq!(get(&vm, static_pawn, "bIsProtectionTimerActive"), Value::Bool(true));
     assert!(!timers.borrow().is_active(static_pawn, cb, static_pawn));
 
-    // Not a player pawn: unchanged.
+    // Not a WillowPawn / no IProtectionTimer: unchanged.
     let other = make(&mut vm, "Engine.Actor");
     assert_eq!(protection(&mut vm, other, 60.0, 50.0, 200.0).unwrap(), 60.0);
-    // No globals definition: NotRead.
+    // Review r2 of #837 (finding 3): an already-active timer clamps without reading GlobalsDefinition!
     set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(None));
+    assert_eq!(protection(&mut vm, pawn, 60.0, 50.0, 200.0).unwrap(), 30.0);
+    // With timer inactive and no globals definition: NotRead.
+    set(&mut vm, pawn, "bIsProtectionTimerActive", Value::Bool(false));
     assert!(matches!(protection(&mut vm, pawn, 10.0, 150.0, 200.0), Err(VmError::NotYet(_))));
 }
 
@@ -184,11 +189,12 @@ fn adjust_damage_stage15_arms_protection_timer_clamps_and_expires() {
             decl(&mut vm, "PlayerAvertDeathChance", PropKind::Float),
         ];
         let wpawn = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn_cls), wpawn_props).unwrap();
+        let iprot = vm.space.classes.define("WillowGame.IProtectionTimer", Some(wpawn), vec![]).unwrap();
         let wplayer_props = vec![
             decl(&mut vm, "bIsProtectionTimerActive", PropKind::Bool),
             decl(&mut vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
         ];
-        let wplayer = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(wpawn), wplayer_props).unwrap();
+        let wplayer = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(iprot), wplayer_props).unwrap();
         let init_props = vec![
             decl(&mut vm, "BaseValueConstant", PropKind::Float),
             decl(&mut vm, "BaseValueAttribute", o.clone()),
@@ -597,7 +603,31 @@ fn stage15_arming_boundaries_and_fixed_array_declarations() {
     let _ = protection(&mut vm, pawn, 1.0, 100.0, 200.0).unwrap();
     assert_eq!(get(&vm, pawn, "bIsProtectionTimerActive"), Value::Bool(true));
 
+    // Review r2 of #837 (finding 2): extended-precision `cutoff > 1.0` boundary!
+    // `(1 + f32::EPSILON) * (1 - f32::EPSILON / 2)` exceeds 1.0 in f64 (`1 + 2^-24 - 2^-47`) while rounding to 1.0 in
+    // f32, so `cutoff_f64 > 1.0` is true and `cutoff_f32 == 1.0`: pre-hit health 1.0 >= 1.0, post-hit 0.5 < 1.0 ARMS!
+    let (mut bvm, _, bdef, bpawn) = world();
+    let max_h = 1.0_f32 + f32::EPSILON;
+    let thresh = 1.0_f32 - f32::EPSILON / 2.0;
+    assert_eq!(max_h * thresh, 1.0_f32, "f32 product rounds to 1.0");
+    assert!(f64::from(max_h) * f64::from(thresh) > 1.0_f64, "extended-precision product exceeds 1.0");
+    set(&mut bvm, bdef, "ProtectionTimerThreshold", Value::Float(thresh));
+    let _ = protection(&mut bvm, bpawn, 0.5, 1.0, max_h).unwrap();
+    assert_eq!(get(&bvm, bpawn, "bIsProtectionTimerActive"), Value::Bool(true));
+
+    // Review r2 of #837 (finding 3): already-active timer clamps without touching GlobalsDefinition or arming fields
+    // (missing/cold definition AND malformed duration/threshold still clamp cleanly).
+    let (mut avm, aglobals, adef, apawn) = world();
+    set(&mut avm, apawn, "bIsProtectionTimerActive", Value::Bool(true));
+    set(&mut avm, apawn, "MinimumHealthMaintainedByProtectionTimer", Value::Float(15.0));
+    set(&mut avm, adef, "ProtectionTimerDurationInSeconds", Value::Float(f32::NAN));
+    set(&mut avm, adef, "ProtectionTimerThreshold", Value::Float(f32::NAN));
+    assert_eq!(protection(&mut avm, apawn, 50.0, 40.0, 200.0).unwrap(), 25.0);
+    set(&mut avm, aglobals, "TheGlobalsDefinition", Value::Object(None));
+    assert_eq!(protection(&mut avm, apawn, 50.0, 40.0, 200.0).unwrap(), 25.0);
+
     // Strict scalar checks (array_dim == 2 rejected as VmError::Script on all 3 definition fields and both pawn fields).
+    set(&mut vm, pawn, "bIsProtectionTimerActive", Value::Bool(false));
     let object = vm.space.classes.by_path("Core.Object").unwrap();
     let actor = vm.space.classes.by_path("Engine.Actor").unwrap();
     for bad_field in [
@@ -620,8 +650,11 @@ fn stage15_arming_boundaries_and_fixed_array_declarations() {
         let cname = format!("Test.ArrDef_{bad_field}");
         vm.space.classes.define(&cname, Some(object), props).unwrap();
         let bad_def = make(&mut vm, &cname);
+        if bad_field != "ProtectionTimerThreshold" {
+            set(&mut vm, bad_def, "ProtectionTimerThreshold", Value::Float(0.5));
+        }
         set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(bad_def)));
-        assert!(matches!(protection(&mut vm, pawn, 10.0, 150.0, 200.0), Err(VmError::Script { .. })), "{bad_field}");
+        assert!(matches!(protection(&mut vm, pawn, 60.0, 150.0, 200.0), Err(VmError::Script { .. })), "{bad_field}");
     }
 
     // Fixed-array pawn fields (`bIsProtectionTimerActive[2]` and `MinimumHealthMaintainedByProtectionTimer[2]`).
@@ -890,4 +923,137 @@ fn a_mistyped_protection_field_is_a_data_error() {
     assert!(matches!(protection(&mut vm, pawn, f32::NAN, 150.0, 200.0), Err(VmError::Script { .. })));
     set(&mut vm, def, "ProtectionTimerThreshold", Value::Float(f32::INFINITY));
     assert!(matches!(protection(&mut vm, pawn, 10.0, 150.0, 200.0), Err(VmError::Script { .. })));
+}
+
+/// Review r2 of #837 (finding 1): stage 15 requires BOTH a resolved `WillowGame.IProtectionTimer` interface
+/// (`Vm::implements_read_only`, load-free) AND a `WillowGame.WillowPawn` (`DamagedWillowPawn`).
+#[test]
+fn stage15_requires_resolved_iprotection_timer_and_willow_pawn() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_core::PackageName;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    const INTERFACE: u32 = 2 | 0x4000;
+
+    fn real_class(t: &mut ScriptToy, name: &str, super_ref: i32, within: i32, flags: u32, table: &[i32]) -> i32 {
+        let at = t.p.next_export();
+        let spec = ClassBodySpec {
+            flags,
+            interfaces: table.iter().map(|&c| (c, 0)).collect(),
+            ..ClassBodySpec::new(super_ref, within, at + 1)
+        };
+        let body = class_body(&mut t.p, &spec);
+        let mut export = Export::new(0, name, body);
+        export.super_ = super_ref;
+        assert_eq!(t.p.add_export_with(export), at);
+        let mut default = ints(&[0]);
+        default.extend_from_slice(&t.none);
+        t.p.add_export_with(Export::new(at, &format!("Default__{name}"), default));
+        at
+    }
+
+    fn build_pkg(tag: &str, player_has_iface: bool) -> (Vm, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-stage15-iface-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut t = ScriptToy::with_imports(&["Class", "BoolProperty", "FloatProperty", "ObjectProperty"]);
+        let object = real_class(&mut t, "Object", 0, 1, 2, &[]);
+        let actor = real_class(&mut t, "Actor", object, object, 2, &[]);
+        t.prop("Bool", actor, "bStatic", 0, 0);
+        let iprot = real_class(&mut t, "IProtectionTimer", object, object, INTERFACE, &[]);
+        let wpawn = real_class(&mut t, "WillowPawn", actor, object, 2, &[]);
+        let wplayer_ifaces: &[i32] = if player_has_iface { &[iprot] } else { &[] };
+        let wplayer = real_class(&mut t, "WillowPlayerPawn", wpawn, object, 2, wplayer_ifaces);
+        t.prop("Bool", wplayer, "bIsProtectionTimerActive", 0, 0);
+        t.prop("Float", wplayer, "MinimumHealthMaintainedByProtectionTimer", 0, 0);
+        let non_pawn = real_class(&mut t, "NonPawnProtector", actor, object, 2, &[iprot]);
+        t.prop("Bool", non_pawn, "bIsProtectionTimerActive", 0, 0);
+        t.prop("Float", non_pawn, "MinimumHealthMaintainedByProtectionTimer", 0, 0);
+        let wpawn_prot = real_class(&mut t, "WillowPawnProtector", wpawn, object, 2, &[iprot]);
+        t.prop("Bool", wpawn_prot, "bIsProtectionTimerActive", 0, 0);
+        t.prop("Float", wpawn_prot, "MinimumHealthMaintainedByProtectionTimer", 0, 0);
+        let gdef = real_class(&mut t, "GlobalsDefinition", object, object, 2, &[]);
+        for f in ["ProtectionTimerThreshold", "ProtectionTimerMaintainedMaxHealthPct", "ProtectionTimerDurationInSeconds"] {
+            t.prop("Float", gdef, f, 0, 0);
+        }
+        let ghold = real_class(&mut t, "WillowGlobals", object, object, 2, &[]);
+        t.prop("Object", ghold, "TheGlobalsDefinition", 0, object);
+        let bytes = t.build();
+        let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", bytes.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        vm.defs.code_mut().1.load(&PackageName::parse("WillowGame").unwrap()).unwrap();
+        let ghold_cls = vm.find_class("WillowGame.WillowGlobals").unwrap();
+        let gdef_cls = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+        let globals = vm.space.alloc(ghold_cls, "Globals", None, Origin::Runtime).unwrap();
+        let def = vm.space.alloc(gdef_cls, "Def", None, Origin::Runtime).unwrap();
+        set(&mut vm, def, "ProtectionTimerThreshold", Value::Float(0.5));
+        set(&mut vm, def, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.1));
+        set(&mut vm, def, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+        set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(def)));
+        ow_world::query::install(&mut vm).unwrap().borrow_mut().set_globals(globals);
+        let _ = vm.add_service(ow_world::timers::Timers::new()).unwrap();
+        (vm, dir)
+    }
+
+    // 1. Package where WillowPlayerPawn lists IProtectionTimer: cold refuses NotRead without loading; resolved arms!
+    let (mut vm, dir1) = build_pkg("with", true);
+    let wplayer_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let non_pawn_cls = vm.find_class("WillowGame.NonPawnProtector").unwrap();
+    let wpawn_prot_cls = vm.find_class("WillowGame.WillowPawnProtector").unwrap();
+    let player = vm.space.alloc(wplayer_cls, "Player", None, Origin::Runtime).unwrap();
+    let non_pawn = vm.space.alloc(non_pawn_cls, "NonPawn", None, Origin::Runtime).unwrap();
+    let wpawn_prot = vm.space.alloc(wpawn_prot_cls, "WPawnProt", None, Origin::Runtime).unwrap();
+
+    let before = (vm.space.heap.committed_writes(), vm.defs.load_transitions(), vm.class_code_loads());
+    match protection(&mut vm, player, 148.0, 150.0, 200.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, PROTECTION_INTERFACE_UNRESOLVED));
+        }
+        other => panic!("expected cold interface NotRead, got {other:?}"),
+    }
+    assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions(), vm.class_code_loads()), before);
+
+    // Resolve player pawn interface tables at set-up: logs harness input and allows stage 15 to arm.
+    let resolved = resolve_player_pawn_tables(&mut vm).unwrap();
+    assert_eq!(resolved, 1);
+    assert!(vm.log.iter().any(|l| l.starts_with(PLAYER_PAWN_TABLES_INPUT)));
+    let _ = protection(&mut vm, player, 148.0, 150.0, 200.0).unwrap();
+    assert_eq!(get(&vm, player, "bIsProtectionTimerActive"), Value::Bool(true));
+
+    // Non-WillowPawn implementing IProtectionTimer: skips stage 15 cleanly (DamagedWillowPawn == None).
+    vm.resolve_interface_tables(non_pawn_cls);
+    let before = (vm.space.heap.committed_writes(), vm.rng.draws());
+    assert_eq!(protection(&mut vm, non_pawn, 148.0, 150.0, 200.0).unwrap(), 148.0);
+    assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+
+    // Non-WillowPlayerPawn WillowPawn implementing IProtectionTimer: never arms (refuses OTHER_CLASS NotRead,
+    // faithful to protection_timer.rs / NATIVE_DOWN_TIMERS.md).
+    vm.resolve_interface_tables(wpawn_prot_cls);
+    let before = (vm.space.heap.committed_writes(), vm.rng.draws());
+    match protection(&mut vm, wpawn_prot, 148.0, 150.0, 200.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::protection_timer::OTHER_CLASS));
+        }
+        other => panic!("expected OTHER_CLASS NotRead for non-player WillowPawn, got {other:?}"),
+    }
+    assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. Package where WillowPlayerPawn does NOT list IProtectionTimer: skips stage 15 cleanly!
+    let (mut vm2, dir2) = build_pkg("without", false);
+    let wplayer2_cls = vm2.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let _ = resolve_player_pawn_tables(&mut vm2).unwrap();
+    let player2 = vm2.space.alloc(wplayer2_cls, "Player2", None, Origin::Runtime).unwrap();
+    let before = (vm2.space.heap.committed_writes(), vm2.rng.draws());
+    assert_eq!(protection(&mut vm2, player2, 148.0, 150.0, 200.0).unwrap(), 148.0);
+    assert_eq!((vm2.space.heap.committed_writes(), vm2.rng.draws()), before);
+    assert_eq!(get(&vm2, player2, "bIsProtectionTimerActive"), Value::Bool(false));
+    let _ = std::fs::remove_dir_all(&dir2);
 }
