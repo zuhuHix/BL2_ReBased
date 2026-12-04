@@ -67,6 +67,15 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "DeferredSkillActivationList", PropKind::Array(Box::new(PropKind::Int))),
     ];
     vm.space.classes.define("Test.BadDeferredManager", Some(object), bad_deferred).unwrap();
+    let wrong_struct_deferred = vec![
+        decl(&mut vm, "bAllowSkillActivation", PropKind::Bool),
+        decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o.clone()))),
+        decl(&mut vm, "DeferredSkillActivationList", PropKind::Array(Box::new(PropKind::Struct(other_struct)))),
+    ];
+    vm.space
+        .classes
+        .define("Test.WrongStructDeferredManager", Some(object), wrong_struct_deferred)
+        .unwrap();
     let bad_allow = vec![
         decl(&mut vm, "bAllowSkillActivation", PropKind::Bool).with_array_dim(2),
         decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o.clone()))),
@@ -227,6 +236,14 @@ fn matching_skill_refuses_typed_not_ported_or_not_read_without_writing() {
     assert_eq!(x.get(mgr, "bAllowSkillActivation"), Value::Bool(false));
     assert_eq!(x.marks(), before);
 
+    // Events 30, 34, 38, and 39 (NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 5.2, review r1 of #828) -> NotPorted.
+    for ev in [30u8, 34, 38, 39] {
+        let before_ev = x.marks();
+        let what = assert_not_yet(x.call_notify(Some(mgr), vec![Value::Byte(ev), Value::Object(Some(inst))]), Missing::NotPorted);
+        assert_eq!(what, SKILL_HANDLER, "event {ev}");
+        assert_eq!(x.marks(), before_ev);
+    }
+
     // Unread event numbers (10, 11, 14, 17, 27, 42) -> NotRead naming the event, flag unchanged.
     for ev in [10u8, 11, 14, 17, 27, 42] {
         let before_ev = x.marks();
@@ -283,12 +300,19 @@ fn malformed_data_and_unloaded_objects_refuse_without_writing() {
     assert_eq!(x.marks(), before);
     x.set(mgr, "ActiveSkills", Value::array(vec![]));
 
-    // Mistyped ActiveSkills, DeferredSkillActivationList (not array of structs), and non-scalar bAllowSkillActivation.
-    for bad_path in ["Test.BadActiveSkillsManager", "Test.BadDeferredManager", "Test.ArrayAllowManager"] {
+    // Mistyped ActiveSkills, DeferredSkillActivationList (not array of structs OR unrelated struct type on an empty
+    // array, review r1 of #828), and non-scalar bAllowSkillActivation.
+    for bad_path in [
+        "Test.BadActiveSkillsManager",
+        "Test.BadDeferredManager",
+        "Test.WrongStructDeferredManager",
+        "Test.ArrayAllowManager",
+    ] {
         let bad = x.make(bad_path);
         let before_bad = x.marks();
         script(notify_skill_event(&mut x.vm, bad, 37, Some(inst), false));
         assert_eq!(x.marks(), before_bad);
+        assert_eq!(x.get(bad, "bAllowSkillActivation"), Value::Bool(false));
     }
 
     // Stored non-struct value inside DeferredSkillActivationList (corrupted heap slot) -> VmError::Script.
@@ -312,7 +336,8 @@ fn malformed_data_and_unloaded_objects_refuse_without_writing() {
     script(notify_skill_event(&mut x.vm, mgr, 37, Some(inst), false));
     x.vm.space.heap.get_mut(mgr).unwrap().slots[slot_idx] = Value::array(vec![]);
 
-    // Wrong value kind at argument 4 (Pipeline), arg 0 (EventType), arg 1 (EventInstigator), or missing receiver.
+    // Wrong value kind at argument 4 (Pipeline), arg 0 (EventType), arg 1 (EventInstigator), omitted required arg 1
+    // (review r1 of #828: distinct from explicit None), or missing receiver.
     let before_arg4 = x.marks();
     script(x.call_notify(
         Some(mgr),
@@ -320,8 +345,14 @@ fn malformed_data_and_unloaded_objects_refuse_without_writing() {
     ));
     script(x.call_notify(Some(mgr), vec![Value::Int(37), Value::Object(Some(inst))]));
     script(x.call_notify(Some(mgr), vec![Value::Byte(37), Value::Int(5)]));
+    script(x.call_notify(Some(mgr), vec![Value::Byte(37)]));
     script(x.call_notify(None, vec![Value::Byte(37), Value::Object(Some(inst))]));
     assert_eq!(x.marks(), before_arg4);
+    assert_eq!(x.get(mgr, "bAllowSkillActivation"), Value::Bool(false));
+    // Explicit None for argument 1 succeeds (distinct from omitting argument 1).
+    x.call_notify(Some(mgr), vec![Value::Byte(37), Value::Object(None)]).unwrap();
+    assert_eq!(x.get(mgr, "bAllowSkillActivation"), Value::Bool(true));
+    x.set(mgr, "bAllowSkillActivation", Value::Bool(false));
 
     // Mistyped SkillInstigator on an ActiveSkills entry -> VmError::Script.
     let bad_skill = x.make("Test.BadSkill");
