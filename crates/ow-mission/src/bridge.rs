@@ -1144,12 +1144,48 @@ impl MissionScript {
             ("WillowGame.MissionTracker.IsObjectiveSetActive", MissionScript::n_set_active),
             ("WillowGame.MissionTracker.UpdateObjective", MissionScript::n_update_objective),
         ];
+        const XP_NATIVES: [&str; 3] = [
+            "WillowGame.WillowPlayerController.ExpEarn",
+            "WillowGame.WillowPlayerController.GetMaxExpLevel",
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+        ];
+        let combat_owns_xp = vm.parity == ParityMode::Off && ow_combat::xp::is_progression_registered(vm);
         for (path, body) in BOUND {
             // On the map route each globals native has its own owner (module documentation, "The map route").
             if self.inner.adopted && GLOBALS_NATIVES.contains(&path) {
                 continue;
             }
+            // Off single owner (decision 2026-12-04-30, review r1 of #852 MED-2): when `ow_combat::hit::Pack` is
+            // registered on this VM, `ow_combat::xp` owns all five progression natives so `ExpEarn`, `GetExpPoints`,
+            // and `ApplyExpPointsToExpLevel` share the single `ExperienceResourcePool`. Reference stays unchanged.
+            if combat_owns_xp && XP_NATIVES.contains(&path) {
+                continue;
+            }
             bind(vm, path, self.native(path, body))?;
+        }
+        if combat_owns_xp {
+            let w = self.weak();
+            let controller = self.inner.o.controller;
+            ow_combat::xp::set_exp_earn_observer(
+                vm,
+                Rc::new(move |who, amount, source, exp_type, gained, pool_value| {
+                    if who != controller {
+                        return;
+                    }
+                    if let Some(inner) = w.upgrade() {
+                        let mut s = inner.state.borrow_mut();
+                        s.exp_earned.push(ExpEarn {
+                            amount,
+                            source: i32::from(source),
+                            exp_type: exp_type.map_or(-1, i32::from),
+                        });
+                        if gained > 0 {
+                            s.gains.push(Gain::Experience(gained));
+                        }
+                        s.pool = pool_value;
+                    }
+                }),
+            )?;
         }
         const OPTIONAL: [(&str, Body); 2] = [
             ("WillowGame.WillowPawn.GetAWillowPawn", MissionScript::n_a_willow_pawn),
@@ -1476,7 +1512,14 @@ impl MissionScript {
         set(&mut vm.space, pri, "ExpLevel", Value::Int(level))?;
         set(&mut vm.space, pri, "ExpPointsNextLevelAt", Value::Int(script_int(required)?))?;
         // The C++ float(int64_t): rounds to the nearest float, as `as` does for an integer.
-        self.inner.state.borrow_mut().pool = experience as f32;
+        let pool_val = experience as f32;
+        if vm.parity == ParityMode::Off
+            && ow_combat::xp::is_progression_registered(vm)
+            && let Some(pool) = ow_combat::xp::resolve_exp_pool_off(vm, self.inner.o.controller)?
+        {
+            set(&mut vm.space, pool, "CurrentValue", Value::Float(pool_val))?;
+        }
+        self.inner.state.borrow_mut().pool = pool_val;
         Ok(())
     }
 
@@ -1492,7 +1535,30 @@ impl MissionScript {
 
     /// `ApplyExpPointsToExpLevel(false)`, run from the pool's per-frame update: while the pool has reached the next
     /// level's requirement and the level is below the cap, the script `ExpLevelUp(bCheated = false)` runs.
+    /// In Off when `ow_combat::xp` owns progression and `WPC.ExpPool` resolves to a resident `ExperienceResourcePool`,
+    /// delegates directly to `ow_combat::xp::apply_exp_points_to_exp_level_off` (single experience state; decision
+    /// 2026-12-04-30, review r1 of #852 MED-2).
     pub fn update_experience_pool(&self, vm: &mut Vm) -> Result<(), MissionError> {
+        if vm.parity == ParityMode::Off && ow_combat::xp::is_progression_registered(vm) {
+            let Some(pool) = ow_combat::xp::resolve_exp_pool_off(vm, self.inner.o.controller)? else {
+                return Ok(());
+            };
+            let pri = self.inner.o.pri;
+            let before = self.player_level(vm)?;
+            let points_before = integer32(&get(&vm.space, pri, "GeneralSkillPoints")?);
+            ow_combat::xp::apply_exp_points_to_exp_level_off(vm, pool, false)?;
+            if let Value::Float(cur) = get(&vm.space, pool, "CurrentValue")? {
+                self.inner.state.borrow_mut().pool = cur;
+            }
+            let after = self.player_level(vm)?;
+            if after != before {
+                let points = integer32(&get(&vm.space, pri, "GeneralSkillPoints")?);
+                let mut s = self.inner.state.borrow_mut();
+                s.gains.push(Gain::Level(after));
+                s.gains.push(Gain::SkillPoints(points.wrapping_sub(points_before)));
+            }
+            return Ok(());
+        }
         self.run_level_ups(vm, false)
     }
 

@@ -2537,3 +2537,60 @@ fn the_bridge_re_evaluates_kernel_registered_conditions_after_its_observers() {
     }
     assert_eq!(*counts.borrow(), ["load", "status", "status"]);
 }
+
+/// Review r1 of #852 (MED-2): when `ow_combat::hit::Pack` registers before `MissionScript::new` (the combat-world /
+/// slice-gate order), `ow_combat::xp` is the single owner of `ExpEarn`, `GetMaxExpLevel`, and
+/// `GetExpPointsRequiredForLevel` in `ParityMode::Off` (zero duplicate registration, zero shadows), while
+/// `ParityMode::Reference` remains unchanged.
+#[test]
+fn off_combat_pack_and_mission_script_share_single_xp_owner() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-mission-xp-owner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: Vec<(String, Vec<u8>)> = vec![
+            ("Core.upk".into(), core()),
+            ("Engine.upk".into(), engine()),
+            ("GearboxFramework.upk".into(), gearbox()),
+            ("WillowGame.upk".into(), willowgame()),
+            ("TestMission.upk".into(), mission_package(false, 0.0, false, false)),
+            ("TestDirector.upk".into(), director_package()),
+        ];
+        let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let defs =
+            DefStore::from_synthetic(&dir, &borrowed, IdentityPolicy::FirstInScanOrder, mode).expect("synthetic store");
+        ow_vm::api::audit_new_vms(true);
+        let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::standard().unwrap()), mode);
+        ow_vm::api::audit_new_vms(false);
+        let mut world = world(vm).expect("world");
+        ow_vm::natives_core::register(&mut world.vm).expect("core natives");
+        ow_combat::hit::Pack.register(&mut world.vm).expect("combat pack");
+        let name = PackageName::parse("TestMission").unwrap();
+        let mission = MissionSystem::new(&mut world.vm, &name, "ToyMission").expect("mission");
+        let script = MissionScript::new(&mut world, &mission).expect("bridge registers without duplicate XP keys");
+        assert_eq!(
+            ow_combat::xp::is_progression_registered(&world.vm),
+            mode == ParityMode::Off,
+            "Off XP ownership in {mode:?}"
+        );
+        let xp_shadows: Vec<_> = world
+            .vm
+            .native_shadows()
+            .into_iter()
+            .filter(|s| {
+                s.key.contains("ExpEarn")
+                    || s.key.contains("GetMaxExpLevel")
+                    || s.key.contains("GetExpPointsRequiredForLevel")
+            })
+            .collect();
+        assert!(xp_shadows.is_empty(), "zero XP native shadows in {mode:?}: {xp_shadows:#?}");
+        let f_max = world.vm.find_function("WillowGame.WillowPlayerController.GetMaxExpLevel").unwrap();
+        let max_level = world.vm.call(f_max, Some(script.player_controller()), vec![]).unwrap().ret;
+        assert_eq!(max_level, Value::Int(50));
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

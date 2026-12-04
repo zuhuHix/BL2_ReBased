@@ -735,6 +735,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): headless presentation stand-ins for link 13-14
         // bleed-out natives (Off only; logs its own set-up line; UNVERIFIED).
         ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
+        // Hub ruling 2026-12-04-26 (decision 2026-12-04-30, review r1 of #852 MED-5): headless XP/level-up presentation
+        // and Leviathan telemetry stand-in (Off only; logs its own set-up line; UNVERIFIED).
+        ow_combat::xp::enable_headless_xp_presentation_no_op(&mut world.vm)?;
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
         // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,

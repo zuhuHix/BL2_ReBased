@@ -44,3 +44,54 @@ the running game. `ParityMode::Reference` is completely unchanged.
   zero writes, and `ParityMode::Reference` unchanged.
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+
+### Review r1 (#852)
+
+Rebased onto `origin/main` (`5ecc6d8`) and reconciled all 10 Opus 5.5 r1 findings against reconciled PR #848 (`081f626`,
+`docs/verification/NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md`):
+
+1. **HIGH-1 (playthrough multiplier):** `current_playthrough_off` and `combat_playthrough_multiplier_off` refuse
+   negative `CurrentPlaythrough` (`VmError::Script`) and refuse typed `NotRead` (never silently returning `1.0`) when
+   `pt >= 2` or `player_level >= 50` and `WillowGlobals`, `PlayThroughBasedBalanceModifiers`, slot `pt`/`2`,
+   `BalanceModifiers`, or `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs` is absent/unpopulated; uses 0-based
+   `pt` indexing (`PlaythroughToBalance - 1`) and plain `FloatProperty` fields.
+2. **MED-2 (single Off owner & reconciled `ExpEarn` signature):** deleted dead `register_xp_progression_off`. In
+   `ParityMode::Off`, `ow_combat::xp::register` (inside `ow_combat::hit::Pack`) is the single owner of all five
+   progression natives (`ExpEarn`, `GetMaxExpLevel`, `GetExpPointsRequiredForLevel`, `GetExpPoints`,
+   `ApplyExpPointsToExpLevel`) with exact `WillowGame.upk` signature `ExpEarn(int Exp, EExperienceSource Source,
+   optional EExperienceType ExpType)` (omitted `ExpType` -> `EXPERIENCE_Generic (0)`, `type_scale = 1.0`;
+   `AwardCombatExperienceToParty` passes `(awarded: i32, 1, 1)`). When `ow_mission::bridge::MissionScript` runs on an
+   Off VM where `ow_combat::xp::is_progression_registered(vm)` is true (the `combat::world()` + `MissionBridge` order),
+   it skips rebinding the three `WillowPlayerController` progression natives (zero duplicate keys, zero shadows),
+   attaches an observer via `ow_combat::xp::set_exp_earn_observer`, and routes `set_player_experience` /
+   `update_experience_pool` through the single `ExperienceResourcePool` in `WPC.ExpPool`. Standalone `ow-mission`
+   worlds (without `hit::Pack`) and all `ParityMode::Reference` worlds are unchanged.
+3. **MED-3 (`IBalancedActor.GetExpLevel()`):** replaced `GetGameStage` and removed all made-up property fallbacks
+   (`GameStage` / `PRI.ExpLevel` / `WillowAIPawn.ExpLevel`). `AwardCombatExperienceToParty` preflights and calls
+   `IBalancedActor.GetExpLevel()` via load-free `Vm::implements_read_only` + `Vm::find_loaded_method` (refusing
+   `NotRead` when `Engine.IBalancedActor` or `GetExpLevel` is missing or unresolved). `CalculateExperiencePointsForKill`
+   no longer invokes `GetExpLevel()`. Added a `ScriptToy` interface-backed test exercising `implements_read_only` +
+   `GetExpLevel()`.
+4. **MED-4 & LOW-6 (`ApplyExpPointsToExpLevel` guard & pool snapshot tail):** replaced invented `bSuppressLevelUpCount`
+   with reconciled `WillowPlayerController.bSuppressCoopLevelUpDing` (`UNVERIFIED (fitted)`), removed the invented
+   `MaxValue` write, and implemented `snapshot_exp_pool_off` (clears `ResourcePool.bCreatedAndNotModified` when
+   `abs(CurrentValue - LastCurrentValue) > 0.0001` in double precision, then writes `LastCurrentValue`, `LastMinValue`,
+   `LastMaxValue`, never touching `MaxValue`) running unconditionally even when `did_level_up == false`. Undeclared
+   `PRI.LevelUpCount` is now refused in preflight with zero writes.
+5. **MED-5 (`slice_gate.rs`):** opted in `ow_combat::xp::enable_headless_xp_presentation_no_op(&mut world.vm)?;` in
+   `crates/ow-cli/src/cmd/slice_gate.rs` (`run_combat`, Off only; Reference unchanged).
+6. **LOW-7..LOW-10:** moved `require_headless_presentation` before the cap evaluation in `exp_earn_off` (zero
+   global-slot or heap writes on refusal); preflighted all party players (`IBalancedActor`, `PlayThroughBasedBalanceModifiers`,
+   `ExpEarn`, `ExpPool`, and headless opt-in) before crediting any player in `AwardCombatExperienceToParty`; confirmed
+   via `Engine.upk` / `WillowGame.upk` disassembly that `Actor.BroadcastLocalizedMessage`,
+   `WillowPlayerController.ClientOnExpLevelChange`, and `WillowPlayerController.SetNeedsUpdateOnlineGameSettings` are
+   UnrealScript (not native) and bound only the three true native presentation/telemetry hooks
+   (`RecordPointsEarnedEventForPlayer`, `RecordPlayerCharacterGainedLevelEventForPlayer`, `UpdateLcdExp`); simplified
+   `get_max_exp_level_off` to return `BASE_MAX_EXP_LEVEL` (`50`) directly with DLC level-cap pack omission explicitly
+   labeled `UNVERIFIED`.
+- **Tests added/updated:** `crates/ow-combat/src/xp_tests.rs` (HIGH-1, MED-2..MED-4, LOW-6..LOW-10, Reference
+  invariance), `crates/ow-mission/src/bridge/tests.rs` (`off_combat_pack_and_mission_script_share_single_xp_owner`),
+  and `crates/ow-cli/src/cmd/combat/pack_wiring_tests.rs` (declared all five Off progression natives + three true
+  native presentation hooks).
+- **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game (all rules
+  remain UNVERIFIED).

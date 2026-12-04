@@ -42,12 +42,35 @@ fn native_function(t: &mut ScriptToy, owner: i32, name: &str) {
 /// `WillowGame`: `WillowPawn` with its native `InitializeBehaviorProviders()`, `WillowPlayerController` with its native
 /// `UpdateInputContext()`, and `WillowWeapon` with the script `CalculateWeaponBaseValues()`.
 fn willow_game() -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "BoolProperty",
+        "ByteProperty",
+        "IntProperty",
+        "ObjectProperty",
+        "ClassProperty",
+    ]);
     let object = t.class("Object", 0);
     let pawn = t.class("WillowPawn", object);
     native_function(&mut t, pawn, "InitializeBehaviorProviders");
     let controller = t.class("WillowPlayerController", object);
     native_function(&mut t, controller, "UpdateInputContext");
+    // Review r1 of #852 (MED-2): Off progression natives owned by ow_combat::xp inside hit::Pack.
+    native_with(&mut t, controller, "ExpEarn", &[
+        ("Int", "Exp", 0, 0),
+        ("Byte", "Source", 0, 0),
+        ("Byte", "ExpType", CPF_OPT, 0),
+    ]);
+    native_with(&mut t, controller, "GetMaxExpLevel", &[]);
+    native_with(&mut t, controller, "GetExpPointsRequiredForLevel", &[("Int", "Level", 0, 0)]);
+    native_with(&mut t, controller, "GetExpPoints", &[]);
+    native_function(&mut t, controller, "UpdateLcdExp");
+    let exp_pool = t.class("ExperienceResourcePool", object);
+    native_with(&mut t, exp_pool, "ApplyExpPointsToExpLevel", &[("Bool", "bCheated", CPF_OPT, 0)]);
+    let leviathan = t.class("WillowLeviathanService", object);
+    native_function(&mut t, leviathan, "RecordPointsEarnedEventForPlayer");
+    native_function(&mut t, leviathan, "RecordPlayerCharacterGainedLevelEventForPlayer");
     let weapon = t.class("WillowWeapon", object);
     script_function(&mut t, weapon, "CalculateWeaponBaseValues");
     // Lane IMPL-COMBAT-INVENTORY-ITERATORS: ItemActors declared so combat::world() and ow_inventory::manager::Pack

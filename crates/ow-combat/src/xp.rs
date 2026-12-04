@@ -2,26 +2,39 @@
 //! clean-room Phase 4 Off kill XP & level-up natives. AI-assisted (Claude Code; Off extensions by Antigravity /
 //! Gemini 4 Neon).
 //!
-//! **Clean room.** Off rules are implemented from `docs/verification/NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` sections 2,
-//! 5.1, and 7 (hub ruling `2026-12-04-26`, extending `2026-12-04-05`), plus `NATIVE_COMBAT_GROUNDWORK.md` sections 5.1
-//! and 5.2 and `COMBAT_KILL_XP.md`. **Every Off rule is UNVERIFIED in the running game.** `ParityMode::Reference` keeps
-//! the existing `ow-balance` path untouched.
+//! **Clean room.** Off rules are implemented from `docs/verification/NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` (reconciled
+//! PR #848 @ `081f626`, sections 2, 5.1, and 7; hub ruling `2026-12-04-26`, extending `2026-12-04-05`), plus
+//! `NATIVE_COMBAT_GROUNDWORK.md` sections 5.1 and 5.2 and `COMBAT_KILL_XP.md`. **Every Off rule is UNVERIFIED in the
+//! running game.** `ParityMode::Reference` keeps the existing `ow-balance` path untouched.
 //!
-//! **Presentation stand-in (`2026-12-04-26`, Off only):** Leviathan XP/skill-point telemetry
-//! (`RecordPointsEarnedEventForPlayer` and inline XP events), HUD/LCD XP updates (`UpdateLcdExp`,
-//! `BroadcastLocalizedMessage`, `ClientOnExpLevelChange`, and post-level-up HUD notification), and
-//! `SetNeedsUpdateOnlineGameSettings` refuse with typed `NotRead` (writing nothing) unless the harness explicitly calls
-//! [`enable_headless_xp_presentation_no_op`]; when enabled, each logs a labelled UNVERIFIED harness-input line. All XP
-//! arithmetic, truncation toward zero to `i32`, `ExpPool.CurrentValue`, `ExpLevel`, `ExpPointsNextLevelAt`,
-//! `GeneralSkillPoints`, `SpecialistSkillPoints`, `SetSecondWindReason(2)`, `SetGameStage`, and
-//! `OnLevelUp`/`OnLevelUpNaturally` behaviors stay strict.
+//! **Single owner in Off (review r1 of #852, MED-2):** When `ow_combat::hit::Pack` registers on an Off VM,
+//! [`register`] binds all seven combat/progression natives (`CalculateExperiencePointsForKill`,
+//! `AwardCombatExperienceToParty`, `ExpEarn`, `GetMaxExpLevel`, `GetExpPointsRequiredForLevel`, `GetExpPoints`,
+//! `ApplyExpPointsToExpLevel`) and installs the [`OffXpProgression`] marker/observer service. If
+//! `ow_mission::bridge::MissionScript` is constructed on the same Off VM afterward (e.g. `MissionBridge`), it detects
+//! [`is_progression_registered`], skips rebinding the three `WillowPlayerController` progression natives (zero
+//! duplicate keys and zero shadows), attaches an observer for `exp_earned` / `gains`, and shares the single
+//! `ExperienceResourcePool` in `WPC.ExpPool`. Standalone `ow-mission` worlds without `hit::Pack` and all
+//! `ParityMode::Reference` worlds remain unchanged.
+//!
+//! **Presentation stand-in (`2026-12-04-26`, Off only):** True native telemetry/LCD hooks
+//! (`WillowLeviathanService.RecordPointsEarnedEventForPlayer`,
+//! `WillowLeviathanService.RecordPlayerCharacterGainedLevelEventForPlayer`, `WillowPlayerController.UpdateLcdExp`) plus
+//! the inline telemetry/HUD calls inside `AwardCombatExperienceToParty`, `ExpEarn`, and `ApplyExpPointsToExpLevel`
+//! refuse with typed `NotRead` (writing nothing) unless the harness explicitly calls
+//! [`enable_headless_xp_presentation_no_op`]; when enabled, each logs a labelled UNVERIFIED harness-input line.
+//! `Engine.Actor.BroadcastLocalizedMessage`, `WillowPlayerController.ClientOnExpLevelChange`, and
+//! `WillowPlayerController.SetNeedsUpdateOnlineGameSettings` are UnrealScript (not native) in `Engine.upk` /
+//! `WillowGame.upk`, so the VM executes their script bodies rather than binding them as natives.
+
+use std::rc::Rc;
 
 use ow_attr::api::EvalCx;
 use ow_balance::types::{BalanceError, ExpLevel, PlayerCount, Playthrough};
 use ow_balance::xp::{KillCredit, KillEvent, kill_xp, kill_xp_award};
 use ow_core::fmt::fmt_f;
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -41,8 +54,11 @@ pub const RECORD: &str = "NATIVE_COMBAT_GROUNDWORK.md sections 5.1 and 5.2; COMB
 /// The clean-room Off specification record.
 pub const RECORD_OFF: &str = "docs/verification/NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md (sections 2, 5.1, 7; decision 2026-12-04-26)";
 
-/// Base maximum player experience level before DLC cap expansions (section 2.4 step 3; section 7 item 2).
+/// Base maximum player experience level before DLC cap expansions (section 2.4 step 3; section 7 item 2; UNVERIFIED).
 pub const BASE_MAX_EXP_LEVEL: i32 = 50;
+
+/// Experience source enum value for combat kills (`EExperienceSource.EES_XPCombat`, section 2.3 step 3).
+pub const EES_XP_COMBAT: u8 = 1;
 
 /// Experience type enum values (`EExperienceType`, section 2.4 step 1).
 pub const EXPERIENCE_GENERIC: u8 = 0;
@@ -59,14 +75,10 @@ pub const HEADLESS_ENABLE_LINE: &str =
     "harness input: headless XP/level-up presentation stand-in enabled (2026-12-04-26; UNVERIFIED)";
 pub const HEADLESS_LEVIATHAN_XP_LINE: &str =
     "harness input: WillowLeviathanService XP telemetry no-op (2026-12-04-26; UNVERIFIED)";
+pub const HEADLESS_LEVIATHAN_LEVEL_LINE: &str =
+    "harness input: WillowLeviathanService.RecordPlayerCharacterGainedLevelEventForPlayer no-op (2026-12-04-26; UNVERIFIED)";
 pub const HEADLESS_LCD_EXP_LINE: &str =
     "harness input: WillowPlayerController.UpdateLcdExp no-op (2026-12-04-26; UNVERIFIED)";
-pub const HEADLESS_BROADCAST_MSG_LINE: &str =
-    "harness input: PlayerController.BroadcastLocalizedMessage no-op (2026-12-04-26; UNVERIFIED)";
-pub const HEADLESS_CLIENT_LEVEL_LINE: &str =
-    "harness input: WillowPlayerController.ClientOnExpLevelChange no-op (2026-12-04-26; UNVERIFIED)";
-pub const HEADLESS_ONLINE_SETTINGS_LINE: &str =
-    "harness input: WillowPlayerController.SetNeedsUpdateOnlineGameSettings no-op (2026-12-04-26; UNVERIFIED)";
 pub const HEADLESS_LEVEL_REPLICATION_LINE: &str =
     "harness input: ExperienceResourcePool level-up HUD notification no-op (2026-12-04-26; UNVERIFIED)";
 
@@ -79,11 +91,9 @@ pub const GET_MAX_EXP_LEVEL: &str = "WillowGame.WillowPlayerController.GetMaxExp
 pub const GET_EXP_POINTS: &str = "WillowGame.WillowPlayerController.GetExpPoints";
 pub const APPLY_EXP_TO_LEVEL: &str = "WillowGame.ExperienceResourcePool.ApplyExpPointsToExpLevel";
 pub const RECORD_POINTS_EARNED: &str = "WillowGame.WillowLeviathanService.RecordPointsEarnedEventForPlayer";
+pub const RECORD_PLAYER_LEVEL_EVENT: &str =
+    "WillowGame.WillowLeviathanService.RecordPlayerCharacterGainedLevelEventForPlayer";
 pub const UPDATE_LCD_EXP: &str = "WillowGame.WillowPlayerController.UpdateLcdExp";
-pub const BROADCAST_LOCALIZED_ENGINE: &str = "Engine.PlayerController.BroadcastLocalizedMessage";
-pub const BROADCAST_LOCALIZED_WILLOW: &str = "WillowGame.WillowPlayerController.BroadcastLocalizedMessage";
-pub const CLIENT_ON_LEVEL_CHANGE: &str = "WillowGame.WillowPlayerController.ClientOnExpLevelChange";
-pub const SET_NEEDS_UPDATE_SETTINGS: &str = "WillowGame.WillowPlayerController.SetNeedsUpdateOnlineGameSettings";
 
 const WHAT_CALC: &str = "WillowExperiencePipeline.CalculateExperiencePointsForKill";
 const WHAT_AWARD: &str = "WillowExperiencePipeline.AwardCombatExperienceToParty";
@@ -92,6 +102,61 @@ const WHAT_REQ: &str = "WillowPlayerController.GetExpPointsRequiredForLevel";
 const WHAT_MAX: &str = "WillowPlayerController.GetMaxExpLevel";
 const WHAT_PTS: &str = "WillowPlayerController.GetExpPoints";
 const WHAT_APPLY: &str = "ExperienceResourcePool.ApplyExpPointsToExpLevel";
+
+/// Observer callback notified after a committed Off `ExpEarn` (`(controller, amount, source, exp_type_arg, gained,
+/// pool_value)`). Installed by `ow_mission::bridge::MissionScript` when co-hosted on an Off VM so bridge reports and
+/// gains read from the single `ExperienceResourcePool` without duplicating experience state.
+pub type ExpEarnObserver = Rc<dyn Fn(ObjRef, i32, u8, Option<u8>, i32, f32)>;
+
+/// Marker & observer service installed on an Off VM when [`register`] binds the five progression natives.
+#[derive(Default)]
+struct OffXpProgression {
+    observer: Option<ExpEarnObserver>,
+}
+
+/// Whether `ow_combat::xp` owns the five Off progression natives (`ExpEarn`, `GetMaxExpLevel`,
+/// `GetExpPointsRequiredForLevel`, `GetExpPoints`, `ApplyExpPointsToExpLevel`) on `vm`. Always `false` in
+/// `ParityMode::Reference`.
+pub fn is_progression_registered(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<OffXpProgression>().is_some()
+}
+
+/// Attaches an `ExpEarn` observer to an Off VM where [`is_progression_registered`] is true.
+pub fn set_exp_earn_observer(vm: &Vm, observer: ExpEarnObserver) -> Result<(), VmError> {
+    let Some(svc) = vm.service::<OffXpProgression>() else {
+        return Err(VmError::Registration {
+            key: "OffXpProgression".into(),
+            reason: "Off XP progression is not registered on this VM",
+        });
+    };
+    svc.try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("OffXpProgression"))?
+        .observer = Some(observer);
+    Ok(())
+}
+
+fn notify_exp_earn_observer(
+    vm: &Vm,
+    wpc: ObjRef,
+    amount: i32,
+    source: u8,
+    exp_type: Option<u8>,
+    gained: i32,
+    pool_value: f32,
+) -> Result<(), VmError> {
+    let cb = match vm.service::<OffXpProgression>() {
+        Some(svc) => svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("OffXpProgression"))?
+            .observer
+            .clone(),
+        None => None,
+    };
+    if let Some(cb) = cb {
+        cb(wpc, amount, source, exp_type, gained, pool_value);
+    }
+    Ok(())
+}
 
 /// Explicit Off-only opt-in service for headless XP/level-up presentation and telemetry no-ops (hub ruling
 /// `2026-12-04-26`, extending `2026-12-04-05`). Never installed in `ParityMode::Reference`.
@@ -296,11 +361,9 @@ fn scalar_int_opt(vm: &Vm, o: ObjRef, name: &str, default: i32, what: &str) -> R
     }
 }
 
-fn scalar_bool_opt(vm: &Vm, o: ObjRef, name: &str, default: bool, what: &str) -> Result<bool, VmError> {
+fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
     let class = vm.space.heap.get(o)?.class;
-    let Some(p) = vm.space.prop(class, name) else {
-        return Ok(default);
-    };
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar bool"))),
@@ -475,6 +538,25 @@ fn world_info_off(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
     Ok(None)
 }
 
+/// Resolves `wpc.ExpPool` to a resident `WillowGame.ExperienceResourcePool`, or `Ok(None)` if unresolved or not an
+/// `ExperienceResourcePool` (load-free; refuses cold objects as `NotRead`).
+pub fn resolve_exp_pool_off(vm: &Vm, wpc: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    resident(vm, wpc)?;
+    let class = vm.space.heap.get(wpc)?.class;
+    if vm.space.prop(class, "ExpPool").is_none() {
+        return Ok(None);
+    }
+    let pool_ref_val = scalar_struct(vm, wpc, "ExpPool", WHAT_EARN)?;
+    let pool_ref = ow_world::pools::read_ref(&vm.space, &pool_ref_val)?;
+    let Some(pool) = crate::shield_stage::resolve_resident(vm, pool_ref)? else {
+        return Ok(None);
+    };
+    if !is_a(vm, pool, "WillowGame.ExperienceResourcePool")? {
+        return Ok(None);
+    }
+    Ok(Some(pool))
+}
+
 /// Evaluates an `AttributeInitializationData` struct value against `source` (override `None`), validating finiteness.
 fn eval_init_struct_off(vm: &mut Vm, init_val: &Value, source: Option<ObjRef>, what: &str) -> Result<f32, VmError> {
     let data = ow_attr::eval::init_data(&vm.space, init_val)?;
@@ -617,76 +699,100 @@ pub fn calculate_experience_points_for_kill_off(
 // Section 2.3: WillowExperiencePipeline.AwardCombatExperienceToParty (Off)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Reads `IBalancedActor.GetGameStage()` on `actor` if it implements `IBalancedActor` (or exposes `GetGameStage` /
-/// `GameStage` on a synthetic class with no package interface table). Returns `Ok(None)` when `actor` does not
-/// implement `IBalancedActor`.
-fn balanced_game_stage_off(vm: &mut Vm, actor: ObjRef, what: &str) -> Result<Option<i32>, VmError> {
+/// Load-free, write-free preflight of `IBalancedActor.GetExpLevel()` on `actor` (reconciled #848 @ `081f626` §2.3,
+/// review r1 of #852 MED-3):
+/// - Refuses `NotRead` if `Engine.IBalancedActor` is absent or its interface table on `actor`'s class is unresolved.
+/// - Returns `Ok(None)` when `actor` does not implement `Engine.IBalancedActor`.
+/// - Returns `Ok(Some(f))` when `actor` implements `Engine.IBalancedActor` and `GetExpLevel` is loaded and callable;
+///   refuses `NotRead` if class code is unloaded or `GetExpLevel` is absent (no synthetic property fallbacks).
+fn preflight_balanced_exp_level_off(vm: &Vm, actor: ObjRef, what: &str) -> Result<Option<FuncId>, VmError> {
     resident(vm, actor)?;
-    let class = vm.space.heap.get(actor)?.class;
-    let state = vm.space.heap.get(actor)?.state;
-    if let Some(iface) = vm.space.classes.by_path("Engine.IBalancedActor") {
-        match vm.implements_read_only(class, iface)? {
-            Some(true) => {}
-            Some(false) => return Ok(None),
-            None => {
-                return Err(NotYet::not_read(
-                    format!("{what}: Engine.IBalancedActor interface table is not resolved (resolving it is a load)"),
-                    RECORD_OFF,
-                )
-                .into());
-            }
+    let iface = vm.space.classes.by_path("Engine.IBalancedActor").ok_or_else(|| {
+        VmError::from(NotYet::not_read(
+            format!("{what}: Engine.IBalancedActor is not loaded"),
+            RECORD_OFF,
+        ))
+    })?;
+    let obj = vm.space.heap.get(actor)?;
+    let (class, state) = (obj.class, obj.state);
+    match vm.implements_read_only(class, iface)? {
+        Some(true) => {}
+        Some(false) => return Ok(None),
+        None => {
+            return Err(NotYet::not_read(
+                format!("{what}: Engine.IBalancedActor interface table is not resolved (resolving it is a load)"),
+                RECORD_OFF,
+            )
+            .into());
         }
     }
-    if let Some(f) = vm.find_method(class, "GetGameStage", state)? {
-        let out = vm.call(f, Some(actor), Vec::new())?;
-        return match out.ret {
-            Value::Int(i) => Ok(Some(i)),
-            Value::Byte(b) => Ok(Some(i32::from(b))),
-            other => Err(bad(what, format!("GetGameStage returned {}, not an int", other.kind_name()))),
-        };
-    }
-    if vm.space.prop(class, "GameStage").is_some() {
-        return Ok(Some(scalar_int(vm, actor, "GameStage", what)?));
-    }
-    if is_a(vm, actor, "WillowGame.WillowPlayerController")?
-        && let Some(pri) = scalar_object_opt(vm, actor, "PlayerReplicationInfo", what)?
-    {
-        resident(vm, pri)?;
-        if is_a(vm, pri, "WillowGame.WillowPlayerReplicationInfo")? {
-            return Ok(Some(scalar_int(vm, pri, "ExpLevel", what)?));
+    let f = match vm.find_loaded_method(class, "GetExpLevel", state) {
+        Some(Some(f)) => f,
+        Some(None) => {
+            return Err(NotYet::not_read(
+                format!("{what}: IBalancedActor implementer has no GetExpLevel method"),
+                RECORD_OFF,
+            )
+            .into());
         }
-    }
-    if is_a(vm, actor, "WillowGame.WillowAIPawn")? && vm.space.prop(class, "ExpLevel").is_some() {
-        return Ok(Some(scalar_int(vm, actor, "ExpLevel", what)?));
-    }
-    Ok(None)
+        None => {
+            return Err(NotYet::not_read(
+                format!("{what}: class code for IBalancedActor.GetExpLevel is not loaded (resolving it is a load)"),
+                RECORD_OFF,
+            )
+            .into());
+        }
+    };
+    vm.check_call(f, Vec::new())?;
+    Ok(Some(f))
 }
 
-/// Reads the current playthrough index from `WillowGameReplicationInfo.CurrentPlaythrough` (defaulting to `BalanceState`
-/// or `0`).
+fn call_balanced_exp_level_off(vm: &mut Vm, actor: ObjRef, f: FuncId, what: &str) -> Result<i32, VmError> {
+    let out = vm.call(f, Some(actor), Vec::new())?;
+    match out.ret {
+        Value::Int(i) => Ok(i),
+        other => Err(bad(what, format!("IBalancedActor.GetExpLevel returned {}, not an int", other.kind_name()))),
+    }
+}
+
+/// Reads the current 0-based playthrough index from `WillowGameReplicationInfo.CurrentPlaythrough` (defaulting to
+/// `BalanceState` or `0`), refusing negative playthrough values.
 fn current_playthrough_off(vm: &Vm, gri: ObjRef, what: &str) -> Result<i32, VmError> {
-    if is_a(vm, gri, "WillowGame.WillowGameReplicationInfo")? {
+    let pt = if is_a(vm, gri, "WillowGame.WillowGameReplicationInfo")? {
         let class = vm.space.heap.get(gri)?.class;
         if let Some(p) = vm.space.prop(class, "CurrentPlaythrough") {
             match vm.space.classes.decl(p) {
                 Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int | PropKind::Byte { .. }) => {}
                 other => return Err(bad(what, format!("CurrentPlaythrough is declared as {other:?}, not a scalar int/byte"))),
             }
-            return match vm.space.read(gri, PropAddr::scalar(p))? {
-                Value::Int(i) => Ok(*i),
-                Value::Byte(b) => Ok(i32::from(*b)),
-                other => Err(bad(what, format!("CurrentPlaythrough holds {}, not an int/byte", other.kind_name()))),
-            };
+            match vm.space.read(gri, PropAddr::scalar(p))? {
+                Value::Int(i) => *i,
+                Value::Byte(b) => i32::from(*b),
+                other => return Err(bad(what, format!("CurrentPlaythrough holds {}, not an int/byte", other.kind_name()))),
+            }
+        } else {
+            i32::from(playthrough(vm)?.index())
         }
+    } else {
+        i32::from(playthrough(vm)?.index())
+    };
+    if pt < 0 {
+        return Err(bad(what, format!("CurrentPlaythrough ({pt}) is negative")));
     }
-    Ok(i32::from(playthrough(vm)?.index()))
+    Ok(pt)
 }
 
-/// Reads the `BalanceModifierDefinition` combat XP multiplier (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.3 step 3):
-/// - `pt > 1` (UVHM): scans `BalanceModifiers` backward from last to 0 for first `MinEffectiveLevel <= player_level`,
-///   returning `XPGainedFromCombatMultiplier` (or `1.0`).
-/// - `pt == 0 || pt == 1`: if `player_level >= 50`, reads `PlayThroughBasedBalanceModifiers[2]`'s
-///   `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[pt]` (or `1.0`); else `1.0`.
+/// Reads the `BalanceModifierDefinition` combat XP multiplier (reconciled #848 @ `081f626` §2.3 step 3; review r1 of
+/// #852 HIGH-1):
+/// - `pt < 0`: refused (`VmError::Script`).
+/// - `pt == 0 || pt == 1` with `player_level < 50`: `1.0`.
+/// - `pt >= 2` (UVHM+): looks up `PlayThroughBasedBalanceModifiers[pt]` (populated at `PlaythroughToBalance - 1`) and
+///   scans `BalanceModifiers` backward from last to 0 for first `MinEffectiveLevel <= player_level`, returning plain
+///   `FloatProperty` `XPGainedFromCombatMultiplier` (or `1.0` if no entry matches). Refuses typed `NotRead` if
+///   `WillowGlobals`, `PlayThroughBasedBalanceModifiers`, slot `pt`, or `BalanceModifiers` is missing/unpopulated.
+/// - `pt == 0 || pt == 1` with `player_level >= 50`: looks up `PlayThroughBasedBalanceModifiers[2]` and returns plain
+///   `FloatProperty` `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[pt]`. Refuses typed `NotRead` if
+///   `WillowGlobals`, `PlayThroughBasedBalanceModifiers`, slot `2`, or the field/index is missing/unpopulated.
 fn combat_playthrough_multiplier_off(
     vm: &Vm,
     willow_globals: Option<ObjRef>,
@@ -694,22 +800,42 @@ fn combat_playthrough_multiplier_off(
     player_level: i32,
     what: &str,
 ) -> Result<f32, VmError> {
+    if pt < 0 {
+        return Err(bad(what, format!("CurrentPlaythrough ({pt}) is negative")));
+    }
     if pt <= 1 && player_level < BASE_MAX_EXP_LEVEL {
         return Ok(1.0);
     }
     let Some(wg) = willow_globals else {
-        return Ok(1.0);
+        return Err(NotYet::not_read(
+            format!("{what}: WillowGlobals is absent for playthrough {pt} / level {player_level} combat XP modifier"),
+            RECORD_OFF,
+        )
+        .into());
     };
     let Some(mods) = object_array_opt(vm, wg, "PlayThroughBasedBalanceModifiers", what)? else {
-        return Ok(1.0);
+        return Err(NotYet::not_read(
+            format!("{what}: WillowGlobals declares no PlayThroughBasedBalanceModifiers"),
+            RECORD_OFF,
+        )
+        .into());
     };
-    if pt > 1 {
-        let Some(bm) = usize::try_from(pt).ok().and_then(|i| mods.get(i).copied().flatten()) else {
-            return Ok(1.0);
+    if pt >= 2 {
+        let slot = pt as usize;
+        let Some(bm) = mods.get(slot).copied().flatten() else {
+            return Err(NotYet::not_read(
+                format!("{what}: PlayThroughBasedBalanceModifiers[{slot}] is absent or None (unpopulated)"),
+                RECORD_OFF,
+            )
+            .into());
         };
         resident(vm, bm)?;
         let Some(entries) = struct_array_opt(vm, bm, "BalanceModifiers", what)? else {
-            return Ok(1.0);
+            return Err(NotYet::not_read(
+                format!("{what}: BalanceModifierDefinition declares no BalanceModifiers"),
+                RECORD_OFF,
+            )
+            .into());
         };
         for entry in entries.iter().rev() {
             let min_level = struct_scalar_int(vm, entry, "MinEffectiveLevel", what)?;
@@ -718,21 +844,38 @@ fn combat_playthrough_multiplier_off(
             }
         }
         Ok(1.0)
-    } else if pt >= 0 {
+    } else {
+        // pt == 0 || pt == 1 with player_level >= 50: over-50 attenuation from PlayThroughBasedBalanceModifiers[2].
         let Some(bm) = mods.get(2).copied().flatten() else {
-            return Ok(1.0);
+            return Err(NotYet::not_read(
+                format!("{what}: PlayThroughBasedBalanceModifiers[2] is absent or None for over-50 attenuation"),
+                RECORD_OFF,
+            )
+            .into());
         };
         resident(vm, bm)?;
         let class = vm.space.heap.get(bm)?.class;
         let Some(p) = vm.space.prop(class, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs") else {
-            return Ok(1.0);
+            return Err(NotYet::not_read(
+                format!(
+                    "{what}: BalanceModifierDefinition declares no ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs"
+                ),
+                RECORD_OFF,
+            )
+            .into());
         };
         let decl = vm.space.classes.decl(p);
         let idx = pt as usize;
         match decl {
             Some(d) if d.array_dim > 1 && matches!(d.kind, PropKind::Float) => {
                 if idx >= usize::try_from(d.array_dim).unwrap_or(0) {
-                    return Ok(1.0);
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{what}: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is out of bounds"
+                        ),
+                        RECORD_OFF,
+                    )
+                    .into());
                 }
                 match vm.space.read(bm, PropAddr::element(p, pt as u32))? {
                     Value::Float(f) => finite(what, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f),
@@ -750,7 +893,13 @@ fn combat_playthrough_multiplier_off(
                         what,
                         format!("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}", other.kind_name()),
                     )),
-                    None => Ok(1.0),
+                    None => Err(NotYet::not_read(
+                        format!(
+                            "{what}: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is missing"
+                        ),
+                        RECORD_OFF,
+                    )
+                    .into()),
                 }
             }
             other => Err(bad(
@@ -758,9 +907,34 @@ fn combat_playthrough_multiplier_off(
                 format!("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs has invalid layout {other:?}"),
             )),
         }
-    } else {
-        Ok(1.0)
     }
+}
+
+/// Preflights a party player's `ExpEarn` target and `ExpPool` residency before any party member receives XP (LOW-8).
+fn preflight_player_exp_earn_off(vm: &Vm, wpc: ObjRef, what: &str) -> Result<FuncId, VmError> {
+    let obj = vm.space.heap.get(wpc)?;
+    let (class, state) = (obj.class, obj.state);
+    let f = match vm.find_loaded_method(class, "ExpEarn", state) {
+        Some(Some(f)) => f,
+        Some(None) => return Err(bad(what, "the player controller has no ExpEarn")),
+        None => {
+            return Err(NotYet::not_read(
+                format!("{what}: class code for WillowPlayerController.ExpEarn is not loaded (resolving it is a load)"),
+                RECORD_OFF,
+            )
+            .into());
+        }
+    };
+    vm.check_call(f, vec![Value::Int(0), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)])?;
+    if let Some(pool) = resolve_exp_pool_off(vm, wpc)? {
+        let _ = scalar_float(vm, pool, "CurrentValue", what)?;
+        let _ = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, what)?;
+        let _ = scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, what)?;
+        if let Some(owner) = scalar_object_opt(vm, pool, "Owner", what)? {
+            resident(vm, owner)?;
+        }
+    }
+    Ok(f)
 }
 
 /// `WillowExperiencePipeline.AwardCombatExperienceToParty` in `ParityMode::Off`
@@ -811,7 +985,8 @@ pub fn award_combat_experience_to_party_off(
     let killer_share = finite(WHAT_AWARD, "killer_share", (killer_bonus + weight) * total_exp_points)?;
     let party_share = finite(WHAT_AWARD, "party_share", weight * total_exp_points)?;
 
-    // Preflight PRIArray, level-diff table, playthrough index, and balanced enemy stage before awarding any player.
+    // Preflight PRIArray, level-diff table, playthrough index, IBalancedActor.GetExpLevel, and every party player's
+    // ExpEarn / ExpPool BEFORE executing any GetExpLevel call or crediting any player (LOW-8).
     let Some(pri_array) = object_array_opt(vm, gri, "PRIArray", WHAT_AWARD)? else {
         return Ok(());
     };
@@ -820,13 +995,20 @@ pub fn award_combat_experience_to_party_off(
         None => None,
     };
     let pt = current_playthrough_off(vm, gri, WHAT_AWARD)?;
-    let enemy_stage = match killed_actor {
-        Some(k) => balanced_game_stage_off(vm, k, WHAT_AWARD)?,
+    let enemy_level_fn = match killed_actor {
+        Some(k) => preflight_balanced_exp_level_off(vm, k, WHAT_AWARD)?,
         None => None,
     };
 
-    // Plan every player's award before committing any ExpEarn / telemetry (write-free preflight).
-    let mut planned: Vec<(ObjRef, i32, i32)> = Vec::new();
+    struct PartyTarget {
+        wpc: ObjRef,
+        base_share: f32,
+        player_level: i32,
+        pt_mult: f32,
+        balanced_fn: Option<FuncId>,
+        earn_fn: FuncId,
+    }
+    let mut targets: Vec<PartyTarget> = Vec::new();
     for pri in pri_array.into_iter().flatten() {
         resident(vm, pri)?;
         let Some(owner) = scalar_object_opt(vm, pri, "Owner", WHAT_AWARD)? else {
@@ -836,22 +1018,13 @@ pub fn award_combat_experience_to_party_off(
         if !is_a(vm, owner, "WillowGame.WillowPlayerController")? {
             continue;
         }
-        let mut share = if Some(owner) == killer_wpc { killer_share } else { party_share };
-        if let (Some(e_stage), Some(rows)) = (enemy_stage, level_diff_rows.as_ref())
-            && !rows.is_empty()
-            && let Some(p_stage) = balanced_game_stage_off(vm, owner, WHAT_AWARD)?
+        let balanced_fn = if enemy_level_fn.is_some()
+            && level_diff_rows.as_ref().is_some_and(|rows| !rows.is_empty())
         {
-            let diff = (i64::from(p_stage) - i64::from(e_stage)).unsigned_abs();
-            if diff > 0 {
-                let idx = usize::try_from(diff).unwrap_or(usize::MAX).min(rows.len()) - 1;
-                let scale = if p_stage < e_stage {
-                    struct_scalar_float(vm, &rows[idx], "HigherLevelEnemyExpScale", WHAT_AWARD)?
-                } else {
-                    struct_scalar_float(vm, &rows[idx], "LowerLevelEnemyExpScale", WHAT_AWARD)?
-                };
-                share = finite(WHAT_AWARD, "level-scaled share", scale * share)?;
-            }
-        }
+            preflight_balanced_exp_level_off(vm, owner, WHAT_AWARD)?
+        } else {
+            None
+        };
         let player_level = match scalar_object_opt(vm, owner, "PlayerReplicationInfo", WHAT_AWARD)? {
             Some(wpri) => {
                 resident(vm, wpri)?;
@@ -864,21 +1037,57 @@ pub fn award_combat_experience_to_party_off(
             None => 0,
         };
         let pt_mult = combat_playthrough_multiplier_off(vm, willow_globals, pt, player_level, WHAT_AWARD)?;
-        let awarded = trunc_to_i32(WHAT_AWARD, "awarded combat XP", finite(WHAT_AWARD, "pt_mult * share", pt_mult * share)?)?;
-        planned.push((owner, player_level, awarded));
+        let earn_fn = preflight_player_exp_earn_off(vm, owner, WHAT_AWARD)?;
+        let base_share = if Some(owner) == killer_wpc { killer_share } else { party_share };
+        targets.push(PartyTarget { wpc: owner, base_share, player_level, pt_mult, balanced_fn, earn_fn });
     }
 
-    // If telemetry will fire for any player (KilledActor implements IBalancedActor), require explicit headless opt-in
-    // before mutating state.
-    if !planned.is_empty() && enemy_stage.is_some() {
+    // Preflight headless presentation opt-in before crediting any player when telemetry or ExpEarn will run.
+    if !targets.is_empty() && enemy_level_fn.is_some() {
+        require_headless_presentation(vm)?;
+    }
+    if targets.iter().any(|t| resolve_exp_pool_off(vm, t.wpc).ok().flatten().is_some()) {
         require_headless_presentation(vm)?;
     }
 
-    for (controller, player_level, amount) in planned {
+    // Resolve balanced enemy/player levels via IBalancedActor.GetExpLevel() and compute every player's final integer
+    // award before committing any ExpEarn (LOW-8).
+    let enemy_level = match (killed_actor, enemy_level_fn) {
+        (Some(k), Some(f)) => Some(call_balanced_exp_level_off(vm, k, f, WHAT_AWARD)?),
+        _ => None,
+    };
+    let mut planned: Vec<(ObjRef, i32, i32, FuncId)> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let mut share = target.base_share;
+        if let (Some(e_lvl), Some(rows), Some(p_fn)) = (enemy_level, level_diff_rows.as_ref(), target.balanced_fn) {
+            let p_lvl = call_balanced_exp_level_off(vm, target.wpc, p_fn, WHAT_AWARD)?;
+            let diff = (i64::from(p_lvl) - i64::from(e_lvl)).unsigned_abs();
+            if diff > 0 {
+                let idx = usize::try_from(diff).unwrap_or(usize::MAX).min(rows.len()) - 1;
+                let scale = if p_lvl < e_lvl {
+                    struct_scalar_float(vm, &rows[idx], "HigherLevelEnemyExpScale", WHAT_AWARD)?
+                } else {
+                    struct_scalar_float(vm, &rows[idx], "LowerLevelEnemyExpScale", WHAT_AWARD)?
+                };
+                share = finite(WHAT_AWARD, "level-scaled share", scale * share)?;
+            }
+        }
+        let awarded = trunc_to_i32(
+            WHAT_AWARD,
+            "awarded combat XP",
+            finite(WHAT_AWARD, "pt_mult * share", target.pt_mult * share)?,
+        )?;
+        planned.push((target.wpc, target.player_level, awarded, target.earn_fn));
+    }
+
+    for (controller, player_level, amount, earn_fn) in planned {
         with_state(vm, |s| {
             if let Some(last) = s.kills.last_mut()
                 && last.killed == killed_actor
             {
+                if let Some(e_lvl) = enemy_level {
+                    last.killed_level = e_lvl;
+                }
                 last.credits.push(Credit { controller, player_level, amount });
             }
         })?;
@@ -886,14 +1095,13 @@ pub fn award_combat_experience_to_party_off(
             vm,
             format!(
                 "AwardCombatExperienceToParty player_level={player_level} victim_level={} ExpEarn({amount}, 1, 1)",
-                enemy_stage.unwrap_or(0)
+                enemy_level.unwrap_or(0)
             ),
         )?;
-        let args = vec![Value::Int(amount), Value::Byte(EXPERIENCE_COMBAT), Value::Bool(true)];
-        if call_method(vm, controller, "ExpEarn", args)?.is_none() {
-            return Err(bad(WHAT_AWARD, "the player controller has no ExpEarn"));
-        }
-        if enemy_stage.is_some() {
+        // Reconciled #848 §2.3: WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1)).
+        let args = vec![Value::Int(amount), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)];
+        vm.call(earn_fn, Some(controller), args)?;
+        if enemy_level.is_some() {
             vm.log.push(HEADLESS_LEVIATHAN_XP_LINE.into());
         }
     }
@@ -905,16 +1113,11 @@ pub fn award_combat_experience_to_party_off(
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `WillowPlayerController.GetMaxExpLevel()` in `ParityMode::Off` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.4
-/// step 3 & section 7 item 2: base cap 50, clamped to `[50, MaximumPossiblePlayerLevelCap]` when declared).
+/// step 3 & section 7 item 2): returns the base cap `50`. Owned DLC level-cap pack increments (and clamping against
+/// `MaximumPossiblePlayerLevelCap`) are omitted in the base-game Off slice (**UNVERIFIED**).
 pub fn get_max_exp_level_off(vm: &Vm, wpc: ObjRef) -> Result<i32, VmError> {
     resident(vm, wpc)?;
-    let (_, globals_def) = resident_globals_off(vm, WHAT_MAX)?;
-    let max_possible = match globals_def {
-        Some(g) => scalar_int_opt(vm, g, "MaximumPossiblePlayerLevelCap", BASE_MAX_EXP_LEVEL, WHAT_MAX)?,
-        None => BASE_MAX_EXP_LEVEL,
-    };
-    let upper = max_possible.max(BASE_MAX_EXP_LEVEL);
-    Ok(BASE_MAX_EXP_LEVEL.clamp(BASE_MAX_EXP_LEVEL, upper))
+    Ok(BASE_MAX_EXP_LEVEL)
 }
 
 /// `WillowPlayerController.GetExpPointsRequiredForLevel(int Level)` in `ParityMode::Off`
@@ -970,9 +1173,7 @@ pub fn get_exp_points_off(vm: &mut Vm, wpc: ObjRef) -> Result<i32, VmError> {
     if loaded_from_save > cap {
         return Ok(loaded_from_save);
     }
-    let pool_ref_val = scalar_struct(vm, wpc, "ExpPool", WHAT_PTS)?;
-    let pool_ref = ow_world::pools::read_ref(&vm.space, &pool_ref_val)?;
-    let Some(pool) = crate::shield_stage::resolve_resident(vm, pool_ref)? else {
+    let Some(pool) = resolve_exp_pool_off(vm, wpc)? else {
         return Ok(0);
     };
     let cur = scalar_float(vm, pool, "CurrentValue", WHAT_PTS)?;
@@ -980,20 +1181,27 @@ pub fn get_exp_points_off(vm: &mut Vm, wpc: ObjRef) -> Result<i32, VmError> {
     Ok(cur_i32.min(cap))
 }
 
-/// `WillowPlayerController.ExpEarn(int Exp, EExperienceType ExpType, bool bShowFeedback)` in `ParityMode::Off`
-/// (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.4 step 1, UNVERIFIED in game).
-pub fn exp_earn_off(vm: &mut Vm, wpc: ObjRef, exp: i32, exp_type: u8, _show_feedback: bool) -> Result<(), VmError> {
+/// `WillowPlayerController.ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` in
+/// `ParityMode::Off` (reconciled #848 @ `081f626` §2.4 step 1, UNVERIFIED in game). Returns the integer XP gained
+/// (`0` if `ExpPool` is missing or the pool was not raised).
+pub fn exp_earn_off(
+    vm: &mut Vm,
+    wpc: ObjRef,
+    exp: i32,
+    source: u8,
+    exp_type_arg: Option<u8>,
+) -> Result<i32, VmError> {
     resident(vm, wpc)?;
-    let pool_ref_val = scalar_struct(vm, wpc, "ExpPool", WHAT_EARN)?;
-    let pool_ref = ow_world::pools::read_ref(&vm.space, &pool_ref_val)?;
-    let Some(pool) = crate::shield_stage::resolve_resident(vm, pool_ref)? else {
-        return Ok(());
+    let Some(pool) = resolve_exp_pool_off(vm, wpc)? else {
+        return Ok(0);
     };
-    if !is_a(vm, pool, "WillowGame.ExperienceResourcePool")? {
-        return Ok(());
-    }
 
-    // Read-only preflight.
+    // LOW-7: Headless presentation check BEFORE computing cap (which writes global slot 0), ensuring true zero writes
+    // on refusal (hub ruling 2026-12-04-26).
+    require_headless_presentation(vm)?;
+
+    // Read-only preflight before computing cap or mutating the pool.
+    let exp_type = exp_type_arg.unwrap_or(EXPERIENCE_GENERIC);
     let current = scalar_float(vm, pool, "CurrentValue", WHAT_EARN)?;
     let all_scale = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, WHAT_EARN)?;
     let type_scale = match exp_type {
@@ -1002,6 +1210,16 @@ pub fn exp_earn_off(vm: &mut Vm, wpc: ObjRef, exp: i32, exp_type: u8, _show_feed
         _ => 1.0,
     };
     let pool_owner = scalar_object_opt(vm, pool, "Owner", WHAT_EARN)?;
+    let pool_class = vm.space.heap.get(pool)?.class;
+    let cur_prop = vm.space.prop(pool_class, "CurrentValue").ok_or_else(|| bad(WHAT_EARN, "pool declares no CurrentValue"))?;
+    let last_mod = vm.space.prop(pool_class, "LastModifiedTime");
+    let world_time = if let Some(info) = world_info_off(vm)? {
+        resident(vm, info)?;
+        Some(scalar_float_opt(vm, info, "TimeSeconds", 0.0, WHAT_EARN)?)
+    } else {
+        None
+    };
+
     let cap: f32 = if let Some(owner) = pool_owner
         && {
             resident(vm, owner)?;
@@ -1023,20 +1241,9 @@ pub fn exp_earn_off(vm: &mut Vm, wpc: ObjRef, exp: i32, exp_type: u8, _show_feed
         will_update = new_val > current;
     }
 
-    // Headless presentation check BEFORE any heap write (hub ruling 2026-12-04-26).
-    require_headless_presentation(vm)?;
-
-    let pool_class = vm.space.heap.get(pool)?.class;
-    let cur_prop = vm.space.prop(pool_class, "CurrentValue").ok_or_else(|| bad(WHAT_EARN, "pool declares no CurrentValue"))?;
-    let last_mod = vm.space.prop(pool_class, "LastModifiedTime");
-    let world_time = if let Some(info) = world_info_off(vm)? {
-        resident(vm, info)?;
-        Some(scalar_float_opt(vm, info, "TimeSeconds", 0.0, WHAT_EARN)?)
-    } else {
-        None
-    };
-
+    let mut gained = 0i32;
     if will_update {
+        gained = trunc_to_i32(WHAT_EARN, "gained experience", finite(WHAT_EARN, "new_val - current", new_val - current)?)?;
         vm.space
             .heap
             .check_write_in(&vm.space.classes, pool, PropAddr::scalar(cur_prop), &[], &Value::Float(new_val))
@@ -1059,33 +1266,82 @@ pub fn exp_earn_off(vm: &mut Vm, wpc: ObjRef, exp: i32, exp_type: u8, _show_feed
     }
     // Local player controller HUD/LCD XP bar update.
     vm.log.push(HEADLESS_LCD_EXP_LINE.into());
+    notify_exp_earn_observer(vm, wpc, exp, source, exp_type_arg, gained, new_val)?;
+    Ok(gained)
+}
+
+/// Validates and runs the reconciled `ApplyExpPointsToExpLevel` pool snapshot tail (reconciled #848 @ `081f626` §2.4
+/// step 5; review r1 of #852 MED-4 & LOW-6):
+/// - Never writes `MaxValue`.
+/// - If `ResourcePool.bCreatedAndNotModified` is true and `abs(CurrentValue - LastCurrentValue) > 0.0001` (double
+///   precision), clears `bCreatedAndNotModified = false`.
+/// - Unconditionally snapshots `LastCurrentValue = CurrentValue`, `LastMinValue = MinValue`, `LastMaxValue = MaxValue`.
+fn snapshot_exp_pool_off(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
+    let pool_class = vm.space.heap.get(pool)?.class;
+    let cur = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
+    let min_v = scalar_float(vm, pool, "MinValue", WHAT_APPLY)?;
+    let max_v = scalar_float(vm, pool, "MaxValue", WHAT_APPLY)?;
+    let last_cur = scalar_float(vm, pool, "LastCurrentValue", WHAT_APPLY)?;
+    let created_unmodified = scalar_bool(vm, pool, "bCreatedAndNotModified", WHAT_APPLY)?;
+
+    let p_created = vm.space.prop(pool_class, "bCreatedAndNotModified").ok_or_else(|| bad(WHAT_APPLY, "pool declares no bCreatedAndNotModified"))?;
+    let p_last_cur = vm.space.prop(pool_class, "LastCurrentValue").ok_or_else(|| bad(WHAT_APPLY, "pool declares no LastCurrentValue"))?;
+    let p_last_min = vm.space.prop(pool_class, "LastMinValue").ok_or_else(|| bad(WHAT_APPLY, "pool declares no LastMinValue"))?;
+    let p_last_max = vm.space.prop(pool_class, "LastMaxValue").ok_or_else(|| bad(WHAT_APPLY, "pool declares no LastMaxValue"))?;
+    for (name, p) in [("LastMinValue", p_last_min), ("LastMaxValue", p_last_max)] {
+        match vm.space.classes.decl(p) {
+            Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
+            other => return Err(bad(WHAT_APPLY, format!("{name} is declared as {other:?}, not a scalar float"))),
+        }
+    }
+
+    let clear_created = created_unmodified && (f64::from(cur) - f64::from(last_cur)).abs() > 0.0001;
+    if clear_created {
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, pool, PropAddr::scalar(p_created), &[], &Value::Bool(false))
+            .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
+    }
+    for (p, v) in [
+        (p_last_cur, Value::Float(cur)),
+        (p_last_min, Value::Float(min_v)),
+        (p_last_max, Value::Float(max_v)),
+    ] {
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, pool, PropAddr::scalar(p), &[], &v)
+            .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
+    }
+
+    if clear_created {
+        vm.space.write(pool, PropAddr::scalar(p_created), Value::Bool(false))?;
+    }
+    vm.space.write(pool, PropAddr::scalar(p_last_cur), Value::Float(cur))?;
+    vm.space.write(pool, PropAddr::scalar(p_last_min), Value::Float(min_v))?;
+    vm.space.write(pool, PropAddr::scalar(p_last_max), Value::Float(max_v))?;
     Ok(())
 }
 
-/// Refreshes `ExperienceResourcePool.MaxValue` if declared as a scalar float (`ExpPointsNextLevelAt` when `>= 1`,
-/// else the max-level cap).
-fn refresh_exp_pool_max_off(vm: &mut Vm, pool: ObjRef, wpc: ObjRef, pri: ObjRef) -> Result<(), VmError> {
+/// Preflights the pool snapshot fields on `pool` without writing anything.
+fn preflight_snapshot_exp_pool_off(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
     let pool_class = vm.space.heap.get(pool)?.class;
-    let Some(max_prop) = vm.space.prop(pool_class, "MaxValue") else {
-        return Ok(());
-    };
-    match vm.space.classes.decl(max_prop) {
-        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) => {}
-        other => return Err(bad(WHAT_APPLY, format!("MaxValue is declared as {other:?}, not a scalar float"))),
+    let _ = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
+    let _ = scalar_float(vm, pool, "MinValue", WHAT_APPLY)?;
+    let _ = scalar_float(vm, pool, "MaxValue", WHAT_APPLY)?;
+    let _ = scalar_float(vm, pool, "LastCurrentValue", WHAT_APPLY)?;
+    let _ = scalar_bool(vm, pool, "bCreatedAndNotModified", WHAT_APPLY)?;
+    for name in ["LastMinValue", "LastMaxValue"] {
+        let p = vm.space.prop(pool_class, name).ok_or_else(|| bad(WHAT_APPLY, format!("pool declares no {name}")))?;
+        match vm.space.classes.decl(p) {
+            Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
+            other => return Err(bad(WHAT_APPLY, format!("{name} is declared as {other:?}, not a scalar float"))),
+        }
     }
-    let next_at = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
-    let max_val = if next_at >= 1 {
-        next_at as f32
-    } else {
-        let max_level = get_max_exp_level_off(vm, wpc)?;
-        get_exp_points_required_for_level_off(vm, wpc, max_level)? as f32
-    };
-    vm.space.write(pool, PropAddr::scalar(max_prop), Value::Float(max_val))?;
     Ok(())
 }
 
 /// `ExperienceResourcePool.ApplyExpPointsToExpLevel(bool bCheated)` in `ParityMode::Off`
-/// (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.4 step 5, UNVERIFIED in game).
+/// (reconciled #848 @ `081f626` §2.4 step 5; review r1 of #852 MED-4 & LOW-6, UNVERIFIED in game).
 pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: bool) -> Result<(), VmError> {
     resident(vm, pool)?;
     if !is_a(vm, pool, "WillowGame.ExperienceResourcePool")? {
@@ -1109,11 +1365,17 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     if !is_a(vm, pri, "WillowGame.WillowPlayerReplicationInfo")? {
         return Ok(());
     }
-    // Fitted guard (section 2.4 step 5, UNVERIFIED): requires PlayerClass != None.
+    // Fitted guard (reconciled #848 §2.4 step 5, UNVERIFIED (fitted)): requires WPC.PlayerClass != None.
     let Some(pclass) = scalar_object_opt(vm, wpc, "PlayerClass", WHAT_APPLY)? else {
         return Ok(());
     };
     resident(vm, pclass)?;
+
+    // Write-free preflight of all required pool, controller, and PRI fields before any mutation.
+    preflight_snapshot_exp_pool_off(vm, pool)?;
+    // Fitted guard flag (reconciled #848 §2.4 step 5, UNVERIFIED (fitted)): WillowPlayerController.bSuppressCoopLevelUpDing.
+    let _ = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
+    let _ = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
 
     let current = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
     let next_at = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
@@ -1121,9 +1383,21 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     let max_level = get_max_exp_level_off(vm, wpc)?;
 
     if (next_at as f32) <= current {
-        // Preflight headless presentation opt-in before running any level-up mutations.
         if next_at >= 1 && exp_level < max_level {
             require_headless_presentation(vm)?;
+            let wpc_obj = vm.space.heap.get(wpc)?;
+            let (wpc_class, wpc_state) = (wpc_obj.class, wpc_obj.state);
+            match vm.find_loaded_method(wpc_class, "ExpLevelUp", wpc_state) {
+                Some(Some(f)) => vm.check_call(f, vec![Value::Bool(cheated)])?,
+                Some(None) => return Err(bad(WHAT_APPLY, "WillowPlayerController has no ExpLevelUp method")),
+                None => {
+                    return Err(NotYet::not_read(
+                        format!("{WHAT_APPLY}: class code for WillowPlayerController.ExpLevelUp is not loaded"),
+                        RECORD_OFF,
+                    )
+                    .into());
+                }
+            }
         }
         let mut did_level_up = false;
         let bound = usize::try_from(max_level.max(0)).unwrap_or(0).saturating_add(1);
@@ -1137,7 +1411,8 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
             if call_method(vm, wpc, "ExpLevelUp", vec![Value::Bool(cheated)])?.is_none() {
                 return Err(bad(WHAT_APPLY, "WillowPlayerController has no ExpLevelUp method"));
             }
-            let suppress = scalar_bool_opt(vm, wpc, "bSuppressLevelUpCount", false, WHAT_APPLY)?;
+            // UNVERIFIED (fitted): WillowPlayerController.bSuppressCoopLevelUpDing suppresses LevelUpCount / ding.
+            let suppress = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
             if !suppress {
                 did_level_up = true;
             }
@@ -1149,25 +1424,29 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
         }
         if did_level_up {
             let pri_class = vm.space.heap.get(pri)?.class;
-            if let Some(p) = vm.space.prop(pri_class, "LevelUpCount") {
-                let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
-                let next_count = count
-                    .checked_add(1)
-                    .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
-                vm.space.write(pri, PropAddr::scalar(p), Value::Int(next_count))?;
-            }
+            let p = vm.space.prop(pri_class, "LevelUpCount").ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
+            let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
+            let next_count = count
+                .checked_add(1)
+                .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
+            vm.space.write(pri, PropAddr::scalar(p), Value::Int(next_count))?;
             vm.log.push(HEADLESS_LEVEL_REPLICATION_LINE.into());
-            refresh_exp_pool_max_off(vm, pool, wpc, pri)?;
         }
+        // LOW-6 & MED-4: Pool snapshot tail runs unconditionally (even when did_level_up == false), never writing MaxValue.
+        snapshot_exp_pool_off(vm, pool)?;
     } else {
-        // Clear fitted suppress flag if declared, then refresh MaxValue.
+        // Clear fitted suppress flag (UNVERIFIED (fitted)), then run the pool snapshot tail.
         let wpc_class = vm.space.heap.get(wpc)?.class;
-        if let Some(p) = vm.space.prop(wpc_class, "bSuppressLevelUpCount")
-            && matches!(vm.space.classes.decl(p), Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool))
-        {
-            vm.space.write(wpc, PropAddr::scalar(p), Value::Bool(false))?;
-        }
-        refresh_exp_pool_max_off(vm, pool, wpc, pri)?;
+        let p = vm
+            .space
+            .prop(wpc_class, "bSuppressCoopLevelUpDing")
+            .ok_or_else(|| bad(WHAT_APPLY, "WPC declares no bSuppressCoopLevelUpDing"))?;
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, wpc, PropAddr::scalar(p), &[], &Value::Bool(false))
+            .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
+        vm.space.write(wpc, PropAddr::scalar(p), Value::Bool(false))?;
+        snapshot_exp_pool_off(vm, pool)?;
     }
     Ok(())
 }
@@ -1193,18 +1472,31 @@ fn parse_exp_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<i32, VmErro
     }
     match c.arg(i)? {
         Value::Int(v) => Ok(*v),
-        Value::Float(f) => trunc_to_i32(what, "Exp", *f),
         other => Err(bad(what, format!("Exp holds {}, not an int", other.kind_name()))),
     }
 }
 
-fn parse_u8_opt(c: &NativeCall<'_>, i: usize, default: u8, what: &str, name: &str) -> Result<u8, VmError> {
+fn parse_u8_req(c: &NativeCall<'_>, i: usize, what: &str, name: &str) -> Result<u8, VmError> {
     if !c.has(i) {
-        return Ok(default);
+        return Err(bad(what, format!("missing argument {i} ({name})")));
     }
     match c.arg(i)? {
         Value::Byte(b) => Ok(*b),
         Value::Int(v) => u8::try_from(*v).map_err(|_| bad(what, format!("{name} ({v}) out of byte range"))),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn parse_u8_opt_arg(c: &NativeCall<'_>, i: usize, what: &str, name: &str) -> Result<Option<u8>, VmError> {
+    if !c.has(i) {
+        return Ok(None);
+    }
+    match c.arg(i)? {
+        Value::None => Ok(None),
+        Value::Byte(b) => Ok(Some(*b)),
+        Value::Int(v) => u8::try_from(*v)
+            .map(Some)
+            .map_err(|_| bad(what, format!("{name} ({v}) out of byte range"))),
         other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
     }
 }
@@ -1218,37 +1510,6 @@ fn parse_bool_opt(c: &NativeCall<'_>, i: usize, default: bool, what: &str, name:
         Value::Byte(b) => Ok(*b != 0),
         other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
     }
-}
-
-/// Binds the standalone Off XP/progression natives (`ExpEarn`, `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`,
-/// `GetExpPoints`, `ApplyExpPointsToExpLevel`, plus `CalculateExperiencePointsForKill`, `AwardCombatExperienceToParty`,
-/// and the `2026-12-04-26` presentation stand-ins). Keep-existing; `ParityMode::Reference` binds nothing.
-pub fn register_xp_progression_off(vm: &mut Vm) -> Result<(), VmError> {
-    if vm.parity != ParityMode::Off {
-        return Ok(());
-    }
-    register(vm)?;
-    bind_fn(vm, EXP_EARN, |c| {
-        let wpc = c.this.ok_or_else(|| bad(WHAT_EARN, "called without a WillowPlayerController"))?;
-        let exp = parse_exp_arg(c, 0, WHAT_EARN)?;
-        let exp_type = parse_u8_opt(c, 1, EXPERIENCE_GENERIC, WHAT_EARN, "ExpType")?;
-        let show = parse_bool_opt(c, 2, true, WHAT_EARN, "bShowFeedback")?;
-        exp_earn_off(c.vm, wpc, exp, exp_type, show)?;
-        Ok(Value::None)
-    })?;
-    bind_fn(vm, GET_EXP_FOR_LEVEL, |c| {
-        let wpc = c.this.ok_or_else(|| bad(WHAT_REQ, "called without a WillowPlayerController"))?;
-        let level = match c.arg(0)? {
-            Value::Int(i) => *i,
-            other => return Err(bad(WHAT_REQ, format!("Level holds {}, not an int", other.kind_name()))),
-        };
-        Ok(Value::Int(get_exp_points_required_for_level_off(c.vm, wpc, level)?))
-    })?;
-    bind_fn(vm, GET_MAX_EXP_LEVEL, |c| {
-        let wpc = c.this.ok_or_else(|| bad(WHAT_MAX, "called without a WillowPlayerController"))?;
-        Ok(Value::Int(get_max_exp_level_off(c.vm, wpc)?))
-    })?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1272,12 +1533,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             let damage_type = arg_object(c, 4)?;
             let vm = &mut *c.vm;
             let award = calculate_experience_points_for_kill_off(vm, killer, killed, critical, source, damage_type)?;
-            let killed_level = match killed {
-                Some(k) => balanced_game_stage_off(vm, k, WHAT_CALC)?.unwrap_or(0),
-                None => 0,
-            };
+            // MED-3: Do NOT invoke IBalancedActor.GetExpLevel() here just for logging; AwardCombatExperienceToParty
+            // populates killed_level when it evaluates IBalancedActor.GetExpLevel().
             with_state(vm, |s| {
-                s.kills.push(Kill { killed, killed_level, award, credits: Vec::new() });
+                s.kills.push(Kill { killed, killed_level: 0, award, credits: Vec::new() });
             })?;
             note(vm, format!("CalculateExperiencePointsForKill award={}", fmt_f(f64::from(award), 6)))?;
             return Ok(Value::Float(award));
@@ -1397,25 +1656,47 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::None)
     })?;
 
-    // Off-only bindings that do not overlap with ow-mission::MissionScript's bridge bindings (`ExpEarn`,
-    // `GetMaxExpLevel`, `GetExpPointsRequiredForLevel` are bound separately via `register_xp_progression_off`).
+    // Off-only single owner for all five progression natives + true native presentation stand-ins (review r1 of #852,
+    // MED-2 & LOW-9). `ParityMode::Reference` binds none of these.
     if vm.parity == ParityMode::Off {
+        if vm.service::<OffXpProgression>().is_none() {
+            vm.add_service(OffXpProgression::default())?;
+        }
+        bind_fn(vm, EXP_EARN, |c| {
+            let wpc = c.this.ok_or_else(|| bad(WHAT_EARN, "called without a WillowPlayerController"))?;
+            let exp = parse_exp_arg(c, 0, WHAT_EARN)?;
+            let source = parse_u8_req(c, 1, WHAT_EARN, "Source")?;
+            let exp_type = parse_u8_opt_arg(c, 2, WHAT_EARN, "ExpType")?;
+            exp_earn_off(c.vm, wpc, exp, source, exp_type)?;
+            Ok(Value::None)
+        })?;
+        bind_fn(vm, GET_EXP_FOR_LEVEL, |c| {
+            let wpc = c.this.ok_or_else(|| bad(WHAT_REQ, "called without a WillowPlayerController"))?;
+            let level = match c.arg(0)? {
+                Value::Int(i) => *i,
+                other => return Err(bad(WHAT_REQ, format!("Level holds {}, not an int", other.kind_name()))),
+            };
+            Ok(Value::Int(get_exp_points_required_for_level_off(c.vm, wpc, level)?))
+        })?;
+        bind_fn(vm, GET_MAX_EXP_LEVEL, |c| {
+            let wpc = c.this.ok_or_else(|| bad(WHAT_MAX, "called without a WillowPlayerController"))?;
+            Ok(Value::Int(get_max_exp_level_off(c.vm, wpc)?))
+        })?;
+        bind_fn(vm, GET_EXP_POINTS, |c| {
+            let wpc = c.this.ok_or_else(|| bad(WHAT_PTS, "called without a WillowPlayerController"))?;
+            Ok(Value::Int(get_exp_points_off(c.vm, wpc)?))
+        })?;
         bind_fn(vm, APPLY_EXP_TO_LEVEL, |c| {
             let pool = c.this.ok_or_else(|| bad(WHAT_APPLY, "called without an ExperienceResourcePool"))?;
             let cheated = parse_bool_opt(c, 0, false, WHAT_APPLY, "bCheated")?;
             apply_exp_points_to_exp_level_off(c.vm, pool, cheated)?;
             Ok(Value::None)
         })?;
-        bind_fn(vm, GET_EXP_POINTS, |c| {
-            let wpc = c.this.ok_or_else(|| bad(WHAT_PTS, "called without a WillowPlayerController"))?;
-            Ok(Value::Int(get_exp_points_off(c.vm, wpc)?))
-        })?;
+        // True native presentation/telemetry hooks only (LOW-9: BroadcastLocalizedMessage, ClientOnExpLevelChange, and
+        // SetNeedsUpdateOnlineGameSettings are UnrealScript in Engine.upk / WillowGame.upk).
         bind_headless_presentation_noop(vm, RECORD_POINTS_EARNED, HEADLESS_LEVIATHAN_XP_LINE)?;
+        bind_headless_presentation_noop(vm, RECORD_PLAYER_LEVEL_EVENT, HEADLESS_LEVIATHAN_LEVEL_LINE)?;
         bind_headless_presentation_noop(vm, UPDATE_LCD_EXP, HEADLESS_LCD_EXP_LINE)?;
-        bind_headless_presentation_noop(vm, BROADCAST_LOCALIZED_ENGINE, HEADLESS_BROADCAST_MSG_LINE)?;
-        bind_headless_presentation_noop(vm, BROADCAST_LOCALIZED_WILLOW, HEADLESS_BROADCAST_MSG_LINE)?;
-        bind_headless_presentation_noop(vm, CLIENT_ON_LEVEL_CHANGE, HEADLESS_CLIENT_LEVEL_LINE)?;
-        bind_headless_presentation_noop(vm, SET_NEEDS_UPDATE_SETTINGS, HEADLESS_ONLINE_SETTINGS_LINE)?;
     }
 
     Ok(())
