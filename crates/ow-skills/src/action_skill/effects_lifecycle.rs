@@ -170,7 +170,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    bind_fn(vm, COMPOUND_EVALUATE, compound_evaluate_native)?;
+    bind_fn(vm, COMPOUND_EVALUATE, ow_combat::death::compound_evaluate_off)?;
     bind_fn(vm, SKILL_ADD_EFFECT, add_skill_effect_native)?;
     bind_fn(vm, SKILL_ADJUST_MODIFIERS, adjust_modifiers_native)?;
     bind_fn(vm, SKILL_FORCE_REFRESH, force_refresh_native)?;
@@ -198,8 +198,13 @@ fn obj_display_name(vm: &Vm, o: ObjRef) -> String {
 }
 
 fn ensure_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
-    let _ = vm.space.heap.get(o)?;
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_read(
             format!("{what}: {} is an unloaded handle (a load is a write)", obj_display_name(vm, o)),
             RECORD,
@@ -207,6 +212,53 @@ fn ensure_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
         .into());
     }
     Ok(())
+}
+
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
+}
+
+fn after_counted_writes(vm: &Vm, before: (u64, u64, u64, u64), err: VmError) -> VmError {
+    match err {
+        VmError::NotYet(n) if marks(vm) != before => VmError::NotYet(n.after_partial_writes()),
+        other => other,
+    }
+}
+
+fn with_partial_writes<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, VmError>) -> Result<T, VmError> {
+    let before = marks(vm);
+    f(vm).map_err(|e| after_counted_writes(vm, before, e))
+}
+
+/// Strictly load-free method lookup: refuses `NotRead` if `o`'s class has unloaded package code,
+/// falling back to `method_of` only when the class's package code is already loaded or absent.
+fn loaded_method_of(vm: &mut Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    let entry = vm.space.heap.get(o)?;
+    if vm.find_loaded_method(entry.class, name, entry.state).is_none() {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} code is not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    method_of(vm, o, name)
+}
+
+fn call_bool_loaded(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>, what: &str) -> Result<bool, VmError> {
+    let entry = vm.space.heap.get(o)?;
+    if vm.find_loaded_method(entry.class, name, entry.state).is_none() {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} code is not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    call_bool(vm, o, name, args)
 }
 
 fn prop_scalar<'a>(vm: &'a Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, &'a PropertyDecl), VmError> {
@@ -680,49 +732,17 @@ fn parse_effect_target_field(vm: &Vm, decl: &PropertyDecl, v: &Value, what: &str
 
 fn call_evaluator_resident(vm: &mut Vm, evaluator: ObjRef, context: Option<ObjRef>, what: &str) -> Result<bool, VmError> {
     ensure_resident(vm, evaluator, what)?;
-    call_bool(vm, evaluator, "Evaluate", vec![Value::Object(context)])
+    call_bool_loaded(vm, evaluator, "Evaluate", vec![Value::Object(context)], what)
 }
 
 /// `CompoundExpressionEvaluator.Evaluate(Object Context)` in `ParityMode::Off` (§3.1, UNVERIFIED):
-/// `Operator` `0 = Or`, `1 = And`; `None` child evaluates as `true`; short-circuits `And` on false `Expression1` and
-/// `Or` on true `Expression1` without touching `Expression2`.
+/// delegates to the canonical shared Off implementation [`ow_combat::death::evaluate_compound_expression_off`].
 pub fn evaluate_compound_expression(
     vm: &mut Vm,
     evaluator: ObjRef,
     context: Option<ObjRef>,
 ) -> Result<bool, VmError> {
-    const WHAT: &str = COMPOUND_EVALUATE;
-    ensure_resident(vm, evaluator, WHAT)?;
-    let (_, expr1) = read_obj(vm, evaluator, "Expression1", WHAT)?;
-    let (_, expr2) = read_obj(vm, evaluator, "Expression2", WHAT)?;
-    let (_, op) = read_byte(vm, evaluator, "Operator", WHAT)?;
-    if op > 1 {
-        return Err(script_error(
-            WHAT,
-            format!("Operator byte {op} outside CompoundExpressionEvaluator operator (0 = Or, 1 = And)"),
-        ));
-    }
-    let first = match expr1 {
-        None => true,
-        Some(e1) => call_evaluator_resident(vm, e1, context, WHAT)?,
-    };
-    if op == 1 && !first {
-        return Ok(false);
-    }
-    if op == 0 && first {
-        return Ok(true);
-    }
-    let second = match expr2 {
-        None => true,
-        Some(e2) => call_evaluator_resident(vm, e2, context, WHAT)?,
-    };
-    Ok(if op == 0 { first || second } else { first && second })
-}
-
-fn compound_evaluate_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let me = this(c, COMPOUND_EVALUATE)?;
-    let ctx = arg_opt_obj(c, 0, COMPOUND_EVALUATE)?;
-    Ok(Value::Bool(evaluate_compound_expression(c.vm, me, ctx)?))
+    ow_combat::death::evaluate_compound_expression_off(vm, evaluator, context)
 }
 
 struct ParsedConstraint {
@@ -1586,8 +1606,10 @@ pub fn adjust_modifiers(
     mode: AdjustModifierMode,
     suppress_notify: bool,
 ) -> Result<(), VmError> {
-    let ops = plan_adjust_modifiers(vm, skill, mode, SKILL_ADJUST_MODIFIERS)?;
-    commit_adjust_modifiers(vm, &ops, mode, suppress_notify)
+    with_partial_writes(vm, |vm| {
+        let ops = plan_adjust_modifiers(vm, skill, mode, SKILL_ADJUST_MODIFIERS)?;
+        commit_adjust_modifiers(vm, &ops, mode, suppress_notify)
+    })
 }
 
 fn adjust_modifiers_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -1612,6 +1634,7 @@ fn adjust_modifiers_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// invokes `Skill.Refresh`.
 pub fn skill_force_refresh(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = SKILL_FORCE_REFRESH;
+    let before = marks(vm);
     ensure_resident(vm, skill, WHAT)?;
     let (force_prop, _) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
     check_write(vm, skill, force_prop, &Value::Bool(true), WHAT)?;
@@ -1626,7 +1649,7 @@ pub fn skill_force_refresh(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
         vm.space.write(skill, PropAddr::scalar(force_prop), Value::Bool(true))?;
         return Ok(());
     }
-    skill_refresh_inner(vm, skill, true)
+    skill_refresh_inner(vm, skill, true).map_err(|e| after_counted_writes(vm, before, e))
 }
 
 fn force_refresh_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -1637,7 +1660,8 @@ fn force_refresh_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 /// `Skill.Refresh()` in `ParityMode::Off` (§2.1 & §6.1, UNVERIFIED).
 pub fn skill_refresh(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
-    skill_refresh_inner(vm, skill, false)
+    let before = marks(vm);
+    skill_refresh_inner(vm, skill, false).map_err(|e| after_counted_writes(vm, before, e))
 }
 
 fn refresh_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -1652,7 +1676,7 @@ fn dispatch_state_transition(vm: &mut Vm, skill: ObjRef, target: SkillState) -> 
         SkillState::Active => "Resume",
         SkillState::Paused => "Pause",
     };
-    if let Some(f) = method_of(vm, skill, name)? {
+    if let Some(f) = loaded_method_of(vm, skill, name, SKILL_REFRESH)? {
         vm.call(f, Some(skill), Vec::new())?;
         return Ok(());
     }
@@ -1735,7 +1759,7 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                     let wants_slot = read_opt_bool(vm, skill, "bWantsToDeactivate", WHAT)?;
                     let already_wants = wants_slot.is_some_and(|(_, b)| b);
                     if !already_wants {
-                        let Some(on_wants) = method_of(vm, as_obj, "OnActionSkillWantsToDeactivate")? else {
+                        let Some(on_wants) = loaded_method_of(vm, as_obj, "OnActionSkillWantsToDeactivate", WHAT)? else {
                             return Err(NotYet::not_read(
                                 "Skill.Refresh: ActionSkill.OnActionSkillWantsToDeactivate is not declared",
                                 RECORD,
@@ -1748,7 +1772,7 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                         }
                         vm.call(on_wants, Some(as_obj), Vec::new())?;
                     }
-                    let blocked = call_bool(vm, as_obj, "IsDeactivateBlocked", Vec::new())?;
+                    let blocked = call_bool_loaded(vm, as_obj, "IsDeactivateBlocked", Vec::new(), WHAT)?;
                     if !blocked {
                         if let Some((cp, _)) = cached_slot {
                             check_write(vm, skill, cp, &Value::Object(None), WHAT)?;
@@ -1988,7 +2012,7 @@ fn client_console_command_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
 // ---------------------------------------------------------------------------------------------------------------
 
 fn fire_skill_event_if_declared(vm: &mut Vm, skill: ObjRef, event_id: u8) -> Result<(), VmError> {
-    let Some(f) = method_of(vm, skill, "NotifySkillEvent")? else {
+    let Some(f) = loaded_method_of(vm, skill, "NotifySkillEvent", "Skill.NotifySkillEvent")? else {
         return Ok(());
     };
     let nparams = vm.function(f).map(|d| d.params.len()).unwrap_or(0);
@@ -2095,6 +2119,10 @@ pub fn skill_initialize(
 /// strict write-free preflight on constraints, behavior provider registration, effects, modifiers, vision mode, and
 /// console actions before committing in exact §4 order.
 pub fn skill_activate(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
+    with_partial_writes(vm, |vm| skill_activate_inner(vm, skill))
+}
+
+fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
     const WHAT: &str = "WillowGame.Skill.Activate";
     ensure_resident(vm, skill, WHAT)?;
 
@@ -2170,7 +2198,7 @@ pub fn skill_activate(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
     let inst_pawn = resolve_instigator_pawn(vm, inst_opt, WHAT)?;
     let action_started_fn = if archetype.is_some() {
         if let Some(pawn) = inst_pawn {
-            let Some(f) = method_of(vm, pawn, "ActionSkillStarted")? else {
+            let Some(f) = loaded_method_of(vm, pawn, "ActionSkillStarted", WHAT)? else {
                 return Err(NotYet::not_read(
                     "Skill.Activate: WillowPawn.ActionSkillStarted is not declared on instigator pawn",
                     RECORD,
@@ -2254,6 +2282,10 @@ pub fn skill_activate(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
 /// modifiers (mode 2), nulls every `SkillEffects` entry's `Modifier` and empties `SkillEffects`, sets `SkillState =
 /// Deactivated`, calls `ActionSkillEnded` (when `ActionSkillArchetype != None`), and runs `RemoveVisionModeFromPawns`.
 pub fn skill_deactivate(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
+    with_partial_writes(vm, |vm| skill_deactivate_inner(vm, skill))
+}
+
+fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowGame.Skill.Deactivate";
     ensure_resident(vm, skill, WHAT)?;
 
@@ -2306,7 +2338,7 @@ pub fn skill_deactivate(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     let inst_pawn = resolve_instigator_pawn(vm, inst_opt, WHAT)?;
     let action_ended_fn = if archetype.is_some() {
         if let Some(pawn) = inst_pawn {
-            let Some(f) = method_of(vm, pawn, "ActionSkillEnded")? else {
+            let Some(f) = loaded_method_of(vm, pawn, "ActionSkillEnded", WHAT)? else {
                 return Err(NotYet::not_read(
                     "Skill.Deactivate: WillowPawn.ActionSkillEnded is not declared on instigator pawn",
                     RECORD,
@@ -2354,6 +2386,10 @@ pub fn skill_deactivate(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
 /// `Skill.Pause()` in `ParityMode::Off` (§4, UNVERIFIED): when `Active`, removes non-simple modifiers (mode 2), sets
 /// `SkillState = Paused`, fires `NotifySkillEvent(2)`, and sets `bForceRefreshModifiersNextTick = true`.
 pub fn skill_pause(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
+    with_partial_writes(vm, |vm| skill_pause_inner(vm, skill))
+}
+
+fn skill_pause_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowGame.Skill.Pause";
     ensure_resident(vm, skill, WHAT)?;
     if read_skill_state(vm, skill, WHAT)? != SkillState::Active {
@@ -2375,6 +2411,10 @@ pub fn skill_pause(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
 /// `Skill.Resume()` in `ParityMode::Off` (§4, UNVERIFIED): when `Paused`, re-adds non-simple modifiers (mode 1), sets
 /// `SkillState = Active`, fires `NotifySkillEvent(3)`, and sets `bForceRefreshModifiersNextTick = true`.
 pub fn skill_resume(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
+    with_partial_writes(vm, |vm| skill_resume_inner(vm, skill))
+}
+
+fn skill_resume_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowGame.Skill.Resume";
     ensure_resident(vm, skill, WHAT)?;
     if read_skill_state(vm, skill, WHAT)? != SkillState::Paused {
@@ -2442,6 +2482,14 @@ pub fn manager_refresh_for_instigator(
     manager: ObjRef,
     instigator: Option<ObjRef>,
 ) -> Result<(), VmError> {
+    with_partial_writes(vm, |vm| manager_refresh_for_instigator_inner(vm, manager, instigator))
+}
+
+fn manager_refresh_for_instigator_inner(
+    vm: &mut Vm,
+    manager: ObjRef,
+    instigator: Option<ObjRef>,
+) -> Result<(), VmError> {
     const WHAT: &str = MANAGER_REFRESH_FOR_INSTIGATOR;
     ensure_resident(vm, manager, WHAT)?;
     let state = skill_manager_state(vm)?;
@@ -2461,7 +2509,7 @@ pub fn manager_refresh_for_instigator(
         let (_, owner) = read_obj(vm, s, "SkillInstigator", WHAT)?;
         let st = read_skill_state(vm, s, WHAT)?;
         if owner == instigator && st != SkillState::Deactivated {
-            if let Some(f) = method_of(vm, s, "ForceRefresh")? {
+            if let Some(f) = loaded_method_of(vm, s, "ForceRefresh", WHAT)? {
                 vm.call(f, Some(s), Vec::new())?;
             } else {
                 skill_force_refresh(vm, s)?;
@@ -2483,6 +2531,14 @@ fn manager_refresh_for_instigator_native(c: &mut NativeCall<'_>) -> Result<Value
 /// `instigator` via `AdditionalSkillTarget`, and refuses `NotRead` if another instigator's active skill carries an
 /// unread opinion-scanned effect (`Allies` / `Enemies` / `All` / `Pets`).
 pub fn manager_refresh_affecting_instigator(
+    vm: &mut Vm,
+    manager: ObjRef,
+    instigator: Option<ObjRef>,
+) -> Result<(), VmError> {
+    with_partial_writes(vm, |vm| manager_refresh_affecting_instigator_inner(vm, manager, instigator))
+}
+
+fn manager_refresh_affecting_instigator_inner(
     vm: &mut Vm,
     manager: ObjRef,
     instigator: Option<ObjRef>,
@@ -2539,7 +2595,7 @@ pub fn manager_refresh_affecting_instigator(
     }
 
     for s in to_refresh {
-        if let Some(f) = method_of(vm, s, "ForceRefresh")? {
+        if let Some(f) = loaded_method_of(vm, s, "ForceRefresh", WHAT)? {
             vm.call(f, Some(s), Vec::new())?;
         } else {
             skill_force_refresh(vm, s)?;
@@ -2560,6 +2616,19 @@ fn manager_refresh_affecting_instigator_native(c: &mut NativeCall<'_>) -> Result
 /// and `DoesSkillPassMinGradeTest`; applies NO native stack/instance cap; initializes and appends the new `Skill`; for
 /// `SKILL_TYPE_Kill` (3) calls `RefreshSkillsForInstigator(Instigator)` BEFORE `Skill.Activate()`.
 pub fn manager_activate_skill(
+    vm: &mut Vm,
+    manager: ObjRef,
+    instigator: Option<ObjRef>,
+    definition: Option<ObjRef>,
+    additional_target: Option<ObjRef>,
+    grade: i32,
+) -> Result<bool, VmError> {
+    with_partial_writes(vm, |vm| {
+        manager_activate_skill_inner(vm, manager, instigator, definition, additional_target, grade)
+    })
+}
+
+fn manager_activate_skill_inner(
     vm: &mut Vm,
     manager: ObjRef,
     instigator: Option<ObjRef>,
@@ -2634,14 +2703,14 @@ pub fn manager_activate_skill(
 
     // §4: for Kill skills, call RefreshSkillsForInstigator(Instigator) BEFORE invoking Skill.Activate().
     if skill_type == SkillType::Kill {
-        if let Some(f) = method_of(vm, manager, "RefreshSkillsForInstigator")? {
+        if let Some(f) = loaded_method_of(vm, manager, "RefreshSkillsForInstigator", WHAT)? {
             vm.call(f, Some(manager), vec![Value::Object(Some(inst))])?;
         } else {
             manager_refresh_for_instigator(vm, manager, Some(inst))?;
         }
     }
 
-    if let Some(f) = method_of(vm, skill, "Activate")? {
+    if let Some(f) = loaded_method_of(vm, skill, "Activate", WHAT)? {
         match vm.call(f, Some(skill), Vec::new())?.ret {
             Value::Bool(b) => Ok(b),
             other => Err(script_error(WHAT, format!("Skill.Activate returned {}, not a bool", other.kind_name()))),
@@ -2655,6 +2724,18 @@ pub fn manager_activate_skill(
 /// UNVERIFIED): searches `ActiveSkills` in order, deactivates ONLY the first matching non-Deactivated entry, and stops
 /// (leaving pruning to the manager tick).
 pub fn manager_deactivate_skill(
+    vm: &mut Vm,
+    manager: ObjRef,
+    instigator: Option<ObjRef>,
+    definition: Option<ObjRef>,
+    ignore_instigator: bool,
+) -> Result<bool, VmError> {
+    with_partial_writes(vm, |vm| {
+        manager_deactivate_skill_inner(vm, manager, instigator, definition, ignore_instigator)
+    })
+}
+
+fn manager_deactivate_skill_inner(
     vm: &mut Vm,
     manager: ObjRef,
     instigator: Option<ObjRef>,
@@ -2680,7 +2761,7 @@ pub fn manager_deactivate_skill(
                 continue;
             }
         }
-        if let Some(f) = method_of(vm, s, "Deactivate")? {
+        if let Some(f) = loaded_method_of(vm, s, "Deactivate", WHAT)? {
             vm.call(f, Some(s), Vec::new())?;
         } else {
             skill_deactivate(vm, s)?;

@@ -13,6 +13,7 @@
 use std::rc::Rc;
 
 use ow_behavior::kernel::natives;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -20,8 +21,8 @@ use ow_vm::error::VmError;
 use ow_vm::interp::instantiate_from_defaults;
 
 use crate::hit::access::{
-    field, get, integer, loaded, name_of, object, object_of, required, set, set_field,
-    set_required, truth,
+    class_name, error, field, get, integer, loaded, name_of, object, object_of, required, set,
+    set_field, set_required, truth,
 };
 use crate::hit::{
     arg_object, arg_text, bind_fn, call_method, copy_of, is_player_controller, not_implemented,
@@ -386,8 +387,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
     bind_fn(
         vm,
-        "GearboxFramework.CompoundExpressionEvaluator.Evaluate",
+        COMPOUND_EVALUATE_PATH,
         |c| {
+            if c.vm.parity == ParityMode::Off {
+                return compound_evaluate_off(c);
+            }
             let me = this(c, "CompoundExpressionEvaluator.Evaluate")?;
             let context = c.arg(0)?.clone();
             let operators = ow_behavior::provider::enum_names(
@@ -478,6 +482,200 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
 }
 
 pub mod toss;
+
+/// Canonical script function path for `CompoundExpressionEvaluator.Evaluate`.
+pub const COMPOUND_EVALUATE_PATH: &str = "GearboxFramework.CompoundExpressionEvaluator.Evaluate";
+const RECORD_COMPOUND_OFF: &str = "docs/verification/NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md";
+
+fn compound_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm
+            .defs
+            .handle_path(o)
+            .unwrap_or_else(|| class_name(vm, o).to_string());
+        return Err(NotYet::not_read(
+            format!("{what}: {name} is an unloaded handle (a load is a write)"),
+            RECORD_COMPOUND_OFF,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn compound_scalar_decl<'a>(
+    vm: &'a Vm,
+    o: ObjRef,
+    name: &str,
+    what: &str,
+) -> Result<(ow_object::ids::PropId, &'a ow_object::layout::PropertyDecl), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| error(format!("{what}: {} declares no {name}", class_name(vm, o))))?;
+    let d = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| error(format!("{what}: {name} has no declaration")))?;
+    if d.array_dim != 1 {
+        return Err(error(format!(
+            "{what}: {name} must be scalar (array_dim == 1), found {}",
+            d.array_dim
+        )));
+    }
+    Ok((p, d))
+}
+
+fn compound_scalar_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let (p, d) = compound_scalar_decl(vm, o, name, what)?;
+    if !matches!(
+        d.kind,
+        ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. }
+    ) {
+        return Err(error(format!("{what}: {name} is not declared as an object")));
+    }
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Object(r) | Value::Interface(r) => Ok(*r),
+        other => Err(error(format!("{what}: {name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+/// Canonical `ParityMode::Off` rule for `CompoundExpressionEvaluator.Evaluate(Object Context)`
+/// (`NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md` §3.1; UNVERIFIED):
+/// `Or` (`0` or `*_or` enum) / `And` (`1` or `*_and` enum); `None` child evaluates as `true`;
+/// short-circuits `And` on false `Expression1` and `Or` on true `Expression1` without evaluating `Expression2`.
+/// Shared between `ow-combat::death` and `ow-skills::action_skill::effects_lifecycle`.
+pub fn evaluate_compound_expression_off(
+    vm: &mut Vm,
+    evaluator: ObjRef,
+    context: Option<ObjRef>,
+) -> Result<bool, VmError> {
+    const WHAT: &str = COMPOUND_EVALUATE_PATH;
+    loaded(vm, evaluator)?;
+    compound_resident(vm, evaluator, WHAT)?;
+    let expr1 = compound_scalar_obj(vm, evaluator, "Expression1", WHAT)?;
+    let expr2 = compound_scalar_obj(vm, evaluator, "Expression2", WHAT)?;
+    let (op_p, op_d) = compound_scalar_decl(vm, evaluator, "Operator", WHAT)?;
+    let op_kind = op_d.kind.clone();
+    if !matches!(
+        op_kind,
+        ow_object::layout::PropKind::Byte { .. } | ow_object::layout::PropKind::ByteAttribute { .. }
+    ) {
+        return Err(error(format!("{WHAT}: Operator is not declared as a byte")));
+    }
+    let op_byte = match vm.space.read(evaluator, ow_object::ids::PropAddr::scalar(op_p))? {
+        Value::Byte(b) => *b,
+        other => return Err(error(format!("{WHAT}: Operator holds {}, not a byte", other.kind_name()))),
+    };
+    let is_and = match op_kind {
+        ow_object::layout::PropKind::Byte { enum_: Some(e) }
+        | ow_object::layout::PropKind::ByteAttribute { enum_: Some(e) } => {
+            let name = vm
+                .space
+                .classes
+                .enum_layout(e)
+                .and_then(|l| l.values().get(usize::from(op_byte)))
+                .map(|n| vm.space.names.text(*n).to_ascii_lowercase())
+                .unwrap_or_default();
+            if name.ends_with("_or") {
+                false
+            } else if name.ends_with("_and") {
+                true
+            } else {
+                return Err(NotYet::not_ported(
+                    format!("CompoundExpressionEvaluator.Evaluate: operator {name}"),
+                    RECORD_COMPOUND_OFF,
+                )
+                .into());
+            }
+        }
+        _ => match op_byte {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(error(format!(
+                    "{WHAT}: Operator byte {op_byte} outside CompoundExpressionEvaluator operator (0 = Or, 1 = And)"
+                )));
+            }
+        },
+    };
+    let eval_side = |vm: &mut Vm, child: Option<ObjRef>| -> Result<bool, VmError> {
+        let Some(c_obj) = child else {
+            return Ok(true);
+        };
+        loaded(vm, c_obj)?;
+        compound_resident(vm, c_obj, WHAT)?;
+        let (c_class, c_state) = {
+            let entry = vm.space.heap.get(c_obj)?;
+            (entry.class, entry.state)
+        };
+        let f = match vm.find_method(c_class, "Evaluate", c_state)? {
+            Some(f) => f,
+            None => {
+                // Fallback for hand-declared native functions on synthetic classes (no package code).
+                let mut cursor = Some(c_class);
+                let mut found = None;
+                let mut steps = 0usize;
+                while let Some(cid) = cursor.filter(|_| steps < 64) {
+                    steps += 1;
+                    let layout = vm.space.classes.layout(cid);
+                    let path = format!("{}.Evaluate", layout.path().as_str());
+                    cursor = layout.super_class();
+                    if let Ok(f) = vm.find_function(&path) {
+                        found = Some(f);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    NotYet::not_read(
+                        format!("{WHAT}: {} declares no Evaluate", class_name(vm, c_obj)),
+                        RECORD_COMPOUND_OFF,
+                    )
+                })?
+            }
+        };
+        match vm.call(f, Some(c_obj), vec![Value::Object(context)])?.ret {
+            Value::Bool(b) => Ok(b),
+            other => Err(error(format!("{WHAT}: Evaluate returned {}, not a bool", other.kind_name()))),
+        }
+    };
+    let first = eval_side(vm, expr1)?;
+    if is_and && !first {
+        return Ok(false);
+    }
+    if !is_and && first {
+        return Ok(true);
+    }
+    let second = eval_side(vm, expr2)?;
+    Ok(if is_and { first && second } else { first || second })
+}
+
+/// Native callback wrapper for [`evaluate_compound_expression_off`], shared by `ow-combat` and `ow-skills`.
+pub fn compound_evaluate_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, COMPOUND_EVALUATE_PATH)?;
+    let ctx = if c.arg_count() > 0 && c.has(0) {
+        match c.arg(0)? {
+            Value::None => None,
+            Value::Object(r) | Value::Interface(r) => *r,
+            other => {
+                return Err(error(format!(
+                    "{COMPOUND_EVALUATE_PATH}: argument 0 holds {}, not an object",
+                    other.kind_name()
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Value::Bool(evaluate_compound_expression_off(c.vm, me, ctx)?))
+}
 
 #[cfg(test)]
 mod tests;

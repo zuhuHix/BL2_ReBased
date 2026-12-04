@@ -1189,8 +1189,16 @@ pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     let alive = s.key == PAWN_IS_ALIVE_AND_WELL_KEY
         && file(s.bound_by, "ow-combat/src/phaselock_target.rs")
         && file(s.checked_by, "ow-skills/src/action_skill/special_move.rs");
-    wrappers || combat_resolve || combat_add || trace || alive
+    let compound = s.key == COMPOUND_EVALUATE_KEY
+        && file(s.bound_by, "ow-combat/src/death.rs")
+        && file(s.checked_by, "ow-skills/src/action_skill/effects_lifecycle.rs");
+    wrappers || combat_resolve || combat_add || trace || alive || compound
 }
+
+/// `CompoundExpressionEvaluator.Evaluate`'s native key, shared between `ow-combat/src/death.rs` and
+/// `ow-skills/src/action_skill/effects_lifecycle.rs`.
+#[cfg(test)]
+pub(crate) const COMPOUND_EVALUATE_KEY: &str = "CompoundExpressionEvaluator.Evaluate(object)";
 
 /// `Actor.Trace`'s native key, as the shadow audit records it.
 #[cfg(test)]

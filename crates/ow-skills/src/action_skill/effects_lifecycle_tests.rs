@@ -1583,3 +1583,120 @@ fn reference_mode_stays_completely_unchanged() {
     let err = h.vm.call(h.f_calc_state, Some(skill), vec![Value::Bool(true)]).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "got {err:?}");
 }
+
+#[test]
+fn hit_pack_first_then_action_skill_pack_runs_shared_off_compound_evaluator() {
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let object = reg_class(&mut vm.space, "Core.Object", None, vec![]);
+    let o = PropKind::Object { class: object };
+    let compound_c = reg_class(
+        &mut vm.space,
+        "GearboxFramework.CompoundExpressionEvaluator",
+        Some(object),
+        vec![
+            ("Expression1", o.clone()),
+            ("Expression2", o.clone()),
+            ("Operator", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let spy_eval_c = reg_class(&mut vm.space, "Test.SpyEval", Some(object), vec![]);
+    let f_comp = declare_native(
+        &mut vm,
+        COMPOUND_EVALUATE,
+        vec![("Context", o.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    let f_spy = declare_native(
+        &mut vm,
+        "Test.SpyEval.Evaluate",
+        vec![("Context", o.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    let spy_hits = Rc::new(RefCell::new(0u32));
+    let spy_hits_c = spy_hits.clone();
+    vm.register_native_for(
+        f_spy,
+        Rc::new(move |_| {
+            *spy_hits_c.borrow_mut() += 1;
+            Ok(Value::Bool(false))
+        }),
+    )
+    .unwrap();
+
+    // Register ow_combat::hit::Pack FIRST, then action_skill::Pack (matching slice_gate & combat::world order).
+    ow_combat::hit::Pack.register(&mut vm).unwrap();
+    Pack.register(&mut vm).unwrap();
+    assert!(vm.is_bound(f_comp));
+
+    // Operator 0 = Or, Expression1 = None (evaluates as true in Off!) -> short-circuits WITHOUT calling Expression2!
+    let spy = vm.instantiate(spy_eval_c, "Spy").unwrap();
+    let comp = vm.instantiate(compound_c, "CompOr").unwrap();
+    let set = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+        let c = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), v).unwrap();
+    };
+    set(&mut vm, comp, "Operator", Value::Byte(0));
+    set(&mut vm, comp, "Expression1", Value::Object(None));
+    set(&mut vm, comp, "Expression2", Value::Object(Some(spy)));
+
+    let res = vm.call(f_comp, Some(comp), vec![Value::Object(None)]).unwrap().ret;
+    assert_eq!(res, Value::Bool(true), "Off CompoundExpressionEvaluator treats None => true and short-circuits Or");
+    assert_eq!(*spy_hits.borrow(), 0, "Expression2 must not be evaluated on Or short-circuit");
+}
+
+#[test]
+fn short_slot_stand_in_refuses_not_read_and_post_write_not_yet_carries_partial_writes_prefix() {
+    use ow_core::notyet::PARTIAL_WRITES_PREFIX;
+    use ow_object::heap::Origin;
+
+    let mut h = Harness::new(ParityMode::Off);
+    // 1. Slotless stand-in object -> ensure_resident refuses NotRead with zero writes/loads.
+    let stand_in = h
+        .vm
+        .space
+        .alloc_stand_in(h.skill_c, "ColdStandIn", Origin::Default { class: h.skill_c })
+        .unwrap();
+    let w0 = h.vm.space.heap.committed_writes();
+    let err_cold = calculate_state_based_on_constraints(&mut h.vm, stand_in, true).unwrap_err();
+    assert!(matches!(err_cold, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !n.what.starts_with(PARTIAL_WRITES_PREFIX)), "{err_cold:?}");
+    assert_eq!(h.vm.space.heap.committed_writes(), w0);
+
+    // 2. Post-write NotYet escaping from OnActionSkillWantsToDeactivate (after bWantsToDeactivate = true was written)
+    // carries PARTIAL_WRITES_PREFIX!
+    let fail_as_c = reg_class(&mut h.vm.space, "Test.FailingActionSkill", Some(h.action_skill_c), vec![]);
+    let f_wants = declare_native(&mut h.vm, "Test.FailingActionSkill.OnActionSkillWantsToDeactivate", vec![], None);
+    h.vm
+        .register_native_for(
+            f_wants,
+            Rc::new(|_| Err(ow_core::NotYet::not_read("simulated mid-refresh refusal", RECORD).into())),
+        )
+        .unwrap();
+    let fail_as = h.vm.instantiate(fail_as_c, "FailAS").unwrap();
+    let def = h.make_skill_def("TimedASDef");
+    h.set(def, "DurationType", Value::Byte(1)); // SDT_Timed
+    h.set(def, "ActionSkillArchetype", Value::Object(Some(fail_as)));
+    let skill = h.make_skill("TimedASSkill", def, 1);
+    h.set(skill, "SkillState", Value::Byte(1)); // Active
+    h.set(skill, "Duration", Value::Float(1.0));
+    h.set(skill, "StartTime", Value::Float(0.0));
+    h.set(skill, "CachedActionSkill", Value::Object(Some(fail_as)));
+    h.set(h.world_info, "TimeSeconds", Value::Float(5.0));
+
+    let err_post = skill_refresh(&mut h.vm, skill).unwrap_err();
+    match err_post {
+        VmError::NotYet(ref n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with(PARTIAL_WRITES_PREFIX),
+                "post-write NotYet must carry PARTIAL_WRITES_PREFIX, got: {n}"
+            );
+        }
+        other => panic!("expected NotYet, got {other:?}"),
+    }
+}
