@@ -7,7 +7,8 @@ decompiler output, pseudo-code, addresses, offsets or listing structure is repro
 ignored `local/analysis/sedsc/`. **Every rule is UNVERIFIED in the running game.** No live bl-sdk session was taken.
 
 **Clean room.** This pass writes documentation only; no production code is changed. An implementer codes the Off
-rules from this note alone, keeping `ParityMode::Reference` unchanged.
+rules from this note alone (including the settled hub ruling in section 6, decision `2026-12-04-13`), keeping
+`ParityMode::Reference` unchanged.
 
 ## Summary
 
@@ -38,8 +39,8 @@ Extends [NATIVE_ACTION_SKILL.md](NATIVE_ACTION_SKILL.md) section 8 and
      SkillGrade, StateChangeDelegate)`, appends it to `ActiveSkills`, refreshes skills for `SkillInstigator` if
      `Definition.SkillType == 3`, and calls `Skill.Activate()`.
   3. When `false`: skips construction and calls native `DeferActivateSkill(SkillInstigator, Definition,
-     AdditionalSkillTarget, SkillGrade, StateChangeDelegate)`, which appends a 28-byte
-     `DeferredSkillActivationData` struct to `DeferredSkillActivationList` and returns `None`.
+     AdditionalSkillTarget, SkillGrade, StateChangeDelegate)`, which appends a `DeferredSkillActivationData` struct to
+     `DeferredSkillActivationList` and returns `None`.
 - **Why the guard exists:** reactive and kill skills activated by a skill event's behavior graph cannot append to
   `ActiveSkills` while `NotifySkillEvent` is iterating it; instead they queue onto `DeferredSkillActivationList`.
 
@@ -94,10 +95,10 @@ Extends [NATIVE_ACTION_SKILL.md](NATIVE_ACTION_SKILL.md) section 8 and
 After the `ActiveSkills` loop finishes, the trailing drainer runs:
 
 1. Sets `bAllowSkillActivation := true`.
-2. Loops (`do ... while (bAllowSkillActivation)`):
+2. Repeats while `bAllowSkillActivation` stays `true`:
    - If `DeferredSkillActivationList` is empty, returns immediately.
-   - Copies element `0` (`DeferredSkillActivationData`) to a local buffer and removes index `0` (**strict FIFO**),
-     shifting remaining elements down **before** invoking script `ActivateSkill`.
+   - Takes element `0` (`DeferredSkillActivationData`) and removes index `0` (**strict FIFO**), shifting remaining
+     elements down **before** invoking script `ActivateSkill`.
    - Calls script `SkillEffectManager.ActivateSkill` via `ProcessEvent` with `(SkillInstigator, Definition,
      AdditionalSkillTarget, SkillGrade, StateChangeDelegate = empty/None)`.
      - **Important finding:** `DeferActivateSkill` stores the caller's `StateChangeDelegate` in
@@ -169,7 +170,7 @@ in [NATIVE_LINKS_5_13_14_TAIL.md](NATIVE_LINKS_5_13_14_TAIL.md) section 4 (`Clea
    - Walks `ActiveEmitters` (`HitRegionEmitters[]`), and for each entry walks its inner emitter array.
    - For each non-None emitter actor:
      - If `bFadeOut` is true and the emitter is a `StatusEffectReplicatedEmitter`: calls script `TearOff()` on it.
-     - Otherwise: destroys the actor (`DestroyActor(emitter, false, true)`).
+     - Otherwise: destroys the actor.
 2. **`ActiveEffectSounds` teardown (audio presentation):**
    - Snapshots `ActiveEffectSounds` (`EffectSoundData[]`), then for each entry calls
      `StopEffectSound(entry.StatusEffectType, bFadeOut)`:
@@ -184,11 +185,14 @@ in [NATIVE_LINKS_5_13_14_TAIL.md](NATIVE_LINKS_5_13_14_TAIL.md) section 4 (`Clea
    - Walks `ActiveStatusEffects` (`ActiveStatusEffect[]`) in order:
      - Calls `BehaviorBase.RunBehaviors` on `entry.StatusEffectDefinition.OnDurationEnd` with context `Owner` (no
        instigator, no other, empty temporary array).
-     - If step 3 resolved a `SkillEffectManager`: records `entry.StatusEffectDefinition.StatusEffectType` in a local
-       deduplication byte list; the first time each `StatusEffectType` is seen, calls
-       `SkillEffectManager.NotifySkillEvent(41 = StatusEffectTypeEnd, EventInstigator = None, EventRecipient = WPC,
-       DamageSource = None, Pipeline = None, ContextObject = entry.StatusEffectDefinition)`.
-       - Note: `EventInstigator` is `None` and `EventRecipient` is the owning `WillowPlayerController`.
+     - If step 3 resolved a `SkillEffectManager`: remembers which `StatusEffectType` values it has already reported;
+       the first time each `StatusEffectType` is seen, calls `SkillEffectManager.NotifySkillEvent(41 =
+       StatusEffectTypeEnd, EventInstigator = None, EventRecipient = WPC, DamageSource = None, Pipeline = None,
+       ContextObject = entry.StatusEffectDefinition)`.
+       - Note: `EventInstigator` is `None` and `EventRecipient` is the owning `WillowPlayerController`. With
+         `EventInstigator = None`, the manager's instigator match skips every skill whose `SkillInstigator` is set, so
+         no `StatusEffectTypeEnd` behavior fires from this call (UNVERIFIED; re-check the argument order in the next
+         native pass).
 5. **AI den-stat cleanup (`ClearDenStats`):**
    - Loops `StatusEffectType` from `0` through `6`. If any `ActiveStatusEffects` entry has that `StatusEffectType`,
      calls `RemoveDenStatForStatusEffect(type)`:
@@ -229,13 +233,14 @@ in [NATIVE_LINKS_5_13_14_TAIL.md](NATIVE_LINKS_5_13_14_TAIL.md) section 4 (`Clea
      `LastPrimaryStatusEffect` (object), `bStatusEffectsCleared` (bool), `OwnerTarget` (interface).
   3. Dry-run `Heap::check_write_in` for `OngoingEffects`, `ActiveStatusEffects`, `ActiveEmitters`,
      `ActiveEffectSounds`, `bStatusEffectsCleared`, and `LastPrimaryStatusEffect`.
-  4. **Emitters (`ActiveEmitters`):** if any `HitRegionEmitters` entry holds a non-None emitter actor, return
-     `NotRead` ("StatusEffectsComponent.ClearAllStatusEffects: non-empty ActiveEmitters actor destroy/TearOff") unless
-     the hub approves a logged Off headless presentation stand-in (clearing `ActiveEmitters` without actor teardown
-     when no renderer/emitters are active; see section 6).
-  5. **Audio (`ActiveEffectSounds`):** if non-empty, return `NotRead` ("StatusEffectsComponent.ClearAllStatusEffects:
-     ActiveEffectSounds audio stop") unless approved under `2026-12-04-05`'s logged Off headless presentation
-     stand-in (skipping Wwise AkEvent stop/fade and still emptying `ActiveEffectSounds`; see section 6).
+  4. **Emitters (`ActiveEmitters`):** if any `HitRegionEmitters` entry holds a non-None emitter actor, return typed
+     `NotRead` ("StatusEffectsComponent.ClearAllStatusEffects: non-empty ActiveEmitters actor destroy/TearOff"), with
+     no stand-in (hub ruling, decision `2026-12-04-13`; see section 6).
+  5. **Audio (`ActiveEffectSounds`):** under settled hub ruling `2026-12-04-13` (extending `2026-12-04-05`'s explicit
+     Off headless presentation stand-in; see section 6), when non-empty and the headless presentation stand-in is
+     enabled, skip Wwise AkEvent stop/fade, log the skip as a harness input, and still empty `ActiveEffectSounds`; when
+     the headless presentation stand-in is off, return typed `NotRead` ("StatusEffectsComponent.ClearAllStatusEffects:
+     ActiveEffectSounds audio stop").
   6. **Status effects (`ActiveStatusEffects`):** for each entry:
      - Require `StatusEffectDefinition` non-None (`VmError::Script`) and resident (else `NotRead`), with
        `OnDurationEnd` (object array) and `StatusEffectType` (byte) declared.
@@ -269,9 +274,10 @@ in [NATIVE_LINKS_5_13_14_TAIL.md](NATIVE_LINKS_5_13_14_TAIL.md) section 4 (`Clea
   `EventInstigator = None` and `EventRecipient = WPC`.
 - Non-empty `ActiveStatusEffects` with `OnDurationEnd` behaviors: runs `BehaviorBase.RunBehaviors` with context
   `Owner` before emptying `ActiveStatusEffects`.
-- Non-empty `ActiveEmitters` or `ActiveEffectSounds` or non-None `LastPrimaryStatusEffect` with non-None `OwnerTarget`:
-  returns typed `NotRead` (or follows hub presentation ruling) before writing `bStatusEffectsCleared` or clearing
-  arrays.
+- Non-empty `ActiveEffectSounds` with the Off presentation stand-in enabled: follows the logged stand-in (skips Wwise
+  stop/fade) and clears `ActiveEffectSounds` (and returns typed `NotRead` before writes when the stand-in is disabled).
+- Non-empty `ActiveEmitters` (no stand-in) or non-None `LastPrimaryStatusEffect` with non-None `OwnerTarget`: returns
+  typed `NotRead` before writing `bStatusEffectsCleared` or clearing arrays.
 
 ## 3. `WillowDialogManager.TriggerGroupEvent`
 
@@ -280,8 +286,8 @@ Extends [NATIVE_DIALOG.md](NATIVE_DIALOG.md) and resolves the live-manager bound
 
 ### 3.1 Exact C++ lookup, eligibility, state writes, and dispatch
 
-`WillowDialogManager` inherits `GearboxDialogManager.TriggerGroupEvent` directly (identical vtable slot) and also
-inherits `GetEventData` (the pool allocator). Willow behavior enters through virtual overrides on
+`WillowDialogManager` does not override `TriggerGroupEvent` (it inherits `GearboxDialogManager.TriggerGroupEvent`
+directly) and also inherits `GetEventData` (the pool allocator). Willow behavior enters through virtual overrides on
 `WillowDialogEventTag`, `WillowDialogAct_*`, and `WillowDialogManager` talk hooks.
 
 Exact sequence for `TriggerGroupEvent(Group, Tag, Instigator, Other, ObjectParameter, optional Reuse)`:
@@ -425,20 +431,20 @@ section 12a `CachedActionSkill == None` behavior, and section 12a reset of `bWan
             failure if not), reads `Controller.Pawn`, casts to `WillowPawn`, and caches `WillowPawn.MyActionSkill` in
             `Skill.CachedActionSkill`.
          2. **Correction to `NATIVE_ACTION_SKILL.md` section 12a:** if `Skill.CachedActionSkill` is **still `None`**,
-            `Skill.Refresh` **jumps past expiration** (`new_state` stays at the constraint-computed state; it does
-            **not** expire to `Deactivated`!).
+            `Skill.Refresh` **skips expiry** (`new_state` stays at the constraint-computed state; it does **not**
+            expire to `Deactivated`!).
          3. Otherwise (`Skill.CachedActionSkill != None`):
             - If `Skill.bWantsToDeactivate` is `false`: calls script
               `CachedActionSkill.OnActionSkillWantsToDeactivate()` (sets `ActionSkill.bWantsDeactivate := true` and
               calls `ClientActionSkillWantsToDeactivate()`), and sets `Skill.bWantsToDeactivate := true`.
             - Calls script `CachedActionSkill.IsDeactivateBlocked()` (returns `ActionSkill.bBlockDeactivate`, default
               `false`).
-            - If `true` (blocked): jumps past expiration (keeps `new_state`, retries next tick;
+            - If `true` (blocked): skips expiry (keeps `new_state`, retries next tick;
               `OnActionSkillWantsToDeactivate` is not called again).
             - If `false` (not blocked): clears `Skill.CachedActionSkill := None` and sets `new_state := Deactivated`.
    - If `new_state != SkillState`: dispatches script `Skill.Deactivate` (`0`), `Skill.Resume` (`1`), or `Skill.Pause`
      (`2`).
-   - **Why `Skill.bWantsToDeactivate` is never reset (`NATIVE_ACTION_SKILL.md:400` open item):** `Skill.Refresh`
+   - **Why `Skill.bWantsToDeactivate` is never reset (`NATIVE_ACTION_SKILL.md` section 12a, Open):** `Skill.Refresh`
      never clears `bWantsToDeactivate` because `SkillEffectManager.ActivateSkill` constructs a brand-new `Skill`
      instance via `New(...)` on every cast, initialized with `bWantsToDeactivate = false` and
      `CachedActionSkill = None`.
@@ -499,8 +505,9 @@ No real-game session was run. To move these rules from `UNVERIFIED` to confirmed
    and `ActivateSkill`; confirm `bAllowSkillActivation` is `false` during the loop, FIFO drain order, and empty
    delegate on the drained `ActivateSkill` call.
 2. **Non-empty `ClearAllStatusEffects`:** ignite and shock a pawn, then call `ClearAllStatusEffects(false)` and
-   `(true)`; confirm `OnDurationEnd` runs, `NotifySkillEvent(41)` fires once per unique type with `EventInstigator =
-   None`, `OngoingEffects` resets to 7 zeroed entries, `bStatusEffectsCleared` becomes `true`, and
+   `(true)`; confirm `OnDurationEnd` runs, `NotifySkillEvent(41)` fires once per unique type (and specifically check
+   whether `EventInstigator` is `None` or the owning `WillowPlayerController` and whether any `StatusEffectTypeEnd`
+   behavior fires), `OngoingEffects` resets to 7 zeroed entries, `bStatusEffectsCleared` becomes `true`, and
    `LastPrimaryStatusEffect` becomes `None`.
 3. **`TriggerGroupEvent`:** call `WillowDialogManager.TriggerGroupEvent` with an invalid `bOncePerSession` /
    `bMultiplayerOnly` tag and with an unmatched tag; confirm `None` return and zero `EventDataPool` changes; then call
@@ -510,14 +517,13 @@ No real-game session was run. To move these rules from `UNVERIFIED` to confirmed
    deactivation waits until `bBlockDeactivate` clears; confirm `ActionSkillCooldownComplete` fires on the HUD frame
    when `SkillCooldownPool` hits 0.
 
-## 6. Open items and hub questions
+## 6. Hub ruling and open items
 
-- **Hub question 1 (Item 2, `StatusEffectsComponent.ClearAllStatusEffects` audio/emitter presentation):**
-  - When `ActiveEffectSounds` is non-empty on a headless Off run, should `ActiveEffectSounds` Wwise stop/fade be added
-    to `2026-12-04-05`'s explicit logged Off headless presentation stand-in (skipping Wwise AkEvent stop/fade while
-    still clearing `ActiveEffectSounds`, Reference unchanged), or kept `NotRead`? (Recommending **approve for
-    `ActiveEffectSounds` audio stop only**, keeping non-empty `ActiveEmitters` actor destroy/TearOff as `NotRead`
-    because emitter actors are world actors that headless runs do not spawn.)
+- **Hub ruling (2026-12-04, decision `2026-12-04-13`):** approved (`ParityMode::Off` only, `ParityMode::Reference`
+  unchanged, UNVERIFIED in game): for `StatusEffectsComponent.ClearAllStatusEffects`, skip Wwise AkEvent stop/fade for
+  non-empty `ActiveEffectSounds`, log the skip as a harness input under decision `2026-12-04-05`, and still empty
+  `ActiveEffectSounds`; keep non-empty `ActiveEmitters` as typed `NotRead` with no stand-in until emitter actor
+  teardown is ported.
 - **Remaining unread items (kept `NotRead` in Off):**
   - The float field on `WillowPlayerController` written with `overkill = max(0.0, FinalDamage - PreviousHealth)`
     inside `Skill.NotifySkillEvent` when `Pipeline != None` (located past `DynamicFlagDefLookup` `MapProperty`).

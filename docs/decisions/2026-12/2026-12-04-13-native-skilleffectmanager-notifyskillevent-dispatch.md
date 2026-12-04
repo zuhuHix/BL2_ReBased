@@ -46,7 +46,7 @@ taken).
     (first exact match wins, else last ancestor match), `EventDataPool` reuse with 20-bit `UseCount` wrap, binds
     `CurrentEventContext`, and runs `ActivateOutput(0)` synchronously (no audio device leaves `IsActive()` false).
   - In `Skill.Refresh`, an expired timed skill with `ActionSkillArchetype != None` caches `MyActionSkill`; **if no
-    action skill actor exists it jumps past expiration** (correcting `NATIVE_ACTION_SKILL.md` section 12a), otherwise
+    action skill actor exists it skips expiry** (correcting `NATIVE_ACTION_SKILL.md` section 12a), otherwise
     calls `OnActionSkillWantsToDeactivate` once (`bWantsToDeactivate := true`, never reset because every cast spawns a
     new `Skill` via `New`) and waits until `IsDeactivateBlocked` returns false before clearing `CachedActionSkill` and
     calling `Skill.Deactivate`. `ActionSkillCallback(true)` triggers `StartActiveSkillCooldown` (`RefillPercentage`),
@@ -66,3 +66,9 @@ taken).
   `2026-12-04-05`'s explicit headless Off presentation stand-in (logged as a harness input, skipping Wwise stop/fade
   while still clearing `ActiveEffectSounds`), and keep non-empty `ActiveEmitters` (`TearOff` / `DestroyActor`) as typed
   `NotRead` until emitter actor teardown is ported.
+- **Review r1 (#835):** Rebased onto `origin/main` (`0c70b77e0`); removed the struct storage-width figure (`H1`),
+  settled Hub ruling `2026-12-04-13` directly in `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` (`H2`), updated the
+  superseded sentences in `NATIVE_ACTION_SKILL.md` (`M1`) and `NATIVE_DIALOG.md` + `NATIVE_INDEX.md` (`M2`), flagged the
+  `EventInstigator = None` instigator-match consequence on event 41 for re-check (`M3`), replaced listing phrasing with
+  plain-English behaviour (`L1`), replaced vtable phrasing with `does not override TriggerGroupEvent` (`L2`), and
+  replaced the stale line reference with `section 12a, Open` (`L3`).
