@@ -67,7 +67,7 @@ in its shared post-begin-play step after `PostBeginPlay`, `SetInitialState` and 
 combat world's list is empty because its harness makers bypass spawn); and `SkillEffectManager.NotifySkillEvent`'s
 trailing step switches `bAllowSkillActivation` on and drains `DeferredSkillActivationList` through script
 `ActivateSkill` (with an empty delegate), while event 37 fires `OnDownStateBegin`. No code changed, so no measured
-number moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
+number moved. UNVERIFIED in game. Decision 2026-12-04-01.
 
 **IMPL-LINK7-LINE-CHECK (2026-11-26, pc-hummer, on fix/rust-link7-line-check, stacked on #816, on main c876a397):**
 AI-assisted (Claude Code, Opus 5.5). NATIVE_LINK7_LINE_CHECK.md section 5 in Off (the hub's ruling in decision 2026-11-26-71): the HUD

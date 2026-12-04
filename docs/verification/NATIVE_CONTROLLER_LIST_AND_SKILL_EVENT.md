@@ -1,7 +1,7 @@
 # The controller list's join, and `NotifySkillEvent`'s trailing step (2026-12-04)
 
 AI-assisted (Antigravity / Claude Opus 5.5, Gemini 4 Neon). Lane ANALYST-LINK3-CONTROLLER-LIST-AND-NSE (decision
-2026-12-04-NNN), the analyst half of the clean room: **another lane implements this note.** Raw output stays under
+2026-12-04-01), the analyst half of the clean room: **another lane implements this note.** Raw output stays under
 ignored `local/analysis/l3cl/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or
 listing structure. **Every rule here is UNVERIFIED in the running game.**
 
