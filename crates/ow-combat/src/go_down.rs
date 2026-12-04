@@ -42,8 +42,8 @@ use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
-use crate::hit::access::{error, get, integer, is_a, required, truth};
-use crate::hit::{arg_object, arg_truth, bind_fn, call_method, this, with_state};
+use crate::hit::access::{error, get, is_a, required};
+use crate::hit::{arg_truth, bind_fn, call_method, this, with_state};
 
 /// Where these rules are written down.
 pub const RECORD: &str = "NATIVE_GO_DOWN_PATH.md";
@@ -129,6 +129,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // The lazy creation of `GetCombatMusicManager` before `bcyl_tail`'s read (lane IMPL-COMBAT-MUSIC-AND-AFTER).
     crate::combat_music::register(vm)?;
     crate::bcyl_tail::register(vm)?;
+    // Lane IMPL-L3-DEATH-TAIL: IsCharmed, IsChampion, PlayTechDeath, ActivateEventRule, CheckInjured,
+    // AIComponent.SetTarget, WillowAIComponent.ClearState, and GetTechDeathIndexForDamageType (#843, #841 §3).
+    crate::l3_death_tail::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");
@@ -146,7 +149,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowPlayerPawn.InitRagdoll", crate::death::init_ragdoll)?;
     bind_fn(vm, "Engine.Pawn.IsLocallyControlled", is_locally_controlled)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GetSkillManager", get_skill_manager)?;
-    bind_fn(vm, "WillowGame.WillowPawn.GetTechDeathIndexForDamageType", tech_death_index)?;
+    bind_fn(vm, "WillowGame.WillowPawn.GetTechDeathIndexForDamageType", crate::l3_death_tail::tech_death_index)?;
     bind_fn(vm, "Engine.Engine.GetCurrentWorldInfo", |c| Ok(Value::Object(Some(world(c.vm)?))))?;
     bind_fn(vm, "Engine.Engine.IsSplitScreen", |c| Ok(Value::Bool(local_player_count(c.vm)? > 1)))?;
     bind_fn(vm, "WillowGame.InteractionProxy.IsInteractionDebugEnabled", |_| Ok(Value::Bool(false)))?;
@@ -278,34 +281,6 @@ fn get_skill_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Some(v) => Ok(v),
         None => Err(error(format!("{WHAT}: the game info has no GetSkillManager"))),
     }
-}
-
-/// `WillowPawn.GetTechDeathIndexForDamageType(DamageType)` (3.4): -1 wherever steps 1 to 3 decide without the
-/// status-effect test, else `NotRead` for that test. Writes nothing.
-fn tech_death_index(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowPawn.GetTechDeathIndexForDamageType";
-    let me = this(c, WHAT)?;
-    let none = Value::Int(-1);
-    let gibbed = required(c.vm, me, "bGibbed", WHAT)?;
-    if truth(c.vm, &gibbed) {
-        return Ok(none);
-    }
-    if object_required(c.vm, me, "MyDeathDef", WHAT)?.is_none()
-        || object_required(c.vm, me, "StatusEffectComp", WHAT)?.is_none()
-    {
-        return Ok(none);
-    }
-    let Some(dt) = arg_object(c, 0)? else {
-        return Ok(none);
-    };
-    if !is_a(c.vm, dt, "WillowGame.WillowDamageTypeDefinition")? {
-        return Ok(none);
-    }
-    let kind = integer(&required(c.vm, dt, "DamageType", WHAT)?);
-    if !TECH_DEATH_KINDS.contains(&kind) {
-        return Ok(none);
-    }
-    Err(NotYet::not_read("GetTechDeathIndexForDamageType: the status-effect test of the damage type's kind", RECORD).into())
 }
 
 /// A `WillowGlobals` getter that answers its field as stored (4.2, NATIVE_RESPAWN_STATIONS.md 3.2).

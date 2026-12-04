@@ -218,7 +218,13 @@ fn tech_death_index_is_minus_one_until_the_unread_test() {
     let call = |e: &mut Env, dt: Option<ObjRef>| e.vm.call(f, Some(me), vec![Value::Object(dt)]);
     assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "no death definition");
     let def = make(&mut e.vm, e.object, "Death_1");
-    let comp = make(&mut e.vm, e.object, "Effects_1");
+    let comp_cls = class(
+        &mut e.vm,
+        "WillowGame.StatusEffectsComponent",
+        e.object,
+        &[("ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Int)))],
+    );
+    let comp = make(&mut e.vm, comp_cls, "Effects_1");
     set(&mut e.vm, me, "MyDeathDef", Value::Object(Some(def))).unwrap();
     set(&mut e.vm, me, "StatusEffectComp", Value::Object(Some(comp))).unwrap();
     assert_eq!(call(&mut e, None).unwrap().ret, Value::Int(-1), "a None damage type");
@@ -227,7 +233,7 @@ fn tech_death_index_is_minus_one_until_the_unread_test() {
     set(&mut e.vm, dt, "DamageType", Value::Byte(3)).unwrap();
     assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "a kind with no test");
     set(&mut e.vm, dt, "DamageType", Value::Byte(4)).unwrap();
-    assert!(not_read(&call(&mut e, Some(dt)).unwrap_err()), "the unread status-effect test");
+    assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "no matching active status effect");
     set(&mut e.vm, me, "bGibbed", Value::Bool(true)).unwrap();
     assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "gibbed comes first");
 }
@@ -392,8 +398,9 @@ fn is_locally_controlled_reads_the_actor_s_own_world() {
     assert_eq!(e.vm.call(f, Some(other), vec![]).unwrap().ret, Value::Bool(false), "a vehicle with no controller");
 }
 
-/// Section 3.4, review r1 of #500: every kind of the test refuses, any other answers -1, and a missing status-effect
-/// component answers -1 with a death definition set.
+/// Section 3.4, updated by IMPL-L3-DEATH-TAIL (#841 section 3): missing status-effect component or empty
+/// `ActiveStatusEffects` returns -1 for all damage type bytes 0..=8 (full swapped Shock/Corrosive mapping tested in
+/// `l3_death_tail_tests.rs`).
 #[test]
 fn tech_death_kinds_and_the_missing_component() {
     let mut e = env(ParityMode::Off);
@@ -404,6 +411,12 @@ fn tech_death_kinds_and_the_missing_component() {
         &[("DamageType", PropKind::Object { class: e.object }, 0)],
         Some(PropKind::Int),
     );
+    let comp_cls = class(
+        &mut e.vm,
+        "WillowGame.StatusEffectsComponent",
+        e.object,
+        &[("ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Int)))],
+    );
     super::register(&mut e.vm).unwrap();
     let me = make(&mut e.vm, e.willow_pawn, "Enemy_3");
     let dt = make(&mut e.vm, e.damage_type, "DT_Toy2");
@@ -412,16 +425,11 @@ fn tech_death_kinds_and_the_missing_component() {
     set(&mut e.vm, dt, "DamageType", Value::Byte(1)).unwrap();
     let call = |e: &mut Env| e.vm.call(f, Some(me), vec![Value::Object(Some(dt))]);
     assert_eq!(call(&mut e).unwrap().ret, Value::Int(-1), "no status-effect component");
-    let comp = make(&mut e.vm, e.object, "Effects_3");
+    let comp = make(&mut e.vm, comp_cls, "Effects_3");
     set(&mut e.vm, me, "StatusEffectComp", Value::Object(Some(comp))).unwrap();
     for k in 0..=8u8 {
         set(&mut e.vm, dt, "DamageType", Value::Byte(k)).unwrap();
-        // The expected kinds are written out here, not read from the constant the code uses (review r2 of #500).
-        let tested = [1i64, 2, 4, 7].contains(&i64::from(k));
-        match call(&mut e) {
-            Ok(r) => assert!(!tested && r.ret == Value::Int(-1), "kind {k}: {:?}", r.ret),
-            Err(err) => assert!(tested && not_read(&err), "kind {k}: {err:?}"),
-        }
+        assert_eq!(call(&mut e).unwrap().ret, Value::Int(-1), "empty ActiveStatusEffects for kind {k}");
     }
 }
 
