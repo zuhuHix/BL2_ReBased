@@ -60,6 +60,18 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-RECENT-DAMAGE-AND-LINK14-BLEED (2026-12-04, pc-hummer, docs only, on docs/native-recent-damage-and-link14 from
+main 665e14e5):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md settles (1)
+`Engine.DamageTypeDefinition.RecordRecentDamage` and `RecentDamageTracker` (`TotalDamage`, `HealthDamage`,
+`ShieldDamage` floats; direct shield-stage call on `DamagedPawn.RecentDamage` when `WillowDamageTypeDef` is non-None;
+`Controller.NotifyRecentDamage` across `Controller`, `WillowMind`, `WillowPlayerController`), unblocking `#822`'s
+shield-absorption `TRACKER` refusal in Off; and (2) the remaining unread/unresolved natives of link 13's tail and link
+14 (`ClearAllStatusEffects` empty path, `NotifySkillEvent` events 30/34/38/39, `ClearPostProcessOverlayQueue`,
+`PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`, `SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`,
+`SetLocation`/`NoFailSetPawnLocation`, `SetRotation`, `ResetAI`, `MarkDLEsForUpdate`,
+`RefreshPawnGearLikenessComponents`, `SetHidden`). No code changed, so no measured number moved. UNVERIFIED in game.
+Decision 2026-12-04-NNN.
+
 **IMPL-LINKS-5-13-14-TAIL (2026-12-04, pc-hummer, on fix/rust-links-5-13-14-tail, branched from
 origin/fix/rust-links-3-4-tail cbadaac6):** AI-assisted (Antigravity / Claude Opus 5.5 and Gemini 4 Neon). #821's
 sections 3, 4, 6, 7 and 8 in Off (section 5's `MountDeathNotify` tripwire left untouched for lane D): read-only
