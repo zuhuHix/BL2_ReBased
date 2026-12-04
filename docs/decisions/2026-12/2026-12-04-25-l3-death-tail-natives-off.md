@@ -38,9 +38,10 @@ the running game.** `ParityMode::Reference` is unchanged.
        `AnimationParentBody` (cycle-guarded), checks `bCanBeInjured` and `GetHealth() / GetMaxHealth() <
        InjuredHealthPct`, no-ops when no transition is needed, and refuses `NotRead` on live transitions.
     7. `GearboxFramework.AIComponent.SetTarget` and `GearboxFramework.AIComponent.ClearState` /
-       `WillowGame.WillowAIComponent.ClearState`: exact no-ops on unchanged target / idle component (clearing
-       self-pointing `TargetLeader` / `FormationLeader` on `WillowAIComponent`), refusing `NotRead` before writes on
-       active target changes or active AI state teardown.
+       `WillowGame.WillowAIComponent.ClearState`: exact zero-write no-ops on unchanged target / idle component when
+       neither `TargetLeader` nor `FormationLeader` points at `self`, refusing `NotRead` before any write on active
+       target changes, active AI state teardown, or self-pointing `TargetLeader` / `FormationLeader` links (gated on
+       `NATIVE_AI_AWARENESS.md`'s undecoded shutdown state).
 - **Tests (synthetic fixtures):**
   - `crates/ow-combat/src/l3_death_tail_tests.rs` (7 test functions): `IsCharmed` across `WillowPawn` /
     `WillowPlayerPawn` / `WillowAIPawn`, `IsChampion` across all pawn classes + `WillowVehicle` `NotRead`,
@@ -71,3 +72,12 @@ the running game.** `ParityMode::Reference` is unchanged.
   - `l3_death_tail_tests.rs`: switched subclass tests to inherited method lookup (`find_method`), started the
     `PlayTechDeath` normal-kill test at non-255 (`5`) asserting committed write count `+1`, and added synthetic tests
     for all four MED findings.
+- **Review r2 (#847, 2026-12-04):**
+  - `l3_death_tail.rs` (`activate_event_rule`): require a defined `GearboxFramework.IAIInterface` layout
+    (`classes.get_layout(id).is_some_and(|l| l.is_defined())`) before calling `plain_interface_read_only`, returning
+    `NotRead` with zero loads/writes when `IAIInterface` is cold/declared-only; added synthetic cold-`IAIInterface` test.
+  - `l3_death_tail_tests.rs`: added a spy `GetHealth` + unavailable `GetMaxHealth` test confirming 0 `GetHealth` calls
+    and 0 class-code loads; replaced discarded `let _ = vm.declare_method(...)` with unwrapped base-method registration
+    while exercising both inherited subclass lookup and explicit subclass bindings (`WillowAIPawn.IsChampion`,
+    `WillowVehicle.IsChampion`, `WillowMind.ActivateEventRule`, `WillowAIComponent.ClearState`).
+  - Updated the main `ClearState` description above to match the r1 shutdown-gate `NotRead` rule.
