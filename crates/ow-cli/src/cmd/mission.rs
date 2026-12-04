@@ -509,4 +509,237 @@ mod tests {
         assert_eq!(stod("abc").unwrap_err().message, "invalid stod argument");
         assert_eq!(stod("1e999").unwrap_err().message, "stod argument out of range");
     }
+
+    /// Review r1 (#830, LOW 6): `--mission-run` script mode (`cmd/mission.rs`'s `execute` path) runs cleanly in Off
+    /// and Reference on a synthetic mission package; in Off its `MissionScript::new` joins the player controller into
+    /// `WorldInfo.ControllerList` and logs the literal approved harness-join line including `(UNVERIFIED)`, while
+    /// Reference leaves `ControllerList` untouched and logs nothing.
+    #[test]
+    fn mission_run_script_mode_joins_controller_in_off_and_logs_unverified() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+        use ow_package::testkit::script::{Asm, FunctionSpec, ScriptToy};
+        use ow_package::testkit::{Export, PackageBuilder};
+        use ow_world::actors::{WorldList, list_members};
+
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        const KINDS: [&str; 9] = ["Byte", "Object", "Bool", "Float", "Array", "Struct", "Name", "Int", "Str"];
+        const NATIVE: u32 = 0x400 | 0x20000;
+        const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+
+        let add_native = |t: &mut ScriptToy, owner: i32, name: &str| {
+            t.function(owner, name, &[], None, &[], &FunctionSpec::new(NATIVE, name), |_| None);
+        };
+        let add_empty_script = |t: &mut ScriptToy, owner: i32, name: &str| {
+            t.function(owner, name, &[], None, &[], &FunctionSpec::new(SCRIPT, name), |_| {
+                let mut a = Asm::new();
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            });
+        };
+
+        let core = {
+            let mut t = ScriptToy::new(&[]);
+            let obj = t.class("Object", 0);
+            t.class("Package", obj);
+            t.class("Component", obj);
+            t.build()
+        };
+        let engine = {
+            let mut t = ScriptToy::new(&KINDS);
+            let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+            let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
+            let actor = t.class("Actor", obj);
+            let mut payload = 0i32.to_le_bytes().to_vec();
+            payload.extend_from_slice(&t.none);
+            payload.extend(0i32.to_le_bytes());
+            let roles = ["ROLE_None", "ROLE_SimulatedProxy", "ROLE_AutonomousProxy", "ROLE_Authority"];
+            payload.extend((roles.len() as i32).to_le_bytes());
+            for v in roles {
+                payload.extend(t.p.fname(v, 0));
+            }
+            let mut enum_exp = Export::new(t.import("Enum"), "ENetRole", payload);
+            enum_exp.outer = actor;
+            t.p.add_export_with(enum_exp);
+            t.prop("Byte", actor, "Role", 0, 0);
+            t.prop("Object", actor, "WorldInfo", 0, obj);
+            t.prop("Bool", actor, "bDeleteMe", 0, 0);
+            add_native(&mut t, actor, "IsPlayerOwned");
+            let wi = t.class("WorldInfo", actor);
+            t.prop("Object", wi, "GRI", 0, obj);
+            t.prop("Object", wi, "ControllerList", 0, obj);
+            add_native(&mut t, wi, "IsMenuLevel");
+            let ctrl = t.class("Controller", actor);
+            t.prop("Object", ctrl, "NextController", 0, obj);
+            t.prop("Object", ctrl, "PlayerReplicationInfo", 0, obj);
+            let pc = t.class("PlayerController", ctrl);
+            add_native(&mut t, pc, "IsPrimaryPlayer");
+            t.class("GameReplicationInfo", actor);
+            t.class("PlayerReplicationInfo", actor);
+            t.build()
+        };
+        let gearbox = {
+            let mut t = ScriptToy::new(&KINDS);
+            let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+            let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
+            let gbg = t.class("GearboxGlobals", obj);
+            add_native(&mut t, gbg, "GetGearboxGlobals");
+            add_native(&mut t, gbg, "GetBehaviorKernel");
+            t.build()
+        };
+        let willowgame = {
+            let mut t = ScriptToy::new(&KINDS);
+            let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+            let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
+            let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+            let pc = t.p.add_import("Core", "Class", eng_pkg, "PlayerController");
+            let gri = t.p.add_import("Core", "Class", eng_pkg, "GameReplicationInfo");
+            let pri = t.p.add_import("Core", "Class", eng_pkg, "PlayerReplicationInfo");
+            let gbg_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+            let gbg = t.p.add_import("Core", "Class", gbg_pkg, "GearboxGlobals");
+
+            let tracker = t.class("MissionTracker", obj);
+            for n in [
+                "ActivateMission",
+                "CompleteMission",
+                "PlayTurnIn",
+                "GetMissionStatus",
+                "CanStartMission",
+                "CanEndMission",
+                "GetCompletedBranch",
+                "IsDataValid",
+                "ValidateData",
+                "IsMissionObjectiveActive",
+                "IsMissionObjectiveComplete",
+                "IsObjectiveSetActive",
+                "UpdateObjective",
+                "RegisterMissionObserver",
+            ] {
+                add_native(&mut t, tracker, n);
+            }
+            let wgri = t.class("WillowGameReplicationInfo", gri);
+            t.prop("Object", wgri, "MissionTracker", 0, obj);
+            let wpri = t.class("WillowPlayerReplicationInfo", pri);
+            t.prop("Int", wpri, "ExpLevel", 0, 0);
+            let wglobals = t.class("WillowGlobals", gbg);
+            add_native(&mut t, wglobals, "GetWillowGlobals");
+            add_native(&mut t, wglobals, "GetGlobalsDefinition");
+            let mdef = t.class("MissionDefinition", obj);
+            t.prop("Str", mdef, "MissionName", 0, 0);
+            for n in [
+                "GetExperienceReward",
+                "GetGameStage",
+                "GetCurrencyRewardType",
+                "GetCurrencyReward",
+                "ShouldGrantAlternateReward",
+                "GetItemRewardsForPlayer",
+            ] {
+                add_native(&mut t, mdef, n);
+            }
+            let wpc = t.class("WillowPlayerController", pc);
+            let pt_struct = toy_struct(&mut t, wpc, "MissionPlaythroughData", None);
+            toy_array_of(&mut t, wpc, "MissionPlaythroughs", "Struct", pt_struct);
+            for n in [
+                "NativeGetMissionIndex",
+                "GetCurrentPlaythrough",
+                "GetHUDMovie",
+                "UpdateLcdMissionStatus",
+                "PlayUIAkEvent",
+                "ExpEarn",
+                "GetMaxExpLevel",
+                "GetExpPointsRequiredForLevel",
+            ] {
+                add_native(&mut t, wpc, n);
+            }
+            add_empty_script(&mut t, wpc, "ClientValidateMissionData");
+            t.build()
+        };
+        let mission_pkg = {
+            let mut p = PackageBuilder::new_empty();
+            let wg = p.add_import("Core", "Package", 0, "WillowGame");
+            let mdef = p.add_import("Core", "Class", wg, "MissionDefinition");
+            let mut body = 0i32.to_le_bytes().to_vec();
+            body.extend(p.str_tag("MissionName", "Toy Mission"));
+            body.extend_from_slice(&p.none());
+            p.add_export(mdef, "ToyMission", body);
+            p.build()
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-mission-join-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [
+            ("Core.upk", core),
+            ("Engine.upk", engine),
+            ("GearboxFramework.upk", gearbox),
+            ("WillowGame.upk", willowgame),
+            ("TestMission.upk", mission_pkg),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+
+        let pkg_path = dir.join("TestMission.upk").to_string_lossy().to_string();
+        let cooked = dir.to_string_lossy().to_string();
+        let args = vec![
+            pkg_path,
+            "--mission-run".to_string(),
+            "ToyMission".to_string(),
+            "--cooked".to_string(),
+            cooked.clone(),
+            "stage:1".to_string(),
+        ];
+
+        // 1. End-to-end `cmd::mission::execute` succeeds in both Off and Reference.
+        for mode in [ParityMode::Off, ParityMode::Reference] {
+            let mut out = String::new();
+            let code = execute(&args, mode, IdentityPolicy::FirstInScanOrder, &mut out).unwrap();
+            assert_eq!(code, 0, "{mode:?} execute failed: {out}");
+            assert!(out.contains("\"step\":\"stage:1\",\"ok\":true"), "{mode:?}: {out}");
+        }
+
+        // 2. Inspect `cmd/mission.rs`'s exact `open` + `bridge::world` + `MissionScript::new` path:
+        //    Off joins the controller into `WorldInfo.ControllerList` and logs the literal `(UNVERIFIED)` line;
+        //    Reference leaves `ControllerList` empty and logs no harness-join line.
+        let pkg_name = PackageName::parse("TestMission").unwrap();
+        let off_vm = open(&cooked, ParityMode::Off, IdentityPolicy::FirstInScanOrder).unwrap();
+        let mut off_world = bridge::world(off_vm).unwrap();
+        let off_mission = MissionSystem::new(&mut off_world.vm, &pkg_name, "ToyMission").unwrap();
+        let _off_script = MissionScript::new(&mut off_world, &off_mission).unwrap();
+        let off_wi = off_world.actors().borrow().world_info().expect("placed WorldInfo");
+        let joined = list_members(&off_world.vm.space, off_wi, WorldList::Controllers).unwrap();
+        assert_eq!(joined.len(), 1, "Off cmd/mission joins its harness player controller");
+        let expected_suffix =
+            " joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play step does (UNVERIFIED)";
+        assert!(
+            off_world
+                .vm
+                .log
+                .iter()
+                .any(|l| l.starts_with("harness input: ") && l.ends_with(expected_suffix)),
+            "expected literal log line ending with {expected_suffix:?}, got {:?}",
+            off_world.vm.log
+        );
+
+        let ref_vm = open(&cooked, ParityMode::Reference, IdentityPolicy::FirstInScanOrder).unwrap();
+        let mut ref_world = bridge::world(ref_vm).unwrap();
+        let ref_mission = MissionSystem::new(&mut ref_world.vm, &pkg_name, "ToyMission").unwrap();
+        let _ref_script = MissionScript::new(&mut ref_world, &ref_mission).unwrap();
+        let ref_wi = ref_world.actors().borrow().world_info().expect("placed WorldInfo");
+        assert!(
+            list_members(&ref_world.vm.space, ref_wi, WorldList::Controllers).unwrap().is_empty(),
+            "Reference leaves ControllerList untouched"
+        );
+        assert!(
+            !ref_world.vm.log.iter().any(|l| l.contains("joins WorldInfo.ControllerList")),
+            "Reference logs no harness-join line"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

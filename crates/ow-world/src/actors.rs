@@ -409,6 +409,18 @@ struct ControllerJoinPlan {
 /// 6. Dry-run both exact writes via `Heap::check_write_in` (`c.NextController := old_head`,
 ///    `holder.ControllerList := Some(c)`), reporting any mismatch as `VmError::Script` before either write runs.
 fn plan_controller_join(vm: &Vm, c: ObjRef) -> Result<Option<ControllerJoinPlan>, VmError> {
+    plan_controller_join_inner(vm, c, true)
+}
+
+/// Preflight for joining `c` into `WorldInfo.ControllerList`. When `check_duplicate` is false (pre-allocation
+/// template preflight in `spawn_from`), `c` is the spawn template rather than the newly allocated controller, so an
+/// existing chain entry equal to `c` is not rejected as a duplicate — the newly spawned controller will have a
+/// distinct `ObjRef` and runs `plan_controller_join` (`check_duplicate = true`) right before writing.
+fn plan_controller_join_inner(
+    vm: &Vm,
+    c: ObjRef,
+    check_duplicate: bool,
+) -> Result<Option<ControllerJoinPlan>, VmError> {
     let Some(actors) = vm.service::<Actors>() else {
         return Ok(None);
     };
@@ -428,7 +440,7 @@ fn plan_controller_join(vm: &Vm, c: ObjRef) -> Result<Option<ControllerJoinPlan>
     let mut visited = FixedHashSet::default();
     let mut cursor = old_head;
     while let Some(cur) = cursor {
-        if cur == c {
+        if check_duplicate && cur == c {
             return Err(rule_error(
                 "ControllerList",
                 format!("controller {c:?} is already in ControllerList"),
@@ -445,7 +457,7 @@ fn plan_controller_join(vm: &Vm, c: ObjRef) -> Result<Option<ControllerJoinPlan>
         cursor = next;
     }
 
-    if deleted {
+    if check_duplicate && deleted {
         return Ok(None);
     }
 
@@ -954,6 +966,13 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
         )
         .into());
     };
+    let off = vm.parity == ParityMode::Off;
+    // Off: verify `world_info` is resident before allocating class defaults or reading `NetMode` / `TimeSeconds`,
+    // so a short-slot or unloaded `WorldInfo` holder surfaces the typed `NotRead` refusal cleanly with zero writes
+    // rather than a raw `VmError::Heap` (review r1 of #830).
+    if off {
+        resident_for_join(vm, world_info)?;
+    }
     // A class default built here is published in the store's cache: in Off a cold build is a write, so every later
     // `NotYet` of the spawn is marked (review r1 of #514, item 3). Building allocates the default object, which moves
     // the spawn's write counters (`spawn`); a cached default allocates nothing.
@@ -986,7 +1005,6 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
         Ok(flag(space, defaults, name)? || (source != defaults && flag(space, source, name)?))
     };
     let client = byte(space, world_info, "NetMode")? == NET_MODE_CLIENT;
-    let off = vm.parity == ParityMode::Off;
     if !off && !req.no_collision_fail && (either("bCollideWorld")? || (either("bCollideWhenPlacing")? && !client)) {
         return Err(collision("the spawn placement spot search"));
     }
@@ -1042,10 +1060,11 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     let mut joins_controller = false;
     let joins_pawn = match (vm.parity, WorldList::of(&vm.space, source)?) {
         (ParityMode::Off, Some(WorldList::Controllers)) => {
-            if plan_controller_join(vm, source)?.is_some() {
+            // Template preflight checks residency, declarations, cycles, and write compatibility before allocation,
+            // leaving duplicate-membership checking to `join_controller(vm, actor)` on the freshly allocated ObjRef
+            // (review r1 of #830).
+            if plan_controller_join_inner(vm, source, false)?.is_some() {
                 joins_controller = true;
-            } else if let Some(wi) = actors.try_borrow().map_err(borrow_err)?.world_info {
-                joins_controller = vm.space.prop(vm.space.heap.get(wi)?.class, "ControllerList").is_some();
             }
             None
         }

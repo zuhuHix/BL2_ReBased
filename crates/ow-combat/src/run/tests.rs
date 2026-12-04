@@ -3592,20 +3592,27 @@ fn timer_pass_marks_not_yet_after_partial_writes_and_latches_sticky_stop() {
     assert_eq!(run.world_now().unwrap(), time_when_stopped, "sticky stop blocks subsequent steps");
 }
 
-/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, items 7 & 8:
+/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, items 7 & 8 (updated in review r1 of #830 with production
+/// `WorldController` / `ControllerPool` queries from #822):
 /// - On an Off combat world (including with a pre-existing map-spawned local player already at `ControllerList` head),
 ///   `spawn:` (AI mind) and `player:` (extra player controller) prepend newest-first without dropping the existing
-///   head and log the approved harness-join line. Reference leaves `ControllerList` untouched.
-/// - Note: PR #824's Off `WorldController` / `ControllerPool` handlers on `WorldQuery` are a separate prerequisite
-///   not yet on `origin/main`; this test verifies the populated `WorldInfo.ControllerList` order directly.
+///   head and log the literal approved harness-join line (`UNVERIFIED`). Reference leaves `ControllerList` untouched.
+/// - With `links5_13_14::install_queries` active, `EngineQuery::WorldController` returns `[extra_player, mind,
+///   map_player]` at indices `0..=2` and `None` at index `3`, and `EngineQuery::ControllerPool` skips the AI `mind`
+///   (`Ok(None)`).
 /// - `player:` and `spawn:` steps encountering an unloaded link in `ControllerList` return `NotRead` carrying the
 ///   partial-writes prefix (preserving `Missing::NotRead` and `RECORD_CONTROLLER_JOIN`) and latch `Run::sticky_stop`.
 #[test]
 fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
-    use ow_world::actors::{RECORD_CONTROLLER_JOIN, WorldList, harness_join_line, list_members};
+    use ow_attr::api::{AttrWorld, EngineQuery};
+    use ow_world::actors::{RECORD_CONTROLLER_JOIN, WorldList, list_members};
+
+    const EXPECTED_SUFFIX: &str = " joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+         post-begin-play step does (UNVERIFIED)";
 
     // 1. Pre-existing map-spawned player head + spawn: (AI mind) + player: (extra player) in Off -> newest first.
     let (mut run, _dir) = fresh(ParityMode::Off);
+    crate::links5_13_14::install_queries(&mut run.world().vm).unwrap();
     let wi = run.world().actors().borrow().world_info().expect("placed WorldInfo");
     let map_player = {
         let vm = &mut run.world().vm;
@@ -3622,11 +3629,14 @@ fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
         vec![mind, map_player],
         "AI mind prepended ahead of map-spawned local player"
     );
-    let expected_suffix = harness_join_line("X");
-    let suffix = expected_suffix.strip_prefix("harness input: X").unwrap();
     assert!(
-        run.world().vm.log.iter().any(|l| l.starts_with("harness input: ") && l.ends_with(suffix)),
-        "expected harness join line for AI mind"
+        run.world()
+            .vm
+            .log
+            .iter()
+            .any(|l| l.starts_with("harness input: ") && l.ends_with(EXPECTED_SUFFIX)),
+        "expected literal harness join line for AI mind: {:?}",
+        run.world().vm.log
     );
 
     run.apply("player:5");
@@ -3642,11 +3652,41 @@ fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
             .vm
             .log
             .iter()
-            .filter(|l| l.starts_with("harness input: ") && l.ends_with(suffix))
+            .filter(|l| l.starts_with("harness input: ") && l.ends_with(EXPECTED_SUFFIX))
             .count(),
         2,
         "harness join logged for both mind and extra player"
     );
+
+    // Production `WorldController` queries at indices 0..=3 and `ControllerPool` skipping the AI mind.
+    {
+        let vm = &mut run.world().vm;
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 0 }, extra_player).unwrap(),
+            Some(extra_player),
+            "index 0 is newest (extra_player)"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 1 }, extra_player).unwrap(),
+            Some(mind),
+            "index 1 is AI mind"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 2 }, extra_player).unwrap(),
+            Some(map_player),
+            "index 2 is map-spawned local player"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 3 }, extra_player).unwrap(),
+            None,
+            "index 3 past end"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::ControllerPool { resource: wi }, mind).unwrap(),
+            None,
+            "ControllerPool skips AI mind (not a PlayerController)"
+        );
+    }
 
     // 2. Reference leaves ControllerList untouched and logs no harness-join line.
     let (mut r_run, _r_dir) = fresh(ParityMode::Reference);
@@ -3705,5 +3745,106 @@ fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
         s_run.results.last().unwrap().contains("stopped after partial writes"),
         "later step blocked after spawn: sticky stop: {:?}",
         s_run.results.last()
+    );
+}
+
+/// Review r1 (#830, MED 4): `hit::spawn_player` sets the controller's `Role` and `WorldInfo` and immediately joins it
+/// into `WorldInfo.ControllerList` BEFORE writing the pawn's `Role` and `WorldInfo`, so a pawn field failure does not
+/// prevent the controller join (`NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 4.2).
+#[test]
+fn spawn_player_joins_controller_before_writing_pawn_role_and_world_info() {
+    use ow_package::testkit::reflect::Declarations;
+    use ow_world::actors::{Actors, WorldList, list_members};
+
+    let core = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.cls("Package", obj);
+        d.build()
+    };
+    let engine = {
+        let mut d = Declarations::new(&["Byte", "Object", "Bool"]);
+        let cp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", cp, "Object");
+        let actor = d.cls("Actor", obj);
+        d.prop("Byte", actor, "Role", 0);
+        d.prop("Object", actor, "WorldInfo", obj);
+        d.prop("Bool", actor, "bDeleteMe", 0);
+        let wi = d.cls("WorldInfo", actor);
+        d.prop("Object", wi, "ControllerList", obj);
+        let ctrl = d.cls("Controller", actor);
+        d.prop("Object", ctrl, "NextController", obj);
+        d.prop("Object", ctrl, "PlayerReplicationInfo", obj);
+        d.prop("Object", ctrl, "Pawn", obj);
+        d.build()
+    };
+    let willow = {
+        let mut d = Declarations::new(&["Int", "Object"]);
+        let cp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", cp, "Object");
+        let ep = d.p.add_import("Core", "Package", 0, "Engine");
+        let ctrl = d.p.add_import("Core", "Class", ep, "Controller");
+        d.cls("WillowPlayerController", ctrl);
+        // Deliberately omit `Role` / `WorldInfo` on `WillowPlayerPawn` (deriving directly from `Core.Object`) so
+        // writing pawn `Role` fails AFTER the controller join.
+        d.cls("WillowPlayerPawn", obj);
+        let pri = d.cls("WillowPlayerReplicationInfo", obj);
+        d.prop("Int", pri, "ExpLevel", 0);
+        d.build()
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-spawn-player-order-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = Dir(dir.clone());
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core.as_slice()),
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    crate::hit::Pack.register(&mut vm).unwrap();
+    let actor = vm.find_class("Engine.Actor").unwrap();
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let wi = vm.instantiate(wi_cls, "WorldInfo_0").unwrap();
+    let mut actors = Actors::new(actor);
+    actors.place_world_info(wi).unwrap();
+    vm.add_service(actors).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.world = Some(wi);
+        s.authority = 3;
+    })
+    .unwrap();
+
+    let err = crate::hit::spawn_player(&mut vm, 5).unwrap_err();
+    assert!(
+        matches!(&err, VmError::Script { message, .. } if message.contains("Role")),
+        "expected failure on missing pawn Role, got {err:?}"
+    );
+    let members = list_members(&vm.space, wi, WorldList::Controllers).unwrap();
+    assert_eq!(members.len(), 1, "controller already joined before pawn Role/WorldInfo write failed");
+    assert!(
+        vm.log.iter().any(|l| {
+            l.starts_with("harness input: ")
+                && l.ends_with(
+                    " joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+                     post-begin-play step does (UNVERIFIED)",
+                )
+        }),
+        "expected literal harness join log line: {:?}",
+        vm.log
     );
 }

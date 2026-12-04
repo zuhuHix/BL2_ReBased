@@ -313,7 +313,7 @@ fn the_map_route_makes_no_director_and_takes_the_placed_waypoint() {
 ///   (no duplicate-controller error, no harness-join log line).
 #[test]
 fn mission_script_new_joins_in_off_only_and_adopt_does_not_rejoin() {
-    use ow_world::actors::{WorldList, harness_join_line, join_controller, list_members};
+    use ow_world::actors::{WorldList, join_controller, list_members};
 
     // 1. MissionScript::new in Off (as cmd/mission.rs and MissionBridge::new use it).
     let off_env = Env::with_mode(false, ParityMode::Off);
@@ -324,11 +324,16 @@ fn mission_script_new_joins_in_off_only_and_adopt_does_not_rejoin() {
         vec![ctrl],
         "MissionScript::new joins controller in Off"
     );
-    let expected_suffix = harness_join_line("X");
-    let suffix = expected_suffix.strip_prefix("harness input: X").unwrap();
+    let expected_suffix =
+        " joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play step does (UNVERIFIED)";
     assert!(
-        off_env.world.vm.log.iter().any(|l| l.starts_with("harness input: ") && l.ends_with(suffix)),
-        "expected harness join log line in {:?}",
+        off_env
+            .world
+            .vm
+            .log
+            .iter()
+            .any(|l| l.starts_with("harness input: ") && l.ends_with(expected_suffix)),
+        "expected literal harness join log line ending with {expected_suffix:?} in {:?}",
         off_env.world.vm.log
     );
 

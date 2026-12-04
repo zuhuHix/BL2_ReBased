@@ -768,3 +768,68 @@ fn the_map_option_is_parsed_after_cooked() {
     let bare = args(&["P.upk", "--combat-run", "--cooked", "dir", "--map", "Sanctuary_P"]);
     assert!(matches!(map_option(&bare, ParityMode::Off), Ok(Some(("Sanctuary_P", [])))));
 }
+
+/// Review r1 (#830, MED 5): through the production Off combat world (`cmd/combat.rs`, which registers
+/// `ow_combat::links5_13_14::install_queries`), a pre-existing map-spawned local player, an AI mind (`spawn:`), and
+/// an extra player (`player:`) populate `WorldInfo.ControllerList` newest-first so `EngineQuery::WorldController`
+/// answers indices 0..=2 with `[extra_player, mind, map_player]` and `None` at index 3, while
+/// `EngineQuery::ControllerPool` skips the AI `mind` (`Ok(None)`).
+#[test]
+fn combat_world_queries_walk_controller_list_and_skip_ai_mind() {
+    use ow_attr::api::{AttrWorld, EngineQuery};
+    use ow_combat::run::Run;
+    use ow_world::actors::{WorldList, list_members};
+
+    let install = Install::new();
+    let w = world(&install.0, ParityMode::Off).unwrap();
+    let mut run = Run::new(w).unwrap();
+    let wi = run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    let map_player = {
+        let vm = &mut run.world().vm;
+        let cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+        let c = ow_vm::interp::instantiate_from_defaults(vm, cls).unwrap();
+        assert!(ow_world::actors::join_controller(vm, c).unwrap());
+        c
+    };
+    run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    assert!(run.errors().is_empty(), "spawn errors: {:?}", run.errors());
+    let after_spawn = list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap();
+    assert_eq!(after_spawn.len(), 2, "mind prepended ahead of map_player");
+    let mind = after_spawn[0];
+    assert_eq!(after_spawn[1], map_player);
+
+    run.apply("player:5");
+    assert!(run.errors().is_empty(), "player errors: {:?}", run.errors());
+    let after_player = list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap();
+    assert_eq!(after_player.len(), 3, "extra_player prepended ahead of mind and map_player");
+    let extra_player = after_player[0];
+    assert_eq!(after_player[1], mind);
+    assert_eq!(after_player[2], map_player);
+
+    let vm = &mut run.world().vm;
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 0 }, extra_player).unwrap(),
+        Some(extra_player),
+        "index 0 is extra_player"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 1 }, extra_player).unwrap(),
+        Some(mind),
+        "index 1 is AI mind"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 2 }, extra_player).unwrap(),
+        Some(map_player),
+        "index 2 is map_player"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 3 }, extra_player).unwrap(),
+        None,
+        "index 3 is past end"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::ControllerPool { resource: wi }, mind).unwrap(),
+        None,
+        "ControllerPool skips AI mind (not a PlayerController)"
+    );
+}
