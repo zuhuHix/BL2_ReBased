@@ -1157,7 +1157,8 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let capped_pawn_class = vm.space.classes.define("Test.CappedPawn", Some(willow_pawn), props).unwrap();
     let props = pawn_props(vm);
     let fixture_player = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
-    vm.space.classes.define("Test.ProtectedPlayerPawn", Some(fixture_player), props).unwrap();
+    let iprot = vm.space.classes.define("WillowGame.IProtectionTimer", Some(fixture_player), vec![]).unwrap();
+    vm.space.classes.define("Test.ProtectedPlayerPawn", Some(iprot), props).unwrap();
     // Also define a WillowPlayerPawn subclass that inherits WillowPawn (for stage 13 + 15 together on one victim):
     // `is_a` matches by class path, so we use `Test.PlayerUnderWillow` -> wait: `is_a` checks
     // `WillowGame.WillowPlayerPawn`, so put `BodyClass` on `Test.ProtectedPlayerPawn`? `WillowPlayerPawn` in the
@@ -1497,11 +1498,12 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         decl(&mut vm2, "HitRegionHealthScaleAttribute", PropKind::Float),
     ];
     let wpawn2 = vm2.space.classes.define("WillowGame.WillowPawn", Some(pawn2), p).unwrap();
+    let iprot2 = vm2.space.classes.define("WillowGame.IProtectionTimer", Some(wpawn2), vec![]).unwrap();
     let p = vec![
         decl(&mut vm2, "bIsProtectionTimerActive", PropKind::Bool),
         decl(&mut vm2, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
     ];
-    let wplayer2 = vm2.space.classes.define("WillowGame.WillowPlayerPawn", Some(wpawn2), p).unwrap();
+    let wplayer2 = vm2.space.classes.define("WillowGame.WillowPlayerPawn", Some(iprot2), p).unwrap();
     let mut gdef2_props = Vec::new();
     for f in ["ProtectionTimerThreshold", "ProtectionTimerMaintainedMaxHealthPct", "ProtectionTimerDurationInSeconds"] {
         gdef2_props.push(decl(&mut vm2, f, PropKind::Float));
@@ -1634,9 +1636,10 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let mgr2 = vm2.space.alloc(mgr2_cls, "Mgr", None, Origin::Runtime).unwrap();
     let pool2 = vm2.space.alloc(pool2_cls, "Shield", None, Origin::Runtime).unwrap();
     set(&mut vm2, pool2, "PoolGUID", Value::Byte(2));
-    // Empty shield pool (0.0) so incoming 30.0 reaches both stage 13 (HitRegionCap) and stage 15 (arm attempt from
-    // pre-hit health 60 >= cutoff 50 to post-hit 30 < 50 -> refuses with NON_POSITIVE_DURATION).
-    set(&mut vm2, pool2, "CurrentValue", Value::Float(0.0));
+    // Review r2 of #837 (finding 4): keep a non-empty shield pool (80.0) so stage 10 builds a real ShieldPlan
+    // (zero-factor -> carry 0.0, leaving pool2 at 80.0) alongside stage 13's tracker plan while stage 15 refuses
+    // (missing GlobalsDefinition) without mutating either pool2 or HitRegionDamageList.
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
     set(&mut vm2, pool2, "MaxValue", Value::Float(80.0));
     set(&mut vm2, pool2, "PoolIdleDelayStartTime", Value::Float(3.5));
     set(&mut vm2, pool2, "bIsAuthoritative", Value::Bool(true));
@@ -1653,6 +1656,41 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     set(&mut vm2, pipe2, "DamageTypeDef", Value::Object(Some(dt2)));
     let ai2 = vm2.space.alloc(ai2_cls, "AI", None, Origin::Runtime).unwrap();
 
+    set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(None));
+    let err_cold = vm2
+        .call(
+            adj2,
+            Some(pipe2),
+            vec![
+                Value::Float(30.0),
+                Value::Float(0.0),
+                Value::Object(Some(p2)),
+                Value::Object(Some(ai2)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err_cold,
+            VmError::NotYet(n)
+                if n.missing == ow_core::Missing::NotRead
+                    && n.what.contains(crate::links34_tail::DEFINITION_COLD)
+        ),
+        "{err_cold:?}"
+    );
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0), "shield pool unchanged on stage-15 refusal");
+    assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5), "shield pool idle time unchanged");
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
+
+    // Also verify stage-15 arming refusal (`NON_POSITIVE_DURATION`) with damage reaching stage 13 + 15 leaves the
+    // hit-region tracker unchanged, then restore the non-empty shield pool (80.0) for the remaining checks.
+    set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(0.0));
     let err2 = vm2
         .call(
             adj2,
@@ -1678,10 +1716,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         ),
         "{err2:?}"
     );
-    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(0.0), "shield pool unchanged on stage-15 refusal");
-    assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5), "shield pool idle time unchanged");
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
-    assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
+    assert!(list2.is_empty(), "hit-region tracker unchanged on NON_POSITIVE_DURATION refusal: {list2:?}");
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
 
     // Review r2 of #822, item 2 + review r1 of #837, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`)
     // now fails `check_stage_fields` (`VmError::Script`) BEFORE `reset_summary` or `commit_cap` writes anything.
@@ -1745,7 +1782,7 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     .unwrap();
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
     assert_eq!(list2.len(), 1, "the cap plan commits once stage 15 succeeds");
-    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(0.0));
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0));
     assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5));
 }
 

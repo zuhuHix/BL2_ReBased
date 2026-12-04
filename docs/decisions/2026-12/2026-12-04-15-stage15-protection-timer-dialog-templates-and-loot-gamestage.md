@@ -51,3 +51,12 @@ are untouched.
   rejects missing or fixed-array `FinalDamage` before reset or stage-15 arming/RNG; enforced strict scalar
   (`array_dim == 1`) readers on all five stage-15 fields; added a declared slot to `WillowDialogManager` in
   `dialog_templates_tests.rs` so the cold-manager test exercises residency refusal. Reference remains unchanged.
+- **Review r2 (#837):** tightened stage 15's victim guard (`has_protection_timer_victim`) to require BOTH a resident
+  `WillowGame.WillowPawn` (`DamagedWillowPawn`) AND a resolved `WillowGame.IProtectionTimer` interface via
+  `Vm::implements_read_only` (with `resolve_player_pawn_tables` wired at set-up in `ow-cli`'s `slice_gate.rs` and
+  refusing unresolved entries as `NotRead`, while non-`WillowPlayerPawn` `WillowPawn`s stay faithful to
+  `protection_timer.rs` and never arm); moved the `IsProtectionTimerActive` check ahead of `GlobalsDefinition` and the
+  three arming fields so an already-active timer clamps without reading `GlobalsDefinition`; checked `cutoff > 1.0` in
+  extended precision (`f64::from(max_health) * f64::from(threshold) > 1.0`) while keeping `f32` `cutoff` for
+  `health >= cutoff && remaining < cutoff`; and kept a non-empty shield pool in `run/tests.rs` so the shield-plan and
+  hit-region-tracker refusal assertions both run. Reference remains unchanged; every rule remains UNVERIFIED in game.

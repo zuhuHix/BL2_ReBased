@@ -281,17 +281,14 @@ pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> 
     Ok(())
 }
 
-/// Stage 15's entry guards in Off (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2.1, review r1 of #837):
-/// resident `WillowPlayerPawn` victim, non-None resident `Engine.Controller` instigator with scalar `bIsPlayer == false`,
-/// and NOT an instigator whose scalar `Pawn` is an `Engine.Vehicle` (`IsA(Engine.Vehicle)`). Load-free and write-free.
+/// Stage 15's entry guards in Off (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2.1, reviews r1 and r2 of #837):
+/// non-None resident `Engine.Controller` instigator with scalar `bIsPlayer == false`, NOT an instigator whose scalar
+/// `Pawn` is an `Engine.Vehicle` (`IsA(Engine.Vehicle)`), AND a resident `WillowGame.WillowPawn` victim whose class
+/// resolves `WillowGame.IProtectionTimer` (`Vm::implements_read_only`). Load-free and write-free.
 fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Result<bool, VmError> {
     use crate::links34_tail::resident;
     const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
     let Some(instigator) = instigator else { return Ok(false) };
-    resident(vm, victim)?;
-    if !crate::combat_music::is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
-        return Ok(false);
-    }
     resident(vm, instigator)?;
     if !crate::combat_music::is_a(vm, instigator, "Engine.Controller")? {
         return Ok(false);
@@ -350,7 +347,7 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
             return Ok(false);
         }
     }
-    Ok(true)
+    crate::shield_stage::has_protection_timer_victim(vm, victim)
 }
 
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
