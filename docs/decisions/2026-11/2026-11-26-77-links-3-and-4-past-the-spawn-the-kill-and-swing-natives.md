@@ -90,6 +90,7 @@ was run. Every rule is UNVERIFIED in the running game. Off only; Reference uncha
     `TakeDamage` (`hit_with_type`), verifies stage-15 refusal leaves both shield and tracker unchanged while flipping
     the timer flag lets the same plan commit, and covers `FinalDamage: Int`, `array_dim == 2`, cold out-of-range
     manager, non-finite pool slots, and Off zero-load `Dialog.Get` in both orders.
+- **c72 runner catch (2026-12-04):** Fire driver `unlock_setup` (`crates/ow-cli/src/cmd/slice.rs`) preloads `Dialog` in Off (`ow_combat::links34_tail::preload_dialog_globals`), so L10–L12 `use` has `GD_Globals.Dialog.DialogGlobals` resident.
 - **Measured:** see the GATES row of this lane.
 - **Verified:** the tests on invented data. **Not verified:** everything in the running game.
 - **Sensitive files:** none.

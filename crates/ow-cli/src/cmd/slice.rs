@@ -152,6 +152,11 @@ pub(crate) fn unlock_setup(world: &mut ow_world::world::World) -> Result<(), ow_
             crate::cmd::inventory::equip_run::GLOBALS_DEFINITION
         ));
     }
+    if world.vm.parity == ParityMode::Off {
+        // The Fire driver's world has WorldQuery, so WillowDialogGlobalsDefinition.Get uses the resident world lookup
+        // in Off (c72 runner catch on #822): preload TheGlobalsDefinition.Dialog as the combat set-up does.
+        ow_combat::links34_tail::preload_dialog_globals(&mut world.vm)?;
+    }
     Ok(())
 }
 
