@@ -46,9 +46,11 @@ pub const DEFERRED_ACTIVATIONS: &str = "NotifySkillEvent: the deferred activatio
 
 const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
 
-/// Whether `event` is one whose skill handler is unread or has an open response filter (section 5.1).
+/// Whether `event` is one whose skill handler is unread or has an open response filter
+/// (`NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 5.1; events 30, 34, 38, and 39 were read in
+/// `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2, review r1 of #828).
 pub fn is_unread_event(event: u8) -> bool {
-    matches!(event, 10 | 11 | 14 | 17..=22 | 27..=36 | 38..=42)
+    matches!(event, 10 | 11 | 14 | 17..=22 | 27..=29 | 31..=33 | 35 | 36 | 40..=42)
 }
 
 fn resident_with(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
@@ -129,6 +131,18 @@ pub fn notify_skill_event(
         },
         _ => unreachable!("checked above"),
     };
+    let struct_layout = vm
+        .space
+        .classes
+        .struct_layout(expected_struct)
+        .ok_or_else(|| bad(WHAT, "DeferredSkillActivationList's struct has no layout"))?;
+    let spath = struct_layout.path().as_str();
+    if !spath.ends_with(".DeferredSkillActivationData") && spath != "DeferredSkillActivationData" {
+        return Err(bad(
+            WHAT,
+            format!("DeferredSkillActivationList element struct is {spath}, not DeferredSkillActivationData"),
+        ));
+    }
     let deferred_non_empty = match vm.space.read(manager, PropAddr::scalar(deferred_prop))? {
         Value::Array(items) => {
             for item in items.iter() {
@@ -186,8 +200,8 @@ pub fn notify_skill_event(
 pub fn notify_skill_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let manager = c.this.ok_or_else(|| bad(WHAT, "called without a receiver"))?;
     resident_with(c.vm, manager, MANAGER_NOT_LOADED)?;
-    if c.arg_count() < 2 {
-        return Err(bad(WHAT, format!("expected at least 2 arguments, got {}", c.arg_count())));
+    if c.arg_count() < 2 || !c.has(0) || !c.has(1) {
+        return Err(bad(WHAT, format!("expected required EventType and EventInstigator arguments (got {})", c.arg_count())));
     }
     let event_type = match c.arg(0)? {
         Value::Byte(b) => *b,

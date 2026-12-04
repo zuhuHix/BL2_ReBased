@@ -39,3 +39,9 @@ Off only; Reference unchanged. `WorldInfo.ControllerList` join (sections 2 to 4 
   receiver / unloaded manager and active skill, and Reference binding nothing.
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Review r1 (#828):** rebased onto `origin/main` (`8bda5b94f`, dropping already-landed `#825` commits so the diff
+  spans only `#828`'s files); validated `DeferredSkillActivationList`'s declared element struct type as
+  `DeferredSkillActivationData` even when empty; required `c.has(0)` and `c.has(1)` so omitting `EventInstigator`
+  fails instead of acting as explicit `None`; moved events 30, 34, 38, and 39 from `NotRead` to `NotPorted` per
+  `docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2. Reference remains unchanged; every rule
+  stays UNVERIFIED in the running game.
