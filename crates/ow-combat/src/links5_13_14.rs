@@ -62,15 +62,21 @@ pub const DOWN_TELEMETRY: &str = "WillowLeviathanService.RecordCharacterDownEven
 pub const SKILL_EVENT: &str = "NotifySkillEvent: the skill handlers and the trailing bookkeeping";
 
 pub const CLEAR_DEN_STATS: &str = "WillowGame.StatusEffectsComponent.ClearDenStats";
-pub const IDENTIFIER_BALANCE: [&str; 2] =
-    ["WillowGame.WillowPawn.GetBalancedActorTypeIdentifier", "WillowGame.WillowAIPawn.GetBalancedActorTypeIdentifier"];
-pub const IDENTIFIER_PLAYER: &str = "WillowGame.WillowPlayerPawn.GetBalancedActorTypeIdentifier";
+pub const IDENTIFIER_KEYS: [&str; 4] = [
+    "Engine.IBalancedActor.GetBalancedActorTypeIdentifier",
+    "WillowGame.WillowPawn.GetBalancedActorTypeIdentifier",
+    "WillowGame.WillowAIPawn.GetBalancedActorTypeIdentifier",
+    "WillowGame.WillowPlayerPawn.GetBalancedActorTypeIdentifier",
+];
+pub const IDENTIFIER_OTHER: &str = "GetBalancedActorTypeIdentifier: the IBalancedActor slot of a class outside WillowPawn";
 pub const RECORD_DOWN: &str = "WillowGame.WillowLeviathanService.RecordCharacterDownEventForPlayer";
 pub const NOTIFY_SKILL_EVENT: &str = "WillowGame.SkillEffectManager.NotifySkillEvent";
 /// The AI mind class whose chain [`resolve_mind_tables`] resolves.
 pub const MIND_CLASS: &str = "WillowGame.WillowMind";
 const PLAYER_CONTROLLER: &str = "Engine.PlayerController";
 const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
+const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
+const WILLOW_PLAYER_PAWN: &str = "WillowGame.WillowPlayerPawn";
 const VEHICLE: &str = "Engine.Vehicle";
 /// The longest controller chain walked (a Rust-only bound against a list that never ends).
 const MAX_CONTROLLERS: usize = 65_536;
@@ -163,6 +169,8 @@ pub fn controller_pool(
         return Ok(None);
     };
     resident_in(space, defs, manager, "the controller-pool query: a pool manager the store has not loaded (a load is a write)")?;
+    // Check `ResourcePools`' declaration (16 object slots) even when the map has no entry for this manager.
+    let _ = ow_world::pools::slot(space, manager, 0)?;
     let map_slot = slot_of(manager);
     if let Some(i) = map_slot.filter(|i| *i < ow_world::pools::POOL_SLOTS)
         && let Some(pool) = ow_world::pools::slot(space, manager, i)?
@@ -255,21 +263,26 @@ pub fn clear_den_stats(vm: &Vm, component: ObjRef) -> Result<(), VmError> {
 /// lookup only), resident, else `NotRead`; any other instigator, or none, None. Reads only, never loads.
 pub fn damage_instigator_wpc(vm: &Vm, instigator: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
     let Some(inst) = instigator else { return Ok(None) };
+    resident(vm, inst)?;
     let class = vm.space.heap.get(inst)?.class;
     if !class_is(&vm.space, class, WILLOW_PLAYER_CONTROLLER) {
         return Ok(None);
     }
-    resident(vm, inst)?;
-    // The three factors' declarations, checked once the factors may be read.
-    let float = |k: &PropKind| matches!(k, PropKind::Float);
+    // The three factors' declarations, checked once the factors may be read (float attributes, or plain floats).
+    let float = |k: &PropKind| matches!(k, PropKind::Float | PropKind::FloatAttribute);
     for name in ["AttackInjuredMeleeDamageModifier", "TargetMinHealthDamageBoostPercent", "TargetOverMinHealthGunDamageMultiplier"] {
-        declared(vm, inst, name, "a float", float, "WillowDamagePipeline.AdjustDamage")?;
+        declared(vm, inst, name, "a float attribute", float, "WillowDamagePipeline.AdjustDamage")?;
     }
     Ok(Some(inst))
 }
 
+/// The current value of the controller's float attribute `name` (its stored value, as stage 3 read it before).
 fn controller_float(vm: &Vm, wpc: ObjRef, name: &str) -> Result<f32, VmError> {
-    crate::links34_tail::float(vm, wpc, name, "WillowDamagePipeline.AdjustDamage")
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
+    match read(vm, wpc, name, WHAT)? {
+        (Value::Float(f), PropKind::Float | PropKind::FloatAttribute) => Ok(f),
+        (_, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not a float attribute"))),
+    }
 }
 
 /// The melee factor: `AttackInjuredMeleeDamageModifier` of `wpc` when it is set and the victim's health is below 30% of
@@ -325,15 +338,19 @@ fn identifier_of(vm: &Vm, o: Option<ObjRef>) -> Result<Option<String>, VmError> 
     Ok(Some(vm.space.names.text(vm.space.heap.get(o)?.name).into_owned()))
 }
 
-/// `GetBalancedActorTypeIdentifier()` (section 7, step 2). `player`: `WillowPlayerPawn`'s own body, the name of its
-/// `ObjectArchetype` (declared an object); else the `WillowPawn` and `WillowAIPawn` body, the name of
-/// `BalanceDefinitionState.BalanceDefinition` (a struct whose first field, `BalanceDefinition`, is an object). Reads
-/// only.
-pub fn balanced_actor_type_identifier(vm: &Vm, pawn: ObjRef, player: bool) -> Result<Option<String>, VmError> {
+/// `GetBalancedActorTypeIdentifier()` (section 7, step 2), dispatched on the receiver's resident class (load-free):
+/// `WillowPlayerPawn` (or below) gives the name of its `ObjectArchetype` (declared an object); `WillowPawn` (and
+/// `WillowAIPawn`) gives the name of `BalanceDefinitionState.BalanceDefinition` (a struct whose first field,
+/// `BalanceDefinition`, is an object); any other class is [`IDENTIFIER_OTHER`] (`NotRead`). Reads only.
+pub fn balanced_actor_type_identifier(vm: &Vm, pawn: ObjRef) -> Result<Option<String>, VmError> {
     const WHAT: &str = "WillowPawn.GetBalancedActorTypeIdentifier";
     resident(vm, pawn)?;
-    if player {
+    let class = vm.space.heap.get(pawn)?.class;
+    if class_is(&vm.space, class, WILLOW_PLAYER_PAWN) {
         return identifier_of(vm, object(vm, pawn, "ObjectArchetype", WHAT)?);
+    }
+    if !class_is(&vm.space, class, WILLOW_PAWN) {
+        return Err(NotYet::not_read(IDENTIFIER_OTHER, RECORD).into());
     }
     let (state, kind) = read(vm, pawn, "BalanceDefinitionState", WHAT)?;
     let PropKind::Struct(ty) = kind else {
@@ -393,12 +410,13 @@ pub fn record_character_down(vm: &mut Vm) -> Result<(), VmError> {
 
 // --- Section 8: the injured state's set-up --------------------------------------------------------------------------
 
-/// `SkillEffectManager.NotifySkillEvent(...)` on `manager` (module documentation): `ActiveSkills` declared an array,
-/// else `VmError::Script`; then [`SKILL_EVENT`] (`NotRead`), decided before the dirty-bit write. Reads only.
+/// `SkillEffectManager.NotifySkillEvent(...)` on `manager` (module documentation): `ActiveSkills` declared an array of
+/// objects, else `VmError::Script`; then [`SKILL_EVENT`] (`NotRead`), decided before the dirty-bit write. Reads only.
 pub fn notify_skill_event(vm: &Vm, manager: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
     resident(vm, manager)?;
-    declared(vm, manager, "ActiveSkills", "an array", |k| matches!(k, PropKind::Array(_)), WHAT)?;
+    let is_obj_array = |k: &PropKind| matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }));
+    declared(vm, manager, "ActiveSkills", "an array of objects", is_obj_array, WHAT)?;
     Err(NotYet::not_read(SKILL_EVENT, RECORD).into())
 }
 
@@ -436,16 +454,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         clear_den_stats(c.vm, this(c, "ClearDenStats")?)?;
         Ok(Value::None)
     })?;
-    for key in IDENTIFIER_BALANCE {
+    for key in IDENTIFIER_KEYS {
         bind_fn(vm, key, |c| {
-            let id = balanced_actor_type_identifier(c.vm, this(c, "GetBalancedActorTypeIdentifier")?, false)?;
+            let id = balanced_actor_type_identifier(c.vm, this(c, "GetBalancedActorTypeIdentifier")?)?;
             identifier_value(c, id)
         })?;
     }
-    bind_fn(vm, IDENTIFIER_PLAYER, |c| {
-        let id = balanced_actor_type_identifier(c.vm, this(c, "GetBalancedActorTypeIdentifier")?, true)?;
-        identifier_value(c, id)
-    })?;
     bind_fn(vm, RECORD_DOWN, |c| {
         record_character_down(c.vm)?;
         Ok(Value::None)
