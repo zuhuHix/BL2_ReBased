@@ -124,7 +124,10 @@ This is the same limit NATIVE_CACHE_WEAPON_CARD.md (#484) met for `WillowWeapon`
 **Off answer:** `NotYet`, kind `NotRead`, naming "<Class>.<Function>: the class's own implementation is not
 resolved", record this note: a plain `NotRead` at entry; the caller layer that wrote adds the "stopped after partial
 writes" prefix (section 1). `WillowPlayerPawn.InitRagdoll` is the exception above. Reading them
-needs a way to resolve a class's implementation of an overridable native, or a live trace.
+needs a way to resolve a class's implementation of an overridable native, or a live trace. (Resolved since,
+2026-12-04, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md sections 5.4, 5.5, 5.9, 5.13, 5.14 and 5.15:
+`IsLocalController`, `PlayCameraAnim` / `StopCameraAnim`, `TermRagdoll`, `MarkDLEsForUpdate`,
+`RefreshPawnGearLikenessComponents`, and `SetHidden`.)
 
 ### 3.3 `StatusEffectsComponent.ClearAllStatusEffects(bool)` (outline, medium-low)
 
@@ -143,7 +146,8 @@ script-visible state in several places through code that was not read.
 
 **Off answer:** `NotRead`, "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager
 step", record this note: a plain `NotRead` at entry; the caller layer that wrote adds the "stopped after partial writes"
-prefix (section 1).
+prefix (section 1). (Empty-component path read in full since, 2026-12-04: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md
+section 5.1.)
 
 ### 3.4 `WillowPawn.GetTechDeathIndexForDamageType(DamageType)` (partial, medium)
 
@@ -223,7 +227,8 @@ is `WorldInfo.Game` is an **Off assumption** (UNVERIFIED).
 "Actor.SetCollisionSize: the component's world update", each a plain `NotRead` at entry; the caller layer that wrote
 adds the "stopped after partial writes" prefix (section 1). The flag and cylinder writes
 alone would leave a collision state that no collision layer saw. Once the world models collision, these are a read of
-their own.
+their own. (`SetCollision` read in full since, 2026-12-04: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 5.7; when
+`bCollideActors` is unchanged, touch and component updates are skipped.)
 
 ### 4.2 Small getters
 

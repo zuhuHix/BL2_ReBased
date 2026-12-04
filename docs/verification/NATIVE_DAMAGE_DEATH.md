@@ -297,7 +297,10 @@ self-inflicted damage by `GlobalsDefinition.SelfInflictedDamageMultiplier` (0.5 
 - `GetPawnDamageTypeModifier(pawn)`: 1 with no pawn, otherwise the value of the pawn's attribute
   `CharacterDamageTypeModifierAttribute` (class default 1 where the attribute has no override).
 - `RecordRecentDamage(tracker, damage, instigator, damageTypeDef, bWasShieldDamage)`: adds the damage to the tracker's total
-  and to either its shield-side or health-side sum.
+  and to either its shield-side or health-side sum. (Read since, 2026-12-04,
+  NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md sections 2 to 3: exact `RecentDamageTracker` fields are `TotalDamage`,
+  `HealthDamage` and `ShieldDamage` floats; `DamageInstigator` and `DamageTypeDefinition` are ignored; the shield
+  stage calls this body directly on `DamagedPawn.RecentDamage` when `WillowDamageTypeDef` is non-None.)
 - `IsHealingDamageType` (read since: NATIVE_LINK34_AFTER_MIND.md section 6): the healing definition is `GD_Healing.DamageType.DmgType_Healing_Impact_NoDoT` (type 6).
 - Class defaults: flesh/armor/shield modifier 1, `UpwardMomentumScale` 0.4, `RigidBodyMomentumScale` 0.1, radius falloff
   `MaxDamageRadius` 0.2, `MinDamageRadius` 0.8, `MinDamagePercent` 0.2.

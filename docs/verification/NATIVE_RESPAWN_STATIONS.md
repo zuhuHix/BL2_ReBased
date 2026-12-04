@@ -58,7 +58,9 @@ selection order.
 ### 3.1 `Controller.IsUsingVehicleEx(bCheckDrivenVehicle, out Vehicle)`
 
 - With no `Pawn`, the answer is false and the out vehicle is None.
-- Otherwise it asks the pawn for the vehicle it uses. The body was not located by this analysis; a bl-sdk live read settles it. If the answer is a vehicle, that
+- Otherwise it asks the pawn for the vehicle it uses. The body was not located by this analysis; a bl-sdk live read
+  settles it. (Resolved since, 2026-12-04, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 5.8: `Pawn`, `WillowPawn`
+  and `WillowPlayerPawn` all return None.) If the answer is a vehicle, that
   vehicle is the out argument and the result is true.
 - If not, and the flag is set and the pawn's `DrivenVehicle` is set, the driven vehicle is asked the same question.
   Its answer is the out argument, and the result is whether it is a vehicle.
