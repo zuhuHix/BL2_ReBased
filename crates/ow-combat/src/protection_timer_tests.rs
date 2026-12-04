@@ -3,10 +3,12 @@
 
 use std::rc::Rc;
 
+use ow_attr::api::{AttrError, EvalCx, ProbeOp, Storage, ValueResolver};
+use ow_attr::stack::NumKind;
 use ow_attr::AttributeSystem;
 use ow_core::notyet::PARTIAL_WRITES_PREFIX;
 use ow_core::rand::frand_f32;
-use ow_core::{Missing, ObjectPath, ParityMode};
+use ow_core::{Missing, NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ObjRef, PropAddr, StructId};
@@ -66,6 +68,8 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("Test.BadActivePlayer", Some(player_pawn), bad_player_props).unwrap();
     let bad_floor_props = vec![decl(&mut vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Int)];
     vm.space.classes.define("Test.BadFloorPlayer", Some(player_pawn), bad_floor_props).unwrap();
+    let arr_pool_props = vec![decl(&mut vm, "HealthPool", PropKind::Struct(pool_ref)).with_array_dim(2)];
+    vm.space.classes.define("Test.ArrayHealthPoolPlayer", Some(player_pawn), arr_pool_props).unwrap();
     // Globals.
     let def_props = vec![
         decl(&mut vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
@@ -74,6 +78,8 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), def_props).unwrap();
     let g_props = vec![decl(&mut vm, "TheGlobalsDefinition", o.clone())];
     vm.space.classes.define("WillowGame.WillowGlobals", Some(object), g_props).unwrap();
+    let arr_g_props = vec![decl(&mut vm, "TheGlobalsDefinition", o.clone()).with_array_dim(2)];
+    vm.space.classes.define("Test.ArrayGlobals", Some(object), arr_g_props).unwrap();
     // AttributeDefinitionBase for AddAttributeModifier binding tests.
     let attr_props = vec![decl(&mut vm, "ValueResolverChain", PropKind::Array(Box::new(o.clone())))];
     let attr_base = vm.space.classes.define("Engine.AttributeDefinitionBase", Some(object), attr_props).unwrap();
@@ -334,12 +340,45 @@ fn enable_protection_timer_noop_on_ai_or_missing_globals_and_preflight_writes_no
         other => panic!("expected LayerAbsent, got {other:?}"),
     }
     assert_eq!(x.marks(), before_timers, "flag and RNG untouched without Timers");
-    // Negative duration -> NotRead, nothing written or drawn.
+    // Non-positive durations (0.0 and -1.0) -> NotRead, nothing written or drawn, timer list empty.
     x.vm.add_service(Timers::new()).unwrap();
-    x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(-1.0));
-    let before_neg = x.marks();
-    assert_eq!(not_read(enable_protection_timer(&mut x.vm, player)), NEGATIVE_DURATION);
-    assert_eq!(x.marks(), before_neg);
+    for bad_dur in [0.0f32, -1.0f32] {
+        x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(bad_dur));
+        let before_dur = x.marks();
+        assert_eq!(not_read(enable_protection_timer(&mut x.vm, player)), NON_POSITIVE_DURATION);
+        assert_eq!(x.marks(), before_dur, "duration {bad_dur} must not write or draw");
+        assert!(!is_protection_timer_active(&x.vm, player).unwrap());
+        assert!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(player).is_empty());
+    }
+    // Fixed-array HealthPool (array_dim > 1) -> VmError::Script, flag, timer list, and counters unchanged.
+    x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    let arr_pool_player = x.make("Test.ArrayHealthPoolPlayer");
+    let before_arr_pool = x.marks();
+    script(enable_protection_timer(&mut x.vm, arr_pool_player));
+    assert_eq!(x.marks(), before_arr_pool);
+    assert!(!is_protection_timer_active(&x.vm, arr_pool_player).unwrap());
+    assert!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(arr_pool_player).is_empty());
+    // Fixed-array TheGlobalsDefinition (array_dim > 1) -> VmError::Script, flag, timer list, and counters unchanged.
+    let arr_g = x.make("Test.ArrayGlobals");
+    x.set_at(arr_g, "TheGlobalsDefinition", 0, Value::Object(Some(def)));
+    q.borrow_mut().set_globals(arr_g);
+    let before_arr_g = x.marks();
+    script(enable_protection_timer(&mut x.vm, player));
+    assert_eq!(x.marks(), before_arr_g);
+    assert!(!is_protection_timer_active(&x.vm, player).unwrap());
+    assert!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(player).is_empty());
+    q.borrow_mut().set_globals(g);
+    // Static pawn (`bStatic == true`) succeeds even when `Timers` is already mutably borrowed, without touching Timers.
+    {
+        let static_player = x.player_with_var_health(100.0, 200.0);
+        x.set(static_player, "bStatic", Value::Bool(true));
+        let timers_rc = ow_world::timers::timers_of(&x.vm).unwrap();
+        let held = timers_rc.borrow_mut();
+        enable_protection_timer(&mut x.vm, static_player).unwrap();
+        drop(held);
+        assert!(is_protection_timer_active(&x.vm, static_player).unwrap());
+        assert!(timers_rc.borrow().of(static_player).is_empty());
+    }
     // NaN pct -> Script error, nothing written or drawn.
     x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
     x.set(def, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(f32::NAN));
@@ -401,6 +440,101 @@ fn bind_add_modifier_works_in_off_and_keeps_refusal_prefix_by_counters() {
     // Non-object Context -> VmError::Script, zero writes.
     script(x.vm.call(f, Some(def), vec![Value::Int(7), Value::Object(Some(modifier)), Value::Bool(false)]));
     assert_eq!(x.marks(), before_refusal);
+}
+
+struct PlainScoreResolver;
+impl ValueResolver for PlainScoreResolver {
+    fn value(&self, _: &AttributeSystem, _: ObjRef, _: ObjRef, _: f32, _: &mut EvalCx<'_>) -> Result<f32, AttrError> {
+        Ok(0.0)
+    }
+    fn probe_storage(&self, _: &AttributeSystem, _: ObjRef, _: ObjRef, _: ProbeOp, _: &mut EvalCx<'_>) -> Result<(), AttrError> {
+        Ok(())
+    }
+    fn storage(&self, _: &AttributeSystem, _: ObjRef, context: ObjRef, cx: &mut EvalCx<'_>) -> Result<Option<Storage>, AttrError> {
+        let space = cx.world.parts().space;
+        let class = space.heap.get(context)?.class;
+        let prop = space.prop(class, "Score").unwrap();
+        Ok(Some(Storage::Plain { owner: context, prop, kind: NumKind::Float }))
+    }
+}
+
+struct LateNotPortedResolver;
+impl ValueResolver for LateNotPortedResolver {
+    fn value(&self, _: &AttributeSystem, _: ObjRef, _: ObjRef, _: f32, _: &mut EvalCx<'_>) -> Result<f32, AttrError> {
+        Ok(0.0)
+    }
+    fn probe_storage(&self, _: &AttributeSystem, _: ObjRef, _: ObjRef, _: ProbeOp, _: &mut EvalCx<'_>) -> Result<(), AttrError> {
+        Ok(())
+    }
+    fn storage(&self, _: &AttributeSystem, _: ObjRef, _: ObjRef, _: &mut EvalCx<'_>) -> Result<Option<Storage>, AttrError> {
+        Err(AttrError::NotYet(NotYet::not_ported("later resolver stop", "TEST_RECORD")))
+    }
+}
+
+#[test]
+fn bind_add_modifier_prefixes_once_after_partial_writes_and_keeps_kind_and_record() {
+    let attrs = AttributeSystem::new_empty()
+        .with_value_resolver("Test.PlainScoreResolver", PlainScoreResolver)
+        .unwrap()
+        .with_value_resolver("Test.LateNotPortedResolver", LateNotPortedResolver)
+        .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(attrs), ParityMode::Off);
+    let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o = PropKind::Object { class: object };
+    let ctx_props = vec![decl(&mut vm, "Score", PropKind::Float)];
+    let ctx_cls = vm.space.classes.define("Test.ScoreContext", Some(object), ctx_props).unwrap();
+    let mod_props = vec![decl(&mut vm, "Type", PropKind::Byte { enum_: None }), decl(&mut vm, "Value", PropKind::Float)];
+    let mod_cls = vm.space.classes.define("Core.AttributeModifier", Some(object), mod_props).unwrap();
+    let r1_cls = vm.space.classes.define("Test.PlainScoreResolver", Some(object), vec![]).unwrap();
+    let r2_cls = vm.space.classes.define("Test.LateNotPortedResolver", Some(object), vec![]).unwrap();
+    let attr_props = vec![decl(&mut vm, "ValueResolverChain", PropKind::Array(Box::new(o.clone())))];
+    let attr_cls = vm.space.classes.define("Engine.AttributeDefinitionBase", Some(object), attr_props).unwrap();
+    let f = FunctionDecl::native(
+        ObjectPath::parse("Engine.AttributeDefinitionBase.AddAttributeModifier").unwrap(),
+        ow_inventory::equip::natives::ADD_MODIFIER,
+    )
+    .with_owner(attr_cls)
+    .with_params(vec![
+        decl(&mut vm, "Context", o.clone()),
+        decl(&mut vm, "Modifier", o.clone()),
+        decl(&mut vm, "bSuppressNotify", PropKind::Bool),
+    ])
+    .with_result(decl(&mut vm, "ReturnValue", PropKind::Bool));
+    let add_id = vm.declare_function(f).unwrap();
+    vm.declare_method(attr_cls, "AddAttributeModifier", None, add_id).unwrap();
+    bind_add_modifier(&mut vm).unwrap();
+
+    let ctx = vm.space.alloc(ctx_cls, "Ctx", None, Origin::Runtime).unwrap();
+    let score_prop = vm.space.prop(ctx_cls, "Score").unwrap();
+    vm.space.write(ctx, PropAddr::scalar(score_prop), Value::Float(10.0)).unwrap();
+    let modifier = vm.space.alloc(mod_cls, "Mod", None, Origin::Runtime).unwrap();
+    let type_prop = vm.space.prop(mod_cls, "Type").unwrap();
+    let val_prop = vm.space.prop(mod_cls, "Value").unwrap();
+    vm.space.write(modifier, PropAddr::scalar(type_prop), Value::Byte(1)).unwrap(); // PreAdd (+5)
+    vm.space.write(modifier, PropAddr::scalar(val_prop), Value::Float(5.0)).unwrap();
+    let r1 = vm.space.alloc(r1_cls, "R1", None, Origin::Runtime).unwrap();
+    let r2 = vm.space.alloc(r2_cls, "R2", None, Origin::Runtime).unwrap();
+    let def = vm.space.alloc(attr_cls, "Def", None, Origin::Runtime).unwrap();
+    let chain_prop = vm.space.prop(attr_cls, "ValueResolverChain").unwrap();
+    vm.space
+        .write(def, PropAddr::scalar(chain_prop), Value::array(vec![Value::Object(Some(r1)), Value::Object(Some(r2))]))
+        .unwrap();
+
+    let writes_before = vm.space.heap.committed_writes();
+    match vm.call(add_id, Some(def), vec![Value::Object(Some(ctx)), Value::Object(Some(modifier)), Value::Bool(false)]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted, "refusal kind preserved: {n}");
+            assert_eq!(n.record, "TEST_RECORD", "refusal record preserved: {n}");
+            assert_eq!(
+                n.what,
+                format!("{PARTIAL_WRITES_PREFIX}later resolver stop"),
+                "partial-writes prefix appears exactly once: {n}"
+            );
+        }
+        other => panic!("expected NotPorted with partial-writes prefix, got {other:?}"),
+    }
+    assert!(vm.space.heap.committed_writes() > writes_before, "earlier resolver write was committed");
+    assert_eq!(vm.space.read(ctx, PropAddr::scalar(score_prop)).unwrap(), &Value::Float(15.0), "earlier mutation persisted");
 }
 
 #[test]

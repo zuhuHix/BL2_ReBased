@@ -331,10 +331,8 @@ pub fn victim_health_off(vm: &Vm, victim: ObjRef) -> Result<(f32, f32), VmError>
     resident(vm, victim)?;
     let class = vm.space.heap.get(victim)?.class;
     if vm.space.prop(class, "HealthPool").is_some() {
-        let (pool_ref, kind) = read(vm, victim, "HealthPool", WHAT)?;
-        if !matches!(kind, PropKind::Struct(_)) {
-            return Err(bad(WHAT, format!("HealthPool is declared as {kind:?}, not a struct")));
-        }
+        scalar_declared(vm, victim, "HealthPool", "a struct", |k| matches!(k, PropKind::Struct(_)), WHAT)?;
+        let (pool_ref, _) = read(vm, victim, "HealthPool", WHAT)?;
         let r = ow_world::pools::read_ref(&vm.space, &pool_ref)?;
         if let Some(m) = r.manager
             && r.index < ow_world::pools::POOL_SLOTS
