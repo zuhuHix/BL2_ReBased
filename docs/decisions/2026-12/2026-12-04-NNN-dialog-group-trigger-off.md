@@ -1,0 +1,82 @@
+## 2026-12-04: Implement TriggerGroupEvent Off matching, pool rules, and opt-in template chatter stand-in
+
+AI-assisted (Antigravity / Gemini 4 Neon). Lane `IMPL-DIALOG-GROUP-TRIGGER-OFF` (clean room: implemented solely from
+tracked own-words verification notes without reading the executable, `local/analysis/`, Ghidra, or REA output).
+Specifications:
+- `docs/verification/NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` (§3 `GearboxDialogManager.TriggerGroupEvent`,
+  decision `2026-12-04-13`);
+- `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (§5 `WillowDialogManager.TriggerGroupEvent`, §6 Off
+  contract, and §8 approved hub ruling, decision `2026-12-04-23`).
+
+Status: **UNVERIFIED** in the running game. `ParityMode::Reference` is unchanged.
+
+## Context
+
+Two dialog behavior gaps remained in `ParityMode::Off`:
+
+1. `crates/ow-mission/src/dialog.rs` matched `DialogEvents` only by exact path taking the last enabled match (the C++
+   `src/dialog.cpp` rule) and lacked the `ParityMode::Off` `TriggerGroupEvent` exact-first / ancestor-last matching
+   rule, the 20-bit `UseCount` wrap on `EventDataPool` reuse (with fresh entries starting at `UseCount == 0`), and the
+   load-free/write-free VM native `GearboxDialogManager.TriggerGroupEvent` / `WillowDialogManager.TriggerGroupEvent`
+   preflight and strict refusal on matching live events.
+2. `crates/ow-combat/src/dialog_templates.rs` unconditionally returned `NotRead` when `TriggerTemplateEvent` /
+   `StaticTriggerTemplateEvent` reached a live `WillowDialogManager` with a non-None `DefaultTemplateGroup`, whereas
+   hub ruling `2026-12-04-23` approved an explicit Off opt-in headless chatter stand-in (logged as harness input,
+   extending `2026-12-04-05`) for void fire-and-forget template chatter while keeping general `TriggerGroupEvent`
+   strict.
+
+## Decision
+
+1. **`crates/ow-mission/src/dialog.rs` (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+   - **Exact-first / ancestor-last `FindEvent` matching:** in `ParityMode::Off`, walk `Tag.ParentTag` (with cycle
+     guard) so `find_act` and `matching_group` take the **first enabled exact match** immediately (`Matches == 2`),
+     else the **last enabled ancestor match** (`Matches == 1`). `ParityMode::Reference` remains byte-for-byte identical
+     to `src/dialog.cpp` (exact path only, last enabled match wins).
+   - **`EventDataPool` & `EventNode.ActivateOutput(0)`:** in `ParityMode::Off`, newly allocated pooled entries start at
+     `UseCount == 0`, and reusing an inactive pooled slot resets it and increments `UseCount` modulo 2^20
+     (`(UseCount + 1) & 1_048_575`); explicit `Reuse` handles preserve their identity, and synchronous
+     `ActivateOutput(0)` without an audio device returns the handle with `is_active == false` without marking
+     `bOncePerSession` played. Add public `trigger_group_event`, `pool_len`, `is_active`, and `Handle::{index,
+     use_count}` accessors.
+   - **Strict Off native `TriggerGroupEvent` (`register_trigger_group_event` and `find_event_match_off`):** binds
+     `GearboxFramework.GearboxDialogManager.TriggerGroupEvent` and `WillowGame.WillowDialogManager.TriggerGroupEvent`
+     in `ParityMode::Off` (keep-existing; `ParityMode::Reference` binds nothing). Enforces strictly load-free,
+     write-free, `array_dim == 1` preflight: null `Group`/`Tag`, invalid `bMultiplayerOnly` (`NumPlayers < 2`),
+     `!bSoundEffect && NM_Client`, or no enabled matching entry return `None` with zero side effects; `bOncePerSession`
+     returns typed `NotRead`; a matching enabled event returns typed `NotPorted` before mutating `SharedDialogEvent`,
+     `EventDataPool`, or `CurrentEventContext`, staying strict even if the template chatter stand-in is enabled.
+2. **`crates/ow-combat/src/dialog_templates.rs` (hub ruling `2026-12-04-23`, `ParityMode::Off` only):**
+   - Add explicit Off opt-in `HeadlessTemplateDialogChatter` / `enable_headless_template_dialog_chatter` (also
+     satisfied by `crate::bleed_natives::HeadlessPresentation` under `2026-12-04-05`; refuses in `Reference` or on
+     duplicate registration).
+   - Also validate residency of `EventTag` and `DefaultTemplateGroup` before dispatching.
+   - When opted in, void `TriggerTemplateEvent` / `StaticTriggerTemplateEvent` over a live `WillowDialogManager` +
+     non-None `DefaultTemplateGroup` logs `TRIGGER_TEMPLATE_HEADLESS_LINE` and returns `Ok(())` with zero heap writes,
+     loads, or RNG draws; when opt-in is off (default), it continues to return typed `NotRead` (`LIVE_DIALOG_MANAGER`).
+3. **Synthetic tests:**
+   - Added 3 synthetic tests in `crates/ow-mission/src/dialog/tests.rs` covering exact-first / ancestor-last in Off vs
+     last-exact-match in Reference, `EventDataPool` `UseCount` 20-bit wrap / reuse / no-audio `ActivateOutput(0)`, and
+     native `TriggerGroupEvent` preflight gates, residency/`array_dim != 1`/cycle rejections, Reference non-binding,
+     and strict refusal on match even when template chatter opt-in is enabled.
+   - Added 1 synthetic test in `crates/ow-combat/src/dialog_templates_tests.rs` (plus `Reference` opt-in refusal check)
+     covering default `NotRead` vs explicit opt-in logged chatter skip (via both `enable_headless_template_dialog_chatter`
+     and `bleed_natives::enable_headless_presentation`) and cold-object refusals under opt-in.
+
+## Verification
+
+- **Automated tests (synthetic fixtures only; `UNVERIFIED` in the running game):**
+  - `cargo build --workspace -j 8`: succeeded with 0 warnings.
+  - `cargo test --workspace -j 8 --no-fail-fast`: 4,231 passed, 0 failed, 59 ignored (`ow-mission`: 256 passed, 0
+    failed, 0 ignored + 1 ignored integration test; `ow-combat`: 477 passed, 0 failed, 2 ignored).
+  - `python tests/crate_edges_test.py`: 19/19 OK.
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors, 0 warnings.
+- **Visual validation:** not applicable (headless dialog/combat logic).
+- **Runtime / real-game validation:** not run; every rule stays `UNVERIFIED` in the running game pending the live
+  bl-sdk checks in `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` §5 and `NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` §7.
+
+## Open items
+
+- Live bl-sdk verification of `TriggerGroupEvent` exact-first / ancestor-last matching, `EventDataPool` `UseCount`
+  20-bit wrap, `bOncePerSession` session played-tag list, and `TriggerTemplateEvent` chatter behavior.
+- Wiring the full VM-heap dialog graph runner into `GearboxDialogManager.TriggerGroupEvent` (currently refused as typed
+  `NotPorted` on live event matches) and `WillowDialogEventTag.IsValid` session played-tag lookup (`NotRead`).

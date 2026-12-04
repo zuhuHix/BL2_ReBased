@@ -58,19 +58,41 @@ use ow_behavior::kernel::{BehaviorId, Provider};
 use ow_behavior::provider::BehaviorError;
 use ow_behavior::registry::{self, Handler};
 
-use ow_core::ParityMode;
+use ow_core::{NotYet, ParityMode};
 use ow_core::rand::{CrtStream, Rand15};
 use ow_defs::store::DefError;
 use ow_object::heap::{HeapError, Origin};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_package::PackageId;
 use ow_package::package::PackageError;
-use ow_vm::api::Vm;
+use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 /// The records of these rules.
 pub const RECORD: &str = "NATIVE_DIALOG.md, NATIVE_DIALOG_GROUPS.md, NATIVE_BEHAVIOR_CONTEXT.md";
+/// Records for `ParityMode::Off` `TriggerGroupEvent` exact-first / ancestor-last matching and pool/graph rules.
+pub const RECORD_GROUP_TRIGGER: &str =
+    "NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md (section 3); NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md (sections 5-6)";
+
+/// 20-bit wrap mask applied to `GearboxDialogEventData.UseCount` on pool reuse in `ParityMode::Off`
+/// (`(UseCount + 1) & 1048575`, NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md section 3.1; UNVERIFIED).
+pub const USE_COUNT_MASK: i32 = 1_048_575;
+
+/// Maximum `ParentTag` ancestor links walked for `GearboxDialogEventTag` matching (cycle guard).
+const MAX_TAG_PARENT_DEPTH: usize = 64;
+
+/// Native paths for `TriggerGroupEvent` in `ParityMode::Off` (`WillowDialogManager` inherits
+/// `GearboxDialogManager.TriggerGroupEvent` unchanged, NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md section 5).
+pub const TRIGGER_GROUP_EVENT_GEARBOX: &str = "GearboxFramework.GearboxDialogManager.TriggerGroupEvent";
+pub const TRIGGER_GROUP_EVENT_WILLOW: &str = "WillowGame.WillowDialogManager.TriggerGroupEvent";
+
+/// Refusal text when `TriggerGroupEvent` matches an enabled event without the VM dialog graph runner wired.
+pub const LIVE_GROUP_EVENT_MATCH: &str =
+    "WillowDialogManager.TriggerGroupEvent: dialog graph dispatch for matching event";
+/// Refusal text when `WillowDialogEventTag.IsValid` checks `bOncePerSession` in `TriggerGroupEvent` (Off).
+pub const ONCE_PER_SESSION_LIST: &str = "WillowDialogEventTag.IsValid: bOncePerSession session list";
 
 /// The dialog globals' path in the mission's package.
 pub const GLOBALS_PATH: &str = "GD_Globals.Dialog.DialogGlobals";
@@ -197,6 +219,18 @@ pub struct PawnDialog {
 pub struct Handle {
     index: i32,
     use_count: i32,
+}
+
+impl Handle {
+    /// Pool slot index (`-1` when none).
+    pub fn index(self) -> i32 {
+        self.index
+    }
+
+    /// Pool generation / reuse counter.
+    pub fn use_count(self) -> i32 {
+        self.use_count
+    }
 }
 
 impl Default for Handle {
@@ -370,6 +404,8 @@ impl Talker {
 #[derive(Debug, Clone, Default)]
 struct Tag {
     path: String,
+    /// Ancestor tag paths reachable via `ParentTag` (populated in `ParityMode::Off` only).
+    ancestors: Vec<String>,
     echo: bool,
     no_override_same: bool,
     group_event: bool,
@@ -377,6 +413,20 @@ struct Tag {
     once_per_session: bool,
     multiplayer_only: bool,
     priority: i32,
+}
+
+/// `entry.Tag.Matches(Tag)` score in `ParityMode::Off` (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md section 3.1;
+/// UNVERIFIED): `2` = exact match, `1` = ancestor match via `ParentTag`, `0` = no match.
+fn tag_match_score(entry_path: &str, tag: &Tag) -> u8 {
+    if entry_path.is_empty() {
+        0
+    } else if entry_path == tag.path {
+        2
+    } else if tag.ancestors.iter().any(|a| a == entry_path) {
+        1
+    } else {
+        0
+    }
 }
 
 enum Player {
@@ -783,8 +833,32 @@ impl DialogSystem {
         let priority = prop(vm, o, "Priority")?;
         let priority = path_opt(vm, &priority)?;
         let read = |vm: &Vm, name| prop(vm, o, name).map(|v| flag(vm, &v));
+        let mut ancestors = Vec::new();
+        if vm.parity == ParityMode::Off {
+            let mut seen = BTreeSet::new();
+            seen.insert(o);
+            let mut cursor = o;
+            for _ in 0..MAX_TAG_PARENT_DEPTH {
+                let Some(parent) = prop(vm, cursor, "ParentTag")? else {
+                    break;
+                };
+                if object(vm, &parent)?.is_none() {
+                    break;
+                }
+                let loaded = self.load(vm, &parent)?;
+                if !seen.insert(loaded) {
+                    return Err(DialogError::Malformed("dialog tag ParentTag cycle".to_string()));
+                }
+                let p = path_of(vm, &parent)?;
+                if !p.is_empty() {
+                    ancestors.push(p);
+                }
+                cursor = loaded;
+            }
+        }
         Ok(Tag {
             path: path_of(vm, reference)?,
+            ancestors,
             priority: self.index_of(vm, &priority)?,
             echo: read(vm, "bIsEchoEvent")?,
             no_override_same: read(vm, "bDoesNotOverrideSamePriority")?,
@@ -917,8 +991,12 @@ impl DialogSystem {
             self.search.push(path_of(vm, &entry)?);
             for event in elements(&prop(vm, group, "DialogEvents")?) {
                 let event_tag = field(vm, &event, "Tag");
-                if path_opt(vm, &event_tag)? == tag.path && flag(vm, &field(vm, &event, "bEnabled"))
-                {
+                let entry_path = path_opt(vm, &event_tag)?;
+                let matched = match vm.parity {
+                    ParityMode::Reference => entry_path == tag.path,
+                    ParityMode::Off => tag_match_score(&entry_path, tag) != 0,
+                };
+                if matched && flag(vm, &field(vm, &event, "bEnabled")) {
                     return Ok(Some(entry));
                 }
             }
@@ -1148,9 +1226,14 @@ impl DialogSystem {
         Ok(())
     }
 
-    /// FindEvent: the last enabled `DialogEvents` entry for the tag; its act is the inline `OutputAction` or, with
-    /// none, the target of the group's link table for (the entry's 1-based id, link 0): a `TalkActs` template (ids
-    /// after the events) or a node by `NodeID`. `None`: no enabled entry; `Some(None)`: an event with no act.
+    /// FindEvent:
+    /// - `ParityMode::Reference`: the last enabled `DialogEvents` entry whose tag matches `tag.path` (`src/dialog.cpp`).
+    /// - `ParityMode::Off` (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md section 3.1; UNVERIFIED): first enabled
+    ///   exact match wins immediately; otherwise the last enabled ancestor match (via `ParentTag`) wins.
+    ///
+    /// Its act is the inline `OutputAction` or, with none, the target of the group's link table for (the entry's
+    /// 1-based id, link 0): a `TalkActs` template (ids after the events) or a node by `NodeID`. `None`: no enabled
+    /// entry; `Some(None)`: an event with no act.
     fn find_act(
         &mut self,
         vm: &mut Vm,
@@ -1160,10 +1243,33 @@ impl DialogSystem {
         let group = self.load(vm, group_ref)?;
         let events = elements(&prop(vm, group, "DialogEvents")?);
         let mut found = 0usize;
-        for (i, entry) in events.iter().enumerate() {
-            let entry_tag = field(vm, entry, "Tag");
-            if path_opt(vm, &entry_tag)? == tag.path && flag(vm, &field(vm, entry, "bEnabled")) {
-                found = i + 1;
+        match vm.parity {
+            ParityMode::Reference => {
+                for (i, entry) in events.iter().enumerate() {
+                    let entry_tag = field(vm, entry, "Tag");
+                    if path_opt(vm, &entry_tag)? == tag.path && flag(vm, &field(vm, entry, "bEnabled")) {
+                        found = i + 1;
+                    }
+                }
+            }
+            ParityMode::Off => {
+                for (i, entry) in events.iter().enumerate() {
+                    if !flag(vm, &field(vm, entry, "bEnabled")) {
+                        continue;
+                    }
+                    let entry_tag = field(vm, entry, "Tag");
+                    let entry_path = path_opt(vm, &entry_tag)?;
+                    match tag_match_score(&entry_path, tag) {
+                        2 => {
+                            found = i + 1;
+                            break;
+                        }
+                        1 => {
+                            found = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if found == 0 {
@@ -1281,11 +1387,28 @@ impl DialogSystem {
                 .iter()
                 .position(|d| !d.live)
                 .unwrap_or(self.data.len());
-            if slot == self.data.len() {
-                self.data.push(EventData::new(0));
-            }
-            let use_count = self.data[slot].use_count.wrapping_add(1);
-            self.data[slot] = EventData::new(use_count);
+            let use_count = match vm.parity {
+                ParityMode::Reference => {
+                    if slot == self.data.len() {
+                        self.data.push(EventData::new(0));
+                    }
+                    let next = self.data[slot].use_count.wrapping_add(1);
+                    self.data[slot] = EventData::new(next);
+                    next
+                }
+                ParityMode::Off => {
+                    if slot == self.data.len() {
+                        // Fresh pooled entry starts at UseCount == 0 (§3.1 step 4; UNVERIFIED).
+                        self.data.push(EventData::new(0));
+                        0
+                    } else {
+                        // Reuse resets the slot and wraps UseCount modulo 2^20 (§3.1 step 4; UNVERIFIED).
+                        let next = self.data[slot].use_count.wrapping_add(1) & USE_COUNT_MASK;
+                        self.data[slot] = EventData::new(next);
+                        next
+                    }
+                }
+            };
             handle = Handle {
                 index: i32::try_from(slot).map_err(|_| {
                     DialogError::Malformed("the event data pool is full".to_string())
@@ -1563,6 +1686,41 @@ impl DialogSystem {
         Ok(())
     }
 
+    /// `TriggerGroupEvent(Group, Tag, ..., optional Reuse)` directly on `DialogSystem`: null `Group`/`Tag` or invalid
+    /// `Tag` returns `Handle::default()` with zero pool/state changes; otherwise allocates/reuses an `EventDataPool`
+    /// slot and runs `EventNode.ActivateOutput(0)` synchronously.
+    pub fn trigger_group_event(
+        &mut self,
+        vm: &mut Vm,
+        group: &Value,
+        tag: &Value,
+        reuse: Handle,
+    ) -> Result<Handle, DialogError> {
+        if !matches!(group, Value::Object(Some(_))) || !matches!(tag, Value::Object(Some(_))) {
+            return Ok(Handle::default());
+        }
+        let tag = self.tag_of(vm, tag)?;
+        if !self.tag_valid(&tag) {
+            return Ok(Handle::default());
+        }
+        self.run(vm, reuse, group, &tag)
+    }
+
+    /// Number of entries currently allocated in `EventDataPool`.
+    pub fn pool_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Whether `handle` still refers to a live pooled event data entry.
+    pub fn is_active(&self, handle: Handle) -> bool {
+        self.active(handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pool_use_count(&mut self, slot: usize, count: i32) {
+        self.data[slot].use_count = count;
+    }
+
     fn active(&self, handle: Handle) -> bool {
         usize::try_from(handle.index)
             .ok()
@@ -1639,6 +1797,381 @@ impl DialogSystem {
         }
         Ok(ids)
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ParityMode::Off native GearboxDialogManager.TriggerGroupEvent / WillowDialogManager.TriggerGroupEvent
+// (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md §3.2; NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§5-6; UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn bad_group_trigger(what: &str, message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: what.to_string(),
+        message: message.into(),
+    }
+}
+
+fn class_path_of(vm: &Vm, o: ObjRef) -> String {
+    vm.space
+        .heap
+        .get(o)
+        .ok()
+        .and_then(|x| vm.space.classes.get_layout(x.class))
+        .map_or_else(String::new, |l| l.path().to_string())
+}
+
+fn resident_off(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm.defs.handle_path(o).unwrap_or_else(|| class_path_of(vm, o));
+        return Err(NotYet::not_read(
+            format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD_GROUP_TRIGGER,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_a_path(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn prop_decl_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropertyDecl), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| bad_group_trigger(what, format!("{} declares no {name}", class_path_of(vm, o))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .cloned()
+        .ok_or_else(|| bad_group_trigger(what, format!("{name} has no declaration")))?;
+    Ok((p, decl))
+}
+
+fn scalar_bool_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    let (p, d) = prop_decl_off(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
+        return Err(bad_group_trigger(what, format!("{name} is not declared as a scalar bool")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad_group_trigger(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn scalar_int_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let (p, d) = prop_decl_off(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Int) || d.array_dim != 1 {
+        return Err(bad_group_trigger(what, format!("{name} is not declared as a scalar int")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(n) => Ok(*n),
+        other => Err(bad_group_trigger(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn scalar_obj_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let (p, d) = prop_decl_off(vm, o, name, what)?;
+    if !matches!(d.kind, PropKind::Object { .. }) || d.array_dim != 1 {
+        return Err(bad_group_trigger(what, format!("{name} is not declared as a scalar object")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok(*r),
+        other => Err(bad_group_trigger(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn struct_field_off<'a>(
+    vm: &'a Vm,
+    sid: StructId,
+    name: &str,
+    what: &str,
+) -> Result<(usize, &'a PropertyDecl), VmError> {
+    let id = vm
+        .space
+        .names
+        .find(name)
+        .ok_or_else(|| bad_group_trigger(what, format!("struct declares no {name}")))?;
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad_group_trigger(what, format!("struct {sid:?} has no layout")))?;
+    let (idx, decl) = layout
+        .field(id)
+        .ok_or_else(|| bad_group_trigger(what, format!("struct {} declares no {name}", layout.path())))?;
+    Ok((idx as usize, decl))
+}
+
+fn resolve_world_info_off(vm: &Vm, manager: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(manager)?.class;
+    if vm.space.prop(class, "WorldInfo").is_some()
+        && let Some(w) = scalar_obj_off(vm, manager, "WorldInfo", what)?
+    {
+        return Ok(Some(w));
+    }
+    if let Some(actors) = vm.service::<ow_world::actors::Actors>()
+        && let Some(w) = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info()
+    {
+        return Ok(Some(w));
+    }
+    Ok(None)
+}
+
+fn is_net_mode_client_off(vm: &Vm, world_info: ObjRef, what: &str) -> Result<bool, VmError> {
+    let (p, d) = prop_decl_off(vm, world_info, "NetMode", what)?;
+    if !matches!(d.kind, PropKind::Byte { .. }) || d.array_dim != 1 {
+        return Err(bad_group_trigger(what, "WorldInfo.NetMode is not declared as a scalar byte"));
+    }
+    let Value::Byte(mode) = vm.space.read(world_info, PropAddr::scalar(p))? else {
+        return Err(bad_group_trigger(what, "WorldInfo.NetMode does not hold a byte"));
+    };
+    let client_val = match d.kind {
+        PropKind::Byte { enum_: Some(e) } => vm
+            .space
+            .classes
+            .enum_layout(e)
+            .and_then(|l| {
+                l.values()
+                    .iter()
+                    .position(|v| vm.space.names.text(*v).eq_ignore_ascii_case("NM_Client"))
+            })
+            .and_then(|i| u8::try_from(i).ok())
+            .ok_or_else(|| bad_group_trigger(what, "WorldInfo.NetMode enum has no NM_Client"))?,
+        PropKind::Byte { enum_: None } => 3,
+        _ => unreachable!(),
+    };
+    Ok(*mode == client_val)
+}
+
+/// Strictly load-free, write-free `Group.FindEvent(Tag, bAllowDisabled = false)` scan in `ParityMode::Off`
+/// (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md section 3.1-3.2; UNVERIFIED).
+///
+/// Returns the 0-based index in `Group.DialogEvents` of the **first enabled exact match** (`entry.Tag == tag`), or
+/// with none, the **last enabled ancestor match** (`entry.Tag` reachable via `tag.ParentTag`), or `None` when no
+/// enabled entry matches. Every non-None `entry.Tag` and `ParentTag` link must be resident (else typed `NotRead`),
+/// and every scalar declaration must have `array_dim == 1` (else `VmError::Script`).
+pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Option<usize>, VmError> {
+    const WHAT: &str = "GearboxDialogGroup.FindEvent";
+    resident_off(vm, group)?;
+    resident_off(vm, tag)?;
+
+    // Collect tag ancestors via ParentTag (if declared), strictly load-free with cycle detection.
+    let mut ancestors: BTreeSet<ObjRef> = BTreeSet::new();
+    let mut visited: BTreeSet<ObjRef> = BTreeSet::new();
+    visited.insert(tag);
+    let mut cursor = tag;
+    for _ in 0..MAX_TAG_PARENT_DEPTH {
+        let class = vm.space.heap.get(cursor)?.class;
+        if vm.space.prop(class, "ParentTag").is_none() {
+            break;
+        }
+        let Some(parent) = scalar_obj_off(vm, cursor, "ParentTag", WHAT)? else {
+            break;
+        };
+        resident_off(vm, parent)?;
+        if !visited.insert(parent) {
+            return Err(bad_group_trigger(WHAT, "dialog tag ParentTag cycle"));
+        }
+        ancestors.insert(parent);
+        cursor = parent;
+    }
+
+    // Validate DialogEvents declaration and element struct fields even when empty.
+    let (p_events, d_events) = prop_decl_off(vm, group, "DialogEvents", WHAT)?;
+    let PropKind::Array(inner) = &d_events.kind else {
+        return Err(bad_group_trigger(WHAT, "DialogEvents is not declared as an array of structs"));
+    };
+    let PropKind::Struct(sid) = **inner else {
+        return Err(bad_group_trigger(WHAT, "DialogEvents is not declared as an array of structs"));
+    };
+    if d_events.array_dim != 1 {
+        return Err(bad_group_trigger(WHAT, "DialogEvents is not declared as a dynamic array"));
+    }
+    let (idx_tag, d_tag) = struct_field_off(vm, sid, "Tag", WHAT)?;
+    if !matches!(d_tag.kind, PropKind::Object { .. }) || d_tag.array_dim != 1 {
+        return Err(bad_group_trigger(WHAT, "DialogEvent.Tag is not declared as a scalar object"));
+    }
+    let (idx_enabled, d_enabled) = struct_field_off(vm, sid, "bEnabled", WHAT)?;
+    if !matches!(d_enabled.kind, PropKind::Bool) || d_enabled.array_dim != 1 {
+        return Err(bad_group_trigger(WHAT, "DialogEvent.bEnabled is not declared as a scalar bool"));
+    }
+
+    let Value::Array(items) = vm.space.read(group, PropAddr::scalar(p_events))? else {
+        return Err(bad_group_trigger(WHAT, "DialogEvents does not hold an array"));
+    };
+
+    // Validate all entries for residency and struct schema first, tracking first exact vs last ancestor match.
+    let mut exact: Option<usize> = None;
+    let mut last_ancestor: Option<usize> = None;
+    for (i, item) in items.iter().enumerate() {
+        let Value::Struct(s) = item else {
+            return Err(bad_group_trigger(
+                WHAT,
+                format!("DialogEvents[{i}] holds {}, not a struct", item.kind_name()),
+            ));
+        };
+        if s.ty != sid {
+            return Err(bad_group_trigger(WHAT, format!("DialogEvents[{i}] has wrong struct type")));
+        }
+        let entry_tag = match s.fields.get(idx_tag) {
+            Some(Value::Object(r)) => *r,
+            other => {
+                return Err(bad_group_trigger(
+                    WHAT,
+                    format!("DialogEvents[{i}].Tag holds {other:?}, not an object"),
+                ));
+            }
+        };
+        let enabled = match s.fields.get(idx_enabled) {
+            Some(Value::Bool(b)) => *b,
+            other => {
+                return Err(bad_group_trigger(
+                    WHAT,
+                    format!("DialogEvents[{i}].bEnabled holds {other:?}, not a bool"),
+                ));
+            }
+        };
+        if let Some(et) = entry_tag {
+            resident_off(vm, et)?;
+        }
+        if enabled && let Some(et) = entry_tag {
+            if et == tag {
+                if exact.is_none() {
+                    exact = Some(i);
+                }
+            } else if ancestors.contains(&et) {
+                last_ancestor = Some(i);
+            }
+        }
+    }
+
+    Ok(exact.or(last_ancestor))
+}
+
+fn opt_obj_arg_off(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if i >= c.arg_count() || !c.has(i) {
+        return Ok(None);
+    }
+    match c.arg(i)? {
+        Value::None => Ok(None),
+        Value::Object(r) | Value::Interface(r) => Ok(*r),
+        other => Err(bad_group_trigger(
+            what,
+            format!("argument {i} holds {}, not an object", other.kind_name()),
+        )),
+    }
+}
+
+fn trigger_group_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "GearboxDialogManager.TriggerGroupEvent";
+    let Some(me) = c.this else {
+        return Err(bad_group_trigger(WHAT, "called without a receiver"));
+    };
+    resident_off(c.vm, me)?;
+    if !is_a_path(c.vm, me, "GearboxFramework.GearboxDialogManager")? {
+        return Err(bad_group_trigger(WHAT, "receiver is not a GearboxDialogManager"));
+    }
+
+    // Validate all supplied object arguments.
+    let group = opt_obj_arg_off(c, 0, WHAT)?;
+    let tag = opt_obj_arg_off(c, 1, WHAT)?;
+    let _instigator = opt_obj_arg_off(c, 2, WHAT)?;
+    let _other = opt_obj_arg_off(c, 3, WHAT)?;
+    let _obj_param = opt_obj_arg_off(c, 4, WHAT)?;
+    let _reuse = opt_obj_arg_off(c, 5, WHAT)?;
+
+    // Step 1: Null group or tag -> exact no-op returning None.
+    let (Some(group), Some(tag)) = (group, tag) else {
+        return Ok(Value::Object(None));
+    };
+
+    resident_off(c.vm, group)?;
+    resident_off(c.vm, tag)?;
+
+    // Step 3 preflight: required group and tag declarations (`array_dim == 1`).
+    let _ = scalar_obj_off(c.vm, group, "SharedDialogEvent", WHAT)?;
+    let sound_effect = scalar_bool_off(c.vm, tag, "bSoundEffect", WHAT)?;
+
+    // Step 4: Evaluate WillowDialogEventTag.IsValid() read-only.
+    if is_a_path(c.vm, tag, "WillowGame.WillowDialogEventTag")? {
+        let once_per_session = scalar_bool_off(c.vm, tag, "bOncePerSession", WHAT)?;
+        let multiplayer_only = scalar_bool_off(c.vm, tag, "bMultiplayerOnly", WHAT)?;
+        if multiplayer_only {
+            if let Some(wi) = resolve_world_info_off(c.vm, me, WHAT)? {
+                resident_off(c.vm, wi)?;
+                if let Some(game) = scalar_obj_off(c.vm, wi, "Game", WHAT)? {
+                    resident_off(c.vm, game)?;
+                    if scalar_int_off(c.vm, game, "NumPlayers", WHAT)? < 2 {
+                        return Ok(Value::Object(None));
+                    }
+                }
+            }
+        }
+        if once_per_session {
+            return Err(NotYet::not_read(ONCE_PER_SESSION_LIST, RECORD_GROUP_TRIGGER).into());
+        }
+    }
+
+    // Step 5: Network-client gate for non-sound-effect tags.
+    if !sound_effect
+        && let Some(wi) = resolve_world_info_off(c.vm, me, WHAT)?
+    {
+        resident_off(c.vm, wi)?;
+        if is_net_mode_client_off(c.vm, wi, WHAT)? {
+            return Ok(Value::Object(None));
+        }
+    }
+
+    // Step 6: Strictly load-free Group.DialogEvents scan (exact-first / ancestor-last).
+    if find_event_match_off(c.vm, group, tag)?.is_none() {
+        return Ok(Value::Object(None));
+    }
+
+    // Step 7: Matching enabled event -> strict typed refusal before any heap mutation
+    // (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md §3.2; NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§5-6).
+    Err(NotYet::not_ported(LIVE_GROUP_EVENT_MATCH, RECORD_GROUP_TRIGGER).into())
+}
+
+/// Binds `GearboxDialogManager.TriggerGroupEvent` and `WillowDialogManager.TriggerGroupEvent` in `ParityMode::Off`
+/// (keep-existing; `ParityMode::Reference` binds nothing).
+pub fn register_trigger_group_event(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    for path in [TRIGGER_GROUP_EVENT_GEARBOX, TRIGGER_GROUP_EVENT_WILLOW] {
+        if let Ok(id) = vm.find_function(path)
+            && vm.function(id).is_some_and(|d| d.is_native())
+            && !vm.is_bound(id)
+        {
+            vm.register_native_for(id, Rc::new(trigger_group_event_native))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

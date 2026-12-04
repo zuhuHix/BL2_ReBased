@@ -827,4 +827,91 @@ fn reference_binds_nothing() {
     assert!(!x.vm.is_bound(x.static_fn));
     assert!(!x.vm.is_bound(x.instance_fn));
     assert!(!x.vm.is_bound(x.trigger_event_fn));
+
+    assert!(matches!(
+        enable_headless_template_dialog_chatter(&mut x.vm),
+        Err(VmError::Registration { .. })
+    ));
+}
+
+#[test]
+fn headless_template_chatter_opt_in_logs_and_skips_live_manager_while_default_stays_not_read() {
+    let mut x = fx();
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    let tag = x.make("Core.Object");
+    let group = x.make("Core.Object");
+    let globals = x.make("WillowGame.WillowGlobals");
+    let gdef = x.make("WillowGame.GlobalsDefinition");
+    let dlg = x.make(DIALOG_GLOBALS_CLASS);
+    let mgr = x.make(DIALOG_MANAGER_CLASS);
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(group)));
+    x.set(gdef, "Dialog", Value::Object(Some(dlg)));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+    x.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+    q.borrow_mut().set_globals(globals);
+
+    // 1. Default OFF: live WillowDialogManager refuses NotRead (zero writes/loads/draws/names).
+    let names_before = x.vm.space.names.len();
+    let before = x.marks();
+    assert_eq!(not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))])), LIVE_DIALOG_MANAGER);
+    assert_eq!(not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))])), LIVE_DIALOG_MANAGER);
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.vm.space.names.len(), names_before);
+
+    // 2. Enable explicit Off chatter stand-in (hub ruling 2026-12-04-23); double-enable refuses.
+    enable_headless_template_dialog_chatter(&mut x.vm).unwrap();
+    assert!(x.vm.log.iter().any(|l| l == HEADLESS_TEMPLATE_CHATTER_INPUT));
+    assert!(matches!(
+        enable_headless_template_dialog_chatter(&mut x.vm),
+        Err(VmError::Registration { .. })
+    ));
+
+    // Both TriggerTemplateEvent and StaticTriggerTemplateEvent succeed, log harness input, and mutate nothing.
+    x.vm.log.clear();
+    let before = x.marks();
+    let names_before = x.vm.space.names.len();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.vm.space.names.len(), names_before);
+    assert_eq!(
+        x.vm.log.iter().filter(|l| l.as_str() == TRIGGER_TEMPLATE_HEADLESS_LINE).count(),
+        2
+    );
+
+    // Cold DefaultTemplateGroup or cold EventTag STILL refuses NotRead even with chatter opt-in enabled!
+    let cold_group = x.lazy(DIALOG_MANAGER_CLASS);
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(cold_group)));
+    let before = x.marks();
+    let msg = not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
+    assert!(msg.contains("an object the store has not loaded"), "{msg}");
+    assert_eq!(x.marks(), before);
+
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(group)));
+    let cold_tag = x.lazy(DIALOG_MANAGER_CLASS);
+    let before = x.marks();
+    let msg_t = not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]));
+    assert!(msg_t.contains("an object the store has not loaded"), "{msg_t}");
+    assert_eq!(x.marks(), before);
+
+    // 3. `bleed_natives::enable_headless_presentation` (2026-12-04-05) also enables the stand-in.
+    let mut x2 = fx();
+    let q2 = ow_world::query::install(&mut x2.vm).unwrap();
+    let tag2 = x2.make("Core.Object");
+    let group2 = x2.make("Core.Object");
+    let globals2 = x2.make("WillowGame.WillowGlobals");
+    let gdef2 = x2.make("WillowGame.GlobalsDefinition");
+    let dlg2 = x2.make(DIALOG_GLOBALS_CLASS);
+    let mgr2 = x2.make(DIALOG_MANAGER_CLASS);
+    x2.set(dlg2, "DefaultTemplateGroup", Value::Object(Some(group2)));
+    x2.set(gdef2, "Dialog", Value::Object(Some(dlg2)));
+    x2.set(globals2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    x2.set(globals2, "TheDialogManager", Value::Object(Some(mgr2)));
+    q2.borrow_mut().set_globals(globals2);
+    crate::bleed_natives::enable_headless_presentation(&mut x2.vm).unwrap();
+    x2.vm.log.clear();
+    let before = x2.marks();
+    x2.vm.call(x2.static_fn, None, vec![Value::Object(Some(tag2))]).unwrap();
+    assert_eq!(x2.marks(), before);
+    assert_eq!(x2.vm.log, vec![TRIGGER_TEMPLATE_HEADLESS_LINE.to_string()]);
 }

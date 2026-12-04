@@ -88,6 +88,7 @@ impl Pkg {
 
         let tag = t.class("GearboxDialogEventTag", object);
         t.prop("Object", tag, "Priority", 0, object);
+        t.prop("Object", tag, "ParentTag", 0, tag);
         for b in [
             "bIsEchoEvent",
             "bDoesNotOverrideSamePriority",
@@ -1467,4 +1468,399 @@ fn a_dialog_error_keeps_its_kind_in_the_kernel() {
     assert!(matches!(e, BehaviorError::Vm(VmError::StepLimit)));
     let e: BehaviorError = DialogError::Unresolved(None).into();
     assert_eq!(e.to_string(), "dialog: unresolved object reference");
+}
+
+// ===============================================================================================================
+// IMPL-DIALOG-GROUP-TRIGGER-OFF tests (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md §3;
+// NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§5-6, §8; UNVERIFIED)
+// ===============================================================================================================
+
+fn hierarchy_fixture(mode: ParityMode) -> (PathBuf, Vm, DialogSystem, Rc<RefCell<Vec<(Line, String)>>>, [i32; 8], PackageId) {
+    let mut k = Pkg::new();
+    let p_low = k.add(k.object, "P_Low", 0, &[]);
+    let marcus_tag = k.add(k.object, "Tag_Marcus", 0, &[]);
+    let ak_a = k.add(k.object, "Ak_A", 0, &[]);
+    let ak_b = k.add(k.object, "Ak_B", 0, &[]);
+    let ak_c = k.add(k.object, "Ak_C", 0, &[]);
+
+    let act_a = k.talk_act("Act_A", &[(marcus_tag, ak_a)], 0.0, vec![]);
+    let act_b = k.talk_act("Act_B", &[(marcus_tag, ak_b)], 0.0, vec![]);
+    let act_c = k.talk_act("Act_C", &[(marcus_tag, ak_c)], 0.0, vec![]);
+
+    let tag_grand = k.tag_object("Tag_GrandParent", p_low, &[]);
+    let p_tag1 = k.t.p.object_tag("Priority", p_low);
+    let par_tag1 = k.t.p.object_tag("ParentTag", tag_grand);
+    let tag_parent = k.add(k.tag, "Tag_Parent", 0, &[p_tag1, par_tag1]);
+    let p_tag2 = k.t.p.object_tag("Priority", p_low);
+    let par_tag2 = k.t.p.object_tag("ParentTag", tag_parent);
+    let tag_child = k.add(k.tag, "Tag_Child", 0, &[p_tag2, par_tag2]);
+
+    // Group 1: two enabled exact matches for Tag_Child -> Off picks first (Act_A); Reference picks last (Act_B).
+    let g_dup_exact = k.group_object(
+        k.group,
+        "Group_DupExact",
+        &[
+            Event { tag: tag_child, enabled: true, action: act_a },
+            Event { tag: tag_child, enabled: true, action: act_b },
+        ],
+        vec![],
+    );
+    // Group 2: ancestor, then exact, then ancestor -> Off picks exact (Act_B) even though ancestor Act_C comes after.
+    let g_exact_beats_ancestor = k.group_object(
+        k.group,
+        "Group_ExactBeatsAncestor",
+        &[
+            Event { tag: tag_parent, enabled: true, action: act_a },
+            Event { tag: tag_child, enabled: true, action: act_b },
+            Event { tag: tag_parent, enabled: true, action: act_c },
+        ],
+        vec![],
+    );
+    // Group 3: only ancestors (grandparent, parent1, parent2) -> Off picks last enabled ancestor (Act_C); Reference misses.
+    let g_ancestors_only = k.group_object(
+        k.group,
+        "Group_AncestorsOnly",
+        &[
+            Event { tag: tag_grand, enabled: true, action: act_a },
+            Event { tag: tag_parent, enabled: true, action: act_b },
+            Event { tag: tag_parent, enabled: true, action: act_c },
+        ],
+        vec![],
+    );
+    // Group 4: disabled exact match followed by enabled ancestor -> Off skips disabled exact and picks ancestor (Act_B).
+    let g_disabled_exact = k.group_object(
+        k.group,
+        "Group_DisabledExact",
+        &[
+            Event { tag: tag_child, enabled: false, action: act_a },
+            Event { tag: tag_parent, enabled: true, action: act_b },
+        ],
+        vec![],
+    );
+
+    let bytes = k.t.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow_dialog_group_hier_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("DialogPkg.upk", bytes.as_slice())], IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
+    let pkg = {
+        let (code, store) = vm.defs.code_mut();
+        code.package(store, PACKAGE).unwrap()
+    };
+    let mut d = DialogSystem::new(Some(pkg));
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = lines.clone();
+    d.on_line = Some(Box::new(move |line, outcome| {
+        sink.borrow_mut().push((line.clone(), outcome.to_string()));
+    }));
+    let marcus_path = vm.defs.packages().get(pkg).path_of(marcus_tag).unwrap();
+    d.register_talker(&marcus_path, None);
+    d.set_test_line_length(1.0);
+    let ids = [tag_child, g_dup_exact, g_exact_beats_ancestor, g_ancestors_only, g_disabled_exact, act_a, act_b, act_c];
+    (dir, vm, d, lines, ids, pkg)
+}
+
+#[test]
+fn off_exact_match_first_and_ancestor_match_last_vs_reference_last_match() {
+    // 1. ParityMode::Off: first exact wins; exact beats later ancestor; last ancestor wins when no exact; disabled exact skipped.
+    let (dir_off, mut vm_off, mut d_off, lines_off, ids, pkg_off) = hierarchy_fixture(ParityMode::Off);
+    let [tag_child, g_dup, g_exact_vs_anc, g_anc_only, g_dis_exact, act_a, act_b, act_c] = ids;
+    let val = |vm: &mut Vm, idx: i32| Value::Object(vm.defs.resolve_ref(&mut vm.space, pkg_off, idx).unwrap());
+    let path = |vm: &Vm, idx: i32| vm.defs.packages().get(pkg_off).path_of(idx).unwrap();
+    let tag_v = val(&mut vm_off, tag_child);
+
+    let g1 = val(&mut vm_off, g_dup);
+    d_off.trigger_group_event(&mut vm_off, &g1, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_a), "Off: first enabled exact wins");
+
+    d_off.tick(2.0);
+    let g2 = val(&mut vm_off, g_exact_vs_anc);
+    d_off.trigger_group_event(&mut vm_off, &g2, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_b), "Off: exact beats later ancestor");
+
+    d_off.tick(2.0);
+    let g3 = val(&mut vm_off, g_anc_only);
+    d_off.trigger_group_event(&mut vm_off, &g3, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_c), "Off: last enabled ancestor wins");
+
+    d_off.tick(2.0);
+    let g4 = val(&mut vm_off, g_dis_exact);
+    d_off.trigger_group_event(&mut vm_off, &g4, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_b), "Off: disabled exact skipped");
+    let _ = std::fs::remove_dir_all(&dir_off);
+
+    // 2. ParityMode::Reference: byte-for-byte src/dialog.cpp (last enabled exact match wins; ancestors do NOT match).
+    let (dir_ref, mut vm_ref, mut d_ref, lines_ref, ids_r, pkg_ref) = hierarchy_fixture(ParityMode::Reference);
+    let [tag_child_r, g_dup_r, _, g_anc_only_r, _, _, act_b_r, _] = ids_r;
+    let val_r = |vm: &mut Vm, idx: i32| Value::Object(vm.defs.resolve_ref(&mut vm.space, pkg_ref, idx).unwrap());
+    let path_r = |vm: &Vm, idx: i32| vm.defs.packages().get(pkg_ref).path_of(idx).unwrap();
+    let tag_vr = val_r(&mut vm_ref, tag_child_r);
+
+    let g1_r = val_r(&mut vm_ref, g_dup_r);
+    d_ref.trigger_group_event(&mut vm_ref, &g1_r, &tag_vr, Handle::default()).unwrap();
+    assert_eq!(lines_ref.borrow().last().unwrap().0.talk_act, path_r(&vm_ref, act_b_r), "Reference: last enabled exact wins");
+
+    d_ref.tick(2.0);
+    let g3_r = val_r(&mut vm_ref, g_anc_only_r);
+    let h_miss = d_ref.trigger_group_event(&mut vm_ref, &g3_r, &tag_vr, Handle::default()).unwrap();
+    assert_eq!(h_miss.index(), -1, "Reference: ParentTag ancestor does not match");
+    let _ = std::fs::remove_dir_all(&dir_ref);
+}
+
+#[test]
+fn off_event_data_pool_use_count_20bit_wrap_and_reuse_and_no_audio_activate_output() {
+    // Off pool semantics: fresh entry starts at UseCount 0; reuse increments modulo 2^20; Reuse preserves identity;
+    // no audio device still runs ActivateOutput(0) returning handle with is_active=false and does not record once-per-session.
+    let (mut f, mut d) = fx(ParityMode::Off);
+    marcus(&f, &mut d);
+    d.set_test_line_length(1.0);
+    let g = f.value(f.ids.group);
+    let t_low = f.value(f.ids.tag_low);
+    let t_high = f.value(f.ids.tag_high);
+    let t_once = f.value(f.ids.tag_once);
+
+    // Null group or null tag -> Handle::default(), pool untouched.
+    assert_eq!(d.trigger_group_event(&mut f.vm, &Value::Object(None), &t_low, Handle::default()).unwrap(), Handle::default());
+    assert_eq!(d.trigger_group_event(&mut f.vm, &g, &Value::Object(None), Handle::default()).unwrap(), Handle::default());
+    assert_eq!(d.pool_len(), 0);
+
+    // First fresh slot: index 0, use_count == 0.
+    let h0 = d.trigger_group_event(&mut f.vm, &g, &t_low, Handle::default()).unwrap();
+    assert_eq!(h0.index(), 0);
+    assert_eq!(h0.use_count(), 0);
+    assert_eq!(d.pool_len(), 1);
+    assert!(d.is_active(h0));
+
+    // While slot 0 is active, higher-priority event allocates slot 1 (use_count == 0) and interrupts slot 0.
+    let h1 = d.trigger_group_event(&mut f.vm, &g, &t_high, Handle::default()).unwrap();
+    assert_eq!(h1.index(), 1);
+    assert_eq!(h1.use_count(), 0);
+    assert_eq!(d.pool_len(), 2);
+
+    // Slot 0 is now inactive -> next trigger reuses slot 0 with use_count == 1.
+    d.tick(2.0);
+    let h2 = d.trigger_group_event(&mut f.vm, &g, &t_low, Handle::default()).unwrap();
+    assert_eq!(h2.index(), 0);
+    assert_eq!(h2.use_count(), 1);
+    assert_eq!(d.pool_len(), 2);
+
+    // 20-bit wrap: UseCount == 1_048_575 wraps to 0 on next reuse (tick past test_length + OutputDelay).
+    d.tick(2.0);
+    d.tick(1.0);
+    d.set_pool_use_count(0, USE_COUNT_MASK);
+    let h_wrap = d.trigger_group_event(&mut f.vm, &g, &t_low, Handle::default()).unwrap();
+    assert_eq!(h_wrap.index(), 0);
+    assert_eq!(h_wrap.use_count(), 0);
+
+    // Explicit Reuse preserves handle identity without allocating another slot.
+    let h_reuse = d.trigger_group_event(&mut f.vm, &g, &t_high, h_wrap).unwrap();
+    assert_eq!(h_reuse, h_wrap);
+    assert_eq!(d.pool_len(), 2);
+
+    // Without audio device: ActivateOutput(0) returns a valid handle, leaves is_active == false, and does NOT record bOncePerSession.
+    let (mut f_no_audio, mut d_no_audio) = fx(ParityMode::Off);
+    marcus(&f_no_audio, &mut d_no_audio);
+    let g_na = f_no_audio.value(f_no_audio.ids.group);
+    let t_once_na = f_no_audio.value(f_no_audio.ids.tag_once);
+    let h_na = d_no_audio.trigger_group_event(&mut f_no_audio.vm, &g_na, &t_once_na, Handle::default()).unwrap();
+    assert!(h_na.index() >= 0);
+    assert!(!d_no_audio.is_active(h_na));
+    // Triggering bOncePerSession again AFTER adding audio device still plays because no-audio run did NOT mark it played!
+    d_no_audio.set_test_line_length(1.0);
+    let h_played = d_no_audio.trigger_group_event(&mut f_no_audio.vm, &g_na, &t_once_na, Handle::default()).unwrap();
+    assert!(d_no_audio.is_active(h_played));
+    let _ = t_once;
+
+    // ParityMode::Reference invariance: fresh entry starts at use_count == 1 (src/dialog.cpp).
+    let (mut f_ref, mut d_ref) = fx(ParityMode::Reference);
+    marcus(&f_ref, &mut d_ref);
+    d_ref.set_test_line_length(1.0);
+    let g_r = f_ref.value(f_ref.ids.group);
+    let t_r = f_ref.value(f_ref.ids.tag_low);
+    let h_r = d_ref.trigger_group_event(&mut f_ref.vm, &g_r, &t_r, Handle::default()).unwrap();
+    assert_eq!(h_r.index(), 0);
+    assert_eq!(h_r.use_count(), 1);
+}
+
+#[test]
+fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_reference_unbound() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_vm::api::FunctionDecl;
+
+    let build_vm = |mode: ParityMode| {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
+        let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: obj };
+        let nm_names = ["NM_Standalone", "NM_DedicatedServer", "NM_ListenServer", "NM_Client"]
+            .map(|n| vm.space.names.intern(n))
+            .to_vec();
+        let nm_enum = vm.space.classes.define_enum("Engine.WorldInfo.ENetMode", nm_names).unwrap();
+
+        let gi_props = vec![PropertyDecl::new(vm.space.names.intern("NumPlayers"), PropKind::Int)];
+        let gi = vm.space.classes.define("WillowGame.WillowGameInfo", Some(obj), gi_props).unwrap();
+        let wi_props = vec![
+            PropertyDecl::new(vm.space.names.intern("Game"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("NetMode"), PropKind::Byte { enum_: Some(nm_enum) }),
+        ];
+        let wi = vm.space.classes.define("Engine.WorldInfo", Some(obj), wi_props).unwrap();
+
+        let mgr_props = vec![PropertyDecl::new(vm.space.names.intern("WorldInfo"), o.clone())];
+        let gdm = vm.space.classes.define("GearboxFramework.GearboxDialogManager", Some(obj), mgr_props).unwrap();
+        let wdm = vm.space.classes.define("WillowGame.WillowDialogManager", Some(gdm), vec![]).unwrap();
+
+        let tag_props = vec![
+            PropertyDecl::new(vm.space.names.intern("bSoundEffect"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("ParentTag"), o.clone()),
+        ];
+        let g_tag = vm.space.classes.define("GearboxFramework.GearboxDialogEventTag", Some(obj), tag_props).unwrap();
+        let w_tag_props = vec![
+            PropertyDecl::new(vm.space.names.intern("bOncePerSession"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("bMultiplayerOnly"), PropKind::Bool),
+        ];
+        let w_tag = vm.space.classes.define("WillowGame.WillowDialogEventTag", Some(g_tag), w_tag_props).unwrap();
+
+        let ev_fields = vec![
+            PropertyDecl::new(vm.space.names.intern("Tag"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("bEnabled"), PropKind::Bool),
+        ];
+        let ev_sid = vm.space.classes.define_struct("GearboxFramework.GearboxDialogGroup.DialogEvent", None, ev_fields).unwrap();
+        let grp_props = vec![
+            PropertyDecl::new(vm.space.names.intern("SharedDialogEvent"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("DialogEvents"), PropKind::Array(Box::new(PropKind::Struct(ev_sid)))),
+        ];
+        let grp = vm.space.classes.define("GearboxFramework.GearboxDialogGroup", Some(obj), grp_props).unwrap();
+
+        // Bad array_dim != 1 group class for strict scalar preflight check.
+        let bad_grp_props = vec![
+            PropertyDecl::new(vm.space.names.intern("SharedDialogEvent"), o.clone()).with_array_dim(2),
+            PropertyDecl::new(vm.space.names.intern("DialogEvents"), PropKind::Array(Box::new(PropKind::Struct(ev_sid)))),
+        ];
+        let bad_grp = vm.space.classes.define("Test.BadSharedEventGroup", Some(obj), bad_grp_props).unwrap();
+
+        let mk_fn = |vm: &mut Vm, path: &str, owner| {
+            let params = ["Group", "Tag", "Instigator", "Other", "ObjectParameter", "Reuse"]
+                .iter()
+                .map(|n| PropertyDecl::new(vm.space.names.intern(n), o.clone()))
+                .collect();
+            let d = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path)
+                .with_owner(owner)
+                .with_params(params)
+                .with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), o.clone()));
+            vm.declare_function(d).unwrap()
+        };
+        let f_g = mk_fn(&mut vm, TRIGGER_GROUP_EVENT_GEARBOX, gdm);
+        let f_w = mk_fn(&mut vm, TRIGGER_GROUP_EVENT_WILLOW, wdm);
+        register_trigger_group_event(&mut vm).unwrap();
+        (vm, wi, gi, wdm, w_tag, grp, bad_grp, ev_sid, f_g, f_w)
+    };
+
+    // 1. ParityMode::Reference binds nothing.
+    let (vm_ref, _, _, _, _, _, _, _, fg_r, fw_r) = build_vm(ParityMode::Reference);
+    assert!(!vm_ref.is_bound(fg_r));
+    assert!(!vm_ref.is_bound(fw_r));
+
+    // 2. ParityMode::Off binds both and enforces strict preflight & gates.
+    let (mut vm, wi_c, gi_c, wdm_c, w_tag_c, grp_c, bad_grp_c, ev_sid, f_g, f_w) = build_vm(ParityMode::Off);
+    assert!(vm.is_bound(f_g));
+    assert!(vm.is_bound(f_w));
+
+    let set_p = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let marks = |vm: &Vm| {
+        (vm.space.heap.committed_writes(), vm.defs.load_transitions(), vm.class_code_loads(), vm.rng.draws(), vm.space.names.len())
+    };
+    let ev = |tag: Option<ObjRef>, enabled: bool| Value::structure(ev_sid, vec![Value::Object(tag), Value::Bool(enabled)]);
+
+    let gi = vm.space.alloc(gi_c, "GI", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, gi, "NumPlayers", Value::Int(1));
+    let wi = vm.space.alloc(wi_c, "WI", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, wi, "Game", Value::Object(Some(gi)));
+    set_p(&mut vm, wi, "NetMode", Value::Byte(0)); // NM_Standalone
+    let mgr = vm.space.alloc(wdm_c, "Mgr", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, mgr, "WorldInfo", Value::Object(Some(wi)));
+
+    let tag_parent = vm.space.alloc(w_tag_c, "TagParent", None, Origin::Runtime).unwrap();
+    let tag_child = vm.space.alloc(w_tag_c, "TagChild", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, tag_child, "ParentTag", Value::Object(Some(tag_parent)));
+    let grp = vm.space.alloc(grp_c, "Grp", None, Origin::Runtime).unwrap();
+
+    // Null group / null tag -> None, zero side effects.
+    let m0 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(None), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(None)]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m0);
+
+    // bMultiplayerOnly with NumPlayers == 1 -> None, zero side effects.
+    set_p(&mut vm, tag_child, "bMultiplayerOnly", Value::Bool(true));
+    let m1 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m1);
+    set_p(&mut vm, tag_child, "bMultiplayerOnly", Value::Bool(false));
+
+    // bOncePerSession -> NotRead, zero side effects.
+    set_p(&mut vm, tag_child, "bOncePerSession", Value::Bool(true));
+    let m2 = marks(&vm);
+    let err = vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what == ONCE_PER_SESSION_LIST), "{err:?}");
+    assert_eq!(marks(&vm), m2);
+    set_p(&mut vm, tag_child, "bOncePerSession", Value::Bool(false));
+
+    // NM_Client with !bSoundEffect -> None, zero side effects.
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![ev(Some(tag_child), true)]));
+    set_p(&mut vm, wi, "NetMode", Value::Byte(3)); // NM_Client
+    let m3 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m3);
+    set_p(&mut vm, wi, "NetMode", Value::Byte(0));
+
+    // Disabled match only -> None, zero side effects.
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![ev(Some(tag_child), false)]));
+    let m4 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m4);
+
+    // Exact-first / ancestor-last matching via find_event_match_off + strict NotPorted on match even with template chatter opt-in ON!
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![
+        ev(Some(tag_parent), true),
+        ev(Some(tag_child), true),
+        ev(Some(tag_parent), true),
+    ]));
+    assert_eq!(find_event_match_off(&vm, grp, tag_child).unwrap(), Some(1), "exact index 1 beats later ancestor index 2");
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![
+        ev(Some(tag_parent), true),
+        ev(Some(tag_child), false),
+        ev(Some(tag_parent), true),
+    ]));
+    assert_eq!(find_event_match_off(&vm, grp, tag_child).unwrap(), Some(2), "last enabled ancestor index 2 wins");
+
+    // Enabling template chatter stand-in must NOT relax general TriggerGroupEvent!
+    ow_combat::dialog_templates::enable_headless_template_dialog_chatter(&mut vm).unwrap();
+    let m5 = marks(&vm);
+    let err_live = vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_live, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what == LIVE_GROUP_EVENT_MATCH), "{err_live:?}");
+    assert_eq!(marks(&vm), m5);
+
+    // Residency & array_dim != 1 & ParentTag cycle rejections (zero side effects).
+    let cold_grp = vm.space.alloc_stand_in(grp_c, "ColdGrp", Origin::Default { class: grp_c }).unwrap();
+    let bad_grp = vm.space.alloc(bad_grp_c, "BadGrp", None, Origin::Runtime).unwrap();
+    let m6 = marks(&vm);
+    let err_cold = vm.call(f_w, Some(mgr), vec![Value::Object(Some(cold_grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_cold, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_cold:?}");
+    let err_dim = vm.call(f_w, Some(mgr), vec![Value::Object(Some(bad_grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_dim, VmError::Script { .. }), "{err_dim:?}");
+    assert_eq!(marks(&vm), m6);
+
+    // ParentTag cycle -> VmError::Script, zero side effects.
+    set_p(&mut vm, tag_parent, "ParentTag", Value::Object(Some(tag_child)));
+    let m7 = marks(&vm);
+    let err_cyc = find_event_match_off(&vm, grp, tag_child).unwrap_err();
+    assert!(matches!(err_cyc, VmError::Script { .. }), "{err_cyc:?}");
+    assert_eq!(marks(&vm), m7);
 }
