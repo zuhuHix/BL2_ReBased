@@ -568,3 +568,23 @@ fn a_bad_default_grade_and_an_unknown_branch_are_refused() {
     assert_eq!(tree.unlocked(99, 0), None);
     assert_eq!(tree.unlocked(0, 0), Some(true));
 }
+
+#[test]
+fn current_proficiency_skill_returns_first_trained_proficiency_or_refuses_when_unread() {
+    let mut t = build();
+    let p1 = t.fx.skill("Pkg.Prof1", "P1", "SKILL_TYPE_Proficiency", 5);
+    let p2 = t.fx.skill("Pkg.Prof2", "P2", "SKILL_TYPE_Proficiency", 5);
+    let mut cx = t.fx.cx();
+    let def = read_tree(&mut cx, t.tree).unwrap();
+    let unread_tree = SkillTree::initialize(&mut cx, def.clone(), None).unwrap();
+    assert!(matches!(
+        unread_tree.current_proficiency_skill(),
+        Err(SkillError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+    let mut tree = SkillTree::initialize(&mut cx, def, Some(&[p1, p2])).unwrap();
+    assert_eq!(tree.current_proficiency_skill().unwrap(), None);
+    tree.set_grade(&mut cx, p2, 2).unwrap();
+    assert_eq!(tree.current_proficiency_skill().unwrap(), Some(p2));
+    tree.set_grade(&mut cx, p1, 1).unwrap();
+    assert_eq!(tree.current_proficiency_skill().unwrap(), Some(p1), "first in tree order wins");
+}

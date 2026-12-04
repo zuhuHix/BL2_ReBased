@@ -281,7 +281,7 @@ fn vm_world() -> V {
         Some(controller_c),
         vec![],
     );
-    let pawn_c = fx.define("Engine.Pawn", None, vec![]);
+    let pawn_c = fx.define("Engine.Pawn", None, vec![("DrivenVehicle", obj.clone())]);
     fx.define("Engine.Vehicle", Some(pawn_c), vec![]);
     fx.define(
         "WillowGame.SkillEffectManager",
@@ -673,14 +673,16 @@ fn the_skill_evaluators_read_the_pawn_or_refuse_what_is_not_read() {
         "no pawn"
     );
     set(&mut v.vm, health, "bDead", Value::Bool(true));
+    // In Off, multi-flag HealthState is a short-circuiting OR (section 4.2): bHealthy was false, so bDead asks IsDead
+    // (undeclared here -> NotRead). Reference mode keeps the prior multi-flag NotRead (tested in evaluators_tests.rs).
     let e =
         v.vm.call(id, Some(health), vec![Value::Object(Some(v.controller))])
             .unwrap_err();
     assert!(
         matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
-        "two flags: {e:?}"
+        "IsDead undeclared on toy pawn: {e:?}"
     );
-    // The vehicle test: on foot gives bNotInVehicle; a vehicle pawn is NotYet.
+    // The vehicle test: on foot gives bNotInVehicle; an Engine.Vehicle without IsAttachedRiderSeat is NotRead.
     let vehicle = v.vm.instantiate(vehicle_c, "Vehicle").unwrap();
     set(&mut v.vm, vehicle, "bNotInVehicle", Value::Bool(true));
     let id = f(&mut v.vm, NATIVE_PATHS[6]);
@@ -1001,10 +1003,11 @@ fn wrong_kinds_and_a_missing_source_are_errors_not_answers() {
             .unwrap();
     let weapon = v.vm.instantiate(weapon_c, "Weapon").unwrap();
     let id = f(&mut v.vm, NATIVE_PATHS[8]);
-    assert!(matches!(
-        v.vm.call(id, Some(weapon), vec![Value::Object(None)]),
-        Err(VmError::NotYet(_))
-    ));
+    // In Off (NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md §4.1), a None source returns false; Reference keeps NotYet.
+    assert_eq!(
+        v.vm.call(id, Some(weapon), vec![Value::Object(None)]).unwrap().ret,
+        Value::Bool(false)
+    );
 }
 
 /// Review r2 of PR #342, item 2: the skill behavior run on a synthetic `ApplyBehaviorToContext` (a native the test

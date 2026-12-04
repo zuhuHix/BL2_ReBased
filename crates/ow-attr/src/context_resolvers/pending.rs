@@ -11,9 +11,11 @@ use super::RECORD;
 use crate::api::{AttrError, ContextResolver, EvalCx};
 use crate::registry::AttributeSystem;
 
-/// `StatusEffectChanceModifierResolver` (confidence medium-low, "not read in detail"): the source if it is a
-/// status-effect proxy, otherwise through the proxy's interface. Neither the proxy class nor the interface call is
-/// recorded: `NotYet { NotRead }` for a source.
+/// `StatusEffectChanceModifierResolver` (UNVERIFIED in the running game):
+/// - `ParityMode::Reference`: unchanged (`None` -> `None`, any source -> `NotYet { NotRead }`).
+/// - `ParityMode::Off` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.3): `None` -> `None`;
+///   `WillowGame.StatusEffectsComponent` -> itself; else queries `WillowGame.IStatusEffectTarget` (strictly read-only,
+///   load-free) and dispatches `GetStatusEffectsComponent()` via `EngineQuery::StatusEffectsComponent`; else `None`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusEffectChance;
 
@@ -24,8 +26,11 @@ impl ContextResolver for StatusEffectChance {
         _resolver: ObjRef,
         _attr: ObjRef,
         source: Option<ObjRef>,
-        _cx: &mut EvalCx<'_>,
+        cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
+        if crate::eval::parity(cx) == ParityMode::Off {
+            return super::maya::status_effect_chance_off(source, cx);
+        }
         match source {
             None => Ok(None),
             Some(_) => Err(NotYet::not_read(
@@ -104,10 +109,13 @@ impl ContextResolver for Script {
     }
 }
 
-/// `SkillAttributeContextResolver` (script-only). `Skill.GetAttributeContexts` does not call it: a chain that starts
-/// with this class means "the context is the skill" there (NATIVE_ATTRIBUTES.md section 10). The class's own
-/// script body is not read, so the resolver is `NotYet { NotRead }` for a source. Registered as
-/// `WillowGame.SkillAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]).
+/// `SkillAttributeContextResolver` (UNVERIFIED in the running game). Registered as
+/// `WillowGame.SkillAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]):
+/// - `ParityMode::Reference`: unchanged (`None` -> `None`, any source -> `NotYet { NotRead }`).
+/// - `ParityMode::Off` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.1): `None` -> `None`; non-`Controller` (or
+///   `WorldInfo == None`) returns `Source` unchanged; `Controller` looks up `SkillEffectManager` on
+///   `WorldInfo.Game` (`WillowGameInfo`) and matches `AssociatedSkill.ObjectName` (or `AssociatedSkillPathName` leaf)
+///   against `ActiveSkills` regardless of `SkillState`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Skill;
 
@@ -115,11 +123,14 @@ impl ContextResolver for Skill {
     fn resolve(
         &self,
         _sys: &AttributeSystem,
-        _resolver: ObjRef,
+        resolver: ObjRef,
         _attr: ObjRef,
         source: Option<ObjRef>,
-        _cx: &mut EvalCx<'_>,
+        cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
+        if crate::eval::parity(cx) == ParityMode::Off {
+            return super::maya::skill_off(resolver, source, cx);
+        }
         match source {
             None => Ok(None),
             Some(_) => Err(NotYet::not_read(

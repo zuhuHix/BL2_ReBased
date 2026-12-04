@@ -30,6 +30,11 @@ mod player_tests;
 #[path = "inventory_tests.rs"]
 mod inventory_tests;
 
+/// The four Maya native context resolvers' Off rules and Reference preservation (NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md
+/// section 3).
+#[path = "maya_tests.rs"]
+mod maya_tests;
+
 // ---------------------------------------------------------------------------------------------------------------
 // The world
 // ---------------------------------------------------------------------------------------------------------------
@@ -124,6 +129,7 @@ fn build_classes(space: &mut ObjectSpace) -> Classes {
     let c = &mut space.classes;
     let n = &mut space.names;
     let object = c.define("Core.Object", None, vec![]).unwrap();
+    let actor_id = c.declare("Engine.Actor").unwrap();
     let pawn_id = c.declare("Engine.Pawn").unwrap();
     let controller_id = c.declare("Engine.Controller").unwrap();
     let pri_id = c.declare("Engine.PlayerReplicationInfo").unwrap();
@@ -131,6 +137,7 @@ fn build_classes(space: &mut ObjectSpace) -> Classes {
     let mind_id = c.declare("WillowGame.WillowMind").unwrap();
     let mut decl = |name: &str, kind| PropertyDecl::new(n.intern(name), kind);
     let instigator = decl("Instigator", obj_kind(pawn_id));
+    let owner = decl("Owner", obj_kind(actor_id));
     let pawn_props = vec![
         decl("Controller", obj_kind(controller_id)),
         decl("PlayerReplicationInfo", obj_kind(pri_id)),
@@ -146,7 +153,7 @@ fn build_classes(space: &mut ObjectSpace) -> Classes {
     // A byte, as the installed `Engine.Weapon` declares it (its script compares it with 0).
     let b_off_hand = decl("bOffHand", PropKind::Byte { enum_: None });
     let actor = c
-        .define("Engine.Actor", Some(object), vec![instigator])
+        .define("Engine.Actor", Some(object), vec![instigator, owner])
         .unwrap();
     let pawn = c.define("Engine.Pawn", Some(actor), pawn_props).unwrap();
     let bare_pawn = c.define("Test.BarePawn", Some(pawn), vec![]).unwrap();
@@ -854,9 +861,10 @@ fn equipped_inventory() {
 fn the_unported_resolvers_say_what_they_wait_for() {
     let mut s = scene();
     let cases: [(&str, Missing); 5] = [
+        // Off rule needs the definition store's interface tables (`ow-defs`); Reference keeps NotRead (maya_tests.rs).
         (
             "WillowGame.StatusEffectChanceModifierResolver",
-            Missing::NotRead,
+            Missing::LayerAbsent("ow-defs"),
         ),
         (
             "WillowGame.DesignerAttributeContextResolver",
@@ -900,8 +908,11 @@ fn the_unported_resolvers_say_what_they_wait_for() {
             assert_eq!(walk(&s.sys, &[], Some(player), &mut s.w), Ok(None));
         }
     }
-    // The skill resolver, through `standard` at its path.
+    // The skill resolver: Off passes a non-Controller (player pawn) through unchanged; Reference keeps NotRead.
     let r = registered(&mut s, "WillowGame.SkillAttributeContextResolver", vec![]);
+    assert_eq!(walk(&s.sys, &[Some(r)], Some(player), &mut s.w), Ok(Some(player)));
+    assert_eq!(walk(&s.sys, &[Some(r)], None, &mut s.w), Ok(None));
+    s.w.defs = Some(reference_store());
     assert_eq!(
         missing(walk(&s.sys, &[Some(r)], Some(player), &mut s.w)),
         Missing::NotRead
@@ -929,6 +940,7 @@ fn standard_registers_every_recorded_class_once_and_no_guessed_path() {
         "WillowGame.WillowMindAttributeContextResolver",
         "WillowGame.InventoryAttributeContextResolver",
         "WillowGame.StatusEffectChanceModifierResolver",
+        "WillowGame.CurrentProficiencySkillAttributeContextResolver",
         "WillowGame.DesignerAttributeContextResolver",
         "WillowGame.DesignerAttributeContextResolverByName",
     ];
@@ -1295,7 +1307,25 @@ fn an_unread_class_names_where_it_is_known_from() {
             other => panic!("{path}: expected NotYet, got {other:?}"),
         }
     }
-    assert_eq!(UNREAD.len(), 1, "the other nine run their script (SCRIPTED)");
+    assert!(
+        UNREAD.is_empty(),
+        "all recorded section-5 resolvers are now implemented in Off or scripted (CurrentProficiencySkill moved to maya.rs)"
+    );
+    // CurrentProficiencySkill preserves its Unread NotRead answer in ParityMode::Reference (even for None).
+    s.w.defs = Some(reference_store());
+    let r = registered(
+        &mut s,
+        "WillowGame.CurrentProficiencySkillAttributeContextResolver",
+        vec![],
+    );
+    for src in [Some(player), None] {
+        match walk(&s.sys, &[Some(r)], src, &mut s.w) {
+            Err(AttrError::NotYet(n)) => {
+                assert_eq!((n.missing, n.record), (Missing::NotRead, SECTION_5_UNREAD));
+            }
+            other => panic!("Reference CurrentProficiencySkill ({src:?}): expected NotYet, got {other:?}"),
+        }
+    }
 }
 
 /// The classes whose `GetAttributeContext` is script ([`SCRIPTED`]) run it through the world in both modes, a None
@@ -1383,8 +1413,10 @@ fn each_path_read_from_the_packages_reaches_its_resolver() {
         Ok(Some(item))
     );
     s.w.defs = None;
-    // Skill: its script body is not read.
+    // Skill: Off passes non-Controller through; Reference keeps NotRead.
     let r = registered(&mut s, READ_FROM_PACKAGES[4], vec![]);
+    assert_eq!(walk(&s.sys, &[Some(r)], Some(player), &mut s.w), Ok(Some(player)));
+    s.w.defs = Some(reference_store());
     assert_eq!(
         missing(walk(&s.sys, &[Some(r)], Some(player), &mut s.w)),
         Missing::NotRead

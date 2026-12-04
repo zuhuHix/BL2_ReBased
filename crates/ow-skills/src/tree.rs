@@ -604,6 +604,20 @@ impl SkillTree {
         Ok(false)
     }
 
+    /// The first `SKILL_TYPE_Proficiency` skill in this tree with `grade > 0` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md`
+    /// section 3.4, UNVERIFIED). Refuses `NotYet { NotRead }` when the tree was built without the globals' proficiency
+    /// skills.
+    pub fn current_proficiency_skill(&self) -> Result<Option<ObjRef>, SkillError> {
+        if !self.proficiencies_read {
+            return Err(no_proficiencies("CurrentProficiencySkillAttributeContextResolver"));
+        }
+        Ok(self
+            .skills
+            .iter()
+            .find(|s| s.skill_type == SkillType::Proficiency && s.grade > 0)
+            .map(|s| s.definition))
+    }
+
     /// The tree's grade of `skill`: `None` when the tree does not hold it (`NotYet` for an unknown proficiency on a
     /// tree built without them).
     pub fn grade(&self, cx: &mut EvalCx<'_>, skill: ObjRef) -> Result<Option<i32>, SkillError> {

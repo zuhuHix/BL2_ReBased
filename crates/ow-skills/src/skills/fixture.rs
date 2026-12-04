@@ -397,6 +397,8 @@ impl Fx {
             None,
             vec![
                 ("bNotInVehicle", PropKind::Bool),
+                ("bDriver", PropKind::Bool),
+                ("bPassenger", PropKind::Bool),
                 ("bAttachedRider", PropKind::Bool),
             ],
         );
