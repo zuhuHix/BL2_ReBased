@@ -1,4 +1,4 @@
-//! Owner: lane IMPL-STAGE15-AND-DIALOG-TEMPLATES (decision 2026-12-04-NNN).
+//! Owner: lane IMPL-STAGE15-AND-DIALOG-TEMPLATES (decision 2026-12-04-15).
 //! `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` `GetGameStageForSpawnedInventory` and
 //! `SetGameStageForSpawnedInventory` in `ParityMode::Off`. AI-assisted (Antigravity / Gemini 4 Neon).
 //!
