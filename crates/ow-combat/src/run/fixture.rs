@@ -442,6 +442,7 @@ pub fn engine() -> Vec<u8> {
         e.prop("Float", pool, n, 0, 0);
     }
     e.prop("Bool", pool, "bCreatedAndNotModified", 0, 0);
+    e.prop("Bool", pool, "bHasPoolBeenFullSinceLastBeingDepleted", 0, 0);
     // InitializeAuthoritative: Definition = InDefinition; AssociatedProvider = Provider; bIsAuthoritative = true;
     // MaxValue = Definition.StartingValue; MinValue = Definition.BaseMinValue; CurrentValue = MaxValue.
     e.function(
@@ -718,6 +719,7 @@ pub fn willow_game() -> Vec<u8> {
     let willow_pawn = w.cls("WillowPawn", pawn);
     w.prop("Byte", willow_pawn, "SecondWindReason", 0, 0);
     w.prop("Object", willow_pawn, "BodyClass", 0, 0);
+    w.prop("Byte", willow_pawn, "bCloaked", 0, 0);
     w.prop("Object", willow_pawn, "MyDeathDef", 0, 0);
     let pid = {
         let p = &mut w.t.p;
@@ -858,6 +860,7 @@ pub fn willow_game() -> Vec<u8> {
     let gri_property = w.import_full("ObjectProperty", world_info, "GRI");
     let game_info = w.cls("WillowGameInfo", actor);
     w.prop("Int", game_info, "EffectiveNumPlayers", 0, 0);
+    w.prop("Object", game_info, "GlobalSkillManager", 0, 0);
     let globals_class = w.cls("GlobalsDefinition", 0);
     let data = w.strukt(globals_class, "AttributeInitializationData");
     for n in ["BaseValueConstant", "BaseValueScaleConstant"] {

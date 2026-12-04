@@ -14,7 +14,7 @@ use ow_vm::api::{FunctionDecl, Vm};
 use ow_vm::error::VmError;
 
 use super::*;
-use crate::shield_stage::{SHIELD_PENETRATION, commit_shield, plan_shield};
+use crate::shield_stage::{commit_shield, plan_shield};
 
 struct Fx {
     vm: Vm,
@@ -56,7 +56,8 @@ fn fx_in(mode: ParityMode) -> Fx {
     let ctrl_props = vec![decl(&mut vm, "bIsPlayer", PropKind::Bool), decl(&mut vm, "Pawn", o.clone())];
     let controller = vm.space.classes.define("Engine.Controller", Some(actor), ctrl_props).unwrap();
     let player_ctrl = vm.space.classes.define("Engine.PlayerController", Some(controller), vec![]).unwrap();
-    let wpc = vm.space.classes.define("WillowGame.WillowPlayerController", Some(player_ctrl), vec![]).unwrap();
+    let wpc_props = vec![decl(&mut vm, "PercentChanceInstigatedBulletDmgIgnoresShields", PropKind::Float)];
+    let wpc = vm.space.classes.define("WillowGame.WillowPlayerController", Some(player_ctrl), wpc_props).unwrap();
     let _ = wpc;
     let ai_ctrl = vm.space.classes.define("Engine.AIController", Some(controller), vec![]).unwrap();
     let mind_props = vec![decl(&mut vm, "MyWillowPawn", o.clone())];
@@ -728,13 +729,21 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     assert_eq!(x.marks(), before_mind_master);
 
     enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
-    // Bullet source from player instigator MUST still refuse at SHIELD_PENETRATION even with headless HUD on.
+    // Fractional penetration chance (0.001 < 25.0 < 100.0) still refuses with NotPorted(PENETRATION_ROLL) even with
+    // headless HUD on; chance == 0.0 passes penetration cleanly and absorbs!
+    x.set(wpc, "PercentChanceInstigatedBulletDmgIgnoresShields", Value::Float(25.0));
     let before_pen = x.marks();
-    assert_eq!(
-        not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.bullet_src), Some(dt), 10.0)),
-        SHIELD_PENETRATION
-    );
+    match plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.bullet_src), Some(dt), 10.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), crate::shield_depleted::PENETRATION_ROLL);
+        }
+        other => panic!("expected NotPorted(PENETRATION_ROLL), got {other:?}"),
+    }
     assert_eq!(x.marks(), before_pen);
+    x.set(wpc, "PercentChanceInstigatedBulletDmgIgnoresShields", Value::Float(0.0));
+    let plan_bullet0 = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.bullet_src), Some(dt), 10.0).unwrap().unwrap();
+    assert_eq!(plan_bullet0.absorbed, 10.0);
     // Non-bullet source from player instigator succeeds under headless HUD and logs HEADLESS_NOTIFY_LINE.
     let log_before = x.vm.log.len();
     let plan_wpc = plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0).unwrap().unwrap();
