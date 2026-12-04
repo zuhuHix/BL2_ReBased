@@ -392,6 +392,12 @@ Reload abort and the weapon-busy state are not in this list; they come from the 
   `bWantsDeactivate` and tells the owning client); then every frame call the script function `IsDeactivateBlocked` (returns
   `bBlockDeactivate`, default false). While blocked the skill stays in its current state; when not blocked the state becomes
   Deactivated and the cache is cleared. If there is no action skill actor the skill expires normally.
+  *(Correction, 2026-12-04, [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) section
+  2.1 step 3: when `ActionSkillArchetype` is set and either `CachedActionSkill` is still None or `IsDeactivateBlocked`
+  returns true, expiry does not force `SKILL_Deactivated` and instead keeps the **constraint-derived target state** from
+  `CalculateStateBasedOnConstraints(false)` rather than freezing `SkillState` or expiring immediately;
+  `CachedActionSkill`, `bWantsToDeactivate`, and `MyActionSkill` match package layouts and remain `UNVERIFIED` in
+  game.)*
 - **Calls into script:** `OnActionSkillWantsToDeactivate`, `IsDeactivateBlocked`, then `Deactivate` / `Resume` / `Pause` per
   the new state (as before).
 - **Constants:** none (Phaselock: Duration 120).

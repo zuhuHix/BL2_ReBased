@@ -33,15 +33,16 @@ Record the clean-room analysis, Maya class census (class names and counts only, 
    `bIncludeSelfAsTarget` / `AdditionalSkillTarget` / opinion scans and calling `AttributeToModify.ResolveContext`),
    recomputes `Modifier.Value` in place via `CalculateModifierValue`, re-adds active non-simple modifiers
    (`AdjustModifiers(1, false)`), clears the force flag, and advances `NextContextUpdateTime`.
-2. **Constraints and `CompoundExpressionEvaluator`:** `CalculateStateBasedOnConstraints` breaks immediately on
+2. **Constraints and `CompoundExpressionEvaluator`:** `CalculateStateBasedOnConstraints` stops immediately on
    `SKILL_Deactivated` and continues past `SKILL_Paused` so a later `Deactivated` overrides `Paused`;
-   `CompoundExpressionEvaluator` short-circuits `Or = 0` and `And = 1` (completing all 5 Maya constraint evaluators).
+   `CompoundExpressionEvaluator` short-circuits `Or = 0` and `And = 1` (complementing `NATIVE_ATTRIBUTES.md` and
+   `NATIVE_PHASELOCK_TARGETING.md` section 4 on `main`).
 3. **`Skill` lifecycle and `SkillEffectManager`:** documents exact script/native ordering (no native stack limit in
    `ActivateSkill`; kill skills refresh instigator skills before `Activate`; `DeactivateSkill` deactivates only the
    first matching non-Deactivated skill; `Deactivate` nulls modifiers and clears `SkillEffects`).
 4. **Maya tree census:** 31 tree skills (1 Action, 24 Passive, 4 Kill, 2 ActionAugment), 50 effect rows (31 `Self`, 18
-   `None`, 1 `Allies`, 0 `Enemies`/`All`/`Pets`), 34 constraints across 5 evaluator classes, 12 resolver classes, and
-   48 `BehaviorBase` subclasses prioritized by count.
+   `None`, 1 `Allies`, 0 `Enemies`/`All`/`Pets`), 34 constraints (36 evaluator instances across 5 evaluator classes),
+   12 resolver classes, and 51 distinct `BehaviorBase` subclasses prioritized by count.
 
 ## Verification and open items
 
@@ -53,3 +54,12 @@ Record the clean-room analysis, Maya class census (class names and counts only, 
   None` and `ClientConsoleCommand` when `SkillActivationActions` / `SkillDeactivationActions` are non-empty), while
   keeping `BehaviorKernel` provider registration and `SkillEffects` modifier application strict.
 - **No code changed**, so no runtime test or measured gate baseline moved.
+- **Review r1 (#846):** rebased onto current `origin/main` (`4995de804`); rewrote listing-style pseudocode in
+  `NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md` as own-words behavioral prose and dropped the deferred queue entry's
+  storage width; recorded the approved `2026-12-04-24` hub ruling as settled in sections 6 and 8; reconciled the timed
+  action-skill expiry rule with `NATIVE_ACTION_SKILL.md` section 12a (preserving constraint-derived state on missing
+  actor or blocked deactivation) and labeled fitted/layout-matched fields `UNVERIFIED`; removed the unmerged note
+  dependency in section 3.1; reconciled `51` distinct `BehaviorBase` subclasses and `36` evaluator instances across
+  `34` constraints while keeping section 5 strictly to class names and counts; moved `Skill.Refresh` preflight before
+  removing active modifiers (with a refusal-preservation test); and replaced static "verified"/"confirmed" wording with
+  "read from bytecode and native analysis".
