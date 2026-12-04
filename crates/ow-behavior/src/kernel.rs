@@ -403,6 +403,20 @@ impl Provider {
         }
     }
 
+    /// A kernel over no sequences for `definition`: nothing to fire, nothing waiting, no handlers. A caller that has to
+    /// move a running provider out of its `&mut` place for a while (ow-combat lends a running provider back to its
+    /// service so a raise can re-enter it) leaves this in that place and puts the provider back before the kernel's
+    /// frames use it again. Not a provider to run.
+    pub fn vacant(definition: ObjRef) -> Self {
+        Self::from_data(ProviderData {
+            path: String::new(),
+            definition,
+            sequences: Vec::new(),
+            values_decoded: false,
+            diagnostics: Vec::new(),
+        })
+    }
+
     // ---- handlers ------------------------------------------------------------------------------------------------
 
     /// Sets this provider's own handler for `class` (consulted before the VM's registry).

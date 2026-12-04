@@ -339,6 +339,8 @@ struct Reentry {
     death: ow_object::ids::ObjRef,
     /// When set, the toy handler raises without marking where its provider stood (an unmarked handler).
     unmarked: Rc<std::cell::Cell<bool>>,
+    /// When set, the toy handler lends its running provider back via [`lent`] (as `run_script_behavior` does).
+    lending: Rc<std::cell::Cell<bool>>,
     _dir: Dir,
 }
 
@@ -384,22 +386,37 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
         "Chain",
         "Late",
         "Down",
+        "Loop",
+        "Fail",
+        "ChainFail",
     ];
     // Chain (event 7) runs B1 (behavior 7), whose output link 0 runs B2 (behavior 8): a death sequence B1 -> B2.
     // Late (event 8) runs A1 (behavior 9), whose output link 0 runs A2 (behavior 10), the one that raises.
     // Down (event 9) runs D1 (behavior 11), which broadcasts Custom.
-    let mut death_behaviors =
-        behaviors(&["A", "B", "C", "P1", "P2", "P3", "P4", "B1", "B2", "A1", "A2", "D1"]);
+    // Loop (event 10) runs L1 (behavior 12), which raises Loop (runaway re-entry).
+    // Fail (event 11) runs X1 (behavior 13), which returns NotYet(NotRead).
+    // ChainFail (event 12) runs F1 (behavior 14) -> F2 (behavior 15), where F1 raises Fail then selects link 0.
+    let mut death_behaviors = behaviors(&[
+        "A", "B", "C", "P1", "P2", "P3", "P4", "B1", "B2", "A1", "A2", "D1", "L1", "X1", "F1", "F2",
+    ]);
     death_behaviors[7].links = (8, 1);
     death_behaviors[9].links = (10, 1);
+    death_behaviors[14].links = (15, 1);
     let mut death_links = links(8);
     death_links.push((8, 0, 0.0));
     death_links.push((9, -1, 0.0));
     death_links.push((10, 0, 0.0));
     death_links.push((11, -1, 0.0));
+    death_links.push((12, -1, 0.0));
+    death_links.push((13, -1, 0.0));
+    death_links.push((14, -1, 0.0));
+    death_links.push((15, 0, 0.0));
     let mut death_event_list = events(&death_events);
     death_event_list[8].links = (9, 1);
     death_event_list[9].links = (11, 1);
+    death_event_list[10].links = (12, 1);
+    death_event_list[11].links = (13, 1);
+    death_event_list[12].links = (14, 1);
     let death = Seq {
         name: "Death",
         enabled_on_spawn: Some(true),
@@ -491,12 +508,14 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
     .unwrap();
     let unmarked = Rc::new(std::cell::Cell::new(false));
     let unmarked_flag = Rc::clone(&unmarked);
+    let lending = Rc::new(std::cell::Cell::new(false));
+    let lending_flag = Rc::clone(&lending);
     let handler = Handler::run(move |vm: &mut Vm, p: &mut Provider, id: BehaviorId, event: &str| {
-        // A script behavior of the run marks where its provider stood before it raises (`run_script_behavior`); the
-        // toy handler does the same, unless `unmarked` is set.
+        // A script behavior of the run lends its provider via `lent` (`run_script_behavior`); the toy handler uses
+        // `marked` by default to keep exercising the deferral tripwire, or `lent` when `lending` is set.
         let len = p.trace.len();
         let at = |which: Which| (!unmarked_flag.get()).then_some((which, len));
-        let raise_at = |vm: &mut Vm, at: Option<(Which, usize)>, name: &str, broadcast: bool| -> Result<(), VmError> {
+        let raise_at = |vm: &mut Vm, p: &mut Provider, at: Option<(Which, usize)>, name: &str, broadcast: bool| -> Result<(), VmError> {
             let hook = crate::hit::with_state(vm, |s| s.on_behavior_event.clone())?.unwrap();
             let raised = BehaviorEvent {
                 pawn,
@@ -506,41 +525,40 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
                 broadcast,
             };
             match at {
+                Some((which, _)) if lending_flag.get() => lent(vm, pawn, which, p, |vm| hook(vm, &raised)),
                 Some((which, len)) => marked(vm, pawn, which, len, |vm| hook(vm, &raised)),
                 None => hook(vm, &raised),
             }
         };
-        let raise = |vm: &mut Vm, name: &str, broadcast: bool| -> Result<(), VmError> {
-            let hook = crate::hit::with_state(vm, |s| s.on_behavior_event.clone())?.unwrap();
-            let raised = BehaviorEvent {
-                pawn,
-                definition: if broadcast { None } else { Some(death_holder) },
-                killer: None,
-                name: name.into(),
-                broadcast,
-            };
-            hook(vm, &raised)
-        };
-        let _ = &raise;
         let death = at(Which::Death);
         match event {
-            "OnDeathNonGib" => raise_at(vm, death, "Custom", true)?,
+            "OnDeathNonGib" => raise_at(vm, p, death, "Custom", true)?,
             "E1" => {
-                raise_at(vm, death, "E2", false)?;
-                raise_at(vm, death, "E4", false)?;
+                raise_at(vm, p, death, "E2", false)?;
+                raise_at(vm, p, death, "E4", false)?;
             }
-            "E2" => raise_at(vm, death, "E3", false)?,
-            "OnBehaviorSequenceDisabled" => raise_at(vm, at(Which::Class), "Ping", true)?,
+            "E2" => raise_at(vm, p, death, "E3", false)?,
+            "OnBehaviorSequenceDisabled" => raise_at(vm, p, at(Which::Class), "Ping", true)?,
             // B1 broadcasts Custom, then selects its output link 0 (to B2).
             "Chain" if id.index == 7 => {
-                raise_at(vm, death, "Custom", true)?;
+                raise_at(vm, p, death, "Custom", true)?;
                 return Ok(vec![0]);
             }
             // A1 selects its output link 0 (to A2); A2, the last behavior, broadcasts Custom.
             "Late" if id.index == 9 => return Ok(vec![0]),
-            "Late" if id.index == 10 => raise_at(vm, death, "Custom", true)?,
-            "Up" => raise_at(vm, at(Which::Class), "Down", false)?,
-            "Down" => raise_at(vm, death, "Custom", true)?,
+            "Late" if id.index == 10 => raise_at(vm, p, death, "Custom", true)?,
+            "Up" => raise_at(vm, p, at(Which::Class), "Down", false)?,
+            "Down" => raise_at(vm, p, death, "Custom", true)?,
+            "Loop" => raise_at(vm, p, death, "Loop", false)?,
+            "Fail" => {
+                return Err(BehaviorError::Vm(
+                    NotYet::not_read("inner reentrant stop", "test").into(),
+                ));
+            }
+            "ChainFail" if id.index == 14 => {
+                raise_at(vm, p, death, "Fail", false)?;
+                return Ok(vec![0]);
+            }
             _ => {}
         }
         Ok(Vec::new())
@@ -551,6 +569,7 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
         pawn,
         death: death_holder,
         unmarked,
+        lending,
         _dir: Dir(dir),
     }
 }
@@ -590,6 +609,7 @@ fn settled(vm: &Vm, providers_made: usize) {
     );
     assert!(s.deferred.is_empty());
     assert_eq!(s.depth, 0);
+    assert_eq!(s.lent, 0);
 }
 
 #[test]
@@ -891,6 +911,355 @@ fn a_raise_on_a_provider_held_outside_every_raise_fails_at_once_naming_the_hold(
         "a failed raise leaves nothing deferred"
     );
     assert_eq!(service.borrow().depth, 0);
+}
+
+/// NATIVE_LINKS_5_13_14_TAIL.md section 5 (lane IMPL-MOUNT-DEATH-NOTIFY-REENTRANT): when a running provider's
+/// behavior lends it back via [`lent`] (as `run_script_behavior` does), a broadcast raised in the middle of a death
+/// sequence (`B1 -> B2`) runs inside the raise in the C++ order (`B1, C, K, B2`) in both `Off` and `Reference`, with
+/// no `NotYet` and no `ORDER_NOTE`.
+#[test]
+fn a_lent_broadcast_in_the_middle_of_a_death_sequence_runs_reentrantly_in_cxx_order() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut r = reentry_vm_in(mode);
+        r.lending.set(true);
+        raise_death(&mut r, "Chain");
+        assert_eq!(
+            behavior_lines(&r.vm),
+            [
+                "behavior Chain -> B1",
+                "behavior Custom -> C",
+                "behavior Custom -> K",
+                "behavior Chain -> B2",
+            ],
+            "{mode:?}"
+        );
+        assert!(!r.vm.log.iter().any(|l| l.starts_with(ORDER_NOTE)), "{mode:?}");
+        settled(&r.vm, 2);
+    }
+}
+
+/// Nested multi-event raises (`E1 -> E2 -> E3`, then `E4`), mutual re-entry across Death and Class providers
+/// (`Up -> Down -> Custom`), and `set_sequence` firing `OnBehaviorSequenceDisabled` -> `Ping` before clearing the
+/// enabled bit: with lending, all three run re-entrantly in C++ order in both modes, with no tripwire or note.
+#[test]
+fn lent_nested_and_mutual_reentry_and_sequence_step_match_cxx_order() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut r = reentry_vm_in(mode);
+        r.lending.set(true);
+        raise_death(&mut r, "E1");
+        assert_eq!(
+            behavior_lines(&r.vm),
+            [
+                "behavior E1 -> P1",
+                "behavior E2 -> P2",
+                "behavior E3 -> P3",
+                "behavior E4 -> P4",
+            ],
+            "{mode:?}"
+        );
+        assert!(!r.vm.log.iter().any(|l| l.starts_with(ORDER_NOTE)), "{mode:?}");
+        settled(&r.vm, 1);
+
+        let mut r = reentry_vm_in(mode);
+        r.lending.set(true);
+        let pawn = r.pawn;
+        as_raise(&mut r.vm, |vm| {
+            fire_or_defer(vm, pawn, Which::Class, None, "Up", &DetMap::new()).map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(
+            behavior_lines(&r.vm),
+            [
+                "behavior Down -> D1",
+                "behavior Custom -> C",
+                "behavior Up -> U",
+                "behavior Custom -> K",
+            ],
+            "{mode:?}"
+        );
+        assert!(!r.vm.log.iter().any(|l| l.starts_with(ORDER_NOTE)), "{mode:?}");
+        settled(&r.vm, 2);
+
+        // `set_sequence`: `OnBehaviorSequenceDisabled` broadcasts `Ping` while `Main` is still enabled, so `Q` runs
+        // before the bit is cleared (matching C++), and `Main` is disabled afterwards.
+        let mut r = reentry_vm_in(mode);
+        r.lending.set(true);
+        assert!(set_sequence(&mut r.vm, r.pawn, "Main", false).unwrap());
+        assert_eq!(
+            behavior_lines(&r.vm),
+            ["behavior OnBehaviorSequenceDisabled -> S", "behavior Ping -> Q"],
+            "{mode:?}"
+        );
+        assert!(
+            !r.vm.log.iter().any(|l| l.starts_with(SEQUENCE_DEFERRAL_NOTE)),
+            "{mode:?}"
+        );
+        assert!(
+            !providers(&r.vm).unwrap().borrow().held[&(r.pawn, Which::Class)]
+                .provider
+                .as_ref()
+                .unwrap()
+                .sequence_enabled("Main"),
+            "Main is disabled after the step"
+        );
+        settled(&r.vm, 2);
+    }
+}
+
+/// Runaway guard ([`REENTRY_LIMIT`]): an event that keeps re-entering its running provider fails cleanly at the limit
+/// (no stack overflow), leaves all providers restored and settled, and allows later raises to run normally.
+#[test]
+fn a_runaway_reentry_stops_at_reentry_limit_and_leaves_providers_settled() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut r = reentry_vm_in(mode);
+        r.lending.set(true);
+        let event = BehaviorEvent {
+            pawn: r.pawn,
+            definition: Some(r.death),
+            killer: None,
+            name: "Loop".into(),
+            broadcast: false,
+        };
+        let e = raise_behavior_event(&mut r.vm, &event).unwrap_err();
+        assert!(
+            error_text(&e).contains(&format!("more than {REENTRY_LIMIT} deep")),
+            "{mode:?}: {}",
+            error_text(&e)
+        );
+        settled(&r.vm, 1);
+        // Provider still works afterwards (its depth and work stack unwound cleanly).
+        raise_death(&mut r, "OnPlayDeathPizazz");
+        assert!(
+            behavior_lines(&r.vm).iter().any(|l| l == "behavior OnPlayDeathPizazz -> A"),
+            "{mode:?}"
+        );
+        settled(&r.vm, 1);
+    }
+}
+
+/// A `NotYet` raised inside a re-entrant event propagates cleanly, stops the outer sequence before later behaviors
+/// run (`F2` never runs), and leaves the provider settled and usable.
+#[test]
+fn a_not_yet_inside_a_reentrant_raise_unwinds_cleanly_without_running_later_behaviors() {
+    let mut r = reentry_vm_in(ParityMode::Off);
+    r.lending.set(true);
+    let event = BehaviorEvent {
+        pawn: r.pawn,
+        definition: Some(r.death),
+        killer: None,
+        name: "ChainFail".into(),
+        broadcast: false,
+    };
+    let e = raise_behavior_event(&mut r.vm, &event).unwrap_err();
+    assert!(
+        matches!(&e, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what == "inner reentrant stop"),
+        "{e:?}"
+    );
+    assert!(
+        !behavior_lines(&r.vm).iter().any(|l| l.contains("F2")),
+        "F2 must not run after inner NotYet: {:?}",
+        behavior_lines(&r.vm)
+    );
+    settled(&r.vm, 1);
+    // Provider still works afterwards.
+    raise_death(&mut r, "OnPlayDeathPizazz");
+    assert!(behavior_lines(&r.vm).iter().any(|l| l == "behavior OnPlayDeathPizazz -> A"));
+    settled(&r.vm, 1);
+}
+
+/// End-to-end test of the real `run_script_behavior` path (`lent` + `ow_behavior::kernel::natives::collect`):
+/// `OnKilledBy` runs a script behavior (`WillowGame.Behavior_Conditional` on the class provider / `run_script_behavior`
+/// on the death provider) whose `ApplyBehaviorToContext` broadcasts `MountDeathNotify` and calls the real
+/// `GearboxFramework.BehaviorKernel.ActivateBehaviorOutputLink(None, 0)` to continue to `After`, while
+/// `MountDeathNotify` itself selects its own output link on the death provider and runs on the class provider.
+/// Proves `lent` + `collect` nest cleanly and reproduce the exact C++ order in both `Off` and `Reference`.
+#[test]
+fn script_behavior_custom_event_reenters_running_provider_and_preserves_output_links() {
+    use ow_behavior::registry::{Handler, register};
+    use packages::{Seq, Spec, beh, ev, install, provider_package};
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        // Death provider:
+        //   OnKilledBy -> [0] CustomNotify (Behavior_ToyScript) --(link 0)--> [1] After (Behavior_ToyLeaf)
+        //   MountDeathNotify -> [2] InnerNotify (Behavior_ToyScript) --(link 0)--> [3] InnerLeaf (Behavior_ToyLeaf)
+        let death = Seq {
+            name: "Death",
+            enabled_on_spawn: Some(true),
+            events: vec![ev("OnKilledBy", (0, 1)), ev("MountDeathNotify", (2, 1))],
+            behaviors: vec![
+                beh("CustomNotify", "Behavior_ToyScript", (1, 1)),
+                beh("After", "Behavior_ToyLeaf", (0, 0)),
+                beh("InnerNotify", "Behavior_ToyScript", (3, 1)),
+                beh("InnerLeaf", "Behavior_ToyLeaf", (0, 0)),
+            ],
+            links: vec![
+                (0, -1, 0.0), // OnKilledBy -> CustomNotify
+                (1, 0, 0.0),  // CustomNotify link 0 -> After
+                (2, -1, 0.0), // MountDeathNotify -> InnerNotify
+                (3, 0, 0.0),  // InnerNotify link 0 -> InnerLeaf
+            ],
+            ..Seq::default()
+        };
+        let class = Seq {
+            name: "Main",
+            enabled_on_spawn: Some(true),
+            events: vec![ev("MountDeathNotify", (0, 1))],
+            behaviors: vec![beh("ClassMount", "Behavior_ToyLeaf", (0, 0))],
+            links: vec![(0, -1, 0.0)],
+            ..Seq::default()
+        };
+
+        // Synthetic WillowGame.upk declaring Behavior_ToyScript with a native ApplyBehaviorToContext (so
+        // `run_script_behavior` finds it via `vm.find_method`) and Behavior_ToyLeaf.
+        let mut wg = fixture::Toy {
+            t: ow_package::testkit::script::ScriptToy::new(&["Object"]),
+            root: 0,
+        };
+        let wg_core = wg.t.p.add_import("Core", "Package", 0, "Core");
+        let wg_obj = wg.t.p.add_import("Core", "Class", wg_core, "Object");
+        let beh_script = wg.cls("Behavior_ToyScript", wg_obj);
+        wg.native(
+            beh_script,
+            "ApplyBehaviorToContext",
+            &[
+                fixture::P("Object", "ContextObject", 0, wg_obj),
+                fixture::P("Object", "SelfObject", 0, wg_obj),
+            ],
+            None,
+        );
+        wg.cls("Behavior_ToyLeaf", wg_obj);
+
+        let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core, "Object");
+        let pawn_class = d.cls("ToyDeathPawn", object);
+        d.prop("Object", pawn_class, "AIClass", object);
+        d.prop("Object", pawn_class, "MyDeathDef", object);
+        let holder = d.cls("ToyHolder", object);
+        d.prop("Object", holder, "BehaviorProviderDefinition", object);
+
+        let mut files = install(&[
+            ("ToyDeath", provider_package(&Spec::new("ToyDeath", vec![death], vec![]))),
+            ("ToyClass", provider_package(&Spec::new("ToyClass", vec![class], vec![]))),
+        ]);
+        // Replace WillowGame.upk with our synthetic one holding Behavior_ToyScript + Behavior_ToyLeaf.
+        files.retain(|(name, _)| name != "WillowGame.upk");
+        files.push(("WillowGame.upk".into(), wg.build()));
+        files.push(("MountReentry.upk".into(), d.build()));
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-mount-reentry-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = Dir(dir.clone());
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
+        ow_vm::natives_core::register(&mut vm).unwrap();
+
+        // Declare GearboxFramework.BehaviorKernel.ActivateBehaviorOutputLink before registering the kernel pack so
+        // `ow_behavior::kernel::natives::Pack` binds the real collector native to it.
+        let obj_cls = vm.find_class("Core.Object").unwrap();
+        let bk_cls = vm
+            .space
+            .classes
+            .by_path("GearboxFramework.BehaviorKernel")
+            .unwrap_or_else(|| vm.space.classes.define("GearboxFramework.BehaviorKernel", Some(obj_cls), vec![]).unwrap());
+        let out_decl = ow_vm::api::FunctionDecl::native(
+            ow_core::ObjectPath::parse(ow_behavior::kernel::natives::OUTPUT_LINK).unwrap(),
+            "BehaviorKernel.ActivateBehaviorOutputLink(object,int)",
+        )
+        .with_owner(bk_cls)
+        .with_params(vec![
+            ow_object::layout::PropertyDecl::new(
+                vm.space.names.intern("KernelInfo"),
+                ow_object::layout::PropKind::Object { class: obj_cls },
+            ),
+            ow_object::layout::PropertyDecl::new(
+                vm.space.names.intern("OutputLinkId"),
+                ow_object::layout::PropKind::Int,
+            ),
+        ]);
+        let out_fn = vm.declare_function(out_decl).unwrap();
+        ow_behavior::kernel::natives::Pack.register(&mut vm).unwrap();
+        crate::hit::Pack.register(&mut vm).unwrap();
+        vm.add_service(Providers::default()).unwrap();
+        crate::hit::with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+        let pawn = make(&mut vm, "MountReentry.ToyDeathPawn");
+        let mut holders = Vec::new();
+        for provider in ["ToyClass", "ToyDeath"] {
+            let bpd = def(&mut vm, provider);
+            let h = make(&mut vm, "MountReentry.ToyHolder");
+            crate::hit::access::set(&mut vm, h, "BehaviorProviderDefinition", Value::Object(Some(bpd))).unwrap();
+            holders.push(h);
+        }
+        let (class_holder, death_holder) = (holders[0], holders[1]);
+        crate::hit::access::set(&mut vm, pawn, "AIClass", Value::Object(Some(class_holder))).unwrap();
+        crate::hit::access::set(&mut vm, pawn, "MyDeathDef", Value::Object(Some(death_holder))).unwrap();
+
+        // Wire `Behavior_ToyScript` through the exact `run_script_behavior` path `make_provider` uses for
+        // `Behavior_CustomEvent` and `Behavior_CompareBool`.
+        register(&mut vm, "WillowGame.Behavior_ToyLeaf", Handler::run(|_, _, _, _| Ok(Vec::new()))).unwrap();
+        register(
+            &mut vm,
+            "WillowGame.Behavior_ToyScript",
+            Handler::run(move |vm, p, id, _| {
+                run_script_behavior(vm, p, id, pawn, Which::Death).map_err(BehaviorError::Vm)
+            }),
+        )
+        .unwrap();
+
+        // Bind `Behavior_ToyScript.ApplyBehaviorToContext`: outer call broadcasts `MountDeathNotify` and selects link 0
+        // via the real `ActivateBehaviorOutputLink`; inner call selects link 0 without raising again.
+        let apply_fn = vm.find_function("WillowGame.Behavior_ToyScript.ApplyBehaviorToContext").unwrap();
+        let called_outer = Rc::new(std::cell::Cell::new(false));
+        let flag = Rc::clone(&called_outer);
+        vm.register_native_for(
+            apply_fn,
+            Rc::new(move |c| {
+                let is_outer = !flag.replace(true);
+                if is_outer {
+                    let hook = crate::hit::with_state(c.vm, |s| s.on_behavior_event.clone())?.unwrap();
+                    let ev = BehaviorEvent {
+                        pawn,
+                        definition: None,
+                        killer: None,
+                        name: "MountDeathNotify".into(),
+                        broadcast: true,
+                    };
+                    hook(c.vm, &ev)?;
+                }
+                c.vm.call(out_fn, None, vec![Value::Object(None), Value::Int(0)])?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let event = BehaviorEvent {
+            pawn,
+            definition: Some(death_holder),
+            killer: None,
+            name: "OnKilledBy".into(),
+            broadcast: false,
+        };
+        raise_behavior_event(&mut vm, &event).unwrap();
+        assert_eq!(
+            behavior_lines(&vm),
+            [
+                "behavior OnKilledBy -> CustomNotify",
+                "behavior MountDeathNotify -> InnerNotify",
+                "behavior MountDeathNotify -> InnerLeaf",
+                "behavior MountDeathNotify -> ClassMount",
+                "behavior OnKilledBy -> After",
+            ],
+            "{mode:?}"
+        );
+        assert!(!vm.log.iter().any(|l| l.starts_with(ORDER_NOTE)), "{mode:?}");
+        settled(&vm, 2);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

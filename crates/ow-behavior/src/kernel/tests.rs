@@ -1313,3 +1313,14 @@ fn the_object_payload_route_still_skips_other_targets() {
     assert_eq!(p.variables("S")[1].live, None);
     assert_eq!(p.event_trigger_count("OnSelectedTarget"), 1);
 }
+
+#[test]
+fn vacant_provider_has_no_sequences_and_keeps_definition() {
+    let mut env = Env::of(&rules());
+    let def = env.provider("ToyRules").definition();
+    let v = Provider::vacant(def);
+    assert_eq!(v.definition(), def);
+    assert!(v.path().is_empty());
+    assert!(v.sequence_names().is_empty());
+    assert!(v.trace.is_empty());
+}
