@@ -73,7 +73,7 @@ Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAW
 `SkeletalMeshComponent.DetachComponent`, `PreRemoveNotify`, `NotifyWeaponBoneControl`,
 `SetViewDistanceScaleWeaponZoomFactor`, `WillowPickup.InitializeRBPhysics`, `DestroyPickupParticles`), and proposes
 Hub rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved. UNVERIFIED in
-game. Decision 2026-12-04-NNN.
+game. Decision 2026-12-04-32.
 
 **ANALYST-STATUS-EFFECTS-APPLY-AND-PHASELOCK-GAPS (2026-12-04, pc-hummer, docs only, on
 docs/native-status-effects-apply-and-phaselock-gaps from main 8bda5b94, rebased onto 0c70b77e):** AI-assisted

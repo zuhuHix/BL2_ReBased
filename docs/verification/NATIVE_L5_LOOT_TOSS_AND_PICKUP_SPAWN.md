@@ -1,6 +1,6 @@
 # Link 5 loot toss and pickup spawn: toss open question 3 and DropLootOnDeath to WillowPickup (2026-12-04)
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (decision `2026-12-04-NNN`,
+AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (decision `2026-12-04-32`,
 placeholder pending hub numbering). Analyst only (docs only, 0 production code edits): **a separate implementer lane
 codes from this note alone** (clean room).
 
@@ -111,19 +111,15 @@ horizontal `(cos(Yaw), sin(Yaw), 0)`. On `WillowAIPawn` (including the L5 bullym
      `WillowAIPawn` inherits `Actor`'s `IWorldBody.GetWorldBodyRotation()`, `F` comes from `Actor.Rotation`.
    - The stock regular bullymong has an empty `ItemTossTargetActors`, so link 5 takes this branch.
 3. **With a target (`Target = GetClosestTossTarget()`):**
-   - **`ItemTossSpeed` property identity confirmed.** `WillowAIPawn`'s runtime field layout shifts uniformly by a small
-     fixed delta from the base class before `RBState` (independently verified against both `WillowAIPawn`'s interface
-     subobject initialization and `GetGameStageForSpawnedInventory`'s read of `GameStageForSpawnedInventory`), plus
-     the known 16-byte alignment and padding of `RBState` (`Actor.RigidBodyState`, also seen on `WillowPickup`). That
-     exact cumulative shift lands `ItemTossSpeed` directly before `ItemTossTargetActors`, matching the float divisor
-     read by `WillowAIPawn.GetItemTossVelocity` and the array read by `GetClosestTossTarget`. It is a plain scalar
-     `FloatProperty`, not an attribute.
+   - **`ItemTossSpeed` property identity confirmed (UNVERIFIED (fitted)).** Cross-checking against adjacent
+     `WillowAIPawn` fields (`GameStageForSpawnedInventory` and `ItemTossTargetActors`) confirms that the float divisor
+     read by `WillowAIPawn.GetItemTossVelocity` is `ItemTossSpeed`, directly preceding `ItemTossTargetActors`. It is a
+     plain scalar `FloatProperty`, not an attribute.
    - **Gravity `g`:** `WorldInfo.WorldGravityZ` when `WorldInfo` is non-None, else `-500.0`.
    - **Flight time:** `dist = sqrt((pawn.x - target.x)^2 + (pawn.y - target.y)^2 + (pawn.z - target.z)^2)`,
      `t = dist / ItemTossSpeed` (single precision).
-   - **Fallback vector when `(double)t < 0.0001` (closing open question 3):** returns the engine's shared zero-vector
-     global **`(0.0, 0.0, 0.0)`** (confirmed zero-initialized across all three float components, with 1,142 read
-     references and 0 write references across the executable).
+   - **Fallback vector when `(double)t < 0.0001` (closing open question 3):** returns the engine's read-only zero
+     vector **`(0.0, 0.0, 0.0)`** (all three components zero, never modified).
    - **Normal ballistic launch (`(double)t >= 0.0001`):**
      - `dx = target.x - pawn.x`, `dy = target.y - pawn.y`, `dz = target.z - pawn.z`;
      - `inv_t = 1.0 / t`, `horiz_sq = dx*dx + dy*dy`, `horiz_speed = sqrt(horiz_sq) * inv_t`;
@@ -521,7 +517,7 @@ native hook exists in those behaviors.
 
 ---
 
-## 5. Proposed Hub rulings (Off only, `Reference` unchanged, `UNVERIFIED`)
+## 5. Hub rulings (approved 2026-12-04; Off only, `Reference` unchanged, `UNVERIFIED`)
 
 Extending `2026-12-04-05` (and prior telemetry/at-rest rulings in `NATIVE_MISSION_TEXT_LIST.md`,
 `NATIVE_RECORD_MISSION_OBJECTIVE_CHANGED.md`, and `NATIVE_PICKUP_RB_MINIMAL.md`):
@@ -630,4 +626,4 @@ streams, and the name table unchanged.
    a dead bullymong without matching weapon socket takes the `false` fallback to `(0, 0, 0)`.
 4. **Attached-component render/scene detach:** the scene-manager virtual called when detaching a `PrimitiveComponent`
    with `bAttached == true` belongs to the render/scene layer (`LayerAbsent` in headless Off).
-5. **Hub rulings R1, R2, and R3** (section 5) await hub approval before implementation.
+5. **Hub rulings R1, R2, and R3** (section 5) were approved on 2026-12-04 (decision `2026-12-04-32`).
