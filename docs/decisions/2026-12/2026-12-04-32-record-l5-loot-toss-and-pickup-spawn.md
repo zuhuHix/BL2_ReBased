@@ -23,8 +23,8 @@ code, no dependency, and no bounds check changed.
     `WillowPlayerPawn` overrides it to return horizontal `(0, Yaw, 0)` where `Yaw` is `Controller.Rotation.Yaw` when
     `Controller` is non-None, else `RemoteViewYaw * 256`.
   - `WillowAIPawn.GetItemTossVelocity` uses `WillowAIPawn.GetClosestTossTarget()` (strictly closest non-None entry of
-    `ItemTossTargetActors`, ties to earlier index), confirms `ItemTossSpeed` by matching the base and 16-byte-aligned
-    `RBState` layout shifts, and returns the read-only zero vector `(0.0, 0.0, 0.0)` (1,142 reads, 0 writes) when
+    `ItemTossTargetActors`, ties to earlier index), confirms `ItemTossSpeed` (UNVERIFIED (fitted)), and returns the
+    zero vector `(0.0, 0.0, 0.0)` when
     `(double)flight_time < 0.0001`.
   - Traced `DropLootOnDeath` -> `DropFrom` -> `CreatePickup` -> `WillowPickup` setup end to end, reading
     `WillowLeviathanService.RecordItemSpawnedEventForAllPlayers` / `ForPlayer` (pure Leviathan telemetry),
@@ -36,7 +36,7 @@ code, no dependency, and no bounds check changed.
     (no-op on empty `WeaponPartBoneControllers`), `WillowWeapon.SetViewDistanceScaleWeaponZoomFactor`,
     `WillowPickup.InitializeRBPhysics` (dispatches to `Actor`'s `InitRBPhys`), and
     `WillowPickup.DestroyPickupParticles`, plus script `InitializeDropLifespan` and `SetPickupability`.
-- **Needs the hub:** rulings extending `2026-12-04-05` (Off only, `Reference` unchanged, UNVERIFIED):
+- **Hub rulings (approved 2026-12-04, extending `2026-12-04-05`):** (Off only, `Reference` unchanged, UNVERIFIED):
   - **R1:** pure telemetry no-op for `WillowLeviathanService.RecordItemSpawnedEventForAllPlayers` / `ForPlayer`;
   - **R2:** headless presentation no-ops (logged as harness inputs, `LayerAbsent` when off) for
     `WillowWeapon.PreRemoveNotify` and `WillowWeapon.SetViewDistanceScaleWeaponZoomFactor`;
