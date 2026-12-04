@@ -171,8 +171,9 @@ fn object_leaf_name(space: &ObjectSpace, o: ObjRef) -> Result<String, AttrError>
     Ok(space.names.text(name).into_owned())
 }
 
-/// Extracts the leaf `FName` from a path string such as `"GD_Siren_Skills.Motion.Converge"`,
-/// `"SkillDefinition'GD_Siren_Skills.Motion.Converge'"`, or `"Converge"`. Empty or `"None"` returns `None`.
+/// UNVERIFIED (fitted): extracts the leaf `FName` from `AssociatedSkillPathName` by unwrapping an optional
+/// `Class'...'` wrapper and taking the last `.` / `:` segment (e.g. `"GD_Siren_Skills.Motion.Converge"`,
+/// `"SkillDefinition'GD_Siren_Skills.Motion.Converge'"`, or `"Converge"`). Empty or `"None"` returns `None`.
 fn path_leaf_name(path: &str) -> Option<&str> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -406,6 +407,7 @@ pub(crate) fn skill_off(
     let target_name = if let Some(assoc) = scalar_object(space, resolver, "AssociatedSkill", WHO)? {
         object_leaf_name(space, assoc)?
     } else {
+        // UNVERIFIED (fitted): last-segment extraction and `Class'...'` unwrapping of `AssociatedSkillPathName`.
         let path = scalar_str(space, resolver, "AssociatedSkillPathName", WHO)?;
         let Some(leaf) = path_leaf_name(&path) else {
             return Ok(None);

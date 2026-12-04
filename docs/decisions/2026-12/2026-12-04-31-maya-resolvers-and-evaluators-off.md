@@ -4,8 +4,8 @@ AI-assisted (Antigravity). Lane IMPL-MAYA-RESOLVERS-AND-EVALUATORS, branched fro
 room: implemented from `docs/verification/NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` (PR #848, sections 3, 4, 5.2, and 5.3)
 alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA output. No real-game session was run.
 **Every rule is UNVERIFIED in the running game.** `ParityMode::Off` only; `ParityMode::Reference` is unchanged. Only
-`crates/ow-attr/` and `crates/ow-skills/` (plus this decision file) were modified; `crates/ow-combat/` and
-`crates/ow-cli/` are untouched.
+`crates/ow-attr/`, `crates/ow-skills/`, and `crates/ow-world/src/query.rs` (plus this decision file) were modified;
+`crates/ow-combat/` and `crates/ow-cli/` are untouched.
 
 - **What was decided**, in `crates/ow-attr/` (`api.rs`, `context_resolvers/maya.rs`, `actors.rs`, `pending.rs`,
   `mod.rs`):
@@ -16,8 +16,8 @@ alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA 
     `GlobalSkillManager` (refusing `NotPorted` when `GlobalSkillManager == None` on `ROLE_Authority`, returning `None`
     when non-authority), then scans `SkillEffectManager.ActiveSkills` from index 0 for the first matching
     `SkillInstigator == Controller` and case-insensitive `Definition.ObjectName` from `AssociatedSkill` (or the leaf
-    `FName` of `AssociatedSkillPathName` when `AssociatedSkill == None`) regardless of `SkillState`. `Reference` stays
-    `NotRead`.
+    `FName` of `AssociatedSkillPathName` when `AssociatedSkill == None`; last-segment extraction and `Class'...'`
+    unwrapping are `UNVERIFIED (fitted)`) regardless of `SkillState`. `Reference` stays `NotRead`.
   - **`WillowGame.WillowMindAttributeContextResolver` (section 3.2, Off):** `WillowGame.WillowMind` returns itself; any
     `Engine.Pawn` casts `Pawn.Controller` to `WillowGame.WillowMind` (never falling through to `Actor.Owner`); any
     other `Engine.Actor` recurses on `Actor.Owner` with cycle and depth (64) guards; else `None`. `Reference` keeps the
@@ -62,6 +62,27 @@ alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA 
   `crates/ow-skills/src/action_skill/evaluators_tests.rs`, and `crates/ow-skills/src/tree/tests.rs` covering every
   branch, short-circuiting order, residency and `array_dim != 1` validation, and `ParityMode::Reference` preservation.
 - **Verified:** synthetic unit tests, `cargo build --workspace`, `cargo test --workspace`, `tests/crate_edges_test.py`,
-  and `tools/leak_gate.py`. **Not verified:** everything in the running game (bl-sdk confirmation checks are listed in
-  `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 6).
+  `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py`. **Not verified:** everything in
+  the running game (bl-sdk confirmation checks are listed in `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 6).
 - **Sensitive files:** none.
+- **Review r1 (#853, 2026-12-04; rebased onto `origin/main` `0c70b77e0`):**
+  - **MED-1 (clean room, `crates/ow-skills/src/action_skill/evaluators.rs`):** removed the undocumented unbound
+    `GetVehicle` fallback and stock UE3 C++ symbol names from `pawn_get_vehicle`; `pawn_get_vehicle` calls `GetVehicle`
+    when it is script or a bound native and returns `NotYet { NotRead }` when unbound or undeclared. Updated vehicle
+    unit tests in `evaluators_tests.rs` and `action_skill/tests.rs` to bind synthetic `GetVehicle` handlers and test
+    the unbound `NotRead` refusal.
+  - **MED-2 (`crates/ow-world/src/query.rs`, `crates/ow-skills/src/tree.rs`):** added `QueryKind::StatusEffectsComponent`
+    and `QueryKind::CurrentProficiencySkillDefinition` (`QueryKind::of` + `layer()`) so `WorldQuery::engine_query`
+    recognizes both kinds and returns `NotYet { LayerAbsent }` when unregistered rather than `NotPorted`. Added
+    `ow_skills::tree::register_current_proficiency_skill_query` (wired from `ow_skills::tree::Pack::register`, which
+    `ow-cli`'s `slice_gate.rs` and `after_login_census.rs` register) backed by `Trees` /
+    `SkillTree::current_proficiency_skill` (still returning `NotRead` until the `PlayerSkillTree` is initialized with
+    proficiencies; worlds without `ow_skills::tree::Pack` receive `LayerAbsent`). `StatusEffectsComponent` remains open
+    (`LayerAbsent`) because no status-effects component layer is registered yet.
+  - **LOW-3 (`crates/ow-attr/src/context_resolvers/maya.rs`):** explicitly labeled `AssociatedSkillPathName`
+    last-segment extraction and `Class'...'` unwrapping as `UNVERIFIED (fitted)`.
+  - **LOW-4 (`crates/ow-skills/src/action_skill/evaluators.rs`):** removed the `Skill == None` early return in
+    `SkillExpressionEvaluator` so `ActiveSkills` is scanned literally per `#848` section 4.5, with unit test coverage.
+  - **LOW-5 (`crates/ow-skills/src/action_skill/evaluators.rs`):** changed `controller_world_info` to return
+    `NotYet { NotRead }` (instead of silent `false`) when the controller declares no `WorldInfo` and no `Actors`
+    service is installed, matching `ow-attr`, with unit test coverage.

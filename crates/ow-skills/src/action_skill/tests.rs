@@ -682,7 +682,15 @@ fn the_skill_evaluators_read_the_pawn_or_refuse_what_is_not_read() {
         matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
         "IsDead undeclared on toy pawn: {e:?}"
     );
-    // The vehicle test: on foot gives bNotInVehicle; an Engine.Vehicle without IsAttachedRiderSeat is NotRead.
+    // The vehicle test: bind synthetic GetVehicle (plain pawn -> None, Engine.Vehicle -> this); on foot gives
+    // bNotInVehicle; an Engine.Vehicle without IsAttachedRiderSeat is NotRead.
+    let obj_prop = PropKind::Object {
+        class: v.vm.space.classes.by_path("Core.Object").unwrap(),
+    };
+    declare(&mut v.vm, "Engine.Pawn.GetVehicle", vec![], Some(obj_prop.clone()));
+    declare(&mut v.vm, "Engine.Vehicle.GetVehicle", vec![], Some(obj_prop));
+    ow_combat::hit::bind_fn(&mut v.vm, "Engine.Pawn.GetVehicle", |_| Ok(Value::Object(None))).unwrap();
+    ow_combat::hit::bind_fn(&mut v.vm, "Engine.Vehicle.GetVehicle", |c| Ok(Value::Object(c.this))).unwrap();
     let vehicle = v.vm.instantiate(vehicle_c, "Vehicle").unwrap();
     set(&mut v.vm, vehicle, "bNotInVehicle", Value::Bool(true));
     let id = f(&mut v.vm, NATIVE_PATHS[6]);

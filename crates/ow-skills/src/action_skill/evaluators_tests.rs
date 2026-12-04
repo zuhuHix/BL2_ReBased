@@ -196,6 +196,8 @@ fn eval_world(mode: ParityMode) -> EvalWorld {
     for m in ["IsAliveAndWell", "IsInjured", "IsDead"] {
         declare_fn(&mut vm, &format!("WillowGame.WillowPawn.{m}"), vec![], Some(PropKind::Bool));
     }
+    declare_fn(&mut vm, "Engine.Pawn.GetVehicle", vec![], Some(obj.clone()));
+    declare_fn(&mut vm, "Engine.Vehicle.GetVehicle", vec![], Some(obj.clone()));
     declare_fn(
         &mut vm,
         "WillowGame.ToyPassengerSeat.IsAttachedRiderSeat",
@@ -382,6 +384,17 @@ fn health_state_off_handles_zero_flags_short_circuit_or_and_non_wpc() {
 #[test]
 fn vehicle_passenger_off_distinguishes_on_foot_driver_passenger_and_attached_rider() {
     let mut e = eval_world(ParityMode::Off);
+    let eval = e.vm.instantiate(e.vehicle_eval_c, "VehEval").unwrap();
+    let path = NATIVE_PATHS[6];
+
+    // MED-1: an unbound native `GetVehicle` refuses with `NotYet { NotRead }` (no undocumented fallback).
+    set(&mut e.vm, eval, "bNotInVehicle", Value::Bool(true));
+    let err = call_eval(&mut e.vm, path, eval, Some(e.wpc)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(n) if n.missing == Missing::NotRead));
+
+    // Bind synthetic GetVehicle methods for plain pawn (None) and vehicle (this), plus seat IsAttachedRiderSeat.
+    ow_combat::hit::bind_fn(&mut e.vm, "Engine.Pawn.GetVehicle", |_| Ok(Value::Object(None))).unwrap();
+    ow_combat::hit::bind_fn(&mut e.vm, "Engine.Vehicle.GetVehicle", |c| Ok(Value::Object(c.this))).unwrap();
     ow_combat::hit::bind_fn(&mut e.vm, "WillowGame.ToyPassengerSeat.IsAttachedRiderSeat", |_| {
         Ok(Value::Bool(false))
     })
@@ -390,9 +403,6 @@ fn vehicle_passenger_off_distinguishes_on_foot_driver_passenger_and_attached_rid
         Ok(Value::Bool(true))
     })
     .unwrap();
-
-    let eval = e.vm.instantiate(e.vehicle_eval_c, "VehEval").unwrap();
-    let path = NATIVE_PATHS[6];
 
     let configure = |vm: &mut Vm, not_in: bool, driver: bool, passenger: bool, attached: bool| {
         set(vm, eval, "bNotInVehicle", Value::Bool(not_in));
@@ -638,12 +648,70 @@ fn skill_expression_off_covers_active_paused_deactivated_under_both_run_states_a
     set(&mut e.vm, eval, "SkillState", Value::Byte(2));
     assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.wpc)).unwrap(), false);
 
+    // LOW-4: Skill == None scans ActiveSkills literally (matches a non-Deactivated skill whose Definition == None).
+    let s_none_def = e.vm.instantiate(e.skill_c, "S_NoneDef").unwrap();
+    set(&mut e.vm, s_none_def, "Definition", Value::Object(None));
+    set(&mut e.vm, s_none_def, "SkillInstigator", Value::Object(Some(e.wpc)));
+    set(&mut e.vm, s_none_def, "SkillState", Value::Byte(SkillState::Active.byte()));
+    set(&mut e.vm, eval, "Skill", Value::Object(None));
+    set(&mut e.vm, e.manager, "ActiveSkills", Value::array(vec![Value::Object(Some(s_active))]));
+    set(&mut e.vm, eval, "SkillState", Value::Byte(0));
+    assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.wpc)).unwrap(), false);
+    set(&mut e.vm, eval, "SkillState", Value::Byte(1));
+    assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.wpc)).unwrap(), true);
+    set(
+        &mut e.vm,
+        e.manager,
+        "ActiveSkills",
+        Value::array(vec![Value::Object(Some(s_active)), Value::Object(Some(s_none_def))]),
+    );
+    set(&mut e.vm, eval, "SkillState", Value::Byte(0));
+    assert_eq!(
+        call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.wpc)).unwrap(),
+        true,
+        "Skill == None matches an Active skill with Definition == None"
+    );
+    set(&mut e.vm, eval, "SkillState", Value::Byte(1));
+    assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.wpc)).unwrap(), false);
+    set(&mut e.vm, eval, "Skill", Value::Object(Some(e.skill_def_a)));
+
     // Missing controller / non-actor / non-WillowGameInfo -> always false (even under ESS_NotRunning).
     set(&mut e.vm, eval, "SkillState", Value::Byte(1));
     assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, None).unwrap(), false);
     assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.thing)).unwrap(), false);
     set(&mut e.vm, e.world_info, "Game", Value::Object(Some(e.plain_game)));
     assert_eq!(call_eval(&mut e.vm, SKILL_EXPRESSION_PATH, eval, Some(e.wpc)).unwrap(), false);
+
+    // LOW-5: Controller whose class declares no WorldInfo and with no Actors service -> NotYet { NotRead }.
+    {
+        let mut fx = Fx::new();
+        let obj = PropKind::Object { class: fx.object };
+        let byte = PropKind::Byte { enum_: None };
+        let ctrl_no_wi_c = fx.define("Engine.Controller", None, vec![]);
+        let eval_c = fx.define(
+            "WillowGame.SkillExpressionEvaluator",
+            None,
+            vec![("Skill", obj.clone()), ("SkillState", byte)],
+        );
+        let ctrl_no_wi = fx.obj("Engine.Controller", "CtrlNoWI");
+        let eval_no_wi = fx.obj("WillowGame.SkillExpressionEvaluator", "EvalNoWI");
+        let space = std::mem::take(&mut fx.w.space);
+        let mut vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let _ = (ctrl_no_wi_c, eval_c);
+        declare_fn(&mut vm, SKILL_EXPRESSION_PATH, vec![obj], Some(PropKind::Bool));
+        Pack.register(&mut vm).unwrap();
+        let before_writes = vm.space.heap.committed_writes();
+        let before_loads = vm.defs.load_transitions();
+        let err = call_eval(&mut vm, SKILL_EXPRESSION_PATH, eval_no_wi, Some(ctrl_no_wi)).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), before_writes);
+        assert_eq!(vm.defs.load_transitions(), before_loads);
+    }
 
     // Reference mode: stays unbound!
     let mut r = eval_world(ParityMode::Reference);

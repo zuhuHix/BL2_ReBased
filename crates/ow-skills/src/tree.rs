@@ -846,6 +846,7 @@ impl NativePack for Pack {
     fn register(&self, vm: &mut Vm) -> Result<(), VmError> {
         install(vm)?;
         register_player_skill_query(vm)?;
+        register_current_proficiency_skill_query(vm)?;
         let [init, upgrade, set, spent, action, trained] = NATIVE_PATHS;
         bind(
             vm,
@@ -987,6 +988,51 @@ pub fn register_player_skill_query(vm: &mut Vm) -> Result<(), VmError> {
         .into())
     });
     q.register(QueryKind::PlayerSkill, handler)
+}
+
+/// Registers the `EngineQuery::CurrentProficiencySkillDefinition` handler on the VM's [`WorldQuery`] service (when
+/// present), backed by [`Trees`] and [`SkillTree::current_proficiency_skill`] (`#848` section 3.4, decision
+/// `2026-12-04-31`, **UNVERIFIED** in the running game). Read-only, load-free:
+/// - returns `Ok(Some(def))` for the first trained `SKILL_TYPE_Proficiency` skill in `source`'s tree;
+/// - returns `Ok(None)` when `source`'s tree has proficiencies loaded and none is trained (`grade == 0`);
+/// - refuses with `NotYet { NotRead }` when `source` was never initialized in [`Trees`] or was initialized without
+///   proficiency definitions (`proficiencies_read == false`).
+pub fn register_current_proficiency_skill_query(vm: &mut Vm) -> Result<(), VmError> {
+    use ow_attr::api::{AttrError, EngineQuery};
+    use ow_world::query::{QueryFn, QueryKind, WorldQuery};
+    let Some(q) = vm.service::<WorldQuery>() else {
+        return Ok(());
+    };
+    let trees = install(vm)?;
+    let mut q = q
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::query::WorldQuery"))?;
+    if q.has_handler(QueryKind::CurrentProficiencySkillDefinition) {
+        return Ok(());
+    }
+    let handler: QueryFn = Rc::new(move |query, source, _w| {
+        if !matches!(query, EngineQuery::CurrentProficiencySkillDefinition) {
+            return Err(AttrError::World(format!(
+                "CurrentProficiencySkillDefinition handler received unexpected query {query:?}"
+            )));
+        }
+        let trees = trees.try_borrow().map_err(|_| {
+            AttrError::World("CurrentProficiencySkillDefinition: ow_skills::tree::Trees is borrowed".into())
+        })?;
+        let Some(tree) = trees.get(source) else {
+            return Err(NotYet::not_read(
+                "CurrentProficiencySkillDefinition on a PlayerSkillTree that was never initialized",
+                RECORD,
+            )
+            .into());
+        };
+        match tree.current_proficiency_skill() {
+            Ok(opt) => Ok(opt),
+            Err(SkillError::NotYet(n)) => Err(AttrError::NotYet(n)),
+            Err(other) => Err(AttrError::World(other.to_string())),
+        }
+    });
+    q.register(QueryKind::CurrentProficiencySkillDefinition, handler)
 }
 
 /// Every entry of the static-array field `name` of the struct value `v` (a static-array field takes `array_dim`

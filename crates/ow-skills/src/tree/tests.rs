@@ -588,3 +588,88 @@ fn current_proficiency_skill_returns_first_trained_proficiency_or_refuses_when_u
     tree.set_grade(&mut cx, p1, 1).unwrap();
     assert_eq!(tree.current_proficiency_skill().unwrap(), Some(p1), "first in tree order wins");
 }
+
+#[test]
+fn current_proficiency_skill_query_routes_through_world_query_engine_query() {
+    use ow_attr::api::{AttrError, AttrWorld, EngineQuery};
+    use ow_vm::api::NativePack;
+    use ow_world::query::{QueryKind, install as install_query};
+
+    let mut t = build();
+    let p1 = t.fx.skill("Pkg.Prof1", "P1", "SKILL_TYPE_Proficiency", 5);
+    let p2 = t.fx.skill("Pkg.Prof2", "P2", "SKILL_TYPE_Proficiency", 5);
+    let def = {
+        let mut cx = t.fx.cx();
+        read_tree(&mut cx, t.tree).unwrap()
+    };
+    let unread_tree = {
+        let mut cx = t.fx.cx();
+        SkillTree::initialize(&mut cx, def.clone(), None).unwrap()
+    };
+    let mut trained_tree = {
+        let mut cx = t.fx.cx();
+        SkillTree::initialize(&mut cx, def, Some(&[p1, p2])).unwrap()
+    };
+
+    let tree_obj = t.fx.obj("Core.Object", "PlayerSkillTree_0");
+    let space = std::mem::take(&mut t.fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let q = install_query(&mut vm).unwrap();
+    // Before Pack::register -> WorldQuery recognizes the kind and returns LayerAbsent.
+    assert!(matches!(
+        vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj),
+        Err(AttrError::NotYet(ref n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
+
+    Pack.register(&mut vm).unwrap();
+    assert!(q.borrow().has_handler(QueryKind::CurrentProficiencySkillDefinition));
+
+    // Uninitialized tree -> NotRead.
+    assert!(matches!(
+        vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj),
+        Err(AttrError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+
+    // Tree initialized without proficiencies -> NotRead.
+    let trees = install(&mut vm).unwrap();
+    trees.borrow_mut().put(tree_obj, unread_tree);
+    assert!(matches!(
+        vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj),
+        Err(AttrError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+
+    // Tree with proficiencies, none trained -> Ok(None).
+    trees.borrow_mut().put(tree_obj, trained_tree.clone());
+    assert_eq!(
+        vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj)
+            .unwrap(),
+        None
+    );
+
+    // Trained p2 -> Ok(Some(p2)); then trained p1 -> Ok(Some(p1)) (first in tree order wins).
+    {
+        let mut cx = EvalCx::new(&mut vm);
+        trained_tree.set_grade(&mut cx, p2, 2).unwrap();
+    }
+    trees.borrow_mut().put(tree_obj, trained_tree.clone());
+    assert_eq!(
+        vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj)
+            .unwrap(),
+        Some(p2)
+    );
+    {
+        let mut cx = EvalCx::new(&mut vm);
+        trained_tree.set_grade(&mut cx, p1, 1).unwrap();
+    }
+    trees.borrow_mut().put(tree_obj, trained_tree);
+    assert_eq!(
+        vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj)
+            .unwrap(),
+        Some(p1)
+    );
+}

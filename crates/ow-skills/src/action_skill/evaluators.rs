@@ -39,7 +39,6 @@ const WILLOW_WEAPON: &str = "WillowGame.WillowWeapon";
 const WILLOW_GAME_INFO: &str = "WillowGame.WillowGameInfo";
 const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
 const WILLOW_VEHICLE_BASE: &str = "WillowGame.WillowVehicleBase";
-const ENGINE_VEHICLE: &str = "Engine.Vehicle";
 const ENGINE_CONTROLLER: &str = "Engine.Controller";
 const ENGINE_PAWN: &str = "Engine.Pawn";
 
@@ -317,23 +316,24 @@ pub(crate) fn health_state_off(c: &mut NativeCall<'_>) -> Result<Value, VmError>
 // Section 4.3: VehiclePassengerExpressionEvaluator.Evaluate (Off)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `Pawn.GetVehicle()` virtual helper: invokes a bound/script `GetVehicle()` when present; otherwise follows stock
-/// UE3 `APawn::GetVehicle()` (`NULL`) / `AVehicle::GetVehicle()` (`this` for `Engine.Vehicle`).
+/// `Pawn.GetVehicle()` virtual helper (section 4.3, UNVERIFIED): calls `GetVehicle()` when it is script or a bound
+/// native; refuses with `NotYet { NotRead }` when unbound or undeclared.
 fn pawn_get_vehicle(vm: &mut Vm, pawn: ObjRef, who: &str) -> Result<Option<ObjRef>, VmError> {
-    if let Some(f) = callable_method(vm, pawn, "GetVehicle")? {
-        return match vm.call(f, Some(pawn), vec![])?.ret {
-            Value::Object(o) | Value::Interface(o) => Ok(o),
-            Value::None => Ok(None),
-            other => Err(script_error(
-                who,
-                format!("GetVehicle returned {}, expected an object reference", other.kind_name()),
-            )),
-        };
-    }
-    if is_a_checked(vm, pawn, ENGINE_VEHICLE, who)? {
-        Ok(Some(pawn))
-    } else {
-        Ok(None)
+    let Some(f) = callable_method(vm, pawn, "GetVehicle")? else {
+        let cls = ow_attr::eval::class_path(&vm.space, pawn);
+        return Err(NotYet::not_read(
+            format!("{who}: GetVehicle on {cls} (no bound implementation)"),
+            RECORD_MAYA,
+        )
+        .into());
+    };
+    match vm.call(f, Some(pawn), vec![])?.ret {
+        Value::Object(o) | Value::Interface(o) => Ok(o),
+        Value::None => Ok(None),
+        other => Err(script_error(
+            who,
+            format!("GetVehicle returned {}, expected an object reference", other.kind_name()),
+        )),
     }
 }
 
@@ -474,13 +474,13 @@ fn posture_state_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Strict `SkillEffectManager.IsSkillActive(Controller, SkillDefinition)` scan with residency & `array_dim == 1`
-/// checks: returns `true` iff any non-None `Skill` has `Definition == Some(def)`, `SkillInstigator == Some(ctrl)`,
+/// checks: returns `true` iff any non-None `Skill` has `Definition == skill_def`, `SkillInstigator == Some(ctrl)`,
 /// and `SkillState != SKILL_Deactivated` (so both `Active` and `Paused` count as running).
 fn is_skill_active_strict(
     vm: &Vm,
     manager: ObjRef,
     ctrl: ObjRef,
-    skill_def: ObjRef,
+    skill_def: Option<ObjRef>,
     who: &str,
 ) -> Result<bool, VmError> {
     require_resident(vm, manager, who, "SkillEffectManager")?;
@@ -513,7 +513,7 @@ fn is_skill_active_strict(
         let def = scalar_object(vm, skill, "Definition", who)?;
         let inst = scalar_object(vm, skill, "SkillInstigator", who)?;
         let state = scalar_byte(vm, skill, "SkillState", who)?;
-        if def == Some(skill_def) && inst == Some(ctrl) && state != SkillState::Deactivated.byte() {
+        if def == skill_def && inst == Some(ctrl) && state != SkillState::Deactivated.byte() {
             return Ok(true);
         }
     }
@@ -521,7 +521,8 @@ fn is_skill_active_strict(
 }
 
 /// Resolves `WorldInfo` for `ctrl`: reads `ctrl.WorldInfo` when declared on `ctrl`'s class, else falls back to the
-/// world's `Actors` service `world_info()`.
+/// world's `Actors` service `world_info()`. Refuses with `NotYet { NotRead }` when `ctrl` declares no `WorldInfo` and
+/// no `Actors` service is installed (matching `ow-attr`).
 fn controller_world_info(vm: &Vm, ctrl: ObjRef, who: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(ctrl)?.class;
     if vm.space.prop(class, "WorldInfo").is_some() {
@@ -534,7 +535,14 @@ fn controller_world_info(vm: &Vm, ctrl: ObjRef, who: &str) -> Result<Option<ObjR
             .world_info();
         return Ok(wi);
     }
-    Ok(None)
+    Err(NotYet::not_read(
+        format!(
+            "{who}: {} declares no WorldInfo and no Actors service is installed",
+            ow_attr::eval::class_path(&vm.space, ctrl)
+        ),
+        RECORD_MAYA,
+    )
+    .into())
 }
 
 /// `WillowGame.SkillExpressionEvaluator.Evaluate(Context)` in `ParityMode::Off` (section 4.5, UNVERIFIED):
@@ -586,10 +594,7 @@ fn skill_expression_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(manager) = super::manager::get_skill_manager(c.vm, game)? else {
         return Ok(Value::Bool(false));
     };
-    let is_running = match skill_def {
-        Some(def) => is_skill_active_strict(c.vm, manager, ctrl, def, WHO)?,
-        None => false,
-    };
+    let is_running = is_skill_active_strict(c.vm, manager, ctrl, skill_def, WHO)?;
     let holds = if skill_state == 0 {
         is_running
     } else {
