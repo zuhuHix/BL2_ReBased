@@ -852,3 +852,54 @@ fn combat_world_queries_walk_controller_list_and_skip_ai_mind() {
         "ControllerPool skips AI mind (not a PlayerController) even for its mapped health resource"
     );
 }
+
+/// Lane IMPL-COMBAT-INVENTORY-ITERATORS (decision 2026-12-04-28): the Off combat world binds both
+/// `Engine.InventoryManager.InventoryActors` and `WillowGame.WillowInventoryManager.ItemActors` (and stays idempotent
+/// when `ow_inventory::manager::register_iterators` runs again), while `ParityMode::Reference` leaves both unbound.
+#[test]
+fn combat_world_binds_inventory_iterators_in_off_only() {
+    use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
+    const NATIVE_ITERATOR: u32 = 0x400 | 0x20000 | 0x4;
+
+    let build_pkg = |with_actor: bool, class_name: &str, fn_name: &str, out_name: &str| -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
+        let object = t.class("Object", 0);
+        if with_actor {
+            t.class("Actor", object);
+        }
+        let mgr = t.class(class_name, object);
+        let params = vec![
+            Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+            Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", out_name) },
+            Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+        ];
+        t.function(mgr, fn_name, &params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, fn_name), |_| None);
+        t.build()
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-inv-iter-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), build_pkg(true, "InventoryManager", "InventoryActors", "Inv")).unwrap();
+        std::fs::write(dir.join("WillowGame.upk"), build_pkg(false, "WillowInventoryManager", "ItemActors", "Item"))
+            .unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let inv_fn = w.vm.find_function(ow_inventory::manager::inventory_actors::INVENTORY_ACTORS).unwrap();
+        let item_fn = w.vm.find_function(ow_inventory::manager::ITEM_ACTORS).unwrap();
+        assert_eq!(w.vm.iterator_for(inv_fn).is_some(), off, "InventoryActors in {mode:?}");
+        assert_eq!(w.vm.iterator_for(item_fn).is_some(), off, "ItemActors in {mode:?}");
+        // Re-running register_iterators (as ow_inventory::manager::Pack does) succeeds cleanly in both modes.
+        ow_inventory::manager::register_iterators(&mut w.vm).unwrap();
+        assert_eq!(w.vm.iterator_for(inv_fn).is_some(), off, "InventoryActors after re-register in {mode:?}");
+        assert_eq!(w.vm.iterator_for(item_fn).is_some(), off, "ItemActors after re-register in {mode:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
