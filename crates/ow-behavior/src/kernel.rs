@@ -621,10 +621,20 @@ impl Provider {
         vm: &mut Vm,
         body: impl FnOnce(&mut Self, &mut Vm) -> Result<T, BehaviorError>,
     ) -> Result<T, BehaviorError> {
-        let guard = self.enter();
-        let result = body(self, vm);
-        self.leave(guard);
-        result
+        // RAII guard: unwinds restore `depth` and `run` on panic as well as normal return (review r1 of #826).
+        struct CallGuard<'a> {
+            provider: &'a mut Provider,
+            nested: bool,
+            saved: RunInfo,
+        }
+        impl Drop for CallGuard<'_> {
+            fn drop(&mut self) {
+                self.provider.leave((self.nested, std::mem::take(&mut self.saved)));
+            }
+        }
+        let (nested, saved) = self.enter();
+        let guard = CallGuard { provider: self, nested, saved };
+        body(guard.provider, vm)
     }
 
     // ---- enabling ---------------------------------------------------------------------------------------------------
@@ -1393,14 +1403,21 @@ impl Provider {
     }
 
     /// Runs the work above `base` until none is left (module documentation, "Depth-first without recursion"). An
-    /// error drops the rest of that work, as the C++ exception unwinds its recursion.
+    /// error or panic unwind drops the rest of that work, as the C++ exception unwinds its recursion.
     fn drain(&mut self, vm: &mut Vm, base: usize) -> Result<(), BehaviorError> {
-        while self.work.len() > base {
-            let item = self.work.pop().expect("work above base");
-            if let Err(e) = self.step(vm, item) {
-                self.work.truncate(base);
-                return Err(e);
+        struct WorkGuard<'a> {
+            provider: &'a mut Provider,
+            base: usize,
+        }
+        impl Drop for WorkGuard<'_> {
+            fn drop(&mut self) {
+                self.provider.work.truncate(self.base);
             }
+        }
+        let guard = WorkGuard { provider: self, base };
+        while guard.provider.work.len() > base {
+            let item = guard.provider.work.pop().expect("work above base");
+            guard.provider.step(vm, item)?;
         }
         Ok(())
     }

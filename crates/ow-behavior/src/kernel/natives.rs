@@ -254,9 +254,34 @@ impl NativePack for Pack {
 /// (`ActivateBehaviorOutputLink`, in call order, duplicates kept). Runs nest: an inner behavior's links are its own.
 /// `NotYet { LayerAbsent }` without [`Pack`].
 pub fn collect<T>(vm: &mut Vm, run: impl FnOnce(&mut Vm) -> T) -> Result<(T, Vec<i32>), VmError> {
+    struct FrameGuard {
+        k: Rc<RefCell<Kernel>>,
+        depth: usize,
+        disarmed: bool,
+    }
+    impl Drop for FrameGuard {
+        fn drop(&mut self) {
+            if !self.disarmed
+                && let Ok(mut state) = self.k.try_borrow_mut()
+            {
+                state.frames.truncate(self.depth);
+            }
+        }
+    }
     let k = kernel(vm)?;
-    borrow(&k)?.frames.push(Vec::new());
+    let depth = {
+        let mut state = borrow(&k)?;
+        let d = state.frames.len();
+        state.frames.push(Vec::new());
+        d
+    };
+    let mut guard = FrameGuard {
+        k: Rc::clone(&k),
+        depth,
+        disarmed: false,
+    };
     let value = run(vm);
+    guard.disarmed = true;
     let ids = borrow(&k)?.frames.pop().unwrap_or_default();
     Ok((value, ids))
 }

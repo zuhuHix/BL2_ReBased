@@ -46,6 +46,25 @@ decision `2026-11-16-54`, and the C++ reference (`src/combat_run.cpp`) alone; th
     - `script_behavior_custom_event_reenters_running_provider_and_preserves_output_links` (end-to-end
       `run_script_behavior` + `lent` + `ActivateBehaviorOutputLink` nested `collect` frames in both modes);
     - all existing non-lending deferral and tripwire tests preserved unchanged.
+- **Review r1 (#826, 2026-12-04):**
+  - **Active-call tracking (`crates/ow-combat/src/run.rs`):** added `Held.active: u32` (tracked in `with_provider`
+    independently of whether `provider` is lent back) and tagged `Providers.marks` entries with `active`, so
+    `held_mark` checks `h.active > 0` and still marks a queued Class share behind a deferred Death share as
+    `Mark::Held` when Class is lent. Added `a_lending_class_handler_entering_a_non_lending_death_handler_still_trips_order_tripwire`
+    in both `Off` and `Reference`.
+  - **Panic/unwind RAII guards (`crates/ow-combat/src/run.rs`, `crates/ow-behavior/src/kernel.rs`,
+    `crates/ow-behavior/src/kernel/natives.rs`):** added RAII `Drop` guards for `lent`, `marked`, `with_provider`,
+    `as_raise`, `Provider::call`, `Provider::drain`, and `ow_behavior::kernel::natives::collect`, so a caught panic
+    during nested re-entry restores the real `Provider` (never dropping it or leaving the slot `None`) and unwinds all
+    bookkeeping/kernel/collector frames cleanly. Added `a_caught_panic_during_nested_reentry_restores_provider_and_collector_frames`.
+  - **`set_sequence` partial-write marking (`crates/ow-combat/src/run.rs`):** snapshots `WriteMark`, held sequence
+    enabled bits, and hit events before `as_raise`, and in `Off` wraps any escaping `NotYet` with
+    `after_partial_writes` when a sequence bit, heap/load/draw counter, or event write already committed (preserving
+    committed state and original `Missing` kind so `Run::apply` latches its sticky stop). Added
+    `set_sequence_marks_not_yet_after_committed_bit_or_callback_write_and_stops_run`.
+  - **Collector test (`crates/ow-combat/src/run/tests.rs`):** outer `ApplyBehaviorToContext` selects link `0` before
+    the nested `MountDeathNotify` raise (with decoy link `1`), inner selects distinct link `1` (with decoy link `0`),
+    asserting exact execution order.
 - **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
   `tools/decisions_index.py` (counts in the lane hand-back).
 - **Not verified:** every rule remains UNVERIFIED in the running game; installed `--slice-gate` links 3 and 5 need
