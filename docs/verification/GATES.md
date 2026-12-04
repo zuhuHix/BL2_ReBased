@@ -77,7 +77,7 @@ the death roll's engine queries and `ClearDenStats()`** and stops at section 5's
 (1/2); **link 4 (`enemy_attacks_maya`) now passes (2/2, ok)**; link 5 is blocked by 3; **link 13 (`go_down`) passes
 `cash:3000` (1/4) and moves past `AdjustDamage` stage 3 on its first melee swing**, stopping at #822's stage 15
 `EnableProtectionTimer` `NotRead` before Maya goes down; link 14 is blocked by 13; link 7 stays at the decoy line
-check (branch is based on #822 before #818); 1, 2, 4, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-12-04-NNN.
+check (branch is based on #822 before #818); 1, 2, 4, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-12-04-02.
 
 **IMPL-LINKS-3-4-TAIL (2026-11-26, pc-hummer, on fix/rust-links-3-4-tail, stacked on #815, rebased onto its landing head
 7b50b95):** AI-assisted

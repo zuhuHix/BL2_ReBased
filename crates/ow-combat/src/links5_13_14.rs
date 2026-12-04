@@ -1,4 +1,4 @@
-//! Owner: lane IMPL-LINKS-5-13-14-TAIL (decision 2026-12-04-NNN). The natives and set-up steps links 3, 5 and 13 meet
+//! Owner: lane IMPL-LINKS-5-13-14-TAIL (decision 2026-12-04-02). The natives and set-up steps links 3, 5 and 13 meet
 //! past link 4's swing, in `ParityMode::Off`. AI-assisted (Antigravity / Claude Opus 5.5).
 //!
 //! **Clean room.** Implemented from docs/verification/NATIVE_LINKS_5_13_14_TAIL.md (#821 as landed) sections 3, 4, 6, 7
