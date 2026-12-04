@@ -42,19 +42,18 @@
 //! UNVERIFIED. It agrees with the one live shotgun row of COMBAT_HIT_CHAIN.md (L3 section A: `DmgType_Normal`), which
 //! is the non-elemental type default.
 //!
-//! **What answers `NotYet`** (both parity modes: the C++ has no shot, so there is no Reference stand-in, rule R3):
-//! - a weapon with no firing mode (`NotRead`). **The records disagree** (review r1 of #393):
-//!   NATIVE_WEAPON_TRIGGER_AMMO.md section 3 says `InstantFire` does nothing at all without a definition (the ammunition
-//!   is still spent), while NATIVE_WEAPON_FIRING.md section 1.2 step 4 lists "HitScan (or no firing mode)" inside
-//!   `FiringModeDefinitionFire`, which only runs once a definition exists. Neither reading is taken;
-//! - a firing mode whose `FireType` is Beam or Rocket (`NotPorted`: their own paths, not a bullet's impact);
-//! - more than one projectile per shot (`NotRead`: whether a pellet carries `InstantHitDamage` or
-//!   `GetMultiProjectileDamage`'s share depends on a shooter check the notes did not identify);
-//! - a fire mode other than 0 (`NotRead`: the script sets up mode 0 only);
-//! - a firing mode with `ImpactResponses` (`NotRead`: the response is picked by the surface type of the impact,
-//!   `GetDamageSurfaceTypeFromImpact`, which is not read, and a run's hit has no impact record), with `OnAnyImpact`
-//!   behaviors (`NotRead`: `RunBehaviorsForImpact` was decompiled, not worked through), or with its own
-//!   `DamageTypeDefinition` (`NotRead`: how it combines with the weapon's is not read).
+//! **What answers `NotYet`:**
+//! - **`ParityMode::Reference`** (unchanged, rule R3): no firing mode (`NotRead`), `Beam`/`Rocket` (`NotPorted`),
+//!   `ProjectilesPerShot != 1` (`NotRead`), fire mode != 0 (`NotRead`), `ImpactResponses` (`NotRead`), `OnAnyImpact`
+//!   (`NotRead`), and firing mode with its own `DamageTypeDefinition` (`NotRead`).
+//! - **`ParityMode::Off`** (`NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` §§1-4, decision `2026-12-04-41`, **UNVERIFIED** in
+//!   game): [`shot`] resolves `FiringModeDef.DamageTypeDefinition` as a pure override via
+//!   [`damage_type_for_firing_mode`]; [`plan_shot`] / [`fire_shot_with_ammo`] handle multi-pellet `Bullet`/`HitScan`
+//!   shots (`GetMultiProjectileDamage` for player multi-pellet `Bullet`, full `InstantHitDamage` for AI, single-pellet,
+//!   and `HitScan`), once-per-shot ammo deduction (`ConsumeAmmo`), and no-firing-mode zero-pellet shots;
+//!   [`process_instant_hit_bullet`] handles `IDamageSurface` surface lookup, `ImpactResponses` (`bDisableRegularBulletDamage`),
+//!   and `RunBehaviorsForImpact` (`"ImpactData"` packing + `Behavior_Explode` `ExplosionOverrideDefinition` bracketing).
+//!   Fire modes != 0 (`NotRead`) and `Beam`/`Rocket` (`NotPorted`) remain `NotYet`.
 //!
 //! **Bad data:** every property a refusal reads is read as declared (`access::required`): a weapon or firing mode
 //! whose class does not declare it is an error, not a pass (review r1 of #393).
@@ -1468,15 +1467,21 @@ pub fn process_instant_hit_bullet(
             behavior_batches_run: 0,
         });
     };
-    let surface = damage_surface_type_from_impact(vm, impact.hit_actor, impact.hit_info.as_ref())?;
-    let response_index = impact_response_index(vm, mode, surface)?;
-    let responses = read_impact_responses(&vm.space, mode, "ProcessInstantHitBullet")?;
+    const WHAT: &str = "ProcessInstantHitBullet";
+    check_resident(vm, mode, WHAT)?;
+    let responses = read_impact_responses(&vm.space, mode, WHAT)?;
+    let before = Counters::read(vm);
+    let surface = damage_surface_type_from_impact(vm, impact.hit_actor, impact.hit_info.as_ref())
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+    let response_index = responses.iter().position(|r| r.damage_surface_type == surface);
     let disable_regular = response_index.is_some_and(|i| responses[i].disable_regular_bullet_damage);
     // Preflight both shot resolution (when regular damage will run) and behavior dispatch before any write.
     let planned_shot = if disable_regular {
         None
     } else {
-        plan_shot(vm, weapon, Some(mode), shooter)?.map(|b| b.shot)
+        plan_shot(vm, weapon, Some(mode), shooter)
+            .map_err(|e| after_counted_writes(vm, before, e))?
+            .map(|b| b.shot)
     };
     let _ = preflight_impact_behaviors(
         vm,
@@ -1486,8 +1491,8 @@ pub fn process_instant_hit_bullet(
         instigator,
         other,
         event_data.as_ref(),
-    )?;
-    let before = Counters::read(vm);
+    )
+    .map_err(|e| after_counted_writes(vm, before, e))?;
     let regular_damage_applied = if let Some(s) = planned_shot {
         take_damage(vm, &s).map_err(|e| after_counted_writes(vm, before, e))?;
         true

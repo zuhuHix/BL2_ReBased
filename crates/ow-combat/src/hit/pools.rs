@@ -401,9 +401,11 @@ fn class_argument(v: &Value, unit: &str) -> Result<Option<ObjRef>, VmError> {
 /// - bad data: a class whose `ResourcePools` is not an array of objects, or whose accuracy definition fields are not
 ///   objects (all three must be declared); a `Role` that is not a byte; a `PlayerClass` or a player definition field
 ///   that is not an object; a reference field that is not a pool reference struct (all four fields, their kinds);
-/// - `NotYet { NotRead }`: pools that name one resource twice (the base's and the override's together; `CreatePool`'s
-///   reinitialise flag is not given), and any pool to make when the controller's manager is not the authority, or when
-///   there is no manager and none would be spawned (the note's open question 3: what creation does on such a manager);
+/// - duplicate resources and non-authoritative/unspawned managers (`NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1,
+///   decision `2026-12-04-41`, UNVERIFIED): all six `CreatePool` calls pass `bReinitializeExistingPool = false`, leaving
+///   existing pools and `NextPoolGUID` untouched and writing the invalid `ResourcePoolReference` to stored reference
+///   fields whose definition is set (discarded for `ResourcePools[i]`); a 16-slot overflow of a distinct non-duplicate
+///   pool refuses `NotYet { NotPorted }` unless [`HeadlessPoolOverflowWarning`] (hub ruling R2) is enabled;
 /// - `NotYet { NotPorted }`: when the event will run and resolves to the stock declaration, its final call's
 ///   `InitPlayerSkillTree` being a native nothing binds (NATIVE_SKILLS.md; an override is taken as it is); a planned
 ///   pool class's `InitializeAuthoritative`, or an existing pool's `ShutDown`, being a native nothing binds (a planned
@@ -1305,7 +1307,7 @@ fn plan_perch_drop(
             )));
         }
     };
-    if space.classes.get_layout(proj_class).is_none() {
+    if space.classes.get_layout(proj_class).is_none_or(|l| !l.is_defined()) {
         return Err(NotYet::not_read(
             format!("{WHAT}: ProjectileClass layout is not loaded (a load is a write)"),
             RECORD_POOL_PERCH_CLOSURES,

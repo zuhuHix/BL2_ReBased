@@ -1,7 +1,7 @@
 ## 2026-12-04: Multi-pellet shots, impact behaviors, and pool/perch closures in Off
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-MULTI-PELLET-AND-IMPACT-SHOTS, branched from `origin/main`
-(`0c70b77e0`). Clean room: implemented solely from the own-words verification notes
+AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-MULTI-PELLET-AND-IMPACT-SHOTS, rebased onto `origin/main`
+(`5ecc6d82e`). Clean room: implemented solely from the own-words verification notes
 `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (PR #845, decision `2026-12-04-23`, sections 1 to 4) and
 `docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` (PR #857, decision `2026-12-04-35`, sections 3, 4, 5, and
 6, approved hub rulings R1 and R2). This lane did not read `Borderlands2.exe`, `local/analysis/`, Ghidra, or REA. No
