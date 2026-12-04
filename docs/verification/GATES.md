@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-STAGE15-ARM-AND-TECH-DEATH (2026-12-04, pc-hummer, docs only, on docs/native-stage15-arm-and-tech-death from
+main 8bda5b94):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_STAGE15_ARM_AND_TECH_DEATH.md supplies evidence for
+future implementation of (1) `WillowDamagePipeline.AdjustDamage` stage 15 protection-timer exact arming (`cutoff > 1.0`,
+pre-hit `health >= cutoff`, `health - working < cutoff`, `Vehicle` AI bypass) and clamping (unblocking PR #837's
+post-expiry re-arm fix); (2) `WillowPawn.GetTechDeathIndexForDamageType` status-effect branch
+(`IsAffectedWithStatusEffectFromDamageType`, mapping `DamageType` 1 to 1, 2 to 3, 4 to 2, 7 to 4); (3)
+`WillowPlayerPawn.SetShadowCasting` (`PrimitiveComponent` cast, `CastShadow` bit 20, `bCastDynamicShadow` bit 22,
+`BeginDeferredReattach`); and (4) `WillowAIPawn.SetDefaultStance` override (priority `bIsCrouched`, `bIsCharging`,
+`bInjured`, `bIsPatrolling`, else `RunStance`, calling `WillowAIPawn`'s overridden `SetStance`). No code changed, so
+no measured number moved. UNVERIFIED in game. Decision 2026-12-04-19.
+
 **ANALYST-RECENT-DAMAGE-AND-LINK14-BLEED (2026-12-04, pc-hummer, docs only, on docs/native-recent-damage-and-link14 from
 main 665e14e5):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md settles (1)
 `Engine.DamageTypeDefinition.RecordRecentDamage` and `RecentDamageTracker` (`TotalDamage`, `HealthDamage`,

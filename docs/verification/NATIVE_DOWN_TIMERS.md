@@ -221,7 +221,9 @@ The player pawn carries a small interface (`IProtectionTimer`, three natives) im
 - **Who calls EnableProtectionTimer (script facts):** the injured `Tick`, right after the second wind has run `GoFromInjuredToHealthy`, the recovered behaviors, the
   statistics and the skill event (so the 2 s protection is the tail of every second wind); and the damage pipeline's stage 15 (the existing note: when
   a hit from an AI would take the player below `ProtectionTimerThreshold` x max health; the call site in the pipeline was not located here, and no script reads
-  `bIsProtectionTimerActive` or the floor, so the pipeline reads them natively).
+  `bIsProtectionTimerActive` or the floor, so the pipeline reads them natively). *(Call site read since, 2026-12-04:
+  [NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 2: arms only when `cutoff >
+  1.0`, pre-hit `health >= cutoff`, and `health - working < cutoff`, excluding `Vehicle` AI instigators.)*
 - **Calls other natives:** `Actor.SetTimer` (internal form).
 - **Constants / formulas:** `ProtectionTimerDurationInSeconds` 2 s, `ProtectionTimerMaintainedMaxHealthPct` 0.1, `ProtectionTimerThreshold` 0.5 (data values from the earlier note); random divisor 32767.
 - **Edge cases:** active already: no re-arm and no new floor; max health below 10: the ceiling clamps to 1.0 and the floor is exactly 1.0 (or the lower current health).
