@@ -363,7 +363,8 @@ effects, `DamagePerSecond` = the causer's `GetStatusEffectBaseDamage(instigator)
 `InstigatedStatusEffectStatusDamageModifier` x the per-element status modifier (`InstigatedIncendiaryStatusDamageModifier`
 for fire) x the target's `TargetStatusEffectDamageModifier` (`IncendiaryStatusEffectDamageModifier` attribute) x any
 region override. The weapon's status damage number is in [NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md). Re-application
-refreshes the effect (elapsed and accumulated time reset). Spreading uses `BaseSpreadDistanceFromSource` 48,
+refreshes the effect (elapsed and accumulated time reset) (corrected: see NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md
+§2.3 step 6). Spreading uses `BaseSpreadDistanceFromSource` 48,
 `BaseSpreadTimeInterval` 1 and per-surface spread chances (not needed for the slice). `OnApplication` and `OnDurationEnd`
 behaviors run (Incendiary: activate/deactivate the `Skill_IncendiaryEffects` skill, audio, a dialog event).
 
