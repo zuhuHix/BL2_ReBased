@@ -117,11 +117,18 @@ second Force only writes -1); Force on -1 and on an unknown `PID` (handle -1, no
 
 ## Open questions (analyst)
 
-1. Who reads a sequence's slot number (32 = none), and whether anything but the replication path does. If something
-   single-player reads it, Begin's Off no-op is wrong.
+1. Who reads a sequence's slot number (32 = none), and whether anything but the replication path does. Read since:
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.1 (only
+   `ProcessReplicatedBehaviorConsumerState` among core paths; Off no-op confirmed safe for single-player).
 2. When the list of consumers to release is drained, and whether a released `PID` can be given out again (it links to
-   D50's open item "the allocator is not read").
-3. What the kernel-wide sweep at the end of unregistering collects.
+   D50's open item "the allocator is not read"). Read since:
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2 (drained
+   on every kernel tick into `Processes`'s LIFO free list; no same-tick reuse, LIFO reuse after tick; also corrects
+   "current consumer PID" to debug watch PID and deferred queue to pending `ProviderRemovalList`).
+3. What the kernel-wide sweep at the end of unregistering collects. Read since:
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.3
+   (per-consumer cleanup of sequence owner callbacks, deduplicated `Providers` refcounts into `ProvidersIndexFreeList`,
+   object variables into `ObjectVariablesIndexFreeList`, and dynamic behaviors).
 4. Which question registration asks the consumer to set the "gets slot numbers" flag.
 
 ## How this was read

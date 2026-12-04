@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE (2026-12-04, pc-hummer, on docs/native-dialog-template-and-loot-gamestage,
+base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
+measured number changed. Evidence for future Off implementation in
+[NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-NNN):
+`WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
+`EventTag`, `DefaultTemplateGroup`, or `WillowDialogManager`, else `TriggerGroupEvent`),
+`WillowPawn`/`WillowPlayerPawn`/`WillowAIPawn` `GetGameStageForSpawnedInventory` and
+`SetGameStageForSpawnedInventory`, `AdjustDamage` stage 10 `ShieldVar` fallback (`SetShieldStrength` no-op without
+pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers, tick `ProcessDeathList` drain into `Processes`
+LIFO free list, per-consumer unregister sweep, and `Providers`/`ObjectVariables` allocators). UNVERIFIED in game.
+
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3

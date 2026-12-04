@@ -33,7 +33,7 @@ loot level is NATIVE_PROGRESSION.md section 5 ("Region game stage"; the mission'
 | MissionDefinition.GetItemRewardPools | `void GetItemRewardPools(out array<ItemPoolDefinition> ItemPools, bool bAltReward)` | Fire mission has none | high | UNVERIFIED |
 | MissionDefinition.GetItemRewardsForPlayer | `void GetItemRewardsForPlayer(WillowPlayerController WillowPC, out PendingMissionRewardData MissionReward)` | Reward item choices (none for Fire) | medium | UNVERIFIED |
 | AMissionTracker.GrantMissionWeapon (pool-roll side only) | internal, called from the status change | Level and roll of the lent Maliwan pistol | medium | UNVERIFIED |
-| WillowPawn.GetGameStageForSpawnedInventory / SetGameStageForSpawnedInventory | `int GetGameStageForSpawnedInventory()` / `void SetGameStageForSpawnedInventory(int)` | Enemy loot level | low (accessors not read) | UNVERIFIED |
+| WillowPawn.GetGameStageForSpawnedInventory / SetGameStageForSpawnedInventory | `int GetGameStageForSpawnedInventory()` / `void SetGameStageForSpawnedInventory(int)` | Enemy loot level (read since: [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 2) | high (base, AI, non-UVHM player) | UNVERIFIED |
 | BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier | `float GetAmmoDropsPerPlayerMultiplier(Object Context, int GameStage)` | 1.0 in the slice | medium | UNVERIFIED |
 | BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier | `float GetUncommonChestItemPoolWeightMultiplier(int GameStage)` | Chests only | medium | UNVERIFIED |
 | BalanceModifierDefinition.GetCommonGearDropWeightBaseValue | `float GetCommonGearDropWeightBaseValue(...)` | Data attribute helper, not in the slice path | low | UNVERIFIED |
