@@ -145,7 +145,7 @@ struct Fixture {
     item_def_s: StructId,
 }
 
-fn define_fixture(parity: ParityMode) -> Fixture {
+fn define_fixture_unbound(parity: ParityMode) -> Fixture {
     let mut space = ObjectSpace::new();
 
     let vec_s = {
@@ -552,8 +552,6 @@ fn define_fixture(parity: ParityMode) -> Fixture {
         None,
     );
 
-    register(&mut vm).unwrap();
-
     Fixture {
         vm,
         object_c,
@@ -573,6 +571,12 @@ fn define_fixture(parity: ParityMode) -> Fixture {
         weapon_def_s,
         item_def_s,
     }
+}
+
+fn define_fixture(parity: ParityMode) -> Fixture {
+    let mut fx = define_fixture_unbound(parity);
+    register(&mut fx.vm).unwrap();
+    fx
 }
 
 fn alloc(vm: &mut Vm, class: ClassId, name: &str) -> ObjRef {
@@ -602,15 +606,29 @@ fn registration_keys_unique_idempotent_and_coexist_with_combat_pack() {
     }
     assert_eq!(seen.len(), 19);
 
-    let mut fx = define_fixture(ParityMode::Off);
-    // Registering combat hit::Pack alongside l5_pickup_spawn::register must produce zero duplicate-key errors.
+    let mut fx = define_fixture_unbound(ParityMode::Off);
+    for k in ALL_KEYS {
+        let f = fx.vm.find_function(k).unwrap();
+        assert!(!fx.vm.is_bound(f), "expected {k} to start unbound before hit::Pack");
+    }
+
+    // Registering combat hit::Pack alone must wire l5_pickup_spawn via go_down::register and bind all 19 keys
+    // with zero duplicate-key errors.
     crate::hit::Pack.register(&mut fx.vm).unwrap();
+    for k in ALL_KEYS {
+        let f = fx.vm.find_function(k).unwrap();
+        assert!(fx.vm.is_bound(f), "expected hit::Pack alone to bind {k} in ParityMode::Off");
+    }
+
     // Idempotent keep-existing re-registration must also succeed cleanly.
     register(&mut fx.vm).unwrap();
 
+    // In ParityMode::Reference, hit::Pack must leave all 19 Off-only keys unbound.
+    let mut ref_fx = define_fixture_unbound(ParityMode::Reference);
+    crate::hit::Pack.register(&mut ref_fx.vm).unwrap();
     for k in ALL_KEYS {
-        let f = fx.vm.find_function(k).unwrap();
-        assert!(fx.vm.is_bound(f), "expected {k} to be bound in ParityMode::Off");
+        let f = ref_fx.vm.find_function(k).unwrap();
+        assert!(!ref_fx.vm.is_bound(f), "Reference hit::Pack must leave {k} unbound");
     }
 }
 
@@ -1196,6 +1214,59 @@ fn oracle_6_get_socket_world_loc_rot_miss_fast_path_and_match_layer_absent() {
     ));
     assert_eq!(ny.missing, Missing::LayerAbsent(BONE_TRANSFORM_LAYER));
     assert_eq!(marks(&env.vm), m1);
+
+    // 6. SkeletalMeshComponent declaring no GestaltData -> VmError::Script, zero writes/loads/names/logs.
+    {
+        let mut space = ObjectSpace::new();
+        let vec_s = {
+            let f = vec![
+                decl(&mut space, "X", PropKind::Float),
+                decl(&mut space, "Y", PropKind::Float),
+                decl(&mut space, "Z", PropKind::Float),
+            ];
+            space.classes.define_struct("Core.Object.Vector", None, f).unwrap()
+        };
+        let obj_c = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let comp_c = space.classes.define("Engine.ActorComponent", Some(obj_c), vec![]).unwrap();
+        let skel_props = vec![decl(&mut space, "SkeletalMesh", PropKind::Object { class: obj_c })];
+        let skel_c = space
+            .classes
+            .define("Engine.SkeletalMeshComponent", Some(comp_c), skel_props)
+            .unwrap();
+        let mut vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        vm.stub_policy = StubPolicy::refuse_all();
+        let params = vec![
+            decl(&mut vm.space, "InSocketName", PropKind::Name),
+            decl_out(&mut vm.space, "OutLocation", PropKind::Struct(vec_s), false),
+        ];
+        let ret = decl(&mut vm.space, "ReturnValue", PropKind::Bool);
+        register_native_decl(
+            &mut vm,
+            GET_SOCKET_WORLD_LOC_ROT,
+            Some(skel_c),
+            "SkeletalMeshComponent.GetSocketWorldLocationAndRotation",
+            params,
+            Some(ret),
+        );
+        register(&mut vm).unwrap();
+        let bare = alloc(&mut vm, skel_c, "BareSkelComp");
+        let sock = vm.space.names.intern("LootSocket");
+        let m_bare = marks(&vm);
+        let err = call(
+            &mut vm,
+            GET_SOCKET_WORLD_LOC_ROT,
+            Some(bare),
+            vec![Value::Name(sock), make_vec(vec_s, 1.0, 2.0, 3.0)],
+        )
+        .unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+        assert_eq!(marks(&vm), m_bare);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1365,8 +1436,25 @@ fn spawn_for_map_delegates_seven_arg_stream_and_honors_no_collision_fail() {
     assert_eq!(read_prop(&vm, spawned, "Location"), loc);
     assert_eq!(read_prop(&vm, spawned, "Rotation"), rot);
 
-    // Also works through Engine.Actor.SpawnForMap.
+    // Also works through Engine.Actor.SpawnForMap, and accepts Value::None for bNoCollisionFail (matching Actor.Spawn).
     let r2 = call(
+        &mut vm,
+        ACTOR_SPAWN_FOR_MAP,
+        Some(spawner),
+        vec![
+            Value::Class(Some(pickup_c)),
+            Value::Object(None),
+            Value::Name(tag),
+            loc.clone(),
+            rot.clone(),
+            Value::Object(None),
+            Value::Bool(true),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(r2.ret, Value::Object(Some(_))));
+
+    let r3 = call(
         &mut vm,
         ACTOR_SPAWN_FOR_MAP,
         Some(spawner),
@@ -1377,11 +1465,11 @@ fn spawn_for_map_delegates_seven_arg_stream_and_honors_no_collision_fail() {
             loc,
             rot,
             Value::Object(None),
-            Value::Bool(true),
+            Value::None,
         ],
     )
     .unwrap();
-    assert!(matches!(r2.ret, Value::Object(Some(_))));
+    assert!(matches!(r3.ret, Value::Object(Some(_))));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

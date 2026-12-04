@@ -455,12 +455,14 @@ fn opt_class_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Option<Clas
     }
 }
 
+/// A bool argument; omitted or `Value::None` is `false` (matching `ow_world::actors::arg_bool`).
 fn opt_bool_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<bool, VmError> {
     if !c.has(i) {
         return Ok(false);
     }
     match c.arg(i)? {
         Value::Bool(b) => Ok(*b),
+        Value::None => Ok(false),
         other => Err(bad(what, format!("argument {i}: expected bool, found {}", other.kind_name()))),
     }
 }
@@ -629,10 +631,6 @@ fn recent_drop_contains_native(c: &mut NativeCall<'_>) -> Result<Value, VmError>
 // ---------------------------------------------------------------------------------------------------------------
 
 fn remap_socket_name(vm: &Vm, comp: ObjRef, asked: NameId, what: &str) -> Result<NameId, VmError> {
-    let class = vm.space.heap.get(comp)?.class;
-    if vm.space.prop(class, "GestaltData").is_none() {
-        return Ok(asked);
-    }
     let (p_gestalt, kind) = scalar_prop(vm, comp, "GestaltData", what)?;
     if !matches!(kind, PropKind::Struct(_)) {
         return Err(bad(what, format!("GestaltData is declared as {kind:?}, not a struct")));
@@ -785,6 +783,7 @@ fn spawn_for_map_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if let Some(rot) = rotation {
         req = req.with_rotation(rot);
     }
+    // §4.4's level choice is inherited from `Actor.Spawn` (`ow_world::actors::spawn`).
     Ok(Value::Object(world_spawn(c.vm, spawner, &req)?))
 }
 

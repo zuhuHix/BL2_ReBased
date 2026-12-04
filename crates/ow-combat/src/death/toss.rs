@@ -321,11 +321,12 @@ fn opt_bool_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<bool, VmErro
 
 /// The unit vector of a rotation's pitch and yaw (UE3 units, 65536 to a turn), by the engine's usual conversion:
 /// `(cos p cos y, cos p sin y, sin p)`. Roll does not enter.
+/// UNVERIFIED (precision: §2.1 sine table not modelled).
 pub fn forward_of(pitch: i32, yaw: i32) -> [f32; 3] {
     let unit = std::f32::consts::PI * 2.0 / 65536.0;
     let (p, y) = (pitch as f32 * unit, yaw as f32 * unit);
     let (p, y) = (f64::from(p), f64::from(y));
-    // Each function in double and rounded once (ow_core::num); the native's own precision is UNVERIFIED.
+    // Each function in double and rounded once (ow_core::num); UNVERIFIED (precision: §2.1 sine table not modelled).
     let (cp, sp, cy, sy) = (
         cos_f64(p) as f32,
         sin_f64(p) as f32,
@@ -357,8 +358,9 @@ pub fn random_direction(r: &mut dyn Rand15) -> [f32; 3] {
         }
         let sq = dot(v, v);
         if sq <= 1.0 {
-            let len = sqrt_f64(f64::from(sq)) as f32;
-            return [v[0] / len, v[1] / len, v[2] / len];
+            // UNVERIFIED: rsqrt / reciprocal-length normalisation step.
+            let inv_len = 1.0f32 / (sqrt_f64(f64::from(sq)) as f32);
+            return [v[0] * inv_len, v[1] * inv_len, v[2] * inv_len];
         }
     }
 }
@@ -389,9 +391,13 @@ pub fn base_toss(
     ];
     let sq = dot(v, v);
     if sq > MAX_SPEED * MAX_SPEED {
-        let len = sqrt_f64(f64::from(sq)) as f32;
-        let k = MAX_SPEED / len;
-        v = [v[0] * k, v[1] * k, v[2] * k];
+        // UNVERIFIED: rsqrt / reciprocal-length normalisation step before multiplying by MAX_SPEED.
+        let inv_len = 1.0f32 / (sqrt_f64(f64::from(sq)) as f32);
+        v = [
+            (v[0] * inv_len) * MAX_SPEED,
+            (v[1] * inv_len) * MAX_SPEED,
+            (v[2] * inv_len) * MAX_SPEED,
+        ];
     }
     v
 }
@@ -516,7 +522,9 @@ pub fn ballistic_toss(
     } else if horiz_sq == 1.0 {
         (dx, dy)
     } else {
-        (dx / horiz_len, dy / horiz_len)
+        // UNVERIFIED: rsqrt / reciprocal-length normalisation step.
+        let inv_horiz = 1.0f32 / horiz_len;
+        (dx * inv_horiz, dy * inv_horiz)
     };
     let out = [
         nx * horiz_speed,
@@ -624,6 +632,14 @@ mod tests {
 
     fn decl(space: &mut ObjectSpace, name: &str, kind: PropKind) -> PropertyDecl {
         PropertyDecl::new(space.names.intern(name), kind)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TossMarks {
+        writes: u64,
+        loads: u64,
+        names: usize,
+        draws: u64,
     }
 
     struct TossFx {
@@ -760,6 +776,15 @@ mod tests {
             let f = self.vm.find_function(path)?;
             Ok(self.vm.call(f, Some(me), args)?.ret)
         }
+
+        fn marks(&self) -> TossMarks {
+            TossMarks {
+                writes: self.vm.space.heap.committed_writes(),
+                loads: self.vm.defs.load_transitions(),
+                names: self.vm.space.names.len(),
+                draws: self.vm.rng.draws(),
+            }
+        }
     }
 
     #[test]
@@ -856,13 +881,13 @@ mod tests {
         let v = x.unwrap_vec(&out);
         assert!(v[0].abs() < 1e-4 && (v[1] - 200.0).abs() < 1e-4 && (v[2] - 150.0).abs() < 1e-4, "{v:?}");
 
-        // 5. WillowPlayerPawn with unloaded Controller: typed NotRead BEFORE any RNG draw.
+        // 5. WillowPlayerPawn with unloaded Controller: typed NotRead BEFORE any RNG draw, write, load, or name intern.
         let lazy_ctrl = x.lazy(x.ctrl_cls);
         x.set(player, "Controller", Value::Object(Some(lazy_ctrl)));
-        let draws_before = x.vm.rng.draws();
+        let before = x.marks();
         let err = x.call(PAWN_TOSS, player, vec![Value::Bool(false)]).unwrap_err();
         assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
-        assert_eq!(x.vm.rng.draws(), draws_before);
+        assert_eq!(x.marks(), before);
     }
 
     #[test]
@@ -931,21 +956,22 @@ mod tests {
         let out = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap();
         assert_eq!(x.unwrap_vec(&out), [0.0, 0.0, 0.0]);
 
-        // 6. Unloaded target actor -> typed NotRead, 0 draws.
+        // 6. Unloaded target actor -> typed NotRead, 0 writes/loads/names/draws.
         let lazy_target = x.lazy(x.pawn_cls);
         x.set(ai, "ItemTossTargetActors", Value::array(vec![Value::Object(Some(lazy_target))]));
-        let draws_before = x.vm.rng.draws();
+        let before = x.marks();
         let err = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap_err();
         assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
-        assert_eq!(x.vm.rng.draws(), draws_before);
+        assert_eq!(x.marks(), before);
 
-        // 7. Unloaded WorldInfo -> typed NotRead, 0 draws.
+        // 7. Unloaded WorldInfo -> typed NotRead, 0 writes/loads/names/draws.
         let lazy_wi = x.lazy(x.wi_cls);
         x.set(ai, "ItemTossTargetActors", Value::array(vec![Value::Object(Some(t_near_a))]));
         x.set(ai, "WorldInfo", Value::Object(Some(lazy_wi)));
+        let before = x.marks();
         let err = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap_err();
         assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
-        assert_eq!(x.vm.rng.draws(), draws_before);
+        assert_eq!(x.marks(), before);
     }
 
     #[test]
@@ -957,10 +983,12 @@ mod tests {
             (AI_CLOSEST_TOSS_TARGET, x.ai_cls),
         ] {
             let me = x.make(cls);
+            let before = x.marks();
             assert!(
                 matches!(x.call(path, me, vec![]), Err(VmError::UnboundNative(_))),
                 "{path}"
             );
+            assert_eq!(x.marks(), before, "{path}");
         }
     }
 
