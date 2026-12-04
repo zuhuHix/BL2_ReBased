@@ -39,7 +39,7 @@ mod playthrough_count;
 mod random;
 mod resource_pool_state;
 mod simple_math;
-mod targetable;
+pub mod targetable;
 mod weapon_type;
 
 #[cfg(test)]
