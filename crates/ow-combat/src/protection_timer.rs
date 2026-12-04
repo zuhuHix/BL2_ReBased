@@ -160,6 +160,112 @@ pub fn protection_timer_elapsed(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError
     Ok(())
 }
 
+/// Write-free, load-free, RNG-free preflight result for arming `WillowPlayerPawn`'s protection timer (shared by
+/// [`enable_protection_timer`] and `AdjustDamage` stage 15 in [`crate::shield_stage`]).
+#[derive(Debug)]
+pub(crate) struct PreparedProtectionStart {
+    pub(crate) pawn: ObjRef,
+    pub(crate) active_prop: PropId,
+    pub(crate) floor_prop: PropId,
+    pub(crate) duration: f32,
+    pub(crate) is_static: bool,
+    pub(crate) health: f32,
+    pub(crate) span: f32,
+}
+
+/// Validates all preconditions for arming `pawn`'s protection timer using already-resolved `definition`, `health`, and
+/// `max_health`, without writing, loading, or drawing RNG.
+pub(crate) fn preflight_enable_with_health(
+    vm: &Vm,
+    pawn: ObjRef,
+    definition: ObjRef,
+    health: f32,
+    max_health: f32,
+    what: &str,
+) -> Result<PreparedProtectionStart, VmError> {
+    let active_prop = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), what)?;
+    let floor_prop = prop_checked(
+        vm,
+        pawn,
+        "MinimumHealthMaintainedByProtectionTimer",
+        "a float",
+        |k| matches!(k, PropKind::Float),
+        what,
+    )?;
+    let duration = scalar_float(vm, definition, "ProtectionTimerDurationInSeconds", what)?;
+    let pct = scalar_float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct", what)?;
+    if !duration.is_finite() {
+        return Err(bad(what, "ProtectionTimerDurationInSeconds is not finite"));
+    }
+    if duration <= 0.0 {
+        return Err(NotYet::not_read(NON_POSITIVE_DURATION, RECORD).into());
+    }
+    if !pct.is_finite() {
+        return Err(bad(what, "ProtectionTimerMaintainedMaxHealthPct is not finite"));
+    }
+    let is_static = scalar_bool(vm, pawn, "bStatic", what)?;
+    if !is_static {
+        let timers = ow_world::timers::timers_of(vm)?;
+        let _ = timers.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("Timers"))?;
+    }
+    let scaled_max = max_health * pct;
+    if !scaled_max.is_finite() {
+        return Err(bad(what, format!("max health * pct ({max_health} * {pct}) is not finite")));
+    }
+    let ceiling = scaled_max.max(1.0);
+    let span = ceiling - 1.0;
+    if !span.is_finite() {
+        return Err(bad(what, format!("protection floor range ({ceiling} - 1) is not finite")));
+    }
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(active_prop), &[], &Value::Bool(true))
+        .map_err(|e| bad(what, e.to_string()))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(floor_prop), &[], &Value::Float(health))
+        .map_err(|e| bad(what, e.to_string()))?;
+    Ok(PreparedProtectionStart { pawn, active_prop, floor_prop, duration, is_static, health, span })
+}
+
+/// Re-checks [`PreparedProtectionStart`]'s mutable `Timers` borrow and write dry-runs before commit.
+pub(crate) fn check_enable_commit(vm: &Vm, p: &PreparedProtectionStart, what: &str) -> Result<(), VmError> {
+    if !p.is_static {
+        let timers = ow_world::timers::timers_of(vm)?;
+        let _ = timers.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("Timers"))?;
+    }
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, p.pawn, PropAddr::scalar(p.active_prop), &[], &Value::Bool(true))
+        .map_err(|e| bad(what, e.to_string()))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, p.pawn, PropAddr::scalar(p.floor_prop), &[], &Value::Float(p.health))
+        .map_err(|e| bad(what, e.to_string()))?;
+    Ok(())
+}
+
+/// Commits [`PreparedProtectionStart`]: sets `bIsProtectionTimerActive = true`, schedules the one-shot
+/// `ProtectionTimerElapsed` timer when `!is_static`, draws one `CrtStream::StatusEffect` `rand()` (`frand_f32`), writes
+/// `MinimumHealthMaintainedByProtectionTimer = floor`, and returns `floor`.
+pub(crate) fn commit_enable(vm: &mut Vm, p: &PreparedProtectionStart) -> Result<f32, VmError> {
+    let timers = if !p.is_static { Some(ow_world::timers::timers_of(vm)?) } else { None };
+    let mut timers_guard = match timers.as_ref() {
+        Some(t) => Some(t.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("Timers"))?),
+        None => None,
+    };
+    vm.space.write(p.pawn, PropAddr::scalar(p.active_prop), Value::Bool(true))?;
+    if let Some(mut guard) = timers_guard.take() {
+        let callback = vm.space.names.intern(TIMER_CALLBACK);
+        guard.set(p.pawn, p.duration, false, callback, p.pawn);
+    }
+    let rand01 = frand_f32(vm.rng.crt(PROTECTION_STREAM));
+    let drawn = 1.0 + rand01 * p.span;
+    let floor = if p.health < drawn { p.health } else { drawn };
+    vm.space.write(p.pawn, PropAddr::scalar(p.floor_prop), Value::Float(floor))?;
+    Ok(floor)
+}
+
 /// `WillowPlayerPawn.EnableProtectionTimer()` (and `WillowPawn`'s empty version; module documentation). Preflight is
 /// write-free, load-free and RNG-free.
 pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
@@ -172,8 +278,8 @@ pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError>
         }
         return Err(NotYet::not_read(ENABLE_OTHER_CLASS, RECORD).into());
     }
-    let active_prop = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), WHAT)?;
-    let floor_prop = prop_checked(
+    let _ = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), WHAT)?;
+    let _ = prop_checked(
         vm,
         pawn,
         "MinimumHealthMaintainedByProtectionTimer",
@@ -181,8 +287,7 @@ pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError>
         |k| matches!(k, PropKind::Float),
         WHAT,
     )?;
-    let active = scalar_bool(vm, pawn, "bIsProtectionTimerActive", WHAT)?;
-    if active {
+    if scalar_bool(vm, pawn, "bIsProtectionTimerActive", WHAT)? {
         return Ok(());
     }
     let globals = match vm.service::<WorldQuery>() {
@@ -193,44 +298,9 @@ pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError>
     resident(vm, globals)?;
     let Some(definition) = scalar_object(vm, globals, "TheGlobalsDefinition", WHAT)? else { return Ok(()) };
     resident(vm, definition)?;
-    let duration = scalar_float(vm, definition, "ProtectionTimerDurationInSeconds", WHAT)?;
-    let pct = scalar_float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct", WHAT)?;
-    if !duration.is_finite() {
-        return Err(bad(WHAT, "ProtectionTimerDurationInSeconds is not finite"));
-    }
-    if duration <= 0.0 {
-        return Err(NotYet::not_read(NON_POSITIVE_DURATION, RECORD).into());
-    }
-    if !pct.is_finite() {
-        return Err(bad(WHAT, "ProtectionTimerMaintainedMaxHealthPct is not finite"));
-    }
-    let is_static = scalar_bool(vm, pawn, "bStatic", WHAT)?;
-    let timers = if !is_static { Some(ow_world::timers::timers_of(vm)?) } else { None };
-    let mut timers_guard = match timers.as_ref() {
-        Some(t) => Some(t.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("Timers"))?),
-        None => None,
-    };
     let (health, max_health) = crate::links5_13_14::victim_health_off(vm, pawn)?;
-    let scaled_max = max_health * pct;
-    if !scaled_max.is_finite() {
-        return Err(bad(WHAT, format!("max health * pct ({max_health} * {pct}) is not finite")));
-    }
-    let ceiling = scaled_max.max(1.0);
-    let span = ceiling - 1.0;
-    if !span.is_finite() {
-        return Err(bad(WHAT, format!("protection floor range ({ceiling} - 1) is not finite")));
-    }
-
-    // Commit: all preflight checks passed (with the mutable `Timers` borrow already held for non-static pawns).
-    vm.space.write(pawn, PropAddr::scalar(active_prop), Value::Bool(true))?;
-    if let Some(mut guard) = timers_guard.take() {
-        let callback = vm.space.names.intern(TIMER_CALLBACK);
-        guard.set(pawn, duration, false, callback, pawn);
-    }
-    let rand01 = frand_f32(vm.rng.crt(PROTECTION_STREAM));
-    let drawn = 1.0 + rand01 * span;
-    let floor = if health < drawn { health } else { drawn };
-    vm.space.write(pawn, PropAddr::scalar(floor_prop), Value::Float(floor))?;
+    let prepared = preflight_enable_with_health(vm, pawn, definition, health, max_health, WHAT)?;
+    commit_enable(vm, &prepared)?;
     Ok(())
 }
 

@@ -31,12 +31,20 @@ fn set(vm: &mut Vm, o: ObjRef, name: &str, v: Value) {
     vm.space.write(o, PropAddr::scalar(p), v).unwrap();
 }
 
-/// A world with globals and a definition (threshold 0.5), and a player pawn; answers (vm, globals, definition, pawn).
+fn get(vm: &Vm, o: ObjRef, name: &str) -> Value {
+    let class = vm.space.heap.get(o).unwrap().class;
+    let p = vm.space.prop(class, name).unwrap();
+    vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+}
+
+/// A world with globals and a definition (threshold 0.5, pct 0.1, duration 2.0), a `Timers` service, and a player pawn;
+/// answers (vm, globals, definition, pawn).
 fn world() -> (Vm, ObjRef, ObjRef, ObjRef) {
     let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
     let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
     let o = PropKind::Object { class: object };
-    let actor = vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
+    let actor_props = vec![decl(&mut vm, "bStatic", PropKind::Bool)];
+    let actor = vm.space.classes.define("Engine.Actor", Some(object), actor_props).unwrap();
     let props = vec![
         decl(&mut vm, "bIsProtectionTimerActive", PropKind::Bool),
         decl(&mut vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
@@ -52,36 +60,411 @@ fn world() -> (Vm, ObjRef, ObjRef, ObjRef) {
     let globals = make(&mut vm, "WillowGame.WillowGlobals");
     let definition = make(&mut vm, "WillowGame.GlobalsDefinition");
     set(&mut vm, definition, "ProtectionTimerThreshold", Value::Float(0.5));
+    set(&mut vm, definition, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.1));
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
     set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(definition)));
     let q = ow_world::query::install(&mut vm).unwrap();
     q.borrow_mut().set_globals(globals);
+    let _ = vm.add_service(ow_world::timers::Timers::new()).unwrap();
     let pawn = make(&mut vm, "WillowGame.WillowPlayerPawn");
     (vm, globals, definition, pawn)
 }
 
 #[test]
-fn the_protection_timer_s_start_refuses_and_an_active_timer_keeps_the_floor() {
-    let (mut vm, globals, _, pawn) = world();
-    // Health 100 of 200: a 10 hit stays above half: nothing.
-    assert_eq!(protection(&vm, pawn, 10.0, 150.0, 200.0).unwrap(), 10.0);
-    // A hit that would take health below half with the timer off: the start's NotRead, nothing written.
-    let before = vm.space.heap.committed_writes();
-    match protection(&vm, pawn, 60.0, 150.0, 200.0) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, TIMER_START)),
+fn the_protection_timer_s_start_arms_and_an_active_timer_keeps_the_floor() {
+    let (mut vm, globals, definition, pawn) = world();
+    // Health 150 of 200: a 10 hit stays above half (100): nothing written or drawn.
+    let before = (vm.space.heap.committed_writes(), vm.rng.draws());
+    assert_eq!(protection(&mut vm, pawn, 10.0, 150.0, 200.0).unwrap(), 10.0);
+    assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+
+    // Non-positive duration with timer off and hit below threshold: refuses without writing or drawing RNG.
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    let before = (vm.space.heap.committed_writes(), vm.rng.draws());
+    match protection(&mut vm, pawn, 60.0, 150.0, 200.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::protection_timer::NON_POSITIVE_DURATION));
+        }
         other => panic!("{other:?}"),
     }
-    assert_eq!(vm.space.heap.committed_writes(), before);
-    // Active, with a floor of 20: health cannot go below it.
+    assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+
+    // Positive duration (2.0), pct 0.1, max 200 -> floor in [1, 20]:
+    // Hit 148 from 150 (remaining 2 < threshold 100) arms timer, draws CrtStream::StatusEffect, and clamps to floor.
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    let mut peek = vm.rng.crt(crate::protection_timer::PROTECTION_STREAM).clone();
+    let expected_floor = 1.0 + ow_core::rand::frand_f32(&mut peek) * (20.0 - 1.0);
+    let expected_clamped = if 150.0 - 148.0 < expected_floor { 150.0 - expected_floor } else { 148.0 };
+    let draws_before = vm.rng.draws();
+    let out = protection(&mut vm, pawn, 148.0, 150.0, 200.0).unwrap();
+    assert_eq!(out, expected_clamped);
+    assert_eq!(vm.rng.draws(), draws_before + 1);
+    assert_eq!(get(&vm, pawn, "bIsProtectionTimerActive"), Value::Bool(true));
+    assert_eq!(get(&vm, pawn, "MinimumHealthMaintainedByProtectionTimer"), Value::Float(expected_floor));
+    let cb = vm.space.names.intern(crate::protection_timer::TIMER_CALLBACK);
+    let timers = ow_world::timers::timers_of(&vm).unwrap();
+    assert_eq!(timers.borrow().rate(pawn, cb, pawn), 2.0);
+    assert!(timers.borrow().is_active(pawn, cb, pawn));
+
+    // A triggering hit whose remaining health stays above the drawn floor arms the timer without reducing damage.
+    let pawn2 = make(&mut vm, "WillowGame.WillowPlayerPawn");
+    let expected_floor2 = 1.0 + ow_core::rand::frand_f32(&mut peek) * (20.0 - 1.0);
+    let out2 = protection(&mut vm, pawn2, 60.0, 150.0, 200.0).unwrap();
+    assert_eq!(out2, 60.0);
+    assert_eq!(get(&vm, pawn2, "bIsProtectionTimerActive"), Value::Bool(true));
+    assert_eq!(get(&vm, pawn2, "MinimumHealthMaintainedByProtectionTimer"), Value::Float(expected_floor2));
+
+    // Active, with a floor of 20: health cannot go below it; no RNG draw.
     set(&mut vm, pawn, "bIsProtectionTimerActive", Value::Bool(true));
     set(&mut vm, pawn, "MinimumHealthMaintainedByProtectionTimer", Value::Float(20.0));
-    assert_eq!(protection(&vm, pawn, 60.0, 50.0, 200.0).unwrap(), 30.0);
-    assert_eq!(protection(&vm, pawn, 10.0, 50.0, 200.0).unwrap(), 10.0);
+    let draws_before = vm.rng.draws();
+    assert_eq!(protection(&mut vm, pawn, 60.0, 50.0, 200.0).unwrap(), 30.0);
+    assert_eq!(protection(&mut vm, pawn, 10.0, 50.0, 200.0).unwrap(), 10.0);
+    assert_eq!(vm.rng.draws(), draws_before);
+
+    // Static player pawn arms without needing a timer slot (bStatic skips SetTimer).
+    let static_pawn = make(&mut vm, "WillowGame.WillowPlayerPawn");
+    set(&mut vm, static_pawn, "bStatic", Value::Bool(true));
+    let _ = protection(&mut vm, static_pawn, 148.0, 150.0, 200.0).unwrap();
+    assert_eq!(get(&vm, static_pawn, "bIsProtectionTimerActive"), Value::Bool(true));
+    assert!(!timers.borrow().is_active(static_pawn, cb, static_pawn));
+
     // Not a player pawn: unchanged.
     let other = make(&mut vm, "Engine.Actor");
-    assert_eq!(protection(&vm, other, 60.0, 50.0, 200.0).unwrap(), 60.0);
+    assert_eq!(protection(&mut vm, other, 60.0, 50.0, 200.0).unwrap(), 60.0);
     // No globals definition: NotRead.
     set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(None));
-    assert!(matches!(protection(&vm, pawn, 10.0, 150.0, 200.0), Err(VmError::NotYet(_))));
+    assert!(matches!(protection(&mut vm, pawn, 10.0, 150.0, 200.0), Err(VmError::NotYet(_))));
+}
+
+/// End-to-end `AdjustDamage` stage 15: AI hit on a `WillowPlayerPawn` arms `EnableProtectionTimer`, clamps damage,
+/// records `ProtectionTimerReduction` and `FinalDamage`, keeps the floor on a second hit, and expires via
+/// `ow_world::timers::update_pass`. Also verifies preflight atomicity before RNG draw and Reference unchanged.
+#[test]
+fn adjust_damage_stage15_arms_protection_timer_clamps_and_expires() {
+    fn setup(parity: ParityMode) -> (Vm, ow_object::ids::FuncId, ObjRef, ObjRef, ObjRef, ObjRef, ow_object::ids::ClassId) {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), parity);
+        vm.add_service(crate::hit::CombatState::default()).unwrap();
+        let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: obj };
+        let byte = PropKind::Byte { enum_: None };
+        let actor_props = vec![decl(&mut vm, "bStatic", PropKind::Bool)];
+        let actor = vm.space.classes.define("Engine.Actor", Some(obj), actor_props).unwrap();
+        let ctrl = vm.space.classes.define("Engine.Controller", Some(actor), vec![]).unwrap();
+        let pctrl_props = vec![decl(&mut vm, "ReceivedAmplifyDamageModifier", PropKind::Float)];
+        let pctrl = vm.space.classes.define("Engine.PlayerController", Some(ctrl), pctrl_props).unwrap();
+        let ai_cls = vm.space.classes.define("Engine.AIController", Some(ctrl), vec![]).unwrap();
+        let pawn_props = vec![
+            decl(&mut vm, "Controller", o.clone()),
+            decl(&mut vm, "HealthVar", PropKind::Float),
+            decl(&mut vm, "HealthMaxVar", PropKind::Float),
+        ];
+        let pawn_cls = vm.space.classes.define("Engine.Pawn", Some(actor), pawn_props).unwrap();
+        let reg_props = vec![
+            decl(&mut vm, "bTrackDamage", PropKind::Bool),
+            decl(&mut vm, "DefaultDamageSurfaceType", byte.clone()),
+        ];
+        let reg_cls = vm.space.classes.define("WillowGame.BodyHitRegionDefinition", Some(obj), reg_props).unwrap();
+        let body_props = vec![decl(&mut vm, "DefaultHitRegion", o.clone())];
+        let body_cls = vm.space.classes.define("WillowGame.BodyClassDefinition", Some(obj), body_props).unwrap();
+        let ref_props = vec![
+            decl(&mut vm, "PoolManager", o.clone()),
+            decl(&mut vm, "PoolIndexInManager", byte.clone()),
+            decl(&mut vm, "PoolGUID", byte.clone()),
+            decl(&mut vm, "Data", o.clone()),
+        ];
+        let ref_ty = vm.space.classes.define_struct("Engine.Actor.ResourcePoolReference", None, ref_props).unwrap();
+        let wpawn_props = vec![
+            decl(&mut vm, "BodyClass", o.clone()),
+            decl(&mut vm, "ShieldArmor", PropKind::Struct(ref_ty)),
+            decl(&mut vm, "ShieldVar", PropKind::Int),
+            decl(&mut vm, "IntrinsicArmor", PropKind::Float),
+            decl(&mut vm, "PlayerAvertDeathChance", PropKind::Float),
+        ];
+        let wpawn = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn_cls), wpawn_props).unwrap();
+        let wplayer_props = vec![
+            decl(&mut vm, "bIsProtectionTimerActive", PropKind::Bool),
+            decl(&mut vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+        ];
+        let wplayer = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(wpawn), wplayer_props).unwrap();
+        let init_props = vec![
+            decl(&mut vm, "BaseValueConstant", PropKind::Float),
+            decl(&mut vm, "BaseValueAttribute", o.clone()),
+            decl(&mut vm, "InitializationDefinition", o.clone()),
+            decl(&mut vm, "BaseValueScaleConstant", PropKind::Float),
+        ];
+        let init_ty = vm.space.classes.define_struct("GearboxFramework.AttributeInitializationData", None, init_props).unwrap();
+        let gdef_props = vec![
+            decl(&mut vm, "ProtectionTimerThreshold", PropKind::Float),
+            decl(&mut vm, "ProtectionTimerMaintainedMaxHealthPct", PropKind::Float),
+            decl(&mut vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
+            decl(&mut vm, "GlobalAIDamageScale", PropKind::Struct(init_ty)),
+        ];
+        let gdef_cls = vm.space.classes.define("WillowGame.GlobalsDefinition", Some(obj), gdef_props).unwrap();
+        let ghold_props = vec![decl(&mut vm, "TheGlobalsDefinition", o.clone())];
+        let ghold_cls = vm.space.classes.define("WillowGame.WillowGlobals", Some(obj), ghold_props).unwrap();
+        let dt_props = vec![
+            decl(&mut vm, "FleshDamageModifier", PropKind::Struct(init_ty)),
+            decl(&mut vm, "CharacterDamageTypeModifierAttribute", o.clone()),
+        ];
+        let dt_cls = vm.space.classes.define("Engine.DamageTypeDefinition", Some(obj), dt_props).unwrap();
+        let mut sum_props = Vec::new();
+        for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+            let mut d = decl(&mut vm, list, byte.clone());
+            d.array_dim = 8;
+            sum_props.push(d);
+        }
+        for f in [
+            "InitialDamage",
+            "PreviousHealth",
+            "ShieldReduction",
+            "DamageDealtToShields",
+            "HitRegionCapReduction",
+            "ProtectionTimerReduction",
+            "FinalDamage",
+        ] {
+            sum_props.push(decl(&mut vm, f, PropKind::Float));
+        }
+        let sum_ty = vm.space.classes.define_struct("WillowGame.DamageEventSummary", None, sum_props).unwrap();
+        let pipe_props = vec![
+            decl(&mut vm, "DamageTypeDef", o.clone()),
+            decl(&mut vm, "ImpactDefinition", o.clone()),
+            decl(&mut vm, "DamageSummary", PropKind::Struct(sum_ty)),
+        ];
+        let pipe_cls = vm.space.classes.define("WillowGame.WillowDamagePipeline", Some(obj), pipe_props).unwrap();
+
+        let gh_decl = ow_vm::api::FunctionDecl::native(ow_core::ObjectPath::parse("Engine.Pawn.GetHealth").unwrap(), "Pawn.GetHealth()")
+            .with_owner(pawn_cls)
+            .with_result(decl(&mut vm, "ReturnValue", PropKind::Float));
+        let gh = vm.declare_function(gh_decl).unwrap();
+        vm.declare_method(pawn_cls, "GetHealth", None, gh).unwrap();
+        vm.register_native_for(
+            gh,
+            Rc::new(|c| {
+                let me = c.this.unwrap();
+                let class = c.vm.space.heap.get(me)?.class;
+                let p = c.vm.space.prop(class, "HealthVar").unwrap();
+                Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+            }),
+        )
+        .unwrap();
+        let gmh_decl = ow_vm::api::FunctionDecl::native(ow_core::ObjectPath::parse("Engine.Pawn.GetMaxHealth").unwrap(), "Pawn.GetMaxHealth()")
+            .with_owner(pawn_cls)
+            .with_result(decl(&mut vm, "ReturnValue", PropKind::Float));
+        let gmh = vm.declare_function(gmh_decl).unwrap();
+        vm.declare_method(pawn_cls, "GetMaxHealth", None, gmh).unwrap();
+        vm.register_native_for(
+            gmh,
+            Rc::new(|c| {
+                let me = c.this.unwrap();
+                let class = c.vm.space.heap.get(me)?.class;
+                let p = c.vm.space.prop(class, "HealthMaxVar").unwrap();
+                Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+            }),
+        )
+        .unwrap();
+        let elapsed_decl = ow_vm::api::FunctionDecl::native(
+            ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.ProtectionTimerElapsed").unwrap(),
+            "WillowPlayerPawn.ProtectionTimerElapsed()",
+        )
+        .with_owner(wplayer);
+        let elapsed = vm.declare_function(elapsed_decl).unwrap();
+        vm.declare_method(wplayer, "ProtectionTimerElapsed", None, elapsed).unwrap();
+        vm.register_native_for(
+            elapsed,
+            Rc::new(|c| {
+                crate::protection_timer::protection_timer_elapsed(c.vm, c.this.unwrap())?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        let adj_params = vec![
+            decl(&mut vm, "IncomingDamage", PropKind::Float),
+            decl(&mut vm, "DamageSeverityPercent", PropKind::Float),
+            decl(&mut vm, "DamagedActor", o.clone()),
+            decl(&mut vm, "DamageInstigator", o.clone()),
+            decl(&mut vm, "HitLocation", PropKind::Float),
+            decl(&mut vm, "DamageSource", PropKind::Class { meta: obj }),
+            decl(&mut vm, "HitMomentum", PropKind::Float),
+            decl(&mut vm, "HitInfo", PropKind::Float),
+        ];
+        let adj_decl = ow_vm::api::FunctionDecl::native(
+            ow_core::ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+            "WillowDamagePipeline.AdjustDamage(float,float,object,object,float,class,float,float)",
+        )
+        .with_owner(pipe_cls)
+        .with_params(adj_params)
+        .with_result(decl(&mut vm, "ReturnValue", PropKind::Struct(sum_ty)));
+        let adj = vm.declare_function(adj_decl).unwrap();
+        vm.register_native_for(adj, Rc::new(crate::damage::adjust_damage)).unwrap();
+
+        let gdef = vm.space.alloc(gdef_cls, "GDef", None, Origin::Runtime).unwrap();
+        set(&mut vm, gdef, "ProtectionTimerThreshold", Value::Float(0.5));
+        set(&mut vm, gdef, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.2));
+        set(&mut vm, gdef, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+        let one_init = Value::structure(init_ty, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+        set(&mut vm, gdef, "GlobalAIDamageScale", one_init.clone());
+        let ghold = vm.space.alloc(ghold_cls, "GHold", None, Origin::Runtime).unwrap();
+        set(&mut vm, ghold, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+        ow_world::query::install(&mut vm).unwrap().borrow_mut().set_globals(ghold);
+        let _ = crate::hit::with_state(&vm, |s| s.globals = Some(gdef));
+        let _ = vm.add_service(ow_world::timers::Timers::new()).unwrap();
+
+        let player = vm.space.alloc(wplayer, "Player", None, Origin::Runtime).unwrap();
+        let pc = vm.space.alloc(pctrl, "PC", None, Origin::Runtime).unwrap();
+        set(&mut vm, pc, "ReceivedAmplifyDamageModifier", Value::Float(1.0));
+        set(&mut vm, player, "Controller", Value::Object(Some(pc)));
+        set(&mut vm, player, "HealthVar", Value::Float(40.0));
+        set(&mut vm, player, "HealthMaxVar", Value::Float(100.0));
+        let reg = vm.space.alloc(reg_cls, "Region", None, Origin::Runtime).unwrap();
+        set(&mut vm, reg, "DefaultDamageSurfaceType", Value::Byte(1));
+        let body = vm.space.alloc(body_cls, "Body", None, Origin::Runtime).unwrap();
+        set(&mut vm, body, "DefaultHitRegion", Value::Object(Some(reg)));
+        set(&mut vm, player, "BodyClass", Value::Object(Some(body)));
+        let dt = vm.space.alloc(dt_cls, "DT", None, Origin::Runtime).unwrap();
+        set(&mut vm, dt, "FleshDamageModifier", one_init);
+        let pipe = vm.space.alloc(pipe_cls, "Pipe", None, Origin::Runtime).unwrap();
+        set(&mut vm, pipe, "DamageTypeDef", Value::Object(Some(dt)));
+        let ai = vm.space.alloc(ai_cls, "AI", None, Origin::Runtime).unwrap();
+        (vm, adj, pipe, player, ai, dt, obj)
+    }
+
+    let (mut vm, adj, pipe, player, ai, dt, obj) = setup(ParityMode::Off);
+    // First test atomicity: a mistyped FinalDamage on a second pipeline fails check_write_in BEFORE stage 15 commits
+    // bIsProtectionTimerActive, arms a timer, or draws RNG.
+    let byte = PropKind::Byte { enum_: None };
+    let o = PropKind::Object { class: obj };
+    let mut bad_props = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(&mut vm, list, byte.clone());
+        d.array_dim = 8;
+        bad_props.push(d);
+    }
+    for f in ["ShieldReduction", "DamageDealtToShields", "HitRegionCapReduction", "ProtectionTimerReduction"] {
+        bad_props.push(decl(&mut vm, f, PropKind::Float));
+    }
+    bad_props.push(decl(&mut vm, "FinalDamage", PropKind::Int));
+    let bad_ty = vm.space.classes.define_struct("WillowGame.BadProt.DamageEventSummary", None, bad_props).unwrap();
+    let bad_pipe_props = vec![
+        decl(&mut vm, "DamageTypeDef", o.clone()),
+        decl(&mut vm, "ImpactDefinition", o),
+        decl(&mut vm, "DamageSummary", PropKind::Struct(bad_ty)),
+    ];
+    let bad_pipe_cls = vm.space.classes.define("WillowGame.BadProtPipeline", Some(obj), bad_pipe_props).unwrap();
+    let bad_pipe = vm.space.alloc(bad_pipe_cls, "BadPipe", None, Origin::Runtime).unwrap();
+    set(&mut vm, bad_pipe, "DamageTypeDef", Value::Object(Some(dt)));
+    let draws_before = vm.rng.draws();
+    let err = vm
+        .call(
+            adj,
+            Some(bad_pipe),
+            vec![
+                Value::Float(39.0),
+                Value::Float(0.0),
+                Value::Object(Some(player)),
+                Value::Object(Some(ai)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Heap(ow_object::heap::HeapError::WrongKind { .. })), "{err:?}");
+    assert_eq!(vm.rng.draws(), draws_before, "no RNG draw when DamageSummary check_write_in fails");
+    assert_eq!(get(&vm, player, "bIsProtectionTimerActive"), Value::Bool(false));
+    assert_eq!(get(&vm, player, "MinimumHealthMaintainedByProtectionTimer"), Value::Float(0.0));
+    let cb = vm.space.names.intern(crate::protection_timer::TIMER_CALLBACK);
+    assert!(!ow_world::timers::timers_of(&vm).unwrap().borrow().is_active(player, cb, player));
+
+    // Now the valid pipeline: hit 39 from health 40 / max 100 (cutoff 50, pct 0.2 -> floor in [1, 20]).
+    let mut peek = vm.rng.crt(crate::protection_timer::PROTECTION_STREAM).clone();
+    let expected_floor = 1.0 + ow_core::rand::frand_f32(&mut peek) * (20.0 - 1.0);
+    let expected_clamped = 40.0 - expected_floor;
+    let expected_reduction = 39.0 - expected_clamped;
+    let out = vm
+        .call(
+            adj,
+            Some(pipe),
+            vec![
+                Value::Float(39.0),
+                Value::Float(0.0),
+                Value::Object(Some(player)),
+                Value::Object(Some(ai)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap();
+    assert_eq!(vm.rng.draws(), draws_before + 1);
+    assert_eq!(get(&vm, player, "bIsProtectionTimerActive"), Value::Bool(true));
+    assert_eq!(get(&vm, player, "MinimumHealthMaintainedByProtectionTimer"), Value::Float(expected_floor));
+    assert!(ow_world::timers::timers_of(&vm).unwrap().borrow().is_active(player, cb, player));
+    let s = out.ret.as_struct().expect("expected DamageEventSummary struct");
+    let layout = vm.space.classes.struct_layout(s.ty).unwrap();
+    let red_idx = layout.field(vm.space.names.find("ProtectionTimerReduction").unwrap()).unwrap().0 as usize;
+    let fd_idx = layout.field(vm.space.names.find("FinalDamage").unwrap()).unwrap().0 as usize;
+    assert_eq!(s.fields[red_idx], Value::Float(expected_reduction));
+    assert_eq!(s.fields[fd_idx], Value::Float(expected_clamped));
+
+    // Second hit while active clamps to the exact same floor with no RNG draw.
+    set(&mut vm, player, "HealthVar", Value::Float(expected_floor + 5.0));
+    let draws_after_first = vm.rng.draws();
+    let out2 = vm
+        .call(
+            adj,
+            Some(pipe),
+            vec![
+                Value::Float(25.0),
+                Value::Float(0.0),
+                Value::Object(Some(player)),
+                Value::Object(Some(ai)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap();
+    assert_eq!(vm.rng.draws(), draws_after_first);
+    let s2 = out2.ret.as_struct().unwrap();
+    assert_eq!(s2.fields[fd_idx], Value::Float(5.0));
+    assert_eq!(s2.fields[red_idx], Value::Float(20.0));
+
+    // Advancing timers past 2.0 s fires ProtectionTimerElapsed, clearing bIsProtectionTimerActive while keeping floor.
+    ow_world::timers::update_pass(&mut vm, player, 2.0).unwrap();
+    assert_eq!(get(&vm, player, "bIsProtectionTimerActive"), Value::Bool(true));
+    ow_world::timers::update_pass(&mut vm, player, 0.1).unwrap();
+    assert_eq!(get(&vm, player, "bIsProtectionTimerActive"), Value::Bool(false));
+    assert_eq!(get(&vm, player, "MinimumHealthMaintainedByProtectionTimer"), Value::Float(expected_floor));
+
+    // ParityMode::Reference is unchanged: does not arm the timer, draws no RNG, does not clamp, and logs the note.
+    let (mut ref_vm, ref_adj, ref_pipe, ref_player, ref_ai, _, _) = setup(ParityMode::Reference);
+    let ref_draws = ref_vm.rng.draws();
+    let ref_out = ref_vm
+        .call(
+            ref_adj,
+            Some(ref_pipe),
+            vec![
+                Value::Float(39.0),
+                Value::Float(0.0),
+                Value::Object(Some(ref_player)),
+                Value::Object(Some(ref_ai)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap();
+    assert_eq!(ref_vm.rng.draws(), ref_draws);
+    assert_eq!(get(&ref_vm, ref_player, "bIsProtectionTimerActive"), Value::Bool(false));
+    assert_eq!(get(&ref_vm, ref_player, "MinimumHealthMaintainedByProtectionTimer"), Value::Float(0.0));
+    let ref_s = ref_out.ret.as_struct().unwrap();
+    assert_eq!(ref_s.fields[fd_idx], Value::Float(39.0));
+    assert_eq!(ref_s.fields[red_idx], Value::Float(0.0));
 }
 
 /// Stage 10's world (review r1 of #822): a pool manager with one shield pool in slot 0 (GUID 3, shield 100), a victim
@@ -326,10 +709,10 @@ fn a_mistyped_protection_field_is_a_data_error() {
     vm.space.classes.define("Test.BadDefinition", Some(object), props).unwrap();
     let bad = make(&mut vm, "Test.BadDefinition");
     set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(bad)));
-    assert!(matches!(protection(&vm, pawn, 10.0, 150.0, 200.0), Err(VmError::Script { .. })));
+    assert!(matches!(protection(&mut vm, pawn, 10.0, 150.0, 200.0), Err(VmError::Script { .. })));
     // Non-finite damage or threshold in stage 15: a data error (review r1 of #822, item 5).
     let (mut vm, _, def, pawn) = world();
-    assert!(matches!(protection(&vm, pawn, f32::NAN, 150.0, 200.0), Err(VmError::Script { .. })));
+    assert!(matches!(protection(&mut vm, pawn, f32::NAN, 150.0, 200.0), Err(VmError::Script { .. })));
     set(&mut vm, def, "ProtectionTimerThreshold", Value::Float(f32::INFINITY));
-    assert!(matches!(protection(&vm, pawn, 10.0, 150.0, 200.0), Err(VmError::Script { .. })));
+    assert!(matches!(protection(&mut vm, pawn, 10.0, 150.0, 200.0), Err(VmError::Script { .. })));
 }

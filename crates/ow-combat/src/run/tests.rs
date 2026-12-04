@@ -1605,7 +1605,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let gdef2 = vm2.space.alloc(gdef2_cls, "GDef", None, Origin::Runtime).unwrap();
     set(&mut vm2, gdef2, "ProtectionTimerThreshold", Value::Float(0.5));
     set(&mut vm2, gdef2, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.2));
-    set(&mut vm2, gdef2, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    // Non-positive duration keeps stage 15's start preflight refusing (`NON_POSITIVE_DURATION`) so this test still
+    // checks atomicity of stages 10 + 13 against a stage-15 refusal.
+    set(&mut vm2, gdef2, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
     let one_init2 = Value::structure(init2_ty, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
     set(&mut vm2, gdef2, "GlobalAIDamageScale", one_init2);
     let ghold2 = vm2.space.alloc(ghold2_cls, "GHold", None, Origin::Runtime).unwrap();
@@ -1662,7 +1664,12 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         )
         .unwrap_err();
     assert!(
-        matches!(&err2, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::TIMER_START)),
+        matches!(
+            &err2,
+            VmError::NotYet(n)
+                if n.missing == ow_core::Missing::NotRead
+                    && n.what.contains(crate::protection_timer::NON_POSITIVE_DURATION)
+        ),
         "{err2:?}"
     );
     assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0), "shield pool unchanged on stage-15 refusal");

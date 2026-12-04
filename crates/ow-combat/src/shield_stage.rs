@@ -224,6 +224,12 @@ fn globals_definition(vm: &Vm) -> Result<ObjRef, VmError> {
         return Err(NotYet::not_read("AdjustDamage stage 15: the world has no globals object", RECORD).into());
     };
     resident(vm, globals)?;
+    let class = vm.space.heap.get(globals)?.class;
+    let prop = vm.space.prop(class, "TheGlobalsDefinition").ok_or_else(|| bad(WHAT, "declares no TheGlobalsDefinition"))?;
+    match vm.space.classes.decl(prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
+        other => return Err(bad(WHAT, format!("TheGlobalsDefinition is declared as {other:?}, not a scalar object"))),
+    }
     match object(vm, globals, "TheGlobalsDefinition", WHAT)? {
         Some(d) => {
             resident(vm, d)?;
@@ -233,10 +239,22 @@ fn globals_definition(vm: &Vm) -> Result<ObjRef, VmError> {
     }
 }
 
-/// Stage 15 (module documentation): the damage after the stage. Reads only; the caller writes the reduction.
-pub fn protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_health: f32) -> Result<f32, VmError> {
+/// Stage 15's write-free, load-free, RNG-free plan (lane IMPL-STAGE15-AND-DIALOG-TEMPLATES): when the timer is already
+/// active or the hit stays above the threshold, `start` is `None` and `damage` is final; when the hit would drop health
+/// below `max_health * ProtectionTimerThreshold` with the timer off, `start` holds the preflighted
+/// `EnableProtectionTimer` commit plan so [`commit_protection`] can arm the timer and clamp `damage` only after every
+/// stage's dry-run succeeds.
+#[derive(Debug)]
+pub struct ProtectionPlan {
+    pub damage: f32,
+    pub(crate) start: Option<crate::protection_timer::PreparedProtectionStart>,
+}
+
+/// Stage 15's preflight (write-free, load-free, RNG-free): either computes the already-active cap / no-op damage or
+/// prepares `EnableProtectionTimer` for commit.
+pub fn plan_protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_health: f32) -> Result<ProtectionPlan, VmError> {
     if !is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
-        return Ok(damage);
+        return Ok(ProtectionPlan { damage, start: None });
     }
     let damage = finite(WHAT, "the damage", damage)?;
     let health = finite(WHAT, "the victim's health", health)?;
@@ -257,19 +275,52 @@ pub fn protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_health:
     if !boolean(vm, victim, "bIsProtectionTimerActive", WHAT)? {
         let cutoff = finite(WHAT, "the protection timer threshold health", max_health * threshold)?;
         if remaining < cutoff {
-            return Err(NotYet::not_read(TIMER_START, RECORD).into());
+            let start = crate::protection_timer::preflight_enable_with_health(vm, victim, definition, health, max_health, WHAT)?;
+            return Ok(ProtectionPlan { damage, start: Some(start) });
         }
-        return Ok(damage);
+        return Ok(ProtectionPlan { damage, start: None });
     }
     let floor = finite(
         WHAT,
         "MinimumHealthMaintainedByProtectionTimer",
         float(vm, victim, "MinimumHealthMaintainedByProtectionTimer", WHAT)?,
     )?;
-    if remaining < floor {
-        return Ok(finite(WHAT, "the capped damage", health - floor)?.max(0.0));
+    let clamped = if remaining < floor {
+        finite(WHAT, "the capped damage", health - floor)?.max(0.0)
+    } else {
+        damage
+    };
+    Ok(ProtectionPlan { damage: clamped, start: None })
+}
+
+/// Dry-runs stage 15's pending `EnableProtectionTimer` commit before any stage commits.
+pub fn check_protection_commit(vm: &Vm, plan: &ProtectionPlan) -> Result<(), VmError> {
+    if let Some(ref start) = plan.start {
+        crate::protection_timer::check_enable_commit(vm, start, WHAT)?;
     }
-    Ok(damage)
+    Ok(())
+}
+
+/// Commits stage 15: when `plan.start` is set, runs `EnableProtectionTimer` (`bIsProtectionTimerActive = true`,
+/// one-shot `ProtectionTimerElapsed` timer when `!bStatic`, `CrtStream::StatusEffect` draw, floor write) and returns
+/// the clamped damage; otherwise returns `plan.damage` without writing or drawing RNG.
+pub fn commit_protection(vm: &mut Vm, plan: &ProtectionPlan) -> Result<f32, VmError> {
+    let Some(ref start) = plan.start else {
+        return Ok(plan.damage);
+    };
+    let floor = crate::protection_timer::commit_enable(vm, start)?;
+    let remaining = finite(WHAT, "the post-hit health", start.health - plan.damage)?;
+    if remaining < floor {
+        Ok(finite(WHAT, "the capped damage", start.health - floor)?.max(0.0))
+    } else {
+        Ok(plan.damage)
+    }
+}
+
+/// Stage 15 (legacy convenience wrapper for tests): plans and commits stage 15, returning the post-stage damage.
+pub fn protection(vm: &mut Vm, victim: ObjRef, damage: f32, health: f32, max_health: f32) -> Result<f32, VmError> {
+    let plan = plan_protection(vm, victim, damage, health, max_health)?;
+    commit_protection(vm, &plan)
 }
 
 #[cfg(test)]

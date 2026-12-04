@@ -1,0 +1,183 @@
+//! Owner: lane IMPL-STAGE15-AND-DIALOG-TEMPLATES (decision 2026-12-04-NNN).
+//! `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` `GetGameStageForSpawnedInventory` and
+//! `SetGameStageForSpawnedInventory` in `ParityMode::Off`. AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! **Clean room.** Implemented from `docs/verification/NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md` (#833, section 2)
+//! alone; this lane did not read the executable, `local/analysis/`, Ghidra or REA output. **Every rule is UNVERIFIED
+//! in the running game.** Reference is unchanged (`death.rs` keeps its Reference binding).
+//!
+//! - Receiver must be resident (`NotRead`) and a `WillowPawn` (`VmError::Script`).
+//! - **`GetGameStageForSpawnedInventory()`** (strictly read-only, load-free, dispatch-free):
+//!   - `WillowAIPawn`: returns scalar `IntProperty` `GameStageForSpawnedInventory`;
+//!   - `WillowPlayerPawn`: checks `Actors::world_info()` -> `GRI` (`WillowGameReplicationInfo`) -> `CurrentPlaythrough`;
+//!     if `CurrentPlaythrough.wrapping_add(1) > 2` and `Controller` is a resident `WillowPlayerController`, returns
+//!     `NotRead` ([`UVHM_OVERPOWER_CHECK`]); otherwise returns scalar `IntProperty` `GameStage`;
+//!   - other `WillowPawn`: returns scalar `IntProperty` `GameStage`.
+//! - **`SetGameStageForSpawnedInventory(int NewGameStage)`**:
+//!   - `WillowAIPawn`: preflights scalar `IntProperty` `GameStageForSpawnedInventory`, clamps `< 2` to `1`, dry-runs
+//!     `Heap::check_write_in`, and commits `Value::Int(clamped)`;
+//!   - `WillowPawn`, `WillowPlayerPawn`, or other non-AI `WillowPawn`: exact no-op (writes nothing).
+
+use ow_core::{NotYet, ParityMode};
+use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
+use ow_vm::api::{NativeCall, Vm};
+use ow_vm::error::VmError;
+use ow_world::actors::Actors;
+
+use crate::combat_music::{bad, is_a};
+use crate::hit::bind_fn;
+
+/// The record of the rules.
+pub const RECORD: &str = "docs/verification/NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md (section 2)";
+
+pub const GET_KEYS: [&str; 3] = [
+    "WillowGame.WillowPawn.GetGameStageForSpawnedInventory",
+    "WillowGame.WillowPlayerPawn.GetGameStageForSpawnedInventory",
+    "WillowGame.WillowAIPawn.GetGameStageForSpawnedInventory",
+];
+pub const SET_KEYS: [&str; 3] = [
+    "WillowGame.WillowPawn.SetGameStageForSpawnedInventory",
+    "WillowGame.WillowPlayerPawn.SetGameStageForSpawnedInventory",
+    "WillowGame.WillowAIPawn.SetGameStageForSpawnedInventory",
+];
+
+/// Refusal text for UVHM Overpower level-cap check on `WillowPlayerPawn` (section 2.2).
+pub const UVHM_OVERPOWER_CHECK: &str = "WillowPlayerPawn.GetGameStage: UVHM Overpower level-cap check";
+
+const WHAT_GET: &str = "WillowPawn.GetGameStageForSpawnedInventory";
+const WHAT_SET: &str = "WillowPawn.SetGameStageForSpawnedInventory";
+const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
+const WILLOW_PLAYER_PAWN: &str = "WillowGame.WillowPlayerPawn";
+const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
+const WILLOW_GRI: &str = "WillowGame.WillowGameReplicationInfo";
+const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
+
+fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm.defs.handle_path(o).unwrap_or_else(|| crate::combat_music::path(vm, o));
+        return Err(NotYet::not_read(format!("{name}: an object the store has not loaded (a load is a write)"), RECORD).into());
+    }
+    Ok(())
+}
+
+fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<PropId, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
+        other => Err(bad(what, format!("{name} is declared as {other:?}, not a scalar {want}"))),
+    }
+}
+
+fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let p = scalar_prop(vm, o, name, "int", |k| matches!(k, PropKind::Int), what)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(i) => Ok(*i),
+        other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let p = scalar_prop(vm, o, name, "object", |k| matches!(k, PropKind::Object { .. }), what)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok(*r),
+        other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+/// Core Off rule for `GetGameStageForSpawnedInventory()` (module documentation). Strictly read-only and load-free.
+pub fn get_game_stage_for_spawned_inventory(vm: &Vm, pawn: ObjRef) -> Result<i32, VmError> {
+    resident(vm, pawn)?;
+    if !is_a(vm, pawn, WILLOW_PAWN)? {
+        return Err(bad(WHAT_GET, "receiver is not a WillowPawn"));
+    }
+    if is_a(vm, pawn, WILLOW_AI_PAWN)? {
+        return scalar_int(vm, pawn, "GameStageForSpawnedInventory", WHAT_GET);
+    }
+    if is_a(vm, pawn, WILLOW_PLAYER_PAWN)? {
+        let info = match vm.service::<Actors>() {
+            Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
+            None => None,
+        };
+        if let Some(info) = info {
+            resident(vm, info)?;
+            if let Some(gri) = scalar_object(vm, info, "GRI", WHAT_GET)? {
+                resident(vm, gri)?;
+                if is_a(vm, gri, WILLOW_GRI)? {
+                    let playthrough = scalar_int(vm, gri, "CurrentPlaythrough", WHAT_GET)?;
+                    // 32-bit signed arithmetic matching C++ (`CurrentPlaythrough + 1 > 2`, excluding i32::MAX overflow).
+                    if playthrough.wrapping_add(1) > 2
+                        && let Some(ctrl) = scalar_object(vm, pawn, "Controller", WHAT_GET)?
+                    {
+                        resident(vm, ctrl)?;
+                        if is_a(vm, ctrl, WILLOW_PLAYER_CONTROLLER)? {
+                            return Err(NotYet::not_read(UVHM_OVERPOWER_CHECK, RECORD).into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scalar_int(vm, pawn, "GameStage", WHAT_GET)
+}
+
+/// Core Off rule for `SetGameStageForSpawnedInventory(NewGameStage)` (module documentation). Write-free preflight.
+pub fn set_game_stage_for_spawned_inventory(vm: &mut Vm, pawn: ObjRef, new_stage: i32) -> Result<(), VmError> {
+    resident(vm, pawn)?;
+    if !is_a(vm, pawn, WILLOW_PAWN)? {
+        return Err(bad(WHAT_SET, "receiver is not a WillowPawn"));
+    }
+    if !is_a(vm, pawn, WILLOW_AI_PAWN)? {
+        return Ok(());
+    }
+    let prop = scalar_prop(vm, pawn, "GameStageForSpawnedInventory", "int", |k| matches!(k, PropKind::Int), WHAT_SET)?;
+    let clamped = if new_stage < 2 { 1 } else { new_stage };
+    let val = Value::Int(clamped);
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(prop), &[], &val)
+        .map_err(|e| bad(WHAT_SET, e.to_string()))?;
+    vm.space.write(pawn, PropAddr::scalar(prop), val)?;
+    Ok(())
+}
+
+fn get_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pawn = c.this.ok_or_else(|| bad(WHAT_GET, "called without a receiver"))?;
+    Ok(Value::Int(get_game_stage_for_spawned_inventory(c.vm, pawn)?))
+}
+
+fn set_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pawn = c.this.ok_or_else(|| bad(WHAT_SET, "called without a receiver"))?;
+    if c.arg_count() < 1 {
+        return Err(bad(WHAT_SET, "expected NewGameStage argument"));
+    }
+    let new_stage = match c.arg(0)? {
+        Value::Int(i) => *i,
+        other => return Err(bad(WHAT_SET, format!("NewGameStage holds {}, not an int", other.kind_name()))),
+    };
+    set_game_stage_for_spawned_inventory(c.vm, pawn, new_stage)?;
+    Ok(Value::None)
+}
+
+/// Binds the six `GetGameStageForSpawnedInventory` / `SetGameStageForSpawnedInventory` keys in Off (keep-existing).
+/// Reference binds nothing here (`death.rs` keeps its Reference binding).
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    for key in GET_KEYS {
+        bind_fn(vm, key, get_native)?;
+    }
+    for key in SET_KEYS {
+        bind_fn(vm, key, set_native)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "loot_gamestage_tests.rs"]
+mod tests;
