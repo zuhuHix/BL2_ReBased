@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-SKILL-EFFECTS-AND-CONSTRAINTS (2026-12-04, pc-hummer, docs only, on docs/native-skill-effects-and-constraints
+from main 8bda5b94, rebased onto 418bc967):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md supplies evidence for future implementation of (1) `Skill.Refresh` non-empty
+`SkillEffects` context-refresh tail (`#844`: `AdjustModifiers(2, true)`, `GetEffectInstigator`,
+`SkillAttributeContextResolver` shortcut and `GatherEffectTargets`, in-place `Modifier.Value` recompute,
+`AdjustModifiers(1, false)`); (2) `Skill.CalculateStateBasedOnConstraints` precedence and
+`CompoundExpressionEvaluator` (`Or = 0`, `And = 1` short-circuit); (3) `Skill` and `SkillEffectManager` script/native
+lifecycle order; and (4) Maya's Motion/Harmony/Cataclysm skill-tree class-name and count census (31 tree skills, 50
+effect rows, 34 constraints, 12 resolver classes, 51 `BehaviorBase` subclasses). No code changed, so no measured number
+moved. UNVERIFIED in game. Decision 2026-12-04-24.
+
 **ANALYST-RESET-AI-AND-SHIELD-DEPLETED (2026-12-04, pc-hummer, docs only, on docs/native-reset-ai-and-shield-depleted
 from main fe092ee4, rebased onto 4995de80):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md supplies the evidence for future Off implementations of (1)
