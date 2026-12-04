@@ -3,33 +3,36 @@
 //!
 //! In the game, `WillowCharacterClassDefinition.CharacterInjuredDefinition` and the attribute definitions, resolvers,
 //! resources, and behaviors its `Injured` state entry (`WillowPawn.injured.BeginState` ->
-//! `AttributeEffect.ApplyAttributeEffects` and `BehaviorBase.RunBehaviors`) and injured/recovery behavior lists reach
-//! are resident in the startup/character packages. The port's store loads handles lazily, so
+//! `AttributeEffect.ApplyAttributeEffects` and `BehaviorBase.RunBehaviors` on `InjuredBehaviors`) reach are resident
+//! in the startup/character packages. The port's store loads handles lazily, so
 //! `AttributeDefinitionBase.ResolveContext`'s load-free preflight meets unloaded attribute definitions and resolver
 //! chain entries.
 //!
-//! This Off-only harness input preloads, in deterministic order, each once (bounded by [`MAX_DEPTH`] and
-//! [`MAX_OBJECTS`]):
+//! This Off-only harness input preloads, in deterministic order, bounded by [`MAX_DEPTH`] (tracking the shallowest
+//! visited depth per object so visit order cannot cut off shallower paths) and [`MAX_OBJECTS`]. The walked field list
+//! below is hand-picked and **UNVERIFIED**-complete:
 //! 1. `class_def.CharacterInjuredDefinition` (when declared and non-None);
 //! 2. every `AttributeEffectData` entry in `InjuredAttributeModifiers`: `AttributeToModify` and
-//!    `BaseModifierValue.{BaseValueAttribute, InitializationDefinition}`;
-//! 3. every behavior in the injured definition's behavior lists (`InjuredBehaviors`, `NoEnemyBehaviors`,
-//!    `DamageEnemyBehaviors`, `KilledEnemyBehaviors`, `RecoveredBehaviors`, `ResurrectedBehaviors`, `RevivedBehaviors`),
+//!    `BaseModifierValue.{BaseValueAttribute, InitializationDefinition}` (plus `PerGradeUpgrade`);
+//! 3. every behavior in `InjuredBehaviors` (the only injured-definition behavior list `injured.BeginState` runs),
 //!    plus each behavior's optional `AttributeEffects`, `AttributeEffect` (`SkillDefinition.SkillEffectDefinitions`),
 //!    `Percentage` (`AttributeInitializationData`), and `Resource`;
-//! 4. for each visited attribute definition: `ContextResolverChain`, `ValueResolverChain`, and `Resource`;
+//! 4. for each visited attribute definition: `ContextResolverChain`, `ValueResolverChain`, `Resource`, and
+//!    `BaseValue` (for `DesignerAttributeDefinition`);
 //! 5. for each visited resolver: `Resource`, `PrimaryHandResource`, `OffHandResource`, `ValueExpressions`,
 //!    `DefaultValue`, and `BaseValue`;
 //! 6. for each visited resource definition: `ResourceContextResolver`;
 //! 7. for each visited initialization definition: `ValueFormula`, `ConditionalInitialization`, `RandomVariance`, and
 //!    `RangeRestriction` (and their nested `AttributeInitializationData` / expression attribute operands).
 //!
-//! Unrelated references on the injured definition (visual, camera, audio, interaction assets) are not loaded. Each
-//! load is logged ([`injured_attr_preload_line`]) as an UNVERIFIED stand-in for package loading. An object already
-//! resident is not logged. A missing field or None reference is skipped silently; a non-resident stand-in is skipped
-//! and logged; a failed load is returned as the step's error. `ParityMode::Reference` is a complete no-op.
+//! Unrelated non-behavior references on the injured definition (visual, camera, audio, interaction assets) and the
+//! other injured-definition behavior lists not reached by `injured.BeginState` are not loaded. Behavior objects in
+//! `InjuredBehaviors` are loaded regardless of class; only their attribute-related fields are followed. Each load is
+//! logged ([`injured_attr_preload_line`]) as an UNVERIFIED stand-in for package loading. An object already resident is
+//! not logged. A missing field or None reference is skipped silently; a non-resident stand-in is skipped and logged; a
+//! failed load is returned as the step's error. `ParityMode::Reference` is a complete no-op.
 
-use ow_core::ParityMode;
+use ow_core::{DetMap, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_vm::api::Vm;
@@ -43,17 +46,8 @@ pub(crate) const MAX_DEPTH: usize = 8;
 /// Maximum distinct objects visited in one preload walk.
 pub(crate) const MAX_OBJECTS: usize = 256;
 
-/// Behavior list properties on `WillowGame.InjuredDefinition`, in deterministic order.
-const INJURED_BEHAVIOR_LISTS: &[&str] = &[
-    "InjuredBehaviors",
-    "TargetedBehaviors",
-    "NoEnemyBehaviors",
-    "DamageEnemyBehaviors",
-    "KilledEnemyBehaviors",
-    "RecoveredBehaviors",
-    "ResurrectedBehaviors",
-    "RevivedBehaviors",
-];
+/// Behavior list properties on `WillowGame.InjuredDefinition` reached by `WillowPawn.injured.BeginState`.
+const INJURED_BEHAVIOR_LISTS: &[&str] = &["InjuredBehaviors"];
 
 /// The log line of one injured-attribute set-up preload.
 pub(crate) fn injured_attr_preload_line(path: &str) -> String {
@@ -61,7 +55,9 @@ pub(crate) fn injured_attr_preload_line(path: &str) -> String {
 }
 
 struct Walk {
-    seen: Vec<ObjRef>,
+    /// Shallowest depth at which each object has been visited, so an object first met near `max_depth` is
+    /// re-walked if reached again at a strictly shallower depth.
+    seen: DetMap<ObjRef, usize>,
     loaded: usize,
     max_depth: usize,
     max_objects: usize,
@@ -72,7 +68,7 @@ struct Walk {
 impl Walk {
     fn new(max_depth: usize, max_objects: usize) -> Self {
         Self {
-            seen: Vec::new(),
+            seen: DetMap::new(),
             loaded: 0,
             max_depth,
             max_objects,
@@ -107,11 +103,16 @@ fn load(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
     Ok(true)
 }
 
-/// Visits `o` once (subject to `max_objects`), loading it if unloaded. Returns `true` when `o` is newly visited and
-/// resident so the caller may inspect its fields.
-fn visit_object(vm: &mut Vm, o: ObjRef, what: &str, walk: &mut Walk) -> Result<bool, VmError> {
-    if walk.seen.contains(&o) {
-        return Ok(false);
+/// Visits `o` at `depth` (subject to `max_objects`), loading it if unloaded. Returns `true` when `o` is resident and
+/// either newly visited or reached again at a strictly shallower depth so its children are walked without visit-order
+/// cutoffs.
+fn visit_object(vm: &mut Vm, o: ObjRef, depth: usize, what: &str, walk: &mut Walk) -> Result<bool, VmError> {
+    if let Some(&prev_depth) = walk.seen.get(&o) {
+        if depth >= prev_depth {
+            return Ok(false);
+        }
+        walk.seen.insert(o, depth);
+        return present(vm, o);
     }
     if walk.seen.len() >= walk.max_objects {
         if !walk.object_capped {
@@ -123,7 +124,7 @@ fn visit_object(vm: &mut Vm, o: ObjRef, what: &str, walk: &mut Walk) -> Result<b
         }
         return Ok(false);
     }
-    walk.seen.push(o);
+    walk.seen.insert(o, depth);
     if load(vm, o)? {
         walk.loaded += 1;
     }
@@ -152,7 +153,7 @@ fn check_depth(vm: &mut Vm, depth: usize, walk: &mut Walk) -> bool {
 }
 
 fn visit_resource(vm: &mut Vm, res: ObjRef, depth: usize, walk: &mut Walk) -> Result<(), VmError> {
-    if !check_depth(vm, depth, walk) || !visit_object(vm, res, "resource definition", walk)? {
+    if !check_depth(vm, depth, walk) || !visit_object(vm, res, depth, "resource definition", walk)? {
         return Ok(());
     }
     if let Some(resolver) = object_slot(vm, res, "ResourceContextResolver")? {
@@ -162,7 +163,7 @@ fn visit_resource(vm: &mut Vm, res: ObjRef, depth: usize, walk: &mut Walk) -> Re
 }
 
 fn visit_resolver(vm: &mut Vm, resolver: ObjRef, depth: usize, walk: &mut Walk) -> Result<(), VmError> {
-    if !check_depth(vm, depth, walk) || !visit_object(vm, resolver, "attribute resolver", walk)? {
+    if !check_depth(vm, depth, walk) || !visit_object(vm, resolver, depth, "attribute resolver", walk)? {
         return Ok(());
     }
     for field in ["Resource", "PrimaryHandResource", "OffHandResource"] {
@@ -182,7 +183,7 @@ fn visit_resolver(vm: &mut Vm, resolver: ObjRef, depth: usize, walk: &mut Walk) 
 }
 
 fn visit_attribute(vm: &mut Vm, attr: ObjRef, depth: usize, walk: &mut Walk) -> Result<(), VmError> {
-    if !check_depth(vm, depth, walk) || !visit_object(vm, attr, "injured attribute definition", walk)? {
+    if !check_depth(vm, depth, walk) || !visit_object(vm, attr, depth, "injured attribute definition", walk)? {
         return Ok(());
     }
     for chain in ["ContextResolverChain", "ValueResolverChain"] {
@@ -192,6 +193,10 @@ fn visit_attribute(vm: &mut Vm, attr: ObjRef, depth: usize, walk: &mut Walk) -> 
     }
     if let Some(res) = object_slot(vm, attr, "Resource")? {
         visit_resource(vm, res, depth + 1, walk)?;
+    }
+    // DesignerAttributeDefinition.BaseValue (AttributeInitializationData).
+    if let Some(base) = prop_value(vm, attr, "BaseValue")? {
+        visit_init_data(vm, &base, depth + 1, walk)?;
     }
     Ok(())
 }
@@ -223,7 +228,7 @@ fn visit_conditional_exprs(vm: &mut Vm, cond: &Value, depth: usize, walk: &mut W
 }
 
 fn visit_init_def(vm: &mut Vm, def: ObjRef, depth: usize, walk: &mut Walk) -> Result<(), VmError> {
-    if !check_depth(vm, depth, walk) || !visit_object(vm, def, "attribute initialization definition", walk)? {
+    if !check_depth(vm, depth, walk) || !visit_object(vm, def, depth, "attribute initialization definition", walk)? {
         return Ok(());
     }
     if let Some(formula) = prop_value(vm, def, "ValueFormula")? {
@@ -284,13 +289,13 @@ fn visit_effect_array(vm: &mut Vm, holder: ObjRef, prop: &str, depth: usize, wal
 }
 
 fn visit_behavior(vm: &mut Vm, beh: ObjRef, depth: usize, walk: &mut Walk) -> Result<(), VmError> {
-    if !check_depth(vm, depth, walk) || !visit_object(vm, beh, "injured behavior", walk)? {
+    if !check_depth(vm, depth, walk) || !visit_object(vm, beh, depth, "injured behavior", walk)? {
         return Ok(());
     }
     visit_effect_array(vm, beh, "AttributeEffects", depth + 1, walk)?;
     if let Some(skill) = object_slot(vm, beh, "AttributeEffect")?
         && check_depth(vm, depth + 1, walk)
-        && visit_object(vm, skill, "injured skill definition", walk)?
+        && visit_object(vm, skill, depth + 1, "injured skill definition", walk)?
     {
         visit_effect_array(vm, skill, "SkillEffectDefinitions", depth + 2, walk)?;
     }
@@ -317,7 +322,7 @@ pub(crate) fn preload_with_limits(
         return Ok(0);
     };
     let mut walk = Walk::new(max_depth, max_objects);
-    if !check_depth(vm, 0, &mut walk) || !visit_object(vm, injured_def, "injured definition", &mut walk)? {
+    if !check_depth(vm, 0, &mut walk) || !visit_object(vm, injured_def, 0, "injured definition", &mut walk)? {
         return Ok(walk.loaded);
     }
     visit_effect_array(vm, injured_def, "InjuredAttributeModifiers", 1, &mut walk)?;

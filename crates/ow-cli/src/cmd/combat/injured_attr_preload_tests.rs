@@ -99,6 +99,7 @@ fn main_package() -> Vec<u8> {
     toy_array_of(&mut t, attr_cls, "ContextResolverChain", "Object", object);
     toy_array_of(&mut t, attr_cls, "ValueResolverChain", "Object", object);
     t.prop("Object", attr_cls, "Resource", 0, object);
+    t.prop("Struct", attr_cls, "BaseValue", 0, init_data);
 
     let skill_cls = t.class("ToySkillDef", object);
     toy_array_of(&mut t, skill_cls, "SkillEffectDefinitions", "Struct", effect_st);
@@ -135,7 +136,9 @@ fn main_package() -> Vec<u8> {
     tags.extend(t.p.object_tag("Resource", res_health));
     let attr_regen = export(&mut t, attr_cls, "Attr_RegenStop", tags);
 
-    // Attribute 2: via BaseModifierValue.InitializationDefinition -> ValueFormula.Multiplier.BaseValueAttribute.
+    // Attribute 2: via BaseModifierValue.InitializationDefinition -> ValueFormula.Multiplier.BaseValueAttribute,
+    // plus DesignerAttributeDefinition.BaseValue -> Attr_FromDesignerBase (LOW-1).
+    let attr_from_designer = export(&mut t, attr_cls, "Attr_FromDesignerBase", Vec::new());
     let val_formula_attr = export(&mut t, resolver_cls, "Val_Formula", Vec::new());
     let tags = obj_list(&mut t, "ValueResolverChain", &[val_formula_attr]);
     let attr_formula = export(&mut t, attr_cls, "Attr_FromFormula", tags);
@@ -144,9 +147,11 @@ fn main_package() -> Vec<u8> {
     formula_body.extend_from_slice(&t.none);
     let tags = struct_prop_tag(&mut t, "ValueFormula", "ToyFormula", formula_body);
     let init_def = export(&mut t, init_def_cls, "InitDef_Scale", tags);
-    let attr_shield = export(&mut t, attr_cls, "Attr_ShieldStop", Vec::new());
+    let designer_base_body = init_struct_bytes(&mut t, attr_from_designer, 0);
+    let tags = struct_prop_tag(&mut t, "BaseValue", "ToyInitData", designer_base_body);
+    let attr_shield = export(&mut t, attr_cls, "Attr_ShieldStop", tags);
 
-    // Behaviors: InjuredBehaviors (plain overlay), KilledEnemyBehaviors (AttributeEffect + Skill), ResurrectedBehaviors (Refill).
+    // Behaviors in InjuredBehaviors (reached by injured.BeginState): overlay, attribute effects + skill, resource refill.
     let beh_overlay = export(&mut t, beh_cls, "Beh_Overlay", Vec::new());
     let attr_skill = export(&mut t, attr_cls, "Attr_SkillBoost", Vec::new());
     let tags = effect_array_tag(&mut t, "SkillEffectDefinitions", &[(attr_skill, 0, 0)]);
@@ -155,7 +160,7 @@ fn main_package() -> Vec<u8> {
     let attr_beh_target = export(&mut t, attr_cls, "Attr_HealthNow", Vec::new());
     let mut tags = effect_array_tag(&mut t, "AttributeEffects", &[(attr_beh_target, attr_beh_base, 0)]);
     tags.extend(t.p.object_tag("AttributeEffect", skill_def));
-    let beh_kill = export(&mut t, beh_cls, "Beh_Kill", tags);
+    let beh_attr = export(&mut t, beh_cls, "Beh_InjuredAttrs", tags);
 
     let attr_refill_pct = export(&mut t, attr_cls, "Attr_AmmoPct", Vec::new());
     let res_ammo = export(&mut t, res_cls, "Res_Ammo", Vec::new());
@@ -164,6 +169,10 @@ fn main_package() -> Vec<u8> {
     tags.extend(t.p.object_tag("Resource", res_ammo));
     let beh_refill = export(&mut t, beh_cls, "Beh_Refill", tags);
 
+    // Behaviors in post-FFYL lists NOT reached by injured.BeginState must stay unloaded (MED-2).
+    let beh_killed_unused = export(&mut t, beh_cls, "Beh_KilledUnused", Vec::new());
+    let beh_resurrect_unused = export(&mut t, beh_cls, "Beh_ResurrectUnused", Vec::new());
+
     let unrelated = export(&mut t, object, "Unrelated_FX", Vec::new());
 
     let mut tags = effect_array_tag(
@@ -171,9 +180,9 @@ fn main_package() -> Vec<u8> {
         "InjuredAttributeModifiers",
         &[(attr_regen, 0, 0), (attr_shield, 0, init_def)],
     );
-    tags.extend(obj_list(&mut t, "InjuredBehaviors", &[beh_overlay]));
-    tags.extend(obj_list(&mut t, "KilledEnemyBehaviors", &[beh_kill]));
-    tags.extend(obj_list(&mut t, "ResurrectedBehaviors", &[beh_refill]));
+    tags.extend(obj_list(&mut t, "InjuredBehaviors", &[beh_overlay, beh_attr, beh_refill]));
+    tags.extend(obj_list(&mut t, "KilledEnemyBehaviors", &[beh_killed_unused]));
+    tags.extend(obj_list(&mut t, "ResurrectedBehaviors", &[beh_resurrect_unused]));
     tags.extend(t.p.object_tag("UnrelatedAsset", unrelated));
     let injured_def = export(&mut t, injured_cls, "InjuredDef_Toy", tags);
 
@@ -306,11 +315,12 @@ fn off_preloads_injured_attributes_and_behaviors_idempotently() {
         "OwnerCtxResolver_1",
         "Val_Health",
         "Attr_ShieldStop",
+        "Attr_FromDesignerBase",
         "InitDef_Scale",
         "Attr_FromFormula",
         "Val_Formula",
         "Beh_Overlay",
-        "Beh_Kill",
+        "Beh_InjuredAttrs",
         "Attr_HealthNow",
         "Attr_RevivePct",
         "Skill_SecondWind",
@@ -328,10 +338,14 @@ fn off_preloads_injured_attributes_and_behaviors_idempotently() {
     want.push(format!("harness input: set-up preload: {} injured attribute/behavior objects loaded", expected.len()));
     assert_eq!(harness(&x.vm), want);
 
-    // Unrelated visual/audio/interaction asset stays unloaded.
+    // Unrelated visual/audio/interaction asset and unreached post-FFYL behavior lists stay unloaded (MED-2).
     let injured_def = obj(&slot(&x.vm, x.class_def, "CharacterInjuredDefinition"));
     let unrelated = obj(&slot(&x.vm, injured_def, "UnrelatedAsset"));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, unrelated), "unrelated asset stays unloaded");
+    let killed_beh = obj(&slot(&x.vm, injured_def, "KilledEnemyBehaviors").elements().unwrap()[0]);
+    let resurrect_beh = obj(&slot(&x.vm, injured_def, "ResurrectedBehaviors").elements().unwrap()[0]);
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, killed_beh), "KilledEnemyBehaviors stays unloaded");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, resurrect_beh), "ResurrectedBehaviors stays unloaded");
 
     // Idempotency: second call loads nothing and logs nothing.
     let loads_after = x.vm.defs.load_transitions();
@@ -350,7 +364,7 @@ fn already_loaded_handles_log_nothing_while_unloaded_children_still_load() {
     x.vm.log.clear();
 
     let n = preload_injured_attributes(&mut x.vm, x.class_def).unwrap();
-    assert_eq!(n, 18, "all 18 children loaded; already-loaded InjuredDef_Toy not counted");
+    assert_eq!(n, 19, "all 19 children loaded; already-loaded InjuredDef_Toy not counted");
     let lines = harness(&x.vm);
     assert!(!lines.iter().any(|l| l.contains("InjuredDef_Toy")), "already-loaded handle must not be logged: {lines:?}");
     assert!(lines.iter().any(|l| l.contains("Attr_RegenStop")), "unloaded child still loads: {lines:?}");
@@ -404,14 +418,17 @@ fn missing_property_is_silent_and_stand_in_is_skipped() {
     assert_eq!(x.vm.defs.load_transitions(), before);
     assert!(harness(&x.vm).is_empty());
 
-    // Stand-in behavior in InjuredBehaviors is logged as skipped while remaining lists still load.
+    // Stand-in behavior in InjuredBehaviors is logged as skipped while later entries in InjuredBehaviors still load.
     let mut y = open("GD_ToyInjured.upk", &bytes, "GD_ToyInjured.PlayerClass_Toy", ParityMode::Off);
     let injured_def = obj(&slot(&y.vm, y.class_def, "CharacterInjuredDefinition"));
     y.vm.defs.ensure_loaded(&mut y.vm.space, injured_def).unwrap();
+    let existing = slot(&y.vm, injured_def, "InjuredBehaviors").elements().unwrap().to_vec();
     let beh_cls = y.vm.find_class("GD_ToyInjured.ToyBehavior").unwrap();
     let stand_in = y.vm.space.alloc_stand_in(beh_cls, "StandIn_Beh", Origin::Default { class: beh_cls }).unwrap();
     let p = y.vm.space.prop(y.vm.space.heap.get(injured_def).unwrap().class, "InjuredBehaviors").unwrap();
-    *y.vm.space.slot_mut(injured_def, PropAddr::scalar(p)).unwrap() = Value::array(vec![Value::Object(Some(stand_in))]);
+    let mut with_stand_in = vec![Value::Object(Some(stand_in))];
+    with_stand_in.extend(existing);
+    *y.vm.space.slot_mut(injured_def, PropAddr::scalar(p)).unwrap() = Value::array(with_stand_in);
     y.vm.log.clear();
     preload_injured_attributes(&mut y.vm, y.class_def).unwrap();
     let lines = harness(&y.vm);
@@ -419,7 +436,58 @@ fn missing_property_is_silent_and_stand_in_is_skipped() {
         lines.iter().any(|l| l.contains("the injured behavior") && l.ends_with("is not resident; skipped")),
         "{lines:?}"
     );
-    assert!(lines.iter().any(|l| l.contains("Beh_Kill")), "later lists still preload: {lines:?}");
+    assert!(lines.iter().any(|l| l.contains("Beh_InjuredAttrs")), "later entries still preload: {lines:?}");
+}
+
+/// LOW-2: an object first visited at `max_depth - 1` (so its children are cut off by the depth cap) is re-walked
+/// when reached later at a strictly shallower depth, loading its children regardless of visit order.
+#[test]
+fn shallower_revisit_re_walks_object_previously_cut_off_by_depth_cap() {
+    let bytes = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "ArrayProperty", "ScriptStruct", "StructProperty"]);
+        let object = t.class("Object", 0);
+        let init_data = toy_struct(&mut t, object, "ToyInitData", None);
+        t.prop("Object", init_data, "BaseValueAttribute", 0, object);
+        t.prop("Object", init_data, "InitializationDefinition", 0, object);
+        let effect_st = toy_struct(&mut t, object, "ToyEffectData", None);
+        t.prop("Object", effect_st, "AttributeToModify", 0, object);
+        t.prop("Struct", effect_st, "BaseModifierValue", 0, init_data);
+        let resolver_cls = t.class("ToyResolver", object);
+        t.prop("Struct", resolver_cls, "DefaultValue", 0, init_data);
+        let attr_cls = t.class("ToyAttribute", object);
+        toy_array_of(&mut t, attr_cls, "ValueResolverChain", "Object", object);
+        let injured_cls = t.class("ToyInjuredDef", object);
+        toy_array_of(&mut t, injured_cls, "InjuredAttributeModifiers", "Struct", effect_st);
+        let class_def_cls = t.class("ToyPlayerClassDef", object);
+        t.prop("Object", class_def_cls, "CharacterInjuredDefinition", 0, object);
+
+        // SharedChild <- SharedAttr.
+        // Entry 0 reaches SharedAttr at depth 3 (= max_depth - 1 for max_depth=4): AttrDeep (1) -> ResDeep (2) -> SharedAttr (3),
+        //   so SharedChild (4) is cut off by max_depth=4.
+        // Entry 1 reaches SharedAttr directly at depth 1, so SharedAttr must re-walk and load SharedChild at depth 2!
+        let shared_child = export(&mut t, resolver_cls, "SharedChild", Vec::new());
+        let tags = obj_list(&mut t, "ValueResolverChain", &[shared_child]);
+        let shared_attr = export(&mut t, attr_cls, "SharedAttr", tags);
+        let b = init_struct_bytes(&mut t, shared_attr, 0);
+        let tags = struct_prop_tag(&mut t, "DefaultValue", "ToyInitData", b);
+        let res_deep = export(&mut t, resolver_cls, "ResDeep", tags);
+        let tags = obj_list(&mut t, "ValueResolverChain", &[res_deep]);
+        let attr_deep = export(&mut t, attr_cls, "AttrDeep", tags);
+
+        let tags = effect_array_tag(&mut t, "InjuredAttributeModifiers", &[(attr_deep, 0, 0), (shared_attr, 0, 0)]);
+        let injured = export(&mut t, injured_cls, "InjuredDef_Order", tags);
+        let tags = t.p.object_tag("CharacterInjuredDefinition", injured);
+        export(&mut t, class_def_cls, "PlayerClass_Order", tags);
+        t.build()
+    };
+
+    let mut x = open("GD_ToyOrder.upk", &bytes, "GD_ToyOrder.PlayerClass_Order", ParityMode::Off);
+    let n = preload_with_limits(&mut x.vm, x.class_def, 4, 256).unwrap();
+    // Loads: InjuredDef_Order, AttrDeep, ResDeep, SharedAttr, SharedChild (5 total; SharedAttr logged once).
+    assert_eq!(n, 5);
+    let lines = harness(&x.vm);
+    assert_eq!(lines.iter().filter(|l| l.contains("SharedAttr")).count(), 1, "SharedAttr loaded once: {lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.contains("SharedChild")).count(), 1, "SharedChild loaded via shallower revisit: {lines:?}");
 }
 
 #[test]

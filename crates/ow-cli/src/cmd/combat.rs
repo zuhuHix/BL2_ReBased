@@ -990,6 +990,9 @@ pub(crate) fn walk_templates(vm: &mut Vm, walk: &mut BodyWalk, templates: &[ObjR
 /// 5a. **Body-class preload:** the body class's definitions `InitializeBehaviorProviders`' preflight reads
 ///    ([`body_class_preload`], lane IMPL-BODYCLASS-PRELOAD), an UNVERIFIED stand-in for their streaming with the
 ///    character.
+/// 5b. **Injured-definition preload:** the player class's `CharacterInjuredDefinition` and the attribute/behavior
+///    handles reached by `InjuredAttributeModifiers` and `InjuredBehaviors` ([`injured_attr_preload`], lane
+///    IMPL-L13-INJURED-ATTR-PRELOAD), an UNVERIFIED stand-in for their streaming with the character class.
 /// 6. **Class select:** the controller's installed `ServerPlayerSelectClass(<Maya's class path>)`.
 pub(crate) fn apply_class_inputs(vm: &mut Vm, controller: ObjRef, class: Option<ObjRef>) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off || has_player_class(vm, controller)? {
