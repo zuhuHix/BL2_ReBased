@@ -405,6 +405,16 @@ Currency, Random, AmmoDropWeight and Constraint are now read in
 [NATIVE_ATTR_RESOLVERS.md](NATIVE_ATTR_RESOLVERS.md). Their Off rules await a fresh implementer; the readings remain
 **UNVERIFIED** in the running game.
 
+**Read since (2026-12-04, [NATIVE_ATTR_RESOLVER_GAPS.md](NATIVE_ATTR_RESOLVER_GAPS.md), decision `2026-12-04-NNN`):**
+`EquippedInventoryAttributeContextResolver`'s `IBodyPawn.GetAWillowPawn` call and every `IBodyPawn` implementation;
+`AttributeSlotEffectAttributeValueResolver` and `WillowInventory`'s `IAttributeSlotEffectProvider` /
+`GetInventoryDefinition` slot selection; `ResourcePoolStateAttributeValueResolver` and
+`ResourcePool.IsResourcePoolInState` (all states and `bIntegerOnlyUpdates`); `TargetableAttributeValueResolver`'s
+refuse-false write virtuals, remaining `ITargetable.IsChampion` classes, and all nine `DoesSpawnChampion` bodies;
+`WillowMind` and every remaining subclass's `INounAttributeProvider` implementation; and
+`ObjectPropertyAttributeValueResolver` / `ReadOnlyObjectPropertyAttributeValueResolver` superclass lookup, missing
+property fallback, and plain (non-attribute) property rules. Every rule remains **UNVERIFIED** in the running game.
+
 ## Not read yet
 - Bodies of `AttributeDefinitionMultiContext.StaticGetAttributeValues`, `GetDescriptors`, `GetDescriptorFromContext`, `UObject.GetAttributeModiferDescriptor`
   formatting; `AttributeMultiContextResolver` subclasses.

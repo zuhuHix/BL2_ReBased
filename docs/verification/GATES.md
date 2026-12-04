@@ -148,6 +148,21 @@ typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `Tri
 pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
 `ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
 `ObjectVariables` allocators). UNVERIFIED in game.
+**ANALYST-ATTR-RESOLVER-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-attr-resolver-gaps from main
+0c70b77e, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_ATTR_RESOLVER_GAPS.md closes the
+six remaining `NotRead` native gaps in `crates/ow-attr/`: (1) `EquippedInventoryAttributeContextResolver`
+(`IBodyPawn.GetAWillowPawn` and `WillowPawn` / `WillowVehicleBase` implementations); (2)
+`AttributeSlotEffectAttributeValueResolver` and `IAttributeSlotEffectProvider` (`GetInventoryDefinition` across
+`WillowWeapon` / `WillowItem` subclasses, `AttributeSlotMaxActivated` limit, first activated `SlotName` match); (3)
+`ResourcePoolStateAttributeValueResolver` and `ResourcePool.IsResourcePoolInState` (shared across all five pool
+classes; `bIntegerOnlyUpdates` truncation on `RPS_Filled`, double-precision `0.0001` tolerance,
+`CurrentValue < MaxValue` on `RPS_Depleted`, `IsRegenerating != 0` on `RPS_Regenerating`); (4)
+`TargetableAttributeValueResolver` (write virtuals all false; `IsChampion` across every native `ITargetable` class and
+`DoesSpawnChampion` across all nine balance classes); (5) `INounAttributeProvider` open step 3 (`WillowMind` matches
+`GearboxMind`; remaining pawn/weapon subclasses match their bases); and (6) `ObjectPropertyAttributeValueResolver` /
+`ReadOnlyObjectPropertyAttributeValueResolver` (superclass lookup proven, missing properties return `0.0` / `false`,
+plain non-attribute properties return `0.0` on `ObjectProperty` and read `Float`/`Int`/`Byte` on
+`ReadOnlyObjectProperty`). No code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
