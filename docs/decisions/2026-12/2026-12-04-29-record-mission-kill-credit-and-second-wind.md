@@ -79,5 +79,11 @@ Recorded in
 - Docs-only change; no production code touched. Every rule stays `UNVERIFIED` in the running game until checked with
   `bl-sdk`.
 - Checked with `git diff --check origin/main..HEAD`, `python -I -S tools/leak_gate.py --range origin/main..HEAD`,
-  `python tools/decisions_index.py --check --baseline origin/main` (tested under a temporary two-digit number and
-  restored to `NNN`), and zero-CR / clean-room / line-length checks.
+  `python tools/decisions_index.py --check --baseline origin/main` (passing under final decision number `-29`), and
+  zero-CR / clean-room / line-length checks.
+- **Review r1 (#851):** Rebased onto `origin/main` (`75ea2cdda`, refreshing `GATES.md`, `LOW-5`); settled Rulings 1 and
+  2 directly in `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` §4.2 and stated outright that
+  `LocalPlayer.ClearPostProcessSettingsOverride` stays typed `NotRead` whenever a `LocalPlayer` is present (`HIGH-1`,
+  `MED-2`); updated Verification above for final `-29` (`MED-3`); polished clean-room phrasing (`LOW-4`); stated
+  explicitly in §2.5 that `ShouldGrantAlternateReward` returns `false` when `InitialObjectiveSet` is `None` (`LOW-6`);
+  and picked one clear `UNVERIFIED` Off rule for `bMissionWeapon` Case C matching §2.3 (`LOW-7`).

@@ -253,13 +253,14 @@ Resolves the open items in [NATIVE_MISSION_SCRIPT_BRIDGE.md](NATIVE_MISSION_SCRI
   in `Mission.ObjectiveDefs`; if valid and within the record's progress array, takes `progress = ObjectivesProgress[i]`
   (or `TranslateObjectiveCount(progress)` when `bRememberItemsWithinObjective` is set) and returns true iff that value
   equals `Objective.ObjectiveCount`.
-- **`MissionDefinition.ShouldGrantAlternateReward(ObjectivesProgress)`:** follows `InitialObjectiveSet` through
-  `NextSet` links to the final set in the chain, then walks that final set's `ObjectiveDefinitions` in order. For each
-  objective, looks up its index in `ObjectiveDefs`; if missing or past the end of `ObjectivesProgress`, returns false.
-  Otherwise computes `required = Objective.TranslateObjectiveCount(Objective.ObjectiveCount)` (using the sign-extended
-  byte `ObjectiveCount`) and returns true as soon as `ObjectivesProgress[index] < required`. If every objective in the
-  final set meets or exceeds `required`, returns false. (Note: when `bRememberItemsWithinObjective` is false,
-  `required` is simply `ObjectiveCount`; when `bRememberItemsWithinObjective` is true, passing `ObjectiveCount` into
+- **`MissionDefinition.ShouldGrantAlternateReward(ObjectivesProgress)`:** if `InitialObjectiveSet` is `None`, returns
+  `false` immediately; otherwise follows `InitialObjectiveSet` through `NextSet` links to the final set in the chain,
+  then walks that final set's `ObjectiveDefinitions` in order. For each objective, looks up its index in
+  `ObjectiveDefs`; if missing or past the end of `ObjectivesProgress`, returns false. Otherwise computes
+  `required = Objective.TranslateObjectiveCount(Objective.ObjectiveCount)` (using the sign-extended byte
+  `ObjectiveCount`) and returns true as soon as `ObjectivesProgress[index] < required`. If every objective in the final
+  set meets or exceeds `required`, returns false. (Note: when `bRememberItemsWithinObjective` is false, `required` is
+  simply `ObjectiveCount`; when `bRememberItemsWithinObjective` is true, passing `ObjectiveCount` into
   `TranslateObjectiveCount` computes popcount of `ObjectiveCount` rather than popcount of `ObjectivesProgress[index]`,
   a native quirk that should be confirmed against a real-game bitmask mission if ever encountered.)
 - **`MissionDefinition.GetCurrencyReward(PC, bAlt)` and `GetOptionalCreditReward(PC)`:** confirms
@@ -366,8 +367,8 @@ exit sequence when Maya gets a kill in Fight For Your Life:
 
 #### 3.2.1 `Actor.SetCanTarget(bool bCanTarget)`
 
-- **Virtual table resolution:** `Actor`, `Pawn`, `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` all share the
-  exact same implementation.
+- **Shared implementation:** one implementation shared by `Actor`, `Pawn`, `WillowPawn`, `WillowPlayerPawn`, and
+  `WillowAIPawn`.
 - **Does:** sets `Actor.bCanTarget` to the boolean argument. Touches no other field, sets no dirty flag, and makes no
   script or engine calls.
 
@@ -378,8 +379,7 @@ Virtual pair on `WillowPawn`, overridden on `WillowPlayerPawn` and `WillowAIPawn
 - **Base `WillowPawn`:** `GetRevivePct` returns `0.0`; `SetRevivePct` is a no-op.
 - **`WillowPlayerPawn`:**
   - `GetRevivePct`: casts `PlayerReplicationInfo` to `WillowPlayerReplicationInfo`; returns its `RevivePct` float if
-    valid, else `0.0` (read from the shared getter pattern; the raw getter entry point is a small thunk paired with
-    `SetRevivePct`).
+    valid, else `0.0`.
   - `SetRevivePct(Pct)`: casts `PlayerReplicationInfo` to `WillowPlayerReplicationInfo`; if `None`, does nothing.
     Otherwise, before writing `PRI.RevivePct := Pct`, checks the injured dialog-threshold helper: if a dialog event
     and threshold float are configured, the old `PRI.RevivePct` is strictly less than the threshold, and `Pct` is at
@@ -387,8 +387,8 @@ Virtual pair on `WillowPawn`, overridden on `WillowPlayerPawn` and `WillowAIPawn
     event with `(Reviver, Self)` (presentation/dialog only; never fires when `Pct` is `-1.0` on Second Wind exit or
     when `Pct` decreases). Then writes `PRI.RevivePct := Pct`.
 - **`WillowAIPawn`:** `SetRevivePct(Pct)` writes `Pct` directly to `WillowAIPawn.RevivePct` (`UNVERIFIED` (fitted):
-  the class layout lags slightly before this float field; matched by property type and sibling getter/setter pair);
-  `GetRevivePct` returns that field.
+  `class_layout.py` did not resolve this field; matched by property type and the getter/setter pair); `GetRevivePct`
+  returns that field.
 
 #### 3.2.3 `WillowPlayerController.NotifyInstinctSkillAction(EInstinctSkillActions Action)`
 
@@ -448,10 +448,9 @@ allies, etc.):
 - **`WillowPlayerPawn.UpdateInjuredOverrideAnimNode()`:** if `Mesh` is non-`None`, queries the animation tree for
   nodes named `InjuredOverride` and switches their active child slot to entry 0 when `UseInjuredDefinitionOverride > 0`
   or entry 1 otherwise. Pure animation presentation; changes no gameplay state.
-- **`LocalPlayer.ClearPostProcessSettingsOverride(optional float BlendOutTime)`:** its exec thunk dispatches to a
-  virtual on `ULocalPlayer` (the virtual body itself was not resolved in this pass and stays `NotRead` until read or
-  covered by an explicit hub ruling); script calls it from `WillowPlayerController.ClearInjuredState` only when
-  `Player` is a `LocalPlayer`.
+- **`LocalPlayer.ClearPostProcessSettingsOverride(optional float BlendOutTime)`:** native implementation was not
+  resolved in this pass and stays typed `NotRead` whenever a `LocalPlayer` is present (Ruling 1, section 6); script
+  calls it from `WillowPlayerController.ClearInjuredState` only when `Player` is a `LocalPlayer`.
 
 ---
 
@@ -488,12 +487,13 @@ raise `VmError::Script` runs in a **write-free preflight** before any mutation i
      index past array end).
 5. **`MissionTracker.NotifyPawnDied` stat-keyed objectives and `KillRestrictions`:**
    - **Preflight:** dead pawn resident; if any matching objective has `bUseKillRestrictions` set, validate
-     `KillRestrictions` struct fields before enqueueing; if `bMissionWeapon` takes Case C (`BehaviorBase` outer
-     `FiringModeDefinition`) without live confirmation, either implement the exact firing-mode check or refuse with
-     typed `NotRead` until confirmed.
+     `KillRestrictions` struct fields before enqueueing.
    - **Rule:** maintain the `(StatId, Objective)` multimap across set activation/deactivation/completion; enqueue
      objectives matching `MissionObjectiveToUpdateOnDeath`, `CharacterClass.KilledStatID`, and
-     `Allegiance.AllegianceKilledStat` after passing `KillRestrictions`.
+     `Allegiance.AllegianceKilledStat` after passing `KillRestrictions` (including `bMissionWeapon` Case C as read in
+     section 2.3: when `DamageCauser` is a `BehaviorBase` whose `Outer` is a `FiringModeDefinition` and `InstigatedBy`
+     has a non-`None` `Pawn`, match that exact `FiringModeDefinition` against the pawn's primary or secondary equipped
+     `WillowWeapon` and return true immediately — `UNVERIFIED` in game).
 6. **`Actor.SetCanTarget(bool)`:**
    - **Preflight:** receiver resident `Actor` declaring `bCanTarget` (bool); arg 0 bool; dry-run write via
      `Heap::check_write_in`, else `VmError::Script`.
@@ -513,12 +513,13 @@ raise `VmError::Script` runs in a **write-free preflight** before any mutation i
      `DurationOfLastKillSkillActivation` on fresh activation), invoke script `UpdateKillSkills(true/false)` (rolling
      back `KillSkillTimeRemaining` to `0.0` if `UpdateKillSkills(true)` returns false), and set `bNetDirty := true`.
 
-### 4.2 Presentation and telemetry hooks (proposed under hub ruling `2026-12-04-05`)
+### 4.2 Presentation and telemetry hooks (settled rulings 1 and 2, extending `2026-12-04-05`)
 
-Pending hub approval (section 6):
+Approved 2026-12-04 (decision `2026-12-04-29`, section 6; `ParityMode::Off` only, `ParityMode::Reference` unchanged,
+`UNVERIFIED` in game):
 
-- **Headless presentation stand-ins (Off ONLY when explicit headless presentation setting is enabled; logged as a
-  harness input; `Reference` unchanged; `UNVERIFIED`):**
+- **Ruling 1 — Headless presentation stand-ins (Off ONLY when explicit headless presentation setting is enabled; logged
+  as a harness input; `Reference` unchanged; `UNVERIFIED`):**
   - `WillowHUDGFxMovie.DisplaySecondWind()` and `DisplayGenericRevive(...)`: preflight receiver/args; log and no-op
     when headless presentation is enabled (typed `NotPorted` when disabled).
   - `WillowPawn.SetInstanceDataOwnerVisibility(bool)`: preflight receiver and `InstanceDataState` array; if no
@@ -530,10 +531,10 @@ Pending hub approval (section 6):
     only when an upward threshold crossing would trigger dialog, log and skip the dialog call when headless
     presentation is enabled (typed `NotPorted` when disabled).
   - `LocalPlayer.ClearPostProcessSettingsOverride`: when `LocalPlayer` is `None` (headless controller with no
-    `LocalPlayer`), script never calls it; if a `LocalPlayer` is present, keep typed `NotRead` unless hub approves a
-    headless presentation stand-in (since the `ULocalPlayer` virtual body itself was not read).
-- **Headless telemetry / stats stand-ins (Off ONLY when explicit headless telemetry/presentation setting is enabled;
-  logged as a harness input; `Reference` unchanged; `UNVERIFIED`):**
+    `LocalPlayer`), script never calls it; whenever a `LocalPlayer` is present, it stays typed `NotRead` with no
+    stand-in (Ruling 1, section 6).
+- **Ruling 2 — Headless telemetry / stats stand-ins (Off ONLY when explicit headless telemetry/presentation setting is
+  enabled; logged as a harness input; `Reference` unchanged; `UNVERIFIED`):**
   - `WillowPlayerStats.IncrementPlayerSecondWindStat(...)`: preflight receiver and args; log the resolved stat
     category and no-op when headless telemetry stand-in is enabled (typed `NotPorted` when disabled).
   - `MissionDefinition.GetItemRewardsForPlayer` Leviathan `RecordItemSpawnedEventForPlayer` call (source 3): skip and
@@ -610,13 +611,13 @@ No live game session was run. The following `bl-sdk` observations (the RTSE way,
    `KillSkillTimeRemaining`, `DurationOfLastKillSkillActivation`, `KillSkillDurationMultiplier`, and `PlayerSkillTree`
    (section 3.2.3).
 3. **Not read in this pass:**
-   - `MissionTracker.RunMissionCustomEvent` (`AMissionTracker` virtual body not resolved via RTTI/constructor scan;
-     stays `NotRead` until resolved).
+   - `MissionTracker.RunMissionCustomEvent` (`AMissionTracker` native implementation not resolved; stays `NotRead`
+     until resolved).
    - `LocalPlayer.ClearPostProcessSettingsOverride` (`ULocalPlayer` virtual body not resolved; script only calls it
      when `Controller.Player` is a `LocalPlayer`).
    - `MissionCreditRewardFormula` package attribute default values (data decoding, not native code).
-4. **Hub rulings (approved 2026-12-04, extending `2026-12-04-05`, Off only, logged as harness input, `Reference` unchanged,
-   `UNVERIFIED`):**
+4. **Hub rulings (approved 2026-12-04, extending `2026-12-04-05`, Off only, logged as harness input, `Reference`
+   unchanged, `UNVERIFIED`):**
    - **Ruling 1 (Second Wind presentation stand-ins):** approve explicit headless Off presentation stand-ins for
      `WillowHUDGFxMovie.DisplaySecondWind`, `WillowHUDGFxMovie.DisplayGenericRevive`,
      `WillowPawn.SetInstanceDataOwnerVisibility` (when `PrimitiveComponent` entries exist),
