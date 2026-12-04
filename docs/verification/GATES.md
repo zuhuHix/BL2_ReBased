@@ -60,6 +60,18 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-KILL-XP-AND-MAYA-RESOLVERS (2026-12-04, pc-hummer, docs only, on docs/native-kill-xp-and-maya-resolvers from
+main 4995de80, rebased onto ee2fe65c):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md
+supplies evidence for future implementation of (1) kill XP (`WillowExperiencePipeline.CalculateExperiencePointsForKill`,
+`AwardCombatExperienceToParty`, `WillowPlayerController.ExpEarn`, `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`,
+`ExperienceResourcePool.ApplyExpPointsToExpLevel`, and script `ExpLevelUp` / `OnExpLevelChange`); (2) Maya's unread
+context resolvers (`SkillAttributeContextResolver` native C++ virtual, `WillowMindAttributeContextResolver`,
+`StatusEffectChanceModifierResolver`, `CurrentProficiencySkillAttributeContextResolver`, plus scripted
+`DesignerAttributeContextResolver*` and `AIComponentAttributeContextResolver`); and (3) all remaining `NotRead`
+branches in Maya's evaluators (`WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`,
+`VehiclePassengerExpressionEvaluator`, `PostureStateExpressionEvaluator`, `SkillExpressionEvaluator`). No code changed,
+so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
+
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3

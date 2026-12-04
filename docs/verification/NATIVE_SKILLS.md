@@ -475,6 +475,8 @@ bodies, `SkillEffectManager.GetActiveSkillForInstigator*`, `IsSkillActive`, `IsS
 `Skill.GetAttributeContexts` body in detail, `SkillTreeGFxObject.*` natives (lane G5), `WillowHUDGFxMovie.UpdateSkillPoints` and
 the other HUD skill natives (lane G5), `WillowClassMod.IsModifyingSkill`, `SkillExpressionEvaluator.Evaluate`,
 `ActionSkill.*` natives other than their script call sites, `ExperienceResourcePool` update (covered by the XP notes).
+*(Read since, 2026-12-04: [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) sections 2.4
+and 4.5 detail `ExperienceResourcePool` update / `ApplyExpPointsToExpLevel` and `SkillExpressionEvaluator.Evaluate`.)*
 
 ## Corrections to earlier notes
 - NATIVE_PHASELOCK_TARGETING (section 4 and "cooldown pool's native update was not read"): the pool update is now read
