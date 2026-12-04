@@ -377,6 +377,12 @@ goes through the same pipeline, the victim sees `OnTakeDamage` with `DamageSourc
 - **Implementer checklist:** chance clamp [0,1], per-surface base chance 20/30/15/15, duration 5 s, tick 0.33 s, damage
   per tick = elapsed x DPS, damage type of ticks = the `_Status` definition, source = status-effect source.
 - **Open:** exact chance factor set; spreading; the effect's own stat/skill hooks.
+- **Read since (2026-12-04):**
+  [NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md](NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md) section 2 refines the
+  chance factors, query helpers, script `ApplyStatusEffect` + `UpdateRegionData` (correcting re-application: non-DoT
+  does not refresh, DoT spills to adjacent regions, higher DPS replaces in place preserving `AccumulatedSpreadTime`,
+  equal/lower DPS resets `TotalElapsedTime` only), and native `StatusEffectsComponent::Tick` (`OngoingEffects`
+  duration/shield/health accumulation, natural-expiration event 41, and tail-entry `LastPrimaryStatusEffect`).
 
 ## 9. Death of an AI pawn
 

@@ -69,6 +69,11 @@ reads only the array's length. It writes, loads and draws nothing.
 - Who adds to `PhaseLockHolds` (a Phaselock hold of `Behavior_AIHold`'s kind, NATIVE_AI_HOLDS.md) was not read. A
   freshly spawned target holds none.
 - `AIComponent`'s own entry for this virtual was not read. The native is declared on `WillowAIComponent` only.
+- **Read since (2026-12-04):**
+  [NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md](NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md) section 4 checks all
+  three `WillowAIComponent` subclasses (`WillowAIBlackboardComponent`, `WillowAIDenComponent`, and script-only
+  `WillowAIEncounterComponent`) and confirms none overrides `PhaseLockOnHold`, `HoldPhaseLock`, `ReleasePhaseLock`,
+  `HeadLookOnHold`, `OnHold`, `Hold`, `Release`, or `AIComponent`'s five typed hold queries.
 
 ## 3. What the port does not do yet: the component's `Owner`
 

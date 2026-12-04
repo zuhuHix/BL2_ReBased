@@ -61,7 +61,10 @@ first found. For each candidate:
    the aspect ratio so `x` and `y` are in the same units (fractions of the half-screen height); `depth` = the view-space
    depth `w` (not straight-line distance).
 3. **Target's own screen radius:** `rT = radius × RadiusMultiplier / (depth × tan(FOV / 2))`, with the target's
-   auto-aim radius (an `ITargetable` query, not read further) and the camera FOV.
+   auto-aim radius (an `ITargetable` query, not read further; **read since** in
+   [NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md](NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md) section 3.2 alongside
+   the auto-aim center, `IsAutoAimTarget`, `IsTargetable`, and LOS aim point across `Pawn` to `WillowAIPawn`) and the
+   camera FOV.
 4. **Magnetism radius** (`GetLogMagnetismRange` is the matching script-visible name):
 
    ```
@@ -112,9 +115,12 @@ three Phaselock constraints fail to `SKILL_Deactivated`.
 | `VehiclePassengerExpressionEvaluator` (`bNotInVehicle`, `bAttachedRider`) | activation, while active and while paused | not in a vehicle → `bNotInVehicle`; in one → true if `bDriver` and it is a `WillowVehicle`, or `bAttachedRider` / `bPassenger` matches the seat kind | always true (no vehicles). Consistent for the slice |
 
 `Pawn.IsAliveAndWell` itself was not read (only that the evaluator calls it); "alive and not injured" is the reading
-of its name. **Implement:** `GateOpen` (`OpenWillowPhaselock.cpp:171`) with weapon-action = not putting away / not
-holstered / no melee in progress (reload allowed), healthy = alive and not injured, and a per-tick while-active check
-that ends a running Phaselock when Maya goes down.
+of its name (**read since** in
+[NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md](NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md) section 3.1: one shared
+virtual across `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` checking `!bDeleteMe`,
+`!bIsInjured`, and `!bIsDead`). **Implement:** `GateOpen` (`OpenWillowPhaselock.cpp:171`) with weapon-action = not
+putting away / not holstered / no melee in progress (reload allowed), healthy = alive and not injured, and a per-tick
+while-active check that ends a running Phaselock when Maya goes down.
 
 **Confirmation:** in the game, press the action-skill key during a reload (the reading says it casts), during weapon
 swap put-away (should not), and get downed while a target is held (the reading says the lock ends immediately).
