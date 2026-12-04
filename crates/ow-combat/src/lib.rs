@@ -18,6 +18,7 @@ pub mod hit;
 pub mod hit_region_cap;
 pub mod holds;
 pub mod bcyl_tail;
+pub mod bleed_natives;
 pub mod combat_music;
 pub mod link34;
 pub mod l3_death_tail;

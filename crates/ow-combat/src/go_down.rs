@@ -60,39 +60,26 @@ pub const COLLISION_LAYER: &str = "the world's collision";
 /// The natives of section 3.2 whose class implementation is not resolved: `NotRead` at entry.
 /// `WillowPlayerController.UpdateInputContext` left the list (lane PLACEHOLDER-SHADOWS): `ow_world::world::after_login`
 /// binds the native's own rule (its section 3.2), and in every world this entry was the binding given up.
-pub const UNRESOLVED: [&str; 9] = [
-    "Engine.Controller.IsLocalController",
-    "Engine.PlayerController.IsLocalController",
+/// `IsLocalController`, `SetHidden`, `TermRagdoll`, `PlayCameraAnim`, `StopCameraAnim`, `MarkDLEsForUpdate`, and
+/// `RefreshPawnGearLikenessComponents` left the list (lane IMPL-LINK14-BLEED-NATIVES): `crate::bleed_natives` binds
+/// their rules first.
+pub const UNRESOLVED: [&str; 1] = [
     // `WillowPawn`'s and `WillowAIPawn`'s `GetParent` left the list (lane IMPL-BOUNDING-CYLINDER-AND-AFTER,
     // NATIVE_BOUNDING_CYLINDER_AND_AFTER.md section 5): `crate::bcyl_tail` binds their rule.
     // `WillowPawn`'s and `WillowPlayerPawn`'s `SetDefaultStance` left the list (lane IMPL-MAYA9-NATIVES,
     // NATIVE_MAYA9_AND_AFTER.md section 3.1): `crate::stance` binds their rules, first. `WillowAIPawn`'s is not read.
     "WillowGame.WillowAIPawn.SetDefaultStance",
-    "Engine.Actor.SetHidden",
     // `Actor.SetHardAttach` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives` binds
     // its rule for four classes and its own refusal for the rest.
     // `Actor.SetBase` left the list (lane IMPL-LINK6-AFTER-TAKE): `ow_world::world::set_base` binds its rule, and its
     // own refusal for a receiver outside the seven read classes.
-    "Engine.Pawn.TermRagdoll",
-    "WillowGame.WillowPlayerController.PlayCameraAnim",
-    "WillowGame.WillowPlayerController.StopCameraAnim",
-    "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate",
-    "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents",
 ];
 
 /// The natives answered `NotRead` with a fixed text, and that text's record.
-pub const NOT_READ: [(&str, &str, &str); 5] = [
-    (
-        "WillowGame.StatusEffectsComponent.ClearAllStatusEffects",
-        "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager step",
-        RECORD,
-    ),
-    ("Engine.Actor.SetCollision", "Actor.SetCollision: the collision hash and touch updates", RECORD),
-    // `Actor.SetCollisionSize` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives`.
-    ("Engine.Actor.SetLocation", "Actor.SetLocation: not read", RECORD_RESPAWN),
-    ("Engine.Actor.SetRotation", "Actor.SetRotation: not read", RECORD_RESPAWN),
-    ("WillowGame.WillowGameInfo.ResetAI", "WillowGameInfo.ResetAI: the per-entry conditions and the AI resets", RECORD_DOWN),
-];
+/// `StaticTriggerTemplateEvent` left the list (lane IMPL-STAGE15-AND-DIALOG-TEMPLATES): `crate::dialog_templates`
+/// binds its rule first. `ClearAllStatusEffects`, `SetCollision`, `SetLocation`, `SetRotation`, and `ResetAI` left
+/// the list (lane IMPL-LINK14-BLEED-NATIVES): `crate::bleed_natives` binds their rules first.
+pub const NOT_READ: [(&str, &str, &str); 0] = [];
 
 /// The events that end in the shared statistics submit routine (NATIVE_MISSION_TEXT_LIST.md section 5): answered
 /// nothing in Off under hub ruling R3. `RecordMissionStatusChangedEventForPlayer` shares it too and is bound by the lane
@@ -132,6 +119,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Lane IMPL-L3-DEATH-TAIL: IsCharmed, IsChampion, PlayTechDeath, ActivateEventRule, CheckInjured,
     // AIComponent.SetTarget, WillowAIComponent.ClearState, and GetTechDeathIndexForDamageType (#843, #841 §3).
     crate::l3_death_tail::register(vm)?;
+    // Link 13-14 bleed-out natives (lane IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5).
+    crate::bleed_natives::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");
@@ -167,7 +156,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(v)
     })?;
     bind_fn(vm, "WillowGame.WillowPlayerPawn.SetShadowCasting", set_shadow_casting)?;
-    bind_fn(vm, "Engine.Controller.IsUsingVehicleEx", is_using_vehicle_ex)?;
+    // `Controller.IsUsingVehicleEx` moved to `crate::bleed_natives` (lane IMPL-LINK14-BLEED-NATIVES).
     // The events that end in the statistics submit routine (hub ruling R3, review of #504; NATIVE_MISSION_TEXT_LIST.md
     // section 6, step 4): the port has no telemetry service, so in Off each answers nothing, with no write and no
     // `NotYet`, for every player. A port answer, UNVERIFIED.
@@ -306,20 +295,6 @@ fn set_shadow_casting(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(error(format!("{WHAT}: InstanceDataState.Data is not an array")));
     }
     Err(NotYet::not_read("SetShadowCasting: which component flags it sets", RECORD).into())
-}
-
-/// `Controller.IsUsingVehicleEx(bCheckDrivenVehicle, out Vehicle)` (NATIVE_RESPAWN_STATIONS.md 3.1): with no `Pawn`,
-/// false and a None vehicle; with one, the pawn's own vehicle answer is not read (`NotRead`).
-fn is_using_vehicle_ex(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "Controller.IsUsingVehicleEx";
-    let me = this(c, WHAT)?;
-    if object_required(c.vm, me, "Pawn", WHAT)?.is_some() {
-        return Err(NotYet::not_read("Controller.IsUsingVehicleEx: the pawn's vehicle answer", RECORD_RESPAWN).into());
-    }
-    if c.arg_count() > 1 {
-        c.set_out(1, Value::Object(None))?;
-    }
-    Ok(Value::Bool(false))
 }
 
 /// `GearboxDialogComponent.StopTalking(optional Tag, optional bool)` (NATIVE_DIALOG.md): with no live line (the
