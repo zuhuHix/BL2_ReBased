@@ -20,8 +20,9 @@ here is UNVERIFIED in the running game.** `ParityMode::Reference` stays complete
   - **`WillowPlayerController.PlayCameraAnim` / `StopCameraAnim`** (§5.4): no-op when `CameraAnimPlayer` (by fit) is
     `None`, typed `NotRead` when non-`None`.
   - **`Controller.IsLocalController` / `PlayerController.IsLocalController`** (§5.5): `true` for non-`PlayerController`
-    and standalone `PlayerController`, delegating networked player controllers to `IsLocalPlayerController`; also
-    allow-listed `Engine.PlayerController.IsLocalController` beside `Engine.Controller.IsLocalController` in
+    and standalone `PlayerController`, querying read-only `ow_world::world::is_local_player` directly on networked
+    player controllers (never loading class code or dispatching `IsLocalPlayerController`); also allow-listed
+    `Engine.PlayerController.IsLocalController` beside `Engine.Controller.IsLocalController` in
     `ow_behavior::kernel::run::READ_ONLY_QUERIES`.
   - **`WillowPawn.StopSounds`** (§5.6) and **`WillowPlayerPawn.MarkDLEsForUpdate`** (§5.13): walk `Components`
     checking residency of every non-`None` entry; no-op when no `AkComponent` / `DynamicLightEnvironmentComponent` is
@@ -44,15 +45,16 @@ here is UNVERIFIED in the running game.** `ParityMode::Reference` stays complete
     is enabled and no collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`), and refuses
     with typed `NotRead` whenever geometry is held or the setting is off.
   - **`WillowGameInfo.ResetAI`** (§5.12): checks the [`AiRegistry`] VM service directly (never a live-actor scan);
-    absent or empty -> no-op; non-empty -> typed `NotRead`.
+    explicitly installed and empty -> no-op; absent (unknown membership) or non-empty -> typed `NotRead`.
   - **`WillowPawn.RefreshPawnGearLikenessComponents`** (§5.14): zeroes `HolsteredWeaponSlotUsed` and
     `CurrentNumOfHolsteredWeaponSlots` when `InvManager`, `Mesh`, `HolsteredWeaponSlots`, and
     `HolsteredWeaponDisplaySlots` are empty; otherwise typed `NotRead`.
   - **`Actor.SetHidden`** (§5.15): unchanged -> no-op; empty `Components` -> commits `bHidden` and `bNetDirty`;
     non-empty `Components` -> typed `NotPorted` before any write when [`HeadlessPresentation`] is off, or commits both
     `bHidden` and `bNetDirty` and logs a harness input when enabled in `Off`.
-  - **Headless harness wiring (`crates/ow-cli/src/cmd/slice_gate.rs`):** enables `HeadlessPresentation` and
-    `HeadlessNoGeometryTeleport` on the Off combat world setup (default off in unit tests; Reference untouched).
+  - **Headless harness wiring (`crates/ow-cli/src/cmd/slice_gate.rs`):** enables `HeadlessPresentation` on the Off
+    combat world setup and limits `HeadlessNoGeometryTeleport` to the mapless combat route (`map.is_none()`; default
+    off in unit tests; Reference untouched).
 - **Tests (synthetic fixtures):** `crates/ow-combat/src/bleed_natives_tests.rs` covers §7 ("Link 13-14 natives" items
   1 and 3-13) on invented classes; updated superseded placeholder assertions in `crates/ow-combat/src/go_down/tests.rs`.
 - **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
@@ -78,3 +80,9 @@ here is UNVERIFIED in the running game.** `ParityMode::Reference` stays complete
     entries) before writes, and require `HolsteredWeaponSlots` / `HolsteredWeaponDisplaySlots` to be declared as
     3-entry fixed arrays (`array_dim == 3`).
   - `bleed_natives_tests.rs`: asserted literal `7` for `OngoingEffects` length and added tests for all review fixes.
+- **Review r2 (#832, 2026-12-04):**
+  - `bleed_natives_tests.rs`: added `Vm::class_code_loads()` to `counters()` and exercised networked
+    `IsLocalController` while the controller's package code is still cold/unloaded before registering the
+    `IsLocalPlayerController` spy override, asserting 0 class-code loads and 0 override invocations.
+  - Aligned the top summary bullets above with the r1 fixes (`is_local_player`, absent `AiRegistry` -> `NotRead`, and
+    mapless-only `HeadlessNoGeometryTeleport` in `slice_gate.rs`).

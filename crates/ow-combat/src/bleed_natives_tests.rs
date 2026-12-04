@@ -135,11 +135,12 @@ fn rot_val(sid: StructId, p: i32, y: i32, r: i32) -> Value {
     Value::structure(sid, vec![Value::Int(p), Value::Int(y), Value::Int(r)])
 }
 
-fn counters(vm: &Vm) -> (u64, u64, u64) {
+fn counters(vm: &Vm) -> (u64, u64, u64, u64) {
     (
         vm.space.heap.committed_writes(),
         vm.rng.draws(),
         vm.defs.load_transitions(),
+        vm.class_code_loads(),
     )
 }
 
@@ -180,7 +181,7 @@ fn fx(mode: ParityMode) -> Fx {
     // Minimal WillowGame.upk declaring WillowGameInfo.GetSkillManager, WillowPawn, WillowPlayerPawn,
     // and WillowPlayerController.
     let willow = {
-        let mut t = ScriptToy::new(&["Object"]);
+        let mut t = ScriptToy::new(&["Object", "Bool"]);
         let c = t.p.add_import("Core", "Package", 0, "Core");
         let obj = t.p.add_import("Core", "Class", c, "Object");
         let eng = t.p.add_import("Core", "Package", 0, "Engine");
@@ -196,7 +197,17 @@ fn fx(mode: ParityMode) -> Fx {
             &FunctionSpec::new(NATIVE, "GetSkillManager"),
             |_| None,
         );
-        t.class("WillowPlayerController", eng_pc);
+        let wpc = t.class("WillowPlayerController", eng_pc);
+        let cold_pc = t.class("ColdPlayerController", wpc);
+        t.function(
+            cold_pc,
+            "IsLocalPlayerController",
+            &[],
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "IsLocalPlayerController"),
+            |_| None,
+        );
         let wp = t.class("WillowPawn", eng_pawn);
         t.class("WillowPlayerPawn", wp);
         t.build()
@@ -685,55 +696,87 @@ fn is_local_controller_handles_ai_standalone_and_networked_delegation() {
     set(&mut x.vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
     assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(true));
 
-    // Networked -> uses the read-only world local-player query, NEVER loads class code or dispatches an override.
-    let override_called = Rc::new(Cell::new(false));
-    let called_flag = Rc::clone(&override_called);
-    let ilpc = x.vm.find_function("Engine.PlayerController.IsLocalPlayerController").unwrap();
-    x.vm.register_native_for(
-        ilpc,
-        Rc::new(move |_| {
-            called_flag.set(true);
-            Ok(Value::Bool(true))
-        }),
-    )
-    .unwrap();
+    // Also test a genuinely COLD/unloaded package subclass (`WillowGame.ColdPlayerController`, whose own
+    // `IsLocalPlayerController` code has never been loaded): networked `IsLocalController` must NOT load its code.
+    let cold_base = {
+        let (code, store) = x.vm.defs.code_mut();
+        let key = code.find_class(store, "WillowGame.ColdPlayerController").unwrap();
+        code.define_layout(store, &mut x.vm.space.names, &mut x.vm.space.classes, key)
+            .unwrap()
+    };
+    let o_prop = PropKind::Object { class: x.object };
+    let cold_props = vec![
+        decl(&mut x.vm, "WorldInfo", o_prop.clone()),
+        decl(&mut x.vm, "Player", o_prop),
+        decl(&mut x.vm, "bDeleteMe", PropKind::Bool),
+    ];
+    let cold_sub = def_class(&mut x.vm, "Test.ColdPlayerController", cold_base, cold_props);
+    let cold_pc = make(&mut x.vm, cold_sub, "ColdPC");
+    set(&mut x.vm, cold_pc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    assert_eq!(
+        x.vm.find_loaded_method(cold_sub, "IsLocalPlayerController", None),
+        None,
+        "ColdPlayerController class code must start unloaded"
+    );
 
     set(&mut x.vm, wi, "NetMode", Value::Byte(3)).unwrap(); // NM_Client
-    // Without Actors service -> LayerAbsent, zero writes/loads, override NOT invoked.
+    // Without Actors service -> LayerAbsent, zero writes/loads/class-code loads.
     let before = counters(&x.vm);
     assert!(matches!(
-        x.vm.call(x.f_pc_local, Some(wpc), vec![]),
+        x.vm.call(x.f_pc_local, Some(cold_pc), vec![]),
         Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
     ));
     assert_eq!(counters(&x.vm), before);
-    assert!(!override_called.get());
+    assert_eq!(x.vm.find_loaded_method(cold_sub, "IsLocalPlayerController", None), None);
 
-    // With Actors service: unlisted WPC with Player=None -> false; listed WPC -> true; zero writes/loads.
+    // With Actors service: unlisted ColdPC with Player=None -> false; listed -> true; zero class-code loads.
     let mut actors = Actors::new(x.actor);
     actors.place_world_info(wi).unwrap();
     let actors_svc = x.vm.add_service(actors).unwrap();
     let before = counters(&x.vm);
-    assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(x.vm.call(x.f_pc_local, Some(cold_pc), vec![]).unwrap().ret, Value::Bool(false));
     assert_eq!(counters(&x.vm), before);
-    assert!(!override_called.get());
+    assert_eq!(x.vm.find_loaded_method(cold_sub, "IsLocalPlayerController", None), None);
 
-    // Unlisted WPC with non-None Player -> NotPorted, zero writes/loads.
+    // Unlisted ColdPC with non-None Player -> NotPorted, zero writes/loads/class-code loads.
     let player_obj = make(&mut x.vm, x.object, "RemoteConn");
-    set(&mut x.vm, wpc, "Player", Value::Object(Some(player_obj))).unwrap();
+    set(&mut x.vm, cold_pc, "Player", Value::Object(Some(player_obj))).unwrap();
     let before = counters(&x.vm);
     assert!(matches!(
-        x.vm.call(x.f_pc_local, Some(wpc), vec![]),
+        x.vm.call(x.f_pc_local, Some(cold_pc), vec![]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
     ));
     assert_eq!(counters(&x.vm), before);
-    assert!(!override_called.get());
+    assert_eq!(x.vm.find_loaded_method(cold_sub, "IsLocalPlayerController", None), None);
 
-    // Listed local player -> true, zero writes/loads, override still NOT invoked.
-    actors_svc.borrow_mut().add_local_player(wpc).unwrap();
+    // Listed local player -> true, zero writes/loads/class-code loads; ColdPlayerController STILL unloaded!
+    actors_svc.borrow_mut().add_local_player(cold_pc).unwrap();
     let before = counters(&x.vm);
-    assert_eq!(x.vm.call(x.f_pc_local, Some(wpc), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(x.vm.call(x.f_pc_local, Some(cold_pc), vec![]).unwrap().ret, Value::Bool(true));
     assert_eq!(counters(&x.vm), before);
-    assert!(!override_called.get());
+    assert_eq!(
+        x.vm.find_loaded_method(cold_sub, "IsLocalPlayerController", None),
+        None,
+        "networked IsLocalController must never load controller class code"
+    );
+
+    // Even when an IsLocalPlayerController override IS loaded and registered on a controller, networked
+    // IsLocalController never invokes it.
+    let override_called = Rc::new(Cell::new(false));
+    let called_flag = Rc::clone(&override_called);
+    let ilpc = x.vm.find_function("WillowGame.ColdPlayerController.IsLocalPlayerController").unwrap();
+    x.vm.register_native_for(
+        ilpc,
+        Rc::new(move |_| {
+            called_flag.set(true);
+            Ok(Value::Bool(false))
+        }),
+    )
+    .unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_pc_local, Some(cold_pc), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(counters(&x.vm), before);
+    assert!(!override_called.get(), "override must never be dispatched");
 }
 
 /// §7 item 6: `WillowPawn.StopSounds` and `WillowPlayerPawn.MarkDLEsForUpdate`
