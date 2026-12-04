@@ -315,12 +315,13 @@ pub const LINKS: [Link; 14] = [
         &[
             "cash:3000",
             "swing:{adult}:melee",
+            "tick:2.1",
             "swing:{adult}:melee",
             "swing:{adult}:melee",
         ],
         &["enemy_attacks_maya"],
         Evidence::Row("down.total."),
-        "three more scripted swings of link 4's adult (S-f, decision 2026-11-16-54)",
+        "three more scripted swings of link 4's adult with a 2.1 s tick past the protection timer (S-f, decision 2026-11-16-54)",
     ),
     link(
         "bleed_out_respawn",

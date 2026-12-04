@@ -60,3 +60,7 @@ are untouched.
   extended precision (`f64::from(max_health) * f64::from(threshold) > 1.0`) while keeping `f32` `cutoff` for
   `health >= cutoff && remaining < cutoff`; and kept a non-empty shield pool in `run/tests.rs` so the shield-plan and
   hit-region-tracker refusal assertions both run. Reference remains unchanged; every rule remains UNVERIFIED in game.
+- **Runner R `c76` follow-up (`go_down` link in `crates/ow-cli/src/cmd/slice_gate.rs`):** inserted `"tick:2.1"` between
+  swing 1 and swing 2 of `go_down`. Observed on `c76`: swing 1 now arms the 2.0 s protection timer, so zero-delay swings
+  2-3 stayed clamped at the floor (matching `NATIVE_DOWN_TIMERS.md:236`); `"tick:2.1"` lets `ProtectionTimerElapsed`
+  fire before swing 2.
