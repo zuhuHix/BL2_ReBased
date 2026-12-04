@@ -43,9 +43,33 @@ Clean room: implemented from `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL
     - `crates/ow-combat/src/run.rs`: wraps `"spawn"` and `"player"` in `Run::step` with `WriteMark::now(&self.world.vm)`
       in `Off` so any `NotYet` escaping after writes (such as an unloaded link in `ControllerList`) carries the
       partial-writes prefix (preserving `Missing` kind and record) and latches `Run`'s sticky stop.
-- **Prerequisite note:** PR #824's Off `WorldController` and `ControllerPool` handlers on `WorldQuery` are a separate
-  prerequisite not yet landed on `origin/main` (`665e14e5`), so drop-weight query evaluation over `ControllerList`
-  activates once #824 lands; synthetic tests here verify the populated `WorldInfo.ControllerList` ordering directly.
+- **Prerequisite note:** PR #824's Off `WorldController` and `ControllerPool` handlers on `WorldQuery` landed on
+  `origin/main` in #822 (`ow_combat::links5_13_14::install_queries`, wired in `cmd/combat.rs`); synthetic tests
+  below exercise those production queries directly over `WorldInfo.ControllerList`.
+- **Review r1 (#830, 2026-12-04):**
+  - Rebased cleanly onto `origin/main` (`8bda5b94f`), preserving both regression suites in
+    `crates/ow-combat/src/run/tests.rs`.
+  - **Off `Spawn` `WorldInfo` residency (`crates/ow-world/src/actors.rs`):** checked `resident_for_join(vm,
+    world_info)` in `Off` before allocating class defaults or reading `WorldInfo.NetMode` / `TimeSeconds`, so a
+    short-slot or unloaded `WorldInfo` holder surfaces typed `NotRead` (`RECORD_CONTROLLER_JOIN`, unmarked, zero
+    writes) rather than `VmError::Heap`. Added `off_spawn_with_short_slot_world_info_returns_not_read_before_reading_fields`.
+  - **Off `Spawn` controller template preflight (`crates/ow-world/src/actors.rs`):** split `plan_controller_join`
+    into `plan_controller_join_inner(vm, c, check_duplicate)` so pre-allocation template preflight keeps residency,
+    declaration, cycle, and write-compatibility checks without rejecting a template `source` already in
+    `ControllerList`, leaving duplicate checking to `join_controller(vm, actor)` on the freshly allocated `ObjRef`.
+    Added `off_spawn_from_harness_controller_template_already_in_controller_list_succeeds`.
+  - **`hit::spawn_player` ordering (`crates/ow-combat/src/hit.rs`):** writes `controller.Role` and
+    `controller.WorldInfo`, immediately calls `harness_join_controller(vm, controller)`, and only then writes
+    `pawn.Role` and `pawn.WorldInfo`, matching `NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 4.2. Added
+    `spawn_player_joins_controller_before_writing_pawn_role_and_world_info`.
+  - **Production query assertions (`crates/ow-combat/src/run/tests.rs`, `crates/ow-cli/src/cmd/combat/tests.rs`):**
+    asserted `EngineQuery::WorldController` at indices `0..=3` (`[extra_player, mind, map_player, None]`) and
+    `EngineQuery::ControllerPool` skipping the AI `mind` (`Ok(None)`) via `links5_13_14::install_queries` and
+    `cmd/combat.rs`'s `world(...)`.
+  - **CLI mission regression & literal log checks (`crates/ow-cli/src/cmd/mission.rs`,
+    `crates/ow-world/src/world/tests.rs`, `crates/ow-combat/src/run/tests.rs`,
+    `crates/ow-mission/src/bridge/adopt_tests.rs`):** added `mission_run_script_mode_joins_controller_in_off_and_logs_unverified`
+    and switched all harness-join log assertions to literal expected strings containing `(UNVERIFIED)`.
 - **Tests (synthetic fixtures, section 7 "The join" items 1–8):**
   - `crates/ow-world/src/world/tests.rs` (`controller_list_join_tests`): newest-first harness joins + log line,
     Reference no-op, missing `ControllerList` / missing `WorldInfo` no-ops vs unloaded `WorldInfo` holder `NotRead`,

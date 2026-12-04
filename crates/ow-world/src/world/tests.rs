@@ -4698,8 +4698,8 @@ mod link6 {
 mod controller_list_join_tests {
     use super::*;
     use crate::actors::{
-        RECORD_CONTROLLER_JOIN, SpawnRequest, WorldList, destroy, harness_join_controller, harness_join_line,
-        join_controller, list_members, spawn,
+        RECORD_CONTROLLER_JOIN, SpawnRequest, WorldList, destroy, harness_join_controller, join_controller,
+        list_members, spawn,
     };
     use ow_core::Missing;
     use ow_object::ids::PropAddr;
@@ -4732,8 +4732,24 @@ mod controller_list_join_tests {
             assert_eq!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(), vec![c2, c1]);
             let p1 = crate::pools::object_path(&x.w.vm.space, c1);
             let p2 = crate::pools::object_path(&x.w.vm.space, c2);
-            assert!(x.w.vm.log.iter().any(|l| l == &harness_join_line(&p1)));
-            assert!(x.w.vm.log.iter().any(|l| l == &harness_join_line(&p2)));
+            let expected1 = format!(
+                "harness input: {p1} joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+                 post-begin-play step does (UNVERIFIED)"
+            );
+            let expected2 = format!(
+                "harness input: {p2} joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+                 post-begin-play step does (UNVERIFIED)"
+            );
+            assert!(
+                x.w.vm.log.iter().any(|l| l == &expected1),
+                "expected literal log line {expected1:?}, got {:?}",
+                x.w.vm.log
+            );
+            assert!(
+                x.w.vm.log.iter().any(|l| l == &expected2),
+                "expected literal log line {expected2:?}, got {:?}",
+                x.w.vm.log
+            );
 
             // Item 2: Reference links nothing and logs nothing.
             let mut r = fx_in(false, ParityMode::Reference);
@@ -5077,6 +5093,69 @@ mod controller_list_join_tests {
                 other => panic!("expected NotYet from base search, got {other:?}"),
             }
             assert!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap().is_empty());
+        });
+    }
+
+    /// Review r1 (#830, MED 2): calling Off `Spawn` directly against a short-slot / unloaded `WorldInfo` holder
+    /// surfaces the typed `NotRead` refusal before reading `NetMode` or `TimeSeconds` (never `VmError::Heap`), with
+    /// zero writes, loads, or allocations.
+    #[test]
+    fn off_spawn_with_short_slot_world_info_returns_not_read_before_reading_fields() {
+        run(|| {
+            let mut x = fx_in(true, ParityMode::Off);
+            let actor_cls = x.class("Actor");
+            let wi_cls = x.class("WorldInfo");
+            let ctrl_cls = x.class("Controller");
+            let spawner = x.w.vm.instantiate(actor_cls, "Spawner").unwrap();
+            let short_wi = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(wi_cls, "ShortSlotWI", ow_object::heap::Origin::Default { class: wi_cls })
+                .unwrap();
+            let mut lazy_actors = crate::actors::Actors::new(actor_cls);
+            lazy_actors.place_world_info(short_wi).unwrap();
+            lazy_actors.begin_play();
+            *x.w.actors().borrow_mut() = lazy_actors;
+
+            let before = counters(&x);
+            match spawn(&mut x.w.vm, spawner, &SpawnRequest::new(Some(ctrl_cls))) {
+                Err(VmError::NotYet(n)) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+                    assert!(!ow_core::notyet::is_partial_writes(&n.what), "unmarked pre-write refusal: {n}");
+                }
+                other => panic!("expected typed NotRead from Off Spawn with short-slot WorldInfo, got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "no writes, loads, or allocations");
+        });
+    }
+
+    /// Review r1 (#830, MED 3): calling Off `Spawn` with a harness-made controller `template` that is already in
+    /// `WorldInfo.ControllerList` (and absent from the level actor list) succeeds, allocates a distinct controller
+    /// `ObjRef`, and prepends the spawned controller ahead of the template in `ControllerList`.
+    #[test]
+    fn off_spawn_from_harness_controller_template_already_in_controller_list_succeeds() {
+        run(|| {
+            let mut x = fx_in(true, ParityMode::Off);
+            let wi = x.wi;
+            let ctrl_cls = x.class("Controller");
+            // Harness-made controller template: NOT in `Actors.list`, already joined into `WorldInfo.ControllerList`.
+            let tmpl = x.w.vm.instantiate(ctrl_cls, "HarnessTemplateCtrl").unwrap();
+            assert!(harness_join_controller(&mut x.w.vm, tmpl).unwrap());
+            assert_eq!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(), vec![tmpl]);
+
+            let mut req = SpawnRequest::new(Some(ctrl_cls));
+            req.template = Some(tmpl);
+            let spawned = spawn(&mut x.w.vm, wi, &req)
+                .expect("template already in ControllerList must not reject the distinct spawned controller")
+                .expect("spawned controller");
+            assert_ne!(spawned, tmpl, "spawned controller has a distinct ObjRef");
+            assert_eq!(
+                list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap(),
+                vec![spawned, tmpl],
+                "spawned controller prepended ahead of template"
+            );
         });
     }
 }

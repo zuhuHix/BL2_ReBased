@@ -1255,14 +1255,14 @@ pub fn spawn_player(vm: &mut Vm, level: i32) -> Result<Player, VmError> {
     let info = instantiate_from_defaults(vm, info_class)?;
     set_required(vm, info, "ExpLevel", Value::Int(level), unit)?;
     let (authority, world) = with_state(vm, |s| (s.authority, s.world))?;
-    for actor in [controller, pawn] {
-        set_required(vm, actor, "Role", Value::Byte(authority), unit)?;
-        set_required(vm, actor, "WorldInfo", Value::Object(world), unit)?;
-    }
+    set_required(vm, controller, "Role", Value::Byte(authority), unit)?;
+    set_required(vm, controller, "WorldInfo", Value::Object(world), unit)?;
     // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
-    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): right after the controller's WorldInfo is set and before
-    // any write standing for Possess.
+    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): immediately after the controller's WorldInfo write and
+    // before pawn Role/WorldInfo or any write standing for Possess (review r1 of #830).
     ow_world::actors::harness_join_controller(vm, controller)?;
+    set_required(vm, pawn, "Role", Value::Byte(authority), unit)?;
+    set_required(vm, pawn, "WorldInfo", Value::Object(world), unit)?;
     set_required(
         vm,
         controller,
