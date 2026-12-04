@@ -162,7 +162,7 @@ classes; `bIntegerOnlyUpdates` truncation on `RPS_Filled`, double-precision `0.0
 `GearboxMind`; remaining pawn/weapon subclasses match their bases); and (6) `ObjectPropertyAttributeValueResolver` /
 `ReadOnlyObjectPropertyAttributeValueResolver` (superclass lookup proven, missing properties return `0.0` / `false`,
 plain non-attribute properties return `0.0` on `ObjectProperty` and read `Float`/`Int`/`Byte` on
-`ReadOnlyObjectProperty`). No code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-NNN.
+`ReadOnlyObjectProperty`). No code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-38.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /

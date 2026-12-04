@@ -1,6 +1,6 @@
 # Native attribute resolver gaps in `ow-attr` (2026-12-04)
 
-AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-ATTR-RESOLVER-GAPS` (decision `2026-12-04-NNN`), the
+AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-ATTR-RESOLVER-GAPS` (decision `2026-12-04-38`), the
 analyst half of the clean room: **another lane implements this note.** Raw Ghidra output and local scripts stay under
 ignored `local/analysis/attr-resolver-gaps/`. This note is written strictly in our own words: no decompiler output,
 pseudo-code, addresses, byte offsets, storage widths, vtable indices, or listing structure. **Every rule here is
@@ -544,7 +544,7 @@ All fixtures use invented values built with `package()` / `tag()` (AGENTS.md rul
    `ObjectPropertyAttributeValueResolver` pointed at a plain non-attribute property and at a nonexistent property name
    (expect `0.0` for both on `ObjectProperty`, and the numeric field value on `ReadOnlyObjectProperty`).
 
-## 10. Open items and Hub rulings requested
+## 10. Open items and Hub rulings (approved 2026-12-04: R1 match native Ok(0.0); R2 match native Ok(false))
 
 - **UNVERIFIED in game:** every rule in this note rests on static Ghidra and cooked-package analysis and stays
   `UNVERIFIED` until confirmed in a maintainer-approved bl-sdk session.

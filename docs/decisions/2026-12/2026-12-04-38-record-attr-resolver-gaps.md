@@ -70,10 +70,9 @@ confirmation checks in [NATIVE_ATTR_RESOLVER_GAPS.md](../../verification/NATIVE_
 
 - **Verified:** nothing in the running game; every rule remains `UNVERIFIED` pending live bl-sdk confirmation
   (`NATIVE_ATTR_RESOLVER_GAPS.md` section 9).
-- **Hub rulings requested:**
-  - **R1:** whether Off should match native (`Ok(0.0)`) or retain `AttrError::BadData` for out-of-range enum bytes in
-    `AttributeSlotEffect` (`SlotProperty >= 2`) and `ResourcePoolState` (`PoolState >= 3`).
-  - **R2:** whether Off `targetable.rs` should return `Ok(false)`, `BadData`, or keep `DOES_SPAWN_CHAMPION` `NotRead`
-    for `BaseBalanceDefinition` and the five inventory/item/weapon/class-mod balance classes whose native body logs a
-    pure-virtual error and returns `false`.
+- **Hub rulings (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):**
+  - **R1:** match native (`Ok(0.0)`) in Off for out-of-range enum bytes in `AttributeSlotEffect` (`SlotProperty >= 2`)
+    and `ResourcePoolState` (`PoolState >= 3`), keeping strict type/`array_dim == 1` checks for corrupt declarations.
+  - **R2:** match native (`Ok(false)`) in Off for `BaseBalanceDefinition` and the five inventory/item/weapon/class-mod
+    balance classes in `targetable.rs` (the native pure-virtual body is now read, returning `false`).
 - **No code changed**, so no runtime test or measured gate baseline moved.

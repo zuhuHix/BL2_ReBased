@@ -405,7 +405,7 @@ Currency, Random, AmmoDropWeight and Constraint are now read in
 [NATIVE_ATTR_RESOLVERS.md](NATIVE_ATTR_RESOLVERS.md). Their Off rules await a fresh implementer; the readings remain
 **UNVERIFIED** in the running game.
 
-**Read since (2026-12-04, [NATIVE_ATTR_RESOLVER_GAPS.md](NATIVE_ATTR_RESOLVER_GAPS.md), decision `2026-12-04-NNN`):**
+**Read since (2026-12-04, [NATIVE_ATTR_RESOLVER_GAPS.md](NATIVE_ATTR_RESOLVER_GAPS.md), decision `2026-12-04-38`):**
 `EquippedInventoryAttributeContextResolver`'s `IBodyPawn.GetAWillowPawn` call and every `IBodyPawn` implementation;
 `AttributeSlotEffectAttributeValueResolver` and `WillowInventory`'s `IAttributeSlotEffectProvider` /
 `GetInventoryDefinition` slot selection; `ResourcePoolStateAttributeValueResolver` and
