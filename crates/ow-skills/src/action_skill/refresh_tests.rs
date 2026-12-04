@@ -2,15 +2,18 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
 use ow_core::notyet::Missing;
 use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
-use ow_object::heap::ObjectSpace;
+use ow_defs::identity::IdentityPolicy;
+use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, EnumId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
+use ow_package::testkit::script::{FunctionSpec, ScriptToy};
 use ow_vm::api::{FunctionDecl, NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::Actors;
@@ -19,15 +22,17 @@ use super::{SKILL_FORCE_REFRESH, SKILL_REFRESH, force_refresh, refresh};
 use crate::action_skill::Pack;
 use crate::skills::SkillState;
 
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+const NATIVE_FLAGS: u32 = 0x400 | 0x20000;
+
 #[derive(Default)]
 struct Log {
     calls: Vec<String>,
     block_deactivate: bool,
     constraint_passes: bool,
+    constraint_not_yet: bool,
+    observed_force_flag_in_constraint: Option<bool>,
     wants_not_yet: bool,
-    pool_current: f32,
-    pool_max: f32,
-    augment_active: bool,
 }
 
 struct Toy {
@@ -41,6 +46,8 @@ struct Toy {
     skill: ObjRef,
     eval_obj: ObjRef,
     constraint_struct: StructId,
+    skill_cls: ClassId,
+    object_cls: ClassId,
 }
 
 impl Toy {
@@ -164,36 +171,38 @@ impl Toy {
                 ("SkillEffectPresentations", objs_kind.clone()),
             ],
         );
-        let skill_cls = cls(
-            &mut space,
-            "WillowGame.Skill",
-            None,
-            vec![
-                ("SkillState", PropKind::Byte { enum_: Some(skill_state) }),
-                ("Definition", obj_kind.clone()),
-                ("StartTime", PropKind::Float),
-                ("Duration", PropKind::Float),
-                ("NextContextUpdateTime", PropKind::Float),
-                ("bForceRefreshModifiersNextTick", PropKind::Bool),
-                ("bWantsToDeactivate", PropKind::Bool),
-                ("SkillInstigator", obj_kind.clone()),
-                ("CachedActionSkill", obj_kind.clone()),
-                ("SkillEffects", PropKind::Array(Box::new(PropKind::Int))),
-            ],
-        );
+        // Skill.Duration is a real FloatAttributeProperty (`PropKind::FloatAttribute` + base/stack companions).
+        let skill_decls = vec![
+            decl(&mut space, "SkillState", PropKind::Byte { enum_: Some(skill_state) }),
+            decl(&mut space, "Definition", obj_kind.clone()),
+            decl(&mut space, "StartTime", PropKind::Float),
+            PropertyDecl::new(space.names.intern("Duration"), PropKind::FloatAttribute)
+                .with_flags(PropertyDecl::STACK_ATTRIBUTE),
+            PropertyDecl::new(space.names.intern("DurationBaseValue"), PropKind::FloatAttribute)
+                .with_flags(PropertyDecl::PLAIN_ATTRIBUTE),
+            decl(&mut space, "DurationModifierStack", objs_kind.clone()),
+            decl(&mut space, "NextContextUpdateTime", PropKind::Float),
+            decl(&mut space, "bForceRefreshModifiersNextTick", PropKind::Bool),
+            decl(&mut space, "bWantsToDeactivate", PropKind::Bool),
+            decl(&mut space, "SkillInstigator", obj_kind.clone()),
+            decl(&mut space, "CachedActionSkill", obj_kind.clone()),
+            decl(&mut space, "SkillEffects", PropKind::Array(Box::new(PropKind::Int))),
+        ];
+        let skill_cls = space.classes.define("WillowGame.Skill", Some(object), skill_decls).unwrap();
 
         let mut vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
         let log = Rc::new(RefCell::new(Log {
             constraint_passes: true,
-            pool_max: 13.0,
-            augment_active: true,
             ..Log::default()
         }));
 
-        // Declare `Skill.Refresh`, `Skill.ForceRefresh`, and script transition hooks.
+        // Declare `Skill.Refresh`, `Skill.ForceRefresh`, and script transition hooks (registered in class method
+        // tables so load-free `Vm::find_loaded_method` resolves them).
         for path in [SKILL_REFRESH, SKILL_FORCE_REFRESH] {
             let decl = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path).with_owner(skill_cls);
-            vm.declare_function(decl).unwrap();
+            let f = vm.declare_function(decl).unwrap();
+            let short = path.rsplit('.').next().unwrap();
+            vm.declare_method(skill_cls, short, None, f).unwrap();
         }
         for (method, next_state) in [
             ("Deactivate", SkillState::Deactivated),
@@ -203,6 +212,7 @@ impl Toy {
             let path = format!("WillowGame.Skill.{method}");
             let decl = FunctionDecl::native(ObjectPath::parse(&path).unwrap(), &path).with_owner(skill_cls);
             let f = vm.declare_function(decl).unwrap();
+            vm.declare_method(skill_cls, method, None, f).unwrap();
             let log_ref = Rc::clone(&log);
             vm.register_native_for(
                 f,
@@ -211,13 +221,7 @@ impl Toy {
                     let cls_id = c.vm.space.heap.get(me)?.class;
                     let p = c.vm.space.prop(cls_id, "SkillState").unwrap();
                     c.vm.space.write(me, PropAddr::scalar(p), Value::Byte(next_state.byte()))?;
-                    let mut lg = log_ref.borrow_mut();
-                    lg.calls.push(format!("Skill.{method}"));
-                    if method == "Deactivate" {
-                        // Models ActionSkillCallback(skill, false): deactivates ActionAugment without touching pool.
-                        lg.augment_active = false;
-                        lg.calls.push("ActionSkillCallback(false)".to_string());
-                    }
+                    log_ref.borrow_mut().calls.push(format!("Skill.{method}"));
                     Ok(Value::None)
                 }),
             )
@@ -229,6 +233,8 @@ impl Toy {
             let path = "WillowGame.WillowActionSkill.OnActionSkillWantsToDeactivate";
             let decl = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path).with_owner(action_skill_cls);
             let f = vm.declare_function(decl).unwrap();
+            vm.declare_method(action_skill_cls, "OnActionSkillWantsToDeactivate", None, f)
+                .unwrap();
             let log_ref = Rc::clone(&log);
             vm.register_native_for(
                 f,
@@ -255,6 +261,8 @@ impl Toy {
                 .with_owner(action_skill_cls)
                 .with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), PropKind::Bool));
             let f = vm.declare_function(decl).unwrap();
+            vm.declare_method(action_skill_cls, "IsDeactivateBlocked", None, f)
+                .unwrap();
             let log_ref = Rc::clone(&log);
             vm.register_native_for(
                 f,
@@ -286,10 +294,23 @@ impl Toy {
                 )])
                 .with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), PropKind::Bool));
             let f = vm.declare_function(decl).unwrap();
+            vm.declare_method(eval_cls, "Evaluate", None, f).unwrap();
             let log_ref = Rc::clone(&log);
             vm.register_native_for(
                 f,
-                Rc::new(move |_| Ok(Value::Bool(log_ref.borrow().constraint_passes))),
+                Rc::new(move |c| {
+                    // Observe `bForceRefreshModifiersNextTick` on any live Skill in the heap to test ForceRefresh ordering.
+                    if let Some(skill_ref) = c.vm.space.live(skill_cls).next()
+                        && let Some(p) = c.vm.space.prop(skill_cls, "bForceRefreshModifiersNextTick")
+                        && let Ok(Value::Bool(flag)) = c.vm.space.read(skill_ref, PropAddr::scalar(p))
+                    {
+                        log_ref.borrow_mut().observed_force_flag_in_constraint = Some(*flag);
+                    }
+                    if log_ref.borrow().constraint_not_yet {
+                        return Err(ow_core::NotYet::not_read("constraint_not_yet", "test").into());
+                    }
+                    Ok(Value::Bool(log_ref.borrow().constraint_passes))
+                }),
             )
             .unwrap();
         }
@@ -320,6 +341,8 @@ impl Toy {
             skill,
             eval_obj,
             constraint_struct,
+            skill_cls,
+            object_cls: object,
         };
         toy.set(controller, "Pawn", Value::Object(Some(pawn)));
         toy.set(pawn, "MyActionSkill", Value::Object(Some(action_skill)));
@@ -382,7 +405,7 @@ fn timed_skill_without_archetype_expires_to_deactivated() {
     t.set_time(15.0);
     t.call_refresh().unwrap();
     assert_eq!(t.get(t.skill, "SkillState"), Value::Byte(SkillState::Deactivated.byte()));
-    assert_eq!(t.calls(), ["Skill.Deactivate", "ActionSkillCallback(false)"]);
+    assert_eq!(t.calls(), ["Skill.Deactivate"]);
 
     // Negative Duration clamps via max(Duration, 0.0): expires at now >= StartTime.
     let mut t2 = Toy::new(ParityMode::Off);
@@ -469,7 +492,6 @@ fn timed_skill_with_archetype_honors_wants_once_and_block_handshake() {
             "ActionSkill.IsDeactivateBlocked->true",
             "ActionSkill.IsDeactivateBlocked->false",
             "Skill.Deactivate",
-            "ActionSkillCallback(false)",
         ]
     );
 }
@@ -496,33 +518,52 @@ fn do_not_shift_past_current_time_pulls_start_time_back() {
     assert_eq!(t2.get(t2.skill, "StartTime"), Value::Float(25.0));
 }
 
-/// `ActionSkillCallback(skill, true)` refills `SkillCooldownPool` via `RefillPercentage(1.0)`;
-/// `Skill.Refresh` expiry -> `Skill.Deactivate` -> `ActionSkillCallback(skill, false)` deactivates `ActionAugment`
-/// skills without touching `SkillCooldownPool` (#835 §4.1 steps 1–2).
+/// Review r1 (#844) Finding 8: real refresh-driven expiration with a heap `SkillCooldownPool` object verifies
+/// `Skill.Refresh` drives the `ActionSkill` handshake and `Skill.Deactivate` without touching `SkillCooldownPool` on
+/// the heap, and a follow-up `Skill.Refresh` on the now-deactivated skill is a zero-write no-op.
 #[test]
-fn action_skill_callback_refills_on_activate_and_preserves_pool_on_deactivate() {
+fn refresh_driven_deactivation_preserves_cooldown_pool_and_subsequent_refresh_is_noop() {
     let mut t = Toy::new(ParityMode::Off);
-    // Simulate ActionSkillCallback(skill, true): refills pool to 100% of max (13.0 s) and enables augments.
-    {
-        let mut lg = t.log.borrow_mut();
-        lg.pool_current = lg.pool_max * 1.0;
-        lg.augment_active = true;
-    }
-    assert_eq!(t.log.borrow().pool_current, 13.0);
-    assert!(t.log.borrow().augment_active);
+    let pool_decls = vec![
+        PropertyDecl::new(t.vm.space.names.intern("CurrentValue"), PropKind::Float),
+        PropertyDecl::new(t.vm.space.names.intern("MaxValue"), PropKind::Float),
+    ];
+    let pool_cls = t
+        .vm
+        .space
+        .classes
+        .define("Engine.ResourcePool", Some(t.object_cls), pool_decls)
+        .unwrap();
+    let pool = t.vm.instantiate(pool_cls, "SkillCooldownPool_0").unwrap();
+    t.set(pool, "MaxValue", Value::Float(13.0));
+    t.set(pool, "CurrentValue", Value::Float(8.5));
 
-    // Partial drain during lock/cooldown to 8.5 s, then skill deactivates via Refresh.
-    t.log.borrow_mut().pool_current = 8.5;
+    // Expire a real timed ActionSkill-backed Skill through Skill.Refresh.
+    t.set(t.def, "ActionSkillArchetype", Value::Object(Some(t.archetype)));
+    t.set(t.action_skill, "bBlockDeactivate", Value::Bool(false));
     t.set_time(20.0);
     t.call_refresh().unwrap();
 
     assert_eq!(t.get(t.skill, "SkillState"), Value::Byte(SkillState::Deactivated.byte()));
-    assert!(!t.log.borrow().augment_active, "ActionAugment deactivated");
+    assert_eq!(t.get(t.skill, "CachedActionSkill"), Value::Object(None));
+    assert_eq!(t.get(t.skill, "bWantsToDeactivate"), Value::Bool(true));
     assert_eq!(
-        t.log.borrow().pool_current,
-        8.5,
-        "ActionSkillCallback(false) must not touch SkillCooldownPool"
+        t.calls(),
+        [
+            "ActionSkill.OnActionSkillWantsToDeactivate",
+            "ActionSkill.IsDeactivateBlocked->false",
+            "Skill.Deactivate",
+        ]
     );
+    // Cooldown pool on the heap was NOT mutated by Skill.Refresh.
+    assert_eq!(t.get(pool, "CurrentValue"), Value::Float(8.5));
+    assert_eq!(t.get(pool, "MaxValue"), Value::Float(13.0));
+
+    // Subsequent Skill.Refresh on the now-deactivated skill is a zero-write no-op.
+    t.set_time(30.0);
+    let before = t.vm.space.heap.committed_writes();
+    t.call_refresh().unwrap();
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
 }
 
 /// Constraint transitions (`Pause` / `Resume`) and `ForceRefresh` / `bAutoUpdateContexts` tail.
@@ -555,14 +596,35 @@ fn constraint_pause_resume_and_force_refresh_context_tail() {
     assert_eq!(t.get(t.skill, "SkillState"), Value::Byte(SkillState::Paused.byte()));
     assert_eq!(t.calls(), ["Skill.Pause"]);
 
-    // Constraint passes -> Skill.Resume, and ForceRefresh clears flag and advances NextContextUpdateTime.
+    // Constraint passes -> Skill.Resume, and ForceRefresh sets bForceRefreshModifiersNextTick=true BEFORE evaluating
+    // constraints (observed by the evaluator), then clears the flag and advances NextContextUpdateTime.
     t.log.borrow_mut().constraint_passes = true;
+    t.log.borrow_mut().observed_force_flag_in_constraint = None;
     t.set_time(20.0);
     t.call_force_refresh().unwrap();
+    assert_eq!(
+        t.log.borrow().observed_force_flag_in_constraint,
+        Some(true),
+        "ForceRefresh must set bForceRefreshModifiersNextTick=true BEFORE evaluating constraints"
+    );
     assert_eq!(t.get(t.skill, "SkillState"), Value::Byte(SkillState::Active.byte()));
     assert_eq!(t.get(t.skill, "bForceRefreshModifiersNextTick"), Value::Bool(false));
     assert_eq!(t.get(t.skill, "NextContextUpdateTime"), Value::Float(20.5));
     assert_eq!(t.calls(), ["Skill.Pause", "Skill.Resume"]);
+
+    // Review r1 (#844) Finding 6: a constraint refusal during ForceRefresh runs AFTER bForceRefreshModifiersNextTick=true
+    // is written, so it preserves Missing::NotRead and carries `after_partial_writes`.
+    t.log.borrow_mut().constraint_not_yet = true;
+    match t.call_force_refresh() {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+        }
+        other => panic!("expected NotRead after partial writes on ForceRefresh constraint stop, got {other:?}"),
+    }
+    assert_eq!(t.get(t.skill, "bForceRefreshModifiersNextTick"), Value::Bool(true));
+    t.log.borrow_mut().constraint_not_yet = false;
+    t.set(t.skill, "bForceRefreshModifiersNextTick", Value::Bool(false));
 
     // Non-empty SkillEffects on ForceRefresh refuses NotYet(NotRead) with after_partial_writes (since force flag wrote).
     t.set(t.skill, "SkillEffects", Value::Array(Rc::new(vec![Value::Int(1)])));
@@ -626,4 +688,176 @@ fn reference_mode_leaves_skill_refresh_unbound() {
     let t = Toy::new(ParityMode::Reference);
     assert!(!t.vm.has_native(SKILL_REFRESH));
     assert!(!t.vm.has_native(SKILL_FORCE_REFRESH));
+}
+
+/// Review r1 (#844) Findings 1 & 5:
+/// - plain `PropKind::Float` `Duration` is rejected with `VmError::Script` (must be `PropKind::FloatAttribute`);
+/// - short-slot receiver (`0 < slots.len() < slot_count`) returns `NotRead` (not `VmError::Heap`);
+/// - unloaded package `WillowActionSkill` code refuses `NotRead` in preflight with ZERO class-code loads and ZERO writes.
+#[test]
+fn plain_float_duration_short_slots_and_unloaded_action_skill_code_refused_cleanly() {
+    // 1. Plain PropKind::Float Duration on a Skill subclass -> VmError::Script, zero writes.
+    let mut t = Toy::new(ParityMode::Off);
+    let plain_dur_decl = PropertyDecl::new(t.vm.space.names.intern("Duration"), PropKind::Float);
+    let bad_skill_cls = t
+        .vm
+        .space
+        .classes
+        .define("WillowGame.BadPlainFloatDurationSkill", Some(t.skill_cls), vec![plain_dur_decl])
+        .unwrap();
+    let bad_skill = t.vm.instantiate(bad_skill_cls, "BadDurSkill").unwrap();
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(refresh(&mut t.vm, bad_skill), Err(VmError::Script { .. })));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 2. Short-slot Skill (non-empty slots, fewer than class slot_count) -> NotRead (NOT VmError::Heap), zero writes.
+    let short = t
+        .vm
+        .space
+        .alloc_stand_in(t.skill_cls, "ShortSkill", Origin::Default { class: t.skill_cls })
+        .unwrap();
+    t.vm.space.heap.get_mut(short).unwrap().slots.push(Value::Byte(1));
+    assert!(
+        !t.vm.space.heap.get(short).unwrap().slots.is_empty()
+            && t.vm.space.heap.get(short).unwrap().slots.len()
+                < t.vm.space.classes.get_layout(t.skill_cls).unwrap().slot_count() as usize
+    );
+    let before = t.vm.space.heap.committed_writes();
+    match refresh(&mut t.vm, short) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead for short-slot Skill, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 3. Unloaded package WillowActionSkill code -> preflight refuses NotRead with ZERO class-code loads and ZERO writes.
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-refresh-cold-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = {
+        let mut s = ScriptToy::new(&[]);
+        s.class("Object", 0);
+        s.build()
+    };
+    let willow = {
+        let mut s = ScriptToy::new(&["Bool"]);
+        let c = s.p.add_import("Core", "Package", 0, "Core");
+        let obj = s.p.add_import("Core", "Class", c, "Object");
+        let was = s.class("WillowActionSkill", obj);
+        s.function(
+            was,
+            "OnActionSkillWantsToDeactivate",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE_FLAGS, "OnActionSkillWantsToDeactivate"),
+            |_| None,
+        );
+        s.function(
+            was,
+            "IsDeactivateBlocked",
+            &[],
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE_FLAGS, "IsDeactivateBlocked"),
+            |_| None,
+        );
+        s.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    // Define WillowActionSkill layout WITHOUT loading its class code!
+    let cold_as_cls = {
+        let (code, store) = vm.defs.code_mut();
+        let key = code.find_class(store, "WillowGame.WillowActionSkill").unwrap();
+        code.define_layout(store, &mut vm.space.names, &mut vm.space.classes, key)
+            .unwrap()
+    };
+    assert_eq!(vm.find_loaded_method(cold_as_cls, "IsDeactivateBlocked", None), None);
+
+    let obj_kind = PropKind::Object { class: obj_cls };
+    let actor_cls = vm.space.classes.define("Engine.Actor", Some(obj_cls), vec![]).unwrap();
+    let wi_decls = vec![PropertyDecl::new(vm.space.names.intern("TimeSeconds"), PropKind::Float)];
+    let wi_cls = vm
+        .space
+        .classes
+        .define("Engine.WorldInfo", Some(actor_cls), wi_decls)
+        .unwrap();
+    let def_decls = vec![
+        PropertyDecl::new(vm.space.names.intern("DurationType"), PropKind::Byte { enum_: None }),
+        PropertyDecl::new(vm.space.names.intern("bDoNotShiftPastCurrentTime"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("bAutoUpdateContexts"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("SkillEffectUpdateIterval"), PropKind::Float),
+        PropertyDecl::new(vm.space.names.intern("ActionSkillArchetype"), obj_kind.clone()),
+    ];
+    let def_cls = vm
+        .space
+        .classes
+        .define("WillowGame.SkillDefinition", Some(obj_cls), def_decls)
+        .unwrap();
+    let sk_decls = vec![
+        PropertyDecl::new(vm.space.names.intern("SkillState"), PropKind::Byte { enum_: None }),
+        PropertyDecl::new(vm.space.names.intern("Definition"), obj_kind.clone()),
+        PropertyDecl::new(vm.space.names.intern("StartTime"), PropKind::Float),
+        PropertyDecl::new(vm.space.names.intern("Duration"), PropKind::FloatAttribute)
+            .with_flags(PropertyDecl::STACK_ATTRIBUTE),
+        PropertyDecl::new(vm.space.names.intern("NextContextUpdateTime"), PropKind::Float),
+        PropertyDecl::new(vm.space.names.intern("bForceRefreshModifiersNextTick"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("bWantsToDeactivate"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("SkillInstigator"), obj_kind.clone()),
+        PropertyDecl::new(vm.space.names.intern("CachedActionSkill"), obj_kind),
+    ];
+    let sk_cls = vm
+        .space
+        .classes
+        .define("WillowGame.Skill", Some(obj_cls), sk_decls)
+        .unwrap();
+
+    let wi = vm.instantiate(wi_cls, "WI").unwrap();
+    let mut actors = Actors::new(actor_cls);
+    actors.place_world_info(wi).unwrap();
+    vm.add_service(actors).unwrap();
+    let cold_as = vm.instantiate(cold_as_cls, "ColdAS").unwrap();
+    let def = vm.instantiate(def_cls, "Def").unwrap();
+    let sk = vm.instantiate(sk_cls, "Sk").unwrap();
+    let set_p = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    set_p(&mut vm, wi, "TimeSeconds", Value::Float(20.0));
+    set_p(&mut vm, def, "DurationType", Value::Byte(1));
+    set_p(&mut vm, def, "ActionSkillArchetype", Value::Object(Some(cold_as)));
+    set_p(&mut vm, sk, "SkillState", Value::Byte(SkillState::Active.byte()));
+    set_p(&mut vm, sk, "Definition", Value::Object(Some(def)));
+    set_p(&mut vm, sk, "StartTime", Value::Float(10.0));
+    set_p(&mut vm, sk, "Duration", Value::Float(5.0));
+    set_p(&mut vm, sk, "CachedActionSkill", Value::Object(Some(cold_as)));
+
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    let before_code_loads = vm.class_code_loads();
+    match refresh(&mut vm, sk) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead for unloaded WillowActionSkill code, got {other:?}"),
+    }
+    assert_eq!(vm.class_code_loads(), before_code_loads, "preflight must not load class code");
+    assert_eq!(vm.defs.load_transitions(), before_loads, "preflight must not load defs");
+    assert_eq!(vm.space.heap.committed_writes(), before_writes, "preflight must not write");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

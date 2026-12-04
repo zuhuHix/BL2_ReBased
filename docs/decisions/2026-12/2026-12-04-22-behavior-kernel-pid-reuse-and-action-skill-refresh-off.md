@@ -71,3 +71,25 @@ No real-game session was run. **UNVERIFIED in the running game.**
 - **Not verified:** every rule remains UNVERIFIED in the running game; non-empty `SkillEffects` modifier refresh
   awaits `Skill.AddSkillEffect` / `Skill.AdjustModifiers`.
 - **Sensitive files:** none.
+- **Review r1 (#844, 2026-12-04):**
+  - `ow-skills/src/action_skill/refresh.rs` & `refresh_tests.rs`: updated `Skill.Duration` reader to require
+    `PropKind::FloatAttribute` (matching the real `FloatAttributeProperty` declaration) and updated the synthetic
+    `WillowGame.Skill` fixture to declare `Duration` as `PropKind::FloatAttribute` (with base/stack companions) plus a
+    negative plain-float rejection test.
+  - `ow-world/src/world.rs`, `ow-behavior/src/kernel/natives.rs`, & `ow-combat/src/run.rs`: added Off-only
+    `WorldTickHooks` (`add_tick_hook` / `run_tick_hooks`) invoked from `World::tick` and `ow-combat`'s `Run::tick`,
+    and wired `ow_behavior::kernel::natives::Pack::register` to register `natives::tick` automatically so production
+    world advancement drains `ProcessDeathList` / `ProviderRemovalList` and ticks delayed behavior threads.
+  - `ow-behavior/src/kernel/natives.rs`: added an unwind-safe `Pass1Guard` keyed by monotonic `binding_id` so neither
+    an error after self-unregister nor a panic during pass 1 double-releases a shared provider slot or leaks a
+    placeholder; keyed `Providers` slot deduplication on `ProviderDef` `ObjRef` identity rather than stock path
+    string; added sequence-owner cleanup notifications (`set_sequence_owner_cleanup`) and provider-specific
+    `ObjectVariables` / `dynamic_behaviors` cleanup during both `ProviderRemovalList` drain and
+    `ForceUnregisterBehaviorConsumer`; required `c.has(0)` in `RegisterBehaviorConsumer` and validated the canonical
+    `BehaviorConsumerHandle` `StructId` + scalar `Int` `PID` (`array_dim == 1`) in `ForceUnregisterBehaviorConsumer`.
+  - `ow-skills/src/action_skill/refresh.rs`: switched preflight to `&Vm` with load-free `Vm::find_loaded_method`
+    lookup (storing resolved `FuncId`s in `Plan`), tightened `require_resident` to reject short-slot objects and failed
+    loads with `NotRead`, and moved `ForceRefresh`'s `bForceRefreshModifiersNextTick = true` write ahead of constraint
+    evaluation (`calculate_state`) so constraint callbacks see it and post-write refusals carry `after_partial_writes`.
+  - `ow-skills/src/action_skill/refresh_tests.rs`: replaced mocked pool/augment checks with a real refresh-driven
+    deactivation test over a heap `SkillCooldownPool` object and added synthetic tests for all review fixes.

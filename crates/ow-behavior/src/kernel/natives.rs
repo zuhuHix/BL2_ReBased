@@ -163,31 +163,38 @@ pub enum Owner {
     Released,
 }
 
-/// One initialized provider binding on a kernel [`Process`]: its stock path, its shared slot index in
-/// `Kernel.providers_table`, and its [`Provider`] instance (`None` while lent out).
+/// Sequence-owner cleanup notification callback invoked with `(vm, pid, provider_def, sequence_name)` when a
+/// provider is removed via `ProviderRemovalList` or `ForceUnregisterBehaviorConsumer` (#833 §4.3 step 2; UNVERIFIED).
+pub type SequenceCleanupCallback = Rc<dyn Fn(&mut Vm, i32, ObjRef, &str) -> Result<(), VmError>>;
+
+/// One initialized provider binding on a kernel [`Process`]: its unique binding id, stock path, provider definition
+/// identity, shared slot index in `Kernel.providers_table`, sequence names (for cleanup notifications), and [`Provider`]
+/// instance (`None` while lent out).
 pub(super) struct ProviderBinding {
+    pub(super) binding_id: u64,
     pub(super) path: String,
+    pub(super) definition: ObjRef,
     pub(super) provider_index: usize,
+    pub(super) sequence_names: Vec<String>,
     pub(super) provider: Option<Provider>,
 }
 
-/// Shared provider table slot (`Providers` + `ProvidersIndexFreeList`, #833 §4.3).
+/// Shared provider table slot (`Providers` + `ProvidersIndexFreeList`, #833 §4.3), keyed by `ProviderDef` identity.
 struct ProviderSlot {
     path: String,
-    #[allow(dead_code)]
     definition: ObjRef,
     ref_count: u32,
 }
 
 /// A consumer the kernel registered: its object, its providers in registration order, its owned object-variable
-/// slots, its dynamic behavior runtime objects, and whether `BeginNondeterministicProviderRegistration` capped its
-/// replication slot counter to 32 (#833 §4.1–§4.4).
+/// slots `(slot, optional provider_index)`, its dynamic behavior runtime objects `(obj, optional provider_index)`, and
+/// whether `BeginNondeterministicProviderRegistration` capped its replication slot counter to 32 (#833 §4.1–§4.4).
 pub(super) struct Process {
     pub(super) consumer: ObjRef,
     pub(super) providers: Vec<ProviderBinding>,
-    object_var_slots: Vec<usize>,
-    dynamic_behaviors: Vec<ObjRef>,
-    nondeterministic: bool,
+    pub(super) object_var_slots: Vec<(usize, Option<usize>)>,
+    pub(super) dynamic_behaviors: Vec<(ObjRef, Option<usize>)>,
+    pub(super) nondeterministic: bool,
 }
 
 /// The pack's VM service (module documentation).
@@ -204,6 +211,8 @@ pub struct Kernel {
     pub(super) processes: DetMap<i32, Process>,
     /// High-water mark for `RegisterBehaviorConsumer` when `free_pids` is empty (#833 §4.2).
     next_pid: i32,
+    /// Monotonic id assigned to each [`ProviderBinding`] so pass-1 rollback and `lend` never confuse bindings.
+    next_binding_id: u64,
     /// Intrusive LIFO free list (`FirstFreeIndex`) populated when [`tick`] drains `process_death_list` (#833 §4.2).
     free_pids: Vec<i32>,
     /// FIFO queue of unregistered kernel `PID`s awaiting the next [`tick`] drain (#833 §4.2).
@@ -212,7 +221,7 @@ pub struct Kernel {
     watched_pid: i32,
     /// Queued `(PID, provider_index)` provider removals drained before `process_death_list` on [`tick`] (#833 §4.2).
     provider_removal_list: Vec<(i32, usize)>,
-    /// Shared `(ProviderDef, RefCount)` table (`Providers`, #833 §4.3).
+    /// Shared `(ProviderDef, RefCount)` table (`Providers`, #833 §4.3), keyed by `ProviderDef` identity.
     providers_table: Vec<Option<ProviderSlot>>,
     /// Free indices in `providers_table` (`ProvidersIndexFreeList`, #833 §4.3).
     providers_free_list: Vec<usize>,
@@ -221,6 +230,8 @@ pub struct Kernel {
     object_variables: Vec<Option<Option<ObjRef>>>,
     /// Free indices in `object_variables` (`ObjectVariablesIndexFreeList`, #833 §4.3).
     object_variables_free_list: Vec<usize>,
+    /// Sequence-owner cleanup callbacks keyed by `ProviderDef` identity (#833 §4.3 step 2).
+    sequence_owner_cleanups: DetMap<ObjRef, SequenceCleanupCallback>,
     /// Pass 2's links (lane IMPL-BEHAVIOR-KERNEL-PASS2): per `CustomEnableCondition` object, the state records linked
     /// to it, in link order. Native state, shared by every consumer of the condition's definition; one kernel per
     /// world plays the instance tag's part (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 4, commit step A).
@@ -237,6 +248,7 @@ impl Default for Kernel {
             fallbacks: DetMap::new(),
             processes: DetMap::new(),
             next_pid: 0,
+            next_binding_id: 1,
             free_pids: Vec::new(),
             process_death_list: Vec::new(),
             watched_pid: INVALID_PID,
@@ -245,6 +257,7 @@ impl Default for Kernel {
             providers_free_list: Vec::new(),
             object_variables: Vec::new(),
             object_variables_free_list: Vec::new(),
+            sequence_owner_cleanups: DetMap::new(),
             condition_links: DetMap::new(),
         }
     }
@@ -304,6 +317,13 @@ impl NativePack for Pack {
             super::run::register(vm)?;
             // The behavior-variable setters (NATIVE_SET_BEHAVIOR_VARIABLE.md; decision 2026-11-19-159).
             super::variables::register(vm)?;
+            // Wire kernel tick into World::tick (and combat Run::tick) in Off so ProcessDeathList drain,
+            // ProviderRemovalList drain, and delayed behavior threads run automatically on world advancement.
+            ow_world::world::add_tick_hook(
+                vm,
+                "ow_behavior::kernel::natives::tick",
+                Rc::new(|vm, dt| tick(vm, f64::from(dt))),
+            )?;
         }
         Ok(())
     }
@@ -459,30 +479,61 @@ pub fn with_provider<T>(
 /// 3. ticks active threads on all remaining live kernel consumers' providers in deterministic order.
 pub fn tick(vm: &mut Vm, seconds: f64) -> Result<(), VmError> {
     let k = kernel(vm)?;
-    let to_tick: Vec<(i32, String)> = {
+    let (cleanups, to_tick): (Vec<(SequenceCleanupCallback, i32, ObjRef, String)>, Vec<(i32, u64)>) = {
         let mut guard = borrow(&k)?;
-        // Phase 1: drain ProviderRemovalList.
+        let mut cleanups = Vec::new();
+        // Phase 1: drain ProviderRemovalList (sequence-owner cleanups, refcount release, provider-specific
+        // ObjectVariables / dynamic-behavior / condition-link cleanup).
         let removals = std::mem::take(&mut guard.provider_removal_list);
         for (pid, provider_index) in removals {
             if guard.owners.get(&pid) != Some(&Owner::Kernel) {
                 continue;
             }
             let mut removed_paths = Vec::new();
+            let mut removed_defs: Vec<(ObjRef, Vec<String>)> = Vec::new();
             let mut removed_any = false;
+            let mut freed_obj_vars = Vec::new();
             if let Some(proc) = guard.processes.get_mut(&pid) {
                 let mut i = 0;
                 while i < proc.providers.len() {
                     if proc.providers[i].provider_index == provider_index {
                         let b = proc.providers.remove(i);
+                        removed_defs.push((b.definition, b.sequence_names));
                         removed_paths.push(b.path);
                         removed_any = true;
                     } else {
                         i += 1;
                     }
                 }
+                if removed_any {
+                    proc.object_var_slots.retain(|&(slot, owner_idx)| {
+                        if owner_idx == Some(provider_index) {
+                            freed_obj_vars.push(slot);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    proc.dynamic_behaviors
+                        .retain(|&(_, owner_idx)| owner_idx != Some(provider_index));
+                }
             }
             if removed_any {
+                for (def, seq_names) in removed_defs {
+                    if let Some(cb) = guard.sequence_owner_cleanups.get(&def) {
+                        for seq_name in seq_names {
+                            cleanups.push((Rc::clone(cb), pid, def, seq_name));
+                        }
+                    }
+                }
                 release_provider_slot(&mut guard, provider_index);
+                for slot in freed_obj_vars {
+                    if let Some(entry) = guard.object_variables.get_mut(slot)
+                        && entry.take().is_some()
+                    {
+                        guard.object_variables_free_list.push(slot);
+                    }
+                }
                 for path in &removed_paths {
                     for records in guard.condition_links.values_mut() {
                         records.retain(|r| !(r.pid == pid && r.path == *path));
@@ -498,24 +549,28 @@ pub fn tick(vm: &mut Vm, seconds: f64) -> Result<(), VmError> {
                 guard.free_pids.push(pid);
             }
         }
-        // Snapshot live (pid, provider_path) pairs for Phase 3 thread tick.
+        // Snapshot live (pid, binding_id) pairs for Phase 3 thread tick.
         let mut list = Vec::new();
         for (&pid, proc) in &guard.processes {
             for b in &proc.providers {
-                list.push((pid, b.path.clone()));
+                list.push((pid, b.binding_id));
             }
         }
-        list
+        (cleanups, list)
     };
+    // Invoke sequence-owner cleanup notifications after releasing the Kernel borrow.
+    for (cb, pid, def, seq_name) in cleanups {
+        cb(vm, pid, def, &seq_name)?;
+    }
     // Phase 3: tick active threads on remaining live consumers.
-    for (pid, path) in to_tick {
-        // Re-check liveness by path in case an earlier provider's thread unregistered `pid` or removed a provider.
+    for (pid, binding_id) in to_tick {
+        // Re-check liveness by binding_id in case an earlier callback/thread unregistered `pid` or removed a provider.
         let slot = {
             let guard = borrow(&k)?;
             guard
                 .processes
                 .get(&pid)
-                .and_then(|p| p.providers.iter().position(|b| b.path == path))
+                .and_then(|p| p.providers.iter().position(|b| b.binding_id == binding_id))
         };
         let Some(slot) = slot else {
             continue;
@@ -552,6 +607,33 @@ pub fn queue_provider_removal(vm: &mut Vm, pid: i32, provider_index: usize) -> R
     Ok(true)
 }
 
+/// Registers a sequence-owner cleanup callback for `definition`, invoked for each sequence of `definition` when
+/// removed by `ProviderRemovalList` or `ForceUnregisterBehaviorConsumer` (#833 §4.3 step 2).
+pub fn set_sequence_owner_cleanup(
+    vm: &mut Vm,
+    definition: ObjRef,
+    callback: SequenceCleanupCallback,
+) -> Result<(), VmError> {
+    let k = kernel(vm)?;
+    borrow(&k)?.sequence_owner_cleanups.insert(definition, callback);
+    Ok(())
+}
+
+/// Returns `(provider_index, ref_count)` for an active `ProviderDef` identity in `Providers`, or `None`.
+pub fn provider_slot_of_def(vm: &Vm, definition: ObjRef) -> Result<Option<(usize, u32)>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => {
+            let guard = borrow(&k)?;
+            Ok(guard
+                .providers_table
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| s.as_ref().filter(|e| e.definition == definition).map(|e| (i, e.ref_count))))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Returns `(provider_index, ref_count)` for an active provider stock path in `Providers`, or `None`.
 pub fn provider_slot_of(vm: &Vm, path: &str) -> Result<Option<(usize, u32)>, VmError> {
     match vm.service::<Kernel>() {
@@ -578,6 +660,26 @@ pub fn provider_free_list(vm: &Vm) -> Result<Vec<usize>, VmError> {
 /// Allocates an `ObjectVariables` slot for consumer `pid` (popping `ObjectVariablesIndexFreeList` if non-empty, else
 /// appending). Returns `None` if `pid` is not an active kernel process.
 pub fn alloc_object_variable(vm: &mut Vm, pid: i32, obj: Option<ObjRef>) -> Result<Option<usize>, VmError> {
+    alloc_object_variable_for(vm, pid, None, obj)
+}
+
+/// Allocates an `ObjectVariables` slot tagged with `provider_index` on consumer `pid`, so removing that provider via
+/// `ProviderRemovalList` releases it immediately into `ObjectVariablesIndexFreeList`.
+pub fn alloc_provider_object_variable(
+    vm: &mut Vm,
+    pid: i32,
+    provider_index: usize,
+    obj: Option<ObjRef>,
+) -> Result<Option<usize>, VmError> {
+    alloc_object_variable_for(vm, pid, Some(provider_index), obj)
+}
+
+fn alloc_object_variable_for(
+    vm: &mut Vm,
+    pid: i32,
+    provider_index: Option<usize>,
+    obj: Option<ObjRef>,
+) -> Result<Option<usize>, VmError> {
     let k = kernel(vm)?;
     let mut guard = borrow(&k)?;
     if !guard.processes.contains_key(&pid) {
@@ -595,7 +697,7 @@ pub fn alloc_object_variable(vm: &mut Vm, pid: i32, obj: Option<ObjRef>) -> Resu
         }
     };
     if let Some(proc) = guard.processes.get_mut(&pid) {
-        proc.object_var_slots.push(slot);
+        proc.object_var_slots.push((slot, provider_index));
     }
     Ok(Some(slot))
 }
@@ -618,13 +720,45 @@ pub fn object_variable_free_list(vm: &Vm) -> Result<Vec<usize>, VmError> {
 
 /// Records a dynamic behavior/event object owned by consumer `pid` (cleared on `ForceUnregisterBehaviorConsumer`).
 pub fn add_dynamic_behavior(vm: &mut Vm, pid: i32, obj: ObjRef) -> Result<bool, VmError> {
+    add_dynamic_behavior_for(vm, pid, None, obj)
+}
+
+/// Records a dynamic behavior/event object tagged with `provider_index` on consumer `pid` (cleared when that provider
+/// is removed via `ProviderRemovalList` or on `ForceUnregisterBehaviorConsumer`).
+pub fn add_provider_dynamic_behavior(
+    vm: &mut Vm,
+    pid: i32,
+    provider_index: usize,
+    obj: ObjRef,
+) -> Result<bool, VmError> {
+    add_dynamic_behavior_for(vm, pid, Some(provider_index), obj)
+}
+
+fn add_dynamic_behavior_for(
+    vm: &mut Vm,
+    pid: i32,
+    provider_index: Option<usize>,
+    obj: ObjRef,
+) -> Result<bool, VmError> {
     let k = kernel(vm)?;
     let mut guard = borrow(&k)?;
     let Some(proc) = guard.processes.get_mut(&pid) else {
         return Ok(false);
     };
-    proc.dynamic_behaviors.push(obj);
+    proc.dynamic_behaviors.push((obj, provider_index));
     Ok(true)
+}
+
+/// Snapshot of dynamic behavior objects currently owned by consumer `pid`.
+pub fn dynamic_behaviors_of(vm: &Vm, pid: i32) -> Result<Vec<ObjRef>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?
+            .processes
+            .get(&pid)
+            .map(|p| p.dynamic_behaviors.iter().map(|(o, _)| *o).collect())
+            .unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Whether `BeginNondeterministicProviderRegistration` capped consumer `pid`'s replication slot counter to 32.
@@ -684,9 +818,18 @@ fn consumer_handle_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // Allocates from the LIFO `free_pids` stack (populated by `tick` draining `process_death_list`), else advances
 // `next_pid` high-water mark (skipping any PID already claimed by a crate or still awaiting drain).
 fn register_consumer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    if !c.has(0) {
+        return Err(error("RegisterBehaviorConsumer: missing Consumer argument".to_string()));
+    }
     let consumer = match c.arg(0)? {
         Value::Object(o) | Value::Interface(o) => *o,
-        _ => None,
+        Value::None => None,
+        other => {
+            return Err(error(format!(
+                "RegisterBehaviorConsumer: Consumer holds {}, expected an object or interface",
+                other.kind_name()
+            )));
+        }
     };
     let pid = match consumer {
         None => INVALID_PID,
@@ -738,21 +881,33 @@ fn begin_nondeterministic(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // `object_variables_free_list`, clears dynamic behaviors, prunes stale pass-2 condition links, and writes `-1` to
 // the caller's handle. A crate's handle is `NotYet { NotPorted }` before any write.
 fn force_unregister(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    if !c.has(0) {
+        return Err(error("ForceUnregisterBehaviorConsumer: missing ConsumerHandle argument".to_string()));
+    }
     let handle = c.arg(0)?.clone();
-    let pid = handle_pid(c.vm, &handle);
-    // Preflight handle shape and by-ref writability BEFORE touching kernel state (#833 §4.4).
-    let invalid = with_pid(c.vm, handle, INVALID_PID)?;
+    // Preflight canonical BehaviorConsumerHandle struct type, scalar Int PID, and by-ref writability BEFORE touching
+    // kernel state (#833 §4.4).
+    let (pid, invalid) = check_and_replace_handle_pid(c, handle, INVALID_PID)?;
     c.check_out(0, &invalid)?;
     let k = kernel(c.vm)?;
+    let mut cleanups: Vec<(SequenceCleanupCallback, i32, ObjRef, String)> = Vec::new();
     {
         let mut k = borrow(&k)?;
-        match pid.and_then(|p| k.owners.get(&p).copied().map(|o| (p, o))) {
+        match k.owners.get(&pid).copied().map(|o| (pid, o)) {
             Some((p, Owner::Kernel)) => {
                 if let Some(removed) = k.processes.remove(&p) {
                     if k.watched_pid == p {
                         k.watched_pid = INVALID_PID;
                     }
                     k.provider_removal_list.retain(|&(q, _)| q != p);
+                    // Collect sequence-owner cleanup notifications (#833 §4.3 step 2).
+                    for b in &removed.providers {
+                        if let Some(cb) = k.sequence_owner_cleanups.get(&b.definition) {
+                            for seq_name in &b.sequence_names {
+                                cleanups.push((Rc::clone(cb), p, b.definition, seq_name.clone()));
+                            }
+                        }
+                    }
                     // Deduplicate provider indices on this consumer and release each once (#833 §4.3 step 3).
                     let mut unique_providers: Vec<usize> = Vec::new();
                     for b in &removed.providers {
@@ -764,7 +919,7 @@ fn force_unregister(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         release_provider_slot(&mut k, idx);
                     }
                     // Release owned object-variable slots into ObjectVariablesIndexFreeList (#833 §4.3 step 4).
-                    for slot in removed.object_var_slots {
+                    for (slot, _) in removed.object_var_slots {
                         if let Some(entry) = k.object_variables.get_mut(slot)
                             && entry.take().is_some()
                         {
@@ -789,6 +944,9 @@ fn force_unregister(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             }
             _ => {}
         }
+    }
+    for (cb, p, def, seq_name) in cleanups {
+        cb(c.vm, p, def, &seq_name)?;
     }
     c.set_out(0, invalid)?;
     Ok(Value::None)
@@ -1129,51 +1287,87 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         Some(planned) => planned,
         None => pass2::plan(vm, consumer, definition)?,
     };
+    let sequence_names: Vec<String> = p.data().sequences.iter().map(|s| s.name.clone()).collect();
     p.set_consumer(Some(consumer));
     // Pass 1 runs with the provider in its slot, lent out, so a behavior that reaches its own provider is refused
-    // (module documentation) instead of finding it missing.
-    let provider_index = {
+    // (module documentation) instead of finding it missing. Unwind-safe Pass1Guard ensures neither error nor panic
+    // leaks the placeholder or double-decrements a shared provider slot if an enable callback already unregistered
+    // this consumer.
+    let (binding_id, provider_index) = {
         let mut held = borrow(&k)?;
+        if !held.processes.contains_key(&pid) {
+            return Ok(Value::None);
+        }
+        let bid = held.next_binding_id;
+        held.next_binding_id = held.next_binding_id.wrapping_add(1);
         let idx = acquire_provider_slot(&mut held, &path, definition);
         if let Some(process) = held.processes.get_mut(&pid) {
             process.providers.push(ProviderBinding {
+                binding_id: bid,
                 path: path.clone(),
+                definition,
                 provider_index: idx,
+                sequence_names,
                 provider: None,
             });
         }
-        idx
+        (bid, idx)
     };
-    let slot = borrow(&k)?
-        .processes
-        .get(&pid)
-        .map_or(0, |p| p.providers.len().saturating_sub(1));
-    let result = p.register_consumer(vm).map_err(to_vm);
-    let mut held = borrow(&k)?;
-    match &result {
-        // Registered: the provider goes into its slot.
-        Ok(()) => {
-            if let Some(process) = held.processes.get_mut(&pid)
-                && let Some(entry) = process.providers.get_mut(slot)
-            {
-                entry.provider = Some(p);
+    struct Pass1Guard {
+        k: Rc<RefCell<Kernel>>,
+        pid: i32,
+        binding_id: u64,
+        provider_index: usize,
+        armed: bool,
+    }
+    impl Drop for Pass1Guard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
             }
-        }
-        // A failed pass 1 registers nothing: the slot goes and the provider refcount is released, so the call can be
-        // made again.
-        Err(_) => {
-            if let Some(process) = held.processes.get_mut(&pid)
-                && process
-                    .providers
-                    .get(slot)
-                    .is_some_and(|b| b.provider.is_none() && b.path == path)
-            {
-                process.providers.remove(slot);
+            if let Ok(mut held) = self.k.try_borrow_mut() {
+                let removed = held
+                    .processes
+                    .get_mut(&self.pid)
+                    .and_then(|process| {
+                        process
+                            .providers
+                            .iter()
+                            .position(|b| b.binding_id == self.binding_id && b.provider.is_none())
+                            .map(|pos| {
+                                process.providers.remove(pos);
+                            })
+                    })
+                    .is_some();
+                if removed {
+                    release_provider_slot(&mut held, self.provider_index);
+                }
             }
-            release_provider_slot(&mut held, provider_index);
         }
     }
-    drop(held);
+    let mut guard = Pass1Guard {
+        k: Rc::clone(&k),
+        pid,
+        binding_id,
+        provider_index,
+        armed: true,
+    };
+    let result = p.register_consumer(vm).map_err(to_vm);
+    if result.is_ok() {
+        guard.armed = false;
+        let mut held = borrow(&k)?;
+        if let Some(process) = held.processes.get_mut(&pid)
+            && let Some(entry) = process
+                .providers
+                .iter_mut()
+                .find(|b| b.binding_id == binding_id && b.provider.is_none())
+        {
+            entry.provider = Some(p);
+        }
+    } else {
+        // Dropping `guard` removes the placeholder and releases `provider_index` ONLY if `pid` still owns it.
+        drop(guard);
+    }
     result?;
     // Pass 2, after all of pass 1 (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 2.1), with the provider in its slot. Pass 1
     // has written by then (its enable bits, the provider's slot), though not every write moves #518's counters, so a
@@ -1372,10 +1566,10 @@ pub(super) fn allocate_kernel_pid(k: &mut Kernel) -> Result<i32, VmError> {
     Ok(pid)
 }
 
-fn acquire_provider_slot(k: &mut Kernel, path: &str, definition: ObjRef) -> usize {
+pub(super) fn acquire_provider_slot(k: &mut Kernel, path: &str, definition: ObjRef) -> usize {
     for (idx, slot) in k.providers_table.iter_mut().enumerate() {
         if let Some(entry) = slot.as_mut()
-            && entry.path == path
+            && entry.definition == definition
         {
             entry.ref_count = entry.ref_count.saturating_add(1);
             return idx;
@@ -1436,8 +1630,8 @@ fn handle_pid(vm: &Vm, handle: &Value) -> Option<i32> {
     }
 }
 
-/// `handle`, a consumer handle struct, with its `PID` field set to `pid`.
-fn with_pid(vm: &Vm, mut handle: Value, pid: i32) -> Result<Value, VmError> {
+/// `handle`, a consumer handle struct, with its `PID` field set to `pid` (used by `pawn_providers`).
+pub(super) fn with_pid(vm: &Vm, mut handle: Value, pid: i32) -> Result<Value, VmError> {
     let index = vm.space.names.find("PID").and_then(|id| {
         let ty = handle.as_struct()?.ty;
         vm.space.classes.struct_layout(ty)?.field(id).map(|(i, _)| i)
@@ -1450,6 +1644,80 @@ fn with_pid(vm: &Vm, mut handle: Value, pid: i32) -> Result<Value, VmError> {
         None => return Err(error("a consumer handle that is no struct with a PID".to_string())),
     }
     Ok(handle)
+}
+
+/// Validates that `handle` is the canonical `BehaviorConsumerHandle` struct declared as parameter 0 of `c.function`,
+/// with a scalar `Int` `PID` field (`array_dim == 1`), and returns `(current_pid, handle_with_new_pid)`.
+fn check_and_replace_handle_pid(
+    c: &NativeCall<'_>,
+    mut handle: Value,
+    new_pid: i32,
+) -> Result<(i32, Value), VmError> {
+    let expected_ty = match c
+        .vm
+        .function(c.function)
+        .and_then(|d| d.params.first())
+        .map(|p| (&p.kind, p.array_dim))
+    {
+        Some((PropKind::Struct(ty), 1)) => *ty,
+        _ => {
+            return Err(error(
+                "ForceUnregisterBehaviorConsumer declares no scalar BehaviorConsumerHandle struct parameter"
+                    .to_string(),
+            ));
+        }
+    };
+    let Some(ty) = handle.as_struct().map(|s| s.ty) else {
+        return Err(error(
+            "ForceUnregisterBehaviorConsumer: argument 0 is not a BehaviorConsumerHandle struct".to_string(),
+        ));
+    };
+    if ty != expected_ty {
+        return Err(error(
+            "ForceUnregisterBehaviorConsumer: argument 0 struct type does not match BehaviorConsumerHandle".to_string(),
+        ));
+    }
+    let pid_name = c
+        .vm
+        .space
+        .names
+        .find("PID")
+        .ok_or_else(|| error("BehaviorConsumerHandle declares no PID field".to_string()))?;
+    let layout = c
+        .vm
+        .space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| error("BehaviorConsumerHandle struct has no layout".to_string()))?;
+    let (idx, decl) = layout
+        .field(pid_name)
+        .ok_or_else(|| error("BehaviorConsumerHandle declares no PID field".to_string()))?;
+    if !matches!(decl.kind, PropKind::Int) || decl.array_dim != 1 {
+        return Err(error(format!(
+            "BehaviorConsumerHandle.PID must be a scalar Int (array_dim == 1), found {:?} dim {}",
+            decl.kind, decl.array_dim
+        )));
+    }
+    let slot_idx = usize::try_from(idx)
+        .map_err(|_| error("BehaviorConsumerHandle.PID has an invalid slot index".to_string()))?;
+    let fields = &mut handle
+        .struct_mut()
+        .ok_or_else(|| error("BehaviorConsumerHandle is not a struct".to_string()))?
+        .fields;
+    let slot = fields
+        .get_mut(slot_idx)
+        .ok_or_else(|| error("BehaviorConsumerHandle missing PID slot".to_string()))?;
+    let current_pid = match slot {
+        Value::Int(i) => *i,
+        other => {
+            return Err(error(format!(
+                "BehaviorConsumerHandle.PID holds {}, expected Int",
+                other.kind_name()
+            )));
+        }
+    };
+    *slot = Value::Int(new_pid);
+    Ok((current_pid, handle))
 }
 
 /// The handle the native returns: its declared result type's default, with `PID` set.
@@ -1512,9 +1780,12 @@ fn registered(c: &mut NativeCall<'_>, pid: i32) -> Result<Option<usize>, VmError
     let path = stock_path(c.vm, definition).map_err(to_vm)?;
     let k = kernel(c.vm)?;
     let k = borrow(&k)?;
-    Ok(k.processes
-        .get(&pid)
-        .and_then(|p| p.providers.iter().position(|b| b.path == path)))
+    Ok(k.processes.get(&pid).and_then(|p| {
+        p.providers
+            .iter()
+            .position(|b| b.definition == definition)
+            .or_else(|| p.providers.iter().position(|b| b.path == path))
+    }))
 }
 
 /// Runs `f` on provider `slot` of process `pid`, taken out of its slot, and puts it back (dropped if the process
@@ -1530,8 +1801,8 @@ fn lend<T>(
         .processes
         .get_mut(&pid)
         .and_then(|p| p.providers.get_mut(slot))
-        .and_then(|b| b.provider.take().map(|p| (b.path.clone(), p)));
-    let Some((path, p)) = taken else {
+        .and_then(|b| b.provider.take().map(|p| (b.binding_id, p)));
+    let Some((binding_id, p)) = taken else {
         return Err(NotYet::not_read(
             "a kernel native reaching a provider whose behavior is running (re-entrant use is not modelled)",
             RECORD,
@@ -1541,7 +1812,7 @@ fn lend<T>(
     struct Restore {
         k: Rc<RefCell<Kernel>>,
         pid: i32,
-        path: String,
+        binding_id: u64,
         provider: Option<Provider>,
     }
     impl Drop for Restore {
@@ -1551,7 +1822,7 @@ fn lend<T>(
                 && let Some(entry) = guard
                     .processes
                     .get_mut(&self.pid)
-                    .and_then(|q| q.providers.iter_mut().find(|b| b.path == self.path))
+                    .and_then(|q| q.providers.iter_mut().find(|b| b.binding_id == self.binding_id))
                 && entry.provider.is_none()
             {
                 entry.provider = Some(p);
@@ -1561,7 +1832,7 @@ fn lend<T>(
     let mut restore = Restore {
         k: Rc::clone(&k),
         pid,
-        path,
+        binding_id,
         provider: Some(p),
     };
     let result = f(vm, restore.provider.as_mut().expect("provider held"));

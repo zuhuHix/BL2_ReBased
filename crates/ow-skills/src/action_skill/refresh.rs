@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -17,7 +17,7 @@ use ow_vm::error::VmError;
 use ow_world::actors::Actors;
 use ow_world::world::mapload::game_info::WriteMark;
 
-use super::{call_bool, method_of, script_error, skill_state_of_byte};
+use super::{script_error, skill_state_of_byte};
 use crate::skills::SkillState;
 
 /// The native function path of `Skill.Refresh`.
@@ -73,14 +73,13 @@ pub fn force_refresh(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
 
 fn require_resident(vm: &Vm, obj: ObjRef, label: &str, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(obj)?;
-    let stand_in = entry.slots.is_empty()
-        && vm
-            .space
-            .classes
-            .get_layout(entry.class)
-            .is_some_and(|l| l.slot_count() > 0);
-    if vm.defs.is_unloaded(&vm.space, obj) || stand_in {
-        return Err(NotYet::not_read(format!("{what}: {label} is not resident"), RECORD).into());
+    let short_slots = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if short_slots || vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) {
+        return Err(NotYet::not_read(format!("{what}: {label} is not resident (a load is a write)"), RECORD).into());
     }
     Ok(())
 }
@@ -145,6 +144,43 @@ fn read_finite_float(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(Pr
     }
 }
 
+/// Reads a scalar float-attribute property (`FloatAttributeProperty` -> `PropKind::FloatAttribute`) whose current
+/// effective value is a finite `f32` (#835 §4.2: `Skill.Duration`).
+fn read_finite_float_attr(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
+    let (prop, kind) = scalar_prop(vm, obj, name, what)?;
+    if !matches!(kind, PropKind::FloatAttribute) {
+        return Err(script_error(what, format!("{name}: expected float attribute property")));
+    }
+    match vm.space.read(obj, PropAddr::scalar(prop))? {
+        Value::Float(f) if f.is_finite() => Ok((prop, *f)),
+        Value::Float(f) => Err(script_error(what, format!("{name}: non-finite float ({f})"))),
+        other => Err(script_error(
+            what,
+            format!("{name}: expected float attribute value, found {}", other.kind_name()),
+        )),
+    }
+}
+
+fn find_loaded_method_or_not_read(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<FuncId, VmError> {
+    let entry = vm.space.heap.get(obj)?;
+    match vm.find_loaded_method(entry.class, name, entry.state) {
+        Some(Some(f)) => Ok(f),
+        Some(None) => Err(NotYet::not_read(
+            format!("{what}: {} declares no {name}", ow_attr::eval::class_path(&vm.space, obj)),
+            RECORD,
+        )
+        .into()),
+        None => Err(NotYet::not_read(
+            format!(
+                "{what}: code of {name} on {} is not loaded (a load is a write)",
+                ow_attr::eval::class_path(&vm.space, obj)
+            ),
+            RECORD,
+        )
+        .into()),
+    }
+}
+
 fn read_obj(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
     let (prop, kind) = scalar_prop(vm, obj, name, what)?;
     if !matches!(kind, PropKind::Object { .. }) {
@@ -200,6 +236,8 @@ struct Plan {
     cached_as_prop: PropId,
     cached_as: Option<ObjRef>,
     resolved_as: Option<ObjRef>,
+    wants_fn: Option<FuncId>,
+    blocked_fn: Option<FuncId>,
     now: f32,
     duration_type: u8,
     do_not_shift: bool,
@@ -209,9 +247,9 @@ struct Plan {
     skill_effects_prop: Option<PropId>,
 }
 
-/// Write-free, load-free, dispatch-free preflight (#835 §4.2).
+/// Write-free, load-free, dispatch-free preflight (#835 §4.2). Takes `&Vm` so preflight can never write or load.
 /// Returns `Ok(None)` when the skill is `Deactivated` or has `Definition == None` (exact no-op).
-fn preflight(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmError> {
+fn preflight(vm: &Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmError> {
     // 1. Receiver resident and a `WillowGame.Skill`.
     require_resident(vm, skill, "receiver Skill", what)?;
     if !crate::skills::is_a(&vm.space, skill, "WillowGame.Skill")? {
@@ -224,7 +262,7 @@ fn preflight(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmE
         .ok_or_else(|| script_error(what, format!("SkillState {state_byte} outside ESkillState")))?;
     let (_, definition) = read_obj(vm, skill, "Definition", what)?;
     let (start_time_prop, start_time) = read_finite_float(vm, skill, "StartTime", what)?;
-    let (_, duration) = read_finite_float(vm, skill, "Duration", what)?;
+    let (_, duration) = read_finite_float_attr(vm, skill, "Duration", what)?;
     let (next_ctx_prop, next_ctx_time) = read_finite_float(vm, skill, "NextContextUpdateTime", what)?;
     let (force_flag_prop, _) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", what)?;
     let (wants_deact_prop, wants_deact) = read_bool(vm, skill, "bWantsToDeactivate", what)?;
@@ -287,6 +325,8 @@ fn preflight(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmE
     let timed_expired = duration_type != 0 && effective_start + effective_duration <= now;
 
     let mut resolved_as = cached_as;
+    let mut wants_fn = None;
+    let mut blocked_fn = None;
     if timed_expired && has_archetype {
         if let Some(act) = cached_as {
             require_resident(vm, act, "CachedActionSkill", what)?;
@@ -310,20 +350,15 @@ fn preflight(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmE
             check_write(vm, skill, cached_as_prop, &Value::Object(Some(act)))?;
             check_write(vm, skill, cached_as_prop, &Value::Object(None))?;
             check_write(vm, skill, wants_deact_prop, &Value::Bool(true))?;
-            if !wants_deact && method_of(vm, act, "OnActionSkillWantsToDeactivate")?.is_none() {
-                return Err(NotYet::not_read(
-                    format!("{what}: ActionSkill declares no OnActionSkillWantsToDeactivate"),
-                    RECORD,
-                )
-                .into());
+            if !wants_deact {
+                wants_fn = Some(find_loaded_method_or_not_read(
+                    vm,
+                    act,
+                    "OnActionSkillWantsToDeactivate",
+                    what,
+                )?);
             }
-            if method_of(vm, act, "IsDeactivateBlocked")?.is_none() {
-                return Err(NotYet::not_read(
-                    format!("{what}: ActionSkill declares no IsDeactivateBlocked"),
-                    RECORD,
-                )
-                .into());
-            }
+            blocked_fn = Some(find_loaded_method_or_not_read(vm, act, "IsDeactivateBlocked", what)?);
         }
     }
 
@@ -346,6 +381,8 @@ fn preflight(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmE
         cached_as_prop,
         cached_as,
         resolved_as,
+        wants_fn,
+        blocked_fn,
         now,
         duration_type,
         do_not_shift,
@@ -357,15 +394,19 @@ fn preflight(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<Plan>, VmE
 }
 
 fn call_void(vm: &mut Vm, obj: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
-    let Some(f) = method_of(vm, obj, name)? else {
-        return Err(NotYet::not_read(
-            format!("{what}: {name} on {} (no such function)", ow_attr::eval::class_path(&vm.space, obj)),
-            RECORD,
-        )
-        .into());
-    };
+    let f = find_loaded_method_or_not_read(vm, obj, name, what)?;
     vm.call(f, Some(obj), Vec::new())?;
     Ok(())
+}
+
+fn call_bool_fn(vm: &mut Vm, obj: ObjRef, f: FuncId, name: &str, what: &str) -> Result<bool, VmError> {
+    match vm.call(f, Some(obj), Vec::new())?.ret {
+        Value::Bool(b) => Ok(b),
+        other => Err(script_error(
+            what,
+            format!("{name} returned {}, expected bool", other.kind_name()),
+        )),
+    }
 }
 
 fn refresh_impl(vm: &mut Vm, skill: ObjRef, force: bool, what: &str) -> Result<(), VmError> {
@@ -380,12 +421,13 @@ fn refresh_impl(vm: &mut Vm, skill: ObjRef, force: bool, what: &str) -> Result<(
 }
 
 fn commit(vm: &mut Vm, skill: ObjRef, force: bool, plan: Plan, what: &str) -> Result<(), VmError> {
-    // Evaluate constraints first (read-only) before mutating `Skill` fields.
-    let mut new_state = super::calculate_state(vm, skill, false)?;
-
+    // ForceRefresh sets `bForceRefreshModifiersNextTick = true` BEFORE evaluating constraints (#835 §4.1),
+    // so constraint callbacks see the updated flag and any post-write constraint refusal carries `after_partial_writes`.
     if force {
         write_scalar(vm, skill, plan.force_flag_prop, Value::Bool(true))?;
     }
+
+    let mut new_state = super::calculate_state(vm, skill, false)?;
 
     // Timed expiration check (#835 §4.1 step 3).
     if plan.duration_type != 0 {
@@ -408,10 +450,12 @@ fn commit(vm: &mut Vm, skill: ObjRef, force: bool, plan: Plan, what: &str) -> Re
                 // jump past expiration (do NOT deactivate on the timer alone).
                 if let Some(act) = plan.resolved_as {
                     if !plan.wants_deact {
-                        call_void(vm, act, "OnActionSkillWantsToDeactivate", what)?;
+                        let f_wants = plan.wants_fn.expect("preflight resolved OnActionSkillWantsToDeactivate");
+                        vm.call(f_wants, Some(act), Vec::new())?;
                         write_scalar(vm, skill, plan.wants_deact_prop, Value::Bool(true))?;
                     }
-                    let blocked = call_bool(vm, act, "IsDeactivateBlocked", Vec::new())?;
+                    let f_blocked = plan.blocked_fn.expect("preflight resolved IsDeactivateBlocked");
+                    let blocked = call_bool_fn(vm, act, f_blocked, "IsDeactivateBlocked", what)?;
                     if !blocked {
                         write_scalar(vm, skill, plan.cached_as_prop, Value::Object(None))?;
                         new_state = SkillState::Deactivated;
