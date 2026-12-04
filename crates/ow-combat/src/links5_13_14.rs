@@ -28,10 +28,10 @@
 //!   ([`resolve_mind_tables`], a logged load); `GetBalancedActorTypeIdentifier()` ([`balanced_actor_type_identifier`]);
 //!   `WillowLeviathanService.RecordCharacterDownEventForPlayer` under the Off-only [`DownTelemetryNoOp`] setting (the
 //!   hub's ruling of 2026-12-04) a logged no-op writing nothing, else [`DOWN_TELEMETRY`] (`NotRead`).
-//! - **The `injured` state's set-up** (section 8): `SkillEffectManager.NotifySkillEvent` checks `ActiveSkills`'
-//!   declaration, then answers [`SKILL_EVENT`] (`NotRead`) before the dirty-bit write, since the trailing bookkeeping
-//!   is not read ([`notify_skill_event`]); `AttributeDefinitionBase.ResolveContext` bound in the combat world
-//!   ([`bind_resolve_context`]) with the partial-writes prefix only when one of #518's counters moved.
+//! - **The `injured` state's set-up** (section 8): `SkillEffectManager.NotifySkillEvent` is delegated to
+//!   [`crate::skill_event::register`] (lane IMPL-NOTIFY-SKILL-EVENT-OFF); `AttributeDefinitionBase.ResolveContext` is
+//!   bound in the combat world ([`bind_resolve_context`]) with the partial-writes prefix only when one of #518's
+//!   counters moved.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -60,7 +60,6 @@ pub const RECORD: &str = "docs/verification/NATIVE_LINKS_5_13_14_TAIL.md";
 pub const LINK_COLD: &str = "the controller list: a controller the store has not loaded (a load is a write)";
 pub const DEN_CLEAR: &str = "ClearDenStats: the per-type clear";
 pub const DOWN_TELEMETRY: &str = "WillowLeviathanService.RecordCharacterDownEventForPlayer: the telemetry record";
-pub const SKILL_EVENT: &str = "NotifySkillEvent: the skill handlers and the trailing bookkeeping";
 
 pub const CLEAR_DEN_STATS: &str = "WillowGame.StatusEffectsComponent.ClearDenStats";
 pub const IDENTIFIER_KEYS: [&str; 4] = [
@@ -71,7 +70,7 @@ pub const IDENTIFIER_KEYS: [&str; 4] = [
 ];
 pub const IDENTIFIER_OTHER: &str = "GetBalancedActorTypeIdentifier: the IBalancedActor slot of a class outside WillowPawn";
 pub const RECORD_DOWN: &str = "WillowGame.WillowLeviathanService.RecordCharacterDownEventForPlayer";
-pub const NOTIFY_SKILL_EVENT: &str = "WillowGame.SkillEffectManager.NotifySkillEvent";
+pub const NOTIFY_SKILL_EVENT: &str = crate::skill_event::NOTIFY_SKILL_EVENT;
 /// The AI mind class whose chain [`resolve_mind_tables`] resolves.
 pub const MIND_CLASS: &str = "WillowGame.WillowMind";
 const PLAYER_CONTROLLER: &str = "Engine.PlayerController";
@@ -118,16 +117,6 @@ fn link(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<Option
 /// Whether `class` is the class at `path` or below it, by the class table's lookup only (no load).
 fn class_is(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
     space.classes.by_path(path).is_some_and(|b| space.classes.is_child_of(class, b))
-}
-
-/// That the class of `o` declares `name` with a kind `fits` accepts, else `VmError::Script`.
-fn declared(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<(), VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    let kind = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
-    match kind {
-        Some(k) if fits(&k) => Ok(()),
-        other => Err(bad(what, format!("{name} is declared as {other:?}, not {want}"))),
-    }
 }
 
 /// That the class of `o` declares `name` with a scalar (`array_dim == 1`) kind `fits` accepts, else `VmError::Script`.
@@ -605,16 +594,6 @@ pub fn record_character_down(vm: &mut Vm) -> Result<(), VmError> {
 
 // --- Section 8: the injured state's set-up --------------------------------------------------------------------------
 
-/// `SkillEffectManager.NotifySkillEvent(...)` on `manager` (module documentation): `ActiveSkills` declared an array of
-/// objects, else `VmError::Script`; then [`SKILL_EVENT`] (`NotRead`), decided before the dirty-bit write. Reads only.
-pub fn notify_skill_event(vm: &Vm, manager: ObjRef) -> Result<(), VmError> {
-    const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
-    resident(vm, manager)?;
-    let is_obj_array = |k: &PropKind| matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }));
-    declared(vm, manager, "ActiveSkills", "an array of objects", is_obj_array, WHAT)?;
-    Err(NotYet::not_read(SKILL_EVENT, RECORD).into())
-}
-
 /// `e` with the partial-writes prefix decided by #518's counters (section 8): a `NotYet` loses a prefix it carries,
 /// then gets it once iff a counter moved since `before`; its kind and record are kept. Any other error as it is.
 pub fn counted_prefix(vm: &Vm, before: Counters, e: VmError) -> VmError {
@@ -659,10 +638,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         record_character_down(c.vm)?;
         Ok(Value::None)
     })?;
-    bind_fn(vm, NOTIFY_SKILL_EVENT, |c| {
-        notify_skill_event(c.vm, this(c, "NotifySkillEvent")?)?;
-        Ok(Value::None)
-    })
+    crate::skill_event::register(vm)
 }
 
 #[cfg(test)]

@@ -1,0 +1,231 @@
+//! Owner: lane IMPL-NOTIFY-SKILL-EVENT-OFF (decision 2026-12-04-NNN). `SkillEffectManager.NotifySkillEvent` in
+//! `ParityMode::Off`. AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! **Clean room.** Implemented from `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` (#823) section 5
+//! alone; this lane did not read the executable, `local/analysis/`, Ghidra or REA output. **Every rule is UNVERIFIED
+//! in the running game.** Reference binds nothing.
+//!
+//! **Preflight** (write-free, load-free, RNG-free; every refusal happens before any write so `bAllowSkillActivation`
+//! stays unchanged and no refusal carries the partial-writes prefix):
+//! - receiver (`this`) present (`VmError::Script`) and resident (typed `NotRead`);
+//! - argument 0 (`EventType`) byte, argument 1 (`EventInstigator`) object or None, argument 4 (`Pipeline`) omitted /
+//!   `Value::None` / `Value::Object(None)` (no damage data) or `Value::Object(Some(_))` (damage data), else
+//!   `VmError::Script`;
+//! - scalar `bAllowSkillActivation` bool declaration + stored `Value::Bool` + `Heap::check_write_in` dry-run;
+//! - `ActiveSkills` dynamic array of objects + stored `Value::Array` of `Value::Object`; `None` entry is
+//!   `VmError::Script`; non-resident entry is typed `NotRead` ([`SKILL_NOT_LOADED`]); each entry declares scalar
+//!   `SkillInstigator` and `Definition` objects with stored `Value::Object` slots;
+//! - `DeferredSkillActivationList` dynamic array of structs + stored `Value::Array` of matching `Value::Struct`;
+//! - any matching skill (`SkillInstigator == EventInstigator`, including both `None`, and `Definition` set): unread
+//!   event (`10, 11, 14, 17..=22, 27..=36, 38..=42`) or non-None `Pipeline` -> typed `NotRead`; otherwise -> typed
+//!   `NotPorted` ([`SKILL_HANDLER`]);
+//! - non-empty `DeferredSkillActivationList` -> typed `NotPorted` ([`DEFERRED_ACTIVATIONS`]);
+//! - supported path (no matching skill and empty deferred queue): writes `bAllowSkillActivation = true` and returns
+//!   nothing.
+
+use ow_core::{NotYet, ParityMode};
+use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
+use ow_vm::api::{NativeCall, Vm};
+use ow_vm::error::VmError;
+
+use crate::combat_music::bad;
+use crate::hit::bind_fn;
+
+/// The record of the rule.
+pub const RECORD: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (section 5)";
+/// The script function path bound in Off.
+pub const NOTIFY_SKILL_EVENT: &str = "WillowGame.SkillEffectManager.NotifySkillEvent";
+
+pub const MANAGER_NOT_LOADED: &str = "NotifySkillEvent: the skill effect manager is not loaded";
+pub const SKILL_NOT_LOADED: &str = "NotifySkillEvent: an active skill that is not loaded";
+pub const SKILL_HANDLER: &str = "NotifySkillEvent: the skill's handler";
+pub const DAMAGE_DATA_WRITE: &str = "NotifySkillEvent: the skill handler's damage-data write";
+pub const DEFERRED_ACTIVATIONS: &str = "NotifySkillEvent: the deferred activations";
+
+const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
+
+/// Whether `event` is one whose skill handler is unread or has an open response filter (section 5.1).
+pub fn is_unread_event(event: u8) -> bool {
+    matches!(event, 10 | 11 | 14 | 17..=22 | 27..=36 | 38..=42)
+}
+
+fn resident_with(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        return Err(NotYet::not_read(what, RECORD).into());
+    }
+    Ok(())
+}
+
+fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool) -> Result<PropId, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
+        other => Err(bad(WHAT, format!("{name} is declared as {other:?}, not {want}"))),
+    }
+}
+
+fn scalar_object_slot(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let p = scalar_prop(vm, o, name, "a scalar object", |k| matches!(k, PropKind::Object { .. }))?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok(*r),
+        other => Err(bad(WHAT, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
+pub fn notify_skill_event(
+    vm: &mut Vm,
+    manager: ObjRef,
+    event_type: u8,
+    instigator: Option<ObjRef>,
+    has_pipeline: bool,
+) -> Result<(), VmError> {
+    resident_with(vm, manager, MANAGER_NOT_LOADED)?;
+
+    // 1. Validate `bAllowSkillActivation` declaration, stored slot kind, and dry-run writability.
+    let allow_prop = scalar_prop(vm, manager, "bAllowSkillActivation", "a scalar bool", |k| matches!(k, PropKind::Bool))?;
+    match vm.space.read(manager, PropAddr::scalar(allow_prop))? {
+        Value::Bool(_) => {}
+        other => return Err(bad(WHAT, format!("bAllowSkillActivation holds {}, not a bool", other.kind_name()))),
+    }
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, manager, PropAddr::scalar(allow_prop), &[], &Value::Bool(true))?;
+
+    // 2. Validate `ActiveSkills` declaration and stored array elements.
+    let skills_prop = scalar_prop(vm, manager, "ActiveSkills", "a dynamic array of objects", |k| {
+        matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    })?;
+    let skill_refs: Vec<ObjRef> = match vm.space.read(manager, PropAddr::scalar(skills_prop))? {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match item {
+                    Value::Object(Some(o)) => out.push(*o),
+                    Value::Object(None) => return Err(bad(WHAT, "ActiveSkills contains a None entry")),
+                    other => {
+                        return Err(bad(WHAT, format!("ActiveSkills contains {}, not an object", other.kind_name())));
+                    }
+                }
+            }
+            out
+        }
+        other => return Err(bad(WHAT, format!("ActiveSkills holds {}, not an array", other.kind_name()))),
+    };
+
+    // 3. Validate `DeferredSkillActivationList` declaration and stored array elements.
+    let deferred_prop = scalar_prop(vm, manager, "DeferredSkillActivationList", "a dynamic array of structs", |k| {
+        matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_)))
+    })?;
+    let expected_struct = match vm.space.classes.decl(deferred_prop).map(|d| &d.kind) {
+        Some(PropKind::Array(inner)) => match **inner {
+            PropKind::Struct(ty) => ty,
+            _ => unreachable!("checked above"),
+        },
+        _ => unreachable!("checked above"),
+    };
+    let deferred_non_empty = match vm.space.read(manager, PropAddr::scalar(deferred_prop))? {
+        Value::Array(items) => {
+            for item in items.iter() {
+                match item {
+                    Value::Struct(s) if s.ty == expected_struct => {}
+                    Value::Struct(_) => {
+                        return Err(bad(WHAT, "DeferredSkillActivationList contains a struct of the wrong type"));
+                    }
+                    other => {
+                        return Err(bad(
+                            WHAT,
+                            format!("DeferredSkillActivationList contains {}, not a struct", other.kind_name()),
+                        ));
+                    }
+                }
+            }
+            !items.is_empty()
+        }
+        other => {
+            return Err(bad(WHAT, format!("DeferredSkillActivationList holds {}, not an array", other.kind_name())));
+        }
+    };
+
+    // 4. Validate every `ActiveSkills` entry (residency + declared slots) and detect any match.
+    let mut matched = false;
+    for skill in skill_refs {
+        resident_with(vm, skill, SKILL_NOT_LOADED)?;
+        let skill_inst = scalar_object_slot(vm, skill, "SkillInstigator")?;
+        let skill_def = scalar_object_slot(vm, skill, "Definition")?;
+        if skill_inst == instigator && skill_def.is_some() {
+            matched = true;
+        }
+    }
+
+    // 5. Decide refusals before writing `bAllowSkillActivation`.
+    if matched {
+        if has_pipeline {
+            return Err(NotYet::not_read(DAMAGE_DATA_WRITE, RECORD).into());
+        }
+        if is_unread_event(event_type) {
+            return Err(NotYet::not_read(format!("NotifySkillEvent: the skill handler for event {event_type}"), RECORD).into());
+        }
+        return Err(NotYet::not_ported(SKILL_HANDLER, RECORD).into());
+    }
+    if deferred_non_empty {
+        return Err(NotYet::not_ported(DEFERRED_ACTIVATIONS, RECORD).into());
+    }
+
+    // 6. Supported path: no matching skill and empty deferred queue -> `bAllowSkillActivation = true`.
+    vm.space.write(manager, PropAddr::scalar(allow_prop), Value::Bool(true))?;
+    Ok(())
+}
+
+/// Native call entry point for `WillowGame.SkillEffectManager.NotifySkillEvent`.
+pub fn notify_skill_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let manager = c.this.ok_or_else(|| bad(WHAT, "called without a receiver"))?;
+    resident_with(c.vm, manager, MANAGER_NOT_LOADED)?;
+    if c.arg_count() < 2 {
+        return Err(bad(WHAT, format!("expected at least 2 arguments, got {}", c.arg_count())));
+    }
+    let event_type = match c.arg(0)? {
+        Value::Byte(b) => *b,
+        other => return Err(bad(WHAT, format!("EventType holds {}, not a byte", other.kind_name()))),
+    };
+    let instigator = match c.arg(1)? {
+        Value::Object(o) => *o,
+        Value::None => None,
+        other => return Err(bad(WHAT, format!("EventInstigator holds {}, not an object or None", other.kind_name()))),
+    };
+    let has_pipeline = if c.arg_count() <= 4 || !c.has(4) {
+        if c.arg_count() > 4 {
+            match c.arg(4)? {
+                Value::None | Value::Object(None) => false,
+                other => return Err(bad(WHAT, format!("Pipeline holds {}, not an object or None", other.kind_name()))),
+            }
+        } else {
+            false
+        }
+    } else {
+        match c.arg(4)? {
+            Value::None | Value::Object(None) => false,
+            Value::Object(Some(_)) => true,
+            other => return Err(bad(WHAT, format!("Pipeline holds {}, not an object or None", other.kind_name()))),
+        }
+    };
+    notify_skill_event(c.vm, manager, event_type, instigator, has_pipeline)?;
+    Ok(Value::None)
+}
+
+/// Binds `WillowGame.SkillEffectManager.NotifySkillEvent` in Off (keep-existing). Reference binds nothing.
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    bind_fn(vm, NOTIFY_SKILL_EVENT, notify_skill_event_native)
+}
+
+#[cfg(test)]
+#[path = "skill_event_tests.rs"]
+mod tests;
