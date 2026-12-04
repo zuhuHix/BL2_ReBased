@@ -3,19 +3,45 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
 use ow_core::notyet::Missing;
 use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
+use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+use ow_package::testkit::{Export, ints};
 use ow_vm::api::{FunctionDecl, Vm};
 use ow_vm::error::VmError;
 
 use super::*;
+
+static NEXT_PKG: AtomicU32 = AtomicU32::new(0);
+const INTERFACE_FLAGS: u32 = 2 | 0x4000;
+const NATIVE_FN_FLAGS: u32 = 0x400 | 0x20000;
+
+fn real_class(t: &mut ScriptToy, name: &str, super_ref: i32, within: i32, flags: u32, table: &[i32]) -> i32 {
+    let at = t.p.next_export();
+    let spec = ClassBodySpec {
+        flags,
+        interfaces: table.iter().map(|&c| (c, 0)).collect(),
+        ..ClassBodySpec::new(super_ref, within, at + 1)
+    };
+    let body = class_body(&mut t.p, &spec);
+    let mut export = Export::new(0, name, body);
+    export.super_ = super_ref;
+    assert_eq!(t.p.add_export_with(export), at);
+    let mut default = ints(&[0]);
+    default.extend_from_slice(&t.none);
+    t.p.add_export_with(Export::new(at, &format!("Default__{name}"), default));
+    at
+}
 
 struct Toy {
     vm: Vm,
@@ -166,6 +192,7 @@ impl Toy {
             ],
             true,
         );
+        let iai_iface = def_cls("GearboxFramework.IAIInterface", object, vec![], true);
         let gbx_mind = def_cls(
             "GearboxFramework.GearboxMind",
             actor,
@@ -180,7 +207,7 @@ impl Toy {
             "GearboxFramework.AIComponent",
             object,
             vec![
-                ("AI", PropKind::Interface { class: object }),
+                ("AI", PropKind::Interface { class: iai_iface }),
                 ("AIDef", obj.clone()),
                 ("CurrentTarget", obj.clone()),
                 ("CurrentState", PropKind::Struct(current_state_struct)),
@@ -205,7 +232,8 @@ impl Toy {
             mode,
         );
 
-        // Declare native functions on their owning classes.
+        // Declare native functions on their owning classes AND register them in class method tables so both
+        // inherited lookup (`find_method`) and load-free lookup (`find_loaded_method`) resolve them cleanly.
         let mut declare = |path: &str, owner: ClassId, params: Vec<(&str, PropKind)>, ret: Option<PropKind>| {
             let pdecls = params
                 .into_iter()
@@ -217,7 +245,10 @@ impl Toy {
             if let Some(rk) = ret {
                 d = d.with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), rk));
             }
-            vm.declare_function(d).unwrap()
+            let f = vm.declare_function(d).unwrap();
+            let short = path.rsplit('.').next().unwrap();
+            let _ = vm.declare_method(owner, short, None, f);
+            f
         };
 
         declare(IS_CHARMED, willow_pawn, vec![], Some(PropKind::Bool));
@@ -320,6 +351,19 @@ impl Toy {
         self.vm.call(f, Some(receiver), args).map(|r| r.ret)
     }
 
+    fn call_method(&mut self, receiver: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
+        let (class, state) = {
+            let e = self.vm.space.heap.get(receiver).unwrap();
+            (e.class, e.state)
+        };
+        let f = self
+            .vm
+            .find_method(class, name, state)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no method {name} on class {class:?}"));
+        self.vm.call(f, Some(receiver), args).map(|r| r.ret)
+    }
+
     fn make_struct(&self, st: StructId, fields: &[(&str, Value)]) -> Value {
         let layout = self.vm.space.classes.struct_layout(st).unwrap();
         let mut sv = match layout.zero() {
@@ -346,11 +390,12 @@ fn is_charmed_reads_charmed_parent_across_pawn_classes() {
     ] {
         let p = t.make(cls, name);
         let before = t.vm.space.heap.committed_writes();
-        assert_eq!(t.call(IS_CHARMED, p, vec![]).unwrap(), Value::Bool(false));
+        // Exercise inherited method lookup on subclasses (`WillowPlayerPawn`, `WillowAIPawn`).
+        assert_eq!(t.call_method(p, "IsCharmed", vec![]).unwrap(), Value::Bool(false));
         assert_eq!(t.vm.space.heap.committed_writes(), before, "pure read");
 
         t.set(p, "CharmedParent", Value::Object(Some(parent)));
-        assert_eq!(t.call(IS_CHARMED, p, vec![]).unwrap(), Value::Bool(true));
+        assert_eq!(t.call_method(p, "IsCharmed", vec![]).unwrap(), Value::Bool(true));
     }
 }
 
@@ -364,22 +409,23 @@ fn is_champion_delegates_to_targetable_rule_and_refuses_unread_vehicle() {
         (t.player_pawn, "WPP"),
     ] {
         let o = t.make(cls, name);
-        assert_eq!(t.call(PAWN_IS_CHAMPION, o, vec![]).unwrap(), Value::Bool(false));
+        // Exercise inherited method lookup across `Pawn` -> `GearboxPawn` -> `WillowPawn` -> `WillowPlayerPawn`.
+        assert_eq!(t.call_method(o, "IsChampion", vec![]).unwrap(), Value::Bool(false));
     }
 
     let ai = t.make(t.ai_pawn, "Bullymong");
-    assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(false));
 
     let bal = t.make(t.ai_balance, "BalDef");
     let st = t.make_struct(t.bal_state_struct, &[("BalanceDefinition", Value::Object(Some(bal)))]);
     t.set(ai, "BalanceDefinitionState", st);
-    assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(false));
 
     t.set(bal, "Champion", Value::Bool(true));
-    assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(true));
 
     let veh = t.make(t.vehicle, "Runner");
-    match t.call(VEHICLE_IS_CHAMPION, veh, vec![]) {
+    match t.call_method(veh, "IsChampion", vec![]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
         other => panic!("expected NotRead for WillowVehicle.IsChampion, got {other:?}"),
     }
@@ -502,9 +548,10 @@ fn play_tech_death_returns_false_on_normal_kills_and_refuses_active_tech_death()
     );
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // Normal kill with default ForceTechDeathIndex=255 -> writes 255 and returns false cleanly.
+    // Normal kill with non-255 out-of-range ForceTechDeathIndex (5 >= TechDeaths.len()==1) ->
+    // MUST commit a write storing 255 (-1 wrapped to u8) and return false cleanly.
     t.set(pawn, "bGibbed", Value::Bool(false));
-    t.set(pawn, "ForceTechDeathIndex", Value::Byte(255));
+    t.set(pawn, "ForceTechDeathIndex", Value::Byte(5));
     let dt_fire = t.make(t.dt_cls, "DT_Fire");
     t.set(dt_fire, "DamageType", Value::Byte(1));
     let td0 = t.make_struct(
@@ -512,11 +559,17 @@ fn play_tech_death_returns_false_on_normal_kills_and_refuses_active_tech_death()
         &[("DamageTypeTriggers", Value::Array(Rc::new(vec![Value::Object(Some(dt_fire))])))],
     );
     t.set(death, "TechDeaths", Value::Array(Rc::new(vec![td0])));
+    let before = t.vm.space.heap.committed_writes();
     assert_eq!(
-        t.call(PLAY_TECH_DEATH, pawn, vec![Value::Object(Some(dt_normal))]).unwrap(),
+        t.call_method(pawn, "PlayTechDeath", vec![Value::Object(Some(dt_normal))]).unwrap(),
         Value::Bool(false)
     );
     assert_eq!(t.get(pawn, "ForceTechDeathIndex"), Value::Byte(255));
+    assert_eq!(
+        t.vm.space.heap.committed_writes(),
+        before + 1,
+        "normal-kill path must commit the ForceTechDeathIndex=255 write"
+    );
 
     // Active elemental tech death (matching Ignite status + Fire trigger): writes ForceTechDeathIndex=0 and
     // refuses NotRead carrying `after_partial_writes`.
@@ -557,11 +610,13 @@ fn activate_event_rule_returns_false_when_empty_and_refuses_populated_paths() {
         Value::Bool(false)
     );
 
-    // AIComponent with bound AI and non-None AIDef -> NotRead.
+    // AIComponent with bound IAIInterface object and non-None AIDef -> NotRead.
     let ai_def = t.make(t.object, "AIDef_0");
-    t.set(comp, "AI", Value::Interface(Some(mind)));
+    let iai_cls = t.vm.space.classes.by_path("GearboxFramework.IAIInterface").unwrap();
+    let iai_obj = t.make(iai_cls, "BoundAI_0");
+    t.set(comp, "AI", Value::Interface(Some(iai_obj)));
     t.set(comp, "AIDef", Value::Object(Some(ai_def)));
-    match t.call(WILLOW_ACTIVATE_EVENT_RULE, mind, vec![died.clone()]) {
+    match t.call_method(mind, "ActivateEventRule", vec![died.clone()]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
         other => panic!("expected NotRead for populated AIComponent, got {other:?}"),
     }
@@ -633,21 +688,451 @@ fn ai_set_target_and_clear_state_noop_when_idle_and_refuse_active_changes() {
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // ClearState on idle WillowAIComponent clears self-pointing TargetLeader / FormationLeader cleanly.
+    // ClearState on idle WillowAIComponent with no self-pointing leader links -> exact no-op, zero writes.
+    let other_comp = t.make(t.willow_ai_comp, "OtherAIComp");
+    t.set(comp, "TargetLeader", Value::Interface(Some(other_comp)));
+    t.set(comp, "FormationLeader", Value::Interface(None));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(comp, "ClearState", vec![]).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(other_comp)));
+
+    // ClearState on WillowAIComponent with self-pointing TargetLeader / FormationLeader -> NotRead before either
+    // write because NATIVE_AI_AWARENESS.md gates those clears on the component's shutdown state.
     t.set(comp, "TargetLeader", Value::Interface(Some(comp)));
     t.set(comp, "FormationLeader", Value::Interface(Some(comp)));
-    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
-    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(None));
-    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(None));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead for self-pointing leader shutdown gate, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on shutdown-gate refusal");
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(comp)));
+    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(Some(comp)));
 
     // ClearState with non-empty CurrentState refuses NotRead with zero writes.
+    t.set(comp, "TargetLeader", Value::Interface(None));
+    t.set(comp, "FormationLeader", Value::Interface(None));
     let state_obj = t.make(t.object, "ActionObj");
     let cs = t.make_struct(t.current_state_struct, &[("State", Value::Object(Some(state_obj)))]);
     t.set(comp, "CurrentState", cs);
-    match t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]) {
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
         other => panic!("expected NotRead on ClearState with active CurrentState, got {other:?}"),
     }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+}
+
+/// Review r1 (#847) Finding 2: `ActivateEventRule` verifies `IAIInterface` implementation read-only before refusing
+/// with `NotRead` (an object that does NOT implement `IAIInterface` returns `false`, even with non-None `AIDef`).
+#[test]
+fn activate_event_rule_verifies_iai_interface_before_refusing() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-iai-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "InterfaceProperty"]);
+        let object = real_class(&mut t, "Object", 0, 1, 2, &[]);
+        let iai = real_class(&mut t, "IAIInterface", object, object, INTERFACE_FLAGS, &[]);
+        let mind = real_class(&mut t, "GearboxMind", object, object, 2, &[iai]);
+        t.prop("Object", mind, "MyRuleEngine", 0, object);
+        t.prop("Object", mind, "AIComponent", 0, object);
+        let _non_ai = real_class(&mut t, "NonAIObject", object, object, 2, &[]);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let obj = t.p.add_import("Core", "Class", pkg, "Object");
+        let gbx_mind = t.p.add_import("Core", "Class", pkg, "GearboxMind");
+        let _wmind = real_class(&mut t, "WillowMind", gbx_mind, obj, 2, &[]);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let object = vm.find_class("GearboxFramework.Object").unwrap();
+    let iai = vm.find_class("GearboxFramework.IAIInterface").unwrap();
+    let willow_mind = vm.find_class("WillowGame.WillowMind").unwrap();
+    let non_ai_cls = vm.find_class("GearboxFramework.NonAIObject").unwrap();
+    vm.resolve_interface_tables(willow_mind);
+    vm.resolve_interface_tables(non_ai_cls);
+
+    // Define GearboxFramework.AIComponent holding AI (interface) and AIDef (object).
+    let obj = PropKind::Object { class: object };
+    let ai_comp_props = vec![
+        PropertyDecl::new(vm.space.names.intern("AI"), PropKind::Interface { class: iai }),
+        PropertyDecl::new(vm.space.names.intern("AIDef"), obj),
+    ];
+    let ai_comp_cls = vm
+        .space
+        .classes
+        .define("GearboxFramework.AIComponent", Some(object), ai_comp_props)
+        .unwrap();
+
+    let d = FunctionDecl::native(
+        ObjectPath::parse(WILLOW_ACTIVATE_EVENT_RULE).unwrap(),
+        WILLOW_ACTIVATE_EVENT_RULE,
+    )
+    .with_owner(willow_mind)
+    .with_params(vec![PropertyDecl::new(vm.space.names.intern("EventName"), PropKind::Name)])
+    .with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), PropKind::Bool));
+    let f_act = vm.declare_function(d).unwrap();
+    crate::go_down::register(&mut vm).unwrap();
+
+    let mind = vm.instantiate(willow_mind, "Mind").unwrap();
+    let comp = vm.instantiate(ai_comp_cls, "AIComp").unwrap();
+    let ai_def = vm.instantiate(object, "AIDef").unwrap();
+    let non_ai = vm.instantiate(non_ai_cls, "NotAnAI").unwrap();
+    let set_prop = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    set_prop(&mut vm, mind, "AIComponent", Value::Object(Some(comp)));
+    set_prop(&mut vm, comp, "AIDef", Value::Object(Some(ai_def)));
+
+    // 1. Non-IAIInterface object in AI with non-None AIDef -> returns false cleanly, zero loads/writes!
+    set_prop(&mut vm, comp, "AI", Value::Interface(Some(non_ai)));
+    let died = Value::Name(vm.space.names.intern("Died"));
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    assert_eq!(vm.call(f_act, Some(mind), vec![died.clone()]).unwrap().ret, Value::Bool(false));
+    assert_eq!(vm.space.heap.committed_writes(), before_writes);
+    assert_eq!(vm.defs.load_transitions(), before_loads);
+
+    // 2. GearboxMind / WillowMind (implements IAIInterface) in AI with non-None AIDef -> NotRead, zero loads/writes!
+    set_prop(&mut vm, comp, "AI", Value::Interface(Some(mind)));
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    match vm.call(f_act, Some(mind), vec![died]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead for bound IAIInterface + AIDef, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before_writes);
+    assert_eq!(vm.defs.load_transitions(), before_loads);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review r1 (#847) Finding 3: live `CheckInjured` resolves `GetHealth` / `GetMaxHealth` through load-free lookup
+/// and returns `NotRead` with ZERO class-code loads when the pawn class's code is not loaded yet.
+#[test]
+fn check_injured_refuses_unloaded_health_getters_without_loading() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-check-injured-load-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        t.class("Object", 0);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::new(&["Float"]);
+        let c = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", c, "Object");
+        let wp = t.class("WillowPawn", obj);
+        t.function(
+            wp,
+            "GetHealth",
+            &[],
+            Some(("Float", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE_FN_FLAGS, "GetHealth"),
+            |_| None,
+        );
+        t.function(
+            wp,
+            "GetMaxHealth",
+            &[],
+            Some(("Float", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE_FN_FLAGS, "GetMaxHealth"),
+            |_| None,
+        );
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let object = vm.find_class("Core.Object").unwrap();
+    // Define WillowPawn's layout directly through CodeIndex WITHOUT loading its class code!
+    let base_wp = {
+        let (code, store) = vm.defs.code_mut();
+        let key = code.find_class(store, "WillowGame.WillowPawn").unwrap();
+        code.define_layout(store, &mut vm.space.names, &mut vm.space.classes, key)
+            .unwrap()
+    };
+    assert_eq!(vm.find_loaded_method(base_wp, "GetHealth", None), None, "code not loaded yet");
+    let obj = PropKind::Object { class: object };
+    let body_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.BodyClassDefinition",
+            Some(object),
+            vec![
+                PropertyDecl::new(vm.space.names.intern("bInjuredUseParent"), PropKind::Bool),
+                PropertyDecl::new(vm.space.names.intern("AnimationParentBody"), obj.clone()),
+                PropertyDecl::new(vm.space.names.intern("bCanBeInjured"), PropKind::Bool),
+                PropertyDecl::new(vm.space.names.intern("InjuredHealthPct"), PropKind::Float),
+            ],
+        )
+        .unwrap();
+    let ai_pawn = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowAIPawn",
+            Some(base_wp),
+            vec![
+                PropertyDecl::new(vm.space.names.intern("bDeleteMe"), PropKind::Bool),
+                PropertyDecl::new(vm.space.names.intern("bIsDead"), PropKind::Bool),
+                PropertyDecl::new(vm.space.names.intern("BodyClass"), obj.clone()),
+                PropertyDecl::new(vm.space.names.intern("MyWillowMind"), obj),
+                PropertyDecl::new(vm.space.names.intern("bInjured"), PropKind::Byte { enum_: None }),
+            ],
+        )
+        .unwrap();
+    let f_check = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(CHECK_INJURED).unwrap(), CHECK_INJURED).with_owner(ai_pawn),
+        )
+        .unwrap();
+    // Bind only CheckInjured (not WillowPawn natives, which would load WillowPawn's class code).
+    vm.register_native_for(f_check, Rc::new(check_injured)).unwrap();
+
+    let pawn = vm.instantiate(ai_pawn, "LiveAI").unwrap();
+    let mind = vm.instantiate(object, "Mind").unwrap();
+    let body = vm.instantiate(body_cls, "Body").unwrap();
+    let set_prop = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    set_prop(&mut vm, body, "bCanBeInjured", Value::Bool(true));
+    set_prop(&mut vm, body, "InjuredHealthPct", Value::Float(0.25));
+    set_prop(&mut vm, pawn, "BodyClass", Value::Object(Some(body)));
+    set_prop(&mut vm, pawn, "MyWillowMind", Value::Object(Some(mind)));
+
+    // WillowPawn's package code has NOT been loaded -> CheckInjured must return NotRead with ZERO class-code loads
+    // and ZERO writes!
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    let before_code_loads = vm.class_code_loads();
+    match vm.call(f_check, Some(pawn), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+        other => panic!("expected NotRead when GetHealth/GetMaxHealth code is unloaded, got {other:?}"),
+    }
+    assert_eq!(vm.class_code_loads(), before_code_loads, "must not load class code");
+    assert_eq!(vm.defs.load_transitions(), before_loads, "must not load defs");
+    assert_eq!(vm.space.heap.committed_writes(), before_writes, "must not write");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review r1 (#847) Finding 4: fixed-array (`array_dim != 1`) fields are rejected as `VmError::Script` in both
+/// tech-death nested structs and the champion helper (`targetable.rs`).
+#[test]
+fn fixed_array_declarations_rejected_in_tech_death_and_champion_helpers() {
+    let mut t = Toy::new(ParityMode::Off);
+    let obj = PropKind::Object { class: t.object };
+    let objs = PropKind::Array(Box::new(obj.clone()));
+
+    // 1. Tech-death: fixed-array StatusEffectDefinition[2] -> VmError::Script, zero writes.
+    let bad_se_struct = t
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadStatusEffectData",
+            None,
+            vec![
+                PropertyDecl::new(t.vm.space.names.intern("StatusEffectDefinition"), obj.clone())
+                    .with_array_dim(2),
+            ],
+        )
+        .unwrap();
+    let bad_comp_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadStatusComp",
+            Some(t.object),
+            vec![PropertyDecl::new(
+                t.vm.space.names.intern("ActiveStatusEffects"),
+                PropKind::Array(Box::new(PropKind::Struct(bad_se_struct))),
+            )],
+        )
+        .unwrap();
+    let pawn = t.make(t.ai_pawn, "BadPawn");
+    let dt_fire = t.make(t.dt_cls, "DT_Fire");
+    t.set(dt_fire, "DamageType", Value::Byte(1));
+    let death = t.make(t.death_def_cls, "DeathDef");
+    let bad_comp = t.make(bad_comp_cls, "BadComp");
+    let se_zero = t.vm.space.classes.struct_layout(bad_se_struct).unwrap().zero().clone();
+    t.set(bad_comp, "ActiveStatusEffects", Value::Array(Rc::new(vec![se_zero])));
+    t.set(pawn, "StatusEffectComp", Value::Object(Some(bad_comp)));
+    t.set(pawn, "MyDeathDef", Value::Object(Some(death)));
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(
+        t.call_method(pawn, "GetTechDeathIndexForDamageType", vec![Value::Object(Some(dt_fire))]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 2. Tech-death: fixed-array DamageTypeTriggers[2] -> VmError::Script, zero writes.
+    let good_comp = t.make(t.status_comp_cls, "GoodComp");
+    let status_def = t.make(t.status_def_cls, "StatusIgnite");
+    t.set(status_def, "StatusEffectType", Value::Byte(1));
+    let status_entry = t.make_struct(
+        t.status_entry_struct,
+        &[("StatusEffectDefinition", Value::Object(Some(status_def)))],
+    );
+    t.set(good_comp, "ActiveStatusEffects", Value::Array(Rc::new(vec![status_entry])));
+    t.set(pawn, "StatusEffectComp", Value::Object(Some(good_comp)));
+
+    let bad_td_struct = t
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadTechDeathData",
+            None,
+            vec![PropertyDecl::new(t.vm.space.names.intern("DamageTypeTriggers"), objs).with_array_dim(2)],
+        )
+        .unwrap();
+    let bad_death_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadDeathDef",
+            Some(t.object),
+            vec![PropertyDecl::new(
+                t.vm.space.names.intern("TechDeaths"),
+                PropKind::Array(Box::new(PropKind::Struct(bad_td_struct))),
+            )],
+        )
+        .unwrap();
+    let bad_death = t.make(bad_death_cls, "BadDeath");
+    let td_zero = t.vm.space.classes.struct_layout(bad_td_struct).unwrap().zero().clone();
+    t.set(bad_death, "TechDeaths", Value::Array(Rc::new(vec![td_zero])));
+    t.set(pawn, "MyDeathDef", Value::Object(Some(bad_death)));
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(
+        t.call_method(pawn, "GetTechDeathIndexForDamageType", vec![Value::Object(Some(dt_fire))]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 3. Champion helper: fixed-array BalanceDefinition[2] inside BalanceDefinitionState -> VmError::Script.
+    let bad_bal_state = t
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadBalState",
+            None,
+            vec![PropertyDecl::new(t.vm.space.names.intern("BalanceDefinition"), obj.clone()).with_array_dim(2)],
+        )
+        .unwrap();
+    let bad_ai_sub = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadStateAIPawn",
+            Some(t.ai_pawn),
+            vec![PropertyDecl::new(
+                t.vm.space.names.intern("BalanceDefinitionState"),
+                PropKind::Struct(bad_bal_state),
+            )],
+        )
+        .unwrap();
+    let bad_ai = t.make(bad_ai_sub, "BadAI");
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(
+        t.call_method(bad_ai, "IsChampion", vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 4. Champion helper: fixed-array BalanceDefinitionState[2] on pawn -> VmError::Script.
+    let bad_arr_state_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadArrStateAIPawn",
+            Some(t.ai_pawn),
+            vec![PropertyDecl::new(
+                t.vm.space.names.intern("BalanceDefinitionState"),
+                PropKind::Struct(t.bal_state_struct),
+            )
+            .with_array_dim(2)],
+        )
+        .unwrap();
+    let bad_arr_ai = t.make(bad_arr_state_cls, "BadArrAI");
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(
+        t.call_method(bad_arr_ai, "IsChampion", vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 5. Champion helper: fixed-array Champion[2] on AIPawnBalanceDefinition subclass -> VmError::Script.
+    let bad_bal_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadChampionBal",
+            Some(t.ai_balance),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Champion"), PropKind::Bool).with_array_dim(2)],
+        )
+        .unwrap();
+    let bad_bal = t.make(bad_bal_cls, "BadBal");
+    let ai_ok = t.make(t.ai_pawn, "GoodAI");
+    let st = t.make_struct(t.bal_state_struct, &[("BalanceDefinition", Value::Object(Some(bad_bal)))]);
+    t.set(ai_ok, "BalanceDefinitionState", st);
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(
+        t.call_method(ai_ok, "IsChampion", vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
 }
 
 #[test]
