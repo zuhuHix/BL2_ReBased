@@ -250,8 +250,42 @@ pub struct ProtectionPlan {
     pub(crate) start: Option<crate::protection_timer::PreparedProtectionStart>,
 }
 
-/// Stage 15's preflight (write-free, load-free, RNG-free): either computes the already-active cap / no-op damage or
-/// prepares `EnableProtectionTimer` for commit.
+fn stage15_scalar_float(vm: &Vm, o: ObjRef, name: &str) -> Result<f32, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
+        other => return Err(bad(WHAT, format!("{name} is declared as {other:?}, not a scalar float"))),
+    }
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Float(f) => finite(WHAT, name, *f),
+        other => Err(bad(WHAT, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn stage15_scalar_bool(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
+        other => return Err(bad(WHAT, format!("{name} is declared as {other:?}, not a scalar bool"))),
+    }
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad(WHAT, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn clamp_protection_damage(damage: f32, health: f32, floor: f32) -> Result<f32, VmError> {
+    let cap = finite(WHAT, "the capped damage", health - floor)?;
+    let clamped = if damage < cap { damage } else { cap };
+    Ok(if clamped <= 0.0 { 0.0 } else { clamped })
+}
+
+/// Stage 15's preflight (write-free, load-free, RNG-free; `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2, review r1
+/// of #837): when `!bIsProtectionTimerActive`, prepares `EnableProtectionTimer` iff `cutoff > 1.0`, pre-hit
+/// `health >= cutoff`, and post-hit `health - damage < cutoff` (`cutoff = max_health * ProtectionTimerThreshold`).
+/// When already active, clamps `damage` to `max(0.0, min(damage, health - floor))`.
 pub fn plan_protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_health: f32) -> Result<ProtectionPlan, VmError> {
     if !is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
         return Ok(ProtectionPlan { damage, start: None });
@@ -260,36 +294,20 @@ pub fn plan_protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_he
     let health = finite(WHAT, "the victim's health", health)?;
     let max_health = finite(WHAT, "the victim's maximum health", max_health)?;
     let definition = globals_definition(vm)?;
-    let threshold = finite(WHAT, "ProtectionTimerThreshold", float(vm, definition, "ProtectionTimerThreshold", WHAT)?)?;
-    finite(
-        WHAT,
-        "ProtectionTimerMaintainedMaxHealthPct",
-        float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct", WHAT)?,
-    )?;
-    finite(
-        WHAT,
-        "ProtectionTimerDurationInSeconds",
-        float(vm, definition, "ProtectionTimerDurationInSeconds", WHAT)?,
-    )?;
+    let threshold = stage15_scalar_float(vm, definition, "ProtectionTimerThreshold")?;
+    stage15_scalar_float(vm, definition, "ProtectionTimerMaintainedMaxHealthPct")?;
+    stage15_scalar_float(vm, definition, "ProtectionTimerDurationInSeconds")?;
     let remaining = finite(WHAT, "the post-hit health", health - damage)?;
-    if !boolean(vm, victim, "bIsProtectionTimerActive", WHAT)? {
+    if !stage15_scalar_bool(vm, victim, "bIsProtectionTimerActive")? {
         let cutoff = finite(WHAT, "the protection timer threshold health", max_health * threshold)?;
-        if remaining < cutoff {
+        if cutoff > 1.0 && health >= cutoff && remaining < cutoff {
             let start = crate::protection_timer::preflight_enable_with_health(vm, victim, definition, health, max_health, WHAT)?;
             return Ok(ProtectionPlan { damage, start: Some(start) });
         }
         return Ok(ProtectionPlan { damage, start: None });
     }
-    let floor = finite(
-        WHAT,
-        "MinimumHealthMaintainedByProtectionTimer",
-        float(vm, victim, "MinimumHealthMaintainedByProtectionTimer", WHAT)?,
-    )?;
-    let clamped = if remaining < floor {
-        finite(WHAT, "the capped damage", health - floor)?.max(0.0)
-    } else {
-        damage
-    };
+    let floor = stage15_scalar_float(vm, victim, "MinimumHealthMaintainedByProtectionTimer")?;
+    let clamped = clamp_protection_damage(damage, health, floor)?;
     Ok(ProtectionPlan { damage: clamped, start: None })
 }
 
@@ -303,18 +321,13 @@ pub fn check_protection_commit(vm: &Vm, plan: &ProtectionPlan) -> Result<(), VmE
 
 /// Commits stage 15: when `plan.start` is set, runs `EnableProtectionTimer` (`bIsProtectionTimerActive = true`,
 /// one-shot `ProtectionTimerElapsed` timer when `!bStatic`, `CrtStream::StatusEffect` draw, floor write) and returns
-/// the clamped damage; otherwise returns `plan.damage` without writing or drawing RNG.
+/// `max(0.0, min(damage, health - floor))`; otherwise returns `plan.damage` without writing or drawing RNG.
 pub fn commit_protection(vm: &mut Vm, plan: &ProtectionPlan) -> Result<f32, VmError> {
     let Some(ref start) = plan.start else {
         return Ok(plan.damage);
     };
     let floor = crate::protection_timer::commit_enable(vm, start)?;
-    let remaining = finite(WHAT, "the post-hit health", start.health - plan.damage)?;
-    if remaining < floor {
-        Ok(finite(WHAT, "the capped damage", start.health - floor)?.max(0.0))
-    } else {
-        Ok(plan.damage)
-    }
+    clamp_protection_damage(plan.damage, start.health, floor)
 }
 
 /// Stage 15 (legacy convenience wrapper for tests): plans and commits stage 15, returning the post-stage damage.

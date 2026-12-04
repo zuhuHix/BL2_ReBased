@@ -43,3 +43,11 @@ are untouched.
   timer expiry, refusal atomicity, and Reference unchanged).
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Review r1 (#837):** aligned stage 15 with `docs/verification/NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2
+  (decision `2026-12-04-19`; UNVERIFIED in game): entry guards check `!DamageInstigator.bIsPlayer` and bypass
+  `DamageInstigator.Pawn` when `IsA(Engine.Vehicle)`; arming requires `cutoff > 1.0`, pre-hit `health >= cutoff`
+  (blocking post-expiry re-arming on lethal hits), and post-hit `health - working < cutoff`; clamping computes
+  `max(0.0, min(working, health - floor))`. Added `FinalDamage` to `damage::STAGE_FIELDS` so `check_stage_fields`
+  rejects missing or fixed-array `FinalDamage` before reset or stage-15 arming/RNG; enforced strict scalar
+  (`array_dim == 1`) readers on all five stage-15 fields; added a declared slot to `WillowDialogManager` in
+  `dialog_templates_tests.rs` so the cold-manager test exercises residency refusal. Reference remains unchanged.

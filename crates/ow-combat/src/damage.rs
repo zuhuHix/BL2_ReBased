@@ -249,9 +249,16 @@ pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError
     Ok(())
 }
 
-/// The summary fields stages 10, 13 and 15 write in Off (review r1 of #822, item 3).
-pub const STAGE_FIELDS: [&str; 4] =
-    ["ShieldReduction", "DamageDealtToShields", "HitRegionCapReduction", "ProtectionTimerReduction"];
+/// The summary fields stages 10, 13 and 15 write in Off (review r1 of #822, item 3; review r1 of #837, item 2:
+/// `FinalDamage` validated as a scalar float up front so stage 15 never arms or draws RNG before a missing or
+/// fixed-array `FinalDamage`).
+pub const STAGE_FIELDS: [&str; 5] = [
+    "ShieldReduction",
+    "DamageDealtToShields",
+    "HitRegionCapReduction",
+    "ProtectionTimerReduction",
+    "FinalDamage",
+];
 
 /// Each of [`STAGE_FIELDS`] declared as a scalar float (`array_dim == 1`) on the summary struct `ty`, else
 /// `VmError::Script` (review r1 of #822, item 3; review r2, item 4: checked before the pass writes anything, so no
@@ -274,17 +281,76 @@ pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> 
     Ok(())
 }
 
-/// Stage 15's gate in Off (review r1 of #822, item 6): a `WillowPlayerPawn` victim (a possessing controller is not
-/// required) hit by an `AIController` instigator, both by their resident classes, loading nothing (else `NotRead`).
+/// Stage 15's entry guards in Off (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 2.1, review r1 of #837):
+/// resident `WillowPlayerPawn` victim, non-None resident `Engine.Controller` instigator with scalar `bIsPlayer == false`,
+/// and NOT an instigator whose scalar `Pawn` is an `Engine.Vehicle` (`IsA(Engine.Vehicle)`). Load-free and write-free.
 fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Result<bool, VmError> {
     use crate::links34_tail::resident;
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
     let Some(instigator) = instigator else { return Ok(false) };
     resident(vm, victim)?;
     if !crate::combat_music::is_a(vm, victim, "WillowGame.WillowPlayerPawn")? {
         return Ok(false);
     }
     resident(vm, instigator)?;
-    crate::combat_music::is_a(vm, instigator, "Engine.AIController")
+    if !crate::combat_music::is_a(vm, instigator, "Engine.Controller")? {
+        return Ok(false);
+    }
+    let class = vm.space.heap.get(instigator)?.class;
+    let is_player_prop = vm
+        .space
+        .prop(class, "bIsPlayer")
+        .ok_or_else(|| crate::combat_music::bad(WHAT, "DamageInstigator declares no bIsPlayer"))?;
+    match vm.space.classes.decl(is_player_prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Bool) => {}
+        other => {
+            return Err(crate::combat_music::bad(
+                WHAT,
+                format!("DamageInstigator.bIsPlayer is declared as {other:?}, not a scalar bool"),
+            ));
+        }
+    }
+    let is_player = match vm.space.read(instigator, ow_object::ids::PropAddr::scalar(is_player_prop))? {
+        Value::Bool(b) => *b,
+        other => {
+            return Err(crate::combat_music::bad(
+                WHAT,
+                format!("DamageInstigator.bIsPlayer holds {}, not a bool", other.kind_name()),
+            ));
+        }
+    };
+    if is_player {
+        return Ok(false);
+    }
+    let pawn_prop = vm
+        .space
+        .prop(class, "Pawn")
+        .ok_or_else(|| crate::combat_music::bad(WHAT, "DamageInstigator declares no Pawn"))?;
+    match vm.space.classes.decl(pawn_prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
+        other => {
+            return Err(crate::combat_music::bad(
+                WHAT,
+                format!("DamageInstigator.Pawn is declared as {other:?}, not a scalar object"),
+            ));
+        }
+    }
+    let inst_pawn = match vm.space.read(instigator, ow_object::ids::PropAddr::scalar(pawn_prop))? {
+        Value::Object(o) => *o,
+        other => {
+            return Err(crate::combat_music::bad(
+                WHAT,
+                format!("DamageInstigator.Pawn holds {}, not an object", other.kind_name()),
+            ));
+        }
+    };
+    if let Some(p) = inst_pawn {
+        resident(vm, p)?;
+        if crate::combat_music::is_a(vm, p, "Engine.Vehicle")? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
