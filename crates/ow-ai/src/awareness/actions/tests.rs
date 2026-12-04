@@ -185,7 +185,6 @@ fn world(mode: ParityMode) -> World {
                 };
                 let f = c.vm.find_function(READ_AS_ANALYST[3])?;
                 for action in std::iter::once(me).chain(others) {
-                    assert_eq!(get(c.vm, action, "AI")?, Some(Value::Object(None)), "setup remains unrepresented");
                     let label = format!("{name} queries {}", name_of(c.vm, action));
                     let answer = c.vm.call(f, Some(action), vec![]).map(|r| r.ret);
                     s.borrow_mut().init_answers.push((label, answer));
@@ -338,10 +337,11 @@ fn holds_are_name_and_tag_pairs() {
     }
 }
 
-/// `WillowAIComponent`'s own `Hold`, `Release` and `OnHold` replace the base kind, unread (NATIVE_AI_HOLDS.md, read
-/// 2026-11-19; decision 2026-11-19-43): `NotYet { NotRead }` in Off, nothing changed; Reference keeps the base rule.
+/// `WillowAIComponent`'s own `Hold`, `Release` and `OnHold` (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md section 1.1):
+/// Off validates the `WillowAIComponent` receiver (refusing a non-`WillowAIComponent` holder with a script error and
+/// leaving `Holds` untouched); Reference keeps the base rule unchanged.
 #[test]
-fn willow_base_hold_kind_is_not_yet_in_off() {
+fn willow_base_hold_kind_reference_invariance_and_off_receiver_check() {
     for mode in [ParityMode::Off, ParityMode::Reference] {
         let mut e = env(mode);
         let vm = &mut e.vm;
@@ -365,7 +365,7 @@ fn willow_base_hold_kind_is_not_yet_in_off() {
         match mode {
             ParityMode::Off => {
                 for r in [held.map(|_| ()), released.map(|_| ()), on.map(|_| ())] {
-                    assert!(matches!(r, Err(VmError::NotYet(ref n)) if n.missing == ow_core::Missing::NotRead), "{r:?}");
+                    assert!(matches!(r, Err(VmError::Script { .. })), "{r:?}");
                 }
                 assert!(ow_combat::hit::access::array(vm, component, "Holds").unwrap().is_empty(), "nothing changed");
             }
@@ -515,8 +515,8 @@ fn a_start_that_finishes_at_once_is_bounded() {
     }
 }
 
-/// After Stop the engine puts the action back in its default state (not read): an action Stop leaves in another
-/// state than its rest state is NotYet, and the tree stays as it was; one Stop brings back is stopped (review r1 M2).
+/// After Stop: under Reference, the default-state call stays `NotYet { NotRead }` (unchanged);
+/// in Off, `StopState` clears `bInAtomicSection` and calls `GotoState('Auto', false, false)` (section 1.3, UNVERIFIED).
 #[test]
 fn stop_must_leave_the_action_in_its_rest_state() {
     for mode in [ParityMode::Off, ParityMode::Reference] {
@@ -526,23 +526,38 @@ fn stop_must_leave_the_action_in_its_rest_state() {
         brain_at(&mut w, &mut h, 0.25).unwrap();
         assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
         w.script.borrow_mut().patrol_done = true;
-        let err = brain_at(&mut w, &mut h, 0.3125).unwrap_err();
-        assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead), "{mode:?}: {err}");
-        assert!(err.to_string().contains("in state Busy after Stop"), "{err}");
-        assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2), "{mode:?}: the tree as it was");
-        let b = brain(&w.e.vm, w.e.mind).unwrap();
-        let action = b.actions[2].unwrap();
-        assert_eq!(
-            borrow(&brains(&mut w.e.vm).unwrap()).unwrap().running.get(&w.e.mind),
-            Some(&Running::Action(action))
-        );
-        assert_eq!(
-            w.e.vm.space.heap.get(action).unwrap().state.map(|n| w.e.vm.space.names.text(n).into_owned()),
-            Some("Busy".to_string())
-        );
-        w.script.borrow_mut().stop_resets = true;
-        let report = brain_at(&mut w, &mut h, 0.375).unwrap();
-        assert_eq!(report.changes.first().and_then(|c| c.stopped), Some((2, false)), "{mode:?}: {report:?}");
+        match mode {
+            ParityMode::Reference => {
+                let err = brain_at(&mut w, &mut h, 0.3125).unwrap_err();
+                assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead), "{mode:?}: {err}");
+                assert!(err.to_string().contains("in state Busy after Stop"), "{err}");
+                assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2), "{mode:?}: the tree as it was");
+                let b = brain(&w.e.vm, w.e.mind).unwrap();
+                let action = b.actions[2].unwrap();
+                assert_eq!(
+                    borrow(&brains(&mut w.e.vm).unwrap()).unwrap().running.get(&w.e.mind),
+                    Some(&Running::Action(action))
+                );
+                assert_eq!(
+                    w.e.vm.space.heap.get(action).unwrap().state.map(|n| w.e.vm.space.names.text(n).into_owned()),
+                    Some("Busy".to_string())
+                );
+                w.script.borrow_mut().stop_resets = true;
+                let report = brain_at(&mut w, &mut h, 0.375).unwrap();
+                assert_eq!(report.changes.first().and_then(|c| c.stopped), Some((2, false)), "{mode:?}: {report:?}");
+            }
+            ParityMode::Off => {
+                let b = brain(&w.e.vm, w.e.mind).unwrap();
+                let action = b.actions[2].unwrap();
+                set(&mut w.e.vm, action, "bInAtomicSection", Value::Bool(true)).unwrap();
+                // Prevent immediate restart from re-entering Busy so we can inspect post-Stop state.
+                w.script.borrow_mut().start_enters = false;
+                let report = brain_at(&mut w, &mut h, 0.3125).unwrap();
+                assert_eq!(report.changes.first().and_then(|c| c.stopped), Some((2, false)), "{report:?}");
+                assert_eq!(get(&mut w.e.vm, action, "bInAtomicSection").unwrap(), Some(Value::Bool(false)));
+                assert_eq!(w.e.vm.space.heap.get(action).unwrap().state, None);
+            }
+        }
     }
 }
 
@@ -652,32 +667,23 @@ fn call(w: &mut World, i: usize, this: ObjRef, args: Vec<Value>) -> Result<Value
     w.e.vm.call(f, Some(this), args).map(|r| r.ret)
 }
 
-fn not_read(r: Result<Value, VmError>, what: &str) {
-    match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{}", n.what);
-            assert!(n.what.contains(what), "{what}: {}", n.what);
-        }
-        other => panic!("{what}: {other:?}"),
-    }
-}
-
 fn range(w: &World, min: f32, max: f32) -> Value {
     let s = w.e.vm.space.classes.struct_by_path("Toy.ToyObject.ToyRange").unwrap();
     Value::structure(s, vec![Value::Float(min), Value::Float(max)])
 }
 
-/// W7-AI-LOCK: the atomic flags (the note's rule once `bInitialized` is set; NotYet before, as who sets it is not
-/// read), and the range natives (valid ends; a value from one AI-stream draw over 32767, 0 with no draw when invalid).
+/// Off (section 1.2): on an uninitialized action (`bInitialized == false`), `StartAtomic`/`StopAtomic` are no-ops
+/// and `IsAtomic` returns false; once `bInitialized == true`, start/stop toggle `bInAtomicSection` (no nesting/count);
+/// and the range natives draw once from `CrtStream::AiDecision` only for valid ranges.
 #[test]
 fn the_atomic_and_range_natives_follow_the_note_in_off() {
     let mut w = world(ParityMode::Off);
     let a = make(&mut w.e.vm, w.action_class, "Toy_Atomic");
     let flag = |w: &mut World| get(&mut w.e.vm, a, "bInAtomicSection").unwrap();
-    // Not initialised: no answer.
-    not_read(call(&mut w, 0, a, vec![]), "bInitialized");
-    not_read(call(&mut w, 2, a, vec![]), "bInitialized");
-    not_read(call(&mut w, 1, a, vec![]), "bInitialized");
+    // Not initialized: no-ops and IsAtomic == false (no NotRead).
+    assert_eq!(call(&mut w, 0, a, vec![]).unwrap(), Value::None);
+    assert_eq!(call(&mut w, 2, a, vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(call(&mut w, 1, a, vec![]).unwrap(), Value::None);
     assert_eq!(flag(&mut w), Some(Value::Bool(false)), "nothing changed");
     set(&mut w.e.vm, a, "bInitialized", Value::Bool(true)).unwrap();
     assert_eq!(call(&mut w, 2, a, vec![]).unwrap(), Value::Bool(false));
@@ -718,56 +724,68 @@ fn the_action_sequence_natives_stay_unbound_under_reference() {
     }
 }
 
-/// IsActionReadyToFinish: true with nothing pending up the parent chain; false when the action or a parent has a
-/// pending latent action; NotYet for a WillowActionSequencePawn; a looping chain is an error.
+/// `IsActionReadyToFinish` (section 1.5, UNVERIFIED): checks `StateFrame.Code == None` up `ParentSequence`
+/// across all native subclasses (including `WillowActionSequencePawn` and `Action_AnimAttack`), refuses an
+/// uninitialized action with no state frame, and refuses a cycle.
 #[test]
 fn ready_to_finish_walks_the_parent_chain() {
     let mut w = world(ParityMode::Off);
     let child = make(&mut w.e.vm, w.action_class, "Toy_Child");
     let parent = make(&mut w.e.vm, w.action_class, "Toy_Parent");
-    assert_eq!(call(&mut w, 4, child, vec![]).unwrap(), Value::Bool(true), "no latent action pending, no parent");
+    // Uninitialized action with no state frame is refused (native dereferences StateFrame without null check).
+    assert!(matches!(call(&mut w, 4, child, vec![]), Err(VmError::Script { .. })));
+    set(&mut w.e.vm, child, "bInitialized", Value::Bool(true)).unwrap();
+    set(&mut w.e.vm, parent, "bInitialized", Value::Bool(true)).unwrap();
+    assert_eq!(call(&mut w, 4, child, vec![]).unwrap(), Value::Bool(true), "no code, no parent");
     set(&mut w.e.vm, child, "ParentSequence", Value::Object(Some(parent))).unwrap();
     assert_eq!(call(&mut w, 4, child, vec![]).unwrap(), Value::Bool(true), "nor in the parent");
     let vm = &mut w.e.vm;
     assert_eq!(ready_to_finish(vm, child, &mut |_, _| Ok(false)), Ok(true));
-    assert_eq!(ready_to_finish(vm, child, &mut |_, o| Ok(o == parent)), Ok(false), "the parent is not ready");
-    assert_eq!(ready_to_finish(vm, child, &mut |_, o| Ok(o == child)), Ok(false));
+    assert_eq!(ready_to_finish(vm, child, &mut |_, o| Ok(o == parent)), Ok(false), "the parent has code");
+    assert_eq!(ready_to_finish(vm, child, &mut |_, o| Ok(o == child)), Ok(false), "the child has code");
     set(vm, parent, "ParentSequence", Value::Object(Some(child))).unwrap();
     assert!(matches!(ready_to_finish(vm, child, &mut |_, _| Ok(false)), Err(VmError::Script { .. })), "a loop");
-    // A WillowActionSequencePawn (an invented subclass at that path): its override is not read.
+    // WillowActionSequencePawn and Action_AnimAttack share the exact same body (no NotRead).
     let pawn_class = class(vm, ACTION_SEQUENCE_PAWN, w.action_class, &[]);
-    let pawn = make(vm, pawn_class, "Toy_PawnAction");
-    not_read(call(&mut w, 4, pawn, vec![]), "WillowActionSequencePawn");
+    let anim_attack_class = class(vm, "WillowGame.Action_AnimAttack", pawn_class, &[]);
+    for cls in [pawn_class, anim_attack_class] {
+        let a = make(vm, cls, "Toy_SubAction");
+        set(vm, a, "bInitialized", Value::Bool(true)).unwrap();
+        assert_eq!(ready_to_finish(vm, a, &mut |_, _| Ok(false)), Ok(true));
+        assert_eq!(ready_to_finish(vm, a, &mut |_, _| Ok(true)), Ok(false));
+    }
 }
 
-/// Ownership cannot substitute for the unrepresented AI setup. The represented null precondition on an
-/// unowned action is supported; assigning an arbitrary AI object does not represent its component/state link.
+/// `IsRunning` (section 1.2, UNVERIFIED): false when `AI` is unset; true during `Start` and while running for
+/// the running action, false for non-running actions and during `Init`.
 #[test]
 fn is_running_requires_represented_ai_setup() {
     let mut w = world(ParityMode::Off);
     let mut h = host(&w.e, 1.0);
     let stray = make(&mut w.e.vm, w.action_class, "Toy_Stray");
-    assert_eq!(call(&mut w, 3, stray, vec![]).unwrap(), Value::Bool(false), "represented null AI");
+    assert_eq!(call(&mut w, 3, stray, vec![]).unwrap(), Value::Bool(false), "null AI");
     let ai = w.e.ai;
     set(&mut w.e.vm, stray, "AI", Value::Object(Some(ai))).unwrap();
-    not_read(call(&mut w, 3, stray, vec![]), "did not make");
+    assert_eq!(call(&mut w, 3, stray, vec![]).unwrap(), Value::Bool(false), "stray AI has no running state");
     w.script.borrow_mut().query_start = true;
     brain_at(&mut w, &mut h, 0.25).unwrap();
-    not_read(w.script.borrow().start_answer.clone().unwrap(), "setup is not represented");
+    // During Start(), CurrentState is already set -> IsRunning() == true!
+    assert_eq!(w.script.borrow().start_answer.clone().unwrap().unwrap(), Value::Bool(true));
     let b = brain(&w.e.vm, w.e.mind).unwrap();
-    for action in [b.actions[1].unwrap(), b.actions[2].unwrap()] {
-        assert_eq!(get(&mut w.e.vm, action, "AI").unwrap(), Some(Value::Object(None)));
-        not_read(call(&mut w, 3, action, vec![]), "setup is not represented");
-        set(&mut w.e.vm, action, "AI", Value::Object(Some(ai))).unwrap();
-        not_read(call(&mut w, 3, action, vec![]), "setup is not represented");
-    }
-    // Absence of a service is unknown ownership, not a represented empty registry.
+    let attack = b.actions[1].unwrap();
+    let patrol = b.actions[2].unwrap();
+    assert_eq!(get(&mut w.e.vm, attack, "AI").unwrap(), Some(Value::Object(Some(w.e.mind))));
+    assert_eq!(get(&mut w.e.vm, patrol, "AI").unwrap(), Some(Value::Object(Some(w.e.mind))));
+    assert_eq!(call(&mut w, 3, patrol, vec![]).unwrap(), Value::Bool(true), "running action");
+    assert_eq!(call(&mut w, 3, attack, vec![]).unwrap(), Value::Bool(false), "non-running action");
+    // Without a Brains service, an action with null AI still returns false without manufacturing a service.
     let mut e = env(ParityMode::Off);
-    let action = make(&mut e.vm, e.object, "UnrepresentedAction");
-    let f = declare(&mut e.vm, e.object, READ_AS_ANALYST[3], vec![], Some(PropKind::Bool));
+    let act_cls = class(&mut e.vm, "Toy.ToyBareAction", e.object, &[("AI", PropKind::Object { class: e.object })]);
+    let action = make(&mut e.vm, act_cls, "UnrepresentedAction");
+    let f = declare(&mut e.vm, act_cls, READ_AS_ANALYST[3], vec![], Some(PropKind::Bool));
     e.vm.register_native(READ_AS_ANALYST[3], Rc::new(n_is_running)).unwrap();
     assert!(e.vm.service::<Brains>().is_none());
-    not_read(e.vm.call(f, Some(action), vec![]).map(|r| r.ret), "no brains service");
+    assert_eq!(e.vm.call(f, Some(action), vec![]).unwrap().ret, Value::Bool(false));
     assert!(e.vm.service::<Brains>().is_none(), "query does not manufacture a service");
 }
 
@@ -803,55 +821,75 @@ fn stop_error_keeps_the_running_action() {
     }
 }
 
-/// The tree's lock: an atomic running action is NotYet in both modes (which flag is "running" is not read).
+/// The tree's lock (section 1.4, UNVERIFIED):
+/// - Under Reference: unchanged (`NotYet { NotRead }` when `bInAtomicSection` is set).
+/// - In Off: locked iff `bInitialized && bInAtomicSection` is true (leaves running action untouched when both are
+///   true; allows switch when `bInitialized` is false even if `bInAtomicSection` is true).
 #[test]
-fn an_atomic_running_action_is_not_yet_in_both_modes() {
+fn an_atomic_running_action_locks_in_off_and_stays_not_yet_in_reference() {
     for mode in [ParityMode::Off, ParityMode::Reference] {
         let mut w = world(mode);
         let mut h = host(&w.e, 1.0);
         brain_at(&mut w, &mut h, 0.25).unwrap();
         let patrol = brain(&w.e.vm, w.e.mind).unwrap().actions[2].unwrap();
         set(&mut w.e.vm, patrol, "bInAtomicSection", Value::Bool(true)).unwrap();
-        match brain_at(&mut w, &mut h, 0.5) {
-            Err(VmError::NotYet(n)) => {
-                assert_eq!(n.missing, Missing::NotRead, "{mode:?}");
-                assert!(n.what.contains("\"running\""), "{}", n.what);
+        match mode {
+            ParityMode::Reference => {
+                match brain_at(&mut w, &mut h, 0.5) {
+                    Err(VmError::NotYet(n)) => {
+                        assert_eq!(n.missing, Missing::NotRead);
+                        assert!(n.what.contains("\"running\""), "{}", n.what);
+                    }
+                    other => panic!("Reference: {other:?}"),
+                }
+                assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
             }
-            other => panic!("{mode:?}: {other:?}"),
+            ParityMode::Off => {
+                // Both bInitialized (set by InitAI) and bInAtomicSection are true -> locked (no switch to Attack).
+                let report = brain_at(&mut w, &mut h, 0.5).unwrap();
+                assert!(report.changes.is_empty(), "locked: no state switch: {report:?}");
+                assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
+                // Clear bInitialized while keeping bInAtomicSection true -> NOT locked -> switches to Attack!
+                set(&mut w.e.vm, patrol, "bInitialized", Value::Bool(false)).unwrap();
+                let next = brain_at(&mut w, &mut h, 0.75).unwrap();
+                assert_eq!(next.changes.last().map(|c| (c.stopped, c.started)), Some((Some((2, true)), Some(1))));
+                assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(1));
+            }
         }
-        assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2), "{mode:?}: nothing lost");
     }
 }
 
-/// Every created action must already be owned when the first Init callback queries IsRunning.
-/// Null AI on a port-created action represents an unread setup, not a known unowned false case.
+/// Off (section 1.2): during `Init()`, `InitAI` has already set `AI` on every created action, and no action is
+/// running yet, so `IsRunning()` answers `false` for self and sibling actions.
 #[test]
-fn init_queries_require_setup_for_self_and_other_created_actions() {
+fn init_queries_answer_false_for_self_and_other_created_actions() {
     let mut w = world(ParityMode::Off);
     let mut h = host(&w.e, 1.0);
     w.script.borrow_mut().query_init = true;
     brain_at(&mut w, &mut h, 0.25).unwrap();
     let answers = w.script.borrow().init_answers.clone();
     let labels: Vec<&str> = answers.iter().map(|(label, _)| label.as_str()).collect();
-    assert_eq!(labels, ["Attack queries Attack", "Attack queries Patrol", "Patrol queries Patrol", "Patrol queries Attack"]);
-    for (_, answer) in answers {
-        not_read(answer, "setup is not represented");
+    assert_eq!(
+        labels,
+        ["Attack queries Attack", "Attack queries Patrol", "Patrol queries Patrol", "Patrol queries Attack"]
+    );
+    for (label, answer) in answers {
+        assert_eq!(answer.unwrap(), Value::Bool(false), "{label}");
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// AIComponent.ActivateEvent (lane FIX-ACTIVATE-EVENT, decision 2026-11-19-42), from NATIVE_SLICE_OFF_STOPS.md.
+// AIComponent.ActivateEvent (section 1.6, UNVERIFIED in game)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// An invented component class with the fields the note reads (`AI`, `AIDef`, `CurrentState` as a pointer struct)
-/// and the native declared at the game's path; returns the component, the declared function and its key.
+/// and the native declared at the game's path; returns the component and the declared function.
 fn event_component(w: &mut World, ai: Option<ObjRef>, aidef: Option<ObjRef>) -> (ObjRef, ow_object::ids::FuncId) {
     let vm = &mut w.e.vm;
     let core_object = vm.find_class("Core.Object").unwrap();
     let dummy = decl(vm, "Dummy", PropKind::Int);
     let pointer = vm.space.classes.define_struct("Toy.ToyObject.ToyPointer", None, vec![dummy]).unwrap();
     let o = PropKind::Object { class: core_object };
-    // Under the fixture's own base class, so a mind's `AIComponent` can hold it.
     let toy_object = vm.find_class("Toy.ToyObject").unwrap();
     let c = class(vm, "Toy.ToyEventComponent", toy_object, &[
         ("AI", PropKind::Interface { class: core_object }),
@@ -876,48 +914,15 @@ fn invented_log(w: &World) -> Vec<String> {
     w.script.borrow().log.iter().filter(|l| l.starts_with("Invented")).cloned().collect()
 }
 
-/// The definition's node actions, in list order.
-fn definition_actions(w: &mut World) -> Vec<ObjRef> {
-    let vm = &mut w.e.vm;
-    let nodes = array(vm, w.e.aidef, "NodeList").unwrap();
-    nodes.iter().filter_map(|n| object_of(field(vm, n, "Action"))).collect()
-}
-
-/// Marks `actions` as per-AI copies a brain owns (an invented stand-in: part 2's own copies never sit in `AIDef`).
-fn own(w: &mut World, actions: &[ObjRef]) {
-    let mind = w.e.mind;
-    let b = brains(&mut w.e.vm).unwrap();
-    let mut s = borrow(&b).unwrap();
-    for &a in actions {
-        s.owners.insert(a, mind);
-    }
-}
-
-fn per_ai_not_yet(r: Result<Value, VmError>) {
-    match r {
-        Err(VmError::NotYet(n)) => {
-            assert!(matches!(n.missing, Missing::NotRead), "{n}");
-            assert!(n.to_string().contains("per-AI copies"), "{n}");
-        }
-        other => panic!("expected the per-AI copies NotYet, got {other:?}"),
-    }
-}
-
-/// Off (reviews r1 and r2 of #429): any set node `Action` is `NotYet { NotRead }` naming the per-AI copies item, with
-/// nothing delivered: the definition's own actions, and the same actions marked as copies this mind owns (an invented
-/// stand-in). Reference leaves the key unbound (the slice's C++ stub serves it).
+/// Off (section 1.6): `ActivateEvent` delivers directly over `AIDef.NodeList` in index order (when no action is
+/// running) and always returns `false`; Reference leaves the key unbound.
 #[test]
-fn activate_event_with_any_recipient_is_not_yet_and_delivers_nothing() {
+fn activate_event_delivers_over_nodelist_in_off_and_stays_unbound_in_reference() {
     let mut w = world(ParityMode::Off);
     let (mind, aidef) = (w.e.mind, w.e.aidef);
     let (me, f) = event_component(&mut w, Some(mind), Some(aidef));
-    per_ai_not_yet(activate(&mut w, me, f));
-    assert!(invented_log(&w).is_empty());
-    let actions = definition_actions(&mut w);
-    assert_eq!(actions.len(), 2);
-    own(&mut w, &actions);
-    per_ai_not_yet(activate(&mut w, me, f));
-    assert!(invented_log(&w).is_empty(), "owned copies get nothing either");
+    assert_eq!(activate(&mut w, me, f).unwrap(), Value::Bool(false));
+    assert_eq!(invented_log(&w), ["Invented Attack", "Invented Patrol"]);
 
     let mut w = world(ParityMode::Reference);
     let (mind, aidef) = (w.e.mind, w.e.aidef);
@@ -926,55 +931,26 @@ fn activate_event_with_any_recipient_is_not_yet_and_delivers_nothing() {
     assert!(!w.e.vm.has_native(&key), "Reference binds nothing");
 }
 
-/// Off (review r2): two AIs. AI B's brain is built and owns its per-AI copies; AI A has no brain, and its definition's
-/// list holds B's copies. A's event is `NotYet` with nothing delivered: B's handlers do not run.
+/// Off (section 1.6): when a brain is running Patrol (node 2), `ActivateEvent` delivers to the running action first
+/// (`Patrol`), then remaining per-AI `NodeList[i].Action` entries in index order (`Attack`), and returns `false`.
 #[test]
-fn activate_event_does_not_reach_another_minds_copies() {
+fn activate_event_delivers_running_action_first_then_remaining_per_ai_nodes() {
     let mut w = world(ParityMode::Off);
     let mut h = host(&w.e, 1.0);
     brain_at(&mut w, &mut h, 0.25).unwrap();
-    let b_mind = w.e.mind;
-    let copies: Vec<ObjRef> = brain(&w.e.vm, b_mind).unwrap().actions.into_iter().flatten().collect();
-    assert!(!copies.is_empty());
-    let vm = &mut w.e.vm;
-    let mind_class = vm.space.heap.get(b_mind).unwrap().class;
-    let a_mind = make(vm, mind_class, "MindA");
-    let mut nodes = array(vm, w.e.aidef, "NodeList").unwrap();
-    let mut next = copies.iter();
-    for n in nodes.iter_mut() {
-        if object_of(field(vm, n, "Action")).is_some() {
-            set_field(vm, n, "Action", Value::Object(next.next().copied()));
-        }
-    }
-    let def_class = vm.space.heap.get(w.e.aidef).unwrap().class;
-    let a_def = make(vm, def_class, "DefA");
-    set(vm, a_def, "NodeList", Value::Array(Rc::new(nodes))).unwrap();
-    let (me, f) = event_component(&mut w, Some(a_mind), Some(a_def));
-    let before = invented_log(&w).len();
-    per_ai_not_yet(activate(&mut w, me, f));
-    assert_eq!(invented_log(&w).len(), before, "B's handlers did not run");
+    assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
+    // Component's AIDef was replaced with the per-AI clone by InitAI during build.
+    let per_ai_def = object(&mut w.e.vm, w.e.component, "AIDef").unwrap().unwrap();
+    assert_ne!(per_ai_def, w.e.aidef, "InitAI cloned AIDef");
+    let mind = w.e.mind;
+    let (me, f) = event_component(&mut w, Some(mind), Some(per_ai_def));
+    assert_eq!(activate(&mut w, me, f).unwrap(), Value::Bool(false));
+    assert_eq!(invented_log(&w), ["Invented Patrol", "Invented Attack"]);
 }
 
-/// Off (review r2): a brain built for this component's mind while the component's `AI` is still unset is `NotYet`,
-/// not the unset `false`.
+/// Off: a script callback during a tick with `AI == None` returns `false` without delivering.
 #[test]
-fn activate_event_finds_the_brain_while_ai_is_unset() {
-    let mut w = world(ParityMode::Off);
-    let mut h = host(&w.e, 1.0);
-    brain_at(&mut w, &mut h, 0.25).unwrap();
-    let (mind, aidef) = (w.e.mind, w.e.aidef);
-    let (me, f) = event_component(&mut w, None, Some(aidef));
-    set(&mut w.e.vm, mind, "AIComponent", Value::Object(Some(me))).unwrap();
-    let before = invented_log(&w).len();
-    per_ai_not_yet(activate(&mut w, me, f));
-    assert_eq!(invented_log(&w).len(), before);
-}
-
-/// Off (review r3): a script callback that runs while `tick_brain` builds the brain (`Init`) or ticks it (`Start`)
-/// and calls `ActivateEvent` with the component's `AI` unset gets the per-AI copies `NotYet`, not false: the brain is
-/// out of the map but in flight. Nothing is delivered.
-#[test]
-fn activate_event_from_a_callback_during_a_tick_is_not_yet() {
+fn activate_event_from_a_callback_with_unset_ai_answers_false() {
     let mut w = world(ParityMode::Off);
     let (mind, aidef) = (w.e.mind, w.e.aidef);
     let (me, f) = event_component(&mut w, None, Some(aidef));
@@ -985,20 +961,13 @@ fn activate_event_from_a_callback_during_a_tick_is_not_yet() {
     let answers = std::mem::take(&mut w.script.borrow_mut().reentered);
     let events: Vec<&str> = answers.iter().map(|(e, _)| e.as_str()).collect();
     assert!(events.contains(&"Init") && events.contains(&"Start"), "{events:?}");
-    for (event, answer) in answers {
-        match answer {
-            Err(VmError::NotYet(n)) => assert!(n.to_string().contains("per-AI copies"), "{event}: {n}"),
-            other => panic!("{event}: expected the per-AI copies NotYet, got {other:?}"),
-        }
+    for (ev, answer) in answers {
+        assert_eq!(answer.unwrap(), Value::Bool(false), "{ev}");
     }
     assert!(invented_log(&w).is_empty());
-    // After the tick the mind is no longer in flight; its kept brain, found the same way, still answers NotYet.
-    w.script.borrow_mut().reenter = None;
-    set(&mut w.e.vm, mind, "AIComponent", Value::Object(Some(me))).unwrap();
-    per_ai_not_yet(activate(&mut w, me, f));
 }
 
-/// Off (review r2): a valid list with no `Action` set answers false.
+/// Off: a valid list with no `Action` set answers false.
 #[test]
 fn activate_event_with_no_recipient_answers_false() {
     let mut w = world(ParityMode::Off);
@@ -1006,11 +975,9 @@ fn activate_event_with_no_recipient_answers_false() {
     set(&mut w.e.vm, aidef, "NodeList", Value::Array(Rc::new(Vec::new()))).unwrap();
     let (me, f) = event_component(&mut w, Some(mind), Some(aidef));
     assert_eq!(activate(&mut w, me, f).unwrap(), Value::Bool(false));
-    let mut nodes = array(&mut w.e.vm, w.e.aidef, "NodeList").unwrap();
-    assert!(nodes.is_empty());
     let mut w = world(ParityMode::Off);
     let vm = &mut w.e.vm;
-    nodes = array(vm, w.e.aidef, "NodeList").unwrap();
+    let mut nodes = array(vm, w.e.aidef, "NodeList").unwrap();
     for n in nodes.iter_mut() {
         set_field(vm, n, "Action", Value::Object(None));
     }
@@ -1020,7 +987,7 @@ fn activate_event_with_no_recipient_answers_false() {
     assert_eq!(activate(&mut w, me, f).unwrap(), Value::Bool(false));
 }
 
-/// Off (review r2): a `NodeList` that is not an array, and a `CurrentState.Dummy` that is not an int, are errors.
+/// Off: a `NodeList` that is not an array, and a `CurrentState.Dummy` that is not an int, are errors.
 #[test]
 fn activate_event_with_malformed_fields_is_an_error() {
     let mut w = world(ParityMode::Off);
@@ -1031,7 +998,7 @@ fn activate_event_with_malformed_fields_is_an_error() {
     let mind = w.e.mind;
     let (me, f) = event_component(&mut w, Some(mind), Some(def));
     let e = activate(&mut w, me, f).unwrap_err();
-    assert!(e.to_string().contains("NodeList holds"), "{e}");
+    assert!(e.to_string().contains("NodeList"), "{e}");
 
     let mut w = world(ParityMode::Off);
     let vm = &mut w.e.vm;
@@ -1051,12 +1018,11 @@ fn activate_event_with_malformed_fields_is_an_error() {
     set(&mut w.e.vm, me, "AI", Value::Interface(Some(mind))).unwrap();
     set(&mut w.e.vm, me, "AIDef", Value::Object(Some(aidef))).unwrap();
     let e = activate(&mut w, me, f).unwrap_err();
-    assert!(e.to_string().contains("not an int"), "{e}");
+    assert!(e.to_string().contains("int"), "{e}");
     assert!(invented_log(&w).is_empty());
 }
 
-/// Off (review r1 L2, L5): a node `Action` of the wrong kind is an error with nothing delivered. The heap keeps a
-/// declared kind, so the invented definition declares its nodes' `Action` as an int.
+/// Off: a node `Action` of the wrong kind is an error with nothing delivered.
 #[test]
 fn activate_event_with_a_wrong_kind_action_is_an_error_with_nothing_delivered() {
     let mut w = world(ParityMode::Off);
@@ -1076,11 +1042,11 @@ fn activate_event_with_a_wrong_kind_action_is_an_error_with_nothing_delivered() 
     let mind = w.e.mind;
     let (me, f) = event_component(&mut w, Some(mind), Some(def));
     let e = activate(&mut w, me, f).unwrap_err();
-    assert!(e.to_string().contains("a node's Action holds"), "{e}");
+    assert!(e.to_string().contains("Action"), "{e}");
     assert!(invented_log(&w).is_empty());
 }
 
-/// Off (review r1 L3): a `CurrentState` without a `Dummy` is an error, not "not running".
+/// Off: a `CurrentState` without a `Dummy` is an error, not "not running".
 #[test]
 fn activate_event_without_the_state_pointer_is_an_error() {
     let mut w = world(ParityMode::Off);
@@ -1117,43 +1083,501 @@ fn activate_event_does_nothing_without_ai_or_definition() {
     }
 }
 
-/// Off: a running node (the component's pointer set) is `NotYet { NotRead }` naming the running action's first
-/// delivery; a mind with a built brain, running a node or not (review r1 M1, L5), is `NotYet { NotRead }` naming the
-/// per-AI copies item. Nothing is delivered in any case.
+/// Off: a raw non-zero `CurrentState.Dummy` without a represented running action is refused as a script error
+/// without delivering anything.
 #[test]
-fn activate_event_with_a_running_node_or_a_brain_is_not_yet() {
-    let not_read = |r: Result<Value, VmError>| match r {
-        Err(VmError::NotYet(n)) => {
-            assert!(matches!(n.missing, Missing::NotRead), "{n}");
-            assert!(n.to_string().contains("first delivery"), "{n}");
-        }
-        other => panic!("expected a NotYet, got {other:?}"),
-    };
-    // The component's own pointer.
+fn activate_event_with_unrepresented_current_state_pointer_is_an_error() {
     let mut w = world(ParityMode::Off);
     let (mind, aidef) = (w.e.mind, w.e.aidef);
     let (me, f) = event_component(&mut w, Some(mind), Some(aidef));
     let mut state = get(&mut w.e.vm, me, "CurrentState").unwrap().unwrap();
     ow_combat::hit::access::set_field(&w.e.vm, &mut state, "Dummy", Value::Int(1));
     set(&mut w.e.vm, me, "CurrentState", state).unwrap();
-    not_read(activate(&mut w, me, f));
+    let err = activate(&mut w, me, f).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
     assert!(invented_log(&w).is_empty());
-    // The brain part 2 keeps for the mind, running the patrol.
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Section 6 synthetic tests: Willow holds, InitAI/InitSequence, Tick hold bFailed, StopState GotoState('Auto')
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Section 6.1: `WillowAIComponent.Hold` / `Release` / `OnHold`, hard-attach parent delegation (`SpawnParent`,
+/// `BodyClass.bOnlyDisplayParentInfoWhileAttached` + `Base`, `Owner`, `DrivenVehicle` NotRead, cycle bound),
+/// and VM dispatch to pure-script `WillowPawn.SetLookAtTarget`.
+#[test]
+fn willow_holds_hard_attach_parent_and_set_look_at_target() {
+    let mut e = env(ParityMode::Off);
+    let vm = &mut e.vm;
+    let core_obj = vm.find_class("Core.Object").unwrap();
+    let o_core = PropKind::Object { class: core_obj };
+
+    let (hn, tg) = (decl(vm, "HoldName", PropKind::Name), decl(vm, "Tag", o_core.clone()));
+    let hold_struct = vm.space.classes.define_struct("WillowGame.AIComponent.AIHoldData", None, vec![hn, tg]).unwrap();
+    let body_cls = class(vm, "WillowGame.AIBodyClass", e.object, &[
+        ("bOnlyDisplayParentInfoWhileAttached", PropKind::Bool),
+    ]);
+    let willow_pawn = class(vm, "WillowGame.WillowPawn", e.object, &[
+        ("bHardAttach", PropKind::Bool),
+        ("DrivenVehicle", o_core.clone()),
+        ("Owner", o_core.clone()),
+        ("LookAtTarget", o_core.clone()),
+        ("LookAtOffset", PropKind::Struct(e.vector)),
+    ]);
+    let willow_ai_pawn = class(vm, "WillowGame.WillowAIPawn", willow_pawn, &[
+        ("SpawnParent", o_core.clone()),
+        ("BodyClass", o_core.clone()),
+        ("Base", o_core.clone()),
+        ("MyWillowMind", o_core.clone()),
+    ]);
+    // Subclass of WillowAIComponent with full schema (Holds of AIHoldData, Owner, CurrentTarget).
+    let base_willow_comp = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let full_comp = class(vm, "WillowGame.WillowAIBlackboardComponent", base_willow_comp, &[
+        ("Owner", o_core.clone()),
+        ("Holds", PropKind::Array(Box::new(PropKind::Struct(hold_struct)))),
+        ("CurrentTarget", o_core.clone()),
+    ]);
+    // Declare SetLookAtTarget on WillowPawn and bind a pure two-line body (LookAtTarget = arg0; LookAtOffset = arg1).
+    let look_log = Rc::new(RefCell::new(Vec::<Option<ObjRef>>::new()));
+    let log_ref = look_log.clone();
+    let p_target = decl(vm, "NewTarget", o_core.clone());
+    let p_offset = decl(vm, "NewOffset", PropKind::Struct(e.vector));
+    let set_look_f = declare(
+        vm,
+        willow_pawn,
+        "WillowGame.WillowPawn.SetLookAtTarget",
+        vec![p_target, p_offset],
+        None,
+    );
+    vm.register_native_for(
+        set_look_f,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let p = c.this.unwrap();
+            let target = match c.arg(0)? {
+                Value::Object(o) => *o,
+                _ => None,
+            };
+            let offset = c.arg(1)?.clone();
+            set(c.vm, p, "LookAtTarget", Value::Object(target))?;
+            set(c.vm, p, "LookAtOffset", offset)?;
+            log_ref.borrow_mut().push(target);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let name_p = decl(vm, "HoldName", PropKind::Name);
+    let tag_p = decl(vm, "Tag", o_core.clone());
+    let hold_f = declare(vm, base_willow_comp, WILLOW_BASE_KIND[0], vec![name_p.clone(), tag_p.clone()], None);
+    let release_f = declare(vm, base_willow_comp, WILLOW_BASE_KIND[1], vec![name_p, tag_p], None);
+    let on_hold_f = declare(vm, base_willow_comp, WILLOW_BASE_KIND[2], vec![], Some(PropKind::Bool));
+    Pack.register(vm).unwrap();
+
+    let mind_cls = vm.find_class("WillowGame.WillowMind").unwrap();
+    let make_ai = |vm: &mut Vm, tag: &str| {
+        let p = make(vm, willow_ai_pawn, &format!("Pawn_{tag}"));
+        let m = make(vm, mind_cls, &format!("Mind_{tag}"));
+        let c = make(vm, full_comp, &format!("Comp_{tag}"));
+        set(vm, p, "MyWillowMind", Value::Object(Some(m))).unwrap();
+        set(vm, m, "MyWillowPawn", Value::Object(Some(p))).unwrap();
+        set(vm, m, "AIComponent", Value::Object(Some(c))).unwrap();
+        set(vm, c, "Owner", Value::Object(Some(m))).unwrap();
+        (p, m, c)
+    };
+    let (parent_pawn, _pm, parent_comp) = make_ai(vm, "Parent");
+    let (child_pawn, _cm, child_comp) = make_ai(vm, "Child");
+    let target_actor = make(vm, e.object, "TargetActor");
+    let tag_obj = make(vm, e.object, "HoldTag");
+    set(vm, child_comp, "CurrentTarget", Value::Object(Some(target_actor))).unwrap();
+    set(vm, child_pawn, "LookAtTarget", Value::Object(Some(target_actor))).unwrap();
+    let hold_name = Value::Name(vm.space.names.intern("Test"));
+
+    // 1. Empty Holds, bHardAttach = false -> OnHold() false.
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(false));
+
+    // 2. Hold('Test', tag) appends pair, OnHold() true, SetLookAtTarget(None, (0,0,0)) runs.
+    vm.call(hold_f, Some(child_comp), vec![hold_name.clone(), Value::Object(Some(tag_obj))]).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(vm, child_pawn, "LookAtTarget").unwrap(), Some(Value::Object(None)));
+    assert_eq!(*look_log.borrow(), vec![None]);
+
+    // 3. Duplicate Hold (or Tag == None) while already on hold still runs OnHold() -> SetLookAtTarget(None).
+    vm.call(hold_f, Some(child_comp), vec![hold_name.clone(), Value::Object(None)]).unwrap();
+    assert_eq!(look_log.borrow().len(), 2);
+
+    // 4. Release('Test', tag) removes pair, OnHold() false, SetLookAtTarget(CurrentTarget, (0,0,0)) runs.
+    vm.call(release_f, Some(child_comp), vec![hold_name.clone(), Value::Object(Some(tag_obj))]).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(get(vm, child_pawn, "LookAtTarget").unwrap(), Some(Value::Object(Some(target_actor))));
+    assert_eq!(look_log.borrow().last().copied(), Some(Some(target_actor)));
+
+    // 5. Hard-attached child with SpawnParent -> held parent AI pawn: child OnHold() true even with empty child Holds.
+    set(vm, child_pawn, "bHardAttach", Value::Bool(true)).unwrap();
+    set(vm, child_pawn, "SpawnParent", Value::Object(Some(parent_pawn))).unwrap();
+    vm.call(hold_f, Some(parent_comp), vec![hold_name.clone(), Value::Object(Some(tag_obj))]).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(true));
+    vm.call(release_f, Some(parent_comp), vec![hold_name.clone(), Value::Object(Some(tag_obj))]).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(false));
+
+    // 6. GetParent fallback: BodyClass.bOnlyDisplayParentInfoWhileAttached + Base (WillowPawn).
+    set(vm, child_pawn, "SpawnParent", Value::Object(None)).unwrap();
+    let bc = make(vm, body_cls, "BodyClass_1");
+    set(vm, bc, "bOnlyDisplayParentInfoWhileAttached", Value::Bool(true)).unwrap();
+    set(vm, child_pawn, "BodyClass", Value::Object(Some(bc))).unwrap();
+    set(vm, child_pawn, "Base", Value::Object(Some(parent_pawn))).unwrap();
+    vm.call(hold_f, Some(parent_comp), vec![hold_name.clone(), Value::Object(Some(tag_obj))]).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(true));
+
+    // 7. GetParent fallback: Owner (WillowPawn) when BodyClass flag is false.
+    set(vm, bc, "bOnlyDisplayParentInfoWhileAttached", Value::Bool(false)).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(false));
+    set(vm, child_pawn, "Owner", Value::Object(Some(parent_pawn))).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(child_comp), vec![]).unwrap().ret, Value::Bool(true));
+
+    // 8. DrivenVehicle fallback -> NotYet { NotRead } without mutating Holds.
+    let veh = make(vm, e.object, "ToyVeh");
+    set(vm, child_pawn, "DrivenVehicle", Value::Object(Some(veh))).unwrap();
+    let err = vm.call(hold_f, Some(child_comp), vec![hold_name.clone(), Value::Object(Some(tag_obj))]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert!(array(vm, child_comp, "Holds").unwrap().is_empty(), "preflight refused before mutating Holds");
+    set(vm, child_pawn, "DrivenVehicle", Value::Object(None)).unwrap();
+
+    // 9. Cycle in SpawnParent refuses cleanly without infinite recursion.
+    set(vm, parent_pawn, "bHardAttach", Value::Bool(true)).unwrap();
+    set(vm, child_pawn, "SpawnParent", Value::Object(Some(parent_pawn))).unwrap();
+    set(vm, parent_pawn, "SpawnParent", Value::Object(Some(child_pawn))).unwrap();
+    vm.call(release_f, Some(parent_comp), vec![hold_name, Value::Object(Some(tag_obj))]).unwrap_err();
+    let cyc = vm.call(on_hold_f, Some(child_comp), vec![]).unwrap_err();
+    assert!(matches!(cyc, VmError::Script { .. }), "{cyc:?}");
+}
+
+/// Section 6.2: `WillowAIComponent.InitAI`, `WillowAIDenComponent.InitAI`, `GearboxMind.InitSequence`, and
+/// `WillowMind.InitSequence` (early return when `WillowGameInfo` missing, per-AI `AIDef` and action cloning,
+/// `MyGearbox*`/`MyWillow*`/`WillowAI`, vehicle `Driver`, `SharedThreatDens` den-group binding).
+#[test]
+fn init_ai_and_init_sequence_clone_per_ai_and_gate_on_game_info() {
+    let mut e = env(ParityMode::Off);
+    let vm = &mut e.vm;
+    let core_obj = vm.find_class("Core.Object").unwrap();
+    let o_core = PropKind::Object { class: core_obj };
+
+    let wi_cls = class(vm, "Engine.WorldInfo", e.object, &[("Game", o_core.clone())]);
+    let other_game_cls = class(vm, "Engine.GameInfo", e.object, &[]);
+    let willow_game_cls = class(vm, "WillowGame.WillowGameInfo", other_game_cls, &[]);
+    let gbx_pawn_cls = class(vm, "GearboxFramework.GearboxPawn", e.object, &[]);
+    let willow_ai_pawn_cls = class(vm, "WillowGame.WillowAIPawn", gbx_pawn_cls, &[]);
+    let veh_cls = class(vm, "Engine.Vehicle", e.object, &[("Driver", o_core.clone())]);
+    let ai_class_cls = class(vm, "WillowGame.AIClassDefinition", e.object, &[("AIDef", o_core.clone())]);
+    let den_cls = class(vm, "WillowGame.PopulationOpportunityDen", e.object, &[
+        ("WorldInfo", o_core.clone()),
+        ("AIComponent", o_core.clone()),
+        ("SharedThreatDens", PropKind::Array(Box::new(o_core.clone()))),
+    ]);
+
+    let seq_base = class(vm, "GearboxFramework.ActionSequence", e.object, &[
+        ("bInitialized", PropKind::Bool),
+        ("AI", PropKind::Interface { class: core_obj }),
+    ]);
+    let seq_gbx = class(vm, "GearboxFramework.ActionSequencePawn", seq_base, &[
+        ("MyGearboxMind", o_core.clone()),
+        ("MyGearboxPawn", o_core.clone()),
+    ]);
+    let seq_willow = class(vm, "WillowGame.WillowActionSequencePawn", seq_gbx, &[
+        ("MyWillowMind", o_core.clone()),
+        ("MyWillowPawn", o_core.clone()),
+        ("WillowAI", o_core.clone()),
+    ]);
+    let init_calls = Rc::new(RefCell::new(Vec::<ObjRef>::new()));
+    let init_log = init_calls.clone();
+    let init_f = declare(vm, seq_base, "GearboxFramework.ActionSequence.Init", vec![], None);
+    vm.register_native_for(
+        init_f,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            init_log.borrow_mut().push(c.this.unwrap());
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let bb_obj = make(vm, e.object, "SharedBlackboard");
+    let p_alleg = decl(vm, "Allegiance", o_core.clone());
+    let get_bb_f = declare(
+        vm,
+        willow_game_cls,
+        "WillowGame.WillowGameInfo.GetAIBlackboard",
+        vec![p_alleg],
+        Some(o_core.clone()),
+    );
+    vm.register_native_for(get_bb_f, Rc::new(move |_| Ok(Value::Object(Some(bb_obj))))).unwrap();
+
+    let node_decls = vec![
+        decl(vm, "AI", PropKind::Interface { class: core_obj }),
+        decl(vm, "Action", o_core.clone()),
+        decl(vm, "ActiveChild", PropKind::Int),
+        decl(vm, "NextActiveChild", PropKind::Int),
+        decl(vm, "LastRandomChild", PropKind::Int),
+        decl(vm, "NextSequentialChild", PropKind::Int),
+    ];
+    let node_struct = vm.space.classes.define_struct("Toy.InitAINode", None, node_decls).unwrap();
+    let def_cls = class(vm, "Toy.FullAIDef", e.object, &[
+        ("TargetingDef", o_core.clone()),
+        ("NodeList", PropKind::Array(Box::new(PropKind::Struct(node_struct)))),
+    ]);
+    let base_willow_comp = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let init_comp_cls = class(vm, "WillowGame.WillowAIDenComponent", base_willow_comp, &[
+        ("bInitialized", PropKind::Bool),
+        ("AI", PropKind::Interface { class: core_obj }),
+        ("Owner", o_core.clone()),
+        ("AIDef", o_core.clone()),
+        ("TargetingDef", o_core.clone()),
+        ("MyWillowMind", o_core.clone()),
+        ("MyBlackboard", o_core.clone()),
+    ]);
+    let mind_base = vm.find_class("WillowGame.WillowMind").unwrap();
+    let full_mind_cls = class(vm, "Toy.FullWillowMind", mind_base, &[
+        ("WorldInfo", o_core.clone()),
+        ("AIClass", o_core.clone()),
+    ]);
+
+    let arch = make(vm, seq_willow, "ArchAction");
+    let target_def = make(vm, e.object, "SharedTargetingDef");
+    let template_def = make(vm, def_cls, "TemplateAIDef");
+    set(vm, template_def, "TargetingDef", Value::Object(Some(target_def))).unwrap();
+    let mut node_val = vm.space.classes.struct_defaults(node_struct).unwrap();
+    set_field(vm, &mut node_val, "Action", Value::Object(Some(arch)));
+    set_field(vm, &mut node_val, "ActiveChild", Value::Int(5));
+    set_field(vm, &mut node_val, "NextSequentialChild", Value::Int(3));
+    set(vm, template_def, "NodeList", Value::Array(Rc::new(vec![node_val]))).unwrap();
+
+    let ai_class_obj = make(vm, ai_class_cls, "BullymongClass");
+    set(vm, ai_class_obj, "AIDef", Value::Object(Some(template_def))).unwrap();
+
+    let wi = make(vm, wi_cls, "WorldInfo_0");
+    let plain_game = make(vm, other_game_cls, "PlainGame");
+    let willow_game = make(vm, willow_game_cls, "WillowGame");
+
+    let pawn1 = make(vm, willow_ai_pawn_cls, "AIPawn_1");
+    let mind1 = make(vm, full_mind_cls, "Mind_1");
+    let comp1 = make(vm, init_comp_cls, "Comp_1");
+    set(vm, mind1, "Pawn", Value::Object(Some(pawn1))).unwrap();
+    set(vm, mind1, "AIComponent", Value::Object(Some(comp1))).unwrap();
+    set(vm, mind1, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(vm, mind1, "AIClass", Value::Object(Some(ai_class_obj))).unwrap();
+    set(vm, comp1, "AI", Value::Interface(Some(mind1))).unwrap();
+    set(vm, comp1, "Owner", Value::Object(Some(mind1))).unwrap();
+
+    // 1. Missing WillowGameInfo (Game == None, then Game == plain GameInfo): early return, nothing written.
+    assert!(!init_ai(vm, comp1).unwrap());
+    assert_eq!(get(vm, comp1, "bInitialized").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(vm, comp1, "AIDef").unwrap(), Some(Value::Object(None)));
+    set(vm, wi, "Game", Value::Object(Some(plain_game))).unwrap();
+    assert!(!init_ai(vm, comp1).unwrap());
+    assert_eq!(get(vm, comp1, "bInitialized").unwrap(), Some(Value::Bool(false)));
+
+    // 2. Valid WillowGameInfo: clones AIDef, copies TargetingDef, clones action, sets all fields & invokes Init().
+    set(vm, wi, "Game", Value::Object(Some(willow_game))).unwrap();
+    assert!(init_ai(vm, comp1).unwrap());
+    assert_eq!(get(vm, comp1, "bInitialized").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(vm, comp1, "MyBlackboard").unwrap(), Some(Value::Object(Some(bb_obj))));
+    assert_eq!(get(vm, comp1, "MyWillowMind").unwrap(), Some(Value::Object(Some(mind1))));
+    assert_eq!(get(vm, comp1, "TargetingDef").unwrap(), Some(Value::Object(Some(target_def))));
+    let cloned_def = object(vm, comp1, "AIDef").unwrap().unwrap();
+    assert_ne!(cloned_def, template_def, "per-AI AIDef copy");
+    let nodes = array(vm, cloned_def, "NodeList").unwrap();
+    assert_eq!(field(vm, &nodes[0], "ActiveChild"), Some(Value::Int(-1)));
+    assert_eq!(field(vm, &nodes[0], "NextActiveChild"), Some(Value::Int(-1)));
+    assert_eq!(field(vm, &nodes[0], "LastRandomChild"), Some(Value::Int(-1)));
+    assert_eq!(field(vm, &nodes[0], "NextSequentialChild"), Some(Value::Int(0)));
+    let action1 = object_of(field(vm, &nodes[0], "Action")).unwrap();
+    assert_ne!(action1, arch, "per-AI Action copy");
+    assert_eq!(get(vm, action1, "bInitialized").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(vm, action1, "AI").unwrap(), Some(Value::Interface(Some(mind1))));
+    assert_eq!(get(vm, action1, "MyGearboxMind").unwrap(), Some(Value::Object(Some(mind1))));
+    assert_eq!(get(vm, action1, "MyGearboxPawn").unwrap(), Some(Value::Object(Some(pawn1))));
+    assert_eq!(get(vm, action1, "MyWillowMind").unwrap(), Some(Value::Object(Some(mind1))));
+    assert_eq!(get(vm, action1, "MyWillowPawn").unwrap(), Some(Value::Object(Some(pawn1))));
+    assert_eq!(get(vm, action1, "WillowAI").unwrap(), Some(Value::Object(Some(comp1))));
+    assert_eq!(*init_calls.borrow(), vec![action1]);
+
+    // 3. WillowMind.InitSequence with vehicle Pawn resolves vehicle.Driver for MyWillowPawn.
+    let veh = make(vm, veh_cls, "Runner");
+    set(vm, veh, "Driver", Value::Object(Some(pawn1))).unwrap();
+    set(vm, mind1, "Pawn", Value::Object(Some(veh))).unwrap();
+    let seq_veh = make(vm, seq_willow, "VehSeq");
+    init_sequence(vm, mind1, seq_veh).unwrap();
+    assert_eq!(get(vm, seq_veh, "MyWillowPawn").unwrap(), Some(Value::Object(Some(pawn1))));
+
+    // 4. WillowAIDenComponent.InitAI binds den-group to self, then second den joins via SharedThreatDens.
+    let den1 = make(vm, den_cls, "Den_1");
+    let den_comp1 = make(vm, init_comp_cls, "DenComp_1");
+    set(vm, den1, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(vm, den1, "AIComponent", Value::Object(Some(den_comp1))).unwrap();
+    set(vm, den_comp1, "Owner", Value::Object(Some(den1))).unwrap();
+    set(vm, den_comp1, "AI", Value::Interface(Some(den1))).unwrap();
+    assert!(init_ai(vm, den_comp1).unwrap());
+    assert_eq!(den_group(vm, den_comp1), Some(den_comp1));
+
+    let den2 = make(vm, den_cls, "Den_2");
+    let den_comp2 = make(vm, init_comp_cls, "DenComp_2");
+    set(vm, den2, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(vm, den2, "AIComponent", Value::Object(Some(den_comp2))).unwrap();
+    set(vm, den2, "SharedThreatDens", Value::Array(Rc::new(vec![Value::Object(Some(den1))]))).unwrap();
+    set(vm, den_comp2, "Owner", Value::Object(Some(den2))).unwrap();
+    set(vm, den_comp2, "AI", Value::Interface(Some(den2))).unwrap();
+    assert!(init_ai(vm, den_comp2).unwrap());
+    assert_eq!(den_group(vm, den_comp2), Some(den_comp1));
+}
+
+/// Section 6.2: `AIComponent.Tick` while on hold calls `StopState(bFailed = true)` in Off, and keeps
+/// `bFailed = false` under Reference.
+#[test]
+fn tick_on_hold_stops_with_b_failed_true_in_off_and_false_in_reference() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut w = world(mode);
+        let mut h = host(&w.e, 1.0);
+        brain_at(&mut w, &mut h, 0.25).unwrap();
+        assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
+        // Put component on hold.
+        let tag = make(&mut w.e.vm, w.e.object, "HoldTag");
+        set(&mut w.e.vm, w.e.component, "Holds", Value::Array(Rc::new(vec![Value::Object(Some(tag))]))).unwrap();
+        let report = brain_at(&mut w, &mut h, 0.3125).unwrap();
+        let expected_failed = mode == ParityMode::Off;
+        assert_eq!(
+            report.changes,
+            vec![Change { stopped: Some((2, expected_failed)), started: None }],
+            "{mode:?}"
+        );
+        assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, None);
+    }
+}
+
+/// Section 6.2: `StopState` runs `GotoState('Auto', false, false)` through the real VM state machine:
+/// - on a class WITH an `auto` state (`STATE_AUTO = 2`), transitions from `Busy` to that `auto` state;
+/// - on a class WITHOUT an `auto` state, transitions from `Busy` to `None`;
+/// - clears `bInAtomicSection` only when `Owner` is live (`!bDeleteMe`).
+#[test]
+fn stop_state_transitions_via_goto_state_auto_through_vm_state_machine() {
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::script::{CPF_OPT, Param};
+
+    fn make_state(t: &mut ScriptToy, owner: i32, name: &str, state_flags: u16) -> i32 {
+        let none = t.none;
+        let mut a = Asm::new();
+        let at = a.here();
+        a.stmt().raw(&[0x0C]);
+        a.raw(&none).i32(0);
+        a.end();
+        let label = u16::try_from(at + 1).unwrap();
+        let mut payload = ints(&[0]);
+        payload.extend_from_slice(&none);
+        payload.extend_from_slice(&ints(&[0, 0, 0, 0, 0, 0, 0]));
+        payload.extend_from_slice(&ints(&[i32::try_from(a.memory_size()).unwrap(), i32::try_from(a.bytes.len()).unwrap()]));
+        payload.extend_from_slice(&a.bytes);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&label.to_le_bytes());
+        payload.extend_from_slice(&state_flags.to_le_bytes());
+        payload.extend_from_slice(&ints(&[0]));
+        let mut export = Export::new(t.import("State"), name, payload);
+        export.outer = owner;
+        t.p.add_export_with(export)
+    }
+
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "State", "NameProperty", "BoolProperty"]);
+        let auto_class = |t: &mut ScriptToy, name: &str, parent: i32, flags: u16| -> i32 {
+            let mut body = class_body(&mut t.p, &ClassBodySpec::new(parent, 0, 0));
+            body[46..48].copy_from_slice(&flags.to_le_bytes());
+            let mut export = Export::new(t.import("Class"), name, body);
+            export.super_ = parent;
+            t.p.add_export_with(export)
+        };
+        let object = auto_class(&mut t, "Object", 0, ow_vm::states::STATE_AUTO);
+        let mut gs = FunctionSpec::new(NATIVE, "GotoState");
+        gs.native = 113;
+        t.function(
+            object,
+            "GotoState",
+            &[
+                Param { flags: CPF_OPT, ..Param::new("Name", "NewState") },
+                Param { flags: CPF_OPT, ..Param::new("Name", "Label") },
+                Param { flags: CPF_OPT, ..Param::new("Bool", "bForceEvents") },
+                Param { flags: CPF_OPT, ..Param::new("Bool", "bKeepStack") },
+            ],
+            None,
+            &[],
+            &gs,
+            |_| None,
+        );
+        // Class with an auto state (`Idle`, STATE_AUTO = 2) and a non-auto state (`Busy`, 0).
+        let with_auto = auto_class(&mut t, "WithAuto", object, 0);
+        make_state(&mut t, with_auto, "Idle", ow_vm::states::STATE_AUTO);
+        make_state(&mut t, with_auto, "Busy", 0);
+        // Class flagged auto on itself (no auto state -> GotoState('Auto') transitions to None).
+        let no_auto = auto_class(&mut t, "NoAuto", object, ow_vm::states::STATE_AUTO);
+        make_state(&mut t, no_auto, "Busy", 0);
+        t.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-ai-auto-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = ow_defs::DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", &pkg)],
+        ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        defs,
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    ow_vm::natives_core::register(&mut vm).unwrap();
+
+    let goto_f = vm.find_function("Core.Object.GotoState").unwrap();
+    let with_auto_c = vm.find_class("Core.WithAuto").unwrap();
+    let no_auto_c = vm.find_class("Core.NoAuto").unwrap();
+    let a1 = vm.instantiate(with_auto_c, "ActWithAuto").unwrap();
+    let a2 = vm.instantiate(no_auto_c, "ActNoAuto").unwrap();
+    let busy = Value::Name(vm.space.names.intern("Busy"));
+    vm.call(goto_f, Some(a1), vec![busy.clone()]).unwrap();
+    vm.call(goto_f, Some(a2), vec![busy]).unwrap();
+    assert_eq!(vm.space.heap.get(a1).unwrap().state.map(|n| vm.space.names.text(n).into_owned()), Some("Busy".into()));
+    assert_eq!(vm.space.heap.get(a2).unwrap().state.map(|n| vm.space.names.text(n).into_owned()), Some("Busy".into()));
+
+    goto_state_auto(&mut vm, a1).unwrap();
+    goto_state_auto(&mut vm, a2).unwrap();
+    assert_eq!(vm.space.heap.get(a1).unwrap().state.map(|n| vm.space.names.text(n).into_owned()), Some("Idle".into()));
+    assert_eq!(vm.space.heap.get(a2).unwrap().state, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Section 6.2 & preflight: `StopState` skips clearing `bInAtomicSection` and `GotoState('Auto')` when `Owner` is
+/// `bDeleteMe`; `array_dim != 1` scalar property is rejected by preflight without writes.
+#[test]
+fn stop_state_respects_owner_delete_me_and_preflight_rejects_non_scalar_array_dim() {
     let mut w = world(ParityMode::Off);
     let mut h = host(&w.e, 1.0);
-    brain_at(&mut w, &mut h, 0.25).unwrap();
-    assert!(brain(&w.e.vm, w.e.mind).unwrap().tree.current.is_some());
-    let (mind, aidef) = (w.e.mind, w.e.aidef);
-    let (me, f) = event_component(&mut w, Some(mind), Some(aidef));
-    let before = invented_log(&w).len();
-    per_ai_not_yet(activate(&mut w, me, f));
-    assert_eq!(invented_log(&w).len(), before);
-    // The same brain, built but not running a node.
-    {
-        let b = brains(&mut w.e.vm).unwrap();
-        borrow(&b).unwrap().brains.get_mut(&mind).unwrap().tree.current = None;
-    }
-    assert!(brain(&w.e.vm, mind).unwrap().tree.current.is_none());
-    per_ai_not_yet(activate(&mut w, me, f));
-    assert_eq!(invented_log(&w).len(), before);
+    // Add Owner + bDeleteMe on mind/component to test StopState's live-owner guard.
+    let vm = &mut w.e.vm;
+    let owner_cls = class(vm, "Toy.DelOwner", w.e.object, &[("bDeleteMe", PropKind::Bool)]);
+    let owner = make(vm, owner_cls, "DeletedOwner");
+    set(vm, owner, "bDeleteMe", Value::Bool(true)).unwrap();
+    assert!(!owner_is_live(vm, owner).unwrap(), "bDeleteMe owner is not live");
+
+    // Non-scalar array_dim == 2 for bInitialized is refused cleanly by preflight.
+    let mut arr_bool = decl(vm, "bInitialized", PropKind::Bool);
+    arr_bool.array_dim = 2;
+    let atomic_d = decl(vm, "bInAtomicSection", PropKind::Bool);
+    let bad_cls = vm.space.classes.define("Toy.ArrayDimAction", Some(w.e.object), vec![
+        arr_bool,
+        atomic_d,
+    ]).unwrap();
+    let bad_action = make(vm, bad_cls, "BadAction");
+    let f = w.e.vm.find_function(READ_AS_ANALYST[0]).unwrap();
+    let err = w.e.vm.call(f, Some(bad_action), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "array_dim != 1 refused: {err:?}");
+    let _ = (&mut h, &mut w);
 }

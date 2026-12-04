@@ -70,11 +70,17 @@ use ow_combat::hit::access::{array, field, get, number, object, set, set_field, 
 use ow_combat::hit::call_method;
 use ow_core::rand::{CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ParityMode};
-use ow_object::ids::{NameId, ObjRef};
+use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, NativePack, Vm};
 use ow_vm::error::VmError;
 
+use super::preflight::{
+    RECORD_HOLDS_AND_MOVEMENT, bad, find_loaded_method_ro, has_prop, is_a, map_partial_writes, marks, path_of,
+    read_array, read_bool, read_obj, read_obj_or_iface, read_opt_bool, read_opt_obj, read_struct, resident,
+    struct_field_decl, struct_int, struct_obj,
+};
 use super::targets::Effect;
 use super::tick::TickReport;
 use super::tree::{Change, Gate, Node, NodeKind, Range, Tree, TreeWorld};
@@ -86,6 +92,9 @@ mod tests;
 
 /// The note of the natives this lane read as analyst.
 pub const RECORD_ACTIONS: &str = "docs/verification/NATIVE_AI_ACTION_SEQUENCE.md";
+
+/// Re-exported analyst note for Off AI holds, action-sequence lifecycle, and scripted movement.
+pub const RECORD_HOLDS_MOVEMENT: &str = RECORD_HOLDS_AND_MOVEMENT;
 
 /// Lane W7-AI-LOCK (decision 2026-11-16-72), the fresh implementer of NATIVE_AI_ACTION_SEQUENCE.md: the action-sequence
 /// natives, in `ParityMode::Off` (Reference keeps the stub policy), and the tree's "locked" question, in both modes.
@@ -155,8 +164,10 @@ pub struct Brain {
     can_run_if: Vec<Option<ObjRef>>,
     conditions: Vec<Vec<Option<ObjRef>>>,
     /// Per node: the action object's state once built and initialised, the state `Stop` must leave it in (module
-    /// documentation, "Stopping").
+    /// documentation, "Stopping", Reference mode).
     rest_states: Vec<Option<NameId>>,
+    /// World time of the previous tick (for raw `DeltaTime` in Off's tree-action state step).
+    last_tick_time: Option<f32>,
     pub pawn: ObjRef,
     pub mind: ObjRef,
 }
@@ -178,6 +189,8 @@ pub struct Brains {
     /// Minds whose brain [`tick_brain`] is building or has taken out of `brains` while it runs script, so a callback
     /// still sees that the mind has a brain (review r3 of #429).
     in_flight: DetSet<ObjRef>,
+    /// `WillowAIDenComponent.InitAI` den-group bindings (component -> group root component).
+    den_groups: DetMap<ObjRef, ObjRef>,
 }
 
 impl std::fmt::Debug for Brains {
@@ -190,8 +203,14 @@ impl std::fmt::Debug for Brains {
             .field("owners", &self.owners)
             .field("running", &self.running)
             .field("in_flight", &self.in_flight)
+            .field("den_groups", &self.den_groups)
             .finish()
     }
+}
+
+/// The den-group root bound by `WillowAIDenComponent.InitAI` for `component`, if any.
+pub fn den_group(vm: &Vm, component: ObjRef) -> Option<ObjRef> {
+    vm.service::<Brains>()?.try_borrow().ok()?.den_groups.get(&component).copied()
 }
 
 fn brains(vm: &mut Vm) -> Result<Rc<RefCell<Brains>>, VmError> {
@@ -212,20 +231,9 @@ pub fn install_locomotion(vm: &mut Vm, host: Rc<RefCell<dyn Locomotion>>) -> Res
     Ok(())
 }
 
-/// `mind`'s brain, if built (a copy). `None` also while [`tick_brain`] holds it; [`has_brain`] counts that one too.
+/// `mind`'s brain, if built (a copy). `None` also while [`tick_brain`] holds it.
 pub fn brain(vm: &Vm, mind: ObjRef) -> Option<Brain> {
     vm.service::<Brains>()?.try_borrow().ok()?.brains.get(&mind).cloned()
-}
-
-/// The minds with a brain: built and kept, or being built or ticked by [`tick_brain`] (in flight).
-fn minds_with_brains(vm: &Vm) -> Result<Vec<ObjRef>, VmError> {
-    let Some(service) = vm.service::<Brains>() else {
-        return Ok(Vec::new());
-    };
-    let s = service.try_borrow().map_err(|_| VmError::ServiceBorrowed("ow_ai::awareness::actions::Brains"))?;
-    let mut minds: Vec<ObjRef> = s.brains.keys().copied().collect();
-    minds.extend(s.in_flight.iter().copied().filter(|m| !s.brains.contains_key(m)));
-    Ok(minds)
 }
 
 fn error(message: String) -> VmError {
@@ -273,10 +281,426 @@ fn setup(vm: &mut Vm, mind: ObjRef) -> Result<(ObjRef, ObjRef), VmError> {
     Ok((pawn, aidef))
 }
 
+/// Sets `action.AI` (preserving `Interface` vs `Object`) when declared as scalar.
+fn set_ai_field(vm: &mut Vm, target: ObjRef, name: &str, ai: Option<ObjRef>) -> Result<(), VmError> {
+    if !has_prop(vm, target, name)? {
+        return Ok(());
+    }
+    let (p, is_iface, _) = read_obj_or_iface(vm, target, name, "InitAI")?;
+    let val = if is_iface { Value::Interface(ai) } else { Value::Object(ai) };
+    vm.space.write(target, PropAddr::scalar(p), val)?;
+    Ok(())
+}
+
+/// Resolves the pawn for `WillowMind.InitSequence`: `vehicle.Driver` when `mind.IsUsingVehicleEx(false, out vehicle)`
+/// is true (or `mind.Pawn` is an `Engine.Vehicle`), otherwise `mind.Pawn`. UNVERIFIED in game.
+fn resolve_init_sequence_pawn(vm: &mut Vm, mind: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let Some((_, pawn)) = read_opt_obj(vm, mind, "Pawn", what)? else {
+        return Ok(None);
+    };
+    let Some(pawn) = pawn else {
+        return Ok(None);
+    };
+    resident(vm, pawn)?;
+    if is_a(vm, pawn, "Engine.Vehicle")? {
+        if let Some((_, driver)) = read_opt_obj(vm, pawn, "Driver", what)? {
+            if let Some(d) = driver {
+                resident(vm, d)?;
+            }
+            return Ok(driver);
+        }
+        return Ok(None);
+    }
+    Ok(Some(pawn))
+}
+
+/// `GearboxMind.InitSequence(ActionSequence)` and `WillowMind.InitSequence(ActionSequence)` in `ParityMode::Off`
+/// (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md section 1.2, UNVERIFIED in game).
+///
+/// - `GearboxMind.InitSequence`: if `seq` is an `ActionSequencePawn` (or declares `MyGearboxMind` / `MyGearboxPawn`),
+///   sets `seq.MyGearboxMind = mind` and `seq.MyGearboxPawn = GearboxPawn(mind.Pawn)`.
+/// - `WillowMind.InitSequence`: runs `GearboxMind.InitSequence` first; then if `seq` is a `WillowActionSequencePawn`
+///   (or declares `MyWillowMind` / `MyWillowPawn` / `WillowAI`), resolves the pawn (driven vehicle's `Driver` when
+///   `mind.Pawn` is a vehicle, else `mind.Pawn`) and sets `seq.MyWillowMind`, `seq.MyWillowPawn`, and `seq.WillowAI`.
+pub fn init_sequence(vm: &mut Vm, mind: ObjRef, seq: ObjRef) -> Result<(), VmError> {
+    const WHAT: &str = "InitSequence";
+    if vm.parity != ParityMode::Off {
+        return Err(bad(WHAT, "init_sequence is Off-only"));
+    }
+    resident(vm, mind)?;
+    resident(vm, seq)?;
+
+    let is_gbx_mind = is_a(vm, mind, "GearboxFramework.GearboxMind")?;
+    let is_willow_mind = is_a(vm, mind, "WillowGame.WillowMind")?;
+
+    // Preflight all target fields before any write.
+    let gbx_pawn_action = is_a(vm, seq, "GearboxFramework.ActionSequencePawn")?
+        || has_prop(vm, seq, "MyGearboxMind")?
+        || has_prop(vm, seq, "MyGearboxPawn")?;
+    let willow_pawn_action = is_a(vm, seq, "WillowGame.WillowActionSequencePawn")?
+        || has_prop(vm, seq, "MyWillowMind")?
+        || has_prop(vm, seq, "MyWillowPawn")?
+        || has_prop(vm, seq, "WillowAI")?;
+
+    let mind_pawn = read_opt_obj(vm, mind, "Pawn", WHAT)?.and_then(|(_, o)| o);
+    if let Some(p) = mind_pawn {
+        resident(vm, p)?;
+    }
+    let willow_pawn = if is_willow_mind && willow_pawn_action {
+        resolve_init_sequence_pawn(vm, mind, WHAT)?
+    } else {
+        None
+    };
+    let mind_comp = if is_willow_mind && willow_pawn_action {
+        let c = read_opt_obj(vm, mind, "AIComponent", WHAT)?.and_then(|(_, o)| o);
+        if let Some(comp) = c {
+            resident(vm, comp)?;
+        }
+        c
+    } else {
+        None
+    };
+
+    // Validate scalar object declarations before writing.
+    let gbx_mind_prop = if (is_gbx_mind || is_willow_mind) && gbx_pawn_action && has_prop(vm, seq, "MyGearboxMind")? {
+        Some(read_obj(vm, seq, "MyGearboxMind", WHAT)?.0)
+    } else {
+        None
+    };
+    let gbx_pawn_prop = if (is_gbx_mind || is_willow_mind) && gbx_pawn_action && has_prop(vm, seq, "MyGearboxPawn")? {
+        Some(read_obj(vm, seq, "MyGearboxPawn", WHAT)?.0)
+    } else {
+        None
+    };
+    let w_mind_prop = if is_willow_mind && willow_pawn_action && has_prop(vm, seq, "MyWillowMind")? {
+        Some(read_obj(vm, seq, "MyWillowMind", WHAT)?.0)
+    } else {
+        None
+    };
+    let w_pawn_prop = if is_willow_mind && willow_pawn_action && has_prop(vm, seq, "MyWillowPawn")? {
+        Some(read_obj(vm, seq, "MyWillowPawn", WHAT)?.0)
+    } else {
+        None
+    };
+    let w_ai_prop = if is_willow_mind && willow_pawn_action && has_prop(vm, seq, "WillowAI")? {
+        Some(read_obj(vm, seq, "WillowAI", WHAT)?.0)
+    } else {
+        None
+    };
+
+    // Cast checks: GearboxPawn(mind.Pawn), WillowAIPawn(pawn), WillowAIComponent(mind.AIComponent).
+    // When the target class exists in the class table, enforce IsA; in minimal toy fixtures where
+    // only Engine.Pawn is defined without GearboxPawn/WillowAIPawn, keep the pawn if compatible.
+    let gbx_pawn_val = match mind_pawn {
+        Some(p) if vm.space.classes.by_path("GearboxFramework.GearboxPawn").is_some() => {
+            is_a(vm, p, "GearboxFramework.GearboxPawn")?.then_some(p)
+        }
+        other => other,
+    };
+    let willow_pawn_val = match willow_pawn {
+        Some(p) if vm.space.classes.by_path("WillowGame.WillowAIPawn").is_some() => {
+            is_a(vm, p, "WillowGame.WillowAIPawn")?.then_some(p)
+        }
+        other => other,
+    };
+    let willow_ai_val = match mind_comp {
+        Some(c) if vm.space.classes.by_path("WillowGame.WillowAIComponent").is_some() => {
+            is_a(vm, c, "WillowGame.WillowAIComponent")?.then_some(c)
+        }
+        other => other,
+    };
+
+    // Commit writes.
+    if let Some(p) = gbx_mind_prop {
+        vm.space.write(seq, PropAddr::scalar(p), Value::Object(Some(mind)))?;
+    }
+    if let Some(p) = gbx_pawn_prop {
+        vm.space.write(seq, PropAddr::scalar(p), Value::Object(gbx_pawn_val))?;
+    }
+    if let Some(p) = w_mind_prop {
+        vm.space.write(seq, PropAddr::scalar(p), Value::Object(Some(mind)))?;
+    }
+    if let Some(p) = w_pawn_prop {
+        vm.space.write(seq, PropAddr::scalar(p), Value::Object(willow_pawn_val))?;
+    }
+    if let Some(p) = w_ai_prop {
+        vm.space.write(seq, PropAddr::scalar(p), Value::Object(willow_ai_val))?;
+    }
+    Ok(())
+}
+
+/// `AIComponent.InitAI()`, `WillowAIComponent.InitAI()`, and `WillowAIDenComponent.InitAI()` in `ParityMode::Off`
+/// (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md section 1.2, UNVERIFIED in game).
+///
+/// Returns `Ok(true)` when base `AIComponent.InitAI()` ran (`bInitialized = true`), or `Ok(false)` when
+/// `WillowAIComponent.InitAI()` returned early (missing `AI`, `Owner`, `WorldInfo`, or `WillowGameInfo`), leaving
+/// `bInitialized` false and `AIDef` unset.
+pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
+    const WHAT: &str = "AIComponent.InitAI";
+    if vm.parity != ParityMode::Off {
+        return Err(bad(WHAT, "init_ai is Off-only"));
+    }
+    resident(vm, component)?;
+
+    let is_willow = is_a(vm, component, "WillowGame.WillowAIComponent")?;
+    let is_den = is_a(vm, component, "WillowGame.WillowAIDenComponent")?;
+
+    // Preflight required base fields on component.
+    let (init_prop, _) = read_bool(vm, component, "bInitialized", WHAT)?;
+    let (_, _, ai) = read_obj_or_iface(vm, component, "AI", WHAT)?;
+    let (aidef_prop, existing_aidef) = read_obj(vm, component, "AIDef", WHAT)?;
+    let targeting_prop = read_opt_obj(vm, component, "TargetingDef", WHAT)?.map(|(p, _)| p);
+
+    // WillowAIComponent gate: requires AI, Owner, Owner.WorldInfo, and WorldInfo.Game is WillowGameInfo.
+    let mut willow_game: Option<ObjRef> = None;
+    let mut willow_owner: Option<ObjRef> = None;
+    let mut my_willow_mind_prop = None;
+    let mut my_blackboard_prop = None;
+    if is_willow {
+        let (_, owner) = read_obj(vm, component, "Owner", WHAT)?;
+        let (Some(ai_obj), Some(owner_obj)) = (ai, owner) else {
+            return Ok(false);
+        };
+        resident(vm, ai_obj)?;
+        resident(vm, owner_obj)?;
+        let (_, wi) = read_obj(vm, owner_obj, "WorldInfo", WHAT)?;
+        let Some(wi_obj) = wi else {
+            return Ok(false);
+        };
+        resident(vm, wi_obj)?;
+        let (_, game) = read_obj(vm, wi_obj, "Game", WHAT)?;
+        let Some(game_obj) = game else {
+            return Ok(false);
+        };
+        resident(vm, game_obj)?;
+        if !is_a(vm, game_obj, "WillowGame.WillowGameInfo")? {
+            return Ok(false);
+        }
+        my_willow_mind_prop = read_opt_obj(vm, component, "MyWillowMind", WHAT)?.map(|(p, _)| p);
+        my_blackboard_prop = read_opt_obj(vm, component, "MyBlackboard", WHAT)?.map(|(p, _)| p);
+        willow_game = Some(game_obj);
+        willow_owner = Some(owner_obj);
+    }
+
+    // Den component preflight (SharedThreatDens when Owner is a PopulationOpportunityDen).
+    let mut den_shared: Vec<ObjRef> = Vec::new();
+    let mut owner_is_den = false;
+    if is_den
+        && let Some(owner_obj) = willow_owner
+        && is_a(vm, owner_obj, "WillowGame.PopulationOpportunityDen")?
+    {
+        owner_is_den = true;
+        let (_, _, items) = read_array(vm, owner_obj, "SharedThreatDens", WHAT)?;
+        for item in items {
+            match item {
+                Value::Object(Some(shared_den)) => {
+                    resident(vm, shared_den)?;
+                    if let Some((_, Some(sc))) = read_opt_obj(vm, shared_den, "AIComponent", WHAT)? {
+                        resident(vm, sc)?;
+                        let _ = read_opt_bool(vm, sc, "bInitialized", WHAT)?;
+                    }
+                    den_shared.push(shared_den);
+                }
+                Value::Object(None) => {}
+                other => return Err(bad(WHAT, format!("SharedThreatDens entry holds {}, not an object", other.kind_name()))),
+            }
+        }
+    }
+
+    // Preflight blackboard lookup if WillowAIComponent has MyBlackboard and game has GetAIBlackboard.
+    let blackboard_fn = if let (Some(game_obj), Some(_), Some(ai_obj)) = (willow_game, my_blackboard_prop, ai) {
+        if let Some(f) = find_loaded_method_ro(vm, game_obj, "GetAIBlackboard")? {
+            let alleg_fn = find_loaded_method_ro(vm, ai_obj, "GetAllegiance")?;
+            Some((f, alleg_fn))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Resolve template AIDefinition (preflight).
+    let get_aidef_fn = match ai {
+        Some(ai_obj) => {
+            resident(vm, ai_obj)?;
+            find_loaded_method_ro(vm, ai_obj, "GetAIDefinition")?
+        }
+        None => None,
+    };
+
+    let template_def_pre = if get_aidef_fn.is_none() {
+        if let Some(ai_obj) = ai {
+            if let Some((_, Some(ai_class))) = read_opt_obj(vm, ai_obj, "AIClass", WHAT)? {
+                resident(vm, ai_class)?;
+                read_opt_obj(vm, ai_class, "AIDef", WHAT)?.and_then(|(_, d)| d).or(existing_aidef)
+            } else {
+                existing_aidef
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // If template_def is already known before any call, preflight its NodeList and action archetypes now.
+    if let Some(tdef) = template_def_pre {
+        preflight_aidef_for_init(vm, tdef, WHAT)?;
+    }
+
+    // --- Commit phase ---
+    let entry = marks(vm);
+
+    // WillowAIComponent prefix: MyBlackboard and MyWillowMind before base InitAI.
+    if is_willow {
+        if let (Some(game_obj), Some(bb_prop), Some((bb_fn, alleg_fn)), Some(ai_obj)) =
+            (willow_game, my_blackboard_prop, blackboard_fn, ai)
+        {
+            let allegiance = if let Some(af) = alleg_fn {
+                vm.call(af, Some(ai_obj), vec![])
+                    .map_err(|e| map_partial_writes(vm, entry, e))?
+                    .ret
+            } else {
+                let a = read_opt_obj(vm, ai_obj, "Allegiance", WHAT)?.and_then(|(_, o)| o);
+                Value::Object(a)
+            };
+            let bb = vm
+                .call(bb_fn, Some(game_obj), vec![allegiance])
+                .map_err(|e| map_partial_writes(vm, entry, e))?
+                .ret;
+            vm.space.write(component, PropAddr::scalar(bb_prop), bb)?;
+        }
+        if let (Some(m_prop), Some(owner_obj)) = (my_willow_mind_prop, willow_owner) {
+            let wm = is_a(vm, owner_obj, "WillowGame.WillowMind")?.then_some(owner_obj);
+            vm.space.write(component, PropAddr::scalar(m_prop), Value::Object(wm))?;
+        }
+    }
+
+    // Base AIComponent.InitAI step 1: bInitialized = true.
+    vm.space.write(component, PropAddr::scalar(init_prop), Value::Bool(true))?;
+
+    // Step 2: require AI bound and templateDef non-None.
+    let Some(ai_obj) = ai else {
+        return Ok(true);
+    };
+    let template_def = if let Some(f) = get_aidef_fn {
+        match vm.call(f, Some(ai_obj), vec![]).map_err(|e| map_partial_writes(vm, entry, e))?.ret {
+            Value::Object(o) => o,
+            other => {
+                return Err(bad(
+                    WHAT,
+                    format!("GetAIDefinition returned {}, not an object", other.kind_name()),
+                ));
+            }
+        }
+    } else {
+        template_def_pre
+    };
+
+    if let Some(tdef) = template_def {
+        preflight_aidef_for_init(vm, tdef, WHAT).map_err(|e| map_partial_writes(vm, entry, e))?;
+
+        // Step 3: per-AI copy of templateDef stored in AIComponent.AIDef.
+        let cloned_def = ow_combat::hit::copy_of(vm, tdef).map_err(|e| map_partial_writes(vm, entry, e))?;
+        vm.space.write(component, PropAddr::scalar(aidef_prop), Value::Object(Some(cloned_def)))?;
+
+        // Step 4: copy templateDef.TargetingDef into AIComponent.TargetingDef.
+        if let Some(tp) = targeting_prop
+            && let Some((_, t_target)) = read_opt_obj(vm, tdef, "TargetingDef", WHAT)?
+        {
+            vm.space.write(component, PropAddr::scalar(tp), Value::Object(t_target))?;
+        }
+
+        // Step 5: walk NodeList in index order, cloning actions, setting fields, calling InitSequence and Init().
+        let (nl_prop, _, mut nodes) = read_array(vm, cloned_def, "NodeList", WHAT)?;
+        let mut created_actions: Vec<ObjRef> = Vec::new();
+        for node in &mut nodes {
+            // Write node.AI if present in node struct.
+            if let Ok((ai_decl, _)) = struct_field_decl(vm, node, "AI", WHAT) {
+                let ai_val = match ai_decl.kind {
+                    PropKind::Interface { .. } => Value::Interface(Some(ai_obj)),
+                    _ => Value::Object(Some(ai_obj)),
+                };
+                set_field(vm, node, "AI", ai_val);
+            }
+            // Reset per-node tree fields.
+            for (fname, val) in [
+                ("ActiveChild", -1),
+                ("NextActiveChild", -1),
+                ("LastRandomChild", -1),
+                ("NextSequentialChild", 0),
+            ] {
+                if struct_field_decl(vm, node, fname, WHAT).is_ok() {
+                    set_field(vm, node, fname, Value::Int(val));
+                }
+            }
+            if let Some(arch) = struct_obj(vm, node, "Action", WHAT)? {
+                let action = ow_combat::hit::copy_of(vm, arch).map_err(|e| map_partial_writes(vm, entry, e))?;
+                set_field(vm, node, "Action", Value::Object(Some(action)));
+                let (a_init_prop, _) = read_bool(vm, action, "bInitialized", WHAT)?;
+                vm.space.write(action, PropAddr::scalar(a_init_prop), Value::Bool(true))?;
+                set_ai_field(vm, action, "AI", Some(ai_obj))?;
+                init_sequence(vm, ai_obj, action).map_err(|e| map_partial_writes(vm, entry, e))?;
+                created_actions.push(action);
+            }
+        }
+        vm.space.write(cloned_def, PropAddr::scalar(nl_prop), Value::Array(Rc::new(nodes)))?;
+
+        // Raise Init() on each created action in node order.
+        for action in created_actions {
+            let init_fn = find_loaded_method_ro(vm, action, "Init")
+                .map_err(|e| map_partial_writes(vm, entry, e))?
+                .ok_or_else(|| bad(WHAT, format!("{} declares no Init", path_of(vm, action))))?;
+            vm.call(init_fn, Some(action), vec![]).map_err(|e| map_partial_writes(vm, entry, e))?;
+        }
+    }
+
+    // WillowAIDenComponent: bind den-group reference to an already-initialized SharedThreatDens entry or self.
+    if owner_is_den {
+        let mut group_root = component;
+        for shared_den in den_shared {
+            if let Some((_, Some(sc))) = read_opt_obj(vm, shared_den, "AIComponent", WHAT)? {
+                let initialized = read_opt_bool(vm, sc, "bInitialized", WHAT)?.is_some_and(|(_, b)| b);
+                if initialized
+                    && let Some(existing) = den_group(vm, sc)
+                {
+                    group_root = existing;
+                    break;
+                }
+            }
+        }
+        let b = brains(vm)?;
+        borrow(&b)?.den_groups.insert(component, group_root);
+    }
+
+    Ok(true)
+}
+
+/// Write-free, load-free preflight of `template_def` and all of its `NodeList[i].Action` archetypes.
+fn preflight_aidef_for_init(vm: &Vm, template_def: ObjRef, what: &str) -> Result<(), VmError> {
+    resident(vm, template_def)?;
+    let (_, _, nodes) = read_array(vm, template_def, "NodeList", what)?;
+    for node in &nodes {
+        if let Some(arch) = struct_obj(vm, node, "Action", what)? {
+            resident(vm, arch)?;
+            let _ = read_bool(vm, arch, "bInitialized", what)?;
+            let _ = read_obj_or_iface(vm, arch, "AI", what)?;
+            let init_fn = find_loaded_method_ro(vm, arch, "Init")?
+                .ok_or_else(|| bad(what, format!("{} declares no Init", path_of(vm, arch))))?;
+            let declared = vm.function(init_fn).map_or(0, |d| d.params.len());
+            if declared != 0 {
+                return Err(bad(what, format!("{}.Init declares {declared} params, expected 0", path_of(vm, arch))));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_tree_of(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Result<Brain, VmError> {
     let list = array(vm, aidef, "NodeList")?;
     let mut nodes = Vec::new();
-    let (mut actions, mut can_run_if, mut conditions) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut archetypes, mut can_run_if, mut conditions) = (Vec::new(), Vec::new(), Vec::new());
+    // Parse and validate every node BEFORE allocating any clone (keeps failed builds write-free).
     for (i, data) in list.iter().enumerate() {
         let kind_byte = field(vm, data, "Type").map_or(0, |v| ow_combat::hit::access::integer(&v));
         let kind = u8::try_from(kind_byte)
@@ -313,22 +737,85 @@ fn read_tree_of(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Resul
             ints(field(vm, data, "LoopCountMax")).into_iter().map(|x| i32::try_from(x).unwrap_or(i32::MAX)).collect();
         let archetype = object_of(field(vm, data, "Action"));
         n.has_action = archetype.is_some();
-        let action = match archetype {
-            Some(a) if kind == NodeKind::Action => {
-                let made = ow_combat::hit::copy_of(vm, a)?;
-                set(vm, made, "MyWillowPawn", Value::Object(Some(pawn)))?;
-                set(vm, made, "MyWillowMind", Value::Object(Some(mind)))?;
-                Some(made)
-            }
-            _ => None,
-        };
         nodes.push(n);
-        actions.push(action);
+        archetypes.push((kind, archetype));
         can_run_if.push(gate);
         conditions.push(conds);
     }
+    let tree = Tree::new(nodes)?;
+    let mut actions = Vec::with_capacity(archetypes.len());
+    if vm.parity == ParityMode::Off {
+        // Off (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md section 1.2, UNVERIFIED):
+        // clone AIDef into a per-AI copy, populate per-AI Action copies in place in NodeList,
+        // and initialize bInitialized, AI, and InitSequence fields.
+        let cloned_def = ow_combat::hit::copy_of(vm, aidef)?;
+        let mut cloned_list = array(vm, cloned_def, "NodeList")?;
+        for (i, (kind, archetype)) in archetypes.into_iter().enumerate() {
+            if let Some(node) = cloned_list.get_mut(i) {
+                if let Ok((ai_decl, _)) = struct_field_decl(vm, node, "AI", "InitAI") {
+                    let ai_val = match ai_decl.kind {
+                        PropKind::Interface { .. } => Value::Interface(Some(mind)),
+                        _ => Value::Object(Some(mind)),
+                    };
+                    set_field(vm, node, "AI", ai_val);
+                }
+                for (fname, val) in [
+                    ("ActiveChild", -1),
+                    ("NextActiveChild", -1),
+                    ("LastRandomChild", -1),
+                    ("NextSequentialChild", 0),
+                ] {
+                    if struct_field_decl(vm, node, fname, "InitAI").is_ok() {
+                        set_field(vm, node, fname, Value::Int(val));
+                    }
+                }
+            }
+            let action = match archetype {
+                Some(a) if kind == NodeKind::Action => {
+                    let made = ow_combat::hit::copy_of(vm, a)?;
+                    if let Some(node) = cloned_list.get_mut(i) {
+                        set_field(vm, node, "Action", Value::Object(Some(made)));
+                    }
+                    if has_prop(vm, made, "bInitialized")? {
+                        let (p, _) = read_bool(vm, made, "bInitialized", "InitAI")?;
+                        vm.space.write(made, PropAddr::scalar(p), Value::Bool(true))?;
+                    }
+                    set_ai_field(vm, made, "AI", Some(mind))?;
+                    init_sequence(vm, mind, made)?;
+                    Some(made)
+                }
+                _ => None,
+            };
+            actions.push(action);
+        }
+        set(vm, cloned_def, "NodeList", Value::Array(Rc::new(cloned_list)))?;
+        if let Some(component) = object(vm, mind, "AIComponent")? {
+            set(vm, component, "AIDef", Value::Object(Some(cloned_def)))?;
+            if has_prop(vm, component, "bInitialized")? {
+                let (p, _) = read_bool(vm, component, "bInitialized", "InitAI")?;
+                vm.space.write(component, PropAddr::scalar(p), Value::Bool(true))?;
+            }
+            set_ai_field(vm, component, "AI", Some(mind))?;
+            if has_prop(vm, component, "MyWillowMind")? {
+                set(vm, component, "MyWillowMind", Value::Object(Some(mind)))?;
+            }
+        }
+    } else {
+        for (kind, archetype) in archetypes {
+            let action = match archetype {
+                Some(a) if kind == NodeKind::Action => {
+                    let made = ow_combat::hit::copy_of(vm, a)?;
+                    set(vm, made, "MyWillowPawn", Value::Object(Some(pawn)))?;
+                    set(vm, made, "MyWillowMind", Value::Object(Some(mind)))?;
+                    Some(made)
+                }
+                _ => None,
+            };
+            actions.push(action);
+        }
+    }
     let rest_states = vec![None; actions.len()];
-    Ok(Brain { tree: Tree::new(nodes)?, actions, can_run_if, conditions, rest_states, pawn, mind })
+    Ok(Brain { tree, actions, can_run_if, conditions, rest_states, last_tick_time: None, pawn, mind })
 }
 
 /// The tree's world over the VM ([`TreeWorld`]).
@@ -391,15 +878,57 @@ impl TreeWorld for VmTree<'_> {
 
     fn start(&mut self, node: usize) -> Result<(), VmError> {
         let action = self.action(node)?;
-        set_running(self.vm, self.brain.mind, Some(Running::Changing(action)))?;
-        let result = self.event(node, "Start", vec![]).map(|_| ());
-        set_running(self.vm, self.brain.mind, Some(Running::Action(action)))?;
-        result
+        if self.vm.parity == ParityMode::Off {
+            // Off (section 1.2): clear bDoWorkFinished and set CurrentState before raising Start,
+            // so IsRunning() is true during Start().
+            if has_prop(self.vm, action, "bDoWorkFinished")? {
+                let (p, _) = read_bool(self.vm, action, "bDoWorkFinished", "StartState")?;
+                self.vm.space.write(action, PropAddr::scalar(p), Value::Bool(false))?;
+            }
+            set_running(self.vm, self.brain.mind, Some(Running::Action(action)))?;
+            sync_current_state_dummy(self.vm, self.brain.mind, 1)?;
+            self.event(node, "Start", vec![]).map(|_| ())
+        } else {
+            set_running(self.vm, self.brain.mind, Some(Running::Changing(action)))?;
+            let result = self.event(node, "Start", vec![]).map(|_| ());
+            set_running(self.vm, self.brain.mind, Some(Running::Action(action)))?;
+            result
+        }
     }
 
     fn stop(&mut self, node: usize, _failed: bool) -> Result<(), VmError> {
         let action = self.action(node)?;
         let service = brains(self.vm)?;
+        if self.vm.parity == ParityMode::Off {
+            // Off (section 1.3): clear CurrentState before calling Stop (so IsRunning() is false during Stop).
+            set_running(self.vm, self.brain.mind, None)?;
+            sync_current_state_dummy(self.vm, self.brain.mind, 0)?;
+            let result = (|| {
+                self.event(node, "Stop", vec![])?;
+                if owner_is_live(self.vm, self.brain.mind)? {
+                    if has_prop(self.vm, action, "bInitialized")?
+                        && read_bool(self.vm, action, "bInitialized", "StopState")?.1
+                        && has_prop(self.vm, action, "bInAtomicSection")?
+                    {
+                        let (p, _) = read_bool(self.vm, action, "bInAtomicSection", "StopState")?;
+                        self.vm.space.write(action, PropAddr::scalar(p), Value::Bool(false))?;
+                    }
+                    goto_state_auto(self.vm, action)?;
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                // Keep adapter bookkeeping in sync with tree.current when Stop errored.
+                let _ = sync_current_state_dummy(self.vm, self.brain.mind, 1);
+                match borrow(&service) {
+                    Ok(mut s) => {
+                        s.running.insert(self.brain.mind, Running::Action(action));
+                    }
+                    Err(e) => return result.and(Err(e)),
+                }
+            }
+            return result;
+        }
         set_running(self.vm, self.brain.mind, Some(Running::Changing(action)))?;
         let result = (|| {
             self.event(node, "Stop", vec![])?;
@@ -438,9 +967,16 @@ impl TreeWorld for VmTree<'_> {
         result
     }
 
-    /// [`LOCK`]: not locked while `bInAtomicSection` is clear; `NotYet` while it is set.
+    /// Periodic update locked check: in Off, `bInitialized && bInAtomicSection` (section 1.4, UNVERIFIED);
+    /// under Reference, unchanged (`NotYet` when `bInAtomicSection` is set).
     fn locked(&mut self, node: usize) -> Result<bool, VmError> {
         let action = self.action(node)?;
+        if self.vm.parity == ParityMode::Off {
+            resident(self.vm, action)?;
+            let (_, init) = read_bool(self.vm, action, "bInitialized", "AIComponent.locked")?;
+            let (_, atomic) = read_bool(self.vm, action, "bInAtomicSection", "AIComponent.locked")?;
+            return Ok(init && atomic);
+        }
         match get(self.vm, action, "bInAtomicSection")? {
             Some(v) if !truth(self.vm, &v) => Ok(false),
             Some(_) => Err(NotYet::not_read(
@@ -571,16 +1107,110 @@ fn apply_finishes(vm: &mut Vm, brain: &mut Brain, now: f32, changes: &mut Vec<Ch
     }
 }
 
+/// Keeps `AIComponent.CurrentState.Dummy` in sync with `Brains.running` in Off when `CurrentState.Dummy` is declared.
+fn sync_current_state_dummy(vm: &mut Vm, mind: ObjRef, dummy: i32) -> Result<(), VmError> {
+    let Some((_, Some(comp))) = read_opt_obj(vm, mind, "AIComponent", "StartState")? else {
+        return Ok(());
+    };
+    if !has_prop(vm, comp, "CurrentState")? {
+        return Ok(());
+    }
+    if let Ok((p, _, mut st)) = read_struct(vm, comp, "CurrentState", "StartState")
+        && struct_int(vm, &st, "Dummy", "StartState").is_ok()
+    {
+        set_field(vm, &mut st, "Dummy", Value::Int(dummy));
+        vm.space.write(comp, PropAddr::scalar(p), st)?;
+    }
+    Ok(())
+}
+
+/// Whether `mind`'s component `Owner` (or `mind` itself when `Owner` is not declared on a toy component)
+/// is set and neither `bDeleteMe` nor destroyed (section 1.3 step 3, UNVERIFIED).
+fn owner_is_live(vm: &Vm, mind: ObjRef) -> Result<bool, VmError> {
+    let owner = match read_opt_obj(vm, mind, "AIComponent", "StopState")? {
+        Some((_, Some(comp))) => match read_opt_obj(vm, comp, "Owner", "StopState")? {
+            Some((_, o)) => o,
+            None => Some(mind),
+        },
+        _ => Some(mind),
+    };
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let obj = vm.space.heap.get(owner)?;
+    if obj.destroyed {
+        return Ok(false);
+    }
+    if let Some((_, true)) = read_opt_bool(vm, owner, "bDeleteMe", "StopState")? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Calls `action.GotoState('Auto', '', false, false)` through the VM state machine in Off (section 1.3, UNVERIFIED).
+fn goto_state_auto(vm: &mut Vm, action: ObjRef) -> Result<(), VmError> {
+    if let Some(f) = vm.find_function_if_any("Core.Object.GotoState")?
+        && vm.is_bound(f)
+    {
+        let auto_name = vm.space.names.intern("Auto");
+        vm.call(
+            f,
+            Some(action),
+            vec![
+                Value::Name(auto_name),
+                Value::Name(NameId::NONE),
+                Value::Bool(false),
+                Value::Bool(false),
+            ],
+        )?;
+        return Ok(());
+    }
+    // Minimal synthetic fixtures without Core.Object.GotoState / state exports: clear active state to None.
+    vm.space.heap.get_mut(action)?.state = None;
+    Ok(())
+}
+
 /// One AI tick of `mind` at the VM's world time (module documentation).
 pub fn tick_brain(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjRef) -> Result<BrainReport, VmError> {
+    tick_brain_inner(vm, host, mind, globals, None)
+}
+
+/// One AI tick of `mind` with an explicit raw `delta` (seconds) for Off's tree-action state step
+/// (section 2.3, UNVERIFIED).
+pub fn tick_brain_with_delta(
+    vm: &mut Vm,
+    host: &mut dyn Host,
+    mind: ObjRef,
+    globals: ObjRef,
+    delta: f32,
+) -> Result<BrainReport, VmError> {
+    if !delta.is_finite() || delta < 0.0 {
+        return Err(bad("tick_brain_with_delta", format!("delta must be finite and non-negative, got {delta}")));
+    }
+    tick_brain_inner(vm, host, mind, globals, Some(delta))
+}
+
+fn tick_brain_inner(
+    vm: &mut Vm,
+    host: &mut dyn Host,
+    mind: ObjRef,
+    globals: ObjRef,
+    explicit_delta: Option<f32>,
+) -> Result<BrainReport, VmError> {
     // In flight while built or ticked: script callbacks see that the mind has a brain (review r3 of #429).
     borrow(&brains(vm)?)?.in_flight.insert(mind);
-    let result = tick_brain_held(vm, host, mind, globals);
+    let result = tick_brain_held(vm, host, mind, globals, explicit_delta);
     borrow(&brains(vm)?)?.in_flight.remove(&mind);
     result
 }
 
-fn tick_brain_held(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjRef) -> Result<BrainReport, VmError> {
+fn tick_brain_held(
+    vm: &mut Vm,
+    host: &mut dyn Host,
+    mind: ObjRef,
+    globals: ObjRef,
+    explicit_delta: Option<f32>,
+) -> Result<BrainReport, VmError> {
     let mut report = BrainReport::default();
     let now = vm.clock.time_seconds();
     let mut brain = match take(vm, mind)? {
@@ -609,7 +1239,12 @@ fn tick_brain_held(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjR
             }
         }
     };
-    let result = tick_with(vm, host, mind, globals, now, &mut brain, &mut report);
+    let delta = explicit_delta.unwrap_or_else(|| {
+        let d = brain.last_tick_time.map_or(now.max(0.0), |prev| (now - prev).max(0.0));
+        if d.is_finite() { d } else { 0.0 }
+    });
+    let result = tick_with(vm, host, mind, globals, now, delta, &mut brain, &mut report);
+    brain.last_tick_time = Some(now);
     put(vm, mind, brain)?;
     result.map(|()| report)
 }
@@ -650,21 +1285,43 @@ fn set_running(vm: &mut Vm, mind: ObjRef, what: Option<Running>) -> Result<(), V
     Ok(())
 }
 
+/// Evaluates `OnHold()` for `mind`'s component during `tick_with` in Off (includes hard-attached parent holds
+/// when the component is a full `WillowAIComponent` declaring `Owner` and `CurrentTarget`).
+fn component_on_hold_off(vm: &Vm, mind: ObjRef) -> Result<bool, VmError> {
+    if let Some((_, Some(comp))) = read_opt_obj(vm, mind, "AIComponent", "AIComponent.Tick")?
+        && is_a(vm, comp, "WillowGame.WillowAIComponent")?
+        && has_prop(vm, comp, "Owner")?
+        && has_prop(vm, comp, "CurrentTarget")?
+    {
+        return willow_on_hold_eval(vm, comp, 0, &mut Vec::new());
+    }
+    Ok(state(vm, mind).is_some_and(|s| s.on_hold))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tick_with(
     vm: &mut Vm,
     host: &mut dyn Host,
     mind: ObjRef,
     globals: ObjRef,
     now: f32,
+    delta: f32,
     brain: &mut Brain,
     report: &mut BrainReport,
 ) -> Result<(), VmError> {
     report.awareness = tick_mind(vm, host, mind, globals)?;
-    let on_hold = state(vm, mind).is_some_and(|s| s.on_hold);
+    let on_hold = if vm.parity == ParityMode::Off {
+        component_on_hold_off(vm, mind)?
+    } else {
+        state(vm, mind).is_some_and(|s| s.on_hold)
+    };
     if on_hold {
+        // Off (section 1.2): AIComponent.Tick while on hold calls StopState(bFailed = true).
+        // Reference keeps the earlier bFailed = false behavior unchanged.
+        let failed = vm.parity == ParityMode::Off;
         let snapshot = brain.clone();
-        if let Some(leaf) = brain.tree.stop_state(&mut VmTree { vm, brain: &snapshot }, now, false)? {
-            report.changes.push(Change { stopped: Some((leaf, false)), ..Change::default() });
+        if let Some(leaf) = brain.tree.stop_state(&mut VmTree { vm, brain: &snapshot }, now, failed)? {
+            report.changes.push(Change { stopped: Some((leaf, failed)), ..Change::default() });
         }
         return Ok(());
     }
@@ -697,8 +1354,19 @@ fn tick_with(
         && let Some(action) = brain.actions[leaf]
     {
         event(vm, action, "Update", vec![])?;
+        apply_finishes(vm, brain, now, &mut report.changes)?;
+        // Off (section 2.3): UpdateState(DeltaTime) raises Update(), re-checks CurrentState/Action,
+        // then runs the tree-action state step with raw DeltaTime (no StoredDeltaTime, no ParentSequence notice).
+        if vm.parity == ParityMode::Off
+            && brain.tree.current == Some(leaf)
+            && brain.actions[leaf] == Some(action)
+        {
+            super::movement::step_tree_action(vm, action, delta)?;
+            apply_finishes(vm, brain, now, &mut report.changes)?;
+        }
+    } else {
+        apply_finishes(vm, brain, now, &mut report.changes)?;
     }
-    apply_finishes(vm, brain, now, &mut report.changes)?;
     let snapshot = brain.clone();
     let timed = brain.tree.timed_fail_tick(&mut VmTree { vm, brain: &snapshot }, now)?;
     if timed != Change::default() {
@@ -738,24 +1406,260 @@ pub const LATENT_MOVES: [&str; 5] = [
     "WillowGame.WillowActionSequencePawn.WaitForPawnToStop",
 ];
 
-/// `WillowAIComponent`'s replacements of the base hold kind (`NotYet { NotRead }` in Off; decision 2026-11-19-43).
+/// `WillowAIComponent`'s replacements of the base hold kind (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md section 1.1;
+/// Off implements hard-attach parent delegation + `SetLookAtTarget`; Reference keeps the base rule unchanged).
 pub const WILLOW_BASE_KIND: [&str; 3] = [
     "WillowGame.WillowAIComponent.Hold",
     "WillowGame.WillowAIComponent.Release",
     "WillowGame.WillowAIComponent.OnHold",
 ];
 
-fn willow_base_kind(path: &'static str) -> NativeFn {
-    Rc::new(move |_c: &mut NativeCall<'_>| -> Result<Value, VmError> {
-        Err(NotYet::not_read(
-            format!(
-                "{path}: WillowAIComponent replaces the base hold kind, and the replacement is not read \
-                 (NATIVE_AI_HOLDS.md)"
-            ),
-            "docs/verification/NATIVE_AI_HOLDS.md",
+/// Native `InitAI` entry points bound in `ParityMode::Off` when declared.
+pub const INIT_AI_PATHS: [&str; 3] = [
+    "GearboxFramework.AIComponent.InitAI",
+    "WillowGame.WillowAIComponent.InitAI",
+    "WillowGame.WillowAIDenComponent.InitAI",
+];
+
+/// Native `InitSequence` entry points bound in `ParityMode::Off` when declared.
+pub const INIT_SEQUENCE_PATHS: [&str; 2] = [
+    "GearboxFramework.GearboxMind.InitSequence",
+    "WillowGame.WillowMind.InitSequence",
+];
+
+/// `WillowAIPawn.GetParent()` and `WillowPawn.GetParent()` (section 1.1, UNVERIFIED in game), read-only & load-free.
+fn willow_ai_pawn_get_parent(vm: &Vm, pawn: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    resident(vm, pawn)?;
+    if is_a(vm, pawn, "WillowGame.WillowAIPawn")? {
+        // 1. SpawnParent.
+        if let Some((_, Some(sp))) = read_opt_obj(vm, pawn, "SpawnParent", what)? {
+            resident(vm, sp)?;
+            return Ok(Some(sp));
+        }
+        // 2. BodyClass.bOnlyDisplayParentInfoWhileAttached && Base is a WillowPawn.
+        if let Some((_, Some(body_class))) = read_opt_obj(vm, pawn, "BodyClass", what)? {
+            resident(vm, body_class)?;
+            if let Some((_, true)) = read_opt_bool(vm, body_class, "bOnlyDisplayParentInfoWhileAttached", what)?
+                && let Some((_, Some(base))) = read_opt_obj(vm, pawn, "Base", what)?
+            {
+                resident(vm, base)?;
+                if is_a(vm, base, "WillowGame.WillowPawn")? {
+                    return Ok(Some(base));
+                }
+            }
+        }
+    }
+    // 3. Fallback: WillowPawn.GetParent().
+    if let Some((_, Some(veh))) = read_opt_obj(vm, pawn, "DrivenVehicle", what)? {
+        resident(vm, veh)?;
+        return Err(NotYet::not_read(
+            "WillowPawn.GetParent with DrivenVehicle set: vehicle live-driver presence virtuals",
+            RECORD_HOLDS_AND_MOVEMENT,
         )
-        .into())
-    })
+        .into());
+    }
+    if let Some((_, Some(owner))) = read_opt_obj(vm, pawn, "Owner", what)? {
+        resident(vm, owner)?;
+        if is_a(vm, owner, "WillowGame.WillowPawn")? {
+            return Ok(Some(owner));
+        }
+    }
+    Ok(None)
+}
+
+/// Validates a `WillowAIComponent` receiver and its `Holds` element struct (`HoldName`, `Tag`), `Owner`, and
+/// `CurrentTarget` without writing or loading.
+fn preflight_willow_hold_component(
+    vm: &Vm,
+    comp: ObjRef,
+    what: &str,
+) -> Result<(ow_object::ids::PropId, PropKind, Vec<Value>, Option<ObjRef>), VmError> {
+    resident(vm, comp)?;
+    if !is_a(vm, comp, "WillowGame.WillowAIComponent")? {
+        return Err(bad(what, format!("{} is not a WillowAIComponent", path_of(vm, comp))));
+    }
+    let (holds_prop, elem_kind, holds) = read_array(vm, comp, "Holds", what)?;
+    let PropKind::Struct(sid) = elem_kind else {
+        return Err(bad(what, "Holds elements are not a struct".to_string()));
+    };
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad(what, "Holds struct layout missing"))?;
+    let hn_id = vm.space.names.find("HoldName").ok_or_else(|| bad(what, "Holds struct declares no HoldName"))?;
+    let tg_id = vm.space.names.find("Tag").ok_or_else(|| bad(what, "Holds struct declares no Tag"))?;
+    let (_, hn_decl) = layout.field(hn_id).ok_or_else(|| bad(what, "Holds struct declares no HoldName"))?;
+    let (_, tg_decl) = layout.field(tg_id).ok_or_else(|| bad(what, "Holds struct declares no Tag"))?;
+    if !matches!(hn_decl.kind, PropKind::Name) || hn_decl.array_dim != 1 {
+        return Err(bad(what, "Holds.HoldName is not declared as a scalar Name"));
+    }
+    if !matches!(tg_decl.kind, PropKind::Object { .. }) || tg_decl.array_dim != 1 {
+        return Err(bad(what, "Holds.Tag is not declared as a scalar Object"));
+    }
+    let (_, owner) = read_obj(vm, comp, "Owner", what)?;
+    let _ = read_obj(vm, comp, "CurrentTarget", what)?;
+    Ok((holds_prop, elem_kind, holds, owner))
+}
+
+/// `WillowAIComponent.OnHold()` (section 1.1, UNVERIFIED in game): hard-attach parent delegation with cycle/depth
+/// bound `PARENT_DEPTH`, falling back to `!Holds.is_empty()`. Read-only and load-free.
+fn willow_on_hold_eval(vm: &Vm, comp: ObjRef, depth: usize, visited: &mut Vec<ObjRef>) -> Result<bool, VmError> {
+    const WHAT: &str = "WillowAIComponent.OnHold";
+    if depth >= PARENT_DEPTH || visited.contains(&comp) {
+        return Err(bad(WHAT, format!("hard-attach parent chain loops or exceeds depth {PARENT_DEPTH}")));
+    }
+    visited.push(comp);
+    resident(vm, comp)?;
+    if depth == 0 || is_a(vm, comp, "WillowGame.WillowAIComponent")? {
+        let (_, _, holds, owner) = preflight_willow_hold_component(vm, comp, WHAT)?;
+        if let Some(owner_obj) = owner {
+            resident(vm, owner_obj)?;
+            if is_a(vm, owner_obj, "WillowGame.WillowMind")?
+                && let Some(pawn) = read_obj(vm, owner_obj, "MyWillowPawn", WHAT)?.1
+            {
+                resident(vm, pawn)?;
+                let (_, hard_attach) = read_bool(vm, pawn, "bHardAttach", WHAT)?;
+                if hard_attach
+                    && let Some(parent_obj) = willow_ai_pawn_get_parent(vm, pawn, WHAT)?
+                    && is_a(vm, parent_obj, "WillowGame.WillowAIPawn")?
+                {
+                    resident(vm, parent_obj)?;
+                    if let Some(parent_mind) = read_obj(vm, parent_obj, "MyWillowMind", WHAT)?.1 {
+                        resident(vm, parent_mind)?;
+                        if let Some(parent_comp) = read_obj(vm, parent_mind, "AIComponent", WHAT)?.1
+                            && willow_on_hold_eval(vm, parent_comp, depth + 1, visited)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(!holds.is_empty());
+    }
+    // Base AIComponent reached recursively through a parent mind.
+    let (_, _, holds) = read_array(vm, comp, "Holds", WHAT)?;
+    Ok(!holds.is_empty())
+}
+
+/// Preflights `MyWillowPawn.SetLookAtTarget` lookup and parameter schema before `Hold`/`Release` writes `Holds`.
+fn preflight_set_look_at_target(
+    vm: &Vm,
+    owner: Option<ObjRef>,
+    what: &str,
+) -> Result<Option<(ObjRef, ow_object::ids::FuncId, ow_object::ids::StructId)>, VmError> {
+    let Some(owner_obj) = owner else {
+        return Ok(None);
+    };
+    resident(vm, owner_obj)?;
+    if !is_a(vm, owner_obj, "WillowGame.WillowMind")? {
+        return Ok(None);
+    }
+    let Some(pawn) = read_obj(vm, owner_obj, "MyWillowPawn", what)?.1 else {
+        return Ok(None);
+    };
+    resident(vm, pawn)?;
+    let func = find_loaded_method_ro(vm, pawn, "SetLookAtTarget")?
+        .ok_or_else(|| bad(what, format!("{} declares no SetLookAtTarget", path_of(vm, pawn))))?;
+    let decl = vm
+        .function(func)
+        .ok_or_else(|| bad(what, "SetLookAtTarget declaration missing"))?;
+    if decl.params.len() != 2 {
+        return Err(bad(what, format!("SetLookAtTarget declares {} params, expected 2", decl.params.len())));
+    }
+    if !matches!(decl.params[0].kind, PropKind::Object { .. }) || decl.params[0].array_dim != 1 {
+        return Err(bad(what, "SetLookAtTarget param 0 (NewTarget) is not a scalar object"));
+    }
+    let PropKind::Struct(vec_sid) = decl.params[1].kind else {
+        return Err(bad(what, "SetLookAtTarget param 1 (NewOffset) is not a struct"));
+    };
+    if decl.params[1].array_dim != 1 {
+        return Err(bad(what, "SetLookAtTarget param 1 (NewOffset) is not scalar"));
+    }
+    Ok(Some((pawn, func, vec_sid)))
+}
+
+fn n_willow_on_hold(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c)?;
+    let on = willow_on_hold_eval(c.vm, me, 0, &mut Vec::new())?;
+    Ok(Value::Bool(on))
+}
+
+fn n_willow_hold_or_release(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
+    let what = if add { "WillowAIComponent.Hold" } else { "WillowAIComponent.Release" };
+    let me = this(c)?;
+    let (holds_prop, elem_kind, mut items, owner) = preflight_willow_hold_component(c.vm, me, what)?;
+    let name = match c.arg(0)? {
+        Value::Name(n) => Value::Name(*n),
+        other => return Err(bad(what, format!("HoldName holds {}, not a Name", other.kind_name()))),
+    };
+    let tag = match c.arg(1)? {
+        Value::Object(o) => *o,
+        Value::None => None,
+        other => return Err(bad(what, format!("Tag holds {}, not an Object", other.kind_name()))),
+    };
+    // Preflight OnHold parent chain AND SetLookAtTarget lookup BEFORE mutating Holds.
+    let _ = willow_on_hold_eval(c.vm, me, 0, &mut Vec::new())?;
+    let look_at = preflight_set_look_at_target(c.vm, owner, what)?;
+
+    // --- Commit phase ---
+    let entry = marks(c.vm);
+    let same = |vm: &Vm, v: &Value| {
+        field(vm, v, "HoldName").as_ref() == Some(&name) && object_of(field(vm, v, "Tag")) == tag
+    };
+    let at = items.iter().position(|v| same(c.vm, v));
+    if add {
+        if tag.is_some() && at.is_none() {
+            let mut item = c.vm.space.classes.default_value(&elem_kind).map_err(ow_object::heap::HeapError::from)?;
+            set_field(c.vm, &mut item, "HoldName", name);
+            set_field(c.vm, &mut item, "Tag", Value::Object(tag));
+            items.push(item);
+            c.vm.space.write(me, PropAddr::scalar(holds_prop), Value::Array(Rc::new(items)))?;
+        }
+    } else if let Some(i) = at {
+        items.remove(i);
+        c.vm.space.write(me, PropAddr::scalar(holds_prop), Value::Array(Rc::new(items)))?;
+    }
+
+    // Step 2: evaluate OnHold() virtually (runs even when step 1 made no change).
+    let on = willow_on_hold_eval(c.vm, me, 0, &mut Vec::new()).map_err(|e| map_partial_writes(c.vm, entry, e))?;
+
+    // Step 3: dispatch SetLookAtTarget through the VM on the matching polarity.
+    let dispatch = if add { on } else { !on };
+    if dispatch && let Some((pawn, func, vec_sid)) = look_at {
+        let target = if add { None } else { read_obj(c.vm, me, "CurrentTarget", what)?.1 };
+        let mut zero_vec = c
+            .vm
+            .space
+            .classes
+            .default_value(&PropKind::Struct(vec_sid))
+            .map_err(ow_object::heap::HeapError::from)?;
+        for axis in ["X", "Y", "Z"] {
+            set_field(c.vm, &mut zero_vec, axis, Value::Float(0.0));
+        }
+        c.vm
+            .call(func, Some(pawn), vec![Value::Object(target), zero_vec])
+            .map_err(|e| map_partial_writes(c.vm, entry, e))?;
+    }
+    Ok(Value::None)
+}
+
+fn n_init_ai(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c)?;
+    init_ai(c.vm, me)?;
+    Ok(Value::None)
+}
+
+fn n_init_sequence(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c)?;
+    let seq = match c.arg(0)? {
+        Value::Object(Some(o)) => *o,
+        Value::Object(None) | Value::None => return Ok(Value::None),
+        other => return Err(bad("InitSequence", format!("arg 0 holds {}, not an object", other.kind_name()))),
+    };
+    init_sequence(c.vm, me, seq)?;
+    Ok(Value::None)
 }
 
 /// Binds the actions' natives the VM declares (module documentation, "What the actions reach").
@@ -784,13 +1688,18 @@ impl NativePack for Pack {
         bind(vm, FINISH, Rc::new(n_finish))?;
         register_activate_event(vm)?;
         bind(vm, TRIGGER_BEHAVIOR, Rc::new(n_trigger_behavior))?;
-        // The Willow component's own Hold, Release and OnHold (other native keys): in Off `NotYet { NotRead }`, because
-        // the note's second reading (NATIVE_AI_HOLDS.md, read 2026-11-19; decision 2026-11-19-43) found that
-        // `WillowAIComponent` replaces the base kind and the replacement was not read. Reference keeps the base rule
-        // these had before (module documentation; Willow's OnHold extra case is not decoded: UNVERIFIED).
+        // The Willow component's own Hold, Release and OnHold (other native keys):
+        // in Off, hard-attach parent delegation + SetLookAtTarget (section 1.1, UNVERIFIED in game);
+        // under Reference, unchanged (keeps the base rule below).
         if vm.parity == ParityMode::Off {
-            for path in WILLOW_BASE_KIND {
-                bind(vm, path, willow_base_kind(path))?;
+            bind(vm, WILLOW_BASE_KIND[0], Rc::new(|c| n_willow_hold_or_release(c, true)))?;
+            bind(vm, WILLOW_BASE_KIND[1], Rc::new(|c| n_willow_hold_or_release(c, false)))?;
+            bind(vm, WILLOW_BASE_KIND[2], Rc::new(n_willow_on_hold))?;
+            for path in INIT_AI_PATHS {
+                bind(vm, path, Rc::new(n_init_ai))?;
+            }
+            for path in INIT_SEQUENCE_PATHS {
+                bind(vm, path, Rc::new(n_init_sequence))?;
             }
         }
         for (list, path) in [
@@ -863,24 +1772,8 @@ impl NativePack for Pack {
     }
 }
 
-/// `bInitialized` of an action, `NotYet` when it is not set ([`LOCK`]: who sets it is not read).
-fn initialized(c: &mut NativeCall<'_>, action: ObjRef, what: &str) -> Result<(), VmError> {
-    let set = get(c.vm, action, "bInitialized")?.is_some_and(|v| truth(c.vm, &v));
-    if set {
-        return Ok(());
-    }
-    Err(NotYet::not_read(
-        format!(
-            "{what} on {}, whose bInitialized is not set: who sets it when the AI creates its actions is not read \
-             (this port never sets it)",
-            ow_combat::hit::access::class_name(c.vm, action)
-        ),
-        RECORD_ACTIONS,
-    )
-    .into())
-}
-
-// ActionSequence.StartAtomic (Some(true)), StopAtomic (Some(false)), IsAtomic (None) ([`LOCK`]).
+// ActionSequence.StartAtomic (Some(true)), StopAtomic (Some(false)), IsAtomic (None) (section 1.2, UNVERIFIED).
+// On an uninitialized action (`bInitialized == false`), StartAtomic/StopAtomic are no-ops and IsAtomic returns false.
 fn n_atomic(c: &mut NativeCall<'_>, write: Option<bool>) -> Result<Value, VmError> {
     let action = this(c)?;
     let what = match write {
@@ -888,90 +1781,100 @@ fn n_atomic(c: &mut NativeCall<'_>, write: Option<bool>) -> Result<Value, VmErro
         Some(false) => "StopAtomic",
         None => "IsAtomic",
     };
-    initialized(c, action, what)?;
+    resident(c.vm, action)?;
+    let (_, init) = read_bool(c.vm, action, "bInitialized", what)?;
+    let (atomic_prop, atomic_val) = read_bool(c.vm, action, "bInAtomicSection", what)?;
+    if !init {
+        return Ok(if write.is_some() { Value::None } else { Value::Bool(false) });
+    }
     match write {
         Some(on) => {
-            if !set(c.vm, action, "bInAtomicSection", Value::Bool(on))? {
-                return Err(error(format!("{what}: the action's class has no bInAtomicSection")));
-            }
+            c.vm.space.write(action, PropAddr::scalar(atomic_prop), Value::Bool(on))?;
             Ok(Value::None)
         }
-        None => Ok(Value::Bool(get(c.vm, action, "bInAtomicSection")?.is_some_and(|v| truth(c.vm, &v)))),
+        None => Ok(Value::Bool(atomic_val)),
     }
 }
 
-// ActionSequence.IsRunning ([`LOCK`]).
+// ActionSequence.IsRunning (section 1.2, UNVERIFIED): true iff `action.AI` is set and that AI's
+// AIComponent has a non-None `CurrentState` whose `Action == action`.
 fn n_is_running(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "ActionSequence.IsRunning";
     let action = this(c)?;
-    let service = c.vm.service::<Brains>().ok_or_else(|| -> VmError {
-        NotYet::not_read("IsRunning: no brains service represents the action's ownership or AI setup", RECORD_ACTIONS)
-            .into()
-    })?;
-    let owner = {
-        let s = borrow(&service)?;
-        s.owners.get(&action).copied()
+    resident(c.vm, action)?;
+    let (_, _, ai) = read_obj_or_iface(c.vm, action, "AI", WHAT)?;
+    let Some(ai_obj) = ai else {
+        return Ok(Value::Bool(false));
     };
-    if owner.is_none() {
-        let ai = match get(c.vm, action, "AI")? {
-            Some(Value::Interface(o)) | Some(Value::Object(o)) => o,
-            _ => None,
-        };
-        if ai.is_none() {
-            return Ok(Value::Bool(false));
+    resident(c.vm, ai_obj)?;
+    if let Some(service) = c.vm.service::<Brains>() {
+        let s = borrow(&service)?;
+        if s.brains.contains_key(&ai_obj) || s.in_flight.contains(&ai_obj) {
+            return Ok(Value::Bool(matches!(s.running.get(&ai_obj), Some(Running::Action(a)) if *a == action)));
         }
-        return Err(NotYet::not_read(
-            "IsRunning on an action this port's brains did not make, whose AI is set (its tree is not known here)",
-            RECORD_ACTIONS,
-        )
-        .into());
     }
-    Err(NotYet::not_read(
-        "IsRunning on an owned action: its AI interface/component/current-state setup is not represented; \
-         Rust tree ownership does not establish that setup",
-        RECORD_ACTIONS,
-    )
-    .into())
+    // No built/in-flight brain for `ai_obj`: check its AIComponent if declared.
+    if let Some((_, Some(comp))) = read_opt_obj(c.vm, ai_obj, "AIComponent", WHAT)? {
+        resident(c.vm, comp)?;
+        if has_prop(c.vm, comp, "CurrentState")? {
+            let (_, _, st) = read_struct(c.vm, comp, "CurrentState", WHAT)?;
+            let ptr = struct_int(c.vm, &st, "Dummy", WHAT)?;
+            if ptr != 0 {
+                return Err(NotYet::not_read(
+                    "ActionSequence.IsRunning: non-zero CurrentState pointer without a represented Brain",
+                    RECORD_HOLDS_AND_MOVEMENT,
+                )
+                .into());
+            }
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
-// ActionSequence.IsActionReadyToFinish ([`LOCK`]).
+// ActionSequence.IsActionReadyToFinish (section 1.5, UNVERIFIED): shared identically by all 13 native
+// ActionSequence subclasses. Checks `StateFrame.Code == None` up `ParentSequence`.
 fn n_ready_to_finish(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let action = this(c)?;
-    ready_to_finish(c.vm, action, &mut ow_vm::states::latent_pending).map(Value::Bool)
+    ready_to_finish(c.vm, action, &mut ow_vm::states::has_state_code).map(Value::Bool)
 }
 
-/// [`LOCK`]'s `IsActionReadyToFinish` rule up the `ParentSequence` chain, with `pending` the "latent action pending in
-/// its state frame" question (a parameter so the tests can answer it without running state code).
+/// `IsActionReadyToFinish` rule up the `ParentSequence` chain (section 1.5, UNVERIFIED):
+/// `has_code` checks whether `StateFrame.Code != None` (true both while stepping and while paused at a latent wait,
+/// false once state code has run out or been cleared). Refuses an uninitialized action with no state frame rather
+/// than inventing an answer.
 fn ready_to_finish(
     vm: &mut Vm,
     action: ObjRef,
-    pending: &mut dyn FnMut(&mut Vm, ObjRef) -> Result<bool, VmError>,
+    has_code: &mut dyn FnMut(&mut Vm, ObjRef) -> Result<bool, VmError>,
 ) -> Result<bool, VmError> {
+    const WHAT: &str = "ActionSequence.IsActionReadyToFinish";
     let mut at = action;
     let mut seen = Vec::new();
     loop {
-        if ow_combat::hit::access::is_a(vm, at, ACTION_SEQUENCE_PAWN)? {
-            return Err(NotYet::not_read(
-                format!(
-                    "IsActionReadyToFinish on {}: the {ACTION_SEQUENCE_PAWN} override is not read",
-                    ow_combat::hit::access::class_name(vm, at)
-                ),
-                RECORD_ACTIONS,
-            )
-            .into());
-        }
-        if pending(vm, at)? {
+        resident(vm, at)?;
+        let (_, init) = read_bool(vm, at, "bInitialized", WHAT)?;
+        let (_, parent) = read_obj(vm, at, "ParentSequence", WHAT)?;
+        if has_code(vm, at)? {
             return Ok(false);
         }
+        // Native dereferences StateFrame without a null check: refuse when neither initialized nor in a state.
+        if !init && vm.space.heap.get(at)?.state.is_none() {
+            return Err(bad(
+                WHAT,
+                format!("{} has no initialized StateFrame (bInitialized is clear and no active state)", path_of(vm, at)),
+            ));
+        }
         seen.push(at);
-        match object(vm, at, "ParentSequence")? {
+        match parent {
             None => return Ok(true),
-            Some(parent) => {
-                if seen.contains(&parent) || seen.len() >= PARENT_DEPTH {
-                    return Err(error(format!(
-                        "IsActionReadyToFinish: the ParentSequence chain loops or is deeper than {PARENT_DEPTH}"
-                    )));
+            Some(parent_obj) => {
+                if seen.contains(&parent_obj) || seen.len() >= PARENT_DEPTH {
+                    return Err(bad(
+                        WHAT,
+                        format!("the ParentSequence chain loops or is deeper than {PARENT_DEPTH}"),
+                    ));
                 }
-                at = parent;
+                at = parent_obj;
             }
         }
     }
@@ -1011,93 +1914,93 @@ pub const ACTIVATE_EVENT: &str = "GearboxFramework.AIComponent.ActivateEvent";
 /// The analyst note of [`ACTIVATE_EVENT`].
 pub const RECORD_SLICE_STOPS: &str = "docs/verification/NATIVE_SLICE_OFF_STOPS.md";
 
-/// The note's rule, in order:
-/// - the component's `AI` interface or its `AIDef` unset: nothing happens, the answer is false;
-/// - a running node (`CurrentState` set): the running action gets the event first through a routine the note did not
-///   open;
-/// - otherwise every `AIDef.NodeList` node whose `Action` is set gets the script event `ActivateEvent(EventName)`, in
-///   list order;
-/// - the answer is always false.
-///
-/// What Off answers itself is only the case with no recipient: `AI` or `AIDef` unset with no brain for this
-/// component, or a list with no `Action` set, answers false. Every other case is `NotYet { NotRead }`:
-/// - a running node: the running action's first delivery (the note's "Not read" item);
-/// - a brain part 2 built for this component (found through `AI`, or through its mind's `AIComponent` while `AI` is
-///   still unset; kept, or in flight while `tick_brain` builds or ticks it), running or not, or any set `Action` (reviews r1 and r2 of #429): the note leaves open which objects
-///   the game's list holds, per-AI copies or the archetypes. The Rust `AIDef` is the shared package definition, part
-///   2's brain keeps its own copies, and who owns a copy does not say which AI the game delivers to, so no receiver is
-///   picked until that is read.
-///
-/// So Off delivers nothing. That also keeps the event all-or-nothing: no handler runs, so none can write state before
-/// a later one fails. Every field is read and its kind checked before any answer; a component, definition or node
-/// without a field read, or with a field of the wrong kind, is bad data, never a default.
+/// `AIComponent.ActivateEvent(EventName)` in `ParityMode::Off` (section 1.6, UNVERIFIED in game):
+/// 1. Returns false immediately unless `AI` is bound and `AIDef` is set.
+/// 2. Operates directly on the per-AI `AIComponent.AIDef.NodeList`.
+/// 3. If `CurrentState` is set and `CurrentState.Action` is non-None, delivers `ActivateEvent(EventName)`
+///    to `CurrentState.Action` first (no extra native side effects).
+/// 4. Walks `AIDef.NodeList` in index order and delivers `ActivateEvent(EventName)` to every remaining node
+///    whose `Action` is non-None.
+/// 5. Always returns false.
 fn n_activate_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const PER_AI_COPIES: &str = "AIComponent.ActivateEvent: which objects AIDef.NodeList holds, per-AI copies or the                                  archetypes, and so which AI receives the event (the note's open item \"which                                  objects the game's list holds\"); the Rust AIDef is the shared definition and part                                  2's brain keeps its own per-AI copies";
+    const UNIT: &str = "AIComponent.ActivateEvent";
     let me = this(c)?;
+    let event_name = match c.arg(0)? {
+        Value::Name(n) => *n,
+        other => return Err(bad(UNIT, format!("EventName holds {}, not a Name", other.kind_name()))),
+    };
     let vm = &mut *c.vm;
-    let unit = "AIComponent.ActivateEvent";
-    let required = |vm: &mut Vm, o: ObjRef, f: &str| -> Result<Value, VmError> {
-        get(vm, o, f)?.ok_or_else(|| {
-            error(format!("{unit}: {} declares no {f}", ow_combat::hit::access::class_name(vm, o)))
-        })
-    };
-    let ai = match required(vm, me, "AI")? {
-        Value::Interface(o) | Value::Object(o) => o,
-        other => return Err(error(format!("{unit}: AI holds {}, not an interface", other.kind_name()))),
-    };
-    let definition = match required(vm, me, "AIDef")? {
-        Value::Object(o) => o,
-        other => return Err(error(format!("{unit}: AIDef holds {}, not an object", other.kind_name()))),
-    };
-    // A brain part 2 built for this component, even while the component's `AI` is not filled in (review r2), and
-    // also while `tick_brain` is building or ticking it (review r3). This is the port's own gap: the game's rule for a
-    // truly unset `AI` is the next step's false.
-    let mut has_brain = false;
-    for mind in minds_with_brains(vm)? {
-        if Some(mind) == ai || object(vm, mind, "AIComponent")? == Some(me) {
-            has_brain = true;
-            break;
-        }
-    }
-    if has_brain {
-        return Err(NotYet::not_read(PER_AI_COPIES, RECORD_SLICE_STOPS).into());
-    }
-    // The note: the native "does nothing unless the component's `AI` interface and its `AIDef` are both set". So with
-    // either unset (and no brain of the port's for this component, above) the answer is false without reading the
-    // definition, its `NodeList` or `CurrentState`: that is the game's rule, not a skipped check (review r3 ruling).
-    let (Some(_), Some(definition)) = (ai, definition) else {
+    resident(vm, me)?;
+    let (_, _, ai) = read_obj_or_iface(vm, me, "AI", UNIT)?;
+    let (_, definition) = read_obj(vm, me, "AIDef", UNIT)?;
+    let (Some(ai_obj), Some(definition)) = (ai, definition) else {
         return Ok(Value::Bool(false));
     };
-    // The running node: the component's own pointer.
-    let state = required(vm, me, "CurrentState")?;
-    let pointer = match field(vm, &state, "Dummy") {
-        Some(Value::Int(p)) => p,
-        Some(other) => return Err(error(format!("{unit}: CurrentState.Dummy holds {}, not an int", other.kind_name()))),
-        None => return Err(error(format!("{unit}: the component's CurrentState declares no Dummy"))),
+    resident(vm, ai_obj)?;
+    resident(vm, definition)?;
+
+    // Validate CurrentState pointer struct.
+    let (_, _, st) = read_struct(vm, me, "CurrentState", UNIT)?;
+    let pointer = struct_int(vm, &st, "Dummy", UNIT)?;
+
+    // Identify running action (if tracked by Brains for `ai_obj`).
+    let running_action = match vm.service::<Brains>() {
+        Some(svc) => {
+            let s = borrow(&svc)?;
+            match s.running.get(&ai_obj) {
+                Some(Running::Action(a)) => Some(*a),
+                _ => None,
+            }
+        }
+        None => None,
     };
-    if pointer != 0 {
-        return Err(NotYet::not_read(
-            "AIComponent.ActivateEvent with a running node: the running action's first delivery (the note's              \"What the running action's first delivery in ActivateEvent does beyond the event\")",
-            RECORD_SLICE_STOPS,
-        )
-        .into());
+    if running_action.is_none() && pointer != 0 {
+        return Err(bad(
+            UNIT,
+            "CurrentState.Dummy is non-zero without a represented running action".to_string(),
+        ));
     }
-    // Read and check every node.
-    let nodes = match required(vm, definition, "NodeList")? {
-        Value::Array(nodes) => nodes,
-        other => return Err(error(format!("{unit}: AIDef.NodeList holds {}, not an array", other.kind_name()))),
-    };
-    let mut recipients = 0usize;
-    for node in nodes.iter() {
-        match field(vm, node, "Action") {
-            Some(Value::Object(Some(_))) => recipients += 1,
-            Some(Value::Object(None)) => {}
-            Some(other) => return Err(error(format!("{unit}: a node's Action holds {}", other.kind_name()))),
-            None => return Err(error(format!("{unit}: the AIDef's nodes declare no Action"))),
+
+    // Validate NodeList and collect per-AI recipients in delivery order (running action first, then remaining).
+    let (_, _, nodes) = read_array(vm, definition, "NodeList", UNIT)?;
+    let mut list_actions: Vec<ObjRef> = Vec::new();
+    for node in &nodes {
+        if let Some(a) = struct_obj(vm, node, "Action", UNIT)? {
+            list_actions.push(a);
         }
     }
-    if recipients > 0 {
-        return Err(NotYet::not_read(PER_AI_COPIES, RECORD_SLICE_STOPS).into());
+
+    let mut order: Vec<ObjRef> = Vec::with_capacity(list_actions.len() + 1);
+    if let Some(running) = running_action {
+        order.push(running);
+    }
+    for a in list_actions {
+        if Some(a) != running_action {
+            order.push(a);
+        }
+    }
+
+    // Preflight EVERY recipient (residency + loaded ActivateEvent with 1 param) BEFORE calling any handler.
+    let mut deliveries: Vec<(ObjRef, ow_object::ids::FuncId)> = Vec::with_capacity(order.len());
+    for a in order {
+        resident(vm, a)?;
+        let f = find_loaded_method_ro(vm, a, "ActivateEvent")?
+            .ok_or_else(|| bad(UNIT, format!("{} declares no ActivateEvent", path_of(vm, a))))?;
+        let declared = vm.function(f).map_or(0, |d| d.params.len());
+        if declared != 1 {
+            return Err(bad(
+                UNIT,
+                format!("{}.ActivateEvent declares {declared} params, expected 1", path_of(vm, a)),
+            ));
+        }
+        deliveries.push((a, f));
+    }
+
+    // Deliver in order; any NotYet after a prior handler wrote gets the partial-writes prefix.
+    let entry = marks(vm);
+    for (a, f) in deliveries {
+        vm.call(f, Some(a), vec![Value::Name(event_name)])
+            .map_err(|e| map_partial_writes(vm, entry, e))?;
     }
     Ok(Value::Bool(false))
 }
@@ -1121,10 +2024,14 @@ fn arg_name(c: &NativeCall<'_>, i: usize) -> Result<Option<ow_object::ids::NameI
     })
 }
 
-// ActionSequence.Finish(optional bool bFailed): queued (module documentation).
+// ActionSequence.Finish(optional bool bFailed): queued (module documentation); in Off also sets bDoWorkFinished = true.
 fn n_finish(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let action = this(c)?;
     let failed = c.arg_count() > 0 && c.has(0) && truth(c.vm, c.arg(0)?);
+    if c.vm.parity == ParityMode::Off && has_prop(c.vm, action, "bDoWorkFinished")? {
+        let (p, _) = read_bool(c.vm, action, "bDoWorkFinished", "ActionSequence.Finish")?;
+        c.vm.space.write(action, PropAddr::scalar(p), Value::Bool(true))?;
+    }
     let b = brains(c.vm)?;
     borrow(&b)?.finishes.push((action, failed));
     Ok(Value::None)
