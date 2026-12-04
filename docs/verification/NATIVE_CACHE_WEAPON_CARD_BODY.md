@@ -9,7 +9,7 @@ companion to NATIVE_CACHE_WEAPON_CARD.md (decision 2026-11-19-96), whose section
 - **No live session** was run. **Every rule is UNVERIFIED in the running game.**
 
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
-section 5 (decision `2026-12-04-NNN`) settles all four `WillowWeapon` classes, the exact status-effect presentation
+section 5 (decision `2026-12-04-42`) settles all four `WillowWeapon` classes, the exact status-effect presentation
 class path, and `VISIT` (closing all legal visited definition classes).
 
 **Clean room.** This lane implements nothing. A fresh implementer codes the Off answers from this note and

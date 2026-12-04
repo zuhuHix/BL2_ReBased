@@ -13,7 +13,7 @@ There is no bl-sdk session and no recorded live evidence on these steps. Raw out
 listing structure. **Every rule here is UNVERIFIED** in the running game.
 
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
-section 5 (decision `2026-12-04-NNN`) settles `UNORDERED`, `REMAP_CONTEXT`, `RANGE`, `PRECISION`, and `CUTOFF`, and
+section 5 (decision `2026-12-04-42`) settles `UNORDERED`, `REMAP_CONTEXT`, `RANGE`, `PRECISION`, and `CUTOFF`, and
 **corrects** three hypotheses in this note: the remap default context is `WorldInfo.GRI` (not the first local player's
 controller), display rounding arithmetic is single precision (not double), and the unstable sort's left cursor skips
 NaN priorities rather than stopping at them.

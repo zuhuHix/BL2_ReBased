@@ -350,8 +350,8 @@ Instruction-level inspection of the card sort and threshold filter corrects `NAT
 - **Threshold filter:** an entry is skipped only when `0.0001 > double(priority)` (strictly ordered). Consequently, a
   **NaN priority passes the filter** in the native executable and is appended to the card.
 
-Whether `ParityMode::Off` reproduces this exact NaN behaviour or retains `UNORDERED` as a port restriction is submitted
-is settled by approved Hub ruling R3 (section 9): Off matches native.
+Whether `ParityMode::Off` reproduces this exact NaN behaviour or retains `UNORDERED` as a port restriction is settled
+by approved Hub ruling R3 (section 9): Off matches native.
 
 ### 5.4 `REMAP_CONTEXT`: exact default context and remap arithmetic
 

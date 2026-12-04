@@ -10,7 +10,7 @@ addresses, offsets or listing structure is reproduced here. Field names come fro
 section lists the live observations that would confirm the rest.
 
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
-section 4 (decision `2026-12-04-NNN`) settles `RecomputeNormalizedDamageValues` with `WeaponTypeDefinition == None`
+section 4 (decision `2026-12-04-42`) settles `RecomputeNormalizedDamageValues` with `WeaponTypeDefinition == None`
 (unguarded null dereference), confirms zero attribute-change notifications, and records the exact single-accumulation
 / double-final stack combine precision.
 

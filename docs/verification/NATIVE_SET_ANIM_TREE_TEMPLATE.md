@@ -14,7 +14,7 @@ the end would confirm them. This lane does not implement them: a fresh implement
 alone.
 
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
-section 6 (decision `2026-12-04-NNN`) settles every unread teardown and template-install item (`TICK_NODES`
+section 6 (decision `2026-12-04-42`) settles every unread teardown and template-install item (`TICK_NODES`
 `AnimNodeSequence.StopCameraAnim`, `REGISTRY_ENTRY` pooled `AnimNodeSlot` passes 1-2, `CURRENT_TREE` no-op
 `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, and `WITH_TEMPLATE` `AnimTreePool`/duplication +
 `InitAnimTree(true)` + `Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`).

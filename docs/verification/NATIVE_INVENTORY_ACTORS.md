@@ -6,7 +6,7 @@ note is in our own words: no decompiler output, pseudo-code, addresses, offsets 
 here is UNVERIFIED in the running game.**
 
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
-section 2 (decision `2026-12-04-NNN`) settles the remaining iterator edge cases (`bDeleteMe` not checked, cycle cap vs
+section 2 (decision `2026-12-04-42`) settles the remaining iterator edge cases (`bDeleteMe` not checked, cycle cap vs
 `ItemActors`, `out` parameter on `break`, and `AddInventory` chain insertion order).
 
 **Why.** With #710 (the pickup world's game info) and #713 (`GetInventorySpaceRequirement`), link 6's next stop after
