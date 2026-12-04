@@ -731,12 +731,12 @@ fn shield_world(constant: f32) -> Shield {
         decl(&mut vm, "BaseValueScaleConstant", PropKind::Float),
     ];
     let init = vm.space.classes.define_struct("GearboxFramework.AttributeInitializationData", None, props).unwrap();
-    let props = vec![
-        decl(&mut vm, "ShieldDamageModifier", PropKind::Struct(init)),
-        decl(&mut vm, "CharacterDamageTypeModifierAttribute", o),
-    ];
+    let props = vec![decl(&mut vm, "CharacterDamageTypeModifierAttribute", o)];
     let dt_cls = vm.space.classes.define("Engine.DamageTypeDefinition", Some(object), props).unwrap();
-    let wdt_props = vec![decl(&mut vm, "DamageType", PropKind::Byte { enum_: None })];
+    let wdt_props = vec![
+        decl(&mut vm, "ShieldDamageModifier", PropKind::Struct(init)),
+        decl(&mut vm, "DamageType", PropKind::Byte { enum_: None }),
+    ];
     vm.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dt_cls), wdt_props).unwrap();
     let (victim, manager, pool, damage_type) = (
         make(&mut vm, "WillowGame.WillowPawn"),

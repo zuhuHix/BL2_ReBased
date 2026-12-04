@@ -48,3 +48,10 @@ touched here.
   `Place::In` fixed-array aliases (`Holder.Trackers[0]`) are also rejected as `VmError::Script`; and exercised
   production `hit::Pack` in the Reference-mode test. Reference remains unchanged; every rule remains UNVERIFIED in
   game.
+- **Review r2 (#834):** read `ShieldDamageModifier` only from the cast `WillowGame.WillowDamageTypeDefinition`
+  (`willow_dt`, defaulting to `1.0` when `willow_dt` is `None`) so a base `Engine.DamageTypeDefinition` without
+  `ShieldDamageModifier` absorbs with factor `1.0` and skips `RecentDamage` and resist notify; moved
+  `ShieldDamageModifier` onto `WillowGame.WillowDamageTypeDefinition` in the synthetic fixtures (`recent_damage_tests.rs`,
+  `shield_stage_tests.rs`, `run/tests.rs`); and added rejection tests for `ResistDamageReductionThreshold` declared as
+  a fixed array, non-float, or holding non-finite values (`NaN`, `inf`, `-inf`) with zero writes. Reference remains
+  unchanged; every rule remains UNVERIFIED in game.

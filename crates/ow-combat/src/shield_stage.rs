@@ -268,7 +268,9 @@ pub fn plan_shield(
     if player_instigator && is_bullet_source(vm, source) {
         return Err(NotYet::not_read(SHIELD_PENETRATION, RECORD).into());
     }
-    let factor = match type_definition {
+    // `ShieldDamageModifier` is declared on `WillowGame.WillowDamageTypeDefinition` (not base
+    // `Engine.DamageTypeDefinition`; review r2 of #834): a base `DamageTypeDefinition` uses 1.0.
+    let factor = match willow_dt {
         Some(t) => shield_factor(vm, t)?,
         None => 1.0,
     };

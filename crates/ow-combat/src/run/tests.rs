@@ -1398,16 +1398,22 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     // WillowPlayerPawn inherits WillowPawn and has both BodyClass (tracked flesh region) and ShieldArmor!
     let _ = player_body;
     set(vm, pipeline, "DamageTypeDef", Value::Object(None));
-    // With DamageTypeDef = None, shield absorbs 20.0 (carry = 0.0, RecentDamage untouched), and stage 15 then sees
-    // health 40.0 < cutoff 50.0 and refuses at TIMER_START before committing the shield pool (pool stays unchanged).
+    // With DamageTypeDef = None, shield absorbs 10.0 (20.0 * 0.5 AI scale, factor 1.0, carry 0.0, RecentDamage skipped)
+    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) refuses at DEPLETED before committing the pool.
     set(vm, player, "HealthVar", Value::Float(40.0));
     set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
-    let err = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap_err();
+    let sum_sh = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_sh, "DamageDealtToShields"), Some(Value::Float(10.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_sh, "DamageSeverityPercent"), Some(Value::Float(0.1)));
+    assert_eq!(crate::hit::access::field(vm, &sum_sh, "FinalDamage"), Some(Value::Float(0.0)));
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0));
+    set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
+    let err = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap_err();
     assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::TIMER_START)),
+        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::DEPLETED)),
         "{err:?}"
     );
-    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(100.0), "shield pool unchanged on stage-10 refusal");
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0), "shield pool unchanged on stage-10 refusal");
     assert_eq!(get(vm, shield_pool, "PoolIdleDelayStartTime"), Value::Float(1.25), "shield pool idle time unchanged");
 
     // 4. Stage-15 refusal (TIMER_START) with BOTH a tracked hit region AND a shield pool on a WillowPlayerPawn
@@ -1522,10 +1528,14 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let ghold2_cls = vm2.space.classes.define("WillowGame.WillowGlobals", Some(obj2), p).unwrap();
     let p = vec![
         decl(&mut vm2, "FleshDamageModifier", PropKind::Struct(init2_ty)),
-        decl(&mut vm2, "ShieldDamageModifier", PropKind::Struct(init2_ty)),
         decl(&mut vm2, "CharacterDamageTypeModifierAttribute", o2.clone()),
     ];
-    let dt2_cls = vm2.space.classes.define("Engine.DamageTypeDefinition", Some(obj2), p).unwrap();
+    let dt2_base = vm2.space.classes.define("Engine.DamageTypeDefinition", Some(obj2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "ShieldDamageModifier", PropKind::Struct(init2_ty)),
+        decl(&mut vm2, "DamageType", byte2.clone()),
+    ];
+    let dt2_cls = vm2.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dt2_base), p).unwrap();
     let mut sum2_props = Vec::new();
     for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
         let mut d = decl(&mut vm2, list, byte2.clone());
@@ -1548,6 +1558,7 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         decl(&mut vm2, "DamageTypeDef", o2.clone()),
         decl(&mut vm2, "ImpactDefinition", o2.clone()),
         decl(&mut vm2, "DamageSummary", PropKind::Struct(sum2_ty)),
+        decl(&mut vm2, "ResistDamageReductionThreshold", PropKind::Float),
     ];
     let pipe2_cls = vm2.space.classes.define("WillowGame.WillowDamagePipeline", Some(obj2), p).unwrap();
 
@@ -1738,6 +1749,7 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         decl(&mut vm2, "DamageTypeDef", o2.clone()),
         decl(&mut vm2, "ImpactDefinition", o2),
         decl(&mut vm2, "DamageSummary", PropKind::Struct(bad_fd_ty)),
+        decl(&mut vm2, "ResistDamageReductionThreshold", PropKind::Float),
     ];
     let bad_fd_pipe_cls = vm2.space.classes.define("WillowGame.BadFinalPipeline", Some(obj2), p).unwrap();
     let bad_fd_pipe = vm2.space.alloc(bad_fd_pipe_cls, "BadFdPipe", None, Origin::Runtime).unwrap();
