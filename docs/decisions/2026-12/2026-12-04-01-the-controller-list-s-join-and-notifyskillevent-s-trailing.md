@@ -46,3 +46,4 @@ Docs only: no code, no dependency, and no bounds check changed.
     `AddAttributeModifier`;
   - **needs the hub:** confirm the three logged harness joins in `MissionScript::new`, `hit::spawn_player` and
     `spawn_enemy`'s adopt as Off harness inputs.
+- **Hub ruling (2026-12-04):** approved the three logged Off-only harness joins (`MissionScript::new`, `hit::spawn_player`, `spawn_enemy` adopt) as harness inputs, using the shared write-free/load-free preflighted join helper in `ow-world` (UNVERIFIED, Reference unchanged).
