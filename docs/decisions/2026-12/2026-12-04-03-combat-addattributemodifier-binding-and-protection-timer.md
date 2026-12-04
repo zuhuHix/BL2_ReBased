@@ -48,3 +48,4 @@ is not edited here (owned by lane D in #822 r1); stage 15's call into `enable_pr
   nothing.
 - **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
 - **Sensitive files:** none.
+- **Hub ruling (2026-12-04):** approved drawing `EnableProtectionTimer`'s C-runtime `rand()` from `CrtStream::StatusEffect` (deterministic, counted by #518's draw counter, avoids `ow-core` churn; UNVERIFIED in game).

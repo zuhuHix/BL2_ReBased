@@ -1,4 +1,4 @@
-//! Owner: lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (decision 2026-12-04-NNN). The combat world's
+//! Owner: lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (decision 2026-12-04-03). The combat world's
 //! `AttributeDefinitionBase.AddAttributeModifier` binding and `WillowPlayerPawn`'s four protection-timer natives, in
 //! `ParityMode::Off`. AI-assisted (Antigravity / Gemini 4 Neon).
 //!
