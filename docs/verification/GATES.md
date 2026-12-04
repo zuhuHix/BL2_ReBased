@@ -60,6 +60,25 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**IMPL-LINKS-5-13-14-TAIL (2026-12-04, pc-hummer, on fix/rust-links-5-13-14-tail, branched from
+origin/fix/rust-links-3-4-tail cbadaac6):** AI-assisted (Antigravity / Claude Opus 5.5 and Gemini 4 Neon). #821's
+sections 3, 4, 6, 7 and 8 in Off (section 5's `MountDeathNotify` tripwire left untouched for lane D): read-only
+`WorldController` and `ControllerPool` engine queries in the combat world (`pools::existing_pool_in`, never writing
+`ResourcePoolManager`), `StatusEffectsComponent.ClearDenStats()`, `AdjustDamage` stage 3 instigator factors gated on
+resident `DamageInstigatorWPC` (`FloatAttribute`/`Float`), `WillowMind` interface-table resolution at combat set-up
+(19 entries resolved, 0 left unresolved, logged), `GetBalancedActorTypeIdentifier()` (dispatched by receiver class),
+`WillowLeviathanService.RecordCharacterDownEventForPlayer` as an Off-only logged no-op stand-in (hub ruling
+2026-12-04), `SkillEffectManager.NotifySkillEvent` preflight before the dirty-bit write, and combat-world
+`AttributeDefinitionBase.ResolveContext` with #518's counter-decided partial-writes prefix. `cargo build --workspace`
+ok; `cargo test --workspace` 4,132 passed / 0 failed / 59 ignored; `crate_edges_test.py` 19/19 OK. Installed Off
+strict `--slice-gate` (release build, under the machine lock, on 8a3c12eb): **9 ok / 5 notyet / 0 error,
+10.250/14 = 73.2%** (base cbadaac6: 8 ok / 6 notyet / 0 error, 9.000/14 = 64.3%). **Link 3 (`kill_enemy`) moves past
+the death roll's engine queries and `ClearDenStats()`** and stops at section 5's `MountDeathNotify` order tripwire
+(1/2); **link 4 (`enemy_attacks_maya`) now passes (2/2, ok)**; link 5 is blocked by 3; **link 13 (`go_down`) passes
+`cash:3000` (1/4) and moves past `AdjustDamage` stage 3 on its first melee swing**, stopping at #822's stage 15
+`EnableProtectionTimer` `NotRead` before Maya goes down; link 14 is blocked by 13; link 7 stays at the decoy line
+check (branch is based on #822 before #818); 1, 2, 4, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-12-04-NNN.
+
 **IMPL-LINKS-3-4-TAIL (2026-11-26, pc-hummer, on fix/rust-links-3-4-tail, stacked on #815, rebased onto its landing head
 7b50b95):** AI-assisted
 (Claude Code, Opus 5.5). #812's rows for links 3 and 4, Off: the plain reads, `IsFriendlyFire`'s interface argument by
