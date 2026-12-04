@@ -82,11 +82,11 @@ accepts:
      taken by links 3 and 14 in the headless combat world).
    - If `TheDialogManager` is non-None, require it to be resident (else `NotRead`). If it is not a
      `WillowDialogManager` (`is_a`), return immediately (exact no-op).
-5. **Live dialog manager dispatch:**
-   - When both `DefaultTemplateGroup` and a resident `WillowDialogManager` are non-None, return `NotRead`
+5. **Live dialog manager dispatch (settled hub ruling `2026-12-04-11`):**
+   - When both `DefaultTemplateGroup` and a resident `WillowDialogManager` are non-None, return typed `NotRead`
      ("WillowDialogGlobalsDefinition.TriggerTemplateEvent: TriggerGroupEvent dispatch with a live
-     WillowDialogManager"), unless the hub approves adding this branch to `2026-12-04-05`'s logged Off headless
-     presentation stand-in (see section 6).
+     WillowDialogManager") until `TriggerGroupEvent` is ported (settled hub ruling `2026-12-04-11`, Off only,
+     `Reference` unchanged, UNVERIFIED: no headless stand-in over a live dialog manager).
 
 **Synthetic tests to write:**
 - `StaticTriggerTemplateEvent` and `TriggerTemplateEvent` with `EventTag = None` (immediate no-op even without
@@ -98,8 +98,8 @@ accepts:
   (immediate no-op, zero writes).
 - `TriggerTemplateEvent` with non-resident globals, receiver, or `TheDialogManager` (returns `NotRead` without
   loading).
-- `TriggerTemplateEvent` with both `DefaultTemplateGroup` and a resident `WillowDialogManager` set (returns
-  `NotRead`, or follows the hub ruling).
+- `TriggerTemplateEvent` with both `DefaultTemplateGroup` and a resident `WillowDialogManager` set (returns typed
+  `NotRead` per settled hub ruling `2026-12-04-11`).
 - Wrong property kind or `array_dim != 1` on `TheGlobalsDefinition`, `Dialog`, `DefaultTemplateGroup`, or
   `TheDialogManager` (returns `VmError::Script`).
 
@@ -137,12 +137,11 @@ Both script execs dispatch through virtual slots on `WillowPawn`:
   - `SetGameStageForSpawnedInventory(int NewGameStage)`: clamps values below 2 to 1 (if `NewGameStage < 2`, stores
     1, else stores `NewGameStage`) and writes `WillowAIPawn.GameStageForSpawnedInventory`.
 
-**Field layout note:** `tools/ghidra/class_layout.py` places `WillowPawn.GameStage` and
-`WillowAIPawn.GameStageForSpawnedInventory` 4 bytes earlier than the native binary reads them because
-`WillowPawn.InterpRelRotStart` (`Object.Quat`) precedes them at an address congruent to 12 mod 16 and MSVC pads
-`FQuat` to 16-byte alignment (+4 bytes). That explains the offset shift noted in
-[NATIVE_LOOT_SPAWN.md](NATIVE_LOOT_SPAWN.md); both fields match their declared integer properties once that 4-byte
-alignment padding is accounted for (still `UNVERIFIED` live).
+**Field layout note (fitted, `UNVERIFIED`):** `tools/ghidra/class_layout.py` places `WillowPawn.GameStage` and
+`WillowAIPawn.GameStageForSpawnedInventory` slightly early because `WillowPawn.InterpRelRotStart` (`Object.Quat`)
+precedes them and MSVC adds SIMD alignment padding for `FQuat`. That explains the layout lag noted in
+[NATIVE_LOOT_SPAWN.md](NATIVE_LOOT_SPAWN.md); matching both integer fields past that alignment padding remains a layout
+fit and `UNVERIFIED` in the running game.
 
 ### 2.2 Off preflight and commit contract
 
@@ -294,9 +293,9 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
 
 ### 4.2 Open question 2: `ProcessDeathList` drain timing, `Processes` allocator, and `PID` reuse
 
-- **`Processes` table layout and allocator:** `Processes` is a chunked stable array (584 consumer records per chunk,
-  28 bytes per record) with a per-chunk occupancy bitmap, an active process count, a high-water mark, and an
-  **intrusive LIFO free list** (`FirstFreeIndex`, `-1` when empty).
+- **`Processes` table layout and allocator:** `Processes` is a chunked stable array (584 consumer records per chunk)
+  with a per-chunk occupancy bitmap, an active process count, a high-water mark, and an **intrusive LIFO free list**
+  (`FirstFreeIndex`, `-1` when empty).
 - **`RegisterBehaviorConsumer` allocation:**
   1. If `FirstFreeIndex != -1`, pops `FirstFreeIndex` (advancing `FirstFreeIndex` to the next free index stored in
      the freed slot), marks the slot occupied, increments the active process count, and returns that `PID`.
@@ -414,13 +413,13 @@ No real-game session was run. To move rules from `UNVERIFIED` to confirmed in a 
    Phaselock end (`Skill.Deactivate`, confirming `PID == -1`), wait for cooldown ticks, cast again, and verify
    whether the new `PID` reuses a previously drained slot in LIFO order.
 
-## 6. Open items and hub questions
+## 6. Settled hub rulings and open items
 
-- **Hub question (Item 1, live dialog manager branch):** In headless combat worlds (`TheDialogManager == None`),
-  both `TriggerTemplateEvent` and `StaticTriggerTemplateEvent` are exact C++ no-ops, so links 3 and 14 need no
-  stand-in. When a world DOES install a `WillowDialogManager` and `DefaultTemplateGroup` is non-None, should Off keep
-  that branch as `NotRead` until `TriggerGroupEvent` is ported (recommended, because `TriggerGroupEvent` can mutate
-  dialog-manager state), or add it to `2026-12-04-05`'s logged Off headless presentation stand-in?
+- **Settled hub ruling (Item 1, decision `2026-12-04-11`, `ParityMode::Off` only, `ParityMode::Reference` unchanged,
+  UNVERIFIED in game):** implement the exact C++ no-op when `EventTag`, `DefaultTemplateGroup`, or
+  `GearboxGlobals.TheDialogManager` is absent, and keep typed `NotRead` when both a live `WillowDialogManager` and
+  non-None `DefaultTemplateGroup` are present until `TriggerGroupEvent` is ported (no headless stand-in over a live
+  dialog manager).
 - **Remaining unread branches (all kept `NotRead` in Off):**
   - `WillowPlayerPawn.GetGameStage` UVHM Overpower level-cap check (`CurrentPlaythrough >= 2` with a
     `WillowPlayerController`): DLC level-cap globals and `WillowPlayerPawn.GetExpLevel` native body were not read.

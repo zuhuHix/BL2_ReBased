@@ -42,9 +42,9 @@ taken).
     `WillowPlayerPawn` checks UVHM (`CurrentPlaythrough + 1 > 2`), `WillowPlayerController`, and `GetExpLevel() ==
     GetMaximumPossiblePlayerLevelCap()` to return `GetExpLevel() + GRI.OverpowerLevelModifier`, otherwise falling back
     to `WillowPawn.GameStage`. `WillowAIPawn` overrides both to read `GameStageForSpawnedInventory` and write
-    `max(NewGameStage, 1)` into it. The 4-byte offset shift on `WillowPawn.GameStage` and
-    `WillowAIPawn.GameStageForSpawnedInventory` comes from 16-byte MSVC alignment of `WillowPawn.InterpRelRotStart`
-    (`FQuat`).
+    `max(NewGameStage, 1)` into it. The layout lag on `WillowPawn.GameStage` and
+    `WillowAIPawn.GameStageForSpawnedInventory` comes from MSVC SIMD alignment padding on `WillowPawn.InterpRelRotStart`
+    (`FQuat`); both fitted field identities remain `UNVERIFIED` in the running game.
   - `WillowPawn`'s `IDamageable.SetShieldStrength` does nothing when `ShieldArmor` has no valid pool: it never writes
     `ShieldVar`, `ShieldMaxVar`, or `bHasShieldVar`. When `ShieldArmor` is invalid and `ShieldVar > 0`, stage 10 runs
     identical absorption math using `ShieldVar` and `ShieldMaxVar`, skips the pool write, and still feeds summary,
@@ -73,3 +73,7 @@ taken).
   `EventTag`, `DefaultTemplateGroup`, or `GearboxGlobals.TheDialogManager` is absent, and keep typed `NotRead` when
   both a live `WillowDialogManager` and non-None `DefaultTemplateGroup` are present until `TriggerGroupEvent` is ported
   (no headless stand-in over a live dialog manager).
+- **Pre-review hygiene (#833):** rebased onto `origin/main` (`4995de804`), stripped exact byte-displacement and record
+  storage-width figures from the verification note, `NATIVE_LOOT_SPAWN.md`, `GATES.md`, and this decision, explicitly
+  labeled the fitted `GameStage`/`GameStageForSpawnedInventory` identities `UNVERIFIED`, and inlined the settled hub
+  ruling into `NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md`.
