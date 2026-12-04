@@ -827,9 +827,28 @@ fn combat_world_queries_walk_controller_list_and_skip_ai_mind() {
         None,
         "index 3 is past end"
     );
+    let read_obj = |vm: &ow_vm::api::Vm, o: ow_object::ids::ObjRef, name: &str| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let prop = vm.space.prop(cls, name).unwrap();
+        match vm.space.read(o, ow_object::ids::PropAddr::scalar(prop)).unwrap() {
+            ow_object::value::Value::Object(Some(r)) => *r,
+            other => panic!("expected Some object for {name}, got {other:?}"),
+        }
+    };
+    let mind_mgr = read_obj(vm, mind, "ResourcePoolManager");
+    let mind_pool = (0..ow_world::pools::POOL_SLOTS)
+        .find_map(|i| ow_world::pools::slot(&vm.space, mind_mgr, i).unwrap())
+        .expect("AI mind must have a mapped health pool");
+    let pool_def = read_obj(vm, mind_pool, "Definition");
+    let health_res = read_obj(vm, pool_def, "Resource");
     assert_eq!(
-        vm.engine_query(EngineQuery::ControllerPool { resource: wi }, mind).unwrap(),
+        ow_world::pools::existing_pool(vm, mind_mgr, health_res).unwrap().data,
+        Some(mind_pool),
+        "sanity: AI mind's ResourcePoolManager actually maps health_res to mind_pool"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::ControllerPool { resource: health_res }, mind).unwrap(),
         None,
-        "ControllerPool skips AI mind (not a PlayerController)"
+        "ControllerPool skips AI mind (not a PlayerController) even for its mapped health resource"
     );
 }

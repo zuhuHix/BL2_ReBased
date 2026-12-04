@@ -714,15 +714,23 @@ mod tests {
         let off_wi = off_world.actors().borrow().world_info().expect("placed WorldInfo");
         let joined = list_members(&off_world.vm.space, off_wi, WorldList::Controllers).unwrap();
         assert_eq!(joined.len(), 1, "Off cmd/mission joins its harness player controller");
-        let expected_suffix =
-            " joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play step does (UNVERIFIED)";
+        let ctrl_path = {
+            let mut parts = Vec::new();
+            let mut cur = Some(joined[0]);
+            while let Some(c) = cur {
+                let x = off_world.vm.space.heap.get(c).unwrap();
+                parts.push(off_world.vm.space.names.text(x.name).into_owned());
+                cur = x.outer;
+            }
+            parts.reverse();
+            parts.join(".")
+        };
+        let expected_line = format!(
+            "harness input: {ctrl_path} joins WorldInfo.ControllerList at its harness spawn, as the game's controller post-begin-play step does (UNVERIFIED)",
+        );
         assert!(
-            off_world
-                .vm
-                .log
-                .iter()
-                .any(|l| l.starts_with("harness input: ") && l.ends_with(expected_suffix)),
-            "expected literal log line ending with {expected_suffix:?}, got {:?}",
+            off_world.vm.log.contains(&expected_line),
+            "expected exact log line {expected_line:?}, got {:?}",
             off_world.vm.log
         );
 
