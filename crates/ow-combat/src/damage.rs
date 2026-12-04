@@ -293,10 +293,11 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
 /// IMPL-LINKS-13-14), so a later refusal carries the partial-writes prefix.
 pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.parity != ParityMode::Off {
-        return adjust_damage_stages(c);
+        return adjust_damage_stages(c, None);
     }
     let pipeline = this(c, "AdjustDamage")?;
-    // Review of #824 (Sol, high): enforce Off residency before any write or class-loading read.
+    // Review of #824 (Sol, r1 + r2): enforce Off residency and read Off victim health BEFORE `reset_summary` so a
+    // cold victim, instigator, or health-pool manager/slot returns `NotRead` without erasing `DamageSummary`.
     crate::links5_13_14::check_resident(c.vm, pipeline)?;
     if let Some(v) = arg_object(c, 2)? {
         crate::links5_13_14::check_resident(c.vm, v)?;
@@ -306,12 +307,16 @@ pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     let (ty, _) = summary_schema(c.vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
     check_stage_fields(c.vm, ty, "WillowDamagePipeline.AdjustDamage")?;
+    let pre_health = match arg_object(c, 2)? {
+        Some(v) => Some(crate::links5_13_14::victim_health_off(c.vm, v)?),
+        None => Some((0.0, 0.0)),
+    };
     reset_summary(c.vm, pipeline)?;
-    adjust_damage_stages(c).map_err(ow_world::pools::after_partial_writes)
+    adjust_damage_stages(c, pre_health).map_err(ow_world::pools::after_partial_writes)
 }
 
 /// [`adjust_damage`]'s stages.
-fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) -> Result<Value, VmError> {
     let pipeline = this(c, "AdjustDamage")?;
     let victim = arg_object(c, 2)?;
     let instigator = arg_object(c, 3)?;
@@ -338,13 +343,15 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     };
 
     // Setup: the victim's health before, the hit's source kind.
-    let (health, max_health) = match victim {
-        Some(v) if vm.parity == ParityMode::Off => crate::links5_13_14::victim_health_off(vm, v)?,
-        Some(v) => (
-            call_method(vm, v, "GetHealth", Vec::new())?.map_or(0.0, |x| to_f32(number(&x))),
-            call_method(vm, v, "GetMaxHealth", Vec::new())?.map_or(0.0, |x| to_f32(number(&x))),
-        ),
-        None => (0.0, 0.0),
+    let (health, max_health) = match pre_health {
+        Some(pair) => pair,
+        None => match victim {
+            Some(v) => (
+                call_method(vm, v, "GetHealth", Vec::new())?.map_or(0.0, |x| to_f32(number(&x))),
+                call_method(vm, v, "GetMaxHealth", Vec::new())?.map_or(0.0, |x| to_f32(number(&x))),
+            ),
+            None => (0.0, 0.0),
+        },
     };
     store(vm, &mut summary, "InitialDamage", Value::Float(damage));
     store(vm, &mut summary, "PreviousHealth", Value::Float(health));
@@ -362,8 +369,13 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     );
     let kind = source_kind(vm, source);
     let type_definition = object(vm, pipeline, "DamageTypeDef")?;
+    let instigator_wpc = if vm.parity == ParityMode::Off {
+        crate::links5_13_14::damage_instigator_wpc(vm, instigator)?
+    } else {
+        None
+    };
     let player_instigator = if vm.parity == ParityMode::Off {
-        crate::links5_13_14::damage_instigator_wpc(vm, instigator)?.is_some()
+        instigator_wpc.is_some()
     } else {
         is_player_controller(vm, instigator)?
     };
@@ -417,8 +429,11 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     // (clamped to the table length) selects the entry, the higher-level attacker takes HigherLevelAttackerDmgScale and
     // the lower-level one LowerLevelAttackerDmgScale; the player table for a player attacker, the AI table otherwise.
     if let (Some(inst), Some(v)) = (instigator, victim) {
-        let attacker = level_of(vm, Some(inst))?;
-        let target = level_of(vm, Some(v))?;
+        let (attacker, target) = if vm.parity == ParityMode::Off {
+            (crate::links5_13_14::level_of_off(vm, Some(inst))?, crate::links5_13_14::level_of_off(vm, Some(v))?)
+        } else {
+            (level_of(vm, Some(inst))?, level_of(vm, Some(v))?)
+        };
         let mut scale = 1.0f32;
         if attacker != target {
             let g = globals(vm)?;
@@ -476,13 +491,12 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             // Off (lane IMPL-LINKS-5-13-14-TAIL, NATIVE_LINKS_5_13_14_TAIL.md section 6): the three instigator factors
             // only from the pipeline's DamageInstigatorWPC; an AI's hit reads neither. Each branch validates only its
             // own declarations and rejects non-finite inputs or products.
-            let wpc = crate::links5_13_14::damage_instigator_wpc(vm, instigator)?;
             if kind == Some(0) {
-                let factor = crate::links5_13_14::gun_factor(vm, wpc, victim, health, max_health)?;
+                let factor = crate::links5_13_14::gun_factor(vm, instigator_wpc, victim, health, max_health)?;
                 damage = crate::links5_13_14::scale_damage(damage, factor)?;
             }
             if kind == Some(1) {
-                let factor = crate::links5_13_14::melee_factor(vm, wpc, victim, health, max_health)?;
+                let factor = crate::links5_13_14::melee_factor(vm, instigator_wpc, victim, health, max_health)?;
                 damage = crate::links5_13_14::scale_damage(damage, factor)?;
             }
         }

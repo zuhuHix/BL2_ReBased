@@ -579,10 +579,14 @@ fn review_824_adjust_damage_native_refuses_cold_victim_and_instigator_without_lo
     let object = x.vm.space.classes.by_path("Core.Object").unwrap();
     let o = PropKind::Object { class: object };
     let sum_props = vec![
-        decl(&mut x.vm, "DamageTypeTags", PropKind::Byte { enum_: None }).with_array_dim(8),
-        decl(&mut x.vm, "CustomDamageTypeTags", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, crate::damage::TAG_LISTS[0], PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, crate::damage::TAG_LISTS[1], PropKind::Byte { enum_: None }).with_array_dim(8),
         decl(&mut x.vm, "InitialDamage", PropKind::Float),
         decl(&mut x.vm, "FinalDamage", PropKind::Float),
+        decl(&mut x.vm, "ShieldReduction", PropKind::Float),
+        decl(&mut x.vm, "DamageDealtToShields", PropKind::Float),
+        decl(&mut x.vm, "HitRegionCapReduction", PropKind::Float),
+        decl(&mut x.vm, "ProtectionTimerReduction", PropKind::Float),
     ];
     let sum_struct = x.vm.space.classes.define_struct("WillowGame.DamageSummary", None, sum_props).unwrap();
     let pipe_props = vec![
@@ -733,5 +737,187 @@ fn review_824_pool_guid_rejects_byte_attribute_and_static_array_and_world_contro
     x.set(c, "NextController", Value::Object(Some(b)));
     assert_eq!(world_controller(&x.vm.space, Some(&x.vm.defs), info, 0).unwrap(), Some(a));
     assert_eq!(world_controller(&x.vm.space, Some(&x.vm.defs), info, 2).unwrap(), Some(c));
-    script(world_controller(&x.vm.space, Some(&x.vm.defs), info, 3));
+    match world_controller(&x.vm.space, Some(&x.vm.defs), info, 3) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("loops"), "{message}"),
+        other => panic!("expected loop error, got {other:?}"),
+    }
+}
+
+// --- Review of #824, r2 (Sol high) tests ----------------------------------------------------------------------------
+
+#[test]
+fn review_824_r2_cold_health_pool_preserves_damage_summary_and_out_of_range_falls_back() {
+    use ow_core::ObjectPath;
+    use ow_vm::api::FunctionDecl;
+
+    let mut x = fx();
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: object };
+    let ref_props = vec![
+        decl(&mut x.vm, "PoolManager", o.clone()),
+        decl(&mut x.vm, "PoolIndexInManager", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "PoolGUID", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "Data", o.clone()),
+    ];
+    let pool_ref = x.vm.space.classes.define_struct("Engine.ResourcePoolReference", None, ref_props).unwrap();
+    let pawn_base = x.vm.space.classes.by_path("Engine.Pawn").unwrap();
+    let hp_props = vec![
+        decl(&mut x.vm, "HealthPool", PropKind::Struct(pool_ref)),
+        decl(&mut x.vm, "HealthVar", PropKind::Float),
+        decl(&mut x.vm, "HealthMaxVar", PropKind::Float),
+    ];
+    x.vm.space.classes.define("Test.PooledPawn", Some(pawn_base), hp_props).unwrap();
+    let sum_props = vec![
+        decl(&mut x.vm, crate::damage::TAG_LISTS[0], PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, crate::damage::TAG_LISTS[1], PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, "InitialDamage", PropKind::Float),
+        decl(&mut x.vm, "FinalDamage", PropKind::Float),
+        decl(&mut x.vm, "ShieldReduction", PropKind::Float),
+        decl(&mut x.vm, "DamageDealtToShields", PropKind::Float),
+        decl(&mut x.vm, "HitRegionCapReduction", PropKind::Float),
+        decl(&mut x.vm, "ProtectionTimerReduction", PropKind::Float),
+    ];
+    let sum_struct = x.vm.space.classes.define_struct("WillowGame.DamageEventSummary", None, sum_props).unwrap();
+    let pipe_props = vec![
+        decl(&mut x.vm, "DamageSummary", PropKind::Struct(sum_struct)),
+        decl(&mut x.vm, "DamageTypeDef", o.clone()),
+    ];
+    let pipe_class = x.vm.space.classes.define("WillowGame.WillowDamagePipeline", Some(object), pipe_props).unwrap();
+    let f = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowDamagePipeline.AdjustDamage",
+    )
+    .with_owner(pipe_class)
+    .with_params(vec![
+        decl(&mut x.vm, "IncomingDamage", PropKind::Float),
+        decl(&mut x.vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut x.vm, "DamagedActor", o.clone()),
+        decl(&mut x.vm, "DamageInstigator", o.clone()),
+        decl(&mut x.vm, "HitLocation", PropKind::Float),
+        decl(&mut x.vm, "DamageSource", PropKind::Class { meta: object }),
+    ]);
+    let fid = x.vm.declare_function(f).unwrap();
+    x.vm.declare_method(pipe_class, "AdjustDamage", None, fid).unwrap();
+    x.vm.register_native("WillowDamagePipeline.AdjustDamage", Rc::new(crate::damage::adjust_damage)).unwrap();
+
+    let pipeline = x.make("WillowGame.WillowDamagePipeline");
+    let mut prev_summary = x.vm.space.classes.zero_value(&PropKind::Struct(sum_struct));
+    if let Some(s) = prev_summary.struct_mut() {
+        // Set InitialDamage (slot 16) and FinalDamage (slot 17) to sentinel values.
+        s.fields[16] = Value::Float(77.0);
+        s.fields[17] = Value::Float(55.0);
+    }
+    x.set(pipeline, "DamageSummary", prev_summary.clone());
+
+    let victim = x.make("Test.PooledPawn");
+    x.set(victim, "HealthVar", Value::Float(42.0));
+    x.set(victim, "HealthMaxVar", Value::Float(100.0));
+    let inst = x.make("WillowGame.WillowMind");
+
+    // 1) Resident victim with cold HealthPool manager and in-range index -> NotRead, DamageSummary & counters untouched.
+    let cold_mgr = x.lazy("Engine.ResourcePoolManager");
+    let href = Value::structure(pool_ref, vec![Value::Object(Some(cold_mgr)), Value::Byte(0), Value::Byte(1), Value::Object(None)]);
+    x.set(victim, "HealthPool", href);
+    let before = x.marks();
+    not_read(x.vm.call(
+        fid,
+        Some(pipeline),
+        vec![
+            Value::Float(10.0),
+            Value::Float(0.0),
+            Value::Object(Some(victim)),
+            Value::Object(Some(inst)),
+            Value::None,
+            Value::Class(None),
+        ],
+    ));
+    assert_eq!(x.marks(), before, "cold health-pool manager left counters unchanged");
+    assert_eq!(x.get(pipeline, "DamageSummary"), prev_summary, "DamageSummary was not erased");
+
+    // 2) Resident victim with resident manager and cold slot pool -> NotRead, DamageSummary & counters untouched.
+    let live_mgr = x.make("Engine.ResourcePoolManager");
+    let cold_pool = x.lazy("Engine.ResourcePool");
+    x.set_at(live_mgr, "ResourcePools", 2, Value::Object(Some(cold_pool)));
+    let href = Value::structure(pool_ref, vec![Value::Object(Some(live_mgr)), Value::Byte(2), Value::Byte(1), Value::Object(None)]);
+    x.set(victim, "HealthPool", href);
+    let before_slot = x.marks();
+    not_read(x.vm.call(
+        fid,
+        Some(pipeline),
+        vec![
+            Value::Float(10.0),
+            Value::Float(0.0),
+            Value::Object(Some(victim)),
+            Value::Object(Some(inst)),
+            Value::None,
+            Value::Class(None),
+        ],
+    ));
+    assert_eq!(x.marks(), before_slot, "cold slot pool left counters unchanged");
+    assert_eq!(x.get(pipeline, "DamageSummary"), prev_summary, "DamageSummary was not erased");
+
+    // 3) Out-of-range index (255) with a cold manager falls back to HealthVar/HealthMaxVar (matching pools::resolve).
+    let href = Value::structure(pool_ref, vec![Value::Object(Some(cold_mgr)), Value::Byte(255), Value::Byte(255), Value::Object(None)]);
+    x.set(victim, "HealthPool", href);
+    assert_eq!(victim_health_off(&x.vm, victim).unwrap(), (42.0, 100.0));
+}
+
+#[test]
+fn review_824_r2_scalar_array_dim_level_of_off_and_traversal_limit() {
+    let mut x = fx();
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: object };
+    let pawn_base = x.vm.space.classes.by_path("Engine.Pawn").unwrap();
+    let player_pawn_base = x.vm.space.classes.by_path("WillowGame.WillowPlayerPawn").unwrap();
+    let wpc_base = x.vm.space.classes.by_path("WillowGame.WillowPlayerController").unwrap();
+
+    // Float[2] HealthVar -> VmError::Script.
+    let hp_arr = vec![
+        decl(&mut x.vm, "HealthVar", PropKind::Float).with_array_dim(2),
+        decl(&mut x.vm, "HealthMaxVar", PropKind::Float),
+    ];
+    x.vm.space.classes.define("Test.ArrayHealthPawn", Some(pawn_base), hp_arr).unwrap();
+    let bad_hp = x.make("Test.ArrayHealthPawn");
+    script(victim_health_off(&x.vm, bad_hp));
+
+    // Float[2] AttackInjuredMeleeDamageModifier -> VmError::Script on melee_factor.
+    let melee_arr = vec![decl(&mut x.vm, "AttackInjuredMeleeDamageModifier", PropKind::FloatAttribute).with_array_dim(2)];
+    x.vm.space.classes.define("Test.ArrayMeleeWpc", Some(wpc_base), melee_arr).unwrap();
+    let bad_wpc = x.make("Test.ArrayMeleeWpc");
+    let victim = x.make("Engine.Pawn");
+    script(melee_factor(&x.vm, Some(bad_wpc), Some(victim), 10.0, 100.0));
+
+    // Object[2] ObjectArchetype -> VmError::Script on balanced_actor_type_identifier.
+    let arch_arr = vec![decl(&mut x.vm, "ObjectArchetype", o.clone()).with_array_dim(2)];
+    x.vm.space.classes.define("Test.ArrayArchPlayer", Some(player_pawn_base), arch_arr).unwrap();
+    let bad_arch = x.make("Test.ArrayArchPlayer");
+    script(balanced_actor_type_identifier(&x.vm, bad_arch));
+
+    // level_of_off reads AI pawn ExpLevel load-free.
+    let ai_base = x.vm.space.classes.by_path("WillowGame.WillowAIPawn").unwrap();
+    let lv_props = vec![decl(&mut x.vm, "ExpLevel", PropKind::Int)];
+    x.vm.space.classes.define("Test.LeveledAI", Some(ai_base), lv_props).unwrap();
+    let ai = x.make("Test.LeveledAI");
+    x.set(ai, "ExpLevel", Value::Int(7));
+    let mind = x.make("WillowGame.WillowMind");
+    x.set(mind, "Pawn", Value::Object(Some(ai)));
+    let before = x.marks();
+    assert_eq!(level_of_off(&x.vm, Some(mind)).unwrap(), 7);
+    assert_eq!(level_of_off(&x.vm, Some(ai)).unwrap(), 7);
+    assert_eq!(x.marks(), before);
+
+    // Traversal limit error is distinct from loop error: MAX_CONTROLLERS + 1 distinct controllers.
+    let mut chain = Vec::with_capacity(MAX_CONTROLLERS + 1);
+    for _ in 0..=MAX_CONTROLLERS {
+        chain.push(x.make("WillowGame.WillowMind"));
+    }
+    let long = x.world(&chain);
+    assert_eq!(world_controller(&x.vm.space, Some(&x.vm.defs), long, (MAX_CONTROLLERS - 1) as u32).unwrap(), Some(chain[MAX_CONTROLLERS - 1]));
+    match world_controller(&x.vm.space, Some(&x.vm.defs), long, MAX_CONTROLLERS as u32) {
+        Err(VmError::Script { message, .. }) => {
+            assert!(message.contains("exceeds the traversal limit"), "{message}");
+            assert!(!message.contains("loops"), "{message}");
+        }
+        other => panic!("expected traversal limit error, got {other:?}"),
+    }
 }

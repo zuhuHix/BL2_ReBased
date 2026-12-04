@@ -79,6 +79,19 @@ running game. Off only; Reference unchanged. Section 5 (the `MountDeathNotify` o
      the 4,096 bound while keeping traversal order.
   Four new tests in `links5_13_14_tests.rs` cover cold `AdjustDamage` native calls, spawn-template `heap.archetype`,
   per-branch factor validation, non-finite/overflow rejection, `PoolGUID` malformed declarations and multi-node cycles.
+- **Review r2 (#824, Sol high):** five fixes on top of 4fc773ac:
+  1. `AdjustDamage` (`damage.rs`): `victim_health_off` now runs before `reset_summary` (passing `(health, max_health)`
+     into `adjust_damage_stages`), so a resident victim with a cold health-pool manager or slot pool returns `NotRead`
+     without erasing `DamageSummary`.
+  2. `damage.rs`: stage 2 uses load-free `level_of_off` (class-table checks only, never `is_player_controller` /
+     `find_class`), and stage 3 reuses the WPC resolved once in setup.
+  3. `victim_health_off`: checks `r.index < POOL_SLOTS` before checking manager residency/declaration so an
+     out-of-range `HealthPool` index with a cold manager falls back to `HealthVar`/`HealthMaxVar` (matching
+     `pools::resolve`).
+  4. Scalar health (`CurrentValue`, `MaxValue`, `HealthVar`, `HealthMaxVar`), stage-3 factor, and `ObjectArchetype`
+     declarations require `array_dim == 1`.
+  5. `world_controller`: separates the cycle error ("the controller list loops") from the traversal-limit error
+     ("exceeds the traversal limit").
 - **Measured:** see the GATES row of this lane.
 - **Verified:** the tests on invented data. **Not verified:** everything in the running game.
 - **Sensitive files:** none.

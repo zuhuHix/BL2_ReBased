@@ -130,6 +130,21 @@ fn declared(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> b
     }
 }
 
+/// That the class of `o` declares `name` with a scalar (`array_dim == 1`) kind `fits` accepts, else `VmError::Script`.
+fn scalar_declared(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let decl = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p));
+    match decl {
+        Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(()),
+        other => Err(bad(what, format!("{name} is declared as {other:?}, not scalar {want}"))),
+    }
+}
+
+/// Scalar object field `name` of `o` (`array_dim == 1`, `PropKind::Object`), else `VmError::Script`.
+fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    scalar_declared(vm, o, name, "an object", |k| matches!(k, PropKind::Object { .. }), what)?;
+    object(vm, o, name, what)
+}
 /// Checks that `o` is resident (no load), for callers in sibling combat modules (`damage.rs`).
 pub(crate) fn check_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     resident(vm, o)
@@ -171,8 +186,11 @@ pub fn world_controller(space: &ObjectSpace, defs: Option<&DefStore>, info: ObjR
     let mut seen: BTreeSet<ObjRef> = BTreeSet::new();
     let mut cursor = link(space, info, "ControllerList", WHAT)?;
     while let Some(c) = cursor {
-        if seen.len() >= MAX_CONTROLLERS || !seen.insert(c) {
+        if !seen.insert(c) {
             return Err(bad(WHAT, "the controller list loops"));
+        }
+        if seen.len() > MAX_CONTROLLERS {
+            return Err(bad(WHAT, format!("the controller list exceeds the traversal limit ({MAX_CONTROLLERS})")));
         }
         resident_in(space, defs, c, LINK_COLD)?;
         if seen.len() - 1 == index as usize {
@@ -292,8 +310,9 @@ pub fn clear_den_stats(vm: &Vm, component: ObjRef) -> Result<(), VmError> {
 
 // --- Section 6: AdjustDamage's instigator factors -------------------------------------------------------------------
 
-/// Reads a finite float or float-attribute property on `o`, else `VmError::Script`.
+/// Reads a scalar (`array_dim == 1`) finite float or float-attribute property on `o`, else `VmError::Script`.
 fn finite_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmError> {
+    scalar_declared(vm, o, name, "a float attribute", |k| matches!(k, PropKind::Float | PropKind::FloatAttribute), what)?;
     match read(vm, o, name, what)? {
         (Value::Float(f), PropKind::Float | PropKind::FloatAttribute) if f.is_finite() => Ok(f),
         (Value::Float(f), PropKind::Float | PropKind::FloatAttribute) => {
@@ -303,8 +322,9 @@ fn finite_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmErr
     }
 }
 
-/// Load-free, strictly typed health and max-health read for `AdjustDamage` in Off (review of #824): enforces
-/// residency on `victim` and any resolved `HealthPool` manager/pool, validates float declarations without coercing
+/// Load-free, strictly typed health and max-health read for `AdjustDamage` in Off (review of #824, r1 + r2): enforces
+/// residency on `victim` and any in-range `HealthPool` manager/pool (an out-of-range index falls back to
+/// `HealthVar`/`HealthMaxVar`, matching `pools::resolve`), validates scalar float declarations without coercing
 /// non-float values, and rejects non-finite health values.
 pub fn victim_health_off(vm: &Vm, victim: ObjRef) -> Result<(f32, f32), VmError> {
     const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
@@ -316,12 +336,12 @@ pub fn victim_health_off(vm: &Vm, victim: ObjRef) -> Result<(f32, f32), VmError>
             return Err(bad(WHAT, format!("HealthPool is declared as {kind:?}, not a struct")));
         }
         let r = ow_world::pools::read_ref(&vm.space, &pool_ref)?;
-        if let Some(m) = r.manager {
+        if let Some(m) = r.manager
+            && r.index < ow_world::pools::POOL_SLOTS
+        {
             resident(vm, m)?;
             check_resource_pools_decl(&vm.space, m, WHAT)?;
-            if r.index < ow_world::pools::POOL_SLOTS
-                && let Some(p) = ow_world::pools::slot(&vm.space, m, r.index)?
-            {
+            if let Some(p) = ow_world::pools::slot(&vm.space, m, r.index)? {
                 resident(vm, p)?;
                 scalar_byte(&vm.space, p, "PoolGUID", WHAT)?;
             }
@@ -338,6 +358,69 @@ pub fn victim_health_off(vm: &Vm, victim: ObjRef) -> Result<(f32, f32), VmError>
         return Err(bad(WHAT, "victim Pawn declares neither HealthPool nor HealthVar"));
     }
     Ok((0.0, 0.0))
+}
+
+/// Optional object property read on `&Vm` (load-free): `None` when the class does not declare the property or it holds
+/// a non-object / None value.
+fn opt_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else { return Ok(None) };
+    Ok(match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => *r,
+        _ => None,
+    })
+}
+
+/// Optional `ExpLevel` integer read on `&Vm` (load-free), matching `crate::hit::level_of`.
+fn opt_exp_level(vm: &Vm, o: ObjRef) -> Result<Option<i32>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, "ExpLevel") else { return Ok(None) };
+    let v = vm.space.read(o, PropAddr::scalar(p))?;
+    Ok(Some(match v {
+        Value::Int(i) => *i,
+        Value::Byte(b) => i32::from(*b),
+        Value::Float(f) => *f as i32,
+        _ => 0,
+    }))
+}
+
+/// Load-free Off version of `crate::hit::level_of` (review of #824, r2): uses class-table lookups (`by_path` /
+/// `is_child_of`) instead of `is_player_controller` / `find_class`, so a cold class never loads.
+pub fn level_of_off(vm: &Vm, actor: Option<ObjRef>) -> Result<i32, VmError> {
+    let Some(actor) = actor else { return Ok(0) };
+    let class = vm.space.heap.get(actor)?.class;
+    if !class_is(&vm.space, class, WILLOW_PLAYER_CONTROLLER) {
+        let ai_pawn = if class_is(&vm.space, class, MIND_CLASS) {
+            opt_object(vm, actor, "Pawn")?
+        } else if class_is(&vm.space, class, "WillowGame.WillowAIPawn") {
+            Some(actor)
+        } else {
+            None
+        };
+        if let Some(pawn) = ai_pawn
+            && let Some(level) = opt_exp_level(vm, pawn)?
+        {
+            return Ok(level);
+        }
+    }
+    let mut current = actor;
+    if let Some(controller) = opt_object(vm, current, "Controller")?
+        && opt_object(vm, current, "MyWillowMind")?.is_none()
+    {
+        current = controller;
+    }
+    if let Some(info) = opt_object(vm, current, "PlayerReplicationInfo")?
+        && let Some(level) = opt_exp_level(vm, info)?
+    {
+        return Ok(level);
+    }
+    let class_differs = vm.space.heap.get(current)?.class != class;
+    if let Some(pawn) = opt_object(vm, current, "Pawn")?
+        && class_differs
+    {
+        current = pawn;
+    }
+    Ok(opt_exp_level(vm, current)?.unwrap_or(0))
 }
 
 /// The pipeline's `DamageInstigatorWPC`: `instigator` when its class is a `WillowPlayerController` (the class table's
@@ -382,7 +465,7 @@ pub fn melee_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health
         return Err(bad(WHAT, format!("victim health ({health}) or max health ({max_health}) is not finite")));
     }
     let float = |k: &PropKind| matches!(k, PropKind::Float | PropKind::FloatAttribute);
-    declared(vm, wpc, "AttackInjuredMeleeDamageModifier", "a float attribute", float, WHAT)?;
+    scalar_declared(vm, wpc, "AttackInjuredMeleeDamageModifier", "a float attribute", float, WHAT)?;
     let threshold = crate::damage::INJURED_SHARE * max_health;
     if !threshold.is_finite() {
         return Err(bad(WHAT, format!("injured threshold ({threshold}) is not finite")));
@@ -404,8 +487,8 @@ pub fn gun_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health: 
         return Err(bad(WHAT, format!("victim health ({health}) or max health ({max_health}) is not finite")));
     }
     let float = |k: &PropKind| matches!(k, PropKind::Float | PropKind::FloatAttribute);
-    declared(vm, wpc, "TargetMinHealthDamageBoostPercent", "a float attribute", float, WHAT)?;
-    declared(vm, wpc, "TargetOverMinHealthGunDamageMultiplier", "a float attribute", float, WHAT)?;
+    scalar_declared(vm, wpc, "TargetMinHealthDamageBoostPercent", "a float attribute", float, WHAT)?;
+    scalar_declared(vm, wpc, "TargetOverMinHealthGunDamageMultiplier", "a float attribute", float, WHAT)?;
     if max_health > 0.0 {
         let ratio = health / max_health;
         if !ratio.is_finite() {
@@ -457,9 +540,9 @@ pub fn balanced_actor_type_identifier(vm: &Vm, pawn: ObjRef) -> Result<Option<St
     resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if class_is(&vm.space, class, WILLOW_PLAYER_PAWN) {
-        // Validate `ObjectArchetype`'s declaration, then prefer the heap's recorded spawn template over the copied slot
-        // (review of #824: `spawn_player_pawn` records Maya's template in `heap.archetype`).
-        let slot = object(vm, pawn, "ObjectArchetype", WHAT)?;
+        // Validate `ObjectArchetype`'s scalar declaration, then prefer the heap's recorded spawn template over the
+        // copied slot (review of #824, r1 + r2).
+        let slot = scalar_object(vm, pawn, "ObjectArchetype", WHAT)?;
         let archetype = vm.space.heap.get(pawn)?.archetype.or(slot);
         return identifier_of(vm, archetype);
     }
