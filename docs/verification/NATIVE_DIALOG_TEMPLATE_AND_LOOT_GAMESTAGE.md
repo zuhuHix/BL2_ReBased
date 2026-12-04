@@ -1,7 +1,7 @@
 # Native dialog templates, pawn loot game stage, stage 10 ShieldVar fallback, and BehaviorKernel allocators (2026-12-04)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE, decision
-2026-12-04-NNN. Read from the game executable with Ghidra (`tools/ghidra/run.ps1 -ReadOnly`, under the machine lock)
+2026-12-04-11. Read from the game executable with Ghidra (`tools/ghidra/run.ps1 -ReadOnly`, under the machine lock)
 and matched against the cooked packages with `tools/ghidra/class_layout.py`, written in our own words. No decompiler
 output, pseudo-code, addresses, offsets or listing structure is reproduced here, and raw output stays under ignored
 `local/analysis/dtlg/`. **Every rule is UNVERIFIED in the running game.** No live bl-sdk session was taken.

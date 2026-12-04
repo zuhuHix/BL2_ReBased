@@ -68,3 +68,8 @@ taken).
     logged Off headless presentation stand-in?
   - Unread branches kept `NotRead`: `WillowPlayerPawn.GetGameStage` UVHM Overpower cap check, stage 10 `ShieldVar > 0`
     with `ShieldMaxVar <= 0` and `absorbed > 0`, and `NATIVE_BEHAVIOR_PROVIDERS.md` open question 4 (replication-only).
+- **Hub ruling (2026-12-04):** Agreed with the analyst recommendation for `WillowDialogGlobalsDefinition.TriggerTemplateEvent`
+  and `StaticTriggerTemplateEvent` (Off only, Reference unchanged, UNVERIFIED): implement the exact C++ no-op when
+  `EventTag`, `DefaultTemplateGroup`, or `GearboxGlobals.TheDialogManager` is absent, and keep typed `NotRead` when
+  both a live `WillowDialogManager` and non-None `DefaultTemplateGroup` are present until `TriggerGroupEvent` is ported
+  (no headless stand-in over a live dialog manager).
