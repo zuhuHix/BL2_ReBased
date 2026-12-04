@@ -784,8 +784,11 @@ fn register_hit(vm: &mut Vm) -> Result<(), VmError> {
     })?;
 
     // DamageTypeDefinition.RecordRecentDamage(out RecentDamage, Damage, DamageInstigator, DamageTypeDefinition,
-    // bWasShieldDamage) (DD section 6): the damage added to the tracker's total and to its shield or health part.
+    // bWasShieldDamage) (DD section 6; Off: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 3.1).
     bind_fn(vm, "Engine.DamageTypeDefinition.RecordRecentDamage", |c| {
+        if c.vm.parity == ParityMode::Off {
+            return crate::recent_damage::record_recent_damage_off(c);
+        }
         let mut tracker = c.arg(0)?.clone();
         let damage = access::to_f32(arg_number(c, 1)?);
         let shield = c.has(4) && arg_truth(c, 4)?;

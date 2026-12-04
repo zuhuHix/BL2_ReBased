@@ -278,6 +278,11 @@ pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> 
             return Err(bad(format!("{name} is declared as {:?}[{}], not a scalar float", d.kind, d.array_dim)));
         }
     }
+    if let Some((_, d)) = vm.space.names.find("DamageSeverityPercent").and_then(|n| layout.field(n))
+        && (!matches!(d.kind, ow_object::layout::PropKind::Float) || d.array_dim != 1)
+    {
+        return Err(bad(format!("DamageSeverityPercent is declared as {:?}[{}], not a scalar float", d.kind, d.array_dim)));
+    }
     Ok(())
 }
 
@@ -672,11 +677,14 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         && let Some(v) = victim
     {
         let before = damage;
-        shield_plan = crate::shield_stage::plan_shield(vm, v, player_instigator, type_definition, damage)?;
+        shield_plan = crate::shield_stage::plan_shield(vm, v, instigator, player_instigator, source, type_definition, damage)?;
         if let Some(p) = &shield_plan {
             damage = p.carry;
             store(vm, &mut summary, "ShieldReduction", Value::Float(before - damage));
             store(vm, &mut summary, "DamageDealtToShields", Value::Float(p.absorbed));
+            if let Some(sev) = p.severity_percent {
+                store(vm, &mut summary, "DamageSeverityPercent", Value::Float(sev));
+            }
         }
     }
     // 10 in Reference: a victim with a valid shield pool is not modelled (said when it would apply).

@@ -28,6 +28,7 @@ pub mod protection_timer;
 pub mod dialog_templates;
 pub mod loot_gamestage;
 pub mod skill_event;
+pub mod recent_damage;
 pub mod links1314;
 pub mod loot;
 pub mod maya9;

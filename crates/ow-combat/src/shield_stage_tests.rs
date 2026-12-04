@@ -712,9 +712,16 @@ fn shield_world(constant: f32) -> Shield {
     vm.space.classes.define("Test.OddPool", Some(pool_class), vec![]).unwrap();
     let props = vec![decl(&mut vm, "Resource", o.clone())];
     vm.space.classes.define("Engine.ResourcePoolDefinition", Some(object), props).unwrap();
+    let tracker_props = vec![
+        decl(&mut vm, "TotalDamage", PropKind::Float),
+        decl(&mut vm, "HealthDamage", PropKind::Float),
+        decl(&mut vm, "ShieldDamage", PropKind::Float),
+    ];
+    let tracker = vm.space.classes.define_struct("Engine.DamageTypeDefinition.RecentDamageTracker", None, tracker_props).unwrap();
     let props = vec![
         decl(&mut vm, "ShieldArmor", PropKind::Struct(reference)),
         decl(&mut vm, "ShieldVar", PropKind::Int),
+        decl(&mut vm, "RecentDamage", PropKind::Struct(tracker)),
     ];
     vm.space.classes.define("WillowGame.WillowPawn", Some(actor), props).unwrap();
     let props = vec![
@@ -766,7 +773,7 @@ impl Shield {
     }
     fn plan(&mut self, damage: f32) -> Result<Option<ShieldPlan>, VmError> {
         let (victim, t) = (self.victim, self.damage_type);
-        plan_shield(&mut self.vm, victim, false, Some(t), damage)
+        plan_shield(&mut self.vm, victim, None, false, None, Some(t), damage)
     }
     fn marks(&self) -> (u64, u64, u64) {
         (self.vm.space.heap.committed_writes(), self.vm.rng.draws(), self.vm.defs.load_transitions())
@@ -816,9 +823,18 @@ fn the_shield_plan_reads_resident_objects_and_a_constant_factor_only() {
     let before = x.marks();
     commit_shield(&mut x.vm, &plan).unwrap();
     assert_eq!(x.marks(), before, "a zero-factor hit writes nothing");
-    // A constant factor of 1: the shield absorbs, so the pool write is checked, then the tracker refuses.
+    // A constant factor of 1: the shield absorbs 10 of 100 (non-depleting), plans RecentDamage and severity_percent,
+    // and commits both the pool (when authoritative) and RecentDamage (NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §3.2).
     x.factor(1.0, None);
-    assert_eq!(not_read(x.plan(10.0)), TRACKER);
+    let pool_ref_id = x.pool;
+    set(&mut x.vm, pool_ref_id, "bIsAuthoritative", Value::Bool(true));
+    let plan = x.plan(10.0).unwrap().unwrap();
+    assert_eq!((plan.absorbed, plan.carry, plan.new_value, plan.severity_percent), (10.0, 0.0, 90.0, Some(0.1)));
+    assert!(plan.recent_damage.is_some());
+    commit_shield(&mut x.vm, &plan).unwrap();
+    let p_class = x.vm.space.heap.get(x.pool).unwrap().class;
+    let cur_prop = x.vm.space.prop(p_class, "CurrentValue").unwrap();
+    assert_eq!(x.vm.space.read(x.pool, PropAddr::scalar(cur_prop)).unwrap(), &Value::Float(90.0));
 }
 
 /// Review r1 of #822, item 2: with anything absorbed, the pool write's needs are checked in the plan, before the
@@ -835,7 +851,8 @@ fn the_pool_write_is_checked_before_anything_is_written() {
     assert!(not_read(x.plan(10.0)).contains("an object the store has not loaded"));
     assert_eq!(x.marks(), before);
     set(&mut x.vm, pool, "Definition", Value::Object(None));
-    assert_eq!(not_read(x.plan(10.0)), TRACKER, "a known pool class, no definition: the checks pass");
+    let plan = x.plan(10.0).unwrap().unwrap();
+    assert_eq!((plan.absorbed, plan.new_value), (10.0, 90.0), "a known pool class, no definition: the checks pass");
     // A pool of a class the hook rule does not know: its hook's NotRead.
     let odd = make(&mut x.vm, "Test.OddPool");
     for (f, v) in [("PoolGUID", Value::Byte(3)), ("CurrentValue", Value::Float(100.0)), ("bIsAuthoritative", Value::Bool(true))] {
