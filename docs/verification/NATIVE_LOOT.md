@@ -49,7 +49,10 @@ loot level is NATIVE_PROGRESSION.md section 5 ("Region game stage"; the mission'
    calls `AIPawnBalanceDefinition.SetupPawnItemPoolList`, which writes the pawn's `ItemPoolList` (pool plus probability).
 2. Pools in that list whose `bAutoReadyItems` is **true** (class default true) are rolled once when the pawn's default
    inventory is added (script `AddDefaultInventory` calls `WillowPawn.AddPoolItems` with "readied" true) and the items are
-   given to the pawn: this is the gear the enemy fights with. If the pawn still has no weapon afterwards, script
+   given to the pawn: this is the gear the enemy fights with. *(Read since, 2026-12-04, UNVERIFIED in game:
+   [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 7 reads from bytecode that `AddPoolItems`
+   tests `PoolProbability` via `chance > 0.0 && FRand() <= chance` without `GetAmmoDropsPerPlayerMultiplier`, drawing
+   `FRand()` before the `chance > 0.0` guard just like `DropLootOnDeath`.)* If the pawn still has no weapon afterwards, script
    `AddDefaultWeapon` rolls the pawn class's `DefaultWeapon` balance once through
    `SpawnBalancedInventoryFromInventoryBalanceDefinition` at the pawn's own `GameStage` (not the item game stage).
 3. On death `WillowPawn.DropLootOnDeath` rolls the pools whose `bAutoReadyItems` is **false** (667 of the 826 pools in
@@ -154,7 +157,11 @@ player at the region's game stage (below).
   - Stage clamping to the pool's min/max happens only when a variance formula is supplied and `bSupportsGameStageVariance`.
   - Enemy drops pass no variance formula, so enemy stage is the unmodified item game stage.
 - **Open:** the engine helper behind `SourceResponsibleName`; the return value when only some picks fail (read: false if any
-  pick failed to spawn, nested results ignored).
+  pick failed to spawn, nested results ignored). *(Read since, 2026-12-04, UNVERIFIED in game:
+  [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) sections 2, 8, and 9 record keyed-pool runtime
+  population and empty fallback, the past-every-interval single-precision draw miss returning `false` without retry or
+  last-element fallback, and the cooked class and struct defaults for `ItemPoolDefinition`, `ItemPoolInfo`, and
+  `BalancedInventoryData`.)*
 
 ## Balance candidate expansion (internal; used by both spawn natives)
 - **Inputs:** a balance, a stage, a level cap (a cap of 0 or less means the global cap).
@@ -343,7 +350,10 @@ player at the region's game stage (below).
 - **GetCommonGearDropWeightBaseValue:** same shape for `GearDrops_CommonWeightModifier_PT1/PT2/PT3_BaseValueOverride`. The
   call site that uses it was not found in the script read.
 - **Open:** the stored values of the PT1 and PT2 overrides (they live in a package other than `Startup.upk`; the local
-  OpenBLCMM jar needed to read the observed dump is absent on this machine).
+  OpenBLCMM jar needed to read the observed dump is absent on this machine). *(Read since, 2026-12-04, UNVERIFIED in
+  game: [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) sections 4 to 6 record the exact playthrough
+  indexing, stage fallback, `1e-8` guard differences, and cooked values of `GD_Playthrough3Tuning.Balance.BalanceMod_PT3`
+  from `Gladiolus_Startup_SF.upk`.)*
 
 ## ItemPool.ToggleAllItemTypesDebug / IsAllItemTypesDebugEnabled
 - **Does:** toggle and read the global "all item types" debug flag used by the grade selection (see candidate expansion). Off
