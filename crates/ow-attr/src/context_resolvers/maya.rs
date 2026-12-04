@@ -143,27 +143,9 @@ fn scalar_byte(
     }
 }
 
-/// Reads scalar string property `name` on `o` with `array_dim == 1` validation.
-fn scalar_str(
-    space: &ObjectSpace,
-    o: ObjRef,
-    name: &str,
-    who: &'static str,
-) -> Result<String, AttrError> {
-    let (prop, kind) = scalar_decl(space, o, name, who)?;
-    if !matches!(kind, PropKind::Str) {
-        return Err(bad(format!(
-            "{who}: property {name} is declared as {kind:?}, expected a string"
-        )));
-    }
-    match space.read(o, PropAddr::scalar(prop))? {
-        Value::Str(s) => Ok(s.to_string()),
-        other => Err(bad(format!(
-            "{who}: property {name} holds {}, expected a string",
-            other.kind_name()
-        ))),
-    }
-}
+/// Index of the leaf `FName` slot in `Core.Object.NameBasedObjectPath.PathComponentNames[6]`
+/// (reconciled `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.1, PR #848 @ `081f626`).
+const NAME_BASED_PATH_LEAF_SLOT: usize = 5;
 
 /// Extracts the `ObjectName` leaf of `o` without loading its slots.
 fn object_leaf_name(space: &ObjectSpace, o: ObjRef) -> Result<String, AttrError> {
@@ -171,26 +153,86 @@ fn object_leaf_name(space: &ObjectSpace, o: ObjRef) -> Result<String, AttrError>
     Ok(space.names.text(name).into_owned())
 }
 
-/// UNVERIFIED (fitted): extracts the leaf `FName` from `AssociatedSkillPathName` by unwrapping an optional
-/// `Class'...'` wrapper and taking the last `.` / `:` segment (e.g. `"GD_Siren_Skills.Motion.Converge"`,
-/// `"SkillDefinition'GD_Siren_Skills.Motion.Converge'"`, or `"Converge"`). Empty or `"None"` returns `None`.
-fn path_leaf_name(path: &str) -> Option<&str> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Reads the leaf `FName` from `AssociatedSkillPathName.PathComponentNames[5]` (`Core.Object.NameBasedObjectPath`,
+/// reconciled PR #848 @ `081f626` section 3.1). Requires `AssociatedSkillPathName` to be a scalar (`array_dim == 1`)
+/// `Struct` whose `PathComponentNames` field is a `Name` array containing slot 5. Returns `Ok(None)` when slot 5 is
+/// empty or `"None"`.
+fn associated_skill_path_leaf(
+    space: &ObjectSpace,
+    resolver: ObjRef,
+    who: &'static str,
+) -> Result<Option<String>, AttrError> {
+    let (prop, kind) = scalar_decl(space, resolver, "AssociatedSkillPathName", who)?;
+    if !matches!(kind, PropKind::Struct(_)) {
+        return Err(bad(format!(
+            "{who}: property AssociatedSkillPathName is declared as {kind:?}, expected a NameBasedObjectPath struct"
+        )));
     }
-    let unwrapped = if let Some(rest) = trimmed.strip_suffix('\'')
-        && let Some((_, inner)) = rest.split_once('\'')
-    {
-        inner.trim()
-    } else {
-        trimmed
+    let val = space.read(resolver, PropAddr::scalar(prop))?;
+    let Some(s) = val.as_struct() else {
+        return Err(bad(format!(
+            "{who}: property AssociatedSkillPathName holds {}, expected a struct",
+            val.kind_name()
+        )));
     };
-    let leaf = unwrapped.rsplit(['.', ':']).next().unwrap_or(unwrapped).trim();
-    if leaf.is_empty() || leaf.eq_ignore_ascii_case("None") {
-        None
-    } else {
-        Some(leaf)
+    let Some(layout) = space.classes.struct_layout(s.ty) else {
+        return Err(bad(format!("{who}: AssociatedSkillPathName struct has no layout")));
+    };
+    let Some(field_name) = space.names.find("PathComponentNames") else {
+        return Err(bad(format!("{who}: AssociatedSkillPathName declares no PathComponentNames")));
+    };
+    let Some((first_entry, decl)) = layout.field(field_name) else {
+        return Err(bad(format!("{who}: AssociatedSkillPathName declares no PathComponentNames")));
+    };
+    let slot_val = match &decl.kind {
+        PropKind::Name => {
+            if usize::try_from(decl.array_dim).unwrap_or(0) <= NAME_BASED_PATH_LEAF_SLOT {
+                return Err(bad(format!(
+                    "{who}: PathComponentNames has array_dim {}, expected > {NAME_BASED_PATH_LEAF_SLOT}",
+                    decl.array_dim
+                )));
+            }
+            let idx = usize::try_from(first_entry)
+                .ok()
+                .and_then(|base| base.checked_add(NAME_BASED_PATH_LEAF_SLOT))
+                .ok_or_else(|| bad(format!("{who}: PathComponentNames slot index overflow")))?;
+            s.fields.get(idx).ok_or_else(|| {
+                bad(format!(
+                    "{who}: AssociatedSkillPathName struct missing PathComponentNames[{NAME_BASED_PATH_LEAF_SLOT}]"
+                ))
+            })?
+        }
+        PropKind::Array(inner) if decl.array_dim == 1 && matches!(**inner, PropKind::Name) => {
+            let idx = usize::try_from(first_entry)
+                .map_err(|_| bad(format!("{who}: PathComponentNames entry index overflow")))?;
+            let Some(Value::Array(items)) = s.fields.get(idx) else {
+                return Err(bad(format!("{who}: PathComponentNames holds non-array value")));
+            };
+            let Some(item) = items.get(NAME_BASED_PATH_LEAF_SLOT) else {
+                return Ok(None);
+            };
+            item
+        }
+        other => {
+            return Err(bad(format!(
+                "{who}: PathComponentNames is declared as {other:?}[{}], expected Name[6]",
+                decl.array_dim
+            )));
+        }
+    };
+    match slot_val {
+        Value::Name(n) => {
+            let text = space.names.text(*n);
+            if text.is_empty() || text.eq_ignore_ascii_case("None") {
+                Ok(None)
+            } else {
+                Ok(Some(text.into_owned()))
+            }
+        }
+        other => Err(bad(format!(
+            "{who}: PathComponentNames[{NAME_BASED_PATH_LEAF_SLOT}] holds {}, expected a Name",
+            other.kind_name()
+        ))),
     }
 }
 
@@ -382,8 +424,8 @@ fn declares_interface_read_only(
 /// 1. `None` -> `None`.
 /// 2. Non-`Engine.Controller` (or `WorldInfo == None`) -> returns `Source` unchanged.
 /// 3. `WorldInfo.Game` cast to `WillowGameInfo` -> `SkillEffectManager` (else `None`).
-/// 4. Matches `AssociatedSkill.ObjectName` (or leaf `FName` of `AssociatedSkillPathName` when `AssociatedSkill` is
-///    `None`) in `SkillEffectManager.ActiveSkills` for `Controller`, regardless of `SkillState`.
+/// 4. Matches `AssociatedSkill.ObjectName` (or `AssociatedSkillPathName.PathComponentNames[5]` when `AssociatedSkill`
+///    is `None`) in `SkillEffectManager.ActiveSkills` for `Controller`, regardless of `SkillState`.
 pub(crate) fn skill_off(
     resolver: ObjRef,
     source: Option<ObjRef>,
@@ -407,12 +449,10 @@ pub(crate) fn skill_off(
     let target_name = if let Some(assoc) = scalar_object(space, resolver, "AssociatedSkill", WHO)? {
         object_leaf_name(space, assoc)?
     } else {
-        // UNVERIFIED (fitted): last-segment extraction and `Class'...'` unwrapping of `AssociatedSkillPathName`.
-        let path = scalar_str(space, resolver, "AssociatedSkillPathName", WHO)?;
-        let Some(leaf) = path_leaf_name(&path) else {
+        let Some(leaf) = associated_skill_path_leaf(space, resolver, WHO)? else {
             return Ok(None);
         };
-        leaf.to_string()
+        leaf
     };
     active_skill_for_instigator_by_name(space, defs, manager, s, &target_name, WHO)
 }

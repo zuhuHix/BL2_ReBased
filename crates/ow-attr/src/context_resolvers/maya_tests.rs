@@ -174,12 +174,33 @@ fn make_skill(m: &mut MayaWorld, name: &str, def: Option<ObjRef>, instigator: Op
 #[test]
 fn skill_resolver_off_covers_none_passthrough_by_object_and_by_path_and_all_states() {
     let mut m = maya_world();
+    let path_struct_props = vec![
+        PropertyDecl::new(m.w.space.names.intern("PathComponentNames"), PropKind::Name).with_array_dim(6),
+        PropertyDecl::new(
+            m.w.space.names.intern("IsSubobjectMask"),
+            PropKind::Byte { enum_: None },
+        ),
+    ];
+    let path_struct = m
+        .w
+        .space
+        .classes
+        .define_struct("Core.Object.NameBasedObjectPath", None, path_struct_props)
+        .unwrap();
+    let make_path = |space: &mut ObjectSpace, slots: [&str; 6]| {
+        let mut fields: Vec<Value> = slots
+            .into_iter()
+            .map(|n| Value::Name(space.names.intern(n)))
+            .collect();
+        fields.push(Value::Byte(0));
+        Value::structure(path_struct, fields)
+    };
     let r = m.w.resolver(
         m.object,
         SKILL_RESOLVER,
         vec![
             ("AssociatedSkill", obj_kind(m.skill_def_c)),
-            ("AssociatedSkillPathName", PropKind::Str),
+            ("AssociatedSkillPathName", PropKind::Struct(path_struct)),
         ],
     );
     let wi = m.w.obj(m.world_info_c, "WorldInfo_0");
@@ -231,26 +252,63 @@ fn skill_resolver_off_covers_none_passthrough_by_object_and_by_path_and_all_stat
     m.w.link(r, "AssociatedSkill", def_a);
     assert_eq!(walk(&m.sys, &[Some(r)], Some(ctrl), &mut m.w), Ok(Some(s_paused)));
 
-    // 5. AssociatedSkill == None -> uses AssociatedSkillPathName leaf FName (full path, class-quoted path, plain name).
+    // 5. AssociatedSkill == None -> reads AssociatedSkillPathName.PathComponentNames[5] (reconciled #848 §3.1).
     m.w.set(r, "AssociatedSkill", Value::Object(None));
-    for path in [
-        "GD_Siren_Skills.Harmony.Skill_Wreck",
-        "SkillDefinition'GD_Siren_Skills.Harmony.Skill_Wreck'",
-        "SKILL_WRECK",
-    ] {
-        m.w.set(r, "AssociatedSkillPathName", Value::Str(path.into()));
+    for leaf in ["Skill_Wreck", "SKILL_WRECK"] {
+        let v = make_path(&mut m.w.space, ["GD_Siren_Skills", "Harmony", "None", "None", "None", leaf]);
+        m.w.set(r, "AssociatedSkillPathName", v);
         assert_eq!(
             walk(&m.sys, &[Some(r)], Some(ctrl), &mut m.w),
             Ok(Some(s_deactivated)),
-            "path={path}"
+            "leaf={leaf}"
         );
     }
 
-    // Empty / "None" / unmatched path -> None.
-    for path in ["", "None", "GD_Siren_Skills.Motion.Nonexistent"] {
-        m.w.set(r, "AssociatedSkillPathName", Value::Str(path.into()));
-        assert_eq!(walk(&m.sys, &[Some(r)], Some(ctrl), &mut m.w), Ok(None), "path={path}");
+    // Slot 5 empty / "None" / unmatched -> None (even when earlier slots hold a matching skill name).
+    for slots in [
+        ["None", "None", "None", "None", "None", ""],
+        ["Skill_Wreck", "Skill_Wreck", "Skill_Wreck", "Skill_Wreck", "Skill_Wreck", "None"],
+        ["GD_Siren_Skills", "Motion", "None", "None", "None", "Nonexistent"],
+    ] {
+        let v = make_path(&mut m.w.space, slots);
+        m.w.set(r, "AssociatedSkillPathName", v);
+        assert_eq!(walk(&m.sys, &[Some(r)], Some(ctrl), &mut m.w), Ok(None), "slots={slots:?}");
     }
+
+    // Malformed PathComponentNames (array_dim < 6) and non-struct AssociatedSkillPathName -> BadData.
+    let short_props = vec![
+        PropertyDecl::new(m.w.space.names.intern("PathComponentNames"), PropKind::Name).with_array_dim(3),
+    ];
+    let short_struct = m
+        .w
+        .space
+        .classes
+        .define_struct("Test.ShortNameBasedObjectPath", None, short_props)
+        .unwrap();
+    let bad_short = m.w.resolver(
+        m.object,
+        "Test.ShortPathSkillResolver",
+        vec![
+            ("AssociatedSkill", obj_kind(m.skill_def_c)),
+            ("AssociatedSkillPathName", PropKind::Struct(short_struct)),
+        ],
+    );
+    assert!(matches!(
+        crate::context_resolvers::maya::skill_off(bad_short, Some(ctrl), &mut crate::api::EvalCx::new(&mut m.w)),
+        Err(AttrError::BadData { .. })
+    ));
+    let bad_str = m.w.resolver(
+        m.object,
+        "Test.StrPathSkillResolver",
+        vec![
+            ("AssociatedSkill", obj_kind(m.skill_def_c)),
+            ("AssociatedSkillPathName", PropKind::Str),
+        ],
+    );
+    assert!(matches!(
+        crate::context_resolvers::maya::skill_off(bad_str, Some(ctrl), &mut crate::api::EvalCx::new(&mut m.w)),
+        Err(AttrError::BadData { .. })
+    ));
 
     // 6. WorldInfo.Game == None or non-WillowGameInfo -> None.
     let plain_game = m.w.obj(m.game_info_c, "PlainGame");

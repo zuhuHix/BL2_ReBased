@@ -15,9 +15,10 @@ alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA 
     or `WorldInfo == None` returns `Source` unchanged; `Controller` resolves `WorldInfo.Game` (`WillowGameInfo`) and
     `GlobalSkillManager` (refusing `NotPorted` when `GlobalSkillManager == None` on `ROLE_Authority`, returning `None`
     when non-authority), then scans `SkillEffectManager.ActiveSkills` from index 0 for the first matching
-    `SkillInstigator == Controller` and case-insensitive `Definition.ObjectName` from `AssociatedSkill` (or the leaf
-    `FName` of `AssociatedSkillPathName` when `AssociatedSkill == None`; last-segment extraction and `Class'...'`
-    unwrapping are `UNVERIFIED (fitted)`) regardless of `SkillState`. `Reference` stays `NotRead`.
+    `SkillInstigator == Controller` and case-insensitive `Definition.ObjectName` from `AssociatedSkill` (or
+    `AssociatedSkillPathName.PathComponentNames[5]`, the leaf `FName` slot of `Core.Object.NameBasedObjectPath`, when
+    `AssociatedSkill == None`; reconciled PR #848 @ `081f626` section 3.1) regardless of `SkillState`. `Reference`
+    stays `NotRead`.
   - **`WillowGame.WillowMindAttributeContextResolver` (section 3.2, Off):** `WillowGame.WillowMind` returns itself; any
     `Engine.Pawn` casts `Pawn.Controller` to `WillowGame.WillowMind` (never falling through to `Actor.Owner`); any
     other `Engine.Actor` recurses on `Actor.Owner` with cycle and depth (64) guards; else `None`. `Reference` keeps the
@@ -79,10 +80,17 @@ alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA 
     `SkillTree::current_proficiency_skill` (still returning `NotRead` until the `PlayerSkillTree` is initialized with
     proficiencies; worlds without `ow_skills::tree::Pack` receive `LayerAbsent`). `StatusEffectsComponent` remains open
     (`LayerAbsent`) because no status-effects component layer is registered yet.
-  - **LOW-3 (`crates/ow-attr/src/context_resolvers/maya.rs`):** explicitly labeled `AssociatedSkillPathName`
-    last-segment extraction and `Class'...'` unwrapping as `UNVERIFIED (fitted)`.
+  - **LOW-3 (`crates/ow-attr/src/context_resolvers/maya.rs`):** originally labeled string splitting as `UNVERIFIED (fitted)`;
+    replaced below in sync with reconciled `#848` (`081f626`).
   - **LOW-4 (`crates/ow-skills/src/action_skill/evaluators.rs`):** removed the `Skill == None` early return in
     `SkillExpressionEvaluator` so `ActiveSkills` is scanned literally per `#848` section 4.5, with unit test coverage.
   - **LOW-5 (`crates/ow-skills/src/action_skill/evaluators.rs`):** changed `controller_world_info` to return
     `NotYet { NotRead }` (instead of silent `false`) when the controller declares no `WorldInfo` and no `Actors`
     service is installed, matching `ow-attr`, with unit test coverage.
+- **Sync with reconciled #848 (`081f626`, 2026-12-04):**
+  - Replaced string splitting / `Class'...'` unwrapping in `crates/ow-attr/src/context_resolvers/maya.rs` with reading
+    `AssociatedSkillPathName` as a scalar `Core.Object.NameBasedObjectPath` struct and indexing
+    `PathComponentNames[5]` (the leaf `FName` slot, strict `array_dim == 1` on the struct property and `array_dim > 5`
+    bounds check on `PathComponentNames`). Updated `crates/ow-attr/src/context_resolvers/maya_tests.rs` to declare
+    `Core.Object.NameBasedObjectPath` (`PathComponentNames[6]` + `IsSubobjectMask`) and test slot-5 lookup, empty/None
+    slot-5 handling, and short-array `BadData` rejection.
