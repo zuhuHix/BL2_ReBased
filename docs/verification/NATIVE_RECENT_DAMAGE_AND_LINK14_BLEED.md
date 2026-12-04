@@ -1,6 +1,6 @@
 # `RecordRecentDamage`, `RecentDamageTracker`, and the unread natives of links 13 and 14 (2026-12-04)
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-RECENT-DAMAGE-AND-LINK14-BLEED (decision 2026-12-04-NNN), the
+AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-RECENT-DAMAGE-AND-LINK14-BLEED (decision 2026-12-04-05), the
 analyst half of the clean room: **another lane implements this note.** Raw output stays under ignored
 `local/analysis/rdl14/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or
 listing structure. **Every rule here is UNVERIFIED in the running game.**

@@ -70,7 +70,7 @@ shield-absorption `TRACKER` refusal in Off; and (2) the remaining unread/unresol
 `PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`, `SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`,
 `SetLocation`/`NoFailSetPawnLocation`, `SetRotation`, `ResetAI`, `MarkDLEsForUpdate`,
 `RefreshPawnGearLikenessComponents`, `SetHidden`). No code changed, so no measured number moved. UNVERIFIED in game.
-Decision 2026-12-04-NNN.
+Decision 2026-12-04-05.
 
 **IMPL-LINKS-5-13-14-TAIL (2026-12-04, pc-hummer, on fix/rust-links-5-13-14-tail, branched from
 origin/fix/rust-links-3-4-tail cbadaac6):** AI-assisted (Antigravity / Claude Opus 5.5 and Gemini 4 Neon). #821's
