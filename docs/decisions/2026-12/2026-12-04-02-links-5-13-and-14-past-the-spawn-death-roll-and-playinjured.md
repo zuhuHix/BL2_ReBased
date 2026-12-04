@@ -62,6 +62,23 @@ running game. Off only; Reference unchanged. Section 5 (the `MountDeathNotify` o
   counted prefix (no counter moved: no prefix, kind kept; after a write: once); the interface tables on an invented
   decoded package (cold `NotRead`, resolved at set-up, then answered with nothing loaded); the telemetry stand-in;
   Reference binds, installs and logs nothing.
+- **Review of #824, r1 (Sol, xhigh):** six fixes on top of fcdebdb8:
+  1. `AdjustDamage` (`damage.rs`): Off residency checks for pipeline, victim and instigator now run before `reset_summary`
+     and before any health/controller reads; Off victim health is read load-free (`victim_health_off`) enforcing float
+     declarations without coercing via `number`; Off controller classification uses the class table only (`by_path` /
+     `is_child_of`), never `find_class`.
+  2. `GetBalancedActorTypeIdentifier` (`WillowPlayerPawn`): validates `ObjectArchetype`'s declaration and prefers the
+     heap's recorded spawn template (`heap.archetype`) over the copied property slot.
+  3. `damage_instigator_wpc`: checks residency and class once; factor declarations are validated only by the branch
+     (`gun_factor` vs `melee_factor`) that reads them.
+  4. `gun_factor`, `melee_factor` and `scale_damage`: reject non-finite thresholds, multipliers, health values and
+     multiplication overflow (`VmError::Script`).
+  5. `controller_pool`: validates `PoolGUID` as a scalar plain byte (`PropKind::Byte`, `array_dim == 1`) before calling
+     `existing_pool_in`, rejecting `ByteAttribute` and static byte arrays.
+  6. `world_controller`: uses a `BTreeSet` (N7-compliant, avoiding `std::collections::HashSet`) for cycle detection with
+     the 4,096 bound while keeping traversal order.
+  Four new tests in `links5_13_14_tests.rs` cover cold `AdjustDamage` native calls, spawn-template `heap.archetype`,
+  per-branch factor validation, non-finite/overflow rejection, `PoolGUID` malformed declarations and multi-node cycles.
 - **Measured:** see the GATES row of this lane.
 - **Verified:** the tests on invented data. **Not verified:** everything in the running game.
 - **Sensitive files:** none.

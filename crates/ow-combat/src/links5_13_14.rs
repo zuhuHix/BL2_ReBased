@@ -34,6 +34,7 @@
 //!   ([`bind_resolve_context`]) with the partial-writes prefix only when one of #518's counters moved.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use ow_attr::api::{AttrError, EngineQuery, WorldParts};
@@ -78,8 +79,8 @@ const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
 const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
 const WILLOW_PLAYER_PAWN: &str = "WillowGame.WillowPlayerPawn";
 const VEHICLE: &str = "Engine.Vehicle";
-/// The longest controller chain walked (a Rust-only bound against a list that never ends).
-const MAX_CONTROLLERS: usize = 65_536;
+/// The longest controller chain walked (a Rust-only bound matching `AmmoDropWeightAttributeValueResolver`).
+const MAX_CONTROLLERS: usize = 4_096;
 
 /// The harness line of [`DownTelemetryNoOp`]'s call, once per call.
 pub const DOWN_LINE: &str = "harness input: WillowLeviathanService.RecordCharacterDownEventForPlayer: no telemetry \
@@ -129,23 +130,54 @@ fn declared(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> b
     }
 }
 
+/// Checks that `o` is resident (no load), for callers in sibling combat modules (`damage.rs`).
+pub(crate) fn check_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    resident(vm, o)
+}
+
+/// Validates that `o` declares `name` as a scalar plain byte (`PropKind::Byte`, `array_dim == 1`), else
+/// `VmError::Script` (rejects `ByteAttribute` and static byte arrays).
+fn scalar_byte(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let class = space.heap.get(o)?.class;
+    let p = space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    let d = space.classes.decl(p).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
+    if d.array_dim != 1 || !matches!(d.kind, PropKind::Byte { .. }) {
+        return Err(bad(what, format!("{name} is declared as {:?}[{}], not a scalar byte", d.kind, d.array_dim)));
+    }
+    Ok(())
+}
+
+/// Validates that `manager` declares `ResourcePools` as a 16-element static array of object references.
+fn check_resource_pools_decl(space: &ObjectSpace, manager: ObjRef, what: &str) -> Result<(), VmError> {
+    let class = space.heap.get(manager)?.class;
+    let p = space.prop(class, "ResourcePools").ok_or_else(|| bad(what, "declares no ResourcePools"))?;
+    let d = space.classes.decl(p).ok_or_else(|| bad(what, "ResourcePools undeclared"))?;
+    if d.array_dim != i32::from(ow_world::pools::POOL_SLOTS) || !matches!(d.kind, PropKind::Object { .. }) {
+        return Err(bad(
+            what,
+            format!("ResourcePools is declared as {:?}[{}], not Object[{}]", d.kind, d.array_dim, ow_world::pools::POOL_SLOTS),
+        ));
+    }
+    let _ = ow_world::pools::slot(space, manager, 0)?;
+    Ok(())
+}
+
 // --- Section 3: the death roll's engine queries ---------------------------------------------------------------------
 
 /// The controller at `index` of the world info's controller chain (module documentation). Reads only.
 pub fn world_controller(space: &ObjectSpace, defs: Option<&DefStore>, info: ObjRef, index: u32) -> Result<Option<ObjRef>, VmError> {
     const WHAT: &str = "the world-controller query";
     resident_in(space, defs, info, "the controller list: the world info is not loaded (a load is a write)")?;
-    let mut seen: Vec<ObjRef> = Vec::new();
+    let mut seen: BTreeSet<ObjRef> = BTreeSet::new();
     let mut cursor = link(space, info, "ControllerList", WHAT)?;
     while let Some(c) = cursor {
-        if seen.contains(&c) || seen.len() >= MAX_CONTROLLERS {
+        if seen.len() >= MAX_CONTROLLERS || !seen.insert(c) {
             return Err(bad(WHAT, "the controller list loops"));
         }
         resident_in(space, defs, c, LINK_COLD)?;
-        if seen.len() == index as usize {
+        if seen.len() - 1 == index as usize {
             return Ok(Some(c));
         }
-        seen.push(c);
         cursor = link(space, c, "NextController", WHAT)?;
     }
     Ok(None)
@@ -170,12 +202,13 @@ pub fn controller_pool(
     };
     resident_in(space, defs, manager, "the controller-pool query: a pool manager the store has not loaded (a load is a write)")?;
     // Check `ResourcePools`' declaration (16 object slots) even when the map has no entry for this manager.
-    let _ = ow_world::pools::slot(space, manager, 0)?;
+    check_resource_pools_decl(space, manager, WHAT)?;
     let map_slot = slot_of(manager);
     if let Some(i) = map_slot.filter(|i| *i < ow_world::pools::POOL_SLOTS)
         && let Some(pool) = ow_world::pools::slot(space, manager, i)?
     {
         resident_in(space, defs, pool, "the controller-pool query: a pool the store has not loaded (a load is a write)")?;
+        scalar_byte(space, pool, "PoolGUID", WHAT)?;
     }
     let reference = ow_world::pools::existing_pool_in(space, map_slot, manager)?;
     match reference.data {
@@ -259,8 +292,57 @@ pub fn clear_den_stats(vm: &Vm, component: ObjRef) -> Result<(), VmError> {
 
 // --- Section 6: AdjustDamage's instigator factors -------------------------------------------------------------------
 
+/// Reads a finite float or float-attribute property on `o`, else `VmError::Script`.
+fn finite_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmError> {
+    match read(vm, o, name, what)? {
+        (Value::Float(f), PropKind::Float | PropKind::FloatAttribute) if f.is_finite() => Ok(f),
+        (Value::Float(f), PropKind::Float | PropKind::FloatAttribute) => {
+            Err(bad(what, format!("{name} is not finite ({f})")))
+        }
+        (_, kind) => Err(bad(what, format!("{name} is declared as {kind:?}, not a float attribute"))),
+    }
+}
+
+/// Load-free, strictly typed health and max-health read for `AdjustDamage` in Off (review of #824): enforces
+/// residency on `victim` and any resolved `HealthPool` manager/pool, validates float declarations without coercing
+/// non-float values, and rejects non-finite health values.
+pub fn victim_health_off(vm: &Vm, victim: ObjRef) -> Result<(f32, f32), VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
+    resident(vm, victim)?;
+    let class = vm.space.heap.get(victim)?.class;
+    if vm.space.prop(class, "HealthPool").is_some() {
+        let (pool_ref, kind) = read(vm, victim, "HealthPool", WHAT)?;
+        if !matches!(kind, PropKind::Struct(_)) {
+            return Err(bad(WHAT, format!("HealthPool is declared as {kind:?}, not a struct")));
+        }
+        let r = ow_world::pools::read_ref(&vm.space, &pool_ref)?;
+        if let Some(m) = r.manager {
+            resident(vm, m)?;
+            check_resource_pools_decl(&vm.space, m, WHAT)?;
+            if r.index < ow_world::pools::POOL_SLOTS
+                && let Some(p) = ow_world::pools::slot(&vm.space, m, r.index)?
+            {
+                resident(vm, p)?;
+                scalar_byte(&vm.space, p, "PoolGUID", WHAT)?;
+            }
+        }
+        return match ow_world::pools::resolve(&vm.space, r)?.1 {
+            Some(pool) => Ok((finite_float(vm, pool, "CurrentValue", WHAT)?, finite_float(vm, pool, "MaxValue", WHAT)?)),
+            None => Ok((finite_float(vm, victim, "HealthVar", WHAT)?, finite_float(vm, victim, "HealthMaxVar", WHAT)?)),
+        };
+    }
+    if vm.space.prop(class, "HealthVar").is_some() || vm.space.prop(class, "HealthMaxVar").is_some() {
+        return Ok((finite_float(vm, victim, "HealthVar", WHAT)?, finite_float(vm, victim, "HealthMaxVar", WHAT)?));
+    }
+    if class_is(&vm.space, class, "Engine.Pawn") {
+        return Err(bad(WHAT, "victim Pawn declares neither HealthPool nor HealthVar"));
+    }
+    Ok((0.0, 0.0))
+}
+
 /// The pipeline's `DamageInstigatorWPC`: `instigator` when its class is a `WillowPlayerController` (the class table's
-/// lookup only), resident, else `NotRead`; any other instigator, or none, None. Reads only, never loads.
+/// lookup only), resident, else `NotRead`; any other resident instigator, or none, None. Reads only, never loads.
+/// Individual factor declarations are validated only by the branch (`gun_factor` / `melee_factor`) that reads them.
 pub fn damage_instigator_wpc(vm: &Vm, instigator: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
     let Some(inst) = instigator else { return Ok(None) };
     resident(vm, inst)?;
@@ -268,29 +350,44 @@ pub fn damage_instigator_wpc(vm: &Vm, instigator: Option<ObjRef>) -> Result<Opti
     if !class_is(&vm.space, class, WILLOW_PLAYER_CONTROLLER) {
         return Ok(None);
     }
-    // The three factors' declarations, checked once the factors may be read (float attributes, or plain floats).
-    let float = |k: &PropKind| matches!(k, PropKind::Float | PropKind::FloatAttribute);
-    for name in ["AttackInjuredMeleeDamageModifier", "TargetMinHealthDamageBoostPercent", "TargetOverMinHealthGunDamageMultiplier"] {
-        declared(vm, inst, name, "a float attribute", float, "WillowDamagePipeline.AdjustDamage")?;
-    }
     Ok(Some(inst))
 }
 
-/// The current value of the controller's float attribute `name` (its stored value, as stage 3 read it before).
+/// The current finite value of the controller's float attribute `name`.
 fn controller_float(vm: &Vm, wpc: ObjRef, name: &str) -> Result<f32, VmError> {
+    finite_float(vm, wpc, name, "WillowDamagePipeline.AdjustDamage")
+}
+
+/// Multiplies `damage` by `factor`, rejecting non-finite inputs or a non-finite product (`VmError::Script`).
+pub fn scale_damage(damage: f32, factor: f32) -> Result<f32, VmError> {
     const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
-    match read(vm, wpc, name, WHAT)? {
-        (Value::Float(f), PropKind::Float | PropKind::FloatAttribute) => Ok(f),
-        (_, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not a float attribute"))),
+    if !damage.is_finite() || !factor.is_finite() {
+        return Err(bad(WHAT, format!("damage ({damage}) or factor ({factor}) is not finite")));
     }
+    let scaled = damage * factor;
+    if !scaled.is_finite() {
+        return Err(bad(WHAT, format!("damage multiplication overflowed ({damage} * {factor})")));
+    }
+    Ok(scaled)
 }
 
 /// The melee factor: `AttackInjuredMeleeDamageModifier` of `wpc` when it is set and the victim's health is below 30% of
-/// its maximum; otherwise 1, reading nothing more. The victim must be resident. Reads only.
+/// its maximum; otherwise 1, reading nothing more. Validates `AttackInjuredMeleeDamageModifier`'s declaration only on
+/// this branch and rejects non-finite health or modifier values. Reads only.
 pub fn melee_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health: f32, max_health: f32) -> Result<f32, VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
     let (Some(wpc), Some(victim)) = (wpc, victim) else { return Ok(1.0) };
     resident(vm, victim)?;
-    if max_health > 0.0 && health < crate::damage::INJURED_SHARE * max_health {
+    if !health.is_finite() || !max_health.is_finite() {
+        return Err(bad(WHAT, format!("victim health ({health}) or max health ({max_health}) is not finite")));
+    }
+    let float = |k: &PropKind| matches!(k, PropKind::Float | PropKind::FloatAttribute);
+    declared(vm, wpc, "AttackInjuredMeleeDamageModifier", "a float attribute", float, WHAT)?;
+    let threshold = crate::damage::INJURED_SHARE * max_health;
+    if !threshold.is_finite() {
+        return Err(bad(WHAT, format!("injured threshold ({threshold}) is not finite")));
+    }
+    if max_health > 0.0 && health < threshold {
         return controller_float(vm, wpc, "AttackInjuredMeleeDamageModifier");
     }
     Ok(1.0)
@@ -298,12 +395,25 @@ pub fn melee_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health
 
 /// The bullet factor: with `wpc` set and the victim's health share above its `TargetMinHealthDamageBoostPercent`,
 /// its `TargetOverMinHealthGunDamageMultiplier`; otherwise 1 (with no `wpc` the stage's bullet branch is skipped).
-/// The victim must be resident. Reads only.
+/// Validates the two gun declarations only on this branch and rejects non-finite inputs. Reads only.
 pub fn gun_factor(vm: &Vm, wpc: Option<ObjRef>, victim: Option<ObjRef>, health: f32, max_health: f32) -> Result<f32, VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
     let (Some(wpc), Some(victim)) = (wpc, victim) else { return Ok(1.0) };
     resident(vm, victim)?;
-    if max_health > 0.0 && health / max_health > controller_float(vm, wpc, "TargetMinHealthDamageBoostPercent")? {
-        return controller_float(vm, wpc, "TargetOverMinHealthGunDamageMultiplier");
+    if !health.is_finite() || !max_health.is_finite() {
+        return Err(bad(WHAT, format!("victim health ({health}) or max health ({max_health}) is not finite")));
+    }
+    let float = |k: &PropKind| matches!(k, PropKind::Float | PropKind::FloatAttribute);
+    declared(vm, wpc, "TargetMinHealthDamageBoostPercent", "a float attribute", float, WHAT)?;
+    declared(vm, wpc, "TargetOverMinHealthGunDamageMultiplier", "a float attribute", float, WHAT)?;
+    if max_health > 0.0 {
+        let ratio = health / max_health;
+        if !ratio.is_finite() {
+            return Err(bad(WHAT, format!("victim health share ({health} / {max_health}) is not finite")));
+        }
+        if ratio > controller_float(vm, wpc, "TargetMinHealthDamageBoostPercent")? {
+            return controller_float(vm, wpc, "TargetOverMinHealthGunDamageMultiplier");
+        }
     }
     Ok(1.0)
 }
@@ -347,7 +457,11 @@ pub fn balanced_actor_type_identifier(vm: &Vm, pawn: ObjRef) -> Result<Option<St
     resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if class_is(&vm.space, class, WILLOW_PLAYER_PAWN) {
-        return identifier_of(vm, object(vm, pawn, "ObjectArchetype", WHAT)?);
+        // Validate `ObjectArchetype`'s declaration, then prefer the heap's recorded spawn template over the copied slot
+        // (review of #824: `spawn_player_pawn` records Maya's template in `heap.archetype`).
+        let slot = object(vm, pawn, "ObjectArchetype", WHAT)?;
+        let archetype = vm.space.heap.get(pawn)?.archetype.or(slot);
+        return identifier_of(vm, archetype);
     }
     if !class_is(&vm.space, class, WILLOW_PAWN) {
         return Err(NotYet::not_read(IDENTIFIER_OTHER, RECORD).into());
