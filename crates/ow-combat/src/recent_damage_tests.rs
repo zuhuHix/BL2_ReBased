@@ -712,7 +712,7 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     // 3. WillowPlayerController instigator (non-bullet source):
     //    - headless HUD setting OFF -> NotRead(HUD_FEEDBACK), zero writes;
     //    - headless HUD setting ON -> commits shield + RecentDamage and logs HEADLESS_NOTIFY_LINE;
-    //    - bullet source STILL refuses with NotRead(SHIELD_PENETRATION) even when headless HUD setting is ON!
+    //    - fractional bullet penetration chance refuses with NotPorted(PENETRATION_ROLL) even with headless HUD ON!
     let before_wpc = x.marks();
     assert_eq!(
         not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0)),

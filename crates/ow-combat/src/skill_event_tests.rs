@@ -259,16 +259,17 @@ fn matching_skill_refuses_typed_not_ported_or_not_read_without_writing() {
     assert_eq!(x.get(mgr, "bAllowSkillActivation"), Value::Bool(false));
     assert_eq!(x.marks(), before);
 
-    // Events 30, 34, 38, and 39 (NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 5.2, review r1 of #828) -> NotPorted.
-    for ev in [30u8, 34, 38, 39] {
+    // Events 10, 31, 32 (`NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` section 3.3, #840) and 30, 34, 38, 39
+    // (`NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2, review r1 of #828) -> NotPorted.
+    for ev in [10u8, 30, 31, 32, 34, 38, 39] {
         let before_ev = x.marks();
         let what = assert_not_yet(x.call_notify(Some(mgr), vec![Value::Byte(ev), Value::Object(Some(inst))]), Missing::NotPorted);
         assert_eq!(what, SKILL_HANDLER, "event {ev}");
         assert_eq!(x.marks(), before_ev);
     }
 
-    // Unread event numbers (10, 11, 14, 17, 27, 42) -> NotRead naming the event, flag unchanged.
-    for ev in [10u8, 11, 14, 17, 27, 42] {
+    // Unread event numbers (11, 14, 17, 27, 42) -> NotRead naming the event, flag unchanged.
+    for ev in [11u8, 14, 17, 27, 42] {
         let before_ev = x.marks();
         let what = assert_not_yet(x.call_notify(Some(mgr), vec![Value::Byte(ev), Value::Object(Some(inst))]), Missing::NotRead);
         assert!(what.contains(&ev.to_string()), "{what}");

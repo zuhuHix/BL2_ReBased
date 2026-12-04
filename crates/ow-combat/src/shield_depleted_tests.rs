@@ -33,6 +33,8 @@ struct Fx {
     melee_cls: ClassId,
     pipe: ObjRef,
     primed_calls: Rc<std::cell::RefCell<Vec<(ObjRef, bool)>>>,
+    watch_recent_victim: Rc<std::cell::RefCell<Option<ObjRef>>>,
+    observed_recent_at_primed: Rc<std::cell::RefCell<Vec<Value>>>,
 }
 
 fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
@@ -149,6 +151,10 @@ fn fx_in(mode: ParityMode) -> Fx {
     let sh_cls = vm.space.classes.define("WillowGame.WillowShield", Some(obj), sh_props).unwrap();
     let primed_calls = Rc::new(std::cell::RefCell::new(Vec::new()));
     let primed_rec = primed_calls.clone();
+    let watch_recent_victim: Rc<std::cell::RefCell<Option<ObjRef>>> = Rc::new(std::cell::RefCell::new(None));
+    let watch_ref = watch_recent_victim.clone();
+    let observed_recent_at_primed = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let obs_rec = observed_recent_at_primed.clone();
     let sp_fn = vm
         .declare_function(
             FunctionDecl::native(
@@ -167,6 +173,11 @@ fn fx_in(mode: ParityMode) -> Fx {
             let p = c.vm.space.prop(cls, "bPrimed").unwrap();
             let Value::Bool(b) = c.vm.space.read(me, PropAddr::scalar(p))? else { panic!() };
             primed_rec.borrow_mut().push((me, *b));
+            if let Some(v) = *watch_ref.borrow() {
+                let vc = c.vm.space.heap.get(v)?.class;
+                let rp = c.vm.space.prop(vc, "RecentDamage").unwrap();
+                obs_rec.borrow_mut().push(c.vm.space.read(v, PropAddr::scalar(rp))?.clone());
+            }
             Ok(Value::None)
         }),
     )
@@ -282,6 +293,8 @@ fn fx_in(mode: ParityMode) -> Fx {
         melee_cls,
         pipe,
         primed_calls,
+        watch_recent_victim,
+        observed_recent_at_primed,
     }
 }
 
@@ -755,4 +768,167 @@ fn reference_binds_nothing_and_off_binds_standalone_natives() {
     );
     let pawn = off_fx.make("WillowGame.WillowPlayerPawn");
     off_fx.vm.call(dep_f, Some(pawn), vec![Value::Object(None), Value::Byte(0)]).unwrap();
+
+    // Omitted required args on standalone natives -> VmError::Script; Value::Object(None) for DamageSource -> false.
+    assert!(matches!(off_fx.vm.call(pen_f, None, vec![Value::Class(Some(off_fx.bullet_cls))]), Err(VmError::Script { .. })));
+    assert!(matches!(off_fx.vm.call(dep_f, Some(pawn), vec![Value::Object(None)]), Err(VmError::Script { .. })));
+    assert_eq!(
+        off_fx.vm.call(pen_f, None, vec![Value::Object(None), Value::Object(Some(wpc))]).unwrap().ret,
+        Value::Bool(false)
+    );
+
+    // go_down::register in Reference binds none of the four standalone keys either.
+    let mut ref_gd = fx_in(ParityMode::Reference);
+    crate::go_down::register(&mut ref_gd.vm).unwrap();
+    let gd_pen = ref_gd.vm.find_function(SHOULD_PENETRATE_KEY).unwrap();
+    assert!(!ref_gd.vm.is_bound_unaudited(gd_pen));
+    for key in ON_SHIELD_DEPLETED_KEYS {
+        let f = ref_gd.vm.find_function(key).unwrap();
+        assert!(!ref_gd.vm.is_bound_unaudited(f));
+    }
+}
+
+// --- 6. Pre-review 6-point audit regressions ------------------------------------------------------------------------
+
+#[test]
+fn audit_regressions_base_dt_depletion_ai_cloak_none_body_foreign_deferred_array_dim_and_commit_order() {
+    let mut x = fx_in(ParityMode::Off);
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: obj_cls };
+
+    // 1. Depleting hit with base `Engine.DamageTypeDefinition` (no `DamageType` field): uses DamageType = 0 cleanly.
+    let base_dt = x.make("Engine.DamageTypeDefinition");
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let (_, pool) = x.wire_pool(victim, "Engine.ResourcePool", 20.0, 20.0);
+    let plan_base = plan_shield(&mut x.vm, Some(x.pipe), victim, None, false, None, Some(base_dt), 25.0)
+        .unwrap()
+        .unwrap();
+    commit_shield(&mut x.vm, &plan_base).unwrap();
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(0.0));
+
+    // 2. Cloaked `WillowAIPawn` with `BodyClass == None` still refuses `UNCLOAK_ACTIVE` (AIClass.OnUncloak).
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.wire_pool(ai, "Engine.ResourcePool", 15.0, 15.0);
+    x.set(ai, "BodyClass", Value::Object(None));
+    x.set(ai, "bCloaked", Value::Byte(1));
+    let before_ai = x.marks();
+    assert_eq!(
+        not_read(plan_shield(&mut x.vm, Some(x.pipe), ai, None, false, None, None, 20.0)),
+        UNCLOAK_ACTIVE
+    );
+    assert_eq!(x.marks(), before_ai);
+
+    // 3. `plan_shield_primed` rejects non-finite `new_value` with `VmError::Script`.
+    let sh_victim = x.make("WillowGame.WillowPlayerPawn");
+    let (_, sh_pool) = x.wire_pool(sh_victim, "WillowGame.ShieldResourcePool", 50.0, 100.0);
+    assert!(matches!(plan_shield_primed(&x.vm, sh_pool, f32::NAN), Err(VmError::Script { .. })));
+    assert!(matches!(plan_shield_primed(&x.vm, sh_pool, f32::INFINITY), Err(VmError::Script { .. })));
+
+    // 4. Native commit order: `RecentDamage` is written BEFORE `ShieldPrimedStateChanged` runs during `commit_shield`.
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let ctrl = x.make("Engine.Controller");
+    let shield_item = x.make("WillowGame.WillowShield");
+    let sdef = x.make("WillowGame.ShieldDefinition");
+    x.set(sdef, "ShieldPrimeMechanism", Value::Byte(3)); // SPM_PrimeOnEmpty
+    x.set(shield_item, "ShieldDef", Value::Object(Some(sdef)));
+    x.set(shield_item, "bPrimed", Value::Bool(false));
+    x.set(ctrl, "Pawn", Value::Object(Some(sh_victim)));
+    x.set_elem(sh_victim, "EquippedItems", 0, Value::Object(Some(shield_item)));
+    x.set(sh_pool, "Definition", Value::Object(Some(pdef)));
+    x.set(sh_pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+    *x.watch_recent_victim.borrow_mut() = Some(sh_victim);
+    let dt = x.make_dt(1.0, 2);
+    let plan_ord = plan_shield(&mut x.vm, Some(x.pipe), sh_victim, None, false, None, Some(dt), 50.0)
+        .unwrap()
+        .unwrap();
+    commit_shield(&mut x.vm, &plan_ord).unwrap();
+    assert_eq!(
+        *x.observed_recent_at_primed.borrow(),
+        vec![x.tracker(50.0, 0.0, 50.0)],
+        "RecentDamage must commit before SetShieldStrength / ShieldPrimedStateChanged"
+    );
+    *x.watch_recent_victim.borrow_mut() = None;
+
+    // 5. Foreign struct on `DeferredSkillActivationList` (even empty!) -> `VmError::Script` before any write.
+    let foreign_ty = x.vm.space.classes.define_struct("Test.DeferredSkillActivationData", None, vec![]).unwrap();
+    let bad_sm_props = vec![
+        decl(&mut x.vm, "ActiveSkills", PropKind::Array(Box::new(o.clone()))),
+        decl(
+            &mut x.vm,
+            "DeferredSkillActivationList",
+            PropKind::Array(Box::new(PropKind::Struct(foreign_ty))),
+        ),
+        decl(&mut x.vm, "bAllowSkillActivation", PropKind::Bool),
+    ];
+    x.vm.space.classes.define("Test.ForeignDeferredMgr", Some(obj_cls), bad_sm_props).unwrap();
+    let actors = x.vm.add_service(Actors::new(actor_cls)).unwrap();
+    let wi = x.make("Engine.WorldInfo");
+    let game = x.make("WillowGame.WillowGameInfo");
+    let bad_sm = x.make("Test.ForeignDeferredMgr");
+    actors.borrow_mut().place_world_info(wi).unwrap();
+    x.set(wi, "Game", Value::Object(Some(game)));
+    x.set(game, "GlobalSkillManager", Value::Object(Some(bad_sm)));
+    let v2 = x.make("WillowGame.WillowPlayerPawn");
+    x.wire_pool(v2, "Engine.ResourcePool", 10.0, 10.0);
+    let before_for = x.marks();
+    assert!(matches!(
+        plan_shield(&mut x.vm, Some(x.pipe), v2, None, false, None, None, 10.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_for);
+
+    // 6. Fixed-array (`array_dim > 1`) declarations on `PercentChanceInstigatedBulletDmgIgnoresShields`, `ShieldVar`,
+    //    and `ShieldMaxVar` -> `VmError::Script` before any write.
+    {
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let dmg_src = vm.space.classes.define("WillowGame.WillowDamageSource", Some(obj), vec![]).unwrap();
+        let bullet = vm.space.classes.define("WillowGame.WillowDmgSource_Bullet", Some(dmg_src), vec![]).unwrap();
+        let bad_wpc_props =
+            vec![decl(&mut vm, "PercentChanceInstigatedBulletDmgIgnoresShields", PropKind::Float).with_array_dim(2)];
+        let bad_wpc_cls = vm
+            .space
+            .classes
+            .define("WillowGame.WillowPlayerController", Some(obj), bad_wpc_props)
+            .unwrap();
+        let bad_wpc = vm.space.alloc(bad_wpc_cls, "BadWpc", None, Origin::Runtime).unwrap();
+        assert!(matches!(
+            should_penetrate_shields(&vm, Some(bullet), Some(bad_wpc)),
+            Err(VmError::Script { .. })
+        ));
+    }
+    let bad_pawn_props = vec![
+        decl(&mut x.vm, "ShieldArmor", PropKind::Struct(x.pool_ref_ty)),
+        decl(&mut x.vm, "ShieldVar", PropKind::Int).with_array_dim(2),
+        decl(&mut x.vm, "ShieldMaxVar", PropKind::Int),
+    ];
+    x.vm.space.classes.define("Test.ArrayShieldVarPawn", Some(actor_cls), bad_pawn_props).unwrap();
+    let bad_sv = x.make("Test.ArrayShieldVarPawn");
+    let before_sv = x.marks();
+    assert!(matches!(
+        plan_shield(&mut x.vm, Some(x.pipe), bad_sv, None, false, None, None, 10.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_sv);
+
+    let bad_max_props = vec![
+        decl(&mut x.vm, "ShieldArmor", PropKind::Struct(x.pool_ref_ty)),
+        decl(&mut x.vm, "ShieldVar", PropKind::Int),
+        decl(&mut x.vm, "ShieldMaxVar", PropKind::Int).with_array_dim(2),
+    ];
+    x.vm.space.classes.define("Test.ArrayShieldMaxPawn", Some(actor_cls), bad_max_props).unwrap();
+    let bad_smv = x.make("Test.ArrayShieldMaxPawn");
+    x.set(bad_smv, "ShieldVar", Value::Int(10));
+    let before_smv = x.marks();
+    assert!(matches!(
+        plan_shield(&mut x.vm, Some(x.pipe), bad_smv, None, false, None, None, 5.0),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.marks(), before_smv);
 }

@@ -12,8 +12,9 @@
 //!
 //! - **Shield penetration ([`should_penetrate_shields`]):** write-free, load-free, RNG-free. Returns `false` for a
 //!   non-`WillowPlayerController` instigator, non-`WillowDmgSource_Bullet` damage source, or
-//!   `PercentChanceInstigatedBulletDmgIgnoresShields <= 0.001`; returns `true` for `>= 100.0`; refuses `0.001 < chance
-//!   < 100.0` with typed `NotPorted` ([`PENETRATION_ROLL`]) before any write or RNG draw.
+//!   `PercentChanceInstigatedBulletDmgIgnoresShields <= 0.001` (field identity **UNVERIFIED (fitted)**); returns `true`
+//!   for `>= 100.0`; refuses `0.001 < chance < 100.0` with typed `NotPorted` ([`PENETRATION_ROLL`]) before any write or
+//!   RNG draw.
 //! - **`ShieldResourcePool` primed-state hook ([`plan_shield_primed`], [`commit_shield_primed`]):** on an authoritative
 //!   `ShieldResourcePool`, resolves `Definition`, `AssociatedProvider` (`Controller`) -> `Pawn` (`WillowPawn`) ->
 //!   `EquippedItems[0]` (`WillowShield`) -> `ShieldDef`, computes `bPrimed` across `EShieldPrimeMechanism` `0..=6` via
@@ -215,6 +216,7 @@ pub fn should_penetrate_shields(vm: &Vm, source: Option<ClassId>, instigator: Op
     if !class_is_bullet(vm, cls)? {
         return Ok(false);
     }
+    // `PercentChanceInstigatedBulletDmgIgnoresShields` is identified by layout fit (UNVERIFIED (fitted), #831 §1).
     let chance = scalar_float(vm, inst, "PercentChanceInstigatedBulletDmgIgnoresShields", WHAT_PENETRATE)?;
     if chance <= 0.001 {
         return Ok(false);
@@ -266,6 +268,7 @@ fn equipped_shield_slot(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError
 /// into `pool`. Returns `Ok(None)` for non-`ShieldResourcePool` pools, non-authoritative pools, missing links, or when
 /// `bPrimed` would not change.
 pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<PrimedWrite>, VmError> {
+    let new_value = finite(WHAT_PRIMED, "the new shield value", new_value)?;
     resident(vm, pool)?;
     if !is_a(vm, pool, SHIELD_POOL_CLASS)? {
         return Ok(None);
@@ -318,15 +321,9 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
         other => return Err(bad(WHAT_PRIMED, format!("bPrimed holds {}, not a bool", other.kind_name()))),
     };
     let (v, max_eff) = if integer_only { (new_value.trunc(), max.trunc()) } else { (new_value, max) };
-    let stored_current = if min > max_eff {
-        min
-    } else if v < min {
-        min
-    } else if v > max_eff {
-        max_eff
-    } else {
-        v
-    };
+    // Same C++ clamp order as `ow_world::pools::stored_value` and `shield_stage::preflight_commit`: min wins when min > max.
+    let low = if max_eff < v { max_eff } else { v };
+    let stored_current = finite(WHAT_PRIMED, "the stored shield value", if min < low { low } else { min })?;
     let now = crate::hit::pools::primed(mechanism, stored_current, min, max_eff, full);
     if now == was {
         return Ok(None);
@@ -442,14 +439,57 @@ pub fn plan_on_shield_depleted(
                         |k| matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))),
                         WHAT_DEPLETED,
                     )?;
+                    let expected_struct = match vm.space.classes.decl(deferred_prop).map(|d| &d.kind) {
+                        Some(PropKind::Array(inner)) => match **inner {
+                            PropKind::Struct(ty) => ty,
+                            _ => unreachable!("checked above"),
+                        },
+                        _ => unreachable!("checked above"),
+                    };
+                    let canonical_struct = vm
+                        .space
+                        .classes
+                        .struct_by_path(crate::skill_event::DEFERRED_ACTIVATION_STRUCT)
+                        .ok_or_else(|| {
+                            bad(
+                                WHAT_DEPLETED,
+                                format!("{} is not declared", crate::skill_event::DEFERRED_ACTIVATION_STRUCT),
+                            )
+                        })?;
+                    if expected_struct != canonical_struct {
+                        let got = vm
+                            .space
+                            .classes
+                            .struct_layout(expected_struct)
+                            .map_or_else(|| format!("{expected_struct:?}"), |l| l.path().to_string());
+                        return Err(bad(
+                            WHAT_DEPLETED,
+                            format!(
+                                "DeferredSkillActivationList element struct is {got}, expected {}",
+                                crate::skill_event::DEFERRED_ACTIVATION_STRUCT
+                            ),
+                        ));
+                    }
                     let deferred_empty = match vm.space.read(sm, PropAddr::scalar(deferred_prop))? {
                         Value::Array(items) => {
                             for item in items.iter() {
-                                if !matches!(item, Value::Struct(_)) {
-                                    return Err(bad(
-                                        WHAT_DEPLETED,
-                                        format!("DeferredSkillActivationList element holds {}, not a struct", item.kind_name()),
-                                    ));
+                                match item {
+                                    Value::Struct(s) if s.ty == expected_struct => {}
+                                    Value::Struct(_) => {
+                                        return Err(bad(
+                                            WHAT_DEPLETED,
+                                            "DeferredSkillActivationList contains a struct of the wrong type",
+                                        ));
+                                    }
+                                    other => {
+                                        return Err(bad(
+                                            WHAT_DEPLETED,
+                                            format!(
+                                                "DeferredSkillActivationList element holds {}, not a struct",
+                                                other.kind_name()
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                             items.is_empty()
@@ -463,6 +503,15 @@ pub fn plan_on_shield_depleted(
                     };
                     let allow_prop =
                         scalar_prop(vm, sm, "bAllowSkillActivation", "bool", |k| matches!(k, PropKind::Bool), WHAT_DEPLETED)?;
+                    match vm.space.read(sm, PropAddr::scalar(allow_prop))? {
+                        Value::Bool(_) => {}
+                        other => {
+                            return Err(bad(
+                                WHAT_DEPLETED,
+                                format!("bAllowSkillActivation holds {}, not a bool", other.kind_name()),
+                            ));
+                        }
+                    }
                     for entry in active {
                         let Some(entry) = entry else {
                             return Err(bad(WHAT_DEPLETED, "ActiveSkills contains a None entry"));
@@ -494,9 +543,9 @@ pub fn plan_on_shield_depleted(
                             scalar_strict_float(vm, cmm, "LastTimeAddedShieldDownThreat", WHAT_DEPLETED)?;
                         if let Some(params) = params {
                             resident(vm, params)?;
-                            let cooldown = scalar_float(vm, params, "TimeBetweenShieldDownThreats", WHAT_DEPLETED)?;
-                            let _threat = scalar_float(vm, params, "ThreatFromShieldDown", WHAT_DEPLETED)?;
-                            let now = scalar_float(vm, info, "TimeSeconds", WHAT_DEPLETED)?;
+                            let (_, cooldown) = scalar_strict_float(vm, params, "TimeBetweenShieldDownThreats", WHAT_DEPLETED)?;
+                            let (_, _threat) = scalar_strict_float(vm, params, "ThreatFromShieldDown", WHAT_DEPLETED)?;
+                            let (_, now) = scalar_strict_float(vm, info, "TimeSeconds", WHAT_DEPLETED)?;
                             let elapsed = finite(WHAT_DEPLETED, "TimeSeconds - LastTimeAddedShieldDownThreat", now - last_time)?;
                             if elapsed >= cooldown {
                                 vm.space
@@ -516,17 +565,21 @@ pub fn plan_on_shield_depleted(
     }
 
     // 2. Cloak check (always runs, even without WorldInfo/Game or valid ShieldArmor).
+    //    On WillowAIPawn, Uncloak() still fires AIClass.OnUncloak when bCloaked != 0 even if BodyClass is None.
     let body_class = scalar_object(vm, victim, "BodyClass", WHAT_DEPLETED)?;
     let cloaked = scalar_byte(vm, victim, "bCloaked", WHAT_DEPLETED)?;
     let is_ai = is_a(vm, victim, WILLOW_AI_PAWN)?;
     if let Some(bc) = body_class {
         resident(vm, bc)?;
-        if cloaked != 0 {
-            return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
-        }
-        if is_ai && scalar_bool(vm, bc, "bVehicleBlockingActor", WHAT_DEPLETED)? {
-            return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
-        }
+    }
+    if cloaked != 0 && (body_class.is_some() || is_ai) {
+        return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
+    }
+    if is_ai
+        && let Some(bc) = body_class
+        && scalar_bool(vm, bc, "bVehicleBlockingActor", WHAT_DEPLETED)?
+    {
+        return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
     }
 
     // 3. WillowAIPawn LostShieldAnim walk along AnimationParentBody.
@@ -617,11 +670,11 @@ pub(crate) fn damage_type_byte(vm: &Vm, type_definition: Option<ObjRef>, what: &
 }
 
 fn penetrate_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    if c.arg_count() < 2 {
-        return Err(bad(WHAT_PENETRATE, "expected DamageSource and DamageInstigator arguments"));
+    if c.arg_count() < 2 || !c.has(0) || !c.has(1) {
+        return Err(bad(WHAT_PENETRATE, "expected required DamageSource and DamageInstigator arguments"));
     }
     let source = match c.arg(0)? {
-        Value::None | Value::Class(None) => None,
+        Value::None | Value::Class(None) | Value::Object(None) => None,
         Value::Class(Some(cls)) => Some(*cls),
         other => return Err(bad(WHAT_PENETRATE, format!("DamageSource holds {}, not a class or None", other.kind_name()))),
     };
@@ -640,8 +693,8 @@ fn penetrate_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn depleted_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let victim = c.this.ok_or_else(|| bad(WHAT_DEPLETED, "called without a receiver"))?;
-    if c.arg_count() < 2 {
-        return Err(bad(WHAT_DEPLETED, "expected DamageInstigator and DamageType arguments"));
+    if c.arg_count() < 2 || !c.has(0) || !c.has(1) {
+        return Err(bad(WHAT_DEPLETED, "expected required DamageInstigator and DamageType arguments"));
     }
     let instigator = match c.arg(0)? {
         Value::None | Value::Object(None) => None,

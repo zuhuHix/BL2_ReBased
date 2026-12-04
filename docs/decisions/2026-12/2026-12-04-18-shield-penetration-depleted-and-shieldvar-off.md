@@ -9,11 +9,12 @@ executable, `local/analysis/`, Ghidra or REA output. No session was run. Every r
 Off only; Reference mode is unchanged. Stage 15 of `shield_stage.rs`, `damage.rs`, `run.rs`, and link 13-14 bleed
 natives are untouched.
 
-- **What was decided**, in `ow-combat` (`shield_depleted.rs`, `shield_stage.rs` stage 10, `go_down.rs`):
+- **What was decided**, in `ow-combat` (`shield_depleted.rs`, `shield_stage.rs` stage 10, `skill_event.rs`, `go_down.rs`):
   - **Shield penetration (`ShouldDamageSourcePenetrateShields`, #831 section 2):**
     - Strictly write-free, load-free, RNG-free preflight replacing `SHIELD_PENETRATION`: returns `false` when
       `DamageInstigator` is absent or not a resident `WillowPlayerController`, `DamageSource` is absent or not a
-      loaded `WillowDmgSource_Bullet` (or subclass), or `PercentChanceInstigatedBulletDmgIgnoresShields <= 0.001`.
+      loaded `WillowDmgSource_Bullet` (or subclass), or `PercentChanceInstigatedBulletDmgIgnoresShields <= 0.001`
+      (field identity **UNVERIFIED (fitted)** per #831 section 1).
     - Returns `true` deterministically for `chance >= 100.0` (stage 10 skips absorption, `RecentDamage`,
       `NotifyRecentDamage`, and `OnShieldDepleted`, leaves `IncomingDamage` unchanged, and still runs
       `SetShieldStrength(S_before)` plus the `ShieldResourcePool` primed-state hook when a pool is valid).
@@ -35,14 +36,37 @@ natives are untouched.
       (`BodyClass`, `bCloaked`, AI `bVehicleBlockingActor`) and AI `BodyClass.LostShieldAnim` along
       `AnimationParentBody`.
     - Binds standalone `WillowDamageSource.ShouldDamageSourcePenetrateShields`, `WillowPawn.OnShieldDepleted`,
-      `WillowPlayerPawn.OnShieldDepleted`, and `WillowAIPawn.OnShieldDepleted` in Off via `go_down.rs`.
+      `WillowPlayerPawn.OnShieldDepleted`, and `WillowAIPawn.OnShieldDepleted` in Off via `go_down.rs`, and adds
+      events `10`, `31`, and `32` to the read-handler set of `SkillEffectManager.NotifySkillEvent` (`skill_event.rs`,
+      per #829 section 3.3).
   - **Stage 10 `ShieldVar` fallback (#833 section 3):**
     - Replaces `SHIELD_VAR`: changes `ShieldPlan.pool` to `Option<ObjRef>`. When `ShieldArmor` resolves to no pool and
       scalar `ShieldVar > 0`, runs identical absorption/carry math, skips the pool write (`SetShieldStrength` never
       writes `ShieldVar`), uses scalar `ShieldMaxVar` as the severity divisor when `absorbed > 0` (refusing
       `ShieldMaxVar <= 0` with `NotRead` before any write), and routes depletion to `OnShieldDepleted` with
       `valid_pool = None`.
+- **Pre-review 6-point self-audit (rebased onto `origin/main` `ef0b55b3e`, Lane G):**
+  - Rebased onto `origin/main` (`ef0b55b3e`, resolving adjacent `go_down.rs`/`lib.rs` registration lines) and verified
+    every cooked UPK class/struct/property/function identifier against installed `Core.upk`/`Engine.upk`/
+    `GearboxFramework.upk`/`WillowGame.upk` (`ow-package --exports`) plus zero duplicate bindings or shadowed keys across
+    `ow-combat`.
+  - Fixed depleting hits with a base `Engine.DamageTypeDefinition`: extract `DamageType` byte from `willow_dt`
+    (`WillowGame.WillowDamageTypeDefinition`) instead of `type_definition` so base definitions yield `0` cleanly.
+  - Fixed `WillowAIPawn` cloak preflight when `BodyClass == None` and `bCloaked != 0` so `AIClass.OnUncloak` is
+    refused with `NotRead(UNCLOAK_ACTIVE)` before any write.
+  - Aligned `plan_on_shield_depleted`'s `DeferredSkillActivationList` check with `skill_event.rs` (canonical
+    `WillowGame.SkillEffectManager.DeferredSkillActivationData` via `struct_by_path`, stored `Value::Bool` check on
+    `bAllowSkillActivation`), added events `10`, `31`, and `32` to `skill_event::is_unread_event`, and enforced strict
+    `array_dim == 1` / exact `PropKind::Float` / finite `new_value` across `shield_stage.rs` and `shield_depleted.rs`
+    plus `c.has(i)` checks on standalone native calls.
+  - Aligned `commit_shield` with native #829 section 3.1/3.3 order (`RecentDamage` + `NotifyRecentDamage` before
+    `SetShieldStrength` / `ShieldPrimedStateChanged` before `OnShieldDepleted`) wrapped in `after_counted_writes`,
+    removed unused legacy refusal constants (`SHIELD_PENETRATION`, `DEPLETED`, `SHIELD_VAR`), and explicitly marked
+    `PercentChanceInstigatedBulletDmgIgnoresShields` as **UNVERIFIED (fitted)**.
 - **Tests:** synthetic unit tests in `shield_depleted_tests.rs`, `shield_stage_tests.rs`, `recent_damage_tests.rs`,
-  and `run/tests.rs`.
-- **Verified:** synthetic unit tests and workspace gates. **Not verified:** everything in the running game.
+  `skill_event_tests.rs`, and `run/tests.rs`.
+- **Verified:** automated synthetic unit tests and Rust workspace gates (`cargo build --workspace`,
+  `cargo test --workspace`, `tests/crate_edges_test.py`, `tools/decisions_index.py --check --baseline origin/main`,
+  `tools/leak_gate.py --range origin/main..HEAD`; CTest and `tools/verify_packages.py` not run for Rust-only
+  `crates/ow-combat/` change; visual N/A; `--slice-gate` not run). **Not verified:** everything in the running game.
 - **Sensitive files:** none.
