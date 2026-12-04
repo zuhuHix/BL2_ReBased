@@ -312,8 +312,11 @@ fn item_actors_in(
             return Err(bad(WHAT, format!("an item chain longer than {MAX_CHAIN} entries")));
         }
         let o = space.heap.get(entry)?;
-        let slotless = matches!(o.origin, ow_object::heap::Origin::Resource { .. }) && o.slots.is_empty();
-        if defs.is_some_and(|d| d.is_unloaded(space, entry)) || slotless {
+        let short = space
+            .classes
+            .get_layout(o.class)
+            .is_some_and(|l| o.slots.len() < l.slot_count() as usize);
+        if defs.is_some_and(|d| d.is_unloaded(space, entry) || d.is_failed(space, entry)) || short {
             return Err(NotYet::not_read(ITEM_ACTORS_NOT_LOADED, ITEM_ACTORS_RECORD).into());
         }
         let class = o.class;

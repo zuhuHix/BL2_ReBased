@@ -951,7 +951,20 @@ fn remap_default_context(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
     let Some(wi) = wi else {
         return Ok(None);
     };
-    let class = vm.space.heap.get(wi)?.class;
+    let wi_obj = vm.space.heap.get(wi)?;
+    let wi_short = vm
+        .space
+        .classes
+        .get_layout(wi_obj.class)
+        .is_some_and(|l| wi_obj.slots.len() < l.slot_count() as usize);
+    if wi_short || vm.defs.is_unloaded(&vm.space, wi) || vm.defs.is_failed(&vm.space, wi) {
+        return Err(NotYet::not_read(
+            "WillowWeapon.CacheWeaponCard: WorldInfo is not loaded (a load is a write)",
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    let class = wi_obj.class;
     let p = vm
         .space
         .prop(class, "GRI")

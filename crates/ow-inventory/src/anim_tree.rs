@@ -125,12 +125,11 @@ const WHAT: &str = "SkeletalMeshComponent.SetAnimTreeTemplate";
 
 fn is_not_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let x = vm.space.heap.get(o)?;
-    let stand_in = x.slots.is_empty()
-        && vm
-            .space
-            .classes
-            .get_layout(x.class)
-            .is_some_and(|l| l.slot_count() > 0);
+    let stand_in = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     Ok(stand_in || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o))
 }
 
@@ -565,7 +564,7 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
         for i in 0..len {
             let entry = vm
                 .service::<ComponentRegistry>()
-                .unwrap()
+                .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
                 .entries[i];
@@ -599,7 +598,7 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
                 }
             }
             vm.service::<ComponentRegistry>()
-                .unwrap()
+                .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
                 .entries[i]
@@ -610,7 +609,7 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
         for i in 0..len {
             let entry = vm
                 .service::<ComponentRegistry>()
-                .unwrap()
+                .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
                 .entries[i];
@@ -621,7 +620,7 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
                 continue;
             }
             vm.service::<ComponentRegistry>()
-                .unwrap()
+                .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
                 .entries[i]
@@ -747,7 +746,7 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
     let (tree, copies) = if let Some((pool_idx, pooled_tree, pooled_gathered)) = tp.pool_hit {
         // Pop from AnimTreePool and re-initialize every node/morph/control from the template.
         vm.service::<AnimTreePool>()
-            .unwrap()
+            .ok_or_else(|| bad(WHAT, "AnimTreePool disappeared"))?
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("AnimTreePool"))?
             .trees

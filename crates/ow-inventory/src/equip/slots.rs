@@ -718,12 +718,19 @@ impl State {
             "an array of SkillEffectData",
             what,
         )?;
-        let eff_ty = match &vm.space.classes.decl(effects_prop).unwrap().kind {
+        let effects_decl = vm
+            .space
+            .classes
+            .decl(effects_prop)
+            .ok_or_else(|| bad(what, "SkillEffectDefinitions has no declaration"))?
+            .kind
+            .clone();
+        let eff_ty = match &effects_decl {
             PropKind::Array(inner) => match inner.as_ref() {
                 PropKind::Struct(s) => *s,
-                _ => unreachable!(),
+                _ => return Err(bad(what, "SkillEffectDefinitions is not an array of structs")),
             },
-            _ => unreachable!(),
+            _ => return Err(bad(what, "SkillEffectDefinitions is not an array of structs")),
         };
         let duration = if mode == ATTRSLOTEFFECTMODE_TIMED {
             let dur_v = required(vm, self.definition, "AttributeSlotEffectSkillDuration", what)?;
@@ -760,7 +767,6 @@ impl State {
             set_field(vm, &mut eff, "PerGradeUpgradeInterval", Value::Int(1), what)?;
             effects.push(eff);
         }
-        let effects_decl = vm.space.classes.decl(effects_prop).unwrap().kind.clone();
         vm.space
             .heap
             .check_value(&vm.space.classes, &effects_decl, &Value::array(effects.clone()))?;
