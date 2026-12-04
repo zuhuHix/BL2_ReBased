@@ -186,10 +186,10 @@ Write-free and load-free on the context/definition (resolver fields read via exi
 forwards to `value`; `storage` returns `Ok(None)`):
 
 1. Read `SlotName` (name) and `SlotProperty` (byte), else `BadData`.
-2. **Enum-range handling (Hub ruling requested, R1):** native returns `0.0` for `SlotProperty >= 2`, whereas existing
-   `attribute_slot_effect.rs` returns `BadData` for `SlotProperty >= 2`. Recommend matching native (`0.0` for
-   `SlotProperty >= 2`, mirroring `targetable.rs`'s `ValueToResolve != 0 -> 0.0`) in Off, or keep `BadData` if the hub
-   prefers stricter schema validation. (When `SlotName` is `NAME_None`, return `Ok(0.0)`.)
+2. **Enum-range handling (approved Hub ruling R1, decision `2026-12-04-38`, Off only):** match native and return
+   `Ok(0.0)` for `SlotProperty >= 2` (mirroring `targetable.rs`'s `ValueToResolve != 0 -> 0.0`), while keeping strict
+   property-type and `array_dim == 1` checks (`BadData`) for corrupt declarations. (When `SlotName` is `NAME_None`,
+   return `Ok(0.0)`.)
 3. Check whether `context` is an `Engine.WillowInventory` subclass (refusing with `NotYet` (`NotRead`) if the class
    chain cannot be walked to `Core.Object` or hits an unknown native stand-in). If not a `WillowInventory`, return
    `Ok(0.0)`.
@@ -261,9 +261,9 @@ Notice the subtle asymmetry between `RPS_Depleted` and `RPS_Filled`:
 Write-free and load-free on context/definitions (`base_value` forwards to `value`; `storage` returns `Ok(None)`):
 
 1. Read `PoolState` (byte, else `BadData`).
-2. **Enum-range handling (Hub ruling requested, R1):** native returns `0.0` for `PoolState >= 3` (`RPS_MAX` or above),
-   whereas existing `resource_pool_state.rs` returns `BadData`. Recommend matching native (`Ok(0.0)` for
-   `PoolState >= 3`) in Off, or keeping `BadData` per hub decision.
+2. **Enum-range handling (approved Hub ruling R1, decision `2026-12-04-38`, Off only):** match native and return
+   `Ok(0.0)` for `PoolState >= 3` (`RPS_MAX` or above), while keeping strict property-type and `array_dim == 1` checks
+   (`BadData`) for corrupt declarations.
 3. Check whether `context` is an `Engine.ResourcePool` subclass (refusing with `NotYet` (`NotRead`) if the class chain
    stops at an unknown stand-in). If not a `ResourcePool`, return `Ok(0.0)`.
 4. Verify `context` is resident; otherwise refuse with `NotYet` (`NotRead`).
@@ -339,10 +339,9 @@ Keep the existing write-free, load-free preflight of `NATIVE_TARGETABLE_RESOLVER
    - `WillowGame.AIPawnBalanceDefinition` or `WillowGame.VehicleBalanceDefinition`: read its `Champion` bool (else
      `BadData`).
    - `WillowGame.InteractiveObjectBalanceDefinition`: `false`.
-   - `Engine.BaseBalanceDefinition` and the inventory/item/weapon/class-mod balance subclasses: keep
-     `DOES_SPAWN_CHAMPION` `NotRead` or return `false` (Hub ruling requested, R2: native logs a pure-virtual error and
-     returns `false`; keeping `BadData` or `false` vs `NotRead` is a small policy choice — recommend returning `false`
-     with a debug log or `BadData`, since the base body is now read on all 6 classes).
+   - `Engine.BaseBalanceDefinition` and the inventory/item/weapon/class-mod balance subclasses: return `Ok(false)` in
+     Off (approved Hub ruling R2, decision `2026-12-04-38`; the native pure-virtual body is now read on all 6 classes
+     and returns `false`).
 3. **`storage()` in Off:** return `Ok(None)` (refusing add/remove/set-base as `false`, matching native's shared false
    stub). `Reference` stays unchanged (`NotYet` (`NotPorted`)).
 
@@ -544,18 +543,16 @@ All fixtures use invented values built with `package()` / `tag()` (AGENTS.md rul
    `ObjectPropertyAttributeValueResolver` pointed at a plain non-attribute property and at a nonexistent property name
    (expect `0.0` for both on `ObjectProperty`, and the numeric field value on `ReadOnlyObjectProperty`).
 
-## 10. Open items and Hub rulings (approved 2026-12-04: R1 match native Ok(0.0); R2 match native Ok(false))
+## 10. Open items and approved Hub rulings (decision `2026-12-04-38`, approved 2026-12-04)
 
 - **UNVERIFIED in game:** every rule in this note rests on static Ghidra and cooked-package analysis and stays
   `UNVERIFIED` until confirmed in a maintainer-approved bl-sdk session.
-- **Hub ruling R1 (enum out-of-range in `AttributeSlotEffect` and `ResourcePoolState`):** native returns `0.0` for
-  `SlotProperty >= 2` and `PoolState >= 3`, while existing stubs in `attribute_slot_effect.rs` and
-  `resource_pool_state.rs` return `AttrError::BadData`. Confirm whether Off should match native (`Ok(0.0)`) or keep
-  `BadData`.
-- **Hub ruling R2 (base `DoesSpawnChampion` pure-virtual stub in `targetable.rs`):** native logs a pure-virtual error
-  and returns `false` on `BaseBalanceDefinition` and the 5 inventory/item/weapon/class-mod balance classes. Confirm
-  whether Off should return `Ok(false)` (matching native's return value), `BadData`, or retain `DOES_SPAWN_CHAMPION`
-  `NotRead`.
+- **Hub ruling R1 (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):** match native (`Ok(0.0)`) in
+  Off for out-of-range enum bytes in `AttributeSlotEffect` (`SlotProperty >= 2`) and `ResourcePoolState`
+  (`PoolState >= 3`), keeping strict type and `array_dim == 1` checks (`BadData`) for corrupt declarations.
+- **Hub ruling R2 (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):** match native (`Ok(false)`) in
+  Off for `Engine.BaseBalanceDefinition` and the five inventory/item/weapon/class-mod balance classes in `targetable.rs`
+  (the native pure-virtual body is now read, returning `false`).
 - **Open (out of scope for these six resolvers):**
   - What `WillowInventoryManager.ItemActors` uses for `BaseClass == None` (a class in `Engine`, never reached by
     `InventoryAttributeContextResolver`, which passes `WillowItem`).

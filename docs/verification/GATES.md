@@ -136,7 +136,7 @@ handshake in `Skill.Refresh`, `StartActiveSkillCooldown`, and the `WillowHUDGFxM
 `ActionSkillCooldownComplete`. UNVERIFIED in game.
 
 **ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE (2026-12-04, pc-hummer, on docs/native-dialog-template-and-loot-gamestage,
-base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
+base 66356be9a, rebased onto ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
 measured number changed. Evidence for future Off implementation in
 [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-11):
 `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
@@ -162,7 +162,9 @@ classes; `bIntegerOnlyUpdates` truncation on `RPS_Filled`, double-precision `0.0
 `GearboxMind`; remaining pawn/weapon subclasses match their bases); and (6) `ObjectPropertyAttributeValueResolver` /
 `ReadOnlyObjectPropertyAttributeValueResolver` (superclass lookup proven, missing properties return `0.0` / `false`,
 plain non-attribute properties return `0.0` on `ObjectProperty` and read `Float`/`Int`/`Byte` on
-`ReadOnlyObjectProperty`). No code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-38.
+`ReadOnlyObjectProperty`), and records approved Hub rulings R1-R2 (Off only: `Ok(0.0)` for out-of-range enum bytes in
+`AttributeSlotEffect`/`ResourcePoolState`, `Ok(false)` for base/inventory `DoesSpawnChampion`). No code changed, so no
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-38.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
