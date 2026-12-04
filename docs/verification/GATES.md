@@ -60,6 +60,18 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-RESET-AI-AND-SHIELD-DEPLETED (2026-12-04, pc-hummer, docs only, on docs/native-reset-ai-and-shield-depleted
+from main fe092ee4, rebased onto 4995de80):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md supplies the
+evidence for future Off implementations of (1) `WillowGameInfo.ResetAI`'s per-entry loop over
+`TargetableList.FullTargetableList` (`IHealable`, `bBossesRegenHealthOnReset`/`IsBoss`, `AIDef.bHealOnReset`,
+`FullyReplenishLife`/`FullyReplenishShields`/`RemoveAllStatusEffects`, `AIDefinition.OnReset`); (2) stage 10 shield
+depletion (`SetShieldStrength` then `ShieldResourcePool` `WillowShield.bPrimed` update then `WillowPawn.OnShieldDepleted` /
+`WillowAIPawn.OnShieldDepleted`: skill events 10 and 31, combat-music shield-down threat, `CanCloak`/`Uncloak`, AI
+`LostShieldAnim`), supplying the evidence to clear `#822`'s `DEPLETED` refusal; and (3)
+`StatusEffectsComponent.ClearDenStats`'s per-type `RemoveDenStat` path through `WillowAIPawn` and
+`PopulationOpportunityDen.RemoveStat`. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+2026-12-04-NNN.
+
 **ANALYST-STAGE15-ARM-AND-TECH-DEATH (2026-12-04, pc-hummer, docs only, on docs/native-stage15-arm-and-tech-death from
 main 8bda5b94):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_STAGE15_ARM_AND_TECH_DEATH.md supplies evidence for
 future implementation of (1) `WillowDamagePipeline.AdjustDamage` stage 15 protection-timer exact arming (`cutoff > 1.0`,

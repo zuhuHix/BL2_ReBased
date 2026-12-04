@@ -168,7 +168,9 @@ self-inflicted damage by `GlobalsDefinition.SelfInflictedDamageMultiplier` (0.5 
          i.e. the unabsorbed remainder in raw damage units. `ShieldReduction` is the difference of the working damage. The
          victim's recent-damage tracker gets the absorbed amount (shield side), the instigator controller gets its damage
          notification, and if the shield reached 0 the victim's shield-depleted handler runs (`OnShieldDepleted` with the
-         instigator and damage type enum).
+         instigator and damage type enum; **read since** 2026-12-04 in
+         [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 3, along with
+         `ShieldResourcePool`'s primed-state update on `SetShieldStrength`).
      11. **ProtectionTimerReduction.** If the victim implements the protection-timer interface: damage x
          `1 / (1 + X * 0.01)` where X is the interface's current "damage reduction percent" (0 unless a skill supplies one).
      12. **DamageSurfaceReduction.** The damage surface type (1 flesh, 2 armor, 3 shield; from the hit region's
