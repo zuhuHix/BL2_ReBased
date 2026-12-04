@@ -34,6 +34,7 @@ pub mod links1314;
 pub mod loot;
 pub mod maya9;
 pub mod pawn_interface;
+pub mod phaselock_target;
 pub mod run;
 pub mod spawn_balance;
 pub mod starting_values;
