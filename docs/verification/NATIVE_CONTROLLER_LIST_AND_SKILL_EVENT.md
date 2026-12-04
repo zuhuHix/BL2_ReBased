@@ -109,11 +109,15 @@ is a gap in the harness, not an unread native.
 ### 4.1 One join rule, shared
 
 A helper in `ow-world` beside `link_head` (`WorldList::Controllers`). For a controller `c`:
-1. **The holder:** the world's world info (`Actors::world_info`, as `list_holder` finds it, not `c.WorldInfo`). No
-   `Actors` service, no world info, or one whose class does not declare `ControllerList`: **nothing is linked and
-   nothing is refused**, as the spawn already does ("a world that does not hold the list keeps none").
+1. **The holder:** if there is no `Actors` service, or `Actors::world_info` is None, **nothing is linked and nothing is
+   refused**, as the spawn already does. Otherwise, **check the placed `WorldInfo` holder's residency first** (not an
+   unloaded stand-in, failed load, or short-slot object): an unloaded `WorldInfo` is a typed `NotRead`, never loaded
+   and never silently treated as a missing `ControllerList` no-op (review r1 of #823). Only when the resident holder's
+   class declares no `ControllerList` does the helper return without linking or refusing ("a world that does not hold
+   the list keeps none").
 2. **The preflight** (write-free and load-free, before any write):
-   - `holder` and `c` are resident (not unloaded stand-ins or failed loads), else a typed `NotRead`, never loaded;
+   - `c` is resident (not an unloaded stand-in, failed load, or short-slot object), else a typed `NotRead`, never
+     loaded;
    - `holder`'s `ControllerList` is declared as an object, and `c`'s `NextController` as an object and `bDeleteMe` as a
      bool (declared property kinds checked, not slot values alone), else `VmError::Script`;
    - walk the existing chain from `ControllerList` through `NextController`: each visited entry must be resident (else
@@ -121,8 +125,12 @@ A helper in `ow-world` beside `link_head` (`WorldList::Controllers`). For a cont
      run longer than the heap is `VmError::Script`;
    - **`c` already in the list:** `VmError::Script` (a harness or port bug: the game has no such test, and a second add
      would make the list loop);
-   - `c`'s `bDeleteMe` set: nothing is linked (the game's guard).
-3. **The writes:** `c.NextController` := the old head; `ControllerList` := `c`.
+   - `c`'s `bDeleteMe` set: nothing is linked (the game's guard);
+   - **dry-run both exact writes before either commit** (review r1 of #823): call `Heap::check_write_in` (empty path,
+     `crates/ow-object/src/heap.rs`) for writing the old head into `c.NextController` and for writing `Some(c)` into
+     `holder.ControllerList`. Any incompatible declared object class or write error is reported as `VmError::Script`
+     before either field is mutated, so a failure on the second write cannot leave `c.NextController` half-written.
+3. **The writes:** `c.NextController` := the old head; `holder.ControllerList` := `Some(c)`.
 
 ### 4.2 Where it is called
 
@@ -130,25 +138,42 @@ A helper in `ow-world` beside `link_head` (`WorldList::Controllers`). For a cont
   the base-search check, and guard on `bDeleteMe` instead of `bPendingDelete`. Its declaration preflight keeps its
   place (before the actor is made, checking `bDeleteMe` instead of `bPendingDelete`). Because `PreBeginPlay`,
   `PostBeginPlay` or `SetInitialState` can spawn or destroy other controllers while this spawn is in flight, the join
-  step re-reads the current `ControllerList` head and re-runs section 4.1's residency, declaration, cycle and duplicate
-  checks right before writing; any `NotYet` after the actor's insertion inherits `after_insertion`'s partial-writes
-  prefix. A refusal of the base search (`NotYet`, collision) comes before the join, so a refused controller stays out
-  of the list. The pawn's join stays where it is (its step is not read here).
-- **The combat world's harness makers, in `ParityMode::Off` only.** Each is the port's stand-in for a spawn the game
-  makes, so each joins its controller as the game's spawn would. Each runs the rule above right after the controller is
-  made and its `WorldInfo` written, before any write that stands for `Possess` (the pawn's `Controller`, the mind's
-  `Pawn`):
-  - `MissionScript::new` (the bridge's `WillowPlayerController`, after `place_world_info`);
-  - `hit::spawn_player`;
-  - `spawn_enemy`'s adopt (the `WillowMind`).
-
-  Each join logs one harness line: "harness input: <path> joins WorldInfo.ControllerList at its harness spawn, as the
-  game's controller post-begin-play step does (UNVERIFIED)". `MissionScript::adopt` (the map route) is left alone:
-  the map route's local player is spawned through the map load, after play began.
+  step re-reads the current `ControllerList` head and re-runs section 4.1's residency, declaration, cycle, duplicate and
+  `Heap::check_write_in` checks right before writing; any `NotYet` after the actor's insertion inherits
+  `after_insertion`'s partial-writes prefix. A refusal of the base search (`NotYet`, collision) comes before the join,
+  so a refused controller stays out of the list. The pawn's join stays where it is (its step is not read here).
+- **The approved Off harness joins, in `ParityMode::Off` only** (hub ruling 2026-12-04, decision 2026-12-04-01;
+  review r1 of #823). Each maker below is a stand-in for a spawn the game makes, so each runs section 4.1 right after
+  the controller is made and its `WorldInfo` written, before any write that stands for `Possess` (the pawn's
+  `Controller`, the mind's `Pawn`), and logs: "harness input: <path> joins WorldInfo.ControllerList at its harness
+  spawn, as the game's controller post-begin-play step does (UNVERIFIED)".
+  - **Scope of callers:**
+    - `MissionScript::new` (the bridge's `WillowPlayerController`, after `place_world_info`): opts in across all three
+      of its callers (`MissionBridge::new` in `cmd/combat.rs`, the mission CLI in `cmd/mission.rs`, and
+      `FireMissionSlice::new` in `ow-mission/src/slice.rs`), since all three build a fresh world from class defaults
+      without running `ow_world::actors::spawn`. Both `cmd/mission.rs` and `FireMissionSlice::new` stay explicitly
+      scoped and covered by regression tests. `MissionScript::new` keeps its existing discard-on-failure contract
+      (`crates/ow-mission/src/bridge.rs`: `new` is not transactional and the caller drops the fresh world on failure).
+    - `MissionScript::adopt` (the map route) does **not** run the harness join: the map load already spawned the local
+      player controller through `ow_world::actors::spawn` after play began.
+    - `hit::spawn_player` (`player:` step) and `spawn_enemy`'s adopt (`spawn:` step) in `ow-combat` (`run.rs`): both opt
+      in on standalone combat worlds **and** on the map route's shared `player:` / `spawn:` steps (prepending ahead of
+      any map-spawned local player already in `ControllerList`; explicitly tested with a non-empty existing list).
+  - **Counted-write handling at `player:` and `spawn:` boundaries** (review r1 of #823): in `ow-combat` (`run.rs`
+    `Run::apply` / `step`), take a `WriteMark` at step entry and mark any escaping `VmError::NotYet` with the
+    partial-writes prefix when #518's write counters moved, preserving the refusal's kind and record. Because
+    `hit::spawn_player` and `spawn_enemy`'s adopt allocate and write objects before calling the join helper, a `NotRead`
+    from the join (such as an unloaded link in `ControllerList`) then arrives marked so `Run::apply` latches its sticky
+    stop (`class_switch_stop`) and cannot leave partial setup unmarked.
 - **Reference:** unchanged (the C++ keeps no list).
 
-**What the slice then sees** (by fit, not measured):
-- on link 3's world the list holds the baby's mind, then the bridge's player controller (newest first);
+**Prerequisite and what the slice then sees** (by fit, not measured; review r1 of #823):
+- **Explicit prerequisite for drop-weight evaluation:** the two Off `WorldQuery` handlers (`WorldController` and
+  `ControllerPool` from NATIVE_LINKS_5_13_14_TAIL.md section 3 / PR #824) must be registered on `WorldQuery`
+  (`crates/ow-world/src/query.rs` `engine_query`). Without them, a populated `ControllerList` is still invisible to
+  `AmmoDropWeightAttributeValueResolver` in Off;
+- with those handlers registered, on link 3's world the list holds the baby's mind, then the bridge's player controller
+  (newest first);
 - the drop-weight rule (NATIVE_LINKS_5_13_14_TAIL.md section 3) skips the mind and asks Maya's controller for each
   pool. With no `ResourcePoolManager`, or no pool of that resource, it is skipped too and the weight is still
   `NoPoolWeight`. Which pools the bridge's controller holds was not checked.
@@ -158,8 +183,16 @@ list empty, so a stop inside such a body is not predicted here.
 
 ## 5. `SkillEffectManager.NotifySkillEvent`, in full
 
-**Its arguments:** the event number, the instigator controller, then four optional values. In `injured.BeginState` the
-script passes event 37, the pawn's `Controller` twice, and three empty values.
+**Its arguments** (from `WillowGame.upk`, six parameters on `SkillEffectManager.NotifySkillEvent`):
+0. `EventType` (byte, `ESkillEventType`);
+1. `EventInstigator` (object, `Controller`);
+2. `EventRecipient` (object);
+3. `DamageSource` (optional class);
+4. `Pipeline` (optional object: the damage-data record passed to the skill handler);
+5. `ContextObject` (optional object).
+
+(`Skill.NotifySkillEvent` takes the same five parameters without `EventInstigator`.) In `injured.BeginState` the script
+passes event 37, the pawn's `Controller` twice, and three omitted optional values (`EmptyParmValue`).
 
 **What it does, in order:**
 1. `bAllowSkillActivation` := false.
@@ -198,21 +231,32 @@ events 4 to 9, 12, 13, 15, 16, 25 and 26 have no handler at the skill (nothing b
 Bind `SkillEffectManager.NotifySkillEvent` in Off (first-wins, available to the combat world; Reference unchanged).
 
 **The preflight** (write-free and load-free, every refusal before the first write, so no refusal carries the
-partial-writes prefix and `bAllowSkillActivation` stays unchanged on any refusal or error):
+partial-writes prefix and `bAllowSkillActivation` stays unchanged on any refusal or error; review r1 of #823):
 - the receiver (`this`) must be present (`VmError::Script` if missing) and resident (else a typed `NotRead`, never
   loaded);
-- the first argument (`Event`) must be a byte and the second (`SkillInstigator`) an object or None, else
+- argument 0 (`EventType`) must be a byte and argument 1 (`EventInstigator`) an object or None, else `VmError::Script`;
+- **the damage-data optional parameter (`Pipeline`, argument index 4) in `ow-vm`:** an omitted optional argument
+  (`EmptyParmValue` / `Nothing` in script, or fewer than five arguments from `Vm::call`) arrives as `Value::None` with
+  `!c.has(4)` (or `c.arg_count() <= 4`), and an explicit null object arrives as `Value::Object(None)`; both mean no
+  damage data. `Value::Object(Some(_))` at argument 4 means non-None damage data. Any other value kind at argument 4 is
   `VmError::Script`;
-- the manager declares `bAllowSkillActivation` as a bool, `ActiveSkills` as an array of objects and
-  `DeferredSkillActivationList` as an array (declared property kinds checked), else `VmError::Script`;
+- **declared property kinds and stored slot kinds** (checked before any write):
+  - `bAllowSkillActivation` declared as a bool (`PropKind::Bool`) with a stored `Value::Bool` slot, and dry-run
+    writable with `Value::Bool(true)` via `Heap::check_write_in`;
+  - `ActiveSkills` declared as a dynamic array of objects (`PropKind::Array` of `PropKind::Object`) with a stored
+    `Value::Array` whose elements are `Value::Object`;
+  - `DeferredSkillActivationList` declared as a dynamic array of structs (`PropKind::Array` of `PropKind::Struct`,
+    matching `DeferredSkillActivationData`) with a stored `Value::Array` whose elements (if any) are `Value::Struct`;
+  - any missing or incompatible declaration or stored value kind is `VmError::Script`;
 - each `ActiveSkills` entry: `None` is `VmError::Script` (bad data the game would crash on). An entry that is not
   resident (a stand-in, failed load, or short slots) is a typed `NotRead`, "NotifySkillEvent: an active skill that is
-  not loaded"; never load it. Its class declares `SkillInstigator` and `Definition` as objects, else `VmError::Script`;
+  not loaded"; never load it. Its class declares `SkillInstigator` and `Definition` as objects with stored
+  `Value::Object` slots, else `VmError::Script`;
 - **a matching skill** (`SkillInstigator` equals the instigator argument, including both None, and `Definition` is
   set):
   - if the event's handler is not fully read (events 10, 11, 14, whose response filter is still open, 17 to 22, 27 to
-    36 and 38 to 42), or a non-None damage-data argument is passed (its controller write target is unread): a typed
-    `NotRead`, naming the event (or the damage-data write);
+    36 and 38 to 42), or argument 4 (`Pipeline`) holds `Value::Object(Some(_))` (its controller write target is
+    unread): a typed `NotRead`, naming the event (or the damage-data write);
   - otherwise (read events 0 to 3, 23, 24 and 37, and no-handler events 4 to 9, 12, 13, 15, 16, 25, 26 and numbers past
     42, with no damage data): a typed `NotPorted`, "NotifySkillEvent: the skill's handler";
 - **a non-empty `DeferredSkillActivationList`:** a typed `NotPorted`, "NotifySkillEvent: the deferred activations" (the
@@ -242,29 +286,39 @@ Past those come `BehaviorBase.RunBehaviors` on `InjuredBehaviors` and the rest o
 **The join** (a toy `WorldInfo` with `ControllerList`, a toy controller class with `NextController` and `bDeleteMe`):
 1. two harness joins: the list is the second, then the first; the head and each `NextController` as expected;
 2. Reference: nothing is linked;
-3. a world info whose class has no `ControllerList`, and a world with no world info: nothing is linked, no error;
-4. a controller class without `NextController`, a mistyped `ControllerList`, a looping list, and a controller already
-   in the list: each `VmError::Script`, nothing written; an unloaded link in `ControllerList`: typed `NotRead`, nothing
-   written;
+3. a resident world info whose class has no `ControllerList`, and a world with no world info: nothing is linked, no
+   error; an unloaded `WorldInfo` holder: typed `NotRead`, never treated as a no-op;
+4. a controller class without `NextController`, a mistyped `ControllerList`, a `ControllerList` whose declared object
+   class rejects `c` (`Heap::check_write_in`), a looping list, and a controller already in the list: each
+   `VmError::Script`, nothing written (neither `NextController` nor `ControllerList` mutated); an unloaded link in
+   `ControllerList`: typed `NotRead`, nothing written;
 5. `bDeleteMe` set: not linked;
 6. **the spawn's place:** after play began, a toy controller whose `PostBeginPlay` and `SetInitialState` record whether
    it is in the list: both see it absent, and it is the head after the spawn. One whose `PostBeginPlay` spawns a second
    controller: both end up in `ControllerList` without losing either link (the outer controller at the head, since its
    post-begin-play finishes last). One whose `PostBeginPlay` sets `bPendingDelete` only is linked; one whose
    `PostBeginPlay` destroys it is not, and the spawn returns None;
-7. **the drop weight, end to end:** a toy combat world with the bridge's player controller and one AI mind joined: the
-   world-controller query answers the mind at 0, the player controller at 1 and None at 2; the controller-pool query
-   skips the mind.
+7. **the drop weight, end to end** (prerequisite: PR #824's Off `WorldController` and `ControllerPool` handlers): a toy
+   combat world exercising production combat-world `WorldQuery` registration (`query.rs` `engine_query`), with the
+   bridge's player controller and one AI mind joined: `WorldController` answers the mind at 0, the player controller at
+   1 and None at 2; `ControllerPool` skips the mind;
+8. **caller boundaries and scope:** `player:` and `spawn:` steps encountering an unloaded link in `ControllerList`
+   return a `NotRead` carrying the partial-writes prefix (kind and record preserved) and latch `Run`'s sticky stop;
+   `spawn:` / `player:` on a map-route world with a pre-existing head prepend without dropping the map-spawned local
+   player; `MissionScript::new` callers (`cmd/mission.rs` and `FireMissionSlice::new`) stay green with the joined
+   controller.
 
 **`NotifySkillEvent`** (a toy manager with the three fields, toy skills with `SkillInstigator` and `Definition`):
 1. no skills and an empty queue, the flag false: afterwards true, nothing else changed;
 2. a skill of another instigator, and one of this instigator with no definition: as 1;
-3. a matching skill with event 37: typed `NotPorted`, the flag unchanged (no partial-writes prefix); with an unread
-   event number, for example 10: typed `NotRead`; with a None instigator argument matching a None-instigator skill with
-   a definition: refusal, the flag unchanged;
-4. one queued entry: typed `NotPorted`, the queue and the flag unchanged;
-5. a `None` entry, and a mistyped `ActiveSkills`: `VmError::Script`, nothing written; an unloaded manager or active
-   skill: typed `NotRead`, nothing written;
+3. a matching skill with event 37 and omitted or null `Pipeline` (argument 4): typed `NotPorted`, the flag unchanged
+   (no partial-writes prefix); with a non-None `Pipeline` object at argument 4: typed `NotRead`, flag unchanged; with
+   an unread event number, for example 10: typed `NotRead`; with a None instigator argument matching a None-instigator
+   skill with a definition: refusal, the flag unchanged;
+4. one queued struct entry: typed `NotPorted`, the queue and the flag unchanged;
+5. a `None` entry, a mistyped `ActiveSkills`, a `DeferredSkillActivationList` not declared as an array of structs (or
+   holding a non-struct stored value), or a wrong value kind at argument 4: `VmError::Script`, nothing written; an
+   unloaded manager or active skill: typed `NotRead`, nothing written;
 6. Reference: unchanged.
 
 ## Open questions
@@ -275,8 +329,9 @@ Past those come `BehaviorBase.RunBehaviors` on `InjuredBehaviors` and the rest o
 3. **Not read:** the pawn's join to `PawnList`; the map begin-play pass's route to the join step; anything else that
    switches `bAllowSkillActivation` on; the skill handlers of events 10, 17 to 22, 27 to 36 and 38 to 42 (their
    shapes only).
-4. **For the hub:** whether the harness joins (section 4.2) are accepted as harness inputs, logged. They stand for the
-   game's spawn, which the combat world does not run.
+4. **Resolved by hub ruling (2026-12-04, decision 2026-12-04-01):** the three logged Off-only harness joins in section
+   4.2 (`MissionScript::new`, `hit::spawn_player`, `spawn_enemy` adopt) are approved as harness inputs using the shared
+   write-free, load-free preflighted join helper in `ow-world` (UNVERIFIED, Reference unchanged).
 5. **Not checked:** which pools the bridge's player controller holds on link 3's world, so whether the drop weights
    then leave `NoPoolWeight`.
 
