@@ -1,0 +1,1410 @@
+//! Synthetic unit tests for `second_wind` (PR #851, decision `2026-12-04-29`, §3 and §4 test oracles 6-9,
+//! Hub rulings 1 and 2; AGENTS.md rule 9, invented values only). AI-assisted (Antigravity / Gemini 4 Neon).
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use ow_attr::AttributeSystem;
+use ow_core::notyet::{Missing, PARTIAL_WRITES_PREFIX};
+use ow_core::{NotYet, ObjectPath, ParityMode};
+use ow_defs::DefStore;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::value::{StructValue, Value};
+use ow_vm::api::{FunctionDecl, NativeCall, Vm};
+use ow_vm::error::VmError;
+use ow_world::actors::{Actors, ROLE_AUTHORITY};
+use ow_world::query::WorldQuery;
+
+use super::*;
+
+struct Fx {
+    vm: Vm,
+    fn_set_can_target: FuncId,
+    fn_pawn_set_revive: FuncId,
+    fn_pawn_get_revive: FuncId,
+    fn_player_set_revive: FuncId,
+    fn_player_get_revive: FuncId,
+    fn_ai_set_revive: FuncId,
+    fn_ai_get_revive: FuncId,
+    fn_notify_instinct: FuncId,
+    fn_display_sw: FuncId,
+    fn_display_revive: FuncId,
+    fn_set_inst_vis: FuncId,
+    fn_update_anim: FuncId,
+    fn_inc_sw_stat: FuncId,
+    fn_clear_pp: FuncId,
+    cls_status_effect_src: ClassId,
+    cls_melee_src: ClassId,
+    st_inst_set: StructId,
+    st_inst_union: StructId,
+    st_comp_data: StructId,
+    has_kill_skill: Rc<Cell<bool>>,
+    update_kill_calls: Rc<RefCell<Vec<bool>>>,
+    update_kill_return: Rc<Cell<bool>>,
+    update_kill_fail_notyet: Rc<Cell<bool>>,
+}
+
+fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
+    PropertyDecl::new(vm.space.names.intern(name), kind)
+}
+
+fn opt_decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
+    let mut d = decl(vm, name, kind);
+    d.flags |= PropertyDecl::OPTIONAL;
+    d
+}
+
+fn define_native_fn(
+    vm: &mut Vm,
+    owner: ClassId,
+    path: &str,
+    key: &str,
+    params: Vec<PropertyDecl>,
+    result: Option<PropertyDecl>,
+) -> FuncId {
+    let mut f = FunctionDecl::native(ObjectPath::parse(path).unwrap(), key)
+        .with_owner(owner)
+        .with_params(params);
+    if let Some(r) = result {
+        f = f.with_result(r);
+    }
+    vm.declare_function(f).unwrap()
+}
+
+fn define_native_method(
+    vm: &mut Vm,
+    owner: ClassId,
+    path: &str,
+    method: &str,
+    key: &str,
+    params: Vec<PropertyDecl>,
+    result: Option<PropertyDecl>,
+) -> FuncId {
+    let id = define_native_fn(vm, owner, path, key, params, result);
+    vm.declare_method(owner, method, None, id).unwrap();
+    id
+}
+
+fn fx_in(mode: ParityMode) -> Fx {
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        mode,
+    );
+    let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let obj = PropKind::Object { class: object };
+    let cls_prop = PropKind::Class { meta: object };
+    let iface_prop = PropKind::Interface { class: object };
+
+    // ENetRole enum (ROLE_None=0, ROLE_SimulatedProxy=1, ROLE_AutonomousProxy=2, ROLE_Authority=3).
+    let role_names = [
+        vm.space.names.intern("ROLE_None"),
+        vm.space.names.intern("ROLE_SimulatedProxy"),
+        vm.space.names.intern("ROLE_AutonomousProxy"),
+        vm.space.names.intern("ROLE_Authority"),
+    ];
+    let enet_role = vm.space.classes.define_enum("Engine.Actor.ENetRole", role_names.to_vec()).unwrap();
+
+    // InstanceDataState structs (Engine.ComponentData, Engine.InstanceDataUnion, Engine.InstanceDataSet).
+    let comp_data_fields = vec![decl(&mut vm, "Component", obj.clone())];
+    let st_comp_data = vm
+        .space
+        .classes
+        .define_struct("Engine.ComponentData", None, comp_data_fields)
+        .unwrap();
+    let union_fields = vec![
+        decl(&mut vm, "Type", PropKind::Byte { enum_: None }),
+        decl(&mut vm, "ComponentData", PropKind::Struct(st_comp_data)),
+    ];
+    let st_inst_union = vm
+        .space
+        .classes
+        .define_struct("Engine.InstanceDataUnion", None, union_fields)
+        .unwrap();
+    let set_fields = vec![decl(
+        &mut vm,
+        "Data",
+        PropKind::Array(Box::new(PropKind::Struct(st_inst_union))),
+    )];
+    let st_inst_set = vm
+        .space
+        .classes
+        .define_struct("Engine.InstanceDataSet", None, set_fields)
+        .unwrap();
+
+    // Actor hierarchy.
+    let actor_props = vec![
+        decl(&mut vm, "bCanTarget", PropKind::Bool),
+        decl(&mut vm, "bNetDirty", PropKind::Bool),
+        decl(&mut vm, "Role", PropKind::Byte { enum_: Some(enet_role) }),
+        decl(&mut vm, "WorldInfo", obj.clone()),
+    ];
+    let actor = vm.space.classes.define(ACTOR_CLASS, Some(object), actor_props).unwrap();
+
+    let pawn_props = vec![
+        decl(&mut vm, "PlayerReplicationInfo", obj.clone()),
+        decl(&mut vm, "Mesh", obj.clone()),
+    ];
+    let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), pawn_props).unwrap();
+
+    let willow_pawn_props = vec![decl(&mut vm, "InstanceDataState", PropKind::Struct(st_inst_set))];
+    let willow_pawn = vm
+        .space
+        .classes
+        .define(WILLOW_PAWN_CLASS, Some(pawn), willow_pawn_props)
+        .unwrap();
+
+    let player_pawn_props = vec![decl(&mut vm, "UseInjuredDefinitionOverride", PropKind::Int)];
+    let player_pawn = vm
+        .space
+        .classes
+        .define(WILLOW_PLAYER_PAWN_CLASS, Some(willow_pawn), player_pawn_props)
+        .unwrap();
+
+    let ai_pawn_props = vec![decl(&mut vm, "RevivePct", PropKind::Float)];
+    let ai_pawn = vm
+        .space
+        .classes
+        .define(WILLOW_AI_PAWN_CLASS, Some(willow_pawn), ai_pawn_props)
+        .unwrap();
+
+    // PRI classes.
+    let pri_base = vm
+        .space
+        .classes
+        .define("Engine.PlayerReplicationInfo", Some(actor), vec![])
+        .unwrap();
+    let willow_pri_props = vec![decl(&mut vm, "RevivePct", PropKind::Float)];
+    let willow_pri = vm
+        .space
+        .classes
+        .define(WILLOW_PRI_CLASS, Some(pri_base), willow_pri_props)
+        .unwrap();
+
+    // WorldInfo, GameInfo, GlobalsDefinition, WillowGlobals, Dialog classes.
+    let wi_props = vec![decl(&mut vm, "Game", obj.clone())];
+    vm.space.classes.define("Engine.WorldInfo", Some(actor), wi_props).unwrap();
+
+    let gi_props = vec![decl(&mut vm, "EffectiveNumPlayers", PropKind::Int)];
+    vm.space.classes.define("Engine.GameInfo", Some(actor), gi_props).unwrap();
+
+    let dlg_props = vec![
+        decl(&mut vm, "DET_HealedPlayer", obj.clone()),
+        decl(&mut vm, "HealedPlayerReviveTriggerValue", PropKind::Float),
+    ];
+    vm.space
+        .classes
+        .define(DIALOG_GLOBALS_CLASS, Some(object), dlg_props)
+        .unwrap();
+    let mgr_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    vm.space
+        .classes
+        .define(DIALOG_MANAGER_CLASS, Some(object), mgr_props)
+        .unwrap();
+
+    let gdef_props = vec![
+        decl(&mut vm, "Dialog", obj.clone()),
+        decl(
+            &mut vm,
+            "KillSkillDurationsPerPlayers",
+            PropKind::Array(Box::new(PropKind::Float)),
+        ),
+    ];
+    vm.space
+        .classes
+        .define("WillowGame.GlobalsDefinition", Some(object), gdef_props)
+        .unwrap();
+
+    let globals_props = vec![
+        decl(&mut vm, "TheGlobalsDefinition", obj.clone()),
+        decl(&mut vm, "TheDialogManager", obj.clone()),
+    ];
+    vm.space
+        .classes
+        .define("WillowGame.WillowGlobals", Some(object), globals_props)
+        .unwrap();
+
+    // Controller and SkillTree classes.
+    let pc_props = vec![
+        decl(&mut vm, "KillSkillTimeRemaining", PropKind::Float),
+        decl(&mut vm, "DurationOfLastKillSkillActivation", PropKind::Float),
+        decl(&mut vm, "KillSkillDurationMultiplier", PropKind::FloatAttribute),
+        decl(&mut vm, "PlayerSkillTree", obj.clone()),
+    ];
+    let willow_pc = vm
+        .space
+        .classes
+        .define(WILLOW_PC_CLASS, Some(actor), pc_props)
+        .unwrap();
+
+    let tree_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let skill_tree = vm
+        .space
+        .classes
+        .define(PLAYER_SKILL_TREE_CLASS, Some(object), tree_props)
+        .unwrap();
+
+    // Presentation / telemetry / LocalPlayer classes.
+    let movie_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let movie = vm
+        .space
+        .classes
+        .define(HUD_GFX_MOVIE_CLASS, Some(object), movie_props)
+        .unwrap();
+
+    let comp_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let actor_comp = vm
+        .space
+        .classes
+        .define("Engine.ActorComponent", Some(object), comp_props)
+        .unwrap();
+    let prim_props = vec![decl(&mut vm, "bOwnerNoSee", PropKind::Bool)];
+    vm.space
+        .classes
+        .define(PRIMITIVE_COMPONENT_CLASS, Some(actor_comp), prim_props)
+        .unwrap();
+
+    let stats_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let stats = vm
+        .space
+        .classes
+        .define(PLAYER_STATS_CLASS, Some(object), stats_props)
+        .unwrap();
+
+    let lp_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let local_player = vm
+        .space
+        .classes
+        .define(LOCAL_PLAYER_CLASS, Some(object), lp_props)
+        .unwrap();
+
+    let cls_status_effect_src = vm
+        .space
+        .classes
+        .define(STATUS_EFFECT_SOURCE_CLASS, Some(object), vec![])
+        .unwrap();
+    let cls_melee_src = vm
+        .space
+        .classes
+        .define(MELEE_SOURCE_CLASS, Some(object), vec![])
+        .unwrap();
+    let dt_props = vec![decl(&mut vm, "DamageType", PropKind::Byte { enum_: None })];
+    vm.space
+        .classes
+        .define(WILLOW_DAMAGE_TYPE_DEF_CLASS, Some(object), dt_props)
+        .unwrap();
+    vm.space
+        .classes
+        .define(WILLOW_WEAPON_CLASS, Some(actor), vec![])
+        .unwrap();
+    vm.space
+        .classes
+        .define(WILLOW_PROJECTILE_CLASS, Some(actor), vec![])
+        .unwrap();
+    let toy_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    vm.space.classes.define("Test.ToyAsset", Some(object), toy_props).unwrap();
+
+    // Malformed classes for strict declaration checks (array_dim > 1, wrong kind).
+    let arr_target = vec![decl(&mut vm, "bCanTarget", PropKind::Bool).with_array_dim(2)];
+    vm.space
+        .classes
+        .define("Test.ArrayCanTargetActor", Some(actor), arr_target)
+        .unwrap();
+    let arr_revive = vec![decl(&mut vm, "RevivePct", PropKind::Float).with_array_dim(2)];
+    vm.space
+        .classes
+        .define("Test.ArrayRevivePRI", Some(willow_pri), arr_revive)
+        .unwrap();
+    let arr_rem = vec![decl(&mut vm, "KillSkillTimeRemaining", PropKind::Float).with_array_dim(2)];
+    vm.space
+        .classes
+        .define("Test.ArrayKillRemPC", Some(willow_pc), arr_rem)
+        .unwrap();
+    let bad_inst = vec![decl(&mut vm, "InstanceDataState", PropKind::Int)];
+    vm.space
+        .classes
+        .define("Test.IntInstanceDataPawn", Some(willow_pawn), bad_inst)
+        .unwrap();
+
+    // Declare all 14 native methods.
+    let p = vec![decl(&mut vm, "bCanTargetIn", PropKind::Bool)];
+    let fn_set_can_target = define_native_method(
+        &mut vm,
+        actor,
+        ACTOR_SET_CAN_TARGET,
+        "SetCanTarget",
+        "Actor.SetCanTarget(bool)",
+        p,
+        None,
+    );
+
+    let p = vec![decl(&mut vm, "NewRevivePct", PropKind::Float)];
+    let fn_pawn_set_revive = define_native_method(
+        &mut vm,
+        willow_pawn,
+        PAWN_SET_REVIVE_PCT,
+        "SetRevivePct",
+        "WillowPawn.SetRevivePct(float)",
+        p,
+        None,
+    );
+    let r = Some(decl(&mut vm, "ReturnValue", PropKind::Float));
+    let fn_pawn_get_revive = define_native_method(
+        &mut vm,
+        willow_pawn,
+        PAWN_GET_REVIVE_PCT,
+        "GetRevivePct",
+        "WillowPawn.GetRevivePct()",
+        vec![],
+        r,
+    );
+
+    let p = vec![decl(&mut vm, "NewRevivePct", PropKind::Float)];
+    let fn_player_set_revive = define_native_fn(
+        &mut vm,
+        player_pawn,
+        PLAYER_PAWN_SET_REVIVE_PCT,
+        "WillowPlayerPawn.SetRevivePct(float)",
+        p,
+        None,
+    );
+    let r = Some(decl(&mut vm, "ReturnValue", PropKind::Float));
+    let fn_player_get_revive = define_native_fn(
+        &mut vm,
+        player_pawn,
+        PLAYER_PAWN_GET_REVIVE_PCT,
+        "WillowPlayerPawn.GetRevivePct()",
+        vec![],
+        r,
+    );
+
+    let p = vec![decl(&mut vm, "NewRevivePct", PropKind::Float)];
+    let fn_ai_set_revive = define_native_fn(
+        &mut vm,
+        ai_pawn,
+        AI_PAWN_SET_REVIVE_PCT,
+        "WillowAIPawn.SetRevivePct(float)",
+        p,
+        None,
+    );
+    let r = Some(decl(&mut vm, "ReturnValue", PropKind::Float));
+    let fn_ai_get_revive = define_native_fn(
+        &mut vm,
+        ai_pawn,
+        AI_PAWN_GET_REVIVE_PCT,
+        "WillowAIPawn.GetRevivePct()",
+        vec![],
+        r,
+    );
+
+    let p = vec![decl(&mut vm, "SkillAction", PropKind::Byte { enum_: None })];
+    let fn_notify_instinct = define_native_method(
+        &mut vm,
+        willow_pc,
+        NOTIFY_INSTINCT_SKILL_ACTION,
+        "NotifyInstinctSkillAction",
+        "WillowPlayerController.NotifyInstinctSkillAction(byte)",
+        p,
+        None,
+    );
+
+    let fn_display_sw = define_native_method(
+        &mut vm,
+        movie,
+        DISPLAY_SECOND_WIND,
+        "DisplaySecondWind",
+        "WillowHUDGFxMovie.DisplaySecondWind()",
+        vec![],
+        None,
+    );
+    let p = vec![
+        decl(&mut vm, "ReviveDef", obj.clone()),
+        opt_decl(&mut vm, "OtherPRI", obj.clone()),
+        opt_decl(&mut vm, "bIsOtherEventParticipant", PropKind::Bool),
+    ];
+    let fn_display_revive = define_native_method(
+        &mut vm,
+        movie,
+        DISPLAY_GENERIC_REVIVE,
+        "DisplayGenericRevive",
+        "WillowHUDGFxMovie.DisplayGenericRevive(object,object,bool)",
+        p,
+        None,
+    );
+
+    let p = vec![decl(&mut vm, "bVisible", PropKind::Bool)];
+    let fn_set_inst_vis = define_native_method(
+        &mut vm,
+        willow_pawn,
+        SET_INSTANCE_DATA_OWNER_VISIBILITY,
+        "SetInstanceDataOwnerVisibility",
+        "WillowPawn.SetInstanceDataOwnerVisibility(bool)",
+        p,
+        None,
+    );
+
+    let fn_update_anim = define_native_method(
+        &mut vm,
+        player_pawn,
+        UPDATE_INJURED_OVERRIDE_ANIM_NODE,
+        "UpdateInjuredOverrideAnimNode",
+        "WillowPlayerPawn.UpdateInjuredOverrideAnimNode()",
+        vec![],
+        None,
+    );
+
+    let p = vec![
+        opt_decl(&mut vm, "DamageType", cls_prop),
+        opt_decl(&mut vm, "DamageTypeDefinition", obj.clone()),
+        opt_decl(&mut vm, "DamageCauser", iface_prop),
+    ];
+    let fn_inc_sw_stat = define_native_method(
+        &mut vm,
+        stats,
+        INCREMENT_PLAYER_SECOND_WIND_STAT,
+        "IncrementPlayerSecondWindStat",
+        "WillowPlayerStats.IncrementPlayerSecondWindStat(class,object,interface)",
+        p,
+        None,
+    );
+
+    let p = vec![opt_decl(&mut vm, "BlendOutTime", PropKind::Float)];
+    let fn_clear_pp = define_native_method(
+        &mut vm,
+        local_player,
+        CLEAR_POST_PROCESS_SETTINGS_OVERRIDE,
+        "ClearPostProcessSettingsOverride",
+        "LocalPlayer.ClearPostProcessSettingsOverride(float)",
+        p,
+        None,
+    );
+
+    // Mock methods on PlayerSkillTree and WillowPlayerController used by NotifyInstinctSkillAction.
+    let has_kill_skill = Rc::new(Cell::new(false));
+    let has_kill_clone = has_kill_skill.clone();
+    let p = vec![decl(&mut vm, "SkillType", PropKind::Byte { enum_: None })];
+    let r = Some(decl(&mut vm, "ReturnValue", PropKind::Bool));
+    let fn_has_trained = define_native_method(
+        &mut vm,
+        skill_tree,
+        "WillowGame.PlayerSkillTree.HasTrainedASkillOfType",
+        "HasTrainedASkillOfType",
+        "PlayerSkillTree.HasTrainedASkillOfType(byte)",
+        p,
+        r,
+    );
+    vm.register_native_for(
+        fn_has_trained,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            assert_eq!(c.arg(0)?, &Value::Byte(SKILL_TYPE_KILL));
+            Ok(Value::Bool(has_kill_clone.get()))
+        }),
+    )
+    .unwrap();
+
+    let update_kill_calls = Rc::new(RefCell::new(Vec::new()));
+    let update_kill_return = Rc::new(Cell::new(true));
+    let update_kill_fail_notyet = Rc::new(Cell::new(false));
+    let calls_clone = update_kill_calls.clone();
+    let ret_clone = update_kill_return.clone();
+    let fail_clone = update_kill_fail_notyet.clone();
+    let p = vec![decl(&mut vm, "bEnable", PropKind::Bool)];
+    let r = Some(decl(&mut vm, "ReturnValue", PropKind::Bool));
+    let fn_update_kill = define_native_method(
+        &mut vm,
+        willow_pc,
+        "WillowGame.WillowPlayerController.UpdateKillSkills",
+        "UpdateKillSkills",
+        "WillowPlayerController.UpdateKillSkills(bool)",
+        p,
+        r,
+    );
+    vm.register_native_for(
+        fn_update_kill,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let Value::Bool(b) = *c.arg(0)? else {
+                panic!("expected bool arg");
+            };
+            calls_clone.borrow_mut().push(b);
+            if fail_clone.get() {
+                return Err(NotYet::not_read("synthetic UpdateKillSkills stop", RECORD).into());
+            }
+            Ok(Value::Bool(ret_clone.get()))
+        }),
+    )
+    .unwrap();
+
+    Fx {
+        vm,
+        fn_set_can_target,
+        fn_pawn_set_revive,
+        fn_pawn_get_revive,
+        fn_player_set_revive,
+        fn_player_get_revive,
+        fn_ai_set_revive,
+        fn_ai_get_revive,
+        fn_notify_instinct,
+        fn_display_sw,
+        fn_display_revive,
+        fn_set_inst_vis,
+        fn_update_anim,
+        fn_inc_sw_stat,
+        fn_clear_pp,
+        cls_status_effect_src,
+        cls_melee_src,
+        st_inst_set,
+        st_inst_union,
+        st_comp_data,
+        has_kill_skill,
+        update_kill_calls,
+        update_kill_return,
+        update_kill_fail_notyet,
+    }
+}
+
+fn fx() -> Fx {
+    let mut x = fx_in(ParityMode::Off);
+    register(&mut x.vm).unwrap();
+    x
+}
+
+impl Fx {
+    fn make(&mut self, path: &str) -> ObjRef {
+        let c = self.vm.space.classes.by_path(path).unwrap();
+        self.vm.space.alloc(c, "Toy", None, Origin::Runtime).unwrap()
+    }
+
+    fn lazy(&mut self, path: &str) -> ObjRef {
+        let c = self.vm.space.classes.by_path(path).unwrap();
+        self.vm
+            .space
+            .alloc_stand_in(c, "Lazy", Origin::Default { class: c })
+            .unwrap()
+    }
+
+    fn set(&mut self, o: ObjRef, name: &str, v: Value) {
+        let class = self.vm.space.heap.get(o).unwrap().class;
+        let p = self.vm.space.prop(class, name).unwrap();
+        self.vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    }
+
+    fn get(&self, o: ObjRef, name: &str) -> Value {
+        let class = self.vm.space.heap.get(o).unwrap().class;
+        let p = self.vm.space.prop(class, name).unwrap();
+        self.vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    }
+
+    fn marks(&self) -> (u64, u64, u64, u64, usize) {
+        let vm = &self.vm;
+        (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+            vm.log.len(),
+        )
+    }
+
+    fn install_globals(&mut self, durations: Vec<f32>, dialog_threshold: Option<f32>, with_mgr: bool) -> (ObjRef, ObjRef) {
+        let globals = self.make("WillowGame.WillowGlobals");
+        let gdef = self.make("WillowGame.GlobalsDefinition");
+        let arr: Vec<Value> = durations.into_iter().map(Value::Float).collect();
+        self.set(gdef, "KillSkillDurationsPerPlayers", Value::Array(Rc::new(arr)));
+        if let Some(th) = dialog_threshold {
+            let dlg = self.make(DIALOG_GLOBALS_CLASS);
+            let ev = self.make("Test.ToyAsset");
+            self.set(dlg, "DET_HealedPlayer", Value::Object(Some(ev)));
+            self.set(dlg, "HealedPlayerReviveTriggerValue", Value::Float(th));
+            self.set(gdef, "Dialog", Value::Object(Some(dlg)));
+        }
+        self.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+        if with_mgr {
+            let mgr = self.make(DIALOG_MANAGER_CLASS);
+            self.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+        }
+        let mut q = WorldQuery::new();
+        q.set_globals(globals);
+        self.vm.add_service(q).unwrap();
+        (globals, gdef)
+    }
+
+    fn install_world_info(&mut self, effective_players: i32) -> (ObjRef, ObjRef) {
+        let wi = self.make("Engine.WorldInfo");
+        let game = self.make("Engine.GameInfo");
+        self.set(game, "EffectiveNumPlayers", Value::Int(effective_players));
+        self.set(wi, "Game", Value::Object(Some(game)));
+        let actor_cls = self.vm.space.classes.by_path(ACTOR_CLASS).unwrap();
+        let actors = self.vm.add_service(Actors::new(actor_cls)).unwrap();
+        actors.borrow_mut().place_world_info(wi).unwrap();
+        (wi, game)
+    }
+
+    fn instance_data_set(&self, entries: Vec<(u8, Option<ObjRef>)>) -> Value {
+        let unions: Vec<Value> = entries
+            .into_iter()
+            .map(|(ty, comp)| {
+                let comp_data = Value::Struct(Rc::new(StructValue {
+                    ty: self.st_comp_data,
+                    fields: vec![Value::Object(comp)],
+                }));
+                Value::Struct(Rc::new(StructValue {
+                    ty: self.st_inst_union,
+                    fields: vec![Value::Byte(ty), comp_data],
+                }))
+            })
+            .collect();
+        Value::Struct(Rc::new(StructValue {
+            ty: self.st_inst_set,
+            fields: vec![Value::Array(Rc::new(unions))],
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Registration, duplicate-key safety, and Reference invariance
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn all_keys_are_unique_and_register_idempotently_in_off() {
+    use ow_vm::api::NativePack;
+
+    let unique: BTreeSet<&str> = ALL_KEYS.into_iter().collect();
+    assert_eq!(unique.len(), ALL_KEYS.len());
+
+    let mut x = fx_in(ParityMode::Off);
+    register(&mut x.vm).unwrap();
+    for path in ALL_KEYS {
+        let id = x.vm.find_function(path).unwrap();
+        assert!(x.vm.is_bound(id), "{path} should be bound in Off");
+    }
+    // Second registration succeeds cleanly (keep-existing / first-wins), and registering crate::hit::Pack
+    // afterwards succeeds with zero duplicate-key errors.
+    register(&mut x.vm).unwrap();
+    crate::hit::Pack.register(&mut x.vm).unwrap();
+}
+
+#[test]
+fn reference_mode_binds_nothing_and_refuses_headless_opt_in() {
+    let mut x = fx_in(ParityMode::Reference);
+    register(&mut x.vm).unwrap();
+    for path in ALL_KEYS {
+        let id = x.vm.find_function(path).unwrap();
+        assert!(!x.vm.is_bound(id), "{path} must remain unbound in Reference");
+    }
+    let before = x.marks();
+    let err = enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap_err();
+    assert!(matches!(err, VmError::Registration { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+}
+
+#[test]
+fn enable_headless_opt_in_logs_once_and_refuses_twice() {
+    let mut x = fx();
+    assert!(x.vm.log.is_empty());
+    enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
+    assert_eq!(x.vm.log.len(), 1);
+    assert_eq!(x.vm.log[0], HEADLESS_SECOND_WIND_INPUT);
+    let err = enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap_err();
+    assert!(matches!(err, VmError::Registration { .. }), "{err:?}");
+    assert_eq!(x.vm.log.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test oracle 6: Actor.SetCanTarget
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn oracle6_set_can_target_toggles_without_extra_mutations() {
+    let mut x = fx();
+    for cls in [ACTOR_CLASS, WILLOW_PAWN_CLASS, WILLOW_PLAYER_PAWN_CLASS, WILLOW_AI_PAWN_CLASS] {
+        let actor = x.make(cls);
+        let before_writes = x.vm.space.heap.committed_writes();
+        let before_log = x.vm.log.len();
+
+        x.vm.call(x.fn_set_can_target, Some(actor), vec![Value::Bool(true)])
+            .unwrap();
+        assert_eq!(x.get(actor, "bCanTarget"), Value::Bool(true));
+        assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(false));
+        assert_eq!(x.vm.space.heap.committed_writes(), before_writes + 1);
+        assert_eq!(x.vm.log.len(), before_log);
+
+        x.vm.call(x.fn_set_can_target, Some(actor), vec![Value::Bool(false)])
+            .unwrap();
+        assert_eq!(x.get(actor, "bCanTarget"), Value::Bool(false));
+        assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(false));
+        assert_eq!(x.vm.space.heap.committed_writes(), before_writes + 2);
+        assert_eq!(x.vm.log.len(), before_log);
+    }
+}
+
+#[test]
+fn oracle6_set_can_target_refuses_mistyped_receiver_and_bad_decls_write_free() {
+    let mut x = fx();
+    let not_actor = x.make("Test.ToyAsset");
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_set_can_target, Some(not_actor), vec![Value::Bool(true)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Non-bool argument -> VmError::Script, 0 writes.
+    let actor = x.make(ACTOR_CLASS);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_set_can_target, Some(actor), vec![Value::Int(1)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Unloaded receiver -> typed NotRead, 0 writes.
+    let lazy_actor = x.lazy(ACTOR_CLASS);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_set_can_target, Some(lazy_actor), vec![Value::Bool(true)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // array_dim > 1 bCanTarget -> VmError::Script, 0 writes.
+    let bad_actor = x.make("Test.ArrayCanTargetActor");
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_set_can_target, Some(bad_actor), vec![Value::Bool(true)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test oracle 7: WillowPawn / WillowPlayerPawn / WillowAIPawn SetRevivePct & GetRevivePct
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn oracle7_revive_pct_base_player_and_ai_pawns() {
+    let mut x = fx();
+    // Base WillowPawn: returns 0.0 / no-op.
+    let base = x.make(WILLOW_PAWN_CLASS);
+    let before = x.marks();
+    assert_eq!(
+        x.vm.call(x.fn_pawn_get_revive, Some(base), vec![]).unwrap().ret,
+        Value::Float(0.0)
+    );
+    x.vm.call(x.fn_pawn_set_revive, Some(base), vec![Value::Float(0.75)])
+        .unwrap();
+    assert_eq!(
+        x.vm.call(x.fn_pawn_get_revive, Some(base), vec![]).unwrap().ret,
+        Value::Float(0.0)
+    );
+    assert_eq!(x.marks(), before);
+
+    // WillowPlayerPawn without PRI or with non-Willow PRI -> 0.0 / no-op.
+    let player = x.make(WILLOW_PLAYER_PAWN_CLASS);
+    x.set(player, "Role", Value::Byte(ROLE_AUTHORITY));
+    let before = x.marks();
+    assert_eq!(
+        x.vm.call(x.fn_player_get_revive, Some(player), vec![]).unwrap().ret,
+        Value::Float(0.0)
+    );
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.4)])
+        .unwrap();
+    assert_eq!(x.marks(), before);
+
+    let plain_pri = x.make("Engine.PlayerReplicationInfo");
+    x.set(player, "PlayerReplicationInfo", Value::Object(Some(plain_pri)));
+    let before = x.marks();
+    assert_eq!(
+        x.vm.call(x.fn_player_get_revive, Some(player), vec![]).unwrap().ret,
+        Value::Float(0.0)
+    );
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.4)])
+        .unwrap();
+    assert_eq!(x.marks(), before);
+
+    // WillowPlayerPawn with WillowPlayerReplicationInfo + dialog threshold configured.
+    x.install_globals(vec![7.0], Some(0.5), true);
+    let wpri = x.make(WILLOW_PRI_CLASS);
+    x.set(wpri, "RevivePct", Value::Float(0.25));
+    x.set(player, "PlayerReplicationInfo", Value::Object(Some(wpri)));
+    assert_eq!(
+        x.vm.call(x.fn_player_get_revive, Some(player), vec![]).unwrap().ret,
+        Value::Float(0.25)
+    );
+
+    // Second Wind exit (-1.0) NEVER triggers upward dialog threshold even with headless opt-in OFF.
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(-1.0)])
+        .unwrap();
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(-1.0));
+    assert_eq!(
+        x.vm.call(x.fn_pawn_get_revive, Some(player), vec![]).unwrap().ret,
+        Value::Float(-1.0)
+    );
+
+    // Upward step still below threshold (0.25 < 0.5) commits cleanly with headless OFF.
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.25)])
+        .unwrap();
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.25));
+
+    // Authority upward crossing (0.25 < 0.5 <= 0.5): refuses write-free with NotPorted when headless OFF.
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.5)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.25));
+
+    // Non-authority upward crossing commits without triggering dialog even when headless OFF.
+    x.set(player, "Role", Value::Byte(1)); // ROLE_SimulatedProxy
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.6)])
+        .unwrap();
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.6));
+
+    // Authority upward crossing with headless opt-in ON: logs harness line AND commits PRI.RevivePct.
+    x.set(player, "Role", Value::Byte(ROLE_AUTHORITY));
+    x.set(wpri, "RevivePct", Value::Float(0.2));
+    enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
+    let log_before = x.vm.log.len();
+    x.vm.call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.55)])
+        .unwrap();
+    assert_eq!(x.get(wpri, "RevivePct"), Value::Float(0.55));
+    assert_eq!(x.vm.log.len(), log_before + 1);
+    assert_eq!(x.vm.log[log_before], SET_REVIVE_PCT_DIALOG_HEADLESS_LINE);
+
+    // WillowAIPawn: reads/writes its own RevivePct (UNVERIFIED fitted) via both base and AI paths.
+    let ai = x.make(WILLOW_AI_PAWN_CLASS);
+    x.vm.call(x.fn_ai_set_revive, Some(ai), vec![Value::Float(0.35)])
+        .unwrap();
+    assert_eq!(x.get(ai, "RevivePct"), Value::Float(0.35));
+    assert_eq!(
+        x.vm.call(x.fn_ai_get_revive, Some(ai), vec![]).unwrap().ret,
+        Value::Float(0.35)
+    );
+    x.vm.call(x.fn_pawn_set_revive, Some(ai), vec![Value::Float(0.85)])
+        .unwrap();
+    assert_eq!(
+        x.vm.call(x.fn_pawn_get_revive, Some(ai), vec![]).unwrap().ret,
+        Value::Float(0.85)
+    );
+}
+
+#[test]
+fn oracle7_revive_pct_preflight_refuses_nan_mistyped_unloaded_and_array_decls() {
+    let mut x = fx();
+    let player = x.make(WILLOW_PLAYER_PAWN_CLASS);
+    let ai = x.make(WILLOW_AI_PAWN_CLASS);
+
+    // Non-finite floats rejected write-free.
+    for bad_f in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let before = x.marks();
+        let err = x
+            .vm
+            .call(x.fn_player_set_revive, Some(player), vec![Value::Float(bad_f)])
+            .unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+        assert_eq!(x.marks(), before);
+    }
+
+    // Mistyped receivers on override paths rejected write-free.
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_player_set_revive, Some(ai), vec![Value::Float(0.1)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    let err = x
+        .vm
+        .call(x.fn_ai_set_revive, Some(player), vec![Value::Float(0.1)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Unloaded PRI -> typed NotRead, 0 writes.
+    let lazy_pri = x.lazy(WILLOW_PRI_CLASS);
+    x.set(player, "PlayerReplicationInfo", Value::Object(Some(lazy_pri)));
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.1)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Array-dim RevivePct on a WillowPlayerReplicationInfo subclass -> VmError::Script, 0 writes.
+    let arr_pri = x.make("Test.ArrayRevivePRI");
+    x.set(player, "PlayerReplicationInfo", Value::Object(Some(arr_pri)));
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_player_set_revive, Some(player), vec![Value::Float(0.1)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Non-finite stored RevivePct on AI pawn -> VmError::Script on GetRevivePct, 0 writes.
+    x.set(ai, "RevivePct", Value::Float(f32::NAN));
+    let before = x.marks();
+    let err = x.vm.call(x.fn_ai_get_revive, Some(ai), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test oracle 8: WillowPlayerController.NotifyInstinctSkillAction
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn oracle8_notify_instinct_non_kill_action_is_write_free_noop() {
+    let mut x = fx();
+    x.install_globals(vec![7.0, 8.0, 9.0, 10.0], None, false);
+    x.install_world_info(1);
+    let pc = x.make(WILLOW_PC_CLASS);
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.5));
+    x.has_kill_skill.set(true);
+
+    for action in [0u8, 1, 3, 255] {
+        let before = x.marks();
+        x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(action)])
+            .unwrap();
+        assert_eq!(x.marks(), before);
+        assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+        assert_eq!(x.get(pc, "bNetDirty"), Value::Bool(false));
+        assert!(x.update_kill_calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn oracle8_notify_instinct_no_kill_skill_zeroes_and_deactivates_only_when_positive() {
+    let mut x = fx();
+    let pc = x.make(WILLOW_PC_CLASS);
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.0));
+    x.set(pc, "KillSkillTimeRemaining", Value::Float(0.0));
+    x.set(pc, "bNetDirty", Value::Bool(false));
+
+    // old_remaining <= 0.0 and PlayerSkillTree == None: sets remaining=0, bNetDirty=true, does NOT call UpdateKillSkills.
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+    assert_eq!(x.get(pc, "bNetDirty"), Value::Bool(true));
+    assert!(x.update_kill_calls.borrow().is_empty());
+
+    // old_remaining > 0.0 and tree reports no Kill skills: zeroes remaining, calls UpdateKillSkills(false), sets bNetDirty.
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    x.has_kill_skill.set(false);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillTimeRemaining", Value::Float(4.2));
+    x.set(pc, "bNetDirty", Value::Bool(false));
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+    assert_eq!(x.get(pc, "bNetDirty"), Value::Bool(true));
+    assert_eq!(*x.update_kill_calls.borrow(), vec![false]);
+}
+
+#[test]
+fn oracle8_notify_instinct_activates_refreshes_and_rolls_back_kill_skills() {
+    let mut x = fx();
+    x.install_globals(vec![7.0, 8.0, 9.0, 10.0], None, false);
+    let (_wi, game) = x.install_world_info(3);
+    let pc = x.make(WILLOW_PC_CLASS);
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.25));
+    x.has_kill_skill.set(true);
+    x.update_kill_return.set(true);
+
+    // 1. Fresh activation from 0.0 with 3 players: 9.0 * 1.25 = 11.25.
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(11.25));
+    assert_eq!(x.get(pc, "DurationOfLastKillSkillActivation"), Value::Float(11.25));
+    assert_eq!(x.get(pc, "bNetDirty"), Value::Bool(true));
+    assert_eq!(*x.update_kill_calls.borrow(), vec![true]);
+
+    // 2. Refresh while running (old_remaining > 0.0): changes EffectiveNumPlayers -> 1 (7.0 * 1.25 = 8.75),
+    //    leaves DurationOfLastKillSkillActivation at 11.25, does NOT call UpdateKillSkills again.
+    x.set(game, "EffectiveNumPlayers", Value::Int(1));
+    x.set(pc, "bNetDirty", Value::Bool(false));
+    x.update_kill_calls.borrow_mut().clear();
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(8.75));
+    assert_eq!(x.get(pc, "DurationOfLastKillSkillActivation"), Value::Float(11.25));
+    assert_eq!(x.get(pc, "bNetDirty"), Value::Bool(true));
+    assert!(x.update_kill_calls.borrow().is_empty());
+
+    // 3. Rollback when UpdateKillSkills(true) returns false: sets DurationOfLastKillSkillActivation, rolls back
+    //    KillSkillTimeRemaining to 0.0, and sets bNetDirty = true.
+    x.set(pc, "KillSkillTimeRemaining", Value::Float(0.0));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(2.0));
+    x.set(pc, "bNetDirty", Value::Bool(false));
+    x.update_kill_return.set(false);
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "DurationOfLastKillSkillActivation"), Value::Float(14.0));
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+    assert_eq!(x.get(pc, "bNetDirty"), Value::Bool(true));
+    assert_eq!(*x.update_kill_calls.borrow(), vec![true]);
+
+    // 4. Out-of-range EffectiveNumPlayers (e.g. 0 or 9) -> base duration 0.0 cleanly.
+    x.set(game, "EffectiveNumPlayers", Value::Int(9));
+    x.update_kill_return.set(true);
+    x.update_kill_calls.borrow_mut().clear();
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+    assert_eq!(x.get(pc, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
+    assert_eq!(*x.update_kill_calls.borrow(), vec![true]);
+}
+
+#[test]
+fn oracle8_notify_instinct_preflight_and_partial_writes_prefix() {
+    let mut x = fx();
+    x.install_globals(vec![7.0], None, false);
+    x.install_world_info(1);
+
+    // Mistyped receiver -> VmError::Script, 0 writes.
+    let actor = x.make(ACTOR_CLASS);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(actor), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Array-dim KillSkillTimeRemaining -> VmError::Script, 0 writes.
+    let bad_pc = x.make("Test.ArrayKillRemPC");
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(bad_pc), vec![Value::Byte(0)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Unloaded PlayerSkillTree -> NotRead, 0 writes.
+    let pc = x.make(WILLOW_PC_CLASS);
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.0));
+    let lazy_tree = x.lazy(PLAYER_SKILL_TREE_CLASS);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(lazy_tree)));
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Non-finite multiplier -> VmError::Script, 0 writes.
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    x.has_kill_skill.set(true);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(f32::INFINITY));
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // UpdateKillSkills failing with NotYet after writes -> carries PARTIAL_WRITES_PREFIX.
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.0));
+    x.update_kill_fail_notyet.set(true);
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.starts_with(PARTIAL_WRITES_PREFIX), "{}", n.what);
+        }
+        other => panic!("expected NotYet, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test oracle 9: Presentation & telemetry stand-ins + LocalPlayer NotRead
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
+    let mut x = fx();
+    let movie = x.make(HUD_GFX_MOVIE_CLASS);
+    let revive_def = x.make("Test.ToyAsset");
+    let pri = x.make(WILLOW_PRI_CLASS);
+    let pawn = x.make(WILLOW_PAWN_CLASS);
+    let player_pawn = x.make(WILLOW_PLAYER_PAWN_CLASS);
+    let prim = x.make(PRIMITIVE_COMPONENT_CLASS);
+    let non_prim = x.make("Engine.ActorComponent");
+    let stats = x.make(PLAYER_STATS_CLASS);
+    let dt_def = x.make(WILLOW_DAMAGE_TYPE_DEF_CLASS);
+    x.set(dt_def, "DamageType", Value::Byte(2)); // Shock
+    let weapon = x.make(WILLOW_WEAPON_CLASS);
+    let lp = x.make(LOCAL_PLAYER_CLASS);
+
+    // Clean no-op paths with headless opt-in OFF:
+    // 1. SetInstanceDataOwnerVisibility with empty or non-PrimitiveComponent entries -> Ok, 0 log, 0 writes.
+    let empty_data = x.instance_data_set(vec![(1, Some(prim)), (5, None), (5, Some(non_prim))]);
+    x.set(pawn, "InstanceDataState", empty_data);
+    let before = x.marks();
+    x.vm.call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)])
+        .unwrap();
+    assert_eq!(x.marks(), before);
+
+    // 2. UpdateInjuredOverrideAnimNode with Mesh == None -> Ok, 0 log, 0 writes.
+    let before = x.marks();
+    x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap();
+    assert_eq!(x.marks(), before);
+
+    // Populate non-empty presentation inputs.
+    let with_prim = x.instance_data_set(vec![(5, Some(prim))]);
+    x.set(pawn, "InstanceDataState", with_prim);
+    x.set(player_pawn, "Mesh", Value::Object(Some(prim)));
+    x.set(player_pawn, "UseInjuredDefinitionOverride", Value::Int(1));
+
+    // With headless opt-in OFF: all 5 stand-ins refuse write-free with typed NotPorted.
+    let before = x.marks();
+    for res in [
+        x.vm.call(x.fn_display_sw, Some(movie), vec![]),
+        x.vm.call(
+            x.fn_display_revive,
+            Some(movie),
+            vec![Value::Object(Some(revive_def)), Value::Object(Some(pri)), Value::Bool(true)],
+        ),
+        x.vm.call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)]),
+        x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]),
+        x.vm.call(
+            x.fn_inc_sw_stat,
+            Some(stats),
+            vec![
+                Value::Class(Some(x.cls_status_effect_src)),
+                Value::Object(Some(dt_def)),
+                Value::Interface(Some(weapon)),
+            ],
+        ),
+    ] {
+        let err = res.unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    }
+    assert_eq!(x.marks(), before);
+
+    // LocalPlayer.ClearPostProcessSettingsOverride is typed NotRead when opt-in is OFF.
+    let err = x
+        .vm
+        .call(x.fn_clear_pp, Some(lp), vec![Value::Float(0.25)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Enable explicit headless opt-in: all 5 stand-ins log labelled UNVERIFIED harness-input lines and no-op.
+    enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
+    let writes_before = x.vm.space.heap.committed_writes();
+
+    x.vm.call(x.fn_display_sw, Some(movie), vec![]).unwrap();
+    assert_eq!(x.vm.log.last().unwrap(), DISPLAY_SECOND_WIND_HEADLESS_LINE);
+
+    x.vm.call(
+        x.fn_display_revive,
+        Some(movie),
+        vec![Value::Object(Some(revive_def)), Value::Object(Some(pri)), Value::Bool(false)],
+    )
+    .unwrap();
+    assert_eq!(x.vm.log.last().unwrap(), DISPLAY_GENERIC_REVIVE_HEADLESS_LINE);
+
+    x.vm.call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)])
+        .unwrap();
+    let vis_line = x.vm.log.last().unwrap();
+    assert!(vis_line.starts_with(SET_INSTANCE_DATA_OWNER_VISIBILITY_HEADLESS_PREFIX), "{vis_line}");
+    assert!(vis_line.contains("UNVERIFIED"), "{vis_line}");
+
+    x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap();
+    let anim_line = x.vm.log.last().unwrap();
+    assert!(anim_line.starts_with(UPDATE_INJURED_OVERRIDE_ANIM_HEADLESS_PREFIX), "{anim_line}");
+    assert!(anim_line.contains("slot 0") && anim_line.contains("UNVERIFIED"), "{anim_line}");
+
+    x.vm.call(
+        x.fn_inc_sw_stat,
+        Some(stats),
+        vec![
+            Value::Class(Some(x.cls_status_effect_src)),
+            Value::Object(Some(dt_def)),
+            Value::Interface(None),
+        ],
+    )
+    .unwrap();
+    let stat_line = x.vm.log.last().unwrap();
+    assert!(stat_line.starts_with(INCREMENT_SECOND_WIND_STAT_HEADLESS_PREFIX), "{stat_line}");
+    assert!(stat_line.contains("status_effect:shock") && stat_line.contains("UNVERIFIED"), "{stat_line}");
+
+    // Also verify melee and weapon causer categories.
+    x.vm.call(
+        x.fn_inc_sw_stat,
+        Some(stats),
+        vec![Value::Class(Some(x.cls_melee_src)), Value::Object(None), Value::Interface(None)],
+    )
+    .unwrap();
+    assert!(x.vm.log.last().unwrap().contains("causer:melee"));
+
+    x.vm.call(
+        x.fn_inc_sw_stat,
+        Some(stats),
+        vec![Value::Class(None), Value::Object(None), Value::Interface(Some(weapon))],
+    )
+    .unwrap();
+    assert!(x.vm.log.last().unwrap().contains("causer:weapon"));
+
+    assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
+
+    // LocalPlayer.ClearPostProcessSettingsOverride MUST stay typed NotRead even with headless opt-in ON!
+    let log_before = x.vm.log.len();
+    let err = x
+        .vm
+        .call(x.fn_clear_pp, Some(lp), vec![Value::Float(0.5)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.vm.log.len(), log_before);
+}
+
+#[test]
+fn oracle9_stand_ins_and_local_player_preflight_refuse_mistyped_and_unloaded() {
+    let mut x = fx();
+    enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
+    let toy = x.make("Test.ToyAsset");
+
+    // Mistyped receivers -> VmError::Script, 0 log growth.
+    let before = x.marks();
+    for res in [
+        x.vm.call(x.fn_display_sw, Some(toy), vec![]),
+        x.vm.call(x.fn_display_revive, Some(toy), vec![Value::Object(None)]),
+        x.vm.call(x.fn_set_inst_vis, Some(toy), vec![Value::Bool(true)]),
+        x.vm.call(x.fn_update_anim, Some(toy), vec![]),
+        x.vm.call(x.fn_inc_sw_stat, Some(toy), vec![]),
+        x.vm.call(x.fn_clear_pp, Some(toy), vec![]),
+    ] {
+        let err = res.unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    }
+    assert_eq!(x.marks(), before);
+
+    // Non-finite BlendOutTime on LocalPlayer -> VmError::Script, 0 writes.
+    let lp = x.make(LOCAL_PLAYER_CLASS);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_clear_pp, Some(lp), vec![Value::Float(f32::NAN)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Unloaded LocalPlayer -> NotRead, 0 writes.
+    let lazy_lp = x.lazy(LOCAL_PLAYER_CLASS);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_clear_pp, Some(lazy_lp), vec![Value::Float(0.1)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Unloaded ReviveDef, Mesh, and DamageCauser -> NotRead, 0 writes.
+    let movie = x.make(HUD_GFX_MOVIE_CLASS);
+    let lazy_def = x.lazy("Test.ToyAsset");
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_display_revive, Some(movie), vec![Value::Object(Some(lazy_def))])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    let player_pawn = x.make(WILLOW_PLAYER_PAWN_CLASS);
+    let lazy_mesh = x.lazy(PRIMITIVE_COMPONENT_CLASS);
+    x.set(player_pawn, "Mesh", Value::Object(Some(lazy_mesh)));
+    let before = x.marks();
+    let err = x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    let stats = x.make(PLAYER_STATS_CLASS);
+    let lazy_causer = x.lazy(WILLOW_WEAPON_CLASS);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(
+            x.fn_inc_sw_stat,
+            Some(stats),
+            vec![Value::Class(None), Value::Object(None), Value::Interface(Some(lazy_causer))],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Bad InstanceDataState declaration -> VmError::Script.
+    let bad_pawn = x.make("Test.IntInstanceDataPawn");
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_set_inst_vis, Some(bad_pawn), vec![Value::Bool(true)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // Unloaded component inside InstanceDataState -> NotRead.
+    let pawn = x.make(WILLOW_PAWN_CLASS);
+    let lazy_prim = x.lazy(PRIMITIVE_COMPONENT_CLASS);
+    let data = x.instance_data_set(vec![(5, Some(lazy_prim))]);
+    x.set(pawn, "InstanceDataState", data);
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+}
+
+#[test]
+fn oracle8_notify_instinct_worldinfo_and_globals_fallbacks() {
+    // 1. No WorldInfo / Actors -> EffectiveNumPlayers falls back to 1 (index 0: 7.0 * 1.5 = 10.5).
+    let mut x = fx();
+    x.install_globals(vec![7.0, 8.0, 9.0, 10.0], None, false);
+    let pc = x.make(WILLOW_PC_CLASS);
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.5));
+    x.has_kill_skill.set(true);
+    x.vm.call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(x.get(pc, "KillSkillTimeRemaining"), Value::Float(10.5));
+    assert_eq!(x.get(pc, "DurationOfLastKillSkillActivation"), Value::Float(10.5));
+
+    // 2. No WorldQuery / GlobalsDefinition -> base_duration falls back to 0.0 cleanly.
+    let mut y = fx();
+    let pc2 = y.make(WILLOW_PC_CLASS);
+    let tree2 = y.make(PLAYER_SKILL_TREE_CLASS);
+    y.set(pc2, "PlayerSkillTree", Value::Object(Some(tree2)));
+    y.set(pc2, "KillSkillDurationMultiplier", Value::Float(2.0));
+    y.has_kill_skill.set(true);
+    y.vm.call(y.fn_notify_instinct, Some(pc2), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap();
+    assert_eq!(y.get(pc2, "KillSkillTimeRemaining"), Value::Float(0.0));
+    assert_eq!(y.get(pc2, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
+    assert_eq!(y.get(pc2, "bNetDirty"), Value::Bool(true));
+    assert_eq!(*y.update_kill_calls.borrow(), vec![true]);
+}

@@ -35,6 +35,7 @@ pub mod loot;
 pub mod maya9;
 pub mod pawn_interface;
 pub mod run;
+pub mod second_wind;
 pub mod spawn_balance;
 pub mod starting_values;
 pub mod spawn_positions;
