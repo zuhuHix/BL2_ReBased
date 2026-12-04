@@ -49,5 +49,17 @@ code, no dependency, and no bounds check changed.
   no-op for `WillowGameInfo.ResetAI`, and (c) collision-free teleport for `NoFailSetPawnLocation` / `SetRotation` when
   no collision world is installed.
 - **Hub rulings (2026-12-04):**
-  - **Approved** (Off only, gated by an explicit headless setting, logged as harness inputs, Reference unchanged, UNVERIFIED): presentation no-ops for `WillowPlayerController.NotifyRecentDamage`, `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh; and collision-free teleport for `NoFailSetPawnLocation` / `Actor.SetRotation` ONLY when no collision geometry is installed (refuse with `NotRead` when geometry is held).
-  - **Declined** for `WillowGameInfo.ResetAI` over non-empty AI lists: implement only the read empty-AI-list / no-AI-context no-op path, and return typed `NotRead` when registered AI entries exist.
+  - **Approved** (Off only, gated by an explicit headless setting, logged as harness inputs, Reference unchanged,
+    UNVERIFIED): presentation no-ops for `WillowPlayerController.NotifyRecentDamage`, `WillowPawn.StopSounds`,
+    `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh; and collision-free teleport for
+    `NoFailSetPawnLocation` / `Actor.SetRotation` ONLY when no collision geometry is installed (refuse with `NotRead`
+    when geometry is held).
+  - **Declined** for `WillowGameInfo.ResetAI` over non-empty AI lists: implement only the read empty-AI-list /
+    no-AI-context no-op path, and return typed `NotRead` when registered AI entries exist.
+- **Review of #827, r1:** tightened `RecordRecentDamage` and shield-stage `RecentDamage` preflight (exact struct type,
+  `array_dim == 1`, finite floats/sums and finite positive `max_shield`); replaced live-actor `ResetAI` substitution
+  with registered AI list membership and applied hub ruling `2026-12-04-05` directly across operative sections and
+  fixtures (preserving `#822`'s shield-penetration refusal, `Actor.SetLocation`'s refusal, `SetHidden`'s state writes,
+  and Reference behavior); made `ClearAllStatusEffects` preflight dispatch-free with write dry-runs first; switched
+  `NativeCall::check_set_out` to `NativeCall::check_out` and documented `IsUsingVehicleEx` with `bCheckDrivenVehicle`
+  false; rewrote `TermRagdoll`'s guard in plain prose; and hedged `GATES.md`'s wording.

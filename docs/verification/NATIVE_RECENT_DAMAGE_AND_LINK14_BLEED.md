@@ -103,8 +103,8 @@ Inside `WillowDamagePipeline`'s shield-absorption stage (NATIVE_DAMAGE_DEATH.md 
   - `WillowMind`: checks the mind's player-master link; if a master controller is set, forwards `NotifyRecentDamage` to
     it, otherwise does nothing (for an ordinary AI enemy attacking Maya with no player master, this is a no-op);
   - `WillowPlayerController` (outlined): looks up the local HUD / floating damage-number feedback and submits a visual
-    damage indicator (no gameplay stat writes seen in the start, not read to the end; stays `NotRead` unless the hub
-    approves a presentation stand-in).
+    damage indicator (no gameplay stat writes seen in the start, not read to the end; decision 2026-12-04-05 approves
+    a logged headless Off presentation stand-in, keeping the refusal when headless mode is not explicitly enabled).
 
 ## 3. Proposed Off answers for `RecordRecentDamage` and shield-stage tracking
 
@@ -113,30 +113,39 @@ Inside `WillowDamagePipeline`'s shield-absorption stage (NATIVE_DAMAGE_DEATH.md 
 Bind in Off (first-wins; Reference keeps `hit.rs`'s existing behavior unchanged).
 
 **Preflight** (write-free and load-free, before any write):
-- argument 0 (`out RecentDamage`) must be present, declared `out`, and hold a `Value::Struct` whose struct layout
-  declares `TotalDamage`, `HealthDamage` and `ShieldDamage` as `PropKind::Float` with stored `Value::Float` fields,
-  else `VmError::Script`;
-- argument 1 (`Damage`) must be a `Value::Float` (else `VmError::Script`);
+- argument 0 (`out RecentDamage`) must be present, declared `out`, and hold a `Value::Struct` of the exact struct type
+  `Engine.DamageTypeDefinition.RecentDamageTracker` (not a fixed array: `array_dim == 1` on the destination property
+  when aliased to a property), whose struct layout declares `TotalDamage`, `HealthDamage` and `ShieldDamage` each as
+  `PropKind::Float` with `array_dim == 1` and stored finite `Value::Float` fields, else `VmError::Script`;
+- argument 1 (`Damage`) must be a finite `Value::Float` (else `VmError::Script`);
 - argument 4 (`optional bWasShieldDamage`): omitted (`!c.has(4)` or `c.arg_count() <= 4`, arriving as `Value::None`)
   counts as `false`; otherwise must be `Value::Bool`, else `VmError::Script`;
 - arguments 2 and 3 are ignored (do not load them);
-- build the updated `Value::Struct` with `TotalDamage += Damage` (f32) and either `ShieldDamage += Damage` (when
-  `bWasShieldDamage`) or `HealthDamage += Damage` (when false), and dry-run the out write with
-  `NativeCall::check_set_out(0, &updated)` (which uses `Heap::check_write_in` for aliased properties); any failure is
-  `VmError::Script`.
+- compute `new_total = TotalDamage + Damage` (f32) and either `new_shield = ShieldDamage + Damage` (when
+  `bWasShieldDamage`) or `new_health = HealthDamage + Damage` (when false); both computed sums must be finite, else
+  `VmError::Script`;
+- build the updated `Value::Struct` and dry-run the out write with `NativeCall::check_out(0, &updated)` (which uses
+  `Heap::check_write_in` for aliased properties); map any malformed out storage or check failure to `VmError::Script`.
 
 **Commit:** `c.set_out(0, updated)?`; return `Value::None`.
 
 ### 3.2 Shield-stage `RecentDamage` commit in `WillowDamagePipeline.AdjustDamage`
 
-Replaces `#822`'s conservative `TRACKER` refusal on positive non-depleting shield hits in Off:
+Supplies the evidence to replace `#822`'s conservative `TRACKER` refusal on positive non-depleting shield hits in Off:
 - **Preflight** (write-free and load-free, before any shield-stage write):
   - `DamagedPawn` must be resident (not an unloaded stand-in, failed load or short-slot object), else a typed `NotRead`,
     never loaded;
-  - when `WillowDamageTypeDef` is non-None and `dealt > 0`: `DamagedPawn` declares `RecentDamage` as a struct
-    (`PropKind::Struct`) whose layout declares `TotalDamage`, `HealthDamage` and `ShieldDamage` as `PropKind::Float`
-    with stored `Value::Float` fields (else `VmError::Script`); dry-run writing the updated `RecentDamage` struct
-    through `Heap::check_write_in` before committing any shield-stage mutation (else `VmError::Script`);
+  - validate that `dealt` is finite, `max_shield` is finite and strictly positive (`max_shield > 0.0`), and the
+    computed `DamageSeverityPercent = dealt / max_shield` is finite (else `VmError::Script`);
+  - when `WillowDamageTypeDef` is non-None and `dealt > 0`: `DamagedPawn` must declare `RecentDamage` as a scalar
+    struct (`PropKind::Struct` of exact type `Engine.DamageTypeDefinition.RecentDamageTracker` with `array_dim == 1`,
+    not a fixed array) whose layout declares `TotalDamage`, `HealthDamage` and `ShieldDamage` each as `PropKind::Float`
+    with `array_dim == 1` and stored finite `Value::Float` fields (else `VmError::Script`); both `TotalDamage + dealt`
+    and `ShieldDamage + dealt` must be finite (else `VmError::Script`); dry-run writing the updated `RecentDamage`
+    struct through `Heap::check_write_in` before committing any shield-stage mutation (else `VmError::Script`);
+  - **preserve the shield-penetration refusal:** wherever `#822`'s shield-penetration check remains unresolved, keep its
+    typed refusal before any shield-stage write; the settled HUD approval below applies ONLY to
+    `WillowPlayerController.NotifyRecentDamage` and never bypasses an unresolved shield-penetration roll;
   - for `Controller.NotifyRecentDamage` (both the resist-flag call and the post-absorption call):
     - `DamageInstigator` None: nothing to call;
     - `DamageInstigator` not resident: typed `NotRead`, never loaded;
@@ -144,8 +153,10 @@ Replaces `#822`'s conservative `TRACKER` refusal on positive non-depleting shiel
       `VmError::Script` or `NotRead`); when None (ordinary AI enemy swinging at Maya), no-op; when set to a
       `WillowPlayerController`, falls through to the player-controller case;
     - `DamageInstigator` is a `Controller` (not a `PlayerController` or `WillowMind`): no-op;
-    - `DamageInstigator` is a `WillowPlayerController` (or subclass): typed `NotRead`, "WillowPlayerController
-      NotifyRecentDamage: the HUD damage feedback" (unless a hub ruling grants a presentation stand-in).
+    - `DamageInstigator` is a `WillowPlayerController` (or subclass): under hub ruling `2026-12-04-05`, in Off when an
+      explicit headless presentation setting is enabled, treat HUD feedback as a no-op and log a harness input
+      (Reference unchanged, UNVERIFIED); when that headless setting is not enabled, return typed `NotRead`,
+      "WillowPlayerController.NotifyRecentDamage: the HUD damage feedback".
 - **Commit:** update `DamagedPawn.RecentDamage` (`TotalDamage += dealt`, `ShieldDamage += dealt`) alongside
   `DamageSummary.DamageSeverityPercent`, `DamageDealtToShields`, `ShieldReduction`, `FinalDamage` and the shield pool
   write. Any escaping `NotYet` after the first committed write carries the partial-writes prefix with kind and record
@@ -244,18 +255,23 @@ Replaces NATIVE_GO_DOWN_PATH.md section 3.3's outline for the empty-component pa
    differs from `LastPrimaryStatusEffect`: updates `LastPrimaryStatusEffect` and notifies `OwnerTarget`.
 
 **Proposed Off answer:**
-- **Preflight:** component resident; declares `ActiveEmitters`, `ActiveEffectSounds`, `ActiveStatusEffects`,
-  `OngoingEffects` (array of structs), `bStatusEffectsCleared` (bool) and `LastPrimaryStatusEffect` (object), else
-  `VmError::Script`. If any of `ActiveEmitters`, `ActiveEffectSounds` or `ActiveStatusEffects` is non-empty, or if
-  `LastPrimaryStatusEffect` is non-None: typed `NotRead`, "StatusEffectsComponent.ClearAllStatusEffects: non-empty
-  status effects or active emitters". Check `Owner`: if it is a resident `Pawn` with a resident `WillowPlayerController`
-  whose world already has a resident `GlobalSkillManager` (or no `WillowPlayerController`), proceed; if `Owner` or its
-  controller is unloaded, typed `NotRead`; if `GetSkillManager()` would lazily create a manager, delegate to the bound
-  `WillowPlayerController.GetSkillManager` (if `GetSkillManager` stops with `NotYet`, nothing has been written yet).
-  Dry-run writing 7 zeroed `OngoingEffectInfo` structs to `OngoingEffects` and `true` to `bStatusEffectsCleared` via
-  `Heap::check_write_in`.
-- **Commit:** call `WillowPlayerController.GetSkillManager` if applicable (discarding result), write 7 zeroed
-  `OngoingEffectInfo` structs into `OngoingEffects`, and write `bStatusEffectsCleared := true`.
+- **Preflight** (strictly write-free and load-free, with no native dispatch): component resident; declares
+  `ActiveEmitters`, `ActiveEffectSounds`, `ActiveStatusEffects`, `OngoingEffects` (array of structs),
+  `bStatusEffectsCleared` (bool) and `LastPrimaryStatusEffect` (object), else `VmError::Script`. If any of
+  `ActiveEmitters`, `ActiveEffectSounds` or `ActiveStatusEffects` is non-empty, or if `LastPrimaryStatusEffect` is
+  non-None: typed `NotRead`, "StatusEffectsComponent.ClearAllStatusEffects: non-empty status effects or active
+  emitters". Dry-run writing 7 zeroed `OngoingEffectInfo` structs to `OngoingEffects` and `true` to
+  `bStatusEffectsCleared` via `Heap::check_write_in` (else `VmError::Script`). Inspect the manager path
+  (`Owner` -> `Controller` -> `WorldInfo` -> `Game` -> `GlobalSkillManager`) without calling `GetSkillManager`:
+  if `Owner`, its `Controller`, `WorldInfo` or `Game` is unloaded, return typed `NotRead`; if `Owner` is a `Pawn`
+  whose `Controller` is a `WillowPlayerController` and `GlobalSkillManager` is None (so `GetSkillManager` would lazily
+  spawn and store a manager), either refuse lazy creation here before any mutation with typed `NotRead`, or defer the
+  `GetSkillManager` call to the commit phase below.
+- **Commit:** when `GlobalSkillManager` is already resident (or no `WillowPlayerController` is attached), write 7
+  zeroed `OngoingEffectInfo` structs into `OngoingEffects` and write `bStatusEffectsCleared := true`. If the
+  implementation instead runs `WillowPlayerController.GetSkillManager` during commit when `GlobalSkillManager` is None,
+  it runs after the write-free preflight has validated both status-effect writes, and any escaping `NotYet` after
+  writes occurred preserves its typed kind, record and partial-writes evidence mark.
 
 ### 5.2 `Skill.NotifySkillEvent` events 30, 34, 38 and 39
 
@@ -314,9 +330,10 @@ Resolved on `WillowPawn` and `WillowPlayerPawn`'s virtual tables: walks `Actor.C
 `AkComponent`, stops its audio in the Wwise audio engine. Writes no gameplay fields.
 
 **Proposed Off answer:** preflight receiver resident, `Components` declared as an array of objects (else
-`VmError::Script`). If every non-None entry is resident and none is an `AkComponent` (or in headless Off without audio,
-if a hub ruling permits audio-only no-op; without a ruling, any `AkComponent` entry answers typed `NotPorted`,
-"WillowPawn.StopSounds: AkComponent audio stop"): no-op. Any unloaded component entry answers typed `NotRead`.
+`VmError::Script`). Every non-None entry must be resident (else typed `NotRead`). If none is an `AkComponent`: no-op.
+If any entry is an `AkComponent`: under hub ruling `2026-12-04-05`, in Off when an explicit headless presentation
+setting is enabled, treat the Wwise audio stop as a no-op and log a harness input (Reference unchanged, UNVERIFIED);
+when that headless setting is not enabled, return typed `NotPorted`, "WillowPawn.StopSounds: AkComponent audio stop".
 
 ### 5.7 `Actor.SetCollision(optional bNewColActors, optional bNewBlockActors, optional bNewIgnoreEncroachers)`
 
@@ -352,25 +369,31 @@ Closes NATIVE_RESPAWN_STATIONS.md section 3.1's unresolved pawn virtual: on `Paw
 
 **Proposed Off answer:**
 - **Preflight:** receiver resident; declares `Pawn` as an object (else `VmError::Script`); arg 0 bool (or truthy byte/
-  bool), arg 1 declared `out` object.
-- If `Pawn` is None: dry-run `set_out(1, None)`, commit, return `false`.
+  bool), arg 1 declared `out` object. Dry-run writing `Value::Object(None)` to out arg 1 via
+  `NativeCall::check_out(1, &Value::Object(None))` before any write; map missing/non-out or malformed out storage to
+  `VmError::Script`.
+- If `Pawn` is None: commit `c.set_out(1, Value::Object(None))?` and return `false`.
 - If `Pawn` is non-None: must be resident (else typed `NotRead`). If the pawn's class is `Engine.Pawn`,
   `WillowGame.WillowPawn` or `WillowGame.WillowPlayerPawn` (load-free `is_child_of` / exact-not-vehicle check: not a
-  `Vehicle` subclass): its vehicle virtual is None. Then if `bCheckDrivenVehicle` is true: check `Pawn.DrivenVehicle`
-  declared as an object (`VmError::Script` otherwise); if `DrivenVehicle` is None, dry-run `set_out(1, None)`, commit,
-  return `false`. If the pawn is a `Vehicle` subclass or `DrivenVehicle` is non-None: typed `NotRead`,
-  "Controller.IsUsingVehicleEx: vehicle pawn or DrivenVehicle".
+  `Vehicle` subclass): its vehicle virtual is None.
+  - When `bCheckDrivenVehicle` is **false**: do not read `DrivenVehicle`; commit `c.set_out(1, Value::Object(None))?`
+    and return `false`.
+  - When `bCheckDrivenVehicle` is **true**: check `Pawn.DrivenVehicle` declared as an object (`VmError::Script`
+    otherwise); if `DrivenVehicle` is None, commit `c.set_out(1, Value::Object(None))?` and return `false`.
+- If the pawn is a `Vehicle` subclass, or `bCheckDrivenVehicle` is true and `DrivenVehicle` is non-None: typed
+  `NotRead`, "Controller.IsUsingVehicleEx: vehicle pawn or DrivenVehicle" (before any out write).
 
 ### 5.9 `Pawn.TermRagdoll()`
 
 Resolved on `Pawn`, `WillowPawn` and `WillowPlayerPawn`'s virtual tables (replaces NATIVE_GO_DOWN_PATH.md section 3.2's
 unresolved refusal).
 
-**What it does:** checks `!bDeleteMe && Mesh != None && Mesh->PhysicsAssetInstance != None && Mesh == CollisionComponent
-&& Mesh->Owner == this`. When any check fails, returns **false** with no writes. When all hold, restores
-`CollisionComponent` from `PreRagdollCollisionComponent` (if attached and owned) else `CylinderComponent`, clears
-`PreRagdollCollisionComponent`, tears down physics state, sets `Physics := PHYS_Falling` if `PHYS_RigidBody`, and
-returns **true**.
+**What it does:** checks five preconditions in order: the pawn is not marked `bDeleteMe`, `Mesh` is non-None, the
+mesh has an active physics asset instance, `Mesh` is the pawn's `CollisionComponent`, and the mesh's `Owner` is the
+pawn itself. When any of those preconditions fails, the native returns **false** immediately with no writes. When all
+hold, it restores `CollisionComponent` from `PreRagdollCollisionComponent` (if attached and owned) else
+`CylinderComponent`, clears `PreRagdollCollisionComponent`, tears down physics state, sets `Physics := PHYS_Falling` if
+`PHYS_RigidBody`, and returns **true**.
 
 **Proposed Off answer:** preflight receiver resident; declares `bDeleteMe` (bool), `Mesh` (object) and
 `CollisionComponent` (object), else `VmError::Script`. If `bDeleteMe` is true, `Mesh` is None, or
@@ -404,16 +427,22 @@ Both call the engine's far-move routine (`bNoCheck = false` for `SetLocation`, `
   objects), else `VmError::Script`.
 - If `(bStatic || !bMovable)` and the world has begun play: return `false`, no writes.
 - Refusal boundaries before any write:
-  - for `SetLocation` (`bNoCheck = false`), when `bCollideWorld || bCollideWhenPlacing || !bNoEncroachCheck` (needs
-    spot search / encroachment): typed `NotRead` (or `LayerAbsent` when no collision world is installed), "Actor.
-    SetLocation: spot search and encroachment check";
-  - for either call: if `Base` is non-None (needs `SetBase(None)`), `Attached` is non-empty, or `bCollideActors` is
-    true (needs touch/overlap update): typed `NotRead`, naming the unsupported step (note: on link 14, Maya's pawn has
-    `bCollideActors` true when `ResurrectAtLocation` runs, so `SetLocation` / `NoFailSetPawnLocation` needs either the
-    world's collision/touch layer or an explicit hub ruling for headless teleport without collision!).
+  - for `Actor.SetLocation` (`bNoCheck = false`), when `bCollideWorld`, `bCollideWhenPlacing` or `!bNoEncroachCheck`
+    applies: preserve its refusal (typed `NotRead`, or `LayerAbsent` when no collision world is installed,
+    "Actor.SetLocation: spot search and encroachment check"); hub ruling `2026-12-04-05` does not grant a teleport
+    stand-in for `Actor.SetLocation`, and Reference stays unchanged;
+  - for either call: if `Base` is non-None (needs `SetBase(None)`) or `Attached` is non-empty: typed `NotRead`, naming
+    the unsupported step;
+  - when `bCollideActors` is true:
+    - for `Actor.SetLocation`: typed `NotRead`, "Actor.SetLocation: collision touch update";
+    - for `WillowPlayerController.NoFailSetPawnLocation`: under hub ruling `2026-12-04-05`, in Off ONLY when an
+      explicit headless teleport setting is enabled **and** no collision geometry is installed, skip the collision touch
+      update, log a harness input, and proceed to the supported write path below (Reference unchanged, UNVERIFIED);
+      whenever collision geometry is held or the headless setting is off, return typed `NotRead`,
+      "WillowPlayerController.NoFailSetPawnLocation: collision touch update".
 - **Supported path** (`NoFailSetPawnLocation`, or `SetLocation` when collision checks do not apply, with `Base` None,
-  `Attached` empty and `!bCollideActors`): dry-run writing `bJustTeleported := true` and `Location := new_loc` via
-  `Heap::check_write_in`; commit both; return `true`.
+  `Attached` empty, and either `!bCollideActors` or `NoFailSetPawnLocation`'s headless no-geometry stand-in): dry-run
+  writing `bJustTeleported := true` and `Location := new_loc` via `Heap::check_write_in`; commit both; return `true`.
 
 ### 5.11 `Actor.SetRotation(Rotator NewRotation)`
 
@@ -434,26 +463,28 @@ Calls the engine's `MoveActor` with zero translation delta (`(0, 0, 0)`).
   (bools), `Physics` (byte), `Rotation` (Rotator struct) and `Attached` (array of objects), else `VmError::Script`.
 - If `bDeleteMe`, or `(bStatic || !bMovable)` after play began: return `false`, no writes.
 - If `NewRotation == Rotation` and `!bAlwaysEncroachCheck`: return `true`, no writes.
-- If `Attached` is non-empty, or (`bCollideActors` and (`Physics` is rigid-body/interpolating or `bCollideAsEncroacher`
-  or touch updates are required)): typed `NotRead`, "Actor.SetRotation: attached actors or collision touch update"
-  (note: `WillowPlayerController` has `bCollideActors = false` and `Attached` empty, so `ClearInjuredState` and
-  `ResurrectAtLocation`'s controller rotation both take the clean supported path; the pawn's `SetRotation` in
-  `ResurrectAtLocation` hits `bCollideActors` unless the rotation already equals the destination rotation!).
+- If `Attached` is non-empty, or (`bCollideActors` and (`Physics` is rigid-body or interpolating, or
+  `bCollideAsEncroacher` is true)): typed `NotRead`, "Actor.SetRotation: attached actors or encroacher collision".
+- When `bCollideActors` is true (with `Attached` empty and not rigid-body/interpolating/encroacher): under hub ruling
+  `2026-12-04-05`, in Off ONLY when an explicit headless teleport setting is enabled **and** no collision geometry is
+  installed, skip the collision touch update, log a harness input, and proceed to the supported write path below
+  (Reference unchanged, UNVERIFIED); whenever collision geometry is held or the headless setting is off, return typed
+  `NotRead`, "Actor.SetRotation: collision touch update" (`WillowPlayerController` has `bCollideActors = false` and
+  `Attached` empty, so controller rotations take the clean supported path without any stand-in).
 - **Supported path:** dry-run writing `Rotation := NewRotation` via `Heap::check_write_in`; commit; return `true`.
 
 ### 5.12 `WillowGameInfo.ResetAI()`
 
 Resolved on `WillowGameInfo`'s virtual table (completes NATIVE_DOWN_TIMERS.md's low-confidence outline): checks the
-world's AI context and its registered AI pawn list. When there is no AI context or its registered AI list is empty, it
-returns immediately with no writes. When the list is non-empty, it walks each registered AI pawn and runs per-entry
-reset virtuals (health/threat/behavior reset) depending on the pawn's flags and allegiance.
+world's AI context and its registered AI list. When there is no AI context or its registered AI list is empty, it
+returns immediately with no writes. When the registered AI list is non-empty, it walks each registered AI entry and
+runs per-entry reset virtuals depending on the entry's flags and definition.
 
-**Proposed Off answer:** the VM combat world has no AI context service (`NotYet` layer absent? No: the native itself
-checks for a null AI context and returns immediately without error). Still, to stay honest about the live AI pawns in
-`ow-combat`'s world: if the world has no live `WillowMind` / `WillowAIPawn` actors, return nothing (no-op); if any live
-AI pawn exists (link 14 has the adult bullymong from link 4!), return typed `NotRead`, "WillowGameInfo.ResetAI:
-per-entry AI reset on live AI pawns" unless a hub ruling adopts NATIVE_DOWN_TIMERS.md's "no-op acceptable for the
-slice" stand-in for link 14.
+**Proposed Off answer (hub ruling `2026-12-04-05`):** check the world's AI context and its registered AI list directly
+(never substitute a scan of live actors in the world for AI registration). When there is no AI context or the
+registered AI list is empty: return nothing (no-op). When the registered AI list is non-empty: return typed `NotRead`,
+"WillowGameInfo.ResetAI: per-entry AI reset on non-empty registered AI list" (hub ruling `2026-12-04-05` declined a
+slice no-op over non-empty AI lists; Reference stays unchanged).
 
 ### 5.13 `WillowPlayerPawn.MarkDLEsForUpdate()`
 
@@ -462,8 +493,10 @@ Resolved on `WillowPlayerPawn`'s virtual table: walks `Actor.Components`; for ea
 
 **Proposed Off answer:** preflight receiver resident, `Components` declared as an array of objects (else
 `VmError::Script`). Every non-None entry must be resident (else typed `NotRead`). If none is a
-`DynamicLightEnvironmentComponent`: no-op. If one is (rendering only): typed `NotPorted` (or no-op under a hub
-presentation ruling).
+`DynamicLightEnvironmentComponent`: no-op. If any entry is a `DynamicLightEnvironmentComponent`: under hub ruling
+`2026-12-04-05`, in Off when an explicit headless presentation setting is enabled, treat the render update as a no-op
+and log a harness input (Reference unchanged, UNVERIFIED); when that headless setting is not enabled, return typed
+`NotPorted`, "WillowPlayerPawn.MarkDLEsForUpdate: DynamicLightEnvironmentComponent render update".
 
 ### 5.14 `WillowPawn.RefreshPawnGearLikenessComponents()`
 
@@ -489,25 +522,29 @@ Resolved on `WillowPawn` and `WillowPlayerPawn`'s virtual tables (shared `Actor`
 - otherwise: sets `bHidden := bNewHidden`, sets `bNetDirty := true`, and calls `ForceUpdateComponents(false)` (render
   proxy refresh).
 
-**Proposed Off answer:** preflight receiver resident; arg 0 bool; declares `bHidden` and `bNetDirty` as bools (else
-`VmError::Script`). If `bHidden == bNewHidden`: no-op. Otherwise, if `Components` is empty (no render proxies to
-update): dry-run and commit `bHidden := bNewHidden` and `bNetDirty := true`; with non-empty `Components`, typed
-`NotPorted`, "Actor.SetHidden: ForceUpdateComponents" (unless a hub ruling treats render-only refresh as a no-op).
+**Proposed Off answer:** preflight receiver resident; arg 0 bool; declares `bHidden` and `bNetDirty` as bools and
+`Components` as an array of objects (else `VmError::Script`). If `bHidden == bNewHidden`: no-op. Otherwise:
+- if `Components` is empty: dry-run via `Heap::check_write_in` and commit `bHidden := bNewHidden` and
+  `bNetDirty := true`;
+- if `Components` is non-empty: under hub ruling `2026-12-04-05`, in Off when an explicit headless presentation setting
+  is enabled, dry-run and commit both state writes (`bHidden := bNewHidden` and `bNetDirty := true`), skip the
+  render-only `ForceUpdateComponents` refresh, and log a harness input (Reference unchanged, UNVERIFIED); when that
+  headless setting is not enabled, return typed `NotPorted`, "Actor.SetHidden: ForceUpdateComponents" before any write.
 
 ## 6. Remaining stops for Link 13 and Link 14 to pass in Off
 
-With this note and PR #823 (`ControllerList` + `NotifySkillEvent`) implemented, the remaining non-unread stops on
-links 13 and 14 are:
+With this note (including the settled `2026-12-04-05` hub rulings) and PR #823 (`ControllerList` + `NotifySkillEvent`)
+implemented, the remaining non-unread stops on links 13 and 14 are:
 - **Link 13 (`go_down`):** binding `ResolveContext`, `AddAttributeModifier`, `Actor.DynamicActors` and
   `AIComponent.ForceRemoveTarget` (all already read) in the combat world, plus a decision on `PlayUIAkEvent` /
   `TriggerTemplateEvent` when dialog/audio globals are present.
 - **Link 14 (`bleed_out_respawn`):**
   1. `Actor.Trace` in `TraceCameraLocation` (`StartInjuredDeathSequence` and `CalcInjuredDeadCamera`: needs the
      combat world's collision layer, already bound via `ow_world::world::actor_trace`);
-  2. `Actor.SetLocation` / `NoFailSetPawnLocation` and pawn `Actor.SetRotation` when `bCollideActors` is true (needs
-     collision/touch updates or a hub ruling for headless teleport);
-  3. `WillowGameInfo.ResetAI` with a live AI pawn in the world (needs a hub ruling on NATIVE_DOWN_TIMERS.md's slice
-     no-op, or reading the per-entry AI reset virtuals);
+  2. `Actor.SetLocation` when collision checks apply (no stand-in granted; `ResurrectAtLocation` falls back to
+     `NoFailSetPawnLocation` only if `SetLocation` returns false, whereas Off `SetLocation` refuses);
+  3. `WillowGameInfo.ResetAI` when the registered AI list is non-empty (hub ruling `2026-12-04-05` declined a slice
+     no-op; requires reading and porting the per-entry AI reset virtuals);
   4. `WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent` (`StartInjuredDeathSequence`, NATIVE_DIALOG.md) and
      `RemoveAttributeModifier` (`injured.EndState`, NATIVE_ATTRIBUTES.md).
 
@@ -518,19 +555,31 @@ links 13 and 14 are:
    leaving `ShieldDamage` unchanged;
 2. `RecordRecentDamage` with `bWasShieldDamage` true: adds `Damage` to `TotalDamage` and `ShieldDamage`, leaving
    `HealthDamage` unchanged; `DamageInstigator` and `DamageTypeDefinition` ignored (including None);
-3. missing `ShieldDamage` field or mistyped `TotalDamage` (non-float): `VmError::Script`, out struct untouched;
+3. malformed `RecordRecentDamage` inputs and declarations -> `VmError::Script`, out struct untouched: missing
+   `ShieldDamage` field, mistyped `TotalDamage` (non-float), wrong struct type, fixed array (`array_dim > 1`) on the
+   destination property or any tracker field, non-finite `Damage` or stored tracker field (`NaN` / infinity), float
+   overflow (`f32::MAX` + positive `Damage` -> infinity), or malformed out storage failing `NativeCall::check_out`;
 4. shield-stage `AdjustDamage` on a positive non-depleting shield hit from an AI `WillowMind` (no player master) with
    non-None `WillowDamageTypeDef`: updates `DamagedPawn.RecentDamage.TotalDamage` and `ShieldDamage` by `dealt`, sets
    `DamageSeverityPercent`, and does not refuse at `TRACKER` or `NotifyRecentDamage`;
-5. shield-stage `AdjustDamage` with `WillowDamageTypeDef` None: `DamagedPawn.RecentDamage` untouched; with an unloaded
-   `DamagedPawn` or `WillowPlayerController` instigator: typed `NotRead` before any write; with malformed `RecentDamage`
-   declaration: `VmError::Script` before any write;
+5. shield-stage `AdjustDamage` preflight guards before any write:
+   - `WillowDamageTypeDef` None: `DamagedPawn.RecentDamage` untouched;
+   - unloaded `DamagedPawn` or unloaded `DamageInstigator`: typed `NotRead`;
+   - `WillowPlayerController` instigator: typed `NotRead` when headless presentation setting is off; logged no-op when
+     headless presentation setting is on (while an unresolved shield-penetration roll still refuses with `NotRead` even
+     when headless presentation is on);
+   - malformed `RecentDamage` declaration (wrong struct type, fixed array `array_dim > 1` on `RecentDamage` or any of
+     the three fields, mistyped field), non-finite or overflowing float sum, or invalid shield maximum (`0.0`, negative,
+     `NaN` or infinity): `VmError::Script` before any write;
 6. Reference: unchanged.
 
 **Link 13-14 natives:**
-1. `ClearAllStatusEffects`: empty arrays and `LastPrimaryStatusEffect` None -> `OngoingEffects` becomes 7 zeroed structs
-   and `bStatusEffectsCleared` true; non-empty `ActiveStatusEffects` or non-None `LastPrimaryStatusEffect` -> typed
-   `NotRead`, nothing written; mistyped field -> `VmError::Script`;
+1. `ClearAllStatusEffects`: empty arrays, `LastPrimaryStatusEffect` None and resident `GlobalSkillManager` (or no
+   `WillowPlayerController`) -> `OngoingEffects` becomes 7 zeroed structs and `bStatusEffectsCleared` true; non-empty
+   `ActiveStatusEffects` or non-None `LastPrimaryStatusEffect` -> typed `NotRead`, nothing written; mistyped field or
+   failing `Heap::check_write_in` -> `VmError::Script`, nothing written and `GetSkillManager` not dispatched;
+   `WillowPlayerController` with `GlobalSkillManager` None -> lazy creation refused write-free (or run only during
+   commit after preflight passes, preserving typed stop and partial-writes mark if writes occurred);
 2. `NotifySkillEvent`: events 30, 34, 38, 39 with matching skill and no damage data -> typed `NotPorted` (not
    `NotRead`), flag unchanged; empty skills -> `bAllowSkillActivation` true;
 3. `ClearPostProcessOverlayQueue`: `-1` clears all; `1` on 3 entries leaves only former index 1 at index 0; `0` on 3
@@ -538,23 +587,32 @@ links 13 and 14 are:
 4. `PlayCameraAnim` / `StopCameraAnim`: `CameraAnimPlayer` None -> no-op; non-None -> typed `NotRead`;
 5. `IsLocalController`: `Controller` / `WillowMind` -> `true`; `WillowPlayerController` standalone -> `true`; networked
    -> delegates to `IsLocalPlayerController`;
-6. `StopSounds` / `MarkDLEsForUpdate`: empty `Components` -> no-op; unloaded entry -> typed `NotRead`;
+6. `StopSounds` / `MarkDLEsForUpdate`: empty `Components` -> no-op; unloaded entry -> typed `NotRead`; `AkComponent` /
+   `DynamicLightEnvironmentComponent` entry -> typed `NotPorted` with headless presentation off, logged no-op with
+   headless presentation on (Reference unchanged);
 7. `SetCollision`: no flag change -> no-op (no `CollisionChanged`, no `bNetDirty`); `bBlockActors` toggled with
    `bCollideActors` unchanged -> writes `bBlockActors`, raises `CollisionChanged`, sets `bNetDirty` true;
    `bCollideActors` changed -> typed `NotRead`, nothing written;
-8. `IsUsingVehicleEx`: `WillowPlayerPawn` with `DrivenVehicle` None -> `false` and out `Vehicle` None; `DrivenVehicle`
-   non-None -> typed `NotRead`;
+8. `IsUsingVehicleEx`: `WillowPlayerPawn` with `bCheckDrivenVehicle` false -> sets out `Vehicle` to None and returns
+   `false` without reading `DrivenVehicle`; `WillowPlayerPawn` with `bCheckDrivenVehicle` true and `DrivenVehicle` None
+   -> sets out `Vehicle` to None and returns `false`; `DrivenVehicle` non-None -> typed `NotRead`; malformed out
+   storage failing `NativeCall::check_out` -> `VmError::Script`, nothing written;
 9. `TermRagdoll`: `Mesh` None or `Mesh != CollisionComponent` -> `false`, nothing written; `Mesh == CollisionComponent`
    -> typed `NotRead`;
 10. `SetLocation` / `NoFailSetPawnLocation` / `SetRotation`: static/immovable after play began -> `false`, nothing
     written; `SetRotation` with identical rotation -> `true` no-op; `SetRotation` on `!bCollideActors` controller ->
     writes `Rotation`, returns `true`; `NoFailSetPawnLocation` on `!bCollideActors` empty-`Attached` unbased actor ->
-    sets `bJustTeleported` and `Location`, returns `true`; `bCollideActors` true -> typed `NotRead`;
-11. `ResetAI`: no live AI pawns -> no-op; live AI pawn -> typed `NotRead`;
+    sets `bJustTeleported` and `Location`, returns `true`; `bCollideActors` true on `NoFailSetPawnLocation` or
+    `SetRotation` -> logged teleport write ONLY when explicit headless teleport setting is on and no collision geometry
+    is held, otherwise typed `NotRead` (including when collision geometry is held); `Actor.SetLocation` when collision
+    checks apply -> refusal preserved even with headless teleport on (Reference unchanged);
+11. `ResetAI`: no AI context or empty registered AI list -> no-op; non-empty registered AI list -> typed `NotRead`
+    (never substituting a live-actor scan);
 12. `RefreshPawnGearLikenessComponents`: empty inventory/mesh/slots -> zeroes the two byte counters; active slot or
     mesh -> typed `NotRead`;
-13. `SetHidden`: unchanged -> no-op; changed with empty `Components` -> sets `bHidden` and `bNetDirty`; non-empty
-    `Components` -> typed `NotPorted`.
+13. `SetHidden`: unchanged -> no-op; changed with empty `Components` -> sets `bHidden` and `bNetDirty`; changed with
+    non-empty `Components` -> typed `NotPorted` before any write when headless presentation is off, and commits both
+    `bHidden` and `bNetDirty` with a logged harness input when headless presentation is on (Reference unchanged).
 
 ## Open questions
 
@@ -564,10 +622,12 @@ links 13 and 14 are:
 3. **Not read in full:** `WillowPlayerController.NotifyRecentDamage` HUD feedback; `ClearAllStatusEffects` non-empty
    per-effect removal; `ResetAI` per-entry AI reset virtuals; `TermRagdoll` active physics teardown; `Actor.SetLocation`
    / `SetRotation` touch updates when `bCollideActors` is true.
-4. **For the hub:** whether headless link 14 may use (a) a presentation no-op for `WillowPlayerController.
-   NotifyRecentDamage`, `WillowPawn.StopSounds`, `MarkDLEsForUpdate`, and `SetHidden`'s component refresh, (b) a slice
-   no-op for `WillowGameInfo.ResetAI`, and (c) collision-free teleport for `NoFailSetPawnLocation` / `SetRotation` on
-   respawn when no collision world is installed.
+4. **Hub rulings settled (2026-12-04, decision `2026-12-04-05`):** approved explicit headless Off presentation stand-ins
+   (logged as harness inputs, Reference unchanged, UNVERIFIED) for `WillowPlayerController.NotifyRecentDamage`,
+   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh (retaining
+   state writes); approved headless no-geometry teleport stand-ins for `NoFailSetPawnLocation` and `Actor.SetRotation`
+   ONLY when no collision geometry is installed (preserving `Actor.SetLocation`'s refusal); declined a slice no-op for
+   `WillowGameInfo.ResetAI` over non-empty registered AI lists (keep typed `NotRead`).
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
