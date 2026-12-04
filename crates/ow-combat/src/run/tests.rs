@@ -1186,7 +1186,7 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         )
     };
 
-    // 1. Finding 3: missing/mistyped stage field on DamageEventSummary fails before any write.
+    // 1. Finding 3 (r1) & 4 (r2): missing/mistyped or static-array stage field on DamageEventSummary fails before any write.
     let mut bad_fields = Vec::new();
     for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
         let mut d = decl(vm, list, PropKind::Byte { enum_: None });
@@ -1207,8 +1207,94 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("HitRegionCapReduction")), "{err:?}");
     assert_eq!(vm.space.heap.committed_writes(), before, "schema refusal writes nothing");
 
-    // 2. Finding 9b: 60-point hit on a region capped at 0.5 of 100 max health removes 50 health and records
-    // HitRegionCapReduction = 10.0.
+    // Static float array (`array_dim = 2`) for a stage field is also refused before any write.
+    let mut arr_fields = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(vm, list, PropKind::Byte { enum_: None });
+        d.array_dim = 8;
+        arr_fields.push(d);
+    }
+    let mut arr_shield = decl(vm, "ShieldReduction", PropKind::Float);
+    arr_shield.array_dim = 2;
+    arr_fields.push(arr_shield);
+    arr_fields.push(decl(vm, "DamageDealtToShields", PropKind::Float));
+    arr_fields.push(decl(vm, "HitRegionCapReduction", PropKind::Float));
+    arr_fields.push(decl(vm, "ProtectionTimerReduction", PropKind::Float));
+    let arr_summary_ty = vm.space.classes.define_struct("Test.ArrayField.DamageEventSummary", None, arr_fields).unwrap();
+    let props = vec![decl(vm, "DamageSummary", PropKind::Struct(arr_summary_ty))];
+    vm.space.classes.define("Test.ArrayStagePipeline", Some(object), props).unwrap();
+    let arr_pipe = alloc(vm, "Test.ArrayStagePipeline");
+    let before = vm.space.heap.committed_writes();
+    let err = call_adjust(vm, arr_pipe, victim_plain, None, 10.0).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("ShieldReduction")), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before, "array stage field refusal writes nothing");
+
+    // 2. Finding 9b (r1) & 6 (r2): drive a 60-point hit on a region capped at 0.5 of 100 max health through
+    // `TakeDamage` (`hit_with_type` -> `TakeDamage` -> `Pipeline.AdjustDamage` -> `SetHealth`), verifying health drops
+    // by 50 and `HitRegionCapReduction = 10.0`.
+    let td_params = vec![
+        decl(vm, "Damage", PropKind::Float),
+        decl(vm, "InstigatedBy", PropKind::Object { class: actor }),
+        decl(vm, "HitLocation", PropKind::Float),
+        decl(vm, "Momentum", PropKind::Float),
+        decl(vm, "DamageType", PropKind::Class { meta: object }),
+        decl(vm, "HitInfo", PropKind::Float),
+        decl(vm, "DamageCauser", PropKind::Object { class: actor }),
+        decl(vm, "Pipeline", PropKind::Object { class: pipeline_class }),
+    ];
+    let td_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Test.CappedPawn.TakeDamage").unwrap(),
+        "CappedPawn.TakeDamage(float,object,float,float,class,float,object,object)",
+    )
+    .with_owner(capped_pawn_class)
+    .with_params(td_params);
+    let td_id = vm.declare_function(td_decl).unwrap();
+    vm.declare_method(capped_pawn_class, "TakeDamage", None, td_id).unwrap();
+    let last_summary: Rc<std::cell::RefCell<Option<Value>>> = Rc::new(std::cell::RefCell::new(None));
+    let last_summary_sink = Rc::clone(&last_summary);
+    vm.register_native_for(
+        td_id,
+        Rc::new(move |c| {
+            let me = c.this.unwrap();
+            let dmg = c.arg(0)?.clone();
+            let inst = c.arg(1)?.clone();
+            let dmg_type = c.arg(4)?.clone();
+            let pipe = match c.arg(7)? {
+                Value::Object(Some(p)) => *p,
+                other => panic!("expected pipeline, got {other:?}"),
+            };
+            let summary = c
+                .vm
+                .call(
+                    adjust,
+                    Some(pipe),
+                    vec![
+                        dmg,
+                        Value::Float(0.0),
+                        Value::Object(Some(me)),
+                        inst,
+                        Value::Float(0.0),
+                        dmg_type,
+                        Value::Float(0.0),
+                        Value::Float(0.0),
+                    ],
+                )?
+                .ret;
+            let final_dmg = match crate::hit::access::field(c.vm, &summary, "FinalDamage").unwrap() {
+                Value::Float(f) => f,
+                other => panic!("{other:?}"),
+            };
+            let hp = match c.vm.call(get_health, Some(me), Vec::new())?.ret {
+                Value::Float(f) => f,
+                other => panic!("{other:?}"),
+            };
+            c.vm.call(set_health, Some(me), vec![Value::Float(hp - final_dmg)])?;
+            *last_summary_sink.borrow_mut() = Some(summary);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
     let pipeline = vm.space.alloc(pipeline_class, "Pipe", None, Origin::Runtime).unwrap();
     let victim = alloc(vm, "Test.CappedPawn");
     set(vm, victim, "HealthVar", Value::Float(100.0));
@@ -1236,27 +1322,13 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     set(vm, body, "DefaultHitRegion", Value::Object(Some(region)));
     set(vm, victim, "BodyClass", Value::Object(Some(body)));
 
-    let summary = call_adjust(vm, pipeline, victim, None, 60.0).unwrap().ret;
-    let final_dmg = match crate::hit::access::field(vm, &summary, "FinalDamage").unwrap() {
-        Value::Float(f) => f,
-        other => panic!("{other:?}"),
-    };
-    let cap_red = match crate::hit::access::field(vm, &summary, "HitRegionCapReduction").unwrap() {
-        Value::Float(f) => f,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(final_dmg, 50.0);
-    assert_eq!(cap_red, 10.0);
-    let before_hp = match vm.call(get_health, Some(victim), Vec::new()).unwrap().ret {
-        Value::Float(f) => f,
-        other => panic!("{other:?}"),
-    };
-    vm.call(set_health, Some(victim), vec![Value::Float(before_hp - final_dmg)]).unwrap();
-    let after_hp = match vm.call(get_health, Some(victim), Vec::new()).unwrap().ret {
-        Value::Float(f) => f,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(before_hp - after_hp, 50.0, "a 60-point hit capped at 50 removes 50 health");
+    let report = crate::hit::hit_with_type(vm, victim, None, 60.0, None, None).unwrap();
+    assert_eq!(report.health_before, 100.0);
+    assert_eq!(report.health_after, 50.0, "a 60-point hit capped at 50 removes 50 health through TakeDamage");
+    assert_eq!(report.applied, 50.0);
+    let summary = last_summary.borrow().clone().unwrap();
+    assert_eq!(crate::hit::access::field(vm, &summary, "FinalDamage"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(vm, &summary, "HitRegionCapReduction"), Some(Value::Float(10.0)));
     let Value::Array(list) = get(vm, helper, "HitRegionDamageList") else { panic!() };
     assert_eq!(list.len(), 1);
     assert_eq!(crate::hit::access::field(vm, &list[0], "Damage"), Some(Value::Float(50.0)));
@@ -1468,7 +1540,7 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let sum2_ty = vm2.space.classes.define_struct("WillowGame.DamageEventSummary", None, sum2_props).unwrap();
     let p = vec![
         decl(&mut vm2, "DamageTypeDef", o2.clone()),
-        decl(&mut vm2, "ImpactDefinition", o2),
+        decl(&mut vm2, "ImpactDefinition", o2.clone()),
         decl(&mut vm2, "DamageSummary", PropKind::Struct(sum2_ty)),
     ];
     let pipe2_cls = vm2.space.classes.define("WillowGame.WillowDamagePipeline", Some(obj2), p).unwrap();
@@ -1597,6 +1669,71 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5), "shield pool idle time unchanged");
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
     assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
+
+    // Review r2 of #822, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`) fails the `check_write_in`
+    // preflight BEFORE `commit_cap` writes `HitRegionDamageList`.
+    let mut bad_fd_props = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(&mut vm2, list, byte2.clone());
+        d.array_dim = 8;
+        bad_fd_props.push(d);
+    }
+    for f in ["ShieldReduction", "DamageDealtToShields", "HitRegionCapReduction", "ProtectionTimerReduction"] {
+        bad_fd_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    bad_fd_props.push(decl(&mut vm2, "FinalDamage", PropKind::Int));
+    let bad_fd_ty = vm2.space.classes.define_struct("WillowGame.BadFinal.DamageEventSummary", None, bad_fd_props).unwrap();
+    let p = vec![
+        decl(&mut vm2, "DamageTypeDef", o2.clone()),
+        decl(&mut vm2, "ImpactDefinition", o2),
+        decl(&mut vm2, "DamageSummary", PropKind::Struct(bad_fd_ty)),
+    ];
+    let bad_fd_pipe_cls = vm2.space.classes.define("WillowGame.BadFinalPipeline", Some(obj2), p).unwrap();
+    let bad_fd_pipe = vm2.space.alloc(bad_fd_pipe_cls, "BadFdPipe", None, Origin::Runtime).unwrap();
+    set(&mut vm2, bad_fd_pipe, "DamageTypeDef", Value::Object(Some(dt2)));
+    set(&mut vm2, p2, "bIsProtectionTimerActive", Value::Bool(true));
+    let err_fd = vm2
+        .call(
+            adj2,
+            Some(bad_fd_pipe),
+            vec![
+                Value::Float(30.0),
+                Value::Float(0.0),
+                Value::Object(Some(p2)),
+                Value::Object(Some(ai2)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err_fd, VmError::Heap(ow_object::heap::HeapError::WrongKind { .. })), "{err_fd:?}");
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert!(list2.is_empty(), "tracker unchanged when DamageSummary FinalDamage check_write_in fails");
+
+    // Review r2 of #822, item 6: with ONLY `bIsProtectionTimerActive = true` on the valid pipeline, the exact same
+    // supported shield/cap plan succeeds and commits `HitRegionDamageList` (while the zero-factor shield leaves
+    // `pool2` untouched).
+    vm2.call(
+        adj2,
+        Some(pipe2),
+        vec![
+            Value::Float(30.0),
+            Value::Float(0.0),
+            Value::Object(Some(p2)),
+            Value::Object(Some(ai2)),
+            Value::Float(0.0),
+            Value::Class(None),
+            Value::Float(0.0),
+            Value::Float(0.0),
+        ],
+    )
+    .unwrap();
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert_eq!(list2.len(), 1, "the cap plan commits once stage 15 succeeds");
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0));
+    assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5));
 }
 
 /// The game's `EffectiveNumPlayers` after `steps` on a fresh run (review r1 of PR #348, decision 2026-11-16-49).

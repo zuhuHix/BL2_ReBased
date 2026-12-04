@@ -72,10 +72,10 @@ pub struct ShieldPlan {
 /// only.
 pub(crate) fn resolve_resident(vm: &Vm, r: PoolRef) -> Result<Option<ObjRef>, VmError> {
     let Some(manager) = r.manager else { return Ok(None) };
-    resident(vm, manager)?;
     if r.index >= ow_world::pools::POOL_SLOTS {
         return Ok(None);
     }
+    resident(vm, manager)?;
     let Some(pool) = ow_world::pools::slot(&vm.space, manager, r.index)? else { return Ok(None) };
     resident(vm, pool)?;
     let guid = match read(vm, pool, "PoolGUID", WHAT)? {
@@ -99,14 +99,14 @@ fn shield_factor(vm: &Vm, t: ObjRef) -> Result<f32, VmError> {
     finite(WHAT, "ShieldDamageModifier", init.base_value_constant * init.base_value_scale_constant)
 }
 
-/// What [`commit_shield`] needs, checked before anything is written (review r1 of #822, item 2): the pool's slots it
-/// reads and writes declared with their kinds; for an authoritative pool, its current-value hook
-/// (`ow_world::pools::current_hook_refusal`), its resource definition and that definition's resource resident (the
-/// setter reads `bIntegerOnlyUpdates` through them, loading what is cold), `RateRemainder` declared for an integer-only
-/// resource, and the world info resident with its `TimeSeconds` a float. Reads only.
+/// What [`commit_shield`] needs, checked before anything is written (review r1 of #822, item 2; review r2, item 3):
+/// the pool's slots it reads and writes declared with their kinds and finite; for an authoritative pool, its
+/// current-value hook (`ow_world::pools::current_hook_refusal`), its resource definition and that definition's resource
+/// resident (the setter reads `bIntegerOnlyUpdates` through them, loading what is cold), `RateRemainder` declared and
+/// finite for an integer-only resource, and the world info resident with its `TimeSeconds` a finite float. Reads only.
 fn preflight_commit(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
     for name in ["CurrentValue", "MaxValue", "MinValue", "PoolIdleDelayStartTime"] {
-        float(vm, pool, name, WHAT)?;
+        finite(WHAT, name, float(vm, pool, name, WHAT)?)?;
     }
     if !boolean(vm, pool, "bIsAuthoritative", WHAT)? {
         return Ok(());
@@ -117,7 +117,7 @@ fn preflight_commit(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
         if let Some(resource) = object(vm, definition, "Resource", WHAT)? {
             resident(vm, resource)?;
             if boolean(vm, resource, "bIntegerOnlyUpdates", WHAT)? {
-                float(vm, pool, "RateRemainder", WHAT)?;
+                finite(WHAT, "RateRemainder", float(vm, pool, "RateRemainder", WHAT)?)?;
             }
         }
     }
@@ -127,9 +127,17 @@ fn preflight_commit(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
     };
     if let Some(info) = info {
         resident(vm, info)?;
-        float(vm, info, "TimeSeconds", WHAT)?;
+        finite(WHAT, "TimeSeconds", float(vm, info, "TimeSeconds", WHAT)?)?;
     }
     Ok(())
+}
+
+/// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2).
+pub fn check_commit(vm: &Vm, plan: &ShieldPlan) -> Result<(), VmError> {
+    if plan.absorbed == 0.0 {
+        return Ok(());
+    }
+    preflight_commit(vm, plan.pool)
 }
 
 /// Stage 10's plan (module documentation); `Ok(None)` when the stage does not apply. Reads only.

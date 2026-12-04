@@ -253,8 +253,9 @@ pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError
 pub const STAGE_FIELDS: [&str; 4] =
     ["ShieldReduction", "DamageDealtToShields", "HitRegionCapReduction", "ProtectionTimerReduction"];
 
-/// Each of [`STAGE_FIELDS`] declared as a float on the summary struct `ty`, else `VmError::Script` (review r1 of #822,
-/// item 3: checked before the pass writes anything, so no stage's value is dropped silently). Reads only.
+/// Each of [`STAGE_FIELDS`] declared as a scalar float (`array_dim == 1`) on the summary struct `ty`, else
+/// `VmError::Script` (review r1 of #822, item 3; review r2, item 4: checked before the pass writes anything, so no
+/// stage's value is dropped silently). Reads only.
 pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> Result<(), VmError> {
     let bad = |m: String| VmError::Script { function: what.to_string(), message: m };
     let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| bad("DamageSummary's struct has no layout".into()))?;
@@ -264,10 +265,10 @@ pub fn check_stage_fields(vm: &Vm, ty: ow_object::ids::StructId, what: &str) -> 
             .names
             .find(name)
             .and_then(|n| layout.field(n))
-            .map(|(_, d)| d.kind.clone())
+            .map(|(_, d)| d)
             .ok_or_else(|| bad(format!("DamageEventSummary declares no {name}")))?;
-        if !matches!(d, ow_object::layout::PropKind::Float) {
-            return Err(bad(format!("{name} is declared as {d:?}, not a float")));
+        if !matches!(d.kind, ow_object::layout::PropKind::Float) || d.array_dim != 1 {
+            return Err(bad(format!("{name} is declared as {:?}[{}], not a scalar float", d.kind, d.array_dim)));
         }
     }
     Ok(())
@@ -692,8 +693,9 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             Gap::NotPorted,
         )?;
     }
-    // 15, Off: the protection timer (lane IMPL-LINKS-3-4-TAIL), then stage 10's pool write (nothing when nothing was
-    // absorbed) and stage 13's tracker write.
+    // 15, Off: the protection timer (lane IMPL-LINKS-3-4-TAIL), then dry-run every pending write (shield pool,
+    // hit-region tracker and `pipeline.DamageSummary` with `FinalDamage` populated) before committing either stage
+    // (review r2 of #822, item 2).
     if vm.parity == ParityMode::Off {
         if let Some(v) = victim
             && protection_applies(vm, v, instigator)?
@@ -702,6 +704,21 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             damage = crate::shield_stage::protection(vm, v, damage, health, max_health)?;
             store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(before - damage));
         }
+        store(vm, &mut summary, "FinalDamage", Value::Float(damage));
+        if let Some(p) = &shield_plan {
+            crate::shield_stage::check_commit(vm, p)?;
+        }
+        if let Some(p) = &cap_plan {
+            crate::hit_region_cap::check_commit(vm, p)?;
+        }
+        let pipe_class = vm.space.heap.get(pipeline)?.class;
+        let sum_prop = vm
+            .space
+            .prop(pipe_class, "DamageSummary")
+            .ok_or_else(|| error(format!("combat hit: {} has no property DamageSummary", crate::hit::access::class_name(vm, pipeline))))?;
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, pipeline, ow_object::ids::PropAddr::scalar(sum_prop), &[], &summary)?;
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
         }

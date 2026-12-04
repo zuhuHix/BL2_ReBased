@@ -256,12 +256,12 @@ fn the_dialog_globals_from_the_globals_definition() {
 }
 
 /// A VM over the combat run's fixture (which declares `WillowDialogGlobalsDefinition.Get`), no pack registered.
-fn fixture_vm(dir: &std::path::Path) -> Vm {
+fn fixture_vm(dir: &std::path::Path, mode: ParityMode) -> Vm {
     let files = crate::run::fixture::files();
     let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
     let defs =
-        DefStore::from_synthetic(dir, &refs, ow_defs::identity::IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
-    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        DefStore::from_synthetic(dir, &refs, ow_defs::identity::IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
     ow_vm::natives_core::register(&mut vm).unwrap();
     vm
 }
@@ -271,30 +271,60 @@ fn call_get(vm: &mut Vm) -> Value {
     vm.call(f, None, Vec::new()).unwrap().ret
 }
 
-/// Review r1 of #822, item 8: `Get` has one owner. The mission bridge's body, routed before or after the combat world
-/// registers, answers in both orders, and neither registration fails on a duplicate key.
+/// Review r1 of #822, item 8 & review r2, item 1: `Get` has one owner. In `Off` with `WorldQuery` installed, both
+/// registration orders use the resident world lookup (zero loads, never invoking the mission callback); without
+/// `WorldQuery` (standalone mission world) and in `Reference`, the routed mission callback answers.
 #[test]
 fn the_dialog_globals_get_has_one_owner_in_either_registration_order() {
     let dir = std::env::temp_dir().join(format!("ow-combat-dialog-get-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let body = |tag: i32| -> ow_vm::api::NativeFn { Rc::new(move |_| Ok(Value::Int(tag))) };
-    // Combat first, then the mission route.
-    let mut vm = fixture_vm(&dir.join("a"));
+    let panic_body = || -> ow_vm::api::NativeFn { Rc::new(|_| panic!("mission callback must not run in Off with WorldQuery")) };
+
+    // Combined Off world (WorldQuery installed): both registration orders prefer resident world lookup with zero loads.
+    for (sub, combat_first) in [("off_cf", true), ("off_mf", false)] {
+        let mut vm = fixture_vm(&dir.join(sub), ParityMode::Off);
+        ow_world::query::install(&mut vm).unwrap();
+        if combat_first {
+            register(&mut vm).unwrap();
+            route_dialog_globals(&mut vm, panic_body()).unwrap();
+        } else {
+            route_dialog_globals(&mut vm, panic_body()).unwrap();
+            register(&mut vm).unwrap();
+        }
+        let loads_before = vm.defs.load_transitions();
+        assert_eq!(call_get(&mut vm), Value::Object(None));
+        assert_eq!(vm.defs.load_transitions(), loads_before, "zero loads in Off ({sub})");
+    }
+
+    // Standalone Off world without WorldQuery: the mission route answers in both registration orders.
+    let mut vm = fixture_vm(&dir.join("a"), ParityMode::Off);
     register(&mut vm).unwrap();
     route_dialog_globals(&mut vm, body(7)).unwrap();
     assert_eq!(call_get(&mut vm), Value::Int(7));
-    // The mission route first, then the combat world (keep-existing: no duplicate registration).
-    let mut vm = fixture_vm(&dir.join("b"));
+    // Duplicate mission route is refused.
+    assert!(matches!(route_dialog_globals(&mut vm, body(11)), Err(VmError::Registration { .. })));
+
+    let mut vm = fixture_vm(&dir.join("b"), ParityMode::Off);
     route_dialog_globals(&mut vm, body(8)).unwrap();
     register(&mut vm).unwrap();
     assert_eq!(call_get(&mut vm), Value::Int(8));
+
+    // Reference mode (even with WorldQuery installed): the mission route answers.
+    let mut vm = fixture_vm(&dir.join("ref"), ParityMode::Reference);
+    ow_world::query::install(&mut vm).unwrap();
+    route_dialog_globals(&mut vm, body(12)).unwrap();
+    register(&mut vm).unwrap();
+    assert_eq!(call_get(&mut vm), Value::Int(12));
+
     // Combat alone: its own rule (no globals object in this VM: None).
-    let mut vm = fixture_vm(&dir.join("c"));
+    let mut vm = fixture_vm(&dir.join("c"), ParityMode::Off);
     register(&mut vm).unwrap();
     ow_world::query::install(&mut vm).unwrap();
     assert_eq!(call_get(&mut vm), Value::Object(None));
+
     // Another owner bound it first: the route refuses as the bridge's own binding did.
-    let mut vm = fixture_vm(&dir.join("d"));
+    let mut vm = fixture_vm(&dir.join("d"), ParityMode::Off);
     let f = vm.find_function(DIALOG_GLOBALS_GET).unwrap();
     vm.register_native_for(f, body(9)).unwrap();
     assert!(matches!(route_dialog_globals(&mut vm, body(10)), Err(VmError::Registration { .. })));

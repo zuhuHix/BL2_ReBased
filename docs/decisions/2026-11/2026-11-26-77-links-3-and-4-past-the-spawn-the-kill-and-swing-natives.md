@@ -73,6 +73,23 @@ was run. Every rule is UNVERIFIED in the running game. Off only; Reference uncha
   - **`WillowDialogGlobalsDefinition.Get` single owner** (`links34_tail.rs`, `ow-mission/src/bridge.rs`): owned once by
     `ow-combat` with `route_dialog_globals` for the mission bridge's body, so either registration order works without a
     duplicate-key error (and a duplicate mission route or third-party owner still refuses).
+- **Review r2 (#822, 2026-12-04):**
+  - `dialog_get_native` (`links34_tail.rs`): in `Off`, whenever `WorldQuery` is present, prefers the resident load-free
+    world lookup (`dialog_globals`) over the routed mission callback so a combined Off world never triggers lazy loads;
+    mission callback remains active for Reference and standalone mission worlds without `WorldQuery` (tested for zero
+    loads in both registration orders);
+  - atomic commit preflight (`damage.rs`, `hit_region_cap.rs`, `shield_stage.rs`): before committing stage 10 or 13,
+    dry-runs `check_commit` and `Heap::check_write_in` on both `HitRegionDamageList` and `pipeline.DamageSummary` (with
+    `FinalDamage` populated) so a mistyped `FinalDamage` or incompatible record fails before either stage writes;
+  - `preflight_commit` (`shield_stage.rs`): validates `CurrentValue`, `MaxValue`, `MinValue`, `PoolIdleDelayStartTime`,
+    `RateRemainder` (if integer-only), and `TimeSeconds` with `finite(...)`;
+  - `check_stage_fields` (`damage.rs`): requires `array_dim == 1` on all four `STAGE_FIELDS`;
+  - `resolve_resident` (`shield_stage.rs`): checks `r.index >= POOL_SLOTS` before manager residency so an out-of-range
+    index on a cold manager reaches the `ShieldVar` fallback;
+  - tests (`run/tests.rs`, `shield_stage_tests.rs`, `links34_tail_tests.rs`): drives the 60-to-50 capped hit through
+    `TakeDamage` (`hit_with_type`), verifies stage-15 refusal leaves both shield and tracker unchanged while flipping
+    the timer flag lets the same plan commit, and covers `FinalDamage: Int`, `array_dim == 2`, cold out-of-range
+    manager, non-finite pool slots, and Off zero-load `Dialog.Get` in both orders.
 - **Measured:** see the GATES row of this lane.
 - **Verified:** the tests on invented data. **Not verified:** everything in the running game.
 - **Sensitive files:** none.

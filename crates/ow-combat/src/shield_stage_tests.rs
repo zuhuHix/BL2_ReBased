@@ -254,6 +254,17 @@ fn the_pool_write_is_checked_before_anything_is_written() {
     let before = x.marks();
     assert!(not_read(x.plan(10.0)).contains("hook of pool class OddPool"));
     assert_eq!(x.marks(), before);
+    // Review r2 of #822, item 3: non-finite pool slots (`MaxValue`, `PoolIdleDelayStartTime`) refuse in preflight.
+    x.slot(pool);
+    set(&mut x.vm, pool, "MaxValue", Value::Float(f32::INFINITY));
+    let before = x.marks();
+    assert!(matches!(x.plan(10.0), Err(VmError::Script { .. })), "infinite MaxValue");
+    assert_eq!(x.marks(), before);
+    set(&mut x.vm, pool, "MaxValue", Value::Float(100.0));
+    set(&mut x.vm, pool, "PoolIdleDelayStartTime", Value::Float(f32::NAN));
+    let before = x.marks();
+    assert!(matches!(x.plan(10.0), Err(VmError::Script { .. })), "NaN PoolIdleDelayStartTime");
+    assert_eq!(x.marks(), before);
 }
 
 /// Review r1 of #822, item 4: a reference that names no pool falls back to `ShieldVar`: above 0 is NotRead, 0 is
@@ -268,6 +279,17 @@ fn a_shield_held_in_shield_var_refuses() {
     let before = x.marks();
     assert_eq!(not_read(x.plan(10.0)), SHIELD_VAR);
     assert_eq!(x.marks(), before);
+    // Review r2 of #822, item 5: out-of-range index on a cold manager reaches the `ShieldVar` fallback instead of
+    // failing manager residency.
+    let mgr_cls = x.vm.space.classes.by_path("Engine.ResourcePoolManager").unwrap();
+    let cold_mgr = x.vm.space.alloc_stand_in(mgr_cls, "ColdMgr", Origin::Default { class: mgr_cls }).unwrap();
+    let bad_idx_ref = ow_world::pools::PoolRef::new(Some(cold_mgr), ow_world::pools::POOL_SLOTS, 3, None);
+    let bad_idx_val = ow_world::pools::ref_value(&x.vm.space, x.reference, bad_idx_ref).unwrap();
+    set(&mut x.vm, victim, "ShieldArmor", bad_idx_val);
+    set(&mut x.vm, victim, "ShieldVar", Value::Int(0));
+    assert!(x.plan(10.0).unwrap().is_none(), "out-of-range index on cold manager with ShieldVar 0 -> None");
+    set(&mut x.vm, victim, "ShieldVar", Value::Int(5));
+    assert_eq!(not_read(x.plan(10.0)), SHIELD_VAR, "out-of-range index on cold manager with ShieldVar > 0 -> SHIELD_VAR");
     let actor = x.vm.space.classes.by_path("Engine.Actor").unwrap();
     let props = vec![
         decl(&mut x.vm, "ShieldArmor", PropKind::Struct(x.reference)),
