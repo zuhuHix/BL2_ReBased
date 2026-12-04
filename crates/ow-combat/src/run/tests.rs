@@ -3258,3 +3258,286 @@ fn the_combat_driver_tick_and_bleed_expire_an_armed_protection_timer() {
     run_ref.apply("bleed:3.0:0.5");
     assert!(crate::protection_timer::is_protection_timer_active(&run_ref.world().vm, pawn_ref).unwrap());
 }
+
+/// Review r2 (#825), finding 1: Reference `tick` does not call `bridge_pawn` before `update_experience_pool`.
+#[test]
+fn reference_tick_does_not_fetch_bridge_pawn_before_experience_update() {
+    struct OrderBridge {
+        inner: Rc<FakeBridge>,
+        order: Rc<std::cell::RefCell<Vec<&'static str>>>,
+    }
+    impl PlayerBridge for OrderBridge {
+        fn player_controller(&self) -> ObjRef { self.inner.player_controller() }
+        fn player_pawn(&self, vm: &mut Vm) -> Result<ObjRef, VmError> {
+            self.order.borrow_mut().push("player_pawn");
+            self.inner.player_pawn(vm)
+        }
+        fn set_player_experience(&self, vm: &mut Vm, l: i32, e: i64) -> Result<(), VmError> {
+            self.inner.set_player_experience(vm, l, e)
+        }
+        fn update_experience_pool(&self, vm: &mut Vm) -> Result<(), VmError> {
+            self.order.borrow_mut().push("update_experience_pool");
+            self.inner.update_experience_pool(vm)
+        }
+        fn take_gains(&self) -> Vec<BridgeGain> { self.inner.take_gains() }
+        fn player_level(&self, vm: &Vm) -> Result<i32, VmError> { self.inner.player_level(vm) }
+        fn experience_pool(&self) -> f32 { self.inner.experience_pool() }
+        fn errors(&self) -> Vec<String> { self.inner.errors() }
+        fn player_class(&self, vm: &mut Vm) -> Result<Option<ObjRef>, VmError> { self.inner.player_class(vm) }
+        fn select_player_class(&self, vm: &mut Vm) -> Result<(), VmError> { self.inner.select_player_class(vm) }
+    }
+    let (run_base, fake, _dir) = bridged(ParityMode::Reference, false);
+    let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ob: Rc<dyn PlayerBridge> = Rc::new(OrderBridge { inner: fake, order: order.clone() });
+    let mut run = Run::with_bridge(run_base.world, Some(ob)).unwrap();
+    run.apply("tick:1.0");
+    assert!(run.errors().is_empty(), "{:?}", run.errors());
+    assert_eq!(order.borrow().first().copied(), Some("update_experience_pool"), "{:?}", *order.borrow());
+}
+
+/// Review r2 (#825), finding 2: `bleed` runs the injured-state `Tick` before a due timer callback.
+#[test]
+fn bleed_runs_injured_tick_before_due_bridge_timer() {
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    let (mut w, _dir) = world_with(ParityMode::Off, vec![("ToyInjured.upk", fixture::toy_injured())]);
+    let order = Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+    let (info, controller, pawn) = {
+        let vm = &mut w.vm;
+        let base = vm.find_class("ToyInjured.ToyInjuredPawn").unwrap();
+        let sub = vm.space.classes.define("Test.AutoRevivePawn", Some(base), vec![]).unwrap();
+        let f = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.AutoRevivePawn.CheckShouldBeAutoRevived").unwrap(),
+            "Test.AutoRevivePawn.CheckShouldBeAutoRevived",
+        )
+        .with_owner(sub);
+        let fid = vm.declare_function(f).unwrap();
+        vm.declare_method(sub, "CheckShouldBeAutoRevived", None, fid).unwrap();
+        let info = make(vm, "Engine.WorldInfo");
+        let controller = make(vm, "WillowGame.WillowPlayerController");
+        let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        set(vm, controller, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+        set(vm, pri, "Owner", Value::Object(Some(controller))).unwrap();
+        let pawn = vm.space.alloc(sub, "AutoPawn", None, Origin::Runtime).unwrap();
+        set(vm, pawn, "Controller", Value::Object(Some(controller))).unwrap();
+        set(vm, pawn, "TotalBleedoutTime", Value::Float(1.0)).unwrap();
+        set(vm, pawn, "NumSuccessiveInjuries", Value::Float(1.0)).unwrap();
+        let o1 = order.clone();
+        vm.override_script(
+            "ToyInjured.ToyInjuredPawn.Tick",
+            Rc::new(move |_| {
+                o1.borrow_mut().push("Tick");
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        let o2 = order.clone();
+        vm.register_native_for(
+            fid,
+            Rc::new(move |c| {
+                o2.borrow_mut().push("CheckShouldBeAutoRevived");
+                c.vm.space.heap.get_mut(pawn)?.state = None;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        let injured_state = vm.space.names.intern("Injured");
+        vm.space.heap.get_mut(pawn).unwrap().state = Some(injured_state);
+        let cb = vm.space.names.intern("CheckShouldBeAutoRevived");
+        ow_world::timers::timers_of(vm).unwrap().borrow_mut().set(pawn, 0.1, false, cb, pawn);
+        (info, controller, pawn)
+    };
+    w.actors().borrow_mut().place_world_info(info).unwrap();
+    let fake = Rc::new(FakeBridge {
+        controller,
+        pawn,
+        class: None,
+        level: std::cell::Cell::new(1),
+        pool: Rc::new(std::cell::Cell::new(0.0f32)),
+        set: std::cell::RefCell::new(Vec::new()),
+        select_stop: std::cell::RefCell::new(None),
+        selects: std::cell::Cell::new(0),
+    });
+    let mut run = Run::with_bridge(w, Some(fake)).unwrap();
+    run.apply("bleed:0.25:0.25");
+    assert!(run.errors().is_empty(), "{:?}", run.errors());
+    assert_eq!(*order.borrow(), vec!["Tick", "CheckShouldBeAutoRevived"]);
+    assert!(run.rows.contains_key("down.second_wind_health.1"));
+}
+
+/// Review r2 (#825), finding 3: when script arms `ShowRespawnDialog` as a pawn timer in Off, it charges once and
+/// captures one accurate `Fee` row whether the timer is shorter or longer than the 11.8 s fallback.
+#[test]
+fn bleed_charges_respawn_fee_once_when_script_arms_show_respawn_dialog_timer() {
+    for delay in [2.0f32, 14.0f32] {
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let pawn = fake.pawn;
+        let controller = fake.controller;
+        let respawn_calls = Rc::new(std::cell::Cell::new(0u32));
+        {
+            let vm = &mut run.world().vm;
+            let num = |vm: &mut Vm, o: ObjRef, n: &str| number(&get(vm, o, n).unwrap().unwrap());
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.SwitchToSidearm",
+                Rc::new(move |c| {
+                    set(c.vm, pawn, "InjuredState", Value::Byte(2))?;
+                    set(c.vm, pawn, "flInjuredTargetedTime", Value::Float(0.0))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.Tick",
+                Rc::new(move |c| {
+                    let dt = number(c.arg(0)?) as f32;
+                    if num(c.vm, pawn, "InjuredState") == 2.0 {
+                        let fl = num(c.vm, pawn, "flInjuredTargetedTime") as f32 + dt;
+                        set(c.vm, pawn, "flInjuredTargetedTime", Value::Float(fl))?;
+                        if f64::from(fl) >= num(c.vm, pawn, "TotalBleedoutTime")
+                            && num(c.vm, pawn, "InjuredDeadState") == 0.0
+                        {
+                            set(c.vm, pawn, "InjuredDeadState", Value::Byte(1))?;
+                        }
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.InjuredDeathAnimDone",
+                Rc::new(move |c| {
+                    set(c.vm, pawn, "InjuredDeadState", Value::Byte(4))?;
+                    set(c.vm, pawn, "bInjuredDeadCameraActive", Value::Bool(true))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let views = Rc::new(std::cell::Cell::new(0));
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.CalcInjuredDeadCamera",
+                Rc::new(move |c| {
+                    views.set(views.get() + 1);
+                    if views.get() == 3 {
+                        set(c.vm, pawn, "bInjuredDeadCameraActive", Value::Bool(false))?;
+                        c.vm.space.heap.get_mut(pawn)?.state = None;
+                        let cb = c.vm.space.names.intern("ShowRespawnDialog");
+                        ow_world::timers::timers_of(c.vm)?.borrow_mut().set(pawn, delay, false, cb, pawn);
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let calls = respawn_calls.clone();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.ShowRespawnDialog",
+                Rc::new(move |c| {
+                    calls.set(calls.get() + 1);
+                    let info = object(c.vm, controller, "PlayerReplicationInfo")?.unwrap();
+                    let cash = crate::down::currency_on_hand(c.vm, info, 0)?;
+                    crate::down::set_currency_on_hand(c.vm, info, 0, cash - 100)?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            set(vm, pawn, "TotalBleedoutTime", Value::Float(1.0)).unwrap();
+            set(vm, pawn, "NumSuccessiveInjuries", Value::Float(1.0)).unwrap();
+        }
+        run.apply("cash:500");
+        let injured_state = run.world().vm.space.names.intern("Injured");
+        run.world().vm.space.heap.get_mut(pawn).unwrap().state = Some(injured_state);
+        run.apply("bleed:25:0.25");
+        assert!(run.errors().is_empty(), "delay={delay}: {:?}", run.errors());
+        assert_eq!(respawn_calls.get(), 1, "delay={delay}: ShowRespawnDialog must run exactly once");
+        let info = object(&mut run.world().vm, controller, "PlayerReplicationInfo").unwrap().unwrap();
+        assert_eq!(crate::down::currency_on_hand(&mut run.world().vm, info, 0).unwrap(), 400, "delay={delay}");
+        assert_eq!(run.fee_rows.len(), 1, "delay={delay}: {:?}", run.fee_rows);
+        assert_eq!(run.fee_rows[0].injury, "1");
+        assert_eq!(run.fee_rows[0].cash, 500);
+        assert_eq!(run.fee_rows[0].charged, 100);
+    }
+}
+
+/// Review r2 (#825), finding 4: if an earlier timer callback writes and a later callback returns an unprefixed
+/// `NotYet`, `update_bridge_timers` marks it with `after_partial_writes` (preserving kind and record) and `Run::apply`
+/// latches its sticky stop.
+#[test]
+fn timer_pass_marks_not_yet_after_partial_writes_and_latches_sticky_stop() {
+    use ow_core::notyet::PARTIAL_WRITES_PREFIX;
+    use ow_core::{Missing, NotYet};
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    let (mut w, _dir) = world_with(ParityMode::Off, vec![("ToyInjured.upk", fixture::toy_injured())]);
+    let (info, controller, pawn) = {
+        let vm = &mut w.vm;
+        let base = vm.find_class("ToyInjured.ToyInjuredPawn").unwrap();
+        let sub = vm.space.classes.define("Test.StickyTimerPawn", Some(base), vec![]).unwrap();
+        let f1 = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.StickyTimerPawn.TimerWriteFirst").unwrap(),
+            "Test.StickyTimerPawn.TimerWriteFirst",
+        )
+        .with_owner(sub);
+        let id1 = vm.declare_function(f1).unwrap();
+        vm.declare_method(sub, "TimerWriteFirst", None, id1).unwrap();
+        let f2 = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.StickyTimerPawn.TimerStopSecond").unwrap(),
+            "Test.StickyTimerPawn.TimerStopSecond",
+        )
+        .with_owner(sub);
+        let id2 = vm.declare_function(f2).unwrap();
+        vm.declare_method(sub, "TimerStopSecond", None, id2).unwrap();
+        let info = make(vm, "Engine.WorldInfo");
+        let controller = make(vm, "WillowGame.WillowPlayerController");
+        let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        set(vm, controller, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+        set(vm, pri, "Owner", Value::Object(Some(controller))).unwrap();
+        let pawn = vm.space.alloc(sub, "StickyPawn", None, Origin::Runtime).unwrap();
+        set(vm, pawn, "Controller", Value::Object(Some(controller))).unwrap();
+        vm.register_native_for(
+            id1,
+            Rc::new(move |c| {
+                set(c.vm, pawn, "HealthVar", Value::Float(42.0))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        vm.register_native_for(
+            id2,
+            Rc::new(|_| Err(NotYet::not_ported("cb2 unported stop", "TIMER_TEST_REC").into())),
+        )
+        .unwrap();
+        let n1 = vm.space.names.intern("TimerWriteFirst");
+        let n2 = vm.space.names.intern("TimerStopSecond");
+        let timers = ow_world::timers::timers_of(vm).unwrap();
+        let mut t = timers.borrow_mut();
+        t.set(pawn, 0.5, false, n1, pawn);
+        t.set(pawn, 0.5, false, n2, pawn);
+        (info, controller, pawn)
+    };
+    w.actors().borrow_mut().place_world_info(info).unwrap();
+    let fake = Rc::new(FakeBridge {
+        controller,
+        pawn,
+        class: None,
+        level: std::cell::Cell::new(1),
+        pool: Rc::new(std::cell::Cell::new(0.0f32)),
+        set: std::cell::RefCell::new(Vec::new()),
+        select_stop: std::cell::RefCell::new(None),
+        selects: std::cell::Cell::new(0),
+    });
+    let mut run = Run::with_bridge(w, Some(fake)).unwrap();
+    run.apply("tick:1.0");
+    assert_eq!(get(&mut run.world().vm, pawn, "HealthVar").unwrap(), Some(Value::Float(42.0)));
+    match &run.class_switch_stop {
+        Some(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.record, "TIMER_TEST_REC", "{n}");
+            assert_eq!(n.what, format!("{PARTIAL_WRITES_PREFIX}cb2 unported stop"), "{n}");
+        }
+        other => panic!("expected latched NotYet after partial writes, got {other:?}"),
+    }
+    let time_when_stopped = run.world_now().unwrap();
+    run.apply("tick:5.0");
+    assert_eq!(run.world_now().unwrap(), time_when_stopped, "sticky stop blocks subsequent steps");
+}
