@@ -736,23 +736,34 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
             Gap::NotPorted,
         )?;
     }
-    // 15, Off: the protection timer (lane IMPL-LINKS-3-4-TAIL), then dry-run every pending write (shield pool,
-    // hit-region tracker and `pipeline.DamageSummary` with `FinalDamage` populated) before committing either stage
-    // (review r2 of #822, item 2).
+    // 15, Off: plan the protection timer (lane IMPL-STAGE15-AND-DIALOG-TEMPLATES), dry-run every pending write
+    // (shield pool, hit-region tracker, protection timer, and `pipeline.DamageSummary` with `FinalDamage` populated)
+    // before committing any stage or drawing RNG (review r2 of #822, item 2).
     if vm.parity == ParityMode::Off {
-        if let Some(v) = victim
+        let prot_before = damage;
+        let prot_plan = if let Some(v) = victim
             && protection_applies(vm, v, instigator)?
         {
-            let before = damage;
-            damage = crate::shield_stage::protection(vm, v, damage, health, max_health)?;
-            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(before - damage));
-        }
+            let plan = crate::shield_stage::plan_protection(vm, v, damage, health, max_health)?;
+            if plan.start.is_none() {
+                damage = plan.damage;
+                store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
+            } else {
+                store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(0.0));
+            }
+            Some(plan)
+        } else {
+            None
+        };
         store(vm, &mut summary, "FinalDamage", Value::Float(damage));
         if let Some(p) = &shield_plan {
             crate::shield_stage::check_commit(vm, p)?;
         }
         if let Some(p) = &cap_plan {
             crate::hit_region_cap::check_commit(vm, p)?;
+        }
+        if let Some(p) = &prot_plan {
+            crate::shield_stage::check_protection_commit(vm, p)?;
         }
         let pipe_class = vm.space.heap.get(pipeline)?.class;
         let sum_prop = vm
@@ -762,6 +773,11 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         vm.space
             .heap
             .check_write_in(&vm.space.classes, pipeline, ow_object::ids::PropAddr::scalar(sum_prop), &[], &summary)?;
+        if let Some(p) = &prot_plan {
+            damage = crate::shield_stage::commit_protection(vm, p)?;
+            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
+            store(vm, &mut summary, "FinalDamage", Value::Float(damage));
+        }
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
         }

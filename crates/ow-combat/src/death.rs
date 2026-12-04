@@ -453,17 +453,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             get(c.vm, me, "AwesomeLevel")?.map_or(0, |v| crate::hit::access::low_i32(integer(&v))),
         ))
     })?;
-    bind_fn(
-        vm,
-        "WillowGame.WillowAIPawn.GetGameStageForSpawnedInventory",
-        |c| {
-            let me = this(c, "GetGameStageForSpawnedInventory")?;
-            Ok(Value::Int(
-                get(c.vm, me, "GameStageForSpawnedInventory")?
-                    .map_or(0, |v| crate::hit::access::low_i32(integer(&v))),
-            ))
-        },
-    )?;
+    // Off binds all six `Get/SetGameStageForSpawnedInventory` keys in `crate::loot_gamestage` (zero shadow); Reference
+    // keeps its existing `WillowAIPawn` binding unchanged.
+    if vm.parity != ow_core::ParityMode::Off {
+        bind_fn(
+            vm,
+            "WillowGame.WillowAIPawn.GetGameStageForSpawnedInventory",
+            |c| {
+                let me = this(c, "GetGameStageForSpawnedInventory")?;
+                Ok(Value::Int(
+                    get(c.vm, me, "GameStageForSpawnedInventory")?
+                        .map_or(0, |v| crate::hit::access::low_i32(integer(&v))),
+                ))
+            },
+        )?;
+    }
     // GetItemTossVelocity, Off: NotYet before any draw (toss module documentation).
     toss::register(vm)
 }

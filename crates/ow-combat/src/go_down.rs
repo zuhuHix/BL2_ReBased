@@ -81,7 +81,7 @@ pub const UNRESOLVED: [&str; 9] = [
 ];
 
 /// The natives answered `NotRead` with a fixed text, and that text's record.
-pub const NOT_READ: [(&str, &str, &str); 6] = [
+pub const NOT_READ: [(&str, &str, &str); 5] = [
     (
         "WillowGame.StatusEffectsComponent.ClearAllStatusEffects",
         "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager step",
@@ -92,11 +92,6 @@ pub const NOT_READ: [(&str, &str, &str); 6] = [
     ("Engine.Actor.SetLocation", "Actor.SetLocation: not read", RECORD_RESPAWN),
     ("Engine.Actor.SetRotation", "Actor.SetRotation: not read", RECORD_RESPAWN),
     ("WillowGame.WillowGameInfo.ResetAI", "WillowGameInfo.ResetAI: the per-entry conditions and the AI resets", RECORD_DOWN),
-    (
-        "WillowGame.WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent",
-        "WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent: the template event's contents",
-        RECORD_DIALOG,
-    ),
 ];
 
 /// The events that end in the shared statistics submit routine (NATIVE_MISSION_TEXT_LIST.md section 5): answered
@@ -127,6 +122,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::links5_13_14::register(vm)?;
     // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER: the four protection-timer natives (NATIVE_DOWN_TIMERS.md).
     crate::protection_timer::register(vm)?;
+    // Lane IMPL-STAGE15-AND-DIALOG-TEMPLATES: dialog template events & pawn loot game stage (#833).
+    crate::dialog_templates::register(vm)?;
+    crate::loot_gamestage::register(vm)?;
     crate::links1314::register(vm)?;
     // The lazy creation of `GetCombatMusicManager` before `bcyl_tail`'s read (lane IMPL-COMBAT-MUSIC-AND-AFTER).
     crate::combat_music::register(vm)?;

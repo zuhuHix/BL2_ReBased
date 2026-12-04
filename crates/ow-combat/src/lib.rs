@@ -24,6 +24,8 @@ pub mod shield_stage;
 pub mod links34_tail;
 pub mod links5_13_14;
 pub mod protection_timer;
+pub mod dialog_templates;
+pub mod loot_gamestage;
 pub mod links1314;
 pub mod loot;
 pub mod maya9;
