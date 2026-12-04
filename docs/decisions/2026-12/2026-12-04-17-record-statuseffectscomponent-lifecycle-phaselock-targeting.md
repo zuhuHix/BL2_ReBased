@@ -49,15 +49,16 @@ Record the clean-room analysis and proposed `ParityMode::Off` implementer contra
   the verification note). On `WillowAIPawn`, the `bInjured` and auto-aim override fields sit past a `MapProperty` and
   are fitted by layout order (`UNVERIFIED` in game).
 - **Hub rulings recorded (2026-12-04, `ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game):**
-  1. **Approved (status-effect presentation stand-ins in Off):** extend `2026-12-04-05` and `2026-12-04-13`'s explicit
+  1. **Approved (status-effect presentation stand-ins in Off):** extend `2026-12-04-05` and `2026-12-04-13` (PR #835,
+     not yet on main; `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` for event-41 `None` instigator)'s explicit
      headless Off presentation stand-in (logged as harness input) to `GetEmitterForSocketRegion`,
      `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, and `UpdateAudio` /
      `StartEffectSound` / `StopEffectSound` (while still clearing `bUpdateAudio = false`, and keeping
      `BehaviorBase.RunBehaviors`, non-empty `ActiveEmitters` teardown, and inter-actor spreading as typed `NotRead`).
-  2. **Approved (headless `ITargetable` bounds in Off):** `ow-combat`'s Off headless harness may populate `Mesh.Bounds`
-     (`Origin` / `SphereRadius`) or `AutoAimRangeOverride` as an explicit logged harness input for Phaselock targeting
-     when `Mesh == None`, while keeping the unread static socket `FName` lookup refused (`NotRead`) whenever both
-     `Mesh` and `BodyClass` are non-None.
+  2. **Approved (headless `ITargetable` bounds in Off):** when `Mesh == None`, the Off headless harness may attach a
+     logged synthetic stand-in mesh with `Mesh.Bounds` (note: making `Mesh` non-None, so set any `AutoAimRangeOverride`
+     first) or, on `WillowAIPawn`, set `bOverrideAutoAimRange` / `AutoAimRangeOverride`, while keeping the unread
+     static socket `FName` lookup refused (`NotRead`) whenever both `Mesh` and `BodyClass` are non-None.
 - **No code changed**, so no runtime test or measured gate baseline moved.
 - **Pre-review hygiene (#839):** rebased onto `origin/main` (`418bc9673`), stripped the exact byte-displacement string
   from the verification note and this decision, explicitly labeled fitted `WillowAIPawn` fields `UNVERIFIED`, and

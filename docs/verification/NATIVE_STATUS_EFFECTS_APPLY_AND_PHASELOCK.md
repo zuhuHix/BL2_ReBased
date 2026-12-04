@@ -159,7 +159,8 @@ script callers; `StatusEffectsComponent.RollChanceForStatusEffect` has no other 
        `OngoingEffects[type].TotalDamageDealtToShields` and `DamageSummary.FinalDamage` to
        `OngoingEffects[type].TotalDamageDealtToHealth`, and releases the pipeline;
      - if `Owner` became None/died or `bStatusEffectsCleared` became true during `TakeDamage` (for example, lethal DoT
-       triggering `ClearAllStatusEffects`), aborts the tick loop immediately;
+       triggering `ClearAllStatusEffects`), returns immediately from `StatusEffectsComponent::Tick` (skipping the rest
+       of the loop, step 5 `LastPrimaryStatusEffect`, and step 6 `UpdateAudio`);
      - subtracts `0.33` from `AccumulatedTime`.
    - **Spreading:** when `bCanSpread` is true and `SpreadTimeInterval > 0.0001`, adds `DeltaTime` to
      `AccumulatedSpreadTime`. When it exceeds `SpreadTimeInterval`, subtracts `SpreadTimeInterval`, increments
@@ -177,7 +178,8 @@ script callers; `StatusEffectsComponent.RollChanceForStatusEffect` has no other 
        when `Owner` is a `Pawn` whose `Controller` is a `WillowPlayerController` with a non-None `GetSkillManager()`,
        invokes `SkillEffectManager.NotifySkillEvent(41, OwnerWPC, OwnerWPC, None, None, StatusEffectDefinition)`
        (event 41 = `StatusEffectTypeEnd`; **note:** natural expiration passes `OwnerWPC` as both `EventInstigator` and
-       `EventRecipient`, whereas `ClearAllStatusEffects` passes `EventInstigator = None`);
+       `EventRecipient`, whereas `ClearAllStatusEffects` passes `EventInstigator = None`, per
+       `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md`, decision `2026-12-04-13` (PR #835, not yet on main));
      - if no remaining entry targets that `HitRegion`, marks the region emitter for a `2.0 s` fadeout.
 5. **`LastPrimaryStatusEffect` priority / selection:** after the loop, sets `new_primary = None` when
    `ActiveStatusEffects` is empty, else **`ActiveStatusEffects.Last().StatusEffectDefinition`** (the highest-index,
@@ -223,10 +225,9 @@ order past `MapProperty` and remain `UNVERIFIED` in the running game.
 | 4 | Auto-aim target radius (float) | `Mesh.Bounds.SphereRadius` when `Mesh` is non-None, else `0.0` | when `bOverrideAutoAimRange` is true, returns `AutoAimRangeOverride`; otherwise `Mesh.Bounds.SphereRadius` when `Mesh` is non-None, else `0.0` |
 | 5 | LOS aim point (world position for visibility trace) | `Pawn` / `GearboxPawn`: `Actor.Location + (0, 0, BaseEyeHeight)`. `WillowPawn` / `WillowPlayerPawn`: when `Mesh` and `BodyClass` are both non-None, queries `Mesh.GetSocketWorldLocationAndRotation` for a static cached socket `FName` (unread global `FName`) and returns that socket's world position if found; otherwise falls back to `Actor.Location + (0, 0, BaseEyeHeight)` | inherits `WillowPawn`'s body unchanged (socket lookup when `Mesh` and `BodyClass` are both non-None; fallback `Actor.Location + (0, 0, BaseEyeHeight)`) |
 
-**Angular-radius formula confirmation.** In the candidate scorer, the radius returned by step 4 is combined as
-`0.5 * ((radius * RadiusMultiplier) / depth) / tan(FOV * 0.5 * pi / 180)` and then doubled before comparing against
-the screen-space offset `s`, giving `rT = (radius * RadiusMultiplier) / (depth * tan(FOV / 2))`, matching
-`NATIVE_PHASELOCK_TARGETING.md` section 3 step 3.
+**Angular-radius formula confirmation.** The candidate scorer compares screen-space offset `s` against the angular
+target radius `rT = radius * RadiusMultiplier / (depth * tan(FOV/2))`, matching `NATIVE_PHASELOCK_TARGETING.md` section
+3 step 3.
 
 **`ITargetable.CanReceiveStatusEffects` (cross-check).** `GearboxPawn`, `WillowPawn`, and `WillowPlayerPawn` share one
 body that forwards to a sibling `ITargetable` status-capability check; `WillowAIPawn` adds a guard that checks its
@@ -276,11 +277,11 @@ continuing to refuse any unknown future subclass.
 - **Script `ApplyStatusEffect` and `UpdateRegionData`:** execute the shipped UnrealScript bytecode once the native
   helpers it calls are wired.
   - Under settled hub ruling `2026-12-04-17` (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in
-    game; extending `2026-12-04-05` and `2026-12-04-13`'s explicit headless Off presentation stand-in):
-    `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, and
-    `UpdateAudio` / `StartEffectSound` / `StopEffectSound` may no-op and log as harness presentation stand-ins when
-    enabled (still clearing `bUpdateAudio = false`), keeping typed `NotRead`/`NotPorted` when the headless presentation
-    setting is off.
+    game; extending `2026-12-04-05` and `2026-12-04-13` (PR #835, not yet on main)'s explicit headless Off presentation
+    stand-in): `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`,
+    `UpdateBodyConsumptionPercent`, and `UpdateAudio` / `StartEffectSound` / `StopEffectSound` may no-op and log as
+    harness presentation stand-ins when enabled (still clearing `bUpdateAudio = false`), keeping typed
+    `NotRead`/`NotPorted` when the headless presentation setting is off.
   - Keep `BehaviorBase.RunBehaviors` (`OnDurationBegin`, `OnApplication`, `OnDurationEnd`), non-empty `ActiveEmitters`
     actor teardown, and `AddDenStat` / `RemoveDenStat` on non-empty dens explicit or `NotRead` until ported.
 - **Native `StatusEffectsComponent::Tick` (Off only):**
@@ -290,10 +291,10 @@ continuing to refuse any unknown future subclass.
     on an unsupported target class.
   - Commit applies the exact section 2.4 order: once-per-type `OngoingEffects[type].Duration += DeltaTime`, clear
     `bStatusEffectsCleared = false`, per-entry clamped `step_dt`, 0.33 s / expiration DoT `TakeDamage` with
-    `bCanApplyStatusEffects` saved/cleared/restored, `OngoingEffects[type]` shield and health accumulation, abort on
-    owner death or `bStatusEffectsCleared`, natural expiration (`OnStatusEffectEnd`, `OnDurationEnd`, removal,
-    last-of-type `RemoveDenStat` and `NotifySkillEvent(41, OwnerWPC, OwnerWPC, ...)`), `LastPrimaryStatusEffect` tail
-    update, and `bUpdateAudio` dispatch.
+    `bCanApplyStatusEffects` saved/cleared/restored, `OngoingEffects[type]` shield and health accumulation, immediate
+    return from `Tick` (skipping steps 5 and 6) on owner death or `bStatusEffectsCleared`, natural expiration
+    (`OnStatusEffectEnd`, `OnDurationEnd`, removal, last-of-type `RemoveDenStat` and `NotifySkillEvent(41, OwnerWPC,
+    OwnerWPC, ...)`), `LastPrimaryStatusEffect` tail update, and `bUpdateAudio` dispatch.
 
 ### 5.2 Phaselock targeting (`IsAliveAndWell` and `ITargetable`, Off only)
 
@@ -310,9 +311,10 @@ continuing to refuse any unknown future subclass.
   - Auto-aim center and radius: implement `WillowAIPawn`'s `bOverrideAutoAimOrigin` / `AutoAimOriginOverride` (rotated
     by `Actor.Rotation` plus `Actor.Location`) and `bOverrideAutoAimRange` / `AutoAimRangeOverride` overrides first;
     otherwise read `Mesh.Bounds.Origin` / `Mesh.Bounds.SphereRadius` when `Mesh` is non-None, else `Actor.Location` /
-    `0.0`. Under settled hub ruling `2026-12-04-17` (Off only, `Reference` unchanged, UNVERIFIED), `ow-combat`'s Off
-    headless harness may populate `Mesh.Bounds` (`Origin` / `SphereRadius`) or `AutoAimRangeOverride` as an explicit
-    logged harness input when `Mesh == None`.
+    `0.0`. Under settled hub ruling `2026-12-04-17` (Off only, `Reference` unchanged, UNVERIFIED), when `Mesh == None`,
+    the Off headless harness may attach a logged synthetic stand-in mesh with `Mesh.Bounds` (note: making `Mesh`
+    non-None, so set any `AutoAimRangeOverride` first) or, on `WillowAIPawn`, set `bOverrideAutoAimRange` /
+    `AutoAimRangeOverride`.
   - LOS aim point: on `Pawn` / `GearboxPawn`, return `Actor.Location + (0, 0, BaseEyeHeight)`. On `WillowPawn` /
     `WillowPlayerPawn` / `WillowAIPawn`, return `Actor.Location + (0, 0, BaseEyeHeight)` directly when either `Mesh` or
     `BodyClass` is None; refuse `NotRead` when both `Mesh` and `BodyClass` are non-None until the static cached socket
@@ -344,8 +346,10 @@ continuing to refuse any unknown future subclass.
      `AccumulatedTime`;
    - final partial tick fires on expiration with clamped `step_dt`, removes the entry, and on last-of-type expiration
      fires `NotifySkillEvent(41, OwnerWPC, OwnerWPC, ...)` (verifying `EventInstigator == OwnerWPC`, distinct from
-     `ClearAllStatusEffects`'s `None`);
-   - lethal DoT calling `ClearAllStatusEffects` sets `bStatusEffectsCleared = true` and aborts the tick loop cleanly;
+     `ClearAllStatusEffects`'s `None` in `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md`);
+   - lethal DoT calling `ClearAllStatusEffects` sets `bStatusEffectsCleared = true` and returns immediately from
+     `StatusEffectsComponent::Tick` (skipping remaining entries, step 5 `LastPrimaryStatusEffect`, and step 6
+     `UpdateAudio`);
    - `LastPrimaryStatusEffect` updates to the new tail (or `None` when empty) and calls `ReactToPrimaryStatusEffect`
      only on change.
 4. **`Pawn.IsAliveAndWell`:** returns true iff `bDeleteMe`, `bIsInjured`, and `bIsDead` are all false across `Pawn`,
@@ -381,15 +385,16 @@ continuing to refuse any unknown future subclass.
 
 1. **Settled hub ruling 1 (headless status-effect presentation stand-ins in Off, decision `2026-12-04-17`):** approved
    (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game) extending `2026-12-04-05` and
-   `2026-12-04-13`'s explicit headless Off presentation stand-in (logged as harness input) to
-   `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, and
+   `2026-12-04-13` (PR #835, not yet on main)'s explicit headless Off presentation stand-in (logged as harness input)
+   to `GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`, and
    `UpdateAudio` / `StartEffectSound` / `StopEffectSound` (while still clearing `bUpdateAudio = false`, and keeping
    `BehaviorBase.RunBehaviors`, non-empty `ActiveEmitters` teardown, and inter-actor spreading as typed `NotRead`).
 2. **Settled hub ruling 2 (headless `ITargetable` bounds in Off, decision `2026-12-04-17`):** approved
-   (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game): `ow-combat`'s Off headless harness
-   may populate `Mesh.Bounds` (`Origin` / `SphereRadius`) or `AutoAimRangeOverride` as an explicit logged harness input
-   for Phaselock targeting when `Mesh == None`, while keeping the unread static socket `FName` lookup refused
-   (`NotRead`) whenever both `Mesh` and `BodyClass` are non-None.
+   (`ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game): when `Mesh == None`, the Off
+   headless harness may attach a logged synthetic stand-in mesh with `Mesh.Bounds` (note: making `Mesh` non-None, so
+   set any `AutoAimRangeOverride` first) or, on `WillowAIPawn`, set `bOverrideAutoAimRange` / `AutoAimRangeOverride`,
+   while keeping the unread static socket `FName` lookup refused (`NotRead`) whenever both `Mesh` and `BodyClass` are
+   non-None.
 3. **Unread items left intentionally out of scope:** the static cached socket `FName` global read by `WillowPawn`'s
    LOS aim point when `Mesh` and `BodyClass` are both non-None; `Vehicle` virtual auto-aim checks when
    `DrivenVehicle` is non-None; inter-actor status spreading (`SpreadCap` / `SpreadRadius` neighbor walk); and

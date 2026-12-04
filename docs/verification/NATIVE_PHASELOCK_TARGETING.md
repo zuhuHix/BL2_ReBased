@@ -165,6 +165,8 @@ frame times and seeded at the end of the lift, reproduces its height over 435 fr
 
 ## What was not read
 
-The `ITargetable` radius and aim-point implementations on `WillowAIPawn`; the weapon check before a lock is taken; the
-candidate list's `TargetSet` filter; `Pawn.IsAliveAndWell`'s body; who calls the activation constraint check (script
-`ActivateSkill` is the expected caller); the cooldown pool's native update.
+The `ITargetable` radius and aim-point implementations on `WillowAIPawn` (read since:
+NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md §3.1–3.2); the weapon check before a lock is taken; the candidate list's
+`TargetSet` filter; `Pawn.IsAliveAndWell`'s body (read since: NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md §3.1–3.2);
+who calls the activation constraint check (script `ActivateSkill` is the expected caller); the cooldown pool's native
+update.
