@@ -1,7 +1,7 @@
 ## 2026-12-04: Actor.SetLocation, PlayUIAkEvent, and non-empty ClearAllStatusEffects (Off)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-SETLOCATION-AND-PLAYUIAKEVENT, stacked on
-`origin/fix/rust-reset-ai-and-clear-den-stats` (`b37d76b`). Clean room: implemented strictly from
+`origin/fix/rust-reset-ai-and-clear-den-stats` (`40c04c9`). Clean room: implemented strictly from
 `docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` (#831 §§3, 5; decision `2026-12-04-09`) and
 `docs/verification/NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` (#835 §2; decision `2026-12-04-13`). This lane did
 not read the executable or `local/analysis/`. No real-game session was run. **Every rule here is UNVERIFIED in the
@@ -44,12 +44,13 @@ running game.** `ParityMode::Reference` stays completely unchanged.
       `OwnerTarget.ReactToPrimaryStatusEffect(None)` when bound/scripted (marking mid-commit `NotYet` with
       `after_partial_writes`), or refuses with typed `NotRead` (`IStatusEffectTarget.ReactToPrimaryStatusEffect`) before
       any write when unread/unbound.
-- **Tests (synthetic fixtures):** expanded `crates/ow-combat/src/bleed_natives_tests.rs` and updated
-  `crates/ow-combat/src/reset_ai_tests.rs` covering all three items (no-geometry vs held-geometry/blocked
-  `Actor.SetLocation`, non-empty `Touching`, `PlayUIAkEvent` with unloaded `AkEvent`, non-empty `ActiveStatusEffects` /
-  `ActiveEffectSounds` / `LastPrimaryStatusEffect` / `OwnerTarget` vs non-empty `ActiveEmitters` `NotRead`, and
-  Reference unchanged).
-- **Verified:** automated workspace build and tests, `tests/crate_edges_test.py`, `tools/leak_gate.py`, and
-  `tools/decisions_index.py` (counts in the lane hand-back).
+- **Tests (synthetic fixtures):** 15 synthetic unit tests in `crates/ow-combat/src/bleed_natives_tests.rs` (including
+  production `go_down::register` wiring without shadowing) and updated `crates/ow-combat/src/reset_ai_tests.rs` (16
+  tests) covering all three items (no-geometry vs held-geometry/blocked `Actor.SetLocation`, non-empty `Touching`,
+  `PlayUIAkEvent` with unloaded `AkEvent`, non-empty `ActiveStatusEffects` / `ActiveEffectSounds` /
+  `LastPrimaryStatusEffect` / `OwnerTarget` vs non-empty `ActiveEmitters` `NotRead`, and Reference unchanged).
+- **Verified:** `cargo build --workspace -j 8` (0 warnings), `cargo test --workspace -j 8 --no-fail-fast` (4,258 passed,
+  0 failed, 59 ignored), `python tests/crate_edges_test.py` (19/19 OK), `tools/leak_gate.py` (0 errors, 0 warnings), and
+  `tools/decisions_index.py --check --baseline origin/fix/rust-reset-ai-and-clear-den-stats` (OK).
 - **Not verified:** everything in the running game.
 - **Sensitive files:** none.

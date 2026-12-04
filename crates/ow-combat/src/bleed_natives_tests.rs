@@ -180,6 +180,10 @@ fn counters(vm: &Vm) -> (u64, u64, u64, u64) {
 }
 
 fn fx(mode: ParityMode) -> Fx {
+    fx_with(mode, register)
+}
+
+fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let dir = std::env::temp_dir().join(format!(
         "ow-combat-bleed-natives-{}-{}",
         std::process::id(),
@@ -617,7 +621,7 @@ fn fx(mode: ParityMode) -> Fx {
     let f_play_ui_pc = def_native(&mut vm, PLAY_UI_AK_EVENT_PC, base_wpc, &[("Event", o.clone(), 0)], None);
     let f_play_ui_pawn = def_native(&mut vm, PLAY_UI_AK_EVENT_PAWN, base_wpp, &[("Event", o, 0)], None);
 
-    register(&mut vm).unwrap();
+    reg(&mut vm).unwrap();
 
     Fx {
         vm,
@@ -1899,4 +1903,48 @@ fn clear_all_status_effects_nonempty_sounds_behaviors_skill_events_den_stats_and
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(counters(&x.vm), before);
+}
+
+/// Production registration (`go_down::register`, without calling `bleed_natives::register` directly) wires
+/// `Actor.SetLocation`, `WillowPlayerController.PlayUIAkEvent`, `WillowPlayerPawn.PlayUIAkEvent`, and non-empty
+/// `StatusEffectsComponent.ClearAllStatusEffects` without shadowing.
+#[test]
+fn go_down_register_wires_set_location_play_ui_ak_event_and_clear_status_without_shadow() {
+    let mut x = fx_with(ParityMode::Off, crate::go_down::register);
+
+    // 1. Actor.SetLocation on non-colliding movable actor commits through `go_down::register`.
+    let a = make(&mut x.vm, x.willow_player_pawn, "ProdLocActor");
+    set(&mut x.vm, a, "bMovable", Value::Bool(true)).unwrap();
+    let dest = vec_val(x.vector_sid, 12.0, -4.0, 8.0);
+    let r = x.vm.call(x.f_set_loc, Some(a), vec![dest.clone()]).unwrap();
+    assert_eq!(r.ret, Value::Bool(true));
+    assert_eq!(get(&mut x.vm, a, "Location").unwrap(), Some(dest));
+    assert_eq!(get(&mut x.vm, a, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+
+    // 2. PlayUIAkEvent (PC and Pawn) refuse NotPorted when HeadlessPresentation is off and log when enabled.
+    let wpc = make(&mut x.vm, x.willow_player_controller, "ProdWPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "ProdPawn");
+    let ak = make(&mut x.vm, x.ak_event_cls, "ProdAk");
+    set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(ak))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert!(matches!(
+        x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(ak))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    enable_headless_presentation(&mut x.vm).unwrap();
+    x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(ak))]).unwrap();
+    x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(ak))]).unwrap();
+
+    // 3. Non-empty ClearAllStatusEffects clears ActiveStatusEffects and sets bStatusEffectsCleared through `go_down::register`.
+    let comp = make(&mut x.vm, x.status_comp, "ProdSC");
+    let def = make(&mut x.vm, x.status_effect_def, "ProdFire");
+    set(&mut x.vm, def, "StatusEffectType", Value::Byte(1)).unwrap();
+    let row = Value::structure(x.active_effect_sid, vec![Value::Object(Some(def))]);
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![row])).unwrap();
+    x.vm.call(x.f_clear_status, Some(comp), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, comp, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
+    assert_eq!(get(&mut x.vm, comp, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
 }
