@@ -1,4 +1,4 @@
-//! Owner: lane IMPL-RECENT-DAMAGE-SHIELD (decision 2026-12-04-NNN). `Engine.DamageTypeDefinition.RecordRecentDamage`
+//! Owner: lane IMPL-RECENT-DAMAGE-SHIELD (decision 2026-12-04-12). `Engine.DamageTypeDefinition.RecordRecentDamage`
 //! and the shield-stage `RecentDamage` / `Controller.NotifyRecentDamage` helpers in `ParityMode::Off`. AI-assisted
 //! (Antigravity / Gemini 4 Neon).
 //!
