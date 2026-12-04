@@ -142,8 +142,9 @@ body was not re-read here. So the answer on link 9 is **the target pawn**, as th
 
 **Refusals once the walk starts are terminal** (the hub's ruling, the GetValue precedent: `ow-combat`'s
 `hit/attribute.rs`, decision 2026-11-19-58). The preflight cannot see everything a resolver does:
-- `SkillAttributeContextResolver`, `DesignerAttributeContextResolver`(`ByName`) and `InventoryAttributeContextResolver`
-  run installed script;
+- `DesignerAttributeContextResolver`(`ByName`) and `InventoryAttributeContextResolver` run installed script
+  (`SkillAttributeContextResolver` was corrected on 2026-12-04 to a native C++ override — zero UnrealScript functions
+  in `WillowGame.upk` — see [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) section 3.1);
 - `BalancedActor` and `EquippedInventory` call `find_class` (a class-code load);
 - `ResourcePool` loads;
 - a resolver can answer an unloaded handle, which the next resolver then reads;

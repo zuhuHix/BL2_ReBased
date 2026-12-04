@@ -440,6 +440,11 @@ Currency, Random, AmmoDropWeight and Constraint are now read in
   first, then min (section 9); the one remaining unread piece (`ComputedModifierValue`) is native and not script-assigned.
 - **PHASELOCK_STOCK_DATA ("`(base + PreAdd) * (1 + Scale) + PostAdd` is UNVERIFIED")**: the engine rule is the one read here;
   still not confirmed in game.
+- **NATIVE_ATTRIBUTES section 5 (`SkillAttributeContextResolver` labeled script-only, corrected 2026-12-04):**
+  `WillowGame.SkillAttributeContextResolver` declares zero UnrealScript functions in `WillowGame.upk` and overrides
+  context resolution natively in C++ (non-`Controller` passthrough, else `SkillEffectManager` lookup by
+  `AssociatedSkill` or `AssociatedSkillPathName.PathComponentNames[5]`; see
+  [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) section 3.1, UNVERIFIED).
 
 ## Open
 - Whether `ObjectPropertyAttributeValueResolver`'s property lookup walks superclasses (the data relies on inherited properties

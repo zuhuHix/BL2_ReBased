@@ -16,16 +16,38 @@ alone.
 | Item | Native / class | Key finding | Confidence | Status |
 |---|---|---|---|---|
 | 1a | `WillowExperiencePipeline.CalculateExperiencePointsForKill` | Evaluates `GlobalsDefinition.BaseEnemyExperienceFormula` against `KilledPawn`; returns `0.0` for unoccupied `WillowVehicle` kills; multiplies by `VehicleVSCharacterExpModifier` when killer is in a vehicle and victim is not; then multiplies by `KillerWPC.ExpScaleForCriticalHitKills` (when `bCriticalHit`), first `IsChildOf` `DamageSource` match in `DamageTypeExpModifiers`, and first exact `TypeDefinition` match in `DamageTypeExpModifiers` | high | UNVERIFIED |
-| 1b | `WillowExperiencePipeline.AwardCombatExperienceToParty` | Indexes `GlobalsDefinition.ExpAwardWeights` by `EffectiveNumPlayers - 1` (`killer_share = (KillerExpBonus + ExpWeight) * TotalExpPoints`, `party_share = ExpWeight * TotalExpPoints`); per `GRI.PRIArray` `WillowPlayerController`, applies `ExpScaleByLevelDifference` via `IBalancedActor.GetGameStage()`, applies `BalanceModifierDefinition` combat multiplier (playthrough >= 2 or over-50 attenuation in PT0/PT1), truncates toward zero to 32-bit signed `int`, and calls `WPC.ExpEarn(awarded, EXPERIENCE_Combat, true)` | high | UNVERIFIED |
-| 1c | `WillowPlayerController.ExpEarn`, `ExperienceResourcePool`, `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `ExpLevelUp` | `ExpEarn` adds `Exp * type_scale * ExpAllPointsScale` to `ExperienceResourcePool.CurrentValue` clamped to `[0.0, cap]` (`cap = GetExpPointsRequiredForLevel(GetMaxExpLevel())`). On pool tick (`UpdatePool`), `ApplyExpPointsToExpLevel(false)` loops `while (float)PRI.ExpPointsNextLevelAt <= CurrentValue` (stopping at `ExpPointsNextLevelAt < 1` or `ExpLevel >= GetMaxExpLevel()`), calling script `ExpLevelUp` (increments `ExpLevel`, awards `GeneralSkillPointsPerLevelUp` and `SpecialistSkillPointsPerLevelUp`, calls `SetSecondWindReason(2)` and `OnExpLevelChange`) | high (pool and level loop), medium (two `WPC` guard fields by fit) | UNVERIFIED |
-| 2a | `SkillAttributeContextResolver.GetAttributeContext` | Native C++ virtual (NOT script-only): `None` returns `None`; non-`Controller` (or null `WorldInfo`) returns `Source` unchanged; `Controller` looks up `SkillEffectManager.GetActiveSkillForInstigator(Controller, AssociatedSkill)` (or `ByName` from `AssociatedSkillPathName` when `AssociatedSkill == None`), matching `Skill.Definition.ObjectName` regardless of `SkillState` | high | UNVERIFIED |
+| 1b | `WillowExperiencePipeline.AwardCombatExperienceToParty` | Delta over `NATIVE_COMBAT_GROUNDWORK.md` §5.2 & `COMBAT_KILL_XP.md`: indexes `ExpAwardWeights` by `EffectiveNumPlayers - 1`; scales by `ExpScaleByLevelDifference` via `IBalancedActor.GetExpLevel()` (matching Groundwork / 7 live kills); resolves `PlayThroughBasedBalanceModifiers` (populated at `PlaythroughToBalance - 1`, plain float multipliers for `pt > 1` or over-50 in PT0/PT1); truncates toward zero to 32-bit signed `int` and calls `WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1))` | high | UNVERIFIED (7 on-foot lower-level kills already verified in `COMBAT_KILL_XP.md`) |
+| 1c | `WillowPlayerController.ExpEarn`, `ExperienceResourcePool`, `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `ExpLevelUp` | Delta over `NATIVE_MISSION_SCRIPT_BRIDGE.md` & `NATIVE_PROGRESSION.md` §3: `ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` adds `Exp * type_scale * ExpAllPointsScale` clamped to `[0.0, cap]`; per-frame pool update runs `ApplyExpPointsToExpLevel(false)` (guards `WPC.PlayerClass != None`, `bSuppressCoopLevelUpDing` bit, snapshots `LastCurrentValue`/`LastMinValue`/`LastMaxValue` and clears `bCreatedAndNotModified` without writing `MaxValue`) calling script `ExpLevelUp` / `OnExpLevelChange` | high (pool and level loop), medium (two `WPC` guard fields fitted, `UNVERIFIED`) | UNVERIFIED |
+| 2a | `SkillAttributeContextResolver.GetAttributeContext` | Native C++ override (NOT script-only; declares zero UnrealScript functions in `WillowGame.upk`): `None` returns `None`; non-`Controller` (or null `WorldInfo`) returns `Source` unchanged; `Controller` looks up `SkillEffectManager.GetActiveSkillForInstigator(Controller, AssociatedSkill)` (or `ByName` from `AssociatedSkillPathName.PathComponentNames[5]` when `AssociatedSkill == None`), matching `Skill.Definition.ObjectName` regardless of `SkillState` | high | UNVERIFIED |
 | 2b | `WillowMindAttributeContextResolver.GetAttributeContext` | Native C++ virtual: `WillowMind` returns itself; ANY `Pawn` casts `Pawn.Controller` to `WillowMind` (differs from C++ oracle's `WillowAIPawn.MyWillowMind`); any other `Actor` recurses on `Actor.Owner`; else `None` | high | UNVERIFIED |
 | 2c | `StatusEffectChanceModifierResolver.GetAttributeContext` | Native C++ virtual: `None` returns `None`; `WillowGame.StatusEffectsComponent` returns itself; else queries `IStatusEffectTarget` and calls `GetStatusEffectsComponent()`; else `None` | high | UNVERIFIED |
 | 2d | `CurrentProficiencySkillAttributeContextResolver.GetAttributeContext` | Native C++ virtual: `None` returns `None`; non-`WillowPlayerController` (or null `WorldInfo` or `PlayerSkillTree`) returns `Source` unchanged; else scans `PlayerSkillTree.Skills` for first `SKILL_TYPE_Proficiency` (4) entry with grade > 0 and calls `SkillEffectManager.GetActiveSkillForInstigator` | high | UNVERIFIED |
 | 2e | Scripted Maya resolvers (`Designer*`, `AIComponent*`) | Disassembled script bodies confirm `DesignerAttributeContextResolver` (`ByName`), `AIComponentAttributeContextResolver` (`IAIInterface.GetAIComponent`), completing all 12 Maya resolver classes | high (script) | UNVERIFIED |
 | 3 | Maya evaluator gaps (`WeaponActionAvailable`, `HealthState`, `VehiclePassenger`, `PostureState`, `SkillExpression`) | Resolves every `NotRead` gap in `crates/ow-skills/src/action_skill.rs` and adds `PostureStateExpressionEvaluator` and `SkillExpressionEvaluator` (exact multi-flag OR, non-controller false, in-vehicle `WillowVehicle` driver vs `IsAttachedRiderSeat()` seat check, posture flags, and `ESS_Running`/`ESS_NotRunning` non-deactivated check) | high | UNVERIFIED |
 
-## 2. Kill XP, party distribution, and level-up (`NATIVE_DAMAGE_DEATH.md` open item)
+## 2. Kill XP, party distribution, and level-up (delta over existing XP records)
+
+**Reconciliation with existing records and code on `main`:** Kill XP and level-up are already partially documented and
+implemented in [NATIVE_COMBAT_GROUNDWORK.md](NATIVE_COMBAT_GROUNDWORK.md) section 5,
+[NATIVE_MISSION_SCRIPT_BRIDGE.md](NATIVE_MISSION_SCRIPT_BRIDGE.md) (`ExpEarn` and `ApplyExpPointsToExpLevel`),
+[NATIVE_PROGRESSION.md](NATIVE_PROGRESSION.md) section 3, [COMBAT_KILL_XP.md](COMBAT_KILL_XP.md) (which already
+live-matched 7 kills — 5 from L5b and 2 from L3 — for on-foot kills and lower-level differences `d = 1..4`),
+`src/combat_xp.cpp`, `crates/ow-balance/src/xp.rs`, `crates/ow-balance/src/playthrough.rs`, and
+`crates/ow-combat/src/xp.rs`.
+
+This section records the **native deltas** that close the open items in those records (and unblock extending
+`ow-balance` and `ow-combat` rather than rebuilding them):
+1. exact vehicle adjustment (`WillowVehicle` unoccupied zero-return; killer-in-vehicle `VehicleVSCharacterExpModifier`)
+   and exact `DamageTypeExpModifiers` matching (`DamageSource` `IsChildOf` + independent exact `TypeDefinition` match);
+2. confirmation that `AwardCombatExperienceToParty` uses `IBalancedActor.GetExpLevel()` (agreeing with
+   `NATIVE_COMBAT_GROUNDWORK.md` §5.2a and live-verified `COMBAT_KILL_XP.md:22`), and exact resolution of
+   `WillowGlobals.PlayThroughBasedBalanceModifiers` (populated at `PlaythroughToBalance - 1`, plain `FloatProperty`
+   multipliers, closing `crates/ow-balance/src/playthrough.rs`'s `NotRead` questions);
+3. exact `ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` reconciliation with
+   `NATIVE_MISSION_SCRIPT_BRIDGE.md:346`, plus the `ApplyExpPointsToExpLevel` guards (`WPC.PlayerClass`,
+   `WPC.bSuppressCoopLevelUpDing`), the pool snapshot tail (`LastCurrentValue` / `LastMinValue` / `LastMaxValue` and
+   `bCreatedAndNotModified`, confirming `MaxValue` is **not** written there), and the full script `ExpLevelUp` /
+   `OnExpLevelChange` chain (`SetSecondWindReason(2)`, `SetGameStage`, `OnLevelUp` / `OnLevelUpNaturally`).
 
 ### 2.1 Script entry: `WillowGameInfo.Killed` and `AwardCombatExperience`
 
@@ -96,45 +118,58 @@ WillowPlayerController KillerWPC, Actor KilledActor)`.
    - Picks `share = (WPC == KillerWPC) ? killer_share : party_share`.
    - **Level-difference multiplier (`GlobalsDefinition.ExpScaleByLevelDifference`):** queries `IBalancedActor` on both
      `WPC` and `KilledActor`. If both implement `IBalancedActor` and `GlobalsDefinition != None`:
-     - Reads `player_stage = WPC.GetGameStage()` and `enemy_stage = KilledActor.GetGameStage()`, and computes
-       `diff = abs(player_stage - enemy_stage)`.
+     - Calls **`IBalancedActor.GetExpLevel()`** on both sides (`player_level = WPC.GetExpLevel()`,
+       `enemy_level = KilledActor.GetExpLevel()`, agreeing with `NATIVE_COMBAT_GROUNDWORK.md` §5.2a and live-verified
+       `COMBAT_KILL_XP.md:22`; distinct from `IBalancedActor.GetGameStage()`, though `OnExpLevelChange` syncs the
+       player pawn's `GameStage` to `PRI.ExpLevel`), and computes `diff = abs(player_level - enemy_level)`.
      - If `diff > 0`: clamps `diff = min(diff, ExpScaleByLevelDifference.Length)` and indexes `i = diff - 1`:
-       - When `player_stage < enemy_stage` (higher-level enemy):
+       - When `player_level < enemy_level` (higher-level enemy):
          `share = ExpScaleByLevelDifference[i].HigherLevelEnemyExpScale * share`.
-       - When `player_stage > enemy_stage` (lower-level enemy):
+       - When `player_level > enemy_level` (lower-level enemy):
          `share = ExpScaleByLevelDifference[i].LowerLevelEnemyExpScale * share`.
      - If `diff == 0` or either side lacks `IBalancedActor`, `share` is unchanged.
-   - **Playthrough and over-level combat XP multiplier (`BalanceModifierDefinition`):**
-     - Reads `player_level = WPC.PlayerReplicationInfo.ExpLevel` (0 if `PlayerReplicationInfo` is not a
-       `WillowPlayerReplicationInfo`) and current playthrough index `pt` from `WillowGameReplicationInfo` (default 0).
-     - If `pt > 1` (Playthrough 3 / UVHM): loads `BalanceModifierDefinition` for `pt` and scans `BalanceModifiers`
-       **backward from the last element to index 0** for the first entry with `MinEffectiveLevel <= player_level`,
-       returning `entry.XPGainedFromCombatMultiplier` (or `1.0` if no entry matches).
-     - Else (`pt == 0` or `pt == 1`, Normal / TVHM): if `player_level >= 50` (base level cap `50`), reads
-       `BalanceModifierDefinition` at index `2` and returns
+   - **Playthrough and over-level combat XP multiplier (`BalanceModifierDefinition`; resolves
+     `crates/ow-balance/src/playthrough.rs` open questions):**
+     - **How `WillowGlobals.PlayThroughBasedBalanceModifiers` is populated and indexed:** when empty, the engine
+       allocates 4 slots (`0..=3`) and stores each `BalanceModifierDefinition` at index
+       **`PlaythroughToBalance - 1`** (1-based `PlaythroughToBalance`: Normal = `1` -> index `0`, TVHM = `2` -> index
+       `1`, UVHM = `3` -> index `2`). Lookups then index `PlayThroughBasedBalanceModifiers[pt]` by 0-based playthrough
+       index `pt` (default `0` when `WillowGameReplicationInfo` is absent). All multiplier fields below are plain
+       `FloatProperty` scalars/arrays, **not** `AttributeInitializationData`.
+     - Reads `player_level = WPC.PlayerReplicationInfo.ExpLevel` (`0` if `PlayerReplicationInfo` is not a
+       `WillowPlayerReplicationInfo`) and 0-based `pt` from `WillowGameReplicationInfo`.
+     - If `pt > 1` (Playthrough 3 / UVHM): fetches `PlayThroughBasedBalanceModifiers[pt]` and scans its
+       `BalanceModifiers` array **backward from the last element to index 0** for the first entry with
+       `MinEffectiveLevel <= player_level`, returning plain float `entry.XPGainedFromCombatMultiplier` (kind 1;
+       `XPGainedFromQuestsMultiplier` for kind 2), or `1.0` if no entry or definition exists.
+     - Else (`pt == 0` or `pt == 1`, Normal / TVHM): if `player_level >= 50` (constant base cap `50`), fetches
+       `PlayThroughBasedBalanceModifiers[2]` (Playthrough 3 / `PlaythroughToBalance == 3`) and returns plain float
        `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[pt]` (or `1.0` if missing); when `player_level < 50`,
        returns `1.0`.
-   - **Integer truncation:** computes `awarded = (float)(int)(playthrough_mult * share)` (truncating toward zero to a
-     signed 32-bit integer before passing as a float).
-   - **Award:** calls `WPC.ExpEarn(awarded, EXPERIENCE_Combat (1), bShowFeedback = true)`.
+   - **Integer truncation:** computes `awarded = (int)(playthrough_mult * share)` (truncating toward zero to a signed
+     32-bit `int`; passed as an integer, never a float, matching `NATIVE_COMBAT_GROUNDWORK.md` §5.2).
+   - **Award:** calls `WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1))` (matching
+     `NATIVE_COMBAT_GROUNDWORK.md:434` and `NATIVE_MISSION_SCRIPT_BRIDGE.md:346`).
    - **Telemetry:** if `KilledActor` implements `IBalancedActor`, records a Leviathan XP-source telemetry event
      (non-gameplay).
 
 ### 2.4 `WillowPlayerController.ExpEarn`, `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, and level-up
 
-1. **`WillowPlayerController.ExpEarn(int Exp, EExperienceType ExpType, bool bShowFeedback)` (native):**
+1. **`WillowPlayerController.ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` (native;
+   agrees with `NATIVE_MISSION_SCRIPT_BRIDGE.md:346`):**
    - Resolves `WPC.ExpPool` (`ResourcePoolReference`) and casts the resolved pool to `ExperienceResourcePool`. If
      missing, returns without action.
-   - Inside `ExperienceResourcePool::EarnExp(Exp, bShowFeedback, ExpType)`:
+   - Inside the experience pool's grant routine (taking `Exp`, `Source`, and `ExpType`; omitted `ExpType` defaults to
+     `EXPERIENCE_Generic (0)`, so mission turn-ins with `Source` 2 or 4 and omitted `ExpType` use `type_scale = 1.0`):
      - Selects `type_scale`: `ExpCombatPointsScale` when `ExpType == EXPERIENCE_Combat (1)`, `ExpMissionPointsScale`
        when `ExpType == EXPERIENCE_Mission (2)`, else `1.0` (`EXPERIENCE_Generic (0)` or other).
      - Computes `cap`: if the pool's `Owner` casts to `WillowPlayerController`, `cap =
-       (float)WPC.GetExpPointsRequiredForLevel(WPC.GetMaxExpLevel())`; else `INT_MAX` (`2147483647`).
+       (float)WPC.GetExpPointsRequiredForLevel(WPC.GetMaxExpLevel())`; else `2147483647`.
      - Only when `CurrentValue < cap`:
        - Computes `new_val = (float)Exp * type_scale * ExpAllPointsScale + CurrentValue`.
        - Clamps `new_val` to `[0.0, cap]`.
-       - If `new_val > CurrentValue`: records Leviathan XP telemetry with `(int)(new_val - CurrentValue)`, stores
-         `CurrentValue = new_val`, and updates `LastModifiedTime`.
+       - If `new_val > CurrentValue`: records Leviathan XP telemetry with `(WPC, Source, (int)(new_val -
+         CurrentValue))`, stores `CurrentValue = new_val`, and updates the pool's modified timestamp.
    - If `WPC` is a local player controller, calls the HUD/LCD XP bar display update helper.
 2. **`WillowPlayerController.GetExpPointsRequiredForLevel(int Level)` (native):**
    - Requires `WillowGlobals` and `GlobalsDefinition` (else returns `0`).
@@ -148,23 +183,29 @@ WillowPlayerController KillerWPC, Actor KilledActor)`.
 4. **`WillowPlayerController.GetExpPoints()` (native):**
    - Computes `cap = GetExpPointsRequiredForLevel(GetMaxExpLevel())`.
    - If `ExpPointsLoadedFromSavedGame > cap`, returns `ExpPointsLoadedFromSavedGame`; else returns
-     `min(cap, (int)ExpPool.CurrentValue)` (0 if `ExpPool` is unresolved).
-5. **Level-up trigger (`ExperienceResourcePool::UpdatePool` and `ApplyExpPointsToExpLevel(bool bCheated)`):**
-   - `ExperienceResourcePool` overrides `ResourcePool::UpdatePool(DeltaTime)`: runs base `ResourcePool::UpdatePool` and
-     then immediately calls `ApplyExpPointsToExpLevel(false)`.
+     `min(cap, (int)ExpPool.CurrentValue)` (`0` if `ExpPool` is unresolved).
+5. **Level-up trigger (experience pool per-frame update and `ApplyExpPointsToExpLevel(bool bCheated)`):**
+   - `ExperienceResourcePool` overrides the pool's per-frame update: it runs the base `ResourcePool` per-frame update
+     and then immediately calls `ApplyExpPointsToExpLevel(false)`.
    - `ApplyExpPointsToExpLevel(bool bCheated)` (native, script-callable):
      - Requires `Definition != None`, `Owner` casts to `WillowPlayerController` (`WPC`), `WPC.PlayerReplicationInfo`
-       casts to `WillowPlayerReplicationInfo` (`PRI`), and `WPC.PlayerClass != None` (fitted guard on `WPC`,
-       `UNVERIFIED`).
+       casts to `WillowPlayerReplicationInfo` (`PRI`), and `WPC.PlayerClass != None` (declared `PlayerClassDefinition`
+       property on `WillowPlayerController`; fitted, `UNVERIFIED`).
      - Initializes `did_level_up = false`.
      - If `(float)PRI.ExpPointsNextLevelAt <= CurrentValue`:
        - Loops while `(float)PRI.ExpPointsNextLevelAt <= CurrentValue`:
          - Breaks if `PRI.ExpPointsNextLevelAt < 1` or `PRI.ExpLevel >= WPC.GetMaxExpLevel()`.
          - Invokes script `WPC.ExpLevelUp(bCheated)`.
-         - If a suppress-level-up-count flag bit on `WPC` (fitted, `UNVERIFIED`) is clear, sets `did_level_up = true`.
-       - After the loop, if `did_level_up`: increments `PRI.LevelUpCount += 1`, triggers HUD/replication level-up
-         notification, refreshes `MaxValue`, and returns.
-     - Otherwise clears the suppress-level-up-count flag bit and refreshes `MaxValue`.
+         - If `WPC.bSuppressCoopLevelUpDing` (declared `BoolProperty` on `WillowPlayerController`; fitted,
+           `UNVERIFIED`) is clear, sets `did_level_up = true`.
+       - After the loop, if `did_level_up`: increments `PRI.LevelUpCount += 1`, triggers the unread HUD/replication
+         level-up notification helper, runs the pool snapshot tail below, and returns.
+     - Otherwise clears `WPC.bSuppressCoopLevelUpDing = false` and runs the pool snapshot tail.
+     - **Pool snapshot tail (does NOT write `MaxValue`):** if `ResourcePool.bCreatedAndNotModified` is true and
+       `abs(CurrentValue - LastCurrentValue) > 0.0001` (compared in double precision), clears
+       `bCreatedAndNotModified = false`; then unconditionally copies `LastCurrentValue = CurrentValue`,
+       `LastMinValue = MinValue`, and `LastMaxValue = MaxValue`. (Implementers must **not** invent a fallback
+       `MaxValue` formula or a synthetic `bSuppressLevelUpCount` property.)
 6. **Level-up script (`WillowPlayerController.ExpLevelUp` and `OnExpLevelChange`, `WillowGame.upk`):**
    - `ExpLevelUp(bool bCheated)`: if `PRI.ExpLevel < GetMaxExpLevel()`:
      - Increments `PRI.ExpLevel += 1`.
@@ -194,13 +235,20 @@ WillowPlayerController KillerWPC, Actor KilledActor)`.
 ## 3. Maya's unread `AttributeContextResolver` classes
 
 Across Maya's 31 tree skills (and the unread slots in `crates/ow-attr/src/context_resolvers/`), all native and scripted
-resolvers are now read. Every native `AttributeContextResolver` shares the same `execGetAttributeContext` virtual thunk
-calling its C++ `ResolveContext(Attribute, Source)` override; classes without a C++ override inherit the base virtual,
-which dispatches the script `GetAttributeContext(Attribute, Source)` event.
+resolvers are now read. Every native `AttributeContextResolver` subclass overrides context resolution directly in
+native code; subclasses without a native override inherit the base fallback, which dispatches the UnrealScript
+`GetAttributeContext(Attribute, Source)` event.
 
 ### 3.1 `WillowGame.SkillAttributeContextResolver` (native C++ override, NOT script-only)
 
-Corrects `NATIVE_ATTRIBUTES.md` section 5 (which labeled it script-only) and resolves `crates/ow-attr`'s `NotRead`:
+**Evidence and correction:** In `WillowGame.upk`, `WillowGame.SkillAttributeContextResolver` declares zero UnrealScript
+functions — only the two properties `AssociatedSkill` (`SkillDefinition`) and `AssociatedSkillPathName`
+(`Core.Object.NameBasedObjectPath`, holding `PathComponentNames[6]` and `IsSubobjectMask`). In the executable, its
+native class overrides context resolution directly with the C++ routine below (whereas script-only resolvers such as
+`DesignerAttributeContextResolver` inherit the base fallback and define UnrealScript `GetAttributeContext`). This
+corrects `NATIVE_ATTRIBUTES.md` section 5 and `NATIVE_RESOLVE_CONTEXT.md:145` (which labeled it script-only), aligns
+with `NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md` section 2.2's `Skill.Refresh` shortcut, and resolves
+`crates/ow-attr/src/context_resolvers/pending.rs:107`:
 
 1. If `Source == None`: returns `None`.
 2. Casts `Source` to `Engine.Controller` and fetches `WorldInfo`.
@@ -211,7 +259,8 @@ Corrects `NATIVE_ATTRIBUTES.md` section 5 (which labeled it script-only) and res
 5. Looks up the active skill for `Controller` on `SkillEffectManager`:
    - If `AssociatedSkill != None`: calls `SkillEffectManager.GetActiveSkillForInstigator(Controller, AssociatedSkill)`,
      which reads `AssociatedSkill.ObjectName` and delegates to `GetActiveSkillForInstigatorByName`.
-   - Else (`AssociatedSkill == None`): extracts the `FName` from `AssociatedSkillPathName` and calls
+   - Else (`AssociatedSkill == None`): reads the leaf `FName` from `AssociatedSkillPathName.PathComponentNames[5]` (the
+     sixth name slot of `Core.Object.NameBasedObjectPath`) and calls
      `SkillEffectManager.GetActiveSkillForInstigatorByName(Controller, Name)`.
    - `GetActiveSkillForInstigatorByName` scans `SkillEffectManager.ActiveSkills` from index `0` to `Length - 1` and
      returns the **first** non-None `Skill` whose `Definition != None`, `SkillInstigator == Controller`, and
@@ -266,9 +315,8 @@ Resolves `crates/ow-attr`'s `UNREAD` slot:
 
 ## 4. Maya `ExpressionEvaluator` gaps resolved
 
-All five `SkillConstraints` evaluator classes and the unread Maya behavior evaluators share the same `execEvaluate`
-virtual thunk calling each class's C++ `Evaluate(Object Context)` virtual. Every remaining `NotRead` gap in
-`crates/ow-skills/src/action_skill.rs` is now resolved:
+All five `SkillConstraints` evaluator classes and the unread Maya behavior evaluators implement native evaluation over
+their own constraint fields. Every remaining `NotRead` gap in `crates/ow-skills/src/action_skill.rs` is now resolved:
 
 ### 4.1 `WillowGame.WeaponActionAvailableExpressionEvaluator.Evaluate(Context)`
 
@@ -343,24 +391,38 @@ Fields: `Skill` (`SkillDefinition`), `SkillState` (`ESkillRunState`: `0 = ESS_Ru
 
 **`ParityMode::Reference` is unchanged** for all items.
 
-1. **Kill XP and level-up (`crates/ow-combat` / `crates/ow-world`, Off):**
-   - Implement `WillowExperiencePipeline.CalculateExperiencePointsForKill`, `AwardCombatExperienceToParty`,
-     `WillowPlayerController.ExpEarn`, `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `GetExpPoints`, and
-     `ExperienceResourcePool::ApplyExpPointsToExpLevel` per section 2.
-   - Base playthrough (`pt` 0 or 1, `player_level < 50`): `GetMaxExpLevel()` = `50` (when no level-cap DLC expansions
-     are installed) and playthrough combat multiplier = `1.0`. If `pt >= 2` or `player_level >= 50` and
-     `BalanceModifierDefinition` is absent, refuse `NotRead`.
+1. **Kill XP and level-up (extend existing `crates/ow-balance/src/xp.rs`, `crates/ow-balance/src/playthrough.rs`,
+   `crates/ow-combat/src/xp.rs`, and `crates/ow-world`, Off):**
+   - Extend the existing `WillowExperiencePipeline` / `ow-balance` bindings with section 2's deltas (unoccupied
+     `WillowVehicle` zero-return, `VehicleVSCharacterExpModifier`, independent `DamageSource` / `TypeDefinition`
+     matches in `DamageTypeExpModifiers`, and `PlayThroughBasedBalanceModifiers` lookup at `PlaythroughToBalance - 1`
+     when populated, refusing `NotRead` if unpopulated/unloaded for `pt >= 2` or `player_level >= 50`).
+   - Bind `WillowPlayerController.ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)`
+     (preserving `ExpType` defaulting to `EXPERIENCE_Generic (0)` for mission XP), `GetExpPointsRequiredForLevel`,
+     `GetMaxExpLevel` (`50` without DLC cap expansions), `GetExpPoints`, and
+     `ExperienceResourcePool.ApplyExpPointsToExpLevel` (checking declared `WPC.PlayerClass` and
+     `WPC.bSuppressCoopLevelUpDing`, updating `LastCurrentValue`/`LastMinValue`/`LastMaxValue` +
+     `bCreatedAndNotModified`, and never modifying `MaxValue` or inventing fields).
+   - Under settled hub ruling `2026-12-04-26` (extending `2026-12-04-05`'s explicit headless Off presentation stand-in,
+     section 7), Leviathan XP/points telemetry, HUD/LCD XP bar updates (`UpdateLcdExp`, `BroadcastLocalizedMessage`,
+     `ClientOnExpLevelChange`), the post-`LevelUpCount` replication/HUD notification helper, and
+     `SetNeedsUpdateOnlineGameSettings` may no-op and log as harness inputs when enabled, while keeping all XP math,
+     truncation, pool values, skill points, `SetSecondWindReason(2)`, `SetGameStage`, and level-up behaviors strict.
    - **Synthetic tests:** (a) on-foot kill with `BaseEnemyExperienceFormula`, `ExpAwardWeights[0]`, and
-     `ExpScaleByLevelDifference` higher/lower/equal level; (b) unoccupied `WillowVehicle` returns `0.0` XP; (c) player
-     in vehicle killing on-foot enemy applies `VehicleVSCharacterExpModifier`; (d) crit kill multiplies by
-     `ExpScaleForCriticalHitKills`, and `DamageTypeExpModifiers` matches `DamageSource` (`IsChildOf`) and
-     `TypeDefinition` (pointer equality) independently; (e) `AwardCombatExperienceToParty` truncates `(playthrough_mult
-     * share)` toward zero to `i32`, and `AwardCombatExperience` guards duplicate kills via `bAwardedExperienceForKill`;
-     (f) `ExpEarn` clamps `CurrentValue` to `[0.0, cap]` and `ApplyExpPointsToExpLevel` loops multi-level jumps,
-     calling `ExpLevelUp` (awarding skill points and `SetSecondWindReason(2)`) and updating `ExpPointsNextLevelAt`.
+     `ExpScaleByLevelDifference` higher/lower/equal level via `IBalancedActor.GetExpLevel()`; (b) unoccupied
+     `WillowVehicle` returns `0.0` XP; (c) player in vehicle killing on-foot enemy applies
+     `VehicleVSCharacterExpModifier`; (d) crit kill multiplies by `ExpScaleForCriticalHitKills`, and
+     `DamageTypeExpModifiers` matches `DamageSource` (`IsChildOf`) and `TypeDefinition` (pointer equality)
+     independently; (e) `AwardCombatExperienceToParty` truncates `(playthrough_mult * share)` toward zero to `i32`
+     (passed as int to `ExpEarn(awarded, 1, 1)`), and `AwardCombatExperience` guards duplicate kills via
+     `bAwardedExperienceForKill`; (f) `ExpEarn` clamps `CurrentValue` to `[0.0, cap]`, mission `ExpEarn(xp, 2)` with
+     omitted `ExpType` scales by `1.0` (`EXPERIENCE_Generic`), and `ApplyExpPointsToExpLevel` loops multi-level jumps
+     (updating `ExpLevel`, `GeneralSkillPoints`, `SetSecondWindReason(2)`, `ExpPointsNextLevelAt`, `LevelUpCount`,
+     `LastCurrentValue`/`LastMinValue`/`LastMaxValue`, and `bCreatedAndNotModified` without touching `MaxValue`).
 2. **Context resolvers (`crates/ow-attr/src/context_resolvers/`, Off):**
-   - **`SkillAttributeContextResolver`:** implement section 3.1 (non-`Controller` passthrough; `Controller` lookup via
-     `SkillEffectManager` by `AssociatedSkill` or `AssociatedSkillPathName`, matching `ObjectName` regardless of
+   - **`SkillAttributeContextResolver`** (replacing `crates/ow-attr/src/context_resolvers/pending.rs:107`'s `Skill`
+     `NotRead` stub): implement section 3.1 (non-`Controller` passthrough; `Controller` lookup via `SkillEffectManager`
+     by `AssociatedSkill` or `AssociatedSkillPathName.PathComponentNames[5]`, matching `ObjectName` regardless of
      `SkillState`).
    - **`WillowMindAttributeContextResolver`:** update Off to section 3.2 (`WillowMind` returns itself, `Pawn` casts
      `Pawn.Controller` to `WillowMind`, other `Actor` recurses on `Actor.Owner`). Keep `Reference` unchanged.
@@ -380,20 +442,27 @@ Fields: `Skill` (`SkillDefinition`), `SkillState` (`ESkillRunState`: `0 = ESS_Ru
      `SkillExpressionEvaluator` with `Active`, `Paused`, and `Deactivated` skills under both `ESS_Running` and
      `ESS_NotRunning`.
 
-## 6. Live bl-sdk confirmation checks (not yet run)
+## 6. Live bl-sdk confirmation checks (not yet run; unverified deltas only)
 
-1. **Kill XP:** kill a level-matched and a +/-2-level enemy with and without a crit; read `ExpPool.CurrentValue` before
-   and after to verify `BaseEnemyExperienceFormula`, `ExpScaleByLevelDifference`, `ExpScaleForCriticalHitKills`, and
-   integer truncation.
+Note: on-foot bullymong kill XP and lower-level differences (`d = 1..4`) are already confirmed across 7 live kills in
+[COMBAT_KILL_XP.md](COMBAT_KILL_XP.md). The checks below target only the remaining unverified deltas:
+
+1. **Kill XP deltas:** verify a crit kill (`ExpScaleForCriticalHitKills`), a higher-level enemy (`d > 0`
+   `HigherLevelEnemyExpScale`), a vehicle kill vs on-foot (`VehicleVSCharacterExpModifier`), an unoccupied
+   `WillowVehicle` kill (`0.0`), and a Playthrough 3 / level-50+ kill (`PlayThroughBasedBalanceModifiers` at
+   `PlaythroughToBalance - 1`), plus a mission turn-in `ExpEarn(xp, Source, omitted)` confirming `ExpType = Generic`.
 2. **Level-up loop:** award enough XP via `ExpEarn` to cross two levels in one call and confirm
-   `ApplyExpPointsToExpLevel` increments `ExpLevel` twice, awards both levels' `GeneralSkillPoints`, and updates
-   `ExpPointsNextLevelAt`.
-3. **Context resolvers:** inspect `SkillAttributeContextResolver` on Maya's `WillowPlayerController` vs a `Skill`
-   object, and `StatusEffectChanceModifierResolver` on a `WillowPawn` (`IStatusEffectTarget`).
+   `ApplyExpPointsToExpLevel` increments `ExpLevel` twice, awards both levels' `GeneralSkillPoints`, increments
+   `LevelUpCount` once (respecting `bSuppressCoopLevelUpDing`), snapshots `LastCurrentValue`/`LastMinValue`/
+   `LastMaxValue` without changing `MaxValue`, and updates `ExpPointsNextLevelAt`.
+3. **Context resolvers and `AssociatedSkillPathName`:** inspect `SkillAttributeContextResolver` on Maya's
+   `WillowPlayerController` vs a `Skill` object, specifically confirming `AssociatedSkill == None` lookup via
+   `AssociatedSkillPathName` (`NameBasedObjectPath.PathComponentNames[5]` vs whole-string `FName` or last segment after
+   `.`/`:` with unquoting); also check `StatusEffectChanceModifierResolver` on a `WillowPawn` (`IStatusEffectTarget`).
 4. **Evaluators:** evaluate `HealthStateExpressionEvaluator` with both `bHealthy` and `bInjured` true on an injured
    Maya, and `PostureStateExpressionEvaluator` while standing, crouched, injured, and sprinting.
 
-## 7. Open items and hub questions
+## 7. Settled hub ruling and open items
 
 1. **Hub ruling recorded (2026-12-04, `ParityMode::Off` only, `ParityMode::Reference` unchanged, UNVERIFIED in game):**
    approved extending `2026-12-04-05`'s explicit headless Off presentation stand-in to cover Leviathan telemetry
