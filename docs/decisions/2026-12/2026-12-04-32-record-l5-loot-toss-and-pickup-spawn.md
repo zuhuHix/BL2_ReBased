@@ -23,9 +23,8 @@ code, no dependency, and no bounds check changed.
     `WillowPlayerPawn` overrides it to return horizontal `(0, Yaw, 0)` where `Yaw` is `Controller.Rotation.Yaw` when
     `Controller` is non-None, else `RemoteViewYaw * 256`.
   - `WillowAIPawn.GetItemTossVelocity` uses `WillowAIPawn.GetClosestTossTarget()` (strictly closest non-None entry of
-    `ItemTossTargetActors`, ties to earlier index), confirms `ItemTossSpeed` (UNVERIFIED (fitted)), and returns the
-    zero vector `(0.0, 0.0, 0.0)` when
-    `(double)flight_time < 0.0001`.
+    `ItemTossTargetActors`, ties to earlier index), reads `ItemTossSpeed` (identified by layout fit, UNVERIFIED
+    (fitted)), and returns the zero vector `(0.0, 0.0, 0.0)` when `flight_time < 0.0001` (compared in double precision).
   - Traced `DropLootOnDeath` -> `DropFrom` -> `CreatePickup` -> `WillowPickup` setup end to end, reading
     `WillowLeviathanService.RecordItemSpawnedEventForAllPlayers` / `ForPlayer` (pure Leviathan telemetry),
     `WillowInventory.GetUniqueID` (`DefinitionData.UniqueId` on `WillowWeapon` / `WillowItem`), `RecentDropList.Add` /
@@ -43,3 +42,8 @@ code, no dependency, and no bounds check changed.
   - **R3:** allow `WillowPickup.InitializeRBPhysics` as a logged physics-layer no-op under `#574`'s existing
     pickup-at-rest headless setting (keeping `LayerAbsent` when off) for non-skeletal / no-`PhysicsAsset` `WillowItem`
     drops on L5.
+- **Review r1 (#854):** Rebased onto `origin/main` (`ee2fe65c1`); removed stale placeholder clause (`MED-1`), updated
+  `GATES.md` to "records approved Hub rulings R1-R3" (`MED-2`), changed `ItemTossSpeed` wording to "identified by layout
+  fit, UNVERIFIED (fitted)" without memory-position claims (`MED-3`), trimmed internal telemetry and overlay buffer
+  narration (`MED-4`), fixed a single strict finite-output Off rule for `ItemTossSpeed <= 0.0` / non-finite inputs with
+  matching test oracle (`MED-5`), and applied all eight phrasing/range/pointer cleanups.

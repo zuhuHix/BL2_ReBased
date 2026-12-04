@@ -65,15 +65,15 @@ docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe
 Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3
 (`WillowPawn.GetItemTossVelocity` reads `IWorldBody.GetWorldBodyRotation()`: `Actor.Rotation` on
 `Actor`/`Pawn`/`WillowPawn`/`WillowAIPawn`, horizontal `Controller.Rotation.Yaw` or `RemoteViewYaw * 256` on
-`WillowPlayerPawn`; `WillowAIPawn.GetItemTossVelocity` confirms `ItemTossSpeed` and returns the read-only zero vector
-`(0, 0, 0)` when flight time is below `0.0001`), traces the full L5 `DropLootOnDeath` -> `DropFrom` -> `CreatePickup`
--> `WillowPickup` setup path, reads 13 newly reached natives
+`WillowPlayerPawn`; `WillowAIPawn.GetItemTossVelocity` reads `ItemTossSpeed` (identified by layout fit, UNVERIFIED
+(fitted)) and returns the read-only zero vector `(0, 0, 0)` when flight time is below `0.0001`), traces the full L5
+`DropLootOnDeath` -> `DropFrom` -> `CreatePickup` -> `WillowPickup` setup path, reads 13 newly reached natives
 (`RecordItemSpawnedEventForAllPlayers`/`ForPlayer`, `GetUniqueID`, `RecentDropList.Add`/`Contains`,
 `GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `Actor.DetachComponent`, `ActorComponent.DetachFromAny`,
 `SkeletalMeshComponent.DetachComponent`, `PreRemoveNotify`, `NotifyWeaponBoneControl`,
-`SetViewDistanceScaleWeaponZoomFactor`, `WillowPickup.InitializeRBPhysics`, `DestroyPickupParticles`), and proposes
-Hub rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved. UNVERIFIED in
-game. Decision 2026-12-04-32.
+`SetViewDistanceScaleWeaponZoomFactor`, `WillowPickup.InitializeRBPhysics`, `DestroyPickupParticles`), and records
+approved Hub rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-32.
 
 **ANALYST-STATUS-EFFECTS-APPLY-AND-PHASELOCK-GAPS (2026-12-04, pc-hummer, docs only, on
 docs/native-status-effects-apply-and-phaselock-gaps from main 8bda5b94, rebased onto 0c70b77e):** AI-assisted

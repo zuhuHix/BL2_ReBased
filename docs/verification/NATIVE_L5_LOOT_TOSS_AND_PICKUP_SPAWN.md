@@ -1,8 +1,8 @@
 # Link 5 loot toss and pickup spawn: toss open question 3 and DropLootOnDeath to WillowPickup (2026-12-04)
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (decision `2026-12-04-32`,
-placeholder pending hub numbering). Analyst only (docs only, 0 production code edits): **a separate implementer lane
-codes from this note alone** (clean room).
+AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (decision `2026-12-04-32`).
+Analyst only (docs only, 0 production code edits): **a separate implementer lane codes from this note alone** (clean
+room).
 
 **Sources:**
 - **bl-sdk live reads:** none (no live session was granted);
@@ -44,7 +44,7 @@ toss.rs`), and the full drop-to-pickup path reaches several additional unread na
 | Area / Native | Kind | On L5 (`loot_drop_on_kill`) | Confidence | Status |
 |---|---|---|---|---|
 | `WillowPawn.GetItemTossVelocity` forward rotation `F` via `IWorldBody.GetWorldBodyRotation` (`Actor`/`Pawn`/`WillowPawn`/`WillowAIPawn` = `Actor.Rotation`; `WillowPlayerPawn` = horizontal `Controller.Rotation.Yaw` or `RemoteViewYaw * 256`) | native | yes (bullymong takes `Actor.Rotation`) | high | UNVERIFIED |
-| `WillowAIPawn.GetItemTossVelocity` (`ItemTossSpeed` property confirmed; zero-vector `(0, 0, 0)` fallback for flight time below 0.0001) and `WillowAIPawn.GetClosestTossTarget` | native | yes (empty `ItemTossTargetActors` falls through to `WillowPawn`) | high | UNVERIFIED |
+| `WillowAIPawn.GetItemTossVelocity` (`ItemTossSpeed` identified by layout fit, UNVERIFIED (fitted); zero-vector `(0, 0, 0)` fallback for flight time below 0.0001) and `WillowAIPawn.GetClosestTossTarget` | native | yes (empty `ItemTossTargetActors` falls through to `WillowPawn`) | high | UNVERIFIED |
 | `WillowLeviathanService.RecordItemSpawnedEventForAllPlayers` / `RecordItemSpawnedEventForPlayer` | native | yes (every dropped item) | high | UNVERIFIED |
 | `WillowInventory.GetUniqueID` (`WillowInventory` pure virtual; `WillowWeapon` / `WillowItem` return `DefinitionData.UniqueId`) | native | yes (when dead pawn has `InvManager`) | high | UNVERIFIED |
 | `RecentDropList.Add` / `Contains` (200-entry circular ring buffer `RecentDrops` + `NextIndex`) | native | yes (when `InvManager.RecentStuff` is non-None) | high | UNVERIFIED |
@@ -62,8 +62,8 @@ toss.rs`), and the full drop-to-pickup path reaches several additional unread na
 ## 2. Closing `NATIVE_LOOT_SPAWN.md` open question 3: `GetItemTossVelocity` and `GetClosestTossTarget`
 
 Both `WillowPawn.GetItemTossVelocity(optional bool)` and `WillowAIPawn.GetItemTossVelocity(optional bool)` share one
-exec wrapper that reads one optional boolean (`false` when omitted) and dispatches through `WillowPawn`'s virtual
-slot. `WillowPlayerPawn` inherits `WillowPawn`'s body; `WillowAIPawn` overrides it.
+exec wrapper that reads one optional boolean (`false` when omitted) and dispatches to the class's override.
+`WillowPlayerPawn` inherits `WillowPawn`'s body; `WillowAIPawn` overrides it.
 
 ### 2.1 Exact forward direction `F` in `WillowPawn.GetItemTossVelocity`
 
@@ -76,8 +76,8 @@ slot. `WillowPlayerPawn` inherits `WillowPawn`'s body; `WillowAIPawn` overrides 
 - **`WillowPlayerPawn`** overrides `IWorldBody.GetWorldBodyRotation()`:
   - `Pitch` is always `0` and `Roll` is always `0`;
   - when `Pawn.Controller` is non-None, `Yaw` is **`Controller.Rotation.Yaw`**;
-  - when `Pawn.Controller` is None, `Yaw` is **`RemoteViewYaw * 256`** (the unsigned byte `Pawn.RemoteViewYaw` shifted
-    left by 8 bits into 16-bit Unreal rotator units).
+  - when `Pawn.Controller` is None, `Yaw` is **`RemoteViewYaw * 256`** (the unsigned byte `Pawn.RemoteViewYaw` x 256,
+    at 65,536 units per turn).
 
 `GetItemTossVelocity` then converts that rotator's `Pitch` and `Yaw` into the unit forward vector
 `F = (cos(Pitch) * cos(Yaw), cos(Pitch) * sin(Yaw), sin(Pitch))`, ignoring `Roll` (using the engine's standard
@@ -111,35 +111,36 @@ horizontal `(cos(Yaw), sin(Yaw), 0)`. On `WillowAIPawn` (including the L5 bullym
      `WillowAIPawn` inherits `Actor`'s `IWorldBody.GetWorldBodyRotation()`, `F` comes from `Actor.Rotation`.
    - The stock regular bullymong has an empty `ItemTossTargetActors`, so link 5 takes this branch.
 3. **With a target (`Target = GetClosestTossTarget()`):**
-   - **`ItemTossSpeed` property identity confirmed (UNVERIFIED (fitted)).** Cross-checking against adjacent
-     `WillowAIPawn` fields (`GameStageForSpawnedInventory` and `ItemTossTargetActors`) confirms that the float divisor
-     read by `WillowAIPawn.GetItemTossVelocity` is `ItemTossSpeed`, directly preceding `ItemTossTargetActors`. It is a
-     plain scalar `FloatProperty`, not an attribute.
+   - **`ItemTossSpeed` identified by layout fit, UNVERIFIED (fitted).** The float divisor read by
+     `WillowAIPawn.GetItemTossVelocity` matches `ItemTossSpeed` by layout fit (a plain scalar `FloatProperty`, not an
+     attribute; remains `UNVERIFIED` in the running game).
    - **Gravity `g`:** `WorldInfo.WorldGravityZ` when `WorldInfo` is non-None, else `-500.0`.
    - **Flight time:** `dist = sqrt((pawn.x - target.x)^2 + (pawn.y - target.y)^2 + (pawn.z - target.z)^2)`,
      `t = dist / ItemTossSpeed` (single precision).
-   - **Fallback vector when `(double)t < 0.0001` (closing open question 3):** returns the engine's read-only zero
-     vector **`(0.0, 0.0, 0.0)`** (all three components zero, never modified).
-   - **Normal ballistic launch (`(double)t >= 0.0001`):**
+   - **Fallback vector when `t < 0.0001`, compared in double precision (closing open question 3):** returns the
+     engine's read-only zero vector **`(0.0, 0.0, 0.0)`** (all three components zero, never modified).
+   - **Normal ballistic launch (`t >= 0.0001`, compared in double precision):**
      - `dx = target.x - pawn.x`, `dy = target.y - pawn.y`, `dz = target.z - pawn.z`;
      - `inv_t = 1.0 / t`, `horiz_sq = dx*dx + dy*dy`, `horiz_speed = sqrt(horiz_sq) * inv_t`;
      - `(nx, ny)` = `(dx, dy)` normalized with UE3's safe-normal rule (`horiz_sq < 1e-8` gives `(0, 0)`, exact `1.0`
        kept unchanged, otherwise scaled by `1 / sqrt(horiz_sq)`);
      - returns `(nx * horiz_speed, ny * horiz_speed, (dz - 0.5 * g * t * t) * inv_t)`.
    - Draws **no** RNG and applies **no** 400-speed cap.
-   - **Edge cases:** if `ItemTossSpeed == 0.0` and `dist == 0.0`, `t` is `NaN` (`NaN < 0.0001` is false in IEEE 754); if
-     `ItemTossSpeed < 0.0` and `dist >= 0.0`, `t <= 0.0 < 0.0001` returns `(0, 0, 0)`. In Off preflight, validate that
-     `ItemTossSpeed` is a finite scalar float (and refuse non-finite values or `0.0` if the port requires finite output,
-     or follow IEEE semantics if `dist == 0` -> check `t < 0.0001` after guarding non-positive speed).
+   - **Edge cases and strict finite-output Off rule:** in native IEEE 754 arithmetic, `ItemTossSpeed == 0.0` produces
+     `t = NaN` (when `dist == 0.0`) or `t = +inf` (producing `NaN` in Z when `dist > 0.0`), while `ItemTossSpeed < 0.0`
+     with `dist >= 0.0` gives `t <= 0.0 < 0.0001` and returns `(0, 0, 0)`. To keep Off strictly finite (matching
+     `#858`), Off preflight refuses any non-finite `ItemTossSpeed`, location, or gravity and refuses
+     `ItemTossSpeed <= 0.0` with a script/data error before any draw or write.
 
 **Off preflight contract for `GetItemTossVelocity` / `GetClosestTossTarget`:**
 - Load-free and write-free before any RNG draw.
-- `WillowPawn` / `WillowAIPawn`: validate `Actor.Rotation` (3-float/int rotator), `Actor.Velocity` (vector); for
-  `WillowPlayerPawn`, validate `Pawn.Controller` (if non-None, must be resident and declare `Rotation`) and
+- `WillowPawn` / `WillowAIPawn`: validate `Actor.Rotation` (rotator, three int components), `Actor.Velocity` (vector);
+  for `WillowPlayerPawn`, validate `Pawn.Controller` (if non-None, must be resident and declare `Rotation`) and
   `Pawn.RemoteViewYaw` (byte). Refuse an unloaded `Controller` or unloaded non-None `ItemTossTargetActors` entry with
   typed `NotRead` before any draw.
-- For `WillowAIPawn` with a non-None target: validate `Location` on pawn and every non-None target, `ItemTossSpeed` as
-  scalar `FloatProperty`, and `WorldInfo` (if non-None, must be resident and declare `WorldGravityZ`).
+- For `WillowAIPawn` with a non-None target: validate finite `Location` on pawn and every non-None target, finite
+  `ItemTossSpeed > 0.0` as scalar `FloatProperty`, and `WorldInfo` (if non-None, must be resident and declare finite
+  `WorldGravityZ`).
 - On `WillowPawn` with `bFixed == false`, draw from the shared loot-pool C-runtime stream in the exact draw order
   recorded in `NATIVE_LOOT_SPAWN.md`.
 - `Reference` remains unchanged (unbound).
@@ -195,7 +196,7 @@ exact execution order:
   - only when `ZoomState != 0` (`ZST_NotZoomed`, default `0` on fresh loot): calls `SetZoomState(3)` (which can call
     `SetViewDistanceScaleWeaponZoomFactor(1.0)` when `ZoomState` transitions to `0`, section 4.7).
   - Then calls `Engine.Weapon.DropFrom`:
-    1. `if (!CanThrow()) return None;` (`bCanThrow && CanInventoryBeDroppedByOwner()`);
+    1. checks `CanThrow()` (`bCanThrow` and `CanInventoryBeDroppedByOwner()`), returning `None` if false;
     2. `GotoState('Inactive')`;
     3. `ForceEndFire()` (exits immediately when `InvManager == None`; if `InvManager != None`, loops
        `0..GetPendingFireLength()` testing `PendingFire(i)` — both are pure script on `Engine.InventoryManager`);
@@ -220,8 +221,8 @@ exact execution order:
 - **`Engine.WillowInventory.DropFrom`**:
   1. if `MissionDenyPickup()` (script: base returns `false`), calls `Destroy()` and returns `None`;
   2. calls `Pickup = CreatePickup(true, true, StartLocation)`:
-     1. `if (!CanInventoryBeDroppedByOwner()) return None;` (for an AI `Owner`, casting `Controller` or
-        `DrivenVehicle.Controller` to `PlayerController` yields `None`, so this returns `true`);
+     1. checks `CanInventoryBeDroppedByOwner()`, returning `None` if false (for an AI `Owner`, casting `Controller` or
+        `DrivenVehicle.Controller` to `PlayerController` yields `None`, so this check passes);
      2. sets `bForceNetUpdate = true`, `NetUpdateFrequency = 1.0`;
      3. **if `Instigator != None && Instigator.InvManager != None`**: calls
         `Instigator.InvManager.RemoveFromInventory(Self)` (with `bCanDrop` defaulting to `true`).
@@ -336,13 +337,11 @@ native hook exists in those behaviors.
   - `static native function RecordItemSpawnedEventForPlayer(WillowPlayerController WPC, byte EventType,`
     `WillowInventory Inv, name SourceResponsibleName, name SourceDefinitionName)`
 - **Reads:** its arguments only (if `Inv != None`, serializes an inventory descriptor string).
-- **Does:** allocates a temporary Leviathan telemetry record, stores `EventType`, the optional inventory descriptor,
-  and encoded representations of `SourceResponsibleName` and `SourceDefinitionName`, and submits the record (type 15)
-  to the online Leviathan telemetry service (`SubmitAll` walks the engine's online player-client array; `SubmitPlayer`
-  submits for the given player). Frees temporary buffers and returns.
+- **Does:** submits an item-spawned telemetry event for all online players (or for the given player in
+  `RecordItemSpawnedEventForPlayer`); no gameplay writes.
 - **Side effects:** pure online telemetry only. Writes **no** game object or VM field, draws **no** RNG, performs
   **no** package load.
-- **Proposed Off answer:** see Hub Ruling R1 (section 5). `Reference` unchanged.
+- **Off answer (approved ruling R1):** see section 5. `Reference` unchanged.
 
 ### 4.2 `WillowInventory.GetUniqueID`
 
@@ -364,14 +363,14 @@ native hook exists in those behaviors.
 - **Fields (`WillowGame.RecentDropList`):** fixed-size int array `RecentDrops[200]` and scalar `IntProperty`
   `NextIndex`.
 - **`Add(Id)`:**
-  1. If `Id != 0`, linearly scans all 200 entries of `RecentDrops[0..200]`; if any entry equals `Id`, returns
+  1. If `Id != 0`, linearly scans all 200 entries of `RecentDrops[0..=199]`; if any entry equals `Id`, returns
      immediately without writing or advancing `NextIndex`.
   2. Otherwise (including when `Id == 0`), writes `RecentDrops[NextIndex] = Id`, increments `NextIndex` by `1`, and if
      `NextIndex > 199` resets `NextIndex = 0`.
 - **`Contains(Id)`:**
   1. If `Id == 0`, returns `false` immediately (never matches zero entries).
-  2. Otherwise linearly scans `RecentDrops[0..200]`, returning `true` on the first match, else `false`.
-- **Off contract:** preflight checks `RecentDrops` (fixed array of 200 ints) and `NextIndex` (scalar int in `0..200`;
+  2. Otherwise linearly scans `RecentDrops[0..=199]`, returning `true` on the first match, else `false`.
+- **Off contract:** preflight checks `RecentDrops` (fixed array of 200 ints) and `NextIndex` (scalar int in `0..=199`;
   out-of-range index returns `VmError::Script`, never loosens bounds) before any write. Load-free, RNG-free.
   `Reference` unchanged.
 
@@ -470,12 +469,10 @@ native hook exists in those behaviors.
 
 - **`WillowWeapon.PreRemoveNotify(SkeletalMeshComponent Comp)`**:
   - If `Comp == None`: no-op.
-  - Otherwise constructs a zeroed notification payload tagged for component removal (`type = 5`, component = `Comp`)
-    and passes `(Comp.Owner, payload)` to the engine's material-effect / status-overlay manager, which clears any
-    active material overlays and viewport material offsets referencing `Comp` on `Comp.Owner` (and checks a render
-    shadow flag on `Comp`).
+  - Otherwise asks the material-overlay manager to clear active material overlays and viewport material offsets
+    referencing `Comp` on `Comp.Owner` (and checks a render shadow flag on `Comp`).
   - **Side effects:** visual/rendering overlay cleanup only; no gameplay state, no RNG, no package load.
-  - **Proposed Off answer:** see Hub Ruling R2 (section 5).
+  - **Off answer (approved ruling R2):** see section 5.
 - **`WillowWeapon.NotifyWeaponBoneControl(name BoneControlName, byte Action, optional byte Filter = -1)`**:
   - Walks `WillowWeapon.WeaponPartBoneControllers` in order. **When `WeaponPartBoneControllers` is empty, returns
     immediately with zero writes.**
@@ -492,7 +489,7 @@ native hook exists in those behaviors.
   rendering view-distance float (read only by the renderer's LOD/view-distance calculations).
 - **Side effects:** pure rendering LOD global write; no gameplay object write, no RNG, no load. Not reached on fresh
   L5 loot drops (`ZoomState == 0`), only if dropping an actively zoomed weapon.
-- **Proposed Off answer:** see Hub Ruling R2 (section 5).
+- **Off answer (approved ruling R2):** see section 5.
 
 ### 4.8 `WillowPickup.InitializeRBPhysics` and `WillowPickup.DestroyPickupParticles`
 
@@ -559,7 +556,10 @@ streams, and the name table unchanged.
      `None` entries.
    - Ballistic trajectory with `WorldInfo != None` (`WorldGravityZ`) and `WorldInfo == None` (`-500.0`): verifies exact
      horizontal and vertical velocity, 0 RNG draws, and no 400 cap.
-   - Flight time `t < 0.0001` (e.g. pawn at target location): returns exact `(0.0, 0.0, 0.0)`.
+   - Flight time `t < 0.0001` (compared in double precision, e.g. pawn at target location): returns exact
+     `(0.0, 0.0, 0.0)`.
+   - Non-finite `ItemTossSpeed` / `Location` / `WorldGravityZ` or `ItemTossSpeed <= 0.0` (including `0.0` with
+     `dist == 0` and `dist > 0`): refused with a script/data error before any writes or RNG draws.
    - Unloaded target actor or unloaded `WorldInfo`: returns typed `NotRead` with zero writes and zero draws.
 3. **`WillowLeviathanService.RecordItemSpawnedEventForAllPlayers` / `ForPlayer`:**
    - Under R1, succeeds with zero heap writes, zero loads, and zero RNG draws (both with `Inv = None` and non-None).
