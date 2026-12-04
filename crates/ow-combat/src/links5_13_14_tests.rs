@@ -51,8 +51,8 @@ fn fx_with(mode: ParityMode, melee: PropKind) -> Fx {
     let pc = vm.space.classes.define("Engine.PlayerController", Some(controller), vec![]).unwrap();
     let props = vec![
         decl(&mut vm, "AttackInjuredMeleeDamageModifier", melee),
-        decl(&mut vm, "TargetMinHealthDamageBoostPercent", PropKind::Float),
-        decl(&mut vm, "TargetOverMinHealthGunDamageMultiplier", PropKind::Float),
+        decl(&mut vm, "TargetMinHealthDamageBoostPercent", PropKind::FloatAttribute),
+        decl(&mut vm, "TargetOverMinHealthGunDamageMultiplier", PropKind::FloatAttribute),
     ];
     vm.space.classes.define("WillowGame.WillowPlayerController", Some(pc), props).unwrap();
     vm.space.classes.define("Test.NotAController", Some(actor), vec![]).unwrap();
@@ -73,13 +73,16 @@ fn fx_with(mode: ParityMode, melee: PropKind) -> Fx {
     let balance_state = vm.space.classes.define_struct("WillowGame.WillowPawn.BalanceState", None, props).unwrap();
     let props = vec![decl(&mut vm, "BalanceDefinitionState", PropKind::Struct(balance_state))];
     let willow_pawn = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn), props).unwrap();
-    vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(willow_pawn), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.WillowAIPawn", Some(willow_pawn), vec![]).unwrap();
+    let willow_player_pawn = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(willow_pawn), vec![]).unwrap();
     let props = vec![decl(&mut vm, "Grade", PropKind::Int), decl(&mut vm, "BalanceDefinition", o.clone())];
     let swapped = vm.space.classes.define_struct("Test.SwappedState", None, props).unwrap();
     let props = vec![decl(&mut vm, "BalanceDefinitionState", PropKind::Struct(swapped))];
-    vm.space.classes.define("Test.SwappedPawn", Some(pawn), props).unwrap();
-    let props = vec![decl(&mut vm, "BalanceDefinitionState", PropKind::Int), decl(&mut vm, "ObjectArchetype", PropKind::Int)];
-    vm.space.classes.define("Test.BadPawn", Some(object), props).unwrap();
+    vm.space.classes.define("Test.SwappedPawn", Some(willow_pawn), props).unwrap();
+    let props = vec![decl(&mut vm, "BalanceDefinitionState", PropKind::Int)];
+    vm.space.classes.define("Test.BadBalancePawn", Some(willow_pawn), props).unwrap();
+    let props = vec![decl(&mut vm, "ObjectArchetype", PropKind::Int)];
+    vm.space.classes.define("Test.BadPlayerPawn", Some(willow_player_pawn), props).unwrap();
     // The components and the manager.
     let props = vec![decl(&mut vm, "ActiveStatusEffects", PropKind::Array(Box::new(o.clone())))];
     vm.space.classes.define("WillowGame.StatusEffectsComponent", Some(object), props).unwrap();
@@ -89,6 +92,8 @@ fn fx_with(mode: ParityMode, melee: PropKind) -> Fx {
     vm.space.classes.define("WillowGame.SkillEffectManager", Some(object), props).unwrap();
     let props = vec![decl(&mut vm, "ActiveSkills", PropKind::Int)];
     vm.space.classes.define("Test.BadSkillManager", Some(object), props).unwrap();
+    let props = vec![decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(PropKind::Int)))];
+    vm.space.classes.define("Test.BadSkillElemManager", Some(object), props).unwrap();
     Fx { vm, balance_state }
 }
 
@@ -227,10 +232,11 @@ fn the_controller_pool_query_refuses_unloaded_and_mistyped_data() {
     let mut x = fx();
     let resource = x.make("Engine.ResourceDefinition");
     let player = x.make("WillowGame.WillowPlayerController");
-    // A mistyped ResourcePools: a data error.
+    // A mistyped ResourcePools: a data error, even when the map has no entry for this manager.
     let bad = x.make("Test.BadManager");
     x.set(player, "ResourcePoolManager", Value::Object(Some(bad)));
     script(controller_pool(&x.vm.space, Some(&x.vm.defs), |_| Some(0), player));
+    script(controller_pool(&x.vm.space, Some(&x.vm.defs), |_| None, player));
     // An unloaded manager: NotRead, nothing loaded.
     let lazy = x.lazy("Engine.ResourcePoolManager");
     x.set(player, "ResourcePoolManager", Value::Object(Some(lazy)));
@@ -272,7 +278,11 @@ fn the_installed_handlers_answer_the_attribute_world() {
     assert_eq!(x.vm.engine_query(EngineQuery::WorldController { index: 1 }, player).unwrap(), None);
     let resource = x.make("Engine.ResourceDefinition");
     assert_eq!(x.vm.engine_query(EngineQuery::ControllerPool { resource }, player).unwrap(), None, "no manager");
-    // A data error comes back through the attribute system as itself: a list entry that declares no NextController.
+    // Data errors come back through the attribute system as VmError::Script (both queries).
+    let bad = x.make("Test.BadManager");
+    x.set(player, "ResourcePoolManager", Value::Object(Some(bad)));
+    let e: VmError = x.vm.engine_query(EngineQuery::ControllerPool { resource }, player).unwrap_err().into();
+    assert!(matches!(e, VmError::Script { .. }), "{e:?}");
     let odd = x.make("Test.NotAController");
     x.set(info, "ControllerList", Value::Object(Some(odd)));
     let e: VmError = x.vm.engine_query(EngineQuery::WorldController { index: 1 }, player).unwrap_err().into();
@@ -336,8 +346,11 @@ fn a_player_instigator_gives_its_factors() {
 fn an_unloaded_or_mistyped_player_controller_is_refused() {
     let mut x = fx();
     let cold = x.lazy("WillowGame.WillowPlayerController");
+    let cold_mind = x.lazy("WillowGame.WillowMind");
     let before = x.marks();
     not_read(damage_instigator_wpc(&x.vm, Some(cold)));
+    // An unloaded AI controller is also NotRead, never loaded.
+    not_read(damage_instigator_wpc(&x.vm, Some(cold_mind)));
     assert_eq!(x.marks(), before, "nothing loaded (the class-code load counter included)");
     let mut bad = fx_with(ParityMode::Off, PropKind::Int);
     let player = bad.make("WillowGame.WillowPlayerController");
@@ -349,31 +362,40 @@ fn an_unloaded_or_mistyped_player_controller_is_refused() {
 #[test]
 fn the_identifier_is_the_balance_definition_s_or_the_archetype_s_name() {
     let mut x = fx();
-    let pawn = x.make("WillowGame.WillowPawn");
-    assert_eq!(balanced_actor_type_identifier(&x.vm, pawn, false).unwrap(), None, "no balance definition");
+    let pawn = x.make("WillowGame.WillowAIPawn");
+    assert_eq!(balanced_actor_type_identifier(&x.vm, pawn).unwrap(), None, "no balance definition");
     let definition = x.named("Core.Object", "Toy_Balance_Invented");
     let state = Value::structure(x.balance_state, vec![Value::Object(Some(definition)), Value::Int(3)]);
     x.set(pawn, "BalanceDefinitionState", state);
-    assert_eq!(balanced_actor_type_identifier(&x.vm, pawn, false).unwrap().as_deref(), Some("Toy_Balance_Invented"));
+    assert_eq!(balanced_actor_type_identifier(&x.vm, pawn).unwrap().as_deref(), Some("Toy_Balance_Invented"));
     // An unloaded definition whose name decides the answer: NotRead.
     let cold = x.lazy("Engine.ResourcePoolDefinition");
     let state = Value::structure(x.balance_state, vec![Value::Object(Some(cold)), Value::Int(3)]);
     x.set(pawn, "BalanceDefinitionState", state);
     let before = x.marks();
-    not_read(balanced_actor_type_identifier(&x.vm, pawn, false));
+    not_read(balanced_actor_type_identifier(&x.vm, pawn));
     assert_eq!(x.marks(), before);
-    // A player pawn: its archetype's name.
+    // A player pawn (dispatched dynamically by class): its archetype's name; an unloaded archetype is NotRead.
     let player = x.make("WillowGame.WillowPlayerPawn");
-    assert_eq!(balanced_actor_type_identifier(&x.vm, player, true).unwrap(), None);
+    assert_eq!(balanced_actor_type_identifier(&x.vm, player).unwrap(), None);
     let archetype = x.named("WillowGame.WillowPlayerPawn", "Toy_Archetype_Invented");
     x.set(player, "ObjectArchetype", Value::Object(Some(archetype)));
-    assert_eq!(balanced_actor_type_identifier(&x.vm, player, true).unwrap().as_deref(), Some("Toy_Archetype_Invented"));
+    assert_eq!(balanced_actor_type_identifier(&x.vm, player).unwrap().as_deref(), Some("Toy_Archetype_Invented"));
+    let cold_arch = x.lazy("WillowGame.WillowPlayerPawn");
+    x.set(player, "ObjectArchetype", Value::Object(Some(cold_arch)));
+    let before_arch = x.marks();
+    not_read(balanced_actor_type_identifier(&x.vm, player));
+    assert_eq!(x.marks(), before_arch);
+    // A class outside WillowPawn: NotRead.
+    let plain = x.make("Engine.Pawn");
+    assert_eq!(not_read(balanced_actor_type_identifier(&x.vm, plain)), IDENTIFIER_OTHER);
     // Mistyped declarations: data errors.
-    let bad = x.make("Test.BadPawn");
-    script(balanced_actor_type_identifier(&x.vm, bad, false));
-    script(balanced_actor_type_identifier(&x.vm, bad, true));
+    let bad_bal = x.make("Test.BadBalancePawn");
+    script(balanced_actor_type_identifier(&x.vm, bad_bal));
+    let bad_player = x.make("Test.BadPlayerPawn");
+    script(balanced_actor_type_identifier(&x.vm, bad_player));
     let swapped = x.make("Test.SwappedPawn");
-    script(balanced_actor_type_identifier(&x.vm, swapped, false));
+    script(balanced_actor_type_identifier(&x.vm, swapped));
 }
 
 // --- Test 4a: NotifySkillEvent and ResolveContext's prefix ----------------------------------------------------------
@@ -389,6 +411,8 @@ fn notify_skill_event_refuses_before_the_dirty_bit() {
     assert_eq!(x.marks(), before);
     let bad = x.make("Test.BadSkillManager");
     script(notify_skill_event(&x.vm, bad));
+    let bad_elem = x.make("Test.BadSkillElemManager");
+    script(notify_skill_event(&x.vm, bad_elem));
 }
 
 #[test]
