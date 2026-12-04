@@ -1344,8 +1344,10 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     set(vm, player, "MinimumHealthMaintainedByProtectionTimer", Value::Float(20.0));
     let ai = alloc(vm, "Engine.AIController");
     let plain_ctrl = alloc(vm, "Engine.Controller");
-    // Plain Controller (neither PlayerController nor AIController) does not trigger stage 15:
+    // Review r1 of #837 (NATIVE_STAGE15_ARM_AND_TECH_DEATH.md section 2.1): stage 15 checks !bIsPlayer and
+    // !(Pawn is Engine.Vehicle), so a controller with bIsPlayer == true bypasses stage 15.
     // GlobalAIDamageScale is 0.5 in Startup.upk, so 120 arriving becomes 60 and stays 60.
+    set(vm, plain_ctrl, "bIsPlayer", Value::Bool(true));
     let sum_plain = call_adjust(vm, pipeline, player, Some(plain_ctrl), 120.0).unwrap().ret;
     assert_eq!(crate::hit::access::field(vm, &sum_plain, "FinalDamage"), Some(Value::Float(60.0)));
     assert_eq!(crate::hit::access::field(vm, &sum_plain, "ProtectionTimerReduction"), Some(Value::Float(0.0)));
@@ -1423,7 +1425,8 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let byte2 = PropKind::Byte { enum_: None };
     let p = vec![decl(&mut vm2, "GeneratedEvents", objs2.clone())];
     let act2 = vm2.space.classes.define("Engine.Actor", Some(obj2), p).unwrap();
-    let ctrl2 = vm2.space.classes.define("Engine.Controller", Some(act2), vec![]).unwrap();
+    let ctrl2_props = vec![decl(&mut vm2, "bIsPlayer", PropKind::Bool), decl(&mut vm2, "Pawn", o2.clone())];
+    let ctrl2 = vm2.space.classes.define("Engine.Controller", Some(act2), ctrl2_props).unwrap();
     let ai2_cls = vm2.space.classes.define("Engine.AIController", Some(ctrl2), vec![]).unwrap();
     let ref_props = vec![
         decl(&mut vm2, "PoolManager", o2.clone()),
@@ -1616,7 +1619,8 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let _ = crate::hit::with_state(&vm2, |s| s.globals = Some(gdef2));
 
     let p2 = vm2.space.alloc(wplayer2, "Player", None, Origin::Runtime).unwrap();
-    set(&mut vm2, p2, "HealthVar", Value::Float(40.0));
+    // Pre-hit health 60 >= cutoff 50 (0.5 * 100) and post-hit 60 - 30 = 30 < 50 so stage 15 attempts to arm.
+    set(&mut vm2, p2, "HealthVar", Value::Float(60.0));
     set(&mut vm2, p2, "HealthMaxVar", Value::Float(100.0));
     let helper2 = vm2.space.alloc(helper2_cls, "Helper", None, Origin::Runtime).unwrap();
     set(&mut vm2, p2, "MyHitRegionHelper", Value::Object(Some(helper2)));
@@ -1630,7 +1634,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let mgr2 = vm2.space.alloc(mgr2_cls, "Mgr", None, Origin::Runtime).unwrap();
     let pool2 = vm2.space.alloc(pool2_cls, "Shield", None, Origin::Runtime).unwrap();
     set(&mut vm2, pool2, "PoolGUID", Value::Byte(2));
-    set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
+    // Empty shield pool (0.0) so incoming 30.0 reaches both stage 13 (HitRegionCap) and stage 15 (arm attempt from
+    // pre-hit health 60 >= cutoff 50 to post-hit 30 < 50 -> refuses with NON_POSITIVE_DURATION).
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(0.0));
     set(&mut vm2, pool2, "MaxValue", Value::Float(80.0));
     set(&mut vm2, pool2, "PoolIdleDelayStartTime", Value::Float(3.5));
     set(&mut vm2, pool2, "bIsAuthoritative", Value::Bool(true));
@@ -1672,13 +1678,13 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
         ),
         "{err2:?}"
     );
-    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0), "shield pool unchanged on stage-15 refusal");
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(0.0), "shield pool unchanged on stage-15 refusal");
     assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5), "shield pool idle time unchanged");
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
     assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
 
-    // Review r2 of #822, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`) fails the `check_write_in`
-    // preflight BEFORE `commit_cap` writes `HitRegionDamageList`.
+    // Review r2 of #822, item 2 + review r1 of #837, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`)
+    // now fails `check_stage_fields` (`VmError::Script`) BEFORE `reset_summary` or `commit_cap` writes anything.
     let mut bad_fd_props = Vec::new();
     for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
         let mut d = decl(&mut vm2, list, byte2.clone());
@@ -1715,9 +1721,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
             ],
         )
         .unwrap_err();
-    assert!(matches!(err_fd, VmError::Heap(ow_object::heap::HeapError::WrongKind { .. })), "{err_fd:?}");
+    assert!(matches!(err_fd, VmError::Script { ref message, .. } if message.contains("FinalDamage")), "{err_fd:?}");
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
-    assert!(list2.is_empty(), "tracker unchanged when DamageSummary FinalDamage check_write_in fails");
+    assert!(list2.is_empty(), "tracker unchanged when DamageSummary FinalDamage check_stage_fields fails");
 
     // Review r2 of #822, item 6: with ONLY `bIsProtectionTimerActive = true` on the valid pipeline, the exact same
     // supported shield/cap plan succeeds and commits `HitRegionDamageList` (while the zero-factor shield leaves
@@ -1739,7 +1745,7 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     .unwrap();
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
     assert_eq!(list2.len(), 1, "the cap plan commits once stage 15 succeeds");
-    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0));
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(0.0));
     assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5));
 }
 

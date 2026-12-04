@@ -39,7 +39,10 @@ fn fx_in(mode: ParityMode) -> Fx {
 
     let dmg_props = vec![decl(&mut vm, "DefaultTemplateGroup", o.clone())];
     let dlg_globals = vm.space.classes.define(DIALOG_GLOBALS_CLASS, Some(object), dmg_props).unwrap();
-    vm.space.classes.define(DIALOG_MANAGER_CLASS, Some(object), vec![]).unwrap();
+    // Give WillowDialogManager a declared slot so alloc_stand_in has short slots and residency rejects it as cold
+    // (review r1 of #837, item 4).
+    let mgr_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    vm.space.classes.define(DIALOG_MANAGER_CLASS, Some(object), mgr_props).unwrap();
     let gdef_props = vec![decl(&mut vm, "Dialog", o.clone())];
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), gdef_props).unwrap();
     let globals_props = vec![
@@ -218,23 +221,28 @@ fn live_dialog_manager_and_unloaded_objects_refuse_and_malformed_decls_are_scrip
     assert_eq!(not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))])), LIVE_DIALOG_MANAGER);
     assert_eq!(x.marks(), before);
 
-    // Non-resident globals, receiver, or TheDialogManager -> NotRead without loading.
+    // Non-resident globals, receiver, or TheDialogManager -> NotRead naming unloaded object (NOT LIVE_DIALOG_MANAGER).
     let cold_mgr = x.lazy(DIALOG_MANAGER_CLASS);
     x.set(globals, "TheDialogManager", Value::Object(Some(cold_mgr)));
     let before = x.marks();
-    not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
+    let msg = not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
+    assert!(msg.contains("an object the store has not loaded"), "expected residency refusal, got {msg}");
+    assert_ne!(msg, LIVE_DIALOG_MANAGER);
     assert_eq!(x.marks(), before);
 
     let cold_dlg = x.lazy(DIALOG_GLOBALS_CLASS);
     let before = x.marks();
-    not_read(x.vm.call(x.instance_fn, Some(cold_dlg), vec![Value::Object(Some(tag))]));
+    let msg = not_read(x.vm.call(x.instance_fn, Some(cold_dlg), vec![Value::Object(Some(tag))]));
+    assert!(msg.contains("an object the store has not loaded"), "expected residency refusal, got {msg}");
     assert_eq!(x.marks(), before);
 
     let cold_globals = x.lazy("WillowGame.WillowGlobals");
     q.borrow_mut().set_globals(cold_globals);
     let before = x.marks();
-    not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))]));
-    not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
+    let msg_s = not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))]));
+    let msg_i = not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
+    assert!(msg_s.contains("an object the store has not loaded"), "{msg_s}");
+    assert!(msg_i.contains("an object the store has not loaded"), "{msg_i}");
     assert_eq!(x.marks(), before);
 
     // Malformed declarations (array_dim > 1 or wrong kind) -> VmError::Script.
