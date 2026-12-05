@@ -529,6 +529,20 @@ impl<'a> NativeCall<'a> {
         }
     }
 
+    /// Whether out arguments `i` and `j` both carry script aliases where one is a strict ancestor of the other
+    /// (for example, a local array/struct and one of its elements/fields, where writing the ancestor would invalidate
+    /// the descendant before the second `set_out`). Equal locations (such as two outs aliasing the same scalar float)
+    /// and disjoint locations return `false`.
+    pub fn out_aliases_strictly_overlap(&self, i: usize, j: usize) -> bool {
+        match (self.args.get(i), self.args.get(j)) {
+            (Some(a), Some(b)) if a.out && b.out => match (&a.alias, &b.alias) {
+                (Some(a), Some(b)) => crate::interp::aliases_strictly_overlap(a, b),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether argument `i` exists and was supplied (C++ `NativeCall::has`).
     pub fn has(&self, i: usize) -> bool {
         self.args.get(i).is_some_and(|a| a.supplied)
@@ -1447,13 +1461,28 @@ impl Vm {
     }
 
     /// Whether [`Vm::call`] of `f` with `args` would be refused at the call's entry, without making the call or
-    /// changing anything: the same argument binding, and for a script function the same entry checks
-    /// (`interp::check_entry`, shared with the call). Lane FIX-RUN-BEHAVIORS, review r2 of #439: a walk checks
-    /// every call before it makes the first. A service borrow still held is the call's own first refusal
-    /// (`VmError::ServiceBorrowed`), checked here the same way (review r1 of #631, item 3).
+    /// changing anything: the same service-borrow check, argument binding, dispatch step-limit check, and dispatch
+    /// branch (`invoke()`'s native / host-override / bytecode checks, shared with the call). Lane FIX-RUN-BEHAVIORS,
+    /// review r2 of #439: a walk checks every call before it makes the first. A service borrow still held is the
+    /// call's own first refusal (`VmError::ServiceBorrowed`), checked here the same way (review r1 of #631, item 3).
     pub fn check_call(&self, f: FuncId, args: Vec<Value>) -> Result<(), VmError> {
         self.services.check_none_borrowed()?;
         let bound = self.bind_args(f, args)?;
+        // Match `call()` + `invoke()`'s `tick()` step check for the dispatch step itself.
+        let next_steps = if self.active_calls == 0 {
+            1
+        } else {
+            self.steps.saturating_add(1)
+        };
+        if next_steps > self.limits.step_limit {
+            return Err(VmError::StepLimit);
+        }
+        // Match `invoke()`: a script function with a host override (`binding.is_some()`) dispatches directly to
+        // `run_native` without requiring package bytecode or a script frame.
+        let function = &self.functions[f.index()];
+        if function.decl.native_key.is_none() && function.binding.is_some() {
+            return Ok(());
+        }
         crate::interp::check_entry(self, f, &bound)
     }
 
