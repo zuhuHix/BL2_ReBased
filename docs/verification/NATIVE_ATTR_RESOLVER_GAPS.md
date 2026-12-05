@@ -31,9 +31,9 @@ shields, class mods, grenade mods, skills, and Sanctuary combat:
 - **Native executable** (Ghidra 12.1.4 headless, read-only, under the machine lock):
   - `AttributeDefinitionBase` chain walks and all five value-resolver virtuals (get, get-base, add, remove, set-base) on
     each resolver class;
-  - `EquippedInventoryAttributeContextResolver.GetAttributeContext`, the `IBodyPawn` script execs on `WillowPawn` and
+  - `EquippedInventoryAttributeContextResolver.GetAttributeContext`, the `IBodyPawn` script native entry points on `WillowPawn` and
     `WillowVehicleBase`, and the `IBodyPawn` native interface tables of every native subclass in both hierarchies;
-  - `AttributeSlotEffectAttributeValueResolver` virtuals, `WillowInventory` slot execs and
+  - `AttributeSlotEffectAttributeValueResolver` virtuals, `WillowInventory` slot native entry points and
     `IAttributeSlotEffectProvider` interface methods, and `GetInventoryDefinition` across every native subclass of
     `WillowInventory`;
   - `ResourcePoolStateAttributeValueResolver` virtuals and `ResourcePool.IsResourcePoolInState` across `ResourcePool`
@@ -289,7 +289,7 @@ Every class across all three native `ITargetable` hierarchies (`Engine.Pawn`, `W
 | `WillowGame.AIPawnBalanceDefinition` | returns its `Champion` bool |
 | `WillowGame.VehicleBalanceDefinition` | returns its `Champion` bool (`UNVERIFIED` fitted layout match) |
 | `WillowGame.InteractiveObjectBalanceDefinition` | always `false` (shared return-zero stub) |
-| `Engine.BaseBalanceDefinition`, `WillowGame.InventoryBalanceDefinition`, `WillowGame.ItemBalanceDefinition`, `WillowGame.WeaponBalanceDefinition`, `WillowGame.ClassModBalanceDefinition`, `WillowGame.MissionWeaponBalanceDefinition` | base pure-virtual stub: logs `"Pure virtual not implemented (UBaseBalanceDefinition::DoesSpawnChampion)"` and returns `false` |
+| `Engine.BaseBalanceDefinition`, `WillowGame.InventoryBalanceDefinition`, `WillowGame.ItemBalanceDefinition`, `WillowGame.WeaponBalanceDefinition`, `WillowGame.ClassModBalanceDefinition`, `WillowGame.MissionWeaponBalanceDefinition` | base pure-virtual stub: logs the pure-virtual-not-implemented message for `BaseBalanceDefinition.DoesSpawnChampion` and returns `false` |
 
 ### 5.4 Proposed `ParityMode::Off` contract updates (`targetable.rs`)
 
