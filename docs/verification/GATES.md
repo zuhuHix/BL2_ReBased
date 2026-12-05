@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
+docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
+Gemini 4 Neon). Docs only: no code, no test and no measured number changed. Evidence for future Off implementation in
+[NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) (decision
+2026-12-04-13): `SkillEffectManager.NotifySkillEvent` matching-skill loop, `bAllowSkillActivation` guard, and FIFO
+empty-delegate `DeferredSkillActivationList` drain (plus `KillEvents` / `DamageEvents` filters),
+`StatusEffectsComponent.ClearAllStatusEffects` non-empty teardown and `ClearDenStats`,
+`WillowDialogManager.TriggerGroupEvent` (inherited from `GearboxDialogManager`), and `ActionSkillArchetype` expiry
+handshake in `Skill.Refresh`, `StartActiveSkillCooldown`, and the `WillowHUDGFxMovie.UpdateActionSkill` caller of
+`ActionSkillCooldownComplete`. UNVERIFIED in game.
+
 **ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE (2026-12-04, pc-hummer, on docs/native-dialog-template-and-loot-gamestage,
 base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
 measured number changed. Evidence for future Off implementation in
