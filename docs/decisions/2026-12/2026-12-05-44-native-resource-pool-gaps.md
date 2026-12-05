@@ -16,8 +16,9 @@ and `WillowPawn` helpers (`GetExpLevel`, `IsStaggered`, `DropCombatPerch`).
 ### Decision
 
 Record clean-room native behavioural specifications for all 16 behavioural `NotRead` gaps in
-`docs/verification/NATIVE_RESOURCE_POOL_GAPS.md`, leaving only the 6 VM loader/residency and internal service-wiring
-guards (`SHIELD_NOT_LOADED`, `IsStaggered` S1, `DropCombatPerch` D1, and `RESET_IDLE_TIMER` service wiring) unchanged:
+`docs/verification/NATIVE_RESOURCE_POOL_GAPS.md`, leaving 6 VM loader/residency and internal service-wiring guards
+(`SHIELD_NOT_LOADED`, `IsStaggered` S1 — with the slotless-receiver guard narrowed to the AI branch per §4.2,
+`DropCombatPerch` D1, and `RESET_IDLE_TIMER` service wiring):
 
 1. **Shared `ResourcePool` post-stamp hook across all 5 subclasses:** `ResetIdleTimer` and `SetCurrentValue` call the
    same virtual post-stamp hook (leaving timestamp writes to each caller). `ResourcePool`, `HealthResourcePool`,
@@ -29,8 +30,9 @@ guards (`SHIELD_NOT_LOADED`, `IsStaggered` S1, `DropCombatPerch` D1, and `RESET_
 2. **`ResourcePoolManager` and `ApplyCharacterClassStartingValues`:** `CreatePoolAtIndex` spawns a manager via
    `ensure_manager` when `Mgr` is `None` and `PoolDef` is non-`None` (writing back `out Mgr`); `DeletePool(Mgr, PoolRef)`
    checks residency lazily, resolves `PoolRef` through `PoolRef.PoolManager` to read `Resource`, preflights destination
-   checks, and deletes that `Resource`'s slot from `Mgr` via `delete_pool_at_index` (marking post-map-removal failures
-   in `ShutDown` `after_partial_writes`); all 6 `CreatePool` calls in `ApplyCharacterClassStartingValues` pass
+   checks, and deletes that `Resource`'s slot from `Mgr` via `delete_pool_at_index` (tracking the `PoolMaps` removal
+   explicitly inside `delete_pool_at_index` so any refusal in `ShutDown`, even before a heap write, carries
+   `after_partial_writes`); all 6 `CreatePool` calls in `ApplyCharacterClassStartingValues` pass
    `bReinitializeExistingPool = false` (returning an invalid reference on duplicate resources without altering the
    existing pool) and never refuse on non-authoritative or unspawned managers (`WillowPlayerController`'s tail is gated
    by `Role == ROLE_Authority`, firing `OnPlayerClassChange` with or without `PlayerClass`); missing
@@ -38,9 +40,11 @@ guards (`SHIELD_NOT_LOADED`, `IsStaggered` S1, `DropCombatPerch` D1, and `RESET_
 3. **`IResourcePoolProvider`, vehicle fallback, and `query_pool`:** across all 9 cooked packages, only `Controller`,
    `GameReplicationInfo`, and `WillowVehicleBase` (`WillowVehicle` owns a manager; `WillowVehicleBase` /
    `WillowWeaponPawn` return invalid) implement `IResourcePoolProvider`. `ResourcePoolAttributeContextResolver` and
-   `WeaponResourcePoolAttributeContextResolver` dispatch `Resource.ResourceContextResolver` generically without lazy
-   definition loads on refusal paths, return `None` for non-providers or non-creating misses, and refuse write-free with
-   `LayerAbsent` at the read-only creation boundary. `Controller.GetResourcePoolForResourceDefinition` (both preflight
+   `WeaponResourcePoolAttributeContextResolver` handle off-hand selection and load-free checks in the outer `ow-attr`
+   resolvers, dispatch `Resource.ResourceContextResolver` generically without lazy definition loads on refusal paths,
+   return `None` for non-providers, non-creating misses, or full 16-slot managers, refuse `NotRead` on unloaded
+   `DefaultResourcePoolDefinition` handles, and refuse write-free with `LayerAbsent` when entering a mutable manager or
+   pool creation boundary. `Controller.GetResourcePoolForResourceDefinition` (both preflight
    and runtime sites) falls back to `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only on a
    controller miss when `Pawn` is an `Engine.Vehicle` implementing `IResourcePoolProvider` (skipping `Pawn` whenever
    `Controller.ResourcePoolManager` is `None` with `bCreate` false or controller lookup already succeeds).
