@@ -2354,19 +2354,15 @@ fn destroy_is_not_yet_where_this_world_cannot_run_the_routine() {
 #[test]
 fn a_controller_is_the_cxx_stand_in_in_reference_and_generic_in_off() {
     run(|| {
-        // Off (decision 2026-11-19-92, review r1 of #472): an AI controller takes the generic routine, whose first
-        // refusal is the actor step's unread notification, before any write.
+        // Off (decisions 2026-11-19-92 & 2026-12-05-07): an AI controller with no/empty WillowGlobals managers takes
+        // the generic destroy routine cleanly, unlinking ControllerList and clearing NextController.
         let mut x = fx();
         let ctrl = x.spawn("Controller");
-        match destroy(&mut x.w.vm, ctrl).unwrap_err() {
-            VmError::NotYet(n) => {
-                assert_eq!(n.missing, Missing::NotRead);
-                assert_eq!(n.what, crate::actors::NOTIFICATION_NOT_READ);
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(field(&x.w.vm.space, ctrl, "bPendingDelete").unwrap(), Value::Bool(false));
-        assert!(x.w.actors().borrow().list().contains(&ctrl), "still listed");
+        assert!(destroy(&mut x.w.vm, ctrl).unwrap());
+        assert_eq!(field(&x.w.vm.space, ctrl, "bPendingDelete").unwrap(), Value::Bool(true));
+        assert_eq!(field(&x.w.vm.space, ctrl, "bDeleteMe").unwrap(), Value::Bool(true));
+        assert!(!x.w.actors().borrow().list().contains(&ctrl), "removed from actor list");
+        assert!(members(&x, crate::actors::WorldList::Controllers).is_empty());
 
         // Reference: the C++ stand-in, marked and true; no event, still listed; a second destroy is true.
         let mut x = fx_in(true, ParityMode::Reference);
@@ -3701,63 +3697,110 @@ fn a_spawn_links_controllers_and_pawns_newest_first() {
     });
 }
 
-/// The mind's destroy refuses with the note's first row, the actor step's notification, before any write (section 5.2,
-/// review r1 of #472), whatever its fields hold.
+/// With no `WillowGlobals` registered, a mind's destroy completes cleanly (unlinking `ControllerList` and destroying
+/// `InteractionProxy`); with a non-empty `ThePopulationMaster.OpportunityList`, it refuses write-free BEFORE
+/// `bPendingDelete` is written on either the mind or its proxy (decision `2026-12-05-07`).
 #[test]
 fn a_minds_destroy_answers_the_notifications_not_yet_before_any_write() {
     use crate::actors::WorldList::Controllers;
+    use ow_object::layout::{PropKind, PropertyDecl};
     run(|| {
         let mut x = fx();
+        let obj_c = x.class("Object");
+        let obj_p = PropKind::Object { class: obj_c };
+        let pm_c = x.w.vm.space.classes.define(
+            "GearboxFramework.PopulationMaster",
+            Some(obj_c),
+            vec![PropertyDecl::new(
+                x.w.vm.space.names.intern("OpportunityList"),
+                PropKind::Array(Box::new(obj_p.clone())),
+            )],
+        ).unwrap();
+        let wg_c = x.w.vm.space.classes.define(
+            "WillowGame.WillowGlobals",
+            Some(obj_c),
+            vec![PropertyDecl::new(x.w.vm.space.names.intern("ThePopulationMaster"), obj_p)],
+        ).unwrap();
+        let pm = x.w.vm.instantiate(pm_c, "PM_0").unwrap();
+        let tracker = x.w.vm.instantiate(obj_c, "Tracker_0").unwrap();
+        set_field(&mut x.w.vm.space, pm, "OpportunityList", Value::array(vec![Value::Object(Some(tracker))])).unwrap();
+        let wg = x.w.vm.instantiate(wg_c, "WG_0").unwrap();
+        set_field(&mut x.w.vm.space, wg, "ThePopulationMaster", Value::Object(Some(pm))).unwrap();
+        x.w.vm.service::<crate::query::WorldQuery>().unwrap().borrow_mut().set_globals(wg);
+
         let mind = x.spawn("WillowMind");
         let proxy = x.spawn("Probe");
         set_field(&mut x.w.vm.space, mind, "InteractionProxy", Value::Object(Some(proxy))).unwrap();
         match destroy(&mut x.w.vm, mind).unwrap_err() {
             VmError::NotYet(n) => {
                 assert_eq!(n.missing, Missing::NotRead);
-                assert_eq!(n.what, crate::actors::NOTIFICATION_NOT_READ, "no prefix: nothing written");
+                assert_eq!(n.what, crate::actors::POPULATION_MASTER_NOT_READ, "no prefix: nothing written");
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(field(&x.w.vm.space, mind, "bPendingDelete").unwrap(), Value::Bool(false));
         assert_eq!(field(&x.w.vm.space, proxy, "bPendingDelete").unwrap(), Value::Bool(false));
         assert_eq!(members(&x, Controllers), [mind]);
+
+        // Clearing OpportunityList makes the notification an exact no-op and lets destroy complete cleanly!
+        set_field(&mut x.w.vm.space, pm, "OpportunityList", Value::array(vec![])).unwrap();
+        assert!(destroy(&mut x.w.vm, mind).unwrap());
+        assert_eq!(field(&x.w.vm.space, mind, "bDeleteMe").unwrap(), Value::Bool(true));
+        assert_eq!(field(&x.w.vm.space, proxy, "bDeleteMe").unwrap(), Value::Bool(true));
+        assert!(members(&x, Controllers).is_empty());
     });
 }
 
-/// The rows after the notification, in order (section 5.2): the controller list, then the rule engine. And the
-/// world-drop step they lead to (section 5.4): the pool manager destroyed and cleared, the unlink with
-/// `NextController` None, then the interaction proxy destroyed (the field kept); a middle member's predecessor takes
-/// its link.
+/// The rows of a mind's destroy through `destroy()` directly (decisions `2026-11-19-92` and `2026-12-05-07`):
+/// an active `MyRuleEngine` refuses write-free (`RULE_ENGINE_ACTIVE_NOT_READ`), while an idle/None `MyRuleEngine`
+/// runs the full world-drop step: pool manager destroyed and cleared, `ControllerList` unlinked with `NextController`
+/// cleared, `MyRuleEngine` cleared, and `InteractionProxy` destroyed (field kept).
 #[test]
 fn the_minds_later_rows_and_its_world_drop_step() {
     use crate::actors::WorldList::Controllers;
-    use crate::actors::{plan_controller_rows, world_drop};
+    use ow_object::layout::{PropKind, PropertyDecl};
     run(|| {
         let mut x = fx();
+        let obj_c = x.class("Object");
+        let obj_p = PropKind::Object { class: obj_c };
+        let re_c = x.w.vm.space.classes.define(
+            "GearboxFramework.RuleEngine",
+            Some(obj_c),
+            vec![
+                PropertyDecl::new(x.w.vm.space.names.intern("RunningRules"), PropKind::Array(Box::new(obj_p.clone()))),
+                PropertyDecl::new(x.w.vm.space.names.intern("TheAIFactory"), obj_p.clone()),
+                PropertyDecl::new(x.w.vm.space.names.intern("CurRuleSet"), obj_p.clone()),
+                PropertyDecl::new(x.w.vm.space.names.intern("RuleSetStack"), PropKind::Array(Box::new(obj_p))),
+            ],
+        ).unwrap();
         let first = x.spawn("Controller");
         let mind = x.spawn("WillowMind");
         let last = x.spawn("Controller");
-        let (pool, proxy, engine) = (x.spawn("Probe"), x.spawn("Probe"), x.spawn("Probe"));
+        let (pool, proxy) = (x.spawn("Probe"), x.spawn("Probe"));
+        let engine = x.w.vm.instantiate(re_c, "RuleEngine_0").unwrap();
+        let rule = x.w.vm.instantiate(obj_c, "Rule_0").unwrap();
+        set_field(&mut x.w.vm.space, engine, "RunningRules", Value::array(vec![Value::Object(Some(rule))])).unwrap();
         set_field(&mut x.w.vm.space, mind, "MyRuleEngine", Value::Object(Some(engine))).unwrap();
-        let actors = x.w.actors();
-        match plan_controller_rows(&x.w.vm, &actors, mind).unwrap_err() {
-            VmError::NotYet(n) => assert_eq!(n.what, crate::actors::RULE_ENGINE_NOT_READ),
+        match destroy(&mut x.w.vm, mind).unwrap_err() {
+            VmError::NotYet(n) => assert_eq!(n.what, crate::actors::RULE_ENGINE_ACTIVE_NOT_READ),
             other => panic!("{other:?}"),
         }
-        set_field(&mut x.w.vm.space, mind, "MyRuleEngine", Value::Object(None)).unwrap();
+        assert_eq!(field(&x.w.vm.space, mind, "bPendingDelete").unwrap(), Value::Bool(false));
+
+        // Idle RuleEngine (empty RunningRules, TheAIFactory == None) clears MyRuleEngine = None during destroy!
+        set_field(&mut x.w.vm.space, engine, "RunningRules", Value::array(vec![])).unwrap();
         set_field(&mut x.w.vm.space, mind, "ResourcePoolManager", Value::Object(Some(pool))).unwrap();
         set_field(&mut x.w.vm.space, mind, "InteractionProxy", Value::Object(Some(proxy))).unwrap();
-        let drop = plan_controller_rows(&x.w.vm, &actors, mind).unwrap();
-        world_drop(&mut x.w.vm, mind, &drop).unwrap();
+        assert!(destroy(&mut x.w.vm, mind).unwrap());
         assert_eq!(members(&x, Controllers), [last, first], "the predecessor takes its link");
         assert_eq!(obj(&x, mind, "NextController"), None);
         assert_eq!(obj(&x, mind, "ResourcePoolManager"), None);
+        assert_eq!(obj(&x, mind, "MyRuleEngine"), None);
         assert_eq!(obj(&x, mind, "InteractionProxy"), Some(proxy), "the proxy field is not cleared");
         for o in [pool, proxy] {
             assert_eq!(field(&x.w.vm.space, o, "bDeleteMe").unwrap(), Value::Bool(true));
         }
-        let drop = plan_controller_rows(&x.w.vm, &actors, last).unwrap();
-        world_drop(&mut x.w.vm, last, &drop).unwrap();
+        assert!(destroy(&mut x.w.vm, last).unwrap());
         assert_eq!(members(&x, Controllers), [first], "the head unlinked through the list's head field");
     });
 }
@@ -3860,9 +3903,8 @@ fn a_player_controllers_destroy_follows_the_player_case() {
     });
 }
 
-/// The kill's script path ends in the mind's own `Destroy()` (section 1, step 3): run as script from a toy
-/// `PawnDied`, the destroy's refusal (the notification, before any write) reaches the caller typed, and the mind is
-/// left as it was.
+/// The kill's script path ends in the mind's own `Destroy()` (section 1, step 3; decision `2026-12-05-07`):
+/// run as script from a toy `PawnDied`, `WillowMind.Destroy()` completes cleanly and unlinks `ControllerList`.
 #[test]
 fn a_minds_pawn_died_reaches_its_destroy_through_script() {
     use crate::actors::WorldList::Controllers;
@@ -3870,26 +3912,40 @@ fn a_minds_pawn_died_reaches_its_destroy_through_script() {
         let mut x = fx();
         let mind = x.spawn("WillowMind");
         let f = x.w.vm.find_function("Engine.WillowMind.PawnDied").unwrap();
-        match x.w.vm.call(f, Some(mind), vec![]).unwrap_err() {
-            VmError::NotYet(n) => assert_eq!(n.what, crate::actors::NOTIFICATION_NOT_READ),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(field(&x.w.vm.space, mind, "bDeleteMe").unwrap(), Value::Bool(false));
-        assert_eq!(members(&x, Controllers), [mind]);
+        x.w.vm.call(f, Some(mind), vec![]).unwrap();
+        assert_eq!(field(&x.w.vm.space, mind, "bDeleteMe").unwrap(), Value::Bool(true));
+        assert!(members(&x, Controllers).is_empty());
     });
 }
 
-/// The kill's earliest certain point (review r1 of #481, item 1; note section 5.1): at the entry of the pawn's
-/// `Dying.BeginState`, a non-player controller that still possesses it is checked with its destroy's read-only
-/// preflight. Its refusal stops the kill before the body: no dying write (note 30), and both possession links are
-/// left. The refusal is marked (it comes after the death's earlier writes), kind kept. A player's controller is not
-/// checked, and the body runs.
+/// The kill's earliest certain point (review r1 of #481, item 1; decision `2026-12-05-07`): at the entry of the
+/// pawn's `Dying.BeginState`, a non-player controller that still possesses it is checked with its destroy's read-only
+/// preflight. When the mind has an active `RuleEngine`, its refusal stops the kill before the body (no dying write,
+/// both possession links kept, marked `PARTIAL_WRITES`); when `MyRuleEngine == None` and `WillowGlobals` is absent,
+/// preflight passes and the body runs.
 #[test]
 fn the_kill_refuses_at_dying_begin_state_before_its_writes() {
+    use ow_object::layout::{PropKind, PropertyDecl};
     run(|| {
         let mut x = fx();
+        let obj_c = x.class("Object");
+        let obj_p = PropKind::Object { class: obj_c };
+        let re_c = x.w.vm.space.classes.define(
+            "GearboxFramework.RuleEngine",
+            Some(obj_c),
+            vec![
+                PropertyDecl::new(x.w.vm.space.names.intern("RunningRules"), PropKind::Array(Box::new(obj_p.clone()))),
+                PropertyDecl::new(x.w.vm.space.names.intern("TheAIFactory"), obj_p.clone()),
+                PropertyDecl::new(x.w.vm.space.names.intern("CurRuleSet"), obj_p.clone()),
+                PropertyDecl::new(x.w.vm.space.names.intern("RuleSetStack"), PropKind::Array(Box::new(obj_p))),
+            ],
+        ).unwrap();
         let pawn = x.spawn("Pawn");
         let mind = x.spawn("WillowMind");
+        let engine = x.w.vm.instantiate(re_c, "ActiveRuleEngine").unwrap();
+        let rule = x.w.vm.instantiate(obj_c, "ActiveRule").unwrap();
+        set_field(&mut x.w.vm.space, engine, "RunningRules", Value::array(vec![Value::Object(Some(rule))])).unwrap();
+        set_field(&mut x.w.vm.space, mind, "MyRuleEngine", Value::Object(Some(engine))).unwrap();
         set_field(&mut x.w.vm.space, pawn, "Controller", Value::Object(Some(mind))).unwrap();
         set_field(&mut x.w.vm.space, mind, "Pawn", Value::Object(Some(pawn))).unwrap();
         x.clear_notes();
@@ -3898,7 +3954,7 @@ fn the_kill_refuses_at_dying_begin_state_before_its_writes() {
             VmError::NotYet(n) => {
                 assert_eq!(n.missing, Missing::NotRead);
                 assert!(n.what.starts_with(crate::actors::PARTIAL_WRITES), "{n}");
-                assert!(n.what.ends_with(crate::actors::NOTIFICATION_NOT_READ), "{n}");
+                assert!(n.what.ends_with(crate::actors::RULE_ENGINE_ACTIVE_NOT_READ), "{n}");
             }
             other => panic!("{other:?}"),
         }
@@ -3907,8 +3963,8 @@ fn the_kill_refuses_at_dying_begin_state_before_its_writes() {
         assert_eq!(obj(&x, mind, "Pawn"), Some(pawn));
         assert_eq!(field(&x.w.vm.space, mind, "bPendingDelete").unwrap(), Value::Bool(false));
 
-        // A player's controller: not the destroy path, so the body runs.
-        set_field(&mut x.w.vm.space, mind, "bIsPlayer", Value::Bool(true)).unwrap();
+        // Clearing MyRuleEngine lets Dying.BeginState pass preflight and run its body.
+        set_field(&mut x.w.vm.space, mind, "MyRuleEngine", Value::Object(None)).unwrap();
         x.w.vm.call(f, Some(pawn), vec![]).unwrap();
         assert_eq!(x.noted(pawn), vec![30]);
     });
@@ -5043,8 +5099,8 @@ mod controller_list_join_tests {
             assert!(!sis_ran.get(), "SetInitialState skipped when destroyed in PostBeginPlay");
             assert!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap().is_empty());
 
-            // 6d (also): calling destroy() in PostBeginPlay (which currently refuses NOTIFICATION_NOT_READ in Off)
-            // propagates the refusal and leaves the controller out of ControllerList.
+            // 6d (also): calling destroy() in PostBeginPlay succeeds cleanly in Off (decision `2026-12-05-07`),
+            // returning None from spawn and leaving the controller out of ControllerList.
             let mut x = fx_in(true, ParityMode::Off);
             let ctrl_cls = x.class("JoinProbeController");
             let wi = x.wi;
@@ -5061,12 +5117,7 @@ mod controller_list_join_tests {
                     }),
                 )
                 .unwrap();
-            match spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))) {
-                Err(VmError::NotYet(n)) => {
-                    assert!(n.what.contains(crate::actors::NOTIFICATION_NOT_READ), "{n}");
-                }
-                other => panic!("expected destroy's NotRead refusal, got {other:?}"),
-            }
+            assert_eq!(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(ctrl_cls))).unwrap(), None);
             assert!(list_members(&x.w.vm.space, wi, WorldList::Controllers).unwrap().is_empty());
 
             // 6e. SetInitialState triggers base-search refusal -> NotYet (partial writes), stays out of ControllerList.
