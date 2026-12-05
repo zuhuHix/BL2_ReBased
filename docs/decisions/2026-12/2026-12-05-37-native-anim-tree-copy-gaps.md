@@ -1,23 +1,24 @@
 ## 2026-12-05: Close the remaining animation tree copy and initialisation `NotRead` gaps
 
-AI-assisted (Antigravity). Clean-room native analysis (`ANALYST-ANIM-TREE-COPY-GAPS`) closing all behavioural
-`NotRead` stops in `crates/ow-world/src/world/anim_tree_copy.rs` via
-`docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md`. No runtime code changed in this branch; implementation belongs to
-a separate clean-room lane.
+AI-assisted (Antigravity). Clean-room native analysis (`ANALYST-ANIM-TREE-COPY-GAPS`) supplying behavioural contracts
+for a follow-up implementation lane to close all behavioural `NotRead` stops in
+`crates/ow-world/src/world/anim_tree_copy.rs` via `docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md`. No runtime code
+changed in this branch (runtime refusals remain on `main` until implemented); implementation belongs to a separate
+clean-room lane.
 
 ### Context
 
 `docs/verification/NATIVE_COPY_ANIM_TREE.md` and `docs/verification/NATIVE_TREE_INIT_OWNER_EVENT.md` covered the
 fresh-copy and owner-event path needed for Maya's `AnimTree_Player`, leaving nine behavioural `NotRead` stops in
 `crates/ow-world/src/world/anim_tree_copy.rs`: link fix-ups outside Maya's 18-class whitelist, morph nodes
-(`RootMorphNodes`), multi-child roots (`ROOT_CHILDREN`), `bRebuildAnimTickArray` (`REBUILD`), `!bParentNodeArrayBuilt`
-(`PARENTS`), `NodeTickTag` collision (`TAG_COLLISION`), owners in a state (`IN_STATE`), `PostInitAnimTree` overrides
-outside `Actor`/`Pawn`/`WillowPlayerPawn`, and `Pawn.CacheAnimNodes` (`OWN_MESH`).
+(`RootMorphNodes`), multi-child roots (`ROOT_CHILDREN`), `bRebuildAnimTickArray` (`REBUILD`), unset
+`bParentNodeArrayBuilt` (`PARENTS`), `NodeTickTag` collision (`TAG_COLLISION`), owners in a state (`IN_STATE`),
+`PostInitAnimTree` overrides outside `Actor`/`Pawn`/`WillowPlayerPawn`, and `Pawn.CacheAnimNodes` (`OWN_MESH`).
 
 ### Decision
 
-Adopt the own-words `ParityMode::Off` specification in `docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md` to close all
-nine behavioural `NotRead` stops:
+Adopt the own-words `ParityMode::Off` specification in `docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md` for a
+follow-up implementation lane to close all nine behavioural `NotRead` stops:
 
 1. **`fix_up` (all 59 `AnimNode` classes):** only three `PostAnimNodeInstance` implementations exist in
    `Borderlands2.exe`: empty no-op (54 classes), the aim-offset fix-up (3 classes: `Engine.AnimNodeAimOffset`,
@@ -30,11 +31,11 @@ nine behavioural `NotRead` stops:
    (`SkelComponent` on all 7, plus `FindMorphTarget` on `MorphNodePose` and `MorphNodeMultiPose`).
 3. **`ROOT_CHILDREN`:** `AnimTree` and `WillowAnimTree` construct the root copy from `this` as template, and
    `CopyAnimTree` remaps only `root.Children[0].Anim` through the node map.
-4. **`REBUILD` (`bRebuildAnimTickArray`):** clears `Children[1..].Anim := None` on every gathered `Engine.AnimNodeSlot`
-   (or subclass), clears `bRebuildAnimTickArray := false`, and forces parent-node rebuild and a fresh tick-list build.
-5. **`PARENTS` (`!bParentNodeArrayBuilt`):** only two `BuildParentNodesArray` implementations exist across all 59
+4. **`REBUILD` (`bRebuildAnimTickArray`):** clears `Children[1..].Anim` to `None` on every gathered `Engine.AnimNodeSlot`
+   (or subclass), clears `bRebuildAnimTickArray` to `false`, and forces parent-node rebuild and a fresh tick-list build.
+5. **`PARENTS` (unset `bParentNodeArrayBuilt`):** only two `BuildParentNodesArray` implementations exist across all 59
    classes (empty `ParentNodes` on 6 non-blend classes; empty `ParentNodes` + depth-first child recursion + unique
-   parent append on all 53 blend classes), then sets `bParentNodeArrayBuilt := true`.
+   parent append on all 53 blend classes), then sets `bParentNodeArrayBuilt` to `true`.
 6. **`TAG_COLLISION` and post-construction call:** `AnimNode.NodeTickTag` is `Transient` (so cooked templates load as
    `0`); `CopyAnimNodes` copies `TemplateNode` without clearing it (and resets `ObjectArchetype` to the class default
    object with zero field writes), and `InitAnimTree` increments `TickTag` once and runs `BuildAnimTickArray` directly,
@@ -51,3 +52,5 @@ unchanged. Zero Hub rulings are needed.
 
 - **UNVERIFIED in the running game.** Every rule comes from local static analysis of `Borderlands2.exe` and the nine
   cooked code packages; no `bl-sdk` live session was run.
+- Documentation-only change verified with `python tools/decisions_index.py --check`, `python -I -S tools/leak_gate.py`,
+  and `git diff --check`.

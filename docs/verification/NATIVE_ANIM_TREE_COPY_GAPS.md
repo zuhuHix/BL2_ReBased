@@ -1,6 +1,6 @@
 # Animation tree copy and initialisation: closing the remaining `NotRead` gaps (2026-12-05)
 
-AI-assisted (Antigravity), analyst lane `ANALYST-ANIM-TREE-COPY-GAPS` (decision `2026-12-05-NNN`, number pending).
+AI-assisted (Antigravity), analyst lane `ANALYST-ANIM-TREE-COPY-GAPS` (decision `2026-12-05-37`).
 Analyst only: a different lane implements this contract (clean room).
 
 **Sources:**
@@ -29,7 +29,8 @@ document is `UNVERIFIED` in the running game.**
 
 `crates/ow-world/src/world/anim_tree_copy.rs` carries two categories of `NotYet` stops:
 
-1. **Behavioural `NotRead` stops (all 9 closed by this record):**
+1. **Behavioural `NotRead` stops (contracts for all 9 supplied by this record; runtime refusals remain on `main` until
+   implemented):**
    - `fix_up` for `AnimNode` subclasses outside the original 18-class Maya whitelist + 2 aim-offset classes
      (section 1);
    - `fix_up` for `RootMorphNodes` (`MorphNodeBase` gather, copy, link rewiring, and `InitMorphNodes`; section 2);
@@ -75,10 +76,10 @@ Interface-table inspection across all 59 `Engine.AnimNode` subclasses (58 native
    copy's `Profiles` array.
 3. **Animation-tree fix-up (2 classes):** `Engine.AnimTree` and `WillowGame.WillowAnimTree` (invoked on the copied
    root after all child nodes are fixed up):
-   - For each entry in `AnimGroups`: clears `SynchMaster := None`, `NotifyMaster := None`, and empties `SeqNodes`.
-   - If `bRebuildAnimTickArray` is false on the copy: rebuilds the copy's `AnimTickArray` from the template tree's
+   - For each entry in `AnimGroups`: clears `SynchMaster` and `NotifyMaster` to `None` and empties `SeqNodes`.
+   - When `bRebuildAnimTickArray` is false on the copy: rebuilds the copy's `AnimTickArray` from the template tree's
      `AnimTickArray`, remapping each entry through the node map (which includes the root template -> copied root).
-   - If `bRebuildAnimTickArray` is true on the copy: empties the copy's `AnimTickArray`.
+   - When `bRebuildAnimTickArray` is true on the copy: empties the copy's `AnimTickArray`.
    - Copies `bParentNodeArrayBuilt` from the template tree onto the copy.
 
 **ParityMode Off contract:**
@@ -125,21 +126,23 @@ Every morph-node virtual involved in `CopyAnimTree` and `InitAnimTree` was read 
    arrays):**
    - Gathers all morph nodes on the tree via `GetMorphNodes` and calls `InitMorphNode(SkelComp)` on each non-`None`
      node in gather order:
-     - On `MorphNodeBase` and all four `MorphNodeWeightBase` classes: writes `SkelComponent := SkelComp`.
-     - On `MorphNodePose`: writes `SkelComponent := SkelComp` and `Target := None`; if `MorphName != None` and
-       `SkelComp != None`, sets `Target := SkelComp.FindMorphTarget(MorphName)`.
-     - On `MorphNodeMultiPose`: writes `SkelComponent := SkelComp`; if `SkelComp != None` and `MorphNames` is
-       non-empty, empties `Targets`, resizes `Targets` to `MorphNames.len()`, and sets each `Targets[i]` to `None` when
-       `MorphNames[i] == None`, else `SkelComp.FindMorphTarget(MorphNames[i])`.
-   - `SkeletalMeshComponent::FindMorphTarget(MorphTargetName)` returns `None` when `MorphTargetName == None`, or looks
+     - On `MorphNodeBase` and all four `MorphNodeWeightBase` classes: sets `SkelComponent` to `SkelComp`.
+     - On `MorphNodePose`: sets `SkelComponent` to `SkelComp` and `Target` to `None`; when `MorphName` is non-`None`
+       and `SkelComp` is non-`None`, resolves `Target` via `SkelComp.FindMorphTarget(MorphName)`.
+     - On `MorphNodeMultiPose`: sets `SkelComponent` to `SkelComp`; when `SkelComp` is non-`None` and `MorphNames` is
+       non-empty, empties `Targets`, resizes `Targets` to `MorphNames.len()`, and sets each element `Targets[i]` to
+       `None` when `MorphNames[i]` is `None`, else `SkelComp.FindMorphTarget(MorphNames[i])`.
+   - `SkeletalMeshComponent::FindMorphTarget(MorphTargetName)` returns `None` when `MorphTargetName` is `None`, or looks
      up the name in the component's morph-target map (built from `MorphSets`; `None` when no matching morph target is
      registered).
 
-**ParityMode Off contract:** remove the `RootMorphNodes` `NotRead` refusal. Implement morph-node gathering (with
-cycle-safe unique insertion, matching `AddUniqueItem`), duplication, `NodeConns[i].ChildNodes[j]` and
-`RootMorphNodes[i]` remapping, and `InitMorphNodes` (`SkelComponent` on all 7 classes, plus `Target` / `Targets`
-resolution via `FindMorphTarget` on `MorphNodePose` / `MorphNodeMultiPose` using the component's `MorphSets` or
-returning `None` when `MorphSets` is empty). Keep the existing `unloaded` check on every gathered morph node.
+**ParityMode Off contract:** remove the `RootMorphNodes` `NotRead` refusal. Preflight all gathered morph nodes (keeping
+the existing load-free `unloaded` check on every gathered morph node, validating required morph properties, and keeping
+load-free checks on any non-empty `MorphSets` entries if `FindMorphTarget` needs to inspect them) before allocating
+copies or writing fields, so every refusal remains write-free. Implement morph-node gathering (with cycle-safe unique
+insertion, matching `AddUniqueItem`), duplication, `NodeConns[i].ChildNodes[j]` and `RootMorphNodes[i]` remapping, and
+`InitMorphNodes` (`SkelComponent` on all 7 classes, plus `Target` / `Targets` resolution via `FindMorphTarget` on
+`MorphNodePose` / `MorphNodeMultiPose` using the component's `MorphSets` or returning `None` when `MorphSets` is empty).
 
 ---
 
@@ -173,53 +176,48 @@ section 2 step 1: it is **`Engine.AnimNodeSlot`** (matching `Engine.AnimNodeSlot
 `WillowGame.WillowAnimNodeSlot`, `GearboxFramework.AnimNodeSpecialMoveBlend`, and
 `WillowGame.WillowAnimNode_WeaponRecoil`).
 
-When `Animations` is an `AnimTree` and `tree.bRebuildAnimTickArray` is true at the start of `InitAnimTree`:
-
-1. Gathers all nodes reachable from `Animations` via `GetNodesIncludingAllDisabled` (bypassing any cached
-   `AnimTickArray` and performing a fresh depth-first `GetNodes` walk).
-2. For each gathered node whose class is `Engine.AnimNodeSlot` or a subclass: for every child slot index `i` from `1`
-   to `Children.len() - 1` (leaving slot `0` untouched), sets `Children[i].Anim := None`.
-3. Clears `tree.bRebuildAnimTickArray := false`.
-4. Forces both the parent-node rebuild step (section 5) and a fresh `AnimTickArray` build (bypassing the cached tick
-   array even if cached-tick reuse is enabled).
+When `Animations` is an `AnimTree` and `tree.bRebuildAnimTickArray` is true at the start of `InitAnimTree`, the native
+performs a fresh depth-first gather from `Animations` via `GetNodesIncludingAllDisabled` (bypassing any cached
+`AnimTickArray`), clears every child slot from index `1` onward (`Children[1..].Anim`) to `None` on every gathered
+`Engine.AnimNodeSlot` or subclass while leaving slot `0` untouched, clears `tree.bRebuildAnimTickArray` to `false`, and
+forces both the parent-node rebuild (section 5) and a fresh `AnimTickArray` build (bypassing cached-tick reuse even if
+enabled).
 
 **ParityMode Off contract:** remove the `REBUILD` refusal. During `InitAnimTree` (and reflected in the preflight's
-planned graph before `tick_order` / `anim_node_init::plan`): when `bRebuildAnimTickArray` is true on the tree, clear
-`Children[1..].Anim := None` on every `Engine.AnimNodeSlot` (and subclass) reached from the tree, set
-`tree.bRebuildAnimTickArray := false`, and run the parent-node rebuild (section 5) followed by a fresh tick-list build.
-Also remember that during `copy`, `AnimTree`'s fix-up empties the copy's cached `AnimTickArray` when
-`bRebuildAnimTickArray` is true (section 1).
+planned graph before `tick_order` / `anim_node_init::plan`, so any refusal stays write-free): when
+`bRebuildAnimTickArray` is true on the tree, clear `Children[1..].Anim` to `None` on every `Engine.AnimNodeSlot` (and
+subclass) reached from the tree, set `tree.bRebuildAnimTickArray` to `false`, and run the parent-node rebuild
+(section 5) followed by a fresh tick-list build. Also remember that during `copy`, `AnimTree`'s fix-up empties the
+copy's cached `AnimTickArray` when `bRebuildAnimTickArray` is true (section 1).
 
 ---
 
 ## 5. `PARENTS`: rebuilding `ParentNodes` (`UNVERIFIED`)
 
 In `SkeletalMeshComponent::InitAnimTree`, when `tree.bParentNodeArrayBuilt` is false **or** a rebuild ran in section 4
-(or when `Animations` is not an `AnimTree`), the engine increments its global search counter and calls the virtual
-`BuildParentNodesArray()` on `Animations`, then sets `tree.bParentNodeArrayBuilt := true` (when `Animations` is an
-`AnimTree`).
+(or when `Animations` is not an `AnimTree`), the engine increments its global search counter, invokes the virtual
+`BuildParentNodesArray()` on `Animations`, and sets `tree.bParentNodeArrayBuilt` to `true` when `Animations` is an
+`AnimTree`.
 
 Interface-table inspection across all 59 `Engine.AnimNode` subclasses confirms **only two implementations exist**:
 
-1. **Non-blend nodes (6 classes:** `Engine.AnimNode`, `Engine.AnimNodeSequence`, `Engine.AnimNodeSequenceBlendBase`,
-   `Engine.AnimNodeSequenceBlendByAim`, `WillowGame.WillowAnimNodeSequence`,
-   `WillowGame.WillowAnimNodeSequenceAdditiveBlend`):
-   - Records the current search tag on `SearchTag`.
-   - Empties `ParentNodes`.
-2. **Blend nodes (`Engine.AnimNodeBlendBase` and all 52 native + 1 script-only blend subclasses = 53 classes):**
-   - Records the current search tag on `SearchTag`.
-   - Empties `ParentNodes`.
-   - Iterates `Children` in slot order (`0 .. Children.len()`): for each non-`None` `child = Children[i].Anim`:
-     - If `child.SearchTag != currentSearchTag`, recurses `child.BuildParentNodesArray()`.
-     - Appends `this` to `child.ParentNodes` only if `this` is not already in `child.ParentNodes` (`AddUniqueItem`).
+- **Non-blend nodes (6 classes:** `Engine.AnimNode`, `Engine.AnimNodeSequence`, `Engine.AnimNodeSequenceBlendBase`,
+  `Engine.AnimNodeSequenceBlendByAim`, `WillowGame.WillowAnimNodeSequence`,
+  `WillowGame.WillowAnimNodeSequenceAdditiveBlend`): stamps `SearchTag` with the current search counter and empties
+  `ParentNodes`.
+- **Blend nodes (`Engine.AnimNodeBlendBase` and all 52 native + 1 script-only blend subclasses = 53 classes):** stamps
+  `SearchTag` with the current search counter, empties `ParentNodes`, and then traverses `Children` in slot order: for
+  each non-`None` child animation node, recursively calls `BuildParentNodesArray()` if that child has not yet been
+  stamped with the current search counter, and appends the parent to the child's `ParentNodes` only if not already
+  present (`AddUniqueItem`).
 
 Because `SearchTag` is updated before recursing, cycles terminate cleanly and every reachable node's `ParentNodes` is
 emptied exactly once before its parents append themselves.
 
-**ParityMode Off contract:** remove the `PARENTS` refusal. Whenever `!bParentNodeArrayBuilt` or a rebuild ran in
-section 4, rebuild `ParentNodes` on every reachable node using the exact depth-first algorithm above (both in the
+**ParityMode Off contract:** remove the `PARENTS` refusal. Whenever `bParentNodeArrayBuilt` is false or a rebuild ran in
+section 4, rebuild `ParentNodes` on every reachable node using the exact depth-first rule above (both in the
 preflight's planned view so `tick_order` uses the rebuilt parent lists, and in `initialise` before `build_tick_list`),
-and write `tree.bParentNodeArrayBuilt := true`.
+and set `tree.bParentNodeArrayBuilt` to `true`.
 
 ---
 
@@ -238,13 +236,13 @@ Reading `UObject::StaticAllocateObject` -> `UObject::InitProperties`, `CopyAnimN
      `InitProperties` copies the raw property block from `TemplateNode` directly (without clearing `NodeTickTag` when
      not constructing an archetype).
    - During `InitAnimTree`, when building `AnimTickArray` fresh, the engine increments `component.TickTag` by 1
-     (once — no retry or collision check), writes `root.TickArrayIndex := 0`, `root.SkelComponent := component`,
-     `root.NodeTickTag := component.TickTag`, and calls `root.BuildAnimTickArray(component.AnimTickArray)`.
+     (once — no retry or collision check), sets `root.TickArrayIndex` to `0`, `root.SkelComponent` to `component`, and
+     `root.NodeTickTag` to `component.TickTag`, and calls `root.BuildAnimTickArray(component.AnimTickArray)`.
    - `AnimNodeBlendBase::BuildAnimTickArray` (shared by all 53 blend classes; non-blend classes are no-ops) visits
-     `Children` in order and skips any child whose `child.NodeTickTag == component.TickTag`. For every other non-`None`
-     child, it writes `child.SkelComponent := component`, checks whether every entry in `child.ParentNodes` has
-     `parent.NodeTickTag == component.TickTag`, and if so appends `child` to `AnimTickArray`, writes
-     `child.TickArrayIndex` and `child.NodeTickTag := component.TickTag`, and recurses.
+     `Children` in order and skips any child whose `NodeTickTag` already equals `component.TickTag`. For every other
+     non-`None` child, it sets `child.SkelComponent` to `component`, checks whether every entry in `child.ParentNodes`
+     has `NodeTickTag == component.TickTag`, and when all parents are tagged appends `child` to `AnimTickArray`, sets
+     `child.TickArrayIndex` and `child.NodeTickTag` to `component.TickTag`, and recurses.
    - Therefore, the executable has **no** separate tag-avoidance step: on cooked templates `NodeTickTag` is `0` while
      `component.TickTag + 1 >= 1`, and if any node's `NodeTickTag` already equals `component.TickTag`, the executable
      simply treats it as already tagged (skipped from `AnimTickArray` and treated as ready in `ParentNodes`).
@@ -292,11 +290,12 @@ No other class in any of the nine cooked code packages overrides `PostInitAnimTr
 
 **ParityMode Off contract:**
 - Extend `READ_EVENTS` in `anim_tree_copy.rs` with `Engine.SkeletalMeshActorMAT.PostInitAnimTree` and
-  `Engine.SVehicle.PostInitAnimTree`:
-  - For `Engine.SVehicle.PostInitAnimTree`: run `Pawn.PostInitAnimTree`'s preflight checks, and when `instance && mesh
-    == Some(component)`, validate `Wheels` (each `SVehicleWheel` resident with `SkelControlName` and `WheelControl`),
-    `SkeletalMeshComponent.FindSkelControl` bound to the port's lookup, and `Engine.SkelControlWheel` defined for the
-    cast check.
+  `Engine.SVehicle.PostInitAnimTree` (all checks below run during `anim_tree_copy`'s preflight before any copy or
+  initialisation writes occur, keeping every refusal write-free):
+  - For `Engine.SVehicle.PostInitAnimTree`: run `Pawn.PostInitAnimTree`'s preflight checks, and when the owner is an
+    instance whose `Mesh` equals the component, validate `Wheels` (each `SVehicleWheel` resident with `SkelControlName`
+    and `WheelControl`), `SkeletalMeshComponent.FindSkelControl` bound to the port's lookup, and
+    `Engine.SkelControlWheel` defined for the cast check.
   - For `Engine.SkeletalMeshActorMAT.PostInitAnimTree`: validate `SkeletalMeshComponent` and `SlotNodes` on the actor,
     and check whether `SkeletalMeshComponent.AllAnimNodes` is bound in Off (refuse `NotPorted` if unbound until the
     iterator is bound).
@@ -326,7 +325,7 @@ Reading `APawn::execCacheAnimNodes` (`APawn::CacheAnimNodes`) settles `OWN_MESH`
 All tests use invented synthetic classes and objects (no game assets):
 
 1. **`fix_up` (all 59 classes):**
-   - Synthetic `WillowGame.WillowAnimNodeAimOffset_BoundaryTurret` receives `TemplateNode := source` and empty
+   - Synthetic `WillowGame.WillowAnimNodeAimOffset_BoundaryTurret` receives `TemplateNode = source` and empty
      `Profiles` when outers differ.
    - Synthetic `AnimNode` subclasses outside the old 18-class list (e.g., `WillowAnimNodeBlendSwitch`,
      `WillowAnimNode_Simple`, `AnimNodeCrossfader`) copy cleanly with no `NotRead`.
