@@ -157,6 +157,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
         // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
         ow_inventory::manager::register_iterators(&mut world.vm)?;
+        // WillowPlayerController.GetInventoryPawn() (NATIVE_PICKUP.md, NATIVE_GO_DOWN_PATH.md, UNVERIFIED; lane
+        // IMPL-COMBAT-GET-INVENTORY-PAWN): the combat go-down path reaches it. Off only; idempotent with
+        // `ow_inventory::pickup::register` / `ow_inventory::manager::Pack`.
+        ow_inventory::pickup::register_get_inventory_pawn(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
@@ -169,6 +173,13 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (NATIVE_ADD_ATTRIBUTE_MODIFIER.md): bind `AddAttributeModifier`
         // in the combat world with #518's counter-decided partial-writes prefix. Off only, first-wins.
         ow_combat::protection_timer::bind_add_modifier(&mut world.vm)?;
+        // Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING (NATIVE_SPECIAL_MOVE_PLAY.md, NATIVE_SPECIAL_MOVE_COMPONENT.md,
+        // NATIVE_SPECIAL_MOVE_QUEUE.md, UNVERIFIED): bind `SpecialMoveComponent.{Play, PlayLocal, Queue, GetSMNode,
+        // IsPlayingClass}`, `SpecialMoveDefinition.{GetSMDToPlay, IsLocalAuthority}`, and
+        // `GearboxPawn.GetSMComponent` in the combat world so go_down/combat scripts can play special moves. Off only;
+        // idempotent with `ow_skills::action_skill::Pack`.
+        ow_skills::action_skill::special_move::register(&mut world.vm)?;
+        ow_skills::action_skill::register_get_sm_component(&mut world.vm)?;
         // Lane IMPL-COMBAT-AWARENESS-WIRING (NATIVE_AI_AWARENESS.md, UNVERIFIED): bind `WillowMind.NotifyAttackedBy`,
         // `WillowMind.IsAwareOfTarget`, and `WillowAIComponent.GetThreatLevel` in Off only (0 shadows; Reference
         // unchanged). Without `ow_ai::awareness::vm::install`, callers receive `NotYet { LayerAbsent }`.
