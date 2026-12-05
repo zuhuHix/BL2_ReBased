@@ -1418,3 +1418,24 @@ fn load_globals_definition_fallback_scan_matches_tail_and_refuses_missing_write_
     assert!(matches!(err, VmError::Script { .. }), "{err:?}");
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
+
+#[test]
+fn shrink_step_returns_service_borrowed_when_game_players_mutably_borrowed() {
+    let mut x = fx();
+    let defaults = x.vm.defs.class_default(&mut x.vm.space, PICKUP).unwrap();
+    x.set(defaults, "PickupShrinkDuration", Value::Float(15.0));
+    let p0 = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
+    let p1 = x.pickup([150.0, 400.0, 0.0], [0.0; 3]);
+    x.set(p0, "LifeSpan", Value::Float(25.0));
+    x.set(p1, "LifeSpan", Value::Float(18.0));
+    x.set(x.hud, "MaxNumPickups", Value::Int(1));
+    let lp0 = x.obj("Engine.LocalPlayer");
+    x.set(x.controller, "Player", Value::Object(Some(lp0)));
+    x.vm.add_service(GamePlayers(vec![lp0])).unwrap();
+    let svc = x.vm.service::<GamePlayers>().unwrap();
+    let _guard = svc.borrow_mut();
+    let before = x.vm.space.heap.committed_writes();
+    let err = x.tick().unwrap_err();
+    assert!(matches!(err, VmError::ServiceBorrowed(_)), "expected ServiceBorrowed, got {err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}

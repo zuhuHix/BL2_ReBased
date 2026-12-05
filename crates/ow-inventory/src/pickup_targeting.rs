@@ -290,60 +290,64 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
     if unloaded(vm, globals_def) {
         return Err(NotYet::not_read(format!("{GD_WHAT}: unloaded GlobalsDefinition"), RECORD_GAPS).into());
     }
-    let Some(list) = object_field(vm, globals_def, "ChallengeList")? else {
-        return Ok(());
-    };
-    if vm.defs.is_unloaded(&vm.space, list) {
-        let r = vm.defs.ensure_loaded(&mut vm.space, list);
-        let log = vm.defs.take_log();
-        vm.log.extend(log);
-        r?;
-    }
-    let entries = match required(vm, list, "PlayerChallenges", GD_WHAT)? {
-        Value::Array(a) => a.as_ref().clone(),
-        other => return Err(bad(GD_WHAT, format!("PlayerChallenges is {}, not an array", other.kind_name()))),
-    };
-    let mut level_obj_idx: u32 = 0;
-    let mut one_off_idx: i32 = 0;
-    for entry in entries {
-        let Some(challenge) = object_of(&entry, GD_WHAT)? else {
-            continue;
+    let counters = crate::attach_mesh::pickup_rb::WriteCounters::of(vm);
+    let run = (|| -> Result<(), VmError> {
+        let Some(list) = object_field(vm, globals_def, "ChallengeList")? else {
+            return Ok(());
         };
-        if vm.defs.is_unloaded(&vm.space, challenge) {
-            let r = vm.defs.ensure_loaded(&mut vm.space, challenge);
+        if vm.defs.is_unloaded(&vm.space, list) {
+            let r = vm.defs.ensure_loaded(&mut vm.space, list);
             let log = vm.defs.take_log();
             vm.log.extend(log);
             r?;
         }
-        let challenge_type = match required(vm, challenge, "ChallengeType", GD_WHAT)? {
-            Value::Byte(b) => b,
-            other => return Err(bad(GD_WHAT, format!("ChallengeType is {}, not a byte", other.kind_name()))),
+        let entries = match required(vm, list, "PlayerChallenges", GD_WHAT)? {
+            Value::Array(a) => a.as_ref().clone(),
+            other => return Err(bad(GD_WHAT, format!("PlayerChallenges is {}, not an array", other.kind_name()))),
         };
-        if challenge_type == ECT_LEVEL_OBJECT {
-            if level_obj_idx == 20 {
-                level_obj_idx = 21;
-            }
-            let dlc = object_field(vm, challenge, "DlcExpansion")?;
-            let is_base_fyrestone = dlc.is_none()
-                && vm
-                    .space
-                    .names
-                    .text(vm.space.heap.get(challenge)?.name)
-                    .eq_ignore_ascii_case("Fyrestone_FindChest");
-            if is_base_fyrestone {
+        let mut level_obj_idx: u32 = 0;
+        let mut one_off_idx: i32 = 0;
+        for entry in entries {
+            let Some(challenge) = object_of(&entry, GD_WHAT)? else {
                 continue;
+            };
+            if vm.defs.is_unloaded(&vm.space, challenge) {
+                let r = vm.defs.ensure_loaded(&mut vm.space, challenge);
+                let log = vm.defs.take_log();
+                vm.log.extend(log);
+                r?;
             }
-            write(vm, challenge, "LevelChallengeObjectGroupIdx", Value::Byte((level_obj_idx & 0xFF) as u8), GD_WHAT)?;
-            level_obj_idx += 1;
-            if level_obj_idx > 127 {
-                break;
+            let challenge_type = match required(vm, challenge, "ChallengeType", GD_WHAT)? {
+                Value::Byte(b) => b,
+                other => return Err(bad(GD_WHAT, format!("ChallengeType is {}, not a byte", other.kind_name()))),
+            };
+            if challenge_type == ECT_LEVEL_OBJECT {
+                if level_obj_idx == 20 {
+                    level_obj_idx = 21;
+                }
+                let dlc = object_field(vm, challenge, "DlcExpansion")?;
+                let is_base_fyrestone = dlc.is_none()
+                    && vm
+                        .space
+                        .names
+                        .text(vm.space.heap.get(challenge)?.name)
+                        .eq_ignore_ascii_case("Fyrestone_FindChest");
+                if is_base_fyrestone {
+                    continue;
+                }
+                write(vm, challenge, "LevelChallengeObjectGroupIdx", Value::Byte((level_obj_idx & 0xFF) as u8), GD_WHAT)?;
+                level_obj_idx += 1;
+                if level_obj_idx > 127 {
+                    break;
+                }
+            } else if challenge_type == ECT_DESIGNER_TRIGGERED {
+                write(vm, challenge, "LevelChallengeOneOffIdx", Value::Int(one_off_idx), GD_WHAT)?;
+                one_off_idx += 1;
             }
-        } else if challenge_type == ECT_DESIGNER_TRIGGERED {
-            write(vm, challenge, "LevelChallengeOneOffIdx", Value::Int(one_off_idx), GD_WHAT)?;
-            one_off_idx += 1;
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    run.map_err(|e| counters.mark(vm, e))
 }
 
 /// Standalone `WillowGlobals.GetGlobalsDefinition()` native semantics (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 2.1
@@ -983,7 +987,9 @@ fn shrink_step(vm: &mut Vm, h: &HudState, owner: ObjRef, candidates: &[ObjRef]) 
             let Some(gp) = vm.service::<GamePlayers>() else {
                 return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
             };
-            let gp = gp.borrow();
+            let gp = gp
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ow_inventory::pickup_targeting::GamePlayers"))?;
             // `IsSplitscreenPlayer` is true iff `GamePlayers.Length > 1`; shrinking is disabled when it is true AND
             // `SplitscreenPlayerIndex != 0` (including `-1` when not found).
             if gp.0.len() > 1 && gp.0.first() != Some(&player) {
