@@ -567,6 +567,43 @@ fn get_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 #[derive(Debug, Clone, Copy, Default)]
 struct GetContextBound;
 
+/// Resolves `path` without masking real package load/corruption errors (matching `ow-combat/src/dialog_templates.rs`):
+/// - empty package root: `find_function_if_any(path)?`;
+/// - non-empty root: check `store.load(<pkg>)` first — if `PackageNotFound`, still find manually declared in-memory
+///   functions and cleanly return `Ok(None)` when absent; if present, `find_function_if_any(path)?`; any other
+///   `StoreError` (e.g. corrupt package) propagates verbatim.
+fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let pkg_name = path.split('.').next().unwrap_or("");
+    let pkg = ow_core::PackageName::parse(pkg_name).map_err(|e| VmError::Script {
+        function: path.to_string(),
+        message: format!("invalid package name: {e}"),
+    })?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: path.to_string(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        match vm.find_function_if_any(path) {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 /// Binds `Engine.BehaviorBase.GetBehaviorContext` in `ParityMode::Off` (keep-existing, idempotent with zero native
 /// shadows; no-op in `ParityMode::Reference`). Kept out of [`register`] so `ow-mission`'s `bind_use` keeps its own
 /// binding order when the director is placed.
@@ -574,7 +611,7 @@ pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off || vm.service::<GetContextBound>().is_some() {
         return Ok(());
     }
-    let Some(id) = vm.find_function_if_any(GET_CONTEXT)? else {
+    let Some(id) = find_optional_function_if_any(vm, GET_CONTEXT)? else {
         return Ok(());
     };
     if !vm.function(id).is_some_and(|d| d.is_native()) {

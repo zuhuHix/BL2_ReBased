@@ -1240,3 +1240,77 @@ fn get_behavior_context_resolves_selectors_is_idempotent_and_off_only() {
     let rf = r.vm.find_function(GET_CONTEXT).unwrap();
     assert!(!r.vm.is_bound(rf), "Reference must leave GetBehaviorContext unbound");
 }
+
+#[test]
+fn register_get_behavior_context_skips_missing_package_and_propagates_corrupt_package() {
+    let base = std::env::temp_dir().join(format!(
+        "ow-behavior-get-context-pkg-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    let dir_missing = base.join("missing");
+    let dir_corrupt = base.join("corrupt");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir_missing).unwrap();
+    std::fs::create_dir_all(&dir_corrupt).unwrap();
+
+    // Minimal valid non-Engine package only (Engine.upk absent).
+    let toy_bytes = {
+        let mut s = ScriptToy::new(&["Object"]);
+        let _ = s.class("Object", 0);
+        s.build()
+    };
+    std::fs::write(dir_missing.join("ToyPkg.upk"), &toy_bytes).unwrap();
+    std::fs::write(dir_corrupt.join("ToyPkg.upk"), &toy_bytes).unwrap();
+    // Corrupt Engine.upk in dir_corrupt (invalid header bytes).
+    std::fs::write(dir_corrupt.join("Engine.upk"), b"NOT_A_VALID_UPK").unwrap();
+
+    // 1. Missing Engine.upk: register_get_behavior_context skips cleanly without failing.
+    {
+        let defs = DefStore::open(dir_missing.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        register_get_behavior_context(&mut vm).unwrap();
+    }
+
+    // 2. Missing Engine.upk + manually declared in-memory GetBehaviorContext: still binds it!
+    {
+        let defs = DefStore::open(dir_missing, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let f_id = vm
+            .declare_function(FunctionDecl::native(
+                ObjectPath::parse(GET_CONTEXT).unwrap(),
+                "BehaviorBase.GetBehaviorContext(struct,object,object,object)",
+            ))
+            .unwrap();
+        register_get_behavior_context(&mut vm).unwrap();
+        assert!(vm.is_bound(f_id), "manually declared GetBehaviorContext must still bind");
+    }
+
+    // 3. Corrupt Engine.upk: register_get_behavior_context propagates the package error!
+    {
+        let defs = DefStore::open(dir_corrupt, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let err = register_get_behavior_context(&mut vm).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "corrupt Engine.upk must propagate error, got {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
