@@ -409,7 +409,7 @@ fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Pla
             require_resident(vm, igi, "InterpGroupInst")?;
             want_scalar(vm, igi, "Group", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
             if object_of(&required(vm, igi, "Group", WHAT)?, WHAT)?.is_some() {
-                return Err(NotYet::not_read(CAMERA_INTERP_GROUP, RECORD_GAPS).into());
+                return Err(NotYet::layer_absent(CAMERA_INTERP_GROUP, "Matinee camera-track teardown", RECORD_GAPS).into());
             }
         }
         camera_stops.push(PlannedCameraStop { node, cam });

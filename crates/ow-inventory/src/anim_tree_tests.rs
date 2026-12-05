@@ -391,7 +391,11 @@ fn tick_nodes_stops_camera_anim_and_refuses_non_none_interp_group() {
     // Non-None InterpGroupInst.Group refuses cleanly before any write.
     let before = x.written(mesh);
     let n = not_yet(x.call(mesh, None));
-    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, CAMERA_INTERP_GROUP, RECORD_GAPS));
+    assert_eq!(
+        (n.missing, n.what.as_ref(), n.record),
+        (Missing::LayerAbsent("Matinee camera-track teardown"), CAMERA_INTERP_GROUP, RECORD_GAPS)
+    );
+    assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
     assert!(!ow_core::notyet::is_partial_writes(&n.what));
     assert_eq!(x.written(mesh), before);
     assert_eq!(x.get(cam, "bFinished"), Value::Bool(false));

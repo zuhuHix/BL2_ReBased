@@ -96,8 +96,8 @@ fn readied(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
 /// stand-in test is `ow-attr`'s `slotless_refusal` one (review of #736): an `Origin::Resource` object with no slots.
 fn loaded(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
     let o = vm.space.heap.get(entry)?;
-    let slotless = matches!(o.origin, ow_object::heap::Origin::Resource { .. }) && o.slots.is_empty();
-    if vm.defs.is_unloaded(&vm.space, entry) || slotless {
+    let slotless = vm.space.classes.get_layout(o.class).is_some_and(|l| l.slot_count() > 0 && o.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, entry) || vm.defs.is_failed(&vm.space, entry) || slotless {
         return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
     }
     Ok(())

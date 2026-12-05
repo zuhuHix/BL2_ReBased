@@ -294,7 +294,9 @@ fn evaluate_slot_pair(
 /// a plan may only read definitions that are loaded). An unloaded store handle is a named `NotYet`, decided before any
 /// write, and the store is left as it was.
 fn require_loaded(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_ported(
             format!(
                 "{what}: the definition {o:?} of class {} is not loaded; loading it in the plan would be a write before the plan's refusals (hub ruling: a lazy definition load is a write)",

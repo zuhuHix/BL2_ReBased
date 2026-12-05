@@ -699,7 +699,9 @@ pub fn compute(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Card>, VmError> {
     if vm.defs.is_failed(&vm.space, weapon_type) {
         loaded(vm, weapon_type)?;
     }
-    if vm.defs.is_unloaded(&vm.space, weapon_type) {
+    let wt_entry = vm.space.heap.get(weapon_type)?;
+    let wt_slotless = vm.space.classes.get_layout(wt_entry.class).is_some_and(|l| l.slot_count() > 0 && wt_entry.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, weapon_type) || wt_slotless {
         return Err(unloaded_type(vm, weapon_type));
     }
     let dlc = match object_of(&field(vm, &data, "BalanceDefinition")?, NATIVE)? {
