@@ -164,6 +164,9 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // modifier teardown reuses ow-inventory's existing Off binding (idempotent with
         // `ow_inventory::equip::natives::register`, zero shadows). Off only.
         ow_inventory::equip::natives::register_remove_modifier(&mut world.vm)?;
+        // BehaviorBase.GetBehaviorContext (NATIVE_BEHAVIOR_CONTEXT.md, UNVERIFIED): reuses ow-behavior's existing
+        // context resolver without changing `ow-mission`'s director `bind_use` ordering (zero shadows). Off only.
+        ow_behavior::kernel::register_get_behavior_context(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.

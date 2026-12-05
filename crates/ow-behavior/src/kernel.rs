@@ -96,6 +96,8 @@ pub mod natives;
 pub mod run;
 pub mod variables;
 
+pub use run::register_get_behavior_context;
+
 /// The records of the kernel rules.
 pub const RECORD_DISPATCH: &str = "docs/verification/NATIVE_MISSION_DISPATCH.md (A1, A2)";
 pub const RECORD_KERNEL: &str = "docs/verification/NATIVE_BEHAVIOR_POPULATION.md (sections C, G)";

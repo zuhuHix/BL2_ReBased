@@ -92,6 +92,8 @@ pub const RECORD_CONTEXT: &str = "NATIVE_BEHAVIOR_CONTEXT.md";
 
 /// `BehaviorBase.RunBehaviors`.
 pub const RUN_BEHAVIORS: &str = "Engine.BehaviorBase.RunBehaviors";
+/// `BehaviorBase.GetBehaviorContext`.
+pub const GET_CONTEXT: &str = "Engine.BehaviorBase.GetBehaviorContext";
 /// `BehaviorBase.StaticGetBehaviorContext`.
 pub const STATIC_CONTEXT: &str = "Engine.BehaviorBase.StaticGetBehaviorContext";
 /// `BehaviorBase.StaticGetAllBehaviorContexts`.
@@ -551,6 +553,38 @@ fn implements_instance_data(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
     };
     let class = vm.space.heap.get(o)?.class;
     vm.implements_checked(class, iface)
+}
+
+fn get_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let data = c.arg(0)?.clone();
+    let objects = [arg_object(c, 1)?, arg_object(c, 2)?, arg_object(c, 3)?];
+    let found = resolve(c.vm, GET_CONTEXT, &data, objects)?;
+    Ok(Value::Object(found.first().copied()))
+}
+
+/// Marker service noting [`register_get_behavior_context`] already ran on this VM, keeping repeated registration
+/// idempotent with zero native shadows.
+#[derive(Debug, Clone, Copy, Default)]
+struct GetContextBound;
+
+/// Binds `Engine.BehaviorBase.GetBehaviorContext` in `ParityMode::Off` (keep-existing, idempotent with zero native
+/// shadows; no-op in `ParityMode::Reference`). Kept out of [`register`] so `ow-mission`'s `bind_use` keeps its own
+/// binding order when the director is placed.
+pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off || vm.service::<GetContextBound>().is_some() {
+        return Ok(());
+    }
+    let Ok(id) = vm.find_function(GET_CONTEXT) else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(());
+    }
+    if !vm.is_bound(id) {
+        vm.register_native_for(id, Rc::new(get_context))?;
+    }
+    vm.add_service(GetContextBound)?;
+    Ok(())
 }
 
 fn static_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

@@ -283,6 +283,7 @@ fn toy_with(mode: ParityMode, extra: &[(&str, &[u8])]) -> Toy {
         ps
     };
     let ps = resolver(&mut vm, false);
+    declare(&mut vm, GET_CONTEXT, base, ps[1..].to_vec(), Some(o.clone()));
     declare(&mut vm, STATIC_CONTEXT, base, ps, Some(o.clone()));
     let ps = resolver(&mut vm, true);
     declare(&mut vm, STATIC_ALL_CONTEXTS, base, ps, Some(PropKind::Bool));
@@ -1192,4 +1193,50 @@ fn static_all_contexts_bytecode_caller_omits_optional_args_and_writes_back_local
         "StaticGetAllBehaviorContexts wrote resolved object back into caller's LocalContexts local"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `BehaviorBase.GetBehaviorContext` (`register_get_behavior_context`): resolves selectors 0/1/2/4 (and 3 -> None),
+/// is idempotent in Off with zero native shadows, and stays unbound in `ParityMode::Reference`.
+#[test]
+fn get_behavior_context_resolves_selectors_is_idempotent_and_off_only() {
+    let mut t = toy(ParityMode::Off);
+    t.vm.audit_native_shadows();
+    register_get_behavior_context(&mut t.vm).unwrap();
+    register_get_behavior_context(&mut t.vm).unwrap();
+    assert!(t.vm.native_shadows().is_empty(), "expected zero shadows, got {:?}", t.vm.native_shadows());
+
+    let self_obj = t.make("Engine.Object", "SelfObj");
+    let inst_obj = t.make("Engine.Object", "InstObj");
+    let other_obj = t.make("Engine.Object", "OtherObj");
+    let ctx_obj = t.make("Engine.Object", "CtxObj");
+    let zero = t.vm.space.classes.zero_value(&PropKind::Struct(t.context));
+
+    let call = |t: &mut Toy, sel: u8, explicit: Option<ObjRef>| {
+        let d = with(&t.vm, &zero, "BehaviorContext", Value::Byte(sel));
+        let d = with(&t.vm, &d, "ContextObject", Value::Object(explicit));
+        t.call(
+            GET_CONTEXT,
+            None,
+            vec![
+                d,
+                Value::Object(Some(self_obj)),
+                Value::Object(Some(inst_obj)),
+                Value::Object(Some(other_obj)),
+            ],
+        )
+        .unwrap()
+        .ret
+    };
+
+    assert_eq!(call(&mut t, 0, None), Value::Object(Some(self_obj)));
+    assert_eq!(call(&mut t, 1, None), Value::Object(Some(inst_obj)));
+    assert_eq!(call(&mut t, 2, None), Value::Object(Some(other_obj)));
+    assert_eq!(call(&mut t, 3, Some(ctx_obj)), Value::Object(None));
+    assert_eq!(call(&mut t, 4, Some(ctx_obj)), Value::Object(Some(ctx_obj)));
+
+    // Reference mode: register_get_behavior_context binds nothing.
+    let mut r = toy(ParityMode::Reference);
+    register_get_behavior_context(&mut r.vm).unwrap();
+    let rf = r.vm.find_function(GET_CONTEXT).unwrap();
+    assert!(!r.vm.is_bound(rf), "Reference must leave GetBehaviorContext unbound");
 }

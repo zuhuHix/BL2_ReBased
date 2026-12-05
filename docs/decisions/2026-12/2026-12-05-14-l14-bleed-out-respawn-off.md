@@ -83,12 +83,14 @@ landing first so every cross-reference resolves on `main`.
     - `crates/ow-combat/src/go_down.rs` (+ `go_down/tests.rs`): removes the `Pawn.SetAnchor` `NotPorted` placeholder
       and partial `WillowGlobals.GetVehicleLifetimeManager` binding, calling `crate::l14_respawn_tail::register(vm)`.
     - `crates/ow-cli/src/cmd/combat.rs` and `crates/ow-cli/src/cmd/slice_gate.rs` (+ `crates/ow-inventory/src/link6.rs`
-      + `link6_tests.rs`, `crates/ow-inventory/src/equip/natives.rs` + `natives/tests.rs`): wired existing
-      `ow_inventory::link6::PLAY_AK_EVENT` (`register_play_ak_event`, Off only, idempotent with `link6::register`, 0
-      shadows) and existing `ow_inventory::equip::natives::REMOVE_MODIFIER` (`register_remove_modifier`, Off only,
-      idempotent with `equip::natives::register`, 0 shadows) into `combat::world` and enabled existing
-      `ow_inventory::link6::enable_audio_stand_in` (`AudioStandIn`, Hub ruling on `NATIVE_ACTOR_SETBASE.md` §4.2,
-      `UNVERIFIED`) in `slice_gate::run_combat`.
+      + `link6_tests.rs`, `crates/ow-inventory/src/equip/natives.rs` + `natives/tests.rs`,
+      `crates/ow-behavior/src/kernel/run.rs` + `run_tests.rs`): wired existing `ow_inventory::link6::PLAY_AK_EVENT`
+      (`register_play_ak_event`, Off only, idempotent with `link6::register`, 0 shadows), existing
+      `ow_inventory::equip::natives::REMOVE_MODIFIER` (`register_remove_modifier`, Off only, idempotent with
+      `equip::natives::register`, 0 shadows), and `Engine.BehaviorBase.GetBehaviorContext`
+      (`ow_behavior::kernel::register_get_behavior_context`, `NATIVE_BEHAVIOR_CONTEXT.md`, Off only, idempotent, 0
+      shadows) into `combat::world` and enabled existing `ow_inventory::link6::enable_audio_stand_in` (`AudioStandIn`,
+      Hub ruling on `NATIVE_ACTOR_SETBASE.md` §4.2, `UNVERIFIED`) in `slice_gate::run_combat`.
 - **Tests (synthetic fixtures):**
   - `crates/ow-combat/src/l14_respawn_tail_tests.rs` (13 tests): covers `NATIVE_L14_BLEED_OUT_RESPAWN.md` §6 test
     groups 1–7 and 9–12, `NATIVE_AI_CLEAR_STATE.md` §2 (`WillowPawn.IsSplitScreen`: `false` for 0/1 local player,
@@ -110,6 +112,8 @@ landing first so every cross-reference resolves on `main`.
     `register_play_ak_event_is_off_only_and_idempotent_with_zero_shadows` and
     `register_remove_modifier_is_off_only_and_idempotent_with_zero_shadows` verifying standalone Off registration,
     idempotent composition with zero shadows, and `ParityMode::Reference` unchanged.
+  - `crates/ow-behavior/src/kernel/run_tests.rs`: added `get_behavior_context_resolves_selectors_is_idempotent_and_off_only`
+    verifying selectors 0/1/2/3/4, Off idempotency with zero shadows, and `ParityMode::Reference` unbound.
 - **Verified:** automated `cargo build --workspace` (0 warnings), `cargo test --workspace`, `tests/crate_edges_test.py`,
   `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py --range origin/main..HEAD` (0
   errors, 0 warnings); exact counts reported in the lane hand-back.
