@@ -1565,7 +1565,7 @@ fn o3_a_hand_defined_owner_class() {
     class(&mut vm, "Test.ToyHandOwner", stand_in, &[]);
     let (mut x, comp, root, _, _) = owner_case(vm, "Test.ToyHandOwner");
     let e = not_yet(refused_clean(&mut x, comp, root));
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(e.missing, Missing::NotPorted);
     assert!(e.what.contains("engine-native class Test.ToyNativeBase"), "{}", e.what);
 }
 
@@ -1697,7 +1697,7 @@ fn o7_a_resolved_no() {
     vm.space.classes.mark_native(plain).unwrap();
     let (mut x, comp, root, _, _) = owner_case(vm, "GearboxFramework.ToyPlain");
     let e = not_yet(refused_clean(&mut x, comp, root));
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(e.missing, Missing::NotPorted);
     assert!(e.what.contains("engine-native class GearboxFramework.ToyPlain"), "{}", e.what);
 }
 
