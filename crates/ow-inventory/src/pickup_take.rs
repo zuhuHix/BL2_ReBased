@@ -353,9 +353,6 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowInventory.IsDLCRequirementMet";
     let item = c.this.ok_or_else(|| bad(WHAT, "called without an item"))?;
     let vm: &Vm = c.vm;
-    if unloaded(vm, item) {
-        return Err(NotYet::not_ported("IsDLCRequirementMet: receiver not loaded (a load is a write)", RECORD_GAPS).into());
-    }
     let class = vm.space.heap.get(item)?.class;
     let native = ow_world::world::render_hooks::first_native(vm, class);
     if native.as_deref().is_some_and(|n| DLC_BASE_CLASSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
@@ -364,6 +361,9 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !native.as_deref().is_some_and(|n| DLC_BALANCE_CLASSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
         let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, item));
         return Err(NotYet::not_ported(format!("{OTHER_INVENTORY} {named}"), RECORD_GAPS).into());
+    }
+    if unloaded(vm, item) {
+        return Err(NotYet::not_ported("IsDLCRequirementMet: receiver not loaded (a load is a write)", RECORD_GAPS).into());
     }
     if c.arg_count() > 0 {
         let _ = object_of(c.arg(0)?, WHAT)?;

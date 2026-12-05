@@ -559,6 +559,16 @@ fn is_dlc_requirement_met_s_cases() {
     // Unknown native class outside 15-class census -> NotPorted.
     let unknown = x.make("Test.UnknownNativeInventory");
     assert_eq!(not_ported(x.dlc(unknown).unwrap_err()), format!("{OTHER_INVENTORY} Test.UnknownNativeInventory"));
+    // Residency check runs AFTER class ancestry dispatch: unloaded base-group receivers return true (no property
+    // reads in native), while unloaded balance-group receivers refuse with NotPorted.
+    for base in ["Engine.WillowInventory", "Engine.Weapon"] {
+        let lazy_base = x.stand_in(base);
+        assert_eq!(x.dlc(lazy_base).unwrap(), Value::Bool(true), "unloaded {base} -> true");
+    }
+    let lazy_weapon = x.stand_in("WillowGame.WillowWeapon");
+    assert_eq!(not_ported(x.dlc(lazy_weapon).unwrap_err()), "IsDLCRequirementMet: receiver not loaded (a load is a write)");
+    let lazy_unknown = x.stand_in("Test.UnknownNativeInventory");
+    assert_eq!(not_ported(x.dlc(lazy_unknown).unwrap_err()), format!("{OTHER_INVENTORY} Test.UnknownNativeInventory"));
 }
 
 /// 3.6, gaps 1.2–1.3, and scalar `array_dim == 1` hardening: mistyped/fixed-array declarations are data errors
