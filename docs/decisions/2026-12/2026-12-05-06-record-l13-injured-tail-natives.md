@@ -24,8 +24,8 @@ code, no dependency, and no bounds check changed.
   `research/script_disasm.py`, `tools/ghidra/class_layout.py`, and cooked `Startup.upk` / `WillowGame.upk` /
   `Engine.upk` / `GearboxFramework.upk` metadata. Raw output stays under ignored `local/analysis/l13_tail/`.
 - **Findings** (all **UNVERIFIED** in the running game):
-  - `SetupPostProcessOverlay(int, bool)` and `UpdatePlayerPostProcessOverlay(float)` perform zero rendering or
-    `LocalPlayer` calls: they are a pure state machine and tick loop over `WillowPlayerController.PostProcessOverlayList`
+  - `SetupPostProcessOverlay(int, bool)` and `UpdatePlayerPostProcessOverlay(float)` make no rendering or
+    `LocalPlayer` calls: they run a state machine and tick loop over `WillowPlayerController.PostProcessOverlayList`
     (`PPUPDATEPHASE_None -> TransitionIn -> TransitionHold -> TransitionOut -> Remove`), where a negative
     `SceneInterpolationDuration` (`-1.0` on `Behavior_PostProcessOverlay_0`'s hold phase) holds indefinitely until
     `ClearPostProcessOverlayQueue` removes the entry. The executable calls C-runtime `rand()` unconditionally on
@@ -73,14 +73,17 @@ code, no dependency, and no bounds check changed.
   - **R3 (approved, gated by `HeadlessPresentation`, logged as harness inputs):** under `HeadlessPresentation`, allow
     `SetOnlyOwnerSee`/`SetIgnoreOwnerHidden`/`SetDepthPriorityGroup`/`SetInWorldForeground` to validate declarations,
     dry-run, and write their reflected properties while skipping the unread scene-proxy reattach; `SetAbsolute` to
-    validate declarations, dry-run, and write its three flags + `bNeedsUpdateTransform` while skipping the unread
-    attached/owned transform refresh; `SetFloatParameter` on `Part_DownState_Screen` (classified load-free) to skip
-    the visual emitter-distribution lifetime clamp while updating `InstanceParameters`; and
-    `SetInstanceDataOwnerVisibility`/`SetOwnerNoSee` on owned components to preserve `NATIVE_ATTACH_MESH_TO_PICKUP.md`
-    §2.1.1's equality short-circuit, owner-residency, owner flag-declaration, and ownerless-scene checks while
-    bypassing only the immediate static/tick-disabled owner refresh and committing `bOwnerNoSee` (`UNVERIFIED (fitted)`)
-    + `bNeedsReattach`. Each R3 bypass refuses write-free with typed `NotPorted` when `HeadlessPresentation` is
-    disabled, while unread non-R3 paths (unloaded objects, ownerless non-zero `Scene`) keep typed `NotRead`.
+    reuse `primitive_scale.rs`'s deferred-transform owner checks (committing directly for unattached ownerless
+    components and ordinary owners, keeping typed `NotRead` for unloaded owners under either setting) while bypassing
+    only the unread ownerless-attached (`OWN_UPDATE`) and static/tick-disabled owner (`OWNER_UPDATE`) transform
+    refreshes; `SetFloatParameter` on `Part_DownState_Screen` (classified load-free) to skip the visual
+    emitter-distribution lifetime clamp while updating `InstanceParameters`; and
+    `SetInstanceDataOwnerVisibility`/`SetOwnerNoSee` on owned components to reuse `plan_flag` (validating `Owner`,
+    `Scene`, `bNeedsReattach`, and `bOwnerNoSee` declarations before the equal-value shortcut) and preserve
+    `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1's owner-residency, owner flag-declaration, and ownerless-scene checks
+    while bypassing only the immediate static/tick-disabled owner refresh and committing `bOwnerNoSee` (`UNVERIFIED
+    (fitted)`) + `bNeedsReattach`. Each R3 bypass refuses write-free with typed `NotPorted` when `HeadlessPresentation`
+    is disabled, while unread non-R3 paths (unloaded objects, ownerless non-zero `Scene`) keep typed `NotRead`.
 - **Review of #879, r1:** rewrote assignment-style pseudocode and local aliases in §§2–4 as plain behavioral prose;
   settled the `SetupPostProcessOverlay` `Min == Max` unconditional `rand()` draw as an explicit UNVERIFIED Off
   divergence and switched `Min != Max` to `NotPorted` (`NATIVE_PARTICLE_ACTIVATION.md`); replaced stale placeholder
@@ -92,3 +95,13 @@ code, no dependency, and no bounds check changed.
   classification, consistent `NotPorted` vs `NotRead` refusal kinds, and added the missing §7 fixtures; replaced
   parity-claim wording with "implements the documented `UNVERIFIED` branch" and carried `bOwnerNoSee`'s
   `UNVERIFIED (fitted)` qualifier forward.
+- **Review of #879, r2:** rewrote §2.3 (`TickPostProcessChainModifiers`) around observable effects (removing nested
+  loop mirroring and `record.Instance`/`param.CurrentValue` aliases) and removed `raw`/`player_count` aliases in §§3.1
+  and 4.1; explicitly mapped `OnPlayerEvent` onto `ow-behavior`'s `fire_event_with` (`"OnPlayerEvent"`,
+  `link_id = i32::from(EventOutput)`, `[Instigator, Other]`) and added a §7 two-output fixture; reused `plan_flag` in
+  `SetOwnerNoSee` so declarations are checked before equal-value short-circuiting and added an equal-value malformed
+  declaration fixture; aligned `SetAbsolute` with `primitive_scale.rs`'s deferred-transform owner checks (direct commit
+  for ordinary owners, `NotRead` for unloaded owners, R3 only for `OWN_UPDATE`/`OWNER_UPDATE`) with fixtures under both
+  `HeadlessPresentation` settings; narrowed the Link 14 scope claim to transition and screen-particle calls with a link
+  to `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`; replaced "pure" for the overlay routines with "no rendering or
+  `LocalPlayer` calls" across `NATIVE_INDEX.md`, `NATIVE_L13_INJURED_TAIL.md`, and this decision.

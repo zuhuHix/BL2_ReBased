@@ -9,12 +9,16 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-L13-INJURED-TAIL-NATIVE
   `WillowPlayerController.SetupPostProcessOverlay(int, bool)`. This note traces three distinct execution scopes:
   1. **Link 13 injured entry:** `WillowPawn.PlayInjured` -> `WillowPawn.injured.BeginState` and
      `WillowPlayerPawn.injured.BeginState`;
-  2. **Link 14 bleed progression (`bleed_frame`, `crates/ow-combat/src/run.rs`):** `SwitchToSidearm` ->
-     `GoToInjuredAndTargeted`, `SetupInjuredInteraction`, and `ShowScreenParticle`;
+  2. **Link 14 injured-transition and screen-particle calls (inside `bleed_frame`, `crates/ow-combat/src/run.rs`):**
+     `SwitchToSidearm` -> `GoToInjuredAndTargeted`, `SetupInjuredInteraction`, and `ShowScreenParticle` (narrowed to
+     those transition and screen-particle calls; see
+     [NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md](NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md) for the full Link 14
+     bleed-frame, death-camera, and respawn inventory including `ClearPostProcessOverlayQueue`, `StopCameraAnim`,
+     `TermRagdoll`, and `NoFailSetPawnLocation`);
   3. **Controller `PlayerTick`:** `WillowPlayerController.UpdatePlayerPostProcessOverlay` and
      `WillowPlayerController.TickPostProcessChainModifiers`.
 
-  It inventories every native reached across those three scopes (separating already-bound,
+  It inventories the natives reached across those three bounded call chains (separating already-bound,
   already-documented-elsewhere, and newly read), and documents the 13 newly read native groups needed in
   `ParityMode::Off`.
 - **Method.** Script bytecode was inspected with `research/script_disasm.py` against the local Borderlands 2 cooked
@@ -52,11 +56,13 @@ whose `OverlayParameters` has `MinTransitionInDuration` and `MaxTransitionInDura
 
 ### 1.2 Call-chain native inventory by execution scope (execution order)
 
-Every native reached across (a) **link 13 injured entry** (`WillowPawn.PlayInjured` ->
-`WillowPawn.injured.BeginState` / `WillowPlayerPawn.injured.BeginState`), (b) **link 14 bleed progression**
-(`SwitchToSidearm` -> `GoToInjuredAndTargeted` / `SetupInjuredInteraction` / `ShowScreenParticle`, run inside
-`bleed_frame` in `crates/ow-combat/src/run.rs`), and (c) **controller `PlayerTick`**
-(`UpdatePlayerPostProcessOverlay` and `TickPostProcessChainModifiers`):
+Natives reached across (a) **link 13 injured entry** (`WillowPawn.PlayInjured` -> `WillowPawn.injured.BeginState` /
+`WillowPlayerPawn.injured.BeginState`), (b) **link 14 injured-transition and screen-particle calls** (`SwitchToSidearm`
+-> `GoToInjuredAndTargeted` / `SetupInjuredInteraction` / `ShowScreenParticle`, run inside `bleed_frame` in
+`crates/ow-combat/src/run.rs`; for the broader Link 14 bleed-frame, death-camera, and respawn inventory including later
+calls such as `ClearPostProcessOverlayQueue` and `StopCameraAnim`, see
+[NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md](NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md)), and (c) **controller
+`PlayerTick`** (`UpdatePlayerPostProcessOverlay` and `TickPostProcessChainModifiers`):
 
 | Scope | Script Caller | Native | Status on `origin/main` (`51358c50`) | Record / Off action |
 |---|---|---|---|---|
@@ -110,9 +116,9 @@ Each checks `LocalPlayer(Player) != None` at entry and returns immediately when 
 
 ### 2.1 `WillowPlayerController.SetupPostProcessOverlay(int Index, bool bReset)` (UNVERIFIED)
 
-**Finding.** `SetupPostProcessOverlay` performs zero rendering, GPU, or `LocalPlayer` calls. It is a pure state
-machine over `WillowPlayerController.PostProcessOverlayList` (an array of
-`WillowPlayerController.PostProcessOverlayInfo` structs), advancing one entry through the four
+**Finding.** `SetupPostProcessOverlay` makes no rendering, GPU, or `LocalPlayer` calls; it advances a state machine
+over `WillowPlayerController.PostProcessOverlayList` (an array of
+`WillowPlayerController.PostProcessOverlayInfo` structs) through the four
 `WillowGame.IUpdatePostProcessOverride.EPostProcessOverrideUpdatePhase` phases (`0 = PPUPDATEPHASE_None`,
 `1 = PPUPDATEPHASE_TransitionIn`, `2 = PPUPDATEPHASE_TransitionHold`, `3 = PPUPDATEPHASE_TransitionOut`).
 
@@ -185,8 +191,8 @@ machine over `WillowPlayerController.PostProcessOverlayList` (an array of
 
 ### 2.2 `WillowPlayerController.UpdatePlayerPostProcessOverlay(float DeltaTime)` (UNVERIFIED)
 
-**Finding.** Pure array-tick loop over `WillowPlayerController.PostProcessOverlayList`, with zero rendering or
-`LocalPlayer` access.
+**Finding.** Array-tick routine over `WillowPlayerController.PostProcessOverlayList`, with no rendering or
+`LocalPlayer` calls.
 
 **Read behavior:**
 
@@ -215,33 +221,33 @@ machine over `WillowPlayerController.PostProcessOverlayList` (an array of
 **Finding.** Drives depth-of-field ray traces and material-effect scalar/vector parameter interpolation on
 `WillowPlayerController.PostProcessChainRecords`.
 
-**Read behavior:**
+**Read behavior (observable effects):**
 
-1. If `Actor.WorldInfo` is `None`, the call returns immediately with no writes.
-2. Walks `PostProcessChainRecords` in reverse order from the last element down to index `0`:
-   - **DOF update:** when the record's `DOFEffectModifier.bEnabled` is true and `WorldInfo.TimeSeconds` is at or past
-     the record's `NextDOFUpdateTime`, it iterates the effects on `record.Instance`, runs a world trace along the
-     controller's view direction from `200.0` to `100200.0` units to interpolate each depth-of-field effect's focus
-     distance, and advances `NextDOFUpdateTime` by `WorldInfo.TimeSeconds` plus the DOF update interval
-     (`identified by layout fit, UNVERIFIED (fitted)`).
-   - **Material effect modifiers:** walks the record's `AppliedModifiers` in reverse, and each modifier's
-     `ScalarParams` in reverse:
-     - evaluates the parameter's `MinInput`, `MaxInput`, `MinOutput`, and `MaxOutput` attribute-or-default structs
-       against the controller;
-     - updates and reads the raw input according to `ScalarParamOperand`: operand `0` evaluates the `Input`
-       attribute-or-default struct; operand `1` adds `DeltaTime` to `CurrentValue` (using `MaxInput` as the
-       completion target); operand `2` subtracts `DeltaTime` from `CurrentValue` (using `MinInput` as the completion
-       target);
-     - normalizes the raw input linearly across `[MinInput, MaxInput]`, clamps the normalized fraction to
-       `[0.0, 1.0]` when `bClampInput` is set, and remaps that fraction linearly across `[MinOutput, MaxOutput]`;
-     - whenever the remapped value differs from the modifier's `CachedValue` by more than `1e-8` and
-       `modifier.MaterialInstance` is non-None, it writes the remapped value to `param.CurrentValue` and pushes it to
-       `MaterialInstance` as a scalar parameter when `bVectorParam` is false or as a four-component equal vector when
-       `bVectorParam` is true; for scalar parameters when `PopWhenScalarParamIsMaxedOut` is set and the remapped
-       value is within `0.001` of the completion target, it removes that entry from `ScalarParams`;
-     - removes any `AppliedModifiers` entry whose `ScalarParams` array becomes empty.
-   - **Auto-pop:** when a record's `AppliedModifiers` array is empty and `PopWhenScalarParamIsMaxedOut` is true, it
-     dispatches the script event `PopPostProcessChain` (`identified by layout fit, UNVERIFIED (fitted)`).
+- **Absent world guard:** when `Actor.WorldInfo` is `None`, returns immediately with no writes.
+- **Chain-record updates:** processes the entries of `PostProcessChainRecords` in reverse order (so removing or popping
+  a chain record does not skip earlier entries). For each chain record:
+  - **Depth-of-field focus update:** when `DOFEffectModifier.bEnabled` is true and `WorldInfo.TimeSeconds` is at or
+    past `NextDOFUpdateTime`, traces along the controller's view direction from `200.0` to `100200.0` units to
+    interpolate the focus distance on each depth-of-field effect belonging to the chain instance, and advances
+    `NextDOFUpdateTime` to `WorldInfo.TimeSeconds` plus the DOF update interval (`identified by layout fit,
+    UNVERIFIED (fitted)`).
+  - **Material-effect parameter interpolation and pruning:** updates each applied modifier's `ScalarParams` entries
+    (pruning completed entries in reverse order so removals preserve remaining elements):
+    - evaluates `MinInput`, `MaxInput`, `MinOutput`, and `MaxOutput` attribute-or-default structs against the
+      controller;
+    - obtains the input value according to `ScalarParamOperand`: operand `0` evaluates the `Input` attribute-or-default
+      struct; operand `1` adds `DeltaTime` to `CurrentValue` (targeting `MaxInput` for completion); operand `2`
+      subtracts `DeltaTime` from `CurrentValue` (targeting `MinInput` for completion);
+    - normalizes that input linearly across `[MinInput, MaxInput]`, clamps the normalized fraction to `[0.0, 1.0]` when
+      `bClampInput` is set, and remaps it linearly across `[MinOutput, MaxOutput]`;
+    - whenever the remapped value differs from `CachedValue` by more than `1e-8` and the modifier's `MaterialInstance`
+      is non-`None`, writes the remapped value into `CurrentValue` and pushes it to `MaterialInstance` (as a scalar
+      parameter when `bVectorParam` is false, or as a four-component equal vector when `bVectorParam` is true);
+    - for scalar parameters when `PopWhenScalarParamIsMaxedOut` is set and the remapped value is within `0.001` of its
+      completion target, removes that entry from `ScalarParams`, and removes any `AppliedModifiers` entry whose
+      `ScalarParams` becomes empty.
+  - **Chain auto-pop:** when a record's `AppliedModifiers` is empty and `PopWhenScalarParamIsMaxedOut` is true,
+    dispatches the script event `PopPostProcessChain` (`identified by layout fit, UNVERIFIED (fitted)`).
 
 **Off contract:**
 
@@ -274,7 +280,8 @@ machine over `WillowPlayerController.PostProcessOverlayList` (an array of
 **Off contract:**
 
 - Receiver resident (`NotRead` if unloaded) and a `WillowWeapon` (`VmError::Script` otherwise).
-- Read `ZoomState` (enum property); return `Value::Bool(raw != 0)`. Load-free and write-free.
+- Read `ZoomState` (enum property); return `true` when `ZoomState` is non-zero (not `ZST_NotZoomed`) and `false` when
+  zero. Load-free and write-free.
 
 ### 3.2 `WillowPawn.SetInstanceDataOwnerVisibility(bool bVisible)` (UNVERIFIED)
 
@@ -304,17 +311,21 @@ machine over `WillowPlayerController.PostProcessOverlayList` (an array of
   1. Require the component to be resident (`NotRead` if unloaded).
   2. Skip components that are not `Engine.PrimitiveComponent` or whose `bIgnoreOwnerHidden` bool property is true
      (`VmError::Script` if `bIgnoreOwnerHidden` is missing or non-bool on a `PrimitiveComponent`).
-  3. Apply the full `PrimitiveComponent.SetOwnerNoSee(!bVisible)` preflight from
-     `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1 & §3.2 unchanged:
-     - **Equality short-circuit:** read `bOwnerNoSee` (`UNVERIFIED (fitted)`); if it already equals `!bVisible`, this
-       component needs no write and performs no `Owner` or `Scene` check.
-     - **Ownerless branch (`Owner == None`):** preserve `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1's ownerless-scene
-       rule verbatim (a non-zero `Scene` returns typed **`NotRead`** `REATTACH_SCENE` regardless of
-       `HeadlessPresentation`; a zero `Scene` plans `bOwnerNoSee = !bVisible` and `bNeedsReattach = true`).
-     - **Owned branch (`Owner != None`):** preserve `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1's owner-residency and
-       flag-declaration checks verbatim (an unloaded `Owner` returns typed **`NotRead`** regardless of
-       `HeadlessPresentation`; missing or wrongly typed `bStatic`, `bTickIsDisabled`, or `bDeleteMe` on `Owner`
-       returns `VmError::Script` regardless of `HeadlessPresentation`).
+  3. Reuse `ow_world::world::component_setters::plan_flag` and the `PrimitiveComponent.SetOwnerNoSee(!bVisible)`
+     preflight from `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1 & §3.2 unchanged:
+     - **Declaration checks and equality short-circuit (`plan_flag`):** `plan_flag` validates the component's
+       declarations for `Owner`, `Scene`, `bNeedsReattach` (`REATTACH_FIELDS`), and `bOwnerNoSee` (`UNVERIFIED
+       (fitted)`) **first** (`VmError::Script` if any of those four declarations is missing or wrongly typed), then
+       checks whether `bOwnerNoSee` already equals `!bVisible`. If already equal, this component needs no write and
+       skips reading `Owner` and `Scene` values.
+     - **Ownerless branch (`Owner == None`, reached only when `bOwnerNoSee` changes):** preserve
+       `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1's ownerless-scene rule verbatim (a non-zero `Scene` returns typed
+       **`NotRead`** `REATTACH_SCENE` regardless of `HeadlessPresentation`; a zero `Scene` plans
+       `bOwnerNoSee = !bVisible` and `bNeedsReattach = true`).
+     - **Owned branch (`Owner != None`, reached only when `bOwnerNoSee` changes):** preserve
+       `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1.1's owner-residency and flag-declaration checks verbatim (an unloaded
+       `Owner` returns typed **`NotRead`** regardless of `HeadlessPresentation`; missing or wrongly typed `bStatic`,
+       `bTickIsDisabled`, or `bDeleteMe` on `Owner` returns `VmError::Script` regardless of `HeadlessPresentation`).
        - For an ordinary owner (`!bStatic && !bTickIsDisabled`, or `bDeleteMe` set): plans `bOwnerNoSee = !bVisible`
          and `bNeedsReattach = true` directly with no R3 bypass needed.
        - **Only** when `Owner` has (`bStatic || bTickIsDisabled`) and `!bDeleteMe` (the immediate owner-component
@@ -379,8 +390,8 @@ than `ISA_KilledEnemy` (`2`); on `ISA_KilledEnemy` (`2`) it drives kill-skill ti
 2. **Kill-skill branch (when `SkillAction` equals `ISA_KilledEnemy`, `2`):**
    - Records the prior value of `WillowPlayerController.KillSkillTimeRemaining` before overwriting it.
    - Resolves the active player count from the world's `GameInfo` (identified by layout fit, `UNVERIFIED (fitted)`;
-     defaults to `1` when the engine or game info is absent), and fetches the entry at index `player_count - 1` from
-     `WillowGlobals.GetGlobalsDefinition()`'s kill-skill duration table (identified by layout fit,
+     defaults to `1` when the engine or game info is absent), and fetches the entry at the zero-based index one below
+     that count from `WillowGlobals.GetGlobalsDefinition()`'s kill-skill duration table (identified by layout fit,
      `UNVERIFIED (fitted)`; uses `0.0` when the definition is absent or the index is out of range).
    - Tests whether `WillowPlayerController.PlayerSkillTree` is non-None and its overridable query for any skill of
      type `ST_KillSkill` (`3`) returns true (identified by layout fit, `UNVERIFIED (fitted)`).
@@ -442,20 +453,33 @@ calling `BodyClass.PlayerEventDef.OnPlayerEvent(ConsumerHandle, PEM_PlayerDown, 
      return `None` as a write-free no-op.
    - If `TheConsumerHandle` is invalid or not registered/active in `BehaviorKernel`: return `None` as a write-free
      no-op.
-4. **Matching event and write-free payload preflight (reusing `NATIVE_ACTIVATE_BEHAVIOR_EVENT_PARAMETERS.md` §4):**
+4. **Kernel input mapping, matching event, and write-free payload preflight (reusing
+   `NATIVE_ACTIVATE_BEHAVIOR_EVENT_PARAMETERS.md` §4 and `ow-behavior`'s `fire_event_with`):**
+   - **Exact kernel parameter mapping (`UNVERIFIED` in game):** maps directly onto `ow-behavior`'s existing
+     `BehaviorKernel` event dispatch (`crates/ow-behavior/src/kernel.rs:1097`, matching
+     `ActivateBehaviorEventFromScript` in `crates/ow-behavior/src/kernel/natives.rs:577-603`):
+     - kernel event name (`event`): `"OnPlayerEvent"`;
+     - outgoing-link filter (`link_id`): `i32::from(EventOutput)` (the `EPlayerEventMessage` enum value, e.g., `19` for
+       `PEM_PlayerDown`, selecting only that single outgoing link id instead of `-1` broadcast);
+     - typed payload (`payload`): two-element `BVAR_Object` slice `[Instigator, Other]` (connection index `0` for
+       `Instigator`, connection index `1` for `Other`, each `None` when omitted).
    - Decode the resident `BehaviorProviderDefinition` without loading any additional object. If no sequence on the
-     provider declares an `'OnPlayerEvent'` event matching `EventOutput`, return `None` as a write-free no-op.
-   - Before any `BehaviorKernel` trigger count, variable binding, or heap property changes (because kernel state
-     lives outside the heap), run `NATIVE_ACTIVATE_BEHAVIOR_EVENT_PARAMETERS.md` §4's write-free payload preflight
-     over the two-element `BVAR_Object` payload `[Instigator, Other]` across **every sequence of the provider that
-     has a matching `'OnPlayerEvent'` event entry (enabled or not, open or not)**:
-     - for every `BVARLINK_Output` link at connection index `0` or `1` targeting a `BVAR_Object` variable: plain
-       object binding (supported);
+     provider declares an `'OnPlayerEvent'` event matching the outgoing-link filter `i32::from(EventOutput)`, return
+     `None` as a write-free no-op.
+   - Before any `BehaviorKernel` trigger count, variable binding, or heap property changes (because kernel state lives
+     outside the heap), run `NATIVE_ACTIVATE_BEHAVIOR_EVENT_PARAMETERS.md` §4's write-free payload preflight
+     (`check_payload("OnPlayerEvent", payload)`) over the two-element `BVAR_Object` payload `[Instigator, Other]`
+     across **every sequence of the provider that has a matching `'OnPlayerEvent'` event entry (enabled or not, open or
+     not)**:
+     - for every `BVARLINK_Output` link at connection index `0` or `1` targeting a `BVAR_Object` variable: plain object
+       binding (supported);
      - for mismatched variable types: no binding (supported);
      - for a named Kismet variable target: refuse write-free with typed **`NotRead`**
        (`"PlayerEventProviderDefinition.OnPlayerEvent: payload entry into a Kismet variable"`).
-5. **Dispatch:** after preflight passes, dispatch the matched `'OnPlayerEvent'` sequence(s) in `ow-behavior`'s
-   `BehaviorKernel` against `TheConsumerHandle` with the two `BVAR_Object` arguments `(Instigator, Other)`.
+5. **Dispatch:** after preflight passes, invoke `fire_event_with(vm, "OnPlayerEvent", &DetMap::new(),
+   i32::from(EventOutput), Some(&payload))` on `TheConsumerHandle`'s registered provider slot in `ow-behavior`'s
+   `BehaviorKernel`, firing only outgoing link `i32::from(EventOutput)` with the two `BVAR_Object` arguments
+   `(Instigator, Other)`.
 
 ### 4.3 `WillowBaseStats.IncrementIntStat(name StatId, optional int IncAmount)` (UNVERIFIED)
 
@@ -537,21 +561,37 @@ effects, zero scene or owner calls).
      deferred-reattach owner gate noted in `NATIVE_ATTACH_MESH_TO_PICKUP.md` §2.1, `identified by layout fit,
      UNVERIFIED (fitted)`), invokes the owner's component-update virtual (body not read).
 
-**Off contract (load-free, atomic preflight before any write):**
+**Off contract (load-free, atomic preflight reusing `primitive_scale.rs`'s deferred-transform owner checks):**
 
 - Receiver resident (`NotRead` if unloaded) and an `Engine.PrimitiveComponent` (`VmError::Script` otherwise); verify
   declarations for `AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`, `bNeedsUpdateTransform`, `bAttached`
   (bools) and `Owner` (object) (`VmError::Script` if missing or wrongly typed).
 - Resolve omitted optional bool arguments from the component's current `AbsoluteTranslation`, `AbsoluteRotation`,
   and `AbsoluteScale`.
-- When `Owner == None && !bAttached` (unattached standalone component): dry-run `check_write` for all four bools
-  (`AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`, `bNeedsUpdateTransform`), then commit all four
-  (implements the documented `UNVERIFIED` branch directly; no unread call reached).
-- When `Owner != None || bAttached` (such as `ShowScreenParticle`, which calls `AttachComponent` immediately before
-  `SetAbsolute(true, true, true)`): under **Approved Hub Ruling R3** (§6), when `HeadlessPresentation` is enabled,
-  dry-run `check_write` for all four bools, commit them, and log a harness input skipping the attached/owned
-  transform refresh; when `HeadlessPresentation` is disabled, refuse write-free with typed **`NotPorted`**
-  (`"PrimitiveComponent.SetAbsolute: attached/owned transform update requires HeadlessPresentation"`).
+- Apply the exact deferred-transform update checks shared with `PrimitiveComponent.SetScale`
+  (`crates/ow-world/src/world/primitive_scale.rs`, `NATIVE_PRIMITIVE_SETSCALE.md`):
+  - **Unloaded `Owner`:** when `Owner` is non-`None` and unloaded, refuse write-free with typed **`NotRead`**
+    (`UNLOADED_OWNER`) under **either** `HeadlessPresentation` setting (never routed through R3).
+  - **Resident `Owner`:** validate `bStatic`, `bTickIsDisabled`, and `bDeleteMe` bool declarations on `Owner`
+    (`VmError::Script` if missing or wrongly typed):
+    - **Ordinary owner (`!bStatic && !bTickIsDisabled`, or `bDeleteMe` set):** no unread owner refresh is reached.
+      Dry-run `check_write` and commit all four bools (`AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`,
+      `bNeedsUpdateTransform = true`) directly under **either** `HeadlessPresentation` setting, with no R3 bypass and
+      no harness log.
+    - **Static or tick-disabled live owner (`(bStatic || bTickIsDisabled) && !bDeleteMe`, the `OWNER_UPDATE` branch
+      that may call the unread owner component-update virtual):** gated by **Approved Hub Ruling R3** (§6) — refuses
+      write-free with typed **`NotPorted`**
+      (`"PrimitiveComponent.SetAbsolute: static/tick-disabled owner transform update requires HeadlessPresentation"`)
+      when `HeadlessPresentation` is disabled, and dry-run/commits all four bools plus an R3 harness log when
+      `HeadlessPresentation` is enabled.
+  - **Ownerless (`Owner == None`):**
+    - When `!bAttached` (standalone unattached): dry-run `check_write` and commit all four bools directly under either
+      setting with no R3 bypass.
+    - When `bAttached` is true (the `OWN_UPDATE` branch that may call the unread component transform-update virtual):
+      gated by **Approved Hub Ruling R3** (§6) — refuses write-free with typed **`NotPorted`**
+      (`"PrimitiveComponent.SetAbsolute: ownerless attached transform update requires HeadlessPresentation"`) when
+      `HeadlessPresentation` is disabled, and dry-run/commits all four bools plus an R3 harness log when
+      `HeadlessPresentation` is enabled.
 
 ### 5.3 `PrimitiveComponent.SetOnlyOwnerSee(bool)`, `SetIgnoreOwnerHidden(bool)`, `SetDepthPriorityGroup(ESceneDepthPriorityGroup)`, `SetInWorldForeground(bool)` (UNVERIFIED)
 
@@ -666,8 +706,11 @@ The three rulings settled in decision `2026-12-05-06` (`ParityMode::Off` only, `
   1. `PrimitiveComponent.SetOnlyOwnerSee`, `SetIgnoreOwnerHidden`, `SetDepthPriorityGroup`, and
      `SetInWorldForeground` validate and write their reflected properties (`bOnlyOwnerSee`, `bIgnoreOwnerHidden`,
      `DepthPriorityGroup`, `bInWorldForeground`) and skip the unresolved scene-proxy reattach;
-  2. `PrimitiveComponent.SetAbsolute` writes `AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`,
-     and `bNeedsUpdateTransform = true`, skipping the unread attached/owned transform refresh;
+  2. `PrimitiveComponent.SetAbsolute` reuses `primitive_scale.rs`'s deferred-transform owner checks (committing
+     `AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`, and `bNeedsUpdateTransform = true` directly with no
+     R3 bypass for unattached ownerless components and for ordinary owners, and keeping typed `NotRead` for unloaded
+     owners under either setting), bypassing **only** the unread `OWN_UPDATE` (ownerless `bAttached`) and
+     `OWNER_UPDATE` (static or tick-disabled non-`bDeleteMe` owner) refresh branches under R3;
   3. `ParticleSystemComponent.SetFloatParameter` on `Part_DownState_Screen` (classified load-free) logs and skips
      the visual emitter-distribution `max(30.0, Param)` clamp while performing the `InstanceParameters` update;
   4. `WillowPawn.SetInstanceDataOwnerVisibility` (and `PrimitiveComponent.SetOwnerNoSee` on owned components)
@@ -712,8 +755,12 @@ All tests use invented packages/classes built with the existing synthetic test h
      true` entries produce zero writes.
    - Unowned `PrimitiveComponent` entry (zero `Scene`) with `bIgnoreOwnerHidden == false` sets
      `bOwnerNoSee = !bVisible` and `bNeedsReattach = true` (checking inverted polarity: `bVisible = true` ->
-     `bOwnerNoSee = false`, `bVisible = false` -> `bOwnerNoSee = true`); an already-equal `bOwnerNoSee` performs zero
-     writes and skips owner/scene checks.
+     `bOwnerNoSee = false`, `bVisible = false` -> `bOwnerNoSee = true`); an already-equal `bOwnerNoSee` with valid
+     `Owner`, `Scene`, `bNeedsReattach`, and `bOwnerNoSee` declarations performs zero writes and skips reading `Owner`
+     and `Scene` values.
+   - **Equal-value with malformed declaration (`plan_flag`):** `bOwnerNoSee` already equals `!bVisible`, while one of
+     `Owner`, `Scene`, or `bNeedsReattach` is missing or wrongly typed -> refuses with `VmError::Script` from
+     `plan_flag` before short-circuiting.
    - Preserved `SetOwnerNoSee` invariants even when `HeadlessPresentation` is enabled: unloaded `Owner` returns
      **`NotRead`**, ownerless non-zero `Scene` returns **`NotRead`** (`REATTACH_SCENE`), missing owner bool
      declaration returns `VmError::Script`, ordinary owner succeeds without logging R3.
@@ -730,10 +777,12 @@ All tests use invented packages/classes built with the existing synthetic test h
    - `ISA_FriendWentDown (10)` and all values `!= 2`: exact no-op in Off, zero writes.
    - `ISA_KilledEnemy (2)`: typed **`NotRead`** in Off (no silent drop), while `Reference` keeps its no-op.
 7. **`PlayerEventProviderDefinition.OnPlayerEvent`:**
-   - **Successful two-object dispatch:** resident `BehaviorProviderDefinition` with an `'OnPlayerEvent'` sequence for
-     `PEM_PlayerDown (19)` and `BVARLINK_Output` links at indices `0` and `1` bound to `BVAR_Object` variables ->
-     dispatches through `BehaviorKernel`, binding `Instigator` to index `0` and `Other` to index `1` and firing the
-     sequence.
+   - **Successful two-object dispatch and two-output filtering:** resident `BehaviorProviderDefinition` with an
+     `'OnPlayerEvent'` event declaring two distinct outgoing links (e.g., output link `19` for `PEM_PlayerDown` and
+     another output link such as `2`) and `BVARLINK_Output` links at indices `0` and `1` bound to `BVAR_Object`
+     variables -> calling `OnPlayerEvent(..., PEM_PlayerDown (19), Instigator, Other)` dispatches through
+     `BehaviorKernel` (`fire_event_with` with `link_id = 19`), binding `Instigator` to index `0` and `Other` to index
+     `1` and firing **only** output link `19` without triggering output link `2`.
    - **Missing-kernel path:** resident `BehaviorProviderDefinition` with no `BehaviorKernel` service installed ->
      write-free no-op.
    - **Guard precedence (`unloaded provider` vs `inactive handle`):** `BehaviorProviderDefinition == None` -> no-op;
@@ -751,9 +800,13 @@ All tests use invented packages/classes built with the existing synthetic test h
    - `SetOnlyOwnerSee`, `SetIgnoreOwnerHidden`, `SetDepthPriorityGroup`, and `SetInWorldForeground`: each checks
      property declaration (`VmError::Script` if missing/wrong kind), refuses write-free with **`NotPorted`** when
      `HeadlessPresentation` is disabled, and writes its reflected property + harness log when enabled.
-   - `SetAbsolute` defaults omitted args to current flags and writes all three + `bNeedsUpdateTransform = true` when
-     unattached/unowned regardless of setting; when attached or owned, refuses write-free with **`NotPorted`** when
-     `HeadlessPresentation` is disabled and writes all four bools + harness log when enabled.
+   - `SetAbsolute` defaults omitted args to current flags and writes all three + `bNeedsUpdateTransform = true`
+     directly (zero R3 log) for both an unattached ownerless component and an **ordinary resident owner**
+     (`!bStatic && !bTickIsDisabled`, or `bDeleteMe` set) under **both** `HeadlessPresentation` disabled and enabled;
+     for an **unloaded owner**, refuses write-free with typed **`NotRead`** (`UNLOADED_OWNER`) under **both**
+     `HeadlessPresentation` disabled and enabled; for an **ownerless `bAttached` component** (`OWN_UPDATE`) or a
+     **static/tick-disabled non-`bDeleteMe` owner** (`OWNER_UPDATE`), refuses write-free with typed **`NotPorted`**
+     when `HeadlessPresentation` is disabled and writes all four bools + R3 harness log when enabled.
    - `SetMaterialParameter` updates existing `(Name, PSPT_Material)` entry in place or appends one, updating
      `bIsViewRelevanceDirty`; `'None'` name is a no-op.
    - `SetFloatParameter` updates existing `(Name, PSPT_Scalar)` entry in place or appends one on normal templates
