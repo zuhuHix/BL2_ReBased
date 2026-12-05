@@ -20,8 +20,9 @@ lane:
 - **`RF_ClassDefaultObject`** is bit 9 (`1 << 9`, `0x200`) and **`RF_ArchetypeObject`** is bit 10 (`1 << 10`, `0x400`)
   of the 64-bit little-endian `ObjectFlags` word; `Pawn.GetBoundingCylinder` queries `UObject::IsTemplate` with their
   union (`0x600`).
-- `UObject::IsTemplate` walks `this` and each successive `Outer` until `None`, returning `true` if any object on the
-  chain intersects the requested 64-bit mask (or if the mask is all-ones) and `false` otherwise.
+- `UObject::IsTemplate(TemplateTypes)` holds if and only if either `TemplateTypes` has all 64 bits set, or at least one
+  object in the receiver and its `Outer` ancestor chain (up to `None`) has a non-zero bitwise intersection between its
+  64-bit `ObjectFlags` and `TemplateTypes`.
 - `ULinkerLoad::CreateExport` preserves bits 9 and 10 directly from the export table's 8-byte little-endian
   `ObjectFlags` into the constructed object's in-memory `ObjectFlags`.
 - In `ParityMode::Off`, `ow-package` decodes the 8 export flag bytes as `u64`, `ow-object` / `ow-store` records them on

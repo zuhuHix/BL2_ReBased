@@ -1,16 +1,17 @@
 # Native rules: `UObject::IsTemplate` and export `ObjectFlags` for `Actor.GetBoundingCylinder` (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE` (decision
-`2026-12-05-22`), unblocking refusal **T** (`Actor.GetBoundingCylinder: whether the actor is a template`) in
-`crates/ow-world/src/world/bounding_cylinder.rs` for vertical-slice links 3 and 5 (`kill_enemy` / `loot_drop_on_kill`).
+`2026-12-05-22`), supplying clean-room evidence to unblock refusal **T** (`Actor.GetBoundingCylinder: whether the actor is
+a template`) in `crates/ow-world/src/world/bounding_cylinder.rs` (which remains in place on `main` awaiting a follow-up
+implementation lane) for vertical-slice links 3 and 5 (`kill_enemy` / `loot_drop_on_kill`).
 
 **How it was read.** No `bl-sdk` session was granted and no live evidence was recorded for this pass. Native behaviour
 was read from the installed `Borderlands2.exe` with Ghidra 12.1.4 in read-only mode under the machine run lock
 (`tools/ghidra/run.ps1 -ReadOnly`, `tools/ue_lock.ps1`) and checked against structural oracles across the nine cooked
-code packages and four cooked level/dynamic packages (`Sanctuary_P.upk`, `SanctuaryAir_P.upk`, `Sanctuary_Dynamic.upk`,
-`Glacial_Dynamic.upk`, `SouthernShelf_Dynamic.upk`). Written in our own words as observable behaviour only: no
-decompiler listings, executable addresses, struct byte offsets, vtable indices, or call skeletons are reproduced here.
-**Every rule here is UNVERIFIED in the running game** until the live checks in section 6 confirm it.
+code packages and four cooked level/dynamic packages (`Sanctuary_P.upk`, `Sanctuary_Dynamic.upk`, `Glacial_Dynamic.upk`,
+`SouthernShelf_Dynamic.upk`). Written in our own words as observable behaviour only: no decompiler listings, executable
+addresses, struct byte offsets, vtable indices, or call skeletons are reproduced here. **Every rule here is UNVERIFIED
+in the running game** until the live checks in section 6 confirm it.
 
 **Clean room.** This lane writes documentation only and touches no runtime code. A fresh implementation lane implements
 from this note alone (and must warn the maintainer on any edit to `crates/ow-package/`, a sensitive file under
@@ -23,7 +24,7 @@ from this note alone (and must warn the maintainer on any edit to `crates/ow-pac
 | `RF_ClassDefaultObject` bit | Bit 9 of 64-bit `ObjectFlags` (`1 << 9`, decimal `512`, `0x200`) | high | UNVERIFIED |
 | `RF_ArchetypeObject` bit | Bit 10 of 64-bit `ObjectFlags` (`1 << 10`, decimal `1024`, `0x400`) | high | UNVERIFIED |
 | Default `UObject::IsTemplate` mask | `RF_ClassDefaultObject \| RF_ArchetypeObject` (bits 9 and 10; decimal `1536`, `0x600`), passed by `Pawn.GetBoundingCylinder` | high | UNVERIFIED |
-| `UObject::IsTemplate` walk | Walks the receiver and each successive `Outer` until `Outer` is `None`; returns `true` as soon as any object on the chain matches the requested 64-bit mask (or if the requested mask has all 64 bits set), else `false` | high | UNVERIFIED |
+| `UObject::IsTemplate` predicate | True iff the requested 64-bit mask has all 64 bits set, or at least one object in the receiver and its `Outer` ancestor chain (up to `None`) has a non-zero intersection between its 64-bit `ObjectFlags` and the requested mask; false otherwise | high | UNVERIFIED |
 | Package export `ObjectFlags` transfer | The 8 flag bytes in each package export table entry (`crates/ow-package/src/tables.rs`) are a little-endian 64-bit unsigned integer; `ULinkerLoad::CreateExport` preserves bits 9 and 10 directly into the constructed object's in-memory `ObjectFlags` without shifting or remapping | high | UNVERIFIED |
 | Structural oracle across cooked UPKs | Bit 9 matches `Default__*` 3,339/3,339 across all 9 code packages (0 false positives/negatives across 102,676 exports); all 574 local archetype targets in `Engine.upk` and `WillowGame.upk` carry bit 9 or 10 on their `Outer` chain; all 6,319 `TheWorld.PersistentLevel.*` exports in `Sanctuary_P.upk` and all 10 placed `WillowAIPawn` exports in `Sanctuary_Dynamic.upk` have both bits clear, while all 19 `WillowAIPawn` archetypes in `Sanctuary_Dynamic.upk` have bit 10 set | high | UNVERIFIED |
 | Hub rulings required | None | — | — |
@@ -36,12 +37,12 @@ from this note alone (and must warn the maintainer on any edit to `crates/ow-pac
   - **`RF_ArchetypeObject`**: bit **10** (`1u64 << 10`, decimal `1024`, `0x400`).
   - **Combined default template mask**: `RF_ClassDefaultObject | RF_ArchetypeObject` (bits 9 and 10, decimal `1536`,
     `0x600`).
-- **Behaviour of `UObject::IsTemplate(TemplateTypes)`:**
+- **Predicate of `UObject::IsTemplate(TemplateTypes)`:**
   - Accepts a 64-bit flag mask `TemplateTypes` (defaulting to the combined mask `0x600`).
-  - Examines the receiver first, then follows its `Outer` link repeatedly until `Outer` is `None`.
-  - At each object on that chain, if the bitwise AND of that object's 64-bit `ObjectFlags` with `TemplateTypes` is
-    non-zero — or if `TemplateTypes` itself has all 64 bits set (`u64::MAX`) — `IsTemplate` returns `true` immediately.
-  - If the chain ends at `None` without matching, `IsTemplate` returns `false`.
+  - An object satisfies `IsTemplate(TemplateTypes)` if and only if either `TemplateTypes` has all 64 bits set (all-ones
+    mask), or at least one object in the chain formed by the receiver and its successive `Outer` ancestors (terminating
+    at `None`) has a non-zero bitwise intersection between its 64-bit `ObjectFlags` and `TemplateTypes`. Otherwise the
+    predicate is `false`.
 - **Call site in `Pawn.GetBoundingCylinder`:**
   - `Pawn.GetBoundingCylinder` calls `IsTemplate` with the combined mask `0x600` (`RF_ClassDefaultObject |
     RF_ArchetypeObject`) when `CylinderComponent != CollisionComponent` to decide whether to read `CylinderComponent`'s
@@ -65,7 +66,7 @@ from this note alone (and must warn the maintainer on any edit to `crates/ow-pac
 
 Checked across all nine cooked code packages (`Core.upk`, `Engine.upk`, `GameFramework.upk`, `GearboxFramework.upk`,
 `GFxUI.upk`, `IpDrv.upk`, `OnlineSubsystemSteamworks.upk`, `WillowGame.upk`, `AkAudio.upk`; 102,676 exports total) and
-cooked level/dynamic packages (`Sanctuary_P.upk`, `SanctuaryAir_P.upk`, `Sanctuary_Dynamic.upk`, `Glacial_Dynamic.upk`,
+four cooked level/dynamic packages (`Sanctuary_P.upk`, `Sanctuary_Dynamic.upk`, `Glacial_Dynamic.upk`,
 `SouthernShelf_Dynamic.upk`):
 
 1. **`RF_ClassDefaultObject` (bit 9, `0x200`) vs `Default__*`:** across all nine code packages, bit 9 is set on every
@@ -101,18 +102,22 @@ All reads remain strictly **load-free** and **write-free** inside `Actor.GetBoun
    (or equivalent recorded flag bits for `RF_ClassDefaultObject` / `RF_ArchetypeObject`) on `Object` whenever an
    `Origin::Export` or `Origin::Resource` handle is created from a package export table entry, without adding any lazy
    load inside `template()`.
-3. **`ow-world` (`crates/ow-world/src/world/bounding_cylinder.rs`, `template()`):** walk `this` and each successive
-   `obj.outer` (with cycle guard, read-only):
-   - `Origin::Default { .. }` -> return `Ok(true)` immediately (always carries `RF_ClassDefaultObject`).
-   - `Origin::Runtime` -> neither template bit is set on the object itself; continue walking `obj.outer` (a runtime
-     object whose outer is a template is itself a template).
-   - `Origin::Export { .. }` or `Origin::Resource { .. }`:
-     - If `object_flags` was recorded from the export table: if `(flags & 0x600) != 0`, return `Ok(true)` immediately;
-       otherwise continue walking `obj.outer`.
-     - If `object_flags` is `None` (not recorded, e.g., a synthetic stand-in constructed without export flags): mark
-       `unknown = true` and keep walking (so an ancestor `Origin::Default` or template-flagged export still resolves to
-       `Ok(true)`; if the chain ends without a template match, return refusal **T**, `NotYet { NotRead }`).
-   - Reaching `outer == None` with `unknown == false` returns `Ok(false)` (live).
+3. **`ow-world` (`crates/ow-world/src/world/bounding_cylinder.rs`, `template()`):** evaluate the `IsTemplate(0x600)`
+   predicate read-only (with cycle protection) over the receiver and its `Outer` ancestor chain:
+   - A class-default handle (`Origin::Default`) always satisfies the predicate (`RF_ClassDefaultObject` is inherently
+     present), so any receiver that is itself a class default or has a class-default ancestor answers `true`.
+   - A runtime-allocated handle (`Origin::Runtime`) carries neither template bit itself and therefore inherits template
+     status solely from its `Outer` chain.
+   - An export or resource handle (`Origin::Export` or `Origin::Resource`) whose export flags were recorded satisfies
+     the predicate whenever bits 9 or 10 (`0x600`) are set on those flags, and otherwise defers to its `Outer` chain.
+   - **Missing-flag refusal boundary:** When an export or resource handle on the chain has no recorded export flags
+     (for example, a synthetic handle constructed without package export flags), template status is unknown for that
+     node alone. Any confirmed template ancestor higher in the `Outer` chain still resolves the answer to `true`;
+     however, if the chain terminates without any confirmed template match and at least one export or resource handle
+     on the chain lacked recorded flags, `template()` must refuse with refusal **T** (`NotYet { NotRead }`) rather
+     than assuming `false`.
+   - The answer is `false` (live) only when the `Outer` chain terminates at `None` with no template match and no
+     missing-flag export or resource handles.
 4. **No `ParityMode::Reference` change:** `Actor.GetBoundingCylinder` remains Off-only; `ParityMode::Reference` is
    unchanged.
 5. **No Hub rulings required:** every bit position and transfer rule is directly read from the executable and confirmed
@@ -146,12 +151,21 @@ Use synthetic fixtures only (`AGENTS.md` rule 9):
 
 ## 6. Live `bl-sdk` confirmation checklist (RTSE way)
 
-No live session was run for this note. To promote these rules from `UNVERIFIED` to verified in a future `bl-sdk` session:
+No live session was run for this note. To promote the `GetBoundingCylinder` template rules from `UNVERIFIED` to verified
+in a future `bl-sdk` session:
 
-1. Inspect `ObjectFlags` on a `Default__WillowAIPawn` CDO, a loaded `WillowAIPawn` archetype (e.g. from
-   `Sanctuary_Dynamic.upk`), a placed `WillowAIPawn` under `TheWorld.PersistentLevel`, and a dynamically spawned
-   `WillowAIPawn`, confirming bit 9 (`0x200`) on the CDO, bit 10 (`0x400`) on the archetype, and both bits clear on the
-   placed and spawned pawns.
-2. Call `GetBoundingCylinder` on a placed/spawned `WillowAIPawn` whose `CylinderComponent` differs from
-   `CollisionComponent` versus an archetype `WillowAIPawn`, confirming the archetype uses `CylinderComponent` while the
-   placed/spawned pawn uses the colliding components' bounding box.
+1. **Direct flags on CDO, archetype, placed, and spawned pawns:** Inspect `ObjectFlags` on a `Default__WillowAIPawn`
+   CDO, a loaded `WillowAIPawn` archetype (e.g. from `Sanctuary_Dynamic.upk`), a placed `WillowAIPawn` under
+   `TheWorld.PersistentLevel`, and a dynamically spawned `WillowAIPawn`, confirming bit 9 (`0x200`) on the CDO, bit 10
+   (`0x400`) on the archetype, and both bits clear on the placed and spawned pawns.
+2. **Outer-chain template inheritance (guards against a receiver-only implementation):** Inspect a subobject whose own
+   bits 9 and 10 are clear while its `Outer` is a template (for example, a default subobject component owned by
+   `Default__WillowAIPawn` or a component owned by a loaded `WillowAIPawn` archetype in `Sanctuary_Dynamic.upk`), and
+   confirm `IsTemplate` (or `GetBoundingCylinder` template-path behaviour on a template-owned actor/subobject) treats it
+   as a template through its `Outer` chain.
+3. **End-to-end `GetBoundingCylinder`:** Call `GetBoundingCylinder` on a placed/spawned `WillowAIPawn` whose
+   `CylinderComponent` differs from `CollisionComponent` versus an archetype `WillowAIPawn`, confirming the archetype
+   uses `CylinderComponent` while the placed/spawned pawn uses the colliding components' bounding box.
+4. **Scope limit (all-ones mask stays `UNVERIFIED`):** Because `GetBoundingCylinder` only queries the two-bit union
+   `0x600`, passing items 1–3 above confirms the `0x600` outer-chain predicate only; the all-ones (`u64::MAX`) mask
+   special case remains **`UNVERIFIED`** unless directly exercised in a live call with an all-ones mask.
