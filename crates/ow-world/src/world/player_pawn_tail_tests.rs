@@ -877,3 +877,78 @@ fn heightfield_components_bucket6_guards() {
         assert_eq!(x.rb_writes(p), 0, "{cls}");
     }
 }
+
+/// Pre-Sol audit (#923): non-resident receiver (`InitializeRBPhysics`, `OnNativeApplyBodyClassStartingValuesHook`,
+/// `GetPlayerPawnDataManager`) and non-resident `EngineObject` refuse write-free with `NotRead`.
+#[test]
+fn unloaded_receivers_and_engine_object_refuse_write_free() {
+    let mut x = fx();
+    let short_pawn = x
+        .vm
+        .space
+        .alloc_stand_in(x.player, "ShortPawn", Origin::Default { class: x.player })
+        .unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    match x.rb(short_pawn).unwrap_err() {
+        VmError::NotYet(ny) => assert_eq!(ny.missing, Missing::NotRead),
+        other => panic!("expected NotRead on unloaded pawn in InitializeRBPhysics, got {other:?}"),
+    }
+    match x.vm.call(x.hook, Some(short_pawn), vec![]).unwrap_err() {
+        VmError::NotYet(ny) => assert_eq!(ny.missing, Missing::NotRead),
+        other => panic!("expected NotRead on unloaded pawn in ApplyHook, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // Non-resident EngineObject refuses write-free when bucket 3 reads PhysXLevel.
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let sm_cls = x.vm.space.classes.by_path("Engine.StaticMesh").unwrap();
+    let mesh = x.make(sm_cls, "SM_0");
+    let (p, made) = pawn_with(&mut x, &[("Engine.StaticMeshComponent", "SMComp")]);
+    x.set(made[0], "StaticMesh", Value::Object(Some(mesh)));
+    let eng_cls = x.vm.space.classes.by_path("Engine.GameEngine").unwrap();
+    let short_eng = x.vm.space.alloc_stand_in(eng_cls, "ShortEngine", Origin::Default { class: eng_cls }).unwrap();
+    x.vm.add_service(EngineObject(short_eng)).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    match x.rb(p).unwrap_err() {
+        VmError::NotYet(ny) => assert_eq!(ny.missing, Missing::NotRead),
+        other => panic!("expected NotRead on unloaded EngineObject, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // Non-resident WillowGlobals refuses write-free in GetPlayerPawnDataManager.
+    let globals_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowGlobals",
+            Some(obj_cls),
+            vec![PropertyDecl::new(x.vm.space.names.intern("ThePlayerPawnDataManager"), PropKind::Object { class: obj_cls })],
+        )
+        .unwrap();
+    ow_vm::api::NativePack::register(&crate::world::pawn_data::Pack, &mut x.vm).unwrap();
+    let ret_name = x.vm.space.names.intern("ReturnValue");
+    let f_get = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowGlobals.GetPlayerPawnDataManager").unwrap(),
+                crate::world::pawn_data::GET_MANAGER,
+            )
+            .with_owner(globals_cls)
+            .with_result(PropertyDecl::new(ret_name, PropKind::Object { class: obj_cls })),
+        )
+        .unwrap();
+    let short_globals = x
+        .vm
+        .space
+        .alloc_stand_in(globals_cls, "ShortGlobals", Origin::Default { class: globals_cls })
+        .unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    match x.vm.call(f_get, Some(short_globals), vec![]).unwrap_err() {
+        VmError::NotYet(ny) => assert_eq!(ny.missing, Missing::NotRead),
+        other => panic!("expected NotRead on unloaded WillowGlobals, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+    assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
+}

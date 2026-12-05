@@ -89,7 +89,7 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use super::bounding_cylinder::{BOUNDS_LAYER, REFUSAL_L};
-use super::component_setters::{Want, bad, bool_of, object_of, schemas, write};
+use super::component_setters::{Want, after_writes, bad, bool_of, fits, object_of, schemas, write};
 use super::online::EngineObject;
 
 /// The record of the rules.
@@ -295,6 +295,7 @@ fn physx_level(vm: &Vm) -> Result<i32, VmError> {
         return Ok(0);
     };
     let engine = engine.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+    require_resident(vm, engine)?;
     let class = vm.space.heap.get(engine)?.class;
     let p = vm.space.prop(class, "PhysXLevel").ok_or_else(|| bad(RB, "the engine object declares no PhysXLevel"))?;
     match vm.space.classes.decl(p).map(|d| &d.kind) {
@@ -498,6 +499,7 @@ fn back_linked(vm: &Vm, component: ObjRef, parent: ObjRef) -> Result<bool, VmErr
 pub fn initialize_rb_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| bad(RB, "called without a pawn"))?;
     let vm: &Vm = c.vm;
+    require_resident(vm, pawn)?;
     schemas(
         vm,
         pawn,
@@ -555,10 +557,23 @@ pub fn initialize_rb_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if let Some(entry) = pushing {
         answer(attached(vm, pawn, false, entry)?)?;
     }
-    for w in writes {
-        write(c.vm, w.component, "bSkelCompFixed", Value::Bool(fixed), RB)?;
+    for w in &writes {
+        fits(vm, w.component, "bSkelCompFixed", &Value::Bool(fixed), RB)?;
         if w.empty_cloth {
-            write(c.vm, w.component, "ClothMeshIndexData", Value::array(Vec::new()), RB)?;
+            fits(vm, w.component, "ClothMeshIndexData", &Value::array(Vec::new()), RB)?;
+        }
+    }
+    let mut written = false;
+    for w in writes {
+        let done = write(c.vm, w.component, "bSkelCompFixed", Value::Bool(fixed), RB);
+        if written {
+            done.map_err(after_writes)?;
+        } else {
+            done?;
+        }
+        written = true;
+        if w.empty_cloth {
+            write(c.vm, w.component, "ClothMeshIndexData", Value::array(Vec::new()), RB).map_err(after_writes)?;
         }
     }
     Ok(Value::None)
@@ -609,6 +624,7 @@ pub fn get_linear_color(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 pub fn apply_hook(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerPawn.OnNativeApplyBodyClassStartingValuesHook";
     let pawn = c.this.ok_or_else(|| bad(WHAT, "called without a pawn"))?;
+    require_resident(c.vm, pawn)?;
     schemas(c.vm, pawn, &[("ImmuneToFallingDamage", Want::Bool)], WHAT)?;
     write(c.vm, pawn, "ImmuneToFallingDamage", Value::Bool(true), WHAT)?;
     Ok(Value::None)

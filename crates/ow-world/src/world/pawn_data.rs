@@ -81,10 +81,20 @@ impl NativePack for Pack {
     }
 }
 
+fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+        return Err(NotYet::not_read(format!("{what}: receiver is not loaded (a load is a write)"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
 /// The globals set-up step for `ThePlayerPawnDataManager` on `globals` (section 2.2; UNVERIFIED in game). A field
 /// already set is kept; otherwise reuses the first live non-pending-kill `WillowPlayerPawnDataManager`, or creates one
 /// from class defaults. Returns the manager the field holds afterwards.
 pub fn set_up(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, VmError> {
+    require_resident(vm, globals, GET_MANAGER)?;
     if let Some(m) = object(&vm.space, globals, FIELD)? {
         return Ok(m);
     }
@@ -104,6 +114,7 @@ fn get_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(globals) = c.this else {
         return Ok(Value::Object(None));
     };
+    require_resident(c.vm, globals, GET_MANAGER)?;
     Ok(Value::Object(object(&c.vm.space, globals, FIELD)?))
 }
 
