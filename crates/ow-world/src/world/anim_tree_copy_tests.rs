@@ -4378,3 +4378,110 @@ fn gaps_parity_mode_reference_unchanged() {
         assert!(!vm.has_native(key), "{key}");
     }
 }
+
+/// Pre-Sol audit (#911 vs #908 `2e93ff8a3`): Matinee `InterpGroupInst.Group` refuses write-free with
+/// `LayerAbsent("Matinee camera-track teardown")`, unloaded `InterpGroupInst` refuses write-free with `NotRead`,
+/// unbound native `OnInit` refuses write-free in preflight, `OnInit` failing after base writes carries
+/// `after_partial_writes`, and `AnimNodeRandom` repick refuses write-free without resizing `RandomInfo`.
+#[test]
+fn gaps_pre_sol_matinee_preflight_and_partial_writes() {
+    use ow_core::notyet::is_partial_writes;
+    use ow_vm::api::FunctionDecl;
+    use ow_vm::error::VmError;
+    use crate::world::anim_node_init::{MATINEE_CAMERA_TEARDOWN, RANDOM_REPICK, plan, write_head};
+
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let group_cls = class(&mut x.vm, "Engine.InterpGroup", x.object, &[]);
+    let igi_cls = class(&mut x.vm, "Engine.InterpGroupInst", x.object, &[("Group", o.clone())]);
+    let cam_cls = class(&mut x.vm, "Engine.CameraAnimInst", x.object, &[
+        ("bFinished", PropKind::Bool),
+        ("bAutoReleaseWhenFinished", PropKind::Bool),
+        ("MoveTrack", o.clone()),
+        ("MoveInst", o.clone()),
+        ("SourceAnimNode", o.clone()),
+        ("InterpGroupInst", o.clone()),
+    ]);
+    let comp = x.component();
+
+    // 1. InterpGroupInst with Group != None refuses write-free with LayerAbsent("Matinee camera-track teardown").
+    let seq = x.obj(SEQUENCE);
+    let cam = x.vm.space.alloc(cam_cls, "CamMatinee", None, Origin::Runtime).unwrap();
+    let igi = x.vm.space.alloc(igi_cls, "IgiMatinee", None, Origin::Runtime).unwrap();
+    let grp = x.vm.space.alloc(group_cls, "GrpMatinee", None, Origin::Runtime).unwrap();
+    x.set(igi, "Group", Value::Object(Some(grp)));
+    x.set(cam, "InterpGroupInst", Value::Object(Some(igi)));
+    x.set(seq, "ActiveCameraAnimInstance", Value::Object(Some(cam)));
+    let before = x.vm.space.heap.committed_writes();
+    let n = not_yet(plan(&x.vm, comp, &[seq], None).unwrap_err());
+    assert_eq!(n.missing, Missing::LayerAbsent(MATINEE_CAMERA_TEARDOWN));
+    assert!(!is_partial_writes(&n.what), "write-free preflight");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 2. Unloaded InterpGroupInst refuses write-free with NotRead.
+    let short_igi = x.vm.space.alloc_stand_in(igi_cls, "ShortIgi", Origin::Default { class: igi_cls }).unwrap();
+    x.set(cam, "InterpGroupInst", Value::Object(Some(short_igi)));
+    let before = x.vm.space.heap.committed_writes();
+    let n = not_yet(plan(&x.vm, comp, &[seq], None).unwrap_err());
+    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 3. InterpGroupInst with Group == None succeeds cleanly.
+    x.set(igi, "Group", Value::Object(None));
+    x.set(cam, "InterpGroupInst", Value::Object(Some(igi)));
+    plan(&x.vm, comp, &[seq], None).unwrap();
+    write_head(&mut x.vm, comp, seq, None).unwrap();
+    assert_eq!(x.get(cam, "bFinished"), Value::Bool(true));
+    assert_eq!(x.get(seq, "ActiveCameraAnimInstance"), Value::Object(None));
+
+    // 4. Unbound native OnInit refuses write-free in preflight; bound OnInit returning NotYet after base writes
+    //    carries `after_partial_writes`.
+    let node_cls = x.vm.space.classes.by_path("Engine.AnimNode").unwrap();
+    let f_on_init = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.AnimNode.OnInit").unwrap(),
+                "AnimNode.OnInit()",
+            )
+            .with_owner(node_cls),
+        )
+        .unwrap();
+    x.vm.declare_method(node_cls, "OnInit", None, f_on_init).unwrap();
+    let n_obj = x.obj("Engine.AnimNode");
+    x.set(n_obj, "bCallScriptEventOnInit", Value::Bool(true));
+    let before = x.vm.space.heap.committed_writes();
+    let ny = not_yet(plan(&x.vm, comp, &[n_obj], None).unwrap_err());
+    assert_eq!(ny.missing, Missing::NotPorted);
+    assert!(!is_partial_writes(&ny.what), "unbound native OnInit refuses write-free");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    x.vm.register_native(
+        "AnimNode.OnInit()",
+        Rc::new(|_| Err(VmError::NotYet(ow_core::NotYet::not_ported("synthetic OnInit stop", "test")))),
+    )
+    .unwrap();
+    plan(&x.vm, comp, &[n_obj], None).unwrap();
+    let ny = not_yet(write_head(&mut x.vm, comp, n_obj, None).unwrap_err());
+    assert!(is_partial_writes(&ny.what), "OnInit error after base writes must carry after_partial_writes: {}", ny.what);
+
+    // 5. AnimNodeRandom repick refuses write-free with NotPorted without resizing RandomInfo.
+    let blend_base = x.vm.space.classes.by_path(BLEND).unwrap();
+    let rand_info = strukt(&mut x.vm, "Test.PreSolRandomAnimInfo", &[("bStillFrame", PropKind::Bool)]);
+    let rand_cls = class(&mut x.vm, "Engine.AnimNodeRandom", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("RandomInfo", arr(PropKind::Struct(rand_info))),
+        ("PlayingSeqNode", o.clone()),
+    ]);
+    let rnd = x.vm.space.alloc(rand_cls, "PreSolRand", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, rnd, &[(None, 0.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    x.set(rnd, "RandomInfo", Value::array(vec![]));
+    let before = x.vm.space.heap.committed_writes();
+    let ny = not_yet(plan(&x.vm, comp, &[rnd], None).unwrap_err());
+    assert_eq!(ny.missing, Missing::NotPorted);
+    assert_eq!(ny.what, RANDOM_REPICK);
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "Random repick must be write-free");
+    assert_eq!(x.get(rnd, "RandomInfo").elements().unwrap().len(), 0, "RandomInfo must not be resized");
+    assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
+}

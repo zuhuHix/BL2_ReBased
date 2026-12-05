@@ -31,7 +31,7 @@ use ow_vm::error::VmError;
 
 use super::additive_override::{self, Reads, resident};
 use super::anim_tree_copy::{class_of, class_path, elements, object_of, read, truth, write};
-use super::body_composition::{field, set_field};
+use super::body_composition::{Counters, after_writes, field, set_field};
 use super::per_bone_weights::{self, Build, MAX_BONES, too_many_bones};
 use super::skeletal::{self, ReferenceSkeleton};
 
@@ -57,6 +57,8 @@ const AUTO_NAME: &str = "Add_None";
 pub const ENTRY_WEIGHTS: &str = "AnimNodeSpecialMoveBlend: the per-bone weight build of an entry";
 /// `AnimNodeRandom` RNG repick boundary (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 7.3 item 5).
 pub const RANDOM_REPICK: &str = "AnimNodeRandom: random child and play-rate draw during initialisation";
+/// Matinee camera-track teardown layer (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 3).
+pub const MATINEE_CAMERA_TEARDOWN: &str = "Matinee camera-track teardown";
 /// The interface H's owner test names.
 pub const SPECIAL_MOVE_INTERFACE: &str = "GearboxFramework.SpecialMoveInterface";
 /// The interface `WillowAnimNode_Simple` checks on `SkelComponent.Owner`.
@@ -760,12 +762,87 @@ fn check_entry_weights(vm: &Vm, component: ObjRef, node: ObjRef, path: &str, par
     Ok(())
 }
 
+/// Read-only, load-free event/method preflight (`NATIVE_ANIM_NODE_INIT_GAPS.md` sections 1 & 5):
+/// refuses write-free if `o`'s class code is unloaded or if the resolved method is an unbound native.
+fn preflight_event_lookup(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let f = match ow_vm::states::find_loaded_event(vm, o, name)? {
+        None => {
+            let class = class_path(vm, class_of(vm, o)?);
+            return Err(not_read(format!("{class}.{name}: class code is not loaded (a load is a write)")));
+        }
+        Some(None) => return Ok(false),
+        Some(Some(f)) => f,
+    };
+    if let Some(decl) = vm.function(f)
+        && let Some(key) = decl.native_key.as_deref()
+        && !vm.has_native(key)
+    {
+        return Err(NotYet::not_ported(format!("{key} (unbound native in AnimNode init)"), RECORD_GAPS).into());
+    }
+    Ok(true)
+}
+
+/// Preflights `bPlayActiveChild` child residency and `ReplayAnim`/`PlayAnim` lookup for `AnimNodeBlendList::SetActiveChild`.
+fn preflight_blend_list_replay(vm: &Vm, node: ObjRef, children: &[Value], child_index: i32) -> Result<(), VmError> {
+    if !opt_bool(vm, node, "bPlayActiveChild")? || children.is_empty() {
+        return Ok(());
+    }
+    let ci = usize::try_from(child_index).ok().filter(|&i| i < children.len()).unwrap_or(0);
+    if let Some(child_anim) = object_of(&field(vm, &children[ci], "Anim", "AnimBlendChild")?)
+        && is_a(vm, class_of(vm, child_anim)?, "Engine.AnimNodeSequence")
+    {
+        if !resident(vm, child_anim)? {
+            return Err(not_read(not_loaded(vm, child_anim)));
+        }
+        if !preflight_event_lookup(vm, child_anim, "ReplayAnim")? {
+            preflight_event_lookup(vm, child_anim, "PlayAnim")?;
+        }
+    }
+    Ok(())
+}
+
+/// Preflights `ActiveCameraAnimInstance` residency, Matinee `InterpGroupInst.Group` teardown boundary, and field schema.
+fn preflight_camera_stop(vm: &Vm, cam: ObjRef, path: &str) -> Result<(), VmError> {
+    if !resident(vm, cam)? {
+        return Err(not_read(not_loaded(vm, cam)));
+    }
+    if let Some(igi) = opt_read(vm, cam, "InterpGroupInst")?.and_then(|v| object_of(&v)) {
+        if !resident(vm, igi)? {
+            return Err(not_read(not_loaded(vm, igi)));
+        }
+        if opt_read(vm, igi, "Group")?.and_then(|v| object_of(&v)).is_some() {
+            return Err(NotYet::layer_absent(
+                "AnimNodeSequence.StopCameraAnim: InterpGroupInst.TermGroupInst",
+                MATINEE_CAMERA_TEARDOWN,
+                RECORD_GAPS,
+            )
+            .into());
+        }
+    }
+    for f in ["bFinished", "MoveTrack", "MoveInst", "SourceAnimNode"] {
+        read(vm, cam, f)?;
+    }
+    if path != WILLOW_SEQUENCE {
+        read(vm, cam, "bAutoReleaseWhenFinished")?;
+    }
+    Ok(())
+}
+
 /// The preflight's check of one node (module documentation), reading `node` (a template node) and `component`.
 fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -> Result<(), VmError> {
+    if !resident(vm, component)? {
+        return Err(not_read(not_loaded(vm, component)));
+    }
+    if !resident(vm, node)? {
+        return Err(not_read(not_loaded(vm, node)));
+    }
     let (k, path) = kind(vm, node)?;
     // A, the base every implementation runs first.
     for name in ["bRelevant", "bJustBecameRelevant", "NodeTotalWeight", "NodeTickTag", "bCallScriptEventOnInit"] {
         read(vm, node, name)?;
+    }
+    if truth(&read(vm, node, "bCallScriptEventOnInit")?) {
+        preflight_event_lookup(vm, node, "OnInit")?;
     }
     read(vm, component, "TickTag")?;
     let children = if runs_b(k) { slots(vm, node)? } else { Vec::new() };
@@ -778,7 +855,10 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
     }
     if runs_c(k) {
         read(vm, node, "TargetWeight")?;
-        read(vm, node, "ActiveChildIndex")?;
+        let active = int_of(&read(vm, node, "ActiveChildIndex")?);
+        if non_additive_sum(vm, &children)? <= 1e-5 {
+            preflight_blend_list_replay(vm, node, &children, active)?;
+        }
     }
     if runs_d(k) {
         for name in ["AnimSeqName", "AnimLinkupIndex", "CachedNumDesiredBones"] {
@@ -824,17 +904,9 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 array_struct_layout(vm, anim_set, "LinkupCache")?;
             }
         }
-        // Section 3 (`CAMERA`): validate ActiveCameraAnimInstance fields.
+        // Section 3 (`CAMERA`): validate ActiveCameraAnimInstance fields and Matinee InterpGroupInst boundary.
         if let Some(cam) = object_of(&read(vm, node, "ActiveCameraAnimInstance")?) {
-            if !resident(vm, cam)? {
-                return Err(not_read(not_loaded(vm, cam)));
-            }
-            for f in ["bFinished", "MoveTrack", "MoveInst", "SourceAnimNode"] {
-                read(vm, cam, f)?;
-            }
-            if path != WILLOW_SEQUENCE {
-                read(vm, cam, "bAutoReleaseWhenFinished")?;
-            }
+            preflight_camera_stop(vm, cam, &path)?;
         }
     }
     match k {
@@ -851,6 +923,38 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
         Kind::Slot | Kind::H => {
             read(vm, node, "TargetWeight")?;
             read(vm, node, "SynchNode")?;
+            // Section 5.2: preflight child/owner residency and `OnAnimEnd` lookup when SetTargetAnim will run.
+            if non_additive_sum(vm, &children)? <= 1e-5 {
+                let target = opt_int(vm, node, "TargetChildIndex")?;
+                let ci = usize::try_from(target).ok().filter(|&i| i < children.len()).unwrap_or(0);
+                let mut need_on_anim_end = false;
+                for (i, slot) in children.iter().enumerate() {
+                    if i == ci {
+                        continue;
+                    }
+                    let cur_w = float(&field(vm, slot, "Weight", "AnimBlendChild")?);
+                    if cur_w > 1e-5 || i32::try_from(i).ok() == Some(target) {
+                        if let Some(child) = object_of(&field(vm, slot, "Anim", "AnimBlendChild")?)
+                            && is_a(vm, class_of(vm, child)?, "Engine.AnimNodeSequence")
+                        {
+                            if !resident(vm, child)? {
+                                return Err(not_read(not_loaded(vm, child)));
+                            }
+                            if opt_bool(vm, child, "bCauseActorAnimEnd")? {
+                                need_on_anim_end = true;
+                            }
+                        }
+                    }
+                }
+                if need_on_anim_end
+                    && let Some(o) = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v))
+                {
+                    if !resident(vm, o)? {
+                        return Err(not_read(not_loaded(vm, o)));
+                    }
+                    preflight_event_lookup(vm, o, "OnAnimEnd")?;
+                }
+            }
             if k == Kind::H {
                 parameters_element(vm, node)?;
                 let params = elements(&read(vm, node, "AnimParameters")?, "AnimParameters")?;
@@ -896,7 +1000,17 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
             for f in ["PropertyName", "bUseOwnersBase", "CachedOwner", "bForceUpdate"] {
                 read(vm, node, f)?;
             }
-            read(vm, component, "Owner")?;
+            if let Some(a) = object_of(&read(vm, component, "Owner")?) {
+                if !resident(vm, a)? {
+                    return Err(not_read(not_loaded(vm, a)));
+                }
+                if truth(&read(vm, node, "bUseOwnersBase")?)
+                    && let Some(base) = opt_read(vm, a, "Base")?.and_then(|v| object_of(&v))
+                    && !resident(vm, base)?
+                {
+                    return Err(not_read(not_loaded(vm, base)));
+                }
+            }
         }
         Kind::BlendMultiBone => {
             elements(&read(vm, node, "SourceRequiredBones")?, "SourceRequiredBones")?;
@@ -936,21 +1050,21 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 active = 0;
             }
             let playing = object_of(&read(vm, node, "PlayingSeqNode")?);
-            let early_return = usize::try_from(active)
-                .ok()
-                .filter(|&i| i < children.len() && i < info.len())
-                .and_then(|i| {
-                    let root = object_of(&field(vm, &children[i], "Anim", "AnimBlendChild").ok()?)?;
-                    let play = playing?;
-                    let reachable = is_reachable(vm, root, play).ok()?;
-                    if !reachable {
-                        return Some(false);
+            let early_return = if let Some(i) = usize::try_from(active).ok().filter(|&i| i < children.len() && i < info.len()) {
+                match (object_of(&field(vm, &children[i], "Anim", "AnimBlendChild")?), playing) {
+                    (Some(root), Some(play)) if is_reachable(vm, root, play)? => {
+                        if !resident(vm, play)? {
+                            return Err(not_read(not_loaded(vm, play)));
+                        }
+                        let is_playing = opt_bool(vm, play, "bPlaying")?;
+                        let still = truth(&field(vm, &info[i], "bStillFrame", "RandomAnimInfo")?);
+                        is_playing || still
                     }
-                    let is_playing = opt_bool(vm, play, "bPlaying").ok()?;
-                    let still = truth(&field(vm, &info[i], "bStillFrame", "RandomAnimInfo").ok()?);
-                    Some(is_playing || still)
-                })
-                .unwrap_or(false);
+                    _ => false,
+                }
+            } else {
+                false
+            };
             if !early_return {
                 return Err(NotYet::not_ported(RANDOM_REPICK, RECORD_GAPS).into());
             }
@@ -980,17 +1094,36 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
         Kind::BlendByAimState => {
             read(vm, node, "bCurrentAimAtTarget")?;
             read(vm, node, "BlendTime")?;
-            read(vm, component, "Owner")?;
+            let aim = match object_of(&read(vm, component, "Owner")?) {
+                Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN) => {
+                    if !resident(vm, o)? {
+                        return Err(not_read(not_loaded(vm, o)));
+                    }
+                    opt_bool(vm, o, "bShouldUseAimAtActor")?
+                }
+                _ => false,
+            };
+            preflight_blend_list_replay(vm, node, &children, i32::from(aim))?;
         }
         Kind::BlendSwitch => {
-            read(vm, node, "DefaultSwitch")?;
-            elements(&read(vm, node, "ChildSwitches")?, "ChildSwitches")?;
+            let def_sw = read(vm, node, "DefaultSwitch")?;
+            let switches = elements(&read(vm, node, "ChildSwitches")?, "ChildSwitches")?;
             read(vm, node, "CurrentSwitch")?;
             read(vm, node, "BlendTime")?;
+            if let Value::Name(def_sw) = def_sw
+                && def_sw != NameId::NONE
+                && let Some(idx) = switches.iter().position(|v| matches!(v, Value::Name(n) if *n == def_sw))
+            {
+                preflight_blend_list_replay(vm, node, &children, i32::try_from(idx).unwrap_or(0))?;
+            }
         }
         Kind::BlendTurning => {
             read(vm, node, "PrevAngle")?;
-            read(vm, component, "Owner")?;
+            if let Some(o) = object_of(&read(vm, component, "Owner")?)
+                && !resident(vm, o)?
+            {
+                return Err(not_read(not_loaded(vm, o)));
+            }
         }
         Kind::Simple => {
             for f in ["bAdditive", "bMirror", "SeqNode", "CachedAnimPlayer"] {
@@ -1430,8 +1563,9 @@ fn write_d(vm: &mut Vm, component: ObjRef, node: ObjRef, path: &str) -> Result<(
     }
     write_int(vm, node, "CachedNumDesiredBones", 0)?;
     write(vm, node, "AnimSeqName", kept)?;
-    // Section 3 (`CAMERA`): stop ActiveCameraAnimInstance.
+    // Section 3 (`CAMERA`): stop ActiveCameraAnimInstance (refusing Matinee InterpGroupInst.Group teardown).
     if let Some(cam) = object_of(&read(vm, node, "ActiveCameraAnimInstance")?) {
+        preflight_camera_stop(vm, cam, path)?;
         write(vm, cam, "bFinished", Value::Bool(true))?;
         write(vm, cam, "MoveTrack", Value::Object(None))?;
         write(vm, cam, "MoveInst", Value::Object(None))?;
@@ -1526,6 +1660,11 @@ fn write_entry_weights(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(
 /// The head of `node`'s initialisation for `component` ([`Step::Head`]): A (plus `OnInit`), B, and every
 /// implementation's steps except a slot's tail ([`write_tail`]).
 pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&Build>) -> Result<(), VmError> {
+    let before = Counters::read(vm);
+    write_head_inner(vm, component, node, build).map_err(|e| after_writes(vm, before, e))
+}
+
+fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&Build>) -> Result<(), VmError> {
     let (k, path) = kind(vm, node)?;
     // A.
     write(vm, node, "bRelevant", Value::Bool(false))?;
@@ -1958,6 +2097,11 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
 /// The tail of slot node `node`'s initialisation for `component` ([`Step::Tail`]): H's steps 3 to 9, after its
 /// children's.
 pub fn write_tail(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), VmError> {
+    let before = Counters::read(vm);
+    write_tail_inner(vm, component, node).map_err(|e| after_writes(vm, before, e))
+}
+
+fn write_tail_inner(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), VmError> {
     let (k, _) = kind(vm, node)?;
     match k {
         Kind::Slot | Kind::H => {
