@@ -221,7 +221,11 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropKind, Value), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} declares no {name}", class_path(vm, o))))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let kind = decl.kind.clone();
     Ok((kind, vm.space.read(o, PropAddr::scalar(p))?.clone()))
 }
 
@@ -1027,6 +1031,14 @@ fn commit(c: &mut NativeCall<'_>, plan: &Plan) -> Result<Value, VmError> {
     }
     if tr.force_floor {
         let p = c.vm.space.prop(class, "bForceFloorCheck").ok_or_else(|| script("no bForceFloorCheck".to_string()))?;
+        let decl = c.vm.space.classes.decl(p).ok_or_else(|| script("bForceFloorCheck has no declaration".to_string()))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+            return Err(script(format!(
+                "bForceFloorCheck is declared as {}[{}], expected scalar bool",
+                decl.kind.kind_name(),
+                decl.array_dim
+            )));
+        }
         c.vm.space.write(plan.actor, PropAddr::scalar(p), Value::Bool(true))?;
     }
     let p = c.vm.space.prop(class, "Physics").ok_or_else(|| script("the class declares no Physics".to_string()))?;

@@ -1600,3 +1600,33 @@ fn cylinder_line_check_equations() {
     assert!((t_side - 0.499).abs() < 1e-5, "t_side={t_side}");
     assert_eq!(n_side, [1.0, 0.0, 0.0]);
 }
+
+#[test]
+fn fixed_array_force_floor_check_is_rejected_write_free() {
+    let (mut x, source, _) = floor_world();
+    let pawn_cls = x.vm().space.heap.get(source).unwrap().class;
+    let p_bad = ow_object::layout::PropertyDecl::new(
+        x.vm().space.names.intern("bForceFloorCheck"),
+        PropKind::Bool,
+    )
+    .with_array_dim(2);
+    let bad_cls = x
+        .vm()
+        .space
+        .classes
+        .define("Test.BadForceFloorPawn", Some(pawn_cls), vec![p_bad])
+        .unwrap();
+    let pawn = x
+        .vm()
+        .space
+        .alloc(bad_cls, "BadFloorPawn", None, Origin::Runtime)
+        .unwrap();
+    let col = x.get(source, "CollisionComponent");
+    x.set(pawn, "CollisionComponent", col);
+    x.set(pawn, "Physics", Value::Byte(PHYS_FALLING));
+    let writes = x.vm().space.heap.committed_writes();
+    let err = x.same(pawn, PHYS_WALKING).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for array_dim=2 bForceFloorCheck, got {err:?}");
+    assert_eq!(x.vm().space.heap.committed_writes(), writes, "zero writes on fixed-array bForceFloorCheck");
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(PHYS_FALLING));
+}
