@@ -157,6 +157,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
         // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
         ow_inventory::manager::register_iterators(&mut world.vm)?;
+        // WillowPlayerController.GetInventoryPawn() (NATIVE_PICKUP.md, NATIVE_GO_DOWN_PATH.md, UNVERIFIED; lane
+        // IMPL-COMBAT-GET-INVENTORY-PAWN): the combat go-down path reaches it. Off only; idempotent with
+        // `ow_inventory::pickup::register` / `ow_inventory::manager::Pack`.
+        ow_inventory::pickup::register_get_inventory_pawn(&mut world.vm)?;
         // Actor.PlayAkEvent (NATIVE_ACTOR_SETBASE.md §4.2, UNVERIFIED): respawn/combat audio events reuse
         // ow-inventory's existing Off binding (idempotent with `ow_inventory::link6::register`). Off only.
         ow_inventory::link6::register_play_ak_event(&mut world.vm)?;
