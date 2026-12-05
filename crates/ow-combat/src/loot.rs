@@ -1430,7 +1430,17 @@ fn call_inventory_method(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -
 fn destroy_spawned(vm: &mut Vm, item: ObjRef) -> Result<(), String> {
     let err = match ow_world::actors::destroy(vm, item) {
         Ok(true) => match ow_world::actors::needs_rollback_teardown(vm, item) {
-            Ok(false) => return Ok(()),
+            Ok(false) => {
+                // Even when `Actor.Destroy` completed normally, a succeeding `Destroyed()` or `LostChild()` callback
+                // could have created a `Base`/`Attached` link after `destroy_preflight` checked them; clean both sides
+                // script-free so no surviving actor keeps a dangling link to the destroyed item.
+                return ow_world::actors::unlink_base_and_attached_for_rollback(vm, item).map_err(|e| {
+                    format!(
+                        "unlinking Base/Attached of the destroyed actor: {}",
+                        error_text(&e)
+                    )
+                });
+            }
             Ok(true) => format!(
                 "the spawned {} had bDeleteMe set without completing Actor.Destroy",
                 ow_attr::eval::class_path(&vm.space, item)
@@ -1525,8 +1535,21 @@ fn spawn_one_pool_off(
         &ow_world::actors::SpawnRequest::new(Some(resolved.class)),
     );
     let item = match spawned_res {
-        Ok(Some(item)) => item,
-        Ok(None) => return Ok(None),
+        Ok(ow_world::actors::SpawnTracked::Live(item)) => item,
+        Ok(ow_world::actors::SpawnTracked::NotInserted) => return Ok(None),
+        Ok(ow_world::actors::SpawnTracked::DestroyedDuringBeginPlay(actor)) => {
+            // A succeeding `PreBeginPlay`, `PostBeginPlay`, or `SetInitialState` that sets `bDeleteMe = true` without
+            // completing `Actor.Destroy` causes `after_insertion` to return `None` while the actor remains registered
+            // in `Actors` and live in the heap: tear it down script-free before returning `Ok(None)`. If `Actor.Destroy`
+            // did complete normally, still sweep any `Base`/`Attached` link a `Destroyed()`/`LostChild()` callback may
+            // have left on surviving actors.
+            if ow_world::actors::needs_rollback_teardown(vm, actor)? {
+                ow_world::actors::teardown_for_rollback(vm, actor)?;
+            } else {
+                ow_world::actors::unlink_base_and_attached_for_rollback(vm, actor)?;
+            }
+            return Ok(None);
+        }
         Err((Some(actor), e)) => {
             // `ow_world::actors::spawn_tracking_inserted` returns the exact actor handle inserted before failure;
             // roll back ONLY that handle (never slice `Actors.list` from a saved offset, since callbacks may destroy
@@ -1534,7 +1557,17 @@ fn spawn_one_pool_off(
             // rather than `bDeleteMe` alone so a callback setting `bDeleteMe = true` without destroying cannot bypass
             // rollback.
             match ow_world::actors::needs_rollback_teardown(vm, actor) {
-                Ok(false) => {}
+                Ok(false) => {
+                    if let Err(unlink_err) = ow_world::actors::unlink_base_and_attached_for_rollback(vm, actor) {
+                        return Err(with_cleanup_failure(
+                            e,
+                            format!(
+                                "unlinking Base/Attached of the destroyed actor: {}",
+                                error_text(&unlink_err)
+                            ),
+                        ));
+                    }
+                }
                 Ok(true) => {
                     if let Err(why) = destroy_spawned(vm, actor) {
                         return Err(with_cleanup_failure(e, why));

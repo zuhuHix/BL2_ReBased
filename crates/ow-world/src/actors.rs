@@ -940,23 +940,43 @@ fn collision(what: &'static str) -> VmError {
 ///
 /// Not checked: the abstract and "not instantiable" class-flag refusals. The class table holds no class flags and
 /// the record does not identify the bits (open item, decision 2026-11-15-26).
-pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
-    spawn_tracking_inserted(vm, spawner, req).map_err(|(_, e)| e)
+/// Outcome of [`spawn_tracking_inserted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnTracked {
+    /// No actor was inserted (refused/empty pre-insertion check).
+    NotInserted,
+    /// The actor was inserted and survived begin-play.
+    Live(ObjRef),
+    /// The actor was inserted, then `PreBeginPlay`, `PostBeginPlay`, or `SetInitialState` marked it destroyed
+    /// (either via `Actor.Destroy` or by setting `bDeleteMe = true` directly) and returned normally.
+    DestroyedDuringBeginPlay(ObjRef),
 }
 
-/// Like [`spawn`], except on error returns `(Option<ObjRef>, VmError)` where the `Option<ObjRef>` is the exact actor
-/// handle inserted into `Actors` when failure occurred after insertion (or `None` when failure occurred before
-/// insertion). Callers that roll back a failed spawn use this exact handle rather than slicing `Actors.list` from a
-/// saved offset, so callbacks that destroy earlier actors or spawn unrelated actors cannot misidentify the target.
+pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
+    match spawn_tracking_inserted(vm, spawner, req) {
+        Ok(SpawnTracked::Live(actor)) => Ok(Some(actor)),
+        Ok(SpawnTracked::NotInserted | SpawnTracked::DestroyedDuringBeginPlay(_)) => Ok(None),
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// Like [`spawn`], except preserves the exact inserted actor handle both when begin-play marks the actor destroyed
+/// and returns normally ([`SpawnTracked::DestroyedDuringBeginPlay`]) and on error (`(Option<ObjRef>, VmError)`).
+/// Callers that roll back a spawn use this exact handle rather than slicing `Actors.list` from a saved offset, so
+/// callbacks that destroy earlier actors or spawn unrelated actors cannot misidentify the target.
 pub fn spawn_tracking_inserted(
     vm: &mut Vm,
     spawner: ObjRef,
     req: &SpawnRequest,
-) -> Result<Option<ObjRef>, (Option<ObjRef>, VmError)> {
+) -> Result<SpawnTracked, (Option<ObjRef>, VmError)> {
     let before = crate::pools::Counters::read(vm);
     let mut inserted = None;
     match spawn_from(vm, spawner, req, &mut inserted) {
-        Ok(v) => Ok(v),
+        Ok(Some(actor)) => Ok(SpawnTracked::Live(actor)),
+        Ok(None) => Ok(match inserted {
+            Some(actor) => SpawnTracked::DestroyedDuringBeginPlay(actor),
+            None => SpawnTracked::NotInserted,
+        }),
         Err(e) => {
             let e = if vm.parity == ParityMode::Off {
                 crate::pools::after_counted_writes(vm, before, e)
@@ -1465,70 +1485,100 @@ pub fn needs_rollback_teardown(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> 
 }
 
 /// Script-free cleanup of both sides of the `Base` / `Attached` relationship for `actor` during rollback teardown:
-/// removes `actor` from its surviving `Base`'s `Attached` array and clears `actor.Base`, and clears `child.Base` for
-/// every live child in `actor.Attached` before emptying `actor.Attached`.
-fn unlink_base_and_attached_for_rollback(space: &mut ObjectSpace, actor: ObjRef) -> Result<(), VmError> {
-    let class = space.heap.get(actor)?.class;
-    if let Some(base_p) = space.prop(class, "Base")
-        && space
-            .classes
-            .decl(base_p)
-            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
-        && let Ok(Value::Object(Some(base))) = space.read(actor, PropAddr::scalar(base_p)).cloned()
-    {
-        if let Ok(base_obj) = space.heap.get(base) {
-            let base_class = base_obj.class;
-            if let Some(att_p) = space.prop(base_class, "Attached")
-                && space
-                    .classes
-                    .decl(att_p)
-                    .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
-                && let Ok(Value::Array(items)) = space.read(base, PropAddr::scalar(att_p))
-                && items.iter().any(|v| *v == Value::Object(Some(actor)))
-            {
-                let kept: Vec<Value> = items
-                    .iter()
-                    .filter(|v| **v != Value::Object(Some(actor)))
-                    .cloned()
-                    .collect();
-                space.write(base, PropAddr::scalar(att_p), Value::array(kept))?;
-            }
+/// works even when `actor` is already marked `destroyed` in the heap (for example, when a succeeding `Destroyed()`
+/// or `LostChild()` callback created a `Base`/`Attached` link after `destroy_preflight` ran). Removes `actor` from
+/// its surviving `Base`'s `Attached` array and clears `actor.Base`, clears `child.Base` for every child in
+/// `actor.Attached` before emptying `actor.Attached`, and sweeps surviving `Actors` entries for any remaining
+/// one-sided `Base`/`Attached` references to `actor`.
+pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
+    let remove_from_attached = |space: &mut ObjectSpace, holder: ObjRef| -> Result<(), VmError> {
+        let Ok(holder_obj) = space.heap.get(holder) else {
+            return Ok(());
+        };
+        let holder_class = holder_obj.class;
+        if let Some(att_p) = space.prop(holder_class, "Attached")
+            && space
+                .classes
+                .decl(att_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+            && let Ok(Value::Array(items)) = space.read(holder, PropAddr::scalar(att_p))
+            && items.iter().any(|v| *v == Value::Object(Some(actor)))
+        {
+            let kept: Vec<Value> = items
+                .iter()
+                .filter(|v| **v != Value::Object(Some(actor)))
+                .cloned()
+                .collect();
+            space.write(holder, PropAddr::scalar(att_p), Value::array(kept))?;
         }
-        space.write(actor, PropAddr::scalar(base_p), Value::Object(None))?;
+        Ok(())
+    };
+    let clear_base_if_actor = |space: &mut ObjectSpace, child: ObjRef| -> Result<(), VmError> {
+        let Ok(child_obj) = space.heap.get(child) else {
+            return Ok(());
+        };
+        let child_class = child_obj.class;
+        if let Some(child_base_p) = space.prop(child_class, "Base")
+            && space
+                .classes
+                .decl(child_base_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+            && matches!(
+                space.read(child, PropAddr::scalar(child_base_p)),
+                Ok(Value::Object(Some(b))) if *b == actor
+            )
+        {
+            space.write(child, PropAddr::scalar(child_base_p), Value::Object(None))?;
+        }
+        Ok(())
+    };
+
+    if let Ok(obj) = vm.space.heap.get(actor) {
+        let class = obj.class;
+        if let Some(base_p) = vm.space.prop(class, "Base")
+            && vm
+                .space
+                .classes
+                .decl(base_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+            && let Ok(Value::Object(Some(base))) = vm.space.read(actor, PropAddr::scalar(base_p)).cloned()
+        {
+            remove_from_attached(&mut vm.space, base)?;
+            vm.space.write(actor, PropAddr::scalar(base_p), Value::Object(None))?;
+        }
+        if let Some(att_p) = vm.space.prop(class, "Attached")
+            && vm
+                .space
+                .classes
+                .decl(att_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+            && let Ok(Value::Array(items)) = vm.space.read(actor, PropAddr::scalar(att_p))
+            && !items.is_empty()
+        {
+            let children: Vec<ObjRef> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                })
+                .collect();
+            for child in children {
+                clear_base_if_actor(&mut vm.space, child)?;
+            }
+            vm.space
+                .write(actor, PropAddr::scalar(att_p), Value::array(Vec::new()))?;
+        }
     }
-    if let Some(att_p) = space.prop(class, "Attached")
-        && space
-            .classes
-            .decl(att_p)
-            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
-        && let Ok(Value::Array(items)) = space.read(actor, PropAddr::scalar(att_p))
-        && !items.is_empty()
-    {
-        let children: Vec<ObjRef> = items
-            .iter()
-            .filter_map(|v| match v {
-                Value::Object(Some(o)) => Some(*o),
-                _ => None,
-            })
-            .collect();
-        for child in children {
-            if let Ok(child_obj) = space.heap.get(child) {
-                let child_class = child_obj.class;
-                if let Some(child_base_p) = space.prop(child_class, "Base")
-                    && space
-                        .classes
-                        .decl(child_base_p)
-                        .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
-                    && matches!(
-                        space.read(child, PropAddr::scalar(child_base_p)),
-                        Ok(Value::Object(Some(b))) if *b == actor
-                    )
-                {
-                    space.write(child, PropAddr::scalar(child_base_p), Value::Object(None))?;
-                }
-            }
-        }
-        space.write(actor, PropAddr::scalar(att_p), Value::array(Vec::new()))?;
+
+    // Also sweep surviving actors in `Actors` so a one-sided link created by a callback cannot linger.
+    let surviving: Vec<ObjRef> = {
+        let actors = actors_of(vm)?;
+        let a = actors.try_borrow().map_err(borrow_err)?;
+        a.list.iter().copied().filter(|&o| o != actor).collect()
+    };
+    for other in surviving {
+        remove_from_attached(&mut vm.space, other)?;
+        clear_base_if_actor(&mut vm.space, other)?;
     }
     Ok(())
 }
@@ -1577,7 +1627,7 @@ pub fn teardown_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> 
             }
         }
     }
-    unlink_base_and_attached_for_rollback(&mut vm.space, actor)?;
+    unlink_base_and_attached_for_rollback(vm, actor)?;
     let class = vm.space.heap.get(actor)?.class;
     if vm.space.prop(class, "Owner").is_some() {
         set_field(&mut vm.space, actor, "Owner", Value::Object(None))?;
