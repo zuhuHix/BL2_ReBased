@@ -306,9 +306,11 @@ struct Held {
 }
 
 /// One deferred raise: the pawn, which provider, the event, its output values, whether a pawn whose class has no
-/// provider is skipped (a broadcast's class target, as the C++ catches that error), and where the target provider
-/// stood when the event was deferred ([`Mark`]).
-type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark);
+/// provider is skipped (a broadcast's class target, as the C++ catches that error), where the target provider
+/// stood when the event was deferred ([`Mark`]), the event's object payload, and whether the event belongs to a
+/// committed `TryFullBodyGib` (so any failure delivering or dropping it in `ParityMode::Off` latches
+/// `CombatState::partial_commit_stop`).
+type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark, Vec<Option<ObjRef>>, bool);
 
 /// Where a provider that was running stood when an event was deferred onto it (the order tripwire, [`with_provider`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -932,6 +934,26 @@ fn order_tripwire(vm: &mut Vm, late: &[String]) -> Result<(), VmError> {
     .into())
 }
 
+/// Marks a `NotYet` as `after_partial_writes` and records `err` in `CombatState::partial_commit_stop` (first error
+/// wins) when a committed `TryFullBodyGib`'s deferred `OnDeathGib` fails or is dropped in `ParityMode::Off`.
+fn latch_partial_commit_error(vm: &Vm, err: VmError) -> VmError {
+    if vm.parity != ParityMode::Off {
+        return err;
+    }
+    let out = match err {
+        VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what) => n.after_partial_writes().into(),
+        other => other,
+    };
+    if vm.service::<crate::hit::CombatState>().is_some() {
+        let _ = with_state(vm, |s| {
+            if s.partial_commit_stop.is_none() {
+                s.partial_commit_stop = Some(out.clone());
+            }
+        });
+    }
+    out
+}
+
 /// Runs `f` as one raise. The outermost raise then drains the raises deferred meanwhile, in order (each of which may
 /// defer more), at most [`DEFERRED_BUDGET`] of them; an inner raise leaves them to it. A failed outermost raise drops
 /// what it deferred: nothing runs after its error.
@@ -975,14 +997,22 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     if result.is_ok() && depth == 1 {
         result = drain(vm, &service);
     }
-    if result.is_err()
-        && let Ok(mut s) = service.try_borrow_mut()
-    {
-        if depth == 1 {
-            s.deferred.clear();
-        } else {
-            s.deferred.truncate(deferred_len);
+    if let Err(e) = result {
+        let mut dropped_committed = false;
+        if let Ok(mut s) = service.try_borrow_mut() {
+            if depth == 1 {
+                dropped_committed = s.deferred.iter().any(|d| d.7);
+                s.deferred.clear();
+            } else {
+                dropped_committed = s.deferred.get(deferred_len..).is_some_and(|slice| slice.iter().any(|d| d.7));
+                s.deferred.truncate(deferred_len);
+            }
         }
+        result = Err(if dropped_committed {
+            latch_partial_commit_error(vm, e)
+        } else {
+            e
+        });
     }
     guard.disarmed = true;
     {
@@ -1008,18 +1038,41 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Some((item, s.deferred.len()))
             }
         };
-        let Some(((pawn, which, name, outputs, skip_missing, _), rest)) = next else {
+        let Some(((pawn, which, name, outputs, skip_missing, _, payload, latch_partial_commit), rest)) = next else {
             return Ok(());
         };
+        let wrap_err = |vm: &Vm, e: VmError| {
+            if latch_partial_commit {
+                latch_partial_commit_error(vm, e)
+            } else {
+                e
+            }
+        };
         let death = if which == Which::Death {
-            object(vm, pawn, "MyDeathDef")?
+            match object(vm, pawn, "MyDeathDef") {
+                Ok(d) => d,
+                Err(e) => return Err(wrap_err(vm, e)),
+            }
         } else {
             None
         };
-        let deferred_again = if skip_missing && !has_class_provider(vm, pawn)? {
-            false
+        let run_one = if skip_missing && !has_class_provider(vm, pawn).map_err(|e| wrap_err(vm, e))? {
+            Ok(false)
         } else {
-            fire_or_defer(vm, pawn, which, death, &name, &outputs)?
+            fire_or_defer(
+                vm,
+                pawn,
+                which,
+                death,
+                &name,
+                &outputs,
+                &payload,
+                latch_partial_commit,
+            )
+        };
+        let deferred_again = match run_one {
+            Ok(v) => v,
+            Err(e) => return Err(wrap_err(vm, e)),
         };
         let mut s = borrow(service)?;
         if deferred_again {
@@ -1027,9 +1080,10 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Which::Class => "class",
                 Which::Death => "death",
             };
-            return Err(error(format!(
+            let err = error(format!(
                 "combat-run: {name} was raised on the {which} provider of a pawn while that provider is held outside the raise"
-            )));
+            ));
+            return Err(wrap_err(vm, err));
         }
         // What this event deferred (pushed after the `rest` already waiting) runs next.
         let own = s.deferred.split_off(rest);
@@ -1042,6 +1096,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
 
 /// Fires `name` with `outputs` on the provider of `which` of `pawn` and lists what ran, or defers it when that
 /// provider is running. True when it was deferred.
+#[allow(clippy::too_many_arguments)]
 fn fire_or_defer(
     vm: &mut Vm,
     pawn: ObjRef,
@@ -1049,15 +1104,29 @@ fn fire_or_defer(
     death: Option<ObjRef>,
     name: &str,
     outputs: &DetMap<String, String>,
+    payload: &[Option<ObjRef>],
+    latch_partial_commit: bool,
 ) -> Result<bool, VmError> {
     let done = with_provider(vm, pawn, which, death, |vm, p| {
-        p.fire_event(vm, name, outputs, -1, &[])
+        p.fire_event(vm, name, outputs, -1, payload)
             .map_err(provider_error)?;
         report_lines(vm, p, pawn, which)
     })?;
     if done.is_none() {
         let mark = held_mark(vm, pawn, which)?;
-        defer(vm, (pawn, which, name.to_string(), outputs.clone(), false, mark))?;
+        defer(
+            vm,
+            (
+                pawn,
+                which,
+                name.to_string(),
+                outputs.clone(),
+                false,
+                mark,
+                payload.to_vec(),
+                latch_partial_commit,
+            ),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -1097,17 +1166,32 @@ fn report_lines(vm: &Vm, p: &mut Provider, pawn: ObjRef, which: Which) -> Result
 /// A behavior event of the death chain: raised on the death definition's provider, a broadcast on the pawn's class
 /// provider too (C++ `raiseBehaviorEvent`). An event that reaches a running provider runs after the outermost raise's
 /// own event ([`as_raise`]).
-fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
+pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
     as_raise(vm, |vm| {
         let definition = match event.definition {
             Some(d) => Some(d),
             None => object(vm, event.pawn, "MyDeathDef")?,
         };
         let none = DetMap::new();
+        let on_death_gib_payload = [event.killer];
+        let is_off_gib = vm.parity == ParityMode::Off && event.name.eq_ignore_ascii_case("OnDeathGib");
+        let payload: &[Option<ObjRef>] = if is_off_gib {
+            &on_death_gib_payload
+        } else {
+            &[]
+        };
         let mut death_deferred = false;
         if definition.is_some() {
-            death_deferred =
-                fire_or_defer(vm, event.pawn, Which::Death, definition, &event.name, &none)?;
+            death_deferred = fire_or_defer(
+                vm,
+                event.pawn,
+                Which::Death,
+                definition,
+                &event.name,
+                &none,
+                payload,
+                is_off_gib,
+            )?;
         }
         if event.broadcast {
             // The C++ order is [death provider, class provider]: once the death share waits, the class share waits
@@ -1118,12 +1202,21 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
                 let mark = held_mark(vm, event.pawn, Which::Class)?;
                 defer(
                     vm,
-                    (event.pawn, Which::Class, event.name.clone(), none, true, mark),
+                    (
+                        event.pawn,
+                        Which::Class,
+                        event.name.clone(),
+                        none,
+                        true,
+                        mark,
+                        Vec::new(),
+                        is_off_gib,
+                    ),
                 )?;
                 return Ok(());
             }
             if has_class_provider(vm, event.pawn)? {
-                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none)?;
+                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none, &[], is_off_gib)?;
             }
         }
         Ok(())
@@ -1237,7 +1330,7 @@ fn raise_take_damage(vm: &mut Vm, event: &TakeDamageEvent) -> Result<(), VmError
     outputs.insert("DamageSource".to_string(), source);
     let pawn = event.pawn;
     as_raise(vm, |vm| {
-        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs).map(|_| ())
+        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs, &[], false).map(|_| ())
     })
 }
 
@@ -1506,24 +1599,52 @@ impl Run {
         found.map_err(VmError::Def)
     }
 
+    /// Returns the latched Off-mode post-commit failure recorded on `CombatState`, if any.
+    fn partial_commit_stop(&self) -> Option<VmError> {
+        crate::hit::partial_commit_stop(&self.world.vm)
+    }
+
+    /// Returns `Err(stop)` immediately if an Off-mode post-commit failure is latched on `CombatState`.
+    fn check_partial_commit_stop(&self) -> Result<(), VmError> {
+        match self.partial_commit_stop() {
+            Some(stop) => Err(stop),
+            None => Ok(()),
+        }
+    }
+
     /// Applies one step (C++ `Run::apply`): its result, or `{"error":...}` with the error recorded; then the state of
     /// the pawn the step names.
     pub fn apply(&mut self, step: &str) {
         let parts: Vec<&str> = step.split(':').collect();
-        let mut result = match self.step(&parts, step) {
+        let step_result = match self.step(&parts, step) {
+            Ok(r) => match self.partial_commit_stop() {
+                Some(stop) => Err(stop),
+                None => Ok(r),
+            },
+            Err(e) => Err(e),
+        };
+        let mut result = match step_result {
             Ok(r) => r,
             Err(e) => {
-                let text = error_text(&e);
-                self.errors.push(format!("{step}: {text}"));
                 // A NotYet after partial writes (a kill that stopped past its first write; review r1 of #481, item 2)
-                // is sticky and typed, as the class switch's stop: no snapshot runs script getters after it, and no
-                // later step runs.
+                // or a sticky post-commit native failure (such as StepLimit in trailing CheckGoToDyingState or a
+                // deferred OnDeathGib after TryFullBodyGib already committed bGibbed/bHidden) is sticky and typed, as
+                // the class switch's stop: no snapshot runs script getters after it, and no later step runs.
+                let latched_stop = self.partial_commit_stop();
+                let effective = if self.class_switch_stop.is_none() {
+                    latched_stop.clone().unwrap_or_else(|| e.clone())
+                } else {
+                    e.clone()
+                };
+                let text = error_text(&effective);
+                self.errors.push(format!("{step}: {text}"));
+                let partial_not_yet =
+                    matches!(&effective, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what));
                 if self.class_switch_stop.is_none()
                     && self.world.vm.parity == ParityMode::Off
-                    && let VmError::NotYet(n) = &e
-                    && ow_core::notyet::is_partial_writes(&n.what)
+                    && (partial_not_yet || latched_stop.is_some())
                 {
-                    self.class_switch_stop = Some(e.clone());
+                    self.class_switch_stop = Some(effective);
                 }
                 format!("{{\"error\":{}}}", json_quote(&text))
             }
@@ -1978,9 +2099,11 @@ impl Run {
             Some(b) => {
                 let victim = self.bridge_pawn(&*b)?;
                 let controller = b.player_controller();
-                match player::with_player_pawn(&mut self.world.vm, controller, victim, |vm, victim| {
+                let res = player::with_player_pawn(&mut self.world.vm, controller, victim, |vm, victim| {
                     hit::swing(vm, mind, victim, &delivery)
-                }) {
+                });
+                self.check_partial_commit_stop()?;
+                match res {
                     Ok(s) => s,
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
@@ -1992,7 +2115,9 @@ impl Run {
             }
             None => {
                 let victim = self.players[0].pawn;
-                hit::swing(&mut self.world.vm, mind, victim, &delivery)?
+                let res = hit::swing(&mut self.world.vm, mind, victim, &delivery);
+                self.check_partial_commit_stop()?;
+                res?
             }
         };
         let id = format!("{row_class}.L{level}");
@@ -2092,10 +2217,12 @@ impl Run {
             Some(b) => {
                 let controller = b.player_controller();
                 let player_pawn = self.bridge_pawn(&**b)?;
-                match player::with_player_pawn(&mut self.world.vm, controller, player_pawn, |vm, _| {
+                let res = player::with_player_pawn(&mut self.world.vm, controller, player_pawn, |vm, _| {
                     let damage_type = damage_type.resolve(vm)?;
                     hit::hit_with(vm, pawn, Some(controller), damage, damage_type, Some(source_class), shot)
-                }) {
+                });
+                self.check_partial_commit_stop()?;
+                match res {
                     Ok(r) => r,
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
@@ -2107,8 +2234,12 @@ impl Run {
             }
             None => {
                 let instigator = self.players[0].controller;
-                let damage_type = damage_type.resolve(vm)?;
-                hit::hit_with(vm, pawn, Some(instigator), damage, damage_type, Some(source_class), shot)?
+                let res = (|| {
+                    let damage_type = damage_type.resolve(vm)?;
+                    hit::hit_with(vm, pawn, Some(instigator), damage, damage_type, Some(source_class), shot)
+                })();
+                self.check_partial_commit_stop()?;
+                res?
             }
         };
         let vm = &mut self.world.vm;
@@ -2166,6 +2297,9 @@ impl Run {
     /// The death roll(s) a hit on `pawn` made since the last report (C++ `lootAfter`): rows `loot.<key>.*` and the
     /// last roll as JSON.
     fn loot_after(&mut self, pawn: ObjRef, key: &str) -> Result<Option<String>, VmError> {
+        if self.world.vm.parity == ow_core::ParityMode::Off {
+            let _ = crate::loot::observe_off_drop(&mut self.world.vm, pawn)?;
+        }
         let drops = crate::loot::drops_from(&self.world.vm, self.drops_seen)?;
         self.drops_seen += drops.len();
         let mut text = None;
@@ -2367,6 +2501,9 @@ impl Run {
         }
         let pawn = self.bridge_pawn(&*b)?;
         crate::down::prepare_player_pawn(&mut self.world.vm, pawn)?;
+        if self.world.vm.parity == ParityMode::Off {
+            crate::reset_ai::harness_register_targetable(&mut self.world.vm, pawn)?;
+        }
         // The C++ also loads two references of the globals definition here (the death camera's end time): the
         // definition store loads a definition's references when they are read, so nothing is needed.
         Ok(format!("{{\"player\":{}}}", self.player_json()?))
@@ -2380,8 +2517,12 @@ impl Run {
         if advanced && self.world.vm.parity == ParityMode::Off && seconds > 0.0 && seconds.is_finite() {
             let pawn = self.bridge_pawn(&*b)?;
             self.update_bridge_timers(&*b, pawn, seconds)?;
+            self.check_partial_commit_stop()?;
+            ow_world::world::run_tick_hooks(&mut self.world.vm, seconds as f32)?;
+            self.check_partial_commit_stop()?;
         }
         b.update_experience_pool(&mut self.world.vm)?;
+        self.check_partial_commit_stop()?;
         let gains: Vec<String> = b
             .take_gains()
             .iter()
@@ -2540,6 +2681,7 @@ impl Run {
                 e
             });
         }
+        self.check_partial_commit_stop()?;
         if let Some((info, cash)) = respawn_before {
             self.respawn_at = -1.0;
             let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
@@ -2626,11 +2768,14 @@ impl Run {
             if let Some(v) = saved {
                 set(&mut self.world.vm, controller, "Pawn", v)?;
             }
+            self.check_partial_commit_stop()?;
             match frame {
                 Ok(()) => {}
                 // As in the hit and the swing, a NotYet stops the step; only a script error is the guard's.
                 Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
-                Err(e) => self.script_errors.push(format!("mission script: {}", error_text(&e))),
+                Err(e) => {
+                    self.script_errors.push(format!("mission script: {}", error_text(&e)));
+                }
             }
         }
         Ok(())
@@ -2650,12 +2795,14 @@ impl Run {
         if self.episode.active && injured(self)? {
             if !self.episode.targeted && now - self.episode.down_at >= player::SPECIAL_MOVE_END - player::EPSILON {
                 player::call_state(&mut self.world.vm, pawn, "SwitchToSidearm", Vec::new())?;
+                self.check_partial_commit_stop()?;
                 self.episode.targeted = true;
                 self.episode.targeted_at = now;
             }
             // N5: the frame time as the script's float.
             let tick = crate::hit::access::to_f32(dt);
             player::call_state(&mut self.world.vm, pawn, "Tick", vec![Value::Float(tick)])?;
+            self.check_partial_commit_stop()?;
             let vm = &mut self.world.vm;
             if self.episode.dead_at < 0.0 && player::number_of(vm, pawn, "InjuredDeadState")? >= 1.0 {
                 self.episode.dead_at = now;
@@ -2673,6 +2820,7 @@ impl Run {
                 && now - self.episode.dead_at >= player::RAGDOLL_DELAY - player::EPSILON
             {
                 player::call_state(&mut self.world.vm, pawn, "InjuredDeathAnimDone", Vec::new())?;
+                self.check_partial_commit_stop()?;
                 self.episode.ragdolled = true;
             }
             if self.episode.dead_at >= 0.0
@@ -2684,6 +2832,7 @@ impl Run {
                 // camera (EndInjuredDeadCamera -> InjuredRespawn) when its time is up.
                 let tick = crate::hit::access::to_f32(dt);
                 player::call_state(&mut self.world.vm, pawn, "CalcInjuredDeadCamera", vec![Value::Float(tick)])?;
+                self.check_partial_commit_stop()?;
                 if player::number_of(&mut self.world.vm, pawn, "bInjuredDeadCameraActive")? == 0.0 {
                     self.episode.camera_ended = true;
                     let since = now - self.episode.dead_at;
@@ -2693,7 +2842,9 @@ impl Run {
         }
         // Run the bridge pawn's timer pass after the injured-state tick work (matching world tick order).
         let respawn_fired = if advanced {
-            self.update_bridge_timers(b, pawn, dt)?
+            let fired = self.update_bridge_timers(b, pawn, dt)?;
+            self.check_partial_commit_stop()?;
+            fired
         } else {
             false
         };
@@ -2727,6 +2878,7 @@ impl Run {
             let info = player::replication_info(vm, b.player_controller())?;
             let cash = crate::down::currency_on_hand(vm, info, 0)?;
             player::call_state(vm, pawn, "ShowRespawnDialog", Vec::new())?;
+            self.check_partial_commit_stop()?;
             let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
             self.fee_rows.push(Fee {
                 injury: n.to_string(),
@@ -2899,6 +3051,16 @@ impl Run {
     }
 
     fn pawn_json(&mut self, index: usize) -> Result<String, VmError> {
+        if self.class_switch_stop.is_some() || self.partial_commit_stop().is_some() {
+            let s = &self.pawns[index];
+            return Ok(format!(
+                "{{\"index\":{index},\"archetype\":{},\"level\":{},\"stage\":{},\"milliseconds\":{},\"stopped\":true}}",
+                json_quote(&format!("{}/{}", s.package, s.path)),
+                s.level,
+                s.stage,
+                num(s.milliseconds)
+            ));
+        }
         let state = self.state_json(index)?;
         let s = &self.pawns[index];
         Ok(format!(

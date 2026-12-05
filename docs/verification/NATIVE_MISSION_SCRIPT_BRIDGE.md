@@ -322,7 +322,9 @@ returns the locked stage.
   miss) it returns false. `bEnableAltReward` is not consulted here (the data flag is read elsewhere or only by the UI).
 - **Fire:** the last set is `RocksPaper_FinalObj` whose objective `Fire` is complete: false, so the normal `Reward`.
 - **Open:** low confidence on the "required progress" virtual; reading is "alternate reward when the final set was not
-  fully progressed", which fits a branch-skipping completion.
+  fully progressed", which fits a branch-skipping completion. *(Read since, 2026-12-04:
+  [NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md](NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md) section 2.5:
+  `MissionObjectiveDefinition.TranslateObjectiveCount`.)*
 
 ### MissionDefinition.GetItemRewardsForPlayer(PC, out MissionReward)
 - **Reads:** the reward data selected by `MissionReward.bGrantAltReward` (`Reward` or `AlternativeReward`), its
@@ -341,7 +343,10 @@ returns the locked stage.
 - **Edge cases:** empty `RewardItems` and `RewardItemPools` (Fire): the out struct keeps its default (empty) value.
 - **Implementer checklist:** the struct is data only; the Fire mission needs just the empty case. Pool rolling and
   balance generation belong to the loot implementation.
-- **Open:** the third level-like value; the pool-roll call; ownership registration.
+- **Open:** the third level-like value; the pool-roll call; ownership registration. *(Read since, 2026-12-04:
+  [NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md](NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md) section 2.5: third
+  value is the playthrough-adjusted max level cap, 50 on playthroughs 0 and 1; post-generation call is
+  `WillowLeviathanService` item-spawned telemetry with source 3.)*
 
 ### WillowPlayerController.ExpEarn(Exp, Source, optional ExpType)
 - **Reads:** the controller's experience resource pool (its `ExpPool` reference, which must resolve to an

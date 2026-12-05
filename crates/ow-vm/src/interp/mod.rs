@@ -99,7 +99,7 @@ use ow_script::function::FunctionInfo;
 pub use convert::{describe, describe_for_string};
 pub use load::instantiate_from_defaults;
 
-pub(crate) use eval::{Alias, Place, alias_array_dim, alias_value, check_alias_write, check_entry, is_a_named, is_child, is_decoded, prepare, run_frame, write_alias};
+pub(crate) use eval::{Alias, Place, alias_array_dim, alias_value, aliases_strictly_overlap, check_alias_write, check_entry, is_a_named, is_child, is_decoded, prepare, run_frame, write_alias};
 pub(crate) use load::{
     class_at, declare_state_code, find_class, find_class_if_present, find_function, find_function_if_any, is_state_code,
 };
@@ -208,6 +208,8 @@ impl CodeState {
 struct FrameStore {
     /// The serial number the VM gave this frame (`CodeState::frame_serial`).
     serial: u64,
+    /// The frame's function metadata (for looking up a slot's declared `PropertyDecl`, e.g. `array_dim`).
+    code: Option<Rc<FuncCode>>,
     /// Every declaration's elements, at the slots the loader gave them.
     slots: Vec<ow_object::value::Value>,
     /// Local-variable references to no declaration of the function (the C++ makes such a slot on first use).

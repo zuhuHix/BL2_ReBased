@@ -324,17 +324,24 @@ fn item_actors_iterator() -> IteratorFn {
     })
 }
 
+/// Marker service: [`register_iterators`] already bound `ItemActors` on this VM, so a second call (e.g.
+/// `ow_inventory::manager::Pack` registered after the combat world's set-up) reuses it without a duplicate-iterator
+/// error. Any external binding of the key still hits `Vm::register_iterator`'s duplicate error.
+struct ItemActorsBound;
+
 /// Binds `ItemActors` and [`inventory_actors`]'s `InventoryActors` in `ParityMode::Off`, each under its declaration's
 /// own native key (a VM without the declaration binds nothing); Reference binds nothing (module documentation).
+/// Idempotent across repeat calls on the same VM (`ItemActorsBound` / `InventoryActorsBound` markers).
 pub fn register_iterators(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    let Ok(id) = vm.find_function(ITEM_ACTORS) else {
-        return inventory_actors::register(vm);
-    };
-    if let Some(key) = vm.function(id).and_then(|d| d.native_key.clone()) {
+    if vm.service::<ItemActorsBound>().is_none()
+        && let Ok(id) = vm.find_function(ITEM_ACTORS)
+        && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
+    {
         vm.register_iterator(&key, item_actors_iterator())?;
+        vm.add_service(ItemActorsBound)?;
     }
     inventory_actors::register(vm)
 }

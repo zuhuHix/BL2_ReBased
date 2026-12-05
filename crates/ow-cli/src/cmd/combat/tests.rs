@@ -852,3 +852,209 @@ fn combat_world_queries_walk_controller_list_and_skip_ai_mind() {
         "ControllerPool skips AI mind (not a PlayerController) even for its mapped health resource"
     );
 }
+
+/// Lane IMPL-COMBAT-INVENTORY-ITERATORS (decision 2026-12-04-28): the Off combat world binds both
+/// `Engine.InventoryManager.InventoryActors` and `WillowGame.WillowInventoryManager.ItemActors` (and stays idempotent
+/// when `ow_inventory::manager::register_iterators` runs again), while `ParityMode::Reference` leaves both unbound.
+#[test]
+fn combat_world_binds_inventory_iterators_in_off_only() {
+    use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
+    const NATIVE_ITERATOR: u32 = 0x400 | 0x20000 | 0x4;
+
+    let build_pkg = |with_actor: bool, class_name: &str, fn_name: &str, out_name: &str| -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
+        let object = t.class("Object", 0);
+        if with_actor {
+            t.class("Actor", object);
+        }
+        let mgr = t.class(class_name, object);
+        let params = vec![
+            Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+            Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", out_name) },
+            Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+        ];
+        t.function(mgr, fn_name, &params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, fn_name), |_| None);
+        t.build()
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-inv-iter-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), build_pkg(true, "InventoryManager", "InventoryActors", "Inv")).unwrap();
+        std::fs::write(dir.join("WillowGame.upk"), build_pkg(false, "WillowInventoryManager", "ItemActors", "Item"))
+            .unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let inv_fn = w.vm.find_function(ow_inventory::manager::inventory_actors::INVENTORY_ACTORS).unwrap();
+        let item_fn = w.vm.find_function(ow_inventory::manager::ITEM_ACTORS).unwrap();
+        assert_eq!(w.vm.iterator_for(inv_fn).is_some(), off, "InventoryActors in {mode:?}");
+        assert_eq!(w.vm.iterator_for(item_fn).is_some(), off, "ItemActors in {mode:?}");
+        // Re-running register_iterators (as ow_inventory::manager::Pack does) succeeds cleanly in both modes.
+        ow_inventory::manager::register_iterators(&mut w.vm).unwrap();
+        assert_eq!(w.vm.iterator_for(inv_fn).is_some(), off, "InventoryActors after re-register in {mode:?}");
+        assert_eq!(w.vm.iterator_for(item_fn).is_some(), off, "ItemActors after re-register in {mode:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Lane IMPL-COMBAT-GET-INVENTORY-PAWN: the Off combat world binds `WillowGame.WillowPlayerController.GetInventoryPawn`
+/// (idempotent with `ow_inventory::pickup::register_get_inventory_pawn` and `ow_inventory::pickup::register` with zero
+/// shadow-audit records), while `ParityMode::Reference` leaves it unbound.
+#[test]
+fn combat_world_binds_get_inventory_pawn_in_off_only() {
+    use ow_inventory::pickup::{GET_INVENTORY_PAWN, register, register_get_inventory_pawn};
+    use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+    const NATIVE: u32 = 0x400 | 0x20000;
+
+    let build_engine = || -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let object = t.class("Object", 0);
+        t.class("Actor", object);
+        t.build()
+    };
+    let build_willow = || -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty"]);
+        let object = t.class("Object", 0);
+        let controller = t.class("WillowPlayerController", object);
+        t.function(
+            controller,
+            "GetInventoryPawn",
+            &[],
+            Some(("Object", object)),
+            &[],
+            &FunctionSpec::new(NATIVE, "GetInventoryPawn"),
+            |_| None,
+        );
+        t.build()
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-get-inv-pawn-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), build_engine()).unwrap();
+        std::fs::write(dir.join("WillowGame.upk"), build_willow()).unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let f = w.vm.find_function("WillowGame.WillowPlayerController.GetInventoryPawn").unwrap();
+        assert_eq!(w.vm.has_native(GET_INVENTORY_PAWN), off, "GetInventoryPawn key in {mode:?}");
+        assert_eq!(w.vm.is_bound(f), off, "GetInventoryPawn bound in {mode:?}");
+        w.vm.audit_native_shadows();
+        register_get_inventory_pawn(&mut w.vm).unwrap();
+        register(&mut w.vm).unwrap();
+        assert!(w.vm.native_shadows().is_empty(), "shadows in {mode:?}: {:#?}", w.vm.native_shadows());
+        assert_eq!(w.vm.has_native(GET_INVENTORY_PAWN), off, "GetInventoryPawn after re-register in {mode:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING: the Off combat world binds `GearboxFramework.SpecialMoveComponent.*` /
+/// `SpecialMoveDefinition.*` and `GearboxPawn.GetSMComponent()` (idempotent with `ow_skills::action_skill::Pack`),
+/// while `ParityMode::Reference` leaves `GetSMComponent` and the non-stand-in special-move natives unbound (and keeps
+/// `ow-combat`'s Reference stand-in untouched on `Play`).
+#[test]
+fn combat_world_binds_special_move_and_get_sm_component_in_off_only() {
+    use ow_package::testkit::script::{CPF_OPT, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::NativePack;
+    const NATIVE: u32 = 0x400 | 0x20000;
+
+    let mut t_eng = ScriptToy::with_imports(&["Class", "Function"]);
+    let obj_e = t_eng.class("Object", 0);
+    let actor = t_eng.class("Actor", obj_e);
+    let pawn = t_eng.class("Pawn", actor);
+    t_eng.function(pawn, "IsAliveAndWell", &[], None, &[], &FunctionSpec::new(NATIVE, "IsAliveAndWell"), |_| None);
+    let eng_bytes = t_eng.build();
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "BoolProperty",
+        "FloatProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ClassProperty",
+        "InterfaceProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let gpawn = t.class("GearboxPawn", object);
+    t.function(gpawn, "GetSMComponent", &[], None, &[], &FunctionSpec::new(NATIVE, "GetSMComponent"), |_| None);
+    let def = t.class("SpecialMoveDefinition", object);
+    let smi_param = vec![Param { type_ref: object, ..Param::new("Interface", "SMI") }];
+    t.function(def, "GetSMDToPlay", &smi_param, None, &[], &FunctionSpec::new(NATIVE, "GetSMDToPlay"), |_| None);
+    t.function(def, "IsLocalAuthority", &smi_param, None, &[], &FunctionSpec::new(NATIVE, "IsLocalAuthority"), |_| None);
+    let comp = t.class("SpecialMoveComponent", object);
+    let play_params = vec![
+        Param { type_ref: object, ..Param::new("Object", "NewSMD") },
+        Param { flags: CPF_OPT, ..Param::new("Float", "PlayRateScale") },
+        Param { flags: CPF_OPT, ..Param::new("Float", "Duration") },
+        Param { flags: CPF_OPT, ..Param::new("Name", "CallbackName") },
+        Param { flags: CPF_OPT, type_ref: object, ..Param::new("Object", "CallbackObject") },
+        Param { flags: CPF_OPT, type_ref: object, ..Param::new("Object", "Data") },
+    ];
+    for name in ["Play", "PlayLocal", "Queue"] {
+        t.function(comp, name, &play_params, None, &[], &FunctionSpec::new(NATIVE, name), |_| None);
+    }
+    t.function(comp, "GetSMNode", &[], None, &[], &FunctionSpec::new(NATIVE, "GetSMNode"), |_| None);
+    let cls_param = vec![Param { type_ref: object, ..Param::new("Class", "SMClass") }];
+    t.function(comp, "IsPlayingClass", &cls_param, None, &[], &FunctionSpec::new(NATIVE, "IsPlayingClass"), |_| None);
+    let gb_bytes = t.build();
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-sm-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), &eng_bytes).unwrap();
+        std::fs::write(dir.join("GearboxFramework.upk"), &gb_bytes).unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let play_fn = w.vm.find_function("GearboxFramework.SpecialMoveComponent.Play").unwrap();
+        let queue_fn = w.vm.find_function("GearboxFramework.SpecialMoveComponent.Queue").unwrap();
+        let node_fn = w.vm.find_function("GearboxFramework.SpecialMoveComponent.GetSMNode").unwrap();
+        let to_play_fn = w.vm.find_function("GearboxFramework.SpecialMoveDefinition.GetSMDToPlay").unwrap();
+        let auth_fn = w.vm.find_function("GearboxFramework.SpecialMoveDefinition.IsLocalAuthority").unwrap();
+        // Play is bound by special_move in Off and by hit::Pack's C++ stand-in in Reference.
+        assert!(w.vm.is_bound(play_fn), "SpecialMoveComponent.Play in {mode:?}");
+        for (label, f) in [
+            ("Queue", queue_fn),
+            ("GetSMNode", node_fn),
+            ("GetSMDToPlay", to_play_fn),
+            ("IsLocalAuthority", auth_fn),
+        ] {
+            assert_eq!(w.vm.is_bound(f), off, "{label} in {mode:?}");
+        }
+        assert_eq!(
+            w.vm.has_native(ow_skills::action_skill::GET_SM_COMPONENT),
+            off,
+            "GearboxPawn.GetSMComponent in {mode:?}"
+        );
+        // Re-running standalone helpers and action_skill::Pack succeeds cleanly in both modes.
+        ow_skills::action_skill::special_move::register(&mut w.vm).unwrap();
+        ow_skills::action_skill::register_get_sm_component(&mut w.vm).unwrap();
+        ow_skills::action_skill::Pack.register(&mut w.vm).unwrap();
+        assert_eq!(
+            w.vm.has_native(ow_skills::action_skill::GET_SM_COMPONENT),
+            off,
+            "GearboxPawn.GetSMComponent after Pack in {mode:?}"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

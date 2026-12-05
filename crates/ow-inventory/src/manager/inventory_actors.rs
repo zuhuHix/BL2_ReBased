@@ -153,10 +153,17 @@ fn iterator() -> IteratorFn {
     })
 }
 
+/// Marker service: [`register`] already bound `InventoryActors` on this VM, so a repeat call reuses it without a
+/// duplicate-iterator error while still refusing any external binding of the key.
+struct InventoryActorsBound;
+
 /// Binds `InventoryActors` in `ParityMode::Off` under its declaration's own native key (a VM without the declaration
-/// binds nothing); Reference binds nothing.
+/// binds nothing); Reference binds nothing. Idempotent across repeat calls on the same VM.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<InventoryActorsBound>().is_some() {
         return Ok(());
     }
     let Ok(id) = vm.find_function(INVENTORY_ACTORS) else {
@@ -164,6 +171,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     };
     if let Some(key) = vm.function(id).and_then(|d| d.native_key.clone()) {
         vm.register_iterator(&key, iterator())?;
+        vm.add_service(InventoryActorsBound)?;
     }
     Ok(())
 }

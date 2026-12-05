@@ -378,6 +378,62 @@ fn willow_base_hold_kind_is_not_yet_in_off() {
     }
 }
 
+/// Review r1 of #842 (finding 3): in Off, `TargetOnHold` shares `ow-combat`'s exact-class admission (admitting
+/// `AIComponent`, `WillowAIComponent`, and its three verified subclasses; refusing unknown subclasses and cold
+/// receivers as `NotRead`, and fixed-array `TargetHolds` as `VmError::Script`). Reference stays unchanged.
+#[test]
+fn target_on_hold_enforces_exact_class_residency_and_scalar_array_in_off() {
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        ow_defs::DefStore::new_empty(),
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let (hn, tg) = (decl(&mut vm, "HoldName", PropKind::Name), decl(&mut vm, "Tag", PropKind::Object { class: obj }));
+    let hold = vm.space.classes.define_struct("Toy.ToyObject.ToyTargetHold", None, vec![hn, tg]).unwrap();
+    let list_kind = PropKind::Array(Box::new(PropKind::Struct(hold)));
+    let base = class(&mut vm, ow_combat::holds::COMPONENT, obj, &[("TargetHolds", list_kind)]);
+    let wc = class(&mut vm, ow_combat::holds::WILLOW_COMPONENT, base, &[]);
+    let bb = class(&mut vm, ow_combat::holds::WILLOW_COMPONENT_SUBCLASSES[0], wc, &[]);
+    let unknown = class(&mut vm, "WillowGame.ToyUnknownTargetHoldComp", wc, &[]);
+    let target_on = declare(&mut vm, base, "GearboxFramework.AIComponent.TargetOnHold", vec![], Some(PropKind::Bool));
+    Pack.register(&mut vm).unwrap();
+
+    for cls in [base, wc, bb] {
+        let c = make(&mut vm, cls, "Admitted");
+        assert_eq!(vm.call(target_on, Some(c), vec![]).unwrap().ret, Value::Bool(false));
+    }
+    let unk = make(&mut vm, unknown, "Unknown");
+    assert!(matches!(
+        vm.call(target_on, Some(unk), vec![]),
+        Err(VmError::NotYet(ref n)) if n.missing == ow_core::Missing::NotRead
+    ));
+    let cold = vm.space.alloc_stand_in(wc, "Cold", ow_object::heap::Origin::Default { class: wc }).unwrap();
+    let loads = vm.defs.load_transitions();
+    assert!(matches!(
+        vm.call(target_on, Some(cold), vec![]),
+        Err(VmError::NotYet(ref n)) if n.missing == ow_core::Missing::NotRead
+    ));
+    assert_eq!(vm.defs.load_transitions(), loads);
+
+    // Fixed-array `TargetHolds[2]` refuses as VmError::Script instead of reading element 0.
+    let mut vm2 = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        ow_defs::DefStore::new_empty(),
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj2 = vm2.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let mut fixed = decl(&mut vm2, "TargetHolds", PropKind::Array(Box::new(PropKind::Int)));
+    fixed.array_dim = 2;
+    let bad_base = vm2.space.classes.define(ow_combat::holds::COMPONENT, Some(obj2), vec![fixed]).unwrap();
+    let bad_on = declare(&mut vm2, bad_base, "GearboxFramework.AIComponent.TargetOnHold", vec![], Some(PropKind::Bool));
+    Pack.register(&mut vm2).unwrap();
+    let bad_c = make(&mut vm2, bad_base, "BadFixed");
+    assert!(matches!(vm2.call(bad_on, Some(bad_c), vec![]), Err(VmError::Script { .. })));
+}
+
 struct ToyMoves {
     calls: Vec<String>,
 }

@@ -761,3 +761,147 @@ fn phase_lock_on_hold_checks_the_field_before_the_unloaded_receiver() {
         assert!(e.vm.defs.is_unloaded(&e.vm.space, lazy), "{field:?}: still not loaded");
     }
 }
+
+/// Lane IMPL-PHASELOCK-TARGETING-AND-HOLDS (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4, decision
+/// `2026-12-04-17`; review r1 of #842 findings 1 and 3): `WillowAIBlackboardComponent`, `WillowAIDenComponent`, and
+/// `WillowAIEncounterComponent` behave identically to `WillowAIComponent` across `HoldPhaseLock` / `PhaseLockOnHold` /
+/// `ReleasePhaseLock` (on `array<AIHoldData>` with `(HoldName, Tag)` pairs) / `HeadLookOnHold` and the `AIComponent`
+/// typed hold queries, while unknown subclasses, cold receivers, and fixed-array declarations refuse cleanly.
+#[test]
+fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_refuse() {
+    let mut e = Env::new(ParityMode::Off);
+    let obj = e.vm.find_class("Toy.ToyObject").unwrap();
+    let o = PropKind::Object { class: obj };
+    let hold_ty = e.vm.space.classes.struct_by_path("Toy.ToyObject.AIHoldData").unwrap();
+    let hold_arr = PropKind::Array(Box::new(PropKind::Struct(hold_ty)));
+    let wc = class(
+        &mut e.vm,
+        WILLOW_COMPONENT,
+        e.component,
+        &[("PhaseLockHolds", hold_arr.clone()), ("HeadLookHolds", hold_arr.clone()), ("TargetHolds", hold_arr)],
+    );
+    let bb = class(&mut e.vm, WILLOW_COMPONENT_SUBCLASSES[0], wc, &[]);
+    let den = class(&mut e.vm, WILLOW_COMPONENT_SUBCLASSES[1], wc, &[]);
+    let enc = class(&mut e.vm, WILLOW_COMPONENT_SUBCLASSES[2], den, &[]);
+    let unknown = class(&mut e.vm, "WillowGame.ToyUnknownSubAIComponent", wc, &[]);
+
+    let pl_on = declare(&mut e.vm, wc, PHASE_LOCK_ON_HOLD, vec![], Some(PropKind::Bool));
+    let p_hold = vec![decl(&mut e.vm, "HoldName", PropKind::Name), decl(&mut e.vm, "Tag", o.clone())];
+    let pl_hold = declare(&mut e.vm, wc, HOLD_PHASE_LOCK, p_hold.clone(), None);
+    let pl_rel = declare(&mut e.vm, wc, RELEASE_PHASE_LOCK, p_hold, None);
+    let hl_on = declare(&mut e.vm, wc, HEAD_LOOK_ON_HOLD, vec![], Some(PropKind::Bool));
+    register(&mut e.vm).unwrap();
+
+    let tag1 = e.vm.instantiate(e.thing, "Tag1").unwrap();
+    let name_a = Value::Name(e.vm.space.names.intern("LockA"));
+    let name_b = Value::Name(e.vm.space.names.intern("LockB"));
+    let demigod_hold = e.natives.iter().find(|(k, _)| k == "HoldDemigod").unwrap().1;
+    let demigod_on = e.natives.iter().find(|(k, _)| k == "DemigodOnHold").unwrap().1;
+    let demigod_rel = e.natives.iter().find(|(k, _)| k == "ReleaseDemigod").unwrap().1;
+
+    for (label, cls) in [
+        ("WillowAIComponent", wc),
+        ("WillowAIBlackboardComponent", bb),
+        ("WillowAIDenComponent", den),
+        ("WillowAIEncounterComponent", enc),
+    ] {
+        let comp = e.vm.instantiate(cls, label).unwrap();
+        // PhaseLockHolds (`array<AIHoldData>`): initially false; explicit None tag ignored; omitted arg rejected via c.has.
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+        let writes = e.vm.space.heap.committed_writes();
+        e.vm.call(pl_hold, Some(comp), vec![name_a.clone(), Value::Object(None)]).unwrap();
+        assert_eq!(e.vm.space.heap.committed_writes(), writes, "{label}: explicit None tag writes nothing");
+        assert!(
+            matches!(e.vm.call(pl_hold, Some(comp), vec![name_a.clone()]), Err(VmError::Script { .. })),
+            "{label}: omitted Tag arg must fail via c.has(1)"
+        );
+        assert!(
+            matches!(e.vm.call(pl_rel, Some(comp), vec![name_a.clone()]), Err(VmError::Script { .. })),
+            "{label}: omitted Tag arg on release must fail via c.has(1)"
+        );
+        assert_eq!(e.vm.space.heap.committed_writes(), writes);
+
+        // Two distinct hold names on the SAME tag both stay in `PhaseLockHolds` (dedup is per (HoldName, Tag) pair!).
+        e.vm.call(pl_hold, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        e.vm.call(pl_hold, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(array(&mut e.vm, comp, "PhaseLockHolds").unwrap().len(), 1, "{label} exact-pair dedup");
+        e.vm.call(pl_hold, Some(comp), vec![name_b.clone(), Value::Object(Some(tag1))]).unwrap();
+        let items = array(&mut e.vm, comp, "PhaseLockHolds").unwrap();
+        assert_eq!(items.len(), 2, "{label}: two distinct hold names on same tag");
+        assert_eq!(field(&e.vm, &items[0], "HoldName"), Some(name_a.clone()));
+        assert_eq!(field(&e.vm, &items[1], "HoldName"), Some(name_b.clone()));
+        assert_eq!(field(&e.vm, &items[0], "Tag"), Some(Value::Object(Some(tag1))));
+        assert_eq!(field(&e.vm, &items[1], "Tag"), Some(Value::Object(Some(tag1))));
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+
+        // Non-last release refuses NotRead without mutating; releasing last (`LockB`) leaves `LockA`; then releasing `LockA` clears.
+        let writes_before_mid = e.vm.space.heap.committed_writes();
+        assert!(matches!(
+            e.vm.call(pl_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        ));
+        assert_eq!(e.vm.space.heap.committed_writes(), writes_before_mid);
+        e.vm.call(pl_rel, Some(comp), vec![name_b.clone(), Value::Object(None)]).unwrap();
+        e.vm.call(pl_rel, Some(comp), vec![name_b.clone(), Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(array(&mut e.vm, comp, "PhaseLockHolds").unwrap().len(), 1, "{label}: LockA remains");
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+        e.vm.call(pl_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+
+        // HeadLookOnHold: reflects HeadLookHolds.
+        assert_eq!(e.vm.call(hl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+        let entry = Value::structure(hold_ty, vec![name_a.clone(), Value::Object(Some(tag1))]);
+        set(&mut e.vm, comp, "HeadLookHolds", Value::array(vec![entry])).unwrap();
+        assert_eq!(e.vm.call(hl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+
+        // Inherited AIComponent typed holds (Demigod + Target query) also admit all three subclasses.
+        e.vm.call(demigod_hold, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(e.vm.call(demigod_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
+        e.vm.call(demigod_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        assert_eq!(e.vm.call(demigod_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
+        assert!(!typed_hold_query_off(&e.vm, Some(comp), "TargetHolds").unwrap(), "{label}");
+    }
+
+    // Unknown subclass still refuses with NotRead on every hold native and all five typed queries.
+    let unk = e.vm.instantiate(unknown, "Unknown").unwrap();
+    for f in [pl_on, hl_on] {
+        phase_not_read(e.vm.call(f, Some(unk), vec![]).map(|r| r.ret), "ToyUnknownSubAIComponent is not read");
+    }
+    for f in [pl_hold, pl_rel] {
+        phase_not_read(
+            e.vm.call(f, Some(unk), vec![name_a.clone(), Value::Object(Some(tag1))]).map(|r| r.ret),
+            "ToyUnknownSubAIComponent is not read",
+        );
+    }
+    for list in ["MovementHolds", "DemigodHolds", "GodHolds", "DialogHolds", "TargetHolds"] {
+        assert!(matches!(
+            typed_hold_query_off(&e.vm, Some(unk), list),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        ));
+    }
+
+    // Cold (unloaded) receiver refuses NotRead without loading on all five typed queries.
+    let cold_wc = e.vm.space.alloc_stand_in(wc, "ColdWC", Origin::Default { class: wc }).unwrap();
+    let loads_before = e.vm.defs.load_transitions();
+    for list in ["MovementHolds", "DemigodHolds", "GodHolds", "DialogHolds", "TargetHolds"] {
+        assert!(matches!(
+            typed_hold_query_off(&e.vm, Some(cold_wc), list),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        ));
+    }
+    assert_eq!(e.vm.defs.load_transitions(), loads_before, "cold receiver stays unloaded");
+
+    // Fixed-array hold list (`array_dim == 2`) refuses as VmError::Script instead of reading element 0.
+    let mut bad_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let root = bad_vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let mut fixed_list = decl(&mut bad_vm, "DemigodHolds", PropKind::Array(Box::new(PropKind::Int)));
+    fixed_list.array_dim = 2;
+    let bad_comp_cls = bad_vm.space.classes.define(COMPONENT, Some(root), vec![fixed_list]).unwrap();
+    let bad_comp = bad_vm.space.alloc(bad_comp_cls, "BadComp", None, Origin::Runtime).unwrap();
+    assert!(matches!(typed_hold_query_off(&bad_vm, Some(bad_comp), "DemigodHolds"), Err(VmError::Script { .. })));
+}

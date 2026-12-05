@@ -816,6 +816,11 @@ impl NativePack for Pack {
                 vm,
                 path,
                 Rc::new(move |c: &mut NativeCall<'_>| {
+                    // Review r1 of #842 (finding 3): in Off, `TargetOnHold` shares `ow-combat`'s load-free, resident,
+                    // scalar (`array_dim == 1`), exact-class admission with the other four typed hold queries.
+                    if c.vm.parity == ParityMode::Off && list == "TargetHolds" {
+                        return Ok(Value::Bool(ow_combat::holds::typed_hold_query_off(c.vm, c.this, list)?));
+                    }
                     let me = this(c)?;
                     Ok(Value::Bool(!array(c.vm, me, list)?.is_empty()))
                 }),

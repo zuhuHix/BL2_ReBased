@@ -59,6 +59,7 @@ struct Fx {
     ak_component: ClassId,
     dle_component: ClassId,
     other_component: ClassId,
+    cylinder_component: ClassId,
     vector_sid: StructId,
     rotator_sid: StructId,
     ongoing_sid: StructId,
@@ -78,7 +79,6 @@ struct Fx {
     f_set_loc: FuncId,
     f_no_fail_loc: FuncId,
     f_set_rot: FuncId,
-    f_reset_ai: FuncId,
     f_mark_dles: FuncId,
     f_refresh_gear: FuncId,
     f_set_hidden: FuncId,
@@ -280,13 +280,17 @@ fn fx(mode: ParityMode) -> Fx {
             decl(vm, "WorldInfo", o.clone()),
             decl(vm, "Owner", o.clone()),
             decl(vm, "Base", o.clone()),
+            decl(vm, "BaseSkelComponent", o.clone()),
             decl(vm, "Attached", o_arr.clone()),
+            decl(vm, "Touching", o_arr.clone()),
             decl(vm, "Components", o_arr.clone()),
             decl(vm, "Location", PropKind::Struct(vector_sid)),
+            decl(vm, "RelativeLocation", PropKind::Struct(vector_sid)),
             decl(vm, "Rotation", PropKind::Struct(rotator_sid)),
             decl(vm, "Physics", PropKind::Byte { enum_: Some(phys_enum) }),
             decl(vm, "bStatic", PropKind::Bool),
             decl(vm, "bMovable", PropKind::Bool),
+            decl(vm, "bHardAttach", PropKind::Bool),
             decl(vm, "bDeleteMe", PropKind::Bool),
             decl(vm, "bHidden", PropKind::Bool),
             decl(vm, "bNetDirty", PropKind::Bool),
@@ -295,6 +299,7 @@ fn fx(mode: ParityMode) -> Fx {
             decl(vm, "bIgnoreEncroachers", PropKind::Bool),
             decl(vm, "bCollideWorld", PropKind::Bool),
             decl(vm, "bCollideWhenPlacing", PropKind::Bool),
+            decl(vm, "bCollideComplex", PropKind::Bool),
             decl(vm, "bNoEncroachCheck", PropKind::Bool),
             decl(vm, "bCollideAsEncroacher", PropKind::Bool),
             decl(vm, "bJustTeleported", PropKind::Bool),
@@ -375,6 +380,16 @@ fn fx(mode: ParityMode) -> Fx {
     let dle_props = vec![decl(&mut vm, "Tag", PropKind::Int)];
     let dle_component = def_class(&mut vm, "Engine.DynamicLightEnvironmentComponent", object, dle_props);
     let other_component = def_class(&mut vm, "Engine.OtherComponent", object, vec![]);
+    let prim_props = vec![
+        decl(&mut vm, "CollideActors", PropKind::Bool),
+        decl(&mut vm, "bAttached", PropKind::Bool),
+    ];
+    let prim_component = def_class(&mut vm, "Engine.PrimitiveComponent", object, prim_props);
+    let cyl_props = vec![
+        decl(&mut vm, "CollisionRadius", PropKind::Float),
+        decl(&mut vm, "CollisionHeight", PropKind::Float),
+    ];
+    let cylinder_component = def_class(&mut vm, "Engine.CylinderComponent", prim_component, cyl_props);
 
     let f_clear_status = def_native(
         &mut vm,
@@ -450,7 +465,6 @@ fn fx(mode: ParityMode) -> Fx {
         &[("NewRotation", PropKind::Struct(rotator_sid), 0)],
         Some(PropKind::Bool),
     );
-    let f_reset_ai = def_native(&mut vm, RESET_AI, base_gi, &[], None);
     let f_mark_dles = def_native(&mut vm, MARK_DLES_FOR_UPDATE, base_wpp, &[], None);
     let f_refresh_gear = def_native(&mut vm, REFRESH_GEAR_LIKENESS, base_wp, &[], None);
     let f_set_hidden = def_native(
@@ -479,6 +493,7 @@ fn fx(mode: ParityMode) -> Fx {
         ak_component,
         dle_component,
         other_component,
+        cylinder_component,
         vector_sid,
         rotator_sid,
         ongoing_sid,
@@ -497,7 +512,6 @@ fn fx(mode: ParityMode) -> Fx {
         f_set_loc,
         f_no_fail_loc,
         f_set_rot,
-        f_reset_ai,
         f_mark_dles,
         f_refresh_gear,
         f_set_hidden,
@@ -1130,12 +1144,17 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
     assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(target_loc.clone()));
 
-    // 10e. bCollideActors true with headless teleport OFF -> NotRead on both NoFailSetPawnLocation and SetRotation.
+    // 10e. bCollideActors/bCollideWorld true with headless teleport OFF -> NotRead on SetLocation (same shared
+    // write-free NotRead for None and Some(NoLevel) per #831 §3.2), NotRead on NoFailSetPawnLocation and SetRotation.
     set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
     set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
     let loc2 = vec_val(x.vector_sid, 40.0, 50.0, 60.0);
     let rot2 = rot_val(x.rotator_sid, 100, 200, 300);
     let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc2.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.as_ref() == SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+    ));
     assert!(matches!(
         x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), loc2.clone()]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
@@ -1146,8 +1165,8 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     ));
     assert_eq!(counters(&x.vm), before);
 
-    // 10f. Headless teleport ON + NoLevel (holds_no_geometry == true) -> NoFailSetPawnLocation and SetRotation
-    // commit and log; Actor.SetLocation STILL refuses!
+    // 10f. Headless teleport ON + NoLevel (holds_no_geometry == true) -> NoFailSetPawnLocation, SetRotation, and
+    // Actor.SetLocation (approved Hub ruling L14-R3 Option A, decision 2026-12-05-11) commit and log.
     install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
     enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
     assert_eq!(
@@ -1161,16 +1180,29 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert_eq!(x.vm.call(x.f_set_rot, Some(pawn), vec![rot2.clone()]).unwrap().ret, Value::Bool(true));
     assert_eq!(get(&mut x.vm, pawn, "Rotation").unwrap(), Some(rot2.clone()));
     assert!(x.vm.log.iter().any(|l| l == SET_ROTATION_HEADLESS_LINE));
-    // Actor.SetLocation refusal ALWAYS preserved even with headless teleport ON!
+    // Actor.SetLocation succeeds under L14-R3 Option A when no collision geometry is held and Base/Attached are clear.
     let loc3 = vec_val(x.vector_sid, 70.0, 80.0, 90.0);
+    set(&mut x.vm, pawn, "bJustTeleported", Value::Bool(false)).unwrap();
+    assert_eq!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc3.clone()]).unwrap().ret,
+        Value::Bool(true)
+    );
+    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc3.clone()));
+    assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
+    // Actor.SetLocation still refuses with NotRead when Base is non-None, even with headless teleport ON!
+    let base_actor = make(&mut x.vm, x.actor, "FloorBase");
+    set(&mut x.vm, pawn, "Base", Value::Object(Some(base_actor))).unwrap();
+    let loc4 = vec_val(x.vector_sid, 100.0, 110.0, 120.0);
     let before = counters(&x.vm);
     assert!(matches!(
-        x.vm.call(x.f_set_loc, Some(pawn), vec![loc3.clone()]),
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc4]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(counters(&x.vm), before);
+    set(&mut x.vm, pawn, "Base", Value::Object(None)).unwrap();
 
-    // 10g. Headless teleport ON + collision service WITH geometry -> BOTH NoFailSetPawnLocation and SetRotation refuse!
+    // 10g. Headless teleport ON + collision service WITH geometry -> SetLocation, NoFailSetPawnLocation, and SetRotation refuse!
     let mut g = fx(ParityMode::Off);
     install_collision(&mut g.vm, Rc::new(WithGeometry)).unwrap();
     enable_headless_no_geometry_teleport(&mut g.vm).unwrap();
@@ -1178,9 +1210,14 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     let gpawn = make(&mut g.vm, g.willow_player_pawn, "Pawn");
     set(&mut g.vm, gpawn, "bMovable", Value::Bool(true)).unwrap();
     set(&mut g.vm, gpawn, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut g.vm, gpawn, "bCollideWorld", Value::Bool(true)).unwrap();
     let gloc = vec_val(g.vector_sid, 1.0, 2.0, 3.0);
     let grot = rot_val(g.rotator_sid, 1, 2, 3);
     let before = counters(&g.vm);
+    assert!(matches!(
+        g.vm.call(g.f_set_loc, Some(gpawn), vec![gloc.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
     assert!(matches!(
         g.vm.call(g.f_no_fail_loc, Some(gwpc), vec![Value::Object(Some(gpawn)), gloc]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
@@ -1191,30 +1228,59 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     ));
     assert_eq!(counters(&g.vm), before);
 
-    // 10h. Non-empty Attached array containing only None entries -> NotRead, zero writes on SetLocation,
-    // NoFailSetPawnLocation, and SetRotation.
+    // 10h. L14-R3 (`2026-12-05-11`) & `NoFailSetPawnLocation`: ANY non-empty `Attached` (even `[None]` or `[Some(child)]`)
+    // and ANY non-empty `Touching` (even `[None]`) MUST refuse write-free with `NotRead` on SetLocation,
+    // NoFailSetPawnLocation, and SetRotation even when HeadlessNoGeometryTeleport is ON.
     let mut a = fx(ParityMode::Off);
+    enable_headless_no_geometry_teleport(&mut a.vm).unwrap();
     let awpc = make(&mut a.vm, a.willow_player_controller, "AWPC");
     let apawn = make(&mut a.vm, a.willow_player_pawn, "APawn");
+    let achild = make(&mut a.vm, a.willow_player_pawn, "AChild");
     set(&mut a.vm, apawn, "bMovable", Value::Bool(true)).unwrap();
     set(&mut a.vm, apawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
-    set(&mut a.vm, apawn, "Attached", Value::array(vec![Value::Object(None)])).unwrap();
+    let orig_loc = vec_val(a.vector_sid, 1.0, 2.0, 3.0);
+    set(&mut a.vm, apawn, "Location", orig_loc.clone()).unwrap();
     let aloc = vec_val(a.vector_sid, 9.0, 8.0, 7.0);
     let arot = rot_val(a.rotator_sid, 11, 22, 33);
+
+    for attached_val in [
+        Value::array(vec![Value::Object(None)]),
+        Value::array(vec![Value::Object(Some(achild))]),
+    ] {
+        set(&mut a.vm, apawn, "Attached", attached_val).unwrap();
+        let before = counters(&a.vm);
+        assert!(matches!(
+            a.vm.call(a.f_set_loc, Some(apawn), vec![aloc.clone()]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("Attached")
+        ));
+        assert!(matches!(
+            a.vm.call(a.f_no_fail_loc, Some(awpc), vec![Value::Object(Some(apawn)), aloc.clone()]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("Attached")
+        ));
+        assert!(matches!(
+            a.vm.call(a.f_set_rot, Some(apawn), vec![arot.clone()]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        ));
+        assert_eq!(counters(&a.vm), before);
+        assert_eq!(get(&mut a.vm, apawn, "Location").unwrap(), Some(orig_loc.clone()));
+        assert_eq!(get(&mut a.vm, apawn, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+    }
+    set(&mut a.vm, apawn, "Attached", Value::array(vec![])).unwrap();
+
+    // `Touching = [None]` must ALSO refuse write-free with `NotRead` on SetLocation and NoFailSetPawnLocation!
+    set(&mut a.vm, apawn, "Touching", Value::array(vec![Value::Object(None)])).unwrap();
     let before = counters(&a.vm);
     assert!(matches!(
         a.vm.call(a.f_set_loc, Some(apawn), vec![aloc.clone()]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.as_ref() == SET_LOCATION_UNTOUCH_NOT_READ
     ));
     assert!(matches!(
-        a.vm.call(a.f_no_fail_loc, Some(awpc), vec![Value::Object(Some(apawn)), aloc]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-    assert!(matches!(
-        a.vm.call(a.f_set_rot, Some(apawn), vec![arot]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        a.vm.call(a.f_no_fail_loc, Some(awpc), vec![Value::Object(Some(apawn)), aloc.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.as_ref() == SET_LOCATION_UNTOUCH_NOT_READ
     ));
     assert_eq!(counters(&a.vm), before);
+    assert_eq!(get(&mut a.vm, apawn, "Location").unwrap(), Some(orig_loc));
+    assert_eq!(get(&mut a.vm, apawn, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
 
     // Reference refuses enabling headless teleport and binds none of the three.
     let mut r = fx(ParityMode::Reference);
@@ -1224,39 +1290,328 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert!(!r.vm.is_bound(r.f_set_rot));
 }
 
-/// §7 item 11: `WillowGameInfo.ResetAI`
+/// L14-R3 (`2026-12-05-11` Option A) boundary regression (Sol r1 finding 2): non-empty `Attached` (both `[Some(child)]`
+/// and `[None]`) and non-empty `Touching` (both `[Some(other)]` and `[None]`) refuse write-free with `NotRead` for
+/// BOTH `Actor.SetLocation` (no-geometry headless teleport ON/OFF and held geometry) AND `NoFailSetPawnLocation`
+/// (colliding and non-colliding), leaving `Location`, `bJustTeleported`, and `vm.log` untouched.
 #[test]
-fn reset_ai_checks_registered_ai_list_directly_without_scanning_live_actors() {
-    let mut x = fx(ParityMode::Off);
-    let gi = make(&mut x.vm, x.game_info, "GI");
-    let wi = make(&mut x.vm, x.world_info, "WI");
-    let mind = make(&mut x.vm, x.willow_mind, "LiveMind");
-    // Place a live WillowMind actor in Actors::list() to prove ResetAI does NOT substitute a live-actor scan.
-    let mut actors = Actors::new(x.actor);
-    actors.place_world_info(wi).unwrap();
-    actors.place(mind).unwrap();
-    x.vm.add_service(actors).unwrap();
+fn l14_r3_refuses_non_empty_attached_and_touching_write_free() {
+    for (collide_actors, headless_on) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut x = fx(ParityMode::Off);
+        if headless_on {
+            enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+        }
+        let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+        let root = make(&mut x.vm, x.willow_player_pawn, "Root");
+        let child = make(&mut x.vm, x.willow_player_pawn, "Child");
+        let orig = vec_val(x.vector_sid, 1.0, 2.0, 3.0);
+        let dest = vec_val(x.vector_sid, 50.0, 60.0, 70.0);
+        set(&mut x.vm, root, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, root, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+        set(&mut x.vm, root, "bCollideActors", Value::Bool(collide_actors)).unwrap();
+        set(&mut x.vm, root, "Location", orig.clone()).unwrap();
+        set(&mut x.vm, child, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, child, "Location", orig.clone()).unwrap();
 
-    // Absent AiRegistry (unknown membership) -> typed NotRead, zero writes.
-    let before = counters(&x.vm);
-    assert!(matches!(
-        x.vm.call(x.f_reset_ai, Some(gi), vec![]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-    assert_eq!(counters(&x.vm), before);
+        for attached_case in [
+            Value::array(vec![Value::Object(Some(child))]),
+            Value::array(vec![Value::Object(None)]),
+        ] {
+            set(&mut x.vm, root, "Attached", attached_case).unwrap();
+            set(&mut x.vm, root, "Touching", Value::array(vec![])).unwrap();
+            let before = counters(&x.vm);
+            let log_before = x.vm.log.len();
+            assert!(matches!(
+                x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]),
+                Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("Attached")
+            ));
+            assert!(matches!(
+                x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(root)), dest.clone()]),
+                Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("Attached")
+            ));
+            assert_eq!(counters(&x.vm), before);
+            assert_eq!(x.vm.log.len(), log_before);
+            assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(orig.clone()));
+            assert_eq!(get(&mut x.vm, child, "Location").unwrap(), Some(orig.clone()));
+            assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+        }
 
-    // Explicitly installed empty registered AI list -> no-op (proves it reads AiRegistry, not live Actors).
-    let reg = ai_registry(&mut x.vm).unwrap();
-    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+        set(&mut x.vm, root, "Attached", Value::array(vec![])).unwrap();
+        for touching_case in [
+            Value::array(vec![Value::Object(None)]),
+            Value::array(vec![Value::Object(Some(child))]),
+        ] {
+            set(&mut x.vm, root, "Touching", touching_case).unwrap();
+            let before = counters(&x.vm);
+            let log_before = x.vm.log.len();
+            assert!(matches!(
+                x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]),
+                Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.as_ref() == SET_LOCATION_UNTOUCH_NOT_READ
+            ));
+            assert!(matches!(
+                x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(root)), dest.clone()]),
+                Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.as_ref() == SET_LOCATION_UNTOUCH_NOT_READ
+            ));
+            assert_eq!(counters(&x.vm), before);
+            assert_eq!(x.vm.log.len(), log_before);
+            assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(orig.clone()));
+            assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+        }
+    }
+}
 
-    // Non-empty registered AI list -> typed NotRead, zero writes.
-    reg.borrow_mut().register_ai(mind);
-    let before = counters(&x.vm);
-    assert!(matches!(
-        x.vm.call(x.f_reset_ai, Some(gi), vec![]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-    assert_eq!(counters(&x.vm), before);
+/// Finalized `#831` (`c39bc37e3`, `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1, §3.2 & §6):
+/// 1. `None` and `Some(NoLevel)` share the exact same write-free `NotRead` outcome when headless no-geometry teleport
+///    is disabled (`FindTouchingActors` + `SetZone` when `bCollideActors`, `SetZone` when `!bCollideActors`), and
+///    both commit + log when enabled (while still refusing non-None `Base` and non-empty `Touching`).
+/// 2. Held geometry (`holds_no_geometry() == false`) never uses headless teleport: blocked `FindSpot` returns `false`
+///    with zero writes; world-only actor passing `FindSpot` at an adjusted destination `L` refuses write-free before
+///    `SetZone`; touch-only actor (`bCollideActors` + `bNoEncroachCheck`, no world placement) skips `FindSpot` and
+///    `CheckEncroachment` and refuses write-free with `FindTouchingActors` + `SetZone`.
+/// 3. External-relocation encroacher guard requires `bCollideActors && (PHYS_RigidBody || PHYS_Interpolating ||
+///    bCollideAsEncroacher)`.
+#[test]
+fn set_location_matches_831_no_geometry_held_geometry_and_encroacher_rules() {
+    // (1) Shared `None` vs `Some(NoLevel)` parity when headless teleport is OFF and ON.
+    for install_no_level in [false, true] {
+        let mut x = fx(ParityMode::Off);
+        if install_no_level {
+            install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
+        }
+        let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+        let other = make(&mut x.vm, x.actor, "Other");
+        let orig = vec_val(x.vector_sid, 1.0, 2.0, 3.0);
+        let dest = vec_val(x.vector_sid, 10.0, 20.0, 30.0);
+        set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "Location", orig.clone()).unwrap();
+
+        // Headless OFF, bCollideActors == false -> NotRead(SET_LOCATION_ZONE_NOT_READ), zero writes.
+        set(&mut x.vm, pawn, "bCollideActors", Value::Bool(false)).unwrap();
+        set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(false)).unwrap();
+        let before = counters(&x.vm);
+        match x.vm.call(x.f_set_loc, Some(pawn), vec![dest.clone()]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "install_no_level={install_no_level}: {n}");
+                assert_eq!(n.what.as_ref(), SET_LOCATION_ZONE_NOT_READ);
+            }
+            other => panic!("expected NotRead(SetZone), got {other:?}"),
+        }
+        assert_eq!(counters(&x.vm), before);
+
+        // Headless OFF, touch-only (bCollideActors == true, bNoEncroachCheck == true, no world placement) ->
+        // NotRead(SET_LOCATION_TOUCH_AND_ZONE_NOT_READ), zero writes.
+        set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+        let before = counters(&x.vm);
+        match x.vm.call(x.f_set_loc, Some(pawn), vec![dest.clone()]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "install_no_level={install_no_level}: {n}");
+                assert_eq!(n.what.as_ref(), SET_LOCATION_TOUCH_AND_ZONE_NOT_READ);
+            }
+            other => panic!("expected NotRead(FindTouchingActors+SetZone), got {other:?}"),
+        }
+        assert_eq!(counters(&x.vm), before);
+
+        // Headless ON: both `None` and `Some(NoLevel)` refuse non-empty Touching write-free, and commit when clean.
+        enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+        set(&mut x.vm, pawn, "Touching", Value::array(vec![Value::Object(Some(other))])).unwrap();
+        let before = counters(&x.vm);
+        match x.vm.call(x.f_set_loc, Some(pawn), vec![dest.clone()]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert_eq!(n.what.as_ref(), SET_LOCATION_UNTOUCH_NOT_READ);
+            }
+            other => panic!("expected NotRead(un-touch), got {other:?}"),
+        }
+        assert_eq!(counters(&x.vm), before);
+
+        set(&mut x.vm, pawn, "Touching", Value::array(vec![])).unwrap();
+        assert_eq!(x.vm.call(x.f_set_loc, Some(pawn), vec![dest.clone()]).unwrap().ret, Value::Bool(true));
+        assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(dest));
+        assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+        assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
+    }
+
+    // (2a) Geometry-bearing SpawnCollision with blocked world geometry: FindSpot fails -> returns `false` with zero
+    // writes, even when HeadlessNoGeometryTeleport is enabled.
+    struct BlockedGeometry;
+    impl SpawnCollision for BlockedGeometry {
+        fn box_test(&self, _extent: [f32; 3], _at: [f32; 3], _mode: Mode) -> Result<Test, VmError> {
+            Ok(Test::Blocked)
+        }
+        fn box_sweep(&self, _extent: [f32; 3], _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+            Ok(Sweep::Hit { location: [0.0; 3], normal: [0.0, 0.0, 1.0], fraction: 0.0 })
+        }
+        fn point_sweep(&self, _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+            Ok(Sweep::Hit { location: [0.0; 3], normal: [0.0, 0.0, 1.0], fraction: 0.0 })
+        }
+        fn holds_no_geometry(&self) -> bool {
+            false
+        }
+    }
+    {
+        let mut x = fx(ParityMode::Off);
+        x.vm.add_service(Actors::new(x.actor)).unwrap();
+        install_collision(&mut x.vm, Rc::new(BlockedGeometry)).unwrap();
+        enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+        let cyl = make(&mut x.vm, x.cylinder_component, "Cyl");
+        set(&mut x.vm, cyl, "CollisionRadius", Value::Float(30.0)).unwrap();
+        set(&mut x.vm, cyl, "CollisionHeight", Value::Float(50.0)).unwrap();
+        let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+        let orig = vec_val(x.vector_sid, 1.0, 2.0, 3.0);
+        set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "CollisionComponent", Value::Object(Some(cyl))).unwrap();
+        set(&mut x.vm, pawn, "Location", orig.clone()).unwrap();
+
+        let before = counters(&x.vm);
+        assert_eq!(
+            x.vm.call(x.f_set_loc, Some(pawn), vec![vec_val(x.vector_sid, 10.0, 20.0, 30.0)])
+                .unwrap()
+                .ret,
+            Value::Bool(false)
+        );
+        assert_eq!(counters(&x.vm), before, "blocked FindSpot writes nothing");
+        assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(orig));
+        assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+    }
+
+    // (2b) World-only actor passing FindSpot at an adjusted destination L (bCollideWorld = true, bCollideActors = false):
+    // skips CheckEncroachment and FindTouchingActors, refuses write-free before SetZone (never partially commits L).
+    struct AdjustedSpotGeometry {
+        adjusted_tests: Rc<Cell<u32>>,
+    }
+    impl SpawnCollision for AdjustedSpotGeometry {
+        fn box_test(&self, extent: [f32; 3], at: [f32; 3], _mode: Mode) -> Result<Test, VmError> {
+            // Initial full-height test at requested (10, 20, 30) is blocked; thin slice and adjusted Z are clear.
+            if at == [10.0, 20.0, 30.0] && extent[2] > 1.0 {
+                return Ok(Test::Blocked);
+            }
+            if at[2] > 30.0 {
+                self.adjusted_tests.set(self.adjusted_tests.get() + 1);
+            }
+            Ok(Test::Clear)
+        }
+        fn box_sweep(&self, _extent: [f32; 3], start: [f32; 3], end: [f32; 3]) -> Result<Sweep, VmError> {
+            if end[2] < start[2] {
+                Ok(Sweep::Hit {
+                    location: [start[0], start[1], start[2] - 25.0],
+                    normal: [0.0, 0.0, 1.0],
+                    fraction: 0.25,
+                })
+            } else {
+                Ok(Sweep::Clear)
+            }
+        }
+        fn point_sweep(&self, _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+            Ok(Sweep::Clear)
+        }
+        fn holds_no_geometry(&self) -> bool {
+            false
+        }
+    }
+    {
+        let mut x = fx(ParityMode::Off);
+        x.vm.add_service(Actors::new(x.actor)).unwrap();
+        let adjusted_tests = Rc::new(Cell::new(0u32));
+        install_collision(&mut x.vm, Rc::new(AdjustedSpotGeometry { adjusted_tests: Rc::clone(&adjusted_tests) }))
+            .unwrap();
+        let cyl = make(&mut x.vm, x.cylinder_component, "CylAdj");
+        set(&mut x.vm, cyl, "CollisionRadius", Value::Float(30.0)).unwrap();
+        set(&mut x.vm, cyl, "CollisionHeight", Value::Float(50.0)).unwrap();
+        let pawn = make(&mut x.vm, x.willow_player_pawn, "WorldOnlyPawn");
+        let orig = vec_val(x.vector_sid, 1.0, 2.0, 3.0);
+        set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bCollideActors", Value::Bool(false)).unwrap();
+        set(&mut x.vm, pawn, "CollisionComponent", Value::Object(Some(cyl))).unwrap();
+        set(&mut x.vm, pawn, "Location", orig.clone()).unwrap();
+
+        let before = counters(&x.vm);
+        match x.vm.call(x.f_set_loc, Some(pawn), vec![vec_val(x.vector_sid, 10.0, 20.0, 30.0)]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{n}");
+                assert_eq!(n.what.as_ref(), SET_LOCATION_ZONE_NOT_READ);
+            }
+            other => panic!("expected NotRead(SetZone) after adjusted FindSpot, got {other:?}"),
+        }
+        assert!(adjusted_tests.get() > 0, "FindSpot must have tested and accepted an adjusted destination L");
+        assert_eq!(counters(&x.vm), before, "never partially commits adjusted destination L");
+        assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(orig));
+        assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+    }
+
+    // (2c) Touch-only actor under geometry-bearing SpawnCollision (bCollideActors = true, bNoEncroachCheck = true,
+    // bCollideWorld = false, bCollideWhenPlacing = false): skips FindSpot and CheckEncroachment (0 box_test calls)
+    // and refuses write-free with NotRead(SET_LOCATION_TOUCH_AND_ZONE_NOT_READ).
+    struct CountingGeometry {
+        box_tests: Rc<Cell<u32>>,
+    }
+    impl SpawnCollision for CountingGeometry {
+        fn box_test(&self, _extent: [f32; 3], _at: [f32; 3], _mode: Mode) -> Result<Test, VmError> {
+            self.box_tests.set(self.box_tests.get() + 1);
+            Ok(Test::Clear)
+        }
+        fn box_sweep(&self, _extent: [f32; 3], _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+            Ok(Sweep::Clear)
+        }
+        fn point_sweep(&self, _start: [f32; 3], _end: [f32; 3]) -> Result<Sweep, VmError> {
+            Ok(Sweep::Clear)
+        }
+        fn holds_no_geometry(&self) -> bool {
+            false
+        }
+    }
+    {
+        let mut x = fx(ParityMode::Off);
+        let box_tests = Rc::new(Cell::new(0u32));
+        install_collision(&mut x.vm, Rc::new(CountingGeometry { box_tests: Rc::clone(&box_tests) })).unwrap();
+        let pawn = make(&mut x.vm, x.willow_player_pawn, "TouchOnlyPawn");
+        set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(false)).unwrap();
+        set(&mut x.vm, pawn, "bCollideWhenPlacing", Value::Bool(false)).unwrap();
+
+        let before = counters(&x.vm);
+        match x.vm.call(x.f_set_loc, Some(pawn), vec![vec_val(x.vector_sid, 10.0, 20.0, 30.0)]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{n}");
+                assert_eq!(n.what.as_ref(), SET_LOCATION_TOUCH_AND_ZONE_NOT_READ);
+            }
+            other => panic!("expected NotRead(FindTouchingActors+SetZone), got {other:?}"),
+        }
+        assert_eq!(box_tests.get(), 0, "touch-only actor must skip FindSpot and CheckEncroachment");
+        assert_eq!(counters(&x.vm), before);
+    }
+
+    // (3) External-relocation encroacher guard (`is_encroacher`): requires `bCollideActors` AND
+    // (`PHYS_RigidBody` || `PHYS_Interpolating` || `bCollideAsEncroacher`).
+    {
+        let x = fx(ParityMode::Off);
+        let p_phys = x.vm.space.prop(x.willow_player_pawn, "Physics").unwrap();
+        let phys_decl = x.vm.space.classes.decl(p_phys).unwrap().clone();
+        // In fx(): 1 = PHYS_Walking, 3 = PHYS_Interpolating, 4 = PHYS_RigidBody.
+        assert!(!is_encroacher(&x.vm, false, false, &phys_decl, 4, "test").unwrap(), "RigidBody without bCollideActors");
+        assert!(!is_encroacher(&x.vm, false, false, &phys_decl, 3, "test").unwrap(), "Interpolating without bCollideActors");
+        assert!(!is_encroacher(&x.vm, false, true, &phys_decl, 1, "test").unwrap(), "bCollideAsEncroacher without bCollideActors");
+        assert!(!is_encroacher(&x.vm, true, false, &phys_decl, 1, "test").unwrap(), "Walking non-encroacher");
+        assert!(is_encroacher(&x.vm, true, false, &phys_decl, 4, "test").unwrap(), "bCollideActors + PHYS_RigidBody");
+        assert!(is_encroacher(&x.vm, true, false, &phys_decl, 3, "test").unwrap(), "bCollideActors + PHYS_Interpolating");
+        assert!(is_encroacher(&x.vm, true, true, &phys_decl, 1, "test").unwrap(), "bCollideActors + bCollideAsEncroacher");
+    }
+
+    // (4) Non-finite NewLocation -> VmError::Script before any write.
+    {
+        let mut x = fx(ParityMode::Off);
+        let pawn = make(&mut x.vm, x.willow_player_pawn, "NanPawn");
+        let before = counters(&x.vm);
+        assert!(matches!(
+            x.vm.call(x.f_set_loc, Some(pawn), vec![vec_val(x.vector_sid, f32::NAN, 0.0, 0.0)]),
+            Err(VmError::Script { .. })
+        ));
+        assert_eq!(counters(&x.vm), before);
+    }
 }
 
 /// §7 item 12: `WillowPawn.RefreshPawnGearLikenessComponents`
@@ -1272,7 +1627,7 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
     assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(0)));
     assert_eq!(get(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots").unwrap(), Some(Value::Byte(0)));
 
-    // Non-None Mesh -> NotRead, counters untouched.
+    // Non-None Mesh (without HeadlessPresentation) -> NotRead, counters untouched.
     set(&mut x.vm, pawn, "HolsteredWeaponSlotUsed", Value::Byte(1)).unwrap();
     let mesh = make(&mut x.vm, x.other_component, "Mesh");
     set(&mut x.vm, pawn, "Mesh", Value::Object(Some(mesh))).unwrap();
@@ -1284,8 +1639,20 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
     assert_eq!(counters(&x.vm), before);
     assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(1)));
 
-    // Active holstered display slot -> NotRead, counters untouched.
+    // Non-None InvManager (without HeadlessPresentation) -> NotRead, counters untouched.
     set(&mut x.vm, pawn, "Mesh", Value::Object(None)).unwrap();
+    let inv = make(&mut x.vm, x.object, "InvMgr");
+    set(&mut x.vm, pawn, "InvManager", Value::Object(Some(inv))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(1)));
+
+    // Active holstered display slot (without HeadlessPresentation) -> NotRead, counters untouched.
+    set(&mut x.vm, pawn, "InvManager", Value::Object(None)).unwrap();
     let p_disp = x.vm.space.prop(x.willow_player_pawn, "HolsteredWeaponDisplaySlots").unwrap();
     let active_slot = Value::structure(x.holster_sid, vec![Value::Object(None), Value::Byte(1)]);
     x.vm.space.write(pawn, PropAddr::element(p_disp, 1), active_slot).unwrap();
@@ -1295,6 +1662,18 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(counters(&x.vm), before);
+
+    // Hub ruling L14-R6: with HeadlessPresentation enabled, active InvManager + Mesh + slots commit
+    // HolsteredWeaponSlotUsed := 0 and CurrentNumOfHolsteredWeaponSlots := 0 and log REFRESH_GEAR_LIKENESS_HEADLESS_LINE.
+    enable_headless_presentation(&mut x.vm).unwrap();
+    set(&mut x.vm, pawn, "InvManager", Value::Object(Some(inv))).unwrap();
+    set(&mut x.vm, pawn, "Mesh", Value::Object(Some(mesh))).unwrap();
+    set(&mut x.vm, pawn, "HolsteredWeaponSlotUsed", Value::Byte(2)).unwrap();
+    set(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots", Value::Byte(3)).unwrap();
+    x.vm.call(x.f_refresh_gear, Some(pawn), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(0)));
+    assert_eq!(get(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots").unwrap(), Some(Value::Byte(0)));
+    assert!(x.vm.log.iter().any(|l| l == REFRESH_GEAR_LIKENESS_HEADLESS_LINE));
 
     // Malformed scalar HolsteredWeaponSlots / HolsteredWeaponDisplaySlots (array_dim != 3) -> VmError::Script, zero writes.
     let o = PropKind::Object { class: x.object };
@@ -1330,6 +1709,44 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
     let before = counters(&x.vm);
     assert!(matches!(
         x.vm.call(x.f_refresh_gear, Some(bad_disp_pawn), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // Foreign NameId inside HolsteredWeaponSlots must return VmError::Script without panicking.
+    let mut foreign_names = ow_object::names::NameTable::new();
+    for i in 0..500 {
+        foreign_names.intern(&format!("Foreign{i}Slot"));
+    }
+    let foreign_id = foreign_names.intern("ForeignWeaponName");
+    let weapon_name_decl = decl(&mut x.vm, "WeaponName", PropKind::Name);
+    let name_slot_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Test.NamedHolsterSlot", None, vec![weapon_name_decl])
+        .unwrap();
+    let named_props = vec![
+        decl(&mut x.vm, "InvManager", PropKind::Object { class: x.object }),
+        decl(&mut x.vm, "Mesh", PropKind::Object { class: x.object }),
+        decl(&mut x.vm, "HolsteredWeaponSlotUsed", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "CurrentNumOfHolsteredWeaponSlots", PropKind::Byte { enum_: None }),
+        decl_arr(&mut x.vm, "HolsteredWeaponSlots", PropKind::Struct(name_slot_sid), 3),
+        decl_arr(&mut x.vm, "HolsteredWeaponDisplaySlots", PropKind::Struct(name_slot_sid), 3),
+    ];
+    let named_cls = def_class(&mut x.vm, "Test.NamedHolsterPawn", x.object, named_props);
+    let named_pawn = make(&mut x.vm, named_cls, "NamedPawn");
+    let p_slots = x.vm.space.prop(named_cls, "HolsteredWeaponSlots").unwrap();
+    x.vm.space
+        .write(
+            named_pawn,
+            PropAddr::element(p_slots, 0),
+            Value::structure(name_slot_sid, vec![Value::Name(foreign_id)]),
+        )
+        .unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(named_pawn), vec![]),
         Err(VmError::Script { .. })
     ));
     assert_eq!(counters(&x.vm), before);
@@ -1376,4 +1793,82 @@ fn set_hidden_handles_noop_empty_components_and_headless_presentation_setting() 
     // Reference unchanged.
     let r = fx(ParityMode::Reference);
     assert!(!r.vm.is_bound(r.f_set_hidden));
+}
+
+/// #884 / #831 alignment: with `HeadlessNoGeometryTeleport` enabled on a no-geometry world, non-colliding moves on
+/// `NoFailSetPawnLocation` / `Actor.SetRotation` and static/immovable `Actor.SetLocation` after `BegunPlay` emit ZERO
+/// stand-in logs, while non-colliding movable `Actor.SetLocation` keeps `#831` §3.2 (`SetZone`) exact behavior intact.
+#[test]
+fn non_colliding_moves_and_static_set_location_emit_zero_standin_logs_with_headless_teleport_on() {
+    let mut x = fx(ParityMode::Off);
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    actors.begin_play();
+    x.vm.add_service(actors).unwrap();
+    install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
+    enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, pawn, "bCollideActors", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "bCollideWhenPlacing", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+
+    let log_before = x.vm.log.len();
+    let loc1 = vec_val(x.vector_sid, 11.0, 22.0, 33.0);
+    let rot1 = rot_val(x.rotator_sid, 0, 8192, 0);
+    assert_eq!(
+        x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), loc1.clone()])
+            .unwrap()
+            .ret,
+        Value::Bool(true)
+    );
+    assert_eq!(x.vm.call(x.f_set_rot, Some(pawn), vec![rot1.clone()]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc1.clone()));
+    assert_eq!(get(&mut x.vm, pawn, "Rotation").unwrap(), Some(rot1));
+    assert_eq!(
+        x.vm.log.len(),
+        log_before,
+        "non-colliding NoFailSetPawnLocation / SetRotation must emit zero stand-in logs"
+    );
+
+    // Static actor SetLocation after BegunPlay -> false, zero writes, zero stand-in logs even with headless teleport ON.
+    set(&mut x.vm, pawn, "bStatic", Value::Bool(true)).unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![vec_val(x.vector_sid, 99.0, 88.0, 77.0)])
+            .unwrap()
+            .ret,
+        Value::Bool(false)
+    );
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(x.vm.log.len(), log_before);
+}
+
+/// Pre-Sol hardening: an empty `OngoingEffects` array whose element struct is only forward-declared (undefined)
+/// returns `VmError::Script` write-free instead of panicking inside `ClassTable::zero_value`.
+#[test]
+fn clear_all_status_effects_rejects_undefined_ongoing_struct_layout_write_free() {
+    let mut x = fx(ParityMode::Off);
+    let forward_sid = x.vm.space.classes.declare_struct("Toy.ForwardOngoingStruct").unwrap();
+    let obj_k = PropKind::Object { class: x.object };
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+    let props = vec![
+        d(&mut x.vm, "ActiveEmitters", PropKind::Array(Box::new(obj_k.clone()))),
+        d(&mut x.vm, "ActiveEffectSounds", PropKind::Array(Box::new(obj_k.clone()))),
+        d(&mut x.vm, "ActiveStatusEffects", PropKind::Array(Box::new(obj_k.clone()))),
+        d(&mut x.vm, "OngoingEffects", PropKind::Array(Box::new(PropKind::Struct(forward_sid)))),
+        d(&mut x.vm, "bStatusEffectsCleared", PropKind::Bool),
+        d(&mut x.vm, "LastPrimaryStatusEffect", obj_k.clone()),
+        d(&mut x.vm, "Owner", obj_k),
+    ];
+    let bad_sec_cls = def_class(&mut x.vm, "Toy.ForwardStatusEffectsComponent", x.object, props);
+    let sec = make(&mut x.vm, bad_sec_cls, "BadSEC");
+    let before = counters(&x.vm);
+    let err = x.vm.call(x.f_clear_status, Some(sec), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
+    assert_eq!(counters(&x.vm), before);
 }
