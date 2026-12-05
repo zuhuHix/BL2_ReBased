@@ -1196,10 +1196,13 @@ fn build_rotator_value(vm: &Vm, base: &Value, expected_ty: StructId, comps: [i32
     Ok(Value::Struct(Rc::new(updated)))
 }
 
-fn rot_delta_i16(extent_comp: i32, inc: f32) -> i32 {
+fn rot_delta_i16(extent_comp: i32, inc: f32, what: &str) -> Result<i32, VmError> {
     let prod = (extent_comp as f32) * inc;
+    if !prod.is_finite() {
+        return Err(bad(what, format!("RotationExtent * IncrementSize is non-finite ({prod})")));
+    }
     let as_i32 = prod as i32;
-    i32::from(as_i32 as i16)
+    Ok(i32::from(as_i32 as i16))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1322,12 +1325,21 @@ pub fn notify_weapon_bone_control(
                     Some(fi) => fi,
                     None => {
                         let (_, fi) = read_float_or_attr(vm, weapon, "FireInterval", WHAT)?;
+                        if !fi.is_finite() {
+                            return Err(bad(WHAT, format!("FireInterval is non-finite ({fi})")));
+                        }
                         cached_fire_interval = Some(fi);
                         fi
                     }
                 };
                 let (_, inc) = read_float_or_attr(vm, ctrl, "IncrementSize", WHAT)?;
+                if !inc.is_finite() {
+                    return Err(bad(WHAT, format!("IncrementSize is non-finite ({inc})")));
+                }
                 let (_, rotation_rate) = read_float_or_attr(vm, ctrl, "RotationRate", WHAT)?;
+                if !rotation_rate.is_finite() {
+                    return Err(bad(WHAT, format!("RotationRate is non-finite ({rotation_rate})")));
+                }
                 let (_, adjust_by_fi) = read_bool(vm, ctrl, "bAdjustRotationRateByFireInterval", WHAT)?;
                 let (_, _, start_rot) = read_rotator_components(vm, ctrl, "StartRotation", WHAT)?;
                 let (_, _, extent_rot) = read_rotator_components(vm, ctrl, "RotationExtent", WHAT)?;
@@ -1336,9 +1348,9 @@ pub fn notify_weapon_bone_control(
                 let (p_cur_rate, _) = read_float_or_attr(vm, ctrl, "CurrentRotationRate", WHAT)?;
 
                 let new_comps = [
-                    start_rot[0].wrapping_add(rot_delta_i16(extent_rot[0], inc)),
-                    start_rot[1].wrapping_add(rot_delta_i16(extent_rot[1], inc)),
-                    start_rot[2].wrapping_add(rot_delta_i16(extent_rot[2], inc)),
+                    start_rot[0].wrapping_add(rot_delta_i16(extent_rot[0], inc, WHAT)?),
+                    start_rot[1].wrapping_add(rot_delta_i16(extent_rot[1], inc, WHAT)?),
+                    start_rot[2].wrapping_add(rot_delta_i16(extent_rot[2], inc, WHAT)?),
                 ];
                 let dest_base = vm.space.read(ctrl, PropAddr::scalar(p_dest_rot))?;
                 let new_dest_rot = build_rotator_value(vm, dest_base, dest_ty, new_comps, WHAT)?;
@@ -1348,6 +1360,12 @@ pub fn notify_weapon_bone_control(
                 } else {
                     rotation_rate
                 };
+                if !rate.is_finite() {
+                    return Err(bad(
+                        WHAT,
+                        format!("computed CurrentRotationRate is non-finite ({rotation_rate} / {fire_interval})"),
+                    ));
+                }
                 let new_rate = Value::Float(rate);
 
                 let a_dest = PropAddr::scalar(p_dest_rot);

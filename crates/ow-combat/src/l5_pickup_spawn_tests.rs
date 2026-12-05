@@ -2115,3 +2115,49 @@ fn oracle_10_pickup_initialize_rb_physics_and_destroy_particles() {
         Value::Object(None)
     );
 }
+
+#[test]
+fn notify_weapon_bone_control_rejects_non_finite_floats_and_overflow_write_free() {
+    let mut fx = define_fixture(ParityMode::Off);
+    let wpn = alloc(&mut fx.vm, fx.weapon_c, "WpnFin");
+    let lerp = alloc(&mut fx.vm, fx.lerp_ctrl_c, "LerpFin");
+    let none_name = fx.vm.space.names.intern("None");
+    let entry_s = fx.bone_ctrl_entry_s;
+
+    write_prop(
+        &mut fx.vm,
+        wpn,
+        "WeaponPartBoneControllers",
+        make_array(vec![make_struct(
+            entry_s,
+            vec![Value::Object(Some(lerp)), Value::Byte(0), Value::Byte(1)],
+        )]),
+    );
+    write_prop(&mut fx.vm, lerp, "bAdjustRotationRateByFireInterval", Value::Bool(true));
+
+    // 1. Non-finite FireInterval -> VmError::Script, zero writes.
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(f32::NAN));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(1.0));
+    write_prop(&mut fx.vm, lerp, "RotationRate", Value::Float(10.0));
+    let m0 = marks(&fx.vm);
+    let err = call(&mut fx.vm, WEAPON_NOTIFY_BONE_CONTROL, Some(wpn), vec![Value::Name(none_name), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("FireInterval")), "{err:?}");
+    assert_eq!(marks(&fx.vm), m0);
+
+    // 2. Non-finite IncrementSize -> VmError::Script, zero writes.
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(0.25));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(f32::INFINITY));
+    let m1 = marks(&fx.vm);
+    let err = call(&mut fx.vm, WEAPON_NOTIFY_BONE_CONTROL, Some(wpn), vec![Value::Name(none_name), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("IncrementSize")), "{err:?}");
+    assert_eq!(marks(&fx.vm), m1);
+
+    // 3. Finite RotationRate / tiny FireInterval overflowing to Inf -> VmError::Script, zero writes.
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(0.5));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(1.0));
+    write_prop(&mut fx.vm, lerp, "RotationRate", Value::Float(f32::MAX));
+    let m2 = marks(&fx.vm);
+    let err = call(&mut fx.vm, WEAPON_NOTIFY_BONE_CONTROL, Some(wpn), vec![Value::Name(none_name), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("CurrentRotationRate")), "{err:?}");
+    assert_eq!(marks(&fx.vm), m2);
+}
