@@ -60,6 +60,26 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-NAV-POINTS-AND-WEAPON-MATERIAL-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-nav-points-and-weapon-material-gaps from main 36afe7232):** AI-assisted (Antigravity).
+`NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` closes all 15 remaining `NotRead` stops across
+`crates/ow-world/src/world/nav_points.rs` (7 sites) and `crates/ow-inventory/src/equip/weapon_material.rs` (8 sites;
+zero `NotRead`s remain in either file; `ParityMode::Reference` remains unbound for both): (1)
+`WorldInfo.AllNavigationPoints` yields every entry in `WorldInfo.NavigationPointList` when `BaseClass == None`
+(`NONE_BASE`), walks only `NavigationPointList` -> `nextNavigationPoint` without consulting `Level.Actors` or deletion
+flags (`DELETED`, live `UNPLACED`, and `UNREACHED` checks removed; matching `NATIVE_MAP_LOAD.md` section 5.1 where
+placed points such as `WillowAIMoveNode` legitimately sit outside the saved chain), and turns cyclic, dangling, or
+non-`NavigationPoint` entries into `VmError::Script` (unloaded/short entries -> `NotPorted`); (2)
+`WillowWeapon.BuildWeaponMaterial` reclassifies lazy residency and class/CDO readiness guards (`NOT_LOADED`,
+`class_not_ready`) to `NotPorted`, returns `None` write-free when `Weapon == None` (`NO_WEAPON`, via
+`StaticAllocateObject`'s `"NotPackaged"` guard) or when `MaterialClass` is abstract (`Engine.MaterialInstance`, via
+`"Abstract"`), rejects `MaterialClass == None` (`NO_CLASS`) and non-`MaterialInstance` classes as `VmError::Script`,
+implements `FallbackMeshComp.GetMaterial(0)` across all concrete `SkeletalMeshComponent` subclasses (`MESH_MATERIAL`),
+and folds all 9 non-name parts' `MaterialVectorParameterValues` onto `VectorParameterValues` for both
+`MaterialInstanceConstant` and `MaterialInstanceTimeVarying` (and base `MaterialInstance` no-op, retiring
+`outside_family` and `VECTOR_SETTER`). No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-70`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
