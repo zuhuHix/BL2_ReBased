@@ -407,6 +407,11 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
     let pipeline = this(c, "AdjustDamage")?;
     let victim = arg_object(c, 2)?;
     let instigator = arg_object(c, 3)?;
+    let hit_location_val = if c.arg_count() > 4 {
+        Some(c.arg(4)?.clone())
+    } else {
+        None
+    };
     let source = match c.arg(5)? {
         Value::Class(k) => *k,
         _ => None,
@@ -799,7 +804,24 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         && let (Some(r), Some(v)) = (region, victim)
     {
         let before = damage;
-        cap_plan = crate::hit_region_cap::plan_cap(vm, v, r, instigator, type_definition, damage, health, max_health)?;
+        let hit_location = hit_location_val.as_ref().and_then(|v| {
+            let x = field(vm, v, "X").map(|f| to_f32(number(&f)))?;
+            let y = field(vm, v, "Y").map(|f| to_f32(number(&f)))?;
+            let z = field(vm, v, "Z").map(|f| to_f32(number(&f)))?;
+            Some([x, y, z])
+        });
+        cap_plan = crate::hit_region_cap::plan_cap_with(
+            vm,
+            v,
+            r,
+            instigator,
+            type_definition,
+            source,
+            hit_location,
+            damage,
+            health,
+            max_health,
+        )?;
         if let Some(p) = &cap_plan {
             damage = p.d;
         }
