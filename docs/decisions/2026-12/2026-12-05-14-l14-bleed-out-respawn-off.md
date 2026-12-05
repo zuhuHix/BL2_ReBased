@@ -8,7 +8,7 @@ real-game session was run. **Every rule is UNVERIFIED in the running game.** `Pa
 
 **Merge dependency:** depends on docs PR #884 (`docs/decisions/2026-12/2026-12-05-11-native-l14-bleed-out-respawn.md`
 and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`), docs PR #831
-(`docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6), and docs PR #913
+(`docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` @ `c39bc37e3` §3.1–§3.2), and docs PR #913
 (`docs/decisions/2026-12/2026-12-05-40-native-ai-clear-state.md` and `docs/verification/NATIVE_AI_CLEAR_STATE.md` §2)
 landing first so every cross-reference resolves on `main`.
 
@@ -31,18 +31,25 @@ landing first so every cross-reference resolves on `main`.
     `Actor.Trace` skips the actor bounds walk, zeroes `HitLocation`/`HitNormal`, logs
     `NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`, and returns `None`; `bTraceActors == true`, any geometry-bearing
     `SpawnCollision`, or leaving the service disabled preserves `NO_BOUNDS`.
-  - **`crates/ow-combat/src/bleed_natives.rs` (+ `bleed_natives_tests.rs`):** implemented approved Hub ruling
-    **L14-R3 Option A** (`2026-12-05-11` extending `2026-12-04-05`) and recursive `Attached` actor movement from
-    `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6 (PR #831; `UNVERIFIED`): when
-    `HeadlessNoGeometryTeleport` is enabled, no collision geometry is held (`collision_model` is `None` or
-    `holds_no_geometry()`), and root `Base` is `None`, `far_move` (`Actor.SetLocation` and
-    `WillowPlayerController.NoFailSetPawnLocation`) recursively plans every non-`None` entry of `Attached` by
-    `DestLocation - OldLocation` (`bAttachedMove = true`, same `no_check`, `DetSet<ObjRef>` cycle/duplicate guard, max
-    depth 64, static/immovable children skipped with zero writes to their subtree, and Step 6 `RelativeLocation`
-    recomputation for moved children with `Base != None`, `!bHardAttach`, `Physics != PHYS_Interpolating`, and
-    `BaseSkelComponent == None`), validating and `check_write`-dry-running the full tree before logging or committing
-    any write; strict `LayerAbsent`/`NotRead` refusals remain whenever geometry is held, root `Base` is non-`None`, an
-    `Attached` child is unloaded/colliding-without-headless-teleport/cyclic, or `HeadlessNoGeometryTeleport` is off.
+  - **`crates/ow-combat/src/bleed_natives.rs` (+ `bleed_natives_tests.rs`):** implemented approved Hub rulings
+    `2026-12-04-09` and **L14-R3 Option A** (`2026-12-05-11`, extending `2026-12-04-05`) and aligned `Actor.SetLocation`
+    with finalized `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` (PR #831 @ `c39bc37e3` §3.1–§3.2; `UNVERIFIED`):
+    - Full `#831` §3.2 preflight (`bStatic`, `bMovable`, `bCollideWorld`, `bCollideWhenPlacing`, `bCollideComplex`,
+      `bCollideActors`, `bNoEncroachCheck`, `bCollideAsEncroacher`, `bJustTeleported`, `Physics`, `Location`, `Base`,
+      `Attached`, `Touching`), plus shared `is_encroacher` helper (`bCollideActors && (PHYS_RigidBody ||
+      PHYS_Interpolating || bCollideAsEncroacher)`).
+    - Strict geometry-held partition: `collision_model == None` and `Some(NoLevel)` (`holds_no_geometry() == true`)
+      share the exact same write-free `NotRead` outcome when `HeadlessNoGeometryTeleport` is off (`FindTouchingActors`
+      overlap query and `SetZone` when `bCollideActors`; `SetZone` when `!bCollideActors`), and both commit + log when
+      enabled (provided `Base == None` and `Touching` is empty, moving `Attached` children recursively BEFORE writing
+      the parent's `Location` and recomputing eligible `RelativeLocation` between component refresh and touch refresh,
+      so children based on the parent observe the parent's pre-move `Location`).
+    - When level geometry IS held (`holds_no_geometry() == false`), headless teleport never applies: `world_placement`
+      runs shared `ow_world::placement::spot_search` (returning `false` with zero writes on blocked spots),
+      `bCollideActors && !bNoEncroachCheck` runs `ow_world::placement::encroachment::check`, and world-only passing
+      `FindSpot` (including at an adjusted destination `L`), touch-only (`bCollideActors && bNoEncroachCheck` without
+      world placement), colliding, and non-colliding moves all refuse write-free before `FindTouchingActors` /
+      `SetZone`.
     Also implemented approved Hub ruling **L14-R6** (extending `2026-12-04-05` `HeadlessPresentation`, Off only,
     `UNVERIFIED`): in `WillowPawn.RefreshPawnGearLikenessComponents`, active `InvManager` / `Mesh` / holstered slots
     continue refusing write-free (`NotRead`) by default, and when `HeadlessPresentation` is enabled they commit
@@ -101,11 +108,14 @@ landing first so every cross-reference resolves on `main`.
     `bTraceActors=false` still refuses `NO_BOUNDS`; enabled `NoLevel` + `bTraceActors=false` zeroes outs, logs
     `NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`, returns `None`; `bTraceActors=true` and `holds_no_geometry() == false`
     still refuse `NO_BOUNDS`; `ParityMode::Reference` refuses registration).
-  - `crates/ow-combat/src/bleed_natives_tests.rs`: updated §7 item 10 for approved L14-R3 Option A (`Actor.SetLocation`
-    succeeds and logs under `HeadlessNoGeometryTeleport` with no geometry and clear root `Base`, and still refuses with
-    `Base != None`, held geometry, or setting off) and added recursive `Attached` move tests (#831 §3.1 steps 5–6:
-    root + child + grandchild + `None` slot + `RelativeLocation` recompute/preservation, static/immovable child subtree
-    skip, and write-free refusal on unloaded child, colliding child, held geometry, and cycles), plus L14-R6 coverage
+  - `crates/ow-combat/src/bleed_natives_tests.rs`: updated §7 item 10 and added
+    `set_location_matches_831_no_geometry_held_geometry_and_encroacher_rules` covering finalized `#831` (`c39bc37e3`)
+    §6 (`None` vs `Some(NoLevel)` shared `NotRead` when headless teleport is off and shared commit when on, non-empty
+    `Touching` refusal, blocked `FindSpot` -> `false` write-free, world-only actor passing `FindSpot` at adjusted
+    destination `L` refusing write-free before `SetZone`, touch-only actor skipping `FindSpot`/`CheckEncroachment` and
+    refusing write-free, `is_encroacher` predicate, recursive `Attached` move with `RelativeLocation` recomputed
+    between component refresh and touch refresh observing parent's pre-move `Location`, static/immovable child subtree
+    skip, and write-free error atomicity), plus L14-R6 coverage
     for `RefreshPawnGearLikenessComponents` (active `InvManager`/`Mesh` refuses write-free without
     `HeadlessPresentation`; zeroes counters and logs `REFRESH_GEAR_LIKENESS_HEADLESS_LINE` with it).
   - `crates/ow-inventory/src/link6_tests.rs` & `crates/ow-inventory/src/equip/natives/tests.rs`: added
