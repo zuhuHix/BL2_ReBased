@@ -60,6 +60,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ATTR-EVAL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-eval-gaps from main 36afe7232):**
+AI-assisted (Antigravity). `NATIVE_ATTR_EVAL_GAPS.md` supplies clean-room rules closing all 13 remaining `NotRead` stops
+in `crates/ow-attr/src/eval.rs`: (1) every native read walk over `ValueResolverChain` (`GetValue`, `GetBaseValue`,
+`GetValueFromContext`, `GetBaseValueFromContext`, `GetValues`, `GetBaseValues`) skips null entries and continues with
+the running value unchanged (retiring all 4 read-path `None` `NotRead`s and keeping `walk_set_base_value` in lockstep
+with `preflight_set_base_value`); (2) across all nine cooked script packages, `Engine.AttributeDefinitionMultiContext`
+extends `AttributeDefinitionBase` (not `AttributeDefinition`, zero subclasses) and `Engine.AttributeMultiContextResolver`
+has only two classes (`AttributeMultiContextResolver` no-op and `WeaponAttributeMultiContextResolver`, which resolves a
+`Controller` via base `Controller.Pawn` or uses a `Pawn` directly and appends `Weapon` and, only when `Weapon` is set,
+`OffHandWeapon`); `ResolveContexts` returns empty without running `ContextResolverChain` when `MultiContextResolver` is
+absent and otherwise runs `ContextResolverChain` first, while passing an `AttributeDefinitionMultiContext` to
+single-value `GetValue` / `GetBaseValue` returns `BadData`; and (3) `load_free_refusal`, `slotless_refusal`, `resident`,
+and `refuse_unloaded` (`PREFLIGHT_UNLOADED`) are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no
+measured number moved. UNVERIFIED in game. Decision `2026-12-05-63`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
