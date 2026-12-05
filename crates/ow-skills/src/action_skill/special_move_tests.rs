@@ -2315,3 +2315,109 @@ fn special_move_register_retries_paths_declared_after_first_call() {
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Fleet hardening: `stop()` preflights `ServerFinished` (`vm.check_call`) and callback parameter struct definitions
+/// BEFORE writing `SMDQueue` or `CurrentSMData`.
+#[test]
+fn stop_preflights_server_finished_and_callback_struct_param_before_writes() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    // 1. Callback with a forward-declared (undefined) struct parameter -> VmError::Script BEFORE writing SMDQueue/CurrentSMData.
+    {
+        let mut x = fx(ParityMode::Off);
+        let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+        let smd = x.definition("GearboxFramework.ToyMove", false);
+        let cb_cls = x
+            .vm()
+            .space
+            .classes
+            .define("WillowGame.ToyForwardCbTarget", None, vec![])
+            .unwrap();
+        let cb_target = x.vm().space.alloc(cb_cls, "CbTarget", None, Origin::Runtime).unwrap();
+        let forward_sid = x.vm().space.classes.declare_struct("Toy.ForwardCallbackParam").unwrap();
+        let p_fwd = PropertyDecl::new(x.vm().space.names.intern("Arg0"), PropKind::Struct(forward_sid));
+        let cb_fn = x
+            .vm()
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.ToyForwardCbTarget.ForwardCb").unwrap(),
+                    "ToyForwardCbTarget.ForwardCb(struct)",
+                )
+                .with_owner(cb_cls)
+                .with_params(vec![p_fwd]),
+            )
+            .unwrap();
+        x.vm().declare_method(cb_cls, "ForwardCb", None, cb_fn).unwrap();
+        x.vm().register_native_for(cb_fn, Rc::new(|_| Ok(Value::None))).unwrap();
+
+        // Seed CurrentSMData with smd and SMDQueue with one dummy entry.
+        let ty = data_type(x.vm(), component, "test").unwrap();
+        let mut cur = x.vm().space.classes.struct_defaults(ty).unwrap();
+        cur = with_field(x.vm(), cur, "SMD", Value::Object(Some(smd)), "test").unwrap();
+        write(x.vm(), component, "CurrentSMData", cur, "test").unwrap();
+        let q_entry = x.vm().space.classes.struct_defaults(ty).unwrap();
+        write(x.vm(), component, "SMDQueue", Value::array(vec![q_entry]), "test").unwrap();
+
+        let before_writes = x.vm().space.heap.committed_writes();
+        let cb = Callback::Call { target: cb_target, f: cb_fn };
+        let err = stop(x.vm(), component, pawn, smd, &cb, true, true, None, "test", 0).unwrap_err();
+        assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
+        assert_eq!(x.vm().space.heap.committed_writes(), before_writes);
+        assert_eq!(x.current(component, "SMD"), Value::Object(Some(smd)));
+        assert_eq!(need(x.vm(), component, "SMDQueue").unwrap().elements().map(<[Value]>::len), Some(1));
+    }
+
+    // 2. Malformed ServerFinished (0 params instead of 2) -> vm.check_call rejects BEFORE writing SMDQueue/CurrentSMData.
+    {
+        let mut x = fx(ParityMode::Off);
+        let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+        let obj_cls = x.vm().find_class("Engine.Object").unwrap();
+        let bad_smd_cls = x
+            .vm()
+            .space
+            .classes
+            .define("WillowGame.ToyBadServerFinishedMove", Some(obj_cls), vec![])
+            .unwrap();
+        let sf_fn = x
+            .vm()
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.ToyBadServerFinishedMove.ServerFinished").unwrap(),
+                    "ToyBadServerFinishedMove.ServerFinished()",
+                )
+                .with_owner(bad_smd_cls),
+            )
+            .unwrap();
+        x.vm().declare_method(bad_smd_cls, "ServerFinished", None, sf_fn).unwrap();
+        x.vm().register_native_for(sf_fn, Rc::new(|_| Ok(Value::None))).unwrap();
+        let bad_smd = x.vm().space.alloc(bad_smd_cls, "BadMove", None, Origin::Runtime).unwrap();
+
+        let ty = data_type(x.vm(), component, "test").unwrap();
+        let mut cur = x.vm().space.classes.struct_defaults(ty).unwrap();
+        cur = with_field(x.vm(), cur, "SMD", Value::Object(Some(bad_smd)), "test").unwrap();
+        write(x.vm(), component, "CurrentSMData", cur, "test").unwrap();
+        let q_entry = x.vm().space.classes.struct_defaults(ty).unwrap();
+        write(x.vm(), component, "SMDQueue", Value::array(vec![q_entry]), "test").unwrap();
+
+        let record = record_preflight(x.vm(), pawn).unwrap();
+        let before_writes = x.vm().space.heap.committed_writes();
+        let err = stop(
+            x.vm(),
+            component,
+            pawn,
+            bad_smd,
+            &Callback::None,
+            true,
+            true,
+            Some(&record),
+            "test",
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "0-param ServerFinished must fail check_call: {err:?}");
+        assert_eq!(x.vm().space.heap.committed_writes(), before_writes);
+        assert_eq!(x.current(component, "SMD"), Value::Object(Some(bad_smd)));
+        assert_eq!(need(x.vm(), component, "SMDQueue").unwrap().elements().map(<[Value]>::len), Some(1));
+    }
+}

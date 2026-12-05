@@ -1257,6 +1257,26 @@ fn eval_flag_test_in_store(vm: &mut Vm, store: ObjRef, index: usize, test: FlagT
     Ok(answer)
 }
 
+fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: ow_object::ids::StructId) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn checked_zero_value(vm: &Vm, kind: &PropKind) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined(&vm.space.classes, *sid)
+            .map_err(|e| script(format!("FunctionCall parameter: {e}")))?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
+}
+
 /// `ObjectFunctionFlagValueResolver` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.4 item 2):
 /// when `now - last_changed >= CheckRate`, parses the function name from `FunctionCall`, calls it with zero-filled
 /// arguments (returning `0.0` without error if missing/empty), converts only `Float`/`Int`/`Bool` returns (else `0.0`),
@@ -1290,7 +1310,7 @@ fn function_update(
         let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
         let mut args = Vec::with_capacity(params.len());
         for p in &params {
-            args.push(vm.space.classes.zero_value(&p.kind));
+            args.push(checked_zero_value(vm, &p.kind)?);
         }
         match vm.call(f, Some(context), args)?.ret {
             Value::Float(x) => x,

@@ -1484,3 +1484,40 @@ fn tail_all_six_value_resolvers_and_edge_cases() {
     register(&mut ref_vm).unwrap();
     assert!(ref_vm.find_function_if_any(EVALUATE).unwrap().is_none());
 }
+
+/// Fleet hardening: a `FunctionCall` target declaring a forward-declared (undefined) struct parameter returns
+/// `VmError::Script` write-free instead of panicking inside `ClassTable::zero_value`.
+#[test]
+fn object_function_resolver_rejects_undefined_struct_param_write_free() {
+    let mut x = fx();
+    let (pawn, _mind) = x.pawn_with_mind(Rc::new(Cell::new(true)), Rc::new(Cell::new(0)));
+
+    let forward_sid = x.vm.space.classes.declare_struct("Toy.ForwardOnlyParam").unwrap();
+    let p_fwd = PropertyDecl::new(x.vm.space.names.intern("Param0"), PropKind::Struct(forward_sid));
+    let pawn_cls = x.class("Engine.Pawn");
+    let f = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("Engine.Pawn.ForwardParamProbe").unwrap(),
+                "Pawn.ForwardParamProbe(struct)",
+            )
+            .with_owner(pawn_cls)
+            .with_params(vec![p_fwd]),
+        )
+        .unwrap();
+    x.vm.declare_method(pawn_cls, "ForwardParamProbe", None, f).unwrap();
+    x.vm.register_native_for(f, Rc::new(|_| Ok(Value::Float(1.0)))).unwrap();
+
+    // Pre-create the flag entry while rate > now - changed, then advance time so function_update runs write-free.
+    let flag = x.function_flag("ForwardParamProbe", 0.5);
+    let eval = x.evaluator(&[(0, Some(flag))], 1);
+    x.set_time(0.1);
+    assert!(!x.eval(eval, Some(pawn)).unwrap());
+
+    x.set_time(1.0);
+    let before = x.vm.space.heap.committed_writes();
+    let err = x.eval(eval, Some(pawn)).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}

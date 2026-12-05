@@ -785,19 +785,39 @@ fn callback_of(
     Ok(Callback::Call { target, f })
 }
 
+fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: StructId) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn checked_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined(&vm.space.classes, *sid)
+            .map_err(|e| script_error(what, format!("callback parameter: {e}")))?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
+}
+
 /// Builds a zero-filled parameter frame for callback `f`, setting every non-return `Bool` parameter named
 /// `bInterrupted` (case-insensitive) to `interrupted` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.4 item 1).
-fn callback_args(vm: &Vm, f: FuncId, interrupted: bool) -> Vec<Value> {
+fn callback_args(vm: &Vm, f: FuncId, interrupted: bool, what: &str) -> Result<Vec<Value>, VmError> {
     let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
     let mut args = Vec::with_capacity(params.len());
     for p in &params {
         if vm.space.names.text(p.name).eq_ignore_ascii_case("bInterrupted") && p.kind == PropKind::Bool {
             args.push(Value::Bool(interrupted));
         } else {
-            args.push(vm.space.classes.zero_value(&p.kind));
+            args.push(checked_zero_value(vm, &p.kind, what)?);
         }
     }
-    args
+    Ok(args)
 }
 
 /// Checks `o`'s class declares `name` in loaded code (`§2.4 item 2`, `FindFunctionChecked`):
@@ -848,6 +868,34 @@ fn stop(
     what: &str,
     depth: usize,
 ) -> Result<(), VmError> {
+    // Preflight all calls stop() is about to dispatch BEFORE writing SMDQueue or CurrentSMData.
+    let smi_val = interface(smi_actor);
+    let server_finished = if record.is_some() {
+        let Some(f) = method_of(vm, smd, "ServerFinished")? else {
+            return Err(script_error(
+                "ServerFinished",
+                format!("{} declares no ServerFinished", ow_attr::eval::class_path(&vm.space, smd)),
+            ));
+        };
+        vm.check_call(f, vec![smi_val.clone(), Value::Bool(interrupted)])?;
+        Some(f)
+    } else {
+        None
+    };
+    let Some(client_finished) = method_of(vm, smd, "ClientFinished")? else {
+        return Err(script_error(
+            "ClientFinished",
+            format!("{} declares no ClientFinished", ow_attr::eval::class_path(&vm.space, smd)),
+        ));
+    };
+    vm.check_call(client_finished, vec![smi_val.clone(), Value::Bool(interrupted)])?;
+    if let Callback::Call { f, .. } = *callback
+        && is_local_authority_of(vm, smd, &smi_val)?
+    {
+        let cb_args = callback_args(vm, f, interrupted, what)?;
+        vm.check_call(f, cb_args)?;
+    }
+
     if clear_queue {
         write(vm, component, "SMDQueue", Value::array(Vec::new()), what)?;
     }
@@ -855,18 +903,18 @@ fn stop(
     let current = need(vm, component, "CurrentSMData")?;
     let cleared = with_field(vm, current, "SMD", Value::Object(None), what)?;
     write(vm, component, "CurrentSMData", cleared, what)?;
-    if let Some(record) = record {
-        call(vm, smd, "ServerFinished", vec![interface(smi_actor), Value::Bool(interrupted)])?;
+    if let (Some(record), Some(f_server)) = (record, server_finished) {
+        vm.call(f_server, Some(smd), vec![smi_val.clone(), Value::Bool(interrupted)])?;
         // The record copies CurrentSMData as it reads after the event.
         let after = need(vm, component, "CurrentSMData")?;
         write_record(vm, record, &after, what)?;
     }
-    call(vm, smd, "ClientFinished", vec![interface(smi_actor), Value::Bool(interrupted)])?;
+    vm.call(client_finished, Some(smd), vec![smi_val.clone(), Value::Bool(interrupted)])?;
     // The authority is asked again at dispatch: `ClientFinished` may have changed it since the callback was resolved.
     if let Callback::Call { target, f } = *callback
-        && is_local_authority_of(vm, smd, &interface(smi_actor))?
+        && is_local_authority_of(vm, smd, &smi_val)?
     {
-        let args = callback_args(vm, f, interrupted);
+        let args = callback_args(vm, f, interrupted, what)?;
         vm.call(f, Some(target), args)?;
     }
     // §2.3 item 2: drain SMDQueue[0] once when !clear_queue, CurrentSMData.SMD == None, and SMDQueue is non-empty.
