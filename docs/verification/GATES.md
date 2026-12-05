@@ -64,15 +64,16 @@ Update this file in the commit that changes a number. Paste real output in repor
 AI-assisted (Antigravity). NATIVE_AI_CLEAR_STATE.md closes the last L3/L5 (`AIComponent.ClearState` and
 `WillowAIComponent.ClearState`, `crates/ow-combat/src/l3_death_tail.rs` lines 681 and 703) and L14
 (`WillowPawn.IsSplitScreen`) native gaps: (1) base `AIComponent.ClearState` does not touch `CurrentTarget`, `Targets`,
-or `Holds`; `ClearCurrentState` is a no-op unless `AI`, `CurrentState`, `CurrentState.Action`, and `AIDef` are all
-non-null; when `AIDef != None`, releases any non-null `NodeList[i].Resource`, resets `NodeList` (`AI`, `Action`,
-`NextTimedRun`, `NextTimedFail`) via `TheAIFactory`, and clears `AIDef = None`; (2) `WillowAIComponent.ClearState`
-(shared by all 4 Willow subclasses) gates its leader check on `RF_BeginDestroyed` (by fit) and the GC/serialization
-re-entrancy global (both false during live script calls), compares root `GetTargetLeader()` / `GetFormationLeader()`
-against `this.AI` (not `this`), and calls `SetTargetLeader(None, false)` on both matches (verified native quirk); and
-(3) `WillowPawn.IsSplitScreen()` (shared by all 5 `WillowPawn` subclasses) is identical to `Engine.IsSplitScreen()`
-(`GEngine.GamePlayers.len() > 1`, returning `false` in `ParityMode::Off`). No code changed, so no measured number
-moved. UNVERIFIED in game. Decision `2026-12-05-NNN` (placeholder).
+or `Holds`; active-state teardown is a no-op unless `AI`, `CurrentState`, `CurrentState.Action`, and `AIDef` are all
+non-null; when `AIDef != None`, releases any non-null `NodeList` `Resource` entries, resets `NodeList` runtime fields
+(`AI`, `Action`, `NextTimedRun`, `NextTimedFail`) via `TheAIFactory`, and clears `AIDef = None` (with a total,
+write-free-before-refusal `ParityMode::Off` contract); (2) `WillowAIComponent.ClearState` (shared by all 4 Willow
+subclasses) gates its leader check on `RF_BeginDestroyed` and the GC/serialization re-entrancy global (both UNVERIFIED
+inferences, assumed clear in Off only on the supported live script call path), compares root `TargetLeader` /
+`FormationLeader` against `this.AI` (not `this`), and clears `TargetLeader` on both matches (from executable
+inspection, UNVERIFIED in the running game); and (3) `WillowPawn.IsSplitScreen()` (shared by all 5 `WillowPawn`
+subclasses) is identical to `Engine.IsSplitScreen()` (`GEngine.GamePlayers.len() > 1`, returning `false` in
+`ParityMode::Off`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-40`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).

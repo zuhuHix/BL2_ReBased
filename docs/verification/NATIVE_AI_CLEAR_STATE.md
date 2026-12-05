@@ -1,7 +1,7 @@
 # `AIComponent.ClearState`, `WillowAIComponent.ClearState`, and `WillowPawn.IsSplitScreen` (2026-12-05)
 
-AI-assisted (Antigravity). Analyst lane `ANALYST-AI-CLEAR-STATE`, placeholder decision
-`docs/decisions/2026-12/2026-12-05-NNN-native-ai-clear-state.md`. Clean-room analyst only: no runtime code is edited
+AI-assisted (Antigravity). Analyst lane `ANALYST-AI-CLEAR-STATE`, decision
+`docs/decisions/2026-12/2026-12-05-40-native-ai-clear-state.md`. Clean-room analyst only: no runtime code is edited
 here; separate implementer lanes code these contracts from this note alone.
 
 **Sources:**
@@ -43,87 +43,67 @@ Across the nine cooked packages, there are **5** classes in the `GearboxFramewor
 No other subclass overrides `ClearState`. Both `AIComponent.ClearState()` and `WillowAIComponent.ClearState()` share
 one native script entry thunk that dispatches through the component's virtual `ClearState`.
 
-### 1.2 Base `GearboxFramework.AIComponent.ClearState()` — exact order of operations
+### 1.2 Base `GearboxFramework.AIComponent.ClearState()` — behavioural summary
 
 **Crucial negative finding:** `AIComponent.ClearState()` does **not** read or modify `CurrentTarget`, `Targets`,
 `ScriptedTarget`, `TargetingDef`, `Holds`, `TargetHolds`, `MovementHolds`, `DemigodHolds`, `GodHolds`, `DialogHolds`,
 `HeadLookHolds`, `PhaseLockHolds`, or `MyWillowMind`. Having a non-null `CurrentTarget` or a non-empty `Targets` list
 (for example after `NotifyAttackedBy`) does not change what `ClearState()` does.
 
-The base native performs exactly two steps in order:
+The base native performs two ordered phases:
 
-1. **Step 1 — Clear active state (`ClearCurrentState(bForce = true)`):**
-   - Entry guard: runs **only** when **all four** hold:
-     1. `AIComponent.AI` (`IAIInterface` interface property) has both object and interface pointer set;
-     2. `AIComponent.CurrentState` (pointer to an active `AITreeData` node) is non-null;
-     3. `CurrentState.Action` (an `ActionSequence` object) is non-null;
-     4. `AIComponent.AIDef` (`AIDefinition` object) is non-null.
-   - **When any of the four is absent (including `CurrentState == None`, which holds whenever no AI tree action is
-     running, such as when `InitAI` did not run): Step 1 is an exact no-op.**
-   - When all four hold:
-     1. Clears `AIComponent.CurrentState = None`.
-     2. Logs/notifies state exit on the previous `CurrentState`.
-     3. Checks `Owner != None` and that `Owner` is neither pending-delete (`bDeleteMe` / `bPendingDelete`) nor flagged
-        `RF_PendingKill`. Only when `Owner` is still alive:
-        - Clears an active sub-flag on `CurrentState.Action` (if its running bit is set) and stops/aborts the
-          `ActionSequence`;
-        - Resets the root node `AIDef.NodeList[0]` with `bForce = true`;
-        - Releases the root node's resource (`ReleaseResource(NodeList[0], NodeList[0].Resource, bCancel = true,
-          bImmediate = false)`).
+1. **Active-state teardown:** First, the component attempts to clear its active AI-tree state. This phase is an exact
+   no-op unless **all four** preconditions hold simultaneously:
+   - `AIComponent.AI` (`IAIInterface`) is bound (both object and interface set);
+   - `AIComponent.CurrentState` (the active `AITreeData` node) is non-null;
+   - `CurrentState.Action` (its `ActionSequence`) is non-null; and
+   - `AIComponent.AIDef` (`AIDefinition`) is non-null.
 
-2. **Step 2 — Release AI-tree resources and return `AIDef` to `TheAIFactory` (only when `AIComponent.AIDef != None`):**
-   - **2a. Node resource release loop:** iterates `i = 0 .. AIDef.NodeList.len() - 1` (each entry is an
-     `AIComponent.AITreeData` struct):
-     - If `NodeList[i].Resource` (an `AIResource` object) is **null**, nothing happens for this node.
-     - If `NodeList[i].Resource` is **non-null**:
-       1. Calls `UnrequestResource(NodeList[i], Resource, bCancel = false)`: returns immediately if `AI` is unbound;
-          if `AI.GetParentAI()` returns a parent AI component, forwards to the parent; otherwise looks up `Resource` in
-          `ResourceData` and removes this node from its pending requests.
-       2. Calls `ReleaseResource(NodeList[i], Resource, bCancel = false, bImmediate = true)`: returns immediately if
-          `AI` is unbound; if `AI.GetParentAI()` returns a parent AI component, forwards to the parent; otherwise looks
-          up `Resource` in `ResourceData` and immediately releases this node from its holders (because `bImmediate` is
-          true, the timed resource-reset branch is skipped).
-   - **2b. Return `AIDef` to `TheAIFactory` and clear `AIComponent.AIDef`:**
-     - Fetches `GetGearboxEngineGlobals().TheAIFactory` (the same global factory documented in
-       [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) section 2.2) and
-       releases `AIComponent.AIDef` into its `AIDef` pool:
-       1. Scans the factory's `AIDef` pool array for an entry matching `AIDef`; if found, marks that entry inactive.
-       2. If the world exists, schedules the object for pooled reuse on the factory's pool list.
-       3. Invokes `AIDef.Reset()`: iterates `i = 0 .. AIDef.NodeList.len() - 1` and for each `AITreeData` node:
-          - Clears `NodeList[i].AI` (`IAIInterface`) to `None`;
-          - If `NodeList[i].Action` (`ActionSequence`) is non-null, returns it to `TheAIFactory`'s action pool and
-            clears `NodeList[i].Action = None`;
-          - Sets `NodeList[i].NextTimedRun = 0.0` and `NodeList[i].NextTimedFail = 0.0`.
-       4. **Writes `AIComponent.AIDef = None`.**
+   Whenever any of those four preconditions is absent (including `CurrentState == None`, which holds whenever no AI-tree
+   action is running, such as when `InitAI` never ran), active-state teardown does nothing. When all four hold, the
+   component clears `AIComponent.CurrentState` to `None`, records/notifies exit for the previous state, and — only when
+   `Owner` exists and is neither pending deletion (`bDeleteMe` / `bPendingDelete`) nor pending kill (`RF_PendingKill`) —
+   clears any running state on the previous `ActionSequence` and stops it, forces a reset of the root tree node in
+   `AIDef`, and cancels/releases the root node's AI resource (using deferred rather than immediate release).
+
+2. **AI-definition resource release and pool return (only when `AIComponent.AIDef` is non-null):**
+   - **Resource release across `AIDef.NodeList`:** For every `AITreeData` entry in `AIDef.NodeList` that carries a
+     non-null `Resource` (`AIResource`), the component cancels any pending resource request for that node and then
+     immediately releases any held resource for that node (skipping timed resource-reset behaviour). Both resource
+     operations do nothing when `AI` is unbound, forward to the parent AI component when `AI` has a parent AI, and
+     otherwise remove the node from the matching entry in `ResourceData`. Nodes with a null `Resource` are untouched.
+   - **Returning `AIDef` to `TheAIFactory` and clearing `AIComponent.AIDef`:** After resource release, the component
+     returns `AIComponent.AIDef` to `TheAIFactory` (the same global factory noted in
+     [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) section 2.2) and finally
+     clears `AIComponent.AIDef` to `None`. Returning a definition to the factory marks any matching entry in the
+     factory's definition pool inactive, schedules the definition for pooled reuse when a world exists, and resets the
+     per-node runtime fields across `AIDef.NodeList`: each node's `AI` interface link is cleared to `None`, any
+     non-null `Action` is returned to the factory's action pool and cleared to `None`, and `NextTimedRun` and
+     `NextTimedFail` are zeroed.
 
 ### 1.3 `WillowGame.WillowAIComponent.ClearState()` — shutdown-state gate and leader cleanup
 
-`WillowAIComponent.ClearState()` performs, in order:
+`WillowAIComponent.ClearState()` runs base `AIComponent.ClearState()` (section 1.2) first, then gates leader cleanup
+behind a shutdown-state check:
 
-1. **Calls base `AIComponent.ClearState()`** (section 1.2).
-2. **Shutdown-state gate (`l3_death_tail.rs:703`):** the leader cleanup runs **only** when **both** of the following
-   are false:
-   - The component carries a low-word `UObject` destroy flag (`RF_BeginDestroyed`, by fit — set only when `UObject`
-     begins C++ destruction, never set on a live script-callable component); **and**
-   - The engine's garbage-collection / object-serialization re-entrancy guard global (confirmed from `StaticFindObject`,
-     `StaticFindObjectFast`, and `CollectGarbage` checks) is set (always `false` during normal script execution).
-   - **Consequence for script calls:** on every live UnrealScript call (including `WillowMind.Died()` ->
-     `AIComponent.ClearState()`), **both shutdown flags are false**, so the gate always passes and the leader check
-     below always runs.
-3. **Leader self-clear checks (inside the gate):**
-   - **Target leader check:** calls `GetTargetLeader()` (which climbs to the topmost parent `WillowAIComponent` via
-     `GetParentComponent()` and reads `TargetLeader` as an `IAIInterface` pair). Compares that `IAIInterface` pair
-     against **`this.AI`** (`AIComponent.AI`, e.g., the owning `WillowMind` — **not** `this`, the `AIComponent`!).
-     - If `GetTargetLeader() == this.AI`: calls `SetTargetLeader(None, false)` (which climbs to the root
-       `WillowAIComponent`, drops a dead existing leader if any, and clears `TargetLeader = None` because the new leader
-       is `None`).
-   - **Formation leader check:** calls `GetFormationLeader()` (which climbs to the topmost parent `WillowAIComponent`,
-     drops a stored `FormationLeader` whose actor no longer exists by clearing `FormationLeader = None`, and returns
-     `FormationLeader` as an `IAIInterface` pair). Compares that `IAIInterface` pair against **`this.AI`**.
-     - **Verified native quirk:** in `Borderlands2.exe`, when `GetFormationLeader() == this.AI`, the native calls
-       **`SetTargetLeader(None, false)` a second time** rather than `SetFormationLeader(None, false)` (likely a
-       copy-paste in the original C++). `FormationLeader` itself is therefore only cleared here if
-       `GetFormationLeader()` found that its stored leader's actor no longer existed.
+- **Shutdown-state gate (`l3_death_tail.rs:703`, UNVERIFIED inference):** Leader cleanup runs only when both an
+  object-destruction flag on the component (inferred by fit to be `RF_BeginDestroyed`, **UNVERIFIED**) and the engine's
+  garbage-collection / serialization re-entrancy guard (inferred from `StaticFindObject`, `StaticFindObjectFast`, and
+  `CollectGarbage` checks, **UNVERIFIED**) are clear. Both flag identities are **UNVERIFIED** inferences from
+  executable inspection. On the supported live UnrealScript call path (such as `WillowMind.Died()` calling
+  `AIComponent.ClearState()`), neither destruction nor GC/serialization is active, so live script calls are expected to
+  pass the gate and run the leader checks below; this assumption does **not** extend unconditionally to engine teardown
+  or garbage-collection paths.
+- **Target-leader and formation-leader checks (inside the gate):** Both checks resolve the topmost parent
+  `WillowAIComponent` and compare the root component's leader link against **`this.AI`** (`AIComponent.AI`, such as the
+  owning `WillowMind` — **not** `this`, the `AIComponent` object itself):
+  - First, the component reads the root `TargetLeader`. If that `IAIInterface` link matches `this.AI`, it clears the
+    root `TargetLeader` to `None` (pruning any dead existing leader first).
+  - Second, the component reads the root `FormationLeader`, which first prunes a stored `FormationLeader` to `None` if
+    its actor no longer exists. If the resulting `FormationLeader` matches `this.AI`, **executable inspection
+    (UNVERIFIED in the running game)** shows the native clearing the root `TargetLeader` to `None` a second time rather
+    than clearing `FormationLeader` (an apparent copy-paste quirk in the executable). Consequently, `FormationLeader`
+    itself is only cleared during this step when its actor no longer exists.
 
 ### 1.4 Cross-checked reflected properties (cooked `GearboxFramework.upk` and `WillowGame.upk`)
 
@@ -147,53 +127,72 @@ Every property below is confirmed from the cooked packages via `tools/ghidra/cla
 
 ### 1.5 `ParityMode::Off` contract (`crates/ow-combat/src/l3_death_tail.rs`)
 
-Replace both `NotRead` stops at lines 681 and 703 with the following load-free preflight and write plan (Reference
-keeps the stub policy):
+Replace both `NotRead` stops at lines 681 and 703 with the following **total, load-free, write-free-before-refusal**
+preflight and write plan (Reference keeps the stub policy).
+
+**Atomicity rule (complete all refusal checks before any write):** Evaluate every refusal condition across Steps 1, 2,
+and 3 **before performing any mutation** on the component, `AIDef`, or root leader component. If any preflight check
+refuses, return `NotYet` with zero writes.
 
 1. **Remove the `CurrentTarget` and `Targets` refusals completely:** `ClearState` never reads or modifies
-   `CurrentTarget`, `Targets`, `ScriptedTarget`, `TargetingDef`, or any `Holds` list.
-2. **Step 1 (`CurrentState`):**
+   `CurrentTarget`, `Targets`, `ScriptedTarget`, `TargetingDef`, `MyWillowMind`, or any `Holds` list.
+2. **Step 1 preflight (`CurrentState`):**
    - Read `CurrentState`, `AI`, and `AIDef`.
    - If `CurrentState` is non-null/non-zero **and** `AI` is bound **and** `AIDef` is non-null: refuse with
      `NotYet { NotPorted }` ("AIComponent.ClearState: active CurrentState ActionSequence teardown requires the AI tree
      runtime layer").
    - Otherwise (including `CurrentState == None` — always true when `InitAI` has not started an action): Step 1 is a
      no-op.
-3. **Step 2 (`AIDef`):**
+3. **Step 2 preflight (`AIDef` — total across all residency, ownership, and field states):**
    - If `AIDef == None`: no-op.
-   - If `AIDef != None`:
-     - **Resident `AIDef`:** inspect `AIDef.NodeList` (if declared):
-       - If `AI` is bound and any `NodeList[i].Resource != None` and `ResourceData` is non-empty (or a parent AI
-         component exists): refuse with `NotYet { NotPorted }` ("AIComponent.ClearState: active AIResource release").
-         When `ResourceData` is empty and no parent AI component exists, removing from an empty resource list is a
-         no-op!
-       - For `AIDef.Reset()`: if every `NodeList[i]` already has `AI == None`, `Action == None`, `NextTimedRun == 0.0`,
-         and `NextTimedFail == 0.0` (e.g., an uninitialized or shared cooked `AIDefinition` where `InitAI` never ran),
-         `AIDef.Reset()` performs zero effective changes — skip mutating `AIDef.NodeList` (protecting any shared
-         cooked template) and simply write **`AIComponent.AIDef = None`**!
-       - If any `NodeList[i]` has runtime state (`AI != None`, `Action != None`, `NextTimedRun != 0.0`, or
-         `NextTimedFail != 0.0`) on a per-component instance (not a shared template), reset those four fields on each
-         node (`AI = None`, `Action = None`, `NextTimedRun = 0.0`, `NextTimedFail = 0.0`) and write
-         `AIComponent.AIDef = None`.
-     - **Unloaded `AIDef` handle (load-free guard):**
-       - If `bInitialized == false` and `CurrentState == None` and `ResourceData` is empty (a harness-assigned cooked
-         `AIDefinition` handle whose AI tree was never instantiated by `InitAI`, so no runtime `NodeList` state or
-         resource holds can exist): write **`AIComponent.AIDef = None`** without loading the package definition.
-       - If `bInitialized == true` with an unloaded `AIDef` handle: keep `NotYet { NotRead }` (load-free guard).
-4. **Step 3 (`WillowAIComponent` leader cleanup — closes line 703):**
+   - If `AIDef != None`, handle both residency states explicitly:
+     - **Resident `AIDef`:** inspect `AIDef.NodeList` (if `NodeList` cannot be read on a resident `AIDef`, refuse with
+       `NotYet { NotRead }`):
+       - **Resource release check:** if `AI` is bound and any node has a non-null `Resource`, check whether
+         `ResourceData` is non-empty or a parent AI component exists; if either holds, refuse with
+         `NotYet { NotPorted }` ("AIComponent.ClearState: active AIResource release"). When `ResourceData` is empty and
+         no parent AI component exists, removing from an empty resource list is a no-op.
+       - **`Action` pool-return check:** if any node has a non-null `Action`, **explicitly refuse** with
+         `NotYet { NotPorted }` ("AIComponent.ClearState: non-null AITreeData.Action requires TheAIFactory action pool
+         return"), because `TheAIFactory` action pooling is not ported in Off.
+       - **`AIDef.Reset()` ownership and field check:** check whether every node in `NodeList` already has default
+         runtime fields (`AI == None`, `Action == None`, `NextTimedRun == 0.0`, `NextTimedFail == 0.0`):
+         - If all nodes are already default, `AIDef.Reset()` performs zero effective field changes — plan no `NodeList`
+           writes (protecting any shared cooked definition) and plan clearing `AIComponent.AIDef = None`.
+         - If any node has non-default `AI`, `NextTimedRun`, or `NextTimedFail` (with `Action == None` already checked
+           above): require **positive evidence** that `AIDef` is a private per-component runtime instance (for example,
+           a per-component runtime clone/outer-owned instance rather than a shared package archetype/template or default
+           object). Only with positive evidence of private ownership may the write phase reset `AI = None`,
+           `NextTimedRun = 0.0`, and `NextTimedFail = 0.0` on those nodes and clear `AIComponent.AIDef = None`.
+         - On any resident shared definition, package archetype/template, or definition without positive evidence of
+           private ownership that carries non-default node fields: **explicitly refuse** with `NotYet { NotPorted }`
+           ("AIComponent.ClearState: resident shared or unverified-ownership AIDef has non-default NodeList fields").
+     - **Unloaded `AIDef` handle (load-free guard — total over `bInitialized`, `ResourceData`, and parent AI):**
+       - If `ResourceData` is non-empty: **explicitly refuse** with `NotYet { NotRead }` ("AIComponent.ClearState:
+         unloaded AIDef with non-empty ResourceData").
+       - If `bInitialized == true` (or a parent AI component exists with an unloaded `AIDef`): **explicitly refuse** with
+         `NotYet { NotRead }` (load-free guard).
+       - Otherwise (`bInitialized == false`, `CurrentState == None`, `ResourceData` is empty, and no parent AI component
+         exists): plan clearing `AIComponent.AIDef = None` without loading the package definition.
+4. **Step 3 preflight (`WillowAIComponent` leader cleanup — closes line 703):**
    - Applies to `WillowGame.WillowAIComponent` and its subclasses (`WillowAIBlackboardComponent`, `WillowAIDenComponent`,
      `WillowAIEncounterComponent`).
-   - Shutdown-state gate: always passes for live script calls in `ParityMode::Off` (neither `RF_BeginDestroyed` nor
-     garbage collection / serialization is active during script execution).
-   - If `GetParentComponent()` would yield a parent `WillowAIComponent` (only possible when `Owner` is linked into a
-     den/encounter parent AI hierarchy — check `Owner`/parent if present; if a parent Willow AI component is present,
-     climb to the root, or refuse with `NotYet { NotRead }` if parent traversal is not yet wired):
-   - Compare root `TargetLeader` against `this.AI` (both as `Option<ObjRef>`): if `this.AI.is_some()` and
-     `root.TargetLeader == this.AI`, write `root.TargetLeader = None`.
-   - Check root `FormationLeader`: if set and its actor is dead/destroyed (`bDeleteMe` or `bPendingDelete`), clear
-     `root.FormationLeader = None` (matching `GetFormationLeader()`'s dead-leader prune). If `this.AI.is_some()` and
-     the resulting `root.FormationLeader == this.AI`, follow the native executable's exact call: clear
-     `root.TargetLeader = None` (not `root.FormationLeader`).
+   - Shutdown-state gate: assumed clear in `ParityMode::Off` **only for the supported live UnrealScript call path**
+     (both underlying flags are `UNVERIFIED` inferences; if Off is ever called during engine destruction or GC, that
+     gate must be evaluated explicitly rather than assumed).
+   - Parent traversal preflight: check whether `Owner` / component parent linkage reaches a parent `WillowAIComponent`.
+     If parent traversal is required and not yet wired, refuse with `NotYet { NotRead }` here during preflight so that
+     zero Step 2 writes occur before refusal; otherwise resolve the root `WillowAIComponent`.
+5. **Write phase (runs only after Steps 1–3 preflights all succeed):**
+   - Execute any planned Step 2 writes: reset non-default `AI`/`NextTimedRun`/`NextTimedFail` fields on a proven-private
+     resident `AIDef` (if planned) and clear `AIComponent.AIDef = None`.
+   - For `WillowAIComponent` and its subclasses:
+     - Compare root `TargetLeader` against `this.AI` (both as `Option<ObjRef>`): if `this.AI.is_some()` and
+       `root.TargetLeader == this.AI`, write `root.TargetLeader = None`.
+     - Check root `FormationLeader`: if set and its actor is dead/destroyed (`bDeleteMe` or `bPendingDelete`), clear
+       `root.FormationLeader = None` (matching `GetFormationLeader()`'s dead-leader prune). If `this.AI.is_some()` and
+       the resulting `root.FormationLeader == this.AI`, match the executable inspection result (**UNVERIFIED in the
+       running game**): clear `root.TargetLeader = None` (not `root.FormationLeader`).
 
 ---
 
@@ -234,17 +233,22 @@ All tests use synthetic packages and objects only (no game-derived data).
      with zero refusals and leaves `CurrentTarget` and `Targets` untouched.
    - `CurrentState == None` with non-null `AIDef` (uninitialized `NodeList`, all `AI`/`Action` null and timers zero,
      empty `ResourceData`): clears `AIComponent.AIDef = None` with zero refusal and leaves `AIDef.NodeList` untouched.
-   - `CurrentState == None` with non-null `AIDef` whose `NodeList` has active `AI`/`Action`/timers (and empty
-     `ResourceData`): resets `NodeList[i].AI = None`, `Action = None`, `NextTimedRun = 0.0`, `NextTimedFail = 0.0`, and
-     clears `AIComponent.AIDef = None`.
+   - `CurrentState == None` with non-null resident `AIDef` whose `NodeList` has non-default `AI`/timers (with
+     `Action == None` and empty `ResourceData`): on a proven-private `AIDef` instance, resets `AI = None`,
+     `NextTimedRun = 0.0`, `NextTimedFail = 0.0`, and clears `AIComponent.AIDef = None`; on a resident shared or
+     unverified-ownership `AIDef`, refuses with `NotPorted` and performs zero writes.
+   - `CurrentState == None` with non-null resident `AIDef` whose `NodeList` has a non-null `Action`: refuses with
+     `NotPorted` (unported `TheAIFactory` action pool return) with zero writes.
    - `CurrentState == None` with unloaded `AIDef` handle and `bInitialized == false`: clears `AIComponent.AIDef = None`
-     without loading; with `bInitialized == true`: refuses with `NotRead`.
-   - Non-null `CurrentState` with bound `AI` and non-null `AIDef`: refuses with `NotPorted` before any write.
-   - `WillowAIComponent` with `TargetLeader == this.AI`: clears `TargetLeader = None` (shutdown-state gate passes on
-     live script calls).
+     without loading when `ResourceData` is empty; refuses with `NotRead` (and zero writes) when `ResourceData` is
+     non-empty or `bInitialized == true`.
+   - Non-null `CurrentState` with bound `AI` and non-null `AIDef`: refuses with `NotPorted` before any write; similarly,
+     a Step 3 refusal (such as unwired parent `WillowAIComponent` traversal) leaves `AIDef` and `NodeList` untouched.
+   - `WillowAIComponent` with `TargetLeader == this.AI`: clears `TargetLeader = None` (shutdown-state gate assumed clear
+     on the supported live script call path, `UNVERIFIED` inference).
    - `WillowAIComponent` with `FormationLeader == this.AI` and `TargetLeader == other`: clears `TargetLeader = None`
-     and leaves `FormationLeader` unchanged (reproducing the verified native quirk); when `FormationLeader`'s actor has
-     `bDeleteMe = true`, `FormationLeader` is cleared to `None`.
+     and leaves `FormationLeader` unchanged (from executable inspection, UNVERIFIED in the running game); when
+     `FormationLeader`'s actor has `bDeleteMe = true`, `FormationLeader` is cleared to `None`.
 2. **`WillowPawn.IsSplitScreen()`:**
    - Calling `IsSplitScreen()` on a `WillowPawn`, `WillowPlayerPawn`, or `WillowAIPawn` in `ParityMode::Off` returns
      `Value::Bool(false)` with zero writes and zero loads; Reference keeps the stub policy.
