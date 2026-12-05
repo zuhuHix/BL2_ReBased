@@ -1,55 +1,29 @@
-//! Owner: lane IMPL-ANIM-NODE-INIT (decision 2026-11-19-193, number pending). The animation tree's per-node
-//! initialisation (the copy's initialisation, section 2 step 4 of NATIVE_COPY_ANIM_TREE.md), in `ParityMode::Off`.
-//! AI-assisted (Claude Code).
+//! Owner: lane IMPL-ANIM-NODE-INIT (decision 2026-11-19-193), extended by lane IMPL-ANIM-NODE-INIT-GAPS
+//! (`docs/verification/NATIVE_ANIM_NODE_INIT_GAPS.md`, PR #908 / decision 2026-12-05-35). The animation tree's
+//! per-node initialisation (the copy's initialisation, section 2 step 4 of NATIVE_COPY_ANIM_TREE.md), in
+//! `ParityMode::Off`. AI-assisted (Claude Code, Antigravity).
 //!
-//! **Clean room.** Implemented from `docs/verification/NATIVE_ANIM_NODE_INIT.md` alone (analyst lane
-//! ANALYST-AIMOFFSET-REFRESH-AND-NODE-INIT, PR #566, accepted at 07b2dd68) and the hub's rulings in it; this lane did
-//! not read the executable. **Every rule is UNVERIFIED in the running game.** Off only; Reference binds nothing.
+//! **Clean room.** Implemented strictly from `docs/verification/NATIVE_ANIM_NODE_INIT.md` and
+//! `docs/verification/NATIVE_ANIM_NODE_INIT_GAPS.md` (and their cited records `NATIVE_PER_BONE_WEIGHTS.md`,
+//! `NATIVE_UPDATEANIMATIONS_TREE_TICKS.md`, `NATIVE_SPECIALMOVE_OWNER.md`); this lane did not read the executable.
+//! **Every rule is UNVERIFIED in the running game.** Off only; Reference binds nothing.
 //!
-//! **The class table** ([`kind_of`], the note's section 2 and section 3): each node's **exact** class maps to one of
-//! the note's eight implementations, A to H, and `AnimNodeSlot` to H's slot part. A class not in the table is
-//! `NotYet { NotRead }` ([`unknown_class`]). The port cannot see C++ inheritance, so a subclass outside the table is
-//! refused even if it would inherit an implementation.
+//! **The class table** ([`kind_of`]): covers all 59 `Engine.AnimNode` subclasses across the nine cooked code packages
+//! (46 classes across implementations A through H and Slot, including `WillowAnimNode_AddCameraBone`'s builder
+//! override, plus 13 classes across 12 dedicated `InitAnim` overrides, where `AnimNodeCrossfader` reduces to B). Any
+//! class outside the 59-class table is `NotYet { NotRead }` ([`unknown_class`]).
 //!
 //! **The preflight** ([`plan`]) reads only, writes, loads and draws nothing. Over every node in tick order (the
-//! children H initialises again are among them), the note's refusals 1 to 7 with its texts:
-//! 1. `bCallScriptEventOnInit` set: [`ON_INIT`];
-//! 2. D: `AnimSeq` set where the reset runs (see below): [`SEQUENCE_CHANGE`]; `ActiveCameraAnimInstance` set:
-//!    [`CAMERA`]. For `WillowAnimNodeSequenceAdditiveBlend`, the override's refusals too: [`ADDITIVE_AUTO_NAME_ISSUING`]
-//!    and the additive lookup's ([`ADDITIVE_LINKUP`], [`ADDITIVE_NOT_LOADED`]);
-//! 3. C, or H's slot part, whose non-additive child weights sum to at most 1e-5 (H after its step 4):
-//!    [`set_active_child`];
-//! 4. E: the component's class must declare `bUpdateComposeSkeletonPasses` as a bool (`VmError::Script` otherwise);
-//!    the write is the hub's ruling, **fitted, UNVERIFIED**;
-//! 5. F: its weight builder's preflight (crate::world::per_bone_weights, NATIVE_PER_BONE_WEIGHTS.md, lane
-//!    IMPL-PER-BONE-WEIGHTS): a null mesh skips the build; #569's layer refusals pass through; more than 256 bones is
-//!    `NotYet { NotRead }`; a missing or mistyped field is a `VmError::Script`;
-//! 6. H with an `AnimParameters` entry past the first naming a `CustomAnimDef` (after its step 7): [`ENTRY_WEIGHTS`];
-//! 7. H with an owner: the owner test, read-only, one outcome per case of NATIVE_SPECIALMOVE_OWNER.md section 4.1
-//!    ([`owner_implements`], lane IMPL-SPECIALMOVE-OWNER): a yes writes `SMI`, a settled no leaves it as it is, and
-//!    each other case is its own refusal. No owner leaves `SMI` as it is.
+//! children H initialises again are among them), it validates declared fields, loader preconditions
+//! (`ADDITIVE_NOT_LOADED`, `OWNER_RECORD`), skeleton layers, and the `AnimNodeRandom` RNG repick boundary
+//! (`NotYet::NotPorted`).
 //!
-//! Every declared field an implementation reads or writes is checked there too (a missing one is a `VmError::Script`).
-//!
-//! **D's corrections** (lane ANIM-NODE-INIT-D-CORRECTIONS, from NATIVE_UPDATEANIMATIONS_TREE_TICKS.md section 3,
-//! #747, the hub's ruling; NATIVE_ANIM_NODE_INIT.md section 2 D's correction of 2026-11-26). **UNVERIFIED.**
-//! - **The notifies guard:** the "set animation" with None skips its reset only when `bIsIssuingNotifies` is set
-//!   **and** `AnimSeqName` is not None ([`resets`]). A node issuing notifies with no name is reset.
-//! - **The additive override:** on `WillowAnimNodeSequenceAdditiveBlend`, after the base step, whatever the guard: with
-//!   `bAutoGenerateAdditiveSeqName` set, `AddAnimSeqName` := `Add_None` (the text "Add_" and the asked name None, a
-//!   name intern, made only at the write; the preflight matches by text). Then the re-set: `AddAnimSeqName` := that
-//!   name (or the node's own), `AddAnimSeq` := None, `AddAnimLinkupIndex` := -1. When the name is not None and the
-//!   component has a `SkeletalMesh` and a non-empty `AnimSets`, the component's sequence lookup ([`additive_lookup`]),
-//!   read only: a match is [`ADDITIVE_LINKUP`] (the link-up is not read). With the auto-name flag set while the base
-//!   step is skipped (issuing under a name), [`ADDITIVE_AUTO_NAME_ISSUING`], as the tree-tick note refuses it.
-//!
-//! **The writes** ([`write_head`], [`write_tail`]) replay the planned [`Step`]s, iteratively: per node in tick order,
-//! the copy's two writes (`SkelComponent`, `NodeTickTag`), then the note's section 2 steps for that node's
-//! implementation; a slot's children past the first are initialised again between its head and its tail. The preflight
-//! plans the same steps with the same tick rule, and checks every node they initialise (review r1 of #575).
+//! **The writes** ([`write_head`], [`write_tail`]) replay the planned [`Step`]s iteratively: per node in tick order,
+//! the copy's two writes (`SkelComponent`, `NodeTickTag`), base A writes + optional `OnInit` event dispatch, B, and
+//! each class's implementation; a slot's children past the first are initialised again between its head and its tail.
 
-use ow_core::NotYet;
-use ow_object::ids::{ClassId, ObjRef};
+use ow_core::{DetMap, DetSet, NotYet};
+use ow_object::ids::{ClassId, NameId, ObjRef};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
@@ -58,17 +32,19 @@ use ow_vm::error::VmError;
 use super::additive_override::{self, Reads, resident};
 use super::anim_tree_copy::{class_of, class_path, elements, object_of, read, truth, write};
 use super::body_composition::{field, set_field};
-use super::per_bone_weights::Build;
+use super::per_bone_weights::{self, Build, MAX_BONES, too_many_bones};
+use super::skeletal::{self, ReferenceSkeleton};
 
-/// The analyst note.
+/// The original analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_ANIM_NODE_INIT.md";
+/// The gaps analyst note (PR #908 / decision 2026-12-05-35).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_ANIM_NODE_INIT_GAPS.md";
 const UNIT: &str = "the per-node initialisation";
 
-/// The note's refusal texts (its section 3).
+/// Historical refusal texts kept as public constants for reference/tests.
 pub const ON_INIT: &str = "the node's OnInit script event (the event's name was not read)";
 pub const SEQUENCE_CHANGE: &str = "AnimNodeSequence: the steps after its sequence changes";
 pub const CAMERA: &str = "AnimNodeSequence: stopping its camera animation";
-/// The additive override's refusals (D's corrections, NATIVE_UPDATEANIMATIONS_TREE_TICKS.md section 5).
 pub const ADDITIVE_LINKUP: &str = "WillowAnimNodeSequenceAdditiveBlend: an additive sequence's mesh link-up";
 pub const ADDITIVE_AUTO_NAME_ISSUING: &str =
     "WillowAnimNodeSequenceAdditiveBlend: the additive auto-name while issuing notifies";
@@ -76,10 +52,15 @@ pub const ADDITIVE_NOT_LOADED: &str =
     "WillowAnimNodeSequenceAdditiveBlend: an anim set or sequence not loaded at initialisation (a load is a write)";
 /// The additive class, and the name its auto-name builds from the asked name None.
 const ADDITIVE: &str = "WillowGame.WillowAnimNodeSequenceAdditiveBlend";
+const WILLOW_SEQUENCE: &str = "WillowGame.WillowAnimNodeSequence";
 const AUTO_NAME: &str = "Add_None";
 pub const ENTRY_WEIGHTS: &str = "AnimNodeSpecialMoveBlend: the per-bone weight build of an entry";
+/// `AnimNodeRandom` RNG repick boundary (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 7.3 item 5).
+pub const RANDOM_REPICK: &str = "AnimNodeRandom: random child and play-rate draw during initialisation";
 /// The interface H's owner test names.
 pub const SPECIAL_MOVE_INTERFACE: &str = "GearboxFramework.SpecialMoveInterface";
+/// The interface `WillowAnimNode_Simple` checks on `SkelComponent.Owner`.
+pub const SIMPLE_ANIM_PLAYER_INTERFACE: &str = "WillowGame.ISimpleAnimPlayer";
 
 /// `"the per-node initialisation of <class>"`.
 pub fn unknown_class(class: &str) -> String {
@@ -91,8 +72,14 @@ pub fn set_active_child(class: &str) -> String {
     format!("{class}: set active child during initialisation")
 }
 
+/// VM service caching `(AnimSet, mesh_key) -> LinkupCache index` (stands in for native `MapProperty`
+/// `AnimSet.SkelMesh2LinkupCache`, which `ow-object` represents as `Value::None` on the heap).
+#[derive(Default)]
+struct AnimSetLinkupIndexCache {
+    entries: DetMap<(ObjRef, String), i32>,
+}
 
-/// The note's eight implementations, and H's slot part on its own (`AnimNodeSlot`).
+/// The note's eight base implementations, Slot, and the dedicated overrides covering all 59 cooked `AnimNode` classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     A,
@@ -104,31 +91,88 @@ pub enum Kind {
     G,
     Slot,
     H,
+    AddCameraBone,
+    SequenceBlendBase,
+    BlendByProperty,
+    BlendMultiBone,
+    Random,
+    Synch,
+    MultiBlendPerBone,
+    BlendByAimState,
+    BlendSwitch,
+    BlendTurning,
+    Simple,
+    StaggerBlend,
 }
 
-/// The exact-class table (the note's section 2 table and section 3).
+/// The exact-class table across all 59 `Engine.AnimNode` subclasses in the nine cooked code packages
+/// (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 7).
 pub fn kind_of(path: &str) -> Option<Kind> {
     Some(match path {
+        // A (1)
         "Engine.AnimNode" => Kind::A,
-        "Engine.AnimNodeBlendBase"
-        | "Engine.AnimNodeScaleRateBySpeed"
+        // B (17 + AnimNodeCrossfader whose extra virtual is an empty no-op in BL2 = 18)
+        "Engine.AnimNodeAimOffset"
+        | "Engine.AnimNodeBlend"
+        | "Engine.AnimNodeBlendBase"
         | "Engine.AnimNodeBlendDirectional"
-        | "Engine.AnimNodeAimOffset"
+        | "Engine.AnimNodeCrossfader"
+        | "Engine.AnimNodeMirror"
+        | "Engine.AnimNodePlayCustomAnim"
+        | "Engine.AnimNodeScalePlayRate"
+        | "Engine.AnimNodeScaleRateBySpeed"
         | "WillowGame.WillowAnimNodeAimOffset"
+        | "WillowGame.WillowAnimNodeAimOffset_BoundaryTurret"
+        | "WillowGame.WillowAnimNodeBlendDirectional"
+        | "WillowGame.WillowAnimNodeBlendVehicleDirectional"
+        | "WillowGame.WillowAnimNodeBlendWheeledPawn"
+        | "WillowGame.WillowAnimNode_Audio"
+        | "WillowGame.WillowAnimNode_ClimbLadder"
         | "WillowGame.WillowAnimNode_Condition"
-        | "WillowGame.WillowAnimNode_ClimbLadder" => Kind::B,
-        "Engine.AnimNodeBlendList"
-        | "Engine.AnimNodeBlendBySpeed"
+        | "WillowGame.WillowAnimNode_Prism" => Kind::B,
+        // C (15)
+        "Engine.AnimNodeBlendByBase"
         | "Engine.AnimNodeBlendByPhysics"
         | "Engine.AnimNodeBlendByPosture"
+        | "Engine.AnimNodeBlendBySpeed"
+        | "Engine.AnimNodeBlendList"
+        | "WillowGame.WillowAnimBlendByPosture"
+        | "WillowGame.WillowAnimNodeBlendByRotationSpeed"
+        | "WillowGame.WillowAnimNodeBlendByStance"
         | "WillowGame.WillowAnimNodeBlendInjured"
-        | "WillowGame.WillowAnimNodeBlendThirdPersonMenu" => Kind::C,
-        "Engine.AnimNodeSequence" | "WillowGame.WillowAnimNodeSequenceAdditiveBlend" => Kind::D,
+        | "WillowGame.WillowAnimNodeBlendList"
+        | "WillowGame.WillowAnimNodeBlendThirdPersonMenu"
+        | "WillowGame.WillowAnimNode_AimState"
+        | "WillowGame.WillowAnimNode_Falling"
+        | "WillowGame.WillowAnimNode_MovementTransition"
+        | "WillowGame.WillowAnimNode_WeaponHold" => Kind::C,
+        // D (3)
+        "Engine.AnimNodeSequence"
+        | "WillowGame.WillowAnimNodeSequence"
+        | "WillowGame.WillowAnimNodeSequenceAdditiveBlend" => Kind::D,
+        // E (2)
         "Engine.AnimTree" | "WillowGame.WillowAnimTree" => Kind::E,
+        // F (2; WillowAnimNode_AddCameraBone has its own builder override below)
         "Engine.AnimNodeBlendPerBone" | "WillowGame.WillowAnimNodeFeatherBlend" => Kind::F,
+        // G (1)
         "Engine.AnimNodeAdditiveBlending" => Kind::G,
-        "Engine.AnimNodeSlot" => Kind::Slot,
-        "GearboxFramework.AnimNodeSpecialMoveBlend" => Kind::H,
+        // Slot (2)
+        "Engine.AnimNodeSlot" | "WillowGame.WillowAnimNodeSlot" => Kind::Slot,
+        // H (2)
+        "GearboxFramework.AnimNodeSpecialMoveBlend" | "WillowGame.WillowAnimNode_WeaponRecoil" => Kind::H,
+        // Dedicated overrides (12 classes; Crossfader above makes 13 total dedicated overrides)
+        "WillowGame.WillowAnimNode_AddCameraBone" => Kind::AddCameraBone,
+        "Engine.AnimNodeSequenceBlendBase" | "Engine.AnimNodeSequenceBlendByAim" => Kind::SequenceBlendBase,
+        "Engine.AnimNodeBlendByProperty" => Kind::BlendByProperty,
+        "Engine.AnimNodeBlendMultiBone" => Kind::BlendMultiBone,
+        "Engine.AnimNodeRandom" => Kind::Random,
+        "Engine.AnimNodeSynch" => Kind::Synch,
+        "Engine.AnimNode_MultiBlendPerBone" => Kind::MultiBlendPerBone,
+        "WillowGame.WillowAnimNodeBlendByAimState" => Kind::BlendByAimState,
+        "WillowGame.WillowAnimNodeBlendSwitch" => Kind::BlendSwitch,
+        "WillowGame.WillowAnimNodeBlendTurning" => Kind::BlendTurning,
+        "WillowGame.WillowAnimNode_Simple" => Kind::Simple,
+        "WillowGame.WillowStaggerAnimNodeBlend" => Kind::StaggerBlend,
         _ => return None,
     })
 }
@@ -148,15 +192,80 @@ fn float(v: &Value) -> f32 {
     }
 }
 
+fn int_of(v: &Value) -> i32 {
+    match v {
+        Value::Int(i) => *i,
+        Value::Byte(b) => i32::from(*b),
+        _ => 0,
+    }
+}
+
+fn byte_of(v: &Value) -> u8 {
+    match v {
+        Value::Byte(b) => *b,
+        Value::Int(i) => u8::try_from(*i).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
+    vm.space.classes.by_path(path).is_some_and(|base| vm.space.classes.is_child_of(class, base))
+}
+
+fn has_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let class = class_of(vm, o)?;
+    Ok(vm.space.prop(class, name).is_some())
+}
+
+fn opt_read(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
+    if has_prop(vm, o, name)? {
+        read(vm, o, name).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn opt_bool(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    Ok(opt_read(vm, o, name)?.is_some_and(|v| truth(&v)))
+}
+
+fn opt_float(vm: &Vm, o: ObjRef, name: &str) -> Result<f32, VmError> {
+    Ok(opt_read(vm, o, name)?.map(|v| float(&v)).unwrap_or(0.0))
+}
+
+fn opt_int(vm: &Vm, o: ObjRef, name: &str) -> Result<i32, VmError> {
+    Ok(opt_read(vm, o, name)?.map(|v| int_of(&v)).unwrap_or(0))
+}
+
+fn opt_write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
+    if has_prop(vm, o, name)? {
+        write(vm, o, name, v)?;
+    }
+    Ok(())
+}
+
 /// `node`'s implementation, by its exact class.
 fn kind(vm: &Vm, node: ObjRef) -> Result<(Kind, String), VmError> {
     let path = class_path(vm, class_of(vm, node)?);
     kind_of(&path).map(|k| (k, path.clone())).ok_or_else(|| not_read(unknown_class(&path)))
 }
 
-/// Whether the implementation runs B (every one but A and D).
+/// Whether the implementation runs B (every one except A, D, and SequenceBlendBase).
 fn runs_b(k: Kind) -> bool {
-    !matches!(k, Kind::A | Kind::D)
+    !matches!(k, Kind::A | Kind::D | Kind::SequenceBlendBase)
+}
+
+/// Whether the implementation runs C (`AnimNodeBlendList` init).
+fn runs_c(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::C | Kind::BlendByProperty | Kind::Random | Kind::BlendByAimState | Kind::BlendSwitch | Kind::BlendTurning
+    )
+}
+
+/// Whether the implementation runs D (`AnimNodeSequence` init).
+fn runs_d(k: Kind) -> bool {
+    matches!(k, Kind::D | Kind::SequenceBlendBase)
 }
 
 /// The child slots of `node` (its `Children`).
@@ -222,22 +331,6 @@ pub fn owner_target_missing(class: &str) -> String {
 /// Rule 7's owner test, read-only (NATIVE_SPECIALMOVE_OWNER.md section 4.1; lane IMPL-SPECIALMOVE-OWNER): whether the
 /// owner's class implements [`SPECIAL_MOVE_INTERFACE`], one outcome per case, in the note's order. Nothing is
 /// written, loaded, drawn or interned, and no interface entry is resolved.
-/// - **O1**, the interface class not loaded: `NotRead` ([`OWNER_INTERFACE_NOT_LOADED`]);
-/// - **O2**, no code layer: `LayerAbsent`, the text `Vm::plain_interface_read_only` gives, before any ancestry is
-///   consulted;
-/// - **O3**, the owner's class has no code key: a class derived from the interface in the class table is a yes;
-///   otherwise it implements nothing, a settled no, unless the chain meets an engine-native stand-in
-///   (`Vm::is_child_checked`'s `NotYet`; its boolean is not taken as an interface answer);
-/// - **O3'**, only the interface has no code key: `NotRead` ([`OWNER_INTERFACE_NO_KEY`]);
-/// - **O4**, a body on the owner's chain or the interface's not decoded, tested directly: `NotRead`
-///   ([`owner_not_decoded`]); the structural fallback is not taken;
-/// - then `implements_resolved_chain` alone: **O5**, an unresolved entry and no resolved yes, `NotRead`
-///   ([`owner_not_resolved`], naming the class it names); **O6**, a resolved yes; **O7**, a resolved no. Before O7's
-///   no: an entry whose lookup found no class (cached as "resolved to nothing") is `NotRead`
-///   ([`owner_target_missing`], review r1 of #667, a port policy), then the stand-in check as in O3.
-///
-/// `Ok(true)` is a yes (O3's ancestry, O6); `Ok(false)` a settled no (O3, O7). Every outcome is UNVERIFIED in the
-/// running game.
 pub fn owner_implements(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
     #[cfg(test)]
     if REFUSE_OWNER.with(std::cell::Cell::get) == Some(owner) {
@@ -253,7 +346,6 @@ pub fn owner_implements(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
     };
     let code = vm.defs.code();
     if code.classes().next().is_none() {
-        // O2, with the plain read-only answer's own text and record.
         return Err(NotYet::layer_absent(
             format!(
                 "the interface table of {}: the world has no code layer (no class export is loaded)",
@@ -265,7 +357,6 @@ pub fn owner_implements(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
         .into());
     }
     let Some(c) = code.key_of(class) else {
-        // O3: a hand-defined class implements nothing, unless it derives from the interface in the class table.
         if vm.space.classes.is_child_of(class, iface) {
             return Ok(true);
         }
@@ -285,12 +376,31 @@ pub fn owner_implements(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
             if let Some(at) = code.interface_target_missing(c) {
                 return Err(owner_not_read(owner_target_missing(code.class(at).path.as_str())));
             }
-            // O7: the stand-in check only (its boolean is not the interface answer).
             vm.is_child_checked(class, iface)?;
             Ok(false)
         }
         Err(at) => Err(owner_not_read(owner_not_resolved(code.class(at).path.as_str()))),
     }
+}
+
+/// Checks whether `owner` implements `iface_path` (used by `WillowAnimNode_Simple` for `ISimpleAnimPlayer`).
+fn owner_implements_simple_anim_player(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
+    let class = class_of(vm, owner)?;
+    let Some(iface) = vm.space.classes.by_path(SIMPLE_ANIM_PLAYER_INTERFACE) else {
+        return Ok(false);
+    };
+    if vm.space.classes.is_child_of(class, iface) {
+        return Ok(true);
+    }
+    let code = vm.defs.code();
+    if let (Some(c), Some(i)) = (code.key_of(class), code.key_of(iface))
+        && code.class(i).body_decoded()
+        && code.super_chain(c).all(|k| code.class(k).body_decoded())
+        && let Ok(yes) = code.implements_resolved_chain(c, i)
+    {
+        return Ok(yes);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -303,35 +413,28 @@ thread_local! {
 #[cfg(test)]
 pub(crate) const REFUSED_FOR_TESTS: &str = "AnimNodeSpecialMoveBlend: the test's refusing owner";
 
-/// For the tests only: [`owner_implements`] refuses (`NotRead`, [`REFUSED_FOR_TESTS`]) when asked about `owner`, ahead
-/// of [`answer_owner_for_tests`]; so a test can tell which owner was asked (review r2 of #667).
 #[cfg(test)]
 pub(crate) fn refuse_owner_for_tests(owner: Option<ObjRef>) {
     REFUSE_OWNER.with(|c| c.set(owner));
 }
 
-/// For the tests only: answer [`owner_implements`] with `answer` on this thread (a yes or a settled no), for the
-/// hand-built fixtures that test H's other parts; `None` runs the real test (its cases have their own tests).
 #[cfg(test)]
 pub(crate) fn answer_owner_for_tests(answer: Option<bool>) {
     OWNER_ANSWER.with(|c| c.set(answer));
 }
 
-/// The component's class declares `name` as a bool (refusal 4's check).
 /// Whether D's "set animation" with None runs its reset on `node`: unless `bIsIssuingNotifies` is set and
 /// `AnimSeqName` is not None (D's corrections).
 fn resets(vm: &Vm, node: ObjRef) -> Result<bool, VmError> {
     let issuing = truth(&read(vm, node, "bIsIssuingNotifies")?);
     let named = match read(vm, node, "AnimSeqName")? {
-        Value::Name(n) => n != ow_object::ids::NameId::NONE,
+        Value::Name(n) => n != NameId::NONE,
         other => return Err(script(format!("AnimSeqName holds {}, not a name", other.kind_name()))),
     };
     Ok(!(issuing && named))
 }
 
 /// The text of the name the additive override looks up on `node`, or `None` for no lookup (the name None).
-/// `AddAnimSeqName` is read as a name whatever the auto-name flag (review r1 of #752, item 1: the write reads or
-/// writes it either way, so a malformed declaration is refused here, before any write).
 fn additive_name(vm: &Vm, node: ObjRef) -> Result<Option<String>, VmError> {
     let own = match read(vm, node, "AddAnimSeqName")? {
         Value::Name(n) => n,
@@ -340,7 +443,7 @@ fn additive_name(vm: &Vm, node: ObjRef) -> Result<Option<String>, VmError> {
     if truth(&read(vm, node, "bAutoGenerateAdditiveSeqName")?) {
         return Ok(Some(AUTO_NAME.to_string()));
     }
-    if own == ow_object::ids::NameId::NONE {
+    if own == NameId::NONE {
         return Ok(None);
     }
     Ok(Some(vm.space.names.text(own).into_owned()))
@@ -351,18 +454,20 @@ pub fn not_loaded(vm: &Vm, o: ObjRef) -> String {
     format!("{ADDITIVE_NOT_LOADED}: {}", super::pawn_meshes::handle_path(vm, o))
 }
 
-/// The component's sequence lookup for the additive override (D's corrections), read only: with a `SkeletalMesh` and
-/// a non-empty `AnimSets`, each set in reverse order (in order with the node's `bReverseAnimSeqSearchOrder`), None
-/// entries skipped, each set and each of its `Sequences` resident, matched by `SequenceName` text case-insensitively.
-/// A match is [`ADDITIVE_LINKUP`]; no match answers nothing. The set's native name map is replaced by this walk
-/// (UNVERIFIED, as the tree-tick note labels it).
-fn additive_lookup(vm: &Vm, component: ObjRef, node: ObjRef, target: &str) -> Result<(), VmError> {
+/// Searches `component.AnimSets` for `target` (respecting `node.bReverseAnimSeqSearchOrder`), returning
+/// `(matched_sequence, owning_anim_set)`. Reads only; refuses unloaded sets/sequences with `ADDITIVE_NOT_LOADED`.
+fn find_additive_sequence(
+    vm: &Vm,
+    component: ObjRef,
+    node: ObjRef,
+    target: &str,
+) -> Result<Option<(ObjRef, ObjRef)>, VmError> {
     if object_of(&read(vm, component, "SkeletalMesh")?).is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let sets = elements(&read(vm, component, "AnimSets")?, "AnimSets")?;
     if sets.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let in_order = truth(&read(vm, node, "bReverseAnimSeqSearchOrder")?);
     let reads = Reads {
@@ -374,18 +479,288 @@ fn additive_lookup(vm: &Vm, component: ObjRef, node: ObjRef, target: &str) -> Re
         },
         not_loaded: &|vm, o, _role| not_read(not_loaded(vm, o)),
     };
-    if additive_override::find_sequence(vm, &reads, sets, in_order, target)?.is_some() {
-        return Err(not_read(ADDITIVE_LINKUP));
+    let ordered: Vec<Value> = if in_order { sets } else { sets.into_iter().rev().collect() };
+    for set_val in ordered {
+        let Some(anim_set) = object_of(&set_val) else {
+            continue;
+        };
+        if let Some(seq) = additive_override::find_sequence(vm, &reads, vec![set_val], true, target)? {
+            let owner_set = vm
+                .space
+                .heap
+                .get(seq)?
+                .outer
+                .filter(|&o| has_prop(vm, o, "TrackBoneNames").unwrap_or(false))
+                .unwrap_or(anim_set);
+            return Ok(Some((seq, owner_set)));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn declares_bool(vm: &Vm, class: ClassId, name: &str) -> bool {
     vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).is_some_and(|d| matches!(d.kind, PropKind::Bool))
 }
 
-/// The preflight's check of one node (module documentation), reading `node` (a template node: the copy holds the same
-/// values) and `component`.
+/// Element struct layout of an array-of-structs property on `o`.
+fn array_struct_layout(vm: &Vm, o: ObjRef, prop: &str) -> Result<Value, VmError> {
+    let class = class_of(vm, o)?;
+    let element = vm
+        .space
+        .prop(class, prop)
+        .and_then(|p| vm.space.classes.decl(p))
+        .and_then(|d| match &d.kind {
+            PropKind::Array(inner) => match **inner {
+                PropKind::Struct(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| script(format!("{}.{prop} is not an array of structs", class_path(vm, class))))?;
+    vm.space
+        .classes
+        .struct_layout(element)
+        .map(|l| l.zero().clone())
+        .ok_or_else(|| script(format!("{}.{prop}: its element struct is not defined", class_path(vm, class))))
+}
+
+/// Element struct defaults of an array-of-structs property on `o`.
+fn array_struct_defaults(vm: &Vm, o: ObjRef, prop: &str) -> Result<Value, VmError> {
+    let class = class_of(vm, o)?;
+    let element = vm
+        .space
+        .prop(class, prop)
+        .and_then(|p| vm.space.classes.decl(p))
+        .and_then(|d| match &d.kind {
+            PropKind::Array(inner) => match **inner {
+                PropKind::Struct(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| script(format!("{}.{prop} is not an array of structs", class_path(vm, class))))?;
+    vm.space
+        .classes
+        .struct_defaults(element)
+        .map_err(|_| script(format!("{}.{prop}: its element struct is not defined", class_path(vm, class))))
+}
+
+/// Direct skeletal-control lookup by name on `component.Animations.SkelControlLists`.
+fn find_skel_control_local(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
+    if name == NameId::NONE {
+        return Ok(None);
+    }
+    let Some(root) = opt_read(vm, component, "Animations")?.and_then(|v| object_of(&v)) else {
+        return Ok(None);
+    };
+    if !has_prop(vm, root, "SkelControlLists")? {
+        return Ok(None);
+    }
+    for list in elements(&read(vm, root, "SkelControlLists")?, "SkelControlLists")? {
+        let mut seen = DetSet::new();
+        let mut next = object_of(&field(vm, &list, "ControlHead", "SkelControlListHead")?);
+        while let Some(c) = next {
+            if !seen.insert(c) {
+                break;
+            }
+            if !resident(vm, c)? {
+                break;
+            }
+            if let Some(Value::Name(cn)) = opt_read(vm, c, "ControlName")?
+                && cn == name
+            {
+                return Ok(Some(c));
+            }
+            next = opt_read(vm, c, "NextControl")?.and_then(|v| object_of(&v));
+        }
+    }
+    Ok(None)
+}
+
+/// Direct anim-node lookup by `NodeName` on `component.AnimTickArray` (used by `AnimNode_MultiBlendPerBone`).
+fn find_anim_node_local(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
+    if name == NameId::NONE {
+        return Ok(None);
+    }
+    let Some(ticks_val) = opt_read(vm, component, "AnimTickArray")? else {
+        return Ok(None);
+    };
+    for t in elements(&ticks_val, "AnimTickArray")? {
+        let Some(node) = object_of(&t) else { continue };
+        if !resident(vm, node)? {
+            continue;
+        }
+        if let Some(Value::Name(nn)) = opt_read(vm, node, "NodeName")?
+            && nn == name
+        {
+            return Ok(Some(node));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `target` is reachable from `root` through `Children[*].Anim` (inclusive of `root`).
+fn is_reachable(vm: &Vm, root: ObjRef, target: ObjRef) -> Result<bool, VmError> {
+    let mut stack = vec![root];
+    let mut seen = DetSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return Ok(true);
+        }
+        if !seen.insert(cur) || !resident(vm, cur)? {
+            continue;
+        }
+        if let Some(ch_val) = opt_read(vm, cur, "Children")? {
+            for s in elements(&ch_val, "Children")? {
+                if let Ok(v) = field(vm, &s, "Anim", "AnimBlendChild")
+                    && let Some(c) = object_of(&v)
+                {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Collects all `Engine.AnimNodeSequence` descendants under `root` in DFS pre-order (used by `AnimNodeSynch`).
+fn collect_sequences(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = DetSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) || !resident(vm, cur)? {
+            continue;
+        }
+        let c = class_of(vm, cur)?;
+        if is_a(vm, c, "Engine.AnimNodeSequence") {
+            out.push(cur);
+        }
+        if let Some(ch_val) = opt_read(vm, cur, "Children")? {
+            let list = elements(&ch_val, "Children")?;
+            for s in list.into_iter().rev() {
+                if let Ok(v) = field(vm, &s, "Anim", "AnimBlendChild")
+                    && let Some(child) = object_of(&v)
+                {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Hamilton product `a * b` of `(x, y, z, w)` quaternions (matching `skeletal.rs`).
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// Rotates `v` by unit quaternion `q` (`q * v * q*`).
+fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, _] = quat_mul(quat_mul(q, [v[0], v[1], v[2], 0.0]), [-q[0], -q[1], -q[2], q[3]]);
+    [x, y, z]
+}
+
+/// Composes the reference-pose transforms along `req` (which has parents before children) and returns the inverse
+/// component-space `(rotation, translation)` of `bone_idx`. Returns `Ok(None)` if any bone along `req` has no bind
+/// pose.
+fn inverse_ref_bone_comp_space(skel: &ReferenceSkeleton, req: &[u8], bone_idx: usize) -> Option<([f32; 4], [f32; 3])> {
+    let mut comp: DetMap<usize, ([f32; 4], [f32; 3])> = DetMap::new();
+    for &raw in req {
+        let b = usize::from(raw);
+        let bone = skel.bones.get(b)?;
+        let bind = bone.bind?;
+        let atom = match bone.parent {
+            None => (bind.rotation, bind.translation),
+            Some(p) => {
+                let &(pr, pt) = comp.get(&p)?;
+                let rt = quat_rotate(pr, bind.translation);
+                (quat_mul(pr, bind.rotation), [pt[0] + rt[0], pt[1] + rt[1], pt[2] + rt[2]])
+            }
+        };
+        comp.insert(b, atom);
+    }
+    let &(r, t) = comp.get(&bone_idx)?;
+    let inv_r = [-r[0], -r[1], -r[2], r[3]];
+    let inv_t = quat_rotate(inv_r, [-t[0], -t[1], -t[2]]);
+    Some((inv_r, inv_t))
+}
+
+/// Writes an inverse `BoneAtom` into `node.CachedRefBoneCompSpaceTransform` if the struct declares `Rotation`,
+/// `Translation`, and `Scale`.
+fn write_bone_atom(vm: &mut Vm, node: ObjRef, prop: &str, rot: [f32; 4], trans: [f32; 3]) -> Result<(), VmError> {
+    let mut atom = read(vm, node, prop)?;
+    let mut r = field(vm, &atom, "Rotation", "BoneAtom")?;
+    for (axis, val) in [("X", rot[0]), ("Y", rot[1]), ("Z", rot[2]), ("W", rot[3])] {
+        set_field(vm, &mut r, axis, Value::Float(val), "Quat")?;
+    }
+    set_field(vm, &mut atom, "Rotation", r, "BoneAtom")?;
+    let mut t = field(vm, &atom, "Translation", "BoneAtom")?;
+    for (axis, val) in [("X", trans[0]), ("Y", trans[1]), ("Z", trans[2])] {
+        set_field(vm, &mut t, axis, Value::Float(val), "Vector")?;
+    }
+    set_field(vm, &mut atom, "Translation", t, "BoneAtom")?;
+    set_field(vm, &mut atom, "Scale", Value::Float(1.0), "BoneAtom")?;
+    write(vm, node, prop, atom)
+}
+
+/// Checks whether a mesh is set on `component`, returning its `ReferenceSkeleton` (validating `<= MAX_BONES`).
+fn preflight_mesh_skeleton(
+    vm: &Vm,
+    component: ObjRef,
+    class: &str,
+) -> Result<Option<(ObjRef, std::rc::Rc<ReferenceSkeleton>)>, VmError> {
+    let Some(mesh) = opt_read(vm, component, "SkeletalMesh")?.and_then(|v| object_of(&v)) else {
+        return Ok(None);
+    };
+    let skel = per_bone_weights::skeleton(vm, mesh)?;
+    if skel.len() > MAX_BONES {
+        return Err(NotYet::not_read(too_many_bones(class), per_bone_weights::RECORD).into());
+    }
+    Ok(Some((mesh, skel)))
+}
+
+/// Preflights `ENTRY_WEIGHTS` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 6) for H node `node`.
+fn check_entry_weights(vm: &Vm, component: ObjRef, node: ObjRef, path: &str, params: &[Value]) -> Result<(), VmError> {
+    let Some((_, skel)) = preflight_mesh_skeleton(vm, component, path)? else {
+        return Ok(());
+    };
+    let _ = skel;
+    for p in params.iter().skip(1) {
+        let Some(def) = object_of(&field(vm, p, "CustomAnimDef", "SlotAnimParameters")?) else {
+            continue;
+        };
+        if !resident(vm, def)? {
+            return Err(not_read(not_loaded(vm, def)));
+        }
+        field(vm, p, "PerBoneWeights", "SlotAnimParameters")?;
+        field(vm, p, "TransformReqBone", "SlotAnimParameters")?;
+        if truth(&read(vm, def, "BlendPerBone")?) {
+            if let Some(bbd) = opt_read(vm, def, "BoneBlendDef")?.and_then(|v| object_of(&v)) {
+                if !resident(vm, bbd)? {
+                    return Err(not_read(not_loaded(vm, bbd)));
+                }
+                for entry in elements(&read(vm, bbd, "BoneBlends")?, "BoneBlends")? {
+                    field(vm, &entry, "StartBoneName", "FeatherBoneBlendData")?;
+                    field(vm, &entry, "BlendWeight", "FeatherBoneBlendData")?;
+                }
+            } else {
+                elements(&read(vm, def, "BoneNames")?, "BoneNames")?;
+            }
+        }
+    }
+    let _ = node;
+    Ok(())
+}
+
+/// The preflight's check of one node (module documentation), reading `node` (a template node) and `component`.
 fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -> Result<(), VmError> {
     let (k, path) = kind(vm, node)?;
     // A, the base every implementation runs first.
@@ -393,9 +768,6 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
         read(vm, node, name)?;
     }
     read(vm, component, "TickTag")?;
-    if truth(&read(vm, node, "bCallScriptEventOnInit")?) {
-        return Err(not_read(ON_INIT));
-    }
     let children = if runs_b(k) { slots(vm, node)? } else { Vec::new() };
     if runs_b(k) {
         for s in &children {
@@ -404,41 +776,69 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
             }
         }
     }
-    match k {
-        Kind::A | Kind::B => {}
-        Kind::C => {
-            read(vm, node, "TargetWeight")?;
-            read(vm, node, "ActiveChildIndex")?;
-            if non_additive_sum(vm, &children)? <= 1e-5 {
-                return Err(not_read(set_active_child(&path)));
+    if runs_c(k) {
+        read(vm, node, "TargetWeight")?;
+        read(vm, node, "ActiveChildIndex")?;
+    }
+    if runs_d(k) {
+        for name in ["AnimSeqName", "AnimLinkupIndex", "CachedNumDesiredBones"] {
+            read(vm, node, name)?;
+        }
+        let seq = object_of(&read(vm, node, "AnimSeq")?);
+        let does_reset = resets(vm, node)?;
+        // Section 2 (`SEQUENCE_CHANGE`): validate metadata objects if old AnimSeq is non-None.
+        if let Some(old_seq) = seq
+            && does_reset
+        {
+            if !resident(vm, old_seq)? {
+                return Err(not_read(not_loaded(vm, old_seq)));
+            }
+            if let Some(meta_val) = opt_read(vm, old_seq, "MetaData")? {
+                for m in elements(&meta_val, "MetaData")? {
+                    let Some(md) = object_of(&m) else { continue };
+                    if !resident(vm, md)? {
+                        return Err(not_read(not_loaded(vm, md)));
+                    }
+                    if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl") {
+                        elements(&read(vm, md, "SkelControlNameList")?, "SkelControlNameList")?;
+                    }
+                }
             }
         }
-        Kind::D => {
-            for name in ["AnimSeqName", "AnimLinkupIndex", "CachedNumDesiredBones"] {
+        // Section 4 (`WillowAnimNodeSequenceAdditiveBlend`): auto-name while issuing is allowed; link-up validated.
+        if path == ADDITIVE {
+            for name in ["AddAnimSeq", "AddAnimLinkupIndex"] {
                 read(vm, node, name)?;
             }
-            let seq = object_of(&read(vm, node, "AnimSeq")?);
-            let resets = resets(vm, node)?;
-            if seq.is_some() && resets {
-                return Err(not_read(SEQUENCE_CHANGE));
-            }
-            if path == ADDITIVE {
-                for name in ["AddAnimSeq", "AddAnimLinkupIndex"] {
-                    read(vm, node, name)?;
+            let target = additive_name(vm, node)?;
+            if let Some(target) = target
+                && let Some((_, anim_set)) = find_additive_sequence(vm, component, node, &target)?
+            {
+                if !resident(vm, anim_set)? {
+                    return Err(not_read(not_loaded(vm, anim_set)));
                 }
-                // The name's declaration first, whatever the flag (review r1 of #752, item 1).
-                let target = additive_name(vm, node)?;
-                if truth(&read(vm, node, "bAutoGenerateAdditiveSeqName")?) && !resets {
-                    return Err(not_read(ADDITIVE_AUTO_NAME_ISSUING));
+                if let Some(mesh) = object_of(&read(vm, component, "SkeletalMesh")?) {
+                    let _ = per_bone_weights::skeleton(vm, mesh)?;
                 }
-                if let Some(target) = target {
-                    additive_lookup(vm, component, node, &target)?;
-                }
-            }
-            if object_of(&read(vm, node, "ActiveCameraAnimInstance")?).is_some() {
-                return Err(not_read(CAMERA));
+                elements(&read(vm, anim_set, "TrackBoneNames")?, "TrackBoneNames")?;
+                array_struct_layout(vm, anim_set, "LinkupCache")?;
             }
         }
+        // Section 3 (`CAMERA`): validate ActiveCameraAnimInstance fields.
+        if let Some(cam) = object_of(&read(vm, node, "ActiveCameraAnimInstance")?) {
+            if !resident(vm, cam)? {
+                return Err(not_read(not_loaded(vm, cam)));
+            }
+            for f in ["bFinished", "MoveTrack", "MoveInst", "SourceAnimNode"] {
+                read(vm, cam, f)?;
+            }
+            if path != WILLOW_SEQUENCE {
+                read(vm, cam, "bAutoReleaseWhenFinished")?;
+            }
+        }
+    }
+    match k {
+        Kind::A | Kind::B | Kind::C | Kind::D | Kind::F | Kind::G => {}
         Kind::E => {
             let class = class_of(vm, component)?;
             if !declares_bool(vm, class, "bUpdateComposeSkeletonPasses") {
@@ -448,95 +848,184 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 )));
             }
         }
-        // F's weight builder (NATIVE_PER_BONE_WEIGHTS.md, lane IMPL-PER-BONE-WEIGHTS): planned, refusals typed.
-        // F's builder is planned with each of its heads (see `plan`).
-        Kind::F => {}
-        Kind::G => {}
         Kind::Slot | Kind::H => {
             read(vm, node, "TargetWeight")?;
             read(vm, node, "SynchNode")?;
-            // After step 4 the first slot's weight is fixed; then step 5's test.
-            let mut after = children.clone();
-            if let Some(first) = after.first_mut() {
-                let w = first_weight(vm, &children)?;
-                set_field(vm, first, "Weight", Value::Float(w), "AnimBlendChild")?;
-            }
-            if non_additive_sum(vm, &after)? <= 1e-5 {
-                return Err(not_read(set_active_child(&path)));
-            }
             if k == Kind::H {
-                // The element struct must be defined, its defaults readable through the checked API (review r1 of
-                // #575, item 4), before any write uses it.
                 parameters_element(vm, node)?;
                 let params = elements(&read(vm, node, "AnimParameters")?, "AnimParameters")?;
                 read(vm, node, "SMI")?;
                 if params.len() == children.len() {
-                    for p in params.iter().skip(1) {
-                        if object_of(&field(vm, p, "CustomAnimDef", "SlotAnimParameters")?).is_some() {
-                            return Err(not_read(ENTRY_WEIGHTS));
-                        }
-                    }
+                    check_entry_weights(vm, component, node, &path, &params)?;
                 }
-                // The declared field is checked on the component; the test runs on the owner the instance will have
-                // (review r1 of #667, item 1: an attach passes the actor, not the template's own `Owner`).
                 read(vm, component, "Owner")?;
                 if let Some(owner) = owner {
-                    // The owner test's refusals (O1, O2, O3', O4, O5, a stand-in); a settled no leaves `SMI`.
                     owner_implements(vm, owner)?;
                 }
             }
+        }
+        Kind::AddCameraBone => {
+            read(vm, node, "BoneName")?;
+            elements(&read(vm, node, "LocalToCompReqBones")?, "LocalToCompReqBones")?;
+            if let Some((_, skel)) = preflight_mesh_skeleton(vm, component, &path)? {
+                if let Value::Name(bn) = read(vm, node, "BoneName")?
+                    && bn != NameId::NONE
+                    && let Some(idx) = skel.bone_index(&vm.space.names.text(bn))
+                {
+                    let mut req = vec![idx as u8];
+                    per_bone_weights::parents_pass(&skel, &mut req);
+                    if has_prop(vm, node, "CachedRefBoneCompSpaceTransform")?
+                        && inverse_ref_bone_comp_space(&skel, &req, idx).is_none()
+                    {
+                        return Err(NotYet::layer_absent(skeletal::NO_BIND_POSE, skeletal::LAYER, skeletal::BONE_RECORD).into());
+                    }
+                }
+            }
+        }
+        Kind::SequenceBlendBase => {
+            for entry in elements(&read(vm, node, "Anims")?, "Anims")? {
+                field(vm, &entry, "AnimName", "AnimBlendInfo")?;
+                field(vm, &entry, "Weight", "AnimBlendInfo")?;
+                let info = field(vm, &entry, "AnimInfo", "AnimBlendInfo")?;
+                for f in ["AnimSeqName", "AnimSeq", "AnimLinkupIndex"] {
+                    field(vm, &info, f, "AnimInfo")?;
+                }
+            }
+        }
+        Kind::BlendByProperty => {
+            for f in ["PropertyName", "bUseOwnersBase", "CachedOwner", "bForceUpdate"] {
+                read(vm, node, f)?;
+            }
+            read(vm, component, "Owner")?;
+        }
+        Kind::BlendMultiBone => {
+            elements(&read(vm, node, "SourceRequiredBones")?, "SourceRequiredBones")?;
+            let list = elements(&read(vm, node, "BlendTargetList")?, "BlendTargetList")?;
+            let mut need_skel = false;
+            for entry in &list {
+                for f in [
+                    "InitTargetStartBone",
+                    "InitPerBoneIncrease",
+                    "OldStartBone",
+                    "OldBoneIncrease",
+                    "TargetRequiredBones",
+                    "TargetPerBoneWeight",
+                ] {
+                    field(vm, entry, f, "ChildBoneBlendInfo")?;
+                }
+                if let Value::Name(n) = field(vm, entry, "InitTargetStartBone", "ChildBoneBlendInfo")?
+                    && n != NameId::NONE
+                {
+                    need_skel = true;
+                }
+            }
+            if need_skel {
+                let _ = preflight_mesh_skeleton(vm, component, &path)?;
+            }
+        }
+        Kind::Random => {
+            array_struct_defaults(vm, node, "RandomInfo")?;
+            let mut info = elements(&read(vm, node, "RandomInfo")?, "RandomInfo")?;
+            let default_entry = array_struct_defaults(vm, node, "RandomInfo")?;
+            info.resize(children.len(), default_entry);
+            // Predict ActiveChildIndex after C's SetActiveChild clamp when sum <= 1e-5.
+            let mut active = int_of(&read(vm, node, "ActiveChildIndex")?);
+            if non_additive_sum(vm, &children)? <= 1e-5
+                && (active < 0 || usize::try_from(active).is_ok_and(|u| u >= children.len()))
+            {
+                active = 0;
+            }
+            let playing = object_of(&read(vm, node, "PlayingSeqNode")?);
+            let early_return = usize::try_from(active)
+                .ok()
+                .filter(|&i| i < children.len() && i < info.len())
+                .and_then(|i| {
+                    let root = object_of(&field(vm, &children[i], "Anim", "AnimBlendChild").ok()?)?;
+                    let play = playing?;
+                    let reachable = is_reachable(vm, root, play).ok()?;
+                    if !reachable {
+                        return Some(false);
+                    }
+                    let is_playing = opt_bool(vm, play, "bPlaying").ok()?;
+                    let still = truth(&field(vm, &info[i], "bStillFrame", "RandomAnimInfo").ok()?);
+                    Some(is_playing || still)
+                })
+                .unwrap_or(false);
+            if !early_return {
+                return Err(NotYet::not_ported(RANDOM_REPICK, RECORD_GAPS).into());
+            }
+        }
+        Kind::Synch => {
+            for g in elements(&read(vm, node, "Groups")?, "Groups")? {
+                for f in ["GroupName", "SeqNodes", "MasterNode"] {
+                    field(vm, &g, f, "SynchGroup")?;
+                }
+            }
+        }
+        Kind::MultiBlendPerBone => {
+            read(vm, node, "PawnOwner")?;
+            read(vm, node, "RotationBlendType")?;
+            array_struct_defaults(vm, node, "MaskList")?;
+            let masks = elements(&read(vm, node, "MaskList")?, "MaskList")?;
+            let has_masks = if masks.len() + 1 == children.len() { !masks.is_empty() } else { children.len() > 1 };
+            if has_masks {
+                let _ = preflight_mesh_skeleton(vm, component, &path)?;
+            }
+            for m in &masks {
+                for f in ["BranchList", "PerBoneWeights", "TransformReqBone", "WeightRuleList"] {
+                    field(vm, m, f, "PerBoneMaskInfo")?;
+                }
+            }
+        }
+        Kind::BlendByAimState => {
+            read(vm, node, "bCurrentAimAtTarget")?;
+            read(vm, node, "BlendTime")?;
+            read(vm, component, "Owner")?;
+        }
+        Kind::BlendSwitch => {
+            read(vm, node, "DefaultSwitch")?;
+            elements(&read(vm, node, "ChildSwitches")?, "ChildSwitches")?;
+            read(vm, node, "CurrentSwitch")?;
+            read(vm, node, "BlendTime")?;
+        }
+        Kind::BlendTurning => {
+            read(vm, node, "PrevAngle")?;
+            read(vm, component, "Owner")?;
+        }
+        Kind::Simple => {
+            for f in ["bAdditive", "bMirror", "SeqNode", "CachedAnimPlayer"] {
+                read(vm, node, f)?;
+            }
+        }
+        Kind::StaggerBlend => {
+            read(vm, node, "bMirrorStaggerDef")?;
+            read(vm, node, "bMirrorStaggerAlt")?;
         }
     }
     Ok(())
 }
 
-/// The zero `AnimParameters` entry of H node `node`: its declared element must be a defined struct (the checked
-/// `struct_layout`, review r1 of #575, item 4), and the entry is that layout's zero value (review r2, item 1).
+/// The zero `AnimParameters` entry of H node `node`.
 fn parameters_element(vm: &Vm, node: ObjRef) -> Result<Value, VmError> {
-    let class = class_of(vm, node)?;
-    let element = vm
-        .space
-        .prop(class, "AnimParameters")
-        .and_then(|p| vm.space.classes.decl(p))
-        .and_then(|d| match &d.kind {
-            PropKind::Array(inner) => match **inner {
-                PropKind::Struct(s) => Some(s),
-                _ => None,
-            },
-            _ => None,
-        })
-        .ok_or_else(|| script(format!("{}.AnimParameters is not an array of structs", class_path(vm, class))))?;
-    // H's step 7 makes zeroed entries: the struct's zero value, not its defaults, which may hold nonzero values or a
-    // CustomAnimDef the preflight's step 6 check would then have to see (review r2 of #575, item 1).
-    vm.space
-        .classes
-        .struct_layout(element)
-        .map(|l| l.zero().clone())
-        .ok_or_else(|| script(format!("{}.AnimParameters: its element struct is not defined", class_path(vm, class))))
+    array_struct_layout(vm, node, "AnimParameters")
 }
 
-/// One call of the initialisation, on a **template** node (the writes map it to its copy): the steps the writes run,
-/// in order (review r1 of #575, items 1 and 3).
+/// One call of the initialisation, on a **template** node (the writes map it to its copy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// The copy's two writes on a node of the tick list (`SkelComponent`, `NodeTickTag`).
     Tick(ObjRef),
     /// H's step 2 on a child past the first: its `SkelComponent`.
     Child(ObjRef),
-    /// A node's initialisation up to a slot's children (A, B, and the whole of every other implementation). For an F
-    /// node, the index of its build in the plan's builds, planned in the preflight for this head on its own (review r1
-    /// of #585, item 2: the writes replay it, never rerun the builder).
+    /// A node's initialisation up to a slot's children (A, B, and the whole of every other implementation).
     Head(ObjRef, Option<usize>),
     /// A slot's steps after its children (H's steps 3 to 9).
     Tail(ObjRef),
 }
 
-/// The most steps one initialisation may plan (a guard against a tree whose slots re-initialise without end).
 const MAX_STEPS: usize = 1 << 16;
 
-/// The steps of `node`'s initialisation (after its tick-list writes, or after H's child step), iteratively: a slot's
-/// children past the first are initialised again, in slot order, between its head and its tail. A child already on
-/// the active slot call path is a loop the writes would never leave: a `VmError::Script` (review r1 of #575, item 3).
+/// The steps of `node`'s initialisation, iteratively.
 fn expand(vm: &Vm, node: ObjRef, out: &mut Vec<Step>) -> Result<(), VmError> {
     enum Frame {
         Enter(ObjRef),
@@ -588,25 +1077,22 @@ fn expand(vm: &Vm, node: ObjRef, out: &mut Vec<Step>) -> Result<(), VmError> {
 }
 
 /// The preflight (module documentation): the steps for `order` (every node of the tick list, in order) and their
-/// checks. Every node a step initialises is checked, H's re-initialised children included, whether or not it is on the
-/// tick list (review r1 of #575, item 1). `owner` is the owner the instance's component will have, which H's owner test
-/// asks (rule 7): the component's own `Owner` for a copy, the actor attached to for an attach (review r1 of #667).
+/// checks.
 pub fn plan(vm: &Vm, component: ObjRef, order: &[ObjRef], owner: Option<ObjRef>) -> Result<(Vec<Step>, Vec<Build>), VmError> {
     let mut steps = Vec::new();
     for &n in order {
         steps.push(Step::Tick(n));
         expand(vm, n, &mut steps)?;
     }
-    let mut checked = ow_core::DetSet::new();
+    let mut checked = DetSet::new();
     let mut builds = Vec::new();
     for step in &mut steps {
         if let Step::Head(n, slot) = step {
             if checked.insert(*n) {
                 check_node(vm, component, *n, owner)?;
             }
-            // Every F head's build, planned on its own (the note's section 6, "Where it runs").
             if kind(vm, *n)?.0 == Kind::F {
-                builds.push(super::per_bone_weights::plan(vm, component, *n)?);
+                builds.push(per_bone_weights::plan(vm, component, *n)?);
                 *slot = Some(builds.len() - 1);
             }
         }
@@ -638,10 +1124,409 @@ fn fix_target_weight(vm: &mut Vm, node: ObjRef, children: usize) -> Result<(), V
     write(vm, node, "TargetWeight", Value::array(fresh))
 }
 
-/// The head of `node`'s initialisation for `component` ([`Step::Head`]): A, B, and every implementation's steps but a
-/// slot's (whose steps after its children are [`write_tail`]).
+/// Invokes `ReplayAnim()` (or `PlayAnim(bLooping, Rate, 0.0)`) on an `AnimNodeSequence` if declared.
+fn invoke_replay_anim(vm: &mut Vm, seq: ObjRef) -> Result<(), VmError> {
+    let (class, state) = {
+        let obj = vm.space.heap.get(seq)?;
+        (obj.class, obj.state)
+    };
+    if let Some(f) = vm.find_method(class, "ReplayAnim", state)? {
+        vm.call(f, Some(seq), vec![])?;
+        return Ok(());
+    }
+    if let Some(f) = vm.find_method(class, "PlayAnim", state)? {
+        let looping = opt_bool(vm, seq, "bLooping")?;
+        let rate = opt_float(vm, seq, "Rate")?;
+        vm.call(f, Some(seq), vec![Value::Bool(looping), Value::Float(rate), Value::Float(0.0)])?;
+    }
+    Ok(())
+}
+
+/// `AnimNodeBlendList::SetActiveChild(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.1).
+fn set_active_child_blend_list(
+    vm: &mut Vm,
+    component: ObjRef,
+    node: ObjRef,
+    child_index: i32,
+    blend_time: f32,
+) -> Result<(), VmError> {
+    let mut list = slots(vm, node)?;
+    let n = list.len();
+    let ci = usize::try_from(child_index).ok().filter(|&i| i < n).unwrap_or(0);
+    let eff = if blend_time <= 0.0 {
+        blend_time
+    } else {
+        let cur = usize::try_from(int_of(&read(vm, node, "ActiveChildIndex")?))
+            .ok()
+            .map(|i| if n == 0 { 0 } else { i.min(n - 1) })
+            .unwrap_or(0);
+        let force_full = opt_bool(vm, node, "bForceChildFullWeightWhenBecomingRelevant")?
+            && opt_bool(vm, node, "bJustBecameRelevant")?;
+        let skip_unrendered =
+            opt_bool(vm, node, "bSkipBlendWhenNotRendered")? && !opt_bool(vm, component, "bRecentlyRendered")?;
+        if force_full || skip_unrendered {
+            0.0
+        } else if n > 0 {
+            let cur_anim = object_of(&field(vm, &list[cur], "Anim", "AnimBlendChild")?);
+            let new_anim = object_of(&field(vm, &list[ci], "Anim", "AnimBlendChild")?);
+            let w = if cur_anim == new_anim {
+                float(&field(vm, &list[cur], "Weight", "AnimBlendChild")?)
+            } else {
+                float(&field(vm, &list[ci], "Weight", "AnimBlendChild")?)
+            };
+            (1.0 - w) * blend_time
+        } else {
+            blend_time
+        }
+    };
+    let mut tw = vec![Value::Float(0.0); n];
+    if n > 0 {
+        tw[ci] = Value::Float(1.0);
+    }
+    write(vm, node, "TargetWeight", Value::array(tw))?;
+    if eff == 0.0 && n > 0 {
+        for (i, slot) in list.iter_mut().enumerate() {
+            set_field(vm, slot, "Weight", Value::Float(if i == ci { 1.0 } else { 0.0 }), "AnimBlendChild")?;
+        }
+        write(vm, node, "Children", Value::array(list.clone()))?;
+    }
+    opt_write(vm, node, "BlendTimeToGo", Value::Float(eff))?;
+    write_int(vm, node, "ActiveChildIndex", i32::try_from(ci).unwrap_or(0))?;
+    if opt_bool(vm, node, "bPlayActiveChild")?
+        && n > 0
+        && let Some(child_anim) = object_of(&field(vm, &list[ci], "Anim", "AnimBlendChild")?)
+        && is_a(vm, class_of(vm, child_anim)?, "Engine.AnimNodeSequence")
+    {
+        invoke_replay_anim(vm, child_anim)?;
+    }
+    Ok(())
+}
+
+/// `AnimNodeSlot::SetTargetAnim(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.2).
+fn set_target_anim_slot(
+    vm: &mut Vm,
+    component: ObjRef,
+    node: ObjRef,
+    child_index: i32,
+    blend_time: f32,
+) -> Result<(), VmError> {
+    let mut list = slots(vm, node)?;
+    let n = list.len();
+    let ci = usize::try_from(child_index).ok().filter(|&i| i < n).unwrap_or(0);
+    let old_target = opt_int(vm, node, "TargetChildIndex")?;
+    let eff = if blend_time <= 0.0 {
+        0.0
+    } else if opt_bool(vm, node, "bSkipBlendWhenNotRendered")? && !opt_bool(vm, component, "bRecentlyRendered")? {
+        0.0
+    } else if n > 0 {
+        let w_ci = float(&field(vm, &list[ci], "Weight", "AnimBlendChild")?);
+        let scale = match usize::try_from(old_target).ok().filter(|&i| i < n) {
+            None => 1.0 - w_ci,
+            Some(old_i) => {
+                let w_old = float(&field(vm, &list[old_i], "Weight", "AnimBlendChild")?);
+                (1.0 - w_ci).max(w_old)
+            }
+        };
+        let raw = scale * blend_time;
+        if raw < 1e-5 { 0.0 } else { raw }
+    } else {
+        0.0
+    };
+    let mut tw = vec![Value::Float(0.0); n];
+    let mut ended_children: Vec<ObjRef> = Vec::new();
+    for (i, slot) in list.iter_mut().enumerate() {
+        let cur_w = float(&field(vm, slot, "Weight", "AnimBlendChild")?);
+        if i == ci {
+            tw[i] = Value::Float(1.0);
+            if eff == 0.0 || cur_w == 1.0 {
+                set_field(vm, slot, "Weight", Value::Float(1.0), "AnimBlendChild")?;
+                if ci == 0 {
+                    opt_write(vm, node, "bIsPlayingCustomAnim", Value::Bool(false))?;
+                }
+            }
+        } else {
+            tw[i] = Value::Float(0.0);
+            if (eff == 0.0 || cur_w == 0.0) && (cur_w > 1e-5 || i32::try_from(i).ok() == Some(old_target)) {
+                set_field(vm, slot, "Weight", Value::Float(0.0), "AnimBlendChild")?;
+                if let Some(child) = object_of(&field(vm, slot, "Anim", "AnimBlendChild")?)
+                    && is_a(vm, class_of(vm, child)?, "Engine.AnimNodeSequence")
+                    && opt_bool(vm, child, "bCauseActorAnimEnd")?
+                {
+                    write(vm, child, "bCauseActorAnimEnd", Value::Bool(false))?;
+                    ended_children.push(child);
+                }
+            }
+        }
+    }
+    if n > 0 {
+        let w0 = first_weight(vm, &list)?;
+        set_field(vm, &mut list[0], "Weight", Value::Float(w0), "AnimBlendChild")?;
+    }
+    write(vm, node, "TargetWeight", Value::array(tw))?;
+    write(vm, node, "Children", Value::array(list))?;
+    if has_prop(vm, node, "TargetChildIndex")? {
+        write_int(vm, node, "TargetChildIndex", i32::try_from(ci).unwrap_or(0))?;
+    }
+    opt_write(vm, node, "BlendTimeToGo", Value::Float(eff))?;
+    if !ended_children.is_empty()
+        && let Some(owner) = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v))
+    {
+        for child in ended_children {
+            crate::actors::send_event(
+                vm,
+                owner,
+                "OnAnimEnd",
+                vec![Value::Object(Some(child)), Value::Float(0.0), Value::Float(0.0)],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Computes `AnimSet.GetMeshLinkupIndex(SkeletalMesh)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 4.2), updating
+/// `LinkupCache`, `BoneUseAnimTranslation`, `ForceUseMeshTranslation`, and the VM's link-up index cache.
+fn get_mesh_linkup_index(vm: &mut Vm, anim_set: ObjRef, mesh: ObjRef) -> Result<i32, VmError> {
+    let mesh_key = super::pawn_meshes::handle_path(vm, mesh);
+    let mut cache_list = elements(&read(vm, anim_set, "LinkupCache")?, "LinkupCache")?;
+    if let Some(svc) = vm.service::<AnimSetLinkupIndexCache>() {
+        if let Some(&idx) = svc.borrow().entries.get(&(anim_set, mesh_key.clone()))
+            && usize::try_from(idx).is_ok_and(|u| u < cache_list.len())
+        {
+            return Ok(idx);
+        }
+    }
+    let skel = per_bone_weights::skeleton(vm, mesh)?;
+    let track_names: Vec<String> = elements(&read(vm, anim_set, "TrackBoneNames")?, "TrackBoneNames")?
+        .into_iter()
+        .map(|v| match v {
+            Value::Name(n) => vm.space.names.text(n).into_owned(),
+            _ => String::new(),
+        })
+        .collect();
+    let bone_to_track: Vec<Value> = skel
+        .bones
+        .iter()
+        .map(|bone| {
+            let found = track_names
+                .iter()
+                .position(|tn| tn.eq_ignore_ascii_case(&bone.name))
+                .and_then(|i| i32::try_from(i).ok())
+                .unwrap_or(-1);
+            Value::Int(found)
+        })
+        .collect();
+    let mut linkup = array_struct_layout(vm, anim_set, "LinkupCache")?;
+    set_field(vm, &mut linkup, "BoneToTrackTable", Value::array(bone_to_track), "AnimSetMeshLinkup")?;
+    let new_idx = i32::try_from(cache_list.len()).unwrap_or(0);
+    cache_list.push(linkup);
+    write(vm, anim_set, "LinkupCache", Value::array(cache_list))?;
+
+    // Resize BoneUseAnimTranslation and ForceUseMeshTranslation when out of sync with TrackBoneNames.
+    let write_flag_array = |vm: &mut Vm, prop: &str, name_list_prop: &str| -> Result<(), VmError> {
+        if !has_prop(vm, anim_set, prop)? {
+            return Ok(());
+        }
+        let cur = elements(&read(vm, anim_set, prop)?, prop)?;
+        if cur.len() == track_names.len() {
+            return Ok(());
+        }
+        let wanted: Vec<String> = opt_read(vm, anim_set, name_list_prop)?
+            .map(|v| elements(&v, name_list_prop))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Name(n) if n != NameId::NONE => Some(vm.space.names.text(n).into_owned()),
+                _ => None,
+            })
+            .collect();
+        let class = class_of(vm, anim_set)?;
+        let is_bool = vm.space.prop(class, prop).and_then(|p| vm.space.classes.decl(p)).is_some_and(|d| {
+            matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Bool))
+        });
+        let flags: Vec<Value> = track_names
+            .iter()
+            .map(|tn| {
+                let hit = wanted.iter().any(|w| w.eq_ignore_ascii_case(tn));
+                if is_bool { Value::Bool(hit) } else { Value::Byte(u8::from(hit)) }
+            })
+            .collect();
+        write(vm, anim_set, prop, Value::array(flags))
+    };
+    if has_prop(vm, anim_set, "BoneUseAnimTranslation")?
+        && elements(&read(vm, anim_set, "BoneUseAnimTranslation")?, "BoneUseAnimTranslation")?.len() != track_names.len()
+    {
+        write_flag_array(vm, "BoneUseAnimTranslation", "UseTranslationBoneNames")?;
+        write_flag_array(vm, "ForceUseMeshTranslation", "ForceMeshTranslationBoneNames")?;
+    }
+
+    if vm.service::<AnimSetLinkupIndexCache>().is_none() {
+        let _ = vm.add_service(AnimSetLinkupIndexCache::default());
+    }
+    if let Some(svc) = vm.service::<AnimSetLinkupIndexCache>() {
+        svc.borrow_mut().entries.insert((anim_set, mesh_key), new_idx);
+    }
+    Ok(new_idx)
+}
+
+/// Runs D's `AnimNodeSequence` initialisation steps (including `SEQUENCE_CHANGE`, additive override + link-up, and
+/// `CAMERA` stop).
+fn write_d(vm: &mut Vm, component: ObjRef, node: ObjRef, path: &str) -> Result<(), VmError> {
+    let kept = read(vm, node, "AnimSeqName")?;
+    if resets(vm, node)? {
+        let old_seq = object_of(&read(vm, node, "AnimSeq")?);
+        write(vm, node, "AnimSeqName", Value::Name(NameId::NONE))?;
+        write(vm, node, "AnimSeq", Value::Object(None))?;
+        write_int(vm, node, "AnimLinkupIndex", -1)?;
+        // Section 2 (`SEQUENCE_CHANGE`): clear CachedBoneAtoms and notify old AnimSeq.MetaData.
+        if let Some(old) = old_seq {
+            if has_prop(vm, node, "CachedBoneAtoms")? {
+                write(vm, node, "CachedBoneAtoms", Value::array(Vec::new()))?;
+            }
+            if let Some(meta_val) = opt_read(vm, old, "MetaData")? {
+                let mut to_remove: Vec<ObjRef> = Vec::new();
+                for m in elements(&meta_val, "MetaData")? {
+                    let Some(md) = object_of(&m) else { continue };
+                    if !resident(vm, md)? {
+                        continue;
+                    }
+                    if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl") {
+                        for n_val in elements(&read(vm, md, "SkelControlNameList")?, "SkelControlNameList")? {
+                            if let Value::Name(name) = n_val
+                                && name != NameId::NONE
+                                && let Some(ctrl) = find_skel_control_local(vm, component, name)?
+                            {
+                                to_remove.push(ctrl);
+                            }
+                        }
+                    }
+                }
+                if !to_remove.is_empty() && has_prop(vm, node, "MetaDataSkelControlList")? {
+                    let cur = elements(&read(vm, node, "MetaDataSkelControlList")?, "MetaDataSkelControlList")?;
+                    let filtered: Vec<Value> =
+                        cur.into_iter().filter(|v| object_of(v).is_none_or(|c| !to_remove.contains(&c))).collect();
+                    write(vm, node, "MetaDataSkelControlList", Value::array(filtered))?;
+                }
+            }
+        }
+    }
+    // Section 4 (`WillowAnimNodeSequenceAdditiveBlend`): runs unconditionally after base SetAnim.
+    if path == ADDITIVE {
+        let auto = truth(&read(vm, node, "bAutoGenerateAdditiveSeqName")?);
+        let put = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| match v {
+            Value::Int(i) => write_int(vm, o, name, i),
+            v => write(vm, o, name, v),
+        };
+        additive_override::write_override(vm, node, auto, AUTO_NAME, &read, &put)?;
+        if let Some(target) = additive_name(vm, node)?
+            && let Some((seq, anim_set)) = find_additive_sequence(vm, component, node, &target)?
+        {
+            write(vm, node, "AddAnimSeq", Value::Object(Some(seq)))?;
+            if let Some(mesh) = object_of(&read(vm, component, "SkeletalMesh")?) {
+                let idx = get_mesh_linkup_index(vm, anim_set, mesh)?;
+                write_int(vm, node, "AddAnimLinkupIndex", idx)?;
+            }
+        }
+    }
+    write_int(vm, node, "CachedNumDesiredBones", 0)?;
+    write(vm, node, "AnimSeqName", kept)?;
+    // Section 3 (`CAMERA`): stop ActiveCameraAnimInstance.
+    if let Some(cam) = object_of(&read(vm, node, "ActiveCameraAnimInstance")?) {
+        write(vm, cam, "bFinished", Value::Bool(true))?;
+        write(vm, cam, "MoveTrack", Value::Object(None))?;
+        write(vm, cam, "MoveInst", Value::Object(None))?;
+        write(vm, cam, "SourceAnimNode", Value::Object(None))?;
+        if path != WILLOW_SEQUENCE {
+            write(vm, cam, "bAutoReleaseWhenFinished", Value::Bool(true))?;
+        }
+        write(vm, node, "ActiveCameraAnimInstance", Value::Object(None))?;
+    }
+    Ok(())
+}
+
+/// Runs C's `AnimNodeBlendList` initialisation steps (including `SetActiveChild(ActiveChildIndex, 0.0)` when weight
+/// sum <= 1e-5).
+fn write_c(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), VmError> {
+    let list = slots(vm, node)?;
+    fix_target_weight(vm, node, list.len())?;
+    if non_additive_sum(vm, &list)? <= 1e-5 {
+        let active = int_of(&read(vm, node, "ActiveChildIndex")?);
+        set_active_child_blend_list(vm, component, node, active, 0.0)?;
+    }
+    Ok(())
+}
+
+/// Runs `ENTRY_WEIGHTS` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 6) for H node `node`.
+fn write_entry_weights(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), VmError> {
+    let Some(mesh) = opt_read(vm, component, "SkeletalMesh")?.and_then(|v| object_of(&v)) else {
+        return Ok(());
+    };
+    let mut params = elements(&read(vm, node, "AnimParameters")?, "AnimParameters")?;
+    let mut changed = false;
+    let force_local = opt_bool(vm, node, "bForceLocalSpaceBlend")?;
+    for p in params.iter_mut().skip(1) {
+        let Some(def) = object_of(&field(vm, p, "CustomAnimDef", "SlotAnimParameters")?) else {
+            continue;
+        };
+        if !truth(&read(vm, def, "BlendPerBone")?) {
+            set_field(vm, p, "PerBoneWeights", Value::array(Vec::new()), "SlotAnimParameters")?;
+            set_field(vm, p, "TransformReqBone", Value::array(Vec::new()), "SlotAnimParameters")?;
+            changed = true;
+            continue;
+        }
+        let skel = per_bone_weights::skeleton(vm, mesh)?;
+        let mut targets: Vec<(usize, f32)> = Vec::new();
+        if let Some(bbd) = opt_read(vm, def, "BoneBlendDef")?.and_then(|v| object_of(&v)) {
+            for entry in elements(&read(vm, bbd, "BoneBlends")?, "BoneBlends")? {
+                if let Value::Name(n) = field(vm, &entry, "StartBoneName", "FeatherBoneBlendData")?
+                    && n != NameId::NONE
+                    && let Some(b) = skel.bone_index(&vm.space.names.text(n))
+                {
+                    let w = per_bone_weights::clamp(float(&field(vm, &entry, "BlendWeight", "FeatherBoneBlendData")?));
+                    targets.push((b, w));
+                }
+            }
+        } else {
+            for entry in elements(&read(vm, def, "BoneNames")?, "BoneNames")? {
+                if let Value::Name(n) = entry
+                    && n != NameId::NONE
+                    && let Some(b) = skel.bone_index(&vm.space.names.text(n))
+                {
+                    targets.push((b, 1.0));
+                }
+            }
+        }
+        let w = per_bone_weights::weights(&skel, &targets);
+        let mut req = if force_local { Vec::new() } else { per_bone_weights::listed(&skel, &w, true) };
+        if !force_local {
+            per_bone_weights::parents_pass(&skel, &mut req);
+        }
+        set_field(
+            vm,
+            p,
+            "PerBoneWeights",
+            Value::array(w.into_iter().map(Value::Float).collect()),
+            "SlotAnimParameters",
+        )?;
+        set_field(
+            vm,
+            p,
+            "TransformReqBone",
+            Value::array(req.into_iter().map(Value::Byte).collect()),
+            "SlotAnimParameters",
+        )?;
+        changed = true;
+    }
+    if changed {
+        write(vm, node, "AnimParameters", Value::array(params))?;
+    }
+    Ok(())
+}
+
+/// The head of `node`'s initialisation for `component` ([`Step::Head`]): A (plus `OnInit`), B, and every
+/// implementation's steps except a slot's tail ([`write_tail`]).
 pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&Build>) -> Result<(), VmError> {
-    let (k, _) = kind(vm, node)?;
+    let (k, path) = kind(vm, node)?;
     // A.
     write(vm, node, "bRelevant", Value::Bool(false))?;
     write(vm, node, "bJustBecameRelevant", Value::Bool(false))?;
@@ -651,6 +1536,10 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
     };
     write(vm, node, "NodeTickTag", Value::Int(tag))?;
     write(vm, node, "NodeTotalWeight", Value::Float(0.0))?;
+    // Section 1 (`ON_INIT`): dispatch zero-arg `OnInit` right after base writes, before B and subclass steps.
+    if truth(&read(vm, node, "bCallScriptEventOnInit")?) {
+        crate::actors::send_event(vm, node, "OnInit", vec![])?;
+    }
     // B.
     if runs_b(k) {
         let mut list = slots(vm, node)?;
@@ -666,36 +1555,11 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
         }
     }
     match k {
-        Kind::A | Kind::B => {}
-        Kind::C => {
-            let n = slots(vm, node)?.len();
-            fix_target_weight(vm, node, n)?;
-        }
-        Kind::D => {
-            let kept = read(vm, node, "AnimSeqName")?;
-            if resets(vm, node)? {
-                write(vm, node, "AnimSeqName", Value::Name(ow_object::ids::NameId::NONE))?;
-                write(vm, node, "AnimSeq", Value::Object(None))?;
-                write_int(vm, node, "AnimLinkupIndex", -1)?;
-            }
-            // The additive override (D's corrections): the auto-name (interned only here), then the re-set. The
-            // preflight refused a lookup match, so `AddAnimSeq` is None.
-            if class_path(vm, class_of(vm, node)?) == ADDITIVE {
-                let auto = truth(&read(vm, node, "bAutoGenerateAdditiveSeqName")?);
-                // An int goes through `write_int` (its declared kind), as this module writes every index.
-                let put = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| match v {
-                    Value::Int(i) => write_int(vm, o, name, i),
-                    v => write(vm, o, name, v),
-                };
-                additive_override::write_override(vm, node, auto, AUTO_NAME, &read, &put)?;
-            }
-            write_int(vm, node, "CachedNumDesiredBones", 0)?;
-            write(vm, node, "AnimSeqName", kept)?;
-        }
+        Kind::A | Kind::B | Kind::Slot | Kind::H => {}
+        Kind::C => write_c(vm, component, node)?,
+        Kind::D => write_d(vm, component, node, &path)?,
         Kind::E => write(vm, component, "bUpdateComposeSkeletonPasses", Value::Bool(true))?,
         Kind::F | Kind::G => {
-            // F: the weight builder's two writes, after B and before the first child's weight (lane
-            // IMPL-PER-BONE-WEIGHTS); a null mesh builds nothing. F and G: the first child's weight 1.0.
             if k == Kind::F {
                 match build {
                     Some(Build::Write(w, l)) => {
@@ -714,9 +1578,379 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
                 write(vm, node, "Children", Value::array(list))?;
             }
         }
-        // A slot's step 2 (its children past the first, initialised again) is the planned steps between its head and
-        // its tail.
-        Kind::Slot | Kind::H => {}
+        Kind::AddCameraBone => {
+            if let Some(mesh) = opt_read(vm, component, "SkeletalMesh")?.and_then(|v| object_of(&v)) {
+                let mut req: Vec<u8> = Vec::new();
+                let skel = per_bone_weights::skeleton(vm, mesh)?;
+                if let Value::Name(bn) = read(vm, node, "BoneName")?
+                    && bn != NameId::NONE
+                    && let Some(idx) = skel.bone_index(&vm.space.names.text(bn))
+                {
+                    req.push(u8::try_from(idx).unwrap_or(u8::MAX));
+                    per_bone_weights::parents_pass(&skel, &mut req);
+                    if has_prop(vm, node, "CachedRefBoneCompSpaceTransform")?
+                        && let Some((inv_r, inv_t)) = inverse_ref_bone_comp_space(&skel, &req, idx)
+                    {
+                        write_bone_atom(vm, node, "CachedRefBoneCompSpaceTransform", inv_r, inv_t)?;
+                    }
+                }
+                write(vm, node, "LocalToCompReqBones", Value::array(req.into_iter().map(Value::Byte).collect()))?;
+            }
+            let mut list = slots(vm, node)?;
+            if let Some(first) = list.first_mut()
+                && float(&field(vm, first, "Weight", "AnimBlendChild")?) != 1.0
+            {
+                set_field(vm, first, "Weight", Value::Float(1.0), "AnimBlendChild")?;
+                write(vm, node, "Children", Value::array(list))?;
+            }
+        }
+        Kind::SequenceBlendBase => {
+            write_d(vm, component, node, &path)?;
+            let mut anims = elements(&read(vm, node, "Anims")?, "Anims")?;
+            let mut weight_sum = 0.0f32;
+            for entry in &mut anims {
+                let kept_name = field(vm, entry, "AnimName", "AnimBlendInfo")?;
+                let mut info = field(vm, entry, "AnimInfo", "AnimBlendInfo")?;
+                set_field(vm, &mut info, "AnimSeqName", Value::Name(NameId::NONE), "AnimInfo")?;
+                set_field(vm, &mut info, "AnimSeq", Value::Object(None), "AnimInfo")?;
+                set_field(vm, &mut info, "AnimLinkupIndex", Value::Int(-1), "AnimInfo")?;
+                set_field(vm, entry, "AnimInfo", info, "AnimBlendInfo")?;
+                set_field(vm, entry, "AnimName", kept_name, "AnimBlendInfo")?;
+                weight_sum += float(&field(vm, entry, "Weight", "AnimBlendInfo")?);
+            }
+            if weight_sum <= 1e-5
+                && let Some(first) = anims.first_mut()
+            {
+                set_field(vm, first, "Weight", Value::Float(1.0), "AnimBlendInfo")?;
+            }
+            write(vm, node, "Anims", Value::array(anims))?;
+        }
+        Kind::BlendByProperty => {
+            write_c(vm, component, node)?;
+            let mut actor = object_of(&read(vm, component, "Owner")?);
+            if truth(&read(vm, node, "bUseOwnersBase")?)
+                && let Some(a) = actor
+            {
+                actor = opt_read(vm, a, "Base")?.and_then(|v| object_of(&v));
+            }
+            if let Some(a) = actor {
+                let prop_name = match read(vm, node, "PropertyName")? {
+                    Value::Name(n) if n != NameId::NONE => Some(vm.space.names.text(n).into_owned()),
+                    _ => None,
+                };
+                let a_class = class_of(vm, a)?;
+                let has_named = prop_name.as_deref().is_some_and(|pn| vm.space.prop(a_class, pn).is_some());
+                if !has_named
+                    && (is_a(vm, a_class, "Engine.Pawn") || is_a(vm, a_class, super::pawn_meshes::WILLOW_PAWN))
+                    && let Some(w) = opt_read(vm, a, "Weapon")?.and_then(|v| object_of(&v))
+                {
+                    actor = Some(w);
+                }
+            }
+            if object_of(&read(vm, node, "CachedOwner")?) != actor {
+                write(vm, node, "bForceUpdate", Value::Bool(true))?;
+                write(vm, node, "CachedOwner", Value::Object(actor))?;
+            }
+        }
+        Kind::BlendMultiBone => {
+            let mut list = elements(&read(vm, node, "BlendTargetList")?, "BlendTargetList")?;
+            let mut src_req = elements(&read(vm, node, "SourceRequiredBones")?, "SourceRequiredBones")?;
+            let mut list_changed = false;
+            let mut src_changed = false;
+            for entry in &mut list {
+                let Value::Name(start_bone) = field(vm, entry, "InitTargetStartBone", "ChildBoneBlendInfo")? else {
+                    continue;
+                };
+                if start_bone == NameId::NONE {
+                    continue;
+                }
+                let increase = float(&field(vm, entry, "InitPerBoneIncrease", "ChildBoneBlendInfo")?);
+                let old_bone = match field(vm, entry, "OldStartBone", "ChildBoneBlendInfo")? {
+                    Value::Name(n) => n,
+                    _ => NameId::NONE,
+                };
+                let old_inc = float(&field(vm, entry, "OldBoneIncrease", "ChildBoneBlendInfo")?);
+                let tgt_req_empty =
+                    elements(&field(vm, entry, "TargetRequiredBones", "ChildBoneBlendInfo")?, "TargetRequiredBones")?
+                        .is_empty();
+                if old_bone == start_bone && old_inc == increase && !tgt_req_empty && !src_req.is_empty() {
+                    continue;
+                }
+                set_field(vm, entry, "OldStartBone", Value::Name(start_bone), "ChildBoneBlendInfo")?;
+                set_field(vm, entry, "InitTargetStartBone", Value::Name(start_bone), "ChildBoneBlendInfo")?;
+                set_field(vm, entry, "OldBoneIncrease", Value::Float(increase), "ChildBoneBlendInfo")?;
+                set_field(vm, entry, "InitPerBoneIncrease", Value::Float(increase), "ChildBoneBlendInfo")?;
+                list_changed = true;
+                if let Some(mesh) = opt_read(vm, component, "SkeletalMesh")?.and_then(|v| object_of(&v)) {
+                    let skel = per_bone_weights::skeleton(vm, mesh)?;
+                    if let Some(start_idx) = skel.bone_index(&vm.space.names.text(start_bone)) {
+                        let n = skel.len();
+                        let mut weights = vec![0.0f32; n];
+                        weights[start_idx] = increase;
+                        for b in 0..n {
+                            if b != start_idx {
+                                let pw = skel.bones[b].parent.map(|p| weights[p]).unwrap_or(0.0);
+                                weights[b] = if pw != 0.0 { (pw + increase).min(1.0) } else { 0.0 };
+                            }
+                        }
+                        let mut tgt_req = Vec::new();
+                        let mut new_src_req = Vec::new();
+                        for (b, &w) in weights.iter().enumerate() {
+                            let byte = Value::Byte(u8::try_from(b).unwrap_or(u8::MAX));
+                            if w > 1e-5 {
+                                tgt_req.push(byte);
+                            } else if w <= per_bone_weights::PARTIAL {
+                                new_src_req.push(byte);
+                            }
+                        }
+                        set_field(
+                            vm,
+                            entry,
+                            "TargetPerBoneWeight",
+                            Value::array(weights.into_iter().map(Value::Float).collect()),
+                            "ChildBoneBlendInfo",
+                        )?;
+                        set_field(vm, entry, "TargetRequiredBones", Value::array(tgt_req), "ChildBoneBlendInfo")?;
+                        src_req = new_src_req;
+                        src_changed = true;
+                    }
+                }
+            }
+            if list_changed {
+                write(vm, node, "BlendTargetList", Value::array(list))?;
+            }
+            if src_changed {
+                write(vm, node, "SourceRequiredBones", Value::array(src_req))?;
+            }
+        }
+        Kind::Random => {
+            write_c(vm, component, node)?;
+            let n = slots(vm, node)?.len();
+            let mut info = elements(&read(vm, node, "RandomInfo")?, "RandomInfo")?;
+            if info.len() != n {
+                let default_entry = array_struct_defaults(vm, node, "RandomInfo")?;
+                info.resize(n, default_entry);
+                write(vm, node, "RandomInfo", Value::array(info))?;
+            }
+            // Preflight verified the early-return condition holds (active child playing or still-frame).
+        }
+        Kind::Synch => {
+            let ch = slots(vm, node)?;
+            if let Some(root0) = ch.first().and_then(|s| field(vm, s, "Anim", "AnimBlendChild").ok()).and_then(|v| object_of(&v)) {
+                let seqs = collect_sequences(vm, root0)?;
+                let mut groups = elements(&read(vm, node, "Groups")?, "Groups")?;
+                for g in &mut groups {
+                    let gname = match field(vm, g, "GroupName", "SynchGroup")? {
+                        Value::Name(n) => n,
+                        _ => NameId::NONE,
+                    };
+                    let mut matched: Vec<ObjRef> = Vec::new();
+                    if gname != NameId::NONE {
+                        for &s in &seqs {
+                            if let Some(Value::Name(sn)) = opt_read(vm, s, "SynchGroupName")?
+                                && sn == gname
+                            {
+                                matched.push(s);
+                            }
+                        }
+                    }
+                    let mut best_w = 0.0f32;
+                    let mut master: Option<ObjRef> = None;
+                    for &s in &matched {
+                        if opt_bool(vm, s, "bForceAlwaysSlave")? {
+                            continue;
+                        }
+                        let w = opt_float(vm, s, "NodeTotalWeight")?;
+                        if w > 0.0 && w >= best_w {
+                            best_w = w;
+                            master = Some(s);
+                        }
+                    }
+                    set_field(
+                        vm,
+                        g,
+                        "SeqNodes",
+                        Value::array(matched.into_iter().map(|s| Value::Object(Some(s))).collect()),
+                        "SynchGroup",
+                    )?;
+                    set_field(vm, g, "MasterNode", Value::Object(master), "SynchGroup")?;
+                }
+                write(vm, node, "Groups", Value::array(groups))?;
+            }
+        }
+        Kind::MultiBlendPerBone => {
+            let owner = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v));
+            if object_of(&read(vm, node, "PawnOwner")?) != owner {
+                let pawn_owner = owner.filter(|&o| {
+                    class_of(vm, o).is_ok_and(|c| {
+                        is_a(vm, c, "Engine.Pawn") || is_a(vm, c, super::pawn_meshes::WILLOW_PAWN)
+                    })
+                });
+                write(vm, node, "PawnOwner", Value::Object(pawn_owner))?;
+            }
+            let n = slots(vm, node)?.len();
+            let mut masks = elements(&read(vm, node, "MaskList")?, "MaskList")?;
+            if masks.len() + 1 != n {
+                let def = array_struct_defaults(vm, node, "MaskList")?;
+                masks = vec![def; n.saturating_sub(1)];
+            }
+            let mesh = opt_read(vm, component, "SkeletalMesh")?.and_then(|v| object_of(&v));
+            let mesh_space = byte_of(&read(vm, node, "RotationBlendType")?) == 1;
+            for mask in &mut masks {
+                let mut w_vals: Vec<Value> = Vec::new();
+                let mut req_vals: Vec<Value> = Vec::new();
+                if let Some(m) = mesh {
+                    let skel = per_bone_weights::skeleton(vm, m)?;
+                    let bone_count = skel.len();
+                    let mut deltas = vec![0.0f32; bone_count];
+                    for br in elements(&field(vm, mask, "BranchList", "PerBoneMaskInfo")?, "BranchList")? {
+                        if let Value::Name(bn) = field(vm, &br, "BoneName", "BranchInfo")?
+                            && bn != NameId::NONE
+                            && let Some(idx) = skel.bone_index(&vm.space.names.text(bn))
+                        {
+                            deltas[idx] += float(&field(vm, &br, "PerBoneWeightIncrease", "BranchInfo")?);
+                        }
+                    }
+                    let mut weights = vec![0.0f32; bone_count];
+                    for b in 0..bone_count {
+                        let pw = skel.bones[b].parent.map(|p| weights[p]).unwrap_or(0.0);
+                        weights[b] = per_bone_weights::clamp(pw + deltas[b]);
+                    }
+                    if mesh_space {
+                        let mut req = per_bone_weights::listed(&skel, &weights, true);
+                        per_bone_weights::parents_pass(&skel, &mut req);
+                        req_vals = req.into_iter().map(Value::Byte).collect();
+                    }
+                    w_vals = weights.into_iter().map(Value::Float).collect();
+                }
+                set_field(vm, mask, "PerBoneWeights", Value::array(w_vals), "PerBoneMaskInfo")?;
+                set_field(vm, mask, "TransformReqBone", Value::array(req_vals), "PerBoneMaskInfo")?;
+                // Resolve WeightRuleList entries via component's anim node lookup.
+                let mut rules = elements(&field(vm, mask, "WeightRuleList", "PerBoneMaskInfo")?, "WeightRuleList")?;
+                for rule in &mut rules {
+                    for side in ["FirstNode", "SecondNode"] {
+                        let mut nr = field(vm, rule, side, "WeightRule")?;
+                        let found = match field(vm, &nr, "NodeName", "WeightNodeRule")? {
+                            Value::Name(nn) if nn != NameId::NONE => find_anim_node_local(vm, component, nn)?,
+                            _ => None,
+                        };
+                        let slot_found = found.filter(|&o| {
+                            class_of(vm, o).is_ok_and(|c| is_a(vm, c, "Engine.AnimNodeSlot"))
+                        });
+                        set_field(vm, &mut nr, "CachedNode", Value::Object(found), "WeightNodeRule")?;
+                        set_field(vm, &mut nr, "CachedSlotNode", Value::Object(slot_found), "WeightNodeRule")?;
+                        set_field(vm, rule, side, nr, "WeightRule")?;
+                    }
+                }
+                set_field(vm, mask, "WeightRuleList", Value::array(rules), "PerBoneMaskInfo")?;
+            }
+            write(vm, node, "MaskList", Value::array(masks))?;
+        }
+        Kind::BlendByAimState => {
+            write_c(vm, component, node)?;
+            let blend_time = float(&read(vm, node, "BlendTime")?);
+            let aim = match object_of(&read(vm, component, "Owner")?) {
+                Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN) => {
+                    opt_bool(vm, o, "bShouldUseAimAtActor")?
+                }
+                _ => false,
+            };
+            set_active_child_blend_list(vm, component, node, i32::from(aim), blend_time)?;
+            write(vm, node, "bCurrentAimAtTarget", Value::Bool(aim))?;
+        }
+        Kind::BlendSwitch => {
+            write_c(vm, component, node)?;
+            if let Value::Name(def_sw) = read(vm, node, "DefaultSwitch")?
+                && def_sw != NameId::NONE
+            {
+                let switches = elements(&read(vm, node, "ChildSwitches")?, "ChildSwitches")?;
+                let found = switches.iter().position(|v| matches!(v, Value::Name(n) if *n == def_sw));
+                if let Some(idx) = found {
+                    write(vm, node, "CurrentSwitch", Value::Name(def_sw))?;
+                    let blend_time = float(&read(vm, node, "BlendTime")?);
+                    set_active_child_blend_list(vm, component, node, i32::try_from(idx).unwrap_or(0), blend_time)?;
+                }
+            }
+        }
+        Kind::BlendTurning => {
+            write_c(vm, component, node)?;
+            if let Some(o) = object_of(&read(vm, component, "Owner")?)
+                && let Some(rot) = opt_read(vm, o, "Rotation")?
+                && let Ok(yaw) = field(vm, &rot, "Yaw", "Rotator")
+            {
+                write_int(vm, node, "PrevAngle", int_of(&yaw))?;
+            }
+        }
+        Kind::Simple => {
+            let additive = truth(&read(vm, node, "bAdditive")?);
+            let mirror = truth(&read(vm, node, "bMirror")?);
+            opt_write(vm, node, "Child2WeightTarget", Value::Float(0.0))?;
+            opt_write(vm, node, "Child2Weight", Value::Float(0.0))?;
+            opt_write(vm, node, "BlendTimeToGo", Value::Float(0.0))?;
+            let mut list = slots(vm, node)?;
+            if let Some(s0) = list.get_mut(0) {
+                set_field(vm, s0, "Weight", Value::Float(1.0), "AnimBlendChild")?;
+            }
+            if let Some(s1) = list.get_mut(1) {
+                set_field(vm, s1, "Weight", Value::Float(0.0), "AnimBlendChild")?;
+            }
+            if !list.is_empty() {
+                write(vm, node, "Children", Value::array(list))?;
+            }
+            write(vm, node, "SeqNode", Value::Object(None))?;
+            let mut cur = node;
+            let mut seen = DetSet::new();
+            while seen.insert(cur) {
+                let mut ch = slots(vm, cur)?;
+                let Some(last) = ch.last_mut() else { break };
+                let Some(child) = object_of(&field(vm, last, "Anim", "AnimBlendChild")?) else { break };
+                if !resident(vm, child)? {
+                    break;
+                }
+                let child_class = class_of(vm, child)?;
+                if is_a(vm, child_class, "Engine.AnimNodeSequence") {
+                    write(vm, node, "SeqNode", Value::Object(Some(child)))?;
+                    let _ = set_field(vm, last, "bMirrorSkeleton", Value::Bool(mirror), "AnimBlendChild");
+                    set_field(vm, last, "bIsAdditive", Value::Bool(additive), "AnimBlendChild")?;
+                    write(vm, cur, "Children", Value::array(ch))?;
+                    break;
+                } else if is_a(vm, child_class, "Engine.AnimNodeBlendBase") {
+                    cur = child;
+                } else {
+                    break;
+                }
+            }
+            let player_val = if let Some(owner) = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v))
+                && owner_implements_simple_anim_player(vm, owner)?
+            {
+                let class = class_of(vm, node)?;
+                let is_iface = vm
+                    .space
+                    .prop(class, "CachedAnimPlayer")
+                    .and_then(|p| vm.space.classes.decl(p))
+                    .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }));
+                if is_iface { Value::Interface(Some(owner)) } else { Value::Object(Some(owner)) }
+            } else {
+                let class = class_of(vm, node)?;
+                let is_iface = vm
+                    .space
+                    .prop(class, "CachedAnimPlayer")
+                    .and_then(|p| vm.space.classes.decl(p))
+                    .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }));
+                if is_iface { Value::Interface(None) } else { Value::Object(None) }
+            };
+            write(vm, node, "CachedAnimPlayer", player_val)?;
+        }
+        Kind::StaggerBlend => {
+            let mut list = slots(vm, node)?;
+            if list.len() >= 3 {
+                let m_def = truth(&read(vm, node, "bMirrorStaggerDef")?);
+                let m_alt = truth(&read(vm, node, "bMirrorStaggerAlt")?);
+                set_field(vm, &mut list[1], "bMirrorSkeleton", Value::Bool(m_def), "AnimBlendChild")?;
+                set_field(vm, &mut list[2], "bMirrorSkeleton", Value::Bool(m_alt), "AnimBlendChild")?;
+                write(vm, node, "Children", Value::array(list))?;
+            }
+        }
     }
     Ok(())
 }
@@ -733,7 +1967,12 @@ pub fn write_tail(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), Vm
             let w = first_weight(vm, &list)?;
             if let Some(first) = list.first_mut() {
                 set_field(vm, first, "Weight", Value::Float(w), "AnimBlendChild")?;
-                write(vm, node, "Children", Value::array(list))?;
+                write(vm, node, "Children", Value::array(list.clone()))?;
+            }
+            // Section 5.2 (`set_active_child`): when non-additive weights sum to <= 1e-5, call SetTargetAnim.
+            if non_additive_sum(vm, &list)? <= 1e-5 {
+                let target = opt_int(vm, node, "TargetChildIndex")?;
+                set_target_anim_slot(vm, component, node, target, 0.0)?;
             }
             write(vm, node, "SynchNode", Value::Object(None))?;
             if k == Kind::H {
@@ -741,11 +1980,13 @@ pub fn write_tail(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), Vm
                 if params.len() != n {
                     let zero = parameters_element(vm, node)?;
                     write(vm, node, "AnimParameters", Value::array(vec![zero; n]))?;
+                } else {
+                    // Section 6 (`ENTRY_WEIGHTS`): rebuild per-bone weights for entries >= 1 with CustomAnimDef.
+                    write_entry_weights(vm, component, node)?;
                 }
                 if let Some(owner) = object_of(&read(vm, component, "Owner")?)
                     && owner_implements(vm, owner)?
                 {
-                    // The preflight answered the test (rule 7); a settled no leaves `SMI` as it is.
                     let class = class_of(vm, node)?;
                     let interface = vm
                         .space

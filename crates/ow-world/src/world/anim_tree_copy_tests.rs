@@ -842,10 +842,9 @@ impl Drop for DirGuard {
 // ---- The per-node initialisation (NATIVE_ANIM_NODE_INIT.md section 2; lane IMPL-ANIM-NODE-INIT) -------------------
 
 use crate::world::anim_node_init::{
-    ADDITIVE_AUTO_NAME_ISSUING, ADDITIVE_LINKUP, ADDITIVE_NOT_LOADED, CAMERA, ENTRY_WEIGHTS, ON_INIT,
-    OWNER_INTERFACE_NO_KEY, OWNER_INTERFACE_NOT_LOADED, OWNER_RECORD,
-    RECORD as INIT_RECORD, SEQUENCE_CHANGE, SPECIAL_MOVE_INTERFACE, answer_owner_for_tests, owner_not_decoded,
-    owner_not_resolved, owner_target_missing, set_active_child, unknown_class,
+    ADDITIVE_NOT_LOADED, OWNER_INTERFACE_NO_KEY, OWNER_INTERFACE_NOT_LOADED, OWNER_RECORD, RANDOM_REPICK,
+    RECORD as INIT_RECORD, RECORD_GAPS as INIT_RECORD_GAPS, SPECIAL_MOVE_INTERFACE, answer_owner_for_tests, kind_of,
+    owner_not_decoded, owner_not_resolved, owner_target_missing, unknown_class,
 };
 
 /// The copy of template node `n` on `comp`'s instance (by name, in the component's tick list).
@@ -921,18 +920,21 @@ fn a_and_b_write_their_fields() {
     assert_eq!(slot_field(&x, c, 1, "AdditiveWeightScale"), Value::Float(0.5));
 }
 
-/// Refusal 1: a node with `bCallScriptEventOnInit` set.
+/// `NATIVE_ANIM_NODE_INIT_GAPS.md` section 1: a node with `bCallScriptEventOnInit` set dispatches `OnInit` right after
+/// base writes (and is a clean no-op when `OnInit` is not declared on the class).
 #[test]
 fn a_node_with_the_on_init_event_is_refused() {
     let mut x = Fx::new();
     let n = x.obj(NODE);
     let (t, comp) = with_node(&mut x, n);
     x.set(n, "bCallScriptEventOnInit", Value::Bool(true));
-    init_refused(refused_clean(&mut x, comp, t.root), ON_INIT);
+    instance(&mut x.vm, comp, t.root).unwrap();
+    let c = copy_of(&x, comp, n);
+    assert_eq!(x.get(c, "bRelevant"), Value::Bool(false));
 }
 
-/// C: `TargetWeight` rebuilt to one entry per child, the first 1.0; refusal 3 when the non-additive weights sum to
-/// at most 1e-5 (an additive slot does not count).
+/// C: `TargetWeight` rebuilt to one entry per child, the first 1.0; when non-additive weights sum to at most 1e-5,
+/// `SetActiveChild(ActiveChildIndex, 0.0)` sets the active child's weight and `TargetWeight` to 1.0.
 #[test]
 fn c_rebuilds_its_target_weights_and_refuses_a_zero_sum() {
     let mut x = Fx::new();
@@ -945,12 +947,19 @@ fn c_rebuilds_its_target_weights_and_refuses_a_zero_sum() {
     let mut x = Fx::new();
     let n = x.obj("Engine.AnimNodeBlendBySpeed");
     let (t, comp) = with_node(&mut x, n);
+    x.set(n, "ActiveChildIndex", Value::Int(1));
     slots_of(&mut x, n, &[(None, 1.0, true, 1.0), (None, 0.0, false, 1.0)]);
-    init_refused(refused_clean(&mut x, comp, t.root), &set_active_child("Engine.AnimNodeBlendBySpeed"));
+    instance(&mut x.vm, comp, t.root).unwrap();
+    let c = copy_of(&x, comp, n);
+    assert_eq!(x.get(c, "TargetWeight"), Value::array(vec![Value::Float(0.0), Value::Float(1.0)]));
+    assert_eq!(slot_field(&x, c, 0, "Weight"), Value::Float(0.0));
+    assert_eq!(slot_field(&x, c, 1, "Weight"), Value::Float(1.0));
+    assert_eq!(x.get(c, "ActiveChildIndex"), Value::Int(1));
 }
 
-/// D: the name kept, the sequence unset, the linkup index -1, the bone count 0; with notifies issuing, the set-anim
-/// does nothing. Refusal 2 for a set sequence (notifies clear) and for a camera animation.
+/// D: the name kept, the sequence unset, the linkup index -1, the bone count 0; with notifies issuing under a name,
+/// set-anim does nothing; a pre-populated `AnimSeq` is cleared cleanly (section 2), and a malformed camera instance
+/// without `bFinished` refuses with `VmError::Script` write-free.
 #[test]
 fn d_keeps_its_name_and_unbinds_its_sequence() {
     let mut x = Fx::new();
@@ -977,14 +986,16 @@ fn d_keeps_its_name_and_unbinds_its_sequence() {
     instance(&mut x.vm, comp, t.root).unwrap();
     let c = copy_of(&x, comp, n);
     assert_eq!((x.get(c, "AnimSeq"), x.get(c, "AnimLinkupIndex")), (Value::Object(Some(seq)), Value::Int(4)));
-    for (what, f) in [(SEQUENCE_CHANGE, "AnimSeq"), (CAMERA, "ActiveCameraAnimInstance")] {
-        let mut x = Fx::new();
-        let n = x.obj(SEQUENCE);
-        let other = x.obj(NODE);
-        let (t, comp) = with_node(&mut x, n);
-        x.set(n, f, Value::Object(Some(other)));
-        init_refused(refused_clean(&mut x, comp, t.root), what);
-    }
+    // Pre-populated `AnimSeq` (not issuing notifies) clears cleanly to None / -1.
+    let mut x = Fx::new();
+    let n = x.obj(SEQUENCE);
+    let seq = x.obj("Engine.AnimSequence");
+    let (t, comp) = with_node(&mut x, n);
+    x.set(n, "AnimSeq", Value::Object(Some(seq)));
+    x.set(n, "AnimLinkupIndex", Value::Int(2));
+    instance(&mut x.vm, comp, t.root).unwrap();
+    let c = copy_of(&x, comp, n);
+    assert_eq!((x.get(c, "AnimSeq"), x.get(c, "AnimLinkupIndex")), (Value::Object(None), Value::Int(-1)));
 }
 
 /// The additive class (lane ANIM-NODE-INIT-D-CORRECTIONS).
@@ -1004,8 +1015,8 @@ fn anim_set(x: &mut Fx, names: &[&str]) -> ObjRef {
     set
 }
 
-/// D's correction (b), the notifies guard (#747): issuing notifies with `AnimSeqName` None still resets (the linkup
-/// index -1); with a set sequence that is the sequence-change refusal, not a skip.
+/// D's correction (b), the notifies guard (#747) + section 2: issuing notifies with `AnimSeqName` None still resets
+/// (clearing `AnimSeq` to None and `AnimLinkupIndex` to -1).
 #[test]
 fn d_issuing_notifies_with_no_name_still_resets() {
     let mut x = Fx::new();
@@ -1018,11 +1029,14 @@ fn d_issuing_notifies_with_no_name_still_resets() {
     assert_eq!((x.get(c, "AnimLinkupIndex"), x.get(c, "AnimSeq")), (Value::Int(-1), Value::Object(None)));
     let mut x = Fx::new();
     let n = x.obj(SEQUENCE);
-    let seq = x.obj(NODE);
+    let seq = x.obj("Engine.AnimSequence");
     let (t, comp) = with_node(&mut x, n);
     x.set(n, "bIsIssuingNotifies", Value::Bool(true));
     x.set(n, "AnimSeq", Value::Object(Some(seq)));
-    init_refused(refused_clean(&mut x, comp, t.root), SEQUENCE_CHANGE);
+    x.set(n, "AnimLinkupIndex", Value::Int(4));
+    instance(&mut x.vm, comp, t.root).unwrap();
+    let c = copy_of(&x, comp, n);
+    assert_eq!((x.get(c, "AnimLinkupIndex"), x.get(c, "AnimSeq")), (Value::Int(-1), Value::Object(None)));
 }
 
 /// D's correction (a), the additive override (#747): with the auto-name flag, `AddAnimSeqName` := `Add_None`, interned
@@ -1062,9 +1076,9 @@ fn d_additive_override_runs_at_init() {
     assert_eq!((x.get(c, "AddAnimSeqName"), x.get(c, "AddAnimLinkupIndex")), (idle, Value::Int(-1)));
 }
 
-/// The additive override's refusals: a lookup match by name (the link-up is not read; the name table folds case at
-/// intern, so this is one name, not a case test), with nothing written or interned; the auto-name while issuing
-/// notifies under a name.
+/// `NATIVE_ANIM_NODE_INIT_GAPS.md` section 4: a matched additive sequence with no skeleton source refuses with the
+/// skeletal layer's `LayerAbsent` write-free; with no mesh there is no lookup; auto-name while issuing notifies under
+/// a name preserves base `AnimSeqName`/`AnimSeq`/`AnimLinkupIndex` and writes `AddAnimSeqName = Add_None`.
 #[test]
 fn d_additive_override_refusals() {
     let mut x = Fx::new();
@@ -1076,7 +1090,8 @@ fn d_additive_override_refusals() {
     let set = anim_set(&mut x, &["add_idle"]);
     x.set(comp, "SkeletalMesh", Value::Object(Some(mesh)));
     x.set(comp, "AnimSets", Fx::objects(&[set]));
-    init_refused(refused_clean(&mut x, comp, t.root), ADDITIVE_LINKUP);
+    let e = not_yet(refused_clean(&mut x, comp, t.root));
+    assert_eq!(e.missing, Missing::LayerAbsent(crate::world::body_composition::MESH_LAYER));
     // The same set with no mesh: no lookup.
     let mut x = Fx::new();
     let n = x.obj(ADDITIVE_SEQUENCE);
@@ -1086,15 +1101,25 @@ fn d_additive_override_refusals() {
     let set = anim_set(&mut x, &["ADD_Idle"]);
     x.set(comp, "AnimSets", Fx::objects(&[set]));
     instance(&mut x.vm, comp, t.root).unwrap();
-    // The auto-name while issuing notifies under a name.
+    // The auto-name while issuing notifies under a name: base preserved, AddAnimSeqName becomes Add_None.
     let mut x = Fx::new();
     let walk = Value::Name(x.vm.space.names.intern("Walk"));
     let n = x.obj(ADDITIVE_SEQUENCE);
+    let seq = x.obj("Engine.AnimSequence");
     let (t, comp) = with_node(&mut x, n);
     x.set(n, "bAutoGenerateAdditiveSeqName", Value::Bool(true));
     x.set(n, "bIsIssuingNotifies", Value::Bool(true));
-    x.set(n, "AnimSeqName", walk);
-    init_refused(refused_clean(&mut x, comp, t.root), ADDITIVE_AUTO_NAME_ISSUING);
+    x.set(n, "AnimSeqName", walk.clone());
+    x.set(n, "AnimSeq", Value::Object(Some(seq)));
+    x.set(n, "AnimLinkupIndex", Value::Int(7));
+    instance(&mut x.vm, comp, t.root).unwrap();
+    let c = copy_of(&x, comp, n);
+    let add_none = x.vm.space.names.find("Add_None").expect("interned");
+    assert_eq!(x.get(c, "AnimSeqName"), walk);
+    assert_eq!(x.get(c, "AnimSeq"), Value::Object(Some(seq)));
+    assert_eq!(x.get(c, "AnimLinkupIndex"), Value::Int(7));
+    assert_eq!(x.get(c, "AddAnimSeqName"), Value::Name(add_none));
+    assert_eq!((x.get(c, "AddAnimSeq"), x.get(c, "AddAnimLinkupIndex")), (Value::Object(None), Value::Int(-1)));
 }
 
 /// Review r1 of #752, item 1: an `AddAnimSeqName` declared an int is a script error in the preflight, with the
@@ -1148,7 +1173,7 @@ fn d_additive_lookup_not_loaded_order_and_no_name() {
         x.set(comp, "AnimSets", Fx::objects(&[lazy, matching]));
         let e = not_yet(refused_clean(&mut x, comp, t.root));
         if link_up {
-            assert_eq!(&*e.what, ADDITIVE_LINKUP, "default order");
+            assert_eq!(e.missing, Missing::LayerAbsent(crate::world::body_composition::MESH_LAYER), "default order");
         } else {
             assert!(e.what.starts_with(ADDITIVE_NOT_LOADED), "reversed: {}", e.what);
         }
@@ -1305,7 +1330,24 @@ fn h_refuses_an_entry_weight_build() {
     set_field(&x.vm, &mut entry, "CustomAnimDef", Value::Object(Some(def)), "t").unwrap();
     let plain = x.vm.space.classes.struct_defaults(ty).unwrap();
     x.set(n, "AnimParameters", Value::array(vec![plain, entry]));
-    init_refused(refused_clean(&mut x, comp, t.root), ENTRY_WEIGHTS);
+    // With SkeletalMesh == None, section 6 precondition skips entry weight build cleanly.
+    instance(&mut x.vm, comp, t.root).unwrap();
+    // With SkeletalMesh set and no skeleton source, preflight refuses with MESH_LAYER write-free.
+    let mut x = Fx::new();
+    let (t, comp, n) = setup(&mut x);
+    let class = x.vm.space.heap.get(n).unwrap().class;
+    let p = x.vm.space.prop(class, "AnimParameters").unwrap();
+    let PropKind::Array(inner) = x.vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+    let PropKind::Struct(ty) = *inner else { panic!() };
+    let def = x.obj(NODE);
+    let mut entry = x.vm.space.classes.struct_defaults(ty).unwrap();
+    set_field(&x.vm, &mut entry, "CustomAnimDef", Value::Object(Some(def)), "t").unwrap();
+    let plain = x.vm.space.classes.struct_defaults(ty).unwrap();
+    x.set(n, "AnimParameters", Value::array(vec![plain, entry]));
+    let mesh = x.obj("Engine.SkeletalMesh");
+    x.set(comp, "SkeletalMesh", Value::Object(Some(mesh)));
+    let e = not_yet(refused_clean(&mut x, comp, t.root));
+    assert_eq!(e.missing, Missing::LayerAbsent(crate::world::body_composition::MESH_LAYER));
 }
 
 /// A root (never fix-up checked) whose exact class is not in the table refuses by name.
@@ -1363,11 +1405,30 @@ fn h_initialises_and_the_preflight_checks_a_child_off_the_tick_list() {
         .expect("h1's copy");
     assert_eq!(x.get(copy, "SkelComponent"), Value::Object(Some(comp)), "H's step 2 call");
     assert_eq!(x.get(copy, "bRelevant"), Value::Bool(false), "initialised by H's step 2 only");
+    // Off-tick-list child with bCallScriptEventOnInit dispatches OnInit during H's step 2.
+    let called = Rc::new(std::cell::Cell::new(false));
+    let called_c = Rc::clone(&called);
     let mut x = Fx::new();
     let (t, comp, _, h1) = h_with_outside_parent(&mut x, 0);
+    let node_cls = x.vm.space.classes.by_path(NODE).unwrap();
+    let fn_decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Engine.AnimNode.OnInit").unwrap(),
+        "Test.AnimNode.OnInit()",
+    )
+    .with_owner(node_cls);
+    let fid = x.vm.declare_function(fn_decl).unwrap();
+    x.vm.declare_method(node_cls, "OnInit", None, fid).unwrap();
+    x.vm.register_native(
+        "Test.AnimNode.OnInit()",
+        Rc::new(move |_call| {
+            called_c.set(true);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
     x.set(h1, "bCallScriptEventOnInit", Value::Bool(true));
-    let n = not_yet(refused_clean(&mut x, comp, t.root));
-    assert_eq!(&*n.what, ON_INIT);
+    instance(&mut x.vm, comp, t.root).unwrap();
+    assert!(called.get(), "OnInit fired on off-tick-list child during H's step 2");
 }
 
 /// Item 1: a parent outside the tree whose tag is the component's next tag lists its child in both the preflight's and
@@ -3366,4 +3427,954 @@ fn the_lookups_refuse_a_stale_copy_s_node_or_control() {
     set_field(&x.vm, &mut l, "ControlHead", Value::Object(Some(t.k1)), "t").unwrap();
     x.set(second, "SkelControlLists", Value::array(vec![l]));
     refused(find_skel_control(&x.vm, comp, grip).unwrap_err(), FOREIGN);
+}
+
+// ---- NATIVE_ANIM_NODE_INIT_GAPS.md section 8 (lane IMPL-ANIM-NODE-INIT-GAPS) ----------------------------------------
+
+/// Section 8.1 (`ON_INIT`): `bCallScriptEventOnInit = true` dispatches `OnInit` right after base writes (before
+/// subclass writes); `bCallScriptEventOnInit = false` does not dispatch.
+#[test]
+fn gaps_on_init_dispatches_after_base_writes_only_when_enabled() {
+    use std::cell::Cell;
+    let count = Rc::new(Cell::new(0u32));
+    let saw_cleared_base = Rc::new(Cell::new(false));
+    let count_c = Rc::clone(&count);
+    let saw_c = Rc::clone(&saw_cleared_base);
+
+    let mut x = Fx::new();
+    let seq_cls = x.vm.space.classes.by_path(SEQUENCE).unwrap();
+    let wseq_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeSequence", seq_cls, &[("bAutoStart", PropKind::Bool)]);
+    let decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowAnimNodeSequence.OnInit").unwrap(),
+        "Test.WillowAnimNodeSequence.OnInit()",
+    )
+    .with_owner(wseq_cls);
+    let fid = x.vm.declare_function(decl).unwrap();
+    x.vm.declare_method(wseq_cls, "OnInit", None, fid).unwrap();
+    x.vm.register_native(
+        "Test.WillowAnimNodeSequence.OnInit()",
+        Rc::new(move |call| {
+            let receiver = call.this.expect("receiver");
+            let rel = read(call.vm, receiver, "bRelevant").unwrap();
+            let wt = read(call.vm, receiver, "NodeTotalWeight").unwrap();
+            // Base writes happened before OnInit; subclass AnimLinkupIndex reset has NOT happened yet.
+            let link = read(call.vm, receiver, "AnimLinkupIndex").unwrap();
+            if rel == Value::Bool(false) && wt == Value::Float(0.0) && link == Value::Int(5) {
+                saw_c.set(true);
+            }
+            count_c.set(count_c.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let n_on = x.obj("WillowGame.WillowAnimNodeSequence");
+    let n_off = x.obj("WillowGame.WillowAnimNodeSequence");
+    x.set(n_on, "bCallScriptEventOnInit", Value::Bool(true));
+    x.set(n_on, "bAutoStart", Value::Bool(true));
+    x.set(n_on, "bRelevant", Value::Bool(true));
+    x.set(n_on, "NodeTotalWeight", Value::Float(2.0));
+    x.set(n_on, "AnimLinkupIndex", Value::Int(5));
+    x.set(n_off, "bCallScriptEventOnInit", Value::Bool(false));
+    let comp = x.component();
+    crate::world::anim_node_init::plan(&x.vm, comp, &[n_on, n_off], None).unwrap();
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, n_on, None).unwrap();
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, n_off, None).unwrap();
+    assert_eq!(count.get(), 1, "only bCallScriptEventOnInit == true fires OnInit");
+    assert!(saw_cleared_base.get(), "OnInit ran after base A writes and before subclass D writes");
+    assert_eq!(x.get(n_on, "AnimLinkupIndex"), Value::Int(-1), "subclass D reset ran after OnInit");
+}
+
+/// Section 8.2 (`SEQUENCE_CHANGE`): `AnimNodeSequence` with a pre-populated `AnimSeq` carrying
+/// `AnimMetaData_SkelControl` empties `CachedBoneAtoms`, removes the named control from `MetaDataSkelControlList`,
+/// and clears `AnimSeq = None` / `AnimLinkupIndex = -1`.
+#[test]
+fn gaps_sequence_change_clears_cached_bones_and_removes_skel_control_metadata() {
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let seq_base = x.vm.space.classes.by_path("Engine.AnimSequence").unwrap();
+    let meta_base = class(&mut x.vm, "Engine.AnimMetaData", x.object, &[]);
+    let meta_sc = class(&mut x.vm, "Engine.AnimMetaData_SkelControl", meta_base, &[
+        ("SkelControlNameList", arr(PropKind::Name)),
+    ]);
+    let seq_sub = class(&mut x.vm, "Test.ToyMetaAnimSeq", seq_base, &[("MetaData", arr(o.clone()))]);
+    let node_base = x.vm.space.classes.by_path(SEQUENCE).unwrap();
+    let anim_info_st = strukt(&mut x.vm, "Engine.AnimNodeSequenceBlendBase.AnimInfo", &[
+        ("AnimSeqName", PropKind::Name),
+        ("AnimSeq", o.clone()),
+        ("AnimLinkupIndex", PropKind::Int),
+    ]);
+    let blend_info_st = strukt(&mut x.vm, "Engine.AnimNodeSequenceBlendBase.AnimBlendInfo", &[
+        ("AnimName", PropKind::Name),
+        ("Weight", PropKind::Float),
+        ("AnimInfo", PropKind::Struct(anim_info_st)),
+    ]);
+    let node_sub = class(&mut x.vm, "Engine.AnimNodeSequenceBlendBase", node_base, &[
+        ("CachedBoneAtoms", arr(PropKind::Int)),
+        ("MetaDataSkelControlList", arr(o.clone())),
+        ("Anims", arr(PropKind::Struct(blend_info_st))),
+    ]);
+    let grip_name = x.vm.space.names.intern("GripCtrl");
+    let keep_name = x.vm.space.names.intern("KeepCtrl");
+    let ctrl_cls = x.vm.space.classes.by_path("Engine.SkelControlBase").unwrap();
+    let grip = x.vm.space.alloc(ctrl_cls, "Grip", None, Origin::Runtime).unwrap();
+    let keep = x.vm.space.alloc(ctrl_cls, "Keep", None, Origin::Runtime).unwrap();
+    x.set(grip, "ControlName", Value::Name(grip_name));
+    x.set(keep, "ControlName", Value::Name(keep_name));
+
+    let md = x.vm.space.alloc(meta_sc, "MD_Grip", None, Origin::Runtime).unwrap();
+    x.set(md, "SkelControlNameList", Value::array(vec![Value::Name(grip_name)]));
+    let old_seq = x.vm.space.alloc(seq_sub, "OldSeq", None, Origin::Runtime).unwrap();
+    x.set(old_seq, "MetaData", Value::array(vec![Value::Object(Some(md))]));
+
+    let n = x.vm.space.alloc(node_sub, "SeqNode", None, Origin::Runtime).unwrap();
+    x.set(n, "AnimSeq", Value::Object(Some(old_seq)));
+    x.set(n, "AnimLinkupIndex", Value::Int(3));
+    x.set(n, "CachedBoneAtoms", Value::array(vec![Value::Int(1), Value::Int(2)]));
+    x.set(n, "MetaDataSkelControlList", Value::array(vec![Value::Object(Some(grip)), Value::Object(Some(keep))]));
+
+    let comp = x.component();
+    let root = x.obj(TREE);
+    let mut head = x.vm.space.classes.struct_defaults(x.list_head).unwrap();
+    set_field(&x.vm, &mut head, "ControlHead", Value::Object(Some(grip)), "h").unwrap();
+    x.set(root, "SkelControlLists", Value::array(vec![head]));
+    x.set(comp, "Animations", Value::Object(Some(root)));
+
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, n, None).unwrap();
+    assert_eq!(x.get(n, "AnimSeq"), Value::Object(None));
+    assert_eq!(x.get(n, "AnimLinkupIndex"), Value::Int(-1));
+    assert_eq!(x.get(n, "CachedBoneAtoms"), Value::array(Vec::new()));
+    assert_eq!(x.get(n, "MetaDataSkelControlList"), Value::array(vec![Value::Object(Some(keep))]));
+}
+
+/// Section 8.3 (`CAMERA`): stopping `ActiveCameraAnimInstance` on base `AnimNodeSequence` vs `WillowAnimNodeSequence`.
+#[test]
+fn gaps_camera_stop_base_vs_willow_sequence() {
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let cam_cls = class(&mut x.vm, "Engine.CameraAnimInst", x.object, &[
+        ("bFinished", PropKind::Bool),
+        ("MoveTrack", o.clone()),
+        ("MoveInst", o.clone()),
+        ("SourceAnimNode", o.clone()),
+        ("bAutoReleaseWhenFinished", PropKind::Bool),
+    ]);
+    let seq_base = x.vm.space.classes.by_path(SEQUENCE).unwrap();
+    let wseq_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeSequence", seq_base, &[]);
+    let marker = x.obj(NODE);
+
+    for (cls_path, want_auto_release) in [(SEQUENCE, true), ("WillowGame.WillowAnimNodeSequence", false)] {
+        let cam = x.vm.space.alloc(cam_cls, "CamInst", None, Origin::Runtime).unwrap();
+        x.set(cam, "MoveTrack", Value::Object(Some(marker)));
+        x.set(cam, "MoveInst", Value::Object(Some(marker)));
+        x.set(cam, "SourceAnimNode", Value::Object(Some(marker)));
+        let n = if cls_path == SEQUENCE {
+            x.obj(SEQUENCE)
+        } else {
+            x.vm.space.alloc(wseq_cls, "WSeq", None, Origin::Runtime).unwrap()
+        };
+        let comp = x.component();
+        x.set(n, "ActiveCameraAnimInstance", Value::Object(Some(cam)));
+        crate::world::anim_node_init::plan(&x.vm, comp, &[n], None).unwrap();
+        crate::world::anim_node_init::write_head(&mut x.vm, comp, n, None).unwrap();
+        assert_eq!(x.get(n, "ActiveCameraAnimInstance"), Value::Object(None), "{cls_path}");
+        assert_eq!(x.get(cam, "bFinished"), Value::Bool(true), "{cls_path}");
+        assert_eq!(x.get(cam, "MoveTrack"), Value::Object(None), "{cls_path}");
+        assert_eq!(x.get(cam, "MoveInst"), Value::Object(None), "{cls_path}");
+        assert_eq!(x.get(cam, "SourceAnimNode"), Value::Object(None), "{cls_path}");
+        assert_eq!(
+            x.get(cam, "bAutoReleaseWhenFinished"),
+            Value::Bool(want_auto_release),
+            "{cls_path}: bAutoReleaseWhenFinished"
+        );
+    }
+}
+
+/// Section 8.4 (`ADDITIVE_LINKUP`): matched additive sequence populates `AnimSet.LinkupCache`, `BoneToTrackTable`,
+/// `BoneUseAnimTranslation`, `ForceUseMeshTranslation`, writes `AddAnimLinkupIndex = 0`, and reuses index `0` on a
+/// second call with the same mesh.
+#[test]
+fn gaps_additive_mesh_linkup_and_cache_reuse() {
+    let mut x = Fx::new();
+    let linkup_st = strukt(&mut x.vm, "Engine.AnimSet.AnimSetMeshLinkup", &[
+        ("BoneToTrackTable", arr(PropKind::Int)),
+    ]);
+    let set_base = x.vm.space.classes.by_path("Engine.AnimSet").unwrap();
+    let set_full = class(&mut x.vm, "Test.FullAnimSet", set_base, &[
+        ("TrackBoneNames", arr(PropKind::Name)),
+        ("LinkupCache", arr(PropKind::Struct(linkup_st))),
+        ("BoneUseAnimTranslation", arr(PropKind::Byte { enum_: None })),
+        ("ForceUseMeshTranslation", arr(PropKind::Byte { enum_: None })),
+        ("UseTranslationBoneNames", arr(PropKind::Name)),
+        ("ForceMeshTranslationBoneNames", arr(PropKind::Name)),
+    ]);
+    let set = x.vm.space.alloc(set_full, "ToyAnimSet", None, Origin::Runtime).unwrap();
+    let seq_cls = x.vm.space.classes.by_path("Engine.AnimSequence").unwrap();
+    let seq = x.vm.space.alloc(seq_cls, "AddIdleSeq", Some(set), Origin::Runtime).unwrap();
+    let idle = x.vm.space.names.intern("ADD_Idle");
+    x.set(seq, "SequenceName", Value::Name(idle));
+    x.set(set, "Sequences", Value::array(vec![Value::Object(Some(seq))]));
+    let n_b1 = x.vm.space.names.intern("B1");
+    let n_b0 = x.vm.space.names.intern("B0");
+    let n_b3 = x.vm.space.names.intern("B3");
+    x.set(set, "TrackBoneNames", Value::array(vec![Value::Name(n_b1), Value::Name(n_b0), Value::Name(n_b3)]));
+    x.set(set, "UseTranslationBoneNames", Value::array(vec![Value::Name(n_b0)]));
+    x.set(set, "ForceMeshTranslationBoneNames", Value::array(vec![Value::Name(n_b3)]));
+
+    let mesh = x.obj("Engine.SkeletalMesh");
+    let n1 = x.obj(ADDITIVE_SEQUENCE);
+    let n2 = x.obj(ADDITIVE_SEQUENCE);
+    x.set(n1, "AddAnimSeqName", Value::Name(idle));
+    x.set(n2, "AddAnimSeqName", Value::Name(idle));
+    let t = diamond(&mut x);
+    x.children(t.c, &[Some(t.d), Some(n1), Some(n2)]);
+    x.parents(n1, &[t.c]);
+    x.parents(n2, &[t.c]);
+    let comp = x.component();
+    x.set(comp, "SkeletalMesh", Value::Object(Some(mesh)));
+    x.set(comp, "AnimSets", Fx::objects(&[set]));
+
+    // five(): [Root, Hips, Spine, Arm, Hand]
+    skeleton_for_tests(Some(five()));
+    let done = instance(&mut x.vm, comp, t.root);
+    skeleton_for_tests(None);
+    done.unwrap();
+
+    let c1 = copy_of(&x, comp, n1);
+    let c2 = copy_of(&x, comp, n2);
+    assert_eq!(x.get(c1, "AddAnimSeq"), Value::Object(Some(seq)));
+    assert_eq!(x.get(c1, "AddAnimLinkupIndex"), Value::Int(0));
+    assert_eq!(x.get(c2, "AddAnimLinkupIndex"), Value::Int(0), "second call reuses cached linkup index 0");
+    let cache = x.get(set, "LinkupCache");
+    let elems = cache.elements().unwrap();
+    assert_eq!(elems.len(), 1, "LinkupCache not duplicated on cache hit");
+    // Root->1, Hips->0, Spine->-1, Arm->2, Hand->-1
+    assert_eq!(
+        field(&x.vm, &elems[0], "BoneToTrackTable", "l").unwrap(),
+        Value::array(vec![Value::Int(1), Value::Int(0), Value::Int(-1), Value::Int(2), Value::Int(-1)])
+    );
+    assert_eq!(
+        x.get(set, "BoneUseAnimTranslation"),
+        Value::array(vec![Value::Byte(0), Value::Byte(1), Value::Byte(0)])
+    );
+    assert_eq!(
+        x.get(set, "ForceUseMeshTranslation"),
+        Value::array(vec![Value::Byte(0), Value::Byte(0), Value::Byte(1)])
+    );
+}
+
+/// Section 8.5 (`set_active_child`): `AnimNodeBlendList::SetActiveChild` calls `ReplayAnim` iff `bPlayActiveChild`,
+/// and `AnimNodeSlot::SetTargetAnim` clears `bIsPlayingCustomAnim`, rebalances `Children[0].Weight`, and fires
+/// `OnAnimEnd(child, 0.0, 0.0)` on `Owner` when an ended sequence had `bCauseActorAnimEnd = true`.
+#[test]
+fn gaps_set_active_child_and_slot_target_anim() {
+    use std::cell::Cell;
+    let replayed = Rc::new(Cell::new(0u32));
+    let ended_args: Rc<std::cell::RefCell<Vec<(ObjRef, f32, f32)>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let replayed_c = Rc::clone(&replayed);
+    let ended_c = Rc::clone(&ended_args);
+
+    let mut x = Fx::new();
+    let seq_base = x.vm.space.classes.by_path(SEQUENCE).unwrap();
+    let seq_full = class(&mut x.vm, "Test.FullSeq", seq_base, &[("bCauseActorAnimEnd", PropKind::Bool)]);
+    let replay_decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Engine.AnimNodeSequence.ReplayAnim").unwrap(),
+        "Test.AnimNodeSequence.ReplayAnim()",
+    )
+    .with_owner(seq_base);
+    let rfid = x.vm.declare_function(replay_decl).unwrap();
+    x.vm.declare_method(seq_base, "ReplayAnim", None, rfid).unwrap();
+    x.vm.register_native(
+        "Test.AnimNodeSequence.ReplayAnim()",
+        Rc::new(move |_call| {
+            replayed_c.set(replayed_c.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let blend_base = x.vm.space.classes.by_path(BLEND).unwrap();
+    let bl_cls = class(&mut x.vm, "Engine.AnimNodeBlendList", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("BlendTimeToGo", PropKind::Float),
+        ("bPlayActiveChild", PropKind::Bool),
+    ]);
+    let bl = x.vm.space.alloc(bl_cls, "BL", None, Origin::Runtime).unwrap();
+    let child_seq = x.vm.space.alloc(seq_full, "ChildSeq", None, Origin::Runtime).unwrap();
+    x.set(bl, "ActiveChildIndex", Value::Int(1));
+    x.set(bl, "bPlayActiveChild", Value::Bool(true));
+    slots_of(&mut x, bl, &[(None, 0.0, false, 1.0), (Some(child_seq), 0.0, false, 1.0)]);
+    let comp = x.component();
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, bl, None).unwrap();
+    assert_eq!(x.get(bl, "TargetWeight"), Value::array(vec![Value::Float(0.0), Value::Float(1.0)]));
+    assert_eq!(slot_field(&x, bl, 1, "Weight"), Value::Float(1.0));
+    assert_eq!(x.get(bl, "BlendTimeToGo"), Value::Float(0.0));
+    assert_eq!(replayed.get(), 1, "ReplayAnim fired because bPlayActiveChild == true");
+
+    // Slot SetTargetAnim with ended custom sequence firing OnAnimEnd on Owner.
+    let owner_cls = class(&mut x.vm, "Test.SlotOwner", x.object, &[]);
+    let o_param = PropKind::Object { class: x.object };
+    let p_seq = decl(&mut x.vm, "SeqNode", o_param);
+    let p_played = decl(&mut x.vm, "PlayedTime", PropKind::Float);
+    let p_excess = decl(&mut x.vm, "ExcessTime", PropKind::Float);
+    let end_decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Test.SlotOwner.OnAnimEnd").unwrap(),
+        "Test.SlotOwner.OnAnimEnd()",
+    )
+    .with_owner(owner_cls)
+    .with_params(vec![p_seq, p_played, p_excess]);
+    let efid = x.vm.declare_function(end_decl).unwrap();
+    x.vm.declare_method(owner_cls, "OnAnimEnd", None, efid).unwrap();
+    x.vm.register_native(
+        "Test.SlotOwner.OnAnimEnd()",
+        Rc::new(move |call| {
+            let child = object_of(call.arg(0).unwrap()).unwrap();
+            let a = match call.arg(1).unwrap() { Value::Float(f) => *f, _ => -1.0 };
+            let b = match call.arg(2).unwrap() { Value::Float(f) => *f, _ => -1.0 };
+            ended_c.borrow_mut().push((child, a, b));
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    let owner = x.vm.space.alloc(owner_cls, "PawnOwner", None, Origin::Runtime).unwrap();
+    x.set(comp, "Owner", Value::Object(Some(owner)));
+
+    let slot_base = x.vm.space.classes.by_path("Engine.AnimNodeSlot").unwrap();
+    let wslot_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeSlot", slot_base, &[
+        ("TargetChildIndex", PropKind::Int),
+        ("BlendTimeToGo", PropKind::Float),
+        ("bIsPlayingCustomAnim", PropKind::Bool),
+    ]);
+    let slot = x.vm.space.alloc(wslot_cls, "WSlot", None, Origin::Runtime).unwrap();
+    let custom_seq = x.vm.space.alloc(seq_full, "CustomSeq", None, Origin::Runtime).unwrap();
+    x.set(custom_seq, "bCauseActorAnimEnd", Value::Bool(true));
+    x.set(slot, "TargetChildIndex", Value::Int(1));
+    x.set(slot, "bIsPlayingCustomAnim", Value::Bool(true));
+    // Child 0 additive=true, child 1 weight=0.0 -> non-additive sum <= 1e-5 triggers SetTargetAnim!
+    // Force child index 0 by setting TargetChildIndex=99 (clamped to 0) while old target was 1? Use TargetChildIndex=0
+    // with child 1 having weight 0.0 -> wait: to hit `cur_w > 1e-5 || i == old_target`, make TargetChildIndex=0? No:
+    // if TargetChildIndex=0, old_target==0, so give child 1 weight 0.0 and test TargetChildIndex=0 vs old_target=1:
+    // Actually: if slot 0 is additive=true (weight 1.0) and slot 1 has weight 0.0, sum is 0.0 <= 1e-5!
+    // And if TargetChildIndex = -1 (clamps to 0) or 1? Let's set TargetChildIndex = 1? No, if TargetChildIndex = 1,
+    // ci=1, so slot 1 becomes active; if we want slot 1 to END and ci=0, set TargetChildIndex = 99 (clamps to 0),
+    // wait: old_target=99 != 1, so instead give child 1 weight 1e-6? No, 1e-6 <= 1e-5! Give child 0 additive=true,
+    // child 1 weight=0.0, TargetChildIndex=0 -> let's test BOTH: (a) TargetChildIndex=0 clears bIsPlayingCustomAnim
+    // and rebalances Children[0].Weight = 1.0; (b) child 1 with bCauseActorAnimEnd when ended.
+    slots_of(&mut x, slot, &[(None, 0.0, true, 1.0), (Some(custom_seq), 0.0, false, 1.0)]);
+    // Set TargetChildIndex = 0 (first check bIsPlayingCustomAnim cleared & Children[0].Weight = 1.0).
+    x.set(slot, "TargetChildIndex", Value::Int(0));
+    crate::world::anim_node_init::write_tail(&mut x.vm, comp, slot).unwrap();
+    assert_eq!(x.get(slot, "bIsPlayingCustomAnim"), Value::Bool(false), "TargetChildIndex=0 clears flag");
+    assert_eq!(slot_field(&x, slot, 0, "Weight"), Value::Float(1.0), "rebalanced source weight");
+
+    // Now test OnAnimEnd on an ended child (child 2 at TargetChildIndex=2 with weight 0.0; out-of-range clamp to 0).
+    let slot2 = x.vm.space.alloc(wslot_cls, "WSlot2", None, Origin::Runtime).unwrap();
+    x.set(slot2, "TargetChildIndex", Value::Int(1));
+    slots_of(&mut x, slot2, &[(None, 0.0, true, 1.0), (Some(custom_seq), 0.0, false, 1.0)]);
+    // Pass TargetChildIndex=1 -> wait: when ci=0 and old_target=1, slot 1 matches `i == old_target`!
+    // Direct test via set_target_anim_slot behavior: set TargetChildIndex = 1 and give slot 0 & slot 1 weights summing
+    // <= 1e-5 is ci=1; to have old_target=1 and ci=0 during init, make a 1-child? No, slot 1 needs i < n.
+    // Give child 1 weight = 0.0 (additive=false) and child 0 weight = 0.0, TargetChildIndex = 1 makes ci=1.
+    // Wait: during write_tail, `TargetChildIndex` is passed as `child_index`, so `ci == old_target` unless
+    // `TargetChildIndex >= n` (which clamps `ci = 0`, while `old_target >= n` won't match `i < n`).
+    // Wait: what if `cur_w > 1e-5` on an additive child (which doesn't count in `non_additive_sum`!)?!
+    // GENIUS!! Slot 1 is additive (`bIsAdditive = true`, `Weight = 0.5 > 1e-5`)! Non-additive sum is 0.0 <= 1e-5,
+    // TargetChildIndex = 0 -> ci = 0, and for i = 1: `cur_w = 0.5 > 1e-5` -> clears `bCauseActorAnimEnd` and fires OnAnimEnd!
+    x.set(slot2, "TargetChildIndex", Value::Int(0));
+    slots_of(&mut x, slot2, &[(None, 0.0, true, 1.0), (Some(custom_seq), 0.5, true, 1.0)]);
+    crate::world::anim_node_init::write_tail(&mut x.vm, comp, slot2).unwrap();
+    assert_eq!(x.get(custom_seq, "bCauseActorAnimEnd"), Value::Bool(false));
+    assert_eq!(*ended_args.borrow(), vec![(custom_seq, 0.0, 0.0)], "OnAnimEnd fired on Owner");
+}
+
+/// Section 8.6 (`ENTRY_WEIGHTS`): `AnimNodeSpecialMoveBlend` with `AnimParameters[1].CustomAnimDef` set:
+/// - `BlendPerBone = false` empties `PerBoneWeights` and `TransformReqBone`;
+/// - `BlendPerBone = true` + `BoneNames` builds branch weights `1.0` + `TransformReqBone` with parents;
+/// - `BlendPerBone = true` + `BoneBlendDef` clamps `BlendWeight` to `[0.0, 1.0]` and populates `TransformReqBone`.
+#[test]
+fn gaps_entry_weights_builds_per_bone_and_feather_weights() {
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let fb_data = strukt(&mut x.vm, "GearboxFramework.FeatherBoneBlendDefinition.FeatherBoneBlendData", &[
+        ("StartBoneName", PropKind::Name),
+        ("BlendWeight", PropKind::Float),
+    ]);
+    let fb_cls = class(&mut x.vm, "GearboxFramework.FeatherBoneBlendDefinition", x.object, &[
+        ("BoneBlends", arr(PropKind::Struct(fb_data))),
+    ]);
+    let def_cls = class(&mut x.vm, "GearboxFramework.GearboxAnimDefinition", x.object, &[
+        ("BlendPerBone", PropKind::Bool),
+        ("BoneBlendDef", o.clone()),
+        ("BoneNames", arr(PropKind::Name)),
+    ]);
+    let full_params = strukt(&mut x.vm, "GearboxFramework.AnimNodeSpecialMoveBlend.FullSlotParams", &[
+        ("CustomAnimDef", o.clone()),
+        ("PerBoneWeights", arr(PropKind::Float)),
+        ("TransformReqBone", arr(PropKind::Byte { enum_: None })),
+    ]);
+    let slot_base = x.vm.space.classes.by_path("Engine.AnimNodeSlot").unwrap();
+    let recoil_cls = class(&mut x.vm, "WillowGame.WillowAnimNode_WeaponRecoil", slot_base, &[
+        ("AnimParameters", arr(PropKind::Struct(full_params))),
+        ("SMI", o.clone()),
+        ("bForceLocalSpaceBlend", PropKind::Bool),
+    ]);
+
+    let mesh = x.obj("Engine.SkeletalMesh");
+    let comp = x.component();
+    x.set(comp, "SkeletalMesh", Value::Object(Some(mesh)));
+    let b2 = x.vm.space.names.intern("B2");
+    let b3 = x.vm.space.names.intern("B3");
+
+    // 1. BlendPerBone = false -> empties both arrays.
+    let def_off = x.vm.space.alloc(def_cls, "DefOff", None, Origin::Runtime).unwrap();
+    let mut p0 = x.vm.space.classes.struct_defaults(full_params).unwrap();
+    let mut p1 = x.vm.space.classes.struct_defaults(full_params).unwrap();
+    set_field(&x.vm, &mut p1, "CustomAnimDef", Value::Object(Some(def_off)), "p").unwrap();
+    set_field(&x.vm, &mut p1, "PerBoneWeights", Value::array(vec![Value::Float(1.0)]), "p").unwrap();
+    set_field(&x.vm, &mut p1, "TransformReqBone", Value::array(vec![Value::Byte(0)]), "p").unwrap();
+    let node = x.vm.space.alloc(recoil_cls, "Recoil", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, node, &[(None, 1.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    x.set(node, "AnimParameters", Value::array(vec![p0.clone(), p1]));
+    skeleton_for_tests(Some(five()));
+    let r = crate::world::anim_node_init::write_tail(&mut x.vm, comp, node);
+    skeleton_for_tests(None);
+    r.unwrap();
+    let after = x.get(node, "AnimParameters").elements().unwrap()[1].clone();
+    assert_eq!(field(&x.vm, &after, "PerBoneWeights", "p").unwrap(), Value::array(Vec::new()));
+    assert_eq!(field(&x.vm, &after, "TransformReqBone", "p").unwrap(), Value::array(Vec::new()));
+
+    // 2. BlendPerBone = true + BoneNames = ["B2"] (B2->B3 branch; B4 is under B1) -> [0, 0, 1, 1, 0], req = [0, 1, 2].
+    let def_bn = x.vm.space.alloc(def_cls, "DefBN", None, Origin::Runtime).unwrap();
+    x.set(def_bn, "BlendPerBone", Value::Bool(true));
+    x.set(def_bn, "BoneNames", Value::array(vec![Value::Name(b2)]));
+    let mut p1 = x.vm.space.classes.struct_defaults(full_params).unwrap();
+    set_field(&x.vm, &mut p1, "CustomAnimDef", Value::Object(Some(def_bn)), "p").unwrap();
+    x.set(node, "AnimParameters", Value::array(vec![p0.clone(), p1]));
+    skeleton_for_tests(Some(five()));
+    let r = crate::world::anim_node_init::write_tail(&mut x.vm, comp, node);
+    skeleton_for_tests(None);
+    r.unwrap();
+    let after = x.get(node, "AnimParameters").elements().unwrap()[1].clone();
+    assert_eq!(
+        field(&x.vm, &after, "PerBoneWeights", "p").unwrap(),
+        Value::array([0.0, 0.0, 1.0, 1.0, 0.0].map(Value::Float).to_vec())
+    );
+    assert_eq!(
+        field(&x.vm, &after, "TransformReqBone", "p").unwrap(),
+        Value::array([0u8, 1, 2].map(Value::Byte).to_vec())
+    );
+
+    // 3. BlendPerBone = true + BoneBlendDef with B2=0.5, B3=2.0 (clamped to 1.0) -> [0, 0, 0.5, 1.0, 0.0].
+    let fb = x.vm.space.alloc(fb_cls, "FB", None, Origin::Runtime).unwrap();
+    let mut b0 = x.vm.space.classes.struct_defaults(fb_data).unwrap();
+    set_field(&x.vm, &mut b0, "StartBoneName", Value::Name(b2), "b").unwrap();
+    set_field(&x.vm, &mut b0, "BlendWeight", Value::Float(0.5), "b").unwrap();
+    let mut b1 = x.vm.space.classes.struct_defaults(fb_data).unwrap();
+    set_field(&x.vm, &mut b1, "StartBoneName", Value::Name(b3), "b").unwrap();
+    set_field(&x.vm, &mut b1, "BlendWeight", Value::Float(2.0), "b").unwrap();
+    x.set(fb, "BoneBlends", Value::array(vec![b0, b1]));
+    let def_fb = x.vm.space.alloc(def_cls, "DefFB", None, Origin::Runtime).unwrap();
+    x.set(def_fb, "BlendPerBone", Value::Bool(true));
+    x.set(def_fb, "BoneBlendDef", Value::Object(Some(fb)));
+    let mut p1 = x.vm.space.classes.struct_defaults(full_params).unwrap();
+    set_field(&x.vm, &mut p1, "CustomAnimDef", Value::Object(Some(def_fb)), "p").unwrap();
+    set_field(&x.vm, &mut p0, "CustomAnimDef", Value::Object(None), "p").unwrap();
+    x.set(node, "AnimParameters", Value::array(vec![p0, p1]));
+    skeleton_for_tests(Some(five()));
+    let r = crate::world::anim_node_init::write_tail(&mut x.vm, comp, node);
+    skeleton_for_tests(None);
+    r.unwrap();
+    let after = x.get(node, "AnimParameters").elements().unwrap()[1].clone();
+    assert_eq!(
+        field(&x.vm, &after, "PerBoneWeights", "p").unwrap(),
+        Value::array([0.0, 0.0, 0.5, 1.0, 0.0].map(Value::Float).to_vec())
+    );
+    assert_eq!(
+        field(&x.vm, &after, "TransformReqBone", "p").unwrap(),
+        Value::array([0u8, 1, 2, 3].map(Value::Byte).to_vec())
+    );
+}
+
+/// Section 8.7: complete 59-class dispatch table coverage + every one of the 12 dedicated overrides plus
+/// `WillowAnimNode_AddCameraBone` (inverse reference-bone `BoneAtom`) and `AnimNodeRandom` (early-return vs
+/// `NotPorted` write-free).
+#[test]
+fn gaps_all_59_classes_and_dedicated_overrides() {
+    let all_59 = [
+        "Engine.AnimNode",
+        "Engine.AnimNodeAimOffset",
+        "Engine.AnimNodeBlend",
+        "Engine.AnimNodeBlendBase",
+        "Engine.AnimNodeBlendDirectional",
+        "Engine.AnimNodeMirror",
+        "Engine.AnimNodePlayCustomAnim",
+        "Engine.AnimNodeScalePlayRate",
+        "Engine.AnimNodeScaleRateBySpeed",
+        "WillowGame.WillowAnimNodeAimOffset",
+        "WillowGame.WillowAnimNodeAimOffset_BoundaryTurret",
+        "WillowGame.WillowAnimNodeBlendDirectional",
+        "WillowGame.WillowAnimNodeBlendVehicleDirectional",
+        "WillowGame.WillowAnimNodeBlendWheeledPawn",
+        "WillowGame.WillowAnimNode_Audio",
+        "WillowGame.WillowAnimNode_ClimbLadder",
+        "WillowGame.WillowAnimNode_Condition",
+        "WillowGame.WillowAnimNode_Prism",
+        "Engine.AnimNodeBlendByBase",
+        "Engine.AnimNodeBlendByPhysics",
+        "Engine.AnimNodeBlendByPosture",
+        "Engine.AnimNodeBlendBySpeed",
+        "Engine.AnimNodeBlendList",
+        "WillowGame.WillowAnimBlendByPosture",
+        "WillowGame.WillowAnimNodeBlendByRotationSpeed",
+        "WillowGame.WillowAnimNodeBlendByStance",
+        "WillowGame.WillowAnimNodeBlendInjured",
+        "WillowGame.WillowAnimNodeBlendList",
+        "WillowGame.WillowAnimNodeBlendThirdPersonMenu",
+        "WillowGame.WillowAnimNode_AimState",
+        "WillowGame.WillowAnimNode_Falling",
+        "WillowGame.WillowAnimNode_MovementTransition",
+        "WillowGame.WillowAnimNode_WeaponHold",
+        "Engine.AnimNodeSequence",
+        "WillowGame.WillowAnimNodeSequence",
+        "WillowGame.WillowAnimNodeSequenceAdditiveBlend",
+        "Engine.AnimTree",
+        "WillowGame.WillowAnimTree",
+        "Engine.AnimNodeBlendPerBone",
+        "WillowGame.WillowAnimNodeFeatherBlend",
+        "WillowGame.WillowAnimNode_AddCameraBone",
+        "Engine.AnimNodeAdditiveBlending",
+        "Engine.AnimNodeSlot",
+        "WillowGame.WillowAnimNodeSlot",
+        "GearboxFramework.AnimNodeSpecialMoveBlend",
+        "WillowGame.WillowAnimNode_WeaponRecoil",
+        "Engine.AnimNodeSequenceBlendBase",
+        "Engine.AnimNodeSequenceBlendByAim",
+        "Engine.AnimNodeBlendByProperty",
+        "Engine.AnimNodeBlendMultiBone",
+        "Engine.AnimNodeCrossfader",
+        "Engine.AnimNodeRandom",
+        "Engine.AnimNodeSynch",
+        "Engine.AnimNode_MultiBlendPerBone",
+        "WillowGame.WillowAnimNodeBlendByAimState",
+        "WillowGame.WillowAnimNodeBlendSwitch",
+        "WillowGame.WillowAnimNodeBlendTurning",
+        "WillowGame.WillowAnimNode_Simple",
+        "WillowGame.WillowStaggerAnimNodeBlend",
+    ];
+    let unique: std::collections::BTreeSet<&str> = all_59.iter().copied().collect();
+    assert_eq!(unique.len(), 59, "all 59 distinct Engine.AnimNode subclasses");
+    for cls in all_59 {
+        assert!(kind_of(cls).is_some(), "missing from kind_of: {cls}");
+    }
+    assert!(kind_of("Test.NotAnAnimNode").is_none());
+
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let blend_base = x.vm.space.classes.by_path(BLEND).unwrap();
+    let seq_base = x.vm.space.classes.by_path(SEQUENCE).unwrap();
+    let comp = x.component();
+    let mesh = x.obj("Engine.SkeletalMesh");
+    x.set(comp, "SkeletalMesh", Value::Object(Some(mesh)));
+
+    // 1. WillowAnimNode_AddCameraBone: LocalToCompReqBones + inverse BoneAtom (never touches Child2PerBoneWeight).
+    let quat_st = strukt(&mut x.vm, "Core.Object.Quat", &[
+        ("X", PropKind::Float),
+        ("Y", PropKind::Float),
+        ("Z", PropKind::Float),
+        ("W", PropKind::Float),
+    ]);
+    let vec_st = strukt(&mut x.vm, "Core.Object.Vector", &[
+        ("X", PropKind::Float),
+        ("Y", PropKind::Float),
+        ("Z", PropKind::Float),
+    ]);
+    let atom_st = strukt(&mut x.vm, "Core.Object.BoneAtom", &[
+        ("Rotation", PropKind::Struct(quat_st)),
+        ("Translation", PropKind::Struct(vec_st)),
+        ("Scale", PropKind::Float),
+    ]);
+    let cam_bone_cls = class(&mut x.vm, "WillowGame.WillowAnimNode_AddCameraBone", blend_base, &[
+        ("BoneName", PropKind::Name),
+        ("LocalToCompReqBones", arr(PropKind::Byte { enum_: None })),
+        ("CachedRefBoneCompSpaceTransform", PropKind::Struct(atom_st)),
+    ]);
+    let cam_bone = x.vm.space.alloc(cam_bone_cls, "AddCam", None, Origin::Runtime).unwrap();
+    let n_spine = x.vm.space.names.intern("Spine");
+    x.set(cam_bone, "BoneName", Value::Name(n_spine));
+    slots_of(&mut x, cam_bone, &[(None, 0.25, false, 1.0)]);
+    let bound_skel = crate::world::skeletal::ReferenceSkeleton {
+        bones: vec![
+            crate::world::skeletal::SkeletonBone {
+                name: "Root".into(),
+                parent: None,
+                bind: Some(crate::world::skeletal::BoneBind { rotation: [0.0, 0.0, 0.0, 1.0], translation: [1.0, 2.0, 3.0] }),
+            },
+            crate::world::skeletal::SkeletonBone {
+                name: "Spine".into(),
+                parent: Some(0),
+                bind: Some(crate::world::skeletal::BoneBind { rotation: [0.0, 0.0, 0.0, 1.0], translation: [4.0, -2.0, 1.0] }),
+            },
+        ],
+    };
+    skeleton_for_tests(Some(bound_skel));
+    let r = crate::world::anim_node_init::write_head(&mut x.vm, comp, cam_bone, None);
+    skeleton_for_tests(None);
+    r.unwrap();
+    assert_eq!(x.get(cam_bone, "LocalToCompReqBones"), Value::array(vec![Value::Byte(0), Value::Byte(1)]));
+    assert_eq!(slot_field(&x, cam_bone, 0, "Weight"), Value::Float(1.0));
+    let atom = x.get(cam_bone, "CachedRefBoneCompSpaceTransform");
+    let tr = field(&x.vm, &atom, "Translation", "a").unwrap();
+    assert_eq!(field(&x.vm, &tr, "X", "v").unwrap(), Value::Float(-5.0));
+    assert_eq!(field(&x.vm, &tr, "Y", "v").unwrap(), Value::Float(0.0));
+    assert_eq!(field(&x.vm, &tr, "Z", "v").unwrap(), Value::Float(-4.0));
+
+    // 2. AnimNodeSequenceBlendBase: clears Anims[*].AnimInfo, preserves AnimName, sets Anims[0].Weight = 1.0 on 0 sum.
+    let anim_info = strukt(&mut x.vm, "Engine.AnimNodeSequenceBlendBase.AnimInfo", &[
+        ("AnimSeqName", PropKind::Name),
+        ("AnimSeq", o.clone()),
+        ("AnimLinkupIndex", PropKind::Int),
+    ]);
+    let blend_info = strukt(&mut x.vm, "Engine.AnimNodeSequenceBlendBase.AnimBlendInfo", &[
+        ("AnimName", PropKind::Name),
+        ("AnimInfo", PropKind::Struct(anim_info)),
+        ("Weight", PropKind::Float),
+    ]);
+    let sbb_cls = class(&mut x.vm, "Engine.AnimNodeSequenceBlendBase", seq_base, &[
+        ("Anims", arr(PropKind::Struct(blend_info))),
+    ]);
+    let sbb = x.vm.space.alloc(sbb_cls, "SBB", None, Origin::Runtime).unwrap();
+    let n_run = x.vm.space.names.intern("Run");
+    let mut bi = x.vm.space.classes.struct_defaults(blend_info).unwrap();
+    let mut ai = x.vm.space.classes.struct_defaults(anim_info).unwrap();
+    set_field(&x.vm, &mut ai, "AnimSeqName", Value::Name(n_run), "ai").unwrap();
+    set_field(&x.vm, &mut ai, "AnimLinkupIndex", Value::Int(4), "ai").unwrap();
+    set_field(&x.vm, &mut bi, "AnimName", Value::Name(n_run), "bi").unwrap();
+    set_field(&x.vm, &mut bi, "AnimInfo", ai, "bi").unwrap();
+    x.set(sbb, "Anims", Value::array(vec![bi]));
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, sbb, None).unwrap();
+    let after_bi = x.get(sbb, "Anims").elements().unwrap()[0].clone();
+    assert_eq!(field(&x.vm, &after_bi, "AnimName", "bi").unwrap(), Value::Name(n_run));
+    assert_eq!(field(&x.vm, &after_bi, "Weight", "bi").unwrap(), Value::Float(1.0));
+    let after_ai = field(&x.vm, &after_bi, "AnimInfo", "bi").unwrap();
+    assert_eq!(field(&x.vm, &after_ai, "AnimSeqName", "ai").unwrap(), Value::Name(NameId::NONE));
+    assert_eq!(field(&x.vm, &after_ai, "AnimLinkupIndex", "ai").unwrap(), Value::Int(-1));
+
+    // 3. AnimNodeBlendByProperty: owner lacks property -> falls back to Pawn.Weapon.
+    let prop_cls = class(&mut x.vm, "Engine.AnimNodeBlendByProperty", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("PropertyName", PropKind::Name),
+        ("bUseOwnersBase", PropKind::Bool),
+        ("CachedOwner", o.clone()),
+        ("bForceUpdate", PropKind::Bool),
+    ]);
+    let pawn_cls = class(&mut x.vm, "Engine.Pawn", x.object, &[("Weapon", o.clone())]);
+    let wp_cls = class(&mut x.vm, "Test.PropWeapon", x.object, &[("bZoomed", PropKind::Bool)]);
+    let pawn = x.vm.space.alloc(pawn_cls, "P", None, Origin::Runtime).unwrap();
+    let wp = x.vm.space.alloc(wp_cls, "W", None, Origin::Runtime).unwrap();
+    x.set(pawn, "Weapon", Value::Object(Some(wp)));
+    x.set(comp, "Owner", Value::Object(Some(pawn)));
+    let bbp = x.vm.space.alloc(prop_cls, "BBP", None, Origin::Runtime).unwrap();
+    let n_zoom = x.vm.space.names.intern("bZoomed");
+    x.set(bbp, "PropertyName", Value::Name(n_zoom));
+    slots_of(&mut x, bbp, &[(None, 1.0, false, 1.0)]);
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, bbp, None).unwrap();
+    assert_eq!(x.get(bbp, "CachedOwner"), Value::Object(Some(wp)));
+    assert_eq!(x.get(bbp, "bForceUpdate"), Value::Bool(true));
+
+    // 4. AnimNodeBlendMultiBone: SourceRequiredBones on node, TargetPerBoneWeight/TargetRequiredBones on entry.
+    let cbbi = strukt(&mut x.vm, "Engine.AnimNodeBlendMultiBone.ChildBoneBlendInfo", &[
+        ("InitTargetStartBone", PropKind::Name),
+        ("InitPerBoneIncrease", PropKind::Float),
+        ("OldStartBone", PropKind::Name),
+        ("OldBoneIncrease", PropKind::Float),
+        ("TargetRequiredBones", arr(PropKind::Byte { enum_: None })),
+        ("TargetPerBoneWeight", arr(PropKind::Float)),
+    ]);
+    let bmb_cls = class(&mut x.vm, "Engine.AnimNodeBlendMultiBone", blend_base, &[
+        ("BlendTargetList", arr(PropKind::Struct(cbbi))),
+        ("SourceRequiredBones", arr(PropKind::Byte { enum_: None })),
+    ]);
+    let bmb = x.vm.space.alloc(bmb_cls, "BMB", None, Origin::Runtime).unwrap();
+    let n_b2 = x.vm.space.names.intern("B2");
+    let mut entry = x.vm.space.classes.struct_defaults(cbbi).unwrap();
+    set_field(&x.vm, &mut entry, "InitTargetStartBone", Value::Name(n_b2), "c").unwrap();
+    set_field(&x.vm, &mut entry, "InitPerBoneIncrease", Value::Float(0.5), "c").unwrap();
+    x.set(bmb, "BlendTargetList", Value::array(vec![entry]));
+    skeleton_for_tests(Some(five()));
+    let r = crate::world::anim_node_init::write_head(&mut x.vm, comp, bmb, None);
+    skeleton_for_tests(None);
+    r.unwrap();
+    let after_e = x.get(bmb, "BlendTargetList").elements().unwrap()[0].clone();
+    assert_eq!(
+        field(&x.vm, &after_e, "TargetPerBoneWeight", "c").unwrap(),
+        Value::array([0.0, 0.0, 0.5, 1.0, 0.0].map(Value::Float).to_vec())
+    );
+    assert_eq!(
+        field(&x.vm, &after_e, "TargetRequiredBones", "c").unwrap(),
+        Value::array([2u8, 3].map(Value::Byte).to_vec())
+    );
+    assert_eq!(x.get(bmb, "SourceRequiredBones"), Value::array([0u8, 1, 4].map(Value::Byte).to_vec()));
+
+    // 5. AnimNodeCrossfader reduces cleanly to B.
+    let cf_cls = class(&mut x.vm, "Engine.AnimNodeCrossfader", blend_base, &[]);
+    let cf = x.vm.space.alloc(cf_cls, "CF", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, cf, &[(None, 1.0, false, 0.0)]);
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, cf, None).unwrap();
+    assert_eq!(slot_field(&x, cf, 0, "AdditiveWeightScale"), Value::Float(1.0));
+
+    // 6. AnimNodeRandom: early-return when active child playing; NotPorted write-free when repick needed.
+    let r_info = strukt(&mut x.vm, "Engine.AnimNodeRandom.RandomAnimInfo", &[("bStillFrame", PropKind::Bool)]);
+    let rand_cls = class(&mut x.vm, "Engine.AnimNodeRandom", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("RandomInfo", arr(PropKind::Struct(r_info))),
+        ("PlayingSeqNode", o.clone()),
+    ]);
+    let seq_play_cls = class(&mut x.vm, "Test.PlaySeq", seq_base, &[("bPlaying", PropKind::Bool)]);
+    let pseq = x.vm.space.alloc(seq_play_cls, "PSeq", None, Origin::Runtime).unwrap();
+    let rnd = x.vm.space.alloc(rand_cls, "Rnd", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, rnd, &[(Some(pseq), 1.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    x.set(rnd, "PlayingSeqNode", Value::Object(Some(pseq)));
+    // bPlaying == false and bStillFrame == false -> preflight refuses NotPorted write-free!
+    let err = crate::world::anim_node_init::plan(&x.vm, comp, &[rnd], None).unwrap_err();
+    let ny = not_yet(err);
+    assert_eq!((&*ny.what, ny.missing, ny.record), (RANDOM_REPICK, Missing::NotPorted, INIT_RECORD_GAPS));
+    // bPlaying == true -> preflight succeeds and write_head resizes RandomInfo to 2!
+    x.set(pseq, "bPlaying", Value::Bool(true));
+    crate::world::anim_node_init::plan(&x.vm, comp, &[rnd], None).unwrap();
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, rnd, None).unwrap();
+    assert_eq!(x.get(rnd, "RandomInfo").elements().unwrap().len(), 2);
+
+    // 7. AnimNodeSynch: collects sequences by SynchGroupName, selects MasterNode with highest weight (last tie, skips slave).
+    let sg_st = strukt(&mut x.vm, "Engine.AnimNodeSynch.SynchGroup", &[
+        ("GroupName", PropKind::Name),
+        ("SeqNodes", arr(o.clone())),
+        ("MasterNode", o.clone()),
+    ]);
+    let synch_cls = class(&mut x.vm, "Engine.AnimNodeSynch", blend_base, &[("Groups", arr(PropKind::Struct(sg_st)))]);
+    let synch_seq_cls = class(&mut x.vm, "Test.SynchSeq", seq_base, &[
+        ("SynchGroupName", PropKind::Name),
+        ("bForceAlwaysSlave", PropKind::Bool),
+    ]);
+    let gname = x.vm.space.names.intern("RunCycle");
+    let s1 = x.vm.space.alloc(synch_seq_cls, "S1", None, Origin::Runtime).unwrap();
+    let s2 = x.vm.space.alloc(synch_seq_cls, "S2", None, Origin::Runtime).unwrap();
+    let s3 = x.vm.space.alloc(synch_seq_cls, "S3", None, Origin::Runtime).unwrap();
+    for (s, w, slave) in [(s1, 0.5, false), (s2, 0.5, false), (s3, 0.9, true)] {
+        x.set(s, "SynchGroupName", Value::Name(gname));
+        x.set(s, "NodeTotalWeight", Value::Float(w));
+        x.set(s, "bForceAlwaysSlave", Value::Bool(slave));
+    }
+    let holder_b = x.obj(BLEND);
+    slots_of(&mut x, holder_b, &[(Some(s1), 1.0, false, 1.0), (Some(s2), 0.0, false, 1.0), (Some(s3), 0.0, false, 1.0)]);
+    let synch = x.vm.space.alloc(synch_cls, "Synch", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, synch, &[(Some(holder_b), 1.0, false, 1.0)]);
+    let mut g = x.vm.space.classes.struct_defaults(sg_st).unwrap();
+    set_field(&x.vm, &mut g, "GroupName", Value::Name(gname), "sg").unwrap();
+    x.set(synch, "Groups", Value::array(vec![g]));
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, synch, None).unwrap();
+    let after_g = x.get(synch, "Groups").elements().unwrap()[0].clone();
+    assert_eq!(field(&x.vm, &after_g, "SeqNodes", "sg").unwrap().elements().unwrap().len(), 3);
+    assert_eq!(field(&x.vm, &after_g, "MasterNode", "sg").unwrap(), Value::Object(Some(s2)), "tie broken by last, slave skipped");
+
+    // 8. AnimNode_MultiBlendPerBone: PawnOwner, MaskList, PerBoneWeights, TransformReqBone, WeightRuleList.
+    let br_st = strukt(&mut x.vm, "Engine.AnimNode_MultiBlendPerBone.BranchInfo", &[
+        ("BoneName", PropKind::Name),
+        ("PerBoneWeightIncrease", PropKind::Float),
+    ]);
+    let wnr_st = strukt(&mut x.vm, "Engine.AnimNode_MultiBlendPerBone.WeightNodeRule", &[
+        ("NodeName", PropKind::Name),
+        ("CachedNode", o.clone()),
+        ("CachedSlotNode", o.clone()),
+    ]);
+    let wr_st = strukt(&mut x.vm, "Engine.AnimNode_MultiBlendPerBone.WeightRule", &[
+        ("FirstNode", PropKind::Struct(wnr_st)),
+        ("SecondNode", PropKind::Struct(wnr_st)),
+    ]);
+    let mask_st = strukt(&mut x.vm, "Engine.AnimNode_MultiBlendPerBone.PerBoneMaskInfo", &[
+        ("BranchList", arr(PropKind::Struct(br_st))),
+        ("PerBoneWeights", arr(PropKind::Float)),
+        ("TransformReqBone", arr(PropKind::Byte { enum_: None })),
+        ("WeightRuleList", arr(PropKind::Struct(wr_st))),
+    ]);
+    let mbpb_cls = class(&mut x.vm, "Engine.AnimNode_MultiBlendPerBone", blend_base, &[
+        ("PawnOwner", o.clone()),
+        ("MaskList", arr(PropKind::Struct(mask_st))),
+        ("RotationBlendType", PropKind::Byte { enum_: None }),
+    ]);
+    let mbpb = x.vm.space.alloc(mbpb_cls, "MBPB", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, mbpb, &[(None, 1.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    x.set(mbpb, "RotationBlendType", Value::Byte(1));
+    let slot_target = x.obj("Engine.AnimNodeSlot");
+    let n_slot_name = x.vm.space.names.intern("FullBodySlot");
+    x.set(slot_target, "NodeName", Value::Name(n_slot_name));
+    x.set(comp, "AnimTickArray", Fx::objects(&[slot_target]));
+    let mut br = x.vm.space.classes.struct_defaults(br_st).unwrap();
+    set_field(&x.vm, &mut br, "BoneName", Value::Name(n_b2), "br").unwrap();
+    set_field(&x.vm, &mut br, "PerBoneWeightIncrease", Value::Float(1.0), "br").unwrap();
+    let mut wnr = x.vm.space.classes.struct_defaults(wnr_st).unwrap();
+    set_field(&x.vm, &mut wnr, "NodeName", Value::Name(n_slot_name), "wnr").unwrap();
+    let mut wr = x.vm.space.classes.struct_defaults(wr_st).unwrap();
+    set_field(&x.vm, &mut wr, "FirstNode", wnr, "wr").unwrap();
+    let mut m0 = x.vm.space.classes.struct_defaults(mask_st).unwrap();
+    set_field(&x.vm, &mut m0, "BranchList", Value::array(vec![br]), "m").unwrap();
+    set_field(&x.vm, &mut m0, "WeightRuleList", Value::array(vec![wr]), "m").unwrap();
+    x.set(mbpb, "MaskList", Value::array(vec![m0]));
+    skeleton_for_tests(Some(five()));
+    let r = crate::world::anim_node_init::write_head(&mut x.vm, comp, mbpb, None);
+    skeleton_for_tests(None);
+    r.unwrap();
+    assert_eq!(x.get(mbpb, "PawnOwner"), Value::Object(Some(pawn)));
+    let m_after = x.get(mbpb, "MaskList").elements().unwrap()[0].clone();
+    assert_eq!(
+        field(&x.vm, &m_after, "PerBoneWeights", "m").unwrap(),
+        Value::array([0.0, 0.0, 1.0, 1.0, 0.0].map(Value::Float).to_vec())
+    );
+    assert_eq!(
+        field(&x.vm, &m_after, "TransformReqBone", "m").unwrap(),
+        Value::array([0u8, 1, 2].map(Value::Byte).to_vec())
+    );
+    let wr_after = field(&x.vm, &m_after, "WeightRuleList", "m").unwrap().elements().unwrap()[0].clone();
+    let fn_after = field(&x.vm, &wr_after, "FirstNode", "wr").unwrap();
+    assert_eq!(field(&x.vm, &fn_after, "CachedNode", "wnr").unwrap(), Value::Object(Some(slot_target)));
+    assert_eq!(field(&x.vm, &fn_after, "CachedSlotNode", "wnr").unwrap(), Value::Object(Some(slot_target)));
+
+    // 9. WillowAnimNodeBlendByAimState + 10. WillowAnimNodeBlendSwitch + 11. WillowAnimNodeBlendTurning.
+    let rot_st = strukt(&mut x.vm, "Core.Object.Rotator", &[
+        ("Pitch", PropKind::Int),
+        ("Yaw", PropKind::Int),
+        ("Roll", PropKind::Int),
+    ]);
+    let wpawn_cls = class(&mut x.vm, "WillowGame.WillowPawn", pawn_cls, &[
+        ("bShouldUseAimAtActor", PropKind::Bool),
+        ("Rotation", PropKind::Struct(rot_st)),
+    ]);
+    let wpawn = x.vm.space.alloc(wpawn_cls, "WP", None, Origin::Runtime).unwrap();
+    x.set(wpawn, "bShouldUseAimAtActor", Value::Bool(true));
+    let mut rot_v = x.vm.space.classes.struct_defaults(rot_st).unwrap();
+    set_field(&x.vm, &mut rot_v, "Yaw", Value::Int(16384), "r").unwrap();
+    x.set(wpawn, "Rotation", rot_v);
+    x.set(comp, "Owner", Value::Object(Some(wpawn)));
+
+    let aim_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeBlendByAimState", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("bCurrentAimAtTarget", PropKind::Bool),
+        ("BlendTime", PropKind::Float),
+    ]);
+    let aim_n = x.vm.space.alloc(aim_cls, "AimState", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, aim_n, &[(None, 1.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, aim_n, None).unwrap();
+    assert_eq!(x.get(aim_n, "ActiveChildIndex"), Value::Int(1));
+    assert_eq!(x.get(aim_n, "bCurrentAimAtTarget"), Value::Bool(true));
+
+    let sw_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeBlendSwitch", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("DefaultSwitch", PropKind::Name),
+        ("ChildSwitches", arr(PropKind::Name)),
+        ("CurrentSwitch", PropKind::Name),
+        ("BlendTime", PropKind::Float),
+    ]);
+    let sw_a = x.vm.space.names.intern("Idle");
+    let sw_b = x.vm.space.names.intern("Combat");
+    let sw_n = x.vm.space.alloc(sw_cls, "Sw", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, sw_n, &[(None, 1.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    x.set(sw_n, "DefaultSwitch", Value::Name(sw_b));
+    x.set(sw_n, "ChildSwitches", Value::array(vec![Value::Name(sw_a), Value::Name(sw_b)]));
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, sw_n, None).unwrap();
+    assert_eq!(x.get(sw_n, "CurrentSwitch"), Value::Name(sw_b));
+    assert_eq!(x.get(sw_n, "ActiveChildIndex"), Value::Int(1));
+
+    let turn_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeBlendTurning", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("PrevAngle", PropKind::Int),
+    ]);
+    let turn_n = x.vm.space.alloc(turn_cls, "Turn", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, turn_n, &[(None, 1.0, false, 1.0)]);
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, turn_n, None).unwrap();
+    assert_eq!(x.get(turn_n, "PrevAngle"), Value::Int(16384));
+
+    // 12. WillowAnimNode_Simple + 13. WillowStaggerAnimNodeBlend (with bMirrorSkeleton on AnimBlendChild).
+    let child_mirror = strukt(&mut x.vm, "Test.MirrorAnimBlendChild", &[
+        ("Anim", o.clone()),
+        ("Weight", PropKind::Float),
+        ("bIsAdditive", PropKind::Bool),
+        ("bMirrorSkeleton", PropKind::Bool),
+        ("AdditiveWeightScale", PropKind::Float),
+    ]);
+    let mblend_cls = class(&mut x.vm, "Test.MirrorBlendBase", blend_base, &[
+        ("Children", arr(PropKind::Struct(child_mirror))),
+    ]);
+    let iface_cls = class(&mut x.vm, "WillowGame.ISimpleAnimPlayer", x.object, &[]);
+    let player_cls = class(&mut x.vm, "Test.SimplePlayerOwner", iface_cls, &[]);
+    let player_owner = x.vm.space.alloc(player_cls, "SimplePlayer", None, Origin::Runtime).unwrap();
+    x.set(comp, "Owner", Value::Object(Some(player_owner)));
+
+    let simple_cls = class(&mut x.vm, "WillowGame.WillowAnimNode_Simple", mblend_cls, &[
+        ("bAdditive", PropKind::Bool),
+        ("bMirror", PropKind::Bool),
+        ("Child2Weight", PropKind::Float),
+        ("Child2WeightTarget", PropKind::Float),
+        ("BlendTimeToGo", PropKind::Float),
+        ("SeqNode", o.clone()),
+        ("CachedAnimPlayer", PropKind::Interface { class: iface_cls }),
+    ]);
+    let simple = x.vm.space.alloc(simple_cls, "Simple", None, Origin::Runtime).unwrap();
+    let leaf_seq = x.obj(SEQUENCE);
+    x.set(simple, "bAdditive", Value::Bool(true));
+    x.set(simple, "bMirror", Value::Bool(true));
+    x.set(simple, "Child2Weight", Value::Float(0.7));
+    let mut s0 = x.vm.space.classes.struct_defaults(child_mirror).unwrap();
+    set_field(&x.vm, &mut s0, "Weight", Value::Float(0.3), "c").unwrap();
+    let mut s1 = x.vm.space.classes.struct_defaults(child_mirror).unwrap();
+    set_field(&x.vm, &mut s1, "Anim", Value::Object(Some(leaf_seq)), "c").unwrap();
+    set_field(&x.vm, &mut s1, "Weight", Value::Float(0.7), "c").unwrap();
+    x.set(simple, "Children", Value::array(vec![s0, s1]));
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, simple, None).unwrap();
+    assert_eq!(x.get(simple, "Child2Weight"), Value::Float(0.0));
+    assert_eq!(x.get(simple, "Child2WeightTarget"), Value::Float(0.0));
+    assert_eq!(x.get(simple, "SeqNode"), Value::Object(Some(leaf_seq)));
+    assert_eq!(x.get(simple, "CachedAnimPlayer"), Value::Interface(Some(player_owner)));
+    let ch_s = x.get(simple, "Children").elements().unwrap().to_vec();
+    assert_eq!(field(&x.vm, &ch_s[0], "Weight", "c").unwrap(), Value::Float(1.0));
+    assert_eq!(field(&x.vm, &ch_s[1], "Weight", "c").unwrap(), Value::Float(0.0));
+    assert_eq!(field(&x.vm, &ch_s[1], "bMirrorSkeleton", "c").unwrap(), Value::Bool(true));
+    assert_eq!(field(&x.vm, &ch_s[1], "bIsAdditive", "c").unwrap(), Value::Bool(true));
+
+    let stagger_cls = class(&mut x.vm, "WillowGame.WillowStaggerAnimNodeBlend", mblend_cls, &[
+        ("bMirrorStaggerDef", PropKind::Bool),
+        ("bMirrorStaggerAlt", PropKind::Bool),
+    ]);
+    let stagger = x.vm.space.alloc(stagger_cls, "Stagger", None, Origin::Runtime).unwrap();
+    x.set(stagger, "bMirrorStaggerDef", Value::Bool(true));
+    x.set(stagger, "bMirrorStaggerAlt", Value::Bool(false));
+    let def_ch = x.vm.space.classes.struct_defaults(child_mirror).unwrap();
+    let mut def_ch2 = def_ch.clone();
+    set_field(&x.vm, &mut def_ch2, "bMirrorSkeleton", Value::Bool(true), "c").unwrap();
+    x.set(stagger, "Children", Value::array(vec![def_ch.clone(), def_ch, def_ch2]));
+    crate::world::anim_node_init::write_head(&mut x.vm, comp, stagger, None).unwrap();
+    let st_ch = x.get(stagger, "Children").elements().unwrap().to_vec();
+    assert_eq!(field(&x.vm, &st_ch[1], "bMirrorSkeleton", "c").unwrap(), Value::Bool(true));
+    assert_eq!(field(&x.vm, &st_ch[2], "bMirrorSkeleton", "c").unwrap(), Value::Bool(false));
+}
+
+/// `ParityMode::Reference` preservation: `Pack` binds none of the Off-only animation tree/lookup natives in Reference.
+#[test]
+fn gaps_parity_mode_reference_unchanged() {
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Reference,
+    );
+    ow_vm::api::NativePack::register(&crate::world::Pack, &mut vm).unwrap();
+    assert!(!vm.has_native(FIND_ANIM_NODE));
+    assert!(!vm.has_native(FIND_SKEL_CONTROL));
+    for key in crate::world::pawn_meshes::KEYS {
+        assert!(!vm.has_native(key), "{key}");
+    }
 }
