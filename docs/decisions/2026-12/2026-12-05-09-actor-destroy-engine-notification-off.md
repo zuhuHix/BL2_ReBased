@@ -3,6 +3,8 @@
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `IMPL-ACTOR-DESTROY-ENGINE-NOTIFICATION` (clean room from
 [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](../../verification/NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) and
 [2026-12-05-07-native-actor-destroy-engine-notification.md](2026-12-05-07-native-actor-destroy-engine-notification.md)).
+**Dependency:** This PR depends on docs PR #880 (`docs/native-actor-destroy-engine-notification`, decision
+`2026-12-05-07`) landing first so the linked verification note and decision file exist on `main`.
 Status: **UNVERIFIED** in the running game; `ParityMode::Reference` is unchanged.
 
 ## Context
@@ -32,8 +34,12 @@ and updated controller-destroy tests in `crates/ow-world/src/world/tests.rs`) in
      (`EFFECTS_COORDINATOR_NOT_PORTED` / `GFX_MANAGER_NOT_PORTED`);
    - `ThePopulationMaster` (`OpportunityList` and, on `WillowPopulationMaster`, both `VehicleSpawnStationSlots`
      entries' `PooledVehicles`) and `TheTargetableList` (requiring BOTH `FullTargetableList` empty AND
-     `TargetableAllegianceMap` zero/empty, gated load-free on `Engine.ITargetable`): always refuse write-free with
-     typed `NotRead` (`POPULATION_MASTER_NOT_READ` / `TARGETABLE_LIST_NOT_READ`) when non-empty on matching actors,
+     `TargetableAllegianceMap` confirmed empty via cooked `MultiMap_Mirror` `Pairs.Elements.{Elements, NumFreeIndices}`
+     or direct `Elements` count, ignoring retained hash/capacity bookkeeping, and refusing opaque non-zero mirrors as
+     typed `NotRead` naming `TargetableAllegianceMap`, gated load-free on `Engine.ITargetable` BEFORE manager field
+     validation so confirmed interface mismatches skip unused manager fields while unresolved interface metadata
+     preserves empty-manager no-ops): always refuse write-free with typed `NotRead` (`POPULATION_MASTER_NOT_READ` /
+     `TARGETABLE_LIST_NOT_READ` / `TARGETABLE_ALLEGIANCE_MAP_NOT_READ`) when non-empty/opaque on matching actors,
      regardless of `HeadlessDestroyPresentation`.
    - **Post-`Destroyed()` live re-check:** `destroy_preflight` runs load-free and write-free before `bPendingDelete`
      (emitting zero R1 log lines), and `world_drop` re-checks the live state of all four `WillowGlobals` managers and
@@ -49,23 +55,28 @@ and updated controller-destroy tests in `crates/ow-world/src/world/tests.rs`) in
      `bPendingDelete` with typed `NotRead` (`RULE_ENGINE_ACTIVE_NOT_READ`).
 3. **L3/L5 actor coverage and `PlayerController` pre-notification clears:** `WillowWeapon`, `WillowInventory`,
    `WillowPickup`, `WillowProjectile`, `InteractionProxy`, `PawnInteractionProxy`, and `ResourcePoolManager` use the
-   uniform `Actor` destroy path, `WillowAIPawn`/`WillowPawn` use `Pawn`'s, and `PlayerController` clears declared
-   `CheatManager`, `PlayerInput`, and `NavigationHandle` fields to `None` before the controller unlink step.
-4. **Strict preflight validation:** checks residency (`!is_unloaded`, `!is_failed`, full slot count), scalar
-   `array_dim == 1` (and `array_dim == 2` struct elements for `VehicleSpawnStationSlots`), declared `PropKind`, and
-   `Heap::check_write_in` dry-runs before writing `bPendingDelete`.
+   uniform `Actor` destroy path, `WillowAIPawn`/`WillowPawn` use `Pawn`'s, and `PlayerController` requires and clears
+   all three scalar object fields (`CheatManager`, `PlayerInput`, `NavigationHandle`) to `None` before the controller
+   unlink step.
+4. **Strict preflight validation:** validates Off receiver residency at the top of `destroy_preflight` before reading
+   `bDeleteMe`, role, or player fields (returning typed `NotRead`, never `SlotMissing`), checks manager residency
+   (`!is_unloaded`, `!is_failed`, full slot count), scalar `array_dim == 1` (and `array_dim == 2` struct elements for
+   `VehicleSpawnStationSlots`), declared `PropKind`, and `Heap::check_write_in` dry-runs before writing
+   `bPendingDelete`.
 
 ## Verification and open items
 
 - **Verified in the running game:** nothing yet; every rule remains `UNVERIFIED` until confirmed via the bl-sdk checks
   in section 7 of `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`.
-- **Automated tests (synthetic fixtures only):** 9 new tests in
+- **Automated tests (synthetic fixtures only):** 12 new tests in
   `crates/ow-world/src/actors/destroy_notification_tests.rs` plus updated controller-destroy tests in
   `crates/ow-world/src/world/tests.rs` (covering absent/None/empty globals across all L3/L5 actor classes, R1
   `TheEffectsCoordinator` and `TheGFxManager` opt-in/refusal, always-`NotRead` `ThePopulationMaster` including
-  `VehicleSpawnStationSlots` and `TheTargetableList` including map-only `TargetableAllegianceMap` under both headless
-  settings, post-`Destroyed()` callback live re-checks with `PARTIAL_WRITES` and commit-only R1 logging, all
-  `MyRuleEngine` idle/active branches including all-`None` `RunningRules`, `PlayerController` clears, unloaded
+  `VehicleSpawnStationSlots` and `TheTargetableList` including cooked `MultiMap_Mirror` bookkeeping vs live entries
+  and opaque non-zero `TargetableAllegianceMap` mirrors under both headless settings, interface-mismatch skipping of
+  unused manager fields while keeping manager residency and empty-manager no-op checks, Off receiver residency before
+  field reads, required `PlayerController` clears, post-`Destroyed()` callback live re-checks with `PARTIAL_WRITES`
+  and commit-only R1 logging, all `MyRuleEngine` idle/active branches including all-`None` `RunningRules`, unloaded
   stand-ins, corrupt declarations, package-backed load-free interface checks with zero class-code loads, and
   `ParityMode::Reference` invariance).
 - **Left out of scope:** non-empty `ThePopulationMaster` / `TheTargetableList` runtime cleanup, active `RuleEngine`

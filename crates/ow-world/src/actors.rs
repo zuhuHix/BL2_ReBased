@@ -1492,6 +1492,10 @@ pub(crate) enum Preflight {
 /// `Dying.BeginState` wrapper, [`register`]).
 pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<Preflight, VmError> {
     let space = &vm.space;
+    let off = vm.parity == ParityMode::Off;
+    if off {
+        ensure_resident_for_destroy(vm, actor, "Actor.Destroy")?;
+    }
     if is_destroyed(space, actor)? {
         return Ok(Preflight::Answer(true));
     }
@@ -1508,7 +1512,6 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
     }
     let x = space.heap.get(actor)?;
-    let off = vm.parity == ParityMode::Off;
     if class_named_in_chain(space, x.class, "Controller") {
         if !off {
             return Ok(Preflight::ReferenceStandIn);
@@ -1635,6 +1638,8 @@ pub const GFX_MANAGER_NOT_PORTED: &str =
     "Actor.Destroy: GFxMovieManager.UnregisterTarget on non-empty MoviePools";
 pub const TARGETABLE_LIST_NOT_READ: &str =
     "Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty TargetableList";
+pub const TARGETABLE_ALLEGIANCE_MAP_NOT_READ: &str =
+    "Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty or opaque TargetableAllegianceMap";
 pub const RULE_ENGINE_ACTIVE_NOT_READ: &str =
     "the rule engine's active rules or AI-factory rule-set release at its mind's destroy";
 
@@ -1923,15 +1928,103 @@ fn population_vehicle_slots_non_empty(space: &ObjectSpace, pm: ObjRef) -> Result
     Ok(false)
 }
 
+/// Occupancy of `TargetableList.TargetableAllegianceMap` (`Core.Object.MultiMap_Mirror` in cooked packages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapOccupancy {
+    /// Confirmed 0 live elements (ignoring retained hash/capacity/free-list bookkeeping metadata).
+    Empty,
+    /// Confirmed >= 1 live element.
+    Occupied,
+    /// Opaque non-zero native mirror struct whose occupancy cannot be established from its declared fields.
+    OpaqueNonZero,
+}
+
+fn struct_field_value<'a>(
+    space: &ObjectSpace,
+    sv: &'a ow_object::value::StructValue,
+    name: &str,
+) -> Option<&'a Value> {
+    let nid = space.names.find(name)?;
+    let layout = space.classes.struct_layout(sv.ty)?;
+    let (idx, _) = layout.field(nid)?;
+    sv.fields.get(idx as usize)
+}
+
+/// Evaluates live element count from a `Core.Object.SparseArray_Mirror` (or simplified struct holding `Elements`
+/// and optional `NumFreeIndices`). Returns `Ok(None)` when the struct has no recognized `Elements` field.
+fn sparse_elements_occupancy(
+    space: &ObjectSpace,
+    tl: ObjRef,
+    sv: &ow_object::value::StructValue,
+) -> Result<Option<MapOccupancy>, VmError> {
+    let Some(elems_val) = struct_field_value(space, sv, "Elements") else {
+        return Ok(None);
+    };
+    let total: usize = match elems_val {
+        Value::Array(items) => items.len(),
+        Value::Struct(arr_sv) => match struct_field_value(space, arr_sv, "ArrayNum") {
+            Some(Value::Int(n)) if *n >= 0 => *n as usize,
+            Some(Value::Int(n)) => {
+                return Err(rule_error(
+                    "TargetableAllegianceMap",
+                    format!("TargetableAllegianceMap ArrayNum is negative ({n})"),
+                ));
+            }
+            Some(other) => {
+                return Err(wrong_kind(space, tl, "TargetableAllegianceMap.ArrayNum", "an int", other));
+            }
+            None => return Ok(None),
+        },
+        other => {
+            return Err(wrong_kind(
+                space,
+                tl,
+                "TargetableAllegianceMap.Elements",
+                "an array or Array_Mirror struct",
+                other,
+            ));
+        }
+    };
+    let free: usize = match struct_field_value(space, sv, "NumFreeIndices") {
+        Some(Value::Int(n)) if *n >= 0 && (*n as usize) <= total => *n as usize,
+        Some(Value::Int(n)) => {
+            return Err(rule_error(
+                "TargetableAllegianceMap",
+                format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}"),
+            ));
+        }
+        Some(other) => {
+            return Err(wrong_kind(
+                space,
+                tl,
+                "TargetableAllegianceMap.NumFreeIndices",
+                "an int",
+                other,
+            ));
+        }
+        None => 0,
+    };
+    Ok(Some(if total > free {
+        MapOccupancy::Occupied
+    } else {
+        MapOccupancy::Empty
+    }))
+}
+
 /// Checks `TargetableList.TargetableAllegianceMap` (cooked `Core.Object.MultiMap_Mirror` struct property, or an
-/// array in minimal synthetic fixtures): returns `Ok(true)` if the map holds any non-zero / non-empty state.
-fn targetable_allegiance_map_non_empty(space: &ObjectSpace, tl: ObjRef) -> Result<bool, VmError> {
+/// array in minimal synthetic fixtures):
+/// - Cooked `MultiMap_Mirror` (`Pairs: Set_Mirror -> Elements: SparseArray_Mirror -> Elements + NumFreeIndices`)
+///   and simplified `Elements` structs compute live occupancy (`total - free`), ignoring retained hash/capacity
+///   bookkeeping (`HashSize`, `Hash`, `InlineHash`, `FirstFreeIndex`, `AllocationFlags`).
+/// - An opaque native mirror struct without recognized `Pairs`/`Elements` count fields is `Empty` when all-zero
+///   and `OpaqueNonZero` otherwise (refused as typed `NotRead` naming `TargetableAllegianceMap`).
+fn targetable_allegiance_map_state(space: &ObjectSpace, tl: ObjRef) -> Result<MapOccupancy, VmError> {
     let (p, decl) = strict_scalar_prop(space, tl, "TargetableAllegianceMap")?;
     let val = space.read(tl, PropAddr::scalar(p))?;
     match &decl.kind {
         PropKind::Struct(sid) => {
-            match val {
-                Value::Struct(sv) if sv.ty == *sid => {}
+            let sv = match val {
+                Value::Struct(sv) if sv.ty == *sid => sv,
                 other => {
                     return Err(wrong_kind(
                         space,
@@ -1941,7 +2034,21 @@ fn targetable_allegiance_map_non_empty(space: &ObjectSpace, tl: ObjRef) -> Resul
                         other,
                     ));
                 }
+            };
+            // Cooked `Core.Object.MultiMap_Mirror`: `Pairs` (`Set_Mirror`) -> `Elements` (`SparseArray_Mirror`).
+            if let Some(pairs_val) = struct_field_value(space, sv, "Pairs")
+                && let Some(pairs_sv) = pairs_val.as_struct()
+                && let Some(sparse_val) = struct_field_value(space, pairs_sv, "Elements")
+                && let Some(sparse_sv) = sparse_val.as_struct()
+                && let Some(occ) = sparse_elements_occupancy(space, tl, sparse_sv)?
+            {
+                return Ok(occ);
             }
+            // Direct `Elements` (+ optional `NumFreeIndices`) struct layout.
+            if let Some(occ) = sparse_elements_occupancy(space, tl, sv)? {
+                return Ok(occ);
+            }
+            // Opaque native mirror without recognized occupancy fields: only all-zero proves empty.
             let zero = space
                 .classes
                 .struct_layout(*sid)
@@ -1952,10 +2059,18 @@ fn targetable_allegiance_map_non_empty(space: &ObjectSpace, tl: ObjRef) -> Resul
                     )
                 })?
                 .zero();
-            Ok(!ow_object::value::same_value(val, zero))
+            Ok(if ow_object::value::same_value(val, zero) {
+                MapOccupancy::Empty
+            } else {
+                MapOccupancy::OpaqueNonZero
+            })
         }
         PropKind::Array(_) => match val {
-            Value::Array(items) => Ok(!items.is_empty()),
+            Value::Array(items) => Ok(if items.is_empty() {
+                MapOccupancy::Empty
+            } else {
+                MapOccupancy::Occupied
+            }),
             other => Err(wrong_kind(space, tl, "TargetableAllegianceMap", "an array", other)),
         },
         other => Err(rule_error(
@@ -2011,27 +2126,58 @@ fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmErro
     }
 
     // Layer 3: GearboxGlobals.TheGFxManager -> MoviePools (gated load-free on IGFxActorMovie; Hub Ruling R1).
+    // Check manager residency, run the load-free interface check FIRST, skip MoviePools validation on a confirmed
+    // mismatch, and preserve the empty-manager no-op when interface metadata is unresolved.
     if let Some((_, Some(gfx))) = opt_strict_object(space, globals, "TheGFxManager")? {
         ensure_resident_for_destroy(vm, gfx, "Actor.Destroy: TheGFxManager")?;
-        let (_, pools) = strict_array(space, gfx, "MoviePools")?;
-        if !pools.is_empty() && actor_implements_interface_load_free(vm, actor, IGFX_ACTOR_MOVIE_IFACE)? {
-            if headless_destroy_presentation(vm) {
-                plan.log_gfx_manager = true;
-            } else {
-                return Err(NotYet::not_ported(GFX_MANAGER_NOT_PORTED, RECORD_ENGINE_NOTIFICATION).into());
+        match actor_implements_interface_load_free(vm, actor, IGFX_ACTOR_MOVIE_IFACE) {
+            Ok(false) => {}
+            Ok(true) => {
+                let (_, pools) = strict_array(space, gfx, "MoviePools")?;
+                if !pools.is_empty() {
+                    if headless_destroy_presentation(vm) {
+                        plan.log_gfx_manager = true;
+                    } else {
+                        return Err(NotYet::not_ported(GFX_MANAGER_NOT_PORTED, RECORD_ENGINE_NOTIFICATION).into());
+                    }
+                }
+            }
+            Err(iface_err) => {
+                let (_, pools) = strict_array(space, gfx, "MoviePools")?;
+                if !pools.is_empty() {
+                    return Err(iface_err);
+                }
             }
         }
     }
 
     // Layer 4: GearboxEngineGlobals.TheTargetableList -> BOTH FullTargetableList AND TargetableAllegianceMap
-    // (gated load-free on ITargetable). Gameplay manager: ALWAYS typed NotRead when either is non-empty on an
-    // ITargetable actor.
+    // (gated load-free on ITargetable). Check manager residency, run the load-free interface check FIRST, skip
+    // field validation on a confirmed mismatch, and preserve the empty-manager no-op when interface metadata is
+    // unresolved.
     if let Some((_, Some(tl))) = opt_strict_object(space, globals, "TheTargetableList")? {
         ensure_resident_for_destroy(vm, tl, "Actor.Destroy: TheTargetableList")?;
-        let (_, list) = strict_array(space, tl, "FullTargetableList")?;
-        let map_non_empty = targetable_allegiance_map_non_empty(space, tl)?;
-        if (!list.is_empty() || map_non_empty) && actor_implements_interface_load_free(vm, actor, ITARGETABLE_IFACE)? {
-            return Err(NotYet::not_read(TARGETABLE_LIST_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
+        match actor_implements_interface_load_free(vm, actor, ITARGETABLE_IFACE) {
+            Ok(false) => {}
+            Ok(true) => {
+                let (_, list) = strict_array(space, tl, "FullTargetableList")?;
+                let map_state = targetable_allegiance_map_state(space, tl)?;
+                if !list.is_empty() {
+                    return Err(NotYet::not_read(TARGETABLE_LIST_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
+                }
+                if map_state != MapOccupancy::Empty {
+                    return Err(
+                        NotYet::not_read(TARGETABLE_ALLEGIANCE_MAP_NOT_READ, RECORD_ENGINE_NOTIFICATION).into(),
+                    );
+                }
+            }
+            Err(iface_err) => {
+                let (_, list) = strict_array(space, tl, "FullTargetableList")?;
+                let map_state = targetable_allegiance_map_state(space, tl)?;
+                if !list.is_empty() || map_state != MapOccupancy::Empty {
+                    return Err(iface_err);
+                }
+            }
         }
     }
 
@@ -2122,14 +2268,13 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
     let space = &vm.space;
     let class = space.heap.get(actor)?.class;
 
-    // PlayerController pre-§1 clears (CheatManager, PlayerInput, NavigationHandle when declared).
+    // PlayerController pre-§1 clears (CheatManager, PlayerInput, NavigationHandle — all 3 required scalar objects).
     let mut pc_clears = Vec::new();
     if class_named_in_chain(space, class, "PlayerController") {
         for field_name in ["CheatManager", "PlayerInput", "NavigationHandle"] {
-            if let Some((p, _)) = opt_strict_object(space, actor, field_name)? {
-                dry_run_write(space, actor, p, &Value::Object(None))?;
-                pc_clears.push(p);
-            }
+            let (p, _) = strict_object(space, actor, field_name)?;
+            dry_run_write(space, actor, p, &Value::Object(None))?;
+            pc_clears.push(p);
         }
     }
 

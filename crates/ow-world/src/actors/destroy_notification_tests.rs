@@ -817,7 +817,8 @@ fn targetable_allegiance_map_only_refuses_not_read_under_both_settings() {
             match destroy(&mut fx.vm, a).unwrap_err() {
                 VmError::NotYet(n) => {
                     assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, TARGETABLE_LIST_NOT_READ);
+                    assert_eq!(n.what, TARGETABLE_ALLEGIANCE_MAP_NOT_READ);
+                    assert!(n.what.contains("TargetableAllegianceMap"), "{n}");
                     assert!(!n.what.starts_with(PARTIAL_WRITES_PREFIX));
                 }
                 other => panic!("{label} (headless={enable_headless}): expected NotRead, got {other:?}"),
@@ -961,5 +962,430 @@ fn post_destroyed_callback_rechecks_live_managers_and_rule_engine_and_logs_only_
                 other => panic!("expected PARTIAL_WRITES + NotPorted, got {other:?}"),
             }
         }
+    }
+}
+
+#[test]
+fn targetable_allegiance_map_occupancy_distinguishes_bookkeeping_from_live_and_opaque() {
+    // 1. Direct Elements=[] with non-zero HashSize=8 -> confirmed empty, destroys cleanly for ITargetable actors.
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        let (_wg, _ec, _pm, _gfx, tl) = fx.install_globals();
+        let mut map_val = fx
+            .vm
+            .space
+            .classes
+            .struct_layout(fx.multimap_s)
+            .unwrap()
+            .zero()
+            .as_struct()
+            .unwrap()
+            .clone();
+        map_val.fields[0] = Value::array(vec![]);
+        map_val.fields[1] = Value::Int(8);
+        fx.set(tl, "TargetableAllegianceMap", Value::Struct(Rc::new(map_val)));
+
+        let pawn = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_DirectBookkeeping");
+        assert!(destroy(&mut fx.vm, pawn).unwrap());
+        assert_eq!(fx.get(pawn, "bDeleteMe"), Value::Bool(true));
+
+        let proj = fx.place_actor(fx.projectile_c, "Proj_DirectBookkeeping");
+        assert!(destroy(&mut fx.vm, proj).unwrap());
+        assert_eq!(fx.get(proj, "bDeleteMe"), Value::Bool(true));
+    }
+
+    // 2. Cooked Core.Object.MultiMap_Mirror shape (Pairs: Set_Mirror -> Elements: SparseArray_Mirror):
+    //    - 2 freed slots (Elements=[1, 2], NumFreeIndices=2, FirstFreeIndex=0, HashSize=8) -> Empty (destroys cleanly).
+    //    - 1 live slot   (Elements=[1, 2], NumFreeIndices=1, FirstFreeIndex=0, HashSize=8) -> Occupied (NotRead, 0 writes).
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        let obj = PropKind::Object { class: fx.object_c };
+        let objs = PropKind::Array(Box::new(obj));
+        let ints = PropKind::Array(Box::new(PropKind::Int));
+        let sparse_s = reg_struct(
+            &mut fx.vm.space,
+            "Test.SparseArray_Mirror",
+            vec![
+                ("Elements", ints),
+                ("FirstFreeIndex", PropKind::Int),
+                ("NumFreeIndices", PropKind::Int),
+            ],
+        );
+        let set_s = reg_struct(
+            &mut fx.vm.space,
+            "Test.Set_Mirror",
+            vec![
+                ("Elements", PropKind::Struct(sparse_s)),
+                ("HashSize", PropKind::Int),
+            ],
+        );
+        let cooked_mm_s = reg_struct(
+            &mut fx.vm.space,
+            "Test.CookedMultiMap_Mirror",
+            vec![("Pairs", PropKind::Struct(set_s))],
+        );
+        let cooked_tl_c = reg_class(
+            &mut fx.vm.space,
+            "Test.CookedTargetableList",
+            Some(fx.object_c),
+            vec![
+                ("FullTargetableList", objs, 1),
+                ("TargetableAllegianceMap", PropKind::Struct(cooked_mm_s), 1),
+            ],
+        );
+        let (wg, _ec, _pm, _gfx, _tl) = fx.install_globals();
+        let tl = fx.vm.instantiate(cooked_tl_c, "CookedTL").unwrap();
+        fx.set(wg, "TheTargetableList", Value::Object(Some(tl)));
+
+        let make_cooked_map = |space: &ObjectSpace, elems: Vec<Value>, num_free: i32, hash_size: i32| -> Value {
+            let mut sparse = space.classes.struct_layout(sparse_s).unwrap().zero().as_struct().unwrap().clone();
+            sparse.fields[0] = Value::array(elems);
+            sparse.fields[1] = Value::Int(0);
+            sparse.fields[2] = Value::Int(num_free);
+            let mut set = space.classes.struct_layout(set_s).unwrap().zero().as_struct().unwrap().clone();
+            set.fields[0] = Value::Struct(Rc::new(sparse));
+            set.fields[1] = Value::Int(hash_size);
+            let mut mm = space.classes.struct_layout(cooked_mm_s).unwrap().zero().as_struct().unwrap().clone();
+            mm.fields[0] = Value::Struct(Rc::new(set));
+            Value::Struct(Rc::new(mm))
+        };
+
+        // 2 slots, 2 free -> 0 live elements -> destroys cleanly.
+        let empty_val = make_cooked_map(&fx.vm.space, vec![Value::Int(1), Value::Int(2)], 2, 8);
+        fx.set(tl, "TargetableAllegianceMap", empty_val);
+        let pawn_ok = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_CookedEmpty");
+        assert!(destroy(&mut fx.vm, pawn_ok).unwrap());
+        assert_eq!(fx.get(pawn_ok, "bDeleteMe"), Value::Bool(true));
+
+        // 2 slots, 1 free -> 1 live element -> NotRead naming TargetableAllegianceMap, 0 writes.
+        let live_val = make_cooked_map(&fx.vm.space, vec![Value::Int(1), Value::Int(2)], 1, 8);
+        fx.set(tl, "TargetableAllegianceMap", live_val);
+        let pawn_refuse = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_CookedLive");
+        let w0 = fx.vm.space.heap.committed_writes();
+        match destroy(&mut fx.vm, pawn_refuse).unwrap_err() {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert_eq!(n.what, TARGETABLE_ALLEGIANCE_MAP_NOT_READ);
+                assert!(n.what.contains("TargetableAllegianceMap"), "{n}");
+            }
+            other => panic!("expected NotRead for live cooked MultiMap_Mirror, got {other:?}"),
+        }
+        assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+        assert_eq!(fx.get(pawn_refuse, "bPendingDelete"), Value::Bool(false));
+    }
+
+    // 3. Opaque native mirror struct without recognized Pairs/Elements count fields:
+    //    - All-zero -> Empty (destroys cleanly).
+    //    - Any non-zero field -> OpaqueNonZero -> NotRead naming TargetableAllegianceMap with 0 writes.
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        let obj = PropKind::Object { class: fx.object_c };
+        let objs = PropKind::Array(Box::new(obj));
+        let opaque_s = reg_struct(&mut fx.vm.space, "Test.OpaqueMirror", vec![("RawWord", PropKind::Int)]);
+        let opaque_tl_c = reg_class(
+            &mut fx.vm.space,
+            "Test.OpaqueTargetableList",
+            Some(fx.object_c),
+            vec![
+                ("FullTargetableList", objs, 1),
+                ("TargetableAllegianceMap", PropKind::Struct(opaque_s), 1),
+            ],
+        );
+        let (wg, _ec, _pm, _gfx, _tl) = fx.install_globals();
+        let tl = fx.vm.instantiate(opaque_tl_c, "OpaqueTL").unwrap();
+        fx.set(wg, "TheTargetableList", Value::Object(Some(tl)));
+
+        // All-zero opaque mirror -> destroys cleanly.
+        let pawn_zero = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_OpaqueZero");
+        assert!(destroy(&mut fx.vm, pawn_zero).unwrap());
+        assert_eq!(fx.get(pawn_zero, "bDeleteMe"), Value::Bool(true));
+
+        // Non-zero opaque mirror -> refuses NotRead naming TargetableAllegianceMap, 0 writes.
+        let mut opaque_nz = fx
+            .vm
+            .space
+            .classes
+            .struct_layout(opaque_s)
+            .unwrap()
+            .zero()
+            .as_struct()
+            .unwrap()
+            .clone();
+        opaque_nz.fields[0] = Value::Int(42);
+        fx.set(tl, "TargetableAllegianceMap", Value::Struct(Rc::new(opaque_nz)));
+
+        let pawn_nz = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_OpaqueNonZero");
+        let w0 = fx.vm.space.heap.committed_writes();
+        match destroy(&mut fx.vm, pawn_nz).unwrap_err() {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert_eq!(n.what, TARGETABLE_ALLEGIANCE_MAP_NOT_READ);
+                assert!(n.what.contains("TargetableAllegianceMap"), "{n}");
+            }
+            other => panic!("expected NotRead for opaque non-zero mirror, got {other:?}"),
+        }
+        assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+        assert_eq!(fx.get(pawn_nz, "bPendingDelete"), Value::Bool(false));
+    }
+}
+
+#[test]
+fn interface_mismatch_skips_unused_manager_fields_while_preserving_residency_and_empty_noop() {
+    // 1. Non-IGFxActorMovie / non-ITargetable actors destroy cleanly even when TheGFxManager and TheTargetableList
+    //    lack or malform MoviePools / FullTargetableList / TargetableAllegianceMap, while implementing actors still
+    //    fail write-free and cold managers still refuse NotRead.
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        let (wg, _ec, _pm, _gfx, _tl) = fx.install_globals();
+
+        let bad_gfx_c = reg_class(
+            &mut fx.vm.space,
+            "Test.MalformedGFxManager",
+            Some(fx.object_c),
+            vec![("MoviePools", PropKind::Int, 1)],
+        );
+        let bad_tl_c = reg_class(
+            &mut fx.vm.space,
+            "Test.MissingFieldsTargetableList",
+            Some(fx.object_c),
+            vec![],
+        );
+        let bad_gfx = fx.vm.instantiate(bad_gfx_c, "BadGFx").unwrap();
+        let bad_tl = fx.vm.instantiate(bad_tl_c, "BadTL").unwrap();
+        fx.set(wg, "TheGFxManager", Value::Object(Some(bad_gfx)));
+        fx.set(wg, "TheTargetableList", Value::Object(Some(bad_tl)));
+
+        // Non-implementing actors (WillowMind, WillowWeapon) skip MoviePools / TargetableList field checks!
+        let mind = fx.place_actor(fx.willow_mind_c, "Mind_SkipMalformed");
+        assert!(destroy(&mut fx.vm, mind).unwrap());
+        assert_eq!(fx.get(mind, "bDeleteMe"), Value::Bool(true));
+
+        let weapon = fx.place_actor(fx.weapon_c, "Weapon_SkipMalformed");
+        assert!(destroy(&mut fx.vm, weapon).unwrap());
+        assert_eq!(fx.get(weapon, "bDeleteMe"), Value::Bool(true));
+
+        // Implementing actors still validate the manager fields and fail write-free with VmError::Script!
+        let player_pawn = fx.place_actor(fx.willow_player_pawn_c, "PlayerPawn_BadGFx");
+        let w0 = fx.vm.space.heap.committed_writes();
+        assert!(matches!(destroy(&mut fx.vm, player_pawn), Err(VmError::Script { .. })));
+        assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+
+        fx.set(wg, "TheGFxManager", Value::Object(None));
+        let ai_pawn = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_BadTL");
+        let w1 = fx.vm.space.heap.committed_writes();
+        assert!(matches!(destroy(&mut fx.vm, ai_pawn), Err(VmError::Script { .. })));
+        assert_eq!(fx.vm.space.heap.committed_writes(), w1);
+
+        // Cold/unloaded manager stand-in STILL refuses NotRead even for non-implementing actors!
+        let cold_tl = fx
+            .vm
+            .space
+            .alloc_stand_in(
+                fx.targetable_list_c,
+                "ColdTL",
+                Origin::Default { class: fx.targetable_list_c },
+            )
+            .unwrap();
+        fx.set(wg, "TheTargetableList", Value::Object(Some(cold_tl)));
+        let mind_cold = fx.place_actor(fx.willow_mind_c, "Mind_ColdTL");
+        let w2 = fx.vm.space.heap.committed_writes();
+        assert!(matches!(
+            destroy(&mut fx.vm, mind_cold),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("TheTargetableList")
+        ));
+        assert_eq!(fx.vm.space.heap.committed_writes(), w2);
+
+        fx.set(wg, "TheTargetableList", Value::Object(None));
+        let cold_gfx = fx
+            .vm
+            .space
+            .alloc_stand_in(fx.gfx_mgr_c, "ColdGFx", Origin::Default { class: fx.gfx_mgr_c })
+            .unwrap();
+        fx.set(wg, "TheGFxManager", Value::Object(Some(cold_gfx)));
+        let mind_cold_gfx = fx.place_actor(fx.willow_mind_c, "Mind_ColdGFx");
+        let w3 = fx.vm.space.heap.committed_writes();
+        assert!(matches!(
+            destroy(&mut fx.vm, mind_cold_gfx),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("TheGFxManager")
+        ));
+        assert_eq!(fx.vm.space.heap.committed_writes(), w3);
+    }
+
+    // 2. Package-backed world with unloaded Engine.ITargetable + EMPTY TargetableList preserves empty-manager no-op
+    //    with 0 class/code loads!
+    {
+        use ow_package::testkit::reflect::toy_array_of;
+        use ow_package::testkit::script::ScriptToy;
+
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ObjectProperty",
+            "BoolProperty",
+            "ByteProperty",
+            "ArrayProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let actor = t.class("Actor", object);
+        for b in ["bStatic", "bNoDelete", "bPendingDelete", "bDeleteMe", "bNetTemporary"] {
+            t.prop("Bool", actor, b, 0, 0);
+        }
+        t.prop("Byte", actor, "Role", 0, 0);
+        t.prop("Object", actor, "Owner", 0, object);
+        t.prop("Object", actor, "Base", 0, object);
+        for arr in ["Attached", "Touching", "GeneratedEvents"] {
+            toy_array_of(&mut t, actor, arr, "Object", object);
+        }
+        let tl_cls = t.class("TargetableList", object);
+        toy_array_of(&mut t, tl_cls, "FullTargetableList", "Object", object);
+        toy_array_of(&mut t, tl_cls, "TargetableAllegianceMap", "Object", object);
+        let wg_cls = t.class("GearboxEngineGlobals", object);
+        t.prop("Object", wg_cls, "TheTargetableList", 0, tl_cls);
+
+        let bytes = t.build();
+        let dir = std::env::temp_dir().join(format!("ow_destroy_load_free_iface_empty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), &bytes).unwrap();
+
+        let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let actor_c = vm.find_class("Engine.Actor").unwrap();
+        let tl_c = vm.find_class("Engine.TargetableList").unwrap();
+        let wg_c = vm.find_class("Engine.GearboxEngineGlobals").unwrap();
+        let actors = vm.add_service(Actors::new(actor_c)).unwrap();
+        let wi = vm.instantiate(actor_c, "WI").unwrap();
+        actors.borrow_mut().place_world_info(wi).unwrap();
+        crate::query::install(&mut vm).unwrap();
+
+        let wg = vm.instantiate(wg_c, "WG").unwrap();
+        let tl = vm.instantiate(tl_c, "TL_Empty").unwrap();
+        set_field(&mut vm.space, wg, "TheTargetableList", Value::Object(Some(tl))).unwrap();
+        vm.service::<WorldQuery>().unwrap().borrow_mut().set_globals(wg);
+
+        let a = vm.instantiate(actor_c, "A_EmptyNoop").unwrap();
+        set_field(&mut vm.space, a, "Role", Value::Byte(ROLE_AUTHORITY)).unwrap();
+        actors.borrow_mut().place(a).unwrap();
+
+        let loads0 = (vm.defs.load_transitions(), vm.class_code_loads());
+        assert!(destroy(&mut vm, a).unwrap());
+        assert_eq!((vm.defs.load_transitions(), vm.class_code_loads()), loads0, "0 loads allowed");
+        let p = prop_of(&vm.space, a, "bDeleteMe").unwrap();
+        assert_eq!(vm.space.read(a, PropAddr::scalar(p)).unwrap(), &Value::Bool(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn off_receiver_residency_and_required_player_controller_clears() {
+    // 1. Cold/slotless Actor and PlayerController receivers refuse in Off with typed NotRead (never SlotMissing)
+    //    and 0 committed writes.
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        for (cls, label) in [(fx.actor_c, "ColdActor"), (fx.player_controller_c, "ColdPC")] {
+            let cold = fx
+                .vm
+                .space
+                .alloc_stand_in(cls, label, Origin::Default { class: cls })
+                .unwrap();
+            let w0 = fx.vm.space.heap.committed_writes();
+            match destroy(&mut fx.vm, cold).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert!(n.what.contains("Actor.Destroy"), "{n}");
+                }
+                other => panic!("{label}: expected typed NotRead (not SlotMissing), got {other:?}"),
+            }
+            assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+        }
+    }
+
+    // 2. PlayerController subclasses missing CheatManager, PlayerInput, or NavigationHandle refuse write-free
+    //    as VmError::Script with 0 committed writes and bPendingDelete unchanged.
+    for missing_field in ["CheatManager", "PlayerInput", "NavigationHandle"] {
+        let mut space = ObjectSpace::new();
+        let object_c = reg_class(&mut space, "Core.Object", None, vec![]);
+        let obj = PropKind::Object { class: object_c };
+        let objs = PropKind::Array(Box::new(obj.clone()));
+        let actor_c = reg_class(
+            &mut space,
+            "Engine.Actor",
+            Some(object_c),
+            vec![
+                ("bStatic", PropKind::Bool, 1),
+                ("bNoDelete", PropKind::Bool, 1),
+                ("bPendingDelete", PropKind::Bool, 1),
+                ("bDeleteMe", PropKind::Bool, 1),
+                ("bNetTemporary", PropKind::Bool, 1),
+                ("Role", PropKind::Byte { enum_: None }, 1),
+                ("Owner", obj.clone(), 1),
+                ("Base", obj.clone(), 1),
+                ("Attached", objs.clone(), 1),
+                ("Touching", objs.clone(), 1),
+                ("GeneratedEvents", objs.clone(), 1),
+                ("Components", objs.clone(), 1),
+            ],
+        );
+        let wi_c = reg_class(
+            &mut space,
+            "Engine.WorldInfo",
+            Some(actor_c),
+            vec![
+                ("ControllerList", obj.clone(), 1),
+                ("PawnList", obj.clone(), 1),
+            ],
+        );
+        let mut ctrl_props = vec![
+            ("NextController", obj.clone(), 1),
+            ("Pawn", obj.clone(), 1),
+            ("bIsPlayer", PropKind::Bool, 1),
+            ("ResourcePoolManager", obj.clone(), 1),
+        ];
+        if missing_field != "NavigationHandle" {
+            ctrl_props.push(("NavigationHandle", obj.clone(), 1));
+        }
+        let ctrl_c = reg_class(&mut space, "Engine.Controller", Some(actor_c), ctrl_props);
+        let mut pc_props = vec![
+            ("Player", obj.clone(), 1),
+            ("bPendingDestroy", PropKind::Bool, 1),
+        ];
+        if missing_field != "CheatManager" {
+            pc_props.push(("CheatManager", obj.clone(), 1));
+        }
+        if missing_field != "PlayerInput" {
+            pc_props.push(("PlayerInput", obj.clone(), 1));
+        }
+        let pc_c = reg_class(&mut space, "Engine.PlayerController", Some(ctrl_c), pc_props);
+
+        let mut vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let actors = vm.add_service(Actors::new(actor_c)).unwrap();
+        let wi = vm.instantiate(wi_c, "WorldInfo_0").unwrap();
+        actors.borrow_mut().place_world_info(wi).unwrap();
+        crate::query::install(&mut vm).unwrap();
+
+        let pc = vm.instantiate(pc_c, "PC_MissingField").unwrap();
+        set_field(&mut vm.space, pc, "Role", Value::Byte(ROLE_AUTHORITY)).unwrap();
+        actors.borrow_mut().place(pc).unwrap();
+
+        let w0 = vm.space.heap.committed_writes();
+        match destroy(&mut vm, pc).unwrap_err() {
+            VmError::Script { message, .. } => {
+                assert!(message.contains(missing_field), "missing {missing_field}: {message}");
+            }
+            other => panic!("missing {missing_field}: expected VmError::Script, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+        let p = prop_of(&vm.space, pc, "bPendingDelete").unwrap();
+        assert_eq!(vm.space.read(pc, PropAddr::scalar(p)).unwrap(), &Value::Bool(false));
     }
 }
