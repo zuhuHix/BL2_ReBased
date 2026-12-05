@@ -1,13 +1,18 @@
-//! The material natives of NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md section 3 in Off, on invented packages in a
-//! synthetic store (AGENTS.md rule 9):
-//! - `Engine`: `LinearColor` and `Guid`; the material classes (`MaterialInterface`, `MaterialInstance`,
-//!   `MaterialInstanceConstant` with `Parent` and `VectorParameterValues`, an unlisted `ToyTimeVarying`, `Material`);
-//!   `MeshComponent` with the deferred reattach's fields and `Materials`, `SkeletalMeshComponent` with `SkeletalMesh`,
-//!   `StaticMeshComponent`; `SkeletalMesh` with `Materials`; the five natives; a lazy mesh reached through a holder;
-//! - `GearboxFramework`: `GearboxSkeletalMeshComponent`;
-//! - `WillowGame`: a toy owner with the owner rule's flags.
+//! The material natives of NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md section 3 and
+//! NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md section 3 in Off, on invented packages in a synthetic store
+//! (AGENTS.md rule 9):
+//! - `Engine`: `LinearColor`, `Guid`, `InterpCurvePointVector`, `InterpCurveVector`; the material classes
+//!   (`MaterialInterface`, `MaterialInstance` with `Parent`, `MaterialInstanceConstant` with `VectorParameterValues`,
+//!   `MaterialInstanceTimeVarying` with `ParameterValueOverTime` / `VectorParameterValueOverTime` and its own native
+//!   declarations, an unlisted `ToyOtherMaterialInstance`, `Material`); `MeshComponent` with the deferred reattach's
+//!   fields and `Materials`, `SkeletalMeshComponent` with `SkeletalMesh`, `StaticMeshComponent` with `StaticMesh` plus
+//!   `SplineMeshComponent`, `ApexComponentBase` with `Asset` plus `ApexDynamicComponent`, an unlisted
+//!   `ToyOtherMeshComponent`; `SkeletalMesh`, `StaticMesh`, `ApexAsset`; a lazy mesh reached through a holder;
+//! - `GearboxFramework`: `GearboxSkeletalMeshComponent`, `GearboxStaticMeshComponent`;
+//! - `WillowGame`: `CustomSkeletalMeshComponent`, `GearLikenessMeshComponent`, and a toy owner with the owner rule's
+//!   flags.
 //!
-//! Every value is invented; every call goes through the VM. AI-assisted (Claude Code).
+//! Every value is invented; every call goes through the VM. AI-assisted (Claude Code / Antigravity).
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,7 +26,7 @@ use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
-use ow_package::testkit::ints;
+use ow_package::testkit::{Export, ints};
 use ow_package::testkit::reflect::{ClassBodySpec, class_body, toy_array_of, toy_struct};
 use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
 use ow_vm::api::Vm;
@@ -31,7 +36,7 @@ use ow_world::world::component_setters::REATTACH_OWNER;
 use super::*;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const IMPORTS: [&str; 10] = [
+const IMPORTS: [&str; 11] = [
     "Class",
     "Function",
     "ScriptStruct",
@@ -42,6 +47,7 @@ const IMPORTS: [&str; 10] = [
     "FloatProperty",
     "IntProperty",
     "BoolProperty",
+    "ByteProperty",
 ];
 const NATIVE: u32 = 0x400 | 0x20000;
 const GET_PATH: &str = "Engine.MeshComponent.GetMaterial";
@@ -50,15 +56,38 @@ const INSTANCED_PATH: &str = "Engine.MeshComponent.GetInstancedMaterialInstanceC
 const PARENT_PATH: &str = "Engine.MaterialInstance.SetParent";
 const VECTOR_PATH: &str = "Engine.MaterialInstance.SetVectorParameterValue";
 const MIC: &str = "Engine.MaterialInstanceConstant";
+const MITV: &str = "Engine.MaterialInstanceTimeVarying";
 const MIC_PARENT_PATH: &str = "Engine.MaterialInstanceConstant.SetParent";
 const MIC_VECTOR_PATH: &str = "Engine.MaterialInstanceConstant.SetVectorParameterValue";
+const MITV_PARENT_PATH: &str = "Engine.MaterialInstanceTimeVarying.SetParent";
+const MITV_VECTOR_PATH: &str = "Engine.MaterialInstanceTimeVarying.SetVectorParameterValue";
+
+fn toy_child_struct(t: &mut ScriptToy, owner: i32, super_: i32, name: &str) -> i32 {
+    let mut export = Export::new(t.import("ScriptStruct"), name, ints(&[0, 0, 0, 0]));
+    export.outer = owner;
+    export.super_ = super_;
+    t.p.add_export_with(export)
+}
+
+fn toy_script_class(t: &mut ScriptToy, name: &str, super_: i32, object: i32) -> i32 {
+    let at = t.p.next_export();
+    let spec = ClassBodySpec { flags: 2, ..ClassBodySpec::new(super_, object, at + 1) };
+    let body = class_body(&mut t.p, &spec);
+    let mut export = Export::new(0, name, body);
+    export.super_ = super_;
+    t.p.add_export_with(export);
+    let mut payload = ints(&[0]);
+    payload.extend_from_slice(&t.none);
+    t.p.add_export(at, &format!("Default__{name}"), payload);
+    at
+}
 
 fn engine() -> Vec<u8> {
     engine_with(true)
 }
 
 /// [`engine`]; with `mic_native` false, `MaterialInstanceConstant` gets a real class body without the native flag, so
-/// its first native class is `MaterialInstance` (queue 0r's test).
+/// its first native class is `MaterialInstance` (queue 0r / M6 test).
 fn engine_with(mic_native: bool) -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let object = t.class("Object", 0);
@@ -70,15 +99,23 @@ fn engine_with(mic_native: bool) -> Vec<u8> {
     for c in ["A", "B", "C", "D"] {
         t.prop("Int", guid, c, 0, 0);
     }
+    let curve_pt = toy_struct(&mut t, object, "InterpCurvePointVector", None);
+    t.prop("Float", curve_pt, "InVal", 0, 0);
+    let curve = toy_struct(&mut t, object, "InterpCurveVector", None);
+    toy_array_of(&mut t, curve, "Points", "Struct", curve_pt);
+    t.prop("Byte", curve, "InterpMethod", 0, 0);
+
     let interface = t.class("MaterialInterface", object);
     let instance = t.class("MaterialInstance", interface);
+    t.prop("Object", instance, "Parent", 0, interface);
+
     let mic = if mic_native {
         t.class("MaterialInstanceConstant", instance)
     } else {
         let at = t.p.next_export();
         let spec = ClassBodySpec { flags: 2, ..ClassBodySpec::new(instance, object, at + 1) };
         let body = class_body(&mut t.p, &spec);
-        let mut export = ow_package::testkit::Export::new(0, "MaterialInstanceConstant", body);
+        let mut export = Export::new(0, "MaterialInstanceConstant", body);
         export.super_ = instance;
         t.p.add_export_with(export);
         let mut payload = ints(&[0]);
@@ -86,24 +123,67 @@ fn engine_with(mic_native: bool) -> Vec<u8> {
         t.p.add_export(at, "Default__MaterialInstanceConstant", payload);
         at
     };
-    t.prop("Object", mic, "Parent", 0, interface);
     let entry = toy_struct(&mut t, mic, "VectorParameterValue", None);
     t.prop("Name", entry, "ParameterName", 0, 0);
     t.prop("Struct", entry, "ParameterValue", 0, color);
     t.prop("Struct", entry, "ExpressionGUID", 0, guid);
     toy_array_of(&mut t, mic, "VectorParameterValues", "Struct", entry);
-    t.class("ToyTimeVarying", instance);
+
+    let mitv = t.class("MaterialInstanceTimeVarying", instance);
+    let base_over_time = toy_struct(&mut t, mitv, "ParameterValueOverTime", None);
+    t.prop("Struct", base_over_time, "ExpressionGUID", 0, guid);
+    t.prop("Float", base_over_time, "StartTime", 0, 0);
+    t.prop("Name", base_over_time, "ParameterName", 0, 0);
+    t.prop("Bool", base_over_time, "bLoop", 0, 0);
+    t.prop("Bool", base_over_time, "bAutoActivate", 0, 0);
+    t.prop("Float", base_over_time, "CycleTime", 0, 0);
+    t.prop("Bool", base_over_time, "bNormalizeTime", 0, 0);
+    t.prop("Float", base_over_time, "OffsetTime", 0, 0);
+    t.prop("Bool", base_over_time, "bOffsetFromEnd", 0, 0);
+    let vec_over_time = toy_child_struct(&mut t, mitv, base_over_time, "VectorParameterValueOverTime");
+    t.prop("Struct", vec_over_time, "ParameterValue", 0, color);
+    t.prop("Struct", vec_over_time, "ParameterValueCurve", 0, curve);
+    toy_array_of(&mut t, mitv, "VectorParameterValues", "Struct", vec_over_time);
+
+    t.class("ToyOtherMaterialInstance", instance);
+    toy_script_class(&mut t, "ScriptSubMITV", mitv, object);
     t.class("Material", interface);
+
     let parent = [Param { type_ref: interface, ..Param::new("Object", "NewParent") }];
     t.function(instance, "SetParent", &parent, None, &[], &FunctionSpec::new(NATIVE, "SetParent"), |_| None);
     let vector = [Param::new("Name", "ParameterName"), Param { type_ref: color, ..Param::new("Struct", "Value") }];
-    t.function(instance, "SetVectorParameterValue", &vector, None, &[], &FunctionSpec::new(NATIVE, "SetVectorParameterValue"), |_| None);
-    // MaterialInstanceConstant's own declarations of both, as the installed Engine declares them (lane
-    // FIX-IS-PLAYER-PAWN-AND-UNBOUND-KEYS): separate native keys with the same exec.
+    t.function(
+        instance,
+        "SetVectorParameterValue",
+        &vector,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE, "SetVectorParameterValue"),
+        |_| None,
+    );
     if mic_native {
         t.function(mic, "SetParent", &parent, None, &[], &FunctionSpec::new(NATIVE, "SetParent"), |_| None);
-        t.function(mic, "SetVectorParameterValue", &vector, None, &[], &FunctionSpec::new(NATIVE, "SetVectorParameterValue"), |_| None);
+        t.function(
+            mic,
+            "SetVectorParameterValue",
+            &vector,
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "SetVectorParameterValue"),
+            |_| None,
+        );
     }
+    t.function(mitv, "SetParent", &parent, None, &[], &FunctionSpec::new(NATIVE, "SetParent"), |_| None);
+    t.function(
+        mitv,
+        "SetVectorParameterValue",
+        &vector,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE, "SetVectorParameterValue"),
+        |_| None,
+    );
+
     let scene = toy_struct(&mut t, object, "ToyScenePointer", None);
     t.prop("Int", scene, "Ptr", 0, 0);
     let mesh = t.class("MeshComponent", object);
@@ -114,7 +194,15 @@ fn engine_with(mic_native: bool) -> Vec<u8> {
     let set = [Param::new("Int", "ElementIndex"), Param { type_ref: interface, ..Param::new("Object", "Material") }];
     t.function(mesh, "SetMaterial", &set, None, &[], &FunctionSpec::new(NATIVE, "SetMaterial"), |_| None);
     let index = [Param::new("Int", "ElementIndex")];
-    t.function(mesh, "GetMaterial", &index, Some(("Object", interface)), &[], &FunctionSpec::new(NATIVE, "GetMaterial"), |_| None);
+    t.function(
+        mesh,
+        "GetMaterial",
+        &index,
+        Some(("Object", interface)),
+        &[],
+        &FunctionSpec::new(NATIVE, "GetMaterial"),
+        |_| None,
+    );
     t.function(
         mesh,
         "GetInstancedMaterialInstanceConstant",
@@ -124,19 +212,36 @@ fn engine_with(mic_native: bool) -> Vec<u8> {
         &FunctionSpec::new(NATIVE, "GetInstancedMaterialInstanceConstant"),
         |_| None,
     );
+
     let skeletal_mesh = t.class("SkeletalMesh", object);
     toy_array_of(&mut t, skeletal_mesh, "Materials", "Object", interface);
     let skeletal = t.class("SkeletalMeshComponent", mesh);
     t.prop("Object", skeletal, "SkeletalMesh", 0, skeletal_mesh);
-    t.class("StaticMeshComponent", mesh);
-    // A lazy mesh, reached through a holder.
+
+    let static_mesh = t.class("StaticMesh", object);
+    let static_comp = t.class("StaticMeshComponent", mesh);
+    t.prop("Object", static_comp, "StaticMesh", 0, static_mesh);
+    t.class("SplineMeshComponent", static_comp);
+
+    let apex_asset = t.class("ApexAsset", object);
+    let apex = t.class("ApexComponentBase", mesh);
+    t.prop("Object", apex, "Asset", 0, apex_asset);
+    t.class("ApexDynamicComponent", apex);
+
+    t.class("ToyOtherMeshComponent", mesh);
+    toy_script_class(&mut t, "ScriptSubMesh", mesh, object);
+
+    // Lazy meshes/assets reached through a holder.
     let holder = t.class("ToyHolder", object);
     t.prop("Object", holder, "Mesh", 0, skeletal_mesh);
+    t.prop("Object", holder, "StaticMeshRef", 0, static_mesh);
     let mut empty = ints(&[0]);
     empty.extend_from_slice(&t.none);
-    let lazy = t.p.add_export(skeletal_mesh, "Mesh_Lazy", empty);
+    let lazy = t.p.add_export(skeletal_mesh, "Mesh_Lazy", empty.clone());
+    let lazy_static = t.p.add_export(static_mesh, "StaticMesh_Lazy", empty);
     let mut h = ints(&[0]);
     h.extend(t.p.object_tag("Mesh", lazy));
+    h.extend(t.p.object_tag("StaticMeshRef", lazy_static));
     h.extend_from_slice(&t.none);
     t.p.add_export(holder, "ToyHolderObject", h);
     t.build()
@@ -146,7 +251,9 @@ fn gearbox() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let skeletal = t.p.add_import("Core", "Class", engine, "SkeletalMeshComponent");
+    let static_comp = t.p.add_import("Core", "Class", engine, "StaticMeshComponent");
     t.class("GearboxSkeletalMeshComponent", skeletal);
+    t.class("GearboxStaticMeshComponent", static_comp);
     t.build()
 }
 
@@ -154,6 +261,11 @@ fn willow() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let object = t.p.add_import("Core", "Class", engine, "Object");
+    let skeletal = t.p.add_import("Core", "Class", engine, "SkeletalMeshComponent");
+    let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let gbx_skeletal = t.p.add_import("Core", "Class", gbx, "GearboxSkeletalMeshComponent");
+    t.class("CustomSkeletalMeshComponent", gbx_skeletal);
+    t.class("GearLikenessMeshComponent", skeletal);
     let owner = t.class("ToyOwner", object);
     for flag in ["bStatic", "bTickIsDisabled", "bDeleteMe"] {
         t.prop("Bool", owner, flag, 0, 0);
@@ -189,13 +301,25 @@ fn fx_over(e: Vec<u8>, mode: ParityMode, warm: bool) -> Fx {
         "Engine.MaterialInterface",
         "Engine.MaterialInstance",
         MIC,
-        "Engine.ToyTimeVarying",
+        MITV,
+        "Engine.ToyOtherMaterialInstance",
+        "Engine.ScriptSubMITV",
+        "Engine.ScriptSubMesh",
         "Engine.Material",
         "Engine.MeshComponent",
         "Engine.SkeletalMeshComponent",
+        "Engine.StaticMesh",
         "Engine.StaticMeshComponent",
+        "Engine.SplineMeshComponent",
+        "Engine.ApexAsset",
+        "Engine.ApexComponentBase",
+        "Engine.ApexDynamicComponent",
+        "Engine.ToyOtherMeshComponent",
         "Engine.SkeletalMesh",
         "GearboxFramework.GearboxSkeletalMeshComponent",
+        "GearboxFramework.GearboxStaticMeshComponent",
+        "WillowGame.CustomSkeletalMeshComponent",
+        "WillowGame.GearLikenessMeshComponent",
         "WillowGame.ToyOwner",
     ] {
         vm.find_class(c).unwrap();
@@ -237,7 +361,7 @@ impl Fx {
         Value::array(items.iter().map(|i| Value::Object(*i)).collect())
     }
 
-    /// A component of `class` with its own `Materials` and a mesh whose `Materials` is `mesh` (no mesh for `None`).
+    /// A component of `class` with its own `Materials` and a skeletal mesh whose `Materials` is `mesh` (no mesh for `None`).
     fn component(&mut self, class: &str, own: &[Option<ObjRef>], mesh: Option<&[Option<ObjRef>]>) -> ObjRef {
         let c = self.obj(class);
         self.set(c, "Materials", Self::list(own));
@@ -306,10 +430,10 @@ impl Fx {
             .collect()
     }
 
-    fn lazy_mesh(&mut self) -> ObjRef {
+    fn lazy_ref(&mut self, field: &str) -> ObjRef {
         let path = ObjectPath::parse("Engine.ToyHolderObject").unwrap();
         let holder = self.vm.defs.find(&mut self.vm.space, &path).unwrap().unwrap();
-        match self.get(holder, "Mesh") {
+        match self.get(holder, field) {
             Value::Object(Some(o)) => {
                 assert!(self.vm.defs.is_unloaded(&self.vm.space, o));
                 o
@@ -332,17 +456,22 @@ impl Fx {
     }
 }
 
-/// A `NotRead` with `what`, and nothing moved (no write, draw, load or intern, no object made).
-fn refused(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, what: &str) {
+/// A `NotYet` with `missing` and `what`, and nothing moved (no write, draw, load or intern, no object made).
+fn refused_as(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, missing: Missing, what: &str) {
     let before = x.marks();
     match run(x) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, missing, "{n}");
             assert_eq!(&*n.what, what, "{n}");
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(x.marks(), before, "nothing moved: {what}");
+}
+
+/// A `NotPorted` with `what`, and nothing moved.
+fn refused_ported(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, what: &str) {
+    refused_as(x, run, Missing::NotPorted, what);
 }
 
 fn object(v: Value) -> ObjRef {
@@ -353,28 +482,41 @@ fn object(v: Value) -> ObjRef {
 }
 
 #[test]
-fn the_five_keys_bind_in_off_and_none_of_the_new_ones_in_reference() {
+fn the_keys_bind_in_off_and_none_in_reference() {
     let mut x = fx();
     for (path, key) in [
         (GET_PATH, GET_MATERIAL),
         (PARENT_PATH, SET_PARENT),
         (VECTOR_PATH, SET_VECTOR_PARAMETER_VALUE),
         (INSTANCED_PATH, GET_INSTANCED),
+        (MIC_PARENT_PATH, MIC_SET_PARENT),
+        (MIC_VECTOR_PATH, MIC_SET_VECTOR_PARAMETER_VALUE),
+        (MITV_PARENT_PATH, MITV_SET_PARENT),
+        (MITV_VECTOR_PATH, MITV_SET_VECTOR_PARAMETER_VALUE),
     ] {
         let f = x.vm.find_function(path).unwrap();
         assert_eq!(x.vm.function(f).unwrap().native_key.as_deref(), Some(key), "{path}");
         assert!(x.vm.has_native(key), "{key}");
     }
     let x = fx_with(ParityMode::Reference, false);
-    for key in [GET_MATERIAL, SET_PARENT, SET_VECTOR_PARAMETER_VALUE, GET_INSTANCED] {
+    for key in [
+        GET_MATERIAL,
+        SET_PARENT,
+        SET_VECTOR_PARAMETER_VALUE,
+        GET_INSTANCED,
+        MIC_SET_PARENT,
+        MIC_SET_VECTOR_PARAMETER_VALUE,
+        MITV_SET_PARENT,
+        MITV_SET_VECTOR_PARAMETER_VALUE,
+    ] {
         assert!(!x.vm.has_native(key), "{key}");
     }
 }
 
-// ---- 3.1 GetMaterial ----------------------------------------------------------------------------------------------
+// ---- 3.1 GetMaterial across all 4 families -------------------------------------------------------------------------
 
 #[test]
-fn get_material_override_then_mesh_then_none() {
+fn get_material_skeletal_family_override_then_mesh_then_none() {
     let mut x = fx();
     let (a, b, m) = (x.obj("Engine.Material"), x.obj("Engine.Material"), x.obj("Engine.Material"));
     let c = x.component("Engine.SkeletalMeshComponent", &[Some(a), None], Some(&[Some(m), Some(b)]));
@@ -390,47 +532,141 @@ fn get_material_override_then_mesh_then_none() {
     // No mesh: None.
     let bare = x.component("Engine.SkeletalMeshComponent", &[None], None);
     assert_eq!(x.get_material(bare, 0).unwrap(), Value::Object(None));
-    // The Gearbox component keeps the rule.
-    let g = x.component("GearboxFramework.GearboxSkeletalMeshComponent", &[], Some(&[Some(m)]));
-    let before_g = x.marks();
-    assert_eq!(x.get_material(g, 0).unwrap(), Value::Object(Some(m)));
-    assert_eq!(x.marks(), before_g, "nothing written");
+    // Subclasses across the SkeletalMeshComponent family share the rule.
+    for cls in [
+        "GearboxFramework.GearboxSkeletalMeshComponent",
+        "WillowGame.CustomSkeletalMeshComponent",
+        "WillowGame.GearLikenessMeshComponent",
+    ] {
+        let g = x.component(cls, &[], Some(&[Some(m)]));
+        let before_g = x.marks();
+        assert_eq!(x.get_material(g, 0).unwrap(), Value::Object(Some(m)), "{cls}");
+        assert_eq!(x.marks(), before_g, "nothing written for {cls}");
+    }
 }
 
 #[test]
-fn get_material_on_another_class_or_an_unloaded_mesh_is_not_read() {
+fn get_material_static_family_override_null_mesh_and_lod_boundary() {
     let mut x = fx();
+    let a = x.obj("Engine.Material");
+    let mesh = x.obj("Engine.StaticMesh");
+    for cls in [
+        "Engine.StaticMeshComponent",
+        "Engine.SplineMeshComponent",
+        "GearboxFramework.GearboxStaticMeshComponent",
+    ] {
+        let s = x.component(cls, &[Some(a), None], None);
+        let before = x.marks();
+        // Override entry wins without touching StaticMesh.
+        assert_eq!(x.get_material(s, 0).unwrap(), Value::Object(Some(a)), "{cls}");
+        // Null StaticMesh returns None (in bounds, out of bounds, negative).
+        assert_eq!(x.get_material(s, 1).unwrap(), Value::Object(None), "{cls}");
+        assert_eq!(x.get_material(s, 5).unwrap(), Value::Object(None), "{cls}");
+        assert_eq!(x.get_material(s, -1).unwrap(), Value::Object(None), "{cls}");
+        assert_eq!(x.marks(), before, "nothing written for {cls}");
+        // With a resident StaticMesh: override still wins, fallback stops at LOD decoding boundary (NotPorted).
+        x.set(s, "StaticMesh", Value::Object(Some(mesh)));
+        assert_eq!(x.get_material(s, 0).unwrap(), Value::Object(Some(a)), "{cls}");
+        refused_ported(&mut x, |x| x.get_material(s, 1), STATIC_MESH_LOD_MATERIALS);
+        refused_ported(&mut x, |x| x.get_material(s, -1), STATIC_MESH_LOD_MATERIALS);
+    }
+    // Unloaded StaticMesh stops at residency boundary (NotPorted).
+    let lazy_static = x.lazy_ref("StaticMeshRef");
     let s = x.component("Engine.StaticMeshComponent", &[], None);
-    refused(&mut x, |x| x.get_material(s, 0), &get_material_for("Engine.StaticMeshComponent"));
-    let lazy = x.lazy_mesh();
+    x.set(s, "StaticMesh", Value::Object(Some(lazy_static)));
+    refused_ported(&mut x, |x| x.get_material(s, 0), &not_loaded("MeshComponent.GetMaterial"));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_static), "still unloaded");
+}
+
+#[test]
+fn get_material_apex_family_override_null_asset_negative_and_asset_boundary() {
+    let mut x = fx();
+    let a = x.obj("Engine.Material");
+    let asset = x.obj("Engine.ApexAsset");
+    for cls in ["Engine.ApexComponentBase", "Engine.ApexDynamicComponent"] {
+        let c = x.component(cls, &[Some(a), None], None);
+        let before = x.marks();
+        assert_eq!(x.get_material(c, 0).unwrap(), Value::Object(Some(a)), "{cls}");
+        assert_eq!(x.get_material(c, 1).unwrap(), Value::Object(None), "{cls}");
+        assert_eq!(x.get_material(c, 3).unwrap(), Value::Object(None), "{cls}");
+        assert_eq!(x.marks(), before, "nothing written for {cls}");
+        // Negative index triggers binary bounds-assertion trap -> NotPorted.
+        refused_ported(&mut x, |x| x.get_material(c, -1), NEGATIVE_INDEX_ASSERT);
+        // Non-null ApexAsset: override wins, fallback stops with NotPorted.
+        x.set(c, "Asset", Value::Object(Some(asset)));
+        assert_eq!(x.get_material(c, 0).unwrap(), Value::Object(Some(a)), "{cls}");
+        refused_ported(&mut x, |x| x.get_material(c, 1), APEX_ASSET_MATERIALS);
+    }
+}
+
+#[test]
+fn get_material_base_mesh_component_unlisted_class_and_unloaded_mesh_are_not_ported() {
+    let mut x = fx();
+    let a = x.obj("Engine.Material");
+    let base = x.component("Engine.MeshComponent", &[Some(a), None], None);
+    let before = x.marks();
+    assert_eq!(x.get_material(base, 0).unwrap(), Value::Object(Some(a)));
+    assert_eq!(x.get_material(base, 1).unwrap(), Value::Object(None));
+    assert_eq!(x.get_material(base, 4).unwrap(), Value::Object(None));
+    assert_eq!(x.marks(), before, "nothing written");
+    refused_ported(&mut x, |x| x.get_material(base, -1), NEGATIVE_INDEX_ASSERT);
+
+    let other = x.component("Engine.ToyOtherMeshComponent", &[], None);
+    refused_ported(&mut x, |x| x.get_material(other, 0), &get_material_for("Engine.ToyOtherMeshComponent"));
+
+    let lazy = x.lazy_ref("Mesh");
     let c = x.component("Engine.SkeletalMeshComponent", &[], None);
     x.set(c, "SkeletalMesh", Value::Object(Some(lazy)));
-    refused(&mut x, |x| x.get_material(c, 0), &not_loaded("MeshComponent.GetMaterial"));
+    refused_ported(&mut x, |x| x.get_material(c, 0), &not_loaded("MeshComponent.GetMaterial"));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "still unloaded");
     // An override entry answers without reading the mesh.
-    let a = x.obj("Engine.Material");
     x.set(c, "Materials", Fx::list(&[Some(a)]));
     assert_eq!(x.get_material(c, 0).unwrap(), Value::Object(Some(a)));
 }
 
-// ---- 3.2 SetParent ------------------------------------------------------------------------------------------------
+// ---- 3.2 SetParent across all 3 classes ----------------------------------------------------------------------------
 
 #[test]
-fn set_parent_writes_only_a_new_parent() {
+fn set_parent_all_three_classes_and_unlisted() {
     let mut x = fx();
-    let (m, p) = (x.obj(MIC), x.obj("Engine.Material"));
+    let p = x.obj("Engine.Material");
+
+    // 1. Base MaterialInstance: unconditionally writes even when already equal.
+    let base = x.obj("Engine.MaterialInstance");
     let before = x.marks();
-    x.set_parent(m, Some(p)).unwrap();
-    assert_eq!(x.get(m, "Parent"), Value::Object(Some(p)));
+    x.set_parent(base, Some(p)).unwrap();
+    assert_eq!(x.get(base, "Parent"), Value::Object(Some(p)));
+    assert_eq!(x.marks().0, before.0 + 1, "base writes new parent");
+    let before = x.marks();
+    x.set_parent(base, Some(p)).unwrap();
+    assert_eq!(x.marks().0, before.0 + 1, "base writes unconditionally even when equal");
+
+    // 2. MaterialInstanceConstant: writes only when Parent differs.
+    let mic = x.obj(MIC);
+    let before = x.marks();
+    x.set_parent(mic, Some(p)).unwrap();
+    assert_eq!(x.get(mic, "Parent"), Value::Object(Some(p)));
     assert_eq!(x.marks().0, before.0 + 1, "one write");
     let before = x.marks();
-    x.set_parent(m, Some(p)).unwrap();
+    x.set_parent(mic, Some(p)).unwrap();
     assert_eq!(x.marks(), before, "the same parent writes nothing");
-    let tv = x.obj("Engine.ToyTimeVarying");
-    refused(&mut x, |x| x.set_parent(tv, Some(p)), &set_parent_for("Engine.ToyTimeVarying"));
+
+    // 3. MaterialInstanceTimeVarying: writes only when Parent differs (via base and MITV keys).
+    let mitv = x.obj(MITV);
+    let before = x.marks();
+    x.call(MITV_PARENT_PATH, mitv, vec![Value::Object(Some(p))]).unwrap();
+    assert_eq!(x.get(mitv, "Parent"), Value::Object(Some(p)));
+    assert_eq!(x.marks().0, before.0 + 1, "one write");
+    let before = x.marks();
+    x.set_parent(mitv, Some(p)).unwrap();
+    assert_eq!(x.marks(), before, "the same parent writes nothing on MITV");
+
+    // Unlisted native subclass -> NotPorted with zero writes.
+    let other = x.obj("Engine.ToyOtherMaterialInstance");
+    refused_ported(&mut x, |x| x.set_parent(other, Some(p)), &set_parent_for("Engine.ToyOtherMaterialInstance"));
 }
 
-// ---- 3.3 GetInstancedMaterialInstanceConstant ---------------------------------------------------------------------
+// ---- 3.3 GetInstancedMaterialInstanceConstant ----------------------------------------------------------------------
 
 #[test]
 fn an_instance_the_component_owns_is_returned_with_nothing_written() {
@@ -481,7 +717,7 @@ fn a_static_owner_is_the_reattach_refusal_with_no_object_made() {
     x.set(owner, "bStatic", Value::Bool(true));
     let c = x.component("Engine.SkeletalMeshComponent", &[], None);
     x.set(c, "Owner", Value::Object(Some(owner)));
-    refused(&mut x, |x| x.instanced(c, 0), REATTACH_OWNER);
+    refused_as(&mut x, |x| x.instanced(c, 0), Missing::NotRead, REATTACH_OWNER);
 }
 
 #[test]
@@ -496,21 +732,32 @@ fn a_negative_index_still_makes_an_instance_and_leaves_materials() {
 }
 
 #[test]
-fn the_instance_class_not_ready_is_not_read() {
+fn the_instance_class_not_ready_and_unlisted_component_are_not_ported() {
     let mut x = fx_with(ParityMode::Off, false);
     let c = x.component("Engine.SkeletalMeshComponent", &[], None);
-    refused(&mut x, |x| x.instanced(c, 0), &instance_class_not_ready());
-    // A component of another class is GetMaterial's refusal, first.
+    refused_ported(&mut x, |x| x.instanced(c, 0), &instance_class_not_ready());
+    // A component of an unlisted native class stops in GetMaterial first (NotPorted).
     let mut x = fx();
+    let other = x.component("Engine.ToyOtherMeshComponent", &[], None);
+    refused_ported(&mut x, |x| x.instanced(other, 0), &get_material_for("Engine.ToyOtherMeshComponent"));
+    // StaticMeshComponent with null StaticMesh works end to end.
     let s = x.component("Engine.StaticMeshComponent", &[], None);
-    refused(&mut x, |x| x.instanced(s, 0), &get_material_for("Engine.StaticMeshComponent"));
+    let made = object(x.instanced(s, 0).unwrap());
+    assert_eq!(x.get(s, "Materials"), Fx::list(&[Some(made)]));
+    assert_eq!(x.get(made, "Parent"), Value::Object(None));
 }
 
-// ---- 3.4 SetVectorParameterValue ----------------------------------------------------------------------------------
+// ---- 3.4 SetVectorParameterValue across all 3 classes --------------------------------------------------------------
 
 #[test]
-fn set_vector_appends_updates_the_first_match_and_skips_the_same_value() {
+fn set_vector_base_is_noop_and_mic_appends_updates_and_skips() {
     let mut x = fx();
+    // Base MaterialInstance is an exact no-op (zero reads, zero writes).
+    let base = x.obj("Engine.MaterialInstance");
+    let before = x.marks();
+    x.set_vector(base, "PrimaryColor", [0.1, 0.2, 0.3, 1.0]).unwrap();
+    assert_eq!(x.marks().0, before.0, "base MaterialInstance writes nothing");
+
     let m = x.obj(MIC);
     x.set_vector(m, "PrimaryColor", [0.1, 0.2, 0.3, 1.0]).unwrap();
     assert_eq!(x.vectors(m), vec![("PrimaryColor".to_string(), [0.1, 0.2, 0.3, 1.0])]);
@@ -538,17 +785,70 @@ fn set_vector_appends_updates_the_first_match_and_skips_the_same_value() {
 }
 
 #[test]
-fn set_vector_with_a_nan_always_writes_and_other_classes_are_not_read() {
+fn set_vector_time_varying_appends_with_over_time_defaults_and_updates_on_diff() {
+    let mut x = fx();
+    let tv = x.obj(MITV);
+    let name = x.name("GlowColor");
+    let color = x.color([0.25, 0.5, 0.75, 1.0]);
+    x.call(MITV_VECTOR_PATH, tv, vec![name, color]).unwrap();
+    assert_eq!(x.vectors(tv), vec![("GlowColor".to_string(), [0.25, 0.5, 0.75, 1.0])]);
+
+    // Verify all VectorParameterValueOverTime / ParameterValueOverTime defaults on the appended entry.
+    let list = x.get(tv, "VectorParameterValues");
+    let entry = &list.elements().unwrap()[0];
+    let field = |n: &str| ow_attr::eval::field(&x.vm.space, entry, n).unwrap().clone();
+    let guid_ty = x.vm.space.classes.struct_by_path("Engine.Object.Guid").unwrap();
+    assert_eq!(&field("ExpressionGUID"), x.vm.space.classes.struct_layout(guid_ty).unwrap().zero());
+    assert_eq!(field("StartTime"), Value::Float(-1.0));
+    assert_eq!(field("bLoop"), Value::Bool(false));
+    assert_eq!(field("bAutoActivate"), Value::Bool(true));
+    assert_eq!(field("CycleTime"), Value::Float(1.0));
+    assert_eq!(field("bNormalizeTime"), Value::Bool(false));
+    assert_eq!(field("OffsetTime"), Value::Float(0.0));
+    assert_eq!(field("bOffsetFromEnd"), Value::Bool(false));
+    let curve = field("ParameterValueCurve");
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &curve, "Points").unwrap().elements().unwrap().len(), 0);
+    assert_eq!(*ow_attr::eval::field(&x.vm.space, &curve, "InterpMethod").unwrap(), Value::Byte(0));
+
+    // Same value: no write.
+    let before = x.marks();
+    x.set_vector(tv, "GlowColor", [0.25, 0.5, 0.75, 1.0]).unwrap();
+    assert_eq!(x.marks(), before, "equal vector writes nothing on MITV");
+
+    // Different value: updates ParameterValue only, leaving over-time fields intact.
+    let before = x.marks();
+    x.set_vector(tv, "GlowColor", [1.0, 0.0, 0.5, 0.25]).unwrap();
+    assert_eq!(x.marks().0, before.0 + 1);
+    assert_eq!(x.vectors(tv), vec![("GlowColor".to_string(), [1.0, 0.0, 0.5, 0.25])]);
+    let list2 = x.get(tv, "VectorParameterValues");
+    let entry2 = &list2.elements().unwrap()[0];
+    assert_eq!(*ow_attr::eval::field(&x.vm.space, entry2, "StartTime").unwrap(), Value::Float(-1.0));
+    assert_eq!(*ow_attr::eval::field(&x.vm.space, entry2, "bAutoActivate").unwrap(), Value::Bool(true));
+    assert_eq!(*ow_attr::eval::field(&x.vm.space, entry2, "CycleTime").unwrap(), Value::Float(1.0));
+
+    // NaN always writes on MITV too.
+    x.set_vector(tv, "GlowColor", [f32::NAN, 0.0, 0.0, 1.0]).unwrap();
+    let before = x.marks();
+    x.set_vector(tv, "GlowColor", [f32::NAN, 0.0, 0.0, 1.0]).unwrap();
+    assert_eq!(x.marks().0, before.0 + 1, "NaN always writes on MITV");
+}
+
+#[test]
+fn set_vector_with_a_nan_always_writes_and_other_classes_are_not_ported() {
     let mut x = fx();
     let m = x.obj(MIC);
     x.set_vector(m, "ThirdColor", [f32::NAN, 0.0, 0.0, 1.0]).unwrap();
     let before = x.marks();
     x.set_vector(m, "ThirdColor", [f32::NAN, 0.0, 0.0, 1.0]).unwrap();
     assert_eq!(x.marks().0, before.0 + 1, "a NaN never compares equal");
-    let tv = x.obj("Engine.ToyTimeVarying");
+    let other = x.obj("Engine.ToyOtherMaterialInstance");
     let name = x.name("ThirdColor");
     let color = x.color([0.0; 4]);
-    refused(&mut x, |x| x.call(VECTOR_PATH, tv, vec![name, color]), &set_vector_for("Engine.ToyTimeVarying"));
+    refused_ported(
+        &mut x,
+        |x| x.call(VECTOR_PATH, other, vec![name, color]),
+        &set_vector_for("Engine.ToyOtherMaterialInstance"),
+    );
 }
 
 // ---- 3.5 The arms' two instances ----------------------------------------------------------------------------------
@@ -575,13 +875,14 @@ fn the_arms_two_instances() {
     assert_eq!(x.get(second, "Parent"), Value::Object(Some(first)));
 }
 
-/// Queue 0r (review of #744): an instance class whose first native class is not `MaterialInstanceConstant` is
-/// `SetParent`'s receiver refusal, raised before the instance is made (no object, no write, no name interned).
+/// Queue 0r (review of #744; M6): a stand-in `MaterialInstanceConstant` whose first native class is not
+/// `MaterialInstanceConstant` is refused (`NotPorted`) before the instance is made (no object, no write, no name
+/// interned).
 #[test]
 fn a_non_native_instance_class_is_refused_before_the_instance_is_made() {
     let mut x = fx_over(engine_with(false), ParityMode::Off, true);
     let c = x.component("Engine.SkeletalMeshComponent", &[], None);
-    refused(&mut x, |x| x.instanced(c, 0), &set_parent_for("Engine.MaterialInstance"));
+    refused_ported(&mut x, |x| x.instanced(c, 0), &set_parent_for("Engine.MaterialInstance"));
 }
 
 // ---- MaterialInstanceConstant's own keys (lane FIX-IS-PLAYER-PAWN-AND-UNBOUND-KEYS) --------------------------------
@@ -613,4 +914,23 @@ fn the_material_instance_constant_keys_answer_by_the_material_instance_rules() {
     for key in [MIC_SET_PARENT, MIC_SET_VECTOR_PARAMETER_VALUE] {
         assert!(!x.vm.has_native(key), "{key}");
     }
+}
+
+#[test]
+fn script_subclasses_inherit_nearest_native_ancestor_dispatch() {
+    let mut x = fx();
+    let p = x.obj("Engine.Material");
+    let sub_tv = x.obj("Engine.ScriptSubMITV");
+    x.set_parent(sub_tv, Some(p)).unwrap();
+    assert_eq!(x.get(sub_tv, "Parent"), Value::Object(Some(p)));
+    let before = x.marks();
+    x.set_parent(sub_tv, Some(p)).unwrap();
+    assert_eq!(x.marks(), before, "script subclass of MITV skips equal SetParent");
+    x.set_vector(sub_tv, "Accent", [0.2, 0.4, 0.6, 1.0]).unwrap();
+    assert_eq!(x.vectors(sub_tv), vec![("Accent".to_string(), [0.2, 0.4, 0.6, 1.0])]);
+
+    let sub_mesh = x.component("Engine.ScriptSubMesh", &[Some(p)], None);
+    assert_eq!(x.get_material(sub_mesh, 0).unwrap(), Value::Object(Some(p)));
+    assert_eq!(x.get_material(sub_mesh, 1).unwrap(), Value::Object(None));
+    refused_ported(&mut x, |x| x.get_material(sub_mesh, -1), NEGATIVE_INDEX_ASSERT);
 }
