@@ -67,15 +67,15 @@ All rules in this subsection are **UNVERIFIED in the running game.**
      module layout.
    - Reclassify `CRATE_OWNED` (`stance.rs:462`) from `NotRead` to `NotPorted` (zero writes before refusal).
 
-### 2.2 `WillowPawn.SetStance` crouch-disable rotation branch (ST2, `stance.rs:402`)
+### 2.2 `WillowPawn.SetStance` aim-disable rotation branch (ST2, `stance.rs:402`)
 
 **UNVERIFIED in the running game (high confidence from executable inspection).**
 
-In `WillowPawn.SetStance`, immediately after recomputing `bCanCrouch` from the pawn's archetype or class default object
-combined with the new stance's `bCanCrouch`, the routine checks the transition condition already documented in
-[NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1:
+In `WillowPawn.SetStance`, immediately after recomputing `bCanCrouch` (step 8 of
+[NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1), the routine checks the aim-test transition
+condition already documented in [NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1 (step 9):
 
-- Condition: `Pawn.Controller` is non-None **and** `bCanCrouch` changed from `true` (before) to `false` (after).
+- Condition: `Pawn.Controller` is non-None **and** the aim test (`Physics != PHYS_Ladder && AimOffset != None && (Stance == None || Stance.bCanUseAimOffsets)`) passed before (`before == true`) and fails after (`after == false`).
 - When this condition holds, the native executes exactly two steps in order:
   1. Copies all three rotator components of the pawn's current `Rotation` into the pawn's `DesiredRotation`
      (`Pawn.DesiredRotation = Pawn.Rotation`: `Pitch`, `Yaw`, `Roll`).
@@ -88,8 +88,8 @@ combined with the new stance's `bCanCrouch`, the routine checks the transition c
     bookkeeping (`bNetDirty` / component transform update when rotation actually changes), and returns `true`.
   - If the host does not yet wire general `MoveActor` collision or attachment sweeps on a colliding or attachment-bearing
     `Controller`, refuse that narrow case as `NotPorted` (never `NotRead`) during preflight before the first write.
-- **Off preflight additions for ST2** (checked only when `Controller != None && before_can_crouch && !after_can_crouch`,
-  before the first write):
+- **Off preflight additions for ST2** (checked only when `Controller != None && before && !after` for the `aim_test`
+  transition, before the first write):
   - `Controller` must be resident (else `NotPorted`);
   - `Pawn.Rotation`, `Pawn.DesiredRotation`, and `Controller.Rotation` must be declared rotator properties (else script
     error);
@@ -173,7 +173,7 @@ All three AI pawn classes (`WillowAIPawn`, `WillowAICranePawn`, and `DeployableT
 #### Implementer summary for `WillowAIPawn.SetDefaultStance`
 With ST1–ST4 resolved, `WillowAIPawn.SetDefaultStance` no longer stops at `AI_STANCE_POST_BASE_HOOKS` when a
 `WillowAIPawn` has a non-None `Mesh` and changes stance:
-- It runs the full base `WillowPawn.SetStance` plan (including ST2 rotation if `bCanCrouch` drops from true to false);
+- It runs the full base `WillowPawn.SetStance` plan (including ST2 rotation if the aim test drops from true to false);
 - It preflights Hooks 1–4 before the first write (checking residency of `BodyClass` dodge-parent chain, `MyWillowMind`,
   `SMComponent`, `Controller`, and `Controller.NavigationHandle`, and checking whether any unwired `NotPorted`
   subsystem—timer arming in Hook 1, active `SpecialMove_Turn` teardown in Hook 3, or non-None navmesh handle refresh in
@@ -241,9 +241,10 @@ on `Actor` and `WillowPlayerPawn` confirms:
 
 ## 5. Live bl-sdk confirmation checks (not yet run)
 
-1. **`WillowPawn.SetStance` rotation branch (ST2):** on a live player pawn whose current stance allows crouching, switch
-   to a stance with `bCanCrouch == false` while facing a non-zero yaw/pitch and verify `Pawn.DesiredRotation` and
-   `Controller.Rotation` both match `Pawn.Rotation` immediately after `SetStance` returns `true`.
+1. **`WillowPawn.SetStance` rotation branch (ST2):** on a live player pawn whose current stance allows aim offsets
+   (`aim_test == true`), switch to a stance with `bCanUseAimOffsets == false` while facing a non-zero yaw/pitch and
+   verify `Pawn.DesiredRotation` and `Controller.Rotation` both match `Pawn.Rotation` immediately after `SetStance`
+   returns `true`.
 2. **`WillowAIPawn.SetStance` Hook 1 (dodge timer):** on a live Bandit / AI pawn whose `BodyClass` has positive
    `MovementDodgeTime`, call `SetStance` with a stance having `bAllowMovementDodges == true` vs `false` and verify
    `IsTimerActive('DoMovementDodge')` becomes true only in the allowed case with remaining time inside `[Min, Max]`.

@@ -6,7 +6,7 @@ AI-assisted (Antigravity). Lane `ANALYST-STANCE-AND-DEATH-TOSS-GAPS`.
 
 Two combat modules on `origin/main` (`221bff25f`) still carried `NotRead` stops:
 - `crates/ow-combat/src/stance.rs` (6 `NotRead` paths across 4 call sites: `NOT_LOADED` for player/AI residency and
-  missing CDO, `ROTATION` for the `WillowPawn.SetStance` crouch-disable branch, `CRATE_OWNED` for cross-crate
+  missing CDO, `ROTATION` for the `WillowPawn.SetStance` aim-disable branch, `CRATE_OWNED` for cross-crate
   `BehaviorKernel` consumers, and `AI_STANCE_POST_BASE_HOOKS` for `WillowAIPawn.SetStance`);
 - `crates/ow-combat/src/death/toss.rs` (6 `NotRead` call sites flowing through `resident`: unloaded `Controller`,
   `WillowAIPawn` receiver, `ItemTossTargetActors` entries, `WorldInfo`, and `WillowPawn` receiver).
@@ -17,11 +17,11 @@ Record the clean-room analysis closing all 12 remaining `NotRead` stops in
 [docs/verification/NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md](../../verification/NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md) so a
 separate implementer lane can close every `NotRead` in both files:
 
-1. **`WillowPawn.SetStance` crouch-disable rotation branch (`stance.rs:402`, ST2):** when `Controller != None` and
-   `bCanCrouch` transitions from `true` to `false`, copies `Pawn.DesiredRotation = Pawn.Rotation` and calls
-   `Controller.SetRotation(Pawn.Rotation)` (`Actor.SetRotation` / `MoveActor`). Non-colliding unattached controllers
-   write `Controller.Rotation = Pawn.Rotation` directly; colliding or attachment-bearing controllers reclassify to
-   `NotPorted` until general `MoveActor` sweep is wired.
+1. **`WillowPawn.SetStance` aim-disable rotation branch (`stance.rs:402`, ST2):** when `Controller != None` and
+   the aim test (`NATIVE_MAYA9_AND_AFTER.md` section 3.1) transitions from `true` to `false`, copies
+   `Pawn.DesiredRotation = Pawn.Rotation` and calls `Controller.SetRotation(Pawn.Rotation)` (`Actor.SetRotation` /
+   `MoveActor`). Non-colliding unattached controllers write `Controller.Rotation = Pawn.Rotation` directly; colliding
+   or attachment-bearing controllers reclassify to `NotPorted` until general `MoveActor` sweep is wired.
 2. **`WillowAIPawn.SetStance` post-base AI hooks (`stance.rs:629`, ST4a–ST4b):** shared by `WillowAIPawn`,
    `WillowAICranePawn`, and `DeployableTurretActor`. After base `WillowPawn.SetStance` returns `true`, runs four hooks
    in order:

@@ -63,7 +63,7 @@ Update this file in the commit that changes a number. Paste real output in repor
 **ANALYST-STANCE-AND-DEATH-TOSS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-stance-and-death-toss-gaps from main 221bff25f):**
 AI-assisted (Antigravity). Decision `2026-12-05-90` and `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` close all 12 remaining
 `NotRead` paths across `crates/ow-combat/src/stance.rs` (6) and `crates/ow-combat/src/death/toss.rs` (6) for follow-up
-implementer lanes (all binary-derived rules UNVERIFIED in the running game): (1) `WillowPawn.SetStance` crouch-disable
+implementer lanes (all binary-derived rules UNVERIFIED in the running game): (1) `WillowPawn.SetStance` aim-disable
 rotation branch copies `Pawn.DesiredRotation = Pawn.Rotation` and calls `Controller.SetRotation(Pawn.Rotation)`;
 (2) `WillowAIPawn.SetStance` (shared by `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`) runs four
 post-base hooks after base returns `true` (Hook 1 `bAllowMovementDodges` + parent-walked `MovementDodgeTime`
