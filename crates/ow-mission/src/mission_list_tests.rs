@@ -240,7 +240,12 @@ fn an_expansion_group_counts_from_its_base() {
     let mut t = toy(&list);
     match t.build() {
         Err(VmError::NotYet(n)) => {
-            assert!(n.missing == Missing::NotRead && n.what == format!("stopped after partial writes: {NEEDS_LOAD}"), "{n}")
+            assert!(
+                n.missing == Missing::NotPorted
+                    && n.what == format!("stopped after partial writes: {NEEDS_LOAD}")
+                    && n.record == RECORD_GAPS,
+                "{n}"
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -271,13 +276,15 @@ fn cycles_are_bad_data_found_before_any_write() {
     }
 }
 
-/// A second build in one world is `NotYet { NotRead }` (hub ruling 1).
+/// A second build in one world is `NotYet { NotPorted }` (host lifecycle invariant; section 1.1).
 #[test]
-fn a_second_build_is_not_read() {
+fn a_second_build_is_not_ported() {
     let mut t = toy(&[m("Story0", true, &[], None)]);
     let mut built = true;
     match build(&mut t.vm, t.tracker, &mut built) {
-        Err(VmError::NotYet(n)) => assert!(n.missing == Missing::NotRead && n.what == SECOND_BUILD && n.record == RECORD, "{n}"),
+        Err(VmError::NotYet(n)) => {
+            assert!(n.missing == Missing::NotPorted && n.what == SECOND_BUILD && n.record == RECORD_GAPS, "{n}")
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -301,10 +308,11 @@ fn the_second_pass_moves_a_missions_own_dependencies_before_it() {
     }
 }
 
-/// The hub's steer: two definitions with the same object name and number (here in two loaded packages) are
-/// `NotYet { NotRead }`, "the visit order of equal mission names", before any write.
+/// Two definitions with the same object name and number (here in two loaded packages) are `NotYet { NotPorted }`,
+/// "the visit order of equal mission names" (section 1.3: cross-package `GUObjectArray` order unmodelled), before any
+/// write.
 #[test]
-fn equal_mission_names_are_not_read() {
+fn equal_mission_names_are_not_ported() {
     let dir = std::env::temp_dir().join(format!("ow-mission-list-tie-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&dir);
     let list = [m("Twin", false, &[], None)];
@@ -319,12 +327,12 @@ fn equal_mission_names_are_not_read() {
     }
     let mut built = false;
     match build(&mut vm, tracker, &mut built) {
-        Err(VmError::NotYet(n)) => assert!(n.missing == Missing::NotRead && n.what == TIE, "{n}"),
+        Err(VmError::NotYet(n)) => assert!(n.missing == Missing::NotPorted && n.what == TIE && n.record == RECORD_GAPS, "{n}"),
         other => panic!("{other:?}"),
     }
     assert!(built, "the build ran (and refused): a later request is the second-build refusal");
     match build(&mut vm, tracker, &mut built) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.what, SECOND_BUILD),
+        Err(VmError::NotYet(n)) => assert!(n.missing == Missing::NotPorted && n.what == SECOND_BUILD, "{n}"),
         other => panic!("{other:?}"),
     }
     let class = vm.space.heap.get(tracker).unwrap().class;
@@ -333,10 +341,11 @@ fn equal_mission_names_are_not_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The second pass's edge (section 3, step 6): SideK is SideM's dependency and stands after it in the bucket, so the
-/// dry run refuses with `NotYet { NotRead }` before any field write. Bucket 0 fills A, M, Z, then K after Z.
+/// The second pass's edge (section 1.4): SideK is SideM's dependency and stands after it in the bucket (where native
+/// executes an unadjusted-index `insert(target) + remove(cand)` defect), so the port refuses with `VmError::Script`
+/// before any field write. Bucket 0 fills A, M, Z, then K after Z.
 #[test]
-fn a_dependency_after_its_mission_is_not_read_before_any_write() {
+fn a_dependency_after_its_mission_is_script_error_before_any_write() {
     let list = [
         m("Story0", true, &[], None),
         m("SideA", false, &["Story0"], None),
@@ -346,9 +355,7 @@ fn a_dependency_after_its_mission_is_not_read_before_any_write() {
     ];
     let mut t = toy(&list);
     match t.build() {
-        Err(VmError::NotYet(n)) => {
-            assert!(n.missing == Missing::NotRead && n.what == format!("stopped after partial writes: {EDGE}"), "{n}")
-        }
+        Err(VmError::Script { message, .. }) => assert!(message.contains(EDGE), "{message}"),
         other => panic!("{other:?}"),
     }
     for x in &list {
