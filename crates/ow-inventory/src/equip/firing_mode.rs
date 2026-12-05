@@ -15,7 +15,7 @@
 //!
 //! A part that is None is skipped. Each object is "reached" only when the rule reads it, through the caller's step:
 //! the native's step is load-free ([`resident`]: an unloaded store handle, a failed one, or a slotless stand-in is
-//! `NotYet { NotRead }` naming it), while the shot path's step loads it. Each object reached must declare its mode
+//! `NotYet { LayerAbsent("ow-defs") }` naming it), while the shot path's step loads it. Each object reached must declare its mode
 //! field as an object reference, else `VmError::Script` naming it. The mode is returned as the field holds it (a
 //! store handle is not loaded). Nothing is written and nothing is cached.
 //!
@@ -36,6 +36,8 @@ use super::bad;
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_WEAPON_GET_FIRING_MODE.md";
+/// The follow-up residency-reclassification record (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 4).
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md (section 4)";
 /// The native key.
 pub const KEY: &str = "WillowWeapon.GetFiringModeDefinition()";
 const WHAT: &str = "WillowWeapon.GetFiringModeDefinition";
@@ -74,7 +76,12 @@ fn mode_of(vm: &Vm, part: Part, o: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let path = || ow_world::world::pawn_meshes::handle_path(vm, o);
     let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("the {} {} declares no {name}", part.label(), path())))?;
-    if !vm.space.classes.decl(p).is_some_and(|d| matches!(d.kind, PropKind::Object { .. })) {
+    if !vm
+        .space
+        .classes
+        .decl(p)
+        .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+    {
         return Err(bad(WHAT, format!("the {} {} declares {name} as something other than an object", part.label(), path())));
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
@@ -109,19 +116,25 @@ pub fn rule(
     }
 }
 
-/// The native's load-free step: `o` as it is when resident, else `NotYet { NotRead }` naming it (module
+/// The native's load-free step: `o` as it is when resident, else `NotYet { LayerAbsent("ow-defs") }` naming it (module
 /// documentation). Never a load, never a retry of a failed one.
 pub fn resident(vm: &mut Vm, part: Part, o: ObjRef) -> Result<ObjRef, VmError> {
-    let path = ow_world::world::pawn_meshes::handle_path(vm, o);
-    if vm.defs.is_failed(&vm.space, o) {
-        return Err(NotYet::not_read(format!("{WHAT}: the {} {path}, whose load failed", part.label()), RECORD).into());
-    }
     let x = vm.space.heap.get(o)?;
     let slotless = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let path = ow_world::world::pawn_meshes::handle_path(vm, o);
+    if vm.defs.is_failed(&vm.space, o) {
+        return Err(NotYet::layer_absent(
+            format!("{WHAT}: the {} {path}, whose load failed", part.label()),
+            "ow-defs",
+            GAPS_RECORD,
+        )
+        .into());
+    }
     if vm.defs.is_unloaded(&vm.space, o) || slotless {
-        return Err(NotYet::not_read(
+        return Err(NotYet::layer_absent(
             format!("{WHAT}: the {} {path}, which the store has not loaded (a load is a write)", part.label()),
-            RECORD,
+            "ow-defs",
+            GAPS_RECORD,
         )
         .into());
     }
@@ -134,8 +147,11 @@ fn definition_data(vm: &Vm, weapon: ObjRef) -> Result<[Option<ObjRef>; 3], VmErr
     let path = || ow_attr::eval::class_path(&vm.space, weapon);
     let p = vm.space.prop(class, "DefinitionData").ok_or_else(|| bad(WHAT, format!("{} declares no DefinitionData", path())))?;
     let expected = vm.space.classes.struct_by_path(DEFINITION_DATA);
-    let ty = match vm.space.classes.decl(p).map(|d| &d.kind) {
-        Some(PropKind::Struct(ty)) if Some(*ty) == expected => *ty,
+    let ty = match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 => match &d.kind {
+            PropKind::Struct(ty) if Some(*ty) == expected => *ty,
+            _ => return Err(bad(WHAT, format!("{} declares DefinitionData as something other than a {DEFINITION_DATA}", path()))),
+        },
         _ => return Err(bad(WHAT, format!("{} declares DefinitionData as something other than a {DEFINITION_DATA}", path()))),
     };
     let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| bad(WHAT, "DefinitionData has no struct layout"))?;
@@ -149,7 +165,7 @@ fn definition_data(vm: &Vm, weapon: ObjRef) -> Result<[Option<ObjRef>; 3], VmErr
             .find(name)
             .and_then(|n| layout.field(n))
             .ok_or_else(|| bad(WHAT, format!("DefinitionData has no {name}")))?;
-        if !matches!(decl.kind, PropKind::Object { .. }) {
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
             return Err(bad(WHAT, format!("DefinitionData's {name} is not an object reference")));
         }
         *slot = match s.fields.get(index as usize) {

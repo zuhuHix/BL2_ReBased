@@ -34,16 +34,26 @@ fn fx_in(mode: ParityMode) -> Fx {
     let o = PropKind::Object { class: object };
     let actor = vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
 
-    // WorldInfo & GRI & Controllers.
+    // WorldInfo & GRI & Controllers & PRI & Vehicle.
     let wi_props = vec![decl(&mut vm, "GRI", o.clone())];
     vm.space.classes.define("Engine.WorldInfo", Some(actor), wi_props).unwrap();
-    let gri_props = vec![decl(&mut vm, "CurrentPlaythrough", PropKind::Int)];
+    let gri_props = vec![
+        decl(&mut vm, "CurrentPlaythrough", PropKind::Int),
+        decl(&mut vm, "OverpowerLevelModifier", PropKind::Int),
+    ];
     vm.space.classes.define(WILLOW_GRI, Some(actor), gri_props).unwrap();
+    let pri_base = vm.space.classes.define("Engine.PlayerReplicationInfo", Some(actor), vec![]).unwrap();
+    let wpri_props = vec![decl(&mut vm, "ExpLevel", PropKind::Int)];
+    vm.space.classes.define(WILLOW_PRI, Some(pri_base), wpri_props).unwrap();
     let ctrl = vm.space.classes.define("Engine.Controller", Some(actor), vec![]).unwrap();
     vm.space.classes.define(WILLOW_PLAYER_CONTROLLER, Some(ctrl), vec![]).unwrap();
 
     // Pawns.
-    let pawn_props = vec![decl(&mut vm, "Controller", o.clone())];
+    let pawn_props = vec![
+        decl(&mut vm, "Controller", o.clone()),
+        decl(&mut vm, "PlayerReplicationInfo", o.clone()),
+        decl(&mut vm, "DrivenVehicle", o.clone()),
+    ];
     let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), pawn_props).unwrap();
     let wp_props = vec![decl(&mut vm, "GameStage", PropKind::Int)];
     let willow_pawn = vm.space.classes.define(WILLOW_PAWN, Some(pawn), wp_props).unwrap();
@@ -116,13 +126,13 @@ fn script<T: std::fmt::Debug>(r: Result<T, VmError>) {
     assert!(matches!(r, Err(VmError::Script { .. })), "expected VmError::Script, got {r:?}");
 }
 
-fn not_read<T: std::fmt::Debug>(r: Result<T, VmError>) -> String {
+fn layer_absent_defs<T: std::fmt::Debug>(r: Result<T, VmError>) -> String {
     match r {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"), "{n}");
             n.what.to_string()
         }
-        other => panic!("expected NotRead, got {other:?}"),
+        other => panic!("expected LayerAbsent(\"ow-defs\"), got {other:?}"),
     }
 }
 
@@ -173,11 +183,40 @@ fn base_and_player_pawn_setter_is_no_op_and_getter_handles_playthrough_and_uvhm(
         assert_eq!(x.marks(), before);
     }
 
-    // Playthrough 2 (UVHM) with resident WillowPlayerController -> NotRead, zero writes.
+    // Playthrough 2 (UVHM) with resident WillowPlayerController:
+    // - Missing PRI -> GetExpLevel() == 0 != 80 -> falls back to GameStage (12).
     x.set(gri, "CurrentPlaythrough", Value::Int(2));
     let before = x.marks();
-    assert_eq!(not_read(x.vm.call(x.get_fn, Some(pp), vec![])), UVHM_OVERPOWER_CHECK);
+    assert_eq!(x.vm.call(x.get_fn, Some(pp), vec![]).unwrap().ret, Value::Int(12));
     assert_eq!(x.marks(), before);
+
+    // - Non-Willow PRI -> GetExpLevel() == 0 != 80 -> falls back to GameStage (12).
+    let plain_pri = x.make("Engine.PlayerReplicationInfo");
+    x.set(pp, "PlayerReplicationInfo", Value::Object(Some(plain_pri)));
+    assert_eq!(x.vm.call(x.get_fn, Some(pp), vec![]).unwrap().ret, Value::Int(12));
+
+    // - WillowPlayerReplicationInfo at level 79 -> falls back to GameStage (12).
+    let wpri = x.make(WILLOW_PRI);
+    x.set(wpri, "ExpLevel", Value::Int(79));
+    x.set(pp, "PlayerReplicationInfo", Value::Object(Some(wpri)));
+    assert_eq!(x.vm.call(x.get_fn, Some(pp), vec![]).unwrap().ret, Value::Int(12));
+
+    // - WillowPlayerReplicationInfo at level 80 -> returns 80 + GRI.OverpowerLevelModifier (unclamped).
+    x.set(wpri, "ExpLevel", Value::Int(80));
+    for (op, want) in [(0, 80), (8, 88), (10, 90), (-2, 78)] {
+        x.set(gri, "OverpowerLevelModifier", Value::Int(op));
+        let before = x.marks();
+        assert_eq!(x.vm.call(x.get_fn, Some(pp), vec![]).unwrap().ret, Value::Int(want), "op={op}");
+        assert_eq!(x.marks(), before);
+    }
+
+    // - DrivenVehicle.PlayerReplicationInfo fallback when pawn.PlayerReplicationInfo is None.
+    let vehicle = x.make("Engine.Pawn");
+    x.set(pp, "PlayerReplicationInfo", Value::Object(None));
+    x.set(pp, "DrivenVehicle", Value::Object(Some(vehicle)));
+    x.set(vehicle, "PlayerReplicationInfo", Value::Object(Some(wpri)));
+    x.set(gri, "OverpowerLevelModifier", Value::Int(6));
+    assert_eq!(x.vm.call(x.get_fn, Some(pp), vec![]).unwrap().ret, Value::Int(86));
 
     // Playthrough 2 with non-player controller -> falls back to GameStage.
     x.set(pp, "Controller", Value::Object(Some(non_player)));
@@ -189,8 +228,8 @@ fn unloaded_objects_and_malformed_declarations_refuse_without_writing() {
     let mut x = fx();
     let cold_ai = x.lazy(WILLOW_AI_PAWN);
     let before = x.marks();
-    not_read(x.vm.call(x.get_fn, Some(cold_ai), vec![]));
-    not_read(x.vm.call(x.set_fn, Some(cold_ai), vec![Value::Int(5)]));
+    layer_absent_defs(x.vm.call(x.get_fn, Some(cold_ai), vec![]));
+    layer_absent_defs(x.vm.call(x.set_fn, Some(cold_ai), vec![Value::Int(5)]));
     assert_eq!(x.marks(), before);
 
     // Non-WillowPawn receiver, mistyped fields, fixed arrays, bad arg 0 -> VmError::Script.

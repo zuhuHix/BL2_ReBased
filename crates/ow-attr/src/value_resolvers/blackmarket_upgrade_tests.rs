@@ -328,7 +328,7 @@ fn reference_answers_the_unregistered_refusal() {
     let at = attr(&mut fx, pc, Some(up));
     let e = read(&mut fx, at, Ok(None), false).0.unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
-    assert!(matches!(n.missing, Missing::NotRead), "{n:?}");
+    assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
     // The class as the object space spells it, as the registry printed it (review r3 of #458, item 4).
     let spelled = crate::eval::class_path(&fx.w.space, fx.w.space.heap.get(at).map(|_| ()).map(|()| {
         let p = fx.w.space.prop(fx.w.space.heap.get(at).unwrap().class, "ValueResolverChain").unwrap();
@@ -483,7 +483,7 @@ fn reference_preflight_refuses_the_class_as_before() {
     let sys = system();
     let e = sys.preflight_read(at, &mut EvalCx::new(&mut fx.w)).unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert_eq!(n.what.as_ref(), format!("value resolver class {CLASS}"));
     // Off passes the same preflight.
     let mut off = Fx::new();
@@ -737,5 +737,5 @@ fn the_resident_preflight_keeps_the_reference_refusal() {
     let at = attr(&mut fx, pc, Some(up));
     let e = system().preflight_read_resident(at, &mut EvalCx::new(&mut fx.w)).unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
-    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, format!("value resolver class {CLASS}").as_str()));
+    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, format!("value resolver class {CLASS}").as_str()));
 }

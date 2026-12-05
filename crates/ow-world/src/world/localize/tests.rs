@@ -184,26 +184,72 @@ fn missing_files_sections_keys_and_final_marker() {
         b.get("ToySection", "Absent###tail", "NoFile").unwrap(),
         "?INT?NoFile.ToySection.Absent"
     );
+    // Pre-init (not_ready): returns KeyName directly without "###" truncation (gaps section 5.2 step 8).
     assert_eq!(
         Localization::not_ready()
             .get("unused", "Key###tail", "../unused")
             .unwrap(),
-        "Key"
+        "Key###tail"
     );
 }
 
 #[test]
-fn unread_selected_syntax_is_typed_and_unused_entries_are_allowed() {
+fn native_int_rules_literal_keys_duplicates_quotes_escapes_continuations_and_percent() {
     let f = Fixture::new();
-    f.file(2, "ToyText.int", "[ToySection]\nGood=usable\nEscape=one\\ntwo\nArray[0]=x\nQuoted=\"one\\\"two\"\n[Unused]\nUnknown[0]=\\q\n");
+    let content = concat!(
+        "[ToySection]\n",
+        "Key[0]=LiteralArrayVal\n",
+        "Dup=first\n",
+        "DUP=second\n",
+        "QuotedEsc=\"a\\\"b\\\\c\\nd\"\n",
+        "QuotedEmbed=\"say \"hi\" now\"\n",
+        "QuotedUnclosed=\"no_closing_quote\n",
+        "QuotedHex=\"\\41\\62\\43\"\n",
+        "UnquotedEsc=line1\\nline2\\r\\t\\\\kept\\\"kept\"\n",
+        "Continued=alpha\\\\\r\n\tbeta\n",
+        "Pct=100% done\n",
+        "BrokenHeader\n",
+        "[UnclosedSection\n",
+        "AfterUnclosed=still_in_toy\n",
+        "NoEqualsLine\n",
+        "CutReady=visible###hidden\n",
+    );
+    f.file(2, "ToyText.int", content);
     let mut b = f.backend();
-    assert_eq!(b.get("ToySection", "Good", "ToyText").unwrap(), "usable");
-    for key in ["Escape", "Array", "Array[0]", "Quoted"] {
-        assert!(
-            matches!(b.get("ToySection", key, "ToyText"), Err(VmError::NotYet(_))),
-            "{key}"
-        );
-    }
+
+    // Literal FName key matching: Key[0] does NOT match "Key" and DOES match "Key[0]".
+    assert_eq!(b.get("ToySection", "Key", "ToyText").unwrap(), "?INT?ToyText.ToySection.Key?");
+    assert_eq!(b.get("ToySection", "Key[0]", "ToyText").unwrap(), "LiteralArrayVal");
+    assert_eq!(b.get("ToySection", "key[0]", "ToyText").unwrap(), "LiteralArrayVal");
+
+    // Duplicate keys: last occurrence wins.
+    assert_eq!(b.get("ToySection", "Dup", "ToyText").unwrap(), "second");
+
+    // Quoted value decoding: \", \\, \n, embedded unescaped ", missing trailing ", and \XX hex escape.
+    assert_eq!(b.get("ToySection", "QuotedEsc", "ToyText").unwrap(), "a\"b\\c\nd");
+    assert_eq!(b.get("ToySection", "QuotedEmbed", "ToyText").unwrap(), "say \"hi\" now");
+    assert_eq!(b.get("ToySection", "QuotedUnclosed", "ToyText").unwrap(), "no_closing_quote");
+    assert_eq!(b.get("ToySection", "QuotedHex", "ToyText").unwrap(), "AbC");
+
+    // Unquoted value decoding on .int: \n, \r, \t only; \\, \", and trailing " stay literal.
+    assert_eq!(
+        b.get("ToySection", "UnquotedEsc", "ToyText").unwrap(),
+        "line1\nline2\r\t\\\\kept\\\"kept\""
+    );
+
+    // Trailing \\ line continuation replaces \\ and following \r\n\t with spaces and merges next line.
+    assert_eq!(b.get("ToySection", "Continued", "ToyText").unwrap(), "alpha     beta");
+
+    // Whole-file % -> ` replacement on .int.
+    assert_eq!(b.get("ToySection", "Pct", "ToyText").unwrap(), "100` done");
+
+    // Unclosed '[' line falls through without error and keeps current section active.
+    assert_eq!(b.get("ToySection", "AfterUnclosed", "ToyText").unwrap(), "still_in_toy");
+
+    // Ready lookup applies ### truncation.
+    assert_eq!(b.get("ToySection", "CutReady", "ToyText").unwrap(), "visible");
+
+    // Language/options outside INT + SHOWMISSINGLOC=false still return NotPorted.
     assert!(matches!(
         Localization::ready(f.roots(), "FRA", false),
         Err(VmError::NotYet(_))
@@ -219,22 +265,10 @@ fn unread_selected_syntax_is_typed_and_unused_entries_are_allowed() {
 }
 
 #[test]
-fn corrupt_or_ambiguous_selected_data_does_not_fall_back() {
+fn corrupt_utf16_does_not_fall_back() {
     let f = Fixture::new();
     f.file(0, "ToyText.int", "[ToySection]\nKey=fallback\n");
     let path = f.file(2, "ToyText.int", "");
-    for text in [
-        "[ToySection]\nKey=one\nKEY=two",
-        "[ToySection]\nKey=\"unclosed",
-        "[ToySection\nKey=bad",
-        "[ToySection]\nKey",
-    ] {
-        f.file(2, "ToyText.int", text);
-        assert!(matches!(
-            f.backend().get("ToySection", "Key", "ToyText"),
-            Err(VmError::Script { .. })
-        ));
-    }
     for bytes in [
         vec![0xff, 0xfe, 1],
         vec![0xff, 0xfe, 0, 0xd8],
