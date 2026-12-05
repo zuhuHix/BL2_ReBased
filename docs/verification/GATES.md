@@ -60,6 +60,20 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ANIM-NODE-INIT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-node-init-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_NODE_INIT_GAPS.md closes all remaining behavioural `NotRead` stops
+in `crates/ow-world/src/world/anim_node_init.rs` (runtime stops await the follow-up implementation lane): `ON_INIT`
+(confirmed `OnInit` event), `SEQUENCE_CHANGE` (`CachedBoneAtoms` clear + `AnimMetaData_SkelControl` /
+`AnimMetaData_SkelControlKeyFrame` cleanup on `MetaDataSkelControlList`), `CAMERA` (`StopCameraAnim` base vs
+`WillowAnimNodeSequence` override), `ADDITIVE_AUTO_NAME_ISSUING` (unconditional `"Add_None"` + `SetAddAnim`) and
+`ADDITIVE_LINKUP` (`AnimSet.GetMeshLinkupIndex` building `LinkupCache` / `BoneToTrackTable` / translation flags),
+`set_active_child` (`AnimNodeBlendList.SetActiveChild` shared by all 20 subclasses + `AnimNodeSlot.SetTargetAnim`
+shared by all 4 subclasses including `OnAnimEnd`), `ENTRY_WEIGHTS` (`AnimNodeSpecialMoveBlend` /
+`WillowAnimNode_WeaponRecoil` per-bone entry weight builder), and a complete 59-class `Engine.AnimNode` census across
+all nine cooked code packages (46 classes mapped to existing A-H/Slot with `WillowAnimNode_AddCameraBone` builder
+override, plus 13 classes across 12 dedicated Engine/WillowGame `InitAnim` overrides including `AnimNodeCrossfader` ->
+B). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-NNN`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
