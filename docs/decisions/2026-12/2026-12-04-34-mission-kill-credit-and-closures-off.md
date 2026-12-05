@@ -45,10 +45,11 @@ checks):
   `item_reward_max_level_cap_for` / `MissionScript::item_reward_max_level_cap` (50 on playthroughs 0 and 1, UVHM DLC +
   OP cap on playthrough 2) and the explicit opt-in Off-only `ItemSpawnedTelemetryNoOp` /
   `enable_item_spawned_telemetry_no_op` / `record_item_spawned_telemetry` stand-in (Hub ruling 2, refused in
-  `Reference`, logged when enabled); binds `MissionTracker.NotifyPawnDied` and
-  `WillowLeviathanService.RecordItemSpawnedEventForPlayer` in Off when declared and unbound (using
-  `is_bound_unaudited` so existing `ow-combat` worlds keep first-wins without a duplicate error or shadow); adds finite
-  float checks in Off `GetCurrencyReward`.
+  `Reference`, logged when enabled); exposes explicit Off-only strict binders `MissionScript::bind_notify_pawn_died`
+  and `MissionScript::bind_record_item_spawned_telemetry` (skipping only confirmed absence and refusing duplicate
+  registrations without `is_bound_unaudited` set-up bypasses, so `ow-combat` worlds keep single ownership with zero
+  shadows until the follow-up integration lane transfers ownership); adds finite float checks in Off
+  `GetCurrencyReward`.
 - **`crates/ow-mission/src/tracker/kill_credit_tests.rs`, `tracker/tests.rs`, `bridge/tests.rs`:** updates the three
   closed `NotRead` tests and adds synthetic unit tests covering section 4 test oracles 1–5, preflight/residency/scalar
   `array_dim == 1`/finite checks, playthrough cap, Hub ruling 2 telemetry stand-in, and `Reference` invariance.

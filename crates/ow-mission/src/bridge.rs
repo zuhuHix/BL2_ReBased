@@ -198,7 +198,17 @@ pub fn record_item_spawned_telemetry(vm: &mut Vm, source: u8) -> Result<(), VmEr
         }
         return Ok(());
     }
-    Err(NotYet::not_ported(ITEM_SPAWNED_TELEMETRY_REFUSAL, RECORD_KILL_CREDIT).into())
+    if source == MISSION_REWARD_TELEMETRY_SOURCE {
+        Err(NotYet::not_ported(ITEM_SPAWNED_TELEMETRY_REFUSAL, RECORD_KILL_CREDIT).into())
+    } else {
+        Err(NotYet::not_ported(
+            format!(
+                "WillowLeviathanService.RecordItemSpawnedEventForPlayer (source {source}): the telemetry record"
+            ),
+            RECORD_KILL_CREDIT,
+        )
+        .into())
+    }
 }
 
 /// Playthrough-adjusted max-level cap for `MissionDefinition.GetItemRewardsForPlayer`
@@ -794,15 +804,16 @@ fn bind_optional(vm: &mut Vm, path: &str, f: NativeFn) -> Result<(), MissionErro
     }
 }
 
-/// Like [`bind_optional`], but skips binding when another pack (`ow-combat` in `--combat-run`) already bound `path`
-/// first, using an unaudited check so the shadow audit does not treat it as an unexpected duplicate while `ow-combat`
-/// still holds its own binding in this lane's `ow-mission`-only scope.
-fn bind_optional_if_unbound(vm: &mut Vm, path: &str, f: NativeFn) -> Result<(), MissionError> {
-    if let Ok(id) = native_at(vm, path)
-        && !vm.is_bound_unaudited(id)
-    {
-        vm.register_native_for(id, f)?;
+/// Strictly binds an optional native (`find_function_if_any` skips only confirmed absence; real lookup errors and
+/// duplicate registrations fail instead of silently shadowing an existing binding).
+fn bind_declared_strict(vm: &mut Vm, path: &str, f: NativeFn) -> Result<(), MissionError> {
+    let Some(id) = vm.find_function_if_any(path)? else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(());
     }
+    vm.register_native_for(id, f)?;
     Ok(())
 }
 
@@ -1284,22 +1295,6 @@ impl MissionScript {
             for (path, body) in OFF_ONLY {
                 bind_optional(vm, path, self.native(path, body))?;
             }
-            // Off-only kill-credit native (NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md sections 2.2-2.3, UNVERIFIED):
-            // bound when declared and not already bound by `ow-combat`.
-            bind_optional_if_unbound(
-                vm,
-                "WillowGame.MissionTracker.NotifyPawnDied",
-                self.native("WillowGame.MissionTracker.NotifyPawnDied", MissionScript::n_notify_pawn_died),
-            )?;
-            // Off-only Leviathan item-spawned telemetry native (Hub ruling 2 of 2026-12-04-29, UNVERIFIED).
-            bind_optional_if_unbound(
-                vm,
-                "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
-                self.native(
-                    "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
-                    MissionScript::n_record_item_spawned_telemetry,
-                ),
-            )?;
             // Engine.GearboxEngineGlobals.GetGearboxEngineGlobals (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md,
             // NATIVE_WILLOW_GLOBALS.md; UNVERIFIED): same world globals singleton in Off only; Reference unchanged,
             // and adopted map-route worlds leave it to `ow_inventory::globals::register` (zero shadows).
@@ -2042,6 +2037,28 @@ impl MissionScript {
         self.inner.mission.notify_pawn_died(vm, self.inner.o.tracker, event)
     }
 
+    /// Explicitly binds `WillowGame.MissionTracker.NotifyPawnDied` in `ParityMode::Off` only (`Reference` binds
+    /// nothing). Skips only confirmed absence and refuses duplicate registrations strictly (zero silent shadows;
+    /// callers composing `ow-combat` keep single ownership without `is_bound_unaudited` set-up bypasses).
+    pub fn bind_notify_pawn_died(&self, vm: &mut Vm) -> Result<(), MissionError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(());
+        }
+        const PATH: &str = "WillowGame.MissionTracker.NotifyPawnDied";
+        bind_declared_strict(vm, PATH, self.native(PATH, MissionScript::n_notify_pawn_died))
+    }
+
+    /// Explicitly binds `WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer` in `ParityMode::Off` only
+    /// (`Reference` binds nothing; Hub ruling 2 of `2026-12-04-29`, UNVERIFIED). Skips only confirmed absence and
+    /// refuses duplicate registrations strictly (zero silent shadows).
+    pub fn bind_record_item_spawned_telemetry(&self, vm: &mut Vm) -> Result<(), MissionError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(());
+        }
+        const PATH: &str = "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer";
+        bind_declared_strict(vm, PATH, self.native(PATH, MissionScript::n_record_item_spawned_telemetry))
+    }
+
     // The availability queries (bridge note, "Availability queries"; `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`
     // section 2.4.1, UNVERIFIED): a mission without a record (any other mission of the director's table) is NotStarted
     // and is not offered here (the tracker holds one mission). In Off, a Complete mission with `bRepeatable` is
@@ -2716,6 +2733,16 @@ impl MissionScript {
         }
         kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
         let arg0 = c.arg(0)?.clone();
+        if matches!(arg0, Value::Object(None) | Value::None) {
+            return Ok(Value::None);
+        }
+        if !matches!(arg0, Value::Object(Some(_))) {
+            return Err(kill_credit::script_err(
+                WHAT,
+                format!("Mission holds {}, expected Object or None", arg0.kind_name()),
+            )
+            .into());
+        }
         if !self.is_mission(c.vm, &arg0)? {
             return Ok(Value::None);
         }

@@ -634,7 +634,9 @@ pub fn classify_damage_causer(
         }
     }
 
-    if let Some(actor) = candidate {
+    if result == damage_causer_type::UNKNOWN
+        && let Some(actor) = candidate
+    {
         if is_projectile(vm, actor)? {
             resident(vm, actor, WHAT, RECORD)?;
             if let Some(instigator) = optional_scalar_object(vm, actor, "Instigator", WHAT)? {

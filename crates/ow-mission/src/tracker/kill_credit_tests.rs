@@ -1390,6 +1390,14 @@ fn oracle4_translate_objective_count_and_should_grant_alternate_reward_by_mode()
 #[test]
 fn oracle5_end_to_end_notify_pawn_died_registration_and_unregistration() {
     let mut env = build_closure_env(ParityMode::Off, false);
+    env.world.vm.audit_native_shadows();
+    env.script.bind_notify_pawn_died(&mut env.world.vm).unwrap();
+    assert!(env.world.vm.native_shadows().is_empty(), "zero shadows on explicit bind");
+    // Strict registration: a duplicate bind refuses with Registration rather than silently shadowing.
+    assert!(matches!(
+        env.script.bind_notify_pawn_died(&mut env.world.vm),
+        Err(ow_behavior::provider::BehaviorError::Vm(VmError::Registration { .. }))
+    ));
     let gri = {
         let wi = env.world.actors().borrow().world_info().unwrap();
         let cls = env.world.vm.space.heap.get(wi).unwrap().class;
@@ -1469,8 +1477,9 @@ fn oracle5_end_to_end_notify_pawn_died_registration_and_unregistration() {
     assert_eq!(env.mission.active_set(), "ClosureMission.SetB");
     assert!(env.mission.kill_stat_snapshot("STAT_TEST").is_empty(), "advancing set unregisters old stat");
 
-    // Reference mode does NOT bind MissionTracker.NotifyPawnDied on MissionScript.
-    let ref_env = build_closure_env(ParityMode::Reference, false);
+    // Reference mode does NOT bind MissionTracker.NotifyPawnDied on MissionScript (even if called explicitly).
+    let mut ref_env = build_closure_env(ParityMode::Reference, false);
+    ref_env.script.bind_notify_pawn_died(&mut ref_env.world.vm).unwrap();
     assert!(!ref_env.world.vm.has_native("MissionTracker.NotifyPawnDied(object,object,object,object,object,bool,object)"));
 }
 
@@ -1533,6 +1542,14 @@ fn item_reward_playthrough_max_level_cap_and_leviathan_telemetry_standin() {
     record_item_spawned_telemetry(&mut env.world.vm, MISSION_REWARD_TELEMETRY_SOURCE).unwrap();
     assert_eq!(env.world.vm.log.last().map(String::as_str), Some(ITEM_SPAWNED_TELEMETRY_LINE));
 
+    env.world.vm.audit_native_shadows();
+    env.script.bind_record_item_spawned_telemetry(&mut env.world.vm).unwrap();
+    assert!(env.world.vm.native_shadows().is_empty(), "zero shadows on explicit telemetry bind");
+    assert!(matches!(
+        env.script.bind_record_item_spawned_telemetry(&mut env.world.vm),
+        Err(ow_behavior::provider::BehaviorError::Vm(VmError::Registration { .. }))
+    ));
+
     let lev_cls = env.world.vm.find_class("WillowGame.WillowLeviathanService").unwrap();
     let lev = env.world.vm.space.alloc(lev_cls, "Leviathan", None, Origin::Runtime).unwrap();
     call_native(
@@ -1585,6 +1602,13 @@ fn item_reward_playthrough_max_level_cap_and_leviathan_telemetry_standin() {
 
     // Reference mode refuses enablement and leaves the native unbound.
     let mut ref_env = build_closure_env(ParityMode::Reference, false);
+    ref_env.script.bind_record_item_spawned_telemetry(&mut ref_env.world.vm).unwrap();
+    let lev_fn = ref_env
+        .world
+        .vm
+        .find_function("WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer")
+        .unwrap();
+    assert!(!ref_env.world.vm.is_bound_unaudited(lev_fn), "Reference leaves telemetry native unbound");
     assert!(matches!(
         enable_item_spawned_telemetry_no_op(&mut ref_env.world.vm),
         Err(VmError::Registration { .. })
@@ -1774,6 +1798,7 @@ fn residency_is_enforced_only_on_dereferenced_objects() {
     // 4. RecordItemSpawnedEventForPlayer with slotless ForPlayer/Inv (never dereferenced) succeeds when stand-in is on,
     //    and CanStartMission rejects non-Object Mission with VmError::Script.
     let mut env = build_closure_env(ParityMode::Off, false);
+    env.script.bind_record_item_spawned_telemetry(&mut env.world.vm).unwrap();
     enable_item_spawned_telemetry_no_op(&mut env.world.vm).unwrap();
     let lev_cls = env.world.vm.find_class("WillowGame.WillowLeviathanService").unwrap();
     let lev = env.world.vm.space.alloc(lev_cls, "Leviathan", None, Origin::Runtime).unwrap();
@@ -1821,4 +1846,77 @@ fn residency_is_enforced_only_on_dereferenced_objects() {
         vec![Value::Int(42)],
     );
     assert!(matches!(bad_can_start, Err(VmError::Script { .. })), "{bad_can_start:?}");
+    let bad_progress = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.GetObjectivesProgress",
+        Some(tracker_obj),
+        vec![Value::Int(42), Value::Array(Rc::new(vec![])), Value::Bool(false)],
+    );
+    assert!(matches!(bad_progress, Err(VmError::Script { .. })), "{bad_progress:?}");
+}
+
+#[test]
+fn notify_pawn_died_marks_partial_writes_on_first_update_tracker_mutation() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    let gri = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let tracker = {
+        let cls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    assert_eq!(env.mission.objective_progress("KillStatObj"), 0);
+
+    // Replace the objective hook with one that returns NotYet WITHOUT touching VM heap/RNG/defs counters.
+    // Because `apply_update` already incremented `KillStatObj` in `MissionSystem`'s state before invoking the hook,
+    // `notify_pawn_died` MUST mark the NotYet with `after_partial_writes`.
+    env.mission.set_objective_hook(Some(Rc::new(|_vm, _path, _bit| {
+        Err(ow_behavior::provider::BehaviorError::Vm(
+            ow_core::NotYet::not_read("toy first-update objective hook stop", super::RECORD).into(),
+        ))
+    })));
+
+    let ai_cls = env.world.vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let ctrl_cls = env.world.vm.find_class("Engine.Controller").unwrap();
+    let cc_cls = env.world.vm.find_class("WillowGame.WillowCharacterClassDefinition").unwrap();
+    let pawn = env.world.vm.space.alloc(ai_cls, "Bandit", None, Origin::Runtime).unwrap();
+    let ctrl = env.world.vm.space.alloc(ctrl_cls, "BanditCtrl", None, Origin::Runtime).unwrap();
+    let cc = env.world.vm.space.alloc(cc_cls, "BanditCC", None, Origin::Runtime).unwrap();
+    let stat = Value::Name(env.world.vm.space.names.intern("STAT_TEST"));
+    let p_stat = env.world.vm.space.prop(cc_cls, "KilledStatID").unwrap();
+    env.world.vm.space.write(cc, PropAddr::scalar(p_stat), stat).unwrap();
+    let p_cc = env.world.vm.space.prop(ctrl_cls, "CharacterClass").unwrap();
+    env.world.vm.space.write(ctrl, PropAddr::scalar(p_cc), Value::Object(Some(cc))).unwrap();
+    let p_ctrl = env.world.vm.space.prop(ai_cls, "Controller").unwrap();
+    env.world.vm.space.write(pawn, PropAddr::scalar(p_ctrl), Value::Object(Some(ctrl))).unwrap();
+
+    let ev = KillEvent {
+        killed_pawn: pawn,
+        instigated_by: None,
+        damage_type_class: Value::None,
+        damage_type_def: None,
+        damage_causer: None,
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    let err = env.mission.notify_pawn_died(&mut env.world.vm, tracker, &ev).unwrap_err();
+    let n = err.not_yet().expect("expected NotYet from first-update hook");
+    assert_eq!(n.missing, Missing::NotRead, "{n}");
+    assert!(
+        ow_core::notyet::is_partial_writes(&n.what),
+        "expected after_partial_writes when first update mutated tracker state, got: {n}"
+    );
+    assert_eq!(env.mission.objective_progress("KillStatObj"), 1);
 }

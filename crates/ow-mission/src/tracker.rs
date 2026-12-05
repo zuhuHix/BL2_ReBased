@@ -1587,10 +1587,13 @@ impl MissionSystem {
             event,
         )?;
         let before = ow_world::pools::Counters::read(vm);
+        let before_state = (self.save_state(), self.inner.state.borrow().effects.len());
         let mut count = 0usize;
         for path in planned {
             let step = self.update_objective_by_path(vm, &path, 0).map_err(|e| {
-                let mutated = count > 0 || before.moved(vm);
+                let state_moved = self.save_state() != before_state.0
+                    || self.inner.state.borrow().effects.len() != before_state.1;
+                let mutated = count > 0 || before.moved(vm) || state_moved;
                 if !mutated {
                     return e;
                 }
