@@ -1,4 +1,4 @@
-## 2026-12-04: Retire all seven Off-mode item pool roll gaps (`ow-items`)
+## 2026-12-05: Retire all seven Off-mode item pool roll gaps (`ow-items`)
 
 AI-assisted (Antigravity). Lane IMPL-ITEM-POOL-ROLL-GAPS, branched from `origin/main` (`5ecc6d82e5`). Clean room:
 implemented solely from the analyst verification record `NATIVE_ITEM_POOL_ROLL_GAPS.md` (PR #871 @ `1ed6a2a`,
