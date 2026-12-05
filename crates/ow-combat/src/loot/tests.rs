@@ -1085,18 +1085,40 @@ impl OffPoolFixture {
                 "bStatic", "bNoDelete", "bDeleteMe", "bPendingDelete", "bBlockActors",
                 "bCollideActors", "bCollideWorld", "bCollideWhenPlacing", "bNoEncroachCheck",
                 "bShouldBaseAtStartup", "bNetTemporary", "bTearOff", "bNetDirty",
+                "bMovable", "bWorldGeometry", "bHardAttach",
             ] {
                 t.prop("Bool", actor, b, 0, 0);
             }
-            for by in ["Role", "RemoteRole", "Physics"] {
+            let enum_cls = t.p.add_import("Core", "Class", core_pkg, "Enum");
+            let mut role_payload = ow_package::testkit::ints(&[0]);
+            role_payload.extend_from_slice(&t.none);
+            let role_values = [
+                "ROLE_None",
+                "ROLE_SimulatedProxy",
+                "ROLE_AutonomousProxy",
+                "ROLE_Authority",
+            ];
+            role_payload.extend(ow_package::testkit::ints(&[0, role_values.len() as i32]));
+            for v in role_values {
+                let bytes = t.p.fname(v, 0);
+                role_payload.extend_from_slice(&bytes);
+            }
+            let mut role_enum = ow_package::testkit::Export::new(enum_cls, "ENetRole", role_payload);
+            role_enum.outer = actor;
+            let role_enum = t.p.add_export_with(role_enum);
+            t.prop("Byte", actor, "Role", 0, role_enum);
+            for by in ["RemoteRole", "Physics"] {
                 t.prop("Byte", actor, by, 0, 0);
             }
             t.prop("Float", actor, "CreationTime", 0, 0);
-            for o in ["WorldInfo", "Owner", "Instigator", "Base"] {
+            for o in ["WorldInfo", "Owner", "Instigator", "Base", "BaseSkelComponent"] {
                 t.prop("Object", actor, o, 0, obj);
             }
+            t.prop("Name", actor, "BaseBoneName", 0, 0);
             t.prop("Struct", actor, "Location", 0, vec_s);
             t.prop("Struct", actor, "Rotation", 0, rot_s);
+            t.prop("Struct", actor, "RelativeLocation", 0, vec_s);
+            t.prop("Struct", actor, "RelativeRotation", 0, rot_s);
             add_array(&mut t, actor, "Attached", obj);
             add_array(&mut t, actor, "Components", obj);
             add_array(&mut t, actor, "AllComponents", obj);
@@ -1109,6 +1131,20 @@ impl OffPoolFixture {
                 None,
                 &[],
                 &FunctionSpec::new(0x2 | 0x800 | 0x20000, "LostChild"),
+                |_| {
+                    let mut a = Asm::new();
+                    a.stmt().return_nothing();
+                    a.end();
+                    Some(a)
+                },
+            );
+            t.function(
+                actor,
+                "BaseChange",
+                &[],
+                None,
+                &[],
+                &FunctionSpec::new(0x2 | 0x800 | 0x20000, "BaseChange"),
                 |_| {
                     let mut a = Asm::new();
                     a.stmt().return_nothing();
@@ -3415,6 +3451,8 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_links_on_surviving_acto
     );
     let base_pawn = fx.alloc(fx.pawn_cls, "Pawn_LiveBase");
     let attached_child = fx.alloc(fx.pawn_cls, "Pawn_AttachedChild");
+    let skel_comp = fx.alloc(fx.pawn_cls, "SkelComp_Stub");
+    let bone_name = fx.vm.space.names.intern("R_Weapon_Socket");
 
     let spawned_actors: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
     let spawned_ref = spawned_actors.clone();
@@ -3424,15 +3462,19 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_links_on_surviving_acto
         spawned_ref.borrow_mut().push(item);
         // Base `item` on `base_pawn` (mirroring `SetBase`: `item.Base = base_pawn`, `base_pawn.Attached.push(item)`).
         crate::hit::access::set(c.vm, item, "Base", Value::Object(Some(base_pawn)))?;
+        crate::hit::access::set(c.vm, item, "BaseSkelComponent", Value::Object(Some(skel_comp)))?;
+        crate::hit::access::set(c.vm, item, "BaseBoneName", Value::Name(bone_name))?;
         let mut att = match get(c.vm, base_pawn, "Attached")? {
             Some(Value::Array(a)) => (*a).clone(),
             _ => Vec::new(),
         };
         att.push(Value::Object(Some(item)));
         crate::hit::access::set(c.vm, base_pawn, "Attached", Value::array(att))?;
-        // On the first spawned item, also attach `attached_child` to `item`.
+        // On the first spawned item, also attach `attached_child` to `item` with skeletal base fields populated.
         if first {
             crate::hit::access::set(c.vm, attached_child, "Base", Value::Object(Some(item)))?;
+            crate::hit::access::set(c.vm, attached_child, "BaseSkelComponent", Value::Object(Some(skel_comp)))?;
+            crate::hit::access::set(c.vm, attached_child, "BaseBoneName", Value::Name(bone_name))?;
             crate::hit::access::set(c.vm, item, "Attached", Value::array(vec![Value::Object(Some(attached_child))]))?;
         }
         Ok(Value::None)
@@ -3474,9 +3516,21 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_links_on_surviving_acto
         Some(Value::Object(None)),
         "surviving child's Base must be cleared after rollback teardown"
     );
+    assert_eq!(
+        get(&mut fx.vm, attached_child, "BaseSkelComponent").unwrap(),
+        Some(Value::Object(None)),
+        "surviving child's BaseSkelComponent must be cleared after rollback teardown"
+    );
+    assert_eq!(
+        get(&mut fx.vm, attached_child, "BaseBoneName").unwrap(),
+        Some(Value::Name(ow_object::ids::NameId::NONE)),
+        "surviving child's BaseBoneName must be cleared after rollback teardown"
+    );
     for actor in spawned {
         assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, actor).unwrap());
         assert_eq!(get(&mut fx.vm, actor, "Base").unwrap(), Some(Value::Object(None)));
+        assert_eq!(get(&mut fx.vm, actor, "BaseSkelComponent").unwrap(), Some(Value::Object(None)));
+        assert_eq!(get(&mut fx.vm, actor, "BaseBoneName").unwrap(), Some(Value::Name(ow_object::ids::NameId::NONE)));
         assert_eq!(get(&mut fx.vm, actor, "Attached").unwrap(), Some(Value::array(vec![])));
         assert!(flag(&mut fx.vm, actor, "bDeleteMe").unwrap());
         assert!(fx.vm.space.heap.get(actor).unwrap().destroyed);
@@ -3662,6 +3716,8 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_created_inside_destroye
     );
     let base_pawn = fx.alloc(fx.pawn_cls, "Pawn_SurvivingBase");
     let attached_child = fx.alloc(fx.pawn_cls, "Pawn_SurvivingChild");
+    let skel_comp = fx.alloc(fx.pawn_cls, "SkelComp_LostChildStub");
+    let bone_name = fx.vm.space.names.intern("L_Weapon_Socket");
 
     // Set `item.Owner = base_pawn` during `InitializeInventory` so `Actor.Destroy`'s `SetOwner(None)` calls
     // `base_pawn.LostChild(item)` AFTER `Destroyed()` and after #899's unbase pass.
@@ -3682,16 +3738,28 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_created_inside_destroye
                 };
                 let first = destroyed_ref.borrow().is_empty();
                 destroyed_ref.borrow_mut().push(item);
-                // Create Base/Attached links AFTER #899's post-Destroyed unbase pass, then return Ok(()).
+                // Create Base/Attached/BaseSkelComponent/BaseBoneName AND Touching links AFTER #899's post-Destroyed
+                // unbase & check_no_live_touching pass, then return Ok(()).
                 crate::hit::access::set(c.vm, item, "Base", Value::Object(Some(base_pawn)))?;
+                crate::hit::access::set(c.vm, item, "BaseSkelComponent", Value::Object(Some(skel_comp)))?;
+                crate::hit::access::set(c.vm, item, "BaseBoneName", Value::Name(bone_name))?;
                 let mut att = match get(c.vm, base_pawn, "Attached")? {
                     Some(Value::Array(a)) => (*a).clone(),
                     _ => Vec::new(),
                 };
                 att.push(Value::Object(Some(item)));
                 crate::hit::access::set(c.vm, base_pawn, "Attached", Value::array(att))?;
+                let mut touch = match get(c.vm, base_pawn, "Touching")? {
+                    Some(Value::Array(a)) => (*a).clone(),
+                    _ => Vec::new(),
+                };
+                touch.push(Value::Object(Some(item)));
+                crate::hit::access::set(c.vm, base_pawn, "Touching", Value::array(touch))?;
+                crate::hit::access::set(c.vm, item, "Touching", Value::array(vec![Value::Object(Some(base_pawn))]))?;
                 if first {
                     crate::hit::access::set(c.vm, attached_child, "Base", Value::Object(Some(item)))?;
+                    crate::hit::access::set(c.vm, attached_child, "BaseSkelComponent", Value::Object(Some(skel_comp)))?;
+                    crate::hit::access::set(c.vm, attached_child, "BaseBoneName", Value::Name(bone_name))?;
                     crate::hit::access::set(
                         c.vm,
                         item,
@@ -3736,14 +3804,140 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_created_inside_destroye
         "surviving base's Attached array must be empty after rollback even when LostChild() succeeded"
     );
     assert_eq!(
+        get(&mut fx.vm, base_pawn, "Touching").unwrap(),
+        Some(Value::array(vec![])),
+        "surviving neighbor's Touching array must be empty after rollback even when LostChild() succeeded"
+    );
+    assert_eq!(
         get(&mut fx.vm, attached_child, "Base").unwrap(),
         Some(Value::Object(None)),
         "surviving child's Base must be cleared after rollback even when LostChild() succeeded"
     );
+    assert_eq!(
+        get(&mut fx.vm, attached_child, "BaseSkelComponent").unwrap(),
+        Some(Value::Object(None)),
+        "surviving child's BaseSkelComponent must be cleared after rollback even when LostChild() succeeded"
+    );
+    assert_eq!(
+        get(&mut fx.vm, attached_child, "BaseBoneName").unwrap(),
+        Some(Value::Name(ow_object::ids::NameId::NONE)),
+        "surviving child's BaseBoneName must be cleared after rollback even when LostChild() succeeded"
+    );
     for actor in destroyed {
         assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, actor).unwrap());
         assert_eq!(get(&mut fx.vm, actor, "Base").unwrap(), Some(Value::Object(None)));
+        assert_eq!(get(&mut fx.vm, actor, "BaseSkelComponent").unwrap(), Some(Value::Object(None)));
+        assert_eq!(get(&mut fx.vm, actor, "BaseBoneName").unwrap(), Some(Value::Name(ow_object::ids::NameId::NONE)));
         assert_eq!(get(&mut fx.vm, actor, "Attached").unwrap(), Some(Value::array(vec![])));
+        assert_eq!(get(&mut fx.vm, actor, "Touching").unwrap(), Some(Value::array(vec![])));
+        assert!(flag(&mut fx.vm, actor, "bDeleteMe").unwrap());
+        assert!(fx.vm.space.heap.get(actor).unwrap().destroyed);
+    }
+}
+
+#[test]
+fn off_spawn_from_pool_rollback_cleans_touching_added_by_base_change() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r6 MED 1 (forced-rollback path): when `BaseChange()` during `#899`'s unbase adds a reciprocal `Touching`
+    // contact with a surviving neighbor, `check_no_live_touching` rejects `Actor.Destroy` and `destroy_spawned` falls
+    // back to `teardown_for_rollback`, which must clear `Touching` on both the surviving neighbor and rolled-back item.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_weapon, _) = fx.make_balance("Bal_BaseChangeTouch", fx.weapon_cls, false, 1, 50);
+    let (bal_noop, _) = fx.make_balance("Bal_BaseChangeTouchNoOp", fx.non_inv_cls, false, 1, 50);
+    let burn_pool = fx.make_pool(
+        "Pool_BaseChangeTouchBurn",
+        fx.init_data(2_000.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_noop), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let root_pool = fx.make_pool(
+        "Pool_BaseChangeTouchRoot",
+        fx.init_data(20.0, None, None, 1.0),
+        vec![
+            fx.pool_entry(None, Some(bal_weapon), fx.init_data(1.0, None, None, 1.0), true),
+            fx.pool_entry(Some(burn_pool), None, fx.init_data(1.0, None, None, 1.0), true),
+        ],
+        true,
+    );
+    let base_pawn = fx.alloc(fx.pawn_cls, "Pawn_BaseChangeNeighbor");
+
+    let spawned_actors: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
+    let spawned_ref = spawned_actors.clone();
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let item = c.this.unwrap();
+        spawned_ref.borrow_mut().push(item);
+        crate::hit::access::set(c.vm, item, "Role", Value::Byte(3))?;
+        crate::hit::access::set(c.vm, item, "Base", Value::Object(Some(base_pawn)))?;
+        let mut att = match get(c.vm, base_pawn, "Attached")? {
+            Some(Value::Array(a)) => (*a).clone(),
+            _ => Vec::new(),
+        };
+        att.push(Value::Object(Some(item)));
+        crate::hit::access::set(c.vm, base_pawn, "Attached", Value::array(att))?;
+        Ok(Value::None)
+    }));
+
+    let base_change_ran: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let bc_ref = base_change_ran.clone();
+    fx.vm
+        .override_script(
+            "Engine.Actor.BaseChange",
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                let item = c.this.unwrap();
+                *bc_ref.borrow_mut() += 1;
+                let mut touch = match get(c.vm, base_pawn, "Touching")? {
+                    Some(Value::Array(a)) => (*a).clone(),
+                    _ => Vec::new(),
+                };
+                touch.push(Value::Object(Some(item)));
+                crate::hit::access::set(c.vm, base_pawn, "Touching", Value::array(touch))?;
+                crate::hit::access::set(c.vm, item, "Touching", Value::array(vec![Value::Object(Some(base_pawn))]))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+    *fx.vm.rng.crt(OFF_STREAM) = CrtRand::new(0);
+    let actors_before = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(root_pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(base_pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
+
+    let spawned = spawned_actors.borrow().clone();
+    assert!(!spawned.is_empty(), "at least one weapon must have spawned before pick budget exhaustion");
+    assert!(*base_change_ran.borrow() > 0, "BaseChange() must have run during Actor.Destroy unbase");
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("budget") && message.contains("untouch routine")),
+        "expected budget exhaustion with untouch refusal triggering forced rollback, got {err:?}"
+    );
+    let actors_after = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    assert_eq!(actors_after, actors_before, "every rolled-back actor must be unregistered from Actors");
+    assert_eq!(
+        get(&mut fx.vm, base_pawn, "Attached").unwrap(),
+        Some(Value::array(vec![])),
+        "surviving neighbor's Attached array must be empty after forced rollback"
+    );
+    assert_eq!(
+        get(&mut fx.vm, base_pawn, "Touching").unwrap(),
+        Some(Value::array(vec![])),
+        "surviving neighbor's Touching array must be empty after forced rollback"
+    );
+    for actor in spawned {
+        assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, actor).unwrap());
+        assert_eq!(get(&mut fx.vm, actor, "Touching").unwrap(), Some(Value::array(vec![])));
         assert!(flag(&mut fx.vm, actor, "bDeleteMe").unwrap());
         assert!(fx.vm.space.heap.get(actor).unwrap().destroyed);
     }

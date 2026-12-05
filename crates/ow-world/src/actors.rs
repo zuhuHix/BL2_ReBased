@@ -1570,24 +1570,28 @@ pub fn needs_rollback_teardown(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> 
     Ok(in_actors || live_not_destroyed)
 }
 
-/// Script-free cleanup of both sides of the `Base` / `Attached` relationship for `actor` during rollback teardown:
-/// works even when `actor` is already marked `destroyed` in the heap (for example, when a succeeding `Destroyed()`
-/// or `LostChild()` callback created a `Base`/`Attached` link after `destroy_preflight` ran). Removes `actor` from
-/// its surviving `Base`'s `Attached` array and clears `actor.Base`, clears `child.Base` for every child in
-/// `actor.Attached` before emptying `actor.Attached`, and sweeps surviving `Actors` entries for any remaining
-/// one-sided `Base`/`Attached` references to `actor`.
+/// Script-free cleanup of both sides of the `Base` / `Attached` / `Touching` relationships for `actor` during
+/// rollback teardown: works even when `actor` is already marked `destroyed` in the heap (for example, when a
+/// succeeding `Destroyed()` or `LostChild()` callback created a `Base`/`Attached`/`Touching` link after `Destroy`'s
+/// checks ran, or when `BaseChange` added a `Touching` contact that forced rollback).
+///
+/// Removes `actor` from its surviving `Base`'s `Attached` array and clears `actor`'s `Base`, `BaseSkelComponent`, and
+/// `BaseBoneName`; clears `Base`, `BaseSkelComponent`, and `BaseBoneName` for every child in `actor.Attached` before
+/// emptying `actor.Attached`; removes `actor` from every neighbor's `Touching` array before emptying `actor.Touching`;
+/// and sweeps surviving `Actors` entries for any remaining one-sided `Base`/`Attached`/`Touching` references to
+/// `actor`.
 pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
-    let remove_from_attached = |space: &mut ObjectSpace, holder: ObjRef| -> Result<(), VmError> {
+    let remove_from_array = |space: &mut ObjectSpace, holder: ObjRef, prop_name: &str| -> Result<(), VmError> {
         let Ok(holder_obj) = space.heap.get(holder) else {
             return Ok(());
         };
         let holder_class = holder_obj.class;
-        if let Some(att_p) = space.prop(holder_class, "Attached")
+        if let Some(arr_p) = space.prop(holder_class, prop_name)
             && space
                 .classes
-                .decl(att_p)
+                .decl(arr_p)
                 .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
-            && let Ok(Value::Array(items)) = space.read(holder, PropAddr::scalar(att_p))
+            && let Ok(Value::Array(items)) = space.read(holder, PropAddr::scalar(arr_p))
             && items.iter().any(|v| *v == Value::Object(Some(actor)))
         {
             let kept: Vec<Value> = items
@@ -1595,7 +1599,42 @@ pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Resu
                 .filter(|v| **v != Value::Object(Some(actor)))
                 .cloned()
                 .collect();
-            space.write(holder, PropAddr::scalar(att_p), Value::array(kept))?;
+            space.write(holder, PropAddr::scalar(arr_p), Value::array(kept))?;
+        }
+        Ok(())
+    };
+    let clear_base_fields = |space: &mut ObjectSpace, target: ObjRef| -> Result<(), VmError> {
+        let Ok(target_obj) = space.heap.get(target) else {
+            return Ok(());
+        };
+        let target_class = target_obj.class;
+        if let Some(base_p) = space.prop(target_class, "Base")
+            && space
+                .classes
+                .decl(base_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+        {
+            space.write(target, PropAddr::scalar(base_p), Value::Object(None))?;
+        }
+        if let Some(skel_p) = space.prop(target_class, "BaseSkelComponent")
+            && space
+                .classes
+                .decl(skel_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+        {
+            space.write(target, PropAddr::scalar(skel_p), Value::Object(None))?;
+        }
+        if let Some(bone_p) = space.prop(target_class, "BaseBoneName")
+            && space
+                .classes
+                .decl(bone_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Name))
+        {
+            space.write(
+                target,
+                PropAddr::scalar(bone_p),
+                Value::Name(ow_object::ids::NameId::NONE),
+            )?;
         }
         Ok(())
     };
@@ -1614,7 +1653,7 @@ pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Resu
                 Ok(Value::Object(Some(b))) if *b == actor
             )
         {
-            space.write(child, PropAddr::scalar(child_base_p), Value::Object(None))?;
+            clear_base_fields(space, child)?;
         }
         Ok(())
     };
@@ -1629,8 +1668,8 @@ pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Resu
                 .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
             && let Ok(Value::Object(Some(base))) = vm.space.read(actor, PropAddr::scalar(base_p)).cloned()
         {
-            remove_from_attached(&mut vm.space, base)?;
-            vm.space.write(actor, PropAddr::scalar(base_p), Value::Object(None))?;
+            remove_from_array(&mut vm.space, base, "Attached")?;
+            clear_base_fields(&mut vm.space, actor)?;
         }
         if let Some(att_p) = vm.space.prop(class, "Attached")
             && vm
@@ -1654,6 +1693,28 @@ pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Resu
             vm.space
                 .write(actor, PropAddr::scalar(att_p), Value::array(Vec::new()))?;
         }
+        if let Some(touch_p) = vm.space.prop(class, "Touching")
+            && vm
+                .space
+                .classes
+                .decl(touch_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+            && let Ok(Value::Array(items)) = vm.space.read(actor, PropAddr::scalar(touch_p))
+            && !items.is_empty()
+        {
+            let neighbors: Vec<ObjRef> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                })
+                .collect();
+            for neighbor in neighbors {
+                remove_from_array(&mut vm.space, neighbor, "Touching")?;
+            }
+            vm.space
+                .write(actor, PropAddr::scalar(touch_p), Value::array(Vec::new()))?;
+        }
     }
 
     // Also sweep surviving actors in `Actors` so a one-sided link created by a callback cannot linger.
@@ -1663,7 +1724,8 @@ pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Resu
         a.list.iter().copied().filter(|&o| o != actor).collect()
     };
     for other in surviving {
-        remove_from_attached(&mut vm.space, other)?;
+        remove_from_array(&mut vm.space, other, "Attached")?;
+        remove_from_array(&mut vm.space, other, "Touching")?;
         clear_base_if_actor(&mut vm.space, other)?;
     }
     Ok(())
