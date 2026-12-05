@@ -302,13 +302,15 @@ if introduced after `bPendingDelete`.
 
 ### 4.3 Re-entrant `Destroy()` while `bPendingDelete` is set (UNVERIFIED)
 
-(`crates/ow-world/src/actors.rs:1459`, `"Destroy of an actor whose destroy routine is running"`)
+(`crates/ow-world/src/actors.rs`, `destroy_preflight`, `"Destroy of an actor whose destroy routine is running"`)
 
-**Read behavior:** `UWorld::DestroyActor` checks `bStatic || bNoDelete` (returning `false`) and `bDeleteMe`
-(returning `true`) at entry, and does **not** test `bPendingDelete` at entry (it only re-checks `bDeleteMe` after
-`EndState`, `SetBase`, `EndTouch`, and `SetOwner`). Keeping `actors.rs:1459`'s typed `NotRead` guard for re-entrant
-`Destroy()` on an actor whose own destroy is still on the call stack remains safe and is not hit by L3/L5 normal
-nested destroys (`WillowMind` destroying its `ResourcePoolManager` or `InteractionProxy` targets distinct actors).
+**Superseded by [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) (decision `2026-12-05-30`):**
+The earlier four-checkpoint summary here (which omitted the post-`Attached` completion check) and the recommendation to
+keep the re-entrancy `NotRead` guard are superseded by
+[NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §§1–3, which documents the Link 14
+`PawnInteractionProxy` `BaseChange` -> re-entrant `Destroy()` trigger and all five exact `bDeleteMe` completion
+checkpoints (after `EndState`, after receiver `Base` unbasing, immediately after emptying `Attached`, after each
+reciprocal `EndTouch`, and after `SetOwner(None)`).
 
 ---
 
