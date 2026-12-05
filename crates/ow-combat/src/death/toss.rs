@@ -1,10 +1,13 @@
 //! Owner: lane FIX-POOL-SPAWN-B (decision 2026-11-19-29), extended by lane IMPL-L5-LOOT-TOSS-AND-PICKUP-NATIVES
 //! (closing `NATIVE_LOOT_SPAWN.md` open question 3 from `docs/verification/NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md`,
-//! decision `2026-12-04-32`, section 2). AI-assisted (Claude Code; Antigravity / Gemini 4 Neon).
+//! decision `2026-12-04-32`, section 2) and lane IMPL-STANCE-AND-DEATH-TOSS-GAPS
+//! (`docs/verification/NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md`, section 3, decision `2026-12-05-94`). AI-assisted (Claude
+//! Code; Antigravity).
 //!
-//! **Clean room.** Implemented from `NATIVE_LOOT_SPAWN.md` and `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` (section 2)
-//! alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA output. **Every rule is UNVERIFIED
-//! in the running game.** `ParityMode::Reference` binds nothing and stays unchanged.
+//! **Clean room.** Implemented from `NATIVE_LOOT_SPAWN.md`, `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` (section 2), and
+//! `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` (section 3) alone; this lane did not read the executable, `local/analysis/`,
+//! Ghidra, or REA output. **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing and
+//! stays unchanged.
 //!
 //! - **`WillowPawn.GetItemTossVelocity(optional bool bFixed)`:** obtains forward direction `F` via
 //!   `IWorldBody.GetWorldBodyRotation()`:
@@ -103,7 +106,7 @@ fn resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
         .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| path_of(vm, o));
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!("{what}: {name} is not resident (a load is a write)"),
             RECORD,
         )
@@ -881,12 +884,19 @@ mod tests {
         let v = x.unwrap_vec(&out);
         assert!(v[0].abs() < 1e-4 && (v[1] - 200.0).abs() < 1e-4 && (v[2] - 150.0).abs() < 1e-4, "{v:?}");
 
-        // 5. WillowPlayerPawn with unloaded Controller: typed NotRead BEFORE any RNG draw, write, load, or name intern.
+        // 5. WillowPlayerPawn with unloaded Controller (DT1): typed NotPorted BEFORE any RNG draw, write, load, or name intern.
         let lazy_ctrl = x.lazy(x.ctrl_cls);
         x.set(player, "Controller", Value::Object(Some(lazy_ctrl)));
         let before = x.marks();
         let err = x.call(PAWN_TOSS, player, vec![Value::Bool(false)]).unwrap_err();
-        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+        assert_eq!(x.marks(), before);
+
+        // 6. Unloaded WillowPawn receiver (DT5): typed NotPorted BEFORE any RNG draw, write, load, or name intern.
+        let lazy_pawn = x.lazy(x.pawn_cls);
+        let before = x.marks();
+        let err = x.call(PAWN_TOSS, lazy_pawn, vec![Value::Bool(false)]).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
         assert_eq!(x.marks(), before);
     }
 
@@ -956,22 +966,31 @@ mod tests {
         let out = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap();
         assert_eq!(x.unwrap_vec(&out), [0.0, 0.0, 0.0]);
 
-        // 6. Unloaded target actor -> typed NotRead, 0 writes/loads/names/draws.
+        // 6. Unloaded target actor (DT3) -> typed NotPorted, 0 writes/loads/names/draws.
         let lazy_target = x.lazy(x.pawn_cls);
         x.set(ai, "ItemTossTargetActors", Value::array(vec![Value::Object(Some(lazy_target))]));
         let before = x.marks();
         let err = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap_err();
-        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
         assert_eq!(x.marks(), before);
 
-        // 7. Unloaded WorldInfo -> typed NotRead, 0 writes/loads/names/draws.
+        // 7. Unloaded WorldInfo (DT4) -> typed NotPorted, 0 writes/loads/names/draws.
         let lazy_wi = x.lazy(x.wi_cls);
         x.set(ai, "ItemTossTargetActors", Value::array(vec![Value::Object(Some(t_near_a))]));
         x.set(ai, "WorldInfo", Value::Object(Some(lazy_wi)));
         let before = x.marks();
         let err = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap_err();
-        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
         assert_eq!(x.marks(), before);
+
+        // 8. Unloaded WillowAIPawn receiver in GetClosestTossTarget (DT2) and GetItemTossVelocity (DT6) -> NotPorted.
+        let lazy_ai = x.lazy(x.ai_cls);
+        for (path, args) in [(AI_CLOSEST_TOSS_TARGET, vec![]), (AI_PAWN_TOSS, vec![Value::Bool(false)])] {
+            let before = x.marks();
+            let err = x.call(path, lazy_ai, args).unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{path}: {err:?}");
+            assert_eq!(x.marks(), before, "{path}");
+        }
     }
 
     #[test]
