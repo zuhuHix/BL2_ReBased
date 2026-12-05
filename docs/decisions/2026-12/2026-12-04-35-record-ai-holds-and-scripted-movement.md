@@ -37,18 +37,18 @@ code, no dependency, and no bounds check changed.
     `MyNavHandle`), resets tree child indices, and runs a forced state update;
   - `AIComponent.StopState` clears `CurrentState` before `Stop()`, clears `bInAtomicSection` when `bInitialized`, and
     calls `GotoState('Auto', false, false)`; `AIComponent.Tick` while on hold calls `StopState(bFailed = true)`;
-  - the periodic state update's locked check is `bInitialized && bInAtomicSection` (no separate "running" flag);
+  - the periodic state update's locked check requires both `bInitialized` and `bInAtomicSection` (no separate "running" flag);
   - all 13 native `ActionSequence` subclasses (including `WillowActionSequencePawn`) share `ActionSequence`'s
     `IsActionReadyToFinish`, which checks `StateFrame.Code == None` (not pending latent action) up `ParentSequence`;
   - `AIComponent.ActivateEvent` runs directly over the per-AI `AIDef.NodeList` copies and its running-action first
     delivery only raises `ActivateEvent(EventName)`;
   - `WaitForPawnToTurn` queries `WillowPawn.GetAimDirection()` (`AimOffset` world aim rotator when set, else
     `Actor.Rotation` forward vector); `WaitForPawnToStop` reads `MyGearboxPawn` unchecked;
-  - `AIComponent.Tick` calls `Update()` before the tree-action state step (raw `DeltaTime`, gated on
-    `bInitialized && !bDoWorkFinished`, no `ParentSequence` notice); only the rule-engine step calls the
+  - `AIComponent.Tick` calls `Update()` before the tree-action state step (raw `DeltaTime`, gated on `bInitialized` true
+    and `bDoWorkFinished` false, no `ParentSequence` notice); only the rule-engine step calls the
     `ParentSequence` child-finished callback (detaching `ChildSequence`, raising `StopSequence`, and ending poll 1001);
-  - `WillowMind.IsInScriptedMovement` clears `FollowActor` only when `FollowActor` is a `Pawn` with `bDeleteMe ||
-    bIsDead`; `GetPopOpDen` reads `GearboxGlobals.ThePopulationMaster.OpportunityList`; `ShouldLookAtPlayer` checks
+  - `WillowMind.IsInScriptedMovement` clears `FollowActor` only when `FollowActor` is a `Pawn` with `bDeleteMe` or
+    `bIsDead` set; `GetPopOpDen` reads `GearboxGlobals.ThePopulationMaster.OpportunityList`; `ShouldLookAtPlayer` checks
     `LookAtPlayer` (`Object.Flag`) and `WillowAIPawn.GetPrimaryUser()` (`PawnsUsingMe`); `CheckForPerch` uses
     `bFoundPerches` radius scan, `IsOnCooldown`, `AnimMap` `Key` (`BodyClass.BodyTag`) match, `TargetVolumes`
     `Touching` match, and `CanUseExpression`;

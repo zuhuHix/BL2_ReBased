@@ -18,7 +18,10 @@ No bl-sdk session was granted and no live game run was performed. Raw analysis o
 code, addresses, layout details, or listing structure. **Every rule here is UNVERIFIED in the running game.** Any field
 identified through a shifted class layout or map-property size fit is marked **UNVERIFIED (fitted)**.
 
-## Summary of closed gaps
+## Summary of analyzed gaps
+
+This note supplies clean-room evidence and contracts for the remaining `NotRead` gaps in `crates/ow-ai/` and
+`crates/ow-combat/` (runtime refusals remain on `main` until implemented):
 
 | Area | Native / rule | Earlier `NotRead` | Confidence | Status |
 |---|---|---|---|---|
@@ -47,64 +50,49 @@ In the cooked packages, `WillowAIComponent` re-declares native `Hold(HoldName, T
 `OnHold()`, and its native subclasses `WillowAIDenComponent` and `WillowAIBlackboardComponent` inherit the exact same
 implementations (`WillowAIEncounterComponent` is script-only).
 
-- **`WillowAIComponent.OnHold()`:**
-  1. Casts the component's `Owner` to `WillowMind`.
-  2. When that mind exists, its `MyWillowPawn` (**UNVERIFIED (fitted)**) exists, and that pawn's `Actor.bHardAttach`
-     flag is set:
-     - asks the pawn for its parent via `WillowAIPawn.GetParent()` (below) and casts the result to `WillowAIPawn`;
-     - when that parent AI pawn exists, its `MyWillowMind` (**UNVERIFIED (fitted)**) exists, and that mind's
-       `AIComponent` (**UNVERIFIED (fitted)**) exists: calls `OnHold()` virtually on the parent's `AIComponent`
-       (so hard-attached hierarchies chain recursively);
-     - if the parent's `OnHold()` returns true, returns **true** immediately.
-  3. Otherwise falls back to the base `AIComponent.OnHold()` rule: returns true iff `Holds` is non-empty.
+- **`WillowAIComponent.OnHold()`:** Checks whether the component's `Owner` is a `WillowMind` whose `MyWillowPawn`
+  (**UNVERIFIED (fitted)**) exists and has `Actor.bHardAttach` set. When all three hold, it queries the pawn's parent
+  via `WillowAIPawn.GetParent()` (below), casts it to `WillowAIPawn`, and — when that parent pawn, its `MyWillowMind`
+  (**UNVERIFIED (fitted)**), and that mind's `AIComponent` (**UNVERIFIED (fitted)**) all exist — invokes `OnHold()`
+  virtually on the parent's `AIComponent` (chaining recursively across hard-attached hierarchies), returning **true**
+  immediately if the parent reports on hold. Otherwise it falls back to base `AIComponent.OnHold()`, returning true iff
+  `Holds` is non-empty.
 
-- **`WillowAIPawn.GetParent()` and `WillowPawn.GetParent()`** (used by `WillowAIComponent.OnHold` above):
-  1. On `WillowAIPawn`: if `SpawnParent` (**UNVERIFIED (fitted)**) is set, returns `SpawnParent`.
-  2. Otherwise, if `BodyClass` is set, `BodyClass.bOnlyDisplayParentInfoWhileAttached` is set, `Base` is set, and
-     `Base` is a `WillowPawn`, returns `Base`.
-  3. Otherwise falls back to `WillowPawn.GetParent()`: if `DrivenVehicle` is set and both of the vehicle's live-driver
-     presence checks pass (vehicle active and driver controller valid), returns `DrivenVehicle`; else returns `Owner`
-     cast to `WillowPawn` (or `None`).
+- **`WillowAIPawn.GetParent()` and `WillowPawn.GetParent()`** (used by `WillowAIComponent.OnHold` above): On
+  `WillowAIPawn`, returns `SpawnParent` (**UNVERIFIED (fitted)**) when set; otherwise, when `BodyClass` is set with
+  `BodyClass.bOnlyDisplayParentInfoWhileAttached` enabled and `Base` is a non-`None` `WillowPawn`, returns `Base`.
+  Otherwise it falls back to `WillowPawn.GetParent()`, which returns `DrivenVehicle` when `DrivenVehicle` is set and
+  both of the vehicle's live-driver presence checks pass (vehicle active and driver controller valid), else returns
+  `Owner` cast to `WillowPawn` (or `None`).
 
-- **`WillowAIComponent.Hold(HoldName, Tag)`:**
-  1. Runs the base `AIComponent.Hold(HoldName, Tag)` rule first (no-op if `Tag` is `None` or the `(HoldName, Tag)` pair
-     is already in `Holds`; otherwise appends `(HoldName, Tag)` to `Holds`).
-  2. Calls `OnHold()` virtually on this component.
-  3. If `OnHold()` is **true**, casts `Owner` to `WillowMind`; if that mind and its `MyWillowPawn` (**UNVERIFIED
-     (fitted)**) both exist, raises the script event `SetLookAtTarget(None, (0, 0, 0))` on `MyWillowPawn`.
-  4. Note: step 2 runs even when step 1 made no change (for example, `Tag == None` or a duplicate hold while already
-     on hold, or while held through a hard-attached parent).
+- **`WillowAIComponent.Hold(HoldName, Tag)`:** Runs base `AIComponent.Hold(HoldName, Tag)` first (a no-op when `Tag` is
+  `None` or `(HoldName, Tag)` is already in `Holds`, otherwise appending `(HoldName, Tag)`), then evaluates `OnHold()`
+  virtually on this component even when `Holds` did not change (for example, `Tag == None`, a duplicate hold while
+  already held, or a hold inherited from a hard-attached parent). When `OnHold()` returns **true** and `Owner` is a
+  `WillowMind` with a non-`None` `MyWillowPawn` (**UNVERIFIED (fitted)**), it raises the script event
+  `SetLookAtTarget(None, (0, 0, 0))` on `MyWillowPawn`.
 
-- **`WillowAIComponent.Release(HoldName, Tag)`:**
-  1. Runs the base `AIComponent.Release(HoldName, Tag)` rule first (no-op if `Tag` is `None` or the pair is absent;
-     otherwise removes the matching entry from `Holds`).
-  2. Calls `OnHold()` virtually on this component.
-  3. If `OnHold()` is **false**, casts `Owner` to `WillowMind`; if that mind and its `MyWillowPawn` (**UNVERIFIED
-     (fitted)**) both exist, reads the component's current target via `GetTarget()` (`CurrentTarget`) and raises the
-     script event `SetLookAtTarget(CurrentTarget, (0, 0, 0))` on `MyWillowPawn`.
-  4. `WillowPawn.SetLookAtTarget` is pure two-line UnrealScript (`LookAtTarget = NewTarget; LookAtOffset = NewOffset`)
-     with no native presentation calls, so Off can invoke it directly through the VM without a presentation no-op.
+- **`WillowAIComponent.Release(HoldName, Tag)`:** Runs base `AIComponent.Release(HoldName, Tag)` first (a no-op when
+  `Tag` is `None` or the pair is absent, otherwise removing the matching entry), then evaluates `OnHold()` virtually.
+  When `OnHold()` returns **false** and `Owner` is a `WillowMind` with a non-`None` `MyWillowPawn` (**UNVERIFIED
+  (fitted)**), it reads `CurrentTarget` via `GetTarget()` and raises the script event
+  `SetLookAtTarget(CurrentTarget, (0, 0, 0))` on `MyWillowPawn`. Because `WillowPawn.SetLookAtTarget` is pure two-line
+  UnrealScript (`LookAtTarget = NewTarget; LookAtOffset = NewOffset`) with no native presentation calls, Off can invoke
+  it directly through the VM without a presentation no-op.
 
 ### 1.2 AI initialization (`InitAI`, `InitSequence`), per-AI `AIDef` cloning, and `Tick` order
 
-- **Who calls `InitAI` and what `AIComponent.Tick(DeltaTime)` does:**
-  1. On `WillowAIComponent`, `Tick(DeltaTime)` first checks whether the component is currently throttled
-     (`IsAIThrottled`); if not throttled, stamps `LastTickTime` (**UNVERIFIED (fitted)**) to current world time,
-     runs base `AIComponent.Tick(DeltaTime)`, then runs combat-zone and throttle bookkeeping.
-  2. Base `AIComponent.Tick(DeltaTime)`:
-     - ensures `AI` is bound: if `AI` is unset and `Owner` is set, queries `Owner` for `IAIInterface` and stores both
-       object and interface into `AI`;
-     - returns immediately if `AI` is unset or `AI.CanTickAI()` is false;
-     - if `AIComponent.bInitialized` is clear, calls `InitAI()` virtually;
-     - checks `OnHold()` virtually:
-       - **if on hold:** if `CurrentState` is set, stops the running state with **`bFailed = true`** (correction to
-         `actions.rs`, which previously passed `false`) and returns;
-       - **if not on hold:**
-         1. runs target update (`bForce = false`);
-         2. runs the running action's per-tick update (`UpdateState(DeltaTime)`, section 2.3): raises script event
-            `Update()` on `CurrentState.Action`, then if `CurrentState` and `CurrentState.Action` are still set, steps
-            `CurrentState.Action`'s state code with raw `DeltaTime`;
-         3. runs the periodic state update (`bForce = false`).
+- **Who calls `InitAI` and what `AIComponent.Tick(DeltaTime)` does:** On `WillowAIComponent`, `Tick(DeltaTime)` checks
+  `IsAIThrottled` first; when unthrottled, it stamps `LastTickTime` (**UNVERIFIED (fitted)**) to current world time,
+  delegates to base `AIComponent.Tick(DeltaTime)`, and finishes with combat-zone and throttle bookkeeping. Base
+  `AIComponent.Tick(DeltaTime)` lazily binds `AI` from `Owner.QueryInterface(IAIInterface)` when `AI` is unset and
+  `Owner` is set, returning immediately if `AI` remains unset or `AI.CanTickAI()` is false. When
+  `AIComponent.bInitialized` is clear, it invokes `InitAI()` virtually. It then evaluates `OnHold()` virtually: when on
+  hold and `CurrentState` is set, it stops the running state with **`bFailed = true`** (correcting `actions.rs`, which
+  previously passed `false`) and returns; when not on hold, it runs target update (`bForce = false`), runs the running
+  action's per-tick update (`UpdateState(DeltaTime)`, section 2.3: raises script event `Update()` on
+  `CurrentState.Action`, then if `CurrentState` and `CurrentState.Action` remain set, steps `CurrentState.Action`'s
+  state code with raw `DeltaTime`), and finally runs the periodic state update (`bForce = false`).
 
 - **`WillowAIComponent.InitAI()` and `WillowAIDenComponent.InitAI()`:**
   - `WillowAIComponent.InitAI()` requires `AI` bound, `Owner` set, `Owner.WorldInfo` set, and `WorldInfo.Game` to be
@@ -116,26 +104,18 @@ implementations (`WillowAIEncounterComponent` is script-only).
     `PopulationOpportunityDen`, binds its den-group reference (`WillowAIDenComponent.ParentDenAI`) to itself or to an
     already-initialized entry in `SharedThreatDens`.
 
-- **Base `AIComponent.InitAI()` (owned action initialization and per-AI `AIDef` cloning):**
-  1. Sets `AIComponent.bInitialized = true`.
-  2. Requires `AI` bound and `templateDef = AI.GetAIDefinition()` non-None; otherwise returns.
-  3. Obtains a **per-AI copy** of `templateDef` from the global `AIFactory` (recycling a pooled copy with matching
-     archetype or constructing a fresh copy from `templateDef`) and stores that clone in `AIComponent.AIDef`.
-  4. Copies `templateDef.TargetingDef` into `AIComponent.TargetingDef`.
-  5. Walks every node `i` of `AIComponent.AIDef.NodeList` in index order:
-     - writes `node.AI = component.AI`;
-     - when `templateDef.NodeList[i].Action` is non-None:
-       1. acquires a per-AI `ActionSequence` instance from `AIFactory` (recycled from the pool or constructed from the
-          archetype) and stores it **in place** in `AIComponent.AIDef.NodeList[i].Action`;
-       2. sets `action.TheAIFactory` to the factory;
-       3. sets **`action.bInitialized = true`**;
-       4. initializes the action's script state frame (`Object.InitExecution()`);
-       5. sets **`action.AI = component.AI`**;
-       6. calls **`AI.InitSequence(action)`** (below);
-       7. raises the script event **`action.Init()`** (no arguments).
-     - resets per-node tree fields on `AIComponent.AIDef.NodeList[i]`:
-       `ActiveChild = -1`, `NextActiveChild = -1`, `LastRandomChild = -1`, `NextSequentialChild = 0`.
-  6. Runs one forced periodic state update (`bForce = true`) immediately at the end of `InitAI()`.
+- **Base `AIComponent.InitAI()` (owned action initialization and per-AI `AIDef` cloning):** Sets
+  `AIComponent.bInitialized = true`, then returns if `AI` is unbound or `templateDef = AI.GetAIDefinition()` is `None`.
+  Otherwise it obtains a **per-AI copy** of `templateDef` from the global `AIFactory` (recycling a pooled copy with
+  matching archetype or constructing a fresh copy) into `AIComponent.AIDef` and copies `templateDef.TargetingDef` into
+  `AIComponent.TargetingDef`. For every node `i` in `AIComponent.AIDef.NodeList` in ascending index order, it assigns
+  `node.AI = component.AI`; whenever `templateDef.NodeList[i].Action` is non-`None`, it acquires a per-AI
+  `ActionSequence` instance from `AIFactory`, stores it **in place** in `AIComponent.AIDef.NodeList[i].Action`, assigns
+  `action.TheAIFactory`, sets `action.bInitialized = true`, runs `Object.InitExecution()` to initialize the script
+  state frame, sets `action.AI = component.AI`, calls `AI.InitSequence(action)` (below), and raises the no-argument
+  script event `action.Init()`; and resets per-node tree indices (`ActiveChild = -1`, `NextActiveChild = -1`,
+  `LastRandomChild = -1`, `NextSequentialChild = 0`). It finishes by running one forced periodic state update
+  (`bForce = true`).
 
 - **`GearboxMind.InitSequence(ActionSequence)` and `WillowMind.InitSequence(ActionSequence)`:**
   - `GearboxMind.InitSequence(seq)`: if `seq` is an `ActionSequencePawn`, sets `seq.MyGearboxMind = mind` and
@@ -146,8 +126,8 @@ implementations (`WillowAIEncounterComponent` is script-only).
       otherwise `mind.Pawn`;
     - sets `seq.MyWillowMind = mind`, `seq.MyWillowPawn = WillowAIPawn(pawn)`, and
       `seq.WillowAI = WillowAIComponent(mind.AIComponent)`.
-  - `WillowActionSequencePawn.Init()` (pure UnrealScript, run in step 5.7 right after `InitSequence`): calls
-    `ActionSequence.Init()` and sets `MyNavHandle = WillowNavigationHandle(MyWillowMind.NavigationHandle)`.
+  - `WillowActionSequencePawn.Init()` (pure UnrealScript, run right after `InitSequence`): calls `ActionSequence.Init()`
+    and sets `MyNavHandle = WillowNavigationHandle(MyWillowMind.NavigationHandle)`.
   - `ParentSequence` and `ChildSequence` are **not** written by `InitAI` or `InitSequence` (they remain `None` on tree
     actions). `bDoWorkFinished` is cleared when a state starts (`StartState`) and set when `ActionSequence.Finish` runs.
 
@@ -164,17 +144,14 @@ implementations (`WillowAIEncounterComponent` is script-only).
 
 ### 1.3 `StopState`: atomic clear and default-state transition
 
-When `AIComponent` stops a running node (requires `AI` bound, `CurrentState` set with non-None `Action`, and `AIDef`
-set):
-1. Saves the running node locally and clears `AIComponent.CurrentState = None`.
-2. Raises script event `Stop()` on the saved node's `Action`.
-3. Only if the component's `Owner` is set and is neither `bDeleteMe` nor pending kill:
-   - if `Action.bInitialized` is set, clears **`Action.bInAtomicSection = false`** (same effect as `StopAtomic()`);
-   - calls **`Action.GotoState('Auto', bForceEvents = false, bKeepStack = false)`**: transitions the action to its
-     class's `auto` state (the first state marked with the `auto` state flag) or to no state (`None`) if the class has
-     no `auto` state, running standard `EndState` / `BeginState` only when changing state;
-   - walks the tree completion path (writing `TimedReset`, `LoopCount`, `LastRandomChild`, `NextSequentialChild`,
-     `ActiveChild = -1`) and releases the root node's `Resource`.
+When `AIComponent` stops a running node (requiring `AI` bound, `CurrentState` set with non-`None` `Action`, and `AIDef`
+set), it saves the running node locally, clears `AIComponent.CurrentState = None`, and raises script event `Stop()` on
+the saved node's `Action`. Only when the component's `Owner` is set and is neither `bDeleteMe` nor pending kill does it
+then clear `Action.bInAtomicSection = false` (whenever `Action.bInitialized` is set, matching `StopAtomic()`), invoke
+`Action.GotoState('Auto', bForceEvents = false, bKeepStack = false)` (transitioning the action to its class's `auto`
+state or `None` if no `auto` state exists, running `EndState`/`BeginState` only on a state change), run the tree
+completion path (updating `TimedReset`, `LoopCount`, `LastRandomChild`, `NextSequentialChild`, `ActiveChild = -1`), and
+release the root node's `Resource`.
 
 ### 1.4 Periodic state update "locked" guard
 
@@ -184,7 +161,8 @@ In `AIComponent`'s periodic state update (when `CurrentState` is set and `Curren
 - There is **no separate "running" flag** on `ActionSequence`. Earlier `NATIVE_AI_AWARENESS.md` wording ("both its
   running and its non-interruptible flag") was reading `bInitialized` as "running" and `bInAtomicSection` as
   "non-interruptible".
-- Therefore, in the tree's `locked` check: an action is locked iff **`bInitialized && bInAtomicSection`** is true.
+- Therefore, in the tree's `locked` check: an action is locked iff **both `bInitialized` and `bInAtomicSection`** are
+  true.
 
 ### 1.5 `ActionSequence.IsActionReadyToFinish` across all native subclasses (and field correction)
 
@@ -202,15 +180,13 @@ In `AIComponent`'s periodic state update (when `CurrentState` is set and `Curren
 
 ### 1.6 `AIComponent.ActivateEvent(EventName)`
 
-1. Returns false immediately unless `AI` is bound and `AIDef` is set.
-2. Because `InitAI` populates `AIComponent.AIDef` with a per-AI `AIDefinition` copy whose `NodeList[i].Action` holds
-   the per-AI `ActionSequence` objects (section 1.2), `ActivateEvent` operates directly on `AIComponent.AIDef.NodeList`
-   (no ambiguity between shared archetypes and per-AI copies).
-3. If `CurrentState` is set and `CurrentState.Action` is non-None, the running-action first delivery **only** raises
-   the script event `ActivateEvent(EventName)` on `CurrentState.Action` (no extra native side effects).
-4. Then walks `AIDef.NodeList` in index order: for every node other than `CurrentState` whose `Action` is non-None,
-   raises the script event `ActivateEvent(EventName)` on that `Action`.
-5. Always returns **false**.
+`AIComponent.ActivateEvent(EventName)` returns false immediately unless `AI` is bound and `AIDef` is set. Because
+`InitAI` populates `AIComponent.AIDef` with a per-AI `AIDefinition` copy holding per-AI `ActionSequence` objects in
+`NodeList[i].Action` (section 1.2), delivery operates directly over `AIComponent.AIDef.NodeList` with no archetype
+ambiguity. When `CurrentState` is set with a non-`None` `Action`, it raises script event `ActivateEvent(EventName)` on
+`CurrentState.Action` first (with no extra native side effects), then walks `AIDef.NodeList` in index order raising
+`ActivateEvent(EventName)` on every non-`None` `Action` belonging to a node other than `CurrentState`, and always
+returns **false**.
 
 ---
 
@@ -224,8 +200,8 @@ In `AIComponent`'s periodic state update (when `CurrentState` is set and `Curren
   `DeployableTurretActor`):
   - **When `AimOffset` (`WillowAnimNodeAimOffset`) is set:** asks `AimOffset` for its world aim rotator:
     - clamps `Aim.X` and `Aim.Y` to `[-1.0, 1.0]`;
-    - scales aim yaw delta as `int(YawRange * 182.04445 * Aim.X)` and aim pitch delta as
-      `int((Aim.Y >= 0 ? PitchRangeUp : PitchRangeDown) * 182.04445 * Aim.Y)`;
+    - scales aim yaw delta as `int(YawRange * 182.04445 * Aim.X)` and aim pitch delta as `int(pitch_range * 182.04445 *
+      Aim.Y)` where `pitch_range` is `PitchRangeUp` when `Aim.Y >= 0` else `PitchRangeDown`;
     - if the owning skeletal mesh's actor is missing, returns zero rotator;
     - when `bArbitraryOrientation` is clear: adds the aim yaw delta to the actor's `Rotation.Yaw` (wrapped to signed
       half-turn) with pitch equal to the aim pitch delta and roll 0;
@@ -266,8 +242,8 @@ The executable has **two distinct state-step entry points** on `ActionSequence`:
         load-balancing and no `StoredDeltaTime`).
    - **Body:** runs only when `bInitialized` is set, `bDoWorkFinished` is clear, `StateFrame` is non-None, and
      `StateFrame.Code` is non-None. Polls any pending latent action with `DeltaTime`; if no latent action remains,
-     executes state bytecode while `bInitialized && !bDoWorkFinished && Code != None && LatentAction == 0`, stopping
-     after the 5th state change in one step (4 changes allowed).
+     executes state bytecode while `bInitialized` is true, `bDoWorkFinished` is false, `Code` is non-`None`, and
+     `LatentAction == 0`, stopping after the 5th state change in one step (4 changes allowed).
    - **No `ParentSequence` notification:** this entry point **never** notifies `ParentSequence` when `Code` reaches
      null, and `InitAI` never sets `ParentSequence` on tree actions.
 
@@ -290,62 +266,44 @@ The executable has **two distinct state-step entry points** on `ActionSequence`:
 
 ### 2.4 `WillowMind.IsInScriptedMovement()` and `FollowActor` clearing
 
-1. When `FollowActor` (**UNVERIFIED (fitted)**) is non-None:
-   - tests whether `FollowActor` is a `Pawn` (via `Actor.GetAPawn()`, which returns `None` on non-`Pawn` actors and
-     returns `self` on `Pawn` and all subclasses);
-   - if it is a `Pawn`, calls `Pawn.IsDead()` (inherited unchanged by `WillowPawn`, `WillowAIPawn`, and
-     `WillowPlayerPawn`), which returns true iff **`bDeleteMe || bIsDead`**;
-   - if true, **clears `FollowActor = None`**.
-   - Note: a non-`Pawn` `FollowActor` is **not** cleared by this check, even if its `bDeleteMe` is set.
-2. Returns **true** iff any of `ScriptedMoveTarget` (**UNVERIFIED (fitted)**) is non-None, `ScriptedFocus`
-   (**UNVERIFIED (fitted)**) is non-None, `bScriptedHoldPosition` (**UNVERIFIED (fitted)**) is set, or `FollowActor`
-   (after step 1) is non-None; otherwise returns **false**.
+When `FollowActor` (**UNVERIFIED (fitted)**) is non-`None`, the native tests whether `FollowActor` is a `Pawn` via
+`Actor.GetAPawn()` (`self` on `Pawn` and all subclasses, `None` on non-`Pawn` actors). Only when it is a `Pawn` and
+`Pawn.IsDead()` (inherited unchanged by `WillowPawn`, `WillowAIPawn`, and `WillowPlayerPawn`, true iff either
+`bDeleteMe` or `bIsDead` is set) returns true does it clear `FollowActor = None`; a non-`Pawn` `FollowActor` is never
+cleared even if its `bDeleteMe` is set. `IsInScriptedMovement()` then returns **true** iff any of `ScriptedMoveTarget`
+(**UNVERIFIED (fitted)**), `ScriptedFocus` (**UNVERIFIED (fitted)**), `bScriptedHoldPosition` (**UNVERIFIED (fitted)**),
+or the remaining `FollowActor` is set; otherwise it returns **false**.
 
 ### 2.5 `WillowMind.GetPopOpDen()`, `ShouldLookAtPlayer()`, and `CheckForPerch()`
 
-- **`WillowMind.GetPopOpDen()`:**
-  1. Obtains `GearboxGlobals` (engine singleton) and reads `GearboxGlobals.ThePopulationMaster`. If either is `None`,
-     returns `None`.
-  2. Reads `PopulationOpportunityIndex` (**UNVERIFIED (fitted)**) on the mind. If
-     `0 <= index < ThePopulationMaster.OpportunityList.Num()`, takes
-     `ThePopulationMaster.OpportunityList[index].LoadedOpportunity`; else `None`.
-  3. Returns that object cast to `PopulationOpportunityDen` (or `None` if it is not a `PopulationOpportunityDen`).
+- **`WillowMind.GetPopOpDen()`:** Fetches `GearboxGlobals.ThePopulationMaster` (returning `None` if either singleton or
+  master is absent), reads `PopulationOpportunityIndex` (**UNVERIFIED (fitted)**) on the mind, takes
+  `ThePopulationMaster.OpportunityList[index].LoadedOpportunity` when `0 <= index < OpportunityList.Num()`, and returns
+  it cast to `PopulationOpportunityDen` (or `None` if out of bounds or not a `PopulationOpportunityDen`).
 
-- **`WillowMind.ShouldLookAtPlayer()`:**
-  1. Returns **false** if `MyWillowPawn` (**UNVERIFIED (fitted)**) is `None`, `AIClass` (**UNVERIFIED (fitted)**) is
-     `None`, or no world exists (`GWorld == None`).
-  2. Evaluates the mind's `LookAtPlayer` (`Object.Flag`, **UNVERIFIED (fitted)**):
-     - when `Value != 0` and `Duration > 0.0001`: if `now < RaisedTime` or `now - RaisedTime > Duration`, lowers the
-       flag (`Value = 0`, `Raised = 0`, `Lowered = 1`, `LoweredTime = now`, `RaisedTime = 0.0`, `Duration = 0.0`);
-     - if `Value != 0` after the check, returns **true**.
-  3. Calls `MyWillowPawn.GetPrimaryUser()`:
-     - walks `PawnsUsingMe` (**UNVERIFIED (fitted)**) from index 0, removing any `None` or pending-kill entries; when
-       any entry is removed, also empties `MissionsAcceptedByPrimaryUser` (**UNVERIFIED (fitted)**);
-     - if at least one entry was removed and a live front entry remains, raises the script event
-       `OnNewPrimaryUser()` on `MyWillowPawn` (which calls `ClearMissionsAcceptedByPrimaryUser()` and
-       `StartLingerTimer()`);
-     - returns the first live entry of `PawnsUsingMe` (or `None`). If non-None, `ShouldLookAtPlayer()` returns
-       **true**.
-  4. Otherwise returns **true** iff `AIClass.bWatchPlayerWhenUsed` is set, `LastUsedTime > 0.0` (**UNVERIFIED
-     (fitted)**), and `now - LastUsedTime < AIClass.WatchPlayerTime`; else **false**.
+- **`WillowMind.ShouldLookAtPlayer()`:** Returns **false** immediately if `MyWillowPawn` (**UNVERIFIED (fitted)**) is
+  `None`, `AIClass` (**UNVERIFIED (fitted)**) is `None`, or no world exists (`GWorld == None`). Next it checks the
+  mind's `LookAtPlayer` (`Object.Flag`, **UNVERIFIED (fitted)**): when `Value != 0` and `Duration > 0.0001` with either
+  `now < RaisedTime` or `now - RaisedTime > Duration`, it lowers the flag (`Value = 0`, `Raised = 0`, `Lowered = 1`,
+  `LoweredTime = now`, `RaisedTime = 0.0`, `Duration = 0.0`); if `Value != 0` remains set, it returns **true**. Next it
+  calls `MyWillowPawn.GetPrimaryUser()`, which removes leading or embedded `None` and pending-kill entries from
+  `PawnsUsingMe` (**UNVERIFIED (fitted)**), empties `MissionsAcceptedByPrimaryUser` (**UNVERIFIED (fitted)**) whenever
+  any entry was removed, raises `OnNewPrimaryUser()` on `MyWillowPawn` (calling `ClearMissionsAcceptedByPrimaryUser()`
+  and `StartLingerTimer()`) when at least one entry was removed and a live front entry remains, and returns the first
+  live entry (or `None`); if non-`None`, `ShouldLookAtPlayer()` returns **true**. Otherwise it returns **true** iff
+  `AIClass.bWatchPlayerWhenUsed` is set, `LastUsedTime > 0.0` (**UNVERIFIED (fitted)**), and
+  `now - LastUsedTime < AIClass.WatchPlayerTime`; else **false**.
 
-- **`WillowMind.CheckForPerch(bool bCombat, bool bClosest)`:**
-  - Closes all unnamed checks from `NATIVE_AI_MOVEMENT.md` open question 6:
-    1. **Den perch refresh:** gated by `PopulationOpportunityDen.bFoundPerches`. When clear, sets
-       `bFoundPerches = true` and performs a sphere/radius actor query around the den's `Location` with radius
-       `max(PatrolRadius, ThreatRadius)`, appending every `Perch` actor found into `Den.Perches`. When
-       `bFoundPerches` is already set, does nothing.
-    2. **Perch check 1 (must be false):** `Perch.IsOnCooldown()` — true iff a world exists and
-       `now < Perch.CooldownTime`.
-    3. **Body-tag check (must be true):** searches `Perch.PerchDef.AnimMap` (`PerchDefinition.PerchAnimData`) for an
-       entry whose `Key` (`ObjectProperty`) equals `MyWillowPawn.BodyClass.BodyTag` (returns false if `BodyTag` is
-       `None` or not found).
-    4. **Perch check 2 (must be true):** `Perch.TargetVolumes` check — returns true immediately if
-       `Perch.TargetVolumes` is empty; otherwise reads `target = mind.GetTarget()` (`AIComponent.CurrentTarget`, or
-       `None` if no `AIComponent`), and returns true iff `target` is non-None and appears in `Volume.Touching` of at
-       least one `Volume` in `Perch.TargetVolumes`.
-    5. **Perch check 3 (must be true):** `PerchDef.CanUseExpression` — returns true immediately if `CanUseExpression`
-       is `None` or `mind` is `None`; otherwise returns `CanUseExpression.Evaluate(mind)`.
+- **`WillowMind.CheckForPerch(bool bCombat, bool bClosest)`:** Settles all unnamed checks from `NATIVE_AI_MOVEMENT.md`
+  open question 6. First, when `PopulationOpportunityDen.bFoundPerches` is clear, it sets `bFoundPerches = true` and
+  runs a radius actor query around the den's `Location` with radius `max(PatrolRadius, ThreatRadius)`, appending every
+  found `Perch` into `Den.Perches` (when `bFoundPerches` is already set, no scan occurs). Each candidate perch must
+  then satisfy four checks: `Perch.IsOnCooldown()` is false (true iff a world exists and `now < Perch.CooldownTime`);
+  `Perch.PerchDef.AnimMap` (`PerchDefinition.PerchAnimData`) contains an entry whose `Key` (`ObjectProperty`) matches
+  `MyWillowPawn.BodyClass.BodyTag` (failing when `BodyTag` is `None` or unmatched); `Perch.TargetVolumes` is either
+  empty or has at least one `Volume` whose `Touching` list contains `mind.GetTarget()` (`AIComponent.CurrentTarget`, or
+  `None` without an `AIComponent`); and `PerchDef.CanUseExpression` is `None`, `mind` is `None`, or
+  `CanUseExpression.Evaluate(mind)` returns true.
 
 ---
 
@@ -360,7 +318,7 @@ The executable has **two distinct state-step entry points** on `ActionSequence`:
     `SkillCooldownPoolDefinition`, `MeleeSkillCooldownPoolDefinition`) pass **`bReinitializeExistingPool = false`**.
 - **Duplicate resource behavior (base and override together):**
   - `CreatePool` scans all 16 slots in order and matches any used slot whose `pool.Definition == PoolDefinition` or
-    whose `pool.Definition != None && pool.Definition.Resource == PoolDefinition.Resource`.
+    whose `pool.Definition` is non-`None` with `pool.Definition.Resource == PoolDefinition.Resource`.
   - Because `bReinitializeExistingPool` is **false**, on any match `CreatePool` leaves the existing pool untouched,
     does not call `Reinitialize`, does not allocate a slot, does not advance `NextPoolGUID`, and returns the **invalid
     `ResourcePoolReference`** (`PoolManager = None`, `PoolIndexInManager = 255`, `PoolGUID = 255`, `Data = None`).
@@ -398,38 +356,27 @@ The executable has **two distinct state-step entry points** on `ActionSequence`:
 
 ### 3.3 `WillowAIPawn.DropCombatPerch` D3 body (when guard holds)
 
-When the guard passes (`Role == ROLE_Authority` (3), `PerchProjectile` (**UNVERIFIED (fitted)**) is non-None, and
-`bPerchAttached` (**UNVERIFIED (fitted)**) is true), in order:
-1. **Spawn:** spawns an actor of class `PerchProjectile.ProjectileClass` (**UNVERIFIED (fitted)**) at the pawn's
-   `Location` and `Rotation` (with null name/template/owner/instigator and default collision flags).
-   - If the spawn fails (`None`), returns immediately without modifying `PerchState`, `bPerchAttached`, or
-     `PerchProjectile`.
-2. **Clear attachment name:** clears `PerchState.AttachmentName` (**UNVERIFIED (fitted)**) to `None`.
-3. **`UpdatePerchState(false)`:**
-   - derives desired attached flag `desired = (PerchState.AttachmentName != None)` (false here);
-   - if `desired == bPerchAttached`, returns immediately;
-   - if `Mesh == None`, returns immediately (**leaving `bPerchAttached` unchanged**);
-   - because `desired` is false: detaches the `"CombatPerch"` visual attachment through the pawn's `IInstanceData`
-     interface (presentation) and clears **`bPerchAttached = false`**.
-4. **`WillowProjectile.InitializeProjectile(PerchProjectile, ExpLevel)`:**
-   - reads the pawn's level via `IBalancedActor.GetExpLevel()` (`WillowAIPawn.ExpLevel`, **UNVERIFIED (fitted)**) and
-     passes `(PerchProjectile, ExpLevel)` to the spawned projectile's initializer;
-   - the initializer stores `Definition = PerchProjectile`, clamps `ExpLevel = max(ExpLevel, 1)` (cooked
-     `WillowGame.WillowProjectile.ExpLevel`: `IntProperty`; `WillowProjectile` has no `GameStage` UProperty), copies
-     scale/motion fields, computes speed/damage/fuse/radius attributes, sets collision/physics/lifespan/behavior
-     consumer/allegiance, and invokes visual/FX hooks (`SpawnFlightEffects`, and `ApplyOverchargedEffect` if flagged).
-5. **`WillowProjectile.Init(Velocity)`:**
-   - computes launch velocity as `100.0 * forward(pawn.Rotation)`, where `forward(Pitch, Yaw)` is the unit vector
-     `(cos(Pitch) * cos(Yaw), cos(Pitch) * sin(Yaw), sin(Pitch))`;
-   - for `PHYS_RigidBody` projectiles with a `CollisionComponent`: normalizes velocity, applies rigid-body impulse
-     scaled by the projectile's impulse magnitude, and records `InitialRBImpulse = velocity`;
-   - otherwise: writes `Velocity = velocity`, sets actor `Rotation` to face `velocity` (pitch and yaw from `atan2`,
-     roll 0), and sets `Acceleration` along normalized `velocity` scaled by the projectile's acceleration magnitude.
-6. **`MatchCombatPerch(spawnedProjectile)`:**
-   - calls `IInstanceData.GetInstanceData('CombatPerch', out list)` on the pawn;
-   - if an entry exists with an attached actor or component, copies that attachment's world location and rotation onto
-     the spawned projectile via `SetLocation` and `SetRotation` (no-op if no `"CombatPerch"` attachment exists).
-7. **Clear projectile definition:** sets `PerchProjectile = None`.
+When the guard passes (`Role == ROLE_Authority` (3), `PerchProjectile` (**UNVERIFIED (fitted)**) is non-`None`, and
+`bPerchAttached` (**UNVERIFIED (fitted)**) is true), `DropCombatPerch` spawns an actor of class
+`PerchProjectile.ProjectileClass` (**UNVERIFIED (fitted)**) at the pawn's `Location` and `Rotation` (with null
+name/template/owner/instigator and default collision flags); if spawn fails (`None`), it returns immediately without
+modifying `PerchState`, `bPerchAttached`, or `PerchProjectile`.
+
+When the projectile spawns, the body executes in order: clears `PerchState.AttachmentName` (**UNVERIFIED (fitted)**) to
+`None`; calls `UpdatePerchState(false)` (deriving `desired = (PerchState.AttachmentName != None)` = false, returning
+early if `desired == bPerchAttached` or if `Mesh == None` — leaving `bPerchAttached` unchanged when `Mesh == None` —
+and otherwise detaching the `"CombatPerch"` visual attachment via `IInstanceData` and clearing `bPerchAttached =
+false`); calls `WillowProjectile.InitializeProjectile(PerchProjectile, ExpLevel)` using `IBalancedActor.GetExpLevel()`
+(`WillowAIPawn.ExpLevel`, **UNVERIFIED (fitted)**; stores `Definition = PerchProjectile`, clamps `ExpLevel =
+max(ExpLevel, 1)` on cooked `WillowGame.WillowProjectile.ExpLevel` `IntProperty` since `WillowProjectile` has no
+`GameStage` UProperty, copies scale/motion fields, computes speed/damage/fuse/radius attributes, sets
+collision/physics/lifespan/behavior consumer/allegiance, and invokes visual/FX hooks `SpawnFlightEffects` and
+`ApplyOverchargedEffect`); calls `WillowProjectile.Init(velocity)` with `velocity = 100.0 * forward(pawn.Rotation)`
+(for `PHYS_RigidBody` with `CollisionComponent`, applies scaled rigid-body impulse and records `InitialRBImpulse =
+velocity`; otherwise sets `Velocity = velocity`, `Rotation` facing `velocity` with roll 0, and `Acceleration` along
+normalized `velocity`); calls `MatchCombatPerch(spawnedProjectile)` (querying `IInstanceData.GetInstanceData('CombatPerch',
+out list)` and copying the attached actor/component's world location and rotation onto the projectile when present);
+and finally clears `PerchProjectile = None`.
 
 ---
 
@@ -458,55 +405,64 @@ harness inputs, leaving `ParityMode::Reference` unchanged and every rule `UNVERI
 
 ## 5. Proposed Off preflight contracts (for separate implementers)
 
-Every rule below is **UNVERIFIED** in game. Preflight checks are write-free, load-free, and RNG-free; `Reference`
-behavior is unchanged; any refusal after a write carries the `"stopped after partial writes: "` prefix.
+Every rule below is **UNVERIFIED** in game. Preflight checks are write-free, load-free, and RNG-free, checking
+residency of referenced objects only when dereferenced (never pre-loading unreachable branches); `Reference` behavior
+is unchanged; any refusal raised after a mutation has committed carries `after_partial_writes` (with the
+`"stopped after partial writes: "` prefix).
 
 1. **`WillowAIComponent.Hold` / `Release` / `OnHold`:**
    - Receiver must be a resident `WillowAIComponent` (or subclass) declaring `Holds`, `Owner`, and `CurrentTarget`;
      otherwise `VmError::Script` (or `NotRead` if unresident).
    - For `OnHold`: follow `Owner` (`WillowMind`), `MyWillowPawn`, `bHardAttach`, `GetParent()` (`WillowAIPawn`),
      `MyWillowMind`, and `AIComponent.OnHold()` with a cycle bound (e.g., max depth 32, returning `VmError::Script` on
-     cycle); if any visited `WillowMind`, `WillowAIPawn`, or parent `AIComponent` is unresident, refuse before reading;
-     otherwise fall back to `!Holds.is_empty()`.
+     cycle), checking residency only on dereferenced parents when `bHardAttach` is true; otherwise fall back to whether
+     `Holds` is non-empty.
    - For `Hold` / `Release`: validate `Holds` element struct (`HoldName`, `Tag`) and `SetLookAtTarget` lookup on
      `MyWillowPawn` (when `Owner` is a `WillowMind` with a `MyWillowPawn`) before mutating `Holds`; mutate `Holds`,
-     re-evaluate `OnHold()`, and invoke `SetLookAtTarget` through the VM on the matching polarity.
+     re-evaluate `OnHold()`, and invoke `SetLookAtTarget` through the VM on the matching polarity (carrying
+     `after_partial_writes` if the VM call refuses after `Holds` was mutated).
 2. **Owned action initialization (`InitAI` / `InitSequence`), `StopState`, `locked`, `IsActionReadyToFinish`,
    `ActivateEvent`:**
    - `InitAI`: preflight `AI`, `Owner`, `WorldInfo`, `WorldInfo.Game` (`WillowGameInfo` for `WillowAIComponent`),
      `AIDef` template, and required fields on `ActionSequence` / `ActionSequencePawn` / `WillowActionSequencePawn`
      before cloning `AIDef` and action objects; clone `AIDef` into `AIComponent.AIDef` and store per-AI action copies
      in `AIDef.NodeList[i].Action`; set `bInitialized = true`, `AI`, `MyGearboxMind`/`MyGearboxPawn`,
-     `MyWillowMind`/`MyWillowPawn`/`WillowAI`, then invoke `Init()`.
-   - `StopState`: clear `CurrentState` before `Stop()`; if `Owner` is live (`!bDeleteMe && !pending_kill`), clear
-     `bInAtomicSection` when `bInitialized`, run `GotoState('Auto', false, false)` through the VM state machine, run
-     tree completion, and release root resource.
-   - `locked`: true iff `bInitialized && bInAtomicSection` (no `NotRead` when `bInAtomicSection` is true).
+     `MyWillowMind`/`MyWillowPawn`/`WillowAI`, then invoke `Init()` and the trailing forced state update (carrying
+     `after_partial_writes` if `Init()` or the trailing update refuses after cloning/writes).
+   - `StopState`: clear `CurrentState` before `Stop()`; if `Owner` is live (neither `bDeleteMe` nor pending kill),
+     clear `bInAtomicSection` when `bInitialized`, run `GotoState('Auto', false, false)` through the VM state machine,
+     run tree completion, and release root resource (carrying `after_partial_writes` if `Stop()`, `GotoState`, or tree
+     completion refuses after `CurrentState` was cleared).
+   - `locked`: true iff both `bInitialized` and `bInAtomicSection` are true (no `NotRead` when `bInAtomicSection` is
+     true).
    - `IsActionReadyToFinish`: drop the `WillowActionSequencePawn` `NotRead` refusal; check `StateFrame.Code == None`
      (refuse missing `StateFrame` rather than guessing) and walk `ParentSequence` with the existing cycle/depth guard.
    - `ActivateEvent`: operate on `AIComponent.AIDef.NodeList` directly (per-AI copies); deliver
      `ActivateEvent(EventName)` to `CurrentState.Action` first when set, then all other non-None `NodeList[i].Action`
-     entries in index order; always return false.
+     entries in index order; always return false (carrying `after_partial_writes` if a later callback refuses after an
+     earlier callback mutated state).
 3. **`WaitForPawnToTurn`, tree-action `step_action`, `IsInScriptedMovement`, `GetPopOpDen`, `ShouldLookAtPlayer`,
    `CheckForPerch`:**
    - `WaitForPawnToTurn`: when `MyWillowPawn` is set, compute `GetAimDirection()` from `AimOffset` (or `Actor.Rotation`
-     when `AimOffset == None`, refusing `bArbitraryOrientation && bUseLikeHeadLookAt` with `NotYet` (`LayerAbsent`)
-     naming skeletal socket transforms if no skeleton is loaded); run `turn_wait_continues` on poll.
-   - `step_action` for tree actions: use the tree-action step (`bInitialized && !bDoWorkFinished`, raw `DeltaTime`,
-     5th-state-change break, **no** `ParentSequence` notice), invoked from `tick_brain` immediately after `Update()`.
-     For rule-engine child sequences (`ParentSequence != None` under the rule-engine step), run the child-finished
-     cleanup and end the parent's poll 1001 wait.
-   - `IsInScriptedMovement`: check `FollowActor` declared as object; if set and `is_a(FollowActor, Engine.Pawn)` and
-     resident (`bDeleteMe || bIsDead`), clear `FollowActor = None`; refuse unresident `Pawn` before writing; then
-     return `ScriptedMoveTarget != None || ScriptedFocus != None || bScriptedHoldPosition || FollowActor != None`.
+     when `AimOffset == None`, refusing when both `bArbitraryOrientation` and `bUseLikeHeadLookAt` are set with
+     `NotYet` (`LayerAbsent`) naming skeletal socket transforms if no skeleton is loaded); run `turn_wait_continues` on
+     poll.
+   - `step_action` for tree actions: use the tree-action step (`bInitialized` true and `bDoWorkFinished` false, raw
+     `DeltaTime`, 5th-state-change break, **no** `ParentSequence` notice), invoked from `tick_brain` immediately after
+     `Update()`. For rule-engine child sequences (`ParentSequence != None` under the rule-engine step), run the
+     child-finished cleanup and end the parent's poll 1001 wait.
+   - `IsInScriptedMovement`: check `FollowActor` declared as object; if set and a `Pawn` subclass, check residency
+     before writing and clear `FollowActor = None` when `bDeleteMe` or `bIsDead` is true; then return true iff any of
+     `ScriptedMoveTarget`, `ScriptedFocus`, `bScriptedHoldPosition`, or the remaining `FollowActor` is set.
    - `GetPopOpDen`: read `GearboxGlobals.ThePopulationMaster.OpportunityList[PopulationOpportunityIndex]
      .LoadedOpportunity` and cast to `PopulationOpportunityDen` (`None` when globals/master missing, index out of
      bounds, or wrong class).
    - `ShouldLookAtPlayer`: check `MyWillowPawn`, `AIClass`, world; update/read `LookAtPlayer` (`Object.Flag`); run
-     `GetPrimaryUser` pruning on `PawnsUsingMe` (raising `OnNewPrimaryUser` if pruned with a live front user); else
-     check `AIClass.bWatchPlayerWhenUsed && LastUsedTime > 0 && now - LastUsedTime < AIClass.WatchPlayerTime`.
+     `GetPrimaryUser` pruning on `PawnsUsingMe` (raising `OnNewPrimaryUser` if pruned with a live front user, carrying
+     `after_partial_writes` if `OnNewPrimaryUser` refuses after flag lowering or pruning); else check that
+     `AIClass.bWatchPlayerWhenUsed` is true, `LastUsedTime > 0`, and `now - LastUsedTime < AIClass.WatchPlayerTime`.
    - `CheckForPerch`: check `bFoundPerches` (if clear and no spatial actor index exists, `NotYet` (`LayerAbsent`)
-     naming world actor spatial query; if already true, use `Den.Perches` directly), then apply `IsOnCooldown`,
+     naming world actor spatial query; if already true, use `Den.Perches` directly), then apply `IsOnCooldown` false,
      `PerchDef.AnimMap` `Key` (`BodyClass.BodyTag`) match, `TargetVolumes` `Touching` match, and
      `CanUseExpression.Evaluate(mind)`.
 4. **`ApplyCharacterClassStartingValues` duplicates / non-authority, `DropCombatPerch` D2/D3, and `IsStaggered` S2:**
@@ -517,7 +473,8 @@ behavior is unchanged; any refusal after a write carries the `"stopped after par
    - `DropCombatPerch`: remove the D2 refusal for `WillowAICranePawn` and `DeployableTurretActor` (they share
      `WillowAIPawn`'s body); keep D1 unresident refusal and guard checks; when the guard holds (D3), execute spawn,
      `PerchState.AttachmentName = None`, `UpdatePerchState(false)` (under approved R1, still checking `Mesh !=
-     None`), projectile init/launch (or typed `LayerAbsent` / `NotPorted` if projectile spawning/physics is absent),
+     None`), projectile init/launch (or typed `LayerAbsent` / `NotPorted` if projectile spawning/physics is absent,
+     carrying `after_partial_writes` if the refusal occurs after spawn or clearing `PerchState.AttachmentName`),
      `MatchCombatPerch`, and `PerchProjectile = None`.
    - `IsStaggered`: remove S2 for `WillowPlayerPawn` (returns false) and for `WillowAICranePawn` and
      `DeployableTurretActor` (take `WillowAIPawn`'s `StaggerState.bIsStaggered` rule).
@@ -564,7 +521,7 @@ behavior is unchanged; any refusal after a write carries the `"stopped after par
    - `ShouldLookAtPlayer`: expired `LookAtPlayer` flag lowers itself; live `PawnsUsingMe` returns true after pruning
      leading null/pending-kill entries and raising `OnNewPrimaryUser`; fallback checks `bWatchPlayerWhenUsed` and
      `WatchPlayerTime`.
-   - `CheckForPerch`: filters by `!IsOnCooldown`, `AnimMap` `Key` (`BodyClass.BodyTag`), `TargetVolumes` `Touching`
+   - `CheckForPerch`: filters by `IsOnCooldown` false, `AnimMap` `Key` (`BodyClass.BodyTag`), `TargetVolumes` `Touching`
      (empty passes), and `CanUseExpression`.
 4. **Pools & perch drop:**
    - `ApplyCharacterClassStartingValues` with duplicate resource in `ResourcePools` vs `AccuracyPoolDefinition` vs
@@ -579,6 +536,9 @@ behavior is unchanged; any refusal after a write carries the `"stopped after par
      facing, and clears `PerchProjectile`.
    - `IsStaggered` on `WillowPlayerPawn` returns false; on `WillowAICranePawn` and `DeployableTurretActor` reads
      `StaggerState.bIsStaggered`.
+   - Partial-write discipline: a refusal raised inside `StopState` (`Stop()` / `GotoState`), `Hold`/`Release`
+     (`SetLookAtTarget`), or `DropCombatPerch` D3 (after spawn / clearing `PerchState.AttachmentName`) carries
+     `after_partial_writes`.
    - `ParityMode::Reference` remains unchanged for every native above.
 
 ---
@@ -591,8 +551,8 @@ behavior is unchanged; any refusal after a write carries the `"stopped after par
 2. Inspect `AIComponent.AIDef` and `AIComponent.AIDef.NodeList[i].Action` on two live bullymongs of the same
    archetype; confirm each has a distinct per-AI `AIDef` and action instances with `bInitialized == true`, `AI`,
    `MyWillowMind`, `MyWillowPawn`, `WillowAI`, and `MyNavHandle` populated.
-3. During an `Action_AnimAttack` swing, confirm `bInitialized && bInAtomicSection` blocks periodic state switches,
-   and confirm `StopState` clears `bInAtomicSection` and resets state via `GotoState('Auto')`.
+3. During an `Action_AnimAttack` swing, confirm `bInitialized` and `bInAtomicSection` together block periodic state
+   switches, and confirm `StopState` clears `bInAtomicSection` and resets state via `GotoState('Auto')`.
 4. Call `IsActionReadyToFinish()` on a `WillowActionSequencePawn` both mid-state (expect false) and after state code
    finishes (expect true).
 5. On a live AI in `WaitForPawnToTurn`, compare `LastYawCheck` against
@@ -612,7 +572,7 @@ behavior is unchanged; any refusal after a write carries the `"stopped after par
 - **Corrections recorded in earlier notes:**
   - `NATIVE_AI_ACTION_SEQUENCE.md`: `IsActionReadyToFinish` tests `StateFrame.Code == None` (not pending latent action
     zero), and none of the 13 native `ActionSequence` subclasses override it; the periodic state update's locked check
-    is `bInitialized && bInAtomicSection` (there is no separate "running" flag).
+    requires both `bInitialized` and `bInAtomicSection` (there is no separate "running" flag).
   - `NATIVE_AI_AWARENESS.md`: `AIComponent.Tick` while on hold calls `StopState(bFailed = true)`; `StopState` clears
     `bInAtomicSection` (when `bInitialized`) and calls `GotoState('Auto', false, false)`.
   - `NATIVE_AI_MOVEMENT.md`: `AIComponent.Tick` calls `Update()` first, then the tree-action state step with raw

@@ -75,7 +75,7 @@ until a fresh implementer codes them from this note alone (decision 2026-11-16-6
   `MyWillowMind`, `MyWillowPawn`) when the AI creates its action objects; and what "back to its default script state"
   at a state's stop does. *Read since (2026-12-04) in
   [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md) sections 1.2–1.5: the periodic
-  update's lock is `bInitialized && bInAtomicSection` (no separate "running" flag); `AIComponent.InitAI` clones `AIDef`
+  update's lock requires both `bInitialized` and `bInAtomicSection` (no separate "running" flag); `AIComponent.InitAI` clones `AIDef`
   and its per-AI actions, sets `bInitialized = true` and `AI`, calls `InitSequence` (`MyGearbox*`, `MyWillow*`,
   `WillowAI`), and raises `Init()` (`MyNavHandle`); `StopState` clears `bInAtomicSection` and calls
   `GotoState('Auto', false, false)`; and all 13 native `ActionSequence` subclasses (including
