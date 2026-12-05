@@ -12,7 +12,7 @@ use ow_attr::api::AttrError;
 use ow_attr::value_resolvers::targetable::is_champion_off;
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::{Origin, Step};
-use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::{StructValue, Value};
 use ow_vm::api::{NativeCall, Vm};
@@ -874,9 +874,12 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 .into());
             };
             let (_, nodes_kind) = scalar_prop(c.vm, aidef, "NodeList", WHAT)?;
-            if !matches!(nodes_kind, PropKind::Array(_)) {
+            let PropKind::Array(node_elem_kind) = nodes_kind else {
                 return Err(script_err(WHAT, "AIDef.NodeList: expected dynamic array property"));
-            }
+            };
+            let PropKind::Struct(node_ty) = *node_elem_kind else {
+                return Err(script_err(WHAT, "AIDef.NodeList: expected array of AITreeData structs"));
+            };
             let nodes = c
                 .vm
                 .space
@@ -894,40 +897,93 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 let s = node
                     .as_struct()
                     .ok_or_else(|| script_err(WHAT, "AIDef.NodeList entry: expected AITreeData struct"))?;
+                if s.ty != node_ty {
+                    return Err(script_err(WHAT, "AIDef.NodeList entry: unexpected struct type"));
+                }
                 let mut fields = s.fields.clone();
 
-                // Check `Resource` (if declared on AITreeData).
-                if let Ok((f_res, _)) = struct_field_index(c.vm, node, "Resource", WHAT)
-                    && matches!(s.fields[f_res], Value::Object(Some(_)))
-                {
-                    any_resource = true;
+                // Check `Resource` (if declared on AITreeData; never swallow truncated/malformed fields).
+                if let Some((f_res, k_res)) = opt_struct_field_index(c.vm, s, node_ty, "Resource", WHAT)? {
+                    if !matches!(k_res, PropKind::Object { .. }) {
+                        return Err(script_err(WHAT, "AITreeData.Resource: expected object field"));
+                    }
+                    match s.fields.get(f_res) {
+                        Some(Value::Object(Some(_))) => any_resource = true,
+                        Some(Value::Object(None) | Value::None) => {}
+                        Some(other) => {
+                            return Err(script_err(
+                                WHAT,
+                                format!("AITreeData.Resource: expected object, found {}", other.kind_name()),
+                            ));
+                        }
+                        None => return Err(script_err(WHAT, "AITreeData: missing slot for Resource")),
+                    }
                 }
 
                 // Check `Action` (`TheAIFactory` action pool return is not ported in Off).
-                if let Ok((f_act, _)) = struct_field_index(c.vm, node, "Action", WHAT)
-                    && matches!(s.fields[f_act], Value::Object(Some(_)) | Value::Interface(Some(_)))
-                {
-                    any_action = true;
+                if let Some((f_act, k_act)) = opt_struct_field_index(c.vm, s, node_ty, "Action", WHAT)? {
+                    if !matches!(k_act, PropKind::Object { .. } | PropKind::Interface { .. }) {
+                        return Err(script_err(WHAT, "AITreeData.Action: expected object or interface field"));
+                    }
+                    match s.fields.get(f_act) {
+                        Some(Value::Object(Some(_)) | Value::Interface(Some(_))) => any_action = true,
+                        Some(Value::Object(None) | Value::Interface(None) | Value::None) => {}
+                        Some(other) => {
+                            return Err(script_err(
+                                WHAT,
+                                format!("AITreeData.Action: expected object or interface, found {}", other.kind_name()),
+                            ));
+                        }
+                        None => return Err(script_err(WHAT, "AITreeData: missing slot for Action")),
+                    }
                 }
 
                 // Check and build reset for `AI`, `NextTimedRun`, `NextTimedFail`.
-                if let Ok((f_ai, k_ai)) = struct_field_index(c.vm, node, "AI", WHAT)
-                    && matches!(s.fields[f_ai], Value::Interface(Some(_)) | Value::Object(Some(_)))
-                {
-                    any_resettable_state = true;
-                    fields[f_ai] = null_for_ref_kind(&k_ai);
+                if let Some((f_ai, k_ai)) = opt_struct_field_index(c.vm, s, node_ty, "AI", WHAT)? {
+                    if !matches!(k_ai, PropKind::Object { .. } | PropKind::Interface { .. }) {
+                        return Err(script_err(WHAT, "AITreeData.AI: expected object or interface field"));
+                    }
+                    match s.fields.get(f_ai) {
+                        Some(Value::Interface(Some(_)) | Value::Object(Some(_))) => {
+                            any_resettable_state = true;
+                            let slot = fields
+                                .get_mut(f_ai)
+                                .ok_or_else(|| script_err(WHAT, "AITreeData: missing slot for AI"))?;
+                            *slot = null_for_ref_kind(&k_ai);
+                        }
+                        Some(Value::Interface(None) | Value::Object(None) | Value::None) => {}
+                        Some(other) => {
+                            return Err(script_err(
+                                WHAT,
+                                format!("AITreeData.AI: expected object or interface, found {}", other.kind_name()),
+                            ));
+                        }
+                        None => return Err(script_err(WHAT, "AITreeData: missing slot for AI")),
+                    }
                 }
-                if let Ok((f_run, _)) = struct_field_index(c.vm, node, "NextTimedRun", WHAT)
-                    && matches!(s.fields[f_run], Value::Float(f) if f != 0.0)
-                {
-                    any_resettable_state = true;
-                    fields[f_run] = Value::Float(0.0);
-                }
-                if let Ok((f_fail, _)) = struct_field_index(c.vm, node, "NextTimedFail", WHAT)
-                    && matches!(s.fields[f_fail], Value::Float(f) if f != 0.0)
-                {
-                    any_resettable_state = true;
-                    fields[f_fail] = Value::Float(0.0);
+                for timer_name in ["NextTimedRun", "NextTimedFail"] {
+                    if let Some((f_t, k_t)) = opt_struct_field_index(c.vm, s, node_ty, timer_name, WHAT)? {
+                        if !matches!(k_t, PropKind::Float) {
+                            return Err(script_err(WHAT, format!("AITreeData.{timer_name}: expected float field")));
+                        }
+                        match s.fields.get(f_t) {
+                            Some(Value::Float(f)) if *f != 0.0 => {
+                                any_resettable_state = true;
+                                let slot = fields
+                                    .get_mut(f_t)
+                                    .ok_or_else(|| script_err(WHAT, format!("AITreeData: missing slot for {timer_name}")))?;
+                                *slot = Value::Float(0.0);
+                            }
+                            Some(Value::Float(_)) => {}
+                            Some(other) => {
+                                return Err(script_err(
+                                    WHAT,
+                                    format!("AITreeData.{timer_name}: expected float, found {}", other.kind_name()),
+                                ));
+                            }
+                            None => return Err(script_err(WHAT, format!("AITreeData: missing slot for {timer_name}"))),
+                        }
+                    }
                 }
                 reset_nodes.push(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })));
             }
@@ -1031,6 +1087,43 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // 8. WillowAIPawn.AddHitLocation(vector) & PlayHardFlinch(...) (NATIVE_ADD_HIT_LOCATION.md; UNVERIFIED)
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Looks up an optional field on a verified struct value: returns `Ok(None)` only if the field is not declared on
+/// `expected_ty`'s layout; refuses with `VmError::Script` if declared as non-scalar (`array_dim != 1`) or if the
+/// runtime `StructValue` is truncated.
+fn opt_struct_field_index(
+    vm: &Vm,
+    s: &StructValue,
+    expected_ty: StructId,
+    name: &str,
+    what: &str,
+) -> Result<Option<(usize, PropKind)>, VmError> {
+    if s.ty != expected_ty {
+        return Err(script_err(what, format!("unexpected struct type for field {name}")));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(expected_ty)
+        .ok_or_else(|| script_err(what, format!("struct layout missing for {name}")))?;
+    let Some(id) = vm.space.names.find(name) else {
+        return Ok(None);
+    };
+    let Some((idx, decl)) = layout.field(id) else {
+        return Ok(None);
+    };
+    if decl.array_dim != 1 {
+        return Err(script_err(
+            what,
+            format!("{name}: expected scalar struct field (array_dim == 1), found {}", decl.array_dim),
+        ));
+    }
+    let i = usize::try_from(idx).map_err(|_| script_err(what, format!("bad field index for {name}")))?;
+    if i >= s.fields.len() {
+        return Err(script_err(what, format!("struct missing slot for {name}")));
+    }
+    Ok(Some((i, decl.kind.clone())))
+}
+
 fn struct_field_index(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, PropKind), VmError> {
     let s = v
         .as_struct()
@@ -1062,37 +1155,65 @@ fn struct_field_index(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usi
 }
 
 fn read_vector_xyz(vm: &Vm, v: &Value, label: &str, what: &str) -> Result<(f32, f32, f32), VmError> {
+    read_vector_xyz_typed(vm, v, None, label, what)
+}
+
+fn read_vector_xyz_typed(
+    vm: &Vm,
+    v: &Value,
+    expected_ty: Option<StructId>,
+    label: &str,
+    what: &str,
+) -> Result<(f32, f32, f32), VmError> {
     let s = v
         .as_struct()
         .ok_or_else(|| script_err(what, format!("{label}: expected vector struct, found {}", v.kind_name())))?;
+    if let Some(ty) = expected_ty
+        && s.ty != ty
+    {
+        return Err(script_err(what, format!("{label}: unexpected struct type")));
+    }
     let axis = |name: &str| -> Result<f32, VmError> {
         let (idx, kind) = struct_field_index(vm, v, name, what)?;
         if !matches!(kind, PropKind::Float) {
             return Err(script_err(what, format!("{label}.{name}: expected float field")));
         }
-        match s.fields[idx] {
-            Value::Float(f) if f.is_finite() => Ok(f),
-            Value::Float(f) => Err(script_err(what, format!("{label}.{name}: non-finite float ({f})"))),
-            ref other => Err(script_err(
+        match s.fields.get(idx) {
+            Some(Value::Float(f)) if f.is_finite() => Ok(*f),
+            Some(Value::Float(f)) => Err(script_err(what, format!("{label}.{name}: non-finite float ({f})"))),
+            Some(other) => Err(script_err(
                 what,
                 format!("{label}.{name}: expected float, found {}", other.kind_name()),
             )),
+            None => Err(script_err(what, format!("{label}: missing slot for {name}"))),
         }
     };
     Ok((axis("X")?, axis("Y")?, axis("Z")?))
 }
 
-fn build_vector_value(vm: &Vm, template: &Value, xyz: (f32, f32, f32), what: &str) -> Result<Value, VmError> {
+fn build_vector_value(
+    vm: &Vm,
+    template: &Value,
+    expected_ty: StructId,
+    xyz: (f32, f32, f32),
+    what: &str,
+) -> Result<Value, VmError> {
     let s = template
         .as_struct()
         .ok_or_else(|| script_err(what, format!("DamageLocationInfo.Location: expected vector struct, found {}", template.kind_name())))?;
+    if s.ty != expected_ty {
+        return Err(script_err(what, "DamageLocationInfo.Location: unexpected struct type"));
+    }
     let mut fields = s.fields.clone();
     for (name, val) in [("X", xyz.0), ("Y", xyz.1), ("Z", xyz.2)] {
         let (idx, kind) = struct_field_index(vm, template, name, what)?;
         if !matches!(kind, PropKind::Float) {
             return Err(script_err(what, format!("DamageLocationInfo.Location.{name}: expected float field")));
         }
-        fields[idx] = Value::Float(val);
+        let slot = fields
+            .get_mut(idx)
+            .ok_or_else(|| script_err(what, format!("DamageLocationInfo.Location: missing slot for {name}")))?;
+        *slot = Value::Float(val);
     }
     Ok(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })))
 }
@@ -1144,35 +1265,47 @@ fn add_hit_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, damage_location_time) = read_finite_float(c.vm, root_body, "DamageLocationTime", WHAT)?;
 
     let (p_info, info_kind) = scalar_prop(c.vm, me, "DamageLocationInfo", WHAT)?;
-    if !matches!(info_kind, PropKind::Struct(_)) {
+    let PropKind::Struct(expected_info_ty) = info_kind else {
         return Err(script_err(WHAT, "DamageLocationInfo: expected DamageLocationData struct property"));
-    }
+    };
     let info_val = c.vm.space.read(me, PropAddr::scalar(p_info))?.clone();
+    let info_sv = info_val
+        .as_struct()
+        .ok_or_else(|| script_err(WHAT, format!("DamageLocationInfo: expected struct, found {}", info_val.kind_name())))?;
+    if info_sv.ty != expected_info_ty {
+        return Err(script_err(WHAT, "DamageLocationInfo: unexpected struct type"));
+    }
     let (f_time, k_time) = struct_field_index(c.vm, &info_val, "Time", WHAT)?;
     if !matches!(k_time, PropKind::Float) {
         return Err(script_err(WHAT, "DamageLocationInfo.Time: expected float field"));
     }
     let (f_loc, k_loc) = struct_field_index(c.vm, &info_val, "Location", WHAT)?;
-    if !matches!(k_loc, PropKind::Struct(_)) {
+    let PropKind::Struct(expected_info_loc_ty) = k_loc else {
         return Err(script_err(WHAT, "DamageLocationInfo.Location: expected vector struct field"));
-    }
-    let info_sv = info_val.as_struct().expect("validated struct above");
-    let prev_time = match info_sv.fields[f_time] {
-        Value::Float(f) if f.is_finite() => f,
-        Value::Float(f) => return Err(script_err(WHAT, format!("DamageLocationInfo.Time: non-finite float ({f})"))),
-        ref other => {
+    };
+    let prev_time = match info_sv.fields.get(f_time) {
+        Some(Value::Float(f)) if f.is_finite() => *f,
+        Some(Value::Float(f)) => return Err(script_err(WHAT, format!("DamageLocationInfo.Time: non-finite float ({f})"))),
+        Some(other) => {
             return Err(script_err(
                 WHAT,
                 format!("DamageLocationInfo.Time: expected float, found {}", other.kind_name()),
             ));
         }
+        None => return Err(script_err(WHAT, "DamageLocationInfo: missing slot for Time")),
     };
 
     let (p_loc, loc_kind) = scalar_prop(c.vm, me, "Location", WHAT)?;
-    if !matches!(loc_kind, PropKind::Struct(_)) {
+    let PropKind::Struct(expected_loc_ty) = loc_kind else {
         return Err(script_err(WHAT, "Location: expected vector struct property"));
-    }
-    let (loc_x, loc_y, loc_z) = read_vector_xyz(c.vm, c.vm.space.read(me, PropAddr::scalar(p_loc))?, "Location", WHAT)?;
+    };
+    let (loc_x, loc_y, loc_z) = read_vector_xyz_typed(
+        c.vm,
+        c.vm.space.read(me, PropAddr::scalar(p_loc))?,
+        Some(expected_loc_ty),
+        "Location",
+        WHAT,
+    )?;
     let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
 
     let elapsed = now - prev_time;
@@ -1187,7 +1320,11 @@ fn add_hit_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !rel.0.is_finite() || !rel.1.is_finite() || !rel.2.is_finite() {
         return Err(script_err(WHAT, "HitLocation - Location is non-finite"));
     }
-    let new_loc = build_vector_value(c.vm, &info_sv.fields[f_loc], rel, WHAT)?;
+    let loc_template = info_sv
+        .fields
+        .get(f_loc)
+        .ok_or_else(|| script_err(WHAT, "DamageLocationInfo: missing slot for Location"))?;
+    let new_loc = build_vector_value(c.vm, loc_template, expected_info_loc_ty, rel, WHAT)?;
     let f_loc_u32 = u32::try_from(f_loc).map_err(|_| script_err(WHAT, "bad DamageLocationInfo.Location index"))?;
     let f_time_u32 = u32::try_from(f_time).map_err(|_| script_err(WHAT, "bad DamageLocationInfo.Time index"))?;
     let loc_path = [Step::Field(f_loc_u32)];

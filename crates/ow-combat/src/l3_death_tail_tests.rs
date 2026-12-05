@@ -2005,3 +2005,59 @@ fn play_hard_flinch_early_exits_and_refuses_live_flinch() {
         other => panic!("expected NotRead on unloaded MyWillowMind, got {other:?}"),
     }
 }
+
+#[test]
+fn clear_state_and_add_hit_location_reject_truncated_and_mismatched_structs_write_free() {
+    let mut t = Toy::new(ParityMode::Off);
+    let comp = t.make(t.willow_ai_comp, "AIComp_Trunc");
+    let aidef = t.make(t.ai_def_cls, "AIDef_Trunc");
+    t.vm.space.heap.get_mut(aidef).unwrap().outer = Some(comp);
+    t.set(comp, "AIDef", Value::Object(Some(aidef)));
+
+    // 1. Truncated AITreeData struct in AIDef.NodeList must return VmError::Script (never silently swallow and clear AIDef).
+    let p_nodes = t.vm.space.prop(t.ai_def_cls, "NodeList").unwrap();
+    let slot_nodes = t.vm.space.classes.resolve(t.ai_def_cls, PropAddr::scalar(p_nodes)).unwrap();
+    t.vm.space.heap.get_mut(aidef).unwrap().slots[slot_nodes] =
+        Value::array(vec![Value::structure(t.ai_tree_data_struct, vec![])]);
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("missing slot"), "{message}"),
+        other => panic!("expected VmError::Script for truncated AITreeData, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "truncated AITreeData must be write-free");
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(Some(aidef)), "AIDef must stay untouched");
+
+    // 2. Mismatched struct type in AIDef.NodeList -> VmError::Script write-free.
+    t.vm.space.heap.get_mut(aidef).unwrap().slots[slot_nodes] = Value::array(vec![Value::structure(
+        t.vec_struct,
+        vec![Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)],
+    )]);
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("unexpected struct type"), "{message}"),
+        other => panic!("expected VmError::Script for mismatched NodeList entry, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(Some(aidef)));
+
+    // 3. Mismatched struct type in AddHitLocation's DamageLocationInfo -> VmError::Script write-free.
+    let ai = t.make(t.ai_pawn, "Skag_BadInfo");
+    let body = t.make(t.body_cls, "Body_BadInfo");
+    let wi = t.make(t.world_info_cls, "WI_BadInfo");
+    t.set(body, "bShowDamageLocations", Value::Bool(true));
+    t.set(body, "DamageLocationTime", Value::Float(0.0));
+    t.set(wi, "TimeSeconds", Value::Float(5.0));
+    t.set(ai, "BodyClass", Value::Object(Some(body)));
+    t.set(ai, "WorldInfo", Value::Object(Some(wi)));
+    let p_info = t.vm.space.prop(t.ai_pawn, "DamageLocationInfo").unwrap();
+    let slot_info = t.vm.space.classes.resolve(t.ai_pawn, PropAddr::scalar(p_info)).unwrap();
+    t.vm.space.heap.get_mut(ai).unwrap().slots[slot_info] =
+        Value::structure(t.vec_struct, vec![Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
+    let hit = t.make_struct(t.vec_struct, &[("X", Value::Float(1.0)), ("Y", Value::Float(2.0)), ("Z", Value::Float(3.0))]);
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(ai, "AddHitLocation", vec![hit]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("unexpected struct type"), "{message}"),
+        other => panic!("expected VmError::Script for mismatched DamageLocationInfo, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+}
