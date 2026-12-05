@@ -80,16 +80,19 @@ fn the_protection_timer_s_start_arms_and_an_active_timer_keeps_the_floor() {
     assert_eq!(protection(&mut vm, pawn, 10.0, 150.0, 200.0).unwrap(), 10.0);
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
 
-    // Non-positive duration with timer off and hit below threshold: refuses without writing or drawing RNG.
-    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    // Non-finite duration with timer off and hit below threshold: refuses with VmError::Script without writing or drawing.
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(f32::NAN));
     let before = (vm.space.heap.committed_writes(), vm.rng.draws());
-    match protection(&mut vm, pawn, 60.0, 150.0, 200.0) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::protection_timer::NON_POSITIVE_DURATION));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(matches!(protection(&mut vm, pawn, 60.0, 150.0, 200.0), Err(VmError::Script { .. })));
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+
+    // Zero duration (0.0) arms unmodified (gaps section 1.2, UNVERIFIED in game), then reset for positive-duration test.
+    let pawn_zero = make(&mut vm, "WillowGame.WillowPlayerPawn");
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    let _ = protection(&mut vm, pawn_zero, 60.0, 150.0, 200.0).unwrap();
+    assert_eq!(get(&vm, pawn_zero, "bIsProtectionTimerActive"), Value::Bool(true));
+    let cb0 = vm.space.names.intern(crate::protection_timer::TIMER_CALLBACK);
+    assert_eq!(ow_world::timers::timers_of(&vm).unwrap().borrow().rate(pawn_zero, cb0, pawn_zero), 0.0);
 
     // Positive duration (2.0), pct 0.1, max 200 -> floor in [1, 20]:
     // Hit 148 from 150 (remaining 2 < threshold 100) arms timer, draws CrtStream::StatusEffect, and clamps to floor.
@@ -1052,15 +1055,15 @@ fn stage15_requires_resolved_iprotection_timer_and_willow_pawn() {
     assert_eq!(protection(&mut vm, non_pawn, 148.0, 150.0, 200.0).unwrap(), 148.0);
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
 
-    // Non-WillowPlayerPawn WillowPawn implementing IProtectionTimer: never arms (refuses OTHER_CLASS NotRead,
-    // faithful to protection_timer.rs / NATIVE_DOWN_TIMERS.md).
+    // Non-WillowPlayerPawn WillowPawn implementing IProtectionTimer: refuses with VmError::Script naming OTHER_CLASS
+    // (gaps section 1.1: IProtectionTimer exists only on WillowPlayerPawn).
     vm.resolve_interface_tables(wpawn_prot_cls);
     let before = (vm.space.heap.committed_writes(), vm.rng.draws());
     match protection(&mut vm, wpawn_prot, 148.0, 150.0, 200.0) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::protection_timer::OTHER_CLASS));
+        Err(VmError::Script { message, .. }) => {
+            assert!(message.contains(crate::protection_timer::OTHER_CLASS), "{message}");
         }
-        other => panic!("expected OTHER_CLASS NotRead for non-player WillowPawn, got {other:?}"),
+        other => panic!("expected OTHER_CLASS Script error for non-player WillowPawn, got {other:?}"),
     }
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
     let _ = std::fs::remove_dir_all(&dir1);

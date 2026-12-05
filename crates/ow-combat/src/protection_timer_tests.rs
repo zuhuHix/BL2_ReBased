@@ -191,10 +191,10 @@ fn getters_read_fields_and_refuse_other_classes_unloaded_and_mistyped() {
     assert!(is_protection_timer_active(&x.vm, player).unwrap());
     assert_eq!(minimum_health_maintained(&x.vm, player).unwrap(), 17.5);
     assert_eq!(x.marks(), before, "getters write, draw and load nothing");
-    // AI pawn: NotRead.
+    // AI pawn: VmError::Script (IProtectionTimer exists only on WillowPlayerPawn, gaps section 1.1).
     let ai = x.make("WillowGame.WillowAIPawn");
-    assert_eq!(not_read(is_protection_timer_active(&x.vm, ai)), OTHER_CLASS);
-    assert_eq!(not_read(minimum_health_maintained(&x.vm, ai)), OTHER_CLASS);
+    assert!(matches!(is_protection_timer_active(&x.vm, ai), Err(VmError::Script { message, .. }) if message.contains(OTHER_CLASS)));
+    assert!(matches!(minimum_health_maintained(&x.vm, ai), Err(VmError::Script { message, .. }) if message.contains(OTHER_CLASS)));
     // Unloaded player pawn: NotRead.
     let cold = x.lazy("WillowGame.WillowPlayerPawn");
     let before_cold = x.marks();
@@ -221,7 +221,7 @@ fn protection_timer_elapsed_clears_active_only_and_keeps_floor() {
     let ai = x.make("WillowGame.WillowAIPawn");
     let cold = x.lazy("WillowGame.WillowPlayerPawn");
     let before = x.marks();
-    assert_eq!(not_read(protection_timer_elapsed(&mut x.vm, ai)), OTHER_CLASS);
+    assert!(matches!(protection_timer_elapsed(&mut x.vm, ai), Err(VmError::Script { message, .. }) if message.contains(OTHER_CLASS)));
     not_read(protection_timer_elapsed(&mut x.vm, cold));
     assert_eq!(x.marks(), before);
     let bad = x.make("Test.BadActivePlayer");
@@ -309,7 +309,7 @@ fn enable_protection_timer_noop_on_ai_or_missing_globals_and_preflight_writes_no
     let before = x.marks();
     enable_protection_timer(&mut x.vm, wp).unwrap();
     enable_protection_timer(&mut x.vm, ai).unwrap();
-    assert_eq!(not_read(enable_protection_timer(&mut x.vm, plain)), ENABLE_OTHER_CLASS);
+    assert!(matches!(enable_protection_timer(&mut x.vm, plain), Err(VmError::Script { message, .. }) if message.contains(ENABLE_OTHER_CLASS)));
     assert_eq!(x.marks(), before);
     // Player pawn with no WorldQuery / globals: no-op.
     let player = x.player_with_var_health(100.0, 200.0);
@@ -340,16 +340,35 @@ fn enable_protection_timer_noop_on_ai_or_missing_globals_and_preflight_writes_no
         other => panic!("expected LayerAbsent, got {other:?}"),
     }
     assert_eq!(x.marks(), before_timers, "flag and RNG untouched without Timers");
-    // Non-positive durations (0.0 and -1.0) -> NotRead, nothing written or drawn, timer list empty.
+    // Non-finite durations -> VmError::Script, write-free. Non-positive finite durations (0.0 and -1.0) arm unmodified
+    // (gaps section 1.2, UNVERIFIED in game): 0.0 is removed without firing on next tick (flag stays true); -1.0 fires
+    // ProtectionTimerElapsed once on next tick (flag clears).
     x.vm.add_service(Timers::new()).unwrap();
-    for bad_dur in [0.0f32, -1.0f32] {
+    register(&mut x.vm).unwrap();
+    for bad_dur in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(bad_dur));
         let before_dur = x.marks();
-        assert_eq!(not_read(enable_protection_timer(&mut x.vm, player)), NON_POSITIVE_DURATION);
-        assert_eq!(x.marks(), before_dur, "duration {bad_dur} must not write or draw");
+        script(enable_protection_timer(&mut x.vm, player));
+        assert_eq!(x.marks(), before_dur, "non-finite duration {bad_dur} must not write or draw");
         assert!(!is_protection_timer_active(&x.vm, player).unwrap());
-        assert!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(player).is_empty());
     }
+    let p_zero = x.player_with_var_health(100.0, 200.0);
+    x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    enable_protection_timer(&mut x.vm, p_zero).unwrap();
+    assert!(is_protection_timer_active(&x.vm, p_zero).unwrap());
+    assert_eq!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(p_zero)[0].rate, 0.0);
+    ow_world::timers::update_pass(&mut x.vm, p_zero, 0.1).unwrap();
+    assert!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(p_zero).is_empty(), "rate-0 timer removed");
+    assert!(is_protection_timer_active(&x.vm, p_zero).unwrap(), "rate-0 timer never fired elapsed");
+
+    let p_neg = x.player_with_var_health(100.0, 200.0);
+    x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(-1.0));
+    enable_protection_timer(&mut x.vm, p_neg).unwrap();
+    assert!(is_protection_timer_active(&x.vm, p_neg).unwrap());
+    assert_eq!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(p_neg)[0].rate, -1.0);
+    ow_world::timers::update_pass(&mut x.vm, p_neg, 0.1).unwrap();
+    assert!(!is_protection_timer_active(&x.vm, p_neg).unwrap(), "negative-rate one-shot fired elapsed on next tick");
+    assert!(ow_world::timers::timers_of(&x.vm).unwrap().borrow().of(p_neg).is_empty());
     // Fixed-array HealthPool (array_dim > 1) -> VmError::Script, flag, timer list, and counters unchanged.
     x.set(def, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
     let arr_pool_player = x.make("Test.ArrayHealthPoolPlayer");

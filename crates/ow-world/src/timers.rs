@@ -18,12 +18,14 @@
 //!   parameters; after each callback the pass stops if the actor was destroyed, a cleared entry is removed, and a
 //!   `Count` of exactly 0 (a re-set) keeps a non-loop entry; a due non-loop entry is removed afterwards.
 //!
-//! **Open, `NotYet`:** a timer with a negative rate (the record says the code does not guard it but the outcome
-//! was not traced; refused up front, due or not), and a loop due more than `i32::MAX` times in one pass. Both are
-//! refused before the pass changes anything, from what step 1 would make of the entries; an entry a callback
-//! appends or re-sets meets them at its own check. **UNVERIFIED:** the delta the pass gets
-//! (the world tick's delta, with the world `TimeDilation` applied by `SimClock` and an actor's `CustomTimeDilation`
-//! not applied; where the game applies either was not located).
+//! **Edge cases (`NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` section 3, UNVERIFIED in game):**
+//! - Negative rates are not rejected: `Count` grows normally, `Count > Rate` is due (non-loop fires once and stays if
+//!   `Count == 0.0` afterwards; loop computes signed `CVTTSS2SI` `CallCount = trunc_i32(Count / Rate)`, adjusts
+//!   `Count -= (CallCount as f32) * Rate` when the callback is found, and runs `0` callbacks when `CallCount <= 0`).
+//! - Loop timers due `>= 2^31` times in one pass produce `i32::MIN` from `trunc_i32` (`CVTTSS2SI`), adjust
+//!   `Count -= (i32::MIN as f32) * Rate` when the callback is found, and run `0` callbacks (`for _ in 0..firings`).
+//! - **UNVERIFIED:** the delta the pass gets (the world tick's delta, with the world `TimeDilation` applied by
+//!   `SimClock` and an actor's `CustomTimeDilation` not applied; where the game applies either was not located).
 //!
 //! The entries live in a [`Timers`] service keyed by actor, not in the heap's `Timers` property: script never reads
 //! that array, and the natives are its only interface.
@@ -42,6 +44,8 @@ use crate::actors::{arg_bool, arg_object, call_with_zeros, flag, is_destroyed};
 
 /// The record these rules come from.
 pub const RECORD: &str = "NATIVE_ENGINE_CORE.md (Actor timers)";
+/// The follow-up analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md";
 
 /// The default timer function name.
 pub const DEFAULT_TIMER: &str = "Timer";
@@ -200,34 +204,6 @@ fn borrow_mut(t: &RefCell<Timers>) -> Result<std::cell::RefMut<'_, Timers>, VmEr
 /// The engine's timer update pass for `actor` with this tick's `delta` (module documentation).
 pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError> {
     let timers = timers_of(vm)?;
-    // The two open cases are refused before anything changes, for each entry whose target is still there: a timer
-    // with a negative rate (refused up front, due or not), and a loop that step 1 would make due more than i32::MAX
-    // times. Entries a callback appends or re-sets during the pass meet the same refusals at their own check below.
-    let entries = borrow(&timers)?.of(actor).to_vec();
-    for e in entries {
-        if e.rate == 0.0 || is_destroyed(&vm.space, e.object)? {
-            continue;
-        }
-        if e.rate < 0.0 {
-            return Err(NotYet::not_read(
-                "a timer with a negative rate (refused up front, due or not)",
-                RECORD,
-            )
-            .into());
-        }
-        let count = if e.paused {
-            e.count
-        } else {
-            e.count + e.dilation * delta
-        };
-        if e.looping && count > e.rate && trunc_i32(count / e.rate) < 1 {
-            return Err(NotYet::not_read(
-                "a loop timer due more than i32::MAX times in one pass",
-                RECORD,
-            )
-            .into());
-        }
-    }
     {
         let mut t = borrow_mut(&timers)?;
         for e in t.by_actor.get_mut(&actor).into_iter().flatten() {
@@ -248,27 +224,17 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
             borrow_mut(&timers)?.remove(actor, i);
             continue;
         }
-        // Strictly greater; a NaN count is not due.
+        // Strictly greater; a NaN count or rate is not due.
         let due = e.count > e.rate;
         if !due {
             i += 1;
             continue;
         }
-        if e.rate < 0.0 {
-            return Err(NotYet::not_read("a due timer with a negative rate", RECORD).into());
-        }
+        // Section 3.1-3.2 (UNVERIFIED in game): looping timers compute signed CVTTSS2SI `trunc_i32(Count / Rate)`
+        // (returning `i32::MIN` on overflow or NaN, or `<= 0` for `Rate < 0.0`); `Count` is still adjusted before
+        // the callback loop, and `for _ in 0..firings` runs 0 times whenever `firings <= 0`.
         let firings = if e.looping {
-            // floor(Count / Rate) of two positive floats; the integer part through the attribute path's truncation,
-            // which gives i32::MIN outside the int range (refused below).
-            let n = trunc_i32(e.count / e.rate);
-            if n < 1 {
-                return Err(NotYet::not_read(
-                    "a loop timer due more than i32::MAX times in one pass",
-                    RECORD,
-                )
-                .into());
-            }
-            n
+            trunc_i32(e.count / e.rate)
         } else {
             1
         };

@@ -1699,8 +1699,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
     assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
 
-    // Also verify stage-15 arming refusal (`NON_POSITIVE_DURATION`) with damage reaching stage 13 + 15 leaves the
-    // hit-region tracker unchanged, then restore the non-empty shield pool (80.0) for the remaining checks.
+    // Also verify stage-15 arming refusal (`VmError::Script` when `bStatic` is undeclared on the toy pawn) with
+    // damage reaching stage 13 + 15 leaves the hit-region tracker unchanged, then restore the non-empty shield pool
+    // (80.0) for the remaining checks.
     set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
     set(&mut vm2, pool2, "CurrentValue", Value::Float(0.0));
     let err2 = vm2
@@ -1719,17 +1720,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
             ],
         )
         .unwrap_err();
-    assert!(
-        matches!(
-            &err2,
-            VmError::NotYet(n)
-                if n.missing == ow_core::Missing::NotRead
-                    && n.what.contains(crate::protection_timer::NON_POSITIVE_DURATION)
-        ),
-        "{err2:?}"
-    );
+    assert!(matches!(&err2, VmError::Script { .. }), "{err2:?}");
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
-    assert!(list2.is_empty(), "hit-region tracker unchanged on NON_POSITIVE_DURATION refusal: {list2:?}");
+    assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 preflight refusal: {list2:?}");
     set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
 
     // Review r2 of #822, item 2 + review r1 of #837, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`)
