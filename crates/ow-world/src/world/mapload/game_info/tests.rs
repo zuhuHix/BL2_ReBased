@@ -60,22 +60,58 @@ fn the_ini_reader_takes_default_game_from_its_section_only() {
     assert_eq!(read("\u{feff}[Engine.GameInfo]\nDefaultGame=Toy.Bom\n").as_deref(), Some("Toy.Bom"), "a BOM skipped");
 }
 
-/// The reader refuses instead of guessing (review r1 of #537): a second `DefaultGame` in the section (also in a second
-/// copy of the section), a prefixed key, a quoted value. Each `NotYet { NotRead }`.
+/// UE3 FConfigFile INI parsing (`NATIVE_MAPLOAD_GAPS.md` section 1.4, §5 vector 1): quotes + escapes, duplicate
+/// last-wins, overlay operators (`+`, `-`, `.`, `!`), `Read` literal keys, and `WillowGame.ini` overriding
+/// `DefaultGame.ini`.
 #[test]
-fn the_ini_reader_refuses_what_it_would_have_to_guess() {
-    for ini in [
-        "[Engine.GameInfo]\nDefaultGame=Toy.First\nDefaultGame=Toy.Second\n",
-        "[Engine.GameInfo]\nDefaultGame=Toy.First\n[Engine.Other]\n[Engine.GameInfo]\ndefaultgame=Toy.Second\n",
-        "[Engine.GameInfo]\n+DefaultGame=Toy.Added\n",
-        "[Engine.GameInfo]\n-DefaultGame=Toy.Removed\n",
-        "[Engine.GameInfo]\n.DefaultGame=Toy.Dotted\n",
-        "[Engine.GameInfo]\n!DefaultGame=Toy.Cleared\n",
-        "[Engine.GameInfo]\nDefaultGame=\"Toy.Quoted\"\n",
-    ] {
-        let n = default_game_from_ini(ini).unwrap_err();
-        assert_eq!(n.missing, Missing::NotRead, "{ini:?}");
-    }
+fn the_ini_reader_handles_quotes_escapes_duplicates_operators_and_layering() {
+    let read = |t: &str| default_game_from_ini(t).unwrap();
+    // Duplicate plain keys: last assignment wins (same section or repeated section).
+    assert_eq!(
+        read("[Engine.GameInfo]\nDefaultGame=Pkg.First\nDefaultGame=Pkg.Second\n").as_deref(),
+        Some("Pkg.Second")
+    );
+    assert_eq!(
+        read("[Engine.GameInfo]\nDefaultGame=Pkg.First\n[Engine.Other]\n[Engine.GameInfo]\ndefaultgame=Pkg.Second\n")
+            .as_deref(),
+        Some("Pkg.Second")
+    );
+    // Quoted values and escapes (`\\`, `\"`, `\n`, `\XX`).
+    assert_eq!(read("[Engine.GameInfo]\nDefaultGame=\"TestPkg.TestGame\"\n").as_deref(), Some("TestPkg.TestGame"));
+    assert_eq!(
+        read("[Engine.GameInfo]\nDefaultGame=\"TestPkg.\\\"A\\n\\41\" ignored trailing\n").as_deref(),
+        Some("TestPkg.\"A\nA")
+    );
+    // Overlay `!` clears all entries for key; `-` removes single matching pair exposing earlier `.` entry.
+    assert_eq!(read("[Engine.GameInfo]\nDefaultGame=Pkg.First\n!DefaultGame=\n"), None);
+    assert_eq!(
+        read("[Engine.GameInfo]\n.DefaultGame=Pkg.First\n.DefaultGame=Pkg.Second\n-DefaultGame=Pkg.Second\n")
+            .as_deref(),
+        Some("Pkg.First")
+    );
+    // `+` add-unique.
+    assert_eq!(
+        read("[Engine.GameInfo]\n+DefaultGame=Pkg.A\n+DefaultGame=Pkg.B\n+DefaultGame=Pkg.A\n").as_deref(),
+        Some("Pkg.B")
+    );
+    // `Read` mode treats prefix chars as literal key characters.
+    assert_eq!(game_ini_key("[Engine.GameInfo]\n+DefaultGame=Pkg.Literal\n", "DefaultGame", false), None);
+    assert_eq!(
+        game_ini_key("[Engine.GameInfo]\n+DefaultGame=Pkg.Literal\n", "+DefaultGame", false).as_deref(),
+        Some("Pkg.Literal")
+    );
+    // Layering: BaseGame.ini (Read) -> DefaultGame.ini (Combine) -> WillowGame.ini (Read) overrides DefaultGame.ini.
+    let base = "[Engine.GameInfo]\nDefaultGame=Pkg.Base\nDefaultServerGame=Pkg.BaseServer\n";
+    let def = "[Engine.GameInfo]\nDefaultGame=Pkg.Default\n";
+    let user = "[Engine.GameInfo]\nDefaultGame=Pkg.UserOverride\n";
+    assert_eq!(
+        merged_game_ini_key(&[(base, false), (def, true), (user, false)], "DefaultGame").as_deref(),
+        Some("Pkg.UserOverride")
+    );
+    assert_eq!(
+        merged_game_ini_key(&[(base, false), (def, true), (user, false)], "DefaultServerGame").as_deref(),
+        Some("Pkg.BaseServer")
+    );
 }
 
 /// The installed reader caps the file (review r1 of #537): a file over the cap is refused, one at the cap is read.
@@ -123,53 +159,227 @@ fn the_configured_default_is_spawned_into_world_info_game() {
         let mut f = fx_in(false, ParityMode::Off);
         let before = listed(&f);
         let spawned = spawn_game_info(&mut f.w, &PROBE).unwrap();
+        let game = spawned.game.expect("spawned game");
         assert_eq!(spawned.branch, GameInfoBranch::ConfiguredDefault);
         assert_eq!(spawned.class, "Engine.Probe");
-        assert_eq!(game_of(&f), Value::Object(Some(spawned.game)));
-        assert_eq!(ow_attr::eval::class_path(&f.w.vm.space, spawned.game), "Engine.Probe");
+        assert_eq!(game_of(&f), Value::Object(Some(game)));
+        assert_eq!(ow_attr::eval::class_path(&f.w.vm.space, game), "Engine.Probe");
         assert_eq!(listed(&f), before + 1);
-        assert_eq!(f.w.actors().borrow().list().last(), Some(&spawned.game), "appended last");
+        assert_eq!(f.w.actors().borrow().list().last(), Some(&game), "appended last");
         assert!(f.all_notes().is_empty(), "the world has not begun play: no begin-play events");
         // A second call finds it there and does nothing.
         let mark = WriteMark::now(&f.w.vm);
         let again = spawn_game_info(&mut f.w, &PROBE).unwrap();
-        assert_eq!((again.game, again.branch), (spawned.game, GameInfoBranch::AlreadySet));
+        assert_eq!((again.game, again.branch), (Some(game), GameInfoBranch::AlreadySet));
         assert!(mark.still(&f.w.vm), "nothing written");
     });
 }
 
-/// The branches the note leaves open, and the worlds the routine does not run on: each a `NotYet { NotRead }`,
-/// unmarked, with nothing written, loaded or placed.
+/// Settled `UWorld::SetGameInfo` branches (`NATIVE_MAPLOAD_GAPS.md` section 1.1–1.2):
+/// - `NM_Client` returns `ClientSkipped` with `game: None` and writes nothing;
+/// - `begun_play() == true`, `DefaultGameType`, and `GAME=` all succeed instead of refusing `NotRead`.
 #[test]
-fn the_open_branches_refuse_before_anything_changes() {
-    type Setup = fn(&mut Fx) -> GameInfoInput<'static>;
-    let cases: [(&str, bool, Setup); 6] = [
-        ("DefaultGameType", false, |f| {
-            let c = f.class("Probe");
-            let wi = f.wi;
-            set(f, wi, "DefaultGameType", Value::Class(Some(c)));
-            PROBE
-        }),
-        ("GAME= option", false, |_| GameInfoInput { options: "?GAME=Engine.Probe", ..PROBE }),
-        ("game= among options", false, |_| GameInfoInput { options: "?Name=Toy?game=Engine.Probe", ..PROBE }),
-        ("configured default game", false, |_| GameInfoInput { default_game: None, ..PROBE }),
-        ("not standalone", false, |f| {
-            let wi = f.wi;
-            set(f, wi, "NetMode", Value::Byte(1));
-            PROBE
-        }),
-        ("after play began", true, |_| PROBE),
-    ];
-    for (name, begun, setup) in cases {
-        run(move || {
-            let mut f = fx_in(begun, ParityMode::Off);
-            let input = setup(&mut f);
-            let (mark, before) = (WriteMark::now(&f.w.vm), listed(&f));
-            let what = unmarked(spawn_game_info(&mut f.w, &input).unwrap_err(), Missing::NotRead);
-            assert!(mark.still(&f.w.vm), "{name}: nothing written or loaded ({what})");
-            assert_eq!((game_of(&f), listed(&f)), (Value::Object(None), before), "{name}");
-        });
+fn settled_game_info_branches_run_without_not_read() {
+    // 1. NM_Client: exact no-op, zero writes/loads.
+    run(|| {
+        let mut f = fx_in(false, ParityMode::Off);
+        let wi = f.wi;
+        set(&mut f, wi, "NetMode", Value::Byte(NET_MODE_CLIENT));
+        let (mark, before) = (WriteMark::now(&f.w.vm), listed(&f));
+        let out = spawn_game_info(&mut f.w, &PROBE).unwrap();
+        assert_eq!((out.game, out.branch), (None, GameInfoBranch::ClientSkipped));
+        assert!(mark.still(&f.w.vm));
+        assert_eq!((game_of(&f), listed(&f)), (Value::Object(None), before));
+    });
+    // 2. After play began (`begun_play() == true`): spawns normally.
+    run(|| {
+        let mut f = fx_in(true, ParityMode::Off);
+        let out = spawn_game_info(&mut f.w, &PROBE).unwrap();
+        assert_eq!(out.branch, GameInfoBranch::ConfiguredDefault);
+        assert!(out.game.is_some());
+    });
+    // 3. DefaultGameType set: selects DefaultGameType.
+    run(|| {
+        let mut f = fx_in(false, ParityMode::Off);
+        let c = f.class("Probe");
+        let wi = f.wi;
+        set(&mut f, wi, "DefaultGameType", Value::Class(Some(c)));
+        let out = spawn_game_info(&mut f.w, &GameInfoInput { options: "", default_game: None }).unwrap();
+        assert_eq!((out.branch, out.class.as_str()), (GameInfoBranch::DefaultGameType, "Engine.Probe"));
+        assert_eq!(game_of(&f), Value::Object(out.game));
+    });
+    // 4. GAME= URL option: loads and spawns.
+    run(|| {
+        let mut f = fx_in(false, ParityMode::Off);
+        let out = spawn_game_info(&mut f.w, &GameInfoInput { options: "?Name=Toy?game=Engine.Probe", default_game: None }).unwrap();
+        assert_eq!((out.branch, out.class.as_str()), (GameInfoBranch::UrlOption, "Engine.Probe"));
+        assert_eq!(game_of(&f), Value::Object(out.game));
+    });
+}
+
+/// §5 vector 2: full `SetGameInfo` precedence with `Engine.GameInfo`, `GameInfoClassAliases`, `SetGameType` on the
+/// selected class's CDO, `DefaultServerGame` on `?Listen` / listen server, `GAME=` failure fallthrough to
+/// `DefaultGameType`, and missing `DefaultGame` falling back to `Engine.GameInfo` without calling `SetGameType`.
+#[test]
+fn set_game_info_precedence_aliases_set_game_type_cdo_and_engine_fallback() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use ow_attr::AttributeSystem;
+    use ow_balance::types::{AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{CPF_OUT, CPF_PARM, CPF_RET, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::{NativeCall, Vm};
+    use crate::world::BalanceState;
+
+    const NATIVE: u32 = 0x400 | 0x20000;
+    let mut t = ScriptToy::with_imports(&[
+        "Class", "Function", "ScriptStruct", "Enum", "IntProperty", "FloatProperty", "BoolProperty", "ByteProperty",
+        "StrProperty", "ObjectProperty", "ClassProperty", "ArrayProperty", "StructProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let vec_s = toy_struct(&mut t, object, "Vector", None);
+    for f in ["X", "Y", "Z"] { t.prop("Float", vec_s, f, 0, 0); }
+    let rot_s = toy_struct(&mut t, object, "Rotator", None);
+    for f in ["Pitch", "Yaw", "Roll"] { t.prop("Int", rot_s, f, 0, 0); }
+    let actor = t.class("Actor", object);
+    for b in [
+        "bStatic", "bNoDelete", "bDeleteMe", "bPendingDelete", "bCollideWorld", "bCollideWhenPlacing",
+        "bCollideActors", "bNetTemporary", "bShouldBaseAtStartup",
+    ] { t.prop("Bool", actor, b, 0, 0); }
+    for b in ["Role", "RemoteRole", "TickGroup", "Physics"] { t.prop("Byte", actor, b, 0, 0); }
+    for f in ["LifeSpan", "CreationTime"] { t.prop("Float", actor, f, 0, 0); }
+    for o in ["Owner", "Base", "Instigator", "WorldInfo"] { t.prop("Object", actor, o, 0, actor); }
+    t.prop("Struct", actor, "Location", 0, vec_s);
+    t.prop("Struct", actor, "Rotation", 0, rot_s);
+    for a in ["Attached", "Touching", "GeneratedEvents", "Components", "AllComponents"] {
+        toy_array_of(&mut t, actor, a, "Object", object);
     }
+    let gi = t.class("GameInfo", actor);
+    let alias_s = toy_struct(&mut t, gi, "GameClassShortName", None);
+    t.prop("Str", alias_s, "ShortName", 0, 0);
+    t.prop("Str", alias_s, "GameClassName", 0, 0);
+    toy_array_of(&mut t, gi, "GameInfoClassAliases", "Struct", alias_s);
+    let set_gt_params = [Param::new("Str", "MapName"), Param::new("Str", "Options"), Param::new("Str", "Portal")];
+    let set_gt_fn = t
+        .function(gi, "SetGameType", &set_gt_params, None, &[], &FunctionSpec::new(NATIVE, "SetGameType"), |_| None)
+        .function;
+    t.prop_tail(
+        "Class",
+        set_gt_fn,
+        "ReturnValue",
+        CPF_PARM | CPF_OUT | CPF_RET,
+        &ow_package::testkit::ints(&[t.import("Class"), gi]),
+    );
+    let _map_game = t.class("MapGame", gi);
+    let _alias_game = t.class("AliasGame", gi);
+    let _srv_game = t.class("ServerGame", gi);
+    let _override_target = t.class("RedirectedGame", gi);
+    let wi = t.class("WorldInfo", actor);
+    t.prop("Object", wi, "Game", 0, gi);
+    t.prop("Byte", wi, "NetMode", 0, 0);
+    t.prop("Float", wi, "TimeSeconds", 0, 0);
+    t.prop("Float", wi, "RealTimeSeconds", 0, 0);
+    t.prop("Float", wi, "TimeDilation", 0, 0);
+    t.prop_tail("Class", wi, "DefaultGameType", 0, &ow_package::testkit::ints(&[t.import("Class"), gi]));
+    let pkg = t.p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-world-gi-prec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &pkg)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let calls: Rc<RefCell<Vec<(ObjRef, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen = calls.clone();
+    vm.register_native(
+        "GameInfo.SetGameType(string,string,string)",
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let me = c.this.unwrap();
+            let path = ow_attr::eval::class_path(&c.vm.space, me);
+            seen.borrow_mut().push((me, path.clone()));
+            let cls = if path == "Engine.AliasGame" {
+                c.vm.find_class("Engine.RedirectedGame")?
+            } else {
+                c.vm.space.heap.get(me)?.class
+            };
+            Ok(Value::Class(Some(cls)))
+        }),
+    )
+    .unwrap();
+    let snap = BalanceSnapshot::new(
+        Playthrough::NORMAL, OpLevel::NONE, PlayerCount::SINGLE,
+        ExpLevel::new(8), GameStage(8), AwesomeLevel::new(0), LevelCapUpgrades::NONE,
+    ).unwrap();
+    let mut w = World::new(vm, BalanceState::new(snap), &[]).unwrap();
+    let wi_cls = w.vm.find_class("Engine.WorldInfo").unwrap();
+    let wi_obj = ow_vm::interp::instantiate_from_defaults(&mut w.vm, wi_cls).unwrap();
+    w.actors().borrow_mut().place_world_info(wi_obj).unwrap();
+
+    // Populate Engine.GameInfo CDO GameInfoClassAliases: shortalias -> Engine.AliasGame.
+    let gi_cdo = w.vm.defs.class_default(&mut w.vm.space, "Engine.GameInfo").unwrap();
+    let alias_ty = w.vm.space.classes.struct_by_path("Engine.GameInfo.GameClassShortName").unwrap();
+    let mut alias_entry = w.vm.space.classes.struct_defaults(alias_ty).unwrap();
+    {
+        let layout = w.vm.space.classes.struct_layout(alias_ty).unwrap().clone();
+        let si = layout.field(w.vm.space.names.find("ShortName").unwrap()).unwrap().0 as usize;
+        let ci = layout.field(w.vm.space.names.find("GameClassName").unwrap()).unwrap().0 as usize;
+        let s = alias_entry.struct_mut().unwrap();
+        s.fields[si] = Value::Str("shortalias".into());
+        s.fields[ci] = Value::Str("Engine.AliasGame".into());
+    }
+    actors::set_field(&mut w.vm.space, gi_cdo, "GameInfoClassAliases", Value::array(vec![alias_entry])).unwrap();
+
+    // Case A: GAME=shortalias resolves alias, invokes SetGameType on Engine.AliasGame's CDO, honors returned RedirectedGame.
+    let alias_cdo = w.vm.defs.class_default(&mut w.vm.space, "Engine.AliasGame").unwrap();
+    let out = spawn_game_info_with(&mut w, &GameInfoOptions {
+        map_name: "Test_P",
+        options: "?GAME=SHORTALIAS",
+        portal: "",
+        default_game: Some("Engine.MapGame"),
+        default_server_game: Some("Engine.ServerGame"),
+    }).unwrap();
+    assert_eq!((out.branch, out.class.as_str()), (GameInfoBranch::UrlOption, "Engine.RedirectedGame"));
+    assert_eq!(*calls.borrow(), vec![(alias_cdo, "Engine.AliasGame".to_string())]);
+
+    // Case B: GAME=Missing.Class logs warning and falls through to WorldInfo.DefaultGameType (MapGame), calling MapGame's CDO.
+    actors::set_field(&mut w.vm.space, wi_obj, "Game", Value::Object(None)).unwrap();
+    calls.borrow_mut().clear();
+    let map_cls = w.vm.find_class("Engine.MapGame").unwrap();
+    let map_cdo = w.vm.defs.class_default(&mut w.vm.space, "Engine.MapGame").unwrap();
+    actors::set_field(&mut w.vm.space, wi_obj, "DefaultGameType", Value::Class(Some(map_cls))).unwrap();
+    let out = spawn_game_info_with(&mut w, &GameInfoOptions {
+        options: "?GAME=Missing.Class",
+        ..Default::default()
+    }).unwrap();
+    assert_eq!((out.branch, out.class.as_str()), (GameInfoBranch::DefaultGameType, "Engine.MapGame"));
+    assert_eq!(*calls.borrow(), vec![(map_cdo, "Engine.MapGame".to_string())]);
+    assert!(w.vm.log.iter().any(|l| l.contains("WARNING: GameInfo class 'Missing.Class' not found")));
+
+    // Case C: NM_ListenServer + ?Listen selects DefaultServerGame instead of DefaultGame.
+    actors::set_field(&mut w.vm.space, wi_obj, "Game", Value::Object(None)).unwrap();
+    actors::set_field(&mut w.vm.space, wi_obj, "DefaultGameType", Value::Class(None)).unwrap();
+    actors::set_field(&mut w.vm.space, wi_obj, "NetMode", Value::Byte(NET_MODE_LISTEN_SERVER)).unwrap();
+    calls.borrow_mut().clear();
+    let srv_cdo = w.vm.defs.class_default(&mut w.vm.space, "Engine.ServerGame").unwrap();
+    let out = spawn_game_info_with(&mut w, &GameInfoOptions {
+        options: "?Listen",
+        default_game: Some("Engine.MapGame"),
+        default_server_game: Some("Engine.ServerGame"),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!((out.branch, out.class.as_str()), (GameInfoBranch::ConfiguredDefault, "Engine.ServerGame"));
+    assert_eq!(*calls.borrow(), vec![(srv_cdo, "Engine.ServerGame".to_string())]);
+
+    // Case D: DefaultGameType None, GAME= absent, DefaultGame missing -> spawns Engine.GameInfo and SKIPS SetGameType!
+    actors::set_field(&mut w.vm.space, wi_obj, "Game", Value::Object(None)).unwrap();
+    actors::set_field(&mut w.vm.space, wi_obj, "NetMode", Value::Byte(NET_MODE_STANDALONE)).unwrap();
+    calls.borrow_mut().clear();
+    let out = spawn_game_info_with(&mut w, &GameInfoOptions::default()).unwrap();
+    assert_eq!((out.branch, out.class.as_str()), (GameInfoBranch::FallbackEngineGameInfo, "Engine.GameInfo"));
+    assert!(out.game.is_some());
+    assert!(calls.borrow().is_empty(), "Engine.GameInfo fallback must skip SetGameType");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Reference is unchanged: the C++ has no map load, so the routine is not ported there.
@@ -277,21 +487,160 @@ fn the_map_route_spawns_the_game_info_then_brings_the_map_up() {
         let placed = ow_vm::interp::instantiate_from_defaults(&mut f.w.vm, c).unwrap();
         f.w.actors().borrow_mut().place(placed).unwrap();
 
-        let mark = WriteMark::now(&f.w.vm);
-        let skip = BringUpOptions { reset_time: true, mode: RouteMode::SkipStatic };
-        unmarked(bring_up_map_for_play(&mut f.w, &PROBE, skip).unwrap_err(), Missing::NotRead);
-        assert!(mark.still(&f.w.vm) && game_of(&f) == Value::Object(None), "refused before the spawn");
-
         let up = bring_up_map_for_play(&mut f.w, &PROBE, EVERY).unwrap();
-        let g = up.game_info.game;
-        assert_eq!(up.bring_up.game, g, "the bring-up took the routine's game info");
+        let g = up.game_info.game.expect("game info");
+        assert_eq!(up.bring_up.game, Some(g), "the bring-up took the routine's game info");
         assert!(up.bring_up.complete(), "{:?}", up.bring_up.failures);
         assert!(up.bring_up.routed.init_game);
         let expected = vec![(g, 17), (placed, 11), (g, 11), (placed, 12), (placed, 13), (g, 12), (g, 13)];
         assert_eq!(f.all_notes(), expected);
         assert_eq!(up.pending.len(), 1);
-        assert_eq!(up.pending[0].missing, Missing::NotRead);
+        assert_eq!(up.pending[0].missing, Missing::LayerAbsent("ULevel binary tail / nav-list loader"));
         assert!(up.pending[0].what.contains("NavigationPointList"));
+    });
+}
+
+/// Pre-Sol audit (#924): non-resident `EngineObject` and `LocalPlayer` refuse write-free with `NotRead` across
+/// `spawn_game_info`, `bring_up_for_play`, `bring_up_map_for_play` (before `spawn_game_info` mutates the world),
+/// and `spawn_play_actor`, with zero native shadows.
+#[test]
+fn non_resident_engine_and_player_refuse_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::PropertyDecl;
+    use crate::world::mapload::bringup::bring_up_for_play;
+    use crate::world::mapload::player::{NetIdAnswer, PlayActorInput, spawn_play_actor};
+
+    run(|| {
+        let mut f = fx_in(false, ParityMode::Off);
+        load_everywhere(&mut f);
+        let obj = f.class("Object");
+        let eng_cls = f
+            .w
+            .vm
+            .space
+            .classes
+            .define(
+                "Engine.GameEngine",
+                Some(obj),
+                vec![
+                    PropertyDecl::new(f.w.vm.space.names.intern("Client"), PropKind::Object { class: obj }),
+                    PropertyDecl::new(f.w.vm.space.names.intern("PhysXLevel"), PropKind::Int),
+                    PropertyDecl::new(f.w.vm.space.names.intern("PendingLevelPlayerControllerClassName"), PropKind::Str),
+                ],
+            )
+            .unwrap();
+        let short_eng = f.w.vm.space.alloc_stand_in(eng_cls, "ShortEng", Origin::Default { class: eng_cls }).unwrap();
+        f.w.vm.add_service(EngineObject(short_eng)).unwrap();
+
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(spawn_game_info(&mut f.w, &PROBE).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "spawn_game_info write-free on unloaded EngineObject");
+
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(bring_up_for_play(&mut f.w, EVERY).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "bring_up_for_play write-free on unloaded EngineObject");
+
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(bring_up_map_for_play(&mut f.w, &PROBE, EVERY).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "bring_up_map_for_play write-free before GameInfo spawn");
+        assert_eq!(game_of(&f), Value::Object(None));
+
+        // Unloaded LocalPlayer refuses write-free in spawn_play_actor (both server and client modes).
+        let lp_cls = f
+            .w
+            .vm
+            .space
+            .classes
+            .define(
+                "Engine.LocalPlayer",
+                Some(obj),
+                vec![PropertyDecl::new(f.w.vm.space.names.intern("Actor"), PropKind::Object { class: obj })],
+            )
+            .unwrap();
+        let short_lp = f.w.vm.space.alloc_stand_in(lp_cls, "ShortLP", Origin::Default { class: lp_cls }).unwrap();
+        let players = [short_lp];
+        let input = PlayActorInput {
+            url: "Map_P",
+            game_players: &players,
+            net_id: NetIdAnswer::Empty,
+            remote_role: Some(1),
+        };
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(spawn_play_actor(&mut f.w, short_lp, &input).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "spawn_play_actor write-free on unloaded LocalPlayer");
+
+        // Resident LocalPlayer + NM_Client + unloaded EngineObject refuses write-free in preflight before find_class.
+        let lp = f.w.vm.space.alloc(lp_cls, "LP0", None, Origin::Runtime).unwrap();
+        actors::set_field(&mut f.w.vm.space, f.wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
+        let players = [lp];
+        let input = PlayActorInput {
+            url: "Map_P",
+            game_players: &players,
+            net_id: NetIdAnswer::Empty,
+            remote_role: Some(1),
+        };
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(spawn_play_actor(&mut f.w, lp, &input).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "NM_Client spawn_play_actor write-free on unloaded EngineObject");
+        assert!(f.w.vm.native_shadows().is_empty(), "zero native shadows");
+    });
+}
+
+/// Pre-Sol audit (#924):
+/// - `strip_class_syntax` does not panic when a non-ASCII UTF-8 string crosses byte offset 5;
+/// - `bring_up_for_play` refuses an unloaded `WorldInfo.Game` write-free in preflight;
+/// - `NM_Client` `spawn_play_actor` validates `LocalPlayer.bSentSplitJoin` write-free before spawning.
+#[test]
+fn utf8_class_syntax_and_mapload_preflight_boundaries() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::PropertyDecl;
+    use crate::world::mapload::bringup::bring_up_for_play;
+    use crate::world::mapload::player::{NetIdAnswer, PlayActorInput, spawn_play_actor};
+
+    // 1. Multi-byte UTF-8 where byte 5 falls inside a char ("éééé" = 8 bytes).
+    assert_eq!(strip_class_syntax("éééé"), "éééé");
+    assert_eq!(strip_class_syntax("Class'Engine.GameInfo'"), "Engine.GameInfo");
+    assert_eq!(strip_class_syntax("class'é.é'"), "é.é");
+
+    run(|| {
+        // 2. Unloaded WorldInfo.Game refuses write-free in bring_up_for_play (no TimeSeconds/bBegunPlay writes).
+        let mut f = fx_in(false, ParityMode::Off);
+        load_everywhere(&mut f);
+        let gi_cls = f.class("Probe");
+        let short_gi = f.w.vm.space.alloc_stand_in(gi_cls, "ShortGI", Origin::Default { class: gi_cls }).unwrap();
+        actors::set_field(&mut f.w.vm.space, f.wi, "Game", Value::Object(Some(short_gi))).unwrap();
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(bring_up_for_play(&mut f.w, EVERY).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "bring_up_for_play write-free on unloaded WorldInfo.Game");
+
+        // 3. Mistyped LocalPlayer.bSentSplitJoin refuses write-free on NM_Client before spawning PlayerController.
+        let obj = f.class("Object");
+        let bad_lp_cls = f
+            .w
+            .vm
+            .space
+            .classes
+            .define(
+                "Engine.BadLocalPlayer",
+                Some(obj),
+                vec![
+                    PropertyDecl::new(f.w.vm.space.names.intern("Actor"), PropKind::Object { class: obj }),
+                    PropertyDecl::new(f.w.vm.space.names.intern("bSentSplitJoin"), PropKind::Int),
+                ],
+            )
+            .unwrap();
+        let bad_lp = f.w.vm.space.alloc(bad_lp_cls, "BadLP", None, Origin::Runtime).unwrap();
+        actors::set_field(&mut f.w.vm.space, f.wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
+        let players = [bad_lp];
+        let input = PlayActorInput {
+            url: "Map_P",
+            game_players: &players,
+            net_id: NetIdAnswer::Empty,
+            remote_role: Some(1),
+        };
+        let mark = WriteMark::now(&f.w.vm);
+        assert!(matches!(spawn_play_actor(&mut f.w, bad_lp, &input), Err(VmError::Script { .. })));
+        assert!(mark.still(&f.w.vm), "NM_Client mistyped bSentSplitJoin fails write-free");
     });
 }
 
@@ -353,7 +702,7 @@ fn sanctuary_through_the_map_route_on_the_installed_game() {
                 return Ok::<_, String>(r);
             }
         };
-        let g = up.game_info.game;
+        let g = up.game_info.game.expect("spawned game info");
         let _ = writeln!(r, "game info: {} ({:?})", up.game_info.class, up.game_info.branch);
         let info = report.world_info;
         let space = &w.vm.space;

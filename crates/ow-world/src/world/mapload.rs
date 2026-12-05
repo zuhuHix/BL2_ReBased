@@ -49,6 +49,8 @@ use super::World;
 
 /// The record of the native steps the load leaves `NotYet`.
 pub const RECORD: &str = "NATIVE_MAP_LOAD.md";
+/// The follow-up gap closure record for map-load modules.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_MAPLOAD_GAPS.md";
 
 /// A map file's persistent level.
 pub const LEVEL_PATH: &str = "TheWorld.PersistentLevel";
@@ -246,20 +248,24 @@ pub struct MapReport {
     pub pending: Vec<NotYet>,
 }
 
-/// The native steps a load leaves to the implementer of NATIVE_MAP_LOAD.md.
+/// The native stages `load_map` leaves to the caller (`NATIVE_MAPLOAD_GAPS.md` section 3.6: each stage is read and
+/// implemented in its dedicated module; `load_map` itself loads only the map package and places actors).
 fn pending() -> Vec<NotYet> {
     vec![
-        NotYet::not_read(
+        NotYet::layer_absent(
             "the begin-play pass over a loaded level's actors (NATIVE_MAP_LOAD.md section 2)",
-            RECORD,
+            "caller stage: bringup::bring_up_for_play",
+            GAPS_RECORD,
         ),
-        NotYet::not_read(
+        NotYet::layer_absent(
             "the game info the engine spawns into WorldInfo.Game (NATIVE_MAP_LOAD.md section 3)",
-            RECORD,
+            "caller stage: game_info::spawn_game_info",
+            GAPS_RECORD,
         ),
-        NotYet::not_read(
+        NotYet::layer_absent(
             "the local player's play actor and the engine's local player list (NATIVE_MAP_LOAD.md section 4)",
-            RECORD,
+            "caller stage: player::spawn_play_actor",
+            GAPS_RECORD,
         ),
     ]
 }
