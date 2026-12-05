@@ -814,7 +814,9 @@ fn definition_answer(
             FlagTest::IsTrue => Ok(answer),
             FlagTest::IsFalse => Ok(!answer),
             FlagTest::HeldTrue(_) | FlagTest::HeldFalse(_) => {
-                let r = resolver.expect("timed test checked resolver.is_some()");
+                let Some(r) = resolver else {
+                    return Ok(false);
+                };
                 resolver_test(vm, r, definition, resolved, test, depth + 1, false)
             }
         };

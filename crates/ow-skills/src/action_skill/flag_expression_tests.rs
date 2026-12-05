@@ -1650,3 +1650,58 @@ fn preflight_propagates_stale_definition_and_malformed_fields_write_free() {
     );
     assert_eq!(x.vm.space.heap.committed_writes(), before3);
 }
+
+/// Wave 7 Class L hardening (#896): if a context resolver mutates `definition.ValueResolver = None` during a timed
+/// test (`HeldTrue`/`HeldFalse`) on a flag definition with an `EvaluationExpression`, `definition_answer` returns
+/// `Ok(false)` instead of panicking on `resolver.expect(...)`.
+#[test]
+fn timed_test_returns_false_if_context_resolver_clears_value_resolver() {
+    struct ClearValueResolver;
+    impl ow_attr::api::ContextResolver for ClearValueResolver {
+        fn resolve(
+            &self,
+            _sys: &AttributeSystem,
+            _resolver: ObjRef,
+            attr: ObjRef,
+            source: Option<ObjRef>,
+            cx: &mut ow_attr::api::EvalCx<'_>,
+        ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+            let space = cx.world.parts().space;
+            let cls = space.heap.get(attr)?.class;
+            let p = space.prop(cls, "ValueResolver").expect("ValueResolver prop");
+            space.write(attr, PropAddr::scalar(p), Value::Object(None))?;
+            Ok(source)
+        }
+    }
+
+    for kind in [2u8, 3u8] {
+        let mut x = fx();
+        let obj_cls = x.class("Core.Object");
+        x.vm.space.classes.define("Toy.ClearValueResolver", Some(obj_cls), vec![]).unwrap();
+        let expr_c = x.vm.space.classes.define("Toy.AlwaysTrueExpr", Some(x.class("Engine.ExpressionEvaluator")), vec![]).unwrap();
+        let decl = FunctionDecl::native(ObjectPath::parse("Toy.AlwaysTrueExpr.Evaluate").unwrap(), "AlwaysTrueExpr.Evaluate(object)")
+            .with_owner(expr_c)
+            .with_params(vec![PropertyDecl::new(x.vm.space.names.intern("ContextObject"), PropKind::Object { class: obj_cls })])
+            .with_result(PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Bool));
+        x.vm.declare_function(decl).unwrap();
+        x.vm.register_native("AlwaysTrueExpr.Evaluate(object)", Rc::new(|_| Ok(Value::Bool(true)))).unwrap();
+
+        let attrs = AttributeSystem::new_empty()
+            .with_context_resolver("Toy.ClearValueResolver", ClearValueResolver)
+            .unwrap();
+        x.vm.attrs = Rc::new(attrs);
+
+        let clear_ctx = x.obj("Toy.ClearValueResolver", "ClearCtx");
+        let expr = x.obj("Toy.AlwaysTrueExpr", "TrueExpr");
+        let vr = x.obj("GearboxFramework.RuleEngineFlagValueResolver", "VR");
+        let def = x.obj("GearboxFramework.FlagDefinition", "ClearingTimedDef");
+        x.set(def, "ContextResolverChain", Value::array(vec![Value::Object(Some(clear_ctx))]));
+        x.set(def, "EvaluationExpression", Value::Object(Some(expr)));
+        x.set(def, "ValueResolver", Value::Object(Some(vr)));
+
+        let mind = x.obj("GearboxFramework.GearboxMind", "Mind");
+        let ev = x.timed_evaluator(&[(kind, Some(def), 0.0)], 1);
+        assert_eq!(x.eval(ev, Some(mind)).unwrap(), false, "timed kind={kind} must return Ok(false) without panicking");
+        assert_eq!(x.get(def, "ValueResolver"), Value::Object(None));
+    }
+}
