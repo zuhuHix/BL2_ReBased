@@ -4844,3 +4844,140 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
         );
     }
 }
+
+/// Regression (pre-Sol r4 audit Med 1): if a timer callback inside `update_bridge_timers` or a tick hook inside
+/// `Run::tick` latches `CombatState::partial_commit_stop` while returning `Ok(())`, the driver must halt immediately —
+/// without clearing `respawn_at` / recording a `Fee` row in `update_bridge_timers`, and without running
+/// `run_tick_hooks`, `update_experience_pool`, `take_gains`, or `player_json()` in `Run::tick`.
+#[test]
+fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_tick() {
+    struct CountingTickBridge {
+        inner: Rc<FakeBridge>,
+        exp_updates: Rc<std::cell::Cell<u32>>,
+        level_calls: Rc<std::cell::Cell<u32>>,
+    }
+    impl PlayerBridge for CountingTickBridge {
+        fn player_controller(&self) -> ObjRef {
+            self.inner.player_controller()
+        }
+        fn player_pawn(&self, vm: &mut Vm) -> Result<ObjRef, VmError> {
+            self.inner.player_pawn(vm)
+        }
+        fn set_player_experience(&self, vm: &mut Vm, level: i32, exp: i64) -> Result<(), VmError> {
+            self.inner.set_player_experience(vm, level, exp)
+        }
+        fn update_experience_pool(&self, vm: &mut Vm) -> Result<(), VmError> {
+            self.exp_updates.set(self.exp_updates.get() + 1);
+            self.inner.update_experience_pool(vm)
+        }
+        fn take_gains(&self) -> Vec<BridgeGain> {
+            self.inner.take_gains()
+        }
+        fn player_level(&self, vm: &Vm) -> Result<i32, VmError> {
+            self.level_calls.set(self.level_calls.get() + 1);
+            self.inner.player_level(vm)
+        }
+        fn experience_pool(&self) -> f32 {
+            self.inner.experience_pool()
+        }
+        fn errors(&self) -> Vec<String> {
+            self.inner.errors()
+        }
+        fn player_class(&self, vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
+            self.inner.player_class(vm)
+        }
+        fn select_player_class(&self, vm: &mut Vm) -> Result<(), VmError> {
+            self.inner.select_player_class(vm)
+        }
+    }
+
+    // Part A: armed `ShowRespawnDialog` timer latches `partial_commit_stop` while returning `Ok(())` during `tick`.
+    // Must halt inside `update_bridge_timers` before clearing `respawn_at`, pushing `Fee`, running tick hooks, or
+    // invoking `update_experience_pool` / `player_json()`.
+    {
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let pawn = fake.pawn;
+        let exp_updates = Rc::new(std::cell::Cell::new(0u32));
+        let level_calls = Rc::new(std::cell::Cell::new(0u32));
+        let tick_hook_calls = Rc::new(std::cell::Cell::new(0u32));
+        let tick_hook_calls_in = Rc::clone(&tick_hook_calls);
+        run.bridge = Some(Rc::new(CountingTickBridge {
+            inner: fake,
+            exp_updates: Rc::clone(&exp_updates),
+            level_calls: Rc::clone(&level_calls),
+        }));
+        run.respawn_at = 5.0;
+        {
+            let vm = &mut run.world.vm;
+            let cb = vm.space.names.intern("ShowRespawnDialog");
+            ow_world::timers::timers_of(vm)
+                .unwrap()
+                .borrow_mut()
+                .set(pawn, 0.5, false, cb, pawn);
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.ShowRespawnDialog",
+                Rc::new(move |c| {
+                    crate::hit::with_state(c.vm, |s| {
+                        s.partial_commit_stop = Some(VmError::StepLimit);
+                    })?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            ow_world::world::add_tick_hook(
+                vm,
+                "test_timer_latch_must_not_run",
+                Rc::new(move |_vm, _dt| {
+                    tick_hook_calls_in.set(tick_hook_calls_in.get() + 1);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        }
+
+        run.apply("tick:1.0");
+        assert!(
+            matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+            "timer Ok-return latch must stop tick with StepLimit, got {:?}",
+            run.sticky_stop()
+        );
+        assert!(run.fee_rows.is_empty(), "update_bridge_timers must not push Fee rows: {:?}", run.fee_rows);
+        assert_eq!(run.respawn_at, 5.0, "update_bridge_timers must not clear respawn_at after latch");
+        assert_eq!(tick_hook_calls.get(), 0, "tick must not run tick hooks after timer latch");
+        assert_eq!(exp_updates.get(), 0, "tick must not update experience pool after timer latch");
+        assert_eq!(level_calls.get(), 0, "tick must not call player_json() after timer latch");
+    }
+
+    // Part B: `run_tick_hooks` latches `partial_commit_stop` while returning `Ok(())` during `tick`.
+    // Must halt before `update_experience_pool` and `player_json()`.
+    {
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let exp_updates = Rc::new(std::cell::Cell::new(0u32));
+        let level_calls = Rc::new(std::cell::Cell::new(0u32));
+        run.bridge = Some(Rc::new(CountingTickBridge {
+            inner: fake,
+            exp_updates: Rc::clone(&exp_updates),
+            level_calls: Rc::clone(&level_calls),
+        }));
+        ow_world::world::add_tick_hook(
+            &mut run.world.vm,
+            "test_tick_hook_latches_ok",
+            Rc::new(move |vm, _dt| {
+                crate::hit::with_state(vm, |s| {
+                    s.partial_commit_stop = Some(VmError::StepLimit);
+                })?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        run.apply("tick:1.0");
+        assert!(
+            matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+            "tick hook Ok-return latch must stop tick with StepLimit, got {:?}",
+            run.sticky_stop()
+        );
+        assert_eq!(exp_updates.get(), 0, "tick must not update experience pool after tick-hook latch");
+        assert_eq!(level_calls.get(), 0, "tick must not call player_json() after tick-hook latch");
+    }
+}

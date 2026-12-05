@@ -2218,7 +2218,9 @@ impl Run {
         if advanced && self.world.vm.parity == ParityMode::Off && seconds > 0.0 && seconds.is_finite() {
             let pawn = self.bridge_pawn(&*b)?;
             self.update_bridge_timers(&*b, pawn, seconds)?;
+            self.check_partial_commit_stop()?;
             ow_world::world::run_tick_hooks(&mut self.world.vm, seconds as f32)?;
+            self.check_partial_commit_stop()?;
         }
         b.update_experience_pool(&mut self.world.vm)?;
         let gains: Vec<String> = b
@@ -2379,6 +2381,7 @@ impl Run {
                 e
             });
         }
+        self.check_partial_commit_stop()?;
         if let Some((info, cash)) = respawn_before {
             self.respawn_at = -1.0;
             let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
