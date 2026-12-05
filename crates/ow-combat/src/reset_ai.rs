@@ -878,7 +878,7 @@ fn preflight_replenish_shields(
 }
 
 fn preflight_remove_all_status_effects(
-    vm: &Vm,
+    vm: &mut Vm,
     actor: ObjRef,
     check_driven_vehicle: bool,
     what: &str,
@@ -1345,7 +1345,7 @@ fn read_den_fields(vm: &Vm, den: ObjRef, what: &str) -> Result<DenFields, VmErro
 /// Strictly write-free, load-free, dispatch-free preflight for removing one or more `EDenStat` values on a
 /// resident `WillowAIPawn` (§4.1–§4.2).
 pub(crate) fn preflight_remove_den_stats_for_ai_pawn(
-    vm: &Vm,
+    vm: &mut Vm,
     pawn: ObjRef,
     stats: &[u8],
     what: &str,

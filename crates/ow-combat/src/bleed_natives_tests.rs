@@ -370,7 +370,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         .classes
         .define_struct("WillowGame.StatusEffectsComponent.OngoingEffectInfo", None, ongoing_fields)
         .unwrap();
-    let active_effect_fields = vec![decl(&mut vm, "StatusEffectDef", o.clone())];
+    let active_effect_fields = vec![decl(&mut vm, "StatusEffectDefinition", o.clone())];
     let active_effect_sid = vm
         .space
         .classes

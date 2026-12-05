@@ -474,9 +474,8 @@ fn net_mode_matches(vm: &Vm, world: ObjRef, want: &str, what: &str) -> Result<bo
 
 /// One active status-effect entry planned for teardown during `ClearAllStatusEffects`.
 struct ActiveEffectStep {
-    def: ObjRef,
     on_duration_end: Option<Value>,
-    notify_skill_event: Option<(ObjRef, FuncId, ObjRef, Value)>,
+    notify_skill_event: Option<(ObjRef, FuncId, Vec<Value>)>,
 }
 
 /// Validated, preflighted write & dispatch plan for `StatusEffectsComponent.ClearAllStatusEffects` (shared with
@@ -496,7 +495,7 @@ pub(crate) struct ClearAllStatusEffectsPlan {
     log_sound_headless: bool,
     p_last_primary: PropId,
     clear_last_primary: bool,
-    react_target: Option<(ObjRef, FuncId)>,
+    react_target: Option<(ObjRef, FuncId, Vec<Value>)>,
     active_steps: Vec<ActiveEffectStep>,
     den_plan: Option<DenRemovalPlan>,
 }
@@ -522,8 +521,8 @@ fn read_opt_interface_or_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Resu
     }
 }
 
-/// Returns `true` if `emitters` contains any non-None emitter actor (or any non-empty element without an all-empty
-/// inner `Emitters` object array).
+/// Returns `true` if `emitters` contains any non-None emitter actor (handling both cooked `HitRegionEmitters.Emitters`
+/// arrays of `SocketEmitter { Emitter }` structs and simplified object arrays, failing closed on unrecognized entries).
 fn active_emitters_has_live_actor(vm: &Vm, emitters: &[Value]) -> bool {
     if emitters.is_empty() {
         return false;
@@ -544,8 +543,23 @@ fn active_emitters_has_live_actor(vm: &Vm, emitters: &[Value]) -> bool {
         let Some(Value::Array(inner)) = st.fields.get(idx as usize) else {
             return true;
         };
-        if inner.iter().any(|v| !matches!(v, Value::Object(None) | Value::None)) {
-            return true;
+        for v in inner.iter() {
+            match v {
+                Value::Object(None) | Value::None => {}
+                Value::Struct(se) => {
+                    let is_empty_socket = vm
+                        .space
+                        .names
+                        .find("Emitter")
+                        .and_then(|eid| vm.space.classes.struct_layout(se.ty)?.field(eid))
+                        .and_then(|(eidx, _)| se.fields.get(eidx as usize))
+                        .is_some_and(|ev| matches!(ev, Value::Object(None) | Value::None));
+                    if !is_empty_socket {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
         }
     }
     false
@@ -554,7 +568,7 @@ fn active_emitters_has_live_actor(vm: &Vm, emitters: &[Value]) -> bool {
 /// Strictly write-free, load-free, dispatch-free preflight for `StatusEffectsComponent.ClearAllStatusEffects`
 /// (`#827` §5.1 + `#835` §2 + hub ruling `2026-12-04-13`).
 pub(crate) fn preflight_clear_all_status_effects(
-    vm: &Vm,
+    vm: &mut Vm,
     me: ObjRef,
     what: &str,
 ) -> Result<ClearAllStatusEffectsPlan, VmError> {
@@ -567,20 +581,24 @@ pub(crate) fn preflight_clear_all_status_effects(
     let (p_last_primary, last_primary) = read_obj(vm, me, "LastPrimaryStatusEffect", what)?;
     let owner_target = read_opt_interface_or_obj(vm, me, "OwnerTarget", what)?;
 
-    // Validate ActiveStatusEffects element struct declares scalar object StatusEffectDef / StatusEffectDefinition.
+    // Validate ActiveStatusEffects element struct declares scalar object StatusEffectDefinition (cooked WillowGame.upk).
     let active_layout = vm
         .space
         .classes
         .struct_layout(active_sid)
         .ok_or_else(|| bad(what, "ActiveStatusEffects element struct has no layout"))?;
-    let (def_idx, def_decl) = ["StatusEffectDef", "StatusEffectDefinition"]
-        .iter()
-        .find_map(|n| vm.space.names.find(n).and_then(|id| active_layout.field(id)))
-        .ok_or_else(|| bad(what, "ActiveStatusEffects element declares no StatusEffectDef"))?;
+    let def_name = vm
+        .space
+        .names
+        .find("StatusEffectDefinition")
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element declares no StatusEffectDefinition"))?;
+    let (def_idx, def_decl) = active_layout
+        .field(def_name)
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element declares no StatusEffectDefinition"))?;
     if !matches!(def_decl.kind, PropKind::Object { .. }) || def_decl.array_dim != 1 {
         return Err(bad(
             what,
-            "ActiveStatusEffects.StatusEffectDef is not declared as a scalar object",
+            "ActiveStatusEffects.StatusEffectDefinition is not declared as a scalar object",
         ));
     }
 
@@ -669,7 +687,14 @@ pub(crate) fn preflight_clear_all_status_effects(
     if !active.is_empty() {
         let notify_fn = if let Some((mgr, wpc)) = skill_mgr {
             let func_id = match ow_vm::states::find_loaded_event(vm, mgr, "NotifySkillEvent")? {
-                Some(Some(f)) => f,
+                Some(Some(f)) if vm.is_bound(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => f,
+                Some(Some(_)) => {
+                    return Err(NotYet::not_read(
+                        "StatusEffectsComponent.ClearAllStatusEffects: SkillEffectManager.NotifySkillEvent is not bound",
+                        RECORD_STATUS_CLEAR,
+                    )
+                    .into());
+                }
                 Some(None) => {
                     return Err(bad(
                         what,
@@ -705,16 +730,16 @@ pub(crate) fn preflight_clear_all_status_effects(
                 Some(Value::Object(None)) => {
                     return Err(bad(
                         what,
-                        "ActiveStatusEffects element holds None StatusEffectDef",
+                        "ActiveStatusEffects element holds None StatusEffectDefinition",
                     ));
                 }
                 Some(other) => {
                     return Err(bad(
                         what,
-                        format!("StatusEffectDef holds {}, not an object", other.kind_name()),
+                        format!("StatusEffectDefinition holds {}, not an object", other.kind_name()),
                     ));
                 }
-                None => return Err(bad(what, "StatusEffectDef missing from ActiveStatusEffects element")),
+                None => return Err(bad(what, "StatusEffectDefinition missing from ActiveStatusEffects element")),
             };
             resident(vm, def)?;
             let (_, _, eff_type) = read_byte(vm, def, "StatusEffectType", what)?;
@@ -740,13 +765,29 @@ pub(crate) fn preflight_clear_all_status_effects(
                 && !notified_types.contains(&eff_type)
             {
                 notified_types.push(eff_type);
-                Some((mgr, func_id, wpc, dmg_zero.clone()))
+                let mut args = vec![
+                    Value::Byte(41),
+                    Value::Object(None),
+                    Value::Object(Some(wpc)),
+                    dmg_zero.clone(),
+                    Value::Object(None),
+                    Value::Object(Some(def)),
+                ];
+                if let Some(decl) = vm.function(func_id) {
+                    for p in decl.params.iter().skip(args.len()) {
+                        args.push(vm.space.classes.zero_value(&p.kind));
+                    }
+                }
+                vm.check_call(func_id, args.clone()).map_err(|e| match e {
+                    VmError::NotYet(n) => VmError::NotYet(n),
+                    other => bad(what, format!("SkillEffectManager.NotifySkillEvent call check failed: {other}")),
+                })?;
+                Some((mgr, func_id, args))
             } else {
                 None
             };
 
             active_steps.push(ActiveEffectStep {
-                def,
                 on_duration_end,
                 notify_skill_event,
             });
@@ -771,7 +812,20 @@ pub(crate) fn preflight_clear_all_status_effects(
             resident(vm, target)?;
             match ow_vm::states::find_loaded_event(vm, target, "ReactToPrimaryStatusEffect")? {
                 Some(Some(f)) if vm.is_bound(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
-                    Some((target, f))
+                    let mut args = vec![Value::Object(None)];
+                    if let Some(decl) = vm.function(f) {
+                        for p in decl.params.iter().skip(args.len()) {
+                            args.push(vm.space.classes.zero_value(&p.kind));
+                        }
+                    }
+                    vm.check_call(f, args.clone()).map_err(|e| match e {
+                        VmError::NotYet(n) => VmError::NotYet(n),
+                        other => bad(
+                            what,
+                            format!("IStatusEffectTarget.ReactToPrimaryStatusEffect call check failed: {other}"),
+                        ),
+                    })?;
+                    Some((target, f, args))
                 }
                 _ => {
                     return Err(NotYet::not_read(
@@ -809,34 +863,34 @@ pub(crate) fn preflight_clear_all_status_effects(
     })
 }
 
-/// Commits a preflighted [`ClearAllStatusEffectsPlan`] in `#835` §2.1 order.
+/// Commits a preflighted [`ClearAllStatusEffectsPlan`] in `#835` §2.1 / §2.3 order.
 pub(crate) fn commit_clear_all_status_effects(
     vm: &mut Vm,
     plan: ClearAllStatusEffectsPlan,
 ) -> Result<(), VmError> {
     const WHAT: &str = "StatusEffectsComponent.ClearAllStatusEffects";
+    // Commit step 1 (§2.3): audio teardown before OnDurationEnd.
+    if plan.clear_sounds {
+        if plan.log_sound_headless {
+            vm.log.push(CLEAR_STATUS_SOUNDS_HEADLESS_LINE.to_string());
+        }
+        vm.space
+            .write(plan.comp, PropAddr::scalar(plan.p_sounds), Value::array(Vec::new()))?;
+    }
+    // Commit step 2: OnDurationEnd behaviors and deduplicated NotifySkillEvent(41).
     for step in plan.active_steps {
         if let Some(behaviors) = step.on_duration_end {
             ow_behavior::kernel::run::run_behaviors_counted(vm, &behaviors, plan.owner, None)?;
         }
-        if let Some((mgr, func_id, wpc, dmg_zero)) = step.notify_skill_event {
-            vm.call(
-                func_id,
-                Some(mgr),
-                vec![
-                    Value::Byte(41),
-                    Value::Object(None),
-                    Value::Object(Some(wpc)),
-                    dmg_zero,
-                    Value::Object(None),
-                    Value::Object(Some(step.def)),
-                ],
-            )?;
+        if let Some((mgr, func_id, args)) = step.notify_skill_event {
+            vm.call(func_id, Some(mgr), args)?;
         }
     }
+    // Commit step 3: ClearDenStats on WillowAIPawn.
     if let Some(den_plan) = plan.den_plan {
         commit_remove_den_stats(vm, den_plan, WHAT)?;
     }
+    // Commit step 4: reset OngoingEffects (7 zeroed structs), clear arrays, set bStatusEffectsCleared.
     vm.space
         .write(plan.comp, PropAddr::scalar(plan.p_ongoing), plan.refilled)?;
     if plan.clear_active {
@@ -848,19 +902,17 @@ pub(crate) fn commit_clear_all_status_effects(
             .write(plan.comp, PropAddr::scalar(plan.p_emitters), Value::array(Vec::new()))?;
     }
     if plan.clear_sounds {
-        if plan.log_sound_headless {
-            vm.log.push(CLEAR_STATUS_SOUNDS_HEADLESS_LINE.to_string());
-        }
         vm.space
             .write(plan.comp, PropAddr::scalar(plan.p_sounds), Value::array(Vec::new()))?;
     }
     vm.space
         .write(plan.comp, PropAddr::scalar(plan.p_cleared), Value::Bool(true))?;
+    // Commit step 5: clear LastPrimaryStatusEffect and notify OwnerTarget.
     if plan.clear_last_primary {
         vm.space
             .write(plan.comp, PropAddr::scalar(plan.p_last_primary), Value::Object(None))?;
-        if let Some((target, func_id)) = plan.react_target {
-            vm.call(func_id, Some(target), vec![Value::Object(None)])?;
+        if let Some((target, func_id, args)) = plan.react_target {
+            vm.call(func_id, Some(target), args)?;
         }
     }
     Ok(())
