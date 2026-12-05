@@ -132,6 +132,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::phaselock_target::register(vm)?;
     // Link 5 loot-drop and pickup-spawn natives (lane IMPL-L5-LOOT-TOSS-AND-PICKUP-NATIVES, decision 2026-12-04-36).
     crate::l5_pickup_spawn::register(vm)?;
+    // Link 14 bleed-out and respawn tail natives (lane IMPL-L14-BLEED-OUT-RESPAWN, decision 2026-12-05-11).
+    crate::l14_respawn_tail::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");
@@ -143,9 +145,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // The shared Off implementation (lane IMPL-ACTOR-TRACE, NATIVE_ACTOR_TRACE.md), replacing the bare layer-absent
     // refusal at its source so either pack order binds the same function.
     bind_fn(vm, ow_world::world::actor_trace::PATH, ow_world::world::actor_trace::trace)?;
-    bind_fn(vm, "Engine.Pawn.SetAnchor", |_| {
-        Err(NotYet::not_ported("Pawn.SetAnchor: the anchor bookkeeping", RECORD_DOWN).into())
-    })?;
+    // `Engine.Pawn.SetAnchor` moved to `crate::l14_respawn_tail` (lane IMPL-L14-BLEED-OUT-RESPAWN).
     bind_fn(vm, "WillowGame.WillowPlayerPawn.InitRagdoll", crate::death::init_ragdoll)?;
     bind_fn(vm, "Engine.Pawn.IsLocallyControlled", is_locally_controlled)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GetSkillManager", get_skill_manager)?;
@@ -159,13 +159,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowGlobals.GetEffectCoordinator", |c| {
         globals_field(c, "GetEffectCoordinator", "TheEffectsCoordinator")
     })?;
-    bind_fn(vm, "WillowGame.WillowGlobals.GetVehicleLifetimeManager", |c| {
-        let v = globals_field(c, "GetVehicleLifetimeManager", "TheVehicleLifetimeManager")?;
-        if matches!(v, Value::Object(None)) {
-            return Err(NotYet::not_read("the vehicle lifetime manager's lazy creation", RECORD).into());
-        }
-        Ok(v)
-    })?;
+    // `WillowGame.WillowGlobals.GetVehicleLifetimeManager` moved to `crate::l14_respawn_tail` (lane IMPL-L14-BLEED-OUT-RESPAWN).
     bind_fn(vm, "WillowGame.WillowPlayerPawn.SetShadowCasting", set_shadow_casting)?;
     // `Controller.IsUsingVehicleEx` moved to `crate::bleed_natives` (lane IMPL-LINK14-BLEED-NATIVES).
     // The events that end in the statistics submit routine (hub ruling R3, review of #504; NATIVE_MISSION_TEXT_LIST.md

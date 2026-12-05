@@ -548,7 +548,7 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     assert!(matches!(x.call(Some(t), args), Err(VmError::Script { .. })), "TraceEnd is not a vector");
     assert_eq!(x.counters(), before);
     // T2 on a class T3 would refuse, so each option is seen to come first.
-    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    let refused_actor = x.live("Engine.Actor", "ToyRefused");
     let info = x.hit_info();
     let cases: [(usize, Value, &str); 4] = [
         (6, info, "a HitInfo argument"),
@@ -561,7 +561,7 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
         args.resize(10, None);
         args[at] = Some(v);
         let before = x.counters();
-        match x.direct(player, args) {
+        match x.direct(refused_actor, args) {
             Err(VmError::NotYet(n)) => {
                 let what = format!("Actor.Trace: {option} (its effect on the query was not read)");
                 assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, what.as_str()));
@@ -574,8 +574,8 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     let mut args: Vec<Option<Value>> = x.link9([0.0; 3]).into_iter().map(Some).collect();
     args.extend([None, Some(Value::Byte(8)), Some(Value::Bool(false)), Some(Value::Object(None))]);
     assert_eq!(x.direct(t, args).unwrap(), Value::Object(None));
-    // T3: every class but WillowAIPawn and its script-only children.
-    for class in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor", "Engine.Actor"] {
+    // T3: every class except WillowAIPawn (less native descendants) and WillowPlayerPawn.
+    for class in ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor", "Engine.Actor"] {
         let o = x.live(class, "ToySource");
         let args = x.link9([0.0; 3]);
         x.refuses(o, args, not_read(), &format!("Actor.Trace: the trace source of {class} (its virtual was not read)"));
@@ -585,6 +585,23 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     let child = x.live("WillowGame.ToyScriptAIPawn", "ToyChild");
     let args = x.link9([0.0; 3]);
     assert_eq!(x.call(Some(child), args).unwrap().0, Value::Object(None), "a script-only child takes the rule");
+    // WillowPlayerPawn (NATIVE_L14_BLEED_OUT_RESPAWN.md §3.1) passes T3 and returns a clean miss on clear collision,
+    // while an unloaded WillowPlayerPawn still refuses at T1 (NotRead).
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    let args = x.link9([0.0; 3]);
+    let (hit, loc, norm) = x.call(Some(player), args).unwrap();
+    assert_eq!(hit, Value::Object(None), "WillowPlayerPawn passes T3");
+    assert_eq!(loc, x.vector([0.0; 3]));
+    assert_eq!(norm, x.vector([0.0; 3]));
+    let player_cls = x.vm.find_class(PLAYER_SOURCE_CLASS).unwrap();
+    let unloaded_player = x.vm.space.alloc_stand_in(player_cls, "ToyUnloadedPlayer", Origin::Resource { package: 0, index: -1 }).unwrap();
+    let args = x.link9([0.0; 3]);
+    x.refuses(
+        unloaded_player,
+        args,
+        not_read(),
+        "Actor.Trace: the actor ToyUnloadedPlayer is not loaded (a load is a write)",
+    );
     // T4: no collision service.
     let (mut y, _) = fx(None);
     let t2 = y.target();

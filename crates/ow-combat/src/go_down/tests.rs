@@ -344,7 +344,10 @@ fn the_small_getters() {
     assert_eq!(e.vm.call(custom, Some(g), vec![]).unwrap().ret, Value::Object(None));
     set(&mut e.vm, g, "TheCustomizationManager", Value::Object(Some(m))).unwrap();
     assert_eq!(e.vm.call(custom, Some(g), vec![]).unwrap().ret, Value::Object(Some(m)));
-    assert!(not_read(&e.vm.call(vehicles, Some(g), vec![]).unwrap_err()), "the lazy creation");
+    // GetVehicleLifetimeManager now has its full Off rule in `crate::l14_respawn_tail`: without Actors service on
+    // None it refuses with LayerAbsent, and when populated returns the cached manager.
+    let err = e.vm.call(vehicles, Some(g), vec![]).unwrap_err();
+    assert!(matches!(kind(&err), Some(Missing::LayerAbsent(_))), "lazy spawn without Actors: {err:?}");
     set(&mut e.vm, g, "TheVehicleLifetimeManager", Value::Object(Some(m))).unwrap();
     assert_eq!(e.vm.call(vehicles, Some(g), vec![]).unwrap().ret, Value::Object(Some(m)));
 }
@@ -636,8 +639,9 @@ fn the_out_vehicle_the_half_line_and_the_named_kinds() {
         "event data with no live act is no live line"
     );
     let p = make(&mut e.vm, e.player_pawn, "Maya_3");
+    // SetAnchor now has its full Off rule (`crate::l14_respawn_tail`): this toy pawn lacks Anchor/WorldInfo -> LayerAbsent/Script.
     let err = e.vm.call(anchor, Some(p), vec![Value::Object(None)]).unwrap_err();
-    assert!(matches!(kind(&err), Some(Missing::NotPorted)), "SetAnchor: {err:?}");
+    assert!(matches!(err, VmError::Script { .. } | VmError::NotYet(_)), "SetAnchor: {err:?}");
     // SetDefaultStance has its rule now (lane IMPL-MAYA9-NATIVES, `crate::stance`): this toy player pawn declares none
     // of the fields the rule reads, so it is the rule's own script error, not the old placeholder's NotRead.
     assert!(

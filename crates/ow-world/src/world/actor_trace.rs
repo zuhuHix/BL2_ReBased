@@ -17,10 +17,12 @@
 //!    the receiver's `Location`, its `bCollideActors`, and a zero extent.
 //! 3. **T2, an unread option** ([`option_refusal`]): a `HitInfo` argument, `bTraceBulletListeners` set, a set
 //!    `BulletListenerSource`, or an `ExtraTraceFlags` bit other than 8.
-//! 4. **T3, the source actor:** the receiver's class is `WillowGame.WillowAIPawn` or a child of it that is not one of
-//!    the recorded native descendants ([`NATIVE_DESCENDANTS`], from NATIVE_IS_STAGGERED.md); any other class is
-//!    `NotRead`, "Actor.Trace: the trace source of <class> (its virtual was not read)". Classes are looked up with the
-//!    class table's `by_path` and `is_child_of` only; a class absent from the table is "not this class".
+//! 4. **T3, the source actor:** the receiver's class is `WillowGame.WillowAIPawn` (or a child of it that is not one of
+//!    the recorded native descendants [`NATIVE_DESCENDANTS`], from NATIVE_IS_STAGGERED.md), or
+//!    `WillowGame.WillowPlayerPawn` (or a script-only child; `NATIVE_L14_BLEED_OUT_RESPAWN.md` §3.1, `UNVERIFIED`);
+//!    any other class is `NotRead`, "Actor.Trace: the trace source of <class> (its virtual was not read)". Classes are
+//!    looked up with the class table's `by_path` and `is_child_of` only; a class absent from the table is "not this
+//!    class".
 //! 5. **T4:** no collision service is `LayerAbsent`, "Actor.Trace: the world's collision" (go_down's text and layer).
 //!    **Then the query's values** ([`BAD_QUERY`], `NotRead`): an endpoint or an extent that is not finite, or a
 //!    negative extent, is refused before the service is asked. The game's handling was not read; this is the port's
@@ -81,8 +83,11 @@ pub const NO_BOUNDS: &str = "Actor.Trace: the colliding components' bounds";
 pub const BOUNDS_LAYER: &str = "component bounds (the headless world has none)";
 /// T7's rule for a primitive that is not a terrain's.
 pub const SOURCE_FILTERS: &str = "the owner filters with a source actor";
-/// The class whose source virtual was read (T3), and its recorded native descendants, which refuse.
+/// The classes whose source virtual was read (T3), and `WillowAIPawn`'s recorded native descendants, which refuse.
 pub const SOURCE_CLASS: &str = "WillowGame.WillowAIPawn";
+/// Player pawn class whose trace-source virtual shares the same return-null stub (`NATIVE_L14_BLEED_OUT_RESPAWN.md`
+/// §3.1; `UNVERIFIED`). Has no native subclasses in cooked packages.
+pub const PLAYER_SOURCE_CLASS: &str = "WillowGame.WillowPlayerPawn";
 pub const NATIVE_DESCENDANTS: [&str; 2] = ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"];
 /// The reflected type every vector argument must have (review r1 of #633, item 3).
 pub const VECTOR: &str = "Core.Object.Vector";
@@ -265,7 +270,9 @@ fn preflight(c: &NativeCall<'_>, this: ObjRef) -> Result<(Query, [Value; 2]), Vm
     // Step 4, T3.
     let class = space.heap.get(this)?.class;
     let child_of = |p: &str| space.classes.by_path(p).is_some_and(|k| space.classes.is_child_of(class, k));
-    if !child_of(SOURCE_CLASS) || NATIVE_DESCENDANTS.iter().any(|p| child_of(p)) {
+    let ai_source = child_of(SOURCE_CLASS) && !NATIVE_DESCENDANTS.iter().any(|p| child_of(p));
+    let player_source = child_of(PLAYER_SOURCE_CLASS);
+    if !ai_source && !player_source {
         return Err(NotYet::not_read(
             format!("Actor.Trace: the trace source of {} (its virtual was not read)", ow_attr::eval::class_path(space, this)),
             RECORD,

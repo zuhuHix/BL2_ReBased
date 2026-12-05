@@ -1,0 +1,79 @@
+## 2026-12-05: Link 14 bleed-out and respawn natives in Off
+
+AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-L14-BLEED-OUT-RESPAWN, branched from `origin/main` (`ef0b55b3e3`).
+Clean room: implemented solely from the published analyst specification
+`docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md` and decision `2026-12-05-11` (PR #884, Hub rulings L14-R1,
+L14-R2, and L14-R3 Option A); this lane did not read `Borderlands2.exe`, `local/analysis/`, Ghidra, or REA. No
+real-game session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
+
+**Merge dependency:** depends on docs PR #884 (`docs/decisions/2026-12/2026-12-05-11-native-l14-bleed-out-respawn.md`
+and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) landing first so every cross-reference resolves on `main`.
+
+- **Problem:** Link 14 (`bleed_out_respawn`, `bleed:50`) still stopped on unread/partial/placeholder natives across the
+  bleed-out death camera, ragdoll init/term, resurrection teleport, and respawn dialog path: `Actor.Trace` refused
+  `WillowPlayerPawn` at `T3`; `Actor.SetLocation` refused under `HeadlessNoGeometryTeleport` even with no collision
+  geometry held; `Pawn.SetAnchor` and `WillowGlobals.GetVehicleLifetimeManager` held placeholder refusals in
+  `go_down.rs`; `PrimitiveComponent.SetRBCollidesWithChannel` held a presentation no-op in `death.rs`;
+  `WillowPlayerController.GetInjuredDefinition` used the C++ mission-bridge hook in `down.rs`; and the remaining 14
+  Link 14 natives were unbound in `ParityMode::Off`.
+- **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+  - **`crates/ow-world/src/world/actor_trace.rs` (+ `actor_trace_tests.rs`):** extended `T3` to accept
+    `WillowGame.WillowPlayerPawn` (`PLAYER_SOURCE_CLASS`, and script-only children) alongside
+    `WillowGame.WillowAIPawn`, preserving `T1` (`NotRead` on unloaded receiver), `T2`, `T4`, and `NATIVE_DESCENDANTS`
+    refusals.
+  - **`crates/ow-combat/src/bleed_natives.rs` (+ `bleed_natives_tests.rs`):** implemented approved Hub ruling
+    **L14-R3 Option A** (`2026-12-05-11` extending `2026-12-04-05`): when `HeadlessNoGeometryTeleport` is enabled, no
+    collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`), `Base` is `None`, and `Attached`
+    is empty, `Actor.SetLocation` commits `bJustTeleported = true` and `Location = NewLocation`, logs
+    `SET_LOCATION_HEADLESS_LINE`, and returns `true`; strict `LayerAbsent`/`NotRead` refusals remain whenever geometry
+    is held, `Base`/`Attached` is non-empty, or `HeadlessNoGeometryTeleport` is off. Extracted `preflight_set_hidden` /
+    `commit_set_hidden` helpers for shared write-free preflight.
+  - **New module `crates/ow-combat/src/l14_respawn_tail.rs` (`pub mod l14_respawn_tail;` in `lib.rs`, wired into
+    `crates/ow-combat/src/go_down.rs`):** binds all 19 Link 14 tail natives in `ParityMode::Off` with write-free,
+    load-free preflight and zero `audit_native_shadows()` conflicts:
+    1. **Group A (pure gameplay and state bookkeeping):** `Skill.GetSkillState`, `Skill.IsSkillForInstigator`,
+       `Object.NotEqual_InterfaceInterface`, `WillowPlayerController.GetInjuredDefinition` (reflected `PlayerClass`,
+       `Vehicle.Driver` unwrap, `UseInjuredDefinitionOverride` (`UNVERIFIED (fitted)`),
+       `CharacterInjuredDefinitionOverride` / `InjuredDefOverridePath` -> `NotRead` on non-empty path),
+       `WillowHUD.GetHUDMovie`, `WillowHUD.StartFade`, `Pawn.SetAnchor` (including `DrivenVehicle.Controller`
+       `bIsHumanPlayer` guard and `OldAnchor` cleanup), `WillowGlobals.GetVehicleLifetimeManager` (lazy spawn on
+       non-`NM_Client` setting `Initialized = true` and `bNetDirty = true`),
+       `VehicleLifetimeManager.NotifySetCinematicMode` (all-or-nothing preflight via shared `SetHidden` contract), and
+       `WorldInfo.GetStreamingPersistentMapName`.
+    2. **Group B (skeleton and rigid-body channel flags):** `SkeletalMeshComponent.GetBoneLocation` (exact `(0, 0, 0)`
+       on `BoneName == None` or `SkeletalMesh == None`; `LayerAbsent` on empty `SpaceBases` by default, or `(0, 0, 0)`
+       with `GET_BONE_LOCATION_HEADLESS_LINE` under approved Hub ruling **L14-R1**) and
+       `PrimitiveComponent.SetRBCollidesWithChannel` (updates the single channel bool field in `RBCollideWithChannels`,
+       refusing `LayerAbsent` if a live physics body is present).
+    3. **Group C (material and presentation/audio/coordinated effects):** `MaterialInterface.GetMaterial` (`Material`
+       returns self; `MaterialInstance` walks `Parent` iteratively with cycle detection and `Engine.DefaultMaterial`
+       fallback without mutating `ReentrantFlag`), `ParticleSystemComponent.DeactivateSystem`, `Emitter.SetTemplate`,
+       `EmitterPool.SpawnEmitter`, `WorldSoundManager.StaticPlayWorldAkEvent`, and
+       `WillowEffectCoordinator.PushEffect` / `PopEffect` (exact no-op paths always allowed; active paths refuse
+       `NotPorted` before writing when `HeadlessPresentation` is off and run logged headless stand-ins under approved
+       Hub ruling **L14-R2**).
+  - **Single-owner / zero-shadow retirements (`ParityMode::Off` only; `Reference` preserved):**
+    - `crates/ow-combat/src/death.rs`: skips `Engine.PrimitiveComponent.SetRBCollidesWithChannel` in
+      `bind_presentation_no_ops` when `ParityMode::Off`.
+    - `crates/ow-combat/src/down.rs`: gates `WillowGame.WillowPlayerController.GetInjuredDefinition` mission-bridge hook
+      binding to `ParityMode::Reference`.
+    - `crates/ow-combat/src/go_down.rs` (+ `go_down/tests.rs`): removes the `Pawn.SetAnchor` `NotPorted` placeholder
+      and partial `WillowGlobals.GetVehicleLifetimeManager` binding, calling `crate::l14_respawn_tail::register(vm)`.
+    - `crates/ow-cli/src/cmd/combat.rs` was not modified.
+- **Tests (synthetic fixtures):**
+  - `crates/ow-combat/src/l14_respawn_tail_tests.rs` (12 tests): covers `NATIVE_L14_BLEED_OUT_RESPAWN.md` §6 test
+    groups 1–7 and 9–12, L14-R1/L14-R2 enabled vs disabled, write-free/load-free refusals, `ParityMode::Reference`
+    unbound, and `vm.audit_native_shadows()` == 0 across `ow_combat::hit::Pack`.
+  - `crates/ow-world/src/world/actor_trace_tests.rs`: updated `T3` coverage verifying `WillowPlayerPawn` passes `T3`
+    (clean miss on empty collision, `T1` `NotRead` when unloaded).
+  - `crates/ow-combat/src/bleed_natives_tests.rs`: updated §7 item 10 for approved L14-R3 Option A (`Actor.SetLocation`
+    succeeds and logs under `HeadlessNoGeometryTeleport` with no geometry and clear `Base`/`Attached`, and still
+    refuses with `Base != None`, held geometry, or setting off).
+- **Verified:** automated `cargo build --workspace` (0 warnings), `cargo test --workspace`, `tests/crate_edges_test.py`,
+  `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py --range origin/main..HEAD` (0
+  errors, 0 warnings); exact counts reported in the lane hand-back.
+- **Not verified:** every rule stays UNVERIFIED in the running game; `UseInjuredDefinitionOverride` and
+  `ParticleSystemComponent` / `SkeletalMeshComponent` native-shift fields keep `UNVERIFIED (fitted)` from the spec;
+  synchronous `InjuredDefOverridePath` loading, skeletal pose evaluation / `SpaceBases` bone transform lookup, live
+  PhysX rigid-body filter sync, and non-headless particle/audio/coordinated-effect rendering remain `NotRead` /
+  `LayerAbsent` / `NotPorted`.

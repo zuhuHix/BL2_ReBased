@@ -140,19 +140,21 @@ pub fn is_injured(vm: &mut Vm, pawn: ObjRef) -> Result<bool, VmError> {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
-    // WillowPlayerController.GetInjuredDefinition: the injured definition of the player's class, which the owner (the
-    // mission bridge) supplies; None without one.
-    bind_fn(
-        vm,
-        "WillowGame.WillowPlayerController.GetInjuredDefinition",
-        |c| {
-            let hook = with_state(c.vm, |s| s.injured_definition.clone())?;
-            Ok(Value::Object(match hook {
-                Some(f) => f(c.vm)?,
-                None => None,
-            }))
-        },
-    )?;
+    // WillowPlayerController.GetInjuredDefinition: Reference keeps the C++ mission-bridge hook; Off binds the
+    // reflected native rule in `crate::l14_respawn_tail` (NATIVE_L14_BLEED_OUT_RESPAWN.md §2.4).
+    if vm.parity == ParityMode::Reference {
+        bind_fn(
+            vm,
+            "WillowGame.WillowPlayerController.GetInjuredDefinition",
+            |c| {
+                let hook = with_state(c.vm, |s| s.injured_definition.clone())?;
+                Ok(Value::Object(match hook {
+                    Some(f) => f(c.vm)?,
+                    None => None,
+                }))
+            },
+        )?;
+    }
 
     // WillowPawn.SetSecondWindReason(Reason) / ClearSecondWindReason (module documentation).
     bind_fn(vm, "WillowGame.WillowPawn.SetSecondWindReason", |c| {

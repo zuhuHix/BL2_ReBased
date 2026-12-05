@@ -1127,12 +1127,17 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
     assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(target_loc.clone()));
 
-    // 10e. bCollideActors true with headless teleport OFF -> NotRead on both NoFailSetPawnLocation and SetRotation.
+    // 10e. bCollideActors/bCollideWorld true with headless teleport OFF -> LayerAbsent/NotRead on SetLocation,
+    // NotRead on NoFailSetPawnLocation and SetRotation.
     set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
     set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
     let loc2 = vec_val(x.vector_sid, 40.0, 50.0, 60.0);
     let rot2 = rot_val(x.rotator_sid, 100, 200, 300);
     let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc2.clone()]),
+        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
     assert!(matches!(
         x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), loc2.clone()]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
@@ -1143,8 +1148,8 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     ));
     assert_eq!(counters(&x.vm), before);
 
-    // 10f. Headless teleport ON + NoLevel (holds_no_geometry == true) -> NoFailSetPawnLocation and SetRotation
-    // commit and log; Actor.SetLocation STILL refuses!
+    // 10f. Headless teleport ON + NoLevel (holds_no_geometry == true) -> NoFailSetPawnLocation, SetRotation, and
+    // Actor.SetLocation (approved Hub ruling L14-R3 Option A, decision 2026-12-05-11) commit and log.
     install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
     enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
     assert_eq!(
@@ -1158,16 +1163,29 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert_eq!(x.vm.call(x.f_set_rot, Some(pawn), vec![rot2.clone()]).unwrap().ret, Value::Bool(true));
     assert_eq!(get(&mut x.vm, pawn, "Rotation").unwrap(), Some(rot2.clone()));
     assert!(x.vm.log.iter().any(|l| l == SET_ROTATION_HEADLESS_LINE));
-    // Actor.SetLocation refusal ALWAYS preserved even with headless teleport ON!
+    // Actor.SetLocation succeeds under L14-R3 Option A when no collision geometry is held and Base/Attached are clear.
     let loc3 = vec_val(x.vector_sid, 70.0, 80.0, 90.0);
+    set(&mut x.vm, pawn, "bJustTeleported", Value::Bool(false)).unwrap();
+    assert_eq!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc3.clone()]).unwrap().ret,
+        Value::Bool(true)
+    );
+    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc3.clone()));
+    assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
+    // Actor.SetLocation still refuses with NotRead when Base is non-None, even with headless teleport ON!
+    let base_actor = make(&mut x.vm, x.actor, "FloorBase");
+    set(&mut x.vm, pawn, "Base", Value::Object(Some(base_actor))).unwrap();
+    let loc4 = vec_val(x.vector_sid, 100.0, 110.0, 120.0);
     let before = counters(&x.vm);
     assert!(matches!(
-        x.vm.call(x.f_set_loc, Some(pawn), vec![loc3.clone()]),
+        x.vm.call(x.f_set_loc, Some(pawn), vec![loc4]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(counters(&x.vm), before);
+    set(&mut x.vm, pawn, "Base", Value::Object(None)).unwrap();
 
-    // 10g. Headless teleport ON + collision service WITH geometry -> BOTH NoFailSetPawnLocation and SetRotation refuse!
+    // 10g. Headless teleport ON + collision service WITH geometry -> SetLocation, NoFailSetPawnLocation, and SetRotation refuse!
     let mut g = fx(ParityMode::Off);
     install_collision(&mut g.vm, Rc::new(WithGeometry)).unwrap();
     enable_headless_no_geometry_teleport(&mut g.vm).unwrap();
@@ -1175,9 +1193,14 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     let gpawn = make(&mut g.vm, g.willow_player_pawn, "Pawn");
     set(&mut g.vm, gpawn, "bMovable", Value::Bool(true)).unwrap();
     set(&mut g.vm, gpawn, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut g.vm, gpawn, "bCollideWorld", Value::Bool(true)).unwrap();
     let gloc = vec_val(g.vector_sid, 1.0, 2.0, 3.0);
     let grot = rot_val(g.rotator_sid, 1, 2, 3);
     let before = counters(&g.vm);
+    assert!(matches!(
+        g.vm.call(g.f_set_loc, Some(gpawn), vec![gloc.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
     assert!(matches!(
         g.vm.call(g.f_no_fail_loc, Some(gwpc), vec![Value::Object(Some(gpawn)), gloc]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead

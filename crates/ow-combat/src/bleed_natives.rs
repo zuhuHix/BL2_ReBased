@@ -13,9 +13,11 @@
 //!   `SetHidden`'s `bHidden`/`bNetDirty` writes). Default off; without it each refuses with typed `NotPorted` before
 //!   writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
-//!   touch stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation` and `Actor.SetRotation` ONLY when no
-//!   collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with
-//!   typed `NotRead` whenever geometry is held or the setting is off. Never applies to `Actor.SetLocation`.
+//!   teleport stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
+//!   `Actor.SetLocation` (approved Hub ruling L14-R3 Option A, decision `2026-12-05-11` extending `2026-12-04-05`) ONLY
+//!   when no collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`) and `Base` is
+//!   `None` with `Attached` empty. Default off; refuses with typed `LayerAbsent` / `NotRead` whenever geometry is held
+//!   or the setting is off.
 //!
 //! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
 //! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
@@ -54,7 +56,8 @@ pub const SET_HIDDEN: &str = "Engine.Actor.SetHidden";
 pub const HEADLESS_PRESENTATION_INPUT: &str = "harness input: the world turns on headless presentation stand-ins \
      for StopSounds, MarkDLEsForUpdate, and SetHidden's component refresh (hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const HEADLESS_TELEPORT_INPUT: &str = "harness input: the world turns on headless no-geometry teleport stand-in \
-     for NoFailSetPawnLocation and Actor.SetRotation when no collision geometry is held (hub ruling 2026-12-04-05; UNVERIFIED)";
+     for NoFailSetPawnLocation, Actor.SetRotation, and Actor.SetLocation when no collision geometry is held (hub ruling \
+     2026-12-05-11 extending 2026-12-04-05; UNVERIFIED)";
 
 /// Per-call harness input log lines under the approved headless stand-ins.
 pub const STOP_SOUNDS_HEADLESS_LINE: &str = "harness input: WillowPawn.StopSounds skipped AkComponent Wwise audio \
@@ -63,6 +66,9 @@ pub const MARK_DLES_HEADLESS_LINE: &str = "harness input: WillowPlayerPawn.MarkD
      DynamicLightEnvironmentComponent render update (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const SET_HIDDEN_HEADLESS_LINE: &str = "harness input: Actor.SetHidden committed bHidden/bNetDirty and skipped \
      ForceUpdateComponents render refresh (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const SET_LOCATION_HEADLESS_LINE: &str = "harness input: Actor.SetLocation skipped spot search, encroachment check, \
+     and collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-05-11 \
+     L14-R3 Option A; UNVERIFIED)";
 pub const NO_FAIL_TELEPORT_HEADLESS_LINE: &str = "harness input: WillowPlayerController.NoFailSetPawnLocation skipped \
      collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const SET_ROTATION_HEADLESS_LINE: &str = "harness input: Actor.SetRotation skipped collision touch update (no \
@@ -386,7 +392,7 @@ fn marks(vm: &Vm) -> (u64, u64, u64) {
     )
 }
 
-fn headless_presentation(vm: &Vm) -> bool {
+pub(crate) fn headless_presentation(vm: &Vm) -> bool {
     vm.parity == ParityMode::Off && vm.service::<HeadlessPresentation>().is_some()
 }
 
@@ -838,7 +844,7 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
         return Ok(false);
     }
 
-    if !no_check {
+    let needs_spot_check = if !no_check {
         let is_client = match resolve_world_info(vm, target, what)? {
             Some(wi) => {
                 resident(vm, wi)?;
@@ -850,21 +856,26 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
             }
             None => false,
         };
-        if b_collide_world || (b_collide_placing && !is_client) || !b_no_encroach {
-            if ow_world::placement::collision_model(vm)?.is_none() {
-                return Err(NotYet::layer_absent(
-                    "Actor.SetLocation: spot search and encroachment check",
-                    "collision (the world's collision hash is not modelled)",
-                    RECORD,
-                )
-                .into());
-            }
-            return Err(NotYet::not_read(
+        b_collide_world || (b_collide_placing && !is_client) || !b_no_encroach
+    } else {
+        false
+    };
+
+    let can_headless_teleport = headless_no_geometry_teleport(vm)?;
+    if needs_spot_check && !can_headless_teleport {
+        if ow_world::placement::collision_model(vm)?.is_none() {
+            return Err(NotYet::layer_absent(
                 "Actor.SetLocation: spot search and encroachment check",
+                "collision (the world's collision hash is not modelled)",
                 RECORD,
             )
             .into());
         }
+        return Err(NotYet::not_read(
+            "Actor.SetLocation: spot search and encroachment check",
+            RECORD,
+        )
+        .into());
     }
 
     if base.is_some() {
@@ -874,27 +885,33 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
         return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
     }
 
-    let mut log_teleport = false;
-    if b_collide_actors {
-        if !no_check {
-            return Err(NotYet::not_read("Actor.SetLocation: collision touch update", RECORD).into());
-        }
-        if headless_no_geometry_teleport(vm)? {
-            log_teleport = true;
+    let teleport_line = if needs_spot_check || b_collide_actors {
+        if can_headless_teleport {
+            Some(if no_check {
+                NO_FAIL_TELEPORT_HEADLESS_LINE
+            } else {
+                SET_LOCATION_HEADLESS_LINE
+            })
         } else {
             return Err(NotYet::not_read(
-                "WillowPlayerController.NoFailSetPawnLocation: collision touch update",
+                if no_check {
+                    "WillowPlayerController.NoFailSetPawnLocation: collision touch update"
+                } else {
+                    "Actor.SetLocation: collision touch update"
+                },
                 RECORD,
             )
             .into());
         }
-    }
+    } else {
+        None
+    };
 
     check_write(vm, target, p_teleported, &Value::Bool(true), what)?;
     check_write(vm, target, p_loc, &new_loc, what)?;
 
-    if log_teleport {
-        vm.log.push(NO_FAIL_TELEPORT_HEADLESS_LINE.to_string());
+    if let Some(line) = teleport_line {
+        vm.log.push(line.to_string());
     }
     vm.space.write(target, PropAddr::scalar(p_teleported), Value::Bool(true))?;
     vm.space.write(target, PropAddr::scalar(p_loc), new_loc)?;
@@ -1143,34 +1160,80 @@ fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 // §5.15 Actor.SetHidden(bool bNewHidden)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "Actor.SetHidden";
-    let me = this(c, WHAT)?;
-    resident(c.vm, me)?;
-    let new_hidden = req_bool_arg(c, 0, WHAT)?;
-    let (p_hidden, cur_hidden) = read_bool(c.vm, me, "bHidden", WHAT)?;
-    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
-    let (_, comps) = read_obj_array(c.vm, me, "Components", WHAT)?;
+/// Validated, preflighted write plan for `Actor.SetHidden` (shared with `crate::l14_respawn_tail`).
+pub(crate) struct SetHiddenPlan {
+    target: ObjRef,
+    p_hidden: PropId,
+    p_dirty: PropId,
+    new_hidden: bool,
+    log_headless: bool,
+    changed: bool,
+}
+
+/// Strictly write-free, load-free preflight for `Actor.SetHidden`.
+pub(crate) fn preflight_set_hidden(
+    vm: &Vm,
+    target: ObjRef,
+    new_hidden: bool,
+    what: &str,
+) -> Result<SetHiddenPlan, VmError> {
+    resident(vm, target)?;
+    let (p_hidden, cur_hidden) = read_bool(vm, target, "bHidden", what)?;
+    let (p_dirty, _) = read_bool(vm, target, "bNetDirty", what)?;
+    let (_, comps) = read_obj_array(vm, target, "Components", what)?;
 
     if cur_hidden == new_hidden {
-        return Ok(Value::None);
+        return Ok(SetHiddenPlan {
+            target,
+            p_hidden,
+            p_dirty,
+            new_hidden,
+            log_headless: false,
+            changed: false,
+        });
     }
     let mut log_headless = false;
     if !comps.is_empty() {
-        if headless_presentation(c.vm) {
+        if headless_presentation(vm) {
             log_headless = true;
         } else {
             return Err(NotYet::not_ported("Actor.SetHidden: ForceUpdateComponents", RECORD).into());
         }
     }
 
-    check_write(c.vm, me, p_hidden, &Value::Bool(new_hidden), WHAT)?;
-    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
-    if log_headless {
-        c.vm.log.push(SET_HIDDEN_HEADLESS_LINE.to_string());
+    check_write(vm, target, p_hidden, &Value::Bool(new_hidden), what)?;
+    check_write(vm, target, p_dirty, &Value::Bool(true), what)?;
+    Ok(SetHiddenPlan {
+        target,
+        p_hidden,
+        p_dirty,
+        new_hidden,
+        log_headless,
+        changed: true,
+    })
+}
+
+/// Commits a preflighted [`SetHiddenPlan`].
+pub(crate) fn commit_set_hidden(vm: &mut Vm, plan: SetHiddenPlan) -> Result<(), VmError> {
+    if !plan.changed {
+        return Ok(());
     }
-    c.vm.space.write(me, PropAddr::scalar(p_hidden), Value::Bool(new_hidden))?;
-    c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+    if plan.log_headless {
+        vm.log.push(SET_HIDDEN_HEADLESS_LINE.to_string());
+    }
+    vm.space
+        .write(plan.target, PropAddr::scalar(plan.p_hidden), Value::Bool(plan.new_hidden))?;
+    vm.space
+        .write(plan.target, PropAddr::scalar(plan.p_dirty), Value::Bool(true))?;
+    Ok(())
+}
+
+fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetHidden";
+    let me = this(c, WHAT)?;
+    let new_hidden = req_bool_arg(c, 0, WHAT)?;
+    let plan = preflight_set_hidden(c.vm, me, new_hidden, WHAT)?;
+    commit_set_hidden(c.vm, plan)?;
     Ok(Value::None)
 }
 
