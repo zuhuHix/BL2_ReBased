@@ -955,3 +955,56 @@ fn set_active_child_rejects_non_finite_time_weight_and_overflow_write_free() {
     assert_eq!(x.vm.space.heap.committed_writes(), before, "BlendTimeToGo overflow must be write-free");
     assert_eq!(x.get(n_ov, "BlendTimeToGo"), Value::Float(0.0));
 }
+
+/// Pre-Sol audit fix: `FindAllAnimNodes` DFS fallback is iterative on a heap stack, so deep `AnimNodeBlendBase`
+/// chains never overflow the call stack and preserve exact pre-order traversal.
+#[test]
+fn find_all_anim_nodes_dfs_handles_deep_chain_without_stack_overflow() {
+    let mut x = fx();
+    let base = x.vm.space.classes.by_path(BLEND_BASE_CLASS).unwrap();
+    let hit = x.name("DeepHit");
+    let miss = x.name("DeepSkip");
+    let depth = 1_500usize;
+    let mut chain = Vec::with_capacity(depth);
+    for i in 0..depth {
+        let n = x.make(base, &format!("DeepNode_{i}"));
+        x.set(n, "NodeName", if i == 0 || i == depth - 1 { hit.clone() } else { miss.clone() });
+        chain.push(n);
+    }
+    for i in 0..depth - 1 {
+        let entry = Value::structure(x.child, vec![Value::Object(Some(chain[i + 1])), Value::Float(1.0)]);
+        x.set(chain[i], "Children", Value::array(vec![entry]));
+    }
+    let got = x.find(chain[0], vec![], "DeepHit").unwrap();
+    assert_eq!(
+        got,
+        Value::array(vec![Value::Object(Some(chain[0])), Value::Object(Some(chain[depth - 1]))]),
+        "deep chain must visit root then tail in pre-order without overflowing the stack"
+    );
+}
+
+/// Pre-Sol audit fix: in `SetActiveChild` -> `ReplayAnim`, steps 4-5 (`bForceRefposeWhenNotPlaying` /
+/// `bCauseActorAnimPlay` requiring non-null `SkelComponent`) are validated BEFORE step 6 (`CameraAnim` `LayerAbsent`),
+/// so a `VmError::Script` is never masked by a later unported layer refusal, and stays write-free.
+#[test]
+fn set_active_child_replay_validates_skel_component_before_camera_anim_layer_refusal() {
+    let mut x = list_fx();
+    let seq = x.make(x.willow_seq, "ReplayOrderSeq");
+    let cam = x.make(x.actor, "FakeCamAnim");
+    x.set(seq, "Rate", Value::Float(1.0));
+    x.set(seq, "bLooping", Value::Bool(false));
+    x.set(seq, "bForceRefposeWhenNotPlaying", Value::Bool(true));
+    x.set(seq, "SkelComponent", Value::Object(None));
+    x.set(seq, "CameraAnim", Value::Object(Some(cam)));
+    let n = x.list_node(&[(Some(seq), 1.0)]);
+    x.set(n, "bPlayActiveChild", Value::Bool(true));
+
+    let before = x.vm.space.heap.committed_writes();
+    match x.call(n, 0, 0.0) {
+        Err(VmError::Script { message, .. }) => {
+            assert!(message.contains("non-null SkelComponent"), "expected SkelComponent script error, got: {message}");
+        }
+        other => panic!("expected VmError::Script before CameraAnim LayerAbsent, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "preflight refusal must be write-free");
+}

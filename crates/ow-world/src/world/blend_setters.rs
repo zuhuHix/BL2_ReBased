@@ -228,27 +228,31 @@ fn child_anims(vm: &Vm, node: ObjRef, what: &str) -> Result<Vec<Option<ObjRef>>,
     Ok(out)
 }
 
-/// Pre-order depth-first `GetNodes` fallback (gaps section 1) with first-visit deduplication. Read-only.
-fn gather_dfs(vm: &Vm, cur: ObjRef, target_name: NameId, visited: &mut BTreeSet<ObjRef>, out: &mut Vec<Value>) -> Result<(), VmError> {
-    if !visited.insert(cur) {
-        return Ok(());
-    }
-    if !resident(vm, cur)? {
-        return Err(NotYet::not_read(FIND_NOT_LOADED, RECORD).into());
-    }
-    if !matches!(declared(vm, cur, "NodeName", FIND)?, PropKind::Name) {
-        return Err(bad(FIND, "NodeName is not declared as a name"));
-    }
-    match read(vm, cur, "NodeName")? {
-        Value::Name(x) if x == target_name => out.push(Value::Object(Some(cur))),
-        Value::Name(_) => {}
-        other => return Err(bad(FIND, format!("NodeName holds {}, not a name", other.kind_name()))),
-    }
-    let class = vm.space.heap.get(cur)?.class;
-    if is_subclass(vm, class, BLEND_BASE_CLASS) {
-        for anim in child_anims(vm, cur, FIND)? {
-            if let Some(child) = anim {
-                gather_dfs(vm, child, target_name, visited, out)?;
+/// Pre-order depth-first `GetNodes` fallback (gaps section 1) with first-visit deduplication, iterative over a heap
+/// stack so arbitrarily deep trees cannot overflow the call stack. Read-only.
+fn gather_dfs(vm: &Vm, root: ObjRef, target_name: NameId, visited: &mut BTreeSet<ObjRef>, out: &mut Vec<Value>) -> Result<(), VmError> {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if !resident(vm, cur)? {
+            return Err(NotYet::not_read(FIND_NOT_LOADED, RECORD).into());
+        }
+        if !matches!(declared(vm, cur, "NodeName", FIND)?, PropKind::Name) {
+            return Err(bad(FIND, "NodeName is not declared as a name"));
+        }
+        match read(vm, cur, "NodeName")? {
+            Value::Name(x) if x == target_name => out.push(Value::Object(Some(cur))),
+            Value::Name(_) => {}
+            other => return Err(bad(FIND, format!("NodeName holds {}, not a name", other.kind_name()))),
+        }
+        let class = vm.space.heap.get(cur)?.class;
+        if is_subclass(vm, class, BLEND_BASE_CLASS) {
+            for anim in child_anims(vm, cur, FIND)?.into_iter().rev() {
+                if let Some(child) = anim {
+                    stack.push(child);
+                }
             }
         }
     }
@@ -721,11 +725,6 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
                     0.0
                 };
 
-                // Check CameraAnim layer refusal before any write (gaps section 3.3 step 6).
-                if camera_anim.is_some() && !looping {
-                    return Err(NotYet::layer_absent(CAMERA_ANIM, CAMERA_ANIM_LAYER, GAPS_RECORD).into());
-                }
-
                 // Steps 1-3 of PlayAnim(bLooping, Rate, 0.0).
                 writes.push((seq, "CurrentTime", Value::Float(start)));
                 writes.push((seq, "PreviousTime", Value::Float(start)));
@@ -736,7 +735,8 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
                 writes.push((seq, "CachedCurveKeys", Value::array(Vec::new())));
                 writes.push((seq, "CachedNumDesiredBones", Value::Byte(0)));
 
-                // Steps 4-5 require SkelComponent (not null-checked in native).
+                // Steps 4-5 require SkelComponent (not null-checked in native); validated before step 6's
+                // CameraAnim LayerAbsent refusal so script/schema errors are never masked by an unported layer.
                 if force_refpose || cause_play {
                     let sc = match object_of(&read_as(vm, seq, "SkelComponent", ACTIVE)?, ACTIVE)? {
                         None => return Err(bad(ACTIVE, "AnimNodeSequence.ReplayAnim requires a non-null SkelComponent")),
@@ -766,6 +766,11 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
                             }
                         }
                     }
+                }
+
+                // Step 6: CameraAnim layer refusal before any write (gaps section 3.3).
+                if camera_anim.is_some() && !looping {
+                    return Err(NotYet::layer_absent(CAMERA_ANIM, CAMERA_ANIM_LAYER, GAPS_RECORD).into());
                 }
             }
         }

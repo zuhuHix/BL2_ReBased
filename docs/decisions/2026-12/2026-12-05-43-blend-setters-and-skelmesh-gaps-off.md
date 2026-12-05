@@ -40,9 +40,9 @@ Implement all six behavioural paths in `ParityMode::Off` only (`ParityMode::Refe
    `bForceRefposeWhenNotPlaying` -> `SetForceRefPose(false)` deferred reattach, read-only `Owner.OnAnimPlay`
    preflight + post-write dispatch, and `LayerAbsent("camera animation playback")` for non-looping `CameraAnim`).
 4. **`SkeletalMeshComponent.SetSkeletalMesh` row 9 (`ATTACHED`):** validate and read `ActorComponent.Scene`. When
-   `Scene` is zero/null, `FComponentReattachContext` is a no-op even when `bAttached` is true (leaving `bAttached`,
-   `Scene`, and `Owner` intact and `SpaceBases` empty). When `Scene` is non-zero and (`bAttached` is true or old
-   `SkeletalMesh` is `None`), refuse with `NotYet { LayerAbsent("the render scene") }`. All seven VM loader and
+   `Scene` is zero/null, the scoped component reattach guard is a no-op even when `bAttached` is true (leaving
+   `bAttached`, `Scene`, and `Owner` intact and `SpaceBases` empty). When `Scene` is non-zero and (`bAttached` is true
+   or old `SkeletalMesh` is `None`), refuse with `NotYet { LayerAbsent("the render scene") }`. All seven VM loader and
    `SkelMeshComponentLODInfo` schema guards remain unchanged.
 
 ### Verification status

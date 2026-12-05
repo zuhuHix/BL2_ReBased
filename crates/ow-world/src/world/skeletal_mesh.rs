@@ -26,7 +26,7 @@
 //! **C. The unported paths, in the native's step order** (the note's step in brackets):
 //! 7. [1] `bKeepSpaceBases` with a current mesh and a non-empty `SpaceBases`: `LayerAbsent(`[`BONES_LAYER`]`)`;
 //! 8. [2] a set `PhysicsAssetInstance`: `LayerAbsent(`[`PHYSICS_INSTANCE_LAYER`]`)`;
-//! 9. [5] `FComponentReattachContext` (`NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md` section 4): read `bAttached` and
+//! 9. [5] Scoped component reattach guard (`NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md` section 4): read `bAttached` and
 //!    `ActorComponent.Scene` (a pointer struct). When `Scene` is zero/null, the reattach context is inactive (no-op)
 //!    even when `bAttached` is true. When `Scene` is non-zero and (`bAttached` is true or old `SkeletalMesh` is
 //!    `None`, where `IsValidComponent()` is false), refuse with `LayerAbsent(`[`RENDER_SCENE_LAYER`]`)` ([`ATTACHED`]);
@@ -240,7 +240,7 @@ fn answer(vm: &Vm, component: ObjRef, new_mesh: Option<ObjRef>, keep_space_bases
     if object(space, component, "PhysicsAssetInstance")?.is_some() {
         return Err(NotYet::layer_absent(PHYSICS_INSTANCE, PHYSICS_INSTANCE_LAYER, CHANGE_RECORD).into());
     }
-    // Row 9: FComponentReattachContext (NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md section 4).
+    // Row 9: scoped component reattach guard (NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md section 4).
     // Active only when ActorComponent.Scene is non-zero AND (bAttached || old SkeletalMesh is None).
     // When Scene is zero/null, the reattach context is a native no-op even if bAttached is true.
     let attached = flag(space, component, "bAttached")?;
