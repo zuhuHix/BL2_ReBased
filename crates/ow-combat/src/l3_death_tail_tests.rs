@@ -61,8 +61,10 @@ struct Toy {
     gbx_mind: ClassId,
     willow_mind: ClassId,
     willow_ai_comp: ClassId,
+    ai_def_cls: ClassId,
     world_info_cls: ClassId,
     vec_struct: StructId,
+    ai_tree_data_struct: StructId,
     bal_state_struct: StructId,
     status_entry_struct: StructId,
     tech_death_struct: StructId,
@@ -115,6 +117,19 @@ impl Toy {
             "WillowGame.WillowAIPawn.DamageLocationData",
             vec![("Time", PropKind::Float), ("Location", PropKind::Struct(vec_struct))],
         );
+        let iai_iface = space.classes.define("GearboxFramework.IAIInterface", Some(object), vec![]).unwrap();
+        let _ = space.classes.mark_native(iai_iface);
+        let ai_tree_data_struct = def_st(
+            &mut space,
+            "GearboxFramework.AIComponent.AITreeData",
+            vec![
+                ("AI", PropKind::Interface { class: iai_iface }),
+                ("Resource", obj.clone()),
+                ("NextTimedRun", PropKind::Float),
+                ("NextTimedFail", PropKind::Float),
+                ("Action", obj.clone()),
+            ],
+        );
 
         let mut def_cls = |path: &str, sup: ClassId, fields: Vec<(&str, PropKind)>, native: bool| -> ClassId {
             let props = fields.into_iter().map(|(n, k)| decl(&mut space.names, n, k)).collect();
@@ -130,6 +145,7 @@ impl Toy {
             object,
             vec![
                 ("bDeleteMe", PropKind::Bool),
+                ("bPendingDelete", PropKind::Bool),
                 ("WorldInfo", obj.clone()),
                 ("Location", PropKind::Struct(vec_struct)),
                 ("bNetDirty", PropKind::Bool),
@@ -219,7 +235,12 @@ impl Toy {
             ],
             true,
         );
-        let iai_iface = def_cls("GearboxFramework.IAIInterface", object, vec![], true);
+        let ai_def_cls = def_cls(
+            "GearboxFramework.AIDefinition",
+            object,
+            vec![("NodeList", PropKind::Array(Box::new(PropKind::Struct(ai_tree_data_struct))))],
+            true,
+        );
         let gbx_mind = def_cls(
             "GearboxFramework.GearboxMind",
             actor,
@@ -235,10 +256,12 @@ impl Toy {
             object,
             vec![
                 ("AI", PropKind::Interface { class: iai_iface }),
+                ("bInitialized", PropKind::Bool),
                 ("AIDef", obj.clone()),
                 ("CurrentTarget", obj.clone()),
                 ("CurrentState", PropKind::Struct(current_state_struct)),
                 ("Targets", objs.clone()),
+                ("ResourceData", objs.clone()),
             ],
             true,
         );
@@ -378,8 +401,10 @@ impl Toy {
             gbx_mind,
             willow_mind,
             willow_ai_comp,
+            ai_def_cls,
             world_info_cls,
             vec_struct,
+            ai_tree_data_struct,
             bal_state_struct,
             status_entry_struct,
             tech_death_struct,
@@ -759,42 +784,178 @@ fn ai_set_target_and_clear_state_noop_when_idle_and_refuse_active_changes() {
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // ClearState on idle WillowAIComponent with no self-pointing leader links -> exact no-op, zero writes (both
-    // inherited AIComponent.ClearState and explicit WillowAIComponent.ClearState bindings).
-    let other_comp = t.make(t.willow_ai_comp, "OtherAIComp");
-    t.set(comp, "TargetLeader", Value::Interface(Some(other_comp)));
+    // ClearState on idle WillowAIComponent with non-null CurrentTarget and non-empty Targets:
+    // ClearState never reads or modifies CurrentTarget or Targets (NATIVE_AI_CLEAR_STATE.md §1.2).
+    let mind = t.make(t.willow_mind, "Mind_0");
+    let other_mind = t.make(t.willow_mind, "OtherMind");
+    t.set(comp, "AI", Value::Interface(Some(mind)));
+    t.set(comp, "CurrentTarget", Value::Object(Some(target)));
+    t.set(comp, "Targets", Value::Array(Rc::new(vec![Value::Object(Some(target))])));
+    t.set(comp, "TargetLeader", Value::Interface(Some(other_mind)));
     t.set(comp, "FormationLeader", Value::Interface(None));
     let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(comp, "ClearState", vec![]).unwrap(), Value::None);
     assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
-    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(other_comp)));
+    assert_eq!(t.get(comp, "CurrentTarget"), Value::Object(Some(target)));
+    assert_eq!(t.get(comp, "Targets"), Value::Array(Rc::new(vec![Value::Object(Some(target))])));
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(other_mind)));
 
-    // ClearState on WillowAIComponent with self-pointing TargetLeader / FormationLeader -> NotRead before either
-    // write because NATIVE_AI_AWARENESS.md gates those clears on the component's shutdown state.
+    // ClearState with TargetLeader == comp (NOT this.AI) leaves TargetLeader untouched;
+    // TargetLeader == this.AI clears TargetLeader = None (shutdown-state gate passes on live script calls).
     t.set(comp, "TargetLeader", Value::Interface(Some(comp)));
-    t.set(comp, "FormationLeader", Value::Interface(Some(comp)));
-    let before = t.vm.space.heap.committed_writes();
-    match t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead for self-pointing leader shutdown gate, got {other:?}"),
-    }
-    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on shutdown-gate refusal");
-    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(comp)));
-    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(Some(comp)));
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(comp)), "compared against this.AI, not this");
 
-    // ClearState with non-empty CurrentState refuses NotRead with zero writes.
-    t.set(comp, "TargetLeader", Value::Interface(None));
-    t.set(comp, "FormationLeader", Value::Interface(None));
+    t.set(comp, "TargetLeader", Value::Interface(Some(mind)));
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(None), "TargetLeader == this.AI cleared");
+
+    // FormationLeader == this.AI and TargetLeader == other_mind reproduces the native SetTargetLeader quirk:
+    // clears TargetLeader = None while leaving FormationLeader unchanged.
+    t.set(comp, "TargetLeader", Value::Interface(Some(other_mind)));
+    t.set(comp, "FormationLeader", Value::Interface(Some(mind)));
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(None), "SetTargetLeader(None, false) quirk");
+    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(Some(mind)), "FormationLeader unchanged");
+
+    // Dead FormationLeader (bDeleteMe == true) is pruned to None.
+    t.set(other_mind, "bDeleteMe", Value::Bool(true));
+    t.set(comp, "FormationLeader", Value::Interface(Some(other_mind)));
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(None), "dead FormationLeader pruned");
+
+    // Active CurrentState with bound AI and non-null AIDef refuses NotPorted with zero writes.
+    let aidef = t.make(t.ai_def_cls, "AIDef_Active");
+    t.set(comp, "AIDef", Value::Object(Some(aidef)));
     let state_obj = t.make(t.object, "ActionObj");
     let cs = t.make_struct(t.current_state_struct, &[("State", Value::Object(Some(state_obj)))]);
     t.set(comp, "CurrentState", cs);
     let before = t.vm.space.heap.committed_writes();
     match t.call_method(comp, "ClearState", vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead on ClearState with active CurrentState, got {other:?}"),
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_ACTIVE_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted on ClearState with active CurrentState, got {other:?}"),
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
+}
+
+#[test]
+fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
+    let mut t = Toy::new(ParityMode::Off);
+    let comp = t.make(t.willow_ai_comp, "AIComp_2");
+    let mind = t.make(t.willow_mind, "Mind_2");
+    let action = t.make(t.object, "Action_0");
+    let res = t.make(t.object, "Resource_0");
+    t.set(comp, "AI", Value::Interface(Some(mind)));
+
+    // 1. Shared cooked template AIDef (Origin::Export) with non-null Action in NodeList:
+    // clears AIComponent.AIDef = None WITHOUT mutating the shared template's NodeList!
+    let shared_aidef = t
+        .vm
+        .space
+        .alloc(t.ai_def_cls, "SharedAIDef", None, Origin::Export { package: 0, index: 1 })
+        .unwrap();
+    let shared_node = t.make_struct(
+        t.ai_tree_data_struct,
+        &[
+            ("AI", Value::Interface(None)),
+            ("Resource", Value::Object(None)),
+            ("NextTimedRun", Value::Float(0.0)),
+            ("NextTimedFail", Value::Float(0.0)),
+            ("Action", Value::Object(Some(action))),
+        ],
+    );
+    t.set(shared_aidef, "NodeList", Value::Array(Rc::new(vec![shared_node.clone()])));
+    t.set(comp, "AIDef", Value::Object(Some(shared_aidef)));
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(None), "AIDef cleared");
+    assert_eq!(
+        t.get(shared_aidef, "NodeList"),
+        Value::Array(Rc::new(vec![shared_node])),
+        "shared template NodeList untouched"
+    );
+
+    // 2. Runtime AIDef with already-zeroed NodeList: clears AIDef = None without rewriting NodeList.
+    let zero_aidef = t.make(t.ai_def_cls, "ZeroAIDef");
+    let zero_node = t.make_struct(
+        t.ai_tree_data_struct,
+        &[
+            ("AI", Value::Interface(None)),
+            ("Resource", Value::Object(None)),
+            ("NextTimedRun", Value::Float(0.0)),
+            ("NextTimedFail", Value::Float(0.0)),
+            ("Action", Value::Object(None)),
+        ],
+    );
+    t.set(zero_aidef, "NodeList", Value::Array(Rc::new(vec![zero_node.clone()])));
+    t.set(comp, "AIDef", Value::Object(Some(zero_aidef)));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call(AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
+    assert_eq!(t.vm.space.heap.committed_writes(), before + 1, "only AIDef = None written");
+
+    // 3. Runtime AIDef with active NodeList runtime fields (AI, Action, NextTimedRun, NextTimedFail):
+    // resets all four fields on NodeList and clears AIDef = None.
+    let rt_aidef = t.make(t.ai_def_cls, "RuntimeAIDef");
+    let dirty_node = t.make_struct(
+        t.ai_tree_data_struct,
+        &[
+            ("AI", Value::Interface(Some(mind))),
+            ("Resource", Value::Object(Some(res))),
+            ("NextTimedRun", Value::Float(3.5)),
+            ("NextTimedFail", Value::Float(1.25)),
+            ("Action", Value::Object(Some(action))),
+        ],
+    );
+    t.set(rt_aidef, "NodeList", Value::Array(Rc::new(vec![dirty_node])));
+    t.set(comp, "AIDef", Value::Object(Some(rt_aidef)));
+    // Non-empty ResourceData with non-null Resource -> NotPorted write-free!
+    t.set(comp, "ResourceData", Value::Array(Rc::new(vec![Value::Object(Some(res))])));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_RESOURCE_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted on active ResourceData, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    // With empty ResourceData -> resets NodeList fields (preserving Resource) and clears AIDef = None.
+    t.set(comp, "ResourceData", Value::Array(Rc::new(vec![])));
+    assert_eq!(t.call(AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
+    let expected_node = t.make_struct(
+        t.ai_tree_data_struct,
+        &[
+            ("AI", Value::Interface(None)),
+            ("Resource", Value::Object(Some(res))),
+            ("NextTimedRun", Value::Float(0.0)),
+            ("NextTimedFail", Value::Float(0.0)),
+            ("Action", Value::Object(None)),
+        ],
+    );
+    assert_eq!(t.get(rt_aidef, "NodeList"), Value::Array(Rc::new(vec![expected_node])));
+
+    // 4. Unloaded AIDef handle: bInitialized == false clears AIDef without loading; bInitialized == true -> NotRead.
+    let unloaded_aidef = t
+        .vm
+        .space
+        .alloc_stand_in(t.ai_def_cls, "UnloadedAIDef", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    t.set(comp, "AIDef", Value::Object(Some(unloaded_aidef)));
+    t.set(comp, "bInitialized", Value::Bool(true));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on initialized unloaded AIDef, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    t.set(comp, "bInitialized", Value::Bool(false));
+    assert_eq!(t.call(AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
 }
 
 /// Review r1 (#847) Finding 2: `ActivateEventRule` verifies `IAIInterface` implementation read-only before refusing
@@ -1503,9 +1664,9 @@ fn play_hard_flinch_early_exits_and_refuses_live_flinch() {
     let mut t = Toy::new(ParityMode::Off);
     let ai = t.make(t.ai_pawn, "Skag_1");
     let body = t.make(t.body_cls, "Body_1");
-    let ctrl = t.make(t.object, "Ctrl_1");
-    let mind = t.make(t.willow_mind, "Mind_1");
     let sm = t.make(t.object, "SMComp_1");
+    let mind = t.make(t.willow_mind, "Mind_1");
+    let ai_comp = t.make(t.willow_ai_comp, "AIComp_1");
     let hit = t.make_struct(t.vec_struct, &[("X", Value::Float(0.0)), ("Y", Value::Float(0.0)), ("Z", Value::Float(0.0))]);
     let args = || vec![hit.clone(), Value::Object(None), Value::Object(None)];
 
@@ -1514,26 +1675,26 @@ fn play_hard_flinch_early_exits_and_refuses_live_flinch() {
     assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // Gate 2: Controller == None -> no-op.
+    // Gate 2: SMComponent == None -> no-op.
     t.set(ai, "BodyClass", Value::Object(Some(body)));
     let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
     // Gate 3: MyWillowMind == None -> no-op.
-    t.set(ai, "Controller", Value::Object(Some(ctrl)));
+    t.set(ai, "SMComponent", Value::Object(Some(sm)));
     let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // Gate 4: SMComponent == None -> no-op.
+    // Gate 4: MyWillowMind.AIComponent == None -> no-op.
     t.set(ai, "MyWillowMind", Value::Object(Some(mind)));
     let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
     // Gate 5: bIsDead == true or bDeleteMe == true -> no-op.
-    t.set(ai, "SMComponent", Value::Object(Some(sm)));
+    t.set(mind, "AIComponent", Value::Object(Some(ai_comp)));
     t.set(ai, "bIsDead", Value::Bool(true));
     let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
@@ -1557,7 +1718,7 @@ fn play_hard_flinch_early_exits_and_refuses_live_flinch() {
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // Unloaded MyWillowMind on live pawn -> typed NotRead (not resident), write-free.
+    // Unloaded MyWillowMind -> typed NotRead (not resident), write-free.
     let unloaded_mind = t
         .vm
         .space

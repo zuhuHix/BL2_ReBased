@@ -28,10 +28,15 @@ pub const RECORD_TECH_DEATH: &str = "NATIVE_STAGE15_ARM_AND_TECH_DEATH.md (secti
 pub const RECORD_AI_MELEE: &str = "NATIVE_AI_MELEE.md";
 /// Record for `WillowAIComponent.ClearState`.
 pub const RECORD_AI_AWARENESS: &str = "NATIVE_AI_AWARENESS.md";
+/// Record for `AIComponent.ClearState` and `WillowAIComponent.ClearState` (`#913` §1).
+pub const RECORD_AI_CLEAR_STATE: &str = "docs/verification/NATIVE_AI_CLEAR_STATE.md";
 /// Record for `WillowAIPawn.AddHitLocation` and `WillowAIPawn.PlayHardFlinch`.
 pub const RECORD_ADD_HIT_LOC: &str = "docs/verification/NATIVE_ADD_HIT_LOCATION.md";
 pub const PLAY_HARD_FLINCH_NOT_READ: &str =
     "WillowAIPawn.PlayHardFlinch: live hard-flinch animation selection and special move";
+pub const CLEAR_STATE_ACTIVE_NOT_PORTED: &str =
+    "AIComponent.ClearState: active CurrentState ActionSequence teardown requires the AI tree runtime layer";
+pub const CLEAR_STATE_RESOURCE_NOT_PORTED: &str = "AIComponent.ClearState: active AIResource release";
 
 /// Native paths bound by this module (Off only).
 pub const IS_CHARMED: &str = "WillowGame.WillowPawn.IsCharmed";
@@ -644,76 +649,245 @@ fn ai_set_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     .into())
 }
 
+fn is_resident(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
+    let entry = vm.space.heap.get(obj)?;
+    let short_slots = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    Ok(!(short_slots || vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj)))
+}
+
+fn null_for_ref_kind(kind: &PropKind) -> Value {
+    match kind {
+        PropKind::Interface { .. } => Value::Interface(None),
+        _ => Value::Object(None),
+    }
+}
+
+fn current_state_is_set(v: &Value) -> bool {
+    match v {
+        Value::None | Value::Object(None) | Value::Interface(None) => false,
+        Value::Object(Some(_)) | Value::Interface(Some(_)) => true,
+        Value::Struct(s) => s.fields.iter().any(|f| {
+            !matches!(
+                f,
+                Value::None
+                    | Value::Bool(false)
+                    | Value::Byte(0)
+                    | Value::Int(0)
+                    | Value::Float(0.0)
+                    | Value::Object(None)
+                    | Value::Interface(None)
+            )
+        }),
+        _ => true,
+    }
+}
+
+fn read_opt_bool_if_declared(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(false);
+    }
+    Ok(read_bool(vm, obj, name, what)?.1)
+}
+
 fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowAIComponent.ClearState";
+    const WHAT: &str = "AIComponent.ClearState";
     let me = this(c, WHAT)?;
-    require_resident(c.vm, me, "receiver", WHAT, RECORD_AI_AWARENESS)?;
-    let (_, ai_def) = read_obj(c.vm, me, "AIDef", WHAT)?;
-    let (_, current_target) = read_obj(c.vm, me, "CurrentTarget", WHAT)?;
+    require_resident(c.vm, me, "receiver", WHAT, RECORD_AI_CLEAR_STATE)?;
+
     let class = c.vm.space.heap.get(me)?.class;
-
-    let has_active_state = if let Some(prop) = c.vm.space.prop(class, "CurrentState") {
-        let decl = c
-            .vm
-            .space
-            .classes
-            .decl(prop)
-            .ok_or_else(|| script_err(WHAT, "CurrentState has no declaration"))?;
-        if decl.array_dim != 1 {
-            return Err(script_err(WHAT, "CurrentState: expected scalar"));
-        }
-        match c.vm.space.read(me, PropAddr::scalar(prop))? {
-            Value::Object(o) => o.is_some(),
-            Value::None => false,
-            Value::Struct(s) => s
-                .fields
-                .iter()
-                .any(|f| matches!(f, Value::Object(Some(_)) | Value::Interface(Some(_)))),
-            other => {
-                return Err(script_err(
-                    WHAT,
-                    format!("CurrentState: unexpected kind {}", other.kind_name()),
-                ));
-            }
-        }
+    let this_ai = if c.vm.space.prop(class, "AI").is_some() {
+        read_obj_or_iface(c.vm, me, "AI", WHAT)?.1
+    } else {
+        None
+    };
+    let (p_aidef, aidef_opt) = read_obj(c.vm, me, "AIDef", WHAT)?;
+    let initialized = read_opt_bool_if_declared(c.vm, me, "bInitialized", WHAT)?;
+    let has_current_state = if c.vm.space.prop(class, "CurrentState").is_some() {
+        let (prop, _) = scalar_prop(c.vm, me, "CurrentState", WHAT)?;
+        current_state_is_set(c.vm.space.read(me, PropAddr::scalar(prop))?)
     } else {
         false
     };
-    let has_targets = if c.vm.space.prop(class, "Targets").is_some() {
-        !read_array(c.vm, me, "Targets", WHAT)?.is_empty()
+    let resource_data_empty = if c.vm.space.prop(class, "ResourceData").is_some() {
+        read_array(c.vm, me, "ResourceData", WHAT)?.is_empty()
     } else {
-        false
+        true
     };
 
-    if ai_def.is_some() || current_target.is_some() || has_active_state || has_targets {
-        return Err(NotYet::not_read(
-            "AIComponent.ClearState: active AI state/target/tree teardown",
-            RECORD_AI_AWARENESS,
-        )
-        .into());
+    // Step 1 (`NATIVE_AI_CLEAR_STATE.md` §1.2 & §1.5): active CurrentState with bound AI and non-null AIDef.
+    if has_current_state && this_ai.is_some() && aidef_opt.is_some() {
+        return Err(NotYet::not_ported(CLEAR_STATE_ACTIVE_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
     }
 
-    // WillowAIComponent tail (NATIVE_AI_AWARENESS.md "Leaders, forced target, formations"): clearing self-pointing
-    // TargetLeader / FormationLeader links is gated on the component's shutdown state ("unless the object is flagged
-    // in a shutdown style way"). That shutdown flag is not decoded/modelled yet, so if either link points at `me`,
-    // refuse with NotRead before either write; when neither points at `me`, no write occurs in either state.
-    if is_a_loaded(c.vm, me, "WillowGame.WillowAIComponent")? {
-        let mut needs_self_clear = false;
-        for field_name in ["TargetLeader", "FormationLeader"] {
-            if c.vm.space.prop(class, field_name).is_some() {
-                let (_, cur) = read_obj_or_iface(c.vm, me, field_name, WHAT)?;
-                if cur == Some(me) {
-                    needs_self_clear = true;
+    // Step 2 (`AIDef` resource release, `AIDef.Reset()`, and `AIComponent.AIDef = None`).
+    let mut node_list_write: Option<(ObjRef, PropId, Value)> = None;
+    let mut clear_aidef = false;
+    if let Some(aidef) = aidef_opt {
+        if !is_resident(c.vm, aidef)? {
+            if initialized || has_current_state || !resource_data_empty {
+                return Err(NotYet::not_read(
+                    format!("{WHAT}: AIDef is not resident (a load is a write)"),
+                    RECORD_AI_CLEAR_STATE,
+                )
+                .into());
+            }
+            clear_aidef = true;
+        } else {
+            let aidef_entry = c.vm.space.heap.get(aidef)?;
+            let aidef_class = aidef_entry.class;
+            let is_shared_template = matches!(
+                aidef_entry.origin,
+                ow_object::heap::Origin::Export { .. } | ow_object::heap::Origin::Default { .. }
+            );
+            if c.vm.space.prop(aidef_class, "NodeList").is_some() {
+                let (p_nodes, nodes_kind) = scalar_prop(c.vm, aidef, "NodeList", WHAT)?;
+                if !matches!(nodes_kind, PropKind::Array(_)) {
+                    return Err(script_err(WHAT, "AIDef.NodeList: expected dynamic array property"));
+                }
+                let nodes = c
+                    .vm
+                    .space
+                    .read(aidef, PropAddr::scalar(p_nodes))?
+                    .elements()
+                    .ok_or_else(|| script_err(WHAT, "AIDef.NodeList: expected array"))?
+                    .to_vec();
+
+                let mut any_resource = false;
+                let mut any_runtime_node_state = false;
+                let mut reset_nodes = Vec::with_capacity(nodes.len());
+
+                for node in &nodes {
+                    let s = node
+                        .as_struct()
+                        .ok_or_else(|| script_err(WHAT, "AIDef.NodeList entry: expected AITreeData struct"))?;
+                    let mut fields = s.fields.clone();
+
+                    // Check `Resource` (if declared on AITreeData).
+                    if let Ok((f_res, _)) = struct_field_index(c.vm, node, "Resource", WHAT)
+                        && matches!(s.fields[f_res], Value::Object(Some(_)))
+                    {
+                        any_resource = true;
+                    }
+
+                    // Check and build reset for `AI`, `Action`, `NextTimedRun`, `NextTimedFail`.
+                    if let Ok((f_ai, k_ai)) = struct_field_index(c.vm, node, "AI", WHAT)
+                        && matches!(s.fields[f_ai], Value::Interface(Some(_)) | Value::Object(Some(_)))
+                    {
+                        any_runtime_node_state = true;
+                        fields[f_ai] = null_for_ref_kind(&k_ai);
+                    }
+                    if let Ok((f_act, k_act)) = struct_field_index(c.vm, node, "Action", WHAT)
+                        && matches!(s.fields[f_act], Value::Object(Some(_)) | Value::Interface(Some(_)))
+                    {
+                        any_runtime_node_state = true;
+                        fields[f_act] = null_for_ref_kind(&k_act);
+                    }
+                    if let Ok((f_run, _)) = struct_field_index(c.vm, node, "NextTimedRun", WHAT)
+                        && matches!(s.fields[f_run], Value::Float(f) if f != 0.0)
+                    {
+                        any_runtime_node_state = true;
+                        fields[f_run] = Value::Float(0.0);
+                    }
+                    if let Ok((f_fail, _)) = struct_field_index(c.vm, node, "NextTimedFail", WHAT)
+                        && matches!(s.fields[f_fail], Value::Float(f) if f != 0.0)
+                    {
+                        any_runtime_node_state = true;
+                        fields[f_fail] = Value::Float(0.0);
+                    }
+                    reset_nodes.push(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })));
+                }
+
+                // Step 2a: non-null Resource with bound AI and non-empty ResourceData -> NotPorted.
+                if this_ai.is_some() && any_resource && !resource_data_empty {
+                    return Err(NotYet::not_ported(CLEAR_STATE_RESOURCE_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
+                }
+
+                // Step 2b: reset NodeList ONLY on a per-component runtime instance (never mutate a shared cooked
+                // template `Origin::Export` / `Origin::Default` when `InitAI` never cloned it).
+                if any_runtime_node_state && !is_shared_template {
+                    node_list_write = Some((aidef, p_nodes, Value::Array(Rc::new(reset_nodes))));
                 }
             }
+            clear_aidef = true;
         }
-        if needs_self_clear {
-            return Err(NotYet::not_read(
-                "WillowAIComponent.ClearState: shutdown-state gate for clearing self-pointing TargetLeader/FormationLeader",
-                RECORD_AI_AWARENESS,
-            )
-            .into());
+    }
+
+    // Step 3 (`WillowAIComponent.ClearState`, §1.3 & §1.5): shutdown-state gate always passes on live script calls;
+    // compare TargetLeader and FormationLeader against `this.AI` (NOT `this`), prune dead FormationLeader, and clear
+    // TargetLeader = None when either matches `this.AI` (reproducing the verified native SetTargetLeader quirk).
+    let mut clear_target_leader: Option<(PropId, Value)> = None;
+    let mut clear_formation_leader: Option<(PropId, Value)> = None;
+    if is_a_loaded(c.vm, me, "WillowGame.WillowAIComponent")? {
+        let target_info = if c.vm.space.prop(class, "TargetLeader").is_some() {
+            let (p, k) = scalar_prop(c.vm, me, "TargetLeader", WHAT)?;
+            let (_, cur) = read_obj_or_iface(c.vm, me, "TargetLeader", WHAT)?;
+            Some((p, k, cur))
+        } else {
+            None
+        };
+        let formation_info = if c.vm.space.prop(class, "FormationLeader").is_some() {
+            let (p, k) = scalar_prop(c.vm, me, "FormationLeader", WHAT)?;
+            let (_, cur) = read_obj_or_iface(c.vm, me, "FormationLeader", WHAT)?;
+            Some((p, k, cur))
+        } else {
+            None
+        };
+
+        let mut want_clear_target = false;
+        if let Some((_, _, cur_target)) = &target_info
+            && this_ai.is_some()
+            && *cur_target == this_ai
+        {
+            want_clear_target = true;
         }
+        if let Some((p_form, k_form, Some(fl))) = &formation_info {
+            require_resident(c.vm, *fl, "FormationLeader", WHAT, RECORD_AI_CLEAR_STATE)?;
+            let dead = c.vm.space.heap.get(*fl)?.destroyed
+                || read_opt_bool_if_declared(c.vm, *fl, "bDeleteMe", WHAT)?
+                || read_opt_bool_if_declared(c.vm, *fl, "bPendingDelete", WHAT)?;
+            if dead {
+                clear_formation_leader = Some((*p_form, null_for_ref_kind(k_form)));
+            } else if this_ai.is_some() && Some(*fl) == this_ai {
+                // Verified native quirk (§1.3): FormationLeader == this.AI calls SetTargetLeader(None, false).
+                want_clear_target = true;
+            }
+        }
+        if want_clear_target && let Some((p_tgt, k_tgt, _)) = target_info {
+            clear_target_leader = Some((p_tgt, null_for_ref_kind(&k_tgt)));
+        }
+    }
+
+    // Write-free preflight dry-run of every planned write before committing anything.
+    if let Some((aidef, p_nodes, ref val)) = node_list_write {
+        check_write(c.vm, aidef, p_nodes, val, WHAT)?;
+    }
+    if clear_aidef {
+        check_write(c.vm, me, p_aidef, &Value::Object(None), WHAT)?;
+    }
+    if let Some((p_form, ref val)) = clear_formation_leader {
+        check_write(c.vm, me, p_form, val, WHAT)?;
+    }
+    if let Some((p_tgt, ref val)) = clear_target_leader {
+        check_write(c.vm, me, p_tgt, val, WHAT)?;
+    }
+
+    // Commit in §1.2 -> §1.3 order.
+    if let Some((aidef, p_nodes, val)) = node_list_write {
+        c.vm.space.write(aidef, PropAddr::scalar(p_nodes), val)?;
+    }
+    if clear_aidef {
+        c.vm.space.write(me, PropAddr::scalar(p_aidef), Value::Object(None))?;
+    }
+    if let Some((p_form, val)) = clear_formation_leader {
+        c.vm.space.write(me, PropAddr::scalar(p_form), val)?;
+    }
+    if let Some((p_tgt, val)) = clear_target_leader {
+        c.vm.space.write(me, PropAddr::scalar(p_tgt), val)?;
     }
     Ok(Value::None)
 }
@@ -898,22 +1072,27 @@ fn play_hard_flinch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c, WHAT)?;
     require_resident(c.vm, me, "receiver", WHAT, RECORD_ADD_HIT_LOC)?;
 
-    // Early-exit gates (`NATIVE_ADD_HIT_LOCATION.md` §2.1; cooked `GearboxPawn.SMComponent` verified in
-    // `GearboxFramework.upk`, as `WillowMind` / `GearboxMind` declare no `SpecialMoveComponent` property).
+    // Early-exit gates in exact `#905` (`e251d6a11`) §2.1 order:
+    // 1. BodyClass == None
+    // 2. SMComponent == None (`GearboxPawn.SMComponent` on receiver)
+    // 3. MyWillowMind == None
+    // 4. MyWillowMind.AIComponent == None (`GearboxMind.AIComponent`)
+    // 5. IsDead() (`bDeleteMe || bIsDead`)
     let (_, body_class) = read_obj(c.vm, me, "BodyClass", WHAT)?;
     if body_class.is_none() {
         return Ok(Value::None);
     }
-    let (_, controller) = read_obj(c.vm, me, "Controller", WHAT)?;
-    if controller.is_none() {
+    let (_, sm_comp) = read_obj(c.vm, me, "SMComponent", WHAT)?;
+    if sm_comp.is_none() {
         return Ok(Value::None);
     }
     let (_, mind_opt) = read_obj(c.vm, me, "MyWillowMind", WHAT)?;
     let Some(mind) = mind_opt else {
         return Ok(Value::None);
     };
-    let (_, sm_comp) = read_obj(c.vm, me, "SMComponent", WHAT)?;
-    if sm_comp.is_none() {
+    require_resident(c.vm, mind, "MyWillowMind", WHAT, RECORD_ADD_HIT_LOC)?;
+    let (_, ai_comp) = read_obj(c.vm, mind, "AIComponent", WHAT)?;
+    if ai_comp.is_none() {
         return Ok(Value::None);
     }
     let (_, delete_me) = read_bool(c.vm, me, "bDeleteMe", WHAT)?;
@@ -921,7 +1100,6 @@ fn play_hard_flinch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if delete_me || is_dead {
         return Ok(Value::None);
     }
-    require_resident(c.vm, mind, "MyWillowMind", WHAT, RECORD_ADD_HIT_LOC)?;
     Err(NotYet::not_read(PLAY_HARD_FLINCH_NOT_READ, RECORD_ADD_HIT_LOC).into())
 }
 
