@@ -38,7 +38,7 @@ use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::RECORD;
+use super::{GAPS_RECORD, RECORD};
 use crate::actors::{self, NET_MODE_CLIENT, SpawnRequest, after_writes, call_with_zeros};
 use crate::world::World;
 use crate::world::online::EngineObject;
@@ -345,12 +345,23 @@ fn has_listen_option(options: &str) -> bool {
     })
 }
 
+/// Returns `NotRead` when `o` is unloaded, failed to load, or lacks its class's slot buffer (a load is a write).
+pub(crate) fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+        return Err(NotYet::not_read(format!("{what}: object is not loaded (a load is a write)"), GAPS_RECORD).into());
+    }
+    Ok(())
+}
+
 /// Returns `true` when an [`EngineObject`] is registered, declares `Client`, and its `Client` is `None`.
 fn engine_client_is_none(vm: &Vm) -> Result<bool, VmError> {
     let Some(svc) = vm.service::<EngineObject>() else {
         return Ok(false);
     };
     let engine = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+    require_resident(vm, engine, "UWorld.SetGameInfo (EngineObject)")?;
     let class = vm.space.heap.get(engine)?.class;
     if vm.space.prop(class, "Client").is_none() {
         return Ok(false);
@@ -397,6 +408,12 @@ impl WriteMark {
     pub fn mark(&self, vm: &Vm, e: VmError) -> VmError {
         if self.moved(vm) { after_writes(e) } else { e }
     }
+
+    /// Like [`Self::mark`], also counting lazy class/code loads (`!self.still(vm)`) so every post-mutation failure
+    /// across map-load entry points is marked `after_partial_writes`.
+    pub fn mark_all(&self, vm: &Vm, e: VmError) -> VmError {
+        if !self.still(vm) { after_writes(e) } else { e }
+    }
 }
 
 fn world_info(world: &World) -> Result<ObjRef, VmError> {
@@ -437,6 +454,7 @@ fn preflight(world: &World, opts: &GameInfoOptions<'_>) -> Result<Preflight, VmE
         .into());
     }
     let info = world_info(world)?;
+    require_resident(vm, info, "UWorld.SetGameInfo (WorldInfo)")?;
     let space = &vm.space;
     let game_prop = actors::prop_of(space, info, "Game")?;
     let game_slot_class = match space.classes.decl(game_prop).map(|d| &d.kind) {
@@ -488,7 +506,7 @@ pub fn spawn_game_info_with(world: &mut World, opts: &GameInfoOptions<'_>) -> Re
     let vm = &mut world.vm;
     let mark = WriteMark::now(vm);
     resolve_and_spawn(vm, &mark, info, game_slot_class, default_game_type, is_server, opts)
-        .map_err(|e| if wrote(vm, &mark) { after_writes(e) } else { e })
+        .map_err(|e| mark.mark_all(vm, e))
 }
 
 fn wrote(vm: &Vm, mark: &WriteMark) -> bool {

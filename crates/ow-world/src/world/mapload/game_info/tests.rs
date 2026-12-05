@@ -500,6 +500,92 @@ fn the_map_route_spawns_the_game_info_then_brings_the_map_up() {
     });
 }
 
+/// Pre-Sol audit (#924): non-resident `EngineObject` and `LocalPlayer` refuse write-free with `NotRead` across
+/// `spawn_game_info`, `bring_up_for_play`, `bring_up_map_for_play` (before `spawn_game_info` mutates the world),
+/// and `spawn_play_actor`, with zero native shadows.
+#[test]
+fn non_resident_engine_and_player_refuse_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::PropertyDecl;
+    use crate::world::mapload::bringup::bring_up_for_play;
+    use crate::world::mapload::player::{NetIdAnswer, PlayActorInput, spawn_play_actor};
+
+    run(|| {
+        let mut f = fx_in(false, ParityMode::Off);
+        load_everywhere(&mut f);
+        let obj = f.class("Object");
+        let eng_cls = f
+            .w
+            .vm
+            .space
+            .classes
+            .define(
+                "Engine.GameEngine",
+                Some(obj),
+                vec![
+                    PropertyDecl::new(f.w.vm.space.names.intern("Client"), PropKind::Object { class: obj }),
+                    PropertyDecl::new(f.w.vm.space.names.intern("PhysXLevel"), PropKind::Int),
+                    PropertyDecl::new(f.w.vm.space.names.intern("PendingLevelPlayerControllerClassName"), PropKind::Str),
+                ],
+            )
+            .unwrap();
+        let short_eng = f.w.vm.space.alloc_stand_in(eng_cls, "ShortEng", Origin::Default { class: eng_cls }).unwrap();
+        f.w.vm.add_service(EngineObject(short_eng)).unwrap();
+
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(spawn_game_info(&mut f.w, &PROBE).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "spawn_game_info write-free on unloaded EngineObject");
+
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(bring_up_for_play(&mut f.w, EVERY).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "bring_up_for_play write-free on unloaded EngineObject");
+
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(bring_up_map_for_play(&mut f.w, &PROBE, EVERY).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "bring_up_map_for_play write-free before GameInfo spawn");
+        assert_eq!(game_of(&f), Value::Object(None));
+
+        // Unloaded LocalPlayer refuses write-free in spawn_play_actor (both server and client modes).
+        let lp_cls = f
+            .w
+            .vm
+            .space
+            .classes
+            .define(
+                "Engine.LocalPlayer",
+                Some(obj),
+                vec![PropertyDecl::new(f.w.vm.space.names.intern("Actor"), PropKind::Object { class: obj })],
+            )
+            .unwrap();
+        let short_lp = f.w.vm.space.alloc_stand_in(lp_cls, "ShortLP", Origin::Default { class: lp_cls }).unwrap();
+        let players = [short_lp];
+        let input = PlayActorInput {
+            url: "Map_P",
+            game_players: &players,
+            net_id: NetIdAnswer::Empty,
+            remote_role: Some(1),
+        };
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(spawn_play_actor(&mut f.w, short_lp, &input).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "spawn_play_actor write-free on unloaded LocalPlayer");
+
+        // Resident LocalPlayer + NM_Client + unloaded EngineObject refuses write-free in preflight before find_class.
+        let lp = f.w.vm.space.alloc(lp_cls, "LP0", None, Origin::Runtime).unwrap();
+        actors::set_field(&mut f.w.vm.space, f.wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
+        let players = [lp];
+        let input = PlayActorInput {
+            url: "Map_P",
+            game_players: &players,
+            net_id: NetIdAnswer::Empty,
+            remote_role: Some(1),
+        };
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(spawn_play_actor(&mut f.w, lp, &input).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "NM_Client spawn_play_actor write-free on unloaded EngineObject");
+        assert!(f.w.vm.native_shadows().is_empty(), "zero native shadows");
+    });
+}
+
 // ------------------------------------------------------------------------------------------ installed
 
 /// Sanctuary on the installed game (`OW_BL2_ROOT`) in Off through the map route: the map load, the game info routine

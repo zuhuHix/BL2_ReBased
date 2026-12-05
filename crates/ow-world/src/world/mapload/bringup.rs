@@ -32,7 +32,7 @@
 //! `GameSequences`, `ULevel::SortActorList`, component/volume/registration layers, and `ULevel` binary tail nav-list
 //! loader) are reported as typed `NotYet { LayerAbsent }` in [`BringUp::pending`] and [`MapBringUp::pending`].
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -40,7 +40,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use super::{GAPS_RECORD, RECORD};
-use super::game_info::WriteMark;
+use super::game_info::{WriteMark, require_resident};
 use crate::actors::{self, NET_MODE_CLIENT, is_destroyed, send_event};
 use crate::world::World;
 use crate::world::online::EngineObject;
@@ -78,6 +78,7 @@ pub fn begin_play_reach(world: &World) -> Result<BeginPlayReach, VmError> {
     let vm = &world.vm;
     let mut reach = BeginPlayReach { actors: list.len(), ..BeginPlayReach::default() };
     for &o in &list {
+        require_resident(vm, o, "begin_play_reach (Actor)")?;
         if actors::flag(&vm.space, o, "bScriptInitialized")? {
             reach.script_initialized += 1;
         } else if routes(vm, o)? {
@@ -87,6 +88,7 @@ pub fn begin_play_reach(world: &World) -> Result<BeginPlayReach, VmError> {
         }
     }
     if let Some(info) = world_info_of(world)? {
+        require_resident(vm, info, "begin_play_reach (WorldInfo)")?;
         let class = vm.space.heap.get(info)?.class;
         if vm.space.prop(class, "bBegunPlay").is_some() {
             reach.world_info_begun_play = Some(actors::flag(&vm.space, info, "bBegunPlay")?);
@@ -114,6 +116,7 @@ pub fn game_info(world: &World) -> Result<Option<ObjRef>, VmError> {
         )
         .into());
     };
+    require_resident(&world.vm, info, "WorldInfo.Game")?;
     match actors::field(&world.vm.space, info, "Game")? {
         Value::Object(game) => Ok(game),
         other => Err(VmError::Script {
@@ -240,6 +243,7 @@ fn world_physx_level(vm: &Vm) -> Result<i32, VmError> {
         return Ok(HARNESS_PHYSX_LEVEL);
     };
     let engine = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+    require_resident(vm, engine, "bring_up_for_play (EngineObject)")?;
     let class = vm.space.heap.get(engine)?.class;
     let Some(prop) = vm.space.prop(class, "PhysXLevel") else {
         return Ok(HARNESS_PHYSX_LEVEL);
@@ -317,6 +321,8 @@ fn init_actor(
                 return Ok(InitOutcome::Destroyed);
             }
         } else {
+            actors::flag(&vm.space, o, "bHidden")?;
+            actors::byte(&vm.space, o, "CollisionType")?;
             actors::set_field(&mut vm.space, o, "bHidden", Value::Bool(true))?;
             actors::set_field(&mut vm.space, o, "CollisionType", Value::Byte(COLLIDE_NO_COLLISION))?;
         }
@@ -326,6 +332,8 @@ fn init_actor(
     if actors::flag(&vm.space, o, "bDeleteMe")? {
         return Ok(InitOutcome::Skipped);
     }
+    actors::float(&vm.space, o, "LastRenderTime")?;
+    actors::prop_of(&vm.space, o, "Touching")?;
     actors::set_field(&mut vm.space, o, "LastRenderTime", Value::Float(f32::MIN))?;
     actors::set_field(&mut vm.space, o, "Touching", Value::array(Vec::new()))?;
     Ok(InitOutcome::Initialized)
@@ -340,8 +348,16 @@ fn base_search() -> VmError {
     .into()
 }
 
-/// Brings `world`'s loaded map up for play (`NATIVE_MAPLOAD_GAPS.md` section 3, UNVERIFIED in game).
-pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<BringUp, VmError> {
+struct BringUpPreflight {
+    reach: BeginPlayReach,
+    game: Option<ObjRef>,
+    info: ObjRef,
+    begun: bool,
+    client: bool,
+    physx_level: i32,
+}
+
+fn preflight_bring_up(world: &World, options: BringUpOptions) -> Result<BringUpPreflight, VmError> {
     let reach = begin_play_reach(world)?;
     let game = game_info(world)?;
     let info = world_info_of(world)?.ok_or_else(|| VmError::Script {
@@ -359,12 +375,19 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
         }
     }
     let physx_level = world_physx_level(&world.vm)?;
+    Ok(BringUpPreflight { reach, game, info, begun, client, physx_level })
+}
+
+/// Brings `world`'s loaded map up for play (`NATIVE_MAPLOAD_GAPS.md` section 3, UNVERIFIED in game).
+pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<BringUp, VmError> {
+    let BringUpPreflight { reach, game, info, begun, client, physx_level } = preflight_bring_up(world, options)?;
     let skip_static = options.mode == RouteMode::SkipStatic;
     let mut out = BringUp { game, reach, routed: Routed::default(), failures: Vec::new(), pending: pending() };
+    let mark = WriteMark::now(&world.vm);
     let vm = &mut world.vm;
     if options.reset_time {
         for name in TIME_FIELDS {
-            actors::set_field(&mut vm.space, info, name, Value::Float(0.0))?;
+            actors::set_field(&mut vm.space, info, name, Value::Float(0.0)).map_err(|e| mark.mark_all(vm, e))?;
         }
     }
     if begun {
@@ -372,7 +395,7 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
     }
     let list = {
         let a = world.actors();
-        let a = a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        let a = a.try_borrow().map_err(|_| mark.mark_all(&world.vm, VmError::ServiceBorrowed("Actors")))?;
         a.list().to_vec()
     };
     let vm = &mut world.vm;
@@ -384,19 +407,23 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
             Ok(InitOutcome::Skipped) => {}
             Ok(InitOutcome::Destroyed) => stopped.push(o),
             Err(e) => {
-                out.failures.push(failure(vm, "init_pass", o, &e));
+                out.failures.push(failure(vm, "init_pass", o, &mark.mark_all(vm, e)));
                 stopped.push(o);
             }
         }
     }
-    actors::set_field(&mut vm.space, info, "bBegunPlay", Value::Bool(true))?;
-    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(true))?;
-    world.actors().try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("Actors"))?.begin_play();
+    actors::set_field(&mut vm.space, info, "bBegunPlay", Value::Bool(true)).map_err(|e| mark.mark_all(vm, e))?;
+    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(true)).map_err(|e| mark.mark_all(vm, e))?;
+    world
+        .actors()
+        .try_borrow_mut()
+        .map_err(|_| mark.mark_all(&world.vm, VmError::ServiceBorrowed("Actors")))?
+        .begin_play();
     let vm = &mut world.vm;
-    let routed = route(vm, game, &list, skip_static, &mut stopped, &mut out);
+    let routed = route(vm, &mark, game, &list, skip_static, &mut stopped, &mut out);
     // bStartup is cleared on the error path too: it is set only while begin play is routed.
-    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(false))?;
-    routed?;
+    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(false)).map_err(|e| mark.mark_all(vm, e))?;
+    routed.map_err(|e| mark.mark_all(vm, e))?;
     Ok(out)
 }
 
@@ -428,9 +455,18 @@ pub fn bring_up_map_for_play(
     input: &super::game_info::GameInfoInput<'_>,
     options: BringUpOptions,
 ) -> Result<MapBringUp, VmError> {
-    let mark = super::game_info::WriteMark::now(&world.vm);
+    if world.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "the map load's game info routine under ParityMode::Reference (the C++ has no map load)",
+            RECORD,
+        )
+        .into());
+    }
+    // Write-free bring-up preflight before `spawn_game_info` can mutate the world (`NATIVE_MAPLOAD_GAPS.md` §4).
+    preflight_bring_up(world, options)?;
+    let mark = WriteMark::now(&world.vm);
     let game_info = super::game_info::spawn_game_info(world, input)?;
-    let bring_up = bring_up_for_play(world, options).map_err(|e| mark.mark(&world.vm, e))?;
+    let bring_up = bring_up_for_play(world, options).map_err(|e| mark.mark_all(&world.vm, e))?;
     // NATIVE_MAPLOAD_GAPS.md section 3.1: RouteMode::SkipStatic skips AddLevelNavList.
     let pending = if options.mode == RouteMode::SkipStatic { Vec::new() } else { map_route_pending() };
     Ok(MapBringUp { game_info, bring_up, pending })
@@ -442,19 +478,19 @@ const TIME_FIELDS: [&str; 3] = ["TimeSeconds", "RealTimeSeconds", "AudioTimeSeco
 /// `InitGame` and the two routing passes (`NATIVE_MAPLOAD_GAPS.md` section 3.3).
 fn route(
     vm: &mut Vm,
+    mark: &WriteMark,
     game: Option<ObjRef>,
     list: &[ObjRef],
     skip_static: bool,
     stopped: &mut Vec<ObjRef>,
     out: &mut BringUp,
 ) -> Result<(), VmError> {
-    let mark = WriteMark::now(vm);
     if let Some(game) = game
         && !actors::flag(&vm.space, game, "bScriptInitialized")?
     {
         match send_event(vm, game, "InitGame", vec![Value::Str("".into())]) {
             Ok(raised) => out.routed.init_game = raised,
-            Err(e) => out.failures.push(failure(vm, "InitGame", game, &mark.mark(vm, e))),
+            Err(e) => out.failures.push(failure(vm, "InitGame", game, &mark.mark_all(vm, e))),
         }
     }
     // Pass 1.
@@ -472,7 +508,7 @@ fn route(
         match send_event(vm, o, "PreBeginPlay", Vec::new()) {
             Ok(raised) => out.routed.pre_begin_play += usize::from(raised),
             Err(e) => {
-                out.failures.push(failure(vm, "PreBeginPlay", o, &mark.mark(vm, e)));
+                out.failures.push(failure(vm, "PreBeginPlay", o, &mark.mark_all(vm, e)));
                 stopped.push(o);
             }
         }
@@ -500,7 +536,7 @@ fn route(
         match send_event(vm, o, "PostBeginPlay", Vec::new()) {
             Ok(raised) => out.routed.post_begin_play += usize::from(raised),
             Err(e) => {
-                out.failures.push(failure(vm, "PostBeginPlay", o, &mark.mark(vm, e)));
+                out.failures.push(failure(vm, "PostBeginPlay", o, &mark.mark_all(vm, e)));
                 continue;
             }
         }
@@ -512,13 +548,13 @@ fn route(
             match send_event(vm, o, "SetInitialState", Vec::new()) {
                 Ok(raised) => out.routed.set_initial_state += usize::from(raised),
                 Err(e) => {
-                    out.failures.push(failure(vm, "SetInitialState", o, &mark.mark(vm, e)));
+                    out.failures.push(failure(vm, "SetInitialState", o, &mark.mark_all(vm, e)));
                     continue;
                 }
             }
         }
         if !is_destroyed(&vm.space, o)? && actors::needs_base_search(&vm.space, o)? {
-            out.failures.push(failure(vm, "base search", o, &mark.mark(vm, base_search())));
+            out.failures.push(failure(vm, "base search", o, &mark.mark_all(vm, base_search())));
         }
     }
     Ok(())

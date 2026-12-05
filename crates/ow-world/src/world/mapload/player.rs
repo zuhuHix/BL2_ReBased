@@ -35,7 +35,7 @@ use ow_vm::error::VmError;
 
 use super::{GAPS_RECORD, RECORD};
 use super::bringup::game_info;
-use super::game_info::WriteMark;
+use super::game_info::{WriteMark, require_resident};
 use crate::actors::{
     self, NET_MODE_CLIENT, ROLE_AUTHORITY, ROLE_SIMULATED_PROXY, SpawnRequest, call_with_zeros, send_event,
 };
@@ -110,6 +110,7 @@ enum Plan {
     Client {
         info: ObjRef,
         index: u8,
+        pending_pc: Option<String>,
     },
 }
 
@@ -134,6 +135,8 @@ fn preflight(world: &World, player: ObjRef, input: &PlayActorInput<'_>) -> Resul
             RECORD,
         )
     })?;
+    require_resident(&world.vm, info, "ULocalPlayer.SpawnPlayActor (WorldInfo)")?;
+    require_resident(&world.vm, player, "ULocalPlayer.SpawnPlayActor (LocalPlayer)")?;
     let space = &world.vm.space;
     // Validate `LocalPlayer.Actor` is readable before any mutation.
     actors::object(space, player, "Actor")?;
@@ -143,7 +146,8 @@ fn preflight(world: &World, player: ObjRef, input: &PlayActorInput<'_>) -> Resul
             Some(pos) => u8::try_from(pos).map_err(|_| data_error(format!("a player index of {pos}")))?,
             None => u8::MAX,
         };
-        return Ok(Plan::Client { info, index });
+        let pending_pc = pending_client_pc_class_name(&world.vm)?;
+        return Ok(Plan::Client { info, index, pending_pc });
     }
     let Some(game) = game_info(world)? else {
         return Err(NotYet::layer_absent(
@@ -153,6 +157,7 @@ fn preflight(world: &World, player: ObjRef, input: &PlayActorInput<'_>) -> Resul
         )
         .into());
     };
+    require_resident(&world.vm, game, "ULocalPlayer.SpawnPlayActor (GameInfo)")?;
     if input.net_id == NetIdAnswer::Unknown {
         return Err(NotYet::layer_absent(
             "LocalPlayer.GetUniqueNetId: active online subsystem player interface",
@@ -189,9 +194,9 @@ pub fn spawn_play_actor(
         Plan::Server { game, index, remote_role, options, portal } => {
             run_server(world, player, game, index, remote_role, &options, &portal)
         }
-        Plan::Client { info, index } => run_client(world, player, info, index),
+        Plan::Client { info, index, pending_pc } => run_client(world, player, info, index, pending_pc),
     }
-    .map_err(|e| mark.mark(&world.vm, e))
+    .map_err(|e| mark.mark_all(&world.vm, e))
 }
 
 fn run_server(
@@ -228,7 +233,8 @@ fn run_server(
         }
         other => return Err(data_error(format!("Login returned {}, expected an object", other.kind_name()))),
     };
-    // The controller's four fields read before the first write to it.
+    // The controller's residency and four fields read before the first write to it.
+    require_resident(vm, controller, "UWorld.SpawnPlayActor (PlayerController)")?;
     for name in ["NetPlayerIndex", "Role", "RemoteRole"] {
         actors::byte(&vm.space, controller, name)?;
     }
@@ -249,6 +255,7 @@ fn pending_client_pc_class_name(vm: &Vm) -> Result<Option<String>, VmError> {
         return Ok(None);
     };
     let engine = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+    require_resident(vm, engine, "UWorld.SpawnPlayActor (EngineObject)")?;
     let class = vm.space.heap.get(engine)?.class;
     let Some(prop) = vm.space.prop(class, "PendingLevelPlayerControllerClassName") else {
         return Ok(None);
@@ -274,10 +281,16 @@ fn zero_struct_field(vm: &Vm, actor: ObjRef, prop_name: &str) -> Option<Value> {
 }
 
 /// Network client branch (`NM_Client`, `NATIVE_MAPLOAD_GAPS.md` section 2.1, UNVERIFIED in game).
-fn run_client(world: &mut World, player: ObjRef, info: ObjRef, index: u8) -> Result<PlayActorOutcome, VmError> {
+fn run_client(
+    world: &mut World,
+    player: ObjRef,
+    info: ObjRef,
+    index: u8,
+    pending_pc: Option<String>,
+) -> Result<PlayActorOutcome, VmError> {
     let vm = &mut world.vm;
     let base_pc = vm.find_class("Engine.PlayerController")?;
-    let pc_class = match pending_client_pc_class_name(vm)? {
+    let pc_class = match pending_pc {
         Some(name) => {
             let loaded = if let Some(c) = vm.space.classes.by_path(&name) {
                 Some(c)
