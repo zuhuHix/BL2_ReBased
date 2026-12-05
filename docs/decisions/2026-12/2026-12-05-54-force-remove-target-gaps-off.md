@@ -1,0 +1,75 @@
+## 2026-12-05: Reconcile `AIComponent.ForceRemoveTarget` Off contract with parent-delegation precedence and unmounted player removal
+
+AI-assisted (Antigravity). Lane `IMPL-FORCE-REMOVE-TARGET-GAPS` (clean room: implemented solely from tracked own-words
+verification notes `docs/verification/NATIVE_ADD_HIT_LOCATION.md` §3.2, `docs/verification/NATIVE_AI_MELEE.md`, and
+`docs/verification/NATIVE_AI_AWARENESS.md` plus cooked UPK property inspection via `tools/ghidra/class_layout.py`,
+without reading `local/analysis/`, Ghidra, or disassembly output). Status: **UNVERIFIED** in the running game.
+`ParityMode::Reference` is unchanged (binds nothing).
+
+## Context
+
+`GearboxFramework.AIComponent.ForceRemoveTarget(Actor Target)` was partially bound on `origin/main` in
+`crates/ow-combat/src/l13_injured_tail.rs` (PR `#881`, decision `2026-12-05-08`), returning a no-op when `Target` was
+absent or unmatched locally and returning `NotRead` on any local match. Landed PR `#905`
+(`docs/verification/NATIVE_ADD_HIT_LOCATION.md` §3.2, decision `2026-12-05-32`) documented the reconciled native
+contract:
+
+1. `GetParentComponent()` recursion runs **before** the local `Targets` search, so a receiver with a parent AI
+   component must refuse with typed `NotRead` and zero writes even when the child has no local match (or `Target` is
+   `None`).
+2. On a standalone AI component (no parent):
+   - active `CurrentTarget` teardown (`CurrentTarget == Target`, including when `Targets` has no matching entry),
+     vehicle/occupant/minion threat transfer in `WillowAIComponent::OnTargetRemoved`, and `GearboxGlobals.TheAIFactory`
+     pooling remain typed `NotRead` with zero writes;
+   - when `CurrentTarget != Target`, `TheAIFactory` is absent, and the first matching `MindTargetInfo` entry in
+     `Targets` refers to a resident, unmounted `WillowPlayerPawn` with no vehicle/occupant/`Targetable` replacement
+     transfer, that matching entry may be removed cleanly from `Targets`.
+
+## Decision
+
+Updated `ai_force_remove_target` in `crates/ow-combat/src/l13_injured_tail.rs` (`ParityMode::Off` only;
+`ParityMode::Reference` unchanged; zero `native_shadows()`):
+
+1. **Parent delegation precedence (`ai_parent_component`):** checks cooked parent-linkage properties strictly load-free
+   before evaluating any local no-op:
+   - `WillowAIDenComponent.ParentDenAI` (refusing self-cycles as `VmError::Script`);
+   - `WillowAIComponent.MyDen` -> `PopulationOpportunityDen.AIComponent` (when distinct from `self`);
+   - `AIComponent.AI` / `WillowAIComponent.MyWillowMind` / `ActorComponent.Owner` -> `PopulationOpportunityIndex` via
+     `PopulationMaster` -> `PopulationOpportunityDen.AIComponent`, and `PopulationOpportunityDen.ParentEncounter` ->
+     `AIComponent` (each distinct from `self`, checking residency only when a field is dereferenced).
+   Whenever a parent AI component is present, refuses write-free with typed `NotRead`.
+2. **Standalone local guards & residency-only-on-dereference:**
+   - Validates `CurrentTarget` and `Targets` declarations; returns `Ok(None)` with zero writes when `Target` is `None`.
+   - When `CurrentTarget == Some(Target)`, refuses write-free with typed `NotRead` (active-target teardown) even when
+     `Targets` is empty or has no matching entry.
+   - Scans `Targets` in ascending index order for the first non-`None` `MindTargetInfo` whose `Target` matches
+     (`FindTargetInfo` without parent recursion), stopping at the first match so trailing entries are not eagerly
+     dereferenced; returns `Ok(None)` with zero writes when no entry matches.
+3. **Matched-entry transfer, pooling, and removal gates:**
+   - Refuses write-free with typed `NotRead` for non-`WillowPlayerPawn` targets, unloaded matching `WillowPlayerPawn`
+     targets, mounted `WillowPlayerPawn`s (`DrivenVehicle != None` or `Base` is an `Engine.Vehicle` /
+     `WillowGame.WillowVehicleBase`), distinct `WillowMindTargetInfo.Targetable` replacement references
+     (`Targetable != Target`), or present/unloaded `GearboxGlobals.TheAIFactory` (checked via `WorldQuery`).
+   - Otherwise dry-runs (`Heap::check_write_in`) and commits removal of the first matching `MindTargetInfo` from
+     `Targets`, preserving neighbor order and leaving `CurrentTarget` untouched.
+4. **Synthetic tests (`AGENTS.md` rule 9):** added `force_remove_target_reconciled_off_contract_and_parent_precedence`
+   in `crates/ow-combat/src/l13_injured_tail_tests.rs` covering every §3.2 and §4 item 4 branch plus `0 native_shadows()`.
+
+## Verification
+
+- **Automated tests (synthetic fixtures only; `UNVERIFIED` in game):**
+  - `cargo build --workspace -j 8`: 0 warnings.
+  - `cargo test --workspace -j 8 --no-fail-fast`: 0 failures across all crates and doc-tests.
+  - `python tests/crate_edges_test.py`: 19/19 OK.
+  - `python tools/decisions_index.py --check --baseline origin/main`: OK.
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors, 0 warnings.
+  - `git diff --check origin/main...HEAD` and LF/CR check: clean, 0 CR bytes.
+- **Visual validation:** not applicable (headless AI component logic).
+- **Runtime / real-game validation:** not run; every rule remains `UNVERIFIED` in the running game pending the live
+  bl-sdk check in `docs/verification/NATIVE_ADD_HIT_LOCATION.md` §5 item 3.
+
+## Open items
+
+- Live bl-sdk verification of `ClearEnemyTargetQueues` -> `ForceRemoveTarget(Maya)` during Maya's FFYL respawn.
+- Parent AI component delegation, active `CurrentTarget` teardown (`TargetRemoved` / `Target_Lost`), vehicle/minion
+  threat transfer, and `GearboxGlobals.TheAIFactory` pooling remain typed `NotRead` in `ParityMode::Off`.
