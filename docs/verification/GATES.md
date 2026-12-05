@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
+36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
+pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
+of `#909` (before commit `4e12108`) that bound the shared cooked `AIDef` onto `AIComponent.AIDef`: (1)
+cooked `Ice_Dynamic.upk` census shows `AIDef_PrimalBeastAdult` carries 10 cooked `Action` templates (and 3 `Resource`
+entries) across 14 `NodeList` entries and `AIDef_PrimalBeastBaby` carries 5 cooked `Action` templates (0 `Resource`)
+across 7 entries; (2) in `Borderlands2.exe`, `AIFactoryBase.ReturnAIDef`, `AIDefinition.Reset`,
+`AIFactoryBase.ReturnActionSequence`, and `ActionSequence.Reset` run unconditionally (never skipping reset when absent
+from `AIDefinitionRecords`), wiping every `NodeList[*].Action` to `None`, running `ActionSequence.ScriptCleanUp` (empty
+on `ActionSequence` and `Action_Patrol`), returning `ParentSequence`/`ChildSequence`, calling `EndLatentAction`, and
+clearing flags/rule/factory pointers; (3) `Default__WillowAIComponent`, `WillowMind.Possess` /
+`InitializeCharacterClass`, and `WillowAIPawn.PostSpawn` all leave `AIComponent.AIDef == None` until `InitAI` binds a
+private per-AI runtime clone via `TheAIFactory.GetAIDef` / `GetActionSequence` (while the cooked asset stays on
+`AIClass.AIDef`). Commit `4e12108` on open PR `#909` already implements the fix (`adopt` preloads `AIClass.AIDef`
+without binding the shared cooked asset onto `AIComponent.AIDef`), pending landing on `main` and final gate measurement.
+No code changed in this PR, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-52`.
+
 **ANALYST-RESOURCE-POOL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-resource-pool-gaps from main
 ef0b55b3):** AI-assisted (Antigravity). NATIVE_RESOURCE_POOL_GAPS.md supplies clean-room evidence for a follow-up Off
 implementation closing all 16 behavioural `NotRead` gaps across `crates/ow-combat/src/hit/pools.rs` (14 total; 5
