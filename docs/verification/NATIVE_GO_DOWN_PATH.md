@@ -147,7 +147,8 @@ script-visible state in several places through code that was not read.
 **Off answer:** `NotRead`, "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager
 step", record this note: a plain `NotRead` at entry; the caller layer that wrote adds the "stopped after partial writes"
 prefix (section 1). (Empty-component path read in full since, 2026-12-04: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md
-section 5.1.)
+section 5.1; full non-empty teardown and Off contract read since:
+[NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 2.)
 
 ### 3.4 `WillowPawn.GetTechDeathIndexForDamageType(DamageType)` (partial, medium)
 
