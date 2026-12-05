@@ -675,6 +675,11 @@ impl Linker<'_> {
                         .ok_or(DecodeError::UnsupportedRequest)?,
                 };
                 let mut handles = self.handles.borrow_mut();
+                if !handles.entries.contains_key(&o) {
+                    let h = cx.space.heap.get_mut(o)?;
+                    h.object_flags = None;
+                    h.package_outer_template = None;
+                }
                 if handles.no_holder_logged.insert(key.clone()) {
                     cx.state.log.push(format!("defs: no holder for {path}"));
                 }
@@ -710,6 +715,8 @@ impl Linker<'_> {
                 .resource(target.0, target.1)?
                 .ok_or(DecodeError::UnsupportedRequest)?,
         };
+        let outer_template = self.policy_outer_template(cx, target.0, target.1);
+        cx.space.heap.get_mut(o)?.package_outer_template = outer_template;
         let why = if is_class_default(&path) && !loads_inside_class_default(cx.mode, &path) {
             Some(Stay::ClassDefault)
         } else if is_code_class(&class_name) {
@@ -796,10 +803,60 @@ impl Linker<'_> {
         if index > 0 {
             let h = cx.space.heap.get_mut(o)?;
             h.object_flags = Some(entry.object_flags);
-            h.package_outer_template =
-                ow_package::tables::export_outer_template(&pkg.exports, index);
         }
         Ok(Some(o))
+    }
+
+    /// Whether any strict ancestor on the store's identity-policy outer chain of export `(package, index)` carries
+    /// [`ow_package::tables::RF_TEMPLATE_MASK`] (`ParityMode::Off` only; `None` in `ParityMode::Reference`). Walks
+    /// the same non-code outer steps [`Loader::load_one`] links (`full_path` -> `holder_of`), stopping at package
+    /// root (`0`) or a code outer (`is_code_class`). Returns `None` if `index <= 0`, any non-code ancestor has no
+    /// holder or fails to resolve/read, cycles, or exceeds [`ow_package::package::MAX_OUTER_DEPTH`], so callers keep
+    /// refusal T instead of guessing.
+    fn policy_outer_template(
+        &self,
+        cx: &mut ValueCx<'_>,
+        package: PackageId,
+        index: i32,
+    ) -> Option<bool> {
+        if cx.mode == ParityMode::Reference || index <= 0 {
+            return None;
+        }
+        let mut cur = (cx.code.filed_id(package), index);
+        let mut seen = vec![cur];
+        loop {
+            let pkg = cx.store.shared(cur.0);
+            let entry = pkg.object(cur.1).ok()?.clone();
+            if entry.outer == 0 {
+                return Some(false);
+            }
+            let outer_is_code = if entry.outer > 0 {
+                is_code_class(&cx.code.class_name(cx.store, cur.0, entry.outer))
+            } else {
+                pkg.object(entry.outer)
+                    .is_ok_and(|import| is_code_class(&import.class_name))
+            };
+            if outer_is_code {
+                return Some(false);
+            }
+            let outer_path = full_path(&pkg, entry.outer).ok()?;
+            drop(pkg);
+            let outer_key = path_key(&outer_path);
+            let next = self.holder_of(cx, &outer_path, &outer_key).ok()??;
+            if next.1 <= 0
+                || seen.len() >= ow_package::package::MAX_OUTER_DEPTH
+                || seen.contains(&next)
+            {
+                return None;
+            }
+            let next_pkg = cx.store.shared(next.0);
+            let next_entry = next_pkg.object(next.1).ok()?;
+            if (next_entry.object_flags & ow_package::tables::RF_TEMPLATE_MASK) != 0 {
+                return Some(true);
+            }
+            seen.push(next);
+            cur = next;
+        }
     }
 
     /// The holder of `path` under the policy (module documentation of `crate::identity`), cached by its key.
@@ -1077,11 +1134,13 @@ impl Loader<'_, '_> {
         if entry.outer != 0 && !outer_is_code {
             match self.linker.handle_for_ref(self.cx, package, entry.outer) {
                 Ok(outer) => self.cx.space.heap.get_mut(o)?.outer = Some(outer),
-                Err(e) => self
-                    .cx
-                    .state
-                    .log
-                    .push(format!("defs: outer of {path}: {e}")),
+                Err(e) => {
+                    self.cx.space.heap.get_mut(o)?.package_outer_template = None;
+                    self.cx
+                        .state
+                        .log
+                        .push(format!("defs: outer of {path}: {e}"));
+                }
             }
         }
         if let (Ok(start), Ok(size)) = (usize::try_from(entry.offset), usize::try_from(entry.size))
@@ -1207,13 +1266,16 @@ impl Loader<'_, '_> {
         } else {
             self.archetype_slots(package, index, &mut Vec::new())?
         };
-        match base {
+        let (object, tags_end) = match base {
             None => {
                 let made = cdo::instantiate_export(self.cx, package, index, prefix)?;
-                Ok((made.object, made.tags_end))
+                (made.object, made.tags_end)
             }
-            Some(base) => self.build_over(package, index, prefix, base),
-        }
+            Some(base) => self.build_over(package, index, prefix, base)?,
+        };
+        let outer_template = self.linker.policy_outer_template(self.cx, package, index);
+        self.cx.space.heap.get_mut(object)?.package_outer_template = outer_template;
+        Ok((object, tags_end))
     }
 
     /// `ParityMode::Off`: the slots of export `index` of `package`'s archetype, with that archetype's own archetype
@@ -1331,8 +1393,6 @@ impl Loader<'_, '_> {
                 let h = cx.space.heap.get_mut(object)?;
                 h.slots = slots;
                 h.object_flags = Some(entry.object_flags);
-                h.package_outer_template =
-                    ow_package::tables::export_outer_template(&pkg.exports, index);
             }
             match cx.apply_tags(object, class, package, index, prefix.bytes()) {
                 Ok(end) => Ok((object, end)),

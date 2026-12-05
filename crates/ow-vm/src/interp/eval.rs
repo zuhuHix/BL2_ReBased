@@ -110,6 +110,39 @@ pub(crate) fn write_alias(vm: &mut Vm, alias: &Alias, value: Value) -> Result<()
     store(vm, &alias.0, value)
 }
 
+/// Base storage and step path of `p`, or `None` for a temporary (`Place::Temp`, whose writes are dropped).
+fn alias_parts(p: &Place) -> Option<(&Place, &[Step])> {
+    match p {
+        Place::Temp(_) => None,
+        Place::In(base, path) => {
+            if matches!(base.as_ref(), Place::Temp(_)) {
+                None
+            } else {
+                Some((base.as_ref(), path.as_slice()))
+            }
+        }
+        other => Some((other, &[])),
+    }
+}
+
+/// Whether `a` and `b` alias strictly nested locations within the same storage (one is a strict ancestor of the
+/// other, such as a local array/struct and one of its elements/fields). Equal locations (such as both aliasing the
+/// same scalar float) and disjoint locations return `false`.
+pub(crate) fn aliases_strictly_overlap(a: &Alias, b: &Alias) -> bool {
+    let (Some((base_a, path_a)), Some((base_b, path_b))) = (alias_parts(&a.0), alias_parts(&b.0))
+    else {
+        return false;
+    };
+    if base_a != base_b || path_a.len() == path_b.len() {
+        return false;
+    }
+    if path_a.len() < path_b.len() {
+        path_b.starts_with(path_a)
+    } else {
+        path_a.starts_with(path_b)
+    }
+}
+
 /// Whether [`write_alias`] of `value` would be accepted, writing nothing (`NativeCall::check_out`, lane
 /// IMPL-ACTOR-TRACE): the frame a slot names is still live and the slot exists; a property write passes the heap's
 /// own checks ([`ow_object::heap::Heap::check_write_in`]) on the value as [`store`] would fit it.

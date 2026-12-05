@@ -65,7 +65,7 @@
 
 use std::rc::Rc;
 
-use ow_core::{DetSet, NotYet};
+use ow_core::{DetSet, NotYet, ParityMode};
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
@@ -164,11 +164,19 @@ fn get_bounding_cylinder(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             message: "the function does not declare two out arguments".to_string(),
         });
     }
-    // Both destinations are checked before either write, so a bad height destination cannot leave the radius written
-    // (review r1 of #660, item 1).
+    // Both destinations are checked before either write, and strict ancestor/descendant alias overlap (for example,
+    // a local array and one of its elements) is rejected before writing so a bad height destination cannot leave the
+    // radius written (review r1 of #660, item 1; review r1 of #898, item 4). Equal destinations (such as two outs
+    // aliasing the same scalar float) are kept, with `height` winning last.
     let (radius, height) = (Value::Float(radius), Value::Float(height));
     c.check_out(0, &radius)?;
     c.check_out(1, &height)?;
+    if c.out_aliases_strictly_overlap(0, 1) {
+        return Err(VmError::Script {
+            function: NATIVE.to_string(),
+            message: "overlapping out arguments (one aliases inside the other)".to_string(),
+        });
+    }
     c.set_out(0, radius)?;
     c.set_out(1, height)?;
     Ok(Value::None)
@@ -202,7 +210,7 @@ pub fn answer(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
             let cylinder = object(space, this, "CylinderComponent")?;
             let collision = object(space, this, "CollisionComponent")?;
             if cylinder != collision
-                && template(space, this)?
+                && template(vm, this)?
                 && let Some(c) = cylinder
             {
                 return cylinder_of(vm, c);
@@ -228,7 +236,9 @@ pub fn answer(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
 ///   `package_outer_template`), or any unknown origin: marks `unknown` and continues walking so a template ancestor
 ///   still wins; if the chain ends without matching, returns refusal **T**;
 /// - `Origin::Runtime`: neither template bit is set on the object itself; continues walking `outer`.
-fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
+fn template(vm: &Vm, this: ObjRef) -> Result<bool, VmError> {
+    let space = &vm.space;
+    let off = vm.parity == ParityMode::Off;
     let mut seen: DetSet<ObjRef> = DetSet::new();
     let mut unknown = false;
     let mut cursor = Some(this);
@@ -238,7 +248,7 @@ fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
         match obj.origin {
             Origin::Default { .. } => return Ok(true),
             Origin::Runtime => {}
-            Origin::Export { .. } | Origin::Resource { .. } => {
+            Origin::Export { .. } | Origin::Resource { .. } if off => {
                 match obj.object_flags {
                     Some(flags) if (flags & ow_package::tables::RF_TEMPLATE_MASK) != 0 => return Ok(true),
                     Some(_) => {}
@@ -252,7 +262,7 @@ fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
                     }
                 }
             }
-            // Any origin the heap adds later.
+            // Reference mode (and any origin the heap adds later): keep refusal T.
             _ => unknown = true,
         }
         cursor = obj.outer;
@@ -282,7 +292,7 @@ fn actor_default(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
             continue;
         }
         resident(vm, c)?;
-        if template(space, this)? {
+        if template(vm, this)? {
             // #595's template path: bAttached, CollideActors, the skip check, the component check, then the bounds,
             // which the port does not compute for a template: L.
             if !flag(space, c, "bAttached")? || !flag(space, c, "CollideActors")? || declared_flag(space, c, SKIP_FIELD)? {

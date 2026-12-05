@@ -529,6 +529,20 @@ impl<'a> NativeCall<'a> {
         }
     }
 
+    /// Whether out arguments `i` and `j` both carry script aliases where one is a strict ancestor of the other
+    /// (for example, a local array/struct and one of its elements/fields, where writing the ancestor would invalidate
+    /// the descendant before the second `set_out`). Equal locations (such as two outs aliasing the same scalar float)
+    /// and disjoint locations return `false`.
+    pub fn out_aliases_strictly_overlap(&self, i: usize, j: usize) -> bool {
+        match (self.args.get(i), self.args.get(j)) {
+            (Some(a), Some(b)) if a.out && b.out => match (&a.alias, &b.alias) {
+                (Some(a), Some(b)) => crate::interp::aliases_strictly_overlap(a, b),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether argument `i` exists and was supplied (C++ `NativeCall::has`).
     pub fn has(&self, i: usize) -> bool {
         self.args.get(i).is_some_and(|a| a.supplied)

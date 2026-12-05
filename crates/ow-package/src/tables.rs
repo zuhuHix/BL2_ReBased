@@ -209,7 +209,7 @@ pub fn export_outer_template(exports: &[ObjectEntry], index: i32) -> Option<bool
         .outer;
     let mut seen = vec![index];
     while cur != 0 {
-        if cur < 0 || seen.len() > crate::package::MAX_OUTER_DEPTH || seen.contains(&cur) {
+        if cur < 0 || seen.len() >= crate::package::MAX_OUTER_DEPTH || seen.contains(&cur) {
             return None;
         }
         seen.push(cur);
@@ -394,5 +394,31 @@ mod tests {
         assert_eq!(export_outer_template(&exports, 0), None);
         assert_eq!(export_outer_template(&exports, -1), None);
         assert_eq!(export_outer_template(&exports, 13), None);
+    }
+
+    #[test]
+    fn export_outer_template_matches_max_outer_depth_bound() {
+        let make_chain = |len: usize, root_flags: u64| -> Vec<ObjectEntry> {
+            (1..=len)
+                .map(|i| ObjectEntry {
+                    outer: if i == len { 0 } else { (i + 1) as i32 },
+                    object_flags: if i == len { root_flags } else { 0 },
+                    ..ObjectEntry::default()
+                })
+                .collect()
+        };
+        let exact = crate::package::MAX_OUTER_DEPTH;
+        // A 256-entry chain (self + 255 ancestors) is accepted, matching `Package::path_of`.
+        assert_eq!(export_outer_template(&make_chain(exact, 0), 1), Some(false));
+        assert_eq!(
+            export_outer_template(&make_chain(exact, RF_ARCHETYPE_OBJECT), 1),
+            Some(true)
+        );
+        // A 257-entry chain exceeds `MAX_OUTER_DEPTH` and returns `None`, matching `Package::path_of`.
+        assert_eq!(export_outer_template(&make_chain(exact + 1, 0), 1), None);
+        assert_eq!(
+            export_outer_template(&make_chain(exact + 1, RF_ARCHETYPE_OBJECT), 1),
+            None
+        );
     }
 }
