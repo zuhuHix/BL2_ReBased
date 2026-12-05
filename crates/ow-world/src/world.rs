@@ -565,6 +565,8 @@ impl NativePack for Pack {
             // SkeletalMeshComponent.FindAnimNode / FindSkelControl (lane IMPL-TREE-INIT-OWNER-EVENT, #543's rules),
             // read-only on the component's own tree; a key bound first keeps its binding. UNVERIFIED in game.
             tree_lookup::register(vm)?;
+            // Pawn.CacheAnimNodes() (NATIVE_ANIM_TREE_COPY_GAPS.md section 7.3, UNVERIFIED; lane IMPL-ANIM-TREE-COPY-GAPS).
+            anim_tree_copy::register(vm)?;
             vm.register_native(IS_LOCAL_PLAYER_CONTROLLER, Rc::new(is_local_player_controller))?;
             // The engine's data store client, its global stores and the online game settings route
             // (NATIVE_ONLINE_GAME_SETTINGS.md; lane IMPL-ONLINE-GAME-SETTINGS, decision 2026-11-19-65).
