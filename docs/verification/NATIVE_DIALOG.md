@@ -97,6 +97,10 @@ G4 (AI hold tokens, pawn helpers), G5 (echo HUD, subtitles), C1 (mission tracker
 - **Implementer checklist:** with a group: one manager call, instigator = the behavior's context object; `NameTag` ignored.
 
 ## GearboxDialogManager.TriggerGroupEvent
+*(Read since, 2026-12-04, UNVERIFIED in game: [NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md](NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md)
+section 5 records that `WillowDialogManager` inherits `GearboxDialogManager.TriggerGroupEvent` unchanged with no
+override, and records the approved Hub ruling in decision `2026-12-04-23` separating general `TriggerGroupEvent` from
+void `TriggerTemplateEvent` chatter in headless Off.)*
 - **Signature:** `(GearboxDialogGroup Group, GearboxDialogEventTag Tag, Object Instigator, Object Other, Object ObjectParameter, optional GearboxDialogEventData Reuse)`; returns the event data or None.
 - **Does (in order):**
   1. None if the manager, group or tag is None or the tag is invalid.

@@ -75,7 +75,10 @@ Then **for each of `ProjectilesPerShot` pellets**:
 2. Unless the firing mode has `bSuppressWeaponSpread`, `AddSpread(pattern aim)` (1.4).
 3. End of trace: start + direction x `GetTraceRange()`.
 4. HitScan (or no firing mode): `CalcWeaponFire` collects impacts. Bullet/Beam: the trace is also run for human
-   players (to aim the bullet at the hit location), but no damage is applied here.
+   players (to aim the bullet at the hit location), but no damage is applied here. *(Clarified since, 2026-12-04,
+   UNVERIFIED in game: [NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md](NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md) section 3.1 reads
+   that `InstantFire` returns immediately when `GetFiringModeDefinition()` is None; the None-as-HitScan check exists
+   only defensively inside `FiringModeDefinitionFire`.)*
 5. Bullet/Beam with a light-projectile manager: Beam adds a weapon beam once; Bullet calls
    `WillowLightProjectileManager.AddProj(start, hit location, instigator, firing mode, ..., IsOvercharged,
    ShouldBulletRicochetTowardsEnemy)` and stores the pattern index on the bullet when the pattern line has a custom
@@ -342,7 +345,11 @@ actor and a proxy interface) the proxy is used. For an actor that takes the dire
 2. `GetImpactResponseIndex`: the first `ImpactResponses` entry whose `DamageSurfaceType` equals it (-1 when none).
 3. If that entry has `bDisableRegularBulletDamage`, no damage; else the damage is applied with the damage type and,
    unless `bSuppressImpactEffects`, `InstantHitImpactDefinitions[fire mode]` as the impact definition.
-4. `RunBehaviorsForImpact` runs the entry's `Behaviors` and `OnAnyImpact` (decompiled, not worked through).
+4. `RunBehaviorsForImpact` runs the entry's `Behaviors` and `OnAnyImpact` (decompiled, not worked through). *(Read
+   since, 2026-12-04, UNVERIFIED in game: [NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md](NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md)
+   sections 3.3 and 4 record `GetDamageTypeDefinitionForFiringMode` as a pure override, `GetDamageSurfaceTypeFromImpact`
+   via `WillowGame.IDamageSurface`, and `RunBehaviorsForImpact`'s `BehaviorParameters.Parameters` `"ImpactData"` payload
+   plus `WillowGame.Behavior_Explode` override note.)*
 
 The visual impact effect (`PlayImpactEffects`, `WillowImpactDefinition`) per surface is **not read**.
 

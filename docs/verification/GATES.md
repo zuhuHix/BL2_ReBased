@@ -60,6 +60,20 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-GUN-SHOTS-AND-DIALOG-GROUP (2026-12-04, pc-hummer, docs only, on docs/native-gun-shots-and-dialog-group from
+main 8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md
+supplies evidence for future implementation of (1) multi-pellet weapon shots (`SharedFireAmmunition` spends `ShotCost`
+once per pull; `AddProj` uses `Pawn.IsPlayerPawn()` to pick `GetMultiProjectileDamage()`, which splits only
+`MT_PreAdd`/`MT_PostAdd` bonus damage by `ProjectilesPerShot` while leaving scaled base damage unsplit; AI,
+single-pellet, and `HitScan` keep full `InstantHitDamage`); (2) no-firing-mode reconciliation (`InstantFire` returns
+immediately when None), `GetFiringModeDefinition` priority (barrel, elemental, type), and
+`GetDamageTypeDefinitionForFiringMode` pure override; (3) `ImpactResponses` (`WillowGame.IDamageSurface`,
+`bDisableRegularBulletDamage`) and `RunBehaviorsForImpact` (`BehaviorParameters.Parameters` `"ImpactData"` +
+`WillowGame.Behavior_Explode` override note, gameplay-capable); and (4) `WillowDialogManager.TriggerGroupEvent`
+(inherits `GearboxDialogManager` unchanged; records approved Hub ruling extending `2026-12-04-05`, Off only, for void
+`TriggerTemplateEvent` / `StaticTriggerTemplateEvent` chatter while keeping general `TriggerGroupEvent` strict). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-23.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
