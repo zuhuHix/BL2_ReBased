@@ -180,6 +180,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // idempotent with `ow_skills::action_skill::Pack`.
         ow_skills::action_skill::special_move::register(&mut world.vm)?;
         ow_skills::action_skill::register_get_sm_component(&mut world.vm)?;
+        // Lane IMPL-COMBAT-AWARENESS-WIRING (NATIVE_AI_AWARENESS.md, UNVERIFIED): bind `WillowMind.NotifyAttackedBy`,
+        // `WillowMind.IsAwareOfTarget`, and `WillowAIComponent.GetThreatLevel` in Off only (0 shadows; Reference
+        // unchanged). Without `ow_ai::awareness::vm::install`, callers receive `NotYet { LayerAbsent }`.
+        ow_ai::awareness::vm::Pack.register(&mut world.vm)?;
     }
     Ok(world)
 }
