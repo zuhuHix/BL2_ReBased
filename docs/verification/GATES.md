@@ -60,6 +60,16 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-WORLD-LEVEL-CONTROL-AND-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-world-level-control-and-spawn-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
+`2026-12-05-109` and verification record `docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` audit and
+close all 14 remaining literal `NotYet.not_read(...)` stops across six `crates/ow-world` files on `67c36a1af`:
+`spawn_balance.rs` (`L62`, `L68`), `touch_trace.rs` (`L60`, `L65`), `world/all_controllers.rs` (`L49`, `L90`),
+`world/anim_node_lookup.rs` (`L193`, `L200`, `L211`), `world/control_arrays.rs` (`L167`, `L179`, `L206`), and
+`world/physx_level.rs` (`L129`, `L138`), plus 6 `NATIVE_INDEX.md` rows and cross-links in all 6 cited `NATIVE_*.md`
+notes. Every binary-derived rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs
+gates (`decisions_index`, `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
