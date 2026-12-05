@@ -110,8 +110,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::default_physics::register(vm)?;
     crate::link34::register(vm)?;
     crate::links34_tail::register(vm)?;
-    // Lane IMPL-LINKS-5-13-14-TAIL: ClearDenStats, GetBalancedActorTypeIdentifier, the down telemetry call and
-    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 4, 7 and 8).
+    // Lane IMPL-LINKS-5-13-14-TAIL: GetBalancedActorTypeIdentifier, the down telemetry call and
+    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 7 and 8; ClearDenStats moved to `crate::reset_ai`).
     crate::links5_13_14::register(vm)?;
     // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER: the four protection-timer natives (NATIVE_DOWN_TIMERS.md).
     crate::protection_timer::register(vm)?;
@@ -125,6 +125,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Lane IMPL-L3-DEATH-TAIL: IsCharmed, IsChampion, PlayTechDeath, ActivateEventRule, CheckInjured,
     // AIComponent.SetTarget, WillowAIComponent.ClearState, and GetTechDeathIndexForDamageType (#843, #841 §3).
     crate::l3_death_tail::register(vm)?;
+    // Per-entry ResetAI and ClearDenStats (lane IMPL-RESET-AI-AND-CLEAR-DEN-STATS, NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md §2, §4).
+    crate::reset_ai::register(vm)?;
     // Link 13-14 bleed-out natives (lane IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5).
     crate::bleed_natives::register(vm)?;
     crate::phaselock_target::register(vm)?;

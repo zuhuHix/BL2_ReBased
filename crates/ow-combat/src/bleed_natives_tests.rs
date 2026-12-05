@@ -78,7 +78,6 @@ struct Fx {
     f_set_loc: FuncId,
     f_no_fail_loc: FuncId,
     f_set_rot: FuncId,
-    f_reset_ai: FuncId,
     f_mark_dles: FuncId,
     f_refresh_gear: FuncId,
     f_set_hidden: FuncId,
@@ -450,7 +449,6 @@ fn fx(mode: ParityMode) -> Fx {
         &[("NewRotation", PropKind::Struct(rotator_sid), 0)],
         Some(PropKind::Bool),
     );
-    let f_reset_ai = def_native(&mut vm, RESET_AI, base_gi, &[], None);
     let f_mark_dles = def_native(&mut vm, MARK_DLES_FOR_UPDATE, base_wpp, &[], None);
     let f_refresh_gear = def_native(&mut vm, REFRESH_GEAR_LIKENESS, base_wp, &[], None);
     let f_set_hidden = def_native(
@@ -497,7 +495,6 @@ fn fx(mode: ParityMode) -> Fx {
         f_set_loc,
         f_no_fail_loc,
         f_set_rot,
-        f_reset_ai,
         f_mark_dles,
         f_refresh_gear,
         f_set_hidden,
@@ -1222,41 +1219,6 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert!(!r.vm.is_bound(r.f_set_loc));
     assert!(!r.vm.is_bound(r.f_no_fail_loc));
     assert!(!r.vm.is_bound(r.f_set_rot));
-}
-
-/// §7 item 11: `WillowGameInfo.ResetAI`
-#[test]
-fn reset_ai_checks_registered_ai_list_directly_without_scanning_live_actors() {
-    let mut x = fx(ParityMode::Off);
-    let gi = make(&mut x.vm, x.game_info, "GI");
-    let wi = make(&mut x.vm, x.world_info, "WI");
-    let mind = make(&mut x.vm, x.willow_mind, "LiveMind");
-    // Place a live WillowMind actor in Actors::list() to prove ResetAI does NOT substitute a live-actor scan.
-    let mut actors = Actors::new(x.actor);
-    actors.place_world_info(wi).unwrap();
-    actors.place(mind).unwrap();
-    x.vm.add_service(actors).unwrap();
-
-    // Absent AiRegistry (unknown membership) -> typed NotRead, zero writes.
-    let before = counters(&x.vm);
-    assert!(matches!(
-        x.vm.call(x.f_reset_ai, Some(gi), vec![]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-    assert_eq!(counters(&x.vm), before);
-
-    // Explicitly installed empty registered AI list -> no-op (proves it reads AiRegistry, not live Actors).
-    let reg = ai_registry(&mut x.vm).unwrap();
-    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
-
-    // Non-empty registered AI list -> typed NotRead, zero writes.
-    reg.borrow_mut().register_ai(mind);
-    let before = counters(&x.vm);
-    assert!(matches!(
-        x.vm.call(x.f_reset_ai, Some(gi), vec![]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-    assert_eq!(counters(&x.vm), before);
 }
 
 /// §7 item 12: `WillowPawn.RefreshPawnGearLikenessComponents`
