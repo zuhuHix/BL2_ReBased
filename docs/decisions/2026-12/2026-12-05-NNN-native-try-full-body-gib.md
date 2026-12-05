@@ -1,0 +1,46 @@
+## 2026-12-05: Record WillowPawn.TryFullBodyGib gib test and GearboxEngineGlobals.GetGearboxEngineGlobals
+
+AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-TRY-FULL-BODY-GIB`, analyst only. Docs only:
+no code, no dependency, and no bounds check changed.
+
+- **Why:** Runner R's `probe-14-of-14` proved link 13 (`go_down`, Maya taking a fatal melee swing into
+  FFYL / `Injured`) cleared `AllSkillsOfType` cleanly and stopped on one last `NotRead`:
+  `WillowPawn.TryFullBodyGib`'s `GIB_TEST` (`crates/ow-combat/src/bcyl_tail.rs:222`). Reading the
+  gib test, `DeathTime` check, `WillowPlayerPawn` override, and `GetGearboxEngineGlobals` lets the
+  follow-up implementation lane clear link 13 cleanly.
+- **What:**
+  - the new note `docs/verification/NATIVE_TRY_FULL_BODY_GIB.md`;
+  - one new row in `docs/verification/NATIVE_INDEX.md`;
+  - a docs-only row in `docs/verification/GATES.md`.
+- **Evidence:** local read-only headless Ghidra 12.1.4 readings under `tools/ue_lock.ps1` against
+  `Borderlands2.exe` (`AWillowPawn::execTryFullBodyGib`, `AWillowPawn::TryFullBodyGib`,
+  `BodyClassDeathDefinition` `GibTriggers` scan, `AWillowPawn::FullBodyGib`,
+  `AWillowPlayerPawn::FullBodyGib`, `UGearboxEngineGlobals::execGetGearboxEngineGlobals`,
+  `UGearboxGlobals::execGetGearboxGlobals`, and `UWillowGlobals::execGetWillowGlobals`), plus
+  `research/script_disasm.py` (`WillowPawn.PlayHit`, `WillowPawn.CheckGoToDyingState`) and
+  `tools/ghidra/class_layout.py` (`BodyClassDeathDefinition`, `BodyHitRegionDefinition.GoreTriggerData`,
+  `WillowPawn`) against installed `WillowGame.upk`. Raw output stays under ignored
+  `local/analysis/try_full_body_gib/`.
+- **Findings** (all **UNVERIFIED** in the running game):
+  - **`WillowPawn.TryFullBodyGib`:** After the existing `bGibbed || MyDeathDef == None` and
+    `GetHealth() > 0.0` early outs (when `bDidServerGibPawn` is clear), computes
+    `damage_ratio = MaxHealth <= 0.0 ? 1.0 : Damage / MaxHealth`, scans
+    `MyDeathDef.GibTriggers` (`Array<BodyHitRegionDefinition.GoreTriggerData>`) requiring
+    `HealthPctDamageThreshold <= damage_ratio`, `DamageTypeTrigger == None || == DamageTypeDefinition`,
+    and `DamageSourceTrigger == None || (DamageType != None && DamageType.IsChildOf(DamageSourceTrigger))`,
+    and then requires `|WorldInfo.TimeSeconds - Pawn.DeathTime| < 0.0001`. If either check fails,
+    returns `bGibbed` (`false`) with zero writes — clearing Maya's L13 FFYL hit and L3 non-gibbing
+    kills cleanly.
+  - **Gib execution when triggered:** `WillowPlayerPawn` overrides the virtual gib routine to
+    never gib player pawns (only calling script `CheckGoToDyingState()`, leaving `bGibbed == false`);
+    base `WillowPawn` / `WillowAIPawn` sets `bGibbed = true`, fires `MyDeathDef.OnDeathGib`,
+    hides the pawn, unregisters it from `TheTargetableList`, detaches attachments, sets
+    `bDidServerGibPawn` / `bNetDirty` / `bForceNetUpdate` off-client, and increments the
+    instigator's `PlayerStats` gib stat — kept as typed `NotRead` (`THE_GIB`) in `Off` since
+    neither L3 nor L13 triggers an AI gib.
+  - **`GearboxEngineGlobals.GetGearboxEngineGlobals()`:** Returns the exact same globals singleton
+    object as `GearboxGlobals.GetGearboxGlobals()` and `WillowGlobals.GetWillowGlobals()` (`None`
+    when the engine singleton is absent).
+- **Hub rulings:** Zero new Hub rulings are needed.
+- **Mode split:** `ParityMode::Reference` remains unchanged; all follow-up changes are scoped to
+  `ParityMode::Off` with synthetic-only tests (`AGENTS.md` rule 9).

@@ -60,6 +60,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-TRY-FULL-BODY-GIB (2026-12-05, pc-hummer, docs only, on docs/native-try-full-body-gib from main ef0b55b3):**
+AI-assisted (Antigravity / Gemini 4 Neon). `NATIVE_TRY_FULL_BODY_GIB.md` resolves the final `NotRead` stop on link 13
+(`go_down`, `crates/ow-combat/src/bcyl_tail.rs:222`, `GIB_TEST`; runtime update awaits a follow-up lane; every rule is
+UNVERIFIED in the running game; zero new Hub rulings needed): `WillowPawn.TryFullBodyGib` computes
+`damage_ratio = MaxHealth <= 0.0 ? 1.0 : Damage / MaxHealth`, checks `GetHealth() > 0.0`, scans
+`MyDeathDef.GibTriggers` (`Array<BodyHitRegionDefinition.GoreTriggerData>`) requiring `HealthPctDamageThreshold <=
+damage_ratio`, `DamageTypeTrigger == None || == DamageTypeDefinition`, and `DamageSourceTrigger == None ||
+DamageType.IsChildOf(DamageSourceTrigger)`, and then checks `|WorldInfo.TimeSeconds - Pawn.DeathTime| < 0.0001` —
+returning `false` with zero writes on Maya's L13 FFYL hit and on L3 non-gibbing kills. When triggered,
+`WillowPlayerPawn`'s virtual override never gibs (only calls `CheckGoToDyingState()`, leaving `bGibbed == false`),
+while `WillowPawn`/`WillowAIPawn` gibbing (`bGibbed`, `OnDeathGib`, `SetHidden`, `TheTargetableList`, attachments,
+`PlayerStats`) keeps typed `NotRead` (`THE_GIB`). Also confirms `GearboxEngineGlobals.GetGearboxEngineGlobals()` returns
+the exact same globals singleton as `GetGearboxGlobals()` and `GetWillowGlobals()`. No code, build, or runtime tests
+were run (docs only); `leak_gate.py --range origin/main..HEAD` and `git diff --check` passed cleanly.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
