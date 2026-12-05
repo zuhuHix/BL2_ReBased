@@ -599,10 +599,10 @@ fn get_pawn_inventory_manager_answers_a_willow_pawn_s_manager() {
     assert_eq!(marks(&x.vm), before, "nothing written, drawn, loaded or interned");
 }
 
-/// Review of #778: an on-foot pawn whose `InvManager` the store has not loaded is the not-loaded `NotRead`, nothing
-/// counted.
+/// `NATIVE_INVENTORY_PICKUP_GAPS.md` §1.5: no fields of `InvManager` are read, so a cold `WillowInventoryManager`
+/// handle is returned without loading.
 #[test]
-fn get_pawn_inventory_manager_refuses_a_cold_manager() {
+fn get_pawn_inventory_manager_returns_cold_willow_manager_without_loading() {
     let mut x = fx(ParityMode::Off);
     let controller = x.obj("WillowGame.WillowPlayerController");
     let maya = x.obj("WillowGame.WillowPlayerPawn");
@@ -611,13 +611,11 @@ fn get_pawn_inventory_manager_refuses_a_cold_manager() {
     x.set(controller, "Pawn", Value::Object(Some(maya)));
     x.set(maya, "InvManager", Value::Object(Some(manager)));
     let before = marks(&x.vm);
-    match x.call(PAWN_MANAGER, controller, vec![]) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD_HELPERS), "{n}");
-            assert_eq!(n.what.as_ref(), INVENTORY_MANAGER_UNLOADED);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        x.call(PAWN_MANAGER, controller, vec![]).unwrap(),
+        Value::Object(Some(manager)),
+        "no fields on InvManager are read; residency is not required (NATIVE_INVENTORY_PICKUP_GAPS.md §1.5)"
+    );
     assert_eq!(marks(&x.vm), before);
 }
 

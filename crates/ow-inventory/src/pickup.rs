@@ -402,9 +402,8 @@ fn get_pawn_inventory_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     let Some(manager) = object_of(&required(vm, pawn, "InvManager", WHAT)?, WHAT)? else {
         return Ok(Value::Object(None));
     };
-    if unloaded(vm, manager) {
-        return Err(NotYet::not_read(INVENTORY_MANAGER_UNLOADED, RECORD_HELPERS).into());
-    }
+    // No fields of `InvManager` are read; only its handle's resident class chain is tested
+    // (`NATIVE_INVENTORY_PICKUP_GAPS.md` §1.5, UNVERIFIED).
     let manager_class = vm.space.heap.get(manager)?.class;
     let is_manager =
         vm.space.classes.by_path(INVENTORY_MANAGER).is_some_and(|m| vm.space.classes.is_child_of(manager_class, m));

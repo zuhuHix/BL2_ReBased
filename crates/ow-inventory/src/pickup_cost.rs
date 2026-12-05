@@ -180,8 +180,8 @@ fn pickupable_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmEr
 }
 
 /// `PlayerController.IsLocalController` read-only check (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 3.2-3.3,
-/// UNVERIFIED): `true` if `WorldInfo.NetMode == 0` (`NM_Standalone`), otherwise `true` iff `Player` is a resident
-/// `Engine.LocalPlayer` (or subclass).
+/// UNVERIFIED): `true` if `WorldInfo.NetMode == 0` (`NM_Standalone`), otherwise `true` iff `Player`'s handle class
+/// chain reaches `Engine.LocalPlayer` (no fields on `Player` are read).
 fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, VmError> {
     let info = match read(vm, controller, "WorldInfo")? {
         Some(v) => object_of(&v, "WorldInfo")?,
@@ -207,13 +207,7 @@ fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, 
     let Some(player) = read(vm, controller, "Player")?.map(|v| object_of(&v, "Player")).transpose()?.flatten() else {
         return Ok(false);
     };
-    if unloaded(vm, player) {
-        return Err(NotYet::not_read(
-            format!("{CAN_AFFORD_NAME}: Player not loaded (a load is a write)"),
-            RECORD_GAPS,
-        )
-        .into());
-    }
+    // No fields on `Player` are read; only its handle's class chain is tested (`NATIVE_INVENTORY_PICKUP_GAPS.md` §3.3).
     let pclass = vm.space.heap.get(player)?.class;
     Ok(vm.space.classes.by_path(LOCAL_PLAYER).is_some_and(|lp| vm.space.classes.is_child_of(pclass, lp)))
 }

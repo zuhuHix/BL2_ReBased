@@ -347,12 +347,16 @@ fn golden_key_affordability_covers_local_none_profile_and_remote_keys() {
     x.set(pc, "RemoteNumGoldenKeysAvailable", Value::Int(2));
     assert_eq!(x.afford(pc, Some(key2)).unwrap(), Value::Bool(true));
     assert_eq!(x.afford(pc, Some(key3)).unwrap(), Value::Bool(false));
-    // Non-standalone with LocalPlayer is local again -> CachedProfileSettings == None gives 0.
-    let lp = x.obj("Engine.LocalPlayer");
-    x.set(pc, "Player", Value::Object(Some(lp)));
+    // Non-standalone with LocalPlayer (even a cold stand-in; no fields on Player are read, §3.3) is local again ->
+    // CachedProfileSettings == None gives 0 without loading Player.
+    let lp_class = x.vm.find_class("Engine.LocalPlayer").unwrap();
+    let lazy_lp = x.vm.space.alloc_stand_in(lp_class, "LazyLocalPlayer", Origin::Default { class: lp_class }).unwrap();
+    x.set(pc, "Player", Value::Object(Some(lazy_lp)));
     x.set(pc, "CachedProfileSettings", Value::Object(None));
+    let before = x.marks();
     assert_eq!(x.afford(pc, Some(key1)).unwrap(), Value::Bool(false));
     assert_eq!(x.afford(pc, Some(key0)).unwrap(), Value::Bool(true));
+    assert_eq!(x.marks(), before, "cold LocalPlayer handle is not loaded");
 }
 
 /// Test 6: exact `Engine.DroppedPickup` has no cost (`CanAfford` true); an unknown pickupable class outside

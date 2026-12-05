@@ -654,13 +654,24 @@ fn suspension_and_the_pawn_test() {
     x.set(x.controller, "Pawn", Value::Object(Some(sub)));
     x.set_slots(None, None);
     assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
-    // An unloaded pawn stays NotRead with nothing written.
+    // An unloaded non-vehicle pawn stays NotRead with nothing written (reads DrivenVehicle).
     let pawn_cls = x.vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
     let lazy = x.vm.space.alloc_stand_in(pawn_cls, "LazyPawn", ow_object::heap::Origin::Default { class: pawn_cls }).unwrap();
     x.set(x.controller, "Pawn", Value::Object(Some(lazy)));
     let n = not_yet(x.tick());
     assert_eq!(n.missing, Missing::NotRead);
     assert!(n.what.contains("not loaded"), "{n}");
+    // A cold Vehicle pawn or cold DrivenVehicle handle suspends without loading (no fields read; §2.5).
+    let veh_cls = x.vm.find_class("WillowGame.WillowVehicle").unwrap();
+    let lazy_veh = x.vm.space.alloc_stand_in(veh_cls, "LazyVehicle", ow_object::heap::Origin::Default { class: veh_cls }).unwrap();
+    x.set(x.controller, "Pawn", Value::Object(Some(lazy_veh)));
+    x.set_slots(None, None);
+    assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
+    let on_foot = x.obj("WillowGame.WillowPlayerPawn");
+    x.set(on_foot, "DrivenVehicle", Value::Object(Some(lazy_veh)));
+    x.set(x.controller, "Pawn", Value::Object(Some(on_foot)));
+    x.set_slots(None, None);
+    assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
 }
 
 /// No owner or no `HUDDef`: the pass ends, only `ClosestPickup` emptied; no pawn: no event, `H` and `S` unchanged.
@@ -1091,9 +1102,11 @@ fn shrink_step_splitscreen_player_rules() {
         x.set(x.controller, "Player", Value::Object(Some(conn)));
         assert_eq!(not_yet(x.tick()).what.as_ref(), SPLIT_SCREEN, "{nc}");
     }
-    // Other Engine.Player subclass -> IsSplitscreenPlayer false -> shrinking enabled.
+    // Other Engine.Player subclass (even a cold stand-in; no fields read, §2.5) -> shrinking enabled.
     let (mut x, p1) = setup();
-    let other_p = x.obj("Engine.ToyOtherPlayer");
+    let other_cls = x.vm.find_class("Engine.ToyOtherPlayer").unwrap();
+    let other_p =
+        x.vm.space.alloc_stand_in(other_cls, "LazyOtherPlayer", ow_object::heap::Origin::Default { class: other_cls }).unwrap();
     x.set(x.controller, "Player", Value::Object(Some(other_p)));
     x.tick().unwrap();
     assert_eq!(shrinks(&x), [format!("Shrink {:?}", p1)]);
@@ -1194,12 +1207,12 @@ fn globals_definition_first_load_and_challenge_numbering() {
     assert_eq!(load_globals_definition(&mut x.vm, globals).unwrap(), gd);
     assert_eq!(cold_marks(&x.vm), before, "cached fast path is read-only");
 
-    // Empty / unresolved DefaultGlobalsDefinitionName returns NotRead without crashing.
+    // Empty / unresolved DefaultGlobalsDefinitionName returns VmError::Script (native null dereference; §2.5).
     let empty_g = x.obj("WillowGame.WillowGlobals");
     x.set(empty_g, "DefaultGlobalsDefinitionName", Value::Str("".into()));
-    assert!(matches!(load_globals_definition(&mut x.vm, empty_g), Err(VmError::NotYet(n)) if n.missing == Missing::NotRead));
+    assert!(matches!(load_globals_definition(&mut x.vm, empty_g), Err(VmError::Script { .. })));
     x.set(empty_g, "DefaultGlobalsDefinitionName", Value::Str("NoSuch.Package.Obj".into()));
-    assert!(matches!(load_globals_definition(&mut x.vm, empty_g), Err(VmError::NotYet(n)) if n.missing == Missing::NotRead));
+    assert!(matches!(load_globals_definition(&mut x.vm, empty_g), Err(VmError::Script { .. })));
 
     // Reference mode refuses cleanly.
     x.vm.parity = ParityMode::Reference;

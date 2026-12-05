@@ -349,8 +349,9 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
 ///   returns it with zero loads and zero writes.
 /// - First-load path: reads `DefaultGlobalsDefinitionName`, resolves the `GlobalsDefinition` (via `DefStore::find` or
 ///   a matching resident `GlobalsDefinition` object), stores it into `TheGlobalsDefinition`, runs
-///   [`number_globals_challenges`], and returns it. Refuses with a named `NotYet` if `DefaultGlobalsDefinitionName`
-///   is empty or does not resolve to a `GlobalsDefinition` (never dereferences null).
+///   [`number_globals_challenges`], and returns it. Returns `VmError::Script` if `DefaultGlobalsDefinitionName`
+///   is empty or does not resolve to a `GlobalsDefinition` (matching native unguarded null dereference), and marks
+///   any `NotYet` raised after writing `TheGlobalsDefinition` with [`after_writes`].
 pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, VmError> {
     const GD_WHAT: &str = "WillowGlobals.GetGlobalsDefinition";
     if vm.parity != ow_core::ParityMode::Off {
@@ -374,11 +375,10 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
         }
     };
     if name.trim().is_empty() {
-        return Err(NotYet::not_read(
-            "WillowGlobals.GetGlobalsDefinition: DefaultGlobalsDefinitionName is empty",
-            RECORD_GAPS,
-        )
-        .into());
+        return Err(bad(
+            GD_WHAT,
+            "DefaultGlobalsDefinitionName is empty (native dereferences null GlobalsDefinition)",
+        ));
     }
     let loaded = match ow_core::ObjectPath::parse(&name) {
         Ok(path) => {
@@ -402,27 +402,24 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
                     })
                 })
                 .ok_or_else(|| {
-                    NotYet::not_read(
-                        format!(
-                            "WillowGlobals.GetGlobalsDefinition: DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"
-                        ),
-                        RECORD_GAPS,
+                    bad(
+                        GD_WHAT,
+                        format!("DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"),
                     )
                 })?
         }
     };
     if !vm.space.classes.is_child_of(class_of(vm, gd)?, gd_class) {
-        return Err(NotYet::not_read(
+        return Err(bad(
+            GD_WHAT,
             format!(
-                "WillowGlobals.GetGlobalsDefinition: {name:?} resolved to {}, not a GlobalsDefinition",
+                "{name:?} resolved to {}, not a GlobalsDefinition",
                 ow_attr::eval::class_path(&vm.space, gd)
             ),
-            RECORD_GAPS,
-        )
-        .into());
+        ));
     }
     write(vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)), GD_WHAT)?;
-    number_globals_challenges(vm, gd)?;
+    number_globals_challenges(vm, gd).map_err(after_writes)?;
     Ok(gd)
 }
 
@@ -772,22 +769,21 @@ fn suspended(vm: &mut Vm, owner: ObjRef, pawn: ObjRef) -> Result<bool, VmError> 
     if vm.space.heap.get(owner)?.state.is_some_and(|s| vm.space.names.text(s).eq_ignore_ascii_case("Dead")) {
         return Ok(true);
     }
-    if unloaded(vm, pawn) {
-        return Err(refused("the suspend query of a pawn the store has not loaded (a load is a write)"));
-    }
     let pclass = class_of(vm, pawn)?;
     let classes = &vm.space.classes;
     let is_vehicle = |c: ClassId| classes.by_path(ENGINE_VEHICLE).is_some_and(|v| classes.is_child_of(c, v));
     if is_vehicle(pclass) {
         return Ok(true);
     }
-    if let Some(dv) = object_field(vm, pawn, "DrivenVehicle")? {
-        if unloaded(vm, dv) {
-            return Err(refused("the suspend query of a DrivenVehicle the store has not loaded (a load is a write)"));
-        }
-        if is_vehicle(class_of(vm, dv)?) {
-            return Ok(true);
-        }
+    if unloaded(vm, pawn) {
+        return Err(refused("the suspend query of a pawn the store has not loaded (a load is a write)"));
+    }
+    // No fields on `DrivenVehicle` are read; only its handle's class chain is tested
+    // (`NATIVE_INVENTORY_PICKUP_GAPS.md` §2.5, UNVERIFIED).
+    if let Some(dv) = object_field(vm, pawn, "DrivenVehicle")?
+        && is_vehicle(class_of(vm, dv)?)
+    {
+        return Ok(true);
     }
     if vm.space.classes.by_path(ENGINE_PAWN).is_some_and(|p| vm.space.classes.is_child_of(pclass, p)) {
         return Ok(false);
@@ -973,9 +969,7 @@ fn shrink_step(vm: &mut Vm, h: &HudState, owner: ObjRef, candidates: &[ObjRef]) 
         return Ok(None);
     }
     if let Some(player) = object_field(vm, owner, "Player")? {
-        if unloaded(vm, player) {
-            return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
-        }
+        // No fields on `Player` are read; only its handle's class chain and identity in `GamePlayers` are tested.
         let pclass = class_of(vm, player)?;
         let classes = &vm.space.classes;
         if classes.by_path(ENGINE_LOCAL_PLAYER).is_some_and(|lp| classes.is_child_of(pclass, lp)) {
