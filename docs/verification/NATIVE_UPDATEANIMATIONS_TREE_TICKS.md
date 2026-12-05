@@ -239,11 +239,16 @@ After `UpdateAnimations`, `UpdateAnimSets` returns and `ApplyBodyClassStartingVa
 2. **By fit:** the 4-byte shift past `CachedNumDesiredBones`, and the component's tag field, anim-set list and the
    set's sequence list.
 3. **Not read:**
-   - the virtual called on the old sequence's `MetaData` objects;
-   - the found sequence's mesh link-up;
+   - the virtual called on the old sequence's `MetaData` objects *(read since in
+     [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 2.3, decision
+     `2026-12-05-81`)*;
+   - the found sequence's mesh link-up *(read since in
+     [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 2.4, decision
+     `2026-12-05-81`)*;
    - the lookup's fallback switch;
    - which name the additive override builds from when `bIsIssuingNotifies` keeps the old name (issuing, name not
-     None);
+     None) *(read since in [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md)
+     section 2.1, decision `2026-12-05-81`)*;
    - which anim sets her mesh's list holds at `UpdateAnimations` (it decides whether `ADD_Idle` matches).
 4. **The hub's call:** NATIVE_ANIM_NODE_INIT.md D's missing additive override and its issuing-notifies guard (section
    3), and an anim-set preload if the lookup needs one.

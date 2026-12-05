@@ -147,6 +147,8 @@ class-code loads and the name table unchanged:
 1. **UNVERIFIED:** every rule above.
 2. **By fit:** the mesh's native fields (its reference skeleton, the bone count, each bone's parent, the bone-name
    table).
-3. **Not read:** what the game does with bone indices past 255 or component positions past 254 (the port refuses);
+3. **Not read:** what the game does with bone indices past 255 or component positions past 254 (the port refuses)
+   *(read since in [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 3.1,
+   decision `2026-12-05-81`)*;
    which bone the game's name table gives for a duplicated bone name (the port refuses such a skeleton; Maya's has
    none).
