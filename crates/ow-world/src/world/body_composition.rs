@@ -988,12 +988,41 @@ fn socket_plan(vm: &Vm, x: &Socket, socket: &Value) -> Result<Option<SocketAttac
     Ok(Some(sa))
 }
 
+fn check_struct_defined_rec(vm: &Vm, sid: StructId, seen: &mut Vec<StructId>) -> Result<(), VmError> {
+    if seen.contains(&sid) {
+        return Err(script(format!("cyclic struct layout {sid:?}")));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| script(format!("struct {sid:?} has no layout")))?;
+    seen.push(sid);
+    let nested: Vec<StructId> = layout
+        .fields()
+        .filter_map(|(_, d)| match d.kind {
+            PropKind::Struct(inner) => Some(inner),
+            _ => None,
+        })
+        .collect();
+    for inner in nested {
+        check_struct_defined_rec(vm, inner, seen)?;
+    }
+    seen.pop();
+    Ok(())
+}
+
+fn safe_struct_zero(vm: &Vm, sid: StructId) -> Result<Value, VmError> {
+    check_struct_defined_rec(vm, sid, &mut Vec::new())?;
+    Ok(vm.space.classes.zero_value(&PropKind::Struct(sid)))
+}
+
 /// The `Attachments` entry for `component`: `Component`, `BoneName`, the offsets and a unit scale. The preflight builds
 /// it with the new component's template standing in for the component (the made copy has the template's class) and
 /// checks it against the heap's write rules (review r1 of #641, item 2); the write builds it again with the made one.
 fn socket_entry(vm: &Vm, sa: &SocketAttach, component: ObjRef) -> Result<Value, VmError> {
     let entry = sa.entry.ok_or_else(|| script("socket entry struct missing".into()))?;
-    let mut e = vm.space.classes.zero_value(&PropKind::Struct(entry));
+    let mut e = safe_struct_zero(vm, entry)?;
     set_field(vm, &mut e, "Component", Value::Object(Some(component)), "Attachment")?;
     set_field(vm, &mut e, "BoneName", Value::Name(sa.bone), "Attachment")?;
     let put = |vm: &Vm, e: &mut Value, f: &str, parts: [&str; 3], values: [Value; 3]| -> Result<(), VmError> {
@@ -1288,7 +1317,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
     // Every field the writes use, probed before any write (review r1 of #542, item 5).
     let switch_bits = int(&field(vm, &i.replicated, "SwitchStateBitField", "ReplicatedInstanceDataState")?) as u32;
     let active_switch_values = int(&field(vm, &i.replicated, "ActiveSwitchValues", "ReplicatedInstanceDataState")?) as u32;
-    let zero = vm.space.classes.zero_value(&PropKind::Struct(entry_struct));
+    let zero = safe_struct_zero(vm, entry_struct)?;
     for name in ["Name", "Type", "DeleteByOwner", "ComponentData", "Float", "Int", "BitsRequiredForMaxSwitchValue", "BodyCompositionIndex"] {
         field(vm, &zero, name, "InstanceDataUnion")?;
     }
@@ -1745,7 +1774,7 @@ pub fn build_then(vm: &mut Vm, i: Inputs, check: impl FnOnce(&Vm) -> Result<(), 
 
 /// A zero entry with `copied` fields taken from `data` (the note's entry contract).
 fn entry_from(vm: &Vm, plan: &Plan, data: &Value, copied: &[&str]) -> Result<Value, VmError> {
-    let mut e = vm.space.classes.zero_value(&PropKind::Struct(plan.entry_struct));
+    let mut e = safe_struct_zero(vm, plan.entry_struct)?;
     for name in copied {
         let v = field(vm, data, name, "InstanceDataUnion")?;
         set_field(vm, &mut e, name, v, "InstanceDataUnion")?;

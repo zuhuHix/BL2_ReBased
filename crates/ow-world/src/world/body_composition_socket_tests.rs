@@ -717,3 +717,33 @@ fn a_socket_build_then_initialize_rb_physics_fixes_the_child() {
     assert_eq!(prop(&e.vm, parent, "bSkelCompFixed"), Value::Bool(true), "the parent");
     assert_eq!(prop(&e.vm, made, "bSkelCompFixed"), Value::Bool(true), "the socket child, through the record");
 }
+
+/// Regression: a declared-only (undefined) `Attachments` element struct must return `VmError::Script` write-free
+/// instead of panicking inside `ClassTable::zero_value`.
+#[test]
+fn undefined_attachments_entry_struct_returns_write_free_script_error() {
+    let mut e = env();
+    let undef_sid = e.vm.space.classes.declare_struct("Test.UndefinedAttachmentEntry").unwrap();
+    let parent_super = e.vm.space.classes.by_path("Engine.SkeletalMeshComponent").unwrap();
+    let p_att = PropertyDecl::new(
+        e.vm.space.names.intern("Attachments"),
+        PropKind::Array(Box::new(PropKind::Struct(undef_sid))),
+    );
+    let bad_parent_cls = e
+        .vm
+        .space
+        .classes
+        .define("Test.BadAttachmentsSkeletalMeshComponent", Some(parent_super), vec![p_att])
+        .unwrap();
+    let s = socket(&mut e, "Shield", "Hips", [0.0; 3], [0; 3]);
+    let (_, mesh) = parent_with(&mut e, vec![s], None);
+    let pt = e.vm.space.alloc(bad_parent_cls, "BadParentTemplate", None, Origin::Runtime).unwrap();
+    let p_mesh = e.vm.space.prop(bad_parent_cls, "SkeletalMesh").unwrap();
+    e.vm.space.write(pt, PropAddr::scalar(p_mesh), Value::Object(Some(mesh))).unwrap();
+    let head = child(&mut e, "Shield_Template");
+    let p = body(&mut e, pt, &[(head, "Shield")]);
+    let before = e.vm.space.heap.committed_writes();
+    let err = run(&mut e, p).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for undefined Attachments struct, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), before, "zero writes on undefined struct");
+}
