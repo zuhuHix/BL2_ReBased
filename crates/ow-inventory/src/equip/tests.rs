@@ -603,6 +603,25 @@ fn calculate_weapon_base_values_without_a_type_writes_zero_bases_and_scales_mome
         assert_eq!(w.get(full, &format!("{name}BaseValue")), Value::Float(7.5), "{name} untouched");
         assert_eq!(w.get(full, name), Value::Float(7.5), "{name} untouched");
     }
+
+    // Write-free preflight: overflowing InstantHitMomentum * 100.0 or a malformed modifier stack in an after-momentum
+    // attribute must fail with zero committed_writes and leave all 22 bases untouched.
+    w.set(full, "ShotCostBaseValue", Value::Int(9));
+    w.set(full, "ShotCost", Value::Int(9));
+    w.set(mod_obj, "Value", Value::Float(f32::MAX));
+    let before_overflow = w.vm.space.heap.committed_writes();
+    assert!(matches!(calculate_weapon_base_values(&mut w.vm, full), Err(VmError::Script { .. })));
+    assert_eq!(w.vm.space.heap.committed_writes(), before_overflow, "overflowing momentum must be write-free");
+    assert_eq!(w.get(full, "ShotCostBaseValue"), Value::Int(9));
+
+    // Malformed modifier element in an after_plan attribute stack (`ZoomedRateModifierStack`) must also be write-free.
+    w.set(mod_obj, "Value", Value::Float(5.0));
+    let zoom_stack = w.vm.space.prop(full_cls, "ZoomedRateModifierStack").unwrap();
+    *w.vm.space.slot_mut(full, PropAddr::scalar(zoom_stack)).unwrap() = Value::array(vec![Value::Int(42)]);
+    let before_bad_stack = w.vm.space.heap.committed_writes();
+    assert!(matches!(calculate_weapon_base_values(&mut w.vm, full), Err(VmError::Script { .. })));
+    assert_eq!(w.vm.space.heap.committed_writes(), before_bad_stack, "bad after_plan stack must be write-free");
+    assert_eq!(w.get(full, "ShotCostBaseValue"), Value::Int(9));
 }
 
 #[test]

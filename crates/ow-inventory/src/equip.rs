@@ -701,14 +701,98 @@ const NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE: [(&str, bool); 13] = [
     ("ZoomedRate", false),
 ];
 
+/// Reads and validates an attribute's modifier stack purely read-only, mirroring `ow_attr::storage::let_base`, so
+/// `calculate_weapon_base_values_none_type` can preflight all 22 attributes and `InstantHitMomentum * 100.0` with zero
+/// heap writes on any error.
+fn preflight_stack_mods(
+    space: &ow_object::heap::ObjectSpace,
+    owner: ObjRef,
+    stack: ow_object::ids::PropId,
+) -> Result<Vec<ow_attr::stack::Modifier>, VmError> {
+    let items = match space.read(owner, PropAddr::scalar(stack))? {
+        Value::Array(items) => items,
+        other => {
+            return Err(bad(
+                CALCULATE_WEAPON_BASE_VALUES,
+                format!("modifier stack holds a {}, not an array", other.kind_name()),
+            ));
+        }
+    };
+    let mut mods = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        match item {
+            Value::Object(None) => {}
+            Value::Object(Some(m)) => {
+                let m_class = space.heap.get(*m)?.class;
+                let missing = || {
+                    bad(
+                        CALCULATE_WEAPON_BASE_VALUES,
+                        format!("attribute modifier {m:?} has no Type or Value property"),
+                    )
+                };
+                let type_prop = space.prop(m_class, "Type").ok_or_else(missing)?;
+                let value_prop = space.prop(m_class, "Value").ok_or_else(missing)?;
+                let raw = match space.read(*m, PropAddr::scalar(type_prop))? {
+                    Value::Byte(b) => i64::from(*b),
+                    Value::Int(i) => i64::from(*i),
+                    other => {
+                        return Err(bad(
+                            CALCULATE_WEAPON_BASE_VALUES,
+                            format!("attribute modifier {m:?} has a {} Type", other.kind_name()),
+                        ));
+                    }
+                };
+                let value = match space.read(*m, PropAddr::scalar(value_prop))? {
+                    Value::Float(x) => *x,
+                    other => {
+                        return Err(bad(
+                            CALCULATE_WEAPON_BASE_VALUES,
+                            format!("attribute modifier {m:?} has a {} Value", other.kind_name()),
+                        ));
+                    }
+                };
+                if let Some(kind) = ModifierType::from_raw(raw) {
+                    mods.push(ow_attr::stack::Modifier {
+                        kind,
+                        value,
+                        id: ow_attr::stack::ModifierId(0),
+                    });
+                }
+            }
+            other => {
+                return Err(bad(
+                    CALCULATE_WEAPON_BASE_VALUES,
+                    format!("modifier stack element is a {}, not an object", other.kind_name()),
+                ));
+            }
+        }
+    }
+    Ok(mods)
+}
+
 /// `WillowWeapon.CalculateWeaponBaseValues` when `WeaponTypeDefinition == None` (`NATIVE_MISSION_AND_EQUIP_GAPS.md`
-/// section 4.2, UNVERIFIED): preflights every target attribute declaration before writing any base, then writes the
-/// 22 non-overheat bases in exact script order (`CombineForm::Vm5F`, no notifications), scales `InstantHitMomentum`
-/// base to `effective * 100.0` at step 5, and leaves the 3 overheat attributes untouched.
+/// section 4.2, UNVERIFIED): preflights every target attribute declaration, base/value slot writability, modifier
+/// stack, and `InstantHitMomentum * 100.0` finiteness with zero writes before mutating any base, then writes the 22
+/// non-overheat bases in exact script order (`CombineForm::Vm5F`, no notifications), scales `InstantHitMomentum` base
+/// to `effective * 100.0` at step 5, and leaves the 3 overheat attributes untouched.
 fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmError> {
     const MOMENTUM_SCALE: f32 = 100.0;
+    let form = CombineForm::Vm5F;
     let class = vm.space.heap.get(weapon)?.class;
-    let resolve_attr = |name: &str| -> Result<(ow_object::ids::PropId, ow_object::layout::AttrCompanions, NumKind), VmError> {
+    let zero_val = |kind: NumKind, is_int: bool| -> Value {
+        match (kind, is_int) {
+            (NumKind::Int, true) => Value::Int(0),
+            (NumKind::Byte, _) => Value::Byte(0),
+            (k, _) => match ow_attr::stack::store_as(0.0, k) {
+                Combined::Float(x) => Value::Float(x),
+                Combined::Int(i) => Value::Int(i),
+                Combined::Byte(b) => Value::Byte(b),
+            },
+        }
+    };
+    let resolve_attr = |name: &str,
+                        is_int: bool|
+     -> Result<(ow_object::layout::AttrCompanions, Value, Vec<ow_attr::stack::Modifier>), VmError> {
         let prop = vm.space.prop(class, name).ok_or_else(|| {
             bad(
                 CALCULATE_WEAPON_BASE_VALUES,
@@ -743,102 +827,101 @@ fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result
                 ));
             }
         };
-        // Verify slots exist on weapon before mutating anything.
+        let base_decl = vm
+            .space
+            .classes
+            .decl(companions.base)
+            .ok_or_else(|| bad(CALCULATE_WEAPON_BASE_VALUES, format!("{name} base has no declaration")))?;
+        let base_kind = match base_decl.kind {
+            PropKind::Int | PropKind::IntAttribute => NumKind::Int,
+            PropKind::Byte { .. } | PropKind::ByteAttribute { .. } => NumKind::Byte,
+            PropKind::Float | PropKind::FloatAttribute => NumKind::Float,
+            _ => {
+                return Err(bad(
+                    CALCULATE_WEAPON_BASE_VALUES,
+                    format!("{name} base is declared as {:?}, not numeric", base_decl.kind),
+                ));
+            }
+        };
+        let rhs = zero_val(base_kind, is_int);
+        // Verify slots exist, modifier stack is valid, and both base and recomputed value writes fit before mutating.
         let _ = vm.space.read(weapon, PropAddr::scalar(companions.value))?;
         let _ = vm.space.read(weapon, PropAddr::scalar(companions.base))?;
-        let _ = vm.space.read(weapon, PropAddr::scalar(companions.stack))?;
-        Ok((prop, companions, kind))
+        let mods = preflight_stack_mods(&vm.space, weapon, companions.stack)?;
+        let recomputed = match ow_attr::stack::combine(0.0, &mods, form, kind) {
+            Combined::Float(x) => Value::Float(x),
+            Combined::Int(i) => Value::Int(i),
+            Combined::Byte(b) => Value::Byte(b),
+        };
+        vm.space.heap.check_write_in(&vm.space.classes, weapon, PropAddr::scalar(companions.base), &[], &rhs)?;
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, weapon, PropAddr::scalar(companions.value), &[], &recomputed)?;
+        Ok((companions, rhs, mods))
     };
 
-    // Preflight all 22 attributes before writing any base (write-free on schema/slot error).
+    // Write-free preflight of all 22 attributes + scaled InstantHitMomentum before any heap write.
     let mut before_plan = Vec::with_capacity(NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE.len());
-    let mut momentum_plan = None;
+    let mut momentum_scaled: Option<(ow_object::layout::AttrCompanions, f32)> = None;
     for &(name, is_int) in &NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE {
-        let resolved = resolve_attr(name)?;
+        let (companions, rhs, mods) = resolve_attr(name, is_int)?;
         if name == "InstantHitMomentum" {
-            if resolved.2 != NumKind::Float {
+            let Combined::Float(effective_momentum) = ow_attr::stack::combine(0.0, &mods, form, NumKind::Float) else {
                 return Err(bad(
                     CALCULATE_WEAPON_BASE_VALUES,
                     "InstantHitMomentum is not a float attribute",
                 ));
+            };
+            let scaled = effective_momentum * MOMENTUM_SCALE;
+            if !scaled.is_finite() {
+                return Err(bad(
+                    CALCULATE_WEAPON_BASE_VALUES,
+                    format!("InstantHitMomentum * {MOMENTUM_SCALE} is not finite ({scaled})"),
+                ));
             }
-            momentum_plan = Some(resolved);
+            let recomputed = match ow_attr::stack::combine(scaled, &mods, form, NumKind::Float) {
+                Combined::Float(x) => Value::Float(x),
+                _ => {
+                    return Err(bad(
+                        CALCULATE_WEAPON_BASE_VALUES,
+                        "InstantHitMomentum is not a float attribute",
+                    ));
+                }
+            };
+            vm.space.heap.check_write_in(
+                &vm.space.classes,
+                weapon,
+                PropAddr::scalar(companions.base),
+                &[],
+                &Value::Float(scaled),
+            )?;
+            vm.space.heap.check_write_in(
+                &vm.space.classes,
+                weapon,
+                PropAddr::scalar(companions.value),
+                &[],
+                &recomputed,
+            )?;
+            momentum_scaled = Some((companions, scaled));
         }
-        before_plan.push((resolved.1, resolved.2, is_int));
+        before_plan.push((companions, rhs));
     }
     let mut after_plan = Vec::with_capacity(NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE.len());
     for &(name, is_int) in &NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE {
-        let resolved = resolve_attr(name)?;
-        after_plan.push((resolved.1, resolved.2, is_int));
+        let (companions, rhs, _) = resolve_attr(name, is_int)?;
+        after_plan.push((companions, rhs));
     }
-    let (momentum_prop, momentum_companions, _) = momentum_plan.ok_or_else(|| {
+    let (momentum_companions, scaled) = momentum_scaled.ok_or_else(|| {
         bad(CALCULATE_WEAPON_BASE_VALUES, "InstantHitMomentum missing from base-value plan")
     })?;
 
-    let zero_val = |kind: NumKind, is_int: bool| -> Value {
-        match (kind, is_int) {
-            (NumKind::Int, true) => Value::Int(0),
-            (NumKind::Byte, _) => Value::Byte(0),
-            (k, _) => match ow_attr::stack::store_as(0.0, k) {
-                Combined::Float(x) => Value::Float(x),
-                Combined::Int(i) => Value::Int(i),
-                Combined::Byte(b) => Value::Byte(b),
-            },
-        }
-    };
-
-    let form = CombineForm::Vm5F;
-    let mut saved_before = Vec::with_capacity(before_plan.len());
-    for &(companions, _, _) in &before_plan {
-        let old_base = vm.space.read(weapon, PropAddr::scalar(companions.base))?.clone();
-        let old_value = vm.space.read(weapon, PropAddr::scalar(companions.value))?.clone();
-        saved_before.push((companions, old_base, old_value));
+    // Commit phase (every attribute and scaled momentum preflighted write-free above).
+    for (companions, rhs) in before_plan {
+        ow_attr::registry::let_base(&mut vm.space, weapon, companions, rhs, form)?;
     }
-    let rollback_before = |vm: &mut Vm, saved: Vec<(ow_object::layout::AttrCompanions, Value, Value)>| {
-        for (companions, old_base, old_value) in saved {
-            if let Ok(slot) = vm.space.slot_mut(weapon, PropAddr::scalar(companions.base)) {
-                *slot = old_base;
-            }
-            if let Ok(slot) = vm.space.slot_mut(weapon, PropAddr::scalar(companions.value)) {
-                *slot = old_value;
-            }
-        }
-    };
-    for (companions, kind, is_int) in before_plan {
-        if let Err(e) = ow_attr::registry::let_base(&mut vm.space, weapon, companions, zero_val(kind, is_int), form) {
-            rollback_before(vm, saved_before);
-            return Err(e.into());
-        }
-    }
-    let effective_momentum = match vm.space.read(weapon, PropAddr::scalar(momentum_prop)) {
-        Ok(Value::Float(x)) => *x,
-        Ok(other) => {
-            let kind_name = other.kind_name();
-            rollback_before(vm, saved_before);
-            return Err(bad(
-                CALCULATE_WEAPON_BASE_VALUES,
-                format!("InstantHitMomentum holds {kind_name}, not a float"),
-            ));
-        }
-        Err(e) => {
-            rollback_before(vm, saved_before);
-            return Err(e.into());
-        }
-    };
-    let scaled = effective_momentum * MOMENTUM_SCALE;
-    if !scaled.is_finite() {
-        rollback_before(vm, saved_before);
-        return Err(bad(
-            CALCULATE_WEAPON_BASE_VALUES,
-            format!("InstantHitMomentum * {MOMENTUM_SCALE} is not finite ({scaled})"),
-        ));
-    }
-    if let Err(e) = ow_attr::registry::let_base(&mut vm.space, weapon, momentum_companions, Value::Float(scaled), form) {
-        rollback_before(vm, saved_before);
-        return Err(e.into());
-    }
-    for (companions, kind, is_int) in after_plan {
-        ow_attr::registry::let_base(&mut vm.space, weapon, companions, zero_val(kind, is_int), form)?;
+    ow_attr::registry::let_base(&mut vm.space, weapon, momentum_companions, Value::Float(scaled), form)?;
+    for (companions, rhs) in after_plan {
+        ow_attr::registry::let_base(&mut vm.space, weapon, companions, rhs, form)?;
     }
     Ok(())
 }
