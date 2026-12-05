@@ -967,10 +967,10 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
     };
     match bare_hit(ParityMode::Off, "Pawn_Armored", None, shield) {
         Err(VmError::NotYet(n)) => {
-            // Since lane IMPL-LINKS-3-4-TAIL the stage is ported in Off: this toy shield would reach 0, so the plan refuses
-            // with the shield-depleted handler's NotRead.
+            // Stage 10's OnShieldDepleted now runs; this toy world has no GlobalSkillManager, so preflight refuses
+            // lazy GlobalSkillManager creation before any write.
             assert_eq!(n.missing, ow_core::Missing::NotRead);
-            assert!(n.to_string().contains(crate::shield_stage::DEPLETED), "{n}");
+            assert!(n.to_string().contains(crate::shield_depleted::LAZY_SKILL_MANAGER), "{n}");
         }
         other => panic!("{other:?}"),
     }
@@ -1399,7 +1399,8 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let _ = player_body;
     set(vm, pipeline, "DamageTypeDef", Value::Object(None));
     // With DamageTypeDef = None, shield absorbs 10.0 (20.0 * 0.5 AI scale, factor 1.0, carry 0.0, RecentDamage skipped)
-    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) refuses at DEPLETED before committing the pool.
+    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) now runs OnShieldDepleted (#840), draining the
+    // pool to 0.0 and carrying 35.0 to health (below stage 15's threshold -> FinalDamage 35.0).
     set(vm, player, "HealthVar", Value::Float(40.0));
     set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
     let sum_sh = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap().ret;
@@ -1408,13 +1409,11 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     assert_eq!(crate::hit::access::field(vm, &sum_sh, "FinalDamage"), Some(Value::Float(0.0)));
     assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0));
     set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
-    let err = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap_err();
-    assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::DEPLETED)),
-        "{err:?}"
-    );
-    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0), "shield pool unchanged on stage-10 refusal");
-    assert_eq!(get(vm, shield_pool, "PoolIdleDelayStartTime"), Value::Float(1.25), "shield pool idle time unchanged");
+    let sum_dep = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "DamageDealtToShields"), Some(Value::Float(90.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "DamageSeverityPercent"), Some(Value::Float(0.9)));
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "FinalDamage"), Some(Value::Float(35.0)));
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(0.0), "depleting hit drains shield pool to 0");
 
     // 4. Stage-15 refusal (TIMER_START) with BOTH a tracked hit region AND a shield pool on a WillowPlayerPawn
     // inheriting WillowPawn: neither the shield pool nor `HitRegionDamageList` mutates.

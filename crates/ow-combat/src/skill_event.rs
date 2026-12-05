@@ -19,9 +19,9 @@
 //!   structs (matched by canonical `StructId` via `ClassTable::struct_by_path`) + stored `Value::Array` of matching
 //!   `Value::Struct`;
 //! - any matching skill (`SkillInstigator == EventInstigator`, including both `None`, and `Definition` set): unread
-//!   event (`10, 11, 14, 17..=22, 27..=29, 31..=33, 35, 36, 40..=42`) or non-None `Pipeline` -> typed `NotRead`;
-//!   read/no-handler event (`0..=9, 12, 13, 15, 16, 23..=26, 30, 34, 37..=39, 43..=255`) with no damage data -> typed
-//!   `NotPorted` ([`SKILL_HANDLER`]);
+//!   event (`11, 14, 17..=22, 27..=29, 33, 35, 36, 40..=42`) or non-None `Pipeline` -> typed `NotRead`;
+//!   read/no-handler event (`0..=10, 12, 13, 15, 16, 23..=26, 30..=32, 34, 37..=39, 43..=255`) with no damage data ->
+//!   typed `NotPorted` ([`SKILL_HANDLER`]);
 //! - non-empty `DeferredSkillActivationList` -> typed `NotPorted` ([`DEFERRED_ACTIVATIONS`]);
 //! - supported path (no matching skill and empty deferred queue): writes `bAllowSkillActivation = true` and returns
 //!   nothing.
@@ -53,9 +53,10 @@ const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
 
 /// Whether `event` is one whose skill handler is unread or has an open response filter
 /// (`NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 5.1; events 30, 34, 38, and 39 were read in
-/// `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2, review r1 of #828).
+/// `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2, review r1 of #828; events 10, 31, and 32 were read in
+/// `NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` section 3.2/3.3, #840).
 pub fn is_unread_event(event: u8) -> bool {
-    matches!(event, 10 | 11 | 14 | 17..=22 | 27..=29 | 31..=33 | 35 | 36 | 40..=42)
+    matches!(event, 11 | 14 | 17..=22 | 27..=29 | 33 | 35 | 36 | 40..=42)
 }
 
 fn resident_with(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
