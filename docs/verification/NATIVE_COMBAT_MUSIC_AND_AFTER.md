@@ -10,7 +10,7 @@ here is UNVERIFIED in the running game.**
 SetDefaultPhysics' rule, the spawns of links 3 and 4 also meet new stops first. This note reads both.
 
 **Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
-section 2 closes all five remaining `combat_music.rs` `NotRead` gaps (`PAWN_QUERY` via `Actor.GetAPawn()`,
+section 2 supplies clean-room contracts for all five remaining `combat_music.rs` `NotRead` gaps (`PAWN_QUERY` via `Actor.GetAPawn()`,
 `MATERIAL_SLOTS` via `WillowEffectCoordinator` + `Mesh.SetMaterial` with approved Hub ruling R1 (decision `2026-12-05-04`), `MANAGER_CLASS` and
 `DAMAGE_DEFAULT` residency/CDO boundaries, and the full `CombatMusicManager` `THREAT_MODEL` including `CalculateThreat`,
 `AddThreat`, `Update`, and `GameReplicationInfo.MusicInfo`).

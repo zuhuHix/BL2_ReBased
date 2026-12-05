@@ -3,10 +3,10 @@
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION`, analyst only. Docs
 only: no code, no dependency, and no bounds check changed. Decision `2026-12-05-04`.
 
-- **Why:** Four Phase 4 `crates/ow-combat` modules still contained 12 `NotYet::NotRead` sites blocking clean Off
+- **Why:** Four Phase 4 `crates/ow-combat` modules still contained 12 `NotRead` sites blocking clean Off
   execution: `combat_music.rs` (`PAWN_QUERY`, `MATERIAL_SLOTS`, `MANAGER_CLASS`, `DAMAGE_DEFAULT`, `THREAT_MODEL`),
   `links34_tail.rs` (`OTHER_BALANCE`, `NAME_FIXUP`, `KILL_BOOKKEEPING`), `hit/opinion.rs` (non-`WillowPawn`
-  `Engine.Pawn` subclasses, non-pawn / non-`PawnAllegiance` / non-`Controller` `Other`, and `Value::Class`), and
+  `Engine.Pawn` subclasses, non-pawn / non-`PawnAllegiance` / non-`Controller` `Other`, and class references), and
   `pawn_interface.rs` (`WillowAIPawn.QueryInterface(IPlayerMaster)`).
 - **What:**
   - new clean-room behaviour note `docs/verification/NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md`;

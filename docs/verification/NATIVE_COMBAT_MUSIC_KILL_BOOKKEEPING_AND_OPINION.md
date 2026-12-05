@@ -2,9 +2,10 @@
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION` (decision `2026-12-05-04`), the analyst half of the clean room: **this lane edits zero production code; a fresh implementer codes from this note alone.** Raw analysis output stays under ignored `local/analysis/combat_tail/`. This note is written in our own words as behaviour only: no decompiler output, pseudo-code, addresses, offsets, storage widths, or listing structure appear here. Field and enum names come from the installed cooked packages (`WillowGame.upk`, `GearboxFramework.upk`, `Engine.upk`, `Core.upk`). **Every rule below is UNVERIFIED in the running game** until checked with the bl-sdk live-check plan in section 7.
 
-## 0. Scope and summary of all 12 closed `NotYet::NotRead` sites
+## 0. Scope and summary of all 12 `NotRead` sites
 
-This note closes all 12 remaining unread native sites across four Phase 4 `crates/ow-combat` modules:
+This note supplies clean-room evidence and contracts for all 12 remaining unread native sites across four Phase 4
+`crates/ow-combat` modules (runtime refusals remain on `main` until implemented):
 
 | Group | Rust site | `NotYet` constant / boundary | Native behaviour summary (all UNVERIFIED in game) | Hub ruling needed? |
 |---|---|---|---|---|
@@ -18,7 +19,7 @@ This note closes all 12 remaining unread native sites across four Phase 4 `crate
 | 2 | `links34_tail.rs:232` | `KILL_BOOKKEEPING` (`WillowPlayerController.NotifyKilledEnemy`) | Three sequential stages: (1) if `SkillManager.IsSkillActive(this, PlayerSkillTree.GetActionSkill())`, increments `STAT_PLAYER_KILLS_ACTION_SKILL` on `PlayerStats` and runs `UnlockAchievementIfConditionsMet(AUT_ActionSkillKill, PlayerClass.CharacterNameId.CharacterName, total, true, true, false)`; (2) prepends `(EnemyName, WorldInfo.TimeSeconds)` to `RecentKillHistory` (capped at 25), updates `CurrKillingSpree` against `GlobalsDefinition.MaxTimeBetweenSpreeKills`, and updates `STAT_PLAYER_KILLS_HIGHEST_SPREE` high-water mark; (3) scans `GlobalsDefinition.AchievementData` for `AUT_SpeedyKills` entries (`Count-EnemyName` within `IntData` seconds) and invokes `ClientUnlockAchievement`. | **Approved R2** (headless Off platform achievement sink for `ClientUnlockAchievement`, extending `2026-12-04-05`) |
 | 3 | `hit/opinion.rs:141` | Non-`WillowPawn` `Engine.Pawn` subclasses | Every non-`WillowPawn` `Engine.Pawn` subclass (`Vehicle`, `SVehicle`, `WillowVehicleBase`, `WillowVehicle`, `WillowWeaponPawn`, `GamePawn`, `GearboxPawn`, etc.) inherits `Pawn`'s `ITargetable.GetAllegiance()` (`Pawn.Allegiance`) and `Pawn.GetOpinion(Other)` (no charm layer). `DeployableTurretActor` extends `WillowAIPawn` and inherits `WillowPawn`'s rule. | No |
 | 3 | `hit/opinion.rs:153` | Non-pawn / non-`PawnAllegiance` / non-`Controller` `Other` | Package census shows exactly three `ITargetable` actor hierarchies: `Engine.Pawn`, `WillowGame.WillowInteractiveObject`, and `WillowGame.WillowProjectile`. Both `WillowInteractiveObject` and `WillowProjectile` return their own `Allegiance` field from `ITargetable.GetAllegiance()` and delegate `GetOpinion(Other)` to `Allegiance.GetObjectOpinion(Other)` (else `OPINION_Neutral`). `PawnAllegiance.GetObjectOpinion(Other)` asks `Other.QueryInterface(ITargetable)` first, else casts `Other` to `PawnAllegiance`; any other class yields no allegiance (`B = None`) -> `OPINION_Neutral`. | No |
-| 3 | `hit/opinion.rs:98` | `Value::Class(Some(_))` passed as `Other` | A `Class` object inherits `Object.QueryInterface`, does not implement `ITargetable`, and is not an instance of `PawnAllegiance`, so `B = None` and opinion is `OPINION_Neutral` (`IsFriendly` returns `false`). | No |
+| 3 | `hit/opinion.rs:98` | Non-`None` class reference passed as `Other` | A `Class` object inherits `Object.QueryInterface`, does not implement `ITargetable`, and is not an instance of `PawnAllegiance`, so `B = None` and opinion is `OPINION_Neutral` (`IsFriendly` returns `false`). | No |
 | 4 | `pawn_interface.rs:263` | `WillowAIPawn.QueryInterface(IPlayerMaster)` | Guarded against reentrancy on `this`; runs `Pawn`'s rule first; only if that yields `None` and the asked class is exact `WillowGame.IPlayerMaster` and `WillowAIPawn.PlayerMaster != None`, forwards `PlayerMaster.QueryInterface(IPlayerMaster)`. Field identified by layout fit across five `WillowAIPawn` native accessors, UNVERIFIED (fitted). | No |
 
 ## 1. Evidence and method
@@ -44,32 +45,23 @@ When `AIPawnBalanceDefinition.ApplyGradeCustomizations` receives a non-`None` ac
 - Non-`Pawn` actors (`Controller`, `WillowPlayerController`, `WillowInteractiveObject`, `WillowProjectile`, etc.) inherit `Actor`'s `None` return.
 - When `GetAPawn()` returns `None`, `AIPawnBalanceDefinition.ApplyGradeCustomizations` returns `false` immediately without running `OnSpawnCustomizations` and without logging `BaseBalanceDefinition`'s pure-virtual error line.
 
-**Off implementer contract (`combat_music.rs:233`):** Replace `NotYet::not_read(PAWN_QUERY, RECORD)` for `!is_a(vm, actor, "Engine.Pawn")?` with a clean `GradePlan::Answer` returning `answer = false` and `base_error = false`.
+**Off implementer contract (`combat_music.rs:233`):** Replace the `PAWN_QUERY` `NotRead` refusal for any actor that is not an `Engine.Pawn` subclass with a clean `GradePlan::Answer` returning `answer = false` and `base_error = false` (write-free).
 
 ### 2.2 `MATERIAL_SLOTS`: `WillowAIPawn.UpdatePlayThroughMaterial()`
 
-After the four gates already documented in `NATIVE_COMBAT_MUSIC_AND_AFTER.md` section 4 (`Mesh != None`, `BalanceDefinitionState.BalanceDefinition` is an `AIPawnBalanceDefinition`, current playthrough index in `0 .. PlayThroughs.Length`, and `PlayThroughs[idx].MeshMaterial != None`), the native runs:
-
-1. **Coordinator gate:** fetches `WillowGlobals.TheEffectsCoordinator`. If `WillowGlobals == None` or `TheEffectsCoordinator == None`, returns immediately with no writes.
-2. **Material array densification:** calls an effects-coordinator helper on `Mesh`. Because `Mesh` is a `SkeletalMeshComponent` (a `MeshComponent`), the helper checks whether `Mesh.Materials.Length < Mesh.GetNumElements()`. If so, for each index `i` from `0` to `Mesh.GetNumElements() - 1`, it queries `Mesh.GetMaterial(i)` and, when non-`None`, calls `Mesh.SetMaterial(i, mat)`.
-3. **Base-material range lookup (`WillowEffectCoordinator.GetBaseMaterials`):** queries `num_elements = Mesh.GetNumElements()`. Computes `start_index = Mesh.Materials.Length - num_elements` when `num_elements < Mesh.Materials.Length`, otherwise `start_index = 0`.
-4. **Override loop:** for each `i` from `start_index` to `Mesh.Materials.Length - 1`, calls `Mesh.SetMaterial(i, PlayThroughs[idx].MeshMaterial)`. `MeshComponent.SetMaterial(i, mat)` extends `Mesh.Materials` if needed, writes `Mesh.Materials[i] = mat` when the entry differs, and queues a deferred render-state reattach when attached.
+After the four gates already documented in `NATIVE_COMBAT_MUSIC_AND_AFTER.md` section 4 (`Mesh` non-`None`, `BalanceDefinitionState.BalanceDefinition` is an `AIPawnBalanceDefinition`, current playthrough index in `0 .. PlayThroughs.Length`, and `PlayThroughs[idx].MeshMaterial` non-`None`), the native checks `WillowGlobals.TheEffectsCoordinator` (returning immediately with no writes if either `WillowGlobals` or `TheEffectsCoordinator` is `None`). When present, an effects-coordinator helper ensures `Mesh.Materials` is populated up to `Mesh.GetNumElements()` (querying `Mesh.GetMaterial(i)` and calling `Mesh.SetMaterial(i, mat)` for non-`None` entries whenever `Mesh.Materials.Length < Mesh.GetNumElements()`). `WillowEffectCoordinator.GetBaseMaterials` then computes `start_index = max(0, Mesh.Materials.Length - Mesh.GetNumElements())`, and the loop applies `Mesh.SetMaterial(i, PlayThroughs[idx].MeshMaterial)` for every index `i` from `start_index` to `Mesh.Materials.Length - 1` (extending `Mesh.Materials` if needed, writing the slot when it differs, and queuing a deferred render-state reattach when attached).
 
 This routine reads no gameplay state beyond the balance playthrough entry and mutates only rendering material slots on `Mesh`.
 
-**Approved Hub Ruling R1 (2026-12-05, decision `2026-12-05-04`, extending `2026-12-04-05`, Off only, `Reference` unchanged):** In headless Off (where skeletal-mesh material slots, `GetNumElements()`, and `WillowEffectCoordinator` material overlays are presentation-only), once `WillowAIPawn.UpdatePlayThroughMaterial` passes its existing validation gates (`Mesh != None`, `AIPawnBalanceDefinition`, valid `PlayThroughs[idx]`, `MeshMaterial != None`), it returns `Ok(())` after emitting one explicit diagnostic log line when headless stand-ins are enabled (`LayerAbsent` when stand-ins are disabled) instead of refusing with `MATERIAL_SLOTS`.
+**Approved Hub Ruling R1 (2026-12-05, decision `2026-12-05-04`, extending `2026-12-04-05`, Off only, `Reference` unchanged):** In headless Off (where skeletal-mesh material slots, `GetNumElements()`, and `WillowEffectCoordinator` material overlays are presentation-only), once `WillowAIPawn.UpdatePlayThroughMaterial` passes its existing validation gates (`Mesh != None`, `AIPawnBalanceDefinition`, valid `PlayThroughs[idx]`, `MeshMaterial != None`), it succeeds after emitting one explicit diagnostic log line when headless stand-ins are enabled (and returns `LayerAbsent` write-free when stand-ins are disabled) instead of refusing with `MATERIAL_SLOTS`.
 
 ### 2.3 `MANAGER_CLASS`: `WillowGameInfo.GetCombatMusicManager()`
 
-When `GlobalCombatMusicManager == None`, the native:
-1. Lazily resolves the native class `WillowGame.CombatMusicManager` (always registered in the live executable).
-2. Constructs a new `WillowGame.CombatMusicManager` instance with `Outer = this` (the `WillowGameInfo` actor) and stores it in `GlobalCombatMusicManager`.
-3. Fetches `WillowGlobals.TheGlobalsDefinition`. When both the new manager and `TheGlobalsDefinition` are non-`None`, writes `TheGlobalsDefinition.CombatMusicProperties` into `CombatMusicManager.CombatMusicParams`.
-4. Returns `GlobalCombatMusicManager`.
+When `GlobalCombatMusicManager` is `None`, the native resolves the native class `WillowGame.CombatMusicManager` (always registered in the live executable), constructs a new `WillowGame.CombatMusicManager` with `Outer = this` (the `WillowGameInfo` actor), stores it in `GlobalCombatMusicManager`, copies `WillowGlobals.TheGlobalsDefinition.CombatMusicProperties` into `CombatMusicManager.CombatMusicParams` whenever both the new manager and `TheGlobalsDefinition` are non-`None`, and returns `GlobalCombatMusicManager`.
 
 `MANAGER_CLASS` in `combat_music.rs:305` is therefore a host class-residency boundary rather than an unread native branch.
 
-**Off implementer contract (`combat_music.rs:305`):** Ensure `WillowGame.CombatMusicManager` (and `WillowGame.CombatMusicParameters`) are preloaded in the combat world/harness class table (or lazily loaded from the package store before constructing) so `manager_plan` finds the defined class layout. Keep the load-free preflight invariants intact.
+**Off implementer contract (`combat_music.rs:305`):** Ensure `WillowGame.CombatMusicManager` (and `WillowGame.CombatMusicParameters`) are preloaded in the combat world/harness class table (or lazily loaded from the package store before constructing) so `manager_plan` finds the defined class layout. Keep the load-free preflight invariants intact (checking residency before constructing or writing `GlobalCombatMusicManager`).
 
 ### 2.4 `DAMAGE_DEFAULT`: `CombatMusicManager.PlayerDamagedByEnemy` CDO lookup
 
@@ -79,63 +71,24 @@ When `DamageType != None`, the native calls `Class.GetDefaultObject(false)` on t
 
 `DAMAGE_DEFAULT` in `combat_music.rs:468` is therefore a host CDO-materialization boundary.
 
-**Off implementer contract (`combat_music.rs:468`):** Materialize or read the `DamageType` class's default `bCausedByWorld` value (walking superclasses if not overridden on the subclass, after validating that `bCausedByWorld` is declared as a `Bool` on `Engine.DamageType`), returning `Ok(false)` when `true` and continuing to threat calculation when `false`.
+**Off implementer contract (`combat_music.rs:468`):** Materialize or read the `DamageType` class's default `bCausedByWorld` value (walking superclasses if not overridden on the subclass, after validating that `bCausedByWorld` is declared as a `Bool` on `Engine.DamageType`), returning `false` (no threat applied) when `true` and continuing to threat calculation when `false`.
 
 ### 2.5 `THREAT_MODEL`: Full `CombatMusicManager` threat model and state machine
 
 #### 2.5.1 `PlayerDamagedByEnemy(Player, Enemy, Damage, DamageType)`
 
-- Note: the `Damage` float parameter is **not** read by the native.
-- Gates (in order):
-  1. `CombatMusicParams == None` or `Enemy == None` -> return (no-op).
-  2. `DamageType != None` and `DamageType`'s default object has `bCausedByWorld == true` -> return (no-op).
-- Body:
-  1. `threat = CalculateThreat(Player, Enemy, CombatMusicParams.EnemyDamagesPlayerWeight)`.
-  2. `AddThreat(threat)`.
-- **No audio, Wwise, Kismet, or `GameReplicationInfo` calls occur inside `PlayerDamagedByEnemy`.** All side effects are pure state writes on `CombatMusicManager`.
+The `Damage` float parameter is **not** read by the native. `PlayerDamagedByEnemy` first checks two early-return no-op gates in order: if `CombatMusicParams` is `None` or `Enemy` is `None`, it returns; if `DamageType` is non-`None` and its default object has `bCausedByWorld == true`, it returns. Otherwise it computes `threat = CalculateThreat(Player, Enemy, CombatMusicParams.EnemyDamagesPlayerWeight)` and calls `AddThreat(threat)`. **No audio, Wwise, Kismet, or `GameReplicationInfo` calls occur inside `PlayerDamagedByEnemy`.** All side effects are pure state writes on `CombatMusicManager`.
 
 #### 2.5.2 `CalculateThreat(Player, Enemy, BaseWeight)`
 
-1. **Population-cost scaling:** fetches `GearboxEngineGlobals.ThePopulationMaster`. If `ThePopulationMaster != None`:
-   - `raw_scale = (float)ThePopulationMaster.MaxActorCost * 0.01`
-   - `scale = clamp(raw_scale, 0.75, 1.0)`
-   - `weight = BaseWeight / scale`
-   - If `ThePopulationMaster == None`, `weight = BaseWeight` unchanged.
-2. **Player `IBalancedActor` resolution:** if `Player != None`:
-   - If `Player` is a `WillowPlayerPawn`, candidate is `Player`.
-   - Otherwise calls `Player.GetAVehicle()` (`this` for `Engine.Vehicle` and subclasses, else `None`).
-   - Queries `IBalancedActor` on the candidate via `QueryInterface(IBalancedActor)`.
-3. **Enemy `IBalancedActor` resolution:** `Enemy` is a `WillowMind` (`Controller`):
-   - Reads `pawn = Enemy.Pawn`. If `pawn != None`:
-     - If `pawn` is a `WillowPawn`, candidate is `pawn`.
-     - Otherwise if `pawn.GetAVehicle()` is non-`None`, casts `Vehicle.Driver` to `WillowPawn` as candidate.
-     - Queries `IBalancedActor` on the candidate via `QueryInterface(IBalancedActor)`.
-4. **Level-difference multiplier:** if both `IBalancedActor` interfaces are non-`None`:
-   - `diff = EnemyBalanced.GetExpLevel() - PlayerBalanced.GetExpLevel()`
-   - Multiplies `weight` by the matching `CombatMusicParams` field:
-     - `diff >= 5`: `EnemyThreatMultiplierWhenLevelIsPlus5`
-     - `diff == 4`: `EnemyThreatMultiplierWhenLevelIsPlus4`
-     - `diff == 3`: `EnemyThreatMultiplierWhenLevelIsPlus3`
-     - `diff == 2`: `EnemyThreatMultiplierWhenLevelIsPlus2`
-     - `diff == 1`: `EnemyThreatMultiplierWhenLevelIsPlus1`
-     - `diff == 0`: `1.0` (unchanged)
-     - `diff == -1`: `EnemyThreatMultiplierWhenLevelIsMinus1`
-     - `diff == -2`: `EnemyThreatMultiplierWhenLevelIsMinus2`
-     - `diff == -3`: `EnemyThreatMultiplierWhenLevelIsMinus3`
-     - `diff == -4`: `EnemyThreatMultiplierWhenLevelIsMinus4`
-     - `diff <= -5`: `EnemyThreatMultiplierWhenLevelIsMinus5`
-5. If either `IBalancedActor` is absent, returns `weight` (population-scaled, no level multiplier).
+`CalculateThreat` starts with `weight = BaseWeight` and applies two multipliers in sequence:
+
+- **Population-cost scaling:** fetches `GearboxEngineGlobals.ThePopulationMaster`. When non-`None`, converts `ThePopulationMaster.MaxActorCost` to float, computes `scale = clamp(float(MaxActorCost) * 0.01, 0.75, 1.0)`, and sets `weight = BaseWeight / scale`. When `ThePopulationMaster` is `None`, `weight` stays `BaseWeight`.
+- **Level-difference multiplier:** resolves `IBalancedActor` on both sides via `QueryInterface(IBalancedActor)`. For `Player` (when non-`None`), the candidate is `Player` itself if it is a `WillowPlayerPawn`, otherwise `Player.GetAVehicle()` (`this` for `Engine.Vehicle` subclasses, else `None`). For `Enemy` (`WillowMind` / `Controller`), reads `pawn = Enemy.Pawn` and, when non-`None`, uses `pawn` if it is a `WillowPawn`, or casts `Vehicle.Driver` to `WillowPawn` if `pawn.GetAVehicle()` is non-`None`. When both `IBalancedActor` interfaces resolve, computes `diff = EnemyBalanced.GetExpLevel() - PlayerBalanced.GetExpLevel()` and multiplies `weight` by the matching `CombatMusicParams` multiplier (`EnemyThreatMultiplierWhenLevelIsPlus5` for `diff >= 5`, `Plus4`..`Plus1` for `+4`..`+1`, `1.0` for `0`, `Minus1`..`Minus4` for `-1`..`-4`, and `EnemyThreatMultiplierWhenLevelIsMinus5` for `diff <= -5`). When either `IBalancedActor` is absent, returns the population-scaled `weight` with no level multiplier.
 
 #### 2.5.3 `AddThreat(Delta)`
 
-Let `now = WorldInfo.TimeSeconds` and `prev = CurrentThreatValue`:
-1. If `prev == 0.0` and `Delta > 0.0`: sets `TimeOfNewCombatAction = now`.
-2. Gate: if `(Delta < 0.0 || bCombatMusicManagerEnabled)` **and** `(now - LastTimeMusicTimedOut > MaxDurationOfThisMoratorium)` (strict inequality):
-   - `next = min(prev + Delta, CombatMusicParams.HighestThreatAllowed)`.
-   - If `TargetedPlayerStates.Length > 0`: `next = max(next, CombatMusicParams.RequiredThreatValueIfTargeted)`.
-   - `CurrentThreatValue = next`.
-3. Floor: if `CurrentThreatValue <= 0.0`: sets `CurrentThreatValue = 0.0` and `TimeOfNewCombatAction = 0.0`.
-4. Surge accumulator: if `CurrentThreatValue > prev`: adds `(CurrentThreatValue - prev)` to `UpdateThreatDelta`.
+Let `now = WorldInfo.TimeSeconds` and `prev = CurrentThreatValue`. First, when `prev == 0.0` and `Delta > 0.0`, `AddThreat` records `TimeOfNewCombatAction = now`. Next, when (`Delta < 0.0` or `bCombatMusicManagerEnabled` is true) **and** `(now - LastTimeMusicTimedOut > MaxDurationOfThisMoratorium)` (strict inequality), it sets `CurrentThreatValue` to `min(prev + Delta, CombatMusicParams.HighestThreatAllowed)`, raising that value to at least `CombatMusicParams.RequiredThreatValueIfTargeted` whenever `TargetedPlayerStates.Length > 0`. Then, if `CurrentThreatValue <= 0.0`, it clamps `CurrentThreatValue = 0.0` and clears `TimeOfNewCombatAction = 0.0`. Finally, whenever `CurrentThreatValue > prev`, it adds `(CurrentThreatValue - prev)` to `UpdateThreatDelta`.
 
 #### 2.5.4 Sibling `CombatMusicManager` methods (read for completeness)
 
@@ -144,7 +97,7 @@ Let `now = WorldInfo.TimeSeconds` and `prev = CurrentThreatValue`:
   - Requires `CombatMusicParams != None`, `Enemy != None`, and `Enemy.AIComp != None`.
   - Calls `EnemyTargetChanged(Enemy, true)` first to clear any previous entry for `Enemy`.
   - Checks whether `Enemy.AIComp` is awake/active (its active-state query). If inactive, inserts `(Enemy, Player, InitialThreat = 0.0, StoppedTargetingPlayerTime = 0.0, bIsPlayerPet)` into `TargetedPlayerStates` (deduplicated by `Enemy` pointer).
-  - If active, computes `InitialThreat = CalculateThreat(Player, Enemy, Enemy.MyAIClass.CombatMusicTargetingThreat)`, inserts `(Enemy, Player, InitialThreat, 0.0, bIsPlayerPet)` into `TargetedPlayerStates`, calls `AddThreat(InitialThreat)`, and if `Enemy.MyAIClass != None && Enemy.MyAIClass.SpecialCombatMusicState != None`, sets `bHaveAddedEnemyWithCustomCombatMusic = true`.
+  - If active, computes `InitialThreat = CalculateThreat(Player, Enemy, Enemy.MyAIClass.CombatMusicTargetingThreat)`, inserts `(Enemy, Player, InitialThreat, 0.0, bIsPlayerPet)` into `TargetedPlayerStates`, calls `AddThreat(InitialThreat)`, and when `Enemy.MyAIClass` is non-`None` with a non-`None` `SpecialCombatMusicState`, sets `bHaveAddedEnemyWithCustomCombatMusic = true`.
 - **`EnemyTargetChanged(Enemy, bForceRemove)`:**
   - Requires `CombatMusicParams != None` and `Enemy != None`.
   - Walks `TargetedPlayerStates`, pruning any entry with `Enemy == None`.
@@ -153,21 +106,11 @@ Let `now = WorldInfo.TimeSeconds` and `prev = CurrentThreatValue`:
   - Requires `CombatMusicParams != None` and `now - LastTimeAddedShieldDownThreat >= CombatMusicParams.TimeBetweenShieldDownThreats`.
   - Sets `LastTimeAddedShieldDownThreat = now` and calls `AddThreat(CombatMusicParams.ThreatFromShieldDown)`.
 - **`Update()`** (periodic tick at `CombatMusicManagerUpdateFrequency`):
-  1. Requires `CombatMusicParams != None`.
-  2. Walks `TargetedPlayerStates`:
-     - Prunes entries with `Enemy == None`, `Enemy.AIComp == None`, or `Enemy.MyAIClass == None`.
-     - If an entry had `InitialThreat == 0.0` and `Enemy.AIComp` is now active: if `entry.Player == None`, removes the entry; otherwise computes `InitialThreat = CalculateThreat(entry.Player, entry.Enemy, Enemy.MyAIClass.CombatMusicTargetingThreat)` and calls `AddThreat(InitialThreat)`.
-     - If `entry.InitialThreat != 0.0` and (`Enemy.AIComp` became inactive OR `Enemy` is dead/destroyed), OR if `entry.Player == None` and `now - entry.StoppedTargetingPlayerTime >= CombatMusicParams.EnemyNotTargetingPlayerTimeout`: calls `AddThreat(-entry.InitialThreat)` and removes the entry.
-  3. If `TargetedPlayerStates.Length == 0` and `!bInDebugMode`: zeroes `CurrentThreatValue = 0.0`.
-  4. Surge refresh: if `CurrentThreatValue > 0.0` and `CombatMusicParams.ThreatSurgeThreshold > 0.0` and `UpdateThreatDelta >= CombatMusicParams.ThreatSurgeThreshold`: sets `TimeOfNewCombatAction = now`.
-  5. State-change delay hold: if `bChangingState` and `now - TimeOfLastStateChange < CombatMusicParams.StateChangeDelay`: returns early (preserving `UpdateThreatDelta`).
-  6. Max-duration timeout: if `CombatMusicManagerState != CMMS_Idle` (2) and `now - TimeCombatMusicStarted >= MaxDurationOfThisCombatMusic`: sets `CurrentThreatValue = 0.0`, invokes the stop transition (which moves to `CMMS_Idle` and replicates `MUSIC_PlayingAmbientMusic`), records `LastTimeMusicTimedOut = now`, draws `MaxDurationOfThisMoratorium` uniformly in `[MinTimeBeforeCombatMusicStartsAgain, MaxTimeBeforeCombatMusicStartsAgain]` via C-runtime `rand()`, clears `UpdateThreatDelta = 0.0`, and returns.
-  7. Decay: `CurrentThreatValue = max(0.0, CurrentThreatValue - CombatMusicParams.CombatMusicManagerUpdateFrequency * CombatMusicParams.ThreatLevelSubtractedPerSecond)`.
-  8. State machine (`ECombatMusicManagerState`: `CMMS_Playing = 0`, `CMMS_VolumeFading = 1`, `CMMS_Idle = 2`; each transition uses a two-phase `bChangingState` debounce where the first call sets `bChangingState = true` and `TimeOfLastStateChange = now`, and the second call after `StateChangeDelay` commits the new state):
-     - From `CMMS_Playing` (0): if `CurrentThreatValue <= MediumThreatThreshholdValue`, enters `CMMS_VolumeFading` (`MUSIC_PlayingCombatMusicMid`); else if `CurrentThreatValue > NoThreatThressholdValue`, stays in `CMMS_Playing` (if `bHaveAddedEnemyWithCustomCombatMusic`, refreshes `MUSIC_PlayingCombatMusicFull` and clears the flag) and clears `bChangingState`; else transitions to `CMMS_Idle` (`MUSIC_PlayingAmbientMusic`).
-     - From `CMMS_VolumeFading` (1): if `CurrentThreatValue >= FullThreatThreshholdValue`, returns to `CMMS_Playing` (`MUSIC_PlayingCombatMusicFull`); else if `CurrentThreatValue <= NoThreatThressholdValue`, transitions to `CMMS_Idle` (`MUSIC_PlayingAmbientMusic`).
-     - From `CMMS_Idle` (2): if `CurrentThreatValue >= FullThreatThreshholdValue` and `now - TimeOfNewCombatAction <= CombatMusicParams.TimeAllowedToReachFullThreat`, transitions to `CMMS_Playing` (`MUSIC_PlayingCombatMusicFull`), records `TimeCombatMusicStarted = now`, draws `MaxDurationOfThisCombatMusic` uniformly in `[MinLongestTimeCombatMusicPlays, MaxLongestTimeCombatMusicPlays]`, and activates every `WillowSeqEvent_CombatMusicStarted` Kismet event in the current level sequence.
-  9. Always clears `UpdateThreatDelta = 0.0` before returning (except on the early `StateChangeDelay` hold).
+  - Returns immediately if `CombatMusicParams` is `None`. Otherwise sweeps `TargetedPlayerStates` to prune entries with `None` `Enemy`, `AIComp`, or `MyAIClass`, promote inactive entries whose `Enemy.AIComp` has awakened (removing them if `entry.Player` is `None`, else computing `InitialThreat = CalculateThreat(entry.Player, entry.Enemy, Enemy.MyAIClass.CombatMusicTargetingThreat)` and calling `AddThreat(InitialThreat)`), and expire active entries whose `Enemy.AIComp` became inactive, whose `Enemy` died/was destroyed, or whose `entry.Player` is `None` with `now - entry.StoppedTargetingPlayerTime >= CombatMusicParams.EnemyNotTargetingPlayerTimeout` (calling `AddThreat(-entry.InitialThreat)` and removing the entry).
+  - When `TargetedPlayerStates.Length == 0` and `bInDebugMode` is false, zeroes `CurrentThreatValue = 0.0`. If `CurrentThreatValue > 0.0`, `CombatMusicParams.ThreatSurgeThreshold > 0.0`, and `UpdateThreatDelta >= CombatMusicParams.ThreatSurgeThreshold`, refreshes `TimeOfNewCombatAction = now`.
+  - If `bChangingState` is true and `now - TimeOfLastStateChange < CombatMusicParams.StateChangeDelay`, returns early while preserving `UpdateThreatDelta`.
+  - If `CombatMusicManagerState != CMMS_Idle` (2) and `now - TimeCombatMusicStarted >= MaxDurationOfThisCombatMusic`, zeroes `CurrentThreatValue`, runs the stop transition to `CMMS_Idle` (`MUSIC_PlayingAmbientMusic`), records `LastTimeMusicTimedOut = now`, draws `MaxDurationOfThisMoratorium` uniformly in `[MinTimeBeforeCombatMusicStartsAgain, MaxTimeBeforeCombatMusicStartsAgain]` via C-runtime `rand()`, clears `UpdateThreatDelta = 0.0`, and returns.
+  - Otherwise applies decay (`CurrentThreatValue = max(0.0, CurrentThreatValue - CombatMusicManagerUpdateFrequency * ThreatLevelSubtractedPerSecond)`), advances the debounced `ECombatMusicManagerState` machine (`CMMS_Playing = 0`, `CMMS_VolumeFading = 1`, `CMMS_Idle = 2`; each transition sets `bChangingState = true` and `TimeOfLastStateChange = now` on the first pass and commits after `StateChangeDelay`: from `CMMS_Playing`, `<= MediumThreatThreshholdValue` enters `CMMS_VolumeFading` / `MUSIC_PlayingCombatMusicMid`, `> NoThreatThressholdValue` stays `CMMS_Playing` refreshing custom combat music if flagged and clearing `bChangingState`, else enters `CMMS_Idle` / `MUSIC_PlayingAmbientMusic`; from `CMMS_VolumeFading`, `>= FullThreatThreshholdValue` returns to `CMMS_Playing`, `<= NoThreatThressholdValue` enters `CMMS_Idle`; from `CMMS_Idle`, `>= FullThreatThreshholdValue` with `now - TimeOfNewCombatAction <= TimeAllowedToReachFullThreat` enters `CMMS_Playing`, sets `TimeCombatMusicStarted = now`, draws `MaxDurationOfThisCombatMusic` uniformly in `[MinLongestTimeCombatMusicPlays, MaxLongestTimeCombatMusicPlays]`, and activates every `WillowSeqEvent_CombatMusicStarted` Kismet event in the current level sequence), and clears `UpdateThreatDelta = 0.0`.
 - **Music replication (`GameReplicationInfo.MusicInfo`, `MusicTrackDataStructures.MusicStateInfo`):**
   - Maps the requested `EMusicState` (`0 = MUSIC_PlayingAmbientMusic`, `1 = MUSIC_PlayingCustomAmbientMusic`, `2 = MUSIC_PlayingCombatMusicFull`, `3 = MUSIC_PlayingCombatMusicMid`, `4 = MUSIC_PlayingBossMusic`, `5 = MUSIC_PlayingCustomCombatMusic`):
     - If `bBossFightActive` is true, overrides state to `MUSIC_PlayingBossMusic` (4).
@@ -175,7 +118,7 @@ Let `now = WorldInfo.TimeSeconds` and `prev = CurrentThreatValue`:
     - If state is `MUSIC_PlayingCombatMusicFull` (2) and any tracked enemy in `TargetedPlayerStates` has `Enemy.MyAIClass.SpecialCombatMusicState != None`, picks the highest `SpecialCombatMusicPriority` (breaking ties by higher `AkState` reference) and upgrades to `MUSIC_PlayingCustomCombatMusic` (5) with `CustomCombatMusicAkState`.
   - When `WorldInfo.GRI != None` and any of `MusicInfo.State`, `MusicInfo.CustomCombatMusicAkState`, or `MusicInfo.CustomAmbientMusicAkState` changed, writes all three fields on `WorldInfo.GRI.MusicInfo` and marks `GRI.bNetDirty = true`.
 
-**Off implementer contract (`combat_music.rs:512`):** `PlayerDamagedByEnemy` can now run the real `CalculateThreat` + `AddThreat` rules directly in Off (updating `CurrentThreatValue`, `TimeOfNewCombatAction`, and `UpdateThreatDelta`, with zero audio/rendering dependency), retiring the `THREAT_MODEL` `NotRead` refusal. Keep `ThreatModelNoOp` only if tests/harnesses explicitly opt into it.
+**Off implementer contract (`combat_music.rs:512`):** `PlayerDamagedByEnemy` can now run the real `CalculateThreat` + `AddThreat` rules directly in Off (updating `CurrentThreatValue`, `TimeOfNewCombatAction`, and `UpdateThreatDelta`, with zero audio/rendering dependency), retiring the `THREAT_MODEL` `NotRead` refusal. Preflight declared fields and residency of `CombatMusicParams`, `DamageType` CDO, `ThePopulationMaster`, and `IBalancedActor` candidates (checking residency only as each is dereferenced) before mutating `CombatMusicManager`. If future `Update()` ports encounter a refusal (such as Kismet `WillowSeqEvent_CombatMusicStarted` activation) after threat decay or state writes have already committed, surface that refusal with `after_partial_writes`. Keep `ThreatModelNoOp` only if tests/harnesses explicitly opt into it.
 
 ---
 
@@ -203,68 +146,26 @@ Package census across `Engine.upk` and `WillowGame.upk` finds exactly 8 concrete
 
 ### 3.2 `NAME_FIXUP`: `AIPawnBalanceDefinition.GetDisplayNameAtGrade` for playthrough >= 2
 
-When `AIPawnBalanceDefinition.GetDisplayNameAtGrade` runs (ignoring `GradeIndex`):
+`AIPawnBalanceDefinition.GetDisplayNameAtGrade` ignores `GradeIndex` and first queries `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()`. That helper reads local primary player 0's `WillowPlayerController.GetCurrentPlaythrough()` and, only when playthrough is `>= 2` (Playthrough 3 / UVHM or above), looks up `WillowGlobals.GetBalanceModifierForPlaythrough(2)` and returns its `NewAIPawnNamesForThisPlayThrough` (`DownloadableFixupAIPawnNamesDefinition`, such as `GD_GladiolusEnemyNames.FixupEnemyNames` when the UVHM DLC package is resident; `None` when playthrough `< 2` or no modifier/fixup definition exists).
 
-1. **Fixup-table lookup (`BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()`):**
-   - Resolves the current world's local primary player (`LocalPlayer` index 0) and calls `WillowPlayerController.GetCurrentPlaythrough()`.
-   - Only when that playthrough is `>= 2` (Playthrough 3 / UVHM or above), looks up `WillowGlobals.PlayThroughBasedBalanceModifiers` for playthrough index `2` (via `WillowGlobals.GetBalanceModifierForPlaythrough(2)`) and returns its `NewAIPawnNamesForThisPlayThrough` (`DownloadableFixupAIPawnNamesDefinition`, e.g., `GD_GladiolusEnemyNames.FixupEnemyNames` when the UVHM DLC package is resident; `None` otherwise).
-   - When playthrough `< 2` or no playthrough-2 modifier or fixup definition exists, returns `None`.
-2. **Cached name match on the balance definition:**
-   - If the fixup definition is non-`None`:
-     - If `this.HasLookedUpFixupIndex == 0`: computes `this.PathName()` (the full object path of the `AIPawnBalanceDefinition` instance), linearly scans `FixupDef.PlayThroughThree` (`Array<AIPawnPlaythroughThreeData>`) comparing `entry.AIPawnBalanceDefinitionFullObjectName` case-insensitively (`_wcsicmp`) against `this.PathName()`, stores the first matching index (or `-1` if no match) into `this.FixupAIPawnNameIndex`, and sets `this.HasLookedUpFixupIndex = 1`.
-     - If `0 <= this.FixupAIPawnNameIndex < FixupDef.PlayThroughThree.Length` and `FixupDef.PlayThroughThree[FixupAIPawnNameIndex].DisplayName` is non-empty (`!= ""`): returns that `DisplayName` directly.
-3. **Fallback:** if no fixup definition was found, no entry matched (`FixupAIPawnNameIndex < 0`), or the matched fixup `DisplayName` is empty, falls through to the existing `PlayThroughs[min(playthrough, PlayThroughs.Length - 1)].DisplayName` path (returning `""` when `PlayThroughs` is empty or the clamped index is `< 0`).
+When a non-`None` fixup definition is returned and `this.HasLookedUpFixupIndex == 0`, the balance definition computes `this.PathName()`, linearly scans `FixupDef.PlayThroughThree` (`Array<AIPawnPlaythroughThreeData>`) comparing `entry.AIPawnBalanceDefinitionFullObjectName` case-insensitively against `this.PathName()`, caches the first matching index (or `-1` if unmatched) in `this.FixupAIPawnNameIndex`, and sets `this.HasLookedUpFixupIndex = 1`. If `0 <= this.FixupAIPawnNameIndex < FixupDef.PlayThroughThree.Length` and that entry's `DisplayName` is non-empty, `GetDisplayNameAtGrade` returns it directly. Otherwise (no fixup definition, unmatched index `< 0`, or empty fixup `DisplayName`), it falls through to `PlayThroughs[min(playthrough, PlayThroughs.Length - 1)].DisplayName` (returning `""` when `PlayThroughs` is empty or the clamped index is `< 0`).
 
-**Off implementer contract (`links34_tail.rs:176`):** Implement steps 1-3 above, updating `HasLookedUpFixupIndex` and `FixupAIPawnNameIndex` on the `AIPawnBalanceDefinition` when a fixup definition is active, and falling through to `PlayThroughs` when none is resident or no match exists. Validate declarations of `HasLookedUpFixupIndex` (byte), `FixupAIPawnNameIndex` (int), and `PlayThroughThree` (array of structs with `AIPawnBalanceDefinitionFullObjectName` and `DisplayName` strings) before writing.
+**Off implementer contract (`links34_tail.rs:176`):** Implement the lookup, caching, and `PlayThroughs` fallback above, validating residency of the playthrough-2 balance modifier and fixup definition (only when playthrough `>= 2`) and declared fields `HasLookedUpFixupIndex` (byte), `FixupAIPawnNameIndex` (int), and `PlayThroughThree` (array of structs with `AIPawnBalanceDefinitionFullObjectName` and `DisplayName` strings) write-free before updating `HasLookedUpFixupIndex` and `FixupAIPawnNameIndex`.
 
 ### 3.3 `KILL_BOOKKEEPING`: `WillowPlayerController.NotifyKilledEnemy(EnemyName)`
 
 `WillowPlayerController.NotifyKilledEnemy` executes three sequential stages:
 
-#### Stage 1: Action-skill kill stat and `AUT_ActionSkillKill` achievements
-1. Resolves `SkillManager = WorldInfo.Game.GetSkillManager()` (on `WillowGameInfo`; `None` if `WorldInfo == None` or `WorldInfo.Game` is not a `WillowGameInfo`) and `Globals = WillowGlobals.TheGlobalsDefinition`.
-2. Gates on all five being non-`None`: `SkillManager`, `PlayerClass`, `PlayerStats`, `Globals`, and `PlayerSkillTree`.
-3. Asks `ActionSkill = PlayerSkillTree.GetActionSkill()` and tests `SkillManager.IsSkillActive(this, ActionSkill)` (active when `SkillManager`'s active-skill list contains an entry whose skill definition equals `ActionSkill`, whose instigator equals `this`, and whose active state is non-zero).
-4. Only when active:
-   - Increments `PlayerStats` integer stat `STAT_PLAYER_KILLS_ACTION_SKILL` by `1`.
-   - Reads the updated lifetime total `NewTotal = PlayerStats.GetIntStat(STAT_PLAYER_KILLS_ACTION_SKILL, false)`.
-   - Reads `CharacterName = PlayerClass.CharacterNameId.CharacterName` (empty string if `PlayerClass.CharacterNameId == None`).
-   - Calls `UnlockAchievementIfConditionsMet(AUT_ActionSkillKill, CharacterName, NewTotal, bCheckGreaterOrEqual = true, bRequireBothStringAndInt = true, bCheckLessOrEqual = false)`:
-     - Scans `Globals.AchievementData` (`Array<AchievementUnlockData>`, each having `UnlockType`, `Achievement`, `StringData`, `IntData`).
-     - Selects entries with `Achievement != 0`, `UnlockType == AUT_ActionSkillKill` (7), non-empty `StringData` matching `CharacterName` case-insensitively, AND `IntData >= 1` with `NewTotal >= IntData`.
-     - For each matching entry, calls `this.ClientUnlockAchievement(entry.Achievement)`.
-
-#### Stage 2: `RecentKillHistory` and `CurrKillingSpree`
-1. Gates on `WorldInfo != None`, `Globals != None`, and `PlayerStats != None`. If any is `None`, returns immediately (skipping Stages 2 and 3).
-2. Reads `BestSpree = PlayerStats.GetIntStat(STAT_PLAYER_KILLS_HIGHEST_SPREE, false)` and `Now = WorldInfo.TimeSeconds`.
-3. Prepends a new `WillowPlayerController.SpeedKillData` element at index `0` of `RecentKillHistory`:
-   - `VictimName = EnemyName`
-   - `VictimKillTime = Now`
-4. Caps `RecentKillHistory` at **25** entries: if `RecentKillHistory.Length > 25`, removes all elements from index `25` onward.
-5. Updates `CurrKillingSpree`:
-   - If the post-insert length before truncation was `1` (first recorded kill), **or** `Now - RecentKillHistory[1].VictimKillTime < Globals.MaxTimeBetweenSpreeKills`:
-     - Increments `CurrKillingSpree = CurrKillingSpree + 1`.
-     - If `CurrKillingSpree > BestSpree`: writes `PlayerStats.SetIntStat(STAT_PLAYER_KILLS_HIGHEST_SPREE, CurrKillingSpree, false)`.
-   - Otherwise (`Length >= 2` and `Now - RecentKillHistory[1].VictimKillTime >= Globals.MaxTimeBetweenSpreeKills`):
-     - Resets `CurrKillingSpree = 1` (does **not** write `STAT_PLAYER_KILLS_HIGHEST_SPREE`).
-
-#### Stage 3: Timed multi-kill (`AUT_SpeedyKills`) achievement scan
-Iterates every entry in `Globals.AchievementData` where `entry.UnlockType == AUT_SpeedyKills` (10):
-1. Computes `Cutoff = Now - (float)entry.IntData`.
-2. Finds the first `"-"` character in `entry.StringData`. If absent or at index `0`, skips the entry.
-3. Splits around that `"-"`:
-   - `RequiredCount = atoi(prefix)` (decimal integer parsed from characters before `"-"`).
-   - `TargetName = suffix` (characters after `"-"`).
-4. If `TargetName` matches `EnemyName` case-insensitively:
-   - Counts entries in `RecentKillHistory` whose `VictimName` matches `EnemyName` case-insensitively **and** whose `VictimKillTime >= Cutoff`.
-   - If `Count >= RequiredCount`: calls `this.ClientUnlockAchievement(entry.Achievement)`.
+- **Stage 1 (Action-skill kill stat and `AUT_ActionSkillKill` achievements):** Resolves `SkillManager = WorldInfo.Game.GetSkillManager()` (`None` when `WorldInfo` is `None` or `WorldInfo.Game` is not a `WillowGameInfo`) and `Globals = WillowGlobals.TheGlobalsDefinition`. Only when all five of `SkillManager`, `PlayerClass`, `PlayerStats`, `Globals`, and `PlayerSkillTree` are non-`None` and `SkillManager.IsSkillActive(this, PlayerSkillTree.GetActionSkill())` is true (an entry in `SkillManager`'s active-skill list matches the skill definition, instigator `this`, and non-zero active state), Stage 1 increments `STAT_PLAYER_KILLS_ACTION_SKILL` on `PlayerStats` by `1`, reads the updated lifetime total `NewTotal = PlayerStats.GetIntStat(STAT_PLAYER_KILLS_ACTION_SKILL, false)`, reads `CharacterName = PlayerClass.CharacterNameId.CharacterName` (or `""` when `CharacterNameId` is `None`), and invokes `UnlockAchievementIfConditionsMet(AUT_ActionSkillKill, CharacterName, NewTotal, bCheckGreaterOrEqual = true, bRequireBothStringAndInt = true, bCheckLessOrEqual = false)`. That scans `Globals.AchievementData` (`Array<AchievementUnlockData>`) for entries with `Achievement != 0`, `UnlockType == AUT_ActionSkillKill` (7), non-empty `StringData` matching `CharacterName` case-insensitively, and `IntData >= 1` with `NewTotal >= IntData`, calling `this.ClientUnlockAchievement(entry.Achievement)` for each match.
+- **Stage 2 (`RecentKillHistory` and `CurrKillingSpree`):** Returns immediately (skipping Stages 2 and 3) if `WorldInfo`, `Globals`, or `PlayerStats` is `None`. Otherwise reads `BestSpree = PlayerStats.GetIntStat(STAT_PLAYER_KILLS_HIGHEST_SPREE, false)` and `Now = WorldInfo.TimeSeconds`, prepends a `WillowPlayerController.SpeedKillData` entry (`VictimName = EnemyName`, `VictimKillTime = Now`) at index `0` of `RecentKillHistory`, and truncates `RecentKillHistory` to at most **25** entries. If the post-insert length before truncation was `1` (first recorded kill) or `Now - RecentKillHistory[1].VictimKillTime < Globals.MaxTimeBetweenSpreeKills`, it increments `CurrKillingSpree` by `1` and updates `STAT_PLAYER_KILLS_HIGHEST_SPREE` on `PlayerStats` whenever `CurrKillingSpree > BestSpree`; otherwise (`Length >= 2` and elapsed `>= Globals.MaxTimeBetweenSpreeKills`) it resets `CurrKillingSpree = 1` without writing `STAT_PLAYER_KILLS_HIGHEST_SPREE`.
+- **Stage 3 (Timed multi-kill `AUT_SpeedyKills` scan):** Walks every entry in `Globals.AchievementData` with `UnlockType == AUT_SpeedyKills` (10), computes `Cutoff = Now - float(entry.IntData)`, and splits `entry.StringData` at the first `"-"` (skipping entries with no `"-"` or a leading `"-"`): the prefix parses as decimal integer `RequiredCount` and the suffix is `TargetName`. Whenever `TargetName` matches `EnemyName` case-insensitively, it counts `RecentKillHistory` entries whose `VictimName` matches `EnemyName` case-insensitively and whose `VictimKillTime >= Cutoff`, calling `this.ClientUnlockAchievement(entry.Achievement)` whenever `Count >= RequiredCount`.
 
 #### UnrealScript `WillowPlayerController.ClientUnlockAchievement(AchievementId)`
 Disassembly of `WillowGame.WillowPlayerController.ClientUnlockAchievement` shows:
 - Returns immediately on console split-screen secondary players, when `AchievementId <= 0` or `AchievementId >= 100`, when in state `PlayerLobby`, or when `OnlineSub == None` or `OnlineSub.PlayerInterface == None`.
 - Otherwise calls `OnlineSub.PlayerInterface.UnlockAchievement(LocalPlayer.ControllerId, AchievementId)`.
 
-**Approved Hub Ruling R2 (2026-12-05, decision `2026-12-05-04`, extending `2026-12-04-05`, Off only, `Reference` unchanged):** In headless Off (where no platform online/achievement subsystem is present), `ClientUnlockAchievement` either executes the cooked UnrealScript body (which naturally no-ops when `OnlineSub == None`) or acts as a logged headless presentation no-op when headless stand-ins are enabled (`LayerAbsent` when stand-ins are disabled; `ClientUnlockAchievement` produces no gameplay state change). Stages 1-3 (`RecentKillHistory`, `CurrKillingSpree`, `STAT_PLAYER_KILLS_ACTION_SKILL`, `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and `AchievementData` matching) execute with full gameplay fidelity; if `PlayerStats` is a non-`None` `WillowBaseStats` whose native stat storage is not yet modeled in Off, keep an explicit `NotYet` at the `PlayerStats` storage read/write boundary rather than fabricating stat values.
+**Approved Hub Ruling R2 (2026-12-05, decision `2026-12-05-04`, extending `2026-12-04-05`, Off only, `Reference` unchanged):** In headless Off (where no platform online/achievement subsystem is present), `ClientUnlockAchievement` either executes the cooked UnrealScript body (which naturally no-ops when `OnlineSub == None`) or acts as a logged headless presentation no-op when headless stand-ins are enabled (returning `LayerAbsent` when stand-ins are disabled; `ClientUnlockAchievement` produces no gameplay state change). Stages 1-3 (`RecentKillHistory`, `CurrKillingSpree`, `STAT_PLAYER_KILLS_ACTION_SKILL`, `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and `AchievementData` matching) execute with full gameplay fidelity. Preflight declared fields and residency of `WorldInfo`, `SkillManager`, `PlayerClass`, `PlayerStats`, `Globals`, and `PlayerSkillTree` (only dereferencing objects needed for active stages) before the first write so an unmodeled `PlayerStats` storage refusal before Stage 1 stays write-free; if a Stage 1 `ClientUnlockAchievement` refusal, a Stage 2 `PlayerStats` refusal, or a Stage 3 `ClientUnlockAchievement` refusal triggers *after* an earlier stage has already mutated `PlayerStats`, `RecentKillHistory`, or `CurrKillingSpree`, surface the refusal with `after_partial_writes`.
 
 ---
 
@@ -290,27 +191,20 @@ A full package census across `Core.upk`, `Engine.upk`, `GearboxFramework.upk`, a
 
 ### 4.2 How `PawnAllegiance.GetObjectOpinion(Other)` resolves `Other`
 
-`PawnAllegiance.GetObjectOpinion(Other)` (and `ConsidersObjectEnemy` / `ConsidersObjectFriendly` / `ConsidersObjectNeutral`) resolves the second allegiance `B` as follows:
-1. Calls `Other.QueryInterface(Engine.ITargetable)`.
-2. If that returns an `ITargetable` object, `B = targetable.GetAllegiance()`.
-   - Note: because `ActorComponent.QueryInterface` forwards to `Owner` ([NATIVE_PAWN_AI_INTERFACE.md](NATIVE_PAWN_AI_INTERFACE.md) section 6), passing an `ActorComponent` (such as a `SkeletalMeshComponent`) whose `Owner` is a `Pawn`, `WillowInteractiveObject`, or `WillowProjectile` resolves through `Owner` to `Owner.Allegiance`. Passing a `Controller` does **not** forward `ITargetable` (`NATIVE_IS_FRIENDLY.md` section 4), so a `Controller` produces `B = None`.
-3. Otherwise (no `ITargetable` interface), casts `Other` to `Engine.PawnAllegiance`: if `Other` is an instance of `PawnAllegiance`, `B = Other`; otherwise `B = None`.
-4. Calls `this.GetOpinion(B)`:
-   - When `B == None`, returns **`OPINION_Neutral` (1)**.
-   - Otherwise applies the existing `SelfOpinion` / `MyOpinions` / `OtherOpinions` / `bForceAllOtherOpinions` / `DefaultOpinion` table (`NATIVE_IS_FRIENDLY.md` section 3).
+`PawnAllegiance.GetObjectOpinion(Other)` (and `ConsidersObjectEnemy` / `ConsidersObjectFriendly` / `ConsidersObjectNeutral`) first queries `Other.QueryInterface(Engine.ITargetable)` and, when an `ITargetable` object is returned, takes `B = targetable.GetAllegiance()`. Because `ActorComponent.QueryInterface` forwards to `Owner` ([NATIVE_PAWN_AI_INTERFACE.md](NATIVE_PAWN_AI_INTERFACE.md) section 6), passing an `ActorComponent` (such as a `SkeletalMeshComponent`) whose `Owner` is a `Pawn`, `WillowInteractiveObject`, or `WillowProjectile` resolves through `Owner` to `Owner.Allegiance`, whereas a `Controller` does **not** forward `ITargetable` (`NATIVE_IS_FRIENDLY.md` section 4) and yields `B = None`. When `QueryInterface(Engine.ITargetable)` returns empty, it checks whether `Other` is an instance of `Engine.PawnAllegiance` (taking `B = Other` if so, else `B = None`). Finally, it calls `this.GetOpinion(B)`, which returns **`OPINION_Neutral` (1)** when `B` is `None` and otherwise applies the `SelfOpinion` / `MyOpinions` / `OtherOpinions` / `bForceAllOtherOpinions` / `DefaultOpinion` table (`NATIVE_IS_FRIENDLY.md` section 3).
 
-### 4.3 Class objects (`Value::Class(Some(_))`) passed as `Other`
+### 4.3 Class objects passed as `Other`
 
 A `Core.Class` object inherits `Object.QueryInterface` without implementing `ITargetable`, and a `Class` object is not an instance of `Engine.PawnAllegiance` (even `class'WillowAllegiance_Player'` is a `Class`, not a `PawnAllegiance` instance). Therefore `GetObjectOpinion` resolves `B = None` and returns **`OPINION_Neutral` (1)**, so `IsFriendly` returns **`false`**.
 
 **Off implementer contract (`hit/opinion.rs:98,141,153`):**
-- `other_arg` (`opinion.rs:98`): `Value::Class(Some(_))` resolves to `B = None` -> `OPINION_Neutral` (`IsFriendly == false`) instead of `NotRead`.
-- `other_allegiance` (`opinion.rs:141,153`):
+- `other_arg` (`opinion.rs:98`): a non-`None` class reference resolves to `B = None` -> `OPINION_Neutral` (`IsFriendly == false`) instead of `NotRead`.
+- `other_allegiance` (`opinion.rs:141,153`, pure read with residency checked only on dereferenced objects):
   - For any `Engine.Pawn` subclass (whether `WillowPawn` or non-`WillowPawn` such as `WillowVehicle` / `WillowWeaponPawn`), read `Pawn.Allegiance`.
   - For `WillowGame.WillowInteractiveObject` and `WillowGame.WillowProjectile`, read their `Allegiance` field.
   - For `Engine.ActorComponent` (when `Owner` is set), delegate via `QueryInterface(ITargetable)` / `Owner`'s rule (matching `NATIVE_PAWN_AI_INTERFACE.md` section 6).
-  - For `Engine.PawnAllegiance`, return `Some(other)`.
-  - For any other object class (including `Engine.Controller`, plain `Actor`, `Object`, etc.), return `Ok(None)` (`B = None` -> `OPINION_Neutral`).
+  - For `Engine.PawnAllegiance`, return `Other` as the allegiance.
+  - For any other object class (including `Engine.Controller`, plain `Actor`, `Object`, etc.), return no allegiance (`B = None` -> `OPINION_Neutral`).
 
 ---
 
@@ -320,19 +214,13 @@ Extends [NATIVE_PAWN_AI_INTERFACE.md](NATIVE_PAWN_AI_INTERFACE.md) section 3.
 
 ### 5.1 Native rule
 
-`WillowAIPawn.QueryInterface(InterfaceClass)` executes:
-1. **Per-class reentrancy guard:** checks whether `this` is already present on `WillowAIPawn.QueryInterface`'s active recursion stack. If present, returns empty (`None`) immediately to break cycles.
-2. **Push and delegate to `Pawn`:** pushes `this` onto the guard stack and calls `Super.QueryInterface(InterfaceClass)` (`Pawn`'s rule: own declared interfaces -> `Controller` (or `DrivenVehicle.Controller` only when `Controller == None`) -> `Mesh`).
-3. **`IPlayerMaster` fallback:** only when `Super` returned empty **and** `WillowAIPawn.PlayerMaster != None` **and** `InterfaceClass` is **exact** `WillowGame.IPlayerMaster` (pointer equality with `IPlayerMaster`'s class, not a subclass or superclass):
-   - Calls `PlayerMaster.QueryInterface(InterfaceClass)` and adopts its result.
-   - Note: `WillowPlayerController` declares `IPlayerMaster` directly, so when `PlayerMaster` is a `WillowPlayerController`, `PlayerMaster.QueryInterface(IPlayerMaster)` returns `PlayerMaster`. Because it forwards through `QueryInterface` rather than returning `PlayerMaster` blindly, a non-`IPlayerMaster` object (or a cyclic reference back to an object already on the active query stack) cleanly returns `None`.
-4. **Pop and return:** pops `this` from the guard stack and returns the result.
+`WillowAIPawn.QueryInterface(InterfaceClass)` guards against reentrancy per class by returning empty (`None`) immediately if `this` is already on `WillowAIPawn.QueryInterface`'s active recursion stack. Otherwise it pushes `this` onto that guard stack, runs `Super.QueryInterface(InterfaceClass)` (`Pawn`'s rule: own declared interfaces, then `Controller` or `DrivenVehicle.Controller` when `Controller` is `None`, then `Mesh`), and — only when `Super` returned empty, `WillowAIPawn.PlayerMaster` is non-`None`, and `InterfaceClass` is **exact** `WillowGame.IPlayerMaster` (exact class match, not a subclass or superclass) — forwards `PlayerMaster.QueryInterface(InterfaceClass)` and adopts its result before popping `this` from the guard stack. Because `WillowPlayerController` declares `IPlayerMaster` directly, forwarding through `QueryInterface` returns `PlayerMaster` when it is a `WillowPlayerController` while cleanly returning `None` for any non-`IPlayerMaster` object or cyclic reference back onto the active query stack.
 
 ### 5.2 Field identification (`WillowAIPawn.PlayerMaster`)
 
 `NATIVE_PAWN_AI_INTERFACE.md` section 3 previously identified the fallback field as `PlayerMaster` "by its meaning; the layout tool does not place this class's fields exactly". Cross-checking `WillowAIPawn`'s class constructor and four independent native property getters (`GetExpLevel`, `GetAwesomeLevel`, `GetNumLevelUps`, and `IsInjured`) against the script-declared field list from `WillowGame.upk` shows consistent layout fit across all five accessors, identifying the `WillowAIPawn.QueryInterface` field as **`WillowAIPawn.PlayerMaster`** (`ObjectProperty` of `WillowPlayerController`) rather than `MasteredDisplayName`, `PlayerMasterPRI`, or `ThoughtlockMaster` (identified by layout fit, UNVERIFIED (fitted) until checked in the running game).
 
-**Off implementer contract (`pawn_interface.rs:263`):** In `willow_ai_pawn_answer`, after `pawn_answer(vm, pawn, iface)?` returns `Ok(None)`, when `is_interface(vm, iface, PLAYER_MASTER_INTERFACE)?` is true, read `WillowAIPawn.PlayerMaster` (`field(vm, pawn, "PlayerMaster")?`); if `Some(master)`, forward via `ask(vm, master, iface, "its PlayerMaster")?` (preserving the existing cycle guard); if `None`, return `Ok(None)`.
+**Off implementer contract (`pawn_interface.rs:263`):** In `willow_ai_pawn_answer` (pure read, checking residency of `PlayerMaster` only when reached), after `Pawn`'s answer returns empty and the requested interface is exact `WillowGame.IPlayerMaster`, read `WillowAIPawn.PlayerMaster`; when non-`None`, forward the interface query to `PlayerMaster` while preserving the existing cycle guard, and when `None`, return empty (`None`).
 
 ---
 
@@ -341,23 +229,23 @@ Extends [NATIVE_PAWN_AI_INTERFACE.md](NATIVE_PAWN_AI_INTERFACE.md) section 3.
 ### 6.1 Approved Hub rulings (2026-12-05, decision `2026-12-05-04`, extending `2026-12-04-05`, Off only)
 
 - **Approved R1 (`WillowAIPawn.UpdatePlayThroughMaterial`, `MATERIAL_SLOTS`):** In headless Off, once the existing validation gates pass (`Mesh != None`, `AIPawnBalanceDefinition`, valid `PlayThroughs[idx]`, `MeshMaterial != None`), `UpdatePlayThroughMaterial` may no-op with one explicit diagnostic log line instead of refusing with `MATERIAL_SLOTS`, because the native writes only rendering material slots via `WillowEffectCoordinator` + `MeshComponent.SetMaterial` with zero gameplay state effects.
-- **Approved R2 (`WillowPlayerController.NotifyKilledEnemy`, `ClientUnlockAchievement`):** In headless Off, `ClientUnlockAchievement` (UnrealScript, which checks `OnlineSub != None && OnlineSub.PlayerInterface != None` and otherwise returns) may either run the cooked UnrealScript with `OnlineSub == None` (natural no-op) or act as a logged headless presentation no-op, while keeping `RecentKillHistory`, `CurrKillingSpree`, `STAT_PLAYER_KILLS_ACTION_SKILL`, `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and `AchievementData` matching exact.
+- **Approved R2 (`WillowPlayerController.NotifyKilledEnemy`, `ClientUnlockAchievement`):** In headless Off, `ClientUnlockAchievement` (UnrealScript, which checks that `OnlineSub` and `OnlineSub.PlayerInterface` are both non-`None` and otherwise returns) may either run the cooked UnrealScript with `OnlineSub == None` (natural no-op) or act as a logged headless presentation no-op, while keeping `RecentKillHistory`, `CurrKillingSpree`, `STAT_PLAYER_KILLS_ACTION_SKILL`, `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and `AchievementData` matching exact.
 
 ### 6.2 Synthetic unit tests (using invented fixtures only)
 
 1. **`combat_music.rs`:**
    - `ApplyGradeCustomizations` on a non-`Pawn` `Actor` returns `false`, logs nothing, runs zero behaviors.
-   - `UpdatePlayThroughMaterial` with `MeshMaterial != None` (under approved R1) logs once and returns `Ok(())`; with `MeshMaterial == None` remains silent no-op.
+   - `UpdatePlayThroughMaterial` with `MeshMaterial != None` (under approved R1) logs once and succeeds (returning `LayerAbsent` write-free when stand-ins are disabled); with `MeshMaterial == None` remains silent no-op.
    - `GetCombatMusicManager` with resident `CombatMusicManager` class constructs once, attaches `CombatMusicProperties`, returns cached instance on second call.
    - `PlayerDamagedByEnemy`: `bCausedByWorld = true` (from uncached/lazy CDO) returns without threat write; `bCausedByWorld = false` computes `CalculateThreat` with `PopulationMaster.MaxActorCost` clamping (`< 75 -> 0.75`, `75..100 -> raw`, `> 100 -> 1.0`) and `EnemyExpLevel - PlayerExpLevel` multipliers across `<= -5`, `-4..-1`, `0`, `+1..+4`, `>= +5`, then runs `AddThreat` (first threat sets `TimeOfNewCombatAction`, moratorium blocks positive and negative deltas when `elapsed <= MaxDurationOfThisMoratorium`, `bCombatMusicManagerEnabled = false` blocks positive delta only, `HighestThreatAllowed` upper clamp, `RequiredThreatValueIfTargeted` lower clamp when `TargetedPlayerStates` non-empty, `<= 0` resets `TimeOfNewCombatAction`, positive net increase accumulates into `UpdateThreatDelta`).
 2. **`links34_tail.rs`:**
    - `GetDisplayNameAtGrade`: `InteractiveObjectBalanceDefinition` returns grade display name when non-empty, falls back to `DefaultDisplayName` when empty or out of bounds; `VehicleBalanceDefinition` returns grade display name or `""`; `WeaponBalanceDefinition` / `ItemBalanceDefinition` / `ClassModBalanceDefinition` log pure-virtual line and return `""`.
    - `AIPawnBalanceDefinition.GetDisplayNameAtGrade` at playthrough `>= 2`: matches `PathName()` case-insensitively in `PlayThroughThree`, caches `FixupAIPawnNameIndex` / `HasLookedUpFixupIndex`, returns fixup `DisplayName` when non-empty, and falls back to `PlayThroughs[clamped].DisplayName` when no fixup def is present, no entry matches, or fixup `DisplayName` is empty.
-   - `NotifyKilledEnemy`: action skill active increments `STAT_PLAYER_KILLS_ACTION_SKILL` and checks `AUT_ActionSkillKill` against `PlayerClass.CharacterNameId.CharacterName`; `RecentKillHistory` prepends at index 0 and caps at 25; `CurrKillingSpree` increments within `MaxTimeBetweenSpreeKills` and updates `STAT_PLAYER_KILLS_HIGHEST_SPREE` high-water mark, resets to 1 when elapsed `>= MaxTimeBetweenSpreeKills`; `AUT_SpeedyKills` parses `Count-EnemyName` and matches case-insensitively within `IntData` seconds.
+   - `NotifyKilledEnemy`: action skill active increments `STAT_PLAYER_KILLS_ACTION_SKILL` and checks `AUT_ActionSkillKill` against `PlayerClass.CharacterNameId.CharacterName`; `RecentKillHistory` prepends at index 0 and caps at 25; `CurrKillingSpree` increments within `MaxTimeBetweenSpreeKills` and updates `STAT_PLAYER_KILLS_HIGHEST_SPREE` high-water mark, resets to 1 when elapsed `>= MaxTimeBetweenSpreeKills`; `AUT_SpeedyKills` parses `Count-EnemyName` and matches case-insensitively within `IntData` seconds; a Stage 3 `ClientUnlockAchievement` `LayerAbsent` refusal after Stage 2 already updated `RecentKillHistory`/`CurrKillingSpree` carries `after_partial_writes`.
 3. **`hit/opinion.rs`:**
    - Non-`WillowPawn` `Pawn` (`WillowVehicle`, `WillowWeaponPawn`) uses `Pawn.Allegiance` with no charm layer.
    - `WillowInteractiveObject` and `WillowProjectile` return their `Allegiance` for `Other` and delegate `GetOpinion(Other)` to `Allegiance.GetObjectOpinion(Other)` (else `OPINION_Neutral`).
-   - Non-targetable `Actor` / `Object` and `Value::Class(Some(_))` return `OPINION_Neutral` (`IsFriendly == false`).
+   - Non-targetable `Actor` / `Object` and non-`None` class references return `OPINION_Neutral` (`IsFriendly == false`).
    - `ActorComponent` with `Pawn` / `WillowInteractiveObject` `Owner` resolves through `Owner` when `QueryInterface(ITargetable)` runs.
 4. **`pawn_interface.rs`:**
    - `WillowAIPawn.QueryInterface(IPlayerMaster)` with `PlayerMaster = WillowPlayerController` returns `PlayerMaster` after `Pawn`'s steps decline; with `PlayerMaster = None` returns `None`; with a cycle back to the same `WillowAIPawn` breaks cleanly and returns `None`; with any interface other than exact `IPlayerMaster` does not consult `PlayerMaster`.

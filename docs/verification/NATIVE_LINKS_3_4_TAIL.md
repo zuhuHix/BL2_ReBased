@@ -10,7 +10,7 @@ is UNVERIFIED in the running game.**
 note reads on past that point: link 3's lethal hit and link 4's melee swing, with `SetBaseValue` stood in.
 
 **Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
-section 3 closes all three remaining `links34_tail.rs` `NotRead` gaps (`OTHER_BALANCE` across all 8
+section 3 supplies clean-room contracts for all three remaining `links34_tail.rs` `NotRead` gaps (`OTHER_BALANCE` across all 8
 `BaseBalanceDefinition` subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()`
 and cached `FixupAIPawnNameIndex` lookup, and `KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy` with
 approved Hub ruling R2 (decision `2026-12-05-04`) for headless `ClientUnlockAchievement`).

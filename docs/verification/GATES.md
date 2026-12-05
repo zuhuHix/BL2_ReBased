@@ -60,6 +60,26 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION (2026-12-05, pc-hummer, docs only, on
+docs/native-combat-music-kill-bookkeeping-and-opinion from main 5ecc6d82, rebased onto ef0b55b3e):** AI-assisted
+(Antigravity / Gemini 4 Neon). NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md supplies clean-room evidence and
+contracts for all 12 remaining `NotRead` sites across four Phase 4 `crates/ow-combat` modules: (1) `combat_music.rs`
+(`PAWN_QUERY` via `Actor.GetAPawn()`, `MATERIAL_SLOTS` via `WillowEffectCoordinator` + `Mesh.SetMaterial`,
+`MANAGER_CLASS` and `DAMAGE_DEFAULT` residency/CDO boundaries, and the full `CombatMusicManager` `THREAT_MODEL`:
+`CalculateThreat` with clamped `PopulationMaster.MaxActorCost * 0.01` and level-delta multipliers, `AddThreat`
+clamping/moratorium, `Update` state machine, `GameReplicationInfo.MusicInfo`, and `WillowSeqEvent_CombatMusicStarted`);
+(2) `links34_tail.rs` (`OTHER_BALANCE` across all 8 `BaseBalanceDefinition` subclasses, `NAME_FIXUP` via
+`BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()` + cached `FixupAIPawnNameIndex`, and
+`KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy`: action-skill kill stat + `AUT_ActionSkillKill`,
+`RecentKillHistory` capped at 25 + `CurrKillingSpree` / `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and `AUT_SpeedyKills`);
+(3) `hit/opinion.rs` (complete `ITargetable` census across `Engine.Pawn`, `WillowInteractiveObject`, and
+`WillowProjectile`, plus `Class` / non-targetable objects -> `OPINION_Neutral`); and (4) `pawn_interface.rs`
+(`WillowAIPawn.QueryInterface(IPlayerMaster)` on `WillowAIPawn.PlayerMaster`, identified by layout fit, UNVERIFIED
+(fitted), with reentrancy guard). Records approved Hub rulings R1 (`UpdatePlayThroughMaterial` headless presentation
+no-op; `LayerAbsent` when stand-ins disabled) and R2 (`ClientUnlockAchievement` headless presentation sink;
+`LayerAbsent` when stand-ins disabled), both extending `2026-12-04-05` (Off only, `Reference` unchanged). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-05-04.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
@@ -148,25 +168,6 @@ typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `Tri
 pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
 `ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
 `ObjectVariables` allocators). UNVERIFIED in game.
-
-**ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION (2026-12-04, pc-hummer, docs only, on
-docs/native-combat-music-kill-bookkeeping-and-opinion from main 5ecc6d82, rebased onto ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon).
-NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md closes all 12 remaining `NotYet::NotRead` sites across four Phase 4
-`crates/ow-combat` modules: (1) `combat_music.rs` (`PAWN_QUERY` via `Actor.GetAPawn()`, `MATERIAL_SLOTS` via
-`WillowEffectCoordinator` + `Mesh.SetMaterial`, `MANAGER_CLASS` and `DAMAGE_DEFAULT` residency/CDO boundaries, and the
-full `CombatMusicManager` `THREAT_MODEL`: `CalculateThreat` with clamped `PopulationMaster.MaxActorCost * 0.01` and
-level-delta multipliers, `AddThreat` clamping/moratorium, `Update` state machine, `GameReplicationInfo.MusicInfo`, and
-`WillowSeqEvent_CombatMusicStarted`); (2) `links34_tail.rs` (`OTHER_BALANCE` across all 8 `BaseBalanceDefinition`
-subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()` + cached
-`FixupAIPawnNameIndex`, and `KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy`: action-skill kill stat +
-`AUT_ActionSkillKill`, `RecentKillHistory` capped at 25 + `CurrKillingSpree` / `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and
-`AUT_SpeedyKills`); (3) `hit/opinion.rs` (complete `ITargetable` census across `Engine.Pawn`, `WillowInteractiveObject`,
-and `WillowProjectile`, plus `Class` / non-targetable objects -> `OPINION_Neutral`); and (4) `pawn_interface.rs`
-(`WillowAIPawn.QueryInterface(IPlayerMaster)` on `WillowAIPawn.PlayerMaster`, identified by layout fit, UNVERIFIED
-(fitted), with reentrancy guard). Records approved Hub
-rulings R1 (`UpdatePlayThroughMaterial` headless presentation no-op; `LayerAbsent` when stand-ins disabled) and R2 (`ClientUnlockAchievement` headless
-presentation sink; `LayerAbsent` when stand-ins disabled), both extending `2026-12-04-05` (Off only, `Reference` unchanged). No code changed, so no measured number moved. UNVERIFIED
-in game. Decision 2026-12-05-04.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
