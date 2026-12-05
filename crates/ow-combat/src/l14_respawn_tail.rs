@@ -43,6 +43,8 @@ pub const PAWN_SET_ANCHOR: &str = "Engine.Pawn.SetAnchor";
 pub const GET_VEHICLE_LIFETIME_MANAGER: &str = "WillowGame.WillowGlobals.GetVehicleLifetimeManager";
 pub const NOTIFY_SET_CINEMATIC_MODE: &str = "WillowGame.VehicleLifetimeManager.NotifySetCinematicMode";
 pub const GET_STREAMING_PERSISTENT_MAP_NAME: &str = "Engine.WorldInfo.GetStreamingPersistentMapName";
+/// `WillowGame.WillowPawn.IsSplitScreen()` (`docs/verification/NATIVE_AI_CLEAR_STATE.md` §2, PR #913; UNVERIFIED).
+pub const WILLOW_PAWN_IS_SPLIT_SCREEN: &str = "WillowGame.WillowPawn.IsSplitScreen";
 
 /// Group B — Physics and skeleton native paths (Off only; `Actor.Trace` lives in `ow_world::world::actor_trace`).
 pub const GET_BONE_LOCATION: &str = "Engine.SkeletalMeshComponent.GetBoneLocation";
@@ -107,7 +109,7 @@ const RB_COLLISION_CHANNEL_FIELDS: [&str; 25] = [
     "WillowPickup",
 ];
 
-/// Binds all 19 Link 14 bleed-out and respawn natives in `ParityMode::Off` (keep-existing).
+/// Binds all 20 Link 14 bleed-out and respawn natives in `ParityMode::Off` (keep-existing).
 /// `ParityMode::Reference` binds nothing.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
@@ -123,6 +125,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, GET_VEHICLE_LIFETIME_MANAGER, get_vehicle_lifetime_manager)?;
     bind_fn(vm, NOTIFY_SET_CINEMATIC_MODE, notify_set_cinematic_mode)?;
     bind_fn(vm, GET_STREAMING_PERSISTENT_MAP_NAME, get_streaming_persistent_map_name)?;
+    bind_fn(vm, WILLOW_PAWN_IS_SPLIT_SCREEN, willow_pawn_is_split_screen)?;
     bind_fn(vm, GET_BONE_LOCATION, get_bone_location)?;
     bind_fn(vm, SET_RB_COLLIDES_WITH_CHANNEL, set_rb_collides_with_channel)?;
     bind_fn(vm, MATERIAL_INTERFACE_GET_MATERIAL, material_interface_get_material)?;
@@ -1578,6 +1581,16 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     c.vm.log.push(POP_EFFECT_HEADLESS_LINE.to_string());
     Ok(Value::Bool(false))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// §2 (NATIVE_AI_CLEAR_STATE.md, PR #913) WillowGame.WillowPawn.IsSplitScreen()
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Identical to `Engine.Engine.IsSplitScreen()`: ignores `this`, writes nothing, loads nothing, and returns whether
+/// more than one local player is active (`local_player_count(vm)? > 1`). UNVERIFIED in game.
+fn willow_pawn_is_split_screen(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    Ok(Value::Bool(crate::go_down::local_player_count(c.vm)? > 1))
 }
 
 #[cfg(test)]

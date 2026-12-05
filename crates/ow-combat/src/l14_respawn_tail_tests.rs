@@ -72,6 +72,7 @@ struct Fx {
     f_get_vlm: FuncId,
     f_notify_cinematic: FuncId,
     f_get_map_name: FuncId,
+    f_is_split_screen: FuncId,
     f_get_bone_loc: FuncId,
     f_set_rb_collides: FuncId,
     f_get_material: FuncId,
@@ -376,10 +377,11 @@ fn fx(parity: ParityMode) -> Fx {
         Some(pawn),
         &[("Driver", obj_k.clone(), 1)],
     );
+    let willow_pawn = def_class(&mut vm, "WillowGame.WillowPawn", Some(pawn), &[]);
     let player_pawn = def_class(
         &mut vm,
         "WillowGame.WillowPlayerPawn",
-        Some(pawn),
+        Some(willow_pawn),
         &[("UseInjuredDefinitionOverride", PropKind::Int, 1)],
     );
     let wpc = def_class(
@@ -593,6 +595,13 @@ fn fx(parity: ParityMode) -> Fx {
         &[],
         Some(PropKind::Name),
     );
+    let f_is_split_screen = def_native(
+        &mut vm,
+        WILLOW_PAWN_IS_SPLIT_SCREEN,
+        willow_pawn,
+        &[],
+        Some(PropKind::Bool),
+    );
     let f_get_bone_loc = def_native(
         &mut vm,
         GET_BONE_LOCATION,
@@ -735,6 +744,7 @@ fn fx(parity: ParityMode) -> Fx {
         f_get_vlm,
         f_notify_cinematic,
         f_get_map_name,
+        f_is_split_screen,
         f_get_bone_loc,
         f_set_rb_collides,
         f_get_material,
@@ -1433,6 +1443,37 @@ fn presentation_natives_headless_gating_and_noops() {
     assert!(x.vm.log.iter().any(|l| l == POP_EFFECT_HEADLESS_LINE));
 }
 
+/// NATIVE_AI_CLEAR_STATE.md §2 (PR #913): `WillowPawn.IsSplitScreen()` ignores `this`, writes/loads nothing, returns
+/// `false` for 0 or 1 local player and `true` for 2+ local players, and stays unbound in `Reference`.
+#[test]
+fn willow_pawn_is_split_screen_counts_local_players() {
+    let mut x = fx(ParityMode::Off);
+    let pawn = make(&mut x.vm, x.player_pawn, "Pawn");
+    let pc1 = make(&mut x.vm, x.wpc, "PC1");
+    let pc2 = make(&mut x.vm, x.wpc, "PC2");
+
+    // 0 local players -> false, zero writes/loads (including with None receiver).
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_is_split_screen, Some(pawn), vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(x.vm.call(x.f_is_split_screen, None, vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(counters(&x.vm), before);
+
+    // Actors service with 1 local player -> false; with 2 local players -> true; zero writes/loads.
+    let mut actors = Actors::new(x.actor);
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    actors.place_world_info(wi).unwrap();
+    actors.add_local_player(pc1).unwrap();
+    let actors_svc = x.vm.add_service(actors).unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_is_split_screen, Some(pawn), vec![]).unwrap().ret, Value::Bool(false));
+    assert_eq!(counters(&x.vm), before);
+
+    actors_svc.borrow_mut().add_local_player(pc2).unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(x.vm.call(x.f_is_split_screen, Some(pawn), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(counters(&x.vm), before);
+}
+
 /// ParityMode::Reference binds nothing, and Off hit::Pack + go_down::register produces zero native shadows.
 #[test]
 fn reference_binds_nothing_and_off_has_zero_shadows() {
@@ -1448,6 +1489,7 @@ fn reference_binds_nothing_and_off_has_zero_shadows() {
         r.f_get_vlm,
         r.f_notify_cinematic,
         r.f_get_map_name,
+        r.f_is_split_screen,
         r.f_get_bone_loc,
         r.f_set_rb_collides,
         r.f_get_material,

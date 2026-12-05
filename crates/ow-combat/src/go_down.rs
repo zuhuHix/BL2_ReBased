@@ -199,7 +199,7 @@ fn actor_world(vm: &mut Vm, me: ObjRef) -> Result<ObjRef, VmError> {
 
 /// The local players: the level's list when the VM has a world's actor service, else the controllers the combat
 /// run made.
-fn local_player_count(vm: &Vm) -> Result<usize, VmError> {
+pub(crate) fn local_player_count(vm: &Vm) -> Result<usize, VmError> {
     if vm.service::<ow_world::actors::Actors>().is_some() {
         let actors = ow_world::actors::actors_of(vm)?;
         let n = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.local_players().len();

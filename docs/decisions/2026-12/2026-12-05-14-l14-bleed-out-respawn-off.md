@@ -7,9 +7,10 @@ L14-R2, and L14-R3 Option A); this lane did not read `Borderlands2.exe`, `local/
 real-game session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
 
 **Merge dependency:** depends on docs PR #884 (`docs/decisions/2026-12/2026-12-05-11-native-l14-bleed-out-respawn.md`
-and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) and docs PR #831
-(`docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6) landing first so every cross-reference
-resolves on `main`.
+and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`), docs PR #831
+(`docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6), and docs PR #913
+(`docs/decisions/2026-12/2026-12-05-40-native-ai-clear-state.md` and `docs/verification/NATIVE_AI_CLEAR_STATE.md` §2)
+landing first so every cross-reference resolves on `main`.
 
 - **Problem:** Link 14 (`bleed_out_respawn`, `bleed:50`) still stopped on unread/partial/placeholder natives across the
   bleed-out death camera, ragdoll init/term, resurrection teleport, and respawn dialog path: `Actor.Trace` refused
@@ -49,7 +50,7 @@ resolves on `main`.
     refresh, and log `REFRESH_GEAR_LIKENESS_HEADLESS_LINE`. Extracted `preflight_set_hidden` / `commit_set_hidden`
     helpers for shared write-free preflight.
   - **New module `crates/ow-combat/src/l14_respawn_tail.rs` (`pub mod l14_respawn_tail;` in `lib.rs`, wired into
-    `crates/ow-combat/src/go_down.rs`):** binds all 19 Link 14 tail natives in `ParityMode::Off` with write-free,
+    `crates/ow-combat/src/go_down.rs`):** binds all 20 Link 14 tail natives in `ParityMode::Off` with write-free,
     load-free preflight and zero `audit_native_shadows()` conflicts:
     1. **Group A (pure gameplay and state bookkeeping):** `Skill.GetSkillState`, `Skill.IsSkillForInstigator`,
        `Object.NotEqual_InterfaceInterface`, `WillowPlayerController.GetInjuredDefinition` (reflected `PlayerClass`,
@@ -58,8 +59,10 @@ resolves on `main`.
        `WillowHUD.GetHUDMovie`, `WillowHUD.StartFade`, `Pawn.SetAnchor` (including `DrivenVehicle.Controller`
        `bIsHumanPlayer` guard and `OldAnchor` cleanup), `WillowGlobals.GetVehicleLifetimeManager` (lazy spawn on
        non-`NM_Client` setting `Initialized = true` and `bNetDirty = true`),
-       `VehicleLifetimeManager.NotifySetCinematicMode` (all-or-nothing preflight via shared `SetHidden` contract), and
-       `WorldInfo.GetStreamingPersistentMapName`.
+       `VehicleLifetimeManager.NotifySetCinematicMode` (all-or-nothing preflight via shared `SetHidden` contract),
+       `WorldInfo.GetStreamingPersistentMapName`, and `WillowPawn.IsSplitScreen` (`NATIVE_AI_CLEAR_STATE.md` §2, PR
+       #913 / decision `2026-12-05-40`: ignores `this`, zero writes/loads, returns `local_player_count(vm)? > 1`,
+       matching `Engine.Engine.IsSplitScreen`).
     2. **Group B (skeleton and rigid-body channel flags):** `SkeletalMeshComponent.GetBoneLocation` (exact `(0, 0, 0)`
        on `BoneName == None` or `SkeletalMesh == None`; `LayerAbsent` on empty `SpaceBases` by default, or `(0, 0, 0)`
        with `GET_BONE_LOCATION_HEADLESS_LINE` under approved Hub ruling **L14-R1**) and
@@ -81,9 +84,10 @@ resolves on `main`.
       and partial `WillowGlobals.GetVehicleLifetimeManager` binding, calling `crate::l14_respawn_tail::register(vm)`.
     - `crates/ow-cli/src/cmd/combat.rs` was not modified.
 - **Tests (synthetic fixtures):**
-  - `crates/ow-combat/src/l14_respawn_tail_tests.rs` (12 tests): covers `NATIVE_L14_BLEED_OUT_RESPAWN.md` §6 test
-    groups 1–7 and 9–12, L14-R1/L14-R2 enabled vs disabled, write-free/load-free refusals, `ParityMode::Reference`
-    unbound, and `vm.audit_native_shadows()` == 0 across `ow_combat::hit::Pack`.
+  - `crates/ow-combat/src/l14_respawn_tail_tests.rs` (13 tests): covers `NATIVE_L14_BLEED_OUT_RESPAWN.md` §6 test
+    groups 1–7 and 9–12, `NATIVE_AI_CLEAR_STATE.md` §2 (`WillowPawn.IsSplitScreen`: `false` for 0/1 local player,
+    `true` for 2 local players, zero writes/loads), L14-R1/L14-R2 enabled vs disabled, write-free/load-free refusals,
+    `ParityMode::Reference` unbound, and `vm.audit_native_shadows()` == 0 across `ow_combat::hit::Pack`.
   - `crates/ow-world/src/world/actor_trace_tests.rs`: updated `T3` coverage verifying `WillowPlayerPawn` passes `T3`
     (clean miss on empty collision, `T1` `NotRead` when unloaded) and added L14-R5 coverage (default `NoLevel`
     `bTraceActors=false` still refuses `NO_BOUNDS`; enabled `NoLevel` + `bTraceActors=false` zeroes outs, logs
