@@ -325,9 +325,11 @@ natives (`StaticShowEchoPortrait` / `StaticHideEchoPortrait`) and `WillowHUDGFxM
   match, "interface name tag equals the variable's tag", was seen).
 - `AIComponent.HoldDialog` / `ReleaseDialog` / `DialogOnHold` (hold tokens), `AIPawn.CanTalk`, pawn `SetDialogNameTag`
   (G4); `WillowDialogNameTag.BeginStance`/`EndStance` internals; the emote/stance data.
-- The audio-device availability predicate behind the Talk gate; `AkAudioUniqueID`-only playback; the interface notification
-  hook; `bOncePerSession` storage details; RandomBranch weighting and modes; `WillowDialogGlobalsDefinition.TriggerTemplateEvent`
-  contents (pain/kill chatter tables); replication helpers (`TalkReplicated`, `ServerDialog_TriggerEvent`, replicated data).
+- The audio-device availability predicate behind the Talk gate; `AkAudioUniqueID`-only playback; the interface
+  notification hook; `bOncePerSession` storage details; RandomBranch weighting and modes;
+  `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (read since:
+  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 1);
+  replication helpers (`TalkReplicated`, `ServerDialog_TriggerEvent`, replicated data).
 - Echo actor placement axis; `DrawDialogDebug`.
 
 ## Corrections to earlier notes
