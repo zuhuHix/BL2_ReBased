@@ -6,7 +6,7 @@
 use ow_object::ids::ObjRef;
 
 use super::{is_a, object_prop, required_object_prop};
-use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
+use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx, ReadOnlyAttrWorld};
 use crate::registry::AttributeSystem;
 
 const ACTOR: &str = "Engine.Actor";
@@ -36,6 +36,20 @@ impl ContextResolver for NoContextNeeded {
             None => cx.world.globals().map(Some),
         }
     }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        match source {
+            Some(s) => Ok(Some(s)),
+            None => world.globals().map(Some),
+        }
+    }
 }
 
 /// `ControllerAttributeContextResolver` (confidence medium): a controller -> itself; an actor with an `Instigator`
@@ -56,6 +70,18 @@ impl ContextResolver for Controller {
         let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
         controller_of(parts.space, s)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        let Some(s) = source else { return Ok(None) };
+        controller_of(world.space(), s)
     }
 }
 

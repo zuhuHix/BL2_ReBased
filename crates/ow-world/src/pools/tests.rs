@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
-use ow_attr::api::{AttrWorld, EngineQuery};
+use ow_attr::api::{AttrWorld, EngineQuery, EvalCx};
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount,
     Playthrough,
@@ -54,9 +54,10 @@ fn native(
     params: &[Param],
     result: Option<(&str, i32)>,
     flags: u32,
-) {
+) -> i32 {
     let spec = FunctionSpec::new(flags, name);
-    t.function(owner, name, params, result, &[], &spec, |_| None);
+    t.function(owner, name, params, result, &[], &spec, |_| None)
+        .function
 }
 
 fn p(kind: &str, name: &str, type_ref: i32) -> Param {
@@ -83,11 +84,11 @@ fn opt(kind: &str, name: &str, type_ref: i32) -> Param {
 }
 
 /// A static-array property of `dim` elements.
-fn prop_dim(t: &mut ScriptToy, kind: &str, owner: i32, name: &str, dim: u32, type_ref: i32) {
+fn prop_dim(t: &mut ScriptToy, kind: &str, owner: i32, name: &str, dim: u32, type_ref: i32) -> i32 {
     let payload = property_payload(&t.none, dim, 0, &ints(&[type_ref]));
     let mut e = Export::new(t.import(&format!("{kind}Property")), name, payload);
     e.outer = owner;
-    t.p.add_export_with(e);
+    t.p.add_export_with(e)
 }
 
 /// `Note(k)` as a statement.
@@ -479,7 +480,7 @@ fn package() -> Vec<u8> {
         Some(("Struct", reference)),
         NATIVE | STATIC,
     );
-    native(
+    let create_at = native(
         &mut t,
         manager,
         "CreatePoolAtIndex",
@@ -698,6 +699,55 @@ fn package() -> Vec<u8> {
     let modifier = t.class("AttributeModifier", object);
     t.prop("Byte", modifier, "Type", 0, 0);
     t.prop("Float", modifier, "Value", 0, 0);
+    // Script caller that passes a fixed-array element (`Managers[3]`) or scalar property to `out Mgr`.
+    let caller_cls = t.class("MgrArrayCaller", object);
+    let managers = prop_dim(&mut t, "Object", caller_cls, "Managers", 4, manager);
+    let mgr_scalar = t.prop("Object", caller_cls, "SingleMgr", 0, manager);
+    t.function(
+        caller_cls,
+        "CallArrayElem",
+        &[p("Object", "Owner", actor), p("Object", "Def", pool_def)],
+        Some(("Object", pool)),
+        &[],
+        &FunctionSpec::new(SCRIPT, "CallArrayElem"),
+        |ids| {
+            let mut a = Asm::new();
+            a.stmt().raw(&[0x04]).class_context(manager, |a| {
+                a.final_function(create_at, |a| {
+                    // Managers[3]: EX_ArrayElement (0x1A), index, base property.
+                    a.raw(&[0x1A]).int_const(3).instance(managers);
+                    a.local(ids.get("Owner"));
+                    a.local(ids.get("Def"));
+                    a.int_const(0);
+                    a.byte_const(7);
+                });
+            });
+            a.end();
+            Some(a)
+        },
+    );
+    t.function(
+        caller_cls,
+        "CallUnchangedOut",
+        &[p("Object", "Owner", actor), p("Object", "Def", pool_def)],
+        Some(("Object", pool)),
+        &[],
+        &FunctionSpec::new(SCRIPT, "CallUnchangedOut"),
+        |ids| {
+            let mut a = Asm::new();
+            a.stmt().raw(&[0x04]).class_context(manager, |a| {
+                a.final_function(create_at, |a| {
+                    a.instance(mgr_scalar);
+                    a.local(ids.get("Owner"));
+                    a.local(ids.get("Def"));
+                    a.int_const(99);
+                    a.byte_const(1);
+                });
+            });
+            a.end();
+            Some(a)
+        },
+    );
     t.p.build()
 }
 
@@ -741,6 +791,10 @@ fn fx() -> Fx {
 }
 
 fn fx_mode(mode: ParityMode) -> Fx {
+    fx_mode_with_attrs(mode, Rc::new(AttributeSystem::new_empty()))
+}
+
+fn fx_mode_with_attrs(mode: ParityMode, attrs: Rc<AttributeSystem>) -> Fx {
     let dir = std::env::temp_dir().join(format!(
         "ow-world-pools-{}-{}",
         std::process::id(),
@@ -759,7 +813,7 @@ fn fx_mode(mode: ParityMode) -> Fx {
     let mut vm = Vm::new(
         ObjectSpace::new(),
         defs,
-        Rc::new(AttributeSystem::new_empty()),
+        attrs,
         mode,
     );
     let notes = Rc::new(RefCell::new(Vec::new()));
@@ -3146,7 +3200,7 @@ mod resource_pool_gaps {
                 log.borrow_mut().push((pool, cur));
                 Ok(())
             }
-            x.vm().add_service(ResetIdleTimerOff(hook)).unwrap();
+            x.vm().add_service(ShieldPostStampHookOff(hook)).unwrap();
 
             let shield = x.pool("ShieldResourcePool");
             x.setf(shield, "MaxValue", 100.0);
@@ -4136,6 +4190,443 @@ mod resource_pool_gaps {
                 "PoolMaps entry and slot must remain intact when ShutDown preflight fails"
             );
             assert_eq!(existing_pool(x.vm(), mgr, res).unwrap().data, Some(pool));
+        });
+    }
+
+    #[test]
+    fn sol_r1_create_pool_at_index_accepts_scalar_fixed_array_element_out_mgr() {
+        run(|| {
+            let mut x = fx();
+            let owner = x.new_obj("Controller");
+            x.set(owner, "Role", Value::Byte(3));
+            let (_, def) = x.resource();
+            let caller = x.new_obj("MgrArrayCaller");
+            let caller_id = x.vm().find_class("Engine.MgrArrayCaller").unwrap();
+
+            // 1. Passing fixed-array element Managers[3] to out Mgr succeeds and writes back into Managers[3].
+            let f_arr = x.vm().find_method(caller_id, "CallArrayElem", None).unwrap().unwrap();
+            let call = x
+                .vm()
+                .call(f_arr, Some(caller), vec![Value::Object(Some(owner)), Value::Object(Some(def))])
+                .unwrap();
+            let Value::Object(Some(made_pool)) = call.ret else {
+                panic!("expected created pool, got {:?}", call.ret);
+            };
+            let mgrs_prop = x.vm().space.prop(caller_id, "Managers").unwrap();
+            for i in 0..3 {
+                assert_eq!(
+                    x.vm().space.read(caller, PropAddr::element(mgrs_prop, i)).unwrap(),
+                    &Value::Object(None)
+                );
+            }
+            let spawned_mgr = match x.vm().space.read(caller, PropAddr::element(mgrs_prop, 3)).unwrap() {
+                Value::Object(Some(m)) => *m,
+                other => panic!("expected Managers[3] written back with spawned manager, got {other:?}"),
+            };
+            assert_eq!(slot(&x.vm().space, spawned_mgr, 0).unwrap(), Some(made_pool));
+            assert_eq!(byte(&x.vm().space, made_pool, "PoolGUID").unwrap(), 7);
+
+            // 2. When out Mgr is already set and unchanged (index 99 returns None), set_out is skipped (0 heap writes).
+            x.set(caller, "SingleMgr", Value::Object(Some(spawned_mgr)));
+            let f_unch = x.vm().find_method(caller_id, "CallUnchangedOut", None).unwrap().unwrap();
+            let writes_before = x.vm().space.heap.committed_writes();
+            let call = x
+                .vm()
+                .call(f_unch, Some(caller), vec![Value::Object(Some(owner)), Value::Object(Some(def))])
+                .unwrap();
+            assert_eq!(call.ret, Value::Object(None));
+            assert_eq!(
+                x.vm().space.heap.committed_writes(),
+                writes_before,
+                "unchanged out Mgr must not perform a redundant heap write"
+            );
+        });
+    }
+
+    #[test]
+    fn sol_r1_create_pool_at_index_marks_after_partial_writes_when_existing_mgr_refuses_after_work() {
+        run(|| {
+            let mut x = fx();
+            let (owner, mgr) = x.controller_with_manager("Controller");
+            let (res, def) = x.resource();
+            // TimedPool.InitializeAuthoritative calls ResetIdleTimer (NotYet without ResetIdleTimerOff).
+            // Mgr is ALREADY non-None (not spawned), yet create_pool_at_index allocates the pool, loads TimedPool
+            // script code, and writes the slot before refusing -> must carry after_partial_writes.
+            let timed_cls = x.vm().find_class("Engine.TimedPool").unwrap();
+            x.set(res, "DefaultResourcePoolClass", Value::Class(Some(timed_cls)));
+            let err = x
+                .call(
+                    "ResourcePoolManager.CreatePoolAtIndex",
+                    None,
+                    vec![
+                        Value::Object(Some(mgr)),
+                        Value::Object(Some(owner)),
+                        Value::Object(Some(def)),
+                        Value::Int(0),
+                        Value::Byte(1),
+                    ],
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if ow_core::notyet::is_partial_writes(&n.what)),
+                "refusal after pool alloc/code load on existing Mgr must carry after_partial_writes: {err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn sol_r1_shield_preflight_is_load_free_and_prospective_for_set_current_and_set_health() {
+        run(|| {
+            // Part A: SetCurrentValue on ShieldResourcePool with an unloaded cooked Definition refuses with 0 loads
+            // and 0 heap writes (and no after_partial_writes).
+            {
+                use ow_defs::DefStore;
+                use ow_defs::identity::IdentityPolicy;
+                use ow_object::heap::{ObjectSpace, Origin};
+                use std::sync::atomic::{AtomicU32, Ordering};
+
+                static NEXT_SHIELD: AtomicU32 = AtomicU32::new(0);
+
+                let mut t = ScriptToy::with_imports(&[
+                    "Class",
+                    "Function",
+                    "State",
+                    "ObjectProperty",
+                    "ByteProperty",
+                    "IntProperty",
+                    "FloatProperty",
+                    "BoolProperty",
+                ]);
+                let obj = t.class("Object", 0);
+                let actor = t.class("Actor", obj);
+                let wi = t.class("WorldInfo", actor);
+                t.prop("Float", wi, "TimeSeconds", 0, 0);
+                let res_cls = t.class("ResourceDefinition", obj);
+                t.prop("Bool", res_cls, "bIntegerOnlyUpdates", 0, 0);
+                let def_cls = t.class("ResourcePoolDefinition", obj);
+                t.prop("Object", def_cls, "Resource", 0, res_cls);
+                let pool_cls = t.class("ResourcePool", obj);
+                t.prop("Object", pool_cls, "Definition", 0, def_cls);
+                t.prop("Bool", pool_cls, "bIsAuthoritative", 0, 0);
+                t.prop("Float", pool_cls, "CurrentValue", 0, 0);
+                t.prop("Float", pool_cls, "MinValue", 0, 0);
+                t.prop("Float", pool_cls, "MaxValue", 0, 0);
+                t.prop("Float", pool_cls, "RateRemainder", 0, 0);
+                t.prop("Float", pool_cls, "PoolIdleDelayStartTime", 0, 0);
+                t.function(
+                    pool_cls,
+                    "SetCurrentValue",
+                    &[Param::new("Float", "Value")],
+                    None,
+                    &[],
+                    &FunctionSpec::new(NATIVE, "SetCurrentValue"),
+                    |_| None,
+                );
+                let shield_cls = t.class("ShieldResourcePool", pool_cls);
+                let holder_cls = t.class("DefHolder", obj);
+                t.prop("Object", holder_cls, "Def", 0, def_cls);
+
+                let none = t.none;
+                let mut empty = ints(&[0]);
+                empty.extend_from_slice(&none);
+                let res_exp = t.p.add_export(res_cls, "Res_Cooked", empty);
+                let mut def_bytes = ints(&[0]);
+                def_bytes.extend(t.p.object_tag("Resource", res_exp));
+                def_bytes.extend_from_slice(&none);
+                let def_exp = t.p.add_export(def_cls, "PoolDef_Cooked", def_bytes);
+                let mut holder_bytes = ints(&[0]);
+                holder_bytes.extend(t.p.object_tag("Def", def_exp));
+                holder_bytes.extend_from_slice(&none);
+                t.p.add_export(holder_cls, "Holder", holder_bytes);
+                let bytes = t.p.build();
+
+                let dir = std::env::temp_dir().join(format!(
+                    "ow-world-pools-shield-loadfree-{}-{}",
+                    std::process::id(),
+                    NEXT_SHIELD.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let defs = DefStore::from_synthetic(
+                    &dir,
+                    &[("Engine.upk", &bytes)],
+                    IdentityPolicy::FirstInScanOrder,
+                    ParityMode::Off,
+                )
+                .unwrap();
+                let mut vm = Vm::new(
+                    ObjectSpace::new(),
+                    defs,
+                    Rc::new(AttributeSystem::new_empty()),
+                    ParityMode::Off,
+                );
+                let actor_id = vm.find_class("Engine.Actor").unwrap();
+                let wi_id = vm.find_class("Engine.WorldInfo").unwrap();
+                let wi_obj = vm.space.alloc(wi_id, "WorldInfo_0", None, Origin::Runtime).unwrap();
+                let actors = vm.add_service(crate::actors::Actors::new(actor_id)).unwrap();
+                actors.borrow_mut().place_world_info(wi_obj).unwrap();
+                crate::query::install(&mut vm).unwrap();
+                Pack.register(&mut vm).unwrap();
+
+                fn noop_hook(_vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+                    Ok(())
+                }
+                vm.add_service(ShieldPostStampHookOff(noop_hook)).unwrap();
+
+                let holder = vm
+                    .defs
+                    .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Holder").unwrap())
+                    .unwrap()
+                    .unwrap();
+                let unloaded_def = object(&vm.space, holder, "Def").unwrap().unwrap();
+                assert!(vm.defs.is_unloaded(&vm.space, unloaded_def));
+
+                let shield_id = vm.find_class("Engine.ShieldResourcePool").unwrap();
+                let shield = vm.space.alloc(shield_id, "Shield_0", None, Origin::Runtime).unwrap();
+                set_field(&mut vm.space, shield, "bIsAuthoritative", Value::Bool(true)).unwrap();
+                set_field(&mut vm.space, shield, "MaxValue", Value::Float(100.0)).unwrap();
+                set_field(&mut vm.space, shield, "CurrentValue", Value::Float(50.0)).unwrap();
+                set_field(&mut vm.space, shield, "Definition", Value::Object(Some(unloaded_def))).unwrap();
+
+                let before = Counters::read(&vm);
+                let err = set_current(&mut vm, shield, 25.0).unwrap_err();
+                assert!(
+                    matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+                    "unloaded shield Definition must refuse load-free with NotRead: {err:?}"
+                );
+                assert_eq!(Counters::read(&vm), before, "0 heap writes and 0 DefStore loads on shield preflight");
+                assert!(vm.defs.is_unloaded(&vm.space, unloaded_def), "Definition must remain unloaded");
+                let _ = shield_cls;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // Part B: Pawn.SetHealth runs prospective shield preflight BEFORE writing the pawn's HealthPool cache.
+            {
+                let mut x = fx();
+                fn noop_hook(_vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+                    Ok(())
+                }
+                fn refuse_prospective_zero(_vm: &Vm, _pool: ObjRef, prospective: Option<f32>) -> Result<(), VmError> {
+                    if prospective == Some(0.0) {
+                        return Err(NotYet::not_read("prospective zero refused", GAPS_RECORD).into());
+                    }
+                    Ok(())
+                }
+                x.vm().add_service(ShieldPostStampHookOff(noop_hook)).unwrap();
+                x.vm().add_service(ShieldHookPreflightOff(refuse_prospective_zero)).unwrap();
+
+                let (ctrl, mgr) = x.controller_with_manager("Controller");
+                let shield = x.pool("ShieldResourcePool");
+                x.setf(shield, "MaxValue", 100.0);
+                x.setf(shield, "CurrentValue", 50.0);
+                x.set(shield, "PoolGUID", Value::Byte(4));
+                set_slot(&mut x.vm().space, mgr, 0, Some(shield)).unwrap();
+
+                // Pawn holds an UNCACHED HealthPool reference (Data == None) pointing to the ShieldResourcePool.
+                let pawn = x.new_obj("Pawn");
+                x.set(pawn, "Controller", Value::Object(Some(ctrl)));
+                let uncached = x.ref_value(PoolRef::new(Some(mgr), 0, 4, None));
+                x.set(pawn, "HealthPool", uncached);
+
+                let before = Counters::read(x.vm());
+                // SetHealth(0.5) floors to 0.0; prospective 0.0 triggers preflight refusal BEFORE caching HealthPool.
+                let err = x
+                    .call("Pawn.SetHealth", Some(pawn), vec![Value::Float(0.5)])
+                    .unwrap_err();
+                assert!(
+                    matches!(err, VmError::NotYet(ref n) if n.what.contains("prospective zero refused") && !ow_core::notyet::is_partial_writes(&n.what)),
+                    "expected prospective shield preflight refusal, got {err:?}"
+                );
+                assert_eq!(Counters::read(x.vm()), before, "0 heap writes on Pawn.SetHealth prospective refusal");
+                let cached_after = x.read(&x.get(pawn, "HealthPool"));
+                assert_eq!(cached_after.data, None, "HealthPool.Data cache must NOT be written on preflight refusal");
+                assert_eq!(x.f(shield, "CurrentValue"), 50.0);
+            }
+        });
+    }
+
+    #[test]
+    fn sol_r1_shield_set_current_requires_shield_post_stamp_hook_not_reset_idle_fallback() {
+        run(|| {
+            static RESET_CALLS: AtomicU32 = AtomicU32::new(0);
+            RESET_CALLS.store(0, Ordering::SeqCst);
+            fn reset_hook(_vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+                RESET_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            let mut x = fx();
+            // Install ONLY ResetIdleTimerOff — do NOT install ShieldPostStampHookOff.
+            x.vm().add_service(ResetIdleTimerOff(reset_hook)).unwrap();
+
+            let shield = x.pool("ShieldResourcePool");
+            x.setf(shield, "MaxValue", 100.0);
+            x.setf(shield, "CurrentValue", 10.0);
+
+            let before = Counters::read(x.vm());
+            let err = x
+                .call("ResourcePool.SetCurrentValue", Some(shield), vec![Value::Float(42.0)])
+                .unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("Off handler not installed")),
+                "SetCurrentValue must refuse when only ResetIdleTimerOff is installed: {err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before, "0 heap writes when ShieldPostStampHookOff is absent");
+            assert_eq!(x.f(shield, "CurrentValue"), 10.0);
+            assert_eq!(RESET_CALLS.load(Ordering::SeqCst), 0, "ResetIdleTimerOff must not be called as fallback");
+        });
+    }
+
+    #[test]
+    fn sol_r1_query_pool_dispatches_registered_subclass_of_stock_resolver_to_registry() {
+        run(|| {
+            use ow_attr::api::{AttrError, ContextResolver, ReadOnlyAttrWorld};
+
+            struct SubclassControllerResolver {
+                redirect: Rc<RefCell<Option<ObjRef>>>,
+            }
+            impl ContextResolver for SubclassControllerResolver {
+                fn resolve(
+                    &self,
+                    _sys: &AttributeSystem,
+                    _resolver: ObjRef,
+                    _attr: ObjRef,
+                    _source: Option<ObjRef>,
+                    _cx: &mut EvalCx<'_>,
+                ) -> Result<Option<ObjRef>, AttrError> {
+                    Ok(*self.redirect.borrow())
+                }
+
+                fn resolve_read_only(
+                    &self,
+                    _sys: &AttributeSystem,
+                    _resolver: ObjRef,
+                    _attr: ObjRef,
+                    _source: Option<ObjRef>,
+                    _world: &dyn ReadOnlyAttrWorld,
+                ) -> Result<Option<ObjRef>, AttrError> {
+                    Ok(*self.redirect.borrow())
+                }
+            }
+
+            let redirect = Rc::new(RefCell::new(None));
+            let sys = AttributeSystem::standard()
+                .unwrap()
+                .with_context_resolver(
+                    "Test.CustomControllerResolver",
+                    SubclassControllerResolver {
+                        redirect: Rc::clone(&redirect),
+                    },
+                )
+                .unwrap();
+            let mut x = fx_mode_with_attrs(ParityMode::Off, Rc::new(sys));
+
+            let base_ctrl_res = x.vm().find_class("Engine.ControllerAttributeContextResolver").unwrap();
+            let sub_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Test.CustomControllerResolver", Some(base_ctrl_res), vec![])
+                .unwrap();
+            let sub_resolver = x
+                .vm()
+                .space
+                .alloc(sub_cls, "SubCtrlRes_0", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+
+            let (ctrl_a, _mgr_a) = x.controller_with_manager("Controller");
+            let (ctrl_b, mgr_b) = x.controller_with_manager("Controller");
+            *redirect.borrow_mut() = Some(ctrl_b);
+
+            let (res, def) = x.resource();
+            x.set(res, "ResourceContextResolver", Value::Object(Some(sub_resolver)));
+            let (pool_b, _) = x.create(Some(mgr_b), Some(ctrl_b), Some(def), false);
+
+            // Querying with ctrl_a must dispatch to the registered subclass resolver (-> ctrl_b -> pool_b),
+            // NOT get hijacked by the stock Engine.ControllerAttributeContextResolver path (-> ctrl_a -> miss).
+            assert_eq!(
+                x.vm()
+                    .engine_query(EngineQuery::ResourcePool { resource: res }, ctrl_a)
+                    .unwrap(),
+                pool_b.data
+            );
+        });
+    }
+
+    #[test]
+    fn sol_r1_query_pool_refuses_mutable_only_custom_resolver_through_read_only_boundary() {
+        run(|| {
+            use ow_attr::api::{AttrError, ContextResolver};
+
+            struct MutableOnlyResolver;
+            impl ContextResolver for MutableOnlyResolver {
+                fn resolve(
+                    &self,
+                    _sys: &AttributeSystem,
+                    _resolver: ObjRef,
+                    _attr: ObjRef,
+                    source: Option<ObjRef>,
+                    _cx: &mut EvalCx<'_>,
+                ) -> Result<Option<ObjRef>, AttrError> {
+                    Ok(source)
+                }
+                // Deliberately does NOT override `resolve_read_only`.
+            }
+
+            let sys = AttributeSystem::standard()
+                .unwrap()
+                .with_context_resolver("Test.MutableOnlyResolver", MutableOnlyResolver)
+                .unwrap();
+            let mut x = fx_mode_with_attrs(ParityMode::Off, Rc::new(sys));
+
+            let obj_cls = x.vm().find_class("Engine.Object").unwrap();
+            let mut_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Test.MutableOnlyResolver", Some(obj_cls), vec![])
+                .unwrap();
+            let mut_resolver = x
+                .vm()
+                .space
+                .alloc(mut_cls, "MutRes_0", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            let (ctrl, _mgr) = x.controller_with_manager("Controller");
+            let (res, _) = x.resource();
+            x.set(res, "ResourceContextResolver", Value::Object(Some(mut_resolver)));
+
+            let before = Counters::read(x.vm());
+            let err = x
+                .vm()
+                .engine_query(EngineQuery::ResourcePool { resource: res }, ctrl)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AttrError::NotYet(ref n)
+                        if n.missing == Missing::NotPorted && n.what.contains("requires mutable world access")
+                ),
+                "mutable-only custom resolver must refuse via ReadOnlyAttrWorld boundary: {err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before, "0 writes / 0 loads on read-only resolver refusal");
+        });
+    }
+
+    #[test]
+    fn sol_r1_world_query_does_not_leak_via_rc_cycle_in_off_or_reference() {
+        run(|| {
+            for mode in [ParityMode::Off, ParityMode::Reference] {
+                let mut x = fx_mode(mode);
+                let query_weak = {
+                    let q = x.vm().service::<crate::query::WorldQuery>().unwrap();
+                    Rc::downgrade(&q)
+                };
+                assert!(query_weak.upgrade().is_some(), "WorldQuery is live while World is alive ({mode:?})");
+                drop(x);
+                assert!(
+                    query_weak.upgrade().is_none(),
+                    "WorldQuery must drop cleanly without an Rc cycle ({mode:?})"
+                );
+            }
         });
     }
 }
