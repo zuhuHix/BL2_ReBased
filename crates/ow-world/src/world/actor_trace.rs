@@ -690,8 +690,11 @@ fn preflight(c: &NativeCall<'_>, this: ObjRef) -> Result<(ObjRef, Query, Prepare
             other => return Err(script(format!("bCollideActors is a {}, not a bool", other.kind_name()))),
         },
     };
-    // Host safety boundary (§3.5): non-finite endpoints/extent or negative extent -> NotPorted.
-    if !start.iter().chain(&end).chain(&extent).all(|v| v.is_finite()) || extent.iter().any(|&e| e < 0.0) {
+    // Host safety boundary (§3.5): non-finite endpoints/extent, negative extent, or overflowing swept box -> NotPorted.
+    if !start.iter().chain(&end).chain(&extent).all(|v| v.is_finite())
+        || extent.iter().any(|&e| e < 0.0)
+        || !swept_segment(start, end, extent).is_sound()
+    {
         return Err(not_ported(BAD_QUERY));
     }
     // Step 6, the out destinations, before any write.
@@ -857,22 +860,28 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
         Sweep::Unsupported => return Err(not_ported(LEVEL_SWEEP)),
         Sweep::Clear => (None, q.end),
         Sweep::Hit { location, normal, fraction } => {
-            if !location.iter().chain(&normal).all(|v| v.is_finite()) || !fraction.is_finite() {
+            if !location.iter().chain(&normal).all(|v| v.is_finite())
+                || !fraction.is_finite()
+                || !(0.0..=1.0).contains(&fraction)
+            {
                 return Err(not_ported(LEVEL_SWEEP));
             }
             if q.has_hit_info {
                 return Err(option_refusal("a HitInfo argument on a BSP hit (surface material resolution)"));
             }
-            let dx = location[0] - q.start[0];
-            let dy = location[1] - q.start[1];
-            let dz = location[2] - q.start[2];
-            let dist = ow_core::num::sqrt_f64(f64::from(dx * dx + dy * dy + dz * dz)) as f32;
-            let scale = (((dist + 5.0) * fraction) / (dist + 0.0001)).clamp(0.0, 1.0);
+            let dx = f64::from(location[0]) - f64::from(q.start[0]);
+            let dy = f64::from(location[1]) - f64::from(q.start[1]);
+            let dz = f64::from(location[2]) - f64::from(q.start[2]);
+            let dist = ow_core::num::sqrt_f64(dx * dx + dy * dy + dz * dz);
+            let scale = (((dist + 5.0) * f64::from(fraction)) / (dist + 0.0001)).clamp(0.0, 1.0);
             let shortened = [
-                q.start[0] + (q.end[0] - q.start[0]) * scale,
-                q.start[1] + (q.end[1] - q.start[1]) * scale,
-                q.start[2] + (q.end[2] - q.start[2]) * scale,
+                (f64::from(q.start[0]) + (f64::from(q.end[0]) - f64::from(q.start[0])) * scale) as f32,
+                (f64::from(q.start[1]) + (f64::from(q.end[1]) - f64::from(q.start[1])) * scale) as f32,
+                (f64::from(q.start[2]) + (f64::from(q.end[2]) - f64::from(q.start[2])) * scale) as f32,
             ];
+            if !dist.is_finite() || !scale.is_finite() || !shortened.iter().all(|v| v.is_finite()) {
+                return Err(not_ported(LEVEL_SWEEP));
+            }
             (Some((location, normal)), shortened)
         }
     };
@@ -892,6 +901,9 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
             Ok(derives_from_path(space, c, "Engine.Terrain") || derives_from_path(space, c, "Engine.LandscapeProxy"))
         };
         let region = swept_segment(q.start, walk_end, q.extent);
+        if !region.is_sound() {
+            return Err(not_ported(BAD_QUERY));
+        }
         let list = actors_of(vm)?.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.list().to_vec();
         for actor in list {
             if actor == source {

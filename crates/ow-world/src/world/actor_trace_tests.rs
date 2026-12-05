@@ -1389,3 +1389,58 @@ fn l14_r5_enable_refuses_reference_and_duplicate() {
     enable_no_level_world_geometry_trace_miss(&mut off_vm).unwrap();
     assert!(matches!(enable_no_level_world_geometry_trace_miss(&mut off_vm), Err(VmError::Registration { .. })));
 }
+
+/// Pre-Sol audit (#954): large finite BSP hit coordinates (`|location - start| > 1.84e19`) must not overflow `f32`
+/// distance squared into a `NaN` shortened segment that silently skips competing actors; out-of-range BSP hit
+/// fractions and overflowing swept boxes also refuse write-free with `NotPorted`.
+#[test]
+fn bsp_shortening_avoids_f32_dist_overflow_and_validates_fraction_and_swept_bounds() {
+    let (mut x, toy) = fx(Some(Toy::default()));
+    let toy = toy.unwrap();
+    let t = x.target();
+
+    // 1. Large finite trace where `dx * dx` would overflow f32 -> inf -> NaN scale if computed in f32:
+    //    shortened segment must stay finite and still detect the competing actor instead of returning WorldInfo.
+    let (_obs, obs_prim) = x.obstacle("Engine.Actor", "LargeSpanObs");
+    toy.bounds.borrow_mut().insert(
+        obs_prim,
+        Bounds { min: [-1e19, -10.0, -10.0], max: [-1e18, 10.0, 10.0] },
+    );
+    toy.level.set(Some(Sweep::Hit {
+        location: [0.0, 0.0, 0.0],
+        normal: [-1.0, 0.0, 0.0],
+        fraction: 0.5,
+    }));
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([1e20, 0.0, 0.0]),
+        x.vector([-1e20, 0.0, 0.0]),
+        Value::Bool(true),
+        x.vector([1.0; 3]),
+    ];
+    x.refuses(t, args, not_ported(), "Actor.Trace: the owner filters with a source actor (the live actor primitive LargeSpanObs's LargeSpanObsMesh)");
+
+    // 2. Out-of-range BSP hit fraction (< 0.0 or > 1.0) refuses write-free with NotPorted(LEVEL_SWEEP).
+    for bad_frac in [-0.1_f32, 1.5_f32] {
+        toy.level.set(Some(Sweep::Hit {
+            location: [0.0, 0.0, -10.0],
+            normal: [0.0, 0.0, 1.0],
+            fraction: bad_frac,
+        }));
+        let args = x.link9([0.0; 3]);
+        x.refuses(t, args, not_ported(), LEVEL_SWEEP);
+    }
+
+    // 3. Swept-box f32 overflow (`start - extent = -inf`) refuses write-free with NotPorted(BAD_QUERY).
+    toy.level.set(Some(Sweep::Clear));
+    let overflow_args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0; 3]),
+        x.vector([-3e38, 0.0, 0.0]),
+        Value::Bool(true),
+        x.vector([3e38, 0.0, 0.0]),
+    ];
+    x.refuses(t, overflow_args, not_ported(), BAD_QUERY);
+}
