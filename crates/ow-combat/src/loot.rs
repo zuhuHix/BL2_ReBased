@@ -1423,15 +1423,25 @@ fn call_inventory_method(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -
     Ok(())
 }
 
-/// Destroys a spawned inventory on rollback; returns `Err` naming why it could not be destroyed.
+/// Destroys a spawned inventory on rollback; returns `Err` naming why `Actor.Destroy` could not finish cleanly.
+/// Even when `Actor.Destroy` refuses or aborts during script execution (for example when `Destroyed()` hits
+/// `VmError::StepLimit`), falls back to [`ow_world::actors::teardown_for_rollback`] so the rolled-back actor is
+/// guaranteed unregistered from `Actors` and world services.
 fn destroy_spawned(vm: &mut Vm, item: ObjRef) -> Result<(), String> {
-    match ow_world::actors::destroy(vm, item) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
+    let err = match ow_world::actors::destroy(vm, item) {
+        Ok(true) => return Ok(()),
+        Ok(false) => format!(
             "the world refused to destroy the spawned {}",
             ow_attr::eval::class_path(&vm.space, item)
+        ),
+        Err(e) => format!("destroying the spawned actor: {}", error_text(&e)),
+    };
+    match ow_world::actors::teardown_for_rollback(vm, item) {
+        Ok(()) => Err(err),
+        Err(teardown_err) => Err(format!(
+            "{err}; forced rollback teardown also failed: {}",
+            error_text(&teardown_err)
         )),
-        Err(e) => Err(format!("destroying the spawned actor: {}", error_text(&e))),
     }
 }
 

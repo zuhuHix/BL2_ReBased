@@ -1012,6 +1012,7 @@ struct OffPoolFixture {
     actor_ctx_cls: ClassId,
     weapon_cls: ClassId,
     fail_post_begin_weapon_cls: ClassId,
+    step_limit_destroyed_weapon_cls: ClassId,
     pickup_cls: ClassId,
     non_inv_cls: ClassId,
     pawn_cls: ClassId,
@@ -1170,6 +1171,22 @@ impl OffPoolFixture {
                 &FunctionSpec::new(NATIVE_FN, "PostBeginPlay"),
                 |_| None,
             );
+            let step_limit_weapon = t.class("WillowWeaponStepLimitDestroyed", weapon);
+            t.function(
+                step_limit_weapon,
+                "Destroyed",
+                &[],
+                None,
+                &[],
+                &FunctionSpec::new(SCRIPT_FN, "Destroyed"),
+                |_| {
+                    // Self-loop at offset 0 so `Destroyed()` deterministically hits `VmError::StepLimit`.
+                    let mut a = Asm::new();
+                    let _ = a.stmt().jump();
+                    a.end();
+                    Some(a)
+                },
+            );
             let pickup = t.class("WillowPickup", actor);
             t.prop("Object", pickup, "Inventory", 0, obj);
             let pawn = t.class("WillowPawn", actor);
@@ -1214,6 +1231,7 @@ impl OffPoolFixture {
             empty.extend_from_slice(&t.none);
             t.p.add_export(weapon, "Default__WillowWeapon", empty.clone());
             t.p.add_export(fail_weapon, "Default__WillowWeaponFailPostBeginPlay", empty.clone());
+            t.p.add_export(step_limit_weapon, "Default__WillowWeaponStepLimitDestroyed", empty.clone());
             t.p.add_export(pickup, "Default__WillowPickup", empty.clone());
             t.p.add_export(pawn, "Default__WillowPawn", empty);
             t.build()
@@ -1332,6 +1350,7 @@ impl OffPoolFixture {
         let _ = vm.find_class("Engine.WillowInventory").unwrap();
         let weapon_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
         let fail_post_begin_weapon_cls = vm.find_class("WillowGame.WillowWeaponFailPostBeginPlay").unwrap();
+        let step_limit_destroyed_weapon_cls = vm.find_class("WillowGame.WillowWeaponStepLimitDestroyed").unwrap();
         let pickup_cls = vm.find_class("WillowGame.WillowPickup").unwrap();
         let non_inv_cls = def_cls(&mut vm, "WillowGame.NotAnInventory", actor_cls, &[]);
         let fail_pbp_fn = vm
@@ -1555,6 +1574,7 @@ impl OffPoolFixture {
             actor_ctx_cls,
             weapon_cls,
             fail_post_begin_weapon_cls,
+            step_limit_destroyed_weapon_cls,
             pickup_cls,
             non_inv_cls,
             pawn_cls,
@@ -3071,6 +3091,43 @@ fn off_spawn_from_pool_rejects_fixed_array_out_arg_before_loading_pool() {
                 Some(a)
             },
         );
+        // Sol r3 MED 1: local fixed-size array of 2 dynamic arrays (`array_dim == 2`) passed as `LocalFixedOut[0]`.
+        let local_fn_ref = t.p.next_export() + 3;
+        let pool_param = t.prop("Object", local_fn_ref, "Pool", 0x80, obj);
+        let local_fixed_ref = t.p.next_export() + 1;
+        let local_inner = t.prop("Object", local_fixed_ref, "LocalFixedOut", 0, obj);
+        let local_payload = ow_package::testkit::reflect::property_payload(
+            &t.none,
+            2,
+            0,
+            &ow_package::testkit::ints(&[local_inner]),
+        );
+        let mut local_exp = ow_package::testkit::Export::new(t.import("ArrayProperty"), "LocalFixedOut", local_payload);
+        local_exp.outer = local_fn_ref;
+        let local_fixed = t.p.add_export_with(local_exp);
+        assert_eq!(local_fixed, local_fixed_ref);
+        let mut local_body = Asm::new();
+        local_body.stmt().class_context(item_pool, |a| {
+            a.final_function(from_pool.function, |a| {
+                a.local(pool_param);
+                a.int_const(6);
+                a.int_const(0);
+                a.self_();
+                a.raw(&[EX_ARRAY_ELEMENT]).int_const(0).local(local_fixed);
+            });
+        });
+        local_body.stmt().return_nothing();
+        local_body.end();
+        let local_fn_payload = ow_package::testkit::script::function_payload(
+            &mut t.p,
+            Some(&local_body),
+            &FunctionSpec::new(SCRIPT_FN, "CallLocalFixedOut"),
+        );
+        let mut local_fn_exp =
+            ow_package::testkit::Export::new(t.import("Function"), "CallLocalFixedOut", local_fn_payload);
+        local_fn_exp.outer = caller;
+        let local_fn = t.p.add_export_with(local_fn_exp);
+        assert_eq!(local_fn, local_fn_ref);
         let mut empty = ow_package::testkit::ints(&[0]);
         empty.extend_from_slice(&t.none);
         t.p.add_export(pool_def, "ToyUnloadedPool", empty);
@@ -3109,22 +3166,105 @@ fn off_spawn_from_pool_rejects_fixed_array_out_arg_before_loading_pool() {
 
     // Warm Default__ItemPool before measuring writes so `class_context(ItemPool)` does not allocate during the call.
     let _ = vm.defs.class_default(&mut vm.space, "WillowGame.ItemPool").unwrap();
-    let f_call = vm.find_function("WillowGame.ToyFixedOutCaller.CallFixedOut").unwrap();
-    let loads_before = vm.defs.load_transitions();
-    let draws_before = vm.rng.crt(OFF_STREAM).draws();
-    let writes_before = vm.space.heap.committed_writes();
-    let err = vm
-        .call(f_call, Some(caller), vec![Value::Object(Some(unloaded_pool))])
-        .unwrap_err();
-    assert!(
-        matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim == 2")),
-        "expected fixed-array array_dim == 2 script error, got {err:?}"
-    );
-    assert!(vm.defs.is_unloaded(&vm.space, unloaded_pool), "pool must remain unloaded");
-    assert_eq!(vm.defs.load_transitions(), loads_before, "0 loads before rejecting fixed-array out-arg");
-    assert_eq!(vm.rng.crt(OFF_STREAM).draws(), draws_before, "0 RNG draws before rejecting fixed-array out-arg");
-    assert_eq!(vm.space.heap.committed_writes(), writes_before, "0 heap writes before rejecting fixed-array out-arg");
+    for fn_path in [
+        "WillowGame.ToyFixedOutCaller.CallFixedOut",
+        "WillowGame.ToyFixedOutCaller.CallLocalFixedOut",
+    ] {
+        let f_call = vm.find_function(fn_path).unwrap();
+        let loads_before = vm.defs.load_transitions();
+        let draws_before = vm.rng.crt(OFF_STREAM).draws();
+        let writes_before = vm.space.heap.committed_writes();
+        let err = vm
+            .call(f_call, Some(caller), vec![Value::Object(Some(unloaded_pool))])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim == 2")),
+            "{fn_path}: expected fixed-array array_dim == 2 script error, got {err:?}"
+        );
+        assert!(vm.defs.is_unloaded(&vm.space, unloaded_pool), "{fn_path}: pool must remain unloaded");
+        assert_eq!(vm.defs.load_transitions(), loads_before, "{fn_path}: 0 loads before rejecting fixed-array out-arg");
+        assert_eq!(vm.rng.crt(OFF_STREAM).draws(), draws_before, "{fn_path}: 0 RNG draws before rejecting fixed-array out-arg");
+        assert_eq!(vm.space.heap.committed_writes(), writes_before, "{fn_path}: 0 heap writes before rejecting fixed-array out-arg");
+    }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn off_spawn_from_pool_budget_rollback_unregisters_actors_when_destroyed_hits_step_limit() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r3 MED 2: when pick-budget exhaustion rolls back spawned actors and `Actor.Destroy` aborts inside
+    // `Destroyed()` on `VmError::StepLimit`, forced rollback teardown guarantees every rolled-back actor is
+    // unregistered from `Actors` and marked destroyed.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_weapon, _) = fx.make_balance("Bal_StepLimitDestroyed", fx.step_limit_destroyed_weapon_cls, false, 1, 50);
+    let (bal_noop, _) = fx.make_balance("Bal_StepLimitNoOp", fx.non_inv_cls, false, 1, 50);
+    // Each pick of `burn_pool` burns 2,000 picks with 0 spawns and 0 VM steps (`non_inv_cls` is not an inventory),
+    // while picks of `bal_weapon` spawn real actors (~3 VM steps each) before the 10,000 shared pick budget exhausts.
+    let burn_pool = fx.make_pool(
+        "Pool_StepLimitBurn",
+        fx.init_data(2_000.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_noop), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let root_pool = fx.make_pool(
+        "Pool_StepLimitRoot",
+        fx.init_data(20.0, None, None, 1.0),
+        vec![
+            fx.pool_entry(None, Some(bal_weapon), fx.init_data(1.0, None, None, 1.0), true),
+            fx.pool_entry(Some(burn_pool), None, fx.init_data(1.0, None, None, 1.0), true),
+        ],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_StepLimitRollback");
+
+    let spawned_actors: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
+    let spawned_ref = spawned_actors.clone();
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        spawned_ref.borrow_mut().push(c.this.unwrap());
+        Ok(Value::None)
+    }));
+
+    // Plenty of steps for the handful of weapon spawns (~15-30 steps), while `Destroyed()` loops past the limit.
+    *fx.vm.rng.crt(OFF_STREAM) = CrtRand::new(0);
+    fx.vm.limits.step_limit = 1_000;
+    let actors_before = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(root_pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
+
+    let spawned = spawned_actors.borrow().clone();
+    assert!(!spawned.is_empty(), "at least one weapon must have spawned before pick budget exhaustion");
+    assert!(
+        matches!(
+            err,
+            VmError::Script { ref message, .. }
+                if message.contains("budget")
+                    && message.contains("cleanup also failed")
+                    && message.contains("step limit")
+        ),
+        "expected budget exhaustion with step-limit cleanup-failure diagnostic when Destroyed hits StepLimit, got {err:?}"
+    );
+    let actors_after = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    assert_eq!(actors_after, actors_before, "every rolled-back actor must be unregistered from Actors");
+    for actor in spawned {
+        assert!(!actors_after.contains(&actor), "rolled-back actor {actor:?} must not remain in Actors");
+        assert!(flag(&mut fx.vm, actor, "bDeleteMe").unwrap(), "rolled-back actor {actor:?} must be bDeleteMe");
+        assert!(fx.vm.space.heap.get(actor).unwrap().destroyed, "rolled-back actor {actor:?} must be heap-destroyed");
+    }
 }
 
 #[test]

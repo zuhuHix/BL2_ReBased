@@ -1405,10 +1405,23 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
         .destroying
         .retain(|&o| o != actor);
     events?;
-    actors
-        .try_borrow_mut()
-        .map_err(borrow_mut_err)?
-        .remove(actor);
+    finish_destroy_teardown(vm, &actors, actor, off)?;
+    Ok(true)
+}
+
+/// Completes world-owned registry cleanup for `actor` without running script (`Actors` removal, `bDeleteMe`, heap
+/// destroy, state frame, `SceneLayer`, and `Timers` cleanup).
+fn finish_destroy_teardown(
+    vm: &mut Vm,
+    actors: &Rc<RefCell<Actors>>,
+    actor: ObjRef,
+    off: bool,
+) -> Result<(), VmError> {
+    {
+        let mut a = actors.try_borrow_mut().map_err(borrow_mut_err)?;
+        a.destroying.retain(|&o| o != actor);
+        a.remove(actor);
+    }
     set_field(&mut vm.space, actor, "bDeleteMe", Value::Bool(true))?;
     vm.space.heap.destroy(actor)?;
     // A lifted destroy's state frame goes with it (review of #800, item 5), in Off.
@@ -1418,7 +1431,10 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
     // The attach record drops the destroyed actor's entries, as owner and as component (lane IMPL-COMPONENT-BOUNDS).
     // The preflight checked the layer is not borrowed (review r1 of #643, item 3).
     if let Some(layer) = vm.service::<SceneLayer>() {
-        layer.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?.forget(actor);
+        layer
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
+            .forget(actor);
     }
     // The destroyed actor's timer entries go with it (its update pass never runs again).
     if let Some(timers) = vm.service::<crate::timers::Timers>() {
@@ -1427,7 +1443,36 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             .map_err(|_| VmError::ServiceBorrowed("Timers"))?
             .forget(actor);
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Script-free world teardown used by rollback paths when [`destroy`] cannot finish (for example when `Destroyed()`
+/// hits `VmError::StepLimit` or `Actor.Destroy` refuses on a modified flag): unlinks `actor` from `PawnList` /
+/// `ControllerList`, clears `Owner` without firing `LostChild`, removes `actor` from `Actors`, marks `bPendingDelete`
+/// and `bDeleteMe`, destroys its heap slot, and forgets its state frame, `SceneLayer`, and `Timers` entries.
+pub fn teardown_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
+    let actors = actors_of(vm)?;
+    let off = vm.parity == ParityMode::Off;
+    if let Some(list) = WorldList::of(&vm.space, actor)? {
+        let holder = {
+            let a = actors.try_borrow().map_err(borrow_err)?;
+            list_holder(&vm.space, &a, list)?
+        };
+        if let Some(holder) = holder {
+            unlink(&mut vm.space, holder, list, actor)?;
+            if list == WorldList::Controllers {
+                set_field(&mut vm.space, actor, list.next(), Value::Object(None))?;
+            }
+        }
+    }
+    let class = vm.space.heap.get(actor)?.class;
+    if vm.space.prop(class, "Owner").is_some() {
+        set_field(&mut vm.space, actor, "Owner", Value::Object(None))?;
+    }
+    if vm.space.prop(class, "bPendingDelete").is_some() {
+        set_field(&mut vm.space, actor, "bPendingDelete", Value::Bool(true))?;
+    }
+    finish_destroy_teardown(vm, &actors, actor, off)
 }
 
 /// A failure after a first write (the hub's ruling): a `NotYet` gets the partial-writes mark once (`ow_core::notyet`),

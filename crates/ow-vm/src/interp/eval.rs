@@ -149,26 +149,42 @@ pub(crate) fn alias_value<'a>(vm: &'a Vm, alias: &'a Alias) -> Result<&'a Value,
     place_ref(vm, &alias.0)
 }
 
-/// The declared `array_dim` of the property or struct field an `out` argument aliases (review r1 of #834):
+/// The declared `PropertyDecl` of frame slot `(at, slot)`, if the frame is still live and `slot` belongs to a
+/// declared local or parameter. Read only.
+fn slot_decl(vm: &Vm, at: FrameRef, slot: usize) -> Option<&ow_object::layout::PropertyDecl> {
+    let code = frame_store(vm, at).ok()?.code.as_ref()?;
+    let idx = code.locals.partition_point(|l| l.slot <= slot).checked_sub(1)?;
+    let local = &code.locals[idx];
+    let width = usize::try_from(local.decl.array_dim.max(1)).unwrap_or(1);
+    (slot < local.slot.saturating_add(width)).then_some(&local.decl)
+}
+
+/// The declared `array_dim` of the property, local variable, or struct field an `out` argument aliases (review r1 of
+/// #834; Sol r3 of #921):
 /// - `Place::Prop(_, at)`: `classes.decl(at.prop).array_dim`.
-/// - `Place::In(base, path)`: for a `Place::Prop(_, at)` base, walks declared `PropKind`s along `path` (`Step::Field(e)`
-///   reads `entry_field(e).1.array_dim`, `Step::Element(_)` resets `array_dim` to `1`); for any other base (e.g. a
-///   local struct `LocalHolder.Trackers[0]`), when `path` ends in `Step::Field(e)` inside a `Value::Struct(st)`, reads
+/// - `Place::Slot(at, slot)`: the owning frame local's `decl.array_dim` (so an element of a fixed-array local
+///   `LocalArr[0]` reports `array_dim > 1`, just like an instance fixed-array property).
+/// - `Place::In(base, path)`: for a `Place::Prop` or `Place::Slot` base, walks declared `PropKind`s along `path`
+///   (`Step::Field(e)` reads `entry_field(e).1.array_dim`, `Step::Element(_)` resets `array_dim` to `1`); for any
+///   other base, when `path` ends in `Step::Field(e)` inside a `Value::Struct(st)`, reads
 ///   `struct_layout(st.ty).entry_field(e).1.array_dim`.
 /// Returns `None` for temporaries or undeclared storage. Read only.
 pub(crate) fn alias_array_dim(vm: &Vm, alias: &Alias) -> Option<i32> {
     let classes = &vm.space.classes;
+    let base_decl = |place: &Place| -> Option<&ow_object::layout::PropertyDecl> {
+        match place {
+            Place::Prop(_, at) => classes.decl(at.prop),
+            Place::Slot(at, slot) => slot_decl(vm, *at, *slot),
+            _ => None,
+        }
+    };
     match &alias.0 {
-        Place::Prop(_, at) => classes.decl(at.prop).map(|d| d.array_dim),
+        Place::Prop(_, _) | Place::Slot(_, _) => base_decl(&alias.0).map(|d| d.array_dim),
         Place::In(base, path) => {
             if path.is_empty() {
-                return match base.as_ref() {
-                    Place::Prop(_, at) => classes.decl(at.prop).map(|d| d.array_dim),
-                    _ => None,
-                };
+                return base_decl(base).map(|d| d.array_dim);
             }
-            if let Place::Prop(_, at) = base.as_ref() {
-                let d = classes.decl(at.prop)?;
+            if let Some(d) = base_decl(base) {
                 let mut kind = d.kind.clone();
                 let mut dim = d.array_dim;
                 for &s in path {
@@ -407,7 +423,7 @@ fn read_parameter(vm: &Vm, frame: &Frame, entry: usize) -> Result<Value, VmError
 
 /// A frame's storage, its size checked against the bounds before anything is allocated and reserved fallibly; each
 /// slot starts at its declaration's zero value (C++ `zeroValue`).
-fn new_frame_store(vm: &Vm, code: &FuncCode) -> Result<FrameStore, VmError> {
+fn new_frame_store(vm: &Vm, code: &Rc<FuncCode>) -> Result<FrameStore, VmError> {
     let path = &code.path;
     let needed = code.slot_count;
     frame_bounds(vm, code)?;
@@ -429,6 +445,7 @@ fn new_frame_store(vm: &Vm, code: &FuncCode) -> Result<FrameStore, VmError> {
         }
     }
     Ok(FrameStore {
+        code: Some(Rc::clone(code)),
         slots,
         ..FrameStore::default()
     })
