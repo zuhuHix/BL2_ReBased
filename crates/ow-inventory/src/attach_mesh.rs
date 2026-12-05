@@ -68,7 +68,9 @@ use crate::equip::{bad, object_of, required, write};
 // The setters' planning and apply sides live in ow-world (lane IMPL-BODYCOMP-RENDER-HOOKS, review r1 of #622, item 1),
 // so the body composition's rendering hooks share them; the bindings below stay here.
 pub use ow_world::world::component_setters::{REATTACH_OWNER, REATTACH_OWNER_NOT_LOADED, REATTACH_SCENE, set_flag, set_light_environment};
-use ow_world::world::component_setters::{REATTACH_FIELDS, Slots, Want, bool_of, declared, fits, is_zero, reattach_check, schemas};
+use ow_world::world::component_setters::{
+    REATTACH_FIELDS, Slots, Want, apply_flag, bool_of, declared, fits, is_zero, plan_flag, reattach_check, schemas,
+};
 
 pub mod particle_activation;
 pub mod pickup_particles;
@@ -254,9 +256,103 @@ fn hidden_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
+/// Optional `ParityMode::Off` policy installed by `ow-combat` (`l13_injured_tail`) to gate ONLY `SetOwnerNoSee`'s
+/// deferred-reattach owner refresh (`REATTACH_OWNER`) under `HeadlessPresentation` (hub ruling R3 `2026-12-05-06`).
+/// Preserves all equality, declaration, owner-residency (`REATTACH_OWNER_NOT_LOADED`), and ownerless-scene
+/// (`REATTACH_SCENE`) rules in both pack registration orders with a single `SetOwnerNoSee` owner.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerNoSeeHeadlessPolicy {
+    pub is_enabled: fn(&Vm) -> bool,
+    pub log_line: &'static str,
+    pub disabled_record: &'static str,
+}
+
+/// Installs [`OwnerNoSeeHeadlessPolicy`] on `vm` (idempotent; Off only).
+pub fn install_owner_no_see_headless_policy(vm: &mut Vm, policy: OwnerNoSeeHeadlessPolicy) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if let Some(existing) = vm.service::<OwnerNoSeeHeadlessPolicy>() {
+        *existing
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("OwnerNoSeeHeadlessPolicy"))? = policy;
+        return Ok(());
+    }
+    vm.add_service(policy)?;
+    Ok(())
+}
+
+/// Write-free, load-free preflight for `PrimitiveComponent.SetOwnerNoSee(value)` (single shared rule for direct
+/// `SetOwnerNoSee` calls and `WillowPawn.SetInstanceDataOwnerVisibility`).
+/// - Validates `Owner`, `Scene`, `bNeedsReattach`, and `bOwnerNoSee` declarations BEFORE the equality shortcut, and
+///   reads `Owner`/`Scene`/`bNeedsReattach` values ONLY when `bOwnerNoSee != value` (`plan_flag`).
+/// - Returns `Ok(None)` when `bOwnerNoSee` already equals `value`.
+/// - Returns `Ok(Some(log_headless))` when ready to commit (`log_headless == true` when `REATTACH_OWNER` was bypassed
+///   under an enabled [`OwnerNoSeeHeadlessPolicy`]).
+pub fn plan_owner_no_see(vm: &Vm, component: ObjRef, value: bool, what: &str) -> Result<Option<bool>, VmError> {
+    let x = vm.space.heap.get(component)?;
+    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, component) || vm.defs.is_failed(&vm.space, component) || short {
+        return Err(NotYet::not_read(format!("{what}: component is not loaded (a load is a write)"), RECORD).into());
+    }
+    if !plan_flag(vm, Slots::of(component), OWNER_NO_SEE, value, what)? {
+        return Ok(None);
+    }
+    let mut log_headless = false;
+    if let Err(err) = reattach_check(vm, Slots::of(component), what) {
+        match &err {
+            VmError::NotYet(n) if n.what == REATTACH_OWNER => {
+                if let Some(svc) = vm.service::<OwnerNoSeeHeadlessPolicy>() {
+                    let policy = *svc
+                        .try_borrow()
+                        .map_err(|_| VmError::ServiceBorrowed("OwnerNoSeeHeadlessPolicy"))?;
+                    if (policy.is_enabled)(vm) {
+                        log_headless = true;
+                    } else {
+                        return Err(NotYet::not_ported(
+                            "PrimitiveComponent.SetOwnerNoSee: deferred-reattach owner refresh (headless presentation stand-in disabled)",
+                            policy.disabled_record,
+                        )
+                        .into());
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+            _ => return Err(err),
+        }
+    }
+    fits(vm, component, OWNER_NO_SEE, &Value::Bool(value), what)?;
+    fits(vm, component, "bNeedsReattach", &Value::Bool(true), what)?;
+    Ok(Some(log_headless))
+}
+
+/// Commits `PrimitiveComponent.SetOwnerNoSee(value)` after [`plan_owner_no_see`] returned `Ok(Some(log_headless))`.
+pub fn apply_owner_no_see(
+    vm: &mut Vm,
+    component: ObjRef,
+    value: bool,
+    log_headless: bool,
+    what: &str,
+) -> Result<(), VmError> {
+    if log_headless
+        && let Some(svc) = vm.service::<OwnerNoSeeHeadlessPolicy>()
+    {
+        let line = svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("OwnerNoSeeHeadlessPolicy"))?
+            .log_line;
+        vm.log.push(line.to_string());
+    }
+    apply_flag(vm, component, OWNER_NO_SEE, value, what)
+}
+
 fn owner_no_see_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "PrimitiveComponent.SetOwnerNoSee";
     let (component, value) = (this(c, SET_OWNER_NO_SEE)?, arg_bool(c, SET_OWNER_NO_SEE)?);
-    set_flag(c.vm, component, OWNER_NO_SEE, value, "PrimitiveComponent.SetOwnerNoSee")?;
+    if let Some(log_headless) = plan_owner_no_see(c.vm, component, value, WHAT)? {
+        apply_owner_no_see(c.vm, component, value, log_headless, WHAT)?;
+    }
     Ok(Value::None)
 }
 
@@ -280,25 +376,43 @@ fn attach_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// The function path the skill worlds bind `Actor.AttachComponent(object)` under.
 pub const ATTACH_COMPONENT_PATH: &str = "Engine.Actor.AttachComponent";
 
+/// The function path the combat world binds `PrimitiveComponent.SetOwnerNoSee(bool)` under.
+pub const SET_OWNER_NO_SEE_PATH: &str = "Engine.PrimitiveComponent.SetOwnerNoSee";
+
 /// The record that [`bind_engine_attach`] bound the attach for `Engine` (a VM service, set once).
 struct EngineAttachBound;
 
-/// The record that `ow-combat` (`l13_injured_tail`) bound `PrimitiveComponent.SetOwnerNoSee` for `Engine`
-/// (with `HeadlessPresentation` support under hub ruling R3, `2026-12-05-06`).
-struct CombatOwnerNoSeeBound;
+/// The record that [`bind_engine_owner_no_see`] bound `SetOwnerNoSee` for `Engine` alone.
+struct EngineOwnerNoSeeBound;
 
-/// Records that `Engine.PrimitiveComponent.SetOwnerNoSee` was bound for `Engine` by `ow-combat` so a later
-/// [`register`] call on the same VM reuses it without a duplicate registration or shadow.
-pub fn mark_owner_no_see_bound(vm: &mut Vm) -> Result<(), VmError> {
-    if vm.service::<CombatOwnerNoSeeBound>().is_none() {
-        vm.add_service(CombatOwnerNoSeeBound)?;
+/// The record that [`register`] bound `SET_OWNER_NO_SEE` VM-wide.
+struct InventoryOwnerNoSeeBound;
+
+/// Binds this module's single `PrimitiveComponent.SetOwnerNoSee(bool)` handler to [`SET_OWNER_NO_SEE_PATH`] alone in
+/// `ParityMode::Off`, for combat worlds that do not register the full inventory pack (PR #881 r1 finding 3).
+/// Composes cleanly in EITHER order with [`register`] with zero duplicates and zero shadows. Reference binds nothing.
+pub fn bind_engine_owner_no_see(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
     }
+    if vm.service::<InventoryOwnerNoSeeBound>().is_some() || vm.service::<EngineOwnerNoSeeBound>().is_some() {
+        return Ok(());
+    }
+    let Ok(id) = vm.find_function(SET_OWNER_NO_SEE_PATH) else {
+        return Ok(());
+    };
+    let ours = vm.function(id).is_some_and(|d| d.is_native() && d.native_key.as_deref() == Some(SET_OWNER_NO_SEE));
+    if !ours || vm.is_bound(id) {
+        return Ok(());
+    }
+    vm.register_native_for(id, Rc::new(owner_no_see_native))?;
+    vm.add_service(EngineOwnerNoSeeBound)?;
     Ok(())
 }
 
-/// Whether `SET_OWNER_NO_SEE`'s only binding is `ow-combat`'s `Engine` binding.
-fn reuses_combat_owner_no_see(vm: &Vm) -> bool {
-    vm.service::<CombatOwnerNoSeeBound>().is_some()
+/// Whether `SET_OWNER_NO_SEE`'s only binding is [`bind_engine_owner_no_see`]'s.
+fn reuses_engine_owner_no_see(vm: &Vm) -> bool {
+    vm.service::<EngineOwnerNoSeeBound>().is_some()
         && !vm.native_keys().any(|k| k == SET_OWNER_NO_SEE)
         && vm.package_bindings(SET_OWNER_NO_SEE) == 1
 }
@@ -344,8 +458,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     vm.register_native(SET_FORCE_REF_POSE, Rc::new(force_ref_pose_native))?;
     vm.register_native(SET_HIDDEN, Rc::new(hidden_native))?;
-    if !reuses_combat_owner_no_see(vm) {
+    if !reuses_engine_owner_no_see(vm) {
         vm.register_native(SET_OWNER_NO_SEE, Rc::new(owner_no_see_native))?;
+        vm.add_service(InventoryOwnerNoSeeBound)?;
     }
     vm.register_native(HIDE_BONE_BY_NAME, Rc::new(hide_bone_native))?;
     // The one reuse allowed (review r1 of #623): [`bind_engine_attach`] bound this rule for `Engine` alone, and nothing

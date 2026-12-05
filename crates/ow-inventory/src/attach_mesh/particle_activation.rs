@@ -728,6 +728,8 @@ pub fn run_set_template(vm: &mut Vm, component: ObjRef, new_template: Option<Obj
 
 /// Standalone `ParticleSystemComponent.ActivateSystem(optional bool bFlagAsJustAttached)` in `ParityMode::Off`
 /// (`NATIVE_PARTICLE_ACTIVATION.md` §3; UNVERIFIED). Write-free preflight before applying any writes.
+/// Step 0 (template object) and step 1 (`!particles_allowed` or `DetailMode > system_detail_mode`) run BEFORE reading
+/// or resolving `Template` so those branches complete without a resident template (PR #881 r1 finding 5).
 pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached: bool) -> Result<(), VmError> {
     const ACTIVATE_WHAT: &str = "ParticleSystemComponent.ActivateSystem";
     require_resident_particle(
@@ -737,20 +739,31 @@ pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached
     )?;
     let flags = engine_flags(vm)?;
     check(vm, component, &COMPONENT_FIELDS, ACTIVATE_WHAT)?;
-    let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
-    let Some(t) = template else {
-        return Err(NotYet::not_read(
-            "ParticleSystemComponent.ActivateSystem: component with Template == None",
-            RECORD_ACTIVATION,
-        )
-        .into());
-    };
-    require_resident_particle(vm, t, T_NOT_LOADED)?;
-    check(vm, t, &TEMPLATE_FIELDS, ACTIVATE_WHAT)?;
+
     let writes = {
         let mut setup = Setup::new(vm, component, false, flags);
-        setup.activate_with(t, flag_as_just_attached)?;
-        setup.writes
+        // Step 0: a template object does nothing at all (no Template read or residency check).
+        if setup.is_template_object()? {
+            Vec::new()
+        } else if !flags.particles_allowed || setup.byte(component, "DetailMode")? > flags.system_detail_mode {
+            // Step 1: particles not allowed or DetailMode above system detail mode skips straight to step 15
+            // (`LastRenderTime`), without reading or requiring a resident `Template`.
+            setup.last_render_time()?;
+            setup.writes
+        } else {
+            let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
+            let Some(t) = template else {
+                return Err(NotYet::not_read(
+                    "ParticleSystemComponent.ActivateSystem: component with Template == None",
+                    RECORD_ACTIVATION,
+                )
+                .into());
+            };
+            require_resident_particle(vm, t, T_NOT_LOADED)?;
+            check(vm, t, &TEMPLATE_FIELDS, ACTIVATE_WHAT)?;
+            setup.activate_with(t, flag_as_just_attached)?;
+            setup.writes
+        }
     };
     for (idx, (obj, field_name, val)) in writes.into_iter().enumerate() {
         let res = crate::equip::write(vm, obj, field_name, val, ACTIVATE_WHAT);

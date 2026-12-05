@@ -36,20 +36,22 @@
 
 use std::rc::Rc;
 
-use ow_behavior::kernel::natives::{Kernel, Owner, consumer_pid, owner_of, with_provider};
+use ow_behavior::kernel::natives::{Kernel, Owner, owner_of, with_provider};
 use ow_behavior::kernel::PayloadElement;
 use ow_behavior::provider::{BehaviorError, stock_path};
-use ow_core::{DetMap, DetSet, NotYet, ParityMode};
+use ow_core::{DetSet, NotYet, ParityMode};
 use ow_inventory::attach_mesh::particle_activation::{run_activate_system, run_set_template};
+use ow_inventory::attach_mesh::{
+    OwnerNoSeeHeadlessPolicy, apply_owner_no_see, bind_engine_owner_no_see, install_owner_no_see_headless_policy,
+    plan_owner_no_see,
+};
 use ow_object::ids::{NameId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
-use ow_vm::api::{IteratorResult, NativeCall, Vm};
+use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 use ow_world::world::anim_node_lookup::NO_TICK_LIST;
-use ow_world::world::component_setters::{
-    REATTACH_OWNER_NOT_LOADED, REATTACH_SCENE, after_writes, is_zero,
-};
+use ow_world::world::component_setters::after_writes;
 
 use crate::bleed_natives::HeadlessPresentation;
 use crate::hit::{bind_fn, this};
@@ -60,8 +62,6 @@ pub const RECORD: &str = "docs/verification/NATIVE_L13_INJURED_TAIL.md";
 pub const RECORD_AI_MELEE: &str = "docs/verification/NATIVE_AI_MELEE.md";
 /// Analyst note for `WillowPlayerController.GetHUDMovie` and `PlayUIAkEvent`.
 pub const RECORD_CONTROLLER_HELPERS: &str = "docs/verification/NATIVE_CONTROLLER_HELPERS.md";
-/// Analyst note for `PlayerSkillTree.AllSkillsOfType`.
-pub const RECORD_SKILLS: &str = "docs/verification/NATIVE_SKILLS.md";
 /// Analyst note for `PrimitiveComponent.SetOwnerNoSee` deferred reattach rules.
 pub const RECORD_ATTACH: &str = "docs/verification/NATIVE_ATTACH_MESH_TO_PICKUP.md";
 
@@ -89,8 +89,6 @@ pub const ACTIVATE_SYSTEM_PATH: &str = "Engine.ParticleSystemComponent.ActivateS
 pub const FORCE_REMOVE_TARGET: &str = "GearboxFramework.AIComponent.ForceRemoveTarget";
 pub const PLAY_UI_AK_EVENT: &str = "WillowGame.WillowPlayerController.PlayUIAkEvent";
 pub const GET_HUD_MOVIE: &str = "WillowGame.WillowPlayerController.GetHUDMovie";
-/// Native iterator key for `PlayerSkillTree.AllSkillsOfType(byte SkillType, out SkillDefinition SkillDef)`.
-pub const ALL_SKILLS_OF_TYPE: &str = "PlayerSkillTree.AllSkillsOfType(byte,object)";
 
 // Per-call harness input log lines under Approved Hub Rulings R1 & R3 (`2026-12-05-06`).
 pub const TICK_PP_CHAIN_HEADLESS_LINE: &str = "harness input: WillowPlayerController.TickPostProcessChainModifiers \
@@ -560,6 +558,24 @@ fn s_float(vm: &Vm, v: &Value, field: &str, what: &str) -> Result<f32, VmError> 
     }
 }
 
+/// Reads a struct float field for `SetupPostProcessOverlay`, returning typed `NotRead` on NaN/infinite values per
+/// `NATIVE_L13_INJURED_TAIL.md` §2.1 (PR #881 r1 finding 7).
+fn s_overlay_float(vm: &Vm, v: &Value, field: &str, what: &str) -> Result<f32, VmError> {
+    let (val, _) = struct_get(vm, v, field, what)?;
+    match val {
+        Value::Float(f) if f.is_finite() => Ok(*f),
+        Value::Float(f) => Err(NotYet::not_read(
+            format!("{what}: non-finite {field} ({f})"),
+            RECORD,
+        )
+        .into()),
+        other => Err(script_err(
+            what,
+            format!("{field}: expected float, found {}", other.kind_name()),
+        )),
+    }
+}
+
 fn s_byte(vm: &Vm, v: &Value, field: &str, what: &str) -> Result<u8, VmError> {
     let (val, _) = struct_get(vm, v, field, what)?;
     match val {
@@ -614,12 +630,12 @@ fn setup_overlay_in_place(
     }
 
     let mut phase = s_byte(vm, &entries[idx], "PostProcessOverlayPhase", what)?;
-    let mut duration = if b_reset {
+    let duration = if b_reset {
         // Step 2: bReset resets phase to None and duration to 0.0 before step 3.
         phase = phases.none;
         0.0
     } else {
-        s_float(vm, &entries[idx], "SceneInterpolationDuration", what)?
+        s_overlay_float(vm, &entries[idx], "SceneInterpolationDuration", what)?
     };
     let mut changed = b_reset;
 
@@ -630,65 +646,79 @@ fn setup_overlay_in_place(
 
     let (overlay_val, _) = struct_get(vm, &entries[idx], "PostProcessOverlay", what)?;
     let overlay = overlay_val.clone();
-    let min_in = s_float(vm, &overlay, "MinTransitionInDuration", what)?;
-    let max_in = s_float(vm, &overlay, "MaxTransitionInDuration", what)?;
-    let min_hold = s_float(vm, &overlay, "MinTransitionHoldDuration", what)?;
-    let max_hold = s_float(vm, &overlay, "MaxTransitionHoldDuration", what)?;
-    let min_out = s_float(vm, &overlay, "MinTransitionOutDuration", what)?;
-    let max_out = s_float(vm, &overlay, "MaxTransitionOutDuration", what)?;
-    let clear_after = s_bool(vm, &overlay, "ClearOverlayQueueAfterTransition", what)?;
 
-    // Step 4: phase transition.
-    if phase == phases.none && max_in != 0.0 {
-        duration = sample_overlay_duration(min_in, max_in)?;
-        entries[idx] = struct_set_fields(
-            vm,
-            &entries[idx],
-            &[
-                ("PostProcessOverlayPhase", Value::Byte(phases.trans_in)),
-                ("SceneInterpolationDuration", Value::Float(duration)),
-                ("SceneInterpolationPhaseTime", Value::Float(0.0)),
-            ],
-            what,
-        )?;
-        changed = true;
-    } else if phase <= phases.trans_in && max_hold != 0.0 {
-        duration = sample_overlay_duration(min_hold, max_hold)?;
-        entries[idx] = struct_set_fields(
-            vm,
-            &entries[idx],
-            &[
-                ("PostProcessOverlayPhase", Value::Byte(phases.trans_hold)),
-                ("SceneInterpolationDuration", Value::Float(duration)),
-                ("SceneInterpolationPhaseTime", Value::Float(0.0)),
-            ],
-            what,
-        )?;
-        changed = true;
-    } else if phase < phases.trans_out && max_out != 0.0 {
-        duration = sample_overlay_duration(min_out, max_out)?;
-        entries[idx] = struct_set_fields(
-            vm,
-            &entries[idx],
-            &[
-                ("PostProcessOverlayPhase", Value::Byte(phases.trans_out)),
-                ("SceneInterpolationDuration", Value::Float(duration)),
-                ("SceneInterpolationPhaseTime", Value::Float(0.0)),
-            ],
-            what,
-        )?;
-        // Queue pruning matching ClearPostProcessOverlayQueue(Index):
-        // if 0 < idx < len remove 0..idx; then if len > 1 remove 1..len, leaving target at slot 0.
-        if clear_after {
-            if idx > 0 && idx < entries.len() {
-                entries.drain(0..idx);
-            }
-            if entries.len() > 1 {
-                entries.truncate(1);
-            }
+    // Step 4: phase transition — read each phase's bounds lazily so NaN in an unused bound never blocks a valid
+    // transition or removal, and non-finite selected bounds return typed `NotRead` (PR #881 r1 finding 7).
+    let mut transitioned = false;
+    if phase == phases.none {
+        let max_in = s_overlay_float(vm, &overlay, "MaxTransitionInDuration", what)?;
+        if max_in != 0.0 {
+            let min_in = s_overlay_float(vm, &overlay, "MinTransitionInDuration", what)?;
+            let sampled = sample_overlay_duration(min_in, max_in)?;
+            entries[idx] = struct_set_fields(
+                vm,
+                &entries[idx],
+                &[
+                    ("PostProcessOverlayPhase", Value::Byte(phases.trans_in)),
+                    ("SceneInterpolationDuration", Value::Float(sampled)),
+                    ("SceneInterpolationPhaseTime", Value::Float(0.0)),
+                ],
+                what,
+            )?;
+            changed = true;
+            transitioned = true;
         }
-        changed = true;
-    } else {
+    }
+    if !transitioned && phase <= phases.trans_in {
+        let max_hold = s_overlay_float(vm, &overlay, "MaxTransitionHoldDuration", what)?;
+        if max_hold != 0.0 {
+            let min_hold = s_overlay_float(vm, &overlay, "MinTransitionHoldDuration", what)?;
+            let sampled = sample_overlay_duration(min_hold, max_hold)?;
+            entries[idx] = struct_set_fields(
+                vm,
+                &entries[idx],
+                &[
+                    ("PostProcessOverlayPhase", Value::Byte(phases.trans_hold)),
+                    ("SceneInterpolationDuration", Value::Float(sampled)),
+                    ("SceneInterpolationPhaseTime", Value::Float(0.0)),
+                ],
+                what,
+            )?;
+            changed = true;
+            transitioned = true;
+        }
+    }
+    if !transitioned && phase < phases.trans_out {
+        let max_out = s_overlay_float(vm, &overlay, "MaxTransitionOutDuration", what)?;
+        if max_out != 0.0 {
+            let min_out = s_overlay_float(vm, &overlay, "MinTransitionOutDuration", what)?;
+            let clear_after = s_bool(vm, &overlay, "ClearOverlayQueueAfterTransition", what)?;
+            let sampled = sample_overlay_duration(min_out, max_out)?;
+            entries[idx] = struct_set_fields(
+                vm,
+                &entries[idx],
+                &[
+                    ("PostProcessOverlayPhase", Value::Byte(phases.trans_out)),
+                    ("SceneInterpolationDuration", Value::Float(sampled)),
+                    ("SceneInterpolationPhaseTime", Value::Float(0.0)),
+                ],
+                what,
+            )?;
+            // Queue pruning matching ClearPostProcessOverlayQueue(Index):
+            // if 0 < idx < len remove 0..idx; then if len > 1 remove 1..len, leaving target at slot 0.
+            if clear_after {
+                if idx > 0 && idx < entries.len() {
+                    entries.drain(0..idx);
+                }
+                if entries.len() > 1 {
+                    entries.truncate(1);
+                }
+            }
+            changed = true;
+            transitioned = true;
+        }
+    }
+    if !transitioned {
         // All remaining phases have Max == 0.0 or phase >= TransitionOut -> remove element `idx`.
         entries.remove(idx);
         changed = true;
@@ -815,93 +845,8 @@ fn weapon_b_zoomed(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// §3.2 PrimitiveComponent.SetOwnerNoSee & WillowPawn.SetInstanceDataOwnerVisibility (Approved Hub Ruling R3)
+// §3.2 WillowPawn.SetInstanceDataOwnerVisibility (shares single SetOwnerNoSee owner in `ow_inventory::attach_mesh`)
 // ---------------------------------------------------------------------------------------------------------------
-
-struct OwnerNoSeePlan {
-    component: ObjRef,
-    p_owner_no_see: PropId,
-    p_needs_reattach: PropId,
-    headless_owner_bypass: bool,
-}
-
-/// Plans `PrimitiveComponent.SetOwnerNoSee(new_value)` on `component`, write-free and load-free.
-/// Preserves ALL `NATIVE_ATTACH_MESH_TO_PICKUP.md` equality, owner-residency (`NotRead`), and ownerless-scene
-/// (`NotRead`) rules; bypasses ONLY the deferred-reattach owner refresh when `HeadlessPresentation` is enabled.
-fn plan_owner_no_see(
-    vm: &Vm,
-    component: ObjRef,
-    new_value: bool,
-    what: &str,
-) -> Result<Option<OwnerNoSeePlan>, VmError> {
-    require_resident(vm, component, "component", what, RECORD_ATTACH)?;
-    require_is_a(vm, component, "Engine.PrimitiveComponent", what)?;
-
-    let (_, owner) = read_obj(vm, component, "Owner", what)?;
-    let (_, _, scene_val) = read_struct(vm, component, "Scene", what)?;
-    let (p_needs_reattach, _) = read_bool(vm, component, "bNeedsReattach", what)?;
-    let (p_owner_no_see, current) = read_bool(vm, component, "bOwnerNoSee", what)?;
-
-    // Equal-value shortcut: no reattach check and no writes (NATIVE_ATTACH_MESH_TO_PICKUP.md §3).
-    if current == new_value {
-        return Ok(None);
-    }
-
-    let mut headless_owner_bypass = false;
-    if let Some(owner_ref) = owner {
-        // Owner residency check (NEVER bypassed by HeadlessPresentation).
-        let obj = vm.space.heap.get(owner_ref)?;
-        let full = u32::try_from(obj.slots.len()).ok() == vm.space.classes.get_layout(obj.class).map(|l| l.slot_count());
-        if vm.defs.is_unloaded(&vm.space, owner_ref) || vm.defs.is_failed(&vm.space, owner_ref) || !full {
-            return Err(NotYet::not_read(REATTACH_OWNER_NOT_LOADED, RECORD_ATTACH).into());
-        }
-        let (_, b_static) = read_bool(vm, owner_ref, "bStatic", what)?;
-        let (_, b_tick_disabled) = read_bool(vm, owner_ref, "bTickIsDisabled", what)?;
-        let (_, b_delete_me) = read_bool(vm, owner_ref, "bDeleteMe", what)?;
-        if (b_static || b_tick_disabled) && !b_delete_me {
-            if has_headless_presentation(vm) {
-                headless_owner_bypass = true;
-            } else {
-                return Err(NotYet::not_ported(
-                    "PrimitiveComponent.SetOwnerNoSee: deferred-reattach owner refresh (headless presentation stand-in disabled)",
-                    RECORD,
-                )
-                .into());
-            }
-        }
-    } else if !is_zero(&scene_val, what)? {
-        // Ownerless non-zero Scene check (NEVER bypassed by HeadlessPresentation).
-        return Err(NotYet::not_read(REATTACH_SCENE, RECORD_ATTACH).into());
-    }
-
-    dry_run_write(vm, component, p_owner_no_see, &Value::Bool(new_value), what)?;
-    dry_run_write(vm, component, p_needs_reattach, &Value::Bool(true), what)?;
-
-    Ok(Some(OwnerNoSeePlan {
-        component,
-        p_owner_no_see,
-        p_needs_reattach,
-        headless_owner_bypass,
-    }))
-}
-
-fn set_owner_no_see_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "PrimitiveComponent.SetOwnerNoSee";
-    let me = this(c, WHAT)?;
-    let new_value = req_arg_bool(c, 0, "bNewOwnerNoSee", WHAT)?;
-    let Some(plan) = plan_owner_no_see(c.vm, me, new_value, WHAT)? else {
-        return Ok(Value::None);
-    };
-    if plan.headless_owner_bypass {
-        c.vm.log.push(SET_OWNER_NO_SEE_HEADLESS_LINE.to_string());
-    }
-    c.vm.space
-        .write(plan.component, PropAddr::scalar(plan.p_owner_no_see), Value::Bool(new_value))?;
-    c.vm.space
-        .write(plan.component, PropAddr::scalar(plan.p_needs_reattach), Value::Bool(true))
-        .map_err(|e| after_writes(e.into()))?;
-    Ok(Value::None)
-}
 
 fn set_instance_data_owner_visibility(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPawn.SetInstanceDataOwnerVisibility";
@@ -943,9 +888,10 @@ fn set_instance_data_owner_visibility(c: &mut NativeCall<'_>) -> Result<Value, V
         .elements()
         .ok_or_else(|| script_err(WHAT, "InstanceDataState.Data: expected array value"))?;
 
-    // Atomic preflight across ALL matching entries before writing ANY component.
+    // Atomic preflight across ALL matching entries before writing ANY component (reuses `attach_mesh::plan_owner_no_see`
+    // which validates declarations before equality and reads reattach values only on the non-equal branch).
     let mut seen: DetSet<ObjRef> = DetSet::new();
-    let mut plans: Vec<OwnerNoSeePlan> = Vec::new();
+    let mut plans: Vec<(ObjRef, bool)> = Vec::new();
     for entry in entries {
         let ty = s_byte(c.vm, entry, "Type", WHAT)?;
         if ty != idt_actor_component {
@@ -974,29 +920,19 @@ fn set_instance_data_owner_visibility(c: &mut NativeCall<'_>) -> Result<Value, V
         if ignore_hidden || !seen.insert(comp_ref) {
             continue;
         }
-        if let Some(plan) = plan_owner_no_see(c.vm, comp_ref, target_owner_no_see, WHAT)? {
-            plans.push(plan);
+        if let Some(log_headless) = plan_owner_no_see(c.vm, comp_ref, target_owner_no_see, WHAT)? {
+            plans.push((comp_ref, log_headless));
         }
     }
 
     // Commit phase: every entry passed preflight.
     let mut wrote = false;
-    for plan in plans {
-        if plan.headless_owner_bypass {
-            c.vm.log.push(SET_OWNER_NO_SEE_HEADLESS_LINE.to_string());
-        }
-        let r1 = c.vm.space.write(
-            plan.component,
-            PropAddr::scalar(plan.p_owner_no_see),
-            Value::Bool(target_owner_no_see),
-        );
-        if let Err(e) = r1 {
-            return Err(if wrote { after_writes(e.into()) } else { e.into() });
+    for (comp_ref, log_headless) in plans {
+        let res = apply_owner_no_see(c.vm, comp_ref, target_owner_no_see, log_headless, WHAT);
+        if let Err(e) = res {
+            return Err(if wrote { after_writes(e) } else { e });
         }
         wrote = true;
-        c.vm.space
-            .write(plan.component, PropAddr::scalar(plan.p_needs_reattach), Value::Bool(true))
-            .map_err(|e| after_writes(e.into()))?;
     }
 
     Ok(Value::None)
@@ -1023,6 +959,13 @@ fn update_injured_override_anim_node(c: &mut NativeCall<'_>) -> Result<Value, Vm
         return Ok(Value::None);
     };
     require_resident(c.vm, anim_ref, "Mesh.Animations", WHAT, RECORD)?;
+
+    // Match `AnimNode.FindAllAnimNodes` (`ow-world/src/world/blend_setters.rs`, PR #881 r1 finding 8): the live tree
+    // root's `SkelComponent` must point back to this mesh, and its `AnimTickArray` must be populated.
+    let (_, skel_comp) = read_obj(c.vm, anim_ref, "SkelComponent", WHAT)?;
+    if skel_comp != Some(mesh_ref) {
+        return Err(NotYet::not_read(NO_TICK_LIST, RECORD).into());
+    }
 
     let (_, tick_inner, tick_items) = read_array(c.vm, mesh_ref, "AnimTickArray", WHAT)?;
     if !matches!(tick_inner, PropKind::Object { .. }) {
@@ -1128,26 +1071,60 @@ fn notify_instinct_skill_action(c: &mut NativeCall<'_>) -> Result<Value, VmError
 // §4.2 PlayerEventProviderDefinition.OnPlayerEvent(out Handle, byte EventOutput, opt Object, opt Object)
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Validates argument 0 (`TheConsumerHandle`) against the function's declared `BehaviorConsumerHandle` struct type
+/// and reads its scalar `Int` `PID` field (PR #881 r1 finding 2).
+fn validate_consumer_handle_pid(c: &NativeCall<'_>, what: &str) -> Result<i32, VmError> {
+    if !c.has(0) {
+        return Err(script_err(what, "missing TheConsumerHandle argument"));
+    }
+    let expected_sid = match c.vm.function(c.function).and_then(|f| f.params.first()) {
+        Some(param) => match param.kind {
+            PropKind::Struct(sid) => Some(sid),
+            _ => {
+                return Err(script_err(
+                    what,
+                    "TheConsumerHandle parameter is not declared as a struct",
+                ));
+            }
+        },
+        None => None,
+    };
+    let handle_val = c.arg(0)?;
+    let Some(st) = handle_val.as_struct() else {
+        return Err(script_err(
+            what,
+            format!("TheConsumerHandle holds {}, not a BehaviorConsumerHandle struct", handle_val.kind_name()),
+        ));
+    };
+    if let Some(want_sid) = expected_sid
+        && st.ty != want_sid
+    {
+        return Err(script_err(
+            what,
+            "TheConsumerHandle struct type does not match declared BehaviorConsumerHandle",
+        ));
+    }
+    let (pid_val, pid_decl) = struct_get(c.vm, handle_val, "PID", what)?;
+    if !matches!(pid_decl.kind, PropKind::Int) {
+        return Err(script_err(what, "BehaviorConsumerHandle.PID: expected scalar int property"));
+    }
+    match pid_val {
+        Value::Int(pid) => Ok(*pid),
+        other => Err(script_err(
+            what,
+            format!("BehaviorConsumerHandle.PID holds {}, not an int", other.kind_name()),
+        )),
+    }
+}
+
 fn on_player_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "PlayerEventProviderDefinition.OnPlayerEvent";
     let me = this(c, WHAT)?;
     require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
     require_is_a(c.vm, me, "WillowGame.PlayerEventProviderDefinition", WHAT)?;
 
-    // Validate all arguments before kernel/provider guards.
-    if !c.has(0) {
-        return Err(script_err(WHAT, "missing TheConsumerHandle argument"));
-    }
-    let handle_val = c.arg(0)?.clone();
-    let pid = match (&handle_val, consumer_pid(c.vm, &handle_val)) {
-        (Value::Struct(_), Some(pid)) => pid,
-        _ => {
-            return Err(script_err(
-                WHAT,
-                format!("TheConsumerHandle holds {}, not a BehaviorConsumerHandle struct", handle_val.kind_name()),
-            ));
-        }
-    };
+    // Validate all arguments (including declared BehaviorConsumerHandle struct type and scalar Int PID).
+    let pid = validate_consumer_handle_pid(c, WHAT)?;
     let event_output = req_arg_byte(c, 1, "EventOutput", WHAT)?;
     let instigator = opt_arg_obj(c, 2, "Instigator", WHAT)?;
     let other = opt_arg_obj(c, 3, "Other", WHAT)?;
@@ -1158,44 +1135,34 @@ fn on_player_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::None);
     };
 
-    // Guard 2: Missing BehaviorKernel service -> exact no-op (no kernel installed).
+    // Guard 2: Provider definition must be resident BEFORE kernel/PID checks (PR #881 r1 finding 2).
+    require_resident(c.vm, provider_ref, "BehaviorProviderDefinition", WHAT, RECORD)?;
+
+    // Guard 3: Missing BehaviorKernel service -> exact no-op (no kernel installed).
     if c.vm.service::<Kernel>().is_none() {
         return Ok(Value::None);
     }
 
-    // Guard 3: Consumer handle ownership / activity check.
-    match owner_of(c.vm, pid)? {
-        None | Some(Owner::Released) => return Ok(Value::None),
-        Some(Owner::Crate(_)) => {
-            return Err(NotYet::not_ported(
-                "PlayerEventProviderDefinition.OnPlayerEvent on a crate-owned consumer",
-                RECORD,
-            )
-            .into());
-        }
-        Some(Owner::Kernel) => {}
-        Some(_) => return Ok(Value::None),
+    // Guard 4: Only an active kernel-owned consumer dispatches; absent, released, or crate-owned PIDs without an
+    // active kernel consumer are inactive no-ops (PR #881 r1 finding 2).
+    if owner_of(c.vm, pid)? != Some(Owner::Kernel) {
+        return Ok(Value::None);
     }
-
-    // Guard 4: Provider definition must be resident (load-free).
-    require_resident(c.vm, provider_ref, "BehaviorProviderDefinition", WHAT, RECORD)?;
 
     let path = stock_path(c.vm, provider_ref).map_err(behavior_to_vm)?;
     let elements = [PayloadElement::object(instigator), PayloadElement::object(other)];
     let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let link_id = i32::from(event_output);
 
     // Look up registered provider on `pid`; unregistered provider is an exact no-op.
     let outcome = with_provider(c.vm, pid, &path, |vm, provider| {
-        // Reuse existing write-free behavior-event payload preflight BEFORE mutating trigger counts or bindings!
-        provider.check_payload("OnPlayerEvent", &elements).map_err(behavior_to_vm)?;
+        // Filter matching event entries (name + EventOutput link_id) BEFORE preflight and mutation, and pre-resolve
+        // payload object paths before touching trigger counts or bindings (PR #881 r1 finding 1).
+        provider
+            .check_payload_for_link("OnPlayerEvent", link_id, &elements)
+            .map_err(behavior_to_vm)?;
         let before = marks(vm);
-        match provider.fire_event_with(
-            vm,
-            "OnPlayerEvent",
-            &DetMap::new(),
-            i32::from(event_output),
-            Some(&elements),
-        ) {
+        match provider.fire_event_for_link(vm, "OnPlayerEvent", link_id, &elements) {
             Ok(()) => Ok(()),
             Err(BehaviorError::Vm(VmError::NotYet(n))) if marks(vm) != before => {
                 Err(n.after_partial_writes().into())
@@ -1303,9 +1270,10 @@ fn set_absolute(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let triggers_refresh = if let Some(owner_ref) = owner {
         // Owner residency check (NEVER bypassed by HeadlessPresentation).
         require_resident(c.vm, owner_ref, "Owner", WHAT, RECORD)?;
-        // Deferred-transform owner gate (NATIVE_ATTACH_MESH_TO_PICKUP.md §2.1 / NATIVE_L13_INJURED_TAIL.md §5.2):
-        // ordinary live owners (!bStatic && !bTickIsDisabled) or deleting owners (bDeleteMe) do not trigger the
-        // unread owner component refresh and succeed without R3.
+        // Deferred-transform owner gate (NATIVE_ATTACH_MESH_TO_PICKUP.md §2.1, NATIVE_L13_INJURED_TAIL.md §5.2,
+        // decision `2026-12-05-06` / PR #879 r2 refinement, and decision `2026-12-05-08`): ordinary live owners
+        // (!bStatic && !bTickIsDisabled) and deleting owners (bDeleteMe) do not trigger the unread owner component
+        // refresh and succeed without R3; only refresh-triggering branches are gated by R3.
         let (_, b_static) = read_bool(c.vm, owner_ref, "bStatic", WHAT)?;
         let (_, b_tick_disabled) = read_bool(c.vm, owner_ref, "bTickIsDisabled", WHAT)?;
         let (_, b_delete_me) = read_bool(c.vm, owner_ref, "bDeleteMe", WHAT)?;
@@ -1752,70 +1720,140 @@ fn get_hud_movie(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Object(movie))
 }
 
-/// `WillowGame.PlayerSkillTree.AllSkillsOfType(byte SkillType, out SkillDefinition SkillDef)` (`NATIVE_SKILLS.md`).
-fn all_skills_of_type(c: &mut NativeCall<'_>) -> Result<IteratorResult, VmError> {
-    const WHAT: &str = "PlayerSkillTree.AllSkillsOfType";
-    let me = this(c, WHAT)?;
-    require_resident(c.vm, me, "receiver", WHAT, RECORD_SKILLS)?;
-    require_is_a(c.vm, me, "WillowGame.PlayerSkillTree", WHAT)?;
-    let wanted_type = req_arg_byte(c, 0, "SkillType", WHAT)?;
+/// Shared routing service for `WillowPlayerController.GetHUDMovie` and `WillowPlayerController.PlayUIAkEvent` so
+/// `ow-combat` and `ow-mission` share ONE binding owner regardless of registration order with zero shadows, while
+/// keeping `ParityMode::Reference` and standalone `ow-mission` behavior unchanged (PR #881 r1 finding 3).
+#[derive(Default)]
+struct ControllerHelperRoutes {
+    combat_active: bool,
+    owned_hud: bool,
+    owned_ak: bool,
+    mission_hud: Option<NativeFn>,
+    mission_ak: Option<NativeFn>,
+}
 
-    let (_, inner, skills) = read_array(c.vm, me, "Skills", WHAT)?;
-    let PropKind::Struct(state_sid) = inner else {
-        return Err(script_err(WHAT, "Skills: expected array of SkillTreeSkillStateData structs"));
-    };
-    let (_, d_def) = struct_field_info(c.vm, state_sid, "SkillDefinition", WHAT)?;
-    if !matches!(d_def.kind, PropKind::Object { .. }) {
-        return Err(script_err(WHAT, "SkillTreeSkillStateData.SkillDefinition: expected object"));
+impl std::fmt::Debug for ControllerHelperRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControllerHelperRoutes")
+            .field("combat_active", &self.combat_active)
+            .field("owned_hud", &self.owned_hud)
+            .field("owned_ak", &self.owned_ak)
+            .field("mission_hud", &self.mission_hud.is_some())
+            .field("mission_ak", &self.mission_ak.is_some())
+            .finish()
     }
+}
 
-    let mut matched: Vec<Value> = Vec::new();
-    for entry in &skills {
-        let (def_val, _) = struct_get(c.vm, entry, "SkillDefinition", WHAT)?;
-        let def = match def_val {
-            Value::Object(o) | Value::Interface(o) => *o,
-            Value::None => None,
-            other => {
-                return Err(script_err(
-                    WHAT,
-                    format!("SkillDefinition: expected object, found {}", other.kind_name()),
-                ));
-            }
-        };
-        let Some(def_ref) = def else {
-            continue;
-        };
-        require_resident(c.vm, def_ref, "SkillDefinition", WHAT, RECORD_SKILLS)?;
-        let (_, _, skill_type) = read_byte(c.vm, def_ref, "SkillType", WHAT)?;
-        if skill_type == wanted_type {
-            matched.push(Value::Object(Some(def_ref)));
+fn ensure_controller_routes(vm: &mut Vm) -> Result<Rc<std::cell::RefCell<ControllerHelperRoutes>>, VmError> {
+    match vm.service::<ControllerHelperRoutes>() {
+        Some(svc) => Ok(svc),
+        None => vm.add_service(ControllerHelperRoutes::default()),
+    }
+}
+
+fn get_hud_movie_dispatch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let (combat_active, mission_hud) = match c.vm.service::<ControllerHelperRoutes>() {
+        Some(svc) => {
+            let g = svc
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?;
+            (g.combat_active, g.mission_hud.clone())
         }
+        None => (false, None),
+    };
+    if c.vm.parity == ParityMode::Off && combat_active {
+        return get_hud_movie(c);
     }
+    match mission_hud {
+        Some(body) => body(c),
+        None => Err(NotYet::layer_absent(
+            "WillowPlayerController.GetHUDMovie without combat or mission binding",
+            "ow-mission bridge (route_controller_helpers)",
+            RECORD_CONTROLLER_HELPERS,
+        )
+        .into()),
+    }
+}
 
-    // Param 0 is `SkillType`, param 1 is `out SkillDefinition SkillDef`.
-    Ok(IteratorResult::new(1, matched))
+fn play_ui_ak_event_dispatch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let (combat_active, mission_ak) = match c.vm.service::<ControllerHelperRoutes>() {
+        Some(svc) => {
+            let g = svc
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?;
+            (g.combat_active, g.mission_ak.clone())
+        }
+        None => (false, None),
+    };
+    if c.vm.parity == ParityMode::Off && combat_active {
+        return play_ui_ak_event(c);
+    }
+    match mission_ak {
+        Some(body) => body(c),
+        None => Err(NotYet::layer_absent(
+            "WillowPlayerController.PlayUIAkEvent without combat or mission binding",
+            "ow-mission bridge (route_controller_helpers)",
+            RECORD_CONTROLLER_HELPERS,
+        )
+        .into()),
+    }
+}
+
+fn own_controller_helper(
+    vm: &mut Vm,
+    path: &'static str,
+    dispatch: fn(&mut NativeCall<'_>) -> Result<Value, VmError>,
+    required: bool,
+) -> Result<bool, VmError> {
+    let id = if required {
+        vm.find_function(path)?
+    } else {
+        match vm.find_function(path) {
+            Ok(id) => id,
+            Err(_) => return Ok(false),
+        }
+    };
+    let is_native = vm.function(id).is_some_and(|d| d.is_native());
+    if !is_native {
+        if required {
+            return Err(script_err(path, format!("expected a native function: {path}")));
+        }
+        return Ok(false);
+    }
+    vm.register_native_for(id, Rc::new(dispatch))?;
+    Ok(true)
+}
+
+/// Registers `ow-mission`'s `WillowPlayerController.GetHUDMovie` and `PlayUIAkEvent` bodies through this module's
+/// single shared binding owner (PR #881 r1 finding 3). Both pack orders (`combat` first or `mission` first) compose
+/// with zero duplicates and zero shadows; `ParityMode::Reference` and standalone `ow-mission` runs dispatch directly
+/// to the mission bodies unchanged.
+pub fn route_controller_helpers(vm: &mut Vm, mission_hud: NativeFn, mission_ak: NativeFn) -> Result<(), VmError> {
+    let svc = ensure_controller_routes(vm)?;
+    let (owned_hud, owned_ak) = {
+        let mut g = svc
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?;
+        g.mission_hud = Some(mission_hud);
+        g.mission_ak = Some(mission_ak);
+        (g.owned_hud, g.owned_ak)
+    };
+    if !owned_hud && own_controller_helper(vm, GET_HUD_MOVIE, get_hud_movie_dispatch, true)? {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?
+            .owned_hud = true;
+    }
+    if !owned_ak && own_controller_helper(vm, PLAY_UI_AK_EVENT, play_ui_ak_event_dispatch, true)? {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?
+            .owned_ak = true;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Registration (`ParityMode::Off` only; `ParityMode::Reference` binds nothing)
 // ---------------------------------------------------------------------------------------------------------------
-
-/// Binds `Engine.PrimitiveComponent.SetOwnerNoSee` for `Engine` alone when declared and not yet bound, and marks
-/// `ow_inventory::attach_mesh` so a later `ow_inventory::manager::Pack` reuses it with zero duplicates and zero shadows.
-fn bind_engine_owner_no_see(vm: &mut Vm) -> Result<(), VmError> {
-    let Ok(id) = vm.find_function(SET_OWNER_NO_SEE_PATH) else {
-        return Ok(());
-    };
-    let ours = vm.function(id).is_some_and(|d| {
-        d.is_native() && d.native_key.as_deref() == Some(ow_inventory::attach_mesh::SET_OWNER_NO_SEE)
-    });
-    if !ours || vm.is_bound(id) {
-        return Ok(());
-    }
-    vm.register_native_for(id, Rc::new(set_owner_no_see_native))?;
-    ow_inventory::attach_mesh::mark_owner_no_see_bound(vm)?;
-    Ok(())
-}
 
 /// Registers all link 13 injured-state tail natives and cross-crate wiring in `ParityMode::Off` only.
 /// `ParityMode::Reference` binds nothing and stays completely unchanged.
@@ -1841,15 +1879,43 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, SET_MATERIAL_PARAMETER, set_material_parameter)?;
     bind_fn(vm, SET_FLOAT_PARAMETER, set_float_parameter)?;
 
-    // Cross-crate wired natives (already read in NATIVE_*.md).
+    // Single shared owner for `PrimitiveComponent.SetOwnerNoSee` (`ow_inventory::attach_mesh`), with R3
+    // `HeadlessPresentation` policy attached dynamically so both pack orders work identically with zero shadows.
+    install_owner_no_see_headless_policy(
+        vm,
+        OwnerNoSeeHeadlessPolicy {
+            is_enabled: has_headless_presentation,
+            log_line: SET_OWNER_NO_SEE_HEADLESS_LINE,
+            disabled_record: RECORD,
+        },
+    )?;
     bind_engine_owner_no_see(vm)?;
+
+    // Cross-crate wired natives (already read in NATIVE_*.md).
     bind_fn(vm, SET_TEMPLATE_PATH, psc_set_template_native)?;
     bind_fn(vm, ACTIVATE_SYSTEM_PATH, psc_activate_system_native)?;
     bind_fn(vm, FORCE_REMOVE_TARGET, ai_force_remove_target)?;
-    bind_fn(vm, PLAY_UI_AK_EVENT, play_ui_ak_event)?;
-    bind_fn(vm, GET_HUD_MOVIE, get_hud_movie)?;
 
-    vm.register_iterator(ALL_SKILLS_OF_TYPE, Rc::new(all_skills_of_type))?;
+    // Single shared owner for `GetHUDMovie` and `PlayUIAkEvent` (composes cleanly with `ow-mission` in either order).
+    let svc = ensure_controller_routes(vm)?;
+    let (owned_hud, owned_ak) = {
+        let mut g = svc
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?;
+        g.combat_active = true;
+        (g.owned_hud, g.owned_ak)
+    };
+    if !owned_hud && own_controller_helper(vm, GET_HUD_MOVIE, get_hud_movie_dispatch, false)? {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?
+            .owned_hud = true;
+    }
+    if !owned_ak && own_controller_helper(vm, PLAY_UI_AK_EVENT, play_ui_ak_event_dispatch, false)? {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ControllerHelperRoutes"))?
+            .owned_ak = true;
+    }
+
     Ok(())
 }
 

@@ -21,7 +21,7 @@ use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_package::testkit::Export;
 use ow_package::testkit::reflect::{toy_array_of, toy_struct};
-use ow_package::testkit::script::{Asm, CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
+use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
 use ow_vm::api::{NativePack, StubPolicy, Vm, WorldTimeQuery};
 use ow_vm::error::VmError;
 
@@ -29,8 +29,6 @@ use super::*;
 use crate::bleed_natives::enable_headless_presentation;
 
 const NATIVE: u32 = 0x400 | 0x20000;
-const NATIVE_ITER: u32 = 0x400 | 0x20000 | 0x4;
-const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -171,6 +169,7 @@ fn build_engine_pkg() -> Vec<u8> {
     t.prop("Name", anim_node, "NodeName", 0, 0);
     let _anim_tree = t.class("AnimTree", anim_node);
     let skel_comp = t.class("MeshComponent", prim_comp);
+    t.prop("Object", anim_node, "SkelComponent", 0, skel_comp);
     t.prop("Object", skel_comp, "Animations", 0, anim_node);
     toy_array_of(&mut t, skel_comp, "AnimTickArray", "Object", anim_node);
     t.prop("Object", pawn, "Mesh", 0, skel_comp);
@@ -362,6 +361,7 @@ fn build_gearbox_pkg() -> Vec<u8> {
     let _beh20_exp = cold_export(&mut t, beh_b, "Beh20Def");
     let _good_bpd_exp = cold_export(&mut t, bpd, "GoodBpdDef");
     let _bad_bpd_exp = cold_export(&mut t, bpd, "BadBpdDef");
+    let _split_bpd_exp = cold_export(&mut t, bpd, "SplitBpdDef");
 
     let bk = t.class("BehaviorKernel", object);
     native_fn(
@@ -519,11 +519,14 @@ fn build_willow_pkg() -> Vec<u8> {
     t.prop("Name", switch_node, "DesiredSwitch", 0, 0);
     toy_array_of(&mut t, switch_node, "ChildSwitches", "Name", 0);
 
-    // PlayerEventProviderDefinition
-    let handle = toy_struct(&mut t, 0, "BehaviorConsumerHandle", None);
-    t.prop("Int", handle, "PID", 0, 0);
+    // PlayerEventProviderDefinition (imports GearboxFramework.BehaviorConsumerHandle as in cooked packages)
+    let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let handle = t.p.add_import("Core", "ScriptStruct", gbx_pkg, "BehaviorConsumerHandle");
+    let wrong_handle = toy_struct(&mut t, 0, "WrongHandleStruct", None);
+    t.prop("Int", wrong_handle, "PID", 0, 0);
     let pepd = t.class("PlayerEventProviderDefinition", object);
     t.prop("Object", pepd, "BehaviorProviderDefinition", 0, object);
+    t.prop("Struct", pepd, "DummyWrongHandle", 0, wrong_handle);
     native_fn(
         &mut t,
         pepd,
@@ -547,58 +550,6 @@ fn build_willow_pkg() -> Vec<u8> {
         None,
     );
     let _player_stats = t.class("WillowPlayerStats", base_stats);
-
-    // PlayerSkillTree + SkillDefinition + foreach CollectByType script
-    let skill_def = t.class("SkillDefinition", object);
-    t.prop("Byte", skill_def, "SkillType", 0, 0);
-    let pst = t.class("PlayerSkillTree", object);
-    let state_data = toy_struct(&mut t, pst, "SkillTreeSkillStateData", None);
-    t.prop("Object", state_data, "SkillDefinition", 0, skill_def);
-    toy_array_of(&mut t, pst, "Skills", "Struct", state_data);
-    let out_arr = toy_array_of(&mut t, pst, "Collected", "Object", skill_def);
-    let cur_field = t.prop("Object", pst, "CurSkill", 0, skill_def);
-    let iter_params = vec![
-        Param::new("Byte", "SkillType"),
-        Param { flags: CPF_OUT, type_ref: skill_def, ..Param::new("Object", "SkillDef") },
-    ];
-    let iter_ids = t.function(
-        pst,
-        "AllSkillsOfType",
-        &iter_params,
-        None,
-        &[],
-        &FunctionSpec::new(NATIVE_ITER, "AllSkillsOfType"),
-        |_| None,
-    );
-    let collect_params = vec![Param::new("Byte", "Wanted")];
-    t.function(
-        pst,
-        "CollectByType",
-        &collect_params,
-        None,
-        &[],
-        &FunctionSpec::new(SCRIPT, "CollectByType"),
-        |ctx| {
-            let p_wanted = ctx.children.iter().find(|(n, _)| n == "Wanted").unwrap().1;
-            let mut a = Asm::new();
-            // EX_Iterator (0x2F) <call> <u16 end_offset>
-            a.stmt().raw(&[0x2F]).final_function(iter_ids.function, |a| {
-                a.local(p_wanted).instance(cur_field);
-            });
-            let end_pos = a.bytes.len();
-            a.w(0);
-            // EX_DynArrayAddItem (0x55) <array_expr> <skip:u16=0> <item_expr> <EndFunctionParms:0x16>
-            a.stmt().raw(&[0x55]).instance(out_arr).w(0).instance(cur_field).raw(&[0x16]);
-            // EX_IteratorNext (0x31)
-            a.stmt().raw(&[0x31]);
-            // EX_IteratorPop (0x30)
-            a.patch(end_pos);
-            a.stmt().raw(&[0x30]);
-            a.stmt().return_nothing();
-            a.end();
-            Some(a)
-        },
-    );
 
     // Cold unloaded instances reachable lazily through ColdHolder exports
     let holder_cls = t.class("WillowColdHolder", object);
@@ -799,12 +750,48 @@ fn setup_and_update_post_process_overlay_full_lifecycle() {
     );
     assert_eq!(vm.space.heap.committed_writes(), w_before, "Min != Max must perform zero writes");
 
+    // PR #881 r1 finding 7: Branch-lazy bound reads & non-finite `NotRead`!
+    // (a) NaN in an UNUSED bound (Out = NaN) does NOT block a valid None -> TransitionIn transition.
+    let lazy_in_ov = make_overlay_info(&vm, ctrl, (1.0, 1.0), (0.0, 0.0), (f32::NAN, f32::NAN), false, 0, 0.0, 0.0);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![lazy_in_ov]));
+    vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(false)]).unwrap();
+    let list = get_prop(&vm, ctrl, "PostProcessOverlayList");
+    let e0 = &list.elements().unwrap()[0];
+    assert_eq!(s_byte(&vm, e0, "PostProcessOverlayPhase", "t").unwrap(), 1);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationDuration", "t").unwrap(), 1.0);
+
+    // (b) NaN in UNUSED bounds does NOT block removing an entry already in TransitionOut (3).
+    let lazy_rm_ov = make_overlay_info(&vm, ctrl, (f32::NAN, f32::NAN), (f32::NAN, f32::NAN), (f32::NAN, f32::NAN), false, 3, 0.5, 0.25);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![lazy_rm_ov]));
+    vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(false)]).unwrap();
+    assert!(get_prop(&vm, ctrl, "PostProcessOverlayList").elements().unwrap().is_empty());
+
+    // (c) NaN in the SELECTED transition bound returns typed NotRead with ZERO writes.
+    let nan_sel_ov = make_overlay_info(&vm, ctrl, (f32::NAN, 1.0), (0.0, 0.0), (0.0, 0.0), false, 0, 0.0, 0.0);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![nan_sel_ov]));
+    let w_nan = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(false)]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w_nan, "non-finite selected bound writes nothing");
+
+    // (d) Non-finite SceneInterpolationDuration when !bReset returns typed NotRead with ZERO writes.
+    let nan_dur_ov = make_overlay_info(&vm, ctrl, (1.0, 1.0), (0.0, 0.0), (0.0, 0.0), false, 1, 0.0, f32::INFINITY);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![nan_dur_ov]));
+    let w_dur = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(false)]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w_dur, "non-finite duration writes nothing");
+
     // Non-finite DeltaTime rejected as Script error with zero writes.
     assert!(matches!(
         vm.call(f_update, Some(ctrl), vec![Value::Float(f32::NAN)]).unwrap_err(),
         VmError::Script { .. }
     ));
-    assert_eq!(vm.space.heap.committed_writes(), w_before);
+    assert_eq!(vm.space.heap.committed_writes(), w_dur);
 
     // Cold/unloaded receiver refuses with NotRead and zero loads.
     let cold = lazy_ref(&mut vm, "WillowGame.HoldColdController");
@@ -1056,6 +1043,27 @@ fn update_injured_override_anim_node_rules() {
     // Empty AnimTickArray -> NotRead (NO_TICK_LIST).
     let tree = vm.instantiate(tree_cls, "Tree").unwrap();
     set_prop(&mut vm, mesh, "Animations", Value::Object(Some(tree)));
+
+    // PR #881 r1 finding 8: mismatched SkelComponent (None or another mesh) -> NotRead (NO_TICK_LIST), zero writes!
+    let sw = vm.instantiate(sw_cls, "Sw").unwrap();
+    let n_inj = vm.space.names.intern("injuredoverride");
+    let n_on = vm.space.names.intern("UseOverride");
+    let n_off = vm.space.names.intern("Normal");
+    set_prop(&mut vm, sw, "NodeName", Value::Name(n_inj));
+    set_prop(&mut vm, sw, "ChildSwitches", Value::array(vec![Value::Name(n_on), Value::Name(n_off)]));
+    set_prop(&mut vm, mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(sw))]));
+    let w_mis = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_upd, Some(pawn), vec![]).unwrap_err(), Missing::NotRead);
+    let other_mesh = vm.instantiate(mesh_cls, "OtherMesh").unwrap();
+    set_prop(&mut vm, tree, "SkelComponent", Value::Object(Some(other_mesh)));
+    let w_mis2 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_upd, Some(pawn), vec![]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w_mis2);
+    let _ = w_mis;
+
+    // Point tree.SkelComponent at the live mesh, then verify empty AnimTickArray -> NotRead (NO_TICK_LIST).
+    set_prop(&mut vm, tree, "SkelComponent", Value::Object(Some(mesh)));
+    set_prop(&mut vm, mesh, "AnimTickArray", Value::array(vec![]));
     expect_not_yet(vm.call(f_upd, Some(pawn), vec![]).unwrap_err(), Missing::NotRead);
 
     // Non-matching node -> exact no-op.
@@ -1068,12 +1076,6 @@ fn update_injured_override_anim_node_rules() {
     assert_eq!(vm.space.heap.committed_writes(), w2);
 
     // Matching WillowAnimNodeBlendSwitch named 'injuredoverride' (case-insensitive):
-    let sw = vm.instantiate(sw_cls, "Sw").unwrap();
-    let n_inj = vm.space.names.intern("injuredoverride");
-    let n_on = vm.space.names.intern("UseOverride");
-    let n_off = vm.space.names.intern("Normal");
-    set_prop(&mut vm, sw, "NodeName", Value::Name(n_inj));
-    set_prop(&mut vm, sw, "ChildSwitches", Value::array(vec![Value::Name(n_on), Value::Name(n_off)]));
     set_prop(&mut vm, mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(other_node)), Value::Object(Some(sw))]));
 
     set_prop(&mut vm, pawn, "UseInjuredDefinitionOverride", Value::Int(1));
@@ -1252,13 +1254,28 @@ fn on_player_event_guards_two_output_dispatch_and_write_free_refusal() {
     let other = vm.instantiate(actor_cls, "Other").unwrap();
     let f_ev = vm.find_function(ON_PLAYER_EVENT).unwrap();
 
-    let h_sid = vm.space.classes.struct_by_path("WillowGame.BehaviorConsumerHandle").unwrap();
+    let h_sid = vm.space.classes.struct_by_path("GearboxFramework.BehaviorConsumerHandle").unwrap();
     let h_zero = vm.space.classes.zero_value(&PropKind::Struct(h_sid));
+
+    // PR #881 r1 finding 2: Wrong struct type passed as TheConsumerHandle -> Script error!
+    let wrong_sid = vm.space.classes.struct_by_path("WillowGame.WrongHandleStruct").unwrap();
+    let wrong_h = vm.space.classes.zero_value(&PropKind::Struct(wrong_sid));
+    assert!(matches!(
+        vm.call(f_ev, Some(pepd), vec![wrong_h, Value::Byte(19)]).unwrap_err(),
+        VmError::Script { .. }
+    ));
 
     // Guard 1: BehaviorProviderDefinition == None -> exact no-op.
     assert_eq!(vm.call(f_ev, Some(pepd), vec![h_zero.clone(), Value::Byte(19)]).unwrap().ret, Value::None);
 
-    // Guard 2: Missing BehaviorKernel -> exact no-op even when provider is set.
+    // PR #881 r1 finding 2: Guard 2 (provider residency) runs BEFORE missing-kernel / PID guards!
+    let cold_prov = lazy_ref(&mut vm, "WillowGame.HoldColdController");
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(cold_prov)));
+    let l0 = vm.defs.load_transitions();
+    expect_not_yet(vm.call(f_ev, Some(pepd), vec![h_zero.clone(), Value::Byte(19)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.defs.load_transitions(), l0, "unloaded provider must refuse BEFORE missing-kernel check, zero loads");
+
+    // Guard 3: Missing BehaviorKernel -> exact no-op once provider is resident.
     let good_bpd = make_two_output_bpd(&mut vm, "GearboxFramework.GoodBpdDef", 5, 5); // both BVAR_Object
     set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(good_bpd)));
     assert_eq!(vm.call(f_ev, Some(pepd), vec![h_zero.clone(), Value::Byte(19)]).unwrap().ret, Value::None);
@@ -1268,22 +1285,15 @@ fn on_player_event_guards_two_output_dispatch_and_write_free_refusal() {
     let f_reg = vm.find_function("GearboxFramework.BehaviorKernel.RegisterBehaviorConsumer").unwrap();
     let f_init = vm.find_function("GearboxFramework.BehaviorKernel.IntializeBehaviorProviderForConsumer").unwrap();
 
-    // Guard 3: Inactive PID -> exact no-op; Crate-owned PID -> NotPorted.
+    // Guard 4: Inactive PID and crate-owned PID without an active kernel consumer -> inactive no-op (PR #881 r1 #2).
     let h_inactive = struct_set_fields(&vm, &h_zero, &[("PID", Value::Int(999))], "t").unwrap();
     assert_eq!(vm.call(f_ev, Some(pepd), vec![h_inactive, Value::Byte(19)]).unwrap().ret, Value::None);
     let crate_pid = kernel_natives::allocate(&mut vm, "test-crate", 100).unwrap();
     let h_crate = struct_set_fields(&vm, &h_zero, &[("PID", Value::Int(crate_pid))], "t").unwrap();
-    expect_not_yet(vm.call(f_ev, Some(pepd), vec![h_crate, Value::Byte(19)]).unwrap_err(), Missing::NotPorted);
+    assert_eq!(vm.call(f_ev, Some(pepd), vec![h_crate, Value::Byte(19)]).unwrap().ret, Value::None);
 
     let handle_val = vm.call(f_reg, Some(bk_obj), vec![Value::Object(Some(consumer))]).unwrap().ret;
     let pid = kernel_natives::consumer_pid(&vm, &handle_val).unwrap();
-
-    // Guard 4: Unloaded BehaviorProviderDefinition refuses with NotRead and zero loads.
-    let cold_prov = lazy_ref(&mut vm, "WillowGame.HoldColdController");
-    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(cold_prov)));
-    let l0 = vm.defs.load_transitions();
-    expect_not_yet(vm.call(f_ev, Some(pepd), vec![handle_val.clone(), Value::Byte(19)]).unwrap_err(), Missing::NotRead);
-    assert_eq!(vm.defs.load_transitions(), l0);
 
     // Sol r1 #2 & Sol r2 #3: Two-output fixture proving ONLY the selected EventOutput fires + both object vars bind!
     vm.call(f_init, Some(bk_obj), vec![handle_val.clone(), Value::Object(Some(good_bpd))]).unwrap();
@@ -1312,6 +1322,27 @@ fn on_player_event_guards_two_output_dispatch_and_write_free_refusal() {
     .unwrap();
 
     set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(good_bpd)));
+
+    // PR #881 r1 finding 1: Absent EventOutput (99) must NOT increment trigger_count or mutate bindings!
+    vm.call(
+        f_ev,
+        Some(pepd),
+        vec![handle_val.clone(), Value::Byte(99), Value::Object(Some(instigator)), Value::Object(Some(other))],
+    )
+    .unwrap();
+    assert_eq!(fired_19.get(), 0);
+    assert_eq!(fired_20.get(), 0);
+    let (absent_count, absent_v0, absent_v1) = kernel_natives::with_provider(&mut vm, pid, &good_path, |_vm, p| {
+        let vars = p.variables("DownSeq");
+        (p.event_trigger_count("OnPlayerEvent"), vars[0].live, vars[1].live)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(absent_count, 0, "absent EventOutput must leave trigger_count unchanged");
+    assert_eq!(absent_v0, None, "absent EventOutput must leave var 0 unbound");
+    assert_eq!(absent_v1, None, "absent EventOutput must leave var 1 unbound");
+
+    // Firing EventOutput 19 fires ONLY Behavior_ToyOut19 and binds both Instigator and Other.
     vm.call(
         f_ev,
         Some(pepd),
@@ -1335,6 +1366,96 @@ fn on_player_event_guards_two_output_dispatch_and_write_free_refusal() {
     assert_eq!(fired_19.get(), 1, "EventOutput 20 must NOT fire Behavior_ToyOut19");
     assert_eq!(fired_20.get(), 1, "EventOutput 20 must fire Behavior_ToyOut20");
 
+    // PR #881 r1 finding 1: Two separate OnPlayerEvent entries — entry 0 (LinkId=19, Object var) and entry 1
+    // (LinkId=20, Kismet var): firing 19 SUCCEEDS without being blocked by entry 1's Kismet output; firing 20
+    // refuses write-free (NotRead) without mutating trigger counts!
+    let split_bpd = {
+        let def = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.SplitBpdDef").unwrap()).unwrap().unwrap();
+        let beh19 = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Beh19Def").unwrap()).unwrap().unwrap();
+        let beh20 = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Beh20Def").unwrap()).unwrap().unwrap();
+        let packed_sid = vm.space.classes.struct_by_path("GearboxFramework.BehaviorProviderDefinition.BehaviorPackedRange").unwrap();
+        let p_seqs = prop(&vm, def, "BehaviorSequences");
+        let PropKind::Array(seq_k) = &vm.space.classes.decl(p_seqs).unwrap().kind else { panic!() };
+        let seq0 = vm.space.classes.zero_value(seq_k);
+        let (_, vd_decl) = struct_get(&vm, &seq0, "VariableData", "t").unwrap();
+        let PropKind::Array(var_k) = &vd_decl.kind else { panic!() };
+        let v_zero = vm.space.classes.zero_value(var_k);
+        let n_v0 = vm.space.names.intern("ObjVar");
+        let n_v1 = vm.space.names.intern("KismetVar");
+        let v0 = struct_set_fields(&vm, &v_zero, &[("Name", Value::Name(n_v0)), ("Type", Value::Byte(5))], "t").unwrap();
+        let v1 = struct_set_fields(&vm, &v_zero, &[("Name", Value::Name(n_v1)), ("Type", Value::Byte(6))], "t").unwrap();
+        let (_, ol_decl) = struct_get(&vm, &seq0, "ConsolidatedOutputLinkData", "t").unwrap();
+        let PropKind::Array(ol_k) = &ol_decl.kind else { panic!() };
+        let ol_zero = vm.space.classes.zero_value(ol_k);
+        let link19 = struct_set_fields(&vm, &ol_zero, &[("LinkIdAndLinkedBehavior", Value::Int((19u32 << 24) as i32))], "t").unwrap();
+        let link20 = struct_set_fields(&vm, &ol_zero, &[("LinkIdAndLinkedBehavior", Value::Int(((20u32 << 24) | 1u32) as i32))], "t").unwrap();
+        let (_, vl_decl) = struct_get(&vm, &seq0, "ConsolidatedVariableLinkData", "t").unwrap();
+        let PropKind::Array(vl_k) = &vl_decl.kind else { panic!() };
+        let vl_zero = vm.space.classes.zero_value(vl_k);
+        let vl0 = struct_set_fields(&vm, &vl_zero, &[("VariableLinkType", Value::Byte(3)), ("ConnectionIndex", Value::Int(0)), ("LinkedVariables", pack_range(&vm, packed_sid, 0, 1))], "t").unwrap();
+        let vl1 = struct_set_fields(&vm, &vl_zero, &[("VariableLinkType", Value::Byte(3)), ("ConnectionIndex", Value::Int(0)), ("LinkedVariables", pack_range(&vm, packed_sid, 1, 1))], "t").unwrap();
+        let (_, ed_decl) = struct_get(&vm, &seq0, "EventData2", "t").unwrap();
+        let PropKind::Array(ed_k) = &ed_decl.kind else { panic!() };
+        let ed_zero = vm.space.classes.zero_value(ed_k);
+        let (u0, _) = struct_get(&vm, &ed_zero, "UserData", "t").unwrap();
+        let n_ev = vm.space.names.intern("OnPlayerEvent");
+        let user = struct_set_fields(&vm, u0, &[("EventName", Value::Name(n_ev)), ("bEnabled", Value::Bool(true))], "t").unwrap();
+        let ev19 = struct_set_fields(&vm, &ed_zero, &[("UserData", user.clone()), ("OutputLinks", pack_range(&vm, packed_sid, 0, 1)), ("OutputVariables", pack_range(&vm, packed_sid, 0, 1))], "t").unwrap();
+        let ev20 = struct_set_fields(&vm, &ed_zero, &[("UserData", user), ("OutputLinks", pack_range(&vm, packed_sid, 1, 1)), ("OutputVariables", pack_range(&vm, packed_sid, 1, 1))], "t").unwrap();
+        let (_, bd_decl) = struct_get(&vm, &seq0, "BehaviorData2", "t").unwrap();
+        let PropKind::Array(bd_k) = &bd_decl.kind else { panic!() };
+        let bd_zero = vm.space.classes.zero_value(bd_k);
+        let b0 = struct_set_fields(&vm, &bd_zero, &[("Behavior", Value::Object(Some(beh19)))], "t").unwrap();
+        let b1 = struct_set_fields(&vm, &bd_zero, &[("Behavior", Value::Object(Some(beh20)))], "t").unwrap();
+        let n_seq = vm.space.names.intern("SplitSeq");
+        let seq = struct_set_fields(
+            &vm,
+            &seq0,
+            &[
+                ("BehaviorSequenceName", Value::Name(n_seq)),
+                ("bEnabledOnSpawn", Value::Bool(true)),
+                ("VariableData", Value::array(vec![v0, v1])),
+                ("ConsolidatedOutputLinkData", Value::array(vec![link19, link20])),
+                ("ConsolidatedVariableLinkData", Value::array(vec![vl0, vl1])),
+                ("ConsolidatedLinkedVariables", Value::array(vec![Value::Int(0), Value::Int(1)])),
+                ("EventData2", Value::array(vec![ev19, ev20])),
+                ("BehaviorData2", Value::array(vec![b0, b1])),
+            ],
+            "t",
+        )
+        .unwrap();
+        set_prop(&mut vm, def, "BehaviorSequences", Value::array(vec![seq]));
+        def
+    };
+    vm.call(f_init, Some(bk_obj), vec![handle_val.clone(), Value::Object(Some(split_bpd))]).unwrap();
+    let split_path = stock_path(&vm, split_bpd).unwrap();
+    kernel_natives::with_provider(&mut vm, pid, &split_path, |_vm, p| {
+        p.handle("GearboxFramework.Behavior_ToyOut19", Handler::Run(Rc::new(|_, _, _, _| Ok(Vec::new()))));
+    })
+    .unwrap()
+    .unwrap();
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(split_bpd)));
+    // EventOutput 19 succeeds despite entry 1 (EventOutput 20) targeting Kismet!
+    vm.call(f_ev, Some(pepd), vec![handle_val.clone(), Value::Byte(19), Value::Object(Some(instigator))]).unwrap();
+    let (split_count_after_19, split_v0) = kernel_natives::with_provider(&mut vm, pid, &split_path, |_vm, p| {
+        (p.event_trigger_count("OnPlayerEvent"), p.variables("SplitSeq")[0].live)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(split_count_after_19, 1);
+    assert_eq!(split_v0, Some(instigator));
+    // EventOutput 20 refuses write-free (NotRead) without incrementing trigger count!
+    expect_not_yet(
+        vm.call(f_ev, Some(pepd), vec![handle_val.clone(), Value::Byte(20), Value::Object(Some(other))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    let split_count_after_20 = kernel_natives::with_provider(&mut vm, pid, &split_path, |_vm, p| {
+        p.event_trigger_count("OnPlayerEvent")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(split_count_after_20, 1, "refused EventOutput 20 must not increment trigger_count");
+
     // Sol r1 #2: Write-free refusal when output link targets BVAR_NamedKismetVariable (6):
     // trigger_count stays 0, var 0 stays None, and zero writes happen!
     let bad_bpd = make_two_output_bpd(&mut vm, "GearboxFramework.BadBpdDef", 5, 6);
@@ -1357,8 +1478,8 @@ fn on_player_event_guards_two_output_dispatch_and_write_free_refusal() {
     })
     .unwrap()
     .unwrap();
-    assert_eq!(bad_count, 0, "check_payload must refuse BEFORE incrementing trigger_count");
-    assert_eq!(bad_v0, None, "check_payload must refuse BEFORE binding earlier object variables");
+    assert_eq!(bad_count, 0, "check_payload_for_link must refuse BEFORE incrementing trigger_count");
+    assert_eq!(bad_v0, None, "check_payload_for_link must refuse BEFORE binding earlier object variables");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1599,8 +1720,6 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     let hud_cls = vm.find_class("WillowGame.WillowHUD").unwrap();
     let base_hud_cls = vm.find_class("Engine.HUD").unwrap();
     let movie_cls = vm.find_class("WillowGame.WillowHUDGFxMovie").unwrap();
-    let pst_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
-    let skill_cls = vm.find_class("WillowGame.SkillDefinition").unwrap();
     let psc_cls = vm.find_class("Engine.ParticleSystemComponent").unwrap();
     let psys_cls = vm.find_class("Engine.ParticleSystem").unwrap();
 
@@ -1632,31 +1751,7 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     set_prop(&mut vm, ctrl, "myHUD", Value::Object(Some(whud)));
     assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(Some(mov)));
 
-    // 3. PlayerSkillTree.AllSkillsOfType (native iterator via foreach bytecode)
-    let pst = vm.instantiate(pst_cls, "Tree").unwrap();
-    let s_passive = vm.instantiate(skill_cls, "S0").unwrap();
-    let s_kill1 = vm.instantiate(skill_cls, "S1").unwrap();
-    let s_kill2 = vm.instantiate(skill_cls, "S2").unwrap();
-    set_prop(&mut vm, s_passive, "SkillType", Value::Byte(0));
-    set_prop(&mut vm, s_kill1, "SkillType", Value::Byte(3));
-    set_prop(&mut vm, s_kill2, "SkillType", Value::Byte(3));
-    let p_skills = prop(&vm, pst, "Skills");
-    let PropKind::Array(st_k) = &vm.space.classes.decl(p_skills).unwrap().kind else { panic!() };
-    let st0 = vm.space.classes.zero_value(st_k);
-    let skills_arr = vec![
-        struct_set_fields(&vm, &st0, &[("SkillDefinition", Value::Object(Some(s_passive)))], "t").unwrap(),
-        struct_set_fields(&vm, &st0, &[("SkillDefinition", Value::Object(Some(s_kill1)))], "t").unwrap(),
-        struct_set_fields(&vm, &st0, &[("SkillDefinition", Value::Object(Some(s_kill2)))], "t").unwrap(),
-    ];
-    set_prop(&mut vm, pst, "Skills", Value::array(skills_arr));
-    let f_collect = vm.find_function("WillowGame.PlayerSkillTree.CollectByType").unwrap();
-    vm.call(f_collect, Some(pst), vec![Value::Byte(3)]).unwrap();
-    assert_eq!(
-        get_prop(&vm, pst, "Collected"),
-        Value::array(vec![Value::Object(Some(s_kill1)), Value::Object(Some(s_kill2))])
-    );
-
-    // 4. ParticleSystemComponent.SetTemplate & ActivateSystem
+    // 3. ParticleSystemComponent.SetTemplate & ActivateSystem (including PR #881 r1 finding 5 guard order!)
     let wi = vm.instantiate(wi_cls, "WI").unwrap();
     set_prop(&mut vm, wi, "TimeSeconds", Value::Float(42.5));
     let psc = vm.instantiate(psc_cls, "Psc").unwrap();
@@ -1667,6 +1762,25 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
     vm.add_service(TestWorldInfo(wi)).unwrap();
     vm.add_service(WorldTimeQuery(test_world_time)).unwrap();
+
+    // Finding 5b: Template object (Default__*) and high DetailMode complete WITHOUT a resident Template!
+    let tpl_comp = vm.instantiate(psc_cls, "Default__Psc").unwrap();
+    let cold_down = lazy_ref(&mut vm, "Engine.HoldDownState");
+    set_prop(&mut vm, tpl_comp, "Template", Value::Object(Some(cold_down)));
+    let l_act = vm.defs.load_transitions();
+    let w_tpl = vm.space.heap.committed_writes();
+    vm.call(f_act, Some(tpl_comp), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(vm.defs.load_transitions(), l_act, "template object ActivateSystem loads nothing");
+    assert_eq!(vm.space.heap.committed_writes(), w_tpl, "template object ActivateSystem writes nothing");
+
+    let hi_detail = vm.instantiate(psc_cls, "HiDetailPsc").unwrap();
+    set_prop(&mut vm, hi_detail, "DetailMode", Value::Byte(2)); // > system_detail_mode (0)
+    set_prop(&mut vm, hi_detail, "Template", Value::Object(Some(cold_down)));
+    vm.call(f_act, Some(hi_detail), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(vm.defs.load_transitions(), l_act, "high DetailMode ActivateSystem skips Template resolution");
+    assert_eq!(get_prop(&vm, hi_detail, "LastRenderTime"), Value::Float(42.5));
+
+    // Normal SetTemplate + ActivateSystem path.
     vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap();
     assert_eq!(get_prop(&vm, psc, "Template"), Value::Object(Some(tpl)));
     vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap();
@@ -1674,13 +1788,121 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     assert_eq!(get_prop(&vm, psc, "bJustAttached"), Value::Bool(true));
     assert_eq!(get_prop(&vm, psc, "LastRenderTime"), Value::Float(42.5));
 
-    // 5. Coordination with ow_inventory::attach_mesh::register: ZERO duplicate registration and ZERO shadows!
+    // 4. Combat-first -> inventory/mission: ZERO duplicate registration and ZERO shadows!
     vm.audit_native_shadows();
     ow_inventory::attach_mesh::register(&mut vm).unwrap();
+    route_controller_helpers(
+        &mut vm,
+        Rc::new(|_| Ok(Value::Object(None))),
+        Rc::new(|_| Ok(Value::None)),
+    )
+    .unwrap();
     assert!(
         vm.native_shadows().is_empty(),
-        "attach_mesh::register after hit::Pack must produce zero shadows: {:?}",
+        "combat-first -> inventory + mission must produce zero shadows: {:?}",
         vm.native_shadows()
+    );
+    assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(Some(mov)));
+}
+
+/// PR #881 r1 finding 3: Reverse registration order (`inventory -> combat` AND `mission -> combat`) under
+/// `vm.audit_native_shadows()` produces ZERO shadows and identical behavior (`SetOwnerNoSee` honors
+/// `HeadlessPresentation` and `GetHUDMovie` returns `HUDMovie` on a resident `WillowHUD`), while `Reference` stays
+/// unchanged!
+#[test]
+fn shared_owners_compose_in_reverse_order_with_zero_shadows_and_reference_unchanged() {
+    let dir = temp_dir("reverse-order");
+    std::fs::write(dir.join("Engine.upk"), build_engine_pkg()).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), build_gearbox_pkg()).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), build_willow_pkg()).unwrap();
+
+    // Off mode: register inventory + mission BEFORE ow-combat!
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    vm.audit_native_shadows();
+
+    // Inventory & mission register FIRST!
+    ow_inventory::attach_mesh::register(&mut vm).unwrap();
+    route_controller_helpers(
+        &mut vm,
+        Rc::new(|_| Ok(Value::Object(None))),
+        Rc::new(|_| Ok(Value::None)),
+    )
+    .unwrap();
+    // Combat registers SECOND!
+    crate::hit::Pack.register(&mut vm).unwrap();
+    assert!(
+        vm.native_shadows().is_empty(),
+        "inventory/mission-first -> combat must produce zero shadows: {:?}",
+        vm.native_shadows()
+    );
+
+    // Verify GetHUDMovie returns HUDMovie (NOT mission's None stub!) on a resident WillowHUD!
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let hud_cls = vm.find_class("WillowGame.WillowHUD").unwrap();
+    let movie_cls = vm.find_class("WillowGame.WillowHUDGFxMovie").unwrap();
+    let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
+    let whud = vm.instantiate(hud_cls, "WHUD").unwrap();
+    let mov = vm.instantiate(movie_cls, "Mov").unwrap();
+    set_prop(&mut vm, whud, "HUDMovie", Value::Object(Some(mov)));
+    set_prop(&mut vm, ctrl, "myHUD", Value::Object(Some(whud)));
+    let f_hud = vm.find_function(GET_HUD_MOVIE).unwrap();
+    assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(Some(mov)));
+
+    // Verify SetOwnerNoSee honors HeadlessPresentation ON/OFF identically to combat-first!
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let prim_cls = vm.find_class("Engine.PrimitiveComponent").unwrap();
+    let static_owner = vm.instantiate(actor_cls, "StaticOwner").unwrap();
+    set_prop(&mut vm, static_owner, "bStatic", Value::Bool(true));
+    let prim = vm.instantiate(prim_cls, "Prim").unwrap();
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(static_owner)));
+    let f_no_see = vm.find_function(SET_OWNER_NO_SEE_PATH).unwrap();
+    expect_not_yet(vm.call(f_no_see, Some(prim), vec![Value::Bool(true)]).unwrap_err(), Missing::NotPorted);
+    enable_headless_presentation(&mut vm).unwrap();
+    vm.call(f_no_see, Some(prim), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, prim, "bOwnerNoSee"), Value::Bool(true));
+    assert!(vm.log.iter().any(|l| l == SET_OWNER_NO_SEE_HEADLESS_LINE));
+
+    // Reference mode: mission route + combat pack keeps Reference mission body (`None`) and zero shadows!
+    let defs_ref = DefStore::open(dir, IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm_ref = Vm::new(
+        ObjectSpace::new(),
+        defs_ref,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Reference,
+    )
+    .with_stub_policy(StubPolicy::LogAndZero);
+    ow_vm::natives_core::register(&mut vm_ref).unwrap();
+    vm_ref.audit_native_shadows();
+    route_controller_helpers(
+        &mut vm_ref,
+        Rc::new(|_| Ok(Value::Object(None))),
+        Rc::new(|_| Ok(Value::None)),
+    )
+    .unwrap();
+    crate::hit::Pack.register(&mut vm_ref).unwrap();
+    ow_inventory::attach_mesh::register(&mut vm_ref).unwrap();
+    assert!(vm_ref.native_shadows().is_empty());
+    let wpc_r = vm_ref.find_class("WillowGame.WillowPlayerController").unwrap();
+    let hud_r = vm_ref.find_class("WillowGame.WillowHUD").unwrap();
+    let mov_r = vm_ref.find_class("WillowGame.WillowHUDGFxMovie").unwrap();
+    let c_r = vm_ref.instantiate(wpc_r, "PC").unwrap();
+    let h_r = vm_ref.instantiate(hud_r, "WHUD").unwrap();
+    let m_r = vm_ref.instantiate(mov_r, "Mov").unwrap();
+    set_prop(&mut vm_ref, h_r, "HUDMovie", Value::Object(Some(m_r)));
+    set_prop(&mut vm_ref, c_r, "myHUD", Value::Object(Some(h_r)));
+    let f_hud_r = vm_ref.find_function(GET_HUD_MOVIE).unwrap();
+    assert_eq!(
+        vm_ref.call(f_hud_r, Some(c_r), vec![]).unwrap().ret,
+        Value::Object(None),
+        "Reference mode dispatches to mission's body unchanged"
     );
 }
 
@@ -1714,6 +1936,4 @@ fn reference_mode_binds_nothing_from_l13_injured_tail() {
         let id = vm.find_function(path).unwrap();
         assert!(!vm.is_bound(id), "{path} must stay unbound in ParityMode::Reference");
     }
-    let iter_id = vm.find_function("WillowGame.PlayerSkillTree.AllSkillsOfType").unwrap();
-    assert!(vm.iterator_for(iter_id).is_none(), "AllSkillsOfType must stay unbound in ParityMode::Reference");
 }

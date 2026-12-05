@@ -1127,6 +1127,112 @@ impl Provider {
         })
     }
 
+    /// Whether event entry `e` of sequence `s` has an outgoing link matching `link_id` (`-1` matches any entry).
+    fn event_has_link(&self, s: usize, e: usize, link_id: i32) -> bool {
+        if link_id == -1 {
+            return true;
+        }
+        let entry = &self.data.sequences[s].events[e];
+        self.data.sequences[s].links[entry.start..entry.start + entry.length]
+            .iter()
+            .any(|l| l.id == link_id)
+    }
+
+    /// Write-free payload preflight restricted to event entries matching both `event` and `link_id` (enabled or
+    /// disabled sequences, open or closed entries), so an unsupported variable target on an unrelated output link does
+    /// not refuse this call (PR #881 r1 finding 1).
+    pub fn check_payload_for_link(
+        &self,
+        event: &str,
+        link_id: i32,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        for (s, sequence) in self.data.sequences.iter().enumerate() {
+            for (e, entry) in sequence.events.iter().enumerate() {
+                if !entry.name.eq_ignore_ascii_case(event) || !self.event_has_link(s, e, link_id) {
+                    continue;
+                }
+                for link in entry.variables.iter().filter(|l| l.link_type == "BVARLINK_Output") {
+                    let Some(element) = usize::try_from(link.connection).ok().and_then(|c| payload.get(c)) else {
+                        continue;
+                    };
+                    for &v in &link.variables {
+                        payload_binding(&element.var_type, &sequence.variables[v].var_type)
+                            .map_err(|n| BehaviorError::Vm(n.into()))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Provider::fire_event_with`], but selects only open event entries matching both `event` and `link_id`
+    /// BEFORE incrementing trigger counts or binding output variables, and pre-resolves all `BVAR_Object` payload
+    /// paths before any kernel mutation (PR #881 r1 finding 1). Call [`Provider::check_payload_for_link`] first.
+    pub fn fire_event_for_link(
+        &mut self,
+        vm: &mut Vm,
+        event: &str,
+        link_id: i32,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        // Pre-resolve every BVAR_Object payload path before touching trigger counts or sequence variables.
+        let mut resolved_paths: Vec<String> = Vec::with_capacity(payload.len());
+        for element in payload {
+            let path = match element.object {
+                Some(o) if element.var_type == "BVAR_Object" => stock_path(vm, o)?,
+                _ => String::new(),
+            };
+            resolved_paths.push(path);
+        }
+        self.call(vm, |p, vm| {
+            for s in 0..p.data.sequences.len() {
+                if !p.enabled[s] {
+                    continue;
+                }
+                for e in 0..p.data.sequences[s].events.len() {
+                    if !p.event_open(s, e, event) || !p.event_has_link(s, e, link_id) {
+                        continue;
+                    }
+                    let entry = &p.data.sequences[s].events[e];
+                    let state = p.events[s][e];
+                    p.events[s][e] = EventState {
+                        trigger_count: state.trigger_count.saturating_add(1),
+                        last_trigger_time: p.now,
+                    };
+                    let links: Vec<VariableLink> = entry.variables.clone();
+                    let (start, length) = (entry.start, entry.length);
+                    for link in links.iter().filter(|l| l.link_type == "BVARLINK_Output") {
+                        let Some(conn) = usize::try_from(link.connection).ok() else {
+                            continue;
+                        };
+                        let Some(element) = payload.get(conn) else {
+                            continue;
+                        };
+                        let path = &resolved_paths[conn];
+                        for &v in &link.variables {
+                            let var_type = p.data.sequences[s].variables[v].var_type.clone();
+                            let binds = payload_binding(&element.var_type, &var_type)
+                                .map_err(|n| BehaviorError::Vm(n.after_partial_writes().into()))?;
+                            if binds {
+                                let variable = &mut p.data.sequences[s].variables[v];
+                                variable.live = element.object;
+                                variable.object = path.clone();
+                            }
+                        }
+                    }
+                    for i in start..start + length {
+                        let link = p.data.sequences[s].links[i];
+                        if link_id == -1 || link.id == link_id {
+                            p.start(vm, s, link.behavior, link.delay, event)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The write-free preflight of a payload (NATIVE_ACTIVATE_BEHAVIOR_EVENT_PARAMETERS.md section 4; the hub's ruling
     /// on #549's review): every sequence with an entry named `event`, **enabled or not, open or not**, since the firing
     /// checks each sequence's state only when it reaches it and an earlier behavior may enable a later sequence or
