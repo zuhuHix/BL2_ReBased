@@ -1225,12 +1225,9 @@ fn reset_ai_preflight_refusals_leave_prior_entries_untouched() {
     ));
     assert_eq!(counters(&x.vm), before);
 
-    // 6. Non-empty StatusEffectComp -> NotRead, 0 writes.
+    // 6. Non-empty ActiveEmitters on StatusEffectComp -> NotRead, 0 writes (hub ruling 2026-12-04-13).
     let status_ai = make_damaged_ai(&mut x, "Burning", false, true, false);
-    let fire_def = make(&mut x.vm, x.status_effect_def, "FireDef");
-    set(&mut x.vm, fire_def, "StatusEffectType", Value::Byte(1)).unwrap();
-    let active = make_active_effect(&mut x, Some(fire_def));
-    set(&mut x.vm, status_ai.sc, "ActiveStatusEffects", Value::array(vec![active])).unwrap();
+    set(&mut x.vm, status_ai.sc, "ActiveEmitters", Value::array(vec![Value::Int(1)])).unwrap();
     tl.borrow_mut().clear();
     tl.borrow_mut().register(good.pawn);
     tl.borrow_mut().register(status_ai.pawn);
