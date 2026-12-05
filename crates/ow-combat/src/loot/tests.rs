@@ -992,6 +992,8 @@ struct OffPoolFixture {
     dir: PathBuf,
     world_info: ObjRef,
     from_pool_fn: ow_object::ids::FuncId,
+    drop_loot_fn: ow_object::ids::FuncId,
+    ammo_mult_fn: ow_object::ids::FuncId,
     init_data_sid: ow_object::ids::StructId,
     bal_entry_sid: ow_object::ids::StructId,
     mfr_entry_sid: ow_object::ids::StructId,
@@ -1009,8 +1011,12 @@ struct OffPoolFixture {
     no_ctx_cls: ClassId,
     actor_ctx_cls: ClassId,
     weapon_cls: ClassId,
+    fail_post_begin_weapon_cls: ClassId,
+    pickup_cls: ClassId,
     non_inv_cls: ClassId,
     pawn_cls: ClassId,
+    drop_body: Rc<RefCell<Option<NativeFn>>>,
+    init_inv_hook: Rc<RefCell<Option<NativeFn>>>,
 }
 
 impl Drop for OffPoolFixture {
@@ -1100,6 +1106,7 @@ impl OffPoolFixture {
             t.prop("Bool", inv, "bShopsHaveInfiniteQuantity", 0, 0);
             t.prop("Int", inv, "GameStage", 0, 0);
             t.prop("Int", inv, "AwesomeLevel", 0, 0);
+            t.prop("Int", inv, "ExpLevel", 0, 0);
             t.prop("Object", inv, "InitBalance", 0, obj);
             t.prop("Object", inv, "InitMfr", 0, obj);
             t.prop("Int", inv, "InitGrade", 0, 0);
@@ -1143,13 +1150,71 @@ impl OffPoolFixture {
             t.build()
         };
         let wg_pkg = {
-            let mut t = ScriptToy::with_imports(&["Class"]);
+            const NATIVE_FN: u32 = 0x1 | 0x2 | 0x400;
+            const SCRIPT_FN: u32 = 0x1 | 0x2 | 0x20000;
+            let mut t = ScriptToy::new(&["Int", "Float", "Object"]);
+            let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+            let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
             let eng = t.p.add_import("Core", "Package", 0, "Engine");
+            let actor = t.p.add_import("Core", "Class", eng, "Actor");
             let inv = t.p.add_import("Core", "Class", eng, "WillowInventory");
             let weapon = t.class("WillowWeapon", inv);
+            let fail_weapon = t.class("WillowWeaponFailPostBeginPlay", weapon);
+            t.function(
+                fail_weapon,
+                "PostBeginPlay",
+                &[],
+                None,
+                &[],
+                &FunctionSpec::new(NATIVE_FN, "PostBeginPlay"),
+                |_| None,
+            );
+            let pickup = t.class("WillowPickup", actor);
+            t.prop("Object", pickup, "Inventory", 0, obj);
+            let pawn = t.class("WillowPawn", actor);
+            let toy_drop_body = t.function(
+                pawn,
+                "ToyDropBody",
+                &[],
+                None,
+                &[],
+                &FunctionSpec::new(NATIVE_FN, "ToyDropBody"),
+                |_| None,
+            );
+            t.function(
+                pawn,
+                "DropLootOnDeath",
+                &[],
+                None,
+                &[],
+                &FunctionSpec::new(SCRIPT_FN, "DropLootOnDeath"),
+                |_| {
+                    let mut a = Asm::new();
+                    a.stmt().final_function(toy_drop_body.function, |_| {});
+                    a.stmt().return_nothing();
+                    a.end();
+                    Some(a)
+                },
+            );
+            let bal_mod = t.class("BalanceModifierDefinition", obj);
+            t.function(
+                bal_mod,
+                "GetAmmoDropsPerPlayerMultiplier",
+                &[
+                    Param { type_ref: obj, ..Param::new("Object", "Context") },
+                    Param::new("Int", "GameStage"),
+                ],
+                Some(("Float", 0)),
+                &[],
+                &FunctionSpec::new(NATIVE_FN, "GetAmmoDropsPerPlayerMultiplier"),
+                |_| None,
+            );
             let mut empty = ow_package::testkit::ints(&[0]);
             empty.extend_from_slice(&t.none);
-            t.p.add_export(weapon, "Default__WillowWeapon", empty);
+            t.p.add_export(weapon, "Default__WillowWeapon", empty.clone());
+            t.p.add_export(fail_weapon, "Default__WillowWeaponFailPostBeginPlay", empty.clone());
+            t.p.add_export(pickup, "Default__WillowPickup", empty.clone());
+            t.p.add_export(pawn, "Default__WillowPawn", empty);
             t.build()
         };
         let files: [(&str, &[u8]); 3] = [
@@ -1249,6 +1314,7 @@ impl OffPoolFixture {
                 ("KillZ", PropKind::Float),
             ],
         );
+        let willow_pawn_cls = vm.find_class("WillowGame.WillowPawn").unwrap();
         let pawn_cls = {
             let decls = vec![
                 d(&mut vm, "ToyQty", PropKind::Float).with_flags(PropertyDecl::PLAIN_ATTRIBUTE),
@@ -1257,11 +1323,46 @@ impl OffPoolFixture {
                 d(&mut vm, "bIsDead", PropKind::Bool),
                 d(&mut vm, "bPlayedDeath", PropKind::Bool),
             ];
-            vm.space.classes.define("WillowGame.WillowAIPawn", Some(actor_cls), decls).unwrap()
+            vm.space
+                .classes
+                .define("WillowGame.WillowAIPawn", Some(willow_pawn_cls), decls)
+                .unwrap()
         };
         let _ = vm.find_class("Engine.WillowInventory").unwrap();
         let weapon_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+        let fail_post_begin_weapon_cls = vm.find_class("WillowGame.WillowWeaponFailPostBeginPlay").unwrap();
+        let pickup_cls = vm.find_class("WillowGame.WillowPickup").unwrap();
         let non_inv_cls = def_cls(&mut vm, "WillowGame.NotAnInventory", actor_cls, &[]);
+        let fail_pbp_fn = vm
+            .find_function("WillowGame.WillowWeaponFailPostBeginPlay.PostBeginPlay")
+            .unwrap();
+        vm.register_native_for(
+            fail_pbp_fn,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                crate::hit::access::set(c.vm, c.this.unwrap(), "Role", Value::Byte(3))?;
+                Err(NotYet::not_read("PostBeginPlay synthetic failure after insertion", RECORD).into())
+            }),
+        )
+        .unwrap();
+        let drop_loot_fn = vm.find_function(DROP_LOOT).unwrap();
+        let ammo_mult_fn = vm.find_function(AMMO_DROPS_MULTIPLIER).unwrap();
+        let drop_body: Rc<RefCell<Option<NativeFn>>> = Rc::new(RefCell::new(None));
+        let drop_body_ref = drop_body.clone();
+        let toy_drop_body_fn = vm.find_function("WillowGame.WillowPawn.ToyDropBody").unwrap();
+        vm.register_native_for(
+            toy_drop_body_fn,
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                let hook = drop_body_ref.borrow().clone();
+                if let Some(f) = hook {
+                    f(c)
+                } else {
+                    Ok(Value::None)
+                }
+            }),
+        )
+        .unwrap();
+        let init_inv_hook: Rc<RefCell<Option<NativeFn>>> = Rc::new(RefCell::new(None));
+        let init_inv_hook_ref = init_inv_hook.clone();
 
         // Bind toy SetGameStage, SetAwesomeLevel, and InitializeInventory on Engine.WillowInventory.
         let bind_inv_fn = |vm: &mut Vm, name: &str, body: NativeFn| {
@@ -1293,13 +1394,17 @@ impl OffPoolFixture {
         bind_inv_fn(
             &mut vm,
             "InitializeInventory",
-            Rc::new(|c: &mut NativeCall<'_>| {
+            Rc::new(move |c: &mut NativeCall<'_>| {
                 let me = c.this.unwrap();
                 let (b, m, g, ctx) = (c.arg(0)?.clone(), c.arg(1)?.clone(), c.arg(2)?.clone(), c.arg(3)?.clone());
                 crate::hit::access::set(c.vm, me, "InitBalance", b)?;
                 crate::hit::access::set(c.vm, me, "InitMfr", m)?;
                 crate::hit::access::set(c.vm, me, "InitGrade", g)?;
                 crate::hit::access::set(c.vm, me, "InitContext", ctx)?;
+                let hook = init_inv_hook_ref.borrow().clone();
+                if let Some(f) = hook {
+                    return f(c);
+                }
                 Ok(Value::None)
             }),
         );
@@ -1422,6 +1527,8 @@ impl OffPoolFixture {
             dir,
             world_info,
             from_pool_fn,
+            drop_loot_fn,
+            ammo_mult_fn,
             init_data_sid,
             bal_entry_sid,
             mfr_entry_sid,
@@ -1439,8 +1546,12 @@ impl OffPoolFixture {
             no_ctx_cls,
             actor_ctx_cls,
             weapon_cls,
+            fail_post_begin_weapon_cls,
+            pickup_cls,
             non_inv_cls,
             pawn_cls,
+            drop_body,
+            init_inv_hook,
         }
     }
 
@@ -1702,18 +1813,28 @@ fn off_spawn_from_pool_evaluates_context_variance_and_spawns_willow_inventory() 
 
 #[test]
 fn off_observe_drop_emits_rows_for_zero_drop_and_nonzero_drop_kills_and_leaves_reference_unchanged() {
-    // 1. Off mode: non-lethal hit -> None; 0-drop death -> loot.* with pools_tried=0, items_dropped=0 (once only);
-    //    >=1-drop death -> loot.* with per-pool .returned/.items and items_dropped counting non-deleted droppable items.
+    use ow_object::heap::Origin;
+    use ow_vm::api::NativeCall;
+
+    // 1. Off mode: observation is scoped strictly to completed `WillowPawn.DropLootOnDeath` invocations and counts
+    //    only live (`!bDeleteMe`) `WillowPickup` actors whose `Inventory` points to each spawned item; unobserved
+    //    `chance`/`roll` serialize as `null` in JSON (not `0.0`).
     let mut fx = OffPoolFixture::new(ParityMode::Off);
     let (bal_ok, _) = fx.make_balance("Bal_Drop", fx.weapon_cls, false, 1, 50);
     let prob = fx.init_data(1.0, None, None, 1.0);
 
-    // Zero-drop kill pawn.
+    // Zero-drop kill pawn: `DropLootOnDeath` must actually complete before `observe_off_drop` emits anything.
     let p_zero = fx.alloc(fx.pawn_cls, "Pawn_ZeroDrop");
     crate::hit::access::set(&mut fx.vm, p_zero, "GameStageForSpawnedInventory", Value::Int(6)).unwrap();
-    assert!(observe_off_drop(&mut fx.vm, p_zero).unwrap().is_none(), "alive pawn emits no loot drop");
     crate::hit::access::set(&mut fx.vm, p_zero, "bIsDead", Value::Bool(true)).unwrap();
-    let d0 = observe_off_drop(&mut fx.vm, p_zero).unwrap().expect("0-drop kill emits LootDrop");
+    assert!(
+        observe_off_drop(&mut fx.vm, p_zero).unwrap().is_none(),
+        "dead pawn without completed DropLootOnDeath emits no loot drop"
+    );
+    fx.vm.call(fx.drop_loot_fn, Some(p_zero), vec![]).unwrap();
+    let d0 = observe_off_drop(&mut fx.vm, p_zero)
+        .unwrap()
+        .expect("completed 0-drop DropLootOnDeath emits LootDrop");
     let rows0 = loot_rows(&d0, "Baby.L6.1");
     assert_eq!(
         rows0,
@@ -1725,15 +1846,51 @@ fn off_observe_drop_emits_rows_for_zero_drop_and_nonzero_drop_kills_and_leaves_r
     );
     assert!(
         observe_off_drop(&mut fx.vm, p_zero).unwrap().is_none(),
-        "already-reported corpse does not duplicate loot.* rows"
+        "already-observed DropLootOnDeath does not duplicate loot.* rows"
     );
 
-    // Nonzero-drop kill pawn: pool spawns 2 droppable items and 1 non-droppable item (which DropLootOnDeath destroys).
+    // A pool call OUTSIDE `DropLootOnDeath` (even with `p_other` as ContextSource) must NEVER be observed as a drop.
+    let p_other = fx.alloc(fx.pawn_cls, "Pawn_OutsideDrop");
+    crate::hit::access::set(&mut fx.vm, p_other, "GameStageForSpawnedInventory", Value::Int(7)).unwrap();
+    let pool_outside = fx.make_pool(
+        "Pool_Outside",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), prob.clone(), true)],
+        true,
+    );
+    fx.vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool_outside)),
+                Value::Int(7),
+                Value::Int(0),
+                Value::Object(Some(p_other)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap();
+    assert!(
+        observe_off_drop(&mut fx.vm, p_other).unwrap().is_none(),
+        "pool call outside DropLootOnDeath must not be attributed to a death drop"
+    );
+
+    // Nonzero-drop kill pawn: inside `DropLootOnDeath`:
+    // - `Pool_Drop` spawns 2 droppable items -> real live `WillowPickup` actors created for both (dropped = true);
+    // - `Pool_NoPickup` spawns 1 surviving `bDropOnDeath = true` item with NO `WillowPickup` (dropped = false);
+    // - `Pool_NoDrop` spawns 1 `bDropOnDeath = false` item destroyed (`bDeleteMe = true`, dropped = false).
     let p_drop = fx.alloc(fx.pawn_cls, "Pawn_WithDrop");
     crate::hit::access::set(&mut fx.vm, p_drop, "GameStageForSpawnedInventory", Value::Int(7)).unwrap();
     let pool_drop = fx.make_pool(
         "Pool_Drop",
         fx.init_data(2.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), prob.clone(), true)],
+        true,
+    );
+    let pool_no_pickup = fx.make_pool(
+        "Pool_NoPickup",
+        fx.init_data(1.0, None, None, 1.0),
         vec![fx.pool_entry(None, Some(bal_ok), prob.clone(), true)],
         true,
     );
@@ -1743,50 +1900,86 @@ fn off_observe_drop_emits_rows_for_zero_drop_and_nonzero_drop_kills_and_leaves_r
         vec![fx.pool_entry(None, Some(bal_ok), prob, false)],
         true,
     );
-    fx.vm
-        .call(
-            fx.from_pool_fn,
+    let from_pool_fn = fx.from_pool_fn;
+    let pickup_cls = fx.pickup_cls;
+    *fx.drop_body.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let me = c.this.unwrap();
+        let drop_res = c.vm.call(
+            from_pool_fn,
             None,
             vec![
                 Value::Object(Some(pool_drop)),
                 Value::Int(7),
                 Value::Int(0),
-                Value::Object(Some(p_drop)),
+                Value::Object(Some(me)),
                 Value::array(vec![]),
             ],
-        )
-        .unwrap();
-    let nodrop_res = fx
-        .vm
-        .call(
-            fx.from_pool_fn,
+        )?;
+        for (idx, val) in items(&drop_res.outs[4]).into_iter().enumerate() {
+            let item = object_of(&val).unwrap();
+            let pickup = c
+                .vm
+                .space
+                .alloc(pickup_cls, &format!("WillowPickup_{idx}"), None, Origin::Runtime)?;
+            crate::hit::access::set(c.vm, pickup, "Inventory", Value::Object(Some(item)))?;
+        }
+        // Spawns a surviving droppable item without creating a WillowPickup for it.
+        c.vm.call(
+            from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool_no_pickup)),
+                Value::Int(7),
+                Value::Int(0),
+                Value::Object(Some(me)),
+                Value::array(vec![]),
+            ],
+        )?;
+        // Spawns a non-droppable item and destroys it.
+        let nodrop_res = c.vm.call(
+            from_pool_fn,
             None,
             vec![
                 Value::Object(Some(pool_nodrop)),
                 Value::Int(7),
                 Value::Int(0),
-                Value::Object(Some(p_drop)),
+                Value::Object(Some(me)),
                 Value::array(vec![]),
             ],
-        )
-        .unwrap();
-    let destroyed_item = object_of(&items(&nodrop_res.outs[4])[0]).unwrap();
-    crate::hit::access::set(&mut fx.vm, destroyed_item, "bDeleteMe", Value::Bool(true)).unwrap();
-    crate::hit::access::set(&mut fx.vm, p_drop, "bIsDead", Value::Bool(true)).unwrap();
+        )?;
+        let destroyed_item = object_of(&items(&nodrop_res.outs[4])[0]).unwrap();
+        crate::hit::access::set(c.vm, destroyed_item, "bDeleteMe", Value::Bool(true))?;
+        Ok(Value::None)
+    }));
+    fx.vm.call(fx.drop_loot_fn, Some(p_drop), vec![]).unwrap();
+    *fx.drop_body.borrow_mut() = None;
 
-    let d1 = observe_off_drop(&mut fx.vm, p_drop).unwrap().expect("drop kill emits LootDrop");
+    let d1 = observe_off_drop(&mut fx.vm, p_drop)
+        .unwrap()
+        .expect("completed DropLootOnDeath emits LootDrop");
+    assert_eq!(d1.pools.len(), 3);
+    assert!(d1.pools[0].items.iter().all(|i| i.dropped), "real WillowPickup items count as dropped");
+    assert!(!d1.pools[1].items[0].dropped, "surviving item without WillowPickup must NOT count as dropped");
+    assert!(!d1.pools[2].items[0].dropped, "destroyed non-droppable item must NOT count as dropped");
     let rows1 = loot_rows(&d1, "Baby.L7.1");
     assert_eq!(
         rows1,
         vec![
             ("loot.Baby.L7.1.Pool_Drop.returned".to_string(), 1.0),
             ("loot.Baby.L7.1.Pool_Drop.items".to_string(), 2.0),
+            ("loot.Baby.L7.1.Pool_NoPickup.returned".to_string(), 1.0),
+            ("loot.Baby.L7.1.Pool_NoPickup.items".to_string(), 1.0),
             ("loot.Baby.L7.1.Pool_NoDrop.returned".to_string(), 1.0),
             ("loot.Baby.L7.1.Pool_NoDrop.items".to_string(), 1.0),
             ("loot.Baby.L7.1.item_stage".to_string(), 7.0),
-            ("loot.Baby.L7.1.pools_tried".to_string(), 2.0),
+            ("loot.Baby.L7.1.pools_tried".to_string(), 3.0),
             ("loot.Baby.L7.1.items_dropped".to_string(), 2.0),
         ]
+    );
+    let json1 = loot_json(&d1);
+    assert!(
+        json1.contains("\"chance\":null,\"roll\":null"),
+        "Off JSON must emit null for unobserved chance/roll, not 0.0: {json1}"
     );
 
     // 2. Reference mode: observe_off_drop is always a no-op.
@@ -1856,5 +2049,785 @@ fn off_spawn_from_pool_rolls_back_earlier_picks_when_later_pick_fails() {
     assert!(
         observe_off_drop(&mut fx.vm, pawn).unwrap().is_none(),
         "rolled-back call must not record an OffPoolCall"
+    );
+}
+
+#[test]
+fn off_spawn_from_pool_cleans_up_actor_when_spawn_fails_after_insertion() {
+    // HIGH 2: `actors::spawn` can fail in `after_insertion` (e.g. `PostBeginPlay`) AFTER pushing the new actor onto
+    // `Actors.list`; `spawn_one_pool_off` must destroy the inserted actor before returning the error, and because
+    // writes/draws occurred, `NotYet` carries `after_partial_writes`.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    ow_world::actors::actors_of(&fx.vm).unwrap().borrow_mut().begin_play();
+
+    let (bal_fail, _) = fx.make_balance("Bal_FailPostBegin", fx.fail_post_begin_weapon_cls, false, 1, 50);
+    let pool = fx.make_pool(
+        "Pool_FailPostBegin",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_fail), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_FailPostBegin");
+
+    let live_weapons = |vm: &mut Vm| -> Vec<ObjRef> {
+        let all: Vec<ObjRef> = vm.space.heap.live(&vm.space.classes, fx.weapon_cls).collect();
+        all.into_iter()
+            .filter(|&o| !flag(vm, o, "bDeleteMe").unwrap_or(false))
+            .collect()
+    };
+    assert!(live_weapons(&mut fx.vm).is_empty());
+
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead
+                    && n.what.contains("stopped after partial writes")
+                    && !n.what.contains("cleanup also failed")
+        ),
+        "expected NotRead with partial-writes prefix and clean rollback, got {err:?}"
+    );
+    assert!(
+        live_weapons(&mut fx.vm).is_empty(),
+        "actor inserted by actors::spawn before PostBeginPlay failed must be destroyed on rollback"
+    );
+}
+
+#[test]
+fn off_spawn_from_pool_counters_preflight_and_late_out_write_failure() {
+    use ow_attr::registry::AttributeSystem;
+    use ow_balance::types::{
+        AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount,
+    };
+    use ow_core::ObjectPath;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::NativeCall;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Part A (MED 3): real UnrealScript callers with aliased out-parameters:
+    // 1. Preflight `check_out` failure on non-array `Int` out target -> 0 RNG draws, 0 spawns.
+    // 2. Late `set_out` failure on `Array<WillowPickup>` out target (passes empty `check_out`, fails writing spawned
+    //    `WillowWeapon`) -> spawned actor rolled back, 0 live weapons, nothing recorded in `LootState`.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-loot-script-out-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        t.class("Object", 0);
+        t.build()
+    };
+    let engine_pkg = {
+        const NATIVE_FN: u32 = 0x1 | 0x2 | 0x400;
+        let mut t = ScriptToy::new(&[
+            "Bool", "Byte", "Int", "Float", "Name", "Object", "Array", "Struct",
+        ]);
+        let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
+        let add_struct = |t: &mut ScriptToy, owner: i32, name: &str| {
+            let mut e = ow_package::testkit::Export::new(t.import("ScriptStruct"), name, vec![0u8; 16]);
+            e.outer = owner;
+            t.p.add_export_with(e)
+        };
+        let add_array = |t: &mut ScriptToy, owner: i32, name: &str, elem_type: i32| {
+            let array_ref = t.p.next_export() + 1;
+            let inner = t.prop("Object", array_ref, name, 0, elem_type);
+            let arr = t.prop("Array", owner, name, 0, inner);
+            assert_eq!(arr, array_ref);
+            arr
+        };
+        let actor = t.class("Actor", obj);
+        let vec_s = add_struct(&mut t, actor, "Vector");
+        t.prop("Float", vec_s, "X", 0, 0);
+        t.prop("Float", vec_s, "Y", 0, 0);
+        t.prop("Float", vec_s, "Z", 0, 0);
+        let rot_s = add_struct(&mut t, actor, "Rotator");
+        t.prop("Int", rot_s, "Pitch", 0, 0);
+        t.prop("Int", rot_s, "Yaw", 0, 0);
+        t.prop("Int", rot_s, "Roll", 0, 0);
+        for b in [
+            "bStatic", "bNoDelete", "bDeleteMe", "bPendingDelete", "bBlockActors",
+            "bCollideActors", "bCollideWorld", "bCollideWhenPlacing", "bNoEncroachCheck",
+            "bShouldBaseAtStartup", "bNetTemporary", "bTearOff", "bNetDirty",
+        ] {
+            t.prop("Bool", actor, b, 0, 0);
+        }
+        for by in ["Role", "RemoteRole", "Physics"] {
+            t.prop("Byte", actor, by, 0, 0);
+        }
+        t.prop("Float", actor, "CreationTime", 0, 0);
+        for o in ["WorldInfo", "Owner", "Instigator", "Base"] {
+            t.prop("Object", actor, o, 0, obj);
+        }
+        t.prop("Struct", actor, "Location", 0, vec_s);
+        t.prop("Struct", actor, "Rotation", 0, rot_s);
+        for a in ["Attached", "Components", "AllComponents", "Touching", "GeneratedEvents"] {
+            add_array(&mut t, actor, a, obj);
+        }
+        let inv = t.class("WillowInventory", actor);
+        t.prop("Name", inv, "SourceDefinitionName", 0, 0);
+        t.prop("Bool", inv, "bDropOnDeath", 0, 0);
+        t.prop("Bool", inv, "bShopsHaveInfiniteQuantity", 0, 0);
+        t.prop("Int", inv, "GameStage", 0, 0);
+        t.prop("Int", inv, "AwesomeLevel", 0, 0);
+        t.prop("Int", inv, "ExpLevel", 0, 0);
+        t.function(inv, "SetGameStage", &[Param::new("Int", "Stage")], None, &[], &FunctionSpec::new(NATIVE_FN, "SetGameStage"), |_| None);
+        t.function(inv, "SetAwesomeLevel", &[Param::new("Int", "Level")], None, &[], &FunctionSpec::new(NATIVE_FN, "SetAwesomeLevel"), |_| None);
+        t.function(
+            inv,
+            "InitializeInventory",
+            &[
+                Param { type_ref: obj, ..Param::new("Object", "Bal") },
+                Param { type_ref: obj, ..Param::new("Object", "Mfr") },
+                Param::new("Int", "Grade"),
+                Param { type_ref: obj, ..Param::new("Object", "Ctx") },
+            ],
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE_FN, "InitializeInventory"),
+            |_| None,
+        );
+        let mut empty = ow_package::testkit::ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        t.p.add_export(actor, "Default__Actor", empty.clone());
+        t.p.add_export(inv, "Default__WillowInventory", empty);
+        t.build()
+    };
+    let wg_pkg = {
+        const NATIVE_FN: u32 = 0x1 | 0x2 | 0x400;
+        const SCRIPT_FN: u32 = 0x1 | 0x2 | 0x20000;
+        const OUT_PARAM: u64 = 0x80 | 0x100;
+        let mut t = ScriptToy::new(&["Bool", "Int", "Float", "Object", "Array"]);
+        let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let inv = t.p.add_import("Core", "Class", eng, "WillowInventory");
+        let weapon = t.class("WillowWeapon", inv);
+        let pickup = t.class("WillowPickup", actor);
+        let item_pool = t.class("ItemPool", obj);
+        let arr_inner = t.prop("Object", item_pool, "SpawnedInventory_Inner", 0, obj);
+        let from_pool = t.function(
+            item_pool,
+            "SpawnBalancedInventoryFromPool",
+            &[
+                Param { type_ref: obj, ..Param::new("Object", "Definition") },
+                Param::new("Int", "GameStage"),
+                Param::new("Int", "AwesomeLevel"),
+                Param { type_ref: obj, ..Param::new("Object", "ContextSource") },
+                Param {
+                    flags: OUT_PARAM,
+                    type_ref: arr_inner,
+                    ..Param::new("Array", "SpawnedInventory")
+                },
+            ],
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE_FN, "SpawnBalancedInventoryFromPool"),
+            |_| None,
+        );
+        let caller = t.class("ToyOutCaller", actor);
+        let bad_int = t.prop("Int", caller, "BadOutInt", 0, 0);
+        let arr_ref = t.p.next_export() + 1;
+        let inner = t.prop("Object", arr_ref, "OutPickups", 0, pickup);
+        let out_pickups = t.prop("Array", caller, "OutPickups", 0, inner);
+        assert_eq!(out_pickups, arr_ref);
+        t.function(
+            caller,
+            "CallPreflightBad",
+            &[Param { type_ref: obj, ..Param::new("Object", "Pool") }],
+            None,
+            &[],
+            &FunctionSpec::new(SCRIPT_FN, "CallPreflightBad"),
+            |f| {
+                let mut a = Asm::new();
+                a.stmt().class_context(item_pool, |a| {
+                    a.final_function(from_pool.function, |a| {
+                        a.local(f.get("Pool"));
+                        a.int_const(6);
+                        a.int_const(0);
+                        a.self_();
+                        a.instance(bad_int);
+                    });
+                });
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        t.function(
+            caller,
+            "CallLateWrongElem",
+            &[Param { type_ref: obj, ..Param::new("Object", "Pool") }],
+            None,
+            &[],
+            &FunctionSpec::new(SCRIPT_FN, "CallLateWrongElem"),
+            |f| {
+                let mut a = Asm::new();
+                a.stmt().class_context(item_pool, |a| {
+                    a.final_function(from_pool.function, |a| {
+                        a.local(f.get("Pool"));
+                        a.int_const(6);
+                        a.int_const(0);
+                        a.self_();
+                        a.instance(out_pickups);
+                    });
+                });
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        let mut empty = ow_package::testkit::ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        t.p.add_export(weapon, "Default__WillowWeapon", empty.clone());
+        t.p.add_export(pickup, "Default__WillowPickup", empty.clone());
+        t.p.add_export(caller, "Default__ToyOutCaller", empty);
+        t.build()
+    };
+    let files: [(&str, &[u8]); 3] = [
+        ("Core.upk", core.as_slice()),
+        ("Engine.upk", engine_pkg.as_slice()),
+        ("WillowGame.upk", wg_pkg.as_slice()),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let attrs = AttributeSystem::standard().unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), ParityMode::Off);
+    let core_obj = vm.find_class("Core.Object").unwrap();
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+    let obj_k = PropKind::Object { class: core_obj };
+    let cls_k = PropKind::Class { meta: core_obj };
+    let init_data_sid = {
+        let fields = vec![
+            d(&mut vm, "BaseValueConstant", PropKind::Float),
+            d(&mut vm, "BaseValueAttribute", obj_k.clone()),
+            d(&mut vm, "InitializationDefinition", obj_k.clone()),
+            d(&mut vm, "BaseValueScaleConstant", PropKind::Float),
+        ];
+        vm.space
+            .classes
+            .define_struct("Engine.AttributeInitializationDefinition.AttributeInitializationData", None, fields)
+            .unwrap()
+    };
+    let bal_entry_sid = {
+        let fields = vec![
+            d(&mut vm, "ItmPoolDefinition", obj_k.clone()),
+            d(&mut vm, "InvBalanceDefinition", obj_k.clone()),
+            d(&mut vm, "Probability", PropKind::Struct(init_data_sid)),
+            d(&mut vm, "bDropOnDeath", PropKind::Bool),
+        ];
+        vm.space.classes.define_struct("WillowGame.BalancedInventoryData", None, fields).unwrap()
+    };
+    let stage_win_sid = {
+        let fields = vec![d(&mut vm, "MinGameStage", PropKind::Int), d(&mut vm, "MaxGameStage", PropKind::Int)];
+        vm.space.classes.define_struct("WillowGame.StageWindow", None, fields).unwrap()
+    };
+    let grade_mod_sid = {
+        let fields = vec![d(&mut vm, "ExpLevel", PropKind::Int), d(&mut vm, "CustomInventoryDefinition", obj_k.clone())];
+        vm.space.classes.define_struct("WillowGame.GradeModifiers", None, fields).unwrap()
+    };
+    let grade_entry_sid = {
+        let fields = vec![
+            d(&mut vm, "GameStageRequirement", PropKind::Struct(stage_win_sid)),
+            d(&mut vm, "MinSpawnProbabilityModifier", PropKind::Struct(init_data_sid)),
+            d(&mut vm, "MaxSpawnProbabilityModifier", PropKind::Struct(init_data_sid)),
+            d(&mut vm, "GradeModifiers", PropKind::Struct(grade_mod_sid)),
+        ];
+        vm.space.classes.define_struct("WillowGame.GradeEntry", None, fields).unwrap()
+    };
+    let mfr_entry_sid = {
+        let fields = vec![
+            d(&mut vm, "Manufacturer", obj_k.clone()),
+            d(&mut vm, "Grades", PropKind::Array(Box::new(PropKind::Struct(grade_entry_sid)))),
+        ];
+        vm.space.classes.define_struct("WillowGame.MfrEntry", None, fields).unwrap()
+    };
+    let def_cls = |vm: &mut Vm, path: &str, base: ClassId, props: &[(&str, PropKind)]| {
+        let decls: Vec<_> = props.iter().map(|(n, k)| d(vm, n, k.clone())).collect();
+        vm.space.classes.define(path, Some(base), decls).unwrap()
+    };
+    let pool_cls = def_cls(
+        &mut vm,
+        "WillowGame.ItemPoolDefinition",
+        core_obj,
+        &[
+            ("BalancedItems", PropKind::Array(Box::new(PropKind::Struct(bal_entry_sid)))),
+            ("Quantity", PropKind::Struct(init_data_sid)),
+            ("bSupportsGameStageVariance", PropKind::Bool),
+            ("bEligibleForUncommonWeightMultiplier", PropKind::Bool),
+            ("bShopsHaveInfiniteQuantity", PropKind::Bool),
+        ],
+    );
+    let bal_cls = def_cls(
+        &mut vm,
+        "WillowGame.InventoryBalanceDefinition",
+        core_obj,
+        &[
+            ("InventoryDefinition", obj_k.clone()),
+            ("Manufacturers", PropKind::Array(Box::new(PropKind::Struct(mfr_entry_sid)))),
+            ("bInterpolateExpLevel", PropKind::Bool),
+            ("BaseDefinition", obj_k.clone()),
+        ],
+    );
+    let inv_def_cls = def_cls(
+        &mut vm,
+        "WillowGame.InventoryDefinition",
+        core_obj,
+        &[
+            ("InventoryClass", cls_k),
+            ("bShopsHaveInfiniteQuantity", PropKind::Bool),
+        ],
+    );
+    let mfr_cls = def_cls(&mut vm, "WillowGame.ManufacturerDefinition", core_obj, &[]);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let wi_cls = def_cls(
+        &mut vm,
+        "Engine.WorldInfo",
+        actor_cls,
+        &[("NetMode", PropKind::Byte { enum_: None })],
+    );
+    let weapon_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let caller_cls = vm.find_class("WillowGame.ToyOutCaller").unwrap();
+    for name in ["SetGameStage", "SetAwesomeLevel", "InitializeInventory"] {
+        let id = vm.find_function(&format!("Engine.WillowInventory.{name}")).unwrap();
+        vm.register_native_for(
+            id,
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                if name == "SetGameStage" {
+                    crate::hit::access::set(c.vm, c.this.unwrap(), "Role", Value::Byte(3))?;
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    }
+    let snap = BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::new(0).unwrap(),
+        PlayerCount::SINGLE,
+        ExpLevel::new(8),
+        GameStage(6),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::NONE,
+    )
+    .unwrap();
+    vm.add_service(BalanceState::new(snap)).unwrap();
+    let actors = vm.add_service(ow_world::actors::Actors::new(actor_cls)).unwrap();
+    let wi = vm.space.alloc(wi_cls, "WorldInfo_0", None, Origin::Runtime).unwrap();
+    crate::hit::access::set(&mut vm, wi, "Role", Value::Byte(3)).unwrap();
+    crate::hit::access::set(&mut vm, wi, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    actors.borrow_mut().place_world_info(wi).unwrap();
+    vm.add_service(crate::hit::CombatState::default()).unwrap();
+    enable(&mut vm).unwrap();
+
+    let init_one = Value::structure(init_data_sid, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    let def = vm.space.alloc(inv_def_cls, "Def_0", None, Origin::Runtime).unwrap();
+    crate::hit::access::set(&mut vm, def, "InventoryClass", Value::Class(Some(weapon_cls))).unwrap();
+    let mfr = vm.space.alloc(mfr_cls, "Mfr_0", None, Origin::Runtime).unwrap();
+    let grade = Value::structure(
+        grade_entry_sid,
+        vec![
+            Value::structure(stage_win_sid, vec![Value::Int(1), Value::Int(50)]),
+            init_one.clone(),
+            init_one.clone(),
+            Value::structure(grade_mod_sid, vec![Value::Int(1), Value::Object(None)]),
+        ],
+    );
+    let mfr_entry = Value::structure(mfr_entry_sid, vec![Value::Object(Some(mfr)), Value::array(vec![grade])]);
+    let bal = vm.space.alloc(bal_cls, "Bal_0", None, Origin::Runtime).unwrap();
+    crate::hit::access::set(&mut vm, bal, "InventoryDefinition", Value::Object(Some(def))).unwrap();
+    crate::hit::access::set(&mut vm, bal, "Manufacturers", Value::array(vec![mfr_entry])).unwrap();
+    crate::hit::access::set(&mut vm, bal, "bInterpolateExpLevel", Value::Bool(true)).unwrap();
+    let entry = Value::structure(bal_entry_sid, vec![Value::Object(None), Value::Object(Some(bal)), init_one.clone(), Value::Bool(true)]);
+    let pool = vm.space.alloc(pool_cls, "Pool_Out", None, Origin::Runtime).unwrap();
+    crate::hit::access::set(&mut vm, pool, "Quantity", init_one).unwrap();
+    crate::hit::access::set(&mut vm, pool, "BalancedItems", Value::array(vec![entry])).unwrap();
+    let caller = vm.space.alloc(caller_cls, "Caller_0", None, Origin::Runtime).unwrap();
+
+    let live_weapons = |vm: &mut Vm| -> Vec<ObjRef> {
+        let all: Vec<ObjRef> = vm.space.heap.live(&vm.space.classes, weapon_cls).collect();
+        all.into_iter()
+            .filter(|&o| !flag(vm, o, "bDeleteMe").unwrap_or(false))
+            .collect()
+    };
+
+    // 1. Preflight `check_out` failure: Int out destination fails BEFORE any RNG draw or spawn.
+    let f_bad = vm.find_function("WillowGame.ToyOutCaller.CallPreflightBad").unwrap();
+    let draws_before = vm.rng.crt(OFF_STREAM).draws();
+    let err_pre = vm.call(f_bad, Some(caller), vec![Value::Object(Some(pool))]).unwrap_err();
+    assert!(matches!(err_pre, VmError::Heap(_) | VmError::Script { .. }), "{err_pre:?}");
+    assert_eq!(vm.rng.crt(OFF_STREAM).draws(), draws_before, "preflight failure draws 0 RNG");
+    assert!(live_weapons(&mut vm).is_empty(), "preflight failure spawns 0 actors");
+
+    // 2. Late `set_out` failure: `Array<WillowPickup>` accepts empty `check_out`, fails writing `WillowWeapon` ->
+    //    spawned weapon is rolled back and destroyed.
+    let f_late = vm.find_function("WillowGame.ToyOutCaller.CallLateWrongElem").unwrap();
+    let err_late = vm.call(f_late, Some(caller), vec![Value::Object(Some(pool))]).unwrap_err();
+    assert!(matches!(err_late, VmError::Heap(_) | VmError::Script { .. }), "{err_late:?}");
+    assert!(live_weapons(&mut vm).is_empty(), "late set_out failure must destroy spawned WillowWeapon");
+    let _ = ObjectPath::parse("WillowGame.ItemPool");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Part B (MED 3): preserve typed `VmError::NotYet` (never flatten into `VmError::Script`) when cleanup also fails,
+    // AND apply `after_partial_writes` via `Counters` when writes/draws occurred.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_ok, _) = fx.make_balance("Bal_CleanupNotYet", fx.weapon_cls, false, 1, 50);
+    let pool_ny = fx.make_pool(
+        "Pool_CleanupNotYet",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_CleanupNotYet");
+    // Make `InitializeInventory` set `Role = 0` (so `actors::destroy` refuses cleanup) and return `NotYet::NotRead`.
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(|c: &mut NativeCall<'_>| {
+        crate::hit::access::set(c.vm, c.this.unwrap(), "Role", Value::Byte(0))?;
+        Err(NotYet::not_read("InitializeInventory synthetic NotRead", RECORD).into())
+    }));
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool_ny)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
+    assert!(
+        matches!(
+            err,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead
+                    && n.what.contains("cleanup also failed")
+                    && n.what.contains("stopped after partial writes")
+        ),
+        "cleanup failure must preserve typed NotYet + partial-writes prefix, got {err:?}"
+    );
+}
+
+#[test]
+fn off_ammo_drops_per_player_multiplier_pt1_pt2_pt3_and_reference_unbound() {
+    use ow_balance::types::{
+        AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount,
+    };
+
+    // MED 4: Off binds `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` -> 1.0 in PT1/PT2, typed NotRead
+    // in PT3 (UVHM); Reference leaves it unbound.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_AmmoMult");
+    let call_mult = |vm: &mut Vm, f| {
+        vm.call(f, None, vec![Value::Object(Some(pawn)), Value::Int(6)])
+    };
+
+    // PT1 (Normal) -> 1.0
+    assert_eq!(call_mult(&mut fx.vm, fx.ammo_mult_fn).unwrap().ret, Value::Float(1.0));
+
+    // PT2 (TVHM) -> 1.0
+    {
+        let bs = fx.vm.service::<BalanceState>().unwrap();
+        bs.borrow_mut().snapshot = BalanceSnapshot::new(
+            Playthrough::TVHM,
+            OpLevel::new(0).unwrap(),
+            PlayerCount::SINGLE,
+            ExpLevel::new(35),
+            GameStage(35),
+            AwesomeLevel::new(0),
+            LevelCapUpgrades::NONE,
+        )
+        .unwrap();
+    }
+    assert_eq!(call_mult(&mut fx.vm, fx.ammo_mult_fn).unwrap().ret, Value::Float(1.0));
+
+    // PT3 (UVHM) -> typed NotRead
+    {
+        let bs = fx.vm.service::<BalanceState>().unwrap();
+        bs.borrow_mut().snapshot = BalanceSnapshot::new(
+            Playthrough::UVHM,
+            OpLevel::new(0).unwrap(),
+            PlayerCount::SINGLE,
+            ExpLevel::new(60),
+            GameStage(60),
+            AwesomeLevel::new(0),
+            LevelCapUpgrades::ALL,
+        )
+        .unwrap();
+    }
+    let err = call_mult(&mut fx.vm, fx.ammo_mult_fn).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+
+    // Reference mode leaves it unbound.
+    let fx_ref = OffPoolFixture::new(ParityMode::Reference);
+    assert!(!fx_ref.vm.is_bound(fx_ref.ammo_mult_fn), "Reference must not bind GetAmmoDropsPerPlayerMultiplier");
+}
+
+#[test]
+fn off_spawn_from_pool_single_precision_multiply_before_divide_boundary() {
+    // MED 5: `total * f32::from(rand) / 32_767.0` vs `total * (f32::from(rand) / 32_767.0)` 1-ULP boundary:
+    // At seed = 0 (rand = 38) with total = 1.7f32, w1 = (1.7f32 * 38.0) / 32_767.0 and w2 = 1.7f32 - w1:
+    // - multiply-before-divide yields r == w1 -> picks candidate 0 (`bal_first`),
+    // - divide-before-multiply yields r > w1 -> would wrongly pick candidate 1 (`bal_second`).
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_first, _) = fx.make_balance("Bal_BoundaryFirst", fx.weapon_cls, false, 1, 50);
+    let (bal_second, _) = fx.make_balance("Bal_BoundarySecond", fx.weapon_cls, false, 1, 50);
+    let total = 1.7_f32;
+    let w1 = (total * 38.0_f32) / 32_767.0_f32;
+    let w2 = total - w1;
+    assert_eq!(w1 + w2, total);
+    assert!(total * (38.0_f32 / 32_767.0_f32) > w1, "boundary must separate the two evaluation orders");
+
+    *fx.vm.rng.crt(OFF_STREAM) = CrtRand::new(0);
+    let e0 = fx.pool_entry(None, Some(bal_first), fx.init_data(w1, None, None, 1.0), true);
+    let e1 = fx.pool_entry(None, Some(bal_second), fx.init_data(w2, None, None, 1.0), true);
+    let pool = fx.make_pool("Pool_Boundary", fx.init_data(1.0, None, None, 1.0), vec![e0, e1], true);
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_Boundary");
+
+    let res = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res.ret, Value::Bool(true));
+    let item = object_of(&items(&res.outs[4])[0]).unwrap();
+    assert_eq!(
+        get(&mut fx.vm, item, "InitBalance").unwrap(),
+        Some(Value::Object(Some(bal_first))),
+        "multiply-before-divide must pick candidate 0 at exact single-precision boundary"
+    );
+}
+
+#[test]
+fn off_spawn_from_pool_root_bounds_once_and_candidate_order() {
+    // MED 6:
+    // 1. An unusable entry (neither non-empty pool nor balance) must be skipped WITHOUT evaluating `Probability`.
+    // 2. `bEligibleForUncommonWeightMultiplier` + `Weight_2_Uncommon` on a nested pool must refuse with `NotRead`
+    //    BEFORE evaluating `Probability` (so a broken `Probability.BaseValueAttribute` does not mask the `NotRead`).
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_Order");
+    let (bal_ok, _) = fx.make_balance("Bal_OrderOk", fx.weapon_cls, false, 1, 50);
+
+    // Broken attribute (no resolvers -> evaluation errors if ever evaluated).
+    let broken_attr = fx.alloc(fx.attr_cls, "BrokenAttr");
+    let bad_prob = fx.init_data(0.0, Some(broken_attr), None, 1.0);
+
+    // 1. Unusable entry with broken `Probability` is ignored before evaluating `Probability`.
+    let empty_nested = fx.make_pool("Pool_EmptyNested", fx.init_data(1.0, None, None, 1.0), vec![], true);
+    let skipped_entry = fx.pool_entry(Some(empty_nested), None, bad_prob.clone(), true);
+    let ok_entry = fx.pool_entry(None, Some(bal_ok), fx.init_data(1.0, None, None, 1.0), true);
+    let pool_skip = fx.make_pool(
+        "Pool_SkipUnusable",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![skipped_entry, ok_entry],
+        true,
+    );
+    let res = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool_skip)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res.ret, Value::Bool(true));
+    assert_eq!(items(&res.outs[4]).len(), 1);
+
+    // 2. `bEligibleForUncommonWeightMultiplier` + `Weight_2_Uncommon` refuses BEFORE evaluating `Probability`.
+    let w2 = fx.alloc(fx.init_def_cls, "Weight_2_Uncommon");
+    let inner_ok = fx.make_pool(
+        "Pool_InnerUncommonOrder",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let unc_entry = fx.pool_entry(Some(inner_ok), None, fx.init_data(0.0, Some(broken_attr), Some(w2), 1.0), true);
+    let unc_pool = fx.make_pool("Pool_UncommonOrder", fx.init_data(1.0, None, None, 1.0), vec![unc_entry], true);
+    crate::hit::access::set(&mut fx.vm, unc_pool, "bEligibleForUncommonWeightMultiplier", Value::Bool(true)).unwrap();
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(unc_pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "Weight_2_Uncommon refusal must happen before Probability evaluation, got {err:?}"
+    );
+}
+
+#[test]
+fn off_spawn_from_pool_refuses_quantity_above_10000_before_loop() {
+    // MED 7: `Quantity > MAX_OFF_QUANTITY (10_000)` is refused before entering the pick loop (0 RNG draws, 0 spawns).
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_ok, _) = fx.make_balance("Bal_TooMany", fx.weapon_cls, false, 1, 50);
+    let pool = fx.make_pool(
+        "Pool_TooMany",
+        fx.init_data(10_001.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_TooMany");
+    let before = fx.vm.rng.crt(OFF_STREAM).draws();
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected bound error, got {err:?}");
+    assert_eq!(fx.vm.rng.crt(OFF_STREAM).draws(), before, "0 RNG draws when Quantity exceeds bound");
+}
+
+#[test]
+fn off_spawn_from_pool_uvhm_incomplete_packs_not_read_and_level_above_63() {
+    use ow_balance::types::{
+        AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount,
+    };
+    use ow_vm::api::NativeCall;
+
+    // MED 8: UVHM with incomplete level-cap packs preserves `BalanceError::NotYet` as typed `VmError::NotYet(NotRead)`
+    // (never flattened into `VmError::Script`).
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_uvhm, _) = fx.make_balance("Bal_Uvhm", fx.weapon_cls, false, 1, 90);
+    let pool = fx.make_pool(
+        "Pool_Uvhm",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_uvhm), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_Uvhm");
+    crate::hit::access::set(&mut fx.vm, pawn, "GameStageForSpawnedInventory", Value::Int(72)).unwrap();
+
+    {
+        let bs = fx.vm.service::<BalanceState>().unwrap();
+        bs.borrow_mut().snapshot = BalanceSnapshot::new(
+            Playthrough::UVHM,
+            OpLevel::new(0).unwrap(),
+            PlayerCount::SINGLE,
+            ExpLevel::new(72),
+            GameStage(72),
+            AwesomeLevel::new(0),
+            LevelCapUpgrades::NONE,
+        )
+        .unwrap();
+    }
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(72),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "UVHM incomplete packs must stay typed NotRead, got {err:?}"
+    );
+
+    // LOW 9: UVHM with all packs at stage 72 -> actual item level is NOT clamped to 63, and if `InitializeInventory`
+    // sets `ExpLevel = 75`, `LootItem.level` reads `75` directly from the initialized item.
+    {
+        let bs = fx.vm.service::<BalanceState>().unwrap();
+        bs.borrow_mut().snapshot = BalanceSnapshot::new(
+            Playthrough::UVHM,
+            OpLevel::new(0).unwrap(),
+            PlayerCount::SINGLE,
+            ExpLevel::new(72),
+            GameStage(72),
+            AwesomeLevel::new(0),
+            LevelCapUpgrades::ALL,
+        )
+        .unwrap();
+    }
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(|c: &mut NativeCall<'_>| {
+        crate::hit::access::set(c.vm, c.this.unwrap(), "ExpLevel", Value::Int(75))?;
+        Ok(Value::None)
+    }));
+    let from_pool_fn = fx.from_pool_fn;
+    *fx.drop_body.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let me = c.this.unwrap();
+        c.vm.call(
+            from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(72),
+                Value::Int(0),
+                Value::Object(Some(me)),
+                Value::array(vec![]),
+            ],
+        )?;
+        Ok(Value::None)
+    }));
+    fx.vm.call(fx.drop_loot_fn, Some(pawn), vec![]).unwrap();
+    *fx.drop_body.borrow_mut() = None;
+    *fx.init_inv_hook.borrow_mut() = None;
+
+    let drop = observe_off_drop(&mut fx.vm, pawn).unwrap().unwrap();
+    assert_eq!(
+        drop.pools[0].items[0].level, 75,
+        "LootItem.level must read actual initialized ExpLevel without the Reference 63 cap"
     );
 }

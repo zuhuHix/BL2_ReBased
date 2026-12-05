@@ -24,20 +24,33 @@ from `docs/verification/NATIVE_LOOT.md` and `docs/verification/NATIVE_L5_LOOT_TO
   - `Default__WillowInventory` (`Engine.upk`): `SourceDefinitionName`, `SourceResponsibleName`, `bDropOnDeath = false`,
     `bShopsHaveInfiniteQuantity = false`, `GameStage = 0`, `AwesomeLevel = 0`.
 - **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged; every rule UNVERIFIED in game):**
-  - `crates/ow-combat/src/loot.rs` (`spawn_from_pool_native`, Off only): implements `NATIVE_LOOT.md` steps 1–5 with
+  - `crates/ow-combat/src/loot.rs` (`spawn_from_pool_native`, Off only; original `ParityMode::Reference` body preserved
+    verbatim): implements `NATIVE_LOOT.md` steps 1–5 with `ow_world::pools::Counters` + `after_counted_writes`,
     `ContextSource` attribute evaluation (`ow-attr`), world `BalanceState` item stage cap
-    (`ow_balance::cap::item_stage_cap`), cycle-guarded pool gate with zero draws on gate failure,
-    `GameStageVarianceFormula` adjustment clamped to pool min/max only on the variance path when
-    `bSupportsGameStageVariance` is true, honest `NotYet::NotRead` if `bEligibleForUncommonWeightMultiplier` meets
-    `Weight_2_Uncommon` (whose PT1/PT2 multipliers are unread), `CrtStream::LootPool` draws, real
-    `Engine.WillowInventory` actor spawns (`ow_inventory::spawn::resolve_objects` + `ow_world::actors::spawn`,
-    `SourceDefinitionName`, `SetGameStage`, `SetAwesomeLevel`, `InitializeInventory`, `bDropOnDeath`,
-    `bShopsHaveInfiniteQuantity`), rollback destroy on failure, and `LootState` call observation.
-  - `crates/ow-combat/src/loot.rs` (`observe_off_drop`) & `crates/ow-combat/src/run.rs` (`loot_after`, Off only):
-    builds a `LootDrop` from `pawn.GameStageForSpawnedInventory` + drained Off `SpawnBalancedInventoryFromPool` calls
-    for `pawn` (checking each spawned actor's `bDeleteMe` and `is_dropped`) so `loot.<key>.*` rows are emitted honestly
-    for both 0-drop and >=1-drop kills without overriding `WillowPawn.DropLootOnDeath`.
+    (`ow_balance::cap::item_stage_cap`, preserving `BalanceError::NotYet` as typed `VmError::NotYet`), the 10,000-pick
+    quantity bound checked before entering the loop, single evaluation of root stage bounds reused for both gate
+    admission and variance clamping, cycle-guarded pool gate with zero draws on gate failure, candidate target
+    classification and `bEligibleForUncommonWeightMultiplier` / `Weight_2_Uncommon` check before evaluating
+    `Probability`, `GameStageVarianceFormula` adjustment clamped to pool min/max only on the variance path when
+    `bSupportsGameStageVariance` is true, `CrtStream::LootPool` draws with `total * rand / 32_767.0` single-precision
+    order, real `Engine.WillowInventory` actor spawns (`ow_inventory::spawn::resolve_objects` +
+    `ow_world::actors::spawn`, `SourceDefinitionName`, `SetGameStage`, `SetAwesomeLevel`, `InitializeInventory`,
+    `bDropOnDeath`, `bShopsHaveInfiniteQuantity`), actual initialized item level (without the Reference 63 cap), full
+    rollback destroy on spawn-after-insertion / initialization / multi-pick / `set_out` failure (preserving typed
+    `NotYet` if cleanup also fails), and `LootState` borrow pre-check before `set_out`.
+  - `crates/ow-combat/src/loot.rs` (`ammo_drops_multiplier_native`, Off only): binds
+    `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` for `DropLootOnDeath`'s `AmmoDrops_PerPlayer` branch
+    (`1.0` for playthroughs 1–2, typed `NotRead` from playthrough 3, `LayerAbsent` without `BalanceState`, load-free
+    and write-free; `ParityMode::Reference` unchanged).
+  - `crates/ow-combat/src/loot.rs` (`drop_loot_off_wrap`, `observe_off_drop`, `loot_json`) & `crates/ow-combat/src/run.rs`
+    (`loot_after`, Off only): wraps installed `WillowPawn.DropLootOnDeath` via `vm.wrap_script` (never overriding
+    script execution) so `observe_off_drop` records exclusively completed `DropLootOnDeath` invocations on `pawn`,
+    counts dropped items strictly from live (`!bDeleteMe`) `WillowGame.WillowPickup` actors whose `Inventory` points to
+    each spawned item, and emits `null` for unobserved `chance`/`roll` in Off JSON (Reference JSON unchanged).
   - Synthetic unit tests added in `crates/ow-combat/src/loot/tests.rs` covering Off `SpawnBalancedInventoryFromPool`,
-    Off `observe_off_drop` (0-drop and >=1-drop kills), and `ParityMode::Reference` unchanged.
+    `GetAmmoDropsPerPlayerMultiplier`, `DropLootOnDeath`-scoped `observe_off_drop` with real `WillowPickup` actors,
+    rollback on post-insertion spawn / multi-pick / late out-write failure, `Counters` `after_partial_writes`,
+    single-precision draw boundary, stage-bound single evaluation & candidate pre-classification, 10,000-pick quantity
+    bound, UVHM incomplete-pack `NotRead` & level > 63, and `ParityMode::Reference` unchanged.
 - **Verification status:** every Off loot rule remains **UNVERIFIED** in the running game; verified by synthetic unit
   tests, full workspace build/test suite, `tests/crate_edges_test.py`, and `tools/leak_gate.py`.
