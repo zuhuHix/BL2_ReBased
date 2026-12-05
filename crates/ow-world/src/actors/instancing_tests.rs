@@ -12,7 +12,7 @@ use ow_object::value::{DelegateValue, StructValue, Value};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::{instance_components, plan_components};
+use super::{CPF_NEED_CTOR_LINK, instance_components, plan_components};
 
 /// A VM with `Core.Object`, `Core.Component`, `Test.ToyComponent` (a `Peer` component field and a `Thing` field of
 /// plain object type), the struct `Test.ToyBox` (`Held`, an object, and `Cb`, a delegate) and `Test.ToyActor` (`Comp`,
@@ -37,6 +37,8 @@ fn vm(with_component: bool) -> Vm {
         PropertyDecl::new(space.names.intern("Other"), PropKind::Object { class: toy }),
         PropertyDecl::new(space.names.intern("Components"), PropKind::Array(Box::new(PropKind::Object { class: base }))),
         PropertyDecl::new(space.names.intern("Plain"), PropKind::Object { class: object }),
+        PropertyDecl::new(space.names.intern("InstancedPlain"), PropKind::Object { class: object })
+            .with_flags(CPF_NEED_CTOR_LINK),
         PropertyDecl::new(space.names.intern("Cb"), PropKind::Delegate),
         PropertyDecl::new(space.names.intern("Box"), PropKind::Struct(toy_box)),
     ];
@@ -111,13 +113,13 @@ impl Fx {
     }
 }
 
-fn refused(e: VmError, what: &str) {
+fn refused_ported(e: VmError, what: &str) {
     match e {
         VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(n.what.contains(what), "{n}");
         }
-        e => panic!("expected NotYet naming {what:?}, got {e}"),
+        e => panic!("expected NotYet(NotPorted) naming {what:?}, got {e}"),
     }
 }
 
@@ -146,13 +148,28 @@ fn the_templates_own_components_are_copied_and_re_pointed() {
     assert_eq!(get(&x.vm, x.a, "Peer"), obj(x.b), "nor its components");
 }
 
-/// Without `Core.Component` in the class table nothing is a component: the template's sub-objects then count as
-/// non-component sub-objects, which Off refuses rather than share (review r2 of #435, item 7: no lookup error turns
-/// into a spawn with shared references).
+/// Without `Core.Component` in the class table, plain fields without `CPF_NEED_CTOR_LINK` stay shared (gaps section
+/// 2.4), while a field carrying `CPF_NEED_CTOR_LINK` still instances its non-component sub-object outered to the actor.
 #[test]
-fn without_the_component_class_the_sub_objects_are_refused() {
+fn without_the_component_class_plain_fields_stay_shared_and_ctor_link_instances() {
     let mut x = fx(false);
-    refused(plan_components(&mut x.vm, x.template).unwrap_err(), "not a component");
+    let actor = x.actor();
+    let pairs = instance_components(&mut x.vm, x.template, actor).unwrap();
+    assert!(pairs.is_empty(), "without Core.Component and without CPF_NEED_CTOR_LINK, plain fields stay shared");
+    assert_eq!(get(&x.vm, actor, "Comp"), obj(x.a));
+
+    let sub = make(&mut x.vm, "Core.Object", "InstancedThing", Some(x.template));
+    set(&mut x.vm, x.template, "Plain", obj(sub));
+    set(&mut x.vm, x.template, "InstancedPlain", obj(sub));
+    let actor2 = x.actor();
+    let pairs2 = instance_components(&mut x.vm, x.template, actor2).unwrap();
+    assert_eq!(pairs2.len(), 1);
+    assert_eq!(pairs2[0].0, sub);
+    let copy = pairs2[0].1;
+    assert_ne!(copy, sub);
+    assert_eq!(x.vm.space.heap.get(copy).unwrap().outer, Some(actor2));
+    assert_eq!(get(&x.vm, actor2, "InstancedPlain"), obj(copy));
+    assert_eq!(get(&x.vm, actor2, "Plain"), obj(copy), "unified swap table re-points all refs to copied sub-object");
 }
 
 /// A second actor from the same template gets copies of its own, distinct from the first actor's.
@@ -227,51 +244,68 @@ fn delegates_bound_to_a_copied_component_are_rebound() {
     assert_eq!(get(&x.vm, x.template, "Cb"), bound, "the template's delegate is not changed");
 }
 
-/// What Off cannot copy or re-point correctly is refused before anything is made (review r2 of #435): a reference
-/// back to the template, a delegate bound to it, a non-component sub-object of the template, a sub-object of one of
-/// its components, and a component owned by another class default object.
+/// Gaps section 2.3, 2.4, and 2.6:
+/// - non-delegate references back to `template` stay pointing to `template`;
+/// - non-CDO archetype delegates stay pointing to `template`, while CDO delegates (`Default__<Class>`) re-point to
+///   `actor` (even with zero components!);
+/// - non-component sub-objects without `CPF_NEED_CTOR_LINK` stay shared, while those with `CPF_NEED_CTOR_LINK` copy
+///   outered to `actor`;
+/// - parent-CDO components with no template sub-object stay shared.
 #[test]
-fn what_off_cannot_copy_is_refused_before_anything_is_made() {
-    type Setup = fn(&mut Fx);
-    let cases: [(Setup, &str); 5] = [
-        (|x| set(&mut x.vm, x.template, "Plain", obj(x.template)), "back to the template"),
-        (
-            |x| {
-                let d = delegate(&mut x.vm, x.template);
-                set(&mut x.vm, x.template, "Cb", d);
-            },
-            "back to the template",
-        ),
-        (
-            |x| {
-                let plain = make(&mut x.vm, "Core.Object", "PlainThing", Some(x.template));
-                set(&mut x.vm, x.template, "Plain", obj(plain));
-            },
-            "not a component",
-        ),
-        (
-            |x| {
-                let nested = make(&mut x.vm, "Core.Object", "NestedThing", Some(x.a));
-                set(&mut x.vm, x.a, "Thing", obj(nested));
-            },
-            "nested instancing",
-        ),
-        (
-            |x| {
-                let parent = make(&mut x.vm, "Test.ToyActor", "Default__ToyParent", None);
-                let inherited = make(&mut x.vm, "Test.ToyComponent", "CompInherited", Some(parent));
-                set(&mut x.vm, x.template, "Other", obj(inherited));
-            },
-            "another class default object",
-        ),
-    ];
-    for (setup, what) in cases {
-        let mut x = fx(true);
-        setup(&mut x);
-        let count = x.vm.space.heap.len();
-        refused(plan_components(&mut x.vm, x.template).unwrap_err(), what);
-        assert_eq!(x.vm.space.heap.len(), count, "{what}: nothing made");
-    }
+fn template_self_refs_ctor_link_and_bare_inherited_follow_exact_rules() {
+    // 1. Non-delegate self-ref to non-CDO archetype & non-CDO delegate both stay pointing to template.
+    let mut x = fx(true);
+    set(&mut x.vm, x.template, "Plain", obj(x.template));
+    let arch_del = delegate(&mut x.vm, x.template);
+    set(&mut x.vm, x.template, "Cb", arch_del.clone());
+    let actor = x.actor();
+    instance_components(&mut x.vm, x.template, actor).unwrap();
+    assert_eq!(get(&x.vm, actor, "Plain"), obj(x.template), "non-delegate ref stays template");
+    assert_eq!(get(&x.vm, actor, "Cb"), arch_del, "non-CDO delegate stays template");
+
+    // 2. CDO template with zero components: non-delegate ref stays CDO, CDO delegate re-points to actor.
+    let mut vm2 = vm(true);
+    let cdo_class = vm2.find_class("Test.ToyActor").unwrap();
+    let cdo = vm2.space.alloc(cdo_class, "Default__ToyActor", None, Origin::Default { class: cdo_class }).unwrap();
+    set(&mut vm2, cdo, "Plain", obj(cdo));
+    let cdo_del = delegate(&mut vm2, cdo);
+    set(&mut vm2, cdo, "Cb", cdo_del.clone());
+    let actor2 = vm2.instantiate(cdo_class, "Spawned").unwrap();
+    let cdo_slots = vm2.space.heap.get(cdo).unwrap().slots.clone();
+    vm2.space.heap.get_mut(actor2).unwrap().slots = cdo_slots;
+    let pairs = instance_components(&mut vm2, cdo, actor2).unwrap();
+    assert!(pairs.is_empty());
+    assert_eq!(get(&vm2, actor2, "Plain"), obj(cdo), "non-delegate ref to CDO stays CDO");
+    let Value::Delegate(Some(repointed)) = get(&vm2, actor2, "Cb") else {
+        panic!("expected delegate");
+    };
+    assert_eq!(repointed.object, Some(actor2), "CDO delegate re-points to NewActor");
+    assert_eq!(get(&vm2, cdo, "Cb"), cdo_del, "CDO itself unchanged");
+
+    // 3. Non-component sub-object without CPF_NEED_CTOR_LINK stays shared; with CPF_NEED_CTOR_LINK is copied.
+    let mut x = fx(true);
+    let plain = make(&mut x.vm, "Core.Object", "PlainThing", Some(x.template));
+    let inst = make(&mut x.vm, "Core.Object", "InstThing", Some(x.template));
+    set(&mut x.vm, x.template, "Plain", obj(plain));
+    set(&mut x.vm, x.template, "InstancedPlain", obj(inst));
+    let actor = x.actor();
+    let pairs = instance_components(&mut x.vm, x.template, actor).unwrap();
+    assert!(pairs.iter().all(|p| p.0 != plain), "plain non-component stays shared");
+    let inst_copy = pairs.iter().find(|p| p.0 == inst).map(|p| p.1).expect("CPF_NEED_CTOR_LINK copied");
+    assert_ne!(inst_copy, inst);
+    assert_eq!(x.vm.space.heap.get(inst_copy).unwrap().outer, Some(actor));
+    assert_eq!(get(&x.vm, actor, "Plain"), obj(plain));
+    assert_eq!(get(&x.vm, actor, "InstancedPlain"), obj(inst_copy));
+
+    // 4. Parent-CDO component with no template sub-object stays shared (gaps section 2.6).
+    let mut x = fx(true);
+    let parent = make(&mut x.vm, "Test.ToyActor", "Default__ToyParent", None);
+    let inherited = make(&mut x.vm, "Test.ToyComponent", "CompInherited", Some(parent));
+    set(&mut x.vm, x.template, "Other", obj(inherited));
+    let actor = x.actor();
+    let pairs = instance_components(&mut x.vm, x.template, actor).unwrap();
+    assert!(pairs.iter().all(|p| p.0 != inherited));
+    assert_eq!(get(&x.vm, actor, "Other"), obj(inherited));
 }
 
 /// Ownership is by handle, never by name (review r2 of #435, item 3): a component owned by another object of the
@@ -288,27 +322,47 @@ fn ownership_is_by_handle_not_by_name() {
     assert_eq!(get(&x.vm, actor, "Other"), obj(twins));
 }
 
-/// Nested sub-objects are refused whatever order they are met in (review r3 of #435, item 1): a template slot that
-/// names a component's sub-object before the component itself, and a deeper descendant, are refused on their whole
-/// outer chain.
+/// Gaps section 2.5: nested components (depth 1 and depth 2, even when discovered before their parent component)
+/// are copied in parent-before-child order with `Outer` set to their copied parent, and all references re-pointed.
 #[test]
-fn a_nested_sub_object_met_first_or_deeper_is_refused() {
+fn nested_components_are_copied_outered_to_their_copied_parent() {
     for depth in [1, 2] {
         let mut x = fx(true);
-        let mut nested = make(&mut x.vm, "Test.ToyComponent", "NestedComp", Some(x.a));
+        let nested1 = make(&mut x.vm, "Test.ToyComponent", "NestedComp", Some(x.a));
+        let leaf = if depth == 2 {
+            make(&mut x.vm, "Test.ToyComponent", "DeeperComp", Some(nested1))
+        } else {
+            nested1
+        };
+        // `Comp` (the first slot) names the deepest nested component before `CompA` is reached in `Components`.
+        set(&mut x.vm, x.template, "Comp", obj(leaf));
+        let actor = x.actor();
+        let pairs = instance_components(&mut x.vm, x.template, actor).unwrap();
+        let copy_of = |o: ObjRef| pairs.iter().find(|p| p.0 == o).map(|p| p.1).expect("copied");
+        let ca = copy_of(x.a);
+        let cn1 = copy_of(nested1);
+        let cleaf = copy_of(leaf);
+        assert_eq!(x.vm.space.heap.get(ca).unwrap().outer, Some(actor));
+        assert_eq!(x.vm.space.heap.get(cn1).unwrap().outer, Some(ca));
         if depth == 2 {
-            nested = make(&mut x.vm, "Test.ToyComponent", "DeeperComp", Some(nested));
+            assert_eq!(x.vm.space.heap.get(cleaf).unwrap().outer, Some(cn1));
         }
-        // `Comp` (the first slot) names the nested object; CompA is reached only later, through `Components`.
-        set(&mut x.vm, x.template, "Comp", obj(nested));
-        let count = x.vm.space.heap.len();
-        refused(plan_components(&mut x.vm, x.template).unwrap_err(), "nested instancing");
-        assert_eq!(x.vm.space.heap.len(), count, "depth {depth}: nothing made");
+        assert_eq!(get(&x.vm, actor, "Comp"), obj(cleaf));
+        assert_eq!(get(&x.vm, x.template, "Comp"), obj(leaf), "template unchanged");
     }
+    // A nested non-component without CPF_NEED_CTOR_LINK inside a component stays shared (gaps 2.4 & 2.5).
+    let mut x = fx(true);
+    let nested_plain = make(&mut x.vm, "Core.Object", "NestedThing", Some(x.a));
+    set(&mut x.vm, x.a, "Thing", obj(nested_plain));
+    let actor = x.actor();
+    let pairs = instance_components(&mut x.vm, x.template, actor).unwrap();
+    assert!(pairs.iter().all(|p| p.0 != nested_plain));
+    let ca = pairs.iter().find(|p| p.0 == x.a).map(|p| p.1).unwrap();
+    assert_eq!(get(&x.vm, ca, "Thing"), obj(nested_plain));
 }
 
-/// A template component whose properties are not loaded (a stand-in with no slots) is refused, never copied as an
-/// object with no slots (review r3 of #435, item 5).
+/// A template component whose properties are not loaded (a stand-in with no slots) is refused `NotPorted` (host
+/// residency boundary, gaps section 2.1), never copied as an object with no slots.
 #[test]
 fn a_component_stand_in_is_refused() {
     let mut x = fx(true);
@@ -317,5 +371,5 @@ fn a_component_stand_in_is_refused() {
     x.vm.space.heap.get_mut(stand_in).unwrap().outer = Some(x.template);
     let components = Value::Array(Rc::new(vec![obj(x.a), obj(x.b), obj(stand_in)]));
     set(&mut x.vm, x.template, "Components", components);
-    refused(plan_components(&mut x.vm, x.template).unwrap_err(), "not loaded");
+    refused_ported(plan_components(&mut x.vm, x.template).unwrap_err(), "not loaded");
 }
