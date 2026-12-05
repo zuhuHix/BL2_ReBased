@@ -20,17 +20,19 @@
 //! [`playthrough_modifier`] and the UVHM / level >= 50 branches of [`xp_multiplier`] stay `NotYet { NotRead }`. Under
 //! `ParityMode::Off` (including worlds with no `DefStore`), missing or unpopulated `WillowGlobals`,
 //! `PlayThroughBasedBalanceModifiers`, modifier slot, or required properties refuse with typed `NotYet { NotRead }`
-//! rather than silently falling back to `1.0`. **Status: UNVERIFIED** in the running game; the 1.0 of the first
-//! playthrough below level 50 is behind the live Fire mission XP of 395 (`REALGAME_GROUND_TRUTH.md`).
+//! rather than silently falling back to `1.0`, properties skipped during `ow-defs` decode refuse with typed
+//! `NotYet { LayerAbsent("ow-defs") }`, and any `NotYet` after a lazy load carries the `"stopped after partial writes: "`
+//! prefix once. **Status: UNVERIFIED** in the running game; the 1.0 of the first playthrough below level 50 is behind
+//! the live Fire mission XP of 395 (`REALGAME_GROUND_TRUTH.md`).
 
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, EvalCx, WorldParts};
-use ow_attr::eval::ensure_loaded;
+use ow_attr::eval::{PARTIAL_WRITES, ensure_loaded};
 use ow_core::NotYet;
 use ow_core::parity::ParityMode;
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
@@ -94,6 +96,91 @@ fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: P
     defs.is_some_and(|d| d.is_skipped(space, obj, prop))
 }
 
+fn counters(cx: &mut EvalCx<'_>) -> (u64, u64) {
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    (
+        space.heap.committed_writes(),
+        defs.as_ref().map_or(0, |d| d.load_transitions()),
+    )
+}
+
+/// Runs an Off-mode operation while tracking committed heap writes and `DefStore` load transitions (lazy loads count as
+/// writes). If either counter moves, marks the evaluation context via [`EvalCx::note_writes`] and prefixes any
+/// returned [`BalanceError::NotYet`] once with `"stopped after partial writes: "`, keeping its kind and record.
+fn tracked<T>(
+    cx: &mut EvalCx<'_>,
+    op: impl FnOnce(&mut EvalCx<'_>) -> Result<T, BalanceError>,
+) -> Result<T, BalanceError> {
+    let start = counters(cx);
+    let result = op(cx);
+    let wrote = counters(cx) != start;
+    if wrote {
+        cx.note_writes();
+    }
+    match result {
+        Err(BalanceError::NotYet(n)) if wrote && !n.what.starts_with(PARTIAL_WRITES) => {
+            Err(NotYet::new(format!("{PARTIAL_WRITES}: {}", n.what), n.missing, n.record).into())
+        }
+        other => other,
+    }
+}
+
+/// Validates that `BalanceModification` struct `st` declares `MinEffectiveLevel` as a plain scalar byte or int and
+/// `mult_field` as a plain scalar float (checked upfront so empty or non-matching `BalanceModifiers` tables never
+/// silently return `1.0` on a corrupt struct declaration).
+fn validate_balance_mod_struct(
+    space: &ObjectSpace,
+    st: StructId,
+    mult_field: &str,
+) -> Result<(), BalanceError> {
+    let layout = space
+        .classes
+        .struct_layout(st)
+        .ok_or_else(|| bad(format!("struct {st:?} has no layout")))?;
+    let level_id = space.names.find("MinEffectiveLevel").ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no MinEffectiveLevel",
+            layout.path().as_str()
+        ))
+    })?;
+    let (_, level_decl) = layout.field(level_id).ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no MinEffectiveLevel",
+            layout.path().as_str()
+        ))
+    })?;
+    if level_decl.array_dim != 1
+        || !matches!(
+            level_decl.kind,
+            PropKind::Byte { enum_: None } | PropKind::Int
+        )
+    {
+        return Err(bad(format!(
+            "MinEffectiveLevel is declared as {:?}[{}], not a scalar byte or int",
+            level_decl.kind, level_decl.array_dim
+        )));
+    }
+    let mult_id = space.names.find(mult_field).ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no {mult_field}",
+            layout.path().as_str()
+        ))
+    })?;
+    let (_, mult_decl) = layout.field(mult_id).ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no {mult_field}",
+            layout.path().as_str()
+        ))
+    })?;
+    if mult_decl.array_dim != 1 || !matches!(mult_decl.kind, PropKind::Float) {
+        return Err(bad(format!(
+            "{mult_field} is declared as {:?}[{}], not a scalar float",
+            mult_decl.kind, mult_decl.array_dim
+        )));
+    }
+    Ok(())
+}
+
 /// Reads a scalar level threshold (`BalanceModification.MinEffectiveLevel`, declared as `Core.ByteProperty` in
 /// `WillowGame.upk`; synthetic fixtures may also use `IntProperty`).
 fn struct_scalar_level(space: &ObjectSpace, v: &Value, name: &str) -> Result<i32, BalanceError> {
@@ -119,7 +206,9 @@ fn struct_scalar_level(space: &ObjectSpace, v: &Value, name: &str) -> Result<i32
             layout.path().as_str()
         ))
     })?;
-    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Byte { .. } | PropKind::Int) {
+    if decl.array_dim != 1
+        || !matches!(decl.kind, PropKind::Byte { enum_: None } | PropKind::Int)
+    {
         return Err(bad(format!(
             "{name} is declared as {:?}[{}], not a scalar byte or int",
             decl.kind, decl.array_dim
@@ -188,9 +277,10 @@ fn struct_scalar_float(space: &ObjectSpace, v: &Value, name: &str) -> Result<f32
 ///
 /// - Under `ParityMode::Reference`, stays `NotYet { NotRead }` (Reference invariance).
 /// - Under `ParityMode::Off`, refuses with `NotYet { NotRead }` when `WillowGlobals` is absent, declares no
-///   `PlayThroughBasedBalanceModifiers`, had that property skipped during decode, or holds an empty (unpopulated)
-///   array. When the array is populated, returns `Ok(Some(bm))` (after [`ensure_loaded`]) or `Ok(None)` if slot
-///   `pt.index()` is `None` or past the end of the array.
+///   `PlayThroughBasedBalanceModifiers`, or holds an empty (unpopulated) array, and with `NotYet { LayerAbsent("ow-defs") }`
+///   when `PlayThroughBasedBalanceModifiers` was skipped during decode. Any `NotYet` after a lazy load is prefixed once
+///   with `"stopped after partial writes: "`. When the array is populated, returns `Ok(Some(bm))` (after
+///   [`ensure_loaded`]) or `Ok(None)` if slot `pt.index()` is `None` or past the end of the array.
 pub fn playthrough_modifier(
     cx: &mut EvalCx<'_>,
     pt: Playthrough,
@@ -205,81 +295,84 @@ pub fn playthrough_modifier(
         )
         .into());
     }
-    let Some(wg) = cx.world.globals_object()? else {
-        return Err(NotYet::not_read(
-            format!(
-                "playthrough_modifier: WillowGlobals is absent for playthrough index {}",
-                pt.index()
-            ),
-            RECORD_OFF,
-        )
-        .into());
-    };
-    ensure_loaded(cx, wg)?;
-
-    let bm = {
-        let WorldParts { space, defs, .. } = cx.world.parts();
-        let class = space.heap.get(wg).map_err(AttrError::from)?.class;
-        let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
+    tracked(cx, |cx| {
+        let Some(wg) = cx.world.globals_object()? else {
             return Err(NotYet::not_read(
-                "playthrough_modifier: WillowGlobals declares no PlayThroughBasedBalanceModifiers",
+                format!(
+                    "playthrough_modifier: WillowGlobals is absent for playthrough index {}",
+                    pt.index()
+                ),
                 RECORD_OFF,
             )
             .into());
         };
-        if is_skipped(defs.as_deref(), space, wg, prop) {
-            return Err(NotYet::not_read(
-                "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
-                RECORD_OFF,
-            )
-            .into());
-        }
-        match space.classes.decl(prop) {
-            Some(d)
-                if d.array_dim == 1
-                    && matches!(
-                        &d.kind,
-                        PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
-                    ) => {}
-            other => {
-                return Err(bad(format!(
-                    "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
-                )));
-            }
-        }
-        let val = space
-            .read(wg, PropAddr::scalar(prop))
-            .map_err(AttrError::from)?;
-        let Some(elems) = val.elements() else {
-            return Err(bad(format!(
-                "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
-                val.kind_name()
-            )));
-        };
-        if elems.is_empty() {
-            return Err(NotYet::not_read(
-                "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers is empty (unpopulated)",
-                RECORD_OFF,
-            )
-            .into());
-        }
-        let slot = usize::from(pt.index());
-        match elems.get(slot) {
-            None | Some(Value::Object(None)) => None,
-            Some(Value::Object(Some(obj))) => Some(*obj),
-            Some(other) => {
-                return Err(bad(format!(
-                    "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] holds {}, not an object",
-                    other.kind_name()
-                )));
-            }
-        }
-    };
+        ensure_loaded(cx, wg)?;
 
-    if let Some(bm) = bm {
-        ensure_loaded(cx, bm)?;
-    }
-    Ok(bm)
+        let bm = {
+            let WorldParts { space, defs, .. } = cx.world.parts();
+            let class = space.heap.get(wg).map_err(AttrError::from)?.class;
+            let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
+                return Err(NotYet::not_read(
+                    "playthrough_modifier: WillowGlobals declares no PlayThroughBasedBalanceModifiers",
+                    RECORD_OFF,
+                )
+                .into());
+            };
+            if is_skipped(defs.as_deref(), space, wg, prop) {
+                return Err(NotYet::layer_absent(
+                    "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
+                    "ow-defs",
+                    RECORD_OFF,
+                )
+                .into());
+            }
+            match space.classes.decl(prop) {
+                Some(d)
+                    if d.array_dim == 1
+                        && matches!(
+                            &d.kind,
+                            PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
+                        ) => {}
+                other => {
+                    return Err(bad(format!(
+                        "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+                    )));
+                }
+            }
+            let val = space
+                .read(wg, PropAddr::scalar(prop))
+                .map_err(AttrError::from)?;
+            let Some(elems) = val.elements() else {
+                return Err(bad(format!(
+                    "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
+                    val.kind_name()
+                )));
+            };
+            if elems.is_empty() {
+                return Err(NotYet::not_read(
+                    "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers is empty (unpopulated)",
+                    RECORD_OFF,
+                )
+                .into());
+            }
+            let slot = usize::from(pt.index());
+            match elems.get(slot) {
+                None | Some(Value::Object(None)) => None,
+                Some(Value::Object(Some(obj))) => Some(*obj),
+                Some(other) => {
+                    return Err(bad(format!(
+                        "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] holds {}, not an object",
+                        other.kind_name()
+                    )));
+                }
+            }
+        };
+
+        if let Some(bm) = bm {
+            ensure_loaded(cx, bm)?;
+        }
+        Ok(bm)
+    })
 }
 
 /// The XP multiplier `m` of the mission reward ([`XpKind::Quests`]) and the kill credit ([`XpKind::Combat`]) for a
@@ -295,7 +388,9 @@ pub fn playthrough_modifier(
 ///   - `pt` 0 or 1 with `player_level >= 50`: reads `PlayThroughBasedBalanceModifiers[2]` and returns plain float
 ///     `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[pt]`.
 ///   - Missing/unpopulated `WillowGlobals`, modifier slot, or required properties refuse with typed `NotYet { NotRead }`
-///     instead of silently falling back to `1.0`.
+///     instead of silently falling back to `1.0`; decode-skipped properties refuse with typed
+///     `NotYet { LayerAbsent("ow-defs") }`; any `NotYet` after a lazy load is prefixed once with
+///     `"stopped after partial writes: "`.
 ///
 /// The `sys` parameter is kept for signature stability; all multiplier fields are plain `FloatProperty` values rather
 /// than `AttributeInitializationData`.
@@ -334,157 +429,173 @@ pub fn xp_multiplier(
         .into());
     }
 
-    if pt.index() >= 2 {
-        let Some(bm) = playthrough_modifier(cx, pt)? else {
-            return Err(NotYet::not_read(
-                format!(
-                    "xp_multiplier: PlayThroughBasedBalanceModifiers[{}] is absent or None (unpopulated)",
-                    pt.index()
-                ),
-                RECORD_OFF,
-            )
-            .into());
-        };
-        let WorldParts { space, defs, .. } = cx.world.parts();
-        let class = space.heap.get(bm).map_err(AttrError::from)?.class;
-        let Some(prop) = space.prop(class, "BalanceModifiers") else {
-            return Err(NotYet::not_read(
-                "xp_multiplier: BalanceModifierDefinition declares no BalanceModifiers",
-                RECORD_OFF,
-            )
-            .into());
-        };
-        if is_skipped(defs.as_deref(), space, bm, prop) {
-            return Err(NotYet::not_read(
-                "xp_multiplier: BalanceModifierDefinition.BalanceModifiers was skipped during decode",
-                RECORD_OFF,
-            )
-            .into());
-        }
-        match space.classes.decl(prop) {
-            Some(d)
-                if d.array_dim == 1
-                    && matches!(
-                        &d.kind,
-                        PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))
-                    ) => {}
-            other => {
-                return Err(bad(format!(
-                    "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
-                )));
+    tracked(cx, |cx| {
+        if pt.index() >= 2 {
+            let Some(bm) = playthrough_modifier(cx, pt)? else {
+                return Err(NotYet::not_read(
+                    format!(
+                        "xp_multiplier: PlayThroughBasedBalanceModifiers[{}] is absent or None (unpopulated)",
+                        pt.index()
+                    ),
+                    RECORD_OFF,
+                )
+                .into());
+            };
+            let WorldParts { space, defs, .. } = cx.world.parts();
+            let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+            let Some(prop) = space.prop(class, "BalanceModifiers") else {
+                return Err(NotYet::not_read(
+                    "xp_multiplier: BalanceModifierDefinition declares no BalanceModifiers",
+                    RECORD_OFF,
+                )
+                .into());
+            };
+            if is_skipped(defs.as_deref(), space, bm, prop) {
+                return Err(NotYet::layer_absent(
+                    "xp_multiplier: BalanceModifierDefinition.BalanceModifiers was skipped during decode",
+                    "ow-defs",
+                    RECORD_OFF,
+                )
+                .into());
             }
-        }
-        let val = space
-            .read(bm, PropAddr::scalar(prop))
-            .map_err(AttrError::from)?;
-        let Some(entries) = val.elements() else {
-            return Err(bad(format!(
-                "BalanceModifierDefinition.BalanceModifiers holds {}, not an array",
-                val.kind_name()
-            )));
-        };
-        let mult_field = match kind {
-            XpKind::Combat => "XPGainedFromCombatMultiplier",
-            XpKind::Quests => "XPGainedFromQuestsMultiplier",
-        };
-        for entry in entries.iter().rev() {
-            let min_level = struct_scalar_level(space, entry, "MinEffectiveLevel")?;
-            if min_level <= player_level.get() {
-                return struct_scalar_float(space, entry, mult_field);
-            }
-        }
-        Ok(1.0)
-    } else {
-        // pt == 0 || pt == 1 with player_level >= 50: over-50 attenuation from PlayThroughBasedBalanceModifiers[2].
-        let Some(bm) = playthrough_modifier(cx, Playthrough::UVHM)? else {
-            return Err(NotYet::not_read(
-                "xp_multiplier: PlayThroughBasedBalanceModifiers[2] is absent or None for over-50 attenuation",
-                RECORD_OFF,
-            )
-            .into());
-        };
-        let WorldParts { space, defs, .. } = cx.world.parts();
-        let class = space.heap.get(bm).map_err(AttrError::from)?.class;
-        let Some(prop) = space.prop(
-            class,
-            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
-        ) else {
-            return Err(NotYet::not_read(
-                "xp_multiplier: BalanceModifierDefinition declares no ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
-                RECORD_OFF,
-            )
-            .into());
-        };
-        if is_skipped(defs.as_deref(), space, bm, prop) {
-            return Err(NotYet::not_read(
-                "xp_multiplier: BalanceModifierDefinition.ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs was skipped during decode",
-                RECORD_OFF,
-            )
-            .into());
-        }
-        let idx = usize::from(pt.index());
-        match space.classes.decl(prop) {
-            Some(d) if d.array_dim > 1 && matches!(d.kind, PropKind::Float) => {
-                if idx >= usize::try_from(d.array_dim).unwrap_or(0) {
-                    return Err(NotYet::not_read(
-                        format!(
-                            "xp_multiplier: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is out of bounds"
-                        ),
-                        RECORD_OFF,
-                    )
-                    .into());
-                }
-                match space
-                    .read(bm, PropAddr::element(prop, u32::from(pt.index())))
-                    .map_err(AttrError::from)?
-                {
-                    Value::Float(f) => {
-                        finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
+            let entry_st = match space.classes.decl(prop) {
+                Some(d) if d.array_dim == 1 => match &d.kind {
+                    PropKind::Array(inner) => match **inner {
+                        PropKind::Struct(st) => st,
+                        _ => {
+                            return Err(bad(format!(
+                                "BalanceModifierDefinition.BalanceModifiers has invalid layout {:?}",
+                                Some(d)
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(bad(format!(
+                            "BalanceModifierDefinition.BalanceModifiers has invalid layout {:?}",
+                            Some(d)
+                        )));
                     }
-                    other => Err(bad(format!(
-                        "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
-                        other.kind_name()
-                    ))),
-                }
-            }
-            Some(d)
-                if d.array_dim == 1
-                    && matches!(
-                        &d.kind,
-                        PropKind::Array(inner) if matches!(**inner, PropKind::Float)
-                    ) =>
-            {
-                let v = space
-                    .read(bm, PropAddr::scalar(prop))
-                    .map_err(AttrError::from)?;
-                let Some(elems) = v.elements() else {
+                },
+                other => {
                     return Err(bad(format!(
-                        "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs holds {}, not an array",
-                        v.kind_name()
+                        "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
                     )));
-                };
-                match elems.get(idx) {
-                    Some(Value::Float(f)) => {
-                        finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
-                    }
-                    Some(other) => Err(bad(format!(
-                        "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
-                        other.kind_name()
-                    ))),
-                    None => Err(NotYet::not_read(
-                        format!(
-                            "xp_multiplier: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is missing"
-                        ),
-                        RECORD_OFF,
-                    )
-                    .into()),
+                }
+            };
+            let mult_field = match kind {
+                XpKind::Combat => "XPGainedFromCombatMultiplier",
+                XpKind::Quests => "XPGainedFromQuestsMultiplier",
+            };
+            validate_balance_mod_struct(space, entry_st, mult_field)?;
+            let val = space
+                .read(bm, PropAddr::scalar(prop))
+                .map_err(AttrError::from)?;
+            let Some(entries) = val.elements() else {
+                return Err(bad(format!(
+                    "BalanceModifierDefinition.BalanceModifiers holds {}, not an array",
+                    val.kind_name()
+                )));
+            };
+            for entry in entries.iter().rev() {
+                let min_level = struct_scalar_level(space, entry, "MinEffectiveLevel")?;
+                if min_level <= player_level.get() {
+                    return struct_scalar_float(space, entry, mult_field);
                 }
             }
-            other => Err(bad(format!(
-                "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs has invalid layout {other:?}"
-            ))),
+            Ok(1.0)
+        } else {
+            // pt == 0 || pt == 1 with player_level >= 50: over-50 attenuation from PlayThroughBasedBalanceModifiers[2].
+            let Some(bm) = playthrough_modifier(cx, Playthrough::UVHM)? else {
+                return Err(NotYet::not_read(
+                    "xp_multiplier: PlayThroughBasedBalanceModifiers[2] is absent or None for over-50 attenuation",
+                    RECORD_OFF,
+                )
+                .into());
+            };
+            let WorldParts { space, defs, .. } = cx.world.parts();
+            let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+            let Some(prop) = space.prop(
+                class,
+                "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+            ) else {
+                return Err(NotYet::not_read(
+                    "xp_multiplier: BalanceModifierDefinition declares no ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+                    RECORD_OFF,
+                )
+                .into());
+            };
+            if is_skipped(defs.as_deref(), space, bm, prop) {
+                return Err(NotYet::layer_absent(
+                    "xp_multiplier: BalanceModifierDefinition.ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs was skipped during decode",
+                    "ow-defs",
+                    RECORD_OFF,
+                )
+                .into());
+            }
+            let idx = usize::from(pt.index());
+            match space.classes.decl(prop) {
+                Some(d) if d.array_dim > 1 && matches!(d.kind, PropKind::Float) => {
+                    if idx >= usize::try_from(d.array_dim).unwrap_or(0) {
+                        return Err(NotYet::not_read(
+                            format!(
+                                "xp_multiplier: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is out of bounds"
+                            ),
+                            RECORD_OFF,
+                        )
+                        .into());
+                    }
+                    match space
+                        .read(bm, PropAddr::element(prop, u32::from(pt.index())))
+                        .map_err(AttrError::from)?
+                    {
+                        Value::Float(f) => {
+                            finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
+                        }
+                        other => Err(bad(format!(
+                            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
+                            other.kind_name()
+                        ))),
+                    }
+                }
+                Some(d)
+                    if d.array_dim == 1
+                        && matches!(
+                            &d.kind,
+                            PropKind::Array(inner) if matches!(**inner, PropKind::Float)
+                        ) =>
+                {
+                    let v = space
+                        .read(bm, PropAddr::scalar(prop))
+                        .map_err(AttrError::from)?;
+                    let Some(elems) = v.elements() else {
+                        return Err(bad(format!(
+                            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs holds {}, not an array",
+                            v.kind_name()
+                        )));
+                    };
+                    match elems.get(idx) {
+                        Some(Value::Float(f)) => {
+                            finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
+                        }
+                        Some(other) => Err(bad(format!(
+                            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
+                            other.kind_name()
+                        ))),
+                        None => Err(NotYet::not_read(
+                            format!(
+                                "xp_multiplier: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is missing"
+                            ),
+                            RECORD_OFF,
+                        )
+                        .into()),
+                    }
+                }
+                other => Err(bad(format!(
+                    "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs has invalid layout {other:?}"
+                ))),
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1368,6 +1479,136 @@ mod tests {
             ));
         }
 
+        // Empty BalanceModifiers on a struct whose declaration lacks MinEffectiveLevel -> BadData (never silent 1.0).
+        {
+            let mut space = ObjectSpace::new();
+            let object = space.classes.define("Core.Object", None, vec![]).unwrap();
+            let combat_name = space.names.intern("XPGainedFromCombatMultiplier");
+            let st = space
+                .classes
+                .define_struct(
+                    "Test.MissingMinEntry",
+                    None,
+                    vec![PropertyDecl::new(combat_name, PropKind::Float)],
+                )
+                .unwrap();
+            let mods_name = space.names.intern("BalanceModifiers");
+            let bm_cls = space
+                .classes
+                .define(
+                    "Test.MissingMinBM",
+                    Some(object),
+                    vec![PropertyDecl::new(
+                        mods_name,
+                        PropKind::Array(Box::new(PropKind::Struct(st))),
+                    )],
+                )
+                .unwrap();
+            let arr_name = space.names.intern("PlayThroughBasedBalanceModifiers");
+            let wg_cls = space
+                .classes
+                .define(
+                    "Test.MissingMinWG",
+                    Some(object),
+                    vec![PropertyDecl::new(
+                        arr_name,
+                        PropKind::Array(Box::new(PropKind::Object { class: bm_cls })),
+                    )],
+                )
+                .unwrap();
+            let bm = space.alloc(bm_cls, "BadBM", None, Origin::Runtime).unwrap();
+            let wg = space.alloc(wg_cls, "BadWG", None, Origin::Runtime).unwrap();
+            let p = space
+                .prop(wg_cls, "PlayThroughBasedBalanceModifiers")
+                .unwrap();
+            space
+                .write(
+                    wg,
+                    PropAddr::scalar(p),
+                    Value::array(vec![
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(Some(bm)),
+                    ]),
+                )
+                .unwrap();
+            let mut world = MiniWorld::new(space, Some(wg));
+            let mut cx = EvalCx::new(&mut world);
+            assert!(matches!(
+                xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)),
+                Err(BalanceError::Attr(AttrError::BadData { .. }))
+            ));
+        }
+
+        // Enum-typed ByteProperty on MinEffectiveLevel -> BadData (must be a plain scalar byte or int).
+        {
+            let mut space = ObjectSpace::new();
+            let object = space.classes.define("Core.Object", None, vec![]).unwrap();
+            let enum_id = space
+                .classes
+                .define_enum("Test.EFakeLevel", vec![space.names.intern("FL_Zero")])
+                .unwrap();
+            let min_name = space.names.intern("MinEffectiveLevel");
+            let combat_name = space.names.intern("XPGainedFromCombatMultiplier");
+            let st = space
+                .classes
+                .define_struct(
+                    "Test.EnumLevelEntry",
+                    None,
+                    vec![
+                        PropertyDecl::new(min_name, PropKind::Byte { enum_: Some(enum_id) }),
+                        PropertyDecl::new(combat_name, PropKind::Float),
+                    ],
+                )
+                .unwrap();
+            let mods_name = space.names.intern("BalanceModifiers");
+            let bm_cls = space
+                .classes
+                .define(
+                    "Test.EnumLevelBM",
+                    Some(object),
+                    vec![PropertyDecl::new(
+                        mods_name,
+                        PropKind::Array(Box::new(PropKind::Struct(st))),
+                    )],
+                )
+                .unwrap();
+            let arr_name = space.names.intern("PlayThroughBasedBalanceModifiers");
+            let wg_cls = space
+                .classes
+                .define(
+                    "Test.EnumLevelWG",
+                    Some(object),
+                    vec![PropertyDecl::new(
+                        arr_name,
+                        PropKind::Array(Box::new(PropKind::Object { class: bm_cls })),
+                    )],
+                )
+                .unwrap();
+            let bm = space.alloc(bm_cls, "BadBM", None, Origin::Runtime).unwrap();
+            let wg = space.alloc(wg_cls, "BadWG", None, Origin::Runtime).unwrap();
+            let p = space
+                .prop(wg_cls, "PlayThroughBasedBalanceModifiers")
+                .unwrap();
+            space
+                .write(
+                    wg,
+                    PropAddr::scalar(p),
+                    Value::array(vec![
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(Some(bm)),
+                    ]),
+                )
+                .unwrap();
+            let mut world = MiniWorld::new(space, Some(wg));
+            let mut cx = EvalCx::new(&mut world);
+            assert!(matches!(
+                xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)),
+                Err(BalanceError::Attr(AttrError::BadData { .. }))
+            ));
+        }
+
         // BalanceModification with XPGainedFromQuestsMultiplier declared as Float[2] (array_dim != 1) -> BadData.
         {
             let mut space = ObjectSpace::new();
@@ -1440,6 +1681,185 @@ mod tests {
     }
 
     #[test]
+    fn lazy_load_refusals_mark_partial_writes_once_and_skipped_props_use_layer_absent() {
+        use ow_package::testkit::reflect::Declarations;
+        use ow_package::testkit::{PackageBuilder, ints};
+
+        let mut core_d = Declarations::new(&["Object", "Array"]);
+        let object = core_d.cls("Object", 0);
+        core_d.default_object(object, "Object");
+        let core_bytes = core_d.build();
+
+        let mut wg_d = Declarations::new(&["Object", "Array"]);
+        let core_pkg = wg_d.p.add_import("Core", "Package", 0, "Core");
+        let core_obj = wg_d.p.add_import("Core", "Class", core_pkg, "Object");
+        let wg_cls = wg_d.cls("WillowGlobals", core_obj);
+        wg_d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", core_obj);
+        wg_d.default_object(wg_cls, "WillowGlobals");
+        let wg_bytes = wg_d.build();
+
+        let mut p = PackageBuilder::new_empty();
+        let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls_wg = p.add_import("Core", "Class", pkg_willow, "WillowGlobals");
+        let none = p.none();
+
+        // Export 1: WillowGlobals_Empty with an empty PlayThroughBasedBalanceModifiers array.
+        let mut empty_body = ints(&[0]);
+        empty_body.extend(p.array_tag("PlayThroughBasedBalanceModifiers", 0, &[]));
+        empty_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WillowGlobals_Empty", empty_body);
+
+        // Export 2: WillowGlobals_Skipped with a malformed PlayThroughBasedBalanceModifiers tag so ow-defs skips it.
+        let mut skip_body = ints(&[0]);
+        skip_body.extend(p.tag("PlayThroughBasedBalanceModifiers", "IntProperty", &ints(&[1, 2])));
+        skip_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WillowGlobals_Skipped", skip_body);
+
+        // Export 3: Holder referencing both unloaded exports so we get unloaded Origin::Resource handles.
+        let mut holder_body = ints(&[0]);
+        holder_body.extend(p.array_tag(
+            "PlayThroughBasedBalanceModifiers",
+            2,
+            &ints(&[1, 2]),
+        ));
+        holder_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "Holder", holder_body);
+
+        let data_bytes = p.build();
+        let dir = temp_dir("lazy_skip");
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", &core_bytes),
+                ("WillowGame.upk", &wg_bytes),
+                ("GD_Playthrough.upk", &data_bytes),
+            ],
+            IdentityPolicy::default(),
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let holder_path = ow_core::ObjectPath::parse("GD_Playthrough.Holder").unwrap();
+        let holder = defs
+            .find(&mut space, &holder_path)
+            .unwrap()
+            .unwrap();
+        let holder_cls = space.heap.get(holder).unwrap().class;
+        let arr_prop = space
+            .prop(holder_cls, "PlayThroughBasedBalanceModifiers")
+            .unwrap();
+        let elems = space
+            .read(holder, PropAddr::scalar(arr_prop))
+            .unwrap()
+            .elements()
+            .unwrap()
+            .to_vec();
+        let wg_empty = match elems[0] {
+            Value::Object(Some(o)) => o,
+            _ => panic!("expected handle to WillowGlobals_Empty"),
+        };
+        let wg_skipped = match elems[1] {
+            Value::Object(Some(o)) => o,
+            _ => panic!("expected handle to WillowGlobals_Skipped"),
+        };
+        assert!(defs.is_unloaded(&space, wg_empty));
+        assert!(defs.is_unloaded(&space, wg_skipped));
+
+        let sys = AttributeSystem::standard().unwrap();
+        let mut world = MiniWorld::new(space, Some(wg_empty)).with_defs(defs);
+
+        // First call on unloaded wg_empty loads it (a write), then refuses empty array -> prefixed ONCE.
+        let loads_before = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60))
+                .unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(
+                        n.what.starts_with("stopped after partial writes: "),
+                        "expected partial-writes prefix after lazy load: {}",
+                        n.what
+                    );
+                    assert_eq!(n.what.matches(PARTIAL_WRITES).count(), 1, "prefix once: {}", n.what);
+                }
+                other => panic!("expected NotYet, got {other:?}"),
+            }
+        }
+        assert!(
+            world.defs.as_ref().unwrap().load_transitions() > loads_before,
+            "wg_empty was lazily loaded"
+        );
+
+        // Second call on now-resident wg_empty loads nothing -> exact same NotRead WITHOUT partial-writes prefix.
+        let loads_after = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60))
+                .unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(
+                        !n.what.starts_with(PARTIAL_WRITES),
+                        "must not prefix when no load/write happened: {}",
+                        n.what
+                    );
+                }
+                other => panic!("expected NotYet, got {other:?}"),
+            }
+        }
+        assert_eq!(world.defs.as_ref().unwrap().load_transitions(), loads_after);
+
+        // Now point world globals at unloaded wg_skipped -> lazy load + LayerAbsent("ow-defs"), prefixed once.
+        world.globals = Some(wg_skipped);
+        let loads_before_skip = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = playthrough_modifier(&mut cx, Playthrough::UVHM).unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(
+                        n.what.starts_with("stopped after partial writes: "),
+                        "expected partial-writes prefix after lazy load: {}",
+                        n.what
+                    );
+                    assert_eq!(n.what.matches(PARTIAL_WRITES).count(), 1);
+                }
+                other => panic!("expected LayerAbsent, got {other:?}"),
+            }
+        }
+        assert!(world.defs.as_ref().unwrap().load_transitions() > loads_before_skip);
+
+        // Repeating on now-resident wg_skipped -> LayerAbsent("ow-defs") WITHOUT partial-writes prefix.
+        let loads_after_skip = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = playthrough_modifier(&mut cx, Playthrough::UVHM).unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(
+                        !n.what.starts_with(PARTIAL_WRITES),
+                        "must not prefix when no load/write happened: {}",
+                        n.what
+                    );
+                }
+                other => panic!("expected LayerAbsent, got {other:?}"),
+            }
+        }
+        assert_eq!(world.defs.as_ref().unwrap().load_transitions(), loads_after_skip);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reference_mode_stays_invariant_even_with_populated_modifiers() {
         let dir = temp_dir("reference");
         let defs = DefStore::from_synthetic(
@@ -1454,30 +1874,36 @@ mod tests {
         let wg = ms.make_globals(vec![None, None, Some(pt3), None]);
         let sys = AttributeSystem::standard().unwrap();
         let mut world = MiniWorld::new(ms.space, Some(wg)).with_defs(defs);
-        let mut cx = EvalCx::new(&mut world);
+        let writes_before = world.space.heap.committed_writes();
+        let loads_before = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
 
-        for pt in [Playthrough::NORMAL, Playthrough::TVHM, Playthrough::UVHM] {
-            assert!(matches!(
-                playthrough_modifier(&mut cx, pt),
-                Err(BalanceError::NotYet(n)) if n.missing == Missing::NotRead && n.record == RECORD
+            for pt in [Playthrough::NORMAL, Playthrough::TVHM, Playthrough::UVHM] {
+                assert!(matches!(
+                    playthrough_modifier(&mut cx, pt),
+                    Err(BalanceError::NotYet(n)) if n.missing == Missing::NotRead && n.record == RECORD
+                ));
+            }
+            assert_eq!(
+                xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::NORMAL, ExpLevel::new(8)).unwrap(),
+                1.0
+            );
+            assert_eq!(
+                xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::TVHM, ExpLevel::new(49)).unwrap(),
+                1.0
+            );
+            assert!(not_read_with(
+                &xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)),
+                RECORD
+            ));
+            assert!(not_read_with(
+                &xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50)),
+                RECORD
             ));
         }
-        assert_eq!(
-            xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::NORMAL, ExpLevel::new(8)).unwrap(),
-            1.0
-        );
-        assert_eq!(
-            xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::TVHM, ExpLevel::new(49)).unwrap(),
-            1.0
-        );
-        assert!(not_read_with(
-            &xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)),
-            RECORD
-        ));
-        assert!(not_read_with(
-            &xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50)),
-            RECORD
-        ));
+        assert_eq!(world.space.heap.committed_writes(), writes_before);
+        assert_eq!(world.defs.as_ref().unwrap().load_transitions(), loads_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
