@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-BLEND-SETTERS-AND-SKELMESH-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-blend-setters-and-skelmesh-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md closes every remaining behavioural `NotRead` stop in
+`crates/ow-world/src/world/blend_setters.rs` (6 of 8 sites; 2 `FIND_NOT_LOADED` loader guards stay unchanged) and
+`crates/ow-world/src/world/skeletal_mesh.rs` (1 of 8 sites, `ATTACHED` row 9; 7 residency and LOD-entry schema guards
+stay unchanged): (1) `AnimNode.FindAllAnimNodes` `NO_TICK_LIST` fallback via pre-order depth-first `GetNodes` across
+all 59 `AnimNode` subclasses (2 implementations: leaf `AnimNode` and recursive `AnimNodeBlendBase`); (2)
+`AnimNodeBlend.SetBlendTarget` across all 9 subclasses (3 native bodies: base, additive/per-bone setting
+`Children[0].Weight = 1.0`, and `WillowAnimNode_Simple` switching on `bAdditive`), all 6 script registration keys,
+`GIsEditor` confirmed `false` in shipping game (`NOT_RENDERED_FLAG`), and non-null `SkelComponent` check on
+`bSkipBlendWhenNotRendered`; (3) `AnimNodeBlendList.SetActiveChild` across all 20 subclasses (1 shared native body)
+including `bPlayActiveChild` -> `AnimNodeSequence.ReplayAnim()` -> `PlayAnim(bLooping, Rate, 0.0)` across all 5
+`AnimNodeSequence` subclasses; and (4) `SkeletalMeshComponent.SetSkeletalMesh` `FComponentReattachContext` no-op when
+`ActorComponent.Scene` is zero even when `bAttached` is true (`LayerAbsent("the render scene")` when `Scene` is
+non-zero). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-NNN` (placeholder).
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
