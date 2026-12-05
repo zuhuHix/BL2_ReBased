@@ -1654,21 +1654,12 @@ fn play_ui_ak_event_handles_none_unloaded_event_headless_presentation_and_refere
         .alloc_stand_in(x.ak_event_cls, "UnloadedAkEvent", Origin::Default { class: x.ak_event_cls })
         .unwrap();
 
-    // 1. Controller PlayUIAkEvent(None) -> no-op, 0 writes, 0 log even with HeadlessPresentation OFF.
-    let before = counters(&x.vm);
-    x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(None)]).unwrap();
-    assert_eq!(counters(&x.vm), before);
-    assert!(x.vm.log.is_empty());
+    // 1. Controller PlayUIAkEvent is left unbound by bleed_natives (owned by l13_injured_tail::ControllerHelperRoutes
+    // on origin/main for zero native shadows).
+    assert!(!x.vm.is_bound(x.f_play_ui_pc));
+    assert!(x.vm.native_shadows().is_empty());
 
-    // 2. Controller PlayUIAkEvent(UnloadedAkEvent) with HeadlessPresentation OFF -> NotPorted, 0 loads, 0 writes.
-    let before = counters(&x.vm);
-    assert!(matches!(
-        x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(unloaded_ev))]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
-    ));
-    assert_eq!(counters(&x.vm), before);
-
-    // 3. Pawn PlayUIAkEvent(None), Controller == None, Controller == WillowMind -> no-op even with HeadlessPresentation OFF.
+    // 2. Pawn PlayUIAkEvent(None), Controller == None, Controller == WillowMind -> no-op even with HeadlessPresentation OFF.
     x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(None)]).unwrap();
     x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(unloaded_ev))]).unwrap();
     set(&mut x.vm, pawn, "Controller", Value::Object(Some(mind))).unwrap();
@@ -1677,7 +1668,7 @@ fn play_ui_ak_event_handles_none_unloaded_event_headless_presentation_and_refere
     assert_eq!(counters(&x.vm), before);
     assert!(x.vm.log.is_empty());
 
-    // 4. Pawn with unloaded Controller -> typed NotRead.
+    // 3. Pawn with unloaded Controller -> typed NotRead.
     let unloaded_ctrl = x
         .vm
         .space
@@ -1693,31 +1684,29 @@ fn play_ui_ak_event_handles_none_unloaded_event_headless_presentation_and_refere
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
 
-    // 5. Pawn with resident WPC + HeadlessPresentation OFF -> NotPorted.
+    // 4. Pawn with resident WPC + HeadlessPresentation OFF -> NotPorted.
     set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
     assert!(matches!(
         x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(unloaded_ev))]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
     ));
 
-    // 6. HeadlessPresentation ON -> both WPC and Pawn log PLAY_UI_AK_EVENT_HEADLESS_LINE with 0 loads & 0 writes.
+    // 5. HeadlessPresentation ON -> Pawn logs PLAY_UI_AK_EVENT_HEADLESS_LINE with 0 loads & 0 writes.
     enable_headless_presentation(&mut x.vm).unwrap();
     let before = counters(&x.vm);
     let log_before = x.vm.log.len();
-    x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(unloaded_ev))]).unwrap();
     x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(unloaded_ev))]).unwrap();
     assert_eq!(counters(&x.vm), before);
-    assert_eq!(x.vm.log.len(), log_before + 2);
+    assert_eq!(x.vm.log.len(), log_before + 1);
     assert_eq!(x.vm.log[log_before], PLAY_UI_AK_EVENT_HEADLESS_LINE);
-    assert_eq!(x.vm.log[log_before + 1], PLAY_UI_AK_EVENT_HEADLESS_LINE);
 
-    // 7. Mistyped argument -> VmError::Script.
+    // 6. Mistyped argument -> VmError::Script.
     assert!(matches!(
-        x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Int(7)]),
+        x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Int(7)]),
         Err(VmError::Script { .. })
     ));
 
-    // 8. Reference unchanged.
+    // 7. Reference unchanged.
     let r = fx(ParityMode::Reference);
     assert!(!r.vm.is_bound(r.f_play_ui_pc));
     assert!(!r.vm.is_bound(r.f_play_ui_pawn));
@@ -1964,21 +1953,19 @@ fn go_down_register_wires_set_location_play_ui_ak_event_and_clear_status_without
     assert_eq!(get(&mut x.vm, a, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
     assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
 
-    // 2. PlayUIAkEvent (PC and Pawn) refuse NotPorted when HeadlessPresentation is off and log when enabled.
+    // 2. WillowPlayerPawn.PlayUIAkEvent refuses NotPorted when HeadlessPresentation is off and logs when enabled;
+    //    WillowPlayerController.PlayUIAkEvent is left unbound by bleed_natives (owned by l13_injured_tail on main).
+    assert!(x.vm.native_shadows().is_empty());
+    assert!(!x.vm.is_bound(x.f_play_ui_pc));
     let wpc = make(&mut x.vm, x.willow_player_controller, "ProdWPC");
     let pawn = make(&mut x.vm, x.willow_player_pawn, "ProdPawn");
     let ak = make(&mut x.vm, x.ak_event_cls, "ProdAk");
     set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
     assert!(matches!(
-        x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(ak))]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
-    ));
-    assert!(matches!(
         x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(ak))]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
     ));
     enable_headless_presentation(&mut x.vm).unwrap();
-    x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(ak))]).unwrap();
     x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(ak))]).unwrap();
 
     // 3. Non-empty ClearAllStatusEffects clears ActiveStatusEffects and sets bStatusEffectsCleared through `go_down::register`.

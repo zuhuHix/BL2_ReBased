@@ -10,8 +10,9 @@
 //! **Explicit Off headless settings (hub rulings 2026-12-04, decisions `2026-12-04-05`, `2026-12-04-09`, `2026-12-04-13`):**
 //! - [`HeadlessPresentation`] ([`enable_headless_presentation`]): enables logged presentation stand-ins in `Off` for
 //!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, `Actor.SetHidden`'s component refresh (retaining
-//!   `SetHidden`'s `bHidden`/`bNetDirty` writes), `WillowPlayerController.PlayUIAkEvent` /
-//!   `WillowPlayerPawn.PlayUIAkEvent` (without loading the `AkEvent`), and `StatusEffectsComponent.ClearAllStatusEffects`'s
+//!   `SetHidden`'s `bHidden`/`bNetDirty` writes), `WillowPlayerPawn.PlayUIAkEvent` (without loading the `AkEvent`;
+//!   `WillowPlayerController.PlayUIAkEvent` is owned by `l13_injured_tail::ControllerHelperRoutes` on `origin/main` so
+//!   `bleed_natives` leaves it unbound for zero native shadows), and `StatusEffectsComponent.ClearAllStatusEffects`'s
 //!   `ActiveEffectSounds` Wwise audio stop/fade (retaining array clearing). Default off; without it each refuses with
 //!   typed `NotPorted` before writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
@@ -59,6 +60,8 @@ pub const SET_ROTATION: &str = "Engine.Actor.SetRotation";
 pub const MARK_DLES_FOR_UPDATE: &str = "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate";
 pub const REFRESH_GEAR_LIKENESS: &str = "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents";
 pub const SET_HIDDEN: &str = "Engine.Actor.SetHidden";
+/// Owned on `origin/main` by `l13_injured_tail::ControllerHelperRoutes` (shared with `ow-mission` for zero native
+/// shadows); not bound by `bleed_natives::register`.
 pub const PLAY_UI_AK_EVENT_PC: &str = "WillowGame.WillowPlayerController.PlayUIAkEvent";
 pub const PLAY_UI_AK_EVENT_PAWN: &str = "WillowGame.WillowPlayerPawn.PlayUIAkEvent";
 
@@ -153,7 +156,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, MARK_DLES_FOR_UPDATE, mark_dles_for_update)?;
     bind_fn(vm, REFRESH_GEAR_LIKENESS, refresh_pawn_gear_likeness)?;
     bind_fn(vm, SET_HIDDEN, set_hidden)?;
-    bind_fn(vm, PLAY_UI_AK_EVENT_PC, play_ui_ak_event_pc)?;
+    // `WillowGame.WillowPlayerController.PlayUIAkEvent` is owned on `origin/main` by
+    // `l13_injured_tail::ControllerHelperRoutes` (shared with `ow-mission` for 0 native shadows).
     bind_fn(vm, PLAY_UI_AK_EVENT_PAWN, play_ui_ak_event_pawn)?;
     Ok(())
 }
@@ -1589,7 +1593,7 @@ fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// #831 §5 WillowPlayerController.PlayUIAkEvent / WillowPlayerPawn.PlayUIAkEvent
+// #831 §5 WillowPlayerPawn.PlayUIAkEvent (controller PlayUIAkEvent owned by l13_injured_tail::ControllerHelperRoutes)
 // ---------------------------------------------------------------------------------------------------------------
 
 fn req_opt_event_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -1604,20 +1608,6 @@ fn req_opt_event_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, V
             format!("argument 0 holds {}, not an AkEvent object", other.kind_name()),
         )),
     }
-}
-
-fn play_ui_ak_event_pc(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowPlayerController.PlayUIAkEvent";
-    let me = this(c, WHAT)?;
-    resident(c.vm, me)?;
-    let Some(_ev) = req_opt_event_arg(c, WHAT)? else {
-        return Ok(Value::None);
-    };
-    if headless_presentation(c.vm) {
-        c.vm.log.push(PLAY_UI_AK_EVENT_HEADLESS_LINE.to_string());
-        return Ok(Value::None);
-    }
-    Err(NotYet::not_ported("WillowPlayerController.PlayUIAkEvent: Wwise UI audio", RECORD_SETLOC).into())
 }
 
 fn play_ui_ak_event_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

@@ -28,12 +28,14 @@ executable or `local/analysis/`. No real-game session was run. **Every rule here
       can fall through to `NoFailSetPawnLocation`), and refuses before any write with typed `NotRead`
       (`FindTouchingActors overlap query and SetZone` when `bCollideActors` is true; `SetZone (physics zone update)`
       when `bCollideActors` is false).
-  - **`WillowPlayerController.PlayUIAkEvent` and `WillowPlayerPawn.PlayUIAkEvent`** (#831 §5 + hub ruling
-    `2026-12-04-09`):
-    - `Event == None` (and on `WillowPlayerPawn`, `Controller == None` or resident non-`WillowPlayerController`) is an
-      exact no-op with zero writes and no harness log.
-    - Non-None `Event` (never loading the `AkEvent` asset) returns a logged no-op ([`PLAY_UI_AK_EVENT_HEADLESS_LINE`])
-      when `HeadlessPresentation` is enabled, else refuses with typed `NotPorted` before any write.
+  - **`WillowPlayerPawn.PlayUIAkEvent`** (#831 §5 + hub ruling `2026-12-04-09`; `WillowPlayerController.PlayUIAkEvent`
+    is left unbound by `bleed_natives` because `l13_injured_tail::ControllerHelperRoutes` owns it on `origin/main`
+    for zero native shadows):
+    - `Event == None`, `Controller == None`, or resident non-`WillowPlayerController` is an exact no-op with zero
+      writes and no harness log.
+    - Non-None `Event` with a resident `WillowPlayerController` (never loading the `AkEvent` asset) returns a logged
+      no-op ([`PLAY_UI_AK_EVENT_HEADLESS_LINE`]) when `HeadlessPresentation` is enabled, else refuses with typed
+      `NotPorted` before any write.
   - **`StatusEffectsComponent.ClearAllStatusEffects` non-empty path** (#835 §2 + hub ruling `2026-12-04-13`):
     - Non-empty `ActiveEmitters` (any live emitter actor inside cooked `HitRegionEmitters.Emitters` `SocketEmitter`
       structs or simplified object arrays) remains typed `NotRead` before any write.
