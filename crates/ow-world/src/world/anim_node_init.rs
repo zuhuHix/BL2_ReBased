@@ -560,6 +560,9 @@ fn find_skel_control_local(vm: &Vm, component: ObjRef, name: NameId) -> Result<O
     let Some(root) = opt_read(vm, component, "Animations")?.and_then(|v| object_of(&v)) else {
         return Ok(None);
     };
+    if !resident(vm, root)? {
+        return Err(not_read(not_loaded(vm, root)));
+    }
     if !has_prop(vm, root, "SkelControlLists")? {
         return Ok(None);
     }
@@ -736,10 +739,11 @@ fn preflight_mesh_skeleton(
 
 /// Preflights `ENTRY_WEIGHTS` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 6) for H node `node`.
 fn check_entry_weights(vm: &Vm, component: ObjRef, node: ObjRef, path: &str, params: &[Value]) -> Result<(), VmError> {
-    let Some((_, skel)) = preflight_mesh_skeleton(vm, component, path)? else {
+    if opt_read(vm, component, "SkeletalMesh")?.and_then(|v| object_of(&v)).is_none() {
         return Ok(());
-    };
-    let _ = skel;
+    }
+    let mut active: Vec<(&Value, ObjRef, Option<bool>)> = Vec::new();
+    let mut need_skel = false;
     for p in params.iter().skip(1) {
         let Some(def) = object_of(&field(vm, p, "CustomAnimDef", "SlotAnimParameters")?) else {
             continue;
@@ -747,6 +751,22 @@ fn check_entry_weights(vm: &Vm, component: ObjRef, node: ObjRef, path: &str, par
         if !resident(vm, def)? {
             return Err(not_read(not_loaded(vm, def)));
         }
+        let blend_per_bone = match opt_read(vm, def, "BlendPerBone")? {
+            Some(v) => Some(truth(&v)),
+            None => None,
+        };
+        if blend_per_bone != Some(false) {
+            need_skel = true;
+        }
+        active.push((p, def, blend_per_bone));
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+    if need_skel {
+        let _ = preflight_mesh_skeleton(vm, component, path)?;
+    }
+    for (p, def, _) in active {
         field(vm, p, "PerBoneWeights", "SlotAnimParameters")?;
         field(vm, p, "TransformReqBone", "SlotAnimParameters")?;
         if truth(&read(vm, def, "BlendPerBone")?) {
@@ -765,6 +785,16 @@ fn check_entry_weights(vm: &Vm, component: ObjRef, node: ObjRef, path: &str, par
     }
     let _ = node;
     Ok(())
+}
+
+/// Dispatches an event through `ow_vm::states::find_event` (matching `find_loaded_event` in preflight: active state,
+/// parent states, then class chain) with zero-padded optional arguments.
+fn dispatch_state_event(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<bool, VmError> {
+    let Some(f) = ow_vm::states::find_event(vm, o, name)? else {
+        return Ok(false);
+    };
+    crate::actors::call_with_zeros(vm, f, Some(o), args)?;
+    Ok(true)
 }
 
 /// Read-only, load-free event/method preflight (`NATIVE_ANIM_NODE_INIT_GAPS.md` sections 1 & 5):
@@ -880,13 +910,35 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 return Err(not_read(not_loaded(vm, old_seq)));
             }
             if let Some(meta_val) = opt_read(vm, old_seq, "MetaData")? {
+                let mut has_skel_ctrl_name = false;
                 for m in elements(&meta_val, "MetaData")? {
                     let Some(md) = object_of(&m) else { continue };
                     if !resident(vm, md)? {
                         return Err(not_read(not_loaded(vm, md)));
                     }
                     if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl") {
-                        elements(&read(vm, md, "SkelControlNameList")?, "SkelControlNameList")?;
+                        for n_val in elements(&read(vm, md, "SkelControlNameList")?, "SkelControlNameList")? {
+                            if let Value::Name(n) = n_val
+                                && n != NameId::NONE
+                            {
+                                has_skel_ctrl_name = true;
+                            }
+                        }
+                    }
+                }
+                if has_skel_ctrl_name {
+                    if let Some(root) = opt_read(vm, component, "Animations")?.and_then(|v| object_of(&v)) {
+                        if !resident(vm, root)? {
+                            return Err(not_read(not_loaded(vm, root)));
+                        }
+                        if has_prop(vm, root, "SkelControlLists")? {
+                            for list in elements(&read(vm, root, "SkelControlLists")?, "SkelControlLists")? {
+                                field(vm, &list, "ControlHead", "SkelControlListHead")?;
+                            }
+                        }
+                    }
+                    if let Some(cur) = opt_read(vm, node, "MetaDataSkelControlList")? {
+                        elements(&cur, "MetaDataSkelControlList")?;
                     }
                 }
             }
@@ -906,8 +958,24 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 if let Some(mesh) = object_of(&read(vm, component, "SkeletalMesh")?) {
                     let _ = per_bone_weights::skeleton(vm, mesh)?;
                 }
-                elements(&read(vm, anim_set, "TrackBoneNames")?, "TrackBoneNames")?;
-                array_struct_layout(vm, anim_set, "LinkupCache")?;
+                let tracks = elements(&read(vm, anim_set, "TrackBoneNames")?, "TrackBoneNames")?;
+                elements(&read(vm, anim_set, "LinkupCache")?, "LinkupCache")?;
+                let linkup = array_struct_layout(vm, anim_set, "LinkupCache")?;
+                field(vm, &linkup, "BoneToTrackTable", "AnimSetMeshLinkup")?;
+                if has_prop(vm, anim_set, "BoneUseAnimTranslation")?
+                    && elements(&read(vm, anim_set, "BoneUseAnimTranslation")?, "BoneUseAnimTranslation")?.len()
+                        != tracks.len()
+                {
+                    if let Some(v) = opt_read(vm, anim_set, "UseTranslationBoneNames")? {
+                        elements(&v, "UseTranslationBoneNames")?;
+                    }
+                    if let Some(v) = opt_read(vm, anim_set, "ForceUseMeshTranslation")? {
+                        elements(&v, "ForceUseMeshTranslation")?;
+                    }
+                    if let Some(v) = opt_read(vm, anim_set, "ForceMeshTranslationBoneNames")? {
+                        elements(&v, "ForceMeshTranslationBoneNames")?;
+                    }
+                }
             }
         }
         // Section 3 (`CAMERA`): validate ActiveCameraAnimInstance fields and Matinee InterpGroupInst boundary.
@@ -929,12 +997,18 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
         Kind::Slot | Kind::H => {
             read(vm, node, "TargetWeight")?;
             read(vm, node, "SynchNode")?;
-            // Section 5.2: preflight child/owner residency and `OnAnimEnd` lookup when SetTargetAnim will run.
-            if non_additive_sum(vm, &children)? <= 1e-5 {
+            // Section 5.2: simulate step 4's `Children[0].Weight = first_weight` before testing `<= 1e-5` and
+            // preflighting child/owner residency + `OnAnimEnd` lookup for `SetTargetAnim`.
+            let mut after = children.clone();
+            if let Some(first) = after.first_mut() {
+                let w = first_weight(vm, &children)?;
+                set_field(vm, first, "Weight", Value::Float(w), "AnimBlendChild")?;
+            }
+            if non_additive_sum(vm, &after)? <= 1e-5 {
                 let target = opt_int(vm, node, "TargetChildIndex")?;
-                let ci = usize::try_from(target).ok().filter(|&i| i < children.len()).unwrap_or(0);
+                let ci = usize::try_from(target).ok().filter(|&i| i < after.len()).unwrap_or(0);
                 let mut need_on_anim_end = false;
-                for (i, slot) in children.iter().enumerate() {
+                for (i, slot) in after.iter().enumerate() {
                     if i == ci {
                         continue;
                     }
@@ -984,10 +1058,20 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 {
                     let mut req = vec![idx as u8];
                     per_bone_weights::parents_pass(&skel, &mut req);
-                    if has_prop(vm, node, "CachedRefBoneCompSpaceTransform")?
-                        && inverse_ref_bone_comp_space(&skel, &req, idx).is_none()
-                    {
-                        return Err(NotYet::layer_absent(skeletal::NO_BIND_POSE, skeletal::LAYER, skeletal::BONE_RECORD).into());
+                    if has_prop(vm, node, "CachedRefBoneCompSpaceTransform")? {
+                        let atom = read(vm, node, "CachedRefBoneCompSpaceTransform")?;
+                        let r = field(vm, &atom, "Rotation", "BoneAtom")?;
+                        for axis in ["X", "Y", "Z", "W"] {
+                            field(vm, &r, axis, "Quat")?;
+                        }
+                        let t = field(vm, &atom, "Translation", "BoneAtom")?;
+                        for axis in ["X", "Y", "Z"] {
+                            field(vm, &t, axis, "Vector")?;
+                        }
+                        field(vm, &atom, "Scale", "BoneAtom")?;
+                        if inverse_ref_bone_comp_space(&skel, &req, idx).is_none() {
+                            return Err(NotYet::layer_absent(skeletal::NO_BIND_POSE, skeletal::LAYER, skeletal::BONE_RECORD).into());
+                        }
                     }
                 }
             }
@@ -1019,7 +1103,7 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
             }
         }
         Kind::BlendMultiBone => {
-            elements(&read(vm, node, "SourceRequiredBones")?, "SourceRequiredBones")?;
+            let src_req = elements(&read(vm, node, "SourceRequiredBones")?, "SourceRequiredBones")?;
             let list = elements(&read(vm, node, "BlendTargetList")?, "BlendTargetList")?;
             let mut need_skel = false;
             for entry in &list {
@@ -1033,10 +1117,26 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 ] {
                     field(vm, entry, f, "ChildBoneBlendInfo")?;
                 }
-                if let Value::Name(n) = field(vm, entry, "InitTargetStartBone", "ChildBoneBlendInfo")?
-                    && n != NameId::NONE
+                if let Value::Name(start_bone) = field(vm, entry, "InitTargetStartBone", "ChildBoneBlendInfo")?
+                    && start_bone != NameId::NONE
                 {
-                    need_skel = true;
+                    let increase = float(&field(vm, entry, "InitPerBoneIncrease", "ChildBoneBlendInfo")?);
+                    let old_bone = match field(vm, entry, "OldStartBone", "ChildBoneBlendInfo")? {
+                        Value::Name(n) => n,
+                        _ => NameId::NONE,
+                    };
+                    let old_inc = float(&field(vm, entry, "OldBoneIncrease", "ChildBoneBlendInfo")?);
+                    let tgt_req_empty =
+                        elements(&field(vm, entry, "TargetRequiredBones", "ChildBoneBlendInfo")?, "TargetRequiredBones")?
+                            .is_empty();
+                    if !(old_bone == start_bone && old_inc == increase && !tgt_req_empty && !src_req.is_empty()) {
+                        if !increase.is_finite() {
+                            return Err(script(format!(
+                                "AnimNodeBlendMultiBone: InitPerBoneIncrease is not finite ({increase})"
+                            )));
+                        }
+                        need_skel = true;
+                    }
                 }
             }
             if need_skel {
@@ -1085,15 +1185,31 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
         Kind::MultiBlendPerBone => {
             read(vm, node, "PawnOwner")?;
             read(vm, node, "RotationBlendType")?;
-            array_struct_defaults(vm, node, "MaskList")?;
+            let def = array_struct_defaults(vm, node, "MaskList")?;
             let masks = elements(&read(vm, node, "MaskList")?, "MaskList")?;
-            let has_masks = if masks.len() + 1 == children.len() { !masks.is_empty() } else { children.len() > 1 };
-            if has_masks {
+            let active_masks: Vec<Value> = if masks.len() + 1 == children.len() {
+                masks
+            } else {
+                vec![def; children.len().saturating_sub(1)]
+            };
+            if !active_masks.is_empty() {
                 let _ = preflight_mesh_skeleton(vm, component, &path)?;
             }
-            for m in &masks {
+            for m in &active_masks {
                 for f in ["BranchList", "PerBoneWeights", "TransformReqBone", "WeightRuleList"] {
                     field(vm, m, f, "PerBoneMaskInfo")?;
+                }
+                for br in elements(&field(vm, m, "BranchList", "PerBoneMaskInfo")?, "BranchList")? {
+                    field(vm, &br, "BoneName", "BranchInfo")?;
+                    field(vm, &br, "PerBoneWeightIncrease", "BranchInfo")?;
+                }
+                for rule in elements(&field(vm, m, "WeightRuleList", "PerBoneMaskInfo")?, "WeightRuleList")? {
+                    for side in ["FirstNode", "SecondNode"] {
+                        let nr = field(vm, &rule, side, "WeightRule")?;
+                        for nf in ["NodeName", "CachedNode", "CachedSlotNode"] {
+                            field(vm, &nr, nf, "WeightNodeRule")?;
+                        }
+                    }
                 }
             }
         }
@@ -1137,10 +1253,38 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
             for f in ["bAdditive", "bMirror", "SeqNode", "CachedAnimPlayer"] {
                 read(vm, node, f)?;
             }
+            if let Some(o) = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v))
+                && !resident(vm, o)?
+            {
+                return Err(not_read(not_loaded(vm, o)));
+            }
+            let mut cur = node;
+            let mut seen = DetSet::new();
+            while seen.insert(cur) {
+                let ch = slots(vm, cur)?;
+                let Some(last) = ch.last() else { break };
+                let Some(child) = object_of(&field(vm, last, "Anim", "AnimBlendChild")?) else { break };
+                if !resident(vm, child)? {
+                    break;
+                }
+                let child_class = class_of(vm, child)?;
+                if is_a(vm, child_class, "Engine.AnimNodeSequence") {
+                    field(vm, last, "bIsAdditive", "AnimBlendChild")?;
+                    break;
+                } else if is_a(vm, child_class, "Engine.AnimNodeBlendBase") {
+                    cur = child;
+                } else {
+                    break;
+                }
+            }
         }
         Kind::StaggerBlend => {
             read(vm, node, "bMirrorStaggerDef")?;
             read(vm, node, "bMirrorStaggerAlt")?;
+            if children.len() >= 3 {
+                field(vm, &children[1], "bMirrorSkeleton", "AnimBlendChild")?;
+                field(vm, &children[2], "bMirrorSkeleton", "AnimBlendChild")?;
+            }
         }
     }
     Ok(())
@@ -1453,7 +1597,7 @@ fn set_target_anim_slot(
         && let Some(owner) = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v))
     {
         for child in ended_children {
-            crate::actors::send_event(
+            dispatch_state_event(
                 vm,
                 owner,
                 "OnAnimEnd",
@@ -1505,10 +1649,6 @@ fn get_mesh_linkup_index(vm: &mut Vm, anim_set: ObjRef, mesh: ObjRef) -> Result<
     // Resize BoneUseAnimTranslation and ForceUseMeshTranslation when out of sync with TrackBoneNames.
     let write_flag_array = |vm: &mut Vm, prop: &str, name_list_prop: &str| -> Result<(), VmError> {
         if !has_prop(vm, anim_set, prop)? {
-            return Ok(());
-        }
-        let cur = elements(&read(vm, anim_set, prop)?, prop)?;
-        if cur.len() == track_names.len() {
             return Ok(());
         }
         let wanted: Vec<String> = opt_read(vm, anim_set, name_list_prop)?
@@ -1725,7 +1865,7 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
     write(vm, node, "NodeTotalWeight", Value::Float(0.0))?;
     // Section 1 (`ON_INIT`): dispatch zero-arg `OnInit` right after base writes, before B and subclass steps.
     if truth(&read(vm, node, "bCallScriptEventOnInit")?) {
-        crate::actors::send_event(vm, node, "OnInit", vec![])?;
+        dispatch_state_event(vm, node, "OnInit", vec![])?;
     }
     // B.
     if runs_b(k) {

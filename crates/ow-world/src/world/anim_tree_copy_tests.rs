@@ -4535,3 +4535,94 @@ fn anim_node_init_set_active_child_rejects_non_finite_blend_time_and_weight_writ
     assert!(matches!(write_head(&mut x.vm, comp, node, None), Err(VmError::Script { .. })));
     assert_eq!(x.get(node, "BlendTimeToGo"), Value::Float(0.0));
 }
+
+/// Pre-Sol audit regression (#911):
+/// 1. `Kind::Slot` simulates step 4's `first_weight` before testing `non_additive_sum <= 1e-5` (so zeroed non-additive
+///    weights do not falsely run `SetTargetAnim` preflight, while `Children[0]=2.0, Children[1]=-1.0` collapsing to 0.0
+///    DOES preflight `OnAnimEnd`/child residency write-free).
+/// 2. `Kind::H` `check_entry_weights` does not require a mesh skeleton layer when all `CustomAnimDef` entries are `None`
+///    or have `BlendPerBone == false`.
+/// 3. `Kind::StaggerBlend` missing `bMirrorSkeleton` fails write-free in `plan()`.
+#[test]
+fn anim_node_init_audit_slot_step4_entry_weights_and_stagger_preflight() {
+    use crate::world::anim_node_init::{plan, write_head, write_tail};
+
+    let mut x = Fx::new();
+    let blend_base = x.vm.space.classes.by_path(BLEND).unwrap();
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: obj_cls };
+
+    // 1a. Slot with non-additive Children[0]=0.0, Children[1]=0.0 -> step 4 sets Children[0]=1.0 so SetTargetAnim does
+    // NOT run; even if Owner is an unloaded stand-in, plan() must NOT falsely refuse.
+    let slot_cls = x.vm.space.classes.by_path("Engine.AnimNodeSlot").unwrap();
+    let seq_cls = x.vm.space.classes.by_path("Engine.AnimNodeSequence").unwrap();
+    let seq_end_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeSequence", seq_cls, &[("bCauseActorAnimEnd", PropKind::Bool)]);
+    let end_seq = x.vm.space.alloc(seq_end_cls, "EndSeq", None, Origin::Runtime).unwrap();
+    x.set(end_seq, "bCauseActorAnimEnd", Value::Bool(true));
+
+    let comp = x.component();
+    let owner_cls_with_slot = class(&mut x.vm, "Test.OwnerWithSlot", obj_cls, &[("Dummy", PropKind::Int)]);
+    let unloaded_owner = x.vm.space.alloc(owner_cls_with_slot, "UnloadedOwner2", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(unloaded_owner).unwrap().slots.clear();
+    x.set(comp, "Owner", Value::Object(Some(unloaded_owner)));
+
+    let slot = x.vm.space.alloc(slot_cls, "SlotStep4", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, slot, &[(Some(end_seq), 0.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    // Step 4 makes Children[0].Weight = 1.0 -> non_additive_sum = 1.0 > 1e-5 -> SetTargetAnim does NOT run!
+    plan(&x.vm, comp, &[slot], None).expect("step 4 raises weight to 1.0; must not falsely refuse");
+
+    // 1b. Conversely, Children[0]=2.0, Children[1]=-1.0 has raw sum 1.0 > 1e-5, but step 4 clamps Children[0] to 1.0
+    // so post-step-4 sum = 0.0 <= 1e-5 -> SetTargetAnim WILL run and MUST preflight unloaded Owner write-free!
+    let wslot_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeSlot", slot_cls, &[("TargetChildIndex", PropKind::Int)]);
+    let wslot = x.vm.space.alloc(wslot_cls, "WSlotStep4", None, Origin::Runtime).unwrap();
+    x.set(wslot, "TargetChildIndex", Value::Int(1));
+    slots_of(&mut x, wslot, &[(Some(end_seq), 2.0, false, 1.0), (None, -1.0, false, 1.0)]);
+    let before = x.vm.space.heap.committed_writes();
+    match plan(&x.vm, comp, &[wslot], None) {
+        Err(VmError::NotYet(ny)) => assert!(matches!(ny.missing, ow_core::Missing::NotRead), "{ny:?}"),
+        other => panic!("expected write-free NotRead for unloaded Owner on post-step-4 SetTargetAnim, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 2. Kind::H with SkeletalMesh having NO skeleton layer, and CustomAnimDef.BlendPerBone = false:
+    // must succeed without requiring a reference skeleton!
+    let custom_def_cls = class(&mut x.vm, "Test.CustomDef", obj_cls, &[("BlendPerBone", PropKind::Bool)]);
+    let def_off = x.vm.space.alloc(custom_def_cls, "DefOff", None, Origin::Runtime).unwrap();
+    x.set(def_off, "BlendPerBone", Value::Bool(false));
+    let param_st = strukt(&mut x.vm, "WillowGame.WillowAnimNode_WeaponRecoil.SlotAnimParameters", &[
+        ("CustomAnimDef", o.clone()),
+        ("PerBoneWeights", arr(PropKind::Float)),
+        ("TransformReqBone", arr(PropKind::Byte { enum_: None })),
+    ]);
+    let smb_cls = class(&mut x.vm, "WillowGame.WillowAnimNode_WeaponRecoil", slot_cls, &[
+        ("AnimParameters", arr(PropKind::Struct(param_st))),
+        ("SMI", o.clone()),
+    ]);
+    let mesh_cls = x.vm.space.classes.by_path("Engine.SkeletalMesh").unwrap_or_else(|| class(&mut x.vm, "Engine.SkeletalMesh", obj_cls, &[]));
+    let no_skel_mesh = x.vm.space.alloc(mesh_cls, "NoSkelMesh", None, Origin::Runtime).unwrap();
+    let comp2 = x.component();
+    x.set(comp2, "SkeletalMesh", Value::Object(Some(no_skel_mesh)));
+    let smb = x.vm.space.alloc(smb_cls, "SmbNoSkel", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, smb, &[(None, 1.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    let p0 = x.vm.space.classes.struct_layout(param_st).unwrap().zero().clone();
+    let mut p1 = p0.clone();
+    set_field(&x.vm, &mut p1, "CustomAnimDef", Value::Object(Some(def_off)), "SlotAnimParameters").unwrap();
+    set_field(&x.vm, &mut p1, "PerBoneWeights", Value::array(vec![Value::Float(0.5)]), "SlotAnimParameters").unwrap();
+    x.set(smb, "AnimParameters", Value::array(vec![p0, p1]));
+    plan(&x.vm, comp2, &[smb], None).expect("BlendPerBone=false must not require skeleton layer");
+    write_head(&mut x.vm, comp2, smb, None).unwrap();
+    write_tail(&mut x.vm, comp2, smb).unwrap();
+    let params_after = x.get(smb, "AnimParameters").elements().unwrap().to_vec();
+    assert!(field(&x.vm, &params_after[1], "PerBoneWeights", "SlotAnimParameters").unwrap().elements().unwrap().is_empty());
+
+    // 3. Kind::StaggerBlend with >=3 children on a fixture whose AnimBlendChild lacks `bMirrorSkeleton` fails write-free.
+    let stagger_cls = class(&mut x.vm, "WillowGame.WillowStaggerAnimNodeBlend", blend_base, &[
+        ("bMirrorStaggerDef", PropKind::Bool),
+        ("bMirrorStaggerAlt", PropKind::Bool),
+    ]);
+    let stagger = x.vm.space.alloc(stagger_cls, "StaggerMissingField", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, stagger, &[(None, 1.0, false, 1.0), (None, 0.0, false, 1.0), (None, 0.0, false, 1.0)]);
+    let before = x.vm.space.heap.committed_writes();
+    assert!(matches!(plan(&x.vm, comp2, &[stagger], None), Err(VmError::Script { .. })));
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}
