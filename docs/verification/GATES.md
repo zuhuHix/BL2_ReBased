@@ -62,21 +62,21 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-TREE-TICKS-AND-AIM-OFFSET-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-tree-ticks-and-aim-offset-gaps from main 36afe723):** AI-assisted (Antigravity).
-NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md closes all **15** remaining `NotRead` stops across
-`crates/ow-world/src/world/tree_ticks.rs` (**8/8**) and `crates/ow-world/src/world/aim_offset.rs` (**7/7**; 0 `NotRead`
-remaining in either file): (1) `tree_ticks.rs` — `WillowAnimNodeSequenceAdditiveBlend::SetAnim` builds `"Add_"` +
-current `this.AnimSeqName` after `Super::SetAnim`, so `AUTO_NAME_ISSUING` implements directly as `"Add_" + kept_name`;
+NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md closes the **15** listed `NotRead` stops across
+`crates/ow-world/src/world/tree_ticks.rs` (**8/8**) and `crates/ow-world/src/world/aim_offset.rs` (**7/7**): (1)
+`tree_ticks.rs` — `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim` builds `"Add_"` + the node's current
+`AnimSeqName` after the parent `SetAnim`, so `AUTO_NAME_ISSUING` implements directly as `"Add_" + kept_name`;
 exhaustive 57-class `AnimNode` / `AnimTree` scan finds exactly 52 empty no-ops, 3 sequence-family nodes, and 2
 `AnimNodeSequenceBlendBase` / `AnimNodeSequenceBlendByAim` nodes (clearing each `Anims[i].AnimInfo` while keeping
-`AnimName`), replacing the 28-class allowlist (non-`AnimNode` / stand-in -> `NotPorted`); `AnimSequence.MetaData`
-`AnimUnset` scan finds only 3 classes (base `AnimMetaData` no-op; `AnimMetaData_SkelControl` / `KeyFrame` skel-control
-detach -> `NotPorted`, empty/no-`SkelComponent`/empty-list implemented directly); `AnimSet::GetMeshLinkupIndex` /
-`FAnimSetMeshLinkup::BuildLinkup` fully read (`LINKUP` -> `NotPorted` native cache boundary); and `NOT_LOADED` /
-`TICK_NODE_NOT_LOADED` -> `NotPorted`; (2) `aim_offset.rs` — `UpdateListOfRequiredBones` / `EnsureParentsPresent`
-impose no `> 256` bone or `> 255` component limit (`AimCpntIndexLUT` sized to `RefSkeleton.Num()`, indices truncate to
-low 8 bits mod 256), closing all 4 `PAST_A_BYTE` stops directly, while `NODE_NOT_LOADED`, `TEMPLATE_NOT_LOADED`, and
-`COMPONENT_NOT_LOADED` reclassify to `NotPorted`. No code changed, so no measured number moved. UNVERIFIED in game.
-Decision `2026-12-05-81`.
+`AnimName`), replacing the 28-class allowlist (non-`AnimNode` / stand-in reclassifies as `NotPorted`);
+`AnimSequence.MetaData` `AnimUnset` scan finds only 3 classes (base `AnimMetaData` no-op; `AnimMetaData_SkelControl` /
+`KeyFrame` skel-control detach reclassifies as `NotPorted`, empty/no-`SkelComponent`/empty-list implemented directly);
+`Engine.AnimSet` mesh link-up index lookup and link-up table builder fully read (`LINKUP` reclassifies as `NotPorted`
+native cache boundary); and `NOT_LOADED` / `TICK_NODE_NOT_LOADED` reclassify as `NotPorted`; (2) `aim_offset.rs` —
+required-bones rebuilding and parent-bone insertion impose no `> 256` bone or `> 255` component limit
+(`AimCpntIndexLUT` sized to `RefSkeleton.Num()`, indices truncate to low 8 bits mod 256), closing all 4 `PAST_A_BYTE`
+stops directly, while `NODE_NOT_LOADED`, `TEMPLATE_NOT_LOADED`, and `COMPONENT_NOT_LOADED` reclassify to `NotPorted`.
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-81`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
