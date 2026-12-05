@@ -828,6 +828,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): headless presentation stand-ins for link 13-14
         // bleed-out natives (Off only; logs its own set-up line; UNVERIFIED).
         ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
+        // Hub ruling 2026-12-04-26 (decision 2026-12-04-30, review r1 of #852 MED-5): headless XP/level-up presentation
+        // and Leviathan telemetry stand-in (Off only; logs its own set-up line; UNVERIFIED).
+        ow_combat::xp::enable_headless_xp_presentation_no_op(&mut world.vm)?;
         // Hub ruling 1 on #597 (NATIVE_PARTICLE_ACTIVATION.md section 7; PR #881 r1 finding 5): supply the approved
         // slice particle engine flags for link 13-14 screen-particle SetTemplate / ActivateSystem (Off only; UNVERIFIED).
         {
