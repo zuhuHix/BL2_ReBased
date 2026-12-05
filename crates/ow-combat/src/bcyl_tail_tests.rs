@@ -563,6 +563,25 @@ fn try_full_body_gib_execution_preflight_and_edge_cases() {
     let before = x.marks();
     assert_eq!(not_read(try_full_body_gib(&mut x.vm, ai, 10.0, Some(pc), None, None).unwrap_err()), GIB_PLAYER_STATS_NOT_READ);
     assert_eq!(x.marks(), before, "write-free on PlayerStats NotRead");
+    // Unloaded non-WillowPlayerController InstigatedBy is never dereferenced (residency-only-on-dereference).
+    let cold_ctrl = x.make("Engine.PlayerController");
+    x.vm.space.heap.get_mut(cold_ctrl).unwrap().slots.clear();
+    let ai_cold_ctrl = x.make("WillowGame.WillowAIPawn");
+    x.set(ai_cold_ctrl, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai_cold_ctrl, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai_cold_ctrl, "bDidServerGibPawn", Value::Bool(true));
+    assert!(try_full_body_gib(&mut x.vm, ai_cold_ctrl, 10.0, Some(cold_ctrl), None, None).unwrap());
+    // Unloaded WillowPlayerController InstigatedBy IS dereferenced for PlayerStats -> NotRead write-free.
+    let cold_wpc = x.make("WillowGame.WillowPlayerController");
+    x.vm.space.heap.get_mut(cold_wpc).unwrap().slots.clear();
+    let ai_cold_wpc = x.make("WillowGame.WillowAIPawn");
+    x.set(ai_cold_wpc, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai_cold_wpc, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai_cold_wpc, "bDidServerGibPawn", Value::Bool(true));
+    let before = x.marks();
+    let err_cold_wpc = try_full_body_gib(&mut x.vm, ai_cold_wpc, 10.0, Some(cold_wpc), None, None).unwrap_err();
+    assert!(matches!(err_cold_wpc, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_cold_wpc:?}");
+    assert_eq!(x.marks(), before, "write-free on unloaded WillowPlayerController");
     // PlayerStats == None -> clean no-op and succeeds.
     x.set(pc, "PlayerStats", Value::Object(None));
     assert!(try_full_body_gib(&mut x.vm, ai, 10.0, Some(pc), None, None).unwrap());

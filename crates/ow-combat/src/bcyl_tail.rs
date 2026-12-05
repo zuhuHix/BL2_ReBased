@@ -535,10 +535,10 @@ fn check_instigator_stats(vm: &Vm, instigated_by: Option<ObjRef>, what: &str) ->
     let Some(inst) = instigated_by else {
         return Ok(());
     };
-    resident(vm, inst)?;
     if !is_a(vm, inst, "WillowGame.WillowPlayerController")? {
         return Ok(());
     }
+    resident(vm, inst)?;
     if scalar_object(vm, inst, "PlayerStats", what)?.is_some() {
         return Err(NotYet::not_read(GIB_PLAYER_STATS_NOT_READ, RECORD_TRY_GIB).into());
     }
