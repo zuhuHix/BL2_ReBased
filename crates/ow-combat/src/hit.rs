@@ -1547,16 +1547,54 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     let mind = instantiate_from_defaults(vm, mind_class)?;
     set_required(vm, mind, "Role", Value::Byte(authority), unit)?;
     set_required(vm, mind, "WorldInfo", Value::Object(world), unit)?;
+    // Off only (PR #909 r2 MED 4): preflight `MyWillowMind` and `TargetingDef` writes on the new `WillowAIComponent`
+    // via `Heap::check_write_in` BEFORE joining `mind` to `WorldInfo.ControllerList`, so a rejected destination slot
+    // never leaves an orphan controller in `ControllerList`. `ParityMode::Reference` is unchanged.
+    let prebuilt_off_component = if vm.parity == ParityMode::Off
+        && get(vm, mind, "AIComponent")?.is_some()
+        && let Some(component_class) = off_component_class
+    {
+        let component = instantiate_from_defaults(vm, component_class)?;
+        if let Some(p) = vm.space.prop(component_class, "MyWillowMind") {
+            vm.space.heap.check_write_in(
+                &vm.space.classes,
+                component,
+                ow_object::ids::PropAddr::scalar(p),
+                &[],
+                &Value::Object(Some(mind)),
+            )?;
+        }
+        if let Some((targeting, _)) = off_targeting
+            && let Some(p) = vm.space.prop(component_class, "TargetingDef")
+        {
+            vm.space.heap.check_write_in(
+                &vm.space.classes,
+                component,
+                ow_object::ids::PropAddr::scalar(p),
+                &[],
+                &Value::Object(Some(targeting)),
+            )?;
+        }
+        Some((component_class, component))
+    } else {
+        None
+    };
     // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
     // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): right after the mind's WorldInfo is set and before any
     // write standing for Possess (Pawn, pawn.Controller).
     ow_world::actors::harness_join_controller(vm, mind)?;
     set_required(vm, mind, "AIClass", Value::Object(Some(class)), unit)?;
     set_required(vm, mind, "Pawn", Value::Object(Some(pawn)), unit)?;
-    if get(vm, mind, "AIComponent")?.is_some()
-        && let Ok(component_class) = vm.find_class("WillowGame.WillowAIComponent")
-    {
-        let component = instantiate_from_defaults(vm, component_class)?;
+    let component_pair = match prebuilt_off_component {
+        Some(pair) => Some(pair),
+        None if get(vm, mind, "AIComponent")?.is_some() => vm
+            .find_class("WillowGame.WillowAIComponent")
+            .ok()
+            .map(|c| instantiate_from_defaults(vm, c).map(|o| (c, o)))
+            .transpose()?,
+        None => None,
+    };
+    if let Some((component_class, component)) = component_pair {
         set(vm, mind, "AIComponent", Value::Object(Some(component)))?;
         // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): bind `AIComponent.MyWillowMind` reverse link
         // so `WillowAIComponent.GetThreatLevel` resolves before the first tick or attack notification, plus bind

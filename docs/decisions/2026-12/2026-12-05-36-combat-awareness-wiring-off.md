@@ -26,12 +26,13 @@ new dependency (`ow-cli` already depends on `ow-ai`) and no loosened bounds chec
     shadows (`ParityMode::Reference` unchanged). Callers that do not call `ow_ai::awareness::vm::install` still get
     honest `NotYet { LayerAbsent }`.
   - `crates/ow-combat/src/hit.rs` (`adopt`, Off only): preloads `AIClass.AIDef`, `AIDef.TargetingDef`, and `AIDef`'s
-    behavior providers before joining `mind` to `ControllerList`; right after instantiating `WillowAIComponent`, binds
-    `AIComponent.MyWillowMind` and `AIComponent.TargetingDef` while leaving `AIComponent.AIDef == None` (per
-    `NATIVE_AI_CLEAR_STATE.md` §1.6, decision `2026-12-05-52`: spawn leaves `AIComponent.AIDef == None` until `InitAI`
-    clones a private per-AI `AIDef` via `TheAIFactory.GetAIDef`, so shared cooked `NodeList[*].Action` templates are
-    never corrupted on `ClearState` -> `ReturnAIDef` -> `AIDefinition.Reset()`), logging `harness input:` lines
-    (UNVERIFIED).
+    behavior providers and validates `AIComponent.MyWillowMind` / `TargetingDef` destination writes via
+    `Heap::check_write_in` before joining `mind` to `ControllerList`; binds `AIComponent.MyWillowMind` and
+    `AIComponent.TargetingDef` while leaving `AIComponent.AIDef == None` (per `NATIVE_AI_CLEAR_STATE.md` §1.6 and
+    decision `2026-12-05-52`, carried by prerequisite PR `#925` `docs/native-ai-factory-return-aidef` landing ahead of
+    `#909`: spawn leaves `AIComponent.AIDef == None` until `InitAI` clones a private per-AI `AIDef` via
+    `TheAIFactory.GetAIDef`, so shared cooked `NodeList[*].Action` templates are never corrupted on `ClearState` ->
+    `ReturnAIDef` -> `AIDefinition.Reset()`), logging `harness input:` lines (UNVERIFIED).
   - `crates/ow-combat/src/reset_ai.rs`: exposes read-only `pub fn targetables(vm: &Vm) -> Result<Vec<ObjRef>, VmError>`
     over `TargetableList` (both enemy and player pawns are already registered via `harness_register_targetable`).
   - `crates/ow-cli/src/cmd/slice_gate.rs` (`run_combat`, Off only, approved Hub Ruling L3-R1): installs
@@ -65,7 +66,7 @@ new dependency (`ow-cli` already depends on `ow-ai`) and no loosened bounds chec
     `GearboxMind.PawnDied` -> `Controller.PawnDied` -> `UnPossess()` clearing `mind.Pawn = None` while leaving
     `WillowAIPawn.MyWillowMind` set) and then calls `MyWillowMind.NotifyAttackedBy(attackerPawn, true)` at bytecode
     offset 521.
-- **Follow-up (2026-12-05, JOB 132 5-link `ClearState` regression; `NATIVE_AI_CLEAR_STATE.md` §1.6, decision `2026-12-05-52`):**
+- **Follow-up (2026-12-05, JOB 132 5-link `ClearState` regression; `NATIVE_AI_CLEAR_STATE.md` §1.6 and decision `2026-12-05-52` in prerequisite PR `#925` `docs/native-ai-factory-return-aidef`):**
   - `crates/ow-combat/src/hit.rs` (`adopt`, Off only; `ParityMode::Reference` unchanged): stopped writing the shared
     cooked `AIClass.AIDef` asset onto `AIComponent.AIDef`. `adopt` still preloads `AIClass.AIDef` (and its
     `TargetingDef` / behavior providers) before joining `ControllerList` and still binds `AIComponent.MyWillowMind` and

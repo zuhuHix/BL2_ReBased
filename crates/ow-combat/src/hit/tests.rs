@@ -951,3 +951,128 @@ fn adopt_off_failed_aidef_load_does_not_leave_orphan_controller() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PR #909 r2 MED 4: if `WillowAIComponent.MyWillowMind` or `WillowAIComponent.TargetingDef` has a destination slot
+/// that rejects the value, `adopt` must fail via `Heap::check_write_in` BEFORE joining `WorldInfo.ControllerList`
+/// so no orphan `WillowMind` is left in `ControllerList`.
+#[test]
+fn adopt_rejected_component_binding_does_not_leave_orphan_controller() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_attr::registry::AttributeSystem;
+    use ow_core::ObjectPath;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+    use ow_world::actors::Actors;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    let empty_script = |t: &mut ScriptToy, owner: i32, name: &str, params: &[Param]| {
+        t.function(owner, name, params, None, &[], &FunctionSpec::new(SCRIPT, name), |_| {
+            let mut a = Asm::new();
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        });
+    };
+
+    for bad_field in ["MyWillowMind", "TargetingDef"] {
+        let mut w = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "ByteProperty", "IntProperty", "BoolProperty"]);
+        let obj = w.class("Object", 0);
+        let actor = w.class("Actor", obj);
+        w.prop("Byte", actor, "Role", 0, 0);
+        w.prop("Object", actor, "WorldInfo", 0, obj);
+        w.prop("Bool", actor, "bDeleteMe", 0, 0);
+        let wi_cls = w.class("WorldInfo", actor);
+        w.prop("Object", wi_cls, "ControllerList", 0, obj);
+        let pawn_cls = w.class("WillowAIPawn", actor);
+        w.prop("Int", pawn_cls, "ExpLevel", 0, 0);
+        w.prop("Int", pawn_cls, "GameStage", 0, 0);
+        w.prop("Object", pawn_cls, "AIClass", 0, obj);
+        w.prop("Object", pawn_cls, "Controller", 0, obj);
+        w.prop("Object", pawn_cls, "MyWillowMind", 0, obj);
+        let mind_cls = w.class("WillowMind", actor);
+        w.prop("Object", mind_cls, "NextController", 0, obj);
+        w.prop("Object", mind_cls, "AIClass", 0, obj);
+        w.prop("Object", mind_cls, "Pawn", 0, obj);
+        w.prop("Object", mind_cls, "AIComponent", 0, obj);
+        w.prop("Object", mind_cls, "MyWillowPawn", 0, obj);
+        w.prop("Object", mind_cls, "CharacterClass", 0, obj);
+        empty_script(&mut w, mind_cls, "InitializeCharacterClass", &[]);
+        let comp_cls = w.class("WillowAIComponent", obj);
+        if bad_field == "MyWillowMind" {
+            // Wrong kind (Int) so MyWillowMind rejects Value::Object(Some(mind)).
+            w.prop("Int", comp_cls, "MyWillowMind", 0, 0);
+            w.prop("Object", comp_cls, "TargetingDef", 0, obj);
+        } else {
+            w.prop("Object", comp_cls, "MyWillowMind", 0, obj);
+            // Wrong kind (Int) so TargetingDef rejects Value::Object(Some(targeting)).
+            w.prop("Int", comp_cls, "TargetingDef", 0, 0);
+        }
+        w.prop("Object", comp_cls, "AIDef", 0, obj);
+        let ai_class_def = w.class("AIClassDefinition", obj);
+        w.prop("Object", ai_class_def, "HealthPoolDefinition", 0, obj);
+        w.prop("Object", ai_class_def, "AIDef", 0, obj);
+        let ai_def_cls = w.class("WillowAIDefinition", obj);
+        w.prop("Object", ai_def_cls, "TargetingDef", 0, obj);
+        let targeting_cls = w.class("AITargetingDefinition", obj);
+        let hp_def_cls = w.class("ResourcePoolDefinition", obj);
+
+        let none = w.none;
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&none);
+        let hp_exp = w.p.add_export(hp_def_cls, "HP_0", empty.clone());
+        let tgt_exp = w.p.add_export(targeting_cls, "Tgt_0", empty);
+        let mut aidef_bytes = ints(&[0]);
+        aidef_bytes.extend(w.p.object_tag("TargetingDef", tgt_exp));
+        aidef_bytes.extend_from_slice(&none);
+        let aidef_exp = w.p.add_export(ai_def_cls, "AIDef_0", aidef_bytes);
+        let mut cls_bytes = ints(&[0]);
+        cls_bytes.extend(w.p.object_tag("HealthPoolDefinition", hp_exp));
+        cls_bytes.extend(w.p.object_tag("AIDef", aidef_exp));
+        cls_bytes.extend_from_slice(&none);
+        w.p.add_export(ai_class_def, "GoodAIClass", cls_bytes);
+        let wg_bytes = w.p.build();
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-adopt-slot-{}-{}-{}",
+            bad_field,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 1] = [("WillowGame.upk", &wg_bytes)];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let actor_id = vm.find_class("WillowGame.Actor").unwrap();
+        let wi_id = vm.find_class("WillowGame.WorldInfo").unwrap();
+        let world_info = vm.space.alloc(wi_id, "WorldInfo_0", None, Origin::Runtime).unwrap();
+        let actors = vm.add_service(Actors::new(actor_id)).unwrap();
+        actors.borrow_mut().place_world_info(world_info).unwrap();
+        let cs = vm.add_service(CombatState::default()).unwrap();
+        cs.borrow_mut().world = Some(world_info);
+
+        let pawn_id = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+        let pawn = vm.space.alloc(pawn_id, "ToyAI_BadSlot", None, Origin::Runtime).unwrap();
+        let good_cls = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse("WillowGame.GoodAIClass").unwrap())
+            .unwrap()
+            .unwrap();
+        access::set(&mut vm, pawn, "AIClass", Value::Object(Some(good_cls))).unwrap();
+
+        let err = adopt(&mut vm, pawn, 4, 4).unwrap_err();
+        assert!(
+            matches!(err, VmError::Heap(_)),
+            "{bad_field}: expected rejected destination slot Heap error, got {err:?}"
+        );
+        assert_eq!(
+            access::object(&mut vm, world_info, "ControllerList").unwrap(),
+            None,
+            "{bad_field}: rejected component assignment must not leave an orphan WillowMind in ControllerList"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
