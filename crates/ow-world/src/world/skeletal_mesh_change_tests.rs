@@ -34,12 +34,19 @@ const LOD_INFO: &str = "Engine.SkeletalMesh.SkelMeshComponentLODInfo";
 
 /// The component's fields, except `bHasValidBodies` (declared per class below).
 /// `lod` is `LODInfo`'s element (kind, type reference).
-fn component_fields(t: &mut ScriptToy, c: i32, object: i32, mesh: i32, lod: (&str, i32)) {
+fn component_fields(t: &mut ScriptToy, c: i32, object: i32, mesh: i32, scene: i32, lod: (&str, i32)) {
     t.prop("Object", c, "SkeletalMesh", 0, mesh);
     toy_array_of(t, c, "SpaceBases", "Int", 0);
-    for (n, k) in [("PhysicsAssetInstance", object), ("Animations", object), ("ParentAnimComponent", object), ("PhysicsAsset", object)] {
+    for (n, k) in [
+        ("Owner", object),
+        ("PhysicsAssetInstance", object),
+        ("Animations", object),
+        ("ParentAnimComponent", object),
+        ("PhysicsAsset", object),
+    ] {
         t.prop("Object", c, n, 0, k);
     }
+    t.prop("Struct", c, "Scene", 0, scene);
     t.prop("Bool", c, "bAttached", 0, 0);
     t.prop("Bool", c, "bAnimTreeInitialised", 0, 0);
     toy_array_of(t, c, "MorphSets", "Object", object);
@@ -119,30 +126,32 @@ fn packages() -> Vec<(&'static str, Vec<u8>)> {
         let lod = lod_struct(&mut t, "SkelMeshComponentLODInfo", "InstanceWeightUsage", ("InstanceWeightIdx", "Int"));
         let bad_lod = lod_struct(&mut t, "ToyBadLODInfo", "InstanceWeightUsage", ("InstanceWeightIdx", "Byte"));
         let renamed_lod = lod_struct(&mut t, "ToyRenamedLODInfo", "ToyUsage", ("ToyIdx", "Int"));
+        let scene_ptr = toy_struct(&mut t, mesh, "Pointer", None);
+        t.prop("Int", scene_ptr, "Dummy", 0, 0);
         let good = ("Struct", lod);
         let component = t.class("SkeletalMeshComponent", object);
-        component_fields(&mut t, component, object, object, good);
+        component_fields(&mut t, component, object, object, scene_ptr, good);
         t.prop("Bool", component, "bHasValidBodies", 0, 0);
         // Row D's cases: bHasValidBodies an int; no bHasValidBodies.
         let int_bodies = t.class("ToyIntBodiesComponent", object);
-        component_fields(&mut t, int_bodies, object, object, good);
+        component_fields(&mut t, int_bodies, object, object, scene_ptr, good);
         t.prop("Int", int_bodies, "bHasValidBodies", 0, 0);
         let no_bodies = t.class("ToyNoBodiesComponent", object);
-        component_fields(&mut t, no_bodies, object, object, good);
+        component_fields(&mut t, no_bodies, object, object, scene_ptr, good);
         // FIX-645-PREFLIGHT: bHasValidBodies declared first, so it takes the last slot (the toy's slots run in reverse
         // declaration order) and a cut there leaves every slot the rows read.
         let late_bodies = t.class("ToyLateBodiesComponent", object);
         t.prop("Bool", late_bodies, "bHasValidBodies", 0, 0);
-        component_fields(&mut t, late_bodies, object, object, good);
+        component_fields(&mut t, late_bodies, object, object, scene_ptr, good);
         // IMPL-ROW15: an entry struct whose default is not the note's, and LODInfo declared as ints.
         let bad_default = t.class("ToyBadLodComponent", object);
-        component_fields(&mut t, bad_default, object, object, ("Struct", bad_lod));
+        component_fields(&mut t, bad_default, object, object, scene_ptr, ("Struct", bad_lod));
         t.prop("Bool", bad_default, "bHasValidBodies", 0, 0);
         let renamed = t.class("ToyRenamedLodComponent", object);
-        component_fields(&mut t, renamed, object, object, ("Struct", renamed_lod));
+        component_fields(&mut t, renamed, object, object, scene_ptr, ("Struct", renamed_lod));
         t.prop("Bool", renamed, "bHasValidBodies", 0, 0);
         let int_lod = t.class("ToyIntLodComponent", object);
-        component_fields(&mut t, int_lod, object, object, ("Int", 0));
+        component_fields(&mut t, int_lod, object, object, scene_ptr, ("Int", 0));
         t.prop("Bool", int_lod, "bHasValidBodies", 0, 0);
         let holder = t.class("ToyHolder", object);
         for n in ["Lazy", "Lazy2", "Broken"] {
@@ -351,7 +360,7 @@ fn some(o: ObjRef) -> Value {
 fn kind(e: VmError) -> (Missing, String) {
     match e {
         VmError::NotYet(n) => {
-            assert_eq!(n.record, CHANGE_RECORD, "{n}");
+            assert!(n.record == CHANGE_RECORD || n.record == GAPS_RECORD, "{n}");
             (n.missing, n.what.to_string())
         }
         other => panic!("expected a NotYet, got {other:?}"),
@@ -406,7 +415,17 @@ fn each_unported_path_refuses_before_any_write() {
     let cases: Vec<(&str, Setter, bool, Missing, &str)> = vec![
         ("7 keep", Box::new(|x, c, _| x.put(c, "SpaceBases", Value::array(vec![Value::Int(1)]))), true, Missing::LayerAbsent(BONES_LAYER), KEEP),
         ("8 physics instance", Box::new(|x, c, o| x.put(c, "PhysicsAssetInstance", some(o))), false, Missing::LayerAbsent(PHYSICS_INSTANCE_LAYER), PHYSICS_INSTANCE),
-        ("9 attached", Box::new(|x, c, _| x.put(c, "bAttached", Value::Bool(true))), false, Missing::NotRead, ATTACHED),
+        (
+            "9 attached with non-zero Scene",
+            Box::new(|x, c, _| {
+                x.put(c, "bAttached", Value::Bool(true));
+                let ptr = x.vm.space.classes.struct_by_path("Engine.SkeletalMesh.Pointer").unwrap();
+                x.put(c, "Scene", Value::structure(ptr, vec![Value::Int(1)]));
+            }),
+            false,
+            Missing::LayerAbsent(RENDER_SCENE_LAYER),
+            ATTACHED,
+        ),
         ("10 tree", Box::new(|x, c, o| x.put(c, "Animations", some(o))), false, Missing::NotPorted, TREE),
         ("12 parent", Box::new(|x, c, o| x.put(c, "ParentAnimComponent", some(o))), false, Missing::LayerAbsent(BONE_NAMES_LAYER), PARENT_BONES),
         ("13 physics asset", Box::new(|x, c, o| x.put(c, "PhysicsAsset", some(o))), false, Missing::LayerAbsent(BONE_NAMES_LAYER), VALID_BODIES),
@@ -449,8 +468,10 @@ fn mixed_cases_report_the_earlier_row() {
     assert_eq!(kind(x.refused(c, vec![some(b)])).0, Missing::LayerAbsent(TRANSFORM_LAYER));
     let c = x.component(Some(a));
     x.put(c, "bAttached", Value::Bool(true));
+    let ptr = x.vm.space.classes.struct_by_path("Engine.SkeletalMesh.Pointer").unwrap();
+    x.put(c, "Scene", Value::structure(ptr, vec![Value::Int(1)]));
     x.put(c, "Animations", some(a));
-    assert_eq!(kind(x.refused(c, vec![some(b)])).1, ATTACHED);
+    assert_eq!(kind(x.refused(c, vec![some(b)])), (Missing::LayerAbsent(RENDER_SCENE_LAYER), ATTACHED.to_string()));
     let zero = x.export("Mesh_Zero");
     let c = x.component(Some(a));
     x.put(c, "MorphSets", Value::array(vec![some(a)]));
@@ -712,6 +733,7 @@ fn a_receiver_missing_a_slot_writes_nothing() {
         "Animations",
         "ParentAnimComponent",
         "PhysicsAsset",
+        "Scene",
         "bAttached",
         "bAnimTreeInitialised",
         "MorphSets",
@@ -803,4 +825,54 @@ fn reference_binds_nothing() {
     ow_vm::api::NativePack::register(&crate::world::Pack, &mut vm).unwrap();
     assert!(!vm.native_keys().any(|k| k == SET_SKELETAL_MESH));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Section 5.4 (`NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md` section 4): `FComponentReattachContext` is a no-op when
+/// `Scene` is zero even with `bAttached == true`, and refuses with `LayerAbsent("the render scene")` when `Scene` is
+/// non-zero and (`bAttached == true` or old `SkeletalMesh == None`).
+#[test]
+fn attached_reattach_context_gates_on_scene() {
+    let mut x = fx();
+    let (a, b) = (x.export("Mesh_A"), x.export("Mesh_B"));
+    let ptr = x.vm.space.classes.struct_by_path("Engine.SkeletalMesh.Pointer").unwrap();
+    let zero_scene = Value::structure(ptr, vec![Value::Int(0)]);
+    let live_scene = Value::structure(ptr, vec![Value::Int(42)]);
+
+    // 1. bAttached == true with Scene == 0 succeeds; bAttached, Scene, and Owner stay intact and SpaceBases empty.
+    let c = x.component(Some(a));
+    x.put(c, "bAttached", Value::Bool(true));
+    x.put(c, "Scene", zero_scene.clone());
+    x.put(c, "Owner", some(a));
+    x.put(c, "SpaceBases", Value::array(vec![Value::Int(9)]));
+    x.call(c, vec![some(b)]).unwrap();
+    assert_eq!(x.get(c, "SkeletalMesh"), some(b));
+    assert_eq!(x.get(c, "bAttached"), Value::Bool(true));
+    assert_eq!(x.get(c, "Scene"), zero_scene);
+    assert_eq!(x.get(c, "Owner"), some(a));
+    assert_eq!(x.get(c, "SpaceBases"), Value::array(vec![]));
+
+    // 2. bAttached == true with non-zero Scene refuses LayerAbsent("the render scene") before any write.
+    let c = x.component(Some(a));
+    x.put(c, "bAttached", Value::Bool(true));
+    x.put(c, "Scene", live_scene.clone());
+    match x.refused(c, vec![some(b)]) {
+        VmError::NotYet(n) => assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::LayerAbsent(RENDER_SCENE_LAYER), ATTACHED, GAPS_RECORD)),
+        other => panic!("expected LayerAbsent, got {other:?}"),
+    }
+
+    // 3. bAttached == false with old SkeletalMesh == None and non-zero Scene refuses LayerAbsent("the render scene").
+    let c = x.component(None);
+    x.put(c, "bAttached", Value::Bool(false));
+    x.put(c, "Scene", live_scene.clone());
+    match x.refused(c, vec![some(b)]) {
+        VmError::NotYet(n) => assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::LayerAbsent(RENDER_SCENE_LAYER), ATTACHED, GAPS_RECORD)),
+        other => panic!("expected LayerAbsent, got {other:?}"),
+    }
+
+    // 4. bAttached == false with old SkeletalMesh == Some(a) (IsValidComponent() true) and non-zero Scene succeeds.
+    let c = x.component(Some(a));
+    x.put(c, "bAttached", Value::Bool(false));
+    x.put(c, "Scene", live_scene);
+    x.call(c, vec![some(b)]).unwrap();
+    assert_eq!(x.get(c, "SkeletalMesh"), some(b));
 }

@@ -26,7 +26,10 @@
 //! **C. The unported paths, in the native's step order** (the note's step in brackets):
 //! 7. [1] `bKeepSpaceBases` with a current mesh and a non-empty `SpaceBases`: `LayerAbsent(`[`BONES_LAYER`]`)`;
 //! 8. [2] a set `PhysicsAssetInstance`: `LayerAbsent(`[`PHYSICS_INSTANCE_LAYER`]`)`;
-//! 9. [5] `bAttached`: `NotRead`, the detach and re-attach with its pose update ([`ATTACHED`]);
+//! 9. [5] `FComponentReattachContext` (`NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md` section 4): read `bAttached` and
+//!    `ActorComponent.Scene` (a pointer struct). When `Scene` is zero/null, the reattach context is inactive (no-op)
+//!    even when `bAttached` is true. When `Scene` is non-zero and (`bAttached` is true or old `SkeletalMesh` is
+//!    `None`, where `IsValidComponent()` is false), refuse with `LayerAbsent(`[`RENDER_SCENE_LAYER`]`)` ([`ATTACHED`]);
 //! 10. [8] a set `Animations`: `NotPorted`, the tree's per-bone state ([`TREE`]);
 //! 11. [9] the transform (the hub's ruling, UNVERIFIED): each set mesh's `Origin` (a [`VECTOR`]: `X`, `Y`, `Z` floats)
 //!     and `RotOrigin` (a [`ROTATOR`]: `Pitch`, `Yaw`, `Roll` ints), the old mesh's first. Another declaration, or
@@ -78,10 +81,14 @@ pub const SET_SKELETAL_MESH: &str = "SkeletalMeshComponent.SetSkeletalMesh(objec
 pub const RECORD: &str = "NATIVE_SET_SKELETAL_MESH.md";
 /// The record of the mesh change's rows (B to D).
 pub const CHANGE_RECORD: &str = "docs/verification/NATIVE_SKELMESH_MESH_CHANGE.md";
+/// The record of the reattach-context gap (row 9).
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md";
 /// Row 7's layer: the component's bone transforms.
 pub const BONES_LAYER: &str = "a skeletal mesh component's bone transforms";
 /// Row 8's layer.
 pub const PHYSICS_INSTANCE_LAYER: &str = "a skeletal physics instance";
+/// Row 9's layer: the render scene (when `ActorComponent.Scene` is non-zero).
+pub const RENDER_SCENE_LAYER: &str = "the render scene";
 /// Row 11's layer.
 pub const TRANSFORM_LAYER: &str = "a component transform";
 /// Rows 12 and 13's layer.
@@ -233,9 +240,14 @@ fn answer(vm: &Vm, component: ObjRef, new_mesh: Option<ObjRef>, keep_space_bases
     if object(space, component, "PhysicsAssetInstance")?.is_some() {
         return Err(NotYet::layer_absent(PHYSICS_INSTANCE, PHYSICS_INSTANCE_LAYER, CHANGE_RECORD).into());
     }
-    // Row 9.
-    if flag(space, component, "bAttached")? {
-        return Err(NotYet::not_read(ATTACHED, CHANGE_RECORD).into());
+    // Row 9: FComponentReattachContext (NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md section 4).
+    // Active only when ActorComponent.Scene is non-zero AND (bAttached || old SkeletalMesh is None).
+    // When Scene is zero/null, the reattach context is a native no-op even if bAttached is true.
+    let attached = flag(space, component, "bAttached")?;
+    super::component_setters::schemas(vm, component, &[("Scene", super::component_setters::Want::Struct)], UNIT)?;
+    let scene_zero = super::component_setters::is_zero(&crate::actors::field(space, component, "Scene")?, UNIT)?;
+    if !scene_zero && (attached || current.is_none()) {
+        return Err(NotYet::layer_absent(ATTACHED, RENDER_SCENE_LAYER, GAPS_RECORD).into());
     }
     // Row 10.
     if object(space, component, "Animations")?.is_some() {
