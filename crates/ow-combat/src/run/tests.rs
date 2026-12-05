@@ -4617,3 +4617,230 @@ fn deferred_on_death_gib_step_limit_latches_partial_commit_stop() {
         "deferred OnDeathGib StepLimit must latch CombatState::partial_commit_stop, got {latched:?}"
     );
 }
+
+/// Regression (Sol r3 High): if a bridged call (`hit`, `swing`, or `bleed`) latches `CombatState::partial_commit_stop`
+/// during execution and still returns `Ok(...)`, the driver must halt immediately with the latched stop — without
+/// recording rows, processing kills/loot, invoking player getters, or advancing another bleed frame.
+#[test]
+fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed() {
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    // Part A: bridged `hit` returns `Ok(HitReport)` after latching `partial_commit_stop` inside `TakeDamage`.
+    {
+        let (mut run, _fake, _dir) = bridged(ParityMode::Off, false);
+        run.apply("spawn:ToyPawns/Pawn_Toy:4");
+        assert!(run.errors().is_empty(), "setup errors: {:?}", run.errors());
+
+        let pawn = {
+            let vm = &mut run.world.vm;
+            let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
+            let sub = vm
+                .space
+                .classes
+                .define("Test.OkLatchHitPawn", Some(willow_pawn), vec![])
+                .unwrap();
+            let td = vm
+                .declare_function(
+                    FunctionDecl::native(
+                        ow_core::ObjectPath::parse("Test.OkLatchHitPawn.TakeDamage").unwrap(),
+                        "Test.OkLatchHitPawn.TakeDamage()",
+                    )
+                    .with_owner(sub),
+                )
+                .unwrap();
+            vm.declare_method(sub, "TakeDamage", None, td).unwrap();
+            let p = vm.space.alloc(sub, "OkLatchHitTarget", None, Origin::Runtime).unwrap();
+            vm.register_native(
+                "Test.OkLatchHitPawn.TakeDamage()",
+                Rc::new(move |c| {
+                    // Record a pending kill and latch partial_commit_stop, then return Ok so hit::hit_with returns Ok.
+                    crate::hit::with_state(c.vm, |s| {
+                        s.kills.push(crate::xp::Kill {
+                            killed: Some(p),
+                            killed_level: 4,
+                            award: 100.0,
+                            credits: Vec::new(),
+                        });
+                        s.partial_commit_stop = Some(VmError::StepLimit);
+                    })?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            p
+        };
+        run.pawns[0].enemy.pawn = pawn;
+
+        let rows_before = run.rows.clone();
+        run.apply("hit:0:10::Bullet");
+        assert!(
+            matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+            "bridged Ok-return hit must latch StepLimit, got {:?}",
+            run.sticky_stop()
+        );
+        assert!(run.hit_counts.is_empty(), "hit must not increment hit_counts after partial_commit_stop");
+        assert!(run.kill_rows.is_empty(), "hit must not record kill_rows after partial_commit_stop");
+        assert_eq!(run.kills_seen, 0, "hit must not consume kills after partial_commit_stop");
+        assert_eq!(run.rows, rows_before, "hit must not record rows after partial_commit_stop");
+        assert!(
+            !run.results.last().unwrap().contains("\"state\":"),
+            "no post-step snapshot after latched partial_commit_stop: {:?}",
+            run.results.last()
+        );
+    }
+
+    // Part B: bridged `swing` returns `Ok(Swing)` after latching `partial_commit_stop` inside player `TakeDamage`.
+    {
+        struct CountingBridge {
+            inner: Rc<FakeBridge>,
+            pawn_override: ObjRef,
+            level_calls: Rc<std::cell::Cell<u32>>,
+        }
+        impl PlayerBridge for CountingBridge {
+            fn player_controller(&self) -> ObjRef {
+                self.inner.player_controller()
+            }
+            fn player_pawn(&self, _vm: &mut Vm) -> Result<ObjRef, VmError> {
+                Ok(self.pawn_override)
+            }
+            fn set_player_experience(&self, vm: &mut Vm, level: i32, exp: i64) -> Result<(), VmError> {
+                self.inner.set_player_experience(vm, level, exp)
+            }
+            fn update_experience_pool(&self, vm: &mut Vm) -> Result<(), VmError> {
+                self.inner.update_experience_pool(vm)
+            }
+            fn take_gains(&self) -> Vec<BridgeGain> {
+                self.inner.take_gains()
+            }
+            fn player_level(&self, vm: &Vm) -> Result<i32, VmError> {
+                self.level_calls.set(self.level_calls.get() + 1);
+                self.inner.player_level(vm)
+            }
+            fn experience_pool(&self) -> f32 {
+                self.inner.experience_pool()
+            }
+            fn errors(&self) -> Vec<String> {
+                self.inner.errors()
+            }
+            fn player_class(&self, vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
+                self.inner.player_class(vm)
+            }
+            fn select_player_class(&self, vm: &mut Vm) -> Result<(), VmError> {
+                self.inner.select_player_class(vm)
+            }
+        }
+
+        let (mut run, fake, _dir) = bridged(ParityMode::Off, false);
+        run.apply("spawn:ToyPawns/Pawn_Toy:4");
+        assert!(run.errors().is_empty(), "setup errors: {:?}", run.errors());
+
+        let victim = {
+            let vm = &mut run.world.vm;
+            let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
+            let sub = vm
+                .space
+                .classes
+                .define("Test.OkLatchSwingPlayer", Some(willow_pawn), vec![])
+                .unwrap();
+            let td = vm
+                .declare_function(
+                    FunctionDecl::native(
+                        ow_core::ObjectPath::parse("Test.OkLatchSwingPlayer.TakeDamage").unwrap(),
+                        "Test.OkLatchSwingPlayer.TakeDamage()",
+                    )
+                    .with_owner(sub),
+                )
+                .unwrap();
+            vm.declare_method(sub, "TakeDamage", None, td).unwrap();
+            vm.register_native(
+                "Test.OkLatchSwingPlayer.TakeDamage()",
+                Rc::new(move |c| {
+                    crate::hit::with_state(c.vm, |s| {
+                        s.partial_commit_stop = Some(VmError::StepLimit);
+                    })?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let p = vm.space.alloc(sub, "OkLatchSwingVictim", None, Origin::Runtime).unwrap();
+            set(vm, p, "Controller", Value::Object(Some(fake.controller))).unwrap();
+            p
+        };
+        let level_calls = Rc::new(std::cell::Cell::new(0u32));
+        run.bridge = Some(Rc::new(CountingBridge {
+            inner: fake,
+            pawn_override: victim,
+            level_calls: Rc::clone(&level_calls),
+        }));
+
+        let rows_before = run.rows.clone();
+        run.apply("swing:0:Melee_Toy");
+        assert!(
+            matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+            "bridged Ok-return swing must latch StepLimit, got {:?}",
+            run.sticky_stop()
+        );
+        assert_eq!(run.rows, rows_before, "swing must not record arrival/ratio rows after partial_commit_stop");
+        assert_eq!(
+            level_calls.get(),
+            0,
+            "swing must not invoke post-swing player_json() getters after partial_commit_stop"
+        );
+        assert!(
+            !run.results.last().unwrap().contains("\"state\":"),
+            "no post-step snapshot after latched partial_commit_stop: {:?}",
+            run.results.last()
+        );
+    }
+
+    // Part C: bridged `bleed` returns `Ok(())` on frame 1 after latching `partial_commit_stop` inside `Tick`.
+    {
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let tick_calls = Rc::new(std::cell::Cell::new(0u32));
+        let tick_calls_in = Rc::clone(&tick_calls);
+        let pawn = fake.pawn;
+        {
+            let vm = &mut run.world.vm;
+            set(vm, pawn, "TotalBleedoutTime", Value::Float(1.0)).unwrap();
+            set(vm, pawn, "NumSuccessiveInjuries", Value::Float(1.0)).unwrap();
+            let injured_state = vm.space.names.intern("Injured");
+            vm.space.heap.get_mut(pawn).unwrap().state = Some(injured_state);
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.Tick",
+                Rc::new(move |c| {
+                    tick_calls_in.set(tick_calls_in.get() + 1);
+                    set(c.vm, pawn, "InjuredDeadState", Value::Byte(1))?;
+                    crate::hit::with_state(c.vm, |s| {
+                        s.partial_commit_stop = Some(VmError::StepLimit);
+                    })?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+        }
+
+        // Request 5 frames (0.5 s at 0.1 s dt): frame 1 latches partial_commit_stop while returning Ok(()).
+        run.apply("bleed:0.5:0.1");
+        assert!(
+            matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+            "bridged Ok-return bleed must latch StepLimit, got {:?}",
+            run.sticky_stop()
+        );
+        assert_eq!(
+            tick_calls.get(),
+            1,
+            "bleed must halt immediately after frame 1 and not advance to subsequent frames"
+        );
+        assert!(
+            !run.rows.contains_key("down.bleed_over.1"),
+            "bleed must not record post-Tick rows after partial_commit_stop: {:?}",
+            run.rows
+        );
+        assert!(
+            !run.results.last().unwrap().contains("\"state\":"),
+            "no post-step snapshot after latched partial_commit_stop: {:?}",
+            run.results.last()
+        );
+    }
+}

@@ -1308,6 +1308,14 @@ impl Run {
             .flatten()
     }
 
+    /// Returns `Err(stop)` immediately if an Off-mode post-commit failure is latched on `CombatState`.
+    fn check_partial_commit_stop(&self) -> Result<(), VmError> {
+        match self.partial_commit_stop() {
+            Some(stop) => Err(stop),
+            None => Ok(()),
+        }
+    }
+
     /// Applies one step (C++ `Run::apply`): its result, or `{"error":...}` with the error recorded; then the state of
     /// the pawn the step names.
     pub fn apply(&mut self, step: &str) {
@@ -1795,16 +1803,15 @@ impl Run {
             Some(b) => {
                 let victim = self.bridge_pawn(&*b)?;
                 let controller = b.player_controller();
-                match player::with_player_pawn(&mut self.world.vm, controller, victim, |vm, victim| {
+                let res = player::with_player_pawn(&mut self.world.vm, controller, victim, |vm, victim| {
                     hit::swing(vm, mind, victim, &delivery)
-                }) {
+                });
+                self.check_partial_commit_stop()?;
+                match res {
                     Ok(s) => s,
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
                     Err(e) => {
-                        if let Some(stop) = self.partial_commit_stop() {
-                            return Err(stop);
-                        }
                         self.script_error(&e);
                         hit::Swing::default()
                     }
@@ -1812,7 +1819,9 @@ impl Run {
             }
             None => {
                 let victim = self.players[0].pawn;
-                hit::swing(&mut self.world.vm, mind, victim, &delivery)?
+                let res = hit::swing(&mut self.world.vm, mind, victim, &delivery);
+                self.check_partial_commit_stop()?;
+                res?
             }
         };
         let id = format!("{row_class}.L{level}");
@@ -1912,17 +1921,16 @@ impl Run {
             Some(b) => {
                 let controller = b.player_controller();
                 let player_pawn = self.bridge_pawn(&**b)?;
-                match player::with_player_pawn(&mut self.world.vm, controller, player_pawn, |vm, _| {
+                let res = player::with_player_pawn(&mut self.world.vm, controller, player_pawn, |vm, _| {
                     let damage_type = damage_type.resolve(vm)?;
                     hit::hit_with(vm, pawn, Some(controller), damage, damage_type, Some(source_class), shot)
-                }) {
+                });
+                self.check_partial_commit_stop()?;
+                match res {
                     Ok(r) => r,
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
                     Err(e) => {
-                        if let Some(stop) = self.partial_commit_stop() {
-                            return Err(stop);
-                        }
                         self.script_error(&e);
                         HitReport::default()
                     }
@@ -1930,8 +1938,12 @@ impl Run {
             }
             None => {
                 let instigator = self.players[0].controller;
-                let damage_type = damage_type.resolve(vm)?;
-                hit::hit_with(vm, pawn, Some(instigator), damage, damage_type, Some(source_class), shot)?
+                let res = (|| {
+                    let damage_type = damage_type.resolve(vm)?;
+                    hit::hit_with(vm, pawn, Some(instigator), damage, damage_type, Some(source_class), shot)
+                })();
+                self.check_partial_commit_stop()?;
+                res?
             }
         };
         let vm = &mut self.world.vm;
@@ -2453,14 +2465,12 @@ impl Run {
             if let Some(v) = saved {
                 set(&mut self.world.vm, controller, "Pawn", v)?;
             }
+            self.check_partial_commit_stop()?;
             match frame {
                 Ok(()) => {}
                 // As in the hit and the swing, a NotYet stops the step; only a script error is the guard's.
                 Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
                 Err(e) => {
-                    if let Some(stop) = self.partial_commit_stop() {
-                        return Err(stop);
-                    }
                     self.script_errors.push(format!("mission script: {}", error_text(&e)));
                 }
             }
@@ -2482,12 +2492,14 @@ impl Run {
         if self.episode.active && injured(self)? {
             if !self.episode.targeted && now - self.episode.down_at >= player::SPECIAL_MOVE_END - player::EPSILON {
                 player::call_state(&mut self.world.vm, pawn, "SwitchToSidearm", Vec::new())?;
+                self.check_partial_commit_stop()?;
                 self.episode.targeted = true;
                 self.episode.targeted_at = now;
             }
             // N5: the frame time as the script's float.
             let tick = crate::hit::access::to_f32(dt);
             player::call_state(&mut self.world.vm, pawn, "Tick", vec![Value::Float(tick)])?;
+            self.check_partial_commit_stop()?;
             let vm = &mut self.world.vm;
             if self.episode.dead_at < 0.0 && player::number_of(vm, pawn, "InjuredDeadState")? >= 1.0 {
                 self.episode.dead_at = now;
@@ -2505,6 +2517,7 @@ impl Run {
                 && now - self.episode.dead_at >= player::RAGDOLL_DELAY - player::EPSILON
             {
                 player::call_state(&mut self.world.vm, pawn, "InjuredDeathAnimDone", Vec::new())?;
+                self.check_partial_commit_stop()?;
                 self.episode.ragdolled = true;
             }
             if self.episode.dead_at >= 0.0
@@ -2516,6 +2529,7 @@ impl Run {
                 // camera (EndInjuredDeadCamera -> InjuredRespawn) when its time is up.
                 let tick = crate::hit::access::to_f32(dt);
                 player::call_state(&mut self.world.vm, pawn, "CalcInjuredDeadCamera", vec![Value::Float(tick)])?;
+                self.check_partial_commit_stop()?;
                 if player::number_of(&mut self.world.vm, pawn, "bInjuredDeadCameraActive")? == 0.0 {
                     self.episode.camera_ended = true;
                     let since = now - self.episode.dead_at;
@@ -2525,7 +2539,9 @@ impl Run {
         }
         // Run the bridge pawn's timer pass after the injured-state tick work (matching world tick order).
         let respawn_fired = if advanced {
-            self.update_bridge_timers(b, pawn, dt)?
+            let fired = self.update_bridge_timers(b, pawn, dt)?;
+            self.check_partial_commit_stop()?;
+            fired
         } else {
             false
         };
@@ -2559,6 +2575,7 @@ impl Run {
             let info = player::replication_info(vm, b.player_controller())?;
             let cash = crate::down::currency_on_hand(vm, info, 0)?;
             player::call_state(vm, pawn, "ShowRespawnDialog", Vec::new())?;
+            self.check_partial_commit_stop()?;
             let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
             self.fee_rows.push(Fee {
                 injury: n.to_string(),
