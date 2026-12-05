@@ -2286,15 +2286,21 @@ fn preflight_refresh_transition(
     }
     match target {
         SkillState::Deactivated => {
-            let _ = loaded_method_of(vm, skill, "Deactivate", what)?;
+            if let Some(f) = loaded_method_of(vm, skill, "Deactivate", what)? {
+                vm.check_call(f, Vec::new())?;
+            }
             preflight_skill_deactivate_checks(vm, skill, what)?;
         }
         SkillState::Paused => {
-            let _ = loaded_method_of(vm, skill, "Pause", what)?;
+            if let Some(f) = loaded_method_of(vm, skill, "Pause", what)? {
+                vm.check_call(f, Vec::new())?;
+            }
             preflight_skill_pause_checks(vm, skill, what)?;
         }
         SkillState::Active => {
-            let _ = loaded_method_of(vm, skill, "Resume", what)?;
+            if let Some(f) = loaded_method_of(vm, skill, "Resume", what)? {
+                vm.check_call(f, Vec::new())?;
+            }
             preflight_skill_resume_checks(vm, skill, what)?;
         }
     }
@@ -2371,6 +2377,7 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                             )
                             .into());
                         };
+                        vm.check_call(f, Vec::new())?;
                         if let Some((wp, _)) = wants_slot {
                             check_write(vm, skill, wp, &Value::Bool(true), WHAT)?;
                         }
@@ -2385,6 +2392,7 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                         )
                         .into());
                     };
+                    vm.check_call(is_blocked, Vec::new())?;
                     if let Some(cp) = cached_prop {
                         check_write(vm, skill, cp, &Value::Object(None), WHAT)?;
                     }

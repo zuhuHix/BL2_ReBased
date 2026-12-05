@@ -3515,3 +3515,74 @@ fn lifecycle_check_call_and_notify_skill_event_undefined_struct_param_are_write_
         &Value::array(Vec::new())
     );
 }
+
+/// Regression: `Skill.Refresh` must preflight `ActionSkill.OnActionSkillWantsToDeactivate`,
+/// `ActionSkill.IsDeactivateBlocked`, and `Skill.Deactivate` / `Pause` / `Resume` via `Vm::check_call`
+/// BEFORE writing `StartTime`, `CachedActionSkill`, or `bWantsToDeactivate`.
+#[test]
+fn skill_refresh_preflights_action_skill_expiry_and_transition_callbacks_write_free() {
+    // 1. Uncallable `ActionSkill.IsDeactivateBlocked` refuses write-free before `StartTime` / `CachedActionSkill` /
+    //    `bWantsToDeactivate` writes or calling `OnActionSkillWantsToDeactivate`.
+    let mut h = Harness::new(ParityMode::Off);
+    let arch = h.vm.instantiate(h.action_skill_c, "Arch_CheckCall").unwrap();
+    let def = h.make_skill_def("Def_RefreshASCheck");
+    h.set(def, "DurationType", Value::Byte(1)); // SDT_Timed
+    h.set(def, "ActionSkillArchetype", Value::Object(Some(arch)));
+    let skill = h.make_skill("Skill_RefreshASCheck", def, 1);
+    h.set(skill, "SkillState", Value::Byte(SkillState::Active.byte()));
+    h.set(skill, "Duration", Value::Float(5.0));
+    h.set(skill, "StartTime", Value::Float(0.0));
+    h.set(h.world_info, "TimeSeconds", Value::Float(10.0));
+    let as_obj = h.vm.instantiate(h.action_skill_c, "LiveAS_CheckCall").unwrap();
+    h.set(h.pawn, "MyActionSkill", Value::Object(Some(as_obj)));
+
+    let wants_calls = Rc::new(RefCell::new(0usize));
+    declare_native(&mut h.vm, "WillowGame.ActionSkill.OnActionSkillWantsToDeactivate", vec![], None);
+    {
+        let wc = wants_calls.clone();
+        ow_combat::hit::bind_fn(&mut h.vm, "WillowGame.ActionSkill.OnActionSkillWantsToDeactivate", move |_| {
+            *wc.borrow_mut() += 1;
+            Ok(Value::None)
+        })
+        .unwrap();
+    }
+    // Declared unbound native `IsDeactivateBlocked` (uncallable at call entry).
+    declare_native(
+        &mut h.vm,
+        "WillowGame.ActionSkill.IsDeactivateBlocked",
+        vec![],
+        Some(PropKind::Bool),
+    );
+
+    let writes = h.vm.space.heap.committed_writes();
+    let err = skill_refresh(&mut h.vm, skill).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "expected check_call refusal for IsDeactivateBlocked, got {err:?}");
+    assert_eq!(h.vm.space.heap.committed_writes(), writes, "zero heap writes on uncallable IsDeactivateBlocked");
+    assert_eq!(*wants_calls.borrow(), 0, "OnActionSkillWantsToDeactivate must not run when IsDeactivateBlocked is uncallable");
+    assert_eq!(h.get(skill, "CachedActionSkill"), Value::Object(None));
+    assert_eq!(h.get(skill, "bWantsToDeactivate"), Value::Bool(false));
+
+    // 2. Uncallable `Skill.Deactivate` refuses in `preflight_refresh_transition` BEFORE shifting `StartTime`.
+    let mut h2 = Harness::new(ParityMode::Off);
+    let def2 = h2.make_skill_def("Def_RefreshDeactCheck");
+    h2.set(def2, "DurationType", Value::Byte(1)); // SDT_Timed
+    h2.set(def2, "bDoNotShiftPastCurrentTime", Value::Bool(true));
+    let skill2 = h2.make_skill("Skill_RefreshDeactCheck", def2, 1);
+    h2.set(skill2, "SkillState", Value::Byte(SkillState::Active.byte()));
+    h2.set(skill2, "Duration", Value::Float(0.0)); // shifted start_time (10.0) + 0.0 <= 10.0 -> Deactivated
+    h2.set(skill2, "StartTime", Value::Float(100.0)); // > now (10.0) -> would shift StartTime if not preflighted
+    h2.set(h2.world_info, "TimeSeconds", Value::Float(10.0));
+    let deact_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("WillowGame.Skill.Deactivate").unwrap(),
+        "Skill.Deactivate()",
+    )
+    .with_owner(h2.skill_c);
+    let deact_fn = h2.vm.declare_function(deact_decl).unwrap();
+    h2.vm.declare_method(h2.skill_c, "Deactivate", None, deact_fn).unwrap();
+
+    let writes = h2.vm.space.heap.committed_writes();
+    let err = skill_refresh(&mut h2.vm, skill2).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "expected check_call refusal for unbound Deactivate, got {err:?}");
+    assert_eq!(h2.vm.space.heap.committed_writes(), writes, "zero heap writes before Deactivate check_call");
+    assert_eq!(h2.get(skill2, "StartTime"), Value::Float(100.0));
+}
