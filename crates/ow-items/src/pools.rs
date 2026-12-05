@@ -333,6 +333,11 @@ fn object_name(path: &str) -> &str {
     path.rsplit(['.', ':']).next().unwrap_or(path)
 }
 
+/// Whether `path` names a UE3 Class Default Object (`Default__*`), which runtime `TObjectIterator` scans skip.
+fn is_class_default(path: &str) -> bool {
+    object_name(path).starts_with("Default__")
+}
+
 // ---- the package view -------------------------------------------------------------------------------------------
 
 /// One package's exports as the oracle's `weapon_recipe.Package` sees them: classes by path, decoded properties
@@ -435,6 +440,9 @@ impl PoolData {
         self.player_name_identifiers.clear();
         self.legacy_player_class_identifiers.clear();
         for (path, class) in &self.exports {
+            if is_class_default(path) {
+                continue;
+            }
             match short(class) {
                 "PlayerClassIdentifierDefinition" => self.player_class_identifiers.push(path.clone()),
                 "PlayerNameIdentifierDefinition" => self.player_name_identifiers.push(path.clone()),
@@ -471,10 +479,10 @@ impl PoolData {
         let mut inner_overrides: DetMap<String, (f32, f32)> = DetMap::new();
         let mut legacy_mods: DetMap<String, (Option<String>, Option<String>)> = DetMap::new();
 
-        // 1. Index loaded KeyedItemPoolDefinition exports by Key (default 0).
+        // 1. Index loaded KeyedItemPoolDefinition exports by Key (default 0), skipping class default objects.
         let mut keyed_by_key: DetMap<i64, String> = DetMap::new();
         for (path, class) in &self.exports {
-            if short(class) != "KeyedItemPoolDefinition" {
+            if short(class) != "KeyedItemPoolDefinition" || is_class_default(path) {
                 continue;
             }
             let key_val = self.field(path, "Key", Kind::Int)?;
@@ -606,7 +614,7 @@ impl PoolData {
             None => self
                 .exports
                 .iter()
-                .find(|(_, c)| short(c) == "GlobalsDefinition")
+                .find(|(p, c)| short(c) == "GlobalsDefinition" && !is_class_default(p))
                 .map(|(p, _)| p.clone()),
         };
         if let Some(gd_path) = gd_path {
@@ -1643,7 +1651,7 @@ pub fn class_drop_weight(
 ) -> Result<f32, ItemError> {
     let a = match ctx.controller_class.as_deref() {
         None => 1.0f32,
-        Some(ctrl) if ctrl == class_id => 1.0f32,
+        Some(ctrl) if ctrl.eq_ignore_ascii_case(class_id) => 1.0f32,
         Some(_) => 0.0f32,
     };
     let n = ctx.party_classes.len();
@@ -1660,7 +1668,7 @@ pub fn class_drop_weight(
     let k = ctx
         .party_classes
         .iter()
-        .filter(|c| c.as_str() == class_id)
+        .filter(|c| c.eq_ignore_ascii_case(class_id))
         .count();
     let b = if k >= 1 {
         (k as f32) * f
@@ -1742,9 +1750,12 @@ pub fn roll_pool(
     let stage = cx.balance.stage.0;
     match cx.mode {
         ParityMode::Reference => {
-            if request.listing != Listing::Every || request.variance.is_some() {
+            if request.listing != Listing::Every
+                || request.variance.is_some()
+                || request.class_drops.is_some()
+            {
                 return Err(ItemError::WrongMode {
-                    call: "roll_pool with a death or readied listing or a variance formula",
+                    call: "roll_pool with a death or readied listing, variance formula, or class drop context",
                     mode: cx.mode,
                 });
             }
@@ -1953,8 +1964,7 @@ fn balance_modifier_for_playthrough(
     Ok(bm)
 }
 
-/// Reads a `BalanceModification.MinEffectiveLevel` field (`Core.ByteProperty` in cooked `WillowGame.upk`; synthetic
-/// `IntProperty` also accepted).
+/// Reads a `BalanceModification.MinEffectiveLevel` field (`Core.ByteProperty` in cooked `WillowGame.upk`).
 fn balance_mod_entry_level(space: &ObjectSpace, v: &Value) -> Result<i32, ItemError> {
     let s = v.as_struct().ok_or_else(|| {
         bad(format!(
@@ -1978,17 +1988,16 @@ fn balance_mod_entry_level(space: &ObjectSpace, v: &Value) -> Result<i32, ItemEr
             layout.path().as_str()
         ))
     })?;
-    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Byte { .. } | PropKind::Int) {
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Byte { .. }) {
         return Err(bad(format!(
-            "MinEffectiveLevel is declared as {:?}[{}], not a scalar byte or int",
+            "MinEffectiveLevel is declared as {:?}[{}], not a scalar byte",
             decl.kind, decl.array_dim
         )));
     }
     match usize::try_from(idx).ok().and_then(|i| s.fields.get(i)) {
         Some(Value::Byte(b)) => Ok(i32::from(*b)),
-        Some(Value::Int(i)) => Ok(*i),
         Some(other) => Err(bad(format!(
-            "MinEffectiveLevel holds {}, not a byte or int",
+            "MinEffectiveLevel holds {}, not a byte",
             other.kind_name()
         ))),
         None => Err(bad(format!(
@@ -2304,19 +2313,25 @@ impl Off<'_, '_, '_> {
                 }
                 return Ok(out);
             }
-            if let Ok(props) = self.pools.props(class_id)
-                && let Some(def_path) =
-                    entry_path(&props, "ClassDropInitializationDefinition", class_id)?
-                && let Ok(def_obj) = self.find(&def_path)
+            let props = self.pools.props(class_id)?;
+            if let Some(def_path) =
+                entry_path(&props, "ClassDropInitializationDefinition", class_id)?
             {
-                let data = InitData {
-                    base_value_constant: number(init.at("BaseValueConstant"), 0.0)?,
-                    base_value_attribute: None,
-                    initialization_definition: Some(def_obj),
-                    base_value_scale_constant: scale,
-                };
-                let sys = self.cx.sys;
-                return Ok(sys.evaluate_init(&data, None, None, &mut self.cx.eval)?);
+                match self.find(&def_path) {
+                    Ok(def_obj) => {
+                        let data = InitData {
+                            base_value_constant: number(init.at("BaseValueConstant"), 0.0)?,
+                            base_value_attribute: None,
+                            initialization_definition: Some(def_obj),
+                            base_value_scale_constant: scale,
+                        };
+                        let sys = self.cx.sys;
+                        return Ok(sys.evaluate_init(&data, None, None, &mut self.cx.eval)?);
+                    }
+                    Err(ItemError::NotYet(n))
+                        if matches!(n.missing, Missing::LayerAbsent(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
             return Err(NotYet::layer_absent(
                 format!(
@@ -2493,7 +2508,7 @@ impl Off<'_, '_, '_> {
                     .as_str()
                     .unwrap_or("");
                 let mut w = self.init(&probability)?;
-                if uncommon && object_name(def) == "Weight_2_Uncommon" {
+                if uncommon && object_name(def).eq_ignore_ascii_case("Weight_2_Uncommon") {
                     let pt = i32::from(self.cx.balance.playthrough.index());
                     w *= uncommon_chest_multiplier_for(self.cx, pt, stage)?;
                     if !w.is_finite() {
@@ -2758,7 +2773,7 @@ impl Off<'_, '_, '_> {
                     .at("InitializationDefinition")
                     .as_str()
                     .unwrap_or("");
-                if object_name(def) == "AmmoDrops_PerPlayer" {
+                if object_name(def).eq_ignore_ascii_case("AmmoDrops_PerPlayer") {
                     self.ammo_multiplier(stage)?
                 } else {
                     1.0
@@ -2817,7 +2832,7 @@ fn single_draw_at(weights: impl Iterator<Item = f32>, r: f32) -> Option<usize> {
 fn push_pools(list: &Pv, owner: &str, out: &mut Vec<(String, Pv)>) -> Result<(), ItemError> {
     for e in list.items() {
         if let Some(p) = entry_path(e, "ItemPool", owner)? {
-            // Untagged stays Null here: the roll answers NotYet for it only if it fires the pool.
+            // Untagged stays Null here: Off::roll applies the cooked ItemPoolInfo.PoolProbability default (0.0, None, None, 1.0).
             out.push((p, entry_value(e, "PoolProbability", Kind::Struct, owner)?));
         }
     }

@@ -802,12 +802,23 @@ fn gap4_per_player_ammo_multiplier_pt1_pt2_pt3_bounds_and_no_zero_clamp() {
     }
 
     // Synthetic entry with 0.0 returns exact 0.0 (verifying NO 1e-8 clamp, unlike uncommon chest).
-    let mut world_zero = BalanceModWorld::new(false);
-    world_zero.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, 0.0)], false);
+    let mut world_zero = BalanceModWorld::new(true);
+    world_zero.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, 0.0)], true);
     let mut rng = CrtRand::new(1);
     let mut rw = RollWorld::new(&mut world_zero, &mut rng, false);
     let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off);
     assert_eq!(ammo_multiplier_for(&mut cx, 2, 50, None).unwrap(), 0.0);
+
+    // Malformed MinEffectiveLevel (IntProperty instead of cooked ByteProperty) refuses with BadData.
+    let mut world_bad_lvl = BalanceModWorld::new(false);
+    world_bad_lvl.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, 3.0)], false);
+    let mut rng_bad = CrtRand::new(1);
+    let mut rw_bad = RollWorld::new(&mut world_bad_lvl, &mut rng_bad, false);
+    let mut cx_bad = RollCx::new(&snap, EvalCx::new(&mut rw_bad), &fx.sys, &fx.data, ParityMode::Off);
+    assert!(matches!(
+        ammo_multiplier_for(&mut cx_bad, 2, 50, None),
+        Err(ItemError::BadData(_))
+    ));
 }
 
 #[test]
@@ -1027,4 +1038,100 @@ fn gap7_cross_dlc_and_untagged_cooked_defaults_with_unknown_class_refusal() {
     assert_eq!(drops.len(), 1);
     assert_eq!(drops[0].balance, SHIELD);
     assert_eq!(drops[0].drop_on_death, Some(true));
+}
+
+#[test]
+fn audit_cdos_skipped_case_insensitive_class_drop_and_reference_mode_unchanged() {
+    let (_dir, _input, mut pools, _reg, data) = build_pkg("audit-cdos-ref", |p| {
+        p.add("WillowGame.Default__PlayerClassIdentifierDefinition", PCID, vec![]);
+        p.add("WillowGame.Default__PlayerNameIdentifierDefinition", PNID, vec![]);
+        p.add("WillowGame.Default__DLCLegacyPlayerClassIdentifierDefinition", LEGACY_PCID, vec![]);
+        p.add("WillowGame.Default__KeyedItemPoolDefinition", KEYED, vec![]);
+        p.add("WillowGame.Default__GlobalsDefinition", GLOBALS_DEF, vec![]);
+        p.add(
+            "Cust.SirenSkin",
+            IP,
+            vec![("Quantity", konst(1.0)), items(vec![off_entry(SHIELD, 1.0, Some(true))])],
+        );
+        p.add("Keyed.Zero", KEYED, vec![("Key", V::Int(0))]);
+        p.add(
+            "GD_PlayerClassId.Siren",
+            PCID,
+            vec![(
+                "CharacterCustomizations",
+                V::Array(vec![V::Struct(
+                    "CustomizationItemData",
+                    vec![("ItemPoolKey", V::Int(0)), ("CustomizationItemPool", r("Cust.SirenSkin"))],
+                )]),
+            )],
+        );
+        p.add(
+            "Pool.RefCheck",
+            IP,
+            vec![("Quantity", konst(1.0)), items(vec![off_entry(SHIELD, 1.0, Some(true))])],
+        );
+    });
+
+    // Reference mode before initialize_class_drops:
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::NORMAL, 8);
+    let ref_before = {
+        let mut world = TestWorld::new();
+        let mut rng = CrtRand::new(7);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+        roll_pool(
+            &pools,
+            None,
+            &ObjectPath::parse("Pool.RefCheck").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Reference),
+            &mut cx,
+        )
+        .unwrap()
+    };
+
+    // CDOs must be ignored by refresh_class_identifiers and initialize_class_drops.
+    pools.initialize_class_drops(None).unwrap();
+    assert_eq!(pools.player_class_identifiers(), ["GD_PlayerClassId.Siren"]);
+    assert!(pools.player_name_identifiers().is_empty());
+    assert!(pools.legacy_player_class_identifiers().is_empty());
+    assert_eq!(pools.runtime_entries.get("Keyed.Zero").map(Vec::len), Some(1));
+    assert!(!pools.runtime_entries.contains_key("WillowGame.Default__KeyedItemPoolDefinition"));
+
+    // Case-insensitive class_drop_weight matching.
+    let lower_ctx = ClassDropContext::new(vec!["gd_playerclassid.siren".to_string()])
+        .with_controller_class("GD_PLAYERCLASSID.SIREN");
+    assert_eq!(
+        class_drop_weight("GD_PlayerClassId.Siren", 4, &lower_ctx).unwrap(),
+        0.5
+    );
+
+    // Reference mode after initialize_class_drops is unchanged and refuses class_drops context.
+    let ref_after = {
+        let mut world = TestWorld::new();
+        let mut rng = CrtRand::new(7);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+        let res = roll_pool(
+            &pools,
+            None,
+            &ObjectPath::parse("Pool.RefCheck").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Reference),
+            &mut cx,
+        )
+        .unwrap();
+        let bad_req = PoolRequest::for_mode(ParityMode::Reference).with_class_drops(lower_ctx);
+        assert!(matches!(
+            roll_pool(
+                &pools,
+                None,
+                &ObjectPath::parse("Pool.RefCheck").unwrap(),
+                &bad_req,
+                &mut cx,
+            ),
+            Err(ItemError::WrongMode { .. })
+        ));
+        res
+    };
+    assert_eq!(ref_before, ref_after);
 }

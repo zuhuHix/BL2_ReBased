@@ -1,6 +1,6 @@
 ## 2026-12-05: Retire all seven Off-mode item pool roll gaps (`ow-items`)
 
-AI-assisted (Antigravity). Lane IMPL-ITEM-POOL-ROLL-GAPS, branched from `origin/main` (`5ecc6d82e5`). Clean room:
+AI-assisted (Antigravity). Lane IMPL-ITEM-POOL-ROLL-GAPS, rebased on `origin/main` (`ef0b55b3e3`). Clean room:
 implemented solely from the analyst verification record `NATIVE_ITEM_POOL_ROLL_GAPS.md` (PR #871 @ `1ed6a2a`,
 decision `2026-12-04-49`) and `docs/verification/NATIVE_ITEM_RULES.md` section 3, with property layouts verified in
 cooked `WillowGame.upk`. This lane did not read `Borderlands2.exe`, `local/analysis/`, Ghidra, or REA. No real-game
@@ -51,10 +51,11 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
        and tagged-but-undecoded values still refuse with `BadData`.
 - **Tests (synthetic fixtures):**
   - Updated existing Off-mode tests in `crates/ow-items/src/pools.rs` for retired `NotRead` paths.
-  - Added `crates/ow-items/src/pools_gaps_tests.rs` (7 dedicated suites covering all 7 gaps, including 4 vs 6 loaded
-    classes, legacy DLC customizations/class mods, teardown/re-init idempotence, PT1/PT2/PT3 uncommon chest & ammo
-    multipliers across stages 49/50/61/73 and negative/OOB playthroughs, `< 1e-8` clamp vs no clamp, `Readied` draw
-    order and no ammo scaling, `Quantity = 2` single-precision miss continuing to iteration 2, `CrossDLCItemPoolDefinition`
-    inheritance, and unknown-class / malformed-data refusals).
+  - Added `crates/ow-items/src/pools_gaps_tests.rs` (8 dedicated suites covering all 7 gaps plus CDO filtering,
+    case-insensitive class-drop matching, cooked `ByteProperty` layout enforcement, and `ParityMode::Reference`
+    invariance, including 4 vs 6 loaded classes, legacy DLC customizations/class mods, teardown/re-init idempotence,
+    PT1/PT2/PT3 uncommon chest & ammo multipliers across stages 49/50/61/73 and negative/OOB playthroughs, `< 1e-8`
+    clamp vs no clamp, `Readied` draw order and no ammo scaling, `Quantity = 2` single-precision miss continuing to
+    iteration 2, `CrossDLCItemPoolDefinition` inheritance, and unknown-class / malformed-data refusals).
 - **Verification:** automated synthetic Rust unit tests only (`cargo test --workspace`, `crate_edges_test.py`,
   `leak_gate.py`, `decisions_index.py`). Not verified in the running game (UNVERIFIED).
