@@ -64,6 +64,8 @@ pub const MISSION_NOT_LOADED: &str = "pass 2 of IntializeBehaviorProviderForCons
     a Complete LinkedMission the store has not loaded (a load is a write)";
 pub const WORLD_NOT_LOADED: &str = "pass 2 of IntializeBehaviorProviderForConsumer: \
     a WorldInfo or GRI the store has not loaded (a load is a write)";
+pub const CONSUMER_NOT_LOADED: &str = "pass 2 of IntializeBehaviorProviderForConsumer: \
+    a behavior consumer the store has not loaded (a load is a write)";
 pub const NO_ANSWERS: &str =
     "pass 2 of IntializeBehaviorProviderForConsumer: a mission condition's verdict";
 pub const NO_ANSWERS_LAYER: &str = "the mission tracker's answers";
@@ -443,10 +445,13 @@ pub(super) fn is_authority(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
 /// `WorldInfo` from `ow_world::actors::Actors` (#870 §2.6). Returns `Ok(None)` when no `WorldInfo` exists anywhere.
 pub(super) fn resolve_world_info(vm: &Vm, consumer: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(consumer)?.class;
-    if vm.space.prop(class, "WorldInfo").is_some()
-        && let Some(w) = object(vm, consumer, "WorldInfo")?
-    {
-        return Ok(Some(w));
+    if vm.space.prop(class, "WorldInfo").is_some() {
+        if !resident(vm, consumer)? {
+            return Err(not_read_870(naming(vm, CONSUMER_NOT_LOADED, consumer)));
+        }
+        if let Some(w) = object(vm, consumer, "WorldInfo")? {
+            return Ok(Some(w));
+        }
     }
     match vm.service::<Actors>() {
         Some(a) => Ok(a
@@ -1557,6 +1562,19 @@ pub(super) fn unlink_provider(k: &mut super::Kernel, pid: i32, path: &str) {
 /// or standard mission verdicts, routes transitions through `set_sequence_enabled_checked` (so `MultipleConditions`
 /// `BeforeEnable`/`BeforeDisable` and `bCreateWaypoint` hooks run), and returns any typed refusal.
 pub fn reevaluate_conditions(vm: &mut Vm, mission: &str) -> Result<(), VmError> {
+    let marks = |vm: &Vm| {
+        (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads())
+    };
+    let before = marks(vm);
+    let mut mutated = false;
+    let res = reevaluate_conditions_inner(vm, mission, &mut mutated);
+    match res {
+        Err(VmError::NotYet(n)) if mutated || marks(vm) != before => Err(n.after_partial_writes().into()),
+        other => other,
+    }
+}
+
+fn reevaluate_conditions_inner(vm: &mut Vm, mission: &str, mutated: &mut bool) -> Result<(), VmError> {
     let stored = match vm.service::<MissionConditions>() {
         None => return Ok(()),
         Some(cell) => cell
@@ -1603,17 +1621,24 @@ pub fn reevaluate_conditions(vm: &mut Vm, mission: &str) -> Result<(), VmError> 
                 let Some(tracker_obj) = tracker_ref else {
                     continue;
                 };
+                if !resident(vm, tracker_obj)? {
+                    return Err(not_read(TRACKER_NOT_LOADED));
+                }
                 let Some(bit) = eval_objective_bit(vm, consumer)? else {
                     continue;
                 };
                 let desired =
                     per_instance_verdict_with_bit(vm, condition, tracker_obj, mission_obj, objective_obj, bit)?;
+                *mutated = true;
                 set_sequence_enabled_checked(vm, r.pid, slot, r.seq, desired)?;
             }
         } else {
             let v = standard_verdict(vm, condition)?;
             let existing = linked_states(vm, condition)?;
             check_waypoint_for_condition(vm, condition, existing.iter().any(|(_, s)| *s != v))?;
+            if !existing.is_empty() {
+                *mutated = true;
+            }
             react(vm, condition, None, v)?;
         }
     }

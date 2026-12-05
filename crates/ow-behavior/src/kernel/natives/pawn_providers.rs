@@ -540,9 +540,9 @@ fn preflight(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
     Ok(Some(Plan { existing_pid, pawn_part, ai_definitions }))
 }
 
-/// #518's three counters.
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+/// #518's three counters plus lazy class-code loads.
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads())
 }
 
 /// `WillowPawn.InitializeBehaviorProviders()` / `WillowAIPawn.InitializeBehaviorProviders()` in Off.
@@ -641,6 +641,7 @@ pub(super) fn apply_replicated_state(
         items
     };
 
+    let mut mutated = false;
     for (binding_id, seq, bit) in work {
         let desired = ((flags as u32) >> u32::from(bit)) & 1 != 0;
         let state = {
@@ -657,7 +658,14 @@ pub(super) fn apply_replicated_state(
             continue;
         };
         if desired != cur {
-            set_sequence_enabled_checked(vm, pid, slot, seq, desired)?;
+            let res = set_sequence_enabled_checked(vm, pid, slot, seq, desired);
+            if let Err(e) = res {
+                return Err(match e {
+                    VmError::NotYet(n) if mutated => n.after_partial_writes().into(),
+                    other => other,
+                });
+            }
+            mutated = true;
         }
     }
 
@@ -672,7 +680,12 @@ pub(super) fn apply_replicated_state(
         }
     };
     if suspension_changed {
-        update_replicated_snapshot(vm, pid)?;
+        if let Err(e) = update_replicated_snapshot(vm, pid) {
+            return Err(match e {
+                VmError::NotYet(n) => n.after_partial_writes().into(),
+                other => other,
+            });
+        }
     }
 
     Ok(false)
@@ -724,6 +737,7 @@ pub(super) fn update_replicated_snapshot(vm: &mut Vm, pid: i32) -> Result<(), Vm
     if !has_flags || !has_susp {
         return Ok(());
     }
+    resident(vm, consumer, RECEIVER_NOT_LOADED)?;
     let current = vm.space.read(consumer, PropAddr::scalar(rep_prop))?.clone();
     let updated = set_struct_field(
         vm,

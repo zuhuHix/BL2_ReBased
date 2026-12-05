@@ -1189,7 +1189,7 @@ fn on_create(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let owner = borrow(&k)?.owners.get(&pid).copied();
     match owner {
         Some(Owner::Kernel) => {
-            let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+            let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads());
             let before = marks(c.vm);
             match broadcast_every_provider(c.vm, pid, "OnCreate") {
                 Ok(()) => Ok(Value::None),
@@ -1276,7 +1276,7 @@ fn initialize_provider(c: &mut NativeCall<'_>, pid: i32) -> Result<Value, VmErro
     let Some(definition) = provider_arg(c)? else {
         return Ok(Value::None);
     };
-    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads());
     let before = marks(c.vm);
     match provider_into(c.vm, pid, definition) {
         Err(VmError::NotYet(n)) if marks(c.vm) != before => Err(n.after_partial_writes().into()),
@@ -1607,7 +1607,7 @@ fn change_sequence(c: &mut NativeCall<'_>, pid: i32) -> Result<Value, VmError> {
             })
             .collect()
     };
-    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads());
     let before = marks(c.vm);
     for (binding_id, seq, desired) in targets {
         let cur_slot = {

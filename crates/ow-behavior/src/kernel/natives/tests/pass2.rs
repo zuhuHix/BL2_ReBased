@@ -1334,3 +1334,65 @@ fn reentrant_running_provider_updates_sequence_without_refusal() {
     assert!(x.enabled(&h, d), "queued re-entrant update drained on lend exit");
     assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceEnabled En consumer=Maya"]);
 }
+
+/// Pre-Sol audit (#874 vs #870): `reevaluate_conditions` with a non-resident `MissionTracker` or non-resident consumer
+/// refuses write-free with `NotRead`, and zero native shadows exist.
+#[test]
+fn pre_sol_reevaluate_unloaded_tracker_and_consumer_refuse_write_free() {
+    use ow_object::heap::Origin;
+
+    let mut x = p2(true);
+    let (world, tracker) = x.world("NM_Standalone", Tracker::Role(true));
+    let tracker = tracker.unwrap();
+    let (_, h1) = x.interactive(world, "Pickup_Audit", 1);
+    let m = x.t.object(x.mission, "AuditMission");
+    let obj = x.t.object(x.objective, "AuditObj");
+    x.set(obj, "bRememberItemsWithinObjective", Value::Bool(true));
+    x.set(m, "ObjectiveDefs", Value::array(vec![Value::Object(Some(obj))]));
+    x.set_mission_list_entry(tracker, m, 1, &[0]);
+
+    let c = x.condition(Some(m));
+    x.set(c, "bIsObjectiveSpecific", Value::Bool(true));
+    x.set(c, "LinkedObjective", Value::Object(Some(obj)));
+    let states = Value::structure(
+        x.objective_states,
+        vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
+    );
+    x.set(c, "ObjectiveStatesToLinkTo", states);
+    x.verdict(c, true);
+    let d = x.definition(OFF.0, OFF.1, c);
+    x.register(&h1, d).unwrap();
+
+    // Swap GRI.MissionTracker to a slotless stand-in: reevaluate_conditions refuses write-free with NotRead.
+    let gri = match x.t.vm.space.read(world, x.t.vm.space.prop(x.world, "GRI").unwrap().into()).unwrap().clone() {
+        Value::Object(Some(g)) => g,
+        other => panic!("expected GRI, got {other:?}"),
+    };
+    let short_tracker = x
+        .t
+        .vm
+        .space
+        .alloc_stand_in(x.tracker, "ShortTracker", Origin::Default { class: x.tracker })
+        .unwrap();
+    x.set(gri, "MissionTracker", Value::Object(Some(short_tracker)));
+    let mp = x.path(m);
+    let before = x.t.marks();
+    let err = reevaluate_conditions(&mut x.t.vm, &mp).unwrap_err();
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(x.t.marks(), before, "unloaded MissionTracker write-free");
+
+    // Non-resident consumer stand-in passed to resolve_world_info refuses write-free with NotRead.
+    let short_consumer = x
+        .t
+        .vm
+        .space
+        .alloc_stand_in(x.consumer, "ShortConsumer", Origin::Default { class: x.consumer })
+        .unwrap();
+    let before = x.t.marks();
+    let err = super::super::pass2::resolve_world_info(&x.t.vm, short_consumer).unwrap_err();
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(x.t.marks(), before, "unloaded consumer write-free");
+    assert!(x.t.vm.native_shadows().is_empty(), "zero native shadows");
+}
