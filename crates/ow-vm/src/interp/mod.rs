@@ -208,6 +208,8 @@ impl CodeState {
 struct FrameStore {
     /// The serial number the VM gave this frame (`CodeState::frame_serial`).
     serial: u64,
+    /// The frame's function metadata (for looking up a slot's declared `PropertyDecl`, e.g. `array_dim`).
+    code: Option<Rc<FuncCode>>,
     /// Every declaration's elements, at the slots the loader gave them.
     slots: Vec<ow_object::value::Value>,
     /// Local-variable references to no declaration of the function (the C++ makes such a slot on first use).
