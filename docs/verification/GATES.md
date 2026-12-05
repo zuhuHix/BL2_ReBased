@@ -60,6 +60,19 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-STANCE-AND-DEATH-TOSS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-stance-and-death-toss-gaps from main 221bff25f):**
+AI-assisted (Antigravity). Decision `2026-12-05-90` and `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` close all 12 remaining
+`NotRead` paths across `crates/ow-combat/src/stance.rs` (6) and `crates/ow-combat/src/death/toss.rs` (6) for follow-up
+implementer lanes (all binary-derived rules UNVERIFIED in the running game): (1) `WillowPawn.SetStance` crouch-disable
+rotation branch copies `Pawn.DesiredRotation = Pawn.Rotation` and calls `Controller.SetRotation(Pawn.Rotation)`;
+(2) `WillowAIPawn.SetStance` (shared by `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`) runs four
+post-base hooks after base returns `true` (Hook 1 `bAllowMovementDodges` + parent-walked `MovementDodgeTime`
+`DoMovementDodge` timer via 15-bit `rand()`, Hook 2 `MyWillowMind.FacingPolicy = 1`, Hook 3 `SMComponent.StopAny()` only
+when active move `IsA(SpecialMove_Turn)`, Hook 4 `GetNavigationHandle()` navmesh refresh, with exact write-free no-op
+cases documented); and (3) zero lazy object loads across stance and loot-toss routines, reclassifying all 9
+residency/CDO/cross-crate boundaries (`stance.rs` `NOT_LOADED`/`CRATE_OWNED` and `death/toss.rs` `resident`) from
+`NotRead` to `NotPorted`. Docs only; no Rust build or code edits run.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
