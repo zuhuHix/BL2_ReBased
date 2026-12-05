@@ -35,8 +35,8 @@ bounds check changed.
     `CheckInjured` are already bound in `ow-combat`, `MyWillowMind.NotifyAttackedBy` is skipped on a lethal kill because
     `MyWillowMind` is already destroyed, and the only other reachable unbound native (if a damage type sets
     `bCauseHardFlinch`) is `WillowAIPawn.PlayHardFlinch`, whose early-exit gates (`BodyClass == None`,
-    `Controller == None`, `MyWillowMind == None`, `MyWillowMind.SpecialMoveComponent == None`, or `IsDead()`) return
-    immediately with zero writes on every lethal kill.
+    `SMComponent == None` on `GearboxPawn`, `MyWillowMind == None`, `MyWillowMind.AIComponent == None`, or `IsDead()`)
+    return immediately with zero writes on every lethal kill.
   - **`PlayerSkillTree.GetActionSkill()` on an uninitialized tree:** reads `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]`
     and checks `0 <= idx && idx < Skills.Num()`, returning `Skills[idx].Definition` when in bounds and `None` otherwise
     — so on an uninitialized `PlayerSkillTree` (empty `Skills`), it returns `None` write-free without requiring

@@ -117,23 +117,25 @@ So a lethal hit from any damage type with `bCauseHardFlinch == true` cannot hit 
 `CheckInjured`, we also read `AWillowAIPawn::execPlayHardFlinch`:
 
 - **Early-exit gates (in exact order; any hit returns immediately with zero writes):**
-  1. `BodyClass == None` -> return.
-  2. `Controller == None` -> return.
-  3. `MyWillowMind == None` -> return.
-  4. `MyWillowMind.SpecialMoveComponent == None` -> return.
+  1. `BodyClass == None` (`WillowPawn.BodyClass`) -> return.
+  2. `SMComponent == None` (`GearboxPawn.SMComponent`, type `SpecialMoveComponent`, on the receiver pawn itself) ->
+     return.
+  3. `MyWillowMind == None` (`WillowAIPawn.MyWillowMind`) -> return.
+  4. `MyWillowMind.AIComponent == None` (`GearboxMind.AIComponent`) -> return.
   5. `IsDead()` (`bDeleteMe || bIsDead`) -> return.
-  6. Friendly-fire / combatant check against `InstigatedBy` -> return when blocked.
-  7. `MyWillowMind.SpecialMoveComponent.IsPlayingSpecialMove()` -> return when already playing a special move.
-  8. Active special-move / AI-class hard-flinch allow check -> return when disallowed.
+  6. Friendly-fire / allegiance check against `InstigatedBy` (via `ITargetable`) -> return when blocked.
+  7. `MyWillowMind.AIComponent` hard-flinch / hold gate -> return when blocked.
+  8. Active special-move / AI-class hard-flinch allow check (via `SMComponent`) -> return when disallowed.
 - **Live flinch body (when all gates pass):** resolves the hit-flinch body via `bInjuredUseParent` /
   `AnimationParentBody`, picks a random animation from `AIClass` override or `BodyClass` directional/crit/generic
-  hard-flinch animation arrays (using `rand()`), plays it on `SpecialMoveComponent`, and registers `'HardFlinchFinished'`
-  when duration > 0.
+  hard-flinch animation arrays (using `rand()`), plays it on `GearboxPawn.SMComponent`, and registers
+  `'HardFlinchFinished'` when duration > 0.
 - **`ParityMode::Off` contract (in `crates/ow-combat/src/l3_death_tail.rs`):**
-  - Bind `WillowGame.WillowAIPawn.PlayHardFlinch`: check `BodyClass == None`, `Controller == None`, `MyWillowMind == None`,
-    `MyWillowMind.SpecialMoveComponent == None`, and `bDeleteMe || bIsDead` (requiring `this` and any inspected
-    `MyWillowMind` to be resident); if any early-exit gate triggers (always true on a lethal kill), return
-    `Ok(Value::None)` with zero writes. Otherwise refuse cleanly with typed `NotRead`
+  - Bind `WillowGame.WillowAIPawn.PlayHardFlinch`: check `BodyClass == None`, `SMComponent == None`
+    (`GearboxPawn.SMComponent` on the receiver pawn), `MyWillowMind == None`, `MyWillowMind.AIComponent == None`
+    (`GearboxMind.AIComponent`), and `bDeleteMe || bIsDead` (requiring `this` and any inspected `MyWillowMind` to be
+    resident); if any early-exit gate triggers (always true on a lethal kill), return `Ok(Value::None)` with zero
+    writes. Otherwise refuse cleanly with typed `NotRead`
     (`"WillowAIPawn.PlayHardFlinch: live hard-flinch animation selection and special move"`).
 
 ---
@@ -222,8 +224,9 @@ All tests use invented synthetic classes and objects, zero game payloads:
    - Cyclic `AnimationParentBody` -> returns `VmError::Script`; unloaded `BodyClass` or `AnimationParentBody` -> returns
      typed `NotRead` with zero writes.
 2. **`WillowAIPawn.PlayHardFlinch`:**
-   - Dead pawn (`bIsDead == true` or `bDeleteMe == true`), or `BodyClass == None`, or `Controller == None`, or
-     `MyWillowMind == None`, or `MyWillowMind.SpecialMoveComponent == None` -> exact no-op returning `Ok(Value::None)`.
+   - Dead pawn (`bIsDead == true` or `bDeleteMe == true`), or `BodyClass == None`, or `SMComponent == None`
+     (`GearboxPawn.SMComponent`), or `MyWillowMind == None`, or `MyWillowMind.AIComponent == None` -> exact no-op
+     returning `Ok(Value::None)`.
    - Live pawn with all five present -> refuses with typed `NotRead` and zero writes.
 3. **`PlayerSkillTree.GetActionSkill()` on uninitialized tree:**
    - Resident `PlayerSkillTree` never registered in `ow_skills::tree::Trees` (`bInitialized == false`, empty `Skills`)
