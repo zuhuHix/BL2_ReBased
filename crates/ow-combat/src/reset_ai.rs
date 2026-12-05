@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_core::{DetMap, NotYet, ParityMode};
-use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -373,8 +373,8 @@ fn read_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32),
 
 fn read_float_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
-    if !matches!(d.kind, PropKind::Float) || d.array_dim != 1 {
-        return Err(bad(what, format!("{name} is not declared as a scalar float")));
+    if !matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar float or float attribute")));
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Float(f) if f.is_finite() => Ok((p, *f)),
@@ -385,8 +385,8 @@ fn read_float_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Prop
 
 fn read_float_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<PropId, VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
-    if !matches!(d.kind, PropKind::Float) || d.array_dim != 1 {
-        return Err(bad(what, format!("{name} is not declared as a scalar float")));
+    if !matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) || d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is not declared as a scalar float or float attribute")));
     }
     Ok(p)
 }
@@ -717,7 +717,7 @@ fn preflight_pool_set_max(
     };
 
     if check_shield_prime && class_named_in_chain(vm, pool, "ShieldResourcePool")? {
-        preflight_shield_primed_state(vm, pool, current, min, max, what)?;
+        preflight_shield_primed_state(vm, pool, current, min, raw_max, what)?;
     }
 
     Ok(Some(PoolRefillPlan {
@@ -730,16 +730,21 @@ fn preflight_pool_set_max(
     }))
 }
 
-/// Checks `ShieldResourcePool.OnValueChanged`'s primed-state update (§2.2, §3.1) read-only: if an equipped
-/// `WillowShield` at `EquippedItems[0]` would toggle `bPrimed`, refuses in preflight with typed `NotPorted`.
+/// Checks `ShieldResourcePool.OnValueChanged`'s primed-state update (§2.2, §3.1) read-only: requires a non-`None`
+/// `Definition` on the pool, compares against the pool's effective `MaxValue`, and if an equipped `WillowShield` at
+/// `EquippedItems[0]` would toggle `bPrimed`, refuses in preflight with typed `NotPorted`.
 fn preflight_shield_primed_state(
     vm: &Vm,
     pool: ObjRef,
     new_current: f32,
     min: f32,
-    max: f32,
+    effective_max: f32,
     what: &str,
 ) -> Result<(), VmError> {
+    let Some(def) = read_obj(vm, pool, "Definition", what)?.1 else {
+        return Ok(());
+    };
+    resident(vm, def)?;
     let Some(prov) = read_opt_obj(vm, pool, "AssociatedProvider", what)? else {
         return Ok(());
     };
@@ -768,7 +773,7 @@ fn preflight_shield_primed_state(
     resident(vm, shield_def)?;
     let (_, mechanism) = read_byte(vm, shield_def, "ShieldPrimeMechanism", what)?;
     let (_, been_full) = read_bool(vm, pool, "bHasPoolBeenFullSinceLastBeingDepleted", what)?;
-    let new_primed = compute_shield_primed(mechanism, new_current, min, max, been_full);
+    let new_primed = compute_shield_primed(mechanism, new_current, min, effective_max, been_full);
     if new_primed != cur_primed {
         return Err(NotYet::not_ported(
             "ShieldResourcePool.OnValueChanged: ShieldPrimedStateChanged",
@@ -1260,8 +1265,22 @@ struct DenFields {
 
 struct DenStep {
     den: ObjRef,
+    stat: u8,
     p_stat_value: PropId,
-    aspects: Vec<(ObjRef, bool)>,
+    aspects: Vec<(ObjRef, FuncId)>,
+}
+
+/// Calls an already-resolved, preflight-checked event `FuncId` on `target`, zero-padding any omitted parameters.
+fn call_event_with_zeros(vm: &mut Vm, func: FuncId, target: ObjRef, mut given: Vec<Value>) -> Result<(), VmError> {
+    let kinds: Vec<PropKind> = vm
+        .function(func)
+        .map(|d| d.params.iter().map(|p| p.kind.clone()).collect())
+        .unwrap_or_default();
+    for k in kinds.iter().skip(given.len()) {
+        given.push(vm.space.classes.zero_value(k));
+    }
+    vm.call(func, Some(target), given)?;
+    Ok(())
 }
 
 fn read_den_fields(vm: &Vm, den: ObjRef, what: &str) -> Result<DenFields, VmError> {
@@ -1337,6 +1356,9 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
             ));
         }
         if !den_info.contains_key(&candidate) {
+            // §4.2: validate `SharedThreatDens` declaration on every distinct first-hop den without traversing
+            // second-hop entries.
+            let _ = read_obj_array(vm, candidate, "SharedThreatDens", what)?;
             let fields = read_den_fields(vm, candidate, what)?;
             den_info.insert(candidate, fields);
         }
@@ -1344,7 +1366,7 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
     }
 
     // Build exact per-stat execution plan (one-hop shared dens in order, then primary den), check underflow,
-    // dry-run final StatValue writes, and preflight DenStatRemoved on all matching dens' aspects.
+    // dry-run final StatValue writes, and preflight DenStatRemoved (resolved + prepared) on all matching dens' aspects.
     let mut running_values: DetMap<ObjRef, (PropId, i32)> = DetMap::new();
     let mut steps: Vec<DenStep> = Vec::new();
 
@@ -1367,10 +1389,23 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
                 )
             })?;
 
-            let mut checked_aspects = Vec::with_capacity(fields.aspects.len());
+            let mut checked_aspects: Vec<(ObjRef, FuncId)> = Vec::with_capacity(fields.aspects.len());
             for &aspect in &fields.aspects {
-                let has_event = match ow_vm::states::find_loaded_event(vm, aspect, "DenStatRemoved")? {
-                    Some(f) => f.is_some(),
+                match ow_vm::states::find_loaded_event(vm, aspect, "DenStatRemoved")? {
+                    Some(Some(func_id)) => {
+                        if let Err(e) = vm.check_prepared(func_id) {
+                            return Err(NotYet::not_ported(
+                                format!(
+                                    "PopulationOpportunityDen.RemoveStat: PopulationAspect.DenStatRemoved cannot run \
+                                     ({e})"
+                                ),
+                                RECORD,
+                            )
+                            .into());
+                        }
+                        checked_aspects.push((aspect, func_id));
+                    }
+                    Some(None) => {}
                     None => {
                         return Err(NotYet::not_read(
                             "PopulationOpportunityDen.RemoveStat: the code of DenStatRemoved is not loaded",
@@ -1378,11 +1413,11 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
                         )
                         .into());
                     }
-                };
-                checked_aspects.push((aspect, has_event));
+                }
             }
             steps.push(DenStep {
                 den: target_den,
+                stat,
                 p_stat_value: fields.p_stat_value,
                 aspects: checked_aspects,
             });
@@ -1393,10 +1428,15 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
         check_write(vm, den, p_val, &Value::Int(final_val), what)?;
     }
 
-    // Commit in exact engine order; any escaping NotYet after first write keeps partial-writes mark.
+    // Commit in exact engine order, invoking the exact preflight-checked event FuncId and re-checking live TrackedStat
+    // and StatValue in case an earlier callback mutated later den state.
     let entry_marks = marks(vm);
     let outcome = (|| -> Result<(), VmError> {
         for step in steps {
+            let (_, cur_tracked) = read_byte(vm, step.den, "TrackedStat", what)?;
+            if cur_tracked != step.stat {
+                continue;
+            }
             let cur = match vm.space.read(step.den, PropAddr::scalar(step.p_stat_value))? {
                 Value::Int(n) => *n,
                 other => {
@@ -1414,10 +1454,8 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
             })?;
             vm.space
                 .write(step.den, PropAddr::scalar(step.p_stat_value), Value::Int(next))?;
-            for (aspect, has_event) in step.aspects {
-                if has_event {
-                    ow_world::actors::send_event(vm, aspect, "DenStatRemoved", vec![Value::Object(Some(pawn))])?;
-                }
+            for (aspect, func_id) in step.aspects {
+                call_event_with_zeros(vm, func_id, aspect, vec![Value::Object(Some(pawn))])?;
             }
         }
         Ok(())

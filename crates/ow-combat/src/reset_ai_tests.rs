@@ -39,7 +39,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Builds minimal cooked synthetic packages for real UE3 interface-table lookup (`WillowGame.IHealable`)
+/// Builds minimal synthetic packages for UE3 interface-table lookup (`WillowGame.IHealable`)
 /// and event dispatch (`PopulationAspect.DenStatRemoved`), sharing `Core.Object` as the common root.
 fn build_synthetic_packages() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     // 1. `Core.upk`: common root `Core.Object`.
@@ -49,7 +49,7 @@ fn build_synthetic_packages() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         d.build()
     };
 
-    // 2. `WillowGame.upk`: real UE3 class exports with real `IHealable` interface tables on
+    // 2. `WillowGame.upk`: synthetic package class exports with `IHealable` interface tables on
     //    `WillowPawn` (inherited by `WillowPlayerPawn` and `WillowAIPawn`) and `WillowVehicle`,
     //    and NO `IHealable` on `NonHealableActor`.
     let willow_bytes = {
@@ -178,6 +178,18 @@ fn build_synthetic_packages() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let aspect_quiet = toy.class("TestQuietAspect", obj_t);
         toy.prop("Int", aspect_quiet, "Marker", 0, 0);
 
+        let aspect_unbound = toy.class("TestUnboundAspect", obj_t);
+        toy.prop("Int", aspect_unbound, "Marker", 0, 0);
+        toy.function(
+            aspect_unbound,
+            "DenStatRemoved",
+            std::slice::from_ref(&pawn_param),
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "DenStatRemoved"),
+            |_| None,
+        );
+
         toy.build()
     };
 
@@ -200,6 +212,8 @@ struct Fx {
     body_class_def: ClassId,
     hit_region_helper: ClassId,
     pool_manager: ClassId,
+    resource_def: ClassId,
+    pool_def: ClassId,
     health_pool: ClassId,
     shield_pool: ClassId,
     unknown_pool: ClassId,
@@ -216,6 +230,7 @@ struct Fx {
     aspect_recording: ClassId,
     aspect_stopping: ClassId,
     aspect_quiet: ClassId,
+    aspect_unbound: ClassId,
     aspect_calls: Rc<RefCell<Vec<(ObjRef, Option<ObjRef>)>>>,
     // Structs
     pool_ref_sid: StructId,
@@ -286,12 +301,8 @@ fn stand_in(vm: &mut Vm, class: ClassId, name: &str) -> ObjRef {
         .unwrap()
 }
 
-fn counters(vm: &Vm) -> (u64, u64, u64) {
-    (
-        vm.space.heap.committed_writes(),
-        vm.rng.draws(),
-        vm.defs.load_transitions(),
-    )
+fn counters(vm: &Vm) -> ow_world::pools::Counters {
+    ow_world::pools::Counters::read(vm)
 }
 
 fn fx(mode: ParityMode) -> Fx {
@@ -309,7 +320,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
 
-    // Load real interface-table classes from `Core.upk` and `WillowGame.upk` first!
+    // Load synthetic package interface-table classes from `Core.upk` and `WillowGame.upk` first.
     let pkg_object = vm.find_class("Core.Object").unwrap();
     let ihealable = vm.find_class("WillowGame.IHealable").unwrap();
     let pkg_actor = vm.find_class("WillowGame.Actor").unwrap();
@@ -326,6 +337,11 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let aspect_recording = vm.find_class("TestAspectPkg.TestRecordingAspect").unwrap();
     let aspect_stopping = vm.find_class("TestAspectPkg.TestStoppingAspect").unwrap();
     let aspect_quiet = vm.find_class("TestAspectPkg.TestQuietAspect").unwrap();
+    let aspect_unbound = vm.find_class("TestAspectPkg.TestUnboundAspect").unwrap();
+    let _ = vm
+        .find_method(aspect_unbound, "DenStatRemoved", None)
+        .unwrap()
+        .expect("TestUnboundAspect.DenStatRemoved");
     let aspect_calls: Rc<RefCell<Vec<(ObjRef, Option<ObjRef>)>>> = Rc::new(RefCell::new(Vec::new()));
     {
         let calls = aspect_calls.clone();
@@ -485,12 +501,19 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let pm_props = vec![decl_arr(&mut vm, "ResourcePools", obj_kind.clone(), i32::from(POOL_SLOTS))];
     let pool_manager = def_class(&mut vm, "Engine.ResourcePoolManager", pkg_object, pm_props);
 
+    let rdef_props = vec![decl(&mut vm, "bIntegerOnlyUpdates", PropKind::Bool)];
+    let resource_def = def_class(&mut vm, "Engine.ResourceDefinition", pkg_object, rdef_props);
+    let pdef_props = vec![decl(&mut vm, "Resource", obj_kind.clone())];
+    let pool_def = def_class(&mut vm, "Engine.ResourcePoolDefinition", pkg_object, pdef_props);
+
     let rp_props = vec![
         decl(&mut vm, "PoolGUID", PropKind::Byte { enum_: None }),
         decl(&mut vm, "bIsAuthoritative", PropKind::Bool),
+        decl(&mut vm, "Definition", obj_kind.clone()),
         decl(&mut vm, "MinValue", PropKind::Float),
         decl(&mut vm, "MaxValue", PropKind::Float),
         decl(&mut vm, "CurrentValue", PropKind::Float),
+        decl(&mut vm, "RateRemainder", PropKind::Float),
         decl(&mut vm, "PoolIdleDelayStartTime", PropKind::Float),
         decl(&mut vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
         decl(&mut vm, "AssociatedProvider", obj_kind.clone()),
@@ -509,7 +532,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     ];
     let willow_shield = def_class(&mut vm, "WillowGame.WillowShield", pkg_object, ws_props);
 
-    // Use the cooked `WillowGame.upk` classes directly so instances have real UE3 `IHealable` interface tables.
+    // Use the synthetic package `WillowGame.upk` classes directly so instances have `IHealable` interface tables.
     let willow_player_pawn = pkg_wpp;
     let willow_ai_pawn = pkg_wai;
     let willow_vehicle = pkg_veh;
@@ -598,6 +621,8 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         body_class_def,
         hit_region_helper,
         pool_manager,
+        resource_def,
+        pool_def,
         health_pool,
         shield_pool,
         unknown_pool,
@@ -614,6 +639,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         aspect_recording,
         aspect_stopping,
         aspect_quiet,
+        aspect_unbound,
         aspect_calls,
         pool_ref_sid,
         hit_region_sid,
@@ -991,7 +1017,7 @@ fn shield_primed_mechanism_table_and_reset_ai_preflight_toggle_refusal() {
     let first = make_damaged_ai(&mut x, "First", false, true, false);
     let second = make_damaged_ai(&mut x, "SecondShield", false, true, false);
 
-    // Equip a WillowShield on `second` with SPM_PrimeOnFull (1) and bPrimed = false -> refill toggles bPrimed!
+    // Equip a WillowShield on `second` with SPM_PrimeOnFull (1) and bPrimed = false.
     let shield = make(&mut x.vm, x.willow_shield, "AmpShield");
     let sdef = make(&mut x.vm, x.shield_def, "AmpDef");
     set(&mut x.vm, sdef, "ShieldPrimeMechanism", Value::Byte(1)).unwrap();
@@ -1007,7 +1033,21 @@ fn shield_primed_mechanism_table_and_reset_ai_preflight_toggle_refusal() {
     tl.borrow_mut().register(first.pawn);
     tl.borrow_mut().register(second.pawn);
 
-    // Refuses in preflight with NotPorted BEFORE touching `first`!
+    // 1. With `Definition == None` on the shield pool, ShieldResourcePool.OnValueChanged skips priming (no toggle
+    //    refusal) and refills both pawns cleanly (r1 finding 2).
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, first.hp, "CurrentValue").unwrap(), Some(Value::Float(100.0)));
+    assert_eq!(get(&mut x.vm, second.sp, "CurrentValue").unwrap(), Some(Value::Float(50.0)));
+
+    // Reset damage & attach a non-None Definition on `second.sp` -> now refill toggles bPrimed and refuses in preflight
+    // BEFORE touching `first`!
+    set(&mut x.vm, first.hp, "CurrentValue", Value::Float(20.0)).unwrap();
+    set(&mut x.vm, second.sp, "CurrentValue", Value::Float(5.0)).unwrap();
+    let res = make(&mut x.vm, x.resource_def, "ShieldResource");
+    let pdef = make(&mut x.vm, x.pool_def, "ShieldPoolDef");
+    set(&mut x.vm, pdef, "Resource", Value::Object(Some(res))).unwrap();
+    set(&mut x.vm, second.sp, "Definition", Value::Object(Some(pdef))).unwrap();
+
     let before = counters(&x.vm);
     assert!(matches!(
         x.vm.call(x.f_reset_ai, Some(gi), vec![]),
@@ -1016,7 +1056,20 @@ fn shield_primed_mechanism_table_and_reset_ai_preflight_toggle_refusal() {
     assert_eq!(counters(&x.vm), before);
     assert_eq!(get(&mut x.vm, first.hp, "CurrentValue").unwrap(), Some(Value::Float(20.0)));
 
-    // When bPrimed is already true (no toggle), ResetAI commits both entries cleanly.
+    // 2. With `bIntegerOnlyUpdates = true` and a fractional `MaxValue = 50.5`, the stored `CurrentValue` truncates to
+    //    `50.0` while effective `MaxValue` remains `50.5`, so `SPM_PrimeOnFull` (`50.0 == 50.5`) stays `false` (no
+    //    toggle -> commits cleanly, recording `RateRemainder = 0.5`; r1 finding 2).
+    set(&mut x.vm, res, "bIntegerOnlyUpdates", Value::Bool(true)).unwrap();
+    set(&mut x.vm, second.sp, "MaxValue", Value::Float(50.5)).unwrap();
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, second.sp, "CurrentValue").unwrap(), Some(Value::Float(50.0)));
+    assert_eq!(get(&mut x.vm, second.sp, "RateRemainder").unwrap(), Some(Value::Float(0.5)));
+
+    // 3. With non-fractional `MaxValue = 50.0` and `bPrimed` already `true` (no toggle), ResetAI commits cleanly.
+    set(&mut x.vm, res, "bIntegerOnlyUpdates", Value::Bool(false)).unwrap();
+    set(&mut x.vm, second.sp, "MaxValue", Value::Float(50.0)).unwrap();
+    set(&mut x.vm, second.sp, "CurrentValue", Value::Float(5.0)).unwrap();
+    set(&mut x.vm, first.hp, "CurrentValue", Value::Float(20.0)).unwrap();
     set(&mut x.vm, shield, "bPrimed", Value::Bool(true)).unwrap();
     x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
     assert_eq!(get(&mut x.vm, first.hp, "CurrentValue").unwrap(), Some(Value::Float(100.0)));
@@ -1678,4 +1731,116 @@ fn go_down_register_wires_reset_ai_and_clear_den_stats_without_shadow() {
     set(&mut x.vm, bad_prov, "BehaviorSequences", Value::array(vec![seq_val])).unwrap();
     let err = provider_has_on_reset(&x.vm, bad_prov, "test").unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "expected Script error, got {err:?}");
+}
+
+/// Review r1 (#836, finding 1): resource pools declaring `MinValue`, `MaxValue`, and `CurrentValue` as
+/// `PropKind::FloatAttribute` (the cooked `ResourcePool` layout) heal cleanly in `ResetAI`, `FullyReplenishLife`, and
+/// `FullyReplenishShields`.
+#[test]
+fn float_attribute_resource_pools_heal_cleanly() {
+    let mut x = fx(ParityMode::Off);
+    let obj_kind = PropKind::Object { class: x.object };
+    let attr_pool_props = vec![
+        decl(&mut x.vm, "PoolGUID", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "bIsAuthoritative", PropKind::Bool),
+        decl(&mut x.vm, "Definition", obj_kind.clone()),
+        decl(&mut x.vm, "MinValue", PropKind::FloatAttribute),
+        decl(&mut x.vm, "MaxValue", PropKind::FloatAttribute),
+        decl(&mut x.vm, "CurrentValue", PropKind::FloatAttribute),
+        decl(&mut x.vm, "PoolIdleDelayStartTime", PropKind::Float),
+        decl(&mut x.vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
+        decl(&mut x.vm, "AssociatedProvider", obj_kind),
+    ];
+    let attr_base = def_class(&mut x.vm, "Test.AttrPoolBase", x.object, attr_pool_props);
+    let attr_hp_cls = def_class(&mut x.vm, "Test.HealthResourcePool", attr_base, vec![]);
+    let attr_sp_cls = def_class(&mut x.vm, "Test.ShieldResourcePool", attr_base, vec![]);
+
+    let ai = make_damaged_ai(&mut x, "AttrAI", false, true, false);
+    let mgr = make(&mut x.vm, x.pool_manager, "AttrPM");
+    let (hp_attr, hp_ref) = attach_pool(&mut x, mgr, 0, 11, attr_hp_cls, "AttrHP", 0.0, 125.0, 35.0, true);
+    let (sp_attr, sp_ref) = attach_pool(&mut x, mgr, 1, 12, attr_sp_cls, "AttrSP", 0.0, 80.0, 15.0, true);
+    set(&mut x.vm, ai.pawn, "HealthPool", hp_ref).unwrap();
+    set(&mut x.vm, ai.pawn, "ShieldArmor", sp_ref).unwrap();
+
+    // Standalone FullyReplenishLife + FullyReplenishShields work on FloatAttribute pools.
+    x.vm.call(x.f_ai_life, Some(ai.pawn), vec![]).unwrap();
+    x.vm.call(x.f_wp_shields, Some(ai.pawn), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, hp_attr, "CurrentValue").unwrap(), Some(Value::Float(125.0)));
+    assert_eq!(get(&mut x.vm, sp_attr, "CurrentValue").unwrap(), Some(Value::Float(80.0)));
+
+    // ResetAI also refills FloatAttribute pools cleanly.
+    set(&mut x.vm, hp_attr, "CurrentValue", Value::Float(10.0)).unwrap();
+    set(&mut x.vm, sp_attr, "CurrentValue", Value::Float(5.0)).unwrap();
+    let gi = make(&mut x.vm, x.game_info, "AttrGI");
+    targetable_list(&mut x.vm).unwrap().borrow_mut().register(ai.pawn);
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, hp_attr, "CurrentValue").unwrap(), Some(Value::Float(125.0)));
+    assert_eq!(get(&mut x.vm, sp_attr, "CurrentValue").unwrap(), Some(Value::Float(80.0)));
+}
+
+/// Review r1 (#836, findings 3 & 4):
+/// - A loaded-but-unbound `DenStatRemoved` event on a matching den's aspect refuses in preflight with `NotPorted` and
+///   zero writes (`Counters::read` unchanged, `StatValue` untouched).
+/// - A malformed `SharedThreatDens` declaration on a distinct first-hop shared den refuses in preflight with
+///   `VmError::Script` and leaves all den counts untouched.
+#[test]
+fn clear_den_stats_unbound_event_and_malformed_first_hop_shared_dens_refuse_write_free() {
+    let mut x = fx(ParityMode::Off);
+    let ai = make(&mut x.vm, x.willow_ai_pawn, "DenAI");
+    let mind = make(&mut x.vm, x.willow_mind, "DenMind");
+    let sc = make(&mut x.vm, x.status_comp, "DenSC");
+    let ignite = make(&mut x.vm, x.status_effect_def, "Ignite");
+    set(&mut x.vm, ignite, "StatusEffectType", Value::Byte(1)).unwrap(); // DenStat_OnFire (2)
+    set(&mut x.vm, mind, "PopulationOpportunityIndex", Value::Int(5)).unwrap();
+    set(&mut x.vm, ai, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut x.vm, sc, "Owner", Value::Object(Some(ai))).unwrap();
+    let eff_row = make_active_effect(&mut x, Some(ignite));
+    set(&mut x.vm, sc, "ActiveStatusEffects", Value::array(vec![eff_row])).unwrap();
+
+    // 1. Loaded-but-unbound `DenStatRemoved` on primary den's aspect -> NotPorted BEFORE any write.
+    let primary = make(&mut x.vm, x.pop_den, "PrimaryDen");
+    let shared = make(&mut x.vm, x.pop_den, "SharedDen");
+    let unbound_aspect = make(&mut x.vm, x.aspect_unbound, "UnboundAspect");
+    set(&mut x.vm, shared, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, shared, "StatValue", Value::Int(4)).unwrap();
+    set(&mut x.vm, primary, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, primary, "StatValue", Value::Int(6)).unwrap();
+    set(&mut x.vm, primary, "Aspect", Value::Object(Some(unbound_aspect))).unwrap();
+    set(&mut x.vm, primary, "SharedThreatDens", Value::array(vec![Value::Object(Some(shared))])).unwrap();
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(5, primary);
+
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_den_stats, Some(sc), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(counters(&x.vm), before, "unbound aspect refused with zero writes/loads");
+    assert_eq!(get(&mut x.vm, shared, "StatValue").unwrap(), Some(Value::Int(4)));
+    assert_eq!(get(&mut x.vm, primary, "StatValue").unwrap(), Some(Value::Int(6)));
+
+    // 2. Malformed `SharedThreatDens` declaration (scalar int instead of array<object>) on a first-hop den ->
+    //    VmError::Script BEFORE any write, leaving all counts untouched.
+    set(&mut x.vm, primary, "Aspect", Value::Object(None)).unwrap();
+    let bad_shared_props = vec![decl(&mut x.vm, "SharedThreatDens", PropKind::Int)];
+    let bad_den_cls = def_class(&mut x.vm, "Test.BadFirstHopDen", x.pop_den, bad_shared_props);
+    let bad_shared = make(&mut x.vm, bad_den_cls, "BadSharedDen");
+    set(&mut x.vm, bad_shared, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, bad_shared, "StatValue", Value::Int(9)).unwrap();
+    set(
+        &mut x.vm,
+        primary,
+        "SharedThreatDens",
+        Value::array(vec![Value::Object(Some(shared)), Value::Object(Some(bad_shared))]),
+    )
+    .unwrap();
+
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_den_stats, Some(sc), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before, "malformed first-hop SharedThreatDens wrote nothing");
+    assert_eq!(get(&mut x.vm, shared, "StatValue").unwrap(), Some(Value::Int(4)));
+    assert_eq!(get(&mut x.vm, bad_shared, "StatValue").unwrap(), Some(Value::Int(9)));
+    assert_eq!(get(&mut x.vm, primary, "StatValue").unwrap(), Some(Value::Int(6)));
 }

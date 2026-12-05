@@ -2063,6 +2063,9 @@ impl Run {
         }
         let pawn = self.bridge_pawn(&*b)?;
         crate::down::prepare_player_pawn(&mut self.world.vm, pawn)?;
+        if self.world.vm.parity == ParityMode::Off {
+            crate::reset_ai::harness_register_targetable(&mut self.world.vm, pawn)?;
+        }
         // The C++ also loads two references of the globals definition here (the death camera's end time): the
         // definition store loads a definition's references when they are read, so nothing is needed.
         Ok(format!("{{\"player\":{}}}", self.player_json()?))
