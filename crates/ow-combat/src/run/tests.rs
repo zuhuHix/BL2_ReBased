@@ -756,7 +756,7 @@ fn a_broadcasts_class_share_onto_the_running_class_provider_is_checked() {
         let mut r = reentry_vm_in(mode);
         let pawn = r.pawn;
         let raised = as_raise(&mut r.vm, |vm| {
-            fire_or_defer(vm, pawn, Which::Class, None, "Up", &DetMap::new(), &[]).map(|_| ())
+            fire_or_defer(vm, pawn, Which::Class, None, "Up", &DetMap::new(), &[], false).map(|_| ())
         });
         match mode {
             ParityMode::Off => {
@@ -4246,5 +4246,374 @@ fn run_apply_latches_sticky_stop_on_post_commit_gib_step_limit() {
         run.results.last().unwrap().contains("step limit"),
         "later step must return latched StepLimit error: {:?}",
         run.results.last()
+    );
+}
+
+/// Regression (Sol r2 HIGH 1 & MED 2): a post-commit `StepLimit` during a **bridged** `hit` step must NOT be swallowed
+/// into `HitReport::default()` by the bridge guard; it must latch `Run`'s sticky stop immediately (skipping step
+/// snapshots and later steps), and `Run::report` must invoke zero VM getters after the sticky stop.
+#[test]
+fn bridged_hit_latches_post_commit_gib_step_limit_and_report_runs_zero_getters() {
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    let (mut run, _fake, _dir) = bridged(ParityMode::Off, false);
+    run.apply("spawn:ToyPawns/Pawn_Toy:4");
+    assert!(run.errors().is_empty(), "setup errors: {:?}", run.errors());
+
+    let gib_pawn = {
+        let vm = &mut run.world.vm;
+        let actor_cls = vm.find_class("Engine.Actor").unwrap();
+        let o = PropKind::Object { class: actor_cls };
+        let d = |names: &mut ow_object::names::NameTable, n: &str, k: PropKind| PropertyDecl::new(names.intern(n), k);
+        let ak_sid = vm
+            .space
+            .classes
+            .define_struct(
+                "Test.BridgedGibAk",
+                None,
+                vec![
+                    d(&mut vm.space.names, "SourceComponent", o.clone()),
+                    d(&mut vm.space.names, "AkPlayingId", PropKind::Int),
+                ],
+            )
+            .unwrap();
+        let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+        let wi = vm.space.alloc(wi_cls, "BridgedGibWI", None, ow_object::heap::Origin::Runtime).unwrap();
+        let dd_cls = vm
+            .space
+            .classes
+            .define(
+                "Test.BridgedGibDeathDef",
+                Some(actor_cls),
+                vec![
+                    d(&mut vm.space.names, "bCensorGibs", PropKind::Bool),
+                    d(&mut vm.space.names, "BehaviorProviderDefinition", o.clone()),
+                ],
+            )
+            .unwrap();
+        let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
+        let gib_cls = vm
+            .space
+            .classes
+            .define(
+                "Test.BridgedGibPawn",
+                Some(willow_pawn),
+                vec![
+                    d(&mut vm.space.names, "WorldInfo", o.clone()),
+                    d(&mut vm.space.names, "MyDeathDef", o.clone()),
+                    d(&mut vm.space.names, "bGibbed", PropKind::Bool),
+                    d(&mut vm.space.names, "bDidServerGibPawn", PropKind::Bool),
+                    d(&mut vm.space.names, "bHidden", PropKind::Bool),
+                    d(&mut vm.space.names, "bNetDirty", PropKind::Bool),
+                    d(&mut vm.space.names, "bSkipHiddenReplication", PropKind::Bool),
+                    d(&mut vm.space.names, "Components", PropKind::Array(Box::new(o.clone()))),
+                    d(&mut vm.space.names, "DyingScream", PropKind::Struct(ak_sid)),
+                ],
+            )
+            .unwrap();
+        let check_fn = vm
+            .declare_function(
+                FunctionDecl::native(
+                    ow_core::ObjectPath::parse("Test.BridgedGibPawn.CheckGoToDyingState").unwrap(),
+                    "Test.BridgedGibPawn.CheckGoToDyingState()",
+                )
+                .with_owner(gib_cls),
+            )
+            .unwrap();
+        vm.declare_method(gib_cls, "CheckGoToDyingState", None, check_fn).unwrap();
+        vm.register_native(
+            "Test.BridgedGibPawn.CheckGoToDyingState()",
+            Rc::new(|_| Err(VmError::StepLimit)),
+        )
+        .unwrap();
+        let td_fn = vm
+            .declare_function(
+                FunctionDecl::native(
+                    ow_core::ObjectPath::parse("Test.BridgedGibPawn.TakeDamage").unwrap(),
+                    "Test.BridgedGibPawn.TakeDamage()",
+                )
+                .with_owner(gib_cls),
+            )
+            .unwrap();
+        vm.declare_method(gib_cls, "TakeDamage", None, td_fn).unwrap();
+        vm.register_native(
+            "Test.BridgedGibPawn.TakeDamage()",
+            Rc::new(move |c| {
+                let me = c.this.unwrap();
+                let _ = crate::bcyl_tail::try_full_body_gib(c.vm, me, 80.0, None, None, None)?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        // Note: `WillowGame.WillowPawn` already declares real UnrealScript `GetHealth`, `GetMaxHealth`, and
+        // `IsResourcePoolValid` getters, so any call to `state_json` advances `vm.steps()`.
+        let death = vm
+            .space
+            .alloc(dd_cls, "BridgedGibDD", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let pawn = vm
+            .space
+            .alloc(gib_cls, "BridgedGibTarget", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let set_v = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+            let cls = vm.space.heap.get(obj).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.write(obj, PropAddr::scalar(p), v).unwrap();
+        };
+        set_v(vm, pawn, "WorldInfo", Value::Object(Some(wi)));
+        set_v(vm, pawn, "MyDeathDef", Value::Object(Some(death)));
+        set_v(vm, pawn, "bDidServerGibPawn", Value::Bool(true));
+        pawn
+    };
+
+    run.pawns[0].enemy.pawn = gib_pawn;
+    // Note: hit_with invokes GetHealth before TakeDamage (normal pre-hit health read), so record calls right AFTER
+    // `run.apply("hit:0:10::Bullet")` for the report check AND verify bridged hit did not swallow StepLimit!
+    run.apply("hit:0:10::Bullet");
+
+    // 1. Bridged hit must NOT substitute HitReport::default() or record hit rows; sticky StepLimit latched immediately!
+    assert!(
+        matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+        "bridged hit must latch StepLimit immediately, got {:?}",
+        run.sticky_stop()
+    );
+    assert!(run.hit_counts.is_empty(), "bridged hit must not record hit count after partial gib stop");
+    assert!(
+        run.results.last().unwrap().contains("step limit"),
+        "bridged hit result must record StepLimit error: {:?}",
+        run.results.last()
+    );
+    assert!(
+        !run.results.last().unwrap().contains("\"state\":"),
+        "no step snapshot may run after bridged partial gib stop: {:?}",
+        run.results.last()
+    );
+
+    // 2. Subsequent step does NOT run and preserves original StepLimit latch.
+    let steps_before_later = run.world.vm.steps();
+    run.apply("hit:0:10::Bullet");
+    assert!(matches!(run.sticky_stop(), Some(VmError::StepLimit)));
+    assert_eq!(run.world.vm.steps(), steps_before_later, "later step must run zero VM steps");
+
+    // 3. Final report (`Run::report`) invokes ZERO VM getters and advances zero VM counters after sticky stop!
+    let steps_before_report = run.world.vm.steps();
+    let loads_before_report = run.world.vm.class_code_loads();
+    let defs_before_report = run.world.vm.defs.load_transitions();
+    let report = run.report(0.0);
+    assert_eq!(run.world.vm.steps(), steps_before_report, "Run::report must advance zero VM steps");
+    assert_eq!(
+        run.world.vm.class_code_loads(),
+        loads_before_report,
+        "Run::report must trigger zero class code loads"
+    );
+    assert_eq!(
+        run.world.vm.defs.load_transitions(),
+        defs_before_report,
+        "Run::report must trigger zero definition loads"
+    );
+    assert!(report.contains("\"stopped\":true"), "report pawns must mark stopped=true: {report}");
+    assert!(!report.contains("report pawn "), "report must not add pawn-getter errors: {report}");
+}
+
+/// Regression (Sol r2 MED 3): when a behavior running on the pawn's death provider calls `TryFullBodyGib`, the death
+/// provider is already held so `OnDeathGib` is deferred to `drain`. If that deferred `OnDeathGib` fails with
+/// `StepLimit` after `TryFullBodyGib` already committed `bGibbed`/`bHidden`, `drain` must latch `StepLimit` into
+/// `CombatState::partial_commit_stop` so the sticky stop fires even through a bridged `Run`.
+#[test]
+fn deferred_on_death_gib_step_limit_latches_partial_commit_stop() {
+    use ow_behavior::provider::BehaviorError;
+    use ow_behavior::registry::{Handler, register};
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+    use packages::{Ev, Seq, Spec, beh, install, provider_package};
+
+    let death_seq = Seq {
+        name: "Death",
+        enabled_on_spawn: Some(true),
+        events: vec![
+            Ev {
+                name: "OnDeath",
+                enabled: None,
+                max: None,
+                retrigger: None,
+                vars: (0, 0),
+                links: (0, 1),
+            },
+            Ev {
+                name: "OnDeathGib",
+                enabled: None,
+                max: None,
+                retrigger: None,
+                vars: (0, 0),
+                links: (1, 1),
+            },
+        ],
+        behaviors: vec![
+            beh("TriggerGib", "Behavior_ToySame", (0, 0)),
+            beh("GibStepLimit", "Behavior_ToySame", (0, 0)),
+        ],
+        links: vec![(0, -1, 0.0), (1, -1, 0.0)],
+        ..Seq::default()
+    };
+    let files = install(&[(
+        "ToyDeferredGib",
+        provider_package(&Spec::new("ToyDeferredGib", vec![death_seq], vec![])),
+    )]);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-deferred-gib-stop-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = Dir(dir.clone());
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.on_behavior_event = Some(Rc::new(raise_behavior_event));
+    })
+    .unwrap();
+
+    let core_obj = vm.find_class("Core.Object").unwrap();
+    let o = PropKind::Object { class: core_obj };
+    let byte = PropKind::Byte { enum_: None };
+    let d = |names: &mut ow_object::names::NameTable, n: &str, k: PropKind| PropertyDecl::new(names.intern(n), k);
+    let ak_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "Engine.AkEvent.AkPlayingInfo",
+            None,
+            vec![
+                d(&mut vm.space.names, "SourceComponent", o.clone()),
+                d(&mut vm.space.names, "AkPlayingId", PropKind::Int),
+            ],
+        )
+        .unwrap();
+    let wi_cls = vm
+        .space
+        .classes
+        .define("Engine.WorldInfo", Some(core_obj), vec![d(&mut vm.space.names, "NetMode", byte)])
+        .unwrap();
+    let dd_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.BodyClassDeathDefinition",
+            Some(core_obj),
+            vec![
+                d(&mut vm.space.names, "bCensorGibs", PropKind::Bool),
+                d(&mut vm.space.names, "BehaviorProviderDefinition", o.clone()),
+            ],
+        )
+        .unwrap();
+    let pawn_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowPawn",
+            Some(core_obj),
+            vec![
+                d(&mut vm.space.names, "WorldInfo", o.clone()),
+                d(&mut vm.space.names, "MyDeathDef", o.clone()),
+                d(&mut vm.space.names, "bGibbed", PropKind::Bool),
+                d(&mut vm.space.names, "bDidServerGibPawn", PropKind::Bool),
+                d(&mut vm.space.names, "bHidden", PropKind::Bool),
+                d(&mut vm.space.names, "bNetDirty", PropKind::Bool),
+                d(&mut vm.space.names, "bSkipHiddenReplication", PropKind::Bool),
+                d(&mut vm.space.names, "Components", PropKind::Array(Box::new(o.clone()))),
+                d(&mut vm.space.names, "DyingScream", PropKind::Struct(ak_sid)),
+            ],
+        )
+        .unwrap();
+    let ai_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowAIPawn", Some(pawn_cls), vec![])
+        .unwrap();
+    let check_fn = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                "WillowPawn.CheckGoToDyingState()",
+            )
+            .with_owner(pawn_cls),
+        )
+        .unwrap();
+    vm.declare_method(pawn_cls, "CheckGoToDyingState", None, check_fn).unwrap();
+    vm.register_native("WillowPawn.CheckGoToDyingState()", Rc::new(|_| Ok(Value::None)))
+        .unwrap();
+
+    let bpd = def(&mut vm, "ToyDeferredGib");
+    let world = vm.space.alloc(wi_cls, "WI", None, ow_object::heap::Origin::Runtime).unwrap();
+    let death = vm
+        .space
+        .alloc(dd_cls, "DeathDef", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let pawn = vm
+        .space
+        .alloc(ai_cls, "DeferredGibTarget", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let set_v = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), v).unwrap();
+    };
+    set_v(&mut vm, death, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+    set_v(&mut vm, pawn, "WorldInfo", Value::Object(Some(world)));
+    set_v(&mut vm, pawn, "MyDeathDef", Value::Object(Some(death)));
+    set_v(&mut vm, pawn, "bDidServerGibPawn", Value::Bool(true));
+
+    // While the death provider is held by OnDeath, TriggerGib calls TryFullBodyGib -> commits bGibbed/bHidden,
+    // defers OnDeathGib, and returns Ok(true). Then drain delivers OnDeathGib -> GibStepLimit returns StepLimit!
+    let gib_returned_ok = Rc::new(std::cell::Cell::new(false));
+    let gib_ok_in = Rc::clone(&gib_returned_ok);
+    register(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |vm, _p, _id, event| match event {
+            "OnDeath" => {
+                let ok = crate::bcyl_tail::try_full_body_gib(vm, pawn, 80.0, None, None, None)
+                    .map_err(BehaviorError::Vm)?;
+                gib_ok_in.set(ok);
+                Ok(Vec::new())
+            }
+            "OnDeathGib" => Err(BehaviorError::Vm(VmError::StepLimit)),
+            other => panic!("unexpected event {other}"),
+        }),
+    )
+    .unwrap();
+
+    let err = raise_behavior_event(
+        &mut vm,
+        &crate::death::BehaviorEvent {
+            pawn,
+            definition: Some(death),
+            killer: None,
+            name: "OnDeath".to_string(),
+            broadcast: false,
+        },
+    )
+    .unwrap_err();
+
+    assert!(gib_returned_ok.get(), "TryFullBodyGib must have committed and returned Ok(true) before drain");
+    assert!(matches!(err, VmError::StepLimit), "expected StepLimit from deferred OnDeathGib, got {err:?}");
+    let p_gibbed = vm.space.prop(ai_cls, "bGibbed").unwrap();
+    assert_eq!(vm.space.read(pawn, PropAddr::scalar(p_gibbed)).unwrap(), &Value::Bool(true));
+    let latched = crate::hit::with_state(&vm, |s| s.partial_commit_stop.clone()).unwrap();
+    assert!(
+        matches!(latched, Some(VmError::StepLimit)),
+        "deferred OnDeathGib StepLimit must latch CombatState::partial_commit_stop, got {latched:?}"
     );
 }

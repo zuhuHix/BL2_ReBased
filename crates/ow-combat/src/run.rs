@@ -297,9 +297,11 @@ struct Held {
 }
 
 /// One deferred raise: the pawn, which provider, the event, its output values, whether a pawn whose class has no
-/// provider is skipped (a broadcast's class target, as the C++ catches that error), and where the target provider
-/// stood when the event was deferred ([`Mark`]).
-type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark, Vec<Option<ObjRef>>);
+/// provider is skipped (a broadcast's class target, as the C++ catches that error), where the target provider
+/// stood when the event was deferred ([`Mark`]), the event's object payload, and whether the event belongs to a
+/// committed `TryFullBodyGib` (so any failure delivering or dropping it in `ParityMode::Off` latches
+/// `CombatState::partial_commit_stop`).
+type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark, Vec<Option<ObjRef>>, bool);
 
 /// Where a provider that was running stood when an event was deferred onto it (the order tripwire, [`with_provider`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,6 +700,26 @@ fn order_tripwire(vm: &mut Vm, late: &[String]) -> Result<(), VmError> {
     .into())
 }
 
+/// Marks a `NotYet` as `after_partial_writes` and records `err` in `CombatState::partial_commit_stop` (first error
+/// wins) when a committed `TryFullBodyGib`'s deferred `OnDeathGib` fails or is dropped in `ParityMode::Off`.
+fn latch_partial_commit_error(vm: &Vm, err: VmError) -> VmError {
+    if vm.parity != ParityMode::Off {
+        return err;
+    }
+    let out = match err {
+        VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what) => n.after_partial_writes().into(),
+        other => other,
+    };
+    if vm.service::<crate::hit::CombatState>().is_some() {
+        let _ = with_state(vm, |s| {
+            if s.partial_commit_stop.is_none() {
+                s.partial_commit_stop = Some(out.clone());
+            }
+        });
+    }
+    out
+}
+
 /// Runs `f` as one raise. The outermost raise then drains the raises deferred meanwhile, in order (each of which may
 /// defer more), at most [`DEFERRED_BUDGET`] of them; an inner raise leaves them to it. A failed outermost raise drops
 /// what it deferred: nothing runs after its error.
@@ -719,11 +741,19 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     if result.is_ok() && depth == 1 {
         result = drain(vm, &service);
     }
-    if result.is_err()
-        && depth == 1
-        && let Ok(mut s) = service.try_borrow_mut()
-    {
-        s.deferred.clear();
+    if depth == 1 {
+        if let Err(e) = result {
+            let mut dropped_committed = false;
+            if let Ok(mut s) = service.try_borrow_mut() {
+                dropped_committed = s.deferred.iter().any(|d| d.7);
+                s.deferred.clear();
+            }
+            result = Err(if dropped_committed {
+                latch_partial_commit_error(vm, e)
+            } else {
+                e
+            });
+        }
     }
     step(&service, false)?;
     result
@@ -743,18 +773,41 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Some((item, s.deferred.len()))
             }
         };
-        let Some(((pawn, which, name, outputs, skip_missing, _, payload), rest)) = next else {
+        let Some(((pawn, which, name, outputs, skip_missing, _, payload, latch_partial_commit), rest)) = next else {
             return Ok(());
         };
+        let wrap_err = |vm: &Vm, e: VmError| {
+            if latch_partial_commit {
+                latch_partial_commit_error(vm, e)
+            } else {
+                e
+            }
+        };
         let death = if which == Which::Death {
-            object(vm, pawn, "MyDeathDef")?
+            match object(vm, pawn, "MyDeathDef") {
+                Ok(d) => d,
+                Err(e) => return Err(wrap_err(vm, e)),
+            }
         } else {
             None
         };
-        let deferred_again = if skip_missing && !has_class_provider(vm, pawn)? {
-            false
+        let run_one = if skip_missing && !has_class_provider(vm, pawn).map_err(|e| wrap_err(vm, e))? {
+            Ok(false)
         } else {
-            fire_or_defer(vm, pawn, which, death, &name, &outputs, &payload)?
+            fire_or_defer(
+                vm,
+                pawn,
+                which,
+                death,
+                &name,
+                &outputs,
+                &payload,
+                latch_partial_commit,
+            )
+        };
+        let deferred_again = match run_one {
+            Ok(v) => v,
+            Err(e) => return Err(wrap_err(vm, e)),
         };
         let mut s = borrow(service)?;
         if deferred_again {
@@ -762,9 +815,10 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Which::Class => "class",
                 Which::Death => "death",
             };
-            return Err(error(format!(
+            let err = error(format!(
                 "combat-run: {name} was raised on the {which} provider of a pawn while that provider is held outside the raise"
-            )));
+            ));
+            return Err(wrap_err(vm, err));
         }
         // What this event deferred (pushed after the `rest` already waiting) runs next.
         let own = s.deferred.split_off(rest);
@@ -777,6 +831,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
 
 /// Fires `name` with `outputs` on the provider of `which` of `pawn` and lists what ran, or defers it when that
 /// provider is running. True when it was deferred.
+#[allow(clippy::too_many_arguments)]
 fn fire_or_defer(
     vm: &mut Vm,
     pawn: ObjRef,
@@ -785,6 +840,7 @@ fn fire_or_defer(
     name: &str,
     outputs: &DetMap<String, String>,
     payload: &[Option<ObjRef>],
+    latch_partial_commit: bool,
 ) -> Result<bool, VmError> {
     let done = with_provider(vm, pawn, which, death, |vm, p, reported| {
         p.fire_event(vm, name, outputs, -1, payload)
@@ -793,7 +849,19 @@ fn fire_or_defer(
     })?;
     if done.is_none() {
         let mark = held_mark(vm, pawn, which)?;
-        defer(vm, (pawn, which, name.to_string(), outputs.clone(), false, mark, payload.to_vec()))?;
+        defer(
+            vm,
+            (
+                pawn,
+                which,
+                name.to_string(),
+                outputs.clone(),
+                false,
+                mark,
+                payload.to_vec(),
+                latch_partial_commit,
+            ),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -832,16 +900,24 @@ pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result
         };
         let none = DetMap::new();
         let on_death_gib_payload = [event.killer];
-        let payload: &[Option<ObjRef>] =
-            if vm.parity == ParityMode::Off && event.name.eq_ignore_ascii_case("OnDeathGib") {
-                &on_death_gib_payload
-            } else {
-                &[]
-            };
+        let is_off_gib = vm.parity == ParityMode::Off && event.name.eq_ignore_ascii_case("OnDeathGib");
+        let payload: &[Option<ObjRef>] = if is_off_gib {
+            &on_death_gib_payload
+        } else {
+            &[]
+        };
         let mut death_deferred = false;
         if definition.is_some() {
-            death_deferred =
-                fire_or_defer(vm, event.pawn, Which::Death, definition, &event.name, &none, payload)?;
+            death_deferred = fire_or_defer(
+                vm,
+                event.pawn,
+                Which::Death,
+                definition,
+                &event.name,
+                &none,
+                payload,
+                is_off_gib,
+            )?;
         }
         if event.broadcast {
             // The C++ order is [death provider, class provider]: once the death share waits, the class share waits
@@ -852,12 +928,21 @@ pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result
                 let mark = held_mark(vm, event.pawn, Which::Class)?;
                 defer(
                     vm,
-                    (event.pawn, Which::Class, event.name.clone(), none, true, mark, Vec::new()),
+                    (
+                        event.pawn,
+                        Which::Class,
+                        event.name.clone(),
+                        none,
+                        true,
+                        mark,
+                        Vec::new(),
+                        is_off_gib,
+                    ),
                 )?;
                 return Ok(());
             }
             if has_class_provider(vm, event.pawn)? {
-                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none, &[])?;
+                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none, &[], is_off_gib)?;
             }
         }
         Ok(())
@@ -941,7 +1026,7 @@ fn raise_take_damage(vm: &mut Vm, event: &TakeDamageEvent) -> Result<(), VmError
     outputs.insert("DamageSource".to_string(), source);
     let pawn = event.pawn;
     as_raise(vm, |vm| {
-        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs, &[]).map(|_| ())
+        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs, &[], false).map(|_| ())
     })
 }
 
@@ -1210,29 +1295,52 @@ impl Run {
         found.map_err(VmError::Def)
     }
 
+    /// Returns the latched Off-mode post-commit failure recorded on `CombatState`, if any.
+    fn partial_commit_stop(&self) -> Option<VmError> {
+        if self.world.vm.parity != ParityMode::Off {
+            return None;
+        }
+        if self.world.vm.service::<crate::hit::CombatState>().is_none() {
+            return None;
+        }
+        crate::hit::with_state(&self.world.vm, |s| s.partial_commit_stop.clone())
+            .ok()
+            .flatten()
+    }
+
     /// Applies one step (C++ `Run::apply`): its result, or `{"error":...}` with the error recorded; then the state of
     /// the pawn the step names.
     pub fn apply(&mut self, step: &str) {
         let parts: Vec<&str> = step.split(':').collect();
-        let mut result = match self.step(&parts, step) {
+        let step_result = match self.step(&parts, step) {
+            Ok(r) => match self.partial_commit_stop() {
+                Some(stop) => Err(stop),
+                None => Ok(r),
+            },
+            Err(e) => Err(e),
+        };
+        let mut result = match step_result {
             Ok(r) => r,
             Err(e) => {
-                let text = error_text(&e);
-                self.errors.push(format!("{step}: {text}"));
                 // A NotYet after partial writes (a kill that stopped past its first write; review r1 of #481, item 2)
-                // or a sticky post-commit native failure (such as StepLimit in trailing CheckGoToDyingState after
-                // TryFullBodyGib already committed bGibbed/bHidden) is sticky and typed, as the class switch's stop:
-                // no snapshot runs script getters after it, and no later step runs.
+                // or a sticky post-commit native failure (such as StepLimit in trailing CheckGoToDyingState or a
+                // deferred OnDeathGib after TryFullBodyGib already committed bGibbed/bHidden) is sticky and typed, as
+                // the class switch's stop: no snapshot runs script getters after it, and no later step runs.
+                let latched_stop = self.partial_commit_stop();
+                let effective = if self.class_switch_stop.is_none() {
+                    latched_stop.clone().unwrap_or_else(|| e.clone())
+                } else {
+                    e.clone()
+                };
+                let text = error_text(&effective);
+                self.errors.push(format!("{step}: {text}"));
                 let partial_not_yet =
-                    matches!(&e, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what));
-                let partial_commit = self.world.vm.service::<crate::hit::CombatState>().is_some()
-                    && crate::hit::with_state(&self.world.vm, |s| s.partial_commit_stop.is_some())
-                        .unwrap_or(false);
+                    matches!(&effective, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what));
                 if self.class_switch_stop.is_none()
                     && self.world.vm.parity == ParityMode::Off
-                    && (partial_not_yet || partial_commit)
+                    && (partial_not_yet || latched_stop.is_some())
                 {
-                    self.class_switch_stop = Some(e.clone());
+                    self.class_switch_stop = Some(effective);
                 }
                 format!("{{\"error\":{}}}", json_quote(&text))
             }
@@ -1694,6 +1802,9 @@ impl Run {
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
                     Err(e) => {
+                        if let Some(stop) = self.partial_commit_stop() {
+                            return Err(stop);
+                        }
                         self.script_error(&e);
                         hit::Swing::default()
                     }
@@ -1809,6 +1920,9 @@ impl Run {
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
                     Err(e) => {
+                        if let Some(stop) = self.partial_commit_stop() {
+                            return Err(stop);
+                        }
                         self.script_error(&e);
                         HitReport::default()
                     }
@@ -2343,7 +2457,12 @@ impl Run {
                 Ok(()) => {}
                 // As in the hit and the swing, a NotYet stops the step; only a script error is the guard's.
                 Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
-                Err(e) => self.script_errors.push(format!("mission script: {}", error_text(&e))),
+                Err(e) => {
+                    if let Some(stop) = self.partial_commit_stop() {
+                        return Err(stop);
+                    }
+                    self.script_errors.push(format!("mission script: {}", error_text(&e)));
+                }
             }
         }
         Ok(())
@@ -2612,6 +2731,16 @@ impl Run {
     }
 
     fn pawn_json(&mut self, index: usize) -> Result<String, VmError> {
+        if self.class_switch_stop.is_some() || self.partial_commit_stop().is_some() {
+            let s = &self.pawns[index];
+            return Ok(format!(
+                "{{\"index\":{index},\"archetype\":{},\"level\":{},\"stage\":{},\"milliseconds\":{},\"stopped\":true}}",
+                json_quote(&format!("{}/{}", s.package, s.path)),
+                s.level,
+                s.stage,
+                num(s.milliseconds)
+            ));
+        }
         let state = self.state_json(index)?;
         let s = &self.pawns[index];
         Ok(format!(
