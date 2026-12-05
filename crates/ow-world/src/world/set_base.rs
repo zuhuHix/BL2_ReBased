@@ -329,6 +329,19 @@ pub(crate) fn run(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Opti
     }
 }
 
+/// `SetBase(None, , None, 'None')` preflight alone (load-free, write-free), for `Actor.Destroy` unbasing
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2; UNVERIFIED).
+pub(crate) fn preflight_unbase(vm: &Vm, actor: ObjRef) -> Result<(), VmError> {
+    preflight(vm, actor, None, None, &Value::Name(ow_object::ids::NameId::NONE))
+}
+
+/// `SetBase(None, , None, 'None')` commit (re-checking live state, clearing `Base`/`BaseSkelComponent`/`BaseBoneName`,
+/// detaching from old base's `Attached`, and firing `Detach` + `BaseChange`), for `Actor.Destroy` unbasing
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2; UNVERIFIED).
+pub(crate) fn commit_unbase(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
+    run(vm, actor, None, None, &Value::Name(ow_object::ids::NameId::NONE))
+}
+
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
 fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<Option<Plan>, VmError> {
     let native = first_native(vm, receiver)?;

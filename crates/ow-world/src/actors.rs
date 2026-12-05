@@ -1362,12 +1362,38 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
         .map_err(borrow_mut_err)?
         .destroying
         .push(actor);
-    let events = (|| {
+    let events = (|| -> Result<bool, VmError> {
         send_event(vm, actor, "Destroyed", Vec::new())?;
         if let Some(drop) = &drop {
             world_drop(vm, actor, drop)?;
         }
-        set_owner(vm, actor, None)
+        // Unbasing (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md §4.2; Off only, UNVERIFIED):
+        // right after Destroyed() / PostScriptDestroyed and before untouching and SetOwner(None).
+        if off {
+            if object(&vm.space, actor, "Base")?.is_some() {
+                crate::world::set_base::commit_unbase(vm, actor)?;
+                if is_destroyed(&vm.space, actor)? {
+                    return Ok(true);
+                }
+            }
+            let attached_snapshot: Vec<ObjRef> =
+                objects(&vm.space, actor, "Attached")?.into_iter().flatten().collect();
+            for child in attached_snapshot {
+                if vm.defs.is_unloaded(&vm.space, child) || vm.defs.is_failed(&vm.space, child) {
+                    return Err(NotYet::not_read(
+                        crate::world::set_base::NOT_LOADED,
+                        crate::world::set_base::RECORD,
+                    )
+                    .into());
+                }
+                if !is_destroyed(&vm.space, child)? && object(&vm.space, child, "Base")? == Some(actor) {
+                    crate::world::set_base::commit_unbase(vm, child)?;
+                }
+            }
+            set_field(&mut vm.space, actor, "Attached", Value::array(Vec::new()))?;
+        }
+        set_owner(vm, actor, None)?;
+        Ok(false)
     })();
     // A NotYet after the first write is terminal (the hub's ruling): marked, its kind kept; nothing rolled back.
     let events = if off { events.map_err(after_writes) } else { events };
@@ -1376,7 +1402,9 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
         .map_err(borrow_mut_err)?
         .destroying
         .retain(|&o| o != actor);
-    events?;
+    if events? {
+        return Ok(true);
+    }
     actors
         .try_borrow_mut()
         .map_err(borrow_mut_err)?
@@ -1505,11 +1533,26 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         .into());
     }
     if object(space, actor, "Base")?.is_some() {
-        return Err(NotYet::not_read("unbasing a destroyed actor (SetBase)", RECORD).into());
+        if off {
+            crate::world::set_base::preflight_unbase(vm, actor)?;
+        } else {
+            return Err(NotYet::not_read("unbasing a destroyed actor (SetBase)", RECORD).into());
+        }
     }
     for b in objects(space, actor, "Attached")?.into_iter().flatten() {
+        if off && (vm.defs.is_unloaded(space, b) || vm.defs.is_failed(space, b)) {
+            return Err(NotYet::not_read(
+                crate::world::set_base::NOT_LOADED,
+                crate::world::set_base::RECORD,
+            )
+            .into());
+        }
         if !is_destroyed(space, b)? && object(space, b, "Base")? == Some(actor) {
-            return Err(NotYet::not_read("unbasing the actors attached to a destroyed actor", RECORD).into());
+            if off {
+                crate::world::set_base::preflight_unbase(vm, b)?;
+            } else {
+                return Err(NotYet::not_read("unbasing the actors attached to a destroyed actor", RECORD).into());
+            }
         }
     }
     for t in objects(space, actor, "Touching")?.into_iter().flatten() {

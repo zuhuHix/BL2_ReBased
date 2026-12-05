@@ -4692,6 +4692,168 @@ mod link6 {
             assert!(matches!(missing(WorldError::Vm(crate::actors::destroy(&mut r.w.vm, a).unwrap_err())), Missing::LayerAbsent(_)));
         });
     }
+
+    // Lane IMPL-ACTOR-DESTROY-UNBASE-SETBASE (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md §4.2, Off only):
+    // 1. Destroying an actor with non-None Base unbases it cleanly (Detach -> BaseChange, removes from old base's
+    //    Attached, clears Base) after Destroyed() and before SetOwner(None)'s LostChild.
+    // 2. Destroying a base actor with living READ_CLASSES attached children unbases each living child and empties
+    //    Attached.
+    // 3. Receiver or living attached child outside READ_CLASSES (Pawn) refuses write-free in preflight with
+    //    set_base::NOT_RESOLVED.
+    // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor (skips Attached unbasing and
+    //    SetOwner(None), and clears actors.destroying).
+    // 5. ParityMode::Reference stays completely unchanged (returns original NotRead).
+    fn destroyable(x: &mut Fx, class: &str) -> ObjRef {
+        let a = movable(x, class);
+        set_field(&mut x.w.vm.space, a, "Role", Value::Byte(crate::actors::ROLE_AUTHORITY)).unwrap();
+        a
+    }
+
+    #[test]
+    fn destroy_unbases_actor_and_living_attached_children_in_off() {
+        run(|| {
+            let mut x = fx();
+            // 1. Destroyed actor with Base + Owner: Destroyed -> Detach(actor) -> BaseChange -> LostChild.
+            let base = destroyable(&mut x, "Actor");
+            let owner = destroyable(&mut x, "Actor");
+            let child = destroyable(&mut x, "Actor");
+            set_base(&mut x, child, Some(base)).unwrap();
+            crate::actors::set_owner(&mut x.w.vm, child, Some(owner)).unwrap();
+            assert_eq!(obj(&x, child, "Base"), Some(base));
+            assert_eq!(attached(&x, base), [Some(child)]);
+
+            let from = x.notes.borrow().len();
+            assert!(crate::actors::destroy(&mut x.w.vm, child).unwrap());
+            assert_eq!(obj(&x, child, "Base"), None, "Base cleared");
+            assert!(attached(&x, base).is_empty(), "old base Attached loses destroyed actor");
+            assert!(crate::actors::is_destroyed(&x.w.vm.space, child).unwrap());
+            assert_eq!(obj(&x, child, "Owner"), None, "SetOwner(None) ran after unbasing");
+            let seq: Vec<(ObjRef, i32)> = x.notes.borrow()[from..]
+                .iter()
+                .copied()
+                .filter(|(_, k)| matches!(k, 41 | 50 | 52))
+                .collect();
+            assert_eq!(
+                seq,
+                [(base, 50), (child, 52)],
+                "Detach on old base then BaseChange on destroyed actor"
+            );
+
+            // 2. Destroying a base with two living READ_CLASSES children unbases both and empties Attached.
+            let parent = destroyable(&mut x, "Actor");
+            let c1 = destroyable(&mut x, "Actor");
+            let c2 = destroyable(&mut x, "Actor");
+            set_base(&mut x, c1, Some(parent)).unwrap();
+            set_base(&mut x, c2, Some(parent)).unwrap();
+            assert_eq!(attached(&x, parent), [Some(c1), Some(c2)]);
+            let from = x.notes.borrow().len();
+            assert!(crate::actors::destroy(&mut x.w.vm, parent).unwrap());
+            assert_eq!(obj(&x, c1, "Base"), None);
+            assert_eq!(obj(&x, c2, "Base"), None);
+            assert!(attached(&x, parent).is_empty(), "destroyed base's Attached emptied");
+            assert_eq!(
+                events(&x, from),
+                [(parent, 50), (c1, 52), (parent, 50), (c2, 52)],
+                "each living child receives Detach on parent then BaseChange on child"
+            );
+        });
+    }
+
+    #[test]
+    fn destroy_unbase_refuses_non_read_classes_write_free_and_honors_early_delete_me() {
+        run(|| {
+            let mut x = fx();
+            // 3a. Pawn receiver with non-None Base refuses write-free with set_base::NOT_RESOLVED.
+            let floor = destroyable(&mut x, "Actor");
+            let pawn = destroyable(&mut x, "Pawn");
+            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
+            let before = counters(&x);
+            let err = crate::actors::destroy(&mut x.w.vm, pawn).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
+                }
+                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "write-free preflight refusal");
+            assert_eq!(obj(&x, pawn, "Base"), Some(floor));
+
+            // 3b. Actor base with a living attached Pawn child refuses write-free with set_base::NOT_RESOLVED.
+            let base = destroyable(&mut x, "Actor");
+            let attached_pawn = destroyable(&mut x, "Pawn");
+            set_field(&mut x.w.vm.space, attached_pawn, "Base", Value::Object(Some(base))).unwrap();
+            set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(attached_pawn))]))
+                .unwrap();
+            let before = counters(&x);
+            let err = crate::actors::destroy(&mut x.w.vm, base).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
+                }
+                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "write-free preflight refusal for attached Pawn");
+
+            // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor: skips Attached unbasing
+            //    and SetOwner(None), and clears actors.destroying.
+            let hook_base = destroyable(&mut x, "DetachHookActor");
+            let mid = destroyable(&mut x, "Actor");
+            let grand = destroyable(&mut x, "Actor");
+            let owner = destroyable(&mut x, "Actor");
+            set_base(&mut x, mid, Some(hook_base)).unwrap();
+            set_base(&mut x, grand, Some(mid)).unwrap();
+            crate::actors::set_owner(&mut x.w.vm, mid, Some(owner)).unwrap();
+            let detach_fn = x.w.vm.find_function("Engine.DetachHookActor.Detach").unwrap();
+            let key = x.w.vm.function(detach_fn).unwrap().native_key.clone().unwrap();
+            x.w.vm
+                .register_native(
+                    &key,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        if let &Value::Object(Some(other)) = c.arg(0)? {
+                            set_field(&mut c.vm.space, other, "bDeleteMe", Value::Bool(true))?;
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            assert!(crate::actors::destroy(&mut x.w.vm, mid).unwrap());
+            assert_eq!(obj(&x, mid, "Base"), None, "mid unbased from hook_base");
+            assert_eq!(obj(&x, grand, "Base"), Some(mid), "early return skipped Attached unbasing");
+            assert_eq!(obj(&x, mid, "Owner"), Some(owner), "early return skipped SetOwner(None)");
+            // actors.destroying was cleaned up so a repeat destroy returns Ok(true) cleanly (not re-entrant NotRead).
+            assert!(crate::actors::destroy(&mut x.w.vm, mid).unwrap());
+        });
+    }
+
+    #[test]
+    fn destroy_unbase_keeps_reference_mode_unchanged() {
+        run(|| {
+            let mut r = fx_in(true, ParityMode::Reference);
+            let base = destroyable(&mut r, "Actor");
+            let child = destroyable(&mut r, "Actor");
+            set_field(&mut r.w.vm.space, child, "Base", Value::Object(Some(base))).unwrap();
+            set_field(&mut r.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(child))]))
+                .unwrap();
+            let err_child = crate::actors::destroy(&mut r.w.vm, child).unwrap_err();
+            match err_child {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, "unbasing a destroyed actor (SetBase)");
+                }
+                other => panic!("Reference child Base expected NotRead, got {other:?}"),
+            }
+            let err_base = crate::actors::destroy(&mut r.w.vm, base).unwrap_err();
+            match err_base {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, "unbasing the actors attached to a destroyed actor");
+                }
+                other => panic!("Reference Attached expected NotRead, got {other:?}"),
+            }
+        });
+    }
 }
 
 /// Synthetic tests for `docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 7 ("The join", items 1–6).
