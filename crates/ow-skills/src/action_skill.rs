@@ -20,9 +20,10 @@
 //! and the first binding of a key wins, so this pack and `ow-combat`'s evaluator natives never collide.
 //!
 //! **Not here, and why.** `Skill.AddSkillEffect` and `Skill.AdjustModifiers` (the record struct of an applied
-//! effect is not named in the record), the manager's per-frame skill refresh, `NotifySkillEvent`, the `ActionSkill`
+//! effect is not named in the record), `NotifySkillEvent`, the `ActionSkill`
 //! event natives other than the two below, `GetActionSkillDuration` and `SetActionSkillTime` (how a controller reaches its skill manager is not read). Each
-//! stays unbound, so a gameplay run refuses at it (`StubPolicy::Refuse`).
+//! stays unbound, so a gameplay run refuses at it (`StubPolicy::Refuse`). `Skill.Refresh` and `Skill.ForceRefresh` are
+//! bound in `ParityMode::Off` only ([`refresh`], `#835` section 4, UNVERIFIED in the running game).
 //!
 //! **The `ActionSkill` event natives** `OnActionSkillActivated` and `OnActionSkillDeactivated` (section 9; lane
 //! FIX-PHASELOCK-CAST part B, decision 2026-11-19-12): Off only, through the behavior kernel's consumer table
@@ -696,7 +697,8 @@ impl NativePack for Pack {
         register_attach_component(vm)?;
         register_cast_trace(vm)?;
         register_cast_class_achievement(vm)?;
-        register_cast_add_modifier(vm)
+        register_cast_add_modifier(vm)?;
+        refresh::register(vm)
     }
 }
 
@@ -1220,6 +1222,9 @@ pub mod flag_expression;
 
 /// `ActionSkill.GetBehaviorProviderDefinition` in Off (lane IMPL-GET-BEHAVIOR-PROVIDER-DEFINITION).
 pub mod provider_definition;
+
+/// `Skill.Refresh` / `Skill.ForceRefresh` and `ActionSkillArchetype` completion in Off (`#835` section 4).
+pub mod refresh;
 
 #[cfg(test)]
 mod tests;
