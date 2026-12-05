@@ -911,7 +911,7 @@ fn validate_tree_query_layout(
                 message: "FirstSkillTypeIndex is not declared as an int array".to_string(),
             });
         }
-        if usize::from(b) >= decl.array_dim as usize {
+        if usize::from(b) >= usize::try_from(decl.array_dim).unwrap_or(0) {
             return Err(VmError::Script {
                 function: what.to_string(),
                 message: format!(
