@@ -3228,3 +3228,64 @@ fn set_location_sol_r1_f32_child_delta_static_nan_and_deep_chain() {
         }
     }
 }
+
+/// Pre-Sol audit regression: runtime `ClearAllStatusEffects` preflight uses `is_bound_unaudited` (zero
+/// `native_shadows()` pollution for bound `NotifySkillEvent` and `ReactToPrimaryStatusEffect`) and preserves
+/// `VmError::StepLimit` from `Vm::check_call` without turning it into `VmError::Script`.
+#[test]
+fn clear_all_status_effects_preflight_keeps_zero_shadows_and_preserves_step_limit() {
+    let mut x = fx(ParityMode::Off);
+    let f_nse = x.vm.find_function("WillowGame.SkillEffectManager.NotifySkillEvent").unwrap();
+    x.vm.register_native_for(f_nse, Rc::new(|_| Ok(Value::None))).unwrap();
+    let f_rt = x.vm.find_function("WillowGame.TestReactTarget.ReactToPrimaryStatusEffect").unwrap();
+    x.vm.register_native_for(f_rt, Rc::new(|_| Ok(Value::None))).unwrap();
+    x.vm.audit_native_shadows();
+
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let gi = make(&mut x.vm, x.game_info, "GI");
+    let mgr = make(&mut x.vm, x.skill_mgr, "SkillMgr");
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Maya");
+    let comp = make(&mut x.vm, x.status_comp, "Comp");
+    let fire = make(&mut x.vm, x.status_effect_def, "Fire");
+    let react = make(&mut x.vm, x.react_target, "React");
+
+    set(&mut x.vm, wi, "Game", Value::Object(Some(gi))).unwrap();
+    set(&mut x.vm, gi, "GlobalSkillManager", Value::Object(Some(mgr))).unwrap();
+    set(&mut x.vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
+    set(&mut x.vm, comp, "Owner", Value::Object(Some(pawn))).unwrap();
+    set(&mut x.vm, comp, "OwnerTarget", Value::Object(Some(react))).unwrap();
+    set(&mut x.vm, fire, "StatusEffectType", Value::Byte(1)).unwrap();
+
+    let active = Value::array(vec![Value::structure(x.active_effect_sid, vec![Value::Object(Some(fire))])]);
+    set(&mut x.vm, comp, "ActiveStatusEffects", active.clone()).unwrap();
+    set(&mut x.vm, comp, "LastPrimaryStatusEffect", Value::Object(Some(fire))).unwrap();
+
+    // 1. Running ClearAllStatusEffects with bound NotifySkillEvent + ReactToPrimaryStatusEffect adds 0 shadows.
+    x.vm.call(x.f_clear_status, Some(comp), vec![]).unwrap();
+    assert!(x.vm.native_shadows().is_empty(), "shadows: {:?}", x.vm.native_shadows());
+
+    // 2. Exhausted step limit during NotifySkillEvent preflight returns VmError::StepLimit (not Script), 0 writes.
+    set(&mut x.vm, comp, "ActiveStatusEffects", active).unwrap();
+    set(&mut x.vm, comp, "bStatusEffectsCleared", Value::Bool(false)).unwrap();
+    let saved_limit = x.vm.limits.step_limit;
+    x.vm.limits.step_limit = 1; // 1 step for ClearAllStatusEffects entry; NotifySkillEvent check_call hits StepLimit.
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp), vec![]),
+        Err(VmError::StepLimit)
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // 3. Exhausted step limit during ReactToPrimaryStatusEffect preflight returns VmError::StepLimit, 0 writes.
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![])).unwrap();
+    set(&mut x.vm, comp, "LastPrimaryStatusEffect", Value::Object(Some(fire))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp), vec![]),
+        Err(VmError::StepLimit)
+    ));
+    assert_eq!(counters(&x.vm), before);
+    x.vm.limits.step_limit = saved_limit;
+}

@@ -747,7 +747,7 @@ pub(crate) fn preflight_clear_all_status_effects(
     if !active.is_empty() {
         let notify_fn = if let Some((mgr, wpc)) = skill_mgr {
             let func_id = match ow_vm::states::find_loaded_event(vm, mgr, "NotifySkillEvent")? {
-                Some(Some(f)) if vm.is_bound(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => f,
+                Some(Some(f)) if vm.is_bound_unaudited(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => f,
                 Some(Some(_)) => {
                     return Err(NotYet::not_read(
                         "StatusEffectsComponent.ClearAllStatusEffects: SkillEffectManager.NotifySkillEvent is not bound",
@@ -840,7 +840,7 @@ pub(crate) fn preflight_clear_all_status_effects(
                     }
                 }
                 vm.check_call(func_id, args.clone()).map_err(|e| match e {
-                    VmError::NotYet(n) => VmError::NotYet(n),
+                    VmError::NotYet(_) | VmError::StepLimit | VmError::ServiceBorrowed(_) => e,
                     other => bad(what, format!("SkillEffectManager.NotifySkillEvent call check failed: {other}")),
                 })?;
                 Some((mgr, func_id, args))
@@ -872,7 +872,7 @@ pub(crate) fn preflight_clear_all_status_effects(
         if let Some(target) = owner_target {
             resident(vm, target)?;
             match ow_vm::states::find_loaded_event(vm, target, "ReactToPrimaryStatusEffect")? {
-                Some(Some(f)) if vm.is_bound(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
+                Some(Some(f)) if vm.is_bound_unaudited(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
                     let mut args = vec![Value::Object(None)];
                     if let Some(decl) = vm.function(f) {
                         let trailing: Vec<PropKind> = decl.params.iter().skip(args.len()).map(|p| p.kind.clone()).collect();
@@ -881,7 +881,7 @@ pub(crate) fn preflight_clear_all_status_effects(
                         }
                     }
                     vm.check_call(f, args.clone()).map_err(|e| match e {
-                        VmError::NotYet(n) => VmError::NotYet(n),
+                        VmError::NotYet(_) | VmError::StepLimit | VmError::ServiceBorrowed(_) => e,
                         other => bad(
                             what,
                             format!("IStatusEffectTarget.ReactToPrimaryStatusEffect call check failed: {other}"),
