@@ -190,6 +190,6 @@ impl ValueResolver for Currency {
             return Ok(());
         }
         let form = read_form_of_currency(cx, resolver)?;
-        cx.world.check_currency_write(context, form)
+        cx.world.check_currency_write(context, form, matches!(op, ProbeOp::Add))
     }
 }

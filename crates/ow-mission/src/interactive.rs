@@ -421,6 +421,7 @@ fn scalar_cost_fields(
 pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>, VmError> {
     let _ = vm.space.heap.get(object)?;
     if is_a(vm, object, INTERACTIVE_OBJECT)? || is_a(vm, object, AI_PAWN)? {
+        require_resident(vm, object, "query_cost")?;
         let read = |vm: &mut Vm, name: &str| -> Result<i64, VmError> {
             element(vm, object, name, ty)?
                 .map(|v| integer(&v))
@@ -442,20 +443,29 @@ pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>
     }
     if is_a(vm, object, INTERACTION_PROXY)? {
         return match ty {
-            UT_PRIMARY => scalar_cost_fields(vm, object, "bCostsToUse", "CostsToUseType", "CostsToUseAmount"),
-            UT_SECONDARY => scalar_cost_fields(
-                vm,
-                object,
-                "bCostsToSecondaryUse",
-                "CostsToSecondaryUseType",
-                "CostsToSecondaryUseAmount",
-            ),
+            UT_PRIMARY => {
+                require_resident(vm, object, "query_cost")?;
+                scalar_cost_fields(vm, object, "bCostsToUse", "CostsToUseType", "CostsToUseAmount")
+            }
+            UT_SECONDARY => {
+                require_resident(vm, object, "query_cost")?;
+                scalar_cost_fields(
+                    vm,
+                    object,
+                    "bCostsToSecondaryUse",
+                    "CostsToSecondaryUseType",
+                    "CostsToSecondaryUseAmount",
+                )
+            }
             _ => Ok(None),
         };
     }
     if is_a(vm, object, WILLOW_TRIGGER)? || is_a(vm, object, WILLOW_VEHICLE)? {
         return match ty {
-            UT_PRIMARY => scalar_cost_fields(vm, object, "bCostsToUse", "CostsToUseType", "CostsToUseAmount"),
+            UT_PRIMARY => {
+                require_resident(vm, object, "query_cost")?;
+                scalar_cost_fields(vm, object, "bCostsToUse", "CostsToUseType", "CostsToUseAmount")
+            }
             _ => Ok(None),
         };
     }

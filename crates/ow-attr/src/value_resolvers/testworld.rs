@@ -132,7 +132,7 @@ impl AttrWorld for World {
         self.notified = self.notified.saturating_add(1);
         Ok(())
     }
-    fn check_currency_write(&mut self, _info: ObjRef, _form: u8) -> Result<(), AttrError> {
+    fn check_currency_write(&mut self, _info: ObjRef, _form: u8, _needs_read: bool) -> Result<(), AttrError> {
         if self.currency.is_some() {
             Ok(())
         } else {

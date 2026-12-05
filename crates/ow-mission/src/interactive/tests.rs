@@ -600,3 +600,37 @@ fn golden_keys_uses_actors_world_info_fallback_and_checks_player_residency() {
         "expected NotPorted for unresident Player, got {err:?}"
     );
 }
+
+#[test]
+fn query_cost_checks_residency_after_class_dispatch() {
+    use ow_core::Missing;
+
+    let mut env = Env::new(ParityMode::Off);
+    // Unloaded / slotless WillowVehicle: UT_PRIMARY reads cost fields -> NotPorted; UT_SECONDARY is always free -> None.
+    let veh = env.make(WILLOW_VEHICLE);
+    env.vm.space.heap.get_mut(veh).unwrap().slots.clear();
+    let err = query_cost(&mut env.vm, veh, UT_PRIMARY).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "expected NotPorted for unresident WillowVehicle on UT_PRIMARY, got {err:?}"
+    );
+    assert_eq!(query_cost(&mut env.vm, veh, UT_SECONDARY).unwrap(), None);
+
+    // Unloaded / slotless WillowPawn is always free -> None without requiring residency.
+    let pawn = env.make(WILLOW_PAWN);
+    env.vm.space.heap.get_mut(pawn).unwrap().slots.clear();
+    assert_eq!(query_cost(&mut env.vm, pawn, UT_PRIMARY).unwrap(), None);
+
+    // Unloaded / slotless InteractionProxy refuses on UT_PRIMARY and UT_SECONDARY, returns None on unknown ty.
+    let proxy = env.make(INTERACTION_PROXY);
+    env.vm.space.heap.get_mut(proxy).unwrap().slots.clear();
+    assert!(matches!(
+        query_cost(&mut env.vm, proxy, UT_PRIMARY),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert!(matches!(
+        query_cost(&mut env.vm, proxy, UT_SECONDARY),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(query_cost(&mut env.vm, proxy, 2).unwrap(), None);
+}

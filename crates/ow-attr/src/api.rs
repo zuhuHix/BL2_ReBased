@@ -352,11 +352,11 @@ pub trait AttrWorld {
         .into())
     }
 
-    /// Write-free preflight check for [`AttrWorld::currency_on_hand`] + [`AttrWorld::set_currency_on_hand`]
-    /// (`CurrencyAttributeValueResolver::probe_storage`, decision 2026-12-05-116). The default answers
-    /// `NotYet { LayerAbsent("ow-vm") }`.
-    fn check_currency_write(&mut self, info: ObjRef, form: u8) -> Result<(), AttrError> {
-        let _ = (info, form);
+    /// Write-free preflight check for [`AttrWorld::currency_on_hand`] (when `needs_read` is true, i.e. add) and
+    /// [`AttrWorld::set_currency_on_hand`] (`CurrencyAttributeValueResolver::probe_storage`, decision 2026-12-05-116).
+    /// The default answers `NotYet { LayerAbsent("ow-vm") }`.
+    fn check_currency_write(&mut self, info: ObjRef, form: u8, needs_read: bool) -> Result<(), AttrError> {
+        let _ = (info, form, needs_read);
         Err(NotYet::layer_absent(
             "WillowPlayerReplicationInfo.SetCurrencyOnHand from an attribute",
             "ow-vm",

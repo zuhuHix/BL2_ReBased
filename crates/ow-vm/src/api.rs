@@ -1852,8 +1852,8 @@ impl AttrWorld for Vm {
         Ok(())
     }
 
-    fn check_currency_write(&mut self, info: ObjRef, form: u8) -> Result<(), AttrError> {
-        if self.parity != ParityMode::Reference && form == 3 {
+    fn check_currency_write(&mut self, info: ObjRef, form: u8, needs_read: bool) -> Result<(), AttrError> {
+        if needs_read && self.parity != ParityMode::Reference && form == 3 {
             return Err(NotYet::not_ported(
                 "GetCurrencyOnHand: the owner controller's golden-key count is not wired in AttrWorld",
                 "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
@@ -1874,17 +1874,19 @@ impl AttrWorld for Vm {
             )
             .into());
         }
-        let Some(f_get) = self.find_method(class, "GetCurrencyOnHand", state)? else {
-            return Err(AttrError::BadData {
-                reason: "GetCurrencyOnHand: the replication info's class has no such function".into(),
-            });
-        };
+        if needs_read {
+            let Some(f_get) = self.find_method(class, "GetCurrencyOnHand", state)? else {
+                return Err(AttrError::BadData {
+                    reason: "GetCurrencyOnHand: the replication info's class has no such function".into(),
+                });
+            };
+            self.check_call(f_get, vec![Value::Byte(form)]).map_err(|e| self.attr_boundary(e))?;
+        }
         let Some(f_set) = self.find_method(class, "SetCurrencyOnHand", state)? else {
             return Err(AttrError::BadData {
                 reason: "SetCurrencyOnHand: the replication info's class has no such function".into(),
             });
         };
-        self.check_call(f_get, vec![Value::Byte(form)]).map_err(|e| self.attr_boundary(e))?;
         self.check_call(f_set, vec![Value::Byte(form), Value::Int(0)]).map_err(|e| self.attr_boundary(e))?;
         Ok(())
     }

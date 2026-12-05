@@ -297,7 +297,12 @@ fn set_currency_on_hand_caps_above_keeps_negatives_and_is_off_only() {
         assert_eq!(currency_on_hand(vm, info, 3).unwrap(), 0, "golden keys ignored");
         set_c(vm, 13, 77);
         assert_eq!(currency_on_hand(vm, info, 13).unwrap(), 0, "out-of-range ignored");
-        AttrWorld::check_currency_write(vm, info, 0).unwrap();
+        AttrWorld::check_currency_write(vm, info, 0, true).unwrap();
+        AttrWorld::check_currency_write(vm, info, 3, false).unwrap();
+        assert!(matches!(
+            AttrWorld::check_currency_write(vm, info, 3, true),
+            Err(ow_attr::api::AttrError::NotYet(n)) if n.missing == ow_core::Missing::NotPorted
+        ));
         AttrWorld::set_currency_on_hand(vm, info, 0, 500).unwrap();
         assert_eq!(currency_on_hand(vm, info, 0).unwrap(), 500);
     }
