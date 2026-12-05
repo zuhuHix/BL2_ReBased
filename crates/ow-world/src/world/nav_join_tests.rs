@@ -122,15 +122,13 @@ fn pair(start: ObjRef, end: ObjRef) -> ListPair {
     ListPair { start: Some(start), end: Some(end) }
 }
 
-/// The refusal is `NotYet { NotRead }` naming `what`.
+/// The data-validation refusal is `VmError::Script` naming `what` (gaps section 1.3).
 fn refused(r: Result<JoinOutcome, VmError>, what: &str) {
     match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
-            assert!(n.what.contains(what), "{n}");
-            assert!(!n.what.starts_with("stopped after partial writes: "), "{n}");
+        Err(VmError::Script { message, .. }) => {
+            assert!(message.contains(what), "{message}");
         }
-        other => panic!("expected NotRead {what:?}, got {other:?}"),
+        other => panic!("expected Script error naming {what:?}, got {other:?}"),
     }
 }
 
@@ -243,21 +241,220 @@ fn every_refusal_comes_before_any_splice() {
     case(&mut x, pair(c1, c1), &[(c1, None)], NOT_OF_KIND);
 }
 
-/// The level's pairs are not decoded: reading them, and so `join_level`, is `NotRead` and writes nothing.
+/// A runtime object with no package export tail is a `VmError::Script` data error (not `NotRead`), and writes nothing.
 #[test]
-fn the_level_pairs_are_not_read() {
+fn runtime_level_without_export_tail_is_script_error() {
     let mut x = fx();
     let level = x.obj("Engine.Prop", "PersistentLevel");
     match level_list_pairs(&x.vm, level) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert!(n.what.contains(PAIRS), "{n}");
-        }
+        Err(VmError::Script { message, .. }) => assert!(message.contains(PAIRS), "{message}"),
         other => panic!("{other:?}"),
     }
     let wi = x.wi;
     refused(join_level(&mut x.vm, wi, level), PAIRS);
     assert_eq!(x.snapshot(&[]), vec![None, None, None]);
+}
+
+/// Builds a synthetic BL2 version 832 `Engine.Level` untagged tail (after the `None` property terminator)
+/// matching `NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 1.1.
+fn synthetic_level_body(
+    none_idx: i32,
+    level_export: i32,
+    actors: &[i32],
+    refs: LevelListRefs,
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    let push_i32 = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+    let push_fstr = |b: &mut Vec<u8>, s: &str| {
+        if s.is_empty() {
+            push_i32(b, 0);
+        } else {
+            push_i32(b, (s.len() + 1) as i32);
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+    };
+    let push_bulk = |b: &mut Vec<u8>, elem_size: i32, data: &[u8]| {
+        push_i32(b, elem_size);
+        push_i32(b, (data.len() / elem_size as usize) as i32);
+        b.extend_from_slice(data);
+    };
+    // 4-byte net index + `None` tagged-property terminator (8 bytes: name_idx + number=0).
+    push_i32(&mut b, 0);
+    push_i32(&mut b, none_idx);
+    push_i32(&mut b, 0);
+    // 1. Actors owner + array.
+    push_i32(&mut b, level_export);
+    push_i32(&mut b, actors.len() as i32);
+    for &a in actors {
+        push_i32(&mut b, a);
+    }
+    // 2. URL: Protocol, Host, Map, Portal, Options[], Port, Valid.
+    push_fstr(&mut b, "unreal");
+    push_fstr(&mut b, "");
+    push_fstr(&mut b, "ToyMap");
+    push_fstr(&mut b, "");
+    push_i32(&mut b, 1);
+    push_fstr(&mut b, "Name=Maya");
+    push_i32(&mut b, 7777);
+    push_i32(&mut b, 1);
+    // 3. Model, ModelComponents[], GameSequences[].
+    push_i32(&mut b, 0);
+    push_i32(&mut b, 0);
+    push_i32(&mut b, 0);
+    // 4. TextureToInstancesMap (1 entry with 1 20-byte record) + DynamicTextureInstances (1 entry with 1 32-byte record).
+    push_i32(&mut b, 1);
+    push_i32(&mut b, 0);
+    push_i32(&mut b, 1);
+    b.extend_from_slice(&[0u8; 20]);
+    push_i32(&mut b, 1);
+    push_i32(&mut b, 0);
+    push_i32(&mut b, 1);
+    b.extend_from_slice(&[0u8; 32]);
+    // 5. Byte-skipped block (4 bytes).
+    push_i32(&mut b, 4);
+    b.extend_from_slice(&[1, 2, 3, 4]);
+    // 6. Cached physics data.
+    push_bulk(&mut b, 1, &[0xAA, 0xBB]);
+    push_i32(&mut b, 1);
+    b.extend_from_slice(&[0u8; 20]);
+    push_i32(&mut b, 1);
+    push_i32(&mut b, 1);
+    push_bulk(&mut b, 1, &[0xCC]);
+    push_i32(&mut b, 0);
+    push_i32(&mut b, 1);
+    push_bulk(&mut b, 1, &[0xDD]);
+    push_i32(&mut b, 1);
+    push_i32(&mut b, 34_079_889);
+    // 7. ForceStreamTextures (1 8-byte entry).
+    push_i32(&mut b, 1);
+    b.extend_from_slice(&[0u8; 8]);
+    // 8. CachedConvexBSPData + version.
+    push_i32(&mut b, 1);
+    push_bulk(&mut b, 1, &[0xEE]);
+    push_i32(&mut b, 1);
+    // 9. Six list references.
+    push_i32(&mut b, refs.nav_start);
+    push_i32(&mut b, refs.nav_end);
+    push_i32(&mut b, refs.cover_start);
+    push_i32(&mut b, refs.cover_end);
+    push_i32(&mut b, refs.pylon_start);
+    push_i32(&mut b, refs.pylon_end);
+    b
+}
+
+/// Gaps section 1.1: structural decoding of empty and non-empty nav/cover/pylon pairs from a synthetic v832 level
+/// export, end-to-end `join_level`, plus strict rejection of truncated tails and negative counts.
+#[test]
+fn level_tail_structural_decoder_extracts_pairs_and_rejects_malformed_tails() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let build_pkg = |body_fn: &dyn Fn(i32, i32, &[i32]) -> Vec<u8>| -> Vec<u8> {
+        let mut p = PackageBuilder::new_empty();
+        let none_idx = p.name("None");
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let level_cls = p.add_import("Core", "Class", engine, "Level");
+        let pylon_cls = p.add_import("Core", "Class", engine, "Pylon");
+        let cover_cls = p.add_import("Core", "Class", engine, "CoverLink");
+        // Reserve export 1 for PersistentLevel, exports 2..=4 for Pylon_1, Pylon_2, Cover_1.
+        let level_idx = 1;
+        let body = body_fn(none_idx, level_idx, &[2, 3, 4]);
+        let added = p.add_export(level_cls, "PersistentLevel", body);
+        assert_eq!(added, level_idx);
+        for (cls, name) in [(pylon_cls, "Pylon_1"), (pylon_cls, "Pylon_2"), (cover_cls, "Cover_1")] {
+            let mut e = Export::new(cls, name, vec![0u8; 4]);
+            e.outer = level_idx;
+            p.add_export_with(e);
+        }
+        p.build()
+    };
+
+    // 1. Non-empty nav/cover/pylon pairs decoded and joined end-to-end via `join_level`.
+    let wanted = LevelListRefs {
+        nav_start: 2,
+        nav_end: 3,
+        cover_start: 4,
+        cover_end: 4,
+        pylon_start: 2,
+        pylon_end: 3,
+    };
+    let bytes = build_pkg(&|none_idx, lvl, actors| synthetic_level_body(none_idx, lvl, actors, wanted));
+    let dir = std::env::temp_dir().join(format!("ow-world-nav-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("ToyNavMap.upk", bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut x = fx();
+    x.vm.defs = defs;
+    let pkg_name = ow_core::PackageName::parse("ToyNavMap").unwrap();
+    let pkg_id = x.vm.defs.code_mut().1.load(&pkg_name).unwrap();
+    assert_eq!(decode_level_list_refs(x.vm.defs.packages().get(pkg_id), 1).unwrap(), wanted);
+
+    let level_c = x.vm.space.classes.by_path("Engine.Prop").unwrap();
+    let pylon_c = x.vm.space.classes.by_path("Engine.Pylon").unwrap();
+    let cover_c = x.vm.space.classes.by_path("Engine.CoverLink").unwrap();
+    let level = x.vm.space.alloc(level_c, "PersistentLevel", None, Origin::Export { package: pkg_id, index: 1 }).unwrap();
+    let p1 = x.vm.space.alloc(pylon_c, "Pylon_1", None, Origin::Export { package: pkg_id, index: 2 }).unwrap();
+    let p2 = x.vm.space.alloc(pylon_c, "Pylon_2", None, Origin::Export { package: pkg_id, index: 3 }).unwrap();
+    let c1 = x.vm.space.alloc(cover_c, "Cover_1", None, Origin::Export { package: pkg_id, index: 4 }).unwrap();
+    x.chain(ListKind::Navigation, &[p1, p2]);
+    x.chain(ListKind::Pylon, &[p1, p2]);
+
+    let wi = x.wi;
+    let out = join_level(&mut x.vm, wi, level).unwrap();
+    assert_eq!(out, JoinOutcome { navigation: KindOutcome::Joined, cover: KindOutcome::Joined, pylon: KindOutcome::Joined });
+    assert_eq!(x.world(ListKind::Navigation), vec![p1, p2]);
+    assert_eq!(x.world(ListKind::Cover), vec![c1]);
+    assert_eq!(x.world(ListKind::Pylon), vec![p1, p2]);
+
+    // 2. Empty pairs decode cleanly to all-zero refs.
+    let empty_bytes = build_pkg(&|none_idx, lvl, actors| synthetic_level_body(none_idx, lvl, actors, LevelListRefs::default()));
+    let empty_pkg = ow_package::package::Package::from_bytes(
+        std::path::PathBuf::from("ToyEmpty.upk"),
+        "ToyEmpty".into(),
+        &empty_bytes,
+    )
+    .unwrap();
+    assert_eq!(decode_level_list_refs(&empty_pkg, 1).unwrap(), LevelListRefs::default());
+
+    // 3. Truncated tail is rejected cleanly (never panics, never NotRead).
+    let trunc_bytes = build_pkg(&|none_idx, lvl, actors| {
+        let mut full = synthetic_level_body(none_idx, lvl, actors, wanted);
+        full.truncate(full.len() - 4);
+        full
+    });
+    let trunc_pkg = ow_package::package::Package::from_bytes(
+        std::path::PathBuf::from("ToyTrunc.upk"),
+        "ToyTrunc".into(),
+        &trunc_bytes,
+    )
+    .unwrap();
+    assert!(decode_level_list_refs(&trunc_pkg, 1).unwrap_err().contains("truncated"));
+
+    // 4. Negative count is rejected cleanly.
+    let neg_bytes = build_pkg(&|none_idx, lvl, _actors| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&none_idx.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&lvl.to_le_bytes());
+        b.extend_from_slice(&(-5i32).to_le_bytes());
+        b
+    });
+    let neg_pkg = ow_package::package::Package::from_bytes(
+        std::path::PathBuf::from("ToyNeg.upk"),
+        "ToyNeg".into(),
+        &neg_bytes,
+    )
+    .unwrap();
+    assert!(decode_level_list_refs(&neg_pkg, 1).unwrap_err().contains("negative count"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Under Reference the join is `NotPorted` (the C++ reference has none), and writes nothing.
