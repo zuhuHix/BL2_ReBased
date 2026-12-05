@@ -501,7 +501,10 @@ fn find_additive_sequence(
 }
 
 fn declares_bool(vm: &Vm, class: ClassId, name: &str) -> bool {
-    vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).is_some_and(|d| matches!(d.kind, PropKind::Bool))
+    vm.space
+        .prop(class, name)
+        .and_then(|p| vm.space.classes.decl(p))
+        .is_some_and(|d| matches!(d.kind, PropKind::Bool) && d.array_dim == 1)
 }
 
 /// Element struct layout of an array-of-structs property on `o`.
@@ -511,6 +514,7 @@ fn array_struct_layout(vm: &Vm, o: ObjRef, prop: &str) -> Result<Value, VmError>
         .space
         .prop(class, prop)
         .and_then(|p| vm.space.classes.decl(p))
+        .filter(|d| d.array_dim == 1)
         .and_then(|d| match &d.kind {
             PropKind::Array(inner) => match **inner {
                 PropKind::Struct(s) => Some(s),
@@ -533,6 +537,7 @@ fn array_struct_defaults(vm: &Vm, o: ObjRef, prop: &str) -> Result<Value, VmErro
         .space
         .prop(class, prop)
         .and_then(|p| vm.space.classes.decl(p))
+        .filter(|d| d.array_dim == 1)
         .and_then(|d| match &d.kind {
             PropKind::Array(inner) => match **inner {
                 PropKind::Struct(s) => Some(s),
@@ -774,9 +779,10 @@ fn preflight_event_lookup(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmErro
         Some(Some(f)) => f,
     };
     if let Some(decl) = vm.function(f)
-        && let Some(key) = decl.native_key.as_deref()
-        && !vm.has_native(key)
+        && decl.is_native()
+        && !vm.is_bound(f)
     {
+        let key = decl.native_key.as_deref().unwrap_or(decl.path.as_str());
         return Err(NotYet::not_ported(format!("{key} (unbound native in AnimNode init)"), RECORD_GAPS).into());
     }
     Ok(true)
@@ -1236,7 +1242,12 @@ pub fn plan(vm: &Vm, component: ObjRef, order: &[ObjRef], owner: Option<ObjRef>)
 /// Writes `v` into the integer property `name` of `o` by its declared kind (an int, or a byte).
 fn write_int(vm: &mut Vm, o: ObjRef, name: &str, v: i32) -> Result<(), VmError> {
     let class = class_of(vm, o)?;
-    let kind = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
+    let kind = vm
+        .space
+        .prop(class, name)
+        .and_then(|p| vm.space.classes.decl(p))
+        .filter(|d| d.array_dim == 1)
+        .map(|d| d.kind.clone());
     let value = match kind {
         Some(PropKind::Byte { .. }) => Value::Byte(u8::try_from(v).unwrap_or(0)),
         _ => Value::Int(v),
@@ -1259,15 +1270,11 @@ fn fix_target_weight(vm: &mut Vm, node: ObjRef, children: usize) -> Result<(), V
 
 /// Invokes `ReplayAnim()` (or `PlayAnim(bLooping, Rate, 0.0)`) on an `AnimNodeSequence` if declared.
 fn invoke_replay_anim(vm: &mut Vm, seq: ObjRef) -> Result<(), VmError> {
-    let (class, state) = {
-        let obj = vm.space.heap.get(seq)?;
-        (obj.class, obj.state)
-    };
-    if let Some(f) = vm.find_method(class, "ReplayAnim", state)? {
+    if let Some(f) = ow_vm::states::find_event(vm, seq, "ReplayAnim")? {
         vm.call(f, Some(seq), vec![])?;
         return Ok(());
     }
-    if let Some(f) = vm.find_method(class, "PlayAnim", state)? {
+    if let Some(f) = ow_vm::states::find_event(vm, seq, "PlayAnim")? {
         let looping = opt_bool(vm, seq, "bLooping")?;
         let rate = opt_float(vm, seq, "Rate")?;
         vm.call(f, Some(seq), vec![Value::Bool(looping), Value::Float(rate), Value::Float(0.0)])?;
@@ -2059,23 +2066,17 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
                     break;
                 }
             }
+            let class = class_of(vm, node)?;
+            let is_iface = vm
+                .space
+                .prop(class, "CachedAnimPlayer")
+                .and_then(|p| vm.space.classes.decl(p))
+                .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }) && d.array_dim == 1);
             let player_val = if let Some(owner) = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v))
                 && owner_implements_simple_anim_player(vm, owner)?
             {
-                let class = class_of(vm, node)?;
-                let is_iface = vm
-                    .space
-                    .prop(class, "CachedAnimPlayer")
-                    .and_then(|p| vm.space.classes.decl(p))
-                    .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }));
                 if is_iface { Value::Interface(Some(owner)) } else { Value::Object(Some(owner)) }
             } else {
-                let class = class_of(vm, node)?;
-                let is_iface = vm
-                    .space
-                    .prop(class, "CachedAnimPlayer")
-                    .and_then(|p| vm.space.classes.decl(p))
-                    .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }));
                 if is_iface { Value::Interface(None) } else { Value::Object(None) }
             };
             write(vm, node, "CachedAnimPlayer", player_val)?;
@@ -2136,7 +2137,7 @@ fn write_tail_inner(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), 
                         .space
                         .prop(class, "SMI")
                         .and_then(|p| vm.space.classes.decl(p))
-                        .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }));
+                        .is_some_and(|d| matches!(d.kind, PropKind::Interface { .. }) && d.array_dim == 1);
                     let v = if interface { Value::Interface(Some(owner)) } else { Value::Object(Some(owner)) };
                     write(vm, node, "SMI", v)?;
                 }
