@@ -807,12 +807,86 @@ impl Linker<'_> {
         Ok(Some(o))
     }
 
+    /// Whether `handle_for_target` can materialize a handle for holder export `target = (package, index)` in
+    /// `ParityMode::Off` (without allocating any heap object or mutating the store's handle map). Used by
+    /// [`Linker::policy_outer_template`] so an un-linkable ancestor (for example, one whose class fails to resolve
+    /// or lay out) never makes a lazy descendant report a template summary that disappears on load.
+    fn can_link_target(&self, cx: &mut ValueCx<'_>, target: (PackageId, i32)) -> bool {
+        if target.1 <= 0 {
+            return false;
+        }
+        let filed = (cx.code.filed_id(target.0), target.1);
+        {
+            let handles = self.handles.borrow();
+            if handles
+                .by_target
+                .get(&target)
+                .or_else(|| handles.by_target.get(&filed))
+                .is_some_and(|&o| cx.space.heap.contains(o))
+            {
+                return true;
+            }
+        }
+        let pkg = cx.store.shared(target.0);
+        let Ok(entry) = pkg.object(target.1).cloned() else {
+            return false;
+        };
+        let class_ref = entry.class;
+        if class_ref == 0 {
+            return match cx.code.find_class(cx.store, "Core.Class") {
+                Ok(key) => cx.layout(key).is_ok(),
+                Err(ReflectError::ClassNotFound(_))
+                | Err(ReflectError::Store(StoreError::PackageNotFound(_))) => cx
+                    .space
+                    .classes
+                    .by_path("Core.Class")
+                    .is_some_and(|id| {
+                        !cx.space.classes.is_native(id)
+                            && cx.space.classes.get_layout(id).is_some_and(|l| l.is_defined())
+                    }),
+                Err(_) => false,
+            };
+        }
+        match cx.code.class_at(cx.store, target.0, class_ref) {
+            Ok(Some(key)) => cx.layout(key).is_ok(),
+            Ok(None) if class_ref > 0 => false,
+            Ok(None) => {
+                let Ok(class_path) = pkg.path_of(class_ref) else {
+                    return false;
+                };
+                if is_code_class(class_path.rsplit('.').next().unwrap_or_default()) {
+                    return cx
+                        .space
+                        .classes
+                        .by_path(&class_path)
+                        .is_some_and(|id| {
+                            !cx.space.classes.is_native(id)
+                                && cx.space.classes.get_layout(id).is_some_and(|l| l.is_defined())
+                        });
+                }
+                if cx
+                    .space
+                    .classes
+                    .by_path(&class_path)
+                    .is_some_and(|id| cx.space.classes.get_layout(id).is_some_and(|l| l.is_defined()))
+                {
+                    return true;
+                }
+                cx.space
+                    .classes
+                    .by_path("Core.Object")
+                    .is_some_and(|id| cx.space.classes.get_layout(id).is_some_and(|l| l.is_defined()))
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Whether any strict ancestor on the store's identity-policy outer chain of export `(package, index)` carries
     /// [`ow_package::tables::RF_TEMPLATE_MASK`] (`ParityMode::Off` only; `None` in `ParityMode::Reference`). Walks
     /// the same non-code outer steps [`Loader::load_one`] links (`full_path` -> `holder_of`), stopping at package
     /// root (`0`) or a code outer (`is_code_class`). Returns `None` if `index <= 0`, any non-code ancestor has no
-    /// holder or fails to resolve/read, cycles, or exceeds [`ow_package::package::MAX_OUTER_DEPTH`], so callers keep
-    /// refusal T instead of guessing.
+    /// holder, cannot be linked by [`Linker::handle_for_target`], fails to resolve/read, cycles, or exceeds
+    /// [`ow_package::package::MAX_OUTER_DEPTH`], so callers keep refusal T instead of guessing.
     fn policy_outer_template(
         &self,
         cx: &mut ValueCx<'_>,
@@ -842,10 +916,12 @@ impl Linker<'_> {
             let outer_path = full_path(&pkg, entry.outer).ok()?;
             drop(pkg);
             let outer_key = path_key(&outer_path);
-            let next = self.holder_of(cx, &outer_path, &outer_key).ok()??;
+            let raw_next = self.holder_of(cx, &outer_path, &outer_key).ok()??;
+            let next = (cx.code.filed_id(raw_next.0), raw_next.1);
             if next.1 <= 0
                 || seen.len() >= ow_package::package::MAX_OUTER_DEPTH
                 || seen.contains(&next)
+                || !self.can_link_target(cx, raw_next)
             {
                 return None;
             }
@@ -2075,10 +2151,54 @@ impl DefStore {
                     self.repoint(obj, &key, handle_path, (file, index), target, old_holder);
                     return Err(e);
                 }
+                self.refresh_lazy_outer_templates(w);
                 Ok(FileCopy::Loaded)
             }
             _ => Ok(FileCopy::NotInFile),
         }
+    }
+
+    /// Recomputes `package_outer_template` on still-lazy handles (`outer == None`) in `ParityMode::Off` after
+    /// [`DefStore::load_export_of_file`] re-points a holder to another file's copy, so lazy descendants reflect the
+    /// re-pointed outer's template flags immediately without waiting to load.
+    fn refresh_lazy_outer_templates(&mut self, w: &mut ObjectSpace) {
+        if self.mode == ParityMode::Reference {
+            return;
+        }
+        let targets: Vec<(ObjRef, PackageId, i32)> = self
+            .handles
+            .borrow()
+            .entries
+            .iter()
+            .filter_map(|(&o, entry)| {
+                let obj = w.heap.get(o).ok()?;
+                if obj.outer.is_some() {
+                    return None;
+                }
+                match (entry, obj.origin) {
+                    (Entry::Unloaded { target, .. }, _) => Some((o, target.0, target.1)),
+                    (
+                        Entry::Stays {
+                            why: Stay::ClassDefault | Stay::Code | Stay::NativeClass,
+                            ..
+                        },
+                        Origin::Resource { package, index },
+                    ) if index > 0 => Some((o, package, index)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.run(w, |l| {
+            for (o, package, index) in targets {
+                let outer_template = l.linker.policy_outer_template(l.cx, package, index);
+                if let Ok(h) = l.cx.space.heap.get_mut(o) {
+                    h.package_outer_template = outer_template;
+                }
+            }
+        });
     }
 
     /// Moves unloaded handle `obj` from holder export `from` to `to`, and the path's cached holder to `holder` (`None`:

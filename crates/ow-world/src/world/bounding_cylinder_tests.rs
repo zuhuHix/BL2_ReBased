@@ -1757,6 +1757,10 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
         anc_arch.outer = group;
         anc_arch.flags = anc_arch_flags;
         let anc_arch = t.p.add_export_with(anc_arch);
+        let mut anc_repoint = ow_package::testkit::Export::new(actor, "AncRepoint", empty(&t));
+        anc_repoint.outer = group;
+        anc_repoint.flags = anc_clear_flags;
+        let anc_repoint = t.p.add_export_with(anc_repoint);
         if with_pawns {
             let mut pawn_under_clear = ow_package::testkit::Export::new(player_pawn, "PawnUnderClear", empty(&t));
             pawn_under_clear.outer = anc_clear;
@@ -1772,10 +1776,32 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
             pawn_under_missing.outer = missing_anc;
             let pawn_under_missing = t.p.add_export_with(pawn_under_missing);
 
+            // Review r2 of #898, item 1: child under `AncRepoint` (clear in PkgA, RF_ArchetypeObject in PkgB).
+            let mut pawn_under_repoint = ow_package::testkit::Export::new(player_pawn, "PawnUnderRepoint", empty(&t));
+            pawn_under_repoint.outer = anc_repoint;
+            let pawn_under_repoint = t.p.add_export_with(pawn_under_repoint);
+
+            // Review r2 of #898, item 2: ancestor flagged RF_ArchetypeObject whose class ref points to a non-class
+            // local export (`group`), so `handle_for_target` cannot link it.
+            let mut broken_grand = ow_package::testkit::Export::new(group, "BrokenGrand", empty(&t));
+            broken_grand.outer = group;
+            broken_grand.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+            let broken_grand = t.p.add_export_with(broken_grand);
+            let mut mid_under_broken = ow_package::testkit::Export::new(actor, "MidUnderBroken", empty(&t));
+            mid_under_broken.outer = broken_grand;
+            let mid_under_broken = t.p.add_export_with(mid_under_broken);
+            let mut pawn_under_broken = ow_package::testkit::Export::new(player_pawn, "PawnUnderBroken", empty(&t));
+            pawn_under_broken.outer = mid_under_broken;
+            let pawn_under_broken = t.p.add_export_with(pawn_under_broken);
+
             for (name, target) in [
                 ("HolderClear", pawn_under_clear),
                 ("HolderArch", pawn_under_arch),
                 ("HolderMissing", pawn_under_missing),
+                ("HolderRepointOuter", anc_repoint),
+                ("HolderRepointChild", pawn_under_repoint),
+                ("HolderMidBroken", mid_under_broken),
+                ("HolderPawnBroken", pawn_under_broken),
             ] {
                 let mut holder = ow_package::testkit::ints(&[0]);
                 holder.extend(t.p.tag("CollisionComponent", "ObjectProperty", &ow_package::testkit::ints(&[target])));
@@ -1864,6 +1890,53 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
     assert!(matches!(template(&x.vm, pawn_missing), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
     x.set(pawn_missing, "CylinderComponent", Value::Object(Some(cyl)));
     assert!(matches!(answer(&x.vm, pawn_missing), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+
+    // Case 4 (review r2 of #898, item 1): re-pointing `AncRepoint` via `load_export_of_file` from PkgA's clear copy
+    // to PkgB's RF_ArchetypeObject copy refreshes `package_outer_template` on the still-lazy child immediately.
+    let anc_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointOuter");
+    let pawn_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointChild");
+    let rt_under_repoint = x.newed("WillowGame.WillowPlayerPawn", pawn_repoint);
+    assert_eq!(x.vm.space.heap.get(pawn_repoint).unwrap().package_outer_template, Some(false));
+    assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), false);
+    let pkg_b_id = x
+        .vm
+        .defs
+        .code_mut()
+        .1
+        .load(&ow_core::PackageName::parse("PkgB").unwrap())
+        .unwrap();
+    assert_eq!(
+        x.vm.defs.load_export_of_file(&mut x.vm.space, anc_repoint, pkg_b_id).unwrap(),
+        ow_defs::store::FileCopy::Loaded
+    );
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, pawn_repoint), "child stays unloaded after outer repoint");
+    assert_eq!(
+        x.vm.space.heap.get(pawn_repoint).unwrap().package_outer_template,
+        Some(true),
+        "still-lazy child reflects re-pointed outer's template flag"
+    );
+    assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), true);
+    x.vm.defs.load(&mut x.vm.space, pawn_repoint).unwrap();
+    assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), true);
+    x.set(pawn_repoint, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(pawn_repoint, (22.0, 44.0), "loaded child matches re-pointed archetype outer");
+
+    // Case 5 (review r2 of #898, item 2): an RF_ArchetypeObject ancestor whose class fails to resolve cannot be
+    // linked by `handle_for_target`, so lazy descendants keep `package_outer_template = None` (refusal T) both
+    // before and after loading.
+    let mid_broken = lazy_from(&mut x, "SharedGroup.HolderMidBroken");
+    let pawn_broken = lazy_from(&mut x, "SharedGroup.HolderPawnBroken");
+    assert_eq!(x.vm.space.heap.get(mid_broken).unwrap().package_outer_template, None);
+    assert_eq!(x.vm.space.heap.get(pawn_broken).unwrap().package_outer_template, None);
+    assert!(matches!(template(&x.vm, mid_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    assert!(matches!(template(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.vm.defs.load(&mut x.vm.space, mid_broken).unwrap();
+    assert_eq!(x.vm.space.heap.get(mid_broken).unwrap().outer, None);
+    assert!(matches!(template(&x.vm, mid_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.vm.defs.load(&mut x.vm.space, pawn_broken).unwrap();
+    assert!(matches!(template(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.set(pawn_broken, "CylinderComponent", Value::Object(Some(cyl)));
+    assert!(matches!(answer(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
 }
 
 /// Review r1 of #898, item 4: strict parent-child out-alias overlap (`GetBoundingCylinder(Arr, Arr[0])` and
