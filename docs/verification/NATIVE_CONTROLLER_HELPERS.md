@@ -153,7 +153,10 @@ members), so the AI pawn cost fields below are named, not numbered. Fields used 
   `MissionObjectiveIncrementedAkEvent`, `MissionObjectiveClearedAkEvent`, `MissionReadyToTurnInAkEvent`, ...),
   `DoLevelUpNotifications`, injured-state setup/clear, skill respec confirmation.
 - **Implementer checklist:** no-op or forward to the audio layer; the event may be `None`; no return value; do not fail if
-  `ClientPlayAkEvent` is not implemented.
+  `ClientPlayAkEvent` is not implemented. **Read since** (2026-12-04,
+  [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 5): C++ chain
+  through `WwiseClientHearSound` confirmed pure Wwise audio presentation with zero gameplay writes (and
+  `WillowPlayerPawn.PlayUIAkEvent` forwards only to a `WillowPlayerController`).
 
 ## WillowPlayerController.CanAffordToUseUsableObject / PayForUsedObject / DoesObjectCostToUse
 

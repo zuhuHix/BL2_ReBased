@@ -60,6 +60,18 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-SHIELD-PENETRATION-AND-SETLOCATION (2026-12-04, pc-hummer, docs only, on
+docs/native-shield-penetration-and-setlocation from main fe092ee4, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md supplies the evidence for future Off implementations of
+(1) the shield-penetration roll (`ShouldDamageSourcePenetrateShields`: `<= 0.001` no-RNG false guard, `rand() / 32767.0
+* 100.0 <= chance` roll, stage 10 bypass calling `SetShieldStrength(S_before)`); (2) `Actor.SetLocation` (`FarMoveActor`
+with shared `FindSpot`, `CheckEncroachment` `bTouch = false`, and `FindTouchingActors`, clarifying blocked vs
+no-geometry behavior for link 14's `ResurrectAtLocation`); (3) all remaining unread `Skill.NotifySkillEvent` switch
+cases (`11, 14, 17..=22, 27..=29, 32, 33, 35, 36, 40..=42`, constraint filter, and `Pipeline`
+`LastKillExcessDamageDealt` prelude); and (4) `WillowPlayerController.PlayUIAkEvent` / `WillowPlayerPawn.PlayUIAkEvent`
+confirmed as pure Wwise audio presentation with zero gameplay writes, and records both approved Hub rulings (extending
+`2026-12-04-05`, Off only). No code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-09.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
