@@ -260,6 +260,8 @@ pawn's `DialogComponent.TriggerEvent` and `PostPlayerEvent(3)`. Those are script
     (`EnableProtectionTimer`, "the protection timer's start"), or any other timer operation the stage would make;
   - the recent-damage tracker's shield record follows NATIVE_DAMAGE_DEATH.md's `RecordRecentDamage` rule, checked
     in the same preflight.
+  - Read since: the `ShieldVar` fallback when `ShieldArmor` resolves to no pool is read in
+    [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 3.
 - **Row 4, the resistance:** #796's ruling (the player's `Pawn` set at set-up, lane E's deferred setting). With it
   on, Maya's thirteen class values are written and this stop clears.
 - **Row 5, the protection timer** (stage 15): read. In the probe the swing's damage was 69.7 against Maya's 212.7,

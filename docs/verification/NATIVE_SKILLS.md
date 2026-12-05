@@ -325,8 +325,9 @@ removed on deactivation (modes 1 and 2 skip it) was not resolved; see Open.
 - **Per-frame refresh** (native, run for every skill in `ActiveSkills` from the manager's tick, before anything else
   about the skill): nothing for a Deactivated skill. Otherwise: take the new state from the constraint check; for timed
   skills (`DurationType` Timed), if the clock is before the start time and `bDoNotShiftPastCurrentTime` is set pull the
-  start time back to now, and when `StartTime + max(Duration, 0) <= now` the skill expires (state Deactivated), except that a
-  skill with an `ActionSkillArchetype` waits for that action skill object to report the ability finished (not read in detail);
+  start time back to now, and when `StartTime + max(Duration, 0) <= now` the skill expires (state Deactivated), except
+  that a skill with an `ActionSkillArchetype` waits for that action skill object to report the ability finished (read
+  since: [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4);
   dispatch Deactivate / Resume / Pause when the state differs from the current one; **then, if the skill is not Deactivated
   and (the force flag is set, or the definition has `bAutoUpdateContexts` and the next context-update time has passed)**:
   if Active, remove the non-simple modifiers (mode 2); re-gather the contexts and recompute each effect's modifier
@@ -475,6 +476,8 @@ bodies, `SkillEffectManager.GetActiveSkillForInstigator*`, `IsSkillActive`, `IsS
 `Skill.GetAttributeContexts` body in detail, `SkillTreeGFxObject.*` natives (lane G5), `WillowHUDGFxMovie.UpdateSkillPoints` and
 the other HUD skill natives (lane G5), `WillowClassMod.IsModifyingSkill`, `SkillExpressionEvaluator.Evaluate`,
 `ActionSkill.*` natives other than their script call sites, `ExperienceResourcePool` update (covered by the XP notes).
+*(Read since, 2026-12-04: [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) sections 2.4
+and 4.5 detail `ExperienceResourcePool` update / `ApplyExpPointsToExpLevel` and `SkillExpressionEvaluator.Evaluate`.)*
 
 ## Corrections to earlier notes
 - NATIVE_PHASELOCK_TARGETING (section 4 and "cooldown pool's native update was not read"): the pool update is now read

@@ -75,6 +75,48 @@ Second Wind exit and kill-skill trigger (`Actor.SetCanTarget`, `WillowPawn` / `W
 `DisplayGenericRevive`, `SetInstanceDataOwnerVisibility`, and `UpdateInjuredOverrideAnimNode`). No code changed, so no
 measured number moved. UNVERIFIED in game. Decision 2026-12-04-29.
 
+**ANALYST-KILL-XP-AND-MAYA-RESOLVERS (2026-12-04, pc-hummer, docs only, on docs/native-kill-xp-and-maya-resolvers from
+main 4995de80, rebased onto 75ea2cdd):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md
+supplies evidence for future Off extensions of (1) kill XP deltas over `NATIVE_COMBAT_GROUNDWORK.md` §5,
+`NATIVE_MISSION_SCRIPT_BRIDGE.md`, and `COMBAT_KILL_XP.md` (`CalculateExperiencePointsForKill` vehicle /
+`DamageTypeExpModifiers`, `AwardCombatExperienceToParty` `IBalancedActor.GetExpLevel()` +
+`PlayThroughBasedBalanceModifiers` at `PlaythroughToBalance - 1`, `ExpEarn(int, Source, optional ExpType)`,
+`GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `GetExpPoints` (correcting `NATIVE_SAVE_LOAD.md:325`),
+`ApplyExpPointsToExpLevel(optional bool bCheated)` with `WPC.PlayerClass`, `bSuppressCoopLevelUpDing`, and `Last*Value`
+snapshot without `MaxValue` writes); (2) Maya's unread context resolvers (`SkillAttributeContextResolver` native C++
+override with `AssociatedSkillPathName.PathComponentNames[5]`, `WillowMindAttributeContextResolver`,
+`StatusEffectChanceModifierResolver`, `CurrentProficiencySkillAttributeContextResolver`, plus scripted
+`DesignerAttributeContextResolver*` and `AIComponentAttributeContextResolver`); and (3) all remaining `NotRead`
+branches in Maya's evaluators (`WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`,
+`VehiclePassengerExpressionEvaluator`, `PostureStateExpressionEvaluator`, `SkillExpressionEvaluator`). No code changed,
+so no measured number moved. UNVERIFIED in game (resulting XP for 7 on-foot lower-level kills `d = 1..4` already
+verified in `COMBAT_KILL_XP.md`; getter identity and remaining deltas UNVERIFIED). Decision 2026-12-04-26.
+
+**ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
+docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
+Gemini 4 Neon). Docs only: no code, no test and no measured number changed. Evidence for future Off implementation in
+[NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) (decision
+2026-12-04-13): `SkillEffectManager.NotifySkillEvent` matching-skill loop, `bAllowSkillActivation` guard, and FIFO
+empty-delegate `DeferredSkillActivationList` drain (plus `KillEvents` / `DamageEvents` filters),
+`StatusEffectsComponent.ClearAllStatusEffects` non-empty teardown and `ClearDenStats`,
+`WillowDialogManager.TriggerGroupEvent` (inherited from `GearboxDialogManager`), and `ActionSkillArchetype` expiry
+handshake in `Skill.Refresh`, `StartActiveSkillCooldown`, and the `WillowHUDGFxMovie.UpdateActionSkill` caller of
+`ActionSkillCooldownComplete`. UNVERIFIED in game.
+
+**ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE (2026-12-04, pc-hummer, on docs/native-dialog-template-and-loot-gamestage,
+base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
+measured number changed. Evidence for future Off implementation in
+[NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-11):
+`WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
+`EventTag`, `DefaultTemplateGroup`, or `WillowDialogManager`; native dispatches `WillowDialogManager.TriggerGroupEvent`
+with a non-None `EventTag`, a non-None `DefaultTemplateGroup`, and a live `WillowDialogManager`, while Off returns
+typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `TriggerGroupEvent` dispatch is ported),
+`WillowPawn`/`WillowPlayerPawn`/`WillowAIPawn` `GetGameStageForSpawnedInventory` and
+`SetGameStageForSpawnedInventory`, `AdjustDamage` stage 10 `ShieldVar` fallback (`SetShieldStrength` no-op without
+pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
+`ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
+`ObjectVariables` allocators). UNVERIFIED in game.
+
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3
