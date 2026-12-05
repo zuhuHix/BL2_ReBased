@@ -30,6 +30,7 @@
 //! through `NotYet::after_partial_writes` and nothing is put back; any other error is returned unchanged.
 
 use ow_core::{NotYet, ParityMode};
+use ow_object::heap::Origin;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -90,27 +91,28 @@ impl AttributeSystem {
             let reference = crate::eval::parity(cx) == ParityMode::Reference;
             let parts = cx.world.parts();
             let space = &*parts.space;
-            let is_non_resident = |o: ObjRef| {
+            let is_non_resident = |o: ObjRef| -> Result<bool, AddError> {
+                let obj = space.heap.get(o).map_err(AttrError::from)?;
                 let unloaded = parts
                     .defs
                     .as_deref()
                     .is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o));
-                let short = space.heap.get(o).ok().is_some_and(|obj| {
-                    space
+                let slotless_resource = matches!(obj.origin, Origin::Resource { .. })
+                    && obj.slots.is_empty()
+                    && space
                         .classes
                         .get_layout(obj.class)
-                        .is_some_and(|l| obj.slots.len() < l.slot_count() as usize)
-                });
-                unloaded || short
+                        .is_some_and(|l| l.slot_count() > 0);
+                Ok(unloaded || slotless_resource)
             };
             // 3. A1, 4. A0 (plus modifier residency).
-            if is_non_resident(attr) {
+            if is_non_resident(attr)? {
                 return Err(unloaded("definition", name_of(&parts, attr)));
             }
-            if is_non_resident(context) {
+            if is_non_resident(context)? {
                 return Err(unloaded("context", name_of(&parts, context)));
             }
-            if is_non_resident(modifier) {
+            if is_non_resident(modifier)? {
                 return Err(unloaded("modifier", name_of(&parts, modifier)));
             }
             // 5. The chain: the entries before the first None.
@@ -143,8 +145,10 @@ impl AttributeSystem {
                 return Ok(false);
             }
             // 6. A2, every entry.
-            if let Some(&r) = entries.iter().find(|&&r| is_non_resident(r)) {
-                return Err(unloaded("value resolver", name_of(&parts, r)));
+            for &r in &entries {
+                if is_non_resident(r)? {
+                    return Err(unloaded("value resolver", name_of(&parts, r)));
+                }
             }
             // 7. A3, every entry.
             for &r in &entries {
@@ -164,5 +168,87 @@ impl AttributeSystem {
                 AttrError::NotYet(n) => AddError::Attr(AttrError::NotYet(n.after_partial_writes())),
                 other => AddError::Attr(other),
             })
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+    use ow_object::heap::HeapError;
+    use ow_object::layout::PropertyDecl;
+
+    #[test]
+    fn add_modifier_native_propagates_stale_and_truncated_runtime_slots_write_free() {
+        let (mut w, c) = crate::effects::fixture::world();
+        let sys = AttributeSystem::new_empty();
+        let attr_decls = vec![
+            PropertyDecl::new(w.space.names.intern("Tag"), PropKind::Int),
+            PropertyDecl::new(
+                w.space.names.intern(CHAIN),
+                PropKind::Array(Box::new(PropKind::Object { class: c.object })),
+            ),
+        ];
+        let attr_cls = w
+            .space
+            .classes
+            .define("Test.AddNativeAttr", Some(c.object), attr_decls)
+            .unwrap();
+        let attr = w.space.alloc(attr_cls, "Attr", None, Origin::Runtime).unwrap();
+        let ctx = w.space.alloc(c.object, "Ctx", None, Origin::Runtime).unwrap();
+        let modifier = w.space.alloc(c.object, "Mod", None, Origin::Runtime).unwrap();
+
+        // 1. Stale context propagates HeapError::Stale rather than being swallowed.
+        let stale_ctx = w.space.alloc(c.object, "StaleCtx", None, Origin::Runtime).unwrap();
+        w.space.heap.free(stale_ctx).unwrap();
+        let before = w.space.heap.committed_writes();
+        let err = sys
+            .add_modifier_native(attr, stale_ctx, modifier, false, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(
+            matches!(err, AddError::Attr(AttrError::Heap(HeapError::Stale(o))) if o == stale_ctx),
+            "expected Stale for freed context, got {err:?}"
+        );
+        assert_eq!(w.space.heap.committed_writes(), before);
+
+        // 2. Stale modifier propagates HeapError::Stale rather than returning Ok(false) on empty chain.
+        let stale_mod = w.space.alloc(c.object, "StaleMod", None, Origin::Runtime).unwrap();
+        w.space.heap.free(stale_mod).unwrap();
+        let before = w.space.heap.committed_writes();
+        let err = sys
+            .add_modifier_native(attr, ctx, stale_mod, false, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(
+            matches!(err, AddError::Attr(AttrError::Heap(HeapError::Stale(o))) if o == stale_mod),
+            "expected Stale for freed modifier, got {err:?}"
+        );
+        assert_eq!(w.space.heap.committed_writes(), before);
+
+        // 3. Truncated non-empty runtime attr propagates HeapError::SlotMissing, NOT NotPorted/unloaded.
+        let trunc_attr = w.space.alloc(attr_cls, "TruncAttr", None, Origin::Runtime).unwrap();
+        w.space.heap.get_mut(trunc_attr).unwrap().slots.truncate(1);
+        let before = w.space.heap.committed_writes();
+        let err = sys
+            .add_modifier_native(trunc_attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(
+            matches!(err, AddError::Attr(AttrError::Heap(HeapError::SlotMissing { .. }))),
+            "expected SlotMissing for truncated runtime attr, got {err:?}"
+        );
+        assert_eq!(w.space.heap.committed_writes(), before);
+
+        // 4. Slotless Origin::Resource stand-in still refuses with NotPorted write-free.
+        let stand_in = w
+            .space
+            .alloc_stand_in(attr_cls, "StandInAttr", Origin::Resource { package: 0, index: 1 })
+            .unwrap();
+        let before = w.space.heap.committed_writes();
+        let err = sys
+            .add_modifier_native(stand_in, ctx, modifier, false, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(
+            matches!(err, AddError::Attr(AttrError::NotYet(ref n)) if n.missing == ow_core::Missing::NotPorted),
+            "expected NotPorted for slotless resource stand-in, got {err:?}"
+        );
+        assert_eq!(w.space.heap.committed_writes(), before);
     }
 }
