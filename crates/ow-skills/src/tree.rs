@@ -969,11 +969,11 @@ fn preflight_branch_resident(
         }
         if let Value::Array(tiers) = vm.space.read(branch, PropAddr::scalar(tiers_prop))? {
             for tier in tiers.iter() {
-                if let Ok(Value::Array(skills)) = field(&vm.space, tier, "Skills") {
-                    for s in skills.iter() {
-                        if let Value::Object(Some(skill_ref)) = s {
-                            require_resident(vm, *skill_ref, "PlayerSkillTree.Initialize: tier SkillDefinition")?;
-                        }
+                let skills = elements("Skills", field(&vm.space, tier, "Skills").map_err(SkillError::from)?)
+                    .map_err(SkillError::from)?;
+                for s in skills.iter() {
+                    if let Value::Object(Some(skill_ref)) = s {
+                        require_resident(vm, *skill_ref, "PlayerSkillTree.Initialize: tier SkillDefinition")?;
                     }
                 }
             }

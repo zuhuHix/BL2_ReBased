@@ -1705,3 +1705,60 @@ fn require_resident_refuses_slotless_stand_in_write_free() {
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(vm.space.heap.committed_writes(), before);
 }
+
+#[test]
+fn preflight_branch_resident_propagates_malformed_tier_skills_field_error() {
+    let mut t = build();
+    let bad_tier_struct = t
+        .fx
+        .w
+        .space
+        .classes
+        .define_struct("Test.BadTierStruct", None, vec![])
+        .unwrap();
+    let bad_branch_cls = t
+        .fx
+        .w
+        .space
+        .classes
+        .define(
+            "Test.BadTierBranch",
+            None,
+            vec![PropertyDecl::new(
+                t.fx.w.space.names.intern("Tiers"),
+                PropKind::Array(Box::new(PropKind::Struct(bad_tier_struct))),
+            )],
+        )
+        .unwrap();
+    let bad_branch = t
+        .fx
+        .w
+        .space
+        .alloc(bad_branch_cls, "BadBranch", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let tiers_prop = t.fx.w.space.prop(bad_branch_cls, "Tiers").unwrap();
+    let bad_tier = t
+        .fx
+        .w
+        .space
+        .classes
+        .zero_value(&PropKind::Struct(bad_tier_struct));
+    t.fx.w
+        .space
+        .write(bad_branch, ow_object::ids::PropAddr::scalar(tiers_prop), Value::array(vec![bad_tier]))
+        .unwrap();
+    let vm = Vm::new(
+        t.fx.w.space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let before = vm.space.heap.committed_writes();
+    let mut visited = Vec::new();
+    let err = preflight_branch_resident(&vm, bad_branch, &mut visited, 0).unwrap_err();
+    assert!(
+        matches!(err, VmError::Attr(ow_attr::api::AttrError::BadData { .. })),
+        "expected malformed tier Skills field error to propagate from preflight, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), before);
+}
