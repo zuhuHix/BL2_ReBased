@@ -2564,6 +2564,7 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
                 "Class",
                 "ObjectProperty",
                 "BoolProperty",
+                "ByteProperty",
                 "FloatProperty",
                 "StructProperty",
                 "ArrayProperty",
@@ -2577,6 +2578,7 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
             t.prop("Object", actor, "Owner", 0, obj);
             t.prop("Object", actor, "Instigator", 0, obj);
             t.prop("Object", actor, "Base", 0, obj);
+            t.prop("Byte", actor, "Role", 0, 0);
             t.prop("Float", actor, "CreationTime", 0, 0);
             t.prop("Struct", actor, "Location", 0, vec_s);
             t.prop("Struct", actor, "Rotation", 0, rot_s);
@@ -2584,6 +2586,8 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
                 "bStatic",
                 "bNoDelete",
                 "bDeleteMe",
+                "bPendingDelete",
+                "bNetTemporary",
                 "bHidden",
                 "bNetDirty",
                 "bCollideWorld",
@@ -2595,6 +2599,9 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
             }
             toy_array_of(&mut t, actor, "Components", "Object", obj);
             toy_array_of(&mut t, actor, "AllComponents", "Object", obj);
+            toy_array_of(&mut t, actor, "Attached", "Object", obj);
+            toy_array_of(&mut t, actor, "Touching", "Object", obj);
+            toy_array_of(&mut t, actor, "GeneratedEvents", "Object", obj);
             t.build()
         };
         let willow = {
@@ -2708,6 +2715,54 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
             actor_count,
             "retry after StepLimit must spawn zero duplicate managers"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // (c) Sol r2 finding 1: PostBeginPlay destroys an unrelated actor (so `Actors.len()` is unchanged!) and returns
+    // StepLimit — the new VLM remains published in `Actors`, original StepLimit is preserved, and retry spawns 0 duplicates.
+    {
+        let (mut vm, dir, wi, g, f_get_vlm, f_pbp) = vlm_callback_fixture();
+        let actor_cls = vm.find_class("Engine.Actor").unwrap();
+        let vlm_cls = vm.find_class("WillowGame.VehicleLifetimeManager").unwrap();
+        let bystander = ow_world::actors::spawn(&mut vm, wi, &ow_world::actors::SpawnRequest::new(Some(actor_cls)))
+            .unwrap()
+            .unwrap();
+        set(&mut vm, bystander, "Role", Value::Byte(ow_world::actors::ROLE_AUTHORITY)).unwrap();
+        let len_before = vm.service::<Actors>().unwrap().borrow().list().len();
+        assert_eq!(len_before, 2, "WorldInfo + bystander before spawn");
+
+        vm.register_native_for(
+            f_pbp,
+            Rc::new(move |c| {
+                let destroyed = ow_world::actors::destroy(c.vm, bystander)?;
+                assert!(destroyed, "bystander should be destroyed");
+                Err(VmError::StepLimit)
+            }),
+        )
+        .unwrap();
+
+        let err = vm.call(f_get_vlm, Some(g), vec![]).unwrap_err();
+        assert_eq!(err, VmError::StepLimit, "original StepLimit must be preserved");
+        let list_after: Vec<ObjRef> = vm.service::<Actors>().unwrap().borrow().list().to_vec();
+        assert_eq!(list_after.len(), len_before, "Actors.len() is unchanged because bystander was destroyed");
+        let vlm_count = list_after
+            .iter()
+            .filter(|&&a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed && vm.space.classes.is_child_of(o.class, vlm_cls)))
+            .count();
+        assert_eq!(vlm_count, 1, "the newly spawned VLM must remain published in Actors");
+
+        // Retry must return latched StepLimit and spawn ZERO duplicate VLMs even though Actors.len() was unchanged!
+        let retry = vm.call(f_get_vlm, Some(g), vec![]).unwrap_err();
+        assert_eq!(retry, VmError::StepLimit, "retry must preserve latched StepLimit");
+        let vlm_count_after_retry = vm
+            .service::<Actors>()
+            .unwrap()
+            .borrow()
+            .list()
+            .iter()
+            .filter(|&&a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed && vm.space.classes.is_child_of(o.class, vlm_cls)))
+            .count();
+        assert_eq!(vlm_count_after_retry, 1, "retry must not spawn a duplicate VLM");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2957,9 +3012,12 @@ fn sol_r1_effect_coordinator_proxy_interface_proven_negative() {
             let iother = real_class(&mut t, "IOtherInterface", object, object, INTERFACE, &[]);
             let missing_pkg = t.p.add_import("Core", "Package", 0, "NoSuchPkg");
             let missing_iface = t.p.add_import("Core", "Class", missing_pkg, "IAbsentInterface");
+            let missing_super = t.p.add_import("Core", "Class", missing_pkg, "IMissingBaseInterface");
+            let iderived = real_class(&mut t, "IDerivedInterface", missing_super, object, INTERFACE, &[]);
             let _clean = real_class(&mut t, "CleanPawn", object, object, 2, &[]);
             let _other = real_class(&mut t, "OtherIfacePawn", object, object, 2, &[iother]);
             let _broken = real_class(&mut t, "BrokenIfacePawn", object, object, 2, &[missing_iface]);
+            let _derived_if = real_class(&mut t, "DerivedIfacePawn", object, object, 2, &[iderived]);
             t.build()
         };
         let defs = DefStore::from_synthetic(
@@ -2976,6 +3034,7 @@ fn sol_r1_effect_coordinator_proxy_interface_proven_negative() {
         let clean_cls = vm.find_class("WillowGame.CleanPawn").unwrap();
         let other_cls = vm.find_class("WillowGame.OtherIfacePawn").unwrap();
         let broken_cls = vm.find_class("WillowGame.BrokenIfacePawn").unwrap();
+        let derived_if_cls = vm.find_class("WillowGame.DerivedIfacePawn").unwrap();
         let (coord, edef, f_push, f_pop) = setup_coord(&mut vm, object);
         enable_headless_presentation(&mut vm).unwrap();
 
@@ -3059,6 +3118,43 @@ fn sol_r1_effect_coordinator_proxy_interface_proven_negative() {
         assert!(
             matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("CodeIndex")),
             "expected NotRead on Origin::Export without CodeIndex key, got {err:?}"
+        );
+        assert_eq!(counters(&vm), before);
+
+        // (f) Sol r2 finding 3: DerivedIfacePawn implements IDerivedInterface whose superclass import is missing ->
+        // interface entry itself resolves to Some(Some(IDerivedInterface)), so `interface_target_missing` is None,
+        // yet `resolved_interface_ancestry_incomplete` catches the truncated superclass chain -> write-free NotRead!
+        let derived_target = make(&mut vm, derived_if_cls, "DerivedIfaceTarget");
+        let resolved = vm.resolve_interface_tables(derived_if_cls);
+        assert_eq!(resolved, 1);
+        {
+            let code = vm.defs.code();
+            let ck = code.key_of(derived_if_cls).unwrap();
+            assert!(code.interface_target_missing(ck).is_none());
+            assert!(code.resolved_interface_ancestry_incomplete(ck).is_some());
+        }
+        let before = counters(&vm);
+        let err_push = vm
+            .call(
+                f_push,
+                Some(coord),
+                vec![Value::Object(Some(derived_target)), Value::Object(Some(edef)), Value::Object(None)],
+            )
+            .unwrap_err();
+        let err_pop = vm
+            .call(
+                f_pop,
+                Some(coord),
+                vec![Value::Object(Some(derived_target)), Value::Object(Some(edef)), Value::Object(None)],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_push, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("incomplete superclass ancestry")),
+            "expected NotRead on incomplete interface superclass ancestry in PushEffect, got {err_push:?}"
+        );
+        assert!(
+            matches!(err_pop, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("incomplete superclass ancestry")),
+            "expected NotRead on incomplete interface superclass ancestry in PopEffect, got {err_pop:?}"
         );
         assert_eq!(counters(&vm), before);
 

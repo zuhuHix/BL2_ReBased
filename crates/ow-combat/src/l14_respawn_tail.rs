@@ -1170,14 +1170,22 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         }
     }
 
-    let actors_before = c
+    let existing_vlms: DetSet<ObjRef> = c
         .vm
         .service::<ow_world::actors::Actors>()
         .ok_or_else(|| bad(WHAT, "Actors service missing"))?
         .try_borrow()
         .map_err(|_| VmError::ServiceBorrowed("Actors"))?
         .list()
-        .len();
+        .iter()
+        .copied()
+        .filter(|&a| {
+            c.vm.space
+                .heap
+                .get(a)
+                .is_ok_and(|o| !o.destroyed && c.vm.space.classes.is_child_of(o.class, vlm_class))
+        })
+        .collect();
     let guard_svc = vlm_guard(c.vm)?;
     {
         let mut guard = guard_svc
@@ -1205,11 +1213,24 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         Ok(Some(spawned))
     })();
 
-    let actors_after = c
+    // Detect whether a new live `vlm_class` actor remains published in `Actors` even if callbacks destroyed an
+    // unrelated actor (so `Actors.len()` stayed unchanged).
+    let published_new_vlm = c
         .vm
         .service::<ow_world::actors::Actors>()
-        .and_then(|s| s.try_borrow().ok().map(|a| a.list().len()))
-        .unwrap_or(actors_before);
+        .and_then(|s| {
+            s.try_borrow().ok().map(|a| {
+                a.list().iter().copied().any(|actor| {
+                    !existing_vlms.contains(&actor)
+                        && c.vm
+                            .space
+                            .heap
+                            .get(actor)
+                            .is_ok_and(|o| !o.destroyed && c.vm.space.classes.is_child_of(o.class, vlm_class))
+                })
+            })
+        })
+        .unwrap_or(false);
 
     match spawn_and_finish {
         Ok(maybe_spawned) => {
@@ -1220,7 +1241,7 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
             Ok(Value::Object(maybe_spawned))
         }
         Err(e) => {
-            let marked = if actors_after > actors_before {
+            let marked = if published_new_vlm {
                 after_partial_writes(e)
             } else {
                 after_counted_writes(c.vm, before, e)
@@ -1229,7 +1250,7 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
             guard.in_progress.remove(&me);
-            if actors_after > actors_before {
+            if published_new_vlm {
                 guard.failed.insert(me, marked.clone());
             }
             Err(marked)
@@ -1942,6 +1963,18 @@ fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef, what: &str) -> Result<bo
                          (interface target missing on {})",
                         path_of(vm, target),
                         code.class(missing).path
+                    ),
+                    RECORD,
+                )
+                .into());
+            }
+            if let Some(incomplete) = code.resolved_interface_ancestry_incomplete(c_key) {
+                return Err(NotYet::not_read(
+                    format!(
+                        "{what}: cannot prove {} does not implement {COORDINATOR_TARGET_PROXY_INTERFACE} \
+                         (incomplete superclass ancestry on {})",
+                        path_of(vm, target),
+                        code.class(incomplete).path
                     ),
                     RECORD,
                 )

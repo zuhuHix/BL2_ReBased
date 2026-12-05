@@ -882,14 +882,6 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // (each a logged UNVERIFIED harness input).
         ow_combat::links5_13_14::resolve_mind_tables(&mut world.vm)?;
         ow_combat::shield_stage::resolve_player_pawn_tables(&mut world.vm)?;
-        // Preload `WillowGame.ICoordinatedEffectTargetProxy` (logged UNVERIFIED harness input) so Link 14's load-free
-        // `WillowEffectCoordinator.PushEffect`/`PopEffect` proxy check has a proven negative on `WillowPlayerPawn`.
-        {
-            let (line, outcome) =
-                preload_class(&mut world.vm, ow_combat::l14_respawn_tail::COORDINATOR_TARGET_PROXY_INTERFACE);
-            world.vm.log.push(line);
-            outcome?;
-        }
         ow_combat::links5_13_14::enable_down_telemetry_no_op(&mut world.vm)?;
         // Lane IMPL-PLAYER-PAWN-FLAG: the player set-up's Pawn, deferred until #805's three natives, is on (UNVERIFIED;
         // it logs its own set-up line).
@@ -931,7 +923,21 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         let mut r = Ran::default();
         let rows_before: Vec<String> = run.row_ids().map(str::to_string).collect();
         let log_before = run.world().vm.log.len();
+        if LINKS[i].name == "bleed_out_respawn" {
+            // Link 14-only setup (PR #887 Sol r2 finding 4): preload `WillowGame.ICoordinatedEffectTargetProxy`
+            // (logged UNVERIFIED harness input) so Link 14's load-free `PushEffect`/`PopEffect` proxy check has a
+            // proven negative on `WillowPlayerPawn` without allowing a load error to block L1-L13.
+            let (line, outcome) =
+                preload_class(&mut run.world().vm, ow_combat::l14_respawn_tail::COORDINATOR_TARGET_PROXY_INTERFACE);
+            run.world().vm.log.push(line);
+            if let Err(e) = outcome {
+                r.stop = Some(typed_stop("setup", &e));
+            }
+        }
         for step in LINKS[i].steps {
+            if r.stop.is_some() {
+                break;
+            }
             let step = match bind(step, &bound) {
                 Ok(s) => s,
                 Err(text) => {
