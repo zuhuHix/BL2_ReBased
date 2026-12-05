@@ -732,33 +732,33 @@ fn detect_parent_ai_component(
     }
     if let Some(outer) = vm.space.heap.get(me)?.outer
         && outer != me
+        && is_a_loaded(vm, outer, "GearboxFramework.AIComponent")?
     {
-        if !is_resident(vm, outer)? {
-            return Err(NotYet::not_read(
-                format!("{what}: outer component/owner is not resident (cannot check parent AI without loading)"),
-                RECORD_AI_CLEAR_STATE,
-            )
-            .into());
-        }
-        if is_a_loaded(vm, outer, "GearboxFramework.AIComponent")? {
-            return Ok(true);
-        }
+        return Ok(true);
     }
     if let Some(owner) = read_opt_obj_if_declared(vm, me, "Owner", what)?
         && owner != me
     {
-        require_resident(vm, owner, "Owner", what, RECORD_AI_CLEAR_STATE)?;
-        if is_a_loaded(vm, owner, "GearboxFramework.AIComponent")?
-            || read_opt_obj_if_declared(vm, owner, "SpawnParent", what)?.is_some()
-            || read_opt_obj_if_declared(vm, owner, "MyDen", what)?.is_some()
-        {
+        if is_a_loaded(vm, owner, "GearboxFramework.AIComponent")? {
             return Ok(true);
+        }
+        let owner_class = vm.space.heap.get(owner)?.class;
+        if vm.space.prop(owner_class, "SpawnParent").is_some() || vm.space.prop(owner_class, "MyDen").is_some() {
+            require_resident(vm, owner, "Owner", what, RECORD_AI_CLEAR_STATE)?;
+            if read_opt_obj_if_declared(vm, owner, "SpawnParent", what)?.is_some()
+                || read_opt_obj_if_declared(vm, owner, "MyDen", what)?.is_some()
+            {
+                return Ok(true);
+            }
         }
     }
     if let Some(ai_obj) = this_ai {
-        require_resident(vm, ai_obj, "AIComponent.AI", what, RECORD_AI_CLEAR_STATE)?;
-        if read_opt_obj_if_declared(vm, ai_obj, "SpawnParent", what)?.is_some() {
-            return Ok(true);
+        let ai_class = vm.space.heap.get(ai_obj)?.class;
+        if vm.space.prop(ai_class, "SpawnParent").is_some() {
+            require_resident(vm, ai_obj, "AIComponent.AI", what, RECORD_AI_CLEAR_STATE)?;
+            if read_opt_obj_if_declared(vm, ai_obj, "SpawnParent", what)?.is_some() {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

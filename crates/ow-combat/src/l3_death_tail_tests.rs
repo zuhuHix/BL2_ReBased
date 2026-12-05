@@ -1121,6 +1121,27 @@ fn clear_state_step3_leader_preflight_failure_leaves_zero_writes() {
     assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(mind)));
     assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(Some(mind)));
 
+    // Subcase B2: residency-only-on-dereference — unloaded non-AIComponent outer and unloaded AI without SpawnParent
+    // (`gbx_mind`) are never dereferenced, so ClearState succeeds cleanly and clears TargetLeader == AI; an unloaded
+    // AI whose class declares `SpawnParent` (`willow_mind` in Toy) IS dereferenced and refuses write-free with NotRead.
+    let cold_outer = t.vm.space.alloc_stand_in(t.object, "ColdOuter", Origin::Resource { package: 0, index: 1 }).unwrap();
+    let cold_gbx_ai = t.vm.space.alloc_stand_in(t.gbx_mind, "ColdGbxMind", Origin::Resource { package: 0, index: 2 }).unwrap();
+    let comp_cold = t.vm.space.alloc(t.willow_ai_comp, "CompCold", Some(cold_outer), Origin::Runtime).unwrap();
+    t.set(comp_cold, "AI", Value::Interface(Some(cold_gbx_ai)));
+    t.set(comp_cold, "TargetLeader", Value::Interface(Some(cold_gbx_ai)));
+    t.set(comp_cold, "FormationLeader", Value::Interface(None));
+    t.call(WILLOW_AI_CLEAR_STATE, comp_cold, vec![]).unwrap();
+    assert_eq!(t.get(comp_cold, "TargetLeader"), Value::Interface(None));
+    let cold_sp_ai = t.vm.space.alloc_stand_in(t.willow_mind, "ColdSpawnParentMind", Origin::Resource { package: 0, index: 3 }).unwrap();
+    t.set(comp_cold, "AI", Value::Interface(Some(cold_sp_ai)));
+    t.set(comp_cold, "TargetLeader", Value::Interface(Some(cold_sp_ai)));
+    let w_before_sp = t.vm.space.heap.committed_writes();
+    match t.call(WILLOW_AI_CLEAR_STATE, comp_cold, vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on unloaded AI declaring SpawnParent, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), w_before_sp);
+
     // Subcase C: unreadable/missing root TargetLeader/FormationLeader property on a WillowAIComponent layout.
     let mut space = ObjectSpace::new();
     let obj = space.classes.define("Core.Object", None, vec![]).unwrap();
