@@ -941,12 +941,39 @@ fn collision(what: &'static str) -> VmError {
 /// Not checked: the abstract and "not instantiable" class-flag refusals. The class table holds no class flags and
 /// the record does not identify the bits (open item, decision 2026-11-15-26).
 pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
-    let before = crate::pools::Counters::read(vm);
-    let made = spawn_from(vm, spawner, req);
-    if vm.parity == ParityMode::Off { made.map_err(|e| crate::pools::after_counted_writes(vm, before, e)) } else { made }
+    spawn_tracking_inserted(vm, spawner, req).map_err(|(_, e)| e)
 }
 
-fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
+/// Like [`spawn`], except on error returns `(Option<ObjRef>, VmError)` where the `Option<ObjRef>` is the exact actor
+/// handle inserted into `Actors` when failure occurred after insertion (or `None` when failure occurred before
+/// insertion). Callers that roll back a failed spawn use this exact handle rather than slicing `Actors.list` from a
+/// saved offset, so callbacks that destroy earlier actors or spawn unrelated actors cannot misidentify the target.
+pub fn spawn_tracking_inserted(
+    vm: &mut Vm,
+    spawner: ObjRef,
+    req: &SpawnRequest,
+) -> Result<Option<ObjRef>, (Option<ObjRef>, VmError)> {
+    let before = crate::pools::Counters::read(vm);
+    let mut inserted = None;
+    match spawn_from(vm, spawner, req, &mut inserted) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let e = if vm.parity == ParityMode::Off {
+                crate::pools::after_counted_writes(vm, before, e)
+            } else {
+                e
+            };
+            Err((inserted, e))
+        }
+    }
+}
+
+fn spawn_from(
+    vm: &mut Vm,
+    spawner: ObjRef,
+    req: &SpawnRequest,
+    inserted: &mut Option<ObjRef>,
+) -> Result<Option<ObjRef>, VmError> {
     let Some(class) = req.class else {
         return Ok(None);
     };
@@ -1112,6 +1139,7 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     };
     level.list.push(actor);
     drop(level);
+    *inserted = Some(actor);
     // The actor is registered: in Off, every error from here on goes through the partial-write rule (review r1 of
     // #463, item 1): a `NotYet` is terminal and prefixed, its kind kept; any other error propagates unchanged; the actor
     // stays (no rollback). Reference keeps its errors as they were.

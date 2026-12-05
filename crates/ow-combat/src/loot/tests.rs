@@ -1017,6 +1017,7 @@ struct OffPoolFixture {
     pawn_cls: ClassId,
     drop_body: Rc<RefCell<Option<NativeFn>>>,
     init_inv_hook: Rc<RefCell<Option<NativeFn>>>,
+    post_begin_hook: Rc<RefCell<Option<NativeFn>>>,
 }
 
 impl Drop for OffPoolFixture {
@@ -1336,11 +1337,18 @@ impl OffPoolFixture {
         let fail_pbp_fn = vm
             .find_function("WillowGame.WillowWeaponFailPostBeginPlay.PostBeginPlay")
             .unwrap();
+        let post_begin_hook: Rc<RefCell<Option<NativeFn>>> = Rc::new(RefCell::new(None));
+        let post_begin_hook_ref = post_begin_hook.clone();
         vm.register_native_for(
             fail_pbp_fn,
-            Rc::new(|c: &mut NativeCall<'_>| {
-                crate::hit::access::set(c.vm, c.this.unwrap(), "Role", Value::Byte(3))?;
-                Err(NotYet::not_read("PostBeginPlay synthetic failure after insertion", RECORD).into())
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                let hook = post_begin_hook_ref.borrow().clone();
+                if let Some(f) = hook {
+                    f(c)
+                } else {
+                    crate::hit::access::set(c.vm, c.this.unwrap(), "Role", Value::Byte(3))?;
+                    Err(NotYet::not_read("PostBeginPlay synthetic failure after insertion", RECORD).into())
+                }
             }),
         )
         .unwrap();
@@ -1552,6 +1560,7 @@ impl OffPoolFixture {
             pawn_cls,
             drop_body,
             init_inv_hook,
+            post_begin_hook,
         }
     }
 
@@ -2829,5 +2838,398 @@ fn off_spawn_from_pool_uvhm_incomplete_packs_not_read_and_level_above_63() {
     assert_eq!(
         drop.pools[0].items[0].level, 75,
         "LootItem.level must read actual initialized ExpLevel without the Reference 63 cap"
+    );
+}
+
+#[test]
+fn off_spawn_failure_rolls_back_only_exact_inserted_actor_despite_callback_list_mutations() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r2 HIGH 1: if PostBeginPlay destroys an earlier actor (shifting the failed inventory before the pre-spawn
+    // Actors.list length) and spawns an unrelated actor before failing, rollback destroys ONLY the exact failed
+    // inventory handle — never leaking it and never destroying the unrelated actor.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    ow_world::actors::actors_of(&fx.vm).unwrap().borrow_mut().begin_play();
+    let actor_cls = fx.vm.find_class("Engine.Actor").unwrap();
+    let earlier = ow_world::actors::spawn(
+        &mut fx.vm,
+        fx.world_info,
+        &ow_world::actors::SpawnRequest::new(Some(actor_cls)),
+    )
+    .unwrap()
+    .unwrap();
+    crate::hit::access::set(&mut fx.vm, earlier, "Role", Value::Byte(3)).unwrap();
+
+    let unrelated: Rc<RefCell<Option<ObjRef>>> = Rc::new(RefCell::new(None));
+    let failed_inv: Rc<RefCell<Option<ObjRef>>> = Rc::new(RefCell::new(None));
+    let unrelated_ref = unrelated.clone();
+    let failed_inv_ref = failed_inv.clone();
+    let wi = fx.world_info;
+    *fx.post_begin_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let me = c.this.unwrap();
+        crate::hit::access::set(c.vm, me, "Role", Value::Byte(3))?;
+        *failed_inv_ref.borrow_mut() = Some(me);
+        // Destroy the earlier actor so `me` shifts left in `Actors.list` before `actors_before`.
+        assert!(ow_world::actors::destroy(c.vm, earlier)?);
+        // Spawn an unrelated actor appended after `me`.
+        let extra = ow_world::actors::spawn(
+            c.vm,
+            wi,
+            &ow_world::actors::SpawnRequest::new(Some(actor_cls)),
+        )?
+        .unwrap();
+        *unrelated_ref.borrow_mut() = Some(extra);
+        Err(NotYet::not_read("PostBeginPlay failure after list shift", RECORD).into())
+    }));
+
+    let (bal_fail, _) = fx.make_balance("Bal_ShiftFail", fx.fail_post_begin_weapon_cls, false, 1, 50);
+    let pool = fx.make_pool(
+        "Pool_ShiftFail",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_fail), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_ShiftFail");
+
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+
+    let failed = failed_inv.borrow().expect("PostBeginPlay must have run on the failed inventory");
+    let extra = unrelated.borrow().expect("PostBeginPlay must have spawned the unrelated actor");
+    assert!(flag(&mut fx.vm, failed, "bDeleteMe").unwrap(), "exact failed inventory must be destroyed");
+    assert!(flag(&mut fx.vm, earlier, "bDeleteMe").unwrap(), "earlier actor destroyed by callback stays destroyed");
+    assert!(!flag(&mut fx.vm, extra, "bDeleteMe").unwrap(), "unrelated actor spawned by callback must survive");
+    let list = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    assert!(!list.contains(&failed), "failed inventory must not remain in Actors.list");
+    assert!(list.contains(&extra), "unrelated actor must remain registered in Actors.list");
+}
+
+#[test]
+fn off_spawn_from_pool_shared_pick_budget_across_nested_pools_rolls_back() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r2 MED 2: two nested pools each <= 10,000 picks share a single 10,000-pick budget across the root call and
+    // all recursive descendants, and budget exhaustion rolls back previously spawned actors cleanly.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal, _) = fx.make_balance("Bal_NestedBudget", fx.weapon_cls, false, 1, 50);
+    let spawned_count = Rc::new(RefCell::new(0usize));
+    let spawned_ref = spawned_count.clone();
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |_c: &mut NativeCall<'_>| {
+        *spawned_ref.borrow_mut() += 1;
+        Ok(Value::None)
+    }));
+    let inner_pool = fx.make_pool(
+        "Pool_Nested6000",
+        fx.init_data(6_000.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let root_pool = fx.make_pool(
+        "Pool_Root2",
+        fx.init_data(2.0, None, None, 1.0),
+        vec![fx.pool_entry(Some(inner_pool), None, fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_NestedBudget");
+
+    let draws_before = fx.vm.rng.crt(OFF_STREAM).draws();
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(root_pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
+
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("budget")),
+        "expected shared pick budget error, got {err:?}"
+    );
+    // 2 root picks + 9,998 nested picks = 10,000 total picks before exhaustion on pick 10,001.
+    assert_eq!(*spawned_count.borrow(), 9_998, "exact nested spawns before 10,000 shared budget exhausted");
+    let live_weapons: Vec<ObjRef> = fx
+        .vm
+        .space
+        .heap
+        .live(&fx.vm.space.classes, fx.weapon_cls)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(|&o| !flag(&mut fx.vm, o, "bDeleteMe").unwrap_or(false))
+        .collect();
+    assert!(live_weapons.is_empty(), "budget exhaustion must roll back previously spawned weapons");
+    assert!(
+        fx.vm.rng.crt(OFF_STREAM).draws() - draws_before <= MAX_OFF_QUANTITY as u64,
+        "shared budget must cap total RNG picks at MAX_OFF_QUANTITY"
+    );
+}
+
+#[test]
+fn off_spawn_from_pool_rejects_fixed_array_out_arg_before_loading_pool() {
+    use ow_attr::registry::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+
+    // Sol r2 MED 3: an addressable element of a fixed-array property (`array_dim == 2`) whose element type matches
+    // `array<WillowInventory>` passes `check_out`, so `arg_out_array_dim(4)` must reject it BEFORE loading the pool
+    // or starting the roll (0 loads, 0 RNG draws, 0 spawns).
+    const EX_ARRAY_ELEMENT: u8 = 0x1A;
+    const NATIVE_FN: u32 = 0x1 | 0x2 | 0x400;
+    const SCRIPT_FN: u32 = 0x1 | 0x2 | 0x20000;
+    const OUT_PARAM: u64 = 0x80 | 0x100;
+
+    let dir = std::env::temp_dir().join(format!("ow-loot-fixed-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        t.class("Object", 0);
+        t.build()
+    };
+    let wg_pkg = {
+        let mut t = ScriptToy::new(&["Bool", "Int", "Object", "Array"]);
+        let core_pkg = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", core_pkg, "Object");
+        let item_pool = t.class("ItemPool", obj);
+        let pool_def = t.class("ItemPoolDefinition", obj);
+        let arr_inner = t.prop("Object", item_pool, "SpawnedInventory_Inner", 0, obj);
+        let from_pool = t.function(
+            item_pool,
+            "SpawnBalancedInventoryFromPool",
+            &[
+                Param { type_ref: obj, ..Param::new("Object", "Definition") },
+                Param::new("Int", "GameStage"),
+                Param::new("Int", "AwesomeLevel"),
+                Param { type_ref: obj, ..Param::new("Object", "ContextSource") },
+                Param {
+                    flags: OUT_PARAM,
+                    type_ref: arr_inner,
+                    ..Param::new("Array", "SpawnedInventory")
+                },
+            ],
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE_FN, "SpawnBalancedInventoryFromPool"),
+            |_| None,
+        );
+        let caller = t.class("ToyFixedOutCaller", obj);
+        // Fixed-size array of 2 dynamic arrays (`array_dim == 2`): `FixedOut[0]` has matching element type.
+        let fixed_ref = t.p.next_export() + 1;
+        let inner = t.prop("Object", fixed_ref, "FixedOut", 0, obj);
+        let payload = ow_package::testkit::reflect::property_payload(
+            &t.none,
+            2,
+            0,
+            &ow_package::testkit::ints(&[inner]),
+        );
+        let mut exp = ow_package::testkit::Export::new(t.import("ArrayProperty"), "FixedOut", payload);
+        exp.outer = caller;
+        let fixed_out = t.p.add_export_with(exp);
+        assert_eq!(fixed_out, fixed_ref);
+
+        t.function(
+            caller,
+            "CallFixedOut",
+            &[Param { type_ref: obj, ..Param::new("Object", "Pool") }],
+            None,
+            &[],
+            &FunctionSpec::new(SCRIPT_FN, "CallFixedOut"),
+            |f| {
+                let mut a = Asm::new();
+                a.stmt().class_context(item_pool, |a| {
+                    a.final_function(from_pool.function, |a| {
+                        a.local(f.get("Pool"));
+                        a.int_const(6);
+                        a.int_const(0);
+                        a.self_();
+                        a.raw(&[EX_ARRAY_ELEMENT]).int_const(0).instance(fixed_out);
+                    });
+                });
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        let mut empty = ow_package::testkit::ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        t.p.add_export(pool_def, "ToyUnloadedPool", empty);
+        t.build()
+    };
+    let files: [(&str, &[u8]); 2] = [("Core.upk", core.as_slice()), ("WillowGame.upk", wg_pkg.as_slice())];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    enable(&mut vm).unwrap();
+
+    let caller_cls = vm.find_class("WillowGame.ToyFixedOutCaller").unwrap();
+    let caller = vm.space.alloc(caller_cls, "Caller_Fixed", None, Origin::Runtime).unwrap();
+    let _pool_cls = vm.find_class("WillowGame.ItemPoolDefinition").unwrap();
+    let pkg = vm
+        .defs
+        .code_mut()
+        .1
+        .load(&ow_core::PackageName::parse("WillowGame").unwrap())
+        .unwrap();
+    let pool_idx = vm
+        .defs
+        .packages()
+        .shared(pkg)
+        .exports
+        .iter()
+        .position(|e| e.name == "ToyUnloadedPool")
+        .unwrap() as i32
+        + 1;
+    let unloaded_pool = vm.defs.handle_of_ref(&mut vm.space, pkg, pool_idx).unwrap();
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_pool));
+
+    // Warm Default__ItemPool before measuring writes so `class_context(ItemPool)` does not allocate during the call.
+    let _ = vm.defs.class_default(&mut vm.space, "WillowGame.ItemPool").unwrap();
+    let f_call = vm.find_function("WillowGame.ToyFixedOutCaller.CallFixedOut").unwrap();
+    let loads_before = vm.defs.load_transitions();
+    let draws_before = vm.rng.crt(OFF_STREAM).draws();
+    let writes_before = vm.space.heap.committed_writes();
+    let err = vm
+        .call(f_call, Some(caller), vec![Value::Object(Some(unloaded_pool))])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim == 2")),
+        "expected fixed-array array_dim == 2 script error, got {err:?}"
+    );
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_pool), "pool must remain unloaded");
+    assert_eq!(vm.defs.load_transitions(), loads_before, "0 loads before rejecting fixed-array out-arg");
+    assert_eq!(vm.rng.crt(OFF_STREAM).draws(), draws_before, "0 RNG draws before rejecting fixed-array out-arg");
+    assert_eq!(vm.space.heap.committed_writes(), writes_before, "0 heap writes before rejecting fixed-array out-arg");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn off_spawn_from_pool_rejects_borrowed_loot_state_at_entry_with_zero_effects() {
+    // Sol r2 MED 4: a LootState borrow already held at entry fails immediately with ServiceBorrowed("LootState")
+    // before any RNG draws, loads, or actor spawns.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_ok, _) = fx.make_balance("Bal_Borrowed", fx.weapon_cls, false, 1, 50);
+    let pool = fx.make_pool(
+        "Pool_Borrowed",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_Borrowed");
+
+    let draws_before = fx.vm.rng.crt(OFF_STREAM).draws();
+    let writes_before = fx.vm.space.heap.committed_writes();
+    let actors_before = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().len();
+
+    let loot_svc = fx.vm.service::<LootState>().unwrap().clone();
+    let _held = loot_svc.borrow_mut();
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    drop(_held);
+
+    assert!(
+        matches!(err, VmError::ServiceBorrowed(name) if name.ends_with("LootState")),
+        "expected ServiceBorrowed ending in LootState at entry, got {err:?}"
+    );
+    assert_eq!(fx.vm.rng.crt(OFF_STREAM).draws(), draws_before, "0 RNG draws when LootState is borrowed at entry");
+    assert_eq!(fx.vm.space.heap.committed_writes(), writes_before, "0 heap writes when LootState is borrowed at entry");
+    assert_eq!(
+        ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().len(),
+        actors_before,
+        "0 actors spawned when LootState is borrowed at entry"
+    );
+}
+
+#[test]
+fn observe_off_drop_preserves_completed_scopes_on_borrowed_combat_state_for_retry() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r2 LOW 5: if CombatState is temporarily borrowed when `observe_off_drop` runs, completed drop scopes are NOT
+    // drained prematurely and a subsequent retry succeeds and records the drop.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_ok, _) = fx.make_balance("Bal_Retry", fx.weapon_cls, false, 1, 50);
+    let pool = fx.make_pool(
+        "Pool_Retry",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_ok), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_Retry");
+    let from_pool_fn = fx.from_pool_fn;
+    *fx.drop_body.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let me = c.this.unwrap();
+        c.vm.call(
+            from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(me)),
+                Value::array(vec![]),
+            ],
+        )?;
+        Ok(Value::None)
+    }));
+    fx.vm.call(fx.drop_loot_fn, Some(pawn), vec![]).unwrap();
+    *fx.drop_body.borrow_mut() = None;
+
+    // Hold a mutable borrow on CombatState so `observe_off_drop`'s `with_state` fails.
+    let combat_svc = fx.vm.service::<crate::hit::CombatState>().unwrap().clone();
+    let held = combat_svc.borrow_mut();
+    let err = observe_off_drop(&mut fx.vm, pawn).unwrap_err();
+    assert!(
+        matches!(err, VmError::ServiceBorrowed("CombatState")),
+        "expected ServiceBorrowed(\"CombatState\"), got {err:?}"
+    );
+    drop(held);
+
+    // Retry after releasing CombatState must still find and report the completed drop.
+    let drop = observe_off_drop(&mut fx.vm, pawn)
+        .unwrap()
+        .expect("retry after CombatState release must report the preserved drop");
+    assert_eq!(drop.pawn, pawn);
+    assert_eq!(drop.pools.len(), 1);
+    assert_eq!(drop.pools[0].items.len(), 1);
+    assert_eq!(fx.vm.service::<LootState>().unwrap().borrow().drops.len(), 1);
+    assert!(
+        observe_off_drop(&mut fx.vm, pawn).unwrap().is_none(),
+        "second observation after successful drain returns None"
     );
 }

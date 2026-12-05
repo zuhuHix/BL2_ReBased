@@ -1488,46 +1488,40 @@ fn spawn_one_pool_off(
         return Ok(None);
     };
     let actors = ow_world::actors::actors_of(vm)?;
-    let (spawner, actors_before) = {
+    let spawner = {
         let a = actors
             .try_borrow()
             .map_err(|_| VmError::ServiceBorrowed("Actors"))?;
-        let spawner = a.world_info().ok_or_else(|| {
+        a.world_info().ok_or_else(|| {
             VmError::from(NotYet::layer_absent(
                 "the level's WorldInfo (the spawner of an item actor)",
                 "the map load",
                 RECORD,
             ))
-        })?;
-        (spawner, a.list().len())
+        })?
     };
     let pool_name = vm.space.heap.get(pool)?.name;
     let infinite = flag(vm, definition, "bShopsHaveInfiniteQuantity")? || flag(vm, pool, "bShopsHaveInfiniteQuantity")?;
-    let spawned_res = ow_world::actors::spawn(vm, spawner, &ow_world::actors::SpawnRequest::new(Some(resolved.class)));
+    let spawned_res = ow_world::actors::spawn_tracking_inserted(
+        vm,
+        spawner,
+        &ow_world::actors::SpawnRequest::new(Some(resolved.class)),
+    );
     let item = match spawned_res {
         Ok(Some(item)) => item,
         Ok(None) => return Ok(None),
-        Err(e) => {
-            // `ow_world::actors::spawn` can fail in `after_insertion` after pushing the actor onto `Actors.list`;
-            // clean up any newly inserted live actors before returning the error.
-            let inserted: Vec<ObjRef> = actors
-                .try_borrow()
-                .map(|a| a.list().get(actors_before..).unwrap_or(&[]).to_vec())
-                .unwrap_or_default();
-            let mut failures = Vec::new();
-            for actor in inserted.into_iter().rev() {
-                if !flag(vm, actor, "bDeleteMe").unwrap_or(false)
-                    && let Err(why) = destroy_spawned(vm, actor)
-                {
-                    failures.push(why);
-                }
+        Err((Some(actor), e)) => {
+            // `ow_world::actors::spawn_tracking_inserted` returns the exact actor handle inserted before failure;
+            // roll back ONLY that handle (never slice `Actors.list` from a saved offset, since callbacks may destroy
+            // earlier actors or spawn unrelated actors before failing).
+            if !flag(vm, actor, "bDeleteMe").unwrap_or(false)
+                && let Err(why) = destroy_spawned(vm, actor)
+            {
+                return Err(with_cleanup_failure(e, why));
             }
-            return if failures.is_empty() {
-                Err(e)
-            } else {
-                Err(with_cleanup_failure(e, failures.join("; ")))
-            };
+            return Err(e);
         }
+        Err((None, e)) => return Err(e),
     };
     let filled = (|| -> Result<i32, VmError> {
         crate::hit::access::set(vm, item, "SourceDefinitionName", Value::Name(pool_name))?;
@@ -1591,6 +1585,7 @@ fn spawn_from_pool_off(
     out: &mut Vec<(ObjRef, LootItem)>,
     depth: u32,
     active_pools: &mut Vec<ObjRef>,
+    remaining_picks: &mut u32,
 ) -> Result<bool, VmError> {
     if depth > MAX_DEPTH {
         return Err(error(format!("{UNIT}: item pools nest too deep")));
@@ -1718,67 +1713,75 @@ fn spawn_from_pool_off(
         let mut ok = true;
         let start_len = out.len();
         for _ in 0..quantity.max(0) {
-            if candidates.is_empty() {
-                ok = false;
-                continue;
-            }
-            let r = total * f32::from(vm.rng.crt(OFF_STREAM).rand15()) / 32_767.0;
-            let mut sum = 0.0f32;
-            let mut picked = None;
-            for c in &candidates {
-                if r >= sum && r <= sum + c.weight {
-                    picked = Some(c.clone());
-                    break;
+            let step: Result<bool, VmError> = (|| {
+                if *remaining_picks == 0 {
+                    return Err(error(format!(
+                        "{UNIT}: item pool {} exceeded total pick budget {MAX_OFF_QUANTITY}",
+                        label_of(vm, Some(pool))
+                    )));
                 }
-                sum += c.weight;
-            }
-            let Some(picked) = picked else {
-                ok = false;
-                continue;
-            };
-            let step = if let Some(inner) = picked.pool {
-                let next_outer = if total > 0.0 {
-                    picked.weight * outer_chance / total
-                } else {
-                    0.0
-                };
-                // Nested call's bool return is ignored by caller (NATIVE_LOOT.md step 4).
-                spawn_from_pool_off(
-                    vm,
-                    inner,
-                    stage,
-                    awesome,
-                    source,
-                    variance_formula,
-                    next_outer,
-                    picked.drop && may_drop,
-                    out,
-                    depth + 1,
-                    active_pools,
-                )
-                .map(|_| true)
-            } else if let (Some(balance), Some(manufacturer)) = (picked.balance, picked.manufacturer) {
-                match spawn_one_pool_off(
-                    vm,
-                    pool,
-                    balance,
-                    manufacturer,
-                    picked.word,
-                    picked.stage,
-                    awesome,
-                    source,
-                    picked.drop && may_drop,
-                ) {
-                    Ok(Some(pair)) => {
-                        out.push(pair);
-                        Ok(true)
+                *remaining_picks -= 1;
+                if candidates.is_empty() {
+                    return Ok(false);
+                }
+                let r = total * f32::from(vm.rng.crt(OFF_STREAM).rand15()) / 32_767.0;
+                let mut sum = 0.0f32;
+                let mut picked = None;
+                for c in &candidates {
+                    if r >= sum && r <= sum + c.weight {
+                        picked = Some(c.clone());
+                        break;
                     }
-                    Ok(None) => Ok(false),
-                    Err(e) => Err(e),
+                    sum += c.weight;
                 }
-            } else {
-                Ok(false)
-            };
+                let Some(picked) = picked else {
+                    return Ok(false);
+                };
+                if let Some(inner) = picked.pool {
+                    let next_outer = if total > 0.0 {
+                        picked.weight * outer_chance / total
+                    } else {
+                        0.0
+                    };
+                    // Nested call's bool return is ignored by caller (NATIVE_LOOT.md step 4).
+                    spawn_from_pool_off(
+                        vm,
+                        inner,
+                        stage,
+                        awesome,
+                        source,
+                        variance_formula,
+                        next_outer,
+                        picked.drop && may_drop,
+                        out,
+                        depth + 1,
+                        active_pools,
+                        remaining_picks,
+                    )
+                    .map(|_| true)
+                } else if let (Some(balance), Some(manufacturer)) = (picked.balance, picked.manufacturer) {
+                    match spawn_one_pool_off(
+                        vm,
+                        pool,
+                        balance,
+                        manufacturer,
+                        picked.word,
+                        picked.stage,
+                        awesome,
+                        source,
+                        picked.drop && may_drop,
+                    ) {
+                        Ok(Some(pair)) => {
+                            out.push(pair);
+                            Ok(true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(false)
+                }
+            })();
             match step {
                 Ok(true) => {}
                 Ok(false) => ok = false,
@@ -1802,17 +1805,29 @@ fn spawn_from_pool_off(
     result
 }
 
+fn check_loot_state_borrowable(vm: &Vm) -> Result<(), VmError> {
+    if let Some(state) = vm.service::<LootState>() {
+        state
+            .try_borrow_mut()
+            .map(|_| ())
+            .map_err(|_| VmError::ServiceBorrowed("LootState"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Off-mode entry point of `ItemPool.SpawnBalancedInventoryFromPool`: snapshots [`ow_world::pools::Counters`] so any
-/// `NotYet` after committed writes, RNG draws, or definition loads carries `after_partial_writes`, validates out-arg
-/// writability and `LootState` borrowability before committing `set_out`, rolls back spawned actors on `set_out`
-/// failure, and records calls strictly when inside an active `DropLootOnDeath` scope.
+/// `NotYet` after committed writes, RNG draws, or definition loads carries `after_partial_writes`, validates `LootState`
+/// borrowability and scalar out-arg writability before loading or rolling, enforces a single shared pick budget across
+/// nested pools, rechecks `LootState` borrowability before committing `set_out`, rolls back spawned actors on failure,
+/// and records calls strictly when inside an active `DropLootOnDeath` scope.
 fn spawn_from_pool_native_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let before = ow_world::pools::Counters::read(c.vm);
     let res = (|| -> Result<Value, VmError> {
+        check_loot_state_borrowable(c.vm)?;
         let Some(pool) = arg_object(c, 0)? else {
             return Ok(Value::Bool(false));
         };
-        let pool = loaded(c.vm, pool)?;
         let may_drop = !c.has(7) || matches!(c.arg(7)?, Value::None) || truth(c.vm, c.arg(7)?);
         let stage = crate::hit::access::low_i32(integer(c.arg(1)?));
         let awesome = crate::hit::access::low_i32(integer(c.arg(2)?));
@@ -1827,8 +1842,17 @@ fn spawn_from_pool_native_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         } else {
             1.0
         };
+        if let Some(dim) = c.arg_out_array_dim(4)
+            && dim != 1
+        {
+            return Err(error(format!(
+                "{UNIT}: out SpawnedInventory aliases storage declared with array_dim == {dim}, not scalar (array_dim == 1)"
+            )));
+        }
         c.check_out(4, &Value::array(spawned.clone()))?;
+        let pool = loaded(c.vm, pool)?;
         let mut made: Vec<(ObjRef, LootItem)> = Vec::new();
+        let mut remaining_picks = MAX_OFF_QUANTITY as u32;
         let ok = spawn_from_pool_off(
             c.vm,
             pool,
@@ -1841,21 +1865,14 @@ fn spawn_from_pool_native_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
             &mut made,
             0,
             &mut Vec::new(),
+            &mut remaining_picks,
         )?;
         for (actor, _) in &made {
             spawned.push(Value::Object(Some(*actor)));
         }
-        // Verify LootState is mutably borrowable BEFORE committing `set_out`, so recording after `set_out` is
-        // infallible (and a borrow failure rolls back `made` cleanly before mutating the caller's out-parameter).
-        let borrow_check: Result<(), VmError> = if let Some(state) = c.vm.service::<LootState>() {
-            state
-                .try_borrow_mut()
-                .map(|_| ())
-                .map_err(|_| VmError::ServiceBorrowed("LootState"))
-        } else {
-            Ok(())
-        };
-        let commit_res = borrow_check.and_then(|()| c.set_out(4, Value::array(spawned)));
+        // Recheck LootState borrowability BEFORE committing `set_out` to catch any borrow acquired during callbacks,
+        // so recording after `set_out` is infallible (and a borrow failure rolls back `made` cleanly first).
+        let commit_res = check_loot_state_borrowable(c.vm).and_then(|()| c.set_out(4, Value::array(spawned)));
         if let Err(e) = commit_res {
             let mut failures = Vec::new();
             for (actor, _) in made {
@@ -1937,26 +1954,18 @@ pub fn observe_off_drop(vm: &mut Vm, pawn: ObjRef) -> Result<Option<LootDrop>, V
     if vm.parity != ParityMode::Off {
         return Ok(None);
     }
-    let completed = {
+    let has_completed = {
         let s = loot_state(vm)?;
-        let mut s = s
-            .try_borrow_mut()
+        let s = s
+            .try_borrow()
             .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
-        let mut matched = Vec::new();
-        let mut rest = Vec::new();
-        for scope in s.off_completed_drops.drain(..) {
-            if scope.pawn == pawn {
-                matched.push(scope);
-            } else {
-                rest.push(scope);
-            }
-        }
-        s.off_completed_drops = rest;
-        matched
+        s.off_completed_drops.iter().any(|scope| scope.pawn == pawn)
     };
-    if completed.is_empty() {
+    if !has_completed {
         return Ok(None);
     }
+    // Perform all fallible reads BEFORE draining `off_completed_drops`, so a transient failure (such as a temporarily
+    // borrowed `CombatState`) preserves the completed scopes for a subsequent retry.
     let stage = get(vm, pawn, "GameStageForSpawnedInventory")?
         .as_ref()
         .map_or(0, |v| crate::hit::access::low_i32(integer(v)));
@@ -1988,8 +1997,23 @@ pub fn observe_off_drop(vm: &mut Vm, pawn: ObjRef) -> Result<Option<LootDrop>, V
         }
     }
 
-    let mut last_drop = None;
+    // All fallible reads succeeded; borrow `LootState` mutably once to drain matching scopes and append reports.
     let s = loot_state(vm)?;
+    let mut s = s
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
+    let mut completed = Vec::new();
+    let mut rest = Vec::new();
+    for scope in s.off_completed_drops.drain(..) {
+        if scope.pawn == pawn {
+            completed.push(scope);
+        } else {
+            rest.push(scope);
+        }
+    }
+    s.off_completed_drops = rest;
+
+    let mut last_drop = None;
     for scope in completed {
         let mut pools = Vec::with_capacity(scope.calls.len());
         for call in scope.calls {
@@ -2016,10 +2040,7 @@ pub fn observe_off_drop(vm: &mut Vm, pawn: ObjRef) -> Result<Option<LootDrop>, V
             below_kill_z,
             pools,
         };
-        s.try_borrow_mut()
-            .map_err(|_| VmError::ServiceBorrowed("LootState"))?
-            .drops
-            .push(drop.clone());
+        s.drops.push(drop.clone());
         last_drop = Some(drop);
     }
     Ok(last_drop)
