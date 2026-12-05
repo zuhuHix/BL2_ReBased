@@ -1079,13 +1079,86 @@ fn get_action_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(p_skills) = c.vm.space.prop(class, "Skills") else {
         return Ok(Value::Object(None));
     };
+    let Some(skills_decl) = c.vm.space.classes.decl(p_skills) else {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: "Skills has no declaration".to_string(),
+        });
+    };
+    let PropKind::Array(elem_kind) = &skills_decl.kind else {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: "Skills is not declared as a dynamic array".to_string(),
+        });
+    };
+    let PropKind::Struct(elem_sid) = **elem_kind else {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: "Skills is not declared as an array of structs".to_string(),
+        });
+    };
+    let elem_layout = c
+        .vm
+        .space
+        .classes
+        .struct_layout(elem_sid)
+        .ok_or_else(|| VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: "Skills element struct has no layout".to_string(),
+        })?;
+    let (def_idx, def_decl) = c
+        .vm
+        .space
+        .names
+        .find("Definition")
+        .and_then(|n| elem_layout.field(n))
+        .ok_or_else(|| VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: format!(
+                "struct {} has no field Definition",
+                elem_layout.path().as_str()
+            ),
+        })?;
+    if def_decl.array_dim != 1 {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: format!(
+                "Skills element Definition has array_dim {}, expected 1",
+                def_decl.array_dim
+            ),
+        });
+    }
+    if !matches!(def_decl.kind, PropKind::Object { .. }) {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: format!(
+                "Skills element Definition is declared as {:?}, expected an object",
+                def_decl.kind
+            ),
+        });
+    }
     let Value::Array(items) = c.vm.space.read(this, PropAddr::scalar(p_skills))? else {
         return Ok(Value::Object(None));
     };
     let Some(entry) = items.get(idx) else {
         return Ok(Value::Object(None));
     };
-    let def_val = field(&c.vm.space, entry, "Definition").map_err(SkillError::from)?;
+    let Value::Struct(sv) = entry else {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: format!("Skills[{idx}] holds {}, not a struct", entry.kind_name()),
+        });
+    };
+    if sv.ty != elem_sid {
+        return Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: format!("Skills[{idx}] has wrong struct type"),
+        });
+    }
+    let def_val = sv.fields.get(def_idx as usize).ok_or_else(|| VmError::Script {
+        function: GET_ACTION_SKILL.to_string(),
+        message: format!("Skills[{idx}] missing Definition field"),
+    })?;
     match def_val {
         Value::Object(o) => Ok(Value::Object(*o)),
         Value::None => Ok(Value::Object(None)),

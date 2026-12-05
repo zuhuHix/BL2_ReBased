@@ -1264,3 +1264,83 @@ fn register_query_natives_skips_missing_willowgame_upk_and_propagates_corrupt_up
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn uninit_get_action_skill_rejects_malformed_definition_field_decl() {
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let bad_entry_st = vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadSkillEntry",
+            None,
+            vec![
+                PropertyDecl::new(
+                    vm.space.names.intern("Definition"),
+                    PropKind::Object { class: obj_cls },
+                )
+                .with_array_dim(2),
+            ],
+        )
+        .unwrap();
+    let pst_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.PlayerSkillTree",
+            Some(obj_cls),
+            vec![
+                PropertyDecl::new(
+                    vm.space.names.intern("Skills"),
+                    PropKind::Array(Box::new(PropKind::Struct(bad_entry_st))),
+                ),
+                PropertyDecl::new(vm.space.names.intern("FirstSkillTypeIndex"), PropKind::Int)
+                    .with_array_dim(5),
+            ],
+        )
+        .unwrap();
+    let ret_decl = PropertyDecl::new(
+        vm.space.names.intern("ReturnValue"),
+        PropKind::Object { class: obj_cls },
+    )
+    .with_flags(PropertyDecl::RETURN);
+    let fn_action = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse(GET_ACTION_SKILL).unwrap(),
+                "PlayerSkillTree.GetActionSkill()",
+            )
+            .with_owner(pst_cls)
+            .with_result(ret_decl),
+        )
+        .unwrap();
+    register_query_natives(&mut vm).unwrap();
+
+    let tree = vm.instantiate(pst_cls, "BadPST").unwrap();
+    let p_skills = vm.space.prop(pst_cls, "Skills").unwrap();
+    let p_idx = vm.space.prop(pst_cls, "FirstSkillTypeIndex").unwrap();
+    vm.space
+        .write(tree, PropAddr::element(p_idx, 1), Value::Int(0))
+        .unwrap();
+    let entry_val = Value::Struct(Rc::new(ow_object::value::StructValue {
+        ty: bad_entry_st,
+        fields: vec![Value::Object(None), Value::Object(None)],
+    }));
+    vm.space
+        .write(tree, PropAddr::scalar(p_skills), Value::array(vec![entry_val]))
+        .unwrap();
+
+    let w0 = vm.space.heap.committed_writes();
+    let err = vm.call(fn_action, Some(tree), vec![]).unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { .. }),
+        "fixed-array Definition must fail with VmError::Script, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+}

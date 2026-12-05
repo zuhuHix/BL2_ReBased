@@ -110,7 +110,7 @@ impl Fixture {
             "GearboxFramework.BehaviorKernel.BehaviorConsumerHandle",
             vec![("PID", PropKind::Int)],
         );
-        let map_mirror_st = def_st(&mut space, "Core.Object.Map_Mirror", vec![("Pairs", PropKind::Int)]);
+        let map_mirror_st = def_st(&mut space, "Core.Object.Map_Mirror", vec![("Data", PropKind::Int)]);
 
         let role_enum = space
             .classes
@@ -1098,4 +1098,159 @@ fn reference_mode_unchanged_and_zero_native_shadows_in_off() {
         "expected zero shadows in Off, found: {:?}",
         f_off.vm.native_shadows()
     );
+}
+
+#[test]
+fn notify_actor_died_rejects_opaque_float_and_malformed_allegiance_map_fields() {
+    let mut f = Fixture::new(ParityMode::Off);
+    let obj = PropKind::Object { class: f.object };
+    let fn_eng = f.declare(
+        f.eng_globals_cls,
+        ENGINE_GLOBALS_NOTIFY_ACTOR_DIED,
+        vec![("TheActor", obj.clone(), 0), ("bKeepBody", PropKind::Bool, 0)],
+        None,
+    );
+    register(&mut f.vm).unwrap();
+
+    let targ_pawn_cls = f
+        .vm
+        .space
+        .classes
+        .define("WillowGame.ToyTargetablePawnHard", Some(f.itargetable_cls), vec![])
+        .unwrap();
+    let target = f.vm.instantiate(targ_pawn_cls, "Target_Hard").unwrap();
+    let gbx = f.vm.instantiate(f.willow_globals_cls, "WillowGlobals_Hard").unwrap();
+
+    // Case 1: Opaque struct holding a non-zero Float must NOT be treated as empty -> NotRead, 0 writes.
+    let float_map_sid = f
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.OpaqueFloatMap",
+            None,
+            vec![PropertyDecl::new(f.vm.space.names.intern("Tag"), PropKind::Float)],
+        )
+        .unwrap();
+    let tl_float_cls = f
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.FloatTargetableList",
+            Some(f.object),
+            vec![
+                PropertyDecl::new(
+                    f.vm.space.names.intern("FullTargetableList"),
+                    PropKind::Array(Box::new(PropKind::Interface { class: f.itargetable_cls })),
+                ),
+                PropertyDecl::new(
+                    f.vm.space.names.intern("TargetableAllegianceMap"),
+                    PropKind::Struct(float_map_sid),
+                ),
+            ],
+        )
+        .unwrap();
+    let tl_float = f.vm.instantiate(tl_float_cls, "TLFloat").unwrap();
+    f.set(
+        tl_float,
+        "TargetableAllegianceMap",
+        Value::Struct(Rc::new(StructValue { ty: float_map_sid, fields: vec![Value::Float(1.5)] })),
+    );
+    f.set(gbx, "TheTargetableList", Value::Object(Some(tl_float)));
+    let w0 = f.vm.space.heap.committed_writes();
+    let err = f
+        .vm
+        .call(fn_eng, Some(gbx), vec![Value::Object(Some(target)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(f.vm.space.heap.committed_writes(), w0);
+
+    // Case 2: Pairs declared as Int (value 0) must fail with VmError::Script, not empty.
+    let bad_pairs_sid = f
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadPairsMap",
+            None,
+            vec![PropertyDecl::new(f.vm.space.names.intern("Pairs"), PropKind::Int)],
+        )
+        .unwrap();
+    let tl_bad_cls = f
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadPairsTargetableList",
+            Some(f.object),
+            vec![
+                PropertyDecl::new(
+                    f.vm.space.names.intern("FullTargetableList"),
+                    PropKind::Array(Box::new(PropKind::Interface { class: f.itargetable_cls })),
+                ),
+                PropertyDecl::new(
+                    f.vm.space.names.intern("TargetableAllegianceMap"),
+                    PropKind::Struct(bad_pairs_sid),
+                ),
+            ],
+        )
+        .unwrap();
+    let tl_bad = f.vm.instantiate(tl_bad_cls, "TLBad").unwrap();
+    f.set(gbx, "TheTargetableList", Value::Object(Some(tl_bad)));
+    let w1 = f.vm.space.heap.committed_writes();
+    let err = f
+        .vm
+        .call(fn_eng, Some(gbx), vec![Value::Object(Some(target)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for mistyped Pairs, got {err:?}");
+    assert_eq!(f.vm.space.heap.committed_writes(), w1);
+}
+
+#[test]
+fn enemy_target_changed_rejects_non_finite_threat_sum_before_clamping() {
+    let mut f = Fixture::new(ParityMode::Off);
+    let obj = PropKind::Object { class: f.object };
+    let fn_id = f.declare(
+        f.cm_mgr_cls,
+        ENEMY_TARGET_CHANGED,
+        vec![("Enemy", obj, 0), ("bForceRemove", PropKind::Bool, PropertyDecl::OPTIONAL)],
+        None,
+    );
+    register(&mut f.vm).unwrap();
+
+    let world = f.vm.instantiate(f.world_cls, "World_Ov").unwrap();
+    f.set(world, "TimeSeconds", Value::Float(100.0));
+    let params = f.vm.instantiate(f.cm_params_cls, "Params_Ov").unwrap();
+    f.set(params, "HighestThreatAllowed", Value::Float(100.0));
+    f.set(params, "RequiredThreatValueIfTargeted", Value::Float(10.0));
+    let enemy = f.vm.instantiate(f.mind_cls, "Mind_Ov").unwrap();
+    let mgr = f.vm.instantiate(f.cm_mgr_cls, "Mgr_Ov").unwrap();
+    f.set(mgr, "WorldInfo", Value::Object(Some(world)));
+    f.set(mgr, "CombatMusicParams", Value::Object(Some(params)));
+    f.set(mgr, "bCombatMusicManagerEnabled", Value::Bool(true));
+    f.set(mgr, "CurrentThreatValue", Value::Float(f32::MAX));
+    f.set(mgr, "LastTimeMusicTimedOut", Value::Float(0.0));
+    f.set(mgr, "MaxDurationOfThisMoratorium", Value::Float(1.0));
+    f.set(
+        mgr,
+        "TargetedPlayerStates",
+        Value::Array(Rc::new(vec![Value::Struct(Rc::new(StructValue {
+            ty: f.targeted_state_st,
+            fields: vec![
+                Value::Object(Some(enemy)),
+                Value::Object(None),
+                Value::Float(-f32::MAX),
+                Value::Float(0.0),
+            ],
+        }))])),
+    );
+
+    let w0 = f.vm.space.heap.committed_writes();
+    let err = f
+        .vm
+        .call(fn_id, Some(mgr), vec![Value::Object(Some(enemy)), Value::Bool(true)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error on threat overflow, got {err:?}");
+    assert_eq!(f.vm.space.heap.committed_writes(), w0);
 }
