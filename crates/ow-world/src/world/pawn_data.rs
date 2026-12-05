@@ -40,7 +40,7 @@
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativePack, Vm};
@@ -48,6 +48,7 @@ use ow_vm::error::VmError;
 use ow_vm::interp::instantiate_from_defaults;
 use ow_vm::path_name::path_name;
 
+use super::component_setters::after_writes;
 use crate::actors::{object, set_field};
 
 /// The original record these natives follow.
@@ -92,19 +93,27 @@ fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
 
 /// The globals set-up step for `ThePlayerPawnDataManager` on `globals` (section 2.2; UNVERIFIED in game). A field
 /// already set is kept; otherwise reuses the first live non-pending-kill `WillowPlayerPawnDataManager`, or creates one
-/// from class defaults. Returns the manager the field holds afterwards.
+/// from class defaults (preflighting the field write before creation and marking post-creation write failures
+/// `after_partial_writes`). Returns the manager the field holds afterwards.
 pub fn set_up(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, VmError> {
     require_resident(vm, globals, GET_MANAGER)?;
     if let Some(m) = object(&vm.space, globals, FIELD)? {
         return Ok(m);
     }
-    let class = manager_class(vm, globals)?;
+    let (prop, class) = manager_field(vm, globals)?;
+    // Preflight slot writability before allocating a new manager (section 2.2).
+    vm.space.heap.check_write_in(&vm.space.classes, globals, PropAddr::scalar(prop), &[], &Value::Object(None))?;
     let existing = vm.space.live(class).next();
-    let manager = match existing {
-        Some(existing) => existing,
-        None => instantiate_from_defaults(vm, class)?,
+    let (manager, created) = match existing {
+        Some(existing) => (existing, false),
+        None => (instantiate_from_defaults(vm, class)?, true),
     };
-    set_field(&mut vm.space, globals, FIELD, Value::Object(Some(manager)))?;
+    let wrote = set_field(&mut vm.space, globals, FIELD, Value::Object(Some(manager)));
+    if created {
+        wrote.map_err(after_writes)?;
+    } else {
+        wrote?;
+    }
     Ok(manager)
 }
 
@@ -118,11 +127,11 @@ fn get_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Object(object(&c.vm.space, globals, FIELD)?))
 }
 
-/// Normalizes a `StaticFindObject` path (section 3.1): strips optional `Class'InnerPath'` quotes (between the first
-/// and last `'`) and replaces `:` separators with `.`.
+/// Normalizes a `StaticFindObject` path (section 3.1): strips optional `Class'InnerPath'` quotes (only when the
+/// string ends with `'`) and replaces `:` separators with `.`.
 fn normalize_find_path(raw: &str) -> String {
     let inner = match (raw.find('\''), raw.rfind('\'')) {
-        (Some(first), Some(last)) if first < last => &raw[first + 1..last],
+        (Some(first), Some(last)) if first < last && last + 1 == raw.len() => &raw[first + 1..last],
         _ => raw,
     };
     inner.replace(':', ".")
@@ -167,14 +176,25 @@ pub(crate) fn lookup(vm: &mut Vm, me: ObjRef, raw_path: &str) -> Result<Option<O
         base = up;
     }
     // Single-segment path (no `.`, section 3.2): `InOuter == None, bAnyPackage == false` matches only a live top-level
-    // object with `Outer == None` whose own `Name` equals `path` case-insensitively; never a sub-object in a package.
+    // object whose full UE3 path has no outer (such as a top-level `Core.Package`), never a loaded package export
+    // (`Origin::Export`, whose outer lives in its package table) and never an outerless runtime object (whose UE3 outer
+    // is `Transient`).
     if !path.contains('.') {
-        let found = vm.space.live(base).find(|&o| {
-            vm.space.heap.get(o).is_ok_and(|x| {
-                x.outer.is_none() && vm.space.names.text(x.name).eq_ignore_ascii_case(&path)
+        let candidates: Vec<ObjRef> = vm
+            .space
+            .live(base)
+            .filter(|o| {
+                vm.space.heap.get(*o).is_ok_and(|x| vm.space.names.text(x.name).eq_ignore_ascii_case(&path))
             })
-        });
-        return Ok(found);
+            .collect();
+        for o in candidates {
+            match path_name(vm, o) {
+                Ok(full) if full.eq_ignore_ascii_case(&path) => return Ok(Some(o)),
+                Ok(_) | Err(VmError::NotYet(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(None);
     }
     // Dotted path: only live instances (run-time objects and loaded definitions) whose own name equals the leaf can
     // match, and their full path is built only then. Outerless runtime objects live in `Transient` in UE3, so they
@@ -240,17 +260,16 @@ pub(crate) fn lookup(vm: &mut Vm, me: ObjRef, raw_path: &str) -> Result<Option<O
     Ok(None)
 }
 
-/// The class `globals`' `ThePlayerPawnDataManager` is declared with.
-fn manager_class(vm: &Vm, globals: ObjRef) -> Result<ow_object::ids::ClassId, VmError> {
+/// The property and declared class of `globals`' scalar `ThePlayerPawnDataManager` field.
+fn manager_field(vm: &Vm, globals: ObjRef) -> Result<(PropId, ow_object::ids::ClassId), VmError> {
     let class = vm.space.heap.get(globals)?.class;
-    let kind = vm
-        .space
-        .prop(class, FIELD)
+    let prop = vm.space.prop(class, FIELD);
+    let kind = prop
         .and_then(|p| vm.space.classes.decl(p))
         .filter(|d| d.array_dim == 1)
         .map(|d| d.kind.clone());
-    match kind {
-        Some(PropKind::Object { class }) => Ok(class),
+    match (prop, kind) {
+        (Some(p), Some(PropKind::Object { class })) => Ok((p, class)),
         _ => Err(VmError::Script {
             function: GET_MANAGER.to_string(),
             message: format!("the globals object has no object property {FIELD}"),

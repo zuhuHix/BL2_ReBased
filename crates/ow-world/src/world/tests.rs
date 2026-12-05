@@ -2757,14 +2757,26 @@ fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
         assert!(handle.is_some_and(|h| x.w.vm.defs.is_unloaded(&x.w.vm.space, h)), "ToyTarget is an unloaded handle");
         assert_eq!(find(&mut x, "Engine.ToyArchetype").unwrap(), Value::Object(Some(loaded)));
         assert_eq!(find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'").unwrap(), Value::Object(Some(loaded)));
+        assert_eq!(
+            find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'trailing").unwrap(),
+            Value::Object(None),
+            "trailing text after closing quote is not stripped"
+        );
+        assert_eq!(
+            find(&mut x, "ToyArchetype").unwrap(),
+            Value::Object(None),
+            "single-segment path never matches a loaded package export (Origin::Export has outer == None on heap)"
+        );
         assert!(
             layer_is(&find(&mut x, "engine.toytarget"), pawn_data::ON_DEMAND_LOADING_LAYER),
             "an unloaded handle: {target:?}"
         );
-        // A run-time object with no outer is skipped cleanly for non-Transient dotted paths (§3.4), and refuses with
-        // LayerAbsent(transient package naming) only for explicit Transient.* queries.
+        // A run-time object with no outer is skipped cleanly for non-Transient dotted paths (§3.4) and single-segment
+        // paths (§3.2, since its UE3 outer is Transient, not None), and refuses with LayerAbsent(transient package
+        // naming) only for explicit Transient.* queries.
         let thing = x.class("Thing");
         x.vm().space.alloc(thing, "Nothing", None, ow_object::heap::Origin::Runtime).unwrap();
+        assert_eq!(find(&mut x, "Nothing").unwrap(), Value::Object(None), "outerless runtime object is in Transient, not Outer == None");
         assert_eq!(find(&mut x, "Engine.Nothing").unwrap(), Value::Object(None), "non-Transient skips outerless object");
         assert!(
             layer_is(&find(&mut x, "Transient.Nothing"), pawn_data::TRANSIENT_NAMING_LAYER),
