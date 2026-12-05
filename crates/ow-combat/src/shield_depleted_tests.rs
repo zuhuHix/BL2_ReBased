@@ -1011,3 +1011,55 @@ fn pre_sol_residency_on_deref_primed_event_preflight_and_zero_shadows() {
     assert!(plan.skill_manager_write.is_none());
     assert!(plan.combat_music_write.is_none());
 }
+
+#[test]
+fn plan_shield_primed_preflights_shield_event_via_check_call_write_free() {
+    let mut x = fx_in(ParityMode::Off);
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let (_, pool) = x.wire_pool(victim, "WillowGame.ShieldResourcePool", 50.0, 100.0);
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let ctrl = x.make("Engine.Controller");
+    x.set(ctrl, "Pawn", Value::Object(Some(victim)));
+    x.set(pool, "Definition", Value::Object(Some(pdef)));
+    x.set(pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+
+    let sh_cls = x.vm.space.classes.by_path("WillowGame.WillowShield").unwrap();
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.ScriptNoBodyPrimedShield", Some(sh_cls), vec![])
+        .unwrap();
+    let mut vm2 = Vm::new(
+        x.vm.space.clone(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let f = vm2
+        .declare_function(
+            ow_vm::api::FunctionDecl::script(
+                ow_core::ObjectPath::parse("Test.ScriptNoBodyPrimedShield.ShieldPrimedStateChanged").unwrap(),
+            )
+            .with_owner(bad_cls),
+        )
+        .unwrap();
+    vm2.declare_method(bad_cls, crate::hit::pools::SHIELD_EVENT, None, f).unwrap();
+
+    let shield = vm2.space.alloc(bad_cls, "BadShield", None, Origin::Runtime).unwrap();
+    let sdef_cls = vm2.space.classes.by_path("WillowGame.ShieldDefinition").unwrap();
+    let sdef = vm2.space.alloc(sdef_cls, "SDef", None, Origin::Runtime).unwrap();
+    let p_mech = vm2.space.prop(sdef_cls, "ShieldPrimeMechanism").unwrap();
+    vm2.space.write(sdef, PropAddr::scalar(p_mech), Value::Byte(3)).unwrap(); // SPM_PrimeOnEmpty
+    let p_sdef = vm2.space.prop(bad_cls, "ShieldDef").unwrap();
+    vm2.space.write(shield, PropAddr::scalar(p_sdef), Value::Object(Some(sdef))).unwrap();
+    let p_primed = vm2.space.prop(bad_cls, "bPrimed").unwrap();
+    vm2.space.write(shield, PropAddr::scalar(p_primed), Value::Bool(false)).unwrap();
+    let p_eq = vm2.space.prop(vm2.space.heap.get(victim).unwrap().class, "EquippedItems").unwrap();
+    vm2.space.write(victim, PropAddr::element(p_eq, 0), Value::Object(Some(shield))).unwrap();
+
+    let before = vm2.space.heap.committed_writes();
+    not_ported(plan_shield_primed(&vm2, pool, 0.0));
+    assert_eq!(vm2.space.heap.committed_writes(), before, "preflight refusal must be write-free");
+    assert_eq!(*vm2.space.read(shield, PropAddr::scalar(p_primed)).unwrap(), Value::Bool(false));
+}

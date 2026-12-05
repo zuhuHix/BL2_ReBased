@@ -332,6 +332,11 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
         .heap
         .check_write_in(&vm.space.classes, shield, PropAddr::scalar(primed_prop), &[], &Value::Bool(now))
         .map_err(|e| bad(WHAT_PRIMED, e.to_string()))?;
+    check_primed_event(vm, shield)?;
+    Ok(Some(PrimedWrite { shield, prop: primed_prop, primed: now }))
+}
+
+fn check_primed_event(vm: &Vm, shield: ObjRef) -> Result<(), VmError> {
     let shield_entry = vm.space.heap.get(shield)?;
     let method = vm
         .find_loaded_method(shield_entry.class, crate::hit::pools::SHIELD_EVENT, shield_entry.state)
@@ -344,26 +349,29 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
                 DEPLETED_RECORD,
             )
         })?;
-    if let Some(f) = method
-        && let Some(d) = vm.function(f)
-        && let Some(key) = &d.native_key
-        && !vm.is_bound_unaudited(f)
-    {
-        return Err(NotYet::not_ported(
-            format!("{WHAT_PRIMED}: unbound native {} ({key})", crate::hit::pools::SHIELD_EVENT),
-            DEPLETED_RECORD,
-        )
-        .into());
+    if let Some(f) = method {
+        if let Some(d) = vm.function(f)
+            && let Some(key) = &d.native_key
+            && !vm.is_bound_unaudited(f)
+        {
+            return Err(NotYet::not_ported(
+                format!("{WHAT_PRIMED}: unbound native {} ({key})", crate::hit::pools::SHIELD_EVENT),
+                DEPLETED_RECORD,
+            )
+            .into());
+        }
+        vm.check_call(f, Vec::new())?;
     }
-    Ok(Some(PrimedWrite { shield, prop: primed_prop, primed: now }))
+    Ok(())
 }
 
-/// Re-checks [`PrimedWrite`] via `Heap::check_write_in` before commit.
+/// Re-checks [`PrimedWrite`] via `Heap::check_write_in` and `Vm::check_call` before commit.
 pub fn check_shield_primed_commit(vm: &Vm, p: &PrimedWrite) -> Result<(), VmError> {
     vm.space
         .heap
         .check_write_in(&vm.space.classes, p.shield, PropAddr::scalar(p.prop), &[], &Value::Bool(p.primed))
-        .map_err(|e| bad(WHAT_PRIMED, e.to_string()))
+        .map_err(|e| bad(WHAT_PRIMED, e.to_string()))?;
+    check_primed_event(vm, p.shield)
 }
 
 /// Commits `WillowShield.bPrimed` and calls script event `WillowShield.ShieldPrimedStateChanged()`, preserving
