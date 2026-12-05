@@ -240,9 +240,10 @@ impl World {
         query
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?
-            .register(
+            .register_with_read_only(
                 QueryKind::PlayerController,
                 query::player_controller_handler(),
+                query::player_controller_read_only_handler(),
             )?;
         let timers = vm.add_service(Timers::new())?;
         let balance = vm.add_service(balance)?;
