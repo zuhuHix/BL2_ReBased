@@ -1,7 +1,7 @@
 # Native Maya Skill-Tree Gaps: Proficiencies, `InitPlayerSkillTree` Reset & Delivery, State Out-Structs, `GetSMComponent`, and `ActionSkill` Multi-Provider Dispatch (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-MAYA-SKILL-TREE-GAPS`, decision
-`2026-12-05-NNN`.
+`2026-12-05-15`.
 
 **How this was read.**
 
