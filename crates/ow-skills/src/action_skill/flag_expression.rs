@@ -232,13 +232,26 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmErro
     }
 }
 
+/// Field `name` of a struct value, or `Ok(None)` only when the struct's defined layout genuinely declares no such field.
+fn optional_struct_field<'a>(vm: &Vm, v: &'a Value, name: &str) -> Result<Option<&'a Value>, VmError> {
+    let s = v.as_struct().ok_or_else(|| script(format!("{name}: not in a struct value")))?;
+    let layout = vm.space.classes.struct_layout(s.ty).ok_or_else(|| script(format!("{name}: an unknown struct")))?;
+    let Some(id) = vm.space.names.find(name) else {
+        return Ok(None);
+    };
+    let Some((entry, decl)) = layout.field(id) else {
+        return Ok(None);
+    };
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let val = s.fields.get(entry as usize).ok_or_else(|| script(format!("{name}: past the struct's fields")))?;
+    Ok(Some(val))
+}
+
 /// Field `name` of a struct value.
 fn struct_field<'a>(vm: &Vm, v: &'a Value, name: &str) -> Result<&'a Value, VmError> {
-    let s = v.as_struct().ok_or_else(|| script(format!("{name}: not in a struct value")))?;
-    let id = vm.space.names.find(name).ok_or_else(|| script(format!("no field {name}")))?;
-    let layout = vm.space.classes.struct_layout(s.ty).ok_or_else(|| script(format!("{name}: an unknown struct")))?;
-    let (entry, _) = layout.field(id).ok_or_else(|| script(format!("the struct declares no {name}")))?;
-    s.fields.get(entry as usize).ok_or_else(|| script(format!("{name}: past the struct's fields")))
+    optional_struct_field(vm, v, name)?.ok_or_else(|| script(format!("the struct declares no {name}")))
 }
 
 fn struct_field_mut<'a>(vm: &Vm, v: &'a mut Value, name: &str) -> Result<&'a mut Value, VmError> {
@@ -361,7 +374,7 @@ fn chain_of(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<
     let items = chain.elements().ok_or_else(|| script("FlagChain is not an array".to_string()))?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let time_seconds = struct_field(vm, item, "TimeSeconds").ok().cloned();
+        let time_seconds = optional_struct_field(vm, item, "TimeSeconds")?.cloned();
         out.push(Conditional {
             kind: byte_of(struct_field(vm, item, "FlagEvalType")?, "FlagEvalType")?,
             definition: object_of(struct_field(vm, item, "FlagDefinition")?, "FlagDefinition")?,
@@ -452,6 +465,7 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
                 // no IFlagProvider needed). `is_unloaded` already covers failed DefStore handles; `is_slotless_resource`
                 // ensures stand-in resource definitions still route through `load()` for `slotless_refusal`.
                 let on_store_path = !vm.defs.is_unloaded(&vm.space, definition)
+                    && !vm.defs.is_failed(&vm.space, definition)
                     && !is_slotless_resource(vm, definition)
                     && takes_store_path(vm, definition, engine.flatten())?;
                 if on_store_path {
@@ -514,7 +528,7 @@ fn is_slotless_resource(vm: &Vm, o: ObjRef) -> bool {
 /// store is unloaded, failed, a slotless resource stand-in, or has out-of-step arrays so the main path handles its
 /// error cleanly.
 fn store_has_definition_ro(vm: &Vm, store: ObjRef, definition: ObjRef) -> Result<bool, VmError> {
-    if vm.defs.is_unloaded(&vm.space, store) || is_slotless_resource(vm, store) {
+    if vm.defs.is_unloaded(&vm.space, store) || vm.defs.is_failed(&vm.space, store) || is_slotless_resource(vm, store) {
         return Ok(true);
     }
     let Ok(definitions) = field(vm, store, "DynamicFlagDefinitions") else {
@@ -565,10 +579,12 @@ fn provider_first(
                 if engine.is_none() {
                     *engine = Some(rule_engine(vm, context)?);
                 }
-                let resident = !vm.defs.is_unloaded(&vm.space, definition) && !is_slotless_resource(vm, definition);
-                if resident && takes_store_path(vm, definition, engine.flatten()).unwrap_or(false) {
+                let resident = !vm.defs.is_unloaded(&vm.space, definition)
+                    && !vm.defs.is_failed(&vm.space, definition)
+                    && !is_slotless_resource(vm, definition);
+                if resident && takes_store_path(vm, definition, engine.flatten())? {
                     let re = engine.flatten().expect("takes_store_path requires engine");
-                    if !store_has_definition_ro(vm, re, definition).unwrap_or(true) {
+                    if !store_has_definition_ro(vm, re, definition)? {
                         // RuleEngine store miss: returns false with zero writes, no IFlagProvider needed.
                         false
                     } else {
@@ -580,7 +596,7 @@ fn provider_first(
                 } else {
                     if (c.kind == 2 || c.kind == 3)
                         && resident
-                        && object_field(vm, definition, "ValueResolver").ok().flatten().is_none()
+                        && object_field(vm, definition, "ValueResolver")?.is_none()
                     {
                         // Timed test on definition path with ValueResolver == None: returns false (§1.1 item 4).
                         // If TimeSeconds is an AttributeInitializationData struct, leave evaluation to the loop.

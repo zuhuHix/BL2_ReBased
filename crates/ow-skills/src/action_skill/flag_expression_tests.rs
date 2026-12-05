@@ -1582,3 +1582,71 @@ fn slotless_resource_definition_routes_through_load_refusal_write_free() {
     );
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
+
+#[test]
+fn preflight_propagates_stale_definition_and_malformed_fields_write_free() {
+    let mut x = fx();
+    let mind = x.obj("GearboxFramework.GearboxMind", "Mind");
+    let obj_cls = x.class("Core.Object");
+
+    // 1. Stale FlagDefinition handle in provider_first must propagate HeapError write-free.
+    let stale = x.obj("GearboxFramework.FlagDefinition", "StaleFlag");
+    x.vm.space.free(stale).unwrap();
+    let eval_stale = x.evaluator(&[(2, Some(stale))], 0);
+    let before = x.vm.space.heap.committed_writes();
+    let err = x.eval(eval_stale, Some(mind)).unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "expected HeapError for stale definition, got {err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 2. Timed test on FlagDefinition with non-object ValueResolver must fail with VmError::Script (not silently false).
+    let bad_def_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Toy.BadTimedFlagDef",
+            Some(obj_cls),
+            vec![
+                PropertyDecl::new(x.vm.space.names.intern("ValueResolver"), PropKind::Int),
+                PropertyDecl::new(x.vm.space.names.intern("bEvaluateOnRuleEngine"), PropKind::Bool),
+            ],
+        )
+        .unwrap();
+    let bad_def = x.vm.space.alloc(bad_def_cls, "BadTimedFlag", None, Origin::Runtime).unwrap();
+    let eval_bad = x.evaluator(&[(2, Some(bad_def))], 0);
+    let before2 = x.vm.space.heap.committed_writes();
+    let err2 = x.eval(eval_bad, Some(mind)).unwrap_err();
+    assert!(
+        matches!(err2, VmError::Script { ref message, .. } if message.contains("ValueResolver")),
+        "expected Script error on non-object ValueResolver, got {err2:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before2);
+
+    // 3. Fixed-array TimeSeconds[2] on FlagEvalConditional must fail with VmError::Script (not swallowed to None).
+    let bad_cond_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Toy.BadTimeSecondsCond",
+            None,
+            vec![
+                PropertyDecl::new(x.vm.space.names.intern("FlagEvalType"), PropKind::Byte { enum_: None }),
+                PropertyDecl::new(x.vm.space.names.intern("FlagDefinition"), PropKind::Object { class: obj_cls }),
+                PropertyDecl::new(x.vm.space.names.intern("TimeSeconds"), PropKind::Float).with_array_dim(2),
+            ],
+        )
+        .unwrap();
+    let bad_cond = x.vm.space.classes.zero_value(&PropKind::Struct(bad_cond_sid));
+    let eval_ts = x.obj("GearboxFramework.FlagExpressionEvaluator", "BadTsEval");
+    let eval_cls = x.vm.space.heap.get(eval_ts).unwrap().class;
+    let p_chain = x.vm.space.prop(eval_cls, "FlagChain").unwrap();
+    *x.vm.space.slot_mut(eval_ts, ow_object::ids::PropAddr::scalar(p_chain)).unwrap() = Value::array(vec![bad_cond]);
+    let before3 = x.vm.space.heap.committed_writes();
+    let err3 = x.eval(eval_ts, Some(mind)).unwrap_err();
+    assert!(
+        matches!(err3, VmError::Script { ref message, .. } if message.contains("TimeSeconds")),
+        "expected Script error on fixed-array TimeSeconds, got {err3:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before3);
+}
