@@ -1398,10 +1398,18 @@ fn plan_condition(
 pub(super) fn plan(vm: &Vm, consumer: ObjRef, definition: ObjRef) -> Result<Vec<Planned>, VmError> {
     let class = vm.space.heap.get(definition)?.class;
     let sequences = match vm.space.prop(class, "BehaviorSequences") {
-        Some(p) => match vm.space.read(definition, PropAddr::scalar(p))? {
-            Value::Array(items) => items.as_ref().clone(),
-            _ => Vec::new(),
-        },
+        Some(p) => {
+            if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+                return Err(script(format!(
+                    "{}.BehaviorSequences is not a scalar property (array_dim != 1)",
+                    provider::class_path_of(vm, definition).unwrap_or_default()
+                )));
+            }
+            match vm.space.read(definition, PropAddr::scalar(p))? {
+                Value::Array(items) => items.as_ref().clone(),
+                _ => Vec::new(),
+            }
+        }
         None => Vec::new(),
     };
     let mut out = Vec::new();
@@ -1643,4 +1651,44 @@ fn reevaluate_conditions_inner(vm: &mut Vm, mission: &str, mutated: &mut bool) -
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod array_dim_tests {
+    use super::*;
+    use ow_attr::AttributeSystem;
+    use ow_core::ParityMode;
+    use ow_defs::DefStore;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_object::layout::PropertyDecl;
+    use std::rc::Rc;
+
+    #[test]
+    fn plan_rejects_static_array_behavior_sequences_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut seq_decl = PropertyDecl::new(
+            space.names.intern("BehaviorSequences"),
+            PropKind::Array(Box::new(PropKind::Int)),
+        );
+        seq_decl.array_dim = 2;
+        let bad_def_cls = space
+            .classes
+            .define("Test.StaticBehaviorProviderDef", Some(obj_cls), vec![seq_decl])
+            .unwrap();
+        let consumer = space.alloc(obj_cls, "Consumer", None, Origin::Runtime).unwrap();
+        let def = space.alloc(bad_def_cls, "BadDef", None, Origin::Runtime).unwrap();
+        let vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let before = vm.space.heap.committed_writes();
+        match plan(&vm, consumer, def) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("BehaviorSequences"), "{message}"),
+            other => panic!("expected VmError::Script for static-array BehaviorSequences, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
 }
