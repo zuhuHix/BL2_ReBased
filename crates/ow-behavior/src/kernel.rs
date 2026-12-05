@@ -351,7 +351,43 @@ impl std::fmt::Debug for Provider {
     }
 }
 
+/// Snapshot of a [`Provider`]'s mutable event/variable/queue state for partial-write detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderStateSnapshot {
+    enabled: Vec<bool>,
+    events: Vec<Vec<(i32, u64)>>,
+    variables: Vec<Vec<(Option<ObjRef>, String)>>,
+    waiting: usize,
+    work: usize,
+    trace: usize,
+}
+
 impl Provider {
+    /// Captures a snapshot of mutable provider event/variable/queue state for partial-write detection.
+    pub fn state_snapshot(&self) -> ProviderStateSnapshot {
+        ProviderStateSnapshot {
+            enabled: self.enabled.clone(),
+            events: self
+                .events
+                .iter()
+                .map(|seq| {
+                    seq.iter()
+                        .map(|e| (e.trigger_count, f64::from(e.last_trigger_time).to_bits()))
+                        .collect()
+                })
+                .collect(),
+            variables: self
+                .data
+                .sequences
+                .iter()
+                .map(|s| s.variables.iter().map(|v| (v.live, v.object.clone())).collect())
+                .collect(),
+            waiting: self.waiting.len(),
+            work: self.work.len(),
+            trace: self.trace.len(),
+        }
+    }
+
     /// Decodes `definition` ([`provider::decode`]) and starts the kernel over it: each sequence enabled as its
     /// `bEnabledOnSpawn` says, time 0, nothing waiting.
     pub fn new(vm: &mut Vm, definition: ObjRef) -> Result<Self, BehaviorError> {
@@ -1121,6 +1157,112 @@ impl Provider {
             for s in 0..p.data.sequences.len() {
                 if p.enabled[s] {
                     p.fire_in(vm, s, event, outputs, link_id, payload)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether event entry `e` of sequence `s` has an outgoing link matching `link_id` (`-1` matches any entry).
+    fn event_has_link(&self, s: usize, e: usize, link_id: i32) -> bool {
+        if link_id == -1 {
+            return true;
+        }
+        let entry = &self.data.sequences[s].events[e];
+        self.data.sequences[s].links[entry.start..entry.start + entry.length]
+            .iter()
+            .any(|l| l.id == link_id)
+    }
+
+    /// Write-free payload preflight restricted to event entries matching both `event` and `link_id` (enabled or
+    /// disabled sequences, open or closed entries), so an unsupported variable target on an unrelated output link does
+    /// not refuse this call (PR #881 r1 finding 1).
+    pub fn check_payload_for_link(
+        &self,
+        event: &str,
+        link_id: i32,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        for (s, sequence) in self.data.sequences.iter().enumerate() {
+            for (e, entry) in sequence.events.iter().enumerate() {
+                if !entry.name.eq_ignore_ascii_case(event) || !self.event_has_link(s, e, link_id) {
+                    continue;
+                }
+                for link in entry.variables.iter().filter(|l| l.link_type == "BVARLINK_Output") {
+                    let Some(element) = usize::try_from(link.connection).ok().and_then(|c| payload.get(c)) else {
+                        continue;
+                    };
+                    for &v in &link.variables {
+                        payload_binding(&element.var_type, &sequence.variables[v].var_type)
+                            .map_err(|n| BehaviorError::Vm(n.into()))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Provider::fire_event_with`], but selects only open event entries matching both `event` and `link_id`
+    /// BEFORE incrementing trigger counts or binding output variables, and pre-resolves all `BVAR_Object` payload
+    /// paths before any kernel mutation (PR #881 r1 finding 1). Call [`Provider::check_payload_for_link`] first.
+    pub fn fire_event_for_link(
+        &mut self,
+        vm: &mut Vm,
+        event: &str,
+        link_id: i32,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        // Pre-resolve every BVAR_Object payload path before touching trigger counts or sequence variables.
+        let mut resolved_paths: Vec<String> = Vec::with_capacity(payload.len());
+        for element in payload {
+            let path = match element.object {
+                Some(o) if element.var_type == "BVAR_Object" => stock_path(vm, o)?,
+                _ => String::new(),
+            };
+            resolved_paths.push(path);
+        }
+        self.call(vm, |p, vm| {
+            for s in 0..p.data.sequences.len() {
+                if !p.enabled[s] {
+                    continue;
+                }
+                for e in 0..p.data.sequences[s].events.len() {
+                    if !p.event_open(s, e, event) || !p.event_has_link(s, e, link_id) {
+                        continue;
+                    }
+                    let entry = &p.data.sequences[s].events[e];
+                    let state = p.events[s][e];
+                    p.events[s][e] = EventState {
+                        trigger_count: state.trigger_count.saturating_add(1),
+                        last_trigger_time: p.now,
+                    };
+                    let links: Vec<VariableLink> = entry.variables.clone();
+                    let (start, length) = (entry.start, entry.length);
+                    for link in links.iter().filter(|l| l.link_type == "BVARLINK_Output") {
+                        let Some(conn) = usize::try_from(link.connection).ok() else {
+                            continue;
+                        };
+                        let Some(element) = payload.get(conn) else {
+                            continue;
+                        };
+                        let path = &resolved_paths[conn];
+                        for &v in &link.variables {
+                            let var_type = p.data.sequences[s].variables[v].var_type.clone();
+                            let binds = payload_binding(&element.var_type, &var_type)
+                                .map_err(|n| BehaviorError::Vm(n.after_partial_writes().into()))?;
+                            if binds {
+                                let variable = &mut p.data.sequences[s].variables[v];
+                                variable.live = element.object;
+                                variable.object = path.clone();
+                            }
+                        }
+                    }
+                    for i in start..start + length {
+                        let link = p.data.sequences[s].links[i];
+                        if link_id == -1 || link.id == link_id {
+                            p.start(vm, s, link.behavior, link.delay, event)?;
+                        }
+                    }
                 }
             }
             Ok(())
