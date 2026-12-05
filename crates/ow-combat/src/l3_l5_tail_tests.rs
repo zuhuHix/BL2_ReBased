@@ -925,6 +925,23 @@ fn notify_actor_died_unregisters_targetable_and_refuses_population_master_or_all
         .call(fn_gbx, Some(gbx), vec![Value::Object(Some(target_b)), Value::Bool(true)])
         .unwrap_err();
     assert!(matches!(e_pop, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{e_pop:?}");
+
+    // Residency-only-on-dereference: unloaded TheTargetableList must NOT refuse when TheActor is None or non-ITargetable.
+    f.set(gbx, "ThePopulationMaster", Value::Object(None));
+    let cold_tlist = f.vm.instantiate(f.targetable_list_cls, "ColdTList").unwrap();
+    f.vm.space.heap.get_mut(cold_tlist).unwrap().slots.clear();
+    f.set(gbx, "TheTargetableList", Value::Object(Some(cold_tlist)));
+    let non_targetable = f.vm.instantiate(f.actor_cls, "PlainActor").unwrap();
+    let w_cold = f.vm.space.heap.committed_writes();
+    f.vm.call(fn_eng, Some(gbx), vec![Value::Object(None), Value::Bool(false)]).unwrap();
+    f.vm.call(fn_eng, Some(gbx), vec![Value::Object(Some(non_targetable)), Value::Bool(false)]).unwrap();
+    assert_eq!(f.vm.space.heap.committed_writes(), w_cold);
+    // Resident ITargetable with unloaded TheTargetableList DOES dereference TheTargetableList -> NotRead.
+    let e_cold = f
+        .vm
+        .call(fn_eng, Some(gbx), vec![Value::Object(Some(target_b)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(e_cold, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{e_cold:?}");
 }
 
 #[test]

@@ -1071,6 +1071,10 @@ fn dispatch_ai_provider_event(
     let owner = kernel_natives::owner_of(c.vm, pid)?;
     match owner {
         Some(kernel_natives::Owner::Kernel) => {
+            let registered = kernel_natives::provider_paths(c.vm, pid)?.unwrap_or_default();
+            if registered.is_empty() {
+                return Ok(Value::None);
+            }
             // Collect candidate provider paths declared on this AIDefinition (BehaviorProviderDefinition /
             // AIBehaviorProviderDefinition, plus `me` itself if registered directly).
             let mut candidate_paths: Vec<String> = Vec::new();
@@ -1093,7 +1097,6 @@ fn dispatch_ai_provider_event(
                 candidate_paths.push(sp);
             }
 
-            let registered = kernel_natives::provider_paths(c.vm, pid)?.unwrap_or_default();
             let matched_paths: Vec<String> = registered
                 .into_iter()
                 .filter(|rp| candidate_paths.iter().any(|cp| cp.eq_ignore_ascii_case(rp)))
@@ -1211,11 +1214,21 @@ fn notify_actor_died(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
 
-    // GearboxEngineGlobals layer: TheTargetableList.
+    // GearboxEngineGlobals layer: TheTargetableList (residency-only-on-dereference: do not dereference
+    // TheTargetableList when TheActor is None or confirmed non-ITargetable).
     let (_, tlist_opt) = read_obj(c.vm, me, "TheTargetableList", WHAT)?;
     let Some(tlist) = tlist_opt else {
         return Ok(Value::None);
     };
+    let Some(actor) = actor_opt else {
+        return Ok(Value::None);
+    };
+    require_resident(c.vm, actor, "TheActor", WHAT)?;
+    let is_targetable = implements_read_only_by_path(c.vm, actor, ITARGETABLE_CLASS)?;
+    if is_targetable == Some(false) {
+        return Ok(Value::None);
+    }
+
     require_resident(c.vm, tlist, "TheTargetableList", WHAT)?;
 
     let (p_full, full_kind) = scalar_prop(c.vm, tlist, "FullTargetableList", WHAT)?;
@@ -1250,12 +1263,7 @@ fn notify_actor_died(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         false
     };
 
-    let Some(actor) = actor_opt else {
-        return Ok(Value::None);
-    };
-    require_resident(c.vm, actor, "TheActor", WHAT)?;
-
-    match implements_read_only_by_path(c.vm, actor, ITARGETABLE_CLASS)? {
+    match is_targetable {
         Some(false) => return Ok(Value::None),
         None if entries.is_empty() && !allegiance_map_non_empty => return Ok(Value::None),
         None => {

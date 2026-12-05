@@ -1055,7 +1055,11 @@ fn get_action_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     let class = c.vm.space.heap.get(this)?.class;
     let Some(p_idx) = c.vm.space.prop(class, "FirstSkillTypeIndex") else {
-        return Ok(Value::Object(None));
+        return Err(NotYet::not_read(
+            "GetActionSkill: reflected Skills is populated on an uninitialized PlayerSkillTree without FirstSkillTypeIndex",
+            RECORD_UNINIT,
+        )
+        .into());
     };
     let idx = match c.vm.space.read(this, PropAddr::element(p_idx, 1))? {
         Value::Int(i) => *i,
@@ -1111,15 +1115,15 @@ pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
         return Ok(());
     }
     install(vm)?;
-    if let Ok(id) = vm.find_function(ALL_SKILLS_OF_TYPE)
-        && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
-    {
-        vm.register_iterator(&key, Rc::new(all_skills_of_type_iter))?;
-    }
-    if let Ok(id) = vm.find_function(ALL_SKILLS)
-        && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
-    {
-        vm.register_iterator(&key, Rc::new(all_skills_iter))?;
+    for (path, handler) in [
+        (ALL_SKILLS_OF_TYPE, all_skills_of_type_iter as fn(&mut NativeCall<'_>) -> Result<IteratorResult, VmError>),
+        (ALL_SKILLS, all_skills_iter as fn(&mut NativeCall<'_>) -> Result<IteratorResult, VmError>),
+    ] {
+        if let Some(id) = vm.find_function_if_any(path)?
+            && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
+        {
+            vm.register_iterator(&key, Rc::new(handler))?;
+        }
     }
     bind(vm, HAS_TRAINED_OF_TYPE, Rc::new(has_trained_of_type_native))?;
     bind(vm, GET_ACTION_SKILL, Rc::new(get_action_skill_native))?;
