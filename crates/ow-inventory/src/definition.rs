@@ -338,16 +338,19 @@ pub const READ_ITEM_CLASSES: [&str; 9] = [
     "WillowGame.WillowUsableCustomizationItem",
 ];
 
-/// The exact base, which answers None (section 3, step 3).
+/// The exact base classes that answer None (NATIVE_INVENTORY_DEFINITION.md section 3 step 3;
+/// NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2: `Engine.Weapon` inherits `Engine.WillowInventory`'s rule, completing
+/// all 15 `WillowInventory` classes in the nine cooked code packages; UNVERIFIED).
 pub const INVENTORY_BASE: &str = "Engine.WillowInventory";
+pub const WEAPON_BASE: &str = "Engine.Weapon";
 
 fn definition_not_read(what: String) -> VmError {
     NotYet::not_read(what, DEFINITION_RECORD).into()
 }
 
-/// `GetInventoryDefinition()`'s answer for the inventory `me` (NATIVE_INVENTORY_DEFINITION.md section 3): the field
-/// is chosen by `me`'s exact class, never by which field is set, and is answered as stored. It reads nothing else and
-/// writes nothing.
+/// `GetInventoryDefinition()`'s answer for the inventory `me` (NATIVE_INVENTORY_DEFINITION.md section 3;
+/// NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2): the field is chosen by `me`'s exact class, never by which field is
+/// set, and is answered as stored. It reads nothing else and writes nothing.
 pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, VmError> {
     const NATIVE: &str = "GetInventoryDefinition";
     let class = vm.space.heap.get(me)?.class;
@@ -359,12 +362,12 @@ pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, Vm
         "WeaponTypeDefinition"
     } else if is(&READ_ITEM_CLASSES) {
         "ItemDefinition"
-    } else if is(&[INVENTORY_BASE]) {
+    } else if is(&[INVENTORY_BASE, WEAPON_BASE]) {
         // Step 3: None, with no diagnostic (the game's log line changes no state script can see).
         return Ok(None);
     } else {
-        // Step 4: a plain Engine.Weapon, a subclass outside the two trees, or a descendant beyond the thirteen read
-        // classes; its engine rule was not read.
+        // Step 4: a subclass outside the two trees or a descendant beyond the 15 read classes; its engine rule was
+        // not read.
         let path = classes.layout(class).path().as_str().to_string();
         return Err(definition_not_read(format!(
             "{NATIVE} on a {path}: a class whose engine rule was not read"

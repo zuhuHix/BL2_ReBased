@@ -47,6 +47,8 @@ use crate::equip::{bad, object_of, read};
 
 /// The record of the rules.
 pub const RECORD: &str = "NATIVE_LINK67_KEY_AND_LOOK.md";
+/// The record of the closed pickup-cost and golden-key gaps (decision 2026-12-05-24, UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "NATIVE_INVENTORY_PICKUP_GAPS.md";
 /// The native keys.
 pub const CAN_AFFORD: &str = "WillowPlayerController.CanAffordToPickUpPickupable(interface)";
 pub const PAY_FOR: &str = "WillowPlayerController.PayForPickupable(interface)";
@@ -63,6 +65,13 @@ pub const INFO_NOT_LOADED: &str = "a replication info the store has not loaded (
 pub const GOLDEN_KEYS: u8 = 3;
 /// The replication info class the cast asks for.
 pub const REPLICATION_INFO: &str = "WillowGame.WillowPlayerReplicationInfo";
+/// The pickupable classes whose `IPickupable` cost virtual was read (NATIVE_INVENTORY_PICKUP_GAPS.md section 3.1).
+pub const DROPPED_PICKUP: &str = "Engine.DroppedPickup";
+pub const WILLOW_PICKUP: &str = "WillowGame.WillowPickup";
+pub const LOCAL_PLAYER: &str = "Engine.LocalPlayer";
+/// The cooked `GetProfileSettings` function path whose body returns `CachedProfileSettings`
+/// (NATIVE_INVENTORY_PICKUP_GAPS.md section 3.2-3.3, UNVERIFIED).
+pub const GEARBOX_GET_PROFILE_SETTINGS: &str = "GearboxFramework.GearboxPlayerController.GetProfileSettings";
 
 /// The pickupable's cost, as its fields hold it (by fit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +84,9 @@ fn unloaded(vm: &Vm, o: ObjRef) -> bool {
     ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
 }
 
-/// Steps 1 to 4 for the native `name`: `Ok(None)` for no pickupable or no cost.
+/// Steps 1 to 4 for the native `name`: `Ok(None)` for no pickupable, exact `Engine.DroppedPickup` (whose `IPickupable`
+/// cost virtual returns `false` unconditionally), or a `WillowPickup` with `bCostsToPickUp == false`
+/// (NATIVE_INVENTORY_PICKUP_GAPS.md section 3.1, UNVERIFIED).
 fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cost>, VmError> {
     let Some(p) = pickupable else {
         return Ok(None);
@@ -84,6 +95,15 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
         return Err(NotYet::not_read(format!("{name}: {PICKUPABLE_NOT_LOADED}"), RECORD).into());
     }
     let class = vm.space.heap.get(p)?.class;
+    // Exact `Engine.DroppedPickup`: its `IPickupable` cost virtual returns `false` unconditionally (no cost).
+    if vm.space.classes.by_path(DROPPED_PICKUP) == Some(class) {
+        return Ok(None);
+    }
+    let is_willow = vm.space.classes.by_path(WILLOW_PICKUP).is_some_and(|w| vm.space.classes.is_child_of(class, w));
+    if !is_willow {
+        let path = ow_attr::eval::class_path(&vm.space, p);
+        return Err(NotYet::not_read(format!("{name}: {COST_QUERY} {path}"), RECORD).into());
+    }
     let declared = |name: &str, ok: fn(&PropKind) -> bool| {
         vm.space.prop(class, name).and_then(|id| vm.space.classes.decl(id)).is_some_and(|d| ok(&d.kind))
     };
@@ -159,6 +179,95 @@ fn pickupable_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmEr
     object_of(c.arg(0)?, what)
 }
 
+/// `PlayerController.IsLocalController` read-only check (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 3.2-3.3,
+/// UNVERIFIED): `true` if `WorldInfo.NetMode == 0` (`NM_Standalone`), otherwise `true` iff `Player` is a resident
+/// `Engine.LocalPlayer` (or subclass).
+fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, VmError> {
+    let info = match read(vm, controller, "WorldInfo")? {
+        Some(v) => object_of(&v, "WorldInfo")?,
+        None => return Err(bad(what, "the controller declares no WorldInfo")),
+    };
+    let Some(info) = info else {
+        return Err(bad(what, "WorldInfo is None (IsLocalController dereferences WorldInfo)"));
+    };
+    if unloaded(vm, info) {
+        return Err(NotYet::not_read(
+            format!("{CAN_AFFORD_NAME}: WorldInfo not loaded (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let net_mode = match read(vm, info, "NetMode")? {
+        Some(Value::Byte(b)) => b,
+        other => return Err(bad(what, format!("WorldInfo.NetMode holds {other:?}, not a byte"))),
+    };
+    if net_mode == 0 {
+        return Ok(true);
+    }
+    let Some(player) = read(vm, controller, "Player")?.map(|v| object_of(&v, "Player")).transpose()?.flatten() else {
+        return Ok(false);
+    };
+    if unloaded(vm, player) {
+        return Err(NotYet::not_read(
+            format!("{CAN_AFFORD_NAME}: Player not loaded (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let pclass = vm.space.heap.get(player)?.class;
+    Ok(vm.space.classes.by_path(LOCAL_PLAYER).is_some_and(|lp| vm.space.classes.is_child_of(pclass, lp)))
+}
+
+/// Golden-key affordability (`CurrencyType == 3`, `NATIVE_INVENTORY_PICKUP_GAPS.md` section 3.2-3.3, UNVERIFIED):
+/// - non-local controller: compares `cost_amount <= RemoteNumGoldenKeysAvailable`;
+/// - local controller: resolves `GetProfileSettings` without loading; when it is `GearboxPlayerController.GetProfileSettings`
+///   and `CachedProfileSettings == None`, available keys is `0` (`cost_amount <= 0`). Otherwise retains
+///   [`GOLDEN_KEY_COUNT`] (`NotRead`) until binary profile setting `162` (`WPS_GoldenKeysEarned`) is ported.
+fn can_afford_golden_keys(vm: &Vm, controller: ObjRef, cost_amount: i32, what: &str) -> Result<bool, VmError> {
+    if !is_local_controller(vm, controller, what)? {
+        let available = match read(vm, controller, "RemoteNumGoldenKeysAvailable")? {
+            Some(Value::Int(i)) => i,
+            other => return Err(bad(what, format!("RemoteNumGoldenKeysAvailable holds {other:?}, not an int"))),
+        };
+        return Ok(cost_amount <= available);
+    }
+    let (class, state) = {
+        let x = vm.space.heap.get(controller)?;
+        (x.class, x.state)
+    };
+    let Some(found) = vm.find_loaded_method(class, "GetProfileSettings", state) else {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: GetProfileSettings on {}, whose class code is not loaded (a class load is a write)",
+                ow_attr::eval::class_path(&vm.space, controller)
+            ),
+            RECORD_GAPS,
+        )
+        .into());
+    };
+    let Some(f) = found else {
+        return Err(NotYet::not_read(GOLDEN_KEY_COUNT, RECORD).into());
+    };
+    let is_gearbox = vm
+        .function(f)
+        .is_some_and(|d| d.path.as_str().eq_ignore_ascii_case(GEARBOX_GET_PROFILE_SETTINGS));
+    if !is_gearbox {
+        return Err(NotYet::not_read(
+            format!("{CAN_AFFORD_NAME}: GetProfileSettings override not read"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let cached = match read(vm, controller, "CachedProfileSettings")? {
+        Some(v) => object_of(&v, "CachedProfileSettings")?,
+        None => return Err(bad(what, "the controller declares no CachedProfileSettings")),
+    };
+    if cached.is_none() {
+        return Ok(cost_amount <= 0);
+    }
+    Err(NotYet::not_read(GOLDEN_KEY_COUNT, RECORD).into())
+}
+
 /// `CanAffordToPickUpPickupable(Pickupable)` (module documentation).
 fn can_afford(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.CanAffordToPickUpPickupable";
@@ -168,7 +277,7 @@ fn can_afford(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Bool(true));
     };
     if cost.currency == GOLDEN_KEYS {
-        return Err(NotYet::not_read(GOLDEN_KEY_COUNT, RECORD).into());
+        return Ok(Value::Bool(can_afford_golden_keys(c.vm, controller, cost.amount, WHAT)?));
     }
     let Some(info) = replication_info(c.vm, controller, CAN_AFFORD_NAME)? else {
         return Ok(Value::Bool(true));

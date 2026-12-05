@@ -34,18 +34,38 @@ fn engine() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let object = t.class("Object", 0);
     let actor = t.class("Actor", object);
+    let world_info = t.class("WorldInfo", actor);
+    t.prop("Byte", world_info, "NetMode", 0, 0);
+    t.prop("Object", actor, "WorldInfo", 0, world_info);
+    let player = t.class("Player", object);
+    t.class("LocalPlayer", player);
     t.class("IPickupable", object);
     let info = t.class("PlayerReplicationInfo", actor);
     let controller = t.class("Controller", actor);
     t.prop("Object", controller, "PlayerReplicationInfo", 0, info);
+    let pc = t.class("PlayerController", controller);
+    t.prop("Object", pc, "Player", 0, player);
     t.class("DroppedPickup", actor);
+    t.class("ToyOtherPickupable", actor);
+    t.build()
+}
+
+fn gearbox_framework() -> Vec<u8> {
+    let mut t = ScriptToy::with_imports(&IMPORTS);
+    let engine = t.p.add_import("Core", "Package", 0, "Engine");
+    let object = t.p.add_import("Core", "Class", engine, "Object");
+    let pc = t.p.add_import("Core", "Class", engine, "PlayerController");
+    let gpc = t.class("GearboxPlayerController", pc);
+    t.prop("Object", gpc, "CachedProfileSettings", 0, object);
+    native(&mut t, gpc, "GetProfileSettings", &[], Some(("Object", object)));
     t.build()
 }
 
 fn willow_game() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
-    let controller = t.p.add_import("Core", "Class", engine, "Controller");
+    let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let gpc = t.p.add_import("Core", "Class", gbx, "GearboxPlayerController");
     let info = t.p.add_import("Core", "Class", engine, "PlayerReplicationInfo");
     let dropped = t.p.add_import("Core", "Class", engine, "DroppedPickup");
     let pickupable = t.p.add_import("Core", "Class", engine, "IPickupable");
@@ -53,7 +73,8 @@ fn willow_game() -> Vec<u8> {
     t.prop("Bool", pickup, "bCostsToPickUp", 0, 0);
     t.prop("Byte", pickup, "CostsToPickUpType", 0, 0);
     t.prop("Int", pickup, "CostsToPickUpAmount", 0, 0);
-    let pc = t.class("WillowPlayerController", controller);
+    let pc = t.class("WillowPlayerController", gpc);
+    t.prop("Int", pc, "RemoteNumGoldenKeysAvailable", 0, 0);
     let arg = Param { type_ref: pickupable, ..Param::new("Interface", "Pickupable") };
     native(&mut t, pc, "CanAffordToPickUpPickupable", std::slice::from_ref(&arg), Some(("Bool", 0)));
     native(&mut t, pc, "PayForPickupable", &[arg], None);
@@ -97,21 +118,32 @@ fn fx_in(mode: ParityMode) -> Fx {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let (e, w) = (engine(), willow_game());
+    let (e, g, w) = (engine(), gearbox_framework(), willow_game());
     let defs = DefStore::from_synthetic(
         &dir,
-        &[("Engine.upk", e.as_slice()), ("WillowGame.upk", w.as_slice())],
+        &[
+            ("Engine.upk", e.as_slice()),
+            ("GearboxFramework.upk", g.as_slice()),
+            ("WillowGame.upk", w.as_slice()),
+        ],
         IdentityPolicy::FirstInScanOrder,
         mode,
     )
     .unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode)
         .with_stub_policy(StubPolicy::refuse_all());
-    for c in ["WillowGame.WillowPlayerController", "WillowGame.WillowPlayerReplicationInfo", "WillowGame.WillowPickup"] {
+    for c in [
+        "WillowGame.WillowPlayerController",
+        "WillowGame.WillowPlayerReplicationInfo",
+        "WillowGame.WillowPickup",
+        "Engine.WorldInfo",
+        "Engine.LocalPlayer",
+        "Engine.DroppedPickup",
+        "Engine.ToyOtherPickupable",
+        "Engine.PlayerReplicationInfo",
+    ] {
         vm.find_class(c).unwrap();
     }
-    vm.find_class("Engine.DroppedPickup").unwrap();
-    vm.find_class("Engine.PlayerReplicationInfo").unwrap();
     crate::pickup::register(&mut vm).unwrap();
     // Toy stand-ins for the bound currency natives (ow-combat's in the slice) and the controller's event, counting.
     let (keys_spent, currency_calls) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
@@ -195,9 +227,12 @@ impl Fx {
         self.vm.space.read(info, PropAddr::scalar(p)).unwrap().clone()
     }
 
-    /// A controller whose replication info is a `WillowPlayerReplicationInfo` holding `money`.
+    /// A controller whose replication info is a `WillowPlayerReplicationInfo` holding `money`, in a standalone world.
     fn controller(&mut self, money: i32) -> (ObjRef, ObjRef) {
         let pc = self.obj("WillowGame.WillowPlayerController");
+        let wi = self.obj("Engine.WorldInfo");
+        self.set(wi, "NetMode", Value::Byte(0));
+        self.set(pc, "WorldInfo", Value::Object(Some(wi)));
         let info = self.obj("WillowGame.WillowPlayerReplicationInfo");
         self.set(info, "ToyMoney", Value::Int(money));
         self.set(pc, "PlayerReplicationInfo", Value::Object(Some(info)));
@@ -285,23 +320,52 @@ fn a_failed_cast_is_affordable() {
     assert_eq!(x.currency_calls.get(), 0);
 }
 
-/// Test 5: a golden-key cost (type 3) is the golden-key count's `NotRead`.
+/// Test 5: golden-key affordability (currency 3, NATIVE_INVENTORY_PICKUP_GAPS.md section 3.2-3.3, UNVERIFIED):
+/// - local standalone (`NetMode == 0`) with `CachedProfileSettings == None` -> 0 available (`amount <= 0`);
+/// - local standalone with `CachedProfileSettings != None` -> `GOLDEN_KEY_COUNT` (`NotRead`);
+/// - non-local (`NetMode != 0`, `Player == None`) -> `amount <= RemoteNumGoldenKeysAvailable`;
+/// - non-standalone (`NetMode != 0`) with `Player = Some(LocalPlayer)` -> treated as local.
 #[test]
-fn a_golden_key_cost_is_not_read() {
+fn golden_key_affordability_covers_local_none_profile_and_remote_keys() {
     let mut x = fx();
-    let p = x.pickup(Some((GOLDEN_KEYS, 1)));
+    let key1 = x.pickup(Some((GOLDEN_KEYS, 1)));
+    let key0 = x.pickup(Some((GOLDEN_KEYS, 0)));
+    let key2 = x.pickup(Some((GOLDEN_KEYS, 2)));
+    let key3 = x.pickup(Some((GOLDEN_KEYS, 3)));
     let (pc, _) = x.controller(100);
-    assert_eq!(not_read(x.afford(pc, Some(p))), GOLDEN_KEY_COUNT);
+    // Standalone (NetMode == 0), CachedProfileSettings == None -> 0 keys available.
+    assert_eq!(x.afford(pc, Some(key1)).unwrap(), Value::Bool(false));
+    assert_eq!(x.afford(pc, Some(key0)).unwrap(), Value::Bool(true));
+    // Non-None CachedProfileSettings -> GOLDEN_KEY_COUNT (NotRead) until profile setting 162 is ported.
+    let profile = x.obj("Engine.Object");
+    x.set(pc, "CachedProfileSettings", Value::Object(Some(profile)));
+    assert_eq!(not_read(x.afford(pc, Some(key1))), GOLDEN_KEY_COUNT);
+    // Non-local controller (NetMode == 1, Player == None) reads RemoteNumGoldenKeysAvailable.
+    let wi = x.obj("Engine.WorldInfo");
+    x.set(wi, "NetMode", Value::Byte(1));
+    x.set(pc, "WorldInfo", Value::Object(Some(wi)));
+    x.set(pc, "RemoteNumGoldenKeysAvailable", Value::Int(2));
+    assert_eq!(x.afford(pc, Some(key2)).unwrap(), Value::Bool(true));
+    assert_eq!(x.afford(pc, Some(key3)).unwrap(), Value::Bool(false));
+    // Non-standalone with LocalPlayer is local again -> CachedProfileSettings == None gives 0.
+    let lp = x.obj("Engine.LocalPlayer");
+    x.set(pc, "Player", Value::Object(Some(lp)));
+    x.set(pc, "CachedProfileSettings", Value::Object(None));
+    assert_eq!(x.afford(pc, Some(key1)).unwrap(), Value::Bool(false));
+    assert_eq!(x.afford(pc, Some(key0)).unwrap(), Value::Bool(true));
 }
 
-/// Test 6: a pickupable class that declares no cost fields is the cost query's `NotRead`, naming it; a lazy pickupable
-/// is the not-loaded `NotRead`; a lazy replication info is its not-loaded `NotRead`, before the class test.
+/// Test 6: exact `Engine.DroppedPickup` has no cost (`CanAfford` true); an unknown pickupable class outside
+/// `Engine.DroppedPickup` / `WillowPickup` is the cost query's `NotRead`, naming it; a lazy pickupable and a lazy
+/// replication info are their not-loaded `NotRead`s, before the class test.
 #[test]
 fn an_unread_class_and_lazy_objects_are_not_read() {
     let mut x = fx();
     let (pc, _) = x.controller(5);
     let dropped = x.obj("Engine.DroppedPickup");
-    assert_eq!(not_read(x.afford(pc, Some(dropped))), format!("{CAN_AFFORD_NAME}: {COST_QUERY} Engine.DroppedPickup"));
+    assert_eq!(x.afford(pc, Some(dropped)).unwrap(), Value::Bool(true));
+    let other = x.obj("Engine.ToyOtherPickupable");
+    assert_eq!(not_read(x.afford(pc, Some(other))), format!("{CAN_AFFORD_NAME}: {COST_QUERY} Engine.ToyOtherPickupable"));
     let class = x.vm.find_class("WillowGame.WillowPickup").unwrap();
     let lazy = x.vm.space.alloc_stand_in(class, "LazyPickup", Origin::Default { class }).unwrap();
     assert_eq!(not_read(x.afford(pc, Some(lazy))), format!("{CAN_AFFORD_NAME}: {PICKUPABLE_NOT_LOADED}"));
@@ -348,8 +412,9 @@ fn reference_binds_nothing() {
     }
 }
 
-/// Review of #774, LOW: `PayForPickupable`'s shared refusals name it: a lazy pickupable, an unread cost class and a
-/// lazy replication info. Nothing is written.
+/// Review of #774, LOW: `PayForPickupable` is a no-op on exact `Engine.DroppedPickup` (NATIVE_INVENTORY_PICKUP_GAPS.md
+/// section 3.1, UNVERIFIED); its shared refusals name it for a lazy pickupable, an unread cost class, and a lazy
+/// replication info. Nothing is written.
 #[test]
 fn pay_for_pickupable_s_refusals_name_it() {
     let mut x = fx();
@@ -357,12 +422,15 @@ fn pay_for_pickupable_s_refusals_name_it() {
     let class = x.vm.find_class("WillowGame.WillowPickup").unwrap();
     let lazy = x.vm.space.alloc_stand_in(class, "LazyPickup", Origin::Default { class }).unwrap();
     let dropped = x.obj("Engine.DroppedPickup");
+    let other = x.obj("Engine.ToyOtherPickupable");
     let p = x.pickup(Some((0, 5)));
     let class = x.vm.find_class("WillowGame.WillowPlayerReplicationInfo").unwrap();
     let lazy_info = x.vm.space.alloc_stand_in(class, "LazyInfo", Origin::Default { class }).unwrap();
     let before = x.marks();
+    assert_eq!(x.pay(pc, Some(dropped)).unwrap(), Value::None);
+    assert_eq!(x.marks(), before, "DroppedPickup is a no-op");
     assert_eq!(not_read(x.pay(pc, Some(lazy))), format!("{PAY_FOR_NAME}: {PICKUPABLE_NOT_LOADED}"));
-    assert_eq!(not_read(x.pay(pc, Some(dropped))), format!("{PAY_FOR_NAME}: {COST_QUERY} Engine.DroppedPickup"));
+    assert_eq!(not_read(x.pay(pc, Some(other))), format!("{PAY_FOR_NAME}: {COST_QUERY} Engine.ToyOtherPickupable"));
     assert_eq!(x.marks(), before, "nothing written");
     x.set(pc, "PlayerReplicationInfo", Value::Object(Some(lazy_info)));
     let before = x.marks();

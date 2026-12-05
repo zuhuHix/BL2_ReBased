@@ -308,22 +308,23 @@ fn script(r: Result<Value, VmError>) -> String {
     }
 }
 
-/// Test 1: no receiver and a non-vector argument are data errors; a receiver of another exact class, `Actor` or a
-/// `WillowPickup` subclass, is `NotRead` naming the class.
+/// Test 1: no receiver and a non-vector argument are data errors; a receiver outside `Engine.DroppedPickup` (`Actor`)
+/// is `NotRead` naming the class; a synthetic `WillowPickup` subclass inheriting the native declaration is accepted
+/// (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.4-1.5, UNVERIFIED).
 #[test]
 fn the_receiver_its_class_and_the_arguments() {
     let mut x = fx(Some(Sweep::Clear));
     let args = vec![x.vector_of("Vector", START), x.vector_of("Vector", END)];
     assert!(script(x.call_with(None, args)).contains("without a pickup"));
-    for class in ["Engine.Actor", "WillowGame.ToyPickupSubclass"] {
-        let other = make(&mut x.vm, class);
-        let what = not_read(x.trace(other, START, END));
-        assert_eq!(what, format!("{TOUCH_TRACE_OF} {class}"));
-    }
+    let other = make(&mut x.vm, "Engine.Actor");
+    let what = not_read(x.trace(other, START, END));
+    assert_eq!(what, format!("{TOUCH_TRACE_OF} Engine.Actor"));
     let p = x.pickup;
     let args = vec![x.vector_of("ToyNotVector", START), x.vector_of("Vector", END)];
     assert!(script(x.call_with(Some(p), args)).contains("not a Vector"));
     assert!(x.service.as_ref().unwrap().asked.borrow().is_empty(), "nothing asked of the service");
+    let sub = make(&mut x.vm, "WillowGame.ToyPickupSubclass");
+    assert_eq!(x.trace(sub, START, END).unwrap(), Value::Bool(true));
 }
 
 /// Test 2: an unloaded `WillowPickup` handle is `NotRead`, and stays unloaded.

@@ -86,10 +86,17 @@ use crate::equip::{bad, object_of, required};
 /// The record these natives follow.
 pub const RECORD: &str = "NATIVE_PICKUP.md";
 
+/// The record for the closed pickup gaps (decision 2026-12-05-24, UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "NATIVE_INVENTORY_PICKUP_GAPS.md";
+
 /// The record of the two pickup accessors (lane G12).
 pub const RECORD_EQUIP: &str = "NATIVE_INVENTORY_EQUIP.md";
-/// The `NotYet` of a pickup with no inventory (the note is silent).
+/// Kept for callers that name the former `NoInventory` text; `GetPickupableInventoryDefinition` now returns `None`
+/// when `Inventory == None` (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2, UNVERIFIED).
 pub const NO_INVENTORY: &str = "DroppedPickup.GetPickupableInventoryDefinition on a pickup with no Inventory";
+/// The `NotYet` of an unloaded inventory handle.
+pub const INVENTORY_UNLOADED: &str =
+    "DroppedPickup.GetPickupableInventoryDefinition on an inventory the store has not loaded (a load is a write)";
 /// The `NotYet` of an inventory whose class has no definition query (the note is silent).
 pub const NO_DEFINITION_QUERY: &str =
     "DroppedPickup.GetPickupableInventoryDefinition on an inventory whose class declares no GetInventoryDefinition";
@@ -98,6 +105,15 @@ pub const NO_NATIVE_DEFINITION_QUERY: &str = "DroppedPickup.GetPickupableInvento
      GetInventoryDefinition is not the native Engine.WillowInventory.GetInventoryDefinition (an override)";
 /// The native declaration the definition query must resolve to (the one path, from `crate::definition`).
 pub const NATIVE_DEFINITION_QUERY: &str = crate::definition::GET_INVENTORY_DEFINITION;
+/// The native declaration `TouchPickupTrace` must resolve to.
+pub const NATIVE_TOUCH_PICKUP_TRACE: &str = "Engine.DroppedPickup.TouchPickupTrace";
+/// Base classes for resident class-chain resolution (NATIVE_INVENTORY_PICKUP_GAPS.md sections 1.1-1.3).
+pub const ENGINE_PAWN: &str = "Engine.Pawn";
+pub const ENGINE_VEHICLE: &str = "Engine.Vehicle";
+pub const DROPPED_PICKUP: &str = "Engine.DroppedPickup";
+/// The `NotRead` for an unloaded pawn in `GetInventoryPawn`.
+pub const INVENTORY_PAWN_UNLOADED: &str =
+    "GetInventoryPawn: a pawn the store has not loaded (a load is a write)";
 
 /// The native keys [`register`] binds in Off.
 pub const GET_INVENTORY_PAWN: &str = "WillowPlayerController.GetInventoryPawn()";
@@ -168,13 +184,42 @@ fn vector_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<[f32; 3], VmEr
     Ok(out)
 }
 
+fn unloaded(vm: &Vm, o: ow_object::ids::ObjRef) -> bool {
+    ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
+}
+
 fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "DroppedPickup.TouchPickupTrace";
     // 1. The receiver.
     let pickup = c.this.ok_or_else(|| bad(WHAT, "called without a pickup"))?;
-    // 2. Its exact class, by the class table alone.
-    let class = c.vm.space.heap.get(pickup)?.class;
-    if !TOUCH_CLASSES.iter().any(|path| c.vm.space.classes.by_path(path) == Some(class)) {
+    // 2. Any class whose resident class chain reaches `Engine.DroppedPickup` and whose `TouchPickupTrace` resolves
+    //    in loaded code to the native declaration (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.4-1.5; UNVERIFIED).
+    let (class, state) = {
+        let x = c.vm.space.heap.get(pickup)?;
+        (x.class, x.state)
+    };
+    let is_dropped = c
+        .vm
+        .space
+        .classes
+        .by_path(DROPPED_PICKUP)
+        .is_some_and(|dp| c.vm.space.classes.is_child_of(class, dp));
+    if !is_dropped {
+        let path = ow_attr::eval::class_path(&c.vm.space, pickup);
+        return Err(NotYet::not_read(format!("{TOUCH_TRACE_OF} {path}"), RECORD_TOUCH).into());
+    }
+    let Some(found) = c.vm.find_loaded_method(class, "TouchPickupTrace", state) else {
+        let path = ow_attr::eval::class_path(&c.vm.space, pickup);
+        return Err(NotYet::not_read(
+            format!("{TOUCH_TRACE_OF} {path}: class code not loaded (a class load is a write)"),
+            RECORD_TOUCH,
+        )
+        .into());
+    };
+    let native_ok = found.and_then(|f| c.vm.function(f)).is_some_and(|d| {
+        d.native_key.is_some() && d.path.as_str().eq_ignore_ascii_case(NATIVE_TOUCH_PICKUP_TRACE)
+    });
+    if !native_ok {
         let path = ow_attr::eval::class_path(&c.vm.space, pickup);
         return Err(NotYet::not_read(format!("{TOUCH_TRACE_OF} {path}"), RECORD_TOUCH).into());
     }
@@ -188,35 +233,41 @@ fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Bool(ow_world::touch_trace::touch_line(c.vm, pickup, start, end)?))
 }
 
-/// `Pickupable_IsEnabled()` (module documentation): a `WillowPickup`'s `bPickupable`, read by name.
+/// `Pickupable_IsEnabled()` (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 5; NATIVE_INVENTORY_PICKUP_GAPS.md
+/// section 1.3; UNVERIFIED): `WillowPickup` (and subclasses) return `bPickupable`, exact `Engine.DroppedPickup`
+/// returns `true` unconditionally, and any other class remains `PICKUPABLE_OTHER` (`NotRead`).
 fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Pickupable_IsEnabled";
     let pickup = c.this.ok_or_else(|| bad(WHAT, "called without a pickup"))?;
     let class = c.vm.space.heap.get(pickup)?.class;
     let willow = c.vm.space.classes.by_path(WILLOW_PICKUP);
-    if !willow.is_some_and(|w| c.vm.space.classes.is_child_of(class, w)) {
-        let path = ow_attr::eval::class_path(&c.vm.space, pickup);
-        return Err(
-            NotYet::not_read(format!("{PICKUPABLE_OTHER} {path}: its own answer is not read"), RECORD_ENABLED).into()
-        );
-    }
-    // The declaration first (review of #765, item 1): a subclass that declares no bool `bPickupable` is the data
-    // error the module documentation names, loaded or not.
-    let declared = c.vm.space.prop(class, "bPickupable").and_then(|p| c.vm.space.classes.decl(p));
-    match declared {
-        None => return Err(bad(WHAT, "the pickup's class declares no bPickupable")),
-        Some(d) if !matches!(d.kind, PropKind::Bool) => {
-            return Err(bad(WHAT, format!("bPickupable is declared as {:?}, not a bool", d.kind)));
+    if willow.is_some_and(|w| c.vm.space.classes.is_child_of(class, w)) {
+        // The declaration first (review of #765, item 1): a subclass that declares no bool `bPickupable` is the data
+        // error the module documentation names, loaded or not.
+        let declared = c.vm.space.prop(class, "bPickupable").and_then(|p| c.vm.space.classes.decl(p));
+        match declared {
+            None => return Err(bad(WHAT, "the pickup's class declares no bPickupable")),
+            Some(d) if !matches!(d.kind, PropKind::Bool) => {
+                return Err(bad(WHAT, format!("bPickupable is declared as {:?}, not a bool", d.kind)));
+            }
+            Some(_) => {}
         }
-        Some(_) => {}
+        if ow_world::touch_trace::is_unloaded(c.vm, pickup) {
+            return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
+        }
+        return match required(c.vm, pickup, "bPickupable", WHAT)? {
+            Value::Bool(enabled) => Ok(Value::Bool(enabled)),
+            other => Err(bad(WHAT, format!("bPickupable is not a bool: {other:?}"))),
+        };
     }
-    if ow_world::touch_trace::is_unloaded(c.vm, pickup) {
-        return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
+    if c.vm.space.classes.by_path(DROPPED_PICKUP) == Some(class) {
+        if ow_world::touch_trace::is_unloaded(c.vm, pickup) {
+            return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
+        }
+        return Ok(Value::Bool(true));
     }
-    match required(c.vm, pickup, "bPickupable", WHAT)? {
-        Value::Bool(enabled) => Ok(Value::Bool(enabled)),
-        other => Err(bad(WHAT, format!("bPickupable is not a bool: {other:?}"))),
-    }
+    let path = ow_attr::eval::class_path(&c.vm.space, pickup);
+    Err(NotYet::not_read(format!("{PICKUPABLE_OTHER} {path}: its own answer is not read"), RECORD_ENABLED).into())
 }
 
 fn pickup_inventory(c: &mut NativeCall<'_>, what: &str) -> Result<Option<ow_object::ids::ObjRef>, VmError> {
@@ -230,11 +281,14 @@ fn get_pickupable_inventory(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn get_pickupable_inventory_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "DroppedPickup.GetPickupableInventoryDefinition";
-    // No inventory is this native's named NotYet. `pickup_targeting::definition_of` answers Ok(None) there, following
-    // NATIVE_PICKUP_TARGETING.md, not this native: the two are not to be aligned (review r1 of #487).
+    // When `Inventory == None`, the native returns `None` directly (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2,
+    // UNVERIFIED).
     let Some(inventory) = pickup_inventory(c, WHAT)? else {
-        return Err(NotYet::not_read(NO_INVENTORY, RECORD_EQUIP).into());
+        return Ok(Value::Object(None));
     };
+    if unloaded(c.vm, inventory) {
+        return Err(NotYet::not_read(INVENTORY_UNLOADED, RECORD_GAPS).into());
+    }
     let (class, state) = {
         let x = c.vm.space.heap.get(inventory)?;
         (x.class, x.state)
@@ -278,59 +332,77 @@ fn cold_class(vm: &Vm, class: ClassId) -> VmError {
     .into()
 }
 
+/// Resolves the inventory pawn for `controller` (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 1.1; UNVERIFIED):
+/// `None` without a pawn; `Vehicle.Driver` when `Pawn`'s resident class chain reaches `Engine.Vehicle`; `Pawn`
+/// itself when its class chain reaches `Engine.Pawn`. Reads and loads nothing.
+fn resolve_inventory_pawn(
+    vm: &Vm,
+    controller: ow_object::ids::ObjRef,
+    what: &str,
+    unloaded_msg: &'static str,
+    other_prefix: &str,
+    record: &'static str,
+) -> Result<Option<ow_object::ids::ObjRef>, VmError> {
+    let Some(pawn) = object_of(&required(vm, controller, "Pawn", what)?, what)? else {
+        return Ok(None);
+    };
+    if unloaded(vm, pawn) {
+        return Err(NotYet::not_read(unloaded_msg, record).into());
+    }
+    let class = vm.space.heap.get(pawn)?.class;
+    let classes = &vm.space.classes;
+    if classes.by_path(ENGINE_VEHICLE).is_some_and(|v| classes.is_child_of(class, v)) {
+        return object_of(&required(vm, pawn, "Driver", what)?, what);
+    }
+    if classes.by_path(ENGINE_PAWN).is_some_and(|p| classes.is_child_of(class, p)) {
+        return Ok(Some(pawn));
+    }
+    let path = ow_attr::eval::class_path(&vm.space, pawn);
+    Err(NotYet::not_read(
+        format!("{other_prefix} {path} (class chain does not reach Engine.Pawn)"),
+        record,
+    )
+    .into())
+}
+
 fn get_inventory_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.GetInventoryPawn";
     let controller = c.this.ok_or_else(|| bad(WHAT, "called without a controller"))?;
-    let Some(pawn) = object_of(&required(c.vm, controller, "Pawn", WHAT)?, WHAT)? else {
-        return Ok(Value::Object(None));
-    };
-    // The class table by path, read only (lane COLD-LOAD-FIXES): the pawn's class is resident, so when it is
-    // `WillowPlayerPawn` the table holds that path; a table without it means the pawn is another class. No class code
-    // is loaded.
-    let class = c.vm.space.heap.get(pawn)?.class;
-    if c.vm.space.classes.by_path("WillowGame.WillowPlayerPawn") != Some(class) {
-        return Err(NotYet::not_read(
-            format!(
-                "GetInventoryPawn on a {} (only a plain player pawn is supported: the vehicle test, and so whether its \
-                 Driver answers, is open question 4)",
-                ow_attr::eval::class_path(&c.vm.space, pawn)
-            ),
-            RECORD,
-        )
-        .into());
-    }
-    Ok(Value::Object(Some(pawn)))
+    let pawn = resolve_inventory_pawn(
+        c.vm,
+        controller,
+        WHAT,
+        INVENTORY_PAWN_UNLOADED,
+        "GetInventoryPawn on a",
+        RECORD_GAPS,
+    )?;
+    Ok(Value::Object(pawn))
 }
 
-/// `GetPawnInventoryManager()` (module documentation).
+/// `GetPawnInventoryManager()` (NATIVE_CONTROLLER_HELPERS.md; NATIVE_INVENTORY_PICKUP_GAPS.md section 1.1;
+/// UNVERIFIED): resolves the inventory pawn (handling vehicles via `Vehicle.Driver`), reads `InvManager`, and
+/// returns it iff its class chain reaches `WillowGame.WillowInventoryManager`.
 fn get_pawn_inventory_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.GetPawnInventoryManager";
     let controller = c.this.ok_or_else(|| bad(WHAT, "called without a controller"))?;
     let vm: &Vm = c.vm;
-    let Some(pawn) = object_of(&required(vm, controller, "Pawn", WHAT)?, WHAT)? else {
+    let Some(pawn) = resolve_inventory_pawn(
+        vm,
+        controller,
+        WHAT,
+        INVENTORY_MANAGER_UNLOADED,
+        INVENTORY_MANAGER_OTHER,
+        RECORD_HELPERS,
+    )? else {
         return Ok(Value::Object(None));
     };
-    let unloaded = |o| ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o);
-    if unloaded(pawn) {
+    if unloaded(vm, pawn) {
         return Err(NotYet::not_read(INVENTORY_MANAGER_UNLOADED, RECORD_HELPERS).into());
-    }
-    let class = vm.space.heap.get(pawn)?.class;
-    let native = ow_world::world::render_hooks::first_native(vm, class);
-    if !native.as_deref().is_some_and(|n| ON_FOOT_PAWNS.iter().any(|p| n.eq_ignore_ascii_case(p))) {
-        let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, pawn));
-        return Err(NotYet::not_read(
-            format!(
-                "{INVENTORY_MANAGER_OTHER} {named} (its vehicle/base virtual, and so whether its Driver answers, is not \
-                 read)"
-            ),
-            RECORD_HELPERS,
-        )
-        .into());
     }
     let Some(manager) = object_of(&required(vm, pawn, "InvManager", WHAT)?, WHAT)? else {
         return Ok(Value::Object(None));
     };
-    if unloaded(manager) {
+    if unloaded(vm, manager) {
         return Err(NotYet::not_read(INVENTORY_MANAGER_UNLOADED, RECORD_HELPERS).into());
     }
     let manager_class = vm.space.heap.get(manager)?.class;

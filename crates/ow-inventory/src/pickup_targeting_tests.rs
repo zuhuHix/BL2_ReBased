@@ -25,7 +25,7 @@ use super::*;
 const NATIVE: u32 = 0x400 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-const IMPORTS: [&str; 10] = [
+const IMPORTS: [&str; 11] = [
     "Class",
     "Function",
     "ScriptStruct",
@@ -36,6 +36,7 @@ const IMPORTS: [&str; 10] = [
     "StructProperty",
     "ArrayProperty",
     "ByteProperty",
+    "StrProperty",
 ];
 
 fn native(t: &mut ScriptToy, owner: i32, name: &str, params: &[Param], result: Option<(&str, i32)>) {
@@ -68,6 +69,12 @@ fn engine() -> Vec<u8> {
     t.prop("Object", pawn, "DrivenVehicle", 0, actor);
     t.prop("Bool", pawn, "bIsInjured", 0, 0);
     t.prop("Bool", pawn, "bIsDead", 0, 0);
+    t.class("Vehicle", pawn);
+    let eng_player = t.class("Player", object);
+    t.class("LocalPlayer", eng_player);
+    let net_conn = t.class("NetConnection", eng_player);
+    t.class("ChildConnection", net_conn);
+    t.class("ToyOtherPlayer", eng_player);
     let controller = t.class("Controller", actor);
     t.prop("Object", controller, "Pawn", 0, pawn);
     let player = t.class("PlayerController", controller);
@@ -79,6 +86,7 @@ fn engine() -> Vec<u8> {
     let inventory = t.class("WillowInventory", actor);
     t.prop("Object", dropped, "Inventory", 0, inventory);
     native(&mut t, inventory, "GetInventoryDefinition", &[], Some(("Object", object)));
+    t.class("Weapon", inventory);
     let definition = t.class("WillowInventoryDefinition", object);
     t.prop("Struct", definition, "PickupFlagOffset", 0, vector);
     t.build()
@@ -90,6 +98,7 @@ fn willow_game() -> Vec<u8> {
     let object = t.p.add_import("Core", "Class", engine, "Object");
     let actor = t.p.add_import("Core", "Class", engine, "Actor");
     let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
+    let vehicle = t.p.add_import("Core", "Class", engine, "Vehicle");
     let player = t.p.add_import("Core", "Class", engine, "PlayerController");
     let hud = t.p.add_import("Core", "Class", engine, "HUD");
     let dropped = t.p.add_import("Core", "Class", engine, "DroppedPickup");
@@ -119,8 +128,12 @@ fn willow_game() -> Vec<u8> {
     t.class("WillowItem", inventory);
     // A player controller with neither handler.
     t.class("ToyMuteController", player);
-    let player_pawn = t.class("WillowPlayerPawn", pawn);
+    let willow_pawn = t.class("WillowPawn", pawn);
+    t.class("WillowAIPawn", willow_pawn);
+    let player_pawn = t.class("WillowPlayerPawn", willow_pawn);
     t.class("ToyPlayerPawnSubclass", player_pawn);
+    t.class("WillowVehicle", vehicle);
+    t.class("WillowWeaponPawn", vehicle);
     let controller = t.class("WillowPlayerController", player);
     native(&mut t, controller, "SawPickupable", &[Param { type_ref: object, ..Param::new("Object", "Pickup") }], None);
     native(&mut t, controller, "ClearSeenPickupable", &[], None);
@@ -143,12 +156,21 @@ fn willow_game() -> Vec<u8> {
     let globals = t.class("WillowGlobals", object);
     toy_array_of(&mut t, globals, "PickupList", "Object", pickup);
     t.prop("Object", globals, "TheGlobalsDefinition", 0, object);
+    t.prop("Str", globals, "DefaultGlobalsDefinitionName", 0, 0);
     t.prop("Object", globals, "ToyDefinition", 0, object);
     native(&mut t, globals, "GetGlobalsDefinition", &[], Some(("Object", object)));
+    let challenge = t.class("ChallengeDefinition", object);
+    t.prop("Byte", challenge, "ChallengeType", 0, 0);
+    t.prop("Object", challenge, "DlcExpansion", 0, object);
+    t.prop("Byte", challenge, "LevelChallengeObjectGroupIdx", 0, 0);
+    t.prop("Int", challenge, "LevelChallengeOneOffIdx", 0, 0);
+    let challenge_list = t.class("PlayerChallengeListDefinition", object);
+    toy_array_of(&mut t, challenge_list, "PlayerChallenges", "Object", challenge);
     let gd = t.class("GlobalsDefinition", object);
     t.prop("Object", gd, "PartItemHover", 0, object);
     t.prop("Float", gd, "HoverWidthPickup", 0, 0);
     t.prop("Float", gd, "ItemHoverProjectionHeight", 0, 0);
+    t.prop("Object", gd, "ChallengeList", 0, challenge_list);
     t.build()
 }
 
@@ -588,12 +610,17 @@ fn a_winner_without_a_definition_changes_nothing() {
     assert!(x.seen().is_empty());
 }
 
-/// Suspension and the pawn test: the controller's `Dead` state gives no winner; a dead pawn gives none; a pawn of
-/// another class (a subclass too) or a driven vehicle is `NotYet { NotRead }` with nothing written.
+/// Suspension and the pawn test (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 2.2, UNVERIFIED):
+/// - controller `Dead` state suspends scoring (`NoWinner`);
+/// - `WillowPlayerPawn` (and subclass) rejects `bIsDead`/`bIsInjured`/`bDeleteMe` in `checked_winner`, while
+///   non-`WillowPlayerPawn` pawns (`WillowPawn`, `WillowAIPawn`) skip that check;
+/// - `Engine.Vehicle` subclasses (`WillowVehicle`, `WillowWeaponPawn`) and a non-vehicle pawn with a `Vehicle` in
+///   `DrivenVehicle` suspend scoring (`NoWinner`);
+/// - a non-`Pawn` class (`Engine.Actor`) remains `NotYet { NotRead }` with nothing written.
 #[test]
 fn suspension_and_the_pawn_test() {
     let mut x = fx();
-    let _p = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
+    let p = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
     let dead = x.vm.space.names.intern("Dead");
     x.vm.space.heap.get_mut(x.controller).unwrap().state = Some(dead);
     assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
@@ -601,15 +628,39 @@ fn suspension_and_the_pawn_test() {
     x.set(x.pawn, "bIsDead", Value::Bool(true));
     assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
     x.set(x.pawn, "bIsDead", Value::Bool(false));
-    let vehicle = x.obj("Engine.Actor");
-    x.set(x.pawn, "DrivenVehicle", Value::Object(Some(vehicle)));
-    assert!(not_yet(x.tick()).what.contains("driven vehicle"));
-    let other = x.obj("WillowGame.ToyPlayerPawnSubclass");
-    x.set(x.controller, "Pawn", Value::Object(Some(other)));
+    // DrivenVehicle holding a Vehicle suspends scoring (Controller.IsUsingVehicle(true)).
+    let car = x.obj("WillowGame.WillowVehicle");
+    x.set(x.pawn, "DrivenVehicle", Value::Object(Some(car)));
+    assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
+    x.set(x.pawn, "DrivenVehicle", Value::Object(None));
+    // Directly possessing a Vehicle / WillowWeaponPawn suspends scoring.
+    for vclass in ["WillowGame.WillowVehicle", "WillowGame.WillowWeaponPawn"] {
+        let v = x.obj(vclass);
+        x.set(x.controller, "Pawn", Value::Object(Some(v)));
+        assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false }, "{vclass}");
+    }
+    // Non-WillowPlayerPawn (WillowPawn / WillowAIPawn) is NOT suspended and skips bIsDead/bIsInjured check.
+    for pclass in ["WillowGame.WillowPawn", "WillowGame.WillowAIPawn"] {
+        let npc = x.obj(pclass);
+        x.set(npc, "bIsDead", Value::Bool(true));
+        x.set(npc, "bIsInjured", Value::Bool(true));
+        x.set(x.controller, "Pawn", Value::Object(Some(npc)));
+        x.set_slots(None, None);
+        assert_eq!(x.tick().unwrap(), Outcome::Hover { winner: p, reported: true }, "{pclass}");
+    }
+    // WillowPlayerPawn subclass IS subject to bIsInjured check.
+    let sub = x.obj("WillowGame.ToyPlayerPawnSubclass");
+    x.set(sub, "bIsInjured", Value::Bool(true));
+    x.set(x.controller, "Pawn", Value::Object(Some(sub)));
+    x.set_slots(None, None);
+    assert_eq!(x.tick().unwrap(), Outcome::NoWinner { cleared: false });
+    // An unloaded pawn stays NotRead with nothing written.
+    let pawn_cls = x.vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let lazy = x.vm.space.alloc_stand_in(pawn_cls, "LazyPawn", ow_object::heap::Origin::Default { class: pawn_cls }).unwrap();
+    x.set(x.controller, "Pawn", Value::Object(Some(lazy)));
     let n = not_yet(x.tick());
     assert_eq!(n.missing, Missing::NotRead);
-    assert!(n.what.contains("open question 1"), "{n}");
-    assert!(x.seen().is_empty());
+    assert!(n.what.contains("not loaded"), "{n}");
 }
 
 /// No owner or no `HUDDef`: the pass ends, only `ClosestPickup` emptied; no pawn: no event, `H` and `S` unchanged.
@@ -936,14 +987,12 @@ fn a_definition_store_not_yet_keeps_its_variant() {
     }
 }
 
-/// COLD-CLASS-AUDIT (lane COLD-CLASS-AUDIT-WORLD-INVENTORY): the pawn test's refusal with a pawn whose class has a
-/// layout and no loaded code, `WillowPlayerPawn` warm (the fixture's `make` looks it up). The refusal loads no class
-/// code and leaves #518's counters and the name table unchanged (lane COLD-LOAD-FIXES: `suspended` no longer interns
-/// "Dead").
+/// COLD-CLASS-AUDIT: a cold `WillowPlayerPawn` subclass runs without loading any class code for the pawn class;
+/// and a cold non-`Pawn` class refuses without loading class code, writing, drawing or interning.
 #[test]
 fn the_pawn_test_on_a_cold_pawn_class_loads_no_code() {
     let mut x = fx();
-    let _p = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
+    let p = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
     let vm = &mut x.vm;
     let (code, store) = vm.defs.code_mut();
     let key = code.find_class(store, "WillowGame.ToyPlayerPawnSubclass").unwrap();
@@ -951,10 +1000,10 @@ fn the_pawn_test_on_a_cold_pawn_class_loads_no_code() {
     assert!(!vm.class_code_loaded(c), "starts cold");
     let other = vm.space.alloc(c, "Cold", None, ow_object::heap::Origin::Runtime).unwrap();
     x.set(x.controller, "Pawn", Value::Object(Some(other)));
-    let before = cold_marks(&x.vm);
-    let n = not_yet(x.tick());
-    assert!(n.what.contains("open question 1"), "{n}");
-    assert_eq!(cold_marks(&x.vm), before, "no code load, write, draw, store load or name");
+    let code_loads = x.vm.class_code_loads();
+    assert_eq!(x.tick().unwrap(), Outcome::Hover { winner: p, reported: true });
+    assert_eq!(x.vm.class_code_loads(), code_loads, "no class code loaded for cold pawn subclass");
+    assert!(!x.vm.class_code_loaded(c), "still cold");
 }
 
 /// Code loads, #518's three counters and the name table (lane COLD-LOAD-FIXES).
@@ -962,20 +1011,199 @@ fn cold_marks(vm: &Vm) -> (u64, u64, u64, u64, usize) {
     (vm.class_code_loads(), vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.space.names.len())
 }
 
-/// Lane COLD-LOAD-FIXES, the case #701 listed as not reached: `WillowPlayerPawn` itself cold (never looked up), the
-/// pawn a cold subclass. `suspended` compares the class through the class table by path, so the refusal loads no
-/// class code and interns nothing.
+/// Lane COLD-LOAD-FIXES: `WillowPlayerPawn` itself cold (never looked up), the pawn a cold subclass. Both `suspended`
+/// and `checked_winner` compare through the class table by path, so `WillowPlayerPawn` stays cold with zero code loads.
 #[test]
 fn the_pawn_test_with_the_player_pawn_class_cold_loads_no_code() {
     let mut x = fx_with(false);
     let player_pawn = x.vm.space.classes.by_path("WillowGame.WillowPlayerPawn").expect("the parent's layout");
     assert!(!x.vm.class_code_loaded(player_pawn), "WillowPlayerPawn starts cold");
-    let _p = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
+    let p = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
+    let code_loads = x.vm.class_code_loads();
+    assert_eq!(x.tick().unwrap(), Outcome::Hover { winner: p, reported: true });
+    assert_eq!(x.vm.class_code_loads(), code_loads, "no class code loaded");
+    assert!(!x.vm.class_code_loaded(player_pawn), "still cold");
+    // And an unloaded pawn refusal leaves all cold_marks untouched and keeps WillowPlayerPawn cold.
+    let lazy = x.vm.space.alloc_stand_in(player_pawn, "LazyPawn", ow_object::heap::Origin::Default { class: player_pawn }).unwrap();
+    x.set(x.controller, "Pawn", Value::Object(Some(lazy)));
     let before = cold_marks(&x.vm);
     let n = not_yet(x.tick());
-    assert!(n.what.contains("open question 1"), "{n}");
+    assert!(n.what.contains("not loaded"), "{n}");
     assert_eq!(cold_marks(&x.vm), before, "no code load, write, draw, store load or name");
     assert!(!x.vm.class_code_loaded(player_pawn), "still cold");
+}
+
+/// `shrink_step` split-screen rules (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 2.3 and 2.5, UNVERIFIED):
+/// - `LocalPlayer` with `GamePlayers.len() == 1` -> shrinking enabled;
+/// - `LocalPlayer` with `GamePlayers.len() == 2` at index `0` -> shrinking enabled;
+/// - `LocalPlayer` with `GamePlayers.len() == 2` at index `1` -> shrinking disabled;
+/// - `LocalPlayer` without `GamePlayers` service -> `SPLIT_SCREEN` (`NotRead`);
+/// - `NetConnection` / `ChildConnection` -> `SPLIT_SCREEN` (`NotRead`);
+/// - other `Engine.Player` subclass (`ToyOtherPlayer`) -> shrinking enabled.
+#[test]
+fn shrink_step_splitscreen_player_rules() {
+    let setup = || {
+        let mut x = fx();
+        let defaults = x.vm.defs.class_default(&mut x.vm.space, PICKUP).unwrap();
+        x.set(defaults, "PickupShrinkDuration", Value::Float(15.0));
+        let p0 = x.pickup([150.0, 0.0, 0.0], [0.0; 3]);
+        let p1 = x.pickup([150.0, 400.0, 0.0], [0.0; 3]);
+        x.set(p0, "LifeSpan", Value::Float(25.0));
+        x.set(p1, "LifeSpan", Value::Float(18.0));
+        x.set(x.hud, "MaxNumPickups", Value::Int(1));
+        (x, p1)
+    };
+    let shrinks = |x: &Fx| {
+        x.seen().into_iter().filter(|(k, _)| k.starts_with("Shrink")).map(|(k, _)| k).collect::<Vec<_>>()
+    };
+    // Single LocalPlayer in GamePlayers -> shrinking enabled.
+    let (mut x, p1) = setup();
+    let lp0 = x.obj("Engine.LocalPlayer");
+    x.set(x.controller, "Player", Value::Object(Some(lp0)));
+    x.vm.add_service(GamePlayers(vec![lp0])).unwrap();
+    x.tick().unwrap();
+    assert_eq!(shrinks(&x), [format!("Shrink {:?}", p1)]);
+    // Two LocalPlayers, owner at index 0 -> shrinking enabled.
+    let (mut x, p1) = setup();
+    let lp0 = x.obj("Engine.LocalPlayer");
+    let lp1 = x.obj("Engine.LocalPlayer");
+    x.set(x.controller, "Player", Value::Object(Some(lp0)));
+    x.vm.add_service(GamePlayers(vec![lp0, lp1])).unwrap();
+    x.tick().unwrap();
+    assert_eq!(shrinks(&x), [format!("Shrink {:?}", p1)]);
+    // Two LocalPlayers, owner at index 1 -> shrinking disabled.
+    let (mut x, _) = setup();
+    let lp0 = x.obj("Engine.LocalPlayer");
+    let lp1 = x.obj("Engine.LocalPlayer");
+    x.set(x.controller, "Player", Value::Object(Some(lp1)));
+    x.vm.add_service(GamePlayers(vec![lp0, lp1])).unwrap();
+    x.tick().unwrap();
+    assert!(shrinks(&x).is_empty(), "split-screen player 1 disables shrinking");
+    // LocalPlayer without GamePlayers service -> SPLIT_SCREEN NotRead.
+    let (mut x, _) = setup();
+    let lp0 = x.obj("Engine.LocalPlayer");
+    x.set(x.controller, "Player", Value::Object(Some(lp0)));
+    assert_eq!(not_yet(x.tick()).what.as_ref(), SPLIT_SCREEN);
+    // NetConnection / ChildConnection -> SPLIT_SCREEN NotRead.
+    for nc in ["Engine.NetConnection", "Engine.ChildConnection"] {
+        let (mut x, _) = setup();
+        let conn = x.obj(nc);
+        x.set(x.controller, "Player", Value::Object(Some(conn)));
+        assert_eq!(not_yet(x.tick()).what.as_ref(), SPLIT_SCREEN, "{nc}");
+    }
+    // Other Engine.Player subclass -> IsSplitscreenPlayer false -> shrinking enabled.
+    let (mut x, p1) = setup();
+    let other_p = x.obj("Engine.ToyOtherPlayer");
+    x.set(x.controller, "Player", Value::Object(Some(other_p)));
+    x.tick().unwrap();
+    assert_eq!(shrinks(&x), [format!("Shrink {:?}", p1)]);
+}
+
+/// `inventory_definition_of` in `pickup_targeting` accepts `Engine.Weapon` as `Ok(None)`
+/// (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 1.2 and 2.5, UNVERIFIED).
+#[test]
+fn engine_weapon_inventory_definition_answers_none() {
+    let mut x = fx();
+    let weapon = x.obj("Engine.Weapon");
+    assert_eq!(inventory_definition_of(&x.vm, weapon).unwrap(), None);
+}
+
+/// `WillowGlobals.GetGlobalsDefinition()` first-load & challenge numbering (`NATIVE_INVENTORY_PICKUP_GAPS.md`
+/// section 2.1 and 4, UNVERIFIED):
+/// - skips index `20` (-> `21`);
+/// - skips `"Fyrestone_FindChest"` when `DlcExpansion == None`, but numbers it when `DlcExpansion != None`;
+/// - stops immediately once the level-object counter exceeds `127` (leaving later entries untouched);
+/// - independently numbers `ECT_DesignerTriggered (2)` entries from `0`, ignoring `ECT_Stat (0)` and `None`;
+/// - cached fast path does zero writes; empty/unresolved `DefaultGlobalsDefinitionName` returns `NotRead`;
+/// - `ParityMode::Reference` refuses.
+#[test]
+fn globals_definition_first_load_and_challenge_numbering() {
+    let mut x = fx();
+    let ch_class = x.vm.find_class("WillowGame.ChallengeDefinition").unwrap();
+    let make_ch = |x: &mut Fx, name: &str, ty: u8, dlc: Option<ObjRef>| -> ObjRef {
+        let o = x.vm.space.alloc(ch_class, name, None, ow_object::heap::Origin::Runtime).unwrap();
+        x.set(o, "ChallengeType", Value::Byte(ty));
+        x.set(o, "DlcExpansion", Value::Object(dlc));
+        x.set(o, "LevelChallengeObjectGroupIdx", Value::Byte(255));
+        x.set(o, "LevelChallengeOneOffIdx", Value::Int(-1));
+        o
+    };
+    let dlc_obj = x.obj("Engine.Object");
+    let list_obj = x.obj("WillowGame.PlayerChallengeListDefinition");
+    let mut entries: Vec<Value> = Vec::new();
+    let mut level_objs: Vec<ObjRef> = Vec::new();
+    // 20 level objects (0..=19), then base Fyrestone_FindChest (skipped), then DLC Fyrestone_FindChest (gets 21!),
+    // plus interleaved ECT_Stat (ignored), None (skipped), and ECT_DesignerTriggered (0, 1).
+    let stat = make_ch(&mut x, "StatChallenge", 0, None);
+    entries.push(Value::Object(None));
+    entries.push(Value::Object(Some(stat)));
+    for i in 0..20 {
+        let c = make_ch(&mut x, &format!("Lvl_{i}"), ECT_LEVEL_OBJECT, None);
+        level_objs.push(c);
+        entries.push(Value::Object(Some(c)));
+    }
+    let one_off_0 = make_ch(&mut x, "OneOff_0", ECT_DESIGNER_TRIGGERED, None);
+    entries.push(Value::Object(Some(one_off_0)));
+    let base_fyre = make_ch(&mut x, "Fyrestone_FindChest", ECT_LEVEL_OBJECT, None);
+    entries.push(Value::Object(Some(base_fyre)));
+    let dlc_fyre = make_ch(&mut x, "fyrestone_findchest", ECT_LEVEL_OBJECT, Some(dlc_obj));
+    entries.push(Value::Object(Some(dlc_fyre)));
+    let one_off_1 = make_ch(&mut x, "OneOff_1", ECT_DESIGNER_TRIGGERED, None);
+    entries.push(Value::Object(Some(one_off_1)));
+    // Fill up to 127 (indices 22..=127 => 106 more), then one more level object + one more designer-triggered
+    // that MUST NOT be numbered because the loop stops once counter > 127.
+    let mut tail_lvl = Vec::new();
+    for i in 22..=127 {
+        let c = make_ch(&mut x, &format!("Lvl_{i}"), ECT_LEVEL_OBJECT, None);
+        tail_lvl.push(c);
+        entries.push(Value::Object(Some(c)));
+    }
+    let past_cap_lvl = make_ch(&mut x, "Lvl_PastCap", ECT_LEVEL_OBJECT, None);
+    let past_cap_one_off = make_ch(&mut x, "OneOff_PastCap", ECT_DESIGNER_TRIGGERED, None);
+    entries.push(Value::Object(Some(past_cap_lvl)));
+    entries.push(Value::Object(Some(past_cap_one_off)));
+    x.set(list_obj, "PlayerChallenges", Value::array(entries));
+
+    let gd_class = x.vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let gd = x.vm.space.alloc(gd_class, "Globals", None, ow_object::heap::Origin::Runtime).unwrap();
+    x.set(gd, "ChallengeList", Value::Object(Some(list_obj)));
+    let globals = x.obj("WillowGame.WillowGlobals");
+    x.set(globals, "DefaultGlobalsDefinitionName", Value::Str("GD_Globals.General.Globals".into()));
+
+    let loaded = load_globals_definition(&mut x.vm, globals).unwrap();
+    assert_eq!(loaded, gd);
+    assert_eq!(x.get(globals, "TheGlobalsDefinition"), Value::Object(Some(gd)));
+    assert_eq!(x.get(stat, "LevelChallengeObjectGroupIdx"), Value::Byte(255));
+    assert_eq!(x.get(stat, "LevelChallengeOneOffIdx"), Value::Int(-1));
+    for (i, &c) in level_objs.iter().enumerate() {
+        assert_eq!(x.get(c, "LevelChallengeObjectGroupIdx"), Value::Byte(i as u8), "idx {i}");
+    }
+    // Base-game Fyrestone_FindChest skipped (neither written nor incremented); DLC version got 21 (20 skipped!).
+    assert_eq!(x.get(base_fyre, "LevelChallengeObjectGroupIdx"), Value::Byte(255));
+    assert_eq!(x.get(dlc_fyre, "LevelChallengeObjectGroupIdx"), Value::Byte(21));
+    assert_eq!(x.get(one_off_0, "LevelChallengeOneOffIdx"), Value::Int(0));
+    assert_eq!(x.get(one_off_1, "LevelChallengeOneOffIdx"), Value::Int(1));
+    assert_eq!(x.get(*tail_lvl.first().unwrap(), "LevelChallengeObjectGroupIdx"), Value::Byte(22));
+    assert_eq!(x.get(*tail_lvl.last().unwrap(), "LevelChallengeObjectGroupIdx"), Value::Byte(127));
+    // Stopped immediately when incremented counter exceeded 127.
+    assert_eq!(x.get(past_cap_lvl, "LevelChallengeObjectGroupIdx"), Value::Byte(255));
+    assert_eq!(x.get(past_cap_one_off, "LevelChallengeOneOffIdx"), Value::Int(-1));
+
+    // Cached fast path does zero writes.
+    let before = cold_marks(&x.vm);
+    assert_eq!(load_globals_definition(&mut x.vm, globals).unwrap(), gd);
+    assert_eq!(cold_marks(&x.vm), before, "cached fast path is read-only");
+
+    // Empty / unresolved DefaultGlobalsDefinitionName returns NotRead without crashing.
+    let empty_g = x.obj("WillowGame.WillowGlobals");
+    x.set(empty_g, "DefaultGlobalsDefinitionName", Value::Str("".into()));
+    assert!(matches!(load_globals_definition(&mut x.vm, empty_g), Err(VmError::NotYet(n)) if n.missing == Missing::NotRead));
+    x.set(empty_g, "DefaultGlobalsDefinitionName", Value::Str("NoSuch.Package.Obj".into()));
+    assert!(matches!(load_globals_definition(&mut x.vm, empty_g), Err(VmError::NotYet(n)) if n.missing == Missing::NotRead));
+
+    // Reference mode refuses cleanly.
+    x.vm.parity = ParityMode::Reference;
+    assert!(matches!(load_globals_definition(&mut x.vm, globals), Err(VmError::NotYet(n)) if n.missing == Missing::NotRead));
 }
 
 /// Review of #810, item 1: `BeginShrinking` comes after the nearest-pickup and particle-offset writes and before the

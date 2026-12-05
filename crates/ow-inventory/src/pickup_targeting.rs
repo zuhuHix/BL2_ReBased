@@ -73,11 +73,26 @@ use crate::equip::{bad, field, object_of, object_prop, required, write};
 
 /// The record these rules follow.
 pub const RECORD: &str = "NATIVE_PICKUP_TARGETING.md";
-/// The split-screen test's refusal for an owner with a `Player` (NATIVE_LINK7_HUD_TARGETING.md section 7).
+/// The record of the closed pickup-targeting gaps (decision 2026-12-05-24, UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "NATIVE_INVENTORY_PICKUP_GAPS.md";
+/// The split-screen test's refusal for an owner with a `Player` when no `GamePlayers` list is exposed or the player is
+/// a `NetConnection`/`ChildConnection` (NATIVE_LINK7_HUD_TARGETING.md section 7; NATIVE_INVENTORY_PICKUP_GAPS.md
+/// section 2.3).
 pub const SPLIT_SCREEN: &str = "the shrink bookkeeping's split-screen test: an owner with a Player needs the engine's \
      local-player count";
 /// The record of the shrink rule.
 pub const RECORD_SHRINK: &str = "NATIVE_LINK7_HUD_TARGETING.md (section 7)";
+
+/// Read-only VM service exposing the active engine's `Engine.GamePlayers` list for
+/// `PlayerController.IsSplitscreenPlayer` (NATIVE_INVENTORY_PICKUP_GAPS.md section 2.3 and 2.5, UNVERIFIED).
+/// When absent, a `LocalPlayer` receiver retains [`SPLIT_SCREEN`] (`NotRead`) rather than guessing.
+#[derive(Debug, Clone, Default)]
+pub struct GamePlayers(pub Vec<ObjRef>);
+
+/// Challenge types numbered by `WillowGlobals.GetGlobalsDefinition()` first-load
+/// (NATIVE_INVENTORY_PICKUP_GAPS.md section 2.1, UNVERIFIED).
+pub const ECT_LEVEL_OBJECT: u8 = 1;
+pub const ECT_DESIGNER_TRIGGERED: u8 = 2;
 
 /// The hub's ruling on review of #806 (NATIVE_LINK7_HUD_TARGETING.md section 8): the line check under a `NoLevel`
 /// service answers no hit, `crate::hud_harness::HarnessHost` applying it (a VM service; its presence turns it on). Off
@@ -108,6 +123,12 @@ pub const PARTIAL_WRITES: &str = "stopped after partial writes";
 
 const WHAT: &str = "the pickup targeting";
 const PLAYER_PAWN: &str = "WillowGame.WillowPlayerPawn";
+const ENGINE_PAWN: &str = "Engine.Pawn";
+const ENGINE_VEHICLE: &str = "Engine.Vehicle";
+const ENGINE_PLAYER: &str = "Engine.Player";
+const ENGINE_LOCAL_PLAYER: &str = "Engine.LocalPlayer";
+const ENGINE_NET_CONNECTION: &str = "Engine.NetConnection";
+const ENGINE_CHILD_CONNECTION: &str = "Engine.ChildConnection";
 const PICKUP: &str = "WillowGame.WillowPickup";
 
 /// The owner's player view point: a location and a rotation (rotator units, 65536 to the turn).
@@ -252,6 +273,161 @@ impl Globals for WorldGlobals {
     fn resolve(&self, _: &Vm) -> Result<(ObjRef, ObjRef), VmError> {
         self.0.clone()
     }
+}
+
+/// First-load challenge numbering pass of `WillowGlobals.GetGlobalsDefinition()`
+/// (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 2.1, UNVERIFIED):
+/// - `ECT_LevelObject (1)`: skips index `20` (-> `21`), skips base-game `"Fyrestone_FindChest"` (`DlcExpansion == None`,
+///   case-insensitive) without writing or incrementing, writes low byte to `LevelChallengeObjectGroupIdx`, increments,
+///   and stops the entire pass immediately if the incremented counter exceeds `127`.
+/// - `ECT_DesignerTriggered (2)`: writes sequential `i32` from `0` to `LevelChallengeOneOffIdx`.
+/// - Other `ChallengeType` values (such as `ECT_Stat (0)`) are ignored.
+pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(), VmError> {
+    const GD_WHAT: &str = "WillowGlobals.GetGlobalsDefinition";
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(NotYet::not_read("WillowGlobals.GetGlobalsDefinition challenge numbering is Off-only", RECORD_GAPS).into());
+    }
+    let Some(list) = object_field(vm, globals_def, "ChallengeList")? else {
+        return Ok(());
+    };
+    if vm.defs.is_unloaded(&vm.space, list) {
+        let r = vm.defs.ensure_loaded(&mut vm.space, list);
+        let log = vm.defs.take_log();
+        vm.log.extend(log);
+        r.map_err(VmError::Def)?;
+    }
+    let entries = match required(vm, list, "PlayerChallenges", GD_WHAT)? {
+        Value::Array(a) => a.as_ref().clone(),
+        other => return Err(bad(GD_WHAT, format!("PlayerChallenges is {}, not an array", other.kind_name()))),
+    };
+    let mut level_obj_idx: u32 = 0;
+    let mut one_off_idx: i32 = 0;
+    for entry in entries {
+        let Some(challenge) = object_of(&entry, GD_WHAT)? else {
+            continue;
+        };
+        if vm.defs.is_unloaded(&vm.space, challenge) {
+            let r = vm.defs.ensure_loaded(&mut vm.space, challenge);
+            let log = vm.defs.take_log();
+            vm.log.extend(log);
+            r.map_err(VmError::Def)?;
+        }
+        let challenge_type = match required(vm, challenge, "ChallengeType", GD_WHAT)? {
+            Value::Byte(b) => b,
+            other => return Err(bad(GD_WHAT, format!("ChallengeType is {}, not a byte", other.kind_name()))),
+        };
+        if challenge_type == ECT_LEVEL_OBJECT {
+            if level_obj_idx == 20 {
+                level_obj_idx = 21;
+            }
+            let dlc = object_field(vm, challenge, "DlcExpansion")?;
+            let is_base_fyrestone = dlc.is_none()
+                && vm
+                    .space
+                    .names
+                    .text(vm.space.heap.get(challenge)?.name)
+                    .eq_ignore_ascii_case("Fyrestone_FindChest");
+            if is_base_fyrestone {
+                continue;
+            }
+            write(vm, challenge, "LevelChallengeObjectGroupIdx", Value::Byte((level_obj_idx & 0xFF) as u8), GD_WHAT)?;
+            level_obj_idx += 1;
+            if level_obj_idx > 127 {
+                break;
+            }
+        } else if challenge_type == ECT_DESIGNER_TRIGGERED {
+            write(vm, challenge, "LevelChallengeOneOffIdx", Value::Int(one_off_idx), GD_WHAT)?;
+            one_off_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Standalone `WillowGlobals.GetGlobalsDefinition()` native semantics (`NATIVE_INVENTORY_PICKUP_GAPS.md` section 2.1
+/// and 2.5, UNVERIFIED; `ParityMode::Off` only):
+/// - Cached fast path: if `TheGlobalsDefinition` is already a resident `WillowGame.GlobalsDefinition` (or subclass),
+///   returns it with zero loads and zero writes.
+/// - First-load path: reads `DefaultGlobalsDefinitionName`, resolves the `GlobalsDefinition` (via `DefStore::find` or
+///   a matching resident `GlobalsDefinition` object), stores it into `TheGlobalsDefinition`, runs
+///   [`number_globals_challenges`], and returns it. Refuses with a named `NotYet` if `DefaultGlobalsDefinitionName`
+///   is empty or does not resolve to a `GlobalsDefinition` (never dereferences null).
+pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, VmError> {
+    const GD_WHAT: &str = "WillowGlobals.GetGlobalsDefinition";
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(NotYet::not_read("WillowGlobals.GetGlobalsDefinition first-load is Off-only", RECORD_GAPS).into());
+    }
+    let gd_class = table_class(vm, GLOBALS_DEFINITION_CLASS)?;
+    if let Some(d) = object_field(vm, globals, "TheGlobalsDefinition")?
+        && !unloaded(vm, d)
+        && vm.space.classes.is_child_of(class_of(vm, d)?, gd_class)
+    {
+        return Ok(d);
+    }
+    let name: String = match required(vm, globals, "DefaultGlobalsDefinitionName", GD_WHAT)? {
+        Value::Str(s) => s.to_string(),
+        Value::Name(n) => vm.space.names.text(n).into_owned(),
+        other => {
+            return Err(bad(
+                GD_WHAT,
+                format!("DefaultGlobalsDefinitionName is {}, not a string or name", other.kind_name()),
+            ));
+        }
+    };
+    if name.trim().is_empty() {
+        return Err(NotYet::not_read(
+            "WillowGlobals.GetGlobalsDefinition: DefaultGlobalsDefinitionName is empty",
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let loaded = match ow_core::ObjectPath::parse(&name) {
+        Ok(path) => {
+            let r = vm.defs.find(&mut vm.space, &path);
+            let log = vm.defs.take_log();
+            vm.log.extend(log);
+            r.map_err(VmError::Def)?
+        }
+        Err(_) => None,
+    };
+    let gd = match loaded {
+        Some(o) => o,
+        None => {
+            let tail = name.rsplit('.').next().unwrap_or(&name);
+            vm.space
+                .live(gd_class)
+                .find(|&o| {
+                    vm.space.heap.get(o).ok().is_some_and(|obj| {
+                        let own = vm.space.names.text(obj.name);
+                        own.eq_ignore_ascii_case(&name) || own.eq_ignore_ascii_case(tail)
+                    })
+                })
+                .ok_or_else(|| {
+                    NotYet::not_read(
+                        format!(
+                            "WillowGlobals.GetGlobalsDefinition: DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"
+                        ),
+                        RECORD_GAPS,
+                    )
+                })?
+        }
+    };
+    if !vm.space.classes.is_child_of(class_of(vm, gd)?, gd_class) {
+        return Err(NotYet::not_read(
+            format!(
+                "WillowGlobals.GetGlobalsDefinition: {name:?} resolved to {}, not a GlobalsDefinition",
+                ow_attr::eval::class_path(&vm.space, gd)
+            ),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    write(vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)), GD_WHAT)?;
+    number_globals_challenges(vm, gd)?;
+    Ok(gd)
+}
+
+fn unloaded(vm: &Vm, o: ObjRef) -> bool {
+    ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
 }
 
 /// Link 7's `look` after the fixture's own check (the note's look order, steps 2-4): the player's HUD (none: a named
@@ -536,7 +712,7 @@ fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, VmErro
         "WeaponTypeDefinition"
     } else if is(&ITEM_CLASSES) {
         "ItemDefinition"
-    } else if is(&["Engine.WillowInventory"]) {
+    } else if is(&["Engine.WillowInventory", "Engine.Weapon"]) {
         return Ok(None);
     } else {
         let path = classes.layout(class).path().as_str().to_string();
@@ -584,25 +760,42 @@ pub fn particle_offset(vm: &mut Vm, pickup: ObjRef) -> Result<(V3, bool), VmErro
     Ok((rotate(offset, p, y, r), true))
 }
 
-/// Whether scoring is suspended this tick (section 2; module documentation).
+/// Whether scoring is suspended this tick (`NATIVE_PICKUP_TARGETING.md` section 2;
+/// `NATIVE_INVENTORY_PICKUP_GAPS.md` section 2.2, UNVERIFIED):
+/// 1. `owner` in state `Dead` -> `true`;
+/// 2. `pawn`'s resident class chain reaches `Engine.Vehicle` -> `true`;
+/// 3. `pawn.DrivenVehicle` is non-`None` and its resident class chain reaches `Engine.Vehicle` -> `true`;
+/// 4. `pawn`'s resident class chain reaches `Engine.Pawn` -> `false`.
 fn suspended(vm: &mut Vm, owner: ObjRef, pawn: ObjRef) -> Result<bool, VmError> {
     // The state name compared by its text, as names compare (without case), so nothing is interned on a pass (lane
     // COLD-LOAD-FIXES; the audit's side finding on #701).
     if vm.space.heap.get(owner)?.state.is_some_and(|s| vm.space.names.text(s).eq_ignore_ascii_case("Dead")) {
         return Ok(true);
     }
-    if object_field(vm, pawn, "DrivenVehicle")?.is_some() {
-        return Err(refused("the suspend query of a driven vehicle (open question 1)"));
+    if unloaded(vm, pawn) {
+        return Err(refused("the suspend query of a pawn the store has not loaded (a load is a write)"));
     }
-    // The class table by path, read only (lane COLD-LOAD-FIXES): a resident WillowPlayerPawn pawn means the table holds
-    // that path, so no class code is loaded for the comparison.
-    if vm.space.classes.by_path(PLAYER_PAWN) != Some(class_of(vm, pawn)?) {
-        return Err(refused(format!(
-            "the suspend query of a {} (only a plain WillowPlayerPawn is answered; open question 1)",
-            ow_attr::eval::class_path(&vm.space, pawn)
-        )));
+    let pclass = class_of(vm, pawn)?;
+    let classes = &vm.space.classes;
+    let is_vehicle = |c: ClassId| classes.by_path(ENGINE_VEHICLE).is_some_and(|v| classes.is_child_of(c, v));
+    if is_vehicle(pclass) {
+        return Ok(true);
     }
-    Ok(false)
+    if let Some(dv) = object_field(vm, pawn, "DrivenVehicle")? {
+        if unloaded(vm, dv) {
+            return Err(refused("the suspend query of a DrivenVehicle the store has not loaded (a load is a write)"));
+        }
+        if is_vehicle(class_of(vm, dv)?) {
+            return Ok(true);
+        }
+    }
+    if vm.space.classes.by_path(ENGINE_PAWN).is_some_and(|p| vm.space.classes.is_child_of(pclass, p)) {
+        return Ok(false);
+    }
+    Err(refused(format!(
+        "the suspend query of a {} (class chain does not reach Engine.Pawn)",
+        ow_attr::eval::class_path(&vm.space, pawn)
+    )))
 }
 
 /// An event the plan raises on the recipient, with the handler it resolved and checked.
@@ -779,8 +972,31 @@ fn shrink_step(vm: &mut Vm, h: &HudState, owner: ObjRef, candidates: &[ObjRef]) 
     if client {
         return Ok(None);
     }
-    if object_field(vm, owner, "Player")?.is_some() {
-        return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
+    if let Some(player) = object_field(vm, owner, "Player")? {
+        if unloaded(vm, player) {
+            return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
+        }
+        let pclass = class_of(vm, player)?;
+        let classes = &vm.space.classes;
+        if classes.by_path(ENGINE_LOCAL_PLAYER).is_some_and(|lp| classes.is_child_of(pclass, lp)) {
+            let Some(gp) = vm.service::<GamePlayers>() else {
+                return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
+            };
+            let gp = gp.borrow();
+            // `IsSplitscreenPlayer` is true iff `GamePlayers.Length > 1`; shrinking is disabled when it is true AND
+            // `SplitscreenPlayerIndex != 0` (including `-1` when not found).
+            if gp.0.len() > 1 && gp.0.first() != Some(&player) {
+                return Ok(None);
+            }
+        } else if classes.by_path(ENGINE_NET_CONNECTION).is_some_and(|nc| classes.is_child_of(pclass, nc))
+            || classes.by_path(ENGINE_CHILD_CONNECTION).is_some_and(|cc| classes.is_child_of(pclass, cc))
+        {
+            return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
+        } else if !classes.by_path(ENGINE_PLAYER).is_some_and(|pl| classes.is_child_of(pclass, pl)) {
+            return Err(NotYet::not_read(SPLIT_SCREEN, RECORD_SHRINK).into());
+        }
+        // Any other resident `Engine.Player` subclass (not `LocalPlayer`, not `NetConnection`/`ChildConnection`):
+        // `IsSplitscreenPlayer` returns false -> shrinking stays enabled.
     }
     let max = match required(vm, h.hud, "MaxNumPickups", WHAT)? {
         Value::Int(i) => i64::from(i),
@@ -843,10 +1059,19 @@ fn checked_winner(
     range: f32,
     host: &mut dyn Host,
 ) -> Result<Option<ObjRef>, VmError> {
-    // A WillowPlayerPawn here: any other pawn was refused at the suspend query.
-    for name in ["bDeleteMe", "bIsInjured", "bIsDead"] {
-        if flag(vm, pawn, name)? {
-            return Ok(None);
+    // Post-score pawn validity check is gated on `Cast<WillowPlayerPawn>(pawn)` (NATIVE_INVENTORY_PICKUP_GAPS.md
+    // section 2.2, UNVERIFIED): non-`WillowPlayerPawn` pawns skip this check and proceed to the line check.
+    let pclass = class_of(vm, pawn)?;
+    let is_player_pawn = vm
+        .space
+        .classes
+        .by_path(PLAYER_PAWN)
+        .is_some_and(|pp| vm.space.classes.is_child_of(pclass, pp));
+    if is_player_pawn {
+        for name in ["bDeleteMe", "bIsInjured", "bIsDead"] {
+            if flag(vm, pawn, name)? {
+                return Ok(None);
+            }
         }
     }
     let to_w = sub(location(vm, w)?, v);
