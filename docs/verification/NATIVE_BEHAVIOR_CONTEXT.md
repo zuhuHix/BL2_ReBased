@@ -4,7 +4,7 @@ AI-assisted (Claude), analyst lane G21. Read from the game executable with Ghidr
 words; no decompiler output, pseudo-code or listing structure is reproduced here. **Every rule is UNVERIFIED in the
 running game** unless a line says how it was confirmed. Script behaviour was read with the WillowGame listing
 (`research/script_disasm.py`); data values were read with `ow-package --object-dump` and `--properties` on `Startup` and
-`Sanctuary_Dynamic`; field offsets with `tools/ghidra/class_layout.py`. Related notes (reused, not repeated):
+`Sanctuary_Dynamic`; class layouts with `tools/ghidra/class_layout.py`. Related notes (reused, not repeated):
 [NATIVE_MARCUS_USE_CHAIN.md](NATIVE_MARCUS_USE_CHAIN.md) (the chain this closes, open questions 1 and 2),
 [NATIVE_BEHAVIOR_POPULATION.md](NATIVE_BEHAVIOR_POPULATION.md) (sections G1/G2: runner, context lists),
 [NATIVE_USE_INTERACTION.md](NATIVE_USE_INTERACTION.md) (`PlayOnUseDialog` outline, mission counting),
@@ -23,23 +23,23 @@ runner has to do that struct fill; with only one of the two, Marcus's dialog sta
 
 | Native | Script signature (from the package) | Slice relevance | Confidence | Status |
 |---|---|---|---|---|
-| BehaviorBase.GetBehaviorContext | `native final function Object GetBehaviorContext(BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData)` | Marcus use chain: finds the player for the on-use dialog | high (selector, plain path), medium (named instance-data path) | UNVERIFIED |
-| BehaviorBase.StaticGetBehaviorContext | `native static final function Object StaticGetBehaviorContext(Object DebugCaller, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData)` | same resolver, no instance | high | UNVERIFIED |
-| BehaviorBase.StaticGetAllBehaviorContexts | `native static final function bool StaticGetAllBehaviorContexts(Object DebugCaller, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData, out array<Object> Contexts)` | same resolver, all results | medium-high | UNVERIFIED |
-| BehaviorBase.GetBehaviorContextInterface | `native function Interface GetBehaviorContextInterface(Class InterfaceClass, BehaviorContextData ContextData, Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject, optional BehaviorParameters EventData, optional out Object ContextObject)` | same resolver, then an interface of the result | medium | UNVERIFIED |
+| BehaviorBase.GetBehaviorContext | `native final function Object GetBehaviorContext(const out BehaviorContextData ContextData, Object SelfObject, optional Object MyInstigatorObject, optional Object OtherEventParticipantObject, optional const out BehaviorParameters EventData)` | Marcus use chain: finds the player for the on-use dialog | high (selector, plain path), medium (named instance-data path) | UNVERIFIED |
+| BehaviorBase.StaticGetBehaviorContext | `native static final function Object StaticGetBehaviorContext(Object DebugCaller, const out BehaviorContextData ContextData, Object SelfObject, optional Object MyInstigatorObject, optional Object OtherEventParticipantObject, optional const out BehaviorParameters EventData)` | same resolver, no instance | high | UNVERIFIED |
+| BehaviorBase.StaticGetAllBehaviorContexts | `native static final function bool StaticGetAllBehaviorContexts(Object DebugCaller, out array<Object> Contexts, const out BehaviorContextData ContextData, Object SelfObject, optional Object MyInstigatorObject, optional Object OtherEventParticipantObject, optional const out BehaviorParameters EventData)` | same resolver, all results | medium-high | UNVERIFIED |
+| BehaviorBase.GetBehaviorContextInterface | `native function Interface GetBehaviorContextInterface(Class InterfaceClass, BehaviorContextData ContextData, Object SelfObject, optional Object MyInstigatorObject, optional Object OtherEventParticipantObject, optional BehaviorParameters EventData, optional out Object ContextObject)` | same resolver, then an interface of the result | medium | UNVERIFIED |
 | WillowPawn.GetBehaviorConsumerHandle | `native function BehaviorConsumerHandle GetBehaviorConsumerHandle()` (the only function of `IBehaviorConsumer`) | Marcus's consumer handle for every kernel call | high | UNVERIFIED |
 | WillowPawn.InitializeBehaviorProviders | `native function InitializeBehaviorProviders()` | assigns the handle (spawn); open question 2 | medium-high | UNVERIFIED |
 | Kernel thread runner (not a script native): input binding of a `BehaviorContextData` property, empty context list | none (internal) | the part that makes `GetBehaviorContext` return the player | medium-high | UNVERIFIED |
 | Behavior_PlayAIMissionContextDialog.ApplyBehaviorToContext, WillowAIPawn.PlayOnUseDialog | script | the dialog decision | high (script is read directly) | UNVERIFIED (as a game rule) |
 
-Declaration order and optionality come from the package declarations (parameters are stored in reverse order); `optional`
-was inferred from how the executable treats an omitted argument and from call sites that pass an empty value. Parameter
-flags such as `final` and `static` were not checked and do not matter for a port.
+Declaration order and parameter flags (`out`, `optional`, `const`) come directly from the cooked `Engine.upk`
+declarations (exports are stored in reverse parameter order). Function modifiers such as `final` and `static` were
+not all re-checked for every row and do not matter for a port.
 
 ## What the pieces are
 
-- **`BehaviorContextData`** (struct nested in `BehaviorBase`, 16 bytes): `InstancedDataContextName` (name, 8 bytes),
-  `ContextObject` (object, at 8), `BehaviorContext` (byte enum, at 12), `bSupportsDefaultOutputLink` (byte, at 13). Every
+- **`BehaviorContextData`** (struct nested in `BehaviorBase`): `InstancedDataContextName` (name),
+  `ContextObject` (object), `BehaviorContext` (byte enum `EBehaviorContext`), `bSupportsDefaultOutputLink` (bool). Every
   behavior has one named `Context`; `Behavior_PlayAIMissionContextDialog` adds a second, `PlayerWhoUsedMe`.
 - **`EBehaviorContext` (read from the Engine package):** 0 = Self, 1 = MyInstigator, 2 = OtherEventParticipant,
   3 = EventData, 4 = UseContextObject (5 = MAX).
@@ -87,8 +87,10 @@ flags such as `final` and `static` were not checked and do not matter for a port
 - **`StaticGetBehaviorContext`:** same resolution; the first parameter in declaration order is a `DebugCaller` object that
   is read and ignored by the resolver. Returns the first object or `None`.
 - **`StaticGetAllBehaviorContexts`:** same resolution, writes **every** contributed object into the `Contexts` out array
-  and returns true when at least one object was produced (the plain path always produces one when the base object is
-  set). Whether the array is cleared first was not read; the out array arrives empty from script.
+  (parameter 2, immediately after `DebugCaller`, as declared in `Engine.upk` and called by `BehaviorBase.ApplyBehavior`;
+  an earlier draft of this table mis-listed `Contexts` last) and returns true when at least one object was produced (the
+  plain path always produces one when the base object is set). Whether the array is cleared first was not read; the out
+  array arrives empty from script.
 - **`GetBehaviorContextInterface`:** resolves the first object as above, writes that object into the optional out
   parameter `ContextObject`, then asks it for the interface named by `InterfaceClass`; with no object (or an object
   without that interface) both the object and the interface result are empty. Used by many behaviors (for example the
@@ -209,9 +211,8 @@ read directly from script):**
 - **Signature:** `native function BehaviorConsumerHandle GetBehaviorConsumerHandle()`; `IBehaviorConsumer` declares **no other
   function** (its other members are the handle struct and two replication structs), so there are no further natives of the
   interface on `WillowPawn`.
-- **Reads:** the pawn's own `ConsumerHandle` field (class layout offset 3588 computed, 3592 observed in the code, the
-  same one-word shift NATIVE_BEHAVIOR_POPULATION noted). The call goes through the pawn's `IBehaviorConsumer` dispatch
-  table (slot 2), whose implementation for the pawn class copies that one field out and returns it.
+- **Reads:** the pawn's own `ConsumerHandle` field. The call dispatches through the pawn's `IBehaviorConsumer`
+  interface implementation, which copies that field out and returns it.
 - **Does:** a **plain field read**, no kernel call, no lookup, no registration, no logging. The result is the pawn's current
   handle value whatever it is, including the invalid one.
 - **When the field is assigned:**
@@ -219,7 +220,7 @@ read directly from script):**
   2. `WillowPawn.InitializeBehaviorProviders` (native; the AI-pawn version runs it only when the pawn has a controller or
      is not on the authority role, per NATIVE_BEHAVIOR_POPULATION) assigns it **once**: while the field is -1 it asks the
      kernel to register the pawn as a consumer and stores the answer; afterwards (field not -1) it does nothing more
-     with the handle. Then it initializes providers for the pawn's `BodyClass` (offset 2348 in the pawn) and parts,
+     with the handle. Then it initializes providers for the pawn's `BodyClass` and parts,
      the stance providers and so on (NATIVE_BEHAVIOR_POPULATION section E). For the AI pawn, where it is called from at spawn is described in
      NATIVE_BEHAVIOR_POPULATION.
   3. The kernel registration (the same routine `BehaviorKernel.RegisterBehaviorConsumer` uses) returns **-1** when there
