@@ -1978,3 +1978,60 @@ fn go_down_register_wires_set_location_play_ui_ak_event_and_clear_status_without
     assert_eq!(get(&mut x.vm, comp, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
     assert_eq!(get(&mut x.vm, comp, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
 }
+
+/// Regression: `Actor.SetCollision` must preflight `CollisionChanged` via `Vm::check_call` BEFORE writing
+/// `bBlockActors`, `bIgnoreEncroachers`, or `bNetDirty`, and `ClearAllStatusEffects` must reject undefined struct
+/// parameter kinds in `NotifySkillEvent` / `ReactToPrimaryStatusEffect` as `VmError::Script` without panicking.
+#[test]
+fn set_collision_check_call_and_clear_status_undefined_struct_param_are_write_free() {
+    // 1. SetCollision with an unbound native `CollisionChanged` refuses write-free before toggling bBlockActors.
+    let mut x = fx(ParityMode::Off);
+    let col_props = vec![
+        decl(&mut x.vm, "bCollideActors", PropKind::Bool),
+        decl(&mut x.vm, "bBlockActors", PropKind::Bool),
+        decl(&mut x.vm, "bIgnoreEncroachers", PropKind::Bool),
+        decl(&mut x.vm, "bNetDirty", PropKind::Bool),
+    ];
+    let col_cls = def_class(&mut x.vm, "Test.UncallableColActor", x.object, col_props);
+    let pawn = make(&mut x.vm, col_cls, "ColPawn");
+    let cc_decl = FunctionDecl::native(
+        ObjectPath::parse("Test.UncallableColActor.CollisionChanged").unwrap(),
+        "UncallableColActor.CollisionChanged()",
+    )
+    .with_owner(col_cls);
+    let cc_fn = x.vm.declare_function(cc_decl).unwrap();
+    x.vm.declare_method(col_cls, "CollisionChanged", None, cc_fn).unwrap();
+    let before = counters(&x.vm);
+    let err = x
+        .vm
+        .call(x.f_set_collision, Some(pawn), vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "expected check_call refusal, got {err}");
+    assert_eq!(counters(&x.vm), before, "zero heap writes on check_call refusal");
+    assert_eq!(get(&mut x.vm, pawn, "bBlockActors").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(false)));
+
+    // 2. ClearAllStatusEffects with an undefined struct parameter on `ReactToPrimaryStatusEffect` returns
+    //    `VmError::Script` write-free instead of panicking in `ClassTable::zero_value`.
+    let mut x2 = fx(ParityMode::Off);
+    let undef_sid = x2.vm.space.classes.declare_struct("Test.UndefinedTrailingStruct").unwrap();
+    let p0 = PropertyDecl::new(x2.vm.space.names.intern("Primary"), PropKind::Object { class: x2.object });
+    let p1 = PropertyDecl::new(x2.vm.space.names.intern("Extra"), PropKind::Struct(undef_sid));
+    let react_decl = FunctionDecl::script(
+        ObjectPath::parse("WillowGame.WillowPlayerPawn.ReactToPrimaryStatusEffect").unwrap(),
+    )
+    .with_owner(x2.willow_player_pawn)
+    .with_params(vec![p0, p1]);
+    let react_fn = x2.vm.declare_function(react_decl).unwrap();
+    x2.vm.declare_method(x2.willow_player_pawn, "ReactToPrimaryStatusEffect", None, react_fn).unwrap();
+
+    let comp = make(&mut x2.vm, x2.status_comp, "SC");
+    let target = make(&mut x2.vm, x2.willow_player_pawn, "Target");
+    let def = make(&mut x2.vm, x2.status_effect_def, "Fire");
+    set(&mut x2.vm, comp, "OwnerTarget", Value::Object(Some(target))).unwrap();
+    set(&mut x2.vm, comp, "LastPrimaryStatusEffect", Value::Object(Some(def))).unwrap();
+    let before = counters(&x2.vm);
+    let err = x2.vm.call(x2.f_clear_status, Some(comp), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for undefined struct param, got {err}");
+    assert_eq!(counters(&x2.vm), before, "zero heap writes on undefined struct param");
+}

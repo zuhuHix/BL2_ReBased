@@ -606,8 +606,44 @@ pub(crate) fn preflight_clear_all_status_effects(
         ));
     }
 
+fn check_struct_defined_rec(
+    vm: &Vm,
+    sid: StructId,
+    seen: &mut Vec<StructId>,
+    what: &str,
+) -> Result<(), VmError> {
+    if seen.contains(&sid) {
+        return Err(bad(what, format!("cyclic struct layout {sid:?}")));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad(what, format!("struct {sid:?} has no layout")))?;
+    seen.push(sid);
+    let nested: Vec<StructId> = layout
+        .fields()
+        .filter_map(|(_, d)| match d.kind {
+            PropKind::Struct(inner) => Some(inner),
+            _ => None,
+        })
+        .collect();
+    for inner in nested {
+        check_struct_defined_rec(vm, inner, seen, what)?;
+    }
+    seen.pop();
+    Ok(())
+}
+
+fn safe_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined_rec(vm, *sid, &mut Vec::new(), what)?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
+}
+
     // Dry-run heap writes up front via Heap::check_write_in.
-    let zero_info = vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
+    let zero_info = safe_zero_value(vm, &PropKind::Struct(ongoing_sid), what)?;
     let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
     check_write(vm, me, p_ongoing, &refilled, what)?;
     check_write(vm, me, p_cleared, &Value::Bool(true), what)?;
@@ -713,10 +749,10 @@ pub(crate) fn preflight_clear_all_status_effects(
                     .into());
                 }
             };
-            let dmg_source_zero = vm
-                .function(func_id)
-                .and_then(|f| f.params.get(3))
-                .map_or(Value::Class(None), |p| vm.space.classes.zero_value(&p.kind));
+            let dmg_source_zero = match vm.function(func_id).and_then(|f| f.params.get(3).map(|p| p.kind.clone())) {
+                Some(kind) => safe_zero_value(vm, &kind, what)?,
+                None => Value::Class(None),
+            };
             Some((mgr, func_id, wpc, dmg_source_zero))
         } else {
             None
@@ -778,8 +814,9 @@ pub(crate) fn preflight_clear_all_status_effects(
                     Value::Object(Some(def)),
                 ];
                 if let Some(decl) = vm.function(func_id) {
-                    for p in decl.params.iter().skip(args.len()) {
-                        args.push(vm.space.classes.zero_value(&p.kind));
+                    let trailing: Vec<PropKind> = decl.params.iter().skip(args.len()).map(|p| p.kind.clone()).collect();
+                    for kind in trailing {
+                        args.push(safe_zero_value(vm, &kind, what)?);
                     }
                 }
                 vm.check_call(func_id, args.clone()).map_err(|e| match e {
@@ -818,8 +855,9 @@ pub(crate) fn preflight_clear_all_status_effects(
                 Some(Some(f)) if vm.is_bound(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
                     let mut args = vec![Value::Object(None)];
                     if let Some(decl) = vm.function(f) {
-                        for p in decl.params.iter().skip(args.len()) {
-                            args.push(vm.space.classes.zero_value(&p.kind));
+                        let trailing: Vec<PropKind> = decl.params.iter().skip(args.len()).map(|p| p.kind.clone()).collect();
+                        for kind in trailing {
+                            args.push(safe_zero_value(vm, &kind, what)?);
                         }
                     }
                     vm.check_call(f, args.clone()).map_err(|e| match e {
@@ -1068,6 +1106,9 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             .into());
         }
     };
+    if let Some(f) = event_fn {
+        c.vm.check_call(f, Vec::new())?;
+    }
     check_write(c.vm, me, p_block, &Value::Bool(new_block), WHAT)?;
     check_write(c.vm, me, p_ignore, &Value::Bool(new_ignore), WHAT)?;
     check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
