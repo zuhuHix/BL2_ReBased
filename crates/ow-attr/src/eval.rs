@@ -743,14 +743,23 @@ fn resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrErro
     Ok(())
 }
 
-/// Property `name` of the resident `obj`, read without a load (`BadData` when its class has none).
+/// Scalar property `name` (`array_dim == 1`) of the resident `obj`, read without a load (`BadData` when its class has
+/// none or declares a static array).
 pub(crate) fn resident_field(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
     let space = cx.world.parts().space;
     let class = space.heap.get(obj)?.class;
-    match space.prop(class, name) {
-        Some(p) => Ok(space.read(obj, PropAddr::scalar(p))?.clone()),
-        None => Err(AttrError::BadData { reason: format!("{} has no property {name}", class_path(space, obj)).into() }),
+    let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
+        reason: format!("{} has no property {name}", class_path(space, obj)).into(),
+    })?;
+    let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
+        reason: format!("{name} has no declaration").into(),
+    })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!("{name} is not a scalar property (array_dim == {})", decl.array_dim).into(),
+        });
     }
+    Ok(space.read(obj, PropAddr::scalar(p))?.clone())
 }
 
 /// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots. Pure read:
@@ -1617,5 +1626,29 @@ mod load_free_tests {
         });
         assert!(outer.is_err());
         assert_eq!(load_free_unit(), None, "closed after an error");
+    }
+
+    #[test]
+    fn resident_field_rejects_static_array_property_write_free() {
+        use crate::api::{AttrError, EvalCx};
+        use ow_object::heap::Origin;
+        use ow_object::layout::{PropKind, PropertyDecl};
+
+        let (mut w, c) = crate::effects::fixture::world();
+        let mut decl = PropertyDecl::new(w.space.names.intern("ValueResolverChain"), PropKind::Int);
+        decl.array_dim = 2;
+        let bad_cls = w
+            .space
+            .classes
+            .define("Test.StaticResidentField", Some(c.object), vec![decl])
+            .unwrap();
+        let obj = w.space.alloc(bad_cls, "BadDef", None, Origin::Runtime).unwrap();
+        let before = w.space.heap.committed_writes();
+        let err = super::resident_field(&mut EvalCx::new(&mut w), obj, "ValueResolverChain").unwrap_err();
+        match err {
+            AttrError::BadData { reason } => assert!(reason.contains("array_dim"), "{reason}"),
+            other => panic!("expected AttrError::BadData, got {other:?}"),
+        }
+        assert_eq!(w.space.heap.committed_writes(), before, "static-array refusal must be write-free");
     }
 }
