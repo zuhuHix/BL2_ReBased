@@ -1451,6 +1451,12 @@ pub fn process_action_sequence(vm: &mut Vm, action: ObjRef, delta: f32) -> Resul
         message: "the object declares no bInitialized (not an action sequence)".to_string(),
     })?;
     let finished = vm.space.prop(class, "bDoWorkFinished");
+    if vm.parity != ParityMode::Reference {
+        require_scalar_bool(vm, initialized, "action-sequence bInitialized")?;
+        if let Some(fin) = finished {
+            require_scalar_bool(vm, fin, "action-sequence bDoWorkFinished")?;
+        }
+    }
     step(
         vm,
         action,
@@ -1465,6 +1471,18 @@ pub fn process_action_sequence(vm: &mut Vm, action: ObjRef, delta: f32) -> Resul
     )
 }
 
+fn require_scalar_bool(vm: &Vm, prop: PropId, label: &str) -> Result<(), VmError> {
+    let is_scalar_bool = vm
+        .space
+        .classes
+        .decl(prop)
+        .is_some_and(|decl| matches!(decl.kind, PropKind::Bool) && decl.array_dim == 1);
+    if !is_scalar_bool {
+        return Err(internal(&format!("{label} property is not a scalar bool")));
+    }
+    Ok(())
+}
+
 /// Whether `o` is destroyed or marked `bDeleteMe`.
 fn is_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let obj = vm.space.heap.get(o)?;
@@ -1472,14 +1490,7 @@ fn is_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
         return Ok(true);
     }
     if let Some(p) = vm.space.prop(obj.class, "bDeleteMe") {
-        let is_scalar_bool = vm
-            .space
-            .classes
-            .decl(p)
-            .is_some_and(|decl| matches!(decl.kind, PropKind::Bool) && decl.array_dim == 1);
-        if !is_scalar_bool {
-            return Err(internal("actor bDeleteMe property is not a scalar bool"));
-        }
+        require_scalar_bool(vm, p, "actor bDeleteMe")?;
         if matches!(vm.space.read(o, PropAddr::scalar(p))?, Value::Bool(true)) {
             return Ok(true);
         }
@@ -3668,5 +3679,76 @@ mod tests {
             other => panic!("expected VmError::Script for static-array bDeleteMe, got {other:?}"),
         }
         assert_eq!(r.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+
+    #[test]
+    fn process_action_sequence_rejects_non_scalar_gate_flags_write_free() {
+        use ow_object::layout::PropertyDecl;
+        let mut r = start(ParityMode::Off);
+        let obj_cls = r.vm.find_class("Core.Object").unwrap();
+
+        // 1. Static-array bInitialized[2] must fail write-free.
+        let mut bad_init = PropertyDecl::new(r.vm.space.names.intern("bInitialized"), PropKind::Bool);
+        bad_init.array_dim = 2;
+        let bad_init_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.StaticInitAction", Some(obj_cls), vec![bad_init])
+            .unwrap();
+        let o_init = r
+            .vm
+            .space
+            .alloc(bad_init_cls, "BadInit", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_action_sequence(&mut r.vm, o_init, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bInitialized"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bInitialized, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "bInitialized refusal must be write-free");
+
+        // 2. Static-array bDoWorkFinished[2] must fail write-free.
+        let good_init = PropertyDecl::new(r.vm.space.names.intern("bInitialized"), PropKind::Bool);
+        let mut bad_fin_arr = PropertyDecl::new(r.vm.space.names.intern("bDoWorkFinished"), PropKind::Bool);
+        bad_fin_arr.array_dim = 2;
+        let bad_fin_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.StaticFinishedAction", Some(obj_cls), vec![good_init, bad_fin_arr])
+            .unwrap();
+        let o_fin = r
+            .vm
+            .space
+            .alloc(bad_fin_cls, "BadFinArr", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_action_sequence(&mut r.vm, o_fin, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bDoWorkFinished"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bDoWorkFinished, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "bDoWorkFinished array refusal must be write-free");
+
+        // 3. Non-bool bDoWorkFinished (Int) must fail write-free.
+        let good_init2 = PropertyDecl::new(r.vm.space.names.intern("bInitialized"), PropKind::Bool);
+        let bad_fin_int = PropertyDecl::new(r.vm.space.names.intern("bDoWorkFinished"), PropKind::Int);
+        let bad_fin_int_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.IntFinishedAction", Some(obj_cls), vec![good_init2, bad_fin_int])
+            .unwrap();
+        let o_fin_int = r
+            .vm
+            .space
+            .alloc(bad_fin_int_cls, "BadFinInt", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_action_sequence(&mut r.vm, o_fin_int, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bDoWorkFinished"), "{message}"),
+            other => panic!("expected VmError::Script for non-bool bDoWorkFinished, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "bDoWorkFinished kind refusal must be write-free");
     }
 }
