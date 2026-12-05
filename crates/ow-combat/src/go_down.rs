@@ -137,6 +137,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Second Wind exit, kill-skill activation, and headless stand-ins (lane IMPL-SECOND-WIND-EXIT-AND-KILL-SKILLS,
     // decision 2026-12-04-33; unified with l13_injured_tail with zero overlapping native keys).
     crate::second_wind::register(vm)?;
+    // StatusEffectsComponent lifecycle & Hub Ruling 1 presentation stand-ins (lane IMPL-STATUS-EFFECTS-LIFECYCLE).
+    crate::status_effects::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");

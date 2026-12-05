@@ -27,7 +27,7 @@
 //!   nothing.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -35,6 +35,10 @@ use ow_vm::error::VmError;
 
 use crate::combat_music::bad;
 use crate::hit::bind_fn;
+
+/// VM service recording the exact `FuncId` when THIS module installed `notify_skill_event_native`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InstalledSkillEvent(pub FuncId);
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (section 5)";
@@ -84,14 +88,15 @@ fn scalar_object_slot(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, 
     }
 }
 
-/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
-pub fn notify_skill_event(
-    vm: &mut Vm,
+/// Write-free, load-free, RNG-free preflight of `SkillEffectManager.NotifySkillEvent`. Returns the validated
+/// `bAllowSkillActivation` `PropId` when the call is on the supported no-match / empty-deferred path.
+pub(crate) fn preflight_notify_skill_event(
+    vm: &Vm,
     manager: ObjRef,
     event_type: u8,
     instigator: Option<ObjRef>,
     has_pipeline: bool,
-) -> Result<(), VmError> {
+) -> Result<PropId, VmError> {
     resident_with(vm, manager, MANAGER_NOT_LOADED)?;
 
     // 1. Validate `bAllowSkillActivation` declaration, stored slot kind, and dry-run writability.
@@ -202,6 +207,18 @@ pub fn notify_skill_event(
         return Err(NotYet::not_ported(DEFERRED_ACTIVATIONS, RECORD).into());
     }
 
+    Ok(allow_prop)
+}
+
+/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
+pub fn notify_skill_event(
+    vm: &mut Vm,
+    manager: ObjRef,
+    event_type: u8,
+    instigator: Option<ObjRef>,
+    has_pipeline: bool,
+) -> Result<(), VmError> {
+    let allow_prop = preflight_notify_skill_event(vm, manager, event_type, instigator, has_pipeline)?;
     // 6. Supported path: no matching skill and empty deferred queue -> `bAllowSkillActivation = true`.
     vm.space.write(manager, PropAddr::scalar(allow_prop), Value::Bool(true))?;
     Ok(())
@@ -248,7 +265,19 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    bind_fn(vm, NOTIFY_SKILL_EVENT, notify_skill_event_native)
+    let was_bound = vm
+        .find_function(NOTIFY_SKILL_EVENT)
+        .ok()
+        .is_some_and(|id| vm.is_bound_unaudited(id));
+    bind_fn(vm, NOTIFY_SKILL_EVENT, notify_skill_event_native)?;
+    if !was_bound
+        && let Ok(id) = vm.find_function(NOTIFY_SKILL_EVENT)
+        && vm.is_bound_unaudited(id)
+        && vm.service::<InstalledSkillEvent>().is_none()
+    {
+        vm.add_service(InstalledSkillEvent(id))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
