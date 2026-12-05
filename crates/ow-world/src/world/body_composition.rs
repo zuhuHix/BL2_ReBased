@@ -1419,7 +1419,14 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
             }
             let declared = u32::from(byte(&field(vm, &a.data, "BitsRequiredForMaxSwitchValue", "InstanceDataUnion")?));
             let template_float = float(&field(vm, &a.data, "Float", "InstanceDataUnion")?);
-            let width = if declared != 0 { declared } else { (template_float as i64).max(0) as u32 };
+            if !template_float.is_finite() {
+                return Err(script(format!("InstanceDataUnion.Float is not finite ({template_float})")));
+            }
+            let width = if declared != 0 {
+                declared
+            } else {
+                (template_float as i64).clamp(0, i64::from(u32::MAX)) as u32
+            };
             let mask = if width >= 32 { u32::MAX } else { (1u32 << width).saturating_sub(1) };
             let mut val = (active_switch_values.wrapping_shr(bit_off & 31)) & mask;
             bit_off = bit_off.saturating_add(width);

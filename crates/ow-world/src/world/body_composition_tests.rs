@@ -3482,3 +3482,32 @@ fn pre_sol_residency_on_dereference_and_rebuild_sibling() {
     assert_eq!(Counters::read(&e.vm), before, "REBUILD with unloaded skeletal sibling write-free");
     assert!(e.vm.native_shadows().is_empty(), "zero native shadows");
 }
+
+/// Wave 3 Class E hardening (#907): non-finite `InstanceDataUnion.Float` in client-side replicated switch unpacking
+/// refuses write-free with `VmError::Script` before mask width conversion.
+#[test]
+fn client_apply_rejects_non_finite_template_float_write_free() {
+    for bad_float in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut e = env();
+        let mut sw = attachment(&mut e, A { ty: SWITCH, index: 1, ..A::default() });
+        let mut d = field(&e.vm, &sw, "Data", "b").unwrap();
+        set_field(&e.vm, &mut d, "BitsRequiredForMaxSwitchValue", Value::Byte(0), "u").unwrap();
+        set_field(&e.vm, &mut d, "Float", Value::Float(bad_float), "u").unwrap();
+        set_field(&e.vm, &mut d, "Int", Value::Int(0), "u").unwrap();
+        set_field(&e.vm, &mut sw, "Data", d, "b").unwrap();
+        let p = pawn_with(&mut e, vec![sw]);
+        put(&mut e.vm, p, "Role", Value::Byte(2));
+        let mut r = prop(&e.vm, p, "ReplicatedInstanceDataState");
+        set_field(&e.vm, &mut r, "bNeedToApplyThisState", Value::Bool(true), "r").unwrap();
+        set_field(&e.vm, &mut r, "SwitchStateBitField", Value::Int(1), "r").unwrap();
+        set_field(&e.vm, &mut r, "ActiveSwitchValues", Value::Int(1), "r").unwrap();
+        put(&mut e.vm, p, "ReplicatedInstanceDataState", r);
+
+        let before = Counters::read(&e.vm);
+        match run(&mut e, p) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+            other => panic!("expected VmError::Script for bad_float={bad_float}, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&e.vm), before, "non-finite Float refusal must be write-free");
+    }
+}
