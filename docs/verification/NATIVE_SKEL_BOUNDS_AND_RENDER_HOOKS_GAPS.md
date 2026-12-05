@@ -6,7 +6,7 @@ runtime code is edited here; a separate implementer lane implements these contra
 
 **Sources:**
 - `Borderlands2.exe`, read locally with the project's Ghidra 12.1.4 tooling (`tools/ghidra/run.ps1 -ReadOnly`, under the
-  machine lock `tools/ue_lock.ps1`) and a read-only local PE vtable census;
+  machine lock `tools/ue_lock.ps1`) and a read-only local class-table census;
 - the nine cooked code packages (`Core`, `Engine`, `GameFramework`, `GFxUI`, `AkAudio`, `IpDrv`,
   `OnlineSubsystemSteamworks`, `GearboxFramework`, `WillowGame`), read with `tools/ghidra/class_layout.py` and
   `research/script_disasm.py`.
@@ -16,12 +16,12 @@ no decompiler output, pseudo-code, addresses, offsets, bit positions, storage wi
 structure appear here. **Every rule in this document is UNVERIFIED in the running game** (no live `bl-sdk` session was
 run).
 
-**Scope.** This note supplies clean-room behavioural contracts for a follow-up implementation lane to close every
-remaining behavioural `NotRead` stop in two `ow-world` modules (runtime refusals remain on `main` until implemented):
-- `crates/ow-world/src/world/skeletal_bounds.rs` (9 `NotRead` sites: 8 behavioural sites resolved or reclassified to
-  their exact `LayerAbsent` / `VmError::Script` boundary; 1 intentional Hub port guard `TEMPLATE` documented and kept
-  until `new` applies templates);
-- `crates/ow-world/src/world/render_hooks.rs` (11 `NotRead` sites: 3 behavioural sites closed across full class
+**Scope.** This note supplies clean-room behavioural contracts for a follow-up implementation lane to close the listed
+behavioural `NotRead` stops across two `ow-world` modules (runtime refusals remain on `main` until implemented):
+- `crates/ow-world/src/world/skeletal_bounds.rs` (9 listed `NotRead` sites: 8 behavioural sites resolved or
+  reclassified to their exact `LayerAbsent` / `VmError::Script` boundary; 1 intentional Hub port guard `TEMPLATE`
+  documented and kept until `new` applies templates);
+- `crates/ow-world/src/world/render_hooks.rs` (11 listed `NotRead` sites: 3 behavioural sites closed across full class
   censuses, 1 reclassified to `LayerAbsent`, and 7 VM loader/setup guards kept unchanged).
 
 Both modules are read-only queries over resident state (zero heap writes and zero lazy loads on refusal, so every
@@ -32,23 +32,23 @@ It extends [NATIVE_COMPONENT_BOUNDS.md](NATIVE_COMPONENT_BOUNDS.md) (section 9) 
 
 ---
 
-## 0. Complete `NotRead` disposition map
+## 0. Listed `NotRead` disposition map
 
-### 0.1 `crates/ow-world/src/world/skeletal_bounds.rs` (9 sites)
+### 0.1 `crates/ow-world/src/world/skeletal_bounds.rs` (9 listed sites)
 
 | Line | Guard / constant | Kind | Disposition | Section |
 |---|---|---|---|---|
-| 117 | `SLEEPING` (sleeping rigid body's owner test) | Behavioural | **Closed:** the unread test is `GWorld.HasBegunPlay()` (`WorldInfo.bBegunPlay`); when true (sleeping body keeps previous bounds), reclassify to `LayerAbsent(BOUNDS_LAYER)` | Section 1.1 |
-| 122 | `SKIP_POSE` (`bSkipUpdateSkelPose` keeps previous bounds) | Layer gap | **Reclassified:** native returns early keeping previous `Bounds` -> `LayerAbsent(BOUNDS_LAYER)` | Section 1.2 |
-| 126 | `DETAIL_MODE` (`DetailMode > 0`) | Behavioural | **Closed:** compares `DetailMode > GSystemSettings.DetailMode` (forces `visible = false` -> Source a when above engine detail mode; `DM_High` = 2 default PC harness input) | Section 1.3 |
-| 138 | `HIDDEN_NO_MESH` (Source a with `SkeletalMesh == None`) | Behavioural | **Closed:** native dereferences `SkeletalMesh` without null check -> `VmError::Script` | Section 1.4 |
-| 154 | `WORLD_TRANSFORM` (Source b non-simple transform) | Behavioural | **Closed:** exact `USkeletalMeshComponent::CalcLocalToWorld` and `FBoxSphereBounds::TransformBy` formula | Section 1.6 |
-| 156 | `PARENT_ROOT` (Source b root offset) | Behavioural | **Closed:** adds `ParentAnimComponent.RootBoneTranslation` (not `this.RootBoneTranslation`), transforms by `this.LocalToWorld`, scales extent by `this.BoundsScale` | Section 1.5 |
-| 177 | `TEMPLATE` (Source e, no `SkeletalMesh`) | Hub port guard | **Keep unchanged** until `new` applies component templates (native Source e is completely read: `PrimitiveComponent::UpdateBounds` sets origin 0, extent 262144, returns at once) | Section 1.8 |
-| 264 | `WORLD_TRANSFORM` (Sources a/f non-simple transform) | Behavioural | **Closed:** exact `CalcLocalToWorld` and `TransformBy` formula | Section 1.6 |
-| 267 | `PER_BONE` (non-empty `SpaceBases` and `PerPolyCollisionBones`) | Behavioural + layer | **Closed / reclassified:** exact per-bone KDOP AABB transform and bounds union read -> `LayerAbsent("a skeletal mesh's per-poly bone KDOPs")` | Section 1.7 |
+| 117 | `SLEEPING` (sleeping rigid body's owner test) | Behavioural | **Closed:** the unread test checks whether the world has begun play (`WorldInfo.bBegunPlay`); when true (sleeping body keeps previous bounds), reclassify to `LayerAbsent(BOUNDS_LAYER)` | Section 1.1 |
+| 122 | `SKIP_POSE` (`bSkipUpdateSkelPose` keeps previous bounds) | Layer gap | **Reclassified:** native returns early keeping previous `Bounds`, reclassifying to `LayerAbsent(BOUNDS_LAYER)` | Section 1.2 |
+| 126 | `DETAIL_MODE` (`DetailMode > 0`) | Behavioural | **Closed:** compares `DetailMode` against the engine global detail-mode setting (forcing not-visible / Source a when above engine detail mode; `DM_High` = 2 default PC harness input) | Section 1.3 |
+| 138 | `HIDDEN_NO_MESH` (Source a with `SkeletalMesh == None`) | Behavioural | **Closed:** native dereferences `SkeletalMesh` without a null check, yielding `VmError::Script` | Section 1.4 |
+| 154 | `WORLD_TRANSFORM` (Source b non-simple transform) | Behavioural | **Closed:** exact skeletal local-to-world and bounding-box transform formula | Section 1.6 |
+| 156 | `PARENT_ROOT` (Source b root offset) | Behavioural | **Closed:** adds `ParentAnimComponent.RootBoneTranslation` (not the component's own `RootBoneTranslation`), transforms by the component's `LocalToWorld`, and scales extent by the component's `BoundsScale` | Section 1.5 |
+| 177 | `TEMPLATE` (Source e, no `SkeletalMesh`) | Hub port guard | **Keep unchanged** until `new` applies component templates (native Source e is completely read: base `Engine.PrimitiveComponent` bounds update sets origin 0, extent 262144, and returns at once) | Section 1.8 |
+| 264 | `WORLD_TRANSFORM` (Sources a/f non-simple transform) | Behavioural | **Closed:** exact skeletal local-to-world and bounding-box transform formula | Section 1.6 |
+| 267 | `PER_BONE` (non-empty `SpaceBases` and `PerPolyCollisionBones`) | Behavioural + layer | **Closed / reclassified:** exact per-bone KDOP AABB transform and bounds union read, reclassifying to `LayerAbsent("a skeletal mesh's per-poly bone KDOPs")` | Section 1.7 |
 
-### 0.2 `crates/ow-world/src/world/render_hooks.rs` (11 sites)
+### 0.2 `crates/ow-world/src/world/render_hooks.rs` (11 listed sites)
 
 | Line | Guard / constant | Kind | Disposition | Section |
 |---|---|---|---|---|
@@ -61,23 +61,23 @@ It extends [NATIVE_COMPONENT_BOUNDS.md](NATIVE_COMPONENT_BOUNDS.md) (section 9) 
 | 249 | `PAWN_UNLISTED` (`IsPlayerPawn` unlisted native class) | Behavioural | **Closed:** full 21-class `Pawn` census (only 2 native bodies across all 21 classes) | Section 2.1 |
 | 304 | `PAWN_TEST` (hook 2 unlisted pawn class) | Behavioural | **Closed:** same 21-class `Pawn` census | Section 2.1 |
 | 327 | `CAMERA_TEST` (`UsingFirstPersonCamera` non-Willow PC) | Behavioural | **Closed:** full 7-class `PlayerController` census (only 2 native bodies; base reads `PlayerCamera.CameraStyle == 'FirstPerson'` and `Player.IsA(LocalPlayer)`) | Section 2.2 |
-| 392 | `STATIC_LIGHTMAP` (`StaticMeshComponent.LODData[0].LightMap`) | Layer gap | **Reclassified:** native rule already read; undecoded native bulk `LODData` -> `LayerAbsent("a static mesh component's LOD lightmap data")` | Section 2.3 |
+| 392 | `STATIC_LIGHTMAP` (`StaticMeshComponent.LODData[0].LightMap`) | Layer gap | **Reclassified:** native rule already read; undecoded native bulk `LODData` reclassifies to `LayerAbsent("a static mesh component's LOD lightmap data")` | Section 2.3 |
 
 ---
 
-## 1. `USkeletalMeshComponent::UpdateBounds` and `CalcLocalToWorld` (`skeletal_bounds.rs`)
+## 1. `Engine.SkeletalMeshComponent` bounds update and local-to-world transform (`skeletal_bounds.rs`)
 
 **Status:** UNVERIFIED in game.
 
 ### 1.1 Step 1 (`SLEEPING`) — the unread test is `WorldInfo.bBegunPlay`
 
-In [NATIVE_COMPONENT_BOUNDS.md](NATIVE_COMPONENT_BOUNDS.md) section 9.3 step 1, `USkeletalMeshComponent::UpdateBounds`
-returns early (keeping its previous `Bounds`) when `Owner != None`, `Owner.Physics == PHYS_RigidBody`,
+In [NATIVE_COMPONENT_BOUNDS.md](NATIVE_COMPONENT_BOUNDS.md) section 9.3 step 1, `Engine.SkeletalMeshComponent` bounds
+update returns early (keeping its previous `Bounds`) when `Owner` is non-None, `Owner.Physics == PHYS_RigidBody`,
 `FramesPhysicsAsleep > 5`, and an unidentified test passes.
 
-Reading the call site and callee proves that the test is **`GWorld.HasBegunPlay()`**: it checks that the world's
-persistent level has a non-null `WorldInfo` (first actor of the persistent level) whose **`bBegunPlay`** bool property
-is true. It is **not** a physics-state property on `Owner`.
+Reading the call site and callee shows that the test checks whether the world has begun play: it verifies that the
+world's persistent level has a non-null `WorldInfo` (first actor of the persistent level) whose **`bBegunPlay`** bool
+property is true. It is **not** a physics-state property on `Owner`.
 
 **`ParityMode::Off` contract:**
 - Read `WorldInfo.bBegunPlay` (already maintained by `ow-world`; treated as `false` when no world exists or play has
@@ -91,29 +91,29 @@ is true. It is **not** a physics-state property on `Owner`.
 
 ### 1.2 Step 2 (`SKIP_POSE`) — early return keeping previous `Bounds`
 
-When `bSkipUpdateSkelPose` is true, `USkeletalMeshComponent::UpdateBounds` immediately returns without writing
+When `bSkipUpdateSkelPose` is true, `Engine.SkeletalMeshComponent` bounds update immediately returns without writing
 `Bounds`, preserving whatever `Bounds` the component previously held. There is no unread logic here; because the port
 stores no previous `Bounds`, reclassify `SKIP_POSE` from `NotRead` to `LayerAbsent(BOUNDS_LAYER)`.
 
-### 1.3 Step 3 (`DETAIL_MODE`) — comparison against `GSystemSettings.DetailMode`
+### 1.3 Step 3 (`DETAIL_MODE`) — comparison against engine detail-mode setting
 
-`UpdateBounds` compares the component's `DetailMode` byte (`Engine.Scene.EDetailMode`: `DM_Low = 0`, `DM_Medium = 1`,
-`DM_High = 2`) against the engine's global detail-mode setting (`GSystemSettings.DetailMode`):
-- When `DetailMode` is numerically greater than `GSystemSettings.DetailMode`, visibility is forced false (routing to
-  Source a, using the mesh's fixed stored bounds).
-- Otherwise (in game, where `GIsGame` is true and `GIsEditor` is false), the component is visible whenever
-  `bCastHiddenShadow` is true, or whenever `HiddenGame` is false and at least one of `Owner == None`, `Owner.bHidden`
-  false, or `bIgnoreOwnerHidden` true holds.
+The bounds update compares the component's `DetailMode` byte (`Engine.Scene.EDetailMode`: `DM_Low = 0`,
+`DM_Medium = 1`, `DM_High = 2`) against the engine's global detail-mode setting:
+- When `DetailMode` is numerically greater than the engine's global detail-mode setting, visibility is forced false
+  (routing to Source a, using the mesh's fixed stored bounds).
+- Otherwise (in game mode, outside the editor), the component is visible whenever `bCastHiddenShadow` is true, or
+  whenever `HiddenGame` is false and at least one of `Owner == None`, `Owner.bHidden` false, or `bIgnoreOwnerHidden`
+  true holds.
 
 **`ParityMode::Off` contract:** treat the engine's detail mode as a PC default harness constant `DM_High` (`2`,
-logged **UNVERIFIED** in game, matching `GIsGame = true` / `GIsEditor = false` in
+logged **UNVERIFIED** in game, matching the in-game non-editor harness defaults in
 [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md), or configurable on the world when a test overrides
 it). When `DetailMode` exceeds that setting, treat the component as not visible (routing to Source a); otherwise
 evaluate visibility normally with no `DETAIL_MODE` refusal.
 
 ### 1.4 Source a (`HIDDEN_NO_MESH`) — unchecked `SkeletalMesh` dereference
 
-Confirmed directly in `USkeletalMeshComponent::UpdateBounds`: when the component is not visible or
+Confirmed directly in `Engine.SkeletalMeshComponent` bounds update: when the component is not visible or
 `bComponentUseFixedSkelBounds` is true, the native reads `SkeletalMesh` and immediately reads the mesh's stored
 `Bounds` **with no null check**. A hidden or fixed-bounds `SkeletalMeshComponent` with `SkeletalMesh == None`
 dereferences a null pointer in the game executable.
@@ -123,25 +123,24 @@ hidden or fixed-bounds SkeletalMeshComponent has SkeletalMesh == None").
 
 ### 1.5 Source b (`PARENT_ROOT`) — uses `ParentAnimComponent.RootBoneTranslation`
 
-Confirmed directly in `USkeletalMeshComponent::UpdateBounds`: when the component is visible,
+Confirmed directly in `Engine.SkeletalMeshComponent` bounds update: when the component is visible,
 `bComponentUseFixedSkelBounds` is false, and `ParentAnimComponent` is set with its own `bComponentUseFixedSkelBounds`
 true and a non-null `SkeletalMesh`:
 - The local box origin is **`ParentAnimComponent.SkeletalMesh.Bounds.Origin + ParentAnimComponent.RootBoneTranslation`**
-  (it adds the **parent** component's `RootBoneTranslation`, **not** `this.RootBoneTranslation`).
-- That local box (`origin`, `ParentAnimComponent.SkeletalMesh.Bounds.BoxExtent`, `SphereRadius`) is transformed by
-  **`this.LocalToWorld`** (section 1.6), then widened by any per-bone step on `this` (section 1.7), and finally its
-  extent and radius are multiplied by **`this.BoundsScale`**.
+  (it adds the **parent** component's `RootBoneTranslation`, **not** the component's own `RootBoneTranslation`).
+- That local box (`origin`, `ParentAnimComponent.SkeletalMesh.Bounds.BoxExtent`, `SphereRadius`) is transformed by the
+  component's **`LocalToWorld`** (section 1.6), then widened by any per-bone step on the component (section 1.7), and
+  finally its extent and radius are multiplied by the component's **`BoundsScale`**.
 
 **`ParityMode::Off` contract:** close `PARENT_ROOT` by reading `ParentAnimComponent.RootBoneTranslation` and passing
-the parent mesh's stored bounds plus parent root translation through the same `LocalToWorld` transform and
-`this.BoundsScale` as Sources a and f.
+the parent mesh's stored bounds plus parent root translation through the same `LocalToWorld` transform and component
+`BoundsScale` as Sources a and f.
 
-### 1.6 `WORLD_TRANSFORM` — exact `LocalToWorld` and `FBoxSphereBounds::TransformBy` rules
+### 1.6 `WORLD_TRANSFORM` — exact `LocalToWorld` and box-bounds transform rules
 
-Reading `UPrimitiveComponent::SetTransformedToWorld`, `USkeletalMeshComponent::SetTransformedToWorld`,
-`USkeletalMeshComponent::CalcLocalToWorld`, and `USkeletalMeshComponent::UpdateBounds` gives the complete, exact
-transform maths for Sources a, b, and f (using UE3 row-vector matrix convention `v_world = v_local * M`, where rows
-`M[0]`, `M[1]`, `M[2]` are the transformed X, Y, Z basis axes and row `M[3]` is the translation):
+Reading primitive and skeletal component world-transform setup, local-to-world computation, and bounds update gives the
+complete, exact transform maths for Sources a, b, and f (using UE3 row-vector matrix convention `v_world = v_local * M`,
+where rows `M[0]`, `M[1]`, `M[2]` are the transformed X, Y, Z basis axes and row `M[3]` is the translation):
 
 - **Parent matrix `M_parent` (`ParentToWorld`):**
   - For a component attached directly to its `Owner` (where `Owner` is the receiver and the component is not
@@ -178,30 +177,32 @@ transform maths for Sources a, b, and f (using UE3 row-vector matrix convention 
       already read in `skeletal_mesh.rs`, [NATIVE_SKELMESH_MESH_CHANGE.md](NATIVE_SKELMESH_MESH_CHANGE.md) step 11).
     - Left-multiply: **`LocalToWorld = M_mesh * M`** (when `Origin` and `RotOrigin` are both zero, `M_mesh` is identity
       and `LocalToWorld` equals `M`).
-- **Transforming the stored box (`FBoxSphereBounds::TransformBy(LocalToWorld)`):**
-  - Local origin `o = mesh.Bounds.Origin + root_bone_translation` (using `this.RootBoneTranslation` on Sources a and f,
-    and `ParentAnimComponent.RootBoneTranslation` on Source b).
+- **Transforming the stored box by `LocalToWorld`:**
+  - Local origin `o = mesh.Bounds.Origin + root_bone_translation` (using the component's own `RootBoneTranslation` on
+    Sources a and f, and `ParentAnimComponent.RootBoneTranslation` on Source b).
   - World origin: `Origin[k] = o.x * M[0][k] + o.y * M[1][k] + o.z * M[2][k] + M[3][k]`.
   - World box extent (the per-axis maximum over all eight `(+/-ex, +/-ey, +/-ez)` corners):
     `BoxExtent[k] = |ex * M[0][k]| + |ey * M[1][k]| + |ez * M[2][k]|`.
-  - Step 7 (`BoundsScale`): multiply `BoxExtent[k]` by `this.BoundsScale` (origin is unscaled and nothing is added).
+  - Step 7 (`BoundsScale`): multiply `BoxExtent[k]` by the component's `BoundsScale` (origin is unscaled and nothing is
+    added).
 
 **`ParityMode::Off` contract:** replace the `simple_transform` restriction and `WORLD_TRANSFORM` `NotRead` stops at
-lines 154 and 264 with this full `LocalToWorld` plus `TransformBy` calculation (validating the newly read properties:
-`bRemoveRootBoneScale`, `bForceRawOffset`, `bTransformFromAnimParent`, `SkeletalMesh.Origin`, `SkeletalMesh.RotOrigin`;
-refusing with `LayerAbsent` only when `Owner` differs from the receiver or `bTransformFromAnimParent` is non-zero with
-a non-null `ParentAnimComponent`).
+lines 154 and 264 with this full `LocalToWorld` plus bounding-box transform calculation (validating the newly read
+properties: `bRemoveRootBoneScale`, `bForceRawOffset`, `bTransformFromAnimParent`, `SkeletalMesh.Origin`,
+`SkeletalMesh.RotOrigin`; refusing with `LayerAbsent` only when `Owner` differs from the receiver or
+`bTransformFromAnimParent` is non-zero with a non-null `ParentAnimComponent`).
 
 ### 1.7 Step 6 (`PER_BONE`) — per-poly collision bone KDOP union
 
-Confirmed directly in `USkeletalMeshComponent::UpdateBounds`: after Sources a, b, c, d, or f (not Source e), whenever
-`SkeletalMesh` is non-null and `SpaceBases` is non-empty, each entry in `SkeletalMesh.PerPolyBoneKDOPs` paired with
-the corresponding bone name in `SkeletalMesh.PerPolyCollisionBones` widens `this.Bounds` when all of the following
-hold: the bone name matches a reference bone index in `SkeletalMesh`, the entry's KDOP tree has non-empty nodes, and
-the bone's world matrix `M_bone` has absolute 3x3 determinant strictly greater than `0.0001`. Each bone's world matrix
-composes its component-space bone matrix (sourced from `ParentAnimComponent.SpaceBases` via `ParentBoneMap` when
-`ParentAnimComponent` is set, otherwise from `this.SpaceBases`) with `this.LocalToWorld`; transforming the eight
-corners of the entry's local KDOP AABB (`Min..Max`) by `M_bone` yields a world AABB that is unioned into `this.Bounds`.
+Confirmed directly in `Engine.SkeletalMeshComponent` bounds update: after Sources a, b, c, d, or f (not Source e),
+whenever `SkeletalMesh` is non-null and `SpaceBases` is non-empty, each entry in `SkeletalMesh.PerPolyBoneKDOPs` paired
+with the corresponding bone name in `SkeletalMesh.PerPolyCollisionBones` widens the component's `Bounds` when all of
+the following hold: the bone name matches a reference bone index in `SkeletalMesh`, the entry's KDOP tree has non-empty
+nodes, and the bone's world matrix `M_bone` has absolute 3x3 determinant strictly greater than `0.0001`. Each bone's
+world matrix composes its component-space bone matrix (sourced from `ParentAnimComponent.SpaceBases` via `ParentBoneMap`
+when `ParentAnimComponent` is set, otherwise from the component's own `SpaceBases`) with the component's
+`LocalToWorld`; transforming the eight corners of the entry's local KDOP AABB (`Min..Max`) by `M_bone` yields a world
+AABB that is unioned into the component's `Bounds`.
 
 Because `PerPolyBoneKDOPs` is cooked native collision tree data on `SkeletalMesh` that `ow-world`'s skeletal data layer
 does not decode, reclassify `PER_BONE` (line 267) from `NotRead` to
@@ -211,7 +212,7 @@ non-empty.
 ### 1.8 Source e (`TEMPLATE`, line 177) — Hub port guard
 
 In the native, Source e (`SkeletalMesh == None` on a visible, non-fixed-bounds component with no parent/physics source)
-is completely read: it calls `UPrimitiveComponent::UpdateBounds`, setting `Origin = (0, 0, 0)`,
+is completely read: it runs the base `Engine.PrimitiveComponent` bounds update, setting `Origin = (0, 0, 0)`,
 `BoxExtent = (262144.0, 262144.0, 262144.0)`, `SphereRadius = sqrt(3) * 262144.0`, and returning immediately (skipping
 per-bone union and `BoundsScale`).
 
@@ -221,11 +222,11 @@ None` where the game had a template mesh). Keep `TEMPLATE` unchanged until `new`
 
 ---
 
-## 2. Body-composition render hooks and `Pawn.IsPlayerPawn` (`render_hooks.rs`)
+## 2. Body-composition render hooks and `Engine.Pawn.IsPlayerPawn` (`render_hooks.rs`)
 
 **Status:** UNVERIFIED in game.
 
-### 2.1 Complete 21-class census of `Pawn.IsPlayerPawn()` (`PAWN_TEST` and `PAWN_UNLISTED`)
+### 2.1 Complete 21-class census of `Engine.Pawn.IsPlayerPawn()` (`PAWN_TEST` and `PAWN_UNLISTED`)
 
 Across all **21** classes in the `Engine.Pawn` hierarchy in the nine cooked packages (20 native classes plus 1
 script-only class, `WillowGame.WillowVehicle_Turret`, which inherits `WillowVehicle`), `IsPlayerPawn()` has only
@@ -233,10 +234,10 @@ script-only class, `WillowGame.WillowVehicle_Turret`, which inherits `WillowVehi
 
 | Implementation | Classes (21 total) | Native behaviour |
 |---|---|---|
-| **`WillowPlayerPawn`** (1 class) | `WillowGame.WillowPlayerPawn` | Always returns **`true`** (does not read `Controller`) |
+| **`WillowGame.WillowPlayerPawn`** (1 class) | `WillowGame.WillowPlayerPawn` | Always returns **`true`** (does not read `Controller`) |
 | **Base `Engine.Pawn`** (20 classes) | `Engine.Pawn`, `GameFramework.GamePawn`, `GearboxFramework.GearboxPawn`, `Engine.MatineePawn`, `Engine.Scout`, `Engine.Vehicle`, `Engine.SVehicle`, `WillowGame.WillowPawn`, `WillowGame.WillowAIPawn`, `WillowGame.WillowAICranePawn`, `WillowGame.DeployableTurretActor`, `WillowGame.WillowScout`, `WillowGame.WillowVehicleBase`, `WillowGame.WillowVehicle`, `WillowGame.WillowWeaponPawn`, `WillowGame.WillowVehicle_ChopperVehicle`, `WillowGame.WillowVehicle_FlyingVehicle`, `WillowGame.WillowVehicle_Tank`, `WillowGame.WillowVehicle_Turret`, `WillowGame.WillowVehicle_WheeledVehicle` | Returns **`true`** iff `Controller` is non-null and `Controller.bIsPlayer` is true |
 
-(Any non-`Pawn` `Engine.Actor` inherits `Actor::IsPlayerPawn()`, which returns `false`.)
+(Any non-`Pawn` `Engine.Actor` inherits `Engine.Actor.IsPlayerPawn()`, which returns `false`.)
 
 **`ParityMode::Off` contract:** in `render_hooks::pawn_rule`, dispatch by class hierarchy:
 - Any `WillowGame.WillowPlayerPawn` (or subclass) yields `PawnRule::Pass` (`true`) without inspecting `Controller`.
@@ -246,7 +247,7 @@ script-only class, `WillowGame.WillowVehicle_Turret`, which inherits `WillowVehi
 - Any non-`Pawn` `Engine.Actor` yields `PawnRule::Fail` (`false`).
 - This closes `PAWN_UNLISTED` (line 249) and `PAWN_TEST` (line 304) for every `Pawn` and `Actor` class in the game.
 
-### 2.2 Complete 7-class census of `PlayerController.UsingFirstPersonCamera()` (`CAMERA_TEST`)
+### 2.2 Complete 7-class census of `Engine.PlayerController.UsingFirstPersonCamera()` (`CAMERA_TEST`)
 
 Across all **7** classes in the `Engine.PlayerController` hierarchy in the nine cooked packages (5 native classes plus
 2 script-only classes: `Engine.Admin` extending `PlayerController`, and `WillowGame.WillowPendingLevelPlayerController`
@@ -254,12 +255,12 @@ extending `WillowPlayerController`), `UsingFirstPersonCamera()` has only **two**
 
 | Implementation | Classes (7 total) | Native behaviour |
 |---|---|---|
-| **`WillowPlayerController`** (2 classes) | `WillowGame.WillowPlayerController`, `WillowGame.WillowPendingLevelPlayerController` | Returns **`true`** iff both `bBehindView` and `bViewingThirdPersonMenu` are false |
+| **`WillowGame.WillowPlayerController`** (2 classes) | `WillowGame.WillowPlayerController`, `WillowGame.WillowPendingLevelPlayerController` | Returns **`true`** iff both `bBehindView` and `bViewingThirdPersonMenu` are false |
 | **Base `Engine.PlayerController`** (5 classes) | `Engine.PlayerController`, `Engine.Admin`, `Engine.DebugCameraController`, `GameFramework.GamePlayerController`, `GearboxFramework.GearboxPlayerController` | Returns **`true`** iff `Player` is non-null and an instance of `Engine.LocalPlayer`, and either `PlayerCamera` is null or `PlayerCamera.CameraStyle` matches `'FirstPerson'` case-insensitively |
 
-Every property read by base `Engine.PlayerController::UsingFirstPersonCamera()` is cross-checked in `Engine.upk`:
+Every property read by base `Engine.PlayerController.UsingFirstPersonCamera()` is cross-checked in `Engine.upk`:
 - `Engine.PlayerController.PlayerCamera`: `ObjectProperty` (`Engine.Camera`)
-- `Engine.Camera.CameraStyle`: `NameProperty` (case-insensitive `FName` comparison against `"FirstPerson"`)
+- `Engine.Camera.CameraStyle`: `NameProperty` (case-insensitive name comparison against `"FirstPerson"`)
 - `Engine.PlayerController.Player`: `ObjectProperty` (`Engine.Player`)
 - `Engine.LocalPlayer`: class in `Engine` (subclass of `Engine.Player`)
 
@@ -292,8 +293,8 @@ not unread behaviour: reclassify it from `NotRead` to
 
 ### 2.4 Unchanged VM loader and setup guards in `render_hooks.rs` (7 sites)
 
-The remaining 7 `NotRead` sites in `crates/ow-world/src/world/render_hooks.rs` are VM residency and setup guards (not
-unread native behaviour) and stay unchanged:
+The remaining 7 listed `NotRead` sites in `crates/ow-world/src/world/render_hooks.rs` are VM residency and setup guards
+(not unread native behaviour) and stay unchanged:
 - `NOT_SETTLED` (line 137): component template handle not loaded at setup.
 - `GEAR_INTERFACE` (lines 145 and 149): interface class not present in class table / code index.
 - `GEAR_UNRESOLVED` (line 169): class interface table entry not resolved at setup.
@@ -309,38 +310,39 @@ All tests use synthetic packages and objects only (no game-derived data).
 
 1. **`skeletal_bounds.rs`:**
    - **Step 1 (`SLEEPING`):** `Owner.Physics == PHYS_RigidBody` and `FramesPhysicsAsleep == 6` with
-     `WorldInfo.bBegunPlay == false` -> proceeds normally (no refusal); with `WorldInfo.bBegunPlay == true` ->
-     refuses with `LayerAbsent(BOUNDS_LAYER)` (not `NotRead`).
-   - **Step 2 (`SKIP_POSE`):** `bSkipUpdateSkelPose == true` -> `LayerAbsent(BOUNDS_LAYER)`.
+     `WorldInfo.bBegunPlay == false` proceeds normally (no refusal); with `WorldInfo.bBegunPlay == true` refuses with
+     `LayerAbsent(BOUNDS_LAYER)` (not `NotRead`).
+   - **Step 2 (`SKIP_POSE`):** `bSkipUpdateSkelPose == true` yields `LayerAbsent(BOUNDS_LAYER)`.
    - **Step 3 (`DETAIL_MODE`):** `DetailMode == 1` (`DM_Medium`) and `DetailMode == 2` (`DM_High`) pass under default PC
-     detail mode (`2`); `DetailMode == 3` (above engine detail mode) forces `visible = false` and takes Source a.
+     detail mode (`2`); `DetailMode == 3` (above engine detail mode) forces visibility false and takes Source a.
    - **Source a (`HIDDEN_NO_MESH`):** `HiddenGame == true` (or `bComponentUseFixedSkelBounds == true`) with
-     `SkeletalMesh == None` -> `VmError::Script`.
+     `SkeletalMesh == None` yields `VmError::Script`.
    - **Source b (`PARENT_ROOT`):** `ParentAnimComponent` with `bComponentUseFixedSkelBounds == true`, resident parent
-     mesh with stored bounds, non-zero `ParentAnimComponent.RootBoneTranslation`, and distinct `this.RootBoneTranslation`:
-     origin uses `ParentAnimComponent.RootBoneTranslation` (ignoring `this.RootBoneTranslation`), transformed by
-     `this.LocalToWorld`, with extent scaled by `this.BoundsScale`.
+     mesh with stored bounds, non-zero `ParentAnimComponent.RootBoneTranslation`, and distinct component
+     `RootBoneTranslation`: origin uses `ParentAnimComponent.RootBoneTranslation` (ignoring the component's own
+     `RootBoneTranslation`), transformed by the component's `LocalToWorld`, with extent scaled by the component's
+     `BoundsScale`.
    - **`WORLD_TRANSFORM`:** test non-zero `Owner.Rotation` (e.g. 90-degree yaw), non-uniform `DrawScale3D` / `Scale3D`,
      non-zero `Owner.PrePivot`, scaled + translated component (`Component.Translation` scaled by `Owner`'s scale),
      `AbsoluteTranslation` / `AbsoluteRotation` / `AbsoluteScale`, non-zero `bRemoveRootBoneScale` (ignoring component
      `Scale`), and non-zero `SkeletalMesh.Origin` / `RotOrigin` (applied when `bForceRawOffset` is zero, skipped when
      non-zero).
-   - **Step 6 (`PER_BONE`):** `SpaceBases` non-empty and `PerPolyCollisionBones` non-empty ->
+   - **Step 6 (`PER_BONE`):** `SpaceBases` non-empty and `PerPolyCollisionBones` non-empty yields
      `LayerAbsent("a skeletal mesh's per-poly bone KDOPs")`.
-   - **Source e (`TEMPLATE`):** `SkeletalMesh == None` on visible non-fixed component -> keeps `TEMPLATE` guard.
+   - **Source e (`TEMPLATE`):** `SkeletalMesh == None` on visible non-fixed component keeps the `TEMPLATE` guard.
 2. **`render_hooks.rs`:**
-   - **`Pawn.IsPlayerPawn` (`PAWN_TEST` / `PAWN_UNLISTED`):** `WillowVehicle`, `SVehicle`, `DeployableTurretActor`,
-     `Scout`, `GamePawn` with `Controller.bIsPlayer == true` -> `true`; with `Controller == None` or `bIsPlayer ==
-     false` -> `false`; `WillowPlayerPawn` with `Controller == None` -> `true`. No `PAWN_UNLISTED` / `PAWN_TEST`
-     refusal for any `Pawn` subclass.
-   - **`PlayerController.UsingFirstPersonCamera` (`CAMERA_TEST`):**
+   - **`Engine.Pawn.IsPlayerPawn` (`PAWN_TEST` / `PAWN_UNLISTED`):** `WillowVehicle`, `SVehicle`,
+     `DeployableTurretActor`, `Scout`, `GamePawn` with `Controller.bIsPlayer == true` yield `true`; with
+     `Controller == None` or `bIsPlayer == false` yield `false`; `WillowPlayerPawn` with `Controller == None` yields
+     `true`. No `PAWN_UNLISTED` / `PAWN_TEST` refusal for any `Pawn` subclass.
+   - **`Engine.PlayerController.UsingFirstPersonCamera` (`CAMERA_TEST`):**
      - `GearboxPlayerController`, `Engine.PlayerController`, `DebugCameraController`, `Admin` with `PlayerCamera == None`
-       and `Player` an `Engine.LocalPlayer` -> `Pass`; with `PlayerCamera.CameraStyle == 'FirstPerson'` and `LocalPlayer`
-       -> `Pass`; with `PlayerCamera.CameraStyle == 'ThirdPerson'` -> `Fail`; with `Player == None` or a non-`LocalPlayer`
-       `Player` -> `Fail`; with unloaded `PlayerCamera` -> `Undecided(NOT_LOADED)`.
+       and `Player` an `Engine.LocalPlayer` yield `Pass`; with `PlayerCamera.CameraStyle == 'FirstPerson'` and
+       `LocalPlayer` yield `Pass`; with `PlayerCamera.CameraStyle == 'ThirdPerson'` yield `Fail`; with `Player == None`
+       or a non-`LocalPlayer` `Player` yield `Fail`; with unloaded `PlayerCamera` yield `Undecided(NOT_LOADED)`.
      - `WillowPendingLevelPlayerController` (script subclass of `WillowPlayerController`) uses the `WillowPlayerController`
        rule (both `bBehindView` and `bViewingThirdPersonMenu` false).
-   - **Hook 3 (`STATIC_LIGHTMAP`):** made `StaticMeshComponent` with `bAcceptsLights == true` ->
+   - **Hook 3 (`STATIC_LIGHTMAP`):** made `StaticMeshComponent` with `bAcceptsLights == true` yields
      `LayerAbsent("a static mesh component's LOD lightmap data")` (not `NotRead`).
 
 ---
@@ -350,7 +352,7 @@ All tests use synthetic packages and objects only (no game-derived data).
 No real-game session was granted or run. The rules above stay **UNVERIFIED** until confirmed live:
 
 1. On a rotated and non-uniformly scaled skeletal mesh actor with `bComponentUseFixedSkelBounds = true`, read
-   `Bounds.Origin` and `Bounds.BoxExtent` and compare against the `CalcLocalToWorld` + `TransformBy` + `BoundsScale`
+   `Bounds.Origin` and `Bounds.BoxExtent` and compare against the local-to-world, box-transform, and `BoundsScale`
    formula (including `SkeletalMesh.Origin` / `RotOrigin` and `Owner.PrePivot`).
 2. On a skeletal attachment with `ParentAnimComponent.bComponentUseFixedSkelBounds = true` and non-zero
    `ParentAnimComponent.RootBoneTranslation`, verify `Bounds.Origin` includes `ParentAnimComponent.RootBoneTranslation`.
