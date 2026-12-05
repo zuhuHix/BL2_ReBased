@@ -60,6 +60,24 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-INVENTORY-GLOBALS-AND-MATERIAL-INSTANCES-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-inventory-globals-and-material-instances-gaps from main 36afe723):** AI-assisted (Antigravity).
+`NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md` closes all 13 remaining `NotRead` stops across
+`crates/ow-inventory/src/globals.rs` (7 sites) and `crates/ow-inventory/src/equip/material_instances.rs` (6 sites):
+(1) `WillowGlobals.GetGlobalsDefinition` first-load path (both null and non-`GlobalsDefinition` values) overwrites
+`TheGlobalsDefinition` from `DefaultGlobalsDefinitionName` and numbers `ChallengeList.PlayerChallenges`
+(`ECT_LevelObject` writes `LevelChallengeObjectGroupIdx` from 0, skipping 20 and base-game `Fyrestone_FindChest`,
+halting past 127; `ECT_DesignerTriggered` writes `LevelChallengeOneOffIdx` from 0); (2) `PopulationMaster` and
+`WillowPopulationMaster.RemoveSpawnedActor` (all 2 classes in hierarchy + all 8 `PopulationOpportunity` subclasses)
+handles `VehicleSpawnStationSlots` removal and authority `GRI.PlayerSpawnedVehicles` sync, re-entrant `OpportunityList`
+scanning, `ActiveActorCost`, `OnActorDeath`/`AllActorsRemoved`, `bIsDead` vs `bShouldRemove` deferred compaction,
+`ActorsRemovedWhileUnloaded`, and exact write-free no-op when untracked; (3) `MeshComponent.GetMaterial` exhaustive
+4-family dispatch across all 20 subclasses (`SkeletalMeshComponent`, `StaticMeshComponent` LOD 0 `MaterialIndex`,
+`ApexComponentBase` `ApexAsset`, base `MeshComponent`) and `MaterialInstance.SetParent`/`SetVectorParameterValue`
+exhaustive 3-class dispatch (`MaterialInstance`, `MaterialInstanceConstant`, `MaterialInstanceTimeVarying`); and
+(4) reclassifies all 7 host class-load / residency / stand-in stops to `NotPorted`. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision `2026-12-05-83`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root

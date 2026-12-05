@@ -18,6 +18,13 @@ lane that wrote this note does not implement it: a fresh implementer codes it fr
 `make` at the unbound `WillowGlobals.GetWillowGlobals()`. The call is in the spawned pickup's `PostBeginPlay`, so it
 runs inside the pickup's spawn, after the run's first write.
 
+**Read since (2026-12-05, decision `2026-12-05-83`):** `docs/verification/NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md`
+closes all 7 remaining `NotRead` stops in `crates/ow-inventory/src/globals.rs`, recording the exact
+`WillowGlobals.GetGlobalsDefinition` first-load `ChallengeList.PlayerChallenges` numbering rules, the complete
+`PopulationMaster.RemoveSpawnedActor` and `WillowPopulationMaster.RemoveSpawnedActor` behavior (including all 8
+`PopulationOpportunity` subclasses), and the `NotPorted` reclassification of the 4 host class-load / residency
+boundaries (all UNVERIFIED in game).
+
 ## Summary
 
 | Native | What it does | Writes | Confidence | Status |
