@@ -26,10 +26,10 @@ guards (`SHIELD_NOT_LOADED`, `IsStaggered` S1, `DropCombatPerch` D1, and `RESET_
    `SetCurrentValue`). `ShieldResourcePool` with `ShieldDef == None` dereferences `ShieldDef` unchecked in native and
    maps to `VmError::Script`.
 2. **`ResourcePoolManager` and `ApplyCharacterClassStartingValues`:** `CreatePoolAtIndex` spawns a manager via
-   `ensure_manager` when `Mgr == None && PoolDef != None` (writing back `out Mgr`); `DeletePool(Mgr, PoolRef)` resolves
-   `PoolRef` through `PoolRef.PoolManager` to read `Resource` and deletes that `Resource`'s slot from `Mgr`; all 6
-   `CreatePool` calls in `ApplyCharacterClassStartingValues` pass `bReinitializeExistingPool = false` (returning an
-   invalid reference on duplicate resources without altering the existing pool) and never refuse on non-authoritative
+   `ensure_manager` when `Mgr` is `None` and `PoolDef` is non-`None` (writing back `out Mgr`); `DeletePool(Mgr, PoolRef)`
+   resolves `PoolRef` through `PoolRef.PoolManager` to read `Resource` and deletes that `Resource`'s slot from `Mgr`;
+   all 6 `CreatePool` calls in `ApplyCharacterClassStartingValues` pass `bReinitializeExistingPool = false` (returning
+   an invalid reference on duplicate resources without altering the existing pool) and never refuse on non-authoritative
    or unspawned managers (`WillowPlayerController`'s tail is gated by `Role == ROLE_Authority`); missing
    `InitializeAuthoritative` on an authoritative manager maps to `VmError::Script` matching `ow-world/src/pools.rs`.
 3. **`IResourcePoolProvider`, vehicle fallback, and `query_pool`:** across all 9 cooked packages, only `Controller`,
@@ -38,12 +38,13 @@ guards (`SHIELD_NOT_LOADED`, `IsStaggered` S1, `DropCombatPerch` D1, and `RESET_
    `WeaponResourcePoolAttributeContextResolver` dispatch `Resource.ResourceContextResolver` generically and return
    `None` for non-providers. `Controller.GetResourcePoolForResourceDefinition` falls back to
    `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only when `Pawn` is an `Engine.Vehicle`
-   implementing `IResourcePoolProvider` (and only when `Controller.ResourcePoolManager != None || bCreate`).
+   implementing `IResourcePoolProvider` (and only when `Controller.ResourcePoolManager` is non-`None` or `bCreate` is
+   true).
 4. **`WillowPawn` helpers (`GetExpLevel`, `IsStaggered`, `DropCombatPerch`):** complete 5-class `WillowPawn` census
    (`WillowPlayerPawn.GetExpLevel` reads `WillowPlayerReplicationInfo.ExpLevel` with `DrivenVehicle` fallback or `0`;
    all 3 AI/turret classes read `ExpLevel`; `WillowPawn`/`WillowPlayerPawn.IsStaggered` return `false` while all 3
    AI/turret classes return `StaggerState.bIsStaggered`; all 3 `WillowAIPawn` classes share one `DropCombatPerch` body
-   whose active-drop projectile initialisation maps to `NotYet { LayerAbsent("projectile initialization") }` until
+   whose active-drop projectile initialisation maps to typed `LayerAbsent` ("projectile initialization") until
    projectile natives are ported).
 
 ### Verification
