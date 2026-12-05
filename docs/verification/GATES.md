@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-DESTROY-REENTRANT (2026-12-05, pc-hummer, docs only, on docs/native-actor-destroy-reentrant from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ACTOR_DESTROY_REENTRANT.md supplies clean-room evidence for a proposed
+follow-up Off implementation retiring the re-entrancy refusal in `destroy_preflight` (`crates/ow-world/src/actors.rs`,
+`"Destroy of an actor whose destroy routine is running"` — still in place on `origin/main`; prerequisite: `SetBase(None)`
+unbasing from `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2 / PR `#899`, which was present on the exploratory
+branch where `bleed:50` hit this stop). Read behavior: `WillowPawn.DestroyInjuredInteraction` destroys
+`InjuredInteractionProxy` (`PawnInteractionProxy`), whose `SetBase(None)` unbase dispatches
+`InteractionProxy.BaseChange` (`Base` now `None` -> re-entrant `Destroy()`); neither `AActor::execDestroy` nor
+`UWorld::DestroyActor` tests `bPendingDelete`; the inner destroy runs to completion and sets `bDeleteMe`, and the outer
+destroy re-checks `bDeleteMe` (returning `true` immediately) at five checkpoints — after `EndState`, after receiver
+`Base` unbasing, immediately after emptying `Attached` (before `Touching`/`SetOwner`/finalization), after each
+reciprocal `EndTouch`, and after `SetOwner(None)` — and not immediately after `Destroyed()` or `PostScriptDestroyed()`.
+Proposed Off contract relies on the VM's existing `Limits::max_call_depth` (`crates/ow-vm/src/api.rs`) to bound
+bytecode re-entry cleanly with `VmError::Script` (no arbitrary 8-frame cap, zero Hub rulings needed); cross-referenced
+from `NATIVE_ENGINE_CORE.md` and `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.3. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision `2026-12-05-30`.
+
 **ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE (2026-12-05, pc-hummer, docs only, on
 docs/native-get-bounding-cylinder-template from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_IS_TEMPLATE_FLAGS.md (decision `2026-12-05-22`) supplies clean-room evidence for a follow-up implementation lane
