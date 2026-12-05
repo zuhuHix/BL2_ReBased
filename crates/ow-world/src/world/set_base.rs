@@ -315,14 +315,22 @@ pub(crate) fn preflight(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Op
     plan(vm, receiver, new, skel, attach).map(|_| ())
 }
 
-/// `SetBase(new, , skel, attach)` as the native runs it: the preflight, then the commit, a refusal after its first
-/// write prefixed. For `SetHardAttach`'s two inner calls.
-pub(crate) fn run(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<(), VmError> {
+/// `SetBase(new, , skel, attach)` as the native runs it, with `bNotifyActor` controllable (`false` for
+/// `SetHardAttach`'s internal `SetBase` calls so `BaseChange` does not fire; NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md
+/// section 4.3, UNVERIFIED in game): the preflight, then the commit, a refusal after its first write prefixed.
+pub(crate) fn run_with_notify(
+    vm: &mut Vm,
+    receiver: ObjRef,
+    new: Option<ObjRef>,
+    skel: Option<ObjRef>,
+    attach: &Value,
+    b_notify_actor: bool,
+) -> Result<(), VmError> {
     let Some(plan) = plan(vm, receiver, new, skel, attach)? else {
         return Ok(());
     };
     let entry = marks(vm);
-    match commit(vm, receiver, &plan) {
+    match commit(vm, receiver, &plan, b_notify_actor) {
         Ok(()) => Ok(()),
         Err(e) if marks(vm) != entry => Err(crate::pools::after_partial_writes(e)),
         Err(e) => Err(e),
@@ -407,7 +415,7 @@ fn minus(vm: &Vm, a: &Value, b: &Value) -> Value {
     out
 }
 
-fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
+fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan, b_notify_actor: bool) -> Result<(), VmError> {
     // Step 6.
     if let Some(old) = plan.old
         && !flag(vm, old, "bWorldGeometry")?
@@ -439,8 +447,10 @@ fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
         write(vm, new, "Attached", Value::array(attached))?;
         crate::actors::send_event(vm, new, "Attach", vec![Value::Object(Some(receiver))])?;
     }
-    // Step 10.
-    crate::actors::send_event(vm, receiver, "BaseChange", vec![])?;
+    // Step 10: BaseChange fires only when bNotifyActor is true (Actor.SetHardAttach passes false).
+    if b_notify_actor {
+        crate::actors::send_event(vm, receiver, "BaseChange", vec![])?;
+    }
     Ok(())
 }
 
@@ -475,7 +485,7 @@ fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::None);
     };
     let entry = marks(c.vm);
-    match commit(c.vm, receiver, &plan) {
+    match commit(c.vm, receiver, &plan, true) {
         Ok(()) => Ok(Value::None),
         Err(e) if marks(c.vm) != entry => Err(crate::pools::after_partial_writes(e)),
         Err(e) => Err(e),

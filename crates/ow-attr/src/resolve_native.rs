@@ -1,17 +1,24 @@
-//! Owner: lane IMPL-RESOLVE-CONTEXT. The shared rule of the script native `AttributeDefinitionBase.ResolveContext`
-//! in `ParityMode::Off`, coded from NATIVE_RESOLVE_CONTEXT.md section 5 alone (clean room; the analyst lane was
-//! ANALYST-RESOLVE-CONTEXT). AI-assisted (Claude Code). **UNVERIFIED** in the running game.
+//! Owner: lane IMPL-RESOLVE-CONTEXT (updated by IMPL-ATTR-BALANCED-AND-WORLD-MISC-GAPS, decision 2026-12-05-110).
+//! The shared rule of the script native `AttributeDefinitionBase.ResolveContext` in `ParityMode::Off`, coded from
+//! NATIVE_RESOLVE_CONTEXT.md section 5 and NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md section 1 alone (clean room).
+//! AI-assisted (Claude Code / Antigravity). **UNVERIFIED** in the running game.
 //!
 //! [`AttributeSystem::resolve_context_native`] holds the preflight (R1, R2, R3) and the walk; the script native's
 //! wrapper (`ow_inventory::equip::natives`) checks the receiver and the argument first, and both the equip pack and
 //! the action-skill pack bind that one wrapper.
 //!
+//! Both `AttributeDefinitionBase.ResolveContext` and its inner chain walk perform zero lazy package loads, and
+//! `AttributeDefinitionMultiContext` inherits `ContextResolverChain` unchanged (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md
+//! section 1, UNVERIFIED in game).
+//!
 //! **The preflight** (write-free, load-free, RNG-free; plain object-space reads, nothing that loads), in order:
-//! 1. **R1:** the definition is an unloaded definition handle: `NotYet { NotRead }`;
-//! 2. the chain: `ContextResolverChain` declared, in the class layout, as an array of object references (the declared
-//!    element type, so an empty array of another type is malformed too; review r1 of #615), else
-//!    [`ResolveError::Malformed`] (the wrapper's `VmError::Script`);
-//! 3. **R2, every entry first:** the first non-None entry that is an unloaded handle: `NotYet { NotRead }`;
+//! 1. **R1:** the definition is an unloaded/failed definition handle: `NotYet { LayerAbsent("ow-defs") }` (host
+//!    residency boundary; zero lazy package loads in the native);
+//! 2. the chain: `ContextResolverChain` declared, in the class layout, as a scalar (`array_dim == 1`) array of object
+//!    references (the declared element type, so an empty array of another type is malformed too; review r1 of #615),
+//!    else [`ResolveError::Malformed`] (the wrapper's `VmError::Script`);
+//! 3. **R2, every entry first:** the first non-None entry that is an unloaded/failed handle:
+//!    `NotYet { LayerAbsent("ow-defs") }` (host residency boundary);
 //! 4. **R3, every entry after that:** the first non-None entry whose class is not registered with the context
 //!    resolver registry: the registry's own `NotYet { NotRead }`, "context resolver class <path>".
 //!
@@ -32,6 +39,12 @@ pub const UNIT: &str = "AttributeDefinitionBase.ResolveContext";
 
 /// The note this module implements.
 pub const RECORD: &str = "NATIVE_RESOLVE_CONTEXT.md";
+
+/// The follow-up analysis record closing the lazy-load `NotRead`s (decision 2026-12-05-110, UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md";
+
+/// The host residency layer named by R1 and R2 (zero lazy package loads in the native).
+pub const RESIDENCY_LAYER: &str = "ow-defs";
 
 /// The chain the walk reads.
 pub const CHAIN: &str = "ContextResolverChain";
@@ -72,12 +85,16 @@ impl AttributeSystem {
         {
             let parts = cx.world.parts();
             let space = &*parts.space;
-            let unloaded = |o: ObjRef| parts.defs.as_deref().is_some_and(|d| d.is_unloaded(space, o));
-            // R1.
-            if unloaded(attr) {
-                return Err(AttrError::from(NotYet::not_read(
+            let unloaded = |o: ObjRef| -> Result<bool, AttrError> {
+                let _ = space.heap.get(o)?;
+                Ok(parts.defs.as_deref().is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
+            };
+            // R1: host residency boundary (zero lazy package loads in the native).
+            if unloaded(attr)? {
+                return Err(AttrError::from(NotYet::layer_absent(
                     format!("{UNIT}: the definition {} {UNLOADED}", name_of(&parts, attr)),
-                    RECORD,
+                    RESIDENCY_LAYER,
+                    RECORD_GAPS,
                 ))
                 .into());
             }
@@ -87,9 +104,12 @@ impl AttributeSystem {
             let Some(prop) = space.prop(class, CHAIN) else {
                 return Err(malformed());
             };
-            // The declared element type, not the values (review r1 of #615): an empty array of ints is malformed.
-            let declared = space.classes.decl(prop).map(|d| &d.kind);
-            if !matches!(declared, Some(PropKind::Array(inner)) if matches!(**inner, PropKind::Object { .. })) {
+            // The declared element type and scalar dim (review r1 of #615): an empty array of ints or a static array is malformed.
+            let ok_chain = space.classes.decl(prop).is_some_and(|d| {
+                d.array_dim == 1
+                    && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+            });
+            if !ok_chain {
                 return Err(malformed());
             }
             let chain = space.read(attr, PropAddr::scalar(prop)).map_err(AttrError::from)?;
@@ -103,13 +123,16 @@ impl AttributeSystem {
                     _ => return Err(malformed()),
                 }
             }
-            // R2, every entry.
-            if let Some(&r) = entries.iter().find(|&&r| unloaded(r)) {
-                return Err(AttrError::from(NotYet::not_read(
-                    format!("{UNIT}: the context resolver {} {UNLOADED}", name_of(&parts, r)),
-                    RECORD,
-                ))
-                .into());
+            // R2, every entry: host residency boundary (zero lazy package loads in the native).
+            for &r in &entries {
+                if unloaded(r)? {
+                    return Err(AttrError::from(NotYet::layer_absent(
+                        format!("{UNIT}: the context resolver {} {UNLOADED}", name_of(&parts, r)),
+                        RESIDENCY_LAYER,
+                        RECORD_GAPS,
+                    ))
+                    .into());
+                }
             }
             // R3, every entry.
             for &r in &entries {
@@ -121,5 +144,87 @@ impl AttributeSystem {
             AttrError::NotYet(n) => ResolveError::Attr(AttrError::NotYet(n.after_partial_writes())),
             other => ResolveError::Attr(other),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ow_core::Missing;
+    use ow_core::rand::{CrtStream, Rand15};
+    use ow_defs::DefStore;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_object::ids::PropId;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    use super::*;
+    use crate::api::{AttrWorld, EngineQuery, GlobalSlots, NumForms, WorldParts};
+
+    struct DummyWorld {
+        space: ObjectSpace,
+        defs: Option<DefStore>,
+        slots: GlobalSlots,
+    }
+
+    impl AttrWorld for DummyWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, self.defs.as_mut())
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            Err(AttrError::World("no globals".into()))
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Err(AttrError::World("no game info".into()))
+        }
+        fn engine_query(&mut self, _q: EngineQuery, _source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
+            Err(AttrError::World("no engine query".into()))
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(&mut self, _owner: ObjRef, _value_prop: PropId, _forms: NumForms) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            Err(AttrError::World("no rng".into()))
+        }
+    }
+
+    #[test]
+    fn resolve_context_native_rejects_static_array_chain_and_stale_handles_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut chain_decl = PropertyDecl::new(
+            space.names.intern(CHAIN),
+            PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+        );
+        chain_decl.array_dim = 2;
+        let bad_cls = space
+            .classes
+            .define("Test.StaticChainDef", Some(obj_cls), vec![chain_decl])
+            .unwrap();
+        let def = space.alloc(bad_cls, "BadDef", None, Origin::Runtime).unwrap();
+        let stale = space.alloc(obj_cls, "Stale", None, Origin::Runtime).unwrap();
+        space.free(stale).unwrap();
+
+        let mut world = DummyWorld {
+            space,
+            defs: Some(DefStore::new_empty()),
+            slots: GlobalSlots::default(),
+        };
+        let sys = AttributeSystem::standard().unwrap();
+        let before = world.space.heap.committed_writes();
+
+        match sys.resolve_context_native(def, None, &mut EvalCx::new(&mut world)) {
+            Err(ResolveError::Malformed(msg)) => assert!(msg.contains(CHAIN), "{msg}"),
+            other => panic!("expected Malformed for static-array ContextResolverChain, got {other:?}"),
+        }
+        assert_eq!(world.space.heap.committed_writes(), before, "write-free on malformed chain");
+
+        match sys.resolve_context_native(stale, None, &mut EvalCx::new(&mut world)) {
+            Err(ResolveError::Attr(AttrError::Heap(_))) => {}
+            other => panic!("expected Heap error for stale attr handle, got {other:?}"),
+        }
+        assert_eq!(world.space.heap.committed_writes(), before, "write-free on stale handle");
+        let _ = Missing::LayerAbsent(RESIDENCY_LAYER);
     }
 }

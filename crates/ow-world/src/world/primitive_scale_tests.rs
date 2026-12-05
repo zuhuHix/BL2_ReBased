@@ -164,15 +164,15 @@ impl Fx {
     }
 }
 
-fn not_yet(r: Result<Value, VmError>, words: &str) {
+fn not_yet(r: Result<Value, VmError>, expected_missing: Missing, words: &str) {
     match r {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, expected_missing, "{n}");
             assert!(n.what.contains(words), "{n}");
-            assert_eq!(n.record, RECORD, "{n}");
+            assert_eq!(n.record, RECORD_GAPS, "{n}");
             assert!(!n.what.starts_with("stopped after partial writes: "), "{n}");
         }
-        other => panic!("expected NotYet NotRead, got {other:?}"),
+        other => panic!("expected NotYet {expected_missing:?}, got {other:?}"),
     }
 }
 
@@ -219,22 +219,22 @@ fn a_change_writes_the_scale_and_the_flag() {
     x.call_writing(nan, f32::NAN);
 }
 
-/// The transform update's unread virtuals and an unloaded owner refuse before either write.
+/// The unported transform updates and an unloaded owner refuse before either write.
 #[test]
-fn an_unread_update_refuses_before_any_write() {
+fn an_unported_update_or_unloaded_owner_refuses_before_any_write() {
     let mut x = fx();
     let attached = x.component(None, true);
-    not_yet(x.call(attached, vec![Value::Float(2.0)]), OWN_UPDATE);
+    not_yet(x.call(attached, vec![Value::Float(2.0)]), Missing::NotPorted, OWN_UPDATE);
     let mut refused = vec![attached];
     for (stat, tick) in [(true, false), (false, true), (true, true)] {
         let a = x.actor(stat, tick, false);
         let c = x.component(Some(a), false);
-        not_yet(x.call(c, vec![Value::Float(2.0)]), OWNER_UPDATE);
+        not_yet(x.call(c, vec![Value::Float(2.0)]), Missing::NotPorted, OWNER_UPDATE);
         refused.push(c);
     }
     let lazy = x.unloaded();
     let c = x.component(Some(lazy), false);
-    not_yet(x.call(c, vec![Value::Float(2.0)]), UNLOADED_OWNER);
+    not_yet(x.call(c, vec![Value::Float(2.0)]), Missing::LayerAbsent(RESIDENCY_LAYER), UNLOADED_OWNER);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "the owner is not loaded");
     // The same scale with an unloaded owner reads no flag of it, and does nothing.
     x.call(c, vec![Value::Float(1.0)]).unwrap();
@@ -245,6 +245,55 @@ fn an_unread_update_refuses_before_any_write() {
     }
 }
 
+/// Exact Owner object-flag skip predicate (§5.1) and empty-Components skip (§5.3):
+/// a static owner that is a CDO (`Origin::Default`), pending-kill (`destroyed`), or a plain actor with no non-None
+/// `Components` skips `ForceUpdateComponents(false)` and commits `Scale` + `bNeedsUpdateTransform = true`.
+#[test]
+fn static_owner_cdo_pending_kill_and_empty_components_skip_force_update() {
+    let mut x = fx();
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    // 1. CDO owner (RF_ClassDefaultObject): skips ForceUpdateComponents.
+    let cdo = x.vm.space.alloc(actor_cls, "Default__Actor", None, Origin::Default { class: actor_cls }).unwrap();
+    x.set(cdo, "bStatic", Value::Bool(true));
+    let c_cdo = x.component(Some(cdo), true);
+    x.call_writing(c_cdo, 3.0);
+    assert_eq!(x.get(c_cdo, "Scale"), Value::Float(3.0));
+    assert_eq!(x.get(c_cdo, "bNeedsUpdateTransform"), Value::Bool(true));
+
+    // 2. Pending-kill owner (RF_PendingKill / destroyed): skips ForceUpdateComponents.
+    let dead = x.actor(true, false, false);
+    x.vm.space.heap.destroy(dead).unwrap();
+    let c_dead = x.component(Some(dead), true);
+    x.call_writing(c_dead, 4.0);
+    assert_eq!(x.get(c_dead, "Scale"), Value::Float(4.0));
+    assert_eq!(x.get(c_dead, "bNeedsUpdateTransform"), Value::Bool(true));
+
+    // 3. Plain actor subclass declaring Components: empty / all-None skips; non-None entry still refuses NotPorted.
+    let comp_cls = x.vm.space.classes.by_path("Engine.PrimitiveComponent").unwrap();
+    let comps_prop = PropertyDecl::new(
+        x.vm.space.names.intern("Components"),
+        PropKind::Array(Box::new(PropKind::Object { class: comp_cls })),
+    );
+    let with_comps = x
+        .vm
+        .space
+        .classes
+        .define("Toy.ActorWithComponents", Some(actor_cls), vec![comps_prop])
+        .unwrap();
+    let empty_owner = x.vm.space.alloc(with_comps, "EmptyOwner", None, Origin::Runtime).unwrap();
+    x.set(empty_owner, "bStatic", Value::Bool(true));
+    x.set(empty_owner, "Components", Value::array(vec![Value::Object(None)]));
+    let c_empty = x.component(Some(empty_owner), false);
+    x.call_writing(c_empty, 5.0);
+    assert_eq!(x.get(c_empty, "Scale"), Value::Float(5.0));
+
+    let populated_owner = x.vm.space.alloc(with_comps, "PopOwner", None, Origin::Runtime).unwrap();
+    x.set(populated_owner, "bStatic", Value::Bool(true));
+    let c_pop = x.component(Some(populated_owner), false);
+    x.set(populated_owner, "Components", Value::array(vec![Value::Object(Some(c_pop))]));
+    not_yet(x.call(c_pop, vec![Value::Float(6.0)]), Missing::NotPorted, OWNER_UPDATE);
+}
+
 /// The receiver, its residency, the argument and the declarations.
 #[test]
 fn the_receiver_and_the_shapes() {
@@ -253,13 +302,29 @@ fn the_receiver_and_the_shapes() {
     script_error(x.call_raw(None, vec![Value::Float(2.0)]), "no component");
     assert_eq!(marks(&x.vm), before);
     let lazy = x.unloaded();
-    not_yet(x.call(lazy, vec![Value::Float(2.0)]), "the component is an unloaded handle");
+    not_yet(
+        x.call(lazy, vec![Value::Float(2.0)]),
+        Missing::LayerAbsent(RESIDENCY_LAYER),
+        "the component is an unloaded handle",
+    );
     let c = x.component(None, false);
     script_error(x.call(c, vec![Value::Int(2)]), "NewScale holds");
     let bare = x.obj("Toy.BareComponent", "Bare");
     script_error(x.call(bare, vec![Value::Float(2.0)]), "declares no Scale");
     let int = x.obj("Toy.IntScaleComponent", "Int");
     script_error(x.call(int, vec![Value::Float(2.0)]), "Scale is not declared as the native reads it");
+    // Static-array Scale (`array_dim != 1`) is refused write-free as Script.
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut static_scale = PropertyDecl::new(x.vm.space.names.intern("Scale"), PropKind::Float);
+    static_scale.array_dim = 2;
+    let static_cls = x
+        .vm
+        .space
+        .classes
+        .define("Toy.StaticScaleComponent", Some(object), vec![static_scale])
+        .unwrap();
+    let sc = x.vm.space.alloc(static_cls, "StaticScale", None, Origin::Runtime).unwrap();
+    script_error(x.call(sc, vec![Value::Float(2.0)]), "Scale is not declared as the native reads it");
     // The owner's declarations are checked even when the scale does not change.
     for (class, words) in [("Toy.BareActor", "declares no bStatic"), ("Toy.IntDeleteActor", "bDeleteMe is not declared")] {
         let a = x.obj(class, "Odd");

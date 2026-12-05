@@ -115,9 +115,10 @@ fn balanced_actor_without_the_interface_class_has_no_implementer_in_both_modes()
     }
 }
 
-/// The no-store case has no mode (a world's mode is its store's); the stand-in case runs in both.
+/// The no-store case has no mode (a world's mode is its store's); genuine native-only stand-ins and missing-package
+/// stand-ins run in both.
 #[test]
-fn balanced_actor_needs_the_store_and_a_known_ancestry() {
+fn balanced_actor_needs_the_store_and_distinguishes_native_stand_ins() {
     // No store: the interface tables cannot be read.
     let mut s = scene();
     let r = registered(&mut s, RESOLVER, vec![]);
@@ -127,10 +128,10 @@ fn balanced_actor_needs_the_store_and_a_known_ancestry() {
         Missing::LayerAbsent("ow-defs")
     );
     assert_eq!(walk(&s.sys, &[Some(r)], None, &mut s.w), Ok(None));
-    // A "no" over an engine-native stand-in is not proven, in either mode.
     for mode in [ParityMode::Off, ParityMode::Reference] {
         let (mut s, dir) = scene_with_store(mode, true, "standin");
         let r = registered(&mut s, RESOLVER, vec![]);
+        // Genuine native-only stand-in in an indexed package (Engine.upk is present, class not exported): answers None.
         let native =
             s.w.space
                 .classes
@@ -139,12 +140,133 @@ fn balanced_actor_needs_the_store_and_a_known_ancestry() {
         s.w.space.classes.mark_native(native).unwrap();
         let odd = s.w.obj(native, "Odd");
         assert_eq!(
-            missing(walk(&s.sys, &[Some(r)], Some(odd), &mut s.w)),
-            Missing::NotRead,
+            walk(&s.sys, &[Some(r)], Some(odd), &mut s.w),
+            Ok(None),
+            "{mode:?}"
+        );
+        // Stand-in whose package is omitted from the partial synthetic store: LayerAbsent("ow-defs"), not NotRead.
+        let missing_pkg_native =
+            s.w.space
+                .classes
+                .define("WillowGame.MissingPkgStandIn", None, vec![])
+                .unwrap();
+        s.w.space.classes.mark_native(missing_pkg_native).unwrap();
+        let odd_missing = s.w.obj(missing_pkg_native, "OddMissing");
+        assert_eq!(
+            missing(walk(&s.sys, &[Some(r)], Some(odd_missing), &mut s.w)),
+            Missing::LayerAbsent("ow-defs"),
             "{mode:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// `BalancedActorAttributeContextResolver` dispatches virtual `Object.QueryInterface(Engine.IBalancedActor)`,
+/// delegating from `Controller` -> `Pawn`, `ActorComponent` -> `Owner`, and guarding cycles.
+#[test]
+fn balanced_actor_delegates_via_query_interface_and_guards_cycles() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-attr-balanced-{}-delegate",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let package = engine_package(true);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", package.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let base = defs.class_id(&mut space, "Engine.TestBase").unwrap();
+    let balanced_cls = defs.class_id(&mut space, "Engine.TestBalanced").unwrap();
+    let plain_cls = defs.class_id(&mut space, "Engine.TestPlain").unwrap();
+    let pawn_prop = ow_object::layout::PropertyDecl::new(
+        space.names.intern("Pawn"),
+        ow_object::layout::PropKind::Object { class: base },
+    );
+    let pri_prop = ow_object::layout::PropertyDecl::new(
+        space.names.intern("PlayerReplicationInfo"),
+        ow_object::layout::PropKind::Object { class: base },
+    );
+    let ctrl_cls = space
+        .classes
+        .define("Engine.Controller", Some(base), vec![pawn_prop, pri_prop])
+        .unwrap();
+    let owner_prop = ow_object::layout::PropertyDecl::new(
+        space.names.intern("Owner"),
+        ow_object::layout::PropKind::Object { class: base },
+    );
+    let comp_cls = space
+        .classes
+        .define("Engine.ActorComponent", Some(base), vec![owner_prop])
+        .unwrap();
+    let ctrl_ref_prop = ow_object::layout::PropertyDecl::new(
+        space.names.intern("Controller"),
+        ow_object::layout::PropKind::Object { class: base },
+    );
+    let pawn_cls = space
+        .classes
+        .define("Engine.Pawn", Some(base), vec![ctrl_ref_prop])
+        .unwrap();
+    let resolver_cls = space
+        .classes
+        .define("Engine.BalancedActorAttributeContextResolver", Some(base), vec![])
+        .unwrap();
+
+    let balanced_pawn = space.alloc(balanced_cls, "BalancedPawn", None, Origin::Runtime).unwrap();
+    let plain = space.alloc(plain_cls, "Plain", None, Origin::Runtime).unwrap();
+    let ctrl = space.alloc(ctrl_cls, "Ctrl", None, Origin::Runtime).unwrap();
+    let comp = space.alloc(comp_cls, "Comp", None, Origin::Runtime).unwrap();
+    let plain_pawn = space.alloc(pawn_cls, "PlainPawn", None, Origin::Runtime).unwrap();
+    let r = space.alloc(resolver_cls, "Res", None, Origin::Runtime).unwrap();
+
+    let set = |sp: &mut ObjectSpace, o: ObjRef, name: &str, v: Value| {
+        let c = sp.heap.get(o).unwrap().class;
+        let p = sp.prop(c, name).unwrap();
+        sp.write(o, p.into(), v).unwrap();
+    };
+    set(&mut space, ctrl, "Pawn", Value::Object(Some(balanced_pawn)));
+    set(&mut space, comp, "Owner", Value::Object(Some(balanced_pawn)));
+
+    let chain_prop = ow_object::layout::PropertyDecl::new(
+        space.names.intern("ContextResolverChain"),
+        ow_object::layout::PropKind::Array(Box::new(ow_object::layout::PropKind::Object { class: base })),
+    );
+    let attr_cls = space
+        .classes
+        .define("Test.Attr", Some(base), vec![chain_prop])
+        .unwrap();
+    let attr = space.alloc(attr_cls, "Attr", None, Origin::Runtime).unwrap();
+    let mut w = World {
+        space,
+        defs: Some(defs),
+        globals: None,
+        attr,
+        game_info: None,
+        queries: Vec::new(),
+        slots: GlobalSlots::default(),
+        scripts: Vec::new(),
+        script_calls: Vec::new(),
+    };
+    let sys = AttributeSystem::standard().unwrap();
+
+    // Controller -> Pawn -> balanced implementer.
+    assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(Some(balanced_pawn)));
+    // ActorComponent -> Owner -> balanced implementer.
+    assert_eq!(walk(&sys, &[Some(r)], Some(comp), &mut w), Ok(Some(balanced_pawn)));
+    // Controller -> None Pawn, PRI -> balanced implementer.
+    set(&mut w.space, ctrl, "Pawn", Value::Object(None));
+    set(&mut w.space, ctrl, "PlayerReplicationInfo", Value::Object(Some(balanced_pawn)));
+    assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(Some(balanced_pawn)));
+    // Cyclic Controller <-> Pawn without IBalancedActor terminates cleanly with None.
+    set(&mut w.space, ctrl, "Pawn", Value::Object(Some(plain_pawn)));
+    set(&mut w.space, ctrl, "PlayerReplicationInfo", Value::Object(Some(plain)));
+    set(&mut w.space, plain_pawn, "Controller", Value::Object(Some(ctrl)));
+    assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(None));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
