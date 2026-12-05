@@ -339,13 +339,34 @@ fn get_pawn_inventory_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     Ok(Value::Object(is_manager.then_some(manager)))
 }
 
+/// Marker service: [`register_get_inventory_pawn`] already bound [`GET_INVENTORY_PAWN`] on this VM, so a second call
+/// (e.g. `ow_inventory::pickup::register` / `ow_inventory::manager::Pack` after `combat::world()`, or vice versa)
+/// reuses it with zero duplicate-registration error and zero shadow-audit record. Any external binding of the key still
+/// hits `Vm::register_native`'s duplicate error.
+struct GetInventoryPawnBound;
+
+/// Binds [`GET_INVENTORY_PAWN`] (`WillowPlayerController.GetInventoryPawn()`) in `ParityMode::Off`;
+/// `ParityMode::Reference` binds nothing. Idempotent across repeat calls on the same VM (`GetInventoryPawnBound`
+/// marker), while any external binding of the same key still returns `Vm::register_native`'s duplicate error.
+pub fn register_get_inventory_pawn(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<GetInventoryPawnBound>().is_some() {
+        return Ok(());
+    }
+    vm.register_native(GET_INVENTORY_PAWN, Rc::new(get_inventory_pawn))?;
+    vm.add_service(GetInventoryPawnBound)?;
+    Ok(())
+}
+
 /// Binds the module's natives in `ParityMode::Off`; Reference binds nothing (module documentation).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    let natives: [(&str, NativeFn); 6] = [
-        (GET_INVENTORY_PAWN, Rc::new(get_inventory_pawn)),
+    register_get_inventory_pawn(vm)?;
+    let natives: [(&str, NativeFn); 5] = [
         (GET_PAWN_INVENTORY_MANAGER, Rc::new(get_pawn_inventory_manager)),
         (GET_PICKUPABLE_INVENTORY, Rc::new(get_pickupable_inventory)),
         (GET_PICKUPABLE_INVENTORY_DEFINITION, Rc::new(get_pickupable_inventory_definition)),
