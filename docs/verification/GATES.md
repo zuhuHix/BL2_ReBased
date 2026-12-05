@@ -60,6 +60,25 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-SKEL-BOUNDS-AND-RENDER-HOOKS-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-skel-bounds-and-render-hooks-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md closes every remaining behavioural `NotRead` stop in
+`crates/ow-world/src/world/skeletal_bounds.rs` (8 of 9 sites resolved or reclassified; Hub port guard `TEMPLATE` kept
+until `new` applies templates) and `crates/ow-world/src/world/render_hooks.rs` (4 of 11 sites resolved or reclassified;
+7 VM loader/setup guards kept unchanged): (1) `USkeletalMeshComponent::UpdateBounds` / `CalcLocalToWorld`: `SLEEPING`
+unread check proved to be `WorldInfo.bBegunPlay` (`LayerAbsent(BOUNDS_LAYER)` when sleeping); `SKIP_POSE` ->
+`LayerAbsent(BOUNDS_LAYER)`; `DETAIL_MODE` compares against `GSystemSettings.DetailMode` (default PC `DM_High` = 2);
+`HIDDEN_NO_MESH` dereferences `SkeletalMesh` unchecked (`VmError::Script`); Source b `PARENT_ROOT` adds
+`ParentAnimComponent.RootBoneTranslation`; full `WORLD_TRANSFORM` `LocalToWorld` + `TransformBy` maths read
+(`PrePivot`, `Absolute*`, `M_comp * M_parent`, `bRemoveRootBoneScale`, `bForceRawOffset`, `SkeletalMesh.Origin`/
+`RotOrigin`); `PER_BONE` KDOP union read (`LayerAbsent`); (2) `Pawn.IsPlayerPawn` 21-class census (2 native bodies:
+`WillowPlayerPawn` true, all other 20 `Pawn` subclasses `Controller != None && Controller.bIsPlayer`); (3)
+`PlayerController.UsingFirstPersonCamera` 7-class census (2 native bodies: `WillowPlayerController` /
+`WillowPendingLevelPlayerController`, and base `(PlayerCamera == None || PlayerCamera.CameraStyle == 'FirstPerson') &&
+Player != None && Player.IsA(Engine.LocalPlayer)`); and (4) hook 3 `STATIC_LIGHTMAP` reclassified to
+`LayerAbsent("a static mesh component's LOD lightmap data")`. No code changed, so no measured number moved. UNVERIFIED
+in game. Decision `2026-12-05-NNN` (placeholder).
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
