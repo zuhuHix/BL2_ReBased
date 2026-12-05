@@ -10,13 +10,16 @@
 //!   written. A component the attach record does not know, or one not attached to the receiver (recorded under
 //!   another owner, or stale): the bounding cylinder's refusal L (the hub's ruling on review of #804). Attached: [`TRACE_LINE_CHECK`] (`LayerAbsent`); under the Off-only [`TraceComponentMiss`]
 //!   harness setting (the hub's ruling on #799), a logged miss instead: false, no out written.
-//! - **`WillowPawn.TryFullBodyGib(...)`** (section 4 and `NATIVE_TRY_FULL_BODY_GIB.md` §1): `bGibbed` set or no
+//! - **`WillowPawn.TryFullBodyGib(...)`** (section 4 and `NATIVE_TRY_FULL_BODY_GIB.md` §1 & §1.5): `bGibbed` set or no
 //!   `MyDeathDef`: `bGibbed` (zero writes). Unless `bDidServerGibPawn`, a live pawn (`Health > 0.0`) answers `false`
 //!   (zero writes); a dead pawn computes `damage_ratio = MaxHealth <= 0.0 ? 1.0 : Damage / MaxHealth`, scans
 //!   `MyDeathDef.GibTriggers` (`HealthPctDamageThreshold`, `DamageTypeTrigger`, `DamageSourceTrigger`), and checks
 //!   `|WorldInfo.TimeSeconds - Pawn.DeathTime| < 0.0001`, answering `false` with zero writes if either gate fails.
 //!   When triggered: `WillowPlayerPawn` never gibs (dispatches script `CheckGoToDyingState()` and returns `false`);
-//!   non-player pawns stay [`THE_GIB`] (`NotYet { NotRead }`).
+//!   non-player `WillowPawn`s (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`) run §1.5
+//!   `FullBodyGib` execution (gore censorship gate, `bGibbed = true`, `OnDeathGib`, `SetHidden(true)`,
+//!   `TheTargetableList` emptiness check, `DyingScream` stop, off-client replication flags, `PlayerStats` gate, and
+//!   trailing `CheckGoToDyingState()`), returning `bGibbed`.
 //! - **`WillowPawn.GetParent()`**, **`WillowAIPawn.GetParent()`** (section 5): the AI pawn's `SpawnParent`; else its
 //!   `Base` when its `BodyClass` has `bOnlyDisplayParentInfoWhileAttached` and the base is a `WillowPawn`; else the pawn
 //!   rule: a set `DrivenVehicle` is [`PARENT_VEHICLE`]; an `Owner` that is a `WillowPawn`; else None. Reads only.
@@ -33,9 +36,10 @@
 //!   (registered first); this read stays for callers that must not create.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
+use ow_object::heap::Origin;
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
-use ow_object::value::Value;
+use ow_object::value::{StructValue, Value};
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
@@ -49,6 +53,16 @@ pub const TRACE_LINE_CHECK: &str = "Actor.TraceComponent: the component's line c
 pub const TRACE_LAYER: &str = "collision (a primitive component's own geometry)";
 pub const GIB_TEST: &str = "TryFullBodyGib: the death definition's gib test";
 pub const THE_GIB: &str = "TryFullBodyGib: the gib";
+pub const GIB_TARGETABLE_LIST_NOT_READ: &str =
+    "TryFullBodyGib: TargetableList.UnRegisterTargetable on non-empty FullTargetableList";
+pub const GIB_TARGETABLE_MAP_NOT_READ: &str =
+    "TryFullBodyGib: TargetableList.UnRegisterTargetable on non-empty or opaque TargetableAllegianceMap";
+pub const GIB_PLAYER_STATS_NOT_READ: &str =
+    "TryFullBodyGib: WillowPlayerStats.IncrementIntStat('STAT_PLAYER_NUM_GIB_KILLS', 1)";
+pub const GIB_DYING_SCREAM_NOT_PORTED: &str = "TryFullBodyGib: GearboxPawn.DyingScream Wwise audio stop";
+pub const DYING_SCREAM_HEADLESS_LINE: &str = "harness input: WillowPawn.TryFullBodyGib skipped GearboxPawn.DyingScream \
+     Wwise audio stop and cleared AkPlayingInfo (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+const NM_CLIENT: u8 = 3;
 pub const PARENT_VEHICLE: &str = "GetParent: a driven vehicle's two queries";
 pub const SHAKE_OTHER: &str = "ShakeView: the class's own implementation is not resolved";
 pub const FEEDBACK_PLAY: &str = "DoForceFeedbackWaveform: the manager's play";
@@ -232,6 +246,334 @@ fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmErr
     }
 }
 
+fn scalar_bool_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, bool), VmError> {
+    let (p, kind) = scalar_prop(vm, o, name, what)?;
+    if !matches!(kind, PropKind::Bool) {
+        return Err(bad(what, format!("{name} is not declared as a bool")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok((p, *b)),
+        other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let (p, kind) = scalar_prop(vm, o, name, what)?;
+    if !matches!(kind, PropKind::Int) {
+        return Err(bad(what, format!("{name} is not declared as an int")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(n) => Ok(*n),
+        other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn scalar_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
+    let (p, kind) = scalar_prop(vm, o, name, what)?;
+    if !matches!(kind, PropKind::Byte { .. }) {
+        return Err(bad(what, format!("{name} is not declared as a byte")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => Ok(*b),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn read_obj_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
+    let (p, kind) = scalar_prop(vm, o, name, what)?;
+    let PropKind::Array(inner) = kind else {
+        return Err(bad(what, format!("{name} is not declared as an array")));
+    };
+    if !matches!(inner.as_ref(), PropKind::Object { .. }) {
+        return Err(bad(what, format!("{name} is not declared as an array of objects")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Value::Object(x) => out.push(*x),
+                    Value::None => out.push(None),
+                    other => return Err(bad(what, format!("{name}[{i}] holds {}, not an object", other.kind_name()))),
+                }
+            }
+            Ok(out)
+        }
+        other => Err(bad(what, format!("{name} holds {}, not an array", other.kind_name()))),
+    }
+}
+
+fn check_write(vm: &Vm, o: ObjRef, prop: PropId, value: &Value) -> Result<(), VmError> {
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, o, PropAddr::scalar(prop), &[], value)
+        .map_err(VmError::from)
+}
+
+fn headless_presentation(vm: &Vm) -> bool {
+    vm.service::<crate::bleed_natives::HeadlessPresentation>().is_some()
+}
+
+fn gib_world_info_opt(vm: &Vm, pawn: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(pawn)?.class;
+    if vm.space.prop(class, "WorldInfo").is_some()
+        && let Some(w) = scalar_object(vm, pawn, "WorldInfo", what)?
+    {
+        return Ok(Some(w));
+    }
+    if vm.service::<crate::hit::CombatState>().is_some() {
+        return with_state(vm, |s| s.world);
+    }
+    Ok(None)
+}
+
+fn gib_world_globals(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+    match vm.service::<ow_world::query::WorldQuery>() {
+        Some(q) => Ok(q.try_borrow().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?.globals()),
+        None => Ok(None),
+    }
+}
+
+/// Checks `Default__GameInfo.GoreLevel > 0` strictly load-free (if `Engine.GameInfo`'s CDO is already resident in the
+/// heap, reads `GoreLevel`; otherwise `false`; `NATIVE_TRY_FULL_BODY_GIB.md` §1.5 step 3).
+fn should_censor_gore(vm: &Vm, what: &str) -> Result<bool, VmError> {
+    let Some(gi_class) = vm.space.classes.by_path("Engine.GameInfo") else {
+        return Ok(false);
+    };
+    let cdo = vm.space.heap.handles().into_iter().find(|&h| {
+        vm.space
+            .heap
+            .get(h)
+            .is_ok_and(|obj| matches!(obj.origin, Origin::Default { class } if class == gi_class))
+    });
+    let Some(cdo) = cdo else {
+        return Ok(false);
+    };
+    if resident(vm, cdo).is_err() {
+        return Ok(false);
+    }
+    Ok(scalar_int(vm, cdo, "GoreLevel", what)? > 0)
+}
+
+fn struct_field_value<'a>(vm: &'a Vm, sv: &'a StructValue, name: &str) -> Option<&'a Value> {
+    let layout = vm.space.classes.struct_layout(sv.ty)?;
+    let nid = vm.space.names.find(name)?;
+    let (idx, decl) = layout.field(nid)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
+    sv.fields.get(idx as usize)
+}
+
+fn sparse_elements_empty(vm: &Vm, sv: &StructValue, what: &str) -> Result<Option<bool>, VmError> {
+    let Some(elems_val) = struct_field_value(vm, sv, "Elements") else {
+        return Ok(None);
+    };
+    let total: usize = match elems_val {
+        Value::Array(items) => items.len(),
+        Value::Struct(arr_sv) => match struct_field_value(vm, arr_sv, "ArrayNum") {
+            Some(Value::Int(n)) if *n >= 0 => *n as usize,
+            Some(Value::Int(n)) => return Err(bad(what, format!("TargetableAllegianceMap ArrayNum is negative ({n})"))),
+            Some(other) => {
+                return Err(bad(what, format!("TargetableAllegianceMap.ArrayNum holds {}, not an int", other.kind_name())));
+            }
+            None => return Ok(None),
+        },
+        other => {
+            return Err(bad(
+                what,
+                format!("TargetableAllegianceMap.Elements holds {}, not an array or Array_Mirror", other.kind_name()),
+            ));
+        }
+    };
+    let free: usize = match struct_field_value(vm, sv, "NumFreeIndices") {
+        Some(Value::Int(n)) if *n >= 0 && (*n as usize) <= total => *n as usize,
+        Some(Value::Int(n)) => {
+            return Err(bad(what, format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}")));
+        }
+        Some(other) => {
+            return Err(bad(
+                what,
+                format!("TargetableAllegianceMap.NumFreeIndices holds {}, not an int", other.kind_name()),
+            ));
+        }
+        None => 0,
+    };
+    Ok(Some(total <= free))
+}
+
+fn targetable_allegiance_map_empty(vm: &Vm, tl: ObjRef, what: &str) -> Result<bool, VmError> {
+    let (p, kind) = scalar_prop(vm, tl, "TargetableAllegianceMap", what)?;
+    let val = vm.space.read(tl, PropAddr::scalar(p))?;
+    match kind {
+        PropKind::Struct(sid) => {
+            let Value::Struct(sv) = val else {
+                return Err(bad(what, format!("TargetableAllegianceMap holds {}, not a struct", val.kind_name())));
+            };
+            if sv.ty != sid {
+                return Err(bad(what, "TargetableAllegianceMap has wrong struct type"));
+            }
+            if let Some(Value::Struct(pairs_sv)) = struct_field_value(vm, sv, "Pairs")
+                && let Some(Value::Struct(sparse_sv)) = struct_field_value(vm, pairs_sv, "Elements")
+                && let Some(empty) = sparse_elements_empty(vm, sparse_sv, what)?
+            {
+                return Ok(empty);
+            }
+            if let Some(empty) = sparse_elements_empty(vm, sv, what)? {
+                return Ok(empty);
+            }
+            let zero = vm
+                .space
+                .classes
+                .struct_layout(sid)
+                .ok_or_else(|| bad(what, "TargetableAllegianceMap struct has no layout"))?
+                .zero();
+            Ok(ow_object::value::same_value(val, zero))
+        }
+        PropKind::Array(_) => match val {
+            Value::Array(items) => Ok(items.is_empty()),
+            other => Err(bad(what, format!("TargetableAllegianceMap holds {}, not an array", other.kind_name()))),
+        },
+        other => Err(bad(what, format!("TargetableAllegianceMap is declared as {other:?}, expected a struct or array"))),
+    }
+}
+
+/// Checks `GearboxEngineGlobals.TheTargetableList` (`2026-12-05-07` & `NATIVE_TRY_FULL_BODY_GIB.md` §1.5 step 7):
+/// exact no-op when globals absent, `TheTargetableList == None`, or both `FullTargetableList` and
+/// `TargetableAllegianceMap` are empty; strict typed `NotRead` unconditionally when populated.
+fn check_targetable_list_empty(vm: &Vm, what: &str) -> Result<(), VmError> {
+    let Some(globals) = gib_world_globals(vm)? else {
+        return Ok(());
+    };
+    resident(vm, globals)?;
+    let g_class = vm.space.heap.get(globals)?.class;
+    if vm.space.prop(g_class, "TheTargetableList").is_none() {
+        return Ok(());
+    }
+    let Some(tl) = scalar_object(vm, globals, "TheTargetableList", what)? else {
+        return Ok(());
+    };
+    resident(vm, tl)?;
+    let (p_list, kind) = scalar_prop(vm, tl, "FullTargetableList", what)?;
+    if !matches!(kind, PropKind::Array(_)) {
+        return Err(bad(what, "FullTargetableList is not declared as an array"));
+    }
+    let list_empty = match vm.space.read(tl, PropAddr::scalar(p_list))? {
+        Value::Array(items) => items.is_empty(),
+        other => return Err(bad(what, format!("FullTargetableList holds {}, not an array", other.kind_name()))),
+    };
+    let map_empty = targetable_allegiance_map_empty(vm, tl, what)?;
+    if !list_empty {
+        return Err(NotYet::not_read(GIB_TARGETABLE_LIST_NOT_READ, RECORD_TRY_GIB).into());
+    }
+    if !map_empty {
+        return Err(NotYet::not_read(GIB_TARGETABLE_MAP_NOT_READ, RECORD_TRY_GIB).into());
+    }
+    Ok(())
+}
+
+struct DyingScreamState {
+    prop: PropId,
+    sid: StructId,
+    f_src: usize,
+    f_id: usize,
+    active: bool,
+}
+
+fn read_dying_scream(vm: &Vm, pawn: ObjRef, what: &str) -> Result<DyingScreamState, VmError> {
+    let (prop, kind) = scalar_prop(vm, pawn, "DyingScream", what)?;
+    let PropKind::Struct(sid) = kind else {
+        return Err(bad(what, "DyingScream is not declared as an AkPlayingInfo struct"));
+    };
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad(what, "DyingScream struct has no layout"))?;
+    let field_idx = |name: &str| -> Result<(usize, &PropKind), VmError> {
+        let nid = vm
+            .space
+            .names
+            .find(name)
+            .ok_or_else(|| bad(what, format!("AkPlayingInfo declares no {name}")))?;
+        let (idx, decl) = layout
+            .field(nid)
+            .ok_or_else(|| bad(what, format!("AkPlayingInfo declares no {name}")))?;
+        if decl.array_dim != 1 {
+            return Err(bad(what, format!("AkPlayingInfo.{name} has array_dim {}, expected 1", decl.array_dim)));
+        }
+        Ok((idx as usize, &decl.kind))
+    };
+    let (f_src, k_src) = field_idx("SourceComponent")?;
+    if !matches!(k_src, PropKind::Object { .. }) {
+        return Err(bad(what, "AkPlayingInfo.SourceComponent is not declared as an object/component"));
+    }
+    let (f_id, k_id) = field_idx("AkPlayingId")?;
+    if !matches!(k_id, PropKind::Int) {
+        return Err(bad(what, "AkPlayingInfo.AkPlayingId is not declared as an int"));
+    }
+    let Value::Struct(sv) = vm.space.read(pawn, PropAddr::scalar(prop))? else {
+        return Err(bad(what, "DyingScream does not hold a struct"));
+    };
+    if sv.ty != sid {
+        return Err(bad(what, "DyingScream has wrong struct type"));
+    }
+    let src = match sv.fields.get(f_src) {
+        Some(Value::Object(o)) => *o,
+        Some(Value::None) => None,
+        Some(other) => {
+            return Err(bad(what, format!("DyingScream.SourceComponent holds {}, not an object", other.kind_name())));
+        }
+        None => return Err(bad(what, "DyingScream missing SourceComponent")),
+    };
+    let id = match sv.fields.get(f_id) {
+        Some(Value::Int(n)) => *n,
+        Some(other) => return Err(bad(what, format!("DyingScream.AkPlayingId holds {}, not an int", other.kind_name()))),
+        None => return Err(bad(what, "DyingScream missing AkPlayingId")),
+    };
+    Ok(DyingScreamState { prop, sid, f_src, f_id, active: src.is_some() && id != 0 })
+}
+
+fn cleared_dying_scream_value(vm: &Vm, pawn: ObjRef, s: &DyingScreamState, what: &str) -> Result<Value, VmError> {
+    let Value::Struct(sv) = vm.space.read(pawn, PropAddr::scalar(s.prop))? else {
+        return Err(bad(what, "DyingScream does not hold a struct"));
+    };
+    let mut fields = sv.fields.clone();
+    fields[s.f_src] = Value::Object(None);
+    fields[s.f_id] = Value::Int(0);
+    Ok(Value::Struct(std::rc::Rc::new(StructValue { ty: s.sid, fields })))
+}
+
+/// Checks `InstigatedBy` (`WillowPlayerController.PlayerStats`; Approved Hub Ruling R2 in `2026-12-05-06` &
+/// `NATIVE_TRY_FULL_BODY_GIB.md` §1.5 step 9): exact no-op when `None`, non-player controller, or `PlayerStats == None`;
+/// strict typed `NotRead` unconditionally when `PlayerStats != None`.
+fn check_instigator_stats(vm: &Vm, instigated_by: Option<ObjRef>, what: &str) -> Result<(), VmError> {
+    let Some(inst) = instigated_by else {
+        return Ok(());
+    };
+    resident(vm, inst)?;
+    if !is_a(vm, inst, "WillowGame.WillowPlayerController")? {
+        return Ok(());
+    }
+    if scalar_object(vm, inst, "PlayerStats", what)?.is_some() {
+        return Err(NotYet::not_read(GIB_PLAYER_STATS_NOT_READ, RECORD_TRY_GIB).into());
+    }
+    Ok(())
+}
+
+fn resolve_check_go_to_dying_state(vm: &Vm, pawn: ObjRef, what: &str) -> Result<FuncId, VmError> {
+    let entry = vm.space.heap.get(pawn)?;
+    match vm.find_loaded_method(entry.class, "CheckGoToDyingState", entry.state) {
+        Some(Some(f)) => Ok(f),
+        Some(None) => Err(bad(what, format!("{} declares no CheckGoToDyingState", path(vm, pawn)))),
+        None => Err(NotYet::not_read(
+            "TryFullBodyGib: CheckGoToDyingState class code is not loaded (a load is a write)",
+            RECORD_TRY_GIB,
+        )
+        .into()),
+    }
+}
+
 fn scalar_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmError> {
     let (p, kind) = scalar_prop(vm, o, name, what)?;
     if !matches!(kind, PropKind::Float) {
@@ -257,13 +599,7 @@ fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Ob
 }
 
 fn gib_world_info(vm: &Vm, pawn: ObjRef, what: &str) -> Result<ObjRef, VmError> {
-    let class = vm.space.heap.get(pawn)?.class;
-    if vm.space.prop(class, "WorldInfo").is_some()
-        && let Some(w) = scalar_object(vm, pawn, "WorldInfo", what)?
-    {
-        return Ok(w);
-    }
-    with_state(vm, |s| s.world)?
+    gib_world_info_opt(vm, pawn, what)?
         .ok_or_else(|| NotYet::layer_absent("the world's WorldInfo", "ow-world (World::new)", RECORD_TRY_GIB).into())
 }
 
@@ -378,25 +714,27 @@ fn matches_gib_triggers(
 }
 
 /// `WillowPawn.TryFullBodyGib(Damage, InstigatedBy, DamageType, DamageTypeDefinition, HitLocation, Momentum)` in
-/// `ParityMode::Off` (`NATIVE_TRY_FULL_BODY_GIB.md` §1; UNVERIFIED in the running game). Write-free and load-free
-/// whenever the gib does not trigger; on `WillowPlayerPawn`, never gibs and dispatches script `CheckGoToDyingState()`.
+/// `ParityMode::Off` (`NATIVE_TRY_FULL_BODY_GIB.md` §1 & §1.5; UNVERIFIED in the running game). Write-free and
+/// load-free whenever the gib does not trigger or preflight refuses; on `WillowPlayerPawn`, never gibs and dispatches
+/// script `CheckGoToDyingState()`; on non-player `WillowPawn`s (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`,
+/// `DeployableTurretActor`), runs §1.5 `FullBodyGib` execution and trailing `CheckGoToDyingState()`.
 pub fn try_full_body_gib(
     vm: &mut Vm,
     pawn: ObjRef,
     damage: f32,
-    _instigated_by: Option<ObjRef>,
+    instigated_by: Option<ObjRef>,
     damage_type: Option<ClassId>,
     damage_type_def: Option<ObjRef>,
 ) -> Result<bool, VmError> {
     const WHAT: &str = "WillowPawn.TryFullBodyGib";
     resident(vm, pawn)?;
-    let gibbed = scalar_bool(vm, pawn, "bGibbed", WHAT)?;
+    let (p_gibbed, gibbed) = scalar_bool_prop(vm, pawn, "bGibbed", WHAT)?;
     let death = scalar_object(vm, pawn, "MyDeathDef", WHAT)?;
     if gibbed || death.is_none() {
         return Ok(gibbed);
     }
     let death_def = death.expect("checked Some above");
-    let server_gibbed = scalar_bool(vm, pawn, "bDidServerGibPawn", WHAT)?;
+    let (p_server_gibbed, server_gibbed) = scalar_bool_prop(vm, pawn, "bDidServerGibPawn", WHAT)?;
     if !damage.is_finite() {
         return Err(bad(WHAT, format!("Damage is non-finite ({damage})")));
     }
@@ -431,32 +769,162 @@ pub fn try_full_body_gib(
         }
     }
 
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let wrap = |vm: &Vm, before: (u64, u64, u64), err: VmError| -> VmError {
+        match err {
+            VmError::NotYet(n) if marks(vm) != before => n.after_partial_writes().into(),
+            other => other,
+        }
+    };
+
     // Gib execution reached: WillowPlayerPawn overrides to never gib (only invokes script CheckGoToDyingState()).
     if is_a(vm, pawn, "WillowGame.WillowPlayerPawn")? {
-        let pawn_entry = vm.space.heap.get(pawn)?;
-        let pawn_class = pawn_entry.class;
-        let pawn_state = pawn_entry.state;
-        let func = match vm.find_loaded_method(pawn_class, "CheckGoToDyingState", pawn_state) {
-            Some(Some(f)) => f,
-            Some(None) => return Err(bad(WHAT, "WillowPlayerPawn declares no CheckGoToDyingState")),
-            None => {
-                return Err(NotYet::not_read(
-                    "TryFullBodyGib: CheckGoToDyingState class code is not loaded (a load is a write)",
-                    RECORD_TRY_GIB,
-                )
-                .into());
-            }
-        };
-        let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+        let func = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
         let before = marks(vm);
-        match vm.call(func, Some(pawn), Vec::new()) {
-            Ok(_) => return Ok(false),
-            Err(VmError::NotYet(n)) if marks(vm) != before => return Err(n.after_partial_writes().into()),
-            Err(e) => return Err(e),
+        return match vm.call(func, Some(pawn), Vec::new()) {
+            Ok(_) => Ok(false),
+            Err(e) => Err(wrap(vm, before, e)),
+        };
+    }
+
+    if !is_a(vm, pawn, "WillowGame.WillowPawn")? {
+        return Err(NotYet::not_read(THE_GIB, RECORD_TRY_GIB).into());
+    }
+
+    // ---- §1.5 FullBodyGib preflight (strictly load-free and write-free before any write) --------------------------
+    resident(vm, death_def)?;
+    let censor_gibs = scalar_bool(vm, death_def, "bCensorGibs", WHAT)?;
+    let censored = censor_gibs && should_censor_gore(vm, WHAT)?;
+
+    let (p_net_dirty, _) = scalar_bool_prop(vm, pawn, "bNetDirty", WHAT)?;
+    let (p_skip_hidden_rep, _) = scalar_bool_prop(vm, pawn, "bSkipHiddenReplication", WHAT)?;
+    let world_opt = gib_world_info_opt(vm, pawn, WHAT)?;
+    let do_server_flags = match world_opt {
+        Some(w) => {
+            resident(vm, w)?;
+            scalar_byte(vm, w, "NetMode", WHAT)? != NM_CLIENT
+        }
+        None => false,
+    };
+    check_instigator_stats(vm, instigated_by, WHAT)?;
+    let _ = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
+
+    let bpd = if !censored {
+        let bpd = scalar_object(vm, death_def, "BehaviorProviderDefinition", WHAT)?;
+        let (p_hidden, cur_hidden) = scalar_bool_prop(vm, pawn, "bHidden", WHAT)?;
+        let comps = read_obj_array(vm, pawn, "Components", WHAT)?;
+        if !cur_hidden && !comps.is_empty() && !headless_presentation(vm) {
+            return Err(NotYet::not_ported("Actor.SetHidden: ForceUpdateComponents", crate::bleed_natives::RECORD).into());
+        }
+        check_targetable_list_empty(vm, WHAT)?;
+        let scream = read_dying_scream(vm, pawn, WHAT)?;
+        if scream.active && !headless_presentation(vm) {
+            return Err(NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into());
+        }
+        check_write(vm, pawn, p_gibbed, &Value::Bool(true))?;
+        if !cur_hidden {
+            check_write(vm, pawn, p_hidden, &Value::Bool(true))?;
+            check_write(vm, pawn, p_net_dirty, &Value::Bool(true))?;
+        }
+        if scream.active {
+            let cleared = cleared_dying_scream_value(vm, pawn, &scream, WHAT)?;
+            check_write(vm, pawn, scream.prop, &cleared)?;
+        }
+        bpd
+    } else {
+        None
+    };
+
+    if do_server_flags {
+        check_write(vm, pawn, p_server_gibbed, &Value::Bool(true))?;
+        check_write(vm, pawn, p_net_dirty, &Value::Bool(true))?;
+        check_write(vm, pawn, p_skip_hidden_rep, &Value::Bool(true))?;
+    }
+
+    // ---- §1.5 FullBodyGib commit (in exact native order; post-write NotYet marked after_partial_writes) ------------
+    let before = marks(vm);
+    if !censored {
+        // Step 4: mark gibbed.
+        vm.space.write(pawn, PropAddr::scalar(p_gibbed), Value::Bool(true))?;
+
+        // Step 5: MyDeathDef.OnDeathGib(ConsumerHandle, InstigatedBy) via BehaviorKernel.
+        if bpd.is_some() && vm.service::<crate::hit::CombatState>().is_some() {
+            let shown = crate::hit::access::name_of(vm, pawn);
+            crate::hit::note(vm, format!("OnDeathGib pawn={shown}")).map_err(|e| wrap(vm, before, e))?;
+            if let Some(hook) = with_state(vm, |s| s.on_behavior_event.clone()).map_err(|e| wrap(vm, before, e))? {
+                hook(
+                    vm,
+                    &crate::death::BehaviorEvent {
+                        pawn,
+                        definition: Some(death_def),
+                        killer: instigated_by,
+                        name: "OnDeathGib".to_string(),
+                        broadcast: false,
+                    },
+                )
+                .map_err(|e| wrap(vm, before, e))?;
+            }
+        }
+
+        // Step 6: Actor.SetHidden(true) — live re-check after OnDeathGib.
+        let (p_hidden, cur_hidden) = scalar_bool_prop(vm, pawn, "bHidden", WHAT).map_err(|e| wrap(vm, before, e))?;
+        let comps = read_obj_array(vm, pawn, "Components", WHAT).map_err(|e| wrap(vm, before, e))?;
+        if !cur_hidden {
+            if !comps.is_empty() {
+                if !headless_presentation(vm) {
+                    return Err(wrap(
+                        vm,
+                        before,
+                        NotYet::not_ported("Actor.SetHidden: ForceUpdateComponents", crate::bleed_natives::RECORD).into(),
+                    ));
+                }
+                vm.log.push(crate::bleed_natives::SET_HIDDEN_HEADLESS_LINE.to_string());
+            }
+            vm.space.write(pawn, PropAddr::scalar(p_hidden), Value::Bool(true))?;
+            vm.space.write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))?;
+        }
+
+        // Step 7a: GearboxEngineGlobals.TheTargetableList — live re-check after OnDeathGib.
+        check_targetable_list_empty(vm, WHAT).map_err(|e| wrap(vm, before, e))?;
+
+        // Step 7b: GearboxPawn.DyingScream — live re-check after OnDeathGib.
+        let scream = read_dying_scream(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
+        if scream.active {
+            if !headless_presentation(vm) {
+                return Err(wrap(
+                    vm,
+                    before,
+                    NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into(),
+                ));
+            }
+            let cleared = cleared_dying_scream_value(vm, pawn, &scream, WHAT).map_err(|e| wrap(vm, before, e))?;
+            vm.log.push(DYING_SCREAM_HEADLESS_LINE.to_string());
+            vm.space.write(pawn, PropAddr::scalar(scream.prop), cleared)?;
         }
     }
 
-    Err(NotYet::not_read(THE_GIB, RECORD_TRY_GIB).into())
+    // Step 8: Server replication flags (runs even when censored; live re-check after OnDeathGib).
+    let do_server_now = match gib_world_info_opt(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))? {
+        Some(w) => {
+            resident(vm, w).map_err(|e| wrap(vm, before, e))?;
+            scalar_byte(vm, w, "NetMode", WHAT).map_err(|e| wrap(vm, before, e))? != NM_CLIENT
+        }
+        None => false,
+    };
+    if do_server_now {
+        vm.space.write(pawn, PropAddr::scalar(p_server_gibbed), Value::Bool(true))?;
+        vm.space.write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))?;
+        vm.space.write(pawn, PropAddr::scalar(p_skip_hidden_rep), Value::Bool(true))?;
+    }
+
+    // Step 9: Instigator stat increment (runs even when censored; live re-check after OnDeathGib).
+    check_instigator_stats(vm, instigated_by, WHAT).map_err(|e| wrap(vm, before, e))?;
+
+    // Step 10: Trailing WillowPawn.CheckGoToDyingState() script call.
+    let func = resolve_check_go_to_dying_state(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
+    vm.call(func, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
+
+    scalar_bool(vm, pawn, "bGibbed", WHAT).map_err(|e| wrap(vm, before, e))
 }
 
 fn try_full_body_gib_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

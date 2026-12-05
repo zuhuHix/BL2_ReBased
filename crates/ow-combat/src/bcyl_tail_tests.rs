@@ -20,6 +20,11 @@ struct Fx {
     reference: StructId,
     shake: StructId,
     gore_trigger: StructId,
+    ak_playing: StructId,
+    array_mirror: StructId,
+    sparse_mirror: StructId,
+    set_mirror: StructId,
+    multimap_mirror: StructId,
 }
 
 fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
@@ -39,13 +44,30 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "Data", o.clone()),
     ];
     let reference = vm.space.classes.define_struct("Engine.Actor.ResourcePoolReference", None, props).unwrap();
+    let props = vec![decl(&mut vm, "ArrayNum", PropKind::Int)];
+    let array_mirror = vm.space.classes.define_struct("Core.Object.Array_Mirror", None, props).unwrap();
+    let props = vec![
+        decl(&mut vm, "Elements", PropKind::Struct(array_mirror)),
+        decl(&mut vm, "NumFreeIndices", PropKind::Int),
+    ];
+    let sparse_mirror = vm.space.classes.define_struct("Core.Object.SparseArray_Mirror", None, props).unwrap();
+    let props = vec![decl(&mut vm, "Elements", PropKind::Struct(sparse_mirror))];
+    let set_mirror = vm.space.classes.define_struct("Core.Object.Set_Mirror", None, props).unwrap();
+    let props = vec![decl(&mut vm, "Pairs", PropKind::Struct(set_mirror))];
+    let multimap_mirror = vm.space.classes.define_struct("Core.Object.MultiMap_Mirror", None, props).unwrap();
+    let props = vec![decl(&mut vm, "SourceComponent", o.clone()), decl(&mut vm, "AkPlayingId", PropKind::Int)];
+    let ak_playing = vm.space.classes.define_struct("Engine.AkEvent.AkPlayingInfo", None, props).unwrap();
     let props = vec![
         decl(&mut vm, "Owner", o.clone()),
         decl(&mut vm, "Base", o.clone()),
         decl(&mut vm, "WorldInfo", o.clone()),
+        decl(&mut vm, "bHidden", PropKind::Bool),
+        decl(&mut vm, "bNetDirty", PropKind::Bool),
+        decl(&mut vm, "bSkipHiddenReplication", PropKind::Bool),
+        decl(&mut vm, "Components", PropKind::Array(Box::new(o.clone()))),
     ];
     let actor = vm.space.classes.define("Engine.Actor", Some(object), props).unwrap();
-    let props = vec![decl(&mut vm, "TimeSeconds", PropKind::Float)];
+    let props = vec![decl(&mut vm, "TimeSeconds", PropKind::Float), decl(&mut vm, "NetMode", byte.clone())];
     vm.space.classes.define("Engine.WorldInfo", Some(actor), props).unwrap();
     let props = vec![decl(&mut vm, "bAttached", PropKind::Bool), decl(&mut vm, "Owner", o.clone())];
     vm.space.classes.define("Engine.PrimitiveComponent", Some(object), props).unwrap();
@@ -56,6 +78,8 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "DrivenVehicle", o.clone()),
     ];
     let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), props).unwrap();
+    let props = vec![decl(&mut vm, "DyingScream", PropKind::Struct(ak_playing))];
+    let gbpawn = vm.space.classes.define("GearboxFramework.GearboxPawn", Some(pawn), props).unwrap();
     let props = vec![
         decl(&mut vm, "bGibbed", PropKind::Bool),
         decl(&mut vm, "bDidServerGibPawn", PropKind::Bool),
@@ -66,9 +90,11 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "ShieldMaxVar", PropKind::Int),
         decl(&mut vm, "BodyClass", o.clone()),
     ];
-    let willow = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn), props).unwrap();
+    let willow = vm.space.classes.define("WillowGame.WillowPawn", Some(gbpawn), props).unwrap();
     let props = vec![decl(&mut vm, "SpawnParent", o.clone())];
-    vm.space.classes.define("WillowGame.WillowAIPawn", Some(willow), props).unwrap();
+    let ai_pawn = vm.space.classes.define("WillowGame.WillowAIPawn", Some(willow), props).unwrap();
+    vm.space.classes.define("WillowGame.WillowAICranePawn", Some(ai_pawn), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.DeployableTurretActor", Some(ai_pawn), vec![]).unwrap();
     vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(willow), vec![]).unwrap();
     let dmg_base = vm.space.classes.define("Engine.DamageType", Some(object), vec![]).unwrap();
     vm.space.classes.define("WillowGame.WillowDmgSource_Explosive", Some(dmg_base), vec![]).unwrap();
@@ -83,11 +109,11 @@ fn fx_in(mode: ParityMode) -> Fx {
         .classes
         .define_struct("WillowGame.BodyHitRegionDefinition.GoreTriggerData", None, gore_props)
         .unwrap();
-    let death_props = vec![decl(
-        &mut vm,
-        "GibTriggers",
-        PropKind::Array(Box::new(PropKind::Struct(gore_trigger))),
-    )];
+    let death_props = vec![
+        decl(&mut vm, "GibTriggers", PropKind::Array(Box::new(PropKind::Struct(gore_trigger)))),
+        decl(&mut vm, "bCensorGibs", PropKind::Bool),
+        decl(&mut vm, "BehaviorProviderDefinition", o.clone()),
+    ];
     vm.space.classes.define("WillowGame.BodyClassDeathDefinition", Some(object), death_props).unwrap();
     let props = vec![decl(&mut vm, "bOnlyDisplayParentInfoWhileAttached", PropKind::Bool)];
     vm.space.classes.define("WillowGame.BodyClassDefinition", Some(object), props).unwrap();
@@ -114,14 +140,24 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "ShakeOffsetLength", PropKind::Float),
         decl(&mut vm, "ShakeRotLength", PropKind::Float),
         decl(&mut vm, "ShakeFOVLength", PropKind::Float),
+        decl(&mut vm, "PlayerStats", o.clone()),
     ];
     vm.space.classes.define("WillowGame.WillowPlayerController", Some(pc), props).unwrap();
     let props = vec![decl(&mut vm, "Scale", PropKind::Float)];
     vm.space.classes.define("Test.ToyWaveform", Some(object), props).unwrap();
+    let props = vec![decl(&mut vm, "GoreLevel", PropKind::Int)];
+    let game_info = vm.space.classes.define("Engine.GameInfo", Some(actor), props).unwrap();
     let props = vec![decl(&mut vm, "GlobalCombatMusicManager", o.clone())];
-    vm.space.classes.define("WillowGame.WillowGameInfo", Some(actor), props).unwrap();
+    vm.space.classes.define("WillowGame.WillowGameInfo", Some(game_info), props).unwrap();
+    let props = vec![decl(&mut vm, "TheTargetableList", o.clone())];
+    vm.space.classes.define("Engine.GearboxEngineGlobals", Some(object), props).unwrap();
+    let props = vec![
+        decl(&mut vm, "FullTargetableList", PropKind::Array(Box::new(o))),
+        decl(&mut vm, "TargetableAllegianceMap", PropKind::Struct(multimap_mirror)),
+    ];
+    vm.space.classes.define("Engine.TargetableList", Some(object), props).unwrap();
     ow_world::actors::add_empty_scene(&mut vm).unwrap();
-    Fx { vm, reference, shake, gore_trigger }
+    Fx { vm, reference, shake, gore_trigger, ak_playing, array_mirror, sparse_mirror, set_mirror, multimap_mirror }
 }
 
 fn fx() -> Fx {
@@ -223,11 +259,36 @@ fn trace_component_s_cases() {
     assert!(matches!(enable_trace_component_miss(&mut r.vm), Err(VmError::Registration { .. })));
 }
 
-/// Test 3: `TryFullBodyGib` early gates, `GibTriggers` scan, `DeathTime` window, `WillowPlayerPawn` override,
-/// `THE_GIB` on non-player pawns, `ParityMode::Reference` invariance, and zero native shadows (`NATIVE_TRY_FULL_BODY_GIB.md`).
+/// Test 3: `TryFullBodyGib` early gates, `GibTriggers` scan, `DeathTime` window, and `FullBodyGib` execution on
+/// `WillowAIPawn` / `WillowAICranePawn` / `DeployableTurretActor` (`NATIVE_TRY_FULL_BODY_GIB.md` §1 & §1.5).
 #[test]
 fn try_full_body_gib_s_cases() {
+    use std::cell::Cell;
+
     let mut x = fx();
+    let dying_calls = Rc::new(Cell::new(0u32));
+    let dying_calls_c = Rc::clone(&dying_calls);
+    let willow_cls = x.class("WillowGame.WillowPawn");
+    let check_fn = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                "WillowPawn.CheckGoToDyingState()",
+            )
+            .with_owner(willow_cls),
+        )
+        .unwrap();
+    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, check_fn).unwrap();
+    x.vm.register_native(
+        "WillowPawn.CheckGoToDyingState()",
+        Rc::new(move |_| {
+            dying_calls_c.set(dying_calls_c.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
     let ai = x.make("WillowGame.WillowAIPawn");
     let world = x.make("Engine.WorldInfo");
     x.set(world, "TimeSeconds", Value::Float(10.0));
@@ -303,29 +364,309 @@ fn try_full_body_gib_s_cases() {
     let before = x.marks();
     assert!(!try_full_body_gib(&mut x.vm, ai, 90.0, None, Some(dmg_explosive), Some(dt_explosive)).unwrap());
     assert_eq!(x.marks(), before);
+    assert_eq!(dying_calls.get(), 0);
 
-    // Matching trigger + same-frame DeathTime on WillowAIPawn -> THE_GIB (NotRead), write-free.
+    // Matching trigger + same-frame DeathTime on WillowAIPawn -> executes §1.5 FullBodyGib and returns true!
     x.set(ai, "DeathTime", Value::Float(10.0));
+    assert!(try_full_body_gib(&mut x.vm, ai, 90.0, None, Some(dmg_explosive), Some(dt_explosive)).unwrap());
+    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bHidden"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bDidServerGibPawn"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bNetDirty"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bSkipHiddenReplication"), Value::Bool(true));
+    assert_eq!(dying_calls.get(), 1);
+
+    // Calling again once bGibbed == true returns true immediately with zero writes and no second CheckGoToDyingState.
     let before = x.marks();
-    assert_eq!(
-        not_read(try_full_body_gib(&mut x.vm, ai, 90.0, None, Some(dmg_explosive), Some(dt_explosive)).unwrap_err()),
-        THE_GIB
+    assert!(try_full_body_gib(&mut x.vm, ai, 1.0, None, None, None).unwrap(), "gibbed: true");
+    assert_eq!(x.marks(), before);
+    assert_eq!(dying_calls.get(), 1);
+
+    // MaxHealth <= 0 uses damage_ratio = 1.0 (matches threshold 1.0) on WillowAICranePawn & DeployableTurretActor.
+    x.set(death, "GibTriggers", Value::Array(Rc::new(vec![trigger(1.0, None, None)])));
+    for cls in ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"] {
+        let p = x.make(cls);
+        x.set(p, "WorldInfo", Value::Object(Some(world)));
+        x.set(p, "MyDeathDef", Value::Object(Some(death)));
+        x.set(p, "HealthVar", Value::Float(0.0));
+        x.set(p, "HealthMaxVar", Value::Float(0.0));
+        x.set(p, "DeathTime", Value::Float(10.0));
+        assert!(try_full_body_gib(&mut x.vm, p, 1.0, None, None, None).unwrap(), "{cls} gibs");
+        assert_eq!(x.get(p, "bGibbed"), Value::Bool(true));
+        assert_eq!(x.get(p, "bHidden"), Value::Bool(true));
+    }
+
+    // bDidServerGibPawn == true skips eligibility test even while alive and executes FullBodyGib.
+    let srv = x.make("WillowGame.WillowAIPawn");
+    x.set(srv, "WorldInfo", Value::Object(Some(world)));
+    x.set(srv, "MyDeathDef", Value::Object(Some(death)));
+    x.set(srv, "HealthVar", Value::Float(100.0));
+    x.set(srv, "bDidServerGibPawn", Value::Bool(true));
+    assert!(try_full_body_gib(&mut x.vm, srv, 1.0, None, None, None).unwrap());
+    assert_eq!(x.get(srv, "bGibbed"), Value::Bool(true));
+}
+
+/// §1.5 `FullBodyGib` preflight, edge cases, `OnDeathGib` dispatch, `SetHidden` / `HeadlessPresentation`,
+/// `TheTargetableList`, `DyingScream`, `NM_Client`, `PlayerStats` R2 refusal, and gore censorship.
+#[test]
+fn try_full_body_gib_execution_preflight_and_edge_cases() {
+    use std::cell::{Cell, RefCell};
+
+    fn install_check_dying(x: &mut Fx) -> Rc<Cell<u32>> {
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_c = Rc::clone(&calls);
+        let willow_cls = x.class("WillowGame.WillowPawn");
+        let check_fn = x
+            .vm
+            .declare_function(
+                FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                    "WillowPawn.CheckGoToDyingState()",
+                )
+                .with_owner(willow_cls),
+            )
+            .unwrap();
+        x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, check_fn).unwrap();
+        x.vm.register_native(
+            "WillowPawn.CheckGoToDyingState()",
+            Rc::new(move |_| {
+                calls_c.set(calls_c.get() + 1);
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        calls
+    }
+
+    fn make_multimap(x: &Fx, array_num: i32, num_free: i32) -> Value {
+        let arr = Value::Struct(Rc::new(StructValue { ty: x.array_mirror, fields: vec![Value::Int(array_num)] }));
+        let sparse = Value::Struct(Rc::new(StructValue {
+            ty: x.sparse_mirror,
+            fields: vec![arr, Value::Int(num_free)],
+        }));
+        let set = Value::Struct(Rc::new(StructValue { ty: x.set_mirror, fields: vec![sparse] }));
+        Value::Struct(Rc::new(StructValue { ty: x.multimap_mirror, fields: vec![set] }))
+    }
+
+    fn make_scream(x: &Fx, comp: Option<ObjRef>, id: i32) -> Value {
+        Value::Struct(Rc::new(StructValue {
+            ty: x.ak_playing,
+            fields: vec![Value::Object(comp), Value::Int(id)],
+        }))
+    }
+
+    // 1. Non-empty Components with HeadlessPresentation OFF -> NotPorted write-free; ON -> commits & logs.
+    let mut x = fx();
+    let calls = install_check_dying(&mut x);
+    let world = x.make("Engine.WorldInfo");
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    let comp = x.make("Engine.PrimitiveComponent");
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+    x.set(ai, "Components", Value::Array(Rc::new(vec![Value::Object(Some(comp))])));
+    let before = x.marks();
+    let log_len = x.vm.log.len();
+    match try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err() {
+        VmError::NotYet(n) => assert_eq!(n.missing, Missing::NotPorted, "{n}"),
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "write-free on SetHidden NotPorted");
+    assert_eq!(x.vm.log.len(), log_len, "no log on preflight refusal");
+
+    crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
+    let log_len = x.vm.log.len();
+    assert!(try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap());
+    assert_eq!(x.get(ai, "bHidden"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(true));
+    assert_eq!(x.vm.log[log_len..], [crate::bleed_natives::SET_HIDDEN_HEADLESS_LINE.to_string()]);
+    assert_eq!(calls.get(), 1);
+
+    // 2. Active DyingScream: NotPorted write-free when HeadlessPresentation OFF; cleared & logged when ON.
+    let mut x = fx();
+    install_check_dying(&mut x);
+    let world = x.make("Engine.WorldInfo");
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    let ak_comp = x.make("Core.Object");
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+    x.set(ai, "DyingScream", make_scream(&x, Some(ak_comp), 42));
+    let before = x.marks();
+    match try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), GIB_DYING_SCREAM_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "write-free on DyingScream NotPorted");
+
+    crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
+    let log_len = x.vm.log.len();
+    assert!(try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap());
+    assert_eq!(x.get(ai, "DyingScream"), make_scream(&x, None, 0));
+    assert_eq!(x.vm.log[log_len..], [DYING_SCREAM_HEADLESS_LINE.to_string()]);
+
+    // 3. WorldInfo.NetMode == NM_Client (3): does NOT set bDidServerGibPawn or bSkipHiddenReplication.
+    let mut x = fx();
+    install_check_dying(&mut x);
+    let world = x.make("Engine.WorldInfo");
+    x.set(world, "TimeSeconds", Value::Float(5.0));
+    x.set(world, "NetMode", Value::Byte(NM_CLIENT));
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    x.set(
+        death,
+        "GibTriggers",
+        Value::Array(Rc::new(vec![Value::Struct(Rc::new(StructValue {
+            ty: x.gore_trigger,
+            fields: vec![Value::Float(0.5), Value::Object(None), Value::Class(None)],
+        }))])),
     );
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "HealthVar", Value::Float(0.0));
+    x.set(ai, "HealthMaxVar", Value::Float(100.0));
+    x.set(ai, "DeathTime", Value::Float(5.0));
+    assert!(try_full_body_gib(&mut x.vm, ai, 80.0, None, None, None).unwrap());
+    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bHidden"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bDidServerGibPawn"), Value::Bool(false));
+    assert_eq!(x.get(ai, "bSkipHiddenReplication"), Value::Bool(false));
+
+    // 4. InstigatedBy WillowPlayerController.PlayerStats != None -> NotRead write-free even with HeadlessPresentation.
+    let mut x = fx();
+    install_check_dying(&mut x);
+    crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
+    let world = x.make("Engine.WorldInfo");
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    let pc = x.make("WillowGame.WillowPlayerController");
+    let stats = x.make("Core.Object");
+    x.set(pc, "PlayerStats", Value::Object(Some(stats)));
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+    let before = x.marks();
+    assert_eq!(not_read(try_full_body_gib(&mut x.vm, ai, 10.0, Some(pc), None, None).unwrap_err()), GIB_PLAYER_STATS_NOT_READ);
+    assert_eq!(x.marks(), before, "write-free on PlayerStats NotRead");
+    // PlayerStats == None -> clean no-op and succeeds.
+    x.set(pc, "PlayerStats", Value::Object(None));
+    assert!(try_full_body_gib(&mut x.vm, ai, 10.0, Some(pc), None, None).unwrap());
+
+    // 5. TheTargetableList: empty list + empty map -> no-op; non-empty list or map -> NotRead write-free.
+    let mut x = fx();
+    install_check_dying(&mut x);
+    crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
+    let globals = x.make("Engine.GearboxEngineGlobals");
+    let tl = x.make("Engine.TargetableList");
+    x.set(globals, "TheTargetableList", Value::Object(Some(tl)));
+    let q = x.vm.add_service(ow_world::query::WorldQuery::default()).unwrap();
+    q.borrow_mut().set_globals(globals);
+    let world = x.make("Engine.WorldInfo");
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+
+    // Populated FullTargetableList -> NotRead write-free.
+    let target = x.make("Core.Object");
+    x.set(tl, "FullTargetableList", Value::Array(Rc::new(vec![Value::Object(Some(target))])));
+    let before = x.marks();
+    assert_eq!(not_read(try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err()), GIB_TARGETABLE_LIST_NOT_READ);
     assert_eq!(x.marks(), before);
 
-    // MaxHealth <= 0 uses damage_ratio = 1.0 (matches threshold 1.0 even with small Damage = 1.0).
-    x.set(ai, "HealthMaxVar", Value::Float(0.0));
-    x.set(death, "GibTriggers", Value::Array(Rc::new(vec![trigger(1.0, None, None)])));
-    assert_eq!(
-        not_read(try_full_body_gib(&mut x.vm, ai, 1.0, None, None, None).unwrap_err()),
-        THE_GIB
-    );
+    // Empty FullTargetableList + populated TargetableAllegianceMap -> NotRead write-free.
+    x.set(tl, "FullTargetableList", Value::Array(Rc::new(vec![])));
+    x.set(tl, "TargetableAllegianceMap", make_multimap(&x, 2, 1));
+    let before = x.marks();
+    assert_eq!(not_read(try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err()), GIB_TARGETABLE_MAP_NOT_READ);
+    assert_eq!(x.marks(), before);
 
-    // bDidServerGibPawn == true on WillowAIPawn -> THE_GIB; bGibbed == true -> true.
+    // Both empty (ArrayNum == NumFreeIndices) -> succeeds!
+    x.set(tl, "TargetableAllegianceMap", make_multimap(&x, 2, 2));
+    assert!(try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap());
+    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(true));
+
+    // 6. OnDeathGib BehaviorEvent dispatch (and post-OnDeathGib live re-check carrying after_partial_writes).
+    let mut x = fx();
+    install_check_dying(&mut x);
+    let recorded: Rc<RefCell<Vec<crate::death::BehaviorEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded_c = Rc::clone(&recorded);
+    let st = x.vm.add_service(crate::hit::CombatState::default()).unwrap();
+    st.borrow_mut().on_behavior_event = Some(Rc::new(move |vm, ev| {
+        // bGibbed must already be true before OnDeathGib runs (§1.5 steps 4 -> 5).
+        let cls = vm.space.heap.get(ev.pawn).unwrap().class;
+        let p = vm.space.prop(cls, "bGibbed").unwrap();
+        assert_eq!(vm.space.read(ev.pawn, PropAddr::scalar(p)).unwrap(), &Value::Bool(true));
+        recorded_c.borrow_mut().push(ev.clone());
+        Ok(())
+    }));
+    let world = x.make("Engine.WorldInfo");
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    let bpd = x.make("Core.Object");
+    x.set(death, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+    let pc = x.make("WillowGame.WillowPlayerController");
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
     x.set(ai, "bDidServerGibPawn", Value::Bool(true));
-    assert_eq!(not_read(try_full_body_gib(&mut x.vm, ai, 1.0, None, None, None).unwrap_err()), THE_GIB);
-    x.set(ai, "bGibbed", Value::Bool(true));
-    assert!(try_full_body_gib(&mut x.vm, ai, 1.0, None, None, None).unwrap(), "gibbed: true");
+    assert!(try_full_body_gib(&mut x.vm, ai, 10.0, Some(pc), None, None).unwrap());
+    let evs = recorded.borrow();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].pawn, ai);
+    assert_eq!(evs[0].definition, Some(death));
+    assert_eq!(evs[0].killer, Some(pc));
+    assert_eq!(evs[0].name, "OnDeathGib");
+    assert!(!evs[0].broadcast);
+    drop(evs);
+
+    // OnDeathGib raising NotYet after bGibbed = true carries after_partial_writes.
+    let ai2 = x.make("WillowGame.WillowAIPawn");
+    x.set(ai2, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai2, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai2, "bDidServerGibPawn", Value::Bool(true));
+    st.borrow_mut().on_behavior_event = Some(Rc::new(|_, _| Err(NotYet::not_ported("synthetic gib behavior", RECORD_TRY_GIB).into())));
+    let err = try_full_body_gib(&mut x.vm, ai2, 10.0, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("stopped after partial writes:"), "{err}");
+    assert_eq!(x.get(ai2, "bGibbed"), Value::Bool(true));
+
+    // 7. Gore censorship: Default__GameInfo.GoreLevel > 0 && MyDeathDef.bCensorGibs == true -> skips steps 4-7,
+    // still sets server replication flags and calls CheckGoToDyingState(), returns false.
+    let mut x = fx();
+    let calls = install_check_dying(&mut x);
+    let gi_cls = x.class("Engine.GameInfo");
+    let gi_cdo = x.vm.space.alloc(gi_cls, "Default__GameInfo", None, Origin::Default { class: gi_cls }).unwrap();
+    x.set(gi_cdo, "GoreLevel", Value::Int(1));
+    let world = x.make("Engine.WorldInfo");
+    x.set(world, "TimeSeconds", Value::Float(7.0));
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    x.set(death, "bCensorGibs", Value::Bool(true));
+    x.set(
+        death,
+        "GibTriggers",
+        Value::Array(Rc::new(vec![Value::Struct(Rc::new(StructValue {
+            ty: x.gore_trigger,
+            fields: vec![Value::Float(0.5), Value::Object(None), Value::Class(None)],
+        }))])),
+    );
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "HealthVar", Value::Float(0.0));
+    x.set(ai, "HealthMaxVar", Value::Float(100.0));
+    x.set(ai, "DeathTime", Value::Float(7.0));
+    assert!(!try_full_body_gib(&mut x.vm, ai, 80.0, None, None, None).unwrap(), "censored returns false");
+    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(false));
+    assert_eq!(x.get(ai, "bHidden"), Value::Bool(false));
+    assert_eq!(x.get(ai, "bDidServerGibPawn"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bNetDirty"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bSkipHiddenReplication"), Value::Bool(true));
+    assert_eq!(calls.get(), 1);
 }
 
 /// `WillowPlayerPawn` never gibs when triggered: dispatches script `CheckGoToDyingState()`, leaves `bGibbed == false`,
