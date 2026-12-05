@@ -1484,17 +1484,41 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
         return Ok(Enemy { pawn, mind });
     }
     let (authority, world, deaths) = with_state(vm, |s| (s.authority, s.world, s.deaths))?;
-    set_required(vm, pawn, "Role", Value::Byte(authority), unit)?;
-    set_required(vm, pawn, "WorldInfo", Value::Object(world), unit)?;
-    set_required(vm, pawn, "ExpLevel", Value::Int(level), unit)?;
-    set_required(vm, pawn, "GameStage", Value::Int(game_stage), unit)?;
-    let class = required(vm, pawn, "AIClass", unit)?;
-    let Some(class) = object_of(&class) else {
-        return Err(error("combat: the archetype has no AI class"));
-    };
-    let class = loaded(vm, class)?;
-    let Some(definition) = object(vm, class, "HealthPoolDefinition")? else {
-        return Err(error("combat: the AI class has no health pool definition"));
+    let (class, definition) = if vm.parity == ParityMode::Reference {
+        // Keep exact `origin/main` write/validation order in Reference mode.
+        set_required(vm, pawn, "Role", Value::Byte(authority), unit)?;
+        set_required(vm, pawn, "WorldInfo", Value::Object(world), unit)?;
+        set_required(vm, pawn, "ExpLevel", Value::Int(level), unit)?;
+        set_required(vm, pawn, "GameStage", Value::Int(game_stage), unit)?;
+        let class = required(vm, pawn, "AIClass", unit)?;
+        let Some(class) = object_of(&class) else {
+            return Err(error("combat: the archetype has no AI class"));
+        };
+        let class = loaded(vm, class)?;
+        let Some(definition) = object(vm, class, "HealthPoolDefinition")? else {
+            return Err(error("combat: the AI class has no health pool definition"));
+        };
+        (class, definition)
+    } else {
+        let class = required(vm, pawn, "AIClass", unit)?;
+        let Some(class) = object_of(&class) else {
+            return Err(error("combat: the archetype has no AI class"));
+        };
+        let class = loaded(vm, class)?;
+        let Some(definition) = object(vm, class, "HealthPoolDefinition")? else {
+            return Err(error("combat: the AI class has no health pool definition"));
+        };
+        // Preload `BodyClass`, its `AnimationParentBody` chain, and `DeathDef` before any adoption writes (`Role`,
+        // `WorldInfo`, `ExpLevel`, `GameStage`, `MyWillowMind`, `ControllerList` join) so a failed preload leaves
+        // `pawn` unadopted and a retry cannot falsely succeed.
+        if deaths {
+            crate::death::preload_body_for_death(vm, pawn)?;
+        }
+        set_required(vm, pawn, "Role", Value::Byte(authority), unit)?;
+        set_required(vm, pawn, "WorldInfo", Value::Object(world), unit)?;
+        set_required(vm, pawn, "ExpLevel", Value::Int(level), unit)?;
+        set_required(vm, pawn, "GameStage", Value::Int(game_stage), unit)?;
+        (class, definition)
     };
 
     let mind_class = vm.find_class("WillowGame.WillowMind")?;
