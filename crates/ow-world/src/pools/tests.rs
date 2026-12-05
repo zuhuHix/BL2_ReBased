@@ -2071,14 +2071,15 @@ fn the_class_level_parts_check_their_declarations_in_off_and_are_skipped_in_refe
                     // the toy class's zero data the call goes on to the rebase.
                     result.unwrap();
                     assert_eq!(x.noted(pool), vec![10, 20, 21], "the rebase after the class-level part");
-                    // A vehicle pawn skips the class part; the status part still applies with MyWillowPawn.
+                    // A vehicle pawn skips the class part; the status part still applies with MyWillowPawn, and a
+                    // `Thing` StatusEffectComp without the 10 resistance stack fields is a Script error (gaps §3.4).
                     let car = x.new_obj("Vehicle");
                     x.set(controller, "Pawn", Value::Object(Some(car)));
                     x.set(controller, "MyWillowPawn", Value::Object(Some(p)));
                     x.set(p, "StatusEffectComp", Value::Object(Some(component)));
                     let e = levelup::recalculate_attribute_initialized_state(x.vm(), controller)
                         .unwrap_err();
-                    assert!(matches!(vm_missing(e), Missing::NotRead));
+                    assert!(matches!(e, VmError::Script { .. }), "Thing StatusEffectComp must be Script error: {e:?}");
                     // A plain CharacterClassDefinition: the status part does not apply either.
                     let plain = x.new_obj("CharacterClassDefinition");
                     x.set(controller, "CharacterClass", Value::Object(Some(plain)));
@@ -2121,7 +2122,7 @@ fn a_willow_minds_recalculation_runs_the_settled_parts() {
         let mut r = fx_mode(ParityMode::Reference);
         let (mind, _) = r.controller_with_manager("WillowMind");
         let e = r.call("Controller.RecalculateAttributeInitializedState", Some(mind), vec![]).unwrap_err();
-        assert!(matches!(vm_missing(e), Missing::NotRead), "Reference has no stand-in");
+        assert!(matches!(vm_missing(e), Missing::NotPorted), "Reference has no stand-in");
     });
 }
 
@@ -2769,7 +2770,7 @@ mod mind_part {
             let before = x.vm().space.heap.committed_writes();
             let e = recalc(&mut x, mind).unwrap_err();
             match &e {
-                VmError::NotYet(n) => assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, levelup::MIND_NOT_LOADED)),
+                VmError::NotYet(n) => assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotPorted, levelup::MIND_NOT_LOADED)),
                 other => panic!("{other:?}"),
             }
             assert_eq!(x.vm().space.heap.committed_writes(), before, "nothing written");
@@ -3041,7 +3042,7 @@ mod class_part {
             let e = recalc(&mut x, controller).unwrap_err();
             match &e {
                 VmError::NotYet(n) => {
-                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.missing, Missing::NotPorted);
                     assert!(n.what.starts_with(levelup::CLASS_NOT_LOADED), "{}", n.what);
                 }
                 other => panic!("{other:?}"),

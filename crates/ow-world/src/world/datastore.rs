@@ -65,19 +65,27 @@
 //! The installed `GetOnlineGameSettingsViaDatastore` script is no longer overridden: it reads the filled entry
 //! (`GameSettingsCfgList[0].GameSettings`) as installed.
 //!
-//! **After the settings are found** (NATIVE_SETTINGS_FILL.md section 4, steps 5 to 9): field reads are plain reads and
-//! the `Update...` steps are script, run as script. Bound in Off:
+//! **After the settings are found** (NATIVE_SETTINGS_FILL.md section 4, steps 5 to 9, and
+//! `NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 2, UNVERIFIED in game): field reads are plain
+//! reads and the `Update...` steps are script, run as script. Bound in Off:
 //! - `Settings.SetIntProperty` (section 3): the first entry with the id, when its data is the integer type, gets the
 //!   value; otherwise nothing;
 //! - `GetCurrPlaythrough`: the replication info's `CurrentPlaythrough`;
 //! - `GameEngine.GetDLCManager`: None (the hub's ruling: the port's engine has no DLC manager), so the refresh skips
-//!   the two DLC writes.
-//!
+//!   the two DLC writes;
+//! - `WillowDownloadableContentManager.HasCompatibilityData`: reads `CachedCompatibilityInfo.{A, B, C, D}` and returns
+//!   `true` iff any of the four ints is non-zero (gaps section 2.1);
+//! - `WillowDownloadableContentManager.StaticGetDlcContentIdForCurrentMap`: reads `WorldInfo`'s outermost package
+//!   name, scans `GameEngine.DLCManager.Expansions[*].LevelDependencyList.LevelList[*].PersistentMap`, and returns
+//!   `DlcContentId { PackageId, ContentId }` or `{ 0, 0 }` (gaps section 2.2);
+//! - `UIDataProvider_Settings` binding populates `DataSource` and `SettingsArrayProviders` (two passes:
+//!   `LocalizedSettingsMappings` and `PVMT_IdMapped` `PropertyMappings`, gaps section 2.3), so all 20 script functions
+//!   in [`PROVIDER_FUNCTIONS`] run directly as UnrealScript;
+//! - the 4 native provider functions (gaps section 2.4): `ParseArrayDelimiter`, `BindProviderInstance`,
+//!   `UnbindProviderInstance`, and `GetProviderFieldType` (`LayerAbsent` for UE3 UIScene data-binding).
 //! - the two mission numbers, `GetActiveMissionNumber` and `GetActivePlotCriticalMissionNumber`, and the mission
 //!   screen's `UpdateMissionTextList` the accept reaches after the refresh: [`super::mission_numbers`] (lane
 //!   IMPL-MISSION-NUMBERS, decision 2026-11-19-93).
-//!
-//! [`UNREAD`] (the DLC manager's two queries) stay `NotYet { NotRead }`.
 //!
 //! **The refresh's write mark** (review r1 of #464, item 1): the refresh is the controller's script [`REFRESH`], run
 //! as script; the port wraps it (`Vm::wrap_script`) and keeps one mark per running refresh. A write inside it (the
@@ -89,14 +97,17 @@
 use std::rc::Rc;
 
 use ow_core::NotYet;
-use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
+use ow_object::heap::Origin;
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
-use ow_vm::api::{CallResult, NativeCall, NativeFn, ScriptBody, ScriptWrapFn, Vm};
+use ow_vm::api::{CallResult, NativeCall, NativeFn, ScriptBody, Vm};
 use ow_vm::error::VmError;
 
 /// The record these rules come from.
 pub const RECORD: &str = "docs/verification/NATIVE_ONLINE_GAME_SETTINGS.md";
+/// The gaps record closing all remaining `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md";
 
 /// The mark of a failure after state was written. The same text as `ow_behavior::kernel::run::PARTIAL_WRITES`
 /// (`ow-world` cannot depend on `ow-behavior`), which the mission bridge and the slice commands stop on.
@@ -118,12 +129,27 @@ pub const SETTINGS_DATASTORE: &str = "GetOnlineGameSettingsDatastore";
 /// needs (module documentation).
 pub const GLOBAL_DATA_STORES: [&str; 1] = ["WillowGame.WillowOnlineGameSettings_DataStore"];
 
-/// The natives after the settings are found that stay unread: `NotYet { NotRead }` in Off, marked after a write
-/// (module documentation). The two mission numbers left this list with decision 2026-11-19-93.
-pub const UNREAD: [&str; 2] = [
+/// The two DLC manager queries implemented per `RECORD_GAPS` sections 2.1–2.2 (formerly unread).
+pub const DLC_QUERIES: [&str; 2] = [
     "WillowGame.WillowDownloadableContentManager.HasCompatibilityData",
     "WillowGame.WillowDownloadableContentManager.StaticGetDlcContentIdForCurrentMap",
 ];
+/// Legacy alias kept for source compatibility with callers naming the two DLC queries.
+pub const UNREAD: [&str; 2] = DLC_QUERIES;
+
+/// The four native UI data-provider functions (`RECORD_GAPS` section 2.4).
+pub const PARSE_ARRAY_DELIMITER: &str = "Engine.UIDataProvider.ParseArrayDelimiter";
+pub const GET_PROVIDER_FIELD_TYPE: &str = "Engine.UIDataProvider.GetProviderFieldType";
+pub const BIND_PROVIDER_INSTANCE: &str = "Engine.UIDynamicDataProvider.BindProviderInstance";
+pub const UNBIND_PROVIDER_INSTANCE: &str = "Engine.UIDynamicDataProvider.UnbindProviderInstance";
+/// The UE3 UI data-binding layer name used for `GetProviderFieldType`.
+pub const UI_DATA_BINDING_LAYER: &str = "UE3 UIScene data-binding layer";
+/// `Engine.UIDataProvider_SettingsArray` class path (gaps section 2.3).
+pub const SETTINGS_ARRAY_PROVIDER_CLASS: &str = "Engine.UIDataProvider_SettingsArray";
+/// `Engine.DownloadableContentManager.DlcContentId` struct path (gaps section 2.2).
+pub const DLC_CONTENT_ID_STRUCT: &str = "Engine.DownloadableContentManager.DlcContentId";
+/// `WillowGame.WillowDownloadableContentManager` class path (gaps section 2.2).
+pub const WILLOW_DLC_MANAGER_CLASS: &str = "WillowGame.WillowDownloadableContentManager";
 
 /// The world's data store client and its global data stores, made on the first `GetDataStoreClient`.
 #[derive(Debug, Default)]
@@ -153,19 +179,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     bind(vm, GET_DATA_STORE_CLIENT, Rc::new(get_data_store_client))?;
     bind(vm, FIND_DATA_STORE, Rc::new(find_data_store))?;
-    for path in UNREAD {
-        bind(
-            vm,
-            path,
-            Rc::new(move |_c: &mut NativeCall<'_>| -> Result<Value, VmError> {
-                Err(NotYet::not_read(
-                    format!("{path}: behind the online game settings refresh, not read (section 5)"),
-                    RECORD,
-                )
-                .into())
-            }),
-        )?;
-    }
+    bind(vm, DLC_QUERIES[0], Rc::new(has_compatibility_data))?;
+    bind(vm, DLC_QUERIES[1], Rc::new(static_get_dlc_content_id_for_current_map))?;
     bind(vm, SET_INT_PROPERTY, Rc::new(set_int_property))?;
     bind(vm, GET_CURR_PLAYTHROUGH, Rc::new(get_curr_playthrough))?;
     bind(vm, GET_DLC_MANAGER, Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Object(None))))?;
@@ -180,44 +195,39 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         bind(vm, m::RECORD_STATUS_CHANGED, Rc::new(m::n_status_changed_telemetry))?;
         bind(vm, m::RECORD_OBJECTIVE_CHANGED, Rc::new(m::n_objective_changed_telemetry))?;
     }
+    bind(vm, PARSE_ARRAY_DELIMITER, Rc::new(parse_array_delimiter))?;
+    bind(vm, BIND_PROVIDER_INSTANCE, Rc::new(bind_provider_instance))?;
+    bind(vm, UNBIND_PROVIDER_INSTANCE, Rc::new(unbind_provider_instance))?;
+    bind(vm, GET_PROVIDER_FIELD_TYPE, Rc::new(get_provider_field_type))?;
+    // Any other entry in `PROVIDER_FUNCTIONS` that a synthetic fixture marks native (in real `Engine.upk` all 20
+    // others are UnrealScript, which now runs directly with zero script wrapper; gaps sections 2.3–2.4) refuses
+    // `NotPorted` rather than `NotRead`.
     for path in PROVIDER_FUNCTIONS {
+        if matches!(
+            path,
+            PARSE_ARRAY_DELIMITER | BIND_PROVIDER_INSTANCE | UNBIND_PROVIDER_INSTANCE | GET_PROVIDER_FIELD_TYPE
+        ) {
+            continue;
+        }
         let Ok(f) = vm.find_function(path) else { continue };
         if vm.function(f).is_some_and(|d| d.is_native()) {
             bind(
                 vm,
                 path,
-                Rc::new(move |c: &mut NativeCall<'_>| -> Result<Value, VmError> {
-                    if is_settings_provider(c.vm, c.this)? {
-                        Err(NotYet::not_read(PROVIDER_NOT_YET, RECORD_FILL).into())
-                    } else {
-                        let what = format!("{path} on a provider that is not a settings provider: not read");
-                        Err(NotYet::not_read(what, RECORD_FILL).into())
-                    }
+                Rc::new(move |_c: &mut NativeCall<'_>| -> Result<Value, VmError> {
+                    Err(NotYet::not_ported(
+                        format!("{path}: declared native only in a synthetic fixture (script in Engine.upk)"),
+                        RECORD_GAPS,
+                    )
+                    .into())
                 }),
             )?;
-        } else {
-            // A script function: refused at dispatch for a settings provider, run as script for anything else.
-            let wrap: ScriptWrapFn = Rc::new(|vm: &mut Vm, this: Option<ObjRef>, body: &mut ScriptBody<'_>| {
-                if is_settings_provider(vm, this)? {
-                    return Err(NotYet::not_read(PROVIDER_NOT_YET, RECORD_FILL).into());
-                }
-                body(vm)
-            });
-            vm.wrap_script(path, wrap)?;
         }
     }
     if vm.find_function(REFRESH).is_ok() {
         vm.wrap_script(REFRESH, Rc::new(refresh))?;
     }
     Ok(())
-}
-
-/// Whether `this` is a `UIDataProvider_Settings` (or a subclass).
-fn is_settings_provider(vm: &Vm, this: Option<ObjRef>) -> Result<bool, VmError> {
-    Ok(match (this, vm.space.classes.by_path(PROVIDER_CLASS)) {
-        (Some(o), Some(p)) => vm.space.classes.is_child_of(vm.space.heap.get(o)?.class, p),
-        _ => false,
-    })
 }
 
 /// The refresh's wrapper (module documentation): its own mark for the length of its script; a `NotYet` that leaves
@@ -440,30 +450,39 @@ fn fill_error(function: &str, message: String) -> VmError {
     VmError::Script { function: function.to_string(), message }
 }
 
-/// The value of `o.name`; a class that does not declare it is bad data.
-fn read_field(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, unit: &str) -> Result<Value, VmError> {
+fn scalar_prop_id(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, unit: &str) -> Result<PropId, VmError> {
     let class = space.heap.get(o)?.class;
     let p = space.prop(class, name).ok_or_else(|| {
         fill_error(unit, format!("{} declares no {name}", ow_attr::eval::class_path(space, o)))
     })?;
+    let d = space.classes.decl(p).ok_or_else(|| fill_error(unit, format!("{name} has no declaration")))?;
+    if d.array_dim != 1 {
+        return Err(fill_error(unit, format!("{name} has array_dim {}, expected scalar (1)", d.array_dim)));
+    }
+    Ok(p)
+}
+
+/// The value of `o.name`; a class that does not declare it as a scalar is bad data.
+fn read_field(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, unit: &str) -> Result<Value, VmError> {
+    let p = scalar_prop_id(space, o, name, unit)?;
     Ok(space.read(o, PropAddr::scalar(p))?.clone())
 }
 
 fn write_field(space: &mut ow_object::heap::ObjectSpace, o: ObjRef, name: &str, v: Value, unit: &str) -> Result<(), VmError> {
-    let class = space.heap.get(o)?.class;
-    let p = space.prop(class, name).ok_or_else(|| {
-        fill_error(unit, format!("{} declares no {name}", ow_attr::eval::class_path(space, o)))
-    })?;
+    let p = scalar_prop_id(space, o, name, unit)?;
     space.write(o, PropAddr::scalar(p), v)?;
     Ok(())
 }
 
-/// The index of struct field `name` in `v`, or bad data.
+/// The index of scalar struct field `name` in `v`, or bad data.
 fn struct_index(space: &ow_object::heap::ObjectSpace, v: &Value, name: &str, unit: &str) -> Result<usize, VmError> {
     let bad = || fill_error(unit, format!("a struct without the field {name}"));
     let s = v.as_struct().ok_or_else(bad)?;
     let id = space.names.find(name).ok_or_else(bad)?;
-    let (index, _) = space.classes.struct_layout(s.ty).and_then(|l| l.field(id)).ok_or_else(bad)?;
+    let (index, decl) = space.classes.struct_layout(s.ty).and_then(|l| l.field(id)).ok_or_else(bad)?;
+    if decl.array_dim != 1 {
+        return Err(fill_error(unit, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     usize::try_from(index).map_err(|_| bad())
 }
 
@@ -632,10 +651,551 @@ fn apply_fill(
         write_field(&mut vm.space, provider, "SettingsArrayProviders", Value::array(vec![]), FILL_UNIT)?;
         struct_set(&vm.space, &mut entries[i], "Provider", Value::Object(Some(provider)), FILL_UNIT)?;
         write_field(&mut vm.space, store, "GameSettingsCfgList", Value::array(entries.clone()), FILL_UNIT)?;
-        write_field(&mut vm.space, provider, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
-        write_field(&mut vm.space, provider, "DataClass", Value::Class(Some(class)), FILL_UNIT)?;
+        bind_settings_provider(vm, provider, settings, class, make)?;
     }
     Ok(())
+}
+
+/// Binds a `UIDataProvider_Settings` to `settings` (`RECORD_GAPS` section 2.3, UNVERIFIED in game):
+/// sets `bIsAListRow = false` (when declared), `Settings`, `DataClass`, binds `DataSource` (raising
+/// `ProviderInstanceBound` when declared), and builds `SettingsArrayProviders` in two passes
+/// (`LocalizedSettingsMappings` then `PVMT_IdMapped` `PropertyMappings`).
+fn bind_settings_provider(
+    vm: &mut Vm,
+    provider: ObjRef,
+    settings: ObjRef,
+    settings_class: ClassId,
+    make: &mut dyn FnMut(&mut Vm, ClassId) -> Result<ObjRef, VmError>,
+) -> Result<(), VmError> {
+    let p_cls = vm.space.heap.get(provider)?.class;
+    if vm.space.prop(p_cls, "bIsAListRow").is_some() {
+        write_field(&mut vm.space, provider, "bIsAListRow", Value::Bool(false), FILL_UNIT)?;
+    }
+    write_field(&mut vm.space, provider, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
+    write_field(&mut vm.space, provider, "DataClass", Value::Class(Some(settings_class)), FILL_UNIT)?;
+    if vm.space.prop(p_cls, "DataSource").is_some() {
+        let bound = bind_provider_instance_impl(vm, provider, Some(settings), FILL_UNIT)?;
+        if !bound {
+            return Ok(());
+        }
+    }
+    // Two-pass `SettingsArrayProviders` construction (when `UIDataProvider_SettingsArray` and the settings mapping
+    // fields are present in the class table; minimal synthetic fixtures without them keep an empty list).
+    let Some(arr_prov_class) = vm.space.classes.by_path(SETTINGS_ARRAY_PROVIDER_CLASS) else {
+        return Ok(());
+    };
+    let sap_prop = scalar_prop_id(&vm.space, provider, "SettingsArrayProviders", FILL_UNIT)?;
+    let Some(PropKind::Array(elem_kind)) = vm.space.classes.decl(sap_prop).map(|d| d.kind.clone()) else {
+        return Ok(());
+    };
+    let PropKind::Struct(sap_struct_ty) = *elem_kind else {
+        return Ok(());
+    };
+    let values_prop = match vm.space.prop(arr_prov_class, "Values") {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let Some(PropKind::Array(val_elem_kind)) = vm.space.classes.decl(values_prop).map(|d| d.kind.clone()) else {
+        return Ok(());
+    };
+    let PropKind::Struct(id_to_str_ty) = *val_elem_kind else {
+        return Ok(());
+    };
+
+    let mut providers_out: Vec<Value> = Vec::new();
+
+    // Pass 1: Settings.LocalizedSettingsMappings
+    if vm.space.prop(settings_class, "LocalizedSettingsMappings").is_some() {
+        let list = read_field(&vm.space, settings, "LocalizedSettingsMappings", FILL_UNIT)?;
+        let mappings = list.elements().map(<[Value]>::to_vec).unwrap_or_default();
+        for entry in &mappings {
+            let id = match struct_get(&vm.space, entry, "Id", FILL_UNIT)? {
+                Value::Int(i) => i,
+                other => return Err(fill_error(FILL_UNIT, format!("LocalizedSettingsMappings.Id holds {}", other.kind_name()))),
+            };
+            let name_id = match struct_get(&vm.space, entry, "Name", FILL_UNIT)? {
+                Value::Name(n) => n,
+                other => return Err(fill_error(FILL_UNIT, format!("LocalizedSettingsMappings.Name holds {}", other.kind_name()))),
+            };
+            if is_none_name(vm, name_id) {
+                continue;
+            }
+            let header = match struct_get(&vm.space, entry, "ColumnHeaderText", FILL_UNIT)? {
+                Value::Str(s) => s,
+                other => return Err(fill_error(FILL_UNIT, format!("ColumnHeaderText holds {}", other.kind_name()))),
+            };
+            let val_maps = struct_get(&vm.space, entry, "ValueMappings", FILL_UNIT)?;
+            let mut values_vec = Vec::new();
+            for vm_entry in val_maps.elements().unwrap_or(&[]) {
+                let vid = match struct_get(&vm.space, vm_entry, "Id", FILL_UNIT)? {
+                    Value::Int(i) => i,
+                    other => return Err(fill_error(FILL_UNIT, format!("ValueMappings.Id holds {}", other.kind_name()))),
+                };
+                let vname = match struct_get(&vm.space, vm_entry, "Name", FILL_UNIT)? {
+                    Value::Name(n) => n,
+                    other => return Err(fill_error(FILL_UNIT, format!("ValueMappings.Name holds {}", other.kind_name()))),
+                };
+                let mut item = zero_struct_checked(vm, id_to_str_ty, FILL_UNIT)?;
+                struct_set(&vm.space, &mut item, "Id", Value::Int(vid), FILL_UNIT)?;
+                struct_set(&vm.space, &mut item, "Name", Value::Name(vname), FILL_UNIT)?;
+                values_vec.push(item);
+            }
+            let arr_prov = make(vm, arr_prov_class)?;
+            write_field(&mut vm.space, arr_prov, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "SettingsId", Value::Int(id), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "ColumnHeaderText", Value::Str(header), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "Values", Value::array(values_vec), FILL_UNIT)?;
+
+            let mut row = zero_struct_checked(vm, sap_struct_ty, FILL_UNIT)?;
+            struct_set(&vm.space, &mut row, "SettingsId", Value::Int(id), FILL_UNIT)?;
+            struct_set(&vm.space, &mut row, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
+            struct_set(&vm.space, &mut row, "Provider", Value::Object(Some(arr_prov)), FILL_UNIT)?;
+            providers_out.push(row);
+        }
+    }
+
+    // Pass 2: Settings.PropertyMappings with MappingType == PVMT_IdMapped (1)
+    if vm.space.prop(settings_class, "PropertyMappings").is_some() {
+        let list = read_field(&vm.space, settings, "PropertyMappings", FILL_UNIT)?;
+        let mappings = list.elements().map(<[Value]>::to_vec).unwrap_or_default();
+        for entry in &mappings {
+            let mapping_type = match struct_get(&vm.space, entry, "MappingType", FILL_UNIT)? {
+                Value::Byte(b) => b,
+                other => return Err(fill_error(FILL_UNIT, format!("PropertyMappings.MappingType holds {}", other.kind_name()))),
+            };
+            if mapping_type != 1 {
+                continue;
+            }
+            let id = match struct_get(&vm.space, entry, "Id", FILL_UNIT)? {
+                Value::Int(i) => i,
+                other => return Err(fill_error(FILL_UNIT, format!("PropertyMappings.Id holds {}", other.kind_name()))),
+            };
+            let name_id = match struct_get(&vm.space, entry, "Name", FILL_UNIT)? {
+                Value::Name(n) => n,
+                other => return Err(fill_error(FILL_UNIT, format!("PropertyMappings.Name holds {}", other.kind_name()))),
+            };
+            if is_none_name(vm, name_id) {
+                continue;
+            }
+            let header = match struct_get(&vm.space, entry, "ColumnHeaderText", FILL_UNIT)? {
+                Value::Str(s) => s,
+                other => return Err(fill_error(FILL_UNIT, format!("ColumnHeaderText holds {}", other.kind_name()))),
+            };
+            let predefined = struct_get(&vm.space, entry, "PredefinedValues", FILL_UNIT)?;
+            let mut values_vec = Vec::new();
+            for (idx, pv) in predefined.elements().unwrap_or(&[]).iter().enumerate() {
+                let idx_i32 = i32::try_from(idx).map_err(|_| fill_error(FILL_UNIT, "PredefinedValues index past i32".into()))?;
+                let text = settings_data_to_string(&vm.space, pv);
+                let vname = vm.space.names.intern(&text);
+                let mut item = zero_struct_checked(vm, id_to_str_ty, FILL_UNIT)?;
+                struct_set(&vm.space, &mut item, "Id", Value::Int(idx_i32), FILL_UNIT)?;
+                struct_set(&vm.space, &mut item, "Name", Value::Name(vname), FILL_UNIT)?;
+                values_vec.push(item);
+            }
+            let arr_prov = make(vm, arr_prov_class)?;
+            write_field(&mut vm.space, arr_prov, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "SettingsId", Value::Int(id), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "ColumnHeaderText", Value::Str(header), FILL_UNIT)?;
+            write_field(&mut vm.space, arr_prov, "Values", Value::array(values_vec), FILL_UNIT)?;
+
+            let mut row = zero_struct_checked(vm, sap_struct_ty, FILL_UNIT)?;
+            struct_set(&vm.space, &mut row, "SettingsId", Value::Int(id), FILL_UNIT)?;
+            struct_set(&vm.space, &mut row, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
+            struct_set(&vm.space, &mut row, "Provider", Value::Object(Some(arr_prov)), FILL_UNIT)?;
+            providers_out.push(row);
+        }
+    }
+
+    if !providers_out.is_empty() {
+        write_field(&mut vm.space, provider, "SettingsArrayProviders", Value::array(providers_out), FILL_UNIT)?;
+    }
+    Ok(())
+}
+
+fn is_none_name(vm: &Vm, n: NameId) -> bool {
+    let t = vm.space.names.text(n);
+    t.is_empty() || t.eq_ignore_ascii_case("None")
+}
+
+fn settings_data_to_string(space: &ow_object::heap::ObjectSpace, pv: &Value) -> String {
+    if let Ok(Value::Int(v1)) = struct_get(space, pv, "Value1", FILL_UNIT) {
+        return v1.to_string();
+    }
+    match pv {
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Str(s) => s.to_string(),
+        Value::Name(n) => space.names.text(*n).into_owned(),
+        _ => String::new(),
+    }
+}
+
+fn require_resident(vm: &Vm, o: ObjRef, unit: &str) -> Result<(), VmError> {
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return Err(NotYet::not_ported(format!("{unit}: object is not resident (a load is a write)"), RECORD_GAPS).into());
+    }
+    let entry = vm.space.heap.get(o)?;
+    if entry.slots.is_empty() && vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0) {
+        return Err(NotYet::not_ported(format!("{unit}: object is a slotless stand-in"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
+fn check_kind_structs_defined(vm: &Vm, kind: &PropKind, stack: &mut Vec<StructId>, unit: &str) -> Result<(), VmError> {
+    match kind {
+        PropKind::Struct(ty) => check_struct_defined(vm, *ty, stack, unit),
+        PropKind::Array(inner) => check_kind_structs_defined(vm, inner, stack, unit),
+        _ => Ok(()),
+    }
+}
+
+fn check_struct_defined(vm: &Vm, ty: StructId, stack: &mut Vec<StructId>, unit: &str) -> Result<(), VmError> {
+    if stack.contains(&ty) {
+        return Err(fill_error(unit, "cyclic struct layout".into()));
+    }
+    let Some(layout) = vm.space.classes.struct_layout(ty) else {
+        return Err(fill_error(unit, "struct layout is declared but not defined".into()));
+    };
+    stack.push(ty);
+    for (_, d) in layout.fields() {
+        check_kind_structs_defined(vm, &d.kind, stack, unit)?;
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn zero_struct_checked(vm: &Vm, ty: StructId, unit: &str) -> Result<Value, VmError> {
+    let mut stack = Vec::new();
+    check_struct_defined(vm, ty, &mut stack, unit)?;
+    Ok(vm.space.classes.zero_value(&PropKind::Struct(ty)))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DLC manager queries (`RECORD_GAPS` sections 2.1–2.2, UNVERIFIED in game)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `WillowDownloadableContentManager.HasCompatibilityData() -> bool` (`RECORD_GAPS` section 2.1, UNVERIFIED):
+/// reads `CachedCompatibilityInfo.{A, B, C, D}` and returns `true` iff any of the four ints is non-zero.
+fn has_compatibility_data(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const UNIT: &str = "WillowDownloadableContentManager.HasCompatibilityData";
+    let me = c.this.ok_or_else(|| fill_error(UNIT, "called without a DLC manager".into()))?;
+    require_resident(c.vm, me, UNIT)?;
+    let info = read_field(&c.vm.space, me, "CachedCompatibilityInfo", UNIT)?;
+    let mut any = false;
+    for field in ["A", "B", "C", "D"] {
+        match struct_get(&c.vm.space, &info, field, UNIT)? {
+            Value::Int(v) => any |= v != 0,
+            other => return Err(fill_error(UNIT, format!("CachedCompatibilityInfo.{field} holds {}, not an int", other.kind_name()))),
+        }
+    }
+    Ok(Value::Bool(any))
+}
+
+fn outermost_package_name(vm: &Vm, o: ObjRef) -> Option<String> {
+    let entry = vm.space.heap.get(o).ok()?;
+    match entry.origin {
+        Origin::Export { package, .. } | Origin::Resource { package, .. } => {
+            Some(vm.defs.packages().get(package).name.clone())
+        }
+        _ => {
+            let mut cur = o;
+            let mut last = o;
+            for _ in 0..64 {
+                let obj = vm.space.heap.get(cur).ok()?;
+                last = cur;
+                match obj.outer {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            let obj = vm.space.heap.get(last).ok()?;
+            Some(vm.space.names.text(obj.name).into_owned())
+        }
+    }
+}
+
+/// `WillowDownloadableContentManager.StaticGetDlcContentIdForCurrentMap(optional bool bUseFirstEntryIfFakeEntry)`
+/// (`RECORD_GAPS` section 2.2, UNVERIFIED in game).
+fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const UNIT: &str = "WillowDownloadableContentManager.StaticGetDlcContentIdForCurrentMap";
+    let use_first_if_fake = if c.has(0) {
+        match c.arg(0)? {
+            Value::Bool(b) => *b,
+            Value::None => false,
+            other => return Err(fill_error(UNIT, format!("argument 0 holds {}, not a bool", other.kind_name()))),
+        }
+    } else {
+        false
+    };
+    let ret_struct_ty = c
+        .vm
+        .space
+        .classes
+        .struct_by_path(DLC_CONTENT_ID_STRUCT)
+        .ok_or_else(|| fill_error(UNIT, format!("{DLC_CONTENT_ID_STRUCT} struct is not defined")))?;
+    let make_id = |vm: &Vm, pkg_id: i32, content_id: i32| -> Result<Value, VmError> {
+        let mut s = zero_struct_checked(vm, ret_struct_ty, UNIT)?;
+        struct_set(&vm.space, &mut s, "PackageId", Value::Int(pkg_id), UNIT)?;
+        struct_set(&vm.space, &mut s, "ContentId", Value::Int(content_id), UNIT)?;
+        Ok(s)
+    };
+
+    // 1. Active world check.
+    let world_info = match c.vm.service::<crate::actors::Actors>() {
+        Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
+        None => None,
+    };
+    let Some(wi) = world_info else {
+        return make_id(c.vm, 0, 0);
+    };
+    require_resident(c.vm, wi, UNIT)?;
+
+    // 2. Current map name: outermost package name of WorldInfo.
+    let Some(map_name) = outermost_package_name(c.vm, wi) else {
+        return make_id(c.vm, 0, 0);
+    };
+
+    // 3. FakeEntry substitution.
+    if use_first_if_fake && map_name.eq_ignore_ascii_case("FakeEntry") {
+        return Err(NotYet::not_ported(
+            format!("{UNIT}: FakeEntry override map-name list is not modelled"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+
+    // 4. DLC manager lookup from EngineObject.DLCManager (or `this` if explicitly passed a WillowDownloadableContentManager).
+    let engine_dlc: Option<ObjRef> = match c.vm.service::<crate::world::online::EngineObject>() {
+        Some(e) => {
+            let eng = e.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+            require_resident(c.vm, eng, UNIT)?;
+            let e_cls = c.vm.space.heap.get(eng)?.class;
+            if c.vm.space.prop(e_cls, "DLCManager").is_some() {
+                match read_field(&c.vm.space, eng, "DLCManager", UNIT)? {
+                    Value::Object(o) => o,
+                    Value::None => None,
+                    other => return Err(fill_error(UNIT, format!("GameEngine.DLCManager holds {}", other.kind_name()))),
+                }
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let dlc_mgr = engine_dlc.or_else(|| {
+        c.this.filter(|&o| {
+            c.vm.space.heap.get(o).ok().is_some_and(|obj| {
+                c.vm.space
+                    .classes
+                    .by_path(WILLOW_DLC_MANAGER_CLASS)
+                    .is_some_and(|w| c.vm.space.classes.is_child_of(obj.class, w))
+                    && !matches!(obj.origin, Origin::Default { .. })
+            })
+        })
+    });
+    let Some(dlc_mgr) = dlc_mgr else {
+        return make_id(c.vm, 0, 0);
+    };
+    require_resident(c.vm, dlc_mgr, UNIT)?;
+    let Some(willow_dlc_cls) = c.vm.space.classes.by_path(WILLOW_DLC_MANAGER_CLASS) else {
+        return make_id(c.vm, 0, 0);
+    };
+    if !c.vm.space.classes.is_child_of(c.vm.space.heap.get(dlc_mgr)?.class, willow_dlc_cls) {
+        return make_id(c.vm, 0, 0);
+    }
+
+    // 5. Expansion map table scan.
+    let exp_list = read_field(&c.vm.space, dlc_mgr, "Expansions", UNIT)?;
+    let expansions = exp_list
+        .elements()
+        .ok_or_else(|| fill_error(UNIT, format!("Expansions holds {}, not an array", exp_list.kind_name())))?;
+    for exp_val in expansions {
+        let exp = match *exp_val {
+            Value::Object(Some(o)) => o,
+            Value::Object(None) | Value::None => continue,
+            ref other => return Err(fill_error(UNIT, format!("Expansions entry holds {}", other.kind_name()))),
+        };
+        require_resident(c.vm, exp, UNIT)?;
+        let dep_list = match read_field(&c.vm.space, exp, "LevelDependencyList", UNIT)? {
+            Value::Object(Some(d)) => d,
+            Value::Object(None) | Value::None => continue,
+            other => return Err(fill_error(UNIT, format!("LevelDependencyList holds {}", other.kind_name()))),
+        };
+        require_resident(c.vm, dep_list, UNIT)?;
+        let levels_val = read_field(&c.vm.space, dep_list, "LevelList", UNIT)?;
+        let levels = levels_val
+            .elements()
+            .ok_or_else(|| fill_error(UNIT, format!("LevelList holds {}, not an array", levels_val.kind_name())))?;
+        let mut matched = false;
+        for lvl in levels {
+            let pmap = match struct_get(&c.vm.space, lvl, "PersistentMap", UNIT)? {
+                Value::Name(n) => n,
+                other => return Err(fill_error(UNIT, format!("PersistentMap holds {}", other.kind_name()))),
+            };
+            if c.vm.space.names.text(pmap).eq_ignore_ascii_case(&map_name) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            // 6. Result construction.
+            let pkg_def = match read_field(&c.vm.space, exp, "PackageDef", UNIT)? {
+                Value::Object(Some(p)) => p,
+                Value::Object(None) | Value::None => return make_id(c.vm, 0, 0),
+                other => return Err(fill_error(UNIT, format!("PackageDef holds {}", other.kind_name()))),
+            };
+            require_resident(c.vm, pkg_def, UNIT)?;
+            let pkg_id = match read_field(&c.vm.space, pkg_def, "PackageId", UNIT)? {
+                Value::Int(i) => i,
+                other => return Err(fill_error(UNIT, format!("PackageDef.PackageId holds {}", other.kind_name()))),
+            };
+            let content_id = match read_field(&c.vm.space, exp, "ContentId", UNIT)? {
+                Value::Int(i) => i,
+                other => return Err(fill_error(UNIT, format!("Expansion.ContentId holds {}", other.kind_name()))),
+            };
+            return make_id(c.vm, pkg_id, content_id);
+        }
+    }
+    make_id(c.vm, 0, 0)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The 4 native UI data-provider functions (`RECORD_GAPS` section 2.4, UNVERIFIED in game)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// C `wtoi` decimal integer parse: skip leading ASCII whitespace, optional `+`/`-`, read base-10 digits until the
+/// first non-digit, return `0` if no digits.
+fn parse_wtoi(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let mut acc: i64 = 0;
+    let mut any = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        any = true;
+        let digit = i64::from(bytes[i] - b'0');
+        acc = acc.saturating_mul(10).saturating_add(digit);
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    if neg {
+        (-acc).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        acc.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+}
+
+/// `Engine.UIDataProvider.ParseArrayDelimiter(out string FieldName) -> int` (`RECORD_GAPS` section 2.4 item 1).
+fn parse_array_delimiter(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const UNIT: &str = PARSE_ARRAY_DELIMITER;
+    let text = match c.arg(0)? {
+        Value::Str(s) => s.to_string(),
+        other => return Err(fill_error(UNIT, format!("FieldName holds {}, not a string", other.kind_name()))),
+    };
+    let Some(semi) = text.find(';') else {
+        return Ok(Value::Int(-1));
+    };
+    let parsed = parse_wtoi(&text[semi + 1..]);
+    let prefix = Value::Str(text[..semi].into());
+    c.check_out(0, &prefix)?;
+    c.set_out(0, prefix)?;
+    Ok(Value::Int(parsed))
+}
+
+fn bind_provider_instance_impl(
+    vm: &mut Vm,
+    provider: ObjRef,
+    instance: Option<ObjRef>,
+    unit: &str,
+) -> Result<bool, VmError> {
+    require_resident(vm, provider, unit)?;
+    let Some(inst) = instance else {
+        return Ok(false);
+    };
+    let inst_class = vm.space.heap.get(inst)?.class;
+    let p_cls = vm.space.heap.get(provider)?.class;
+    if vm.space.prop(p_cls, "DataClass").is_some()
+        && let Value::Class(Some(want_cls)) = read_field(&vm.space, provider, "DataClass", unit)?
+        && !vm.space.classes.is_child_of(inst_class, want_cls)
+    {
+        return Ok(false);
+    }
+    let ds_prop = scalar_prop_id(&vm.space, provider, "DataSource", unit)?;
+    let val = Value::Object(Some(inst));
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, provider, PropAddr::scalar(ds_prop), &[], &val)?;
+    let bound_event = vm.find_loaded_method(p_cls, "ProviderInstanceBound", None).flatten();
+    if let Some(ev) = bound_event {
+        vm.check_call(ev, vec![val.clone()])?;
+    }
+    vm.space.write(provider, PropAddr::scalar(ds_prop), val.clone())?;
+    if let Some(ev) = bound_event {
+        vm.call(ev, Some(provider), vec![val])?;
+    }
+    Ok(true)
+}
+
+/// `Engine.UIDynamicDataProvider.BindProviderInstance(Object DataSourceInstance) -> bool` (`RECORD_GAPS` §2.4 item 2).
+fn bind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const UNIT: &str = BIND_PROVIDER_INSTANCE;
+    let me = c.this.ok_or_else(|| fill_error(UNIT, "called without a provider".into()))?;
+    let inst = match c.arg(0)? {
+        Value::Object(o) | Value::Interface(o) => *o,
+        Value::None => None,
+        other => return Err(fill_error(UNIT, format!("DataSourceInstance holds {}, not an object", other.kind_name()))),
+    };
+    let ok = bind_provider_instance_impl(c.vm, me, inst, UNIT)?;
+    Ok(Value::Bool(ok))
+}
+
+/// `Engine.UIDynamicDataProvider.UnbindProviderInstance() -> bool` (`RECORD_GAPS` §2.4 item 3).
+fn unbind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const UNIT: &str = UNBIND_PROVIDER_INSTANCE;
+    let me = c.this.ok_or_else(|| fill_error(UNIT, "called without a provider".into()))?;
+    require_resident(c.vm, me, UNIT)?;
+    let ds_prop = scalar_prop_id(&c.vm.space, me, "DataSource", UNIT)?;
+    let prev = match *c.vm.space.read(me, PropAddr::scalar(ds_prop))? {
+        Value::Object(o) | Value::Interface(o) => o,
+        Value::None => None,
+        ref other => return Err(fill_error(UNIT, format!("DataSource holds {}, not an object", other.kind_name()))),
+    };
+    if let Some(prev_obj) = prev {
+        let p_cls = c.vm.space.heap.get(me)?.class;
+        c.vm.space
+            .heap
+            .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(ds_prop), &[], &Value::Object(None))?;
+        let unbound_event = c.vm.find_loaded_method(p_cls, "ProviderInstanceUnbound", None).flatten();
+        if let Some(ev) = unbound_event {
+            c.vm.check_call(ev, vec![Value::Object(Some(prev_obj))])?;
+        }
+        c.vm.space.write(me, PropAddr::scalar(ds_prop), Value::Object(None))?;
+        if let Some(ev) = unbound_event {
+            c.vm.call(ev, Some(me), vec![Value::Object(Some(prev_obj))])?;
+        }
+    }
+    Ok(Value::Bool(true))
+}
+
+/// `Engine.UIDataProvider.GetProviderFieldType(string FieldName, out EUIProviderFieldType out_FieldType) -> bool`
+/// (`RECORD_GAPS` §2.4 item 4): UE3 UIScene data-binding presentation layer (`LayerAbsent`, not `NotRead`).
+fn get_provider_field_type(_c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    Err(NotYet::layer_absent(GET_PROVIDER_FIELD_TYPE, UI_DATA_BINDING_LAYER, RECORD_GAPS).into())
 }
 
 /// `Settings.SetIntProperty(PropertyId, Value)` in Off (section 3): the first `Properties` entry with that

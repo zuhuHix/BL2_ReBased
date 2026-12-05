@@ -7,58 +7,56 @@
 //! info's spawn and before the actor initialisation pass (SLICE_MAPLOAD.md section 3, step 6); the bring-up's lane
 //! (lane 2, then lane 4 for the drivers) calls [`join_level`] there. This lane does not edit the bring-up.
 //!
-//! **The level's pairs** ([`level_list_pairs`]): each level's untagged tail holds the start and end of its navigation,
-//! cover and pylon lists, but where they sit after the URL is not decoded (note 5.1), so reading them is always
-//! `NotYet { NotRead }` ([`PAIRS`]). No offset is guessed (AGENTS.md rule 4). A caller (or a test) that has the pairs
-//! another way hands them to [`join_level_lists`].
+//! **The level's pairs** ([`level_list_pairs`] / [`decode_level_list_refs`]): decoded structurally from the level
+//! export's untagged tail (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 1.1, UNVERIFIED in
+//! game), checking every count, element size, and skip length against the export slice before advancing. Every
+//! non-zero decoded export index is mapped to its resident heap handle (no lazy load; an absent or unloaded handle is
+//! `NotYet { NotPorted }`). A caller (or test) that has the pairs another way hands them to [`join_level_lists`].
 //!
-//! **The join** ([`join_level_lists`], note 5.3), on the world's one `WorldInfo`:
+//! **The join** ([`join_level_lists`], note 5.3 and gaps section 1.2–1.3), on the world's one `WorldInfo`:
 //! 1. **A write-free preflight of all three kinds** before any splice. Per kind:
 //!    - a null pair (both ends None) is a no-op for that kind ([`KindOutcome::Empty`]);
-//!    - a half-null pair is refused ([`HALF`]). The note reads the game's join as skipping such a kind; the port
-//!      refuses it, following the note's proposed rule, on the assumption (UNVERIFIED) that such a pair is damaged
-//!      data. The cost: a real level with one would stop the bring-up where the game carries on;
+//!    - a half-null pair is refused as `VmError::Script` ([`HALF`], host data-validation error);
 //!    - the world's list of the kind is walked from its head; one that loops, or holds an entry not of the kind's
-//!      class, is refused ([`WORLD_LOOP`], [`NOT_OF_KIND`]);
+//!      class, is refused as `VmError::Script` ([`WORLD_LOOP`], [`NOT_OF_KIND`]);
 //!    - a level whose start is already in the world's list of that kind was joined before: a no-op for that kind
-//!      ([`KindOutcome::AlreadyJoined`]; a port answer, the game guards it with a per-level flag on the streaming
-//!      path). A level some of whose set kinds are joined and others not is refused ([`PARTLY_JOINED`]): a port
-//!      addition, where the note's per-kind no-op would join the rest;
+//!      ([`KindOutcome::AlreadyJoined`]). A level some of whose set kinds are joined and others not is refused as
+//!      `VmError::Script` ([`PARTLY_JOINED`]);
 //!    - otherwise the level's chain is walked from its start along the kind's link. It must reach the end and find None
 //!      after it ([`MISSES_END`], [`PAST_END`]), never revisit an entry ([`LOOP`]), never pass through an entry of the
 //!      world's list of the same kind ([`SHARED`]), and hold only entries of the kind's class ([`NOT_OF_KIND`]);
 //!    - the two writes are checked too (review r1 of #544): the level's start against the class `WorldInfo`'s head
 //!      field declares, and the world's head (when set) against the class the end's link field declares, so no
-//!      typed write can fail after an earlier kind was spliced ([`DECLARED`]).
+//!      typed write can fail after an earlier kind was spliced ([`DECLARED`]);
+//!    - a missing list kind class (`Engine.NavigationPoint`, `CoverLink`, or `Pylon`) in the loaded class table is
+//!      `NotYet { NotPorted }` ([`KIND_CLASS`]).
 //!
 //!    The membership tests are per kind: one actor may be in two kinds (a pylon is in the navigation list and the
 //!    pylon list).
 //! 2. **The splices**, only once every kind has passed, in the order navigation, cover, pylon: the level's end's link
 //!    becomes the world's head, then the world's head becomes the level's start ([`ListKind`] names the fields).
 //!
-//! **A divergence from the note's game reading:** note 5.2 reads the game's join as running only for a level whose
-//! navigation start and end are both set. The port joins a level's cover and pylon pairs even when its navigation
-//! pair is null (each kind on its own, as the note's proposed rule 5.3 has it). UNVERIFIED either way.
+//! **Per-point engine call (gaps section 1.2):** native `AddLevelNavList` calls `AddToNavigationOctree` on each point,
+//! which performs pure native spatial-octree / navmesh registration and modifies zero UnrealScript-visible properties.
+//! It is omitted from the headless list join with zero `NotRead` stops.
 //!
-//! Every refusal is `NotYet { NotRead }` with the texts below, raised before anything is written, so none is ever
-//! marked "stopped after partial writes: ". Malformed shapes (a field a class does not declare, a field that does not
-//! hold an object reference, no `WorldInfo`) are `VmError::Script`. Under Reference the join is
-//! `NotYet { NotPorted }`: the C++ reference has no join.
-//!
-//! **Not done (note 5.2 and 5.3, items 6 and 7):** the per-point engine call the game's join makes first (not read; it
-//! is left out, and a later stop that needs it raises it), the streamed levels' joins and their order relative to the
-//! persistent level's (open), and taking a level's lists out again when it is removed.
+//! Under Reference the join is `NotYet { NotPorted }`: the C++ reference has no join.
 
 use ow_core::{DetSet, NotYet, ParityMode};
-use ow_object::heap::ObjectSpace;
+use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
+use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 /// The record the rules come from.
 pub const RECORD: &str = "NATIVE_MAP_LOAD.md";
+/// The gaps record closing all remaining `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md";
 const UNIT: &str = "the level navigation join";
 
 /// The refusal texts (module documentation).
@@ -167,24 +165,40 @@ pub struct JoinOutcome {
     pub pylon: KindOutcome,
 }
 
-fn refuse(kind: Option<ListKind>, what: &str) -> VmError {
+fn data_err(kind: Option<ListKind>, what: &str) -> VmError {
+    let text = match kind {
+        Some(k) => format!("({} list): {what}", k.name()),
+        None => what.to_string(),
+    };
+    script(text)
+}
+
+fn not_ported(kind: Option<ListKind>, what: &str) -> VmError {
     let text = match kind {
         Some(k) => format!("{UNIT} ({} list): {what}", k.name()),
         None => format!("{UNIT}: {what}"),
     };
-    NotYet::not_read(text, RECORD).into()
+    NotYet::not_ported(text, RECORD_GAPS).into()
 }
 
 fn script(message: String) -> VmError {
     VmError::Script { function: UNIT.to_string(), message: format!("{UNIT}: {message}") }
 }
 
-/// Object field `name` of `o`, read only.
+fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return Err(not_ported(None, what));
+    }
+    let obj = vm.space.heap.get(o)?;
+    if obj.slots.is_empty() && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0) {
+        return Err(not_ported(None, what));
+    }
+    Ok(())
+}
+
+/// Object field `name` of `o`, read only (enforcing scalar `array_dim == 1`).
 fn object_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
-    let class = space.heap.get(o)?.class;
-    let Some(p) = space.prop(class, name) else {
-        return Err(script(format!("{} declares no {name}", space.classes.layout(class).path())));
-    };
+    let p = object_prop(space, o, name)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(script(format!("{name} holds {}, not an object reference", other.kind_name()))),
@@ -199,15 +213,254 @@ fn off_only(vm: &Vm) -> Result<(), VmError> {
     Ok(())
 }
 
-/// The level's three list pairs, from its untagged tail: always `NotYet { NotRead }` ([`PAIRS`]) until the tail is
-/// decoded (module documentation). Writes nothing.
-pub fn level_list_pairs(vm: &Vm, level: ObjRef) -> Result<LevelLists, VmError> {
-    vm.space.heap.get(level)?;
-    Err(refuse(None, PAIRS))
+/// The six signed object references decoded from a level export's untagged tail (gaps section 1.1, UNVERIFIED).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LevelListRefs {
+    pub nav_start: i32,
+    pub nav_end: i32,
+    pub cover_start: i32,
+    pub cover_end: i32,
+    pub pylon_start: i32,
+    pub pylon_end: i32,
 }
 
-/// The join of `level` onto the world whose `WorldInfo` is `world_info`: the level's pairs ([`level_list_pairs`],
-/// refused today), then [`join_level_lists`]. The entry point the bring-up calls (module documentation).
+struct TailCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TailCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn i32(&mut self, what: &str) -> Result<i32, String> {
+        let end = self.pos.checked_add(4).ok_or_else(|| format!("{what}: offset overflow"))?;
+        let b = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| format!("{what}: level tail truncated at byte {}", self.pos))?;
+        self.pos = end;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn count(&mut self, what: &str) -> Result<usize, String> {
+        let n = self.i32(what)?;
+        usize::try_from(n).map_err(|_| format!("{what}: negative count {n}"))
+    }
+
+    fn skip(&mut self, bytes: usize, what: &str) -> Result<(), String> {
+        let end = self.pos.checked_add(bytes).ok_or_else(|| format!("{what}: skip overflow"))?;
+        if end > self.data.len() {
+            return Err(format!(
+                "{what}: needs {bytes} bytes at offset {} but tail has {} bytes",
+                self.pos,
+                self.data.len()
+            ));
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    fn skip_n(&mut self, count: usize, elem_bytes: usize, what: &str) -> Result<(), String> {
+        let total = count.checked_mul(elem_bytes).ok_or_else(|| format!("{what}: byte count overflow"))?;
+        self.skip(total, what)
+    }
+
+    fn skip_fstring(&mut self, what: &str) -> Result<(), String> {
+        let raw = self.i32(what)?;
+        if raw == 0 {
+            return Ok(());
+        }
+        if raw > 0 {
+            let len = usize::try_from(raw).map_err(|_| format!("{what}: bad string length {raw}"))?;
+            self.skip(len, what)
+        } else {
+            let units = usize::try_from(i64::from(raw).unsigned_abs())
+                .map_err(|_| format!("{what}: bad UTF-16 string length {raw}"))?;
+            self.skip_n(units, 2, what)
+        }
+    }
+
+    fn skip_bulk_array(&mut self, what: &str) -> Result<(), String> {
+        let elem_size = self.count(what)?;
+        let elem_count = self.count(what)?;
+        self.skip_n(elem_count, elem_size, what)
+    }
+}
+
+/// Structurally decodes the six navigation, cover, and pylon list references from level export `level`'s untagged
+/// tail in `pkg` (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 1.1, UNVERIFIED in game).
+/// Every count, element size, and skip length is bounds-checked against the export slice before advancing.
+pub fn decode_level_list_refs(pkg: &Package, level: i32) -> Result<LevelListRefs, String> {
+    let object = pkg.object(level).map_err(|e| e.to_string())?;
+    let start = usize::try_from(object.offset).map_err(|_| "negative export offset".to_string())?;
+    let size = usize::try_from(object.size).map_err(|_| "negative export size".to_string())?;
+    let tagged = props::read_tagged(pkg, level, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        .map_err(|e| e.to_string())?;
+    let end = start.checked_add(size).ok_or_else(|| "export end overflow".to_string())?;
+    let tail_start = start.checked_add(tagged.end).ok_or_else(|| "tail start overflow".to_string())?;
+    let tail = pkg.data.get(tail_start..end).ok_or_else(|| "level tail past package data".to_string())?;
+
+    let mut cur = TailCursor::new(tail);
+    // 1. Level base actor list.
+    let owner = cur.i32("Actors.Owner")?;
+    if owner != level {
+        return Err(format!("level tail Actors owner is {owner}, expected {level}"));
+    }
+    let actor_count = cur.count("Actors.Count")?;
+    cur.skip_n(actor_count, 4, "Actors")?;
+
+    // 2. Level URL (FURL): Protocol, Host, Map, Portal, Options[], Port, Valid.
+    for field in ["URL.Protocol", "URL.Host", "URL.Map", "URL.Portal"] {
+        cur.skip_fstring(field)?;
+    }
+    let opt_count = cur.count("URL.Options")?;
+    for _ in 0..opt_count {
+        cur.skip_fstring("URL.Options[i]")?;
+    }
+    cur.skip(8, "URL.Port+Valid")?;
+
+    // 3. BSP model and sequences: Model, ModelComponents[], GameSequences[].
+    cur.skip(4, "Model")?;
+    let mc_count = cur.count("ModelComponents")?;
+    cur.skip_n(mc_count, 4, "ModelComponents")?;
+    let gs_count = cur.count("GameSequences")?;
+    cur.skip_n(gs_count, 4, "GameSequences")?;
+
+    // 4. Texture streaming instance maps.
+    let tmap_count = cur.count("TextureToInstancesMap")?;
+    for _ in 0..tmap_count {
+        cur.skip(4, "TextureToInstancesMap.Key")?;
+        let inner = cur.count("TextureToInstancesMap.Instances")?;
+        cur.skip_n(inner, 20, "TextureToInstancesMap.Instances")?;
+    }
+    if pkg.version > 796 {
+        let dmap_count = cur.count("DynamicTextureInstances")?;
+        for _ in 0..dmap_count {
+            cur.skip(4, "DynamicTextureInstances.Key")?;
+            let inner = cur.count("DynamicTextureInstances.Instances")?;
+            cur.skip_n(inner, 32, "DynamicTextureInstances.Instances")?;
+        }
+    }
+
+    // 5. Byte-skipped block (version > 680).
+    if pkg.version > 680 {
+        let skip_bytes = cur.count("ByteSkippedBlock")?;
+        cur.skip(skip_bytes, "ByteSkippedBlock")?;
+    }
+
+    // 6. Cached physics data.
+    cur.skip_bulk_array("CachedPhysBSPData")?;
+    let sm_map = cur.count("CachedPhysSMDataMap")?;
+    cur.skip_n(sm_map, 20, "CachedPhysSMDataMap")?;
+    let sm_store_outer = cur.count("CachedPhysSMDataStore")?;
+    for _ in 0..sm_store_outer {
+        let sm_store_inner = cur.count("CachedPhysSMDataStore[i]")?;
+        for _ in 0..sm_store_inner {
+            cur.skip_bulk_array("CachedPhysSMDataStore[i][j]")?;
+        }
+    }
+    let per_tri_map = cur.count("CachedPhysPerTriSMDataMap")?;
+    cur.skip_n(per_tri_map, 20, "CachedPhysPerTriSMDataMap")?;
+    let per_tri_store = cur.count("CachedPhysPerTriSMDataStore")?;
+    for _ in 0..per_tri_store {
+        cur.skip_bulk_array("CachedPhysPerTriSMDataStore[i]")?;
+    }
+    cur.skip(8, "CachedPhysVersions")?;
+
+    // 7. Force-stream textures.
+    let force_tex = cur.count("ForceStreamTextures")?;
+    cur.skip_n(force_tex, 8, "ForceStreamTextures")?;
+
+    // 8. Cached convex BSP data (version > 689).
+    if pkg.version > 689 {
+        let convex = cur.count("CachedConvexBSPData")?;
+        for _ in 0..convex {
+            cur.skip_bulk_array("CachedConvexBSPData[i]")?;
+        }
+        cur.skip(4, "CachedConvexBSPDataVersion")?;
+    }
+
+    // 9. Six list references (NavStart/End, CoverStart/End, PylonStart/End for version > 584).
+    let nav_start = cur.i32("NavListStart")?;
+    let nav_end = cur.i32("NavListEnd")?;
+    let cover_start = cur.i32("CoverListStart")?;
+    let cover_end = cur.i32("CoverListEnd")?;
+    let (pylon_start, pylon_end) = if pkg.version > 584 {
+        (cur.i32("PylonListStart")?, cur.i32("PylonListEnd")?)
+    } else {
+        (0, 0)
+    };
+
+    for (label, r) in [
+        ("NavListStart", nav_start),
+        ("NavListEnd", nav_end),
+        ("CoverListStart", cover_start),
+        ("CoverListEnd", cover_end),
+        ("PylonListStart", pylon_start),
+        ("PylonListEnd", pylon_end),
+    ] {
+        if r != 0 {
+            if r < 0 {
+                return Err(format!("{label} ({r}) is an import reference, expected an export of the level"));
+            }
+            pkg.object(r).map_err(|e| format!("{label} ({r}): {e}"))?;
+        }
+    }
+
+    Ok(LevelListRefs { nav_start, nav_end, cover_start, cover_end, pylon_start, pylon_end })
+}
+
+/// The level's three list pairs, structurally decoded from its untagged tail (gaps section 1.1, UNVERIFIED in game).
+/// Writes and loads nothing.
+pub fn level_list_pairs(vm: &Vm, level: ObjRef) -> Result<LevelLists, VmError> {
+    let entry = vm.space.heap.get(level)?;
+    let (package, index) = match entry.origin {
+        Origin::Export { package, index } | Origin::Resource { package, index } if index > 0 => (package, index),
+        _ => return Err(script(format!("{PAIRS}: level object has no package export tail"))),
+    };
+    let pkg = vm.defs.packages().get(package);
+    let refs = decode_level_list_refs(pkg, index).map_err(|e| script(format!("{PAIRS}: {e}")))?;
+
+    let resolve_resident = |label: &str, r: i32| -> Result<Option<ObjRef>, VmError> {
+        if r == 0 {
+            return Ok(None);
+        }
+        let found = vm.space.heap.handles().into_iter().find(|&o| {
+            vm.space.heap.get(o).ok().is_some_and(|obj| {
+                matches!(
+                    obj.origin,
+                    Origin::Export { package: p, index: i } | Origin::Resource { package: p, index: i }
+                        if p == package && i == r
+                )
+            })
+        });
+        let Some(handle) = found else {
+            return Err(not_ported(None, &format!("{label} export {r} is not placed in the heap")));
+        };
+        require_resident(vm, handle, &format!("{label} export {r} is not resident (a load is a write)"))?;
+        Ok(Some(handle))
+    };
+
+    Ok(LevelLists {
+        navigation: ListPair {
+            start: resolve_resident("NavListStart", refs.nav_start)?,
+            end: resolve_resident("NavListEnd", refs.nav_end)?,
+        },
+        cover: ListPair {
+            start: resolve_resident("CoverListStart", refs.cover_start)?,
+            end: resolve_resident("CoverListEnd", refs.cover_end)?,
+        },
+        pylon: ListPair {
+            start: resolve_resident("PylonListStart", refs.pylon_start)?,
+            end: resolve_resident("PylonListEnd", refs.pylon_end)?,
+        },
+    })
+}
+
+/// The join of `level` onto the world whose `WorldInfo` is `world_info`: the level's pairs ([`level_list_pairs`]),
+/// then [`join_level_lists`]. The entry point the bring-up calls (module documentation).
 pub fn join_level(vm: &mut Vm, world_info: ObjRef, level: ObjRef) -> Result<JoinOutcome, VmError> {
     off_only(vm)?;
     let lists = level_list_pairs(vm, level)?;
@@ -225,6 +478,7 @@ enum Plan {
 /// splices. Off only.
 pub fn join_level_lists(vm: &mut Vm, world_info: ObjRef, lists: &LevelLists) -> Result<JoinOutcome, VmError> {
     off_only(vm)?;
+    require_resident(vm, world_info, "WorldInfo is not resident (a load is a write)")?;
     let space = &vm.space;
     let world_info_class = space.classes.by_path("Engine.WorldInfo");
     let class = space.heap.get(world_info)?.class;
@@ -234,12 +488,12 @@ pub fn join_level_lists(vm: &mut Vm, world_info: ObjRef, lists: &LevelLists) -> 
     // 1. The preflight, every kind, reads only.
     let mut plans = Vec::with_capacity(3);
     for kind in ListKind::ALL {
-        plans.push(check(space, world_info, kind, lists.pair(kind))?);
+        plans.push(check(vm, world_info, kind, lists.pair(kind))?);
     }
     let already = plans.iter().any(|p| matches!(p, Plan::AlreadyJoined));
     let fresh = plans.iter().any(|p| matches!(p, Plan::Join { .. }));
     if already && fresh {
-        return Err(refuse(None, PARTLY_JOINED));
+        return Err(data_err(None, PARTLY_JOINED));
     }
     // 2. The splices, in kind order.
     let mut outcome = [KindOutcome::Empty; 3];
@@ -258,16 +512,18 @@ pub fn join_level_lists(vm: &mut Vm, world_info: ObjRef, lists: &LevelLists) -> 
 }
 
 /// The preflight of one kind (module documentation, step 1). Reads only.
-fn check(space: &ObjectSpace, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<Plan, VmError> {
+fn check(vm: &Vm, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<Plan, VmError> {
+    let space = &vm.space;
     let (start, end) = match (pair.start, pair.end) {
         (None, None) => return Ok(Plan::Empty),
         (Some(s), Some(e)) => (s, e),
-        _ => return Err(refuse(Some(kind), HALF)),
+        _ => return Err(data_err(Some(kind), HALF)),
     };
-    let base = space.classes.by_path(kind.class_path()).ok_or_else(|| refuse(Some(kind), KIND_CLASS))?;
+    let base = space.classes.by_path(kind.class_path()).ok_or_else(|| not_ported(Some(kind), KIND_CLASS))?;
     let of_kind = |o: ObjRef| -> Result<(), VmError> {
+        require_resident(vm, o, "list entry is not resident (a load is a write)")?;
         let class: ClassId = space.heap.get(o)?.class;
-        if space.classes.is_child_of(class, base) { Ok(()) } else { Err(refuse(Some(kind), NOT_OF_KIND)) }
+        if space.classes.is_child_of(class, base) { Ok(()) } else { Err(data_err(Some(kind), NOT_OF_KIND)) }
     };
     // The world's list of this kind.
     let head = object_field(space, world_info, kind.head())?;
@@ -275,7 +531,7 @@ fn check(space: &ObjectSpace, world_info: ObjRef, kind: ListKind, pair: ListPair
     let mut cur = head;
     while let Some(o) = cur {
         if !world.insert(o) {
-            return Err(refuse(Some(kind), WORLD_LOOP));
+            return Err(data_err(Some(kind), WORLD_LOOP));
         }
         of_kind(o)?;
         cur = object_field(space, o, kind.link())?;
@@ -289,19 +545,19 @@ fn check(space: &ObjectSpace, world_info: ObjRef, kind: ListKind, pair: ListPair
     loop {
         of_kind(cur)?;
         if !walked.insert(cur) {
-            return Err(refuse(Some(kind), LOOP));
+            return Err(data_err(Some(kind), LOOP));
         }
         if world.contains(&cur) {
-            return Err(refuse(Some(kind), SHARED));
+            return Err(data_err(Some(kind), SHARED));
         }
         let next = object_field(space, cur, kind.link())?;
         if cur == end {
             if next.is_some() {
-                return Err(refuse(Some(kind), PAST_END));
+                return Err(data_err(Some(kind), PAST_END));
             }
             break;
         }
-        cur = next.ok_or_else(|| refuse(Some(kind), MISSES_END))?;
+        cur = next.ok_or_else(|| data_err(Some(kind), MISSES_END))?;
     }
     // The two writes, checked against their fields' declared classes (review r1 of #544).
     let head_field = object_prop(space, world_info, kind.head())?;
@@ -310,19 +566,32 @@ fn check(space: &ObjectSpace, world_info: ObjRef, kind: ListKind, pair: ListPair
         let Some(PropKind::Object { class: declared }) = space.classes.decl(field).map(|d| &d.kind) else {
             return Err(script("a list field that is not an object property".to_string()));
         };
-        if space.classes.is_child_of(space.heap.get(o)?.class, *declared) { Ok(()) } else { Err(refuse(Some(kind), DECLARED)) }
+        if space.classes.is_child_of(space.heap.get(o)?.class, *declared) { Ok(()) } else { Err(data_err(Some(kind), DECLARED)) }
     };
     fits(start, head_field)?;
     if let Some(h) = head {
         fits(h, link_field)?;
     }
+    space
+        .heap
+        .check_write_in(&space.classes, end, PropAddr::scalar(link_field), &[], &Value::Object(head))?;
+    space
+        .heap
+        .check_write_in(&space.classes, world_info, PropAddr::scalar(head_field), &[], &Value::Object(Some(start)))?;
     Ok(Plan::Join { start, end, head, head_field, link_field })
 }
 
-/// The id of `o`'s field `name`.
+/// The id of `o`'s scalar (`array_dim == 1`) object field `name`.
 fn object_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<PropId, VmError> {
     let class = space.heap.get(o)?.class;
-    space.prop(class, name).ok_or_else(|| script(format!("{} declares no {name}", space.classes.layout(class).path())))
+    let prop = space
+        .prop(class, name)
+        .ok_or_else(|| script(format!("{} declares no {name}", space.classes.layout(class).path())))?;
+    let decl = space.classes.decl(prop).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    Ok(prop)
 }
 
 #[cfg(test)]

@@ -239,10 +239,12 @@ fn find_data_store_searches_the_player_then_the_global_stores() {
     assert_eq!(t.vm.space.heap.len(), heap, "nothing made");
 }
 
-/// All seven natives after the settings are `NotYet { NotRead }` naming the note (review r2 of #448, item 5); the
-/// online subsystem's `GetGameSettings` (branch 1) is bound by nothing: it is bypassed, not refused.
+/// Branch 1 (`GetGameSettings`) stays unbound; the two DLC queries (`HasCompatibilityData`,
+/// `StaticGetDlcContentIdForCurrentMap`) are now bound to their real implementations (gaps sections 2.1–2.2), so on
+/// the bare toy fixture lacking `CachedCompatibilityInfo` / `DlcContentId` they refuse with `VmError::Script` (not
+/// `NotRead`).
 #[test]
-fn the_natives_after_the_settings_are_not_yet_and_branch_1_is_unbound() {
+fn the_natives_after_the_settings_are_bound_and_branch_1_is_unbound() {
     let mut t = toy(true);
     for path in UNREAD {
         let class_path = path.rsplit_once('.').unwrap().0;
@@ -250,7 +252,7 @@ fn the_natives_after_the_settings_are_not_yet_and_branch_1_is_unbound() {
         let f = t.vm.find_function(path).unwrap();
         let n = t.vm.function(f).unwrap().params.len();
         let args = vec![Value::Int(1); n];
-        not_yet(t.call(path, Some(me), args), |m| *m == Missing::NotRead, "behind the online game settings refresh");
+        assert!(matches!(t.call(path, Some(me), args), Err(VmError::Script { .. })), "{path}");
     }
     let f = t.vm.find_function("Engine.OnlineGameInterface.GetGameSettings").unwrap();
     let key = t.vm.function(f).unwrap().native_key.clone().unwrap();
@@ -712,10 +714,11 @@ fn set_int_property_writes_the_first_integer_match_only() {
 }
 
 /// `GetCurrPlaythrough` reads `CurrentPlaythrough`; `GetDLCManager` answers None (the hub's ruling); a call on the
-/// settings provider is the named `NotYet`, for a native, for the provider's own script, and for a script it inherits
-/// (review r1 of #464, item 4), refused at dispatch. On another receiver the inherited script runs as script.
+/// Gaps sections 2.3–2.4: `OnSettingValueUpdated` and `CleanupDataProvider` run directly as UnrealScript on a
+/// settings provider with zero script-wrapper refusal; a synthetic-only native stub on `UIDataProvider` refuses
+/// `NotPorted` (not `NotRead`).
 #[test]
-fn the_engine_reads_and_the_provider_refusal() {
+fn the_engine_reads_and_provider_script_execution() {
     let mut t = fill_toy(Some("WillowGame.WillowOnlineGameSettings"), None);
     let gri = t.make("WillowGame.WillowGameReplicationInfo", "ToyGRI");
     write_field(&mut t.vm.space, gri, "CurrentPlaythrough", Value::Int(2), "test").unwrap();
@@ -723,25 +726,27 @@ fn the_engine_reads_and_the_provider_refusal() {
     assert_eq!(t.call(GET_DLC_MANAGER, None, vec![]).unwrap(), Value::Object(None));
     let (_, provider) = t.entry();
     let provider = provider.unwrap();
-    // No refresh runs here, so nothing is marked.
+    // Script functions on UIDataProvider_Settings now run directly as UnrealScript (no L202 refusal wrapper).
     for path in [
-        "Engine.UIDataProvider.AddPropertyNotificationChangeRequest",
         "Engine.UIDataProvider_Settings.OnSettingValueUpdated",
         "Engine.UIDynamicDataProvider.CleanupDataProvider",
     ] {
-        match t.call(path, Some(provider), vec![]) {
-            Err(VmError::NotYet(n)) => assert!(n.what == PROVIDER_NOT_YET && n.missing == Missing::NotRead, "{path}: {n}"),
-            other => panic!("{path}: {other:?}"),
-        }
+        assert_eq!(t.call(path, Some(provider), vec![]).unwrap(), Value::None, "{path} runs as script");
     }
+    // Synthetic-only native `AddPropertyNotificationChangeRequest` (script in real Engine.upk) refuses NotPorted.
+    not_yet(
+        t.call("Engine.UIDataProvider.AddPropertyNotificationChangeRequest", Some(provider), vec![]),
+        |m| *m == Missing::NotPorted,
+        "synthetic fixture",
+    );
     let dynamic = t.make("Engine.UIDynamicDataProvider", "ToyDynamicProvider");
     let cleanup = "Engine.UIDynamicDataProvider.CleanupDataProvider";
     assert_eq!(t.call(cleanup, Some(dynamic), vec![]).unwrap(), Value::None, "run as script on another receiver");
     let other = t.make("Engine.UIDataProvider", "ToyOtherProvider");
     not_yet(
         t.call("Engine.UIDataProvider.AddPropertyNotificationChangeRequest", Some(other), vec![]),
-        |m| *m == Missing::NotRead,
-        "not a settings provider",
+        |m| *m == Missing::NotPorted,
+        "synthetic fixture",
     );
 }
 
@@ -935,4 +940,462 @@ fn a_fill_that_cannot_be_planned_loads_no_class_code() {
     let e = t.call(GET_DATA_STORE_CLIENT, None, vec![]).unwrap_err();
     assert!(e.to_string().contains("class not found: Engine.UIDataProvider_Settings"), "{e}");
     assert_eq!(t.vm.class_code_loads(), before, "no class code loaded by the refused preflight");
+}
+
+/// Gaps sections 2.1–2.2: `HasCompatibilityData` reads `CachedCompatibilityInfo.{A, B, C, D}`, and
+/// `StaticGetDlcContentIdForCurrentMap` matches `Expansions[*].LevelDependencyList.LevelList[*].PersistentMap`,
+/// handles missing world / miss / `PackageDef == None` as `{ 0, 0 }`, and refuses `FakeEntry` + `true` as `NotPorted`.
+#[test]
+fn dlc_queries_compatibility_data_and_current_map_content_id() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    let mut space = ObjectSpace::new();
+    let obj_c = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let pkg_c = space.classes.define("Core.Package", Some(obj_c), vec![]).unwrap();
+    let o = PropKind::Object { class: obj_c };
+    let d = |names: &mut ow_object::names::NameTable, n: &str, k: PropKind| PropertyDecl::new(names.intern(n), k);
+
+    let compat_s = space
+        .classes
+        .define_struct(
+            "Engine.DownloadableContentManager.DlcCompatibilityData",
+            None,
+            vec![
+                d(&mut space.names, "A", PropKind::Int),
+                d(&mut space.names, "B", PropKind::Int),
+                d(&mut space.names, "C", PropKind::Int),
+                d(&mut space.names, "D", PropKind::Int),
+            ],
+        )
+        .unwrap();
+    let content_id_s = space
+        .classes
+        .define_struct(
+            DLC_CONTENT_ID_STRUCT,
+            None,
+            vec![d(&mut space.names, "PackageId", PropKind::Int), d(&mut space.names, "ContentId", PropKind::Int)],
+        )
+        .unwrap();
+    let map_dep_s = space
+        .classes
+        .define_struct(
+            "WillowGame.LevelDependencyList.PersistentMapDependencies",
+            None,
+            vec![d(&mut space.names, "PersistentMap", PropKind::Name)],
+        )
+        .unwrap();
+
+    let pkg_def_c = space
+        .classes
+        .define("WillowGame.DownloadablePackageDefinition", Some(obj_c), vec![d(&mut space.names, "PackageId", PropKind::Int)])
+        .unwrap();
+    let dep_list_c = space
+        .classes
+        .define(
+            "WillowGame.LevelDependencyList",
+            Some(obj_c),
+            vec![d(&mut space.names, "LevelList", PropKind::Array(Box::new(PropKind::Struct(map_dep_s))))],
+        )
+        .unwrap();
+    let exp_c = space
+        .classes
+        .define(
+            "WillowGame.DownloadableExpansionDefinition",
+            Some(obj_c),
+            vec![
+                d(&mut space.names, "LevelDependencyList", o.clone()),
+                d(&mut space.names, "PackageDef", o.clone()),
+                d(&mut space.names, "ContentId", PropKind::Int),
+            ],
+        )
+        .unwrap();
+    let dlc_c = space
+        .classes
+        .define(
+            WILLOW_DLC_MANAGER_CLASS,
+            Some(obj_c),
+            vec![
+                d(&mut space.names, "CachedCompatibilityInfo", PropKind::Struct(compat_s)),
+                d(&mut space.names, "Expansions", PropKind::Array(Box::new(o.clone()))),
+            ],
+        )
+        .unwrap();
+    let eng_c = space
+        .classes
+        .define("Engine.GameEngine", Some(obj_c), vec![d(&mut space.names, "DLCManager", o.clone())])
+        .unwrap();
+    let wi_c = space.classes.define("Engine.WorldInfo", Some(obj_c), vec![]).unwrap();
+
+    let mut vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let f_has = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(DLC_QUERIES[0]).unwrap(), DLC_QUERIES[0]).with_owner(dlc_c),
+        )
+        .unwrap();
+    let p_fake = vm.space.names.intern("bUseFirstEntryIfFakeEntry");
+    let f_map = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(DLC_QUERIES[1]).unwrap(), DLC_QUERIES[1])
+                .with_owner(dlc_c)
+                .with_params(vec![
+                    PropertyDecl::new(p_fake, PropKind::Bool)
+                        .with_flags(PropertyDecl::PARAM | PropertyDecl::OPTIONAL),
+                ]),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    let mgr = vm.space.alloc(dlc_c, "DLC", None, Origin::Runtime).unwrap();
+    let eng = vm.space.alloc(eng_c, "Eng", None, Origin::Runtime).unwrap();
+    write_field(&mut vm.space, eng, "DLCManager", Value::Object(Some(mgr)), "test").unwrap();
+    vm.add_service(crate::world::online::EngineObject(eng)).unwrap();
+
+    // 1. HasCompatibilityData: (0,0,0,0) -> false, any non-zero -> true.
+    assert_eq!(vm.call(f_has, Some(mgr), vec![]).unwrap().ret, Value::Bool(false));
+    write_field(
+        &mut vm.space,
+        mgr,
+        "CachedCompatibilityInfo",
+        Value::structure(compat_s, vec![Value::Int(0), Value::Int(0), Value::Int(7), Value::Int(0)]),
+        "test",
+    )
+    .unwrap();
+    assert_eq!(vm.call(f_has, Some(mgr), vec![]).unwrap().ret, Value::Bool(true));
+
+    // 2. StaticGetDlcContentIdForCurrentMap: no active world -> {0, 0}.
+    let zero_id = Value::structure(content_id_s, vec![Value::Int(0), Value::Int(0)]);
+    assert_eq!(vm.call(f_map, Some(mgr), vec![]).unwrap().ret, zero_id);
+
+    // Place a WorldInfo outered to `Orchid_OasisTown_P`, add expansion matching it.
+    let map_pkg = vm.space.alloc(pkg_c, "Orchid_OasisTown_P", None, Origin::Runtime).unwrap();
+    let wi = vm.space.alloc(wi_c, "WorldInfo_0", Some(map_pkg), Origin::Runtime).unwrap();
+    let actors = vm.add_service(crate::actors::Actors::new(obj_c)).unwrap();
+    actors.borrow_mut().place_world_info(wi).unwrap();
+
+    let pkg_def = vm.space.alloc(pkg_def_c, "OrchidPkg", None, Origin::Runtime).unwrap();
+    write_field(&mut vm.space, pkg_def, "PackageId", Value::Int(42), "test").unwrap();
+    let dep = vm.space.alloc(dep_list_c, "OrchidDeps", None, Origin::Runtime).unwrap();
+    let n_oasis = vm.space.names.intern("Orchid_OasisTown_P");
+    write_field(
+        &mut vm.space,
+        dep,
+        "LevelList",
+        Value::array(vec![Value::structure(map_dep_s, vec![Value::Name(n_oasis)])]),
+        "test",
+    )
+    .unwrap();
+    let exp = vm.space.alloc(exp_c, "OrchidExp", None, Origin::Runtime).unwrap();
+    write_field(&mut vm.space, exp, "LevelDependencyList", Value::Object(Some(dep)), "test").unwrap();
+    write_field(&mut vm.space, exp, "PackageDef", Value::Object(Some(pkg_def)), "test").unwrap();
+    write_field(&mut vm.space, exp, "ContentId", Value::Int(99), "test").unwrap();
+    write_field(&mut vm.space, mgr, "Expansions", Value::array(vec![Value::Object(Some(exp))]), "test").unwrap();
+
+    assert_eq!(
+        vm.call(f_map, Some(mgr), vec![]).unwrap().ret,
+        Value::structure(content_id_s, vec![Value::Int(42), Value::Int(99)])
+    );
+
+    // PackageDef == None -> {0, 0}.
+    write_field(&mut vm.space, exp, "PackageDef", Value::Object(None), "test").unwrap();
+    assert_eq!(vm.call(f_map, Some(mgr), vec![]).unwrap().ret, zero_id);
+
+    // FakeEntry + true -> NotPorted (not NotRead).
+    let fake_pkg = vm.space.alloc(pkg_c, "FakeEntry", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(wi).unwrap().outer = Some(fake_pkg);
+    let err = vm.call(f_map, Some(mgr), vec![Value::Bool(true)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+}
+
+/// Gaps sections 2.3–2.4: `ParseArrayDelimiter`, `BindProviderInstance`, `UnbindProviderInstance`,
+/// `GetProviderFieldType` (`LayerAbsent`), and 2-pass `SettingsArrayProviders` construction from
+/// `LocalizedSettingsMappings` + `PVMT_IdMapped` `PropertyMappings`.
+#[test]
+fn provider_natives_and_two_pass_settings_array_providers() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    let mut space = ObjectSpace::new();
+    let obj_c = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o = PropKind::Object { class: obj_c };
+    let d = |names: &mut ow_object::names::NameTable, n: &str, k: PropKind| PropertyDecl::new(names.intern(n), k);
+
+    let id_to_str_s = space
+        .classes
+        .define_struct(
+            "Engine.Settings.IdToStringMapping",
+            None,
+            vec![d(&mut space.names, "Id", PropKind::Int), d(&mut space.names, "Name", PropKind::Name)],
+        )
+        .unwrap();
+    let loc_meta_s = space
+        .classes
+        .define_struct(
+            "Engine.Settings.LocalizedStringSettingMetaData",
+            None,
+            vec![
+                d(&mut space.names, "Id", PropKind::Int),
+                d(&mut space.names, "Name", PropKind::Name),
+                d(&mut space.names, "ColumnHeaderText", PropKind::Str),
+                d(&mut space.names, "ValueMappings", PropKind::Array(Box::new(PropKind::Struct(id_to_str_s)))),
+            ],
+        )
+        .unwrap();
+    let sdata_s = space
+        .classes
+        .define_struct("Engine.Settings.SettingsData", None, vec![d(&mut space.names, "Value1", PropKind::Int)])
+        .unwrap();
+    let prop_meta_s = space
+        .classes
+        .define_struct(
+            "Engine.Settings.SettingsPropertyPropertyMetaData",
+            None,
+            vec![
+                d(&mut space.names, "Id", PropKind::Int),
+                d(&mut space.names, "Name", PropKind::Name),
+                d(&mut space.names, "ColumnHeaderText", PropKind::Str),
+                d(&mut space.names, "MappingType", PropKind::Byte { enum_: None }),
+                d(&mut space.names, "PredefinedValues", PropKind::Array(Box::new(PropKind::Struct(sdata_s)))),
+            ],
+        )
+        .unwrap();
+    let sap_s = space
+        .classes
+        .define_struct(
+            "Engine.UIDataProvider_Settings.SettingsArrayProvider",
+            None,
+            vec![
+                d(&mut space.names, "SettingsId", PropKind::Int),
+                d(&mut space.names, "SettingsName", PropKind::Name),
+                d(&mut space.names, "Provider", o.clone()),
+            ],
+        )
+        .unwrap();
+
+    let settings_c = space
+        .classes
+        .define(
+            "Engine.OnlineGameSettings",
+            Some(obj_c),
+            vec![
+                d(&mut space.names, "LocalizedSettingsMappings", PropKind::Array(Box::new(PropKind::Struct(loc_meta_s)))),
+                d(&mut space.names, "PropertyMappings", PropKind::Array(Box::new(PropKind::Struct(prop_meta_s)))),
+            ],
+        )
+        .unwrap();
+    let prov_base_c = space.classes.define("Engine.UIDataProvider", Some(obj_c), vec![]).unwrap();
+    let dyn_prov_c = space
+        .classes
+        .define(
+            "Engine.UIDynamicDataProvider",
+            Some(prov_base_c),
+            vec![
+                d(&mut space.names, "DataClass", PropKind::Class { meta: obj_c }),
+                d(&mut space.names, "DataSource", o.clone()),
+            ],
+        )
+        .unwrap();
+    let arr_prov_c = space
+        .classes
+        .define(
+            SETTINGS_ARRAY_PROVIDER_CLASS,
+            Some(prov_base_c),
+            vec![
+                d(&mut space.names, "Settings", o.clone()),
+                d(&mut space.names, "SettingsId", PropKind::Int),
+                d(&mut space.names, "SettingsName", PropKind::Name),
+                d(&mut space.names, "ColumnHeaderText", PropKind::Str),
+                d(&mut space.names, "Values", PropKind::Array(Box::new(PropKind::Struct(id_to_str_s)))),
+            ],
+        )
+        .unwrap();
+    let settings_prov_c = space
+        .classes
+        .define(
+            PROVIDER_CLASS,
+            Some(dyn_prov_c),
+            vec![
+                d(&mut space.names, "bIsAListRow", PropKind::Bool),
+                d(&mut space.names, "Settings", o.clone()),
+                d(&mut space.names, "SettingsArrayProviders", PropKind::Array(Box::new(PropKind::Struct(sap_s)))),
+            ],
+        )
+        .unwrap();
+
+    let mut vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let p_field_name = vm.space.names.intern("FieldName");
+    let f_parse = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(PARSE_ARRAY_DELIMITER).unwrap(), PARSE_ARRAY_DELIMITER)
+                .with_owner(prov_base_c)
+                .with_params(vec![
+                    PropertyDecl::new(p_field_name, PropKind::Str)
+                        .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT),
+                ]),
+        )
+        .unwrap();
+    let p_dsi = vm.space.names.intern("DataSourceInstance");
+    let f_bind = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(BIND_PROVIDER_INSTANCE).unwrap(), BIND_PROVIDER_INSTANCE)
+                .with_owner(dyn_prov_c)
+                .with_params(vec![PropertyDecl::new(p_dsi, o.clone()).with_flags(PropertyDecl::PARAM)]),
+        )
+        .unwrap();
+    let f_unbind = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(UNBIND_PROVIDER_INSTANCE).unwrap(), UNBIND_PROVIDER_INSTANCE)
+                .with_owner(dyn_prov_c),
+        )
+        .unwrap();
+    let f_field_type = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(GET_PROVIDER_FIELD_TYPE).unwrap(), GET_PROVIDER_FIELD_TYPE)
+                .with_owner(prov_base_c),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    // Record ProviderInstanceBound / ProviderInstanceUnbound callbacks.
+    let bound_log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let b1 = bound_log.clone();
+    let f_ev_bound = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("Engine.UIDynamicDataProvider.ProviderInstanceBound").unwrap(),
+                "UIDynamicDataProvider.ProviderInstanceBound(object)",
+            )
+            .with_owner(dyn_prov_c)
+            .with_params(vec![PropertyDecl::new(p_dsi, o.clone()).with_flags(PropertyDecl::PARAM)]),
+        )
+        .unwrap();
+    vm.declare_method(dyn_prov_c, "ProviderInstanceBound", None, f_ev_bound).unwrap();
+    vm.register_native_for(
+        f_ev_bound,
+        Rc::new(move |_| {
+            b1.borrow_mut().push("bound".into());
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    let b2 = bound_log.clone();
+    let f_ev_unbound = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("Engine.UIDynamicDataProvider.ProviderInstanceUnbound").unwrap(),
+                "UIDynamicDataProvider.ProviderInstanceUnbound(object)",
+            )
+            .with_owner(dyn_prov_c)
+            .with_params(vec![PropertyDecl::new(p_dsi, o).with_flags(PropertyDecl::PARAM)]),
+        )
+        .unwrap();
+    vm.declare_method(dyn_prov_c, "ProviderInstanceUnbound", None, f_ev_unbound).unwrap();
+    vm.register_native_for(
+        f_ev_unbound,
+        Rc::new(move |_| {
+            b2.borrow_mut().push("unbound".into());
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let prov = vm.space.alloc(settings_prov_c, "Prov0", None, Origin::Runtime).unwrap();
+    let settings = vm.space.alloc(settings_c, "Settings0", None, Origin::Runtime).unwrap();
+    let wrong = vm.space.alloc(obj_c, "WrongObj", None, Origin::Runtime).unwrap();
+
+    // 1. ParseArrayDelimiter: with semicolon, without semicolon, negative/trailing chars.
+    let r1 = vm.call(f_parse, Some(prov), vec![Value::Str("Foo;12".into())]).unwrap();
+    assert_eq!(r1.ret, Value::Int(12));
+    assert_eq!(r1.outs[0], Value::Str("Foo".into()));
+    let r2 = vm.call(f_parse, Some(prov), vec![Value::Str("Bar".into())]).unwrap();
+    assert_eq!(r2.ret, Value::Int(-1));
+    assert_eq!(r2.outs[0], Value::Str("Bar".into()));
+    let r3 = vm.call(f_parse, Some(prov), vec![Value::Str("X; -7abc".into())]).unwrap();
+    assert_eq!(r3.ret, Value::Int(-7));
+    assert_eq!(r3.outs[0], Value::Str("X".into()));
+
+    // 2. GetProviderFieldType -> LayerAbsent (not NotRead).
+    let err = vm.call(f_field_type, Some(prov), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent(UI_DATA_BINDING_LAYER)), "{err:?}");
+
+    // 3. BindProviderInstance / UnbindProviderInstance.
+    write_field(&mut vm.space, prov, "DataClass", Value::Class(Some(settings_c)), "test").unwrap();
+    assert_eq!(vm.call(f_bind, Some(prov), vec![Value::Object(None)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(vm.call(f_bind, Some(prov), vec![Value::Object(Some(wrong))]).unwrap().ret, Value::Bool(false));
+    assert!(bound_log.borrow().is_empty());
+    assert_eq!(vm.call(f_bind, Some(prov), vec![Value::Object(Some(settings))]).unwrap().ret, Value::Bool(true));
+    assert_eq!(read_field(&vm.space, prov, "DataSource", "test").unwrap(), Value::Object(Some(settings)));
+    assert_eq!(vm.call(f_unbind, Some(prov), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(read_field(&vm.space, prov, "DataSource", "test").unwrap(), Value::Object(None));
+    assert_eq!(*bound_log.borrow(), vec!["bound".to_string(), "unbound".to_string()]);
+
+    // 4. Two-pass SettingsArrayProviders construction (1 Localized + 1 PVMT_IdMapped; 1 PVMT_RawValue skipped).
+    let n_mode = vm.space.names.intern("GameMode");
+    let n_coop = vm.space.names.intern("Coop");
+    let n_raw = vm.space.names.intern("RawProp");
+    let n_mapped = vm.space.names.intern("MappedProp");
+    write_field(
+        &mut vm.space,
+        settings,
+        "LocalizedSettingsMappings",
+        Value::array(vec![Value::structure(
+            loc_meta_s,
+            vec![
+                Value::Int(10),
+                Value::Name(n_mode),
+                Value::Str("Mode".into()),
+                Value::array(vec![Value::structure(id_to_str_s, vec![Value::Int(0), Value::Name(n_coop)])]),
+            ],
+        )]),
+        "test",
+    )
+    .unwrap();
+    write_field(
+        &mut vm.space,
+        settings,
+        "PropertyMappings",
+        Value::array(vec![
+            Value::structure(
+                prop_meta_s,
+                vec![
+                    Value::Int(20),
+                    Value::Name(n_raw),
+                    Value::Str("Raw".into()),
+                    Value::Byte(0),
+                    Value::array(vec![]),
+                ],
+            ),
+            Value::structure(
+                prop_meta_s,
+                vec![
+                    Value::Int(21),
+                    Value::Name(n_mapped),
+                    Value::Str("Mapped".into()),
+                    Value::Byte(1),
+                    Value::array(vec![Value::structure(sdata_s, vec![Value::Int(77)])]),
+                ],
+            ),
+        ]),
+        "test",
+    )
+    .unwrap();
+
+    let mut alloc_arr = |vm: &mut Vm, c: ClassId| -> Result<ObjRef, VmError> {
+        assert_eq!(c, arr_prov_c);
+        Ok(vm.space.alloc(c, "ArrProv", None, Origin::Runtime)?)
+    };
+    bind_settings_provider(&mut vm, prov, settings, settings_c, &mut alloc_arr).unwrap();
+    let saps = read_field(&vm.space, prov, "SettingsArrayProviders", "test").unwrap();
+    let rows = saps.elements().unwrap();
+    assert_eq!(rows.len(), 2, "1 localized + 1 PVMT_IdMapped, raw skipped");
+    assert_eq!(struct_get(&vm.space, &rows[0], "SettingsId", "test").unwrap(), Value::Int(10));
+    assert_eq!(struct_get(&vm.space, &rows[0], "SettingsName", "test").unwrap(), Value::Name(n_mode));
+    assert_eq!(struct_get(&vm.space, &rows[1], "SettingsId", "test").unwrap(), Value::Int(21));
+    assert_eq!(struct_get(&vm.space, &rows[1], "SettingsName", "test").unwrap(), Value::Name(n_mapped));
+    let Value::Object(Some(ap1)) = struct_get(&vm.space, &rows[1], "Provider", "test").unwrap() else { panic!() };
+    let ap1_vals = read_field(&vm.space, ap1, "Values", "test").unwrap();
+    assert_eq!(ap1_vals.elements().unwrap().len(), 1);
+    assert_eq!(struct_get(&vm.space, &ap1_vals.elements().unwrap()[0], "Id", "test").unwrap(), Value::Int(0));
 }
