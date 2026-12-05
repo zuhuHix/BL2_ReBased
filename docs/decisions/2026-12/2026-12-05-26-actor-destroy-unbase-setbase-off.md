@@ -38,9 +38,10 @@ and invoked `Destroy()` re-entrantly. `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.
         became `true`.
      4. Calls `set_owner(vm, actor, None)` and returns `Ok(true)` early if `bDeleteMe` became `true`.
    - **Re-entrant `Actor.Destroy` (`NATIVE_ACTOR_DESTROY_REENTRANT.md` §3, Off only):**
-     - Replaced the depth-1 `NotRead` refusal in `destroy_preflight` with per-actor active-frame depth tracking capped
-       at `MAX_DESTROY_REENTRY_DEPTH = 8` (`VmError::Script` when exceeded), pushing one frame on entry and popping
-       exactly one frame on exit (`pop_destroying_frame`) so nested frames never clobber outer frames.
+     - Removed the depth-1 `NotRead` refusal in `destroy_preflight` with no arbitrary host depth cap (bytecode re-entry
+       is bounded cleanly by the VM's existing `Limits::max_call_depth` / `Vm::check_depth` returning `VmError::Script`),
+       pushing one frame on entry and popping exactly one frame on exit (`pop_destroying_frame`) so nested frames never
+       clobber outer frames.
      - Early exits on `bDeleteMe == true` (after receiver `Base` unbase, after emptying `Attached`, and after
        `SetOwner(None)`; intentionally not immediately after `Destroyed()` or `PostScriptDestroyed()`) skip repeated
        level-list removal, `heap.destroy`, `states::forget`, `SceneLayer::forget`, and `Timers::forget`.

@@ -563,6 +563,11 @@ impl Actors {
         self.actor_class
     }
 
+    #[cfg(test)]
+    pub(crate) fn destroying_len(&self) -> usize {
+        self.destroying.len()
+    }
+
     pub fn world_info(&self) -> Option<ObjRef> {
         self.world_info
     }
@@ -1432,12 +1437,6 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
     Ok(true)
 }
 
-/// Maximum per-actor re-entrant `Actor.Destroy` nesting depth in `ParityMode::Off`
-/// (`NATIVE_ACTOR_DESTROY_REENTRANT.md` §3; UNVERIFIED). Normal finite chains (such as Link 14's
-/// `PawnInteractionProxy` `BaseChange` -> `Destroy`) reach depth 2; unguarded infinite script recursion stops
-/// cleanly with `VmError::Script` instead of overflowing the stack.
-pub const MAX_DESTROY_REENTRY_DEPTH: usize = 8;
-
 /// Removes the most recent active destroy frame for `actor` (leaving any outer frames intact).
 fn pop_destroying_frame(actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<(), VmError> {
     let mut a = actors.try_borrow_mut().map_err(borrow_mut_err)?;
@@ -1501,19 +1500,8 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
     record_ready(vm)?;
     let off = vm.parity == ParityMode::Off;
     let a = actors.try_borrow().map_err(borrow_err)?;
-    let depth = a.destroying.iter().filter(|&&o| o == actor).count();
-    if depth > 0 {
-        if !off {
-            return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
-        }
-        if depth >= MAX_DESTROY_REENTRY_DEPTH {
-            return Err(VmError::Script {
-                function: "Engine.Actor.Destroy".to_string(),
-                message: format!(
-                    "Actor.Destroy: exceeded maximum per-actor re-entrant destroy depth ({MAX_DESTROY_REENTRY_DEPTH})"
-                ),
-            });
-        }
+    if !off && a.destroying.contains(&actor) {
+        return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
     }
     let x = space.heap.get(actor)?;
     if class_named_in_chain(space, x.class, "Controller") {
