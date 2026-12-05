@@ -989,13 +989,60 @@ fn collision(what: &'static str) -> VmError {
 ///
 /// Not checked: the abstract and "not instantiable" class-flag refusals. The class table holds no class flags and
 /// the record does not identify the bits (open item, decision 2026-11-15-26).
-pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
-    let before = crate::pools::Counters::read(vm);
-    let made = spawn_from(vm, spawner, req);
-    if vm.parity == ParityMode::Off { made.map_err(|e| crate::pools::after_counted_writes(vm, before, e)) } else { made }
+/// Outcome of [`spawn_tracking_inserted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnTracked {
+    /// No actor was inserted (refused/empty pre-insertion check).
+    NotInserted,
+    /// The actor was inserted and survived begin-play.
+    Live(ObjRef),
+    /// The actor was inserted, then `PreBeginPlay`, `PostBeginPlay`, or `SetInitialState` marked it destroyed
+    /// (either via `Actor.Destroy` or by setting `bDeleteMe = true` directly) and returned normally.
+    DestroyedDuringBeginPlay(ObjRef),
 }
 
-fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
+pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
+    match spawn_tracking_inserted(vm, spawner, req) {
+        Ok(SpawnTracked::Live(actor)) => Ok(Some(actor)),
+        Ok(SpawnTracked::NotInserted | SpawnTracked::DestroyedDuringBeginPlay(_)) => Ok(None),
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// Like [`spawn`], except preserves the exact inserted actor handle both when begin-play marks the actor destroyed
+/// and returns normally ([`SpawnTracked::DestroyedDuringBeginPlay`]) and on error (`(Option<ObjRef>, VmError)`).
+/// Callers that roll back a spawn use this exact handle rather than slicing `Actors.list` from a saved offset, so
+/// callbacks that destroy earlier actors or spawn unrelated actors cannot misidentify the target.
+pub fn spawn_tracking_inserted(
+    vm: &mut Vm,
+    spawner: ObjRef,
+    req: &SpawnRequest,
+) -> Result<SpawnTracked, (Option<ObjRef>, VmError)> {
+    let before = crate::pools::Counters::read(vm);
+    let mut inserted = None;
+    match spawn_from(vm, spawner, req, &mut inserted) {
+        Ok(Some(actor)) => Ok(SpawnTracked::Live(actor)),
+        Ok(None) => Ok(match inserted {
+            Some(actor) => SpawnTracked::DestroyedDuringBeginPlay(actor),
+            None => SpawnTracked::NotInserted,
+        }),
+        Err(e) => {
+            let e = if vm.parity == ParityMode::Off {
+                crate::pools::after_counted_writes(vm, before, e)
+            } else {
+                e
+            };
+            Err((inserted, e))
+        }
+    }
+}
+
+fn spawn_from(
+    vm: &mut Vm,
+    spawner: ObjRef,
+    req: &SpawnRequest,
+    inserted: &mut Option<ObjRef>,
+) -> Result<Option<ObjRef>, VmError> {
     let Some(class) = req.class else {
         return Ok(None);
     };
@@ -1161,6 +1208,7 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     };
     level.list.push(actor);
     drop(level);
+    *inserted = Some(actor);
     // The actor is registered: in Off, every error from here on goes through the partial-write rule (review r1 of
     // #463, item 1): a `NotYet` is terminal and prefixed, its kind kept; any other error propagates unchanged; the actor
     // stays (no rollback). Reference keeps its errors as they were.

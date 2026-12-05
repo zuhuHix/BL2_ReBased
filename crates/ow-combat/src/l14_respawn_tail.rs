@@ -1170,22 +1170,6 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         }
     }
 
-    let existing_vlms: DetSet<ObjRef> = c
-        .vm
-        .service::<ow_world::actors::Actors>()
-        .ok_or_else(|| bad(WHAT, "Actors service missing"))?
-        .try_borrow()
-        .map_err(|_| VmError::ServiceBorrowed("Actors"))?
-        .list()
-        .iter()
-        .copied()
-        .filter(|&a| {
-            c.vm.space
-                .heap
-                .get(a)
-                .is_ok_and(|o| !o.destroyed && c.vm.space.classes.is_child_of(o.class, vlm_class))
-        })
-        .collect();
     let guard_svc = vlm_guard(c.vm)?;
     {
         let mut guard = guard_svc
@@ -1197,9 +1181,21 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
     let req = ow_world::actors::SpawnRequest::new(Some(vlm_class))
         .with_location(zero_loc)
         .with_rotation(zero_rot);
+    let mut published: Option<ObjRef> = None;
     let spawn_and_finish = (|| -> Result<Option<ObjRef>, VmError> {
-        let Some(spawned) = ow_world::actors::spawn(c.vm, wi, &req)? else {
-            return Ok(None);
+        let spawned = match ow_world::actors::spawn_tracking_inserted(c.vm, wi, &req) {
+            Ok(ow_world::actors::SpawnTracked::Live(actor)) => {
+                published = Some(actor);
+                actor
+            }
+            Ok(
+                ow_world::actors::SpawnTracked::NotInserted
+                | ow_world::actors::SpawnTracked::DestroyedDuringBeginPlay(_),
+            ) => return Ok(None),
+            Err((inserted, e)) => {
+                published = inserted;
+                return Err(e);
+            }
         };
         let (p_init, _) = read_bool(c.vm, spawned, "Initialized", WHAT)?;
         let (p_dirty, _) = read_bool(c.vm, spawned, "bNetDirty", WHAT)?;
@@ -1213,24 +1209,14 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         Ok(Some(spawned))
     })();
 
-    // Detect whether a new live `vlm_class` actor remains published in `Actors` even if callbacks destroyed an
-    // unrelated actor (so `Actors.len()` stayed unchanged).
-    let published_new_vlm = c
-        .vm
-        .service::<ow_world::actors::Actors>()
-        .and_then(|s| {
-            s.try_borrow().ok().map(|a| {
-                a.list().iter().copied().any(|actor| {
-                    !existing_vlms.contains(&actor)
-                        && c.vm
-                            .space
-                            .heap
-                            .get(actor)
-                            .is_ok_and(|o| !o.destroyed && c.vm.space.classes.is_child_of(o.class, vlm_class))
-                })
-            })
-        })
-        .unwrap_or(false);
+    // Latch failure against `me` ONLY if the exact `ObjRef` published by THIS spawn is still live in `Actors`
+    // (PR #887 Sol r3 finding 1: destroying this manager and spawning another receiver's manager must not latch `me`).
+    let published_still_live = published.is_some_and(|actor| {
+        c.vm.service::<ow_world::actors::Actors>()
+            .and_then(|s| s.try_borrow().ok().map(|a| a.list().contains(&actor)))
+            .unwrap_or(false)
+            && c.vm.space.heap.get(actor).is_ok_and(|o| !o.destroyed)
+    });
 
     match spawn_and_finish {
         Ok(maybe_spawned) => {
@@ -1241,7 +1227,7 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
             Ok(Value::Object(maybe_spawned))
         }
         Err(e) => {
-            let marked = if published_new_vlm {
+            let marked = if published_still_live {
                 after_partial_writes(e)
             } else {
                 after_counted_writes(c.vm, before, e)
@@ -1250,7 +1236,7 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
             guard.in_progress.remove(&me);
-            if published_new_vlm {
+            if published_still_live {
                 guard.failed.insert(me, marked.clone());
             }
             Err(marked)

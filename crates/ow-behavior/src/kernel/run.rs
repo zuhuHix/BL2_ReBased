@@ -606,9 +606,8 @@ fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_ob
 }
 
 /// Binds `Engine.BehaviorBase.GetBehaviorContext` in `ParityMode::Off` to the kernel resolver [`get_context`]
-/// (keep-existing, idempotent via [`GetContextBound`], zero native shadows; no-op in `ParityMode::Reference`). Shared
-/// by both Off combat setup (`ow-cli`) and Off mission director setup (`ow-mission`), so placing the mission director
-/// never overrides combat `GetBehaviorContext` behavior.
+/// (keep-existing for optional combat callers, idempotent via [`GetContextBound`] installed ONLY when this function
+/// actually binds [`get_context`], zero native shadows; no-op in `ParityMode::Reference`).
 pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off || vm.service::<GetContextBound>().is_some() {
         return Ok(());
@@ -621,7 +620,27 @@ pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
     }
     if !vm.is_bound(id) {
         vm.register_native_for(id, Rc::new(get_context))?;
+        vm.add_service(GetContextBound)?;
     }
+    Ok(())
+}
+
+/// Requires `Engine.BehaviorBase.GetBehaviorContext` to be bound to the kernel resolver [`get_context`] in
+/// `ParityMode::Off` (used by `ow-mission`'s `bind_use`): succeeds idempotently when [`GetContextBound`] is already
+/// installed by the kernel; otherwise binds via `Vm::register_native_for` so a foreign prebinding or missing function
+/// returns a registration/lookup error instead of silently accepting a foreign implementation.
+pub fn require_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: GET_CONTEXT.to_string(),
+            reason: "require_get_behavior_context is Off-only",
+        });
+    }
+    if vm.service::<GetContextBound>().is_some() {
+        return Ok(());
+    }
+    let id = vm.find_function(GET_CONTEXT)?;
+    vm.register_native_for(id, Rc::new(get_context))?;
     vm.add_service(GetContextBound)?;
     Ok(())
 }

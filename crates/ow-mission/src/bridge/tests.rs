@@ -2817,3 +2817,25 @@ fn the_bridge_re_evaluates_kernel_registered_conditions_after_its_observers() {
     }
     assert_eq!(*counts.borrow(), ["load", "status", "status"]);
 }
+
+/// PR #887 Sol r3 finding 2: when a host prebinds a foreign `Engine.BehaviorBase.GetBehaviorContext` (even if optional
+/// `register_get_behavior_context` also ran afterwards), Off `MissionScript::bind_use` refuses with a duplicate
+/// registration error instead of silently accepting the foreign binding.
+#[test]
+fn bind_use_refuses_foreign_prebound_get_behavior_context_in_off() {
+    for run_optional_first in [false, true] {
+        let mut env = Env::with_mode(false, ParityMode::Off);
+        let s = env.script.clone();
+        let vm = env.vm();
+        let fid = vm.find_function("Engine.BehaviorBase.GetBehaviorContext").unwrap();
+        vm.register_native_for(fid, Rc::new(|_c| Ok(Value::Object(None)))).unwrap();
+        if run_optional_first {
+            ow_behavior::kernel::register_get_behavior_context(vm).unwrap();
+        }
+        let err = s.bind_use(vm).unwrap_err();
+        assert!(
+            matches!(err, MissionError::Vm(VmError::Registration { .. })),
+            "run_optional_first={run_optional_first}: expected Registration error on foreign GetBehaviorContext, got {err:?}"
+        );
+    }
+}

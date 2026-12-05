@@ -2765,6 +2765,59 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
         assert_eq!(vlm_count_after_retry, 1, "retry must not spawn a duplicate VLM");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // (d) Sol r3 finding 1: PostBeginPlay destroys the actor being initialized for `g1`, spawns a manager for another
+    // receiver `g2`, destroys an unrelated bystander, and returns `StepLimit`. Because `g1`'s exact published `ObjRef`
+    // was destroyed (only `g2`'s manager remains live), `g1` MUST NOT be latched and a retry for `g1` succeeds!
+    {
+        let (mut vm, dir, wi, g1, f_get_vlm, f_pbp) = vlm_callback_fixture();
+        let actor_cls = vm.find_class("Engine.Actor").unwrap();
+        let globals_cls = vm.space.heap.get(g1).unwrap().class;
+        let g2 = make(&mut vm, globals_cls, "Globals2");
+        let bystander = ow_world::actors::spawn(&mut vm, wi, &ow_world::actors::SpawnRequest::new(Some(actor_cls)))
+            .unwrap()
+            .unwrap();
+        set(&mut vm, bystander, "Role", Value::Byte(ow_world::actors::ROLE_AUTHORITY)).unwrap();
+
+        let pbp_calls = Rc::new(std::cell::Cell::new(0u32));
+        let pbp_calls_cb = pbp_calls.clone();
+        vm.register_native_for(
+            f_pbp,
+            Rc::new(move |c| {
+                let n = pbp_calls_cb.get();
+                pbp_calls_cb.set(n + 1);
+                if n == 0 {
+                    let me_vlm = c.this.unwrap();
+                    set(c.vm, me_vlm, "Role", Value::Byte(ow_world::actors::ROLE_AUTHORITY)).unwrap();
+                    assert!(ow_world::actors::destroy(c.vm, me_vlm)?, "g1's in-flight VLM should be destroyed");
+                    let vlm2_val = c.vm.call(f_get_vlm, Some(g2), vec![])?.ret;
+                    assert!(matches!(vlm2_val, Value::Object(Some(_))), "g2 spawn should succeed");
+                    assert!(ow_world::actors::destroy(c.vm, bystander)?, "bystander should be destroyed");
+                    return Err(VmError::StepLimit);
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let err = vm.call(f_get_vlm, Some(g1), vec![]).unwrap_err();
+        assert_eq!(err, VmError::StepLimit, "g1's first call must return StepLimit");
+        let g2_vlm = match get(&mut vm, g2, "TheVehicleLifetimeManager").unwrap() {
+            Some(Value::Object(Some(v))) => v,
+            other => panic!("expected g2 to have its own cached VLM, got {other:?}"),
+        };
+
+        // Retrying `g1` must NOT be latched against `g2`'s manager — it must succeed and publish `g1`'s own manager!
+        let g1_retry = vm.call(f_get_vlm, Some(g1), vec![]).unwrap().ret;
+        let g1_vlm = match g1_retry {
+            Value::Object(Some(v)) => v,
+            other => panic!("expected g1 retry to succeed with a new VLM, got {other:?}"),
+        };
+        assert_ne!(g1_vlm, g2_vlm, "g1 and g2 must hold distinct VehicleLifetimeManager instances");
+        assert_eq!(get(&mut vm, g1, "TheVehicleLifetimeManager").unwrap(), Some(Value::Object(Some(g1_vlm))));
+        assert_eq!(get(&mut vm, g1_vlm, "Initialized").unwrap(), Some(Value::Bool(true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// PR #887 Sol r1 finding 5: `ParticleSystemComponent.DeactivateSystem` refuses write-free `NotRead` on cooked

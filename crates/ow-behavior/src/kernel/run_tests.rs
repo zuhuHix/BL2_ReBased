@@ -1344,4 +1344,16 @@ fn register_get_behavior_context_is_idempotent_and_returns_none_without_instance
         .unwrap()
         .ret;
     assert_eq!(got, Value::Object(None), "object lacking Engine.IInstanceData must return None");
+
+    // Sol r3 finding 2: if a foreign host prebinds GetBehaviorContext, optional `register_get_behavior_context` keeps
+    // the foreign binding WITHOUT setting `GetContextBound`, so `require_get_behavior_context` fails with Registration.
+    let mut f = toy(ParityMode::Off);
+    let fid = f.vm.find_function(GET_CONTEXT).unwrap();
+    f.vm.register_native_for(fid, Rc::new(|_c| Ok(Value::Object(None)))).unwrap();
+    register_get_behavior_context(&mut f.vm).unwrap();
+    let err = require_get_behavior_context(&mut f.vm).unwrap_err();
+    assert!(
+        matches!(err, VmError::Registration { .. }),
+        "require_get_behavior_context must reject foreign prebinding, got {err:?}"
+    );
 }

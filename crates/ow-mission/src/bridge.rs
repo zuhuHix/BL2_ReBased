@@ -2813,12 +2813,12 @@ impl MissionScript {
                 MissionScript::n_resolve_provider,
             ),
         )?;
-        // `GetBehaviorContext` in Off uses ow-behavior's shared kernel resolver (`register_get_behavior_context`,
-        // idempotent with Off combat setup, zero shadows, and keeping `IInstanceData`-aware resolution for all Off
-        // callers); `ParityMode::Reference` keeps its legacy direct `MissionScript::n_behavior_context` binding
-        // untouched.
+        // `GetBehaviorContext` in Off requires ow-behavior's shared kernel resolver (`require_get_behavior_context`:
+        // idempotent with Off combat setup and zero shadows when kernel-bound, while refusing a foreign prebinding
+        // with a registration error); `ParityMode::Reference` keeps its legacy direct `MissionScript::n_behavior_context`
+        // binding untouched.
         if vm.parity == ParityMode::Off {
-            ow_behavior::kernel::register_get_behavior_context(vm)?;
+            ow_behavior::kernel::require_get_behavior_context(vm)?;
         } else {
             let get_ctx_path = "Engine.BehaviorBase.GetBehaviorContext";
             bind(vm, get_ctx_path, self.native(get_ctx_path, MissionScript::n_behavior_context))?;
