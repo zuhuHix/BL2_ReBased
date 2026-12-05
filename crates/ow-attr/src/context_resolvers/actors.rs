@@ -3,11 +3,39 @@
 //! the C++ oracle); Actor from its class script (lane FIX-ATTR-CONTEXTS, decision 2026-11-16-49). Plain property hops
 //! over the object space; UNVERIFIED in the running game.
 
+use ow_core::NotYet;
+use ow_defs::store::DefStore;
+use ow_object::heap::ObjectSpace;
 use ow_object::ids::ObjRef;
 
-use super::{is_a, object_prop, required_object_prop};
-use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
+use super::{RECORD, is_a, object_prop, required_object_prop};
+use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx, ReadOnlyAttrWorld};
 use crate::registry::AttributeSystem;
+
+/// Load-free residency check for strictly read-only context-resolver property hops: refuses unloaded, failed, or
+/// slotless objects with `NotYet { NotRead }` without mutating `DefStore`. Callers must invoke this immediately
+/// before reading properties on `o` (preserving class-only early exits).
+fn require_resident_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    o: ObjRef,
+    who: &str,
+) -> Result<(), AttrError> {
+    let entry = space.heap.get(o)?;
+    let slotless = space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    let unloaded_or_failed = defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o));
+    if unloaded_or_failed || slotless {
+        return Err(NotYet::not_read(
+            format!("{who}: unloaded or slotless object (read-only query cannot load it)"),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
 
 const ACTOR: &str = "Engine.Actor";
 const PAWN: &str = "Engine.Pawn";
@@ -36,6 +64,20 @@ impl ContextResolver for NoContextNeeded {
             None => cx.world.globals().map(Some),
         }
     }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        match source {
+            Some(s) => Ok(Some(s)),
+            None => world.globals().map(Some),
+        }
+    }
 }
 
 /// `ControllerAttributeContextResolver` (confidence medium): a controller -> itself; an actor with an `Instigator`
@@ -56,6 +98,50 @@ impl ContextResolver for Controller {
         let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
         controller_of(parts.space, s)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        let Some(s) = source else { return Ok(None) };
+        controller_of_read_only(world.space(), world.defs(), s)
+    }
+}
+
+/// Strictly read-only, load-free counterpart to [`controller_of`]: preserves class-only exits (`Controller` -> `Some`,
+/// non-`Actor` -> `None`) and checks residency immediately before reading properties on `s`, its `Instigator`, or its
+/// `DrivenVehicle`.
+pub fn controller_of_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    s: ObjRef,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "ControllerAttributeContextResolver";
+    if is_a(space, s, CONTROLLER)? {
+        return Ok(Some(s));
+    }
+    if !is_a(space, s, ACTOR)? {
+        return Ok(None);
+    }
+    require_resident_read_only(space, defs, s, WHO)?;
+    if let Some(instigator) = required_object_prop(space, s, "Instigator", WHO)? {
+        require_resident_read_only(space, defs, instigator, WHO)?;
+        return required_object_prop(space, instigator, "Controller", WHO);
+    }
+    if !is_a(space, s, PAWN)? {
+        return Ok(None);
+    }
+    match required_object_prop(space, s, "DrivenVehicle", WHO)? {
+        Some(vehicle) => {
+            require_resident_read_only(space, defs, vehicle, WHO)?;
+            required_object_prop(space, vehicle, "Controller", WHO)
+        }
+        None => required_object_prop(space, s, "Controller", WHO),
     }
 }
 
@@ -87,6 +173,43 @@ pub fn controller_of(space: &ow_object::heap::ObjectSpace, s: ObjRef) -> Result<
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pawn;
 
+fn pawn_resolve(
+    space: &ow_object::heap::ObjectSpace,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "PawnAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, PAWN)? {
+        Ok(Some(s))
+    } else if is_a(space, s, CONTROLLER)? {
+        required_object_prop(space, s, "Pawn", WHO)
+    } else if is_a(space, s, ACTOR)? {
+        required_object_prop(space, s, "Instigator", WHO)
+    } else {
+        Ok(None)
+    }
+}
+
+fn pawn_resolve_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "PawnAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, PAWN)? {
+        Ok(Some(s))
+    } else if is_a(space, s, CONTROLLER)? {
+        require_resident_read_only(space, defs, s, WHO)?;
+        required_object_prop(space, s, "Pawn", WHO)
+    } else if is_a(space, s, ACTOR)? {
+        require_resident_read_only(space, defs, s, WHO)?;
+        required_object_prop(space, s, "Instigator", WHO)
+    } else {
+        Ok(None)
+    }
+}
+
 impl ContextResolver for Pawn {
     fn resolve(
         &self,
@@ -96,19 +219,19 @@ impl ContextResolver for Pawn {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        const WHO: &str = "PawnAttributeContextResolver";
-        let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
-        let space = &*parts.space;
-        if is_a(space, s, PAWN)? {
-            Ok(Some(s))
-        } else if is_a(space, s, CONTROLLER)? {
-            required_object_prop(space, s, "Pawn", WHO)
-        } else if is_a(space, s, ACTOR)? {
-            required_object_prop(space, s, "Instigator", WHO)
-        } else {
-            Ok(None)
-        }
+        pawn_resolve(parts.space, source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        pawn_resolve_read_only(world.space(), world.defs(), source)
     }
 }
 
@@ -127,10 +250,61 @@ fn pawn_of(
     }
 }
 
+/// Strictly read-only, load-free counterpart to [`pawn_of`].
+fn pawn_of_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    s: ObjRef,
+    who: &'static str,
+) -> Result<Option<ObjRef>, AttrError> {
+    if is_a(space, s, PAWN)? {
+        Ok(Some(s))
+    } else if is_a(space, s, CONTROLLER)? {
+        require_resident_read_only(space, defs, s, who)?;
+        required_object_prop(space, s, "Pawn", who)
+    } else {
+        Ok(None)
+    }
+}
+
 /// `WeaponAttributeContextResolver` (confidence high): a weapon -> itself; a pawn -> its `Weapon`; a controller ->
 /// its pawn's `Weapon`; anything else -> None.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Weapon;
+
+fn weapon_resolve(
+    space: &ow_object::heap::ObjectSpace,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "WeaponAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, WEAPON)? {
+        return Ok(Some(s));
+    }
+    match pawn_of(space, s, WHO)? {
+        Some(pawn) => required_object_prop(space, pawn, "Weapon", WHO),
+        None => Ok(None),
+    }
+}
+
+fn weapon_resolve_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "WeaponAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, WEAPON)? {
+        return Ok(Some(s));
+    }
+    match pawn_of_read_only(space, defs, s, WHO)? {
+        Some(pawn) => {
+            require_resident_read_only(space, defs, pawn, WHO)?;
+            required_object_prop(space, pawn, "Weapon", WHO)
+        }
+        None => Ok(None),
+    }
+}
 
 impl ContextResolver for Weapon {
     fn resolve(
@@ -141,17 +315,19 @@ impl ContextResolver for Weapon {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        const WHO: &str = "WeaponAttributeContextResolver";
-        let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
-        let space = &*parts.space;
-        if is_a(space, s, WEAPON)? {
-            return Ok(Some(s));
-        }
-        match pawn_of(space, s, WHO)? {
-            Some(pawn) => required_object_prop(space, pawn, "Weapon", WHO),
-            None => Ok(None),
-        }
+        weapon_resolve(parts.space, source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        weapon_resolve_read_only(world.space(), world.defs(), source)
     }
 }
 
@@ -160,6 +336,40 @@ impl ContextResolver for Weapon {
 /// Registered as `Engine.OffHandWeaponAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OffHandWeapon;
+
+fn off_hand_weapon_resolve(
+    space: &ow_object::heap::ObjectSpace,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "OffHandWeaponAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, WEAPON)? {
+        return Ok(Some(s));
+    }
+    match pawn_of(space, s, WHO)? {
+        Some(pawn) => required_object_prop(space, pawn, "OffHandWeapon", WHO),
+        None => Ok(None),
+    }
+}
+
+fn off_hand_weapon_resolve_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "OffHandWeaponAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, WEAPON)? {
+        return Ok(Some(s));
+    }
+    match pawn_of_read_only(space, defs, s, WHO)? {
+        Some(pawn) => {
+            require_resident_read_only(space, defs, pawn, WHO)?;
+            required_object_prop(space, pawn, "OffHandWeapon", WHO)
+        }
+        None => Ok(None),
+    }
+}
 
 impl ContextResolver for OffHandWeapon {
     fn resolve(
@@ -170,17 +380,19 @@ impl ContextResolver for OffHandWeapon {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        const WHO: &str = "OffHandWeaponAttributeContextResolver";
-        let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
-        let space = &*parts.space;
-        if is_a(space, s, WEAPON)? {
-            return Ok(Some(s));
-        }
-        match pawn_of(space, s, WHO)? {
-            Some(pawn) => required_object_prop(space, pawn, "OffHandWeapon", WHO),
-            None => Ok(None),
-        }
+        off_hand_weapon_resolve(parts.space, source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        off_hand_weapon_resolve_read_only(world.space(), world.defs(), source)
     }
 }
 
@@ -188,6 +400,38 @@ impl ContextResolver for OffHandWeapon {
 /// `PlayerReplicationInfo`; a replication info -> itself; anything else -> None.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlayerReplicationInfo;
+
+fn pri_resolve(
+    space: &ow_object::heap::ObjectSpace,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "PlayerReplicationInfoAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, REPLICATION_INFO)? {
+        Ok(Some(s))
+    } else if is_a(space, s, CONTROLLER)? || is_a(space, s, PAWN)? {
+        required_object_prop(space, s, "PlayerReplicationInfo", WHO)
+    } else {
+        Ok(None)
+    }
+}
+
+fn pri_resolve_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "PlayerReplicationInfoAttributeContextResolver";
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, REPLICATION_INFO)? {
+        Ok(Some(s))
+    } else if is_a(space, s, CONTROLLER)? || is_a(space, s, PAWN)? {
+        require_resident_read_only(space, defs, s, WHO)?;
+        required_object_prop(space, s, "PlayerReplicationInfo", WHO)
+    } else {
+        Ok(None)
+    }
+}
 
 impl ContextResolver for PlayerReplicationInfo {
     fn resolve(
@@ -198,17 +442,19 @@ impl ContextResolver for PlayerReplicationInfo {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        const WHO: &str = "PlayerReplicationInfoAttributeContextResolver";
-        let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
-        let space = &*parts.space;
-        if is_a(space, s, REPLICATION_INFO)? {
-            Ok(Some(s))
-        } else if is_a(space, s, CONTROLLER)? || is_a(space, s, PAWN)? {
-            required_object_prop(space, s, "PlayerReplicationInfo", WHO)
-        } else {
-            Ok(None)
-        }
+        pri_resolve(parts.space, source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        pri_resolve_read_only(world.space(), world.defs(), source)
     }
 }
 
@@ -233,6 +479,20 @@ impl ContextResolver for PlayerController {
             None => Ok(None),
         }
     }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        match source {
+            Some(s) => world.engine_query(EngineQuery::PlayerController, s),
+            None => Ok(None),
+        }
+    }
 }
 
 /// `GameInfoAttributeContextResolver` (confidence medium): the game info, whatever the source
@@ -251,6 +511,17 @@ impl ContextResolver for GameInfo {
     ) -> Result<Option<ObjRef>, AttrError> {
         cx.world.game_info()
     }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        _source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        world.game_info()
+    }
 }
 
 /// `GearboxFramework.ActorAttributeContextResolver` (script; lane FIX-ATTR-CONTEXTS, decision 2026-11-16-49): the
@@ -263,6 +534,18 @@ impl ContextResolver for GameInfo {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Actor;
 
+fn actor_resolve(
+    space: &ow_object::heap::ObjectSpace,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, ACTOR)? {
+        Ok(Some(s))
+    } else {
+        Ok(None)
+    }
+}
+
 impl ContextResolver for Actor {
     fn resolve(
         &self,
@@ -272,13 +555,19 @@ impl ContextResolver for Actor {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
-        if is_a(parts.space, s, ACTOR)? {
-            Ok(Some(s))
-        } else {
-            Ok(None)
-        }
+        actor_resolve(parts.space, source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        actor_resolve(world.space(), source)
     }
 }
 
@@ -290,6 +579,38 @@ impl ContextResolver for Actor {
 ///   (cycle-guarded); else -> None.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WillowMind;
+
+fn willow_mind_resolve(
+    space: &ow_object::heap::ObjectSpace,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, MIND)? {
+        return Ok(Some(s));
+    }
+    if is_a(space, s, AI_PAWN)? {
+        // The C++ reads it as optional: a pawn without the property has no mind.
+        return Ok(object_prop(space, s, "MyWillowMind")?.flatten());
+    }
+    Ok(None)
+}
+
+fn willow_mind_resolve_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    source: Option<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let Some(s) = source else { return Ok(None) };
+    if is_a(space, s, MIND)? {
+        return Ok(Some(s));
+    }
+    if is_a(space, s, AI_PAWN)? {
+        require_resident_read_only(space, defs, s, "WillowMindAttributeContextResolver")?;
+        // The C++ reads it as optional: a pawn without the property has no mind.
+        return Ok(object_prop(space, s, "MyWillowMind")?.flatten());
+    }
+    Ok(None)
+}
 
 impl ContextResolver for WillowMind {
     fn resolve(
@@ -303,16 +624,18 @@ impl ContextResolver for WillowMind {
         if crate::eval::parity(cx) == ow_core::ParityMode::Off {
             return super::maya::willow_mind_off(source, cx);
         }
-        let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
-        let space = &*parts.space;
-        if is_a(space, s, MIND)? {
-            return Ok(Some(s));
-        }
-        if is_a(space, s, AI_PAWN)? {
-            // The C++ reads it as optional: a pawn without the property has no mind.
-            return Ok(object_prop(space, s, "MyWillowMind")?.flatten());
-        }
-        Ok(None)
+        willow_mind_resolve(parts.space, source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        willow_mind_resolve_read_only(world.space(), world.defs(), source)
     }
 }

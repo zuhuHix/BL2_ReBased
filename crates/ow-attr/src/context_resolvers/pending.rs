@@ -8,7 +8,7 @@ use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 
 use super::RECORD;
-use crate::api::{AttrError, ContextResolver, EvalCx};
+use crate::api::{AttrError, ContextResolver, EvalCx, ReadOnlyAttrWorld};
 use crate::registry::AttributeSystem;
 
 /// `StatusEffectChanceModifierResolver` (UNVERIFIED in the running game):
@@ -18,6 +18,17 @@ use crate::registry::AttributeSystem;
 ///   load-free) and dispatches `GetStatusEffectsComponent()` via `EngineQuery::StatusEffectsComponent`; else `None`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusEffectChance;
+
+fn status_effect_chance_resolve(source: Option<ObjRef>) -> Result<Option<ObjRef>, AttrError> {
+    match source {
+        None => Ok(None),
+        Some(_) => Err(NotYet::not_read(
+            "StatusEffectChanceModifierResolver: the status-effect proxy test and its interface call",
+            RECORD,
+        )
+        .into()),
+    }
+}
 
 impl ContextResolver for StatusEffectChance {
     fn resolve(
@@ -31,14 +42,18 @@ impl ContextResolver for StatusEffectChance {
         if crate::eval::parity(cx) == ParityMode::Off {
             return super::maya::status_effect_chance_off(source, cx);
         }
-        match source {
-            None => Ok(None),
-            Some(_) => Err(NotYet::not_read(
-                "StatusEffectChanceModifierResolver: the status-effect proxy test and its interface call",
-                RECORD,
-            )
-            .into()),
-        }
+        status_effect_chance_resolve(source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        _world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        status_effect_chance_resolve(source)
     }
 }
 
@@ -119,6 +134,17 @@ impl ContextResolver for Script {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Skill;
 
+fn skill_resolve(source: Option<ObjRef>) -> Result<Option<ObjRef>, AttrError> {
+    match source {
+        None => Ok(None),
+        Some(_) => Err(NotYet::not_read(
+            "SkillAttributeContextResolver.GetAttributeContext (script)",
+            "NATIVE_ATTRIBUTES.md section 10",
+        )
+        .into()),
+    }
+}
+
 impl ContextResolver for Skill {
     fn resolve(
         &self,
@@ -131,14 +157,18 @@ impl ContextResolver for Skill {
         if crate::eval::parity(cx) == ParityMode::Off {
             return super::maya::skill_off(resolver, source, cx);
         }
-        match source {
-            None => Ok(None),
-            Some(_) => Err(NotYet::not_read(
-                "SkillAttributeContextResolver.GetAttributeContext (script)",
-                "NATIVE_ATTRIBUTES.md section 10",
-            )
-            .into()),
-        }
+        skill_resolve(source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        _world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        skill_resolve(source)
     }
 }
 
@@ -154,6 +184,21 @@ impl Unread {
     pub fn new(record: &'static str) -> Self {
         Unread { record }
     }
+
+    fn refuse(
+        &self,
+        space: &ow_object::heap::ObjectSpace,
+        resolver: ObjRef,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        let class = space
+            .heap
+            .get(resolver)
+            .ok()
+            .and_then(|o| space.classes.get_layout(o.class))
+            .map(|l| l.path().as_str().to_string())
+            .unwrap_or_default();
+        Err(NotYet::not_read(format!("context resolver class {class}"), self.record).into())
+    }
 }
 
 impl ContextResolver for Unread {
@@ -166,14 +211,17 @@ impl ContextResolver for Unread {
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
         let parts = cx.world.parts();
-        let class = parts
-            .space
-            .heap
-            .get(resolver)
-            .ok()
-            .and_then(|o| parts.space.classes.get_layout(o.class))
-            .map(|l| l.path().as_str().to_string())
-            .unwrap_or_default();
-        Err(NotYet::not_read(format!("context resolver class {class}"), self.record).into())
+        self.refuse(parts.space, resolver)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        _attr: ObjRef,
+        _source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        self.refuse(world.space(), resolver)
     }
 }

@@ -554,6 +554,16 @@ impl fmt::Debug for EvalCx<'_> {
 // Resolvers
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Strictly read-only world view for contexts that cannot expose `&mut ObjectSpace` or `&mut DefStore`
+/// (e.g. `EngineQuery::ResourcePool` inside `ow-world::pools::query_pool`).
+pub trait ReadOnlyAttrWorld {
+    fn space(&self) -> &ObjectSpace;
+    fn defs(&self) -> Option<&DefStore>;
+    fn globals(&self) -> Result<ObjRef, AttrError>;
+    fn game_info(&self) -> Result<Option<ObjRef>, AttrError>;
+    fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError>;
+}
+
 /// A context resolver class's `GetAttributeContext(Attribute, AttributeContextSource)` (NATIVE_ATTRIBUTES.md
 /// section 5). Registered in [`AttributeSystem`] by exact class path; an unregistered class is
 /// `NotYet { NotRead }`.
@@ -570,6 +580,27 @@ pub trait ContextResolver {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError>;
+
+    /// Strictly read-only context resolution without exposing `&mut ObjectSpace` or `&mut DefStore`. Resolvers that
+    /// support read-only evaluation override this; resolvers that require mutable world access inherit this typed
+    /// `NotYet::not_ported` refusal.
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        _attr: ObjRef,
+        _source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        Err(NotYet::not_ported(
+            format!(
+                "context resolver {} requires mutable world access inside read-only query",
+                crate::eval::class_path(world.space(), resolver)
+            ),
+            "NATIVE_RESOURCE_POOL_GAPS.md section 3.2",
+        )
+        .into())
+    }
 }
 
 /// A value resolver class's virtuals (NATIVE_ATTRIBUTES.md section 6). Registered in [`AttributeSystem`] by exact

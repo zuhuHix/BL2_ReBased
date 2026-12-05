@@ -38,13 +38,16 @@ use std::rc::Rc;
 
 use ow_attr::api::{AttrError, EngineQuery, WorldParts};
 use ow_core::{DetMap, NotYet};
+use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::{Vm, WorldHooks};
 use ow_vm::error::VmError;
 
-use ow_attr::context_resolvers::{RECORD_PLAYER_CONTROLLER, player_controller_of};
+use ow_attr::context_resolvers::{
+    RECORD_PLAYER_CONTROLLER, player_controller_of, player_controller_of_read_only,
+};
 
 use crate::actors::Actors;
 
@@ -132,6 +135,12 @@ impl QueryKind {
 pub type QueryFn =
     Rc<dyn Fn(EngineQuery, ObjRef, WorldParts<'_>) -> Result<Option<ObjRef>, AttrError>>;
 
+/// A strictly read-only, load-free engine-query handler (`&ObjectSpace`, optional `&DefStore`), dispatched by
+/// nested read-only queries such as `EngineQuery::ResourcePool`.
+pub type ReadOnlyQueryFn = Rc<
+    dyn Fn(EngineQuery, ObjRef, &ObjectSpace, Option<&DefStore>) -> Result<Option<ObjRef>, AttrError>,
+>;
+
 /// What the hooks answer from (module documentation). A VM service.
 #[derive(Default)]
 pub struct WorldQuery {
@@ -140,6 +149,7 @@ pub struct WorldQuery {
     /// The actor list whose placed `WorldInfo`'s `Game` is the game info when none is set.
     actors: Option<Rc<RefCell<Actors>>>,
     handlers: DetMap<QueryKind, QueryFn>,
+    read_only_handlers: DetMap<QueryKind, ReadOnlyQueryFn>,
 }
 
 impl std::fmt::Debug for WorldQuery {
@@ -149,6 +159,10 @@ impl std::fmt::Debug for WorldQuery {
             .field("game_info", &self.game_info)
             .field("follows_world_info", &self.actors.is_some())
             .field("handlers", &self.handlers.keys().collect::<Vec<_>>())
+            .field(
+                "read_only_handlers",
+                &self.read_only_handlers.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -193,8 +207,31 @@ impl WorldQuery {
         Ok(())
     }
 
+    /// Registers both the ordinary handler and its strictly read-only counterpart for `kind`; a kind registered twice
+    /// is refused.
+    pub fn register_with_read_only(
+        &mut self,
+        kind: QueryKind,
+        f: QueryFn,
+        read_only: ReadOnlyQueryFn,
+    ) -> Result<(), VmError> {
+        if self.handlers.contains_key(&kind) || self.read_only_handlers.contains_key(&kind) {
+            return Err(VmError::Registration {
+                key: format!("engine query {kind:?}"),
+                reason: "a handler for this engine query kind is already registered",
+            });
+        }
+        self.handlers.insert(kind, f);
+        self.read_only_handlers.insert(kind, read_only);
+        Ok(())
+    }
+
     pub fn has_handler(&self, kind: QueryKind) -> bool {
         self.handlers.contains_key(&kind)
+    }
+
+    pub fn read_only_handler(&self, kind: QueryKind) -> Option<ReadOnlyQueryFn> {
+        self.read_only_handlers.get(&kind).cloned()
     }
 }
 
@@ -362,6 +399,21 @@ pub fn player_controller_handler() -> QueryFn {
             .into());
         }
         player_controller_of(w, source)
+    })
+}
+
+/// Strictly read-only counterpart to [`player_controller_handler`]: runs
+/// [`ow_attr::context_resolvers::player_controller_of_read_only`] without mutating the store or object space.
+pub fn player_controller_read_only_handler() -> ReadOnlyQueryFn {
+    Rc::new(|q, source, space, defs| {
+        if !matches!(q, EngineQuery::PlayerController) {
+            return Err(NotYet::not_ported(
+                format!("read-only engine query {q:?} sent to the player-controller handler"),
+                RECORD_PLAYER_CONTROLLER,
+            )
+            .into());
+        }
+        player_controller_of_read_only(space, defs, source)
     })
 }
 
