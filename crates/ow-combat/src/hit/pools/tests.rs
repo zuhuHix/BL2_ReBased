@@ -881,4 +881,95 @@ mod shield_hook_tests {
         let err_shield = shield_hook_preflight(&vm, pool, None).unwrap_err();
         assert!(matches!(err_shield, VmError::Script { .. }), "expected Script on array_dim=2 CurrentValue: {err_shield:?}");
     }
+
+    /// Real cooked `WillowGame.upk` declares `WillowPawn.EquippedItems` with `array_dim = 4` (slot 0 = shield);
+    /// `shield_plan` reads slot 0 cleanly on `array_dim = 4` and rejects `array_dim = 0`.
+    #[test]
+    fn equipped_items_fixed_array_dim_4_succeeds_and_dim_0_rejected() {
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_vm::api::Vm;
+
+        let build = |equipped_dim: i32| {
+            let mut vm = Vm::new(
+                ow_object::heap::ObjectSpace::new(),
+                ow_defs::DefStore::new_empty(),
+                Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+                ParityMode::Off,
+            );
+            let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+            let o = PropKind::Object { class: obj_c };
+            let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+            let pdef_c = vm.space.classes.define("WillowGame.ResourcePoolDefinition", Some(obj_c), vec![]).unwrap();
+            let sdef_props = vec![decl(&mut vm, "ShieldPrimeMechanism", PropKind::Byte { enum_: None })];
+            let sdef_c = vm.space.classes.define("WillowGame.ShieldDefinition", Some(obj_c), sdef_props).unwrap();
+            let shield_props = vec![
+                decl(&mut vm, "ShieldDef", o.clone()),
+                decl(&mut vm, "bPrimed", PropKind::Bool),
+            ];
+            let shield_c = vm.space.classes.define("WillowGame.WillowShield", Some(obj_c), shield_props).unwrap();
+            let pawn_props = vec![decl(&mut vm, "EquippedItems", o.clone()).with_array_dim(equipped_dim)];
+            let pawn_c = vm.space.classes.define("WillowGame.WillowPawn", Some(obj_c), pawn_props).unwrap();
+            let ctrl_props = vec![decl(&mut vm, "Pawn", o.clone())];
+            let ctrl_c = vm.space.classes.define("Engine.Controller", Some(obj_c), ctrl_props).unwrap();
+            let pool_props = vec![
+                decl(&mut vm, "bIsAuthoritative", PropKind::Bool),
+                decl(&mut vm, "Definition", o.clone()),
+                decl(&mut vm, "AssociatedProvider", o.clone()),
+                decl(&mut vm, "CurrentValue", PropKind::Float),
+                decl(&mut vm, "MinValue", PropKind::Float),
+                decl(&mut vm, "MaxValue", PropKind::Float),
+                decl(&mut vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
+            ];
+            let pool_c = vm.space.classes.define("WillowGame.ShieldResourcePool", Some(obj_c), pool_props).unwrap();
+
+            let pdef = vm.instantiate(pdef_c, "PDef").unwrap();
+            let sdef = vm.instantiate(sdef_c, "SDef").unwrap();
+            let shield = vm.instantiate(shield_c, "Shield").unwrap();
+            let pawn = vm.instantiate(pawn_c, "Pawn").unwrap();
+            let ctrl = vm.instantiate(ctrl_c, "Ctrl").unwrap();
+            let pool = vm.instantiate(pool_c, "SPool").unwrap();
+            let set_p = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+                let cls = vm.space.heap.get(obj).unwrap().class;
+                let p = vm.space.prop(cls, name).unwrap();
+                vm.space.write(obj, ow_object::ids::PropAddr::scalar(p), v).unwrap();
+            };
+            set_p(&mut vm, sdef, "ShieldPrimeMechanism", Value::Byte(3));
+            set_p(&mut vm, shield, "ShieldDef", Value::Object(Some(sdef)));
+            set_p(&mut vm, shield, "bPrimed", Value::Bool(false));
+            if equipped_dim >= 1 {
+                set_p(&mut vm, pawn, "EquippedItems", Value::Object(Some(shield)));
+            }
+            set_p(&mut vm, ctrl, "Pawn", Value::Object(Some(pawn)));
+            set_p(&mut vm, pool, "bIsAuthoritative", Value::Bool(true));
+            set_p(&mut vm, pool, "Definition", Value::Object(Some(pdef)));
+            set_p(&mut vm, pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+            set_p(&mut vm, pool, "MinValue", Value::Float(0.0));
+            set_p(&mut vm, pool, "MaxValue", Value::Float(100.0));
+            set_p(&mut vm, pool, "CurrentValue", Value::Float(50.0));
+            (vm, pool, shield)
+        };
+
+        // array_dim = 4 (real cooked WillowGame.upk layout): succeeds on slot 0 and plans bPrimed = true.
+        let (mut vm, pool, shield) = build(4);
+        assert_eq!(shield_plan(&vm, pool, Some(0.0)).unwrap(), Some((shield, true)));
+        // Empty slot 0 on array_dim = 4 -> clean Ok(None) no-op.
+        let p_ctrl = vm.space.prop(vm.space.heap.get(pool).unwrap().class, "AssociatedProvider").unwrap();
+        let Value::Object(Some(ctrl)) = *vm.space.read(pool, ow_object::ids::PropAddr::scalar(p_ctrl)).unwrap() else {
+            panic!();
+        };
+        let p_pawn = vm.space.prop(vm.space.heap.get(ctrl).unwrap().class, "Pawn").unwrap();
+        let Value::Object(Some(pawn)) = *vm.space.read(ctrl, ow_object::ids::PropAddr::scalar(p_pawn)).unwrap() else {
+            panic!();
+        };
+        let p_eq = vm.space.prop(vm.space.heap.get(pawn).unwrap().class, "EquippedItems").unwrap();
+        vm.space.write(pawn, ow_object::ids::PropAddr::scalar(p_eq), Value::Object(None)).unwrap();
+        assert_eq!(shield_plan(&vm, pool, Some(0.0)).unwrap(), None);
+
+        // array_dim = 0 is rejected at class definition (BadArrayDim), reinforcing shield_read_slot0's >= 1 invariant.
+        let mut space = ow_object::heap::ObjectSpace::new();
+        let obj_c = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let bad_eq = PropertyDecl::new(space.names.intern("EquippedItems"), PropKind::Object { class: obj_c }).with_array_dim(0);
+        let err = space.classes.define("WillowGame.WillowPawn", Some(obj_c), vec![bad_eq]).unwrap_err();
+        assert!(format!("{err:?}").contains("BadArrayDim"), "{err:?}");
+    }
 }

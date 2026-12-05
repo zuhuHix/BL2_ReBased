@@ -130,6 +130,19 @@ fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmEr
     Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
 
+/// Slot 0 of `o`'s `name` (used for `WillowPawn.EquippedItems`, declared as a 4-slot fixed array in cooked
+/// `WillowGame.upk` and as a 1-slot dynamic array in synthetic fixtures), requiring `decl.array_dim >= 1`.
+fn shield_read_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
+    if decl.array_dim < 1 {
+        return Err(shield_bad(format!("{name} has array_dim {}, expected >= 1", decl.array_dim)));
+    }
+    let kind = decl.kind.clone();
+    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
+}
+
 fn shield_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     match shield_read(vm, o, name)? {
         (Value::Object(x), PropKind::Object { .. }) => Ok(x),
@@ -215,7 +228,8 @@ fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Resul
         return Ok(None);
     }
     shield_resident(vm, pawn)?;
-    let first = match shield_read(vm, pawn, "EquippedItems")? {
+    let first = match shield_read_slot0(vm, pawn, "EquippedItems")? {
+        (Value::Object(o), _) => o,
         (v, _) => v.elements().and_then(|e| e.first()).and_then(|v| match v {
             Value::Object(o) => *o,
             _ => None,
