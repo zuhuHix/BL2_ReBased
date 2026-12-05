@@ -60,6 +60,29 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-LOOT-MAYA9-EQUIP-LOCALIZE-AND-BMU-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-loot-maya9-equip-localize-and-bmu-gaps from main 67c36a1af):** AI-assisted (Antigravity).
+NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md supplies clean-room evidence for follow-up Off implementer PRs closing
+all 11 remaining literal `NotYet::not_read` stops across six files on `67c36a1af` (`loot_gamestage.rs:62,118`,
+`maya9.rs:68,120`, `damage_type.rs:112,121`, `firing_mode.rs:117,122`, `localize.rs:222,237`,
+`blackmarket_upgrade.rs:142`; runtime refusals remain on `main` awaiting implementation): (1)
+`WillowPlayerPawn.GetGameStage` compares `GetExpLevel()` against static constant `GetMaximumPossiblePlayerLevelCap() =
+80` (`50 + 11 + 11 + 8`) and returns `exp_level + GRI.OverpowerLevelModifier` unclamped on match; (2)
+`FlagDefinition.ApplyFlagInitializationData` uses `FlagToSet`/`ChanceTrue`/`Duration` (ignoring `ProbabilityTrue`),
+audits all 7 `FlagValueResolver` classes (5 empty setup no-ops; only `RuleEngineFlagValueResolver` registers `FlagToSet`
+on `RuleEngine`), always evaluates `Duration`, draws CRT `rand() / 32767.0f`, and writes `FFlag` state; (3)
+`BalanceModifierDefinition.ApplyPlayThroughBasedPlayerAttributeEffects` computes clamped effective level (`[50,
+max_effective_cap]` with owned DLC caps + up to 10 OP), looks up `WillowGlobals.PlayThroughBasedBalanceModifiers`
+(indexed by 1-based `PlaythroughToBalance - 1`), scans `BalanceModifiers` backwards for `MinEffectiveLevel <=
+effective_level`, and applies `AttributeEffectsForPlayers`; (4) all 5 residency guards across `loot_gamestage.rs`,
+`damage_type.rs`, and `firing_mode.rs` are load-free native reads -> reclassify to `LayerAbsent("ow-defs")`; (5)
+`Object.Localize` performs zero `[N]` array-key parsing (literal `FName` lookup, duplicate keys last-wins), applies
+`.int` `%`->`` ` `` and `\\` line continuation, preserves unescaped embedded `"` inside quoted values with
+`\\`/`\"`/`\n`/`\XY` hex escapes, replaces `\n`/`\r`/`\t` on unquoted `.int` values, and skips `###` cut when not ready;
+(6) `blackmarket_upgrade.rs:142` is Reference-only -> reclassify to `NotPorted` (also confirms exact
+`WillowPlayerController` cast and read-only write overrides). No code changed, so no measured number on `main` moved.
+UNVERIFIED in game. Decision `2026-12-05-115`.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
