@@ -1,0 +1,72 @@
+## 2026-12-05: Gameplay, balance, skills, and VM native gaps analysis
+
+AI-assisted (Antigravity). Clean-room native analysis (decision `2026-12-05-118`, lane
+`ANALYST-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS`) closing all 13 remaining unread native `NotYet::not_read` stops (plus
+confirming load-free residency at `default_physics.rs:105` and documenting the shared `WeaponTypeAttributeValueResolver`
+caller of `manufacturer.rs:37`) across `ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, and `ow-vm` on
+`origin/main` (`67c36a1af`), documented in
+[NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](../../verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md).
+
+### Summary of findings (all UNVERIFIED in the running game)
+
+1. **`ow-attr` value resolvers (`manufacturer.rs:37`, shared by `weapon_type.rs:31`; `player_skill.rs:34`):**
+   - `ManufacturerAttributeValueResolver` evaluates `ValueIfNotMatched` first, casts context to `WillowInventory`, and calls
+     virtual `GetManufacturer()` (`WillowInventory` base is pure virtual -> fatal error returning null; `WillowWeapon` and
+     `WillowItem` return `DefinitionData.ManufacturerDefinition`). Non-`WillowInventory` contexts, null manufacturers, and
+     misses all return `ValueIfNotMatched`. `WeaponTypeAttributeValueResolver` likewise evaluates `ValueIfNotMatched` first,
+     casts context to `WillowWeapon`, reads `DefinitionData.WeaponTypeDefinition.WeaponType`, and returns
+     `ValueIfNotMatched` on non-`WillowWeapon` contexts, null type definitions, or misses.
+   - `PlayerSkillAttributeValueResolver` casts context to `WillowPlayerController`, calls
+     `PlayerSkillTree.GetSkillState(AssociatedSkill, out State)`, and returns `(float)State.SkillGrade` (from
+     `PlayerSkillTreeSkillData.Grade`) or `0.0`. `GetSkillState` hashes `AssociatedSkill` straight into
+     `SkillDefinitionToIndex` with no null special case, so `AssociatedSkill == None` misses and returns `0.0`.
+2. **`ow-balance` caps, XP curve, and DLC region stage (`cap.rs:73`, `curve.rs:52`, `stage.rs:200`):**
+   - UVHM item stage cap calls `cap = GetMaxExpLevel(local_pc)` (`clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)`).
+     Only when `cap == 80` (all three level-cap packs) does it add `min(OverpowerLevelModifier, 10)` (when non-negative);
+     every partial pack subset (`50`, `58`, `61`, `69`, `72`) returns `cap` directly with zero Overpower bonus.
+   - `WillowPlayerController.GetExpPointsRequiredForLevel(level)` writes `(float)level` to global slot `0` and evaluates the
+     entire `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` through standard
+     `EvaluateInitializationData(data, WorldInfo, None)`, truncating to `int` and subtracting cached level-1 (clamping `< 0`
+     to `0`) only when cached level-1 `> 0`.
+   - `WillowRegionDefinition.GetRegionGameStage` (outside UVHM) clamps the 0-based playthrough index against
+     `GlobalsDefinition.RegionBalanceData.Num() - 1`, then reads `region.DlcExpansion.RegionBalanceData` (identical
+     `Array<PlayThroughData>` layout) when `DlcExpansion != None`, bounds-checks the chosen table, and scans
+     `BalanceDefinitions` identically to base-game regions.
+3. **`ow-combat` physics and starting values (`default_physics.rs:105, 142, 219, 230`, `starting_values.rs:196`):**
+   - `default_physics.rs:105` is confirmed load-free (reclassify from `NotRead` to `LayerAbsent("ow-defs")`).
+   - Complete 5-class `WillowPawn` census: `WillowPawn` and `WillowPlayerPawn` return `archetype.Physics` when `ObjectArchetype`
+     is a `Pawn` with `Physics != PHYS_None`, else `PHYS_Falling`; `WillowAIPawn`, `WillowAICranePawn`, and
+     `DeployableTurretActor` all share the existing `WillowAIPawn` rule.
+   - `WillowPawn.SetDefaultPhysics` casts `ObjectArchetype` to `Pawn` and returns immediately as an exact no-op when null
+     or not a `Pawn`.
+   - `Actor.SetCollision` early-exits when all three flags match; otherwise drains `Touching` via reciprocal `EndTouch` on
+     `bCollideActors` `true -> false`, clears component collision state, writes the three flags, calls `UpdateComponents(false)`
+     on live actors when `bCollideActors` changed, runs `FindTouchingActors` on `false -> true` (`LayerAbsent("spatial collision")`
+     when headless), fires `CollisionChanged()`, and sets `bNetDirty = true`.
+   - `AttributeStartingValuesNew` is pure UnrealScript (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`): each
+     `WillowCharacterClassDefinition.AttributeCategory` holds `{ Category: string, Attributes: array<AttributeBaseValueData> }`,
+     walked per class in parent-first order right after `AttributeStartingValues` (ignoring `Category`).
+4. **`ow-mission` (`side_missions.rs:138`) and `ow-skills` (`manager.rs:126`):**
+   - Complete 9-UPK census shows `WillowPendingLevelPlayerController` is the sole subclass of `WillowPlayerController`; it
+     is pure UnrealScript with zero overrides of `GetCurrentPlaythrough`, so removing the `class != base` `NotRead` is safe.
+   - `SkillEffectManager.DeactivateAllSkillsForInstigator` walks `ActiveSkills` with a live index and calls
+     `Skill.Deactivate()` (resolved `FName`: `"Deactivate"`, zero arguments) on each non-null skill whose `SkillInstigator`
+     equals the argument (including `None == None`).
+5. **`ow-vm` string-to-float and local delegates (`convert.rs:174`, `delegate.rs:183`):**
+   - String-to-float calls `MSVCR100.DLL::_wtof` (VS2010 CRT), which does not parse C99 hex floats or `inf`/`nan`:
+     a zero-x-prefixed hex-float string parses `"0"` and returns `0.0`. `ParityMode::Off` should parse decimal prefixes
+     only (no `NotRead`); `ParityMode::Reference` can implement IEEE-754 hex float parsing or reclassify to `NotPorted`.
+   - Opcode 42 (`DelegateFunction`) locates the `FScriptDelegate` in `Stack.Locals` (`bIsLocal != 0`) or on `this`
+     (`bIsLocal == 0`) and then executes one identical dispatch path: bound non-pending-kill object calls `FunctionName` on
+     `Object` (class + current state); pending-kill object logs, clears the slot in place, and falls through; unbound object
+     calls `FunctionName` on `this` when non-empty, else skips args (if source-delegate linked) or calls `FallbackName` on
+     `this`. `ParityMode::Off` can drop `delegate.rs:183`'s `NotRead` and dispatch bound local delegates identically to
+     instance delegates.
+
+### Verification
+
+- Docs-only change; no Rust or C++ code changed, no `ROADMAP.md`, `THIRD_PARTY.md`, or `LICENSE` edits.
+- All findings are `UNVERIFIED` in the running game (no live bl-sdk session granted); confirmation plan is recorded in
+  `NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` section 7.
+- Clean-room gates (`decisions_index.py --check`, `leak_gate.py`, `git diff --check`, `git merge-tree`, LF/BOM/prose
+  hygiene, and `NATIVE_INDEX.md` 7-pipe check) verified on `HEAD`.

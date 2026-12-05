@@ -232,7 +232,7 @@ player at the region's game stage (below).
   the result is 80 (50 plus 11, 11 and 8) plus the player's overpower level capped at 10 (8 plus 2); without the upgrades the
   intermediate value is returned. The third-playthrough branch was read at overview level.
 - **Implementer checklist:** pass 50 as the cap for the slice (playthrough 1); a stage of 8 is untouched.
-- **Open:** exactly how the intermediate values are chosen in the third playthrough.
+- **Open:** exactly how the intermediate values are chosen in the third playthrough. **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 2.1 confirms the helper calls `cap = GetMaxExpLevel(local_pc)` (`clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)`), adds `min(OverpowerLevelModifier, 10)` only when `cap == 80`, and returns `cap` directly with zero Overpower bonus for every partial pack subset (`UNVERIFIED` in game).
 
 ## ItemPool.SpawnBalancedInventoryFromInventoryBalanceDefinition
 - **Signature:** as in the table.
