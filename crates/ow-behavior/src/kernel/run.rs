@@ -349,6 +349,30 @@ fn prepare_read_only(vm: &Vm, behavior: ObjRef) -> Result<Prepared, VmError> {
     prepared(vm, behavior, f)
 }
 
+/// Recursively verifies that `struct_id` and every by-value nested `PropKind::Struct` field it contains has a defined
+/// layout (with cycle guard), preventing `zero_value` / `default_value` failures or panics during dispatch.
+fn check_struct_defined(
+    classes: &ow_object::layout::ClassTable,
+    struct_id: ow_object::ids::StructId,
+    visited: &mut Vec<ow_object::ids::StructId>,
+) -> bool {
+    if visited.contains(&struct_id) {
+        return true;
+    }
+    let Some(layout) = classes.struct_layout(struct_id) else {
+        return false;
+    };
+    visited.push(struct_id);
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = &decl.kind
+            && !check_struct_defined(classes, *nested, visited)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The checks of `f`'s declaration shared by [`prepare`] and [`prepare_read_only`].
 fn prepared(vm: &Vm, _behavior: ObjRef, f: FuncId) -> Result<Prepared, VmError> {
     let params = vm
@@ -364,13 +388,27 @@ fn prepared(vm: &Vm, _behavior: ObjRef, f: FuncId) -> Result<Prepared, VmError> 
     let PropKind::Struct(record_ty) = &params[1].kind else {
         return Err(script(RUN_BEHAVIORS, "ApplyBehavior's record parameter is not a struct"));
     };
-    if vm.space.classes.struct_layout(*record_ty).is_none() {
+    let mut visited = Vec::new();
+    if !check_struct_defined(&vm.space.classes, *record_ty, &mut visited) {
         return Err(script(RUN_BEHAVIORS, "ApplyBehavior's record parameter struct has no defined layout"));
     }
     if let PropKind::Struct(event_ty) = &params[4].kind
-        && vm.space.classes.struct_layout(*event_ty).is_none()
+        && !check_struct_defined(&vm.space.classes, *event_ty, &mut visited)
     {
         return Err(script(RUN_BEHAVIORS, "ApplyBehavior's event data parameter struct has no defined layout"));
+    }
+    for (idx, p) in params.iter().enumerate() {
+        if idx == 1 || idx == 4 {
+            continue;
+        }
+        if let PropKind::Struct(ty) = &p.kind
+            && !check_struct_defined(&vm.space.classes, *ty, &mut visited)
+        {
+            return Err(script(
+                RUN_BEHAVIORS,
+                format!("ApplyBehavior's parameter {idx} struct has no defined layout"),
+            ));
+        }
     }
     Ok(Prepared { f, params })
 }

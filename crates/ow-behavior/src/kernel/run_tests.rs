@@ -2121,4 +2121,55 @@ fn run_behaviors_rejects_declared_only_record_and_event_data_structs_write_free(
         "expected VmError::Script for declared-only event data struct, got {err2:?}"
     );
     assert_eq!(t.vm.space.heap.committed_writes(), before2, "declared-only event data refusal must be write-free");
+
+    // Case 3: ApplyBehavior with an extra optional parameter (param 5) typed as a declared-only struct must refuse
+    // write-free in preflight too (and ClassTable::define_struct already forbids defining an outer struct containing
+    // a by-value declared-only inner struct).
+    let undeclared_extra = t.vm.space.classes.declare_struct("Test.DeclaredOnlyExtraParam").unwrap();
+    assert!(
+        t.vm
+            .space
+            .classes
+            .define_struct(
+                "Test.OuterWithByValueDeclaredInner",
+                None,
+                vec![PropertyDecl::new(
+                    t.vm.space.names.intern("Inner"),
+                    PropKind::Struct(undeclared_extra),
+                )],
+            )
+            .is_err(),
+        "ClassTable::define_struct forbids by-value declared-only nested structs"
+    );
+    let bad_extra_cls = t
+        .vm
+        .space
+        .classes
+        .define("Test.BadExtraParamBehavior", Some(behavior_cls), vec![])
+        .unwrap();
+    let extra_params = vec![
+        param(&mut t.vm, "SelfObject", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "KernelInfo", PropKind::Struct(valid_record), PropertyDecl::OUT),
+        param(&mut t.vm, "Instigator", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "Other", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "EventData", PropKind::Int, 0),
+        param(&mut t.vm, "Extra", PropKind::Struct(undeclared_extra), PropertyDecl::OPTIONAL),
+    ];
+    let extra_fn = declare(&mut t.vm, "Test.BadExtraParamBehavior.ApplyBehavior", bad_extra_cls, extra_params, None);
+    t.vm.declare_method(bad_extra_cls, "ApplyBehavior", None, extra_fn).unwrap();
+    let bad_extra = t.vm.space.alloc(bad_extra_cls, "BadExtra", None, Origin::Runtime).unwrap();
+
+    let before3 = t.vm.space.heap.committed_writes();
+    let err3 = t
+        .call(
+            RUN_BEHAVIORS,
+            None,
+            vec![Value::Array(Rc::new(vec![Value::Object(Some(bad_extra))])), Value::Object(None)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err3, VmError::Script { ref message, .. } if message.contains("parameter 5 struct has no defined layout")),
+        "expected VmError::Script for declared-only parameter 5 struct, got {err3:?}"
+    );
+    assert_eq!(t.vm.space.heap.committed_writes(), before3, "declared-only parameter 5 refusal must be write-free");
 }
