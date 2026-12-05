@@ -75,6 +75,56 @@ inspection, UNVERIFIED in the running game); and (3) `WillowPawn.IsSplitScreen()
 subclasses) is identical to `Engine.IsSplitScreen()` (`GEngine.GamePlayers.len() > 1`, returning `false` in
 `ParityMode::Off`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-40`.
 
+**ANALYST-DESTROY-REENTRANT (2026-12-05, pc-hummer, docs only, on docs/native-actor-destroy-reentrant from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ACTOR_DESTROY_REENTRANT.md supplies clean-room evidence for a proposed
+follow-up Off implementation retiring the re-entrancy refusal in `destroy_preflight` (`crates/ow-world/src/actors.rs`,
+`"Destroy of an actor whose destroy routine is running"` — still in place on `origin/main`; prerequisite: `SetBase(None)`
+unbasing from `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2 / PR `#899`, which was present on the exploratory
+branch where `bleed:50` hit this stop). Read behavior: `WillowPawn.DestroyInjuredInteraction` destroys
+`InjuredInteractionProxy` (`PawnInteractionProxy`), whose `SetBase(None)` unbase dispatches
+`InteractionProxy.BaseChange` (`Base` now `None` -> re-entrant `Destroy()`); neither `AActor::execDestroy` nor
+`UWorld::DestroyActor` tests `bPendingDelete`; the inner destroy runs to completion and sets `bDeleteMe`, and the outer
+destroy re-checks `bDeleteMe` (returning `true` immediately) at five checkpoints — after `EndState`, after receiver
+`Base` unbasing, immediately after emptying `Attached` (before `Touching`/`SetOwner`/finalization), after each
+reciprocal `EndTouch`, and after `SetOwner(None)` — and not immediately after `Destroyed()` or `PostScriptDestroyed()`.
+Proposed Off contract relies on the VM's existing `Limits::max_call_depth` (`crates/ow-vm/src/api.rs`) to bound
+bytecode re-entry cleanly with `VmError::Script` (no arbitrary 8-frame cap, zero Hub rulings needed); cross-referenced
+from `NATIVE_ENGINE_CORE.md` and `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.3. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision `2026-12-05-30`.
+
+**ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE (2026-12-05, pc-hummer, docs only, on
+docs/native-get-bounding-cylinder-template from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_IS_TEMPLATE_FLAGS.md (decision `2026-12-05-22`) supplies clean-room evidence for a follow-up implementation lane
+targeting refusal **T** (`Actor.GetBoundingCylinder: whether the actor is a template` in
+`crates/ow-world/src/world/bounding_cylinder.rs`) for links 3 and 5 — refusal **T** remains in the host on `main` (and
+`crates/ow-package/src/tables.rs` still skips the 8 export flag bytes) awaiting implementation: `RF_ClassDefaultObject`
+is bit 9 (`0x200`), `RF_ArchetypeObject` is bit 10 (`0x400`), `Pawn.GetBoundingCylinder` evaluates `UObject::IsTemplate`
+with their union (`0x600`) across the receiver and its `Outer` chain, and `ULinkerLoad::CreateExport` preserves both
+bits directly from the export table's 8-byte little-endian `ObjectFlags`. Checked against cooked-package structural
+oracles (3,339/3,339 exact `Default__*` bit-9 match across 9 code UPKs / 102,676 exports; 574/574 local archetype
+targets in `Engine.upk`/`WillowGame.upk`; 0/6,319 `PersistentLevel` exports in `Sanctuary_P.upk`; 19/19 `WillowAIPawn`
+archetypes bit-10 set vs 10/10 placed instances clear in `Sanctuary_Dynamic.upk`). Zero Hub rulings needed. No live
+confirmation was run (**UNVERIFIED** in the running game). No code changed; ctest, verify_packages, and cargo tests not
+run. `leak_gate.py --range origin/main..HEAD`: 0 error(s), 0 warning(s); `git diff --check origin/main..HEAD`: clean.
+
+**ANALYST-L3-L5-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l3-l5-tail-natives from main
+ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L3_L5_TAIL.md](NATIVE_L3_L5_TAIL.md) (with cross-note
+in [NATIVE_SKILLS.md](NATIVE_SKILLS.md) §3) supplies clean-room evidence for future Off implementations of the next
+stops identified by static analysis and exploratory probes beyond `ef0b55b3e`'s `Actor.Destroy` (L3) /
+`SpecialMoveComponent.Play` (L13) stops: (1) `CombatMusicManager.EnemyTargetChanged(WillowMind, optional bool)`
+(`WillowMind.PawnDied` — pure reflected `TargetedPlayerStates` and `ModifyThreat(-InitialThreat)` bookkeeping with
+zero audio calls, requiring no headless stand-in); (2) `PlayerSkillTree.AllSkillsOfType`, `AllSkills`, and
+`HasTrainedASkillOfType` on a freshly allocated uninitialized `PlayerSkillTree` (empty `Skills` yields 0 iterations +
+`None` output / `false` across all `ESkillType` values including `Proficiency`, with `FirstSkillTypeIndex` scoped only
+to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 death and ragdoll tail natives
+(`WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelper.GetHitRegionFromBoneName`,
+`WillowObstacleUtility.UnRegisterObstacle`, `WillowDamageTypeDefinition` momentum getters,
+`WillowAIPawn.SetVehicleRBActorEnabled` replacing its `death.rs` no-op, `PrimitiveComponent`/`SkeletalMeshComponent.AddImpulse`,
+`WillowPawn.Uncharm`, `WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`,
+`GearboxEngineGlobals`/`WillowGlobals.NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, and
+`WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
