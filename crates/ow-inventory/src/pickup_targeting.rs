@@ -399,20 +399,21 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
         Some(o) => o,
         None => {
             let tail = name.rsplit('.').next().unwrap_or(&name);
-            vm.space
-                .live(gd_class)
-                .find(|&o| {
-                    vm.space.heap.get(o).ok().is_some_and(|obj| {
-                        let own = vm.space.names.text(obj.name);
-                        own.eq_ignore_ascii_case(&name) || own.eq_ignore_ascii_case(tail)
-                    })
-                })
-                .ok_or_else(|| {
-                    bad(
-                        GD_WHAT,
-                        format!("DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"),
-                    )
-                })?
+            let mut found = None;
+            for o in vm.space.live(gd_class) {
+                let obj = vm.space.heap.get(o)?;
+                let own = vm.space.names.text(obj.name);
+                if own.eq_ignore_ascii_case(&name) || own.eq_ignore_ascii_case(tail) {
+                    found = Some(o);
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                bad(
+                    GD_WHAT,
+                    format!("DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"),
+                )
+            })?
         }
     };
     if !vm.space.classes.is_child_of(class_of(vm, gd)?, gd_class) {

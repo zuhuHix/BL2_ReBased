@@ -1386,3 +1386,35 @@ fn load_globals_definition_residency_and_definition_register_package_not_found()
     assert!(matches!(err, VmError::Script { .. }), "corrupt Engine.upk must error: {err:?}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn load_globals_definition_fallback_scan_matches_tail_and_refuses_missing_write_free() {
+    let mut x = fx();
+    let gd_cls = x.vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let custom_gd = x
+        .vm
+        .space
+        .alloc(gd_cls, "GD_FallbackTarget", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    x.set(x.globals, "TheGlobalsDefinition", Value::Object(None));
+    x.set(
+        x.globals,
+        "DefaultGlobalsDefinitionName",
+        Value::Str("MissingPkg.GD_FallbackTarget".into()),
+    );
+    let resolved = load_globals_definition(&mut x.vm, x.globals).unwrap();
+    assert_eq!(resolved, custom_gd);
+    assert_eq!(x.get(x.globals, "TheGlobalsDefinition"), Value::Object(Some(custom_gd)));
+
+    // Missing name fails write-free without modifying TheGlobalsDefinition.
+    x.set(x.globals, "TheGlobalsDefinition", Value::Object(None));
+    x.set(
+        x.globals,
+        "DefaultGlobalsDefinitionName",
+        Value::Str("MissingPkg.GD_DoesNotExist".into()),
+    );
+    let before = x.vm.space.heap.committed_writes();
+    let err = load_globals_definition(&mut x.vm, x.globals).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}
