@@ -84,8 +84,9 @@ non-matching contexts, and `PlayerSkillAttributeValueResolver` hashes `Associate
 `PlayerSkillTree.SkillDefinitionToIndex` -> miss -> `0.0` (reading `PlayerSkillTreeSkillData.Grade`); (2) UVHM item
 stage cap adds `min(OverpowerLevelModifier, 10)` only when `GetMaxExpLevel == 80` and returns the cap directly with zero
 Overpower bonus for partial pack subsets, `GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when
-cold or dirty before evaluating the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData`
-against `WorldInfo` (shifting/clamping only when cached level-1 `> 0`), and `WillowRegionDefinition.GetRegionGameStage`
+cold or dirty and evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` against
+`WorldInfo` for requested levels other than `1` (shifting/clamping only when cached level-1 `> 0`; whether a cold level-1
+call re-evaluates or reuses the freshly cached baseline and full dirty-flag triggers remain open/`UNVERIFIED`), and `WillowRegionDefinition.GetRegionGameStage`
 reads `DownloadableExpansionDefinition.RegionBalanceData` (clamped against `GlobalsDefinition.RegionBalanceData.Num() - 1`);
 (3) `default_physics.rs:105` is load-free (`LayerAbsent("ow-defs")`), 5-class `WillowPawn.GetDefaultPhysics` census gives
 `ObjectArchetype.Physics` (or `PHYS_Falling`) for `WillowPawn`/`WillowPlayerPawn` and shared AI logic for

@@ -32,10 +32,11 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      every partial pack subset (`50`, `58`, `61`, `69`, `72`) returns `cap` directly with zero Overpower bonus.
    - `WillowPlayerController.GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when cold or dirty
      (writing `1.0` to global slot `0` and evaluating the full `GlobalsDefinition.ExpPointsRequiredForLevel` initialization
-     data against `WorldInfo`), then writes the requested level to global slot `0`, evaluates the full initialization data
-     against `WorldInfo`, truncates toward zero to a 32-bit signed integer, and subtracts cached level-1 (clamping `< 0`
-     to `0`) only when cached level-1 is greater than `0`. (Cold level-1 re-evaluation and full dirty-flag triggers remain
-     open/`UNVERIFIED`.)
+     data against `WorldInfo`), then for requested levels other than `1` writes the requested level to global slot `0` and
+     evaluates the full initialization data against `WorldInfo`, truncates toward zero to a 32-bit signed integer, and
+     subtracts cached level-1 (clamping `< 0` to `0`) only when cached level-1 is greater than `0`. (Whether a cold call
+     requesting level `1` performs a second evaluation or reuses the freshly cached baseline, and full dirty-flag triggers
+     beyond globals reloads, remain open/`UNVERIFIED`.)
    - `WillowRegionDefinition.GetRegionGameStage` (outside UVHM) clamps the 0-based playthrough index against
      `GlobalsDefinition.RegionBalanceData.Num() - 1`, then reads `region.DlcExpansion.RegionBalanceData` (identical
      `Array<PlayThroughData>` layout) when `DlcExpansion != None`, bounds-checks the chosen table, and scans
