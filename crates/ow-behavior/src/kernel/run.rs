@@ -361,9 +361,17 @@ fn prepared(vm: &Vm, _behavior: ObjRef, f: FuncId) -> Result<Prepared, VmError> 
             format!("ApplyBehavior has {} parameters, the note's form has 5", params.len()),
         ));
     }
-    let PropKind::Struct(_) = &params[1].kind else {
+    let PropKind::Struct(record_ty) = &params[1].kind else {
         return Err(script(RUN_BEHAVIORS, "ApplyBehavior's record parameter is not a struct"));
     };
+    if vm.space.classes.struct_layout(*record_ty).is_none() {
+        return Err(script(RUN_BEHAVIORS, "ApplyBehavior's record parameter struct has no defined layout"));
+    }
+    if let PropKind::Struct(event_ty) = &params[4].kind
+        && vm.space.classes.struct_layout(*event_ty).is_none()
+    {
+        return Err(script(RUN_BEHAVIORS, "ApplyBehavior's event data parameter struct has no defined layout"));
+    }
     Ok(Prepared { f, params })
 }
 

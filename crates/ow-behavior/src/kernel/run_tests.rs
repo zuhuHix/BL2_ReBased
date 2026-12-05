@@ -2036,3 +2036,89 @@ fn static_all_contexts_bytecode_caller_omits_optional_args_and_writes_back_local
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_behaviors_rejects_declared_only_record_and_event_data_structs_write_free() {
+    let mut t = toy(ParityMode::Off);
+    let obj_cls = t.vm.find_class("Engine.Object").unwrap();
+    let behavior_cls = t.vm.find_class("Engine.BehaviorBase").unwrap();
+
+    // Case 1: ApplyBehavior whose record parameter (param 1) is a declared-only struct.
+    let undeclared_record = t.vm.space.classes.declare_struct("Test.DeclaredOnlyRecord").unwrap();
+    let bad_rec_cls = t
+        .vm
+        .space
+        .classes
+        .define("Test.BadRecordBehavior", Some(behavior_cls), vec![])
+        .unwrap();
+    let rec_params = vec![
+        param(&mut t.vm, "SelfObject", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "KernelInfo", PropKind::Struct(undeclared_record), PropertyDecl::OUT),
+        param(&mut t.vm, "Instigator", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "Other", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "EventData", PropKind::Int, 0),
+    ];
+    let rec_fn = declare(&mut t.vm, "Test.BadRecordBehavior.ApplyBehavior", bad_rec_cls, rec_params, None);
+    t.vm.declare_method(bad_rec_cls, "ApplyBehavior", None, rec_fn).unwrap();
+    let bad_rec = t.vm.space.alloc(bad_rec_cls, "BadRec", None, Origin::Runtime).unwrap();
+
+    let before = t.vm.space.heap.committed_writes();
+    let err = t
+        .call(
+            RUN_BEHAVIORS,
+            None,
+            vec![Value::Array(Rc::new(vec![Value::Object(Some(bad_rec))])), Value::Object(None)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("record parameter struct has no defined layout")),
+        "expected VmError::Script for declared-only record struct, got {err:?}"
+    );
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "declared-only record refusal must be write-free");
+
+    // Case 2: ApplyBehavior whose event data parameter (param 4) is a declared-only struct.
+    let undeclared_event = t.vm.space.classes.declare_struct("Test.DeclaredOnlyEventData").unwrap();
+    let valid_record = t
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.ValidRecordForEventTest",
+            None,
+            vec![PropertyDecl::new(
+                t.vm.space.names.intern("bIsInitialRunOfThisBehavior"),
+                PropKind::Bool,
+            )],
+        )
+        .unwrap();
+    let bad_ev_cls = t
+        .vm
+        .space
+        .classes
+        .define("Test.BadEventBehavior", Some(behavior_cls), vec![])
+        .unwrap();
+    let ev_params = vec![
+        param(&mut t.vm, "SelfObject", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "KernelInfo", PropKind::Struct(valid_record), PropertyDecl::OUT),
+        param(&mut t.vm, "Instigator", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "Other", PropKind::Object { class: obj_cls }, 0),
+        param(&mut t.vm, "EventData", PropKind::Struct(undeclared_event), 0),
+    ];
+    let ev_fn = declare(&mut t.vm, "Test.BadEventBehavior.ApplyBehavior", bad_ev_cls, ev_params, None);
+    t.vm.declare_method(bad_ev_cls, "ApplyBehavior", None, ev_fn).unwrap();
+    let bad_ev = t.vm.space.alloc(bad_ev_cls, "BadEv", None, Origin::Runtime).unwrap();
+
+    let before2 = t.vm.space.heap.committed_writes();
+    let err2 = t
+        .call(
+            RUN_BEHAVIORS,
+            None,
+            vec![Value::Array(Rc::new(vec![Value::Object(Some(bad_ev))])), Value::Object(None)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err2, VmError::Script { ref message, .. } if message.contains("event data parameter struct has no defined layout")),
+        "expected VmError::Script for declared-only event data struct, got {err2:?}"
+    );
+    assert_eq!(t.vm.space.heap.committed_writes(), before2, "declared-only event data refusal must be write-free");
+}
