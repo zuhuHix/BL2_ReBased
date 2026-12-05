@@ -2061,3 +2061,27 @@ fn clear_state_and_add_hit_location_reject_truncated_and_mismatched_structs_writ
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 }
+
+#[test]
+fn read_required_leader_propagates_slot_missing_and_stale() {
+    use ow_object::heap::HeapError;
+
+    let mut t = Toy::new(ParityMode::Off);
+    let comp = t.make(t.willow_ai_comp, "AIComp_TruncLeader");
+    let p_tgt = t.vm.space.prop(t.willow_ai_comp, "TargetLeader").unwrap();
+    let slot_tgt = t.vm.space.classes.resolve(t.willow_ai_comp, PropAddr::scalar(p_tgt)).unwrap();
+    t.vm.space.heap.get_mut(comp).unwrap().slots.truncate(slot_tgt);
+
+    let err = read_required_leader(&t.vm, comp, "TargetLeader", "AIComponent.ClearState").unwrap_err();
+    assert!(
+        matches!(err, VmError::Heap(HeapError::SlotMissing { .. })),
+        "expected HeapError::SlotMissing, got {err:?}"
+    );
+
+    t.vm.space.heap.free(comp).unwrap();
+    let err_stale = read_required_leader(&t.vm, comp, "TargetLeader", "AIComponent.ClearState").unwrap_err();
+    assert!(
+        matches!(err_stale, VmError::Heap(HeapError::Stale(_))),
+        "expected HeapError::Stale, got {err_stale:?}"
+    );
+}

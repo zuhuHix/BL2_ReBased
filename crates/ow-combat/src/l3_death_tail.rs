@@ -772,6 +772,13 @@ fn read_required_leader(
     name: &str,
     what: &str,
 ) -> Result<(PropId, PropKind, Option<ObjRef>), VmError> {
+    if vm.defs.is_unloaded(&vm.space, root) || vm.defs.is_failed(&vm.space, root) {
+        return Err(NotYet::not_read(
+            format!("{what}: root is not resident (a load is a write)"),
+            RECORD_AI_CLEAR_STATE,
+        )
+        .into());
+    }
     let class = vm.space.heap.get(root)?.class;
     let Some(prop) = vm.space.prop(class, name) else {
         return Err(NotYet::not_read(format!("{what}: root {name} property cannot be read"), RECORD_AI_CLEAR_STATE).into());
@@ -782,12 +789,7 @@ fn read_required_leader(
     if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
         return Err(NotYet::not_read(format!("{what}: root {name} has unreadable leader kind"), RECORD_AI_CLEAR_STATE).into());
     }
-    let val = vm.space.read(root, PropAddr::scalar(prop)).map_err(|_| {
-        VmError::NotYet(NotYet::not_read(
-            format!("{what}: root {name} slot cannot be read"),
-            RECORD_AI_CLEAR_STATE,
-        ))
-    })?;
+    let val = vm.space.read(root, PropAddr::scalar(prop))?;
     let cur = match val {
         Value::Object(o) | Value::Interface(o) => *o,
         Value::None => None,
