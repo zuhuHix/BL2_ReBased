@@ -24,10 +24,11 @@ running game.** Section 5 gives the bl-sdk live confirmation checks.
 
 ---
 
-## 1. Inventory of all 12 remaining `NotRead` paths
+## 1. Inventory of the 12 listed `NotRead` paths
 
-All remaining `NotRead` stops in `crates/ow-combat/src/stance.rs` and `crates/ow-combat/src/death/toss.rs` are closed
-below (0 `NotRead` stops left in either file once implemented):
+This docs-only record analyzes the 12 listed `NotRead` stops in `crates/ow-combat/src/stance.rs` and
+`crates/ow-combat/src/death/toss.rs` (runtime `NotRead` refusals remain present on `main` until an implementer lane
+lands):
 
 | ID | File & lines | Existing stop | Finding (UNVERIFIED in game) | Implementer action |
 |---|---|---|---|---|

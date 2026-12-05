@@ -13,9 +13,10 @@ Two combat modules on `origin/main` (`221bff25f`) still carried `NotRead` stops:
 
 ### Decision
 
-Record the clean-room analysis closing all 12 remaining `NotRead` stops in
+Record the clean-room analysis for the 12 listed `NotRead` stops in
 [docs/verification/NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md](../../verification/NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md) so a
-separate implementer lane can close every `NotRead` in both files:
+separate implementer lane can replace those stops in both files (this branch is docs-only; the runtime `NotRead`
+refusals remain present on `main` until an implementer PR lands):
 
 1. **`WillowPawn.SetStance` aim-disable rotation branch (`stance.rs:402`, ST2):** when `Controller != None` and
    the aim test (`NATIVE_MAYA9_AND_AFTER.md` section 3.1) transitions from `true` to `false`, copies
