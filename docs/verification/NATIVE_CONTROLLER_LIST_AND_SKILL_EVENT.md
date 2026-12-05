@@ -254,11 +254,30 @@ partial-writes prefix and `bAllowSkillActivation` stays unchanged on any refusal
   `Value::Object` slots, else `VmError::Script`;
 - **a matching skill** (`SkillInstigator` equals the instigator argument, including both None, and `Definition` is
   set):
-  - if the event's handler is not fully read (events 10, 11, 14, whose response filter is still open, 17 to 22, 27 to
-    36 and 38 to 42), or argument 4 (`Pipeline`) holds `Value::Object(Some(_))` (its controller write target is
-    unread): a typed `NotRead`, naming the event (or the damage-data write);
-  - otherwise (read events 0 to 3, 23, 24 and 37, and no-handler events 4 to 9, 12, 13, 15, 16, 25, 26 and numbers past
-    42, with no damage data): a typed `NotPorted`, "NotifySkillEvent: the skill's handler";
+  - **Superseded earlier rules (2026-12-04):** the older rules below — returning `NotRead` for *any* non-null
+    `Pipeline` (`Value::Object(Some(_))`) and returning `NotPorted` for no-handler events without damage — are
+    **superseded** by [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md)
+    section 4, aligned with
+    [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.4. All
+    switch cases (`0..=42`, plus `>= 43` no-op) and the `SkillDamagedEventConstraintData` filter are now read:
+    - when `Pipeline` is non-`None` (`Value::Object(Some(_))`):
+      1. first check residency and schema before the controller-write check: require `Pipeline` resident (else typed
+         `NotRead` residency refusal, never loaded) and validate `DamageSummary` scalar fields (`FinalDamage`,
+         `DamageDealtToShields`, `PreviousHealth` finite floats, `bWasCrit` bool, else `VmError::Script` before any
+         write); if `SkillInstigator` is non-`None`, require it resident (else typed `NotRead` residency refusal);
+      2. then, strictly when `SkillInstigator` is a resident `WillowPlayerController` (a pending controller write):
+         keep typed `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write") before any write until
+         `WillowPlayerController.LastKillExcessDamageDealt` (identified by layout fit, UNVERIFIED (fitted)) is
+         confirmed past `MapProperty` (even on no-handler or unmatched events);
+    - when **no pending controller write applies** (`Pipeline` is `None`, or after passing the `Pipeline` residency and
+      `DamageSummary` checks above with `SkillInstigator` `None` or a resident non-`WillowPlayerController`): no-handler
+      events (`4..=9, 12, 13, 15, 16, 25, 26, >= 43`) and unmatched `11`/`14`/`40`/`41` calls are no-ops; handled events
+      whose event-data preflight fails due to unmapped/unreadable fields (such as event `41` with unmapped
+      `OngoingEffects` fields) preserve typed `NotRead` before any write; and only after event-data preflight passes do
+      unwired handled events return typed `NotPorted`, "NotifySkillEvent: the skill's handler";
+  - *(superseded older bullet kept for history: previously events 10, 11, 14, 17–22, 27–36, 38–42 or any non-null
+    `Pipeline` returned `NotRead`, and events 0–3, 23, 24, 37 plus no-handler events 4–9, 12, 13, 15, 16, 25, 26, >42
+    without damage data returned `NotPorted`);*
 - **a non-empty `DeferredSkillActivationList`:** a typed `NotPorted`, "NotifySkillEvent: the deferred activations" (the
   rule is read above; running script `ActivateSkill` from the native is left to a later lane).
 
@@ -311,10 +330,19 @@ Past those come `BehaviorBase.RunBehaviors` on `InjuredBehaviors` and the rest o
 **`NotifySkillEvent`** (a toy manager with the three fields, toy skills with `SkillInstigator` and `Definition`):
 1. no skills and an empty queue, the flag false: afterwards true, nothing else changed;
 2. a skill of another instigator, and one of this instigator with no definition: as 1;
-3. a matching skill with event 37 and omitted or null `Pipeline` (argument 4): typed `NotPorted`, the flag unchanged
-   (no partial-writes prefix); with a non-None `Pipeline` object at argument 4: typed `NotRead`, flag unchanged; with
-   an unread event number, for example 10: typed `NotRead`; with a None instigator argument matching a None-instigator
-   skill with a definition: refusal, the flag unchanged;
+3. a matching active skill with event `37` (or another read, unwired handled event whose event-data preflight passes)
+   and no pending controller write — omitted/null `Pipeline`, or a resident valid `Pipeline` with `None` or a resident
+   non-`WillowPlayerController` `SkillInstigator` (including a `None` instigator argument matching a `None`-instigator
+   skill with a definition): typed `NotPorted` ("NotifySkillEvent: the skill's handler"), the flag unchanged (no
+   partial-writes prefix); with a non-`None` resident valid `Pipeline` and a resident `WillowPlayerController`
+   `SkillInstigator` (a pending controller write, even on no-handler events such as `4` or unmatched
+   `11`/`14`/`40`/`41`): typed `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write"), the flag unchanged; with
+   an unloaded `Pipeline` or `SkillInstigator`: typed `NotRead` residency refusal; with a malformed resident `Pipeline`
+   (`DamageSummary`): `VmError::Script` before the controller-write check; with event `41` (`Pipeline` set to `None`,
+   `ContextObject` a resident `StatusEffectDefinition`, and `EventRecipient` implementing `IStatusEffectTarget` with a
+   resident status-effects component holding an in-range entry): assert that typed `NotRead` comes from the unmapped
+   `OngoingEffects` fields before any write (so neither a pending controller write nor a missing component or
+   out-of-range index can mask it);
 4. one queued struct entry: typed `NotPorted`, the queue and the flag unchanged;
 5. a `None` entry, a mistyped `ActiveSkills`, a `DeferredSkillActivationList` not declared as an array of structs (or
    holding a non-struct stored value), or a wrong value kind at argument 4: `VmError::Script`, nothing written; an
@@ -327,8 +355,12 @@ Past those come `BehaviorBase.RunBehaviors` on `InjuredBehaviors` and the rest o
 2. **By fit:** `WorldInfo.ControllerList`'s place (shared by the add and the remove); the class of each of the ten
    tables beyond the minds' and the player controllers'.
 3. **Not read:** the pawn's join to `PawnList`; the map begin-play pass's route to the join step; anything else that
-   switches `bAllowSkillActivation` on; the skill handlers of events 10, 17 to 22, 27 to 36 and 38 to 42 (their
-   shapes only).
+   switches `bAllowSkillActivation` on. *(Resolved 2026-12-04: the skill handlers of events `10`, `11`, `14`,
+   `17..=22`, `27..=36`, and `38..=42` are now read in
+   [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 4 and
+   [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1; only
+   `WillowPlayerController.LastKillExcessDamageDealt` past `MapProperty` and event `41`'s `OngoingEffects` field layout
+   remain fitted/open.)*
 4. **Resolved by hub ruling (2026-12-04, decision 2026-12-04-01):** the three logged Off-only harness joins in section
    4.2 (`MissionScript::new`, `hit::spawn_player`, `spawn_enemy` adopt) are approved as harness inputs using the shared
    write-free, load-free preflighted join helper in `ow-world` (UNVERIFIED, Reference unchanged).

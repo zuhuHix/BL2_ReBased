@@ -39,6 +39,12 @@
 //!    `Mover` `MOVERS` bit, and primitive `CollideActors`/`bCollideActors`/`BulletListener`/`Block*Extent` filters prove
 //!    misses; missing bounds is `LayerAbsent`; unsound bounds, stand-in parts, and surviving geometry candidates refuse
 //!    with `NotPorted`.
+//!    **Hub ruling L14-R5 stand-in (UNVERIFIED, Off only):** when the opt-in [`NoLevelWorldGeometryTraceMiss`] service
+//!    is installed ([`enable_no_level_world_geometry_trace_miss`]), `bTraceActors` is `false`, and the collision
+//!    service reports `holds_no_geometry() == true` (mapless `NoLevel` world only), step 7's actor walk is skipped
+//!    after preflight and a `Sweep::Clear` level sweep, logging [`NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`], zeroing
+//!    `HitLocation` and `HitNormal` (and populating miss `HitInfo` if supplied), and returning `None`. `--map` worlds
+//!    (`holds_no_geometry() == false`), `bTraceActors == true`, and `ParityMode::Reference` remain unchanged.
 
 use ow_core::NotYet;
 use ow_object::heap::ObjectSpace;
@@ -75,6 +81,9 @@ pub const BOUNDS_LAYER: &str = "component bounds (the headless world has none)";
 pub const SOURCE_FILTERS: &str = "the owner filters with a source actor";
 /// Legacy public constants kept for source compatibility (T3 now dispatches across the full `Engine.Actor` hierarchy).
 pub const SOURCE_CLASS: &str = "WillowGame.WillowAIPawn";
+/// Player pawn class whose trace-source virtual shares the same return-null stub (`NATIVE_L14_BLEED_OUT_RESPAWN.md`
+/// §3.1; `UNVERIFIED`). Has no native subclasses in cooked packages.
+pub const PLAYER_SOURCE_CLASS: &str = "WillowGame.WillowPlayerPawn";
 pub const NATIVE_DESCENDANTS: [&str; 2] = ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"];
 /// The reflected type every vector argument must have (review r1 of #633, item 3).
 pub const VECTOR: &str = "Core.Object.Vector";
@@ -122,6 +131,36 @@ const EXTRA_UNPORTED_MASK: i64 = EXTRA_COMPLEX_COLLISION
     | EXTRA_FLAG_262144
     | EXTRA_FLAG_524288
     | EXTRA_FLAG_1048576;
+
+/// The set-up line of [`enable_no_level_world_geometry_trace_miss`] (Hub ruling L14-R5; UNVERIFIED).
+pub const NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP: &str = "harness input: Actor.Trace: mapless NoLevel world-geometry \
+    trace (bTraceActors=false) returns a logged miss (Hub ruling L14-R5; UNVERIFIED)";
+/// The per-call harness-input line when the L14-R5 stand-in answers a miss (UNVERIFIED).
+pub const NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE: &str = "harness input: Actor.Trace: NoLevel world-geometry trace miss \
+    (bTraceActors=false, holds_no_geometry=true; Hub ruling L14-R5; UNVERIFIED)";
+/// The registration key of [`NoLevelWorldGeometryTraceMiss`].
+pub const NO_LEVEL_WORLD_GEOM_TRACE_MISS_KEY: &str = "NoLevelWorldGeometryTraceMiss";
+
+/// Off-only harness setting (Hub ruling L14-R5; UNVERIFIED): when installed and the collision service holds no
+/// geometry (`SpawnCollision::holds_no_geometry()`), `Actor.Trace` with `bTraceActors == false` skips the actor bounds
+/// walk after preflight and level sweep clear, logs [`NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`], zeroes `HitLocation` and
+/// `HitNormal`, and returns `None`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoLevelWorldGeometryTraceMiss;
+
+/// Turns on the L14-R5 mapless `NoLevel` world-geometry trace miss stand-in for `vm`'s world (Off only; Reference or
+/// a second call returns `VmError::Registration`), logging [`NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP`].
+pub fn enable_no_level_world_geometry_trace_miss(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: NO_LEVEL_WORLD_GEOM_TRACE_MISS_KEY.to_string(),
+            reason: "the NoLevel world-geometry trace stand-in is an Off harness setting; Reference keeps the refusal",
+        });
+    }
+    vm.add_service(NoLevelWorldGeometryTraceMiss)?;
+    vm.log.push(NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string());
+    Ok(())
+}
 
 /// The parameters, by index.
 const HIT_LOCATION: usize = 0;
@@ -496,14 +535,17 @@ struct Query {
     start: [f32; 3],
     end: [f32; 3],
     extent: [f32; 3],
+    trace_actors: bool,
     flags: u32,
     has_hit_info: bool,
 }
 
-/// The proven trace outcome (either a miss or a BSP hit returning `WorldInfo`).
+/// The proven trace outcome (either a miss, the L14-R5 mapless stand-in miss, or a BSP hit returning `WorldInfo`).
 #[derive(Debug)]
 enum TraceAnswer {
     Miss,
+    /// Hub ruling L14-R5: `bTraceActors == false` on a mapless `NoLevel` world with [`NoLevelWorldGeometryTraceMiss`].
+    NoLevelWorldGeomMiss,
     BspHit {
         world_info: ObjRef,
         location: [f32; 3],
@@ -524,13 +566,17 @@ pub fn trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (source, query, outs) = preflight(c, this)?;
     let ans = answer(c.vm, source, &query)?;
     match ans {
-        TraceAnswer::Miss => {
+        TraceAnswer::Miss | TraceAnswer::NoLevelWorldGeomMiss => {
+            let log_stand_in = matches!(ans, TraceAnswer::NoLevelWorldGeomMiss);
             let before = crate::pools::Counters::read(c.vm);
             let res: Result<Value, VmError> = (|| {
                 c.set_out(HIT_LOCATION, outs.zero_location)?;
                 c.set_out(HIT_NORMAL, outs.zero_normal)?;
                 if let Some(info) = outs.miss_hit_info {
                     c.set_out(HIT_INFO, info)?;
+                }
+                if log_stand_in {
+                    c.vm.log.push(NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE.to_string());
                 }
                 Ok(Value::Object(None))
             })();
@@ -666,7 +712,7 @@ fn preflight(c: &NativeCall<'_>, this: ObjRef) -> Result<(ObjRef, Query, Prepare
     }
     Ok((
         source,
-        Query { start, end, extent, flags, has_hit_info },
+        Query { start, end, extent, trace_actors, flags, has_hit_info },
         PreparedOuts { zero_location, zero_normal, miss_hit_info },
     ))
 }
@@ -798,7 +844,8 @@ fn candidate_filtered_out(
     Ok(false)
 }
 
-/// Steps 7 and 8: returns [`TraceAnswer::Miss`] or [`TraceAnswer::BspHit`] when proven, or a typed refusal.
+/// Steps 6 and 7: returns [`TraceAnswer::Miss`], [`TraceAnswer::NoLevelWorldGeomMiss`] (L14-R5 stand-in), or
+/// [`TraceAnswer::BspHit`] when proven, or a typed refusal.
 fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
     let model = collision_model(vm)?.ok_or_else(|| NotYet::layer_absent(NO_COLLISION, COLLISION_LAYER, RECORD))?;
     let level = if q.extent == [0.0; 3] {
@@ -831,6 +878,13 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
     };
 
     if q.flags & SWEEP_HASH_MASK != 0 {
+        if bsp_hit.is_none()
+            && !q.trace_actors
+            && model.holds_no_geometry()
+            && vm.service::<NoLevelWorldGeometryTraceMiss>().is_some()
+        {
+            return Ok(TraceAnswer::NoLevelWorldGeomMiss);
+        }
         let space = &vm.space;
         let primitive = space.classes.by_path("Engine.PrimitiveComponent");
         let is_terrain = |o: ObjRef| -> Result<bool, VmError> {
@@ -915,7 +969,6 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
             }
         }
     }
-
     match bsp_hit {
         None => Ok(TraceAnswer::Miss),
         Some((location, normal)) => {

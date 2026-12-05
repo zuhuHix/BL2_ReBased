@@ -625,10 +625,8 @@ pub(crate) fn names_static(vm: &mut Vm, f: &Frame, e: &Expr) -> bool {
 /// The array expression of an `ArrayElement` taken as a place, as `lval` takes it (one step and one nesting level per
 /// expression, as `lval` counts them), for an expression [`names_static`] said names a static array.
 fn static_base(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<ArrayBase, VmError> {
-    enter(vm, f)?;
-    let base = static_base_inner(vm, f, e, ctx);
-    vm.code.nesting -= 1;
-    base
+    let guard = enter(vm, f)?;
+    static_base_inner(guard.0, f, e, ctx)
 }
 
 fn static_base_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<ArrayBase, VmError> {
