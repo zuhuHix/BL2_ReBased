@@ -151,7 +151,13 @@ fn object_value(v: &Value, name: &str) -> Result<Option<ObjRef>, VmError> {
 /// The plan reads only resident definitions (hub ruling, review r1 of #475: a lazy load is a write). A store handle
 /// that is not loaded yet is a named `NotYet`, raised before any write, and nothing is loaded.
 fn resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_ported(
             format!(
                 "InitPlayerSkillTree: {what} ({}) is not loaded; loading it in the preflight would be a write before the plan's refusals (hub ruling: a lazy load is a write)",
