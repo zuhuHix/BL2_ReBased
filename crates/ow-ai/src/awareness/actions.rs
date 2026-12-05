@@ -475,14 +475,16 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
         willow_owner = Some(owner_obj);
     }
 
-    // Den component preflight (SharedThreatDens when Owner is a PopulationOpportunityDen).
+    // Den component preflight (SharedThreatDens and cooked ParentDenAI when Owner is a PopulationOpportunityDen).
     let mut den_shared: Vec<ObjRef> = Vec::new();
     let mut owner_is_den = false;
+    let mut parent_den_prop = None;
     if is_den
         && let Some(owner_obj) = willow_owner
         && is_a(vm, owner_obj, "WillowGame.PopulationOpportunityDen")?
     {
         owner_is_den = true;
+        parent_den_prop = read_opt_obj(vm, component, "ParentDenAI", WHAT)?.map(|(p, _)| p);
         let (_, _, items) = read_array(vm, owner_obj, "SharedThreatDens", WHAT)?;
         for item in items {
             match item {
@@ -491,6 +493,7 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
                     if let Some((_, Some(sc))) = read_opt_obj(vm, shared_den, "AIComponent", WHAT)? {
                         resident(vm, sc)?;
                         let _ = read_opt_bool(vm, sc, "bInitialized", WHAT)?;
+                        let _ = read_opt_obj(vm, sc, "ParentDenAI", WHAT)?;
                     }
                     den_shared.push(shared_den);
                 }
@@ -658,19 +661,25 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
         }
     }
 
-    // WillowAIDenComponent: bind den-group reference to an already-initialized SharedThreatDens entry or self.
+    // WillowAIDenComponent: bind ParentDenAI (and side-table den-group) to an already-initialized SharedThreatDens
+    // entry or self.
     if owner_is_den {
         let mut group_root = component;
         for shared_den in den_shared {
             if let Some((_, Some(sc))) = read_opt_obj(vm, shared_den, "AIComponent", WHAT)? {
                 let initialized = read_opt_bool(vm, sc, "bInitialized", WHAT)?.is_some_and(|(_, b)| b);
                 if initialized
-                    && let Some(existing) = den_group(vm, sc)
+                    && let Some(existing) = read_opt_obj(vm, sc, "ParentDenAI", WHAT)?
+                        .and_then(|(_, o)| o)
+                        .or_else(|| den_group(vm, sc))
                 {
                     group_root = existing;
                     break;
                 }
             }
+        }
+        if let Some(p) = parent_den_prop {
+            vm.space.write(component, PropAddr::scalar(p), Value::Object(Some(group_root)))?;
         }
         let b = brains(vm)?;
         borrow(&b)?.den_groups.insert(component, group_root);

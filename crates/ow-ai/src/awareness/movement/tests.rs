@@ -987,7 +987,7 @@ fn check_for_perch_filters_and_selects_closest() {
         ("Z", PropKind::Float),
     ]);
     let opp_entry = def_struct(&mut r.vm, "Toy.PerchOppEntry", &[("LoadedOpportunity", o.clone())]);
-    let anim_entry = def_struct(&mut r.vm, "Toy.PerchAnimEntry", &[("BodyTag", o.clone())]);
+    let anim_entry = def_struct(&mut r.vm, "Toy.PerchAnimEntry", &[("Key", o.clone())]);
 
     let wi_cls = def_cls(&mut r.vm, "Engine.WorldInfo", obj, &[("TimeSeconds", PropKind::Float)]);
     let globals_cls = def_cls(&mut r.vm, "GearboxFramework.GearboxGlobals", obj, &[

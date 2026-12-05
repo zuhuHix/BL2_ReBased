@@ -1332,6 +1332,7 @@ fn init_ai_and_init_sequence_clone_per_ai_and_gate_on_game_info() {
         ("TargetingDef", o_core.clone()),
         ("MyWillowMind", o_core.clone()),
         ("MyBlackboard", o_core.clone()),
+        ("ParentDenAI", o_core.clone()),
     ]);
     let mind_base = vm.find_class("WillowGame.WillowMind").unwrap();
     let full_mind_cls = class(vm, "Toy.FullWillowMind", mind_base, &[
@@ -1416,6 +1417,7 @@ fn init_ai_and_init_sequence_clone_per_ai_and_gate_on_game_info() {
     set(vm, den_comp1, "AI", Value::Interface(Some(den1))).unwrap();
     assert!(init_ai(vm, den_comp1).unwrap());
     assert_eq!(den_group(vm, den_comp1), Some(den_comp1));
+    assert_eq!(get(vm, den_comp1, "ParentDenAI").unwrap(), Some(Value::Object(Some(den_comp1))));
 
     let den2 = make(vm, den_cls, "Den_2");
     let den_comp2 = make(vm, init_comp_cls, "DenComp_2");
@@ -1426,6 +1428,7 @@ fn init_ai_and_init_sequence_clone_per_ai_and_gate_on_game_info() {
     set(vm, den_comp2, "AI", Value::Interface(Some(den2))).unwrap();
     assert!(init_ai(vm, den_comp2).unwrap());
     assert_eq!(den_group(vm, den_comp2), Some(den_comp1));
+    assert_eq!(get(vm, den_comp2, "ParentDenAI").unwrap(), Some(Value::Object(Some(den_comp1))));
 }
 
 /// Section 6.2: `AIComponent.Tick` while on hold calls `StopState(bFailed = true)` in Off, and keeps

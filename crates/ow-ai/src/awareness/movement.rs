@@ -60,7 +60,7 @@
 //!   falls back to `AIClass.bWatchPlayerWhenUsed && LastUsedTime > 0.0 && now - LastUsedTime < AIClass.WatchPlayerTime`.
 //! - `CheckForPerch`: drops `bDeleteMe` slot perch, refuses `!bFoundPerches` with `NotYet { LayerAbsent }` naming
 //!   world actor spatial query, filters `Den.Perches` (`User`, `PerchDef`, `bEnabled`, `!bDeleteMe`, `!IsOnCooldown`,
-//!   `bCombatPerch`, `BodyTag` in `AnimMap`, `TargetVolumes`, combat `UseHeight`/`UseRadius`, `CanUseExpression`), and
+//!   `bCombatPerch`, `BodyClass.BodyTag` in `AnimMap[*].Key`, `TargetVolumes`, combat `UseHeight`/`UseRadius`, `CanUseExpression`), and
 //!   selects closest 2D or `CrtStream::AiDecision` random.
 
 use std::rc::Rc;
@@ -1100,14 +1100,14 @@ fn n_check_for_perch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             continue;
         }
 
-        // Body-tag check: BodyClass.BodyTag non-None and found in PerchDef.AnimMap[*].BodyTag.
+        // Body-tag check: BodyClass.BodyTag non-None and found in PerchDef.AnimMap[*].Key (cooked PerchAnimData.Key).
         let (_, _, anim_map) = read_array(c.vm, perch_def, "AnimMap", WHAT)?;
         let Some(body_tag) = pawn_body_tag else {
             continue;
         };
         let mut body_tag_matched = false;
         for anim_entry in &anim_map {
-            if struct_obj(c.vm, anim_entry, "BodyTag", WHAT)? == Some(body_tag) {
+            if struct_obj(c.vm, anim_entry, "Key", WHAT)? == Some(body_tag) {
                 body_tag_matched = true;
                 break;
             }
