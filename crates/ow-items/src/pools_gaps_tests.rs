@@ -1152,3 +1152,95 @@ fn initialize_class_drops_is_write_free_on_error() {
     assert!(!pools.class_drops_initialized(), "guard unchanged on error");
     assert!(pools.runtime_entries.is_empty(), "runtime_entries unchanged on error");
 }
+
+/// Pre-Sol audit (#875): `Off::source` must evaluate and validate `PoolProbability` / `AmmoDrops_PerPlayer`
+/// multiplier before drawing `FRand()` so any error/refusal leaves `CrtStream::LootPool` RNG untouched.
+#[test]
+fn source_error_does_not_advance_loot_pool_rng() {
+    let (_dir, _input, pools, reg, data) = build_pkg("audit-rng-clean", |p| {
+        p.add(
+            "Pool.Ammo",
+            IP,
+            vec![
+                ("bAutoReadyItems", V::Bool(false)),
+                ("Quantity", konst(1.0)),
+                items(vec![off_entry(SHIELD, 1.0, Some(true))]),
+            ],
+        );
+        p.add(
+            "List.Ammo",
+            LIST_CLASS,
+            vec![(
+                "ItemPools",
+                V::Array(vec![listed("Pool.Ammo", by_def("GD_Test.AmmoDrops_PerPlayer"))]),
+            )],
+        );
+    });
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::UVHM, 50);
+    let mut world = BalanceModWorld::new(true);
+    let ammo_def = world.const_def("AmmoDrops_PerPlayer", 0.5);
+    world.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, f32::NAN)], true);
+    let mut rng = CrtRand::new(42);
+    let expected = rng.clone();
+    let err = {
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+            .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
+        roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("List.Ammo").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Off).with_listing(Listing::OnDeath),
+            &mut cx,
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(err, ItemError::BadData(_)), "expected BadData, got {err:?}");
+    assert_eq!(rng, expected, "LootPool RNG must not advance on error/refusal");
+}
+
+/// Pre-Sol audit (#875): `add_candidate` skips `NaN` / `±inf`, and `Off::candidates` rejects non-finite entry
+/// weights as `BadData` instead of letting `NaN` poison `single_draw`'s total.
+#[test]
+fn add_candidate_ignores_non_finite_and_candidates_rejects_nan_weight() {
+    let mut list = Vec::new();
+    let c = Candidate::Pool {
+        path: "Pool.A".to_string(),
+        drop: Some(true),
+    };
+    add_candidate(&mut list, c.clone(), f32::NAN);
+    add_candidate(&mut list, c.clone(), f32::INFINITY);
+    add_candidate(&mut list, c.clone(), f32::NEG_INFINITY);
+    assert!(list.is_empty(), "non-finite weights must not enter candidate list");
+
+    let (_dir, _input, pools, reg, data) = build_pkg("audit-nan-weight", |p| {
+        p.add(
+            "Pool.NanWeight",
+            IP,
+            vec![
+                ("Quantity", konst(1.0)),
+                items(vec![off_entry(SHIELD, f32::NAN, Some(true))]),
+            ],
+        );
+    });
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::NORMAL, 8);
+    let mut world = TestWorld::new();
+    let mut rng = CrtRand::new(99);
+    let expected = rng.clone();
+    let err = {
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off);
+        roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("Pool.NanWeight").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Off),
+            &mut cx,
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(err, ItemError::BadData(_)), "expected BadData for NaN weight, got {err:?}");
+    assert_eq!(rng, expected, "RNG untouched when candidates rejects NaN weight");
+}

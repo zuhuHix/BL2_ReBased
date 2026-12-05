@@ -2518,6 +2518,11 @@ impl Off<'_, '_, '_> {
                     .as_str()
                     .unwrap_or("");
                 let mut w = self.init(&probability)?;
+                if !w.is_finite() {
+                    return Err(bad(format!(
+                        "{pool}: nested pool {sub} probability evaluated to non-finite weight {w}"
+                    )));
+                }
                 if uncommon && object_name(def).eq_ignore_ascii_case("Weight_2_Uncommon") {
                     let pt = i32::from(self.cx.balance.playthrough.index());
                     w *= uncommon_chest_multiplier_for(self.cx, pt, stage)?;
@@ -2539,6 +2544,11 @@ impl Off<'_, '_, '_> {
             let probability = probability()?;
             let s = self.entry_stage(pool, stage, variance, window)?;
             let w = self.init(&probability)?;
+            if !w.is_finite() {
+                return Err(bad(format!(
+                    "{pool}: balance {balance} probability evaluated to non-finite weight {w}"
+                )));
+            }
             let Some(record) = self.reg.balance(&balance) else {
                 return Err(bad(format!(
                     "{pool}: {balance} is not a balance the registry holds"
@@ -2555,6 +2565,11 @@ impl Off<'_, '_, '_> {
             let n = found.len() as f32;
             for c in found {
                 let weight = c.weight * w / n;
+                if !weight.is_finite() {
+                    return Err(bad(format!(
+                        "{pool}: balance {balance} candidate weight is non-finite ({weight})"
+                    )));
+                }
                 add_candidate(
                     &mut list,
                     Candidate::Balance {
@@ -2756,6 +2771,7 @@ impl Off<'_, '_, '_> {
                 });
             }
         };
+        let mut cached_ammo_mult: Option<f32> = None;
         for (pool, probability) in self.listed(source)? {
             // bAutoReadyItems: class default true; AddPoolItems keeps true, DropLootOnDeath keeps false.
             let auto_ready = self
@@ -2765,18 +2781,15 @@ impl Off<'_, '_, '_> {
             if auto_ready != want_readied {
                 continue;
             }
-            // Both AddPoolItems and DropLootOnDeath draw FRand() BEFORE evaluating PoolProbability and BEFORE
-            // checking chance > 0.0 (NATIVE_ITEM_POOL_ROLL_GAPS.md section 7, UNVERIFIED).
-            let r = {
-                let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
-                frand_f32(rng)
-            };
             let probability = if matches!(probability, Pv::Null) {
                 // Cooked ItemPoolInfo.PoolProbability struct default: (0.0, None, None, 1.0) (section 9.3).
                 cooked_init_data(0.0)
             } else {
                 probability
             };
+            // Evaluate and validate chance/multiplier before drawing FRand() so any refusal/error leaves the
+            // LootPool RNG stream untouched; on valid inputs FRand() still runs unconditionally before checking
+            // `effective > 0.0` (matching AddPoolItems / DropLootOnDeath bytecode order, section 7).
             let chance = self.init(&probability)?;
             let multiplier = if !want_readied {
                 let def = probability
@@ -2784,7 +2797,14 @@ impl Off<'_, '_, '_> {
                     .as_str()
                     .unwrap_or("");
                 if object_name(def).eq_ignore_ascii_case("AmmoDrops_PerPlayer") {
-                    self.ammo_multiplier(stage)?
+                    match cached_ammo_mult {
+                        Some(m) => m,
+                        None => {
+                            let m = self.ammo_multiplier(stage)?;
+                            cached_ammo_mult = Some(m);
+                            m
+                        }
+                    }
                 } else {
                     1.0
                 }
@@ -2798,6 +2818,10 @@ impl Off<'_, '_, '_> {
                     "{pool}: effective pool probability is non-finite ({effective})"
                 )));
             }
+            let r = {
+                let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
+                frand_f32(rng)
+            };
             if effective > 0.0 && r <= effective {
                 self.pool(&pool, stage, variance, Some(true), &[], &mut drops)?;
             }
@@ -2809,7 +2833,7 @@ impl Off<'_, '_, '_> {
 /// Adds a candidate to a pool's list: one at or below the 1e-8 floor is left out, and one identical to an earlier
 /// candidate replaces that candidate's weight in place.
 fn add_candidate(list: &mut Vec<(Candidate, f32)>, c: Candidate, w: f32) {
-    if f64::from(w) <= MIN_WEIGHT {
+    if !w.is_finite() || !(f64::from(w) > MIN_WEIGHT) {
         return;
     }
     match list.iter_mut().find(|(d, _)| d.same(&c)) {
