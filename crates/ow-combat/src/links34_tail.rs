@@ -794,29 +794,25 @@ pub fn notify_killed_enemy_named(vm: &mut Vm, controller: ObjRef, enemy_name: &s
         rows
     };
 
-    // Stage 1 preflight: resolve SkillManager, PlayerClass, PlayerSkillTree, and active-skill status.
-    let wi_class = vm.space.heap.get(world_info)?.class;
-    let skill_manager = if vm.space.prop(wi_class, "Game").is_some()
-        && let Some(game) = scalar_object(vm, world_info, "Game", WHAT)?
-    {
-        if is_a(vm, game, "WillowGame.WillowGameInfo")?
+    // Stage 1 preflight: read controller's PlayerClass / PlayerSkillTree first, and resolve
+    // WorldInfo.Game.GlobalSkillManager only when Stage 1 can run (residency checked only on dereference).
+    let player_class = scalar_object(vm, controller, "PlayerClass", WHAT)?;
+    let player_skill_tree = scalar_object(vm, controller, "PlayerSkillTree", WHAT)?;
+    let skill_manager = if player_class.is_some() && player_skill_tree.is_some() {
+        let wi_class = vm.space.heap.get(world_info)?.class;
+        if vm.space.prop(wi_class, "Game").is_some()
+            && let Some(game) = scalar_object(vm, world_info, "Game", WHAT)?
+            && is_a(vm, game, "WillowGame.WillowGameInfo")?
             && vm.space.prop(vm.space.heap.get(game)?.class, "GlobalSkillManager").is_some()
         {
             resident(vm, game)?;
-            if let Some(mgr) = scalar_object(vm, game, "GlobalSkillManager", WHAT)? {
-                resident(vm, mgr)?;
-                Some(mgr)
-            } else {
-                None
-            }
+            scalar_object(vm, game, "GlobalSkillManager", WHAT)?
         } else {
             None
         }
     } else {
         None
     };
-    let player_class = scalar_object(vm, controller, "PlayerClass", WHAT)?;
-    let player_skill_tree = scalar_object(vm, controller, "PlayerSkillTree", WHAT)?;
 
     // Snapshot counters BEFORE resolve_action_skill (which may load class code or call script) and all heap commits so
     // any NotYet returned after a write/load carries "stopped after partial writes: " once.
@@ -825,30 +821,31 @@ pub fn notify_killed_enemy_named(vm: &mut Vm, controller: ObjRef, enemy_name: &s
         let mut stage1_new_total: Option<i32> = None;
         let mut achievements_to_unlock: Vec<u8> = Vec::new();
         if let (Some(mgr), Some(p_cls), Some(p_tree)) = (skill_manager, player_class, player_skill_tree) {
-            resident(vm, p_cls)?;
             resident(vm, p_tree)?;
-            if let Some(action_skill) = resolve_action_skill(vm, p_tree, WHAT)?
-                && skill_manager_is_active(vm, mgr, controller, action_skill, WHAT)?
-            {
-                let prev_total = stat_storage.get_int(vm, STAT_ACTION_SKILL_KILLS, WHAT)?;
-                let new_total = prev_total.wrapping_add(1);
-                stage1_new_total = Some(new_total);
-                let char_name = match scalar_object(vm, p_cls, "CharacterNameId", WHAT)? {
-                    Some(cid) => {
-                        resident(vm, cid)?;
-                        scalar_str(vm, cid, "CharacterName", WHAT)?
-                    }
-                    None => String::new(),
-                };
-                for row in &ach_rows {
-                    if row.achievement != 0
-                        && row.unlock_type == AUT_ACTION_SKILL_KILL
-                        && !row.string_data.is_empty()
-                        && row.string_data.eq_ignore_ascii_case(&char_name)
-                        && row.int_data >= 1
-                        && new_total >= row.int_data
-                    {
-                        achievements_to_unlock.push(row.achievement);
+            if let Some(action_skill) = resolve_action_skill(vm, p_tree, WHAT)? {
+                resident(vm, mgr)?;
+                if skill_manager_is_active(vm, mgr, controller, action_skill, WHAT)? {
+                    let prev_total = stat_storage.get_int(vm, STAT_ACTION_SKILL_KILLS, WHAT)?;
+                    let new_total = prev_total.wrapping_add(1);
+                    stage1_new_total = Some(new_total);
+                    resident(vm, p_cls)?;
+                    let char_name = match scalar_object(vm, p_cls, "CharacterNameId", WHAT)? {
+                        Some(cid) => {
+                            resident(vm, cid)?;
+                            scalar_str(vm, cid, "CharacterName", WHAT)?
+                        }
+                        None => String::new(),
+                    };
+                    for row in &ach_rows {
+                        if row.achievement != 0
+                            && row.unlock_type == AUT_ACTION_SKILL_KILL
+                            && !row.string_data.is_empty()
+                            && row.string_data.eq_ignore_ascii_case(&char_name)
+                            && row.int_data >= 1
+                            && new_total >= row.int_data
+                        {
+                            achievements_to_unlock.push(row.achievement);
+                        }
                     }
                 }
             }

@@ -652,3 +652,42 @@ fn parse_c_atoi_clamps_overflowing_negative_and_positive_strings() {
     assert_eq!(parse_c_atoi("  -2147483649xyz"), i32::MIN);
     assert_eq!(parse_c_atoi("  +2147483648xyz"), i32::MAX);
 }
+
+/// Pre-Sol audit (#878): `NotifyKilledEnemy` checks residency on Stage 1 objects (`WorldInfo.Game`,
+/// `GlobalSkillManager`, `PlayerClass`) only when Stage 1 actually dereferences them.
+#[test]
+fn notify_killed_enemy_defers_stage1_residency_to_dereference() {
+    let mut x = fx();
+    let globals = x.world(Some(0), true).unwrap();
+    let info = x.make("Engine.WorldInfo");
+    let lazy_game = x.lazy("WillowGame.WillowGameInfo");
+    x.set(info, "Game", Value::Object(Some(lazy_game)));
+    x.set(info, "TimeSeconds", Value::Float(10.0));
+
+    let definition = x.make("WillowGame.GlobalsDefinition");
+    x.set(definition, "MaxTimeBetweenSpreeKills", Value::Float(5.0));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(definition)));
+
+    let controller = x.make("WillowGame.WillowPlayerController");
+    let stats = x.make("WillowGame.WillowBaseStats");
+    x.set(controller, "WorldInfo", Value::Object(Some(info)));
+    x.set(controller, "PlayerStats", Value::Object(Some(stats)));
+    // PlayerClass & PlayerSkillTree are None: WorldInfo.Game is never dereferenced.
+    notify_killed_enemy_named(&mut x.vm, controller, "Skag").unwrap();
+    assert_eq!(x.get(controller, "CurrKillingSpree"), Value::Int(1));
+
+    // Resident Game + SkillManager with no active skills, and slotless PlayerClass: PlayerClass is never dereferenced.
+    let game = x.make("WillowGame.WillowGameInfo");
+    let skill_mgr = x.make("WillowGame.SkillEffectManager");
+    x.set(game, "GlobalSkillManager", Value::Object(Some(skill_mgr)));
+    x.set(info, "Game", Value::Object(Some(game)));
+    let tree = x.make("WillowGame.PlayerSkillTree");
+    let action_def = x.make("Core.Object");
+    x.set(tree, "ActionSkill", Value::Object(Some(action_def)));
+    let lazy_player_class = x.lazy("WillowGame.PlayerClassDefinition");
+    x.set(controller, "PlayerClass", Value::Object(Some(lazy_player_class)));
+    x.set(controller, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(info, "TimeSeconds", Value::Float(11.0));
+    notify_killed_enemy_named(&mut x.vm, controller, "Skag").unwrap();
+    assert_eq!(x.get(controller, "CurrKillingSpree"), Value::Int(2));
+}

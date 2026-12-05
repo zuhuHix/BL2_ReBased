@@ -19,7 +19,7 @@
 //!   with a `Mesh`, an `AIPawnBalanceDefinition` in `BalanceDefinitionState.BalanceDefinition` and the index in range,
 //!   that entry's `MeshMaterial`: None does nothing; set is a pure rendering mutation (`WillowEffectCoordinator` +
 //!   `MeshComponent.SetMaterial`), so under [`crate::bleed_natives::HeadlessPresentation`] it emits
-//!   [`UPDATE_MATERIAL_HEADLESS_LINE`] and returns `Ok(())`, and without it refuses with typed `NotPorted`. Any gate
+//!   [`UPDATE_MATERIAL_HEADLESS_LINE`] and returns `Ok(())`, and without it refuses with typed `LayerAbsent`. Any gate
 //!   that fails does nothing.
 //! - **`WillowGameInfo.GetCombatMusicManager()`** (section 5; extended by section 2.3): the field when set. When None:
 //!   the preflight (the `WillowGame.CombatMusicManager` class in the class table, else [`MANAGER_CLASS`]; the world's
@@ -566,9 +566,15 @@ fn caused_by_world_read_only(vm: &Vm, class: ClassId, what: &str) -> Result<bool
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
+        if vm.space.prop(c, "bCausedByWorld").is_none() {
+            break;
+        }
         if let Some(default) = built_default(vm, c) {
             let sup_p = damage_caused_by_world_prop(vm, c, what)?;
             return Ok(matches!(vm.space.read(default, PropAddr::scalar(sup_p))?, Value::Bool(true)));
+        }
+        if vm.defs.code().key_of(c).is_some() {
+            return Err(NotYet::not_read(DAMAGE_DEFAULT, RECORD).into());
         }
         cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
     }
@@ -595,7 +601,33 @@ fn caused_by_world_materialize(vm: &mut Vm, class: ClassId, what: &str) -> Resul
         let default = r?;
         return Ok(matches!(vm.space.read(default, PropAddr::scalar(p))?, Value::Bool(true)));
     }
-    caused_by_world_read_only(vm, class, what)
+    let mut cursor = vm.space.classes.get_layout(class).and_then(|l| l.super_class());
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        if vm.space.prop(c, "bCausedByWorld").is_none() {
+            break;
+        }
+        if let Some(default) = built_default(vm, c) {
+            let sup_p = damage_caused_by_world_prop(vm, c, what)?;
+            return Ok(matches!(vm.space.read(default, PropAddr::scalar(sup_p))?, Value::Bool(true)));
+        }
+        if vm.defs.code().key_of(c).is_some() {
+            let sup_p = damage_caused_by_world_prop(vm, c, what)?;
+            let cls_path = vm
+                .space
+                .classes
+                .get_layout(c)
+                .map(|l| l.path().to_string())
+                .ok_or_else(|| bad(what, "damage type superclass has no layout"))?;
+            let r = vm.defs.class_default(&mut vm.space, &cls_path);
+            vm.log.extend(vm.defs.take_log());
+            let default = r?;
+            return Ok(matches!(vm.space.read(default, PropAddr::scalar(sup_p))?, Value::Bool(true)));
+        }
+        cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+    }
+    Ok(false)
 }
 
 /// Whether `PlayerDamagedByEnemy` reaches the threat model (`true`), or a gate stops it (`false`). Reads only.
@@ -724,31 +756,23 @@ pub fn calculate_threat(
     }
     // 2. Player IBalancedActor candidate: WillowPlayerPawn, else Engine.Vehicle (GetAVehicle).
     let player_level = match player {
-        Some(p) => {
-            resident(vm, p)?;
-            if is_a(vm, p, "WillowGame.WillowPlayerPawn")? || is_a(vm, p, "Engine.Vehicle")? {
-                balanced_exp_level(vm, p, what)?
-            } else {
-                None
-            }
+        Some(p) if is_a(vm, p, "WillowGame.WillowPlayerPawn")? || is_a(vm, p, "Engine.Vehicle")? => {
+            balanced_exp_level(vm, p, what)?
         }
-        None => None,
+        _ => None,
     };
     // 3. Enemy IBalancedActor candidate: Controller.Pawn as WillowPawn, else Vehicle.Driver as WillowPawn.
     let enemy_level = match enemy {
-        Some(e) => {
+        Some(e) if is_a(vm, e, "Engine.Controller")? => {
             resident(vm, e)?;
-            if is_a(vm, e, "Engine.Controller")?
-                && let Some(pawn) = scalar_object(vm, e, "Pawn", what)?
-            {
-                resident(vm, pawn)?;
+            if let Some(pawn) = scalar_object(vm, e, "Pawn", what)? {
                 if is_a(vm, pawn, "WillowGame.WillowPawn")? {
                     balanced_exp_level(vm, pawn, what)?
-                } else if is_a(vm, pawn, "Engine.Vehicle")?
-                    && let Some(driver) = scalar_object(vm, pawn, "Driver", what)?
-                {
-                    resident(vm, driver)?;
-                    if is_a(vm, driver, "WillowGame.WillowPawn")? {
+                } else if is_a(vm, pawn, "Engine.Vehicle")? {
+                    resident(vm, pawn)?;
+                    if let Some(driver) = scalar_object(vm, pawn, "Driver", what)?
+                        && is_a(vm, driver, "WillowGame.WillowPawn")?
+                    {
                         balanced_exp_level(vm, driver, what)?
                     } else {
                         None
@@ -760,7 +784,7 @@ pub fn calculate_threat(
                 None
             }
         }
-        None => None,
+        _ => None,
     };
     // 4-5. Level-difference multiplier when both balanced actors resolve.
     if let (Some(p_lvl), Some(e_lvl)) = (player_level, enemy_level) {

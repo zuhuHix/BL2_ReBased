@@ -844,3 +844,50 @@ fn calculate_threat_rejects_scaled_division_overflow_write_free() {
     }
     assert_eq!(x.marks(), before, "scaled overflow refusal must be write-free");
 }
+
+/// Pre-Sol audit (#878): `calculate_threat` checks class ancestry before residency so unloaded stand-ins that are not
+/// dereferenced (non-player/non-vehicle player, non-controller enemy, non-WillowPawn/non-vehicle pawn, non-WillowPawn
+/// driver) do not trigger spurious `NotRead`.
+#[test]
+fn calculate_threat_checks_ancestry_before_residency() {
+    let mut x = fx();
+    let params = x.make("WillowGame.CombatMusicParameters");
+    let lazy_non_player = x.lazy("WillowGame.WillowAIPawn");
+    let lazy_non_controller = x.lazy("WillowGame.WillowAIPawn");
+    assert_eq!(calculate_threat(&x.vm, params, Some(lazy_non_player), Some(lazy_non_controller), 12.0, "test").unwrap(), 12.0);
+
+    // Resident controller holding a slotless non-WillowPawn/non-Vehicle pawn: pawn is never dereferenced.
+    let ctrl = x.make("Engine.Controller");
+    let lazy_plain_pawn = x.lazy("Engine.Pawn");
+    x.set(ctrl, "Pawn", Value::Object(Some(lazy_plain_pawn)));
+    assert_eq!(calculate_threat(&x.vm, params, Some(lazy_non_player), Some(ctrl), 12.0, "test").unwrap(), 12.0);
+
+    // Resident vehicle holding a slotless non-WillowPawn driver: driver is never dereferenced.
+    let veh = x.make("Engine.Vehicle");
+    x.set(veh, "Driver", Value::Object(Some(lazy_plain_pawn)));
+    x.set(ctrl, "Pawn", Value::Object(Some(veh)));
+    assert_eq!(calculate_threat(&x.vm, params, Some(lazy_non_player), Some(ctrl), 12.0, "test").unwrap(), 12.0);
+}
+
+/// Pre-Sol audit (#878): `caused_by_world_read_only` / `damage_gates` stops walking superclasses once a superclass no
+/// longer declares `bCausedByWorld`, instead of erroring when `Core.Object` has a built CDO.
+#[test]
+fn damage_gates_stops_superclass_cdo_walk_above_damage_type() {
+    let mut x = fx();
+    let obj_cls = x.class("Core.Object");
+    let _obj_cdo = x.vm.space.alloc(obj_cls, "Default__Object", None, Origin::Default { class: obj_cls }).unwrap();
+    assert!(built_default(&x.vm, obj_cls).is_some());
+
+    let dmg_cls = x.class("Engine.DamageType");
+    let sub_dmg_cls = x.vm.space.classes.define("Test.SyntheticSubDamageType", Some(dmg_cls), vec![]).unwrap();
+    assert!(built_default(&x.vm, dmg_cls).is_none());
+    assert!(built_default(&x.vm, sub_dmg_cls).is_none());
+
+    let params = x.make("WillowGame.CombatMusicParameters");
+    x.set(params, "EnemyDamagesPlayerWeight", Value::Float(10.0));
+    let mgr = x.make("WillowGame.CombatMusicManager");
+    x.set(mgr, "CombatMusicParams", Value::Object(Some(params)));
+    let enemy = x.make("Core.Object");
+
+    assert!(damage_gates(&x.vm, mgr, Some(enemy), Some(sub_dmg_cls)).unwrap());
+}
