@@ -1329,11 +1329,8 @@ fn plan_perch_drop(
                 RECORD_POOL_PERCH_CLOSURES,
             )
         })?;
-    let wi_slotless = space
-        .heap
-        .get(world_info)
-        .ok()
-        .is_some_and(|wi| wi.slots.is_empty() && space.classes.get_layout(wi.class).is_some_and(|l| l.slot_count() > 0));
+    let wi = space.heap.get(world_info)?;
+    let wi_slotless = wi.slots.is_empty() && space.classes.get_layout(wi.class).is_some_and(|l| l.slot_count() > 0);
     if vm.defs.is_unloaded(space, world_info) || vm.defs.is_failed(space, world_info) || wi_slotless {
         return Err(NotYet::not_read(
             format!("{WHAT}: WorldInfo is not resident (a load is a write)"),

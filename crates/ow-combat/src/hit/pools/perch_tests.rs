@@ -708,4 +708,22 @@ mod d3_tests {
             other => panic!("expected LayerAbsent, got {other:?}"),
         }
     }
+
+    #[test]
+    fn d3_stale_world_info_propagates_heap_error_with_zero_writes() {
+        let mut x = D3Fx::new(ParityMode::Off);
+        enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
+        let (pawn, def) = x.setup_perched("WillowGame.WillowAIPawn", true, true, 5, 0);
+        let wi = x.world.actors().borrow().world_info().unwrap();
+        x.world.vm.space.free(wi).unwrap();
+        let before_writes = x.world.vm.space.heap.committed_writes();
+        let err = drop_combat_perch(&mut x.world.vm, pawn).unwrap_err();
+        assert!(
+            matches!(err, VmError::Heap(ow_object::heap::HeapError::Stale(o)) if o == wi),
+            "expected HeapError::Stale for freed WorldInfo, got {err:?}"
+        );
+        assert_eq!(x.world.vm.space.heap.committed_writes(), before_writes, "zero writes on stale WorldInfo");
+        assert_eq!(x.get(pawn, "bPerchAttached"), Value::Bool(true));
+        assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(Some(def)));
+    }
 }
