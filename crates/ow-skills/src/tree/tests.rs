@@ -870,15 +870,36 @@ fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
     let rtree = vm.instantiate(reflected_cls, "ReflectedTree").unwrap();
     let p_skills = vm.space.prop(reflected_cls, "Skills").unwrap();
     let p_idx = vm.space.prop(reflected_cls, "FirstSkillTypeIndex").unwrap();
-    // Empty Skills + default FirstSkillTypeIndex[1] == 0 -> None.
+    // Empty Skills + default FirstSkillTypeIndex[1] == 0 -> null SkillDefinition object reference.
     assert_eq!(vm.call(get_action, Some(rtree), vec![]).unwrap().ret, Value::Object(None));
-    // Non-empty Skills + out-of-bounds index (-1) -> None; in-bounds index (0) -> Skills[0].Definition.
+    // Non-empty Skills + out-of-bounds index (-1) -> null SkillDefinition object reference; in-bounds index (0) -> Skills[0].Definition.
     let entry = Value::structure(skill_data_st, vec![Value::Object(Some(t.action))]);
     vm.space.write(rtree, PropAddr::scalar(p_skills), Value::array(vec![entry])).unwrap();
     vm.space.write(rtree, PropAddr::element(p_idx, 1), Value::Int(-1)).unwrap();
     assert_eq!(vm.call(get_action, Some(rtree), vec![]).unwrap().ret, Value::Object(None));
     vm.space.write(rtree, PropAddr::element(p_idx, 1), Value::Int(0)).unwrap();
     assert_eq!(vm.call(get_action, Some(rtree), vec![]).unwrap().ret, Value::Object(Some(t.action)));
+
+    // NATIVE_L3_L5_TAIL.md §3 & §7.1: `AllSkills` starts at slot 0 with NO `FirstSkillTypeIndex` lookup or
+    // validation — succeeds on a synthetic tree declaring empty `Skills` without `FirstSkillTypeIndex`.
+    let skills_only_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.ToySkillsOnlyTree",
+            Some(class),
+            vec![PropertyDecl::new(
+                vm.space.names.intern("Skills"),
+                PropKind::Array(Box::new(PropKind::Struct(skill_data_st))),
+            )],
+        )
+        .unwrap();
+    let skills_only = vm.instantiate(skills_only_cls, "SkillsOnlyTree").unwrap();
+    let it_all = vm.iterator_for(all_skills).unwrap();
+    let mut c_only = NativeCall::new(&mut vm, all_skills, Some(skills_only), vec![Arg::new(Value::None, true, true)]);
+    let res_only = it_all(&mut c_only).unwrap();
+    assert_eq!(res_only.out_param, 0);
+    assert!(res_only.items.is_empty());
 }
 
 /// PR #881 r1 finding 6 + #889 (`NATIVE_L3_L5_TAIL.md` §3): `PlayerSkillTree.AllSkillsOfType(byte, out SkillDefinition)`

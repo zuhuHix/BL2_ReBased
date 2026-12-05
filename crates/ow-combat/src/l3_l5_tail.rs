@@ -459,11 +459,8 @@ fn enemy_target_changed(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             new_entries.push(Value::Struct(Rc::new(updated)));
         } else {
             // ModifyThreat(-entry.InitialThreat); entry is removed AFTER ModifyThreat, so TargetedPlayerStates is
-            // non-empty during ModifyThreat (RequiredThreatValueIfTargeted clamp applies).
-            require_resident(c.vm, params, "CombatMusicParams", WHAT)?;
-            let (_, highest_allowed) = read_float(c.vm, params, "HighestThreatAllowed", WHAT)?;
-            let (_, required_if_targeted) = read_float(c.vm, params, "RequiredThreatValueIfTargeted", WHAT)?;
-
+            // non-empty during ModifyThreat (RequiredThreatValueIfTargeted clamp applies). CombatMusicParams is only
+            // dereferenced when the moratorium/enable gate is open; independent zero-floor cleanup runs either way.
             let (p_current, old_threat) = read_float(c.vm, me, "CurrentThreatValue", WHAT)?;
             let (p_time_new, mut time_of_new) = read_float(c.vm, me, "TimeOfNewCombatAction", WHAT)?;
             let (p_update_delta, mut update_delta) = read_float(c.vm, me, "UpdateThreatDelta", WHAT)?;
@@ -481,6 +478,9 @@ fn enemy_target_changed(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 return Err(bad(WHAT, "TimeSeconds - LastTimeMusicTimedOut is non-finite"));
             }
             if (delta < 0.0 || enabled) && elapsed > max_moratorium {
+                require_resident(c.vm, params, "CombatMusicParams", WHAT)?;
+                let (_, highest_allowed) = read_float(c.vm, params, "HighestThreatAllowed", WHAT)?;
+                let (_, required_if_targeted) = read_float(c.vm, params, "RequiredThreatValueIfTargeted", WHAT)?;
                 let mut cand = (threat + delta).min(highest_allowed);
                 // TargetedPlayerStates is still non-empty here because the entry is removed after ModifyThreat.
                 cand = cand.max(required_if_targeted);

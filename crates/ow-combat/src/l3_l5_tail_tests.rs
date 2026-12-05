@@ -476,7 +476,7 @@ fn combat_music_enemy_target_changed_full_lifecycle() {
     assert_eq!(f.get(mgr, "CurrentThreatValue"), Value::Float(0.0));
     assert_eq!(f.get(mgr, "TimeOfNewCombatAction"), Value::Float(0.0));
 
-    // 7. Unloaded CombatMusicParams -> NotRead with 0 writes.
+    // 7. Unloaded CombatMusicParams -> NotRead with 0 writes when gate is open and match is removed.
     f.vm.space.heap.get_mut(params).unwrap().slots.clear();
     f.set(
         mgr,
@@ -490,6 +490,117 @@ fn combat_music_enemy_target_changed_full_lifecycle() {
         .unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(f.vm.space.heap.committed_writes(), w_pre);
+}
+
+/// NATIVE_L3_L5_TAIL.md §§2 & 7.1: conditional residency (never refuses unloaded objects on paths that do not
+/// dereference them), `Enemy.AIComponent == None` retention, `None`-`Enemy` entries after a match untouched, and
+/// moratorium-gate-closed zero-floor cleanup with an unloaded `CombatMusicParams`.
+#[test]
+fn combat_music_enemy_target_changed_conditional_residency_and_moratorium() {
+    let mut f = Fixture::new(ParityMode::Off);
+    let obj = PropKind::Object { class: f.object };
+    let fn_etc = f.declare(
+        f.cm_mgr_cls,
+        ENEMY_TARGET_CHANGED,
+        vec![("Enemy", obj, 0), ("bForceRemove", PropKind::Bool, PropertyDecl::OPTIONAL)],
+        None,
+    );
+    register(&mut f.vm).unwrap();
+
+    let world = f.vm.instantiate(f.world_cls, "WorldInfo_Cond").unwrap();
+    f.set(world, "TimeSeconds", Value::Float(10.0));
+    let unloaded_params = f.vm.instantiate(f.cm_params_cls, "UnloadedParams").unwrap();
+    f.vm.space.heap.get_mut(unloaded_params).unwrap().slots.clear();
+    let unloaded_enemy = f.vm.instantiate(f.mind_cls, "UnloadedEnemy").unwrap();
+    f.vm.space.heap.get_mut(unloaded_enemy).unwrap().slots.clear();
+    let mgr = f.vm.instantiate(f.cm_mgr_cls, "CMMgr_Cond").unwrap();
+    f.set(mgr, "WorldInfo", Value::Object(Some(world)));
+    f.set(mgr, "CombatMusicParams", Value::Object(Some(unloaded_params)));
+    let player = f.vm.instantiate(f.player_pawn_cls, "Maya_Cond").unwrap();
+
+    // 1. Empty TargetedPlayerStates with unloaded CombatMusicParams & unloaded Enemy -> clean no-op, 0 writes.
+    let w0 = f.vm.space.heap.committed_writes();
+    f.vm.call(fn_etc, Some(mgr), vec![Value::Object(Some(unloaded_enemy))]).unwrap();
+    assert_eq!(f.vm.space.heap.committed_writes(), w0);
+
+    // 2. Enemy.AIComponent == None -> retained cleanly (no refusal even with unloaded CombatMusicParams),
+    //    entries AFTER the first match (including a stale None-Enemy entry) remain untouched, threat fields unchanged.
+    let mind_no_ai = f.vm.instantiate(f.mind_cls, "MindNoAI").unwrap();
+    f.set(mgr, "CurrentThreatValue", Value::Float(22.0));
+    f.set(mgr, "TimeOfNewCombatAction", Value::Float(7.0));
+    f.set(mgr, "UpdateThreatDelta", Value::Float(3.0));
+    f.set(
+        mgr,
+        "TargetedPlayerStates",
+        Value::Array(Rc::new(vec![
+            f.targeted_entry(None, Some(player), 4.0, 0.0),
+            f.targeted_entry(Some(mind_no_ai), Some(player), 10.0, 0.0),
+            f.targeted_entry(None, Some(player), 6.0, 0.0),
+        ])),
+    );
+    f.vm.call(fn_etc, Some(mgr), vec![Value::Object(Some(mind_no_ai)), Value::Bool(false)])
+        .unwrap();
+    let Value::Array(after_no_ai) = f.get(mgr, "TargetedPlayerStates") else { panic!() };
+    assert_eq!(after_no_ai.len(), 2, "only stale entry before match pruned; trailing None entry kept");
+    assert_eq!(after_no_ai[0], f.targeted_entry(Some(mind_no_ai), None, 10.0, 10.0));
+    assert_eq!(after_no_ai[1], f.targeted_entry(None, Some(player), 6.0, 0.0));
+    assert_eq!(f.get(mgr, "CurrentThreatValue"), Value::Float(22.0));
+    assert_eq!(f.get(mgr, "TimeOfNewCombatAction"), Value::Float(7.0));
+    assert_eq!(f.get(mgr, "UpdateThreatDelta"), Value::Float(3.0));
+
+    // 3. Moratorium gate closed (`TimeSeconds - LastTimeMusicTimedOut == 5.0 <= MaxDurationOfThisMoratorium == 5.0`)
+    //    with `CurrentThreatValue <= 0.0` (-2.5) and unloaded CombatMusicParams: skips candidate calculation without
+    //    refusing on CombatMusicParams, still runs zero-floor cleanup (`CurrentThreatValue := 0.0`,
+    //    `TimeOfNewCombatAction := 0.0`), and removes the matched entry.
+    f.set(mgr, "CurrentThreatValue", Value::Float(-2.5));
+    f.set(mgr, "TimeOfNewCombatAction", Value::Float(9.0));
+    f.set(mgr, "UpdateThreatDelta", Value::Float(1.0));
+    f.set(mgr, "bCombatMusicManagerEnabled", Value::Bool(true));
+    f.set(mgr, "LastTimeMusicTimedOut", Value::Float(5.0));
+    f.set(mgr, "MaxDurationOfThisMoratorium", Value::Float(5.0));
+    f.set(
+        mgr,
+        "TargetedPlayerStates",
+        Value::Array(Rc::new(vec![f.targeted_entry(Some(mind_no_ai), Some(player), 10.0, 0.0)])),
+    );
+    f.vm.call(fn_etc, Some(mgr), vec![Value::Object(Some(mind_no_ai)), Value::Bool(true)])
+        .unwrap();
+    assert_eq!(f.get(mgr, "CurrentThreatValue"), Value::Float(0.0));
+    assert_eq!(f.get(mgr, "TimeOfNewCombatAction"), Value::Float(0.0));
+    assert_eq!(f.get(mgr, "UpdateThreatDelta"), Value::Float(3.5));
+    let Value::Array(after_closed) = f.get(mgr, "TargetedPlayerStates") else { panic!() };
+    assert!(after_closed.is_empty());
+
+    // 4. Conditional NotRead checks (0 writes): unloaded Enemy on match with !bForceRemove, and unloaded non-None
+    //    Enemy.AIComponent on match with !bForceRemove & !Dead.
+    f.set(
+        mgr,
+        "TargetedPlayerStates",
+        Value::Array(Rc::new(vec![f.targeted_entry(Some(unloaded_enemy), Some(player), 5.0, 0.0)])),
+    );
+    let w_pre1 = f.vm.space.heap.committed_writes();
+    let err1 = f
+        .vm
+        .call(fn_etc, Some(mgr), vec![Value::Object(Some(unloaded_enemy)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err1, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err1:?}");
+    assert_eq!(f.vm.space.heap.committed_writes(), w_pre1);
+
+    let unloaded_ai = f.vm.instantiate(f.ai_comp_cls, "UnloadedAI").unwrap();
+    f.vm.space.heap.get_mut(unloaded_ai).unwrap().slots.clear();
+    f.set(mind_no_ai, "AIComponent", Value::Object(Some(unloaded_ai)));
+    f.set(
+        mgr,
+        "TargetedPlayerStates",
+        Value::Array(Rc::new(vec![f.targeted_entry(Some(mind_no_ai), Some(player), 5.0, 0.0)])),
+    );
+    let w_pre2 = f.vm.space.heap.committed_writes();
+    let err2 = f
+        .vm
+        .call(fn_etc, Some(mgr), vec![Value::Object(Some(mind_no_ai)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err2, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err2:?}");
+    assert_eq!(f.vm.space.heap.committed_writes(), w_pre2);
 }
 
 #[test]
