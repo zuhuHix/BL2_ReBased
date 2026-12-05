@@ -887,3 +887,88 @@ fn non_finite_floats_are_script_errors_and_reference_mode_remains_unchanged() {
         Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
     ));
 }
+
+/// Fleet hardening: forward-declared (undefined) struct parameters on `ApplyBehavior` (param 1 or param 4)
+/// return `VmError::Script` write-free instead of panicking inside `ClassTable::zero_value`.
+#[test]
+fn run_behaviors_for_impact_rejects_undefined_apply_behavior_struct_params_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = ShotFx::new(ParityMode::Off);
+    let bbase_cls = x.vm.find_class("Engine.BehaviorBase").unwrap();
+    let obj_cls = x.vm.find_class("Engine.Object").unwrap();
+    let forward_sid = x
+        .vm
+        .space
+        .classes
+        .declare_struct("Toy.ForwardApplyBehaviorStruct")
+        .unwrap();
+    let ok_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Toy.OkApplyBehaviorStruct", None, vec![])
+        .unwrap();
+
+    for (tag, k1, k4) in [
+        ("Param1Forward", PropKind::Struct(forward_sid), PropKind::Struct(ok_sid)),
+        ("Param4Forward", PropKind::Struct(ok_sid), PropKind::Struct(forward_sid)),
+    ] {
+        let beh_cls = x
+            .vm
+            .space
+            .classes
+            .define(&format!("Toy.{tag}Behavior"), Some(bbase_cls), vec![])
+            .unwrap();
+        let mk_p = |vm: &mut Vm, n: &str, k: PropKind| {
+            PropertyDecl::new(vm.space.names.intern(n), k).with_flags(PropertyDecl::PARAM)
+        };
+        let params = vec![
+            mk_p(&mut x.vm, "SelfObject", PropKind::Object { class: obj_cls }),
+            mk_p(&mut x.vm, "Record", k1),
+            mk_p(&mut x.vm, "Instigator", PropKind::Object { class: obj_cls }),
+            mk_p(&mut x.vm, "Other", PropKind::Object { class: obj_cls }),
+            mk_p(&mut x.vm, "EventData", k4),
+        ];
+        let f = x
+            .vm
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ow_core::ObjectPath::parse(&format!("Toy.{tag}Behavior.ApplyBehavior")).unwrap(),
+                    format!("{tag}Behavior.ApplyBehavior"),
+                )
+                .with_owner(beh_cls)
+                .with_params(params),
+            )
+            .unwrap();
+        x.vm.declare_method(beh_cls, "ApplyBehavior", None, f).unwrap();
+        x.vm.register_native_for(f, Rc::new(|_| Ok(Value::None))).unwrap();
+
+        let beh = x.vm.space.alloc(beh_cls, &format!("Beh_{tag}"), None, Origin::Runtime).unwrap();
+        let mode = x.firing_mode_obj(0, None);
+        x.set(mode, "OnAnyImpact", Value::array(vec![Value::Object(Some(beh))]));
+        let player = x.make("WillowGame.WillowPlayerPawn");
+        let plain_actor = x.make("Engine.ToyPlainActor");
+        let w = x.weapon(1, 50.0, 50.0, &[], 1, 10);
+        let impact = ImpactRecord::new(Some(plain_actor), None, None);
+
+        let before = x.counters();
+        let err = run_behaviors_for_impact(
+            &mut x.vm,
+            mode,
+            None,
+            &impact,
+            Some(w),
+            Some(player),
+            Some(plain_actor),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")),
+            "{tag}: expected VmError::Script for undefined struct param, got {err:?}"
+        );
+        assert_eq!(x.counters(), before, "{tag}: zero writes on preflight refusal");
+    }
+}

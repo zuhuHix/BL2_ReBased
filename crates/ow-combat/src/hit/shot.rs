@@ -1379,8 +1379,8 @@ fn preflight_impact_behaviors(
             if apply_params.len() < 5 {
                 return Err(error(format!("{WHAT}: ApplyBehavior has {} parameters, expected 5", apply_params.len())));
             }
-            let record_zero = space.classes.zero_value(&apply_params[1].kind);
-            let event_zero = space.classes.zero_value(&apply_params[4].kind);
+            let record_zero = checked_zero_value(&space.classes, &apply_params[1].kind, "ApplyBehavior param 1", WHAT)?;
+            let event_zero = checked_zero_value(&space.classes, &apply_params[4].kind, "ApplyBehavior param 4", WHAT)?;
             vm.check_call(
                 apply_fn,
                 vec![
@@ -1400,6 +1400,33 @@ fn preflight_impact_behaviors(
         params_layout,
         batches,
     }))
+}
+
+fn check_struct_defined(
+    classes: &ow_object::layout::ClassTable,
+    sid: ow_object::ids::StructId,
+) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn checked_zero_value(
+    classes: &ow_object::layout::ClassTable,
+    kind: &PropKind,
+    label: &str,
+    what: &str,
+) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined(classes, *sid).map_err(|e| error(format!("{what}: {label}: {e}")))?;
+    }
+    Ok(classes.zero_value(kind))
 }
 
 /// `FiringModeDefinition.RunBehaviorsForImpact(idx, Impact, ...)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.2, Off only,
