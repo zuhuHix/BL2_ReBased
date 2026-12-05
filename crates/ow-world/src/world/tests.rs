@@ -4989,7 +4989,7 @@ mod link6 {
             crate::actors::set_owner(&mut x.w.vm, child, Some(owner)).unwrap();
             *base_change_calls.borrow_mut() = 0;
 
-            let from = x.notes.borrow().len();
+            x.pawn_lists.borrow_mut().clear();
             assert!(crate::actors::destroy(&mut x.w.vm, child).unwrap());
             assert_eq!(*destroyed_calls.borrow(), 2, "outer + inner Destroyed()");
             assert_eq!(*base_change_calls.borrow(), 1, "BaseChange() ran once");
@@ -4997,9 +4997,9 @@ mod link6 {
             assert_eq!(obj(&x, child, "Owner"), None);
             assert!(attached(&x, base).is_empty());
             assert!(crate::actors::is_destroyed(&x.w.vm.space, child).unwrap());
-            // Owner's LostChild (note 4 / owner clears once) must not fire twice.
-            let lost_child_count = x.notes.borrow()[from..].iter().filter(|&&(o, k)| o == owner && k == 3).count();
-            assert!(lost_child_count <= 1, "no double LostChild: {lost_child_count}");
+            // ListedOwner.LostChild records to `pawn_lists`: must fire exactly once (no double LostChild).
+            let lost_child_count = x.pawn_lists.borrow().iter().filter(|(o, _)| *o == owner).count();
+            assert_eq!(lost_child_count, 1, "LostChild must fire exactly once: {lost_child_count}");
 
             // 2. Finite re-entrant Destroy() inside Destroyed(): exits at post-Attached bDeleteMe gate.
             let mut x2 = fx();
@@ -5026,10 +5026,16 @@ mod link6 {
                     }),
                 )
                 .unwrap();
+            x2.pawn_lists.borrow_mut().clear();
             assert!(crate::actors::destroy(&mut x2.w.vm, a2).unwrap());
             assert_eq!(*d2_calls.borrow(), 2);
             assert!(crate::actors::is_destroyed(&x2.w.vm.space, a2).unwrap());
             assert_eq!(obj(&x2, a2, "Owner"), None);
+            assert_eq!(
+                x2.pawn_lists.borrow().iter().filter(|(o, _)| *o == owner2).count(),
+                1,
+                "LostChild must fire exactly once in finite Destroyed() re-entry"
+            );
 
             // 3. Re-entrant Destroy() inside Owner.LostChild (SetOwner(None) checkpoint; #903 §4 item 3).
             let mut x_lc = fx();
@@ -5107,6 +5113,125 @@ mod link6 {
                 0,
                 "active destroying frames popped cleanly on unwind"
             );
+        });
+    }
+
+    /// Sol r1 findings 1-3 on PR #899:
+    /// 1. Infinite native `Destroyed` callback re-entry hits `max_call_depth` cleanly instead of overflowing stack.
+    /// 2. `BaseChange` adding a live `Touching` pair during unbase triggers partial-writes untouch refusal before `LostChild`.
+    /// 3a. Unloaded stand-in actor passed to `destroy` returns `NotYet::not_read` (unloaded) instead of `SlotMissing`.
+    /// 3b. Earlier unbase callback freeing a later child in `attached_snapshot` is skipped cleanly instead of `HeapError::Stale`.
+    #[test]
+    fn sol_r1_native_reentry_cap_unbase_touching_and_residency_order() {
+        run(|| {
+            // 1. Infinite native Destroyed() re-entry stops at `vm.limits.max_call_depth` without stack overflow.
+            let mut x1 = fx();
+            x1.w.vm.limits.max_call_depth = 12;
+            let a1 = destroyable(&mut x1, "DroppedPickup");
+            let f_d1 = x1.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_d1 = x1.w.vm.function(f_d1).unwrap().native_key.clone().unwrap();
+            x1.w.vm
+                .register_native(
+                    &k_d1,
+                    Rc::new(|c: &mut ow_vm::api::NativeCall<'_>| {
+                        let _ = crate::actors::destroy(c.vm, c.this.unwrap())?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            match crate::actors::destroy(&mut x1.w.vm, a1).unwrap_err() {
+                VmError::Script { message, .. } => assert!(message.contains("call depth limit reached"), "{message}"),
+                other => panic!("expected VmError::Script depth refusal, got {other:?}"),
+            }
+            assert_eq!(x1.w.vm.service::<crate::actors::Actors>().unwrap().borrow().destroying_len(), 0);
+
+            // 2. BaseChange callback adding a reciprocal live Touching pair during unbase refuses with marked NotRead
+            //    BEFORE SetOwner(None) / LostChild runs.
+            let mut x2 = fx();
+            let base = destroyable(&mut x2, "Actor");
+            let owner = destroyable(&mut x2, "ListedOwner");
+            let neighbor = destroyable(&mut x2, "Actor");
+            let child = destroyable(&mut x2, "DroppedPickup");
+            let f_d2 = x2.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_d2 = x2.w.vm.function(f_d2).unwrap().native_key.clone().unwrap();
+            x2.w.vm.register_native(&k_d2, Rc::new(|_| Ok(Value::None))).unwrap();
+            let f_bc2 = x2.w.vm.find_function("Engine.DroppedPickup.BaseChange").unwrap();
+            let k_bc2 = x2.w.vm.function(f_bc2).unwrap().native_key.clone().unwrap();
+            x2.w.vm
+                .register_native(
+                    &k_bc2,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let me = c.this.unwrap();
+                        if crate::actors::object(&c.vm.space, me, "Base")?.is_none() {
+                            set_field(&mut c.vm.space, me, "Touching", Value::array(vec![Value::Object(Some(neighbor))]))?;
+                            set_field(&mut c.vm.space, neighbor, "Touching", Value::array(vec![Value::Object(Some(me))]))?;
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            set_base(&mut x2, child, Some(base)).unwrap();
+            crate::actors::set_owner(&mut x2.w.vm, child, Some(owner)).unwrap();
+            x2.pawn_lists.borrow_mut().clear();
+            match crate::actors::destroy(&mut x2.w.vm, child).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert!(n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX), "{}", n.what);
+                    assert!(n.what.contains("untouch"), "{}", n.what);
+                }
+                other => panic!("expected partial-writes NotRead untouch refusal, got {other:?}"),
+            }
+            assert_eq!(
+                x2.pawn_lists.borrow().iter().filter(|(o, _)| *o == owner).count(),
+                0,
+                "LostChild must not run after post-unbase untouch refusal"
+            );
+            assert_eq!(obj(&x2, child, "Owner"), Some(owner), "Owner stays intact when untouch refuses");
+
+            // 3a. Unloaded stand-in actor passed to `destroy` returns `NotYet::not_read` (unloaded, not SlotMissing).
+            let mut x3 = fx();
+            let actor_cls = x3.class("Actor");
+            let stand_in = x3
+                .w
+                .vm
+                .space
+                .alloc_stand_in(actor_cls, "UnloadedActor", ow_object::heap::Origin::Resource { package: 0, index: 1 })
+                .unwrap();
+            match crate::actors::destroy(&mut x3.w.vm, stand_in).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert!(n.what.contains("unloaded"), "{}", n.what);
+                }
+                other => panic!("expected NotRead(unloaded) for unloaded stand-in, got {other:?}"),
+            }
+
+            // 3b. Earlier unbase callback freeing a later child in `attached_snapshot` is skipped cleanly.
+            let mut x4 = fx();
+            let base4 = destroyable(&mut x4, "Actor");
+            let child_a = destroyable(&mut x4, "DroppedPickup");
+            let child_b = destroyable(&mut x4, "Actor");
+            let f_d4 = x4.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_d4 = x4.w.vm.function(f_d4).unwrap().native_key.clone().unwrap();
+            x4.w.vm.register_native(&k_d4, Rc::new(|_| Ok(Value::None))).unwrap();
+            let f_bc4 = x4.w.vm.find_function("Engine.DroppedPickup.BaseChange").unwrap();
+            let k_bc4 = x4.w.vm.function(f_bc4).unwrap().native_key.clone().unwrap();
+            x4.w.vm
+                .register_native(
+                    &k_bc4,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let me = c.this.unwrap();
+                        if crate::actors::object(&c.vm.space, me, "Base")?.is_none() && c.vm.space.heap.contains(child_b) {
+                            c.vm.space.free(child_b)?;
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            set_base(&mut x4, child_a, Some(base4)).unwrap();
+            set_base(&mut x4, child_b, Some(base4)).unwrap();
+            assert!(crate::actors::destroy(&mut x4.w.vm, base4).unwrap());
+            assert!(crate::actors::is_destroyed(&x4.w.vm.space, base4).unwrap());
+            assert!(!x4.w.vm.space.heap.contains(child_b));
         });
     }
 

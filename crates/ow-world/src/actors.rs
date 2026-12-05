@@ -1433,6 +1433,10 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             let attached_snapshot: Vec<ObjRef> =
                 objects(&vm.space, actor, "Attached")?.into_iter().flatten().collect();
             for child in attached_snapshot {
+                // Skip children already freed or heap-destroyed by an earlier callback before checking residency.
+                if !vm.space.heap.contains(child) || vm.space.heap.get(child)?.destroyed {
+                    continue;
+                }
                 crate::world::set_base::resident(vm, child)?;
                 if !is_destroyed(&vm.space, child)? && object(&vm.space, child, "Base")? == Some(actor) {
                     crate::world::set_base::commit_unbase(vm, child)?;
@@ -1444,6 +1448,9 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             if is_destroyed(&vm.space, actor)? {
                 return Ok(true);
             }
+            // Recheck live contacts after Destroyed() and unbase callbacks (Detach/BaseChange) before SetOwner(None):
+            // until EndTouch is implemented, a newly added Touching contact must not leave a live neighbor dangling.
+            check_no_live_touching(vm, actor)?;
         }
         set_owner(vm, actor, None)?;
         if off && is_destroyed(&vm.space, actor)? {
@@ -1527,6 +1534,16 @@ pub(crate) enum Preflight {
     Run(Option<WorldDrop>),
 }
 
+/// Refuses if `actor.Touching` holds any live (non-destroyed) neighbor (`EndTouch` not read yet).
+fn check_no_live_touching(vm: &Vm, actor: ObjRef) -> Result<(), VmError> {
+    for t in objects(&vm.space, actor, "Touching")?.into_iter().flatten() {
+        if !is_destroyed(&vm.space, t)? {
+            return Err(NotYet::not_read("the untouch routine for a destroyed actor's neighbours", RECORD).into());
+        }
+    }
+    Ok(())
+}
+
 /// The destroy's checks, **read only** (review r1 of #481, item 1): every early answer and every refusal the routine
 /// makes before its first write, in order. [`destroy`] runs it, and so does the kill's earliest certain point (the
 /// `Dying.BeginState` wrapper, [`register`]).
@@ -1553,10 +1570,18 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
     }
     // The attach record is changed after the writes: the scene layer must not be borrowed (review r1 of #643).
     record_ready(vm)?;
-    let off = vm.parity == ParityMode::Off;
     let a = actors.try_borrow().map_err(borrow_err)?;
     if !off && a.destroying.contains(&actor) {
         return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
+    }
+    if off && a.destroying.len() >= usize::try_from(vm.limits.max_call_depth).unwrap_or(usize::MAX) {
+        return Err(VmError::Script {
+            function: "Actor.Destroy".to_string(),
+            message: format!(
+                "call depth limit reached ({}) during re-entrant Actor.Destroy",
+                vm.limits.max_call_depth
+            ),
+        });
     }
     let x = space.heap.get(actor)?;
     if class_named_in_chain(space, x.class, "Controller") {
@@ -1611,6 +1636,9 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         }
     }
     for b in objects(space, actor, "Attached")?.into_iter().flatten() {
+        if !space.heap.contains(b) || space.heap.get(b)?.destroyed {
+            continue;
+        }
         if off {
             crate::world::set_base::resident(vm, b)?;
         }
@@ -1622,11 +1650,7 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
             }
         }
     }
-    for t in objects(space, actor, "Touching")?.into_iter().flatten() {
-        if !is_destroyed(space, t)? {
-            return Err(NotYet::not_read("the untouch routine for a destroyed actor's neighbours", RECORD).into());
-        }
-    }
+    check_no_live_touching(vm, actor)?;
     // The class's world-drop step, preflighted (Off; decision 2026-11-19-92).
     Ok(Preflight::Run(if off { Some(plan_world_drop(vm, actors, actor)?) } else { None }))
 }
