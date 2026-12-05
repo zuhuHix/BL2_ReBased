@@ -205,6 +205,20 @@ reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `Update
 `PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-06`.
 
+**ANALYST-SHIELD-PENETRATION-AND-SETLOCATION (2026-12-04, pc-hummer, docs only, on
+docs/native-shield-penetration-and-setlocation from main fe092ee4, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md supplies the evidence for future Off implementations of
+(1) the shield-penetration roll (`ShouldDamageSourcePenetrateShields`: `<= 0.001` no-RNG false guard, `rand() / 32767.0
+* 100.0 <= chance` roll, stage 10 bypass calling `SetShieldStrength(S_before)`); (2) `Actor.SetLocation` (`FarMoveActor`
+with shared `FindSpot`, `CheckEncroachment` `bTouch = false`, and `FindTouchingActors`, clarifying blocked,
+world-only, touch-only, and no-geometry `None`/`NoLevel` behavior for link 14's `ResurrectAtLocation`); (3) all
+remaining unread `Skill.NotifySkillEvent` switch cases (`11, 14, 17..=22, 27..=29, 32, 33, 35, 36, 40..=42`, constraint
+filter, and `Pipeline` `LastKillExcessDamageDealt` prelude preserving `NotRead` per
+`NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` section 1.4 until confirmed past `MapProperty`); and (4)
+`WillowPlayerController.PlayUIAkEvent` / `WillowPlayerPawn.PlayUIAkEvent` confirmed as pure Wwise audio presentation
+with zero gameplay writes, and records both approved Hub rulings (extending `2026-12-04-05`, Off only). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-09.
+
 **ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
 docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
 / Gemini 4 Neon). NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md supplies the evidence for future Off implementations of
