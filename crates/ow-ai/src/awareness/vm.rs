@@ -201,7 +201,29 @@ pub fn settings(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Settings, 
         )
         .into()
     };
-    let aidef = object(vm, component, "AIDef")?.ok_or_else(unbound)?;
+    let aidef = match object(vm, component, "AIDef")? {
+        Some(d) => d,
+        None if vm.parity == ParityMode::Off => {
+            // Pre-InitAI Off fallback (NATIVE_AI_CLEAR_STATE.md §1.6; UNVERIFIED): spawn leaves
+            // `AIComponent.AIDef == None` so shared cooked `NodeList[*].Action` templates are never bound onto
+            // `AIComponent.AIDef`; read immutable search/engagement fields from the resident `AIClass.AIDef` template
+            // without mutating `AIComponent.AIDef` or triggering lazy loads.
+            let ai_class = match object(vm, mind, "AIClass")? {
+                Some(c) => Some(c),
+                None => object(vm, pawn, "AIClass")?,
+            };
+            let Some(ai_class) = ai_class.filter(|&c| !vm.defs.is_unloaded(&vm.space, c)) else {
+                return Err(unbound());
+            };
+            let Some(template) =
+                object(vm, ai_class, "AIDef")?.filter(|&d| !vm.defs.is_unloaded(&vm.space, d))
+            else {
+                return Err(unbound());
+            };
+            template
+        }
+        None => return Err(unbound()),
+    };
     let targeting = object(vm, component, "TargetingDef")?.ok_or_else(unbound)?;
     let search_radius = if flag(vm, targeting, "bOverrideSearchRadius")? {
         float(vm, targeting, "SearchRadius")?

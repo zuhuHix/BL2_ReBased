@@ -624,11 +624,12 @@ fn an_unresolved_archetype_reference_is_refused_in_off_mode_and_kept_in_referenc
     }
 }
 
-/// Lane IMPL-COMBAT-AWARENESS-WIRING: `adopt` binds `AIComponent.AIDef` (from `AIClass.AIDef`) and
-/// `AIComponent.TargetingDef` (from `AIDef.TargetingDef`) with logged `harness input:` lines in `ParityMode::Off`,
-/// while leaving `ParityMode::Reference` completely untouched.
+/// Lane IMPL-COMBAT-AWARENESS-WIRING: `adopt` preloads `AIClass.AIDef` (and its behavior providers) while leaving
+/// `AIComponent.AIDef == None` (per `NATIVE_AI_CLEAR_STATE.md` §1.6: shared cooked `AIDef` is never bound onto
+/// `AIComponent.AIDef` at spawn), and binds `AIComponent.MyWillowMind` + `AIComponent.TargetingDef` with logged
+/// `harness input:` lines in `ParityMode::Off`, while leaving `ParityMode::Reference` completely untouched.
 #[test]
-fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
+fn adopt_preloads_ai_def_and_binds_targeting_def_in_off_only() {
     use std::sync::atomic::{AtomicU32, Ordering};
     use ow_attr::AttributeSystem;
     use ow_defs::DefStore;
@@ -759,13 +760,17 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
                     Some(enemy.mind),
                     "Off adopt binds AIComponent.MyWillowMind reverse link for GetThreatLevel"
                 );
-                let aidef = aidef.expect("Off binds AIComponent.AIDef");
+                assert_eq!(
+                    aidef, None,
+                    "Off adopt leaves AIComponent.AIDef None (shared cooked asset is not bound at spawn, NATIVE_AI_CLEAR_STATE.md §1.6)"
+                );
+                let raw_aidef = raw_obj(&vm, ai_cls_obj, "AIDef").expect("AIClass.AIDef handle");
                 let targeting = targeting.expect("Off binds AIComponent.TargetingDef");
-                let prov = raw_obj(&vm, aidef, "BehaviorProviderDefinition")
+                let prov = raw_obj(&vm, raw_aidef, "BehaviorProviderDefinition")
                     .expect("AIDef.BehaviorProviderDefinition set");
-                let ai_prov = raw_obj(&vm, aidef, "AIBehaviorProviderDefinition")
+                let ai_prov = raw_obj(&vm, raw_aidef, "AIBehaviorProviderDefinition")
                     .expect("AIDef.AIBehaviorProviderDefinition set");
-                assert!(!vm.defs.is_unloaded(&vm.space, aidef), "AIDef loaded");
+                assert!(!vm.defs.is_unloaded(&vm.space, raw_aidef), "AIClass.AIDef preloaded in Off");
                 assert!(!vm.defs.is_unloaded(&vm.space, targeting), "TargetingDef loaded");
                 assert!(
                     !vm.defs.is_unloaded(&vm.space, prov),
@@ -776,8 +781,8 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
                     "AIBehaviorProviderDefinition preloaded in Off"
                 );
                 assert!(
-                    vm.log.iter().any(|l| l.contains("adopt bound AIComponent.AIDef")),
-                    "logs AIDef binding: {:?}",
+                    vm.log.iter().any(|l| l.contains("adopt preloaded AIClass.AIDef")),
+                    "logs AIClass.AIDef preload: {:?}",
                     vm.log
                 );
                 assert!(
@@ -810,6 +815,7 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
                     "Reference leaves AIDef (and its providers) unloaded"
                 );
                 assert!(!vm.log.iter().any(|l| l.contains("adopt bound AIComponent.")));
+                assert!(!vm.log.iter().any(|l| l.contains("adopt preloaded AIClass.AIDef")));
                 assert!(!vm.log.iter().any(|l| l.contains("adopt preloaded AIDef.")));
             }
         }

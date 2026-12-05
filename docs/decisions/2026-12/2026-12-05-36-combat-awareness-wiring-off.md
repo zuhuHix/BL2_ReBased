@@ -25,9 +25,13 @@ new dependency (`ow-cli` already depends on `ow-ai`) and no loosened bounds chec
   - `crates/ow-cli/src/cmd/combat.rs` (`world`, Off only): registers `ow_ai::awareness::vm::Pack` with zero native
     shadows (`ParityMode::Reference` unchanged). Callers that do not call `ow_ai::awareness::vm::install` still get
     honest `NotYet { LayerAbsent }`.
-  - `crates/ow-combat/src/hit.rs` (`adopt`, Off only): right after instantiating `WillowAIComponent`, loads and binds
-    `AIComponent.AIDef` from `AIClass.AIDef` and `AIComponent.TargetingDef` from `AIDef.TargetingDef` when declared and
-    present, logging a `harness input:` line for each (UNVERIFIED).
+  - `crates/ow-combat/src/hit.rs` (`adopt`, Off only): preloads `AIClass.AIDef`, `AIDef.TargetingDef`, and `AIDef`'s
+    behavior providers before joining `mind` to `ControllerList`; right after instantiating `WillowAIComponent`, binds
+    `AIComponent.MyWillowMind` and `AIComponent.TargetingDef` while leaving `AIComponent.AIDef == None` (per
+    `NATIVE_AI_CLEAR_STATE.md` §1.6, decision `2026-12-05-52`: spawn leaves `AIComponent.AIDef == None` until `InitAI`
+    clones a private per-AI `AIDef` via `TheAIFactory.GetAIDef`, so shared cooked `NodeList[*].Action` templates are
+    never corrupted on `ClearState` -> `ReturnAIDef` -> `AIDefinition.Reset()`), logging `harness input:` lines
+    (UNVERIFIED).
   - `crates/ow-combat/src/reset_ai.rs`: exposes read-only `pub fn targetables(vm: &Vm) -> Result<Vec<ObjRef>, VmError>`
     over `TargetableList` (both enemy and player pawns are already registered via `harness_register_targetable`).
   - `crates/ow-cli/src/cmd/slice_gate.rs` (`run_combat`, Off only, approved Hub Ruling L3-R1): installs
@@ -61,3 +65,15 @@ new dependency (`ow-cli` already depends on `ow-ai`) and no loosened bounds chec
     `GearboxMind.PawnDied` -> `Controller.PawnDied` -> `UnPossess()` clearing `mind.Pawn = None` while leaving
     `WillowAIPawn.MyWillowMind` set) and then calls `MyWillowMind.NotifyAttackedBy(attackerPawn, true)` at bytecode
     offset 521.
+- **Follow-up (2026-12-05, JOB 132 5-link `ClearState` regression; `NATIVE_AI_CLEAR_STATE.md` §1.6, decision `2026-12-05-52`):**
+  - `crates/ow-combat/src/hit.rs` (`adopt`, Off only; `ParityMode::Reference` unchanged): stopped writing the shared
+    cooked `AIClass.AIDef` asset onto `AIComponent.AIDef`. `adopt` still preloads `AIClass.AIDef` (and its
+    `TargetingDef` / behavior providers) before joining `ControllerList` and still binds `AIComponent.MyWillowMind` and
+    `AIComponent.TargetingDef`, while leaving `AIComponent.AIDef == None` to match `Default__WillowAIComponent` /
+    `Possess` / `PostSpawn` in `Borderlands2.exe` prior to `InitAI` (`UNVERIFIED` in the running game). Updated
+    `adopt_preloads_ai_def_and_binds_targeting_def_in_off_only` in `crates/ow-combat/src/hit/tests.rs` to assert
+    `AIComponent.AIDef == None` while verifying `AIClass.AIDef`, `TargetingDef`, `MyWillowMind`, and provider preloads.
+  - `crates/ow-ai/src/awareness/vm.rs` (`settings`, Off only; `ParityMode::Reference` unchanged): when
+    `AIComponent.AIDef` is `None` prior to `InitAI`, falls back read-only (load-free, requiring residency) to
+    `mind.AIClass.AIDef` / `pawn.AIClass.AIDef` solely to read immutable `TargetSearchRadius` / `MinEngagementTime` /
+    `MinProvokedTime` settings without writing `AIComponent.AIDef` (`UNVERIFIED` in the running game).

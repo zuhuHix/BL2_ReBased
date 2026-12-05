@@ -1493,11 +1493,13 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     };
 
     let mind_class = vm.find_class("WillowGame.WillowMind")?;
-    // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): resolve optional `AIClass.AIDef`,
+    // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): preload optional `AIClass.AIDef`,
     // `AIDef.TargetingDef`, and `AIDef`'s behavior-provider definitions BEFORE joining `mind` to `ControllerList`
-    // so a failed definition load never leaves an orphan controller in the world list. `ParityMode::Reference` is
-    // unchanged.
-    let mut off_aidef: Option<(ObjRef, String)> = None;
+    // so a failed definition load never leaves an orphan controller in the world list. `AIComponent.AIDef` is left
+    // `None` (matching spawn in `Borderlands2.exe` per `NATIVE_AI_CLEAR_STATE.md` §1.6: binding the shared cooked
+    // asset onto `AIComponent.AIDef` would corrupt its cooked `Action` templates on `ClearState` -> `ReturnAIDef` ->
+    // `AIDefinition.Reset()`). `ParityMode::Reference` is unchanged.
+    let mut off_aidef: Option<String> = None;
     let mut off_targeting: Option<(ObjRef, String)> = None;
     let mut off_providers: Vec<(&'static str, String)> = Vec::new();
     let off_component_class = if vm.parity == ParityMode::Off && vm.space.prop(mind_class, "AIComponent").is_some() {
@@ -1506,7 +1508,6 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
         None
     };
     if let Some(component_class) = off_component_class
-        && vm.space.prop(component_class, "AIDef").is_some()
         && let Some(aidef) = object(vm, class, "AIDef")?
     {
         let aidef = loaded(vm, aidef)?;
@@ -1514,7 +1515,7 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
             .defs
             .handle_path(aidef)
             .unwrap_or_else(|| access::name_of(vm, aidef));
-        off_aidef = Some((aidef, aidef_path));
+        off_aidef = Some(aidef_path);
         if vm.space.prop(component_class, "TargetingDef").is_some()
             && let Some(targeting) = object(vm, aidef, "TargetingDef")?
         {
@@ -1553,14 +1554,15 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
         set(vm, mind, "AIComponent", Value::Object(Some(component)))?;
         // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): bind `AIComponent.MyWillowMind` reverse link
         // so `WillowAIComponent.GetThreatLevel` resolves before the first tick or attack notification, plus bind
-        // `AIDef` and `TargetingDef` preloaded above. `ParityMode::Reference` is unchanged.
+        // `TargetingDef` preloaded above. `AIComponent.AIDef` is intentionally left `None` (`NATIVE_AI_CLEAR_STATE.md`
+        // §1.6: spawn leaves `AIComponent.AIDef == None` until `InitAI` clones a private per-AI `AIDef`).
+        // `ParityMode::Reference` is unchanged.
         if vm.parity == ParityMode::Off && vm.space.prop(component_class, "MyWillowMind").is_some() {
             set(vm, component, "MyWillowMind", Value::Object(Some(mind)))?;
         }
-        if let Some((aidef, aidef_path)) = off_aidef {
-            set(vm, component, "AIDef", Value::Object(Some(aidef)))?;
+        if let Some(aidef_path) = off_aidef {
             vm.log.push(format!(
-                "harness input: adopt bound AIComponent.AIDef = {aidef_path} from AIClass (UNVERIFIED)"
+                "harness input: adopt preloaded AIClass.AIDef = {aidef_path} (AIComponent.AIDef left None per NATIVE_AI_CLEAR_STATE.md §1.6; UNVERIFIED)"
             ));
         }
         if let Some((targeting, targeting_path)) = off_targeting {

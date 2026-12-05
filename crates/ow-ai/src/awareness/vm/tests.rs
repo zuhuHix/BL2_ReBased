@@ -780,6 +780,11 @@ fn adopt_off_binds_my_willow_mind_for_get_threat_level_before_first_tick() {
     let enemy = ow_combat::hit::adopt(&mut vm, ai_pawn, 4, 4).unwrap();
     let component = object(&mut vm, enemy.mind, "AIComponent").unwrap().unwrap();
     assert_eq!(object(&mut vm, component, "MyWillowMind").unwrap(), Some(enemy.mind));
+    assert_eq!(
+        object(&mut vm, component, "AIDef").unwrap(),
+        None,
+        "adopt leaves AIComponent.AIDef None (NATIVE_AI_CLEAR_STATE.md §1.6)"
+    );
     assert!(state(&vm, enemy.mind).is_none(), "no tick or attack yet");
 
     let h: Rc<RefCell<dyn Host>> = Rc::new(RefCell::new(ToyHost {
