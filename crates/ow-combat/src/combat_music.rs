@@ -107,8 +107,11 @@ pub(crate) fn path(vm: &Vm, o: ObjRef) -> String {
 pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("{} declares no {name}", path(vm, o))))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
-    Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), kind))
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(what, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
 pub(crate) fn object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -464,8 +467,14 @@ pub fn combat_music_manager(vm: &mut Vm, game: ObjRef) -> Result<ObjRef, VmError
         vm.space.heap.get_mut(manager)?.outer = Some(game);
         let class_of_game = vm.space.heap.get(game)?.class;
         let field = vm.space.prop(class_of_game, "GlobalCombatMusicManager").ok_or_else(|| bad(WHAT, "no GlobalCombatMusicManager"))?;
+        if !vm.space.classes.decl(field).is_some_and(|d| d.array_dim == 1) {
+            return Err(bad(WHAT, "GlobalCombatMusicManager is not a scalar property (array_dim != 1)"));
+        }
         vm.space.write(game, PropAddr::scalar(field), Value::Object(Some(manager)))?;
         let p = vm.space.prop(class, "CombatMusicParams").ok_or_else(|| bad(WHAT, "no CombatMusicParams"))?;
+        if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+            return Err(bad(WHAT, "CombatMusicParams is not a scalar property (array_dim != 1)"));
+        }
         vm.space.write(manager, PropAddr::scalar(p), Value::Object(params))?;
         Ok(manager)
     })();

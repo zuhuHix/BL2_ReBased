@@ -802,3 +802,24 @@ fn player_damaged_materializes_lazy_package_damage_type_cdo() {
     assert_eq!(vm.space.read(mgr, PropAddr::scalar(p_cur)).unwrap(), &Value::Float(0.0), "world damage added no threat");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn combat_music_manager_rejects_static_array_properties_write_free() {
+    let mut x = fx();
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut bad_mgr_field = decl(&mut x.vm, "GlobalCombatMusicManager", PropKind::Object { class: obj_cls });
+    bad_mgr_field.array_dim = 2;
+    let bad_game_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.StaticMusicGameInfo", Some(obj_cls), vec![bad_mgr_field])
+        .unwrap();
+    let bad_game = x.vm.space.alloc(bad_game_cls, "BadGame", None, Origin::Runtime).unwrap();
+    let before = x.marks();
+    match combat_music_manager(&mut x.vm, bad_game) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("array_dim"), "{message}"),
+        other => panic!("expected VmError::Script for static-array GlobalCombatMusicManager, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "static-array refusal must be write-free");
+}
