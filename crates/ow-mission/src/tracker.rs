@@ -1589,9 +1589,15 @@ impl MissionSystem {
         let before = ow_world::pools::Counters::read(vm);
         let mut count = 0usize;
         for path in planned {
-            let step = self.update_objective_by_path(vm, &path, 0).map_err(|e| match e {
-                BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_counted_writes(vm, before, v)),
-                other => other,
+            let step = self.update_objective_by_path(vm, &path, 0).map_err(|e| {
+                let mutated = count > 0 || before.moved(vm);
+                if !mutated {
+                    return e;
+                }
+                match e {
+                    BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_partial_writes(v)),
+                    other => other,
+                }
             })?;
             if step {
                 count += 1;

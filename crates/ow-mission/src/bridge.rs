@@ -2057,6 +2057,13 @@ impl MissionScript {
             if matches!(arg0, Value::Object(None) | Value::None) {
                 return Ok(Value::Bool(false));
             }
+            if !matches!(arg0, Value::Object(Some(_))) {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("Mission holds {}, expected Object or None", arg0.kind_name()),
+                )
+                .into());
+            }
             let mine = self.is_mission(c.vm, &arg0)?;
             if !mine {
                 return Ok(Value::Bool(false));
@@ -2439,8 +2446,7 @@ impl MissionScript {
             let def = self.inner.mission.definition();
             kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
             match c.arg(0)? {
-                Value::Object(Some(pc)) => kill_credit::resident(c.vm, *pc, WHAT, RECORD_KILL_CREDIT)?,
-                Value::Object(None) | Value::None => {}
+                Value::Object(_) | Value::None => {}
                 other => {
                     return Err(kill_credit::script_err(
                         WHAT,
@@ -2511,8 +2517,7 @@ impl MissionScript {
     fn n_record_item_spawned_telemetry(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
         const WHAT: &str = "WillowLeviathanService.RecordItemSpawnedEventForPlayer";
         match c.arg(0)? {
-            Value::Object(Some(pc)) => kill_credit::resident(c.vm, *pc, WHAT, RECORD_KILL_CREDIT)?,
-            Value::Object(None) | Value::None => {}
+            Value::Object(_) | Value::None => {}
             other => {
                 return Err(
                     kill_credit::script_err(WHAT, format!("ForPlayer holds {}, expected Object or None", other.kind_name()))
@@ -2533,8 +2538,7 @@ impl MissionScript {
         };
         if c.has(2) {
             match c.arg(2)? {
-                Value::Object(Some(inv)) => kill_credit::resident(c.vm, *inv, WHAT, RECORD_KILL_CREDIT)?,
-                Value::Object(None) | Value::None => {}
+                Value::Object(_) | Value::None => {}
                 other => {
                     return Err(
                         kill_credit::script_err(WHAT, format!("Inv holds {}, expected Object or None", other.kind_name()))

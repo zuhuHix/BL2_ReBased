@@ -1700,3 +1700,125 @@ fn preflight_unloaded_sets_missing_initial_set_and_repeatable_kill_stat_reset() 
         Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0)])
     );
 }
+
+#[test]
+fn residency_is_enforced_only_on_dereferenced_objects() {
+    let mut t = toy_vm(ParityMode::Off);
+    let obj_cls = t.vm.find_class("Core.Object").unwrap();
+    let veh_cls = t.vm.find_class("Engine.Vehicle").unwrap();
+    let lazy_vehicle = t
+        .vm
+        .space
+        .alloc_stand_in(veh_cls, "LazyVehicle", Origin::Default { class: veh_cls })
+        .unwrap();
+    let lazy_other = t
+        .vm
+        .space
+        .alloc_stand_in(obj_cls, "LazyOther", Origin::Default { class: obj_cls })
+        .unwrap();
+
+    // 1. classify_damage_causer: slotless Vehicle and slotless projectile Instigator (tested via class_is only)
+    //    do not spuriously fail residency.
+    assert_eq!(
+        classify_damage_causer(&t.vm, &Value::None, Some(lazy_vehicle)).unwrap(),
+        damage_causer_type::VEHICLE
+    );
+    let proj = t.make("WillowGame.WillowProjectile", "Proj");
+    t.set(proj, "Instigator", Value::Object(Some(lazy_vehicle)));
+    assert_eq!(
+        classify_damage_causer(&t.vm, &Value::None, Some(proj)).unwrap(),
+        damage_causer_type::VEHICLE_WEAPON
+    );
+
+    // 2. passes_kill_restrictions: non-WillowDamageTypeDefinition slotless DamageTypeDef returns false cleanly,
+    //    and non-MissionWeaponBalanceDefinition slotless BalanceDefinition returns false cleanly.
+    let obj_dt = t.make("WillowGame.MissionObjectiveDefinition", "ObjDt");
+    let kr_dt = t.kill_restrictions(true, 0, 1, false, false, "None", false, false);
+    t.set(obj_dt, "KillRestrictions", kr_dt);
+    let pawn = t.make("WillowGame.WillowAIPawn", "DeadPawn");
+    let ev_dt = KillEvent {
+        killed_pawn: pawn,
+        instigated_by: None,
+        damage_type_class: Value::None,
+        damage_type_def: Some(lazy_other),
+        damage_causer: None,
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    assert!(!passes_kill_restrictions(&t.vm, obj_dt, &ev_dt).unwrap());
+
+    let obj_mw = t.make("WillowGame.MissionObjectiveDefinition", "ObjMw");
+    let kr_mw = t.kill_restrictions(true, 0, 0, false, false, "None", false, true);
+    t.set(obj_mw, "KillRestrictions", kr_mw);
+    let weap = t.weapon_with_type("WillowGame.WillowWeapon", weapon_type::PISTOL, Some(lazy_other));
+    let ev_mw = KillEvent {
+        killed_pawn: pawn,
+        instigated_by: None,
+        damage_type_class: Value::None,
+        damage_type_def: None,
+        damage_causer: Some(weap),
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    assert!(!passes_kill_restrictions(&t.vm, obj_mw, &ev_mw).unwrap());
+
+    // 3. plan_pawn_died: non-WillowCharacterClassDefinition slotless CharacterClass is never dereferenced.
+    let tracker = t.make("WillowGame.MissionTracker", "Tracker");
+    let ctrl = t.make("Engine.Controller", "Ctrl");
+    t.set(ctrl, "CharacterClass", Value::Object(Some(lazy_other)));
+    t.set(pawn, "Controller", Value::Object(Some(ctrl)));
+    let mm = KillStatMultimap::new();
+    let planned = plan_pawn_died(&t.vm, tracker, &mm, |_| None, &ev_dt).unwrap();
+    assert!(planned.is_empty());
+
+    // 4. RecordItemSpawnedEventForPlayer with slotless ForPlayer/Inv (never dereferenced) succeeds when stand-in is on,
+    //    and CanStartMission rejects non-Object Mission with VmError::Script.
+    let mut env = build_closure_env(ParityMode::Off, false);
+    enable_item_spawned_telemetry_no_op(&mut env.world.vm).unwrap();
+    let lev_cls = env.world.vm.find_class("WillowGame.WillowLeviathanService").unwrap();
+    let lev = env.world.vm.space.alloc(lev_cls, "Leviathan", None, Origin::Runtime).unwrap();
+    let core_obj = env.world.vm.find_class("Core.Object").unwrap();
+    let lazy_pc = env
+        .world
+        .vm
+        .space
+        .alloc_stand_in(core_obj, "LazyPc", Origin::Default { class: core_obj })
+        .unwrap();
+    let lazy_inv = env
+        .world
+        .vm
+        .space
+        .alloc_stand_in(core_obj, "LazyInv", Origin::Default { class: core_obj })
+        .unwrap();
+    call_native(
+        &mut env.world.vm,
+        "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
+        Some(lev),
+        vec![Value::Object(Some(lazy_pc)), Value::Byte(3), Value::Object(Some(lazy_inv))],
+    )
+    .unwrap();
+    let gri = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let tracker_obj = {
+        let cls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let bad_can_start = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.CanStartMission",
+        Some(tracker_obj),
+        vec![Value::Int(42)],
+    );
+    assert!(matches!(bad_can_start, Err(VmError::Script { .. })), "{bad_can_start:?}");
+}

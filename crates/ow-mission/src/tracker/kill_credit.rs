@@ -621,26 +621,23 @@ pub fn classify_damage_causer(
     let mut result = damage_causer_type::UNKNOWN;
 
     if let Some(actor) = candidate {
-        resident(vm, actor, WHAT, RECORD)?;
         // WillowDamageArea owner promotion (section 2.3): projectile replaces candidate, vehicle yields VehicleWeapon (9).
-        if !is_projectile(vm, actor)?
-            && class_is(vm, actor, DAMAGE_AREA_CLASS)?
-            && let Some(owner) = optional_scalar_object(vm, actor, "Owner", WHAT)?
-        {
-            resident(vm, owner, WHAT, RECORD)?;
-            if is_projectile(vm, owner)? {
-                candidate = Some(owner);
-            } else if is_vehicle(vm, owner)? {
-                result = damage_causer_type::VEHICLE_WEAPON;
+        if !is_projectile(vm, actor)? && class_is(vm, actor, DAMAGE_AREA_CLASS)? {
+            resident(vm, actor, WHAT, RECORD)?;
+            if let Some(owner) = optional_scalar_object(vm, actor, "Owner", WHAT)? {
+                if is_projectile(vm, owner)? {
+                    candidate = Some(owner);
+                } else if is_vehicle(vm, owner)? {
+                    result = damage_causer_type::VEHICLE_WEAPON;
+                }
             }
         }
     }
 
     if let Some(actor) = candidate {
-        resident(vm, actor, WHAT, RECORD)?;
         if is_projectile(vm, actor)? {
+            resident(vm, actor, WHAT, RECORD)?;
             if let Some(instigator) = optional_scalar_object(vm, actor, "Instigator", WHAT)? {
-                resident(vm, instigator, WHAT, RECORD)?;
                 if is_vehicle(vm, instigator)? {
                     result = damage_causer_type::VEHICLE_WEAPON;
                 } else if class_is(vm, actor, WILLOW_PROJECTILE_CLASS)?
@@ -650,18 +647,15 @@ pub fn classify_damage_causer(
                     let ptype = scalar_byte(vm, proj_def, "ProjectileType", WHAT)?;
                     result = match ptype {
                         projectile_type::UNKNOWN => {
-                            let source = optional_scalar_object(vm, actor, "GearLikenessActor", WHAT)?
-                                .or(optional_scalar_object(vm, actor, "Owner", WHAT)?);
+                            let source = match optional_scalar_object(vm, actor, "GearLikenessActor", WHAT)? {
+                                Some(g) => Some(g),
+                                None => optional_scalar_object(vm, actor, "Owner", WHAT)?,
+                            };
                             match source {
-                                Some(w) => {
-                                    resident(vm, w, WHAT, RECORD)?;
-                                    if class_is(vm, w, WILLOW_WEAPON_CLASS)? {
-                                        weapon_causer_type(vm, w, WHAT)?
-                                    } else {
-                                        damage_causer_type::UNKNOWN
-                                    }
+                                Some(w) if class_is(vm, w, WILLOW_WEAPON_CLASS)? => {
+                                    weapon_causer_type(vm, w, WHAT)?
                                 }
-                                None => damage_causer_type::UNKNOWN,
+                                _ => damage_causer_type::UNKNOWN,
                             }
                         }
                         projectile_type::FRAG_GRENADE => damage_causer_type::FRAG_GRENADE,
@@ -698,9 +692,11 @@ pub fn classify_damage_causer(
     // 2. WillowAIPawn with non-None PlayerMaster -> Turret (11) (minion kills).
     if let Some(actor) = candidate
         && class_is(vm, actor, WILLOW_AI_PAWN_CLASS)?
-        && optional_scalar_object(vm, actor, "PlayerMaster", WHAT)?.is_some()
     {
-        result = damage_causer_type::TURRET;
+        resident(vm, actor, WHAT, RECORD)?;
+        if optional_scalar_object(vm, actor, "PlayerMaster", WHAT)?.is_some() {
+            result = damage_causer_type::TURRET;
+        }
     }
 
     Ok(result)
@@ -758,15 +754,11 @@ pub fn passes_kill_restrictions(vm: &Vm, objective: ObjRef, event: &KillEvent) -
     // Clause 2: DamageType (element byte; skipped if 0).
     if req_damage_type != 0 {
         let actual_dt = match event.damage_type_def {
-            Some(dtd) => {
+            Some(dtd) if class_is(vm, dtd, WILLOW_DAMAGE_TYPE_DEF_CLASS)? => {
                 resident(vm, dtd, WHAT, RECORD)?;
-                if class_is(vm, dtd, WILLOW_DAMAGE_TYPE_DEF_CLASS)? {
-                    scalar_byte(vm, dtd, "DamageType", WHAT)?
-                } else {
-                    0
-                }
+                scalar_byte(vm, dtd, "DamageType", WHAT)?
             }
-            None => 0,
+            _ => 0,
         };
         if actual_dt != req_damage_type {
             return Ok(false);
@@ -932,13 +924,13 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
     let Some(causer) = event.damage_causer else {
         return Ok(false);
     };
-    resident(vm, causer, what, RECORD)?;
 
     let resolved_weapon = if class_is(vm, causer, WILLOW_WEAPON_CLASS)? {
         // Case A: DamageCauser is directly a WillowWeapon.
         Some(causer)
     } else if class_is(vm, causer, WILLOW_PROJECTILE_CLASS)? {
         // Case B: DamageCauser is a WillowProjectile -> match Definition against Instigator's Weapon / OffHandWeapon.
+        resident(vm, causer, what, RECORD)?;
         let Some(instigator) = optional_scalar_object(vm, causer, "Instigator", what)? else {
             return Ok(false);
         };
@@ -949,14 +941,12 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
         let mut matched = None;
         // Primary `Weapon`, then fitted `OffHandWeapon` (section 2.3, UNVERIFIED (fitted)).
         for slot in ["Weapon", "OffHandWeapon"] {
-            if let Some(w) = optional_scalar_object(vm, instigator, slot, what)? {
-                resident(vm, w, what, RECORD)?;
-                if class_is(vm, w, WILLOW_WEAPON_CLASS)?
-                    && weapon_projectile_def(vm, w, what)? == Some(proj_def)
-                {
-                    matched = Some(w);
-                    break;
-                }
+            if let Some(w) = optional_scalar_object(vm, instigator, slot, what)?
+                && class_is(vm, w, WILLOW_WEAPON_CLASS)?
+                && weapon_projectile_def(vm, w, what)? == Some(proj_def)
+            {
+                matched = Some(w);
+                break;
             }
         }
         matched
@@ -969,7 +959,6 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
         if !class_is(vm, outer, FIRING_MODE_DEF_CLASS)? {
             return Ok(false);
         }
-        resident(vm, outer, what, RECORD)?;
         let Some(ctrl) = event.instigated_by else {
             return Ok(false);
         };
@@ -979,11 +968,11 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
         };
         resident(vm, pawn, what, RECORD)?;
         for slot in ["Weapon", "OffHandWeapon"] {
-            if let Some(w) = optional_scalar_object(vm, pawn, slot, what)? {
-                resident(vm, w, what, RECORD)?;
-                if class_is(vm, w, WILLOW_WEAPON_CLASS)? && weapon_firing_mode(vm, w, what)? == Some(outer) {
-                    return Ok(true);
-                }
+            if let Some(w) = optional_scalar_object(vm, pawn, slot, what)?
+                && class_is(vm, w, WILLOW_WEAPON_CLASS)?
+                && weapon_firing_mode(vm, w, what)? == Some(outer)
+            {
+                return Ok(true);
             }
         }
         return Ok(false);
@@ -996,14 +985,15 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
     };
     // Balance-definition check (Cases A and B): DefinitionData.BalanceDefinition cast to MissionWeaponBalanceDefinition
     // must have MissionObjective == objective.
+    resident(vm, weapon, what, RECORD)?;
     let def_data = scalar_struct(vm, weapon, "DefinitionData", what)?;
     let Some(balance) = struct_object(vm, &def_data, "BalanceDefinition", what)? else {
         return Ok(false);
     };
-    resident(vm, balance, what, RECORD)?;
     if !class_is(vm, balance, MISSION_WEAPON_BALANCE_CLASS)? {
         return Ok(false);
     }
+    resident(vm, balance, what, RECORD)?;
     let mission_obj = scalar_object(vm, balance, "MissionObjective", what)?;
     Ok(mission_obj == Some(objective))
 }
@@ -1035,28 +1025,26 @@ pub(crate) fn plan_pawn_died(
     let mut to_enqueue: Vec<String> = Vec::new();
 
     // Step 2: dead pawn's own MissionObjectiveToUpdateOnDeath (pre-checks CanUpdateObjective).
-    if let Some(death_obj) = optional_scalar_object(vm, event.killed_pawn, "MissionObjectiveToUpdateOnDeath", WHAT)? {
-        resident(vm, death_obj, WHAT, RECORD)?;
-        if let Some(path) = can_update_death_objective(death_obj)
-            && passes_kill_restrictions(vm, death_obj, event)?
-        {
-            to_enqueue.push(path);
-        }
+    if let Some(death_obj) = optional_scalar_object(vm, event.killed_pawn, "MissionObjectiveToUpdateOnDeath", WHAT)?
+        && let Some(path) = can_update_death_objective(death_obj)
+        && passes_kill_restrictions(vm, death_obj, event)?
+    {
+        to_enqueue.push(path);
     }
 
     // Step 3A: CharacterClass.KilledStatID (no CanUpdateObjective pre-check; snapshot order).
     if let Some(ctrl) = optional_scalar_object(vm, event.killed_pawn, "Controller", WHAT)? {
         resident(vm, ctrl, WHAT, RECORD)?;
-        if let Some(char_cls) = optional_scalar_object(vm, ctrl, "CharacterClass", WHAT)? {
+        if let Some(char_cls) = optional_scalar_object(vm, ctrl, "CharacterClass", WHAT)?
+            && class_is(vm, char_cls, CHARACTER_CLASS_DEF)?
+        {
             resident(vm, char_cls, WHAT, RECORD)?;
-            if class_is(vm, char_cls, CHARACTER_CLASS_DEF)? {
-                let stat_id = scalar_name(vm, char_cls, "KilledStatID", WHAT)?;
-                if !is_none_name(&stat_id) {
-                    let snapshot = multimap.snapshot(&stat_id);
-                    for entry in snapshot {
-                        if passes_kill_restrictions(vm, entry.object, event)? {
-                            to_enqueue.push(entry.path);
-                        }
+            let stat_id = scalar_name(vm, char_cls, "KilledStatID", WHAT)?;
+            if !is_none_name(&stat_id) {
+                let snapshot = multimap.snapshot(&stat_id);
+                for entry in snapshot {
+                    if passes_kill_restrictions(vm, entry.object, event)? {
+                        to_enqueue.push(entry.path);
                     }
                 }
             }

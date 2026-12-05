@@ -97,3 +97,8 @@ Rebased onto `origin/main` (`ef0b55b3e`) and audited against landed PR #851
   missing `InitialObjectiveSet` returns `false` immediately, and confirmed `bMissionWeapon` Case C matches section 2.3.
 - Allowed omitted optional `arg(2)` in `GetObjectivesProgress` while still strictly requiring `Value::Bool` when
   supplied. `ParityMode::Reference` remains unchanged; all rules remain `UNVERIFIED` in game.
+- Narrowed residency checks strictly to dereferenced objects (checking `class_is` before `resident` in
+  `classify_damage_causer`, `passes_kill_restrictions`, `check_mission_weapon`, and `plan_pawn_died`, and avoiding
+  premature residency checks on un-dereferenced `WillowPC` / `ForPlayer` / `Inv` arguments), updated
+  `MissionSystem::notify_pawn_died` to wrap `BehaviorError::Vm` with `after_partial_writes` after tracker or VM
+  mutations (`count > 0 || before.moved(vm)`), and rejected non-`Object` `Mission` arguments in Off `CanStartMission`.
