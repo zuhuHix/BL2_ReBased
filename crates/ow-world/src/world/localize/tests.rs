@@ -418,3 +418,11 @@ fn installed_int_lookups() {
         "installed INT native lookups: {hits}/3 hits; payload omitted; runtime parity UNVERIFIED"
     );
 }
+
+#[test]
+fn logical_lines_terminates_cleanly_on_embedded_nul() {
+    assert_eq!(logical_lines("\0ignored"), Vec::<String>::new());
+    assert_eq!(logical_lines("A=1\0B=2"), vec!["A=1"]);
+    assert_eq!(logical_lines("A=1\n\0B=2"), vec!["A=1"]);
+    assert_eq!(logical_lines("A=1\\\\\0B=2"), vec!["A=1   B=2"]);
+}

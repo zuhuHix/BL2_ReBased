@@ -208,7 +208,7 @@ fn logical_lines(text: &str) -> Vec<String> {
         while i < n && matches!(chars[i], '\r' | '\n') {
             i += 1;
         }
-        if i >= n {
+        if i >= n || chars[i] == '\0' {
             break;
         }
         let mut line = String::new();
@@ -234,6 +234,9 @@ fn logical_lines(text: &str) -> Vec<String> {
             }
         }
         lines.push(line);
+        if i < n && chars[i] == '\0' {
+            break;
+        }
     }
     lines
 }

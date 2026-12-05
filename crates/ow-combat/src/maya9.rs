@@ -594,10 +594,66 @@ fn rule_engine_set_flag(vm: &mut Vm, provider: ObjRef, flag_def: ObjRef, op: Fla
     Ok(())
 }
 
-fn set_flag_on_resolver(
+fn preflight_flag_resolver(
+    vm: &Vm,
+    flag_def: ObjRef,
+    resolver: ObjRef,
+    visited: &mut DetSet<ObjRef>,
+) -> Result<ResolverKind, VmError> {
+    if !visited.insert(flag_def) {
+        return Err(bad(WHAT_FLAG, "cyclic FromContextFlagValueResolver chain"));
+    }
+    resident(vm, resolver)?;
+    let kind = classify_resolver(vm, resolver)?;
+    match kind {
+        ResolverKind::ObjectFunction => {
+            return Err(NotYet::not_ported(
+                format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference FFlag setter is not ported"),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        ResolverKind::FromContext => {
+            if let Some(inner_flag) = optional_scalar_object(vm, resolver, "InnerFlag", WHAT_FLAG)? {
+                resident(vm, inner_flag)?;
+                if let Some(chain) = optional_object_array(vm, resolver, "ContextResolverChain", WHAT_FLAG)? {
+                    for r in chain.into_iter().flatten() {
+                        resident(vm, r)?;
+                    }
+                }
+                if let Some(inner_resolver) = scalar_object(vm, inner_flag, "ValueResolver", WHAT_FLAG)? {
+                    let _ = preflight_flag_resolver(vm, inner_flag, inner_resolver, visited)?;
+                }
+            }
+        }
+        ResolverKind::NoOp | ResolverKind::RuleEngine | ResolverKind::ObjectProperty => {}
+    }
+    Ok(kind)
+}
+
+fn set_flag_on_definition(
     vm: &mut Vm,
     flag_def: ObjRef,
     context_source: ObjRef,
+    op: FlagSet,
+    now: f32,
+) -> Result<(), VmError> {
+    resident(vm, flag_def)?;
+    let Some(resolver) = scalar_object(vm, flag_def, "ValueResolver", WHAT_FLAG)? else {
+        return Ok(());
+    };
+    let Some(resolved_ctx) = resolve_flag_context(vm, flag_def, context_source)? else {
+        return Ok(());
+    };
+    let mut visited_flags = DetSet::new();
+    set_flag_on_value_resolver(vm, flag_def, resolver, resolved_ctx, op, now, &mut visited_flags)
+}
+
+fn set_flag_on_value_resolver(
+    vm: &mut Vm,
+    flag_def: ObjRef,
+    resolver: ObjRef,
+    resolved_ctx: ObjRef,
     op: FlagSet,
     now: f32,
     visited_flags: &mut DetSet<ObjRef>,
@@ -606,14 +662,8 @@ fn set_flag_on_resolver(
         return Err(bad(WHAT_FLAG, "cyclic FromContextFlagValueResolver chain"));
     }
     resident(vm, flag_def)?;
-    let Some(resolver) = scalar_object(vm, flag_def, "ValueResolver", WHAT_FLAG)? else {
-        return Ok(());
-    };
     resident(vm, resolver)?;
     let kind = classify_resolver(vm, resolver)?;
-    let Some(resolved_ctx) = resolve_flag_context(vm, flag_def, context_source)? else {
-        return Ok(());
-    };
     match kind {
         ResolverKind::NoOp => Ok(()),
         ResolverKind::RuleEngine => {
@@ -662,6 +712,7 @@ fn set_flag_on_resolver(
             let Some(inner_flag) = optional_scalar_object(vm, resolver, "InnerFlag", WHAT_FLAG)? else {
                 return Ok(());
             };
+            resident(vm, inner_flag)?;
             let inner_ctx = match optional_object_array(vm, resolver, "ContextResolverChain", WHAT_FLAG)? {
                 Some(chain) if !chain.is_empty() => match resolve_chain(vm, inner_flag, &chain, resolved_ctx)? {
                     Some(c) => c,
@@ -669,7 +720,12 @@ fn set_flag_on_resolver(
                 },
                 _ => resolved_ctx,
             };
-            set_flag_on_resolver(vm, inner_flag, inner_ctx, op, now, visited_flags)
+            // Section 3.1: FromContextFlagValueResolver delegates directly to InnerFlag.ValueResolver's
+            // SetValue / SetValueForDuration with `inner_ctx` (do not re-run InnerFlag.ContextResolverChain).
+            let Some(inner_resolver) = scalar_object(vm, inner_flag, "ValueResolver", WHAT_FLAG)? else {
+                return Ok(());
+            };
+            set_flag_on_value_resolver(vm, inner_flag, inner_resolver, inner_ctx, op, now, visited_flags)
         }
         ResolverKind::ObjectFunction => Err(NotYet::not_ported(
             format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference FFlag setter is not ported"),
@@ -744,18 +800,11 @@ pub fn apply_flag_initialization(c: &mut NativeCall<'_>) -> Result<Value, VmErro
         let Some(resolver) = resolver else {
             continue;
         };
-        resident(c.vm, resolver)?;
         for r in chain.iter().copied().flatten() {
             resident(c.vm, r)?;
         }
-        let resolver_kind = classify_resolver(c.vm, resolver)?;
-        if resolver_kind == ResolverKind::ObjectFunction {
-            return Err(NotYet::not_ported(
-                format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference FFlag setter is not ported"),
-                GAPS_RECORD,
-            )
-            .into());
-        }
+        let mut preflight_visited = DetSet::new();
+        let resolver_kind = preflight_flag_resolver(c.vm, flag_to_set, resolver, &mut preflight_visited)?;
         parsed.push(ParsedFlagInitEntry {
             flag_to_set,
             resolver,
@@ -807,8 +856,7 @@ pub fn apply_flag_initialization(c: &mut NativeCall<'_>) -> Result<Value, VmErro
             } else {
                 FlagSet::Bool(true)
             };
-            let mut visited_flags = DetSet::new();
-            set_flag_on_resolver(c.vm, item.flag_to_set, context_source, op, now, &mut visited_flags)?;
+            set_flag_on_definition(c.vm, item.flag_to_set, context_source, op, now)?;
         }
         Ok(())
     })();
@@ -918,8 +966,8 @@ pub fn apply_playthrough_effects(c: &mut NativeCall<'_>) -> Result<Value, VmErro
         let mut max_exp: i32 = 0;
         if let Some(pri_array) = optional_object_array(c.vm, gri, "PRIArray", WHAT_PT)? {
             for entry in pri_array.into_iter().flatten() {
-                resident(c.vm, entry)?;
                 if exact_class_is(c.vm, entry, WILLOW_PRI)? {
+                    resident(c.vm, entry)?;
                     let lvl = scalar_int(c.vm, entry, "ExpLevel", WHAT_PT)?;
                     if lvl > max_exp {
                         max_exp = lvl;
