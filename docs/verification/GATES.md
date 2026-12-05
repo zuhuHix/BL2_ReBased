@@ -60,6 +60,26 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-PLAYER-PAWN-TAIL-AND-PAWN-DATA-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-player-pawn-tail-and-pawn-data-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md closes every remaining behavioural `NotRead` gap across
+`crates/ow-world/src/world/player_pawn_tail.rs` (14 mentions, 5 runtime sites; 2 loader/residency `NOT_LOADED` guards
+kept) and `crates/ow-world/src/world/pawn_data.rs` (11 mentions, 6 runtime sites): (1) complete 160-class
+`ActorComponent` rigid-body census in `WillowPawn.InitializeRBPhysics` (137 exact no-ops across all 64 non-primitives,
+4 `ApexComponentBase`, `InstancedStaticMeshComponent`, and 68 shape-less `PrimitiveComponent`s; 8 `SkeletalMeshComponent`
+subclasses sharing one skeletal rule; 15 body-creating primitive classes across `StaticMeshComponent` 6,
+`NxForceFieldComponent` 6, `BrushComponent` 1, `TerrainComponent` 1, `LandscapeHeightfieldCollisionComponent` 1 ->
+exact no-op guards or `LayerAbsent`); (2) skeletal cloth step proven `SkeletalMesh.bClothMetal` and an exact no-op
+inside `InitializeRBPhysics` because `ClothSim == None`, plus `Attachments` check (`bAttached` only ->
+`UNRECORDED_ATTACHMENT` reclassified to `LayerAbsent`); (3) `UWorld::Init` confirmed as `WillowGlobals` setup caller,
+`IsPendingKill()` confirmed as existing-manager filter (`Transient` outer + `AddToRoot`), and
+`GetPlayerPawnDataManager()` confirmed plain field read returning `None` when unset (`NATIVE_PAWN_DATA.md` open
+questions 1–2); (4) `FindAlreadyLoadedObject` (`StaticFindObject(Object, None, Path, false)`) and full
+`LoadPlayerPawnData` / `LoadDataPackage` family read (empty `""` -> `None`, single-segment partial path -> `Outer ==
+None` only, non-`Transient` dotted path skips outerless runtime objects, unloaded package hit -> `LayerAbsent` /
+`None`, closing open question 3). No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-NNN`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
