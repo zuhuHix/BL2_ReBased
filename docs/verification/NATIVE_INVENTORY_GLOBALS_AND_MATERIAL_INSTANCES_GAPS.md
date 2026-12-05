@@ -10,7 +10,7 @@ confirmed by live checks. Another lane implements this note from the behavior sp
 
 ## 1. Scope and Closure Summary
 
-This note closes all **13** remaining `NotRead` stops across two inventory native modules:
+This note addresses the **13** recorded `NotRead` stops across two inventory native modules:
 
 - **`crates/ow-inventory/src/globals.rs`** (7 `NotRead` sites):
   - 3 sites closed with full native behavior rules (`WillowGlobals.GetGlobalsDefinition` first-load path for null and
@@ -136,7 +136,7 @@ on `GearboxFramework.PopulationMaster`.
             `OnActorDeath(TheActor)` on it.
        3. Runs the internal opportunity removal notification (shared unchanged by `PopulationMaster` and
           `WillowPopulationMaster`) with `(opp_idx, TheActor, entry.CreationFlags, entry.Reuse, entry.SpawnFactory)`:
-          - Guards on `tracker.OpportunityOutermostName` being non-null (`None` FName skips this entire step).
+          - Guards on `tracker.OpportunityOutermostName` being non-null (a `None` name skips this entire step).
           - If `TheActor` is non-null **and** `tracker.LoadedOpportunity` is non-null: dispatches the subclass-specific
             opportunity actor-removed handler (section 2.3.1 below) and returns.
           - Otherwise (either `TheActor` is null or `tracker.LoadedOpportunity` is null): appends a new
@@ -247,7 +247,7 @@ Status: **UNVERIFIED** in the running game (high confidence from binary inspecti
 Across all 9 cooked script packages, `Engine.MeshComponent` has **exactly 20** classes (itself plus 19 subclasses).
 Every class dispatches to one of **four** native `GetMaterial` implementations based on its nearest native ancestor:
 
-1. **`SkeletalMeshComponent` family (8 classes — identical to already-implemented `USkeletalMeshComponent::GetMaterial`):**
+1. **`SkeletalMeshComponent` family (8 classes — identical to already-implemented `Engine.SkeletalMeshComponent.GetMaterial`):**
    - `Engine.SkeletalMeshComponent`
    - `GearboxFramework.GearboxSkeletalMeshComponent`
    - `WillowGame.CustomSkeletalMeshComponent`
@@ -261,7 +261,7 @@ Every class dispatches to one of **four** native `GetMaterial` implementations b
      else null). Extending the existing family check in `material_instances.rs` to check inheritance from
      `Engine.SkeletalMeshComponent` covers all 8 classes (and any script subclass of them) automatically.
 
-2. **`StaticMeshComponent` family (7 classes — `UStaticMeshComponent::GetMaterial`):**
+2. **`StaticMeshComponent` family (7 classes — `Engine.StaticMeshComponent.GetMaterial`):**
    - `Engine.StaticMeshComponent`
    - `Engine.BlockingMeshComponent`
    - `Engine.CoverMeshComponent`
@@ -282,7 +282,7 @@ Every class dispatches to one of **four** native `GetMaterial` implementations b
      boundary (`NotPorted` if the host has not loaded native `StaticMesh` LOD element materials, or implemented
      directly if the host exposes LOD 0 `MaterialIndex -> Material` lookup).
 
-3. **`ApexComponentBase` family (4 classes — `UApexComponentBase::GetMaterial`):**
+3. **`ApexComponentBase` family (4 classes — `Engine.ApexComponentBase.GetMaterial`):**
    - `Engine.ApexComponentBase`
    - `Engine.ApexDynamicComponent`
    - `Engine.ApexStaticComponent`
@@ -298,7 +298,7 @@ Every class dispatches to one of **four** native `GetMaterial` implementations b
      None` -> null) resolve directly from reflected properties. A negative `ElementIndex` on `ApexComponentBase`
      (binary assertion) or a fallback into a non-null `ApexAsset` stops with `NotPorted`.
 
-4. **Base `Engine.MeshComponent` (1 class — `UMeshComponent::GetMaterial`):**
+4. **Base `Engine.MeshComponent` (1 class — `Engine.MeshComponent.GetMaterial`):**
    - **Rule:**
      - Checks `ElementIndex < this.Materials.len()` (signed comparison without a lower-bound check; in the binary a
        negative `ElementIndex` triggers an array bounds assertion).
@@ -343,7 +343,7 @@ Across all 9 cooked script packages, the 3 `MaterialInstance` classes behave as 
 3. **`Engine.MaterialInstanceTimeVarying`:**
    - Performs the internal game-thread guard, then scans `this.VectorParameterValues` (array of
      `VectorParameterValueOverTime` structs, inheriting `ParameterValueOverTime`) linearly from index 0 for the **first**
-     entry whose `ParameterName == ParameterName` (exact FName comparison).
+     entry whose `ParameterName == ParameterName` (exact name comparison).
    - **If no entry matches:** appends a new `VectorParameterValueOverTime` struct initialized to:
      - `ExpressionGUID` = zero GUID (`A = 0, B = 0, C = 0, D = 0`)
      - `StartTime = -1.0`

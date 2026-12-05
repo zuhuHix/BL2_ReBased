@@ -12,7 +12,7 @@ listing structure. **Every rule here is UNVERIFIED in the running game.**
 `ApplyBodyClassStartingValues` ends.
 
 **Read since (2026-12-05, decision `2026-12-05-83`):** `docs/verification/NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md`
-closes all 6 remaining `NotRead` stops in `crates/ow-inventory/src/equip/material_instances.rs`, recording the
+addresses the 6 recorded `NotRead` stops in `crates/ow-inventory/src/equip/material_instances.rs`, recording the
 exhaustive `MeshComponent.GetMaterial` dispatch across all 20 subclasses, the exhaustive `MaterialInstance.SetParent`
 and `SetVectorParameterValue` dispatch across all 3 `MaterialInstance` classes (including
 `MaterialInstanceTimeVarying`), and the `NotPorted` reclassification of the 3 host residency / class-load / stand-in

@@ -62,7 +62,7 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-INVENTORY-GLOBALS-AND-MATERIAL-INSTANCES-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-inventory-globals-and-material-instances-gaps from main 36afe723):** AI-assisted (Antigravity).
-`NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md` closes all 13 remaining `NotRead` stops across
+`NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md` documents the 13 recorded `NotRead` stops across
 `crates/ow-inventory/src/globals.rs` (7 sites) and `crates/ow-inventory/src/equip/material_instances.rs` (6 sites):
 (1) `WillowGlobals.GetGlobalsDefinition` first-load path (both null and non-`GlobalsDefinition` values) overwrites
 `TheGlobalsDefinition` from `DefaultGlobalsDefinitionName` and numbers `ChallengeList.PlayerChallenges`

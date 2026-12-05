@@ -9,8 +9,8 @@ AI-assisted (Antigravity). Lane `ANALYST-INVENTORY-GLOBALS-AND-MATERIAL-INSTANCE
 (6 `NotRead` sites) together hold 13 remaining `NotRead` stops from earlier partial bindings
 (`docs/verification/NATIVE_WILLOW_GLOBALS.md`, decision `2026-11-19-85`;
 `docs/verification/NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md`, decision `2026-11-25-75`). This decision records the
-clean-room binary and package analysis that closes all 13 `NotRead` stops so a follow-up implementer lane can replace
-every remaining `NotRead` in both files with either the exact native rule or a `NotPorted` host-boundary error.
+clean-room binary and package analysis addressing the 13 recorded `NotRead` stops so a follow-up implementer lane can
+replace those `NotRead` sites in both files with either the exact native rule or a `NotPorted` host-boundary error.
 
 ## Decision
 
