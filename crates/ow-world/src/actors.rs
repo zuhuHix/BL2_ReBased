@@ -607,6 +607,11 @@ impl Actors {
         self.actor_class
     }
 
+    #[cfg(test)]
+    pub(crate) fn destroying_len(&self) -> usize {
+        self.destroying.len()
+    }
+
     pub fn world_info(&self) -> Option<ObjRef> {
         self.world_info
     }
@@ -1411,21 +1416,54 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
         .map_err(borrow_mut_err)?
         .destroying
         .push(actor);
-    let events = (|| {
+    let events = (|| -> Result<bool, VmError> {
         send_event(vm, actor, "Destroyed", Vec::new())?;
         if let Some(drop) = &drop {
             world_drop(vm, actor, drop)?;
         }
-        set_owner(vm, actor, None)
+        // Unbasing (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md §4.2; Off only, UNVERIFIED):
+        // right after Destroyed() / PostScriptDestroyed and before untouching and SetOwner(None).
+        if off {
+            if object(&vm.space, actor, "Base")?.is_some() {
+                crate::world::set_base::commit_unbase(vm, actor)?;
+                if is_destroyed(&vm.space, actor)? {
+                    return Ok(true);
+                }
+            }
+            let attached_snapshot: Vec<ObjRef> =
+                objects(&vm.space, actor, "Attached")?.into_iter().flatten().collect();
+            for child in attached_snapshot {
+                // Skip children already freed or heap-destroyed by an earlier callback before checking residency.
+                if !vm.space.heap.contains(child) || vm.space.heap.get(child)?.destroyed {
+                    continue;
+                }
+                crate::world::set_base::resident(vm, child)?;
+                if !is_destroyed(&vm.space, child)? && object(&vm.space, child, "Base")? == Some(actor) {
+                    crate::world::set_base::commit_unbase(vm, child)?;
+                }
+            }
+            if !objects(&vm.space, actor, "Attached")?.is_empty() {
+                set_field(&mut vm.space, actor, "Attached", Value::array(Vec::new()))?;
+            }
+            if is_destroyed(&vm.space, actor)? {
+                return Ok(true);
+            }
+            // Recheck live contacts after Destroyed() and unbase callbacks (Detach/BaseChange) before SetOwner(None):
+            // until EndTouch is implemented, a newly added Touching contact must not leave a live neighbor dangling.
+            check_no_live_touching(vm, actor)?;
+        }
+        set_owner(vm, actor, None)?;
+        if off && is_destroyed(&vm.space, actor)? {
+            return Ok(true);
+        }
+        Ok(false)
     })();
     // A NotYet after the first write is terminal (the hub's ruling): marked, its kind kept; nothing rolled back.
     let events = if off { events.map_err(after_writes) } else { events };
-    actors
-        .try_borrow_mut()
-        .map_err(borrow_mut_err)?
-        .destroying
-        .retain(|&o| o != actor);
-    events?;
+    pop_destroying_frame(&actors, actor)?;
+    if events? {
+        return Ok(true);
+    }
     actors
         .try_borrow_mut()
         .map_err(borrow_mut_err)?
@@ -1449,6 +1487,15 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             .forget(actor);
     }
     Ok(true)
+}
+
+/// Removes the most recent active destroy frame for `actor` (leaving any outer frames intact).
+fn pop_destroying_frame(actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<(), VmError> {
+    let mut a = actors.try_borrow_mut().map_err(borrow_mut_err)?;
+    if let Some(pos) = a.destroying.iter().rposition(|&o| o == actor) {
+        a.destroying.remove(pos);
+    }
+    Ok(())
 }
 
 /// A failure after a first write (the hub's ruling): a `NotYet` gets the partial-writes mark once (`ow_core::notyet`),
@@ -1487,6 +1534,16 @@ pub(crate) enum Preflight {
     Run(Option<WorldDrop>),
 }
 
+/// Refuses if `actor.Touching` holds any live (non-destroyed) neighbor (`EndTouch` not read yet).
+fn check_no_live_touching(vm: &Vm, actor: ObjRef) -> Result<(), VmError> {
+    for t in objects(&vm.space, actor, "Touching")?.into_iter().flatten() {
+        if !is_destroyed(&vm.space, t)? {
+            return Err(NotYet::not_read("the untouch routine for a destroyed actor's neighbours", RECORD).into());
+        }
+    }
+    Ok(())
+}
+
 /// The destroy's checks, **read only** (review r1 of #481, item 1): every early answer and every refusal the routine
 /// makes before its first write, in order. [`destroy`] runs it, and so does the kill's earliest certain point (the
 /// `Dying.BeginState` wrapper, [`register`]).
@@ -1514,8 +1571,17 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
     // The attach record is changed after the writes: the scene layer must not be borrowed (review r1 of #643).
     record_ready(vm)?;
     let a = actors.try_borrow().map_err(borrow_err)?;
-    if a.destroying.contains(&actor) {
+    if !off && a.destroying.contains(&actor) {
         return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
+    }
+    if off && a.destroying.len() >= usize::try_from(vm.limits.max_call_depth).unwrap_or(usize::MAX) {
+        return Err(VmError::Script {
+            function: "Actor.Destroy".to_string(),
+            message: format!(
+                "call depth limit reached ({}) during re-entrant Actor.Destroy",
+                vm.limits.max_call_depth
+            ),
+        });
     }
     let x = space.heap.get(actor)?;
     if class_named_in_chain(space, x.class, "Controller") {
@@ -1563,18 +1629,28 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         .into());
     }
     if object(space, actor, "Base")?.is_some() {
-        return Err(NotYet::not_read("unbasing a destroyed actor (SetBase)", RECORD).into());
+        if off {
+            crate::world::set_base::preflight_unbase(vm, actor)?;
+        } else {
+            return Err(NotYet::not_read("unbasing a destroyed actor (SetBase)", RECORD).into());
+        }
     }
     for b in objects(space, actor, "Attached")?.into_iter().flatten() {
+        if !space.heap.contains(b) || space.heap.get(b)?.destroyed {
+            continue;
+        }
+        if off {
+            crate::world::set_base::resident(vm, b)?;
+        }
         if !is_destroyed(space, b)? && object(space, b, "Base")? == Some(actor) {
-            return Err(NotYet::not_read("unbasing the actors attached to a destroyed actor", RECORD).into());
+            if off {
+                crate::world::set_base::preflight_unbase(vm, b)?;
+            } else {
+                return Err(NotYet::not_read("unbasing the actors attached to a destroyed actor", RECORD).into());
+            }
         }
     }
-    for t in objects(space, actor, "Touching")?.into_iter().flatten() {
-        if !is_destroyed(space, t)? {
-            return Err(NotYet::not_read("the untouch routine for a destroyed actor's neighbours", RECORD).into());
-        }
-    }
+    check_no_live_touching(vm, actor)?;
     // The class's world-drop step, preflighted (Off; decision 2026-11-19-92).
     Ok(Preflight::Run(if off { Some(plan_world_drop(vm, actors, actor)?) } else { None }))
 }

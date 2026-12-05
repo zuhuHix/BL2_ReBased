@@ -924,6 +924,94 @@ fn validate_tree_query_layout(
     Ok(reflected_non_empty)
 }
 
+/// Marker service ensuring [`register_initialize`] is idempotent when both [`Pack`] and [`init::Pack`] register
+/// on one VM.
+struct InitializeBound;
+
+/// Binds `WillowGame.PlayerSkillTree.Initialize` idempotently (zero duplicate keys and zero `native_shadows()`
+/// when both [`Pack`] and [`init::Pack`] register on one VM).
+pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<InitializeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    let init = NATIVE_PATHS[0];
+    bind(
+        vm,
+        init,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let this = this_tree(c, init)?;
+            let trees = install(c.vm)?;
+            if trees
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                .get(this)
+                .is_some()
+            {
+                return Ok(Value::None);
+            }
+            let Some(def) = obj_arg(c, 0)? else {
+                return Err(NotYet::not_read(
+                    "PlayerSkillTree.Initialize with no definition",
+                    RECORD,
+                )
+                .into());
+            };
+            let tree = {
+                let mut cx = EvalCx::new(&mut *c.vm);
+                let d = read_tree(&mut cx, def)?;
+                SkillTree::initialize(&mut cx, d, None)?
+            };
+            trees
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                .put(this, tree);
+            Ok(Value::None)
+        }),
+    )?;
+    if let Ok(id) = vm.find_function(init)
+        && vm.is_bound_unaudited(id)
+    {
+        vm.add_service(InitializeBound)?;
+    }
+    Ok(())
+}
+
+/// Marker service ensuring [`register_has_trained_a_skill_of_type`] is idempotent when both [`Pack`] and
+/// [`init::Pack`] register on one VM.
+struct HasTrainedASkillOfTypeBound;
+
+/// Binds `WillowGame.PlayerSkillTree.HasTrainedASkillOfType` idempotently (zero duplicate keys and zero
+/// `native_shadows()` when both [`Pack`] and [`init::Pack`] register on one VM). In `ParityMode::Off` uses the
+/// uninitialized-safe query handler; `ParityMode::Reference` keeps the initialized-tree-only handler.
+pub fn register_has_trained_a_skill_of_type(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<HasTrainedASkillOfTypeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    let trained = NATIVE_PATHS[5];
+    if vm.parity == ParityMode::Off {
+        bind(vm, trained, Rc::new(has_trained_of_type_native))?;
+    } else {
+        bind(
+            vm,
+            trained,
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                let (_, t) = parse_skill_type_arg(c, trained)?;
+                with_tree(c, trained, |_, tree| {
+                    Ok(Value::Bool(tree.has_trained_of_type(t)?))
+                })
+            }),
+        )?;
+    }
+    if let Ok(id) = vm.find_function(trained)
+        && vm.is_bound_unaudited(id)
+    {
+        vm.add_service(HasTrainedASkillOfTypeBound)?;
+    }
+    Ok(())
+}
+
 fn parse_skill_type_arg(c: &NativeCall<'_>, what: &str) -> Result<(u8, SkillType), VmError> {
     let b = match c.arg(0)? {
         Value::Byte(b) => *b,
@@ -1235,7 +1323,7 @@ pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
             vm.register_iterator(&key, Rc::new(handler))?;
         }
     }
-    bind(vm, HAS_TRAINED_OF_TYPE, Rc::new(has_trained_of_type_native))?;
+    register_has_trained_a_skill_of_type(vm)?;
     bind(vm, GET_ACTION_SKILL, Rc::new(get_action_skill_native))?;
     vm.add_service(TreeQueryNativesBound)?;
     Ok(())
@@ -1258,41 +1346,9 @@ impl NativePack for Pack {
     fn register(&self, vm: &mut Vm) -> Result<(), VmError> {
         install(vm)?;
         register_player_skill_query(vm)?;
+        let [_init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
+        register_initialize(vm)?;
         register_query_natives(vm)?;
-        let [init, upgrade, set, spent, action, trained] = NATIVE_PATHS;
-        bind(
-            vm,
-            init,
-            Rc::new(move |c: &mut NativeCall<'_>| {
-                let this = this_tree(c, init)?;
-                let trees = install(c.vm)?;
-                if trees
-                    .try_borrow()
-                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
-                    .get(this)
-                    .is_some()
-                {
-                    return Ok(Value::None);
-                }
-                let Some(def) = obj_arg(c, 0)? else {
-                    return Err(NotYet::not_read(
-                        "PlayerSkillTree.Initialize with no definition",
-                        RECORD,
-                    )
-                    .into());
-                };
-                let tree = {
-                    let mut cx = EvalCx::new(&mut *c.vm);
-                    let d = read_tree(&mut cx, def)?;
-                    SkillTree::initialize(&mut cx, d, None)?
-                };
-                trees
-                    .try_borrow_mut()
-                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
-                    .put(this, tree);
-                Ok(Value::None)
-            }),
-        )?;
         bind(
             vm,
             upgrade,
@@ -1346,16 +1402,7 @@ impl NativePack for Pack {
                     with_tree(c, action, |_, t| Ok(Value::Object(t.action_skill)))
                 }),
             )?;
-            bind(
-                vm,
-                trained,
-                Rc::new(move |c: &mut NativeCall<'_>| {
-                    let (_, t) = parse_skill_type_arg(c, trained)?;
-                    with_tree(c, trained, |_, tree| {
-                        Ok(Value::Bool(tree.has_trained_of_type(t)?))
-                    })
-                }),
-            )?;
+            register_has_trained_a_skill_of_type(vm)?;
         }
         Ok(())
     }

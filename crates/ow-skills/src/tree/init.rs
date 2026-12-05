@@ -357,7 +357,9 @@ impl NativePack for Pack {
                 init_player_skill_tree(c.vm, controller)?;
                 Ok(Value::None)
             }),
-        )
+        )?;
+        super::register_initialize(vm)?;
+        super::register_has_trained_a_skill_of_type(vm)
     }
 }
 
