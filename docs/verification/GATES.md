@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-SET-PHYSICS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-set-physics-gaps from main ef0b55b3):**
+AI-assisted (Antigravity). NATIVE_SET_PHYSICS_GAPS.md (decision `2026-12-05-NNN`) closes the remaining unread native
+gaps in `crates/ow-world/src/world/set_physics.rs` across all 410 `Engine.Actor` subclasses (339 native + 71
+script-only): (1) all 7 `setPhysics` overrides (`Actor`, `Pawn`, `SVehicle` mode filter with `bAllowPhysFlying`,
+`WillowPawn`, `WillowAIPawn`, `DeployableTurretActor` forcing `PHYS_Custom (14)`, and `ApexDestructibleActor` /
+`WillowAICranePawn` no-ops); (2) `WillowAIPawn` `NAV_MESH` (`MyWillowMind.WillowNav`, `FixMode == PathFix_Failed`,
+`CachedPathParams.SearchExtent`, `ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination`, `Anchor`
+validity) and `RIGID_EVENT` (`WillowAIPawn.Stagger(None)`); (3) all 4 `SetBase` overrides across all 410 `Actor`
+classes (`Actor` + 5 thunks, `Pawn` writing `Floor`, `WillowAIPawn` restoring non-zero `Floor` when
+`AIClass.bIsCrawler`), resolving `BASE_CLEAR` and `BASE_SETTER`; (4) all 4 `FindBase` / 2 `FindFloor` overrides
+(`NavigationPoint`/`TargetPoint`/`DynamicPylon` no-op when `WorldInfo.bBegunPlay`, `DeployableTurretActor`,
+`WillowVehicle` fallback) and `BASE_EXTENT` (`AActor::GetCylinderExtent` -> `Actor.GetBoundingCylinder`); (5)
+`CylinderComponent::LineCheck` swept-box equations and remaining geometry/residency boundaries. Zero Hub rulings
+needed. No code changed; ctest, verify_packages, and cargo tests not run. `leak_gate.py --range origin/main..HEAD`:
+0 error(s), 0 warning(s); `git diff --check origin/main..HEAD`: clean.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
