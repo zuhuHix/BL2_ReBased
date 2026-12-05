@@ -2,9 +2,11 @@
 //! that `ow-world`'s player-controller query runs ([`player_controller_of`]). UNVERIFIED in the running game.
 
 use ow_core::NotYet;
+use ow_defs::store::DefStore;
+use ow_object::heap::ObjectSpace;
 use ow_object::ids::ObjRef;
 
-use super::implements_interface;
+use super::{implements_interface, implements_interface_read_only};
 use crate::api::{AttrError, WorldParts};
 
 /// The player-behavior interface, the first test (NATIVE_ITEM_RULES.md; a top-level class export of `WillowGame.upk`,
@@ -39,6 +41,28 @@ pub fn player_controller_of(
     }
     let master = WorldParts::new(&mut *parts.space, parts.defs.as_deref_mut());
     if implements_interface(master, source, PLAYER_MASTER_INTERFACE, WHO)? {
+        return Err(NotYet::not_ported(
+            "PlayerControllerAttributeContextResolver: a source that is an IPlayerMaster and not an IPlayerBehavior \
+             (its GetPlayerMasterPlayerController call is not run here)",
+            RECORD_PLAYER_CONTROLLER,
+        )
+        .into());
+    }
+    Ok(None)
+}
+
+/// Strictly read-only, load-free counterpart to [`player_controller_of`]: checks `IPlayerBehavior` then
+/// `IPlayerMaster` against already-resident interface metadata in `DefStore::code()` without loading packages or
+/// mutating `DefStore`.
+pub fn player_controller_of_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    source: ObjRef,
+) -> Result<Option<ObjRef>, AttrError> {
+    if implements_interface_read_only(space, defs, source, PLAYER_BEHAVIOR_INTERFACE, WHO)? {
+        return Ok(Some(source));
+    }
+    if implements_interface_read_only(space, defs, source, PLAYER_MASTER_INTERFACE, WHO)? {
         return Err(NotYet::not_ported(
             "PlayerControllerAttributeContextResolver: a source that is an IPlayerMaster and not an IPlayerBehavior \
              (its GetPlayerMasterPlayerController call is not run here)",
