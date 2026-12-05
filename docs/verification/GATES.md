@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-SET-PHYSICS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-set-physics-gaps from main ef0b55b3):**
+AI-assisted (Antigravity). NATIVE_SET_PHYSICS_GAPS.md (decision `2026-12-05-27`) documents clean-room contracts for the
+remaining unread native gaps in `crates/ow-world/src/world/set_physics.rs` across all 410 `Engine.Actor` subclasses
+(339 native + 71 script-only; runtime refusals remain on `main` awaiting implementation): (1) all 7 `setPhysics`
+overrides (`Actor`, `Pawn`, `SVehicle` mode filter with `bAllowPhysFlying`, `WillowPawn`, `WillowAIPawn`,
+`DeployableTurretActor` forcing `PHYS_Custom (14)`, and `ApexDestructibleActor` / `WillowAICranePawn` no-ops); (2)
+`WillowAIPawn` `NAV_MESH` (`MyWillowMind.WillowNav`, `FixMode == PathFix_Failed`, `CachedPathParams.SearchExtent`,
+`ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination`, `Anchor` validity) and `RIGID_EVENT`
+(`WillowAIPawn.Stagger(None)`); (3) all 4 `SetBase` overrides across all 410 `Actor` classes (`Actor` + 5 thunks,
+`Pawn` writing `Floor`, `WillowAIPawn` restoring non-zero `Floor` when `AIClass.bIsCrawler`), resolving `BASE_CLEAR`
+and `BASE_SETTER`; (4) all 4 `FindBase` / 2 `FindFloor` overrides (`NavigationPoint`/`TargetPoint`/`DynamicPylon` no-op
+when `WorldInfo.bBegunPlay`, `DeployableTurretActor`, `WillowVehicle` fallback) and `BASE_EXTENT`
+(`AActor::GetCylinderExtent` -> `Actor.GetBoundingCylinder`); (5) `CylinderComponent::LineCheck` swept-box equations
+and remaining geometry/residency boundaries. Zero Hub rulings needed. No code changed, so no measured number moved.
+UNVERIFIED in game. Decision `2026-12-05-27`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
