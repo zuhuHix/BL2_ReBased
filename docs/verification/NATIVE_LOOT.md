@@ -323,10 +323,13 @@ player at the region's game stage (below).
 - **Open:** the party of players it is given to beyond the single local player.
 
 ## WillowPawn.GetGameStageForSpawnedInventory / SetGameStageForSpawnedInventory
-- **Does:** these accessors hold the *item game stage* a pawn rolls its loot at (field `GameStageForSpawnedInventory` on
-  `WillowAIPawn`). The value is written by script at spawn (overview above). The accessors themselves are virtual calls that
-  could not be resolved from the class tables; they are read as plain field reads and writes.
-- **Open:** whether the base `WillowPawn` version returns its own `GameStage` for non-AI pawns (read as likely).
+- **Read since (2026-12-04, UNVERIFIED in game):** see
+  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 2 for the
+  resolved rules across `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn`: `WillowAIPawn`'s setter clamps values
+  below `2` to `1` (`max(NewGameStage, 1)`) on `GameStageForSpawnedInventory` while `WillowPawn` and `WillowPlayerPawn`
+  inherit a no-op setter; `WillowAIPawn`'s getter reads `GameStageForSpawnedInventory`, while `WillowPawn` and
+  `WillowPlayerPawn` delegate to `IBalancedActor.GetGameStage()` (`WillowPawn.GameStage`, with the UVHM Overpower check
+  on `WillowPlayerPawn`). Both fields are identified by layout fit, UNVERIFIED (fitted).
 
 ## BalanceModifierDefinition natives
 - **GetAmmoDropsPerPlayerMultiplier(Context, GameStage):** returns 1.0 unless a game is running and the local player's

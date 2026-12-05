@@ -79,13 +79,17 @@ used only for replication is an inference.** Its readers were not traced beyond 
    1. state := 1 (unregistered);
    2. the record's `PID` goes onto a kernel-wide list of consumers to release. When that list is drained, and
       whether the `PID` can be handed out again before then, was not read (open question 2);
-   3. if the kernel's "current consumer" `PID` is this one, it is reset to -1;
+   3. if the kernel's debug watch `PID` is this one, it is reset to -1 (corrected from "current consumer" `PID` in
+      [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2);
    4. **every running thread whose consumer is this `PID` is stopped**: its per-thread state slot is released, and
       the thread is marked finished (thread state 2), so it does not run again;
-   5. if the record's deferred-provider count is not 0, every entry of this `PID` is removed from the deferred queue,
-      and the count is set to 0 (in every case of this branch);
-   6. a kernel-wide sweep runs over the kernel's provider and process lists (what it collects was not read in
-      detail: open question 3).
+   5. if the record's pending provider-removal count is not 0, every entry of this `PID` is removed from
+      `ProviderRemovalList`, and the count is set to 0 (corrected from "deferred queue" in
+      [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2);
+   6. a per-consumer cleanup sweep runs for this consumer (corrected from "kernel-wide sweep" and read in detail in
+      [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.3:
+      sequence-owner cleanup callbacks, unique `Providers` refcounts into `ProvidersIndexFreeList`, object variables
+      into `ObjectVariablesIndexFreeList`, and dynamic behaviors).
 4. **Set the caller's handle `PID` to -1**, whatever step 3 did. A handle that already named no consumer also comes
    back -1.
 
@@ -107,8 +111,11 @@ Implement from this section and section 1. The kernel pack's terms (process, `PI
   every case, including an unknown or -1 `PID`. A `PID` another crate owns (an `Owner::Crate`): routing it to that
   owner, or answering `NotYet`, is the implementer's call. Do not guess a teardown for a consumer the kernel does not
   hold.
-- **`PID` reuse after unregistering is not read** (open question 2). Until it is, the implementer should keep a
-  released `PID` out of the allocator, or answer `NotYet` on a reuse that would change a result, and not invent a rule.
+- **`PID` reuse, teardown order, and allocators (read since):** see
+  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) sections 4.2 to 4.4
+  (same-tick `PID`s remain occupied in `ProcessDeathList` and are not reused; each kernel tick drains
+  `ProcessDeathList` onto `Processes`'s LIFO free list for cross-tick LIFO reuse; section 4.4 specifies the full Off
+  teardown, sequence-owner callback refusal, and `Providers` / `ObjectVariables` allocator contract).
 - Both rules are the same in Reference. The C++ binds neither, so Reference may keep the stub (decision 2026-11-16-50).
 
 Synthetic tests to write: Begin on a registered `PID`, on -1 and on an unknown `PID` (all return, handle unchanged);
@@ -118,8 +125,9 @@ second Force only writes -1); Force on -1 and on an unknown `PID` (handle -1, no
 ## Open questions (analyst)
 
 1. Who reads a sequence's slot number (32 = none), and whether anything but the replication path does. Read since:
-   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.1 (only
-   `ProcessReplicatedBehaviorConsumerState` among core paths; Off no-op confirmed safe for single-player).
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.1 (among the
+   five examined paths, only `ProcessReplicatedBehaviorConsumerState` reads the slot number; server-side replication
+   packer untraced; single-player Off no-op is an inference, `UNVERIFIED` in game).
 2. When the list of consumers to release is drained, and whether a released `PID` can be given out again (it links to
    D50's open item "the allocator is not read"). Read since:
    [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2 (drained

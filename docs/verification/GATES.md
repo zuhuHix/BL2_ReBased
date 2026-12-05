@@ -65,11 +65,14 @@ base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Ne
 measured number changed. Evidence for future Off implementation in
 [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-11):
 `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
-`EventTag`, `DefaultTemplateGroup`, or `WillowDialogManager`, else `TriggerGroupEvent`),
+`EventTag`, `DefaultTemplateGroup`, or `WillowDialogManager`; native dispatches `WillowDialogManager.TriggerGroupEvent`
+when both are present, while Off returns typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until
+`TriggerGroupEvent` dispatch is ported),
 `WillowPawn`/`WillowPlayerPawn`/`WillowAIPawn` `GetGameStageForSpawnedInventory` and
 `SetGameStageForSpawnedInventory`, `AdjustDamage` stage 10 `ShieldVar` fallback (`SetShieldStrength` no-op without
-pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers, tick `ProcessDeathList` drain into `Processes`
-LIFO free list, per-consumer unregister sweep, and `Providers`/`ObjectVariables` allocators). UNVERIFIED in game.
+pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
+`ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
+`ObjectVariables` allocators). UNVERIFIED in game.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /

@@ -121,9 +121,8 @@ Both script entry points dispatch virtually on `WillowPawn`:
     `WillowPlayerPawn` overrides:
     1. Checks that the world exists, `WorldInfo` exists, and `WorldInfo.GRI` casts to `WillowGameReplicationInfo`.
     2. Calls `GRI.GetCurrPlaythrough()` (which reads `WillowGameReplicationInfo.CurrentPlaythrough`,
-       [NATIVE_LINKS_3_4_TAIL.md](NATIVE_LINKS_3_4_TAIL.md) section 5). Checks whether
-       `CurrentPlaythrough + 1 > 2` (in 32-bit signed arithmetic: playthrough 2 or higher, i.e., UVHM, excluding
-       signed overflow at `i32::MAX`).
+       [NATIVE_SETTINGS_FILL.md](NATIVE_SETTINGS_FILL.md) section 3). Checks whether `CurrentPlaythrough + 1 > 2`
+       (playthrough 2 or higher, i.e., UVHM, excluding signed wraparound at `i32::MAX`).
     3. Checks that the pawn's `Controller` casts to `WillowPlayerController`.
     4. Compares `self.GetExpLevel()` (`IBalancedActor` experience-level virtual) against the global maximum possible
        player level cap (base 50 plus installed level-cap DLC increments, the same helper called by
@@ -216,17 +215,23 @@ Because stage 10 talks to the victim strictly through `IDamageable` (`GetShieldS
 2. **Positive `ShieldVar` entry:** when `ShieldArmor` resolves to no pool and `ShieldVar > 0`, `GetShieldStrength()`
    returns `S_before = ShieldVar as f32 > 0.0` and `GetMaxShieldStrength()` returns
    `S_max = ShieldMaxVar as f32`.
-3. **Identical stage 10 math:** healing check, shield-penetration roll, `ShieldDamageModifier`, pawn damage-type
-   resistance, `effective = damage * factor * pawn_modifier`, `absorbed = effective.min(S_before)`,
-   `new_value = S_before - absorbed`, `carry = (effective - absorbed) / factor` when `factor > 0.0` (else `0.0`),
-   summary `DamageDealtToShields` and `ShieldReduction`, and carried working damage all run identically to the
-   pool-backed path.
+3. **Identical stage 10 math and resist notification:** healing check, shield-penetration roll, `ShieldDamageModifier`
+   (on `WillowGame.WillowDamageTypeDefinition`, else `1.0`), pawn damage-type resistance,
+   `effective = damage * factor * pawn_modifier`, `absorbed = effective.min(S_before)`,
+   `new_value = S_before - absorbed`, and carried working damage
+   `carry = (effective - absorbed) / factor` when `factor > 0.0` (else `0.0`) all run identically to the pool-backed
+   path. Resist feedback runs before absorption feedback when `DamageTypeDef` is a `WillowDamageTypeDefinition`,
+   `Instigator` is non-None, and the combined multiplier is below `WillowDamagePipeline.ResistDamageReductionThreshold`.
 4. **Write-back is a no-op:** `SetShieldStrength(new_value)` sees an invalid `ShieldArmor` reference and writes
    nothing. `ShieldVar` stays unchanged.
-5. **Recent-damage tracking and depletion:** when `absorbed > 0.0`, `RecordRecentDamage` runs with severity
-   `absorbed / S_max` (from `ShieldMaxVar`, using `2026-12-04-05`'s tracker contract) and `NotifyRecentDamage` runs.
-   When `new_value <= 0.0`, `OnShieldDepleted` runs (`2026-12-04-07`), where its `ShieldArmor`-gated skill-event and
-   combat-music block is skipped (no valid pool) and only the cloak / AI lost-shield animation checks execute.
+5. **Depletion before the summary tail:** when `new_value <= 0.0`, `OnShieldDepleted` runs (`2026-12-04-07`), where its
+   `ShieldArmor`-gated skill-event and combat-music block is skipped (no valid pool) and only the cloak / AI lost-shield
+   animation checks execute.
+6. **Summary and recent-damage tail (after depletion):** when `absorbed > 0.0`, stage 10 records summary
+   `DamageDealtToShields`, `ShieldReduction`, and `DamageSeverityPercent = absorbed / S_max` (with `S_max` from
+   `ShieldMaxVar`). `RecordRecentDamage` (`DamagedPawn.RecentDamage`, using `2026-12-04-05`'s tracker contract) is gated
+   on `DamageTypeDef` being a `WillowGame.WillowDamageTypeDefinition`, and `NotifyRecentDamage` is gated on `Instigator`
+   being non-None.
 
 ### 3.3 Off preflight and commit contract (`crates/ow-combat/src/shield_stage.rs`)
 
@@ -240,17 +245,23 @@ Because stage 10 talks to the victim strictly through `IDamageable` (`GetShieldS
     - If `ShieldVar <= 0`, return `Ok(None)`.
     - Otherwise set `shield = ShieldVar as f32` and `pool = None`, and continue into the exact same healing,
       shield-penetration, player-instigator, `ShieldDamageModifier`, pawn-resistance, `effective`, `absorbed`,
-      `new_value`, and `carry` computation as the pool path.
+      `new_value`, `carry`, and resist-notification computation as the pool path.
   - Pool commit preflight (`preflight_commit`) runs **only when `pool` is `Some(p)` and `absorbed != 0.0`**. When
-    `pool` is `None`, no pool write will happen, so `preflight_commit` is skipped.
+    `pool` is `None`, no pool write occurs, so `preflight_commit` is skipped and the nominal `absorbed` shield damage
+    feeds the post-depletion tail.
+  - When `new_value <= 0.0`, run the same `OnShieldDepleted` preflight/routing as the pool path (prior to the summary
+    tail).
   - When `pool` is `None` and `absorbed > 0.0`: read `ShieldMaxVar` (declared scalar `IntProperty`,
-    `array_dim == 1`, else `VmError::Script`) as the max-shield divisor for `RecordRecentDamage`. If
+    `array_dim == 1`, else `VmError::Script`) as the max-shield divisor for `DamageSeverityPercent`. If
     `ShieldMaxVar <= 0`, refuse before any write with `NotRead` ("AdjustDamage stage 10: ShieldVar hit with
     non-positive ShieldMaxVar") so Off neither commits NaN/infinity nor invents a clamp. If `ShieldMaxVar > 0`,
-    require `absorbed / (ShieldMaxVar as f32)` to be finite (else `VmError::Script`), then run the same
-    `RecordRecentDamage` / `NotifyRecentDamage` preflight as the pool path.
-  - When `new_value <= 0.0`, run the same `OnShieldDepleted` preflight/routing as the pool path.
-- In `check_commit` and `commit_shield`: when `plan.pool` is `None`, return `Ok(())` (no write).
+    require `DamageSeverityPercent = absorbed / (ShieldMaxVar as f32)` to be finite (else `VmError::Script`), gate
+    `RecordRecentDamage` on `DamageTypeDef` being a `WillowGame.WillowDamageTypeDefinition`, and gate
+    `NotifyRecentDamage` on `Instigator` being non-None (matching the pool path's guards and resist-then-absorption
+    order).
+- In `check_commit` and `commit_shield`: when `plan.pool` is `None`, skip the pool write while preserving the existing
+  resist notification, depletion routing, summary tail, `WillowDamageTypeDefinition`-gated `RecentDamage` write, and
+  `Instigator`-gated absorption notification order.
 
 **Synthetic tests to write:**
 - No valid `ShieldArmor` pool and `ShieldVar <= 0`: stage 10 returns `Ok(None)` and writes nothing.
@@ -276,84 +287,73 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
   `31` while the consumer's "gets slot numbers" flag is set and its slot counter is below 32 (incrementing the
   counter each time), or `32` ("no slot") otherwise. `BeginNondeterministicProviderRegistration` sets the consumer's
   slot counter to `32` so all later sequences get `32`.
-- Across the kernel's event activation (`ActivateBehaviorEvent`), thread stepping, sequence-enabled query
-  (`IsBehaviorSequenceEnabled`), replicated event delivery (`ProcessReplicatedBehaviorEvent`), and replicated
-  consumer-state sync (`ProcessReplicatedBehaviorConsumerState`), **only `ProcessReplicatedBehaviorConsumerState`
-  reads the sequence slot number**: for each sequence with `slot < 32`, it tests bit `(1 << slot)` in the 32-bit
-  replicated sequence-enabled bitmask and starts or stops the sequence to match server state.
-- `ProcessReplicatedBehaviorEvent` matches sequences by list position, not slot number; `ActivateBehaviorEvent` and
-  thread stepping never read the slot number.
-- **Caveat:** the server-side replication packer that builds `ReplicatedBehaviorConsumerState` (the twin of
-  `ProcessReplicatedBehaviorConsumerState`) was not separately traced. No single-player gameplay path reads the slot
-  number, so `BeginNondeterministicProviderRegistration`'s Off no-op (after handle check, handle unchanged) is
-  confirmed safe for single-player and headless Off (`UNVERIFIED` live).
+- Among the five kernel paths examined (`ActivateBehaviorEvent`, thread stepping, `IsBehaviorSequenceEnabled`,
+  `ProcessReplicatedBehaviorEvent`, and `ProcessReplicatedBehaviorConsumerState`), only
+  `ProcessReplicatedBehaviorConsumerState` reads the sequence slot number: for each sequence with `slot < 32`, it tests
+  bit `slot` in the replicated sequence-enabled bitmask (one flag per slot `0..31`) and starts or stops the sequence to
+  match server state.
+- `ProcessReplicatedBehaviorEvent` matches sequences by list position rather than slot number; `ActivateBehaviorEvent`,
+  `IsBehaviorSequenceEnabled`, and thread stepping do not read the slot number.
+- **Scope and inference caveat (`UNVERIFIED` in game):** the server-side replication packer that constructs
+  `ReplicatedBehaviorConsumerState` (the counterpart of `ProcessReplicatedBehaviorConsumerState`) was not traced, and
+  no live session was run. That `BeginNondeterministicProviderRegistration`'s Off no-op (after handle check, handle
+  unchanged) has no gameplay impact in single-player and headless Off is therefore an **inference from the five examined
+  paths, `UNVERIFIED` in game**.
 
 ### 4.2 Open question 2: `ProcessDeathList` drain timing, `Processes` allocator, and `PID` reuse
 
-- **`Processes` table and `PID` allocator:** `Processes` tracks occupied consumer slots, an active process count, a
-  high-water mark, and a **LIFO free list** (`FirstFreeIndex`, `-1` when empty).
-- **`RegisterBehaviorConsumer` allocation:**
-  1. If `FirstFreeIndex != -1`, pops `FirstFreeIndex`, marks the slot occupied, increments the active process count,
-     and returns that `PID`.
-  2. Otherwise increments the high-water mark, marks the new slot occupied, increments the active process count, and
-     returns the new `PID`.
-- **What `ForceUnregisterBehaviorConsumer` does immediately (with two terminology corrections to
-  `NATIVE_BEHAVIOR_PROVIDERS.md`):**
-  1. If the consumer's state is already 1 (unregistered), does nothing to the kernel (still writes `-1` to the
-     caller's handle).
-  2. Sets `state := 1` and appends `PID` to `ProcessDeathList`. **It does NOT push `PID` onto `FirstFreeIndex` yet.**
-  3. If the kernel's **watched-process `PID`** equals `PID`, resets it to `-1`. (Correction to
-     `NATIVE_BEHAVIOR_PROVIDERS.md`: the console commands `bwatch` and `bunwatch` confirm this field is the debug
-     watch `PID`, not an active-execution "current consumer `PID`".)
-  4. Stops every running thread for `PID` (releases per-thread state and sets thread state to 2).
-  5. If the consumer's pending-removal counter is non-zero, removes every entry for `PID` from
-     `ProviderRemovalList` and sets the counter to 0. (Correction to `NATIVE_BEHAVIOR_PROVIDERS.md`: this queue
-     holds pending provider removals queued by `RemoveBehaviorProviderFromConsumer`, not deferred registrations.)
-  6. Runs the per-consumer unregister sweep (section 4.3).
-  7. Writes `-1` into the caller's by-reference handle (even when the handle had no live consumer).
-- **When `ProcessDeathList` is drained:** on **every `BehaviorKernel` tick**, in three phases:
-  1. **Drain `ProviderRemovalList`:** for each queued `(PID, ProviderIndex)` whose consumer is still active, stops
-     threads belonging to that provider, notifies sequence owners, clears that provider's dynamic behaviors and
-     object variables, decrements `Providers[ProviderIndex]` refcount, removes the provider's sequences from the
-     consumer, and resets each touched consumer's pending-removal counter to 0.
-  2. **Drain `ProcessDeathList`:** walks `ProcessDeathList` head to tail. For each `PID` still in range and marked
-     occupied: sets `state := 0`, sets `record.PID := -1`, clears the consumer pointer and any remaining per-consumer
-     lists (sequences, dynamic behaviors, variables), decrements the active process count, marks the slot free, and
-     **pushes `PID` onto the head of `Processes`'s LIFO free list (`FirstFreeIndex`)**. Empties `ProcessDeathList`.
-  3. **Tick `ActiveThreads`:** removes threads already in state 2 or whose consumer slot is no longer occupied, and
-     advances the rest.
-- **Consequence for `PID` reuse (Maya's Phaselock `Skill.Activate` / `Skill.Deactivate`):**
-  - **Same tick (no kernel tick between `ForceUnregisterBehaviorConsumer` and the next `RegisterBehaviorConsumer`):**
-    the dead `PID` is still occupied in `Processes` (state 1) waiting in `ProcessDeathList`, so it is **NOT reused**;
-    registration pops another already-drained free `PID` or advances the high-water mark.
-  - **After a kernel tick drains `ProcessDeathList` (normal Phaselock cooldown between casts):** the released `PID`
-    now sits at the head of `FirstFreeIndex`, so the next `RegisterBehaviorConsumer` **reuses it in LIFO order**. If
-    several consumers unregister before one tick, `ProcessDeathList` drains head-to-tail onto the LIFO stack, so the
-    last consumer drained is reused first.
+- **Consumer `PID` allocation (`RegisterBehaviorConsumer`):** the kernel's `Processes` table tracks occupied consumer
+  records, an active count, a high-water mark, and a LIFO free list (`FirstFreeIndex`, with `-1` meaning empty).
+  Registering a consumer pops and occupies the head of `FirstFreeIndex` whenever the free list is non-empty; otherwise
+  it allocates the next sequential `PID` at the high-water mark and advances it.
+- **Immediate effects of `ForceUnregisterBehaviorConsumer` (correcting two labels in `NATIVE_BEHAVIOR_PROVIDERS.md`):**
+  when called on an already-unregistered consumer (state `1`), the kernel leaves its internal tables untouched and still
+  writes `-1` to the caller's by-reference handle. On a live consumer, it transitions the consumer to the unregistered
+  state (`1`) and queues its `PID` onto `ProcessDeathList` without returning that `PID` to `FirstFreeIndex` yet. If the
+  kernel's debug watch `PID` matches this consumer, the watch `PID` resets to `-1` (the `bwatch` and `bunwatch` console
+  commands show this field is the debug watch `PID`, not an active-execution "current consumer `PID`"). The kernel then
+  stops every running thread belonging to the consumer (releasing per-thread state and marking each thread finished in
+  state `2`), drops any queued entries for that consumer from `ProviderRemovalList` when its pending-removal count is
+  non-zero and resets that count to `0` (`ProviderRemovalList` queues pending provider removals from
+  `RemoveBehaviorProviderFromConsumer`, not deferred registrations), runs the per-consumer cleanup sweep (section 4.3),
+  and writes `-1` into the caller's by-reference handle (even when the incoming handle named no live consumer).
+- **Kernel tick drain order:** each `BehaviorKernel` tick executes three phases in order:
+  - First, it drains `ProviderRemovalList`: for each queued `(PID, ProviderIndex)` whose consumer is still active, it
+    stops threads owned by that provider, notifies sequence owners, clears that provider's dynamic behaviors and object
+    variables, decrements `Providers[ProviderIndex]`'s reference count, removes that provider's sequences from the
+    consumer, and resets the consumer's pending-removal count to `0`.
+  - Second, it drains `ProcessDeathList` from head to tail: for each queued `PID` still in range and occupied, it
+    returns the consumer record to the free state (`0`), resets its stored `PID` to `-1`, clears the consumer reference
+    and remaining per-consumer lists (sequences, dynamic behaviors, variables), decrements the active process count,
+    marks the entry free, and pushes `PID` onto the head of `FirstFreeIndex`, then empties `ProcessDeathList`.
+  - Third, it ticks `ActiveThreads`, discarding threads already in finished state (`2`) or belonging to a freed consumer
+    and advancing the remaining active threads.
+- **Observable `PID` reuse (Maya's Phaselock `Skill.Activate` / `Skill.Deactivate`):**
+  - **Within the same tick** (no kernel tick between `ForceUnregisterBehaviorConsumer` and the next
+    `RegisterBehaviorConsumer`), the unregistered `PID` remains occupied in state `1` inside `ProcessDeathList` and is
+    **not reused**; the next registration pops a previously drained free `PID` or advances the high-water mark.
+  - **After a kernel tick drains `ProcessDeathList`** (such as across Phaselock cooldown), the freed `PID` sits at the
+    head of `FirstFreeIndex` and is **reused in LIFO order**. When multiple consumers unregister before a single tick,
+    head-to-tail draining onto the LIFO stack means the last consumer drained is handed out first.
 
 ### 4.3 Open question 3: unregister sweep contents and `Providers` / `ObjectVariables` allocators
 
-- **`Providers` allocator (`Providers` + `ProvidersIndexFreeList`):**
-  - `Providers` holds `(ProviderDef, RefCount)` pairs.
-  - Allocating a provider linearly scans `Providers` for an existing entry matching `ProviderDef`; if found, it
-    increments `RefCount` and returns that index (shared across consumers). Otherwise it pops an index from
-    `ProvidersIndexFreeList` if non-empty, else appends a new slot, writes `(ProviderDef, 1)`, and returns that
-    index.
-  - Releasing a provider decrements `RefCount`. When `RefCount <= 0`, it nulls the `ProviderDef` entry and pushes
-    the index onto `ProvidersIndexFreeList`.
-- **Unregister sweep (end of `ForceUnregisterBehaviorConsumer`):**
-  - It is a **per-consumer** cleanup (not a kernel-wide scan of unrelated consumers):
-    1. Nulls the consumer object pointer on the consumer record.
-    2. Walks the consumer's sequence list: for each sequence whose provider definition has a non-None sequence
-       owner/callback object, invokes its cleanup notification virtual with `(PID, sequence)`.
-    3. Releases each unique provider index referenced by the consumer's sequences once (decrementing `RefCount`, and
-       freeing into `ProvidersIndexFreeList` when `RefCount <= 0`), and sets every sequence's provider index to `-1`.
-    4. Walks the consumer's variable list: for every object-typed variable, clears its slot in `ObjectVariables` and
-       pushes its index onto `ObjectVariablesIndexFreeList`.
-    5. Walks the consumer's dynamic-behavior/event list: releases each non-None runtime object entry and clears its
-       reference.
-  - The per-consumer list storage and the `Processes` slot itself are freed during the next kernel tick's
-    `ProcessDeathList` drain (section 4.2).
+- **Deduplicated `Providers` allocator (`Providers` and `ProvidersIndexFreeList`):** each entry in `Providers` pairs a
+  provider definition with a reference count. Acquiring a provider scans `Providers` for an existing entry matching that
+  definition and increments its reference count when found, sharing one index across consumers; otherwise it reuses a
+  freed index popped from `ProvidersIndexFreeList` (or appends a new entry when the free list is empty) with reference
+  count `1`. Releasing a provider decrements its reference count and, when the count reaches `0` or below, clears the
+  definition reference and pushes the index onto `ProvidersIndexFreeList`.
+- **Per-consumer unregister cleanup (end of `ForceUnregisterBehaviorConsumer`):** the sweep operates solely on the
+  unregistering consumer rather than scanning unrelated consumers. In observable order, it clears the consumer object
+  reference on the record; walks the consumer's sequence list and invokes each sequence's cleanup notification callback
+  with `(PID, sequence)` whenever the sequence's provider definition supplies a non-None sequence owner/callback object;
+  releases each unique provider index referenced by those sequences once (decrementing its reference count in
+  `Providers`, returning the index to `ProvidersIndexFreeList` at `0` or below) and marks each sequence's provider index
+  as `-1`; clears every object-typed variable belonging to the consumer in `ObjectVariables` and pushes those indices
+  onto `ObjectVariablesIndexFreeList`; and releases each non-None runtime object in the consumer's dynamic-behavior /
+  event list while clearing its reference. Remaining per-consumer container storage and the `Processes` entry itself are
+  reclaimed during the next tick's `ProcessDeathList` drain (section 4.2).
 
 ### 4.4 Off contract for `ow-behavior`
 
@@ -362,20 +362,27 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
 - Track `Processes` with an explicit `ProcessDeathList` queue and a LIFO `free_pids` stack:
   - `RegisterBehaviorConsumer`: pop from `free_pids` if non-empty, else allocate `next_pid` (`high_water_mark`) and
     increment it.
-  - `ForceUnregisterBehaviorConsumer`: mark `state = Unregistered`, push `PID` onto `ProcessDeathList` (NOT
-    `free_pids`), clear watched `PID` if equal, stop all running threads for `PID`, drop `PID`'s entries from
-    `ProviderRemovalList`, run the per-consumer cleanup (release unique provider refcounts into
-    `ProvidersIndexFreeList`, release object-variable slots into `ObjectVariablesIndexFreeList`, release dynamic
-    behaviors, null consumer pointer), and write `-1` into the caller's handle.
-  - Kernel tick: drain `ProviderRemovalList`, then drain `ProcessDeathList` (clearing records to free and pushing
-    each freed `PID` onto `free_pids` in drain order), then tick active threads.
+  - `ForceUnregisterBehaviorConsumer`:
+    - **Preflight before any kernel mutation:** verify the caller's by-reference `BehaviorConsumerHandle.PID` target is
+      writable (`Heap::check_write_in` / valid lvalue), and inspect the consumer's sequence list for any sequence whose
+      provider definition has a non-None sequence owner/callback object. If any such cleanup callback is unported in Off,
+      return typed `NotRead` ("BehaviorKernel.ForceUnregisterBehaviorConsumer: sequence-owner cleanup callback") **before**
+      mutating any kernel state (`Processes`, `ProcessDeathList`, debug watch `PID`, threads, `ProviderRemovalList`,
+      `Providers`, `ObjectVariables`, or the caller's handle).
+    - **Commit order (when preflight passes):** mark the consumer unregistered (state `1`), append `PID` to
+      `ProcessDeathList` (not `free_pids`), clear the debug watch `PID` if equal, stop all running threads for `PID`,
+      drop `PID`'s entries from `ProviderRemovalList` (resetting its pending-removal count to `0`), clear the consumer
+      object pointer, run any ported sequence-owner cleanup callbacks in sequence-list order with `(PID, sequence)`,
+      release unique provider refcounts into `ProvidersIndexFreeList` (marking sequence provider indices `-1`), release
+      object-variable entries into `ObjectVariablesIndexFreeList`, release dynamic behaviors, and write `-1` into the
+      caller's handle.
+  - Kernel tick: drain `ProviderRemovalList`, then drain `ProcessDeathList` (returning records to free state `0` and
+    pushing each freed `PID` onto `free_pids` in drain order), then tick active threads.
 - Track `Providers` with `(ProviderDef, RefCount)` deduplication and `ProvidersIndexFreeList`, and
   `ObjectVariables` with `ObjectVariablesIndexFreeList`.
 - Keep `BeginNondeterministicProviderRegistration` as a handle-checked no-op in Off (handle unchanged; optional slot
-  counter `32` may be stored without affecting single-player execution).
-- **Preflight hygiene:** before `ForceUnregisterBehaviorConsumer` writes `-1` to the caller's by-reference
-  `BehaviorConsumerHandle.PID`, verify the handle target is writable (`Heap::check_write_in` / valid lvalue) before
-  mutating kernel state, so a malformed handle argument never leaves partial teardown.
+  counter `32` may be stored without affecting single-player execution, an inference from section 4.1 that remains
+  `UNVERIFIED` in game).
 
 **Synthetic tests to write:**
 - Same-tick `Register`, then `ForceUnregister`, then `Register` (no tick in between): second `Register` gets a fresh
@@ -386,8 +393,11 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
 - Shared provider refcount: two consumers initialize the same provider (`RefCount == 2`), unregistering the first
   leaves `RefCount == 1` (slot stays allocated), unregistering the second drops `RefCount` to 0 and returns the slot
   to `ProvidersIndexFreeList`, and a third consumer reuses that provider slot.
-- Object variable cleanup: consumer with an object-typed variable releases its slot to `ObjectVariablesIndexFreeList`
+- Object variable cleanup: consumer with an object-typed variable releases its entry to `ObjectVariablesIndexFreeList`
   immediately on `ForceUnregisterBehaviorConsumer`.
+- Sequence-owner cleanup refusal: consumer with a sequence whose provider definition has a non-None unported sequence
+  owner/callback refuses with typed `NotRead` before mutating kernel tables, `ProcessDeathList`, threads, or the
+  caller's handle.
 - `BeginNondeterministicProviderRegistration` on a registered `PID`, `-1`, and unknown `PID`: returns with handle
   unchanged and zero gameplay side effects.
 

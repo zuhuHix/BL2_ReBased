@@ -47,16 +47,19 @@ taken).
     `ShieldVar`, `ShieldMaxVar`, or `bHasShieldVar`. When `ShieldArmor` is invalid and `ShieldVar > 0`, stage 10 runs
     identical absorption math using `ShieldVar` and `ShieldMaxVar`, skips the pool write, and still feeds summary,
     `RecordRecentDamage`, `NotifyRecentDamage`, and `OnShieldDepleted`.
-  - In `BehaviorKernel`, only `ProcessReplicatedBehaviorConsumerState` (among core execution, event, and replication
-    paths) reads a sequence's slot number (`slot < 32`), confirming `BeginNondeterministicProviderRegistration`'s Off
-    no-op for single-player / headless Off. `ForceUnregisterBehaviorConsumer` marks `state := 1`, appends `PID` to
-    `ProcessDeathList`, clears the debug watch `PID` (not an execution current-consumer `PID`), stops running threads,
-    drops pending entries in `ProviderRemovalList` (pending removals, not deferred registrations), runs a per-consumer
-    cleanup (notifying sequence owners, decrementing unique `Providers` refcounts into `ProvidersIndexFreeList`,
-    releasing object variables into `ObjectVariablesIndexFreeList`, releasing dynamic behaviors), and writes `-1` to
-    the caller's handle. Every kernel tick drains `ProviderRemovalList`, then drains `ProcessDeathList` pushing freed
-    slots onto `Processes`'s LIFO free list (`FirstFreeIndex`), then ticks active threads. Thus a `PID` is not reused
-    within the same tick, and IS reused in LIFO order after the next kernel tick drains `ProcessDeathList`.
+  - In `BehaviorKernel`, among the five paths examined (`ActivateBehaviorEvent`, thread stepping,
+    `IsBehaviorSequenceEnabled`, `ProcessReplicatedBehaviorEvent`, and `ProcessReplicatedBehaviorConsumerState`), only
+    `ProcessReplicatedBehaviorConsumerState` reads a sequence's slot number (`slot < 32`); the server-side replication
+    packer was not traced, so treating `BeginNondeterministicProviderRegistration` as a single-player / headless Off
+    no-op is an inference from those examined paths (`UNVERIFIED` in game). `ForceUnregisterBehaviorConsumer` marks the
+    consumer unregistered (state `1`), appends `PID` to `ProcessDeathList`, clears the debug watch `PID` (not an
+    execution current-consumer `PID`), stops running threads, drops pending entries in `ProviderRemovalList` (pending
+    removals, not deferred registrations), runs a per-consumer cleanup (notifying sequence owners, decrementing unique
+    `Providers` refcounts into `ProvidersIndexFreeList`, releasing object variables into `ObjectVariablesIndexFreeList`,
+    releasing dynamic behaviors), and writes `-1` to the caller's handle. Every kernel tick drains
+    `ProviderRemovalList`, then drains `ProcessDeathList` pushing freed entries onto `Processes`'s LIFO free list
+    (`FirstFreeIndex`), then ticks active threads. Thus a `PID` is not reused within the same tick, and is reused in
+    LIFO order after the next kernel tick drains `ProcessDeathList`.
 - **Off contracts and open items:**
   - Exact write-free, load-free preflights and contracts for all four items are specified in
     `NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md` (`ParityMode::Reference` unchanged).
@@ -67,8 +70,16 @@ taken).
   `EventTag`, `DefaultTemplateGroup`, or `GearboxGlobals.TheDialogManager` is absent, and keep typed `NotRead` when
   both a live `WillowDialogManager` and non-None `DefaultTemplateGroup` are present until `TriggerGroupEvent` is ported
   (no headless stand-in over a live dialog manager).
-- **Pre-review hygiene (#833):** rebased onto `origin/main` (`5ecc6d82e`), stripped alignment/padding, storage-width,
-  vtable/thunk, and internal chunk/buffer wording across the verification note, `NATIVE_LOOT_SPAWN.md`,
-  `NATIVE_INDEX.md`, `GATES.md`, and this decision, standardized fitted field labels to `identified by layout fit,
-  UNVERIFIED (fitted)`, removed the stale open question and inaccurate `NATIVE_DAMAGE_DEATH.md` mention, and kept the
-  settled hub ruling inlined.
+- **Pre-review hygiene (#833):** rebased onto `origin/main` (`5ecc6d82e`), tightened clean-room phrasing across the
+  verification note, `NATIVE_LOOT_SPAWN.md`, `NATIVE_INDEX.md`, `GATES.md`, and this decision, standardized fitted field
+  labels to `identified by layout fit, UNVERIFIED (fitted)`, removed the stale open question and inaccurate
+  `NATIVE_DAMAGE_DEATH.md` mention, and kept the settled hub ruling inlined.
+- **Review r1 (#833):** rewrote §§4.2–4.3 in plain own-words prose (removing residual integer-size wording and
+  assignment-style numbered steps) and tightened the pre-review note above; clarified native `TriggerGroupEvent` vs Off
+  typed `NotRead` in `GATES.md`; matched stage 10 `ShieldVar` fallback guards and post-depletion summary tail
+  (`DamageSeverityPercent`, `WillowDamageTypeDefinition` tracker gate, `Instigator` notify gate); added sequence-owner
+  cleanup callback order and pre-mutation typed `NotRead` refusal to §4.4; replaced stale `PID`-reuse and queue/sweep
+  text in `NATIVE_BEHAVIOR_PROVIDERS.md`; narrowed §4.1's slot-reader claim to the five examined paths and labeled the
+  single-player Off conclusion an inference (`UNVERIFIED` in game) across the note, decision, `NATIVE_INDEX.md`, and
+  `NATIVE_BEHAVIOR_PROVIDERS.md`; cited `NATIVE_SETTINGS_FILL.md` §3 for `GetCurrPlaythrough`; and replaced the stale
+  plain-write/open-question text in `NATIVE_LOOT.md`.
