@@ -399,8 +399,12 @@ fn a_lazy_template_is_not_read() {
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
     x.vm.space.names.intern("Unarmed");
     let e = x.refusal(|x| x.by_name(copy, "Unarmed"));
-    assert_eq!((e.missing, &*e.what), (Missing::NotRead, TEMPLATE_NOT_LOADED));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, TEMPLATE_NOT_LOADED));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "nothing loaded");
+    // Unloaded receiver node -> NotPorted(NODE_NOT_LOADED).
+    let e = x.refusal(|x| x.by_name(lazy, "Unarmed"));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, NODE_NOT_LOADED));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "still unloaded");
 }
 
 /// Test 7: malformed declarations (`CurrentProfileIndex` not an int, `Profiles` not an array, `SkelComponent` not an
@@ -440,7 +444,7 @@ fn malformed_declarations_are_script_errors() {
     let lazy = x.vm.space.alloc_stand_in(comp_class, "LazyComp", Origin::Resource { package: 0, index: 1 }).unwrap();
     x.set(n, "SkelComponent", Value::Object(Some(lazy)));
     let e = x.refusal(|x| x.by_index(n, 1));
-    assert_eq!((e.missing, &*e.what), (Missing::NotRead, COMPONENT_NOT_LOADED));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, COMPONENT_NOT_LOADED));
     x.nothing(|x| x.by_index(n, 0));
 }
 
@@ -633,4 +637,32 @@ fn the_profiles_layer_s_bone_names_drive_the_rebuild() {
     assert_eq!(bytes(&x, "RequiredBones"), [0, 1, 2, 3]);
     assert_eq!(bytes(&x, "AimCpntIndexLUT"), [255, 0, 255, 1]);
     assert_eq!(x.vm.space.names.len(), names, "nothing interned");
+}
+
+/// Hardening: a profile struct whose `ProfileName` is declared as a fixed array (`array_dim > 1`) is rejected with
+/// `VmError::Script`, write-free, rather than silently reading element 0.
+#[test]
+fn fixed_array_profile_name_is_rejected_write_free() {
+    let mut x = fx();
+    let aim = x.vm.space.classes.by_path("Engine.AnimNodeAimOffset").unwrap();
+    let pname = x.vm.space.names.intern("ProfileName");
+    let mut fdecl = PropertyDecl::new(pname, PropKind::Name);
+    fdecl.array_dim = 2;
+    let bad_struct = x.vm.space.classes.define_struct("Test.OddProfile", None, vec![fdecl]).unwrap();
+    let pdecl = PropertyDecl::new(
+        x.vm.space.names.intern("Profiles"),
+        PropKind::Array(Box::new(PropKind::Struct(bad_struct))),
+    );
+    let class = x.vm.space.classes.define("Test.OddProfileNode", Some(aim), vec![pdecl]).unwrap();
+    let n = x.vm.space.alloc(class, "OddProfileNode_0", None, Origin::Runtime).unwrap();
+    let a = Value::Name(x.vm.space.names.intern("A"));
+    let b = Value::Name(x.vm.space.names.intern("B"));
+    let entry = Value::structure(bad_struct, vec![a, b]);
+    x.set(n, "Profiles", Value::array(vec![entry]));
+    let before = x.marks();
+    match x.by_index(n, 0) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("ProfileName"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(x.marks(), before, "nothing written");
 }
