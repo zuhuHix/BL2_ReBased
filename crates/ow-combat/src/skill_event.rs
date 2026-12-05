@@ -84,14 +84,16 @@ fn scalar_object_slot(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, 
     }
 }
 
-/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
-pub fn notify_skill_event(
-    vm: &mut Vm,
+/// Write-free, load-free preflight of [`notify_skill_event`]: validates `manager`, `bAllowSkillActivation`,
+/// `ActiveSkills`, and `DeferredSkillActivationList`, and returns every `NotRead` / `NotPorted` / `Script` refusal
+/// without mutating anything. Returns the validated `bAllowSkillActivation` property id.
+pub fn preflight_notify_skill_event(
+    vm: &Vm,
     manager: ObjRef,
     event_type: u8,
     instigator: Option<ObjRef>,
     has_pipeline: bool,
-) -> Result<(), VmError> {
+) -> Result<PropId, VmError> {
     resident_with(vm, manager, MANAGER_NOT_LOADED)?;
 
     // 1. Validate `bAllowSkillActivation` declaration, stored slot kind, and dry-run writability.
@@ -202,6 +204,18 @@ pub fn notify_skill_event(
         return Err(NotYet::not_ported(DEFERRED_ACTIVATIONS, RECORD).into());
     }
 
+    Ok(allow_prop)
+}
+
+/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
+pub fn notify_skill_event(
+    vm: &mut Vm,
+    manager: ObjRef,
+    event_type: u8,
+    instigator: Option<ObjRef>,
+    has_pipeline: bool,
+) -> Result<(), VmError> {
+    let allow_prop = preflight_notify_skill_event(vm, manager, event_type, instigator, has_pipeline)?;
     // 6. Supported path: no matching skill and empty deferred queue -> `bAllowSkillActivation = true`.
     vm.space.write(manager, PropAddr::scalar(allow_prop), Value::Bool(true))?;
     Ok(())

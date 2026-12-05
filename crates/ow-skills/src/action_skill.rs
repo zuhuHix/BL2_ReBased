@@ -319,6 +319,138 @@ fn pawn_of(vm: &mut Vm, o: ObjRef) -> Result<Option<ObjRef>, VmError> {
     Ok(None)
 }
 
+/// Strictly load-free residency check for Off child evaluators: refuses unloaded, failed, or short-slot handles as
+/// `NotYet { NotRead }` without triggering a definition store load.
+fn ensure_resident_off(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm
+            .defs
+            .handle_path(o)
+            .unwrap_or_else(|| ow_attr::eval::object_path(&vm.space, o));
+        return Err(NotYet::not_read(
+            format!("{what}: {name} is an unloaded handle (a load is a write)"),
+            crate::skills::RECORD_CONSTRAINTS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Plain property read on a resident object in Off (loads nothing).
+fn resident_prop_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Value>, VmError> {
+    ensure_resident_off(vm, o, what)?;
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        vm.space
+            .read(o, ow_object::ids::PropAddr::scalar(p))?
+            .clone(),
+    ))
+}
+
+/// Required property read on a resident object in Off (loads nothing).
+fn resident_need_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
+    resident_prop_off(vm, o, name, what)?.ok_or_else(|| {
+        script_error(
+            what,
+            format!(
+                "{} has no property {name}",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+        )
+    })
+}
+
+/// Load-free, state-aware bool method dispatch in Off via `Vm::find_loaded_method` (falling back to
+/// `Vm::declared_function` only when no class in the chain has unloaded package code, so hand-declared classes work
+/// without ever triggering a package load).
+fn call_bool_loaded_off(
+    vm: &mut Vm,
+    o: ObjRef,
+    name: &str,
+    args: Vec<Value>,
+    what: &str,
+) -> Result<bool, VmError> {
+    ensure_resident_off(vm, o, what)?;
+    let (class, state) = {
+        let entry = vm.space.heap.get(o)?;
+        (entry.class, entry.state)
+    };
+    let f = match vm.find_loaded_method(class, name, state) {
+        Some(Some(f)) => f,
+        Some(None) => {
+            let mut found = None;
+            let mut cursor = Some(class);
+            let mut steps = 0usize;
+            while let Some(c) = cursor {
+                steps += 1;
+                if steps > crate::skills::DEPTH_BUDGET {
+                    break;
+                }
+                let layout = vm.space.classes.layout(c);
+                let path = format!("{}.{name}", layout.path().as_str());
+                cursor = layout.super_class();
+                if let Some(f) = vm.declared_function(&path) {
+                    found = Some(f);
+                    break;
+                }
+            }
+            let Some(f) = found else {
+                return Err(NotYet::not_read(
+                    format!(
+                        "{name} on {} (the class declares no such function)",
+                        ow_attr::eval::class_path(&vm.space, o)
+                    ),
+                    RECORD,
+                )
+                .into());
+            };
+            f
+        }
+        None => {
+            return Err(NotYet::not_read(
+                format!(
+                    "{what}: {}.{name} code is not loaded (a load is a write)",
+                    ow_attr::eval::class_path(&vm.space, o)
+                ),
+                crate::skills::RECORD_CONSTRAINTS,
+            )
+            .into());
+        }
+    };
+    match vm.call(f, Some(o), args)?.ret {
+        Value::Bool(b) => Ok(b),
+        other => Err(script_error(
+            name,
+            format!("expected a bool result, found {}", other.kind_name()),
+        )),
+    }
+}
+
+/// Load-free pawn resolution for Off child evaluators: verifies residency of `o` and any dereferenced `Pawn`.
+fn pawn_of_off(vm: &Vm, o: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    ensure_resident_off(vm, o, what)?;
+    if crate::skills::is_a(&vm.space, o, "Engine.Pawn")? {
+        return Ok(Some(o));
+    }
+    if crate::skills::is_a(&vm.space, o, "Engine.Controller")? {
+        let p = obj_value("Pawn", &resident_need_off(vm, o, "Pawn", what)?)?;
+        if let Some(pawn) = p {
+            ensure_resident_off(vm, pawn, what)?;
+        }
+        return Ok(p);
+    }
+    Ok(None)
+}
+
 fn this(c: &NativeCall<'_>, what: &str) -> Result<ObjRef, VmError> {
     c.this
         .ok_or_else(|| script_error(what, "called without an object"))
@@ -579,13 +711,30 @@ impl NativePack for Pack {
             }),
         )?;
         // AttributeExpressionEvaluator.Evaluate(ContextSource): its one expression, as EvaluateExpressions (And of one)
-        // with no override source (NATIVE_ATTRIBUTES.md section 11).
+        // with no override source (NATIVE_ATTRIBUTES.md section 11). Off checks residency and runs load-free.
         bind(
             vm,
             attr_eval,
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let me = this(c, attr_eval)?;
                 let source = arg_obj(c, 0)?;
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    ensure_resident_off(c.vm, me, attr_eval)?;
+                    if let Some(src) = source {
+                        ensure_resident_off(c.vm, src, attr_eval)?;
+                    }
+                    let e = resident_need_off(c.vm, me, "Expression", attr_eval)?;
+                    let data = expr_data(c.vm, &e)?;
+                    let sys = c.vm.attrs.clone();
+                    let holds = ow_attr::eval::load_free(
+                        "AttributeExpressionEvaluator.Evaluate",
+                        || {
+                            let mut cx = EvalCx::new(&mut *c.vm);
+                            sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
+                        },
+                    )?;
+                    return Ok(Value::Bool(holds));
+                }
                 let e = need(c.vm, me, "Expression")?;
                 let data = expr_data(c.vm, &e)?;
                 let sys = c.vm.attrs.clone();
@@ -601,13 +750,18 @@ impl NativePack for Pack {
         )?;
         // VehiclePassengerExpressionEvaluator.Evaluate: not in a vehicle gives bNotInVehicle. The in-vehicle branch
         // (driver of a WillowVehicle, or the seat kind) is NotYet: how the native tells the seat is not read. "In a
-        // vehicle" is read as the context's pawn being a Vehicle (UNVERIFIED).
+        // vehicle" is read as the context's pawn being a Vehicle (UNVERIFIED). Off checks residency without loading.
         bind(
             vm,
             vehicle,
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let me = this(c, vehicle)?;
+                let off = c.vm.parity == ow_core::ParityMode::Off;
+                if off {
+                    ensure_resident_off(c.vm, me, vehicle)?;
+                }
                 let pawn = match arg_obj(c, 0)? {
+                    Some(o) if off => pawn_of_off(c.vm, o, vehicle)?,
                     Some(o) => pawn_of(c.vm, o)?,
                     None => None,
                 };
@@ -620,28 +774,40 @@ impl NativePack for Pack {
                     )
                     .into());
                 }
-                Ok(Value::Bool(matches!(
-                    need(c.vm, me, "bNotInVehicle")?,
-                    Value::Bool(true)
-                )))
+                let not_in = if off {
+                    resident_need_off(c.vm, me, "bNotInVehicle", vehicle)?
+                } else {
+                    need(c.vm, me, "bNotInVehicle")?
+                };
+                Ok(Value::Bool(matches!(not_in, Value::Bool(true))))
             }),
         )?;
         // HealthStateExpressionEvaluator.Evaluate: no pawn gives false; bHealthy asks the pawn's IsAliveAndWell
         // (whose body is not read: the pawn's own binding decides); bInjured / bDead ask IsInjured / IsDead. More than
-        // one flag, or none, is NotYet (how the native combines them is not read).
+        // one flag, or none, is NotYet (how the native combines them is not read). Off checks residency and uses
+        // load-free method dispatch.
         bind(
             vm,
             health,
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let me = this(c, health)?;
+                let off = c.vm.parity == ow_core::ParityMode::Off;
+                if off {
+                    ensure_resident_off(c.vm, me, health)?;
+                }
                 let Some(pawn) = (match arg_obj(c, 0)? {
+                    Some(o) if off => pawn_of_off(c.vm, o, health)?,
                     Some(o) => pawn_of(c.vm, o)?,
                     None => None,
                 }) else {
                     return Ok(Value::Bool(false));
                 };
                 let set = |vm: &mut Vm, n: &str| -> Result<bool, VmError> {
-                    Ok(matches!(get(vm, me, n)?, Some(Value::Bool(true))))
+                    if off {
+                        Ok(matches!(resident_prop_off(vm, me, n, health)?, Some(Value::Bool(true))))
+                    } else {
+                        Ok(matches!(get(vm, me, n)?, Some(Value::Bool(true))))
+                    }
                 };
                 let flags = [
                     ("bHealthy", "IsAliveAndWell"),
@@ -655,7 +821,11 @@ impl NativePack for Pack {
                     }
                 }
                 match on.as_slice() {
-                    [function] => Ok(Value::Bool(call_bool(c.vm, pawn, function, vec![])?)),
+                    [function] => Ok(Value::Bool(if off {
+                        call_bool_loaded_off(c.vm, pawn, function, vec![], health)?
+                    } else {
+                        call_bool(c.vm, pawn, function, vec![])?
+                    })),
                     _ => Err(NotYet::not_read(
                         "HealthStateExpressionEvaluator with no or several state flags",
                         crate::skills::RECORD_CONSTRAINTS,
@@ -665,10 +835,16 @@ impl NativePack for Pack {
             }),
         )?;
         // WeaponActionAvailableExpressionEvaluator.Evaluate: the controller's installed CanPerformWeaponAction(0).
+        // Off checks residency and uses load-free method dispatch.
         bind(
             vm,
             weapon,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                let off = c.vm.parity == ow_core::ParityMode::Off;
+                if off {
+                    let me = this(c, weapon)?;
+                    ensure_resident_off(c.vm, me, weapon)?;
+                }
                 // A None source: what the native answers is not read (it reaches the controller's script).
                 let Some(o) = arg_obj(c, 0)? else {
                     return Err(NotYet::not_read(
@@ -677,15 +853,22 @@ impl NativePack for Pack {
                     )
                     .into());
                 };
+                if off {
+                    ensure_resident_off(c.vm, o, weapon)?;
+                }
                 if !crate::skills::is_a(&c.vm.space, o, "WillowGame.WillowPlayerController")? {
                     return Err(NotYet::not_read("WeaponActionAvailableExpressionEvaluator on a source that is not a player controller", crate::skills::RECORD_CONSTRAINTS).into());
                 }
-                Ok(Value::Bool(call_bool(
-                    c.vm,
-                    o,
-                    "CanPerformWeaponAction",
-                    vec![Value::Byte(0)],
-                )?))
+                Ok(Value::Bool(if off {
+                    call_bool_loaded_off(c.vm, o, "CanPerformWeaponAction", vec![Value::Byte(0)], weapon)?
+                } else {
+                    call_bool(
+                        c.vm,
+                        o,
+                        "CanPerformWeaponAction",
+                        vec![Value::Byte(0)],
+                    )?
+                }))
             }),
         )?;
         register_events(vm)?;

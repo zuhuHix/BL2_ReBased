@@ -369,6 +369,62 @@ pub fn consumer_pid(vm: &Vm, handle: &Value) -> Option<i32> {
     handle_pid(vm, handle)
 }
 
+/// Whether the behavior kernel service (`Pack`) is installed on `vm`.
+pub fn kernel_present(vm: &Vm) -> bool {
+    vm.service::<Kernel>().is_some()
+}
+
+/// Write-free, load-free preflight of `RegisterBehaviorConsumer(consumer)` followed by
+/// `IntializeBehaviorProviderForConsumer(handle, definition)` in `ParityMode::Off`: checks that the kernel service is
+/// installed, that `consumer` is not already registered, and (when `definition` is `Some`) that the provider
+/// definition is resident, belongs to [`provider::PROVIDER_CLASSES`], and passes `pass2::plan` when its
+/// `BehaviorSequences` array is non-empty. Refusing here prevents `RegisterBehaviorConsumer` from leaking a registered
+/// handle when provider initialization would fail, so subsequent retries do not hit duplicate registration.
+pub fn preflight_register_and_init_provider(
+    vm: &Vm,
+    consumer: ObjRef,
+    definition: Option<ObjRef>,
+) -> Result<(), VmError> {
+    let k = kernel(vm)?;
+    if borrow(&k)?.processes.values().any(|p| p.consumer == consumer) {
+        return Err(registered_twice());
+    }
+    let Some(def) = definition else {
+        return Ok(());
+    };
+    if !definition_resident(vm, def)? {
+        let name = vm
+            .defs
+            .handle_path(def)
+            .filter(|p| !p.is_empty())
+            .or_else(|| stock_path(vm, def).ok().filter(|p| !p.is_empty()))
+            .unwrap_or_else(|| format!("{def:?}"));
+        return Err(NotYet::not_read(
+            format!("IntializeBehaviorProviderForConsumer: {name} is not loaded (a load is a write)"),
+            RECORD_SECTION_C,
+        )
+        .into());
+    }
+    let class = provider::class_path_of(vm, def).map_err(to_vm)?;
+    if !provider::PROVIDER_CLASSES.contains(&class.as_str()) {
+        let path = stock_path(vm, def).map_err(to_vm)?;
+        return Err(error(format!("not a behavior provider: {path} ({class})")));
+    }
+    if no_sequences(vm, def)? {
+        return Ok(());
+    }
+    if !matches!(
+        vm.space.heap.get(def)?.origin,
+        ow_object::heap::Origin::Export { .. } | ow_object::heap::Origin::Resource { .. }
+    ) {
+        return Err(VmError::Def(ow_defs::store::DefError::NotADefinition(format!(
+            "object {def:?} was not made by this definition store"
+        ))));
+    }
+    let _ = pass2::plan(vm, consumer, def)?;
+    Ok(())
+}
+
 /// Lends out the provider at `path` that the kernel registered on process `pid`, runs `f` on it and puts it back.
 /// `None` when the process has no such provider; `NotYet` when it is already lent out.
 pub fn with_provider<T>(
