@@ -34,7 +34,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_core::num::trunc_i32;
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, NotYet, ParityMode};
 use ow_object::ids::{NameId, ObjRef};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -204,6 +204,8 @@ fn borrow_mut(t: &RefCell<Timers>) -> Result<std::cell::RefMut<'_, Timers>, VmEr
 /// The engine's timer update pass for `actor` with this tick's `delta` (module documentation).
 pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError> {
     let timers = timers_of(vm)?;
+    crate::world::check_callback_stop(vm)?;
+    let off_before = (vm.parity == ParityMode::Off).then(|| crate::pools::Counters::read(vm));
     {
         let mut t = borrow_mut(&timers)?;
         for e in t.by_actor.get_mut(&actor).into_iter().flatten() {
@@ -260,6 +262,18 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
         let mut removed = false;
         for _ in 0..firings {
             call_with_zeros(vm, f, Some(e.object), Vec::new())?;
+            if let Some(before) = off_before
+                && let Err(err) = crate::world::check_callback_stop(vm)
+            {
+                return Err(if crate::pools::Counters::read(vm) != before {
+                    match err {
+                        VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+                        other => other,
+                    }
+                } else {
+                    err
+                });
+            }
             if is_destroyed(&vm.space, actor)? {
                 return Ok(());
             }
