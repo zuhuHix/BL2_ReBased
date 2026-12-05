@@ -2312,6 +2312,15 @@ impl MissionScript {
                 return Ok(Value::Bool(false));
             };
             let defs = kill_credit::scalar_array(c.vm, def, "ObjectiveDefs", WHAT)?;
+            for d in &defs {
+                if !matches!(d, Value::Object(_)) {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("ObjectiveDefs element holds {}, expected Object", d.kind_name()),
+                    )
+                    .into());
+                }
+            }
             let members = kill_credit::scalar_array(c.vm, final_set, "ObjectiveDefinitions", WHAT)?;
             // Preflight all final-set objective declarations before deciding.
             let mut checked: Vec<Option<(ObjRef, i32, bool)>> = Vec::with_capacity(members.len());
@@ -2410,11 +2419,32 @@ impl MissionScript {
         if !self.this_is_mission(c)? {
             return outside_binding(c);
         }
-        let alternate = field(&c.vm.space, c.arg(1)?, "bGrantAltReward").is_some_and(|v| v.truth(&c.vm.space.names));
         if c.vm.parity != ParityMode::Reference {
             const WHAT: &str = "MissionDefinition.GetItemRewardsForPlayer";
             let def = self.inner.mission.definition();
             kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
+            match c.arg(0)? {
+                Value::Object(Some(pc)) => kill_credit::resident(c.vm, *pc, WHAT, RECORD_KILL_CREDIT)?,
+                Value::Object(None) | Value::None => {}
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("WillowPC holds {}, expected Object or None", other.kind_name()),
+                    )
+                    .into());
+                }
+            }
+            let alternate = match c.arg(1)? {
+                v @ Value::Struct(_) => kill_credit::struct_bool(c.vm, v, "bGrantAltReward", WHAT)?,
+                Value::Object(None) | Value::None => false,
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("MissionReward holds {}, expected Struct or None", other.kind_name()),
+                    )
+                    .into());
+                }
+            };
             let reward_prop = if alternate { "AlternativeReward" } else { "Reward" };
             let reward = kill_credit::scalar_struct(c.vm, def, reward_prop, WHAT)?;
             let (items, items_kind) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItems", WHAT)?;
@@ -2438,6 +2468,7 @@ impl MissionScript {
             }
             return Ok(Value::None);
         }
+        let alternate = field(&c.vm.space, c.arg(1)?, "bGrantAltReward").is_some_and(|v| v.truth(&c.vm.space.names));
         let reward = self.reward_data(c.vm, alternate)?;
         let any = |name: &str| {
             field(&c.vm.space, &reward, name)
@@ -2497,6 +2528,20 @@ impl MissionScript {
                 }
             }
         }
+        for (idx, param) in [(3usize, "SourceResponsible"), (4usize, "SourceDefinition")] {
+            if c.has(idx) {
+                match c.arg(idx)? {
+                    Value::Name(_) | Value::None => {}
+                    other => {
+                        return Err(kill_credit::script_err(
+                            WHAT,
+                            format!("{param} holds {}, expected Name or None", other.kind_name()),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
         record_item_spawned_telemetry(c.vm, source)?;
         Ok(Value::None)
     }
@@ -2509,6 +2554,7 @@ impl MissionScript {
         if !self.on(c, self.inner.o.tracker) {
             return outside_binding(c);
         }
+        kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
         let killed_pawn = match c.arg(0)? {
             Value::Object(Some(p)) => *p,
             Value::Object(None) | Value::None => return Ok(Value::None),
@@ -2573,7 +2619,20 @@ impl MissionScript {
                 .into());
             }
         };
-        let hit_info = if c.has(6) { Some(c.arg(6)?.clone()) } else { None };
+        let hit_info = if c.has(6) {
+            match c.arg(6)? {
+                v @ (Value::Struct(_) | Value::None) => Some(v.clone()),
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("HitInfo holds {}, expected Struct or None", other.kind_name()),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            None
+        };
         let event = KillEvent {
             killed_pawn,
             instigated_by,
@@ -2661,6 +2720,13 @@ impl MissionScript {
         let mut progress = Vec::with_capacity(defs.len());
         let mut def_paths = Vec::with_capacity(defs.len());
         for d in &defs {
+            if !matches!(d, Value::Object(_)) {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("ObjectiveDefs element holds {}, expected Object", d.kind_name()),
+                )
+                .into());
+            }
             let p = path_of(c.vm, d)?;
             let value = self.inner.mission.stored_progress(&p);
             progress.push(Value::Int(value));
@@ -2684,10 +2750,10 @@ impl MissionScript {
                         tracker::Status::Active | tracker::Status::ReadyToTurnIn | tracker::Status::Complete
                     ) && translated == count;
                     if !complete
-                        && let Some(index) = defs
-                            .iter()
-                            .enumerate()
-                            .position(|(i, d)| matches!(d, Value::Object(Some(o)) if *o == obj_ref) || def_paths[i] == obj_path)
+                        && let Some(index) = defs.iter().enumerate().position(|(i, d)| {
+                            matches!(d, Value::Object(Some(o)) if *o == obj_ref)
+                                || (!obj_path.is_empty() && def_paths[i] == obj_path)
+                        })
                     {
                         to_zero.push(index);
                     }

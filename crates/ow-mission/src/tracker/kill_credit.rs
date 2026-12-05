@@ -446,7 +446,7 @@ impl SetStatLifecycle {
         if let Some(primary) = new_primary {
             resident(vm, primary, WHAT, RECORD)?;
             if class_is(vm, primary, COLLECTION_SET_CLASS)?
-                && let Some(subs) = optional_scalar_array(vm, primary, "SubObjectiveSets", WHAT)?
+                && let Some(subs) = optional_scalar_array(vm, primary, "ObjectiveSetDefinitions", WHAT)?
             {
                 for item in subs.iter().take(MAX_COLLECTION_SUB_SETS) {
                     match item {
@@ -458,7 +458,7 @@ impl SetStatLifecycle {
                         other => {
                             return Err(script_err(
                                 WHAT,
-                                format!("SubObjectiveSets element holds {}, expected Object", other.kind_name()),
+                                format!("ObjectiveSetDefinitions element holds {}, expected Object", other.kind_name()),
                             ));
                         }
                     }
@@ -878,7 +878,7 @@ fn lookup_hit_region_name(
     let Some(region) = found_region else {
         return Ok(None);
     };
-    if let Some(region_name) = optional_scalar_name(vm, region, "RegionName", what)?
+    if let Some(region_name) = optional_scalar_name(vm, region, "HitRegionName", what)?
         && !is_none_name(&region_name)
     {
         return Ok(Some(region_name));

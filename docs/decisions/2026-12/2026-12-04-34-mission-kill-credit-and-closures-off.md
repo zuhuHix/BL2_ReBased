@@ -73,21 +73,27 @@ checks):
 - `DefendMissions` handling in `NotifyPawnDied` and item-reward balance generation / pool rolls (`LOOT_LAYER`) remain
   typed `NotYet`.
 
-### Pre-review 6-point self-audit (2026-12-04)
+### Pre-review 6-point self-audit (2026-12-04 / 2026-12-05)
 
-Rebased onto `origin/main` (`5ecc6d8`) and audited against reconciled PR #851 (`ad90929`,
-`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`):
+Rebased onto `origin/main` (`ef0b55b3e`) and audited against landed PR #851
+(`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`) and installed cooked UPK schemas (`WillowGame.upk`,
+`GearboxFramework.upk`, `Engine.upk`):
 
+- Fixed two cooked `WillowGame.upk` field-name mismatches in `crates/ow-mission/src/tracker/kill_credit.rs` (and
+  updated synthetic fixtures in `kill_credit_tests.rs`):
+  - `MissionObjectiveSetCollectionDefinition` declares `ObjectiveSetDefinitions` (not `SubObjectiveSets`);
+  - `BodyHitRegionDefinition` declares `HitRegionName` (not `RegionName`).
 - Aligned `MissionScript::n_record_item_spawned_telemetry` (`crates/ow-mission/src/bridge.rs`) and its synthetic
   declaration in `kill_credit_tests.rs` to `WillowGame.upk`'s actual 5-parameter signature
   `RecordItemSpawnedEventForPlayer(ForPlayer, Location, Inv, optional SourceResponsible, optional SourceDefinition)`
-  (`Location` at index 1 instead of index 2), strictly validating `ForPlayer`/`Inv` residency and `Location` byte range
-  (never silently defaulting corrupt arguments to `3`).
-- Hardened `SetStatLifecycle::set_primary_set` (`SubObjectiveSets`), `lookup_hit_region_name` (`HitRegionList` and
-  `RegionBoneNames`), and `n_item_rewards` (`RewardItems` / `RewardItemPools` `PropKind::Array` check) to reject
-  malformed elements/kinds with `VmError::Script` instead of silently ignoring them.
+  (`Location` at index 1 instead of index 2), strictly validating `ForPlayer`/`Inv` residency, `Location` byte range,
+  and optional `SourceResponsible`/`SourceDefinition` `Name` kinds.
+- Hardened `SetStatLifecycle::set_primary_set` (`ObjectiveSetDefinitions`), `lookup_hit_region_name` (`HitRegionList`
+  and `RegionBoneNames`), `n_item_rewards` (Off-mode `WillowPC` residency, strict scalar `Bool` `bGrantAltReward` on
+  `MissionReward`, and `RewardItems` / `RewardItemPools` `PropKind::Array` checks), `n_alternate` /
+  `n_objectives_progress` (`ObjectiveDefs` element kind checks and non-empty path guard), and `n_notify_pawn_died`
+  (up-front tracker residency and `HitInfo` kind check) to reject malformed elements/kinds with `VmError::Script`.
 - Ordered `ShouldGrantAlternateReward` to check `final_objective_set_readonly` before reading `ObjectiveDefs` so a
-  missing `InitialObjectiveSet` returns `false` immediately (matching reconciled `ad90929` LOW-6), and confirmed
-  `bMissionWeapon` Case C matches `ad90929` LOW-7.
+  missing `InitialObjectiveSet` returns `false` immediately, and confirmed `bMissionWeapon` Case C matches section 2.3.
 - Allowed omitted optional `arg(2)` in `GetObjectivesProgress` while still strictly requiring `Value::Bool` when
   supplied. `ParityMode::Reference` remains unchanged; all rules remain `UNVERIFIED` in game.

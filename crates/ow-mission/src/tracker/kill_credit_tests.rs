@@ -248,10 +248,10 @@ fn toy_vm(parity: ParityMode) -> ToyVm {
         .space
         .classes
         .define(
-            "WillowGame.HitRegionDefinition",
+            "WillowGame.BodyHitRegionDefinition",
             Some(object),
             vec![
-                decl(&mut vm.space.names, "RegionName", PropKind::Name),
+                decl(&mut vm.space.names, "HitRegionName", PropKind::Name),
                 decl(&mut vm.space.names, "RegionBoneNames", PropKind::Array(Box::new(PropKind::Name))),
             ],
         )
@@ -306,7 +306,7 @@ fn toy_vm(parity: ParityMode) -> ToyVm {
         .define(
             "WillowGame.MissionObjectiveSetCollectionDefinition",
             Some(mset),
-            vec![decl(&mut vm.space.names, "SubObjectiveSets", PropKind::Array(Box::new(obj_prop.clone())))],
+            vec![decl(&mut vm.space.names, "ObjectiveSetDefinitions", PropKind::Array(Box::new(obj_prop.clone())))],
         )
         .unwrap();
     let _tracker = vm
@@ -461,7 +461,7 @@ fn kill_stat_multimap_primary_sub_and_branching_lifecycle() {
     let cset = t.make("WillowGame.MissionObjectiveSetCollectionDefinition", "CollSet");
     t.set(
         cset,
-        "SubObjectiveSets",
+        "ObjectiveSetDefinitions",
         Value::array(subs.iter().map(|&s| Value::Object(Some(s))).collect()),
     );
     life.set_primary_set(&t.vm, Some(cset)).unwrap();
@@ -582,14 +582,14 @@ fn kill_restrictions_clauses_and_mission_weapon_cases() {
     let other_obj = t.make("WillowGame.MissionObjectiveDefinition", "OtherObj");
 
     // Body + hit regions: Head region matches bone "HeadBone"; Body is DefaultHitRegion.
-    let head_reg = t.make("WillowGame.HitRegionDefinition", "HeadRegionObj");
+    let head_reg = t.make("WillowGame.BodyHitRegionDefinition", "HeadRegionObj");
     let head_name = t.name("Head");
     let head_bone = t.name("HeadBone");
-    t.set(head_reg, "RegionName", head_name);
+    t.set(head_reg, "HitRegionName", head_name);
     t.set(head_reg, "RegionBoneNames", Value::array(vec![head_bone]));
-    let body_reg = t.make("WillowGame.HitRegionDefinition", "BodyRegionObj");
+    let body_reg = t.make("WillowGame.BodyHitRegionDefinition", "BodyRegionObj");
     let body_name = t.name("Body");
-    t.set(body_reg, "RegionName", body_name);
+    t.set(body_reg, "HitRegionName", body_name);
     let body_cls = t.make("WillowGame.BodyClassDefinition", "BanditBody");
     t.set(body_cls, "HitRegionList", Value::array(vec![Value::Object(Some(head_reg))]));
     t.set(body_cls, "DefaultHitRegion", Value::Object(Some(body_reg)));
@@ -1559,6 +1559,26 @@ fn item_reward_playthrough_max_level_cap_and_leviathan_telemetry_standin() {
             "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
             Some(lev),
             vec![Value::Object(None), Value::Str("bad".into()), Value::Object(None)],
+        ),
+        Err(VmError::Script { .. })
+    ));
+    // Malformed optional SourceResponsible (non-Name) is strictly refused, and GetItemRewardsForPlayer
+    // strictly rejects non-Struct MissionReward in Off instead of defaulting bGrantAltReward to false.
+    assert!(matches!(
+        call_native(
+            &mut env.world.vm,
+            "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer",
+            Some(lev),
+            vec![Value::Object(None), Value::Byte(3), Value::Object(None), Value::Int(7)],
+        ),
+        Err(VmError::Script { .. })
+    ));
+    assert!(matches!(
+        call_native(
+            &mut env.world.vm,
+            "WillowGame.MissionDefinition.GetItemRewardsForPlayer",
+            Some(env.mission.definition()),
+            vec![Value::Object(None), Value::Int(123)],
         ),
         Err(VmError::Script { .. })
     ));
