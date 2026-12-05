@@ -91,6 +91,11 @@ fn is_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     Ok(!(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short))
 }
 
+/// Whether `o` is marked pending-kill (`destroyed` or scalar `bDeleteMe == true`; `NATIVE_CLASS_ROUTE_GAPS.md` §1.1).
+fn is_pending_kill(vm: &Vm, o: ObjRef) -> bool {
+    is_resident(vm, o).unwrap_or(false) && crate::actors::is_destroyed(&vm.space, o).unwrap_or(false)
+}
+
 /// Strips an optional UE3 `Class'...'` wrapper around an object path.
 fn strip_class_wrapper(name: &str) -> &str {
     if let Some(rest) = name.strip_suffix('\'')
@@ -201,7 +206,8 @@ fn get_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 /// Bare-name in-memory lookup (`StaticFindObject` with `ANY_PACKAGE`, `ExactClass=false`):
-/// scans live `IsA(class)` instances in reverse allocation order (newest wins), skipping unloaded/failed handles.
+/// scans live, non-pending-kill `IsA(class)` instances in reverse allocation order (newest wins), skipping
+/// unloaded/failed handles.
 fn in_memory_bare(vm: &Vm, bare_name: &str, class: ClassId) -> Option<ObjRef> {
     let candidates: Vec<ObjRef> = vm
         .space
@@ -209,6 +215,7 @@ fn in_memory_bare(vm: &Vm, bare_name: &str, class: ClassId) -> Option<ObjRef> {
         .filter(|&o| {
             !vm.defs.is_unloaded(&vm.space, o)
                 && !vm.defs.is_failed(&vm.space, o)
+                && !is_pending_kill(vm, o)
                 && vm
                     .space
                     .heap
@@ -230,9 +237,9 @@ fn is_top_level(x: &Object) -> bool {
 }
 
 /// Qualified-path in-memory lookup (`StaticFindObject` with `ExactClass=false`):
-/// scans live `IsA(class)` instances that are not top-level (skipping top-level objects with absent `Outer`, which
-/// have no `.` in their path) in reverse allocation order. A non-top-level name match whose `path_name` is
-/// unnameable refuses with `NotYet { NotPorted }` before any load.
+/// scans live, non-pending-kill `IsA(class)` instances that are not top-level (skipping top-level objects with absent
+/// `Outer`, which have no `.` in their path) in reverse allocation order. A non-top-level name match whose
+/// `path_name` is unnameable refuses with `NotYet { NotPorted }` before any load.
 fn in_memory_qualified(vm: &mut Vm, path: &str, class: ClassId) -> Result<Option<ObjRef>, VmError> {
     let leaf = path.rsplit(['.', ':']).next().unwrap_or_default();
     let candidates: Vec<ObjRef> = vm
@@ -241,6 +248,7 @@ fn in_memory_qualified(vm: &mut Vm, path: &str, class: ClassId) -> Result<Option
         .filter(|&o| {
             !vm.defs.is_unloaded(&vm.space, o)
                 && !vm.defs.is_failed(&vm.space, o)
+                && !is_pending_kill(vm, o)
                 && vm.space.heap.get(o).is_ok_and(|x| {
                     !is_top_level(x) && vm.space.names.text(x.name).eq_ignore_ascii_case(leaf)
                 })
@@ -264,18 +272,28 @@ fn in_memory_qualified(vm: &mut Vm, path: &str, class: ClassId) -> Result<Option
 }
 
 /// Top-level bare-name lookup for `LoadPlayerPawnDataAsync` (`StaticFindObject` with null `InOuter`, `bAnyPackage`
-/// false): matches only live top-level objects whose `Outer` is `None` (newest first), never packaged objects.
+/// false): matches only live, non-pending-kill top-level objects whose `Outer` is `None` (newest first), never
+/// packaged objects.
 fn in_memory_top_level(vm: &Vm, me: ObjRef, bare_name: &str) -> Result<Option<ObjRef>, VmError> {
-    let mut root = vm.space.heap.get(me)?.class;
-    while let Some(up) = vm.space.classes.layout(root).super_class() {
-        root = up;
-    }
+    let root = if let Some(core_obj) = vm.space.classes.by_path("Core.Object") {
+        core_obj
+    } else {
+        let mut cur = vm.space.heap.get(me)?.class;
+        for _ in 0..256 {
+            let Some(up) = vm.space.classes.get_layout(cur).and_then(|l| l.super_class()) else {
+                break;
+            };
+            cur = up;
+        }
+        cur
+    };
     let candidates: Vec<ObjRef> = vm
         .space
         .live(root)
         .filter(|&o| {
             !vm.defs.is_unloaded(&vm.space, o)
                 && !vm.defs.is_failed(&vm.space, o)
+                && !is_pending_kill(vm, o)
                 && vm.space.heap.get(o).is_ok_and(|x| {
                     is_top_level(x) && vm.space.names.text(x.name).eq_ignore_ascii_case(bare_name)
                 })
@@ -444,6 +462,15 @@ fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Value::Float(float_param),
     ];
     for p in &params[5..] {
+        if p.array_dim != 1 {
+            return Err(bad(
+                LOAD_ASYNC,
+                format!(
+                    "RunStreamingDataEvent trailing parameter has non-scalar array_dim {}",
+                    p.array_dim
+                ),
+            ));
+        }
         args.push(checked_zero_value(c.vm, &p.kind, LOAD_ASYNC)?);
     }
     c.vm.call(f, Some(target), args)?;
@@ -453,21 +480,28 @@ fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn check_struct_defined(
     classes: &ow_object::layout::ClassTable,
     sid: ow_object::ids::StructId,
+    seen: &mut Vec<ow_object::ids::StructId>,
 ) -> Result<(), String> {
+    if seen.contains(&sid) {
+        return Err("cyclic struct layout".to_string());
+    }
     let Some(layout) = classes.struct_layout(sid) else {
         return Err("struct layout is not defined".to_string());
     };
+    seen.push(sid);
     for (_, decl) in layout.fields() {
         if let PropKind::Struct(nested) = decl.kind {
-            check_struct_defined(classes, nested)?;
+            check_struct_defined(classes, nested, seen)?;
         }
     }
+    seen.pop();
     Ok(())
 }
 
 fn checked_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
     if let PropKind::Struct(sid) = kind {
-        check_struct_defined(&vm.space.classes, *sid)
+        let mut seen = Vec::new();
+        check_struct_defined(&vm.space.classes, *sid, &mut seen)
             .map_err(|e| bad(what, format!("RunStreamingDataEvent trailing parameter: {e}")))?;
     }
     Ok(vm.space.classes.zero_value(kind))

@@ -890,3 +890,110 @@ fn run_streaming_data_event_rejects_undefined_trailing_struct_param_write_free()
     );
     assert_eq!(x.vm.space.heap.committed_writes(), before_writes);
 }
+
+/// Pre-Sol audit (#939): pending-kill actors (`bDeleteMe == true`) are skipped by in-memory bare-name and top-level
+/// lookups (`NATIVE_CLASS_ROUTE_GAPS.md` §1.1), falling back to an older live match or `None`.
+#[test]
+fn in_memory_lookups_skip_pending_kill_actors() {
+    let mut x = fx(ParityMode::Off);
+    let obj_cls = x.class("Object");
+    let del_prop = PropertyDecl::new(x.vm.space.names.intern("bDeleteMe"), PropKind::Bool);
+    let actor_cls = x
+        .vm
+        .space
+        .classes
+        .define("Toy.PendingKillActor", Some(obj_cls), vec![del_prop])
+        .unwrap();
+    let older = x
+        .vm
+        .space
+        .alloc(actor_cls, "SharedActor", None, Origin::Runtime)
+        .unwrap();
+    let newer = x
+        .vm
+        .space
+        .alloc(actor_cls, "SharedActor", None, Origin::Runtime)
+        .unwrap();
+    let p_del = x.vm.space.prop(actor_cls, "bDeleteMe").unwrap();
+    x.vm.space
+        .write(newer, ow_object::ids::PropAddr::scalar(p_del), Value::Bool(true))
+        .unwrap();
+    // Newer has bDeleteMe == true -> skipped, so GetDefinition returns `older`.
+    assert_eq!(
+        x.get_definition(Some(actor_cls), "SharedActor").unwrap(),
+        Value::Object(Some(older))
+    );
+    // Mark older pending-kill too -> bare-name lookup returns None, and LoadPlayerPawnDataAsync bare path is a no-op.
+    x.vm.space
+        .write(older, ow_object::ids::PropAddr::scalar(p_del), Value::Bool(true))
+        .unwrap();
+    assert_eq!(
+        x.get_definition(Some(actor_cls), "SharedActor").unwrap(),
+        Value::Object(None)
+    );
+    let manager = x.make("WillowPlayerPawnDataManager");
+    let pc = x.make("ToyController");
+    let empty = x.got(pc);
+    assert_eq!(
+        x.load_async(manager, "SharedActor", Some(pc), None).unwrap(),
+        Value::None
+    );
+    assert_eq!(x.got(pc), empty, "pending-kill top-level actor must not trigger callback");
+}
+
+/// Pre-Sol audit (#939): a trailing `RunStreamingDataEvent` parameter (`&params[5..]`) with `array_dim != 1` is
+/// rejected with `VmError::Script` write-free instead of passing a scalar zero value.
+#[test]
+fn run_streaming_data_event_rejects_non_scalar_trailing_param_write_free() {
+    let mut x = fx(ParityMode::Off);
+    let manager = x.make("WillowPlayerPawnDataManager");
+    x.load("GearboxFramework.ToyPawn");
+    let obj_cls = x.class("Object");
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Toy.ArrayTrailingCallback", Some(obj_cls), vec![])
+        .unwrap();
+    x.vm.register_interface_rule(
+        bad_cls,
+        Rc::new(|_vm, this, _iface| Ok(Some(this))),
+    )
+    .unwrap();
+    let mk_p = |vm: &mut Vm, n: &str, k: PropKind| {
+        PropertyDecl::new(vm.space.names.intern(n), k).with_flags(PropertyDecl::PARAM)
+    };
+    let mut trailing = mk_p(&mut x.vm, "ExtraFixedArray", PropKind::Int);
+    trailing.array_dim = 2;
+    let params = vec![
+        mk_p(&mut x.vm, "EventName", PropKind::Name),
+        mk_p(&mut x.vm, "EventInstigator", PropKind::Object { class: obj_cls }),
+        mk_p(&mut x.vm, "OtherEventParticipant", PropKind::Object { class: obj_cls }),
+        mk_p(&mut x.vm, "IntParam", PropKind::Int),
+        mk_p(&mut x.vm, "FloatParam", PropKind::Float),
+        trailing,
+    ];
+    let decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Toy.ArrayTrailingCallback.RunStreamingDataEvent").unwrap(),
+        "ArrayTrailingCallback.RunStreamingDataEvent",
+    )
+    .with_owner(bad_cls)
+    .with_params(params);
+    let f = x.vm.declare_function(decl).unwrap();
+    x.vm.declare_method(bad_cls, "RunStreamingDataEvent", None, f)
+        .unwrap();
+    x.vm.register_native_for(f, Rc::new(|_| Ok(Value::None)))
+        .unwrap();
+    let bad_obj = x
+        .vm
+        .space
+        .alloc(bad_cls, "BadTrailingArray", None, Origin::Runtime)
+        .unwrap();
+    let before_writes = x.vm.space.heap.committed_writes();
+    let r = x.load_async(manager, "GearboxFramework.ToyPawn", Some(bad_obj), None);
+    assert!(
+        matches!(&r, Err(VmError::Script { message, .. }) if message.contains("array_dim")),
+        "non-scalar trailing param must fail with VmError::Script, got {r:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before_writes);
+}
