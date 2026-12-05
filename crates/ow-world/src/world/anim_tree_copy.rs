@@ -597,44 +597,49 @@ fn planned_tick_order(
 }
 
 /// Strips `Step::Child` sub-steps emitted between `Head(slot)` and `Tail(slot)` when `REBUILD` clears
-/// `AnimNodeSlot.Children[1..]` before `InitAnim` runs.
+/// `AnimNodeSlot.Children[1..]` before `InitAnim` runs, preserving `Tail(slot)` and all subsequent nodes.
 fn strip_rebuilt_slot_children(
+    vm: &Vm,
     steps: Vec<crate::world::anim_node_init::Step>,
     builds: Vec<crate::world::per_bone_weights::Build>,
-) -> (Vec<crate::world::anim_node_init::Step>, Vec<crate::world::per_bone_weights::Build>) {
+) -> Result<(Vec<crate::world::anim_node_init::Step>, Vec<crate::world::per_bone_weights::Build>), VmError> {
     use crate::world::anim_node_init::Step;
     let mut out_steps = Vec::with_capacity(steps.len());
     let mut out_builds = Vec::new();
-    let mut skip_depth: usize = 0;
+    let mut last_head: Option<ObjRef> = None;
+    let mut skipping_until_tail: Option<ObjRef> = None;
     for step in steps {
+        if let Some(slot) = skipping_until_tail {
+            if matches!(step, Step::Tail(n) if n == slot) {
+                skipping_until_tail = None;
+                out_steps.push(step);
+            }
+            continue;
+        }
         match step {
-            Step::Child(_) => {
-                skip_depth += 1;
+            Step::Child(_) if last_head.is_some_and(|h| class_of(vm, h).is_ok_and(|c| is_a(vm, c, SLOT))) => {
+                skipping_until_tail = last_head;
             }
-            Step::Tail(n) => {
-                if skip_depth > 0 {
-                    skip_depth -= 1;
-                } else {
-                    out_steps.push(Step::Tail(n));
-                }
-            }
+            Step::Child(c) => out_steps.push(Step::Child(c)),
+            Step::Tail(n) => out_steps.push(Step::Tail(n)),
             Step::Head(n, b) => {
-                if skip_depth == 0 {
-                    let mapped_b = b.map(|i| {
-                        out_builds.push(builds[i].clone());
-                        out_builds.len() - 1
-                    });
-                    out_steps.push(Step::Head(n, mapped_b));
-                }
+                last_head = Some(n);
+                let mapped_b = match b {
+                    Some(i) => {
+                        let build = builds
+                            .get(i)
+                            .ok_or_else(|| script(format!("planned per-bone build index {i} out of bounds")))?;
+                        out_builds.push(build.clone());
+                        Some(out_builds.len() - 1)
+                    }
+                    None => None,
+                };
+                out_steps.push(Step::Head(n, mapped_b));
             }
-            Step::Tick(n) => {
-                if skip_depth == 0 {
-                    out_steps.push(Step::Tick(n));
-                }
-            }
+            Step::Tick(n) => out_steps.push(Step::Tick(n)),
         }
     }
-    (out_steps, out_builds)
+    Ok((out_steps, out_builds))
 }
 
 /// The preflight (module documentation) for copying `template` onto `component` and initialising it; the event goes to
@@ -753,7 +758,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         let (raw_steps, raw_builds) =
             crate::world::anim_node_init::plan(vm, component, &planned_order, h_owner)?;
         let (planned_steps, planned_builds) = if rebuild {
-            strip_rebuilt_slot_children(raw_steps, raw_builds)
+            strip_rebuilt_slot_children(vm, raw_steps, raw_builds)?
         } else {
             (raw_steps, raw_builds)
         };
@@ -786,13 +791,13 @@ fn event_not_read(what: impl Into<String>) -> VmError {
     NotYet::not_read(what.into(), EVENT_RECORD).into()
 }
 
-/// `name` declared on `o` as an object reference, else a `VmError::Script` naming it.
+/// `name` declared on `o` as a scalar object reference, else a `VmError::Script` naming it.
 fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = class_of(vm, o)?;
-    let declared = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
+    let declared = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| (d.kind.clone(), d.array_dim));
     match declared {
-        Some(PropKind::Object { .. }) => Ok(object_of(&read(vm, o, name)?)),
-        other => Err(script(format!("{} declares {name} as {other:?}, not an object reference", class_path(vm, class)))),
+        Some((PropKind::Object { .. }, 1)) => Ok(object_of(&read(vm, o, name)?)),
+        other => Err(script(format!("{} declares {name} as {other:?}, not a scalar object reference", class_path(vm, class)))),
     }
 }
 
@@ -929,9 +934,9 @@ fn owner_event(
     if let Some(body) = object_field(vm, owner, "BodyClass")? {
         unloaded(vm, body)?;
         let class = class_of(vm, body)?;
-        let declared = vm.space.prop(class, "AimOffsetNodeName").and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
-        if !matches!(declared, Some(PropKind::Name)) {
-            return Err(script(format!("{} declares AimOffsetNodeName as {declared:?}, not a name", class_path(vm, class))));
+        let declared = vm.space.prop(class, "AimOffsetNodeName").and_then(|p| vm.space.classes.decl(p)).map(|d| (d.kind.clone(), d.array_dim));
+        if !matches!(declared, Some((PropKind::Name, 1))) {
+            return Err(script(format!("{} declares AimOffsetNodeName as {declared:?}, not a scalar name", class_path(vm, class))));
         }
         aim_name = Some(name_of(vm, body, "AimOffsetNodeName")?);
     }

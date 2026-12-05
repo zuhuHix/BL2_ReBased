@@ -3789,3 +3789,52 @@ fn copy_gaps_morph_preflight_and_cache_anim_nodes_residency_boundaries() {
     assert_eq!(x2.vm.space.heap.committed_writes(), before);
     assert!(x2.vm.defs.is_unloaded(&x2.vm.space, lazy_obj), "nothing loaded");
 }
+
+/// Pre-Sol audit (#914): when `bRebuildAnimTickArray == true` and an `Engine.AnimNodeSlot` has multiple non-slot
+/// children in `Children[1..]`, `strip_rebuilt_slot_children` must still preserve the slot's own `Step::Tail` AND all
+/// subsequent nodes' `InitAnim` steps in the tick list (rather than leaking `skip_depth` and dropping them).
+#[test]
+fn copy_gaps_rebuild_slot_with_multiple_non_slot_children_preserves_tail_and_following_nodes() {
+    let mut x = Fx::new();
+    let root = x.obj(TREE);
+    let blend = x.obj(BLEND);
+    let slot = x.obj(SLOT);
+    let extra1 = x.obj(SEQUENCE);
+    let extra2 = x.obj(SEQUENCE);
+    let sibling = x.obj(BLEND);
+
+    x.children(root, &[Some(blend)]);
+    x.children(blend, &[Some(slot), Some(sibling)]);
+    x.children(slot, &[None, Some(extra1), Some(extra2)]);
+    x.set(slot, "SynchNode", Value::Object(Some(extra1)));
+    x.set(slot, "TargetWeight", Value::array(Vec::new()));
+    x.set(sibling, "bRelevant", Value::Bool(true));
+    x.set(sibling, "NodeTotalWeight", Value::Float(9.0));
+    x.set(root, "bRebuildAnimTickArray", Value::Bool(true));
+    x.set(root, "bParentNodeArrayBuilt", Value::Bool(true));
+
+    let comp = x.component();
+    let (new_root, map) = instance_with_map(&mut x.vm, comp, root).unwrap();
+    let new_slot = map[&slot];
+    let new_sibling = map[&sibling];
+
+    assert_eq!(x.get(new_root, "bRebuildAnimTickArray"), Value::Bool(false));
+    let slot_children: Vec<Option<ObjRef>> = elements(&x.get(new_slot, "Children"), "Children")
+        .unwrap()
+        .iter()
+        .map(|s| object_of(&field(&x.vm, s, "Anim", "AnimBlendChild").unwrap()))
+        .collect();
+    assert_eq!(slot_children, vec![None, None, None], "REBUILD cleared AnimNodeSlot.Children[1..]");
+    assert_eq!(x.get(new_slot, "SynchNode"), Value::Object(None), "AnimNodeSlot Step::Tail ran and cleared SynchNode");
+    assert_eq!(
+        elements(&x.get(new_slot, "TargetWeight"), "TargetWeight").unwrap().len(),
+        3,
+        "AnimNodeSlot Step::Tail resized TargetWeight"
+    );
+    assert_eq!(x.get(new_sibling, "bRelevant"), Value::Bool(false), "following node Step::Head ran");
+    assert_eq!(x.get(new_sibling, "NodeTotalWeight"), Value::Float(0.0), "following node NodeTotalWeight zeroed");
+    assert_eq!(
+        Fx::list(&x.get(comp, "AnimTickArray")),
+        vec![Some(new_root), Some(map[&blend]), Some(new_slot), Some(new_sibling)]
+    );
+}
