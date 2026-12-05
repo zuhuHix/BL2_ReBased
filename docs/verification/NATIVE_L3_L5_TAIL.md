@@ -44,7 +44,7 @@ entire remaining UnrealScript tail across `WillowAIPawn.Died` -> `WillowPawn.Die
 | `WillowAIPawn.SetVehicleRBActorEnabled` | **Registered presentation no-op** (`crates/ow-combat/src/death.rs` `PRESENTATION_NO_OPS`); replace with Off rule | **Section 4.5 below** |
 | `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`, `SetTraceBlocking`, `SetActorCollision`; `PrimitiveComponent.SetRBCollidesWithChannel` | **Off rules already registered** in `crates/ow-world/src/world/collision_setters.rs` (`death.rs` skips its `SetRBChannel` no-op in Off; verify harness registration on L3); `SetRBCollidesWithChannel` has a **registered presentation no-op** in `death.rs` | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.G |
 | `WillowPickup.InitializePickupForRBPhysics`, `WillowPickup.InitializeRBPhysics` | **Already registered** on `origin/main` (`ow-inventory/src/attach_mesh.rs` and `ow-combat/src/l5_pickup_spawn.rs`; verify harness registration / R3 setting where L5 exercises them) | `NATIVE_PICKUP_RB_MINIMAL.md`, `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` §4.8 |
-| `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` | **Handled in Off pool evaluation for playthroughs 1–2; `NotRead` from playthrough 3** (`crates/ow-items/src/pools.rs` `ammo_multiplier` returns `1.0` for `playthrough.index() < 2` and `NotRead` for the unread `BalanceModifiers` table at `>= 2`; distinct from `ParityMode::Reference` in `crates/ow-combat/src/loot.rs`, which unconditionally scales the first `'AmmoDrops_PerPlayer'` pool by constant `1.0`) | `NATIVE_LOOT.md` |
+| `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` | **Handled in Off pool evaluation for playthroughs 1–2; `NotRead` from playthrough 3** (`crates/ow-items/src/pools.rs` `ammo_multiplier` returns `1.0` for `playthrough.index() < 2` and `NotRead` for the unread `BalanceModifiers` table at `>= 2`; distinct from `ParityMode::Reference` in `crates/ow-combat/src/loot.rs`, which applies constant `1.0` to the first eligible, successfully evaluated `'AmmoDrops_PerPlayer'` pool — skipping auto-ready pools and requiring probability evaluation to succeed — regardless of playthrough) | `NATIVE_LOOT.md` |
 | `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon` / `ReplaceHolsteredWeapon`, `MissionTracker.RegisterMissionDirector`, `WillowItem.OnPickupAssociated` | **Documented** (awaiting wiring only if reached on L5) | `NATIVE_INVENTORY_EQUIP*`, `NATIVE_USE_INTERACTION.md` |
 | `Actor.SpawnForMap`, `DetachComponent`, `DetachFromAny`, `GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `NotifyWeaponBoneControl`, `RecentDropList.Add`/`Contains`, `WillowInventory.GetUniqueID`, `IsCharmed`, `IsChampion`, `PlayTechDeath`, `ActivateEventRule`, `AIComponent.SetTarget`, `ClearState`, `GetTechDeathIndexForDamageType`, `ResetAI`, `ClearDenStats` | **Already bound** on `origin/main` (`l5_pickup_spawn.rs`, `l3_death_tail.rs`, `reset_ai.rs`) | Existing records |
 
@@ -66,8 +66,8 @@ entire remaining UnrealScript tail across `WillowAIPawn.Died` -> `WillowPawn.Die
       either `Enemy.AIComponent` is `None` or `Enemy.AIComponent.CurrentTarget` is non-`None`):* the first matching
       entry remains in `TargetedPlayerStates` with its `Player` cleared to `None` and its `StoppedTargetingPlayerTime`
       set to `WorldInfo.TimeSeconds`; any `Enemy == None` entries ahead of that first match are removed, while entries
-      after the first match (including any `Enemy == None` entries or duplicate matches) are untouched; threat and
-      timestamp fields are unchanged.
+      after the first match (including any `Enemy == None` entries or duplicate matches) are untouched; the manager's
+      `CurrentThreatValue`, `TimeOfNewCombatAction`, and `UpdateThreatDelta` fields are unchanged.
     - *Match removed (`Enemy` present, and `bForceRemove` is `true`, `Enemy` is in state `'Dead'`, or
       `Enemy.AIComponent` is non-`None` with `CurrentTarget == None` — including `WillowMind.PawnDied` right after
       `SetTarget(None)`):* the first matching entry and any `Enemy == None` entries ahead of it are absent from the
@@ -364,8 +364,9 @@ Auditing the full L5 chain (`WillowPawn.DropLootOnDeath` -> `ItemPool.SpawnBalan
        (`playthrough.index() < 2`, returning `1.0`, `UNVERIFIED`) and returns typed `NotRead` for the unread
        `BalanceModifiers` table starting at playthrough 3 (`playthrough.index() >= 2`).
      - **Reference (`crates/ow-combat/src/loot.rs`, `roll_pools`):** distinct C++ reference handling in
-       `DropLootOnDeath`, which unconditionally scales the first `'AmmoDrops_PerPlayer'` pool by constant
-       `AMMO_DROPS_PER_PLAYER_MULTIPLIER = 1.0` without modelling playthrough 3.
+       `DropLootOnDeath`, which applies constant `AMMO_DROPS_PER_PLAYER_MULTIPLIER = 1.0` to the first eligible,
+       successfully evaluated `'AmmoDrops_PerPlayer'` pool (skipping `bAutoReadyItems` pools and requiring probability
+       evaluation to succeed) regardless of playthrough, without modelling playthrough 3.
 3. **Documented and awaiting wiring only if reached on L5:**
    - `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon`, `ReplaceHolsteredWeapon` (`NATIVE_INVENTORY_EQUIP*`, reached
      only when dropping a weapon out of an active `WillowInventoryManager` slot).
