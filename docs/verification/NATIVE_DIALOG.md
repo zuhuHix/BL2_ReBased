@@ -110,19 +110,21 @@ G4 (AI hold tokens, pawn helpers), G5 (echo HUD, subtitles), C1 (mission tracker
   6. Activates output 0 of the event node (graph flow, below). The whole chain up to the first Talk act, and that act's
      start, runs **synchronously inside this call**.
   7. Returns the event data (active or not).
-- **FindEvent (group):** walks `DialogEvents` in order; an entry counts if its `Tag` matches the requested tag and it
-  is enabled (or disabled entries were explicitly allowed). The first enabled exact match wins; with none, the last
-  enabled ancestor match (UNVERIFIED;
-  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 3). The
+- **FindEvent (group):** walks `DialogEvents` in order; an entry is **eligible** if its `Tag` matches the requested tag
+  and it is enabled (or disabled entries were explicitly allowed). The first eligible exact match wins; with none, the
+  last eligible ancestor match (UNVERIFIED;
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 3). Note:
+  `src/dialog.cpp` diverges by selecting the last enabled **exact-path** match and has **no ancestor fallback**. The
   group's shared event node is then bound to that entry: its `bDisabled`, `Tag`, and its single output link are copied
   from the entry (`OutputAction`), and its `NodeID` is the entry's 1-based index.
 - **Pool:** the manager keeps `EventDataPool` (initial size 5, from the ini key `DialogEventDataPoolSize` in section
   `GearboxDialog`). The first pooled data that is not active is reset, bound to the event, and its `UseCount` incremented
   (20-bit wrap); if all are active a new one is created and appended.
-- **Implementer checklist:** the first enabled exact match wins; with none, the last enabled ancestor match (UNVERIFIED;
-  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 3;
-  `WillowDialogManager` does not override `TriggerGroupEvent`); the chain runs inside the call; return value is the data
-  even when nothing started; `UseCount` increments on reuse.
+- **Implementer checklist:** the first eligible exact match wins; with none, the last eligible ancestor match
+  (UNVERIFIED; [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md)
+  section 3; `WillowDialogManager` does not override `TriggerGroupEvent`; `src/dialog.cpp` selects the last enabled
+  exact-path match and has no ancestor fallback); the chain runs inside the call; return value is the data even when
+  nothing started; `UseCount` increments on reuse.
 
 ## Graph flow: node outputs and the Activate natives
 - **ActivateOutput(n)** (node): if output `n` has a direct link in the node's own link list, its first target is activated.

@@ -236,11 +236,12 @@ in [NATIVE_LINKS_5_13_14_TAIL.md](NATIVE_LINKS_5_13_14_TAIL.md) section 4 (`Clea
   4. **Emitters (`ActiveEmitters`):** if any `HitRegionEmitters` entry holds a non-None emitter actor, return typed
      `NotRead` ("StatusEffectsComponent.ClearAllStatusEffects: non-empty ActiveEmitters actor destroy/TearOff"), with
      no stand-in (hub ruling, decision `2026-12-04-13`; see section 6).
-  5. **Audio (`ActiveEffectSounds`):** under settled hub ruling `2026-12-04-13` (extending `2026-12-04-05`'s explicit
-     Off headless presentation stand-in; see section 6), when non-empty and the headless presentation stand-in is
-     enabled, skip Wwise AkEvent stop/fade, log the skip as a harness input, and still empty `ActiveEffectSounds`; when
-     the headless presentation stand-in is off, return typed `NotRead` ("StatusEffectsComponent.ClearAllStatusEffects:
-     ActiveEffectSounds audio stop").
+  5. **Audio (`ActiveEffectSounds`):** check eligibility only (write-free, zero logging in preflight). Under settled
+     hub ruling `2026-12-04-13` (extending `2026-12-04-05`'s explicit Off headless presentation stand-in; see section
+     6), when `ActiveEffectSounds` is non-empty and the headless presentation stand-in is off, return typed `NotRead`
+     ("StatusEffectsComponent.ClearAllStatusEffects: ActiveEffectSounds audio stop"); when the stand-in is enabled,
+     preflight passes without logging or clearing `ActiveEffectSounds` (both wait for commit step 1, after all later
+     preflight checks succeed).
   6. **Status effects (`ActiveStatusEffects`):** for each entry:
      - Require `StatusEffectDefinition` non-None (`VmError::Script`) and resident (else `NotRead`), with
        `OnDurationEnd` (object array) and `StatusEffectType` (byte) declared.
@@ -258,10 +259,13 @@ in [NATIVE_LINKS_5_13_14_TAIL.md](NATIVE_LINKS_5_13_14_TAIL.md) section 4 (`Clea
      is non-None and `OwnerTarget` is non-None (when `OwnerTarget` is None, clearing `LastPrimaryStatusEffect := None`
      succeeds cleanly).
 - **Commit (once preflight passes):**
-  1. Run `OnDurationEnd` behaviors and deduplicated `NotifySkillEvent(41)` per `ActiveStatusEffects` entry.
-  2. Reset `OngoingEffects` to 7 zeroed `OngoingEffectInfo` entries.
-  3. Empty `ActiveStatusEffects`, `ActiveEmitters`, and `ActiveEffectSounds`, and write `bStatusEffectsCleared := true`.
-  4. If `LastPrimaryStatusEffect != None`, write `LastPrimaryStatusEffect := None`.
+  1. **Audio teardown first (matching section 2.1 step 2, before `OnDurationEnd`):** if `ActiveEffectSounds` is
+     non-empty (headless presentation stand-in enabled), skip Wwise AkEvent stop/fade, log the skip as a harness input
+     under `2026-12-04-13`, and clear `ActiveEffectSounds`.
+  2. Run `OnDurationEnd` behaviors and deduplicated `NotifySkillEvent(41)` per `ActiveStatusEffects` entry.
+  3. Reset `OngoingEffects` to 7 zeroed `OngoingEffectInfo` entries.
+  4. Empty `ActiveStatusEffects`, `ActiveEmitters`, and `ActiveEffectSounds`, and write `bStatusEffectsCleared := true`.
+  5. If `LastPrimaryStatusEffect != None`, write `LastPrimaryStatusEffect := None`.
 
 **Synthetic tests to write:**
 - Empty component (`ActiveStatusEffects`, `ActiveEmitters`, `ActiveEffectSounds` empty, `LastPrimaryStatusEffect`
@@ -309,8 +313,10 @@ Exact sequence for `TriggerGroupEvent(Group, Tag, Instigator, Other, ObjectParam
      - Binds `Group.SharedDialogEvent` to `1-based index = i + 1` (writing `SharedDialogEvent`'s `NodeID`, `Tag`,
        `bDisabled`, and output link).
      - **Important nuance:** if `Matches(Tag)` returns `2` (exact match), returns `Group.SharedDialogEvent`
-       immediately; if it returns `1` (ancestor/parent match), keeps scanning so later matches overwrite (first exact
-       match wins; otherwise last ancestor match wins).
+       immediately; if it returns `1` (ancestor/parent match), keeps scanning so later matches overwrite (first
+       eligible exact match wins; otherwise last eligible ancestor match wins; `TriggerGroupEvent` passes
+       `bAllowDisabled = false`, whereas `src/dialog.cpp` selects the last enabled exact-path match with no ancestor
+       fallback).
    - If no entry matches, returns `None` immediately (no pool or manager state written).
 4. **Event-data allocation or reuse (`GetEventData`):**
    - If `Reuse != None`: writes `Reuse.EventInfo = (event_node, event_node.NodeID)`.

@@ -395,19 +395,19 @@ Reload abort and the weapon-busy state are not in this list; they come from the 
 - **Reads:** the skill's `Duration`, `StartTime`, state, the definition's `DurationType`, `bDoNotShiftPastCurrentTime`,
   `ActionSkillArchetype`, and the controller's pawn's `MyActionSkill`.
 - **Does:** when a Timed skill has `StartTime + max(Duration, 0)` in the past: if the definition has **no** action skill
-  archetype, the state becomes Deactivated at once (as NATIVE_SKILLS says). If it has one: fetch (and cache in the skill) the pawn's
-  action skill actor; **once** (a per-skill flag) call its script `OnActionSkillWantsToDeactivate` (sets the actor's
-  `bWantsDeactivate` and tells the owning client); then every frame call the script function `IsDeactivateBlocked` (returns
-  `bBlockDeactivate`, default false). While blocked the skill stays in its current state; when not blocked the state becomes
-  Deactivated and the cache is cleared. If there is no action skill actor the skill does **not** expire on the timer
-  (corrected, [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md)
-  section 4; UNVERIFIED).
-  *(Correction, 2026-12-04, [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) section
-  2.1 step 3: when `ActionSkillArchetype` is set and either `CachedActionSkill` is still None or `IsDeactivateBlocked`
-  returns true, expiry does not force `SKILL_Deactivated` and instead keeps the **constraint-derived target state** from
-  `CalculateStateBasedOnConstraints(false)` rather than freezing `SkillState` or expiring immediately;
-  `CachedActionSkill`, `bWantsToDeactivate`, and `MyActionSkill` match package layouts and remain `UNVERIFIED` in
-  game.)*
+  archetype, the target state becomes `SKILL_Deactivated` at once (as NATIVE_SKILLS says). If `ActionSkillArchetype` is
+  set: fetch (and cache in `CachedActionSkill`) the pawn's `MyActionSkill` actor. If there is still no action skill actor
+  (`CachedActionSkill == None`), the timer does **not** force `SKILL_Deactivated` and instead preserves the
+  **constraint-derived target state** from `CalculateStateBasedOnConstraints(false)` (not merely the prior current
+  `SkillState`). Otherwise, **once** (guarded by the per-skill `bWantsToDeactivate` flag) call the actor's script
+  `OnActionSkillWantsToDeactivate` (sets the actor's `bWantsDeactivate` and tells the owning client); then every frame
+  call the script function `IsDeactivateBlocked` (returns `bBlockDeactivate`, default false). While `IsDeactivateBlocked`
+  returns true, expiry likewise preserves the **constraint-derived target state** from
+  `CalculateStateBasedOnConstraints(false)` (not merely the prior current `SkillState`); when `IsDeactivateBlocked`
+  returns false, the target state becomes `SKILL_Deactivated` and `CachedActionSkill` is cleared (corrected 2026-12-04,
+  [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) section 2.1 step 3 and
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4;
+  `CachedActionSkill`, `bWantsToDeactivate`, and `MyActionSkill` match package layouts and remain `UNVERIFIED` in game).
 - **Calls into script:** `OnActionSkillWantsToDeactivate`, `IsDeactivateBlocked`, then `Deactivate` / `Resume` / `Pause` per
   the new state (as before).
 - **Constants:** none (Phaselock: Duration 120).
