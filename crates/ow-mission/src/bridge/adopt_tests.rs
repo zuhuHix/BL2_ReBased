@@ -147,20 +147,29 @@ fn without_a_possessed_pawn_the_accessor_refuses() {
     assert_eq!(m.world.vm.space.heap.len(), objects, "no pawn from class defaults");
 }
 
-/// The one-owner rule for the four globals natives on the map route: each is bound once, by its owner, before the
-/// bridge adopts, and the bridge binds none of them (a second binding of a key would be refused, so a successful
-/// adopt over the owners' bindings shows it). The owners answer from the world's globals object.
+/// The one-owner rule for the five globals natives on the map route: each is bound once, by its owner, before the
+/// bridge adopts, and the bridge binds none of them (a second binding of a key would be refused, and the VM shadow
+/// audit stays empty). The owners answer from the world's globals object.
 #[test]
 fn the_globals_natives_have_one_owner_on_the_map_route() {
+    ow_vm::api::audit_new_vms(true);
     let mut m = map_world(ParityMode::Off, Without::Nothing);
+    ow_vm::api::audit_new_vms(false);
     let _script = MissionScript::adopt(&mut m.world, &m.mission).expect("adopt over the owners' bindings");
     let vm = &mut m.world.vm;
+    assert!(vm.native_shadows().is_empty(), "zero shadows: {:?}", vm.native_shadows());
     for path in GLOBALS_NATIVES {
         let f = native_at(vm, path).unwrap();
-        assert!(vm.is_bound(f), "{path} is bound");
+        assert!(vm.is_bound_unaudited(f), "{path} is bound");
     }
     let f = vm.find_function("WillowGame.WillowGlobals.GetWillowGlobals").unwrap();
     assert_eq!(vm.call(f, None, Vec::new()).unwrap().ret, Value::Object(Some(m.globals)), "the inventory owner's answer");
+    let f = vm.find_function("Engine.GearboxEngineGlobals.GetGearboxEngineGlobals").unwrap();
+    assert_eq!(
+        vm.call(f, None, Vec::new()).unwrap().ret,
+        Value::Object(Some(m.globals)),
+        "the inventory owner answers GetGearboxEngineGlobals"
+    );
     let f = vm.find_function("GearboxFramework.GearboxGlobals.GetBehaviorKernel").unwrap();
     assert_eq!(vm.call(f, Some(m.globals), Vec::new()).unwrap().ret, Value::Object(None), "the kernel is not modelled");
 }
