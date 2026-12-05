@@ -568,3 +568,261 @@ fn a_bad_default_grade_and_an_unknown_branch_are_refused() {
     assert_eq!(tree.unlocked(99, 0), None);
     assert_eq!(tree.unlocked(0, 0), Some(true));
 }
+
+/// PR #881 r1 finding 6: `PlayerSkillTree.AllSkillsOfType(byte, out SkillDefinition)` iterates `ow_skills::tree::Trees`
+/// (populated by `PlayerSkillTree.Initialize`), enforces the proficiency policy, refuses uninitialized trees, composes
+/// idempotently across `tree::Pack` + `tree::init::Pack`, and stays unbound in `ParityMode::Reference`.
+#[test]
+fn all_skills_of_type_iterates_initialized_trees_and_enforces_proficiency_policy() {
+    use ow_object::heap::ObjectSpace;
+    use ow_object::ids::PropAddr;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{Asm, CPF_OUT, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::StubPolicy;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-all-of-type-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pkg_bytes = {
+        let mut s = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Str", "Byte", "Struct", "Array"]);
+        let object = s.class("Object", 0);
+        let enum_cls = s.p.add_import("Core", "Class", 0, "Enum");
+        let make_enum = |s: &mut ScriptToy, owner: i32, name: &str, vals: &[&str]| -> i32 {
+            let mut pl = Vec::new();
+            pl.extend_from_slice(&0i32.to_le_bytes());
+            pl.extend_from_slice(&s.p.fname("None", 0));
+            pl.extend_from_slice(&0i32.to_le_bytes());
+            pl.extend_from_slice(&i32::try_from(vals.len()).unwrap().to_le_bytes());
+            for v in vals {
+                pl.extend_from_slice(&s.p.fname(v, 0));
+            }
+            let mut e = Export::new(enum_cls, name, pl);
+            e.outer = owner;
+            s.p.add_export_with(e)
+        };
+
+        let skill_def = s.class("SkillDefinition", object);
+        let st_enum = make_enum(
+            &mut s,
+            skill_def,
+            "ESkillType",
+            &[
+                "SKILL_TYPE_Passive",
+                "SKILL_TYPE_Action",
+                "SKILL_TYPE_ActionAugment",
+                "SKILL_TYPE_Kill",
+                "SKILL_TYPE_Proficiency",
+            ],
+        );
+        let dur_enum = make_enum(
+            &mut s,
+            skill_def,
+            "EEffectDurationType",
+            &["DURATION_Infinite", "DURATION_Timed"],
+        );
+        let eff_struct = toy_struct(&mut s, skill_def, "SkillEffectData", None);
+        s.prop("Str", skill_def, "SkillName", 0, 0);
+        s.prop("Byte", skill_def, "SkillType", 0, st_enum);
+        s.prop("Byte", skill_def, "DurationType", 0, dur_enum);
+        s.prop("Int", skill_def, "MaxGrade", 0, 0);
+        s.prop("Float", skill_def, "InitialDuration", 0, 0);
+        s.prop("Int", skill_def, "DefaultStartingGrade", 0, 0);
+        s.prop("Bool", skill_def, "bSubjectToGradeRules", 0, 0);
+        s.prop("Bool", skill_def, "bCanBeToggledOff", 0, 0);
+        s.prop("Object", skill_def, "ActionSkillArchetype", 0, object);
+        toy_array_of(&mut s, skill_def, "SkillEffectDefinitions", "Struct", eff_struct);
+        toy_array_of(&mut s, skill_def, "SkillConstraints", "Struct", eff_struct);
+        toy_array_of(&mut s, skill_def, "SkillEffectPresentations", "Object", object);
+
+        let branch_def = s.class("SkillTreeBranchDefinition", object);
+        let tier_struct = toy_struct(&mut s, branch_def, "SkillTreeTier", None);
+        toy_array_of(&mut s, tier_struct, "Skills", "Object", skill_def);
+        s.prop("Int", tier_struct, "PointsToUnlockNextTier", 0, 0);
+        toy_array_of(&mut s, branch_def, "Tiers", "Struct", tier_struct);
+        toy_array_of(&mut s, branch_def, "Children", "Object", branch_def);
+        s.prop("Object", branch_def, "Layout", 0, object);
+
+        let tree_def = s.class("SkillTreeDefinition", object);
+        s.prop("Object", tree_def, "Root", 0, branch_def);
+
+        let pst = s.class("PlayerSkillTree", object);
+        let out_arr = toy_array_of(&mut s, pst, "Collected", "Object", skill_def);
+        let cur_field = s.prop("Object", pst, "CurSkill", 0, skill_def);
+        let init_params = vec![Param {
+            type_ref: tree_def,
+            ..Param::new("Object", "SkillTreeDef")
+        }];
+        s.function(
+            pst,
+            "Initialize",
+            &init_params,
+            None,
+            &[],
+            &FunctionSpec::new(0x400 | 0x20000, "Initialize"),
+            |_| None,
+        );
+        let iter_params = vec![
+            Param::new("Byte", "SkillType"),
+            Param {
+                flags: CPF_OUT,
+                type_ref: skill_def,
+                ..Param::new("Object", "SkillDef")
+            },
+        ];
+        let iter_ids = s.function(
+            pst,
+            "AllSkillsOfType",
+            &iter_params,
+            None,
+            &[],
+            &FunctionSpec::new(0x400 | 0x20000 | 0x4, "AllSkillsOfType"),
+            |_| None,
+        );
+        let collect_params = vec![Param::new("Byte", "Wanted")];
+        s.function(
+            pst,
+            "CollectByType",
+            &collect_params,
+            None,
+            &[],
+            &FunctionSpec::new(0x1 | 0x2 | 0x20000, "CollectByType"),
+            |ctx| {
+                let p_wanted = ctx.children.iter().find(|(n, _)| n == "Wanted").unwrap().1;
+                let mut a = Asm::new();
+                a.stmt().raw(&[0x2F]).final_function(iter_ids.function, |a| {
+                    a.local(p_wanted).instance(cur_field);
+                });
+                let end_pos = a.bytes.len();
+                a.w(0);
+                a.stmt().raw(&[0x55]).instance(out_arr).w(0).instance(cur_field).raw(&[0x16]);
+                a.stmt().raw(&[0x31]);
+                a.patch(end_pos);
+                a.stmt().raw(&[0x30]);
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        s.build()
+    };
+    std::fs::write(dir.join("WillowGame.upk"), pkg_bytes).unwrap();
+
+    // 1. Reference mode binds nothing for AllSkillsOfType.
+    {
+        let defs_ref = DefStore::open(
+            dir.clone(),
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ParityMode::Reference,
+        )
+        .unwrap();
+        let mut vm_ref = Vm::new(
+            ObjectSpace::new(),
+            defs_ref,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Reference,
+        );
+        Pack.register(&mut vm_ref).unwrap();
+        init::Pack.register(&mut vm_ref).unwrap();
+        let iter_f = vm_ref.find_function("WillowGame.PlayerSkillTree.AllSkillsOfType").unwrap();
+        assert!(vm_ref.iterator_for(iter_f).is_none(), "Reference must leave AllSkillsOfType unbound");
+    }
+
+    // 2. Off mode: initialize via `PlayerSkillTree.Initialize`, then iterate with `foreach AllSkillsOfType`!
+    let defs = DefStore::open(
+        dir,
+        ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    // Both tree::Pack and tree::init::Pack compose cleanly with zero duplicate iterator error.
+    Pack.register(&mut vm).unwrap();
+    init::Pack.register(&mut vm).unwrap();
+
+    let sd_cls = vm.find_class("WillowGame.SkillDefinition").unwrap();
+    let br_cls = vm.find_class("WillowGame.SkillTreeBranchDefinition").unwrap();
+    let td_cls = vm.find_class("WillowGame.SkillTreeDefinition").unwrap();
+    let pst_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+
+    let make_skill = |vm: &mut Vm, name: &str, ty: u8| -> ObjRef {
+        let o = vm.instantiate(sd_cls, name).unwrap();
+        let p_ty = vm.space.prop(sd_cls, "SkillType").unwrap();
+        let p_mg = vm.space.prop(sd_cls, "MaxGrade").unwrap();
+        vm.space.write(o, PropAddr::scalar(p_ty), Value::Byte(ty)).unwrap();
+        vm.space.write(o, PropAddr::scalar(p_mg), Value::Int(5)).unwrap();
+        o
+    };
+    let s_action = make_skill(&mut vm, "ActSkill", 1);
+    let s_passive = make_skill(&mut vm, "PassSkill", 0);
+    let s_kill1 = make_skill(&mut vm, "KillSkill1", 3);
+    let s_kill2 = make_skill(&mut vm, "KillSkill2", 3);
+
+    let root = vm.instantiate(br_cls, "RootBranch").unwrap();
+    let p_tiers = vm.space.prop(br_cls, "Tiers").unwrap();
+    let PropKind::Array(tier_k) = vm.space.classes.decl(p_tiers).unwrap().kind.clone() else { panic!() };
+    let tier0 = vm.space.classes.zero_value(&tier_k);
+    let tier_struct = {
+        let s = tier0.as_struct().unwrap();
+        let mut fields = s.fields.clone();
+        let layout = vm.space.classes.struct_layout(s.ty).unwrap();
+        let skills_idx = layout.field(vm.space.names.find("Skills").unwrap()).unwrap().0 as usize;
+        fields[skills_idx] = Value::array(vec![
+            Value::Object(Some(s_action)),
+            Value::Object(Some(s_passive)),
+            Value::Object(Some(s_kill1)),
+            Value::Object(Some(s_kill2)),
+        ]);
+        Value::Struct(Rc::new(ow_object::value::StructValue { ty: s.ty, fields }))
+    };
+    vm.space.write(root, PropAddr::scalar(p_tiers), Value::array(vec![tier_struct])).unwrap();
+    let tree_def_obj = vm.instantiate(td_cls, "TreeDef").unwrap();
+    let p_root = vm.space.prop(td_cls, "Root").unwrap();
+    vm.space.write(tree_def_obj, PropAddr::scalar(p_root), Value::Object(Some(root))).unwrap();
+
+    let tree_obj = vm.instantiate(pst_cls, "PST").unwrap();
+    let f_init = vm.find_function("WillowGame.PlayerSkillTree.Initialize").unwrap();
+    let f_collect = vm.find_function("WillowGame.PlayerSkillTree.CollectByType").unwrap();
+    let p_collected = vm.space.prop(pst_cls, "Collected").unwrap();
+
+    // Uninitialized tree refuses with NotRead.
+    let err = vm.call(f_collect, Some(tree_obj), vec![Value::Byte(3)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+
+    // Initialize through `PlayerSkillTree.Initialize` (populates `ow_skills::tree::Trees`)!
+    vm.call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def_obj))]).unwrap();
+
+    // Query Kill (3) via foreach -> yields [s_kill1, s_kill2] in tree order!
+    vm.call(f_collect, Some(tree_obj), vec![Value::Byte(3)]).unwrap();
+    assert_eq!(
+        vm.space.read(tree_obj, PropAddr::scalar(p_collected)).unwrap().clone(),
+        Value::array(vec![Value::Object(Some(s_kill1)), Value::Object(Some(s_kill2))])
+    );
+
+    // Query Action (1) via foreach -> yields [s_action]!
+    vm.space.write(tree_obj, PropAddr::scalar(p_collected), Value::array(vec![])).unwrap();
+    vm.call(f_collect, Some(tree_obj), vec![Value::Byte(1)]).unwrap();
+    assert_eq!(
+        vm.space.read(tree_obj, PropAddr::scalar(p_collected)).unwrap().clone(),
+        Value::array(vec![Value::Object(Some(s_action))])
+    );
+
+    // Query Proficiency (4) on a tree built without proficiencies -> NotRead!
+    let err = vm.call(f_collect, Some(tree_obj), vec![Value::Byte(4)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+
+    // Out-of-range ESkillType byte -> Script error.
+    let err = vm.call(f_collect, Some(tree_obj), vec![Value::Byte(9)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+}

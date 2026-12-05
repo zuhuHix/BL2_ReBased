@@ -10,10 +10,10 @@ use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{FuncId, ObjRef, PropAddr};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
-use ow_vm::api::{FunctionDecl, Vm};
+use ow_vm::api::{FunctionDecl, NativePack, Vm};
 use ow_vm::error::VmError;
 
-use super::{GET_SM_COMPONENT, RECORD_SM_COMPONENT, register_sm_component};
+use super::{GET_SM_COMPONENT, Pack, RECORD_SM_COMPONENT, register_get_sm_component};
 
 /// A VM with `Core.Object`, a `Test.GearboxPawn` (its `SMComponent`, an object) and a `Test.SpecialMoveComponent`, the
 /// native declared on the pawn class under its key, and the bindings of `mode`.
@@ -30,7 +30,7 @@ fn vm(mode: ParityMode) -> (Vm, FuncId) {
     let f = vm
         .declare_function(FunctionDecl::native(path, GET_SM_COMPONENT).with_owner(pawn).with_params(vec![ret]))
         .unwrap();
-    register_sm_component(&mut vm).unwrap();
+    register_get_sm_component(&mut vm).unwrap();
     (vm, f)
 }
 
@@ -82,4 +82,37 @@ fn get_sm_component_is_unbound_in_reference_mode() {
 
 fn vm_off() -> (Vm, FuncId) {
     vm(ParityMode::Off)
+}
+
+/// Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING: `register_get_sm_component` and `action_skill::Pack` are idempotent in
+/// either order (zero duplicate error, zero shadow), while an external binding still fails with `DuplicateNative`.
+#[test]
+fn get_sm_component_registration_is_idempotent_in_both_orders_and_rejects_external_duplicate() {
+    // Order 1: standalone first, then Pack.
+    let (mut vm1, _) = vm(ParityMode::Off);
+    Pack.register(&mut vm1).unwrap();
+    assert!(vm1.has_native(GET_SM_COMPONENT));
+    assert!(vm1.native_shadows().is_empty());
+
+    // Order 2: Pack first, then standalone.
+    let mut space = ObjectSpace::new();
+    space.classes.define("Core.Object", None, vec![]).unwrap();
+    let mut vm2 = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    Pack.register(&mut vm2).unwrap();
+    register_get_sm_component(&mut vm2).unwrap();
+    assert!(vm2.has_native(GET_SM_COMPONENT));
+    assert!(vm2.native_shadows().is_empty());
+
+    // External binding before standalone registration still fails cleanly.
+    let mut space3 = ObjectSpace::new();
+    space3.classes.define("Core.Object", None, vec![]).unwrap();
+    let mut vm3 = Vm::new(space3, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    vm3.register_native(GET_SM_COMPONENT, Rc::new(|_| Ok(Value::Object(None)))).unwrap();
+    assert!(matches!(register_get_sm_component(&mut vm3), Err(VmError::Registration { .. })));
+
+    // Reference mode stays unbound across both standalone and Pack.
+    let (mut vm_ref, _) = vm(ParityMode::Reference);
+    Pack.register(&mut vm_ref).unwrap();
+    register_get_sm_component(&mut vm_ref).unwrap();
+    assert!(!vm_ref.has_native(GET_SM_COMPONENT));
 }
