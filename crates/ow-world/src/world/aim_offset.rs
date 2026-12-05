@@ -8,12 +8,12 @@
 //! is UNVERIFIED in the running game.** Reference keeps the stub policy.
 //!
 //! **Preflight, then the writes;** load-free (no load, no class-code load, nothing interned):
-//! 1. **the receiver** is resident ([`NODE_NOT_LOADED`], `NotRead`) and an `Engine.AnimNodeAimOffset` or below it
+//! 1. **the receiver** is resident ([`NODE_NOT_LOADED`], `NotPorted`) and an `Engine.AnimNodeAimOffset` or below it
 //!    (found load-free), declaring `TemplateNode` and `SkelComponent` (object references), `Profiles` (an array of a
 //!    struct), `CurrentProfileIndex` (an int), and `RequiredBones` and `AimCpntIndexLUT` (arrays of bytes); otherwise
 //!    `VmError::Script` naming the field. All are checked before anything else, so the write is all or nothing;
 //! 2. **the list's owner** is `TemplateNode` when set, else the receiver. A `TemplateNode` the store has not loaded is
-//!    [`TEMPLATE_NOT_LOADED`] (`NotRead`), before any field of it is read. The owner declares `Profiles` too;
+//!    [`TEMPLATE_NOT_LOADED`] (`NotPorted`), before any field of it is read. The owner declares `Profiles` too;
 //! 3. **the profiles** (lane IMPL-AIMOFFSET-PROFILES, the hub's ruling on the interim rule): on the list's owner,
 //!    - a non-empty `Profiles` is the slot's values; each element is a struct with a `ProfileName` (a name), else
 //!      `VmError::Script`;
@@ -35,13 +35,13 @@
 //!    #741 with its r1 fix; this lane did not read the executable; UNVERIFIED), planned in the preflight, write-free
 //!    and load-free, in this order, the first refusal the answer:
 //!    1. the gate: with no `SkelComponent`, or a resident one with `SkeletalMesh` None, both arrays are written empty; a
-//!       `SkelComponent` the store has not loaded is [`COMPONENT_NOT_LOADED`] (`NotRead`);
+//!       `SkelComponent` the store has not loaded is [`COMPONENT_NOT_LOADED`] (`NotPorted`);
 //!    2. the mesh's reference skeleton (`skeletal::reference_skeleton`), its own refusals standing (no source or a mesh
 //!       not loaded: `LayerAbsent`; a skeleton that fails its checks, repeated names included: `VmError::Script`);
-//!    3. more than 256 bones: [`PAST_A_BYTE`] (`NotRead`);
+//!    3. `AimCpntIndexLUT` is allocated to full `RefSkeleton.Num()` (`NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1);
 //!    4. the current profile's components' bone names: from a decoded `Profiles`, its entry's `AimComponents`, each a
-//!       struct with a name `BoneName` (else `VmError::Script`); from the profiles layer, the source's text names. More
-//!       than 255 components: [`PAST_A_BYTE`] (`NotRead`);
+//!       struct with a scalar name `BoneName` (else `VmError::Script`); from the profiles layer, the source's text
+//!       names. Bone and component indices truncate to low 8 bits (`mod 256`) on store;
 //!    5. the match, per component in order, interning nothing: a layer name through `ReferenceSkeleton::bone_index`
 //!       (case-insensitive text), a decoded name id by each bone's `names.find`; no bone, or a `None` name, skips the
 //!       component. A match appends the bone to `RequiredBones` and sets its `AimCpntIndexLUT` entry (one 255 per bone
@@ -291,10 +291,13 @@ fn profile_names(vm: &Vm, owner: ObjRef) -> Result<Profiles, VmError> {
         .iter()
         .map(|item| {
             let s = item.as_struct().ok_or_else(|| script(format!("a profile is a {}, not a struct", item.kind_name())))?;
-            let at = key
+            let (at, decl) = key
                 .and_then(|k| vm.space.classes.struct_layout(s.ty)?.field(k))
                 .ok_or_else(|| script("a profile has no ProfileName".to_string()))?;
-            match s.fields.get(at.0 as usize) {
+            if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Name) {
+                return Err(script("a profile's ProfileName is not declared as a scalar name".to_string()));
+            }
+            match s.fields.get(at as usize) {
                 Some(Value::Name(n)) => Ok(Some(*n)),
                 Some(other) => Err(script(format!("ProfileName holds {}, not a name", other.kind_name()))),
                 None => Err(script("a profile has no ProfileName".to_string())),
