@@ -1,7 +1,7 @@
-## 2026-12-04: Record combat music, kill bookkeeping, balance names, allegiance opinion, and `WillowAIPawn` `IPlayerMaster` analysis
+## 2026-12-05: Record combat music, kill bookkeeping, balance names, allegiance opinion, and `WillowAIPawn` `IPlayerMaster` analysis
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION`, analyst only. Docs
-only: no code, no dependency, and no bounds check changed. Placeholder decision number `NNN` (pending Hub numbering).
+only: no code, no dependency, and no bounds check changed. Decision `2026-12-05-04`.
 
 - **Why:** Four Phase 4 `crates/ow-combat` modules still contained 12 `NotYet::NotRead` sites blocking clean Off
   execution: `combat_music.rs` (`PAWN_QUERY`, `MATERIAL_SLOTS`, `MANAGER_CLASS`, `DAMAGE_DEFAULT`, `THREAT_MODEL`),
@@ -55,7 +55,7 @@ only: no code, no dependency, and no bounds check changed. Placeholder decision 
     and for exact `WillowGame.IPlayerMaster` forwards `PlayerMaster.QueryInterface(IPlayerMaster)` on
     `WillowAIPawn.PlayerMaster` (identified by layout fit across five `WillowAIPawn` native accessors, UNVERIFIED
     (fitted)).
-- **Proposed Hub rulings (pending Hub approval, extending `2026-12-04-05`, Off only, `Reference` unchanged, UNVERIFIED):**
+- **Approved Hub rulings (2026-12-05, decision `2026-12-05-04`, extending `2026-12-04-05`, Off only, `Reference` unchanged, UNVERIFIED):**
   - **R1:** headless Off presentation no-op + diagnostic log line for `WillowAIPawn.UpdatePlayThroughMaterial` once its
     validation gates pass and `MeshMaterial != None`;
   - **R2:** headless Off platform achievement sink for `WillowPlayerController.ClientUnlockAchievement` (either run

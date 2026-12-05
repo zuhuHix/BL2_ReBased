@@ -13,7 +13,7 @@ note reads on past that point: link 3's lethal hit and link 4's melee swing, wit
 section 3 closes all three remaining `links34_tail.rs` `NotRead` gaps (`OTHER_BALANCE` across all 8
 `BaseBalanceDefinition` subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()`
 and cached `FixupAIPawnNameIndex` lookup, and `KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy` with
-proposed Hub ruling R2 for headless `ClientUnlockAchievement`).
+approved Hub ruling R2 (decision `2026-12-05-04`) for headless `ClientUnlockAchievement`).
 
 ## 1. Evidence
 

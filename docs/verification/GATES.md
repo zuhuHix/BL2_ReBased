@@ -150,7 +150,7 @@ pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across th
 `ObjectVariables` allocators). UNVERIFIED in game.
 
 **ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION (2026-12-04, pc-hummer, docs only, on
-docs/native-combat-music-kill-bookkeeping-and-opinion from main 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon).
+docs/native-combat-music-kill-bookkeeping-and-opinion from main 5ecc6d82, rebased onto ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md closes all 12 remaining `NotYet::NotRead` sites across four Phase 4
 `crates/ow-combat` modules: (1) `combat_music.rs` (`PAWN_QUERY` via `Actor.GetAPawn()`, `MATERIAL_SLOTS` via
 `WillowEffectCoordinator` + `Mesh.SetMaterial`, `MANAGER_CLASS` and `DAMAGE_DEFAULT` residency/CDO boundaries, and the
@@ -163,10 +163,10 @@ subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThis
 `AUT_SpeedyKills`); (3) `hit/opinion.rs` (complete `ITargetable` census across `Engine.Pawn`, `WillowInteractiveObject`,
 and `WillowProjectile`, plus `Class` / non-targetable objects -> `OPINION_Neutral`); and (4) `pawn_interface.rs`
 (`WillowAIPawn.QueryInterface(IPlayerMaster)` on `WillowAIPawn.PlayerMaster`, identified by layout fit, UNVERIFIED
-(fitted), with reentrancy guard). Proposes Hub
-rulings R1 (`UpdatePlayThroughMaterial` headless presentation no-op) and R2 (`ClientUnlockAchievement` headless
-presentation sink), both extending `2026-12-04-05` (Off only). No code changed, so no measured number moved. UNVERIFIED
-in game. Placeholder decision 2026-12-04-NNN (pending Hub numbering).
+(fitted), with reentrancy guard). Records approved Hub
+rulings R1 (`UpdatePlayThroughMaterial` headless presentation no-op; `LayerAbsent` when stand-ins disabled) and R2 (`ClientUnlockAchievement` headless
+presentation sink; `LayerAbsent` when stand-ins disabled), both extending `2026-12-04-05` (Off only, `Reference` unchanged). No code changed, so no measured number moved. UNVERIFIED
+in game. Decision 2026-12-05-04.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
