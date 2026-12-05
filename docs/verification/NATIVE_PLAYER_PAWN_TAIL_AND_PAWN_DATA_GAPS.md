@@ -22,9 +22,9 @@ session (section 6).
 |---:|---|---|---|
 | 163 | `check_entry` -> `NOT_LOADED`: unloaded/failed/slotless entry component | **KEEP** | VM loader/residency guard ("a load is a write"; not unread native behaviour). |
 | 199 | `require_resident` -> `NOT_LOADED`: unloaded/failed/slotless mesh or attachment component | **KEEP** | VM loader/residency guard. |
-| 253 | `UNREAD_CLASS`: rigid-body set-up for any `ActorComponent` outside the 11-class allowlist | **CLOSED** | §1.1: Complete 160-class `ActorComponent` census across all 9 packages collapses to 6 exact dispatch buckets: 137 exact no-ops, 8 skeletal classes (shared rule), and 15 body-creating primitive classes (`StaticMeshComponent`, `NxForceFieldComponent`, `BrushComponent`, `TerrainComponent`, `LandscapeHeightfieldCollisionComponent`) whose guards either no-op or map to `NotYet { LayerAbsent("a physics layer (rigid bodies)") }`. |
-| 285 | `CLOTH`: skeletal cloth set-up when `ClothSim` is zero and `SkeletalMesh.bClothMetal` is set | **CLOSED** | §1.2: `CLOTH_BOOL` is confirmed to be `SkeletalMesh.bClothMetal` (not merely fitted), and the cloth-metal helper immediately checks `ClothSim != None`; because `InitComponentRBPhys` only calls it when `ClothSim == None` (without creating `ClothSim` first in this build), the cloth step is an **exact no-op** with zero writes. |
-| 301 | `UNRECORDED_ATTACHMENT`: `Attachments` component back-linked via `AttachedToSkelComponent` but absent from `actors::attached_to` | **RECLASSIFY** | §1.3: Native only checks `Component != None && Component.bAttached` (never reads `AttachedToSkelComponent`). In the port, unknown live attachment is a port-tracking layer boundary matching Refusal L (`LayerAbsent`, `BOUNDS_LAYER`), not unread native behaviour. |
+| 253 | `UNREAD_CLASS`: rigid-body set-up for any `ActorComponent` outside the 11-class allowlist | **CLOSED** | §1.1: Complete 160-class `ActorComponent` census across all 9 packages collapses to 6 exact dispatch buckets: 137 exact no-ops, 8 skeletal classes (shared rule), and 15 body-creating primitive classes (`StaticMeshComponent`, `NxForceFieldComponent`, `BrushComponent`, `TerrainComponent`, `LandscapeHeightfieldCollisionComponent`) whose guards either no-op or map to typed `LayerAbsent` ("a physics layer (rigid bodies)"). |
+| 285 | `CLOTH`: skeletal cloth set-up when `ClothSim` is zero and `SkeletalMesh.bClothMetal` is set | **CLOSED** | §1.2: `CLOTH_BOOL` is confirmed to be `SkeletalMesh.bClothMetal` (not merely fitted), and the cloth-metal helper immediately requires `ClothSim` to be non-`None`; because `InitComponentRBPhys` only invokes it when `ClothSim` is `None` (without creating `ClothSim` first in this build), the cloth step is an **exact no-op** with zero writes. |
+| 301 | `UNRECORDED_ATTACHMENT`: `Attachments` component back-linked via `AttachedToSkelComponent` but absent from `actors::attached_to` | **RECLASSIFY** | §1.3: Native only checks that `Component` is non-`None` and `Component.bAttached` is true (never reads `AttachedToSkelComponent`). In the port, unknown live attachment is a port-tracking layer boundary matching Refusal L (`LayerAbsent`, `BOUNDS_LAYER`), not unread native behaviour. |
 
 ### 0.2 `crates/ow-world/src/world/pawn_data.rs` (11 mentions; 6 runtime sites)
 
@@ -34,7 +34,7 @@ session (section 6).
 | 105 | `get_manager`: `ThePlayerPawnDataManager == None` (`NATIVE_PAWN_DATA.md` open question 1) | **CLOSED** | §2.1: Exact setup call site located: `UWorld::Init` creates the world's `WillowGlobals` and immediately invokes its initialisation virtual before any map actor or controller script runs. `WillowGlobals.GetPlayerPawnDataManager()` itself is a plain field read returning `None` when unset (no lazy creation, no refusal). |
 | 126 | `find_loaded`: empty path `""` | **CLOSED** | §3.1: `FindAlreadyLoadedObject` invokes `StaticFindObject(Object, None, Path, false)`. For `""`, `ResolveName` leaves `InOuter = None` and looks up `NAME_None` with `AnyPackage = false` (requiring `Outer == None` and `Name == NAME_None`), which matches no UE3 object and returns `None`. |
 | 134 | `find_loaded`: partial path without `.` (`NATIVE_PAWN_DATA.md` open question 3) | **CLOSED** | §3.2: After optional `Class'...'` unquoting and `:`-to-`.` normalization, when no `.` is present `InOuter` remains `None` and `AnyPackage` is `false`, so lookup matches **only** a live top-level object with `Outer == None` whose own `Name` equals `Path` case-insensitively (e.g. a top-level package; never a sub-object inside a package). |
-| 200 | `lookup`: path exists in an installed package but is not loaded (`LoadPlayerPawnData` family not read) | **CLOSED / RECLASSIFY** | §3.3: Full `LoadPlayerPawnData` / `LoadPlayerPawnDataAsync` / `LoadDataPackage` family read. `FindAlreadyLoadedObject` itself **never loads** and returns `None` for any unloaded package object. If the port keeps a harness residency guard for unloaded definitions until `LoadPlayerPawnData*` is wired, classify it as `NotYet { LayerAbsent("on-demand package loading") }` (or return `None` once preloading is trusted), not `NotRead`. |
+| 200 | `lookup`: path exists in an installed package but is not loaded (`LoadPlayerPawnData` family not read) | **CLOSED / RECLASSIFY** | §3.3: Full `LoadPlayerPawnData` / `LoadPlayerPawnDataAsync` / `LoadDataPackage` family read. `FindAlreadyLoadedObject` itself **never loads** and returns `None` for any unloaded package object. If the port keeps a harness residency guard for unloaded definitions until `LoadPlayerPawnData*` is wired, classify it as typed `LayerAbsent` ("on-demand package loading") (or return `None` once preloading is trusted), not `NotRead`. |
 | 210 | `lookup`: unnamed runtime object matching `leaf` | **CLOSED (non-`Transient`)** | §3.4: Dotted paths walk every outer segment from `Outer == None`, so a path whose top-level package is not `Transient` can never match a transient/outerless runtime object; skip outerless runtime objects for all non-`Transient` dotted paths (only a `Transient.<leaf>` query remains a port-naming limitation). |
 
 **Summary:** Every behavioural `NotRead` across both modules is closed by native analysis; only the 2 loader/residency
@@ -92,80 +92,77 @@ all 160 classes with zero remainder into **6 buckets**:
      `GearboxFramework.GearboxStaticMeshComponent`. (Note: `Engine.InstancedStaticMeshComponent` overrides to the empty
      no-op in bucket 1.)
    - **Exact no-op guards (zero writes when any fails):**
-     - `StaticMesh == None`, or no physics scene, or `BodyInstance != None`, or `bDisableAllRigidBody` is set.
-     - If `Engine.GetPhysXLevel() > 0`, native first updates `bBlockRigidBody` by OR-ing in `BlockRigidBodyPhysX` (a
-       `BoolProperty` on `StaticMeshComponent`) before testing `bBlockRigidBody`.
-     - If `bBlockRigidBody` is clear: returns immediately (no body created).
-     - If the mesh uses simple collision (`StaticMesh.BodySetup != None` and either owner is not static, or
-       `bUseCompartment`/collision-override applies, or complex-collision eligibility fails): delegates to
+     - `StaticMesh` is `None`, no physics scene exists, `BodyInstance` is already non-`None`, or `bDisableAllRigidBody`
+       is set.
+     - When `Engine.GetPhysXLevel() > 0`, native first ORs `BlockRigidBodyPhysX` (a `BoolProperty` on
+       `StaticMeshComponent`) into `PrimitiveComponent.BlockRigidBody` (note: cooked `Engine.upk` declares
+       `BlockRigidBody` as a `BoolProperty` with **no** leading `b`) before testing `BlockRigidBody`.
+     - When `BlockRigidBody` is clear: returns immediately (no body created).
+     - When the mesh uses simple collision (`StaticMesh.BodySetup` non-`None` and either owner is not static, or
+       `bUseCompartment` / collision-override applies, or complex-collision eligibility fails): delegates to
        `PrimitiveComponent`'s single-body set-up (`LayerAbsent`).
-     - Otherwise (complex triangle-mesh collision): if `!bFixed` (dynamic rigid body), returns immediately without
-       creating a body (PhysX triangle meshes are static/fixed only); if `bFixed`, builds/reuses a cooked triangle-mesh
+     - Otherwise (complex triangle-mesh collision): when dynamic (`bFixed` false), returns immediately without creating
+       a body (PhysX triangle meshes are static/fixed only); when `bFixed` is true, builds/reuses a cooked triangle-mesh
        `BodyInstance` and PhysX actor (`LayerAbsent`).
-   - **ParityMode::Off contract:** when `StaticMesh == None`, `BodyInstance != None`, `bDisableAllRigidBody`, or
-     `!bBlockRigidBody` (assuming `GetPhysXLevel() == 0` unless configured otherwise; if `BlockRigidBodyPhysX` is set
-     when `GetPhysXLevel() > 0`, treat as blocking), return `Ok(())` (no-op); otherwise refuse with
-     `NotYet { LayerAbsent("a physics layer (rigid bodies)") }` (replacing `UNREAD_CLASS` `NotRead`).
+   - **ParityMode::Off contract:** write-free preflight before any mutation across attached components; return cleanly
+     (no-op) when `StaticMesh` is `None`, `BodyInstance` is non-`None`, `bDisableAllRigidBody` is true, or
+     `BlockRigidBody` is false (at `GetPhysXLevel() == 0`, or when both `BlockRigidBody` and `BlockRigidBodyPhysX` are
+     false at `GetPhysXLevel() > 0`); otherwise refuse with typed `LayerAbsent` ("a physics layer (rigid bodies)"),
+     replacing `UNREAD_CLASS` `NotRead`.
 
 4. **PhysX force-field components (6 of 160 classes — `NxForceFieldComponent` set-up):**
    - `Engine.NxForceFieldComponent`, `Engine.NxForceFieldCylindricalComponent`, `Engine.NxForceFieldGenericComponent`,
      `Engine.NxForceFieldRadialComponent`, `Engine.NxForceFieldTornadoComponent`, and script-only
      `WillowGame.NxFootForceFieldComponent`.
-   - **Behaviour:** if `ForceField == None` and a physics scene exists, invokes the component's virtual force-field
-     creator in the physics scene; if `ForceField != None`, no-op.
-   - **ParityMode::Off contract:** no-op when `ForceField` pointer is non-zero; otherwise
-     `NotYet { LayerAbsent("a physics layer (rigid bodies)") }` (replacing `UNREAD_CLASS` `NotRead`).
+   - **Behaviour:** when `ForceField` is `None` and a physics scene exists, invokes the component's virtual force-field
+     creator in the physics scene; when `ForceField` is non-`None`, exact no-op.
+   - **ParityMode::Off contract:** no-op when `ForceField` is non-zero; otherwise refuse write-free with typed
+     `LayerAbsent` ("a physics layer (rigid bodies)"), replacing `UNREAD_CLASS` `NotRead`.
 
 5. **Brush component (1 of 160 classes — `Engine.BrushComponent`):**
-   - **No-op guards:** returns immediately if (`BrushPhysDesc` is zero AND `CachedPhysBrushData` is empty AND
-     `Brush == None`), OR no physics scene, OR `BodyInstance != None`, OR `bDisableAllRigidBody`, OR (owner is `bStatic`
-     AND `!bBlockRigidBody` AND owner is not a blocking volume with rigid-body override).
-   - Otherwise creates a `BodyInstance` and PhysX convex actor (`NotYet { LayerAbsent("a physics layer (rigid bodies)") }`).
+   - **Cooked `Engine.upk` note:** `BrushComponent.CachedPhysBrushData` is a `StructProperty` of struct type
+     `KCachedConvexData_Mirror` holding `CachedConvexElements: Array<Int>` (not a top-level `ArrayProperty`).
+   - **No-op guards:** returns immediately with zero writes when (`BrushPhysDesc` is zero,
+     `CachedPhysBrushData.CachedConvexElements` is empty, and `Brush` is `None`), or when no physics scene exists, or
+     `BodyInstance` is non-`None`, or `bDisableAllRigidBody` is true, or (owner is `bStatic`, `BlockRigidBody` is false,
+     and owner is not a blocking volume with rigid-body override).
+   - Otherwise creates a `BodyInstance` and PhysX convex actor (refuse write-free with typed `LayerAbsent`, "a physics
+     layer (rigid bodies)").
 
 6. **Heightfield components (2 of 160 classes — `Engine.TerrainComponent` and `Engine.LandscapeHeightfieldCollisionComponent`):**
-   - **No-op guards (identical for both):** returns immediately if `!bBlockRigidBody`, OR no physics scene, OR
-     `BodyInstance != None`, OR `bDisableAllRigidBody`.
-   - Otherwise builds/reuses `RBHeightfield` and creates a `BodyInstance` and PhysX heightfield actor
-     (`NotYet { LayerAbsent("a physics layer (rigid bodies)") }`).
+   - **No-op guards (identical for both):** returns immediately with zero writes when `BlockRigidBody` is false, no
+     physics scene exists, `BodyInstance` is non-`None`, or `bDisableAllRigidBody` is true.
+   - Otherwise builds/reuses `RBHeightfield` and creates a `BodyInstance` and PhysX heightfield actor (refuse write-free
+     with typed `LayerAbsent`, "a physics layer (rigid bodies)").
 
-### 1.2 Skeletal cloth step (`CLOTH` at line 285 — proven `bClothMetal`, exact no-op in `InitializeRBPhysics`, `UNVERIFIED` in game)
+### 1.2 Skeletal cloth step (`CLOTH` at line 285 — confirmed `bClothMetal`, exact no-op in `InitializeRBPhysics`, `UNVERIFIED` in game)
 
-In `SkeletalMeshComponent`'s `InitComponentRBPhys`:
-1. When `ClothSim` is zero:
-   - Empties `ClothMeshIndexData` (`ArrayNum = 0`, `ArrayMax = 0`, frees backing storage).
-   - If `SkeletalMesh != None` and `SkeletalMesh.bClothMetal` is set, calls the component's cloth-metal attachment
-     helper.
-     - **Field identity confirmed:** the helper reads the three `SkeletalMesh` float properties immediately following
-       `bClothMetal` — `ClothMetalImpulseThreshold`, `ClothMetalPenetrationDepth`, and
-       `ClothMetalMaxDeformationDistance` — and passes them directly to PhysX's `attachToCore`. This confirms
-       `CLOTH_BOOL` is indeed **`bClothMetal`** (no longer merely fitted).
-2. Inside the cloth-metal attachment helper:
-   - First checks `this.bEnableClothSimulation` (bool on `SkeletalMeshComponent`).
-   - Next checks **`this.ClothSim != None`** AND `this.bHasPhysicsAssetInstance` AND `this.PhysicsAssetInstance != None`
-     AND `this.PhysicsAssetInstance.Bodies.Num() == 1`.
-   - Only when **all** of those hold does it compute the single body's shape volume (sphere, box, capsule) and attach
-     the cloth core to the PhysX actor.
-3. **Consequence for `InitializeRBPhysics`:** in this build, `SkeletalMeshComponent::InitComponentRBPhys` does **not**
-   create `ClothSim` before calling the cloth-metal helper inside the `if (ClothSim == None)` branch. Therefore, when
-   invoked from `InitializeRBPhysics`, `this.ClothSim` is **guaranteed zero**, and the cloth-metal helper **always
-   returns immediately with zero writes and zero physics calls**!
-- **ParityMode::Off contract:** remove the `CLOTH` `NotRead` refusal at `player_pawn_tail.rs:285` completely (and do
-  not even need to inspect `SkeletalMesh.bClothMetal` as a refusal trigger inside `InitializeRBPhysics`; emptying
-  `ClothMeshIndexData` when `ClothSim` is zero is the complete script-visible effect of that branch).
+In `SkeletalMeshComponent`'s `InitComponentRBPhys`, when `ClothSim` is zero, native empties `ClothMeshIndexData` and—if
+`SkeletalMesh` is non-`None` with `SkeletalMesh.bClothMetal` set (confirmed by the cloth-metal helper reading the three
+adjacent `SkeletalMesh` floats `ClothMetalImpulseThreshold`, `ClothMetalPenetrationDepth`, and
+`ClothMetalMaxDeformationDistance` for PhysX `attachToCore`)—calls the cloth-metal attachment helper. That helper
+requires `bEnableClothSimulation`, a non-null `ClothSim`, `bHasPhysicsAssetInstance`, a non-null `PhysicsAssetInstance`,
+and `PhysicsAssetInstance.Bodies.Num() == 1` before attaching the cloth core to PhysX. Because `InitComponentRBPhys`
+does not create `ClothSim` before invoking the helper inside its zero-`ClothSim` branch, `ClothSim` is guaranteed zero
+on entry, making the cloth-metal helper an **exact no-op** with zero writes and zero physics calls.
+
+- **ParityMode::Off contract:** remove the `CLOTH` `NotRead` refusal at `player_pawn_tail.rs:285` completely (no need to
+  refuse on `SkeletalMesh.bClothMetal` inside `InitializeRBPhysics`; emptying `ClothMeshIndexData` when `ClothSim` is
+  zero is the complete script-visible effect of that branch, preflighted write-free with `after_partial_writes` on any
+  post-write error).
 
 ### 1.3 Skeletal `Attachments` recursion (`UNRECORDED_ATTACHMENT` at line 301, `UNVERIFIED` in game)
 
-In `SkeletalMeshComponent`'s `InitComponentRBPhys`:
-- After updating `bSkelCompFixed`, `ClothMeshIndexData`, and any rigid/soft bodies on `self`, native loops over
-  `this.Attachments` in array order.
-- For each entry: if `entry.Component != None && entry.Component.bAttached`, native calls
-  `entry.Component.InitComponentRBPhys(this.bSkelCompFixed)`.
-- Native does **not** read `AttachedToSkelComponent` in this loop; `bAttached` is the sole native attachment check.
+In `SkeletalMeshComponent`'s `InitComponentRBPhys`, after updating `bSkelCompFixed`, `ClothMeshIndexData`, and any
+rigid/soft bodies on `self`, native visits each entry in `this.Attachments` in array order and recurses into
+`entry.Component.InitComponentRBPhys(this.bSkelCompFixed)` whenever `entry.Component` is non-`None` and
+`entry.Component.bAttached` is true. Native never reads `AttachedToSkelComponent` here; `bAttached` is the sole native
+attachment check.
+
 - **ParityMode::Off contract:** because live attachment in the port is tracked by `actors::attached_to` (not the
   component's `bAttached` slot), a component whose `AttachedToSkelComponent` names `entry` while absent from
   `actors::attached_to` represents unknown attachment state in the port's attach record. Reclassify line 301 from
-  `NotYet::not_read` to **`NotYet::layer_absent(UNRECORDED_ATTACHMENT, BOUNDS_LAYER, RECORD_LAYER)`** (matching
-  Refusal L's `LayerAbsent` convention for unrecorded live attachments).
+  `NotRead` to typed `LayerAbsent` (`BOUNDS_LAYER`, matching Refusal L's convention for unrecorded live attachments).
 
 ---
 
@@ -183,34 +180,25 @@ In `SkeletalMeshComponent`'s `InitComponentRBPhys`:
   `ThePlayerPawnDataManager` is `None` (for example before `UWorld::Init` has run, or on a freshly constructed
   standalone `WillowGlobals` whose setup was not invoked), native simply returns **`None`**.
 - **ParityMode::Off contract (`pawn_data.rs:105`):**
-  - Remove the `NotRead` refusal on `None` in `get_manager`: return `Ok(Value::Object(object(&c.vm.space, globals, FIELD)?))` directly.
+  - Remove the `NotRead` refusal on `None` in `get_manager`: return `ThePlayerPawnDataManager` directly (`None` when
+    unset, zero writes).
   - Keep calling `pawn_data::set_up(vm, globals)` during world/globals creation in the host/harness (matching
     `UWorld::Init`), so live worlds always have `ThePlayerPawnDataManager` populated before controller scripts run.
 
 ### 2.2 Existing-instance filter and outer during globals setup (`NATIVE_PAWN_DATA.md` open question 2, `UNVERIFIED` in game)
 
-Inside `WillowGlobals`'s initialization virtual, when `this.ThePlayerPawnDataManager == None`:
-
-1. **Search for an existing live manager:**
-   - Iterates all live `UObject`s of class `WillowGame.WillowPlayerPawnDataManager` (via `TObjectIterator`, which
-     excludes `RF_ClassDefaultObject`, and in non-editor builds also excludes `RF_ArchetypeObject` and pending-kill
-     flags).
-   - For each candidate, calls **`UObject::IsPendingKill()`** (tests the `RF_PendingKill` object flag).
-   - Takes the **first** candidate for which `IsPendingKill()` returns `false` and stores it into
-     `this.ThePlayerPawnDataManager`.
-2. **Create if none found:**
-   - If `this.ThePlayerPawnDataManager` is still `None`, calls `GetTransientPackage()` to obtain the engine's
-     **`Transient`** package as the `Outer`.
-   - Constructs a new `WillowPlayerPawnDataManager` with `Name = NAME_None` and `Outer = Transient`, stores it into
-     `this.ThePlayerPawnDataManager`, and calls `AddToRoot()` (setting `RF_RootSet` so garbage collection never
-     collects it).
+Inside `WillowGlobals`'s initialization virtual, when `ThePlayerPawnDataManager` is `None`, native first scans live
+non-CDO, non-archetype `WillowGame.WillowPlayerPawnDataManager` instances and selects the first candidate for which
+`UObject::IsPendingKill()` (`RF_PendingKill`) is false, storing it into `ThePlayerPawnDataManager`. If no non-pending-kill
+instance exists, native constructs a new unnamed `WillowPlayerPawnDataManager` with `Outer` set to the `Transient`
+package, stores it into `ThePlayerPawnDataManager`, and marks it with `AddToRoot()` (`RF_RootSet`) so garbage
+collection retains it.
 
 - **ParityMode::Off contract (`pawn_data.rs:86`):**
-  - Remove the `NotRead` refusal when `vm.space.live(class).next().is_some()`.
-  - Since `vm.space.live(class)` already yields live non-template/non-CDO instances (and `WillowPlayerPawnDataManager`
-    is a non-actor `Object` with no `PendingKill` path in the port unless explicitly flagged), pick the first live
-    non-pending-kill `WillowPlayerPawnDataManager` and store it into `ThePlayerPawnDataManager`; if none exists,
-    instantiate a new one from defaults and store it.
+  - Remove the `NotRead` refusal when a live `WillowPlayerPawnDataManager` already exists.
+  - Select the first live non-template, non-pending-kill `WillowPlayerPawnDataManager` if present; otherwise instantiate
+    a new one from defaults and store it into `ThePlayerPawnDataManager` (preflighting the field write before creation,
+    and marking any post-creation write failure `after_partial_writes`).
 
 ---
 
@@ -218,41 +206,20 @@ Inside `WillowGlobals`'s initialization virtual, when `this.ThePlayerPawnDataMan
 
 ### 3.1 Underlying native lookup and empty path `""` (`pawn_data.rs:126`, `UNVERIFIED` in game)
 
-`WillowPlayerPawnDataManager.FindAlreadyLoadedObject(Path)` executes:
-- Passes `""` when `Path` is empty, otherwise the string buffer of `Path`.
-- Calls **`UObject::StaticFindObject(UObject::StaticClass(), /*InOuter=*/None, Path, /*ExactClass=*/false)`**.
-- Does **not** read or mutate any fields of `self` (`WillowPlayerPawnDataManager`), and **never loads** any package or
-  object from disk.
+`WillowPlayerPawnDataManager.FindAlreadyLoadedObject(Path)` neither reads nor mutates any field of the manager and never
+loads from disk: it delegates directly to `UObject::StaticFindObject` with base class `Object`, `InOuter = None`, and
+`ExactClass = false`.
 
-Inside `StaticFindObject(Object, None, Path, false)`:
-1. **`ResolveName(&InOuter, &InName, bCreate = false, bThrow = false)`:**
-   - Expands any `engine-ini:` / `game-ini:` / `input-ini:` / `editor-ini:` / `ui-ini:` config redirection prefix if
-     present (rare; not used on gameplay paths).
-   - If `InName` contains single quotes (`ClassName'InnerPath'`), strips everything up to the first `'` and from the
-     last `'` onward, keeping `InnerPath`.
-   - Replaces every `:` separator with `.`.
-   - Loops while `InName` contains `.`:
-     - Splits off the leftmost segment before `.` as `OuterName`.
-     - Looks up an already-loaded `Package` matching `OuterName` within the current `InOuter` (or, if not found as a
-       `Package`, any already-loaded `Object` matching `OuterName` — using `ANY_PACKAGE` if `InOuter == None`).
-     - If no matching outer object exists in memory, `ResolveName` fails and `StaticFindObject` returns **`None`**.
-     - Otherwise advances `InOuter` to the found object and continues with the substring after `.`.
-2. **`StaticFindObjectFast(Object, InOuter, FName(InName), bExactClass = false, bAnyPackage = false)`:**
-   - Excludes objects marked for destruction (`RF_PendingKill` / GC-excluded flags in non-editor builds).
-   - **When `InOuter == None` and `bAnyPackage == false`:** matches **only** a live `Object` whose **`Outer == None`**
-     and whose `Name` matches `FName(InName)` (case-insensitive).
-   - **When `InOuter != None`:** matches **only** a live `Object` whose **`Outer == InOuter`** and whose `Name` matches
-     `FName(InName)` (case-insensitive).
-   - Returns the matching object or `None`.
-
-**Exact rule for empty string `""` (`pawn_data.rs:126`):**
-- `ResolveName` sees no `.`, leaving `InOuter = None` and `InName = ""`.
-- `FName("")` is `NAME_None`.
-- `StaticFindObjectFast` searches for a live object with `Outer == None && Name == NAME_None`.
-- No UE3 package or live object has `Outer == None` and `Name == NAME_None`, so **`FindAlreadyLoadedObject("")` returns
-  `None`** (no error, no refusal).
-- **ParityMode::Off contract:** remove the `NotRead` at `pawn_data.rs:126` and return `Ok(Value::Object(None))` for an
-  empty path.
+- **Name resolution and fast lookup:** `ResolveName` (non-creating, non-throwing) expands any `*-ini:` config prefix if
+  present, strips optional single-quoted class syntax (`ClassName'InnerPath'` -> `InnerPath`), normalizes `:` separators
+  to `.`, and walks dot-separated outer segments from `InOuter = None` across already-loaded packages and objects
+  (failing with `None` if any outer segment is not resident in memory). `StaticFindObjectFast` (excluding pending-kill
+  objects) then matches a live `Object` case-insensitively by `Name` whose `Outer` equals the resolved `InOuter` (with
+  `bAnyPackage = false`, so when `InOuter` is `None`, only an object with `Outer == None` can match).
+- **Exact rule for empty string `""` (`pawn_data.rs:126`):** Leaves `InOuter = None` and leaf name `NAME_None`. Because
+  no UE3 package or live object has both `Outer == None` and `Name == NAME_None`, `FindAlreadyLoadedObject("")` returns
+  `None` cleanly with zero writes.
+- **ParityMode::Off contract:** remove the `NotRead` at `pawn_data.rs:126` and return `None` for an empty path.
 
 ### 3.2 Partial path without `.` (`NATIVE_PAWN_DATA.md` open question 3, `pawn_data.rs:134`, `UNVERIFIED` in game)
 
@@ -325,34 +292,34 @@ puts player-class pawn archetypes into memory in the running game:
 1. Replace the 11-class allowlist + `UNREAD_CLASS` (`NotRead` at line 253) with the complete 6-bucket dispatch from
    §1.1 across all 160 `ActorComponent` classes:
    - Bucket 1 (all non-primitive `ActorComponent`s, `ApexComponentBase` tree, `InstancedStaticMeshComponent`, and all
-     shape-less `PrimitiveComponent`s): `Ok(())` no-op.
+     shape-less `PrimitiveComponent`s): no-op.
    - Bucket 2 (`SkeletalMeshComponent` and all 7 subclasses): existing skeletal rule.
-   - Bucket 3 (`StaticMeshComponent` and 5 non-instanced subclasses): no-op under §1.1 guards, else `LayerAbsent`
-     (`RIGID_BODY`, `RIGID_LAYER`).
+   - Bucket 3 (`StaticMeshComponent` and 5 non-instanced subclasses): no-op under §1.1 guards (reading `BlockRigidBody`,
+     no leading `b`), else `LayerAbsent` (`RIGID_BODY`, `RIGID_LAYER`).
    - Bucket 4 (`NxForceFieldComponent` and 5 subclasses): no-op if `ForceField` non-zero, else `LayerAbsent`.
-   - Bucket 5 (`BrushComponent`): no-op under §1.1 guards, else `LayerAbsent`.
-   - Bucket 6 (`TerrainComponent`, `LandscapeHeightfieldCollisionComponent`): no-op under §1.1 guards, else
-     `LayerAbsent`.
+   - Bucket 5 (`BrushComponent`): no-op under §1.1 guards (reading `BlockRigidBody` and
+     `CachedPhysBrushData.CachedConvexElements`), else `LayerAbsent`.
+   - Bucket 6 (`TerrainComponent`, `LandscapeHeightfieldCollisionComponent`): no-op under §1.1 guards (reading
+     `BlockRigidBody`), else `LayerAbsent`.
 2. Remove the `CLOTH` `NotRead` at line 285 (and the `bClothMetal` refusal check inside `InitializeRBPhysics`): the
    cloth-metal helper is an exact no-op when `ClothSim` is zero.
-3. Reclassify `UNRECORDED_ATTACHMENT` (line 301) from `NotYet::not_read` to `NotYet::layer_absent` (`BOUNDS_LAYER`).
+3. Reclassify `UNRECORDED_ATTACHMENT` (line 301) from `NotRead` to typed `LayerAbsent` (`BOUNDS_LAYER`).
 4. Keep the 2 loader/residency guards (`NOT_LOADED` at lines 163 and 199).
 
 ### 4.2 `crates/ow-world/src/world/pawn_data.rs`
 1. `set_up` (line 86): remove `NotRead`; when `ThePlayerPawnDataManager` is `None`, select the first live
    non-pending-kill `WillowPlayerPawnDataManager` if one exists, else instantiate from defaults.
-2. `get_manager` (line 105): remove `NotRead`; return `Value::Object(this.ThePlayerPawnDataManager)` directly (`None`
-   when unset).
+2. `get_manager` (line 105): remove `NotRead`; return `ThePlayerPawnDataManager` directly (`None` when unset).
 3. `find_loaded` (lines 126, 134):
-   - Return `Ok(Value::Object(None))` on empty string `""`.
+   - Return `None` on empty string `""`.
    - Normalize optional `Class'...'` quotes and `:` -> `.`.
    - On a single-segment path (no `.`), match only live objects with `Outer == None` and matching `Name`
      (case-insensitive), else return `None`.
 4. `lookup` (lines 200, 210):
    - Skip outerless runtime objects when the dotted path's first segment is not `"Transient"` (case-insensitive); keep
      only a `LayerAbsent` guard if the query explicitly starts with `"Transient."`.
-   - Reclassify unloaded installed-package hits (line 200) from `NotRead` to `LayerAbsent("on-demand package loading")`
-     (or return `None` if/when the host opts into pure `StaticFindObject` semantics).
+   - Reclassify unloaded installed-package hits (line 200) from `NotRead` to typed `LayerAbsent` ("on-demand package
+     loading") (or return `None` if/when the host opts into pure `StaticFindObject` semantics).
 
 ---
 
@@ -366,21 +333,22 @@ puts player-class pawn archetypes into memory in the running game:
      `Engine.InstancedStaticMeshComponent`, `Engine.ApexStaticDestructibleComponent`): no-op, zero writes.
    - Attached `WillowGame.WillowPreviewComponent` (skeletal subclass outside old 4-class list): runs skeletal rule,
      sets `bSkelCompFixed`, empties `ClothMeshIndexData`.
-   - Attached `Engine.SkeletalMeshComponent` with `ClothSim` zero and `SkeletalMesh.bClothMetal == true`: succeeds
+   - Attached `Engine.SkeletalMeshComponent` with `ClothSim` zero and `SkeletalMesh.bClothMetal` true: succeeds
      (no `NotRead`), sets `bSkelCompFixed`, empties `ClothMeshIndexData`.
-   - Attached `Engine.StaticMeshComponent` with `StaticMesh == None` or `bDisableAllRigidBody == true` or
-     `bBlockRigidBody == false`: no-op; with `StaticMesh != None`, `BodyInstance == None`, `bDisableAllRigidBody ==
-     false`, `bBlockRigidBody == true`, and `fixed == true`: refuses with `LayerAbsent` (`RIGID_LAYER`), not `NotRead`.
+   - Attached `Engine.StaticMeshComponent` with `StaticMesh` absent, `bDisableAllRigidBody` true, or
+     `BlockRigidBody` false: no-op; with `StaticMesh` present, `BodyInstance` absent, `bDisableAllRigidBody` false,
+     `BlockRigidBody` true, and `fixed` true: refuses with `LayerAbsent` (`RIGID_LAYER`), not `NotRead`.
    - Attached `Engine.NxForceFieldRadialComponent` with `ForceField` zero: refuses with `LayerAbsent`, not `NotRead`;
      with `ForceField` non-zero: no-op.
-   - Attached `Engine.TerrainComponent` or `Engine.LandscapeHeightfieldCollisionComponent` with `bBlockRigidBody == false`:
-     no-op; with `bBlockRigidBody == true` and `BodyInstance == None`: refuses with `LayerAbsent`.
-   - Attached `Engine.BrushComponent` with `Brush == None`, `BrushPhysDesc` zero, `CachedPhysBrushData` empty: no-op;
-     with `Brush != None` and `BodyInstance == None`: refuses with `LayerAbsent`.
+   - Attached `Engine.TerrainComponent` or `Engine.LandscapeHeightfieldCollisionComponent` with `BlockRigidBody` false:
+     no-op; with `BlockRigidBody` true and `BodyInstance` absent: refuses with `LayerAbsent`.
+   - Attached `Engine.BrushComponent` with `Brush` absent, `BrushPhysDesc` zero, and
+     `CachedPhysBrushData.CachedConvexElements` empty: no-op; with `Brush` present (or non-empty
+     `CachedPhysBrushData.CachedConvexElements`) and `BodyInstance` absent: refuses with `LayerAbsent`.
    - Back-linked `Attachments` entry missing from `actors::attached_to`: refuses with `LayerAbsent` (`BOUNDS_LAYER`),
      not `NotRead`.
 2. **`WillowGlobals.GetPlayerPawnDataManager` and `set_up`:**
-   - `GetPlayerPawnDataManager()` on a `WillowGlobals` with `ThePlayerPawnDataManager == None`: returns `None` (no
+   - `GetPlayerPawnDataManager()` on a `WillowGlobals` with `ThePlayerPawnDataManager` absent: returns `None` (no
      `NotRead`, no lazy creation).
    - `set_up(vm, globals)` when a live `WillowPlayerPawnDataManager` already exists: reuses that exact instance and
      stores it in `ThePlayerPawnDataManager` (no `NotRead`).
@@ -394,15 +362,15 @@ puts player-class pawn archetypes into memory in the running game:
    - `FindAlreadyLoadedObject("GD_Siren.Pawn_Siren")` when an unrelated outerless runtime object is also named
      `Pawn_Siren` and `GD_Siren.Pawn_Siren` is not loaded: skips the outerless runtime object (does not emit the
      unnamed-object `NotRead`).
-   - Unloaded object present in an installed package: returns `LayerAbsent("on-demand package loading")` (or `None`
-     under pure semantics), never `NotRead`.
+   - Unloaded object present in an installed package: returns typed `LayerAbsent` ("on-demand package loading") (or
+     `None` under pure semantics), never `NotRead`.
 
 ---
 
 ## 6. `bl-sdk` live-check plan (to promote rules from `UNVERIFIED`)
 
 1. **`InitializeRBPhysics` on Maya and non-skeletal components:** attach a `ParticleSystemComponent` and a
-   `StaticMeshComponent` (`bBlockRigidBody = false`) to a test pawn in Sanctuary, call `InitializeRBPhysics()`, and
+   `StaticMeshComponent` (`BlockRigidBody = false`) to a test pawn in Sanctuary, call `InitializeRBPhysics()`, and
    confirm `BodyInstance` remains `None` on both while `bSkelCompFixed` updates on skeletal components.
 2. **Cloth-metal no-op:** inspect a `SkeletalMeshComponent` with `ClothSim == 0` and a mesh whose `bClothMetal == true`
    before and after `InitializeRBPhysics()` and confirm `ClothSim` remains `0` and `ClothMeshIndexData` is emptied.

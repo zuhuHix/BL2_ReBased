@@ -22,15 +22,17 @@ Record clean-room native behavioural specifications for all behavioural `NotRead
    classes are exact no-ops (all 64 non-primitive `ActorComponent`s, all 4 `ApexComponentBase` subclasses,
    `InstancedStaticMeshComponent`, and all 68 shape-less `PrimitiveComponent` subclasses whose `GetRB_BodySetup` returns
    `None`), 8 `SkeletalMeshComponent` subclasses share one skeletal rule, and 15 primitive classes (`StaticMeshComponent`
-   6, `NxForceFieldComponent` 6, `BrushComponent` 1, `TerrainComponent` 1, `LandscapeHeightfieldCollisionComponent` 1)
-   either return early as no-ops under their read guards or create a PhysX rigid body / heightfield / force field
-   (`LayerAbsent`).
+   6, `NxForceFieldComponent` 6, `BrushComponent` 1 using `BlockRigidBody` and
+   `CachedPhysBrushData.CachedConvexElements` inside `KCachedConvexData_Mirror`, `TerrainComponent` 1,
+   `LandscapeHeightfieldCollisionComponent` 1) either return early as no-ops under their read guards (`BlockRigidBody`
+   without leading `b` in cooked `Engine.upk`) or create a PhysX rigid body / heightfield / force field (`LayerAbsent`).
 2. **Skeletal cloth step (`CLOTH`) and `Attachments` check:** `CLOTH_BOOL` is confirmed to be
    `SkeletalMesh.bClothMetal` (followed by `ClothMetalImpulseThreshold`, `ClothMetalPenetrationDepth`, and
-   `ClothMetalMaxDeformationDistance`), and its helper immediately requires `ClothSim != None`; because
-   `InitComponentRBPhys` calls it only when `ClothSim == None` without creating `ClothSim`, the cloth step is an exact
-   no-op in `InitializeRBPhysics`. Native `Attachments` recursion checks only `Component != None && Component.bAttached`,
-   so an unrecorded back-linked attachment maps to `LayerAbsent` (`BOUNDS_LAYER`), not `NotRead`.
+   `ClothMetalMaxDeformationDistance`), and its helper immediately requires `ClothSim` to be non-`None`; because
+   `InitComponentRBPhys` calls it only when `ClothSim` is `None` without creating `ClothSim`, the cloth step is an exact
+   no-op in `InitializeRBPhysics`. Native `Attachments` recursion checks only that `Component` is non-`None` and
+   `Component.bAttached` is true, so an unrecorded back-linked attachment maps to `LayerAbsent` (`BOUNDS_LAYER`), not
+   `NotRead`.
 3. **`WillowGlobals.GetPlayerPawnDataManager` and `set_up` (open questions 1 and 2):** `UWorld::Init` constructs
    `WillowGlobals` and immediately invokes its initialization virtual before any actor or controller script runs; that
    virtual picks the first live non-CDO, non-archetype, non-pending-kill (`IsPendingKill() == false`)
