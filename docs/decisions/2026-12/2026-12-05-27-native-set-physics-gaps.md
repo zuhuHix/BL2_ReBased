@@ -18,7 +18,7 @@ candidates (`BASE_CANDIDATE`).
 Record the own-words native behaviour and `ParityMode::Off` implementation contracts in
 [NATIVE_SET_PHYSICS_GAPS.md](../../verification/NATIVE_SET_PHYSICS_GAPS.md):
 
-1. **Full 410-class `Engine.Actor` `setPhysics` census (339 native + 71 script-only):** exactly 7 distinct native
+1. **Full 410-class `Engine.Actor.SetPhysics` census (339 native + 71 script-only):** exactly 7 distinct native
    implementations exist across the nine cooked code packages — `Engine.Actor` (318 native), `Engine.Pawn` (7 native),
    `Engine.SVehicle` (8 native: forwards only `PHYS_RigidBody`, `PHYS_None`, `PHYS_Interpolating`, or `PHYS_Flying`
    when `bAllowPhysFlying` is true; ignores all other modes), `WillowGame.WillowPawn` (2 native: `WillowPawn`,
@@ -32,20 +32,21 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
    `PHYS_Interpolating` base, `ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination (2)`, or `Anchor`
    is invalid. `PHYS_RigidBody (10)` with `bTearOff` false and `Role != ROLE_Authority` dispatches
    `WillowAIPawn.Stagger(None)` before the `bHardAttach` and same-mode gates.
-3. **Full 410-class `SetBase` census (`BASE_CLEAR` and `BASE_SETTER`):** `AActor::setPhysics` clears `Base` via
-   `SetBase(None, (0, 0, 1), true, None, None)` and `AActor::FindBase` calls `SetBase(outActor, outNormal, true, None,
-   None)` when `outActor != Base`. Across all 410 `Actor` classes, `SetBase` has only 3 distinct behaviours:
-   `Engine.Actor` (319 native classes including 5 identical thunks), `Engine.Pawn` (17 native classes: writes
-   `Pawn.Floor = NewFloor` before `AActor::SetBase`), and `WillowGame.WillowAIPawn` (3 native classes: restores prior
-   non-zero `Pawn.Floor` after `Pawn`'s `SetBase` when `AIClass` is non-`None` with `AIClass.bIsCrawler` true).
-4. **Full 410-class `FindBase` / `FindFloor` census and `BASE_EXTENT`:** `AActor::GetCylinderExtent` falls back to
-   `Actor.GetBoundingCylinder` when `CollisionComponent` is `None` or not a `CylinderComponent` (using `Location` alone
-   when `CollisionComponent == None`). `NavigationPoint`, `TargetPoint`, and `DynamicPylon` `FindBase` are exact no-ops
-   once `WorldInfo.bBegunPlay == true`. `WillowVehicle::FindFloor` falls back to `AActor::FindFloor` when `Mesh` has no
-   active rigid-body physics asset instance.
-5. **`CylinderComponent::LineCheck` and boundaries:** exact swept-box-vs-cylinder equations and IEEE-754 behaviour are
-   documented; non-cylinder mesh/level geometry, nav-mesh geometry, and rigid-body component physics remain
-   `LayerAbsent` / `NotRead`. No Hub rulings are required, and `ParityMode::Reference` is unchanged.
+3. **Full 410-class `Engine.Actor.SetBase` census (`BASE_CLEAR` and `BASE_SETTER`):** `Engine.Actor.SetPhysics` clears
+   `Base` via `SetBase(None, (0, 0, 1), true, None, None)` and `Engine.Actor.FindBase` calls `SetBase(outActor,
+   outNormal, true, None, None)` when `outActor != Base`. Across all 410 `Actor` classes, `SetBase` has only 3 distinct
+   behaviours: `Engine.Actor` (319 native classes including 5 identical forwarding overrides), `Engine.Pawn` (17 native
+   classes: writes `Pawn.Floor = NewFloor` before `Engine.Actor.SetBase`), and `WillowGame.WillowAIPawn` (3 native
+   classes: restores prior non-zero `Pawn.Floor` after `Engine.Pawn.SetBase` when `AIClass` is non-`None` with
+   `AIClass.bIsCrawler` true).
+4. **Full 410-class `FindBase` / `FindFloor` census and `BASE_EXTENT`:** `Engine.Actor`'s cylinder-extent lookup falls
+   back to `Engine.Actor.GetBoundingCylinder` when `CollisionComponent` is `None` or not a `CylinderComponent` (using
+   `Location` alone when `CollisionComponent == None`). `NavigationPoint`, `TargetPoint`, and `DynamicPylon` `FindBase`
+   are exact no-ops once `WorldInfo.bBegunPlay == true`. `WillowGame.WillowVehicle.FindFloor` falls back to
+   `Engine.Actor.FindFloor` when `Mesh` has no active rigid-body physics asset instance.
+5. **`Engine.CylinderComponent` swept-box line test and boundaries:** exact swept-box-vs-cylinder equations and
+   IEEE-754 behaviour are documented; non-cylinder mesh/level geometry, nav-mesh geometry, and rigid-body component
+   physics remain `LayerAbsent` / `NotRead`. No Hub rulings are required, and `ParityMode::Reference` is unchanged.
 
 ### Verification status
 

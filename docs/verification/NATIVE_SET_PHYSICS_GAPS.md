@@ -22,28 +22,28 @@ from this note alone.
 
 | Area | Natives / overrides covered | `NotRead` gaps addressed | Confidence | Status |
 |---|---|---|---|---|
-| 1 | Complete 410-class `Engine.Actor` census for `setPhysics` (all 7 distinct native implementations) | `layers()` (`Actor.SetPhysics: the physics change of <class>`) for every `Actor` subclass in the game | high | UNVERIFIED |
+| 1 | Complete 410-class `Engine.Actor` census for `SetPhysics` (all 7 distinct native implementations) | `layers()` (`Actor.SetPhysics: the physics change of <class>`) for every `Actor` subclass in the game | high | UNVERIFIED |
 | 2 | `WillowAIPawn` `PHYS_NavMeshWalking` check (`WillowMind.WillowNav`) and `PHYS_RigidBody` client event (`WillowAIPawn.Stagger(None)`) | `NAV_MESH`, `RIGID_EVENT` | high | UNVERIFIED |
-| 3 | Complete 410-class `Engine.Actor` census for `SetBase` (all 4 distinct native implementations) and native call sites from `setPhysics` / `FindBase` | `BASE_CLEAR`, `BASE_SETTER` (and `set_base.rs` pawn/vehicle/actor class coverage) | high | UNVERIFIED |
-| 4 | Complete 410-class `Engine.Actor` census for `FindBase` (all 4) and `FindFloor` (all 2), plus `AActor::GetCylinderExtent` fallback | `BASE_EXTENT` (delegates to `Actor.GetBoundingCylinder`), `NavigationPoint` / `DynamicPylon` / `DeployableTurretActor` / `WillowVehicle` base-search rules | high | UNVERIFIED |
-| 5 | `CylinderComponent` swept-box line test (`LineCheck`), swept-box non-finite/negative behaviour, and remaining geometry/filter boundaries | `BASE_CANDIDATE`, `BASE_SWEPT_BOX`, `BASE_TRACE_FLAGS`, `BASE_OWNER_LINK` | high | UNVERIFIED |
+| 3 | Complete 410-class `Engine.Actor` census for `SetBase` (all 4 distinct native implementations) and native call sites from `SetPhysics` / `FindBase` | `BASE_CLEAR`, `BASE_SETTER` (and `set_base.rs` pawn/vehicle/actor class coverage) | high | UNVERIFIED |
+| 4 | Complete 410-class `Engine.Actor` census for `FindBase` (all 4) and `FindFloor` (all 2), plus cylinder-extent fallback | `BASE_EXTENT` (delegates to `Engine.Actor.GetBoundingCylinder`), `NavigationPoint` / `DynamicPylon` / `DeployableTurretActor` / `WillowVehicle` base-search rules | high | UNVERIFIED |
+| 5 | `Engine.CylinderComponent` swept-box line test, swept-box non-finite/negative behaviour, and remaining geometry/filter boundaries | `BASE_CANDIDATE`, `BASE_SWEPT_BOX`, `BASE_TRACE_FLAGS`, `BASE_OWNER_LINK` | high | UNVERIFIED |
 | Hub rulings required | None — pure native rules cover all non-geometry paths; existing `NoLevelBaseSearch` and `RIGID_BODY` (`LayerAbsent`) boundaries stand | — | — | — |
 
 ---
 
-## 1. Complete `Engine.Actor` class coverage for `setPhysics` (all 410 subclasses)
+## 1. Complete `Engine.Actor` class coverage for `SetPhysics` (all 410 subclasses)
 
 Across all nine cooked code packages, `Engine.Actor` has **410** classes in its hierarchy (**339** native classes and
-**71** script-only subclasses). Every script-only subclass inherits its nearest native ancestor's `setPhysics` body.
-Across all 339 native `Actor` classes, there are exactly **7** distinct native `setPhysics` implementations:
+**71** script-only subclasses). Every script-only subclass inherits its nearest native ancestor's `SetPhysics` body.
+Across all 339 native `Actor` classes, there are exactly **7** distinct native `SetPhysics` implementations:
 
 1. **`Engine.Actor` (318 native classes + script subclasses):** the base `Actor` layer documented in
    `NATIVE_ACTOR_SET_PHYSICS.md`. Covers `DroppedPickup`, `WillowPickup`, `Inventory`, `Weapon`, `WillowInventory`,
    `WillowWeapon`, `WillowItem`, `Controller`, `PlayerController`, `WillowPlayerController`, `HUD`, `WillowHUD`,
    `Projectile`, `WillowProjectile`, `WillowInteractiveObject`, `KActor`, `InterpActor`, `Volume`, `NavigationPoint`,
    `TargetPoint`, `DynamicPylon`, `Info`, and all other non-pawn, non-destructible actors.
-   - Note that `AActor::setPhysics` delegates base search to the actor's virtual `FindBase` (section 4) and base
-     clearing/assignment to the actor's virtual `SetBase` (section 3).
+   - Note that `Engine.Actor.SetPhysics` delegates base search to the actor's `FindBase` hook (section 4) and base
+     clearing/assignment to the actor's `SetBase` hook (section 3).
 2. **`Engine.Pawn` (7 native classes + script subclasses):** `Engine.Pawn`, `Engine.Vehicle`, `Engine.Scout`,
    `WillowGame.WillowScout`, `Engine.MatineePawn`, `GameFramework.GamePawn`, and `GearboxFramework.GearboxPawn`. Sets
    `Pawn.bForceFloorCheck = true` when transitioning into `PHYS_Walking (1)` from any other mode, then runs the `Actor`
@@ -52,7 +52,7 @@ Across all 339 native `Actor` classes, there are exactly **7** distinct native `
    `WillowGame.WillowVehicleBase`, `WillowGame.WillowVehicle`, `WillowGame.WillowWeaponPawn`,
    `WillowGame.WillowVehicle_ChopperVehicle`, `WillowGame.WillowVehicle_FlyingVehicle`,
    `WillowGame.WillowVehicle_Tank`, and `WillowGame.WillowVehicle_WheeledVehicle`.
-   - **Mode filter before forwarding:** forwards to `Pawn`'s `setPhysics` **only** when the requested mode is
+   - **Mode filter before forwarding:** forwards to `Engine.Pawn.SetPhysics` **only** when the requested mode is
      `PHYS_RigidBody (10)`, `PHYS_None (0)`, `PHYS_Interpolating (7)`, **or** (`SVehicle.bAllowPhysFlying` is `true`
      and the requested mode is `PHYS_Flying (4)`).
    - For every other requested mode (such as `PHYS_Walking`, `PHYS_Falling`, `PHYS_Custom`), `SVehicle` ignores the
@@ -65,7 +65,8 @@ Across all 339 native `Actor` classes, there are exactly **7** distinct native `
 5. **`WillowGame.WillowAIPawn` (1 native class + script subclasses):** runs the AI nav-mesh / rigid-body / `bHardAttach`
    layer (section 2), then forwards to `WillowPawn` unless blocked by `bHardAttach`.
 6. **`WillowGame.DeployableTurretActor` (1 native class + script subclasses):** unconditionally replaces the requested
-   physics mode with **`PHYS_Custom (14)`** and forwards directly to `WillowAIPawn`'s `setPhysics` with mode `14`.
+   physics mode with **`PHYS_Custom (14)`** and forwards directly to `WillowGame.WillowAIPawn.SetPhysics` with mode
+   `14`.
 7. **`Engine.ApexDestructibleActor` and `WillowGame.WillowAICranePawn` (2 native classes + script subclasses):**
    **exact no-op.** Calling `SetPhysics` does nothing — no mode write, no base change, no events.
 
@@ -73,7 +74,7 @@ Across all 339 native `Actor` classes, there are exactly **7** distinct native `
 
 ## 2. `WillowAIPawn` unread branches: `NAV_MESH` and `RIGID_EVENT`
 
-In `WillowGame.WillowAIPawn`'s `setPhysics` layer, before the `bHardAttach` gate and before the same-mode gate:
+In `WillowGame.WillowAIPawn`'s `SetPhysics` layer, before the `bHardAttach` gate and before the same-mode gate:
 
 ### 2.1 `NAV_MESH`: `PHYS_NavMeshWalking` (mode `12`)
 
@@ -113,7 +114,7 @@ When the requested mode is `PHYS_NavMeshWalking (12)`:
 
 When the requested mode is `PHYS_RigidBody (10)` and `Actor.bTearOff` is `false` and `Actor.Role != ROLE_Authority (3)`:
 
-- Dispatches **`WillowAIPawn.Stagger(None)`** via `ProcessEvent` on the pawn (passing `None` for its single
+- Dispatches the script event **`WillowAIPawn.Stagger(None)`** on the pawn (passing `None` for its single
   `ObjectProperty` parameter `StaggerInstigator`).
 - Because this happens before the `bHardAttach` gate and before the same-mode gate, `Stagger(None)` still fires even if
   `bHardAttach` is set or `Physics` is already `PHYS_RigidBody (10)`.
@@ -122,41 +123,41 @@ When the requested mode is `PHYS_RigidBody (10)` and `Actor.bTearOff` is `false`
 
 ## 3. Complete `Engine.Actor` class coverage for `SetBase` (`BASE_CLEAR` and `BASE_SETTER`)
 
-### 3.1 Exact native calls from `setPhysics` and `FindBase`
+### 3.1 Exact native calls from `SetPhysics` and `FindBase`
 
-Confirmed directly from `AActor::setPhysics` and `AActor::FindBase`:
+Confirmed directly from `Engine.Actor.SetPhysics` and `Engine.Actor.FindBase`:
 
-- **`BASE_CLEAR` (in `AActor::setPhysics`):** when transitioning into a mode outside
+- **`BASE_CLEAR` (in `Engine.Actor.SetPhysics`):** when transitioning into a mode outside
   `{PHYS_None (0), PHYS_Walking (1), PHYS_Rotating (5), PHYS_Spider (8)}` that is not `PHYS_Interpolating (7)`, and
-  `Actor.Base != None`, `AActor::setPhysics` invokes the actor's virtual `SetBase` with `NewBase = None`,
+  `Actor.Base != None`, `Engine.Actor.SetPhysics` invokes the actor's `SetBase` with `NewBase = None`,
   `NewFloor = (0, 0, 1)`, `bNotifyActor = true`, `SkelComp = None`, `AttachName = None`.
-- **`BASE_SETTER` (in `AActor::FindBase`):** after `FindFloor(8.0, outActor, outNormal)` returns, if `outActor != Base`,
-  `AActor::FindBase` invokes the actor's virtual `SetBase` with `NewBase = outActor`, `NewFloor = outNormal`,
-  `bNotifyActor = true`, `SkelComp = None`, `AttachName = None`. When the floor trace finds nothing, `outActor` is
-  `None` and `outNormal` is `(0, 0, 0)` (from the zero-initialized hit result), so clearing an existing `Base` via
-  `FindBase` calls `SetBase(None, (0, 0, 0), true, None, None)`.
+- **`BASE_SETTER` (in `Engine.Actor.FindBase`):** after `FindFloor(8.0, outActor, outNormal)` returns, if
+  `outActor != Base`, `Engine.Actor.FindBase` invokes the actor's `SetBase` with `NewBase = outActor`,
+  `NewFloor = outNormal`, `bNotifyActor = true`, `SkelComp = None`, `AttachName = None`. When the floor trace finds
+  nothing, `outActor` is `None` and `outNormal` is `(0, 0, 0)` (from the zero-initialized hit result), so clearing an
+  existing `Base` via `FindBase` calls `SetBase(None, (0, 0, 0), true, None, None)`.
 
 ### 3.2 All 4 `SetBase` native implementations across all 410 `Engine.Actor` subclasses
 
 Across all 339 native `Actor` classes (and all 71 script-only subclasses), there are only **4** distinct native
 `SetBase` implementations, reducing to **3** distinct behaviours:
 
-1. **`Engine.Actor` (314 native classes, plus 5 identical forwarding thunks — `Engine.FoliageFactory`,
+1. **`Engine.Actor` (314 native classes, plus 5 identical forwarding overrides — `Engine.FoliageFactory`,
    `Engine.InteractiveFoliageActor`, `GearboxFramework.WireTerminal`, `GearboxFramework.WiringActor`,
-   `WillowGame.WillowWaterSMActor` — for 319 native classes total):** the base `AActor::SetBase` rule already documented
-   in `NATIVE_ACTOR_SETBASE.md` and implemented in `crates/ow-world/src/world/set_base.rs`.
+   `WillowGame.WillowWaterSMActor` — for 319 native classes total):** the base `Engine.Actor.SetBase` rule already
+   documented in `NATIVE_ACTOR_SETBASE.md` and implemented in `crates/ow-world/src/world/set_base.rs`.
 2. **`Engine.Pawn` (17 native classes + script subclasses):** covers `Engine.Pawn`, `Engine.Vehicle`, `Engine.SVehicle`,
    `Engine.Scout`, `WillowGame.WillowScout`, `Engine.MatineePawn`, `GameFramework.GamePawn`,
    `GearboxFramework.GearboxPawn`, `WillowGame.WillowPawn`, `WillowGame.WillowPlayerPawn`,
    `WillowGame.WillowVehicleBase`, `WillowGame.WillowVehicle`, `WillowGame.WillowWeaponPawn`, and all
    `WillowGame.WillowVehicle_*` classes.
-   - Writes **`Pawn.Floor = NewFloor`** (`Object.Vector`), then runs `AActor::SetBase` unchanged. (Note that
-     `Pawn.Floor` is written even when `AActor::SetBase` subsequently returns early because `NewBase == Base` or the
-     base-cycle/static checks exit early.)
+   - Writes **`Pawn.Floor = NewFloor`** (`Object.Vector`), then runs `Engine.Actor.SetBase` unchanged. (Note that
+     `Pawn.Floor` is written even when `Engine.Actor.SetBase` subsequently returns early because `NewBase == Base` or
+     the base-cycle/static checks exit early.)
 3. **`WillowGame.WillowAIPawn` (3 native classes + script subclasses):** covers `WillowGame.WillowAIPawn`,
    `WillowGame.WillowAICranePawn`, and `WillowGame.DeployableTurretActor`.
-   - Saves the current `Pawn.Floor` before calling `Pawn`'s `SetBase` (which overwrites `Pawn.Floor` with `NewFloor`
-     and runs `AActor::SetBase`).
+   - Saves the current `Pawn.Floor` before calling `Engine.Pawn.SetBase` (which overwrites `Pawn.Floor` with `NewFloor`
+     and runs `Engine.Actor.SetBase`).
    - Afterwards, if `WillowAIPawn.AIClass != None` (`AIClassDefinition`) and `AIClass.bIsCrawler` is `true` and the
      saved previous `Pawn.Floor` was non-zero (at least one component `!= 0.0`), restores `Pawn.Floor` back to that
      saved previous vector.
@@ -168,8 +169,8 @@ Across all 339 native `Actor` classes (and all 71 script-only subclasses), there
 ### 4.1 All 4 `FindBase` native implementations
 
 1. **`Engine.Actor` (316 native classes — includes all `Pawn`, `WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`,
-   `Vehicle`, `SVehicle`, `WillowVehicle*`, `DroppedPickup`, `WillowPickup`, etc.):** calls virtual `FindFloor(8.0,
-   outActor, outNormal)`; if `outActor != Base`, calls virtual `SetBase(outActor, outNormal, true, None, None)`.
+   `Vehicle`, `SVehicle`, `WillowVehicle*`, `DroppedPickup`, `WillowPickup`, etc.):** calls `FindFloor(8.0, outActor,
+   outNormal)`; if `outActor != Base`, calls `SetBase(outActor, outNormal, true, None, None)`.
 2. **`Engine.NavigationPoint` and `Engine.TargetPoint` (21 native classes):** checks `WorldInfo.bBegunPlay`.
    - **During gameplay (`WorldInfo.bBegunPlay == true`):** exact **no-op** (does nothing).
    - **Before play begins (`WorldInfo.bBegunPlay == false`):** editor/world-initialization snapping — if the navpoint
@@ -181,11 +182,11 @@ Across all 339 native `Actor` classes (and all 71 script-only subclasses), there
    - **Before play begins (`WorldInfo.bBegunPlay == false`):** clears `Base` by calling `SetBase(None, (0, 0, 0), true,
      None, None)`.
 4. **`WillowGame.DeployableTurretActor` (1 native class):** sweeps `8.0` units along the **negative local Z-axis** of
-   `Pawn.Mesh._LocalToWorld` (the mesh component's world-space up vector; defaults to `(0, 0, 1)` when `Pawn.Mesh ==
-   None`, yielding `(0, 0, -8)`), starting from `Location` (plus `CollisionComponent.Translation` when
-   `CollisionComponent != None`), with extent from `GetCylinderExtent` and trace flags `8415`, and calls `SetBase` if
-   the hit actor differs from `Base`. (Note: because `DeployableTurretActor::setPhysics` always forces `PHYS_Custom
-   (14)`, `SetPhysics` never invokes `DeployableTurretActor::FindBase`; only direct `FindBase()` calls reach it.)
+   `Pawn.Mesh`'s world transform (its world-space up vector; defaults to `(0, 0, 1)` when `Pawn.Mesh == None`, yielding
+   `(0, 0, -8)`), starting from `Location` (plus `CollisionComponent.Translation` when `CollisionComponent != None`),
+   with extent from the actor's cylinder-extent lookup and trace flags `8415`, and calls `SetBase` if the hit actor
+   differs from `Base`. (Note: because `WillowGame.DeployableTurretActor.SetPhysics` always forces `PHYS_Custom (14)`,
+   `SetPhysics` never invokes `WillowGame.DeployableTurretActor.FindBase`; only direct `FindBase()` calls reach it.)
 
 ### 4.2 Both `FindFloor` native implementations and `BASE_EXTENT`
 
@@ -193,32 +194,32 @@ Across all 339 native `Actor` classes (and all 71 script-only subclasses), there
    - **Trace start:** `Location + CollisionComponent.Translation` when `CollisionComponent != None`; `Location` alone
      when `CollisionComponent == None`.
    - **Trace end:** `Start - (0, 0, Distance)` (`Distance = 8.0` from `FindBase`).
-   - **Trace extent (`AActor::GetCylinderExtent`, resolving `BASE_EXTENT`):**
+   - **Trace extent (cylinder-extent lookup, resolving `BASE_EXTENT`):**
      - If `CollisionComponent != None` and `CollisionComponent` is a `CylinderComponent` (or subclass): returns
        `(CollisionRadius, CollisionRadius, CollisionHeight)`.
      - Otherwise (whether `CollisionComponent` is `None` or a non-cylinder `PrimitiveComponent`): calls the actor's
-       virtual **`GetBoundingCylinder(out radius, out height)`** (already documented in
-       `NATIVE_GET_BOUNDING_CYLINDER.md` and `NATIVE_IS_TEMPLATE_FLAGS.md`, and ported in
-       `crates/ow-world/src/world/bounding_cylinder.rs`) and returns **`(radius, radius, height)`**.
-   - **Trace call:** `SingleLineCheck` with flags `8415` (`0` extra options, `source = this`), returning `(Hit.Actor,
-     Hit.Normal)`.
+       **`GetBoundingCylinder(out radius, out height)`** (already documented in `NATIVE_GET_BOUNDING_CYLINDER.md` and
+       `NATIVE_IS_TEMPLATE_FLAGS.md`, and ported in `crates/ow-world/src/world/bounding_cylinder.rs`) and returns
+       **`(radius, radius, height)`**.
+   - **Trace call:** world single-line trace pass with flags `8415` (`0` extra options, trace source set to the actor
+     itself), returning `(Hit.Actor, Hit.Normal)`.
 2. **`WillowGame.WillowVehicle` (5 native classes + script-only `WillowVehicle_Turret`):**
    - Checks `Pawn.Mesh` (`SkeletalMeshComponent`): if non-`None` and it has an active native rigid-body physics asset
      instance whose computed world bounding box has at least one half-extent axis `>= 0.0001`, sweeps from `Location`
      (no `CollisionComponent.Translation` offset) down by `Distance` (`8.0`) with that rigid-body box's `(halfX, halfY,
      halfZ)` extent and flags `8415`.
    - Otherwise (including any headless world with no rigid-body physics asset instance), falls back directly to
-     `Engine.Actor`'s `FindFloor` above.
+     `Engine.Actor.FindFloor` above.
 
 ---
 
-## 5. Floor trace candidate geometry (`UCylinderComponent::LineCheck`), `BASE_SWEPT_BOX`, and remaining boundaries
+## 5. Floor trace candidate geometry (`Engine.CylinderComponent` swept-box line test), `BASE_SWEPT_BOX`, and remaining boundaries
 
-### 5.1 `UCylinderComponent::LineCheck` (swept-box vs cylinder)
+### 5.1 `Engine.CylinderComponent` swept-box line test (swept-box vs cylinder)
 
-When `SingleLineCheck` tests a candidate `CylinderComponent` (with center `C` from the component's world origin,
-`CollisionRadius`, and `CollisionHeight`) against a segment from `Start` to `End` with swept half-extent `Extent =
-(Ex, Ey, Ez)` and `TraceFlags`:
+When the world single-line trace pass tests a candidate `CylinderComponent` (with center `C` from the component's world
+origin, `CollisionRadius`, and `CollisionHeight`) against a segment from `Start` to `End` with swept half-extent
+`Extent = (Ex, Ey, Ez)` and `TraceFlags`:
 
 1. **No owner:** if the component's `Owner` is `None`, returns **no hit** immediately.
 2. **Minkowski-expanded dimensions:** `Rx = Ex + CollisionRadius`, `Ry = Ey + CollisionRadius`,
@@ -250,23 +251,24 @@ When `SingleLineCheck` tests a candidate `CylinderComponent` (with center `C` fr
        horizontal distance strictly greater than `R`); otherwise keeps the vertical-slab `t0` and normal!
 6. **Hit output:** subtracts `0.001` from `t0` (because floor-trace flags `8415` do not set the accurate-trace bit),
    clamps `Hit.Time` to `[0.0, 1.0]`, computes `Hit.Location = Start + (End - Start) * Hit.Time`, sets
-   `Hit.Actor = Owner` and `Hit.Component = this`, and returns **hit**.
+   `Hit.Actor = Owner` and `Hit.Component` to the tested cylinder component, and returns **hit**.
 
 ### 5.2 Remaining `set_physics.rs` floor-trace boundaries (what stays `NotRead` / `LayerAbsent`)
 
-- **`BASE_TRACE_FLAGS`:** the floor-trace flag word (`8415`, plus `1024` inside `SingleLineCheck`) is completely
-  decoded (`NATIVE_FLOOR_TRACE_FLAGS.md` section 2). The refusal only remains when a map-backed collision service holds
-  level geometry (because the BSP-vs-actor hit comparator and BSP box sweep are not yet ported in `set_physics.rs`) or
-  when `NoLevelBaseSearch` is disabled.
+- **`BASE_TRACE_FLAGS`:** the floor-trace flag word (`8415`, plus `1024` inside the world single-line trace pass) is
+  completely decoded (`NATIVE_FLOOR_TRACE_FLAGS.md` section 2). The refusal only remains when a map-backed collision
+  service holds level geometry (because the BSP-vs-actor hit comparator and BSP box sweep are not yet ported in
+  `set_physics.rs`) or when `NoLevelBaseSearch` is disabled.
 - **`BASE_OWNER_LINK`:** port residency guard — keeping `NotRead` when an `Owner`-chain link is unloaded preserves the
   load-free preflight contract.
 - **`BASE_SWEPT_BOX`:** in `NoLevelBaseSearch`, keeping the finite/non-negative guard on swept boxes and bounds remains
   a conservative safety boundary (section 5.1 documents exact IEEE-754 behaviour if an implementer lifts it).
 - **`BASE_CANDIDATE`:** for candidate primitives under `NoLevelBaseSearch` whose owner filter (`NATIVE_FLOOR_TRACE_FLAGS.md`
-  section 3) rejects them — or for `CylinderComponent` candidates that `LineCheck` (section 5.1) reports as clear — no
-  floor hit occurs. Non-cylinder candidate primitives (`StaticMeshComponent`, `SkeletalMeshComponent`, `BrushComponent`,
-  `TerrainComponent`) require unported mesh/collision geometry (`LayerAbsent`), and the three unread owner filter
-  subcases (`Volume.bPawnsOnly`, Willow interactive-object/blocking-mesh unnamed bits) keep `NotRead` if reached.
+  section 3) rejects them — or for `CylinderComponent` candidates that the swept-box line test (section 5.1) reports as
+  clear — no floor hit occurs. Non-cylinder candidate primitives (`StaticMeshComponent`, `SkeletalMeshComponent`,
+  `BrushComponent`, `TerrainComponent`) require unported mesh/collision geometry (`LayerAbsent`), and the three unread
+  owner filter subcases (`Volume.bPawnsOnly`, Willow interactive-object/blocking-mesh unnamed bits) keep `NotRead` if
+  reached.
 
 ---
 
@@ -303,10 +305,10 @@ All preflight checks remain strictly load-free and write-free; `ParityMode::Refe
      mutated state `after_partial_writes`).
 3. **`BASE_CLEAR` and `BASE_SETTER` via `set_base.rs`:**
    - Extend `set_base.rs` to cover all 410 `Actor` classes using section 3.2:
-     - `Engine.Actor` (and every non-`Pawn` `Actor` subclass): existing `AActor::SetBase` body.
-     - `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses: write `Pawn.Floor = NewFloor`, then `AActor::SetBase`.
+     - `Engine.Actor` (and every non-`Pawn` `Actor` subclass): existing `Engine.Actor.SetBase` body.
+     - `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses: write `Pawn.Floor = NewFloor`, then `Engine.Actor.SetBase`.
      - `WillowGame.WillowAIPawn` (and `WillowAICranePawn`, `DeployableTurretActor`): preflight `AIClass` residency when
-       non-`None`, save `Pawn.Floor`, run `Pawn`'s `SetBase`, and restore `Pawn.Floor` when `AIClass` is non-`None`
+       non-`None`, save `Pawn.Floor`, run `Engine.Pawn.SetBase`, and restore `Pawn.Floor` when `AIClass` is non-`None`
        with `AIClass.bIsCrawler` true and saved `Floor != (0, 0, 0)`.
    - In `set_physics.rs`:
      - On `BASE_CLEAR` (non-base-search mode other than `PHYS_Interpolating` with `Base != None`): preflight and commit
@@ -323,11 +325,11 @@ All preflight checks remain strictly load-free and write-free; `ParityMode::Refe
    `PrimitiveComponent`, use `Location + CollisionComponent.Translation` as trace start and call
    `bounding_cylinder::answer(vm, actor)` for `(radius, half_height)`.
 5. **`BASE_CANDIDATE` (cylinder test under `NoLevelBaseSearch`):** for a `CylinderComponent` candidate whose owner
-   filter is known (`NATIVE_FLOOR_TRACE_FLAGS.md` section 3), evaluate `UCylinderComponent::LineCheck` (section 5.1) to
-   either dismiss misses (for example, starting strictly inside the expanded cylinder, or horizontal distance strictly
-   beyond `Ex + CollisionRadius`) or produce the nearest hit `(Hit.Actor, Hit.Normal)` for `SetBase`. Non-cylinder
-   candidates refuse write-free with `LayerAbsent` (mesh/collision geometry), and unread Willow/Volume filter subcases
-   keep `NotRead`.
+   filter is known (`NATIVE_FLOOR_TRACE_FLAGS.md` section 3), evaluate the `Engine.CylinderComponent` swept-box line
+   test (section 5.1) to either dismiss misses (for example, starting strictly inside the expanded cylinder, or
+   horizontal distance strictly beyond `Ex + CollisionRadius`) or produce the nearest hit `(Hit.Actor, Hit.Normal)` for
+   `SetBase`. Non-cylinder candidates refuse write-free with `LayerAbsent` (mesh/collision geometry), and unread
+   Willow/Volume filter subcases keep `NotRead`.
 
 ---
 
@@ -356,7 +358,7 @@ Use synthetic fixtures only (`AGENTS.md` rule 9):
      `SetBase`, while a non-crawler `WillowAIPawn` updates `Floor`; unloaded `AIClass` refuses write-free with `NotRead`.
    - `NavigationPoint` / `DynamicPylon` with `WorldInfo.bBegunPlay == true` skips `FindBase` completely on
      `SetPhysics(PHYS_None)`.
-4. **`BASE_EXTENT` and `CylinderComponent::LineCheck`:**
+4. **`BASE_EXTENT` and `Engine.CylinderComponent` swept-box line test:**
    - Actor with `CollisionComponent == None` uses `Location` and `GetBoundingCylinder` for its floor-trace swept box.
    - Purely vertical floor sweep starting strictly inside another cylinder returns no hit; starting above it within
      horizontal distance `<= R_src + R_cand` hits with normal `(0, 0, 1)`; horizontal distance `> R_src + R_cand` misses.
