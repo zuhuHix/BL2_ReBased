@@ -260,6 +260,11 @@ fn pending_client_pc_class_name(vm: &Vm) -> Result<Option<String>, VmError> {
     let Some(prop) = vm.space.prop(class, "PendingLevelPlayerControllerClassName") else {
         return Ok(None);
     };
+    if !matches!(vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)), Some((PropKind::Str, 1))) {
+        return Err(data_error(
+            "GameEngine.PendingLevelPlayerControllerClassName is not declared as a scalar string".into(),
+        ));
+    }
     match vm.space.read(engine, prop.into())? {
         Value::Str(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
         Value::Str(_) => Ok(None),
@@ -274,10 +279,10 @@ fn pending_client_pc_class_name(vm: &Vm) -> Result<Option<String>, VmError> {
 fn zero_struct_field(vm: &Vm, actor: ObjRef, prop_name: &str) -> Option<Value> {
     let class = vm.space.heap.get(actor).ok()?.class;
     let prop = vm.space.prop(class, prop_name)?;
-    let PropKind::Struct(ty) = vm.space.classes.decl(prop)?.kind else {
+    let Some((PropKind::Struct(ty), 1)) = vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)) else {
         return None;
     };
-    vm.space.classes.struct_defaults(ty).ok()
+    vm.space.classes.struct_defaults(*ty).ok()
 }
 
 /// Network client branch (`NM_Client`, `NATIVE_MAPLOAD_GAPS.md` section 2.1, UNVERIFIED in game).

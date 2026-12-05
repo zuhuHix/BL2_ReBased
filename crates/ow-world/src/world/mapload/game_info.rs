@@ -457,8 +457,8 @@ fn preflight(world: &World, opts: &GameInfoOptions<'_>) -> Result<Preflight, VmE
     require_resident(vm, info, "UWorld.SetGameInfo (WorldInfo)")?;
     let space = &vm.space;
     let game_prop = actors::prop_of(space, info, "Game")?;
-    let game_slot_class = match space.classes.decl(game_prop).map(|d| &d.kind) {
-        Some(PropKind::Object { class }) => *class,
+    let game_slot_class = match space.classes.decl(game_prop).map(|d| (&d.kind, d.array_dim)) {
+        Some((PropKind::Object { class }, 1)) => *class,
         _ => return Err(data_error("WorldInfo.Game is not declared as an object reference".into())),
     };
     match actors::field(space, info, "Game")? {
@@ -526,14 +526,20 @@ fn class_path_of_id(vm: &Vm, id: ClassId) -> String {
 /// case-insensitive, `NATIVE_MAPLOAD_GAPS.md` section 1.1 Step A).
 fn resolve_alias(vm: &mut Vm, raw: &str) -> Result<String, VmError> {
     let candidate = strip_class_syntax(raw);
-    let Some(gi_class) = vm.find_class_if_present("Engine.GameInfo")? else {
+    let Some(gi_class) = try_load_class(vm, "Engine.GameInfo")? else {
         return Ok(candidate.to_string());
     };
     if vm.space.prop(gi_class, "GameInfoClassAliases").is_none() {
         return Ok(candidate.to_string());
     }
-    let Ok(cdo) = vm.defs.class_default(&mut vm.space, "Engine.GameInfo") else {
-        return Ok(candidate.to_string());
+    let cdo = match vm.defs.class_default(&mut vm.space, "Engine.GameInfo") {
+        Ok(cdo) => cdo,
+        Err(
+            ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound(_))
+            | ow_defs::store::DefError::Reflect(ow_object::reflect::ReflectError::ClassNotFound(_))
+            | ow_defs::store::DefError::NotADefinition(_),
+        ) => return Ok(candidate.to_string()),
+        Err(e) => return Err(VmError::from(e)),
     };
     let val = actors::field(&vm.space, cdo, "GameInfoClassAliases")?;
     let Some(entries) = val.elements() else {

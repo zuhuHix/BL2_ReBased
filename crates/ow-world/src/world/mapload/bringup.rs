@@ -248,12 +248,12 @@ fn world_physx_level(vm: &Vm) -> Result<i32, VmError> {
     let Some(prop) = vm.space.prop(class, "PhysXLevel") else {
         return Ok(HARNESS_PHYSX_LEVEL);
     };
-    match vm.space.classes.decl(prop).map(|d| &d.kind) {
-        Some(PropKind::Int) => {}
-        Some(other) => {
+    match vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)) {
+        Some((PropKind::Int, 1)) => {}
+        Some((other, _)) => {
             return Err(VmError::Script {
                 function: "bring_up_for_play".into(),
-                message: format!("Engine.PhysXLevel is declared as {}, expected int", other.kind_name()),
+                message: format!("Engine.PhysXLevel is declared as {}, expected scalar int", other.kind_name()),
             });
         }
         None => {
