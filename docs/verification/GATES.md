@@ -62,20 +62,20 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-BODY-COMPOSITION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-body-composition-gaps from main
 ef0b55b3):** AI-assisted (Antigravity). NATIVE_BODY_COMPOSITION_GAPS.md resolves all remaining analyst evidence gaps in
-`crates/ow-world/src/world/body_composition.rs`: (1) `ReattachWeapons` (`REATTACH_UNREAD`, `REATTACH_OVERRIDE`,
-`HELD_WEAPON`) and `MESH_NOT_SKELETAL` (`WillowPawn.ReattachWeapons` sole definition in all 9 UPKs;
-`WillowWeapon.AttachThirdPersonMeshToComponent` pure reflected-state early exit on `ThirdPersonMesh == None`,
-third-person visual `NotPorted` when non-`None`); (2) `SOCKET_DETACH` (`UActorComponent::DetachFromAny`),
-`SOCKET_PARENT_ANIM` (`ParentAnimComponent != None` skips `Attachments`/`AttachedToSkelComponent` while still returning
-`true`), `SOCKET_DECAL` (`bAcceptsDynamicDecals = true` + `BeginDeferredReattach` via `component_setters.rs`),
-`ACTOR_SOCKETS` (`Engine.SocketComponent` lookup + `GetWorldBodyAttachmentBase` delegation), and `other_target` (all
-130+ non-`SkeletalMeshComponent` classes inherit `UActorComponent::WorldBodyAttachComponent`); (3) `REBUILD` (reverse
-entry teardown + empty + rebuild), `CLIENT_APPLY` (`ApplyReplicatedInstanceDataState`), `MENU_MODES`
-(`EBodyCompositionApplicationMode` 1/2/4/5 visibility toggles via `component_setters.rs`), `OBJECT_TEMPLATES`
-(`IDT_Object` `SkelControlBase` + `IDT_ActorTemplate`/`IDT_PickupTemplate` spawning as `IDT_Actor`), `unknown_type`
-(`Made::No`), and `HIT_REGION` (gore visual replay + `BodyHitRegionDefinition.BehaviorProviderDefinition` registration
-in `BehaviorKernel`, exact no-op when `None`/empty). Zero Hub rulings needed. No code changed, so no measured number
-moved. UNVERIFIED in game. Placeholder decision `2026-12-05-NNN-native-body-composition-gaps.md`.
+`crates/ow-world/src/world/body_composition.rs` (runtime refusals remain on `main` awaiting implementation): (1)
+`ReattachWeapons` (`REATTACH_UNREAD`, `REATTACH_OVERRIDE`, `HELD_WEAPON`) and `MESH_NOT_SKELETAL`
+(`WillowPawn.ReattachWeapons` sole definition in all 9 UPKs; `WillowWeapon.AttachThirdPersonMeshToComponent` pure
+reflected-state early exit on `ThirdPersonMesh == None`, third-person visual `NotPorted` when non-`None`); (2)
+`SOCKET_DETACH` (`UActorComponent::DetachFromAny`), `SOCKET_PARENT_ANIM` (`ParentAnimComponent != None` skips
+`Attachments`/`AttachedToSkelComponent` while still returning `true`), `SOCKET_DECAL` (`bAcceptsDynamicDecals = true` +
+`BeginDeferredReattach` via `component_setters.rs`), `ACTOR_SOCKETS` (`Engine.SocketComponent` lookup +
+`GetWorldBodyAttachmentBase` delegation), and `other_target` (all 130+ non-`SkeletalMeshComponent` classes inherit
+`UActorComponent::WorldBodyAttachComponent`); (3) `REBUILD` (reverse entry teardown + empty + rebuild), `CLIENT_APPLY`
+(`ApplyReplicatedInstanceDataState`), `MENU_MODES` (`EBodyCompositionApplicationMode` 1/2/4/5 visibility toggles via
+`component_setters.rs`), `OBJECT_TEMPLATES` (`IDT_Object` `SkelControlBase` + `IDT_ActorTemplate`/`IDT_PickupTemplate`
+spawning as `IDT_Actor`), `unknown_type` (`Made::No`), and `HIT_REGION` (gore visual replay +
+`BodyHitRegionDefinition.BehaviorProviderDefinition` registration in `BehaviorKernel`, exact no-op when `None`/empty).
+Zero Hub rulings needed. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-31`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).

@@ -52,6 +52,6 @@ no bounds check changed.
     `HIT_REGION` performs optional visual gore replay (no-op without an active gore record) plus
     `BodyHitRegionDefinition.BehaviorProviderDefinition` registration in `BehaviorKernel` (exact no-op when `None` or
     empty `BehaviorSequences`). Zero Hub rulings needed.
-- **Verification:** docs only; `python -I -S tools/leak_gate.py --range origin/main..HEAD` and
-  `git diff --check origin/main..HEAD` pass cleanly (no code or tests changed). All rules stay **UNVERIFIED** in the
-  running game until checked with `bl-sdk`.
+- **Verification:** docs only (runtime refusals remain on `main` awaiting implementation);
+  `python tools/decisions_index.py --check`, `python -I -S tools/leak_gate.py`, and `git diff --check` pass cleanly
+  (no code or tests changed). All rules stay **UNVERIFIED** in the running game until checked with `bl-sdk`.

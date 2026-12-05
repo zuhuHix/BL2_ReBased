@@ -1,9 +1,11 @@
 # Body composition remaining gaps (`InstanceDataHelper.InitializeBodyComposition`, 2026-12-05)
 
-AI-assisted (Antigravity). Lane `ANALYST-BODY-COMPOSITION-GAPS`, analyst only (placeholder decision
-`2026-12-05-NNN-native-body-composition-gaps.md`).
+AI-assisted (Antigravity). Lane `ANALYST-BODY-COMPOSITION-GAPS`, analyst only (decision
+`2026-12-05-31-native-body-composition-gaps.md`).
 
-- **Scope.** Closes every remaining `NotRead` stop in `crates/ow-world/src/world/body_composition.rs`:
+- **Scope.** Supplies clean-room behavioural contracts for a follow-up implementation lane to close every remaining
+  `NotRead` stop in `crates/ow-world/src/world/body_composition.rs` (runtime refusals remain on `main` until
+  implemented):
   1. Made-`Mesh` `ReattachWeapons` trio: `REATTACH_UNREAD`, `REATTACH_OVERRIDE`, and `HELD_WEAPON` (plus
      `MESH_NOT_SKELETAL` and cross-reference to `releasing_old`).
   2. Component and actor attachment gaps: `SOCKET_DETACH`, `SOCKET_PARENT_ANIM`, `SOCKET_DECAL`, `ACTOR_SOCKETS`, and
@@ -40,25 +42,22 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`mesh_rest`, `REATTAC
     and `EBCAM_EditorPreview (3)` — whether or not the made object is a `SkeletalMeshComponent`. If no function exists
     for `ReattachWeapons` on a synthetic actor class, native event dispatch is a clean no-op.
 - **What `WillowPawn.ReattachWeapons` does when a weapon is held:**
-  - If `Pawn.Weapon` is non-`None`, casts it to `WillowWeapon` and invokes
-    `AttachThirdPersonMeshToComponent(Mesh, IsLocallyControlled() && IsFirstPerson(), false)`.
-  - If `Pawn.OffHandWeapon` is non-`None`, casts it to `WillowWeapon` and invokes the same method with the off-hand flag
-    set to `true`.
-  - If a held weapon is not a `WillowWeapon`, the cast yields `None` and the call is a no-op.
+  - When `Pawn.Weapon` is non-`None`, casts it to `WillowWeapon` and invokes
+    `AttachThirdPersonMeshToComponent(Mesh, IsLocallyControlled() and IsFirstPerson(), false)`.
+  - When `Pawn.OffHandWeapon` is non-`None`, casts it to `WillowWeapon` and invokes the same method with the off-hand
+    flag set to `true`.
+  - Any held weapon that is not a `WillowWeapon` yields `None` on cast and is a no-op.
 - **What `WillowWeapon.AttachThirdPersonMeshToComponent` does (from cooked `WillowGame.upk`):**
-  1. If `Weapon.Instigator` is `None`, assigns `Weapon.Instigator` to `Pawn(SkeletalMesh.Owner)`.
-  2. **Early exit:** if `Weapon.ThirdPersonMesh` is `None`, returns immediately with no further writes.
-  3. **When `Weapon.ThirdPersonMesh` is non-`None`:** clears `bSwappingWeaponAfterPutDown`, calls `InitExtraMeshes`,
-     calls `DetachThirdPersonMesh` (which clears `bAttachedToInstigator`, invokes `NotifyWeaponBoneControl`, disables
-     animations, runs `PreRemoveNotify`, calls `DetachFromAny`, and clears `LightEnvironment` on `ThirdPersonMesh` and
-     every `ExtraSlots` entry), sets `bAttachedToInstigator = true`, optionally runs `InitMeshAnimations`,
-     `AttachMuzzleFlash`, and `EnableAnimations(true)` when `bInitAnimationsOnAttach` is true, reads
-     `ThirdPersonAttachmentSocket` (or `ThirdPersonOffHandAttachmentSocket` when off-hand) from
-     `DefinitionData.WeaponTypeDefinition.AttachmentData`, attaches `ThirdPersonMesh` to the pawn's `Mesh` via
-     `SkeletalMeshComponent.AttachComponentToSocket`, applies `SetShadowParent`, `SetOwnerNoSee`, `PostInitNotify`, and
-     `SetLightEnvironment` (repeating those presentation calls for each `ExtraSlots` mesh), and on authority when not
-     locally controlled replays `BarrelSpinStateChanged` / `MagazineSpinStateChanged` if spin states differ from the
-     last processed values.
+  - Assigns `Weapon.Instigator` to `Pawn(SkeletalMesh.Owner)` whenever `Weapon.Instigator` is `None`.
+  - Returns immediately with no further writes when `Weapon.ThirdPersonMesh` is `None`.
+  - When `Weapon.ThirdPersonMesh` is non-`None`, clears `bSwappingWeaponAfterPutDown`, initializes extra meshes, detaches
+    any prior third-person mesh (`bAttachedToInstigator`, `NotifyWeaponBoneControl`, animations, `PreRemoveNotify`,
+    `DetachFromAny`, and `LightEnvironment` across `ThirdPersonMesh` and `ExtraSlots`), sets
+    `bAttachedToInstigator = true`, optionally initializes mesh animations and muzzle flash when
+    `bInitAnimationsOnAttach` is true, attaches `ThirdPersonMesh` to `ThirdPersonAttachmentSocket` (or
+    `ThirdPersonOffHandAttachmentSocket` when off-hand) via `SkeletalMeshComponent.AttachComponentToSocket`, applies
+    shadow parent, owner visibility, post-init notify, and light environment across `ThirdPersonMesh` and `ExtraSlots`,
+    and on non-locally-controlled authority replays barrel/magazine spin-state changes when needed.
 - **Non-skeletal `Mesh` attachment (`MESH_NOT_SKELETAL`):**
   - Already read in `NATIVE_MESH_REST.md` §3: when `ParentAttachmentIdentifier == 'Mesh'` and the made component is not
     a `SkeletalMeshComponent`, `Pawn.Mesh` is set to `None`, the skeletal-mesh sub-steps (`MeshBodyCompositionIndex`,
@@ -84,10 +83,9 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`mesh_rest`, `REATTAC
       (if the event hits an unported native, the existing `after_writes` tracker marks it `after_partial_writes`).
 - **Presentation / mesh boundary (replaces `HELD_WEAPON` `NotRead`):**
   - When a held `WillowWeapon` has `ThirdPersonMesh != None`, attaching third-person weapon meshes, shadow parents,
-    extra weapon slots, muzzle flashes, and weapon animations is third-person visual presentation. Either refuse in
-    write-free preflight with `NotYet::not_ported` (no longer `NotRead`) naming `AttachThirdPersonMeshToComponent` on a
-    non-`None` `ThirdPersonMesh`, or dispatch `ReattachWeapons` in the write phase so script fields update and stop at
-    the first unported third-person mesh presentation native.
+    extra weapon slots, muzzle flashes, and weapon animations is third-person visual presentation: refuse in write-free
+    preflight with `NotYet::not_ported` (no longer `NotRead`) naming `AttachThirdPersonMeshToComponent` on a non-`None`
+    `ThirdPersonMesh`, leaving all made-`Mesh` and weapon fields untouched.
 
 ---
 
@@ -146,13 +144,11 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 - **Read behavior (`USkeletalMeshComponent::WorldBodyAttachComponent` -> `UActorComponent::BeginDeferredReattach`):**
   - When the attached component's exact class is `Engine.DecalComponent` (subclasses excluded) and the skeletal parent's
-    `bAcceptsDynamicDecals` is `false`:
-    1. Sets `parent.bAcceptsDynamicDecals = true`.
-    2. Calls `parent.BeginDeferredReattach()`: sets `parent.bNeedsReattach = true`; if `parent.Owner != None` and
-       `(Owner.bStatic || Owner.bTickIsDisabled) && !Owner.bDeleteMe && !IsPendingKill && !IsTemplate`, calls
-       `Owner.ForceUpdateComponents(false)`; if `parent.Owner == None` and `parent.Scene != None`, detaches and
-       reattaches the component on its scene.
-    3. Continues into `USkeletalMeshComponent::AttachComponent` as normal.
+    `bAcceptsDynamicDecals` is `false`, native sets `parent.bAcceptsDynamicDecals = true`, triggers
+    `parent.BeginDeferredReattach()` (setting `parent.bNeedsReattach = true`, invoking `Owner.ForceUpdateComponents(false)`
+    when `parent.Owner` is non-`None`, static or tick-disabled, and not deleting, pending-kill, or a template, and
+    reattaching on `parent.Scene` when `Owner` is `None` and `Scene` is non-`None`), and then proceeds into
+    `USkeletalMeshComponent::AttachComponent`.
 - **`ParityMode::Off` contract:**
   - Retire `SOCKET_DECAL` (`NotRead`).
   - Delegate directly to the existing shared deferred-reattach planner and setter in
@@ -270,44 +266,43 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
     - `IDT_Object (4)` (`SkelControlBase`) -> unlink from `AnimTree.SkelControlLists` when modeled, else
       `NotYet::layer_absent` (`ANIM_LAYER`).
 
-### 3.2 `CLIENT_APPLY` — `!authority && ReplicatedInstanceDataState.bNeedToApplyThisState`
+### 3.2 `CLIENT_APPLY` — non-authoritative owner with `ReplicatedInstanceDataState.bNeedToApplyThisState` true
 
 - **Read behavior (`UInstanceDataHelper::ApplyReplicatedInstanceDataState`):**
-  1. Walks `BodyComposition.Attachments` in order, tracking switch index `k` (up to 32 switches) and packed bit offset
-     `bit_off` (starting at 0):
-     - For each `IDT_Switch (9)` attachment whose bit `k` is set in `ReplicatedState.SwitchStateBitField`:
-       - Finds the first `IDT_Switch (9)` entry in `InstanceDataState.Data` with `BodyCompositionIndex - 1 == i`. If no
-         matching entry exists, records failure and stops the switch scan.
-       - Reads `width = BitsRequiredForMaxSwitchValue` (falling back to `(int)Float` if zero), extracts
-         `val = (ActiveSwitchValues >> bit_off) & ((1 << width) - 1)` (using 5-bit shift width), advances
-         `bit_off += width`, and clamps `val = 0` if `MaxSwitchValue != 0 && val > MaxSwitchValue`.
-       - If `entry.Int != val`, applies the switch change (`SetInstanceDataSwitch`):
-         - For every matching named `IDT_Switch` entry where `val <= MaxSwitchValue`:
-           - If the attachment template's `Float` (transition time) is `< 1e-8` or `BitsRequiredForMaxSwitchValue == 0`:
-             recursively tears down all dependent children of that switch in reverse order (unregistering hit-region
-             behavior providers, calling `IBodyCompositionInstance::PreDestroyBodyComposition`, and running single-entry
-             teardown), updates `entry.Int = val`, and re-runs the walk to create children for the new switch value.
-           - Otherwise (timed transition with non-zero `Float` and `BitsRequiredForMaxSwitchValue != 0`): writes
-             `entry.Float = template.Float`, tears down dependent children if the direct child count is not 1, or for a
-             single `PrimitiveComponent` child clears matching timers and installs a tick timer on `Actor.Timers` for
-             `TickInstanceDataAttachment`, and updates `entry.Int = val`.
-  2. Rebuilds the temporary per-attachment record table from the live `InstanceDataState.Data` and
-     `RemovedBodyCompositionPartsBitField`, then runs the build walk with `mode = EBCAM_Game (0)`: any already-made
-     attachment whose bit is set in `RemovedBodyCompositionPartsBitField` is recursively torn down (with hit-region
-     unregistration and `PreDestroyBodyComposition`), and any newly eligible attachment is created.
-  3. **Return value (stored back into `ReplicatedState.bNeedToApplyThisState`):**
-     - Returns `false` (clearing `bNeedToApplyThisState`) whenever `SwitchStateBitField != 0` and
-       `BodyComposition.Attachments` is non-empty; otherwise returns `true` (keeping `bNeedToApplyThisState` set when
-       `SwitchStateBitField == 0` or `Attachments` is empty, unless a switch lookup failed on an empty list).
+  - **Switch unpack and application:** walking `BodyComposition.Attachments` in order (tracking switch index `k` up to
+    32 switches and packed bit offset `bit_off` starting at 0), for each `IDT_Switch (9)` attachment whose bit `k` is
+    set in `ReplicatedState.SwitchStateBitField`, native finds the first `IDT_Switch (9)` entry in
+    `InstanceDataState.Data` with `BodyCompositionIndex - 1 == i` (stopping the switch scan with failure if missing),
+    reads the field width from `BitsRequiredForMaxSwitchValue` (falling back to the integer value of `Float` when zero),
+    extracts the `width`-bit unsigned value `val` starting at `bit_off` from `ActiveSwitchValues`, advances `bit_off` by
+    `width`, and resets `val` to `0` when `MaxSwitchValue` is non-zero and `val > MaxSwitchValue`. Whenever `entry.Int`
+    differs from `val`, `SetInstanceDataSwitch` applies `val` across matching named `IDT_Switch` entries where
+    `val <= MaxSwitchValue`:
+    - For zero-transition switches (`template.Float < 1e-8` or `BitsRequiredForMaxSwitchValue == 0`), dependent children
+      are recursively torn down in reverse order (unregistering hit-region behavior providers, calling
+      `IBodyCompositionInstance::PreDestroyBodyComposition`, and running single-entry teardown), `entry.Int` is set to
+      `val`, and the walk creates children for the new switch value.
+    - For timed transitions (`template.Float >= 1e-8` and `BitsRequiredForMaxSwitchValue != 0`), `entry.Float` is set to
+      `template.Float`, dependent children are torn down unless there is a single `PrimitiveComponent` child (in which
+      case matching timers are cleared and a `TickInstanceDataAttachment` timer is installed on `Actor.Timers`), and
+      `entry.Int` is set to `val`.
+  - **Removed-parts walk:** rebuilds the temporary per-attachment record table from live `InstanceDataState.Data` and
+    `RemovedBodyCompositionPartsBitField`, then runs the build walk in `EBCAM_Game (0)` mode — recursively tearing down
+    any already-made attachment marked in `RemovedBodyCompositionPartsBitField` (with hit-region unregistration and
+    `PreDestroyBodyComposition`) and creating any newly eligible attachment.
+  - **Return value (stored back into `ReplicatedState.bNeedToApplyThisState`):** clears `bNeedToApplyThisState` to
+    `false` whenever `SwitchStateBitField` is non-zero and `BodyComposition.Attachments` is non-empty; otherwise leaves
+    it `true` (unless a switch lookup failed on an empty list).
 - **`ParityMode::Off` contract:**
   - Retire `CLIENT_APPLY` (`NotRead`).
   - **Pure reflected state:** when `SwitchStateBitField` has no changed switch values and
     `RemovedBodyCompositionPartsBitField` removes no already-made attachment (or removes/switches only zero-transition
-    pure-state entries), execute the exact switch unpack, `entry.Int` updates, recursive teardown / walk creation, and
-    `bNeedToApplyThisState` update.
-  - **Typed boundary:** timed switch transitions (`template.Float >= 1e-8 && BitsRequiredForMaxSwitchValue != 0`
-    scheduling `TickInstanceDataAttachment`) and `PreDestroyBodyComposition` hooks on non-trivial teardowns refuse with
-    `NotYet::not_ported` (no longer `NotRead`).
+    pure-state entries), preflight all switch/teardown/walk preconditions before mutating and execute the switch unpack,
+    `entry.Int` updates, recursive teardown / walk creation, and `bNeedToApplyThisState` update (marking any
+    mid-sequence failure after the first mutation `after_partial_writes`).
+  - **Typed boundary:** timed switch transitions (`template.Float >= 1e-8` with non-zero
+    `BitsRequiredForMaxSwitchValue`, scheduling `TickInstanceDataAttachment`) and `PreDestroyBodyComposition` hooks on
+    non-trivial teardowns refuse write-free with `NotYet::not_ported` (no longer `NotRead`).
 
 ### 3.3 `MENU_MODES` — `EBodyCompositionApplicationMode` (`mode != 0`)
 
@@ -416,14 +411,14 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
       with zero writes (and `InstanceDataState.Data` already carries `ComponentData.HitRegionDefinition` for
       `HitRegionHelper`)!
     - If `BehaviorProviderDefinition` is non-`None` with non-empty `BehaviorSequences` and `Owner` implements
-      `IBehaviorConsumer` with a live `BehaviorKernel`: initialize the behavior provider on `Owner`'s consumer handle in
-      `BehaviorKernel` (or refuse with `NotYet::not_ported` if consumer-handle provider attachment for hit regions is
-      not yet wired in `ow-behavior`).
+      `IBehaviorConsumer` with a live `BehaviorKernel`: refuse write-free with `NotYet::not_ported` until hit-region
+      consumer-handle provider attachment is wired in `ow-behavior`.
     - If `ComponentData.HitRegionDefinition` (or its `BehaviorProviderDefinition`) is an unloaded store handle during
       write-free preflight: refuse with the existing unloaded-definition refusal (`lazy_template` / unloaded handle)
       rather than `HIT_REGION`.
     - Active gore-manager visual replay is pure visual presentation (absent/empty in headless worlds, so exact no-op;
-      when populated, `NotYet::layer_absent` for the rendering layer or `HeadlessPresentation` if later governed).
+      when active gore records are ever populated, refuse write-free with `NotYet::layer_absent` for the rendering
+      layer).
 
 ### 3.6 `releasing_old` (`Mesh` / `CylinderComponent`) — cross-reference
 
