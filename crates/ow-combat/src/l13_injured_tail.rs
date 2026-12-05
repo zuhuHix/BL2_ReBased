@@ -40,9 +40,7 @@ use ow_behavior::kernel::natives::{Kernel, Owner, owner_of, with_provider};
 use ow_behavior::kernel::PayloadElement;
 use ow_behavior::provider::{BehaviorError, stock_path};
 use ow_core::{DetSet, NotYet, ParityMode};
-use ow_inventory::attach_mesh::particle_activation::{
-    ParticleEngineFlags, run_activate_system, run_set_template,
-};
+use ow_inventory::attach_mesh::particle_activation::{run_activate_system, run_set_template};
 use ow_inventory::attach_mesh::{
     OwnerNoSeeHeadlessPolicy, apply_owner_no_see, bind_engine_owner_no_see, install_owner_no_see_headless_policy,
     plan_owner_no_see,
@@ -1665,7 +1663,8 @@ fn optional_bool_prop_write_plan(
 }
 
 /// `Engine.ParticleSystemComponent.SetTemplate(ParticleSystem NewTemplate)` (`NATIVE_PARTICLE_ACTIVATION.md` §2;
-/// Approved Hub Ruling L14-R4 under `HeadlessPresentation` without `ParticleEngineFlags`, UNVERIFIED).
+/// Approved Hub Ruling L14-R4 under `HeadlessPresentation` in `ParityMode::Off`, independent of
+/// `ParticleEngineFlags`, UNVERIFIED).
 fn psc_set_template_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "ParticleSystemComponent.SetTemplate";
     let me = this(c, WHAT)?;
@@ -1674,7 +1673,7 @@ fn psc_set_template_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(script_err(WHAT, "missing NewTemplate argument"));
     }
     let new_template = opt_arg_obj(c, 0, "NewTemplate", WHAT)?;
-    if has_headless_presentation(c.vm) && c.vm.service::<ParticleEngineFlags>().is_none() {
+    if has_headless_presentation(c.vm) {
         require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
         if let Some(tpl) = new_template
             && is_resident(c.vm, tpl)?
@@ -1715,13 +1714,14 @@ fn psc_set_template_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 /// `Engine.ParticleSystemComponent.ActivateSystem(optional bool bFlagAsJustAttached)` (`NATIVE_PARTICLE_ACTIVATION.md`
-/// §3; Approved Hub Ruling L14-R4 under `HeadlessPresentation` without `ParticleEngineFlags`, UNVERIFIED).
+/// §3; Approved Hub Ruling L14-R4 under `HeadlessPresentation` in `ParityMode::Off`, independent of
+/// `ParticleEngineFlags`, UNVERIFIED).
 fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "ParticleSystemComponent.ActivateSystem";
     let me = this(c, WHAT)?;
     require_is_a(c.vm, me, "Engine.ParticleSystemComponent", WHAT)?;
     let flag_just_attached = opt_arg_bool_or(c, 0, "bFlagAsJustAttached", false, WHAT)?;
-    if has_headless_presentation(c.vm) && c.vm.service::<ParticleEngineFlags>().is_none() {
+    if has_headless_presentation(c.vm) {
         require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
         let mut planned: Vec<(PropId, bool)> = Vec::with_capacity(5);
         for (name, val) in [
