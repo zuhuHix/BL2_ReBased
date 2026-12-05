@@ -14,7 +14,7 @@ room: docs only, no production code edited.
 
 ## Scope and `NotRead` closure summary (`origin/main` `67c36a1af`)
 
-Closes all **14 literal runtime `NotRead` sites** (18 call sites) plus 3 fitted/open verification items across five
+Documents clean-room contracts (docs only; runtime refusals remain until implemented) for all **14 literal runtime `NotRead` sites** (18 call sites) plus 3 fitted/open verification items across five
 modules:
 
 | File (`origin/main` `67c36a1af`) | Literal `NotRead` sites | Resolution summary (all **UNVERIFIED** in game) |
@@ -194,7 +194,7 @@ Step 2 of `Actor.SetCollisionSize` invokes **`Actor.FindTouchingActors`** (the s
        `(dz * dz) < (h1 + h2) * (h1 + h2)` and `(dx * dx + dy * dy) < (r1 + r2) * (r1 + r2)`.
      - For non-cylinder pairs or brushes/volumes/blocking volumes, runs `PointCheck` of the smaller AABB (half-extent
        and center) against the larger component (or volume/encroacher overlap helper).
-   - Restores `(Location, Rotation)` and returns the linked list of `FCheckResult` hits.
+   - Restores `(Location, Rotation)` and returns the linked list of collision hit records.
 3. **Begin touches:** for each hit `(Other, OtherComp, MyComp, HitLoc, HitNormal)` in the list:
    - Skips `Other == this`, any `Other` whose `Base` chain reaches `this`, `Other == WorldInfo`, and any pair where
      `this.IsBlockedBy(Other, OtherComp)` returns true.
@@ -330,7 +330,7 @@ When `Owner != None` passes the static/tick/delete/object-flag predicate above, 
 
 - **`Actor.ForceUpdateComponents(false)`** (263 native `Actor` classes): builds `ActorToWorld` from the actor's
   location, rotation, `DrawScale`, `DrawScale3D`, and `PrePivot` (plus optional root-motion delta), then for every
-  non-`None` component in `Owner.Components` invokes `ActorComponent.UpdateComponent(GWorld.Scene, Owner, ActorToWorld,
+  non-`None` component in `Owner.Components` invokes `ActorComponent.UpdateComponent(WorldScene, Owner, ActorToWorld,
   RootMotionDelta, false)`:
   - Sets transient in-update flag (cleared on exit).
   - If already `bAttached`: if `bNeedsReattach` is set, detaches, clears `Scene` and `Owner`, and falls through to
