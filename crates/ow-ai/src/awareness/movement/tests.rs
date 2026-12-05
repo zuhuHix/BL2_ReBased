@@ -1271,3 +1271,41 @@ fn b_parent_on_a_component_with_a_parent_is_not_yet() {
     let got = r.call(c, "Core.ToyComponent.GetTargetRecordFor", vec![Value::Object(Some(a)), Value::Bool(true)]).unwrap();
     assert_eq!(got, Value::Object(Some(ra)), "through the native, lone");
 }
+
+#[test]
+fn pre_sol_check_call_preflights_stop_sequence_write_free() {
+    use crate::awareness::vm::tests::decl;
+    let mut r = start();
+    let obj_cls = r.vm.space.classes.define("Toy.StopRoot", None, vec![]).unwrap();
+    let o = PropKind::Object { class: obj_cls };
+    let seq_props = vec![
+        decl(&mut r.vm, "ParentSequence", o.clone()),
+        decl(&mut r.vm, "ChildSequence", o.clone()),
+        decl(&mut r.vm, "AttachedRule", o),
+    ];
+    let seq_cls = r.vm.space.classes.define("Toy.UnboundStopSeq", Some(obj_cls), seq_props).unwrap();
+    let stop_f = r
+        .vm
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ow_core::ObjectPath::parse("Toy.UnboundStopSeq.StopSequence").unwrap(),
+                "Toy.UnboundStopSeq.StopSequence",
+            )
+            .with_owner(seq_cls),
+        )
+        .unwrap();
+    // Intentionally leave StopSequence unbound: preflight_stop_sequence's Vm::check_call must reject write-free.
+    r.vm.declare_method(seq_cls, "StopSequence", None, stop_f).unwrap();
+
+    let parent = mk(&mut r.vm, seq_cls, "ParentSeq");
+    let child = mk(&mut r.vm, seq_cls, "ChildSeq");
+    r.set(parent, "ChildSequence", Value::Object(Some(child)));
+    r.set(child, "ParentSequence", Value::Object(Some(parent)));
+
+    let before = r.vm.space.heap.committed_writes();
+    let err = notify_parent_child_finished(&mut r.vm, parent).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    assert_eq!(r.vm.space.heap.committed_writes(), before, "unbound StopSequence must refuse write-free");
+    assert_eq!(r.read(child, "ParentSequence"), Value::Object(Some(parent)));
+    assert_eq!(r.read(parent, "ChildSequence"), Value::Object(Some(child)));
+}

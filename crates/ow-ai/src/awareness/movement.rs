@@ -631,6 +631,7 @@ fn preflight_stop_sequence(vm: &Vm, seq: ObjRef, what: &str) -> Result<(), VmErr
                 format!("{}.StopSequence declares {declared} params, expected 0", path_of(vm, seq)),
             ));
         }
+        vm.check_call(stop_fn, Vec::new())?;
     }
     Ok(())
 }
@@ -925,6 +926,7 @@ fn n_look_at_player(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         format!("{}.OnNewPrimaryUser declares {declared} params, expected 0", path_of(c.vm, pawn)),
                     ));
                 }
+                c.vm.check_call(f, Vec::new())?;
                 new_primary_fn = Some(f);
             }
         }
@@ -1178,6 +1180,7 @@ fn n_check_for_perch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     format!("{}.Evaluate declares {declared} params, expected 1", path_of(c.vm, expr_obj)),
                 ));
             }
+            c.vm.check_call(eval_fn, vec![Value::Object(Some(me))])?;
             Some((expr_obj, eval_fn))
         } else {
             None

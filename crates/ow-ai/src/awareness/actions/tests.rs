@@ -1668,3 +1668,75 @@ fn goto_state_auto_tolerates_missing_core_package_and_propagates_corrupt_core_pa
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pre_sol_check_call_preflights_hold_set_look_at_target_and_activate_event_write_free() {
+    let mut e = env(ParityMode::Off);
+    let vm = &mut e.vm;
+    let w_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let o_core = PropKind::Object { class: e.object };
+    let hold_p = decl(vm, "HoldName", PropKind::Name);
+    let tag_p = decl(vm, "Tag", o_core.clone());
+    declare(vm, w_cls, WILLOW_BASE_KIND[0], vec![hold_p, tag_p], None);
+    Pack.register(vm).unwrap();
+    let vec_fields = vec![
+        decl(vm, "X", PropKind::Float),
+        decl(vm, "Y", PropKind::Float),
+        decl(vm, "Z", PropKind::Float),
+    ];
+    let vec_s = vm
+        .space
+        .classes
+        .define_struct("Core.Object.Vector", None, vec_fields)
+        .unwrap();
+    let (hn, tg) = (decl(vm, "HoldName", PropKind::Name), decl(vm, "Tag", o_core.clone()));
+    let hold_struct = vm.space.classes.define_struct("WillowGame.AIComponent.AIHoldData", None, vec![hn, tg]).unwrap();
+    let pawn_cls = class(
+        vm,
+        "Toy.HoldPreflightPawn",
+        e.object,
+        &[("bHardAttach", PropKind::Bool), ("Base", o_core.clone())],
+    );
+    let base_mind = vm.space.classes.by_path("WillowGame.WillowMind").unwrap();
+    let mind_cls = class(vm, "Toy.HoldPreflightMind", base_mind, &[("MyWillowPawn", o_core.clone())]);
+    let comp_cls = class(
+        vm,
+        "WillowGame.WillowHoldPreflightComp",
+        w_cls,
+        &[
+            ("Owner", o_core.clone()),
+            ("Holds", PropKind::Array(Box::new(PropKind::Struct(hold_struct)))),
+            ("CurrentTarget", o_core.clone()),
+        ],
+    );
+    let p_target = decl(vm, "NewTarget", o_core.clone()).with_flags(PropertyDecl::PARAM);
+    let p_off = decl(vm, "NewOffset", PropKind::Struct(vec_s)).with_flags(PropertyDecl::PARAM);
+    let look_f = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPawn.SetLookAtTarget").unwrap(),
+                "WillowGame.WillowPawn.SetLookAtTarget",
+            )
+            .with_owner(pawn_cls)
+            .with_params(vec![p_target, p_off]),
+        )
+        .unwrap();
+    // Intentionally leave SetLookAtTarget unbound: Vm::check_call must reject BEFORE Holds is mutated.
+    vm.declare_method(pawn_cls, "SetLookAtTarget", None, look_f).unwrap();
+
+    let pawn = make(vm, pawn_cls, "Pawn0");
+    let mind = make(vm, mind_cls, "Mind0");
+    set(vm, mind, "MyWillowPawn", Value::Object(Some(pawn))).unwrap();
+    let comp = make(vm, comp_cls, "Comp0");
+    set(vm, comp, "Owner", Value::Object(Some(mind))).unwrap();
+    let tag = make(vm, e.object, "Tag0");
+    let hold_name = vm.space.names.intern("Cutscene");
+    let hold_f = vm.find_function(WILLOW_BASE_KIND[0]).unwrap();
+
+    let before = vm.space.heap.committed_writes();
+    let err = vm
+        .call(hold_f, Some(comp), vec![Value::Name(hold_name), Value::Object(Some(tag))])
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before, "unbound SetLookAtTarget must refuse before mutating Holds");
+}

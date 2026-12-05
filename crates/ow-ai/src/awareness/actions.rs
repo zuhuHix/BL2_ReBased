@@ -507,11 +507,15 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
     let blackboard_fn = if let (Some(game_obj), Some(_), Some(ai_obj)) = (willow_game, my_blackboard_prop, ai) {
         if let Some(f) = find_loaded_method_ro(vm, game_obj, "GetAIBlackboard")? {
             let alleg_fn = find_loaded_method_ro(vm, ai_obj, "GetAllegiance")?;
+            if let Some(af) = alleg_fn {
+                vm.check_call(af, Vec::new())?;
+            }
             let fallback_alleg = if alleg_fn.is_none() {
                 read_opt_obj(vm, ai_obj, "Allegiance", WHAT)?.and_then(|(_, o)| o)
             } else {
                 None
             };
+            vm.check_call(f, vec![Value::Object(fallback_alleg)])?;
             Some((f, alleg_fn, fallback_alleg))
         } else {
             None
@@ -534,6 +538,9 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
         Some(ai_obj) => find_loaded_method_ro(vm, ai_obj, "GetAIDefinition")?,
         None => None,
     };
+    if let Some(f) = get_aidef_fn {
+        vm.check_call(f, Vec::new())?;
+    }
 
     let template_def_pre = if get_aidef_fn.is_none() {
         if let Some(ai_obj) = ai {
@@ -703,6 +710,7 @@ fn preflight_aidef_for_init(vm: &Vm, template_def: ObjRef, what: &str) -> Result
             if declared != 0 {
                 return Err(bad(what, format!("{}.Init declares {declared} params, expected 0", path_of(vm, arch))));
             }
+            vm.check_call(init_fn, Vec::new())?;
         }
     }
     Ok(())
@@ -1611,6 +1619,12 @@ fn preflight_set_look_at_target(
     if decl.params[1].array_dim != 1 {
         return Err(bad(what, "SetLookAtTarget param 1 (NewOffset) is not scalar"));
     }
+    let zero_vec = vm
+        .space
+        .classes
+        .default_value(&PropKind::Struct(vec_sid))
+        .map_err(ow_object::heap::HeapError::from)?;
+    vm.check_call(func, vec![Value::Object(None), zero_vec])?;
     Ok(Some((pawn, func, vec_sid)))
 }
 
@@ -2036,6 +2050,7 @@ fn n_activate_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 format!("{}.ActivateEvent declares {declared} params, expected 1", path_of(vm, a)),
             ));
         }
+        vm.check_call(f, vec![Value::Name(event_name)])?;
         deliveries.push((a, f));
     }
 
