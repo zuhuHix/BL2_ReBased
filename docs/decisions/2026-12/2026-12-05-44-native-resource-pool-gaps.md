@@ -39,17 +39,24 @@ Record clean-room native behavioural specifications for all 16 behavioural `NotR
    `InitializeAuthoritative` on an authoritative manager maps to `VmError::Script` matching `ow-world/src/pools.rs`.
 3. **`IResourcePoolProvider`, vehicle fallback, and `query_pool`:** across all 9 cooked packages, only `Controller`,
    `GameReplicationInfo`, and `WillowVehicleBase` (`WillowVehicle` owns a manager; `WillowVehicleBase` /
-   `WillowWeaponPawn` return invalid) implement `IResourcePoolProvider`. `ResourcePoolAttributeContextResolver` and
-   `WeaponResourcePoolAttributeContextResolver` handle off-hand selection in the outer `ow-attr` resolvers, load cooked
-   resolver, selected `Resource`, and `Resource.ResourceContextResolver` definitions via `ensure_loaded` outside
-   `ow_attr::eval::load_free` (marking any `NotYet` after a load `after_partial_writes`, and refusing write-free
-   `NotRead` inside `load_free`), while `query_pool` itself stays strictly load-free: it dispatches `Resource.ResourceContextResolver`
-   generically, returns `None` for non-providers, non-creating misses, or full 16-slot managers, refuses `NotRead` on
-   unloaded `DefaultResourcePoolDefinition` handles, and refuses write-free with `LayerAbsent` when entering a mutable
-   manager or pool creation boundary. `Controller.GetResourcePoolForResourceDefinition` (both preflight
-   and runtime sites) falls back to `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only on a
-   controller miss when `Pawn` is an `Engine.Vehicle` implementing `IResourcePoolProvider` (skipping `Pawn` whenever
-   `Controller.ResourcePoolManager` is `None` with `bCreate` false or controller lookup already succeeds).
+   `WillowWeaponPawn` return invalid) implement `IResourcePoolProvider`. `ResourcePoolAttributeContextResolver`
+   (`Resource`) and `WeaponResourcePoolAttributeContextResolver` (`PrimaryHandResource` / `OffHandResource` via
+   `Engine.Weapon.bOffHand`) handle selection in the outer `ow-attr` resolvers, pass `EngineQuery::ResourcePool {
+   resource }` with `source` separately, and load cooked resolver, selected `Resource`, and
+   `Resource.ResourceContextResolver` definitions via `ensure_loaded` outside `ow_attr::eval::load_free` (marking any
+   `NotYet` after a load `after_partial_writes`, and refusing write-free `NotRead` inside `load_free`). Inside
+   `query_pool` (strictly load-free, no `&mut Vm`), read-only owner-resolver paths (`Controller`, `GameReplicationInfo`,
+   `Vehicle`, `Owner`, plus registered read-only Rust resolvers under `load_free`) run without script execution while
+   script/RNG/mutable resolver paths refuse write-free (`LayerAbsent` / `NotPorted`); `query_pool` returns `None` for
+   non-providers, non-creating misses, and full 16-slot managers (explicitly suppressing mutable `CreatePool`'s
+   `"Too many ResourcePools"` debug log), refuses `NotRead` on unloaded `DefaultResourcePoolDefinition` handles, and
+   refuses write-free with `LayerAbsent` when entering a mutable manager or pool creation boundary.
+   `Controller.GetResourcePoolForResourceDefinition` falls back to
+   `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only on a controller miss when `Pawn` is an
+   `Engine.Vehicle` implementing `IResourcePoolProvider` (skipping `Pawn` whenever `Controller.ResourcePoolManager` is
+   `None` with `bCreate` false or controller lookup already succeeds; `controller_pool_preflight(vm, controller,
+   resource)` keeps its 3-argument signature scoped to creation-capable callers and skips `Pawn` when `Resource == None`
+   or controller lookup succeeds).
 4. **`WillowPawn` helpers (`GetExpLevel`, `IsStaggered`, `DropCombatPerch`):** complete 5-class `WillowPawn` census
    (`WillowPlayerPawn.GetExpLevel` reads `WillowPlayerReplicationInfo.ExpLevel` with `DrivenVehicle` fallback or `0`;
    all 3 AI/turret classes read `ExpLevel`; `WillowPawn`/`WillowPlayerPawn.IsStaggered` return `false` without

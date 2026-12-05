@@ -86,8 +86,10 @@ new `CurrentValue`) invoke the **exact same virtual post-stamp hook** on `self` 
   - `ResetIdleTimer` and `SetCurrentValue` share one **post-stamp shield-primed hook** (distinct from
     `ResetIdleTimer`'s own idle-timestamp write; do **not** point `SetCurrentValue` at `ResetIdleTimerOff` directly,
     since `ResetIdleTimerOff` writes the idle timestamp itself):
-    - Each caller owns its own timestamp/value writes (`ResetIdleTimer` writes the idle timestamp; `SetCurrentValue`
-      clamps and writes `CurrentValue` and `LastUpdateTime`), then dispatches the shared post-stamp hook.
+    - Each caller owns its own guards and timestamp/value writes (`ResetIdleTimer` writes `PoolIdleDelayStartTime`;
+      `SetCurrentValue` remains gated on `bIsAuthoritative` — returning with zero writes and skipping the hook when
+      `bIsAuthoritative` is false — and when authoritative clamps and writes `CurrentValue`, optional `RateRemainder`,
+      and `PoolIdleDelayStartTime`), then dispatches the shared post-stamp hook.
     - For `ResourcePool`, `HealthResourcePool`, `AmmoResourcePool`, and `ExperienceResourcePool` (or script-only
       descendants): no-op.
     - For `ShieldResourcePool` (or script-only descendants): the shared hook updates `WillowShield.bPrimed` from
@@ -264,20 +266,26 @@ Plain `Engine.Vehicle` and `Engine.SVehicle` do **not** implement `IResourcePool
 
 ### 3.2 `ResourcePoolAttributeContextResolver` and `WeaponResourcePoolAttributeContextResolver` (`query_pool`, `UNVERIFIED` in game)
 
-- **Observable native behavior:** `ResourcePoolAttributeContextResolver.ResolveContext(ContextObject)` selects
-  `this.ResourceDefinition` (while its subclass `WeaponResourcePoolAttributeContextResolver` selects
-  `this.OffHandResourceDefinition` when `ContextObject` is a `WillowGame.WillowWeapon` with `bIsOffHand` set, and
-  `this.ResourceDefinition` otherwise). When the selected `Resource` and `Resource.ResourceContextResolver` are both
-  present, it dispatches `Resource.ResourceContextResolver.ResolveContext(ContextObject)` generically across any
-  `AttributeContextResolver` subclass. If the resolved `Owner` is absent or does not implement `IResourcePoolProvider`
-  (outside the three class trees in §3.1), it returns `None` cleanly. Otherwise it invokes
+- **Observable native behavior:** `ResourcePoolAttributeContextResolver.ResolveContext(ContextObject)` selects its
+  cooked reflected `Resource` property (a `ResourceDefinition` object reference), while its subclass
+  `WeaponResourcePoolAttributeContextResolver` inspects `ContextObject` as an `Engine.Weapon` and selects its cooked
+  reflected `OffHandResource` property when `Engine.Weapon.bOffHand` is nonzero (or `true` in a synthetic bool
+  declaration) and `PrimaryHandResource` otherwise (both `ResourceDefinition` object references). When the selected
+  `Resource` and `Resource.ResourceContextResolver` are both present, it dispatches
+  `Resource.ResourceContextResolver.ResolveContext(ContextObject)` generically across any `AttributeContextResolver`
+  subclass. If the resolved `Owner` is absent or does not implement `IResourcePoolProvider` (outside the three class
+  trees in §3.1), it returns `None` cleanly. Otherwise it invokes
   `Owner.GetResourcePoolForResourceDefinition(Resource, bCreate = true)` and returns the resulting `ResourcePool`
   (`PoolRef.Data`) whenever `PoolRef.PoolManager` is present, else `None`.
 - **ParityMode::Off contract (outer `ow-attr` resolvers and `crates/ow-world/src/pools.rs` `query_pool`, lines 1306 and
   1318):**
-  - **Outer `ow-attr` resolvers (`ResourcePoolAttributeContextResolver` and `WeaponResourcePoolAttributeContextResolver`):**
-    - Perform `OffHandResourceDefinition` vs `ResourceDefinition` selection (checking `ContextObject` as a
-      `WillowWeapon` with `bIsOffHand` set for `WeaponResourcePoolAttributeContextResolver`).
+  - **Outer `ow-attr` resolvers (`crates/ow-attr/src/context_resolvers/pools.rs` —
+    `ResourcePoolAttributeContextResolver` and `WeaponResourcePoolAttributeContextResolver`):**
+    - Read the cooked reflected fields: `Resource` on `ResourcePoolAttributeContextResolver`; on
+      `WeaponResourcePoolAttributeContextResolver`, read `Engine.Weapon.bOffHand` (byte nonzero or bool true) on the
+      weapon source and select `OffHandResource` vs `PrimaryHandResource` on the resolver.
+    - Pass only the selected `resource: ObjRef` inside `EngineQuery::ResourcePool { resource }`, with `source: ObjRef`
+      passed as the separate argument to `AttrWorld::engine_query(EngineQuery::ResourcePool { resource }, source)`.
     - During normal attribute evaluation (outside an `ow_attr::eval::load_free` scope), load cooked resolver,
       selected `Resource`, and `Resource.ResourceContextResolver` definitions via `ensure_loaded` (matching every other
       `ow-attr` context resolver) and track whether any `DefStore` load occurred before calling
@@ -287,28 +295,46 @@ Plain `Engine.Vehicle` and `Engine.SVehicle` do **not** implement `IResourcePool
     - Inside an `ow_attr::eval::load_free` scope, `ensure_loaded` refuses unloaded resolver, `Resource`, or
       `Resource.ResourceContextResolver` handles write-free with typed `NotRead` and zero loads.
   - **Inner `query_pool` (`crates/ow-world/src/pools.rs`, lines 1306 and 1318):**
-    - Receives the already-selected `Resource`, inspects already-resident objects on `&ObjectSpace` without calling
+    - Receives `EngineQuery::ResourcePool { resource }` together with the separate `source: ObjRef` and `WorldParts`
+      (no `&mut Vm`), and inspects already-resident objects on `&ObjectSpace` without calling
       `WorldParts.defs.ensure_loaded` (refusing write-free with typed `NotRead` whenever any object read on the path —
       `Resource`, `Resource.ResourceContextResolver`, `Owner`, `ResourcePoolManager`, driven `WillowVehicle` / its
-      manager, or `Resource.DefaultResourcePoolDefinition` — is unloaded), and dispatches
-      `Resource.ResourceContextResolver` through `ow-attr`'s read-only context-resolver dispatch (lifting line 1306).
+      manager, or `Resource.DefaultResourcePoolDefinition` — is unloaded).
+    - **Read-only `Resource.ResourceContextResolver` dispatch (lifting line 1306; reconciling `ContextResolver::resolve`
+      taking `&mut EvalCx<'_>`):**
+      - Direct read-only property-hop paths run without script execution for the engine owner resolvers
+        (`ControllerAttributeContextResolver` via `controller_of`, `GameReplicationInfoAttributeContextResolver` via
+        `Actor.WorldInfo.GRI` / world GRI, `VehicleAttributeContextResolver` via `Vehicle(source)` or
+        `Vehicle(Controller(source).Pawn)`, and `OwnerAttributeContextResolver` via `Actor(source).Owner`).
+      - Any other registered Rust `ContextResolver` is dispatched through `AttributeSystem::context_resolver` with a
+        read-only `AttrWorld` adapter inside `ow_attr::eval::load_free` (handling resident property reads and supported
+        read-only queries `PlayerController` / `GameReplicationInfo`).
+      - Any resolver path that requires UnrealScript execution (`call_script`), RNG, or an unsupported/mutable engine
+        query cannot run inside read-only `query_pool` and refuses write-free at that boundary with typed
+        `LayerAbsent` / `NotPorted` (zero heap or store writes); any unloaded handle encountered under `load_free`
+        refuses write-free with typed `NotRead`.
     - **Fields read per path:** on `Resource`, read `ResourceContextResolver` (and, on a lookup miss with a free-slot
       authoritative manager, `DefaultResourcePoolDefinition`); on a provider `Owner` (`Controller`,
       `GameReplicationInfo`, or `WillowVehicle`), read `ResourcePoolManager` (plus `Owner.Role` only on a miss when
       `ResourcePoolManager` is `None`; plus `Controller.Pawn` and, when `Pawn` is a `WillowVehicle`,
       `Pawn.ResourcePoolManager` on a controller-manager miss); on an existing `ResourcePoolManager`, query `PoolMaps`
       (and read `Manager.Role` and slot occupancy only on a miss).
-    - **Read-only creation boundary (defined strictly by whether a mutable operation would have to be entered):**
+    - **Read-only creation boundary (defined strictly by whether a mutable heap/world operation would have to be
+      entered):**
       - Return the live `ResourcePool` when found on the provider's `ResourcePoolManager` (or via `Controller`'s
         read-only driven-`WillowVehicle` fallback from §3.3).
       - Return **`None`** cleanly (zero writes, no refusal) when `Resource` is `None`, `Resource.ResourceContextResolver`
         is `None`, `Owner` is `None`, not an `IResourcePoolProvider`, or a non-`WillowVehicle` `WillowVehicleBase`
-        (such as `WillowWeaponPawn`, lifting line 1318), OR on a lookup miss when native would perform no mutation:
+        (such as `WillowWeaponPawn`, lifting line 1318), OR on a lookup miss when native would perform no pool/slot
+        mutation:
         - `ResourcePoolManager` is `None` and `ensure_manager` cannot spawn a manager (`Owner.Role != ROLE_Authority` or
           no world exists);
         - `ResourcePoolManager` exists with `Role != ROLE_Authority`;
         - `ResourcePoolManager` exists with `Role == ROLE_Authority` and is **full** (all 16 slots occupied, so
-          `CreatePool(..., false)` finds no free slot and performs no mutation);
+          `CreatePool(..., false)` cannot allocate a slot or modify any heap state; note that while mutable
+          `CreatePool` emits the `"Too many ResourcePools"` debug log to `vm.log` per `NATIVE_COMBAT_GROUNDWORK.md:115`
+          and `crates/ow-world/src/pools.rs:1019`, read-only `query_pool` has no `vm.log` handle and **explicitly
+          suppresses that debug-log side effect**, returning `None` cleanly with zero writes and zero log entries);
         - `ResourcePoolManager` exists with `Role == ROLE_Authority` and a free slot, and
           `Resource.DefaultResourcePoolDefinition` is `None`.
       - Refuse write-free with typed **`NotRead`** when `ResourcePoolManager` exists with `Role == ROLE_Authority` and
@@ -337,18 +363,19 @@ Plain `Engine.Vehicle` and `Engine.SVehicle` do **not** implement `IResourcePool
   `CreatePool(out this.ResourcePoolManager, this, Resource.DefaultResourcePoolDefinition, false)` and returns the
   result; otherwise it returns invalid.
 - **ParityMode::Off contract (distinguishing both sites in `crates/ow-world/src/pools.rs`):**
-  - **Site 1 — `controller_pool_preflight` (line 1656, write-free read-only preflight helper on `&Vm`):** mirror
-    runtime early exits without spawning or loading:
-    - When `Resource` is `None`, or when `bCreate` is false and `controller.ResourcePoolManager` is `None`, return
-      immediately without reading `controller.Pawn` or any vehicle manager.
+  - **Site 1 — `controller_pool_preflight(vm, controller, resource)` (line 1643 / 1656, write-free read-only preflight
+    helper on `&Vm`):** keeps its existing 3-argument signature without a `bCreate` parameter (scoped to the
+    creation-capable lookup path, e.g. `UpdateAmmoCounts`):
+    - When `Resource` is `None`, return immediately without reading `controller.ResourcePoolManager` or
+      `controller.Pawn`.
     - When `controller.ResourcePoolManager` is present, check `PoolMaps` (`existing_pool`, refusing `LayerAbsent` if
       `PoolMaps` is absent); **if controller lookup already finds the pool, return immediately without reading
       `controller.Pawn` or any vehicle manager.**
-    - Only on a controller miss (when `ResourcePoolManager` is present and misses, or `bCreate` is true with no
-      controller manager): read `controller.Pawn`. If `Pawn` is a `WillowVehicle` subclass (skipping plain `Vehicle`,
-      `SVehicle`, `WillowVehicleBase`, `WillowWeaponPawn`, and non-vehicle pawns with zero vehicle-manager reads),
-      require `Pawn` resident (load-free `NotRead` if unloaded), read `Pawn.ResourcePoolManager`, and if non-`None`
-      require it resident and verify `PoolMaps` availability — without spawning a manager or loading definitions.
+    - On a controller miss (either `controller.ResourcePoolManager` is present and misses, or `ResourcePoolManager` is
+      `None`): read `controller.Pawn`. If `Pawn` is a `WillowVehicle` subclass (skipping plain `Vehicle`, `SVehicle`,
+      `WillowVehicleBase`, `WillowWeaponPawn`, and non-vehicle pawns with zero vehicle-manager reads), require `Pawn`
+      resident (load-free `NotRead` if unloaded), read `Pawn.ResourcePoolManager`, and if non-`None` require it
+      resident and verify `PoolMaps` availability — without spawning a manager or loading definitions.
   - **Site 2 — `controller_pool` (line 1700, runtime dispatch on `&mut Vm`):** remove `VEHICLE_POOL_LOOKUP` `NotRead`.
     Check `Resource == None` and `ResourcePoolManager == None` with `bCreate` false first (returning invalid without
     reading `Pawn` or vehicle manager). Ensure `controller.ResourcePoolManager` via `ensure_manager` when `bCreate` is
@@ -430,7 +457,9 @@ Across all 9 cooked packages, `WillowGame.WillowAIPawn` has exactly 3 classes (`
 1. **`ResourcePool` post-stamp hook (`ResetIdleTimer` and `SetCurrentValue`):**
    - `AmmoResourcePool` and `ExperienceResourcePool`: both `ResetIdleTimer` and `SetCurrentValue` succeed as no-ops
      with zero `NotRead` refusals.
-   - `ShieldResourcePool`: `SetCurrentValue` writes `CurrentValue` / `LastUpdateTime` (without double-writing via
+   - `ShieldResourcePool`: `SetCurrentValue` preserves the `bIsAuthoritative` gate (when `bIsAuthoritative == false`,
+     returns with zero writes and does not invoke the hook); when `bIsAuthoritative == true`, writes `CurrentValue` and
+     `PoolIdleDelayStartTime` (and `RateRemainder` on integer-only pools, without double-writing via
      `ResetIdleTimerOff`) and invokes the shared shield-primed hook using the prospective clamped value during
      preflight (vs stored value for `ResetIdleTimer`), updating `WillowShield.bPrimed` and firing
      `WillowShield.ShieldPrimedStateChanged` when `bPrimed` changes (not `OnShieldDepleted`), while preserving clean
@@ -476,22 +505,29 @@ Across all 9 cooked packages, `WillowGame.WillowAIPawn` has exactly 3 classes (`
      (or creates on `Controller.ResourcePoolManager` when `bCreate = true`).
    - Same call when `Controller.ResourcePoolManager == None` and `bCreate == false`, even if `Pawn` is a
      `WillowVehicle` holding `Res`: returns invalid immediately without inspecting the vehicle (and
-     `controller_pool_preflight` skips `Pawn` / vehicle-manager reads whenever `Resource == None`, `mgr == None` with
-     `bCreate == false`, or controller lookup already succeeds).
+     `controller_pool_preflight(vm, controller, resource)` — which keeps its 3-argument signature scoped to
+     creation-capable callers — skips `Pawn` / vehicle-manager reads whenever `Resource == None` or controller lookup
+     already succeeds).
    - **Full outer `ow-attr` resolver entry points (`ResourcePoolAttributeContextResolver` and
      `WeaponResourcePoolAttributeContextResolver`):**
+     - Synthetic fixtures must declare the exact cooked fields: `Resource` on `ResourcePoolAttributeContextResolver`,
+       `PrimaryHandResource` and `OffHandResource` on `WeaponResourcePoolAttributeContextResolver`, and `bOffHand`
+       (byte or bool) on `Engine.Weapon`.
      - Non-`ControllerAttributeContextResolver` resolving to a `GameReplicationInfo` or `WillowVehicle` with a pool
-       returns that pool; `WeaponResourcePoolAttributeContextResolver` on an off-hand `WillowWeapon` (`bIsOffHand ==
-       true`) selects `OffHandResourceDefinition` rather than `ResourceDefinition`.
+       returns that pool; `WeaponResourcePoolAttributeContextResolver` on an off-hand `Engine.Weapon` (`bOffHand`
+       nonzero / `true`) selects `OffHandResource` rather than `PrimaryHandResource`.
      - Resolving to a non-`IResourcePoolProvider` actor (e.g. a `WillowPawn` or `WillowWeapon`) or a
        `WillowWeaponPawn` returns `None` (no `NotRead`).
      - **Read-only creation boundary, `load_free` vs normal evaluation, and `after_partial_writes`:**
        - With resident resolver and `Resource`, an authoritative provider missing the pool with a free slot and resident
          `DefaultResourcePoolDefinition != None` (or `ResourcePoolManager == None` on an authoritative provider in a
          live world) refuses write-free with typed `LayerAbsent` (asserting zero heap/store writes and no
-         `after_partial_writes` mark); a **full 16-slot authoritative manager**, `DefaultResourcePoolDefinition == None`
-         on an existing manager, or a non-authoritative manager returns `None` cleanly with zero writes; an **unloaded
-         `DefaultResourcePoolDefinition` handle** refuses write-free with typed `NotRead`.
+         `after_partial_writes` mark); a **full 16-slot authoritative manager** (explicitly suppressing mutable
+         `CreatePool`'s `"Too many ResourcePools"` debug log in read-only `query_pool`),
+         `DefaultResourcePoolDefinition == None` on an existing manager, or a non-authoritative manager returns `None`
+         cleanly with zero writes and zero log entries; an **unloaded `DefaultResourcePoolDefinition` handle** refuses
+         write-free with typed `NotRead`; a resolver path requiring script execution (`call_script`) or RNG refuses
+         write-free with typed `LayerAbsent` / `NotPorted`.
        - Inside an `ow_attr::eval::load_free` scope, an unloaded resolver, `Resource`, or
          `Resource.ResourceContextResolver` handle refuses write-free with typed `NotRead`, zero loads, and no
          `after_partial_writes` mark.
