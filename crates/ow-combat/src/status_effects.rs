@@ -2009,7 +2009,6 @@ fn validate_active_struct_schema(vm: &Vm, sid: StructId, what: &str) -> Result<(
         ("DamageCauser", "obj_or_iface"),
         ("DamageSource", "class"),
         ("bIsInfiniteDuration", "bool"),
-        ("bCanSpread", "bool"),
         ("SpreadTimeInterval", "float"),
         ("AccumulatedSpreadTime", "float"),
     ] {
@@ -2053,11 +2052,12 @@ fn parse_active_entry(
     }
 
     let (_, status_def) = struct_obj(vm, entry, "StatusEffectDefinition", what)?;
-    let (status_type, does_dot, damage_type_def, on_duration_end) = if let Some(def) = status_def {
+    let (status_type, does_dot, can_spread, damage_type_def, on_duration_end) = if let Some(def) = status_def {
         resident(vm, def)?;
         let (_, ty_raw) = read_byte(vm, def, "StatusEffectType", what)?;
         let ty = validate_status_effect_type(ty_raw, what)?;
         let (_, dot) = read_bool(vm, def, "bDoesDamageOverTime", what)?;
+        let (_, spread) = read_bool(vm, def, "bCanSpread", what)?;
         let (_, dt) = read_obj(vm, def, "DamageTypeDefinition", what)?;
         if let Some(d) = dt {
             resident(vm, d)?;
@@ -2066,9 +2066,9 @@ fn parse_active_entry(
         for b in end_objs.into_iter().flatten() {
             resident(vm, b)?;
         }
-        (Some(ty), dot, dt, Some(end_val))
+        (Some(ty), dot, spread, dt, Some(end_val))
     } else {
-        (None, false, None, None)
+        (None, false, false, None, None)
     };
 
     let (_, hit_region) = struct_obj(vm, entry, "HitRegion", what)?;
@@ -2097,7 +2097,6 @@ fn parse_active_entry(
         }
     };
     let (_, is_infinite) = struct_bool(vm, entry, "bIsInfiniteDuration", what)?;
-    let (_, can_spread) = struct_bool(vm, entry, "bCanSpread", what)?;
     let (_, spread_interval) = struct_float(vm, entry, "SpreadTimeInterval", what)?;
     let _ = struct_float(vm, entry, "AccumulatedSpreadTime", what)?;
 

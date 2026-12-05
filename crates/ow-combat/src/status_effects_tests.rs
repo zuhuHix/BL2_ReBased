@@ -292,7 +292,6 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
         decl(&mut vm, "DamageSource", cls_kind.clone()),
         decl(&mut vm, "HitInfo", PropKind::Struct(hit_info_sid)),
         decl(&mut vm, "bIsInfiniteDuration", PropKind::Bool),
-        decl(&mut vm, "bCanSpread", PropKind::Bool),
         decl(&mut vm, "SpreadTimeInterval", PropKind::Float),
         decl(&mut vm, "AccumulatedSpreadTime", PropKind::Float),
         decl(&mut vm, "OwnerComponent", o.clone()),
@@ -374,6 +373,7 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
     let def_props = vec![
         decl(&mut vm, "StatusEffectType", byte.clone()),
         decl(&mut vm, "bDoesDamageOverTime", PropKind::Bool),
+        decl(&mut vm, "bCanSpread", PropKind::Bool),
         decl(&mut vm, "DamageTypeDefinition", o.clone()),
         decl(
             &mut vm,
@@ -860,7 +860,7 @@ fn make_ase(
     set_struct_field(&mut v, 5, Value::Float(dps), "test").unwrap();
     set_struct_field(&mut v, 6, Value::Object(instigator), "test").unwrap();
     set_struct_field(&mut v, 8, Value::Class(Some(x.dmg_src_status)), "test").unwrap();
-    set_struct_field(&mut v, 14, Value::Object(Some(comp)), "test").unwrap();
+    set_struct_field(&mut v, 13, Value::Object(Some(comp)), "test").unwrap();
     v
 }
 
@@ -1181,15 +1181,16 @@ fn refusals_on_cold_objects_static_arrays_and_non_finite_floats_leave_zero_side_
     let ongoing = alloc_ongoing_zeros(&x.vm, x.ongoing_sid);
     set(&mut x.vm, comp, "OngoingEffects", ongoing).unwrap();
 
-    // 3f. Active spreading (`bCanSpread && SpreadTimeInterval > 0.0001`) -> NotRead before any write.
+    // 3f. Active spreading (`StatusEffectDefinition.bCanSpread && SpreadTimeInterval > 0.0001`) -> NotRead before any write.
     let mut spread_entry = make_ase(&x, comp, Some(ignite), Some(reg), 5.0, 0.0, 0.0, 10.0, None);
-    set_struct_field(&mut spread_entry, 11, Value::Bool(true), "test").unwrap();
-    set_struct_field(&mut spread_entry, 12, Value::Float(1.0), "test").unwrap();
+    set(&mut x.vm, ignite, "bCanSpread", Value::Bool(true)).unwrap();
+    set_struct_field(&mut spread_entry, 11, Value::Float(1.0), "test").unwrap();
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![spread_entry])).unwrap();
     let m5 = marks_all(&x.vm);
     let err_spread = tick_status_effects(&mut x.vm, comp, 0.1).unwrap_err();
     assert!(matches!(err_spread, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_spread:?}");
     assert_eq!(marks_all(&x.vm), m5);
+    set(&mut x.vm, ignite, "bCanSpread", Value::Bool(false)).unwrap();
 
     // 3g. Non-empty ActiveEmitters on expiring entry -> NotRead before any write.
     let exp_entry = make_ase(&x, comp, Some(ignite), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
@@ -2064,7 +2065,6 @@ fn dot_preflight_and_cleanup_restore_can_apply_and_release_pipeline_on_every_exi
         decl(&mut vm_no_pkg, "DamageCauser", o.clone()),
         decl(&mut vm_no_pkg, "DamageSource", cls_k),
         decl(&mut vm_no_pkg, "bIsInfiniteDuration", PropKind::Bool),
-        decl(&mut vm_no_pkg, "bCanSpread", PropKind::Bool),
         decl(&mut vm_no_pkg, "SpreadTimeInterval", PropKind::Float),
         decl(&mut vm_no_pkg, "AccumulatedSpreadTime", PropKind::Float),
     ];
@@ -2088,6 +2088,7 @@ fn dot_preflight_and_cleanup_restore_can_apply_and_release_pipeline_on_every_exi
     let def_props = vec![
         decl(&mut vm_no_pkg, "StatusEffectType", byte),
         decl(&mut vm_no_pkg, "bDoesDamageOverTime", PropKind::Bool),
+        decl(&mut vm_no_pkg, "bCanSpread", PropKind::Bool),
         decl(&mut vm_no_pkg, "DamageTypeDefinition", o.clone()),
         decl(&mut vm_no_pkg, "OnDurationEnd", PropKind::Array(Box::new(o.clone()))),
     ];
@@ -2208,7 +2209,6 @@ fn expiration_preflight_refuses_matching_skill_event_41_write_free() {
         decl(&mut vm, "DamageCauser", o.clone()),
         decl(&mut vm, "DamageSource", cls_k),
         decl(&mut vm, "bIsInfiniteDuration", PropKind::Bool),
-        decl(&mut vm, "bCanSpread", PropKind::Bool),
         decl(&mut vm, "SpreadTimeInterval", PropKind::Float),
         decl(&mut vm, "AccumulatedSpreadTime", PropKind::Float),
     ];
@@ -2232,6 +2232,7 @@ fn expiration_preflight_refuses_matching_skill_event_41_write_free() {
     let def_p = vec![
         decl(&mut vm, "StatusEffectType", byte),
         decl(&mut vm, "bDoesDamageOverTime", PropKind::Bool),
+        decl(&mut vm, "bCanSpread", PropKind::Bool),
         decl(&mut vm, "DamageTypeDefinition", o.clone()),
         decl(&mut vm, "OnDurationEnd", PropKind::Array(Box::new(o.clone()))),
     ];
@@ -2848,7 +2849,7 @@ fn strict_cooked_schema_ancestry_owner_component_and_seven_slot_bounds() {
     let def = make_def(&mut x, "DefIgnite", 1, false, None, &[(1, 100.0)], 1.0);
     let ase_wrong_owner = make_ase(&x, comp_b, Some(def), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
     let mut ase_none_owner = make_ase(&x, comp_a, Some(def), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
-    set_struct_field(&mut ase_none_owner, 14, Value::Object(None), "test").unwrap();
+    set_struct_field(&mut ase_none_owner, 13, Value::Object(None), "test").unwrap();
 
     for bad_entry in [ase_wrong_owner, ase_none_owner] {
         set(&mut x.vm, comp_a, "ActiveStatusEffects", Value::array(vec![bad_entry])).unwrap();
@@ -3005,4 +3006,18 @@ fn tick_invokes_preexisting_update_audio_with_headless_presentation_off() {
     tick_status_effects(&mut x.vm, comp, 0.1).unwrap();
     assert_eq!(*audio_calls.borrow(), 1, "Tick must invoke pre-existing UpdateAudio binding");
     assert_eq!(get(&mut x.vm, comp, "bUpdateAudio").unwrap(), Some(Value::Bool(false)));
+}
+
+#[test]
+fn hit_pack_off_registration_has_zero_native_shadows() {
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    vm.audit_native_shadows();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    let shadows = vm.native_shadows();
+    assert!(shadows.is_empty(), "expected zero native shadows, got {shadows:?}");
 }
