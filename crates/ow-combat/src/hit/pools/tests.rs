@@ -298,12 +298,12 @@ fn reset_stamps_only_the_timer_for_every_recorded_empty_hook() {
 }
 
 #[test]
-fn shield_and_unknown_hooks_refuse_after_the_stamp_without_other_pool_mutations() {
+fn non_shield_subclasses_stamp_and_no_op_without_other_pool_mutations() {
     run(|| {
         let mut x = Fx::new(ParityMode::Off);
         x.time(21.5);
-        // The Engine decoy `AmmoResourcePool` refuses: only the installed package's identity is recorded.
-        // The shield's hook has its rule now (lane IMPL-MAYA9-NATIVES): `shield_hook_tests`.
+        // NATIVE_RESOURCE_POOL_GAPS.md section 1.1: complete 5-class census; every non-ShieldResourcePool subclass
+        // has an empty no-op hook, so ResetIdleTimer stamps PoolIdleDelayStartTime and leaves all other fields intact.
         for class in [
             "UnrecordedPool",
             "WillowGame.FurtherPool",
@@ -321,13 +321,7 @@ fn shield_and_unknown_hooks_refuse_after_the_stamp_without_other_pool_mutations(
                 Value::Bool(true),
             );
             let before = x.snapshot(pool);
-            let err = x
-                .call("ResourcePool.ResetIdleTimer", pool, vec![])
-                .unwrap_err();
-            // Typed: the note leaves these hooks unread, so the kind is NotRead (review r1 of #482).
-            let VmError::NotYet(n) = &err else { panic!("a NotYet: {err}") };
-            assert_eq!(n.missing, ow_core::Missing::NotRead, "{err}");
-            assert_eq!(n.record, RECORD, "{err}");
+            x.call("ResourcePool.ResetIdleTimer", pool, vec![]).unwrap();
             assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), Value::Float(21.5));
             assert_eq!(x.snapshot(pool), before);
         }
@@ -644,7 +638,7 @@ mod shield_hook_tests {
     }
 
     #[test]
-    fn a_shield_without_a_definition_is_refused_before_the_stamp() {
+    fn a_shield_without_a_definition_is_a_script_error_before_the_stamp() {
         run(|| {
             let mut x = Fx::new(ParityMode::Off);
             x.time(5.0);
@@ -652,10 +646,331 @@ mod shield_hook_tests {
             x.set(shield, "ShieldDef", Value::Object(None));
             let before = x.value(pool, "PoolIdleDelayStartTime");
             let err = x.call("ResourcePool.ResetIdleTimer", pool, vec![]).unwrap_err();
-            let VmError::NotYet(n) = &err else { panic!("{err}") };
-            assert_eq!((n.missing.clone(), &*n.what), (ow_core::Missing::NotRead, SHIELD_NO_DEFINITION));
+            let VmError::Script { message, .. } = &err else { panic!("expected VmError::Script, got {err}") };
+            assert!(message.contains(SHIELD_NO_DEFINITION), "{message}");
             assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), before, "no stamp");
         });
+    }
+
+    #[test]
+    fn shield_set_current_value_updates_primed_state_and_notifies_script() {
+        run(|| {
+            let mut x = Fx::new(ParityMode::Off);
+            x.time(6.0);
+            let (pool, shield) = shield_pool(&mut x, 4, false);
+            let obj_c = x.vm().find_class("Engine.Object").unwrap();
+            let res_prop = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Resource"),
+                ow_object::layout::PropKind::Object { class: obj_c },
+            );
+            let def_c = x.vm().space.classes.define("Test.PoolDef", Some(obj_c), vec![res_prop]).unwrap();
+            let pdef = x.vm().space.alloc(def_c, "PDef", None, ow_object::heap::Origin::Runtime).unwrap();
+            x.set(pool, "Definition", Value::Object(Some(pdef)));
+            let n = events(&mut x);
+            x.set(pool, "bIsAuthoritative", Value::Bool(true));
+            x.set(pool, "MinValue", Value::Float(0.0));
+            x.set(pool, "MaxValue", Value::Float(100.0));
+            x.set(pool, "CurrentValue", Value::Float(50.0));
+            // SetCurrentValue to 100.0 (full) -> mechanism 4 (Full) primes the shield and fires ShieldPrimedStateChanged.
+            ow_world::pools::set_current(x.vm(), pool, 100.0).unwrap();
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(100.0));
+            assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), Value::Float(6.0));
+            assert_eq!(x.value(shield, "bPrimed"), Value::Bool(true));
+            assert_eq!(*n.borrow(), 1);
+            // Missing ShieldDef refuses via ShieldHookPreflightOff BEFORE writing CurrentValue.
+            x.set(shield, "ShieldDef", Value::Object(None));
+            let err = ow_world::pools::set_current(x.vm(), pool, 25.0).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "{err}");
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(100.0), "preflight refused before write");
+        });
+    }
+
+    #[test]
+    fn shield_preflight_preserves_early_exits_and_uses_prospective_vs_stored_value() {
+        run(|| {
+            // 1. Prospective clamped value for SetCurrentValue vs stored value for ResetIdleTimer:
+            //    Mechanism 3 (c <= min): CurrentValue = 50, Min = 0, Max = 100, bPrimed = false.
+            //    Leave WillowShield.ShieldPrimedStateChanged unbound (class code loaded) so preflight fails ONLY when
+            //    bPrimed would change!
+            let mut x = Fx::new(ParityMode::Off);
+            x.time(8.0);
+            let (pool, _shield) = shield_pool(&mut x, 3, false);
+            let _ = x.vm().find_function("WillowGame.WillowShield.ShieldPrimedStateChanged").unwrap();
+            let obj_c = x.vm().find_class("Engine.Object").unwrap();
+            let res_prop = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Resource"),
+                ow_object::layout::PropKind::Object { class: obj_c },
+            );
+            let def_c = x.vm().space.classes.define("Test.PoolDef2", Some(obj_c), vec![res_prop]).unwrap();
+            let pdef = x.vm().space.alloc(def_c, "PDef2", None, ow_object::heap::Origin::Runtime).unwrap();
+            x.set(pool, "Definition", Value::Object(Some(pdef)));
+            x.set(pool, "bIsAuthoritative", Value::Bool(true));
+            x.set(pool, "MinValue", Value::Float(0.0));
+            x.set(pool, "MaxValue", Value::Float(100.0));
+            x.set(pool, "CurrentValue", Value::Float(50.0));
+            let provider = match x.value(pool, "AssociatedProvider") {
+                Value::Object(Some(o)) => o,
+                other => panic!("expected provider, got {other:?}"),
+            };
+            let pawn = match x.value(provider, "Pawn") {
+                Value::Object(Some(o)) => o,
+                other => panic!("expected pawn, got {other:?}"),
+            };
+
+            // ResetIdleTimer uses stored CurrentValue (50 > 0) -> bPrimed stays false -> succeeds cleanly.
+            x.call("ResourcePool.ResetIdleTimer", pool, vec![]).unwrap();
+            assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), Value::Float(8.0));
+
+            // SetCurrentValue(40.0) uses prospective clamped 40.0 (> 0) -> bPrimed stays false -> succeeds cleanly.
+            ow_world::pools::set_current(x.vm(), pool, 40.0).unwrap();
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(40.0));
+
+            // SetCurrentValue(-10.0) clamps to prospective 0.0 (<= 0) -> bPrimed would change false -> true -> preflight
+            // detects unbound ShieldPrimedStateChanged and refuses write-free BEFORE writing CurrentValue!
+            let writes_before = x.vm().space.heap.committed_writes();
+            let err = ow_world::pools::set_current(x.vm(), pool, -10.0).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotPorted),
+                "expected write-free NotPorted preflight on prospective prime change, got {err:?}"
+            );
+            assert_eq!(x.vm().space.heap.committed_writes(), writes_before);
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(40.0));
+
+            // 2. Clean no-op early exit when EquippedItems[0] is wrong class (even if slotless stand-in): zero refusal.
+            let slotless_other = x
+                .vm()
+                .space
+                .alloc_stand_in(def_c, "WrongItemStandIn", ow_object::heap::Origin::Resource { package: 0, index: 7 })
+                .unwrap();
+            x.set(pawn, "EquippedItems", Value::array(vec![Value::Object(Some(slotless_other))]));
+            ow_world::pools::set_current(x.vm(), pool, 0.0).unwrap();
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(0.0));
+        });
+    }
+
+    #[test]
+    fn shield_preflight_refuses_uncallable_script_primed_event_write_free() {
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_vm::api::{FunctionDecl, Vm};
+        let mut vm = Vm::new(
+            ow_object::heap::ObjectSpace::new(),
+            ow_defs::DefStore::new_empty(),
+            Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        vm.add_service(ow_world::pools::ResetIdleTimerOff(reset_idle_timer)).unwrap();
+        vm.add_service(ow_world::pools::ShieldPostStampHookOff(shield_post_stamp_hook)).unwrap();
+        vm.add_service(ow_world::pools::ShieldHookPreflightOff(shield_hook_preflight)).unwrap();
+
+        let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: obj_c };
+        let b = PropKind::Byte { enum_: None };
+        let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+        let pdef_props = vec![decl(&mut vm, "bIsIntegerOnly", PropKind::Bool)];
+        let pdef_c = vm.space.classes.define("Engine.ResourcePoolDefinition", Some(obj_c), pdef_props).unwrap();
+        let sdef_props = vec![decl(&mut vm, "ShieldPrimeMechanism", b.clone())];
+        let sdef_c = vm.space.classes.define("WillowGame.ShieldDefinition", Some(obj_c), sdef_props).unwrap();
+        let shield_props = vec![
+            decl(&mut vm, "ShieldDef", o.clone()),
+            decl(&mut vm, "bPrimed", PropKind::Bool),
+        ];
+        let shield_c = vm.space.classes.define("WillowGame.WillowShield", Some(obj_c), shield_props).unwrap();
+        let pawn_props = vec![decl(&mut vm, "EquippedItems", PropKind::Array(Box::new(o.clone())))];
+        let pawn_c = vm.space.classes.define("WillowGame.WillowPawn", Some(obj_c), pawn_props).unwrap();
+        let ctrl_props = vec![decl(&mut vm, "Pawn", o.clone())];
+        let ctrl_c = vm.space.classes.define("Engine.Controller", Some(obj_c), ctrl_props).unwrap();
+        let pool_props = vec![
+            decl(&mut vm, "bIsAuthoritative", PropKind::Bool),
+            decl(&mut vm, "Definition", o.clone()),
+            decl(&mut vm, "AssociatedProvider", o.clone()),
+            decl(&mut vm, "CurrentValue", PropKind::Float),
+            decl(&mut vm, "MinValue", PropKind::Float),
+            decl(&mut vm, "MaxValue", PropKind::Float),
+            decl(&mut vm, "RateRemainder", PropKind::Float),
+            decl(&mut vm, "PoolIdleDelayStartTime", PropKind::Float),
+            decl(&mut vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
+        ];
+        let pool_c = vm.space.classes.define("WillowGame.ShieldResourcePool", Some(obj_c), pool_props).unwrap();
+
+        // Declare uncallable script `ShieldPrimedStateChanged` (no bytecode) on `WillowShield`.
+        let bad_ev = FunctionDecl::script(
+            ow_core::ObjectPath::parse("WillowGame.WillowShield.ShieldPrimedStateChanged").unwrap(),
+        )
+        .with_owner(shield_c);
+        let bad_ev_id = vm.declare_function(bad_ev).unwrap();
+        vm.declare_method(shield_c, "ShieldPrimedStateChanged", None, bad_ev_id).unwrap();
+
+        let pdef = vm.instantiate(pdef_c, "PDef").unwrap();
+        let sdef = vm.instantiate(sdef_c, "SDef").unwrap();
+        let shield = vm.instantiate(shield_c, "Shield").unwrap();
+        let pawn = vm.instantiate(pawn_c, "Pawn").unwrap();
+        let ctrl = vm.instantiate(ctrl_c, "Ctrl").unwrap();
+        let pool = vm.instantiate(pool_c, "SPool").unwrap();
+        let set_p = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+            let cls = vm.space.heap.get(obj).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.write(obj, ow_object::ids::PropAddr::scalar(p), v).unwrap();
+        };
+        set_p(&mut vm, sdef, "ShieldPrimeMechanism", Value::Byte(3));
+        set_p(&mut vm, shield, "ShieldDef", Value::Object(Some(sdef)));
+        set_p(&mut vm, shield, "bPrimed", Value::Bool(false));
+        set_p(&mut vm, pawn, "EquippedItems", Value::array(vec![Value::Object(Some(shield))]));
+        set_p(&mut vm, ctrl, "Pawn", Value::Object(Some(pawn)));
+        set_p(&mut vm, pool, "bIsAuthoritative", Value::Bool(true));
+        set_p(&mut vm, pool, "Definition", Value::Object(Some(pdef)));
+        set_p(&mut vm, pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+        set_p(&mut vm, pool, "MinValue", Value::Float(0.0));
+        set_p(&mut vm, pool, "MaxValue", Value::Float(100.0));
+        set_p(&mut vm, pool, "CurrentValue", Value::Float(50.0));
+
+        let writes = vm.space.heap.committed_writes();
+        let err = ow_world::pools::set_current(&mut vm, pool, 0.0).unwrap_err();
+        assert!(
+            !matches!(err, VmError::NotYet(ref n) if ow_core::notyet::is_partial_writes(&n.what)),
+            "refusal must be write-free (not partial-writes): {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), writes, "zero heap writes on uncallable script event");
+        let p_cur = vm.space.prop(pool_c, "CurrentValue").unwrap();
+        let p_primed = vm.space.prop(shield_c, "bPrimed").unwrap();
+        assert_eq!(vm.space.read(pool, ow_object::ids::PropAddr::scalar(p_cur)).unwrap(), &Value::Float(50.0));
+        assert_eq!(vm.space.read(shield, ow_object::ids::PropAddr::scalar(p_primed)).unwrap(), &Value::Bool(false));
+    }
+
+    #[test]
+    fn fixed_array_properties_rejected_in_shield_stagger_and_perch() {
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_vm::api::Vm;
+        let mut vm = Vm::new(
+            ow_object::heap::ObjectSpace::new(),
+            ow_defs::DefStore::new_empty(),
+            Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: obj_c };
+        let b = PropKind::Byte { enum_: None };
+        let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+        let stagger_fields = vec![decl(&mut vm, "bIsStaggered", PropKind::Bool)];
+        let stagger_sid = vm
+            .space
+            .classes
+            .define_struct("WillowGame.WillowAIPawn.StaggerStateData", None, stagger_fields)
+            .unwrap();
+        let wp_c = vm.space.classes.define("WillowGame.WillowPawn", Some(obj_c), vec![]).unwrap();
+        let ai_props = vec![
+            decl(&mut vm, "StaggerState", PropKind::Struct(stagger_sid)).with_array_dim(2),
+            decl(&mut vm, "Role", b.clone()),
+            decl(&mut vm, "PerchProjectile", o.clone()),
+            decl(&mut vm, "bPerchAttached", PropKind::Bool).with_array_dim(2),
+        ];
+        let ai_c = vm.space.classes.define("WillowGame.WillowAIPawn", Some(wp_c), ai_props).unwrap();
+        let pawn = vm.instantiate(ai_c, "BadArrAI").unwrap();
+        let err_stagger = is_staggered(&vm, pawn).unwrap_err();
+        assert!(matches!(err_stagger, VmError::Script { .. }), "expected Script on array_dim=2 StaggerState: {err_stagger:?}");
+        let err_perch = drop_combat_perch(&mut vm, pawn).unwrap_err();
+        assert!(matches!(err_perch, VmError::Script { .. }), "expected Script on array_dim=2 bPerchAttached: {err_perch:?}");
+
+        let pool_props = vec![
+            decl(&mut vm, "CurrentValue", PropKind::Float).with_array_dim(2),
+            decl(&mut vm, "MinValue", PropKind::Float),
+            decl(&mut vm, "MaxValue", PropKind::Float),
+            decl(&mut vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
+        ];
+        let pool_c = vm.space.classes.define("WillowGame.ShieldResourcePool", Some(obj_c), pool_props).unwrap();
+        let pool = vm.instantiate(pool_c, "BadArrPool").unwrap();
+        let err_shield = shield_hook_preflight(&vm, pool, None).unwrap_err();
+        assert!(matches!(err_shield, VmError::Script { .. }), "expected Script on array_dim=2 CurrentValue: {err_shield:?}");
+    }
+
+    /// Real cooked `WillowGame.upk` declares `WillowPawn.EquippedItems` with `array_dim = 4` (slot 0 = shield);
+    /// `shield_plan` reads slot 0 cleanly on `array_dim = 4` and rejects `array_dim = 0`.
+    #[test]
+    fn equipped_items_fixed_array_dim_4_succeeds_and_dim_0_rejected() {
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_vm::api::Vm;
+
+        let build = |equipped_dim: i32| {
+            let mut vm = Vm::new(
+                ow_object::heap::ObjectSpace::new(),
+                ow_defs::DefStore::new_empty(),
+                Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+                ParityMode::Off,
+            );
+            let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+            let o = PropKind::Object { class: obj_c };
+            let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+            let pdef_c = vm.space.classes.define("WillowGame.ResourcePoolDefinition", Some(obj_c), vec![]).unwrap();
+            let sdef_props = vec![decl(&mut vm, "ShieldPrimeMechanism", PropKind::Byte { enum_: None })];
+            let sdef_c = vm.space.classes.define("WillowGame.ShieldDefinition", Some(obj_c), sdef_props).unwrap();
+            let shield_props = vec![
+                decl(&mut vm, "ShieldDef", o.clone()),
+                decl(&mut vm, "bPrimed", PropKind::Bool),
+            ];
+            let shield_c = vm.space.classes.define("WillowGame.WillowShield", Some(obj_c), shield_props).unwrap();
+            let pawn_props = vec![decl(&mut vm, "EquippedItems", o.clone()).with_array_dim(equipped_dim)];
+            let pawn_c = vm.space.classes.define("WillowGame.WillowPawn", Some(obj_c), pawn_props).unwrap();
+            let ctrl_props = vec![decl(&mut vm, "Pawn", o.clone())];
+            let ctrl_c = vm.space.classes.define("Engine.Controller", Some(obj_c), ctrl_props).unwrap();
+            let pool_props = vec![
+                decl(&mut vm, "bIsAuthoritative", PropKind::Bool),
+                decl(&mut vm, "Definition", o.clone()),
+                decl(&mut vm, "AssociatedProvider", o.clone()),
+                decl(&mut vm, "CurrentValue", PropKind::Float),
+                decl(&mut vm, "MinValue", PropKind::Float),
+                decl(&mut vm, "MaxValue", PropKind::Float),
+                decl(&mut vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
+            ];
+            let pool_c = vm.space.classes.define("WillowGame.ShieldResourcePool", Some(obj_c), pool_props).unwrap();
+
+            let pdef = vm.instantiate(pdef_c, "PDef").unwrap();
+            let sdef = vm.instantiate(sdef_c, "SDef").unwrap();
+            let shield = vm.instantiate(shield_c, "Shield").unwrap();
+            let pawn = vm.instantiate(pawn_c, "Pawn").unwrap();
+            let ctrl = vm.instantiate(ctrl_c, "Ctrl").unwrap();
+            let pool = vm.instantiate(pool_c, "SPool").unwrap();
+            let set_p = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+                let cls = vm.space.heap.get(obj).unwrap().class;
+                let p = vm.space.prop(cls, name).unwrap();
+                vm.space.write(obj, ow_object::ids::PropAddr::scalar(p), v).unwrap();
+            };
+            set_p(&mut vm, sdef, "ShieldPrimeMechanism", Value::Byte(3));
+            set_p(&mut vm, shield, "ShieldDef", Value::Object(Some(sdef)));
+            set_p(&mut vm, shield, "bPrimed", Value::Bool(false));
+            if equipped_dim >= 1 {
+                set_p(&mut vm, pawn, "EquippedItems", Value::Object(Some(shield)));
+            }
+            set_p(&mut vm, ctrl, "Pawn", Value::Object(Some(pawn)));
+            set_p(&mut vm, pool, "bIsAuthoritative", Value::Bool(true));
+            set_p(&mut vm, pool, "Definition", Value::Object(Some(pdef)));
+            set_p(&mut vm, pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+            set_p(&mut vm, pool, "MinValue", Value::Float(0.0));
+            set_p(&mut vm, pool, "MaxValue", Value::Float(100.0));
+            set_p(&mut vm, pool, "CurrentValue", Value::Float(50.0));
+            (vm, pool, shield)
+        };
+
+        // array_dim = 4 (real cooked WillowGame.upk layout): succeeds on slot 0 and plans bPrimed = true.
+        let (mut vm, pool, shield) = build(4);
+        assert_eq!(shield_plan(&vm, pool, Some(0.0)).unwrap(), Some((shield, true)));
+        // Empty slot 0 on array_dim = 4 -> clean Ok(None) no-op.
+        let p_ctrl = vm.space.prop(vm.space.heap.get(pool).unwrap().class, "AssociatedProvider").unwrap();
+        let Value::Object(Some(ctrl)) = *vm.space.read(pool, ow_object::ids::PropAddr::scalar(p_ctrl)).unwrap() else {
+            panic!();
+        };
+        let p_pawn = vm.space.prop(vm.space.heap.get(ctrl).unwrap().class, "Pawn").unwrap();
+        let Value::Object(Some(pawn)) = *vm.space.read(ctrl, ow_object::ids::PropAddr::scalar(p_pawn)).unwrap() else {
+            panic!();
+        };
+        let p_eq = vm.space.prop(vm.space.heap.get(pawn).unwrap().class, "EquippedItems").unwrap();
+        vm.space.write(pawn, ow_object::ids::PropAddr::scalar(p_eq), Value::Object(None)).unwrap();
+        assert_eq!(shield_plan(&vm, pool, Some(0.0)).unwrap(), None);
+
+        // array_dim = 0 is rejected at class definition (BadArrayDim), reinforcing shield_read_slot0's >= 1 invariant.
+        let mut space = ow_object::heap::ObjectSpace::new();
+        let obj_c = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let bad_eq = PropertyDecl::new(space.names.intern("EquippedItems"), PropKind::Object { class: obj_c }).with_array_dim(0);
+        let err = space.classes.define("WillowGame.WillowPawn", Some(obj_c), vec![bad_eq]).unwrap_err();
+        assert!(format!("{err:?}").contains("BadArrayDim"), "{err:?}");
     }
 }
 

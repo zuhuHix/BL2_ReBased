@@ -346,6 +346,9 @@ impl NativePack for Pack {
         pending(vm)?;
         // P3's class metadata, resolved at setup (reviews r1 and r2 of #475); its result, error included, is kept.
         setup(vm)?;
+        // Uninitialized-safe tree query natives and iterators (`AllSkillsOfType`, `AllSkills`,
+        // `HasTrainedASkillOfType`; NATIVE_L3_L5_TAIL.md §3, Off only, idempotent with `tree::Pack`).
+        super::register_query_natives(vm)?;
         ow_combat::hit::bind(
             vm,
             PATH,
@@ -354,7 +357,9 @@ impl NativePack for Pack {
                 init_player_skill_tree(c.vm, controller)?;
                 Ok(Value::None)
             }),
-        )
+        )?;
+        super::register_initialize(vm)?;
+        super::register_has_trained_a_skill_of_type(vm)
     }
 }
 

@@ -248,41 +248,30 @@ fn each_failing_guard_alone_does_nothing() {
 
 /// Test 3: all three holding is D3, refusing `NotPorted` without opt-in `HeadlessPerchDropVisuals`, nothing written.
 #[test]
-fn the_drop_itself_is_d3() {
+fn the_drop_itself_is_layer_absent() {
     let mut x = fx();
     let pawn = x.pawn("WillowAIPawn", 3, true, true);
     x.refuses_d3_default_off(pawn);
 }
 
-/// Test 4: a script-only child takes the rule (nothing, then D3); an invented native child passed in `native` is D2.
+/// Test 4 & 9: settled D2 (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.3 + `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.2):
+/// all `WillowAIPawn` descendants (script or native: `WillowAICranePawn`, `DeployableTurretActor`, and their children)
+/// share the single `WillowAIPawn` body — unperched does nothing, perched reaches D3.
 #[test]
-fn a_script_child_takes_the_rule_and_a_native_child_is_d2() {
+fn all_willow_ai_pawn_descendants_share_the_perch_rule() {
     let mut x = fx();
-    let child = x.pawn("ToyAIPawnChild", 3, false, false);
-    x.nothing(child, "script child");
-    let child = x.pawn("ToyAIPawnChild", 3, true, true);
-    x.refuses_d3_default_off(child);
-    let native = x.pawn("ToyNativeAIPawn", 3, false, false);
-    x.refuses_with(native, &["WillowGame.ToyNativeAIPawn"], "the perch rule of WillowGame.ToyNativeAIPawn");
-    assert_eq!(
-        NATIVE_AI_PAWN_DESCENDANTS,
-        ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"],
-        "the list carried with the binding"
-    );
-}
-
-/// Test 9 (D2 closure, NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): `WillowAICranePawn` and `DeployableTurretActor`,
-/// and their children, inherit `WillowAIPawn.DropCombatPerch` unchanged — unperched does nothing, perched reaches D3.
-#[test]
-fn the_listed_native_descendants_are_d2() {
-    let mut x = fx();
-    for class in ["WillowAICranePawn", "ToyCraneChild", "DeployableTurretActor", "ToyTurretChild"] {
-        let unperched = x.pawn(class, 3, false, false);
-        x.nothing(unperched, class);
+    for class in [
+        "ToyAIPawnChild",
+        "ToyNativeAIPawn",
+        "WillowAICranePawn",
+        "ToyCraneChild",
+        "DeployableTurretActor",
+        "ToyTurretChild",
+    ] {
+        let idle = x.pawn(class, 3, false, false);
+        x.nothing(idle, class);
         let perched = x.pawn(class, 3, true, true);
         x.refuses_d3_default_off(perched);
-        // Explicitly listing them in `drop_combat_perch_with` still exercises the D2 guard.
-        x.refuses_with(perched, &NATIVE_AI_PAWN_DESCENDANTS, &format!("the perch rule of WillowGame.{class} (its virtual was not read)"));
     }
 }
 

@@ -27,6 +27,10 @@ pub const RECORD_CLASS_STARTING: &str = "docs/verification/NATIVE_CLASS_STARTING
 /// The note closing duplicate-resource / non-authority `ApplyCharacterClassStartingValues`, `IsStaggered` S2, and
 /// `DropCombatPerch` D2/D3 (PR #857, decision 2026-12-04-35, hub rulings R1 and R2).
 pub const RECORD_POOL_PERCH_CLOSURES: &str = "docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md";
+/// The record of the closed `NotRead` gaps across `ow-combat/src/hit/pools.rs` and `ow-world/src/pools.rs`.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_RESOURCE_POOL_GAPS.md";
+/// Active `DropCombatPerch` projectile-initialisation layer (`GAPS_RECORD` section 4.3).
+pub const PERCH_INIT_LAYER: &str = "projectile initialization";
 
 /// Explicit Off-only VM service enabling hub ruling R2's headless no-op stand-in for `ResourcePoolManager.CreatePool`'s
 /// 5-second on-screen 16-slot overflow debug warning (extending `2026-12-04-05`).
@@ -111,14 +115,54 @@ fn float(vm: &mut Vm, pool: ObjRef, name: &str) -> Result<f32, VmError> {
 /// `HealthResourcePool` are declared in `Engine`; `AmmoResourcePool`, `ExperienceResourcePool` and `ShieldResourcePool`
 /// in `WillowGame`. The note names the classes without their package. Before this, all five were matched under
 /// `Engine`, so the installed `WillowGame.AmmoResourcePool` met the unrecorded-override refusal.
+/// Read-only preflight for `ShieldResourcePool`'s post-stamp hook, registered into `ow-world` alongside
+/// `ResetIdleTimerOff` so `SetCurrentValue` and combat stages refuse unloaded/malformed shield data before writing.
+/// Evaluates `primed(...)` against `prospective_current` (`Some(v)` for `SetCurrentValue`, `None` for stored value).
+fn shield_hook_preflight(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<(), VmError> {
+    if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
+        return Ok(());
+    }
+    shield_plan(vm, pool, prospective_current).map(|_| ())
+}
+
+/// Applies a planned shield-primed state transition (`bPrimed` write + `ShieldPrimedStateChanged` dispatch).
+fn apply_shield_plan(vm: &mut Vm, plan: Option<(ObjRef, bool)>) -> Result<(), VmError> {
+    match plan {
+        Some((shield, primed)) => {
+            let p = vm.space.prop(vm.space.heap.get(shield)?.class, "bPrimed").ok_or_else(|| shield_bad("no bPrimed"))?;
+            let d = vm.space.classes.decl(p).ok_or_else(|| shield_bad("bPrimed undeclared"))?;
+            if d.array_dim != 1 || !matches!(d.kind, PropKind::Bool) {
+                return Err(shield_bad("bPrimed is not declared as a scalar bool"));
+            }
+            vm.space.write(shield, ow_object::ids::PropAddr::scalar(p), Value::Bool(primed))?;
+            super::call_method(vm, shield, SHIELD_EVENT, Vec::new())
+                .map(|_| ())
+                .map_err(|e| match e {
+                    VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+                    other => other,
+                })
+        }
+        None => Ok(()),
+    }
+}
+
+/// Post-stamp shield-primed hook invoked by `ResourcePool.SetCurrentValue` in Off mode after `CurrentValue` and
+/// `PoolIdleDelayStartTime` have been written (does not re-query `WorldTimeQuery` or re-stamp).
+fn shield_post_stamp_hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
+    if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
+        return Ok(());
+    }
+    let shield = shield_plan(vm, pool, None)?;
+    apply_shield_plan(vm, shield)
+}
+
+/// Complete 5-class `ResourcePool` post-stamp hook (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1, UNVERIFIED in game):
+/// stamps `PoolIdleDelayStartTime`, then runs the shield-primed hook on `WillowGame.ShieldResourcePool` (and script
+/// descendants); `ResourcePool`, `HealthResourcePool`, `AmmoResourcePool`, and `ExperienceResourcePool` (and their
+/// script descendants) share an empty no-op hook.
 pub fn reset_idle_timer(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
-    // The shield's hook (lane IMPL-MAYA9-NATIVES, NATIVE_MAYA9_AND_AFTER.md section 3.2) is planned before the stamp:
-    // it reads nothing the stamp writes, so its refusals come before any write.
-    let class = vm.space.heap.get(pool)?.class;
-    let shield_path = vm.space.classes.get_layout(class).is_some_and(|l| {
-        l.path().as_str().eq_ignore_ascii_case("willowgame.shieldresourcepool")
-    });
-    let shield = if shield_path { shield_plan(vm, pool)? } else { None };
+    let is_shield = shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")?;
+    let shield = if is_shield { shield_plan(vm, pool, None)? } else { None };
     let time = vm.world_time_seconds()?;
     set_required(
         vm,
@@ -127,34 +171,10 @@ pub fn reset_idle_timer(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
         Value::Float(time),
         "resource pool",
     )?;
-    let class = vm.space.heap.get(pool)?.class;
-    let path = vm
-        .space
-        .classes
-        .get_layout(class)
-        .map(|l| l.path().to_string())
-        .unwrap_or_default();
-    match path.to_ascii_lowercase().as_str() {
-        "engine.resourcepool" | "engine.healthresourcepool" | "willowgame.ammoresourcepool"
-        | "willowgame.experienceresourcepool" => Ok(()),
-        "willowgame.shieldresourcepool" => match shield {
-            // `bPrimed` changed: written, then the shield's script event (its refusals come after the stamp).
-            Some((shield, primed)) => {
-                let p = vm.space.prop(vm.space.heap.get(shield)?.class, "bPrimed").ok_or_else(|| shield_bad("no bPrimed"))?;
-                vm.space.write(shield, ow_object::ids::PropAddr::scalar(p), Value::Bool(primed))?;
-                super::call_method(vm, shield, SHIELD_EVENT, Vec::new())
-                    .map(|_| ())
-                    .map_err(|e| match e {
-                        VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
-                        other => other,
-                    })
-            }
-            None => Ok(()),
-        },
-        _ => Err(NotYet::not_read(
-            format!("{path} native idle-reset hook/override (stamp already written)"), RECORD,
-        ).into()),
+    if !is_shield {
+        return Ok(());
     }
+    apply_shield_plan(vm, shield)
 }
 
 /// The record of the shield hook (lane IMPL-MAYA9-NATIVES).
@@ -173,7 +193,24 @@ fn shield_bad(message: impl Into<String>) -> VmError {
 fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(shield_bad(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let kind = decl.kind.clone();
+    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
+}
+
+/// Slot 0 of `o`'s `name` (used for `WillowPawn.EquippedItems`, declared as a 4-slot fixed array in cooked
+/// `WillowGame.upk` and as a 1-slot dynamic array in synthetic fixtures), requiring `decl.array_dim >= 1`.
+fn shield_read_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
+    if decl.array_dim < 1 {
+        return Err(shield_bad(format!("{name} has array_dim {}, expected >= 1", decl.array_dim)));
+    }
+    let kind = decl.kind.clone();
     Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
 
@@ -236,10 +273,15 @@ pub fn primed(mechanism: u8, c: f32, min: f32, max: f32, full: bool) -> bool {
     }
 }
 
-/// The shield hook's plan (section 3.2), read only: `Some((shield, primed))` when `bPrimed` changes.
-fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError> {
-    let (c, min, max) = (
-        shield_float(vm, pool, "CurrentValue")?,
+/// The shield hook's plan (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1, read only): `Some((shield, primed))` when
+/// `bPrimed` changes. Evaluates `primed(...)` against `prospective_current` (`Some(v)` for `SetCurrentValue`) or the
+/// stored `CurrentValue` (`None` for `ResetIdleTimer`), preserves clean no-op early exits when `Definition` or the
+/// provider/pawn/shield chain is absent or wrong-class without requiring further residency, and preflights `bPrimed`
+/// writeability plus read-only `ShieldPrimedStateChanged` method lookup when `bPrimed` will change.
+fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<Option<(ObjRef, bool)>, VmError> {
+    let stored_c = shield_float(vm, pool, "CurrentValue")?;
+    let c = prospective_current.unwrap_or(stored_c);
+    let (min, max) = (
         shield_float(vm, pool, "MinValue")?,
         shield_float(vm, pool, "MaxValue")?,
     );
@@ -248,28 +290,30 @@ fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError>
         return Ok(None);
     }
     let Some(provider) = shield_object(vm, pool, "AssociatedProvider")? else { return Ok(None) };
-    shield_resident(vm, provider)?;
     if !shield_is_a(vm, provider, "Engine.Controller")? {
         return Ok(None);
     }
+    shield_resident(vm, provider)?;
     let Some(pawn) = shield_object(vm, provider, "Pawn")? else { return Ok(None) };
-    shield_resident(vm, pawn)?;
     if !shield_is_a(vm, pawn, "WillowGame.WillowPawn")? {
         return Ok(None);
     }
-    let first = match shield_read(vm, pawn, "EquippedItems")? {
+    shield_resident(vm, pawn)?;
+    let first = match shield_read_slot0(vm, pawn, "EquippedItems")? {
+        (Value::Object(o), _) => o,
         (v, _) => v.elements().and_then(|e| e.first()).and_then(|v| match v {
             Value::Object(o) => *o,
             _ => None,
         }),
     };
     let Some(shield) = first else { return Ok(None) };
-    shield_resident(vm, shield)?;
     if !shield_is_a(vm, shield, "WillowGame.WillowShield")? {
         return Ok(None);
     }
+    shield_resident(vm, shield)?;
     let Some(def) = shield_object(vm, shield, "ShieldDef")? else {
-        return Err(NotYet::not_read(SHIELD_NO_DEFINITION, RECORD_SHIELD).into());
+        // NATIVE_RESOURCE_POOL_GAPS.md section 1.2: native dereferences ShieldDef unchecked -> VmError::Script.
+        return Err(shield_bad(SHIELD_NO_DEFINITION));
     };
     shield_resident(vm, def)?;
     let mechanism = match shield_read(vm, def, "ShieldPrimeMechanism")? {
@@ -278,6 +322,54 @@ fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError>
     };
     let now = primed(mechanism, c, min, max, full);
     let was = shield_bool(vm, shield, "bPrimed")?;
+    if now != was {
+        let shield_entry = vm.space.heap.get(shield)?;
+        let p_primed = vm
+            .space
+            .prop(shield_entry.class, "bPrimed")
+            .ok_or_else(|| shield_bad("no bPrimed"))?;
+        let d_primed = vm
+            .space
+            .classes
+            .decl(p_primed)
+            .ok_or_else(|| shield_bad("bPrimed undeclared"))?;
+        if d_primed.array_dim != 1 || !matches!(d_primed.kind, PropKind::Bool) {
+            return Err(shield_bad("bPrimed is not declared as a scalar bool"));
+        }
+        vm.space
+            .heap
+            .check_write_in(
+                &vm.space.classes,
+                shield,
+                ow_object::ids::PropAddr::scalar(p_primed),
+                &[],
+                &Value::Bool(now),
+            )
+            .map_err(|e| shield_bad(format!("bPrimed write preflight failed: {e}")))?;
+        let method = vm
+            .find_loaded_method(shield_entry.class, SHIELD_EVENT, shield_entry.state)
+            .ok_or_else(|| {
+                NotYet::not_read(
+                    format!(
+                        "ShieldResourcePool idle-reset hook: class code for {SHIELD_EVENT} is unloaded (a load is a write)"
+                    ),
+                    RECORD_SHIELD,
+                )
+            })?;
+        if let Some(f) = method {
+            if let Some(d) = vm.function(f)
+                && let Some(key) = &d.native_key
+                && !vm.is_bound_unaudited(f)
+            {
+                return Err(NotYet::not_ported(
+                    format!("ShieldResourcePool idle-reset hook: unbound native {SHIELD_EVENT} ({key})"),
+                    RECORD_SHIELD,
+                )
+                .into());
+            }
+            vm.check_call(f, Vec::new())?;
+        }
+    }
     Ok((now != was).then_some((shield, now)))
 }
 
@@ -303,6 +395,8 @@ pub(super) fn register(vm: &mut Vm) -> Result<(), VmError> {
         return Ok(());
     }
     vm.add_service(ow_world::pools::ResetIdleTimerOff(reset_idle_timer))?;
+    vm.add_service(ow_world::pools::ShieldPostStampHookOff(shield_post_stamp_hook))?;
+    vm.add_service(ow_world::pools::ShieldHookPreflightOff(shield_hook_preflight))?;
     bind_fn(vm, "Engine.ResourcePoolManager.ShutDown", |c| {
         let manager = this(c, "ResourcePoolManager.ShutDown")?;
         // The existing body preserves authority, slot order, script dispatch and partial effects on error.
@@ -329,7 +423,11 @@ pub(super) fn register(vm: &mut Vm) -> Result<(), VmError> {
         set_default_physics(c.vm, pawn)?;
         Ok(Value::None)
     })?;
-    for path in ["WillowGame.WillowPawn.GetExpLevel", "WillowGame.WillowAIPawn.GetExpLevel"] {
+    for path in [
+        "WillowGame.WillowPawn.GetExpLevel",
+        "WillowGame.WillowPlayerPawn.GetExpLevel",
+        "WillowGame.WillowAIPawn.GetExpLevel",
+    ] {
         bind_fn(vm, path, |c| {
             let pawn = this(c, "WillowPawn.GetExpLevel")?;
             get_exp_level(c.vm, pawn)
@@ -396,31 +494,29 @@ fn class_argument(v: &Value, unit: &str) -> Result<Option<ObjRef>, VmError> {
 /// controller that is not the authority or no `PlayerClass`, the field keeps what it held. Its pool was deleted, so it
 /// reads as not valid by the manager's GUID rule (open question 2 is not decided here).
 ///
-/// **Refusals (the hub's ruling in review r1 of #444, the same rule as #437, #439 and #442).** Every refusal that can
-/// be decided is decided before the first delete, on the controller as it is when the call starts:
-/// - bad data: a class whose `ResourcePools` is not an array of objects, or whose accuracy definition fields are not
-///   objects (all three must be declared); a `Role` that is not a byte; a `PlayerClass` or a player definition field
-///   that is not an object; a reference field that is not a pool reference struct (all four fields, their kinds);
-/// - duplicate resources and non-authoritative/unspawned managers (`NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1,
-///   decision `2026-12-04-41`, UNVERIFIED): all six `CreatePool` calls pass `bReinitializeExistingPool = false`, leaving
-///   existing pools and `NextPoolGUID` untouched and writing the invalid `ResourcePoolReference` to stored reference
-///   fields whose definition is set (discarded for `ResourcePools[i]`); a 16-slot overflow of a distinct non-duplicate
-///   pool refuses `NotYet { NotPorted }` unless [`HeadlessPoolOverflowWarning`] (hub ruling R2) is enabled;
+/// **Refusals.** Every refusal that can be decided is decided before the first delete, on the controller as it is when
+/// the call starts (`NATIVE_RESOURCE_POOL_GAPS.md` sections 2.3–2.4; `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1,
+/// hub ruling R2):
+/// - bad data (`VmError::Script`): a class whose `ResourcePools` is not an array of objects, or whose accuracy
+///   definition fields are not objects (all three must be declared); a `Role` that is not a byte; a `PlayerClass` or a
+///   player definition field that is not an object; a reference field that is not a pool reference struct (all four
+///   fields, their kinds); a `ResourcePools` declared with another element kind (even when empty); a reference struct
+///   whose `PoolManager` or `Data` cannot hold the manager or the pool class; a controller without
+///   `OnPlayerClassChange`; or a planned pool class without `InitializeAuthoritative` when creation will run on an
+///   authoritative manager;
+/// - duplicate resources and non-authoritative managers: `CreatePool` runs with `bReinitializeExistingPool = false`, so
+///   a duplicate resource returns `PoolRef::INVALID` without mutating the existing pool; a non-authoritative or
+///   unspawned manager skips deletion and creation, stores `PoolRef::INVALID` into set named fields, and leaves the
+///   manager untouched (an authoritative `WillowPlayerController` still runs `OnPlayerClassChange`); a 16-slot overflow
+///   of a distinct non-duplicate pool refuses `NotYet { NotPorted }` unless [`HeadlessPoolOverflowWarning`] (hub ruling
+///   R2) is enabled;
 /// - `NotYet { NotPorted }`: when the event will run and resolves to the stock declaration, its final call's
 ///   `InitPlayerSkillTree` being a native nothing binds (NATIVE_SKILLS.md; an override is taken as it is); a planned
-///   pool class's `InitializeAuthoritative`, or an existing pool's `ShutDown`, being a native nothing binds (a planned
-///   pool class without `InitializeAuthoritative` is `NotYet { NotRead }`; a pool without `ShutDown` is skipped by the
-///   pool record's rule); a controller without `OnPlayerClassChange` is bad data;
-/// - bad data also: a `ResourcePools` declared with another element kind (even when empty), and a reference struct whose
-///   `PoolManager` or `Data` cannot hold the manager or the pool class.
+///   pool class's `InitializeAuthoritative` (when creation will run), or an existing pool's `ShutDown` (when deletion
+///   will run), being a native nothing binds (a pool without `ShutDown` is skipped by the pool record's rule).
 ///
-/// The preflight checks only what is cheap and certain before deleting: method lookups, binding checks, declared types
-/// (the hub's ruling in review r2 of #444, as #439 r3). Before the override's pools, the manager's authority is checked
-/// again.
-///
-/// After the first delete, a refusal (a pool's `ShutDown` or `InitializeAuthoritative`, the event's script, or a check
-/// on the override decided again because the base changed `Role` or `PlayerClass`) is **terminal**: nothing is put
-/// back, its text starts "stopped after partial writes", and its kind is kept.
+/// After the first delete, a refusal (a pool's `ShutDown` or `InitializeAuthoritative`, or the event's script) is
+/// **terminal**: nothing is put back, its text starts "stopped after partial writes", and its kind is kept.
 ///
 /// Open question 1 (whether the argument and `PlayerClass` can differ) does not change the rule: each step reads what
 /// the note says it reads. UNVERIFIED in the running game.
@@ -671,15 +767,16 @@ fn live_pool_identities(vm: &mut Vm, manager: Option<ObjRef>) -> Result<Vec<(Obj
     Ok(out)
 }
 
-/// Checks a plan before writing (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1, hub ruling R2):
+/// Checks a plan before writing (`NATIVE_RESOURCE_POOL_GAPS.md` sections 2.3–2.5;
+/// `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1, hub ruling R2, UNVERIFIED in game):
 /// - duplicate resources (`bReinitializeExistingPool = false`): leaves existing pools untouched and returns the
 ///   invalid `ResourcePoolReference` (written to stored reference fields; skipped for `ResourcePools[i]`);
 /// - non-authoritative or unspawned manager (`creates_in_manager == false`): creates nothing, returns invalid
 ///   `ResourcePoolReference` (written to stored reference fields);
 /// - 16-slot overflow on a distinct non-duplicate pool: requires [`HeadlessPoolOverflowWarning`] (R2), else
 ///   `NotYet { NotPorted }` before any write;
-/// - every pool that will actually be created: checks `InitializeAuthoritative` (else `NotRead` / `NotPorted`) and
-///   reference struct compatibility.
+/// - every pool that will actually be created: checks `InitializeAuthoritative` (`VmError::Script` if missing,
+///   `NotYet { NotPorted }` if unbound native) and reference struct compatibility.
 fn check_plan(
     vm: &mut Vm,
     controller: ObjRef,
@@ -729,14 +826,10 @@ fn check_plan(
         let pool_class = ow_world::pools::pool_class_of(vm, def)?;
         if let Some(class) = pool_class {
             let Some(f) = vm.find_method(class, "InitializeAuthoritative", None)? else {
-                return Err(NotYet::not_read(
-                    format!(
-                        "ApplyCharacterClassStartingValues: the pool class {} has no InitializeAuthoritative",
-                        class_path(vm, class)
-                    ),
-                    RECORD_CLASS_STARTING,
-                )
-                .into());
+                return Err(super::access::error(format!(
+                    "{unit}: the pool class {} has no InitializeAuthoritative",
+                    class_path(vm, class)
+                )));
             };
             unbound_native(vm, f, "a pool's InitializeAuthoritative")?;
             occupied += 1;
@@ -756,7 +849,6 @@ fn check_plan(
     }
     Ok(types)
 }
-
 /// The existing pools' `ShutDown`, which the delete runs (review r2 of #444, item 1): a class without one is skipped
 /// by the pool record's rule; one that is a native nothing binds is `NotYet { NotPorted }`. Only an authoritative
 /// manager's pools are deleted.
@@ -967,23 +1059,51 @@ fn ow_combat_field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
     s.fields.get(usize::try_from(index).ok()?).cloned()
 }
 
-/// `GetExpLevel()` on a pawn (NATIVE_MIND_ROUTE.md section 2), Off: on a `WillowAIPawn`, the pawn's own `IBalancedActor`
-/// answer, its `ExpLevel` int as stored. Another pawn's `IBalancedActor` answer is not read: `NotYet { NotRead }`.
-/// UNVERIFIED in the running game.
+/// `GetExpLevel()` on a pawn (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.1, complete 5-class `WillowPawn` census,
+/// UNVERIFIED in game):
+/// - `WillowGame.WillowPlayerPawn` (and script subclasses): reads `PlayerReplicationInfo` cast to
+///   `WillowGame.WillowPlayerReplicationInfo`, falling back to `DrivenVehicle.PlayerReplicationInfo`, returning its
+///   `ExpLevel` int or `0` if neither is a `WillowPlayerReplicationInfo`.
+/// - `WillowGame.WillowAIPawn`, `WillowGame.WillowAICranePawn`, `WillowGame.DeployableTurretActor`: returns `ExpLevel`.
+/// - Bare abstract `WillowGame.WillowPawn`: `VmError::Script`.
 pub fn get_exp_level(vm: &mut Vm, pawn: ObjRef) -> Result<Value, VmError> {
-    let ai = vm.find_class("WillowGame.WillowAIPawn")?;
-    let own = vm.space.heap.get(pawn)?.class;
-    if !vm.space.classes.is_child_of(own, ai) {
-        return Err(NotYet::not_read(
-            "GetExpLevel on a pawn that is not a WillowAIPawn (its IBalancedActor answer is not read)",
-            RECORD_ROUTE,
-        )
-        .into());
+    shield_resident(vm, pawn)?;
+    if shield_is_a(vm, pawn, "WillowGame.WillowPlayerPawn")? {
+        let mut pri = match object(vm, pawn, "PlayerReplicationInfo")? {
+            Some(o) if shield_is_a(vm, o, "WillowGame.WillowPlayerReplicationInfo")? => Some(o),
+            _ => None,
+        };
+        if pri.is_none()
+            && let Some(veh) = object(vm, pawn, "DrivenVehicle")?
+        {
+            shield_resident(vm, veh)?;
+            pri = match object(vm, veh, "PlayerReplicationInfo")? {
+                Some(o) if shield_is_a(vm, o, "WillowGame.WillowPlayerReplicationInfo")? => Some(o),
+                _ => None,
+            };
+        }
+        return match pri {
+            Some(pri) => {
+                shield_resident(vm, pri)?;
+                match get(vm, pri, "ExpLevel")? {
+                    Some(v @ Value::Int(_)) => Ok(v),
+                    _ => Err(super::access::error(
+                        "WillowPlayerPawn.GetExpLevel: WillowPlayerReplicationInfo has no int ExpLevel",
+                    )),
+                }
+            }
+            None => Ok(Value::Int(0)),
+        };
     }
-    match get(vm, pawn, "ExpLevel")? {
-        Some(v @ Value::Int(_)) => Ok(v),
-        _ => Err(super::access::error("WillowAIPawn.GetExpLevel: the pawn has no int ExpLevel")),
+    if shield_is_a(vm, pawn, "WillowGame.WillowAIPawn")? {
+        return match get(vm, pawn, "ExpLevel")? {
+            Some(v @ Value::Int(_)) => Ok(v),
+            _ => Err(super::access::error("WillowAIPawn.GetExpLevel: the pawn has no int ExpLevel")),
+        };
     }
+    Err(super::access::error(
+        "WillowPawn.GetExpLevel: abstract WillowPawn has no GetExpLevel implementation",
+    ))
 }
 
 /// The record of [`is_staggered`].
@@ -1007,21 +1127,11 @@ pub fn is_staggered(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
     is_staggered_with(vm, pawn, &[])
 }
 
-/// [`is_staggered`] with `native` as any unread native descendants of `WillowAIPawn`. The preflight, in order, the
-/// first failure the answer:
-/// 1. the receiver's class is `WillowPawn` or a child (the class table's `by_path` and `is_child_of` only): otherwise a
-///    `VmError::Script`;
-/// 2. **S1**, `NotYet { NotRead }`: an unloaded handle, failed handle, or a slotless stand-in the store does not load;
-/// 3. the class:
-///    - `WillowAIPawn` or a child (including `WillowAICranePawn` and `DeployableTurretActor`, unless listed in
-///      `native`): the AI rule;
-///    - a class in `native` (or child of one) below `WillowAIPawn`: **S2** (its slot was not read);
-///    - `WillowPawn` or `WillowPlayerPawn` (and children of `WillowPlayerPawn`): false;
-///    - any other child of `WillowPawn`: **S2**;
-/// 4. the AI rule reads by name, no offset: scalar `StaggerState` (`array_dim == 1`) declared as a struct of type
-///    `WillowAIPawn.StaggerStateData` ([`STAGGER_STATE_DATA`]), its scalar member `bIsStaggered` (`array_dim == 1`) a
-///    bool. Otherwise a `VmError::Script` naming the field. The answer is that bool, from the resident pawn's slot.
-pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool, VmError> {
+/// [`is_staggered`] (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2, complete 5-class `WillowPawn` census, UNVERIFIED in
+/// game). Keeps S1 loader/residency guards; any `WillowAIPawn` subclass (`WillowAIPawn`, `WillowAICranePawn`,
+/// `DeployableTurretActor`, and script subclasses) reads `StaggerState.bIsStaggered`; any other `WillowPawn`
+/// (`WillowPawn`, `WillowPlayerPawn`, and script subclasses) returns `false`.
+pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool, VmError> {
     let space = &vm.space;
     let path = ow_attr::eval::class_path(space, pawn);
     let obj = space.heap.get(pawn)?;
@@ -1046,35 +1156,21 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool,
         )
         .into());
     }
-    // A stand-in with no properties: no slots although its class has fields (ow-attr's eval.rs condition).
-    let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
-    if obj.slots.is_empty() && fields > 0 {
-        return Err(NotYet::not_read(
-            format!(
-                "WillowPawn.IsStaggered: the pawn {object} is a stand-in with no properties (an object the store \
-                 cannot load)"
-            ),
-            RECORD_STAGGER,
-        )
-        .into());
-    }
-    let s2 = || -> VmError {
-        NotYet::not_read(
-            format!("WillowPawn.IsStaggered: the stagger rule of {path} (its virtual was not read)"),
-            RECORD_STAGGER,
-        )
-        .into()
-    };
     let ai = space.classes.by_path("WillowGame.WillowAIPawn");
-    if let Some(ai) = ai.filter(|&a| space.classes.is_child_of(class, a)) {
-        // A listed unread native class at or above the receiver, below WillowAIPawn, holds its own slot.
-        let natives: Vec<_> = native.iter().filter_map(|p| space.classes.by_path(p)).collect();
-        let mut cursor = Some(class);
-        while let Some(c) = cursor.filter(|&c| c != ai) {
-            if natives.contains(&c) {
-                return Err(s2());
-            }
-            cursor = space.classes.get_layout(c).and_then(|l| l.super_class());
+    if ai.is_some_and(|a| space.classes.is_child_of(class, a)) {
+        // A stand-in with no properties: only the AI branch reads `StaggerState.bIsStaggered`, so the slotless guard
+        // applies strictly here (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2); `WillowPawn`/`WillowPlayerPawn` read zero
+        // fields and return `false` cleanly even on a slotless stand-in.
+        let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
+        if obj.slots.is_empty() && fields > 0 {
+            return Err(NotYet::not_read(
+                format!(
+                    "WillowPawn.IsStaggered: the pawn {object} is a stand-in with no properties (an object the store \
+                     cannot load)"
+                ),
+                RECORD_STAGGER,
+            )
+            .into());
         }
         let bad = |why: &str| super::access::error(format!("WillowAIPawn.IsStaggered: {path}.StaggerState {why}"));
         let p = space.prop(class, "StaggerState").ok_or_else(|| bad("is not declared"))?;
@@ -1110,24 +1206,16 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, native: &[&str]) -> Result<bool,
             None => Err(bad("has no bIsStaggered")),
         };
     }
-    if willow_pawn == Some(class) {
-        return Ok(false);
-    }
-    // S2 closure (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): WillowPlayerPawn inherits WillowPawn.IsStaggered (false).
-    let player = space.classes.by_path("WillowGame.WillowPlayerPawn");
-    if player.is_some_and(|p| space.classes.is_child_of(class, p)) {
-        return Ok(false);
-    }
-    Err(s2())
+    Ok(false)
 }
 
 /// The record of [`drop_combat_perch`].
 pub const RECORD_PERCH: &str = "docs/verification/NATIVE_DROP_COMBAT_PERCH.md";
 /// The declaration bound to [`drop_combat_perch`].
 pub const DROP_COMBAT_PERCH: &str = "WillowGame.WillowAIPawn.DropCombatPerch";
-/// D3's earlier text (retained as a constant; D3 is now implemented under R1 and refuses with
+/// D3's earlier text (retained as a constant; D3 is implemented under R1 and refuses with
 /// [`PERCH_DROP_VISUALS_REFUSAL`] when [`HeadlessPerchDropVisuals`] is disabled).
-pub const PERCH_DROP: &str = "WillowAIPawn.DropCombatPerch: the perch projectile's spawn and launch (not read)";
+pub const PERCH_DROP: &str = "WillowAIPawn.DropCombatPerch: perch projectile spawn and launch";
 /// `ROLE_Authority` as the raw byte the guard compares (the stock enum, UNVERIFIED).
 pub const ROLE_AUTHORITY: u8 = 3;
 /// `EPhysics.PHYS_RigidBody` raw byte value (UE3 stock enum, UNVERIFIED).
@@ -1142,11 +1230,13 @@ pub fn drop_combat_perch(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     drop_combat_perch_with(vm, pawn, &[])
 }
 
-/// [`drop_combat_perch`] with `native` as any unread native descendants of `WillowAIPawn`.
+/// [`drop_combat_perch`] (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.3 complete 3-class `WillowAIPawn` census +
+/// `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.3, hub ruling R1, UNVERIFIED in game).
 /// Preflight is strictly write-free, load-free and RNG-free; the first failure is the answer:
 /// 1. the receiver's class is `WillowAIPawn` or a child (`by_path` and `is_child_of` only): otherwise `VmError::Script`;
 /// 2. **D1**, `NotYet { NotRead }`: an unloaded handle, failed handle, or slotless stand-in;
-/// 3. **D2**, `NotYet { NotRead }`: a class in `native` (or child of one) below `WillowAIPawn`;
+/// 3. all `WillowAIPawn` descendants (`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`, and children) share
+///    the single `WillowAIPawn` body (D2 settled);
 /// 4. guard declarations, by name (`array_dim == 1`): `Role` byte, `PerchProjectile` object, `bPerchAttached` bool;
 /// 5. the guard, in order: `Role != 3`, or `PerchProjectile == None`, or `bPerchAttached == false` -> returns `Ok(())`
 ///    with nothing written, loaded, or drawn;
@@ -1156,7 +1246,7 @@ pub fn drop_combat_perch(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
 ///    runs `InitializeProjectile(PerchProjectile, ExpLevel)` gameplay state (`Definition`, `ExpLevel = max(ExpLevel, 1)`),
 ///    launches at 100 uu/s along pawn facing (`Velocity`, facing `Rotation`, `Acceleration`), skips `MatchCombatPerch`
 ///    and visual/FX hooks under R1, and clears `PerchProjectile = None`.
-pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, native: &[&str]) -> Result<(), VmError> {
+pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, _native: &[&str]) -> Result<(), VmError> {
     const WHAT: &str = "WillowAIPawn.DropCombatPerch";
     let (class, proj_def, role_p, proj_p, attached_p) = {
         let space = &vm.space;
@@ -1168,9 +1258,9 @@ pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, native: &[&str]) -> Res
             .map_err(|e| super::access::error(format!("{WHAT}: the receiver is not a live object ({e})")))?;
         let path = ow_attr::eval::class_path(space, pawn);
         let class = obj.class;
-        let Some(ai) = space.classes.by_path("WillowGame.WillowAIPawn").filter(|&a| space.classes.is_child_of(class, a)) else {
+        if !space.classes.by_path("WillowGame.WillowAIPawn").is_some_and(|a| space.classes.is_child_of(class, a)) {
             return Err(super::access::error(format!("{WHAT}: {path} is not a WillowAIPawn")));
-        };
+        }
         // D1 names the object (class path and name) and uses ow-attr's stand-in condition, as IsStaggered's S1 does.
         let object = format!("{path} {}", space.names.text(obj.name));
         if vm.defs.is_unloaded(space, pawn) {
@@ -1186,14 +1276,6 @@ pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, native: &[&str]) -> Res
                 RECORD_PERCH,
             )
             .into());
-        }
-        let natives: Vec<_> = native.iter().filter_map(|p| space.classes.by_path(p)).collect();
-        let mut cursor = Some(class);
-        while let Some(c) = cursor.filter(|&c| c != ai) {
-            if natives.contains(&c) {
-                return Err(NotYet::not_read(format!("{WHAT}: the perch rule of {path} (its virtual was not read)"), RECORD_PERCH).into());
-            }
-            cursor = space.classes.get_layout(c).and_then(|l| l.super_class());
         }
         // Every guard declaration is checked before any slot is read; then the slots are read and tested in the guard's
         // order, and the first failing guard answers, so a later slot is never read (review r1 of #626).

@@ -228,54 +228,42 @@ fn the_ai_rule_reads_the_stagger_bool_and_a_plain_willow_pawn_is_false() {
     assert_eq!(x.call("WillowPawn", plain).unwrap(), Value::Bool(false), "a stagger-like field changes nothing");
 }
 
-/// S2 closure (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): `WillowPlayerPawn` inherits `WillowPawn.IsStaggered`
-/// and returns false with no writes, loads, or draws; unknown direct subclasses of `WillowPawn` (`ToyOtherPawn`,
-/// `ToyPawnChild`) remain S2.
+/// Settled S2 (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2): `WillowPlayerPawn`, `ToyOtherPawn`, and script children of
+/// `WillowPawn` outside `WillowAIPawn` all inherit `WillowPawn.IsStaggered` -> `false`.
 #[test]
-fn another_pawn_class_is_s2() {
+fn non_ai_willow_pawn_subclasses_return_false() {
     let mut x = fx();
-    let player = x.pawn("WillowPlayerPawn");
-    let before = x.counters();
-    assert!(!is_staggered(&x.vm, player).unwrap(), "WillowPlayerPawn returns false");
-    assert_eq!(x.counters(), before, "WillowPlayerPawn writes, loads and draws nothing");
-    for class in ["ToyOtherPawn", "ToyPawnChild"] {
+    register(&mut x.vm).unwrap();
+    for class in ["WillowPlayerPawn", "ToyOtherPawn", "ToyPawnChild"] {
         let pawn = x.pawn(class);
-        x.refuses(pawn, &format!("the stagger rule of WillowGame.{class}"));
+        let before = x.counters();
+        assert!(!is_staggered(&x.vm, pawn).unwrap(), "{class}");
+        assert_eq!(x.call("WillowPawn", pawn).unwrap(), Value::Bool(false), "{class}");
+        assert_eq!(x.counters(), before, "{class}: nothing written, loaded or drawn");
     }
 }
 
-/// S2: a native descendant of `WillowAIPawn` (an invented class, listed as native for the test) holds its own slot,
-/// which was not read; unlisted, the same class is a script-only child and takes the AI rule.
+/// Settled S2 (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2): all `WillowAIPawn` descendants (native or script) inherit
+/// `WillowAIPawn.IsStaggered` and read `StaggerState.bIsStaggered`.
 #[test]
-fn a_native_descendant_of_willow_ai_pawn_is_s2() {
+fn all_willow_ai_pawn_descendants_share_the_ai_rule() {
     let mut x = fx();
-    let pawn = x.pawn("ToyNativeAIPawn");
-    x.refuses_with(pawn, &["WillowGame.ToyNativeAIPawn"], "the stagger rule of WillowGame.ToyNativeAIPawn");
-    assert!(!is_staggered_with(&x.vm, pawn, &[]).unwrap());
-    assert_eq!(
-        NATIVE_AI_PAWN_DESCENDANTS,
-        ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"],
-        "the list carried with the binding"
-    );
-}
-
-/// S2 closure (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.2): `WillowAICranePawn` and `DeployableTurretActor`, and
-/// their children, inherit `WillowAIPawn.IsStaggered` unchanged and read `StaggerState.bIsStaggered` with zero writes,
-/// loads, or draws. Passing them in an explicit `native` slice to `is_staggered_with` still exercises the unread-native
-/// guard.
-#[test]
-fn the_listed_native_descendants_and_their_children_are_s2() {
-    let mut x = fx();
-    for class in ["WillowAICranePawn", "ToyCraneChild", "DeployableTurretActor", "ToyTurretChild"] {
+    register(&mut x.vm).unwrap();
+    for class in [
+        "ToyNativeAIPawn",
+        "WillowAICranePawn",
+        "ToyCraneChild",
+        "DeployableTurretActor",
+        "ToyTurretChild",
+    ] {
         let pawn = x.pawn(class);
         let before = x.counters();
         assert!(!is_staggered(&x.vm, pawn).unwrap(), "{class}: clear");
-        assert_eq!(x.counters(), before, "{class}: zero writes/loads/draws");
+        assert_eq!(x.call("WillowAIPawn", pawn).unwrap(), Value::Bool(false), "{class}: clear via call");
+        assert_eq!(x.counters(), before, "{class}: nothing written, loaded or drawn");
         x.set_staggered(pawn, true);
-        let before = x.counters();
         assert!(is_staggered(&x.vm, pawn).unwrap(), "{class}: set");
-        assert_eq!(x.counters(), before, "{class}: zero writes/loads/draws");
-        x.refuses_with(pawn, &NATIVE_AI_PAWN_DESCENDANTS, &format!("the stagger rule of WillowGame.{class}"));
+        assert_eq!(x.call("WillowPawn", pawn).unwrap(), Value::Bool(true), "{class}: set via WillowPawn");
     }
 }
 
@@ -306,6 +294,16 @@ fn an_unloaded_pawn_is_s1() {
         stand_in,
         "the pawn WillowGame.WillowAIPawn ToyStandIn is a stand-in with no properties (an object the store cannot load)",
     );
+    // NATIVE_RESOURCE_POOL_GAPS.md §4.2: the slotless-receiver guard applies strictly to the AI branch; a slotless
+    // stand-in WillowPlayerPawn or WillowPawn reads zero fields and returns false cleanly (0 writes/loads/draws),
+    // while class validation still rejects non-WillowPawn receivers.
+    for cls in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowPawn"] {
+        let cid = x.vm.find_class(cls).unwrap();
+        let slotless = x.vm.space.alloc_stand_in(cid, "SlotlessPlayer", Origin::Resource { package: 0, index: -1 }).unwrap();
+        let before = x.counters();
+        assert!(!is_staggered(&x.vm, slotless).unwrap(), "{cls}: slotless stand-in must return false");
+        assert_eq!(x.counters(), before);
+    }
 }
 
 /// The wrong shape, three cases, each a `VmError::Script` naming the field.
