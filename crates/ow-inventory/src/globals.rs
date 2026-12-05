@@ -515,6 +515,15 @@ fn struct_scalar_field(vm: &Vm, ty: StructId, name: &str, want: &str, fits: fn(&
     Ok((idx as usize, decl.kind.clone()))
 }
 
+fn write_marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
+}
+
 fn after_writes_if(wrote: bool, e: VmError) -> VmError {
     if !wrote {
         return e;
@@ -539,22 +548,22 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if is_unready(c.vm, globals) {
         return Err(NotYet::not_ported(format!("{WHAT}: globals object is not loaded"), RECORD_GAPS).into());
     }
-    let gearbox = c.vm.find_class(GEARBOX_GLOBALS_DEFINITION)?;
-    let gd_class = c.vm.find_class(GLOBALS_DEFINITION_CLASS)?;
+    let before = write_marks(c.vm);
+    let gearbox = c.vm.find_class(GEARBOX_GLOBALS_DEFINITION).map_err(|e| after_writes_if(write_marks(c.vm) != before, e))?;
+    let gd_class = c.vm.find_class(GLOBALS_DEFINITION_CLASS).map_err(|e| after_writes_if(write_marks(c.vm) != before, e))?;
     declared_reference_to(c.vm, globals, "TheGlobalsDefinition", Some(gearbox), GEARBOX_GLOBALS_DEFINITION, WHAT)?;
     let (holder_prop, current) = scalar_object_prop(c.vm, globals, "TheGlobalsDefinition", WHAT)?;
-    if let Some(d) = current {
+    if let Some(d) = current
+        && c.vm.space.classes.is_child_of(c.vm.space.heap.get(d)?.class, gd_class)
+    {
         if is_unready(c.vm, d) {
-            return Err(lazy_definition());
+            return Err(after_writes_if(write_marks(c.vm) != before, lazy_definition()));
         }
-        if c.vm.space.classes.is_child_of(c.vm.space.heap.get(d)?.class, gd_class) {
-            return Ok(Value::Object(Some(d)));
-        }
+        return Ok(Value::Object(Some(d)));
     }
 
     // First-load branch (TheGlobalsDefinition is None or not a GlobalsDefinition).
     let def_name = scalar_str(c.vm, globals, "DefaultGlobalsDefinitionName", WHAT)?;
-    let before_loads = c.vm.defs.load_transitions();
     let loaded: Option<ObjRef> = if def_name.is_empty() {
         None
     } else if let Ok(path) = ObjectPath::parse(&def_name) {
@@ -565,7 +574,7 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     let res = c.vm.defs.ensure_loaded(&mut c.vm.space, obj);
                     c.vm.log.extend(c.vm.defs.take_log());
                     if let Err(e) = res {
-                        let wrote = c.vm.defs.load_transitions() != before_loads;
+                        let wrote = write_marks(c.vm) != before;
                         if matches!(&e, ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })) {
                             return Err(after_writes_if(
                                 wrote,
@@ -580,7 +589,7 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     }
                 }
                 if is_unready(c.vm, obj) {
-                    let wrote = c.vm.defs.load_transitions() != before_loads;
+                    let wrote = write_marks(c.vm) != before;
                     return Err(after_writes_if(wrote, lazy_definition()));
                 }
                 if c.vm.space.classes.is_child_of(c.vm.space.heap.get(obj)?.class, gd_class) {
@@ -591,7 +600,7 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             }
             Ok(None) => {
                 c.vm.log.extend(c.vm.defs.take_log());
-                let wrote = c.vm.defs.load_transitions() != before_loads;
+                let wrote = write_marks(c.vm) != before;
                 if c.vm.defs.packages().paths_named(path.package()).is_empty() {
                     return Err(after_writes_if(
                         wrote,
@@ -606,7 +615,7 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             }
             Err(e) => {
                 c.vm.log.extend(c.vm.defs.take_log());
-                let wrote = c.vm.defs.load_transitions() != before_loads;
+                let wrote = write_marks(c.vm) != before;
                 if matches!(&e, ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })) {
                     return Err(after_writes_if(
                         wrote,
@@ -623,7 +632,7 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     } else {
         None
     };
-    let wrote_loads = c.vm.defs.load_transitions() != before_loads;
+    let wrote_loads = write_marks(c.vm) != before;
 
     // Plan ChallengeList numbering write-free before mutating TheGlobalsDefinition or any challenge.
     let mut planned_writes: Vec<(ObjRef, PropId, Value)> = Vec::new();
@@ -702,6 +711,17 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 struct PopulationRemoveState {
     depth: u32,
     needs_compaction: bool,
+}
+
+/// Decrements [`PopulationRemoveState::depth`] on every exit path, including panic unwind.
+struct PopulationRemoveDepthGuard(Rc<std::cell::RefCell<PopulationRemoveState>>);
+
+impl Drop for PopulationRemoveDepthGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.try_borrow_mut() {
+            st.depth = st.depth.saturating_sub(1);
+        }
+    }
 }
 
 fn build_name_based_object_path(vm: &Vm, ty: StructId, obj: Option<ObjRef>, what: &str) -> Result<Value, VmError> {
@@ -820,12 +840,13 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.service::<PopulationRemoveState>().is_none() {
         c.vm.add_service(PopulationRemoveState::default())?;
     }
+    let state_svc = c.vm.service::<PopulationRemoveState>().expect("installed above");
     let is_outermost = {
-        let svc = c.vm.service::<PopulationRemoveState>().expect("installed above");
-        let mut st = svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
+        let mut st = state_svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
         st.depth += 1;
         st.depth == 1
     };
+    let _depth_guard = PopulationRemoveDepthGuard(state_svc);
 
     let result = (|| -> Result<Value, VmError> {
         let master_class = c.vm.space.heap.get(master)?.class;
@@ -966,9 +987,6 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     if c.vm.space.prop(wi_class, "GRI").is_some()
                         && let (_, Some(gri)) = scalar_object_prop(c.vm, wi, "GRI", WHAT)?
                     {
-                        if is_unready(c.vm, gri) {
-                            return Err(NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI is not loaded"), RECORD_GAPS).into());
-                        }
                         let gri_class = c.vm.space.heap.get(gri)?.class;
                         let is_wgri = c
                             .vm
@@ -977,6 +995,12 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                             .by_path("WillowGame.WillowGameReplicationInfo")
                             .is_some_and(|cls| c.vm.space.classes.is_child_of(gri_class, cls));
                         if is_wgri {
+                            if is_unready(c.vm, gri) {
+                                return Err(
+                                    NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI is not loaded"), RECORD_GAPS)
+                                        .into(),
+                                );
+                            }
                             let (_, role) = scalar_byte_prop(c.vm, gri, "Role", WHAT)?;
                             if role == ROLE_AUTHORITY {
                                 let p_psv = c
@@ -1355,11 +1379,6 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Ok(Value::None)
     })();
 
-    if let Some(svc) = c.vm.service::<PopulationRemoveState>()
-        && let Ok(mut st) = svc.try_borrow_mut()
-    {
-        st.depth = st.depth.saturating_sub(1);
-    }
     result
 }
 

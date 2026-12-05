@@ -1021,3 +1021,103 @@ fn willow_population_master_remove_spawned_actor_without_actors_service_succeeds
     let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
     assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(-1));
 }
+
+#[test]
+fn get_globals_definition_overwrites_slotless_non_globals_definition_via_first_load() {
+    let mut x = fx(ParityMode::Off);
+    // Store an unready/slotless GearboxGlobalsDefinition (NOT a WillowGame.GlobalsDefinition) in TheGlobalsDefinition
+    // with an empty DefaultGlobalsDefinitionName: §2.2 step 1 must enter the first-load branch and overwrite it with
+    // None rather than failing `lazy_definition()`.
+    let gbx_cls = x.vm.find_class(GEARBOX_GLOBALS_DEFINITION).unwrap();
+    let slotless_non_gd = x
+        .vm
+        .space
+        .alloc_stand_in(gbx_cls, "SlotlessNonGD", Origin::Default { class: gbx_cls })
+        .unwrap();
+    let p_def = x.vm.space.prop(x.vm.space.heap.get(x.globals).unwrap().class, "TheGlobalsDefinition").unwrap();
+    let p_name = x
+        .vm
+        .space
+        .prop(x.vm.space.heap.get(x.globals).unwrap().class, "DefaultGlobalsDefinitionName")
+        .unwrap();
+    x.vm.space.write(x.globals, PropAddr::scalar(p_def), Value::Object(Some(slotless_non_gd))).unwrap();
+    x.vm.space.write(x.globals, PropAddr::scalar(p_name), Value::Str(String::new().into())).unwrap();
+
+    let f = x.vm.find_function(GET_GLOBALS_DEFINITION).unwrap();
+    assert_eq!(x.vm.call(f, Some(x.globals), vec![]).unwrap().ret, Value::Object(None));
+    assert_eq!(x.vm.space.read(x.globals, PropAddr::scalar(p_def)).unwrap(), &Value::Object(None));
+}
+
+#[test]
+fn willow_population_master_skips_slotless_non_wgri_worldinfo_gri() {
+    use ow_object::layout::PropertyDecl;
+    let mut x = fx(ParityMode::Off);
+    let obj_cls = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let o_kind = PropKind::Object { class: obj_cls };
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+
+    // Install WorldInfo whose GRI is a slotless non-WillowGameReplicationInfo object (never dereferenced).
+    let wi_fields = vec![d(&mut x.vm, "GRI", o_kind.clone())];
+    let wi_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.SlotlessGriWorldInfo", Some(obj_cls), wi_fields)
+        .unwrap();
+    let other_fields = vec![d(&mut x.vm, "Role", PropKind::Byte { enum_: None })];
+    let non_wgri_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.OtherGRI", Some(obj_cls), other_fields)
+        .unwrap();
+    let slotless_gri = x
+        .vm
+        .space
+        .alloc_stand_in(non_wgri_cls, "SlotlessOtherGRI", Origin::Default { class: non_wgri_cls })
+        .unwrap();
+    let wi = x.vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    let p_gri = x.vm.space.prop(wi_cls, "GRI").unwrap();
+    x.vm.space.write(wi, PropAddr::scalar(p_gri), Value::Object(Some(slotless_gri))).unwrap();
+    let mut actors = ow_world::actors::Actors::new(obj_cls);
+    actors.place_world_info(wi).unwrap();
+    x.vm.add_service(actors).unwrap();
+
+    let pv_fields = vec![d(&mut x.vm, "SpawnedVehicle", o_kind)];
+    let pv_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleSpawnStationPooledVehicle", None, pv_fields)
+        .unwrap();
+    let slot_fields = vec![
+        d(&mut x.vm, "PooledVehicles", PropKind::Array(Box::new(PropKind::Struct(pv_ty)))),
+        d(&mut x.vm, "PooledVehicleIndex", PropKind::Int),
+    ];
+    let slot_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleSpawnStationSlot", None, slot_fields)
+        .unwrap();
+    let mut slots_decl = d(&mut x.vm, "VehicleSpawnStationSlots", PropKind::Struct(slot_ty));
+    slots_decl.array_dim = 2;
+    let wpm_cls = x.vm.find_class("WillowGame.WillowPopulationMaster").unwrap();
+    let sub_wpm = x.vm.space.classes.define("Test.NonWgriWPM", Some(wpm_cls), vec![slots_decl]).unwrap();
+    let wpm = x.vm.space.alloc(sub_wpm, "WPM", None, Origin::Runtime).unwrap();
+    let veh = make(&mut x.vm, "Engine.Object");
+    let p_slots = x.vm.space.prop(sub_wpm, "VehicleSpawnStationSlots").unwrap();
+    let slot0 = Value::structure(
+        slot_ty,
+        vec![
+            Value::array(vec![Value::structure(pv_ty, vec![Value::Object(Some(veh))])]),
+            Value::Int(0),
+        ],
+    );
+    x.vm.space.write(wpm, PropAddr { prop: p_slots, index: 0 }, slot0).unwrap();
+
+    let f = x.vm.find_function(REMOVE_SPAWNED_ACTOR[1]).unwrap();
+    x.vm.call(f, Some(wpm), vec![Value::Object(Some(veh))]).unwrap();
+    let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
+    assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(-1));
+}
