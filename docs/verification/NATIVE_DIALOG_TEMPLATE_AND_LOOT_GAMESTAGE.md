@@ -217,21 +217,22 @@ Because stage 10 talks to the victim strictly through `IDamageable` (`GetShieldS
    `S_max = ShieldMaxVar as f32`.
 3. **Identical stage 10 math and resist notification:** healing check, shield-penetration roll, `ShieldDamageModifier`
    (on `WillowGame.WillowDamageTypeDefinition`, else `1.0`), pawn damage-type resistance,
-   `effective = damage * factor * pawn_modifier`, `absorbed = effective.min(S_before)`,
-   `new_value = S_before - absorbed`, and carried working damage
-   `carry = (effective - absorbed) / factor` when `factor > 0.0` (else `0.0`) all run identically to the pool-backed
-   path. Resist feedback runs before absorption feedback when `DamageTypeDef` is a `WillowDamageTypeDefinition`,
-   `Instigator` is non-None, and the combined multiplier is below `WillowDamagePipeline.ResistDamageReductionThreshold`.
-4. **Write-back is a no-op:** `SetShieldStrength(new_value)` sees an invalid `ShieldArmor` reference and writes
-   nothing. `ShieldVar` stays unchanged.
-5. **Depletion before the summary tail:** when `new_value <= 0.0`, `OnShieldDepleted` runs (`2026-12-04-07`), where its
-   `ShieldArmor`-gated skill-event and combat-music block is skipped (no valid pool) and only the cloak / AI lost-shield
-   animation checks execute.
-6. **Summary and recent-damage tail (after depletion):** when `absorbed > 0.0`, stage 10 records summary
-   `DamageDealtToShields`, `ShieldReduction`, and `DamageSeverityPercent = absorbed / S_max` (with `S_max` from
-   `ShieldMaxVar`). `RecordRecentDamage` (`DamagedPawn.RecentDamage`, using `2026-12-04-05`'s tracker contract) is gated
-   on `DamageTypeDef` being a `WillowGame.WillowDamageTypeDefinition`, and `NotifyRecentDamage` is gated on `Instigator`
-   being non-None.
+   `effective = damage * factor * pawn_modifier`, `absorbed = effective.min(S_before)`, and
+   `new_value = S_before - absorbed` all run identically to the pool-backed path. Resist feedback runs before
+   absorption feedback when `DamageTypeDef` is a `WillowDamageTypeDefinition`, `Instigator` is non-None, and the
+   combined multiplier is below `WillowDamagePipeline.ResistDamageReductionThreshold`.
+4. **Recent-damage tracking and absorption notification (before `SetShieldStrength` / depletion):** when
+   `absorbed > 0.0`, stage 10 computes `DamageSeverityPercent = absorbed / S_max` (with `S_max` from `ShieldMaxVar`),
+   runs `RecordRecentDamage` (`DamagedPawn.RecentDamage`, using `2026-12-04-05`'s tracker contract) gated on
+   `DamageTypeDef` being a `WillowGame.WillowDamageTypeDefinition`, and runs `NotifyRecentDamage` gated on `Instigator`
+   being non-None (in resist-then-absorption order).
+5. **Write-back no-op and depletion:** `SetShieldStrength(new_value)` sees an invalid `ShieldArmor` reference and
+   writes nothing (`ShieldVar` stays unchanged). When `new_value <= 0.0`, `OnShieldDepleted` runs (`2026-12-04-07`),
+   where its `ShieldArmor`-gated skill-event and combat-music block is skipped (no valid pool) and only the cloak / AI
+   lost-shield animation checks execute.
+6. **Post-depletion summary tail:** after depletion, stage 10 records summary `DamageDealtToShields` and
+   `ShieldReduction` and computes carried working damage `carry = (effective - absorbed) / factor` when `factor > 0.0`
+   (else `0.0`).
 
 ### 3.3 Off preflight and commit contract (`crates/ow-combat/src/shield_stage.rs`)
 
@@ -248,9 +249,7 @@ Because stage 10 talks to the victim strictly through `IDamageable` (`GetShieldS
       `new_value`, `carry`, and resist-notification computation as the pool path.
   - Pool commit preflight (`preflight_commit`) runs **only when `pool` is `Some(p)` and `absorbed != 0.0`**. When
     `pool` is `None`, no pool write occurs, so `preflight_commit` is skipped and the nominal `absorbed` shield damage
-    feeds the post-depletion tail.
-  - When `new_value <= 0.0`, run the same `OnShieldDepleted` preflight/routing as the pool path (prior to the summary
-    tail).
+    feeds `DamageSeverityPercent`, recent-damage tracking, and summary updates.
   - When `pool` is `None` and `absorbed > 0.0`: read `ShieldMaxVar` (declared scalar `IntProperty`,
     `array_dim == 1`, else `VmError::Script`) as the max-shield divisor for `DamageSeverityPercent`. If
     `ShieldMaxVar <= 0`, refuse before any write with `NotRead` ("AdjustDamage stage 10: ShieldVar hit with
@@ -258,10 +257,13 @@ Because stage 10 talks to the victim strictly through `IDamageable` (`GetShieldS
     require `DamageSeverityPercent = absorbed / (ShieldMaxVar as f32)` to be finite (else `VmError::Script`), gate
     `RecordRecentDamage` on `DamageTypeDef` being a `WillowGame.WillowDamageTypeDefinition`, and gate
     `NotifyRecentDamage` on `Instigator` being non-None (matching the pool path's guards and resist-then-absorption
-    order).
-- In `check_commit` and `commit_shield`: when `plan.pool` is `None`, skip the pool write while preserving the existing
-  resist notification, depletion routing, summary tail, `WillowDamageTypeDefinition`-gated `RecentDamage` write, and
-  `Instigator`-gated absorption notification order.
+    order before `SetShieldStrength` / depletion).
+  - When `new_value <= 0.0`, run the same `OnShieldDepleted` preflight/routing as the pool path (followed by the
+    post-depletion `DamageDealtToShields`, `ShieldReduction`, and `carry` tail).
+- In `check_commit` and `commit_shield`: when `plan.pool` is `None`, skip the pool write while preserving the commit
+  order (resist notification, `WillowDamageTypeDefinition`-gated `RecentDamage` write and `Instigator`-gated absorption
+  notification, skipped pool write / depletion routing, then post-depletion `DamageDealtToShields`, `ShieldReduction`,
+  and carried damage).
 
 **Synthetic tests to write:**
 - No valid `ShieldArmor` pool and `ShieldVar <= 0`: stage 10 returns `Ok(None)` and writes nothing.
@@ -363,19 +365,24 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
   - `RegisterBehaviorConsumer`: pop from `free_pids` if non-empty, else allocate `next_pid` (`high_water_mark`) and
     increment it.
   - `ForceUnregisterBehaviorConsumer`:
-    - **Preflight before any kernel mutation:** verify the caller's by-reference `BehaviorConsumerHandle.PID` target is
-      writable (`Heap::check_write_in` / valid lvalue), and inspect the consumer's sequence list for any sequence whose
-      provider definition has a non-None sequence owner/callback object. If any such cleanup callback is unported in Off,
-      return typed `NotRead` ("BehaviorKernel.ForceUnregisterBehaviorConsumer: sequence-owner cleanup callback") **before**
-      mutating any kernel state (`Processes`, `ProcessDeathList`, debug watch `PID`, threads, `ProviderRemovalList`,
-      `Providers`, `ObjectVariables`, or the caller's handle).
-    - **Commit order (when preflight passes):** mark the consumer unregistered (state `1`), append `PID` to
-      `ProcessDeathList` (not `free_pids`), clear the debug watch `PID` if equal, stop all running threads for `PID`,
-      drop `PID`'s entries from `ProviderRemovalList` (resetting its pending-removal count to `0`), clear the consumer
-      object pointer, run any ported sequence-owner cleanup callbacks in sequence-list order with `(PID, sequence)`,
-      release unique provider refcounts into `ProvidersIndexFreeList` (marking sequence provider indices `-1`), release
-      object-variable entries into `ObjectVariablesIndexFreeList`, release dynamic behaviors, and write `-1` into the
-      caller's handle.
+    - **Preflight before any kernel mutation:** first verify the caller's by-reference `BehaviorConsumerHandle.PID`
+      target is writable (`Heap::check_write_in` / valid lvalue). Next check whether the consumer record for `PID` is
+      still **registered (state `2`)**. If `PID` is missing, out of range, free (state `0`), or already unregistered
+      (state `1` — e.g., a second handle pointing at a `PID` still awaiting `ProcessDeathList` drain), take the
+      **handle-only path**: skip callback scanning and kernel teardown, do **not** queue `PID` onto `ProcessDeathList`
+      again, and write only `-1` into the caller's handle. Only when the consumer is still registered (state `2`),
+      inspect its sequence list for any sequence whose provider definition has a non-None sequence owner/callback
+      object; if any such cleanup callback is unported in Off, return typed `NotRead`
+      ("BehaviorKernel.ForceUnregisterBehaviorConsumer: sequence-owner cleanup callback") **before** mutating any
+      kernel state (`Processes`, `ProcessDeathList`, debug watch `PID`, threads, `ProviderRemovalList`, `Providers`,
+      `ObjectVariables`, or the caller's handle).
+    - **Commit order (registered state `2` consumer when preflight passes):** mark the consumer unregistered (state
+      `1`), append `PID` to `ProcessDeathList` (not `free_pids`), clear the debug watch `PID` if equal, stop all
+      running threads for `PID`, drop `PID`'s entries from `ProviderRemovalList` (resetting its pending-removal count
+      to `0`), clear the consumer object pointer, run any ported sequence-owner cleanup callbacks in sequence-list
+      order with `(PID, sequence)`, release unique provider refcounts into `ProvidersIndexFreeList` (marking sequence
+      provider indices `-1`), release object-variable entries into `ObjectVariablesIndexFreeList`, release dynamic
+      behaviors, and write `-1` into the caller's handle.
   - Kernel tick: drain `ProviderRemovalList`, then drain `ProcessDeathList` (returning records to free state `0` and
     pushing each freed `PID` onto `free_pids` in drain order), then tick active threads.
 - Track `Providers` with `(ProviderDef, RefCount)` deduplication and `ProvidersIndexFreeList`, and
@@ -398,6 +405,11 @@ Resolves open questions 1, 2, and 3 of [NATIVE_BEHAVIOR_PROVIDERS.md](NATIVE_BEH
 - Sequence-owner cleanup refusal: consumer with a sequence whose provider definition has a non-None unported sequence
   owner/callback refuses with typed `NotRead` before mutating kernel tables, `ProcessDeathList`, threads, or the
   caller's handle.
+- Duplicate handle to an already-unregistered `PID` (two handles holding the same `PID` within one tick): calling
+  `ForceUnregisterBehaviorConsumer` on handle A transitions the consumer to state `1`, queues `PID` once onto
+  `ProcessDeathList`, and writes `-1` to handle A; calling `ForceUnregisterBehaviorConsumer` on handle B before any
+  kernel tick takes the handle-only path (writes `-1` to handle B without scanning callbacks or queueing `PID` a second
+  time), and after one kernel tick `free_pids` contains that `PID` once.
 - `BeginNondeterministicProviderRegistration` on a registered `PID`, `-1`, and unknown `PID`: returns with handle
   unchanged and zero gameplay side effects.
 

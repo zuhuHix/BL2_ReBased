@@ -40,8 +40,10 @@ The parameter's script name was not read. Both are bound by name in `UBehaviorKe
 - a **slot counter byte**, which registration sets to 0;
 - a **"gets slot numbers" flag**, which registration sets from a question it asks the consumer object (a virtual call on
   the consumer's interface; which question it is was not read);
-- a **deferred-provider count byte** (how many entries of this consumer wait in a kernel-wide queue of deferred
-  provider registrations).
+- a **pending provider-removal count byte** (how many entries of this consumer wait in `ProviderRemovalList` for
+  pending provider removals queued by `RemoveBehaviorProviderFromConsumer`; corrected from "deferred provider
+  registrations" in [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md)
+  section 4.2).
 
 **Lookup.** A handle whose `PID` is negative, at or past the kernel's process count, or names an unused slot, finds an
 empty record whose state byte is 0. Both natives then do nothing to the kernel (but see section 3, step 4 for the handle).
@@ -105,17 +107,18 @@ Implement from this section and section 1. The kernel pack's terms (process, `PI
   kernel registered, it may record "providers from now on get no slot" on that process. Our kernel has no slot numbers
   and no replication, so leaving out the record is allowed as long as nothing reads it. A `PID` that is -1, unknown or
   owned by another crate: return, no error (the native does nothing for an empty record). Do not write the handle.
-- **`ForceUnregisterBehaviorConsumer`, Off.** For a `PID` the kernel registered: stop the process's running threads
-  (they do not run again), drop its pending events or deferred work for that `PID`, and mark it unregistered so later
-  kernel calls on it find no consumer. Then **write -1 into the caller's handle variable** (the out parameter), in
-  every case, including an unknown or -1 `PID`. A `PID` another crate owns (an `Owner::Crate`): routing it to that
-  owner, or answering `NotYet`, is the implementer's call. Do not guess a teardown for a consumer the kernel does not
-  hold.
-- **`PID` reuse, teardown order, and allocators (read since):** see
-  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) sections 4.2 to 4.4
-  (same-tick `PID`s remain occupied in `ProcessDeathList` and are not reused; each kernel tick drains
-  `ProcessDeathList` onto `Processes`'s LIFO free list for cross-tick LIFO reuse; section 4.4 specifies the full Off
-  teardown, sequence-owner callback refusal, and `Providers` / `ObjectVariables` allocator contract).
+- **`ForceUnregisterBehaviorConsumer`, Off (updated contract):** follow
+  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) sections 4.2 to 4.4.
+  Verify the caller's by-reference handle target is writable first; for a missing, `-1`, free (state `0`), or
+  already-unregistered (state `1`) `PID` take the handle-only `-1` write (never queueing the same `PID` twice onto
+  `ProcessDeathList`). For a registered (state `2`) consumer, refuse with typed `NotRead` before mutating kernel state
+  or writing `-1` if any sequence has a non-None unported sequence-owner cleanup callback; otherwise mark state `1`,
+  queue `PID` onto `ProcessDeathList` (drained into `Processes`'s LIFO free list on the next kernel tick), clear debug
+  watch `PID` if equal, stop running threads, drop `PID`'s entries from `ProviderRemovalList`, run the per-consumer
+  cleanup (`Providers` / `ProvidersIndexFreeList`, `ObjectVariables` / `ObjectVariablesIndexFreeList`, dynamic
+  behaviors), and write `-1` to the caller's handle. A `PID` another crate owns (an `Owner::Crate`): routing it to that
+  owner, or answering `NotYet`, remains the implementer's call. Do not guess a teardown for a consumer the kernel does
+  not hold.
 - Both rules are the same in Reference. The C++ binds neither, so Reference may keep the stub (decision 2026-11-16-50).
 
 Synthetic tests to write: Begin on a registered `PID`, on -1 and on an unknown `PID` (all return, handle unchanged);

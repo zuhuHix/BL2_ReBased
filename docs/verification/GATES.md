@@ -66,8 +66,8 @@ measured number changed. Evidence for future Off implementation in
 [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-11):
 `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
 `EventTag`, `DefaultTemplateGroup`, or `WillowDialogManager`; native dispatches `WillowDialogManager.TriggerGroupEvent`
-when both are present, while Off returns typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until
-`TriggerGroupEvent` dispatch is ported),
+with a non-None `EventTag`, a non-None `DefaultTemplateGroup`, and a live `WillowDialogManager`, while Off returns
+typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `TriggerGroupEvent` dispatch is ported),
 `WillowPawn`/`WillowPlayerPawn`/`WillowAIPawn` `GetGameStageForSpawnedInventory` and
 `SetGameStageForSpawnedInventory`, `AdjustDamage` stage 10 `ShieldVar` fallback (`SetShieldStrength` no-op without
 pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick

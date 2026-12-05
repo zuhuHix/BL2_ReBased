@@ -83,3 +83,9 @@ taken).
   single-player Off conclusion an inference (`UNVERIFIED` in game) across the note, decision, `NATIVE_INDEX.md`, and
   `NATIVE_BEHAVIOR_PROVIDERS.md`; cited `NATIVE_SETTINGS_FILL.md` §3 for `GetCurrPlaythrough`; and replaced the stale
   plain-write/open-question text in `NATIVE_LOOT.md`.
+- **Review r2 (#833):** placed `DamageSeverityPercent`, `RecordRecentDamage`, and absorption notification before
+  `SetShieldStrength` / depletion in §§3.2–3.3 (reserving the post-depletion tail for `DamageDealtToShields`,
+  `ShieldReduction`, and carried damage); checked consumer registration state before callback scanning/teardown in §4.4
+  so missing/free/already-unregistered handles take the handle-only path and added the duplicate-handle test; updated
+  `NATIVE_BEHAVIOR_PROVIDERS.md` line 43 and §4 to the §4.4 contract; and clarified `GATES.md` to name all three
+  non-None preconditions (`EventTag`, `DefaultTemplateGroup`, live `WillowDialogManager`).
