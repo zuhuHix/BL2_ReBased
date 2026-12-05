@@ -74,7 +74,7 @@ deleting `PoolRef`'s `Resource` from `Mgr`, and `ApplyCharacterClassStartingValu
 non-providers in `query_pool`, and `Controller.GetResourcePoolForResourceDefinition` driven-`WillowVehicle` fallback;
 (4) complete 5-class `WillowPawn` census for `GetExpLevel`, `IsStaggered`, and 3-class `DropCombatPerch` (full drop
 body read; projectile init boundary -> `LayerAbsent`). No code changed, so no measured number moved. UNVERIFIED in
-game. Decision `2026-12-05-NNN`.
+game. Decision `2026-12-05-44`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
