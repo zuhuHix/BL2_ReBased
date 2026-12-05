@@ -102,6 +102,7 @@
 //! Status: parity with the C++ VM's loading half. The tag formats are the C++ ones, observations of 832/46 packages;
 //! none is confirmed against the running game (UNVERIFIED).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -404,11 +405,13 @@ impl From<LayoutError> for DecodeError {
 
 /// Skipped-field state for a struct's cached defaults (in `ParityMode::Off` only):
 /// - `slots`: individual field-slot indices whose default tag failed/skipped (or inherited a skipped nested field);
-///   an element tag that cleanly decodes that slot clears it from the element's copy of `slots`.
-/// - `unindexed`: an out-of-range static-array index skip that cannot be cleared by valid element field tags.
+///   an element tag that cleanly decodes that slot clears it from the element's copy of `slots`. Uses a deterministic
+///   `BTreeSet` for O(log n) seeding/clearing on large fixed arrays.
+/// - `unindexed`: an out-of-range static-array index skip or a rejected non-empty default stream (`read.is_err()` or
+///   trailing bytes) that cannot be cleared by element field tags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DefaultSkips {
-    slots: Vec<u32>,
+    slots: BTreeSet<u32>,
     unindexed: bool,
 }
 
@@ -418,13 +421,11 @@ impl DefaultSkips {
     }
 
     fn mark_slot(&mut self, slot: u32) {
-        if !self.slots.contains(&slot) {
-            self.slots.push(slot);
-        }
+        self.slots.insert(slot);
     }
 
     fn clear_slot(&mut self, slot: u32) {
-        self.slots.retain(|&x| x != slot);
+        self.slots.remove(&slot);
     }
 }
 
@@ -1450,7 +1451,7 @@ impl<'a> ValueCx<'a> {
         let (package, index) = self.struct_export(s, path.as_str())?;
         let pkg = self.store.shared(package);
         let exported = pkg.object(index)?;
-        if exported.size < STRUCT_DEFAULTS_START as i32 {
+        if exported.size <= STRUCT_DEFAULTS_START as i32 {
             return Ok(skips);
         }
         let start = exported.offset as usize;
@@ -1493,6 +1494,9 @@ impl<'a> ValueCx<'a> {
             return Err(e.clone());
         }
         if read.is_err() || r.pos() != end {
+            if self.mode == ParityMode::Off {
+                skips.unindexed = true;
+            }
             return Ok(skips);
         }
         self.space.set_struct_defaults(s, candidate)?;

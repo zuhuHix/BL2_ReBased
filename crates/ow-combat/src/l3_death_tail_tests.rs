@@ -3060,3 +3060,139 @@ fn clear_state_refuses_node_list_inheriting_malformed_struct_default_action() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r5 P2: a rejected `AITreeData` struct default stream (missing terminating `None` tag after a malformed
+/// `Action` tag) leaves fallback zero defaults AND marks the struct's defaults unread (`unindexed = true` in Off)
+/// so a `NodeList` element inheriting from it cannot clear archetype/CDO taint and `ClearState` refuses `NotRead`
+/// with zero writes; meanwhile a 52-byte header-only `ScriptStruct` (no default bytes) stays untainted.
+#[test]
+fn clear_state_refuses_node_list_with_rejected_unterminated_struct_default_stream() {
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-rejected-struct-defaults-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        // ScriptStruct `AITreeData` with malformed `Action` tag and NO terminating `None` (rejected stream).
+        let rejected_tags = t.p.tag("Action", "ObjectProperty", &[0x01]);
+        let tree_st = ow_package::testkit::reflect::toy_struct(&mut t, obj, "AITreeData", Some(&rejected_tags));
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        t.prop("Object", tree_st, "Action", 0, obj);
+        // Header-only 52-byte ScriptStruct (empty default slice, 0 bytes after header) must remain untainted.
+        let clean_st = ow_package::testkit::reflect::toy_struct(&mut t, obj, "HeaderOnlyTreeData", Some(&[]));
+        t.prop("Object", clean_st, "Resource", 0, obj);
+        t.prop("Object", clean_st, "Action", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let clean_def = t.class("CleanHeaderOnlyDef", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, clean_def, "NodeList", "Struct", clean_st);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let ai_def_imp = t.p.add_import("Core", "Class", pkg, "AIDefinition");
+        let clean_def_imp = t.p.add_import("Core", "Class", pkg, "CleanHeaderOnlyDef");
+
+        // Base archetype with top-level skipped NodeList.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("NodeList", "ArrayProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(ai_def_imp, "AIDef_BaseSkipped", arch_body);
+
+        // Element omitting `Action`.
+        let mut omit_elem = Vec::new();
+        omit_elem.extend(t.p.object_tag("Resource", 0));
+        omit_elem.extend_from_slice(&t.none);
+        let mut omit_body = ints(&[0]);
+        omit_body.extend(t.p.array_tag("NodeList", 1, &omit_elem));
+        omit_body.extend_from_slice(&t.none);
+
+        let mut child_omit = Export::new(ai_def_imp, "AIDef_ChildRejectedDefaults", omit_body.clone());
+        child_omit.archetype = arch;
+        t.p.add_export_with(child_omit);
+        t.p.add_export(ai_def_imp, "AIDef_StandaloneRejectedDefaults", omit_body);
+
+        // Header-only 52-byte struct element omitting `Action` must stay clean (not falsely tainted).
+        let mut clean_body = ints(&[0]);
+        clean_body.extend(t.p.array_tag("NodeList", 1, &omit_elem));
+        clean_body.extend_from_slice(&t.none);
+        t.p.add_export(clean_def_imp, "CleanDef_HeaderOnly", clean_body);
+
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_RejectedStructDefaults.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let ai_def_cls = vm.find_class("GearboxFramework.AIDefinition").unwrap();
+    let clean_def_cls = vm.find_class("GearboxFramework.CleanHeaderOnlyDef").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let p_nodes = vm.space.prop(ai_def_cls, "NodeList").unwrap();
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+    let comp = vm.instantiate(ai_comp_cls, "Comp_RejectedDefaults").unwrap();
+
+    for path in [
+        "GD_RejectedStructDefaults.AIDef_ChildRejectedDefaults",
+        "GD_RejectedStructDefaults.AIDef_StandaloneRejectedDefaults",
+    ] {
+        let aidef = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            vm.defs.is_skipped_or_inherited(&vm.space, aidef, p_nodes),
+            "{path}: rejected struct default stream must taint NodeList"
+        );
+        vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(aidef))).unwrap();
+        let before = vm.space.heap.committed_writes();
+        match vm.call(f_clear, Some(comp), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{path}: {n}");
+                assert!(n.what.contains("AIDef.NodeList was skipped"), "{path}: {n}");
+            }
+            other => panic!("{path}: expected NotRead on rejected struct default stream, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "{path}: zero writes");
+        assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(aidef)));
+    }
+
+    // Header-only 52-byte ScriptStruct remains clean.
+    let clean_nodes = vm.space.prop(clean_def_cls, "NodeList").unwrap();
+    let clean_obj = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_RejectedStructDefaults.CleanDef_HeaderOnly").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, clean_obj, clean_nodes),
+        "52-byte header-only ScriptStruct (0 default bytes) must remain clean"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
