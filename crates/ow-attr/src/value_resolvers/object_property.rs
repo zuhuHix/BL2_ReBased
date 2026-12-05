@@ -124,39 +124,44 @@ fn target_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<
             _ => return Err(bad(format!("{WHO}: PropertyName is not declared as a scalar name"))),
         }
     };
-    ensure_loaded(cx, context)?;
-    let space = cx.world.parts().space;
-    let class = space.heap.get(context)?.class;
-    let Some(prop) = space.classes.prop(class, property) else {
-        // Missing property returns Target::Neither (0.0 / 0.0 / None) once the class chain is proven complete;
-        // if an unknown native stand-in sits on the ancestry, keep NotRead (NATIVE_ATTR_RESOLVER_GAPS.md s7.4).
-        is_a_complete(space, class, &[], WHO, RECORD_GAPS)?;
-        return Ok(Target::Neither);
+    // Inspect the class declaration before loading `context` so missing or non-attribute properties
+    // (`Target::Neither`, never dereferencing `context`'s slots) trigger zero loads.
+    let target = {
+        let space = cx.world.parts().space;
+        let class = space.heap.get(context)?.class;
+        let Some(prop) = space.classes.prop(class, property) else {
+            // Missing property returns Target::Neither (0.0 / 0.0 / None) once the class chain is proven complete;
+            // if an unknown native stand-in sits on the ancestry, keep NotRead (NATIVE_ATTR_RESOLVER_GAPS.md s7.4).
+            is_a_complete(space, class, &[], WHO, RECORD_GAPS)?;
+            return Ok(Target::Neither);
+        };
+        let decl = space.classes.decl(prop).ok_or_else(|| {
+            bad(format!("property {prop:?} has no declaration"))
+        })?;
+        let what = space.names.text(property).into_owned();
+        if decl.is_stack_attribute() {
+            if decl.array_dim < 1 {
+                return Err(bad(format!("{WHO}: {what} has array_dim {}", decl.array_dim)));
+            }
+            Target::Stack {
+                prop,
+                companions: decl.attr,
+                kind: num_kind(&decl.kind, &what)?,
+            }
+        } else if decl.is_plain_attribute() {
+            if decl.array_dim < 1 {
+                return Err(bad(format!("{WHO}: {what} has array_dim {}", decl.array_dim)));
+            }
+            Target::Plain {
+                prop,
+                kind: num_kind(&decl.kind, &what)?,
+            }
+        } else {
+            return Ok(Target::Neither);
+        }
     };
-    let decl = space.classes.decl(prop).ok_or_else(|| {
-        bad(format!("property {prop:?} has no declaration"))
-    })?;
-    let what = space.names.text(property).into_owned();
-    if decl.is_stack_attribute() {
-        if decl.array_dim < 1 {
-            return Err(bad(format!("{WHO}: {what} has array_dim {}", decl.array_dim)));
-        }
-        Ok(Target::Stack {
-            prop,
-            companions: decl.attr,
-            kind: num_kind(&decl.kind, &what)?,
-        })
-    } else if decl.is_plain_attribute() {
-        if decl.array_dim < 1 {
-            return Err(bad(format!("{WHO}: {what} has array_dim {}", decl.array_dim)));
-        }
-        Ok(Target::Plain {
-            prop,
-            kind: num_kind(&decl.kind, &what)?,
-        })
-    } else {
-        Ok(Target::Neither)
-    }
+    ensure_loaded(cx, context)?;
+    Ok(target)
 }
 
 fn target(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<Target, AttrError> {
@@ -278,16 +283,6 @@ fn read_only_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Resu
             )));
         }
     };
-    if not_resident(space, defs, context)? {
-        return Err(NotYet::not_read(
-            format!(
-                "{READ_ONLY_WHO}: context {} is not loaded (a load is a write)",
-                class_path(space, context)
-            ),
-            RECORD_GAPS,
-        )
-        .into());
-    }
     let class = space.heap.get(context)?.class;
     let Some(prop) = space.classes.prop(class, property) else {
         is_a_complete(space, class, &[], READ_ONLY_WHO, RECORD_GAPS)?;
@@ -315,6 +310,17 @@ fn read_only_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Resu
             space.names.text(property),
             decl.array_dim
         )));
+    }
+    // Check residency only when a numeric property slot on `context` will actually be dereferenced.
+    if not_resident(space, defs, context)? {
+        return Err(NotYet::not_read(
+            format!(
+                "{READ_ONLY_WHO}: context {} is not loaded (a load is a write)",
+                class_path(space, context)
+            ),
+            RECORD_GAPS,
+        )
+        .into());
     }
     let val = number(
         "a read-only object property",

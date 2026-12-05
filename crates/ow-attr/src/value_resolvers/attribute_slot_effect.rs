@@ -14,14 +14,13 @@
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, EvalCx, ValueResolver, WorldParts};
 use crate::eval::{
-    byte, class_path, is_a_complete, name, not_resident, parity, required, scalar_field,
-    scalar_struct_field,
+    byte, class_path, name, not_resident, parity, required, scalar_field, scalar_struct_field,
 };
 use crate::registry::AttributeSystem;
 
@@ -88,6 +87,72 @@ fn inventory_definition(
     }
 }
 
+/// Classification of a context's `Engine.WillowInventory` ancestry in one child-to-parent walk, stopping before
+/// walking above `Engine.WillowInventory` so a known inventory subclass never trips on an ancestor stand-in.
+enum InventoryKind {
+    NotInventory,
+    Bare,
+    Weapon,
+    Item,
+    UnknownSubclass(String),
+}
+
+fn classify_inventory(space: &ObjectSpace, class: ClassId) -> Result<InventoryKind, AttrError> {
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    let mut own_path: Option<String> = None;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            return Err(NotYet::not_read(
+                format!("{WHO}: class ancestry longer than 256 classes"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{WHO}: class ancestry hit a class with no layout ({c:?})"),
+                RECORD_GAPS,
+            )
+            .into());
+        };
+        let path = layout.path().as_str();
+        if own_path.is_none() {
+            own_path = Some(path.to_string());
+        }
+        if path.eq_ignore_ascii_case(WILLOW_WEAPON) {
+            return Ok(InventoryKind::Weapon);
+        }
+        if path.eq_ignore_ascii_case(WILLOW_ITEM) {
+            return Ok(InventoryKind::Item);
+        }
+        if path.eq_ignore_ascii_case(WILLOW_INVENTORY) {
+            let own = own_path.unwrap_or_default();
+            if own.eq_ignore_ascii_case(WILLOW_INVENTORY) || own.eq_ignore_ascii_case(ENGINE_WEAPON) {
+                return Ok(InventoryKind::Bare);
+            }
+            return Ok(InventoryKind::UnknownSubclass(own));
+        }
+        if space.classes.is_native(c) {
+            return Err(NotYet::not_read(
+                format!("{WHO}: class ancestry runs through the engine-native stand-in {path}"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        if layout.super_class().is_none() && !path.eq_ignore_ascii_case("Core.Object") {
+            return Err(NotYet::not_read(
+                format!("{WHO}: class ancestry stops at {path}, whose super class is not known"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(InventoryKind::NotInventory)
+}
+
 /// Off read (`NATIVE_ATTR_RESOLVER_GAPS.md` section 3.3, Hub ruling R1; UNVERIFIED in game). Pure read: writes, loads,
 /// and interns nothing.
 fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, AttrError> {
@@ -113,9 +178,20 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
     if slot_prop >= 2 || slot_name == NameId::NONE {
         return Ok(0.0);
     }
-    if !is_a_complete(space, context_class, &[WILLOW_INVENTORY], WHO, RECORD_GAPS)? {
-        return Ok(0.0);
-    }
+    // Classify before checking `context` residency so non-inventory and bare `WillowInventory`/`Engine.Weapon`
+    // contexts (which never dereference any slot on `context`) return 0.0 without requiring residency.
+    let def_field = match classify_inventory(space, context_class)? {
+        InventoryKind::NotInventory | InventoryKind::Bare => return Ok(0.0),
+        InventoryKind::Weapon => "WeaponTypeDefinition",
+        InventoryKind::Item => "ItemDefinition",
+        InventoryKind::UnknownSubclass(path) => {
+            return Err(NotYet::not_read(
+                format!("{WHO}: GetInventoryDefinition for subclass {path}"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+    };
     if not_resident(space, defs, context)? {
         return Err(NotYet::not_read(
             format!("{WHO}: context {} is not loaded (a load is a write)", class_path(space, context)),
@@ -124,21 +200,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         .into());
     }
     // Virtual WillowInventory.GetInventoryDefinition() (UNVERIFIED fitted layout match).
-    let def_opt = if is_a_complete(space, context_class, &[WILLOW_WEAPON], WHO, RECORD_GAPS)? {
-        inventory_definition(space, context, "WeaponTypeDefinition")?
-    } else if is_a_complete(space, context_class, &[WILLOW_ITEM], WHO, RECORD_GAPS)? {
-        inventory_definition(space, context, "ItemDefinition")?
-    } else {
-        let path = class_path(space, context);
-        if path.eq_ignore_ascii_case(WILLOW_INVENTORY) || path.eq_ignore_ascii_case(ENGINE_WEAPON) {
-            return Ok(0.0);
-        }
-        return Err(NotYet::not_read(
-            format!("{WHO}: GetInventoryDefinition for subclass {path}"),
-            RECORD_GAPS,
-        )
-        .into());
-    };
+    let def_opt = inventory_definition(space, context, def_field)?;
     let Some(def) = def_opt else {
         return Ok(0.0);
     };

@@ -23,7 +23,7 @@ use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
-use super::{RECORD, ensure_loaded, is_a, native_stand_in, not_declared};
+use super::{RECORD, ensure_loaded, native_stand_in, not_declared};
 use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx, WorldParts};
 use crate::eval::{class_path, not_resident, scalar_field};
 use crate::registry::AttributeSystem;
@@ -92,13 +92,17 @@ enum BodyPawnKind {
 }
 
 fn body_pawn_kind(space: &ObjectSpace, obj: ObjRef) -> Result<BodyPawnKind, AttrError> {
-    if is_a(space, obj, WILLOW_PAWN)? {
+    let class = space.heap.get(obj)?.class;
+    if space.classes.by_path(WILLOW_PAWN).is_some_and(|b| space.classes.is_child_of(class, b)) {
         return Ok(BodyPawnKind::Pawn);
     }
-    if is_a(space, obj, WILLOW_VEHICLE_BASE)? {
+    if space
+        .classes
+        .by_path(WILLOW_VEHICLE_BASE)
+        .is_some_and(|b| space.classes.is_child_of(class, b))
+    {
         return Ok(BodyPawnKind::Vehicle);
     }
-    let class = space.heap.get(obj)?.class;
     if let Some(path) = native_stand_in(space, class) {
         return Err(NotYet::not_read(
             format!("{WHO}: whether the native stand-in class {path} implements IBodyPawn"),
@@ -151,6 +155,10 @@ fn get_a_willow_pawn(
                         "{WHO}: vehicle Driver chain cycled or exceeded {MAX_DRIVER_HOPS} hops"
                     )));
                 }
+                // Non-IBodyPawn drivers are never dereferenced, so check their class before requiring residency.
+                if matches!(body_pawn_kind(space, next)?, BodyPawnKind::None) {
+                    return Ok(None);
+                }
                 if not_resident(space, defs, next)? {
                     return Err(NotYet::not_read(
                         format!(
@@ -183,12 +191,24 @@ pub fn equipped_off(
     ensure_loaded(cx, resolver)?;
     let WorldParts { space, defs, .. } = cx.world.parts();
     let (space, defs): (&ObjectSpace, Option<&ow_defs::DefStore>) = (space, defs.as_deref());
-    if is_a(space, s, EQUIP_ABLE_ITEM)? {
+    let src_class = space.heap.get(s)?.class;
+    if space
+        .classes
+        .by_path(EQUIP_ABLE_ITEM)
+        .is_some_and(|b| space.classes.is_child_of(src_class, b))
+    {
         return Ok(Some(s));
     }
     let Some(pawn) = get_a_willow_pawn(space, defs, s)? else {
         return Ok(None);
     };
+    if not_resident(space, defs, resolver)? {
+        return Err(NotYet::not_read(
+            format!("{WHO}: resolver is not loaded (a load is a write)"),
+            RECORD_BODY_PAWN,
+        )
+        .into());
+    }
     let location = match scalar_field(space, resolver, "EquipmentLocation")? {
         (Value::Byte(b), PropKind::Byte { .. }) => *b,
         _ => {

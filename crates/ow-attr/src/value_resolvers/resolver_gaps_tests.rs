@@ -322,6 +322,22 @@ fn attribute_slot_effect_off_refusals_and_reference_unchanged() {
         .unwrap();
     assert_not_read(read_both(&mut s.fx, a_grade, lazy_gun).unwrap_err(), "is not loaded");
 
+    // Unloaded bare Engine.WillowInventory / Engine.Weapon never dereference slots -> 0.0 without loading.
+    let lazy_bare_inv = s
+        .fx
+        .w
+        .space
+        .alloc_stand_in(s.willow_inv, "LazyBareInv", Origin::Default { class: s.willow_inv })
+        .unwrap();
+    let lazy_bare_wpn = s
+        .fx
+        .w
+        .space
+        .alloc_stand_in(s.engine_weapon, "LazyBareWpn", Origin::Default { class: s.engine_weapon })
+        .unwrap();
+    assert_eq!(read_both(&mut s.fx, a_grade, lazy_bare_inv).unwrap(), 0.0);
+    assert_eq!(read_both(&mut s.fx, a_grade, lazy_bare_wpn).unwrap(), 0.0);
+
     let lazy_def = s
         .fx
         .w
@@ -698,13 +714,20 @@ fn object_property_and_read_only_off_and_reference_invariance() {
     fx.w.space.write(holder, PropAddr::scalar(pf), Value::Float(f32::INFINITY)).unwrap();
     assert_bad_data(read_both(&mut fx, a_f, holder).unwrap_err(), "non-finite");
 
-    // Unloaded context on ReadOnlyObjectProperty -> NotRead, zero loads.
+    // Unloaded context on ReadOnlyObjectProperty: numeric property -> NotRead (zero loads), while missing or
+    // non-numeric property (never dereferencing slots) -> 0.0 (zero loads). Same for ObjectProperty on missing/plain.
     let lazy_holder = fx
         .w
         .space
         .alloc_stand_in(child_c, "LazyHolder", Origin::Default { class: child_c })
         .unwrap();
     assert_not_read(read_both(&mut fx, a_i, lazy_holder).unwrap_err(), "is not loaded");
+    assert_eq!(read_both(&mut fx, a_bool, lazy_holder).unwrap(), 0.0);
+    assert_eq!(read_both(&mut fx, a_miss, lazy_holder).unwrap(), 0.0);
+    let op_lazy_plain = fx.property_attr("OPLazyPlain", lazy_holder, "PlainFloat");
+    let op_lazy_miss = fx.property_attr("OPLazyMiss", lazy_holder, "NoSuchField");
+    assert_eq!(read_both(&mut fx, op_lazy_plain, lazy_holder).unwrap(), 0.0);
+    assert_eq!(read_both(&mut fx, op_lazy_miss, lazy_holder).unwrap(), 0.0);
 
     // ParityMode::Reference: ReadOnlyObjectProperty refuses with unregistered-class NotRead (availability, value, base, storage).
     set_mode(&mut fx, ParityMode::Reference);

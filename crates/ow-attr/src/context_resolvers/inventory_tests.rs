@@ -353,6 +353,16 @@ fn off_equipped_forwards_vehicles_guards_cycles_and_refuses_unloaded() {
     bp.w.set(bp.vehicle, "Driver", Value::Object(Some(lazy_pawn)));
     let text = not_read_text(walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w));
     assert!(text.contains("vehicle driver") && text.contains("is not loaded"), "{text}");
+
+    // Unloaded non-IBodyPawn Driver is never dereferenced -> Ok(None) without loading.
+    let bare_pawn_class = bp.w.space.heap.get(bp.bare_pawn).unwrap().class;
+    let lazy_non_body = bp
+        .w
+        .space
+        .alloc_stand_in(bare_pawn_class, "LazyNonBody", Origin::Default { class: bare_pawn_class })
+        .unwrap();
+    bp.w.set(bp.vehicle, "Driver", Value::Object(Some(lazy_non_body)));
+    assert_eq!(walk(&bp.sys, &[Some(bp.r)], Some(bp.vehicle), &mut bp.w), Ok(None));
 }
 
 /// Section 2: an ancestry running through an engine-native stand-in cannot prove non-`IBodyPawn` and returns
