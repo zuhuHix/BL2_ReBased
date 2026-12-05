@@ -1447,13 +1447,28 @@ impl Vm {
     }
 
     /// Whether [`Vm::call`] of `f` with `args` would be refused at the call's entry, without making the call or
-    /// changing anything: the same argument binding, and for a script function the same entry checks
-    /// (`interp::check_entry`, shared with the call). Lane FIX-RUN-BEHAVIORS, review r2 of #439: a walk checks
-    /// every call before it makes the first. A service borrow still held is the call's own first refusal
-    /// (`VmError::ServiceBorrowed`), checked here the same way (review r1 of #631, item 3).
+    /// changing anything: the same service-borrow check, argument binding, dispatch step-limit check, and dispatch
+    /// branch (`invoke()`'s native / host-override / bytecode checks, shared with the call). Lane FIX-RUN-BEHAVIORS,
+    /// review r2 of #439: a walk checks every call before it makes the first. A service borrow still held is the
+    /// call's own first refusal (`VmError::ServiceBorrowed`), checked here the same way (review r1 of #631, item 3).
     pub fn check_call(&self, f: FuncId, args: Vec<Value>) -> Result<(), VmError> {
         self.services.check_none_borrowed()?;
         let bound = self.bind_args(f, args)?;
+        // Match `call()` + `invoke()`'s `tick()` step check for the dispatch step itself.
+        let next_steps = if self.active_calls == 0 {
+            1
+        } else {
+            self.steps.saturating_add(1)
+        };
+        if next_steps > self.limits.step_limit {
+            return Err(VmError::StepLimit);
+        }
+        // Match `invoke()`: a script function with a host override (`binding.is_some()`) dispatches directly to
+        // `run_native` without requiring package bytecode or a script frame.
+        let function = &self.functions[f.index()];
+        if function.decl.native_key.is_none() && function.binding.is_some() {
+            return Ok(());
+        }
         crate::interp::check_entry(self, f, &bound)
     }
 
