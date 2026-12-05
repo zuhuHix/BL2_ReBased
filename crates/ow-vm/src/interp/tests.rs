@@ -2781,3 +2781,67 @@ fn the_call_checks_leave_the_decode_cache_cold() {
     assert_eq!(r.vm.call(f, Some(o), vec![Value::Int(40), Value::Int(2)]).unwrap().ret, Value::Int(42));
     assert!(r.vm.is_decoded(f), "the call caches its decode");
 }
+
+/// Review r2 of #826 (MED 3): a caught panic inside a VM call (direct native or through bytecode frames and
+/// expression nesting) unwinds `active_calls`, `script_depth`, `code.frames`, `code.live_slots`, `code.stack`, and
+/// `code.nesting`, so the next top-level call starts with a fresh `steps = 0` budget.
+#[test]
+fn a_caught_panic_unwinds_active_calls_depth_frames_and_resets_next_step_budget() {
+    let mut r = start(ParityMode::Off);
+    let o = r.object("Core.Foo");
+    let poke = r.vm.find_function("Core.Foo.PokeAndPeek").unwrap();
+    let sum = r.vm.find_function("Core.Foo.SumTo").unwrap();
+    r.vm.register_native_for(
+        poke,
+        Rc::new(move |c| {
+            // Spend steps inside a nested bytecode call before panicking.
+            c.vm.call(sum, c.this, vec![Value::Int(4)])?;
+            panic!("simulated panic inside native called from bytecode");
+        }),
+    )
+    .unwrap();
+
+    // 1. Panic through bytecode (`CallPoke` -> `PokeAndPeek` -> `Sum(4)` -> panic).
+    r.vm.limits.step_limit = 500;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = r.call("Core.Foo.CallPoke", Some(o), vec![]);
+    }));
+    assert!(caught.is_err(), "panic must propagate to catch_unwind");
+    assert_eq!(r.vm.active_calls(), 0, "active_calls unwound");
+    assert_eq!(r.vm.script_depth(), 0, "script_depth unwound");
+    assert!(r.vm.code.frames.is_empty(), "bytecode frames popped");
+    assert_eq!(r.vm.code.live_slots, 0, "live_slots unwound");
+    assert!(r.vm.code.stack.is_empty(), "call stack popped");
+    assert_eq!(r.vm.code.nesting, 0, "expression nesting unwound");
+    let steps_before = r.vm.steps();
+    assert!(steps_before > 10, "aborted call spent steps: {steps_before}");
+
+    // Cap `step_limit` at `steps_before`: if `active_calls` had leaked, the next top-level call would not reset
+    // `steps = 0` and would immediately fail with `VmError::StepLimit`.
+    r.vm.limits.step_limit = steps_before;
+    let next = r.call("Core.Foo.Answer", Some(o), vec![]).unwrap();
+    assert_eq!(next.ret, Value::Int(42));
+    assert!(
+        r.vm.steps() < steps_before,
+        "next top-level call ran on a fresh step budget ({} < {steps_before})",
+        r.vm.steps()
+    );
+
+    // 2. Direct top-level native call panicking (`Vm::call` -> `PokeAndPeek` -> `Sum(4)` -> panic).
+    r.vm.limits.step_limit = 500;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = r.vm.call(poke, Some(o), vec![Value::Int(0)]);
+    }));
+    assert!(caught.is_err(), "direct native panic must propagate");
+    assert_eq!(r.vm.active_calls(), 0, "active_calls unwound on direct native panic");
+    assert_eq!(r.vm.script_depth(), 0, "script_depth unwound on direct native panic");
+    assert!(r.vm.code.frames.is_empty() && r.vm.code.stack.is_empty() && r.vm.code.nesting == 0);
+    let direct_steps = r.vm.steps();
+    assert!(direct_steps > 10, "aborted direct call spent steps: {direct_steps}");
+    r.vm.limits.step_limit = direct_steps;
+    assert_eq!(
+        r.call("Core.Foo.Answer", Some(o), vec![]).unwrap().ret,
+        Value::Int(42)
+    );
+    assert!(r.vm.steps() < direct_steps);
+}
