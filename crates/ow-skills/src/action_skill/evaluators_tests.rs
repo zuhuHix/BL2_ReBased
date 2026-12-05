@@ -765,3 +765,43 @@ fn vehicle_passenger_off_cooked_upk_without_get_vehicle_ufunction() {
     set(&mut vm, wpc, "Pawn", Value::Object(Some(veh)));
     assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
 }
+
+/// Pre-Sol audit (#853): `callable_method` uses `Vm::is_bound_unaudited(f)` so package-scoped natives registered via
+/// `register_native_in` are recognized and read-only evaluation never records bogus entries in `vm.native_shadows()`.
+#[test]
+fn callable_method_recognizes_package_scoped_native_without_shadow_audit_pollution() {
+    let mut fx = Fx::new();
+    let obj = PropKind::Object { class: fx.object };
+    let actor_c = fx.define("Engine.Actor", None, vec![]);
+    let ctrl_c = fx.define("Engine.Controller", Some(actor_c), vec![("Pawn", obj.clone())]);
+    let _wpc_c = fx.define("WillowGame.WillowPlayerController", Some(ctrl_c), vec![]);
+    let pawn_c = fx.define("Engine.Pawn", Some(actor_c), vec![("DrivenVehicle", obj.clone())]);
+    let veh_c = fx.define("Engine.Vehicle", Some(pawn_c), vec![]);
+    let wveh_base_c = fx.define("WillowGame.WillowVehicleBase", Some(veh_c), vec![]);
+    let _wveh_c = fx.define("WillowGame.WillowVehicle", Some(wveh_base_c), vec![]);
+    let wpc = fx.obj("WillowGame.WillowPlayerController", "Wpc");
+    let pawn = fx.obj("Engine.Pawn", "Pawn");
+    let veh = fx.obj("WillowGame.WillowVehicle", "Runner");
+    let eval = fx.obj("WillowGame.VehiclePassengerExpressionEvaluator", "VehEval");
+    let space = std::mem::take(&mut fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    vm.audit_native_shadows();
+    declare_fn(&mut vm, NATIVE_PATHS[6], vec![obj.clone()], Some(PropKind::Bool));
+    Pack.register(&mut vm).unwrap();
+    // Register GetVehicle via package-scoped `register_native_in` (invisible to global `vm.has_native`).
+    let gv_f = declare_fn(&mut vm, "Engine.Pawn.GetVehicle", vec![], Some(obj));
+    vm.declare_method(pawn_c, "GetVehicle", None, gv_f).unwrap();
+    let gv_key = vm.function(gv_f).unwrap().native_key.clone().unwrap();
+    vm.register_native_in("Engine", &gv_key, Rc::new(move |_| Ok(Value::Object(Some(veh)))))
+        .unwrap();
+
+    set(&mut vm, wpc, "Pawn", Value::Object(Some(pawn)));
+    set(&mut vm, eval, "bDriver", Value::Bool(true));
+    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+    assert!(vm.native_shadows().is_empty(), "callable_method must not pollute native_shadows(): {:?}", vm.native_shadows());
+}

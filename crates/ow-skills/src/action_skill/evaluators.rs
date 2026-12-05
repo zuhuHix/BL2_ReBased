@@ -231,11 +231,8 @@ fn callable_method(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ow_objec
     let Some(decl) = vm.function(f) else {
         return Ok(None);
     };
-    if decl.is_native() {
-        let bound = decl.native_key.as_deref().is_some_and(|k| vm.has_native(k));
-        if !bound {
-            return Ok(None);
-        }
+    if decl.is_native() && !vm.is_bound_unaudited(f) {
+        return Ok(None);
     }
     Ok(Some(f))
 }
