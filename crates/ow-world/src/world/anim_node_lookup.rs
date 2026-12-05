@@ -27,10 +27,15 @@
 //! - **`SlotNodes`** (section 2): the tick list's `AnimNodeSlot` nodes (subclasses included), in tick order.
 //!
 //! **Refusals kept, each with nothing written or loaded:**
-//! - an unloaded template component or body class is #529's refusal ([`refusal`]);
-//! - a planned copy that skips the initialisation (the template component's `bAnimTreeInitialised` set) has no tick
-//!   list, and the note's gather path for that case was not read: `NotYet { NotRead }` ([`NO_TICK_LIST`]);
-//! - no body class: `NotYet { NotRead }` ([`NO_BODY_CLASS`]), as before;
+//! - an unloaded template component, stance, or body class is #529's refusal ([`refusal`]);
+//! - a failed body class or stance handle is `NotYet { NotPorted }` (`NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md`
+//!   section 4.2, UNVERIFIED in game);
+//! - a planned copy that skips the initialisation (`!plan.initialise`) traverses the template tree in pre-order DFS
+//!   order (`[plan.template]` followed by `plan.nodes`) for `find_node`, searches `plan.controls` for `find_control`,
+//!   and leaves `SlotNodes` empty (section 4.1, UNVERIFIED in game);
+//! - `BodyClass == None` executes `ArmBoneBlend`, `LeftHandIK`, `bUsingFootIK`, and `SlotNodes` normally, sets
+//!   `HeadLookAt = None`, and resolves `AimOffset` via `CurrentStance.AimOffsetName` -> `BodyClass.AimOffsetNodeName`
+//!   -> `NameId::NONE` (section 4.3, UNVERIFIED in game);
 //! - a tree with no planned copy (only when the attach's copy check is switched off in tests) is #529's refusal
 //!   unchanged: no instance is planned, so none is there to search.
 //!
@@ -39,6 +44,7 @@
 
 use ow_core::{DetMap, NotYet};
 use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
@@ -48,6 +54,8 @@ use crate::world::anim_tree_copy::Plan;
 
 /// The analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_ANIM_NODE_LOOKUP.md";
+/// The follow-up analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md";
 /// The record of #529's refusal: the body composition's section 7, with this note (the note's rule 4).
 pub const REFUSAL_RECORD: &str =
     "docs/verification/NATIVE_INITIALIZE_BODY_COMPOSITION.md (section 7) and docs/verification/NATIVE_ANIM_NODE_LOOKUP.md";
@@ -90,20 +98,24 @@ fn script(message: String) -> VmError {
     VmError::Script { function: super::body_composition::UNIT.to_string(), message }
 }
 
-/// Whether `o` can be read without a load: not an unloaded or failed store handle.
-fn readable(vm: &Vm, o: ObjRef) -> bool {
-    !vm.defs.is_unloaded(&vm.space, o) && !vm.defs.is_failed(&vm.space, o)
-}
-
-/// `o`, refused unless readable.
+/// `o`, refused unless resident (not unloaded, failed, or short-slotted).
 fn need(vm: &Vm, o: ObjRef) -> Result<ObjRef, VmError> {
-    if readable(vm, o) { Ok(o) } else { Err(refusal()) }
+    let entry = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if short || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return Err(refusal());
+    }
+    Ok(o)
 }
 
-/// Property `name` of `o` as it stands; its class must declare it.
+/// Scalar property `name` of `o` as it stands; its class must declare it with `array_dim == 1`.
 fn get(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_text(vm, class))))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{}.{name} has array_dim {}, expected scalar (1)", class_text(vm, class), decl.array_dim)));
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -172,9 +184,52 @@ fn kept(vm: &Vm, found: Option<ObjRef>, kept_as: &str) -> Result<Option<ObjRef>,
     }
 }
 
+/// Reads `pawn.CurrentStance` when declared on `pawn`'s class; returns `Ok(None)` when absent or `None`.
+fn stance_of(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(pawn)?.class;
+    let Some(p) = vm.space.prop(class, "CurrentStance") else {
+        return Ok(None);
+    };
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script("CurrentStance has no declaration".into()))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(script(format!(
+            "{}.CurrentStance is declared as {} (array_dim {}), expected scalar object",
+            class_text(vm, class),
+            decl.kind.kind_name(),
+            decl.array_dim
+        )));
+    }
+    match vm.space.read(pawn, PropAddr::scalar(p))? {
+        Value::Object(o) => Ok(*o),
+        Value::None => Ok(None),
+        other => Err(script(format!("CurrentStance holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn is_none_name(vm: &Vm, n: NameId) -> bool {
+    if n == NameId::NONE {
+        return true;
+    }
+    let text = vm.space.names.text(n);
+    text.is_empty() || text.eq_ignore_ascii_case("None")
+}
+
 /// The lookups (module documentation) for the made `Mesh` from `template`, with the pawn's `body` class and the
 /// copy's preflight `plan` (None when no copy is planned). Reads only, writes and loads nothing.
 pub fn check(vm: &Vm, template: ObjRef, body: Option<ObjRef>, plan: Option<&Plan>) -> Result<Settled, VmError> {
+    check_for_pawn(vm, None, template, body, plan)
+}
+
+/// Like [`check`], also reading `owner.CurrentStance` (when `owner` is `Some` and declares it) for
+/// `WillowPawn.GetAimOffsetNodeName()` (`NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` section 4.3, UNVERIFIED in
+/// game).
+pub fn check_for_pawn(
+    vm: &Vm,
+    owner: Option<ObjRef>,
+    template: ObjRef,
+    body: Option<ObjRef>,
+    plan: Option<&Plan>,
+) -> Result<Settled, VmError> {
     let template = need(vm, template)?;
     if object(&get(vm, template, "AnimTreeTemplate")?).is_none() {
         // Rule 5: no tree.
@@ -183,47 +238,98 @@ pub fn check(vm: &Vm, template: ObjRef, body: Option<ObjRef>, plan: Option<&Plan
     let Some(plan) = plan else {
         return Err(refusal());
     };
-    lookups(vm, plan, body)
+    let stance = match owner {
+        Some(pawn) => stance_of(vm, pawn)?,
+        None => None,
+    };
+    lookups_with_stance(vm, plan, body, stance)
 }
 
 /// The lookups over the copy `plan` (its tick order and control order, on template objects), with the pawn's `body`
 /// class. Reads only.
 pub fn lookups(vm: &Vm, plan: &Plan, body: Option<ObjRef>) -> Result<Settled, VmError> {
-    if !plan.initialise {
-        return Err(NotYet::not_read(NO_TICK_LIST, RECORD).into());
-    }
-    let ticks = &plan.order;
+    lookups_with_stance(vm, plan, body, None)
+}
+
+/// Like [`lookups`], with optional `stance` (`Pawn.CurrentStance`) for `GetAimOffsetNodeName()` fallback
+/// (`NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` sections 4.1–4.3, UNVERIFIED in game). Reads only.
+pub fn lookups_with_stance(
+    vm: &Vm,
+    plan: &Plan,
+    body: Option<ObjRef>,
+    stance: Option<ObjRef>,
+) -> Result<Settled, VmError> {
+    let fallback_nodes: Vec<ObjRef>;
+    let search_nodes: &[ObjRef] = if plan.initialise {
+        &plan.order
+    } else {
+        // Section 4.1: when AnimNodes is uninitialised, AnimNode.FindAnimNode runs pre-order DFS GetNodes from root
+        // (matching anim_tree_copy's gather order: `[plan.template]` followed by `plan.nodes`).
+        fallback_nodes = std::iter::once(plan.template).chain(plan.nodes.iter().copied()).collect();
+        &fallback_nodes
+    };
     let controls = &plan.controls;
     let body = match body {
-        // A body class whose load failed is named, as a failed template is (review r1 of #557, item 3).
+        // Section 4.2: a failed definition-store handle is a host residency/store failure (NotPorted), not NotRead.
         Some(b) if vm.defs.is_failed(&vm.space, b) => {
-            return Err(NotYet::not_read(failed_body_class(&super::pawn_meshes::handle_path(vm, b)), RECORD).into());
+            return Err(NotYet::not_ported(failed_body_class(&super::pawn_meshes::handle_path(vm, b)), RECORD_GAPS).into());
         }
         Some(b) => Some(need(vm, b)?),
+        None => None,
+    };
+    let stance = match stance {
+        Some(s) if vm.defs.is_failed(&vm.space, s) => {
+            return Err(NotYet::not_ported(
+                format!(
+                    "InitializeBodyComposition: CurrentStance {}, whose load failed",
+                    super::pawn_meshes::handle_path(vm, s)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        Some(s) => Some(need(vm, s)?),
         None => None,
     };
     let fixed = |text: &str| vm.space.names.find(text);
     let mut out = Settled::default();
     if let Some(n) = fixed("ArmBoneBlend") {
-        out.arm_bone_blend = kept(vm, find_node(vm, ticks, n)?, "AnimNodeBlendPerBone")?;
+        out.arm_bone_blend = kept(vm, find_node(vm, search_nodes, n)?, "AnimNodeBlendPerBone")?;
     }
-    let Some(b) = body else {
-        return Err(NotYet::not_read(NO_BODY_CLASS, RECORD).into());
+    // Section 4.3: WillowPawn.GetAimOffsetNodeName() — CurrentStance.AimOffsetName (if non-None) ->
+    // BodyClass.AimOffsetNodeName (if BodyClass != None) -> NameId::NONE.
+    let stance_aim = match stance {
+        Some(s) => {
+            let n = name_of(vm, s, "AimOffsetName")?;
+            (!is_none_name(vm, n)).then_some(n)
+        }
+        None => None,
     };
-    let aim = name_of(vm, b, "AimOffsetNodeName")?;
-    out.aim_offset = kept(vm, find_node(vm, ticks, aim)?, "WillowAnimNodeAimOffset")?;
+    let aim = match stance_aim {
+        Some(n) => n,
+        None => match body {
+            Some(b) => name_of(vm, b, "AimOffsetNodeName")?,
+            None => NameId::NONE,
+        },
+    };
+    out.aim_offset = kept(vm, find_node(vm, search_nodes, aim)?, "WillowAnimNodeAimOffset")?;
     if let Some(n) = fixed("LeftHandGrip") {
         out.left_hand_ik = kept(vm, find_control(vm, controls, n)?, "SkelControlLeftHandGripWeapon")?;
     }
-    let head = name_of(vm, b, "HeadLookAtName")?;
-    out.head_look_at = kept(vm, find_control(vm, controls, head)?, "WillowSkelControl_LookAtActor")?;
+    if let Some(b) = body {
+        let head = name_of(vm, b, "HeadLookAtName")?;
+        out.head_look_at = kept(vm, find_control(vm, controls, head)?, "WillowSkelControl_LookAtActor")?;
+    }
     out.foot_ik = match fixed("WillowFootIK") {
         Some(n) => find_control(vm, controls, n)?.is_some(),
         None => false,
     };
-    for &n in ticks {
-        if is_kind(vm, n, "AnimNodeSlot")? {
-            out.slots.push(n);
+    // Section 4.1 step 4: SlotNodes scans only Mesh.AnimNodes, so it is empty when `!plan.initialise`.
+    if plan.initialise {
+        for &n in &plan.order {
+            if is_kind(vm, n, "AnimNodeSlot")? {
+                out.slots.push(n);
+            }
         }
     }
     Ok(out)
