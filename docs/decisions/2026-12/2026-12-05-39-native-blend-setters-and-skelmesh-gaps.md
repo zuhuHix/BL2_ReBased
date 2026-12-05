@@ -8,10 +8,10 @@ is **UNVERIFIED** in the running game (no live `bl-sdk` session was run).
 
 ### Decision
 
-Record clean-room behavioural contracts for a follow-up implementation lane to close every remaining behavioural
-`NotRead` stop in `crates/ow-world/src/world/blend_setters.rs` (6 of 8 sites; 2 `FIND_NOT_LOADED` loader guards stay
-unchanged) and `crates/ow-world/src/world/skeletal_mesh.rs` (1 of 8 sites, `ATTACHED` row 9; 7 residency and LOD-entry
-schema guards stay unchanged; runtime refusals remain on `main` awaiting implementation):
+Record clean-room behavioural contracts for a follow-up implementation lane covering the 7 listed behavioural `NotRead`
+stops in `crates/ow-world/src/world/blend_setters.rs` (6 of 8 sites; 2 `FIND_NOT_LOADED` loader guards stay unchanged)
+and `crates/ow-world/src/world/skeletal_mesh.rs` (1 of 8 sites, `ATTACHED` row 9; 7 residency and LOD-entry schema
+guards stay unchanged; docs-only, runtime refusals remain on `main` awaiting implementation):
 
 1. **`AnimNode.FindAllAnimNodes` (`NO_TICK_LIST` fallback):** when `SkelComponent == None`, `AnimTickArray` is empty,
    or `SkelComponent.Animations != receiver`, traverse the graph in pre-order depth-first order with first-visit
@@ -34,9 +34,8 @@ schema guards stay unchanged; runtime refusals remain on `main` awaiting impleme
      `AnimNodeSequence` subclasses, including cached-atom clearing, optional `SetForceRefPose(false)`, optional
      `Owner.OnAnimPlay`, and `LayerAbsent` if a non-looping `CameraAnim` is set).
 4. **`SkeletalMeshComponent.SetSkeletalMesh` (`ATTACHED`, row 9):**
-   - The scoped reattach guard (`FComponentReattachContext`) tests `ActorComponent.Scene` before detaching or
-     re-attaching. When `Scene` is zero/null (the port's empty-scene state), it is an exact no-op even when `bAttached`
-     is true.
+   - The scoped component reattach guard tests `ActorComponent.Scene` before detaching or re-attaching. When `Scene` is
+     zero/null (the port's empty-scene state), it is an exact no-op even when `bAttached` is true.
    - When `Scene` is non-zero (and `bAttached` is true or the old `SkeletalMesh` is `None`), refuse write-free with
      `LayerAbsent("the render scene")` rather than `NotRead`.
 

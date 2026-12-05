@@ -16,11 +16,11 @@ no decompiler output, pseudo-code, addresses, offsets, bit positions, storage wi
 structure appear here. **Every rule in this document is UNVERIFIED in the running game** (no live `bl-sdk` session was
 run).
 
-**Scope.** This note supplies clean-room behavioural contracts for a follow-up implementation lane to close every
-remaining behavioural `NotRead` stop in two `ow-world` modules (runtime refusals remain on `main` until implemented):
-- `crates/ow-world/src/world/blend_setters.rs` (8 `NotRead` sites: 6 behavioural sites closed here, 2 VM residency
+**Scope.** This note supplies clean-room behavioural contracts for a follow-up implementation lane covering the 7 listed
+behavioural `NotRead` stops in two `ow-world` modules (docs-only; runtime refusals remain on `main` until implemented):
+- `crates/ow-world/src/world/blend_setters.rs` (8 `NotRead` sites: 6 behavioural sites documented here, 2 VM residency
   guards kept unchanged);
-- `crates/ow-world/src/world/skeletal_mesh.rs` (8 `NotRead` sites: 1 behavioural site closed here, 7 VM residency and
+- `crates/ow-world/src/world/skeletal_mesh.rs` (8 `NotRead` sites: 1 behavioural site documented here, 7 VM residency and
   struct-schema guards kept unchanged).
 
 It extends [NATIVE_LINK1_TAIL_SETTERS.md](NATIVE_LINK1_TAIL_SETTERS.md) (sections 2.A, 2.B and 2.C) and
@@ -37,14 +37,14 @@ aligns with [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md) (`GIs
 
 | Line | Guard / constant | Kind | Disposition | Section |
 |---|---|---|---|---|
-| 101 | `NO_TICK_LIST` (`SkelComponent == None`) | Behavioural | **Closed:** fallback to depth-first `GetNodes` traversal | Section 1 |
-| 111 | `NO_TICK_LIST` (empty `AnimTickArray` or `Animations != receiver`) | Behavioural | **Closed:** fallback to depth-first `GetNodes` traversal | Section 1 |
+| 101 | `NO_TICK_LIST` (`SkelComponent == None`) | Behavioural | **Documented:** fallback to depth-first `GetNodes` traversal | Section 1 |
+| 111 | `NO_TICK_LIST` (empty `AnimTickArray` or `Animations != receiver`) | Behavioural | **Documented:** fallback to depth-first `GetNodes` traversal | Section 1 |
 | 104 | `FIND_NOT_LOADED` (`SkelComponent` unloaded) | VM loader guard | **Keep unchanged** (a load is a write) | Section 1.3 |
 | 117 | `FIND_NOT_LOADED` (candidate node unloaded) | VM loader guard | **Keep unchanged** (a load is a write; apply to traversed child nodes too) | Section 1.3 |
-| 217 | `unread_body(&path)` (`SetBlendTarget` subclass dispatch) | Behavioural | **Closed:** full 9-class census (3 native bodies) + all 6 registration keys | Section 2.1 |
-| 239 | `NOT_RENDERED_COMPONENT` (`SkelComponent` None or unloaded on not-rendered check) | Mixed | **Closed for None** (native dereferences without null check -> script/receiver error); **keep unchanged** for unloaded handle | Section 2.3 |
-| 244 | `NOT_RENDERED_FLAG` (engine-wide flag in not-rendered test) | Behavioural | **Closed:** confirmed `GIsEditor` (`false` in shipping game) | Section 2.2 |
-| 293 | `SET_ACTIVE_CHILD` (`AnimNodeBlendList.SetActiveChild`) | Behavioural | **Closed:** full 20-class census (1 shared native body + `ReplayAnim` / `PlayAnim`) | Section 3 |
+| 217 | `unread_body(&path)` (`SetBlendTarget` subclass dispatch) | Behavioural | **Documented:** full 9-class census (3 native bodies) + all 6 registration keys | Section 2.1 |
+| 239 | `NOT_RENDERED_COMPONENT` (`SkelComponent` None or unloaded on not-rendered check) | Mixed | **Documented for None** (native dereferences without null check -> script/receiver error); **keep unchanged** for unloaded handle | Section 2.3 |
+| 244 | `NOT_RENDERED_FLAG` (engine-wide flag in not-rendered test) | Behavioural | **Documented:** confirmed `GIsEditor` (`false` in shipping game) | Section 2.2 |
+| 293 | `SET_ACTIVE_CHILD` (`AnimNodeBlendList.SetActiveChild`) | Behavioural | **Documented:** full 20-class census (1 shared native body + `ReplayAnim` / `PlayAnim`) | Section 3 |
 
 ### 0.2 `crates/ow-world/src/world/skeletal_mesh.rs` (8 sites)
 
@@ -53,7 +53,7 @@ aligns with [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md) (`GIs
 | 175 | receiver load failed | VM loader guard | **Keep unchanged** | Section 4.3 |
 | 178 | receiver unloaded handle | VM loader guard | **Keep unchanged** | Section 4.3 |
 | 185 | `CUT` (receiver stand-in / cut layout) | VM loader guard | **Keep unchanged** | Section 4.3 |
-| 238 | `ATTACHED` (row 9: `bAttached` set) | Behavioural | **Closed:** reattach guard is a no-op when `ActorComponent.Scene` is zero; `LayerAbsent("the render scene")` when `Scene` is non-zero | Section 4 |
+| 238 | `ATTACHED` (row 9: `bAttached` set) | Behavioural | **Documented:** reattach guard is a no-op when `ActorComponent.Scene` is zero; `LayerAbsent("the render scene")` when `Scene` is non-zero | Section 4 |
 | 327 | `LOD_ENTRY` (`SkelMeshComponentLODInfo` struct lookup) | Schema guard | **Keep unchanged** | Section 4.3 |
 | 350 | `LOD_ENTRY` (`SkelMeshComponentLODInfo` member shape) | Schema guard | **Keep unchanged** | Section 4.3 |
 | 376 | `OLD_UNLOADED` / `NEW_UNLOADED` | VM loader guard | **Keep unchanged** | Section 4.3 |
@@ -165,7 +165,7 @@ For a call `SetBlendTarget(BlendTarget, BlendTime)`:
 - **Clamping and storing the target:** `BlendTarget` is clamped into `[0.0, 1.0]` (values below `0.0`, as well as
   `NaN`, clamp to `0.0`; values at or above `1.0` clamp to `1.0`), and written to `Child2WeightTarget`.
 - **Not-rendered shortcut (`NOT_RENDERED_COMPONENT`):** the shortcut triggers when `bSkipBlendWhenNotRendered` is true,
-  `SkelComponent.bRecentlyRendered` is false, and `GIsEditor` is false. Notably, `AnimNodeBlend::SetBlendTarget` does
+  `SkelComponent.bRecentlyRendered` is false, and `GIsEditor` is false. Notably, `AnimNodeBlend.SetBlendTarget` does
   **not** null-check `SkelComponent` before reading `bRecentlyRendered` when `bSkipBlendWhenNotRendered` is true: a
   null `SkelComponent` with `bSkipBlendWhenNotRendered` true dereferences a null pointer in the native.
 - **Timed vs. immediate update:**
@@ -315,19 +315,19 @@ implementation each:
 
 ### 4.1 Native behaviour of the scoped reattach guard (steps 5 and 13)
 
-In [NATIVE_SKELMESH_MESH_CHANGE.md](NATIVE_SKELMESH_MESH_CHANGE.md), step 5 constructs a scoped component reattach
-context (`FComponentReattachContext`) around the `SkeletalMesh` swap and step 13 destroys it. Reading both constructor
-and destructor directly settles row 9 (`ATTACHED`, line 238 of `crates/ow-world/src/world/skeletal_mesh.rs`):
+In [NATIVE_SKELMESH_MESH_CHANGE.md](NATIVE_SKELMESH_MESH_CHANGE.md), step 5 sets up a scoped component reattach guard
+around the `SkeletalMesh` swap and step 13 tears it down. Reading both enter and exit behaviour directly settles row 9
+(`ATTACHED`, line 238 of `crates/ow-world/src/world/skeletal_mesh.rs`):
 
-- **Activation gate (step 5, before `SkeletalMesh = NewMesh`):** the context becomes active only when
+- **Activation gate (step 5, before `SkeletalMesh = NewMesh`):** the reattach guard becomes active only when
   `ActorComponent.Scene` is non-zero **and** either `bAttached` is true or `IsValidComponent()` is false. Whenever
-  `ActorComponent.Scene` is zero/null — or whenever `bAttached` is false and `IsValidComponent()` is true — the context
-  stays inactive and performs **no** `Detach`, leaves `Owner` and `Scene` untouched, and does nothing at step 13.
-- **Active teardown (step 5, non-zero `Scene`):** records the component, calls `Detach(bWillReattach = true)` when
+  `ActorComponent.Scene` is zero/null — or whenever `bAttached` is false and `IsValidComponent()` is true — the guard
+  stays inactive and performs **no** detach, leaves `Owner` and `Scene` untouched, and does nothing at step 13.
+- **Active teardown (step 5, non-zero `Scene`):** remembers the component, detaches it with reattach pending when
   `bAttached` is true, saves `Owner` and clears `Component.Owner = None`, and saves `Scene` and clears
   `Component.Scene = 0`.
 - **Active restore (step 13, after `SkeletalMesh = NewMesh` and the bone/tree/transform updates):** when active, checks
-  `IsValidComponent()` (calling `Detach(bWillReattach = true)` again if valid and still attached), restores saved
+  `IsValidComponent()` (detaching again with reattach pending if valid and still attached), restores saved
   `Component.Scene` and `Component.Owner`, calls `Attach()` when valid (for `SkeletalMeshComponent`, creating
   render/physics state and running `UpdateSkelPose` to rebuild `SpaceBases`, per
   [NATIVE_BONE_TRANSFORM_LAYER.md](NATIVE_BONE_TRANSFORM_LAYER.md) and
