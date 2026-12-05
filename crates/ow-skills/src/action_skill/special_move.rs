@@ -123,7 +123,6 @@
 
 use std::rc::Rc;
 
-use ow_combat::hit::bind;
 use ow_core::NotYet;
 use ow_object::ids::{FuncId, ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
@@ -1111,18 +1110,20 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         {
             continue;
         }
-        let declared_native = vm
-            .find_function(path)
-            .ok()
-            .is_some_and(|id| vm.function(id).is_some_and(|d| d.is_native()));
-        bind(vm, path, f)?;
-        if declared_native {
-            marker
-                .try_borrow_mut()
-                .map_err(|_| VmError::ServiceBorrowed("SpecialMoveBound"))?
-                .resolved
-                .insert(path);
+        let Ok(id) = vm.find_function(path) else {
+            continue;
+        };
+        if !vm.function(id).is_some_and(|d| d.is_native()) {
+            continue;
         }
+        if !vm.is_bound(id) {
+            vm.register_native_for(id, f)?;
+        }
+        marker
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("SpecialMoveBound"))?
+            .resolved
+            .insert(path);
     }
     Ok(())
 }
