@@ -270,6 +270,16 @@ greater than the den's `PatrolRadius`. False otherwise, including with no den.
 
 ## Open questions
 
+*Read since (2026-12-04) in
+[NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md) sections 2.1–2.5: open questions
+1, 3, 4, 5, 6, and 7 (plus `GetPopOpDen`'s `GearboxGlobals.ThePopulationMaster` lookup) are closed. Tree actions run
+`Update()` then the tree-action state step with raw `DeltaTime` and no `ParentSequence` notice; rule-engine sequences
+run `ParentSequence`'s child-finished cleanup ending poll 1001; `WaitForPawnToTurn` queries
+`WillowPawn.GetAimDirection()`; `IsInScriptedMovement` clears `FollowActor` only when it is a `Pawn` with
+`bDeleteMe || bIsDead`; `ShouldLookAtPlayer` reads `LookAtPlayer` (`Object.Flag`) and `WillowAIPawn.GetPrimaryUser()`;
+and `CheckForPerch` uses `bFoundPerches`, `IsOnCooldown`, `AnimMap` `Key` (`BodyClass.BodyTag`), `TargetVolumes`
+`Touching`, and `CanUseExpression`. UNVERIFIED in game.*
+
 1. Which step entry point the AI component uses for a running tree action, with which delta (the rule engine's
    load-balanced `StoredDeltaTime`, or the frame's), and whether the state step comes before or after the action's
    `Update` event in a tick.

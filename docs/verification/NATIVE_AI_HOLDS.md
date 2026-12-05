@@ -99,5 +99,9 @@ own `AIComponent` property, as it is (placed by structural checks on the layout)
   whether `QueryInterface(IAIInterface)` on it is None.
 - The reader of `DemigodHolds` and `GodHolds` on the damage path.
 - `WillowAIComponent`'s replacement of the base kind (`Hold`, `Release`, `OnHold`); it keeps the other kinds' routines
-  (read 2026-11-19, above).
+  (read 2026-11-19, above). *Read since (2026-12-04) in
+  [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md) section 1.1: `OnHold` checks
+  hard-attached parent AI pawns via `Actor.bHardAttach` and `WillowAIPawn.GetParent()` recursively before base
+  `Holds.Num() > 0`; `Hold` and `Release` mutate `Holds`, re-check `OnHold()`, and dispatch pure-script
+  `WillowPawn.SetLookAtTarget`. UNVERIFIED in game.*
 - The removal's effect on the order of the remaining entries.

@@ -60,6 +60,24 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-AI-HOLDS-AND-SCRIPTED-MOVEMENT (2026-12-04, pc-hummer, docs only, on
+docs/native-ai-holds-and-scripted-movement from main 0c70b77e, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md closes the remaining `NotRead` gaps in `ow-ai` (`actions.rs`,
+`movement.rs`) and `ow-combat` (`pools.rs`): (1) `WillowAIComponent.Hold`/`Release`/`OnHold` (hard-attach `GetParent()`
+recursive check, pure-script `SetLookAtTarget`), `AIComponent`/`WillowAIComponent` `InitAI` per-AI `AIDef` and action
+cloning, `GearboxMind`/`WillowMind` `InitSequence`, `StopState` atomic clear and `GotoState('Auto')`, periodic-update
+lock (`bInitialized && bInAtomicSection`), `ActionSequence.IsActionReadyToFinish` across all 13 native subclasses
+(`StateFrame.Code == None`), and `AIComponent.ActivateEvent`; (2) `WaitForPawnToTurn` (`WillowPawn.GetAimDirection`),
+tree-action vs rule-engine state step (`Update()` then raw-delta step, no `ParentSequence` notice) and rule-engine
+`ParentSequence` cleanup (`Rule.MyActionSequence`), `WillowMind.IsInScriptedMovement` (`FollowActor` `Pawn` `bDeleteMe
+|| bIsDead` clear), `GetPopOpDen`, `ShouldLookAtPlayer`, and `CheckForPerch` (`PerchAnimData.Key` ==
+`BodyClass.BodyTag`); and (3) `ApplyCharacterClassStartingValues` (`bReinitializeExistingPool = false` on all six
+`CreatePool` calls, duplicate/non-authority invalid reference), `DropCombatPerch` D2 (`WillowAICranePawn`,
+`DeployableTurretActor` inherit unchanged) and D3 body (`WillowProjectile.ExpLevel`), plus `IsStaggered` S2
+(`WillowPlayerPawn` false; crane/turret inherit `WillowAIPawn`), and records approved Hub rulings R1-R2 (extending
+`2026-12-04-05`, Off only). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-35.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst

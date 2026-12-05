@@ -159,6 +159,12 @@ So link 9's next stop is `Actor.Trace`.
    - the drop's two pawn virtuals and the actor's two virtuals (section 1, step 2);
    - the slots of `WillowAICranePawn` and `DeployableTurretActor` (D2), and of `WillowPawn`'s other C++ children (the
      native is declared on `WillowAIPawn` only).
+   *Read since (2026-12-04) in [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md)
+   sections 3.2–3.3: `WillowAICranePawn` and `DeployableTurretActor` both inherit `WillowAIPawn.DropCombatPerch`
+   unchanged (D2 closed); and D3's steps are `UpdatePerchState(false)` (detaches `"CombatPerch"` via `IInstanceData`
+   and clears `bPerchAttached` only when `Mesh != None`), `WillowProjectile.InitializeProjectile(PerchProjectile,
+   ExpLevel)`, `WillowProjectile.Init(forward * 100)`, `MatchCombatPerch(spawnedProjectile)`, and
+   `PerchProjectile = None`. UNVERIFIED in game.*
 2. **UNVERIFIED:** the field fits under the 4-byte and 16-byte shifts; the raw `Role` value of `ROLE_Authority`.
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)

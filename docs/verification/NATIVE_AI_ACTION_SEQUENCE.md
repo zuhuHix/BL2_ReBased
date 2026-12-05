@@ -73,7 +73,14 @@ until a fresh implementer codes them from this note alone (decision 2026-11-16-6
 - Which flag is the "running" flag of the periodic update (NATIVE_AI_AWARENESS.md); who sets `bInitialized`,
   `bDoWorkFinished` and the action's context fields (`AI`, `MyGearboxMind`, `MyGearboxPawn`, `WillowAI`,
   `MyWillowMind`, `MyWillowPawn`) when the AI creates its action objects; and what "back to its default script state"
-  at a state's stop does.
+  at a state's stop does. *Read since (2026-12-04) in
+  [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md) sections 1.2–1.5: the periodic
+  update's lock is `bInitialized && bInAtomicSection` (no separate "running" flag); `AIComponent.InitAI` clones `AIDef`
+  and its per-AI actions, sets `bInitialized = true` and `AI`, calls `InitSequence` (`MyGearbox*`, `MyWillow*`,
+  `WillowAI`), and raises `Init()` (`MyNavHandle`); `StopState` clears `bInAtomicSection` and calls
+  `GotoState('Auto', false, false)`; and all 13 native `ActionSequence` subclasses (including
+  `WillowActionSequencePawn`) share `IsActionReadyToFinish`, which checks `StateFrame.Code == None` rather than a
+  pending latent action. UNVERIFIED in game.*
 - Whether the tree's own random draws use 32768 (NATIVE_AI_AWARENESS.md) or 32767 (as `GetRangeValue` does).
 - `Sleep`, `ExecuteSequence`, `RunSubSequence`, `InterruptLatentAction`, the rule-set natives, `IsInLabel`,
   `GetActionSequence`.

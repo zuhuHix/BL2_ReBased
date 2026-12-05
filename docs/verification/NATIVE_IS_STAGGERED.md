@@ -137,6 +137,9 @@ So link 9's next stop is `WillowAIPawn.DropCombatPerch()`.
 ## Open questions
 
 1. **Not read:** the slots of `WillowPlayerPawn`, `WillowAICranePawn` and `DeployableTurretActor` (S2 for all three).
+   *Read since (2026-12-04) in [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md)
+   section 3.2: `WillowPlayerPawn` inherits `WillowPawn.IsStaggered` (returns false), and `WillowAICranePawn` and
+   `DeployableTurretActor` both inherit `WillowAIPawn.IsStaggered` (`StaggerState.bIsStaggered`). UNVERIFIED in game.*
 2. **UNVERIFIED:** the `StaggerState` fit (the 4-byte `WillowPawn` shortfall).
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
