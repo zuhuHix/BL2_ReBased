@@ -1,10 +1,10 @@
-AI-assisted (Antigravity / Gemini 4 Neon)
+## 2026-12-05: Implement Maya skill-tree gaps (Clusters 1-4) in ParityMode::Off
 
-# Implement Maya skill-tree gaps (Clusters 1-4) in ParityMode::Off
+AI-assisted (Antigravity / Gemini 4 Neon).
 
 - **Date:** 2026-12-05
 - **Lane:** `IMPL-MAYA-SKILL-TREE-GAPS`
-- **Status:** Proposed (placeholder `NNN`; numbered by Hub before PR publish)
+- **Status:** Numbered (`2026-12-05-21`)
 - **Merge dependency:** Depends on spec docs PR `#888` (`docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md`, decision `2026-12-05-15`).
 - **Verification status:** All implemented behaviors are **UNVERIFIED** in the running game; every rule is implemented strictly from `docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md` and checked on synthetic fixtures only.
 
