@@ -698,3 +698,67 @@ fn reference_binds_nothing() {
     let mesh = x.obj("Engine.SkeletalMeshComponent");
     assert!(matches!(x.call(mesh, None), Err(VmError::UnboundNative(_))));
 }
+
+/// Regression: an uncallable `AnimTreeUpdated` or `PostInitAnimTree` on `Owner` (e.g. unbound native) must fail in
+/// `Vm::check_call` preflight BEFORE `ClearAnimTree` or `install_template` mutates any component fields.
+#[test]
+fn uncallable_owner_events_refuse_write_free_via_check_call() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    let mut x = fx(ParityMode::Off, true);
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let comp_cls = x.vm.space.classes.by_path("Engine.SkeletalMeshComponent").unwrap();
+    let bad_owner_cls = x
+        .vm
+        .space
+        .classes
+        .define("Engine.UncallableAnimOwner", Some(actor_cls), vec![])
+        .unwrap();
+
+    // 1. Unbound native AnimTreeUpdated -> refuses before ClearAnimTree clears AnimTreeTemplate/Animations.
+    let p_comp = PropertyDecl::new(x.vm.space.names.intern("SkelComp"), PropKind::Object { class: comp_cls });
+    let upd_decl = FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.UncallableAnimOwner.AnimTreeUpdated").unwrap(),
+        "UncallableAnimOwner.AnimTreeUpdated(SkeletalMeshComponent)",
+    )
+    .with_owner(bad_owner_cls)
+    .with_params(vec![p_comp.clone()]);
+    let upd_fn = x.vm.declare_function(upd_decl).unwrap();
+    x.vm.declare_method(bad_owner_cls, "AnimTreeUpdated", None, upd_fn).unwrap();
+
+    let bad_owner = x.obj("Engine.UncallableAnimOwner");
+    let mesh = x.dirty_mesh();
+    x.set(mesh, "Owner", Value::Object(Some(bad_owner)));
+    let before_writes = x.vm.space.heap.committed_writes();
+    let err = x.call(mesh, None).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "expected check_call refusal on AnimTreeUpdated, got {err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before_writes, "zero writes on AnimTreeUpdated check_call refusal");
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+
+    // 2. Unbound native PostInitAnimTree (with valid AnimTreeUpdated) -> refuses before installing template or clearing.
+    let post_owner_cls = x
+        .vm
+        .space
+        .classes
+        .define("Engine.UncallablePostInitOwner", Some(actor_cls), vec![])
+        .unwrap();
+    let post_decl = FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.UncallablePostInitOwner.PostInitAnimTree").unwrap(),
+        "UncallablePostInitOwner.PostInitAnimTree(SkeletalMeshComponent)",
+    )
+    .with_owner(post_owner_cls)
+    .with_params(vec![p_comp]);
+    let post_fn = x.vm.declare_function(post_decl).unwrap();
+    x.vm.declare_method(post_owner_cls, "PostInitAnimTree", None, post_fn).unwrap();
+
+    let post_owner = x.obj("Engine.UncallablePostInitOwner");
+    let mesh2 = x.dirty_mesh();
+    let tmpl = x.obj("Engine.AnimTree");
+    x.set(mesh2, "Owner", Value::Object(Some(post_owner)));
+    let before_writes = x.vm.space.heap.committed_writes();
+    let err2 = x.call(mesh2, Some(tmpl)).unwrap_err();
+    assert!(matches!(err2, VmError::NotYet(_)), "expected check_call refusal on PostInitAnimTree, got {err2:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before_writes, "zero writes on PostInitAnimTree check_call refusal");
+    assert_eq!(x.get(mesh2, "bAnimTreeInitialised"), Value::Bool(true));
+}

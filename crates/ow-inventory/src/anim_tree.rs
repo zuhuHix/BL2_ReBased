@@ -527,6 +527,28 @@ fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Pla
         None
     };
 
+    // 5. Preflight post-write owner event dispatches (`PostInitAnimTree` and `AnimTreeUpdated`) via `Vm::check_call`
+    //    before any teardown/install heap writes (strictly load-free via `find_loaded_method`).
+    if let Some(owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? {
+        let (class, state) = {
+            let x = vm.space.heap.get(owner)?;
+            (x.class, x.state)
+        };
+        let has_parent_anim = match read(vm, component, "ParentAnimComponent")? {
+            Some(v) => object_of(&v, WHAT)?.is_some(),
+            None => false,
+        };
+        if template_plan.is_some()
+            && !has_parent_anim
+            && let Some(Some(f)) = vm.find_loaded_method(class, POST_INIT_EVENT, state)
+        {
+            vm.check_call(f, vec![Value::Object(Some(component))])?;
+        }
+        if let Some(Some(f)) = vm.find_loaded_method(class, EVENT, state) {
+            vm.check_call(f, vec![Value::Object(Some(component))])?;
+        }
+    }
+
     Ok(Plan {
         camera_stops,
         has_registry_matches,
