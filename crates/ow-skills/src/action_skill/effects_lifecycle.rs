@@ -636,28 +636,40 @@ fn resolve_state_change_delegate_load_free(
 
 /// Strictly load-free, read-only lookup of a `WillowGame.SkillEffectManager` associated with `skill` or the world
 /// (`skill`'s `outer`, `WorldInfo.Game.GlobalSkillManager`, or `AttrWorld::game_info().GlobalSkillManager`).
-fn find_skill_manager_load_free(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+/// Propagates `VmError::ServiceBorrowed("Actors")` and real `game_info()` errors instead of swallowing them;
+/// only genuine `Missing::LayerAbsent` falls through.
+pub(crate) fn find_skill_manager_load_free(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
     if let Some(outer) = vm.space.heap.get(skill)?.outer
         && class_is_a(&vm.space, vm.space.heap.get(outer)?.class, "WillowGame.SkillEffectManager")
     {
         ensure_resident(vm, outer, what)?;
         return Ok(Some(outer));
     }
-    if let Ok(actors) = ow_world::actors::actors_of(vm)
-        && let Ok(borrowed) = actors.try_borrow()
-        && let Some(wi) = borrowed.world_info()
-    {
-        drop(borrowed);
-        ensure_resident(vm, wi, what)?;
-        if let Some((_, Some(game))) = read_opt_obj(vm, wi, "Game", what)? {
-            ensure_resident(vm, game, what)?;
-            if let Some((_, Some(mgr))) = read_opt_obj(vm, game, "GlobalSkillManager", what)? {
-                ensure_resident(vm, mgr, what)?;
-                return Ok(Some(mgr));
+    match ow_world::actors::actors_of(vm) {
+        Ok(actors) => {
+            let wi_opt = {
+                let borrowed = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+                borrowed.world_info()
+            };
+            if let Some(wi) = wi_opt {
+                ensure_resident(vm, wi, what)?;
+                if let Some((_, Some(game))) = read_opt_obj(vm, wi, "Game", what)? {
+                    ensure_resident(vm, game, what)?;
+                    if let Some((_, Some(mgr))) = read_opt_obj(vm, game, "GlobalSkillManager", what)? {
+                        ensure_resident(vm, mgr, what)?;
+                        return Ok(Some(mgr));
+                    }
+                }
             }
         }
+        Err(VmError::NotYet(ref ny)) if matches!(ny.missing, ow_core::notyet::Missing::LayerAbsent(_)) => {}
+        Err(e) => return Err(e),
     }
-    let game_opt = EvalCx::new(vm).world.game_info().ok().flatten();
+    let game_opt = match EvalCx::new(vm).world.game_info() {
+        Ok(opt) => opt,
+        Err(AttrError::NotYet(ref ny)) if matches!(ny.missing, ow_core::notyet::Missing::LayerAbsent(_)) => None,
+        Err(e) => return Err(VmError::from(e)),
+    };
     if let Some(game) = game_opt {
         ensure_resident(vm, game, what)?;
         if let Some((_, Some(mgr))) = read_opt_obj(vm, game, "GlobalSkillManager", what)? {

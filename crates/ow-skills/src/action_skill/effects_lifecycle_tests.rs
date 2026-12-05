@@ -3586,3 +3586,47 @@ fn skill_refresh_preflights_action_skill_expiry_and_transition_callbacks_write_f
     assert_eq!(h2.vm.space.heap.committed_writes(), writes, "zero heap writes before Deactivate check_call");
     assert_eq!(h2.get(skill2, "StartTime"), Value::Float(100.0));
 }
+
+/// Wave 4 Class H hardening (#859): `find_skill_manager_load_free` propagates `VmError::ServiceBorrowed("Actors")`
+/// and non-`LayerAbsent` `AttrWorld::game_info()` errors write-free instead of swallowing them into `Ok(None)`.
+#[test]
+fn find_skill_manager_propagates_borrowed_actors_and_game_info_errors_write_free() {
+    // 1. Mutably borrowed `Actors` service propagates `VmError::ServiceBorrowed("Actors")` write-free.
+    let mut h = Harness::new(ParityMode::Off);
+    let def = h.make_skill_def("Def_BorrowedActors");
+    let skill = h.make_skill("Skill_BorrowedActors", def, 1);
+    let actors = ow_world::actors::actors_of(&h.vm).unwrap();
+    let _guard = actors.borrow_mut();
+    let writes = h.vm.space.heap.committed_writes();
+    let err = super::effects_lifecycle::find_skill_manager_load_free(&mut h.vm, skill, "Test").unwrap_err();
+    assert_eq!(err, VmError::ServiceBorrowed("Actors"));
+    assert_eq!(h.vm.space.heap.committed_writes(), writes, "borrowed Actors refusal must be write-free");
+    drop(_guard);
+
+    // 2. Non-`LayerAbsent` error from `WorldHooks::game_info` propagates `VmError::Attr` write-free.
+    struct FailingGameInfoHooks;
+    impl ow_vm::api::WorldHooks for FailingGameInfoHooks {
+        fn globals(&mut self, _w: ow_attr::api::WorldParts<'_>) -> Result<ObjRef, ow_attr::api::AttrError> {
+            Err(ow_attr::api::AttrError::World("unused".into()))
+        }
+        fn game_info(&mut self, _w: ow_attr::api::WorldParts<'_>) -> Result<ObjRef, ow_attr::api::AttrError> {
+            Err(ow_attr::api::AttrError::World("simulated game_info borrow error".into()))
+        }
+        fn engine_query(
+            &mut self,
+            _q: ow_attr::api::EngineQuery,
+            _source: ObjRef,
+            _w: ow_attr::api::WorldParts<'_>,
+        ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+            Ok(None)
+        }
+    }
+    h.vm.set_world_hooks(Rc::new(RefCell::new(FailingGameInfoHooks))).unwrap();
+    let writes = h.vm.space.heap.committed_writes();
+    let err = super::effects_lifecycle::find_skill_manager_load_free(&mut h.vm, skill, "Test").unwrap_err();
+    assert!(
+        matches!(err, VmError::Attr(ow_attr::api::AttrError::World(ref m)) if m.contains("simulated game_info")),
+        "expected VmError::Attr(World), got {err:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), writes, "failing game_info refusal must be write-free");
+}
