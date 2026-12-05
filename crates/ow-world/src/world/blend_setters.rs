@@ -544,6 +544,9 @@ struct ActiveChildPlan {
 
 /// Gaps section 3: full write-free and load-free preflight for `AnimNodeBlendList.SetActiveChild`.
 fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result<ActiveChildPlan, VmError> {
+    if !time.is_finite() {
+        return Err(bad(ACTIVE, format!("BlendTime is not finite ({time})")));
+    }
     if !resident(vm, node)? {
         return Err(NotYet::not_read(FIND_NOT_LOADED, GAPS_RECORD).into());
     }
@@ -638,7 +641,13 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
             } else {
                 child_weight(child_index)
             };
+            if !w.is_finite() {
+                return Err(bad(ACTIVE, format!("child Weight is not finite ({w})")));
+            }
             eff = (1.0 - w) * time;
+            if !eff.is_finite() {
+                return Err(bad(ACTIVE, format!("BlendTimeToGo is not finite ({eff})")));
+            }
         }
     }
 

@@ -917,3 +917,41 @@ fn read_as_rejects_static_array_property_write_free() {
     }
     assert_eq!(x.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
 }
+
+/// Wave 3 Class E hardening (#916): `SetActiveChild` rejects non-finite `BlendTime`, non-finite child `Weight`, and
+/// overflowing `(1.0 - w) * time` write-free before writing `BlendTimeToGo`.
+#[test]
+fn set_active_child_rejects_non_finite_time_weight_and_overflow_write_free() {
+    // 1. NaN / Inf BlendTime refuses write-free.
+    let mut x = list_fx();
+    let n = x.list_node(&[(None, 0.5), (None, 0.5)]);
+    for bad_time in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let before = x.vm.space.heap.committed_writes();
+        match x.call(n, 1, bad_time) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+            other => panic!("expected VmError::Script for bad_time={bad_time}, got {other:?}"),
+        }
+        assert_eq!(x.vm.space.heap.committed_writes(), before, "non-finite BlendTime must be write-free");
+    }
+
+    // 2. Non-finite child Weight refuses write-free.
+    let s0 = x.make(x.willow_seq, "Seq0");
+    let s1 = x.make(x.willow_seq, "Seq1");
+    let n_nan_w = x.list_node(&[(Some(s0), 0.0), (Some(s1), f32::NAN)]);
+    let before = x.vm.space.heap.committed_writes();
+    match x.call(n_nan_w, 1, 0.5) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+        other => panic!("expected VmError::Script for NaN child Weight, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "NaN child Weight must be write-free");
+
+    // 3. Overflowing `(1.0 - w) * time` refuses write-free.
+    let n_ov = x.list_node(&[(Some(s0), 0.0), (Some(s1), -2.0)]);
+    let before = x.vm.space.heap.committed_writes();
+    match x.call(n_ov, 1, f32::MAX) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+        other => panic!("expected VmError::Script for BlendTimeToGo overflow, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "BlendTimeToGo overflow must be write-free");
+    assert_eq!(x.get(n_ov, "BlendTimeToGo"), Value::Float(0.0));
+}
