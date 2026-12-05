@@ -102,7 +102,8 @@ fn engine() -> Vec<u8> {
     }
     real_class(&mut t, "ThingPawn", pawn, object, 2, &[thing]);
     real_class(&mut t, "WorldPawn", pawn, object, 2, &[world]);
-    real_class(&mut t, "ToyAIPawn", pawn, object, 2, &[]);
+    let ai_pawn = real_class(&mut t, "ToyAIPawn", pawn, object, 2, &[]);
+    t.prop("Object", ai_pawn, "PlayerMaster", 0, object);
     real_class(&mut t, "EchoPawn", pawn, object, 2, &[]);
     real_class(&mut t, "Vehicle", pawn, object, 2, &[]);
     real_class(&mut t, "ToyPRI", object, object, 2, &[thing]);
@@ -134,7 +135,11 @@ fn willow() -> Vec<u8> {
     let mind = real_class(&mut t, "WillowMind", gearbox_mind, object, NATIVE, &[]);
     t.prop("Object", mind, "MyWillowPawn", 0, object);
     real_class(&mut t, "ToyNativeMind", mind, object, NATIVE, &[]);
-    real_class(&mut t, "WillowPlayerController", player, object, NATIVE, &[]);
+    let master = real_class(&mut t, "IPlayerMaster", object, object, INTERFACE, &[]);
+    real_class(&mut t, "WillowPlayerController", player, object, NATIVE, &[master]);
+    let pawn_cls = t.p.add_import("Core", "Class", engine, "Pawn");
+    let ai_pawn = real_class(&mut t, "WillowAIPawn", pawn_cls, object, NATIVE, &[]);
+    t.prop("Object", ai_pawn, "PlayerMaster", 0, object);
     t.build()
 }
 
@@ -182,12 +187,14 @@ const RESOLVED: [&str; 23] = [
 ];
 
 /// The production classes of [`gearbox`] and [`willow`].
-const PRODUCTION: [&str; 5] = [
+const PRODUCTION: [&str; 7] = [
     "GearboxFramework.GearboxAIController",
     "GearboxFramework.GearboxMind",
     "WillowGame.WillowMind",
     "WillowGame.ToyNativeMind",
+    "WillowGame.IPlayerMaster",
     "WillowGame.WillowPlayerController",
+    "WillowGame.WillowAIPawn",
 ];
 
 struct Env {
@@ -231,12 +238,13 @@ impl Env {
             vm.find_class(path).unwrap();
         }
         let object = vm.find_class("Engine.Object").unwrap();
-        vm.space.classes.define("WillowGame.IPlayerMaster", Some(object), vec![]).unwrap();
         if production {
             for path in PRODUCTION {
                 let c = vm.find_class(path).unwrap();
                 vm.resolve_interface_tables(c);
             }
+        } else {
+            vm.space.classes.define("WillowGame.IPlayerMaster", Some(object), vec![]).unwrap();
         }
         let echoed = Rc::new(RefCell::new(Vec::new()));
         if mode == ParityMode::Off {
@@ -452,9 +460,15 @@ fn nested_refusals_keep_their_kind_and_change_nothing() {
     assert!(e.vm.defs.is_unloaded(&e.vm.space, vehicle), "still unloaded");
     let runtime = e.make("Engine.ToyAIPawn");
     e.link(c, "Pawn", runtime);
+    e.link(runtime, "PlayerMaster", vehicle);
     let before = e.state();
-    not_yet(e.ask(c, "WillowGame.IPlayerMaster"), Missing::NotRead, &["goes to its pawn", "IPlayerMaster"]);
+    not_yet(
+        e.ask(c, "WillowGame.IPlayerMaster"),
+        Missing::NotRead,
+        &["goes to its pawn", "goes to its PlayerMaster", "unloaded Engine.Vehicle"],
+    );
     assert_eq!(e.state(), before);
+    assert!(e.vm.defs.is_unloaded(&e.vm.space, vehicle), "still unloaded");
     e.link(c, "Pawn", vehicle);
     let before = e.state();
     not_yet(e.ask(c, "Engine.IToyThing"), Missing::NotRead, &["goes to its pawn", "unloaded Engine.Vehicle"]);
@@ -739,5 +753,26 @@ fn a_reserved_interface_after_the_class_policy_on_both_paths() {
         not_yet(e.vm.query_interface(c, reserved), Missing::NotRead, &words);
         assert_eq!(counters(&e.vm), before);
     }
+}
+
+/// Read-only `WillowAIPawn.QueryInterface(IPlayerMaster)`: forwards `PlayerMaster` when exact `IPlayerMaster`,
+/// returns `None` when unset or cyclic, does not consult `PlayerMaster` for other interfaces, and writes/loads nothing.
+#[test]
+fn willow_ai_pawn_read_only_player_master_and_cycle() {
+    let mut e = Env::new_with(ParityMode::Off, true);
+    let mind = e.make("WillowGame.WillowMind");
+    let ai_pawn = e.make("WillowGame.WillowAIPawn");
+    let player = e.make("WillowGame.WillowPlayerController");
+    e.link(mind, "MyWillowPawn", ai_pawn);
+
+    assert_eq!(e.ask(mind, "WillowGame.IPlayerMaster").unwrap(), None, "PlayerMaster = None -> None");
+
+    e.link(ai_pawn, "PlayerMaster", player);
+    assert_eq!(e.ask(mind, "WillowGame.IPlayerMaster").unwrap(), Some(player), "forwards to PlayerMaster");
+    assert_eq!(e.ask(mind, "Engine.IToyThing").unwrap(), None, "other interface does not consult PlayerMaster");
+
+    // Self-cycle on PlayerMaster breaks cleanly under read-only guard with zero state changes.
+    e.link(ai_pawn, "PlayerMaster", ai_pawn);
+    assert_eq!(e.ask(mind, "WillowGame.IPlayerMaster").unwrap(), None, "self-cycle returns None");
 }
 

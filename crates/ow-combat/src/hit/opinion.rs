@@ -12,28 +12,29 @@
 //!   3. this pawn has no `CharmedParent`, `Other` is a `WillowPawn` with a `CharmedParent`, and that parent's own
 //!      `IsFriendly` toward this pawn (dispatched through the VM as above) is true: Enemy;
 //!   4. otherwise the generic rule.
-//! - **`Pawn.GetOpinion(Other)`** (section 3), the generic rule:
-//!   1. no `Allegiance` on this pawn (A): Neutral;
-//!   2. the other side's allegiance B: a `WillowPawn`'s `Allegiance` field; `Other` itself when it is a
-//!      `PawnAllegiance`; none for a controller (section 4: it is not read through its pawn) and for None;
+//! - **`Pawn.GetOpinion(Other)`** (section 3, extended by
+//!   `docs/verification/NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` section 4), the generic rule (also used
+//!   by `WillowInteractiveObject.GetOpinion` and `WillowProjectile.GetOpinion`):
+//!   1. no `Allegiance` on this object (A): Neutral;
+//!   2. the other side's allegiance B: for any `Engine.Pawn` subclass (including non-`WillowPawn` pawns such as
+//!      vehicles and weapon pawns), `WillowGame.WillowInteractiveObject`, or `WillowGame.WillowProjectile`, its
+//!      `Allegiance` field; for an `Engine.ActorComponent`, follows `Owner` to an `ITargetable` owner's `Allegiance`;
+//!      `Other` itself when it is a `PawnAllegiance`; none for any other class (including `Engine.Controller`, plain
+//!      `Actor`/`Object`, `Value::Class`, and `None`);
 //!   3. no B: Neutral;
 //!   4. B is A (the same object): A's `SelfOpinion`;
 //!   5. the first entry of A's `MyOpinions` whose `Allegiance` is B: its `Opinion`;
 //!   6. the first entry of B's `OtherOpinions` whose `Allegiance` is A: its `Opinion`;
 //!   7. B's `ForcedOtherOpinion` when B has `bForceAllOtherOpinions`, otherwise A's `DefaultOpinion`.
 //!
-//!   A pawn asking about itself answers its own allegiance's `SelfOpinion` (Neutral without one) before the other side
-//!   is classified (section 4). Allegiances are compared as objects; a definition is loaded only when its fields are
-//!   read. Health and death are not read: a dead pawn answers like a live one.
+//!   An object asking about itself answers its own allegiance's `SelfOpinion` (Neutral without one) before the other
+//!   side is classified (section 4). Allegiances are compared as objects; a definition is loaded only when its fields
+//!   are read. Health and death are not read: a dead pawn answers like a live one.
 //!
-//! **`NotYet { NotRead }`, each decided before anything is answered (nothing here changes state):**
-//! - an `Other` that is a pawn but not a `WillowPawn`, or an object that is none of a pawn, a `PawnAllegiance` and a
-//!   controller: the note says B is what the targetable interface reports, and reads that only for the `WillowPawn`
-//!   classes of link 9 (their `Allegiance` field);
+//! **`NotYet { NotRead }`, decided before anything is answered (nothing here changes state):**
 //! - a `WillowPawn` asking about itself while a charm field points at itself: whether the charm steps then match is
 //!   the case the note leaves UNVERIFIED (section 4). A self link that the result does not depend on is not refused:
-//!   the steps run in the note's order, so a `CharmedChild` match answers first;
-//! - an `Other` that is a class object: the note reads the rule for objects only.
+//!   the steps run in the note's order, so a `CharmedChild` match answers first.
 //!
 //! A pawn class that lacks a field these rules read is a data error.
 //!
@@ -69,11 +70,33 @@ pub const PATHS: [&str; 3] = [
     "WillowGame.WillowPawn.GetOpinion",
 ];
 
+/// The non-pawn `ITargetable` `GetOpinion` function paths also bound by [`register`] in Off (UNVERIFIED).
+pub const TARGETABLE_OPINION_PATHS: [&str; 2] = [
+    "WillowGame.WillowInteractiveObject.GetOpinion",
+    "WillowGame.WillowProjectile.GetOpinion",
+];
+
 const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
+const WILLOW_INTERACTIVE_OBJECT: &str = "WillowGame.WillowInteractiveObject";
+const WILLOW_PROJECTILE: &str = "WillowGame.WillowProjectile";
+const ACTOR_COMPONENT: &str = "Engine.ActorComponent";
 
 fn object_field(vm: &mut Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
-    match required(vm, o, name, what)? {
-        Value::Object(x) | Value::Interface(x) => Ok(x),
+    let o = super::access::loaded(vm, o)?;
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Err(error(format!("{what}: {} has no property {name}", class_name(vm, o))));
+    };
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(error(format!("{what}: {}.{name} has no declaration", class_name(vm, o))));
+    };
+    if decl.array_dim != 1
+        || !matches!(decl.kind, ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. })
+    {
+        return Err(error(format!("{what}: {}.{name} is not a scalar object property", class_name(vm, o))));
+    }
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
         Value::None => Ok(None),
         other => Err(error(format!("{what}: {name} is {}, not an object", other.kind_name()))),
     }
@@ -86,18 +109,16 @@ fn opinion_byte(vm: &mut Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, Vm
     }
 }
 
-/// The `Other` argument: an object, an interface's object or None; a class object is a named `NotYet` (module
-/// documentation), any other kind a data error.
+/// The `Other` argument: an object, an interface's object, None, or a class object (a `Core.Class` neither implements
+/// `ITargetable` nor is a `PawnAllegiance` instance, so `B = None` -> Neutral / not friendly; UNVERIFIED). Any other
+/// kind is a data error.
 fn other_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
     if c.arg_count() == 0 {
         return Ok(None);
     }
     match c.arg(0)? {
         Value::Object(o) | Value::Interface(o) => Ok(*o),
-        Value::None | Value::Class(None) => Ok(None),
-        Value::Class(Some(_)) => Err(not_read(format!(
-            "{what} of a class object (the note reads the opinion rule for objects only)"
-        ))),
+        Value::None | Value::Class(_) => Ok(None),
         other => Err(error(format!("{what}: Other is {}, not an object", other.kind_name()))),
     }
 }
@@ -131,30 +152,46 @@ fn not_read(what: impl Into<String>) -> VmError {
     NotYet::not_read(what.into(), RECORD).into()
 }
 
-/// The other side's allegiance B (section 3 step 2, and section 4).
+/// Allegiance reported by `ITargetable` (`Engine.Pawn`, `WillowGame.WillowInteractiveObject`,
+/// `WillowGame.WillowProjectile`), following `Engine.ActorComponent.Owner` per `ActorComponent.QueryInterface`
+/// (UNVERIFIED in game).
+fn targetable_allegiance(vm: &mut Vm, obj: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let mut cur = obj;
+    let mut seen: Vec<ObjRef> = Vec::new();
+    for _ in 0..64 {
+        if is_a(vm, cur, "Engine.Pawn")?
+            || is_a(vm, cur, WILLOW_INTERACTIVE_OBJECT)?
+            || is_a(vm, cur, WILLOW_PROJECTILE)?
+        {
+            return object_field(vm, cur, "Allegiance", what);
+        }
+        if is_a(vm, cur, ACTOR_COMPONENT)? {
+            if seen.contains(&cur) {
+                return Ok(None);
+            }
+            seen.push(cur);
+            let Some(owner) = object_field(vm, cur, "Owner", what)? else {
+                return Ok(None);
+            };
+            cur = owner;
+            continue;
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// The other side's allegiance B (`NATIVE_IS_FRIENDLY.md` section 3-4, extended by
+/// `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` section 4; UNVERIFIED).
 fn other_allegiance(vm: &mut Vm, other: Option<ObjRef>, what: &str) -> Result<Option<ObjRef>, VmError> {
     let Some(other) = other else { return Ok(None) };
-    if is_a(vm, other, WILLOW_PAWN)? {
-        return object_field(vm, other, "Allegiance", what);
-    }
-    if is_a(vm, other, "Engine.Pawn")? {
-        return Err(not_read(format!(
-            "the opinion of a {} (a pawn that is not a WillowPawn: what its targetable interface reports as its \
-             allegiance is read only for link 9's WillowPawn classes)",
-            class_name(vm, other)
-        )));
+    if let Some(allegiance) = targetable_allegiance(vm, other, what)? {
+        return Ok(Some(allegiance));
     }
     if is_a(vm, other, "Engine.PawnAllegiance")? {
         return Ok(Some(other));
     }
-    if is_a(vm, other, "Engine.Controller")? {
-        return Ok(None);
-    }
-    Err(not_read(format!(
-        "the opinion of a {} (neither a pawn, a PawnAllegiance nor a controller: whether it implements the targetable \
-         interface, and what it reports, is not read)",
-        class_name(vm, other)
-    )))
+    Ok(None)
 }
 
 /// The first entry of `list` on `owner` whose `Allegiance` is `wanted`: its `Opinion`.
@@ -266,14 +303,16 @@ pub fn is_friendly(vm: &mut Vm, me: ObjRef, other: Option<ObjRef>) -> Result<boo
     }
 }
 
-/// Binds the three natives in `ParityMode::Off`; Reference binds nothing here (module documentation). By path, the
-/// first binding of a key winning, so call this before any pack that binds a stand-in of the same key.
+/// Binds the pawn and non-pawn `ITargetable` opinion natives in `ParityMode::Off`; Reference binds nothing here (module
+/// documentation). By path, the first binding of a key winning, so call this before any pack that binds a stand-in of
+/// the same key.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
     let [friendly, generic, willow] = PATHS;
-    let natives: [(&str, NativeFn); 3] = [
+    let [interactive, projectile] = TARGETABLE_OPINION_PATHS;
+    let natives: [(&str, NativeFn); 5] = [
         (
             friendly,
             Rc::new(|c: &mut NativeCall<'_>| {
@@ -296,6 +335,22 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
                 let me = this(c, "WillowPawn.GetOpinion")?;
                 let other = other_arg(c, "WillowPawn.GetOpinion")?;
                 Ok(Value::Byte(willow_opinion(c.vm, me, other)?))
+            }),
+        ),
+        (
+            interactive,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, "WillowInteractiveObject.GetOpinion")?;
+                let other = other_arg(c, "WillowInteractiveObject.GetOpinion")?;
+                Ok(Value::Byte(generic_opinion(c.vm, me, other)?))
+            }),
+        ),
+        (
+            projectile,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, "WillowProjectile.GetOpinion")?;
+                let other = other_arg(c, "WillowProjectile.GetOpinion")?;
+                Ok(Value::Byte(generic_opinion(c.vm, me, other)?))
             }),
         ),
     ];
