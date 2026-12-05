@@ -5,8 +5,9 @@
 //! [`build`] follows SLICE_MAPLOAD.md section 3 on one `World`:
 //! 1. [`super::world`], the combat run's world, as today.
 //! 2. **The globals natives' owners**, before any script: `ow_inventory::globals::register` (`GetWillowGlobals`,
-//!    `GetGearboxGlobals`, `GetGlobalsDefinition`) and `ow_behavior::kernel::natives::register_kernel_getter`
-//!    (`GetBehaviorKernel`). The adopted bridge binds none of the four (step 8).
+//!    `GetGearboxGlobals`, `GetGearboxEngineGlobals`, `GetGlobalsDefinition`) and
+//!    `ow_behavior::kernel::natives::register_kernel_getter` (`GetBehaviorKernel`). The adopted bridge binds none of
+//!    the five (step 8).
 //! 3. **The globals** (a harness input, labelled): one `WillowGlobals` from its class defaults, its
 //!    `TheGlobalsDefinition` the installed [`GLOBALS_DEFINITION`], recorded with `WorldQuery::set_globals`; then, as
 //!    the old route does, the pawn data manager's globals set-up. Where the engine makes its globals object was not
