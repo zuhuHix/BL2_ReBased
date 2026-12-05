@@ -1,7 +1,9 @@
-//! `WorldInfo.AllNavigationPoints` on an invented `Engine.upk` (AGENTS.md rule 9). The package has an actor base with
-//! `bDeleteMe`, a `WorldInfo` with `NavigationPointList`, a `NavigationPoint` with `nextNavigationPoint`, two
-//! subclasses (`PlayerStart`, `Teleporter`) and a plain actor. It also has the native iterator and one script function
-//! on the `WorldInfo`:
+//! `WorldInfo.AllNavigationPoints` on an invented `Engine.upk` (AGENTS.md rule 9), covering all 7 closed `NotRead`
+//! stops from `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` section 1 (decision `2026-12-05-71`; **UNVERIFIED** in
+//! the running game). The package has an actor base with `bDeleteMe` and `bPendingDelete`, a `WorldInfo` with
+//! `NavigationPointList`, a `NavigationPoint` with `nextNavigationPoint`, two subclasses (`PlayerStart`,
+//! `Teleporter`), a plain actor (`Prop`), an export stand-in (`ColdNavPoint` referenced by `ColdHolder`), the native
+//! iterator, and one script function on `WorldInfo`:
 //!
 //! - `Walk()`: `foreach AllNavigationPoints(WalkClass, Cursor) { Seen(Cursor); }`, the shape of `ChoosePlayerStart`'s
 //!   loop (a call per yield), with `Seen` a test native that logs its argument.
@@ -12,12 +14,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
-use ow_core::ParityMode;
 use ow_core::notyet::Missing;
+use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_package::testkit::script::{Asm, CPF_OUT, FunctionSpec, Param, ScriptToy};
 use ow_vm::api::{NativeCall, StubPolicy, Vm};
@@ -49,7 +52,7 @@ fn package() -> Vec<u8> {
     t.prop("Bool", actor, "bPendingDelete", 0, 0);
     let nav = t.class("NavigationPoint", actor);
     t.prop("Object", nav, "nextNavigationPoint", 0, nav);
-    t.class("PlayerStart", nav);
+    let ps = t.class("PlayerStart", nav);
     t.class("Teleporter", nav);
     t.class("Prop", actor);
     let wi = t.class("WorldInfo", actor);
@@ -57,19 +60,18 @@ fn package() -> Vec<u8> {
     let cursor = t.prop("Object", wi, "Cursor", 0, nav);
     let class_import = t.import("Class");
     let walk_class = t.prop_tail("Class", wi, "WalkClass", 0, &le(&[class_import, nav]));
-    let iterator_ids = t
-        .function(
-            wi,
-            "AllNavigationPoints",
-            &[
-                Param::new("Class", "BaseClass"),
-                Param { flags: CPF_OUT, type_ref: nav, ..Param::new("Object", "N") },
-            ],
-            None,
-            &[],
-            &FunctionSpec::new(NATIVE_ITERATOR, "AllNavigationPoints"),
-            |_| None,
-        );
+    let iterator_ids = t.function(
+        wi,
+        "AllNavigationPoints",
+        &[
+            Param::new("Class", "BaseClass"),
+            Param { flags: CPF_OUT, type_ref: nav, ..Param::new("Object", "N") },
+        ],
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_ITERATOR, "AllNavigationPoints"),
+        |_| None,
+    );
     let iterator = iterator_ids.function;
     // `ScriptToy::function` writes one type word; a class parameter carries two (the class import, then the meta
     // class), so the parameter's payload is rewritten in `prop_tail`'s layout.
@@ -108,6 +110,16 @@ fn package() -> Vec<u8> {
         a.end();
         Some(a)
     });
+    // A cold PlayerStart export reachable via ColdHolder so residency tests can hold a real unloaded DefStore handle.
+    let holder_cls = t.class("ColdNavHolder", object);
+    t.prop("Object", holder_cls, "Point", 0, ps);
+    let mut empty = 0i32.to_le_bytes().to_vec();
+    empty.extend_from_slice(&t.none);
+    let cold_ps = t.p.add_export(ps, "ColdPlayerStart", empty);
+    let mut holder_body = 0i32.to_le_bytes().to_vec();
+    holder_body.extend(t.p.object_tag("Point", cold_ps));
+    holder_body.extend_from_slice(&t.none);
+    t.p.add_export(holder_cls, "ColdNavHolderObj", holder_body);
     t.p.build()
 }
 
@@ -124,7 +136,7 @@ impl Drop for Fx {
     }
 }
 
-fn fixture_in(mode: ParityMode) -> Fx {
+fn fixture_with_actors(mode: ParityMode, with_actors: bool) -> Fx {
     let dir = std::env::temp_dir().join(format!(
         "ow-world-navpoints-{}-{}",
         std::process::id(),
@@ -132,7 +144,8 @@ fn fixture_in(mode: ParityMode) -> Fx {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let bytes = package();
-    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let defs =
+        DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, mode).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode)
         .with_stub_policy(StubPolicy::refuse_all());
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -151,12 +164,18 @@ fn fixture_in(mode: ParityMode) -> Fx {
     let actor = vm.find_class("Engine.Actor").unwrap();
     let wi_class = vm.find_class("Engine.WorldInfo").unwrap();
     let wi = vm.space.alloc(wi_class, "ToyWorldInfo", None, Origin::Runtime).unwrap();
-    let actors = vm.add_service(Actors::new(actor)).unwrap();
-    actors.borrow_mut().place_world_info(wi).unwrap();
+    if with_actors {
+        let actors = vm.add_service(Actors::new(actor)).unwrap();
+        actors.borrow_mut().place_world_info(wi).unwrap();
+    }
     if mode == ParityMode::Off {
         super::register(&mut vm).unwrap();
     }
     Fx { vm, wi, seen, dir }
+}
+
+fn fixture_in(mode: ParityMode) -> Fx {
+    fixture_with_actors(mode, true)
 }
 
 fn fixture() -> Fx {
@@ -195,6 +214,12 @@ impl Fx {
         for pair in chain.windows(2) {
             self.set(pair[0], "nextNavigationPoint", Value::Object(Some(pair[1])));
         }
+        if let Some(&last) = chain.last()
+            && !self.vm.defs.is_unloaded(&self.vm.space, last)
+            && !self.vm.space.heap.get(last).unwrap().slots.is_empty()
+        {
+            self.set(last, "nextNavigationPoint", Value::Object(None));
+        }
     }
 
     /// `Walk()` over `class` (`None`: a None `WalkClass`); the points the body saw.
@@ -209,27 +234,37 @@ impl Fx {
     }
 }
 
-fn expect_not_read(r: Result<Vec<ObjRef>, VmError>, text: &str) {
+fn expect_script(r: Result<Vec<ObjRef>, VmError>, needle: &str) {
     match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert_eq!(n.what, text);
-            assert_eq!(n.record, super::RECORD);
+        Err(VmError::Script { message, .. }) => {
+            assert!(message.contains(needle), "expected script error containing {needle:?}, got {message:?}");
         }
-        other => panic!("expected NotYet {text:?}, got {other:?}"),
+        other => panic!("expected VmError::Script containing {needle:?}, got {other:?}"),
     }
 }
 
-/// The declaration's own key is the one bound.
+fn expect_not_ported(r: Result<Vec<ObjRef>, VmError>, needle: &str) {
+    match r {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n:?}");
+            assert!(n.what.contains(needle), "expected NotPorted containing {needle:?}, got {:?}", n.what);
+            assert_eq!(n.record, super::GAPS_RECORD);
+        }
+        other => panic!("expected NotYet(NotPorted) containing {needle:?}, got {other:?}"),
+    }
+}
+
+/// The declaration's own key is the one bound, with zero native shadows.
 #[test]
 fn the_toy_declaration_carries_the_installed_key() {
     let mut x = fixture();
     let f = x.vm.find_function("Engine.WorldInfo.AllNavigationPoints").unwrap();
     assert_eq!(x.vm.function(f).unwrap().native_key.as_deref(), Some(super::KEY));
+    assert_eq!(x.vm.native_shadows().len(), 0);
 }
 
 /// List order, not placement order, and the subclass filter: the base class yields every point, `PlayerStart` only
-/// the player starts, `Teleporter` only the teleporter. The script body runs once per yield.
+/// the player starts, `Teleporter` only the teleporter, and an unrelated class yields nothing.
 #[test]
 fn the_walk_follows_the_list_and_keeps_the_class_and_its_subclasses() {
     let mut x = fixture();
@@ -244,7 +279,25 @@ fn the_walk_follows_the_list_and_keeps_the_class_and_its_subclasses() {
     assert_eq!(x.walk(Some("Teleporter")).unwrap(), vec![t]);
 }
 
-/// No list and no placed point: nothing is yielded (the slice's case), and a second walk leaves the heap unchanged.
+/// `BaseClass == None` takes the unfiltered fast path and yields every `NavigationPointList` entry in order
+/// (`NONE_BASE` retired; NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md section 1.2).
+#[test]
+fn a_none_base_class_yields_every_navigation_point_in_order() {
+    let mut x = fixture();
+    let a = x.point("PlayerStart", "StartA");
+    let t = x.point("Teleporter", "Tele");
+    let n = x.point("NavigationPoint", "Plain");
+    // Empty list with BaseClass == None yields nothing and clears the cursor.
+    let wi = x.wi;
+    x.set(wi, "Cursor", Value::Object(Some(t)));
+    assert_eq!(x.walk(None).unwrap(), Vec::<ObjRef>::new());
+    assert_eq!(x.get(wi, "Cursor"), Value::Object(None));
+    // Populated list yields every entry in list order regardless of subclass.
+    x.link(&[t, n, a]);
+    assert_eq!(x.walk(None).unwrap(), vec![t, n, a]);
+}
+
+/// No list and no placed point: nothing is yielded, and a second walk leaves the heap unchanged.
 #[test]
 fn an_empty_list_in_a_level_without_points_yields_nothing() {
     let mut x = fixture();
@@ -253,7 +306,6 @@ fn an_empty_list_in_a_level_without_points_yields_nothing() {
     let before = format!("{:?}", x.vm.space.heap);
     assert_eq!(x.walk(Some("PlayerStart")).unwrap(), Vec::<ObjRef>::new());
     assert_eq!(format!("{:?}", x.vm.space.heap), before, "nothing written");
-    // Review r1 of #513, item 4: a successful empty walk clears the cursor.
     let sentinel = x.unplaced("Teleporter", "Sentinel");
     let wi = x.wi;
     x.set(wi, "Cursor", Value::Object(Some(sentinel)));
@@ -261,99 +313,191 @@ fn an_empty_list_in_a_level_without_points_yields_nothing() {
     assert_eq!(x.get(wi, "Cursor"), Value::Object(None), "an empty walk clears the cursor");
 }
 
-/// An empty list in a level that places a point, and a list that misses a placed point: `UNREACHED`, before the
-/// body runs once.
+/// `AllNavigationPoints` does not consult `Actors`: placed points outside `NavigationPointList` are ignored
+/// (`UNREACHED` removed), unplaced points linked in `NavigationPointList` are yielded (`UNPLACED` removed), and the
+/// iterator succeeds even when no `Actors` service is registered.
 #[test]
-fn placed_points_the_list_does_not_reach_are_not_yet() {
+fn actors_membership_is_not_consulted_for_placed_or_unplaced_points() {
     let mut x = fixture();
-    let a = x.point("PlayerStart", "StartA");
-    expect_not_read(x.walk(Some("PlayerStart")), super::UNREACHED);
-    let b = x.point("PlayerStart", "StartB");
-    x.link(&[a]);
-    // Review r1 of #513, item 4: ask for the reachable point's own class, with the cursor seeded with a sentinel; the
-    // refusal comes before any yield, so the cursor keeps the sentinel and the body never runs.
-    let sentinel = x.unplaced("Teleporter", "Sentinel");
-    let wi = x.wi;
-    x.set(wi, "Cursor", Value::Object(Some(sentinel)));
-    expect_not_read(x.walk(Some("PlayerStart")), super::UNREACHED);
-    assert!(x.seen.borrow().is_empty(), "the body never ran");
-    assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)), "the cursor keeps the sentinel");
-    x.link(&[a, b]);
-    assert_eq!(x.walk(Some("PlayerStart")).unwrap(), vec![a, b]);
-    // A destroyed placed point the list does not reach is not counted.
-    let c = x.point("PlayerStart", "Gone");
-    x.set(c, "bDeleteMe", Value::Bool(true));
-    assert_eq!(x.walk(Some("PlayerStart")).unwrap(), vec![a, b]);
+    let placed_unlinked = x.point("PlayerStart", "PlacedUnlinked");
+    let placed_linked = x.point("PlayerStart", "PlacedLinked");
+    let unplaced_linked = x.unplaced("Teleporter", "UnplacedLinked");
+    // Empty list with a placed point: yields nothing (no UNREACHED refusal).
+    assert_eq!(x.walk(Some("PlayerStart")).unwrap(), Vec::<ObjRef>::new());
+    // Partial list missing `placed_unlinked` and including `unplaced_linked`: yields exactly the linked entries.
+    x.link(&[placed_linked, unplaced_linked]);
+    assert_eq!(x.walk(Some("PlayerStart")).unwrap(), vec![placed_linked]);
+    assert_eq!(x.walk(None).unwrap(), vec![placed_linked, unplaced_linked]);
+    let _ = placed_unlinked;
+
+    // Works with no `Actors` service registered at all.
+    let mut no_actors = fixture_with_actors(ParityMode::Off, false);
+    let p1 = no_actors.unplaced("PlayerStart", "P1");
+    let p2 = no_actors.unplaced("Teleporter", "P2");
+    no_actors.link(&[p1, p2]);
+    assert_eq!(no_actors.walk(None).unwrap(), vec![p1, p2]);
+    assert_eq!(no_actors.walk(Some("PlayerStart")).unwrap(), vec![p1]);
 }
 
-/// The cycle guard: a list that comes back to a visited point is `LOOP`, a self-link included; the body never runs.
+/// `bDeleteMe`, `bPendingDelete`, and heap `destroyed` entries still linked in `NavigationPointList` are never
+/// refused (`DELETED` removed; NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md section 1.2): `navigation_points` keeps
+/// all four, and `Walk()` yields `bDeleteMe` and `bPendingDelete` entries (the VM's `IteratorNext` filters objects
+/// whose heap `destroyed` bit is set).
 #[test]
-fn a_cyclic_list_is_not_yet() {
+fn deleted_pending_delete_and_destroyed_entries_are_not_refused() {
+    let mut x = fixture();
+    let a = x.point("PlayerStart", "Live");
+    let b = x.point("PlayerStart", "DeleteMe");
+    let c = x.point("PlayerStart", "PendingDelete");
+    let d = x.point("PlayerStart", "HeapDestroyed");
+    x.link(&[a, b, c, d]);
+    x.set(b, "bDeleteMe", Value::Bool(true));
+    x.set(c, "bPendingDelete", Value::Bool(true));
+    x.vm.space.heap.destroy(d).unwrap();
+    let wi = x.wi;
+    let walked: Vec<ObjRef> = super::navigation_points(&x.vm.space, wi, &[])
+        .unwrap()
+        .into_iter()
+        .map(|(o, _)| o)
+        .collect();
+    assert_eq!(walked, vec![a, b, c, d]);
+    assert_eq!(x.walk(Some("PlayerStart")).unwrap(), vec![a, b, c]);
+    assert_eq!(x.walk(None).unwrap(), vec![a, b, c]);
+}
+
+/// Cyclic lists, dangling handles, and non-`NavigationPoint` entries fail with `VmError::Script` before the body runs
+/// or the cursor is modified (`LOOP`, dangling `UNPLACED`, `NOT_A_POINT` retired).
+#[test]
+fn cyclic_dangling_and_non_navigation_point_entries_are_script_errors() {
     let mut x = fixture();
     let a = x.point("PlayerStart", "StartA");
     let b = x.point("Teleporter", "Tele");
-    x.link(&[a, b]);
-    x.set(b, "nextNavigationPoint", Value::Object(Some(a)));
-    expect_not_read(x.walk(Some("PlayerStart")), super::LOOP);
-    assert!(x.seen.borrow().is_empty(), "the body never ran");
-    x.link(&[a]);
-    x.set(a, "nextNavigationPoint", Value::Object(Some(a)));
-    expect_not_read(x.walk(Some("PlayerStart")), super::LOOP);
-}
-
-/// A destroyed or `bDeleteMe` entry in the list: `DELETED` (whether it is skipped is not settled).
-#[test]
-fn a_deleted_entry_is_not_yet() {
-    let mut x = fixture();
-    let a = x.point("PlayerStart", "StartA");
-    let b = x.point("PlayerStart", "StartB");
-    x.link(&[a, b]);
-    x.set(b, "bDeleteMe", Value::Bool(true));
-    expect_not_read(x.walk(Some("PlayerStart")), super::DELETED);
-    assert!(x.seen.borrow().is_empty(), "the body never ran");
-}
-
-/// Review r1 of #513, item 1: an entry with only `bPendingDelete` set (as `Actor.Destroy` leaves it while `Destroyed()`
-/// runs, still placed) is `DELETED` too, before the cursor is written or the body runs.
-#[test]
-fn a_pending_delete_entry_is_not_yet() {
-    let mut x = fixture();
-    let a = x.point("PlayerStart", "StartA");
-    let b = x.point("PlayerStart", "StartB");
-    x.link(&[a, b]);
-    x.set(b, "bPendingDelete", Value::Bool(true));
     let sentinel = x.unplaced("Teleporter", "Sentinel");
     let wi = x.wi;
+
+    // 1. Two-node cycle.
+    x.link(&[a, b]);
+    x.set(b, "nextNavigationPoint", Value::Object(Some(a)));
     x.set(wi, "Cursor", Value::Object(Some(sentinel)));
-    expect_not_read(x.walk(Some("PlayerStart")), super::DELETED);
+    expect_script(x.walk(Some("PlayerStart")), "cyclic");
     assert!(x.seen.borrow().is_empty(), "the body never ran");
     assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)), "the cursor keeps the sentinel");
-}
 
-/// Broken references: an entry the level never placed is `UNPLACED`; an entry that is not a navigation point (planted
-/// past the toy decoder's class check) is `NOT_A_POINT`.
-#[test]
-fn broken_entries_are_not_yet() {
-    let mut x = fixture();
-    let a = x.point("PlayerStart", "StartA");
-    let loose = x.unplaced("PlayerStart", "Loose");
-    x.link(&[a, loose]);
-    expect_not_read(x.walk(Some("PlayerStart")), super::UNPLACED);
+    // 2. Self-loop.
+    x.link(&[a]);
+    x.set(a, "nextNavigationPoint", Value::Object(Some(a)));
+    expect_script(x.walk(None), "cyclic");
+    assert!(x.seen.borrow().is_empty());
+
+    // 3. Dangling (freed) handle planted in `nextNavigationPoint` (free first since `Heap::free` clears live refs).
+    let freed = x.unplaced("PlayerStart", "Freed");
+    x.vm.space.heap.free(freed).unwrap();
+    x.link(&[a]);
+    let a_cls = x.vm.space.heap.get(a).unwrap().class;
+    let p_next = x.vm.space.prop(a_cls, "nextNavigationPoint").unwrap();
+    *x.vm.space.slot_mut(a, PropAddr::scalar(p_next)).unwrap() = Value::Object(Some(freed));
+    x.set(wi, "Cursor", Value::Object(Some(sentinel)));
+    expect_script(x.walk(Some("PlayerStart")), "dangling");
+    assert!(x.seen.borrow().is_empty());
+    assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)));
+
+    // 4. Non-NavigationPoint planted past the class check in `nextNavigationPoint`.
     let prop = x.point("Prop", "NotAPoint");
     x.link(&[a]);
     let class = x.vm.space.heap.get(a).unwrap().class;
     let p = x.vm.space.prop(class, "nextNavigationPoint").unwrap();
     *x.vm.space.slot_mut(a, PropAddr::scalar(p)).unwrap() = Value::Object(Some(prop));
-    expect_not_read(x.walk(Some("PlayerStart")), super::NOT_A_POINT);
+    x.set(wi, "Cursor", Value::Object(Some(sentinel)));
+    expect_script(x.walk(Some("PlayerStart")), "non-NavigationPoint");
+    assert!(x.seen.borrow().is_empty());
+    assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)));
 }
 
-/// A None `BaseClass`: `NONE_BASE`.
+/// Non-scalar (`array_dim != 1`) or non-object `NavigationPointList` / `nextNavigationPoint` declarations are rejected
+/// as `VmError::Script`.
 #[test]
-fn a_none_base_class_is_not_yet() {
+fn non_scalar_or_non_object_list_fields_are_script_errors() {
+    let mut space = ObjectSpace::new();
+    let obj = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let obj_k = PropKind::Object { class: obj };
+    let nav = space
+        .classes
+        .define(
+            "Engine.NavigationPoint",
+            Some(obj),
+            vec![PropertyDecl::new(space.names.intern("nextNavigationPoint"), obj_k.clone()).with_array_dim(2)],
+        )
+        .unwrap();
+    let wi_cls = space
+        .classes
+        .define(
+            "Engine.WorldInfo",
+            Some(obj),
+            vec![PropertyDecl::new(space.names.intern("NavigationPointList"), obj_k)],
+        )
+        .unwrap();
+    let wi = space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    let p = space.alloc(nav, "NavArr", None, Origin::Runtime).unwrap();
+    let list_p = space.prop(wi_cls, "NavigationPointList").unwrap();
+    space.write(wi, PropAddr::scalar(list_p), Value::Object(Some(p))).unwrap();
+    let err = super::navigation_points(&space, wi, &[]).unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("scalar object property")),
+        "{err:?}"
+    );
+}
+
+/// Unloaded `DefStore` handles and short/slotless stand-ins in `NavigationPointList` (or `WorldInfo` itself) refuse
+/// with `NotYet { NotPorted }`, loading and writing nothing, before the body runs or the cursor changes.
+#[test]
+fn unloaded_and_slotless_nodes_refuse_as_not_ported_write_free() {
     let mut x = fixture();
     let a = x.point("PlayerStart", "StartA");
-    x.link(&[a]);
-    expect_not_read(x.walk(None), super::NONE_BASE);
+    let sentinel = x.unplaced("Teleporter", "Sentinel");
+    let wi = x.wi;
+
+    // 1. Real unloaded DefStore handle from Engine.upk (`ColdPlayerStart`).
+    let holder_path = ObjectPath::parse("Engine.ColdNavHolderObj").unwrap();
+    let holder = x.vm.defs.find(&mut x.vm.space, &holder_path).unwrap().unwrap();
+    let cold_ps = match x.get(holder, "Point") {
+        Value::Object(Some(o)) => o,
+        other => panic!("Point: {other:?}"),
+    };
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, cold_ps), "ColdPlayerStart starts unloaded");
+    x.link(&[a, cold_ps]);
+    x.set(wi, "Cursor", Value::Object(Some(sentinel)));
+    let loads_before = x.vm.defs.load_transitions();
+    expect_not_ported(x.walk(Some("PlayerStart")), "is not resident");
+    assert!(x.seen.borrow().is_empty(), "the body never ran");
+    assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)), "cursor unchanged");
+    assert_eq!(x.vm.defs.load_transitions(), loads_before, "zero loads");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, cold_ps), "handle stays unloaded");
+
+    // 2. Slotless Resource stand-in node.
+    let ps_cls = x.vm.find_class("Engine.PlayerStart").unwrap();
+    let slotless = x
+        .vm
+        .space
+        .alloc_stand_in(ps_cls, "SlotlessPS", Origin::Resource { package: 0, index: 77 })
+        .unwrap();
+    x.link(&[a, slotless]);
+    x.set(wi, "Cursor", Value::Object(Some(sentinel)));
+    expect_not_ported(x.walk(None), "is not resident");
+    assert!(x.seen.borrow().is_empty());
+    assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)));
+
+    // 3. Slotless stand-in WorldInfo receiver.
+    let wi_cls = x.vm.find_class("Engine.WorldInfo").unwrap();
+    let cold_wi = x
+        .vm
+        .space
+        .alloc_stand_in(wi_cls, "SlotlessWI", Origin::Resource { package: 0, index: 78 })
+        .unwrap();
+    let err = super::navigation_points(&x.vm.space, cold_wi, &[]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("WorldInfo")),
+        "{err:?}"
+    );
 }
 
 /// Reference binds nothing: the VM's stub policy answers the declaration.
