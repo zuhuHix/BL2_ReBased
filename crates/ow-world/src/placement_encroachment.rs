@@ -13,23 +13,24 @@
 //!    are an exact no-op; attached components in the 4 override families (`SkeletalMeshComponent` subtree,
 //!    `DynamicLightEnvironmentComponent` / `ParticleLightEnvironmentComponent`, `AudioComponent`, `DecalComponent`)
 //!    refuse with `NotPorted` (`ATTACH_STEP`).
-//! 3. **Encroacher `MOVE_STEP` gate (§6):** evaluates `AActor::IsEncroacher()` (`bCollideActors` and
+//! 3. **Encroacher `MOVE_STEP` gate (§6):** evaluates `Actor.IsEncroacher()` (`bCollideActors` and
 //!    `Physics` in `{PHYS_Interpolating (7), PHYS_RigidBody (10)}` or `bCollideAsEncroacher`). Non-encroachers skip
 //!    the move block unconditionally even if `PreBeginPlay` changed `Location` or `Rotation`; encroachers with
 //!    changed `Location` or `Rotation` refuse with `NotPorted` (`MOVE_STEP`).
 //! 4. **Shape (`extent`):** computes the live actor's bounding cylinder via [`super::extent`] and builds the overlap
 //!    region around `location`. **Level BSP is never tested here (§7; `LEVEL_PART` removed).**
 //! 5. **Actor overlap walk (§8):** if `actor` has no attached colliding query primitive (`CollisionComponent` or
-//!    `AlwaysCheckCollision`, `bAttached`, `CollideActors`, `!BulletListener`), the overlap set is empty (`Ok(())`).
+//!    `AlwaysCheckCollision`, `bAttached`, `CollideActors`), the overlap set is empty (`Ok(())`).
 //!    Otherwise walks live actors applying the read-only pre-filters (`other == actor`, destroyed/`bPendingDelete`,
 //!    `WorldInfo`, `!other.bCollideActors`, `other.bWorldGeometry`, resident `Base` chain with unloaded link ->
-//!    `NotPorted`, two-encroacher / two-static-brush exclusions on default `IsOverlapping`, and candidate primitive
-//!    `CollideActors` / `!BulletListener` / `BlockZeroExtent` vs `BlockNonZeroExtent`). Missing service bounds ->
-//!    `NotPorted` (`OVERLAP_QUERY`); non-overlapping bounds -> skipped; surviving candidate needing primitive
-//!    `IsOverlapping` geometry, script dispatch (`EncroachingOn`/`RanInto`/`EncroachedBy`/`BeginTouch`), encroacher
-//!    push, or a specialized override -> `NotPorted` (`PER_CLASS_TEST`).
+//!    `NotPorted` and cyclic chain -> `VmError::Script`, two-encroacher / two-static-brush exclusions on default
+//!    `IsOverlapping`, and candidate primitive `CollideActors` / `!BulletListener` / `BlockZeroExtent` vs
+//!    `BlockNonZeroExtent`). Missing or unsound service bounds -> `NotPorted` (`OVERLAP_QUERY`); non-overlapping
+//!    bounds -> skipped; surviving candidate needing primitive `IsOverlapping` geometry, script dispatch
+//!    (`EncroachingOn`/`RanInto`/`EncroachedBy`/`BeginTouch`), encroacher push, or a specialized override ->
+//!    `NotPorted` (`PER_CLASS_TEST`).
 
-use ow_core::NotYet;
+use ow_core::{DetSet, NotYet};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
@@ -37,7 +38,9 @@ use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::{Bounds, ENCROACHMENT, LAYER, RECORD, SpawnCollision, collision_model, extent, name, vector};
+use super::{
+    Bounds, ENCROACHMENT, INVALID_BOUNDS, LAYER, RECORD, SpawnCollision, collision_model, extent, name, vector,
+};
 use crate::actors::{actors_of, field, is_destroyed, object, objects};
 
 /// The original encroachment check record.
@@ -54,7 +57,7 @@ pub const OVERLAP_QUERY: &str = "the encroachment check's overlap query";
 /// Surviving candidate needing primitive `IsOverlapping`, blocking/touch dispatch, or push (`NotPorted`, §8).
 pub const PER_CLASS_TEST: &str = "the encroachment check's overlap / blocking / touch step";
 
-/// The 4 component families with non-empty `UActorComponent::BeginPlay()` overrides (§5, UNVERIFIED).
+/// The 4 component families with non-empty `ActorComponent.BeginPlay()` overrides (§5, UNVERIFIED).
 const BEGIN_PLAY_OVERRIDE_FAMILIES: [&str; 5] = [
     "Engine.SkeletalMeshComponent",
     "Engine.DynamicLightEnvironmentComponent",
@@ -164,7 +167,7 @@ fn optional_scalar_bool(space: &ObjectSpace, o: ObjRef, prop_name: &str) -> Resu
     }
 }
 
-/// `AActor::IsEncroacher()` (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` §6, UNVERIFIED):
+/// `Actor.IsEncroacher()` (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` §6, UNVERIFIED):
 /// true iff `bCollideActors` is true AND (`Physics` is `PHYS_Interpolating` (7) or `PHYS_RigidBody` (10), or
 /// `bCollideAsEncroacher` is true).
 pub(crate) fn is_encroacher(space: &ObjectSpace, actor: ObjRef) -> Result<bool, VmError> {
@@ -217,7 +220,7 @@ fn is_travel_station(space: &ObjectSpace, actor: ObjRef) -> Result<bool, VmError
         || derives_from_path(space, class, "WillowGame.ResurrectTravelStation"))
 }
 
-/// Default `AActor::IsBlockedBy(Other, HitComp)` across 315 of 322 actor class tables
+/// Default `Actor.IsBlockedBy(Other, HitComp)` across 315 of 322 actor class tables
 /// (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` §8.2, UNVERIFIED).
 #[allow(dead_code)]
 pub(crate) fn default_is_blocked_by(
@@ -294,7 +297,7 @@ fn primitives(space: &ObjectSpace, actor: ObjRef, tolerant: bool) -> Result<Vec<
     Ok(out)
 }
 
-/// Whether `comp`'s class belongs to one of the 4 `UActorComponent::BeginPlay()` override families (§5).
+/// Whether `comp`'s class belongs to one of the 4 `ActorComponent.BeginPlay()` override families (§5).
 fn has_begin_play_override(space: &ObjectSpace, comp: ObjRef) -> Result<bool, VmError> {
     let class = space.heap.get(comp)?.class;
     Ok(BEGIN_PLAY_OVERRIDE_FAMILIES.iter().any(|fam| derives_from_path(space, class, fam)))
@@ -343,9 +346,6 @@ pub fn check(vm: &Vm, actor: ObjRef, location: &Value, rotation: &Value) -> Resu
         if !scalar_bool(space, p, "CollideActors")? {
             continue;
         }
-        if optional_scalar_bool(space, p, "BulletListener")? {
-            continue;
-        }
         has_query_primitive = true;
         break;
     }
@@ -360,14 +360,18 @@ pub fn check(vm: &Vm, actor: ObjRef, location: &Value, rotation: &Value) -> Resu
 }
 
 /// Whether `other` is based on `actor`, directly or through its resident `Base` chain (bounded at 256 links).
-/// An unloaded/failed/short link in the chain refuses with `NotPorted` (§8.3).
+/// An unloaded/failed/short link or chain exceeding 256 links refuses with `NotPorted` (§8.3); a cycle is
+/// `VmError::Script`.
 fn based_on(vm: &Vm, other: ObjRef, actor: ObjRef) -> Result<bool, VmError> {
     let space = &vm.space;
     let mut cursor = other;
+    let mut seen = DetSet::new();
     for _ in 0..256 {
+        if !seen.insert(cursor) {
+            return Err(bad("CheckEncroachment", "cyclic Base chain"));
+        }
         resident(vm, cursor, || Ok(format!("{OVERLAP_QUERY}: Base link {}, not loaded", name(space, cursor)?)))?;
-        let class = space.heap.get(cursor)?.class;
-        if space.prop(class, "Base").is_none() {
+        if scalar_prop(space, cursor, "Base")?.is_none() {
             return Ok(false);
         }
         match object(space, cursor, "Base")? {
@@ -376,7 +380,7 @@ fn based_on(vm: &Vm, other: ObjRef, actor: ObjRef) -> Result<bool, VmError> {
             None => return Ok(false),
         }
     }
-    Ok(false)
+    Err(not_ported(format!("{OVERLAP_QUERY}: Base chain exceeds 256 links")))
 }
 
 /// The port's own overlap walk over the live actors for `actor`'s check over `region` (§8):
@@ -394,6 +398,9 @@ fn walk_with_extent(
     region: Bounds,
     zero_extent: bool,
 ) -> Result<(), VmError> {
+    if !region.is_sound() {
+        return Err(not_ported(format!("{OVERLAP_QUERY}: {INVALID_BOUNDS} (the actor's overlap region)")));
+    }
     let space = &vm.space;
     let list = actors_of(vm)?
         .try_borrow()
@@ -455,6 +462,12 @@ fn walk_with_extent(
                 continue;
             }
             match model.actor_bounds(space, part)? {
+                Some(b) if !b.is_sound() => {
+                    return Err(not_ported(format!(
+                        "{OVERLAP_QUERY}: {INVALID_BOUNDS} (the live actor primitive {who}'s {})",
+                        name(space, part)?
+                    )));
+                }
                 Some(b) if !b.meets(&region) => continue,
                 Some(_) => {
                     return Err(not_ported(format!(

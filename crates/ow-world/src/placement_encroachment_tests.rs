@@ -462,3 +462,67 @@ fn default_is_blocked_by_matches_spec_matrix() {
     fx.set(a, "bCollideWorld", Value::Bool(true));
     assert!(default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
 }
+
+/// Pre-Sol audit regressions (#947):
+/// 1. Unsound (NaN or inverted) candidate bounds or overlap region refuse with `NotPorted(OVERLAP_QUERY)` instead of
+///    silently skipping as non-overlapping.
+/// 2. Cyclic `Base` chains return `VmError::Script` instead of silently returning `Ok(false)`.
+/// 3. `BulletListener` on `actor`'s own `CollisionComponent` does not suppress the overlap walk (spec §8.1 filters
+///    `BulletListener` on `otherComp`, not `myComp`).
+#[test]
+fn audit_unsound_bounds_cyclic_base_and_actor_bullet_listener() {
+    // 1a. NaN candidate bounds refuse with NotPorted(OVERLAP_QUERY).
+    let mut fx = Fx::new(Some(Bounds { min: [f32::NAN, 0.0, 0.0], max: [1.0, 1.0, 1.0] }));
+    let actor = fx.add_actor("Engine.Actor", "A");
+    fx.set(actor, "bCollideActors", Value::Bool(true));
+    let cyl = fx.make("Engine.CylinderComponent", "ACyl");
+    fx.set(cyl, "CollisionRadius", Value::Float(10.0));
+    fx.set(cyl, "CollisionHeight", Value::Float(20.0));
+    fx.set(cyl, "bAttached", Value::Bool(true));
+    fx.set(cyl, "CollideActors", Value::Bool(true));
+    fx.set(cyl, "BulletListener", Value::Bool(true));
+    fx.set(actor, "CollisionComponent", Value::Object(Some(cyl)));
+    let (_cand, _) = fx.add_cand("Engine.Actor", "Cand");
+    let region = Bounds { min: [-10.0, -10.0, -20.0], max: [10.0, 10.0, 20.0] };
+    expect_not_ported(walk(&fx.vm, fx.collision.as_ref(), actor, region), OVERLAP_QUERY);
+
+    // 1b. Inverted candidate bounds refuse with NotPorted(OVERLAP_QUERY).
+    let mut fx_inv = Fx::new(Some(Bounds { min: [5.0, 0.0, 0.0], max: [1.0, 1.0, 1.0] }));
+    let a_inv = fx_inv.add_actor("Engine.Actor", "AInv");
+    fx_inv.set(a_inv, "bCollideActors", Value::Bool(true));
+    let (_cand_inv, _) = fx_inv.add_cand("Engine.Actor", "CandInv");
+    expect_not_ported(walk(&fx_inv.vm, fx_inv.collision.as_ref(), a_inv, region), OVERLAP_QUERY);
+
+    // 1c. Unsound overlap region refuses with NotPorted(OVERLAP_QUERY).
+    let bad_region = Bounds { min: [f32::NAN; 3], max: [1.0; 3] };
+    expect_not_ported(walk(&fx_inv.vm, fx_inv.collision.as_ref(), a_inv, bad_region), OVERLAP_QUERY);
+
+    // 2. Cyclic Base chain returns VmError::Script.
+    let mut fx_cyc = Fx::new(Some(Bounds { min: [-2.0; 3], max: [2.0; 3] }));
+    let a_cyc = fx_cyc.add_actor("Engine.Actor", "ACyc");
+    fx_cyc.set(a_cyc, "bCollideActors", Value::Bool(true));
+    let (c1, _) = fx_cyc.add_cand("Engine.Actor", "Cyc1");
+    let (c2, _) = fx_cyc.add_cand("Engine.Actor", "Cyc2");
+    fx_cyc.set(c1, "Base", Value::Object(Some(c2)));
+    fx_cyc.set(c2, "Base", Value::Object(Some(c1)));
+    match walk(&fx_cyc.vm, fx_cyc.collision.as_ref(), a_cyc, region) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("cyclic Base"), "{message}"),
+        other => panic!("expected VmError::Script for cyclic Base chain, got {other:?}"),
+    }
+
+    // 3. `BulletListener = true` on `actor`'s own CollisionComponent does NOT skip check()'s overlap walk.
+    let mut fx_bl = Fx::new(Some(Bounds { min: [-2.0; 3], max: [2.0; 3] }));
+    let a_bl = fx_bl.add_actor("Engine.Actor", "ABl");
+    fx_bl.set(a_bl, "bCollideActors", Value::Bool(true));
+    let cyl_bl = fx_bl.make("Engine.CylinderComponent", "ABlCyl");
+    fx_bl.set(cyl_bl, "CollisionRadius", Value::Float(10.0));
+    fx_bl.set(cyl_bl, "CollisionHeight", Value::Float(20.0));
+    fx_bl.set(cyl_bl, "bAttached", Value::Bool(true));
+    fx_bl.set(cyl_bl, "CollideActors", Value::Bool(true));
+    fx_bl.set(cyl_bl, "BulletListener", Value::Bool(true));
+    fx_bl.set(a_bl, "CollisionComponent", Value::Object(Some(cyl_bl)));
+    let (_solid, _) = fx_bl.add_cand("Engine.Actor", "SolidBl");
+    let loc = fx_bl.vec3(0.0, 0.0, 0.0);
+    let rot = fx_bl.rot(0, 0, 0);
+    expect_not_ported(check(&fx_bl.vm, a_bl, &loc, &rot), PER_CLASS_TEST);
+}

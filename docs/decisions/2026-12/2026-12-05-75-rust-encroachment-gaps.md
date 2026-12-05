@@ -21,24 +21,25 @@ Close all 6 remaining runtime `Missing::NotRead` stops in `crates/ow-world/src/p
      `DynamicLightEnvironmentComponent` / `ParticleLightEnvironmentComponent`, `AudioComponent`, `DecalComponent`) with
      `NotPorted` (`ATTACH_STEP`).
 2. **Encroacher `MOVE_STEP` gate (§6):**
-   - Implement `AActor::IsEncroacher()` (`bCollideActors` and `Physics` in `{PHYS_Interpolating (7), PHYS_RigidBody (10)}`
+   - Implement `Actor.IsEncroacher()` (`bCollideActors` and `Physics` in `{PHYS_Interpolating (7), PHYS_RigidBody (10)}`
      or `bCollideAsEncroacher`), enforcing scalar `array_dim == 1` and `PropKind` checks.
    - Skip the move block unconditionally for non-encroachers even when `Location` or `Rotation` changed; refuse
      encroachers with changed `Location` or `Rotation` with `NotPorted` (`MOVE_STEP`).
 3. **Remove `LEVEL_PART` BSP query (§7):**
-   - Remove the `model.box_test` check completely from `placement_encroachment.rs` (`UWorld::CheckEncroachment` never
+   - Remove the `model.box_test` check completely from `placement_encroachment.rs` (`CheckEncroachment` never
      queries level BSP).
-4. **Overlap walk pre-filters, default `AActor::IsBlockedBy`, and host boundaries (§8):**
+4. **Overlap walk pre-filters, default `Actor.IsBlockedBy`, and host boundaries (§8):**
    - Skip the overlap walk when `actor` has no qualifying attached colliding primitive (`CollisionComponent` or
-     `AlwaysCheckCollision`, `bAttached`, `CollideActors`, `!BulletListener`).
+     `AlwaysCheckCollision`, `bAttached`, `CollideActors`).
    - Apply read-only pre-filters in `walk` (`other == actor`, destroyed/`bPendingDelete`, `WorldInfo`,
-     `!other.bCollideActors`, `other.bWorldGeometry`, resident `Base` chain with unloaded link -> `NotPorted`,
-     two-encroacher / two-static-brush exclusions on non-`TravelStation`, candidate primitive `CollideActors` /
-     `!BulletListener` / `BlockZeroExtent` vs `BlockNonZeroExtent`, and non-overlapping bounds).
-   - Reclassify missing collision-service bounds (`OVERLAP_QUERY`) and surviving candidates requiring primitive
-     `IsOverlapping` geometry, script dispatch (`EncroachingOn`/`RanInto`/`EncroachedBy`/`BeginTouch`), encroacher
-     push, or specialized overrides (`PER_CLASS_TEST`) from `NotRead` to `NotPorted`.
-   - Implement `default_is_blocked_by` matching §8.2's exact default `AActor::IsBlockedBy` matrix.
+     `!other.bCollideActors`, `other.bWorldGeometry`, resident `Base` chain with unloaded link -> `NotPorted` and
+     cyclic chain -> `VmError::Script`, two-encroacher / two-static-brush exclusions on non-`TravelStation`, candidate
+     primitive `CollideActors` / `!BulletListener` / `BlockZeroExtent` vs `BlockNonZeroExtent`, and non-overlapping
+     sound bounds).
+   - Reclassify missing or unsound collision-service bounds (`OVERLAP_QUERY`) and surviving candidates requiring
+     primitive `IsOverlapping` geometry, script dispatch (`EncroachingOn`/`RanInto`/`EncroachedBy`/`BeginTouch`),
+     encroacher push, or specialized overrides (`PER_CLASS_TEST`) from `NotRead` to `NotPorted`.
+   - Implement `default_is_blocked_by` matching §8.2's exact default `Actor.IsBlockedBy` matrix.
 
 ### Verification
 
