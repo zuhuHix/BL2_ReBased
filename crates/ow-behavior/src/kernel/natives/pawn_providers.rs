@@ -49,8 +49,8 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use super::{
-    INVALID_PID, Owner, Process, borrow, claim_in, free_pid, handle_pid, kernel, provider_into,
-    provider_twice, registered_twice, to_vm, with_pid,
+    INVALID_PID, Owner, Process, allocate_kernel_pid, borrow, claim_in, handle_pid, kernel,
+    provider_into, provider_twice, registered_twice, to_vm, with_pid,
 };
 use crate::provider::{self, PROVIDER_CLASSES, class_path_of, stock_path};
 
@@ -362,9 +362,18 @@ fn commit(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<Value, VmError> {
     let k = kernel(vm)?;
     let pid = {
         let mut k = borrow(&k)?;
-        let pid = free_pid(&k, 0)?;
+        let pid = allocate_kernel_pid(&mut k)?;
         claim_in(&mut k, pid, Owner::Kernel)?;
-        k.processes.insert(pid, Process { consumer: pawn, providers: Vec::new() });
+        k.processes.insert(
+            pid,
+            Process {
+                consumer: pawn,
+                providers: Vec::new(),
+                object_var_slots: Vec::new(),
+                dynamic_behaviors: Vec::new(),
+                nondeterministic: false,
+            },
+        );
         pid
     };
     let handle = with_pid(vm, plan.handle, pid)?;

@@ -59,9 +59,9 @@ The item game stage comes from `GetGameStageForSpawnedInventory()`, and the awes
 ### WillowAIPawn.GetGameStageForSpawnedInventory
 
 A plain read of the pawn's `GameStageForSpawnedInventory`. The setter and the population script write it
-(NATIVE_LOOT.md). The layout tool does not place this class's fields exactly (the class has native-only fields the
-tool cannot see), so the field the native reads is identified by its meaning and its neighbours' names, not by the
-tool's layout (UNVERIFIED).
+(NATIVE_LOOT.md). Read since (with the setter clamp and base/player overrides; field identified by layout fit,
+UNVERIFIED (fitted)): [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md)
+section 2 (UNVERIFIED).
 
 ### GetItemTossVelocity(optional bool)
 

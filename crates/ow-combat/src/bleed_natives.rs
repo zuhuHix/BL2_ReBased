@@ -16,11 +16,9 @@
 //!   touch stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation` and `Actor.SetRotation` ONLY when no
 //!   collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with
 //!   typed `NotRead` whenever geometry is held or the setting is off. Never applies to `Actor.SetLocation`.
-//! - [`AiRegistry`]: the registered AI list checked directly by `WillowGameInfo.ResetAI` (never a live-actor scan).
-//!   Explicitly installed and empty -> no-op; absent (unknown membership) or non-empty -> typed `NotRead`.
-
-use std::cell::RefCell;
-use std::rc::Rc;
+//!
+//! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
+//! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
@@ -48,7 +46,6 @@ pub const TERM_RAGDOLL: &str = "Engine.Pawn.TermRagdoll";
 pub const SET_LOCATION: &str = "Engine.Actor.SetLocation";
 pub const NO_FAIL_SET_PAWN_LOCATION: &str = "WillowGame.WillowPlayerController.NoFailSetPawnLocation";
 pub const SET_ROTATION: &str = "Engine.Actor.SetRotation";
-pub const RESET_AI: &str = "WillowGame.WillowGameInfo.ResetAI";
 pub const MARK_DLES_FOR_UPDATE: &str = "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate";
 pub const REFRESH_GEAR_LIKENESS: &str = "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents";
 pub const SET_HIDDEN: &str = "Engine.Actor.SetHidden";
@@ -75,7 +72,7 @@ pub const SET_ROTATION_HEADLESS_LINE: &str = "harness input: Actor.SetRotation s
 pub const ONGOING_EFFECT_SLOTS: usize = 7;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Explicit Off headless settings & AI registry service
+// Explicit Off headless settings
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Explicit Off-only VM service enabling headless presentation stand-ins (hub ruling `2026-12-04-05`).
@@ -115,41 +112,8 @@ pub fn enable_headless_no_geometry_teleport(vm: &mut Vm) -> Result<(), VmError> 
     Ok(())
 }
 
-/// The world's registered AI list read directly by `WillowGameInfo.ResetAI` (§5.12; never a live-actor scan).
-#[derive(Debug, Default)]
-pub struct AiRegistry {
-    entries: Vec<ObjRef>,
-}
-
-impl AiRegistry {
-    pub fn register_ai(&mut self, ai: ObjRef) {
-        if !self.entries.contains(&ai) {
-            self.entries.push(ai);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-/// Gets or installs the VM's [`AiRegistry`] service.
-pub fn ai_registry(vm: &mut Vm) -> Result<Rc<RefCell<AiRegistry>>, VmError> {
-    match vm.service::<AiRegistry>() {
-        Some(r) => Ok(r),
-        None => vm.add_service(AiRegistry::default()),
-    }
-}
-
-/// Binds all section 5 link 13–14 natives (except §5.2 `Skill.NotifySkillEvent`) in `ParityMode::Off` (keep-existing).
+/// Binds all section 5 link 13–14 natives (except §5.2 `Skill.NotifySkillEvent`, and §5.12 `WillowGameInfo.ResetAI`
+/// which moved to `crate::reset_ai`) in `ParityMode::Off` (keep-existing).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
@@ -167,7 +131,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, SET_LOCATION, set_location)?;
     bind_fn(vm, NO_FAIL_SET_PAWN_LOCATION, no_fail_set_pawn_location)?;
     bind_fn(vm, SET_ROTATION, set_rotation)?;
-    bind_fn(vm, RESET_AI, reset_ai)?;
     bind_fn(vm, MARK_DLES_FOR_UPDATE, mark_dles_for_update)?;
     bind_fn(vm, REFRESH_GEAR_LIKENESS, refresh_pawn_gear_likeness)?;
     bind_fn(vm, SET_HIDDEN, set_hidden)?;
@@ -488,19 +451,27 @@ fn net_mode_matches(vm: &Vm, world: ObjRef, want: &str, what: &str) -> Result<bo
 // §5.1 StatusEffectsComponent.ClearAllStatusEffects(optional bool bInstant)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "StatusEffectsComponent.ClearAllStatusEffects";
-    let me = this(c, WHAT)?;
-    resident(c.vm, me)?;
-    let _instant = opt_bool_arg(c, 0, false, WHAT)?;
+/// Validated, preflighted write plan for `StatusEffectsComponent.ClearAllStatusEffects` (shared with `crate::reset_ai`).
+pub(crate) struct ClearAllStatusEffectsPlan {
+    comp: ObjRef,
+    p_ongoing: PropId,
+    refilled: Value,
+    p_cleared: PropId,
+}
 
-    // Strictly write-free, load-free, dispatch-free preflight: validate declarations and build writes first.
-    let (_, emitters) = read_any_array(c.vm, me, "ActiveEmitters", WHAT)?;
-    let (_, sounds) = read_any_array(c.vm, me, "ActiveEffectSounds", WHAT)?;
-    let (_, active) = read_any_array(c.vm, me, "ActiveStatusEffects", WHAT)?;
-    let (p_ongoing, ongoing_sid, _) = read_struct_array(c.vm, me, "OngoingEffects", WHAT)?;
-    let (p_cleared, _) = read_bool(c.vm, me, "bStatusEffectsCleared", WHAT)?;
-    let (_, last_primary) = read_obj(c.vm, me, "LastPrimaryStatusEffect", WHAT)?;
+/// Strictly write-free, load-free, dispatch-free preflight for `StatusEffectsComponent.ClearAllStatusEffects`.
+pub(crate) fn preflight_clear_all_status_effects(
+    vm: &Vm,
+    me: ObjRef,
+    what: &str,
+) -> Result<ClearAllStatusEffectsPlan, VmError> {
+    resident(vm, me)?;
+    let (_, emitters) = read_any_array(vm, me, "ActiveEmitters", what)?;
+    let (_, sounds) = read_any_array(vm, me, "ActiveEffectSounds", what)?;
+    let (_, active) = read_any_array(vm, me, "ActiveStatusEffects", what)?;
+    let (p_ongoing, ongoing_sid, _) = read_struct_array(vm, me, "OngoingEffects", what)?;
+    let (p_cleared, _) = read_bool(vm, me, "bStatusEffectsCleared", what)?;
+    let (_, last_primary) = read_obj(vm, me, "LastPrimaryStatusEffect", what)?;
 
     if !emitters.is_empty() || !sounds.is_empty() || !active.is_empty() || last_primary.is_some() {
         return Err(NotYet::not_read(
@@ -510,27 +481,27 @@ fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .into());
     }
 
-    let zero_info = c.vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
+    let zero_info = vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
     let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
-    check_write(c.vm, me, p_ongoing, &refilled, WHAT)?;
-    check_write(c.vm, me, p_cleared, &Value::Bool(true), WHAT)?;
+    check_write(vm, me, p_ongoing, &refilled, what)?;
+    check_write(vm, me, p_cleared, &Value::Bool(true), what)?;
 
     // Inspect Owner -> Controller -> WorldInfo -> Game -> GlobalSkillManager without calling GetSkillManager.
-    if let Some(owner) = read_opt_obj(c.vm, me, "Owner", WHAT)? {
-        resident(c.vm, owner)?;
-        if is_a(c.vm, owner, "Engine.Pawn")?
-            && let Some(controller) = read_obj(c.vm, owner, "Controller", WHAT)?.1
+    if let Some(owner) = read_opt_obj(vm, me, "Owner", what)? {
+        resident(vm, owner)?;
+        if is_a(vm, owner, "Engine.Pawn")?
+            && let Some(controller) = read_obj(vm, owner, "Controller", what)?.1
         {
-            resident(c.vm, controller)?;
-            if is_a(c.vm, controller, "WillowGame.WillowPlayerController")? {
-                let Some(wi) = resolve_world_info(c.vm, controller, WHAT)? else {
+            resident(vm, controller)?;
+            if is_a(vm, controller, "WillowGame.WillowPlayerController")? {
+                let Some(wi) = resolve_world_info(vm, controller, what)? else {
                     return Err(NotYet::layer_absent("the world's WorldInfo", "ow-world (World::new)", RECORD).into());
                 };
-                resident(c.vm, wi)?;
-                if let Some(game) = read_obj(c.vm, wi, "Game", WHAT)?.1 {
-                    resident(c.vm, game)?;
-                    if is_a(c.vm, game, "WillowGame.WillowGameInfo")? {
-                        match read_obj(c.vm, game, "GlobalSkillManager", WHAT)?.1 {
+                resident(vm, wi)?;
+                if let Some(game) = read_obj(vm, wi, "Game", what)?.1 {
+                    resident(vm, game)?;
+                    if is_a(vm, game, "WillowGame.WillowGameInfo")? {
+                        match read_obj(vm, game, "GlobalSkillManager", what)?.1 {
                             None => {
                                 return Err(NotYet::not_read(
                                     "StatusEffectsComponent.ClearAllStatusEffects: lazy GlobalSkillManager creation",
@@ -538,7 +509,7 @@ fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                                 )
                                 .into());
                             }
-                            Some(mgr) => resident(c.vm, mgr)?,
+                            Some(mgr) => resident(vm, mgr)?,
                         }
                     }
                 }
@@ -546,9 +517,32 @@ fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
 
-    // Commit both validated writes.
-    c.vm.space.write(me, PropAddr::scalar(p_ongoing), refilled)?;
-    c.vm.space.write(me, PropAddr::scalar(p_cleared), Value::Bool(true))?;
+    Ok(ClearAllStatusEffectsPlan {
+        comp: me,
+        p_ongoing,
+        refilled,
+        p_cleared,
+    })
+}
+
+/// Commits a preflighted [`ClearAllStatusEffectsPlan`].
+pub(crate) fn commit_clear_all_status_effects(
+    vm: &mut Vm,
+    plan: ClearAllStatusEffectsPlan,
+) -> Result<(), VmError> {
+    vm.space.write(plan.comp, PropAddr::scalar(plan.p_ongoing), plan.refilled)?;
+    vm.space
+        .write(plan.comp, PropAddr::scalar(plan.p_cleared), Value::Bool(true))?;
+    Ok(())
+}
+
+fn clear_all_status_effects(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "StatusEffectsComponent.ClearAllStatusEffects";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    let _instant = opt_bool_arg(c, 0, false, WHAT)?;
+    let plan = preflight_clear_all_status_effects(c.vm, me, WHAT)?;
+    commit_clear_all_status_effects(c.vm, plan)?;
     Ok(Value::None)
 }
 
@@ -1049,35 +1043,6 @@ fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     c.vm.space.write(me, PropAddr::scalar(p_rot), new_rot)?;
     Ok(Value::Bool(true))
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// §5.12 WillowGameInfo.ResetAI()
-// ---------------------------------------------------------------------------------------------------------------
-
-fn reset_ai(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowGameInfo.ResetAI";
-    let me = this(c, WHAT)?;
-    resident(c.vm, me)?;
-    let Some(registry) = c.vm.service::<AiRegistry>() else {
-        return Err(NotYet::not_read(
-            "WillowGameInfo.ResetAI: registered AI membership is unknown (no AiRegistry service installed)",
-            RECORD,
-        )
-        .into());
-    };
-    let empty = registry
-        .try_borrow()
-        .map_err(|_| VmError::ServiceBorrowed("AiRegistry"))?
-        .is_empty();
-    if empty {
-        return Ok(Value::None);
-    }
-    Err(NotYet::not_read(
-        "WillowGameInfo.ResetAI: per-entry AI reset on non-empty registered AI list",
-        RECORD,
-    )
-    .into())
 }
 
 // ---------------------------------------------------------------------------------------------------------------

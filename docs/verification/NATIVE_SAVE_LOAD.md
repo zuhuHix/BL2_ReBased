@@ -328,7 +328,12 @@ player restarts at `LastVisitedTeleporter`; see `SetInitialTeleportDestination` 
   current`, the result is `min(current, maximum experience)` where maximum experience is the experience requirement
   evaluated at the maximum level (via the same maximum-level function as above and the `ExpPointsRequiredForLevel` curve of
   NATIVE_PROGRESSION.md); otherwise (`loaded > current`, the pool not yet restored) the result is `loaded`. This is the
-  experience a save writes.
+  experience a save writes. *(Corrected 2026-12-04 in
+  [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) section 2.4 item 4: re-reading
+  `GetExpPoints` confirms the first comparison is `loaded > maximum experience` rather than `loaded > current`. When
+  `loaded` exceeds the current installation's cap, `GetExpPoints` returns `loaded` directly; otherwise it reads the
+  experience pool's current value, truncates toward zero, and clamps to `maximum experience` — protecting a below-cap
+  loaded value during an incomplete save load is handled separately by `AttemptPostSaveGameCreateFixup` above.)*
 - **Implementer checklist:** keep `loaded level`, `loaded points`; the saved experience never drops below the loaded value
   while the pool has not caught up; clamp to the experience cap otherwise.
 - **Open:** the exact maximum-experience helper (it subtracts a correction when a debug global is set).

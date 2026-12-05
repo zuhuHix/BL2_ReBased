@@ -738,6 +738,23 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // Hub ruling 2026-12-04-26 (decision 2026-12-04-30, review r1 of #852 MED-5): headless XP/level-up presentation
         // and Leviathan telemetry stand-in (Off only; logs its own set-up line; UNVERIFIED).
         ow_combat::xp::enable_headless_xp_presentation_no_op(&mut world.vm)?;
+        // Hub ruling 1 on #597 (NATIVE_PARTICLE_ACTIVATION.md section 7; PR #881 r1 finding 5): supply the approved
+        // slice particle engine flags for link 13-14 screen-particle SetTemplate / ActivateSystem (Off only; UNVERIFIED).
+        {
+            let flags = ow_inventory::attach_mesh::particle_activation::ParticleEngineFlags::SLICE;
+            ow_inventory::attach_mesh::particle_activation::add_particle_engine_flags(&mut world.vm, flags)?;
+            world.vm.log.push(format!(
+                "{}: GIsGame {}, GIsEditor {}, particles allowed {}, game-thread LOD {}, force lowest LOD {}, LOD bias {}, system detail mode {} (UNVERIFIED)",
+                crate::cmd::inventory::equip_run::PARTICLE_FLAGS,
+                flags.is_game,
+                flags.is_editor,
+                flags.particles_allowed,
+                flags.game_thread_lod,
+                flags.force_lowest,
+                flags.lod_bias,
+                flags.system_detail_mode
+            ));
+        }
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
         // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,

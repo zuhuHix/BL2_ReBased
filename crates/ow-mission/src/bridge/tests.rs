@@ -165,6 +165,8 @@ fn engine() -> Vec<u8> {
     native(&mut t, base, "GetBehaviorContext", &resolve, Some(("Object", object)), NATIVE);
     // RunBehaviors, so a test can see who binds it (review r1 of #439, item 1).
     native(&mut t, base, "RunBehaviors", &[param("Object", "SelfObject", 0, object)], None, NATIVE | STATIC);
+    let eng_globals = t.class("GearboxEngineGlobals", object);
+    native(&mut t, eng_globals, "GetGearboxEngineGlobals", &[], Some(("Object", eng_globals)), NATIVE | STATIC);
     t.build()
 }
 
@@ -1251,6 +1253,23 @@ fn the_controller_helpers_and_the_globals() {
     assert_eq!(env.call("Engine.WorldInfo.IsMenuLevel", None, vec![], MissionScript::n_menu_level).unwrap(), Value::Bool(true));
     let g = env.call("WillowGame.WillowGlobals.GetWillowGlobals", None, vec![], MissionScript::n_globals).unwrap();
     assert_eq!(g, Value::Object(Some(s.inner.o.globals)));
+    // Engine.GearboxEngineGlobals.GetGearboxEngineGlobals: bound in Off only, returning the same globals singleton;
+    // Reference leaves it unbound.
+    let f_eng = env.vm().find_function("Engine.GearboxEngineGlobals.GetGearboxEngineGlobals").unwrap();
+    assert_eq!(
+        env.vm().call(f_eng, None, Vec::new()).unwrap().ret,
+        Value::Object(Some(s.inner.o.globals)),
+        "Off binds GetGearboxEngineGlobals to the bridge's globals singleton"
+    );
+    let mut ref_env = Env::with_mode(false, ParityMode::Reference);
+    let f_eng_ref = ref_env
+        .vm()
+        .find_function("Engine.GearboxEngineGlobals.GetGearboxEngineGlobals")
+        .unwrap();
+    assert!(
+        !ref_env.vm().is_bound(f_eng_ref),
+        "Reference must leave Engine.GearboxEngineGlobals.GetGearboxEngineGlobals unbound"
+    );
     let definition = env.call("WillowGame.WillowGlobals.GetGlobalsDefinition", None, vec![], MissionScript::n_globals_definition).unwrap();
     assert_eq!(definition, Value::Object(Some(env.object("GD_Globals.General.Globals"))));
     assert_eq!(s.player_interaction_distance(env.vm()).unwrap(), 420.0);
@@ -1416,6 +1435,218 @@ fn the_kernel_combat_and_mission_packs_give_one_world_in_every_order() {
             ParityMode::Reference => {
                 assert!(first.contains("BroadcastBehaviorEventFromScript Stranger"), "{first}");
                 assert!(first.contains("two crates' Reference bodies"), "{first}");
+            }
+        }
+    }
+}
+
+/// PR #862 r1 finding 1: `ow_combat::hit::Pack` and `MissionScript::bind_use` (with a director `dialog_component`)
+/// compose cleanly in BOTH registration orders with zero duplicate registrations and zero shadows. In `Off`, calls on
+/// the director's component reach `MissionScript::n_trigger_event` while non-director `GearboxDialogComponent`
+/// receivers run `ow-combat`'s `bEnabled`/absent-manager gate instead of `UnboundNative`. In `Reference`, `ow-combat`
+/// leaves `TriggerEvent` untouched and `MissionScript` owns every receiver unchanged.
+#[test]
+fn combat_and_mission_dialog_trigger_event_compose_in_either_order() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::{FunctionDecl, audit_new_vms};
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        for (label, combat_first) in [("combat_first", true), ("mission_first", false)] {
+            audit_new_vms(true);
+            let mut env = Env::with_mode(false, mode);
+            audit_new_vms(false);
+            let (m, s) = (env.mission.clone(), env.script.clone());
+            m.dialog().borrow_mut().set_test_line_length(1.0);
+            m.accept(env.vm(), &DetSet::new()).unwrap();
+            m.drain();
+
+            // Declare GearboxDialogComponent.TriggerEvent (cooked classes) and WillowDialogGlobalsDefinition.Get so
+            // both ow-combat::hit::Pack and MissionScript::bind_use bind them on the same VM.
+            let tag_use = env.object("Tag_Use");
+            let (director_comp, other_comp, trigger_fn) = {
+                let vm = env.vm();
+                let object = vm.find_class("Core.Object").unwrap();
+                let actor = vm.find_class("Engine.Actor").unwrap();
+                let o = PropKind::Object { class: object };
+                let dlg_globals_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.WillowDialogGlobalsDefinition", Some(object), vec![])
+                    .unwrap();
+                let mut get_decl = FunctionDecl::native(
+                    ObjectPath::parse("WillowGame.WillowDialogGlobalsDefinition.Get").unwrap(),
+                    "WillowDialogGlobalsDefinition.Get()",
+                )
+                .with_owner(dlg_globals_cls)
+                .with_result(
+                    PropertyDecl::new(vm.space.names.intern("ReturnValue"), o.clone())
+                        .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT | PropertyDecl::RETURN),
+                );
+                get_decl.is_static = true;
+                vm.declare_function(get_decl).unwrap();
+
+                let comp_cls = vm
+                    .space
+                    .classes
+                    .define("GearboxFramework.GearboxDialogComponent", Some(object), vec![])
+                    .unwrap();
+                let tag_cls = vm.find_class("GearboxFramework.GearboxDialogEventTag").unwrap();
+                let data_cls = vm
+                    .space
+                    .classes
+                    .define("GearboxFramework.GearboxDialogEventData", Some(object), vec![])
+                    .unwrap();
+                let p_tag = PropertyDecl::new(vm.space.names.intern("EventTag"), PropKind::Object { class: tag_cls })
+                    .with_flags(PropertyDecl::PARAM);
+                let p_other = PropertyDecl::new(vm.space.names.intern("Other"), PropKind::Object { class: actor })
+                    .with_flags(PropertyDecl::PARAM | PropertyDecl::OPTIONAL);
+                let p_obj = PropertyDecl::new(vm.space.names.intern("ObjectParameter"), o)
+                    .with_flags(PropertyDecl::PARAM | PropertyDecl::OPTIONAL);
+                let p_data = PropertyDecl::new(
+                    vm.space.names.intern("TemplateEventData"),
+                    PropKind::Object { class: data_cls },
+                )
+                .with_flags(PropertyDecl::PARAM | PropertyDecl::OPTIONAL);
+                let p_ret = PropertyDecl::new(
+                    vm.space.names.intern("ReturnValue"),
+                    PropKind::Object { class: data_cls },
+                )
+                .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT | PropertyDecl::RETURN);
+                let trigger_decl = FunctionDecl::native(
+                    ObjectPath::parse("GearboxFramework.GearboxDialogComponent.TriggerEvent").unwrap(),
+                    "GearboxDialogComponent.TriggerEvent(object,object,object,object)",
+                )
+                .with_owner(comp_cls)
+                .with_params(vec![p_tag, p_other, p_obj, p_data])
+                .with_result(p_ret);
+                let trigger_fn = vm.declare_function(trigger_decl).unwrap();
+
+                let director = new_object(vm, "WillowGame.WillowAIPawn").unwrap();
+                let director_comp = vm.space.alloc(comp_cls, "DirectorDialogComp", None, Origin::Runtime).unwrap();
+                let other_comp = vm.space.alloc(comp_cls, "OtherDialogComp", None, Origin::Runtime).unwrap();
+                {
+                    let mut st = s.inner.state.borrow_mut();
+                    st.director = Some(director);
+                    st.dialog_component = Some(director_comp);
+                }
+                (director_comp, other_comp, trigger_fn)
+            };
+            let body = env.object("Body_Toy");
+            let director = s.director().unwrap();
+            set(&mut env.vm().space, director, "BodyClass", Value::Object(Some(body))).unwrap();
+
+            // Register combat + mission in the chosen order: zero errors, zero TriggerEvent/Get shadows!
+            {
+                let vm = env.vm();
+                if combat_first {
+                    ow_combat::hit::Pack.register(vm).unwrap();
+                    s.bind_use(vm).unwrap();
+                } else {
+                    s.bind_use(vm).unwrap();
+                    ow_combat::hit::Pack.register(vm).unwrap();
+                }
+                let dialog_shadows: Vec<_> = vm
+                    .native_shadows()
+                    .iter()
+                    .filter(|sh| sh.key.contains("TriggerEvent") || sh.key.contains("WillowDialogGlobalsDefinition.Get"))
+                    .cloned()
+                    .collect();
+                assert!(dialog_shadows.is_empty(), "{mode:?} {label}: unexpected dialog shadows: {dialog_shadows:#?}");
+            }
+
+            // PR #862 r2 finding 1: in Off, a malformed director call (bad Other, bad ObjectParameter, or bad
+            // TemplateEventData) fails reflected validation BEFORE n_trigger_event runs and leaves mission state untouched.
+            let vm = env.vm();
+            if mode == ParityMode::Off {
+                let obj_cls = vm.find_class("Core.Object").unwrap();
+                let unrelated = vm.space.alloc(obj_cls, "UnrelatedArg", None, Origin::Runtime).unwrap();
+                for bad_args in [
+                    vec![Value::Object(Some(tag_use)), Value::Object(Some(unrelated))],
+                    vec![Value::Object(Some(tag_use)), Value::None, Value::Int(5)],
+                    vec![Value::Object(Some(tag_use)), Value::None, Value::None, Value::Object(Some(unrelated))],
+                ] {
+                    let err = vm.call(trigger_fn, Some(director_comp), bad_args);
+                    assert!(
+                        matches!(err, Err(VmError::Script { .. })),
+                        "{label}: malformed director call must fail validation in Off, got {err:?}"
+                    );
+                }
+                assert!(
+                    s.inner.state.borrow().use_.on_use_tag.is_empty(),
+                    "{label}: malformed director call must leave mission on_use_tag untouched"
+                );
+                assert!(
+                    dialog_lines(&m).is_empty(),
+                    "{label}: malformed director call must not start any dialog line"
+                );
+            }
+
+            // Valid director's component call reaches MissionScript::n_trigger_event in both modes and orders.
+            vm.call(trigger_fn, Some(director_comp), vec![Value::Object(Some(tag_use))]).unwrap();
+            assert_eq!(s.inner.state.borrow().use_.on_use_tag, "Tag_Use", "{mode:?} {label}: director routed to mission");
+
+            // Non-director component: Off routes to combat's gate (bEnabled/absent-manager, NOT UnboundNative);
+            // Reference keeps MissionScript's outside_binding behavior unchanged.
+            match mode {
+                ParityMode::Off => {
+                    // Replace Env's minimal globals with one declaring scalar TheDialogManager so we exercise
+                    // absent-manager -> Object(None) and bEnabled == true -> NotRead end-to-end.
+                    let object = vm.find_class("Core.Object").unwrap();
+                    let o = PropKind::Object { class: object };
+                    let globals_cls = vm
+                        .space
+                        .classes
+                        .define(
+                            "Test.DialogGlobalsHolder",
+                            Some(object),
+                            vec![PropertyDecl::new(vm.space.names.intern("TheDialogManager"), o)],
+                        )
+                        .unwrap();
+                    let mgr_cls = vm
+                        .space
+                        .classes
+                        .define(
+                            "GearboxFramework.GearboxDialogManager",
+                            Some(object),
+                            vec![PropertyDecl::new(vm.space.names.intern("bEnabled"), PropKind::Bool)],
+                        )
+                        .unwrap();
+                    let globals_obj = vm.space.alloc(globals_cls, "Globals", None, Origin::Runtime).unwrap();
+                    let mgr_obj = vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
+                    let q = vm.service::<ow_world::query::WorldQuery>().unwrap();
+                    q.borrow_mut().set_globals(globals_obj);
+                    // Absent manager (TheDialogManager == None) -> exact no-op Object(None).
+                    assert_eq!(
+                        vm.call(trigger_fn, Some(other_comp), vec![Value::Object(Some(tag_use))]).unwrap().ret,
+                        Value::Object(None),
+                        "{label}: non-director absent manager in Off -> Object(None)"
+                    );
+                    // Disabled manager (bEnabled == false) -> exact no-op Object(None).
+                    set(&mut vm.space, globals_obj, "TheDialogManager", Value::Object(Some(mgr_obj))).unwrap();
+                    assert_eq!(
+                        vm.call(trigger_fn, Some(other_comp), vec![Value::Object(Some(tag_use))]).unwrap().ret,
+                        Value::Object(None),
+                        "{label}: non-director bEnabled=false in Off -> Object(None)"
+                    );
+                    // Enabled manager (bEnabled == true) -> typed NotRead (not UnboundNative!).
+                    set(&mut vm.space, mgr_obj, "bEnabled", Value::Bool(true)).unwrap();
+                    let enabled_res = vm.call(trigger_fn, Some(other_comp), vec![Value::Object(Some(tag_use))]);
+                    assert!(
+                        matches!(enabled_res, Err(VmError::NotYet(ref n)) if n.what == ow_combat::dialog_templates::LIVE_COMPONENT_TRIGGER_EVENT),
+                        "{label}: non-director bEnabled=true in Off -> NotRead, got {enabled_res:?}"
+                    );
+                }
+                ParityMode::Reference => {
+                    let before_log = vm.log.len();
+                    let other_res = vm.call(trigger_fn, Some(other_comp), vec![Value::Object(Some(tag_use))]).unwrap();
+                    assert_eq!(other_res.ret, Value::Object(None));
+                    assert!(
+                        vm.log.len() > before_log
+                            && vm.log.last().is_some_and(|l| l.contains("outside the mission bridge binding")),
+                        "{label}: non-director in Reference keeps mission outside_binding, log={:?}",
+                        vm.log
+                    );
+                }
             }
         }
     }
