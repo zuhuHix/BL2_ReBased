@@ -4,17 +4,17 @@ AI-assisted (Antigravity), analyst lane `ANALYST-CLASS-ROUTE-GAPS`, decision `20
 
 **Clean room.** The lane that wrote this note implements none of it. A fresh implementer codes the rules in `crates/ow-world/src/world/class_route.rs` from this note alone, together with the base rules in [NATIVE_PLAYER_CLASS.md](NATIVE_PLAYER_CLASS.md).
 
-**What this note closes.** Every remaining `NotRead` stop in `crates/ow-world/src/world/class_route.rs` (all 11 runtime `not_read` call sites) on `origin/main` (`36afe7232`). After these rules and port-boundary reclassifications land, **zero `NotRead` stops remain in `class_route.rs`**; the only remaining `NotYet` refusals are typed `NotPorted` port-architecture boundaries (asynchronous background package streaming in `LoadPlayerPawnDataAsync`, and any unnameable non-top-level object path).
+**What this note covers.** The 11 recorded runtime `not_read` call sites in `crates/ow-world/src/world/class_route.rs` on `origin/main` (`36afe7232`), supplying native behavior rules and typed `NotPorted` port-architecture classifications (asynchronous background package streaming in `LoadPlayerPawnDataAsync`, and any unnameable non-top-level object path).
 
 ## Summary
 
 | Native / gap | Native rule (own words) | What it retires in `class_route.rs` | Confidence | Status |
 |---|---|---|---|---|
-| `GBXDefinition.GetDefinition` class filter | Both the in-memory search (`StaticFindObject` with `ExactClass` false) and the load-by-name (`StaticLoadObject`) filter by **`IsA(DefinitionClass)`** (exact class or any subclass). Unrelated classes are skipped in memory and rejected without loading on disk (returning `None`) | Retires class-filter `NotRead`s (`class_route.rs:158`, `164`, `193`) | high | UNVERIFIED |
-| `GBXDefinition.GetDefinition` bare object names (no `.`) | In-memory `StaticFindObject` searches with `ANY_PACKAGE`, matching live objects in any package whose name matches (case-insensitively) and whose class `IsA(DefinitionClass)` (most recently allocated object wins under UE3's hash-chain head insertion). If none is in memory, neither load-by-name nor the retry can load a bare-name `GBXDefinition` from disk, so it returns `None` | Retires bare-name `NotRead` (`class_route.rs:132`) | high | UNVERIFIED |
-| `GBXDefinition.GetDefinition` retry fixed text | The retry splits `DefinitionName` on `"."`, takes the package prefix before the first `"."`, calls `LoadPackage` on that package name, and if it loads retries `StaticLoadObject`. Because `DefStore` already indexes all installed packages, when memory and `DefStore` both miss, the retry also misses and returns `None` | Retires both retry `NotRead` sites (`class_route.rs:153`, `180`) | high | UNVERIFIED |
-| `WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync` bare paths (no `.`) | Calls `FindAlreadyLoadedObject`, which runs `StaticFindObject` with `InOuter` null (not `ANY_PACKAGE`), so a bare name matches **only** a live top-level object with no `Outer` (such as a package) and never matches an object inside a package. On a miss with no `.`, `LoadPlayerPawnDataAsync` is an exact no-op | Retires bare-path `NotRead` (`class_route.rs:282`) | high | UNVERIFIED |
-| `LoadPlayerPawnDataAsync` async miss, `IStreamingDataEvent`, and callback signature | On a dotted-path miss, checks the shipping-false editor flag (`GIsEditor`), then queues an asynchronous package load (`LoadPackageAsync`, appending `_SF` when seek-free loading is enabled and not already present) whose completion callback looks up the loaded `WillowPlayerPawn` and reports via `QueryInterface(GearboxFramework.IStreamingDataEvent)` to `RunStreamingDataEvent(name, object, object, int, float)` (no-op when `QueryInterface` returns none) | Reclassifies async-load miss (`297`) and unnameable non-top-level object path (`239`) to `NotPorted`; retires `IStreamingDataEvent` "no" (`320`) using `Vm::query_interface`; turns bad callback signature (`349`) into `VmError::Script` | high | UNVERIFIED |
+| `GBXDefinition.GetDefinition` class filter | Both the in-memory object search (non-exact class match) and the object-by-name loader filter by **`IsA(DefinitionClass)`** (exact class or any subclass). Unrelated classes are skipped in memory and rejected without loading on disk (returning `None`) | Retires class-filter `NotRead`s (`class_route.rs:158`, `164`, `193`) | high | UNVERIFIED |
+| `GBXDefinition.GetDefinition` bare object names (no `.`) | In-memory lookup searches across all packages, matching live objects in any package whose name matches (case-insensitively) and whose class `IsA(DefinitionClass)` (most recently allocated object wins under UE3's hash-chain head insertion). If none is in memory, neither load-by-name nor the retry can load a bare-name `GBXDefinition` from disk, so it returns `None` | Retires bare-name `NotRead` (`class_route.rs:132`) | high | UNVERIFIED |
+| `GBXDefinition.GetDefinition` retry fixed text | The retry splits `DefinitionName` on `"."`, takes the package prefix before the first `"."`, loads that package, and if it loads retries the object-by-name load. Because `DefStore` already indexes all installed packages, when memory and `DefStore` both miss, the retry also misses and returns `None` | Retires both retry `NotRead` sites (`class_route.rs:153`, `180`) | high | UNVERIFIED |
+| `WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync` bare paths (no `.`) | Runs an in-memory object lookup with a null outer (not an any-package search), so a bare name matches **only** a live top-level object with no `Outer` (such as a package) and never matches an object inside a package. On a miss with no `.`, `LoadPlayerPawnDataAsync` is an exact no-op | Retires bare-path `NotRead` (`class_route.rs:282`) | high | UNVERIFIED |
+| `LoadPlayerPawnDataAsync` async miss, `IStreamingDataEvent`, and callback signature | On a dotted-path miss, checks the shipping-false editor flag, then queues an asynchronous package load (appending `_SF` when seek-free loading is enabled and not already present) whose completion callback looks up the loaded `WillowPlayerPawn` and reports via `QueryInterface(GearboxFramework.IStreamingDataEvent)` to `RunStreamingDataEvent(name, object, object, int, float)` (no-op when `QueryInterface` returns none) | Reclassifies async-load miss (`297`) and unnameable non-top-level object path (`239`) to `NotPorted`; retires `IStreamingDataEvent` "no" (`320`) using `Vm::query_interface`; turns bad callback signature (`349`) into `VmError::Script` | high | UNVERIFIED |
 
 ## 1. `GBXDefinition.GetDefinition(DefinitionClass, DefinitionName)` (UNVERIFIED)
 
@@ -23,17 +23,17 @@ AI-assisted (Antigravity), analyst lane `ANALYST-CLASS-ROUTE-GAPS`, decision `20
 Static native on `Engine.GBXDefinition` taking `(class DefinitionClass, string DefinitionName)` and returning an `Object` (or `None`):
 
 1. **Null class or empty name:** if `DefinitionClass` is absent (`None`) or `DefinitionName` is empty (case-insensitive comparison against empty string), return `None` immediately.
-2. **Step 1 — In-memory lookup (`StaticFindObject` with `ANY_PACKAGE` and `ExactClass` false):**
+2. **Step 1 — In-memory lookup (across all packages, non-exact class match):**
    - **Class filter:** matches any live, non-pending-kill object whose class **`IsA(DefinitionClass)`** (exact class or any subclass). Objects of unrelated classes (or superclasses of `DefinitionClass`) are simply skipped and never cause an error or abort the scan.
    - **Bare name (no `.`):** searches across all packages regardless of `Outer` for a live object whose leaf name matches `DefinitionName` (case-insensitively) and whose class `IsA(DefinitionClass)`. Because UE3 prepends new objects to the head of its global object-name hash bucket, when multiple live objects match, the **most recently allocated** matching live object wins.
    - **Qualified path (contains `.`):** matches a live object whose full path matches `DefinitionName` (case-insensitively, supporting `.` and `:` separators and optional `Class'...'` wrapper) and whose class `IsA(DefinitionClass)`. Note that a top-level runtime object with no `Outer` has a bare name with no `.` and therefore can never match a dotted path.
-3. **Step 2 — Load by name (`StaticLoadObject` with `InOuter` null and `ExactClass` false):**
-   - For a **bare name** (no `.`), `StaticLoadObject` with null `InOuter` resolves no outer package and fails immediately without loading anything.
+3. **Step 2 — Load by name (null outer, non-exact class match):**
+   - For a **bare name** (no `.`), loading by name with a null outer resolves no outer package and fails immediately without loading anything.
    - For a **qualified path**, loads the object at that path from its package only if it matches **`IsA(DefinitionClass)`** (exact class or any subclass). If no export exists at the path or the export's class does not derive from `DefinitionClass`, nothing matching is returned and execution moves to Step 3.
-4. **Step 3 — Package-load retry (`ParseIntoArray(".")` + `LoadPackage` + retry `StaticLoadObject`):**
-   - Splits `DefinitionName` on the fixed delimiter **`"."`**, takes the first segment (the package name before the first `"."`), and calls `LoadPackage` on that package name.
-   - If `LoadPackage` succeeds, retries `StaticLoadObject` with the same `DefinitionClass` (`ExactClass` false) and `DefinitionName`.
-   - If `LoadPackage` fails or the retry still finds no matching `IsA(DefinitionClass)` object, returns **`None`**.
+4. **Step 3 — Package-load retry (split on `"."` + package load + retry object load):**
+   - Splits `DefinitionName` on the fixed delimiter **`"."`**, takes the first segment (the package name before the first `"."`), and attempts to load that package.
+   - If the package load succeeds, retries loading the object by name with the same `DefinitionClass` (non-exact class match) and `DefinitionName`.
+   - If the package load fails or the retry still finds no matching `IsA(DefinitionClass)` object, returns **`None`**.
 
 ### 1.2 Off contract (retiring all 7 `NotRead` sites in `get_definition` / `checked` / `in_memory`)
 
@@ -57,8 +57,8 @@ Static native on `Engine.GBXDefinition` taking `(class DefinitionClass, string D
 Parameters in cooked order: `(string PawnDataPath, Object PlayerContext, Object Payload, Object Instigator, int IntParam, float FloatParam, name CallbackCustomEventName)`. No return value.
 
 1. **Locate first `"."`:** searches `PawnDataPath` for `"."` to separate the optional package prefix before the first `"."`.
-2. **In-memory lookup (`FindAlreadyLoadedObject`):** calls `StaticFindObject(UObject::StaticClass(), NULL, PawnDataPath, ExactClass=false)` — crucially with **`InOuter` null** (not `ANY_PACKAGE`):
-   - For a **bare name** (no `"."`), `StaticFindObject` with null `InOuter` and `bAnyPackage` false matches **only** a live object whose **`Outer` is null** (a top-level object such as a `UPackage`) with matching case-insensitive name. It never matches an object inside a package.
+2. **In-memory lookup:** searches already-loaded objects for any `Core.Object` subclass matching `PawnDataPath` with a **null outer** (not an any-package search):
+   - For a **bare name** (no `"."`), an in-memory lookup with a null outer and any-package search disabled matches **only** a live object whose **`Outer` is null** (a top-level object such as a `Core.Package`) with matching case-insensitive name. It never matches an object inside a package.
    - For a **qualified path** (contains `"."`), matches the live loaded object at that full path (any class).
 3. **Found in memory (synchronous report):**
    - If `PlayerContext` is set, calls **`PlayerContext.QueryInterface(GearboxFramework.IStreamingDataEvent)`** (native interface query, **not** merely a static class-table `implements` check).
@@ -67,12 +67,12 @@ Parameters in cooked order: `(string PawnDataPath, Object PlayerContext, Object 
 4. **Not found in memory, no `"."` (no package part):** does nothing and returns cleanly (no load, no queue, no report).
 5. **Not found in memory, with a `"."` (package part present):**
    - Extracts `PackageName` (substring before the first `"."`) and allocates a request carrying all seven arguments (tagged as pawn-data request type).
-   - Checks the global editor flag (`GIsEditor`, always `false` in the shipping game `Borderlands2.exe`):
-     - Only in the editor (`GIsEditor` true): loads synchronously via `LoadPlayerPawnData(PawnDataPath, PlayerContext)` and invokes `RunStreamingDataEvent` immediately.
-     - In the shipping game (`GIsEditor` false): calls `LoadDataPackageAsync(PackageName, Request)`, which appends `"_SF"` when seek-free loading (`GUseSeekFreeLoading`) is enabled and `PackageName` does not already contain `"_SF"`, and queues `UObject::LoadPackageAsync` with a completion callback.
-   - When the asynchronous package load later finishes, the completion callback registers the package, strips `"_SF"` for logical package tracking, notifies clients/referencers, looks up the loaded `WillowGame.WillowPlayerPawn` at `PawnDataPath` via `StaticFindObject`, queries `PlayerContext` for `GearboxFramework.IStreamingDataEvent` via `QueryInterface`, and if non-null invokes `RunStreamingDataEvent(CallbackCustomEventName, Payload, LoadedPawn, IntParam, FloatParam)`.
+   - Checks the global editor flag (always `false` in the shipping game `Borderlands2.exe`):
+     - Only in the editor: loads synchronously via `LoadPlayerPawnData(PawnDataPath, PlayerContext)` and invokes `RunStreamingDataEvent` immediately.
+     - In the shipping game: appends `"_SF"` to `PackageName` when seek-free loading is enabled and `PackageName` does not already contain `"_SF"`, and queues the engine's asynchronous package loader with a completion callback.
+   - When the asynchronous package load later finishes, the completion callback registers the package, strips `"_SF"` for logical package tracking, notifies clients/referencers, looks up the loaded `WillowGame.WillowPlayerPawn` at `PawnDataPath` in memory, queries `PlayerContext` for `GearboxFramework.IStreamingDataEvent` via `QueryInterface`, and if non-null invokes `RunStreamingDataEvent(CallbackCustomEventName, Payload, LoadedPawn, IntParam, FloatParam)`.
 
-### 2.2 Off contract (closing all 4 `NotRead` sites in `load_async`)
+### 2.2 Off contract (retiring the 4 recorded `NotRead` sites in `load_async`)
 
 - **Bare path (no `"."`, retiring `class_route.rs:282`):**
   - Search only live objects with **`Outer` absent (`None`)** whose name matches `PawnDataPath` case-insensitively (newest first if multiple).
@@ -80,7 +80,7 @@ Parameters in cooked order: `(string PawnDataPath, Object PlayerContext, Object 
   - If one matches, proceed to Step 3 (synchronous report).
 - **Dotted path not found in memory (`class_route.rs:297`):**
   - Look up in memory via `pawn_data::lookup(vm, me, &path)`.
-  - If not found in memory (or `pawn_data::lookup` returns `NotYet`), refuse with **`NotPorted`** (asynchronous background package streaming via `LoadPackageAsync` and deferred completion callbacks is not ported in `ow-world`, rather than unread).
+  - If not found in memory (or `pawn_data::lookup` returns `NotYet`), refuse with **`NotPorted`** (asynchronous background package streaming and deferred completion callbacks are not ported in `ow-world`, rather than unread).
 - **`IStreamingDataEvent` dispatch (retiring `class_route.rs:320`):**
   - When `PlayerContext` is absent, return with no value.
   - Resolve `GearboxFramework.IStreamingDataEvent` (script error if undeclared) and call **`vm.query_interface(context, streaming_iface)`** (so both direct implementers and delegating objects such as a `Pawn` delegating to its `WillowPlayerController` follow the native `QueryInterface` rule; any `NotYet` from `query_interface` propagates unchanged).

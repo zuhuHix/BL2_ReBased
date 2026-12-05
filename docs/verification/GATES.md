@@ -61,18 +61,19 @@ A lane adds its row directly under the next line, above the newest row, in the f
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
 **ANALYST-CLASS-ROUTE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-class-route-gaps from main 36afe7232):**
-AI-assisted (Antigravity). `NATIVE_CLASS_ROUTE_GAPS.md` supplies clean-room rules closing all 11 runtime `NotRead` call
-sites in `crates/ow-world/src/world/class_route.rs`: (1) `GBXDefinition.GetDefinition` uses `IsA(DefinitionClass)`
-(`ExactClass` false) in both `StaticFindObject(ANY_PACKAGE)` and `StaticLoadObject` (admitting subclasses, skipping
-unrelated live objects, and returning `None` without loading unrelated exports via `DefStore::holder_class`), resolves
-bare names in memory across all packages (newest-first hash order; `None` if absent without disk load), and splits on
-fixed delimiter `"."` in Step 3 (`LoadPackage` + retry `StaticLoadObject`, returning `None` when `DefStore` misses);
-(2) `WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync` looks up bare paths via `StaticFindObject` with null
-`InOuter` (matching only top-level objects with absent `Outer`, else exact no-op), queues `LoadPackageAsync` (with
-`"_SF"` under seek-free loading and `GIsEditor` always false in shipping builds) on dotted-path misses (reclassified
-from `NotRead` to `NotPorted`), dispatches callbacks via `PlayerContext.QueryInterface(IStreamingDataEvent)` (clean
-no-op on `None`), and treats wrong `RunStreamingDataEvent` parameter shapes as `VmError::Script`. Zero code changed, so
-no measured number moved. UNVERIFIED in game. Decision `2026-12-05-65`.
+AI-assisted (Antigravity). `NATIVE_CLASS_ROUTE_GAPS.md` supplies clean-room rules addressing the 11 recorded runtime
+`NotRead` call sites in `crates/ow-world/src/world/class_route.rs`: (1) `GBXDefinition.GetDefinition` uses
+`IsA(DefinitionClass)` (non-exact class match) in both its in-memory any-package lookup and object-by-name loader
+(admitting subclasses, skipping unrelated live objects, and returning `None` without loading unrelated exports via
+`DefStore::holder_class`), resolves bare names in memory across all packages (newest-first hash order; `None` if absent
+without disk load), and splits on fixed delimiter `"."` in Step 3 (package load + retry, returning `None` when
+`DefStore` misses); (2) `WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync` looks up bare paths in memory with a null
+outer (matching only top-level objects with absent `Outer`, else exact no-op), queues asynchronous package loading
+(with `"_SF"` under seek-free loading when the editor flag is false in shipping builds) on dotted-path misses
+(reclassified from `NotRead` to `NotPorted`), dispatches callbacks via
+`PlayerContext.QueryInterface(IStreamingDataEvent)` (clean no-op on `None`), and treats wrong `RunStreamingDataEvent`
+parameter shapes as `VmError::Script`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-65`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
