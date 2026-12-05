@@ -7816,3 +7816,294 @@ fn sol_r5_cold_preflight_refusal_with_unopened_dep_leaves_package_store_tables_a
         "next Heap allocation must receive the exact same handle index and generation as without preview"
     );
 }
+
+/// PR #889 Sol r6 finding 1 (Med): `enum_names_read_only` MUST follow `PackageStore::load`'s unique indexed-path
+/// lookup (`loaded_named`), NOT scan `0..loaded_count()` by stem:
+/// (a) duplicate indexed `GearboxFramework` stems fail preflight with `AmbiguousName` even when one copy is already
+///     loaded via `load_path`, refusing BEFORE an earlier warmed sibling AI provider fires;
+/// (b) a differently-pathed decoy `GearboxFramework.upk` (with swapped enum positions) loaded via `load_path` does NOT
+///     hijack enum lookup away from the uniquely indexed `GearboxFramework.upk`.
+#[test]
+fn sol_r6_enum_names_read_only_matches_unique_indexed_gearbox_framework() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut good_ev = ev("OnKilledPawn", (0, 1));
+    good_ev.vars = (0, 1);
+    let sibling_seq = Seq {
+        name: "SiblingSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![good_ev.clone()],
+        behaviors: vec![beh("SiblingRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let cold_bad_seq = Seq {
+        name: "ColdBadSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_ev],
+        behaviors: vec![beh("NeverRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let cold_ok_seq = Seq {
+        name: "ColdOkSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![good_ev],
+        behaviors: vec![beh("ColdOkBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyR6Pawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyR6AiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+    d.prop("Object", ai_cls, "AIBehaviorProviderDefinition", object);
+
+    // --- Part (a): duplicate indexed GearboxFramework fails preflight with AmbiguousName before warm sibling fires ---
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-solr6-ambig-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = Dir(dir.clone());
+
+        let mut files = install(&[
+            ("ToyR6Sibling", provider_package(&Spec::new("ToyR6Sibling", vec![sibling_seq], vec![]))),
+            ("ToyR6ColdOk", provider_package(&Spec::new("ToyR6ColdOk", vec![cold_ok_seq], vec![]))),
+        ]);
+        files.push(("SolR6.upk".into(), d.build()));
+        let mut gfw_bytes = Vec::new();
+        for (name, bytes) in &files {
+            if name == "GearboxFramework.upk" {
+                gfw_bytes = bytes.clone();
+            }
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+
+        let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        ow_vm::natives_core::register(&mut vm).unwrap();
+        crate::hit::Pack.register(&mut vm).unwrap();
+        vm.add_service(Providers::default()).unwrap();
+        with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+        let pawn_id = vm.find_class("SolR6.ToyR6Pawn").unwrap();
+        let ai_id = vm.find_class("SolR6.ToyR6AiDef").unwrap();
+        let sibling_bpd = def(&mut vm, "ToyR6Sibling");
+        let cold_pkg = vm
+            .defs
+            .code_mut()
+            .1
+            .load(&ow_core::PackageName::parse("ToyR6ColdOk").unwrap())
+            .unwrap();
+        let cold_idx = vm
+            .defs
+            .packages()
+            .get(cold_pkg)
+            .find_export("ToyR6ColdOk")
+            .unwrap()
+            .unwrap();
+        let cold_bpd = vm.defs.handle_of_ref(&mut vm.space, cold_pkg, cold_idx).unwrap();
+
+        let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        let ai_warm = vm.space.alloc(ai_id, "AiWarm", None, ow_object::heap::Origin::Runtime).unwrap();
+        set(&mut vm, ai_warm, "BehaviorProviderDefinition", Value::Object(Some(sibling_bpd))).unwrap();
+        let ai_both = vm.space.alloc(ai_id, "AiBoth", None, ow_object::heap::Origin::Runtime).unwrap();
+        set(&mut vm, ai_both, "BehaviorProviderDefinition", Value::Object(Some(sibling_bpd))).unwrap();
+        set(&mut vm, ai_both, "AIBehaviorProviderDefinition", Value::Object(Some(cold_bpd))).unwrap();
+
+        let handle_sid = vm
+            .space
+            .classes
+            .define_struct(
+                "GearboxFramework.BehaviorConsumerHandle",
+                None,
+                vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+            )
+            .unwrap();
+        let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+            .with_flags(PropertyDecl::OUT);
+        let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+        let f_killed = vm
+            .declare_function(
+                FunctionDecl::native(
+                    ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                    "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+                )
+                .with_owner(ai_id)
+                .with_params(vec![p_handle, p_killed]),
+            )
+            .unwrap();
+        crate::l3_l5_tail::register(&mut vm).unwrap();
+
+        let seen: Rc<std::cell::RefCell<Vec<String>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen_cb = Rc::clone(&seen);
+        register_behavior(
+            &mut vm,
+            "WillowGame.Behavior_ToySame",
+            Handler::run(move |_vm, p, id, _| {
+                seen_cb.borrow_mut().push(p.behavior(id).name.clone());
+                Ok(Vec::new())
+            }),
+        )
+        .unwrap();
+
+        let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 295).unwrap();
+        with_state(&vm, |s| {
+            s.consumers.insert(pid, pawn);
+        })
+        .unwrap();
+        let handle_val = Value::Struct(Rc::new(StructValue {
+            ty: handle_sid,
+            fields: vec![Value::Int(pid)],
+        }));
+
+        // Warm sibling_bpd in Providers::held so it succeeds in-memory preflight.
+        vm.call(f_killed, Some(ai_warm), vec![handle_val.clone(), Value::Object(Some(victim))]).unwrap();
+        assert_eq!(seen.borrow().as_slice(), &["SiblingRuns".to_string()]);
+        seen.borrow_mut().clear();
+
+        // Now add a second indexed GearboxFramework.upk and re-scan, keeping one copy loaded via load_path.
+        std::fs::create_dir_all(dir.join("dup")).unwrap();
+        std::fs::write(dir.join("dup").join("GearboxFramework.upk"), &gfw_bytes).unwrap();
+        vm.defs.code_mut().1.scan().unwrap();
+        let _ = vm.defs.code_mut().1.load_path(&dir.join("GearboxFramework.upk")).unwrap();
+
+        // Preflight on [sibling_bpd (warm), cold_bpd (cold)] MUST fail with AmbiguousName BEFORE sibling_bpd fires.
+        let err = vm
+            .call(f_killed, Some(ai_both), vec![handle_val, Value::Object(Some(victim))])
+            .unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("ambiguous"),
+            "duplicate indexed GearboxFramework must fail preflight with AmbiguousName: {err:?}"
+        );
+        assert!(
+            seen.borrow().is_empty(),
+            "warm sibling AI provider must NOT fire when second provider fails preflight with AmbiguousName"
+        );
+    }
+
+    // --- Part (b): differently-pathed decoy GearboxFramework loaded via load_path does not hijack enum lookup ---
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-solr6-decoy-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "ow-combat-solr6-outside-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let _guard1 = Dir(dir.clone());
+        let _guard2 = Dir(outside.clone());
+
+        for (name, bytes) in install(&[(
+            "ToyR6DecoyBad",
+            provider_package(&Spec::new("ToyR6DecoyBad", vec![cold_bad_seq], vec![])),
+        )]) {
+            std::fs::write(dir.join(&name), &bytes).unwrap();
+        }
+        // Build a decoy GearboxFramework.upk outside the scanned root with BVAR_Object and BVAR_NamedKismetVariable
+        // SWAPPED in EBehaviorVariableType (so reading the decoy would wrongly treat index 7 as BVAR_Object).
+        let decoy_gfw = {
+            let mut dd = ow_package::testkit::reflect::Declarations::new(&["Byte"]);
+            let core = dd.p.add_import("Core", "Package", 0, "Core");
+            let obj = dd.p.add_import("Core", "Class", core, "Object");
+            let bpd = dd.cls("BehaviorProviderDefinition", obj);
+            let mut swapped = packages::VARIABLE_TYPES;
+            swapped.swap(1, 7);
+            dd.enum_(bpd, "EBehaviorVariableType", &swapped);
+            dd.enum_(bpd, "EBehaviorVariableLinkType", &packages::LINK_TYPES);
+            dd.build()
+        };
+        let decoy_path = outside.join("GearboxFramework.upk");
+        std::fs::write(&decoy_path, &decoy_gfw).unwrap();
+
+        let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        // Load the real cold provider handle first (which loads dir/GearboxFramework.upk), then re-scan to clear
+        // `loaded` cache and load ONLY the decoy outside copy via load_path so `packages[0..]` has the decoy while
+        // the uniquely indexed `dir/GearboxFramework.upk` is NOT in `loaded`.
+        let bad_pkg = vm
+            .defs
+            .code_mut()
+            .1
+            .load(&ow_core::PackageName::parse("ToyR6DecoyBad").unwrap())
+            .unwrap();
+        let bad_idx = vm
+            .defs
+            .packages()
+            .get(bad_pkg)
+            .find_export("ToyR6DecoyBad")
+            .unwrap()
+            .unwrap();
+        let bad_bpd = vm.defs.handle_of_ref(&mut vm.space, bad_pkg, bad_idx).unwrap();
+        // Force rescan (clears `loaded` map) and load ONLY the decoy outside GearboxFramework.upk.
+        vm.defs.code_mut().1.scan().unwrap();
+        let _ = vm.defs.code_mut().1.load_path(&decoy_path).unwrap();
+        assert!(
+            vm.defs
+                .packages()
+                .loaded_named(&ow_core::PackageName::parse("GearboxFramework").unwrap())
+                .unwrap()
+                .is_none(),
+            "uniquely indexed GearboxFramework.upk must not be in `loaded` yet"
+        );
+        let loaded_before = vm.defs.packages().loaded_count();
+
+        // check_payload_definition MUST read the uniquely indexed dir/GearboxFramework.upk (not the decoy!),
+        // detecting BVAR_NamedKismetVariable and refusing with NotYet without mutating live PackageStore.
+        let payload = [ow_behavior::kernel::PayloadElement::object(None)];
+        let err = ow_behavior::kernel::check_payload_definition(&vm, bad_bpd, "OnKilledPawn", &payload).unwrap_err();
+        assert!(
+            matches!(err, ow_behavior::provider::BehaviorError::Vm(VmError::NotYet(_))),
+            "check_payload_definition must read uniquely indexed GearboxFramework (not decoy): {err:?}"
+        );
+        assert_eq!(
+            vm.defs.packages().loaded_count(),
+            loaded_before,
+            "reading uniquely indexed GearboxFramework in preview_clone must not mutate live PackageStore"
+        );
+    }
+}

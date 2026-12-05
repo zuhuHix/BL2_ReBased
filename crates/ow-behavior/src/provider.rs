@@ -808,25 +808,28 @@ pub(crate) struct PayloadSequence {
     pub(crate) events: Vec<PayloadEvent>,
 }
 
-/// Reads enum value names from `defs.packages()` without mutating `defs`: uses an already-loaded package in place
-/// when present, otherwise opens it in a throwaway `preview_clone` so the live package store is never mutated.
+/// Reads enum value names from `defs.packages()` without mutating `defs`: resolves the unique indexed path via
+/// [`ow_package::store::PackageStore::loaded_named`] (matching `PackageStore::load`'s `PackageNotFound` /
+/// `AmbiguousName` rules), reading in place when already cached and otherwise opening it in a throwaway
+/// `preview_clone` so the live package store is never mutated.
 fn enum_names_read_only(
     defs: &ow_defs::DefStore,
     package: &str,
     enum_path: &str,
 ) -> Result<Vec<String>, BehaviorError> {
-    let store = defs.packages();
-    for raw in 0..store.loaded_count() {
-        let pkg = store.get(raw as u32);
-        if pkg.name.eq_ignore_ascii_case(package) {
-            let index = match pkg.find_export(enum_path)? {
-                Some(i) if i > 0 => i,
-                _ => return Err(data(format!("enum not found: {package}.{enum_path}"))),
-            };
-            return read_enum(pkg, index, enum_path);
-        }
-    }
     let name = PackageName::parse(package).map_err(|e| data(format!("{package}: {e}")))?;
+    let store = defs.packages();
+    if let Some(id) = store
+        .loaded_named(&name)
+        .map_err(|e| BehaviorError::from(DefError::from(e)))?
+    {
+        let pkg = store.get(id);
+        let index = match pkg.find_export(enum_path)? {
+            Some(i) if i > 0 => i,
+            _ => return Err(data(format!("enum not found: {package}.{enum_path}"))),
+        };
+        return read_enum(pkg, index, enum_path);
+    }
     let mut tmp = store.preview_clone();
     let id = tmp
         .load(&name)
