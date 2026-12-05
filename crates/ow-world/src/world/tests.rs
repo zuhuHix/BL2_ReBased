@@ -508,6 +508,7 @@ fn package() -> Vec<u8> {
     let pawn = t.class("Pawn", actor);
     t.prop("Object", pawn, "NextPawn", 0, actor);
     t.prop("Object", pawn, "Controller", 0, actor);
+    t.prop("Struct", pawn, "Floor", 0, vector);
     // The kill's state (review r1 of #481, item 1): `Dying.BeginState` notes 30, standing for its dying writes.
     let dying = toy_state(&mut t, pawn, "Dying");
     void(&mut t, dying, "BeginState", &[], |_, a| note(a, &ids, 30));
@@ -2321,7 +2322,14 @@ fn destroy_is_not_yet_where_this_world_cannot_run_the_routine() {
         let mut x = fx();
         let p = x.spawn("Probe");
         let other = x.spawn("Probe");
-        set_field(&mut x.w.vm.space, p, "Base", Value::Object(Some(other))).unwrap();
+        let probe_cls = x.class("Probe");
+        let cold_base = x
+            .w
+            .vm
+            .space
+            .alloc_stand_in(probe_cls, "ColdBase", ow_object::heap::Origin::Default { class: probe_cls })
+            .unwrap();
+        set_field(&mut x.w.vm.space, p, "Base", Value::Object(Some(cold_base))).unwrap();
         assert!(matches!(
             vm_missing(destroy(&mut x.w.vm, p).unwrap_err()),
             Missing::NotRead
@@ -4841,38 +4849,45 @@ mod link6 {
     fn destroy_unbase_refuses_non_read_classes_write_free_and_honors_early_delete_me() {
         run(|| {
             let mut x = fx();
-            // 3a. Pawn receiver with non-None Base refuses write-free with set_base::NOT_RESOLVED.
-            let floor = destroyable(&mut x, "Actor");
+            // 3a. Pawn receiver with non-None Base now unbases cleanly via `Pawn.SetBase` (`NATIVE_SET_PHYSICS_GAPS.md`
+            //     §3.2), while an unloaded Base refuses write-free with `set_base::NOT_LOADED`.
+            let actor_cls = x.class("Actor");
+            let cold_floor = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(actor_cls, "ColdFloor", ow_object::heap::Origin::Default { class: actor_cls })
+                .unwrap();
             let pawn = destroyable(&mut x, "Pawn");
-            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
+            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(cold_floor))).unwrap();
             let before = counters(&x);
             let err = crate::actors::destroy(&mut x.w.vm, pawn).unwrap_err();
             match err {
                 VmError::NotYet(n) => {
                     assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
+                    assert_eq!(n.what, crate::world::set_base::NOT_LOADED);
                 }
-                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
+                other => panic!("expected NotYet(NOT_LOADED), got {other:?}"),
             }
             assert_eq!(counters(&x), before, "write-free preflight refusal");
-            assert_eq!(obj(&x, pawn, "Base"), Some(floor));
+            assert_eq!(obj(&x, pawn, "Base"), Some(cold_floor));
 
-            // 3b. Actor base with a living attached Pawn child refuses write-free with set_base::NOT_RESOLVED.
+            let floor = destroyable(&mut x, "Actor");
+            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
+            set_field(&mut x.w.vm.space, floor, "Attached", Value::array(vec![Value::Object(Some(pawn))])).unwrap();
+            assert!(crate::actors::destroy(&mut x.w.vm, pawn).unwrap());
+            assert_eq!(obj(&x, pawn, "Base"), None, "destroyed Pawn unbased");
+            assert!(attached(&x, floor).is_empty(), "floor's Attached emptied");
+
+            // 3b. Actor base with a living attached Pawn child now unbases the Pawn child cleanly via `Pawn.SetBase`.
             let base = destroyable(&mut x, "Actor");
             let attached_pawn = destroyable(&mut x, "Pawn");
             set_field(&mut x.w.vm.space, attached_pawn, "Base", Value::Object(Some(base))).unwrap();
             set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(attached_pawn))]))
                 .unwrap();
-            let before = counters(&x);
-            let err = crate::actors::destroy(&mut x.w.vm, base).unwrap_err();
-            match err {
-                VmError::NotYet(n) => {
-                    assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
-                }
-                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
-            }
-            assert_eq!(counters(&x), before, "write-free preflight refusal for attached Pawn");
+            assert!(crate::actors::destroy(&mut x.w.vm, base).unwrap());
+            assert_eq!(obj(&x, attached_pawn, "Base"), None, "attached Pawn child unbased");
+            assert!(attached(&x, base).is_empty(), "destroyed base's Attached emptied");
 
             // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor: skips Attached unbasing
             //    and SetOwner(None), and clears actors.destroying.
