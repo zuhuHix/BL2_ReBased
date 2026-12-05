@@ -3630,3 +3630,132 @@ fn find_skill_manager_propagates_borrowed_actors_and_game_info_errors_write_free
     );
     assert_eq!(h.vm.space.heap.committed_writes(), writes, "failing game_info refusal must be write-free");
 }
+
+/// Regression: declared-only `Definition.SkillClass` must fail as `VmError::Script` with zero writes instead of
+/// panicking in `ClassTable::layout`, `add_skill_effect` must not draw RNG before context/write preflight passes, and
+/// a slotless non-`WillowPlayerController` `SkillInstigator` must not falsely refuse as `NotRead` when no property on
+/// it is read.
+#[test]
+fn declared_only_skill_class_no_panic_and_add_skill_effect_zero_rng_on_preflight_error() {
+    // 1. Declared-only SkillClass -> VmError::Script, no panic, zero writes.
+    let mut h = Harness::new(ParityMode::Off);
+    let declared_only = h.vm.space.classes.declare("Test.DeclaredOnlySkill").unwrap();
+    let def = h.make_skill_def("Def_DeclaredOnlySkillClass");
+    let sc_name = h.vm.space.names.find("SkillClass").unwrap();
+    let sc_slot = h
+        .vm
+        .space
+        .classes
+        .layout(h.skill_def_c)
+        .own_decls()
+        .find(|(_, d)| d.name == sc_name)
+        .unwrap()
+        .0 as usize;
+    h.vm.space.heap.get_mut(def).unwrap().slots[sc_slot] = Value::Class(Some(declared_only));
+    let writes = h.vm.space.heap.committed_writes();
+    let err = manager_activate_skill(&mut h.vm, h.manager, Some(h.controller), Some(def), None, 1).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "declared-only SkillClass must return Script, got {err:?}");
+    assert_eq!(h.vm.space.heap.committed_writes(), writes, "zero writes on declared-only SkillClass");
+
+    // 2. `add_skill_effect` preflights `TargetCriteria != 0` / unsupported targets BEFORE drawing RNG for a
+    //    RandomVariance `AttributeInitializationDefinition`.
+    let init_s = h.init_data_s;
+    let formula_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeInitializationDefinition.ValueFormulaData",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("Multiplier", PropKind::Struct(init_s)),
+            ("Level", PropKind::Struct(init_s)),
+            ("Power", PropKind::Struct(init_s)),
+            ("Offset", PropKind::Struct(init_s)),
+        ],
+    );
+    let cond_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeInitializationDefinition.ConditionalInitializationData",
+        vec![("bEnabled", PropKind::Bool)],
+    );
+    let var_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeInitializationDefinition.RandomVarianceData",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("LowerBound", PropKind::Struct(init_s)),
+            ("UpperBound", PropKind::Struct(init_s)),
+            ("bUseIntegerRandomization", PropKind::Bool),
+        ],
+    );
+    let range_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeInitializationDefinition.RangeRestrictionData",
+        vec![
+            ("bEnableMinValueRestriction", PropKind::Bool),
+            ("bEnableMaxValueRestriction", PropKind::Bool),
+        ],
+    );
+    let init_def_c = reg_class(
+        &mut h.vm.space,
+        "Engine.AttributeInitializationDefinition",
+        Some(h.object_c),
+        vec![
+            ("ValueFormula", PropKind::Struct(formula_s)),
+            ("ConditionalInitialization", PropKind::Struct(cond_s)),
+            ("RandomVariance", PropKind::Struct(var_s)),
+            ("RangeRestriction", PropKind::Struct(range_s)),
+            ("BaseValueMode", PropKind::Byte { enum_: None }),
+            ("RoundingMode", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let init_def = h.vm.instantiate(init_def_c, "InitDef_AddEffectRng").unwrap();
+    let mut var_val = h
+        .vm
+        .space
+        .classes
+        .struct_layout(var_s)
+        .unwrap()
+        .zero()
+        .as_struct()
+        .unwrap()
+        .clone();
+    var_val.fields[0] = Value::Bool(true);
+    var_val.fields[1] = h.init_const(1.0);
+    var_val.fields[2] = h.init_const(10.0);
+    var_val.fields[3] = Value::Bool(false);
+    h.set(init_def, "RandomVariance", Value::Struct(Rc::new(var_val)));
+
+    let speed_attr = h.make_pawn_attr("Attr_AddEffRng", "MoveSpeed", false);
+    // EffectTarget = TARGET_Allies (2) refuses in gather_and_resolve_contexts.
+    let mut eff = h.make_effect_data(Some(speed_attr), 2, 2, false, 1, 1, 5.0, 0.0);
+    {
+        let sv = eff.struct_mut().unwrap();
+        let base_sv = sv.fields[8].struct_mut().unwrap(); // BaseModifierValue
+        base_sv.fields[2] = Value::Object(Some(init_def));
+    }
+    let def_rng = h.make_skill_def("Def_AddEffZeroRng");
+    let skill = h.make_skill("Skill_AddEffZeroRng", def_rng, 1);
+    let draws_before = h.vm.rng.draws();
+    let writes = h.vm.space.heap.committed_writes();
+    let err = add_skill_effect(&mut h.vm, skill, Some(h.controller), eff).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "got {err:?}");
+    assert_eq!(h.vm.rng.draws(), draws_before, "add_skill_effect refusal must consume 0 RNG draws");
+    assert_eq!(h.vm.space.heap.committed_writes(), writes, "add_skill_effect refusal must make 0 writes");
+
+    // 3. Slotless non-WillowPlayerController SkillInstigator does not falsely refuse `skill_deactivate` as NotRead
+    //    when no property on SkillInstigator is read (no ActionSkillArchetype, no deactivation actions).
+    let slotless_obj = h
+        .vm
+        .space
+        .alloc_stand_in(h.object_c, "SlotlessInst", ow_object::heap::Origin::Default { class: h.object_c })
+        .unwrap();
+    let def_deact = h.make_skill_def("Def_SlotlessInstDeact");
+    let skill_deact = h.make_skill("Skill_SlotlessInstDeact", def_deact, 1);
+    h.set(skill_deact, "SkillInstigator", Value::Object(Some(slotless_obj)));
+    h.set(skill_deact, "SkillState", Value::Byte(SkillState::Active.byte()));
+    skill_deactivate(&mut h.vm, skill_deact).unwrap();
+    let state_p = h.vm.space.prop(h.skill_c, "SkillState").unwrap();
+    assert_eq!(
+        h.vm.space.read(skill_deact, PropAddr::scalar(state_p)).unwrap(),
+        &Value::Byte(SkillState::Deactivated.byte())
+    );
+}

@@ -775,10 +775,7 @@ fn preflight_skill_activate_script(vm: &mut Vm, skill: ObjRef, what: &str) -> Re
 
     let (_, inst_opt) = read_obj(vm, skill, "SkillInstigator", what)?;
     let is_wpc = match inst_opt {
-        Some(inst) => {
-            ensure_resident(vm, inst, what)?;
-            class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController")
-        }
+        Some(inst) => class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController"),
         None => false,
     };
 
@@ -787,6 +784,7 @@ fn preflight_skill_activate_script(vm: &mut Vm, skill: ObjRef, what: &str) -> Re
     let bpd = read_opt_obj(vm, def, "BehaviorProviderDefinition", what)?.and_then(|(_, o)| o);
     let bk_register = behavior_kernel_fn_bound_load_free(vm, BK_REGISTER);
     let bk_init = behavior_kernel_fn_bound_load_free(vm, BK_INIT_PROVIDER);
+    let bk_begin = behavior_kernel_fn_bound_load_free(vm, BK_BEGIN_NONDET);
     if let Some(bpd_obj) = bpd {
         ensure_resident(vm, bpd_obj, what)?;
         if bk_init.is_none() {
@@ -796,6 +794,32 @@ fn preflight_skill_activate_script(vm: &mut Vm, skill: ObjRef, what: &str) -> Re
                 RECORD,
             )
             .into());
+        }
+    }
+    if let Some(reg_fn) = bk_register {
+        vm.check_call(reg_fn, vec![Value::Object(Some(skill))])?;
+        let consumer_handle_prop = opt_prop_scalar(vm, skill, "ConsumerHandle", what)?.map(|(hp, _)| hp);
+        let handle_kind = vm
+            .function(reg_fn)
+            .and_then(|d| d.result.as_ref().map(|r| r.kind.clone()))
+            .or_else(|| {
+                consumer_handle_prop
+                    .and_then(|hp| vm.space.classes.decl(hp).map(|d| d.kind.clone()))
+            });
+        let zero_handle = match handle_kind {
+            Some(ref k) => safe_zero_value(vm, k, what)?,
+            None => Value::None,
+        };
+        if let Some(hp) = consumer_handle_prop {
+            check_write(vm, skill, hp, &zero_handle, what)?;
+        }
+        if let Some(init_fn) = bk_init
+            && bpd.is_some()
+        {
+            vm.check_call(init_fn, vec![zero_handle.clone(), Value::Object(bpd)])?;
+        }
+        if let Some(begin_fn) = bk_begin {
+            vm.check_call(begin_fn, vec![zero_handle])?;
         }
     }
     if ow_behavior::kernel::natives::kernel_present(vm) && (bk_register.is_some() || bpd.is_some()) {
@@ -837,10 +861,7 @@ fn preflight_skill_deactivate_checks(vm: &mut Vm, skill: ObjRef, what: &str) -> 
     let (effects_prop, _, _) = read_struct_array(vm, skill, "SkillEffects", what)?;
 
     let is_wpc = match inst_opt {
-        Some(inst) => {
-            ensure_resident(vm, inst, what)?;
-            class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController")
-        }
+        Some(inst) => class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController"),
         None => false,
     };
 
@@ -1947,9 +1968,18 @@ pub fn add_skill_effect(
     let (effects_prop, applied_sid, mut rows) = read_struct_array(vm, skill, "SkillEffects", WHAT)?;
     let parsed = parse_effect_data(vm, &effect_data, WHAT)?;
 
-    // Ensure `Core.AttributeModifier` class is present before allocating anything.
-    if vm.space.classes.by_path(ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS).is_none() {
-        return Err(script_error(WHAT, "Core.AttributeModifier class is not declared"));
+    // Ensure `Core.AttributeModifier` class has a defined layout with scalar `Type` and `Value` properties before
+    // running any evaluation or allocating anything.
+    let mod_class = vm
+        .space
+        .classes
+        .by_path(ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS)
+        .ok_or_else(|| script_error(WHAT, "Core.AttributeModifier class is not declared"))?;
+    if !vm.space.classes.get_layout(mod_class).is_some_and(|l| l.is_defined()) {
+        return Err(script_error(WHAT, "Core.AttributeModifier class has no defined layout"));
+    }
+    if vm.space.prop(mod_class, "Type").is_none() || vm.space.prop(mod_class, "Value").is_none() {
+        return Err(script_error(WHAT, "Core.AttributeModifier is missing Type or Value property"));
     }
 
     // Validate AppliedSkillEffect layout before allocating.
@@ -1962,8 +1992,9 @@ pub fn add_skill_effect(
         .clone();
     let template_indices = parse_applied_effect(vm, &template, WHAT)?;
 
-    // Preflight modifier value calculation and context gathering (load-free, write-free).
-    let value = evaluate_effect_value_load_free(vm, &parsed.effect, grade, effect_instigator, WHAT)?;
+    // Strictly write-free, load-free, zero-RNG-draw preflight of modifier value terms, context gathering,
+    // NextContextUpdateTime, and SkillEffects writability BEFORE drawing RNG or allocating `AttributeModifier`.
+    preflight_effect_value_load_free(vm, &parsed.effect, WHAT)?;
     let maybe_contexts = gather_and_resolve_contexts(vm, skill, effect_instigator, &parsed, WHAT)?;
 
     let next_update = if maybe_contexts.is_some() {
@@ -1986,7 +2017,7 @@ pub fn add_skill_effect(
         None
     };
 
-    // Dry-run the `SkillEffects` write with a placeholder `None` modifier before creating the modifier object.
+    // Dry-run the `SkillEffects` write with a placeholder `None` modifier before drawing RNG or allocating.
     let mut probe_entry = template.clone();
     if let Some(sv) = probe_entry.struct_mut() {
         sv.fields[template_indices.effect_data_idx] = effect_data.clone();
@@ -2004,7 +2035,9 @@ pub fn add_skill_effect(
     probe_rows.push(probe_entry);
     check_write(vm, skill, effects_prop, &Value::array(probe_rows), WHAT)?;
 
-    // Commit: allocate `Core.AttributeModifier` owned by `skill` and append the `AppliedSkillEffect`.
+    // Commit: evaluate modifier value (may draw RNG), allocate `Core.AttributeModifier` owned by `skill`, and append
+    // the `AppliedSkillEffect`.
+    let value = evaluate_effect_value_load_free(vm, &parsed.effect, grade, effect_instigator, WHAT)?;
     let attrs = vm.attrs.clone();
     let modifier = attrs.new_modifier(Some(skill), parsed.effect.modifier_type, value, &mut EvalCx::new(vm))?;
     let mut entry = template;
@@ -3082,10 +3115,7 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     let (effects_prop, _, _) = read_struct_array(vm, skill, "SkillEffects", WHAT)?;
 
     let is_wpc = match inst_opt {
-        Some(inst) => {
-            ensure_resident(vm, inst, WHAT)?;
-            class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController")
-        }
+        Some(inst) => class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController"),
         None => false,
     };
 
@@ -3593,20 +3623,36 @@ fn manager_activate_skill_inner(
                 }
             };
             if !class_is_a(&vm.space, cid, "WillowGame.Skill") {
+                let class_name = vm
+                    .space
+                    .classes
+                    .get_layout(cid)
+                    .map_or_else(|| format!("{cid:?}"), |l| l.path().as_str().to_string());
                 return Err(script_error(
                     WHAT,
-                    format!(
-                        "Definition.SkillClass {} is not a subclass of WillowGame.Skill",
-                        vm.space.classes.layout(cid).path().as_str()
-                    ),
+                    format!("Definition.SkillClass {class_name} is not a subclass of WillowGame.Skill"),
                 ));
             }
             cid
         }
         None => default_skill_class()?,
     };
+    if !vm.space.classes.get_layout(skill_class).is_some_and(|l| l.is_defined()) {
+        let class_name = vm
+            .space
+            .classes
+            .get_layout(skill_class)
+            .map_or_else(|| format!("{skill_class:?}"), |l| l.path().as_str().to_string());
+        return Err(script_error(
+            WHAT,
+            format!("Definition.SkillClass {class_name} has no defined layout"),
+        ));
+    }
 
     let (active_prop, existing) = read_obj_array(vm, manager, "ActiveSkills", WHAT)?;
+    let mut probe_active = existing.iter().copied().map(Value::Object).collect::<Vec<_>>();
+    probe_active.push(Value::Object(None));
+    check_write(vm, manager, active_prop, &Value::array(probe_active), WHAT)?;
 
     // Preflight post-write script calls (`RefreshSkillsForInstigator` and `Skill.Activate`) BEFORE instantiating
     // the skill or mutating `ActiveSkills`.
@@ -3626,11 +3672,13 @@ fn manager_activate_skill_inner(
         }
         Some(None) => None,
         None => {
+            let class_name = vm
+                .space
+                .classes
+                .get_layout(skill_class)
+                .map_or_else(|| format!("{skill_class:?}"), |l| l.path().as_str().to_string());
             return Err(NotYet::not_read(
-                format!(
-                    "{WHAT}: {}.Activate code is not loaded (a load is a write)",
-                    vm.space.classes.layout(skill_class).path().as_str()
-                ),
+                format!("{WHAT}: {class_name}.Activate code is not loaded (a load is a write)"),
                 RECORD,
             )
             .into());

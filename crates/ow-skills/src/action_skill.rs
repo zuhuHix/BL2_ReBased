@@ -405,7 +405,9 @@ fn call_bool_loaded_off(
                 if steps > crate::skills::DEPTH_BUDGET {
                     break;
                 }
-                let layout = vm.space.classes.layout(c);
+                let Some(layout) = vm.space.classes.get_layout(c) else {
+                    break;
+                };
                 let path = format!("{}.{name}", layout.path().as_str());
                 cursor = layout.super_class();
                 if let Some(f) = vm.declared_function(&path) {
@@ -445,18 +447,15 @@ fn call_bool_loaded_off(
     }
 }
 
-/// Load-free pawn resolution for Off child evaluators: verifies residency of `o` and any dereferenced `Pawn`.
+/// Load-free pawn resolution for Off child evaluators: checks class ancestry before requiring residency, and verifies
+/// residency only on a `Controller` whose `Pawn` slot will be read.
 fn pawn_of_off(vm: &Vm, o: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
-    ensure_resident_off(vm, o, what)?;
     if crate::skills::is_a(&vm.space, o, "Engine.Pawn")? {
         return Ok(Some(o));
     }
     if crate::skills::is_a(&vm.space, o, "Engine.Controller")? {
-        let p = obj_value("Pawn", &resident_need_off(vm, o, "Pawn", what)?)?;
-        if let Some(pawn) = p {
-            ensure_resident_off(vm, pawn, what)?;
-        }
-        return Ok(p);
+        ensure_resident_off(vm, o, what)?;
+        return obj_value("Pawn", &resident_need_off(vm, o, "Pawn", what)?);
     }
     Ok(None)
 }
