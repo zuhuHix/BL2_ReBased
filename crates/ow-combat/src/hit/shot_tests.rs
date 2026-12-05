@@ -972,3 +972,86 @@ fn run_behaviors_for_impact_rejects_undefined_apply_behavior_struct_params_write
         assert_eq!(x.counters(), before, "{tag}: zero writes on preflight refusal");
     }
 }
+
+#[test]
+fn is_player_pawn_checks_ancestry_before_residency_and_preflights_run_behaviors_call() {
+    use ow_object::heap::Origin;
+
+    let mut x = ShotFx::new(ParityMode::Off);
+    // 1. Slotless WillowPlayerPawn returns Ok(true) without requiring residency; slotless non-Pawn returns
+    //    VmError::Script (not NotRead); slotless non-player Pawn still requires residency to read Controller.
+    let wp_cls = x.vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let actor_cls = x.vm.find_class("Engine.ToyPlainActor").unwrap();
+    let ai_cls = x.vm.find_class("WillowGame.WillowAIPawn").unwrap();
+
+    let slotless_player = x
+        .vm
+        .space
+        .alloc_stand_in(wp_cls, "SlotlessPlayer", Origin::Default { class: wp_cls })
+        .unwrap();
+    assert!(is_player_pawn(&x.vm, Some(slotless_player)).unwrap());
+
+    let slotless_actor = x
+        .vm
+        .space
+        .alloc_stand_in(actor_cls, "SlotlessActor", Origin::Default { class: actor_cls })
+        .unwrap();
+    let err_non_pawn = is_player_pawn(&x.vm, Some(slotless_actor)).unwrap_err();
+    assert!(
+        matches!(err_non_pawn, VmError::Script { .. }),
+        "slotless non-Pawn must fail with Script (not NotRead), got {err_non_pawn:?}"
+    );
+
+    let slotless_ai = x
+        .vm
+        .space
+        .alloc_stand_in(ai_cls, "SlotlessAI", Origin::Default { class: ai_cls })
+        .unwrap();
+    let err_ai = is_player_pawn(&x.vm, Some(slotless_ai)).unwrap_err();
+    assert!(
+        matches!(err_ai, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "slotless AI pawn must refuse NotRead before reading Controller, got {err_ai:?}"
+    );
+
+    // 2. Active-stack cycle guard in `check_struct_defined` refuses cyclic visits without stack overflow.
+    let ok_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Toy.CycleGuardTarget", None, vec![])
+        .unwrap();
+    let err_cyc = check_struct_defined(&x.vm.space.classes, ok_sid, &mut vec![ok_sid]).unwrap_err();
+    assert!(err_cyc.contains("cyclic"), "expected cyclic struct error, got {err_cyc}");
+
+    // 3. `preflight_impact_behaviors` runs `Vm::check_call` on `Engine.BehaviorBase.RunBehaviors` for every batch
+    //    BEFORE `TakeDamage` runs: a non-`BehaviorBase` object in `OnAnyImpact` (whose slot is `Array<Object>` while
+    //    `RunBehaviors` expects `Array<BehaviorBase>`) fails `check_call` with 0 writes and 0 TakeDamage.
+    let mode = x.firing_mode_obj(0, None);
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let plain_actor = x.make("Engine.ToyPlainActor");
+    x.set(mode, "OnAnyImpact", Value::array(vec![Value::Object(Some(plain_actor))]));
+    let w = x.weapon(1, 50.0, 50.0, &[], 1, 10);
+    let impact = ImpactRecord::new(Some(plain_actor), None, None);
+
+    let before = x.counters();
+    let mut td_ran = false;
+    let err = process_instant_hit_bullet(
+        &mut x.vm,
+        w,
+        Some(mode),
+        Some(player),
+        &impact,
+        Some(w),
+        Some(player),
+        Some(plain_actor),
+        None,
+        |_, _| {
+            td_ran = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, VmError::Heap(_) | VmError::Script { .. }), "expected RunBehaviors check_call refusal, got {err:?}");
+    assert!(!td_ran, "RunBehaviors check_call must refuse BEFORE TakeDamage runs");
+    assert_eq!(x.counters(), before, "zero writes before RunBehaviors check_call refusal");
+}

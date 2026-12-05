@@ -618,7 +618,6 @@ fn read_object_array(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> 
 pub fn is_player_pawn(vm: &Vm, shooter: Option<ObjRef>) -> Result<bool, VmError> {
     const WHAT: &str = "Pawn.IsPlayerPawn";
     let Some(shooter) = shooter else { return Ok(false) };
-    check_resident(vm, shooter, WHAT)?;
     let space = &vm.space;
     let class = space.heap.get(shooter)?.class;
     if space
@@ -642,6 +641,7 @@ pub fn is_player_pawn(vm: &Vm, shooter: Option<ObjRef>) -> Result<bool, VmError>
             ow_attr::eval::class_path(space, shooter)
         )));
     }
+    check_resident(vm, shooter, WHAT)?;
     let Some(ctrl) = read_scalar_object(space, shooter, "Controller", WHAT)? else {
         return Ok(false);
     };
@@ -1320,6 +1320,19 @@ fn preflight_impact_behaviors(
         return Err(error(format!("{WHAT}: EventData struct type does not match RunBehaviors parameter")));
     }
     let params_layout = validate_behavior_params_layout(space, event_ty, impact_value, WHAT)?;
+    let rb_event_zero = checked_zero_value(&space.classes, &PropKind::Struct(event_ty), "RunBehaviors param 4", WHAT)?;
+    for batch in &raw_batches {
+        vm.check_call(
+            run_behaviors_fn,
+            vec![
+                Value::array(batch.clone()),
+                Value::Object(self_object),
+                Value::Object(instigator),
+                Value::Object(other),
+                rb_event_zero.clone(),
+            ],
+        )?;
+    }
     // Read mode.ExplosionOverrideDefinition if declared (cooked WillowGame.FiringModeDefinition.ExplosionOverrideDefinition).
     let mode_cls = space.heap.get(mode)?.class;
     let override_def = if space.prop(mode_cls, "ExplosionOverrideDefinition").is_some() {
@@ -1405,15 +1418,25 @@ fn preflight_impact_behaviors(
 fn check_struct_defined(
     classes: &ow_object::layout::ClassTable,
     sid: ow_object::ids::StructId,
+    seen: &mut Vec<ow_object::ids::StructId>,
 ) -> Result<(), String> {
+    if seen.contains(&sid) {
+        return Err("cyclic struct layout".to_string());
+    }
     let Some(layout) = classes.struct_layout(sid) else {
         return Err("struct layout is not defined".to_string());
     };
+    seen.push(sid);
     for (_, decl) in layout.fields() {
         if let PropKind::Struct(nested) = decl.kind {
-            check_struct_defined(classes, nested)?;
+            let res = check_struct_defined(classes, nested, seen);
+            if res.is_err() {
+                seen.pop();
+                return res;
+            }
         }
     }
+    seen.pop();
     Ok(())
 }
 
@@ -1424,7 +1447,8 @@ fn checked_zero_value(
     what: &str,
 ) -> Result<Value, VmError> {
     if let PropKind::Struct(sid) = kind {
-        check_struct_defined(classes, *sid).map_err(|e| error(format!("{what}: {label}: {e}")))?;
+        check_struct_defined(classes, *sid, &mut Vec::new())
+            .map_err(|e| error(format!("{what}: {label}: {e}")))?;
     }
     Ok(classes.zero_value(kind))
 }
