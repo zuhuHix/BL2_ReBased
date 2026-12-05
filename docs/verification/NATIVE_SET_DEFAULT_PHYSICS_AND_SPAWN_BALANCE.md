@@ -328,7 +328,7 @@ In the slice gate these links start where link 1 ends (NATIVE_MAYA9_AND_AFTER.md
 3. **Fitted:** `AIClass` and `MyWillowMind` places on `WillowAIPawn` (the layout gap); the stack fold's rounding form
    (4.1).
 4. **Ruled by the hub on #788:** the spawn's balance input (section 3).
-5. **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 3.1 closes `default_physics.rs:105, 142, 219, 230`: confirms load-free residency (`LayerAbsent("ow-defs")`), completes the 5-class `WillowPawn.GetDefaultPhysics` census (`WillowPawn`/`WillowPlayerPawn` use `ObjectArchetype.Physics` when non-`PHYS_None` else `PHYS_Falling`; `WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor` share the AI rule), confirms null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, and reads `Actor.SetCollision` in full (`UNVERIFIED` in game).
+5. **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 3.1 analyzes `default_physics.rs:105, 142, 219, 230` (runtime stops still present on `main` until implemented): confirms load-free residency (`LayerAbsent("ow-defs")`), completes the 5-class `WillowPawn.GetDefaultPhysics` census (`WillowPawn`/`WillowPlayerPawn` use `ObjectArchetype.Physics` when non-`PHYS_None` else `PHYS_Falling`; `WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor` share the AI rule), confirms null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, and reads `Actor.SetCollision` in full (`UNVERIFIED` in game).
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 

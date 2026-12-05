@@ -7,9 +7,9 @@ decompiler or disassembler output, pseudo-code, addresses, offsets, or listing s
 notes stay under ignored `local/analysis/gameplay_balance_skills_vm/`. **Every binary-derived rule below is UNVERIFIED
 in the running game** until confirmed with a live bl-sdk session.
 
-This record closes **all 13 unread native `NotYet::not_read` stops** (plus confirms load-free residency at
-`default_physics.rs:105`, and also covers the shared `WeaponTypeAttributeValueResolver` caller of `manufacturer.rs:37`)
-across eleven Rust files on `origin/main` (`67c36a1af`):
+This record documents native and script behavior for **the 13 listed `NotYet::not_read` stops** (plus confirms load-free
+residency at `default_physics.rs:105`, and also covers the shared `WeaponTypeAttributeValueResolver` caller of
+`manufacturer.rs:37`) across eleven Rust files on `origin/main` (`67c36a1af`):
 
 - `crates/ow-attr/src/value_resolvers/manufacturer.rs:37` (and shared caller `weapon_type.rs:31`)
 - `crates/ow-attr/src/value_resolvers/player_skill.rs:34`
@@ -23,26 +23,30 @@ across eleven Rust files on `origin/main` (`67c36a1af`):
 - `crates/ow-vm/src/interp/convert.rs:174`
 - `crates/ow-vm/src/interp/delegate.rs:183`
 
+This branch is docs-only: analysis is complete for the 13 listed stops, while the corresponding runtime
+`NotYet::not_read` refusals remain present on `main` until follow-up implementer PRs land. Other unread stops outside
+this list (such as `crates/ow-balance/src/playthrough.rs:58`) remain open.
+
 All recommendations in sections 1-5 and section 6.2 apply to `ParityMode::Off` only, leaving `ParityMode::Reference` untouched; section 6.1 separately notes the `ParityMode::Reference` UCRT hex-float handling.
 
 ## Summary matrix (`origin/main` `67c36a1af`)
 
 | `origin/main` site | Question / stop | Native or script finding (own words) | Recommended `ParityMode::Off` change | Confidence | Status |
 |---|---|---|---|---|---|
-| `crates/ow-attr/src/value_resolvers/manufacturer.rs:37` (shared by `weapon_type.rs:31`) | `ManufacturerAttributeValueResolver` (and `WeaponTypeAttributeValueResolver`) on a context without `DefinitionData` | `ManufacturerAttributeValueResolver` evaluates `ValueIfNotMatched` first, then casts context to `WillowInventory` and calls `GetManufacturer()` (abstract base is pure virtual -> fatal error returning null; `WillowWeapon` and `WillowItem` return `DefinitionData.ManufacturerDefinition`). If the cast fails, `GetManufacturer()` is `None`, or no `Manufacturers` entry matches `GetFName()`, returns `ValueIfNotMatched`. `WeaponTypeAttributeValueResolver` evaluates `ValueIfNotMatched` first, casts context to `WillowWeapon`, checks `DefinitionData.WeaponTypeDefinition.WeaponType`, and returns `ValueIfNotMatched` when the cast fails, `WeaponTypeDefinition` is `None`, or no `WeaponTypes` entry matches. | Return `Ok(None)` from `definition_data_object` when the context is not a `WillowInventory` (manufacturer) / `WillowWeapon` (weapon type) or lacks `DefinitionData`, so `select()` evaluates `ValueIfNotMatched`. | high | UNVERIFIED |
-| `crates/ow-attr/src/value_resolvers/player_skill.rs:34` | `PlayerSkillAttributeValueResolver` with `AssociatedSkill == None` | Casts context to `WillowPlayerController`; if non-null and `PlayerSkillTree != None`, calls `PlayerSkillTree.GetSkillState(AssociatedSkill, out State)` and returns `(float)State.SkillGrade` when found, else `0.0`. `GetSkillState` hashes `AssociatedSkill` straight into `SkillDefinitionToIndex` with no special `None` branch; a null key matches no entry, `GetSkillState` returns `false`, and the resolver returns `0.0`. | Replace `NotRead` on `AssociatedSkill == None` with `Ok(0.0)`. (Also note `GetSkillState` reads `PlayerSkillTreeSkillData.Grade` from the tree's `Skills` array.) | high | UNVERIFIED |
-| `crates/ow-balance/src/cap.rs:73` | UVHM item stage cap with partial level-cap packs (`upgrades != LevelCapUpgrades::ALL`) | Outside UVHM (`CurrentPlaythrough != 2`) or without local `WillowPlayerController` at `GamePlayers[0]`, returns `50`. In UVHM, computes `cap = GetMaxExpLevel(local_pc)` = `clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)` (missing packs contribute `0`). **Only when `cap == 80`** (all three packs: `+11`, `+11`, `+8`) does it add `min(OverpowerLevelModifier, 10)` (when non-negative). For every partial subset (`cap != 80`: 50, 58, 61, 69, or 72), returns `cap` directly with zero Overpower bonus. | Replace `NotRead` with: if `max_exp_level(upgrades) == 80`, return `80 + min(op, 10)`; otherwise return `max_exp_level(upgrades)` with no Overpower bonus. | high | UNVERIFIED |
-| `crates/ow-balance/src/curve.rs:52` | `ExpPointsRequiredForLevel` with constant, attribute, scale != 1, or no `InitializationDefinition` | `WillowPlayerController.GetExpPointsRequiredForLevel(level)` writes `(float)level` to global slot 0, evaluates the **entire** `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` via standard `EvaluateInitializationData(data, WorldInfo, None)` (constant, attribute, formula/conditional, variance, scale, clamp, rounding), and truncates to 32-bit `int`. Refreshes cached level-1 value (`cached_l1 = trunc(eval(1))`) when dirty; subtracts `cached_l1` and clamps negatives to `0` **only when `cached_l1 > 0`**. | Drop the narrow `curve_definition` gate and evaluate the full `InitData` from `GlobalsDefinition.ExpPointsRequiredForLevel` through `ow_attr::AttributeSystem::evaluate_init` (with `WorldInfo` as context), preserving the `cached_l1 > 0` shift-and-clamp rule. | high | UNVERIFIED |
-| `crates/ow-balance/src/stage.rs:200` | DLC expansion region game stage table (`DownloadableExpansionDefinition`) | Outside UVHM, `WillowRegionDefinition.GetRegionGameStage` (and `GetDefaultRegionGameStage`) clamps the 0-based playthrough index to `[0, GlobalsDefinition.RegionBalanceData.Num() - 1]` (even for DLC regions), then chooses `GlobalsDefinition.RegionBalanceData` if `DlcExpansion == None` or **`DlcExpansion.RegionBalanceData`** (`Array<PlayThroughData>`, identical layout) if `DlcExpansion != None`. Bounds-checks `0 <= idx < selected_table.Num()` (else default stage 1 / awesome 1), then scans `selected_table[idx].BalanceDefinitions` identically to base-game regions. | Replace `NotRead` by reading `RegionBalanceData` from `region.DlcExpansion` (refusing an unloaded expansion definition as `LayerAbsent("ow-defs")`), clamping against `GlobalsDefinition.RegionBalanceData.len()`, bounds-checking the chosen table, and running the shared scan. | high | UNVERIFIED |
-| `crates/ow-combat/src/default_physics.rs:105` | Residency guard (`NOT_LOADED`) | Confirmed **load-free**: neither `WillowPawn.SetDefaultPhysics` nor `Actor.SetCollision` calls `LoadObject`; all referenced objects are expected to be resident. | Reclassify from `NotYet::not_read` to `NotYet::layer_absent("ow-defs", ...)`. | high | UNVERIFIED |
-| `crates/ow-combat/src/default_physics.rs:142` | `WillowPawn.GetDefaultPhysics` on non-`WillowAIPawn` | Complete 9-UPK 5-class `WillowPawn` census: `WillowPawn` and `WillowPlayerPawn` share one implementation (cast `ObjectArchetype` to `Pawn`; if non-null and `archetype.Physics != PHYS_None`, return `archetype.Physics`, else return `PHYS_Falling`); `WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor` all share the existing `WillowAIPawn` implementation. | Replace `NotRead` for non-`WillowAIPawn` with the archetype-physics fallback (`archetype.Physics` when non-`PHYS_None`, else `PHYS_Falling`). | high | UNVERIFIED |
-| `crates/ow-combat/src/default_physics.rs:219` | `WillowPawn.SetDefaultPhysics` with missing / non-`Pawn` `ObjectArchetype` | `WillowPawn.SetDefaultPhysics` casts `ObjectArchetype` to `Pawn` at entry; if null or not a `Pawn`, returns immediately as an **exact no-op** (writes nothing). | Replace `NotRead` with returning `Ok(())` (no-op) when no `Pawn` archetype is available. | high | UNVERIFIED |
-| `crates/ow-combat/src/default_physics.rs:230` | `Actor.SetCollision` when any of `(bCollideActors, bBlockActors, bIgnoreEncroachers)` changes | Early-exits if all 3 flags match. Otherwise: (1) if `bCollideActors` changes `true -> false`, drains `Touching` via reciprocal `EndTouch`; (2) if `bCollideActors` changed, clears collision state on attached `PrimitiveComponent`s with `CollideActors`; (3) writes all 3 booleans; (4) if `bCollideActors` changed and actor is live (not `bDeleteMe`/pending-kill/CDO), calls `UpdateComponents(false)`; (5) if `bCollideActors` changes `false -> true`, calls `FindTouchingActors` (spatial overlap query); (6) fires script event `CollisionChanged()`; (7) sets `bNetDirty = true`. | Implement steps 1, 3, 6 (`CollisionChanged()`), and 7 directly in Off; map `false -> true` spatial `FindTouchingActors` / component physics re-registration to `NotYet::layer_absent("spatial collision")` when no collision service is present. | high | UNVERIFIED |
-| `crates/ow-combat/src/starting_values.rs:196` | `AttributeStartingValuesNew` starting-value categories layout | Pure UnrealScript (`WillowGame.WillowPawn.GetAttributeStartingValuesFromCharacterClass`; only `WillowCharacterClassDefinition` declares `AttributeStartingValuesNew` across all 9 UPKs). Element struct is `AttributeCategory` = `{ Category: string, Attributes: array<AttributeBaseValueData> }`. For each class in parent-first order, iterates `AttributeStartingValues`, then iterates each `AttributeCategory` in `AttributeStartingValuesNew` (ignoring `Category`) and calls `AttributeInitializationDefinition.SetBaseValue(entry.Attribute, entry.BaseValue, Self, Self)` on every element of `category.Attributes`. | Replace `NotRead` by walking each category's `Attributes` array (`AttributeBaseValueData`: `Attribute`, `BaseValue`) right after `AttributeStartingValues` per class in parent-first order and preloading its definitions. | high | UNVERIFIED |
+| `crates/ow-attr/src/value_resolvers/manufacturer.rs:37` (shared by `weapon_type.rs:31`) | `ManufacturerAttributeValueResolver` (and `WeaponTypeAttributeValueResolver`) on a context without `DefinitionData` | `ManufacturerAttributeValueResolver` evaluates `ValueIfNotMatched` first, then checks whether the context is a `WillowInventory` and calls `GetManufacturer()` (the abstract base triggers a pure-virtual fatal error and yields no manufacturer; `WillowWeapon` and `WillowItem` return `DefinitionData.ManufacturerDefinition`). If the context is not a `WillowInventory`, `GetManufacturer()` yields nothing, or no `Manufacturers` entry matches the manufacturer's name, it returns the saved `ValueIfNotMatched` value. `WeaponTypeAttributeValueResolver` likewise evaluates `ValueIfNotMatched` first, checks whether the context is a `WillowWeapon`, reads `DefinitionData.WeaponTypeDefinition.WeaponType`, and returns the saved `ValueIfNotMatched` value on non-weapon contexts, missing type definitions, or table misses. | Evaluate `ValueIfNotMatched` once before checking the context class or table entries, then return `Ok(None)` from `definition_data_object` when the context is not a `WillowInventory` (manufacturer) or `WillowWeapon` (weapon type) or lacks `DefinitionData`, returning the saved fallback value on a miss and the matched entry's value on a hit. | high | UNVERIFIED |
+| `crates/ow-attr/src/value_resolvers/player_skill.rs:34` | `PlayerSkillAttributeValueResolver` with `AssociatedSkill == None` | Checks whether the context is a `WillowPlayerController` with a non-null `PlayerSkillTree`; if so, queries `PlayerSkillTree.GetSkillState` for `AssociatedSkill` and returns the skill's `SkillGrade` as a float when found, else `0.0`. `GetSkillState` looks up `AssociatedSkill` directly in `SkillDefinitionToIndex` with no special `None` branch; a null key matches no entry, `GetSkillState` returns `false`, and the resolver returns `0.0`. | Replace `NotRead` on `AssociatedSkill == None` with `Ok(0.0)`. (Also note `GetSkillState` reads `PlayerSkillTreeSkillData.Grade` from the tree's `Skills` array.) | high | UNVERIFIED |
+| `crates/ow-balance/src/cap.rs:73` | UVHM item stage cap with partial level-cap packs (`upgrades != LevelCapUpgrades::ALL`) | Outside UVHM (`CurrentPlaythrough != 2`) or without a local `WillowPlayerController` at `GamePlayers[0]`, returns `50`. In UVHM, computes `GetMaxExpLevel` as `50` plus the sum of owned DLC `LevelCapIncrease` values clamped to `[50, 80]` (missing packs contribute `0`). **Only when that cap equals `80`** (all three packs: `+11`, `+11`, `+8`) does it add `min(OverpowerLevelModifier, 10)` (when non-negative). For every partial subset (`50`, `58`, `61`, `69`, or `72`), it returns the cap directly with zero Overpower bonus. | Replace `NotRead` with: when `max_exp_level(upgrades)` is `80`, return `80 + min(op, 10)`; otherwise return `max_exp_level(upgrades)` with no Overpower bonus. | high | UNVERIFIED |
+| `crates/ow-balance/src/curve.rs:52` | `ExpPointsRequiredForLevel` with constant, attribute, scale != 1, or no `InitializationDefinition` | `WillowPlayerController.GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when cold or dirty (writing `1.0` to global slot `0` and evaluating `GlobalsDefinition.ExpPointsRequiredForLevel` against `WorldInfo`), then writes the requested level to global slot `0`, evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` initialization data against `WorldInfo` (constant, attribute, formula/conditional, variance, scale, clamp, rounding), and truncates toward zero to a 32-bit signed integer. Subtracts the cached level-1 baseline and clamps negatives to `0` **only when cached level-1 is greater than `0`**. | Drop the narrow `curve_definition` gate and evaluate the full `InitData` from `GlobalsDefinition.ExpPointsRequiredForLevel` through `ow_attr::AttributeSystem::evaluate_init` (with `WorldInfo` as context), preserving the cached-level-1 greater-than-zero shift-and-clamp rule. | high | UNVERIFIED |
+| `crates/ow-balance/src/stage.rs:200` | DLC expansion region game stage table (`DownloadableExpansionDefinition`) | Outside UVHM, `WillowRegionDefinition.GetRegionGameStage` (and `GetDefaultRegionGameStage`) clamps the 0-based playthrough index to `[0, GlobalsDefinition.RegionBalanceData.Num() - 1]` (even for DLC regions), then chooses `GlobalsDefinition.RegionBalanceData` if `DlcExpansion == None` or **`DlcExpansion.RegionBalanceData`** (`Array<PlayThroughData>`, identical layout) if `DlcExpansion != None`. Bounds-checks the clamped index against the chosen table (falling back to default stage 1 / awesome 1 if out of bounds), then scans that playthrough's `BalanceDefinitions` identically to base-game regions. | Replace `NotRead` by reading `RegionBalanceData` from `region.DlcExpansion` (refusing an unloaded expansion definition as `LayerAbsent("ow-defs")`), clamping against `GlobalsDefinition.RegionBalanceData.len()`, bounds-checking the chosen table, and running the shared scan. | high | UNVERIFIED |
+| `crates/ow-combat/src/default_physics.rs:105` | Residency guard (`NOT_LOADED`) | Confirmed **load-free**: neither `WillowPawn.SetDefaultPhysics` nor `Actor.SetCollision` triggers package or object loading; all referenced objects are expected to be resident. | Reclassify from `NotYet::not_read` to `NotYet::layer_absent("ow-defs", ...)`. | high | UNVERIFIED |
+| `crates/ow-combat/src/default_physics.rs:142` | `WillowPawn.GetDefaultPhysics` on non-`WillowAIPawn` | Complete 9-UPK 5-class `WillowPawn` census: `WillowPawn` and `WillowPlayerPawn` share one implementation (check `ObjectArchetype` as a `Pawn`; if present and its `Physics` is not `PHYS_None`, return it, else return `PHYS_Falling`); `WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor` all share the existing `WillowAIPawn` implementation. | Replace `NotRead` for non-`WillowAIPawn` with the archetype-physics fallback (`archetype.Physics` when non-`PHYS_None`, else `PHYS_Falling`). | high | UNVERIFIED |
+| `crates/ow-combat/src/default_physics.rs:219` | `WillowPawn.SetDefaultPhysics` with missing / non-`Pawn` `ObjectArchetype` | `WillowPawn.SetDefaultPhysics` checks whether `ObjectArchetype` is a `Pawn` at entry; if missing or not a `Pawn`, it returns immediately as an **exact no-op** (writes nothing). | Replace `NotRead` with returning `Ok(())` (no-op) when no `Pawn` archetype is available. | high | UNVERIFIED |
+| `crates/ow-combat/src/default_physics.rs:230` | `Actor.SetCollision` when any of `(bCollideActors, bBlockActors, bIgnoreEncroachers)` changes | Early-exits if all 3 flags match. Otherwise: (1) if `bCollideActors` changes `true -> false`, drains `Touching` via reciprocal `EndTouch`; (2) if `bCollideActors` changed, clears collision state on attached `PrimitiveComponent`s with `CollideActors`; (3) writes all 3 booleans; (4) if `bCollideActors` changed and the actor is live (not `bDeleteMe`/pending-kill/CDO), calls `UpdateComponents(false)`; (5) if `bCollideActors` changes `false -> true`, runs the spatial overlap query `FindTouchingActors`; (6) fires script event `CollisionChanged()`; (7) sets `bNetDirty = true`. | Implement steps 1, 3, 6 (`CollisionChanged()`), and 7 directly in Off; map `false -> true` spatial `FindTouchingActors` / component physics re-registration to `NotYet::layer_absent("spatial collision")` when no collision service is present. | high | UNVERIFIED |
+| `crates/ow-combat/src/starting_values.rs:196` | `AttributeStartingValuesNew` starting-value categories layout | Pure UnrealScript (`WillowGame.WillowPawn.GetAttributeStartingValuesFromCharacterClass`; only `WillowCharacterClassDefinition` declares `AttributeStartingValuesNew` across all 9 UPKs). Each `AttributeCategory` element holds a `Category` string (ignored at runtime) and an `Attributes` array of `AttributeBaseValueData`. For each class in parent-first order, walks `AttributeStartingValues`, then walks each category's `Attributes` array and calls `AttributeInitializationDefinition.SetBaseValue` on every entry. | Replace `NotRead` by walking each category's `Attributes` array (`AttributeBaseValueData`: `Attribute`, `BaseValue`) right after `AttributeStartingValues` per class in parent-first order and preloading its definitions. | high | UNVERIFIED |
 | `crates/ow-mission/src/side_missions.rs:138` | `MissionTracker.AllExpansionSideMissionsComplete` on `WillowPlayerController` subclass | Complete 9-UPK census: `WillowPendingLevelPlayerController` is the **only** subclass of `WillowPlayerController` in the game; it is pure UnrealScript (no native C++ class) with 7 script functions and **zero** overrides of `GetCurrentPlaythrough`. `AllExpansionSideMissionsComplete` invokes `WillowPlayerController`'s virtual `GetCurrentPlaythrough`, which every subclass inherits unchanged. | Remove the `if class != base` `NotRead` while keeping the `is_child_of(class, base)` type check. | high | UNVERIFIED |
-| `crates/ow-skills/src/action_skill/manager.rs:126` | `SkillEffectManager.DeactivateAllSkillsForInstigator`: script function called on matching skills | Walks `i = 0; i < ActiveSkills.Num(); i++` (re-reading length and slot `i` live each step). For every non-null `skill` whose `SkillInstigator == controller` (including `None == None`), calls `ProcessEvent(skill, skill.FindFunctionChecked("Deactivate"), None)` — exact function name is **`Deactivate`** (`Skill.Deactivate()`, zero arguments). | Replace `NotRead` by calling `Skill.Deactivate()` (zero arguments) in a live-index loop over `ActiveSkills`. | high | UNVERIFIED |
+| `crates/ow-skills/src/action_skill/manager.rs:126` | `SkillEffectManager.DeactivateAllSkillsForInstigator`: script function called on matching skills | Walks `ActiveSkills` from index 0 upward while re-reading the live array length and current slot on each step. For every non-null skill whose `SkillInstigator` matches the passed controller (including `None == None`), invokes the script function named **`Deactivate`** (`Skill.Deactivate()`) with zero arguments. | Replace `NotRead` by calling `Skill.Deactivate()` (zero arguments) in a live-index pass over `ActiveSkills`. | high | UNVERIFIED |
 | `crates/ow-vm/src/interp/convert.rs:174` | String-to-float cast (`c_strtod`) on hexadecimal float strings | The VM's string-to-float primitive cast calls **`MSVCR100.DLL::_wtof`** (Visual Studio 2010 CRT, not modern UCRT). VS2010 `_wtof` does **not** parse C99 hexadecimal floats or `inf`/`nan`: on a C99 hex-float string starting with zero-x, it stops at `'x'`, parses `"0"`, and returns **`0.0`**. | In `ParityMode::Off`, parse decimal prefixes only (hex-prefixed strings yield `0.0`, no hex float or `inf`/`nan`), removing `NotRead`. In `ParityMode::Reference` (matching C++ `src/` under UCRT `strtod`), implement standard IEEE-754 hex-float parsing or reclassify to `NotYet::not_ported`. | high | UNVERIFIED |
-| `crates/ow-vm/src/interp/delegate.rs:183` | Calling a bound delegate held in a local variable (`DelegateFunction`, opcode 42) | Opcode 42 (`DelegateFunction`) reads `(bIsLocal, DelegateProperty, FallbackName)`, locates the stored delegate in `Stack.Locals` (`bIsLocal != 0`) or on `this` (`bIsLocal == 0`), and then executes **one shared dispatch path** identical for local and instance delegates: if `Object != None` and not pending kill, resolves `FunctionName` on `Object` (class + current state) via `FindFunctionChecked` and calls it on `Object`; if `Object` is pending kill, logs a warning, **clears the stored delegate slot in place**, and falls through; if `Object == None`, calls `FunctionName` on `this` when non-empty, else either logs and skips args (when the property links a source delegate) or calls `FallbackName` on `this`. | In `ParityMode::Off`, return `Ok(value)` from `local_delegate` unconditionally (removing line 183's `NotRead`) so bound local delegates use the exact same `bound(vm, &held)` dispatch as instance delegates. | high | UNVERIFIED |
+| `crates/ow-vm/src/interp/delegate.rs:183` | Calling a bound delegate held in a local variable (`DelegateFunction`, opcode 42) | Opcode 42 (`DelegateFunction`) selects either the current frame's local delegate slot or the context object's instance delegate slot, then executes **one shared dispatch path** identical for local and instance delegates: a bound live object invokes the stored function name on that object in its class and current state; a pending-kill bound object logs a warning, clears the stored slot in place, and falls through; an unbound delegate invokes its stored function name on the context object when non-empty, else logs and skips arguments (when linked to a source delegate) or invokes the declared fallback function on the context object. | In `ParityMode::Off`, return `Ok(value)` from `local_delegate` unconditionally (removing line 183's `NotRead`) so bound local delegates use the exact same `bound(vm, &held)` dispatch as instance delegates. | high | UNVERIFIED |
 
 ---
 
@@ -55,57 +59,55 @@ All recommendations in sections 1-5 and section 6.2 apply to `ParityMode::Off` o
 `WeaponTypeAttributeValueResolver` (`weapon_type.rs:31`). Both native resolvers were read from `Borderlands2.exe`.
 
 - **`ManufacturerAttributeValueResolver` value getter** (UNVERIFIED in game):
-  1. Evaluates `ValueIfNotMatched` first via `EvaluateInitializationData(ValueIfNotMatched, Context, None)` — unconditionally,
-     even before checking `Context`'s class.
-  2. Casts `Context` to `WillowInventory`.
-  3. If the cast succeeds, invokes the overridable method `WillowInventory.GetManufacturer()` on `Context`:
-     - On `WillowInventory` itself (abstract in `WillowGame.upk`): logs a pure-virtual fatal error
-       (`"Pure virtual not implemented (AWillowInventory::GetManufacturer)"`) and returns null.
+  1. Evaluates `ValueIfNotMatched` first against `Context` — unconditionally, before checking `Context`'s class or table
+     entries — and saves that fallback result.
+  2. Checks whether `Context` is a `WillowInventory`.
+  3. If it is, invokes the virtual method `WillowInventory.GetManufacturer()` on `Context`:
+     - On the abstract `WillowInventory` base class itself: triggers a pure-virtual fatal error and yields no manufacturer.
      - On `WillowWeapon`: returns `DefinitionData.ManufacturerDefinition`.
      - On `WillowItem`: returns `DefinitionData.ManufacturerDefinition`.
-  4. If the returned `ManufacturerDefinition` is non-null:
-     - Reads the manufacturer object's `FName` (`"<uninitialized>"` if its object index is `-1`, otherwise its object `Name`).
-     - Walks `Manufacturers` in index order, comparing both `FName` index and number against each entry's
+  4. If the returned `ManufacturerDefinition` is present:
+     - Uses the manufacturer object's name (or an uninitialized sentinel name if its object index is unset at `-1`).
+     - Walks `Manufacturers` in index order, matching both name index and instance number against each entry's
        `AssociatedManufacturerName`.
-     - On the first match, returns `EvaluateInitializationData(entry.ValueIfMatched, Context, None)`.
+     - On the first match, evaluates and returns that entry's `ValueIfMatched` against `Context`.
   5. Otherwise — when `Context` is null, when `Context` is **not** a `WillowInventory` (any context lacking `DefinitionData`),
-     when `GetManufacturer()` returns null, or when no entry matches — returns the already-evaluated **`ValueIfNotMatched`**.
+     when `GetManufacturer()` yields nothing, or when no entry matches — returns the saved **`ValueIfNotMatched`** value.
 
 - **`WeaponTypeAttributeValueResolver` value getter** (UNVERIFIED in game):
-  1. Evaluates `ValueIfNotMatched` first via `EvaluateInitializationData(ValueIfNotMatched, Context, None)`.
-  2. Casts `Context` to **`WillowWeapon`** (not `WillowInventory`).
-  3. If `Context` is a `WillowWeapon` and its `DefinitionData.WeaponTypeDefinition` is non-null:
+  1. Evaluates `ValueIfNotMatched` first against `Context` and saves that fallback result.
+  2. Checks whether `Context` is a **`WillowWeapon`** (not any other `WillowInventory`).
+  3. If `Context` is a `WillowWeapon` and its `DefinitionData.WeaponTypeDefinition` is present:
      - Reads `WeaponTypeDefinition.WeaponType` (a byte `EWeaponType`).
-     - Walks `WeaponTypes` in index order; on the first entry whose `WeaponType` byte equals it, returns
-       `EvaluateInitializationData(entry.ValueIfMatched, Context, None)`.
+     - Walks `WeaponTypes` in index order; on the first entry whose `WeaponType` byte matches, evaluates and returns that
+       entry's `ValueIfMatched` against `Context`.
   4. Otherwise — when `Context` is null, when `Context` is **not** a `WillowWeapon` (including a `WillowItem` or any non-item
      object lacking `DefinitionData`), when `WeaponTypeDefinition` is null, or when no entry matches — returns the
-     already-evaluated **`ValueIfNotMatched`**.
+     saved **`ValueIfNotMatched`** value.
 
 - **Recommended `ParityMode::Off` implementation:**
+  - Evaluate `ValueIfNotMatched` once **before** checking the context class or matching entries, and save that evaluated
+    value so randomized fallback data consumes the same RNG draws on a match as in the native game.
   - Replace the `NotRead` in `definition_data_object` (`manufacturer.rs:37`) by checking the expected base class
     (`WillowGame.WillowInventory` for `ManufacturerAttributeValueResolver`, `WillowGame.WillowWeapon` for
     `WeaponTypeAttributeValueResolver`) and returning `Ok(None)` whenever `Context` does not inherit from that class or
-    lacks `DefinitionData`, allowing `select()` to fall through to `ValueIfNotMatched`.
-  - Note on evaluation order: native evaluates `ValueIfNotMatched` before matching; in data where `ValueIfNotMatched` has no
-    random variance or side effects (standard weapon/item attributes), evaluating `ValueIfNotMatched` only on miss gives
-    the identical float. If exact RNG parity for a randomized `ValueIfNotMatched` is ever needed, evaluate it before
-    matching.
+    lacks `DefinitionData`, returning the saved `ValueIfNotMatched` result on any miss and the matched entry's
+    `ValueIfMatched` evaluation on a hit.
 
 ### 1.2 `PlayerSkillAttributeValueResolver` (`player_skill.rs:34`)
 
 - **Native value getter** (UNVERIFIED in game):
-  1. Casts `Context` to `WillowPlayerController`.
-  2. If the cast succeeds and `Controller.PlayerSkillTree` is non-null:
-     - Calls `PlayerSkillTree.GetSkillState(AssociatedSkill, out SkillState)` where `SkillState` is
-       `PlayerSkillTree.SkillTreeSkillStateData` (`{ SkillDefinition, ParentBranchDefinition, TierNumber, SkillGrade, bIsUnlocked }`).
-     - Inside `PlayerSkillTree.GetSkillState`: looks up `AssociatedSkill` directly in `PlayerSkillTree.SkillDefinitionToIndex`
-       (a pointer-keyed hash map `TMap<SkillDefinition*, int>`) with **no special check for `AssociatedSkill == None`**.
-       When `AssociatedSkill` is `None`, the null pointer is hashed and searched in the map; because valid tree entries only
-       map non-null `SkillDefinition` objects, the lookup misses and `GetSkillState` returns `false`.
+  1. Checks whether `Context` is a `WillowPlayerController`.
+  2. If it is and `Controller.PlayerSkillTree` is present:
+     - Calls `PlayerSkillTree.GetSkillState` for `AssociatedSkill`, receiving a `PlayerSkillTree.SkillTreeSkillStateData`
+       struct (fields `SkillDefinition`, `ParentBranchDefinition`, `TierNumber`, `SkillGrade`, `bIsUnlocked`).
+     - Inside `PlayerSkillTree.GetSkillState`, `AssociatedSkill` is looked up directly in
+       `PlayerSkillTree.SkillDefinitionToIndex` (a pointer-keyed hash map from skill definitions to indices) with **no
+       special check for `AssociatedSkill == None`**. When `AssociatedSkill` is `None`, the null key matches no entry in
+       the map, `GetSkillState` returns `false`, and the resolver falls through to `0.0`.
      - When `GetSkillState` returns `true`, `SkillState.SkillGrade` is populated from
-       `PlayerSkillTree.Skills[index].Grade` (`PlayerSkillTreeSkillData.Grade`), and the resolver returns
-       `(float)SkillState.SkillGrade`.
+       `PlayerSkillTree.Skills[index].Grade` (`PlayerSkillTreeSkillData.Grade`), and the resolver returns that grade as a
+       float.
   3. Otherwise (context is not a `WillowPlayerController`, `PlayerSkillTree` is null, `AssociatedSkill` is `None`, or the
      skill is absent from the tree), returns **`0.0`**.
 
@@ -146,26 +148,38 @@ the shared loot stage helper) call one internal cap routine (UNVERIFIED in game)
 
 ### 2.2 Experience curve `ExpPointsRequiredForLevel` (`curve.rs:52`)
 
-`WillowPlayerController.GetExpPointsRequiredForLevel(int Level)` delegates to one internal helper (UNVERIFIED in game):
+`WillowPlayerController.GetExpPointsRequiredForLevel` delegates to an internal helper that evaluates the full
+`GlobalsDefinition.ExpPointsRequiredForLevel` initialization data against `WorldInfo` (UNVERIFIED in game).
 
-1. Writes `(float)Level` into global attribute slot `0` (`ExperiencePointTestLevel`).
-2. Evaluates the **full** `GlobalsDefinition.ExpPointsRequiredForLevel` (`AttributeInitializationData`) by calling the
-   standard `EvaluateInitializationData(&GlobalsDef->ExpPointsRequiredForLevel, WorldInfo, None)` pipeline — supporting
-   `BaseValueConstant`, `BaseValueAttribute`, `InitializationDefinition` (formula or conditional, optional random variance,
-   min/max bounds, rounding), and `BaseValueScaleConstant` identically to every other `AttributeInitializationData` in
-   the engine — and truncates the returned `float` toward zero into a 32-bit signed `int`.
-3. Maintains a cached level-1 baseline `cached_l1`: when uninitialized or marked dirty (or in editor), writes `1.0` to
-   global slot `0`, evaluates the same `GlobalsDefinition.ExpPointsRequiredForLevel` with `WorldInfo`, and truncates to
-   32-bit signed `int` (before evaluating `Level`, so slot `0` is left at `(float)Level` afterward).
-4. **Baseline subtraction and clamp:**
-   - **Only if `cached_l1 > 0`:** subtracts `cached_l1` from the result, and if the difference is `< 0`, clamps it to `0`.
-   - If `cached_l1 <= 0`, skips both the subtraction and the clamp-to-zero and returns `trunc(eval(Level))` unchanged.
+- **Cold or dirty path (when the cached level-1 baseline is uninitialized, marked dirty, or in editor):**
+  1. Writes `1.0` into global attribute slot `0` (`ExperiencePointTestLevel`).
+  2. Evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` with `WorldInfo` as
+     context (supporting `BaseValueConstant`, `BaseValueAttribute`, `InitializationDefinition` formulas or conditionals,
+     optional random variance, `BaseValueScaleConstant`, clamping, and rounding) and truncates the returned float toward
+     zero to a 32-bit signed integer.
+  3. Stores that truncated integer as the cached level-1 baseline and clears the dirty state, then proceeds immediately
+     through the warm path below for the requested level (leaving global attribute slot `0` holding the requested level
+     afterward).
+  - *Open / UNVERIFIED static detail:* whether a cold call specifically requesting level `1` performs the second evaluation
+    or reuses the freshly cached value, and the complete set of triggers that mark the cache dirty beyond globals reloads,
+    remain open and `UNVERIFIED`.
+
+- **Warm path (once the cached level-1 baseline is populated and clean):**
+  1. Writes the requested level (converted to float) into global attribute slot `0` (`ExperiencePointTestLevel`).
+  2. Evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` with `WorldInfo` as
+     context and truncates the returned float toward zero to a 32-bit signed integer.
+  3. Applies the baseline shift and clamp:
+     - When the cached level-1 integer is strictly greater than `0`, subtracts it from the truncated result and clamps any
+       negative difference up to `0`.
+     - When the cached level-1 integer is `0` or negative, skips both subtraction and clamping and returns the truncated
+       result unchanged.
 
 - **Recommended `ParityMode::Off` implementation (`crates/ow-balance/src/curve.rs:52`):**
-  - Replace `curve_definition`'s narrow shape check + `NotRead` with reading the full `InitData` of
-    `GlobalsDefinition.ExpPointsRequiredForLevel` and passing that `InitData` directly to
-    `ow_attr::AttributeSystem::evaluate_init(&data, world_info, None, cx)` (matching the native `WorldInfo` context).
-  - Preserve the exact `if cached_l1 > 0 { (point - cached_l1).max(0) } else { point }` rule.
+  - Replace `curve_definition`'s narrow shape check and `NotRead` with reading the full `InitData` of
+    `GlobalsDefinition.ExpPointsRequiredForLevel` and evaluating it directly through
+    `ow_attr::AttributeSystem::evaluate_init` with `WorldInfo` as context.
+  - Refresh the level-1 baseline before evaluating the requested level when cold or dirty, and subtract-and-clamp to `0`
+    only when the cached level-1 integer is greater than `0`.
 
 ### 2.3 DLC expansion region game stage table (`stage.rs:200`)
 
@@ -232,10 +246,9 @@ Four sites in `crates/ow-combat/src/default_physics.rs` were investigated (all U
      archetype-physics rule (`archetype.Physics` if non-`PHYS_None`, else `PHYS_Falling`).
 
 3. **Missing / non-`Pawn` `ObjectArchetype` (`default_physics.rs:219`, `NO_ARCHETYPE`):**
-   - At entry, `WillowPawn.SetDefaultPhysics` calls `Cast<Pawn>(this.ObjectArchetype)`.
-   - If the result is null (no archetype, or archetype is not a `Pawn`), `SetDefaultPhysics` **returns immediately as an
-     exact no-op** — writing neither `Physics`, `bCollideWorld`, nor any collision flags, and calling neither `SetPhysics`
-     nor `SetCollision`.
+   - At entry, `WillowPawn.SetDefaultPhysics` checks whether `ObjectArchetype` is a `Pawn`.
+   - If it is missing or not a `Pawn`, `SetDefaultPhysics` **returns immediately as an exact no-op** — writing neither
+     `Physics`, `bCollideWorld`, nor any collision flags, and calling neither `SetPhysics` nor `SetCollision`.
    - Context note: in UE3, actors spawned without an explicit template receive their class's default object
      (`Default__<Class>`) as `ObjectArchetype`; the null/non-`Pawn` path only triggers if `ObjectArchetype` is unset or
      points to a non-`Pawn` object.
@@ -283,15 +296,16 @@ a full 9-UPK property census (UNVERIFIED in live game execution):
   - `WillowCharacterClassDefinition.AttributeCategory`:
     - `Category`: `StrProperty` (editor/organizational label; **ignored at runtime**)
     - `Attributes`: `ArrayProperty` of `Engine.AttributeInitializationDefinition.AttributeBaseValueData` (the exact same
-      `{ Attribute: AttributeDefinition, BaseValue: AttributeInitializationData }` struct used by `AttributeStartingValues`).
+      struct holding `Attribute` (`AttributeDefinition`) and `BaseValue` (`AttributeInitializationData`) used by
+      `AttributeStartingValues`).
 - **Exact runtime behavior (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`):**
   1. If `WillowCharacterClass == None`, returns immediately.
   2. Recurses on `WillowCharacterClass.AttributeParentClass` first (parent-first order).
   3. Iterates every `DefaultValue` in `WillowCharacterClass.AttributeStartingValues` and calls
      `AttributeInitializationDefinition.SetBaseValue(DefaultValue.Attribute, DefaultValue.BaseValue, Self, Self)`.
-  4. For `i = 0` to `WillowCharacterClass.AttributeStartingValuesNew.Length - 1`:
-     iterates every `DefaultValue` in `WillowCharacterClass.AttributeStartingValuesNew[i].Attributes` (ignoring
-     `Category`) and calls `AttributeInitializationDefinition.SetBaseValue(DefaultValue.Attribute, DefaultValue.BaseValue, Self, Self)`.
+  4. Walks each `AttributeCategory` in `WillowCharacterClass.AttributeStartingValuesNew` in order (ignoring `Category`),
+     and for every `DefaultValue` in its `Attributes` array calls
+     `AttributeInitializationDefinition.SetBaseValue(DefaultValue.Attribute, DefaultValue.BaseValue, Self, Self)`.
   5. Calls `FlagDefinition.ApplyFlagInitializationData(WillowCharacterClass.DesignerFlagStartingValues, Controller)`.
 
 - **Recommended `ParityMode::Off` implementation (`crates/ow-combat/src/starting_values.rs:196`):**
@@ -326,22 +340,21 @@ a full 9-UPK property census (UNVERIFIED in live game execution):
 
 ## 5. Skill effect manager (`crates/ow-skills/src/action_skill/manager.rs:126`)
 
-- **`SkillEffectManager.DeactivateAllSkillsForInstigator(Controller)`** (UNVERIFIED in game):
-  - Native body loops `i = 0; i < ActiveSkills.Num(); i++` (re-reading `ActiveSkills.Num()` and `ActiveSkills[i]` on every
-    step, rather than snapshotting the array up front).
-  - For each non-null `skill = ActiveSkills[i]` whose `skill.SkillInstigator == Controller` (including `None == None`):
-    - Resolves the function named **`"Deactivate"`** via `skill.FindFunctionChecked("Deactivate")` (confirming the
-      previously unresolved global `FName` noted in `NATIVE_SKILL_MANAGER.md`).
-    - Invokes `skill.ProcessEvent(fn, nullptr)` — i.e. **`Skill.Deactivate()`** with zero arguments.
-  - Note on live-index iteration: if `Skill.Deactivate()` synchronously compacts `ActiveSkills` by removing element `i`,
-    native's `i++` shifts the following entry into slot `i` and skips it on that pass; matching native's live-index loop
-    preserves exact behavior if synchronous removal occurs, while behaving identically to a snapshot when `Deactivate()`
-    does not remove synchronously.
+- **`SkillEffectManager.DeactivateAllSkillsForInstigator`** (UNVERIFIED in game):
+  - Iterates over `ActiveSkills` from index `0` upward using a live index, re-checking the current array length and reading
+    the current entry at each step rather than taking an upfront snapshot of the array.
+  - For each non-null skill entry whose `SkillInstigator` equals the passed controller (including when both are `None`):
+    - Looks up the script function named **`Deactivate`** on that skill (resolving the previously unread global name noted
+      in `NATIVE_SKILL_MANAGER.md`).
+    - Invokes **`Skill.Deactivate()`** with zero arguments.
+  - Behavioral consequence of live indexing: if a skill's `Deactivate` synchronously compacts `ActiveSkills` by removing
+    its own entry, the following entry shifts into the current slot and advancing the index skips it on that pass; if
+    `Deactivate` does not remove synchronously, live indexing visits the same entries as a snapshot.
 
 - **Recommended `ParityMode::Off` implementation (`crates/ow-skills/src/action_skill/manager.rs:126`):**
-  - Replace `NotRead` at `manager.rs:126` with a live-index loop (`let mut i = 0; while i < active_skills_len`) that
-    checks `skill.SkillInstigator == controller` and invokes `Skill.Deactivate()` with zero arguments on each matching
-    skill.
+  - Replace `NotRead` at `manager.rs:126` with a live-index traversal over `ActiveSkills` that re-checks the current length
+    on each step, matches `SkillInstigator` against the passed controller, and invokes `Skill.Deactivate()` with zero
+    arguments.
 
 ---
 
@@ -368,45 +381,39 @@ a full 9-UPK property census (UNVERIFIED in live game execution):
 
 ### 6.2 Calling a bound delegate held in a local variable (`delegate.rs:183`)
 
-- **Native `DelegateFunction` handler (opcode 42, decimal 66)** (UNVERIFIED in game):
-  1. Reads three operands from the bytecode stream:
-     - `bIsLocal` (1 byte): `0` = instance property on the context object `this`, non-zero = local variable in the current
-       frame's local buffer (`Stack.Locals`).
-     - `DelegateProperty`: object reference to the `DelegateProperty` (carrying its byte offset and optional source-delegate
-       link).
-     - `FallbackName` (`FName`): the delegate declaration's fallback function name.
-  2. Locates the `FScriptDelegate` (`{ UObject* Object; FName FunctionName; }`) at
-     `(bIsLocal != 0 ? Stack.Locals : this) + DelegateProperty.Offset`.
-     **Key finding:** after selecting the storage pointer, local delegates and instance-property delegates share **one
-     single identical dispatch path** — there is zero separate code path for local delegates.
-  3. **Bound object check (`delegate.Object != None`):**
-     - Checks `delegate.Object.IsPendingKill()`.
-     - **If not pending kill:** looks up `fn = delegate.Object.FindFunctionChecked(delegate.FunctionName)` (using
-       `delegate.Object`'s class and current state) and calls `delegate.Object.CallFunction(Stack, Result, fn)` on
-       `delegate.Object`, then returns.
-     - **If pending kill:** logs a script warning (`"Delegate %s.%s was called, but the object it was called on is pending kill. This delegate will be treated as 'none'."`),
-       **clears the stored `FScriptDelegate` slot in place** (`Object = None`, `FunctionName = NAME_None` — mutating the
-       local variable or instance property), and falls through to step 4.
-  4. **Unbound object (`delegate.Object == None`, originally or after step 3):**
-     - **If `delegate.FunctionName != NAME_None`:** looks up `fn = this.FindFunctionChecked(delegate.FunctionName)` and
-       calls `this.CallFunction(Stack, Result, fn)` on `this` (the current context object).
-     - **If `delegate.FunctionName == NAME_None`:**
-       - If `DelegateProperty` has a non-null source-delegate link: logs
-         `"Attempt to call None through delegate property '<name>'"`, skips/eats the remaining call arguments from the
-         bytecode stream, leaves `Result` zeroed/default, and returns without calling a function.
-       - Otherwise: looks up `fn = this.FindFunctionChecked(FallbackName)` and calls `this.CallFunction(Stack, Result, fn)`
-         on `this`.
+- **Native `DelegateFunction` behavior (opcode 42, decimal 66)** (UNVERIFIED in game):
+  - **Storage selection:** The delegate-call bytecode carries a one-byte local-vs-instance flag, a reference to the
+    `DelegateProperty` (which carries any source-delegate link), and a declared fallback function name. When the local flag
+    is non-zero, the VM reads and mutates the delegate slot stored in the active frame's local variables; when the flag is
+    zero, it uses the instance property slot on the current context object. A delegate slot holds a bound object reference
+    and a function name. **Key finding:** once the slot is selected, local delegates and instance-property delegates share
+    one single dispatch behavior, with no separate path for local delegates.
+  - **Bound-object dispatch and pending-kill mutation order:**
+    - When the stored delegate has a bound object that is still live (not pending kill), the VM resolves the delegate's
+      function name on that bound object's class and current state and invokes it with the bound object as receiver.
+    - When the stored delegate has a bound object that is pending kill, the VM logs a pending-kill delegate warning, clears
+      the stored delegate slot in place (resetting both its bound object and its function name, mutating the local variable
+      or instance property), and then falls through to the unbound rules below.
+  - **Unbound dispatch and warning conditions** (either originally unbound, or after pending-kill clearing above):
+    - If the delegate still carries a non-empty function name, the VM resolves and invokes that function on the current
+      context object.
+    - If the delegate has no function name and the `DelegateProperty` links to a source delegate, the VM logs an
+      unbound-delegate warning, skips the call's argument expressions without invoking any function, and leaves the call's
+      result at its zero/default value.
+    - Otherwise (no function name and no source-delegate link), the VM resolves and invokes the declared fallback function
+      name on the current context object.
 
 - **Recommended `ParityMode::Off` implementation (`crates/ow-vm/src/interp/delegate.rs:183`):**
   - Remove the `if bound(vm, &value).is_some()` `NotRead` guard at `delegate.rs:182-188` so `local_delegate` returns
-    `Ok(value)` in `ParityMode::Off`. `call()` then dispatches a bound local delegate through the exact same
-    `match bound(vm, &held)` arm already used for instance delegate properties (resolving `name` on `object`'s class in
-    `object`'s current state and invoking it on `Some(object)`).
+    `Ok(value)` in `ParityMode::Off`. `call()` then dispatches a bound local delegate through the exact same bound-delegate
+    path already used for instance delegate properties (resolving the delegate's function name on the bound object's class
+    in its current state and invoking it on that object).
   - Keep `ParityMode::Reference` returning `Ok(Value::None)` (reproducing the C++ reference interpreter).
   - Additional edge details worth aligning when touching `delegate.rs`:
-    1. If `object` is pending-kill/destroyed, clear the stored local or instance delegate slot to unbound and fall through.
-    2. If `Object == None` and `FunctionName` is non-empty, dispatch `FunctionName` on `ctx` rather than falling back to
-       the declared fallback function.
+    1. If the bound object is pending-kill/destroyed, clear the stored local or instance delegate slot to unbound and fall
+       through.
+    2. If the bound object is `None` and the delegate's function name is non-empty, dispatch that function name on the
+       current context object rather than falling back to the declared fallback function.
 
 ---
 

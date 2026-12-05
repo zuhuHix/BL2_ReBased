@@ -62,17 +62,20 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-gameplay-balance-skills-and-vm-gaps from main 67c36a1af):** AI-assisted (Antigravity).
-NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md closes all 13 remaining unread native `NotYet::not_read` stops (plus
-confirms load-free residency at `default_physics.rs:105` and covers shared `WeaponTypeAttributeValueResolver` at
-`manufacturer.rs:37`) across 11 Rust files (`ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, `ow-vm`)
-on `origin/main` `67c36a1af`: (1) `ManufacturerAttributeValueResolver` (`WillowInventory.GetManufacturer()` pure virtual
-on abstract base, `DefinitionData.ManufacturerDefinition` on `WillowWeapon`/`WillowItem`) and
-`WeaponTypeAttributeValueResolver` (`WillowWeapon` cast) both evaluate `ValueIfNotMatched` on non-matching contexts, and
-`PlayerSkillAttributeValueResolver` hashes `AssociatedSkill == None` into `PlayerSkillTree.SkillDefinitionToIndex` ->
-miss -> `0.0` (reading `PlayerSkillTreeSkillData.Grade`); (2) UVHM item stage cap adds `min(OverpowerLevelModifier, 10)`
-only when `GetMaxExpLevel == 80` and returns `cap` directly with zero Overpower bonus for partial pack subsets,
-`GetExpPointsRequiredForLevel` evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData`
-with `WorldInfo` (shifting/clamping only when cached level-1 `> 0`), and `WillowRegionDefinition.GetRegionGameStage`
+NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md analyzes the 13 listed `NotYet::not_read` stops (plus confirms load-free
+residency at `default_physics.rs:105` and covers shared `WeaponTypeAttributeValueResolver` at `manufacturer.rs:37`)
+across 11 Rust files (`ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, `ow-vm`) on `origin/main`
+`67c36a1af`; analysis is complete for these 13 listed stops, while the runtime refusals remain present on `main` until
+implementer PRs land and other unread stops outside this list (e.g. `crates/ow-balance/src/playthrough.rs:58`) remain
+open: (1) `ManufacturerAttributeValueResolver` (`WillowInventory.GetManufacturer()` pure virtual on abstract base,
+`DefinitionData.ManufacturerDefinition` on `WillowWeapon`/`WillowItem`) and `WeaponTypeAttributeValueResolver`
+(`WillowWeapon` check) both evaluate `ValueIfNotMatched` once before matching and return that saved value on misses or
+non-matching contexts, and `PlayerSkillAttributeValueResolver` hashes `AssociatedSkill == None` into
+`PlayerSkillTree.SkillDefinitionToIndex` -> miss -> `0.0` (reading `PlayerSkillTreeSkillData.Grade`); (2) UVHM item
+stage cap adds `min(OverpowerLevelModifier, 10)` only when `GetMaxExpLevel == 80` and returns the cap directly with zero
+Overpower bonus for partial pack subsets, `GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when
+cold or dirty before evaluating the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData`
+against `WorldInfo` (shifting/clamping only when cached level-1 `> 0`), and `WillowRegionDefinition.GetRegionGameStage`
 reads `DownloadableExpansionDefinition.RegionBalanceData` (clamped against `GlobalsDefinition.RegionBalanceData.Num() - 1`);
 (3) `default_physics.rs:105` is load-free (`LayerAbsent("ow-defs")`), 5-class `WillowPawn.GetDefaultPhysics` census gives
 `ObjectArchetype.Physics` (or `PHYS_Falling`) for `WillowPawn`/`WillowPlayerPawn` and shared AI logic for
@@ -82,10 +85,10 @@ reads `DownloadableExpansionDefinition.RegionBalanceData` (clamped against `Glob
 (`WillowPawn.GetAttributeStartingValuesFromCharacterClass` walking `AttributeCategory.Attributes`); (4)
 `WillowPendingLevelPlayerController` is the sole `WillowPlayerController` subclass (pure script, zero
 `GetCurrentPlaythrough` overrides) and `SkillEffectManager.DeactivateAllSkillsForInstigator` calls `Skill.Deactivate()`
-in a live-index `ActiveSkills` loop; (5) string-to-float calls `MSVCR100.DLL::_wtof` (returns `0.0` on C99 hex-float
-strings) and opcode 42 `DelegateFunction` runs one unified dispatch path for local and instance delegates (clearing
-pending-kill slots in place). No code changed in this branch, so no measured number on `main` moved. UNVERIFIED in
-game. Decision `2026-12-05-118`.
+in a live-index traversal over `ActiveSkills`; (5) string-to-float calls `MSVCR100.DLL::_wtof` (returns `0.0` on C99
+hex-float strings) and opcode 42 `DelegateFunction` runs one unified dispatch path for local and instance delegates
+(clearing pending-kill slots in place). No code changed in this branch, so no measured number on `main` moved. UNVERIFIED
+in game. Decision `2026-12-05-118`.
 
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the

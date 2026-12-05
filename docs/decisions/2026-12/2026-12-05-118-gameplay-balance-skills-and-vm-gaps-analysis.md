@@ -1,21 +1,27 @@
 ## 2026-12-05: Gameplay, balance, skills, and VM native gaps analysis
 
 AI-assisted (Antigravity). Clean-room native analysis (decision `2026-12-05-118`, lane
-`ANALYST-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS`) closing all 13 remaining unread native `NotYet::not_read` stops (plus
-confirming load-free residency at `default_physics.rs:105` and documenting the shared `WeaponTypeAttributeValueResolver`
-caller of `manufacturer.rs:37`) across `ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, and `ow-vm` on
-`origin/main` (`67c36a1af`), documented in
-[NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](../../verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md).
+`ANALYST-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS`) documenting native and script behavior for the 13 listed
+`NotYet::not_read` stops (plus confirming load-free residency at `default_physics.rs:105` and documenting the shared
+`WeaponTypeAttributeValueResolver` caller of `manufacturer.rs:37`) across `ow-attr`, `ow-balance`, `ow-combat`,
+`ow-mission`, `ow-skills`, and `ow-vm` on `origin/main` (`67c36a1af`), recorded in
+[NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](../../verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md). This
+branch is docs-only: analysis is complete for the 13 listed stops, while the corresponding runtime `NotYet::not_read`
+refusals remain present on `main` until follow-up implementer PRs land, and other unread stops outside this list (such
+as `crates/ow-balance/src/playthrough.rs:58`) remain open.
 
 ### Summary of findings (all UNVERIFIED in the running game)
 
 1. **`ow-attr` value resolvers (`manufacturer.rs:37`, shared by `weapon_type.rs:31`; `player_skill.rs:34`):**
-   - `ManufacturerAttributeValueResolver` evaluates `ValueIfNotMatched` first, casts context to `WillowInventory`, and calls
-     virtual `GetManufacturer()` (`WillowInventory` base is pure virtual -> fatal error returning null; `WillowWeapon` and
-     `WillowItem` return `DefinitionData.ManufacturerDefinition`). Non-`WillowInventory` contexts, null manufacturers, and
-     misses all return `ValueIfNotMatched`. `WeaponTypeAttributeValueResolver` likewise evaluates `ValueIfNotMatched` first,
-     casts context to `WillowWeapon`, reads `DefinitionData.WeaponTypeDefinition.WeaponType`, and returns
-     `ValueIfNotMatched` on non-`WillowWeapon` contexts, null type definitions, or misses.
+   - `ManufacturerAttributeValueResolver` evaluates `ValueIfNotMatched` first (and saves that fallback result), checks
+     whether the context is a `WillowInventory`, and invokes virtual `GetManufacturer()` (the abstract base triggers a
+     pure-virtual fatal error and yields no manufacturer; `WillowWeapon` and `WillowItem` return
+     `DefinitionData.ManufacturerDefinition`). Non-`WillowInventory` contexts, null manufacturers, and misses all return
+     the saved `ValueIfNotMatched` value. `WeaponTypeAttributeValueResolver` likewise evaluates `ValueIfNotMatched` first,
+     checks whether the context is a `WillowWeapon`, reads `DefinitionData.WeaponTypeDefinition.WeaponType`, and returns
+     the saved `ValueIfNotMatched` value on non-`WillowWeapon` contexts, null type definitions, or misses. Recommended
+     `ParityMode::Off` behavior evaluates `ValueIfNotMatched` once before matching and returns that saved value on a miss
+     so RNG draw counts match when fallback data is randomized.
    - `PlayerSkillAttributeValueResolver` casts context to `WillowPlayerController`, calls
      `PlayerSkillTree.GetSkillState(AssociatedSkill, out State)`, and returns `(float)State.SkillGrade` (from
      `PlayerSkillTreeSkillData.Grade`) or `0.0`. `GetSkillState` hashes `AssociatedSkill` straight into
@@ -24,10 +30,12 @@ caller of `manufacturer.rs:37`) across `ow-attr`, `ow-balance`, `ow-combat`, `ow
    - UVHM item stage cap calls `cap = GetMaxExpLevel(local_pc)` (`clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)`).
      Only when `cap == 80` (all three level-cap packs) does it add `min(OverpowerLevelModifier, 10)` (when non-negative);
      every partial pack subset (`50`, `58`, `61`, `69`, `72`) returns `cap` directly with zero Overpower bonus.
-   - `WillowPlayerController.GetExpPointsRequiredForLevel(level)` writes `(float)level` to global slot `0` and evaluates the
-     entire `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` through standard
-     `EvaluateInitializationData(data, WorldInfo, None)`, truncating to `int` and subtracting cached level-1 (clamping `< 0`
-     to `0`) only when cached level-1 `> 0`.
+   - `WillowPlayerController.GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when cold or dirty
+     (writing `1.0` to global slot `0` and evaluating the full `GlobalsDefinition.ExpPointsRequiredForLevel` initialization
+     data against `WorldInfo`), then writes the requested level to global slot `0`, evaluates the full initialization data
+     against `WorldInfo`, truncates toward zero to a 32-bit signed integer, and subtracts cached level-1 (clamping `< 0`
+     to `0`) only when cached level-1 is greater than `0`. (Cold level-1 re-evaluation and full dirty-flag triggers remain
+     open/`UNVERIFIED`.)
    - `WillowRegionDefinition.GetRegionGameStage` (outside UVHM) clamps the 0-based playthrough index against
      `GlobalsDefinition.RegionBalanceData.Num() - 1`, then reads `region.DlcExpansion.RegionBalanceData` (identical
      `Array<PlayThroughData>` layout) when `DlcExpansion != None`, bounds-checks the chosen table, and scans
@@ -44,8 +52,8 @@ caller of `manufacturer.rs:37`) across `ow-attr`, `ow-balance`, `ow-combat`, `ow
      on live actors when `bCollideActors` changed, runs `FindTouchingActors` on `false -> true` (`LayerAbsent("spatial collision")`
      when headless), fires `CollisionChanged()`, and sets `bNetDirty = true`.
    - `AttributeStartingValuesNew` is pure UnrealScript (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`): each
-     `WillowCharacterClassDefinition.AttributeCategory` holds `{ Category: string, Attributes: array<AttributeBaseValueData> }`,
-     walked per class in parent-first order right after `AttributeStartingValues` (ignoring `Category`).
+     `WillowCharacterClassDefinition.AttributeCategory` holds a `Category` string (ignored at runtime) and an `Attributes`
+     array of `AttributeBaseValueData`, walked per class in parent-first order right after `AttributeStartingValues`.
 4. **`ow-mission` (`side_missions.rs:138`) and `ow-skills` (`manager.rs:126`):**
    - Complete 9-UPK census shows `WillowPendingLevelPlayerController` is the sole subclass of `WillowPlayerController`; it
      is pure UnrealScript with zero overrides of `GetCurrentPlaythrough`, so removing the `class != base` `NotRead` is safe.
@@ -56,12 +64,13 @@ caller of `manufacturer.rs:37`) across `ow-attr`, `ow-balance`, `ow-combat`, `ow
    - String-to-float calls `MSVCR100.DLL::_wtof` (VS2010 CRT), which does not parse C99 hex floats or `inf`/`nan`:
      a zero-x-prefixed hex-float string parses `"0"` and returns `0.0`. `ParityMode::Off` should parse decimal prefixes
      only (no `NotRead`); `ParityMode::Reference` can implement IEEE-754 hex float parsing or reclassify to `NotPorted`.
-   - Opcode 42 (`DelegateFunction`) locates the `FScriptDelegate` in `Stack.Locals` (`bIsLocal != 0`) or on `this`
-     (`bIsLocal == 0`) and then executes one identical dispatch path: bound non-pending-kill object calls `FunctionName` on
-     `Object` (class + current state); pending-kill object logs, clears the slot in place, and falls through; unbound object
-     calls `FunctionName` on `this` when non-empty, else skips args (if source-delegate linked) or calls `FallbackName` on
-     `this`. `ParityMode::Off` can drop `delegate.rs:183`'s `NotRead` and dispatch bound local delegates identically to
-     instance delegates.
+   - Opcode 42 (`DelegateFunction`) selects either the active frame's local delegate slot or the context object's instance
+     delegate slot and then follows one unified dispatch behavior: a bound live object invokes the stored function name on
+     that object in its class and current state; a pending-kill bound object logs a warning, clears the stored slot in
+     place, and falls through; an unbound delegate invokes its stored function name on the context object when non-empty,
+     else logs a warning and skips arguments (when linked to a source delegate) or invokes the declared fallback function
+     on the context object. `ParityMode::Off` can drop `delegate.rs:183`'s `NotRead` and dispatch bound local delegates
+     identically to instance delegates.
 
 ### Verification
 
