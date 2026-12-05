@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use ow_attr::AttributeSystem;
-use ow_core::{Missing, ObjectPath, ParityMode};
+use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{FuncId, ObjRef, PropAddr};
@@ -13,7 +13,7 @@ use ow_object::value::Value;
 use ow_vm::api::{FunctionDecl, Vm};
 use ow_vm::error::VmError;
 
-use super::{GET_SM_COMPONENT, RECORD_SM_COMPONENT, register_sm_component};
+use super::{GET_SM_COMPONENT, register_sm_component};
 
 /// A VM with `Core.Object`, a `Test.GearboxPawn` (its `SMComponent`, an object) and a `Test.SpecialMoveComponent`, the
 /// native declared on the pawn class under its key, and the bindings of `mode`.
@@ -30,7 +30,9 @@ fn vm(mode: ParityMode) -> (Vm, FuncId) {
     let f = vm
         .declare_function(FunctionDecl::native(path, GET_SM_COMPONENT).with_owner(pawn).with_params(vec![ret]))
         .unwrap();
+    vm.audit_native_shadows();
     register_sm_component(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty());
     (vm, f)
 }
 
@@ -45,10 +47,11 @@ fn set_component(vm: &mut Vm, pawn: ObjRef, component: Option<ObjRef>) {
     vm.space.write(pawn, PropAddr::scalar(p), Value::Object(component)).unwrap();
 }
 
-/// The pawn's own component is answered, the same on every call; None is None; a component that is not the pawn's
-/// own (a shared template sub-object) is `NotYet { NotRead }` naming the open question.
+/// `SMComponent` is returned verbatim: `None` -> `None`, pawn's own component -> that component, and a component
+/// whose outer is another object (e.g. a class default / archetype) -> that component too without raising `NotRead`
+/// (NATIVE_MAYA_SKILL_TREE_GAPS.md §4.1).
 #[test]
-fn get_sm_component_reads_the_pawn_s_own_component() {
+fn get_sm_component_reads_the_pawn_s_component_unconditionally() {
     let (mut vm, f) = vm(ParityMode::Off);
     let pawn = make(&mut vm, "Test.GearboxPawn", "Maya", None);
     let call = |vm: &mut Vm, pawn: ObjRef| -> Result<Value, VmError> { Ok(vm.call(f, Some(pawn), vec![])?.ret) };
@@ -61,14 +64,11 @@ fn get_sm_component_reads_the_pawn_s_own_component() {
     let shared = make(&mut vm, "Test.SpecialMoveComponent", "SpecialMoveComponent0", Some(template));
     let other = make(&mut vm, "Test.GearboxPawn", "Other", None);
     set_component(&mut vm, other, Some(shared));
-    match call(&mut vm, other).unwrap_err() {
-        VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert_eq!(n.record, RECORD_SM_COMPONENT);
-            assert!(n.what.contains("open question 1"), "{n}");
-        }
-        e => panic!("expected NotYet, got {e}"),
-    }
+    assert_eq!(
+        call(&mut vm, other).unwrap(),
+        Value::Object(Some(shared)),
+        "foreign-outer component returned verbatim"
+    );
 }
 
 /// Reference: the C++ has no stand-in, so the native stays unbound (R3).

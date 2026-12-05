@@ -15,7 +15,7 @@ use ow_core::{Missing, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
-use ow_object::ids::{ClassId, ObjRef, StructId};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
@@ -75,12 +75,99 @@ fn spec(name: &'static str) -> Spec {
     )
 }
 
+/// Two sequences on the same provider: `Main` (enabled on spawn) and `DisabledSeq` (disabled on spawn), each
+/// reacting to `OnActionSkillActivated` / `OnActionSkillDeactivated` with a distinct behavior tag.
+fn spec_with_disabled(name: &'static str) -> Spec {
+    Spec::new(
+        name,
+        vec![
+            Seq {
+                name: "Main",
+                enabled_on_spawn: Some(true),
+                events: vec![
+                    Ev {
+                        vars: (0, 2),
+                        ..ev("OnActionSkillActivated", (0, 1))
+                    },
+                    Ev {
+                        vars: (2, 1),
+                        ..ev("OnActionSkillDeactivated", (1, 1))
+                    },
+                ],
+                behaviors: vec![beh("B", "Behavior_ToySame", (0, 0))],
+                links: vec![(0, -1, 0.0), (0, -1, 0.0)],
+                variables: vec![
+                    ("Who", "BVAR_Object"),
+                    ("Whom", "BVAR_Object"),
+                    ("Ended", "BVAR_Object"),
+                ],
+                vlinks: vec![
+                    VLink("Pawn", "BVARLINK_Output", 0, (0, 1)),
+                    VLink("Target", "BVARLINK_Output", 1, (1, 1)),
+                    VLink("Pawn", "BVARLINK_Output", 0, (2, 1)),
+                ],
+                linked: vec![0, 1, 2],
+                ..Seq::default()
+            },
+            Seq {
+                name: "DisabledSeq",
+                enabled_on_spawn: Some(false),
+                events: vec![Ev {
+                    vars: (0, 0),
+                    ..ev("OnActionSkillActivated", (0, 1))
+                }],
+                behaviors: vec![beh("BDisabled", "Behavior_ToySame", (0, 0))],
+                links: vec![(0, -1, 0.0)],
+                ..Seq::default()
+            },
+            Seq {
+                name: "SecondEnabled",
+                enabled_on_spawn: Some(true),
+                events: vec![Ev {
+                    vars: (0, 0),
+                    ..ev("OnActionSkillActivated", (0, 1))
+                }],
+                behaviors: vec![beh("BEnabled2", "Behavior_ToySame", (0, 0))],
+                links: vec![(0, -1, 0.0)],
+                ..Seq::default()
+            },
+        ],
+        vec![],
+    )
+}
+
+/// One sequence on a second provider using a distinct behavior tag so tests can tell which provider fired.
+fn spec_second(name: &'static str) -> Spec {
+    Spec::new(
+        name,
+        vec![Seq {
+            name: "Main",
+            enabled_on_spawn: Some(true),
+            events: vec![
+                Ev {
+                    vars: (0, 0),
+                    ..ev("OnActionSkillActivated", (0, 1))
+                },
+                Ev {
+                    vars: (0, 0),
+                    ..ev("OnActionSkillDeactivated", (1, 1))
+                },
+            ],
+            behaviors: vec![beh("BSecond", "Behavior_ToySame", (0, 0))],
+            links: vec![(0, -1, 0.0), (0, -1, 0.0)],
+            ..Seq::default()
+        }],
+        vec![],
+    )
+}
+
 struct Toy {
     vm: Vm,
     dir: PathBuf,
     handle: StructId,
     bare: ClassId,
-    /// What the toy behavior saw: `<event> consumer=<name>`.
+    action_skill_class: ClassId,
+    /// What the toy behaviors saw: `<event> consumer=<name>` (or `other:...`).
     seen: Rc<RefCell<Vec<String>>>,
 }
 
@@ -90,8 +177,28 @@ impl Drop for Toy {
     }
 }
 
-fn declare(vm: &mut Vm, path: &str, params: Vec<(&str, PropKind)>, result: Option<PropKind>) {
+fn declare_static(vm: &mut Vm, path: &str, params: Vec<(&str, PropKind)>, result: Option<PropKind>) {
     let mut d = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path).with_static(true);
+    d.params = params
+        .into_iter()
+        .map(|(n, k)| {
+            PropertyDecl::new(vm.space.names.intern(n), k).with_flags(PropertyDecl::PARAM)
+        })
+        .collect();
+    d.result = result.map(|k| {
+        PropertyDecl::new(vm.space.names.intern("ReturnValue"), k).with_flags(PropertyDecl::RETURN)
+    });
+    vm.declare_function(d).expect("declared");
+}
+
+fn declare_method(
+    vm: &mut Vm,
+    owner: ClassId,
+    path: &str,
+    params: Vec<(&str, PropKind)>,
+    result: Option<PropKind>,
+) {
+    let mut d = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path).with_owner(owner);
     d.params = params
         .into_iter()
         .map(|(n, k)| {
@@ -120,7 +227,8 @@ fn toy_with(mode: ParityMode, before: &[&dyn NativePack], after: &[&dyn NativePa
     let _ = std::fs::remove_dir_all(&dir);
     let files = install(&[
         ("TestSkillBpd", provider_package(&spec(PROVIDER))),
-        ("TestSecondBpd", provider_package(&spec(SECOND))),
+        ("TestSecondBpd", provider_package(&spec_second(SECOND))),
+        ("TestMixedBpd", provider_package(&spec_with_disabled("ToyMixedProvider"))),
     ]);
     let borrowed: Vec<(&str, &[u8])> = files
         .iter()
@@ -141,33 +249,55 @@ fn toy_with(mode: ParityMode, before: &[&dyn NativePack], after: &[&dyn NativePa
         .classes
         .define_struct("ToySkill.BehaviorConsumerHandle", None, vec![pid])
         .unwrap();
+    let object = vm.find_class("Core.Object").unwrap();
     let bare = vm
         .space
         .classes
-        .define("ToySkill.ToyBare", None, vec![])
+        .define("ToySkill.ToyBare", Some(object), vec![])
+        .unwrap();
+    let bpd_prop = PropertyDecl::new(
+        vm.space.names.intern("BehaviorProviderDefinition"),
+        PropKind::Object { class: object },
+    );
+    let action_skill_class = vm
+        .space
+        .classes
+        .define("WillowGame.ActionSkill", Some(object), vec![bpd_prop])
         .unwrap();
     let h = || PropKind::Struct(handle);
-    let o = || PropKind::Object { class: bare };
-    declare(
+    let o = || PropKind::Object { class: object };
+    declare_static(
         &mut vm,
         REGISTER_CONSUMER,
         vec![("Consumer", o())],
         Some(h()),
     );
-    declare(
+    declare_static(
         &mut vm,
         INITIALIZE_PROVIDER,
         vec![("Handle", h()), ("Provider", o())],
         None,
     );
-    declare(
+    let mut unreg = FunctionDecl::native(
+        ObjectPath::parse(kernel::FORCE_UNREGISTER).unwrap(),
+        kernel::FORCE_UNREGISTER,
+    )
+    .with_static(true);
+    unreg.params = vec![
+        PropertyDecl::new(vm.space.names.intern("Handle"), h())
+            .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT),
+    ];
+    vm.declare_function(unreg).expect("declared");
+    declare_method(
         &mut vm,
+        action_skill_class,
         ACTIVATED,
         vec![("Handle", h()), ("Pawn", o()), ("Target", o())],
         None,
     );
-    declare(
+    declare_method(
         &mut vm,
+        action_skill_class,
         DEACTIVATED,
         vec![("Handle", h()), ("Pawn", o())],
         None,
@@ -177,7 +307,7 @@ fn toy_with(mode: ParityMode, before: &[&dyn NativePack], after: &[&dyn NativePa
     registry::register(
         &mut vm,
         "WillowGame.Behavior_ToySame",
-        Handler::run(move |vm, p, _id, event| {
+        Handler::run(move |vm, p, id, event| {
             let consumer = match p.consumer() {
                 Some(c) => vm
                     .space
@@ -187,12 +317,20 @@ fn toy_with(mode: ParityMode, before: &[&dyn NativePack], after: &[&dyn NativePa
                     .unwrap_or_default(),
                 None => "none".to_string(),
             };
-            log.borrow_mut()
-                .push(format!("{event} consumer={consumer}"));
+            let seq = p.sequence_name(id);
+            let prov = p.path();
+            if prov == SECOND || seq != "Main" {
+                log.borrow_mut()
+                    .push(format!("{event} consumer={consumer} prov={prov} seq={seq}"));
+            } else {
+                log.borrow_mut()
+                    .push(format!("{event} consumer={consumer}"));
+            }
             Ok(Vec::new())
         }),
     )
     .unwrap();
+    vm.audit_native_shadows();
     for p in before {
         p.register(&mut vm).unwrap();
     }
@@ -200,19 +338,46 @@ fn toy_with(mode: ParityMode, before: &[&dyn NativePack], after: &[&dyn NativePa
     for p in after {
         p.register(&mut vm).unwrap();
     }
+    if before.is_empty() && after.is_empty() {
+        assert!(vm.native_shadows().is_empty(), "{:?}", vm.native_shadows());
+    }
     Toy {
         vm,
         dir,
         handle,
         bare,
+        action_skill_class,
         seen,
     }
 }
 
 impl Toy {
-    fn call(&mut self, path: &str, args: Vec<Value>) -> Result<Value, VmError> {
+    fn call_static(&mut self, path: &str, args: Vec<Value>) -> Result<Value, VmError> {
         let f = self.vm.find_function(path)?;
         Ok(self.vm.call(f, None, args)?.ret)
+    }
+
+    fn call_on(&mut self, receiver: ObjRef, path: &str, args: Vec<Value>) -> Result<Value, VmError> {
+        let f = self.vm.find_function(path)?;
+        Ok(self.vm.call(f, Some(receiver), args)?.ret)
+    }
+
+    fn action_skill(&mut self, name: &str, provider: Option<ObjRef>) -> ObjRef {
+        let obj = self
+            .vm
+            .space
+            .alloc(self.action_skill_class, name, None, Origin::Runtime)
+            .unwrap();
+        let p = self
+            .vm
+            .space
+            .prop(self.action_skill_class, "BehaviorProviderDefinition")
+            .unwrap();
+        self.vm
+            .space
+            .write(obj, PropAddr::scalar(p), Value::Object(provider))
+            .unwrap();
+        obj
     }
 
     fn handle(&self, pid: i32) -> Value {
@@ -226,30 +391,34 @@ impl Toy {
             .unwrap()
     }
 
-    fn definition(&mut self, file: &str, path: &str) -> Value {
+    fn definition(&mut self, file: &str, path: &str) -> ObjRef {
         let name = ow_core::PackageName::parse(file).unwrap();
         let (_, store) = self.vm.defs.code_mut();
         let id = store.load(&name).unwrap();
         let index = store.get(id).find_export(path).unwrap().expect("export");
-        let o = self
-            .vm
+        self.vm
             .defs
             .load_export(&mut self.vm.space, id, index, PropertyPrefix::Ordinary)
-            .unwrap();
-        Value::Object(Some(o))
+            .unwrap()
     }
 
     /// A kernel consumer `name` with the providers of `files` (file, provider path) initialized, in order.
-    fn consumer(&mut self, name: &str, files: &[(&str, &str)]) -> (Value, ObjRef) {
-        let skill = self.object(name);
-        let h = self
-            .call(REGISTER_CONSUMER, vec![Value::Object(Some(skill))])
-            .unwrap();
+    /// Returns `(handle, skill_receiver, loaded_provider_defs)` where `skill_receiver.BehaviorProviderDefinition`
+    /// is set to the first provider (or `None` if `files` is empty).
+    fn consumer(&mut self, name: &str, files: &[(&str, &str)]) -> (Value, ObjRef, Vec<ObjRef>) {
+        let mut defs = Vec::new();
         for (file, path) in files {
-            let p = self.definition(file, path);
-            self.call(INITIALIZE_PROVIDER, vec![h.clone(), p]).unwrap();
+            defs.push(self.definition(file, path));
         }
-        (h, skill)
+        let skill = self.action_skill(name, defs.first().copied());
+        let h = self
+            .call_static(REGISTER_CONSUMER, vec![Value::Object(Some(skill))])
+            .unwrap();
+        for &def in &defs {
+            self.call_static(INITIALIZE_PROVIDER, vec![h.clone(), Value::Object(Some(def))])
+                .unwrap();
+        }
+        (h, skill, defs)
     }
 
     fn seen(&self) -> Vec<String> {
@@ -277,9 +446,10 @@ fn not_yet(r: Result<Value, VmError>) -> (Missing, String) {
 #[test]
 fn the_events_reach_the_consumer_s_provider_with_their_parameters_in_order_in_off() {
     let mut t = toy(ParityMode::Off);
-    let (h, _) = t.consumer("Skill_0", &[("TestSkillBpd", PROVIDER)]);
+    let (h, skill, _) = t.consumer("Skill_0", &[("TestSkillBpd", PROVIDER)]);
     let (pawn, target) = (t.object("Maya"), t.object("Target"));
-    let r = t.call(
+    let r = t.call_on(
+        skill,
         ACTIVATED,
         vec![
             h.clone(),
@@ -294,12 +464,13 @@ fn the_events_reach_the_consumer_s_provider_with_their_parameters_in_order_in_of
         [Some(pawn), Some(target), None],
         "pawn, then target"
     );
-    t.call(DEACTIVATED, vec![h.clone(), Value::Object(Some(pawn))])
+    t.call_on(skill, DEACTIVATED, vec![h.clone(), Value::Object(Some(pawn))])
         .unwrap();
     assert_eq!(t.seen(), ["OnActionSkillDeactivated consumer=Skill_0"]);
     assert_eq!(t.live(&h)[2], Some(pawn), "the pawn alone");
     // A None target is passed on as None.
-    t.call(
+    t.call_on(
+        skill,
         ACTIVATED,
         vec![h.clone(), Value::Object(Some(pawn)), Value::Object(None)],
     )
@@ -309,47 +480,118 @@ fn the_events_reach_the_consumer_s_provider_with_their_parameters_in_order_in_of
 }
 
 #[test]
-fn a_handle_nobody_owns_fires_nothing_in_off() {
+fn a_handle_nobody_owns_or_released_fires_nothing_in_off() {
     let mut t = toy(ParityMode::Off);
-    let (_h, _) = t.consumer("Skill_0", &[("TestSkillBpd", PROVIDER)]);
+    let (h_live, skill, _) = t.consumer("Skill_0", &[("TestSkillBpd", PROVIDER)]);
     let pawn = t.object("Maya");
     for pid in [kernel::INVALID_PID, 7] {
         let h = t.handle(pid);
-        let r = t.call(
+        let r = t.call_on(
+            skill,
             ACTIVATED,
             vec![h.clone(), Value::Object(Some(pawn)), Value::Object(None)],
         );
         assert_eq!(r.unwrap(), Value::None, "PID {pid}");
-        let r = t.call(DEACTIVATED, vec![h, Value::Object(Some(pawn))]);
+        let r = t.call_on(skill, DEACTIVATED, vec![h, Value::Object(Some(pawn))]);
         assert_eq!(r.unwrap(), Value::None, "PID {pid}");
     }
+    // Released handle (ForceUnregisterBehaviorConsumer) is also a silent no-op.
+    t.call_static(kernel::FORCE_UNREGISTER, vec![h_live.clone()]).unwrap();
+    assert_eq!(
+        t.call_on(
+            skill,
+            ACTIVATED,
+            vec![h_live.clone(), Value::Object(Some(pawn)), Value::Object(None)],
+        )
+        .unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        t.call_on(skill, DEACTIVATED, vec![h_live, Value::Object(Some(pawn))])
+            .unwrap(),
+        Value::None
+    );
     assert!(t.seen().is_empty());
 }
 
 #[test]
-fn what_section_nine_leaves_open_is_not_yet_in_off() {
+fn zero_providers_none_bpd_and_multi_provider_filtering_in_off() {
     let mut t = toy(ParityMode::Off);
     let pawn = Value::Object(Some(t.object("Maya")));
-    // A kernel consumer with no provider, and one with two.
-    let (none, _) = t.consumer("Skill_0", &[]);
-    let (two, _) = t.consumer(
-        "Skill_1",
+    let target = Value::Object(Some(t.object("Target")));
+    // 1. Consumer with 0 providers -> silent no-op.
+    let (h_none, skill_none, _) = t.consumer("Skill_Zero", &[]);
+    assert_eq!(
+        t.call_on(skill_none, ACTIVATED, vec![h_none.clone(), pawn.clone(), target.clone()])
+            .unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        t.call_on(skill_none, DEACTIVATED, vec![h_none, pawn.clone()])
+            .unwrap(),
+        Value::None
+    );
+    assert!(t.seen().is_empty());
+
+    // 2. ActionSkill.BehaviorProviderDefinition == None -> silent no-op even on a consumer with providers.
+    let (h_has, _skill_has, _) = t.consumer("Skill_Has", &[("TestSkillBpd", PROVIDER)]);
+    let skill_no_bpd = t.action_skill("Skill_NoBpd", None);
+    assert_eq!(
+        t.call_on(skill_no_bpd, ACTIVATED, vec![h_has.clone(), pawn.clone(), target.clone()])
+            .unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        t.call_on(skill_no_bpd, DEACTIVATED, vec![h_has, pawn.clone()])
+            .unwrap(),
+        Value::None
+    );
+    assert!(t.seen().is_empty());
+
+    // 3. Consumer with 2 providers (ProviderA matching, ProviderB unrelated): ONLY ProviderA fires!
+    let (h_two, skill_a, _) = t.consumer(
+        "Skill_Two",
         &[("TestSkillBpd", PROVIDER), ("TestSecondBpd", SECOND)],
     );
-    for (h, n) in [(none, 0), (two, 2)] {
-        let (missing, text) = not_yet(t.call(
-            ACTIVATED,
-            vec![h.clone(), pawn.clone(), Value::Object(None)],
-        ));
-        assert_eq!(missing, Missing::NotRead);
-        assert!(text.contains(&format!("with {n} providers")), "{text}");
-        let (missing, _) = not_yet(t.call(DEACTIVATED, vec![h, pawn.clone()]));
-        assert_eq!(missing, Missing::NotRead);
-    }
-    // A handle another crate gave out.
+    assert_eq!(
+        t.call_on(skill_a, ACTIVATED, vec![h_two.clone(), pawn.clone(), target.clone()])
+            .unwrap(),
+        Value::None
+    );
+    assert_eq!(t.seen(), ["OnActionSkillActivated consumer=Skill_Two"]);
+    assert_eq!(
+        t.call_on(skill_a, DEACTIVATED, vec![h_two, pawn.clone()])
+            .unwrap(),
+        Value::None
+    );
+    assert_eq!(t.seen(), ["OnActionSkillDeactivated consumer=Skill_Two"]);
+
+    // 4. Consumer with 3 sequences under matching provider (Main enabled, DisabledSeq disabled, SecondEnabled enabled):
+    //    only the enabled sequences fire, in registration order (and unrelated ProviderB is skipped).
+    let (h_mix, skill_mix, _) = t.consumer(
+        "Skill_Mix",
+        &[
+            ("TestMixedBpd", "ToyMixedProvider"),
+            ("TestSecondBpd", SECOND),
+        ],
+    );
+    assert_eq!(
+        t.call_on(skill_mix, ACTIVATED, vec![h_mix, pawn.clone(), target])
+            .unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        t.seen(),
+        [
+            "OnActionSkillActivated consumer=Skill_Mix",
+            "OnActionSkillActivated consumer=Skill_Mix prov=ToyMixedProvider seq=SecondEnabled",
+        ]
+    );
+
+    // 5. Owner::Crate handle still returns typed NotRead.
     kernel::claim(&mut t.vm, 40, "ow-toy").unwrap();
-    let h = t.handle(40);
-    let (missing, text) = not_yet(t.call(DEACTIVATED, vec![h, pawn]));
+    let h_crate = t.handle(40);
+    let (missing, text) = not_yet(t.call_on(skill_a, DEACTIVATED, vec![h_crate, pawn]));
     assert_eq!(missing, Missing::NotRead);
     assert!(text.contains("ow-toy"), "{text}");
     assert!(t.seen().is_empty(), "nothing fired");
@@ -358,6 +600,7 @@ fn what_section_nine_leaves_open_is_not_yet_in_off() {
 #[test]
 fn reference_leaves_both_unbound() {
     let mut t = toy(ParityMode::Reference);
+    let skill = t.action_skill("Skill_Ref", None);
     let pawn = Value::Object(Some(t.object("Maya")));
     for (path, args) in [
         (
@@ -366,7 +609,7 @@ fn reference_leaves_both_unbound() {
         ),
         (DEACTIVATED, vec![t.handle(0), pawn]),
     ] {
-        match t.call(path, args) {
+        match t.call_on(skill, path, args) {
             Err(VmError::UnboundNative(key)) => {
                 assert!(key.contains(path.rsplit('.').next().unwrap()), "{key}")
             }
@@ -400,9 +643,10 @@ fn registering_the_kernel_or_combat_pack_before_and_after_keeps_delivery_in_off(
         ),
     ] {
         let mut t = toy_with(ParityMode::Off, &before, &after);
-        let (h, _) = t.consumer("Skill_0", &[("TestSkillBpd", PROVIDER)]);
+        let (h, skill, _) = t.consumer("Skill_0", &[("TestSkillBpd", PROVIDER)]);
         let (pawn, target) = (t.object("Maya"), t.object("Target"));
-        t.call(
+        t.call_on(
+            skill,
             ACTIVATED,
             vec![
                 h.clone(),
@@ -417,7 +661,7 @@ fn registering_the_kernel_or_combat_pack_before_and_after_keeps_delivery_in_off(
             "{name}"
         );
         assert_eq!(t.live(&h), [Some(pawn), Some(target), None], "{name}");
-        t.call(DEACTIVATED, vec![h.clone(), Value::Object(Some(pawn))])
+        t.call_on(skill, DEACTIVATED, vec![h.clone(), Value::Object(Some(pawn))])
             .unwrap();
         assert_eq!(
             t.seen(),

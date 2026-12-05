@@ -12,7 +12,7 @@ use ow_core::Missing;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
-use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
 use ow_vm::api::WorldHooks;
 
 use super::*;
@@ -26,7 +26,18 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 /// manager's class (a field the tree class cannot be assigned to). `ToyHolder`'s `Target` names `ToyClass`, a player
 /// class definition that stays an unloaded store handle when the holder is loaded.
 fn package(odd_tree: bool, no_path: bool, tree_of_manager: bool) -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "StrProperty"]);
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "ObjectProperty",
+        "StrProperty",
+        "ByteProperty",
+        "BoolProperty",
+        "IntProperty",
+        "FloatProperty",
+        "NameProperty",
+        "DelegateProperty",
+    ]);
     let object = t.class("Object", 0);
     let tree = t.class("PlayerSkillTree", object);
     let class_def = t.class("PlayerClassDefinition", object);
@@ -43,11 +54,67 @@ fn package(odd_tree: bool, no_path: bool, tree_of_manager: bool) -> Vec<u8> {
         t.prop("Object", controller, "PlayerSkillTree", 0, tree);
     }
     t.prop("Object", controller, "PlayerClass", 0, class_def);
+    t.prop("Byte", controller, "Role", 0, 0);
+    t.prop("Bool", controller, "bPendingDelete", 0, 0);
+    t.prop("Delegate", controller, "__OnSkillTreeReset__Delegate", 0, 0);
     let spec = FunctionSpec::new(NATIVE, "InitPlayerSkillTree");
     t.function(controller, "InitPlayerSkillTree", &[], None, &[], &spec, |_| None);
+    let reset_spec = FunctionSpec::new(NATIVE, "ResetSkillTree");
+    t.function(
+        controller,
+        "ResetSkillTree",
+        &[
+            Param { kind: "Bool".into(), name: "bIgnoreProficiencies".into(), flags: 0, type_ref: 0 },
+            Param { kind: "Bool".into(), name: "bIsCharacterLoad".into(), flags: 0, type_ref: 0 },
+        ],
+        Some(("Int", 0)),
+        &[],
+        &reset_spec,
+        |_| None,
+    );
+    let on_reset_spec = FunctionSpec::new(NATIVE, "OnResetCallback");
+    t.function(
+        controller,
+        "OnResetCallback",
+        &[Param { kind: "Int".into(), name: "Refund".into(), flags: 0, type_ref: 0 }],
+        None,
+        &[],
+        &on_reset_spec,
+        |_| None,
+    );
+    let upd_spec = FunctionSpec::new(NATIVE, "UpdateSkillsAfterTreeReset");
+    t.function(controller, "UpdateSkillsAfterTreeReset", &[], None, &[], &upd_spec, |_| None);
+    let cli_spec = FunctionSpec::new(NATIVE, "ClientResetSkillTree");
+    t.function(
+        controller,
+        "ClientResetSkillTree",
+        &[Param { kind: "Bool".into(), name: "bIgnoreProficiencies".into(), flags: 0, type_ref: 0 }],
+        None,
+        &[],
+        &cli_spec,
+        |_| None,
+    );
+    let stream_spec = FunctionSpec::new(NATIVE, "RunStreamingDataEvent");
+    t.function(
+        controller,
+        "RunStreamingDataEvent",
+        &[
+            Param { kind: "Name".into(), name: "EventName".into(), flags: 0, type_ref: 0 },
+            Param { kind: "Object".into(), name: "EventInstigator".into(), flags: 0, type_ref: object },
+            Param { kind: "Object".into(), name: "OtherEventParticipantObject".into(), flags: 0, type_ref: object },
+            Param { kind: "Int".into(), name: "IntParam".into(), flags: 0, type_ref: 0 },
+            Param { kind: "Float".into(), name: "FloatParam".into(), flags: 0, type_ref: 0 },
+        ],
+        None,
+        &[],
+        &stream_spec,
+        |_| None,
+    );
     // COLD-CLASS-AUDIT: subclasses no fixture call warms.
     t.class("ToyColdController", controller);
     t.class("ToyColdClassDefinition", class_def);
+    // Non-controller listener class (e.g. SkillTreeGFxObject) for P2/ResetSkillTree preflight tests.
+    t.class("ToyNonControllerListener", object);
     let globals = t.class("WillowGlobals", object);
     t.prop("Object", globals, "ThePlayerPawnDataManager", 0, manager);
     let holder = t.class("Holder", object);
@@ -115,7 +182,9 @@ fn fx_all(mode: ParityMode, odd_tree: bool, with_globals: bool, no_path: bool, t
     vm.set_world_hooks(Rc::new(RefCell::new(hooks))).unwrap();
     let class = vm.find_class("WillowGame.WillowPlayerController").unwrap();
     let controller = ow_vm::interp::instantiate_from_defaults(&mut vm, class).unwrap();
+    vm.audit_native_shadows();
     Pack.register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty());
     Fx { vm, dir, controller, globals }
 }
 
@@ -228,26 +297,20 @@ fn no_request_without_a_dot_a_manager_or_a_player_class() {
     assert!(x.tree().is_some() && x.requests().is_empty(), "no player class: no request");
 }
 
-/// P2: an existing tree is the named `NotYet` before any write (no object made, no request).
+/// P2 (NATIVE_MAYA_SKILL_TREE_GAPS.md §2.1 & §2.5): an existing tree skips allocation, globals/player-class reads,
+/// and streaming requests, and resets the existing tree in place via `ResetSkillTree(false, false)`.
 #[test]
-fn an_existing_tree_is_refused_before_any_write() {
+fn an_existing_tree_resets_without_allocating_or_queuing() {
     let mut x = fx();
     x.ready("A.B");
     let old = x.make(TREE_CLASS);
     let c = x.controller;
     x.set(c, "PlayerSkillTree", Value::Object(Some(old)));
     let before = x.objects();
-    let VmError::NotYet(n) = x.call().unwrap_err() else { panic!("a NotYet") };
-    assert_eq!(n.missing, Missing::NotRead);
-    assert_eq!(n.what, EXISTING_TREE, "the note's exact text");
-    assert_eq!(
-        n.what,
-        "InitPlayerSkillTree: the reset of an existing skill tree (NATIVE_SKILLS.md section 3.1 is not ported)"
-    );
-    assert!(!n.what.contains(PARTIAL_WRITES));
-    assert_eq!(x.tree(), Some(old));
-    assert_eq!(x.objects(), before, "no object made");
-    assert!(x.requests().is_empty());
+    x.call().unwrap();
+    assert_eq!(x.tree(), Some(old), "existing tree kept");
+    assert_eq!(x.objects(), before, "no new tree allocated");
+    assert!(x.requests().is_empty(), "no streaming request queued");
 }
 
 /// P4: a world without globals answers its own `NotYet` (layer absent), unchanged, before any write.
@@ -285,16 +348,23 @@ fn a_not_yet_after_a_write_is_marked_once() {
     assert!(matches!(other, VmError::Script { .. }));
 }
 
-/// Reference binds nothing (architecture R3).
+/// Reference binds neither `InitPlayerSkillTree` nor `ResetSkillTree` (architecture R3).
 #[test]
 fn reference_binds_nothing() {
     let mut x = fx_with(ParityMode::Reference, false, true);
-    let id = x.vm.find_function(PATH).unwrap();
-    let f = x.vm.function(id).unwrap();
-    let key = f.native_key.clone().unwrap();
-    assert!(!x.vm.has_native(&key));
-    let o = fx();
-    assert!(o.vm.has_native(&key));
+    for path in [PATH, RESET_PATH] {
+        let id = x.vm.find_function(path).unwrap();
+        let f = x.vm.function(id).unwrap();
+        let key = f.native_key.clone().unwrap();
+        assert!(!x.vm.has_native(&key), "{path} must stay unbound in Reference");
+    }
+    let mut o = fx();
+    for path in [PATH, RESET_PATH] {
+        let id = o.vm.find_function(path).unwrap();
+        let f = o.vm.function(id).unwrap();
+        let key = f.native_key.clone().unwrap();
+        assert!(o.vm.has_native(&key), "{path} must be bound in Off");
+    }
 }
 
 /// P5b is read only for a request (the note at 094415f3): a player class whose class declares no `SkillTreePath` is
@@ -399,10 +469,9 @@ fn no_globals_comes_out_before_the_player_class_is_read() {
     assert_eq!(n.what, "the toy world's globals", "the world's NotYet, unchanged");
 }
 
-/// COLD-CLASS-AUDIT (lane COLD-CLASS-AUDIT-SKILLS): `InitPlayerSkillTree` on a controller whose class has a layout but
-/// no loaded code (the fixture warms its classes through `find_class`): the existing-tree refusal loads no class code,
-/// and leaves #518's counters and the name table unchanged. That refusal returns before `PlayerClass` is read, so the
-/// cold player class set here is not reached (review r1 of #690, item 2): the test covers the controller only.
+/// COLD-CLASS-AUDIT (lane COLD-CLASS-AUDIT-SKILLS): `InitPlayerSkillTree` on a cold controller whose existing tree
+/// has a non-controller listener refuses write-free in preflight without loading any class code, leaving all five
+/// #518 counters unchanged.
 #[test]
 fn a_cold_controller_loads_no_code() {
     let mut x = fx();
@@ -421,10 +490,335 @@ fn a_cold_controller_loads_no_code() {
     x.set(controller, "PlayerClass", Value::Object(Some(class)));
     let old = x.make(TREE_CLASS);
     x.set(controller, "PlayerSkillTree", Value::Object(Some(old)));
+    let gfx = x.make("WillowGame.ToyNonControllerListener");
+    install_listeners(&mut x.vm).unwrap().borrow_mut().register(old, gfx);
     let marks = |vm: &Vm| (vm.class_code_loads(), vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.space.names.len());
     let before = marks(&x.vm);
     let f = x.vm.find_function(PATH).unwrap();
     let r = x.vm.call(f, Some(controller), Vec::new());
-    assert!(matches!(&r, Err(VmError::NotYet(n)) if n.what == EXISTING_TREE), "{r:?}");
+    assert!(
+        matches!(&r, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("non-WillowPlayerController")),
+        "{r:?}"
+    );
     assert_eq!(marks(&x.vm), before, "no code load, write, draw, store load or name");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cluster 2 tests (NATIVE_MAYA_SKILL_TREE_GAPS.md §§2, 6.2)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Helper: binds a native callback onto an already-declared package method on `WillowPlayerController`.
+fn attach_hook(
+    vm: &mut Vm,
+    path: &str,
+    body: impl Fn(&mut NativeCall<'_>) -> Result<Value, VmError> + 'static,
+) {
+    ow_combat::hit::bind(vm, path, Rc::new(body)).unwrap();
+}
+
+/// Builds a small initialized `SkillTree` with one root action skill (max 1), one child branch skill (max 5), and
+/// one proficiency skill (max 5), and stores it on `tree_obj` in `Trees`.
+fn seed_initialized_tree(vm: &mut Vm, tree_obj: ObjRef) -> (ObjRef, ObjRef, ObjRef) {
+    let mut t_fx = crate::skills::fixture::Fx::new();
+    let ts = t_fx.tree_classes();
+    let action = t_fx.skill("Pkg.Action", "Act", "SKILL_TYPE_Action", 1);
+    let child = t_fx.skill("Pkg.Child", "Ch", "SKILL_TYPE_Passive", 5);
+    let prof = t_fx.skill("Pkg.Prof", "Pr", "SKILL_TYPE_Proficiency", 5);
+    let tree_def = t_fx.obj("WillowGame.SkillTreeDefinition", "Pkg.Tree");
+    let root = t_fx.obj("WillowGame.SkillTreeBranchDefinition", "Pkg.Root");
+    let br = t_fx.obj("WillowGame.SkillTreeBranchDefinition", "Pkg.Br");
+    t_fx.set(tree_def, "Root", Value::Object(Some(root)));
+    let r_tiers = t_fx.array(vec![t_fx.tier(&ts, &[action], 1)]);
+    t_fx.set(root, "Tiers", r_tiers);
+    let kids = t_fx.objects(&[br]);
+    t_fx.set(root, "Children", kids);
+    let b_tiers = t_fx.array(vec![t_fx.tier(&ts, &[child], 5)]);
+    t_fx.set(br, "Tiers", b_tiers);
+    let mut cx = t_fx.cx();
+    let def = crate::tree::read_tree(&mut cx, tree_def).unwrap();
+    let mut st = crate::tree::SkillTree::initialize(&mut cx, def, Some(&[prof])).unwrap();
+    assert!(st.upgrade(&mut cx, action).unwrap());
+    assert!(st.upgrade(&mut cx, child).unwrap());
+    assert!(st.upgrade(&mut cx, child).unwrap());
+    assert!(st.upgrade(&mut cx, prof).unwrap());
+    assert_eq!(st.points_spent().unwrap(), 3);
+    install(vm).unwrap().borrow_mut().put(tree_obj, st);
+    (action, child, prof)
+}
+
+#[test]
+fn p2_and_reset_skill_tree_notify_listeners_and_respect_role_and_character_load() {
+    let mut x = fx();
+    let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let log_del = log.clone();
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.OnResetCallback",
+        move |c| {
+            let who = c.this.unwrap();
+            let refund = match c.arg(0)? { Value::Int(v) => *v, _ => -1 };
+            log_del.borrow_mut().push(format!("delegate:{who:?}:{refund}"));
+            Ok(Value::None)
+        },
+    );
+    let log_upd = log.clone();
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.UpdateSkillsAfterTreeReset",
+        move |c| {
+            let who = c.this.unwrap();
+            log_upd.borrow_mut().push(format!("update:{who:?}"));
+            Ok(Value::None)
+        },
+    );
+    let log_cli = log.clone();
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.ClientResetSkillTree",
+        move |c| {
+            let b = match c.arg(0)? { Value::Bool(v) => *v, _ => false };
+            log_cli.borrow_mut().push(format!("client:{b}"));
+            Ok(Value::None)
+        },
+    );
+
+    let c1 = x.controller;
+    let c2 = x.make(CONTROLLER_CLASS);
+    let tree_obj = x.make(TREE_CLASS);
+    x.set(c1, "PlayerSkillTree", Value::Object(Some(tree_obj)));
+    x.set(c1, "Role", Value::Byte(ROLE_AUTHORITY));
+    let del_fn = x.vm.space.names.intern("OnResetCallback");
+    x.set(
+        c1,
+        "__OnSkillTreeReset__Delegate",
+        Value::Delegate(Some(DelegateValue { object: Some(c1), function: del_fn })),
+    );
+    // Register c1 twice (deduplicated) and c2 once; c2 has pending-kill target so its delegate is skipped.
+    let dead_target = x.make(CONTROLLER_CLASS);
+    x.set(dead_target, "bPendingDelete", Value::Bool(true));
+    x.set(
+        c2,
+        "__OnSkillTreeReset__Delegate",
+        Value::Delegate(Some(DelegateValue { object: Some(dead_target), function: del_fn })),
+    );
+    {
+        let svc = install_listeners(&mut x.vm).unwrap();
+        let mut guard = svc.borrow_mut();
+        guard.register(tree_obj, c1);
+        guard.register(tree_obj, c1);
+        guard.register(tree_obj, c2);
+    }
+
+    // 1. P2 via InitPlayerSkillTree() with Role == 3: resets tree (bIgnoreProficiencies=false), notifies c1 then c2,
+    //    calls ClientResetSkillTree(false), queues nothing, allocates nothing.
+    let (_action, _child, prof) = seed_initialized_tree(&mut x.vm, tree_obj);
+    let before_objs = x.objects();
+    x.call().unwrap();
+    assert_eq!(x.objects(), before_objs);
+    assert!(x.requests().is_empty());
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            format!("delegate:{c1:?}:3"),
+            format!("update:{c1:?}"),
+            format!("update:{c2:?}"),
+            "client:false".to_string(),
+        ]
+    );
+    {
+        let trees = install(&mut x.vm).unwrap();
+        let st = trees.borrow();
+        let tree = st.get(tree_obj).unwrap();
+        assert_eq!(tree.points_spent().unwrap(), 0);
+        assert_eq!(tree.unlocked(0, 0), Some(true));
+        assert_eq!(tree.unlocked(1, 0), Some(false));
+        assert_eq!(
+            tree.skills().iter().find(|s| s.definition == prof).unwrap().grade,
+            0,
+            "bIgnoreProficiencies=false clears proficiencies"
+        );
+    }
+
+    // 2. Standalone ResetSkillTree(true, true): preserves proficiency grades, returns refund, suppresses ClientResetSkillTree.
+    log.borrow_mut().clear();
+    install_listeners(&mut x.vm).unwrap().borrow_mut().unregister(tree_obj, c2);
+    let (_action, _child, prof2) = seed_initialized_tree(&mut x.vm, tree_obj);
+    let reset_fn = x.vm.find_function(RESET_PATH).unwrap();
+    let res = x
+        .vm
+        .call(reset_fn, Some(c1), vec![Value::Bool(true), Value::Bool(true)])
+        .unwrap();
+    assert_eq!(res.ret, Value::Int(3));
+    assert_eq!(
+        *log.borrow(),
+        vec![format!("delegate:{c1:?}:3"), format!("update:{c1:?}")],
+        "bIsCharacterLoad=true suppresses ClientResetSkillTree"
+    );
+    {
+        let trees = install(&mut x.vm).unwrap();
+        let st = trees.borrow();
+        let tree = st.get(tree_obj).unwrap();
+        assert_eq!(
+            tree.skills().iter().find(|s| s.definition == prof2).unwrap().grade,
+            1,
+            "bIgnoreProficiencies=true preserves proficiencies"
+        );
+    }
+
+    // 3. Role < 3 suppresses ClientResetSkillTree even when bIsCharacterLoad == false.
+    log.borrow_mut().clear();
+    x.set(c1, "Role", Value::Byte(1));
+    seed_initialized_tree(&mut x.vm, tree_obj);
+    let res = x
+        .vm
+        .call(reset_fn, Some(c1), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap();
+    assert_eq!(res.ret, Value::Int(3));
+    assert_eq!(
+        *log.borrow(),
+        vec![format!("delegate:{c1:?}:3"), format!("update:{c1:?}")],
+        "Role < 3 never calls ClientResetSkillTree"
+    );
+
+    // 4. PlayerSkillTree == None returns 0 and still dispatches ClientResetSkillTree when Role == 3.
+    log.borrow_mut().clear();
+    x.set(c1, "Role", Value::Byte(ROLE_AUTHORITY));
+    x.set(c1, "PlayerSkillTree", Value::Object(None));
+    let res = x
+        .vm
+        .call(reset_fn, Some(c1), vec![Value::Bool(true), Value::Bool(false)])
+        .unwrap();
+    assert_eq!(res.ret, Value::Int(0));
+    assert_eq!(*log.borrow(), vec!["client:true".to_string()]);
+}
+
+#[test]
+fn reset_skill_tree_non_controller_listener_refuses_write_free_and_mid_reset_is_partial_writes() {
+    let mut x = fx();
+    let c = x.controller;
+    let tree_obj = x.make(TREE_CLASS);
+    x.set(c, "PlayerSkillTree", Value::Object(Some(tree_obj)));
+    seed_initialized_tree(&mut x.vm, tree_obj);
+    let gfx = x.make("WillowGame.ToyNonControllerListener");
+    install_listeners(&mut x.vm).unwrap().borrow_mut().register(tree_obj, gfx);
+
+    // 1. Preflight refusal: tree grades remain untouched (3 points spent).
+    let reset_fn = x.vm.find_function(RESET_PATH).unwrap();
+    let err = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("non-WillowPlayerController"), "{n}");
+            assert!(!n.what.contains(PARTIAL_WRITES), "preflight is write-free: {n}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        install(&mut x.vm).unwrap().borrow().get(tree_obj).unwrap().points_spent().unwrap(),
+        3,
+        "grades unchanged on preflight refusal"
+    );
+
+    // 2. Mid-reset registration of a non-controller listener: live re-check raises NotRead with PARTIAL_WRITES!
+    {
+        let svc = install_listeners(&mut x.vm).unwrap();
+        let mut g = svc.borrow_mut();
+        g.unregister(tree_obj, gfx);
+        g.register(tree_obj, c);
+    }
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.UpdateSkillsAfterTreeReset",
+        move |call| {
+            install_listeners(call.vm)?.borrow_mut().register(tree_obj, gfx);
+            Ok(Value::None)
+        },
+    );
+    let err2 = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap_err();
+    match err2 {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains(PARTIAL_WRITES), "mid-reset refusal must mark partial writes: {n}");
+            assert!(n.what.contains("non-WillowPlayerController"), "{n}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn pending_skill_tree_load_delivery_runs_streaming_data_event_and_initializes_tree() {
+    let mut x = fx();
+    x.ready("GD_Siren_Skills.SkillTree");
+    // Step 1: InitPlayerSkillTree allocates tree and queues PendingSkillTreeLoads.
+    x.call().unwrap();
+    let tree_obj = x.tree().expect("allocated tree");
+    assert_eq!(x.requests().len(), 1);
+
+    // Step 2: Synthetic RunStreamingDataEvent mimicking WillowGame.WillowPlayerController.RunStreamingDataEvent:
+    //   Initialize(SkillTreeDef) -> RegisterListener(Self) -> SetTimer(0.0001, false, 'NotifyReadyToLoadPendingSavegame').
+    let timers: Rc<RefCell<Vec<(f32, bool, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let timers_cb = timers.clone();
+    let seen_event: Rc<RefCell<Option<(String, Option<ObjRef>, Option<ObjRef>, i32, f32)>>> =
+        Rc::new(RefCell::new(None));
+    let seen_cb = seen_event.clone();
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.RunStreamingDataEvent",
+        move |c| {
+            let me = c.this.unwrap();
+            let ev = match c.arg(0)? {
+                Value::Name(n) => c.vm.space.names.text(*n).into_owned(),
+                other => panic!("expected Name, got {other:?}"),
+            };
+            let inst = match c.arg(1)? { Value::Object(o) => *o, _ => None };
+            let other = match c.arg(2)? { Value::Object(o) => *o, _ => None };
+            let ip = match c.arg(3)? { Value::Int(v) => *v, _ => -1 };
+            let fp = match c.arg(4)? { Value::Float(v) => *v, _ => -1.0 };
+            *seen_cb.borrow_mut() = Some((ev.clone(), inst, other, ip, fp));
+            if ev == EVENT {
+                let cls = c.vm.space.heap.get(me)?.class;
+                let p = c.vm.space.prop(cls, "PlayerSkillTree").unwrap();
+                let Value::Object(Some(pst)) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() else {
+                    panic!("no PlayerSkillTree");
+                };
+                // Initialize empty tree (mimicking PlayerSkillTree.Initialize(def)) and register controller as listener.
+                let mut cx = EvalCx::new(&mut *c.vm);
+                let st = crate::tree::SkillTree::initialize(&mut cx, crate::tree::TreeDef::empty(), Some(&[])).unwrap();
+                install(c.vm)?.borrow_mut().put(pst, st);
+                install_listeners(c.vm)?.borrow_mut().register(pst, me);
+                timers_cb.borrow_mut().push((0.0001, false, "NotifyReadyToLoadPendingSavegame".into()));
+            }
+            Ok(Value::None)
+        },
+    );
+
+    let fake_def = x.make("WillowGame.Object");
+    let count = deliver_pending_skill_tree_loads(&mut x.vm, |_vm, req| {
+        assert_eq!(req.path, "GD_Siren_Skills.SkillTree");
+        Ok(Some(fake_def))
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    assert!(x.requests().is_empty(), "FIFO queue drained");
+    assert_eq!(
+        *seen_event.borrow(),
+        Some((EVENT.into(), None, Some(fake_def), 0, 0.0))
+    );
+    assert!(install(&mut x.vm).unwrap().borrow().get(tree_obj).is_some(), "tree initialized");
+    assert_eq!(
+        install_listeners(&mut x.vm).unwrap().borrow().snapshot(tree_obj),
+        vec![x.controller],
+        "controller registered as listener"
+    );
+    assert_eq!(
+        *timers.borrow(),
+        vec![(0.0001, false, "NotifyReadyToLoadPendingSavegame".to_string())]
+    );
 }

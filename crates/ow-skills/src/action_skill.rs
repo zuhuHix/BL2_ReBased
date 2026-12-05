@@ -799,18 +799,11 @@ pub const GET_SM_COMPONENT: &str = "GearboxPawn.GetSMComponent()";
 /// The record of the special-move component native.
 pub const RECORD_SM_COMPONENT: &str = "NATIVE_SPECIAL_MOVE_COMPONENT.md";
 
-/// `GearboxPawn.GetSMComponent()`, coded from NATIVE_SPECIAL_MOVE_COMPONENT.md alone (UNVERIFIED in the running game):
-/// the pawn's `SMComponent` as it is, nothing created, checked or registered; None when the field is None.
-///
-/// The game's pawn is expected to hold its own instance of the component: a default sub-object, copied per actor at
-/// spawn. The note's open question 1 is answered by stock UE3 component instancing, not by this game (UNVERIFIED
-/// here; the note's bl-sdk check settles it). Since decision 2026-11-19-44 the world's spawn makes that copy in Off
-/// (`ow_world::actors::instance_components`), outered to the new actor, so a spawned pawn's component is answered.
-/// A pawn whose component's outer is not the pawn is still `NotYet { NotRead }`. That is the class default's or an
-/// archetype's shared sub-object, held by a pawn the spawn did not instance (one made from class defaults by a
-/// caller that does not instance them). Answering that shared object would let a `Play` on one pawn write the
-/// template. A class that declares no `SMComponent`, or one
-/// holding a non-object, is a typed error.
+/// `GearboxPawn.GetSMComponent()`, coded from NATIVE_SPECIAL_MOVE_COMPONENT.md and NATIVE_MAYA_SKILL_TREE_GAPS.md
+/// §4.1 (UNVERIFIED in the running game): a single direct read of `GearboxPawn.SMComponent`, with no outer check,
+/// no subobject-instancing check, no component allocation/registration, and no destroyed check. Whatever object
+/// reference (or `None`) is stored in `SMComponent` is returned verbatim. A class that declares no `SMComponent`, or
+/// one holding a non-object, is a typed script error; an unloaded receiver is `NotYet { NotRead }`.
 ///
 /// Reference: unbound. The C++ has no stand-in, so the VM's stub policy answers, as before (R3).
 fn register_sm_component(vm: &mut Vm) -> Result<(), VmError> {
@@ -820,30 +813,36 @@ fn register_sm_component(vm: &mut Vm) -> Result<(), VmError> {
     vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))
 }
 
+const RECORD_MAYA_GAPS: &str = "docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md";
+
 fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = this(c, GET_SM_COMPONENT)?;
+    if c.vm.defs.is_unloaded(&c.vm.space, pawn) {
+        return Err(NotYet::not_read(
+            "GearboxPawn.GetSMComponent on an unloaded pawn",
+            RECORD_MAYA_GAPS,
+        )
+        .into());
+    }
     let class = c.vm.space.heap.get(pawn)?.class;
     let prop = c
         .vm
         .space
         .prop(class, "SMComponent")
         .ok_or_else(|| script_error(GET_SM_COMPONENT, "the pawn's class declares no SMComponent"))?;
+    match c.vm.space.classes.decl(prop) {
+        Some(d) if matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
+        _ => {
+            return Err(script_error(
+                GET_SM_COMPONENT,
+                "SMComponent is not declared as an object property",
+            ));
+        }
+    }
     let value = c.vm.space.read(pawn, ow_object::ids::PropAddr::scalar(prop))?.clone();
     match value {
-        Value::Object(None) => Ok(Value::Object(None)),
-        Value::Object(Some(component)) => {
-            if c.vm.space.heap.get(component)?.outer != Some(pawn) {
-                return Err(NotYet::not_read(
-                    "GearboxPawn.GetSMComponent on a pawn whose SMComponent is not its own instance (a shared class \
-                     default or archetype sub-object): the pawn was not made by a spawn that instances its \
-                     components (NATIVE_SPECIAL_MOVE_COMPONENT.md open question 1, answered by stock UE3 component \
-                     instancing, decision 2026-11-19-44)",
-                    RECORD_SM_COMPONENT,
-                )
-                .into());
-            }
-            Ok(Value::Object(Some(component)))
-        }
+        Value::Object(component) => Ok(Value::Object(component)),
+        Value::None => Ok(Value::Object(None)),
         other => Err(script_error(
             GET_SM_COMPONENT,
             format!("SMComponent holds {}, not an object", other.kind_name()),
@@ -852,25 +851,25 @@ fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The `ActionSkill` event natives (NATIVE_ACTION_SKILL.md section 9), Off only
+// The `ActionSkill` event natives (NATIVE_ACTION_SKILL.md section 9; NATIVE_MAYA_SKILL_TREE_GAPS.md §4.2), Off only
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The `ActionSkill` event natives this module binds in Off (lane FIX-PHASELOCK-CAST part B, decision 2026-11-19-12),
-/// with how many object parameters follow the consumer handle.
+/// The `ActionSkill` event natives this module binds in Off (lane FIX-PHASELOCK-CAST part B, decision 2026-11-19-12;
+/// multi-provider filtering per NATIVE_MAYA_SKILL_TREE_GAPS.md §4.2), with how many object parameters follow the
+/// consumer handle.
 pub const EVENT_PATHS: [(&str, usize); 2] = [
     ("WillowGame.ActionSkill.OnActionSkillActivated", 2),
     ("WillowGame.ActionSkill.OnActionSkillDeactivated", 1),
 ];
 
-/// Section 9: each native builds a behavior event named after the function, attaches its object parameters in order,
-/// and delivers it to the action skill's provider for the consumer handle through the kernel; it returns nothing.
-/// The rule as bound here (all UNVERIFIED):
-/// - the event fires on the one provider the kernel registered for the handle's process, every link followed (no
-///   filter), the parameters as the event's positional payload (the kernel's payload rule, NATIVE_MARCUS_USE_CHAIN.md
-///   "Event payload to named variable");
-/// - a handle nobody owns (-1 among them): nothing fires (NATIVE_BEHAVIOR_CONTEXT.md, "kernel entry points given -1");
-/// - `NotYet { NotRead }`: a kernel process with no provider or several (which ones the delivery reaches is not read),
-///   and a handle another crate gave out (how such a consumer receives the event is not read).
+/// Section 9 & NATIVE_MAYA_SKILL_TREE_GAPS.md §4.2 (UNVERIFIED): reads `self.BehaviorProviderDefinition` on the
+/// resident `ActionSkill` receiver, builds the positional object payload, and delivers the event through the kernel
+/// to every provider binding on the consumer handle whose provider definition matches `BehaviorProviderDefinition`
+/// by object identity, in registration order (no link filter).
+/// - a handle nobody owns (`None` or `Owner::Released`, including `-1`), `BehaviorProviderDefinition == None`, or
+///   zero matching provider bindings: silent no-op (`Value::None`);
+/// - `NotYet { NotRead }`: an unloaded `ActionSkill` receiver, a handle another crate gave out (`Owner::Crate`), or
+///   a re-entrant lent-out matching provider.
 ///
 /// Reference: unbound. The C++ has no stand-in, so the VM's stub policy answers, as before.
 fn register_events(vm: &mut Vm) -> Result<(), VmError> {
@@ -895,41 +894,71 @@ fn fire_action_skill_event(
     objects: usize,
 ) -> Result<Value, VmError> {
     use ow_behavior::kernel::natives::{
-        Owner, consumer_pid, owner_of, provider_paths, with_provider,
+        Owner, consumer_pid, fire_provider_event_for_definition, owner_of,
     };
     let event = path.rsplit('.').next().unwrap_or(path);
+    let skill = this(c, path)?;
+    if c.vm.defs.is_unloaded(&c.vm.space, skill) {
+        return Err(NotYet::not_read(
+            format!("{event} on an unloaded ActionSkill receiver"),
+            RECORD_MAYA_GAPS,
+        )
+        .into());
+    }
+    let class = c.vm.space.heap.get(skill)?.class;
+    let bpd_prop = c
+        .vm
+        .space
+        .prop(class, "BehaviorProviderDefinition")
+        .ok_or_else(|| {
+            script_error(
+                path,
+                "the ActionSkill receiver's class declares no BehaviorProviderDefinition",
+            )
+        })?;
+    match c.vm.space.classes.decl(bpd_prop) {
+        Some(d) if matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
+        _ => {
+            return Err(script_error(
+                path,
+                "BehaviorProviderDefinition is not declared as an object property",
+            ));
+        }
+    }
+    let provider_def = match c
+        .vm
+        .space
+        .read(skill, ow_object::ids::PropAddr::scalar(bpd_prop))?
+    {
+        Value::Object(o) => *o,
+        Value::None => None,
+        other => {
+            return Err(script_error(
+                path,
+                format!(
+                    "BehaviorProviderDefinition holds {}, not an object",
+                    other.kind_name()
+                ),
+            ));
+        }
+    };
     let pid = consumer_pid(c.vm, c.arg(0)?)
         .ok_or_else(|| script_error(path, "the first argument is no BehaviorConsumerHandle"))?;
     let payload = (1..=objects)
         .map(|i| arg_obj(c, i))
         .collect::<Result<Vec<_>, _>>()?;
     match owner_of(c.vm, pid)? {
-        None => Ok(Value::None),
+        None | Some(Owner::Released) => Ok(Value::None),
         Some(Owner::Crate(name)) => Err(NotYet::not_read(
             format!("{event} on a consumer handle {name} gave out (how that consumer receives it)"),
             RECORD,
         )
         .into()),
         Some(Owner::Kernel) => {
-            let paths = provider_paths(c.vm, pid)?.unwrap_or_default();
-            let [provider] = paths.as_slice() else {
-                return Err(NotYet::not_read(
-                    format!(
-                        "{event} on a consumer with {} providers (which of them the delivery reaches)",
-                        paths.len()
-                    ),
-                    RECORD,
-                )
-                .into());
+            let Some(def) = provider_def else {
+                return Ok(Value::None);
             };
-            with_provider(c.vm, pid, provider, |vm, p| {
-                p.fire_event(vm, event, &Default::default(), -1, &payload)
-            })?
-            .transpose()
-            .map_err(|e: BehaviorError| match e {
-                BehaviorError::Vm(v) => v,
-                other => script_error(path, other.to_string()),
-            })?;
+            fire_provider_event_for_definition(c.vm, pid, def, event, -1, &payload)?;
             Ok(Value::None)
         }
         Some(_) => Err(NotYet::not_read(

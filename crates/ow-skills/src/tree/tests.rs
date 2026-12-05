@@ -18,6 +18,7 @@ use crate::skills::fixture::Fx;
 
 struct T {
     fx: Fx,
+    ts: crate::skills::fixture::TreeStructs,
     tree: ObjRef,
     action: ObjRef,
     a: [ObjRef; 4],
@@ -60,6 +61,7 @@ fn build() -> T {
     fx.set(branch_b, "Tiers", tiers);
     T {
         fx,
+        ts,
         tree,
         action,
         a,
@@ -213,7 +215,7 @@ fn reset_refunds_before_minus_after_and_restores_default_grades() {
 }
 
 #[test]
-fn tier_points_count_only_the_cells_and_branch_points_every_skill() {
+fn tier_and_branch_points_and_max_points_apply_the_layout_cell_cap() {
     let mut t = build();
     let mut tree = initialized(&mut t);
     for (i, s) in t.b.iter().enumerate() {
@@ -226,14 +228,14 @@ fn tier_points_count_only_the_cells_and_branch_points_every_skill() {
         "three cells without a layout"
     );
     let branch = tree.branch_state(t.branch_b).unwrap().unwrap();
-    assert_eq!(branch.points, 1 + 2 + 3 + 4);
-    assert_eq!(branch.max_points, 20);
+    assert_eq!(branch.points, 1 + 2 + 3, "branch points sum layout-capped tiers");
+    assert_eq!(branch.max_points, 15, "branch max points sum layout-capped tiers (3 * 5)");
     assert!(!branch.unlocked);
     assert_eq!(tree.tier_state(t.branch_a, 7).unwrap(), None);
     let state = tree.skill_state(&mut t.fx.cx(), t.b[3]).unwrap().unwrap();
     assert_eq!(
         (state.branch, state.tier, state.grade, state.unlocked),
-        (2, 0, 4, false)
+        (Some(2), 0, 4, false)
     );
 }
 
@@ -257,20 +259,25 @@ fn has_trained_a_skill_of_type_needs_a_grade_and_an_unlocked_tier() {
 }
 
 #[test]
-fn a_proficiency_outside_every_tier_is_not_yet() {
+fn a_proficiency_outside_every_tier_is_always_unlocked_and_skips_branch_points() {
     let mut t = build();
     let p = t.fx.skill("Pkg.Prof", "p", "SKILL_TYPE_Proficiency", 5);
     let mut cx = t.fx.cx();
     let def = read_tree(&mut cx, t.tree).unwrap();
     let mut tree = SkillTree::initialize(&mut cx, def, Some(&[p])).unwrap();
-    assert!(matches!(
-        tree.upgrade(&mut t.fx.cx(), p),
-        Err(SkillError::NotYet(_))
-    ));
-    assert!(matches!(
-        tree.skill_state(&mut t.fx.cx(), p),
-        Err(SkillError::NotYet(_))
-    ));
+    assert!(!tree.has_trained_of_type(SkillType::Proficiency).unwrap());
+    assert!(tree.upgrade(&mut t.fx.cx(), p).unwrap(), "proficiency is always unlocked");
+    assert!(tree.has_trained_of_type(SkillType::Proficiency).unwrap());
+    assert_eq!(
+        tree.skill_state(&mut t.fx.cx(), p).unwrap(),
+        Some(SkillStateData {
+            definition: p,
+            branch: None,
+            tier: 0,
+            grade: 1,
+            unlocked: true,
+        })
+    );
     assert!(
         tree.set_grade(&mut t.fx.cx(), p, 2).unwrap(),
         "the load path sets it"
@@ -285,6 +292,12 @@ fn a_proficiency_outside_every_tier_is_not_yet() {
         tree.grade(&mut t.fx.cx(), p).unwrap(),
         Some(2),
         "kept when ignoring proficiencies"
+    );
+    assert_eq!(tree.reset(false).unwrap(), 0);
+    assert_eq!(
+        tree.grade(&mut t.fx.cx(), p).unwrap(),
+        Some(0),
+        "cleared when not ignoring proficiencies"
     );
 }
 
@@ -365,13 +378,29 @@ fn declare(
     params: Vec<PropKind>,
     result: Option<PropKind>,
 ) -> ow_object::ids::FuncId {
+    declare_with_flags(
+        vm,
+        path,
+        params.into_iter().map(|k| (k, PropertyDecl::PARAM)).collect(),
+        result,
+    )
+}
+
+fn declare_with_flags(
+    vm: &mut Vm,
+    path: &str,
+    params: Vec<(PropKind, u64)>,
+    result: Option<PropKind>,
+) -> ow_object::ids::FuncId {
     let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
     let leaf = path.rsplit('.').next().unwrap();
     let key = format!("PlayerSkillTree.{leaf}(invented)");
     let params = params
         .into_iter()
         .enumerate()
-        .map(|(i, k)| PropertyDecl::new(vm.space.names.intern(&format!("P{i}")), k))
+        .map(|(i, (k, flags))| {
+            PropertyDecl::new(vm.space.names.intern(&format!("P{i}")), k).with_flags(flags)
+        })
         .collect();
     let mut decl = FunctionDecl::native(ow_core::ObjectPath::parse(path).unwrap(), key)
         .with_owner(class)
@@ -380,6 +409,65 @@ fn declare(
         decl = decl.with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), r));
     }
     vm.declare_function(decl).unwrap()
+}
+
+struct GlobalsHook(ObjRef);
+impl ow_vm::api::WorldHooks for GlobalsHook {
+    fn globals(&mut self, _: ow_attr::api::WorldParts<'_>) -> Result<ObjRef, ow_attr::api::AttrError> {
+        Ok(self.0)
+    }
+    fn game_info(&mut self, _: ow_attr::api::WorldParts<'_>) -> Result<ObjRef, ow_attr::api::AttrError> {
+        Err(ow_attr::api::AttrError::BadData { reason: "no game info".into() })
+    }
+    fn engine_query(
+        &mut self,
+        _: ow_attr::api::EngineQuery,
+        _: ObjRef,
+        _: ow_attr::api::WorldParts<'_>,
+    ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+        Err(ow_attr::api::AttrError::BadData { reason: "no engine query".into() })
+    }
+}
+
+/// Defines `WillowGame.WillowGlobals` (`TheGlobalsDefinition`) and `WillowGame.GlobalsDefinition`
+/// (`WeaponProficiencySkills`) on `vm` and installs a `WorldHooks` returning an instance holding `proficiencies`.
+fn attach_globals(vm: &mut Vm, proficiencies: Option<&[ObjRef]>) -> (ObjRef, Option<ObjRef>) {
+    let object = vm.find_class("Core.Object").unwrap();
+    let gd_class = vm.space.classes.by_path("WillowGame.GlobalsDefinition").unwrap_or_else(|| {
+        let arr = PropertyDecl::new(
+            vm.space.names.intern("WeaponProficiencySkills"),
+            PropKind::Array(Box::new(PropKind::Object { class: object })),
+        );
+        vm.space
+            .classes
+            .define("WillowGame.GlobalsDefinition", Some(object), vec![arr])
+            .unwrap()
+    });
+    let wg_class = vm.space.classes.by_path("WillowGame.WillowGlobals").unwrap_or_else(|| {
+        let p = PropertyDecl::new(
+            vm.space.names.intern("TheGlobalsDefinition"),
+            PropKind::Object { class: object },
+        );
+        vm.space
+            .classes
+            .define("WillowGame.WillowGlobals", Some(object), vec![p])
+            .unwrap()
+    });
+    let gdef = proficiencies.map(|list| {
+        let obj = vm.instantiate(gd_class, "GlobalsDef_0").unwrap();
+        let p = vm.space.prop(gd_class, "WeaponProficiencySkills").unwrap();
+        let vals = list.iter().copied().map(|o| Value::Object(Some(o))).collect();
+        vm.space.write(obj, PropAddr::scalar(p), Value::array(vals)).unwrap();
+        obj
+    });
+    let globals = vm.instantiate(wg_class, "WillowGlobals_0").unwrap();
+    let p = vm.space.prop(wg_class, "TheGlobalsDefinition").unwrap();
+    vm.space
+        .write(globals, PropAddr::scalar(p), Value::Object(gdef))
+        .unwrap();
+    vm.set_world_hooks(Rc::new(RefCell::new(GlobalsHook(globals))))
+        .unwrap();
+    (globals, gdef)
 }
 
 #[test]
@@ -392,6 +480,7 @@ fn the_tree_natives_build_change_and_read_the_objects_tree() {
         Rc::new(AttributeSystem::standard().unwrap()),
         ParityMode::Off,
     );
+    attach_globals(&mut vm, Some(&[]));
     let object = vm.find_class("Core.Object").unwrap();
     let obj = PropKind::Object { class: object };
     let [k_init, k_up, k_set, k_spent, k_action, k_trained] = NATIVE_PATHS;
@@ -411,7 +500,9 @@ fn the_tree_natives_build_change_and_read_the_objects_tree() {
         vec![PropKind::Byte { enum_: None }],
         Some(PropKind::Bool),
     );
+    vm.audit_native_shadows();
     Pack.register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty());
     let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
     let tree_obj = vm.instantiate(class, "PlayerSkillTree_0").unwrap();
     let e = vm
@@ -567,4 +658,721 @@ fn a_bad_default_grade_and_an_unknown_branch_are_refused() {
     ));
     assert_eq!(tree.unlocked(99, 0), None);
     assert_eq!(tree.unlocked(0, 0), Some(true));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Clusters 1 & 3 tests (NATIVE_MAYA_SKILL_TREE_GAPS.md §§1, 3, 6.1, 6.3)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn define_state_structs(vm: &mut Vm) -> (StructId, StructId, StructId) {
+    let object = vm.find_class("Core.Object").unwrap();
+    let obj = PropKind::Object { class: object };
+    let skill_st = vm
+        .space
+        .classes
+        .define_struct(
+            "WillowGame.PlayerSkillTree.SkillTreeSkillStateData",
+            None,
+            vec![
+                PropertyDecl::new(vm.space.names.intern("SkillDefinition"), obj.clone()),
+                PropertyDecl::new(vm.space.names.intern("ParentBranchDefinition"), obj.clone()),
+                PropertyDecl::new(vm.space.names.intern("TierNumber"), PropKind::Int),
+                PropertyDecl::new(vm.space.names.intern("SkillGrade"), PropKind::Int),
+                PropertyDecl::new(vm.space.names.intern("bIsUnlocked"), PropKind::Bool),
+            ],
+        )
+        .unwrap();
+    let branch_st = vm
+        .space
+        .classes
+        .define_struct(
+            "WillowGame.PlayerSkillTree.SkillTreeBranchStateData",
+            None,
+            vec![
+                PropertyDecl::new(vm.space.names.intern("BranchDefinition"), obj.clone()),
+                PropertyDecl::new(vm.space.names.intern("PointsSpentInBranch"), PropKind::Int),
+                PropertyDecl::new(vm.space.names.intern("MaxPointsForBranch"), PropKind::Int),
+                PropertyDecl::new(vm.space.names.intern("bIsUnlocked"), PropKind::Bool),
+            ],
+        )
+        .unwrap();
+    let tier_st = vm
+        .space
+        .classes
+        .define_struct(
+            "WillowGame.PlayerSkillTree.SkillTreeTierStateData",
+            None,
+            vec![
+                PropertyDecl::new(vm.space.names.intern("ParentBranchDefinition"), obj),
+                PropertyDecl::new(vm.space.names.intern("TierNumber"), PropKind::Int),
+                PropertyDecl::new(vm.space.names.intern("PointsSpentInTier"), PropKind::Int),
+                PropertyDecl::new(vm.space.names.intern("bIsUnlocked"), PropKind::Bool),
+            ],
+        )
+        .unwrap();
+    (skill_st, branch_st, tier_st)
+}
+
+struct AllTreeFuncs {
+    init: ow_object::ids::FuncId,
+    upgrade: ow_object::ids::FuncId,
+    set: ow_object::ids::FuncId,
+    spent: ow_object::ids::FuncId,
+    action: ow_object::ids::FuncId,
+    trained: ow_object::ids::FuncId,
+    get_skill: ow_object::ids::FuncId,
+    get_branch: ow_object::ids::FuncId,
+    get_tier: ow_object::ids::FuncId,
+    reg_listener: ow_object::ids::FuncId,
+    unreg_listener: ow_object::ids::FuncId,
+    skill_st: StructId,
+    branch_st: StructId,
+    tier_st: StructId,
+}
+
+fn declare_all_tree_natives(vm: &mut Vm) -> AllTreeFuncs {
+    let object = vm.find_class("Core.Object").unwrap();
+    let obj = PropKind::Object { class: object };
+    let (skill_st, branch_st, tier_st) = define_state_structs(vm);
+    let [k_init, k_up, k_set, k_spent, k_action, k_trained] = NATIVE_PATHS;
+    let [k_gs, k_gb, k_gt, k_reg, k_unreg] = OFF_NATIVE_PATHS;
+    let out_flags = PropertyDecl::PARAM | PropertyDecl::OUT;
+    AllTreeFuncs {
+        init: declare(vm, k_init, vec![obj.clone()], None),
+        upgrade: declare(vm, k_up, vec![obj.clone()], Some(PropKind::Bool)),
+        set: declare(vm, k_set, vec![obj.clone(), PropKind::Int], Some(PropKind::Bool)),
+        spent: declare(vm, k_spent, vec![], Some(PropKind::Int)),
+        action: declare(vm, k_action, vec![], Some(obj.clone())),
+        trained: declare(vm, k_trained, vec![PropKind::Byte { enum_: None }], Some(PropKind::Bool)),
+        get_skill: declare_with_flags(
+            vm,
+            k_gs,
+            vec![(obj.clone(), PropertyDecl::PARAM), (PropKind::Struct(skill_st), out_flags)],
+            Some(PropKind::Bool),
+        ),
+        get_branch: declare_with_flags(
+            vm,
+            k_gb,
+            vec![(obj.clone(), PropertyDecl::PARAM), (PropKind::Struct(branch_st), out_flags)],
+            Some(PropKind::Bool),
+        ),
+        get_tier: declare_with_flags(
+            vm,
+            k_gt,
+            vec![
+                (obj.clone(), PropertyDecl::PARAM),
+                (PropKind::Int, PropertyDecl::PARAM),
+                (PropKind::Struct(tier_st), out_flags),
+            ],
+            Some(PropKind::Bool),
+        ),
+        reg_listener: declare(vm, k_reg, vec![obj.clone()], None),
+        unreg_listener: declare(vm, k_unreg, vec![obj], None),
+        skill_st,
+        branch_st,
+        tier_st,
+    }
+}
+
+#[test]
+fn initialize_none_loads_weapon_proficiency_skills_and_duplicate_last_inserted_wins() {
+    let mut t = build();
+    let prof_a = t.fx.skill("Pkg.ProfA", "pa", "SKILL_TYPE_Proficiency", 5);
+    let prof_b = t.fx.skill("Pkg.ProfB", "pb", "SKILL_TYPE_Proficiency", 3);
+    let space = std::mem::take(&mut t.fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    attach_globals(&mut vm, Some(&[prof_a, prof_b]));
+    let f = declare_all_tree_natives(&mut vm);
+    vm.audit_native_shadows();
+    Pack.register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty());
+
+    // 1. Initialize(None) loads proficiencies and supports UpgradeSkill / GetSkillState / HasTrainedASkillOfType.
+    let tree_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let tree_none = vm.instantiate(tree_cls, "TreeNone").unwrap();
+    vm.call(f.init, Some(tree_none), vec![Value::Object(None)]).unwrap();
+    assert_eq!(vm.call(f.action, Some(tree_none), vec![]).unwrap().ret, Value::Object(None));
+    assert_eq!(vm.call(f.spent, Some(tree_none), vec![]).unwrap().ret, Value::Int(0));
+    assert_eq!(
+        vm.call(f.trained, Some(tree_none), vec![Value::Byte(4)]).unwrap().ret,
+        Value::Bool(false)
+    );
+    assert_eq!(
+        vm.call(f.upgrade, Some(tree_none), vec![Value::Object(Some(prof_a))]).unwrap().ret,
+        Value::Bool(true)
+    );
+    assert_eq!(
+        vm.call(f.trained, Some(tree_none), vec![Value::Byte(4)]).unwrap().ret,
+        Value::Bool(true)
+    );
+    assert_eq!(vm.call(f.spent, Some(tree_none), vec![]).unwrap().ret, Value::Int(0));
+    let zero_st = vm.space.classes.default_value(&PropKind::Struct(f.skill_st)).unwrap();
+    let res = vm
+        .call(f.get_skill, Some(tree_none), vec![Value::Object(Some(prof_a)), zero_st])
+        .unwrap();
+    assert_eq!(res.ret, Value::Bool(true));
+    assert_eq!(
+        res.outs[1],
+        Value::structure(
+            f.skill_st,
+            vec![
+                Value::Object(Some(prof_a)),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Bool(true),
+            ]
+        )
+    );
+
+    // 2. Duplicate SkillDefinition in both tier and WeaponProficiencySkills: last-inserted (proficiency) wins!
+    let mut t2 = build();
+    let dup = t2.a[0];
+    let space2 = std::mem::take(&mut t2.fx.w.space);
+    let mut vm2 = Vm::new(
+        space2,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    attach_globals(&mut vm2, Some(&[dup]));
+    let f2 = declare_all_tree_natives(&mut vm2);
+    Pack.register(&mut vm2).unwrap();
+    let tree_cls2 = vm2.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let tree_dup = vm2.instantiate(tree_cls2, "TreeDup").unwrap();
+    vm2.call(f2.init, Some(tree_dup), vec![Value::Object(Some(t2.tree))]).unwrap();
+    // Both entries exist in tree.skills(), while lookup resolves to the last-inserted (tierless) entry.
+    let count = install(&mut vm2)
+        .unwrap()
+        .borrow()
+        .get(tree_dup)
+        .unwrap()
+        .skills()
+        .iter()
+        .filter(|s| s.definition == dup)
+        .count();
+    assert_eq!(count, 2, "insertion list preserves both entries");
+    // Branch A tier 0 is locked, yet UpgradeSkill(dup) succeeds because last-inserted entry is tierless!
+    assert_eq!(
+        vm2.call(f2.upgrade, Some(tree_dup), vec![Value::Object(Some(dup))]).unwrap().ret,
+        Value::Bool(true)
+    );
+    let zero_st2 = vm2.space.classes.default_value(&PropKind::Struct(f2.skill_st)).unwrap();
+    let res2 = vm2
+        .call(f2.get_skill, Some(tree_dup), vec![Value::Object(Some(dup)), zero_st2])
+        .unwrap();
+    assert_eq!(res2.ret, Value::Bool(true));
+    assert_eq!(
+        res2.outs[1],
+        Value::structure(
+            f2.skill_st,
+            vec![
+                Value::Object(Some(dup)),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Bool(true),
+            ]
+        )
+    );
+}
+
+#[test]
+fn upgrade_skill_grade_one_action_and_kill_enforces_outer_player_stats_hook() {
+    let mut t = build();
+    let prof = t.fx.skill("Pkg.Prof", "p", "SKILL_TYPE_Proficiency", 5);
+    let space = std::mem::take(&mut t.fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    attach_globals(&mut vm, Some(&[prof]));
+    let object = vm.find_class("Core.Object").unwrap();
+    let wpc_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowPlayerController",
+            Some(object),
+            vec![PropertyDecl::new(
+                vm.space.names.intern("PlayerStats"),
+                PropKind::Object { class: object },
+            )],
+        )
+        .unwrap();
+    let f = declare_all_tree_natives(&mut vm);
+    Pack.register(&mut vm).unwrap();
+
+    let wpc = vm.instantiate(wpc_cls, "WPC_0").unwrap();
+    let stats_obj = vm.instantiate(object, "Stats_0").unwrap();
+    let tree_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let tree_obj = vm
+        .space
+        .alloc(tree_cls, "PST_0", Some(wpc), ow_object::heap::Origin::Runtime)
+        .unwrap();
+    vm.call(f.init, Some(tree_obj), vec![Value::Object(Some(t.tree))]).unwrap();
+
+    let stats_prop = vm.space.prop(wpc_cls, "PlayerStats").unwrap();
+    // 1. With PlayerStats != None: grade 0 -> 1 on Action refuses write-free!
+    vm.space
+        .write(wpc, PropAddr::scalar(stats_prop), Value::Object(Some(stats_obj)))
+        .unwrap();
+    let err = vm
+        .call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(t.action))])
+        .unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("PlayerStats")),
+        "{err:?}"
+    );
+    assert_eq!(vm.call(f.spent, Some(tree_obj), vec![]).unwrap().ret, Value::Int(0), "write-free");
+    // Proficiency grade 0 -> 1 succeeds even with non-None PlayerStats!
+    assert_eq!(
+        vm.call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(prof))]).unwrap().ret,
+        Value::Bool(true)
+    );
+
+    // 2. With PlayerStats == None: Action 0 -> 1 succeeds (unlocks branches A and B).
+    vm.space
+        .write(wpc, PropAddr::scalar(stats_prop), Value::Object(None))
+        .unwrap();
+    assert_eq!(
+        vm.call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(t.action))]).unwrap().ret,
+        Value::Bool(true)
+    );
+
+    // 3. Re-enable non-None PlayerStats: Passive 0 -> 1 succeeds, Kill 0 -> 1 refuses write-free!
+    vm.space
+        .write(wpc, PropAddr::scalar(stats_prop), Value::Object(Some(stats_obj)))
+        .unwrap();
+    assert_eq!(
+        vm.call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(t.a[0]))]).unwrap().ret,
+        Value::Bool(true),
+        "Passive never invokes PlayerStats hook"
+    );
+    let err_kill = vm
+        .call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(t.b[0]))])
+        .unwrap_err();
+    assert!(
+        matches!(&err_kill, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("PlayerStats")),
+        "{err_kill:?}"
+    );
+    // Grade 1 -> 2 on Kill (after setting grade 1) never invokes PlayerStats hook!
+    assert_eq!(
+        vm.call(f.set, Some(tree_obj), vec![Value::Object(Some(t.b[0])), Value::Int(1)])
+            .unwrap()
+            .ret,
+        Value::Bool(true)
+    );
+    assert_eq!(
+        vm.call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(t.b[0]))]).unwrap().ret,
+        Value::Bool(true),
+        "grade 1 -> 2 skips PlayerStats hook"
+    );
+}
+
+#[test]
+fn initialize_preflight_refuses_unloaded_globals_proficiency_and_layout_without_loading() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+
+    let mut st = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let object = st.class("Object", 0);
+    let skill_cls = st.class("SkillDefinition", object);
+    let layout_cls = st.class("SkillTreeBranchLayoutDefinition", object);
+    let gd_cls = st.class("GlobalsDefinition", object);
+    let holder_cls = st.class("Holder", object);
+    st.prop("Object", holder_cls, "Target", 0, object);
+
+    let mut empty = 0i32.to_le_bytes().to_vec();
+    empty.extend_from_slice(&st.none);
+    let unloaded_gd = st.p.add_export(gd_cls, "UnloadedGD", empty.clone());
+    let unloaded_prof = st.p.add_export(skill_cls, "UnloadedProf", empty.clone());
+    let unloaded_layout = st.p.add_export(layout_cls, "UnloadedLayout", empty);
+
+    let mut h1 = 0i32.to_le_bytes().to_vec();
+    h1.extend(st.p.object_tag("Target", unloaded_gd));
+    h1.extend_from_slice(&st.none);
+    st.p.add_export(holder_cls, "HoldGD", h1);
+
+    let mut h2 = 0i32.to_le_bytes().to_vec();
+    h2.extend(st.p.object_tag("Target", unloaded_prof));
+    h2.extend_from_slice(&st.none);
+    st.p.add_export(holder_cls, "HoldProf", h2);
+
+    let mut h3 = 0i32.to_le_bytes().to_vec();
+    h3.extend(st.p.object_tag("Target", unloaded_layout));
+    h3.extend_from_slice(&st.none);
+    st.p.add_export(holder_cls, "HoldLayout", h3);
+
+    let bytes = st.p.build();
+    let dir = std::env::temp_dir().join(format!("ow-skills-tree-unloaded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("ToyUnloaded.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let load_target = |vm: &mut Vm, name: &str| -> ObjRef {
+        let p = ow_core::ObjectPath::parse(&format!("ToyUnloaded.{name}")).unwrap();
+        let h = vm.defs.find(&mut vm.space, &p).unwrap().unwrap();
+        let c = vm.space.heap.get(h).unwrap().class;
+        let prop = vm.space.prop(c, "Target").unwrap();
+        match vm.space.read(h, PropAddr::scalar(prop)).unwrap() {
+            Value::Object(Some(o)) => {
+                assert!(vm.defs.is_unloaded(&vm.space, *o));
+                *o
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let gd_handle = load_target(&mut vm, "HoldGD");
+    let prof_handle = load_target(&mut vm, "HoldProf");
+    let layout_handle = load_target(&mut vm, "HoldLayout");
+
+    let object_cls = vm.find_class("ToyUnloaded.Object").unwrap();
+    let pst_cls = vm
+        .space
+        .classes
+        .define("WillowGame.PlayerSkillTree", Some(object_cls), vec![])
+        .unwrap();
+    let gd_rt = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.GlobalsDefinition",
+            Some(object_cls),
+            vec![PropertyDecl::new(
+                vm.space.names.intern("WeaponProficiencySkills"),
+                PropKind::Array(Box::new(PropKind::Object { class: object_cls })),
+            )],
+        )
+        .unwrap();
+    let wg_rt = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowGlobals",
+            Some(object_cls),
+            vec![PropertyDecl::new(
+                vm.space.names.intern("TheGlobalsDefinition"),
+                PropKind::Object { class: object_cls },
+            )],
+        )
+        .unwrap();
+    let globals = vm.instantiate(wg_rt, "WG").unwrap();
+    let wg_prop = vm.space.prop(wg_rt, "TheGlobalsDefinition").unwrap();
+    vm.set_world_hooks(Rc::new(RefCell::new(GlobalsHook(globals))))
+        .unwrap();
+    let init = declare(&mut vm, NATIVE_PATHS[0], vec![PropKind::Object { class: object_cls }], None);
+    Pack.register(&mut vm).unwrap();
+
+    let tree_obj = vm.instantiate(pst_cls, "PST").unwrap();
+    // Case A: unloaded GlobalsDefinition
+    vm.space
+        .write(globals, PropAddr::scalar(wg_prop), Value::Object(Some(gd_handle)))
+        .unwrap();
+    let before = vm.defs.load_transitions();
+    let e = vm.call(init, Some(tree_obj), vec![Value::Object(None)]).unwrap_err();
+    assert!(matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{e:?}");
+    assert_eq!(vm.defs.load_transitions(), before, "zero lazy loads");
+    assert!(vm.defs.is_unloaded(&vm.space, gd_handle));
+    assert!(install(&mut vm).unwrap().borrow().get(tree_obj).is_none());
+
+    // Case B: unloaded WeaponProficiencySkills entry
+    let gdef = vm.instantiate(gd_rt, "GD").unwrap();
+    let prof_prop = vm.space.prop(gd_rt, "WeaponProficiencySkills").unwrap();
+    vm.space
+        .write(gdef, PropAddr::scalar(prof_prop), Value::array(vec![Value::Object(Some(prof_handle))]))
+        .unwrap();
+    vm.space
+        .write(globals, PropAddr::scalar(wg_prop), Value::Object(Some(gdef)))
+        .unwrap();
+    let before = vm.defs.load_transitions();
+    let e = vm.call(init, Some(tree_obj), vec![Value::Object(None)]).unwrap_err();
+    assert!(matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{e:?}");
+    assert_eq!(vm.defs.load_transitions(), before, "zero lazy loads");
+    assert!(vm.defs.is_unloaded(&vm.space, prof_handle));
+    assert!(install(&mut vm).unwrap().borrow().get(tree_obj).is_none());
+
+    // Case C: unloaded branch Layout
+    vm.space
+        .write(gdef, PropAddr::scalar(prof_prop), Value::array(vec![]))
+        .unwrap();
+    let br_rt = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.SkillTreeBranchDefinition",
+            Some(object_cls),
+            vec![PropertyDecl::new(
+                vm.space.names.intern("Layout"),
+                PropKind::Object { class: object_cls },
+            )],
+        )
+        .unwrap();
+    let td_rt = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.SkillTreeDefinition",
+            Some(object_cls),
+            vec![PropertyDecl::new(
+                vm.space.names.intern("Root"),
+                PropKind::Object { class: object_cls },
+            )],
+        )
+        .unwrap();
+    let branch = vm.instantiate(br_rt, "Br").unwrap();
+    let layout_prop = vm.space.prop(br_rt, "Layout").unwrap();
+    vm.space
+        .write(branch, PropAddr::scalar(layout_prop), Value::Object(Some(layout_handle)))
+        .unwrap();
+    let tree_def = vm.instantiate(td_rt, "TD").unwrap();
+    let root_prop = vm.space.prop(td_rt, "Root").unwrap();
+    vm.space
+        .write(tree_def, PropAddr::scalar(root_prop), Value::Object(Some(branch)))
+        .unwrap();
+    let before = vm.defs.load_transitions();
+    let e = vm.call(init, Some(tree_obj), vec![Value::Object(Some(tree_def))]).unwrap_err();
+    assert!(matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{e:?}");
+    assert_eq!(vm.defs.load_transitions(), before, "zero lazy loads");
+    assert!(vm.defs.is_unloaded(&vm.space, layout_handle));
+    assert!(install(&mut vm).unwrap().borrow().get(tree_obj).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_natives_untouched_on_miss_and_layout_caps_match_spec() {
+    let mut t = build();
+    let ts = t.ts;
+    let other_skill = t.fx.skill("Pkg.Unknown", "u", "SKILL_TYPE_Passive", 5);
+    let other_branch = t.fx.obj("WillowGame.SkillTreeBranchDefinition", "Pkg.UnknownBranch");
+
+    // Helper: set grades of t.b[0..4] = 1, check GetBranchState and GetTierState under 4 layout shapes.
+    let layout_2 = t.fx.obj("WillowGame.SkillTreeBranchLayoutDefinition", "Pkg.Layout2");
+    let rows_2 = t.fx.array(vec![t.fx.row(&ts, [true, false, true])]);
+    t.fx.set(layout_2, "Tiers", rows_2);
+
+    let layout_0 = t.fx.obj("WillowGame.SkillTreeBranchLayoutDefinition", "Pkg.Layout0");
+    let rows_0 = t.fx.array(vec![t.fx.row(&ts, [false, false, false])]);
+    t.fx.set(layout_0, "Tiers", rows_0);
+
+    let layout_short = t.fx.obj("WillowGame.SkillTreeBranchLayoutDefinition", "Pkg.LayoutShort");
+    let rows_short = t.fx.array(vec![]);
+    t.fx.set(layout_short, "Tiers", rows_short);
+
+    let space = std::mem::take(&mut t.fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    attach_globals(&mut vm, Some(&[]));
+    let f = declare_all_tree_natives(&mut vm);
+    Pack.register(&mut vm).unwrap();
+
+    let tree_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let uninit = vm.instantiate(tree_cls, "UninitTree").unwrap();
+    let sentinel_skill = Value::structure(
+        f.skill_st,
+        vec![
+            Value::Object(Some(other_skill)),
+            Value::Object(Some(other_branch)),
+            Value::Int(77),
+            Value::Int(88),
+            Value::Bool(true),
+        ],
+    );
+    let sentinel_branch = Value::structure(
+        f.branch_st,
+        vec![
+            Value::Object(Some(other_branch)),
+            Value::Int(91),
+            Value::Int(92),
+            Value::Bool(true),
+        ],
+    );
+    let sentinel_tier = Value::structure(
+        f.tier_st,
+        vec![
+            Value::Object(Some(other_branch)),
+            Value::Int(93),
+            Value::Int(94),
+            Value::Bool(true),
+        ],
+    );
+
+    // 1. Uninitialized tree: all three return false and leave out structs untouched.
+    let r = vm
+        .call(f.get_skill, Some(uninit), vec![Value::Object(Some(t.action)), sentinel_skill.clone()])
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(false));
+    assert_eq!(r.outs[1], sentinel_skill, "uninitialized GetSkillState must not touch out");
+    let r = vm
+        .call(f.get_branch, Some(uninit), vec![Value::Object(Some(t.branch_b)), sentinel_branch.clone()])
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(false));
+    assert_eq!(r.outs[1], sentinel_branch, "uninitialized GetBranchState must not touch out");
+    let r = vm
+        .call(
+            f.get_tier,
+            Some(uninit),
+            vec![Value::Object(Some(t.branch_b)), Value::Int(0), sentinel_tier.clone()],
+        )
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(false));
+    assert_eq!(r.outs[2], sentinel_tier, "uninitialized GetTierState must not touch out");
+
+    // 2. Test all 4 layout caps on BranchB (4 skills, grades 1 each, MaxGrade 5 each).
+    let br_cls = vm.space.heap.get(t.branch_b).unwrap().class;
+    let layout_prop = vm.space.prop(br_cls, "Layout").unwrap();
+    for (label, layout_opt, expected_pts, expected_max) in [
+        ("Layout == None -> cap 3", None, 3, 15),
+        ("Layout 2 occupied -> cap 2", Some(layout_2), 2, 10),
+        ("Layout 0 occupied -> non-empty cap 1", Some(layout_0), 1, 5),
+        ("Layout shorter than tier -> default cap 3", Some(layout_short), 3, 15),
+    ] {
+        vm.space
+            .write(t.branch_b, PropAddr::scalar(layout_prop), Value::Object(layout_opt))
+            .unwrap();
+        let tree_obj = vm.instantiate(tree_cls, "TreeCap").unwrap();
+        vm.call(f.init, Some(tree_obj), vec![Value::Object(Some(t.tree))]).unwrap();
+        for &s in &t.b {
+            assert_eq!(
+                vm.call(f.set, Some(tree_obj), vec![Value::Object(Some(s)), Value::Int(1)])
+                    .unwrap()
+                    .ret,
+                Value::Bool(true)
+            );
+        }
+        let rb = vm
+            .call(f.get_branch, Some(tree_obj), vec![Value::Object(Some(t.branch_b)), sentinel_branch.clone()])
+            .unwrap();
+        assert_eq!(rb.ret, Value::Bool(true), "{label}");
+        assert_eq!(
+            rb.outs[1],
+            Value::structure(
+                f.branch_st,
+                vec![
+                    Value::Object(Some(t.branch_b)),
+                    Value::Int(expected_pts),
+                    Value::Int(expected_max),
+                    Value::Bool(false),
+                ]
+            ),
+            "{label}"
+        );
+        let rt = vm
+            .call(
+                f.get_tier,
+                Some(tree_obj),
+                vec![Value::Object(Some(t.branch_b)), Value::Int(0), sentinel_tier.clone()],
+            )
+            .unwrap();
+        assert_eq!(rt.ret, Value::Bool(true), "{label}");
+        assert_eq!(
+            rt.outs[2],
+            Value::structure(
+                f.tier_st,
+                vec![
+                    Value::Object(Some(t.branch_b)),
+                    Value::Int(0),
+                    Value::Int(expected_pts),
+                    Value::Bool(false),
+                ]
+            ),
+            "{label}"
+        );
+    }
+
+    // 3. Initialized tree: unknown/None args & negative tier leave sentinel out untouched;
+    //    synthetic ServerUpgradeSkill flow (UpgradeSkill -> GetSkillState) succeeds end-to-end.
+    vm.space
+        .write(t.branch_b, PropAddr::scalar(layout_prop), Value::Object(None))
+        .unwrap();
+    let tree_obj = vm.instantiate(tree_cls, "TreeFlow").unwrap();
+    vm.call(f.init, Some(tree_obj), vec![Value::Object(Some(t.tree))]).unwrap();
+    for miss_skill in [Value::Object(None), Value::Object(Some(other_skill))] {
+        let r = vm
+            .call(f.get_skill, Some(tree_obj), vec![miss_skill, sentinel_skill.clone()])
+            .unwrap();
+        assert_eq!(r.ret, Value::Bool(false));
+        assert_eq!(r.outs[1], sentinel_skill);
+    }
+    for miss_branch in [Value::Object(None), Value::Object(Some(other_branch))] {
+        let r = vm
+            .call(f.get_branch, Some(tree_obj), vec![miss_branch, sentinel_branch.clone()])
+            .unwrap();
+        assert_eq!(r.ret, Value::Bool(false));
+        assert_eq!(r.outs[1], sentinel_branch);
+    }
+    for bad_tier in [-1, 9] {
+        let r = vm
+            .call(
+                f.get_tier,
+                Some(tree_obj),
+                vec![Value::Object(Some(t.branch_b)), Value::Int(bad_tier), sentinel_tier.clone()],
+            )
+            .unwrap();
+        assert_eq!(r.ret, Value::Bool(false));
+        assert_eq!(r.outs[2], sentinel_tier);
+    }
+    // Synthetic ServerUpgradeSkill: UpgradeSkill(action) -> GetSkillState(action)
+    assert_eq!(
+        vm.call(f.upgrade, Some(tree_obj), vec![Value::Object(Some(t.action))]).unwrap().ret,
+        Value::Bool(true)
+    );
+    let r = vm
+        .call(f.get_skill, Some(tree_obj), vec![Value::Object(Some(t.action)), sentinel_skill])
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(true));
+    let root_obj = install(&mut vm).unwrap().borrow().get(tree_obj).unwrap().def().branches[0].object;
+    assert_eq!(
+        r.outs[1],
+        Value::structure(
+            f.skill_st,
+            vec![
+                Value::Object(Some(t.action)),
+                Value::Object(Some(root_obj)),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Bool(true),
+            ]
+        )
+    );
+}
+
+#[test]
+fn reference_mode_leaves_new_tree_natives_unbound_and_initialize_none_legacy() {
+    let mut t = build();
+    let space = std::mem::take(&mut t.fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Reference,
+    );
+    let f = declare_all_tree_natives(&mut vm);
+    Pack.register(&mut vm).unwrap();
+    for id in [f.get_skill, f.get_branch, f.get_tier, f.reg_listener, f.unreg_listener] {
+        let key = vm.function(id).unwrap().native_key.clone().unwrap();
+        assert!(!vm.has_native(&key), "{key} must stay unbound in Reference");
+    }
+    let tree_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let tree_obj = vm.instantiate(tree_cls, "RefTree").unwrap();
+    let e = vm.call(f.init, Some(tree_obj), vec![Value::Object(None)]).unwrap_err();
+    assert!(
+        matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("no definition")),
+        "{e:?}"
+    );
 }

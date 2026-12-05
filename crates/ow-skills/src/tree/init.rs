@@ -1,21 +1,23 @@
-//! Owner: lane IMPL-INIT-PLAYER-SKILL-TREE. AI-assisted (Claude Code). `WillowPlayerController.InitPlayerSkillTree()`
-//! in `ParityMode::Off`, implemented from NATIVE_INIT_PLAYER_SKILL_TREE.md alone (decision 2026-11-19-88; the analyst
-//! was lane ANALYST-INIT-PLAYER-SKILL-TREE, decision 2026-11-19-78, PR #466). Every rule is the note's reading of the
-//! executable, **UNVERIFIED** in the running game.
+//! Owner: lane IMPL-INIT-PLAYER-SKILL-TREE (extended by IMPL-MAYA-SKILL-TREE-GAPS). AI-assisted.
+//! `WillowPlayerController.InitPlayerSkillTree()`, `WillowPlayerController.ResetSkillTree()`, and FIFO
+//! `PendingSkillTreeLoads` delivery in `ParityMode::Off`, implemented from NATIVE_INIT_PLAYER_SKILL_TREE.md
+//! (decision 2026-11-19-88) and NATIVE_MAYA_SKILL_TREE_GAPS.md §2 (decision 2026-12-05-15). Every rule is the notes'
+//! reading of the executable, **UNVERIFIED** in the running game.
 //!
-//! **The Off answer** (the note's section 5): one answer per case. The note's Off assumptions A1 to A5 are each a
-//! named function here, so a revision of the note changes one place:
+//! **The Off answer** (NATIVE_INIT_PLAYER_SKILL_TREE.md §5 & NATIVE_MAYA_SKILL_TREE_GAPS.md §2):
 //! - A1 and A2 ([`request_row`]): the definition is never already loaded and the immediate-load switch is off, so a
-//!   request is never delivered inside the call;
-//! - A3 ([`record_request`]): this lane delivers nothing; a request stays pending in the [`PendingSkillTreeLoads`]
-//!   service for a later lane, which delivers it to its `PlayerContext` through `RunStreamingDataEvent`;
-//! - A4 and A5 ([`reset_new_tree`]): the reset of a tree this call has just made changes nothing, its refund is 0,
-//!   and no client event is sent.
+//!   request is never delivered inside `InitPlayerSkillTree`;
+//! - A3 ([`record_request`], [`deliver_pending_skill_tree_loads`]): a fresh tree's request stays pending in
+//!   [`PendingSkillTreeLoads`] until a host or test driver drains it in FIFO order through
+//!   `WillowPlayerController.RunStreamingDataEvent('SkillTreeDefinitionLoaded', ...)`;
+//! - A4 and A5 ([`reset_new_tree`]): the reset of a tree `InitPlayerSkillTree` has just made changes nothing, its
+//!   refund is 0, and no client event is sent;
+//! - P2 existing tree (`PlayerSkillTree != None`): skips allocation, `ThePlayerPawnDataManager`, `PlayerClass`, and
+//!   `SkillTreePath`, and executes [`reset_skill_tree`]`(vm, controller, false, false)` (discarding the refund).
 //!
-//! **Preflight**, every read before the allocation, in the note's order:
+//! **Preflight for a fresh tree** (`PlayerSkillTree == None`), in order:
 //! - P1: the controller's class declares `PlayerSkillTree` as an object property (else a data error);
-//! - P2 ([`existing_tree`]): a set `PlayerSkillTree` is the named `NotYet` (`NotRead`) for the reset of an existing
-//!   tree; None goes on; another kind is a data error;
+//! - P2: `PlayerSkillTree == None` enters the fresh-tree path; `Some(_)` enters [`reset_skill_tree`];
 //! - P3 ([`tree_class`]): the class `WillowGame.PlayerSkillTree`, looked up once at setup ([`setup`], the
 //!   [`TreeClassSetup`] service); P3 answers that result, its original error included, and never looks the class up
 //!   again. The tree field's declared class must accept it, else the heap's typed `WrongClass` error, before W1;
@@ -30,14 +32,8 @@
 //!   loaded;
 //! - P6 ([`request_row`]): a request exactly when P4 and P5 both gave one, its row by the path's shape.
 //!
-//! **Writes**, for a new tree: W1 the tree, outer the controller, a generated name (the native passes none); W2 the
-//! controller's `PlayerSkillTree`; W3 one pending request for a dotted path, nothing for a dotless one; W4 the no-op
-//! reset. With A1 to A5 nothing after W1 can raise a `NotYet`; should one ever surface after a write, it stops the
-//! call with "stopped after partial writes: ", its kind and record kept, nothing rolled back ([`after_write`]). Other
-//! errors propagate unchanged.
-//!
-//! **Reference** (architecture R3): the C++ VM binds no stand-in, so under Reference the native stays unbound and the
-//! stub policy answers it, as before.
+//! **Reference** (architecture R3): the C++ VM binds no stand-in, so under Reference both `InitPlayerSkillTree` and
+//! `ResetSkillTree` stay unbound and the stub policy answers them, as before.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -47,22 +43,33 @@ use ow_core::{NotYet, ParityMode};
 use ow_object::heap::HeapError;
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
-use ow_object::value::Value;
+use ow_object::value::{DelegateValue, Value};
 use ow_vm::api::{NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
+
+use crate::skills::is_a;
+
+use super::{RECORD_GAPS, TreeListeners, Trees, install, install_listeners, require_resident};
 
 /// The record this native follows.
 pub const RECORD: &str = "docs/verification/NATIVE_INIT_PLAYER_SKILL_TREE.md";
 /// The script function bound (its declaration's own native key is used).
 pub const PATH: &str = "WillowGame.WillowPlayerController.InitPlayerSkillTree";
+/// Standalone `WillowPlayerController.ResetSkillTree` bound in Off (NATIVE_MAYA_SKILL_TREE_GAPS.md §2.2 & §2.5).
+pub const RESET_PATH: &str = "WillowGame.WillowPlayerController.ResetSkillTree";
 /// The class of the tree it makes.
 pub const TREE_CLASS: &str = "WillowGame.PlayerSkillTree";
+/// The controller class accepted for `ISkillTreeListener` reset notifications.
+pub const CONTROLLER_CLASS: &str = "WillowGame.WillowPlayerController";
 /// The completion's event name (the note's section 1, step 4).
 pub const EVENT: &str = "SkillTreeDefinitionLoaded";
 /// The mark of a failure after state was written (the text of `ow_behavior::kernel::run::PARTIAL_WRITES`).
 pub const PARTIAL_WRITES: &str = "stopped after partial writes";
+/// `ENetRole.ROLE_Authority` (`3`).
+const ROLE_AUTHORITY: u8 = 3;
 
 const WHAT: &str = "WillowPlayerController.InitPlayerSkillTree";
+const RESET_WHAT: &str = "WillowPlayerController.ResetSkillTree";
 
 /// One request to `WillowPlayerPawnDataManager.LoadSkillTreeDefinitionAsync`, with all seven arguments (the note's
 /// section 1, step 4).
@@ -157,15 +164,287 @@ fn resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
-/// P2: an existing tree is the named `NotYet`; its reset is the full NATIVE_SKILLS.md section 3.1 reset, not ported.
-/// The only installed caller clears `PlayerSkillTree` first, so the slice does not meet it.
-fn existing_tree() -> VmError {
-    NotYet::not_read(EXISTING_TREE, RECORD).into()
+fn bad_reset(message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: RESET_WHAT.to_string(),
+        message: message.into(),
+    }
 }
 
-/// P2's diagnostic, the note's exact text.
-pub const EXISTING_TREE: &str =
-    "InitPlayerSkillTree: the reset of an existing skill tree (NATIVE_SKILLS.md section 3.1 is not ported)";
+fn is_byte(k: &PropKind) -> bool {
+    matches!(k, PropKind::Byte { .. })
+}
+
+fn is_delegate(k: &PropKind) -> bool {
+    matches!(k, PropKind::Delegate)
+}
+
+/// Whether `obj` is destroyed or marked pending kill (`bPendingDelete` or `bDeleteMe`).
+fn is_pending_kill(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
+    let class = match vm.space.heap.get(obj) {
+        Ok(o) => o.class,
+        Err(HeapError::Stale(_)) => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    for name in ["bPendingDelete", "bDeleteMe"] {
+        if let Some(p) = vm.space.prop(class, name)
+            && let Value::Bool(true) = vm.space.read(obj, PropAddr::scalar(p))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reads `listener.__OnSkillTreeReset__Delegate` if the property is declared on `listener`'s class.
+/// Returns `Ok(Some((target, fn_name)))` when bound to a non-empty function name on a target object.
+fn read_reset_delegate(vm: &Vm, listener: ObjRef) -> Result<Option<(ObjRef, String)>, VmError> {
+    let class = vm.space.heap.get(listener)?.class;
+    let Some(p) = vm.space.prop(class, "__OnSkillTreeReset__Delegate") else {
+        return Ok(None);
+    };
+    match vm.space.classes.decl(p) {
+        Some(d) if is_delegate(&d.kind) => {}
+        _ => {
+            return Err(bad_reset(format!(
+                "{} declares __OnSkillTreeReset__Delegate as something other than a delegate property",
+                class_path(vm, listener)
+            )));
+        }
+    }
+    match vm.space.read(listener, PropAddr::scalar(p))? {
+        Value::Delegate(Some(DelegateValue {
+            object: Some(target),
+            function,
+        })) => {
+            let name = vm.space.names.text(*function).into_owned();
+            if name.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((*target, name)))
+            }
+        }
+        Value::Delegate(None) | Value::Delegate(Some(DelegateValue { object: None, .. })) | Value::None => {
+            Ok(None)
+        }
+        other => Err(bad_reset(format!(
+            "__OnSkillTreeReset__Delegate holds a {}, not a delegate",
+            other.kind_name()
+        ))),
+    }
+}
+
+/// Validates a single reset listener (load-free): resident, a `WillowGame.WillowPlayerController`, and if its
+/// `__OnSkillTreeReset__Delegate` is bound to a live non-pending-kill target, that target is resident.
+fn validate_reset_listener(vm: &Vm, listener: ObjRef) -> Result<(), VmError> {
+    require_resident(vm, listener, "ResetSkillTree: skill tree listener")?;
+    if !is_a(&vm.space, listener, CONTROLLER_CLASS).map_err(crate::skills::SkillError::from)? {
+        return Err(NotYet::not_read(
+            "PlayerSkillTree reset listener of non-WillowPlayerController class",
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    if let Some((target, _)) = read_reset_delegate(vm, listener)?
+        && !is_pending_kill(vm, target)?
+    {
+        require_resident(vm, target, "ResetSkillTree: __OnSkillTreeReset__Delegate target")?;
+    }
+    Ok(())
+}
+
+/// Load-free, write-free preflight for `WillowPlayerController.ResetSkillTree` (NATIVE_MAYA_SKILL_TREE_GAPS.md
+/// §2.2 & §2.5). Returns `(tree_opt, role)`.
+fn preflight_reset(vm: &Vm, controller: ObjRef) -> Result<(Option<ObjRef>, u8), VmError> {
+    require_resident(vm, controller, RESET_WHAT)?;
+    let tree_prop = declared(vm, controller, "PlayerSkillTree", "an object property", is_object)?;
+    let tree_opt = object_value(vm.space.read(controller, PropAddr::scalar(tree_prop))?, "PlayerSkillTree")?;
+    let role_prop = declared(vm, controller, "Role", "a byte property", is_byte)?;
+    let role = match vm.space.read(controller, PropAddr::scalar(role_prop))? {
+        Value::Byte(b) => *b,
+        other => {
+            return Err(bad_reset(format!(
+                "Role holds a {}, not a byte",
+                other.kind_name()
+            )));
+        }
+    };
+    if let Some(tree) = tree_opt {
+        require_resident(vm, tree, "ResetSkillTree: PlayerSkillTree")?;
+        if !is_a(&vm.space, tree, TREE_CLASS).map_err(crate::skills::SkillError::from)? {
+            return Err(bad_reset(format!(
+                "PlayerSkillTree is {}, not {TREE_CLASS}",
+                class_path(vm, tree)
+            )));
+        }
+        if let Some(trees) = vm.service::<Trees>() {
+            let _ = trees
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+        }
+        let listeners = if let Some(svc) = vm.service::<TreeListeners>() {
+            svc.try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeListeners"))?
+                .snapshot(tree)
+        } else {
+            Vec::new()
+        };
+        for listener in listeners {
+            validate_reset_listener(vm, listener)?;
+        }
+    }
+    Ok((tree_opt, role))
+}
+
+/// `WillowPlayerController.HandleSkillTreeReset(int SkillPointsReturned)` (NATIVE_MAYA_SKILL_TREE_GAPS.md §2.3;
+/// UNVERIFIED): invokes `__OnSkillTreeReset__Delegate(refund)` if bound and target is not pending kill, then
+/// dispatches `UpdateSkillsAfterTreeReset()` on `listener`.
+fn handle_skill_tree_reset(
+    vm: &mut Vm,
+    listener: ObjRef,
+    refund: i32,
+    mutated: &mut bool,
+) -> Result<(), VmError> {
+    if let Some((target, func_name)) = read_reset_delegate(vm, listener)?
+        && !is_pending_kill(vm, target)?
+    {
+        require_resident(vm, target, "HandleSkillTreeReset: __OnSkillTreeReset__Delegate target")?;
+        let (t_class, t_state) = {
+            let o = vm.space.heap.get(target)?;
+            (o.class, o.state)
+        };
+        if let Some(func) = vm.find_method(t_class, &func_name, t_state)? {
+            *mutated = true;
+            vm.call(func, Some(target), vec![Value::Int(refund)])?;
+        }
+    }
+    let (l_class, l_state) = {
+        let o = vm.space.heap.get(listener)?;
+        (o.class, o.state)
+    };
+    if let Some(func) = vm.find_method(l_class, "UpdateSkillsAfterTreeReset", l_state)? {
+        *mutated = true;
+        vm.call(func, Some(listener), Vec::new())?;
+    }
+    Ok(())
+}
+
+/// `WillowPlayerController.ResetSkillTree(bool bIgnoreProficiencies, optional bool bIsCharacterLoad)` in Off
+/// (NATIVE_MAYA_SKILL_TREE_GAPS.md §2.2 & §2.5; UNVERIFIED).
+pub fn reset_skill_tree(
+    vm: &mut Vm,
+    controller: ObjRef,
+    b_ignore_proficiencies: bool,
+    b_is_character_load: bool,
+) -> Result<i32, VmError> {
+    let (tree_opt, role) = preflight_reset(vm, controller)?;
+    let mut mutated = false;
+    let refund = if let Some(tree) = tree_opt {
+        let trees = install(vm)?;
+        let mut guard = trees
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+        if let Some(st) = guard.get_mut(tree) {
+            let r = st.reset(b_ignore_proficiencies)?;
+            mutated = true;
+            r
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let map_err = |e: VmError, did_mutate: bool| {
+        if did_mutate { after_write(e) } else { e }
+    };
+    if let Some(tree) = tree_opt {
+        let listeners_svc = install_listeners(vm)?;
+        let mut idx = 0usize;
+        loop {
+            let listener = {
+                let guard = listeners_svc
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeListeners"))?;
+                guard.snapshot(tree).get(idx).copied()
+            };
+            let Some(listener) = listener else {
+                break;
+            };
+            idx += 1;
+            validate_reset_listener(vm, listener).map_err(|e| map_err(e, mutated))?;
+            handle_skill_tree_reset(vm, listener, refund, &mut mutated)
+                .map_err(|e| map_err(e, mutated))?;
+        }
+    }
+    if role == ROLE_AUTHORITY && !b_is_character_load {
+        let (c_class, c_state) = {
+            let o = vm.space.heap.get(controller)?;
+            (o.class, o.state)
+        };
+        if let Some(func) = vm
+            .find_method(c_class, "ClientResetSkillTree", c_state)
+            .map_err(|e| map_err(e, mutated))?
+        {
+            vm.call(func, Some(controller), vec![Value::Bool(b_ignore_proficiencies)])
+                .map_err(|e| map_err(e, mutated))?;
+        }
+    }
+    Ok(refund)
+}
+
+/// Drains [`PendingSkillTreeLoads`] in FIFO order, resolving each request's `path` outside the native with `resolve`
+/// and invoking `WillowPlayerController.RunStreamingDataEvent(EventName, EventInstigator, OtherEventParticipantObject,
+/// IntParam, FloatParam)` on `request.player_context` (NATIVE_MAYA_SKILL_TREE_GAPS.md §2.4–§2.5; UNVERIFIED).
+/// Returns the number of requests delivered.
+pub fn deliver_pending_skill_tree_loads(
+    vm: &mut Vm,
+    mut resolve: impl FnMut(&mut Vm, &SkillTreeRequest) -> Result<Option<ObjRef>, VmError>,
+) -> Result<usize, VmError> {
+    let queue = pending(vm)?;
+    let mut delivered = 0usize;
+    loop {
+        let next = {
+            let mut guard = queue
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::init::PendingSkillTreeLoads"))?;
+            if guard.requests.is_empty() {
+                None
+            } else {
+                Some(guard.requests.remove(0))
+            }
+        };
+        let Some(req) = next else {
+            break;
+        };
+        let loaded_def = resolve(vm, &req)?;
+        let (c_class, c_state) = {
+            let o = vm.space.heap.get(req.player_context)?;
+            (o.class, o.state)
+        };
+        let func = vm
+            .find_method(c_class, "RunStreamingDataEvent", c_state)?
+            .ok_or_else(|| {
+                bad(format!(
+                    "{} has no RunStreamingDataEvent method",
+                    class_path(vm, req.player_context)
+                ))
+            })?;
+        let event_name = vm.space.names.intern(&req.event);
+        vm.call(
+            func,
+            Some(req.player_context),
+            vec![
+                Value::Name(event_name),
+                Value::Object(req.payload),
+                Value::Object(loaded_def),
+                Value::Int(req.int_param),
+                Value::Float(req.float_param),
+            ],
+        )?;
+        delivered += 1;
+    }
+    Ok(delivered)
+}
 
 /// P4: the globals' `ThePlayerPawnDataManager`, None meaning no request. A world without globals answers its own
 /// `NotYet`, unchanged.
@@ -289,12 +568,14 @@ fn tree_class(vm: &mut Vm, resolved: Result<ClassId, VmError>, tree_prop: PropId
     Ok(class)
 }
 
-/// P1 to P6 in the note's order (module documentation). Nothing is written and nothing is loaded.
-fn preflight(vm: &mut Vm, controller: ObjRef, resolved: Result<ClassId, VmError>) -> Result<Plan, VmError> {
-    let tree_prop = declared(vm, controller, "PlayerSkillTree", "an object property", is_object)?;
-    if object_value(vm.space.read(controller, PropAddr::scalar(tree_prop))?, "PlayerSkillTree")?.is_some() {
-        return Err(existing_tree());
-    }
+/// P1 to P6 in the note's order (module documentation) for a fresh tree (`PlayerSkillTree == None`).
+/// Nothing is written and nothing is loaded.
+fn preflight_fresh(
+    vm: &mut Vm,
+    controller: ObjRef,
+    tree_prop: PropId,
+    resolved: Result<ClassId, VmError>,
+) -> Result<Plan, VmError> {
     let tree_class = tree_class(vm, resolved, tree_prop)?;
     let manager = pawn_data_manager(vm)?;
     let class = player_class(vm, controller)?;
@@ -307,10 +588,18 @@ fn preflight(vm: &mut Vm, controller: ObjRef, resolved: Result<ClassId, VmError>
 }
 
 /// `InitPlayerSkillTree()` on `controller` (module documentation).
-/// The setup result ([`setup`]) is read from the VM, as the bound native reads it.
+/// - When `PlayerSkillTree` is already non-`None` (P2, NATIVE_MAYA_SKILL_TREE_GAPS.md §2.1 & §2.5): skips allocation,
+///   globals/player-class reads, and streaming requests, and executes [`reset_skill_tree`]`(vm, controller, false, false)`.
+/// - When `PlayerSkillTree` is `None`: allocates a new `PlayerSkillTree`, sets `outer` and `PlayerSkillTree`, and
+///   records any dotted `SkillTreePath` request in [`PendingSkillTreeLoads`].
 pub fn init_player_skill_tree(vm: &mut Vm, controller: ObjRef) -> Result<(), VmError> {
+    let tree_prop = declared(vm, controller, "PlayerSkillTree", "an object property", is_object)?;
+    if object_value(vm.space.read(controller, PropAddr::scalar(tree_prop))?, "PlayerSkillTree")?.is_some() {
+        let _ = reset_skill_tree(vm, controller, false, false)?;
+        return Ok(());
+    }
     let resolved = setup_result(vm)?;
-    let plan = preflight(vm, controller, resolved)?;
+    let plan = preflight_fresh(vm, controller, tree_prop, resolved)?;
     // The queue's borrow, taken before W1 when there is a request (review r1 of #475).
     let queue = pending(vm)?;
     let mut held = match plan.request {
@@ -334,7 +623,18 @@ pub fn init_player_skill_tree(vm: &mut Vm, controller: ObjRef) -> Result<(), VmE
     rest(vm).map_err(after_write)
 }
 
-/// Binds the native in `ParityMode::Off` by its declaration's key; Reference binds nothing (module documentation).
+fn bool_arg(c: &NativeCall<'_>, i: usize, name: &str) -> Result<bool, VmError> {
+    match c.arg(i)? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad_reset(format!(
+            "{name}: expected a bool, found {}",
+            other.kind_name()
+        ))),
+    }
+}
+
+/// Binds `InitPlayerSkillTree` and `ResetSkillTree` in `ParityMode::Off` by each declaration's key; Reference binds
+/// nothing (module documentation).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pack;
 
@@ -344,6 +644,8 @@ impl NativePack for Pack {
             return Ok(());
         }
         pending(vm)?;
+        install(vm)?;
+        install_listeners(vm)?;
         // P3's class metadata, resolved at setup (reviews r1 and r2 of #475); its result, error included, is kept.
         setup(vm)?;
         ow_combat::hit::bind(
@@ -353,6 +655,30 @@ impl NativePack for Pack {
                 let controller = c.this.ok_or_else(|| bad("called without a controller"))?;
                 init_player_skill_tree(c.vm, controller)?;
                 Ok(Value::None)
+            }),
+        )?;
+        ow_combat::hit::bind(
+            vm,
+            RESET_PATH,
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                let controller = c.this.ok_or_else(|| bad_reset("called without a controller"))?;
+                let ignore_prof = bool_arg(c, 0, "bIgnoreProficiencies")?;
+                let is_char_load = if c.has(1) {
+                    match c.arg(1)? {
+                        Value::Bool(b) => *b,
+                        Value::None => false,
+                        other => {
+                            return Err(bad_reset(format!(
+                                "bIsCharacterLoad: expected a bool, found {}",
+                                other.kind_name()
+                            )));
+                        }
+                    }
+                } else {
+                    false
+                };
+                let refund = reset_skill_tree(c.vm, controller, ignore_prof, is_char_load)?;
+                Ok(Value::Int(refund))
             }),
         )
     }

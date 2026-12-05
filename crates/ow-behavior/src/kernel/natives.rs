@@ -471,6 +471,74 @@ pub fn with_provider<T>(
     }
 }
 
+/// Fires `event` on every provider binding registered on kernel process `pid` whose provider definition equals
+/// `definition` (by `ObjRef` identity), in registration order, with `link_filter` and `payload`
+/// (NATIVE_MAYA_SKILL_TREE_GAPS.md §4.2; UNVERIFIED).
+///
+/// Preflights borrow availability across all matching bindings before firing any (an already lent-out re-entrant
+/// provider refuses write-free with `NotYet`). Zero matching bindings is a silent no-op. Any `NotYet` raised after a
+/// prior matching binding has already fired carries `after_partial_writes` semantics (no rollback).
+pub fn fire_provider_event_for_definition(
+    vm: &mut Vm,
+    pid: i32,
+    definition: ObjRef,
+    event: &str,
+    link_filter: i32,
+    payload: &[Option<ObjRef>],
+) -> Result<(), VmError> {
+    let k = kernel(vm)?;
+    let matching: Vec<u64> = {
+        let guard = borrow(&k)?;
+        let Some(proc) = guard.processes.get(&pid) else {
+            return Ok(());
+        };
+        let mut ids = Vec::new();
+        for b in &proc.providers {
+            if b.definition == definition {
+                if b.provider.is_none() {
+                    return Err(NotYet::not_read(
+                        "a kernel native reaching a provider whose behavior is running (re-entrant use is not modelled)",
+                        RECORD,
+                    )
+                    .into());
+                }
+                ids.push(b.binding_id);
+            }
+        }
+        ids
+    };
+    let mut fired_any = false;
+    for binding_id in matching {
+        let slot = {
+            let guard = borrow(&k)?;
+            guard
+                .processes
+                .get(&pid)
+                .and_then(|p| p.providers.iter().position(|b| b.binding_id == binding_id))
+        };
+        let Some(slot) = slot else {
+            continue;
+        };
+        let res = lend(vm, pid, slot, |vm, p| {
+            p.fire_event(vm, event, &Default::default(), link_filter, payload).map_err(|e| match e {
+                BehaviorError::Vm(v) => v,
+                other => VmError::Script {
+                    function: event.to_string(),
+                    message: other.to_string(),
+                },
+            })
+        });
+        match res {
+            Ok(()) => fired_any = true,
+            Err(VmError::NotYet(n)) if fired_any => {
+                return Err(n.after_partial_writes().into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Runs one `BehaviorKernel` tick (#833 §4.2, §4.4; UNVERIFIED):
 /// 1. drains `ProviderRemovalList` (removing pending providers from still-active consumers and releasing their
 ///    `Providers` refcounts into `ProvidersIndexFreeList`);
