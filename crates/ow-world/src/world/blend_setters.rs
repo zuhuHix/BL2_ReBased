@@ -247,6 +247,9 @@ fn gather_dfs(vm: &Vm, cur: ObjRef, target_name: NameId, visited: &mut BTreeSet<
 /// 2.A + gaps section 1: the matches to append, read-only and load-free.
 fn find_plan(c: &NativeCall<'_>, node: ObjRef) -> Result<Vec<Value>, VmError> {
     let vm: &Vm = c.vm;
+    if !resident(vm, node)? {
+        return Err(NotYet::not_read(FIND_NOT_LOADED, RECORD).into());
+    }
     let out_ok = vm
         .function(c.function)
         .and_then(|d| d.params.first())
@@ -415,6 +418,9 @@ fn blend_group(vm: &Vm, class: ClassId) -> Option<BlendGroup> {
 
 /// 2.B + gaps section 2: the writes, in order, decided before any of them.
 fn blend_plan(vm: &Vm, node: ObjRef, target: f32, time: f32) -> Result<Vec<(&'static str, Value)>, VmError> {
+    if !resident(vm, node)? {
+        return Err(NotYet::not_read(FIND_NOT_LOADED, RECORD).into());
+    }
     let class = vm.space.heap.get(node)?.class;
     let path = vm.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
     let Some(group) = blend_group(vm, class) else {
@@ -527,6 +533,9 @@ struct ActiveChildPlan {
 
 /// Gaps section 3: full write-free and load-free preflight for `AnimNodeBlendList.SetActiveChild`.
 fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result<ActiveChildPlan, VmError> {
+    if !resident(vm, node)? {
+        return Err(NotYet::not_read(FIND_NOT_LOADED, GAPS_RECORD).into());
+    }
     let class = vm.space.heap.get(node)?.class;
     let path = vm.space.classes.get_layout(class).map(|l| l.path().as_str()).unwrap_or("");
     if !BLEND_LIST_CLASSES.iter().any(|p| p.eq_ignore_ascii_case(path)) {

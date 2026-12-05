@@ -816,6 +816,61 @@ fn set_active_child_play_active_child_replay_anim_refpose_callback_and_camera_an
     let before = x.vm.space.heap.committed_writes();
     assert!(matches!(x.call(n, 0, 0.0), Err(VmError::Script { .. })));
     assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // Pre-Sol audit (`1e1ab18a9`):
+    // 1. Unloaded SkelComponent.Owner when bCauseActorAnimPlay == true refuses write-free (`NotRead`).
+    let unloaded_owner = x
+        .vm
+        .space
+        .alloc_stand_in(x.actor, "UnloadedOwner", Origin::Default { class: x.actor })
+        .unwrap();
+    x.set(comp, "Owner", Value::Object(Some(unloaded_owner)));
+    x.set(seq, "SkelComponent", Value::Object(Some(comp)));
+    x.set(seq, "bForceRefposeWhenNotPlaying", Value::Bool(false));
+    x.set(seq, "bCauseActorAnimPlay", Value::Bool(true));
+    x.set(seq, "bPlaying", Value::Bool(false));
+    let before = x.vm.space.heap.committed_writes();
+    match x.call(n, 0, 0.0).unwrap_err() {
+        VmError::NotYet(ny) => assert_eq!((ny.missing, ny.what.as_ref()), (Missing::NotRead, FIND_NOT_LOADED)),
+        other => panic!("expected NotRead on unloaded Owner, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "unloaded Owner refuses write-free");
+    assert_eq!(x.get(seq, "bPlaying"), Value::Bool(false));
+
+    // 2. Post-commit OnAnimPlay refusal carries `after_partial_writes` AFTER blend-list & sequence writes commit.
+    let mut x2 = list_fx();
+    let seq_p2 = decl(&mut x2.vm, "SeqNode", PropKind::Object { class: x2.willow_seq }).with_flags(PropertyDecl::PARAM);
+    let fail_fn = native(
+        &mut x2.vm,
+        "Engine.Actor.OnAnimPlay",
+        "Test.FailingActor.OnAnimPlay(object)",
+        x2.actor,
+        vec![seq_p2],
+    );
+    x2.vm.declare_method(x2.actor, "OnAnimPlay", None, fail_fn).unwrap();
+    x2.vm.register_native(
+        "Test.FailingActor.OnAnimPlay(object)",
+        Rc::new(|_| Err(NotYet::not_read("body stop inside OnAnimPlay", GAPS_RECORD).into())),
+    )
+    .unwrap();
+    let failing_actor = x2.make(x2.actor, "FailOwner");
+    let comp2 = x2.make(x2.component, "Mesh2");
+    x2.set(comp2, "Owner", Value::Object(Some(failing_actor)));
+    let seq2 = x2.make(x2.willow_seq, "PlaySeq2");
+    x2.set(seq2, "SkelComponent", Value::Object(Some(comp2)));
+    x2.set(seq2, "Rate", Value::Float(1.0));
+    x2.set(seq2, "bCauseActorAnimPlay", Value::Bool(true));
+    let n2 = x2.list_node(&[(Some(seq2), 1.0)]);
+    x2.set(n2, "bPlayActiveChild", Value::Bool(true));
+    match x2.call(n2, 0, 0.0).unwrap_err() {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(ow_core::notyet::is_partial_writes(&ny.what), "expected partial-writes mark, got: {}", ny.what);
+        }
+        other => panic!("expected NotRead with partial-writes mark, got {other:?}"),
+    }
+    assert_eq!(x2.get(seq2, "bPlaying"), Value::Bool(true), "sequence writes committed before OnAnimPlay");
+    assert!(x2.vm.native_shadows().is_empty(), "zero native shadows");
 }
 
 /// `ParityMode::Reference` leaves all eight blend-setter native keys unbound.
