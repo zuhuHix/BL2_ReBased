@@ -1317,3 +1317,102 @@ fn cooked_upk_associated_provider_idle_time_and_byte_min_effective_level() {
     assert_eq!(*vm.space.read(pool_o, PropAddr::scalar(p_last)).unwrap(), Value::Float(250.0));
     assert_eq!(*vm.space.read(pool_o, PropAddr::scalar(p_created)).unwrap(), Value::Bool(false));
 }
+
+#[test]
+fn apply_exp_level_up_wraps_mid_loop_not_yet_with_after_partial_writes() {
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o = PropKind::Object { class: obj_c };
+    let wpc_p = vec![
+        decl(&mut vm, "PlayerReplicationInfo", o.clone()),
+        decl(&mut vm, "PlayerClass", o.clone()),
+        decl(&mut vm, "bSuppressCoopLevelUpDing", PropKind::Bool),
+    ];
+    let wpc_c = vm.space.classes.define("WillowGame.WillowPlayerController", Some(obj_c), wpc_p).unwrap();
+    let pri_p = vec![
+        decl(&mut vm, "ExpLevel", PropKind::Int),
+        decl(&mut vm, "ExpPointsNextLevelAt", PropKind::Int),
+        decl(&mut vm, "LevelUpCount", PropKind::Int),
+    ];
+    let pri_c = vm.space.classes.define("WillowGame.WillowPlayerReplicationInfo", Some(obj_c), pri_p).unwrap();
+    let pool_p = vec![
+        decl(&mut vm, "Definition", o.clone()),
+        decl(&mut vm, "AssociatedProvider", o.clone()),
+        decl(&mut vm, "CurrentValue", PropKind::Float),
+        decl(&mut vm, "MinValue", PropKind::Float),
+        decl(&mut vm, "MaxValue", PropKind::Float),
+        decl(&mut vm, "LastCurrentValue", PropKind::Float),
+        decl(&mut vm, "LastMinValue", PropKind::Float),
+        decl(&mut vm, "LastMaxValue", PropKind::Float),
+        decl(&mut vm, "bCreatedAndNotModified", PropKind::Bool),
+    ];
+    let pool_c = vm.space.classes.define("WillowGame.ExperienceResourcePool", Some(obj_c), pool_p).unwrap();
+    // Register ExpLevelUp that advances level 1 -> 2 on call 1 (mutating heap), then refuses NotYet on call 2.
+    let mut lvl_decl = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowPlayerController.ExpLevelUp").unwrap(),
+        "WillowPlayerController.ExpLevelUp(bool)",
+    )
+    .with_owner(wpc_c);
+    let mut p_cheated = decl(&mut vm, "bCheated", PropKind::Bool);
+    p_cheated.flags |= PropertyDecl::PARAM;
+    lvl_decl.params = vec![p_cheated];
+    let lvl_fn = vm.declare_function(lvl_decl).unwrap();
+    vm.declare_method(wpc_c, "ExpLevelUp", None, lvl_fn).unwrap();
+    let pri_o = vm.space.alloc(pri_c, "Pri", None, Origin::Runtime).unwrap();
+    let calls = Rc::new(std::cell::Cell::new(0u32));
+    let calls_cb = calls.clone();
+    vm.register_native_for(
+        lvl_fn,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let n = calls_cb.get();
+            calls_cb.set(n + 1);
+            if n == 0 {
+                let p_lvl = c.vm.space.prop(pri_c, "ExpLevel").unwrap();
+                let p_next = c.vm.space.prop(pri_c, "ExpPointsNextLevelAt").unwrap();
+                c.vm.space.write(pri_o, PropAddr::scalar(p_lvl), Value::Int(2))?;
+                c.vm.space.write(pri_o, PropAddr::scalar(p_next), Value::Int(400))?;
+                Ok(Value::None)
+            } else {
+                Err(NotYet::not_read("second level-up synthetic stop", RECORD_OFF).into())
+            }
+        }),
+    )
+    .unwrap();
+    enable_headless_xp_presentation_no_op(&mut vm).unwrap();
+
+    let def_o = vm.space.alloc(obj_c, "Def", None, Origin::Runtime).unwrap();
+    let pcls_o = vm.space.alloc(obj_c, "PCls", None, Origin::Runtime).unwrap();
+    let wpc_o = vm.space.alloc(wpc_c, "Wpc", None, Origin::Runtime).unwrap();
+    let pool_o = vm.space.alloc(pool_c, "Pool", None, Origin::Runtime).unwrap();
+    for (target, field_name, val) in [
+        (wpc_o, "PlayerReplicationInfo", Value::Object(Some(pri_o))),
+        (wpc_o, "PlayerClass", Value::Object(Some(pcls_o))),
+        (pool_o, "Definition", Value::Object(Some(def_o))),
+        (pool_o, "AssociatedProvider", Value::Object(Some(wpc_o))),
+        (pool_o, "CurrentValue", Value::Float(500.0)),
+        (pri_o, "ExpLevel", Value::Int(1)),
+        (pri_o, "ExpPointsNextLevelAt", Value::Int(200)),
+    ] {
+        let cls = vm.space.heap.get(target).unwrap().class;
+        let prop = vm.space.prop(cls, field_name).unwrap();
+        vm.space.write(target, PropAddr::scalar(prop), val).unwrap();
+    }
+
+    let err = apply_exp_points_to_exp_level_off(&mut vm, pool_o, false).unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "mid-loop NotYet must be prefixed with partial writes: {n}"
+            );
+            assert!(n.what.contains("second level-up synthetic stop"), "{n}");
+        }
+        other => panic!("expected NotYet, got {other:?}"),
+    }
+    assert_eq!(calls.get(), 2);
+}

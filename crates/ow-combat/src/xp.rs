@@ -1068,61 +1068,66 @@ pub fn award_combat_experience_to_party_off(
     }
 
     // Resolve balanced enemy/player levels via IBalancedActor.GetExpLevel() and compute every player's final integer
-    // award before committing any ExpEarn (LOW-8).
-    let enemy_level = match (killed_actor, enemy_level_fn) {
-        (Some(k), Some(f)) => Some(call_balanced_exp_level_off(vm, k, f, WHAT_AWARD)?),
-        _ => None,
-    };
-    let mut planned: Vec<(ObjRef, i32, i32, FuncId)> = Vec::with_capacity(targets.len());
-    for target in targets {
-        let mut share = target.base_share;
-        if let (Some(e_lvl), Some(rows), Some(p_fn)) = (enemy_level, level_diff_rows.as_ref(), target.balanced_fn) {
-            let p_lvl = call_balanced_exp_level_off(vm, target.wpc, p_fn, WHAT_AWARD)?;
-            let diff = (i64::from(p_lvl) - i64::from(e_lvl)).unsigned_abs();
-            if diff > 0 {
-                let idx = usize::try_from(diff).unwrap_or(usize::MAX).min(rows.len()) - 1;
-                let scale = if p_lvl < e_lvl {
-                    struct_scalar_float(vm, &rows[idx], "HigherLevelEnemyExpScale", WHAT_AWARD)?
-                } else {
-                    struct_scalar_float(vm, &rows[idx], "LowerLevelEnemyExpScale", WHAT_AWARD)?
-                };
-                share = finite(WHAT_AWARD, "level-scaled share", scale * share)?;
-            }
-        }
-        let awarded = trunc_to_i32(
-            WHAT_AWARD,
-            "awarded combat XP",
-            finite(WHAT_AWARD, "pt_mult * share", target.pt_mult * share)?,
-        )?;
-        planned.push((target.wpc, target.player_level, awarded, target.earn_fn));
-    }
-
-    for (controller, player_level, amount, earn_fn) in planned {
-        with_state(vm, |s| {
-            if let Some(last) = s.kills.last_mut()
-                && last.killed == killed_actor
-            {
-                if let Some(e_lvl) = enemy_level {
-                    last.killed_level = e_lvl;
+    // award before committing any ExpEarn (LOW-8). Wrap post-preflight calls and party commits with
+    // `after_counted_writes` so any `NotYet` after a heap write/draw/load carries `"stopped after partial writes: "`.
+    let before = ow_world::pools::Counters::read(vm);
+    let committed: Result<(), VmError> = (|| {
+        let enemy_level = match (killed_actor, enemy_level_fn) {
+            (Some(k), Some(f)) => Some(call_balanced_exp_level_off(vm, k, f, WHAT_AWARD)?),
+            _ => None,
+        };
+        let mut planned: Vec<(ObjRef, i32, i32, FuncId)> = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut share = target.base_share;
+            if let (Some(e_lvl), Some(rows), Some(p_fn)) = (enemy_level, level_diff_rows.as_ref(), target.balanced_fn) {
+                let p_lvl = call_balanced_exp_level_off(vm, target.wpc, p_fn, WHAT_AWARD)?;
+                let diff = (i64::from(p_lvl) - i64::from(e_lvl)).unsigned_abs();
+                if diff > 0 {
+                    let idx = usize::try_from(diff).unwrap_or(usize::MAX).min(rows.len()) - 1;
+                    let scale = if p_lvl < e_lvl {
+                        struct_scalar_float(vm, &rows[idx], "HigherLevelEnemyExpScale", WHAT_AWARD)?
+                    } else {
+                        struct_scalar_float(vm, &rows[idx], "LowerLevelEnemyExpScale", WHAT_AWARD)?
+                    };
+                    share = finite(WHAT_AWARD, "level-scaled share", scale * share)?;
                 }
-                last.credits.push(Credit { controller, player_level, amount });
             }
-        })?;
-        note(
-            vm,
-            format!(
-                "AwardCombatExperienceToParty player_level={player_level} victim_level={} ExpEarn({amount}, 1, 1)",
-                enemy_level.unwrap_or(0)
-            ),
-        )?;
-        // Reconciled #848 §2.3: WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1)).
-        let args = vec![Value::Int(amount), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)];
-        vm.call(earn_fn, Some(controller), args)?;
-        if enemy_level.is_some() {
-            vm.log.push(HEADLESS_LEVIATHAN_XP_LINE.into());
+            let awarded = trunc_to_i32(
+                WHAT_AWARD,
+                "awarded combat XP",
+                finite(WHAT_AWARD, "pt_mult * share", target.pt_mult * share)?,
+            )?;
+            planned.push((target.wpc, target.player_level, awarded, target.earn_fn));
         }
-    }
-    Ok(())
+
+        for (controller, player_level, amount, earn_fn) in planned {
+            with_state(vm, |s| {
+                if let Some(last) = s.kills.last_mut()
+                    && last.killed == killed_actor
+                {
+                    if let Some(e_lvl) = enemy_level {
+                        last.killed_level = e_lvl;
+                    }
+                    last.credits.push(Credit { controller, player_level, amount });
+                }
+            })?;
+            note(
+                vm,
+                format!(
+                    "AwardCombatExperienceToParty player_level={player_level} victim_level={} ExpEarn({amount}, 1, 1)",
+                    enemy_level.unwrap_or(0)
+                ),
+            )?;
+            // Reconciled #848 §2.3: WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1)).
+            let args = vec![Value::Int(amount), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)];
+            vm.call(earn_fn, Some(controller), args)?;
+            if enemy_level.is_some() {
+                vm.log.push(HEADLESS_LEVIATHAN_XP_LINE.into());
+            }
+        }
+        Ok(())
+    })();
+    committed.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1263,6 +1268,7 @@ pub fn exp_earn_off(
     }
 
     let mut gained = 0i32;
+    let before = ow_world::pools::Counters::read(vm);
     if will_update {
         gained = trunc_to_i32(WHAT_EARN, "gained experience", finite(WHAT_EARN, "new_val - current", new_val - current)?)?;
         vm.space
@@ -1287,7 +1293,8 @@ pub fn exp_earn_off(
     }
     // Local player controller HUD/LCD XP bar update.
     vm.log.push(HEADLESS_LCD_EXP_LINE.into());
-    notify_exp_earn_observer(vm, wpc, exp, source, exp_type_arg, gained, new_val)?;
+    notify_exp_earn_observer(vm, wpc, exp, source, exp_type_arg, gained, new_val)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     Ok(gained)
 }
 
@@ -1419,44 +1426,76 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
                     .into());
                 }
             }
-        }
-        let mut did_level_up = false;
-        let bound = usize::try_from(max_level.max(0)).unwrap_or(0).saturating_add(1);
-        for _ in 0..bound {
-            let cur_next = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
-            let cur_level = scalar_int(vm, pri, "ExpLevel", WHAT_APPLY)?;
-            let cur_val = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
-            if (cur_next as f32) > cur_val || cur_next < 1 || cur_level >= max_level {
-                break;
-            }
-            if call_method(vm, wpc, "ExpLevelUp", vec![Value::Bool(cheated)])?.is_none() {
-                return Err(bad(WHAT_APPLY, "WillowPlayerController has no ExpLevelUp method"));
-            }
-            // UNVERIFIED (fitted): WillowPlayerController.bSuppressCoopLevelUpDing suppresses LevelUpCount / ding.
-            let suppress = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
-            if !suppress {
-                did_level_up = true;
-            }
-            let after_level = scalar_int(vm, pri, "ExpLevel", WHAT_APPLY)?;
-            let after_next = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
-            if after_level <= cur_level && after_next == cur_next {
-                return Err(bad(WHAT_APPLY, "ExpLevelUp did not advance ExpLevel or ExpPointsNextLevelAt"));
-            }
-        }
-        if did_level_up {
             let pri_class = vm.space.heap.get(pri)?.class;
-            let p = vm.space.prop(pri_class, "LevelUpCount").ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
+            let p_lvl_cnt = vm
+                .space
+                .prop(pri_class, "LevelUpCount")
+                .ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
             let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
-            let next_count = count
-                .checked_add(1)
-                .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
-            vm.space.write(pri, PropAddr::scalar(p), Value::Int(next_count))?;
-            vm.log.push(HEADLESS_LEVEL_REPLICATION_LINE.into());
+            if let Some(next_count) = count.checked_add(1) {
+                vm.space
+                    .heap
+                    .check_write_in(&vm.space.classes, pri, PropAddr::scalar(p_lvl_cnt), &[], &Value::Int(next_count))
+                    .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
+            }
         }
-        // LOW-6 & MED-4: Pool snapshot tail runs unconditionally (even when did_level_up == false), never writing MaxValue.
-        snapshot_exp_pool_off(vm, pool)?;
+        let before = ow_world::pools::Counters::read(vm);
+        let committed: Result<(), VmError> = (|| {
+            let mut did_level_up = false;
+            let bound = usize::try_from(max_level.max(0)).unwrap_or(0).saturating_add(1);
+            for _ in 0..bound {
+                let cur_next = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
+                let cur_level = scalar_int(vm, pri, "ExpLevel", WHAT_APPLY)?;
+                let cur_val = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
+                if (cur_next as f32) > cur_val || cur_next < 1 || cur_level >= max_level {
+                    break;
+                }
+                let wpc_obj = vm.space.heap.get(wpc)?;
+                let (wpc_class, wpc_state) = (wpc_obj.class, wpc_obj.state);
+                let f = match vm.find_loaded_method(wpc_class, "ExpLevelUp", wpc_state) {
+                    Some(Some(f)) => f,
+                    Some(None) => return Err(bad(WHAT_APPLY, "WillowPlayerController has no ExpLevelUp method")),
+                    None => {
+                        return Err(NotYet::not_read(
+                            format!("{WHAT_APPLY}: class code for WillowPlayerController.ExpLevelUp is not loaded"),
+                            RECORD_OFF,
+                        )
+                        .into());
+                    }
+                };
+                vm.call(f, Some(wpc), vec![Value::Bool(cheated)])?;
+                // UNVERIFIED (fitted): WillowPlayerController.bSuppressCoopLevelUpDing suppresses LevelUpCount / ding.
+                let suppress = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
+                if !suppress {
+                    did_level_up = true;
+                }
+                let after_level = scalar_int(vm, pri, "ExpLevel", WHAT_APPLY)?;
+                let after_next = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
+                if after_level <= cur_level && after_next == cur_next {
+                    return Err(bad(WHAT_APPLY, "ExpLevelUp did not advance ExpLevel or ExpPointsNextLevelAt"));
+                }
+            }
+            if did_level_up {
+                let pri_class = vm.space.heap.get(pri)?.class;
+                let p = vm
+                    .space
+                    .prop(pri_class, "LevelUpCount")
+                    .ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
+                let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
+                let next_count = count
+                    .checked_add(1)
+                    .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
+                vm.space.write(pri, PropAddr::scalar(p), Value::Int(next_count))?;
+                vm.log.push(HEADLESS_LEVEL_REPLICATION_LINE.into());
+            }
+            // LOW-6 & MED-4: Pool snapshot tail runs unconditionally (even when did_level_up == false), never writing MaxValue.
+            snapshot_exp_pool_off(vm, pool)?;
+            Ok(())
+        })();
+        committed.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     } else {
         // Clear fitted suppress flag (UNVERIFIED (fitted)), then run the pool snapshot tail.
+        let before = ow_world::pools::Counters::read(vm);
         let wpc_class = vm.space.heap.get(wpc)?.class;
         let p = vm
             .space
@@ -1467,7 +1506,7 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
             .check_write_in(&vm.space.classes, wpc, PropAddr::scalar(p), &[], &Value::Bool(false))
             .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
         vm.space.write(wpc, PropAddr::scalar(p), Value::Bool(false))?;
-        snapshot_exp_pool_off(vm, pool)?;
+        snapshot_exp_pool_off(vm, pool).map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     }
     Ok(())
 }
