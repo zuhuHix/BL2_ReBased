@@ -690,7 +690,7 @@ fn register_get_inventory_pawn_is_idempotent_in_both_orders_and_reference_invari
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let (e, w) = (engine(), willow_game());
+        let (e, w) = (engine(), willow_game_with(Some("Bool")));
         let defs = DefStore::from_synthetic(
             &dir,
             &[("Engine.upk", e.as_slice()), ("WillowGame.upk", w.as_slice())],
