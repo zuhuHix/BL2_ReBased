@@ -3715,3 +3715,69 @@ fn copy_gaps_pawn_cache_anim_nodes_svehicle_mat_and_reference() {
     ow_vm::api::NativePack::register(&crate::world::Pack, &mut ref_vm).unwrap();
     assert!(!ref_vm.is_bound_in(crate::world::tree_lookup::PACKAGE, CACHE_ANIM_NODES));
 }
+
+/// Pre-Sol audit (`fff309728` §2 & §7.3):
+/// - `MorphSets` lookup is preflighted write-free when `MorphName != None` (unloaded `MorphTargetSet` refuses before
+///   copying or writing anything), while `MorphName == None` never dereferences `MorphSets`;
+/// - `Pawn.CacheAnimNodes()` refuses write-free when `pawn` or `Mesh` is unloaded.
+#[test]
+fn copy_gaps_morph_preflight_and_cache_anim_nodes_residency_boundaries() {
+    // 1. Unloaded MorphTargetSet + non-None MorphName -> write-free refusal in preflight;
+    //    unloaded MorphTargetSet + MorphName == None -> succeeds without loading.
+    let (vm, _dir, lazy_mset, _) = handles_store();
+    let mut x = Fx::on(vm, Shape::Good);
+    let o = PropKind::Object { class: x.object };
+    let mb_base = x.vm.space.classes.by_path(MORPH_BASE).unwrap();
+    let mp_cls = class(&mut x.vm, MORPH_POSE, mb_base, &[
+        ("SkelComponent", o.clone()),
+        ("Target", o),
+        ("MorphName", PropKind::Name),
+    ]);
+    let t = diamond(&mut x);
+    let pose = x.vm.space.alloc(mp_cls, "Pose0", None, Origin::Runtime).unwrap();
+    let smile = x.vm.space.names.intern("Smile");
+    x.set(pose, "MorphName", Value::Name(smile));
+    x.set(t.root, "RootMorphNodes", Fx::objects(&[pose]));
+
+    let comp = x.component();
+    x.set(comp, "MorphSets", Fx::objects(&[lazy_mset]));
+    let e = not_yet(refused_clean(&mut x, comp, t.root));
+    assert_eq!(e, not_yet(crate::world::anim_node_lookup::refusal()), "unloaded MorphTargetSet refuses write-free");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_mset), "nothing loaded");
+
+    // With MorphName == None, FindMorphTarget never dereferences MorphSets (so lazy_mset is NOT loaded or refused
+    // as an unloaded handle; preflight reaches the existing component-pass NotPorted refusal for non-empty MorphSets).
+    x.set(pose, "MorphName", Value::Name(NameId::NONE));
+    let e2 = not_yet(refused_clean(&mut x, comp, t.root));
+    assert_eq!(e2.missing, Missing::NotPorted, "MorphName == None skipped MorphSets dereference");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_mset), "unreferenced MorphTargetSet stayed unloaded");
+
+    // 2. Pawn.CacheAnimNodes() with unloaded pawn or unloaded mesh refuses write-free.
+    let (vm2, _dir2, lazy_obj, _) = handles_store();
+    let mut x2 = Fx::on(vm2, Shape::Good);
+    register(&mut x2.vm).unwrap();
+    let o2 = PropKind::Object { class: x2.object };
+    let pawn_cls = class(&mut x2.vm, "Engine.Pawn", x2.object, &[
+        ("Mesh", o2.clone()),
+        ("SlotNodes", arr(o2)),
+    ]);
+    let fid = x2
+        .vm
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ObjectPath::parse("Engine.Pawn.CacheAnimNodes").unwrap(),
+                CACHE_ANIM_NODES,
+            )
+            .with_owner(pawn_cls),
+        )
+        .unwrap();
+    let before = x2.vm.space.heap.committed_writes();
+    assert!(x2.vm.call(fid, Some(lazy_obj), vec![]).is_err(), "unloaded pawn refuses");
+    assert_eq!(x2.vm.space.heap.committed_writes(), before);
+    let pawn = x2.vm.space.alloc(pawn_cls, "P0", None, Origin::Runtime).unwrap();
+    x2.set(pawn, "Mesh", Value::Object(Some(lazy_obj)));
+    let before = x2.vm.space.heap.committed_writes();
+    assert!(x2.vm.call(fid, Some(pawn), vec![]).is_err(), "unloaded mesh refuses");
+    assert_eq!(x2.vm.space.heap.committed_writes(), before);
+    assert!(x2.vm.defs.is_unloaded(&x2.vm.space, lazy_obj), "nothing loaded");
+}

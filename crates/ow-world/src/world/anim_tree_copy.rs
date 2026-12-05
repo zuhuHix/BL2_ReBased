@@ -221,19 +221,25 @@ fn unloaded(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 /// `self.SlotNodes`.
 fn cache_anim_nodes_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| script(format!("{CACHE_ANIM_NODES} called without an object")))?;
+    unloaded(c.vm, pawn)?;
     let Some(mesh) = object_field(c.vm, pawn, "Mesh")? else {
         return Ok(Value::None);
     };
-    let slot_class = c.vm.space.classes.by_path(SLOT);
+    unloaded(c.vm, mesh)?;
     let ticks = elements(&read(c.vm, mesh, "AnimTickArray")?, "AnimTickArray")?;
     let mut slot_nodes = elements(&read(c.vm, pawn, "SlotNodes")?, "SlotNodes")?;
-    if let Some(sc) = slot_class {
-        for entry in ticks {
-            if let Some(node) = object_of(&entry)
-                && c.vm.space.classes.is_child_of(class_of(c.vm, node)?, sc)
-            {
-                slot_nodes.push(Value::Object(Some(node)));
-            }
+    let slot_class = c
+        .vm
+        .space
+        .classes
+        .by_path(SLOT)
+        .filter(|&sc| c.vm.space.classes.get_layout(sc).is_some_and(|l| l.is_defined()))
+        .ok_or_else(|| event_not_read(cast_undefined(SLOT)))?;
+    for entry in ticks {
+        if let Some(node) = object_of(&entry)
+            && c.vm.space.classes.is_child_of(class_of(c.vm, node)?, slot_class)
+        {
+            slot_nodes.push(Value::Object(Some(node)));
         }
     }
     write(c.vm, pawn, "SlotNodes", Value::array(slot_nodes))?;
@@ -542,10 +548,11 @@ fn planned_tick_order(
         if listed.contains(&c) {
             continue;
         }
-        if let PlannedNode::External(o) = c
-            && int(&read(vm, o, "NodeTickTag")?) == next_tag
-        {
-            continue;
+        if let PlannedNode::External(o) = c {
+            unloaded(vm, o)?;
+            if int(&read(vm, o, "NodeTickTag")?) == next_tag {
+                continue;
+            }
         }
         let mut ready = true;
         let p_list: Vec<PlannedNode> = match &rebuilt {
@@ -562,7 +569,14 @@ fn planned_tick_order(
         for p in p_list {
             let in_list = match p {
                 PlannedNode::Copy(_) => listed.contains(&p),
-                PlannedNode::External(o) => listed.contains(&p) || int(&read(vm, o, "NodeTickTag")?) == next_tag,
+                PlannedNode::External(o) => {
+                    if listed.contains(&p) {
+                        true
+                    } else {
+                        unloaded(vm, o)?;
+                        int(&read(vm, o, "NodeTickTag")?) == next_tag
+                    }
+                }
             };
             if !in_list {
                 ready = false;
@@ -697,10 +711,27 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
             }
             if is_a(vm, mc, MORPH_POSE) {
                 read(vm, m, "Target")?;
-                read(vm, m, "MorphName")?;
+                let mn = name_of(vm, m, "MorphName")?;
+                if mn != NameId::NONE {
+                    // Preflight `FindMorphTarget` load-free so unloaded `MorphSets`/`Targets` refuse write-free.
+                    let _ = find_morph_target(vm, component, mn)?;
+                }
             } else if is_a(vm, mc, MORPH_MULTI_POSE) {
                 elements(&read(vm, m, "Targets")?, "Targets")?;
-                elements(&read(vm, m, "MorphNames")?, "MorphNames")?;
+                for nv in elements(&read(vm, m, "MorphNames")?, "MorphNames")? {
+                    match nv {
+                        Value::Name(mn) if mn != NameId::NONE => {
+                            let _ = find_morph_target(vm, component, mn)?;
+                        }
+                        Value::Name(_) | Value::None => {}
+                        other => {
+                            return Err(script(format!(
+                                "MorphNames holds {}, not a name",
+                                other.kind_name()
+                            )));
+                        }
+                    }
+                }
             }
         }
     }
