@@ -2630,3 +2630,278 @@ fn clear_state_refuses_inherited_skipped_aidef_node_list_and_allows_child_overri
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r3 P2 (Finding 1): when a base CDO (`Default__AIDefinition`) skips `NodeList` and a derived CDO
+/// (`Default__DerivedAIDefinition`) supplies a valid empty `NodeList`, the derived CDO and exports inheriting it must
+/// clear the inherited skip mark so `ClearState` proceeds cleanly; a sibling subclass whose CDO does not override
+/// `NodeList` keeps the inherited skip mark and refuses write-free.
+#[test]
+fn clear_state_clears_inherited_skip_when_derived_cdo_overrides_base_cdo() {
+    use ow_package::testkit::ints;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-derived-cdo-override-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        let tree_st = {
+            let mut e = ow_package::testkit::Export::new(t.import("ScriptStruct"), "AITreeData", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let derived_ai_def = t.class("DerivedAIDefinition", ai_def);
+        let still_skipped_ai_def = t.class("StillSkippedAIDefinition", ai_def);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+
+        // Base CDO skips NodeList (malformed 1-byte ArrayProperty payload).
+        let mut base_cdo = ints(&[0]);
+        base_cdo.extend(t.p.tag("NodeList", "ArrayProperty", &[0x01]));
+        base_cdo.extend_from_slice(&t.none);
+        t.p.add_export(ai_def, "Default__AIDefinition", base_cdo);
+
+        // Derived CDO overrides NodeList with a clean empty array.
+        let mut derived_cdo = ints(&[0]);
+        derived_cdo.extend(t.p.array_tag("NodeList", 0, &[]));
+        derived_cdo.extend_from_slice(&t.none);
+        t.p.add_export(derived_ai_def, "Default__DerivedAIDefinition", derived_cdo);
+
+        // Sibling CDO omits NodeList (inherits base CDO skip).
+        let mut sibling_cdo = ints(&[0]);
+        sibling_cdo.extend_from_slice(&t.none);
+        t.p.add_export(still_skipped_ai_def, "Default__StillSkippedAIDefinition", sibling_cdo);
+
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let derived_imp = t.p.add_import("Core", "Class", pkg, "DerivedAIDefinition");
+        let sibling_imp = t.p.add_import("Core", "Class", pkg, "StillSkippedAIDefinition");
+
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        t.p.add_export(derived_imp, "AIDef_InheritsCleanDerived", empty.clone());
+        t.p.add_export(sibling_imp, "AIDef_InheritsSkippedBase", empty);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_DerivedCdoAI.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let derived_cls = vm.find_class("GearboxFramework.DerivedAIDefinition").unwrap();
+    let sibling_cls = vm.find_class("GearboxFramework.StillSkippedAIDefinition").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let p_nodes = vm.space.prop(derived_cls, "NodeList").unwrap();
+    let p_nodes_sib = vm.space.prop(sibling_cls, "NodeList").unwrap();
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+
+    let clean_export = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_DerivedCdoAI.AIDef_InheritsCleanDerived").unwrap())
+        .unwrap()
+        .unwrap();
+    let base_cdo = vm.defs.class_default(&mut vm.space, "GearboxFramework.AIDefinition").unwrap();
+    let derived_cdo = vm.defs.class_default(&mut vm.space, "GearboxFramework.DerivedAIDefinition").unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, base_cdo, p_nodes), "base CDO keeps skip taint");
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, derived_cdo, p_nodes),
+        "derived CDO clean override clears base CDO skip taint"
+    );
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, clean_export, p_nodes),
+        "export inheriting derived CDO must not carry base CDO skip taint"
+    );
+
+    let comp = vm.instantiate(ai_comp_cls, "Comp_DerivedCdo").unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(clean_export))).unwrap();
+    vm.call(f_clear, Some(comp), vec![]).unwrap();
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(None));
+
+    // Sibling export whose CDO did NOT override NodeList still inherits the base CDO skip and refuses write-free.
+    let skipped_export = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_DerivedCdoAI.AIDef_InheritsSkippedBase").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, skipped_export, p_nodes_sib),
+        "sibling export inheriting un-overridden base CDO must stay tainted"
+    );
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(skipped_export))).unwrap();
+    let before = vm.space.heap.committed_writes();
+    match vm.call(f_clear, Some(comp), vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("AIDef.NodeList was skipped"), "{n}");
+        }
+        other => panic!("expected NotRead for sibling inheriting skipped base CDO, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r3 P2 (Finding 2): a `NodeList` array element whose declared `Action` field is malformed (silently dropped by
+/// the nested struct decoder, leaving null in the slot) must mark `NodeList` tainted in `is_skipped_or_inherited`
+/// (both when overriding a skipped archetype AND on a standalone object) so `ClearState` refuses write-free with
+/// `NotRead` instead of seeing a default null `Action`.
+#[test]
+fn clear_state_refuses_partially_decoded_node_list_with_malformed_nested_action() {
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-partial-nodelist-action-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        let tree_st = {
+            let mut e = Export::new(t.import("ScriptStruct"), "AITreeData", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        t.prop("Object", tree_st, "Action", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let ai_def_imp = t.p.add_import("Core", "Class", pkg, "AIDefinition");
+
+        // Base archetype with top-level skipped NodeList.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("NodeList", "ArrayProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(ai_def_imp, "AIDef_BaseSkipped", arch_body);
+
+        // One AITreeData element whose declared `Action` ObjectProperty tag has a malformed 1-byte payload.
+        let mut bad_elem = Vec::new();
+        bad_elem.extend(t.p.tag("Action", "ObjectProperty", &[0x01]));
+        bad_elem.extend_from_slice(&t.none);
+        let mut bad_body = ints(&[0]);
+        bad_body.extend(t.p.array_tag("NodeList", 1, &bad_elem));
+        bad_body.extend_from_slice(&t.none);
+
+        // 1. Child over skipped archetype with malformed nested Action -> must NOT clear inherited skip!
+        let mut child_bad = Export::new(ai_def_imp, "AIDef_ChildBadAction", bad_body.clone());
+        child_bad.archetype = arch;
+        t.p.add_export_with(child_bad);
+
+        // 2. Standalone object (no base skip) with malformed nested Action -> must ALSO be marked tainted!
+        t.p.add_export(ai_def_imp, "AIDef_StandaloneBadAction", bad_body);
+
+        // 3. Child over skipped archetype with cleanly decoded AITreeData element (valid null Action & Resource).
+        let mut clean_elem = Vec::new();
+        clean_elem.extend(t.p.object_tag("Action", 0));
+        clean_elem.extend(t.p.object_tag("Resource", 0));
+        clean_elem.extend_from_slice(&t.none);
+        let mut clean_body = ints(&[0]);
+        clean_body.extend(t.p.array_tag("NodeList", 1, &clean_elem));
+        clean_body.extend_from_slice(&t.none);
+        let mut child_clean = Export::new(ai_def_imp, "AIDef_ChildCleanAction", clean_body);
+        child_clean.archetype = arch;
+        t.p.add_export_with(child_clean);
+
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_PartialNodeList.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let ai_def_cls = vm.find_class("GearboxFramework.AIDefinition").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let p_nodes = vm.space.prop(ai_def_cls, "NodeList").unwrap();
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+    let comp = vm.instantiate(ai_comp_cls, "Comp_PartialNodeList").unwrap();
+
+    for path in [
+        "GD_PartialNodeList.AIDef_ChildBadAction",
+        "GD_PartialNodeList.AIDef_StandaloneBadAction",
+    ] {
+        let aidef = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            vm.defs.is_skipped_or_inherited(&vm.space, aidef, p_nodes),
+            "{path}: malformed nested Action must taint NodeList"
+        );
+        vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(aidef))).unwrap();
+        let before = vm.space.heap.committed_writes();
+        match vm.call(f_clear, Some(comp), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{path}: {n}");
+                assert!(n.what.contains("AIDef.NodeList was skipped"), "{path}: {n}");
+            }
+            other => panic!("{path}: expected NotRead on malformed nested Action, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "{path}: zero writes");
+        assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(aidef)));
+    }
+
+    // Clean child element clears inherited base skip and allows ClearState to clear AIDef.
+    let child_clean = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_PartialNodeList.AIDef_ChildCleanAction").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, child_clean, p_nodes),
+        "cleanly decoded NodeList element clears inherited skip"
+    );
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(child_clean))).unwrap();
+    vm.call(f_clear, Some(comp), vec![]).unwrap();
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(None));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

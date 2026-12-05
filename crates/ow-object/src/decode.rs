@@ -432,10 +432,16 @@ pub struct DecodeState {
     /// IMPL-AIMOFFSET-PROFILES). Undeclared tags (`dropped`) and fields skipped inside a struct are not listed. The
     /// definition store drains it per load (`ow_defs::DefStore::is_skipped`).
     pub skipped: Vec<(ObjRef, PropId)>,
-    /// In `ParityMode::Off`, declared top-level whole-slot properties (scalar or dynamic array) that
-    /// [`ValueCx::apply_tags`] decoded without skipping, so `ow_defs` can tell when a child export overrode an
-    /// inherited skipped property (`ow_defs::DefStore::is_skipped_or_inherited`). Drained per load by `ow_defs`.
-    pub decoded_whole: Vec<(ObjRef, PropId)>,
+    /// In `ParityMode::Off`, ordered taint transitions recorded by [`ValueCx::apply_tags`] for each `(object, prop)`:
+    /// - `true` (tainted): the top-level tag failed/skipped, OR decoding its struct/array value skipped a declared
+    ///   nested field.
+    /// - `false` (clean): a whole-slot tag (scalar or dynamic array) decoded cleanly with zero skipped nested fields,
+    ///   clearing any earlier taint on `object` (base CDO layer, earlier tag, or inherited archetype/CDO).
+    /// Drained per load by `ow_defs::DefStore` (`DefStore::is_skipped_or_inherited`).
+    pub prop_taints: Vec<(ObjRef, PropId, bool)>,
+    /// Tracks whether the top-level property currently being decoded in [`ValueCx::apply_tags`] skipped any declared
+    /// nested struct field (non-default streams in `ParityMode::Off`). Saved/restored per tag.
+    nested_field_skipped: bool,
     /// The engine-native classes defined for stand-ins, by path, in order ([`ValueCx::resource`]).
     pub native_classes: Vec<String>,
     /// How many [`ReferenceResolver`] calls are under way ([`MAX_RESOLVE_DEPTH`]).
@@ -479,7 +485,8 @@ impl Default for DecodeState {
             log: Vec::new(),
             dropped: Vec::new(),
             skipped: Vec::new(),
-            decoded_whole: Vec::new(),
+            prop_taints: Vec::new(),
+            nested_field_skipped: false,
             native_classes: Vec::new(),
             resolve_depth: 0,
             resolve_budget: MAX_RESOLVES_PER_LOAD,
@@ -842,8 +849,7 @@ impl<'a> ValueCx<'a> {
                 .names
                 .find(&h.name)
                 .and_then(|n| self.space.classes.prop(class_id, n));
-            let mut whole_slot = false;
-            let outcome = match prop {
+            let (outcome, nested_skipped, whole_slot) = match prop {
                 Some(prop) => {
                     let decl = self
                         .space
@@ -851,8 +857,10 @@ impl<'a> ValueCx<'a> {
                         .decl(prop)
                         .cloned()
                         .ok_or(LayoutError::NotAProperty(prop))?;
-                    whole_slot = decl.array_dim <= 1 || matches!(decl.kind, PropKind::Array(_));
-                    self.value(&mut r, &pkg, package, &h, &decl, stream)
+                    let whole_slot = decl.array_dim <= 1 || matches!(decl.kind, PropKind::Array(_));
+                    let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
+                    let res = self
+                        .value(&mut r, &pkg, package, &h, &decl, stream)
                         .and_then(|v| {
                             if r.pos() == end {
                                 Ok(v)
@@ -860,7 +868,9 @@ impl<'a> ValueCx<'a> {
                                 Err(DecodeError::SizeMismatch)
                             }
                         })
-                        .and_then(|v| self.store_slot(object, prop, &decl, h.index, v))
+                        .and_then(|v| self.store_slot(object, prop, &decl, h.index, v));
+                    let nested = std::mem::replace(&mut self.state.nested_field_skipped, prev_nested);
+                    (res, nested, whole_slot)
                 }
                 None => {
                     let skimmed = skim(&mut r, &pkg, &h).and_then(|()| {
@@ -870,14 +880,15 @@ impl<'a> ValueCx<'a> {
                             Err(DecodeError::SizeMismatch)
                         }
                     });
-                    if skimmed.is_ok() {
+                    let res = if skimmed.is_ok() {
                         self.state
                             .dropped
                             .push(format!("{class_name}.{} ({})", h.name, h.ty));
                         Ok(())
                     } else {
                         skimmed
-                    }
+                    };
+                    (res, false, false)
                 }
             };
             r.set_limit(saved);
@@ -894,12 +905,18 @@ impl<'a> ValueCx<'a> {
                 ));
                 if let Some(prop) = prop {
                     self.state.skipped.push((object, prop));
+                    if self.mode == ParityMode::Off {
+                        self.state.prop_taints.push((object, prop, true));
+                    }
                 }
             } else if self.mode == ParityMode::Off
                 && let Some(prop) = prop
-                && whole_slot
             {
-                self.state.decoded_whole.push((object, prop));
+                if nested_skipped {
+                    self.state.prop_taints.push((object, prop, true));
+                } else if whole_slot {
+                    self.state.prop_taints.push((object, prop, false));
+                }
             }
         }
         Ok(r.pos() - offset)
@@ -1206,7 +1223,11 @@ impl<'a> ValueCx<'a> {
             {
                 return Err(e.clone());
             }
+            let is_declared = field.is_some();
             let (Ok(v), Some((entry, decl))) = (decoded, field) else {
+                if is_declared && !stream.defaults && self.mode == ParityMode::Off {
+                    self.state.nested_field_skipped = true;
+                }
                 continue;
             };
             if self
@@ -1215,10 +1236,16 @@ impl<'a> ValueCx<'a> {
                 .check_value(&self.space.classes, &decl.kind, &v)
                 .is_err()
             {
+                if !stream.defaults && self.mode == ParityMode::Off {
+                    self.state.nested_field_skipped = true;
+                }
                 continue;
             }
             let entry = if decl.array_dim > 1 && !matches!(decl.kind, PropKind::Array(_)) {
                 if h.index >= decl.array_dim {
+                    if !stream.defaults && self.mode == ParityMode::Off {
+                        self.state.nested_field_skipped = true;
+                    }
                     continue;
                 }
                 entry + h.index as u32

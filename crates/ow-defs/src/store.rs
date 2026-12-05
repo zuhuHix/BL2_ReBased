@@ -496,10 +496,10 @@ struct Handles {
     /// Loaded definition -> the declared top-level properties its load skipped (`DecodeState::skipped`, keyed by the
     /// handle the load moved into; [`DefStore::is_skipped`]).
     skipped: FixedHashMap<ObjRef, Vec<PropId>>,
-    /// Loaded definition -> the declared top-level properties inherited from a skipped decode on an archetype or class
-    /// default object (`ParityMode::Off` only; [`DefStore::is_skipped_or_inherited`]). Cleared for a property when the
-    /// export (or an intermediate archetype) validly decodes a whole-slot tag for that property.
-    inherited_skipped: FixedHashMap<ObjRef, Vec<PropId>>,
+    /// In `ParityMode::Off`, loaded object (definition, instance, or CDO) -> declared top-level properties effectively
+    /// tainted by a skipped top-level decode, a skipped declared nested struct field, or an un-overridden archetype/CDO
+    /// taint (`DefStore::is_skipped_or_inherited`).
+    tainted_skipped: FixedHashMap<ObjRef, Vec<PropId>>,
     /// The export paths of every candidate file a holder lookup read, or why it could not be read: read once, and no
     /// package kept for it (only a holder's file is loaded into the package store).
     files: FixedHashMap<PathBuf, Result<Rc<FileIndex>, PackageError>>,
@@ -606,7 +606,7 @@ impl Handles {
         self.by_target.retain(|_, o| live(o));
         self.entries.retain(|o, _| live(o));
         self.skipped.retain(|o, _| live(o));
-        self.inherited_skipped.retain(|o, _| live(o));
+        self.tainted_skipped.retain(|o, _| live(o));
     }
 }
 
@@ -1049,17 +1049,15 @@ impl Loader<'_, '_> {
         for entry in self.cx.state.skipped.iter_mut().filter(|e| e.0 == made) {
             entry.0 = o;
         }
-        let moved_inherited = self.linker.handles.borrow_mut().inherited_skipped.remove(&made);
-        if let Some(inherited) = moved_inherited
-            && !inherited.is_empty()
+        let moved_tainted = self.linker.handles.borrow_mut().tainted_skipped.remove(&made);
+        if let Some(tainted) = moved_tainted
+            && !tainted.is_empty()
         {
-            let mut handles = self.linker.handles.borrow_mut();
-            let dst = handles.inherited_skipped.entry(o).or_default();
-            for prop in inherited {
-                if !dst.contains(&prop) {
-                    dst.push(prop);
-                }
-            }
+            self.linker
+                .handles
+                .borrow_mut()
+                .tainted_skipped
+                .insert(o, tainted);
         }
         let class = built.class;
         {
@@ -1200,52 +1198,62 @@ impl Loader<'_, '_> {
         }
     }
 
-    /// Declared top-level properties skipped when `obj` (such as a class default object) was decoded, checking both
-    /// the store's drained map and the current call's `DecodeState::skipped`.
-    fn skipped_of(&self, obj: ObjRef) -> Vec<PropId> {
+    /// Effective tainted properties of `obj` (such as a class default object built across base -> derived layers),
+    /// combining the store's drained `tainted_skipped` map with any un-drained `DecodeState::prop_taints` in exact
+    /// stream order so a derived CDO's clean whole-slot override clears a base CDO's skip.
+    fn tainted_of(&self, obj: ObjRef) -> Vec<PropId> {
         let mut out = self
             .linker
             .handles
             .borrow()
-            .skipped
+            .tainted_skipped
             .get(&obj)
             .cloned()
             .unwrap_or_default();
-        for &(o, prop) in &self.cx.state.skipped {
-            if o == obj && !out.contains(&prop) {
-                out.push(prop);
+        for &(o, prop, tainted) in &self.cx.state.prop_taints {
+            if o != obj {
+                continue;
+            }
+            if tainted {
+                if !out.contains(&prop) {
+                    out.push(prop);
+                }
+            } else {
+                out.retain(|p| *p != prop);
             }
         }
         out
     }
 
-    /// Removes `decoded_whole` entries for `obj` from `DecodeState` and strips them from `inherited`.
-    fn strip_decoded_whole(&mut self, obj: ObjRef, inherited: &mut Vec<PropId>) {
-        let mut decoded = Vec::new();
-        self.cx.state.decoded_whole.retain(|&(o, prop)| {
+    /// Drains `DecodeState::prop_taints` entries for `obj` and replays them in stream order onto `tainted`.
+    fn apply_taints_for(&mut self, obj: ObjRef, tainted: &mut Vec<PropId>) {
+        let mut events = Vec::new();
+        self.cx.state.prop_taints.retain(|&(o, prop, is_tainted)| {
             if o == obj {
-                decoded.push(prop);
+                events.push((prop, is_tainted));
                 false
             } else {
                 true
             }
         });
-        if !decoded.is_empty() {
-            inherited.retain(|prop| !decoded.contains(prop));
+        for (prop, is_tainted) in events {
+            if is_tainted {
+                if !tainted.contains(&prop) {
+                    tainted.push(prop);
+                }
+            } else {
+                tainted.retain(|p| *p != prop);
+            }
         }
     }
 
-    /// Records `inherited` skipped properties against `obj` in `Handles::inherited_skipped`.
-    fn record_inherited_skipped(&self, obj: ObjRef, inherited: Vec<PropId>) {
-        if inherited.is_empty() {
-            return;
-        }
+    /// Records the effective `tainted` skipped properties against `obj` in `Handles::tainted_skipped`.
+    fn record_tainted_skipped(&self, obj: ObjRef, tainted: Vec<PropId>) {
         let mut handles = self.linker.handles.borrow_mut();
-        let dst = handles.inherited_skipped.entry(obj).or_default();
-        for prop in inherited {
-            if !dst.contains(&prop) {
-                dst.push(prop);
-            }
+        if tainted.is_empty() {
+            handles.tainted_skipped.remove(&obj);
+        } else {
+            handles.tainted_skipped.insert(obj, tainted);
         }
     }
 
@@ -1269,21 +1277,21 @@ impl Loader<'_, '_> {
                 let made = cdo::instantiate_export(self.cx, package, index, prefix)?;
                 let pkg = self.cx.store.shared(package);
                 let entry_class = pkg.object(index).map_err(package_error)?.class;
-                let mut inherited = match self.cx.code.class_at(self.cx.store, package, entry_class)? {
+                let mut tainted = match self.cx.code.class_at(self.cx.store, package, entry_class)? {
                     Some(class) => {
                         let defaults = cdo::class_default(self.cx, class)?;
-                        self.skipped_of(defaults)
+                        self.tainted_of(defaults)
                     }
                     None => Vec::new(),
                 };
-                self.strip_decoded_whole(made.object, &mut inherited);
-                self.record_inherited_skipped(made.object, inherited);
+                self.apply_taints_for(made.object, &mut tainted);
+                self.record_tainted_skipped(made.object, tainted);
                 Ok((made.object, made.tags_end))
             }
-            Some((base_slots, base_skipped)) => {
-                let (made, tags_end, inherited) =
-                    self.build_over(package, index, prefix, base_slots, base_skipped)?;
-                self.record_inherited_skipped(made, inherited);
+            Some((base_slots, base_tainted)) => {
+                let (made, tags_end, tainted) =
+                    self.build_over(package, index, prefix, base_slots, base_tainted)?;
+                self.record_tainted_skipped(made, tainted);
                 Ok((made, tags_end))
             }
         }
@@ -1352,46 +1360,38 @@ impl Loader<'_, '_> {
             }
             let defaults = cdo::class_default(self.cx, arch_class)?;
             let slots = self.cx.space.heap.get(defaults)?.slots.clone();
-            let skipped = self.skipped_of(defaults);
-            return Ok(Some((slots, skipped)));
+            let tainted = self.tainted_of(defaults);
+            return Ok(Some((slots, tainted)));
         }
         let prefix = self.derive_prefix(target.0, target.1, &path)?;
-        let (base_slots, base_skipped) = match self.archetype_slots(target.0, target.1, chain)? {
+        let (base_slots, base_tainted) = match self.archetype_slots(target.0, target.1, chain)? {
             Some(base) => base,
             None => {
                 let defaults = cdo::class_default(self.cx, arch_class)?;
                 (
                     self.cx.space.heap.get(defaults)?.slots.clone(),
-                    self.skipped_of(defaults),
+                    self.tainted_of(defaults),
                 )
             }
         };
-        let (made, _, mut effective_skipped) =
-            self.build_over(target.0, target.1, prefix, base_slots, base_skipped)?;
+        let (made, _, effective_tainted) =
+            self.build_over(target.0, target.1, prefix, base_slots, base_tainted)?;
         let slots = self.cx.space.free_newest(made)?.slots;
-        self.cx.state.skipped.retain(|&(o, prop)| {
-            if o == made {
-                if !effective_skipped.contains(&prop) {
-                    effective_skipped.push(prop);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        Ok(Some((slots, effective_skipped)))
+        self.cx.state.skipped.retain(|&(o, _)| o != made);
+        Ok(Some((slots, effective_tainted)))
     }
 
     /// A new object of export `index`'s class: its class default object's slots, `base` over the first of them (an
     /// archetype's slots, of the class or a class it derives from), then the export's tags from `prefix`. Also returns
-    /// the inherited skipped properties that were not overwritten by a non-skipped whole-slot tag on this export.
+    /// the effective tainted/skipped properties after replaying this export's own tags (top-level skips, nested struct
+    /// field skips, and clean whole-slot overrides).
     fn build_over(
         &mut self,
         package: PackageId,
         index: i32,
         prefix: PropertyPrefix,
         base: Vec<Value>,
-        mut base_skipped: Vec<PropId>,
+        mut base_tainted: Vec<PropId>,
     ) -> Result<(ObjRef, usize, Vec<PropId>), DefError> {
         let pkg = self.cx.store.shared(package);
         let entry = pkg.object(index).map_err(package_error)?.clone();
@@ -1430,8 +1430,8 @@ impl Loader<'_, '_> {
             }
         })?;
         // Tail slots beyond `base_len` came from `defaults`, not `base`.
-        for prop in self.skipped_of(defaults) {
-            if !base_skipped.contains(&prop)
+        for prop in self.tainted_of(defaults) {
+            if !base_tainted.contains(&prop)
                 && self
                     .cx
                     .space
@@ -1439,11 +1439,11 @@ impl Loader<'_, '_> {
                     .resolve(id, PropAddr::scalar(prop))
                     .is_ok_and(|slot| slot >= base_len)
             {
-                base_skipped.push(prop);
+                base_tainted.push(prop);
             }
         }
-        self.strip_decoded_whole(object, &mut base_skipped);
-        Ok((object, tags_end, base_skipped))
+        self.apply_taints_for(object, &mut base_tainted);
+        Ok((object, tags_end, base_tainted))
     }
 
     /// Whether the export chain of outers from `outer` (an export reference of `package`) reaches a class default
@@ -1899,7 +1899,7 @@ impl DefStore {
         };
         // The skips of this call's loads, by live object (an object a discarded or failed load freed is dropped).
         let skipped = std::mem::take(&mut state.skipped);
-        state.decoded_whole.clear();
+        let prop_taints = std::mem::take(&mut state.prop_taints);
         let mut handles = handles.borrow_mut();
         for (o, prop) in skipped {
             if w.heap.contains(o) {
@@ -1909,7 +1909,21 @@ impl DefStore {
                 }
             }
         }
-        handles.inherited_skipped.retain(|o, _| w.heap.contains(*o));
+        for (o, prop, tainted) in prop_taints {
+            if w.heap.contains(o) {
+                let props = handles.tainted_skipped.entry(o).or_default();
+                if tainted {
+                    if !props.contains(&prop) {
+                        props.push(prop);
+                    }
+                } else {
+                    props.retain(|p| *p != prop);
+                }
+            }
+        }
+        handles
+            .tainted_skipped
+            .retain(|o, props| w.heap.contains(*o) && !props.is_empty());
         out
     }
 
@@ -2045,20 +2059,23 @@ impl DefStore {
         w.heap.contains(obj) && self.handles.borrow().skipped.get(&obj).is_some_and(|props| props.contains(&prop))
     }
 
-    /// Whether `obj`'s slot for declared top-level property `prop` is tainted by a skipped decode: either loading `obj`
-    /// itself skipped `prop` ([`DefStore::is_skipped`]), or (in [`ParityMode::Off`]) `obj` inherited the slot from an
-    /// archetype or class default object that skipped `prop` without an intervening non-skipped whole-slot tag
-    /// overriding it. Read only; matches [`DefStore::is_skipped`] in [`ParityMode::Reference`].
+    /// Whether `obj`'s slot for declared top-level property `prop` is tainted by a skipped decode: in
+    /// [`ParityMode::Off`], true when loading `obj` skipped `prop`, decoded a struct/array value for `prop` with a
+    /// skipped/malformed declared nested field, or inherited an un-overridden taint from an archetype or class default
+    /// object (cleared when a derived CDO, archetype, or export supplies a clean whole-slot override). Read only;
+    /// matches [`DefStore::is_skipped`] in [`ParityMode::Reference`].
     pub fn is_skipped_or_inherited(&self, w: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
         if !w.heap.contains(obj) {
             return false;
         }
         let handles = self.handles.borrow();
-        handles.skipped.get(&obj).is_some_and(|props| props.contains(&prop))
-            || handles
-                .inherited_skipped
-                .get(&obj)
-                .is_some_and(|props| props.contains(&prop))
+        if self.mode == ParityMode::Reference {
+            return handles.skipped.get(&obj).is_some_and(|props| props.contains(&prop));
+        }
+        handles
+            .tainted_skipped
+            .get(&obj)
+            .is_some_and(|props| props.contains(&prop))
     }
 
     /// Whether `obj` is a handle whose load already failed: [`DefStore::ensure_loaded`] returns that error again and
