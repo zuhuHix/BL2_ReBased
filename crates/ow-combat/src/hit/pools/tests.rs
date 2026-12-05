@@ -298,12 +298,12 @@ fn reset_stamps_only_the_timer_for_every_recorded_empty_hook() {
 }
 
 #[test]
-fn shield_and_unknown_hooks_refuse_after_the_stamp_without_other_pool_mutations() {
+fn non_shield_subclasses_stamp_and_no_op_without_other_pool_mutations() {
     run(|| {
         let mut x = Fx::new(ParityMode::Off);
         x.time(21.5);
-        // The Engine decoy `AmmoResourcePool` refuses: only the installed package's identity is recorded.
-        // The shield's hook has its rule now (lane IMPL-MAYA9-NATIVES): `shield_hook_tests`.
+        // NATIVE_RESOURCE_POOL_GAPS.md section 1.1: complete 5-class census; every non-ShieldResourcePool subclass
+        // has an empty no-op hook, so ResetIdleTimer stamps PoolIdleDelayStartTime and leaves all other fields intact.
         for class in [
             "UnrecordedPool",
             "WillowGame.FurtherPool",
@@ -321,13 +321,7 @@ fn shield_and_unknown_hooks_refuse_after_the_stamp_without_other_pool_mutations(
                 Value::Bool(true),
             );
             let before = x.snapshot(pool);
-            let err = x
-                .call("ResourcePool.ResetIdleTimer", pool, vec![])
-                .unwrap_err();
-            // Typed: the note leaves these hooks unread, so the kind is NotRead (review r1 of #482).
-            let VmError::NotYet(n) = &err else { panic!("a NotYet: {err}") };
-            assert_eq!(n.missing, ow_core::Missing::NotRead, "{err}");
-            assert_eq!(n.record, RECORD, "{err}");
+            x.call("ResourcePool.ResetIdleTimer", pool, vec![]).unwrap();
             assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), Value::Float(21.5));
             assert_eq!(x.snapshot(pool), before);
         }
@@ -644,7 +638,7 @@ mod shield_hook_tests {
     }
 
     #[test]
-    fn a_shield_without_a_definition_is_refused_before_the_stamp() {
+    fn a_shield_without_a_definition_is_a_script_error_before_the_stamp() {
         run(|| {
             let mut x = Fx::new(ParityMode::Off);
             x.time(5.0);
@@ -652,9 +646,42 @@ mod shield_hook_tests {
             x.set(shield, "ShieldDef", Value::Object(None));
             let before = x.value(pool, "PoolIdleDelayStartTime");
             let err = x.call("ResourcePool.ResetIdleTimer", pool, vec![]).unwrap_err();
-            let VmError::NotYet(n) = &err else { panic!("{err}") };
-            assert_eq!((n.missing.clone(), &*n.what), (ow_core::Missing::NotRead, SHIELD_NO_DEFINITION));
+            let VmError::Script { message, .. } = &err else { panic!("expected VmError::Script, got {err}") };
+            assert!(message.contains(SHIELD_NO_DEFINITION), "{message}");
             assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), before, "no stamp");
+        });
+    }
+
+    #[test]
+    fn shield_set_current_value_updates_primed_state_and_notifies_script() {
+        run(|| {
+            let mut x = Fx::new(ParityMode::Off);
+            x.time(6.0);
+            let (pool, shield) = shield_pool(&mut x, 4, false);
+            let obj_c = x.vm().find_class("Engine.Object").unwrap();
+            let res_prop = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Resource"),
+                ow_object::layout::PropKind::Object { class: obj_c },
+            );
+            let def_c = x.vm().space.classes.define("Test.PoolDef", Some(obj_c), vec![res_prop]).unwrap();
+            let pdef = x.vm().space.alloc(def_c, "PDef", None, ow_object::heap::Origin::Runtime).unwrap();
+            x.set(pool, "Definition", Value::Object(Some(pdef)));
+            let n = events(&mut x);
+            x.set(pool, "bIsAuthoritative", Value::Bool(true));
+            x.set(pool, "MinValue", Value::Float(0.0));
+            x.set(pool, "MaxValue", Value::Float(100.0));
+            x.set(pool, "CurrentValue", Value::Float(50.0));
+            // SetCurrentValue to 100.0 (full) -> mechanism 4 (Full) primes the shield and fires ShieldPrimedStateChanged.
+            ow_world::pools::set_current(x.vm(), pool, 100.0).unwrap();
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(100.0));
+            assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), Value::Float(6.0));
+            assert_eq!(x.value(shield, "bPrimed"), Value::Bool(true));
+            assert_eq!(*n.borrow(), 1);
+            // Missing ShieldDef refuses via ShieldHookPreflightOff BEFORE writing CurrentValue.
+            x.set(shield, "ShieldDef", Value::Object(None));
+            let err = ow_world::pools::set_current(x.vm(), pool, 25.0).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "{err}");
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(100.0), "preflight refused before write");
         });
     }
 }

@@ -211,6 +211,7 @@ fn package() -> Vec<u8> {
     t.prop("Byte", world_info, "NetMode", 0, 0);
     // The game info the mind's skill refresh asks (review of #792, item 1).
     t.prop("Object", world_info, "Game", 0, object);
+    t.prop("Object", world_info, "GRI", 0, object);
 
     // Definitions and resolvers.
     let pool_def = t.class("ResourcePoolDefinition", object);
@@ -234,6 +235,9 @@ fn package() -> Vec<u8> {
     t.prop("Object", resource, "ResourceContextResolver", 0, object);
     t.class("ControllerAttributeContextResolver", object);
     t.class("PawnAttributeContextResolver", object);
+    t.class("GameReplicationInfoAttributeContextResolver", object);
+    t.class("VehicleAttributeContextResolver", object);
+    t.class("OwnerAttributeContextResolver", object);
     let class_def = t.class("CharacterClassDefinition", object);
     t.class("WillowCharacterClassDefinition", class_def);
     // The mind part's init data (lane IMPL-SETDEFAULTPHYSICS-AND-MIND-RECALC): on the class the mind's AIClass is.
@@ -631,7 +635,14 @@ fn package() -> Vec<u8> {
         None,
         NATIVE,
     );
-    t.class("Vehicle", pawn);
+    let vehicle = t.class("Vehicle", pawn);
+    t.prop("Object", pawn, "DrivenVehicle", 0, vehicle);
+    let willow_vehicle_base = t.class("WillowVehicleBase", vehicle);
+    let willow_vehicle = t.class("WillowVehicle", willow_vehicle_base);
+    t.prop("Object", willow_vehicle, "ResourcePoolManager", 0, manager);
+    t.class("WillowWeaponPawn", willow_vehicle_base);
+    let gri = t.class("GameReplicationInfo", actor);
+    t.prop("Object", gri, "ResourcePoolManager", 0, manager);
     t.prop("Object", controller, "Pawn", 0, pawn);
     t.prop("Object", controller, "ResourcePoolManager", 0, manager);
     t.prop("Object", controller, "CharacterClass", 0, class_def);
@@ -1058,27 +1069,39 @@ fn an_integer_only_resource_truncates_value_and_maximum_and_keeps_the_fraction()
 }
 
 #[test]
-fn a_subclass_pools_current_value_hook_is_not_yet_in_off_and_skipped_in_reference() {
+fn a_subclass_pools_current_value_hook_is_no_op_for_known_pools_and_guards_shield_without_handler() {
     run(|| {
         let mut x = fx();
-        let pool = x.pool("ExperienceResourcePool");
-        x.setf(pool, "MaxValue", 50.0);
+        // ExperienceResourcePool and AmmoResourcePool have empty hooks (NATIVE_RESOURCE_POOL_GAPS.md section 1.1).
+        for cls in ["ExperienceResourcePool", "AmmoResourcePool"] {
+            let pool = x.pool(cls);
+            x.setf(pool, "MaxValue", 50.0);
+            x.ret(
+                "ResourcePool.SetCurrentValue",
+                Some(pool),
+                vec![Value::Float(5.0)],
+            );
+            assert_eq!(x.f(pool, "CurrentValue"), 5.0, "{cls}");
+        }
+        // ShieldResourcePool requires ResetIdleTimerOff in Off mode (service-wiring guard) before any write.
+        let shield = x.pool("ShieldResourcePool");
+        x.setf(shield, "MaxValue", 50.0);
         let e = x
             .call(
                 "ResourcePool.SetCurrentValue",
-                Some(pool),
+                Some(shield),
                 vec![Value::Float(5.0)],
             )
             .unwrap_err();
         assert!(matches!(vm_missing(e), Missing::NotRead));
         assert_eq!(
-            x.f(pool, "CurrentValue"),
+            x.f(shield, "CurrentValue"),
             0.0,
             "refused before anything is written"
         );
 
         let mut r = fx_mode(ParityMode::Reference);
-        let pool = r.pool("ExperienceResourcePool");
+        let pool = r.pool("ShieldResourcePool");
         r.setf(pool, "MaxValue", 50.0);
         r.ret(
             "ResourcePool.SetCurrentValue",
@@ -1428,7 +1451,9 @@ fn a_non_authoritative_manager_only_sets_the_definition() {
                 Value::Object(None)
             );
         }
-        let e = x
+        // CreatePoolAtIndex with Mgr == None and Owner == None: ensure_manager returns None, so None without error
+        // (NATIVE_RESOURCE_POOL_GAPS.md section 2.1).
+        let call = x
             .call(
                 "ResourcePoolManager.CreatePoolAtIndex",
                 None,
@@ -1440,8 +1465,9 @@ fn a_non_authoritative_manager_only_sets_the_definition() {
                     Value::Byte(0),
                 ],
             )
-            .unwrap_err();
-        assert!(matches!(vm_missing(e), Missing::NotRead));
+            .unwrap();
+        assert_eq!(call.ret, Value::Object(None));
+        assert_eq!(call.outs[0], Value::Object(None));
     });
 }
 
@@ -1551,22 +1577,31 @@ fn delete_by_reference_deletes_the_maps_slot_and_always_invalidates() {
 }
 
 #[test]
-fn delete_pool_keeps_the_callers_reference_and_refuses_another_manager() {
+fn delete_pool_keeps_the_callers_reference_and_deletes_matching_resource_from_target_manager() {
     run(|| {
         let mut x = fx();
         let (controller, m) = x.controller_with_manager("Controller");
         let (_, def) = x.resource();
         let (r, _) = x.create(Some(m), Some(controller), Some(def), false);
-        let (_, other) = x.controller_with_manager("Controller");
-        let e = x
-            .call(
-                "ResourcePoolManager.DeletePool",
-                None,
-                vec![Value::Object(Some(other)), x.ref_value(r)],
-            )
-            .unwrap_err();
-        assert!(matches!(vm_missing(e), Missing::NotRead));
+        let (other_c, other) = x.controller_with_manager("Controller");
+        // NATIVE_RESOURCE_POOL_GAPS.md section 2.2: `other` does not hold this resource -> no-op, `m` untouched.
+        x.ret(
+            "ResourcePoolManager.DeletePool",
+            None,
+            vec![Value::Object(Some(other)), x.ref_value(r)],
+        );
         assert_eq!(slot(&x.w.vm.space, m, 0).unwrap(), r.data);
+        // When `other` DOES hold a pool for the same resource, DeletePool(other, r) deletes `other`'s slot
+        // and leaves `m` (PoolRef.PoolManager) untouched.
+        let (r_other, _) = x.create(Some(other), Some(other_c), Some(def), false);
+        assert_eq!(slot(&x.w.vm.space, other, 0).unwrap(), r_other.data);
+        x.ret(
+            "ResourcePoolManager.DeletePool",
+            None,
+            vec![Value::Object(Some(other)), x.ref_value(r)],
+        );
+        assert_eq!(slot(&x.w.vm.space, other, 0).unwrap(), None);
+        assert_eq!(slot(&x.w.vm.space, m, 0).unwrap(), r.data, "PoolRef.PoolManager is not mutated");
         x.ret(
             "ResourcePoolManager.DeletePool",
             None,
@@ -1726,24 +1761,30 @@ fn the_controller_lookup_creates_from_the_resources_default_definition() {
             .unwrap();
         assert_eq!(x.read(&again.ret), r);
         assert_eq!(pools_of(&x.w.vm.space, m).unwrap().len(), 1);
-        // A controller driving a vehicle that has no such pool: the vehicle's provider is not read.
-        let (other, _) = x.resource();
+        // A controller driving a plain Vehicle (not WillowVehicle): vehicle fallback is skipped and creation runs on
+        // the controller's manager (NATIVE_RESOURCE_POOL_GAPS.md section 3.3).
+        let (other, other_def) = x.resource();
         let car = x.new_obj("Vehicle");
         x.set(controller, "Pawn", Value::Object(Some(car)));
-        let e = x
+        let veh_call = x
             .call(
                 "Controller.GetResourcePoolForResourceDefinition",
                 Some(controller),
                 vec![Value::Object(Some(other))],
             )
-            .unwrap_err();
-        assert!(matches!(vm_missing(e), Missing::NotRead));
+            .unwrap();
+        let r_other = x.read(&veh_call.ret);
+        assert_eq!(r_other.manager, Some(m));
+        assert_eq!(
+            x.get(r_other.data.unwrap(), "Definition"),
+            Value::Object(Some(other_def))
+        );
     });
 }
 
-/// Review r1 of #789: `controller_pool_preflight` mirrors `controller_pool`'s pre-write refusals, reading only. A
-/// vehicle pawn whose controller's manager already holds the pool is not refused (the lookup finds it first); one with
-/// no such pool is the vehicle `NotRead`, as the lookup itself refuses; a pawn on foot, or a None resource, is clear.
+/// `controller_pool_preflight` mirrors `controller_pool`'s pre-write refusals, reading only
+/// (`NATIVE_RESOURCE_POOL_GAPS.md` section 3.3: vehicle fallback is now settled, so neither a `Vehicle` nor a
+/// `WillowVehicle` pawn refuses).
 #[test]
 fn the_controller_lookup_preflight_mirrors_its_pre_write_refusals() {
     run(|| {
@@ -1752,19 +1793,19 @@ fn the_controller_lookup_preflight_mirrors_its_pre_write_refusals() {
         let (held, def) = x.resource();
         x.create(Some(m), Some(controller), Some(def), false);
         let (other, _) = x.resource();
-        let car = x.new_obj("Vehicle");
+        let car = x.new_obj("WillowVehicle");
         x.set(controller, "Pawn", Value::Object(Some(car)));
         let marks = |x: &Fx| (x.w.vm.space.heap.committed_writes(), x.w.vm.defs.load_transitions(), x.w.vm.space.names.len());
         let before = marks(&x);
         controller_pool_preflight(&x.w.vm, controller, Some(held)).unwrap();
-        let e = controller_pool_preflight(&x.w.vm, controller, Some(other)).unwrap_err();
-        assert!(matches!(&e, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what == VEHICLE_POOL_LOOKUP), "{e:?}");
+        controller_pool_preflight(&x.w.vm, controller, Some(other)).unwrap();
         controller_pool_preflight(&x.w.vm, controller, None).unwrap();
         assert_eq!(marks(&x), before, "the preflight reads only");
-        // The lookup agrees: the held pool is found, the other refused.
+        // The lookup agrees: the held pool is found, and the missing pool is created on the controller's manager.
         let found = controller_pool(x.vm(), controller, Some(held), true).unwrap();
         assert_eq!(found.manager, Some(m));
-        assert!(matches!(vm_missing(controller_pool(x.vm(), controller, Some(other), true).unwrap_err()), Missing::NotRead));
+        let made = controller_pool(x.vm(), controller, Some(other), true).unwrap();
+        assert_eq!(made.manager, Some(m));
         // On foot: clear, whatever the manager holds.
         let pawn = x.new_obj("Pawn");
         x.set(controller, "Pawn", Value::Object(Some(pawn)));
@@ -2442,15 +2483,17 @@ fn an_off_mode_refusal_inside_initialize_authoritative_is_terminal() {
 }
 
 #[test]
-fn only_the_allow_listed_pool_classes_pass_the_hook() {
+fn only_shield_requires_reset_idle_handler_for_current_value_hook() {
     run(|| {
         let mut x = fx();
+        // NATIVE_RESOURCE_POOL_GAPS.md section 1.1: complete 5-class census; only ShieldResourcePool has a non-empty
+        // hook (which requires ResetIdleTimerOff in Off mode).
         for (class, refused) in [
-            ("ExperienceResourcePool", true),
-            ("AmmoResourcePool", true),
-            ("OddResourcePool", true),
+            ("ExperienceResourcePool", false),
+            ("AmmoResourcePool", false),
+            ("OddResourcePool", false),
             ("HealthResourcePool", false),
-            ("ShieldResourcePool", false),
+            ("ShieldResourcePool", true),
             ("ResourcePool", false),
         ] {
             let pool = x.pool(class);
@@ -2484,19 +2527,20 @@ fn set_current_value_of_nan_gives_the_minimum_as_the_c_comparison_does() {
 }
 
 #[test]
-fn set_health_refuses_an_unread_hook_before_it_writes_the_pawns_cache() {
+fn set_health_refuses_an_uninstalled_shield_hook_before_it_writes_the_pawns_cache() {
     run(|| {
         let mut x = fx();
         let (p, _, m) = pawn(&mut x);
-        // An authoritative ammo pool in slot 0 with GUID 0, and an uncached reference to it on the pawn.
-        let ammo = x.pool("AmmoResourcePool");
+        // An authoritative shield pool in slot 0 with GUID 0, without ResetIdleTimerOff installed, and an uncached
+        // reference to it on the pawn.
+        let shield = x.pool("ShieldResourcePool");
         let slots = prop_of(&x.w.vm.space, m, "ResourcePools").unwrap();
         x.vm()
             .space
             .write(
                 m,
                 ow_object::ids::PropAddr::element(slots, 0),
-                Value::Object(Some(ammo)),
+                Value::Object(Some(shield)),
             )
             .unwrap();
         let bare = x.ref_value(PoolRef::new(Some(m), 0, 0, None));
@@ -2510,31 +2554,34 @@ fn set_health_refuses_an_unread_hook_before_it_writes_the_pawns_cache() {
 }
 
 #[test]
-fn the_vehicle_refusal_comes_before_a_manager_is_made() {
+fn controller_lookup_with_no_manager_and_no_create_skips_vehicle_fallback() {
     run(|| {
         let mut x = fx();
         let controller = x.new_obj("Controller");
-        let car = x.new_obj("Vehicle");
-        x.set(controller, "Pawn", Value::Object(Some(car)));
-        let (resource, _) = x.resource();
+        let veh = x.new_obj("WillowVehicle");
+        let vmgr = x.new_obj("ResourcePoolManager");
+        x.set(vmgr, "Role", Value::Byte(3));
+        x.set(vmgr, "Owner", Value::Object(Some(veh)));
+        x.set(veh, "ResourcePoolManager", Value::Object(Some(vmgr)));
+        x.set(controller, "Pawn", Value::Object(Some(veh)));
+        let (resource, def) = x.resource();
+        x.create(Some(vmgr), Some(veh), Some(def), false);
+        // NATIVE_RESOURCE_POOL_GAPS.md section 3.3: Mgr == None && !bCreate returns invalid immediately without
+        // inspecting the vehicle or spawning a manager.
         let before = x.w.actors().borrow().list().len();
-        let e = x
+        let call = x
             .call(
                 "Controller.GetResourcePoolForResourceDefinition",
                 Some(controller),
-                vec![Value::Object(Some(resource))],
+                vec![Value::Object(Some(resource)), Value::Bool(false)],
             )
-            .unwrap_err();
-        assert!(matches!(vm_missing(e), Missing::NotRead));
+            .unwrap();
+        assert_eq!(x.read(&call.ret), PoolRef::INVALID);
         assert_eq!(
             x.get(controller, "ResourcePoolManager"),
             Value::Object(None)
         );
-        assert_eq!(
-            x.w.actors().borrow().list().len(),
-            before,
-            "nothing spawned"
-        );
+        assert_eq!(x.w.actors().borrow().list().len(), before, "nothing spawned");
     });
 }
 
@@ -3062,6 +3109,218 @@ mod class_part {
             assert!(done.class_parts_skipped);
             assert_eq!(x.noted(pool), vec![10, 20, 21]);
             assert_eq!(x.get(pawn, "NormalImpactDamageModifier"), Value::Float(0.0));
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Resource pool gaps (lane IMPL-RESOURCE-POOL-GAPS; NATIVE_RESOURCE_POOL_GAPS.md sections 1-3, 5)
+// ---------------------------------------------------------------------------------------------------------------
+
+mod resource_pool_gaps {
+    use super::*;
+
+    #[test]
+    fn shield_set_current_value_invokes_reset_idle_hook_after_writing_current_value() {
+        run(|| {
+            let mut x = fx();
+            x.vm().add_service(Vec::<(ObjRef, f32)>::new()).unwrap();
+            fn hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
+                let cur = float(&vm.space, pool, "CurrentValue")?;
+                let log = vm.service::<Vec<(ObjRef, f32)>>().unwrap();
+                log.borrow_mut().push((pool, cur));
+                Ok(())
+            }
+            x.vm().add_service(ResetIdleTimerOff(hook)).unwrap();
+
+            let shield = x.pool("ShieldResourcePool");
+            x.setf(shield, "MaxValue", 100.0);
+            x.ret("ResourcePool.SetCurrentValue", Some(shield), vec![Value::Float(42.0)]);
+            assert_eq!(x.f(shield, "CurrentValue"), 42.0);
+            assert_eq!(x.f(shield, "PoolIdleDelayStartTime"), 12.5);
+            let seen = x.vm().service::<Vec<(ObjRef, f32)>>().unwrap().borrow().clone();
+            assert_eq!(seen, vec![(shield, 42.0)], "hook ran after writing CurrentValue");
+
+            // Non-shield pools do not invoke ResetIdleTimerOff during SetCurrentValue.
+            for cls in ["ResourcePool", "HealthResourcePool", "AmmoResourcePool", "ExperienceResourcePool"] {
+                let p = x.pool(cls);
+                x.setf(p, "MaxValue", 100.0);
+                x.ret("ResourcePool.SetCurrentValue", Some(p), vec![Value::Float(17.0)]);
+                assert_eq!(x.f(p, "CurrentValue"), 17.0);
+            }
+            let seen = x.vm().service::<Vec<(ObjRef, f32)>>().unwrap().borrow().clone();
+            assert_eq!(seen.len(), 1, "only ShieldResourcePool triggers the hook");
+        });
+    }
+
+    #[test]
+    fn create_pool_at_index_spawns_manager_and_returns_none_without_spawning_on_none_def() {
+        run(|| {
+            let mut x = fx();
+            let owner = x.new_obj("Controller");
+            x.set(owner, "Role", Value::Byte(3));
+            let (_, def) = x.resource();
+            // PoolDef == None: returns None without spawning or writing back out Mgr.
+            let before = x.w.actors().borrow().list().len();
+            let call = x
+                .call(
+                    "ResourcePoolManager.CreatePoolAtIndex",
+                    None,
+                    vec![
+                        Value::Object(None),
+                        Value::Object(Some(owner)),
+                        Value::Object(None),
+                        Value::Int(0),
+                        Value::Byte(1),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(call.ret, Value::Object(None));
+            assert_eq!(call.outs[0], Value::Object(None));
+            assert_eq!(x.w.actors().borrow().list().len(), before, "no manager spawned on None PoolDef");
+
+            // Valid PoolDef with Mgr == None and authoritative Owner: spawns manager, writes back out Mgr, creates slot 0.
+            let call = x
+                .call(
+                    "ResourcePoolManager.CreatePoolAtIndex",
+                    None,
+                    vec![
+                        Value::Object(None),
+                        Value::Object(Some(owner)),
+                        Value::Object(Some(def)),
+                        Value::Int(0),
+                        Value::Byte(1),
+                    ],
+                )
+                .unwrap();
+            let Value::Object(Some(pool)) = call.ret else {
+                panic!("expected created pool, got {:?}", call.ret);
+            };
+            let Value::Object(Some(mgr)) = call.outs[0] else {
+                panic!("expected out Mgr written back, got {:?}", call.outs[0]);
+            };
+            assert_eq!(slot(&x.w.vm.space, mgr, 0).unwrap(), Some(pool));
+            assert_eq!(x.get(pool, "PoolGUID"), Value::Byte(1));
+        });
+    }
+
+    #[test]
+    fn controller_lookup_falls_back_to_willow_vehicle_only() {
+        run(|| {
+            let mut x = fx();
+            let (controller, m) = x.controller_with_manager("Controller");
+            let veh = x.new_obj("WillowVehicle");
+            let vmgr = x.new_obj("ResourcePoolManager");
+            x.set(vmgr, "Role", Value::Byte(3));
+            x.set(vmgr, "Owner", Value::Object(Some(veh)));
+            x.set(veh, "ResourcePoolManager", Value::Object(Some(vmgr)));
+            x.set(controller, "Pawn", Value::Object(Some(veh)));
+            let (res_veh, def_veh) = x.resource();
+            let (r_veh, _) = x.create(Some(vmgr), Some(veh), Some(def_veh), false);
+
+            // Controller misses -> falls back to driven WillowVehicle's ResourcePoolManager (bCreate = false).
+            let call = x
+                .call(
+                    "Controller.GetResourcePoolForResourceDefinition",
+                    Some(controller),
+                    vec![Value::Object(Some(res_veh)), Value::Bool(true)],
+                )
+                .unwrap();
+            assert_eq!(x.read(&call.ret), r_veh);
+            assert_eq!(pools_of(&x.w.vm.space, m).unwrap().len(), 0, "did not create on controller");
+
+            // Missing on both controller and WillowVehicle -> creates on controller when bCreate = true.
+            let (res_new, _) = x.resource();
+            let call = x
+                .call(
+                    "Controller.GetResourcePoolForResourceDefinition",
+                    Some(controller),
+                    vec![Value::Object(Some(res_new)), Value::Bool(true)],
+                )
+                .unwrap();
+            let made = x.read(&call.ret);
+            assert_eq!(made.manager, Some(m));
+
+            // WillowWeaponPawn is NOT a WillowVehicle -> fallback skipped, creates on controller.
+            let turret = x.new_obj("WillowWeaponPawn");
+            x.set(controller, "Pawn", Value::Object(Some(turret)));
+            let (res_turret, _) = x.resource();
+            let call = x
+                .call(
+                    "Controller.GetResourcePoolForResourceDefinition",
+                    Some(controller),
+                    vec![Value::Object(Some(res_turret)), Value::Bool(true)],
+                )
+                .unwrap();
+            assert_eq!(x.read(&call.ret).manager, Some(m));
+        });
+    }
+
+    #[test]
+    fn query_pool_resolves_gri_vehicle_owner_and_non_provider_returns_none() {
+        run(|| {
+            let mut x = fx();
+            // 1. GameReplicationInfo via GameReplicationInfoAttributeContextResolver.
+            let gri = x.new_obj("GameReplicationInfo");
+            let gri_mgr = x.new_obj("ResourcePoolManager");
+            x.set(gri_mgr, "Role", Value::Byte(3));
+            x.set(gri_mgr, "Owner", Value::Object(Some(gri)));
+            x.set(gri, "ResourcePoolManager", Value::Object(Some(gri_mgr)));
+            let wi = x.wi;
+            x.set(wi, "GRI", Value::Object(Some(gri)));
+            let (res_gri, def_gri) = x.resource();
+            let gri_resolver = x.new_obj("GameReplicationInfoAttributeContextResolver");
+            x.set(res_gri, "ResourceContextResolver", Value::Object(Some(gri_resolver)));
+            let (r_gri, _) = x.create(Some(gri_mgr), Some(gri), Some(def_gri), false);
+            let dummy = x.new_obj("Actor");
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_gri }, dummy).unwrap(),
+                r_gri.data
+            );
+
+            // 2. WillowVehicle via VehicleAttributeContextResolver (and WillowWeaponPawn -> None).
+            let veh = x.new_obj("WillowVehicle");
+            let veh_mgr = x.new_obj("ResourcePoolManager");
+            x.set(veh_mgr, "Role", Value::Byte(3));
+            x.set(veh_mgr, "Owner", Value::Object(Some(veh)));
+            x.set(veh, "ResourcePoolManager", Value::Object(Some(veh_mgr)));
+            let (res_veh, def_veh) = x.resource();
+            let veh_resolver = x.new_obj("VehicleAttributeContextResolver");
+            x.set(res_veh, "ResourceContextResolver", Value::Object(Some(veh_resolver)));
+            let (r_veh, _) = x.create(Some(veh_mgr), Some(veh), Some(def_veh), false);
+            let driver = x.new_obj("Pawn");
+            x.set(driver, "DrivenVehicle", Value::Object(Some(veh)));
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, driver).unwrap(),
+                r_veh.data
+            );
+            let weapon_pawn = x.new_obj("WillowWeaponPawn");
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, weapon_pawn).unwrap(),
+                None,
+                "WillowWeaponPawn is not an IResourcePoolProvider"
+            );
+
+            // 3. Non-provider owner (Pawn) via OwnerAttributeContextResolver -> Ok(None).
+            let (res_own, _) = x.resource();
+            let own_resolver = x.new_obj("OwnerAttributeContextResolver");
+            x.set(res_own, "ResourceContextResolver", Value::Object(Some(own_resolver)));
+            let child = x.new_obj("Actor");
+            x.set(child, "Owner", Value::Object(Some(driver)));
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_own }, child).unwrap(),
+                None
+            );
+
+            // 4. Controller resolver falls back to driven WillowVehicle when controller has no pool.
+            let (controller, _) = x.controller_with_manager("Controller");
+            x.set(controller, "Pawn", Value::Object(Some(veh)));
+            let ctrl_resolver = x.new_obj("ControllerAttributeContextResolver");
+            x.set(res_veh, "ResourceContextResolver", Value::Object(Some(ctrl_resolver)));
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, controller).unwrap(),
+                r_veh.data
+            );
         });
     }
 }

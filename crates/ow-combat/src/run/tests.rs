@@ -2442,8 +2442,9 @@ fn a_reference_spawn_records_no_archetype_and_no_pick() {
 }
 
 /// The `Controller` base of `ApplyCharacterClassStartingValues`, Off: every pool deleted, then the class's
-/// `ResourcePools` in array order from the lowest slot; no class deletes only; one resource twice is `NotYet` before
-/// anything changes. A player controller off the authority gets the base too (decision 2026-11-19-57). Reference
+/// `ResourcePools` in array order from the lowest slot; no class deletes only; a duplicate resource skips recreation
+/// (`bReinitializeExistingPool = false`, `NATIVE_RESOURCE_POOL_GAPS.md` section 2.3) and keeps the first slot; a
+/// non-authoritative controller with no manager spawns no manager and leaves pools unchanged (section 2.4). Reference
 /// leaves it unbound.
 #[test]
 fn the_class_starting_values_delete_then_create_in_class_order() {
@@ -2456,14 +2457,18 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     let twice = crate::hit::stock_object(vm, "ToyStarting.Class_Twice").unwrap();
     apply_class_starting_values(vm, enemy.mind, Some(two)).unwrap();
     assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string()), (1, "Pool_Ammo".to_string())]);
-    let refused = apply_class_starting_values(vm, enemy.mind, Some(twice)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
-    assert_eq!(pool_definitions(vm, enemy.mind).len(), 2, "nothing changed");
-    // An accuracy pool of a resource the class already lists (review r1 of #412): refused before the delete.
+    // Duplicate resource in Class_Twice: CreatePool(bReinitializeExistingPool = false) keeps the first slot without
+    // reinitializing or creating a second pool (NATIVE_RESOURCE_POOL_GAPS.md section 2.3).
+    apply_class_starting_values(vm, enemy.mind, Some(twice)).unwrap();
+    assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string())], "duplicate skipped");
+    // An accuracy pool on a controller lacking AccuracyPool: structural VmError::Script before any delete.
     let accuracy = crate::hit::stock_object(vm, "ToyStarting.Class_Accuracy").unwrap();
     let refused = apply_class_starting_values(vm, enemy.mind, Some(accuracy)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
-    assert_eq!(pool_definitions(vm, enemy.mind).len(), 2, "nothing changed");
+    assert!(matches!(&refused, VmError::Script { message, .. } if message.contains("AccuracyPool")), "{refused}");
+    assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string())], "nothing deleted");
+    // Restore two pools for the bad-argument check below.
+    apply_class_starting_values(vm, enemy.mind, Some(two)).unwrap();
+    assert_eq!(pool_definitions(vm, enemy.mind).len(), 2);
     // A class argument that is not an object reference is an error, never "no class" (which deletes every pool).
     let f = vm.find_function("Engine.Controller.ApplyCharacterClassStartingValues").unwrap();
     let wrong = vm.call(f, Some(enemy.mind), vec![Value::Int(3)]);
@@ -2472,11 +2477,11 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     apply_class_starting_values(vm, enemy.mind, None).unwrap();
     assert!(pool_definitions(vm, enemy.mind).is_empty(), "no class: only the delete");
     let player = make(vm, "WillowGame.WillowPlayerController");
-    // Not the authority and with no manager: no manager would be made for the pools to make, which is the note's open
-    // question 3 (review r1 of #444): `NotYet { NotRead }` before anything changes.
-    let refused = apply_class_starting_values(vm, player, Some(two)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    // Not the authority and with no manager: CreatePool returns PoolRef::INVALID without spawning a manager
+    // (NATIVE_RESOURCE_POOL_GAPS.md section 2.4).
+    apply_class_starting_values(vm, player, Some(two)).unwrap();
     assert!(pool_definitions(vm, player).is_empty());
+    assert_eq!(crate::hit::access::object(vm, player, "ResourcePoolManager").unwrap(), None);
     let (w, _dir) = world(ParityMode::Reference);
     assert!(!w.vm.has_native("Controller.ApplyCharacterClassStartingValues(object)"));
 }
@@ -2631,12 +2636,13 @@ fn the_player_override_gates_the_pools_on_authority_and_player_class_and_the_eve
     assert_eq!(*calls.borrow(), [6, 3, 4, 1]);
 }
 
-/// Off: one resource twice across the base and the override (`CreatePool`'s reinitialise flag is not read) is
-/// `NotYet { NotRead }` before anything changes, with no event; off the authority the override's pools are not made,
-/// so the same class is fine. A player controller without `PlayerClass` (the plain fixture class) is an error on the
-/// authority, before anything changes. Reference binds neither native.
+/// Off: one resource twice across the base and the override (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.3) creates the
+/// first slot, stores `PoolRef::INVALID` into `ExpPool`, leaves the existing pool intact, and fires
+/// `OnPlayerClassChange`. Off the authority the override's pools are not made and no event fires. A player controller
+/// without `PlayerClass` (the plain fixture class) is still an error on the authority before anything changes.
+/// Reference binds neither native.
 #[test]
-fn the_player_override_refuses_before_anything_changes() {
+fn the_player_override_handles_duplicate_resource_and_refuses_missing_player_class() {
     let (mut run, _dir, player, calls) = player_starting(ParityMode::Off);
     let vm = &mut run.world().vm;
     let class = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Player").unwrap();
@@ -2645,15 +2651,15 @@ fn the_player_override_refuses_before_anything_changes() {
     set_role(vm, player, true);
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_Player"));
     apply(vm, player, Some(class)).unwrap();
-    let before = pool_definitions(vm, player);
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_DupExp"));
-    let refused = apply(vm, player, Some(dup)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
-    assert_eq!(pool_definitions(vm, player), before, "nothing changed");
-    assert_eq!(*calls.borrow(), [6], "no event");
+    apply(vm, player, Some(dup)).unwrap();
+    assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
+    assert_eq!(reference(vm, player, "ExpPool").0, ow_world::pools::PoolRef::INVALID.index);
+    assert_eq!(*calls.borrow(), [6, 1], "event fires after duplicate no-op");
     set_role(vm, player, false);
     apply(vm, player, Some(dup)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
+    assert_eq!(*calls.borrow(), [6, 1], "no event off the authority");
     // The plain WillowPlayerController of the fixture declares no PlayerClass.
     let plain = make(vm, "WillowGame.WillowPlayerController");
     set_role(vm, plain, true);
@@ -2803,25 +2809,28 @@ fn a_refusal_after_the_first_delete_is_terminal() {
     assert_eq!(pool_definitions(vm, player).len(), 3, "the pools stay made");
 }
 
-/// Item 3: making pools on a manager that is not the authority is the note's open question 3: `NotYet { NotRead }`
-/// before any write. The controller holds a live pool and an accuracy reference; both stay as they were.
+/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.4): making pools on a non-authoritative manager
+/// while the player controller IS authoritative deletes nothing, creates nothing, writes `PoolRef::INVALID` into set
+/// named fields (`AccuracyPool`), and still runs `OnPlayerClassChange`.
 #[test]
-fn pools_to_make_on_a_manager_that_is_not_the_authority_are_not_yet_before_any_write() {
+fn pools_to_make_on_a_non_authoritative_manager_store_invalid_refs_and_run_event_on_authoritative_controller() {
     let (mut run, _dir, player, calls, _s) = player_starting_hooked(ParityMode::Off);
     let vm = &mut run.world().vm;
     set_role(vm, player, true);
     set_player_class(vm, player, None);
     let class = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Player").unwrap();
     crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap();
-    let (pools, held) = (pool_definitions(vm, player), reference(vm, player, "AccuracyPool").1);
+    let pools = pool_definitions(vm, player);
     let manager = crate::hit::access::object(vm, player, "ResourcePoolManager").unwrap().unwrap();
     set_role(vm, manager, false);
-    let e = crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap_err();
-    assert!(is_not_yet(&e, ow_core::Missing::NotRead), "{e}");
-    assert!(e.to_string().contains("open question 3") && !e.to_string().contains("partial writes"), "{e}");
-    assert_eq!(pool_definitions(vm, player), pools);
-    assert_eq!(reference(vm, player, "AccuracyPool").1, held, "the held reference is not overwritten");
-    assert_eq!(*calls.borrow(), [3], "no event");
+    crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap();
+    assert_eq!(pool_definitions(vm, player), pools, "non-authoritative manager untouched");
+    assert_eq!(
+        reference(vm, player, "AccuracyPool").0,
+        ow_world::pools::PoolRef::INVALID.index,
+        "set definition stores invalid ref from CreatePool"
+    );
+    assert_eq!(*calls.borrow(), [3, 3], "authoritative controller still runs OnPlayerClassChange");
 }
 
 /// Item 4: the override is decided from the controller after the base. A callback in the base's second pool sets
@@ -2991,21 +3000,21 @@ fn the_login_path_refusal_is_terminal_after_the_writes() {
     assert_eq!(pool_definitions(vm, skill), names(&[(0, "Pool_Health"), (1, "Pool_Exp")]), "the writes stay");
 }
 
-/// Item 4: a callback in the base takes the manager's authority away; the override's pending pools stop with the named
-/// terminal refusal (the note's open question 3) before `CreatePool` or the event.
+/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.4): a callback in the base takes the manager's
+/// authority away; the override's `CreatePool` returns `PoolRef::INVALID`, stores it in `ExpPool` without creating a
+/// pool, and the authoritative controller still invokes `OnPlayerClassChange`.
 #[test]
-fn a_manager_that_loses_authority_during_the_base_stops_the_override_terminally() {
+fn a_manager_that_loses_authority_during_the_base_stores_invalid_override_ref_and_fires_event() {
     let (mut run, _dir, player, calls, s) = player_starting_hooked(ParityMode::Off);
     let vm = &mut run.world().vm;
     set_role(vm, player, true);
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_ExpOnly"));
     s.hook.set(Hook::DropManagerAuthority);
     let hooked = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Hook").unwrap();
-    let e = crate::hit::pools::apply_class_starting_values(vm, player, Some(hooked)).unwrap_err();
-    assert!(is_not_yet(&e, ow_core::Missing::NotRead), "{e}");
-    assert!(e.to_string().starts_with("stopped after partial writes: ") && e.to_string().contains("open question 3"), "{e}");
+    crate::hit::pools::apply_class_starting_values(vm, player, Some(hooked)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health"), (1, "Pool_Hook")]), "no experience pool");
-    assert!(calls.borrow().is_empty(), "no event");
+    assert_eq!(reference(vm, player, "ExpPool").0, ow_world::pools::PoolRef::INVALID.index);
+    assert_eq!(*calls.borrow(), [2], "event still runs on authoritative controller");
 }
 
 /// Item 5: before anything is deleted, a `ResourcePools` declared with another element kind is refused even when the
@@ -3053,10 +3062,77 @@ fn the_route_natives_answer_what_the_note_settles() {
     set(vm, pawn, "bIsDead", Value::Bool(true)).unwrap();
     set_default_physics(vm, pawn).unwrap();
     let player = make(vm, "WillowGame.WillowPlayerPawn");
-    let refused = get_exp_level(vm, player).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    // NATIVE_RESOURCE_POOL_GAPS.md section 4.1: WillowPlayerPawn with no PlayerReplicationInfo or DrivenVehicle -> 0.
+    assert_eq!(get_exp_level(vm, player).unwrap(), Value::Int(0));
+    let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+    set(vm, pri, "ExpLevel", Value::Int(27)).unwrap();
+    set(vm, player, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+    assert_eq!(get_exp_level(vm, player).unwrap(), Value::Int(27));
     // Reference binds neither (`hit::pools::register` returns before any Off rule); the fixture does not declare the
     // two natives, so the Off bodies are called directly here.
+}
+
+/// `NATIVE_RESOURCE_POOL_GAPS.md` section 4.1: complete 5-class `GetExpLevel` census (`WillowPlayerPawn` reading
+/// `PlayerReplicationInfo.ExpLevel` with `DrivenVehicle.PlayerReplicationInfo.ExpLevel` fallback and `0` default;
+/// `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor` reading `ExpLevel`; bare abstract `WillowPawn`
+/// returning `VmError::Script`).
+#[test]
+fn get_exp_level_covers_player_pawn_pri_vehicle_and_ai_descendants() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+    let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o = PropKind::Object { class: obj };
+    let pri_props = vec![decl(&mut vm, "ExpLevel", PropKind::Int)];
+    let pri_cls = vm.space.classes.define("WillowGame.WillowPlayerReplicationInfo", Some(obj), pri_props).unwrap();
+    let pawn_props = vec![
+        decl(&mut vm, "PlayerReplicationInfo", o.clone()),
+        decl(&mut vm, "DrivenVehicle", o.clone()),
+    ];
+    let pawn_cls = vm.space.classes.define("Engine.Pawn", Some(obj), pawn_props).unwrap();
+    let wp_cls = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn_cls), vec![]).unwrap();
+    let wpp_cls = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(wp_cls), vec![]).unwrap();
+    let ai_props = vec![decl(&mut vm, "ExpLevel", PropKind::Int)];
+    let ai_cls = vm.space.classes.define("WillowGame.WillowAIPawn", Some(wp_cls), ai_props).unwrap();
+    let crane_cls = vm.space.classes.define("WillowGame.WillowAICranePawn", Some(ai_cls), vec![]).unwrap();
+    let turret_cls = vm.space.classes.define("WillowGame.DeployableTurretActor", Some(ai_cls), vec![]).unwrap();
+    let veh_cls = vm.space.classes.define("WillowGame.WillowVehicle", Some(pawn_cls), vec![]).unwrap();
+
+    let alloc = |vm: &mut Vm, c| vm.space.alloc(c, "TestObj", None, Origin::Runtime).unwrap();
+    let player = alloc(&mut vm, wpp_cls);
+    assert_eq!(crate::hit::pools::get_exp_level(&mut vm, player).unwrap(), Value::Int(0), "neither PRI nor vehicle");
+
+    // DrivenVehicle.PlayerReplicationInfo.ExpLevel fallback when Pawn.PlayerReplicationInfo == None.
+    let veh = alloc(&mut vm, veh_cls);
+    let veh_pri = alloc(&mut vm, pri_cls);
+    set(&mut vm, veh_pri, "ExpLevel", Value::Int(42)).unwrap();
+    set(&mut vm, veh, "PlayerReplicationInfo", Value::Object(Some(veh_pri))).unwrap();
+    set(&mut vm, player, "DrivenVehicle", Value::Object(Some(veh))).unwrap();
+    assert_eq!(crate::hit::pools::get_exp_level(&mut vm, player).unwrap(), Value::Int(42), "DrivenVehicle PRI fallback");
+
+    // Direct PlayerReplicationInfo takes precedence over DrivenVehicle.
+    let own_pri = alloc(&mut vm, pri_cls);
+    set(&mut vm, own_pri, "ExpLevel", Value::Int(19)).unwrap();
+    set(&mut vm, player, "PlayerReplicationInfo", Value::Object(Some(own_pri))).unwrap();
+    assert_eq!(crate::hit::pools::get_exp_level(&mut vm, player).unwrap(), Value::Int(19), "direct PRI wins");
+
+    // AI pawn descendants all read ExpLevel directly.
+    for (cls, lvl) in [(ai_cls, 11), (crane_cls, 22), (turret_cls, 33)] {
+        let p = alloc(&mut vm, cls);
+        set(&mut vm, p, "ExpLevel", Value::Int(lvl)).unwrap();
+        assert_eq!(crate::hit::pools::get_exp_level(&mut vm, p).unwrap(), Value::Int(lvl));
+    }
+
+    // Bare abstract WillowPawn returns VmError::Script.
+    let bare = alloc(&mut vm, wp_cls);
+    assert!(matches!(crate::hit::pools::get_exp_level(&mut vm, bare), Err(VmError::Script { .. })));
 }
 
 /// The spawn-move gate of `SetDefaultPhysics` (review r1 of #418): a pawn whose special move is a

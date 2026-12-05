@@ -710,6 +710,7 @@ fn shield_world(constant: f32) -> Shield {
     props.push(decl(&mut vm, "Definition", o.clone()));
     let pool_class = vm.space.classes.define("Engine.ResourcePool", Some(object), props).unwrap();
     vm.space.classes.define("Test.OddPool", Some(pool_class), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.ShieldResourcePool", Some(pool_class), vec![]).unwrap();
     let props = vec![decl(&mut vm, "Resource", o.clone())];
     vm.space.classes.define("Engine.ResourcePoolDefinition", Some(object), props).unwrap();
     let tracker_props = vec![
@@ -855,14 +856,31 @@ fn the_pool_write_is_checked_before_anything_is_written() {
     set(&mut x.vm, pool, "Definition", Value::Object(None));
     let plan = x.plan(10.0).unwrap().unwrap();
     assert_eq!((plan.absorbed, plan.new_value), (10.0, 90.0), "a known pool class, no definition: the checks pass");
-    // A pool of a class the hook rule does not know: its hook's NotRead.
+    // Non-shield pool subclasses have empty hooks (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1) and pass preflight.
     let odd = make(&mut x.vm, "Test.OddPool");
-    for (f, v) in [("PoolGUID", Value::Byte(3)), ("CurrentValue", Value::Float(100.0)), ("bIsAuthoritative", Value::Bool(true))] {
+    for (f, v) in [
+        ("PoolGUID", Value::Byte(3)),
+        ("CurrentValue", Value::Float(100.0)),
+        ("MaxValue", Value::Float(100.0)),
+        ("bIsAuthoritative", Value::Bool(true)),
+    ] {
         set(&mut x.vm, odd, f, v);
     }
     x.slot(odd);
+    assert!(x.plan(10.0).unwrap().is_some(), "non-shield subclass hook is a no-op");
+    // ShieldResourcePool without ResetIdleTimerOff installed refuses in preflight before any write.
+    let shield = make(&mut x.vm, "WillowGame.ShieldResourcePool");
+    for (f, v) in [
+        ("PoolGUID", Value::Byte(3)),
+        ("CurrentValue", Value::Float(100.0)),
+        ("MaxValue", Value::Float(100.0)),
+        ("bIsAuthoritative", Value::Bool(true)),
+    ] {
+        set(&mut x.vm, shield, f, v);
+    }
+    x.slot(shield);
     let before = x.marks();
-    assert!(not_read(x.plan(10.0)).contains("hook of pool class OddPool"));
+    assert!(not_read(x.plan(10.0)).contains("Off handler not installed"));
     assert_eq!(x.marks(), before);
     // Review r2 of #822, item 3: non-finite pool slots (`MaxValue`, `PoolIdleDelayStartTime`) refuse in preflight.
     x.slot(pool);

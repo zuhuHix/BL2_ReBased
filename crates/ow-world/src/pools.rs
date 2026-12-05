@@ -41,10 +41,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ow_attr::api::{AttrError, EngineQuery, WorldParts};
+use ow_attr::api::{AttrError, AttrWorld, EngineQuery, EvalCx, GlobalSlots, NumForms, WorldParts};
+use ow_attr::registry::AttributeSystem;
+use ow_core::rand::{CrtStream, Rand15};
 use ow_core::{DetMap, NotYet, ParityMode};
+use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativePack, Vm};
@@ -60,11 +63,18 @@ use crate::query::{QueryFn, QueryKind, WorldQuery};
 pub const RECORD: &str = "NATIVE_COMBAT_GROUNDWORK.md sections 1-2";
 /// The record of the pool natives.
 pub const RECORD_POOL: &str = "NATIVE_LEVEL_UP_ATTRIBUTES.md section 4";
+/// The record of the closed `NotRead` gaps in `ow-world/src/pools.rs` and `ow-combat/src/hit/pools.rs`.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_RESOURCE_POOL_GAPS.md";
 
-/// Off's timer handler is owned by ow-combat. Keeping this seam here preserves world's Reference binding and
-/// avoids a dependency from the world to combat. No callback runs while its service cell is borrowed.
+/// Off's timer/post-stamp hook handler is owned by ow-combat. Keeping this seam here preserves world's Reference
+/// binding and avoids a dependency from the world to combat. No callback runs while its service cell is borrowed.
 #[derive(Debug, Clone, Copy)]
 pub struct ResetIdleTimerOff(pub fn(&mut Vm, ObjRef) -> Result<(), VmError>);
+
+/// Optional read-only preflight for `ShieldResourcePool`'s post-stamp hook, installed by ow-combat alongside
+/// [`ResetIdleTimerOff`] so `SetCurrentValue` and combat stages refuse unloaded/malformed shield data before writing.
+#[derive(Debug, Clone, Copy)]
+pub struct ShieldHookPreflightOff(pub fn(&Vm, ObjRef) -> Result<(), VmError>);
 
 /// `ResourcePoolManager.ResourcePools[16]` (NATIVE_COMBAT_GROUNDWORK.md section 1.1).
 pub const POOL_SLOTS: u8 = 16;
@@ -78,13 +88,16 @@ pub const HEALTH_FLOOR: f32 = 1.0;
 /// The manager class.
 pub const MANAGER_CLASS: &str = "Engine.ResourcePoolManager";
 
-/// The pool classes (exact class names) whose "current value changed" hook `SetCurrentValue` takes as empty; every
-/// other class is `NotYet` in Off mode (an allow-list). `ResourcePool`: read, empty (NATIVE_LEVEL_UP_ATTRIBUTES.md
-/// section 4). `HealthResourcePool` (the installed health pool's class) and `ShieldResourcePool` (the shield pool's):
-/// **UNVERIFIED, fitted**. The record names no hook for them, and "no hook" is inferred from that silence (decision
-/// 2026-11-15-29). The record names the experience and ammo pools' hooks as unread, so those two are refused.
-pub const KNOWN_HOOK_CLASSES: [&str; 3] =
-    ["ResourcePool", "HealthResourcePool", "ShieldResourcePool"];
+/// Complete 5-class `ResourcePool` census (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1, UNVERIFIED in game):
+/// `ResourcePool`, `HealthResourcePool`, `AmmoResourcePool`, and `ExperienceResourcePool` share an empty no-op
+/// post-stamp hook; `ShieldResourcePool` runs the shield-primed hook on both `ResetIdleTimer` and `SetCurrentValue`.
+pub const KNOWN_HOOK_CLASSES: [&str; 5] = [
+    "ResourcePool",
+    "HealthResourcePool",
+    "AmmoResourcePool",
+    "ExperienceResourcePool",
+    "ShieldResourcePool",
+];
 
 /// The attributes `ClearAttributeModifierStacks` empties (NATIVE_ATTRIBUTES.md section 8).
 pub const CLEARED_STACKS: [&str; 7] = [
@@ -601,34 +614,51 @@ pub fn set_current(vm: &mut Vm, pool: ObjRef, value: f32) -> Result<(), VmError>
         "PoolIdleDelayStartTime",
         Value::Float(t),
     )?;
+    // NATIVE_RESOURCE_POOL_GAPS.md section 1.1: `SetCurrentValue` invokes the exact same virtual post-stamp hook as
+    // `ResetIdleTimer`. Only `ShieldResourcePool` overrides it (the other 4 classes are empty no-ops).
+    if vm.parity == ParityMode::Off && is_a(&vm.space, pool, "ShieldResourcePool")? {
+        let handler = vm
+            .service::<ResetIdleTimerOff>()
+            .ok_or_else(|| {
+                NotYet::not_read(
+                    "ResourcePool.ResetIdleTimer: Off handler not installed",
+                    "NATIVE_RESOURCE_POOL_IDLE.md",
+                )
+            })?;
+        let handler = handler
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ResetIdleTimerOff"))?
+            .0;
+        handler(vm, pool)?;
+    }
     Ok(())
 }
 
-/// Off mode: `NotYet` for an authoritative pool whose class is not one of the [`KNOWN_HOOK_CLASSES`] (the hook
-/// `SetCurrentValue` ends with). Reference mode skips every hook, as the C++. Public so a caller can check it before it
-/// writes anything ahead of [`set_current`] (ow-combat's shield stage, review r1 of #822). Reads only.
+/// Off mode preflight for the post-stamp hook `SetCurrentValue` ends with (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1,
+/// UNVERIFIED in game): `ResourcePool`, `HealthResourcePool`, `AmmoResourcePool`, and `ExperienceResourcePool` (and
+/// script-only descendants) are empty no-ops; `ShieldResourcePool` requires the [`ResetIdleTimerOff`] handler to be
+/// installed (and runs [`ShieldHookPreflightOff`] when registered). Reference mode skips every hook. Reads only.
 pub fn current_hook_refusal(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off || !flag(&vm.space, pool, "bIsAuthoritative")? {
         return Ok(());
     }
-    let class = vm.space.heap.get(pool)?.class;
-    let name = vm
-        .space
-        .classes
-        .get_layout(class)
-        .map(|l| l.path().name().to_string())
-        .unwrap_or_default();
-    if KNOWN_HOOK_CLASSES
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case(&name))
-    {
-        return Ok(());
+    if is_a(&vm.space, pool, "ShieldResourcePool")? {
+        if vm.service::<ResetIdleTimerOff>().is_none() {
+            return Err(NotYet::not_read(
+                "ResourcePool.ResetIdleTimer: Off handler not installed",
+                "NATIVE_RESOURCE_POOL_IDLE.md",
+            )
+            .into());
+        }
+        if let Some(pre) = vm.service::<ShieldHookPreflightOff>() {
+            let f = pre
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ShieldHookPreflightOff"))?
+                .0;
+            f(vm, pool)?;
+        }
     }
-    Err(NotYet::not_read(
-        format!("the \"current value changed\" hook of pool class {name} (not read)"),
-        RECORD_POOL,
-    )
-    .into())
+    Ok(())
 }
 
 /// `ResourcePool.UpdateLastValues()` (record section 4): clears `bCreatedAndNotModified` when current moved from the
@@ -1272,57 +1302,96 @@ const RECORD_QUERY: &str = "NATIVE_ATTRIBUTES.md section 5 (ResourcePoolAttribut
 /// there (decision 2026-11-15-29). A None resolver giving `Ok(None)` is UNVERIFIED (fitted: no installed resource has
 /// one). The controller rule is `ow-attr`'s, called directly; dispatching any resolver class through the
 /// `AttributeSystem` registry is an open contract follow-up.
-fn query_pool(
-    maps: &RefCell<PoolMaps>,
-    resource: ObjRef,
-    source: ObjRef,
-    w: WorldParts<'_>,
-) -> Result<Option<ObjRef>, AttrError> {
-    let WorldParts {
-        space, mut defs, ..
-    } = w;
-    let mut load = |space: &mut ObjectSpace, o: ObjRef| -> Result<(), AttrError> {
-        if let Some(d) = defs.as_deref_mut()
-            && d.is_unloaded(space, o)
-        {
-            d.ensure_loaded(space, o)
-                .map_err(|e| AttrError::World(format!("loading a resource definition: {e}")))?;
-        }
-        Ok(())
-    };
-    load(space, resource)?;
-    let Some(resolver) = object(space, resource, "ResourceContextResolver")? else {
+/// Lightweight read-only `AttrWorld` adapter used by [`query_pool`] to dispatch arbitrary `ResourceContextResolver`
+/// subclasses through `ow-attr`'s registered context resolvers without a mutable `Vm`.
+struct QueryWorldAdapter<'a> {
+    space: &'a mut ObjectSpace,
+    defs: Option<&'a mut DefStore>,
+    query: &'a Rc<RefCell<WorldQuery>>,
+    actors: Option<&'a Rc<RefCell<Actors>>>,
+    slots: GlobalSlots,
+}
+
+fn world_gri(space: &ObjectSpace, actors: Option<&Rc<RefCell<Actors>>>) -> Result<Option<ObjRef>, AttrError> {
+    let Some(a) = actors else {
         return Ok(None);
     };
-    load(space, resolver)?;
-    let owner = if is_a(space, resolver, "ControllerAttributeContextResolver")? {
-        // The record's controller rule on any source (`ow-attr`'s resolver; a weapon reaches here through
-        // `WeaponResourcePoolAttributeContextResolver`, lane FIX-EQUIP-NATIVES). No controller is no pool.
-        match ow_attr::context_resolvers::controller_of(space, source)? {
-            Some(owner) => owner,
-            None => return Ok(None),
-        }
-    } else {
-        return Err(NotYet::not_read(
-            format!(
-                "the resource owner resolver {} on a {} source",
-                ow_attr::eval::class_path(space, resolver),
-                ow_attr::eval::class_path(space, source)
-            ),
-            RECORD_QUERY,
-        )
-        .into());
+    let wi = a
+        .try_borrow()
+        .map_err(|_| AttrError::World("the actor list is borrowed".into()))?
+        .world_info();
+    let Some(wi) = wi else {
+        return Ok(None);
     };
+    let cls = space.heap.get(wi).map_err(VmError::from)?.class;
+    if space.prop(cls, "GRI").is_none() {
+        return Ok(None);
+    }
+    Ok(object(space, wi, "GRI")?)
+}
+
+impl<'a> AttrWorld for QueryWorldAdapter<'a> {
+    fn parts(&mut self) -> WorldParts<'_> {
+        WorldParts::new(self.space, self.defs.as_deref_mut())
+    }
+
+    fn globals(&mut self) -> Result<ObjRef, AttrError> {
+        let g = self
+            .query
+            .try_borrow()
+            .map_err(|_| AttrError::World("the world query service is borrowed".into()))?
+            .globals();
+        g.ok_or_else(|| {
+            NotYet::layer_absent(
+                "the engine globals object of this world",
+                "the map load that makes it (WorldQuery::set_globals)",
+                RECORD_QUERY,
+            )
+            .into()
+        })
+    }
+
+    fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        let g = self
+            .query
+            .try_borrow()
+            .map_err(|_| AttrError::World("the world query service is borrowed".into()))?
+            .game_info();
+        Ok(g)
+    }
+
+    fn engine_query(&mut self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
+        match q {
+            EngineQuery::PlayerController => crate::query::player_controller_handler()(q, source, self.parts()),
+            EngineQuery::GameReplicationInfo => world_gri(self.space, self.actors),
+            other => Err(NotYet::layer_absent(format!("attribute engine query {other:?}"), "ow-world", RECORD_QUERY).into()),
+        }
+    }
+
+    fn global_slots(&mut self) -> &mut GlobalSlots {
+        &mut self.slots
+    }
+
+    fn attribute_changed(&mut self, _owner: ObjRef, _value_prop: PropId, _forms: NumForms) -> Result<(), AttrError> {
+        Ok(())
+    }
+
+    fn rng(&mut self, _s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+        Err(NotYet::layer_absent("random source in resource pool query", "ow-world", RECORD_QUERY).into())
+    }
+}
+
+/// Looks up `resource` in `owner`'s `ResourcePoolManager` (read-only), returning `Ok(None)` when `owner` has no
+/// manager or no pool for `resource`.
+fn lookup_in_provider(
+    maps: &RefCell<PoolMaps>,
+    space: &ObjectSpace,
+    owner: ObjRef,
+    resource: ObjRef,
+) -> Result<Option<ObjRef>, AttrError> {
     let class = space.heap.get(owner).map_err(VmError::from)?.class;
     if space.prop(class, "ResourcePoolManager").is_none() {
-        return Err(NotYet::not_read(
-            format!(
-                "the pools of an owner without a manager field ({})",
-                ow_attr::eval::class_path(space, owner)
-            ),
-            RECORD_QUERY,
-        )
-        .into());
+        return Ok(None);
     }
     let Some(manager) = object(space, owner, "ResourcePoolManager")? else {
         return Ok(None);
@@ -1335,6 +1404,128 @@ fn query_pool(
         Some(i) => Ok(slot(space, manager, i)?),
         None => Ok(None),
     }
+}
+
+/// Resolves `resolver` (`Resource.ResourceContextResolver`) on `source` across all context resolvers
+/// (`NATIVE_RESOURCE_POOL_GAPS.md` section 3.2, UNVERIFIED in game).
+fn resolve_resource_owner(
+    attrs: &AttributeSystem,
+    query: &Rc<RefCell<WorldQuery>>,
+    actors: Option<&Rc<RefCell<Actors>>>,
+    resolver: ObjRef,
+    resource: ObjRef,
+    source: ObjRef,
+    w: WorldParts<'_>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let WorldParts { space, defs, .. } = w;
+    if is_a(space, resolver, "ControllerAttributeContextResolver")? {
+        return ow_attr::context_resolvers::controller_of(space, source);
+    }
+    if is_a(space, resolver, "GameReplicationInfoAttributeContextResolver")? {
+        if is_a(space, source, "GameReplicationInfo")? {
+            return Ok(Some(source));
+        }
+        return world_gri(space, actors);
+    }
+    if is_a(space, resolver, "VehicleAttributeContextResolver")? {
+        if is_a(space, source, "Vehicle")? {
+            return Ok(Some(source));
+        }
+        if is_a(space, source, "Controller")?
+            && let Some(pawn) = object(space, source, "Pawn")?
+            && is_a(space, pawn, "Vehicle")?
+        {
+            return Ok(Some(pawn));
+        }
+        if is_a(space, source, "Pawn")?
+            && let Some(veh) = object(space, source, "DrivenVehicle")?
+            && is_a(space, veh, "Vehicle")?
+        {
+            return Ok(Some(veh));
+        }
+        return Ok(None);
+    }
+    if is_a(space, resolver, "OwnerAttributeContextResolver")? {
+        let class = space.heap.get(source).map_err(VmError::from)?.class;
+        if space.prop(class, "Owner").is_none() {
+            return Ok(None);
+        }
+        return Ok(object(space, source, "Owner")?);
+    }
+    let mut adapter = QueryWorldAdapter {
+        space,
+        defs,
+        query,
+        actors,
+        slots: GlobalSlots::default(),
+    };
+    let mut cx = EvalCx::new(&mut adapter);
+    let r = attrs.context_resolver(cx.world.parts().space, resolver)?;
+    r.resolve(attrs, resolver, resource, Some(source), &mut cx)
+}
+
+/// The answer to [`EngineQuery::ResourcePool`] (`NATIVE_RESOURCE_POOL_GAPS.md` sections 3.1–3.3, UNVERIFIED in game):
+/// resolves the owner through `Resource.ResourceContextResolver` generically, then resolves the pool across the
+/// complete 3-tree `IResourcePoolProvider` census (`Controller` with driven-`WillowVehicle` fallback,
+/// `GameReplicationInfo`, and `WillowVehicle`). Non-provider owners and `WillowVehicleBase`/`WillowWeaponPawn` return
+/// `Ok(None)`.
+fn query_pool(
+    maps: &RefCell<PoolMaps>,
+    attrs: &AttributeSystem,
+    query: &Rc<RefCell<WorldQuery>>,
+    actors: Option<&Rc<RefCell<Actors>>>,
+    resource: ObjRef,
+    source: ObjRef,
+    w: WorldParts<'_>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let WorldParts {
+        space, mut defs, ..
+    } = w;
+    fn ensure_obj(space: &mut ObjectSpace, defs: &mut Option<&mut DefStore>, o: ObjRef) -> Result<(), AttrError> {
+        if let Some(d) = defs.as_deref_mut()
+            && d.is_unloaded(space, o)
+        {
+            d.ensure_loaded(space, o)
+                .map_err(|e| AttrError::World(format!("loading a resource definition: {e}")))?;
+        }
+        Ok(())
+    }
+    ensure_obj(space, &mut defs, resource)?;
+    let Some(resolver) = object(space, resource, "ResourceContextResolver")? else {
+        return Ok(None);
+    };
+    ensure_obj(space, &mut defs, resolver)?;
+    let Some(owner) = resolve_resource_owner(
+        attrs,
+        query,
+        actors,
+        resolver,
+        resource,
+        source,
+        WorldParts::new(space, defs.as_deref_mut()),
+    )? else {
+        return Ok(None);
+    };
+    ensure_obj(space, &mut defs, owner)?;
+    if is_a(space, owner, "Controller")? {
+        if let Some(pool) = lookup_in_provider(maps, space, owner, resource)? {
+            return Ok(Some(pool));
+        }
+        // Driven WillowVehicle fallback (section 3.3).
+        let cls = space.heap.get(owner).map_err(VmError::from)?.class;
+        if space.prop(cls, "Pawn").is_some()
+            && let Some(pawn) = object(space, owner, "Pawn")?
+            && is_a(space, pawn, "WillowVehicle")?
+        {
+            return lookup_in_provider(maps, space, pawn, resource);
+        }
+        return Ok(None);
+    }
+    if is_a(space, owner, "GameReplicationInfo")? || is_a(space, owner, "WillowVehicle")? {
+        return lookup_in_provider(maps, space, owner, resource);
+    }
+    // WillowVehicleBase / WillowWeaponPawn and all non-IResourcePoolProvider actors return None.
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1488,16 +1679,21 @@ fn natives() -> [(&'static str, Body); 26] {
             ref_value(&c.vm.space, ty, made.reference)
         }),
         (CREATE_POOL_AT_INDEX, |c| {
-            let Some(m) = arg_object(c, CREATE_POOL_AT_INDEX, 0)? else {
-                return Err(NotYet::not_read(
-                    "ResourcePoolManager.CreatePoolAtIndex without a manager (whether it makes one is not read)",
-                    RECORD,
-                )
-                .into());
-            };
+            // NATIVE_RESOURCE_POOL_GAPS.md section 2.1: if PoolDef == None, return None immediately without spawning
+            // or modifying `out Mgr`; otherwise ensure_manager, write back `out Mgr`, and call create_pool_at_index.
             let def = arg_object(c, CREATE_POOL_AT_INDEX, 2)?;
+            if def.is_none() {
+                return Ok(Value::Object(None));
+            }
+            let mgr = arg_object(c, CREATE_POOL_AT_INDEX, 0)?;
+            let owner = arg_object(c, CREATE_POOL_AT_INDEX, 1)?;
             let index = arg_int(c, CREATE_POOL_AT_INDEX, 3)?;
             let guid = arg_byte(c, CREATE_POOL_AT_INDEX, 4)?;
+            let m = ensure_manager(c.vm, mgr, owner)?;
+            c.set_out(0, Value::Object(m))?;
+            let Some(m) = m else {
+                return Ok(Value::Object(None));
+            };
             Ok(Value::Object(create_pool_at_index(
                 c.vm, m, def, index, guid,
             )?))
@@ -1519,16 +1715,32 @@ fn natives() -> [(&'static str, Body); 26] {
             Ok(none())
         }),
         (DELETE_POOL, |c| {
-            let mgr = arg_object(c, DELETE_POOL, 0)?;
-            let (r, _) = arg_ref(c, DELETE_POOL, 1)?;
-            if mgr != r.manager {
-                return Err(NotYet::not_read(
-                    "ResourcePoolManager.DeletePool with a manager other than the reference's",
-                    RECORD,
-                )
-                .into());
+            // NATIVE_RESOURCE_POOL_GAPS.md section 2.2: require Mgr != None and Mgr.Role == ROLE_Authority; resolve
+            // PoolRef via PoolRef.PoolManager to get Resource = pool.Definition.Resource, then delete the slot mapped
+            // to Resource in Mgr (leaving PoolRef.PoolManager untouched when different).
+            let Some(mgr) = arg_object(c, DELETE_POOL, 0)? else {
+                return Ok(none());
+            };
+            if !is_authority(&c.vm.space, mgr)? {
+                return Ok(none());
             }
-            delete_by(c.vm, r)?;
+            let (r, _) = arg_ref(c, DELETE_POOL, 1)?;
+            let (_, Some(pool)) = resolve(&c.vm.space, r)? else {
+                return Ok(none());
+            };
+            let Some(def) = object(&c.vm.space, pool, "Definition")? else {
+                return Ok(none());
+            };
+            let Some(res) = data_object(c.vm, def, "Resource")? else {
+                return Ok(none());
+            };
+            let target_slot = maps_of(c.vm)?
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("PoolMaps"))?
+                .slot(mgr, res);
+            if let Some(i) = target_slot {
+                delete_pool_at_index(c.vm, mgr, i32::from(i))?;
+            }
             Ok(none())
         }),
         (DELETE_AT_INDEX, |c| {
@@ -1635,11 +1847,8 @@ fn natives() -> [(&'static str, Body); 26] {
 pub const VEHICLE_POOL_LOOKUP: &str =
     "the pool lookup of a vehicle that provides pools (Controller.GetResourcePoolForResourceDefinition)";
 
-/// The refusals [`controller_pool`] raises before its first write, checked on the state as it is, reading only (lane
-/// IMPL-UPDATEAMMOCOUNTS, review r1 of #789): a controller whose pawn is a vehicle with no pool its existing manager
-/// already holds for `resource` ([`VEHICLE_POOL_LOOKUP`], `NotRead`), and, with an existing manager, a missing
-/// [`PoolMaps`] service (its `LayerAbsent`). A None resource, or a lookup that would make a manager first, is clear
-/// here: the refusals after that make (a creation's) come after a write.
+/// Read-only preflight for [`controller_pool`] (`NATIVE_RESOURCE_POOL_GAPS.md` section 3.3, UNVERIFIED in game):
+/// validates `PoolMaps` presence when an existing controller or driven-`WillowVehicle` manager will be queried.
 pub fn controller_pool_preflight(vm: &Vm, controller: ObjRef, resource: Option<ObjRef>) -> Result<(), VmError> {
     let Some(res) = resource else {
         return Ok(());
@@ -1651,9 +1860,10 @@ pub fn controller_pool_preflight(vm: &Vm, controller: ObjRef, resource: Option<O
     };
     if !found
         && let Some(pawn) = object(&vm.space, controller, "Pawn")?
-        && is_a(&vm.space, pawn, "Vehicle")?
+        && is_a(&vm.space, pawn, "WillowVehicle")?
+        && let Some(vmgr) = object(&vm.space, pawn, "ResourcePoolManager")?
     {
-        return Err(NotYet::not_read(VEHICLE_POOL_LOOKUP, RECORD).into());
+        let _ = existing_pool(vm, vmgr, res)?;
     }
     Ok(())
 }
@@ -1669,10 +1879,15 @@ pub fn controller_pool_value(vm: &mut Vm, controller: ObjRef, resource: ObjRef, 
     }
 }
 
-/// `Controller.GetResourcePoolForResourceDefinition(Resource, bCreatePoolIfOneDoesntExist)` (section 1.5,
-/// medium-high): with a resource, and a manager or `create`, the controller's manager is made if necessary and the
-/// map lookup tried; a controller whose pawn is a vehicle is `NotYet` (the vehicle's pool provider is not read);
-/// still nothing and `create`: `CreatePool(manager, controller, Resource.DefaultResourcePoolDefinition, false)`.
+/// `Controller.GetResourcePoolForResourceDefinition(Resource, bCreatePoolIfOneDoesntExist)`
+/// (`NATIVE_RESOURCE_POOL_GAPS.md` section 3.3, UNVERIFIED in game):
+/// 1. `Resource == None`, or `ResourcePoolManager == None && !create`: returns invalid immediately (without inspecting
+///    any driven vehicle).
+/// 2. Ensures `controller.ResourcePoolManager` and looks up `Resource` there.
+/// 3. Vehicle fallback: if missing and `controller.Pawn` is a `WillowVehicle` subclass, looks up `Resource` in
+///    `pawn.ResourcePoolManager` with `bCreate = false` (other pawn/vehicle classes skipped).
+/// 4. Creation fallback: if still missing and `create`, calls `CreatePool(manager, controller,
+///    Resource.DefaultResourcePoolDefinition, false)`.
 pub fn controller_pool(
     vm: &mut Vm,
     controller: ObjRef,
@@ -1686,22 +1901,25 @@ pub fn controller_pool(
     if mgr.is_none() && !create {
         return Ok(PoolRef::INVALID);
     }
-    // A controller driving a vehicle: the vehicle's pool provider is not read. Decided before a manager is made, so the
-    // refusal changes nothing; an existing manager's pool is still found first, as the record orders it.
-    if let Some(pawn) = object(&vm.space, controller, "Pawn")?
-        && is_a(&vm.space, pawn, "Vehicle")?
-    {
-        if let Some(m) = mgr {
-            let found = pool_for_resource(vm, Some(m), None, Some(res))?;
-            if found.reference.data.is_some() {
-                return Ok(found.reference);
-            }
-        }
-        return Err(NotYet::not_read(VEHICLE_POOL_LOOKUP, RECORD).into());
-    }
     let found = pool_for_resource(vm, mgr, Some(controller), Some(res))?;
     let spawned = if mgr.is_none() { found.manager } else { None };
-    let result = if found.reference.data.is_some() || !create {
+    if found.reference.data.is_some() {
+        set_field(&mut vm.space, controller, "ResourcePoolManager", Value::Object(found.manager))?;
+        return Ok(found.reference);
+    }
+    // Step 6: driven WillowVehicle fallback (bCreate = false; never spawns or creates on the vehicle).
+    if let Some(pawn) = object(&vm.space, controller, "Pawn")?
+        && is_a(&vm.space, pawn, "WillowVehicle")?
+        && let Some(vmgr) = object(&vm.space, pawn, "ResourcePoolManager")?
+    {
+        let vref = existing_pool(vm, vmgr, res)?;
+        if vref.data.is_some() {
+            set_field(&mut vm.space, controller, "ResourcePoolManager", Value::Object(found.manager))?;
+            return Ok(vref);
+        }
+    }
+    // Step 7: creation fallback on the controller's manager.
+    let result = if !create {
         Ok(found)
     } else {
         data_object(vm, res, "DefaultResourcePoolDefinition")
@@ -1709,7 +1927,6 @@ pub fn controller_pool(
     };
     match result {
         Ok(made) => {
-            // The controller's field is written only once the call succeeded.
             set_field(
                 &mut vm.space,
                 controller,
@@ -1719,8 +1936,6 @@ pub fn controller_pool(
             Ok(made.reference)
         }
         Err(e) => {
-            // A refused creation leaves the controller as it was: a manager this call spawned is destroyed and the
-            // field keeps its old value (it was never written).
             if let Some(m) = spawned {
                 actors::destroy(vm, m)?;
             }
@@ -1757,8 +1972,13 @@ impl NativePack for Pack {
         for (key, body) in natives() {
             vm.register_native(key, Rc::new(body))?;
         }
+        let attrs = Rc::clone(&vm.attrs);
+        let query_ref = Rc::clone(&query);
+        let actors_ref = vm.service::<Actors>();
         let handler: QueryFn = Rc::new(move |q, source, w| match q {
-            EngineQuery::ResourcePool { resource } => query_pool(&maps, resource, source, w),
+            EngineQuery::ResourcePool { resource } => {
+                query_pool(&maps, &attrs, &query_ref, actors_ref.as_ref(), resource, source, w)
+            }
             other => Err(NotYet::not_ported(
                 format!("engine query {other:?} sent to the resource-pool handler"),
                 RECORD_QUERY,

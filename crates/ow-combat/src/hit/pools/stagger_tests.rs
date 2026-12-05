@@ -228,40 +228,42 @@ fn the_ai_rule_reads_the_stagger_bool_and_a_plain_willow_pawn_is_false() {
     assert_eq!(x.call("WillowPawn", plain).unwrap(), Value::Bool(false), "a stagger-like field changes nothing");
 }
 
-/// S2: `WillowPlayerPawn`, another `WillowPawn` subclass and a script-only child of `WillowPawn`, whose virtual was not
-/// read (a script-only child of `WillowPawn` is not assumed to answer false).
+/// Settled S2 (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2): `WillowPlayerPawn`, `ToyOtherPawn`, and script children of
+/// `WillowPawn` outside `WillowAIPawn` all inherit `WillowPawn.IsStaggered` -> `false`.
 #[test]
-fn another_pawn_class_is_s2() {
+fn non_ai_willow_pawn_subclasses_return_false() {
     let mut x = fx();
+    register(&mut x.vm).unwrap();
     for class in ["WillowPlayerPawn", "ToyOtherPawn", "ToyPawnChild"] {
         let pawn = x.pawn(class);
-        x.refuses(pawn, &format!("the stagger rule of WillowGame.{class}"));
+        let before = x.counters();
+        assert!(!is_staggered(&x.vm, pawn).unwrap(), "{class}");
+        assert_eq!(x.call("WillowPawn", pawn).unwrap(), Value::Bool(false), "{class}");
+        assert_eq!(x.counters(), before, "{class}: nothing written, loaded or drawn");
     }
 }
 
-/// S2: a native descendant of `WillowAIPawn` (an invented class, listed as native for the test) holds its own slot,
-/// which was not read; unlisted, the same class is a script-only child and takes the AI rule.
+/// Settled S2 (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2): all `WillowAIPawn` descendants (native or script) inherit
+/// `WillowAIPawn.IsStaggered` and read `StaggerState.bIsStaggered`.
 #[test]
-fn a_native_descendant_of_willow_ai_pawn_is_s2() {
+fn all_willow_ai_pawn_descendants_share_the_ai_rule() {
     let mut x = fx();
-    let pawn = x.pawn("ToyNativeAIPawn");
-    x.refuses_with(pawn, &["WillowGame.ToyNativeAIPawn"], "the stagger rule of WillowGame.ToyNativeAIPawn");
-    assert!(!is_staggered_with(&x.vm, pawn, &[]).unwrap());
-    assert_eq!(
-        NATIVE_AI_PAWN_DESCENDANTS,
-        ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"],
-        "the list carried with the binding"
-    );
-}
-
-/// S2 through the list carried with the binding: `WillowAICranePawn` and `DeployableTurretActor`, and an invented
-/// child of each (a native class at or above the receiver, below `WillowAIPawn`, holds its own slot).
-#[test]
-fn the_listed_native_descendants_and_their_children_are_s2() {
-    let mut x = fx();
-    for class in ["WillowAICranePawn", "ToyCraneChild", "DeployableTurretActor", "ToyTurretChild"] {
+    register(&mut x.vm).unwrap();
+    for class in [
+        "ToyNativeAIPawn",
+        "WillowAICranePawn",
+        "ToyCraneChild",
+        "DeployableTurretActor",
+        "ToyTurretChild",
+    ] {
         let pawn = x.pawn(class);
-        x.refuses(pawn, &format!("the stagger rule of WillowGame.{class}"));
+        let before = x.counters();
+        assert!(!is_staggered(&x.vm, pawn).unwrap(), "{class}: clear");
+        assert_eq!(x.call("WillowAIPawn", pawn).unwrap(), Value::Bool(false), "{class}: clear via call");
+        assert_eq!(x.counters(), before, "{class}: nothing written, loaded or drawn");
+        x.set_staggered(pawn, true);
+        assert!(is_staggered(&x.vm, pawn).unwrap(), "{class}: set");
+        assert_eq!(x.call("WillowPawn", pawn).unwrap(), Value::Bool(true), "{class}: set via WillowPawn");
     }
 }
 

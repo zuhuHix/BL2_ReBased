@@ -195,6 +195,23 @@ impl Fx {
         assert_eq!(self.counters(), before, "a refusal writes, loads and draws nothing");
     }
 
+    /// The answer for `pawn` must be `NotYet { LayerAbsent(PERCH_INIT_LAYER) }` naming `PERCH_DROP`, with counters unchanged.
+    fn refuses_layer_absent(&self, pawn: ObjRef) {
+        let before = self.counters();
+        match drop_combat_perch(&self.vm, pawn) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(
+                    (n.missing, n.record),
+                    (Missing::LayerAbsent(PERCH_INIT_LAYER), GAPS_RECORD),
+                    "{n}"
+                );
+                assert!(n.what.contains(PERCH_DROP), "{n}");
+            }
+            other => panic!("expected LayerAbsent({PERCH_INIT_LAYER:?}), got {other:?}"),
+        }
+        assert_eq!(self.counters(), before, "a refusal writes, loads and draws nothing");
+    }
+
     fn refuses(&self, pawn: ObjRef, what: &str) {
         self.refuses_with(pawn, &NATIVE_AI_PAWN_DESCENDANTS, what);
     }
@@ -233,41 +250,32 @@ fn each_failing_guard_alone_does_nothing() {
     }
 }
 
-/// Test 3: all three holding is D3, nothing written.
+/// Test 3: all three holding is `Missing::LayerAbsent(PERCH_INIT_LAYER)` (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.3),
+/// nothing written.
 #[test]
-fn the_drop_itself_is_d3() {
+fn the_drop_itself_is_layer_absent() {
     let mut x = fx();
     let pawn = x.pawn("WillowAIPawn", 3, true, true);
-    x.refuses(pawn, PERCH_DROP);
+    x.refuses_layer_absent(pawn);
 }
 
-/// Test 4: a script-only child takes the rule (nothing, then D3); an invented native child is D2.
+/// Test 4 & 9: settled D2 (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.3): all `WillowAIPawn` descendants (script or
+/// native: `WillowAICranePawn`, `DeployableTurretActor`, and their children) share the single `WillowAIPawn` body.
 #[test]
-fn a_script_child_takes_the_rule_and_a_native_child_is_d2() {
+fn all_willow_ai_pawn_descendants_share_the_perch_rule() {
     let mut x = fx();
-    let child = x.pawn("ToyAIPawnChild", 3, false, false);
-    x.nothing(child, "script child");
-    let child = x.pawn("ToyAIPawnChild", 3, true, true);
-    x.refuses(child, PERCH_DROP);
-    let native = x.pawn("ToyNativeAIPawn", 3, false, false);
-    x.refuses_with(native, &["WillowGame.ToyNativeAIPawn"], "the perch rule of WillowGame.ToyNativeAIPawn");
-    assert_eq!(
-        NATIVE_AI_PAWN_DESCENDANTS,
-        ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"],
-        "the list carried with the binding"
-    );
-}
-
-/// Test 9: D2 for each listed class, `WillowAICranePawn` and `DeployableTurretActor`, and for an invented child of
-/// each, through the list carried with the binding; a perched one refuses D2 before the guard is read.
-#[test]
-fn the_listed_native_descendants_are_d2() {
-    let mut x = fx();
-    for class in ["WillowAICranePawn", "ToyCraneChild", "DeployableTurretActor", "ToyTurretChild"] {
-        for perched in [false, true] {
-            let pawn = x.pawn(class, 3, perched, perched);
-            x.refuses(pawn, &format!("the perch rule of WillowGame.{class} (its virtual was not read)"));
-        }
+    for class in [
+        "ToyAIPawnChild",
+        "ToyNativeAIPawn",
+        "WillowAICranePawn",
+        "ToyCraneChild",
+        "DeployableTurretActor",
+        "ToyTurretChild",
+    ] {
+        let idle = x.pawn(class, 3, false, false);
+        x.nothing(idle, class);
+        let perched = x.pawn(class, 3, true, true);
+        x.refuses_layer_absent(perched);
     }
 }
 
