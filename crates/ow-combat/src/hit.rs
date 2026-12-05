@@ -140,6 +140,9 @@ pub struct CombatState {
     can_cloak: Option<bool>,
     /// `WillowMind`'s process-wide AI-god flag (`GetAIGod`; lane IMPL-LINK34-AFTER-MIND), initially false.
     ai_god: bool,
+    /// Sticky stop recorded when a post-commit native failure (such as `StepLimit` in trailing `CheckGoToDyingState`
+    /// after `TryFullBodyGib` has already mutated pawn state) leaves partial writes that cannot be rolled back.
+    pub(crate) partial_commit_stop: Option<VmError>,
 }
 
 impl CombatState {
@@ -185,6 +188,15 @@ pub fn state(vm: &Vm) -> Result<Rc<RefCell<CombatState>>, VmError> {
 }
 
 /// Runs `f` on the borrowed state (a short scope: no script call inside).
+/// Returns the latched Off-mode post-commit failure recorded on [`CombatState`], if any.
+/// Always `None` in `ParityMode::Reference`.
+pub(crate) fn partial_commit_stop(vm: &Vm) -> Option<VmError> {
+    if vm.parity != ParityMode::Off || vm.service::<CombatState>().is_none() {
+        return None;
+    }
+    with_state(vm, |s| s.partial_commit_stop.clone()).ok().flatten()
+}
+
 pub fn with_state<T>(vm: &Vm, f: impl FnOnce(&mut CombatState) -> T) -> Result<T, VmError> {
     let s = state(vm)?;
     let mut s = s
@@ -342,6 +354,13 @@ impl NativePack for Pack {
                 next_consumer: FIRST_CONSUMER,
                 ..CombatState::default()
             })?;
+        }
+        if vm.parity == ParityMode::Off {
+            ow_world::world::add_callback_stop_check(
+                vm,
+                "ow-combat::partial_commit_stop",
+                Rc::new(partial_commit_stop),
+            )?;
         }
         // The behavior kernel's natives have one owner (ow-behavior); this pack routes its consumers to it.
         ow_behavior::kernel::natives::Pack.register(vm)?;
@@ -1177,6 +1196,13 @@ pub fn hit_with(
     let ran = vm.call(take, Some(victim), args);
     let census = std::mem::replace(&mut vm.census, outer_census).unwrap_or_default();
     report.order = std::mem::replace(&mut vm.trace, outer_trace).unwrap_or_default();
+    // Off only (Sol r4 Med 2): if TakeDamage latched a post-commit stop (even when returning Ok),
+    // release the pipeline and return the latched error immediately before any post-damage victim
+    // getters (`GetHealth` / `IsDemigodMode`) can dispatch. Reference stays unchanged.
+    if let Some(stop) = partial_commit_stop(vm) {
+        let _ = release_pipeline(vm, pipeline);
+        return Err(stop);
+    }
     // The kill boundary (review r1 of #481, item 2): a NotYet that leaves the hit after the victim's death began (its
     // script state changed, as `Pawn.Died` moves it to `Dying`) comes after the hit's and the death script's writes.
     // It is terminal: marked once, its kind and record kept, carried typed to the caller. Other errors are unchanged.
