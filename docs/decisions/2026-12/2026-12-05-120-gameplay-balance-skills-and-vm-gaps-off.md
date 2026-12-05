@@ -14,8 +14,9 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
   1. **`ow-attr` (`crates/ow-attr/src/value_resolvers/manufacturer.rs`, `weapon_type.rs`, `player_skill.rs`):**
      - `ManufacturerAttributeValueResolver` and `WeaponTypeAttributeValueResolver`: in `ParityMode::Off`, type-check the
        context against the expected base classes (`WillowInventory`/`WillowWeapon`/`WillowItem` for manufacturer,
-       `WillowWeapon` for weapon type) and return `Ok(None)` when the context does not match or lacks `DefinitionData`
-       so `select()` evaluates `ValueIfNotMatched` (`ParityMode::Reference` keeps `NotRead`).
+       `WillowWeapon` for weapon type), return `Ok(None)` when the context does not match or lacks `DefinitionData`,
+       and evaluate `ValueIfNotMatched` once unconditionally before matching in `select()` so randomized fallback data
+       preserves RNG draw count on match (`ParityMode::Reference` keeps `NotRead` and lazy fallback evaluation).
      - `PlayerSkillAttributeValueResolver`: in `ParityMode::Off`, `AssociatedSkill == None` returns `Ok(0.0)` without
        querying `EngineQuery::PlayerSkill` (`ParityMode::Reference` keeps `NotRead`).
   2. **`ow-balance` (`crates/ow-balance/src/cap.rs`, `curve.rs`, `stage.rs`):**

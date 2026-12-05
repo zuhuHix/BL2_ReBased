@@ -110,6 +110,11 @@ pub(super) fn definition_data_object(
 
 /// Evaluates the `ValueIfMatched` of the first entry of `entries` that `matches`, else the resolver's
 /// `ValueIfNotMatched`, with the context as the source.
+///
+/// In `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §1.1, UNVERIFIED in game), native
+/// `ManufacturerAttributeValueResolver` and `WeaponTypeAttributeValueResolver` evaluate `ValueIfNotMatched` once
+/// unconditionally before matching (preserving RNG draw count when `ValueIfNotMatched` carries variance).
+/// `ParityMode::Reference` keeps lazy fallback evaluation unchanged.
 pub(super) fn select(
     sys: &AttributeSystem,
     resolver: ObjRef,
@@ -118,6 +123,12 @@ pub(super) fn select(
     matches: impl Fn(&ObjectSpace, &Value) -> Result<bool, AttrError>,
     cx: &mut EvalCx<'_>,
 ) -> Result<f32, AttrError> {
+    let pre_evaluated_fallback = if parity(cx) == ParityMode::Off {
+        let data = required(cx, resolver, "ValueIfNotMatched")?;
+        Some(evaluate_value(sys, &data, Some(context), None, cx)?)
+    } else {
+        None
+    };
     for entry in elements("selector entries", entries)? {
         let chosen = {
             let space = cx.world.parts().space;
@@ -130,6 +141,9 @@ pub(super) fn select(
         if let Some(data) = chosen {
             return evaluate_value(sys, &data, Some(context), None, cx);
         }
+    }
+    if let Some(fallback) = pre_evaluated_fallback {
+        return Ok(fallback);
     }
     let data = required(cx, resolver, "ValueIfNotMatched")?;
     evaluate_value(sys, &data, Some(context), None, cx)

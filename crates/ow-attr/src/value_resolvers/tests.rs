@@ -1517,3 +1517,108 @@ fn off_manufacturer_and_weapon_type_check_qualified_ancestry_and_reject_malforme
     let err = eval(&mut fx, of_attr(m_empty), None).unwrap_err();
     assert!(is_bad_data(&err, "ManufacturerDefinition"), "{err:?}");
 }
+
+#[test]
+fn off_manufacturer_and_weapon_type_evaluate_value_if_not_matched_once_before_matching() {
+    use ow_core::ParityMode;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::store::PackageStore;
+
+    // NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §1.1 (Sol r1): in ParityMode::Off, both Manufacturer and
+    // WeaponType resolvers evaluate ValueIfNotMatched once before matching (preserving RNG draw count when
+    // ValueIfNotMatched carries variance), and return that pre-evaluated value on miss without re-evaluating.
+    // ParityMode::Reference keeps lazy fallback evaluation (0 draws on match).
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        // 1. ManufacturerAttributeValueResolver: match vs miss.
+        for is_match in [true, false] {
+            let mut fx = Fx::new();
+            fx.w.defs = Some(DefStore::new(
+                PackageStore::new_empty(),
+                IdentityPolicy::FirstInScanOrder,
+                mode,
+            ));
+            fx.w.rng = Some(CrtRand::new(42));
+            let maker = fx.obj(fx.c.maker, if is_match { "Acme" } else { "Other" }, vec![]);
+            let gun = fx.weapon(Some(maker), None);
+            let var = fx.variance(10.0, 20.0, true);
+            let fallback_def = fx.definition(vec![("RandomVariance", var)]);
+            let fallback = fx.of_def(fallback_def);
+            let matched_val = fx.k(99.0);
+            let n = Value::Name(fx.w.space.names.intern("Acme"));
+            let sel = fx.c.maker_sel;
+            let entry = fx.st(
+                sel,
+                vec![("AssociatedManufacturerName", n), ("ValueIfMatched", matched_val)],
+            );
+            let cls = fx.by_path("WillowGame.ManufacturerAttributeValueResolver");
+            let r = fx.obj(
+                cls,
+                "MakerRng",
+                vec![
+                    ("Manufacturers", Value::array(vec![entry])),
+                    ("ValueIfNotMatched", fallback),
+                ],
+            );
+            let ctx = fx.target(Some(gun));
+            let attr = fx.attr("Weapon_Is_Acme_Rng", vec![ctx], vec![r]);
+            let got = eval(&mut fx, of_attr(attr), None).unwrap();
+            let draws = fx.w.rng.as_ref().unwrap().draws();
+            if is_match {
+                assert_eq!(got, 99.0, "{mode:?} match value");
+                let expected_draws = if mode == ParityMode::Off { 1 } else { 0 };
+                assert_eq!(draws, expected_draws, "{mode:?} match RNG draws");
+            } else {
+                assert!((10.0..=20.0).contains(&got), "{mode:?} miss value {got}");
+                assert_eq!(draws, 1, "{mode:?} miss evaluates ValueIfNotMatched exactly once");
+            }
+        }
+
+        // 2. WeaponTypeAttributeValueResolver: match vs miss.
+        for is_match in [true, false] {
+            let mut fx = Fx::new();
+            fx.w.defs = Some(DefStore::new(
+                PackageStore::new_empty(),
+                IdentityPolicy::FirstInScanOrder,
+                mode,
+            ));
+            fx.w.rng = Some(CrtRand::new(99));
+            let wt = fx.obj(
+                fx.c.weapon_type,
+                "Type",
+                vec![("WeaponType", Value::Byte(if is_match { 4 } else { 1 }))],
+            );
+            let gun = fx.weapon(None, Some(wt));
+            let var = fx.variance(10.0, 20.0, true);
+            let fallback_def = fx.definition(vec![("RandomVariance", var)]);
+            let fallback = fx.of_def(fallback_def);
+            let matched_val = fx.k(77.0);
+            let sel = fx.c.type_sel;
+            let entry = fx.st(
+                sel,
+                vec![("WeaponType", Value::Byte(4)), ("ValueIfMatched", matched_val)],
+            );
+            let cls = fx.by_path("WillowGame.WeaponTypeAttributeValueResolver");
+            let r = fx.obj(
+                cls,
+                "TypeRng",
+                vec![
+                    ("WeaponTypes", Value::array(vec![entry])),
+                    ("ValueIfNotMatched", fallback),
+                ],
+            );
+            let ctx = fx.target(Some(gun));
+            let attr = fx.attr("Weapon_Is_AR_Rng", vec![ctx], vec![r]);
+            let got = eval(&mut fx, of_attr(attr), None).unwrap();
+            let draws = fx.w.rng.as_ref().unwrap().draws();
+            if is_match {
+                assert_eq!(got, 77.0, "{mode:?} match value");
+                let expected_draws = if mode == ParityMode::Off { 1 } else { 0 };
+                assert_eq!(draws, expected_draws, "{mode:?} match RNG draws");
+            } else {
+                assert!((10.0..=20.0).contains(&got), "{mode:?} miss value {got}");
+                assert_eq!(draws, 1, "{mode:?} miss evaluates ValueIfNotMatched exactly once");
+            }
+        }
+    }
+}
