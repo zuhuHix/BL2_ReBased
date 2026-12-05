@@ -885,8 +885,8 @@ fn register_hit(vm: &mut Vm) -> Result<(), VmError> {
         },
     )?;
     for path in PRESENTATION_NO_OPS {
-        // Off binds `WillowPlayerController.NotifyInstinctSkillAction` in `crate::second_wind` via `go_down::register`;
-        // Reference keeps the no-op stand-in unchanged.
+        // In Off, `WillowPlayerController.NotifyInstinctSkillAction` is owned by `crate::second_wind` (registered via
+        // `go_down::register`, implementing the full `ISA_KilledEnemy` rule); Reference keeps the unconditional no-op.
         if vm.parity == ParityMode::Off && path == crate::second_wind::NOTIFY_INSTINCT_SKILL_ACTION {
             continue;
         }
@@ -1296,6 +1296,9 @@ pub fn spawn_player(vm: &mut Vm, level: i32) -> Result<Player, VmError> {
         items.push(Value::Object(Some(info)));
         set(vm, gri, "PRIArray", Value::array(items))?;
     }
+    if vm.parity == ParityMode::Off {
+        crate::reset_ai::harness_register_targetable(vm, pawn)?;
+    }
     Ok(Player { controller, pawn })
 }
 
@@ -1535,6 +1538,7 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
             return Err(error("combat: the mind class has no InitializeCharacterClass"));
         };
         vm.call(initialize, Some(mind), Vec::new())?;
+        crate::reset_ai::harness_register_targetable(vm, pawn)?;
         return Ok(Enemy { pawn, mind });
     }
     let manager = required(vm, mind, "ResourcePoolManager", unit)?;

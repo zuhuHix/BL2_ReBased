@@ -3219,6 +3219,30 @@ fn the_player_set_up_sets_the_controller_s_pawn_and_keeps_it() {
     assert!(!vm.log.contains(&line), "Reference: not logged");
 }
 
+/// Review r1 (#836): `Run::maya` registers Maya's bridge pawn in `TargetableList` in `Off` (idempotently, logged once)
+/// so `WillowGameInfo.ResetAI` sees Maya when spawned via `maya:`, and leaves `Reference` untouched.
+#[test]
+fn maya_registers_bridge_pawn_in_targetable_list_in_off_only() {
+    let (mut run, fake, _dir) = bridged(ParityMode::Off, true);
+    run.apply("maya:4");
+    run.apply("maya:4");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    let vm = &run.world().vm;
+    let list = vm
+        .service::<crate::reset_ai::TargetableList>()
+        .expect("TargetableList installed in Off");
+    assert_eq!(list.borrow().entries(), &[Some(fake.pawn)]);
+    let line = crate::reset_ai::targetable_register_line(vm, fake.pawn);
+    assert_eq!(vm.log.iter().filter(|l| **l == line).count(), 1, "logged once across repeated maya:");
+
+    let (mut run_ref, fake_ref, _dir_ref) = bridged(ParityMode::Reference, true);
+    run_ref.apply("maya:4");
+    let vm_ref = &run_ref.world().vm;
+    assert!(vm_ref.service::<crate::reset_ai::TargetableList>().is_none(), "Reference installs no TargetableList");
+    let line_ref = crate::reset_ai::targetable_register_line(vm_ref, fake_ref.pawn);
+    assert!(!vm_ref.log.contains(&line_ref), "Reference logs nothing");
+}
+
 /// Review r1 (#825): the Off driver's `tick` and `bleed` steps run `Timers::update_pass` for the bridge pawn when
 /// `TimeSeconds` advances, so an armed protection timer actually expires through the combat driver. Reference unchanged.
 #[test]

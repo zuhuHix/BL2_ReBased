@@ -22,6 +22,7 @@ use ow_vm::error::VmError;
 use super::super::{shared_wrapper_shadow, world};
 
 const NATIVE: u32 = 0x400 | 0x20000;
+const NATIVE_ITERATOR: u32 = 0x400 | 0x20000 | 0x4;
 const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -41,14 +42,26 @@ fn native_function(t: &mut ScriptToy, owner: i32, name: &str) {
 /// `WillowGame`: `WillowPawn` with its native `InitializeBehaviorProviders()`, `WillowPlayerController` with its native
 /// `UpdateInputContext()`, and `WillowWeapon` with the script `CalculateWeaponBaseValues()`.
 fn willow_game() -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function"]);
+    let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
     let object = t.class("Object", 0);
     let pawn = t.class("WillowPawn", object);
     native_function(&mut t, pawn, "InitializeBehaviorProviders");
     let controller = t.class("WillowPlayerController", object);
     native_function(&mut t, controller, "UpdateInputContext");
+    // Lane IMPL-COMBAT-GET-INVENTORY-PAWN: GetInventoryPawn declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_get_inventory_pawn with zero duplicate registration and zero shadow-audit record.
+    native_function(&mut t, controller, "GetInventoryPawn");
     let weapon = t.class("WillowWeapon", object);
     script_function(&mut t, weapon, "CalculateWeaponBaseValues");
+    // Lane IMPL-COMBAT-INVENTORY-ITERATORS: ItemActors declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_iterators with zero duplicate registration.
+    let inv_mgr = t.class("WillowInventoryManager", object);
+    let item_params = vec![
+        Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+        Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", "Item") },
+        Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+    ];
+    t.function(inv_mgr, "ItemActors", &item_params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, "ItemActors"), |_| None);
     t.build()
 }
 
@@ -64,7 +77,7 @@ fn native_with(t: &mut ScriptToy, owner: i32, name: &str, params: &[(&str, &str,
 /// `AttributeDefinitionBase.ResolveContext(object)`, `AttributeDefinitionBase.AddAttributeModifier(object,object,bool)`
 /// and `Actor.Trace` with the game's ten parameters (the `Vector` and `TraceHitInfo` structs invented here).
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Struct"]);
+    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Struct", "Class"]);
     let object = t.class("Object", 0);
     let vector = toy_struct(&mut t, object, "Vector", None);
     for f in ["X", "Y", "Z"] {
@@ -87,6 +100,8 @@ fn engine() -> Vec<u8> {
     ]);
     // Lane FIX-IS-PLAYER-PAWN-AND-UNBOUND-KEYS: the arms' attach, which the combat world now binds itself.
     native_with(&mut t, actor, "AttachComponent", &[("Object", "NewComponent", 0, object)]);
+    let pawn = t.class("Pawn", actor);
+    native_with(&mut t, pawn, "IsAliveAndWell", &[]);
     let effect = t.class("AttributeEffect", object);
     script_function(&mut t, effect, "ApplyAttributeEffects");
     let attribute = t.class("AttributeDefinitionBase", object);
@@ -96,6 +111,23 @@ fn engine() -> Vec<u8> {
         ("Object", "Modifier", 0, object),
         ("Bool", "bAllowDuplicate", 0, 0),
     ]);
+    // Lane IMPL-COMBAT-INVENTORY-ITERATORS: InventoryActors declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_iterators with zero duplicate registration.
+    let inv_mgr = t.class("InventoryManager", object);
+    let inv_params = vec![
+        Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+        Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", "Inv") },
+        Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+    ];
+    t.function(
+        inv_mgr,
+        "InventoryActors",
+        &inv_params,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_ITERATOR, "InventoryActors"),
+        |_| None,
+    );
     t.build()
 }
 
@@ -130,6 +162,7 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
         ow_inventory::equip::natives::ADD_MODIFIER,
         ow_inventory::equip::natives::ADD_MODIFIER,
         super::super::ACTOR_TRACE_KEY,
+        super::super::PAWN_IS_ALIVE_AND_WELL_KEY,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
     ];

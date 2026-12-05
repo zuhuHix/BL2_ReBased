@@ -3,7 +3,8 @@
 //! 2026-11-19-94). This lane did not read the natives. Every rule is the note's reading of the executable,
 //! **UNVERIFIED** in the running game.
 //!
-//! - **`WillowGlobals.GetWillowGlobals()` and `GearboxGlobals.GetGearboxGlobals()`** (static): the world's one globals
+//! - **`WillowGlobals.GetWillowGlobals()`, `GearboxGlobals.GetGearboxGlobals()`, and
+//!   `GearboxEngineGlobals.GetGearboxEngineGlobals()`** (static): the world's one globals
 //!   object (`WorldQuery::set_globals`), the same on every call. A world without one is the world's own
 //!   `NotYet { LayerAbsent }`, never None (None would let `PostBeginPlay` skip `AddPickup` silently). They write
 //!   nothing.
@@ -49,6 +50,7 @@ pub const RECORD: &str = "NATIVE_WILLOW_GLOBALS.md";
 
 pub const GET_WILLOW_GLOBALS: &str = "WillowGame.WillowGlobals.GetWillowGlobals";
 pub const GET_GEARBOX_GLOBALS: &str = "GearboxFramework.GearboxGlobals.GetGearboxGlobals";
+pub const GET_GEARBOX_ENGINE_GLOBALS: &str = "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals";
 pub const ADD_PICKUP: &str = "WillowGame.WillowGlobals.AddPickup";
 pub const GET_GLOBALS_DEFINITION: &str = "WillowGame.WillowGlobals.GetGlobalsDefinition";
 pub const GET_DROP_LIFE_SPAN_TYPE: &str = "WillowGame.GlobalsDefinition.GetDropLifeSpanType";
@@ -64,8 +66,15 @@ pub const REMOVE_SPAWNED_ACTOR: [&str; 2] =
     ["GearboxFramework.PopulationMaster.RemoveSpawnedActor", "WillowGame.WillowPopulationMaster.RemoveSpawnedActor"];
 
 /// The natives [`register`] binds in Off, by path (and the two of [`REMOVE_SPAWNED_ACTOR`]).
-pub const PATHS: [&str; 6] =
-    [GET_WILLOW_GLOBALS, GET_GEARBOX_GLOBALS, ADD_PICKUP, GET_GLOBALS_DEFINITION, GET_DROP_LIFE_SPAN_TYPE, GET_POPULATION_MASTER];
+pub const PATHS: [&str; 7] = [
+    GET_WILLOW_GLOBALS,
+    GET_GEARBOX_GLOBALS,
+    GET_GEARBOX_ENGINE_GLOBALS,
+    ADD_PICKUP,
+    GET_GLOBALS_DEFINITION,
+    GET_DROP_LIFE_SPAN_TYPE,
+    GET_POPULATION_MASTER,
+];
 
 /// The world's globals object (the getters' answer). None recorded is the note's *layer absent*, "the world's globals
 /// object" (section 6.3, step 1); any other error passes unchanged.
@@ -443,9 +452,10 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    let natives: [(&str, NativeFn); 6] = [
+    let natives: [(&str, NativeFn); 7] = [
         (GET_WILLOW_GLOBALS, Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Object(Some(world_globals(c.vm)?))))),
         (GET_GEARBOX_GLOBALS, Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Object(Some(world_globals(c.vm)?))))),
+        (GET_GEARBOX_ENGINE_GLOBALS, Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Object(Some(world_globals(c.vm)?))))),
         (ADD_PICKUP, Rc::new(add_pickup)),
         (
             GET_GLOBALS_DEFINITION,

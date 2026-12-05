@@ -71,3 +71,11 @@ rule is UNVERIFIED in the running game. `ParityMode::Reference` is completely un
     `ComponentData` is unread (no field name recorded; conservatively counts resident `PrimitiveComponent` entries).
   - **LOW-6 (`second_wind.rs`):** added comment noting `HasTrainedASkillOfType` runs before write dry-runs under the
     assumption its target native is read-only.
+- **Unification with PR `#881` (`l13_injured_tail.rs`, 2026-12-05, merge of `origin/main` `522a8f0`):**
+  - Eliminated all 3 shared native keys between `second_wind` and `l13_injured_tail` with zero `native_shadows()` in
+    both registration orders (`ParityMode::Off` only; `ParityMode::Reference` unchanged):
+    - `WillowPawn.SetInstanceDataOwnerVisibility` and `WillowPlayerPawn.UpdateInjuredOverrideAnimNode` are owned
+      exclusively by `l13_injured_tail` (removed duplicates from `second_wind`, leaving 12 unique keys in
+      `second_wind::ALL_KEYS`).
+    - `WillowPlayerController.NotifyInstinctSkillAction` is owned exclusively by `second_wind` (full `ISA_KilledEnemy`
+      implementation; removed `l13_injured_tail`'s temporary `NotRead` stub and updated `l13_injured_tail_tests.rs`).

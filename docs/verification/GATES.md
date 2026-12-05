@@ -60,6 +60,122 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
+docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
+evidence gaps for all three `WillowMind` / `Actor.Destroy` `NotRead` stops in `crates/ow-world/src/actors.rs` (runtime
+stops await the follow-up implementation lane): (1) `NOTIFICATION_NOT_READ` (`AActor::PostScriptDestroyed` ->
+`WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals` `NotifyActorDestroyed` across `TheEffectsCoordinator`,
+`ThePopulationMaster`, `TheGFxManager` for `IGFxActorMovie`, and `TheTargetableList` for `ITargetable` — exact no-op
+when managers are absent/empty, including both `FullTargetableList` and `TargetableAllegianceMap` empty, or interfaces
+do not match, resolving open question 6 uniformly across all actors, with approved Hub ruling R1 in `2026-12-05-07` for
+live visual/GFx managers); (2) `LOOKUPS_NOT_READ` (`GearboxMind` calls `GetGearboxEngineGlobals` + `TheAIFactory` and
+discards the return value — exact no-op); (3) `RULE_ENGINE_NOT_READ` (`RuleEngine` stops/clears `RunningRules`,
+releases `CurRuleSet`/`RuleSetStack` to `TheAIFactory` when set, clears `MyRuleEngine`); plus world-drop class coverage
+across all L3/L5 actor classes and `AActor::EndTouch` / `SetBase(None)` unbasing in `UWorld::DestroyActor`. No code
+changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-07`.
+
+**ANALYST-L13-INJURED-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l13-injured-tail-natives from
+main 51358c50):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_L13_INJURED_TAIL.md traces three distinct scopes
+— link 13 injured entry (`PlayInjured` -> `injured.BeginState`), link 14 bleed progression (`SwitchToSidearm` ->
+`GoToInjuredAndTargeted` / `SetupInjuredInteraction` / `ShowScreenParticle` inside `bleed_frame`), and controller
+`PlayerTick` — inventories already-bound vs. already-documented-elsewhere vs. newly read natives, reads 13 newly
+reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `UpdatePlayerPostProcessOverlay`,
+`TickPostProcessChainModifiers`, `NotifyInstinctSkillAction`, `WillowWeapon.bZoomed`,
+`WillowPawn.SetInstanceDataOwnerVisibility`, `WillowPlayerPawn.UpdateInjuredOverrideAnimNode`,
+`PlayerEventProviderDefinition.OnPlayerEvent`, `WillowBaseStats.IncrementIntStat` via `WillowPlayerStats`,
+`ActorComponent.SetTickGroup`, `PrimitiveComponent.SetAbsolute` / `SetOnlyOwnerSee` / `SetIgnoreOwnerHidden` /
+`SetDepthPriorityGroup` / `SetInWorldForeground`, and `ParticleSystemComponent.SetMaterialParameter` /
+`SetFloatParameter`), and records approved Hub rulings R1-R3 in `2026-12-05-06` (extending `2026-12-04-05`, Off only:
+`HeadlessPresentation` gates R1 `TickPostProcessChainModifiers` non-empty chains and R3 `ShowScreenParticle` /
+`SetBehindView` component setters, while R2 `WillowPlayerStats.IncrementIntStat` stays strict `NotRead` on non-None
+`PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-06`.
+
+**ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
+docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
+/ Gemini 4 Neon). NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md supplies the evidence for future Off implementations of
+(1) `MissionTracker.NotifyPawnDied` kill-stat multimap registration/unregistration and full `KillRestrictions`
+(`DamageCauserType` classifier with swapped SMG/AssaultRifle table and Melee/minion overrides, plus `bMissionWeapon`);
+(2) `ow-mission` `NotRead` closures (`CanStartMission` and `SetMissionStatus` for `Complete` missions with
+`bRepeatable`, `SetActiveMission` plot-critical `PendingMissionKickoff` overwrite, `GetObjectivesProgress`
+`bAllOrNothing` reset via `IsMissionObjectiveComplete`, `TranslateObjectiveCount` popcount,
+`ShouldGrantAlternateReward`, and `GetItemRewardsForPlayer`'s max-level cap and Leviathan telemetry); and (3) FFYL
+Second Wind exit and kill-skill trigger (`Actor.SetCanTarget`, `WillowPawn` / `WillowPlayerPawn` / `WillowAIPawn`
+`SetRevivePct` and `GetRevivePct`, `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)`,
+`WillowPlayerStats.IncrementPlayerSecondWindStat`, and pure presentation hooks `DisplaySecondWind`,
+`DisplayGenericRevive`, `SetInstanceDataOwnerVisibility`, and `UpdateInjuredOverrideAnimNode`). No code changed, so no
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-29.
+
+**ANALYST-KILL-XP-AND-MAYA-RESOLVERS (2026-12-04, pc-hummer, docs only, on docs/native-kill-xp-and-maya-resolvers from
+main 4995de80, rebased onto 75ea2cdd):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md
+supplies evidence for future Off extensions of (1) kill XP deltas over `NATIVE_COMBAT_GROUNDWORK.md` §5,
+`NATIVE_MISSION_SCRIPT_BRIDGE.md`, and `COMBAT_KILL_XP.md` (`CalculateExperiencePointsForKill` vehicle /
+`DamageTypeExpModifiers`, `AwardCombatExperienceToParty` `IBalancedActor.GetExpLevel()` +
+`PlayThroughBasedBalanceModifiers` at `PlaythroughToBalance - 1`, `ExpEarn(int, Source, optional ExpType)`,
+`GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `GetExpPoints` (correcting `NATIVE_SAVE_LOAD.md:325`),
+`ApplyExpPointsToExpLevel(optional bool bCheated)` with `WPC.PlayerClass`, `bSuppressCoopLevelUpDing`, and `Last*Value`
+snapshot without `MaxValue` writes); (2) Maya's unread context resolvers (`SkillAttributeContextResolver` native C++
+override with `AssociatedSkillPathName.PathComponentNames[5]`, `WillowMindAttributeContextResolver`,
+`StatusEffectChanceModifierResolver`, `CurrentProficiencySkillAttributeContextResolver`, plus scripted
+`DesignerAttributeContextResolver*` and `AIComponentAttributeContextResolver`); and (3) all remaining `NotRead`
+branches in Maya's evaluators (`WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`,
+`VehiclePassengerExpressionEvaluator`, `PostureStateExpressionEvaluator`, `SkillExpressionEvaluator`). No code changed,
+so no measured number moved. UNVERIFIED in game (resulting XP for 7 on-foot lower-level kills `d = 1..4` already
+verified in `COMBAT_KILL_XP.md`; getter identity and remaining deltas UNVERIFIED). Decision 2026-12-04-26.
+
+**ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
+docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
+Gemini 4 Neon). Docs only: no code, no test and no measured number changed. Evidence for future Off implementation in
+[NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) (decision
+2026-12-04-13): `SkillEffectManager.NotifySkillEvent` matching-skill loop, `bAllowSkillActivation` guard, and FIFO
+empty-delegate `DeferredSkillActivationList` drain (plus `KillEvents` / `DamageEvents` filters),
+`StatusEffectsComponent.ClearAllStatusEffects` non-empty teardown and `ClearDenStats`,
+`WillowDialogManager.TriggerGroupEvent` (inherited from `GearboxDialogManager`), and `ActionSkillArchetype` expiry
+handshake in `Skill.Refresh`, `StartActiveSkillCooldown`, and the `WillowHUDGFxMovie.UpdateActionSkill` caller of
+`ActionSkillCooldownComplete`. UNVERIFIED in game.
+
+**ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE (2026-12-04, pc-hummer, on docs/native-dialog-template-and-loot-gamestage,
+base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
+measured number changed. Evidence for future Off implementation in
+[NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-11):
+`WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
+`EventTag`, `DefaultTemplateGroup`, or `WillowDialogManager`; native dispatches `WillowDialogManager.TriggerGroupEvent`
+with a non-None `EventTag`, a non-None `DefaultTemplateGroup`, and a live `WillowDialogManager`, while Off returns
+typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `TriggerGroupEvent` dispatch is ported),
+`WillowPawn`/`WillowPlayerPawn`/`WillowAIPawn` `GetGameStageForSpawnedInventory` and
+`SetGameStageForSpawnedInventory`, `AdjustDamage` stage 10 `ShieldVar` fallback (`SetShieldStrength` no-op without
+pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
+`ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
+`ObjectVariables` allocators). UNVERIFIED in game.
+
+**ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
+docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3
+(`WillowPawn.GetItemTossVelocity` reads `IWorldBody.GetWorldBodyRotation()`: `Actor.Rotation` on
+`Actor`/`Pawn`/`WillowPawn`/`WillowAIPawn`, horizontal `Controller.Rotation.Yaw` or `RemoteViewYaw * 256` on
+`WillowPlayerPawn`; `WillowAIPawn.GetItemTossVelocity` reads `ItemTossSpeed` (identified by layout fit, UNVERIFIED
+(fitted)) and returns the read-only zero vector `(0, 0, 0)` when flight time is below `0.0001`), traces the full L5
+`DropLootOnDeath` -> `DropFrom` -> `CreatePickup` -> `WillowPickup` setup path, reads 13 newly reached natives
+(`RecordItemSpawnedEventForAllPlayers`/`ForPlayer`, `GetUniqueID`, `RecentDropList.Add`/`Contains`,
+`GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `Actor.DetachComponent`, `ActorComponent.DetachFromAny`,
+`SkeletalMeshComponent.DetachComponent`, `PreRemoveNotify`, `NotifyWeaponBoneControl`,
+`SetViewDistanceScaleWeaponZoomFactor`, `WillowPickup.InitializeRBPhysics`, `DestroyPickupParticles`), and records
+approved Hub rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-32.
+
+**ANALYST-STATUS-EFFECTS-APPLY-AND-PHASELOCK-GAPS (2026-12-04, pc-hummer, docs only, on
+docs/native-status-effects-apply-and-phaselock-gaps from main 8bda5b94, rebased onto 0c70b77e):** AI-assisted
+(Antigravity / Gemini 4 Neon). NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md supplies evidence for future implementation
+of (1) `StatusEffectsComponent` application, stacking, ticking, and expiration (`RollChanceForStatusEffect`,
+`IsAffectedWithStatusEffectType`, `IsRegionAffectedWithStatusEffect`, script `ApplyStatusEffect` + `UpdateRegionData`,
+and native `StatusEffectsComponent::Tick` including `OngoingEffects`, natural-expiration event 41, and tail-entry
+`LastPrimaryStatusEffect`); (2) Phaselock targeting unread items (`Pawn.IsAliveAndWell` shared across `Pawn` through
+`WillowAIPawn`, plus `ITargetable` `IsAutoAimTarget`, `IsTargetable`, auto-aim center, radius, and LOS aim point); and
+(3) `WillowAIComponent` subclass hold virtuals (read from native analysis: `WillowAIBlackboardComponent`,
+`WillowAIDenComponent`, and script-only `WillowAIEncounterComponent` inherit every hold virtual unchanged). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-17.
+
 **ANALYST-SKILL-EFFECTS-AND-CONSTRAINTS (2026-12-04, pc-hummer, docs only, on docs/native-skill-effects-and-constraints
 from main 8bda5b94, rebased onto 418bc967):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md supplies evidence for future implementation of (1) `Skill.Refresh` non-empty

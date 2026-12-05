@@ -264,15 +264,7 @@ fn interface(owner: ObjRef) -> Value {
 // The small natives
 // ---------------------------------------------------------------------------------------------------------------
 
-fn is_alive_and_well(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "Pawn.IsAliveAndWell";
-    let pawn = this(c, WHAT)?;
-    let mut alive = true;
-    for name in ["bDeleteMe", "bIsInjured", "bIsDead"] {
-        alive &= !flag(c.vm, pawn, name, WHAT)?;
-    }
-    Ok(Value::Bool(alive))
-}
+// `Pawn.IsAliveAndWell` is owned by `ow_combat::phaselock_target::alive_native` (strict, load-free; review r1 of #842).
 
 fn is_local_authority_of(vm: &mut Vm, definition: ObjRef, smi: &Value) -> Result<bool, VmError> {
     const WHAT: &str = "SpecialMoveDefinition.IsLocalAuthority";
@@ -1080,7 +1072,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     let [alive, to_play_path, local, playing, node, play_path, local_play, queue_path] = PATHS;
     let natives: [(&str, NativeFn); 8] = [
-        (alive, Rc::new(is_alive_and_well)),
+        (alive, Rc::new(ow_combat::phaselock_target::alive_native)),
         (to_play_path, Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Object(Some(this(c, "GetSMDToPlay")?))))),
         (
             local,

@@ -16,9 +16,11 @@
 //!
 //! **What is answered** (NATIVE_GO_DOWN_PATH.md sections 3 and 4):
 //! - rules: `Pawn.IsLocallyControlled` (3.1), `WillowPlayerController.GetSkillManager` (3.5),
-//!   `WillowPawn.GetTechDeathIndexForDamageType` up to its unread test (3.4), `Engine.GetCurrentWorldInfo`,
-//!   `Engine.IsSplitScreen`, `InteractionProxy.IsInteractionDebugEnabled`, the three `WillowGlobals` getters (4.2 and
-//!   NATIVE_RESPAWN_STATIONS.md 3.2), `WillowPlayerPawn.SetShadowCasting` with nothing to visit (4.4),
+//!   `WillowPawn.GetTechDeathIndexForDamageType` (NATIVE_STAGE15_ARM_AND_TECH_DEATH.md §3),
+//!   `Engine.GetCurrentWorldInfo`, `Engine.IsSplitScreen`, `InteractionProxy.IsInteractionDebugEnabled`, the three
+//!   `WillowGlobals` getters (4.2 and NATIVE_RESPAWN_STATIONS.md 3.2), `WillowPlayerPawn.SetShadowCasting` (empty
+//!   no-op; non-empty writes fitted `CastShadow`/`bCastDynamicShadow` and logs `BeginDeferredReattach` under
+//!   `HeadlessPresentation`, settled Option A in decision `2026-12-04-19` extending `2026-12-04-05`),
 //!   `WillowPlayerPawn.InitRagdoll` (death.rs's presentation answer, 3.2), `Controller.IsUsingVehicleEx` with no pawn
 //!   (NATIVE_RESPAWN_STATIONS.md 3.1), the revived and killed events' telemetry ([`TELEMETRY`], hub ruling R3 of
 //!   #504, NATIVE_MISSION_TEXT_LIST.md section 6: nothing, a port answer), `GearboxDialogComponent.StopTalking` with no live line and no flag (NATIVE_DIALOG.md);
@@ -36,8 +38,8 @@
 //! key in Off, and a lane that binds one answers `NotYet { NotRead }`, "the engine iterator <key>".
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
-use ow_object::layout::PropKind;
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
@@ -47,12 +49,24 @@ use crate::hit::{arg_truth, bind_fn, call_method, this, with_state};
 
 /// Where these rules are written down.
 pub const RECORD: &str = "NATIVE_GO_DOWN_PATH.md";
+/// The record for `SetShadowCasting` Option A (decision `2026-12-04-19`).
+pub const RECORD_STAGE15: &str = "docs/verification/NATIVE_STAGE15_ARM_AND_TECH_DEATH.md";
 /// The record of the respawn natives this module answers from.
 pub const RECORD_RESPAWN: &str = "NATIVE_RESPAWN_STATIONS.md";
 /// The record of the dialog natives.
 pub const RECORD_DIALOG: &str = "NATIVE_DIALOG.md";
 /// The record of the down-timer natives.
 pub const RECORD_DOWN: &str = "NATIVE_DOWN_TIMERS.md";
+
+/// Refusal text when `WillowPlayerPawn.SetShadowCasting` has matching `PrimitiveComponent` entries but
+/// `HeadlessPresentation` is not enabled (decision `2026-12-04-19` Option A extending `2026-12-04-05`).
+pub const SET_SHADOW_CASTING_REATTACH: &str =
+    "WillowPlayerPawn.SetShadowCasting: PrimitiveComponent::BeginDeferredReattach";
+/// Per-call harness-input log line when `WillowPlayerPawn.SetShadowCasting` writes fitted `CastShadow` and
+/// `bCastDynamicShadow` (`UNVERIFIED`) and skips `BeginDeferredReattach` under `HeadlessPresentation`.
+pub const SET_SHADOW_CASTING_HEADLESS_LINE: &str =
+    "harness input: WillowPlayerPawn.SetShadowCasting wrote CastShadow/bCastDynamicShadow and skipped \
+     BeginDeferredReattach (headless presentation stand-in, hub ruling 2026-12-04-19 extending 2026-12-04-05; UNVERIFIED)";
 
 /// The layer `Actor.Trace` needs.
 pub const COLLISION_LAYER: &str = "the world's collision";
@@ -63,17 +77,9 @@ pub const COLLISION_LAYER: &str = "the world's collision";
 /// `IsLocalController`, `SetHidden`, `TermRagdoll`, `PlayCameraAnim`, `StopCameraAnim`, `MarkDLEsForUpdate`, and
 /// `RefreshPawnGearLikenessComponents` left the list (lane IMPL-LINK14-BLEED-NATIVES): `crate::bleed_natives` binds
 /// their rules first.
-pub const UNRESOLVED: [&str; 1] = [
-    // `WillowPawn`'s and `WillowAIPawn`'s `GetParent` left the list (lane IMPL-BOUNDING-CYLINDER-AND-AFTER,
-    // NATIVE_BOUNDING_CYLINDER_AND_AFTER.md section 5): `crate::bcyl_tail` binds their rule.
-    // `WillowPawn`'s and `WillowPlayerPawn`'s `SetDefaultStance` left the list (lane IMPL-MAYA9-NATIVES,
-    // NATIVE_MAYA9_AND_AFTER.md section 3.1): `crate::stance` binds their rules, first. `WillowAIPawn`'s is not read.
-    "WillowGame.WillowAIPawn.SetDefaultStance",
-    // `Actor.SetHardAttach` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives` binds
-    // its rule for four classes and its own refusal for the rest.
-    // `Actor.SetBase` left the list (lane IMPL-LINK6-AFTER-TAKE): `ow_world::world::set_base` binds its rule, and its
-    // own refusal for a receiver outside the seven read classes.
-];
+/// `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn` `SetDefaultStance` all left the list (`crate::stance` binds
+/// their rules first, lane IMPL-MAYA9-NATIVES and lane IMPL-AI-DEFAULT-STANCE-AND-SHADOW-CASTING).
+pub const UNRESOLVED: [&str; 0] = [];
 
 /// The natives answered `NotRead` with a fixed text, and that text's record.
 /// `StaticTriggerTemplateEvent` left the list (lane IMPL-STAGE15-AND-DIALOG-TEMPLATES): `crate::dialog_templates`
@@ -104,8 +110,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::default_physics::register(vm)?;
     crate::link34::register(vm)?;
     crate::links34_tail::register(vm)?;
-    // Lane IMPL-LINKS-5-13-14-TAIL: ClearDenStats, GetBalancedActorTypeIdentifier, the down telemetry call and
-    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 4, 7 and 8).
+    // Lane IMPL-LINKS-5-13-14-TAIL: GetBalancedActorTypeIdentifier, the down telemetry call and
+    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 7 and 8; ClearDenStats moved to `crate::reset_ai`).
     crate::links5_13_14::register(vm)?;
     // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER: the four protection-timer natives (NATIVE_DOWN_TIMERS.md).
     crate::protection_timer::register(vm)?;
@@ -119,10 +125,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Lane IMPL-L3-DEATH-TAIL: IsCharmed, IsChampion, PlayTechDeath, ActivateEventRule, CheckInjured,
     // AIComponent.SetTarget, WillowAIComponent.ClearState, and GetTechDeathIndexForDamageType (#843, #841 §3).
     crate::l3_death_tail::register(vm)?;
+    // Per-entry ResetAI and ClearDenStats (lane IMPL-RESET-AI-AND-CLEAR-DEN-STATS, NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md §2, §4).
+    crate::reset_ai::register(vm)?;
     // Link 13-14 bleed-out natives (lane IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5).
     crate::bleed_natives::register(vm)?;
+    crate::phaselock_target::register(vm)?;
+    // Link 5 loot-drop and pickup-spawn natives (lane IMPL-L5-LOOT-TOSS-AND-PICKUP-NATIVES, decision 2026-12-04-36).
+    crate::l5_pickup_spawn::register(vm)?;
+    // Link 13 injured-state tail natives (lane IMPL-L13-INJURED-TAIL-NATIVES, NATIVE_L13_INJURED_TAIL.md, #881).
+    crate::l13_injured_tail::register(vm)?;
     // Second Wind exit, kill-skill activation, and headless stand-ins (lane IMPL-SECOND-WIND-EXIT-AND-KILL-SKILLS,
-    // decision 2026-12-04-33).
+    // decision 2026-12-04-33; unified with l13_injured_tail with zero overlapping native keys).
     crate::second_wind::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
@@ -282,22 +295,271 @@ fn globals_field(c: &mut NativeCall<'_>, function: &str, field: &str) -> Result<
     required(c.vm, me, field, &what)
 }
 
-/// `WillowPlayerPawn.SetShadowCasting(bool)` (4.4): nothing to do with no `InstanceDataState.Data` entry; any entry
-/// is `NotRead` (which entries it visits needs the component resolution, and the flags it sets are not proven).
+/// Read-only superclass check on reflected class layouts (never loads class code or definitions).
+fn is_a_readonly(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn resident_stage15(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm
+            .defs
+            .handle_path(o)
+            .unwrap_or_else(|| crate::hit::access::class_name(vm, o).to_string());
+        return Err(NotYet::not_read(
+            format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD_STAGE15,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn scalar_decl(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropertyDecl), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| error(format!("{what}: {} declares no {name}", crate::hit::access::class_name(vm, o))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .cloned()
+        .ok_or_else(|| error(format!("{what}: {name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(error(format!("{what}: {name} is not declared as a scalar (array_dim={})", decl.array_dim)));
+    }
+    Ok((p, decl))
+}
+
+fn struct_scalar_field<'a>(
+    vm: &'a Vm,
+    sid: StructId,
+    name: &str,
+    what: &str,
+) -> Result<(usize, &'a PropertyDecl), VmError> {
+    let id = vm
+        .space
+        .names
+        .find(name)
+        .ok_or_else(|| error(format!("{what}: struct declares no {name}")))?;
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| error(format!("{what}: struct {sid:?} has no layout")))?;
+    let (idx, decl) = layout
+        .field(id)
+        .ok_or_else(|| error(format!("{what}: struct {} declares no {name}", layout.path())))?;
+    if decl.array_dim != 1 {
+        return Err(error(format!("{what}: {name} is not declared as a scalar (array_dim={})", decl.array_dim)));
+    }
+    Ok((idx as usize, decl))
+}
+
+/// How `InstanceDataUnion.ComponentData` holds its component reference:
+/// - `Nested`: cooked `Engine.upk` `IInstanceData.ComponentData` struct with scalar `Component: ComponentProperty`;
+/// - `Direct`: flat synthetic `ComponentData: ObjectProperty`.
+enum ComponentDataShape {
+    Nested { comp_sid: StructId, idx_comp: usize },
+    Direct,
+}
+
+/// `WillowPlayerPawn.SetShadowCasting(bool Value)` (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §4, settled Option A in
+/// decision `2026-12-04-19` extending `2026-12-04-05`; `ParityMode::Off` only, `UNVERIFIED` in game):
+///
+/// - Empty `InstanceDataState.Data` (headless pawn) or no matching `PrimitiveComponent` entry with
+///   `BodyCompositionIndex != 0`: exact no-op with zero writes and zero log lines.
+/// - Matching `PrimitiveComponent` entries: writes fitted `CastShadow` and `bCastDynamicShadow` (`UNVERIFIED`, fitted
+///   by declaration order from bits 20 and 22) to `Value` and logs `BeginDeferredReattach` when
+///   `crate::bleed_natives::HeadlessPresentation` is enabled; refuses with typed `NotPorted`
+///   ([`SET_SHADOW_CASTING_REATTACH`]) before any write when `HeadlessPresentation` is off.
 fn set_shadow_casting(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerPawn.SetShadowCasting";
     let me = this(c, WHAT)?;
-    let state = required(c.vm, me, "InstanceDataState", WHAT)?;
-    let Some(data) = crate::hit::access::field(c.vm, &state, "Data") else {
-        return Err(error(format!("{WHAT}: InstanceDataState has no field Data")));
+    resident_stage15(c.vm, me)?;
+
+    if c.arg_count() < 1 || !c.has(0) {
+        return Err(error(format!("{WHAT}: missing bool argument 0 (Value)")));
+    }
+    let cast_shadows = match c.arg(0)? {
+        Value::Bool(b) => *b,
+        other => {
+            return Err(error(format!("{WHAT}: argument 0 (Value) holds {}, not a bool", other.kind_name())));
+        }
     };
-    if data.elements().is_some_and(|d| d.is_empty()) {
+
+    // Preflight `InstanceDataState` scalar struct and `Data` dynamic array of structs.
+    let (p_state, d_state) = scalar_decl(c.vm, me, "InstanceDataState", WHAT)?;
+    let PropKind::Struct(set_sid) = d_state.kind else {
+        return Err(error(format!("{WHAT}: InstanceDataState is not declared as a struct")));
+    };
+    let state_val = c.vm.space.read(me, PropAddr::scalar(p_state))?.clone();
+    let Value::Struct(ref state_s) = state_val else {
+        return Err(error(format!("{WHAT}: InstanceDataState holds {}, not a struct", state_val.kind_name())));
+    };
+    if state_s.ty != set_sid {
+        return Err(error(format!("{WHAT}: InstanceDataState holds a struct of the wrong type")));
+    }
+
+    let (idx_data, d_data) = struct_scalar_field(c.vm, set_sid, "Data", WHAT)?;
+    let PropKind::Array(ref inner) = d_data.kind else {
+        return Err(error(format!("{WHAT}: InstanceDataState.Data is not declared as an array")));
+    };
+    let PropKind::Struct(union_sid) = **inner else {
+        return Err(error(format!("{WHAT}: InstanceDataState.Data is not declared as an array of structs")));
+    };
+    let Some(Value::Array(items)) = state_s.fields.get(idx_data) else {
+        return Err(error(format!("{WHAT}: InstanceDataState.Data does not hold an array")));
+    };
+
+    // Validate element struct schema even when empty.
+    let (idx_body, d_body) = struct_scalar_field(c.vm, union_sid, "BodyCompositionIndex", WHAT)?;
+    if !matches!(d_body.kind, PropKind::Int) {
+        return Err(error(format!("{WHAT}: BodyCompositionIndex is not declared as an int")));
+    }
+    let (idx_cd, d_cd) = struct_scalar_field(c.vm, union_sid, "ComponentData", WHAT)?;
+    let cd_shape = match &d_cd.kind {
+        PropKind::Struct(comp_sid) => {
+            let comp_sid = *comp_sid;
+            let (idx_comp, d_comp) = struct_scalar_field(c.vm, comp_sid, "Component", WHAT)?;
+            if !matches!(d_comp.kind, PropKind::Object { .. }) {
+                return Err(error(format!("{WHAT}: ComponentData.Component is not declared as an object")));
+            }
+            ComponentDataShape::Nested { comp_sid, idx_comp }
+        }
+        PropKind::Object { .. } => ComponentDataShape::Direct,
+        _ => {
+            return Err(error(format!(
+                "{WHAT}: ComponentData is not declared as a struct or object"
+            )));
+        }
+    };
+
+    if items.is_empty() {
         return Ok(Value::None);
     }
-    if data.elements().is_none() {
-        return Err(error(format!("{WHAT}: InstanceDataState.Data is not an array")));
+
+    // Walk every entry in preflight: check types, residency, PrimitiveComponent cast, flag declarations, and write dry-run.
+    let mut targets: Vec<(ObjRef, PropId, PropId)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Value::Struct(u) = item else {
+            return Err(error(format!(
+                "{WHAT}: InstanceDataState.Data[{i}] holds {}, not a struct",
+                item.kind_name()
+            )));
+        };
+        if u.ty != union_sid {
+            return Err(error(format!(
+                "{WHAT}: InstanceDataState.Data[{i}] holds a struct of the wrong type"
+            )));
+        }
+        let body_idx = match u.fields.get(idx_body) {
+            Some(Value::Int(n)) => *n,
+            other => {
+                return Err(error(format!(
+                    "{WHAT}: InstanceDataState.Data[{i}].BodyCompositionIndex holds {other:?}, not an int"
+                )));
+            }
+        };
+        let comp_opt = match (&cd_shape, u.fields.get(idx_cd)) {
+            (ComponentDataShape::Nested { comp_sid, idx_comp }, Some(Value::Struct(cs))) => {
+                if cs.ty != *comp_sid {
+                    return Err(error(format!(
+                        "{WHAT}: InstanceDataState.Data[{i}].ComponentData holds a struct of the wrong type"
+                    )));
+                }
+                match cs.fields.get(*idx_comp) {
+                    Some(Value::Object(r)) => *r,
+                    other => {
+                        return Err(error(format!(
+                            "{WHAT}: InstanceDataState.Data[{i}].ComponentData.Component holds {other:?}, not an object"
+                        )));
+                    }
+                }
+            }
+            (ComponentDataShape::Direct, Some(Value::Object(r))) => *r,
+            (_, other) => {
+                return Err(error(format!(
+                    "{WHAT}: InstanceDataState.Data[{i}].ComponentData holds unexpected value {other:?}"
+                )));
+            }
+        };
+
+        if body_idx == 0 {
+            continue;
+        }
+        let Some(comp) = comp_opt else {
+            continue;
+        };
+        if !is_a_readonly(c.vm, comp, "Engine.PrimitiveComponent")? {
+            continue;
+        }
+        resident_stage15(c.vm, comp)?;
+
+        // Fitted shadow flags (UNVERIFIED, fitted by declaration order from bits 20 and 22, #841 §4).
+        let (p_cast, d_cast) = scalar_decl(c.vm, comp, "CastShadow", WHAT)?;
+        if !matches!(d_cast.kind, PropKind::Bool) {
+            return Err(error(format!("{WHAT}: CastShadow is not declared as a bool")));
+        }
+        if !matches!(c.vm.space.read(comp, PropAddr::scalar(p_cast))?, Value::Bool(_)) {
+            return Err(error(format!("{WHAT}: CastShadow does not hold a bool")));
+        }
+        let (p_dyn, d_dyn) = scalar_decl(c.vm, comp, "bCastDynamicShadow", WHAT)?;
+        if !matches!(d_dyn.kind, PropKind::Bool) {
+            return Err(error(format!("{WHAT}: bCastDynamicShadow is not declared as a bool")));
+        }
+        if !matches!(c.vm.space.read(comp, PropAddr::scalar(p_dyn))?, Value::Bool(_)) {
+            return Err(error(format!("{WHAT}: bCastDynamicShadow does not hold a bool")));
+        }
+
+        c.vm.space
+            .heap
+            .check_write_in(&c.vm.space.classes, comp, PropAddr::scalar(p_cast), &[], &Value::Bool(cast_shadows))
+            .map_err(|e| error(format!("{WHAT}: CastShadow write preflight failed: {e}")))?;
+        c.vm.space
+            .heap
+            .check_write_in(&c.vm.space.classes, comp, PropAddr::scalar(p_dyn), &[], &Value::Bool(cast_shadows))
+            .map_err(|e| error(format!("{WHAT}: bCastDynamicShadow write preflight failed: {e}")))?;
+
+        targets.push((comp, p_cast, p_dyn));
     }
-    Err(NotYet::not_read("SetShadowCasting: which component flags it sets", RECORD).into())
+
+    if targets.is_empty() {
+        return Ok(Value::None);
+    }
+
+    // Option A (decision 2026-12-04-19 extending 2026-12-04-05): require explicit HeadlessPresentation opt-in before
+    // mutating CastShadow/bCastDynamicShadow and logging the skipped BeginDeferredReattach.
+    if c.vm.service::<crate::bleed_natives::HeadlessPresentation>().is_none() {
+        return Err(NotYet::not_ported(SET_SHADOW_CASTING_REATTACH, RECORD_STAGE15).into());
+    }
+
+    for (comp, p_cast, p_dyn) in targets {
+        c.vm.space.write(comp, PropAddr::scalar(p_cast), Value::Bool(cast_shadows))?;
+        c.vm.space.write(comp, PropAddr::scalar(p_dyn), Value::Bool(cast_shadows))?;
+    }
+    c.vm.log.push(SET_SHADOW_CASTING_HEADLESS_LINE.to_string());
+    Ok(Value::None)
 }
 
 /// `GearboxDialogComponent.StopTalking(optional Tag, optional bool)` (NATIVE_DIALOG.md): with no live line (the

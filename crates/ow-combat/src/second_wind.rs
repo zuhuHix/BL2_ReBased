@@ -36,12 +36,11 @@
 //!   performs no presentation/telemetry mutation:
 //!   - `WillowHUDGFxMovie.DisplaySecondWind()`
 //!   - `WillowHUDGFxMovie.DisplayGenericRevive(ReviveDef, OtherPRI, bIsOtherEventParticipant)`
-//!   - `WillowPawn.SetInstanceDataOwnerVisibility(bool)` (clean no-op when no `PrimitiveComponent` entries
-//!     exist in `InstanceDataState.Data`; `#851` §3.2.5's per-entry ignore flag name is unread)
-//!   - `WillowPlayerPawn.UpdateInjuredOverrideAnimNode()` (clean no-op when `Mesh` is `None`)
 //!   - `WillowPlayerStats.IncrementPlayerSecondWindStat(DamageTypeClass, DamageTypeDef, DamageCauser)`
 //!     (classifies `#851` §2.3 `DamageCauserType` and §3.2.4 status elements; non-incrementing cases are silent no-ops)
 //!   - the authority upward-crossing dialog trigger inside `WillowPlayerPawn.SetRevivePct(float)`
+//!   (`WillowPawn.SetInstanceDataOwnerVisibility` and `WillowPlayerPawn.UpdateInjuredOverrideAnimNode` are owned
+//!   by `crate::l13_injured_tail` under `NATIVE_L13_INJURED_TAIL.md` with zero native-key overlap.)
 //! - `LocalPlayer.ClearPostProcessSettingsOverride(optional float)`: ALWAYS stays typed `NotYet { NotRead }`
 //!   whenever a resident `LocalPlayer` is present, even when [`HeadlessSecondWindPresentationNoOp`] is enabled.
 
@@ -64,8 +63,6 @@ pub const RECORD: &str = "docs/verification/NATIVE_MISSION_KILL_CREDIT_AND_SECON
 pub const ISA_KILLED_ENEMY: u8 = 2;
 /// `ESkillType.SKILL_TYPE_Kill` (byte 3).
 pub const SKILL_TYPE_KILL: u8 = 3;
-/// `InstanceDataUnion.Type` byte value for `ComponentData` entries.
-pub const INSTANCE_DATA_TYPE_COMPONENT: u8 = 5;
 
 /// Native paths bound by [`register`] in `ParityMode::Off` (keep-existing; zero duplicates).
 pub const ACTOR_SET_CAN_TARGET: &str = "Engine.Actor.SetCanTarget";
@@ -78,13 +75,12 @@ pub const AI_PAWN_GET_REVIVE_PCT: &str = "WillowGame.WillowAIPawn.GetRevivePct";
 pub const NOTIFY_INSTINCT_SKILL_ACTION: &str = "WillowGame.WillowPlayerController.NotifyInstinctSkillAction";
 pub const DISPLAY_SECOND_WIND: &str = "WillowGame.WillowHUDGFxMovie.DisplaySecondWind";
 pub const DISPLAY_GENERIC_REVIVE: &str = "WillowGame.WillowHUDGFxMovie.DisplayGenericRevive";
-pub const SET_INSTANCE_DATA_OWNER_VISIBILITY: &str = "WillowGame.WillowPawn.SetInstanceDataOwnerVisibility";
-pub const UPDATE_INJURED_OVERRIDE_ANIM_NODE: &str = "WillowGame.WillowPlayerPawn.UpdateInjuredOverrideAnimNode";
 pub const INCREMENT_PLAYER_SECOND_WIND_STAT: &str = "WillowGame.WillowPlayerStats.IncrementPlayerSecondWindStat";
 pub const CLEAR_POST_PROCESS_SETTINGS_OVERRIDE: &str = "Engine.LocalPlayer.ClearPostProcessSettingsOverride";
 
-/// All 14 unique native keys bound by [`register`] in `ParityMode::Off`.
-pub const ALL_KEYS: [&str; 14] = [
+/// All 12 unique native keys bound by [`register`] in `ParityMode::Off` (`SetInstanceDataOwnerVisibility` and
+/// `UpdateInjuredOverrideAnimNode` are owned by `crate::l13_injured_tail`).
+pub const ALL_KEYS: [&str; 12] = [
     ACTOR_SET_CAN_TARGET,
     PAWN_SET_REVIVE_PCT,
     PAWN_GET_REVIVE_PCT,
@@ -95,8 +91,6 @@ pub const ALL_KEYS: [&str; 14] = [
     NOTIFY_INSTINCT_SKILL_ACTION,
     DISPLAY_SECOND_WIND,
     DISPLAY_GENERIC_REVIVE,
-    SET_INSTANCE_DATA_OWNER_VISIBILITY,
-    UPDATE_INJURED_OVERRIDE_ANIM_NODE,
     INCREMENT_PLAYER_SECOND_WIND_STAT,
     CLEAR_POST_PROCESS_SETTINGS_OVERRIDE,
 ];
@@ -117,10 +111,6 @@ pub const DISPLAY_SECOND_WIND_HEADLESS_LINE: &str =
 pub const DISPLAY_GENERIC_REVIVE_HEADLESS_LINE: &str =
     "harness input: WillowHUDGFxMovie.DisplayGenericRevive skipped Flash revive banner presentation \
      (headless presentation stand-in, hub ruling 1 of 2026-12-04-29; UNVERIFIED)";
-pub const SET_INSTANCE_DATA_OWNER_VISIBILITY_HEADLESS_PREFIX: &str =
-    "harness input: WillowPawn.SetInstanceDataOwnerVisibility skipped SetOwnerNoSee render virtual";
-pub const UPDATE_INJURED_OVERRIDE_ANIM_HEADLESS_PREFIX: &str =
-    "harness input: WillowPlayerPawn.UpdateInjuredOverrideAnimNode skipped InjuredOverride anim-node switch";
 pub const INCREMENT_SECOND_WIND_STAT_HEADLESS_PREFIX: &str =
     "harness input: WillowPlayerStats.IncrementPlayerSecondWindStat skipped player stat/challenge increment";
 
@@ -131,10 +121,6 @@ pub const DISPLAY_SECOND_WIND_NOT_PORTED: &str =
     "WillowHUDGFxMovie.DisplaySecondWind: Flash HUD movie timeline and UI sound presentation";
 pub const DISPLAY_GENERIC_REVIVE_NOT_PORTED: &str =
     "WillowHUDGFxMovie.DisplayGenericRevive: Flash HUD movie generic revive banner presentation";
-pub const SET_INSTANCE_DATA_OWNER_VISIBILITY_NOT_PORTED: &str =
-    "WillowPawn.SetInstanceDataOwnerVisibility: PrimitiveComponent.SetOwnerNoSee render virtual";
-pub const UPDATE_INJURED_OVERRIDE_ANIM_NOT_PORTED: &str =
-    "WillowPlayerPawn.UpdateInjuredOverrideAnimNode: InjuredOverride animation tree slot switch";
 pub const INCREMENT_SECOND_WIND_STAT_NOT_PORTED: &str =
     "WillowPlayerStats.IncrementPlayerSecondWindStat: badass-rank / player stat increment";
 pub const CLEAR_POST_PROCESS_OVERRIDE_NOT_READ: &str =
@@ -150,7 +136,6 @@ const WILLOW_PRI_CLASS: &str = "WillowGame.WillowPlayerReplicationInfo";
 const WILLOW_PC_CLASS: &str = "WillowGame.WillowPlayerController";
 const PLAYER_SKILL_TREE_CLASS: &str = "WillowGame.PlayerSkillTree";
 const HUD_GFX_MOVIE_CLASS: &str = "WillowGame.WillowHUDGFxMovie";
-const PRIMITIVE_COMPONENT_CLASS: &str = "Engine.PrimitiveComponent";
 const PLAYER_STATS_CLASS: &str = "WillowGame.WillowPlayerStats";
 const LOCAL_PLAYER_CLASS: &str = "Engine.LocalPlayer";
 const STATUS_EFFECT_SOURCE_CLASS: &str = "WillowGame.WillowDmgSource_StatusEffect";
@@ -209,8 +194,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, NOTIFY_INSTINCT_SKILL_ACTION, notify_instinct_skill_action_native)?;
     bind_fn(vm, DISPLAY_SECOND_WIND, display_second_wind_native)?;
     bind_fn(vm, DISPLAY_GENERIC_REVIVE, display_generic_revive_native)?;
-    bind_fn(vm, SET_INSTANCE_DATA_OWNER_VISIBILITY, set_instance_data_owner_visibility_native)?;
-    bind_fn(vm, UPDATE_INJURED_OVERRIDE_ANIM_NODE, update_injured_override_anim_node_native)?;
     bind_fn(vm, INCREMENT_PLAYER_SECOND_WIND_STAT, increment_player_second_wind_stat_native)?;
     bind_fn(vm, CLEAR_POST_PROCESS_SETTINGS_OVERRIDE, clear_post_process_settings_override_native)?;
     Ok(())
@@ -1006,174 +989,6 @@ fn display_generic_revive_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     let other_pri = opt_object_arg(c, 1, WHAT)?;
     let is_other = opt_bool_arg(c, 2, WHAT)?;
     display_generic_revive(c.vm, me, revive_def, other_pri, is_other)?;
-    Ok(Value::None)
-}
-
-/// Counts resident `Engine.PrimitiveComponent` entries in `pawn.InstanceDataState.Data` with `Type == 5`.
-/// Strictly validates the `InstanceDataState` -> `Data` -> `Type` / `ComponentData.Component` schema.
-fn count_instance_data_primitive_components(vm: &Vm, pawn: ObjRef, what: &str) -> Result<usize, VmError> {
-    let (prop, kind) = scalar_prop(vm, pawn, "InstanceDataState", what)?;
-    if !matches!(kind, PropKind::Struct(_)) {
-        return Err(bad(what, format!("InstanceDataState is declared as {kind:?}, not a struct")));
-    }
-    let state = vm.space.read(pawn, PropAddr::scalar(prop))?;
-    let (data_val, data_kind) = struct_field(vm, state, "Data", what)?;
-    let PropKind::Array(elem_kind) = data_kind else {
-        return Err(bad(
-            what,
-            format!("InstanceDataState.Data is declared as {data_kind:?}, not an array"),
-        ));
-    };
-    let PropKind::Struct(union_ty) = *elem_kind else {
-        return Err(bad(
-            what,
-            format!("InstanceDataState.Data element is {elem_kind:?}, not a struct"),
-        ));
-    };
-    // Validate union and ComponentData declarations even when Data is empty.
-    let union_layout = vm
-        .space
-        .classes
-        .struct_layout(union_ty)
-        .ok_or_else(|| bad(what, "InstanceDataState.Data struct layout missing"))?;
-    let type_id = vm
-        .space
-        .names
-        .find("Type")
-        .ok_or_else(|| bad(what, "InstanceDataState.Data declares no Type field"))?;
-    let (_, type_decl) = union_layout
-        .field(type_id)
-        .ok_or_else(|| bad(what, "InstanceDataState.Data declares no Type field"))?;
-    if type_decl.array_dim != 1 || !matches!(type_decl.kind, PropKind::Byte { .. }) {
-        return Err(bad(what, "InstanceDataState.Data.Type is not a scalar byte"));
-    }
-    let comp_data_id = vm
-        .space
-        .names
-        .find("ComponentData")
-        .ok_or_else(|| bad(what, "InstanceDataState.Data declares no ComponentData field"))?;
-    let (_, comp_data_decl) = union_layout
-        .field(comp_data_id)
-        .ok_or_else(|| bad(what, "InstanceDataState.Data declares no ComponentData field"))?;
-    let PropKind::Struct(comp_ty) = comp_data_decl.kind else {
-        return Err(bad(what, "InstanceDataState.Data.ComponentData is not a struct"));
-    };
-    if comp_data_decl.array_dim != 1 {
-        return Err(bad(what, "InstanceDataState.Data.ComponentData is not scalar"));
-    }
-    let comp_layout = vm
-        .space
-        .classes
-        .struct_layout(comp_ty)
-        .ok_or_else(|| bad(what, "ComponentData struct layout missing"))?;
-    let comp_id = vm
-        .space
-        .names
-        .find("Component")
-        .ok_or_else(|| bad(what, "ComponentData declares no Component field"))?;
-    let (_, comp_decl) = comp_layout
-        .field(comp_id)
-        .ok_or_else(|| bad(what, "ComponentData declares no Component field"))?;
-    if comp_decl.array_dim != 1 || !matches!(comp_decl.kind, PropKind::Object { .. }) {
-        return Err(bad(what, "ComponentData.Component is not a scalar object"));
-    }
-
-    let entries = data_val
-        .elements()
-        .ok_or_else(|| bad(what, format!("InstanceDataState.Data holds {}, not an array", data_val.kind_name())))?;
-    let mut primitive_count = 0usize;
-    for entry in entries {
-        let (ty_val, _) = struct_field(vm, entry, "Type", what)?;
-        let Value::Byte(ty) = *ty_val else {
-            return Err(bad(what, format!("InstanceDataState.Data.Type holds {}, not a byte", ty_val.kind_name())));
-        };
-        if ty != INSTANCE_DATA_TYPE_COMPONENT {
-            continue;
-        }
-        let (comp_data, _) = struct_field(vm, entry, "ComponentData", what)?;
-        let (comp_val, _) = struct_field(vm, comp_data, "Component", what)?;
-        let comp = match comp_val {
-            Value::Object(o) => *o,
-            Value::None => None,
-            other => return Err(bad(what, format!("ComponentData.Component holds {}, not an object", other.kind_name()))),
-        };
-        let Some(comp) = comp else {
-            continue;
-        };
-        resident(vm, comp, what)?;
-        // UNVERIFIED: `#851` §3.2.5 notes an owner-visibility ignore flag per ComponentData entry, but its property
-        // name is unread in tracked records; conservatively count every resident PrimitiveComponent entry rather than
-        // inventing a field name.
-        if is_a(vm, comp, PRIMITIVE_COMPONENT_CLASS)? {
-            primitive_count += 1;
-        }
-    }
-    Ok(primitive_count)
-}
-
-/// `WillowPawn.SetInstanceDataOwnerVisibility(bool)` (§3.2.5, §4.2, Hub ruling 1, UNVERIFIED):
-/// clean no-op when no `PrimitiveComponent` entries exist; when present, refuses with typed `NotPorted` unless
-/// [`HeadlessSecondWindPresentationNoOp`] is enabled (in which case it logs and no-ops). The per-entry
-/// owner-visibility ignore flag from `#851` §3.2.5 has no recorded field name (unread), so all resident
-/// `PrimitiveComponent` entries conservatively count.
-pub fn set_instance_data_owner_visibility(vm: &mut Vm, pawn: ObjRef, visible: bool) -> Result<(), VmError> {
-    const WHAT: &str = "WillowPawn.SetInstanceDataOwnerVisibility";
-    resident(vm, pawn, WHAT)?;
-    if !is_a(vm, pawn, WILLOW_PAWN_CLASS)? {
-        return Err(bad(WHAT, "receiver is not a WillowGame.WillowPawn"));
-    }
-    let count = count_instance_data_primitive_components(vm, pawn, WHAT)?;
-    if count == 0 {
-        return Ok(());
-    }
-    if !headless_enabled(vm) {
-        return Err(NotYet::not_ported(SET_INSTANCE_DATA_OWNER_VISIBILITY_NOT_PORTED, RECORD).into());
-    }
-    vm.log.push(format!(
-        "{SET_INSTANCE_DATA_OWNER_VISIBILITY_HEADLESS_PREFIX} for {count} PrimitiveComponent(s) \
-         (bVisible={visible}; headless presentation stand-in, hub ruling 1 of 2026-12-04-29; UNVERIFIED)"
-    ));
-    Ok(())
-}
-
-fn set_instance_data_owner_visibility_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowPawn.SetInstanceDataOwnerVisibility";
-    let me = receiver(c, WHAT)?;
-    let visible = req_bool_arg(c, 0, WHAT)?;
-    set_instance_data_owner_visibility(c.vm, me, visible)?;
-    Ok(Value::None)
-}
-
-/// `WillowPlayerPawn.UpdateInjuredOverrideAnimNode()` (§3.2.5, §4.2, Hub ruling 1, UNVERIFIED):
-/// clean no-op when `Mesh` is `None`; when non-`None`, refuses with typed `NotPorted` unless
-/// [`HeadlessSecondWindPresentationNoOp`] is enabled (in which case it logs and no-ops).
-pub fn update_injured_override_anim_node(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
-    const WHAT: &str = "WillowPlayerPawn.UpdateInjuredOverrideAnimNode";
-    resident(vm, pawn, WHAT)?;
-    if !is_a(vm, pawn, WILLOW_PLAYER_PAWN_CLASS)? {
-        return Err(bad(WHAT, "receiver is not a WillowGame.WillowPlayerPawn"));
-    }
-    let (_, mesh) = read_object(vm, pawn, "Mesh", WHAT)?;
-    let Some(mesh) = mesh else {
-        return Ok(());
-    };
-    resident(vm, mesh, WHAT)?;
-    let (_, override_count) = read_int(vm, pawn, "UseInjuredDefinitionOverride", WHAT)?;
-    if !headless_enabled(vm) {
-        return Err(NotYet::not_ported(UPDATE_INJURED_OVERRIDE_ANIM_NOT_PORTED, RECORD).into());
-    }
-    let slot = if override_count > 0 { 0 } else { 1 };
-    vm.log.push(format!(
-        "{UPDATE_INJURED_OVERRIDE_ANIM_HEADLESS_PREFIX} (active child slot {slot}; \
-         headless presentation stand-in, hub ruling 1 of 2026-12-04-29; UNVERIFIED)"
-    ));
-    Ok(())
-}
-
-fn update_injured_override_anim_node_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowPlayerPawn.UpdateInjuredOverrideAnimNode";
-    let me = receiver(c, WHAT)?;
-    update_injured_override_anim_node(c.vm, me)?;
     Ok(Value::None)
 }
 

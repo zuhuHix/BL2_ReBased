@@ -363,7 +363,8 @@ effects, `DamagePerSecond` = the causer's `GetStatusEffectBaseDamage(instigator)
 `InstigatedStatusEffectStatusDamageModifier` x the per-element status modifier (`InstigatedIncendiaryStatusDamageModifier`
 for fire) x the target's `TargetStatusEffectDamageModifier` (`IncendiaryStatusEffectDamageModifier` attribute) x any
 region override. The weapon's status damage number is in [NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md). Re-application
-refreshes the effect (elapsed and accumulated time reset). Spreading uses `BaseSpreadDistanceFromSource` 48,
+refreshes the effect (elapsed and accumulated time reset) (corrected: see NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md
+§2.3 step 6). Spreading uses `BaseSpreadDistanceFromSource` 48,
 `BaseSpreadTimeInterval` 1 and per-surface spread chances (not needed for the slice). `OnApplication` and `OnDurationEnd`
 behaviors run (Incendiary: activate/deactivate the `Skill_IncendiaryEffects` skill, audio, a dialog event).
 
@@ -377,6 +378,12 @@ goes through the same pipeline, the victim sees `OnTakeDamage` with `DamageSourc
 - **Implementer checklist:** chance clamp [0,1], per-surface base chance 20/30/15/15, duration 5 s, tick 0.33 s, damage
   per tick = elapsed x DPS, damage type of ticks = the `_Status` definition, source = status-effect source.
 - **Open:** exact chance factor set; spreading; the effect's own stat/skill hooks.
+- **Read since (2026-12-04):**
+  [NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md](NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md) section 2 refines the
+  chance factors, query helpers, script `ApplyStatusEffect` + `UpdateRegionData` (correcting re-application: non-DoT
+  does not refresh, DoT spills to adjacent regions, higher DPS replaces in place preserving `AccumulatedSpreadTime`,
+  equal/lower DPS resets `TotalElapsedTime` only), and native `StatusEffectsComponent::Tick` (`OngoingEffects`
+  duration/shield/health accumulation, natural-expiration event 41, and tail-entry `LastPrimaryStatusEffect`).
 
 ## 9. Death of an AI pawn
 
@@ -408,6 +415,9 @@ Order in script after `HandleHealthDepleted` (for pawns that cannot be injured):
   (`Init_BaseEnemyExperience` x the pawn's `Attribute_ExperienceMultiplier`; the dummy's is `XPMultiplier_01_Chump`), then
   two further adjustments (level and damage-type/crit modifiers), distributed to the party with a per-player factor
   truncated to an integer. The Fire mission does not kill the dummy, so this is off the gate; the amount rule stays open.
+  *(Read in full since, 2026-12-04: [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md)
+  section 2 details `CalculateExperiencePointsForKill`, `AwardCombatExperienceToParty`, `ExpEarn`,
+  `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `ApplyExpPointsToExpLevel`, `ExpLevelUp`, and `OnExpLevelChange`.)*
 - **Dummy specifics:** `CharClass_TargetDummy` has health multiplier 5, `bCountsTowardDamageAndKillStats` false,
   `Flag_Skills_DisablePhaseLock` set true; hit region `HitRegion_Head` has `bCriticalHit` and region name `BanditHead`
   (bone `Head`). The slice host's 20000 health stand-in is a host choice (see section 11).

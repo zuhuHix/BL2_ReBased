@@ -40,7 +40,9 @@ fn native(t: &mut ScriptToy, owner: i32, name: &str, flags: u32, params: &[Param
 
 fn engine() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
-    t.class("Object", 0);
+    let object = t.class("Object", 0);
+    let eng_globals = t.class("GearboxEngineGlobals", object);
+    native(&mut t, eng_globals, "GetGearboxEngineGlobals", STATIC_NATIVE, &[], Some(("Object", eng_globals)));
     t.build()
 }
 
@@ -200,16 +202,21 @@ fn missing(r: Result<Value, VmError>) -> Missing {
     }
 }
 
-/// The two getters answer the world's one globals object; a world without one is a `NotYet { LayerAbsent }`, not None.
+/// The three getters answer the world's one globals object; a world without one is a `NotYet { LayerAbsent }`, not None.
 #[test]
 fn the_getters_answer_the_worlds_one_globals_object() {
     let mut x = fx(ParityMode::Off);
     assert!(matches!(missing(x.call(GET_WILLOW_GLOBALS, None, vec![])), Missing::LayerAbsent(_)));
+    assert!(matches!(missing(x.call(GET_GEARBOX_ENGINE_GLOBALS, None, vec![])), Missing::LayerAbsent(_)));
     x.query.borrow_mut().set_globals(x.globals);
-    for path in [GET_WILLOW_GLOBALS, GET_GEARBOX_GLOBALS] {
+    for path in [GET_WILLOW_GLOBALS, GET_GEARBOX_GLOBALS, GET_GEARBOX_ENGINE_GLOBALS] {
         assert_eq!(x.call(path, None, vec![]).unwrap(), Value::Object(Some(x.globals)), "{path}");
         assert_eq!(x.call(path, None, vec![]).unwrap(), Value::Object(Some(x.globals)), "the same on every call");
     }
+    // Reference binds none of the globals getters.
+    let mut r = fx(ParityMode::Reference);
+    let f = r.vm.find_function(GET_GEARBOX_ENGINE_GLOBALS).unwrap();
+    assert!(!r.vm.is_bound(f), "Reference leaves GetGearboxEngineGlobals unbound");
 }
 
 /// `AddPickup` appends as given, a pickup already listed again and None too, with nothing else read.

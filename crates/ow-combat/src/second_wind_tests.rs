@@ -32,15 +32,10 @@ struct Fx {
     fn_notify_instinct: FuncId,
     fn_display_sw: FuncId,
     fn_display_revive: FuncId,
-    fn_set_inst_vis: FuncId,
-    fn_update_anim: FuncId,
     fn_inc_sw_stat: FuncId,
     fn_clear_pp: FuncId,
     cls_status_effect_src: ClassId,
     cls_melee_src: ClassId,
-    st_inst_set: StructId,
-    st_inst_union: StructId,
-    st_comp_data: StructId,
     st_weapon_def_data: StructId,
     st_kill_skill_duration: StructId,
     has_kill_skill: Rc<Cell<bool>>,
@@ -261,7 +256,7 @@ fn fx_in(mode: ParityMode) -> Fx {
     let prim_props = vec![decl(&mut vm, "bOwnerNoSee", PropKind::Bool)];
     vm.space
         .classes
-        .define(PRIMITIVE_COMPONENT_CLASS, Some(actor_comp), prim_props)
+        .define("Engine.PrimitiveComponent", Some(actor_comp), prim_props)
         .unwrap();
 
     let stats_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
@@ -475,27 +470,6 @@ fn fx_in(mode: ParityMode) -> Fx {
         None,
     );
 
-    let p = vec![decl(&mut vm, "bVisible", PropKind::Bool)];
-    let fn_set_inst_vis = define_native_method(
-        &mut vm,
-        willow_pawn,
-        SET_INSTANCE_DATA_OWNER_VISIBILITY,
-        "SetInstanceDataOwnerVisibility",
-        "WillowPawn.SetInstanceDataOwnerVisibility(bool)",
-        p,
-        None,
-    );
-
-    let fn_update_anim = define_native_method(
-        &mut vm,
-        player_pawn,
-        UPDATE_INJURED_OVERRIDE_ANIM_NODE,
-        "UpdateInjuredOverrideAnimNode",
-        "WillowPlayerPawn.UpdateInjuredOverrideAnimNode()",
-        vec![],
-        None,
-    );
-
     let p = vec![
         opt_decl(&mut vm, "DamageType", cls_prop),
         opt_decl(&mut vm, "DamageTypeDefinition", obj.clone()),
@@ -589,15 +563,10 @@ fn fx_in(mode: ParityMode) -> Fx {
         fn_notify_instinct,
         fn_display_sw,
         fn_display_revive,
-        fn_set_inst_vis,
-        fn_update_anim,
         fn_inc_sw_stat,
         fn_clear_pp,
         cls_status_effect_src,
         cls_melee_src,
-        st_inst_set,
-        st_inst_union,
-        st_comp_data,
         st_weapon_def_data,
         st_kill_skill_duration,
         has_kill_skill,
@@ -692,26 +661,6 @@ impl Fx {
         let actors = self.vm.add_service(Actors::new(actor_cls)).unwrap();
         actors.borrow_mut().place_world_info(wi).unwrap();
         (wi, game)
-    }
-
-    fn instance_data_set(&self, entries: Vec<(u8, Option<ObjRef>)>) -> Value {
-        let unions: Vec<Value> = entries
-            .into_iter()
-            .map(|(ty, comp)| {
-                let comp_data = Value::Struct(Rc::new(StructValue {
-                    ty: self.st_comp_data,
-                    fields: vec![Value::Object(comp)],
-                }));
-                Value::Struct(Rc::new(StructValue {
-                    ty: self.st_inst_union,
-                    fields: vec![Value::Byte(ty), comp_data],
-                }))
-            })
-            .collect();
-        Value::Struct(Rc::new(StructValue {
-            ty: self.st_inst_set,
-            fields: vec![Value::Array(Rc::new(unions))],
-        }))
     }
 }
 
@@ -1248,10 +1197,7 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     let movie = x.make(HUD_GFX_MOVIE_CLASS);
     let revive_def = x.make("Test.ToyAsset");
     let pri = x.make(WILLOW_PRI_CLASS);
-    let pawn = x.make(WILLOW_PAWN_CLASS);
     let player_pawn = x.make(WILLOW_PLAYER_PAWN_CLASS);
-    let prim = x.make(PRIMITIVE_COMPONENT_CLASS);
-    let non_prim = x.make("Engine.ActorComponent");
     let stats = x.make(PLAYER_STATS_CLASS);
     let dt_def = x.make(WILLOW_DAMAGE_TYPE_DEF_CLASS);
     x.set(dt_def, "DamageType", Value::Byte(2)); // Shock
@@ -1274,22 +1220,9 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     let lp = x.make(LOCAL_PLAYER_CLASS);
 
     // Clean no-op paths with headless opt-in OFF:
-    // 1. SetInstanceDataOwnerVisibility with empty or non-PrimitiveComponent entries -> Ok, 0 log, 0 writes.
-    let empty_data = x.instance_data_set(vec![(1, Some(prim)), (5, None), (5, Some(non_prim))]);
-    x.set(pawn, "InstanceDataState", empty_data);
-    let before = x.marks();
-    x.vm.call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)])
-        .unwrap();
-    assert_eq!(x.marks(), before);
-
-    // 2. UpdateInjuredOverrideAnimNode with Mesh == None -> Ok, 0 log, 0 writes.
-    let before = x.marks();
-    x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap();
-    assert_eq!(x.marks(), before);
-
-    // 3. MED-4: IncrementPlayerSecondWindStat non-incrementing cases (status elements other than 1/2/4,
-    //    missing status def, Unknown=0, Vehicle=8, VehicleWeapon=9, Melee=10, Turret/minion=11) are silent no-ops
-    //    even with headless opt-in OFF!
+    // IncrementPlayerSecondWindStat non-incrementing cases (status elements other than 1/2/4,
+    // missing status def, Unknown=0, Vehicle=8, VehicleWeapon=9, Melee=10, Turret/minion=11) are silent no-ops
+    // even with headless opt-in OFF!
     let before = x.marks();
     for args in [
         vec![Value::Class(Some(x.cls_status_effect_src)), Value::Object(Some(dt_other)), Value::Interface(None)],
@@ -1305,13 +1238,7 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     }
     assert_eq!(x.marks(), before);
 
-    // Populate non-empty presentation inputs.
-    let with_prim = x.instance_data_set(vec![(5, Some(prim))]);
-    x.set(pawn, "InstanceDataState", with_prim);
-    x.set(player_pawn, "Mesh", Value::Object(Some(prim)));
-    x.set(player_pawn, "UseInjuredDefinitionOverride", Value::Int(1));
-
-    // With headless opt-in OFF: all 5 stand-ins refuse write-free with typed NotPorted.
+    // With headless opt-in OFF: all 3 second_wind stand-ins refuse write-free with typed NotPorted.
     let before = x.marks();
     for res in [
         x.vm.call(x.fn_display_sw, Some(movie), vec![]),
@@ -1320,8 +1247,6 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
             Some(movie),
             vec![Value::Object(Some(revive_def)), Value::Object(Some(pri)), Value::Bool(true)],
         ),
-        x.vm.call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)]),
-        x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]),
         x.vm.call(
             x.fn_inc_sw_stat,
             Some(stats),
@@ -1345,7 +1270,7 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(x.marks(), before);
 
-    // Enable explicit headless opt-in: all 5 stand-ins log labelled UNVERIFIED harness-input lines and no-op.
+    // Enable explicit headless opt-in: all 3 stand-ins log labelled UNVERIFIED harness-input lines and no-op.
     enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
     let writes_before = x.vm.space.heap.committed_writes();
 
@@ -1359,17 +1284,6 @@ fn oracle9_presentation_and_telemetry_stand_ins_gate_and_log() {
     )
     .unwrap();
     assert_eq!(x.vm.log.last().unwrap(), DISPLAY_GENERIC_REVIVE_HEADLESS_LINE);
-
-    x.vm.call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)])
-        .unwrap();
-    let vis_line = x.vm.log.last().unwrap();
-    assert!(vis_line.starts_with(SET_INSTANCE_DATA_OWNER_VISIBILITY_HEADLESS_PREFIX), "{vis_line}");
-    assert!(vis_line.contains("UNVERIFIED"), "{vis_line}");
-
-    x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap();
-    let anim_line = x.vm.log.last().unwrap();
-    assert!(anim_line.starts_with(UPDATE_INJURED_OVERRIDE_ANIM_HEADLESS_PREFIX), "{anim_line}");
-    assert!(anim_line.contains("slot 0") && anim_line.contains("UNVERIFIED"), "{anim_line}");
 
     x.vm.call(
         x.fn_inc_sw_stat,
@@ -1444,8 +1358,6 @@ fn oracle9_stand_ins_and_local_player_preflight_refuse_mistyped_and_unloaded() {
     for res in [
         x.vm.call(x.fn_display_sw, Some(toy), vec![]),
         x.vm.call(x.fn_display_revive, Some(toy), vec![Value::Object(None)]),
-        x.vm.call(x.fn_set_inst_vis, Some(toy), vec![Value::Bool(true)]),
-        x.vm.call(x.fn_update_anim, Some(toy), vec![]),
         x.vm.call(x.fn_inc_sw_stat, Some(toy), vec![]),
         x.vm.call(x.fn_clear_pp, Some(toy), vec![]),
     ] {
@@ -1474,7 +1386,7 @@ fn oracle9_stand_ins_and_local_player_preflight_refuse_mistyped_and_unloaded() {
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(x.marks(), before);
 
-    // Unloaded ReviveDef, Mesh, and DamageCauser -> NotRead, 0 writes.
+    // Unloaded ReviveDef and DamageCauser -> NotRead, 0 writes.
     let movie = x.make(HUD_GFX_MOVIE_CLASS);
     let lazy_def = x.lazy("Test.ToyAsset");
     let before = x.marks();
@@ -1482,14 +1394,6 @@ fn oracle9_stand_ins_and_local_player_preflight_refuse_mistyped_and_unloaded() {
         .vm
         .call(x.fn_display_revive, Some(movie), vec![Value::Object(Some(lazy_def))])
         .unwrap_err();
-    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
-    assert_eq!(x.marks(), before);
-
-    let player_pawn = x.make(WILLOW_PLAYER_PAWN_CLASS);
-    let lazy_mesh = x.lazy(PRIMITIVE_COMPONENT_CLASS);
-    x.set(player_pawn, "Mesh", Value::Object(Some(lazy_mesh)));
-    let before = x.marks();
-    let err = x.vm.call(x.fn_update_anim, Some(player_pawn), vec![]).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(x.marks(), before);
 
@@ -1503,29 +1407,6 @@ fn oracle9_stand_ins_and_local_player_preflight_refuse_mistyped_and_unloaded() {
             Some(stats),
             vec![Value::Class(None), Value::Object(None), Value::Interface(Some(lazy_causer))],
         )
-        .unwrap_err();
-    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
-    assert_eq!(x.marks(), before);
-
-    // Bad InstanceDataState declaration -> VmError::Script.
-    let bad_pawn = x.make("Test.IntInstanceDataPawn");
-    let before = x.marks();
-    let err = x
-        .vm
-        .call(x.fn_set_inst_vis, Some(bad_pawn), vec![Value::Bool(true)])
-        .unwrap_err();
-    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
-    assert_eq!(x.marks(), before);
-
-    // Unloaded component inside InstanceDataState -> NotRead.
-    let pawn = x.make(WILLOW_PAWN_CLASS);
-    let lazy_prim = x.lazy(PRIMITIVE_COMPONENT_CLASS);
-    let data = x.instance_data_set(vec![(5, Some(lazy_prim))]);
-    x.set(pawn, "InstanceDataState", data);
-    let before = x.marks();
-    let err = x
-        .vm
-        .call(x.fn_set_inst_vis, Some(pawn), vec![Value::Bool(false)])
         .unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
     assert_eq!(x.marks(), before);

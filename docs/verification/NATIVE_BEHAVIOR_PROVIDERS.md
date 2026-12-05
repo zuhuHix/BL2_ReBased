@@ -40,8 +40,10 @@ The parameter's script name was not read. Both are bound by name in `UBehaviorKe
 - a **slot counter byte**, which registration sets to 0;
 - a **"gets slot numbers" flag**, which registration sets from a question it asks the consumer object (a virtual call on
   the consumer's interface; which question it is was not read);
-- a **deferred-provider count byte** (how many entries of this consumer wait in a kernel-wide queue of deferred
-  provider registrations).
+- a **pending provider-removal count byte** (how many entries of this consumer wait in `ProviderRemovalList` for
+  pending provider removals queued by `RemoveBehaviorProviderFromConsumer`; corrected from "deferred provider
+  registrations" in [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md)
+  section 4.2).
 
 **Lookup.** A handle whose `PID` is negative, at or past the kernel's process count, or names an unused slot, finds an
 empty record whose state byte is 0. Both natives then do nothing to the kernel (but see section 3, step 4 for the handle).
@@ -79,13 +81,17 @@ used only for replication is an inference.** Its readers were not traced beyond 
    1. state := 1 (unregistered);
    2. the record's `PID` goes onto a kernel-wide list of consumers to release. When that list is drained, and
       whether the `PID` can be handed out again before then, was not read (open question 2);
-   3. if the kernel's "current consumer" `PID` is this one, it is reset to -1;
+   3. if the kernel's debug watch `PID` is this one, it is reset to -1 (corrected from "current consumer" `PID` in
+      [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2);
    4. **every running thread whose consumer is this `PID` is stopped**: its per-thread state slot is released, and
       the thread is marked finished (thread state 2), so it does not run again;
-   5. if the record's deferred-provider count is not 0, every entry of this `PID` is removed from the deferred queue,
-      and the count is set to 0 (in every case of this branch);
-   6. a kernel-wide sweep runs over the kernel's provider and process lists (what it collects was not read in
-      detail: open question 3).
+   5. if the record's pending provider-removal count is not 0, every entry of this `PID` is removed from
+      `ProviderRemovalList`, and the count is set to 0 (corrected from "deferred queue" in
+      [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2);
+   6. a per-consumer cleanup sweep runs for this consumer (corrected from "kernel-wide sweep" and read in detail in
+      [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.3:
+      sequence-owner cleanup callbacks, unique `Providers` refcounts into `ProvidersIndexFreeList`, object variables
+      into `ObjectVariablesIndexFreeList`, and dynamic behaviors).
 4. **Set the caller's handle `PID` to -1**, whatever step 3 did. A handle that already named no consumer also comes
    back -1.
 
@@ -101,14 +107,18 @@ Implement from this section and section 1. The kernel pack's terms (process, `PI
   kernel registered, it may record "providers from now on get no slot" on that process. Our kernel has no slot numbers
   and no replication, so leaving out the record is allowed as long as nothing reads it. A `PID` that is -1, unknown or
   owned by another crate: return, no error (the native does nothing for an empty record). Do not write the handle.
-- **`ForceUnregisterBehaviorConsumer`, Off.** For a `PID` the kernel registered: stop the process's running threads
-  (they do not run again), drop its pending events or deferred work for that `PID`, and mark it unregistered so later
-  kernel calls on it find no consumer. Then **write -1 into the caller's handle variable** (the out parameter), in
-  every case, including an unknown or -1 `PID`. A `PID` another crate owns (an `Owner::Crate`): routing it to that
-  owner, or answering `NotYet`, is the implementer's call. Do not guess a teardown for a consumer the kernel does not
-  hold.
-- **`PID` reuse after unregistering is not read** (open question 2). Until it is, the implementer should keep a
-  released `PID` out of the allocator, or answer `NotYet` on a reuse that would change a result, and not invent a rule.
+- **`ForceUnregisterBehaviorConsumer`, Off (updated contract):** follow
+  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) sections 4.2 to 4.4.
+  Verify the caller's by-reference handle target is writable first; for a missing, `-1`, free (state `0`), or
+  already-unregistered (state `1`) `PID` take the handle-only `-1` write (never queueing the same `PID` twice onto
+  `ProcessDeathList`). For a registered (state `2`) consumer, refuse with typed `NotRead` before mutating kernel state
+  or writing `-1` if any sequence has a non-None unported sequence-owner cleanup callback; otherwise mark state `1`,
+  queue `PID` onto `ProcessDeathList` (drained into `Processes`'s LIFO free list on the next kernel tick), clear debug
+  watch `PID` if equal, stop running threads, drop `PID`'s entries from `ProviderRemovalList`, run the per-consumer
+  cleanup (`Providers` / `ProvidersIndexFreeList`, `ObjectVariables` / `ObjectVariablesIndexFreeList`, dynamic
+  behaviors), and write `-1` to the caller's handle. A `PID` another crate owns (an `Owner::Crate`): routing it to that
+  owner, or answering `NotYet`, remains the implementer's call. Do not guess a teardown for a consumer the kernel does
+  not hold.
 - Both rules are the same in Reference. The C++ binds neither, so Reference may keep the stub (decision 2026-11-16-50).
 
 Synthetic tests to write: Begin on a registered `PID`, on -1 and on an unknown `PID` (all return, handle unchanged);
@@ -117,11 +127,19 @@ second Force only writes -1); Force on -1 and on an unknown `PID` (handle -1, no
 
 ## Open questions (analyst)
 
-1. Who reads a sequence's slot number (32 = none), and whether anything but the replication path does. If something
-   single-player reads it, Begin's Off no-op is wrong.
+1. Who reads a sequence's slot number (32 = none), and whether anything but the replication path does. Read since:
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.1 (among the
+   five examined paths, only `ProcessReplicatedBehaviorConsumerState` reads the slot number; server-side replication
+   packer untraced; single-player Off no-op is an inference, `UNVERIFIED` in game).
 2. When the list of consumers to release is drained, and whether a released `PID` can be given out again (it links to
-   D50's open item "the allocator is not read").
-3. What the kernel-wide sweep at the end of unregistering collects.
+   D50's open item "the allocator is not read"). Read since:
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.2 (drained
+   on every kernel tick into `Processes`'s LIFO free list; no same-tick reuse, LIFO reuse after tick; also corrects
+   "current consumer PID" to debug watch PID and deferred queue to pending `ProviderRemovalList`).
+3. What the kernel-wide sweep at the end of unregistering collects. Read since:
+   [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 4.3
+   (per-consumer cleanup of sequence owner callbacks, deduplicated `Providers` refcounts into `ProvidersIndexFreeList`,
+   object variables into `ObjectVariablesIndexFreeList`, and dynamic behaviors).
 4. Which question registration asks the consumer to set the "gets slot numbers" flag.
 
 ## How this was read

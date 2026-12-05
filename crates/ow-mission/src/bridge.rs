@@ -34,7 +34,8 @@
 //!   (presentation: no-ops), `PlayerController.IsPrimaryPlayer`;
 //! - the mission: `GetExperienceReward`, `GetGameStage`, `GetCurrencyRewardType`, `GetCurrencyReward`,
 //!   `ShouldGrantAlternateReward`, `GetItemRewardsForPlayer` (empty rewards only);
-//! - the globals: `GetWillowGlobals`, `GetGearboxGlobals`, `GetBehaviorKernel`, `GetGlobalsDefinition`;
+//! - the globals: `GetWillowGlobals`, `GetGearboxGlobals`, `GetGearboxEngineGlobals` (Off only), `GetBehaviorKernel`,
+//!   `GetGlobalsDefinition`;
 //!   `WorldInfo.IsMenuLevel`, `Actor.IsPlayerOwned`; the pawn's `GetAWillowPawn` and `SetGameStage`;
 //! - with the director placed, his use chain (`ResolveBehaviorProviderDefinitionReference`, `GetBehaviorContext`,
 //!   the `ClientGFxPlayMovie` override) and the mission screen's stand-in. The behavior kernel's natives
@@ -46,8 +47,8 @@
 //! 8; Off only). On a world the map load built, the bridge makes none of the graph's objects: it takes the map's
 //! `WorldInfo`, its `GRI` and the GRI's `MissionTracker`, the world's first local player controller and its PRI, and
 //! the world's globals object. Every one of them is read before the first write, and a missing one is a `NotYet`. It
-//! binds none of the four globals natives (`GetWillowGlobals`, `GetGearboxGlobals`, `GetGlobalsDefinition`,
-//! `GetBehaviorKernel`): on that route each has one owner (`ow_inventory::globals::register`,
+//! binds none of the five globals natives (`GetWillowGlobals`, `GetGearboxGlobals`, `GetGearboxEngineGlobals`,
+//! `GetGlobalsDefinition`, `GetBehaviorKernel`): on that route each has one owner (`ow_inventory::globals::register`,
 //! `ow_behavior::kernel::natives::register_kernel_getter`), which must have bound it first. It then does what the C++
 //! bridge did and the script does not: the playthrough record (a labelled harness input, Q6), the natives, the
 //! mission data validation reply and the tracker's hooks. The player's pawn is the controller's possessed `Pawn`,
@@ -798,10 +799,11 @@ pub fn waypoint_on_map(path: &str) -> String {
     format!("the waypoint {path} on the map world (the map load did not place it)")
 }
 
-/// The four globals natives, which the bridge binds on its own route and leaves to their owners on the map route.
-pub const GLOBALS_NATIVES: [&str; 4] = [
+/// The five globals natives, which the bridge binds on its own route and leaves to their owners on the map route.
+pub const GLOBALS_NATIVES: [&str; 5] = [
     "WillowGame.WillowGlobals.GetWillowGlobals",
     "GearboxFramework.GearboxGlobals.GetGearboxGlobals",
+    "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals",
     "GearboxFramework.GearboxGlobals.GetBehaviorKernel",
     "WillowGame.WillowGlobals.GetGlobalsDefinition",
 ];
@@ -1109,7 +1111,7 @@ impl MissionScript {
             // verdict over this bridge's mission (`crate::conditions`).
             crate::conditions::install(vm, &self.inner.mission)?;
         }
-        const BOUND: [(&str, Body); 33] = [
+        const BOUND: [(&str, Body); 31] = [
             ("WillowGame.MissionTracker.ActivateMission", MissionScript::n_activate),
             ("WillowGame.MissionTracker.CompleteMission", MissionScript::n_complete),
             ("WillowGame.MissionTracker.PlayTurnIn", MissionScript::n_play_turn_in),
@@ -1120,9 +1122,7 @@ impl MissionScript {
             ("WillowGame.WillowPlayerController.NativeGetMissionIndex", MissionScript::n_mission_index),
             ("WillowGame.WillowPlayerController.GetCurrentPlaythrough", MissionScript::n_playthrough),
             ("Engine.PlayerController.IsPrimaryPlayer", MissionScript::n_primary),
-            ("WillowGame.WillowPlayerController.GetHUDMovie", MissionScript::n_hud_movie),
             ("WillowGame.WillowPlayerController.UpdateLcdMissionStatus", MissionScript::n_controller_noop),
-            ("WillowGame.WillowPlayerController.PlayUIAkEvent", MissionScript::n_controller_noop),
             ("Engine.WorldInfo.IsMenuLevel", MissionScript::n_menu_level),
             ("WillowGame.WillowGlobals.GetWillowGlobals", MissionScript::n_globals),
             ("GearboxFramework.GearboxGlobals.GetGearboxGlobals", MissionScript::n_globals),
@@ -1151,6 +1151,14 @@ impl MissionScript {
             }
             bind(vm, path, self.native(path, body))?;
         }
+        // Single shared binding owner for `GetHUDMovie` and `PlayUIAkEvent` (`ow_combat::l13_injured_tail`, PR #881
+        // r1 finding 3): composes cleanly in either registration order with zero shadows, and keeps Reference and
+        // standalone mission behavior unchanged.
+        ow_combat::l13_injured_tail::route_controller_helpers(
+            vm,
+            self.native("WillowGame.WillowPlayerController.GetHUDMovie", MissionScript::n_hud_movie),
+            self.native("WillowGame.WillowPlayerController.PlayUIAkEvent", MissionScript::n_controller_noop),
+        )?;
         const OPTIONAL: [(&str, Body); 2] = [
             ("WillowGame.WillowPawn.GetAWillowPawn", MissionScript::n_a_willow_pawn),
             ("WillowGame.WillowPawn.SetGameStage", MissionScript::n_set_game_stage),
@@ -1179,6 +1187,13 @@ impl MissionScript {
             ];
             for (path, body) in OFF_ONLY {
                 bind_optional(vm, path, self.native(path, body))?;
+            }
+            // Engine.GearboxEngineGlobals.GetGearboxEngineGlobals (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md,
+            // NATIVE_WILLOW_GLOBALS.md; UNVERIFIED): same world globals singleton in Off only; Reference unchanged,
+            // and adopted map-route worlds leave it to `ow_inventory::globals::register` (zero shadows).
+            if !self.inner.adopted {
+                let path = "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals";
+                bind_optional(vm, path, self.native(path, MissionScript::n_globals))?;
             }
         }
         bind(
@@ -2805,8 +2820,19 @@ impl MissionScript {
             // combat world registered first keeps working and this body answers.
             let path = "WillowGame.WillowDialogGlobalsDefinition.Get";
             ow_combat::links34_tail::route_dialog_globals(vm, self.native(path, MissionScript::n_dialog_globals))?;
+            // `TriggerEvent` has one owner, ow-combat's (review r1 of #862, item 1): the bridge routes the director's
+            // component there so combat and mission compose in either registration order with zero shadows, while
+            // non-director components in Off run the combat gate and Reference stays unchanged.
             let path = "GearboxFramework.GearboxDialogComponent.TriggerEvent";
-            bind(vm, path, self.native(path, MissionScript::n_trigger_event))?;
+            let w = self.weak();
+            ow_combat::dialog_templates::route_component_trigger_event(
+                vm,
+                Rc::new(move |receiver| {
+                    w.upgrade()
+                        .is_some_and(|inner| inner.state.borrow().dialog_component == Some(receiver))
+                }),
+                self.native(path, MissionScript::n_trigger_event),
+            )?;
         }
         // The client RPC that opens a movie is presentation: not run, reported (the host answers it).
         let path = "WillowGame.WillowPlayerController.ClientGFxPlayMovie";

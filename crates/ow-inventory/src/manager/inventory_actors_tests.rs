@@ -490,3 +490,33 @@ fn a_weapon_chain_that_does_not_deny_lets_the_query_go_on() {
     x.chain(&[gun, denier]);
     assert_eq!(x.call("Query").unwrap(), Value::Bool(false));
 }
+
+/// Lane IMPL-COMBAT-INVENTORY-ITERATORS: repeat `register_iterators` reuses our own binding without error, while an
+/// external iterator already bound to `InventoryActors`'s key still triggers `duplicate iterator registration`.
+#[test]
+fn register_iterators_is_idempotent_but_refuses_external_duplicate() {
+    let mut w = World::new();
+    let f = declare(&mut w);
+    assert!(w.vm.iterator_for(f).is_some());
+    crate::manager::register_iterators(&mut w.vm).unwrap();
+
+    let mut w2 = World::new();
+    let object = w2.class("Core.Object");
+    let owner = w2.class("Engine.InventoryManager");
+    let names = &mut w2.vm.space.names;
+    let base = PropertyDecl::new(names.intern("BaseClass"), PropKind::Class { meta: object }).with_flags(PropertyDecl::PARAM);
+    let inv = PropertyDecl::new(names.intern("Inv"), PropKind::Object { class: object })
+        .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT);
+    let readied = PropertyDecl::new(names.intern("bOnlyReadied"), PropKind::Bool)
+        .with_flags(PropertyDecl::PARAM | PropertyDecl::OPTIONAL);
+    w2.vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(INVENTORY_ACTORS).unwrap(), KEY)
+                .with_owner(owner)
+                .with_params(vec![base, inv, readied]),
+        )
+        .unwrap();
+    w2.vm.register_iterator(KEY, Rc::new(|_| Ok(IteratorResult::new(1, vec![])))).unwrap();
+    let err = crate::manager::register_iterators(&mut w2.vm).unwrap_err();
+    assert!(matches!(err, VmError::Registration { reason: "duplicate iterator registration", .. }), "{err:?}");
+}

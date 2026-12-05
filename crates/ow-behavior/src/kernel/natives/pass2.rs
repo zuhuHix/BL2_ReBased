@@ -328,8 +328,8 @@ fn record_enabled(vm: &Vm, record: &Record) -> Result<Option<bool>, VmError> {
         .and_then(|p| {
             p.providers
                 .iter()
-                .find(|(q, _)| *q == record.path)
-                .and_then(|(_, held)| held.as_ref())
+                .find(|b| b.path == record.path)
+                .and_then(|b| b.provider.as_ref())
         })
         .map(|p| p.index_enabled(record.seq)))
 }
@@ -508,7 +508,7 @@ fn react(vm: &mut Vm, condition: ObjRef, verdict: bool) -> Result<(), VmError> {
             let k = borrow(&k)?;
             k.processes
                 .get(&r.pid)
-                .and_then(|p| p.providers.iter().position(|(q, _)| *q == r.path))
+                .and_then(|p| p.providers.iter().position(|b| b.path == r.path))
         };
         let Some(slot) = slot else { continue };
         lend(vm, r.pid, slot, |vm, p| {

@@ -153,6 +153,14 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // bound as the cast's worlds bind it (Engine's function only, keep-existing); it needs the scene layer the
         // combat run installs. Off only.
         ow_inventory::attach_mesh::bind_engine_attach(&mut world.vm)?;
+        // InventoryManager.InventoryActors and WillowInventoryManager.ItemActors (NATIVE_INVENTORY_ACTORS.md,
+        // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
+        // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
+        ow_inventory::manager::register_iterators(&mut world.vm)?;
+        // WillowPlayerController.GetInventoryPawn() (NATIVE_PICKUP.md, NATIVE_GO_DOWN_PATH.md, UNVERIFIED; lane
+        // IMPL-COMBAT-GET-INVENTORY-PAWN): the combat go-down path reaches it. Off only; idempotent with
+        // `ow_inventory::pickup::register` / `ow_inventory::manager::Pack`.
+        ow_inventory::pickup::register_get_inventory_pawn(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
@@ -1182,12 +1190,20 @@ pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     let trace = s.key == ACTOR_TRACE_KEY
         && file(s.bound_by, "ow-combat/src/go_down.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
-    wrappers || combat_resolve || combat_add || trace
+    let alive = s.key == PAWN_IS_ALIVE_AND_WELL_KEY
+        && file(s.bound_by, "ow-combat/src/phaselock_target.rs")
+        && file(s.checked_by, "ow-skills/src/action_skill/special_move.rs");
+    wrappers || combat_resolve || combat_add || trace || alive
 }
 
 /// `Actor.Trace`'s native key, as the shadow audit records it.
 #[cfg(test)]
 pub(crate) const ACTOR_TRACE_KEY: &str = "Actor.Trace(vector,vector,vector,vector,bool,vector,tracehitinfo,int,bool,object)";
+
+/// `Pawn.IsAliveAndWell`'s native key, as the shadow audit records it (single implementation in
+/// `ow_combat::phaselock_target::alive_native`, bound by `ow-combat` and shared by `ow-skills`).
+#[cfg(test)]
+pub(crate) const PAWN_IS_ALIVE_AND_WELL_KEY: &str = "Pawn.IsAliveAndWell()";
 
 #[cfg(test)]
 mod tests;

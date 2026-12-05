@@ -76,16 +76,21 @@ The destroy routine of NATIVE_ENGINE_CORE.md, with what a controller adds, in or
 4. **The class's world-drop step** (new in this note; NATIVE_ENGINE_CORE.md step 6 called it "one world-level
    unregister call, not identified"). It runs right after `Destroyed()` and before the unbase step. Each class layers
    its own on its parent's:
-   - **Actor:** one engine notification (not read; no game state seen to change, which does not prove it
-     irrelevant: section 5.2 gives it a `NotYet`).
+   - **Actor:** one engine notification (**read since**, 2026-12-05, `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`
+     §1: chains `WillowGlobals.TheEffectsCoordinator.PopAllEffects`, `GearboxGlobals.ThePopulationMaster`
+     actor-destroyed tracking, `GearboxGlobals.TheGFxManager.UnregisterTarget` for `IGFxActorMovie`, and
+     `GearboxEngineGlobals.TheTargetableList.UnRegisterTargetable` for `ITargetable`; exact no-op when those
+     managers are absent/empty or the actor does not implement their interfaces).
    - **Controller** (also `AIController`, which keeps it): the actor step; then, on the authority with a
      `ResourcePoolManager` still set, that manager is destroyed through the destroy routine and the field set to None;
      then the controller is unlinked from the world's `WorldInfo.ControllerList` (the list head or the predecessor's
      `NextController` takes its `NextController`), and its own `NextController` set to None. A controller not in the
      list is left alone, its `NextController` still set to None.
-   - **GearboxMind:** two engine lookups whose effect was not read (no game state seen to change; section 5.2 gives
-     them a `NotYet`); then the `Controller` step; then, when `MyRuleEngine` is set, one call on the rule engine (not
-     read) and `MyRuleEngine` set to None.
+   - **GearboxMind:** two engine lookups (**read since**, 2026-12-05, `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`
+     §2.1: fetches `GearboxEngineGlobals` and reads `GearboxGlobals.TheAIFactory`, discarding the return value with
+     zero side effects — exact no-op); then the `Controller` step; then, when `MyRuleEngine` is set, one call on the
+     rule engine (**read since**, §2.2: stops/clears `RunningRules`, releases `CurRuleSet`/`RuleSetStack` to
+     `TheAIFactory` when set, and clears `RuleSetStack`) and `MyRuleEngine` set to None.
    - **WillowMind:** the `GearboxMind` step; then, when `InteractionProxy` is set, that proxy is destroyed through the
      destroy routine (the field is not cleared).
    - **PlayerController** (for comparison; `WillowPlayerController` keeps it): `CheatManager`, `PlayerInput` and the
@@ -164,23 +169,30 @@ The calls the controller's destroy makes on the modelled path, one by one:
 |---|---|---|
 | The entry checks and the controller case (NATIVE_ACTOR_DESTROY.md) | supported: the generic path | read; a `WillowMind` is not a player controller |
 | `bPendingDelete`, the script `Destroyed()` chain, the generic tail | supported, as the port's generic path runs them | read (section 2) |
-| The actor step's engine notification | **`NotYet { NotRead }`**, "the actor step's engine notification at destroy" | not read; not proven irrelevant |
-| `GearboxMind`'s two engine lookups | **`NotYet { NotRead }`**, "the mind's two engine lookups at destroy" | not read; not proven irrelevant |
+| The actor step's engine notification | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the actor step's engine notification at destroy". **Read since (2026-12-05, awaiting implementation):** exact no-op when `WillowGlobals`'s four managers are absent/empty (for `TheTargetableList`, both `FullTargetableList` and `TargetableAllegianceMap` empty) or interfaces do not match; under Approved Hub Ruling R1 (`2026-12-05-07`), active `TheEffectsCoordinator`/`TheGFxManager` (on `IGFxActorMovie`) refuse `NotPorted` when `HeadlessPresentation` is disabled (write-free in preflight; marked `after_partial_writes` if introduced after `Destroyed()`) and skip while logging only when the skip executes inside `PostScriptDestroyed` when enabled, while active `ThePopulationMaster`/`TheTargetableList` stay `NotRead` under either setting (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1, 5) | read; awaits Off implementation |
+| `GearboxMind`'s two engine lookups | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the mind's two engine lookups at destroy". **Read since (2026-12-05, awaiting implementation):** exact no-op (dead `TheAIFactory` getter whose return value is discarded; `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §2.1) | read; awaits Off implementation |
 | The pool manager on the authority, if still set | supported: the destroy routine on it, the field None | read; `Controller.Destroyed` has normally cleared it already |
 | The `ControllerList` unlink | supported where the world holds the list; else **`NotYet { LayerAbsent }`**, "the world's controller list" | read |
-| `MyRuleEngine` set: the call on the rule engine | **`NotYet { NotRead }`**, "the rule engine's call at its mind's destroy" | not read |
+| `MyRuleEngine` set: the call on the rule engine | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the rule engine's call at its mind's destroy". **Read since (2026-12-05, awaiting implementation):** exact cleanup when `RunningRules` has no non-`None` entries (empty or all `None`) and either `TheAIFactory` is `None` or both `CurRuleSet` is `None` and `RuleSetStack` is empty, else `NotRead` (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §2.2) | read; awaits Off implementation |
 | `InteractionProxy` set: its destroy | supported: a nested destroy under these same rules | read |
 
-- **No refusal is skipped because another one is absent.** An empty `MyRuleEngine` removes only the rule engine's
-  row. The notification and the two lookups run on every `GearboxMind` destroy whatever its fields hold, so the Off
-  destroy of a mind refuses with the notification's `NotYet` until one of them is read. It never reports success with
-  those effects unknown.
+- **No refusal is skipped because another one is absent (current Rust behavior, awaiting implementation).** In the
+  current Rust implementation (`crates/ow-world/src/actors.rs`), an empty `MyRuleEngine` removes only the rule engine's
+  row while `plan_world_drop` still refuses every Off controller destroy with `NOTIFICATION_NOT_READ`. The notification
+  and the two lookups are now read (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1–2, decision `2026-12-05-07`):
+  under the settled uniform Off contract, both clear cleanly when `WillowGlobals`'s managers are absent/empty (or
+  interfaces do not match), with Approved Hub Ruling R1 logging only when a presentation-manager skip actually executes
+  inside `PostScriptDestroyed`.
 - **Checked before any write.** Each of those refusals is certain once the target is known (its class, and the world's
-  list), so all of them are checked at 5.1's earliest certain point, in table order. The first one found is the answer.
-- **The generic path today.** The actor step's notification belongs to every actor's destroy, not only a
-  controller's. The port's generic path omits it today, and its Off destroys of pawns and other actors succeed without
-  it. Applying the same refusal there would stop every Off destroy that now succeeds. That is a hub decision. The
-  alternative is to keep the omission as a documented, UNVERIFIED gap for non-controllers only.
+  list), so all of them are checked at 5.1's earliest certain point, in table order (with live re-checks after
+  `Destroyed()` under `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §1.2). The first one found is the answer.
+- **The generic path today (current Rust behavior; settled uniformly in `2026-12-05-07`).** The actor step's
+  notification belongs to every actor's destroy, not only a controller's. The current Rust generic path omits it on
+  non-controllers; that omission is no longer an open unread question — the settled uniform Off contract in
+  `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §1.2 applies the same four-manager preflight and `PostScriptDestroyed`
+  live re-check across all actors (an exact no-op when `WillowGlobals`'s managers are absent/empty or interfaces do not
+  match, and logging under Approved Hub Ruling R1 only when a skip executes inside `PostScriptDestroyed`), awaiting
+  follow-up implementation.
 
 ### 5.3 States (W5-STATES)
 
@@ -226,17 +238,21 @@ when a player controller does take the generic path: a network player, not the s
 
 ## Open questions
 
-1. **UNVERIFIED:** the rule engine's call at its mind's destroy (what it tells the engine).
-2. **UNVERIFIED:** the actor step's engine notification and `GearboxMind`'s two lookups (no game state was seen to
-   change; their targets were not read).
+1. **UNVERIFIED (read since 2026-12-05):** the rule engine's call at its mind's destroy — read in
+   `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §2.2 (stops `RunningRules`, releases `CurRuleSet`/`RuleSetStack` to
+   `TheAIFactory`).
+2. **UNVERIFIED (read since 2026-12-05):** the actor step's engine notification and `GearboxMind`'s two lookups — read
+   in `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1 and 2.1 (`WillowGlobals` four-manager `NotifyActorDestroyed`
+   chain; dead `TheAIFactory` lookup).
 3. **UNVERIFIED:** which native begin-play step adds a controller to `ControllerList`, and whether the port's
    `AllControllers` iteration must follow its newest-first order. (The controller's step read since:
    NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 2, 2026-12-04.)
 4. **UNVERIFIED:** whether `InteractionProxy` is left pointing at the destroyed proxy (the field is not cleared).
 5. **UNVERIFIED:** whether the mind and the corpse are in a script state at their destroy's entry (5.3), and whether
    `EndState` runs for either.
-6. **Hub decision:** whether the generic path's omission of the actor step's notification becomes a refusal too
-   (5.2).
+6. **Resolved (2026-12-05):** with the actor step's engine notification read (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`
+   §1.2), all actors (controllers and non-controllers alike) share the same four-manager preflight, which is an exact
+   no-op when the managers are absent/empty or the actor does not implement their interfaces.
 
 ## Live checks that would confirm these rules (bl-sdk, the RTSE way)
 
