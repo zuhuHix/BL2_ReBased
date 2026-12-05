@@ -673,25 +673,27 @@ impl<'a> ValueCx<'a> {
         outcome
     }
 
-    /// [`ValueCx::load`] whose objects are always freed and dropped from the caches when it ends, failed or not: a
-    /// read that publishes nothing (lane IMPL-SETTINGS-FILL, review r1 of #464). The struct defaults it read are put
-    /// back as they were, entries and cache both (review r3 of #464, item 1), so a default that referred to one of its
-    /// objects is not left cached without it. Objects a resolver allocates by itself are not tracked here: the
-    /// definition store's `with_class_default` frees those. Inside a load already under way it is that load's part, and
-    /// its objects are kept with the outer load's, as [`ValueCx::load`] keeps them.
-    pub fn load_discarded<T>(
-        &mut self,
-        load: impl FnOnce(&mut ValueCx<'a>) -> Result<T, DecodeError>,
-    ) -> Result<T, DecodeError> {
+    /// Begins a discarded load transaction (the entry half of [`ValueCx::load_discarded`]); pair with
+    /// [`ValueCx::end_discarded`] using the returned `outermost` flag.
+    pub fn begin_discarded(&mut self) -> bool {
         if self.state.load_depth != 0 {
-            return self.load(load);
+            self.state.load_depth += 1;
+            return false;
         }
         self.state.load_resolves = 0;
         self.state.load_allocated.clear();
         self.state.discard_log = Some(Vec::new());
         self.state.load_depth += 1;
-        let outcome = load(self);
+        true
+    }
+
+    /// Ends a discarded load transaction started by [`ValueCx::begin_discarded`], rolling back every object allocated
+    /// and restoring every struct-default cache entry modified inside it when `outermost` is true.
+    pub fn end_discarded(&mut self, outermost: bool) -> Result<(), DecodeError> {
         self.state.load_depth -= 1;
+        if !outermost {
+            return Ok(());
+        }
         self.roll_back();
         self.state.load_allocated.clear();
         let log = self.state.discard_log.take().unwrap_or_default();
@@ -702,6 +704,22 @@ impl<'a> ValueCx<'a> {
                 None => self.state.struct_defaults.remove(&s),
             };
         }
+        Ok(())
+    }
+
+    /// [`ValueCx::load`] whose objects are always freed and dropped from the caches when it ends, failed or not: a
+    /// read that publishes nothing (lane IMPL-SETTINGS-FILL, review r1 of #464). The struct defaults it read are put
+    /// back as they were, entries and cache both (review r3 of #464, item 1), so a default that referred to one of its
+    /// objects is not left cached without it. Objects a resolver allocates by itself are not tracked here: the
+    /// definition store's `with_class_default` frees those. Inside a load already under way it is that load's part, and
+    /// its objects are kept with the outer load's, as [`ValueCx::load`] keeps them.
+    pub fn load_discarded<T>(
+        &mut self,
+        load: impl FnOnce(&mut ValueCx<'a>) -> Result<T, DecodeError>,
+    ) -> Result<T, DecodeError> {
+        let outermost = self.begin_discarded();
+        let outcome = load(self);
+        self.end_discarded(outermost)?;
         outcome
     }
 

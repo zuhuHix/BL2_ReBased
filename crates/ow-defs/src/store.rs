@@ -1647,6 +1647,29 @@ impl Loader<'_, '_> {
         }
     }
 
+    /// Applies any pending overlays for `target` onto temporary preview object `o` without removing from `pending`,
+    /// recording `origins`, or mutating `OverlayStatus`.
+    fn apply_pending_preview(&mut self, target: (PackageId, i32), o: ObjRef) {
+        let Some(waiting) = self.overlays.pending.get(&target).cloned() else {
+            return;
+        };
+        for (overlay, patch) in waiting {
+            let installed = &self.overlays.installed[overlay];
+            let path = installed.paths[patch].clone();
+            let p = installed.overlay.patches[patch].clone();
+            if installed.overlay.kind == OverlayKind::LiveCapture
+                && self.untagged_empty(o, &path, &p.value)
+            {
+                continue;
+            }
+            let mut link = PatchLink {
+                cx: &mut *self.cx,
+                linker: self.linker,
+            };
+            let _ = write_patch(&mut link, o, &path, &p.value);
+        }
+    }
+
     fn apply_one(&mut self, overlay: usize, patch: usize, o: ObjRef) {
         let installed = &self.overlays.installed[overlay];
         let path = installed.paths[patch].clone();
@@ -2714,6 +2737,80 @@ impl DefStore {
         handles.no_holder_logged = logged;
         self.state.log.truncate(log_len);
         out
+    }
+
+    /// `read` of the effective properties of definition `obj`, **without publishing or mutating VM residency**:
+    /// - if `obj` is already loaded or a runtime object, reads `obj` directly in place with zero allocations;
+    /// - if `obj` is a failed handle, returns its cached error with zero mutations;
+    /// - if `obj` is an unloaded handle (`Entry::Unloaded`), instantiates its exact `(PackageId, export_index)` into a
+    ///   temporary object with full class defaults, struct defaults, archetype chain, and pending overlays applied,
+    ///   passes that preview object to `read`, and rolls back all temporary heap allocations, struct-default cache
+    ///   updates, resolver handles, logs, and heap write counters so `load_transitions`, heap handles, `committed_writes`,
+    ///   and pending overlays remain untouched.
+    pub fn with_definition_preview<R>(
+        &mut self,
+        w: &mut ObjectSpace,
+        obj: ObjRef,
+        read: impl FnOnce(&ObjectSpace, ObjRef) -> R,
+    ) -> Result<R, DefError> {
+        w.heap.get(obj)?;
+        let entry = self.handles.borrow().entries.get(&obj).cloned();
+        match entry {
+            Some(Entry::Loaded { .. }) | None => Ok(read(w, obj)),
+            Some(Entry::Failed { error, .. }) => Err(error),
+            Some(Entry::Stays { path, why }) => Err(DefError::NotADefinition(format!(
+                "{path}: {}",
+                why.reason()
+            ))),
+            Some(Entry::Unloaded { path, target }) => {
+                let before: FixedHashSet<ObjRef> = w.heap.handles().into_iter().collect();
+                let writes_before = w.heap.committed_writes();
+                let (logged, holders_before) = {
+                    let h = self.handles.borrow();
+                    (h.no_holder_logged.clone(), h.holders.clone())
+                };
+                let log_len = self.state.log.len();
+                let skipped_len = self.state.skipped.len();
+
+                let out = self.run(w, |l| {
+                    let outermost = l.cx.begin_discarded();
+                    let preview = (|| -> Result<R, DefError> {
+                        let (package, index) = target;
+                        let prefix = l.derive_prefix(package, index, &path)?;
+                        let (made, _) = l.instantiate(package, index, prefix)?;
+                        // Tag `made` with its export origin so `untagged_empty` inside live-capture overlays matches
+                        // `load_unloaded`.
+                        l.cx.space.heap.get_mut(made)?.origin = Origin::Export { package, index };
+                        l.apply_pending_preview(target, made);
+                        Ok(read(l.cx.space, made))
+                    })();
+                    let rollback = l.cx.end_discarded(outermost);
+                    let value = preview?;
+                    rollback?;
+                    Ok(value)
+                });
+
+                let fresh: Vec<ObjRef> = w
+                    .heap
+                    .handles()
+                    .into_iter()
+                    .filter(|o| !before.contains(o))
+                    .collect();
+                if !fresh.is_empty() {
+                    w.free_many(&fresh)
+                        .map_err(|e| DefError::from(ow_object::decode::DecodeError::Heap(e)))?;
+                }
+                w.heap
+                    .restore_discarded_writes(writes_before, |o| before.contains(&o));
+                let mut handles = self.handles.borrow_mut();
+                handles.prune(w);
+                handles.no_holder_logged = logged;
+                handles.holders = holders_before;
+                self.state.log.truncate(log_len);
+                self.state.skipped.truncate(skipped_len);
+                out
+            }
+        }
     }
 }
 

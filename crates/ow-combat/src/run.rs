@@ -294,9 +294,12 @@ enum Which {
 }
 
 /// One provider and how many of its trace lines the events already list. `provider` is `None` while it runs (and
-/// while it is being made), so a raise that reaches it then is deferred, not run on a second copy.
+/// while it is being made), so a raise that reaches it then is deferred, not run on a second copy. `schema` retains
+/// the cached provider's immutable decoded payload schema even while `provider` is lent out, so re-entrant preflight
+/// checks the cached provider's own schema rather than a potentially edited heap definition.
 struct Held {
     provider: Option<Provider>,
+    schema: Option<Rc<ow_behavior::kernel::PayloadSchema>>,
     reported: usize,
 }
 
@@ -510,7 +513,14 @@ fn make_provider(
     pawn: ObjRef,
     which: Which,
     preflight: Option<(&str, &[PayloadElement])>,
-) -> Result<(Provider, ow_behavior::kernel::ProviderStateSnapshot), VmError> {
+) -> Result<
+    (
+        Provider,
+        ow_behavior::kernel::ProviderStateSnapshot,
+        Rc<ow_behavior::kernel::PayloadSchema>,
+    ),
+    VmError,
+> {
     if vm.parity == ParityMode::Off
         && let Some((event_name, elems)) = preflight
     {
@@ -522,6 +532,10 @@ fn make_provider(
         && let Some((event_name, elems)) = preflight
     {
         p.check_payload(event_name, elems).map_err(provider_error)?;
+    }
+    let schema = Rc::new(p.payload_schema());
+    if let Some(held) = borrow(&providers(vm)?)?.held.get_mut(&(pawn, which)) {
+        held.schema = Some(Rc::clone(&schema));
     }
     let script = move |vm: &mut Vm, p: &mut Provider, id: BehaviorId, _: &str| {
         run_script_behavior(vm, p, id, pawn, which).map_err(BehaviorError::Vm)
@@ -619,7 +633,7 @@ fn make_provider(
     }
     let pre_reg = p.state_snapshot();
     p.register_consumer(vm).map_err(provider_error)?;
-    Ok((p, pre_reg))
+    Ok((p, pre_reg, schema))
 }
 
 /// Resolves all applicable behavior provider definitions on an `AIDefinition` / `WillowAIDefinition` (both
@@ -649,9 +663,10 @@ fn ai_provider_definitions(vm: &mut Vm, ai_def: ObjRef) -> Result<Vec<ObjRef>, V
 }
 
 /// Preflights `check_payload` across every applicable AI provider definition before firing or registering any new
-/// consumer PID: warm idle providers are checked directly in memory, while both currently lent-out (`provider: None`)
-/// and cold (`None`) providers are checked load-free via [`ow_behavior::kernel::check_payload_definition`] without
-/// loading any exports into `vm.space` / `vm.defs` or calling `register_consumer`.
+/// consumer PID: warm idle providers are checked directly, lent-out providers (`provider: None, schema: Some(_)`) are
+/// checked against their own cached immutable [`ow_behavior::kernel::PayloadSchema`], and cold (`None`) providers are
+/// checked load-free via [`ow_behavior::kernel::check_payload_definition`] without mutating VM residency or calling
+/// `register_consumer`.
 fn preflight_ai_providers(
     vm: &mut Vm,
     pawn: ObjRef,
@@ -671,9 +686,22 @@ fn preflight_ai_providers(
                     p.check_payload(event_name, elems).map_err(provider_error)?;
                     false
                 }
-                // Lent out on the stack (`provider: None`) or cold (`None`): inspect the provider definition load-free
-                // before firing any sibling provider or loading any export.
-                Some(Held { provider: None, .. }) | None => true,
+                Some(Held {
+                    provider: None,
+                    schema: Some(schema),
+                    ..
+                }) => {
+                    schema.check_payload(event_name, elems).map_err(provider_error)?;
+                    false
+                }
+                // Cold provider (or pre-Provider::new placeholder): preview effective definition load-free before
+                // firing any sibling provider or loading any export.
+                Some(Held {
+                    provider: None,
+                    schema: None,
+                    ..
+                })
+                | None => true,
             }
         };
         if needs_def_check {
@@ -738,12 +766,13 @@ fn with_provider<T>(
         let mut s = borrow(&service)?;
         match s.held.get_mut(&(pawn, which)) {
             Some(held) => match held.provider.take() {
-                Some(p) => Some((p, held.reported)),
+                Some(p) => Some((p, held.schema.clone(), held.reported)),
                 None => return Ok(None),
             },
             None => {
                 let placeholder = Held {
                     provider: None,
+                    schema: None,
                     reported: 0,
                 };
                 s.held.insert((pawn, which), placeholder);
@@ -751,18 +780,19 @@ fn with_provider<T>(
             }
         }
     };
-    let (mut p, mut reported, p_before) = match taken {
-        Some((p, reported)) => {
+    let (mut p, schema, mut reported, p_before) = match taken {
+        Some((p, schema, reported)) => {
             let snap = p.state_snapshot();
-            (p, reported, snap)
+            let schema = schema.unwrap_or_else(|| Rc::new(p.payload_schema()));
+            (p, schema, reported, snap)
         }
         None => {
             let made = definition_of(vm, pawn, which, death)
                 .and_then(|d| make_provider(vm, d, pawn, which, preflight));
             match made {
-                Ok((p, pre_reg)) => {
+                Ok((p, pre_reg, schema)) => {
                     let reported = p.trace.len();
-                    (p, reported, pre_reg)
+                    (p, schema, reported, pre_reg)
                 }
                 Err(e) => {
                     borrow(&service)?.held.remove(&(pawn, which));
@@ -782,6 +812,7 @@ fn with_provider<T>(
     let end = p.trace.len();
     let back = Held {
         provider: Some(p),
+        schema: Some(schema),
         reported,
     };
     let own_report = {

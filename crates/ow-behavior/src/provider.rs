@@ -40,15 +40,12 @@
 
 use std::fmt;
 
-use ow_core::{NotYet, PackageName, ParityMode};
+use ow_core::{NotYet, PackageName};
 use ow_defs::store::DefError;
 use ow_object::heap::{HeapError, ObjectSpace, Origin};
-use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
-use ow_object::layout::{ClassTable, PropKind, PropertyDecl};
-use ow_object::names::NameTable;
+use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_package::package::{Package, PackageError};
-use ow_package::props::{ArrayScope, ArrayTyper, ElementType, PropEntry, PropValue, read_tagged};
 use ow_package::tables;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
@@ -798,154 +795,28 @@ fn decode_values(vm: &Vm, out: &mut ProviderData) {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// One event entry's output variable links for load-free payload preflight.
+#[derive(Debug, Clone)]
 pub(crate) struct PayloadEvent {
     pub(crate) name: String,
     pub(crate) output_links: Vec<(i32, Vec<usize>)>,
 }
 
 /// One sequence's variable types and event output links for load-free payload preflight.
+#[derive(Debug, Clone)]
 pub(crate) struct PayloadSequence {
     pub(crate) variable_types: Vec<String>,
     pub(crate) events: Vec<PayloadEvent>,
 }
 
-#[derive(Clone, Copy)]
-enum LayoutOwner {
-    Class(ClassId),
-    Struct(StructId),
-}
-
-struct ClassLayoutTyper<'a> {
-    classes: &'a ClassTable,
-    names: &'a NameTable,
-    root_class: ClassId,
-    mode: ParityMode,
-}
-
-impl<'a> ClassLayoutTyper<'a> {
-    fn decl(&self, owner: LayoutOwner, name: &str) -> Option<&'a PropertyDecl> {
-        let n = self.names.find(name)?;
-        match owner {
-            LayoutOwner::Class(c) => self.classes.decl(self.classes.prop(c, n)?),
-            LayoutOwner::Struct(s) => self.classes.struct_layout(s)?.field(n).map(|(_, d)| d),
-        }
-    }
-}
-
-impl ArrayTyper for ClassLayoutTyper<'_> {
-    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
-        let mut owner = LayoutOwner::Class(self.root_class);
-        for name in scope.path {
-            owner = match &self.decl(owner, name)?.kind {
-                PropKind::Struct(s) => LayoutOwner::Struct(*s),
-                PropKind::Array(inner) => match inner.as_ref() {
-                    PropKind::Struct(s) => LayoutOwner::Struct(*s),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-        }
-        let PropKind::Array(inner) = &self.decl(owner, property)?.kind else {
-            return None;
-        };
-        Some(match inner.as_ref() {
-            PropKind::Int => ElementType::Int,
-            PropKind::Float => ElementType::Float,
-            PropKind::Name => ElementType::Name,
-            PropKind::Str => ElementType::Str,
-            PropKind::Object { .. } => ElementType::Object,
-            PropKind::Byte { enum_: None } => ElementType::Byte,
-            PropKind::Byte { enum_: Some(_) } if self.mode == ParityMode::Reference => {
-                ElementType::Byte
-            }
-            PropKind::Struct(s) => {
-                let path = self.classes.struct_layout(*s)?.path().as_str();
-                ElementType::Struct(path.rsplit('.').next().unwrap_or(path).to_string())
-            }
-            _ => return None,
-        })
-    }
-}
-
-fn prop_entry<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
-    entries
-        .iter()
-        .rev()
-        .find(|e| e.name.eq_ignore_ascii_case(name))
-        .map(|e| &e.value)
-}
-
-fn prop_array<'a>(
-    entries: &'a [PropEntry],
-    name: &str,
-    path: &str,
-) -> Result<Option<&'a [PropValue]>, BehaviorError> {
-    match prop_entry(entries, name) {
-        None => Ok(None),
-        Some(PropValue::Array(items)) => Ok(Some(items.as_slice())),
-        Some(PropValue::Raw(_)) => Err(NotYet::not_read(
-            format!("cold behavior provider {path}: {name} array could not be decoded read-only"),
-            crate::kernel::RECORD_PARAMETERS,
-        )
-        .into()),
-        Some(_) => Ok(None),
-    }
-}
-
-fn prop_int(v: Option<&PropValue>) -> i64 {
-    match v {
-        Some(PropValue::Int(i)) => i64::from(*i),
-        Some(PropValue::Byte(b)) => i64::from(*b),
-        Some(PropValue::Bool(b)) => i64::from(*b),
-        Some(PropValue::Float(f)) => i64::from(ow_core::num::trunc_i64_wrap_i32(f64::from(*f))),
-        _ => 0,
-    }
-}
-
-fn prop_enum(v: Option<&PropValue>, table: &[String]) -> String {
-    match v {
-        Some(PropValue::Enum(s)) => table
-            .iter()
-            .find(|n| n.eq_ignore_ascii_case(s))
-            .cloned()
-            .unwrap_or_else(|| s.clone()),
-        Some(PropValue::Byte(b)) => name_at(table, i64::from(*b)),
-        Some(PropValue::Int(i)) => name_at(table, i64::from(*i)),
-        Some(PropValue::Bool(b)) => name_at(table, i64::from(*b)),
-        None => name_at(table, 0),
-        _ => String::new(),
-    }
-}
-
-fn prop_text(v: Option<&PropValue>) -> String {
-    match v {
-        Some(PropValue::Name(s) | PropValue::Str(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-fn prop_unpack(v: Option<&PropValue>) -> (usize, usize) {
-    let raw = match v {
-        Some(PropValue::Struct { fields, .. }) => {
-            prop_int(prop_entry(fields, "ArrayIndexAndLength")) as u32
-        }
-        _ => 0,
-    };
-    ((raw >> 16) as usize, (raw & 0xFFFF) as usize)
-}
-
-/// Reads the event output variable-link schema of `definition` without loading `definition`, any behavior, or any
-/// enable condition into `vm.space` / `vm.defs`. Supports both resident providers (loaded or runtime) and unloaded
-/// definition handles (reading the export's own tag stream directly from its package).
+/// Reads the effective event output variable-link schema of `definition` without loading `definition`, any behavior,
+/// or any enable condition into `vm.space` / `vm.defs`. Uses [`ow_defs::DefStore::with_definition_preview`] so cold
+/// handles resolve class defaults, struct defaults, archetype chains, and pending overlays from the handle's exact
+/// `(PackageId, export_index)` and roll back all temporary heap/cache/write state.
 pub(crate) fn decode_payload_schema(
     vm: &mut Vm,
     definition: ObjRef,
 ) -> Result<Vec<PayloadSequence>, BehaviorError> {
-    let root_class = vm.space.heap.get(definition)?.class;
-    if vm.defs.is_failed(&vm.space, definition) {
-        // Re-returns the cached failure with zero load_transitions increments or heap writes.
-        let _ = vm.defs.load(&mut vm.space, definition)?;
-    }
+    vm.space.heap.get(definition)?;
     let path = vm
         .defs
         .handle_path(definition)
@@ -957,201 +828,91 @@ pub(crate) fn decode_payload_schema(
     let variable_types = enum_names(vm, ENUM_PACKAGE, VARIABLE_TYPE_ENUM)?;
     let link_types = enum_names(vm, ENUM_PACKAGE, LINK_TYPE_ENUM)?;
 
-    if !vm.defs.is_unloaded(&vm.space, definition) {
-        let entry = vm.space.heap.get(definition)?;
-        let short_slots = vm
-            .space
-            .classes
-            .get_layout(entry.class)
-            .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-        if short_slots {
-            return Err(NotYet::not_read(
-                format!("behavior provider {path} is not resident (short slots)"),
-                crate::kernel::RECORD_PARAMETERS,
-            )
-            .into());
-        }
-        let Some(Value::Array(items)) = property(&vm.space, definition, "BehaviorSequences")? else {
-            return Ok(Vec::new());
-        };
-        let space = &vm.space;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items.iter() {
-            let seq_vars: Vec<String> = field(space, item, "VariableData")
-                .and_then(Value::elements)
-                .unwrap_or(&[])
-                .iter()
-                .map(|v| {
-                    field(space, v, "Type")
-                        .map_or_else(String::new, |t| name_at(&variable_types, integer(t)))
-                })
-                .collect();
-            let linked: Vec<i64> = field(space, item, "ConsolidatedLinkedVariables")
-                .and_then(Value::elements)
-                .unwrap_or(&[])
-                .iter()
-                .map(integer)
-                .collect();
-            let mut all_links: Vec<(String, i32, Vec<usize>)> = Vec::new();
-            for value in field(space, item, "ConsolidatedVariableLinkData")
-                .and_then(Value::elements)
-                .unwrap_or(&[])
-            {
-                let link_type = field(space, value, "VariableLinkType")
-                    .map_or_else(String::new, |v| name_at(&link_types, integer(v)));
-                let connection = field(space, value, "ConnectionIndex").map_or(0, |v| integer(v) as i32);
-                let (first, count) = unpack(space, field(space, value, "LinkedVariables"));
-                let mut vars = Vec::new();
-                if first + count <= linked.len() {
-                    for &v in &linked[first..first + count] {
-                        if let Ok(idx) = usize::try_from(v)
-                            && idx < seq_vars.len()
-                        {
-                            vars.push(idx);
+    vm.defs
+        .with_definition_preview(&mut vm.space, definition, |space, preview| -> Result<Vec<PayloadSequence>, BehaviorError> {
+            let entry = space.heap.get(preview)?;
+            let short_slots = space
+                .classes
+                .get_layout(entry.class)
+                .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+            if short_slots {
+                return Err(NotYet::not_read(
+                    format!("behavior provider {path} is not resident (short slots)"),
+                    crate::kernel::RECORD_PARAMETERS,
+                )
+                .into());
+            }
+            let Some(Value::Array(items)) = property(space, preview, "BehaviorSequences")? else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let seq_vars: Vec<String> = field(space, item, "VariableData")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|v| {
+                        field(space, v, "Type")
+                            .map_or_else(String::new, |t| name_at(&variable_types, integer(t)))
+                    })
+                    .collect();
+                let linked: Vec<i64> = field(space, item, "ConsolidatedLinkedVariables")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(integer)
+                    .collect();
+                let mut all_links: Vec<(String, i32, Vec<usize>)> = Vec::new();
+                for value in field(space, item, "ConsolidatedVariableLinkData")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                {
+                    let link_type = field(space, value, "VariableLinkType")
+                        .map_or_else(String::new, |v| name_at(&link_types, integer(v)));
+                    let connection =
+                        field(space, value, "ConnectionIndex").map_or(0, |v| integer(v) as i32);
+                    let (first, count) = unpack(space, field(space, value, "LinkedVariables"));
+                    let mut vars = Vec::new();
+                    if first + count <= linked.len() {
+                        for &v in &linked[first..first + count] {
+                            if let Ok(idx) = usize::try_from(v)
+                                && idx < seq_vars.len()
+                            {
+                                vars.push(idx);
+                            }
                         }
                     }
+                    all_links.push((link_type, connection, vars));
                 }
-                all_links.push((link_type, connection, vars));
-            }
-            let mut events = Vec::new();
-            for event in field(space, item, "EventData2")
-                .and_then(Value::elements)
-                .unwrap_or(&[])
-            {
-                let user = field(space, event, "UserData");
-                let name = user
-                    .and_then(|u| field(space, u, "EventName"))
-                    .map(|v| text(space, v))
-                    .ok_or_else(|| data(format!("event without an EventName in {path}")))?;
-                let (first, count) = unpack(space, field(space, event, "OutputVariables"));
-                let output_links = if first + count <= all_links.len() {
-                    all_links[first..first + count]
-                        .iter()
-                        .filter(|(lt, _, _)| lt == "BVARLINK_Output")
-                        .map(|(_, conn, vars)| (*conn, vars.clone()))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                events.push(PayloadEvent { name, output_links });
-            }
-            out.push(PayloadSequence {
-                variable_types: seq_vars,
-                events,
-            });
-        }
-        return Ok(out);
-    }
-
-    // Unloaded handle: inspect the export's own tag stream read-only from its already-open package.
-    let Some((pkg_name, export_index)) = vm.defs.handle_source(definition) else {
-        return Err(NotYet::not_read(
-            format!("cold behavior provider {path} has no package export source"),
-            crate::kernel::RECORD_PARAMETERS,
-        )
-        .into());
-    };
-    let parsed_pkg = PackageName::parse(&pkg_name).map_err(|e| data(format!("{pkg_name}: {e}")))?;
-    let pkg_id = {
-        let (_, store) = vm.defs.code_mut();
-        store
-            .load(&parsed_pkg)
-            .map_err(|e| BehaviorError::from(DefError::from(e)))?
-    };
-    let pkg = vm.defs.packages().get(pkg_id);
-    let export_entry = pkg.object(export_index)?;
-    let typer = ClassLayoutTyper {
-        classes: &vm.space.classes,
-        names: &vm.space.names,
-        root_class,
-        mode: vm.parity,
-    };
-    let tagged = read_tagged(pkg, export_index, 4, &typer)
-        .map_err(|e| data(format!("cold behavior provider {path}: {e}")))?;
-    let Some(seq_values) = prop_array(&tagged.entries, "BehaviorSequences", &path)? else {
-        if export_entry.archetype != 0 && vm.parity != ParityMode::Reference {
-            return Err(NotYet::not_read(
-                format!(
-                    "cold behavior provider {path} inherits BehaviorSequences from an unloaded archetype"
-                ),
-                crate::kernel::RECORD_PARAMETERS,
-            )
-            .into());
-        }
-        return Ok(Vec::new());
-    };
-
-    let mut out = Vec::with_capacity(seq_values.len());
-    for seq_val in seq_values {
-        let PropValue::Struct { fields, .. } = seq_val else {
-            continue;
-        };
-        let seq_vars: Vec<String> = prop_array(fields, "VariableData", &path)?
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(|v| match v {
-                PropValue::Struct { fields, .. } => {
-                    Some(prop_enum(prop_entry(fields, "Type"), &variable_types))
+                let mut events = Vec::new();
+                for event in field(space, item, "EventData2")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                {
+                    let user = field(space, event, "UserData");
+                    let name = user
+                        .and_then(|u| field(space, u, "EventName"))
+                        .map(|v| text(space, v))
+                        .ok_or_else(|| data(format!("event without an EventName in {path}")))?;
+                    let (first, count) = unpack(space, field(space, event, "OutputVariables"));
+                    let output_links = if first + count <= all_links.len() {
+                        all_links[first..first + count]
+                            .iter()
+                            .filter(|(lt, _, _)| lt == "BVARLINK_Output")
+                            .map(|(_, conn, vars)| (*conn, vars.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    events.push(PayloadEvent { name, output_links });
                 }
-                _ => None,
-            })
-            .collect();
-        let linked: Vec<i64> = prop_array(fields, "ConsolidatedLinkedVariables", &path)?
-            .unwrap_or(&[])
-            .iter()
-            .map(|v| prop_int(Some(v)))
-            .collect();
-        let mut all_links: Vec<(String, i32, Vec<usize>)> = Vec::new();
-        for link_val in prop_array(fields, "ConsolidatedVariableLinkData", &path)?.unwrap_or(&[]) {
-            let PropValue::Struct { fields, .. } = link_val else {
-                continue;
-            };
-            let link_type = prop_enum(prop_entry(fields, "VariableLinkType"), &link_types);
-            let connection = prop_int(prop_entry(fields, "ConnectionIndex")) as i32;
-            let (first, count) = prop_unpack(prop_entry(fields, "LinkedVariables"));
-            let mut vars = Vec::new();
-            if first + count <= linked.len() {
-                for &v in &linked[first..first + count] {
-                    if let Ok(idx) = usize::try_from(v)
-                        && idx < seq_vars.len()
-                    {
-                        vars.push(idx);
-                    }
-                }
+                out.push(PayloadSequence {
+                    variable_types: seq_vars,
+                    events,
+                });
             }
-            all_links.push((link_type, connection, vars));
-        }
-        let mut events = Vec::new();
-        for ev_val in prop_array(fields, "EventData2", &path)?.unwrap_or(&[]) {
-            let PropValue::Struct { fields, .. } = ev_val else {
-                continue;
-            };
-            let user_fields = match prop_entry(fields, "UserData") {
-                Some(PropValue::Struct { fields, .. }) => fields.as_slice(),
-                _ => return Err(data(format!("event without an EventName in {path}"))),
-            };
-            let name = match prop_entry(user_fields, "EventName") {
-                Some(v) => prop_text(Some(v)),
-                None => return Err(data(format!("event without an EventName in {path}"))),
-            };
-            let (first, count) = prop_unpack(prop_entry(fields, "OutputVariables"));
-            let output_links = if first + count <= all_links.len() {
-                all_links[first..first + count]
-                    .iter()
-                    .filter(|(lt, _, _)| lt == "BVARLINK_Output")
-                    .map(|(_, conn, vars)| (*conn, vars.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            events.push(PayloadEvent { name, output_links });
-        }
-        out.push(PayloadSequence {
-            variable_types: seq_vars,
-            events,
-        });
-    }
-    Ok(out)
+            Ok(out)
+        })?
 }
 
 #[cfg(test)]

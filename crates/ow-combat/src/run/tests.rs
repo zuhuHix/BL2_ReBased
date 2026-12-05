@@ -890,6 +890,7 @@ fn a_raise_on_a_provider_held_outside_every_raise_fails_at_once_naming_the_hold(
             (r.pawn, Which::Class),
             Held {
                 provider: None,
+                schema: None,
                 reported: 0,
             },
         );
@@ -6993,4 +6994,631 @@ fn sol_r3_cold_unloaded_provider_preflight_is_load_free_and_leaves_vm_residency_
     vm.call(f_killed, Some(ai_cold_good), vec![handle_val, Value::Object(Some(victim))]).unwrap();
     assert!(vm.defs.is_loaded(&vm.space, cold_good_bpd), "valid cold provider must load after passing preflight");
     assert_eq!(seen.borrow().as_slice(), &[("ColdGoodBeh".to_string(), Some(victim))]);
+}
+
+/// PR #889 Sol r4 finding 1 (High): cold preflight MUST preview the effective `BehaviorSequences` property via
+/// `DefStore::with_definition_preview` (honoring archetypes AND pending overlays) without mutating VM residency:
+/// (a) a cold provider inheriting `BehaviorSequences` from an archetype refuses bad bindings before sibling A runs and
+///     accepts valid inherited bindings;
+/// (b) a cold provider whose pending overlay changes an `OnKilledPawn` variable to `BVAR_NamedKismetVariable` refuses
+///     before sibling A runs while keeping the provider unloaded and the overlay pending.
+#[test]
+fn sol_r4_cold_preflight_honors_archetype_and_pending_overlay_with_zero_residency_change() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_defs::overlay::{Overlay, OverlayKind, Patch, PatchValue};
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_package::testkit::{Export, PackageBuilder};
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let bad_seq = Seq {
+        name: "ArchBadSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_ev],
+        behaviors: vec![beh("ArchBadBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let mut good_ev = ev("OnKilledPawn", (0, 1));
+    good_ev.vars = (0, 1);
+    let good_seq = Seq {
+        name: "ArchGoodSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![good_ev.clone()],
+        behaviors: vec![beh("ArchGoodBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let sibling_seq = Seq {
+        name: "SiblingSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![good_ev.clone()],
+        behaviors: vec![beh("SiblingRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let overlaid_seq = Seq {
+        name: "OverlaidSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![good_ev],
+        behaviors: vec![beh("OverlaidBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    // Package with two child providers whose own tag streams omit `BehaviorSequences`, inheriting via archetype.
+    let child_pkg = {
+        let mut p = PackageBuilder::new_empty();
+        let gearbox = p.add_import("Core", "Package", 0, "GearboxFramework");
+        let bpd_cls = p.add_import("Core", "Class", gearbox, "BehaviorProviderDefinition");
+        let pkg_bad = p.add_import("Core", "Package", 0, "ToyArchBad");
+        let arch_bad = p.add_import("GearboxFramework", "BehaviorProviderDefinition", pkg_bad, "ToyArchBad");
+        let pkg_good = p.add_import("Core", "Package", 0, "ToyArchGood");
+        let arch_good = p.add_import("GearboxFramework", "BehaviorProviderDefinition", pkg_good, "ToyArchGood");
+        let mut empty_payload = 0i32.to_le_bytes().to_vec();
+        empty_payload.extend_from_slice(&p.none());
+        let mut child_bad = Export::new(bpd_cls, "ChildBadProv", empty_payload.clone());
+        child_bad.archetype = arch_bad;
+        p.add_export_with(child_bad);
+        let mut child_good = Export::new(bpd_cls, "ChildGoodProv", empty_payload);
+        child_good.archetype = arch_good;
+        p.add_export_with(child_good);
+        p.build()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyR4ArchPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyR4ArchAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+    d.prop("Object", ai_cls, "AIBehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyArchBad", provider_package(&Spec::new("ToyArchBad", vec![bad_seq], vec![]))),
+        ("ToyArchGood", provider_package(&Spec::new("ToyArchGood", vec![good_seq], vec![]))),
+        ("ToySibling", provider_package(&Spec::new("ToySibling", vec![sibling_seq], vec![]))),
+        ("ToyColdOverlay", provider_package(&Spec::new("ToyColdOverlay", vec![overlaid_seq], vec![]))),
+    ]);
+    files.push(("ToyArchChild.upk".into(), child_pkg));
+    files.push(("SolR4Arch.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr4-arch-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+    let pawn_id = vm.find_class("SolR4Arch.ToyR4ArchPawn").unwrap();
+    let ai_id = vm.find_class("SolR4Arch.ToyR4ArchAiDef").unwrap();
+    let unloaded = |vm: &mut Vm, pkg_name: &str, export_name: &str| -> ObjRef {
+        let pkg_id = vm
+            .defs
+            .code_mut()
+            .1
+            .load(&ow_core::PackageName::parse(pkg_name).unwrap())
+            .unwrap();
+        let export_idx = vm
+            .defs
+            .packages()
+            .get(pkg_id)
+            .find_export(export_name)
+            .unwrap()
+            .unwrap();
+        vm.defs.handle_of_ref(&mut vm.space, pkg_id, export_idx).unwrap()
+    };
+    let child_bad = unloaded(&mut vm, "ToyArchChild", "ChildBadProv");
+    let child_good = unloaded(&mut vm, "ToyArchChild", "ChildGoodProv");
+    let sibling = def(&mut vm, "ToySibling");
+    let cold_overlaid = unloaded(&mut vm, "ToyColdOverlay", "ToyColdOverlay");
+    assert!(vm.defs.is_unloaded(&vm.space, child_bad));
+    assert!(vm.defs.is_unloaded(&vm.space, child_good));
+    assert!(vm.defs.is_unloaded(&vm.space, cold_overlaid));
+
+    // Push a pending overlay changing cold_overlaid's OnKilledPawn variable type from BVAR_Object to
+    // BVAR_NamedKismetVariable while cold_overlaid remains unloaded.
+    let overlay_id = vm
+        .defs
+        .push_overlay(
+            &mut vm.space,
+            Overlay::new(
+                "sol_r4_pending",
+                OverlayKind::Test,
+                vec![Patch::new(
+                    ObjectPath::parse("ToyColdOverlay.ToyColdOverlay").unwrap(),
+                    "BehaviorSequences[0].VariableData[0].Type",
+                    PatchValue::Text("BVAR_NamedKismetVariable".into()),
+                )],
+            ),
+        )
+        .unwrap();
+    let status_before = vm.defs.overlay_status(overlay_id).unwrap().clone();
+    assert_eq!((status_before.pending, status_before.applied), (1, 0));
+    assert!(vm.defs.is_unloaded(&vm.space, cold_overlaid));
+
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ai_arch_bad = vm.space.alloc(ai_id, "AiArchBad", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_arch_bad, "BehaviorProviderDefinition", Value::Object(Some(sibling))).unwrap();
+    set(&mut vm, ai_arch_bad, "AIBehaviorProviderDefinition", Value::Object(Some(child_bad))).unwrap();
+    let ai_arch_good = vm.space.alloc(ai_id, "AiArchGood", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_arch_good, "BehaviorProviderDefinition", Value::Object(Some(child_good))).unwrap();
+    let ai_overlaid = vm.space.alloc(ai_id, "AiOverlaid", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_overlaid, "BehaviorProviderDefinition", Value::Object(Some(sibling))).unwrap();
+    set(&mut vm, ai_overlaid, "AIBehaviorProviderDefinition", Value::Object(Some(cold_overlaid))).unwrap();
+
+    let handle_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+        .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+    let f_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let seen: Rc<std::cell::RefCell<Vec<(String, Option<ObjRef>)>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_cb = Rc::clone(&seen);
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |_vm, p, id, _| {
+            let name = p.behavior(id).name.clone();
+            let live = p
+                .variables("ArchGoodSeq")
+                .first()
+                .or_else(|| p.variables("SiblingSeq").first())
+                .and_then(|v| v.live);
+            seen_cb.borrow_mut().push((name, live));
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 260).unwrap();
+    with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_sid,
+        fields: vec![Value::Int(pid)],
+    }));
+    let residency = |vm: &Vm| {
+        (
+            vm.defs.load_transitions(),
+            vm.space.heap.len(),
+            vm.space.heap.committed_writes(),
+            vm.class_code_loads(),
+            vm.rng.draws(),
+        )
+    };
+
+    // (a1) Cold provider inheriting bad OnKilledPawn binding from archetype -> refuses BEFORE sibling runs, 0 residency change.
+    let before = residency(&vm);
+    let err = vm
+        .call(f_killed, Some(ai_arch_bad), vec![handle_val.clone(), Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "cold archetype bad binding must refuse unmarked before sibling fires: {err:?}"
+    );
+    assert_eq!(residency(&vm), before, "archetype preview refusal must leave VM residency & writes unchanged");
+    assert!(vm.defs.is_unloaded(&vm.space, child_bad));
+    assert!(seen.borrow().is_empty(), "sibling must not fire when archetype-inherited cold provider fails preflight");
+
+    // (b) Cold provider with pending overlay rewriting BVAR_Object -> BVAR_NamedKismetVariable -> refuses BEFORE
+    //     sibling runs, with 0 residency change and overlay still pending.
+    let before = residency(&vm);
+    let err = vm
+        .call(f_killed, Some(ai_overlaid), vec![handle_val.clone(), Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "cold overlaid bad binding must refuse unmarked before sibling fires: {err:?}"
+    );
+    assert_eq!(residency(&vm), before, "overlay preview refusal must leave VM residency & writes unchanged");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_overlaid));
+    let status_after = vm.defs.overlay_status(overlay_id).unwrap();
+    assert_eq!((status_after.pending, status_after.applied), (1, 0), "preview must not consume pending overlay");
+    assert!(seen.borrow().is_empty(), "sibling must not fire when overlaid cold provider fails preflight");
+
+    // (a2) Cold provider inheriting valid OnKilledPawn binding from archetype -> passes preflight, loads, and executes.
+    vm.call(f_killed, Some(ai_arch_good), vec![handle_val, Value::Object(Some(victim))]).unwrap();
+    assert!(vm.defs.is_loaded(&vm.space, child_good));
+    assert_eq!(seen.borrow().as_slice(), &[("ArchGoodBeh".to_string(), Some(victim))]);
+}
+
+/// PR #889 Sol r4 finding 3 (Med): when two indexed package files share the same filename stem (`AmbiguousName` on
+/// name lookup), cold preflight MUST resolve the handle's exact recorded `(PackageId, export_index)` instead of
+/// re-looking up by stem.
+#[test]
+fn sol_r4_cold_preflight_uses_exact_package_id_when_two_indexed_files_share_stem() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::{ObjectPath, PackageName};
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let bad_seq = Seq {
+        name: "StemBadSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_ev],
+        behaviors: vec![beh("StemBadBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let mut good_ev = ev("OnKilledPawn", (0, 1));
+    good_ev.vars = (0, 1);
+    let good_seq = Seq {
+        name: "StemGoodSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![good_ev],
+        behaviors: vec![beh("StemGoodBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyStemPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyStemAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr4-stem-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub_a")).unwrap();
+    std::fs::create_dir_all(dir.join("sub_b")).unwrap();
+    let _guard = Dir(dir.clone());
+
+    for (name, bytes) in install(&[]) {
+        std::fs::write(dir.join(&name), &bytes).unwrap();
+    }
+    std::fs::write(dir.join("SolR4Stem.upk"), d.build()).unwrap();
+    let path_a = dir.join("sub_a").join("DupStem.upk");
+    let path_b = dir.join("sub_b").join("DupStem.upk");
+    std::fs::write(&path_a, provider_package(&Spec::new("DupBadProv", vec![bad_seq], vec![]))).unwrap();
+    std::fs::write(&path_b, provider_package(&Spec::new("DupGoodProv", vec![good_seq], vec![]))).unwrap();
+
+    let defs = DefStore::open(dir, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+
+    // Confirm looking up "DupStem" by stem is indeed ambiguous.
+    assert!(
+        vm.defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("DupStem").unwrap())
+            .is_err(),
+        "DupStem must be ambiguous by stem across sub_a and sub_b"
+    );
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+    let pkg_a = vm.defs.code_mut().1.load_path(&path_a).unwrap();
+    let idx_a = vm.defs.packages().get(pkg_a).find_export("DupBadProv").unwrap().unwrap();
+    let bad_bpd = vm.defs.handle_of_ref(&mut vm.space, pkg_a, idx_a).unwrap();
+
+    let pkg_b = vm.defs.code_mut().1.load_path(&path_b).unwrap();
+    let idx_b = vm.defs.packages().get(pkg_b).find_export("DupGoodProv").unwrap().unwrap();
+    let good_bpd = vm.defs.handle_of_ref(&mut vm.space, pkg_b, idx_b).unwrap();
+
+    assert!(vm.defs.is_unloaded(&vm.space, bad_bpd));
+    assert!(vm.defs.is_unloaded(&vm.space, good_bpd));
+
+    let pawn_id = vm.find_class("SolR4Stem.ToyStemPawn").unwrap();
+    let ai_id = vm.find_class("SolR4Stem.ToyStemAiDef").unwrap();
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ai_bad = vm.space.alloc(ai_id, "AiStemBad", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_bad, "BehaviorProviderDefinition", Value::Object(Some(bad_bpd))).unwrap();
+    let ai_good = vm.space.alloc(ai_id, "AiStemGood", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_good, "BehaviorProviderDefinition", Value::Object(Some(good_bpd))).unwrap();
+
+    let handle_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+        .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+    let f_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let seen: Rc<std::cell::RefCell<Vec<(String, Option<ObjRef>)>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_cb = Rc::clone(&seen);
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |_vm, p, id, _| {
+            let name = p.behavior(id).name.clone();
+            let live = p.variables("StemGoodSeq").first().and_then(|v| v.live);
+            seen_cb.borrow_mut().push((name, live));
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 270).unwrap();
+    with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_sid,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    let before = (vm.defs.load_transitions(), vm.space.heap.len(), vm.space.heap.committed_writes());
+    let err = vm
+        .call(f_killed, Some(ai_bad), vec![handle_val.clone(), Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "duplicate-stem cold bad provider must refuse with NotYet (not AmbiguousName): {err:?}"
+    );
+    assert_eq!(
+        (vm.defs.load_transitions(), vm.space.heap.len(), vm.space.heap.committed_writes()),
+        before,
+        "duplicate-stem preflight refusal must leave VM residency & writes unchanged"
+    );
+    assert!(vm.defs.is_unloaded(&vm.space, bad_bpd));
+
+    vm.call(f_killed, Some(ai_good), vec![handle_val, Value::Object(Some(victim))]).unwrap();
+    assert!(vm.defs.is_loaded(&vm.space, good_bpd));
+    assert_eq!(seen.borrow().as_slice(), &[("StemGoodBeh".to_string(), Some(victim))]);
+}
+
+/// PR #889 Sol r4 finding 2 (Med): when a resident definition is edited on the heap AFTER `Provider::new`, a
+/// re-entrant multi-provider raise while provider A is lent out alongside idle sibling B MUST check A's cached
+/// immutable `Held.schema` (not the edited heap definition) and refuse BEFORE B fires.
+#[test]
+fn sol_r4_lent_out_preflight_checks_cached_provider_schema_after_heap_definition_edit() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut bad_kill_ev = ev("OnKilledPawn", (1, 1));
+    bad_kill_ev.vars = (0, 1);
+    let seq_a = Seq {
+        name: "EditedASeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnRevivedPlayerMaster", (0, 1)), bad_kill_ev],
+        behaviors: vec![
+            beh("EditAndRaiseKill", "Behavior_ToySame", (0, 0)),
+            beh("NeverRunsA", "Behavior_ToySame", (0, 0)),
+        ],
+        links: vec![(0, 0, 0.0), (1, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let mut ok_kill_ev = ev("OnKilledPawn", (0, 1));
+    ok_kill_ev.vars = (0, 1);
+    let seq_b = Seq {
+        name: "IdleBSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ok_kill_ev],
+        behaviors: vec![beh("SiblingBRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyEditSchemaPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyEditSchemaAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+    d.prop("Object", ai_cls, "AIBehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyEditA", provider_package(&Spec::new("ToyEditA", vec![seq_a], vec![]))),
+        ("ToyIdleB", provider_package(&Spec::new("ToyIdleB", vec![seq_b], vec![]))),
+    ]);
+    files.push(("SolR4EditSchema.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr4-edit-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+    let pawn_id = vm.find_class("SolR4EditSchema.ToyEditSchemaPawn").unwrap();
+    let ai_id = vm.find_class("SolR4EditSchema.ToyEditSchemaAiDef").unwrap();
+    let prov_a = def(&mut vm, "ToyEditA");
+    let prov_b = def(&mut vm, "ToyIdleB");
+
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ai_def_ba = vm.space.alloc(ai_id, "AiDef_BA", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_def_ba, "BehaviorProviderDefinition", Value::Object(Some(prov_b))).unwrap();
+    set(&mut vm, ai_def_ba, "AIBehaviorProviderDefinition", Value::Object(Some(prov_a))).unwrap();
+
+    let handle_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+        .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+    let f_revive = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_REVIVED_PLAYER_MASTER).unwrap(),
+                "WillowAIDefinition.OnRevivedPlayerMaster(out BehaviorConsumerHandle)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle.clone()]),
+        )
+        .unwrap();
+    let f_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 280).unwrap();
+    with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_sid,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    let b_fires: Rc<std::cell::Cell<usize>> = Rc::new(std::cell::Cell::new(0));
+    let inner_err: Rc<std::cell::RefCell<Option<VmError>>> = Rc::new(std::cell::RefCell::new(None));
+    let b_fires_cb = Rc::clone(&b_fires);
+    let inner_err_cb = Rc::clone(&inner_err);
+    let handle_cb = handle_val.clone();
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |vm, p, id, _| {
+            let name = p.behavior(id).name.as_str();
+            if name == "SiblingBRuns" {
+                b_fires_cb.set(b_fires_cb.get() + 1);
+            } else if name == "EditAndRaiseKill" {
+                // Edit prov_a's heap BehaviorSequences to empty while prov_a is lent out; re-reading the heap object
+                // would wrongly pass preflight and fire sibling B before failing in drain() against A's cached schema.
+                set(vm, prov_a, "BehaviorSequences", Value::Array(Rc::new(Vec::new())))
+                    .map_err(ow_behavior::provider::BehaviorError::Vm)?;
+                let r = vm.call(f_killed, Some(ai_def_ba), vec![handle_cb.clone(), Value::Object(Some(victim))]);
+                *inner_err_cb.borrow_mut() = r.err();
+            }
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    vm.call(f_revive, Some(ai_def_ba), vec![handle_val]).unwrap();
+    assert_eq!(b_fires.get(), 0, "idle sibling B must NOT fire when lent-out provider A's cached schema fails preflight");
+    assert!(
+        matches!(inner_err.borrow().as_ref(), Some(VmError::NotYet(n)) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "lent-out preflight must check cached Held.schema and refuse before B runs: {:?}",
+        inner_err.borrow()
+    );
 }

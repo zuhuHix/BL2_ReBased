@@ -169,34 +169,51 @@ fn payload_binding(element: &str, variable: &str) -> Result<bool, NotYet> {
     }
 }
 
+/// Immutable event output variable-link schema of a behavior provider, used for write-free, load-free payload
+/// preflight both on cold definitions and while a cached [`Provider`] is lent out on the stack.
+#[derive(Debug, Clone)]
+pub struct PayloadSchema {
+    sequences: Vec<provider::PayloadSequence>,
+}
+
+impl PayloadSchema {
+    /// Checks every sequence event entry matching `event` against `payload` through [`payload_binding`].
+    pub fn check_payload(&self, event: &str, payload: &[PayloadElement]) -> Result<(), BehaviorError> {
+        for sequence in &self.sequences {
+            for entry in &sequence.events {
+                if !entry.name.eq_ignore_ascii_case(event) {
+                    continue;
+                }
+                for (connection, vars) in &entry.output_links {
+                    let Some(element) = usize::try_from(*connection).ok().and_then(|c| payload.get(c)) else {
+                        continue;
+                    };
+                    for &v in vars {
+                        payload_binding(&element.var_type, &sequence.variable_types[v])
+                            .map_err(|n| BehaviorError::Vm(n.into()))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Write-free, load-free payload preflight directly against a `BehaviorProviderDefinition` /
-/// `AIBehaviorProviderDefinition` handle (resident or unloaded): checks every sequence event entry matching `event`
-/// against `payload` through [`payload_binding`] without calling [`Provider::new`], loading `definition`, behaviors,
-/// or enable conditions, or mutating VM residency.
+/// `AIBehaviorProviderDefinition` handle (resident or unloaded): previews the effective `BehaviorSequences`
+/// (including class defaults, struct defaults, archetypes, and pending overlays) and checks every sequence event entry
+/// matching `event` against `payload` through [`payload_binding`] without calling [`Provider::new`] or mutating VM
+/// residency.
 pub fn check_payload_definition(
     vm: &mut Vm,
     definition: ObjRef,
     event: &str,
     payload: &[PayloadElement],
 ) -> Result<(), BehaviorError> {
-    let sequences = provider::decode_payload_schema(vm, definition)?;
-    for sequence in &sequences {
-        for entry in &sequence.events {
-            if !entry.name.eq_ignore_ascii_case(event) {
-                continue;
-            }
-            for (connection, vars) in &entry.output_links {
-                let Some(element) = usize::try_from(*connection).ok().and_then(|c| payload.get(c)) else {
-                    continue;
-                };
-                for &v in vars {
-                    payload_binding(&element.var_type, &sequence.variable_types[v])
-                        .map_err(|n| BehaviorError::Vm(n.into()))?;
-                }
-            }
-        }
-    }
-    Ok(())
+    let schema = PayloadSchema {
+        sequences: provider::decode_payload_schema(vm, definition)?,
+    };
+    schema.check_payload(event, payload)
 }
 
 /// Behaviors one thread runs per call before it waits for the next tick (A2).
@@ -393,6 +410,34 @@ pub struct ProviderStateSnapshot {
 }
 
 impl Provider {
+    /// Extracts this provider's immutable payload schema (sequence variable types and event output variable links)
+    /// so callers can preflight re-entrant events against the cached provider's own decoded schema even while the
+    /// `Provider` is lent out.
+    pub fn payload_schema(&self) -> PayloadSchema {
+        let sequences = self
+            .data
+            .sequences
+            .iter()
+            .map(|seq| provider::PayloadSequence {
+                variable_types: seq.variables.iter().map(|v| v.var_type.clone()).collect(),
+                events: seq
+                    .events
+                    .iter()
+                    .map(|e| provider::PayloadEvent {
+                        name: e.name.clone(),
+                        output_links: e
+                            .variables
+                            .iter()
+                            .filter(|l| l.link_type == "BVARLINK_Output")
+                            .map(|l| (l.connection, l.variables.clone()))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        PayloadSchema { sequences }
+    }
+
     /// Captures a snapshot of mutable provider event/variable/queue state for partial-write detection.
     pub fn state_snapshot(&self) -> ProviderStateSnapshot {
         ProviderStateSnapshot {
