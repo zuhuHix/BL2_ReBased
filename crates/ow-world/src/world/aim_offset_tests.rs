@@ -399,8 +399,12 @@ fn a_lazy_template_is_not_read() {
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
     x.vm.space.names.intern("Unarmed");
     let e = x.refusal(|x| x.by_name(copy, "Unarmed"));
-    assert_eq!((e.missing, &*e.what), (Missing::NotRead, TEMPLATE_NOT_LOADED));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, TEMPLATE_NOT_LOADED));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "nothing loaded");
+    // Unloaded receiver node -> NotPorted(NODE_NOT_LOADED).
+    let e = x.refusal(|x| x.by_name(lazy, "Unarmed"));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, NODE_NOT_LOADED));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "still unloaded");
 }
 
 /// Test 7: malformed declarations (`CurrentProfileIndex` not an int, `Profiles` not an array, `SkelComponent` not an
@@ -440,7 +444,7 @@ fn malformed_declarations_are_script_errors() {
     let lazy = x.vm.space.alloc_stand_in(comp_class, "LazyComp", Origin::Resource { package: 0, index: 1 }).unwrap();
     x.set(n, "SkelComponent", Value::Object(Some(lazy)));
     let e = x.refusal(|x| x.by_index(n, 1));
-    assert_eq!((e.missing, &*e.what), (Missing::NotRead, COMPONENT_NOT_LOADED));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, COMPONENT_NOT_LOADED));
     x.nothing(|x| x.by_index(n, 0));
 }
 

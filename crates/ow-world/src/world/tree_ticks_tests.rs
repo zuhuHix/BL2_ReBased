@@ -17,7 +17,7 @@ use ow_object::heap::ObjectSpace;
 use ow_object::ids::{NameId, ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_package::testkit::ints;
-use ow_package::testkit::reflect::toy_array_of;
+use ow_package::testkit::reflect::{toy_array_of, toy_struct};
 use ow_package::testkit::script::{FunctionSpec, ScriptToy};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
@@ -26,13 +26,16 @@ use super::*;
 use crate::world::bone_transform::{UPDATE_ANIMATIONS, register};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const IMPORTS: [&str; 8] = [
+const IMPORTS: [&str; 11] = [
     "Class",
     "Function",
+    "ScriptStruct",
     "ObjectProperty",
     "ArrayProperty",
+    "StructProperty",
     "NameProperty",
     "IntProperty",
+    "FloatProperty",
     "BoolProperty",
     "ByteProperty",
 ];
@@ -63,7 +66,19 @@ fn engine() -> Vec<u8> {
     t.prop("Int", sequence, "AnimLinkupIndex", 0, 0);
     t.prop("Bool", sequence, "bIsIssuingNotifies", 0, 0);
     t.prop("Bool", sequence, "bReverseAnimSeqSearchOrder", 0, 0);
+    let blend_base = t.class("AnimNodeSequenceBlendBase", sequence);
+    let anim_info = toy_struct(&mut t, blend_base, "AnimInfo", None);
+    t.prop("Name", anim_info, "AnimSeqName", 0, 0);
+    t.prop("Object", anim_info, "AnimSeq", 0, object);
+    t.prop("Int", anim_info, "AnimLinkupIndex", 0, 0);
+    let blend_info = toy_struct(&mut t, blend_base, "AnimBlendInfo", None);
+    t.prop("Name", blend_info, "AnimName", 0, 0);
+    t.prop("Struct", blend_info, "AnimInfo", 0, anim_info);
+    t.prop("Float", blend_info, "Weight", 0, 0);
+    toy_array_of(&mut t, blend_base, "Anims", "Struct", blend_info);
+    t.class("AnimNodeSequenceBlendByAim", blend_base);
     t.class("ToyUnknownNode", node);
+    t.class("ToyNonAnimNode", object);
     let bad_tree = t.class("ToyBoolTagTree", object);
     t.prop("Bool", bad_tree, "NodeInitTag", 0, 0);
     t.class("SkeletalMesh", object);
@@ -77,8 +92,13 @@ fn engine() -> Vec<u8> {
     t.function(component, "UpdateAnimations", &[], None, &[], &spec, |_| None);
     let set = t.class("AnimSet", object);
     toy_array_of(&mut t, set, "Sequences", "Object", object);
+    let meta_base = t.class("AnimMetaData", object);
+    let meta_skel = t.class("AnimMetaData_SkelControl", meta_base);
+    toy_array_of(&mut t, meta_skel, "SkelControlNameList", "Name", 0);
+    t.class("AnimMetaData_SkelControlKeyFrame", meta_skel);
     let anim = t.class("AnimSequence", object);
     t.prop("Name", anim, "SequenceName", 0, 0);
+    toy_array_of(&mut t, anim, "MetaData", "Object", meta_base);
     // Lazy exports behind a holder: a sequence node (a tick entry) and an anim set.
     let holder = t.class("ToyHolder", object);
     t.prop("Object", holder, "Node", 0, object);
@@ -138,11 +158,17 @@ fn fx_in(mode: ParityMode) -> Fx {
         "Engine.AnimNodeBlendList",
         "Engine.AnimTree",
         "Engine.AnimNodeSequence",
+        "Engine.AnimNodeSequenceBlendBase",
+        "Engine.AnimNodeSequenceBlendByAim",
         "Engine.ToyUnknownNode",
+        "Engine.ToyNonAnimNode",
         "Engine.ToyBoolTagTree",
         "Engine.SkeletalMesh",
         COMPONENT,
         "Engine.AnimSet",
+        "Engine.AnimMetaData",
+        "Engine.AnimMetaData_SkelControl",
+        "Engine.AnimMetaData_SkelControlKeyFrame",
         "Engine.AnimSequence",
         "WillowGame.WillowAnimNodeFeatherBlend",
         "WillowGame.WillowAnimNodeSequence",
@@ -270,12 +296,12 @@ impl Fx {
     }
 }
 
-/// A `NotRead` with `what`, nothing moved.
+/// A `NotPorted` with `what`, nothing moved.
 fn refused(x: &mut Fx, c: ObjRef, what: &str) {
     let before = x.marks();
     match x.update(c) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
             assert!(n.what == what || (what == NOT_LOADED && n.what.starts_with(NOT_LOADED)), "{n}");
         }
         other => panic!("{other:?}"),
@@ -358,15 +384,51 @@ fn issuing_notifies_skips_the_reset_only_under_a_name() {
     assert_eq!(x.get(m, "CachedNumDesiredBones"), Value::Byte(0));
 }
 
-/// Test 5: a set sequence with the reset to run: the meta-data `NotRead`, nothing written.
+/// §2.3: a set sequence with empty `MetaData`, base `AnimMetaData`, or `AnimMetaData_SkelControl` with no
+/// `SkelComponent` / empty control list resets cleanly; active `AnimMetaData_SkelControl` / `KeyFrame` refuses
+/// `NotPorted(SEQUENCE_CHANGES)` write-free.
 #[test]
 fn a_set_sequence_is_the_meta_data_refusal() {
+    // 1. Empty MetaData -> reset runs cleanly.
     let mut x = fx();
     let n = x.sequence("Engine.AnimNodeSequence", "ToyRun");
     let anim = x.obj("Engine.AnimSequence");
     x.set(n, "AnimSeq", Value::Object(Some(anim)));
     let c = x.component(&[n]);
-    refused(&mut x, c, SEQUENCE_CHANGES);
+    x.update(c).unwrap();
+    assert_eq!(x.get(n, "AnimSeq"), Value::Object(None));
+    assert_eq!(x.get(n, "AnimLinkupIndex"), Value::Int(-1));
+    assert_eq!(x.text(&x.get(n, "AnimSeqName")), "ToyRun");
+
+    // 2. Base AnimMetaData and inactive AnimMetaData_SkelControl (no SkelComponent or only None names) -> no-op.
+    let mut x = fx();
+    let n = x.sequence("Engine.AnimNodeSequence", "ToyRun");
+    let anim = x.obj("Engine.AnimSequence");
+    let base_meta = x.obj("Engine.AnimMetaData");
+    let skel_meta = x.obj("Engine.AnimMetaData_SkelControl");
+    let ctrl_name = x.name("Ctrl_Spine");
+    x.set(skel_meta, "SkelControlNameList", Value::array(vec![ctrl_name.clone()]));
+    x.set(anim, "MetaData", Fx::list(&[base_meta, skel_meta]));
+    x.set(n, "AnimSeq", Value::Object(Some(anim)));
+    // node.SkelComponent is None -> no-op!
+    let c = x.component(&[n]);
+    x.update(c).unwrap();
+    assert_eq!(x.get(n, "AnimSeq"), Value::Object(None));
+
+    // 3. Active AnimMetaData_SkelControl / KeyFrame with SkelComponent != None and non-None name -> NotPorted.
+    for meta_cls in ["Engine.AnimMetaData_SkelControl", "Engine.AnimMetaData_SkelControlKeyFrame"] {
+        let mut x = fx();
+        let n = x.sequence("Engine.AnimNodeSequence", "ToyRun");
+        let anim = x.obj("Engine.AnimSequence");
+        let meta = x.obj(meta_cls);
+        let ctrl_name = x.name("Ctrl_Spine");
+        x.set(meta, "SkelControlNameList", Value::array(vec![ctrl_name]));
+        x.set(anim, "MetaData", Fx::list(&[meta]));
+        x.set(n, "AnimSeq", Value::Object(Some(anim)));
+        let c = x.component(&[n]);
+        x.set(n, "SkelComponent", Value::Object(Some(c)));
+        refused(&mut x, c, SEQUENCE_CHANGES);
+    }
 }
 
 /// Test 6: the additive override with no `SkelComponent`: flag clear keeps its name and interns nothing; flag set
@@ -453,13 +515,20 @@ fn the_lookup_and_its_refusals() {
     }
 }
 
-/// Test 8: an unknown node class: its `NotRead`, nothing written.
+/// §2.2: any `Engine.AnimNode` subclass outside the sequence family (including `ToyUnknownNode`) is an empty no-op;
+/// a non-`AnimNode` tick-list entry (`ToyNonAnimNode`) refuses with `NotPorted`.
 #[test]
 fn an_unknown_node_class_is_not_read() {
     let mut x = fx();
     let n = x.obj("Engine.ToyUnknownNode");
     let c = x.component(&[n]);
-    refused(&mut x, c, &per_node_step("Engine.ToyUnknownNode"));
+    x.update(c).unwrap();
+    assert_eq!(x.get(c, "InitTag"), Value::Int(8));
+
+    let mut x = fx();
+    let bad = x.obj("Engine.ToyNonAnimNode");
+    let c = x.component(&[bad]);
+    refused(&mut x, c, &per_node_step("Engine.ToyNonAnimNode"));
 }
 
 /// Test 9: a lazy tick-list entry: the not-loaded `NotRead`.
@@ -496,16 +565,29 @@ fn reference_is_unchanged() {
     assert!(!x.vm.has_native(UPDATE_ANIMATIONS));
 }
 
-/// Review of #751, LOW 3: the auto-name flag while the guard holds (issuing notifies under a name) is
-/// `AUTO_NAME_ISSUING`, nothing written; a flag-clear additive node under the guard keeps its sequence and link-up but
-/// still re-sets its additive sequence, and still looks its name up.
+/// §2.1: the auto-name flag while the notify guard holds (`bIsIssuingNotifies` && `AnimSeqName != None`) formats
+/// `"Add_" + kept_name` (not `"Add_None"`), writes it to `AddAnimSeqName`, and looks it up in `AnimSets`.
 #[test]
 fn the_additive_override_under_the_guard() {
+    // Auto-name flag set under the guard: writes "Add_ToyIdle" (from kept AnimSeqName), preserves AnimLinkupIndex.
     let mut x = fx();
     let n = x.additive(true, None);
     x.set(n, "bIsIssuingNotifies", Value::Bool(true));
     let c = x.component(&[n]);
-    refused(&mut x, c, AUTO_NAME_ISSUING);
+    x.update(c).unwrap();
+    assert_eq!(x.get(n, "AnimLinkupIndex"), Value::Int(5), "no reset under the guard");
+    assert_eq!(x.text(&x.get(n, "AnimSeqName")), "ToyIdle");
+    assert_eq!(x.text(&x.get(n, "AddAnimSeqName")), "Add_ToyIdle", "auto-name built from kept AnimSeqName");
+    assert_eq!(x.get(n, "AddAnimSeq"), Value::Object(None));
+    assert_eq!(x.get(n, "AddAnimLinkupIndex"), Value::Int(-1));
+    // And when AnimSets contains "Add_ToyIdle", lookup matches -> NotPorted(LINKUP).
+    let mut x = fx();
+    let n = x.additive(true, None);
+    x.set(n, "bIsIssuingNotifies", Value::Bool(true));
+    let c = x.component(&[n]);
+    let set = x.anim_set(&["Add_ToyIdle"]);
+    x.link(n, c, &[set]);
+    refused(&mut x, c, LINKUP);
     // Flag clear, under the guard, no SkelComponent: the re-set, no reset of the plain step.
     let mut x = fx();
     let n = x.additive(false, Some("ToyAdd"));
@@ -526,6 +608,76 @@ fn the_additive_override_under_the_guard() {
     let set = x.anim_set(&["ToyAdd"]);
     x.link(n, c, &[set]);
     refused(&mut x, c, LINKUP);
+}
+
+/// §2.2: `AnimNodeSequenceBlendBase` and `AnimNodeSequenceBlendByAim` run the sequence reset plus clearing each
+/// `Anims[i].AnimInfo` (`AnimSeqName = None`, `AnimSeq = None`, `AnimLinkupIndex = -1`) while preserving `AnimName`.
+#[test]
+fn sequence_blend_base_and_blend_by_aim_clear_anims_info_preserving_name() {
+    for cls in ["Engine.AnimNodeSequenceBlendBase", "Engine.AnimNodeSequenceBlendByAim"] {
+        let mut x = fx();
+        let n = x.sequence(cls, "BaseIdle");
+        let seq = x.obj("Engine.AnimSequence");
+        let blend_ty = x
+            .vm
+            .space
+            .classes
+            .struct_by_path("Engine.AnimNodeSequenceBlendBase.AnimBlendInfo")
+            .unwrap();
+        let info_ty = x
+            .vm
+            .space
+            .classes
+            .struct_by_path("Engine.AnimNodeSequenceBlendBase.AnimInfo")
+            .unwrap();
+        let mut info = x.vm.space.classes.struct_defaults(info_ty).unwrap();
+        let aim_seq_name = x.name("Aim_Up");
+        {
+            let il = x.vm.space.classes.struct_layout(info_ty).unwrap();
+            let idx = |name: &str| il.field(x.vm.space.names.find(name).unwrap()).unwrap().0 as usize;
+            let f = &mut info.struct_mut().unwrap().fields;
+            f[idx("AnimSeqName")] = aim_seq_name;
+            f[idx("AnimSeq")] = Value::Object(Some(seq));
+            f[idx("AnimLinkupIndex")] = Value::Int(4);
+        }
+        let mut blend = x.vm.space.classes.struct_defaults(blend_ty).unwrap();
+        let kept_anim_name = x.name("AimSlot0");
+        {
+            let bl = x.vm.space.classes.struct_layout(blend_ty).unwrap();
+            let idx = |name: &str| bl.field(x.vm.space.names.find(name).unwrap()).unwrap().0 as usize;
+            let f = &mut blend.struct_mut().unwrap().fields;
+            f[idx("AnimName")] = kept_anim_name.clone();
+            f[idx("AnimInfo")] = info;
+            f[idx("Weight")] = Value::Float(0.75);
+        }
+        x.set(n, "Anims", Value::array(vec![blend]));
+
+        let c = x.component(&[n]);
+        x.update(c).unwrap();
+        assert_eq!(x.text(&x.get(n, "AnimSeqName")), "BaseIdle");
+        assert_eq!(x.get(n, "AnimLinkupIndex"), Value::Int(-1));
+        assert_eq!(x.get(n, "CachedNumDesiredBones"), Value::Byte(0));
+        let Value::Array(anims) = x.get(n, "Anims") else { panic!() };
+        assert_eq!(anims.len(), 1);
+        assert_eq!(ow_attr::eval::field(&x.vm.space, &anims[0], "AnimName").unwrap(), &kept_anim_name, "AnimName preserved");
+        assert_eq!(ow_attr::eval::field(&x.vm.space, &anims[0], "Weight").unwrap(), &Value::Float(0.75), "Weight preserved");
+        let cleared_info = ow_attr::eval::field(&x.vm.space, &anims[0], "AnimInfo").unwrap();
+        assert_eq!(
+            ow_attr::eval::field(&x.vm.space, cleared_info, "AnimSeqName").unwrap(),
+            &Value::Name(NameId::NONE),
+            "AnimInfo.AnimSeqName cleared"
+        );
+        assert_eq!(
+            ow_attr::eval::field(&x.vm.space, cleared_info, "AnimSeq").unwrap(),
+            &Value::Object(None),
+            "AnimInfo.AnimSeq cleared"
+        );
+        assert_eq!(
+            ow_attr::eval::field(&x.vm.space, cleared_info, "AnimLinkupIndex").unwrap(),
+            &Value::Int(-1),
+            "AnimInfo.AnimLinkupIndex reset to -1"
+        );
+    }
 }
 
 /// Review r1 of #758: this module keeps its own residency test. A tick node with some but not all of its slots is

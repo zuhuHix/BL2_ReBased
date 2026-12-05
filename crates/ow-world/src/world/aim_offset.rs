@@ -86,6 +86,8 @@ pub const REBUILD: &str = "AnimNodeAimOffset: the required-bones rebuild's sort 
 pub const PAST_A_BYTE: &str = "AnimNodeAimOffset: a required-bones rebuild past a byte";
 /// The rebuild's record.
 pub const RECORD_REBUILD: &str = "docs/verification/NATIVE_AIMOFFSET_REBUILD.md";
+/// The follow-up gaps record closing all 7 `NotRead` stops (decision `2026-12-05-81`).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md";
 /// The table's "none" entry.
 pub const LUT_NONE: u8 = 255;
 const AIM_OFFSET: &str = "Engine.AnimNodeAimOffset";
@@ -109,7 +111,7 @@ fn field<'a>(
     let class = vm.space.heap.get(o)?.class;
     let path = || crate::world::pawn_meshes::handle_path(vm, o);
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{}'s class declares no {name}", path())))?;
-    if !vm.space.classes.decl(p).is_some_and(|d| ok(&d.kind)) {
+    if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && ok(&d.kind)) {
         return Err(script(format!("{}'s class declares {name} as something other than {kind}", path())));
     }
     Ok((p, vm.space.read(o, PropAddr::scalar(p))?))
@@ -174,7 +176,7 @@ fn component_bones(vm: &Vm, owner: ObjRef, profiles: &Profiles, index: usize) ->
         .find("AimComponents")
         .and_then(|k| layout.field(k))
         .ok_or_else(|| script("a profile has no AimComponents".to_string()))?;
-    if !is_struct_array(&decl.kind) {
+    if decl.array_dim != 1 || !is_struct_array(&decl.kind) {
         return Err(script("AimComponents is declared as something other than an array of a struct".to_string()));
     }
     let components = s.fields.get(at as usize).and_then(Value::elements).ok_or_else(|| script("AimComponents holds no array".to_string()))?;
@@ -184,7 +186,7 @@ fn component_bones(vm: &Vm, owner: ObjRef, profiles: &Profiles, index: usize) ->
         let cs = c.as_struct().ok_or_else(|| script(format!("an aim component is a {}, not a struct", c.kind_name())))?;
         let cl = vm.space.classes.struct_layout(cs.ty).ok_or_else(|| script("an aim component with no layout".to_string()))?;
         let (bi, bd) = key.and_then(|k| cl.field(k)).ok_or_else(|| script("an aim component has no BoneName".to_string()))?;
-        if !matches!(bd.kind, PropKind::Name) {
+        if bd.array_dim != 1 || !matches!(bd.kind, PropKind::Name) {
             return Err(script("an aim component's BoneName is not declared as a name".to_string()));
         }
         match cs.fields.get(bi as usize) {
@@ -195,19 +197,15 @@ fn component_bones(vm: &Vm, owner: ObjRef, profiles: &Profiles, index: usize) ->
     Ok(out)
 }
 
-/// The rebuild's two lists (steps 5.2 to 5.6), on `mesh`'s skeleton, for `bones` in component order.
+/// The rebuild's two lists (`NATIVE_AIMOFFSET_REBUILD.md` + `NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1,
+/// UNVERIFIED): allocates `AimCpntIndexLUT` to full `RefSkeleton.Num()`, truncates bone and component indices modulo
+/// 256 (low 8 bits), sorts `RequiredBones` ascending, and runs `EnsureParentsPresent` over byte indices.
 fn rebuild_lists(vm: &Vm, mesh: ObjRef, bones: impl FnOnce() -> Result<Vec<Bone>, VmError>) -> Result<(Vec<u8>, Vec<u8>), VmError> {
     let skeleton = crate::world::skeletal::reference_skeleton(vm, mesh)?;
     let count = skeleton.len();
-    if count > 256 {
-        return Err(NotYet::not_read(PAST_A_BYTE, RECORD_REBUILD).into());
-    }
     let bones = bones()?;
-    if bones.len() > 255 {
-        return Err(NotYet::not_read(PAST_A_BYTE, RECORD_REBUILD).into());
-    }
     let mut lut = vec![LUT_NONE; count];
-    let mut required: Vec<usize> = Vec::new();
+    let mut required: Vec<u8> = Vec::new();
     for (i, bone) in bones.iter().enumerate() {
         let found = match bone {
             Bone::Id(id) if *id == NameId::NONE => None,
@@ -216,18 +214,41 @@ fn rebuild_lists(vm: &Vm, mesh: ObjRef, bones: impl FnOnce() -> Result<Vec<Bone>
             Bone::Text(t) => skeleton.bone_index(t),
         };
         if let Some(b) = found {
-            required.push(b);
-            lut[b] = u8::try_from(i).map_err(|_| NotYet::not_read(PAST_A_BYTE, RECORD_REBUILD))?;
+            required.push((b & 0xFF) as u8);
+            lut[b] = (i & 0xFF) as u8;
         }
     }
     required.sort_unstable();
     let parents: Vec<Option<usize>> = skeleton.bones.iter().map(|b| b.parent).collect();
-    let required = with_parents(&required, &parents);
-    let bytes = required
-        .into_iter()
-        .map(|b| u8::try_from(b).map_err(|_| VmError::from(NotYet::not_read(PAST_A_BYTE, RECORD_REBUILD))))
-        .collect::<Result<Vec<u8>, VmError>>()?;
+    let bytes = with_parents_bytes(&required, &parents)?;
     Ok((bytes, lut))
+}
+
+/// `EnsureParentsPresent` over byte bone indices (`NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1, UNVERIFIED):
+/// skips `b == 0` or `b >= parents.len()`, truncates parent indices to low 8 bits, and guards against pathological
+/// cycles with `NotPorted`.
+fn with_parents_bytes(list: &[u8], parents: &[Option<usize>]) -> Result<Vec<u8>, VmError> {
+    let mut out = list.to_vec();
+    let mut k = 0;
+    let mut insertions = 0usize;
+    while k < out.len() {
+        let b = usize::from(out[k]);
+        if b != 0
+            && let Some(Some(parent)) = parents.get(b)
+        {
+            let parent_byte = (*parent & 0xFF) as u8;
+            if !out.contains(&parent_byte) {
+                if insertions >= 256 {
+                    return Err(NotYet::not_ported(PAST_A_BYTE, RECORD_GAPS).into());
+                }
+                out.insert(k, parent_byte);
+                insertions += 1;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    Ok(out)
 }
 
 /// The parent pass (step 5.6) over `list`, with `parents[b]` each bone's parent (`None` for a root).
@@ -295,7 +316,7 @@ type Writes = (i32, Vec<u8>, Vec<u8>);
 /// The preflight (module documentation, steps 1 to 5): the writes to make, `None` for nothing.
 fn plan(vm: &Vm, node: ObjRef, ask: Ask) -> Result<Option<Writes>, VmError> {
     if !resident(vm, node)? {
-        return Err(NotYet::not_read(NODE_NOT_LOADED, RECORD).into());
+        return Err(NotYet::not_ported(NODE_NOT_LOADED, RECORD_GAPS).into());
     }
     let class = vm.space.heap.get(node)?.class;
     let is_node = vm.space.classes.by_path(AIM_OFFSET).is_some_and(|a| vm.space.classes.is_child_of(class, a));
@@ -314,7 +335,7 @@ fn plan(vm: &Vm, node: ObjRef, ask: Ask) -> Result<Option<Writes>, VmError> {
         other => return Err(script(format!("CurrentProfileIndex holds {}, not an int", other.kind_name()))),
     };
     let owner = match template {
-        Some(t) if !resident(vm, t)? => return Err(NotYet::not_read(TEMPLATE_NOT_LOADED, RECORD).into()),
+        Some(t) if !resident(vm, t)? => return Err(NotYet::not_ported(TEMPLATE_NOT_LOADED, RECORD_GAPS).into()),
         Some(t) => t,
         None => node,
     };
@@ -338,7 +359,7 @@ fn plan(vm: &Vm, node: ObjRef, ask: Ask) -> Result<Option<Writes>, VmError> {
     // The rebuild (step 5).
     let mesh = match component {
         None => None,
-        Some(c) if !resident(vm, c)? => return Err(NotYet::not_read(COMPONENT_NOT_LOADED, RECORD).into()),
+        Some(c) if !resident(vm, c)? => return Err(NotYet::not_ported(COMPONENT_NOT_LOADED, RECORD_GAPS).into()),
         Some(c) => object(vm, c, "SkeletalMesh")?,
     };
     let Some(mesh) = mesh else {
