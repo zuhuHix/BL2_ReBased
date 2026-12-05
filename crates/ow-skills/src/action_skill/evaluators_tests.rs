@@ -719,3 +719,49 @@ fn skill_expression_off_covers_active_paused_deactivated_under_both_run_states_a
     let key = r.vm.function(fid).unwrap().native_key.as_deref().unwrap();
     assert!(!r.vm.has_native(key), "SkillExpression stays unbound in Reference");
 }
+
+/// Cooked UPK layout regression: `Engine.upk`/`WillowGame.upk` declare no `GetVehicle` `UFunction` (it is a C++
+/// virtual on `APawn`); `VehiclePassengerExpressionEvaluator.Evaluate` resolves on-foot vs `WillowVehicle` driver
+/// vs `DrivenVehicle` without requiring a `GetVehicle` `UFunction`.
+#[test]
+fn vehicle_passenger_off_cooked_upk_without_get_vehicle_ufunction() {
+    let mut fx = Fx::new();
+    let obj = PropKind::Object { class: fx.object };
+    let actor_c = fx.define("Engine.Actor", None, vec![]);
+    let ctrl_c = fx.define("Engine.Controller", Some(actor_c), vec![("Pawn", obj.clone())]);
+    let _wpc_c = fx.define("WillowGame.WillowPlayerController", Some(ctrl_c), vec![]);
+    let pawn_c = fx.define("Engine.Pawn", Some(actor_c), vec![("DrivenVehicle", obj.clone())]);
+    let _wpawn_c = fx.define("WillowGame.WillowPawn", Some(pawn_c), vec![]);
+    let veh_c = fx.define("Engine.Vehicle", Some(pawn_c), vec![]);
+    let wveh_base_c = fx.define("WillowGame.WillowVehicleBase", Some(veh_c), vec![]);
+    let _wveh_c = fx.define("WillowGame.WillowVehicle", Some(wveh_base_c), vec![]);
+    let wpc = fx.obj("WillowGame.WillowPlayerController", "Wpc");
+    let pawn = fx.obj("WillowGame.WillowPawn", "MayaPawn");
+    let veh = fx.obj("WillowGame.WillowVehicle", "Runner");
+    let eval = fx.obj("WillowGame.VehiclePassengerExpressionEvaluator", "VehEval");
+    let space = std::mem::take(&mut fx.w.space);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    declare_fn(&mut vm, NATIVE_PATHS[6], vec![obj], Some(PropKind::Bool));
+    Pack.register(&mut vm).unwrap();
+
+    // On foot: Pawn is WillowPawn (not Engine.Vehicle), DrivenVehicle is None -> bNotInVehicle.
+    set(&mut vm, wpc, "Pawn", Value::Object(Some(pawn)));
+    set(&mut vm, eval, "bNotInVehicle", Value::Bool(true));
+    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+    set(&mut vm, eval, "bNotInVehicle", Value::Bool(false));
+    assert!(!call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+
+    // Driving a WillowVehicle via DrivenVehicle fallback: bDriver -> true.
+    set(&mut vm, pawn, "DrivenVehicle", Value::Object(Some(veh)));
+    set(&mut vm, eval, "bDriver", Value::Bool(true));
+    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+
+    // Directly possessing a WillowVehicle: bDriver -> true.
+    set(&mut vm, wpc, "Pawn", Value::Object(Some(veh)));
+    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+}

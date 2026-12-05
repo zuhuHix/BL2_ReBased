@@ -41,6 +41,7 @@ const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
 const WILLOW_VEHICLE_BASE: &str = "WillowGame.WillowVehicleBase";
 const ENGINE_CONTROLLER: &str = "Engine.Controller";
 const ENGINE_PAWN: &str = "Engine.Pawn";
+const ENGINE_VEHICLE: &str = "Engine.Vehicle";
 
 /// Binds the two new Maya evaluators (`PostureStateExpressionEvaluator` and `SkillExpressionEvaluator`) in
 /// `ParityMode::Off` only, first-wins. `ParityMode::Reference` binds nothing.
@@ -316,24 +317,34 @@ pub(crate) fn health_state_off(c: &mut NativeCall<'_>) -> Result<Value, VmError>
 // Section 4.3: VehiclePassengerExpressionEvaluator.Evaluate (Off)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `Pawn.GetVehicle()` virtual helper (section 4.3, UNVERIFIED): calls `GetVehicle()` when it is script or a bound
-/// native; refuses with `NotYet { NotRead }` when unbound or undeclared.
+/// `Pawn.GetVehicle()` C++ virtual helper (section 4.3, UNVERIFIED):
+/// - If a class declares a `UFunction` named `GetVehicle` (synthetic test override), invokes it when script/bound
+///   and refuses `NotYet { NotRead }` if that declared native is unbound.
+/// - In cooked UPKs (`Engine.upk` / `WillowGame.upk`), `APawn::GetVehicle()` is a C++ virtual (not a `UFunction`),
+///   returning `Some(pawn)` on `Engine.Vehicle` subclasses and `None` on non-vehicle pawns.
 fn pawn_get_vehicle(vm: &mut Vm, pawn: ObjRef, who: &str) -> Result<Option<ObjRef>, VmError> {
-    let Some(f) = callable_method(vm, pawn, "GetVehicle")? else {
-        let cls = ow_attr::eval::class_path(&vm.space, pawn);
-        return Err(NotYet::not_read(
-            format!("{who}: GetVehicle on {cls} (no bound implementation)"),
-            RECORD_MAYA,
-        )
-        .into());
-    };
-    match vm.call(f, Some(pawn), vec![])?.ret {
-        Value::Object(o) | Value::Interface(o) => Ok(o),
-        Value::None => Ok(None),
-        other => Err(script_error(
-            who,
-            format!("GetVehicle returned {}, expected an object reference", other.kind_name()),
-        )),
+    if method_of(vm, pawn, "GetVehicle")?.is_some() {
+        let Some(f) = callable_method(vm, pawn, "GetVehicle")? else {
+            let cls = ow_attr::eval::class_path(&vm.space, pawn);
+            return Err(NotYet::not_read(
+                format!("{who}: GetVehicle on {cls} (no bound implementation)"),
+                RECORD_MAYA,
+            )
+            .into());
+        };
+        return match vm.call(f, Some(pawn), vec![])?.ret {
+            Value::Object(o) | Value::Interface(o) => Ok(o),
+            Value::None => Ok(None),
+            other => Err(script_error(
+                who,
+                format!("GetVehicle returned {}, expected an object reference", other.kind_name()),
+            )),
+        };
+    }
+    if is_a_checked(vm, pawn, ENGINE_VEHICLE, who)? {
+        Ok(Some(pawn))
+    } else {
+        Ok(None)
     }
 }
 
