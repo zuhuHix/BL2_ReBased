@@ -1209,14 +1209,23 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         Ok(Some(spawned))
     })();
 
-    // Latch failure against `me` ONLY if the exact `ObjRef` published by THIS spawn is still live in `Actors`
-    // (PR #887 Sol r3 finding 1: destroying this manager and spawning another receiver's manager must not latch `me`).
-    let published_still_live = published.is_some_and(|actor| {
-        c.vm.service::<ow_world::actors::Actors>()
-            .and_then(|s| s.try_borrow().ok().map(|a| a.list().contains(&actor)))
-            .unwrap_or(false)
-            && c.vm.space.heap.get(actor).is_ok_and(|o| !o.destroyed)
-    });
+    // Latch failure against `me` ONLY if the exact `ObjRef` published by THIS spawn is still in `Actors` and not
+    // destroyed (`ow_world::actors::is_destroyed`, matching `spawn`'s own `destroyed` + `bDeleteMe` check; Sol r4).
+    let published_still_live = match published {
+        Some(actor) => {
+            let in_actors = c
+                .vm
+                .service::<ow_world::actors::Actors>()
+                .and_then(|s| s.try_borrow().ok().map(|a| a.list().contains(&actor)))
+                .unwrap_or(false);
+            if in_actors {
+                ow_world::actors::is_destroyed(&c.vm.space, actor).map(|destroyed| !destroyed)
+            } else {
+                Ok(false)
+            }
+        }
+        None => Ok(false),
+    };
 
     match spawn_and_finish {
         Ok(maybe_spawned) => {
@@ -1227,7 +1236,17 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
             Ok(Value::Object(maybe_spawned))
         }
         Err(e) => {
-            let marked = if published_still_live {
+            let still_live = match published_still_live {
+                Ok(live) => live,
+                Err(check_err) => {
+                    let mut guard = guard_svc
+                        .try_borrow_mut()
+                        .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
+                    guard.in_progress.remove(&me);
+                    return Err(after_counted_writes(c.vm, before, check_err));
+                }
+            };
+            let marked = if still_live {
                 after_partial_writes(e)
             } else {
                 after_counted_writes(c.vm, before, e)
@@ -1236,7 +1255,7 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
             guard.in_progress.remove(&me);
-            if published_still_live {
+            if still_live {
                 guard.failed.insert(me, marked.clone());
             }
             Err(marked)

@@ -2818,6 +2818,43 @@ fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates(
         assert_eq!(get(&mut vm, g1_vlm, "Initialized").unwrap(), Some(Value::Bool(true)));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // (e) Sol r4 finding: PostBeginPlay sets `bDeleteMe = true` directly on the manager (leaving it in `Actors` with
+    // heap `destroyed == false`) and then returns `StepLimit`. Because `ow_world::actors::is_destroyed` considers it
+    // destroyed, `g1` MUST NOT be latched and a retry for `g1` succeeds!
+    {
+        let (mut vm, dir, _wi, g1, f_get_vlm, f_pbp) = vlm_callback_fixture();
+        let pbp_calls = Rc::new(std::cell::Cell::new(0u32));
+        let pbp_calls_cb = pbp_calls.clone();
+        vm.register_native_for(
+            f_pbp,
+            Rc::new(move |c| {
+                let n = pbp_calls_cb.get();
+                pbp_calls_cb.set(n + 1);
+                if n == 0 {
+                    let me_vlm = c.this.unwrap();
+                    set(c.vm, me_vlm, "bDeleteMe", Value::Bool(true)).unwrap();
+                    return Err(VmError::StepLimit);
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let err = vm.call(f_get_vlm, Some(g1), vec![]).unwrap_err();
+        assert_eq!(err, VmError::StepLimit, "first call must preserve StepLimit");
+        assert_eq!(get(&mut vm, g1, "TheVehicleLifetimeManager").unwrap(), Some(Value::Object(None)));
+
+        let retry = vm.call(f_get_vlm, Some(g1), vec![]).unwrap().ret;
+        let g1_vlm = match retry {
+            Value::Object(Some(v)) => v,
+            other => panic!("retry after bDeleteMe=true + StepLimit must succeed, got {other:?}"),
+        };
+        assert_eq!(get(&mut vm, g1, "TheVehicleLifetimeManager").unwrap(), Some(Value::Object(Some(g1_vlm))));
+        assert_eq!(get(&mut vm, g1_vlm, "Initialized").unwrap(), Some(Value::Bool(true)));
+        assert_eq!(get(&mut vm, g1_vlm, "bDeleteMe").unwrap(), Some(Value::Bool(false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// PR #887 Sol r1 finding 5: `ParticleSystemComponent.DeactivateSystem` refuses write-free `NotRead` on cooked
