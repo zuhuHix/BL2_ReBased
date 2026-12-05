@@ -222,7 +222,6 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     if !scalar_bool(vm, pool, "bIsAuthoritative", WHAT)? {
         return Ok(None);
     }
-    ow_world::pools::current_hook_refusal(vm, pool)?;
     let mut integer_only = false;
     if let Some(definition) = scalar_object(vm, pool, "Definition", WHAT)? {
         resident(vm, definition)?;
@@ -250,7 +249,9 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     // Same C++ clamp order as `ow_world::pools::stored_value`: min wins when min > max.
     let low = if maximum < val { maximum } else { val };
     let stored_current = if minimum < low { low } else { minimum };
-    Ok(Some(finite(WHAT, "the stored shield value", stored_current)?))
+    let stored_current = finite(WHAT, "the stored shield value", stored_current)?;
+    ow_world::pools::current_hook_refusal_for(vm, pool, Some(stored_current))?;
+    Ok(Some(stored_current))
 }
 
 /// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2; #827; #829; #831;
@@ -463,12 +464,22 @@ pub fn commit_shield(vm: &mut Vm, plan: &ShieldPlan) -> Result<(), VmError> {
             vm.space.write(victim, PropAddr::scalar(prop), updated.clone())?;
         }
         commit_notify_recent_damage(vm, plan.absorb_notify);
-        if plan.write_pool
+        let pool_ran_primed_hook = if plan.write_pool
             && let Some(pool) = plan.pool
         {
+            // PR #920 on main runs `ShieldPostStampHookOff` (`bPrimed` + `ShieldPrimedStateChanged`)
+            // inside `ow_world::pools::set_current` for `ShieldResourcePool` in Off; skip the
+            // duplicate post-write dispatch here when that hook is installed.
+            let has_hook = vm.parity == ow_core::ParityMode::Off
+                && vm.service::<ow_world::pools::ShieldPostStampHookOff>().is_some();
             ow_world::pools::set_current(vm, pool, plan.new_value)?;
-        }
-        if let Some(ref primed) = plan.primed {
+            has_hook
+        } else {
+            false
+        };
+        if !pool_ran_primed_hook
+            && let Some(ref primed) = plan.primed
+        {
             commit_shield_primed(vm, primed)?;
         }
         if let Some(ref depleted) = plan.depleted {

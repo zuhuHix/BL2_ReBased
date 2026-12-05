@@ -48,6 +48,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         Rc::new(AttributeSystem::new_empty()),
         mode,
     );
+    crate::hit::register_pawn_natives(&mut vm).unwrap();
     let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
     let o = PropKind::Object { class: obj };
     let byte = PropKind::Byte { enum_: None };
