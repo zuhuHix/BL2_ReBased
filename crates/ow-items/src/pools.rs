@@ -36,39 +36,42 @@
 //!     (class default true), the balance entry's stage plus the truncated variance, at least 1 when the caller's stage
 //!     is above 0 (else at least 0), then raised to the pool's minimum and lowered to its maximum when those are above
 //!     0;
-//!   - `Quantity` truncated draws with replacement, `r = total * rand()/32767` in single precision, the first closed
-//!     interval holding `r`; a picked nested pool rolls again with the same stage and variance;
+//!   - `Quantity` truncated draws with replacement, `r = total * (float)rand() * (1.0f / 32767.0f)` in single
+//!     precision, the first closed interval holding `r`; if rounding leaves `r` strictly past every interval, that
+//!     iteration spawns nothing (no last-entry fallback, no retry) and remaining iterations continue
+//!     (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED); a picked nested pool rolls again with the same stage
+//!     and variance;
 //!   - `bDropOnDeath` of a drop: the entry's flag AND the flags of the entries above it ([`PoolDrop::drop_on_death`],
-//!     `None` while an untagged flag's struct default is not read);
+//!     with untagged `BalancedInventoryData.bDropOnDeath` defaulting to `true` per cooked `WillowGame.upk` struct
+//!     defaults, `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.3, UNVERIFIED);
 //!   - a source's pool list: `AIPawnBalanceDefinition.SetupPawnItemPoolList` (the playthrough entry
 //!     `GetPlayThroughIndex` picks, its custom lists replacing the defaults when non-empty, included lists first) and
-//!     `ItemPoolListDefinition.AddToItemPoolList` (included lists first, depth first); the death roll
-//!     (`WillowPawn.DropLootOnDeath`, script) keeps the pools whose `bAutoReadyItems` is false (class default true) and
-//!     fires a pool when its chance is above 0 and `FRand() <= chance` (single precision, drawn only for a positive
-//!     chance).
+//!     `ItemPoolListDefinition.AddToItemPoolList` (included lists first, depth first); both the death roll
+//!     (`WillowPawn.DropLootOnDeath`, `bAutoReadyItems == false`) and the readied roll (`WillowPawn.AddPoolItems`,
+//!     `bAutoReadyItems == true`) draw `FRand()` before evaluating `PoolProbability` and testing `chance > 0.0`,
+//!     firing iff `chance > 0.0 && r <= chance` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 7, UNVERIFIED).
+//!     `DropLootOnDeath` scales `AmmoDrops_PerPlayer` by `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier`
+//!     (section 6); `AddPoolItems` does not.
 //!
 //!   The candidate a drop carries is what [`crate::roll::roll_candidate`] rolls once the caller has the item's
 //!   instance (architecture section 3.7); this module rolls no item.
 //!
 //! **Off mode reads an untagged field** (`Quantity`, the stage requirements, the flags, the lists) along the class's
-//! default-object chain (`Default__KeyedItemPoolDefinition`, then `Default__ItemPoolDefinition`, and the like, which
-//! [`PoolData::one_file`] adds from the census), as the engine fills an untagged property from the class default.
-//! When no default object of the chain tags it, the chain's end gives no object, `false` or an empty array, and a
-//! struct (`Quantity`) is `NotYet`; a chain step whose default object is not in the scan is `NotYet`. A value that is
-//! tagged but was not decoded is `BadData`, never read as untagged. An untagged entry field
-//! (`BalancedInventoryData.bDropOnDeath`) keeps its struct default, which is not read ([`PoolDrop::drop_on_death`]
-//! is then `None`).
+//! default-object chain (`Default__KeyedItemPoolDefinition` / `Default__CrossDLCItemPoolDefinition`, then
+//! `Default__ItemPoolDefinition`, and the like, which [`PoolData::one_file`] adds from the census), falling back to
+//! the cooked `WillowGame.upk` defaults recorded in `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9 when a known class's
+//! default object is absent from the scan, and to cooked struct defaults (`AttributeInitializationData = (0, None,
+//! None, 1)`, `ItemPoolInfo.PoolProbability = (0, None, None, 1)`, `BalancedInventoryData.Probability = (1, None,
+//! None, 1)` and `bDropOnDeath = true`). A value that is tagged but was not decoded is `BadData`, never read as
+//! untagged; an unknown class outside [`DEFAULT_CHAIN`] stays `NotYet { NotRead }`.
 //!
-//! **Off mode answers `NotYet`** for what the records do not give: the global class mod pools that
-//! the game fills at run time (decision 2026-11-13-04: the trigger and the class identifier list are open), the
-//! uncommon chest multiplier (`GetUncommonChestItemPoolWeightMultiplier`, values not read; no pool in `Startup.upk`
-//! sets the flag), the per-player ammo multiplier from playthrough index 2 (below it the record gives 1.0, which is
-//! used, UNVERIFIED), the readied roll of `bAutoReadyItems` pools (whether `AddPoolItems` tests the probability is not
-//! read), a `KeyedItemPoolDefinition` with no entries of its own (how its `Key` yields items is not read), an
-//! entry with no `Probability` or a kept listed pool with no `PoolProbability` (the struct defaults of
-//! `BalancedInventoryData` and `ItemPoolInfo` are not read; no entry of the installed game has none), and a
-//! single-precision draw that rounding leaves past every interval (not read). A pool, sub-pool or list
-//! that includes itself is `BadData`, and so is a `Quantity` above 10,000 draws.
+//! **Keyed pools and class mod pools in Off mode** (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2–3, UNVERIFIED): both
+//! roll strictly over `BalancedItems` at roll time (empty means the gate fails with zero draws and zero nested share).
+//! [`PoolData::initialize_class_drops`] and [`PoolData::teardown_class_drops`] model `WillowGlobals`'s guarded
+//! (`bClassDropsInitialized`) runtime fill and teardown over loaded `PlayerClassIdentifierDefinition` and
+//! `DLCLegacyPlayerClassIdentifierDefinition` exports (keyed customization pools, the six `GlobalsDefinition` class
+//! mod pools, and the Aster / Lobelia class mod pools). A pool, sub-pool or list that includes itself is `BadData`,
+//! and so is a `Quantity` above 10,000 draws.
 //!
 //! **Draw order.** The native spawns each item inside the pick loop (`InitializeInventory` runs the item's roll before
 //! the next pick), so the game interleaves pool draws and item draws. This shape returns the drops first and leaves
@@ -84,11 +87,17 @@
 //! file's exports in export order, which orders the resolver subobjects the tool scans. Reference mode never reads
 //! the class default objects (the oracle does not).
 
-use ow_attr::api::InitData;
+use ow_attr::api::{AttrError, InitData, WorldParts};
+use ow_attr::eval::{ensure_loaded, init_data as eval_init_data};
+use ow_core::notyet::Missing;
 use ow_core::num::{f32r, pow_f64, round_half_even, trunc_i32};
 use ow_core::rand::{CrtStream, Rand15, frand_f32, frand_f64, weighted_draw};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_defs::DefStore;
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
 use std::path::Path;
 
 use crate::ItemError;
@@ -100,6 +109,9 @@ use crate::roll::RollCx;
 /// The record a `NotYet` of the pool roll names.
 pub const RECORD: &str =
     "docs/verification/NATIVE_LOOT.md (ItemPool.SpawnBalancedInventoryFromPool)";
+
+/// The record the Off-mode pool roll gap closures come from (`UNVERIFIED` in the running game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_ITEM_POOL_ROLL_GAPS.md";
 
 /// The schema lines the oracle reads with (`weapon_recipe.SCHEMA_LINES` and `loot_pools.SCHEMA_LINES`' own), plus
 /// `ItemPoolIncludedLists`, which the oracle has no line for and never reads (its `source_lists` ignores a list's
@@ -125,6 +137,32 @@ pub const SCHEMA_LINES: [&str; 17] = [
     "ItemPoolIncludedLists=ObjectProperty",
 ];
 
+/// Internal superset of [`SCHEMA_LINES`] adding struct-array lines needed by Off-mode class-drop initialization and
+/// DLC mirror resolution (`CharacterCustomizations`, `BalanceModifiers`, `BalancedItemsMirror`). Because each line
+/// types only the array of its own name, no property Reference mode reads changes.
+const POOL_SCHEMA_LINES: [&str; 20] = [
+    "WeightedParts=StructProperty:WeightedPart",
+    "ConsolidatedAttributeInitData=StructProperty:AttributeInitializationData",
+    "Manufacturers=StructProperty:ManufacturerGradeData",
+    "TitleList=ObjectProperty",
+    "PrefixList=ObjectProperty",
+    "Expressions=StructProperty:AttributeExpressionData",
+    "ValueResolverChain=ObjectProperty",
+    "DamageTypes=StructProperty:DamageTypeSelectorData",
+    "BalancedItems=StructProperty:BalancedInventoryData",
+    "ItemPools=StructProperty:ItemPoolInfo",
+    "DefaultItemPoolList=StructProperty:ItemPoolInfo",
+    "DefaultItemPoolIncludedLists=ObjectProperty",
+    "CustomItemPoolList=StructProperty:ItemPoolInfo",
+    "CustomItemPoolIncludedLists=ObjectProperty",
+    "PlayThroughs=StructProperty:PlayThroughData",
+    "ConditionalExpressionList=StructProperty:ConditionalExpression",
+    "ItemPoolIncludedLists=ObjectProperty",
+    "CharacterCustomizations=StructProperty:CustomizationItemData",
+    "BalanceModifiers=StructProperty:BalanceModification",
+    "BalancedItemsMirror=StructProperty:BalancedInventoryDataMirror",
+];
+
 /// `loot_pools.NUMBER_OF_PLAYERS`.
 pub const NUMBER_OF_PLAYERS: &str = "D_Attributes.GameProperties.NumberOfPlayers";
 
@@ -137,33 +175,109 @@ pub const PARITY_STAGES: [i32; 6] = [1, 8, 15, 30, 50, 80];
 /// The package the parity run reads (`weapon_gen_parity.py`).
 pub const PARITY_PACKAGE: &str = "WillowGame/CookedPCConsole/Startup.upk";
 
-/// The global class mod pools are below this path; the game fills them at run time (decision 2026-11-13-04).
+/// The global class mod pools are below this path; the game fills them at run time (decision 2026-11-13-04;
+/// `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 3).
 pub const CLASS_MOD_POOLS: &str = "GD_Itempools.ClassModPools.";
+
+/// The DLC Aster global class mod pool populated by `WillowGlobals` class-drop initialization.
+pub const ASTER_CLASS_MOD_POOL: &str = "GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_00_Aster";
+
+/// The DLC Lobelia global class mod pool populated by `WillowGlobals` class-drop initialization.
+pub const LOBELIA_CLASS_MOD_POOL: &str = "GD_Lobelia_Itempools.ClassModPools.Pool_ClassMod_Lobelia_All";
+
+/// The six base class mod pool properties shared by `GlobalsDefinition` and `PlayerClassIdentifierDefinition`.
+const BASE_CLASS_MOD_FIELDS: [&str; 6] = [
+    "CommonClassMods",
+    "UncommonClassMods",
+    "RareClassMods",
+    "VeryRareClassMods",
+    "LegendaryClassMods",
+    "SlayerOfTerramorphousClassMods",
+];
+
+/// Stock `GlobalsDefinition.ClassDropChance[0..4]` values for 1..=4 players (`NATIVE_ITEM_RULES.md` section 3).
+pub const DEFAULT_CLASS_DROP_CHANCE: [f32; 4] = [0.5, 0.33, 0.25, 0.2];
+
+/// Internal marker key on runtime-built `Probability` maps naming the `PlayerClassIdentifierDefinition` whose
+/// `ClassDropInitializationDefinition` (`A * B`) supplies the weight. Never matches a package property name.
+const CLASS_DROP_CLASS_KEY: &str = "<class drop class>";
 
 /// The alias key prefix of a pool class's default object in [`PoolData`] (not a path any package exports).
 const CLASS_DEFAULT_KEY: &str = "<class default>.";
 
 /// The classes whose default objects Off mode reads (unqualified names), each with its superclass among them: the
-/// class-default chain an untagged field is looked up along. `KeyedItemPoolDefinition`'s superclass is
-/// `ItemPoolDefinition` (its class export in `WillowGame.upk`); the chain of the others ends at their own default
-/// object.
-const DEFAULT_CHAIN: [(&str, Option<&str>); 4] = [
+/// class-default chain an untagged field is looked up along. Both `KeyedItemPoolDefinition` and
+/// `CrossDLCItemPoolDefinition` subclass `ItemPoolDefinition` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.2).
+const DEFAULT_CHAIN: [(&str, Option<&str>); 5] = [
     ("ItemPoolDefinition", None),
     ("KeyedItemPoolDefinition", Some("ItemPoolDefinition")),
+    ("CrossDLCItemPoolDefinition", Some("ItemPoolDefinition")),
     ("ItemPoolListDefinition", None),
     ("AIPawnBalanceDefinition", None),
 ];
 
 /// What kind of value Off mode expects of a field. A tagged `None` is a null reference for an object; for every other
 /// kind it is a value the walker left undecoded (the registry's reading gives `None` for it), which is `BadData`.
-/// When no default object along the class chain tags the field, the chain's end gives: no object, `false`, an empty
-/// array, and for a struct `NotYet` (its zero value is not read).
+/// When no default object along the class chain tags the field, the chain's end gives the cooked UE3 zero/default
+/// value (`Null`, `false`, `[]`, `0`, or `AttributeInitializationData = (0.0, None, None, 1.0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Object,
     Flag,
     Array,
     Struct,
+    Int,
+    Str,
+}
+
+/// Cooked `Engine.AttributeInitializationDefinition.AttributeInitializationData` default struct value with the given
+/// `BaseValueConstant` and `BaseValueScaleConstant = 1.0` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.3, UNVERIFIED).
+fn cooked_init_data(constant: f32) -> Pv {
+    Pv::Map(DetMap::from([
+        ("BaseValueConstant".to_string(), Pv::Float(f64::from(constant))),
+        ("BaseValueAttribute".to_string(), Pv::Null),
+        ("InitializationDefinition".to_string(), Pv::Null),
+        ("BaseValueScaleConstant".to_string(), Pv::Float(1.0)),
+    ]))
+}
+
+/// Cooked class default values from `WillowGame.upk` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.2, UNVERIFIED) used
+/// when a known class in [`DEFAULT_CHAIN`] has no `Default__<Class>` export in the package scan.
+fn cooked_class_default(class: &str, key: &str, kind: Kind) -> Option<Pv> {
+    match (class, key, kind) {
+        ("ItemPoolDefinition", "Quantity", Kind::Struct) => Some(cooked_init_data(1.0)),
+        ("ItemPoolDefinition", "CheatSpawnLevel", Kind::Struct) => Some(cooked_init_data(0.0)),
+        ("ItemPoolDefinition", "bAutoReadyItems" | "bSupportsGameStageVariance", Kind::Flag) => {
+            Some(Pv::Bool(true))
+        }
+        (
+            "ItemPoolDefinition",
+            "bDisablePhysicsDrop"
+            | "bShopsHaveInfiniteQuantity"
+            | "bEligibleForUncommonWeightMultiplier",
+            Kind::Flag,
+        ) => Some(Pv::Bool(false)),
+        ("ItemPoolDefinition", "BalancedItems", Kind::Array) => Some(Pv::List(Vec::new())),
+        ("ItemPoolDefinition", "MinGameStageRequirement" | "MaxGameStageRequirement", Kind::Object) => {
+            Some(Pv::Null)
+        }
+        ("KeyedItemPoolDefinition", "Key", Kind::Int) => Some(Pv::Int(0)),
+        ("CrossDLCItemPoolDefinition", "BalancedItemsMirror", Kind::Array) => {
+            Some(Pv::List(Vec::new()))
+        }
+        ("ItemPoolListDefinition", "ItemPoolIncludedLists" | "ItemPools", Kind::Array) => {
+            Some(Pv::List(Vec::new()))
+        }
+        ("AIPawnBalanceDefinition", "DefaultExpLevel" | "ItemGameStageOffset", Kind::Struct) => {
+            Some(cooked_init_data(0.0))
+        }
+        (
+            "AIPawnBalanceDefinition",
+            "DefaultItemPoolIncludedLists" | "DefaultItemPoolList" | "PlayThroughs",
+            Kind::Array,
+        ) => Some(Pv::List(Vec::new())),
+        _ => None,
+    }
 }
 
 /// A tagged value of `props` as Off mode reads it (`Kind`); `None` when untagged.
@@ -222,19 +336,28 @@ fn object_name(path: &str) -> &str {
 // ---- the package view -------------------------------------------------------------------------------------------
 
 /// One package's exports as the oracle's `weapon_recipe.Package` sees them: classes by path, decoded properties
-/// through a [`TagLookup`] with [`SCHEMA_LINES`], and each attribute's resolver subobjects in export order
-/// (`Values.subobjects`).
+/// through a [`TagLookup`] with [`SCHEMA_LINES`] (plus Off-mode class-drop struct arrays), each attribute's resolver
+/// subobjects in export order (`Values.subobjects`), and optional Off-mode runtime class-drop state mirroring
+/// `WillowGlobals` initialization and teardown (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2–3, UNVERIFIED).
 pub struct PoolData {
     lookup: TagLookup,
     exports: Vec<(String, String)>,
     classes: DetMap<String, String>,
     resolvers: DetMap<String, Vec<String>>,
+    class_drops_initialized: bool,
+    player_class_identifiers: Vec<String>,
+    player_name_identifiers: Vec<String>,
+    legacy_player_class_identifiers: Vec<String>,
+    runtime_entries: DetMap<String, Vec<Pv>>,
+    runtime_inner_prob_override: DetMap<String, (f32, f32)>,
+    runtime_legacy_class_mods: DetMap<String, (Option<String>, Option<String>)>,
 }
 
 impl std::fmt::Debug for PoolData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolData")
             .field("exports", &self.exports.len())
+            .field("class_drops_initialized", &self.class_drops_initialized)
             .finish_non_exhaustive()
     }
 }
@@ -267,13 +390,310 @@ impl PoolData {
                 exports.push((entry.path.clone(), class));
             }
         }
-        let lookup = TagLookup::new(input, &SCHEMA_LINES).map_err(bad)?;
+        let lookup = TagLookup::new(input, &POOL_SCHEMA_LINES).map_err(bad)?;
         Ok(PoolData {
             lookup,
             exports,
             classes,
             resolvers,
+            class_drops_initialized: false,
+            player_class_identifiers: Vec::new(),
+            player_name_identifiers: Vec::new(),
+            legacy_player_class_identifiers: Vec::new(),
+            runtime_entries: DetMap::new(),
+            runtime_inner_prob_override: DetMap::new(),
+            runtime_legacy_class_mods: DetMap::new(),
         })
+    }
+
+    /// Whether `WillowGlobals` runtime class-drop initialization (`bClassDropsInitialized`) is currently active.
+    pub fn class_drops_initialized(&self) -> bool {
+        self.class_drops_initialized
+    }
+
+    /// Loaded `PlayerClassIdentifierDefinition` paths populated by [`PoolData::refresh_class_identifiers`] /
+    /// [`PoolData::initialize_class_drops`] (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 3.1, UNVERIFIED).
+    pub fn player_class_identifiers(&self) -> &[String] {
+        &self.player_class_identifiers
+    }
+
+    /// Loaded `PlayerNameIdentifierDefinition` paths populated by [`PoolData::refresh_class_identifiers`].
+    pub fn player_name_identifiers(&self) -> &[String] {
+        &self.player_name_identifiers
+    }
+
+    /// Loaded `DLCLegacyPlayerClassIdentifierDefinition` paths populated by [`PoolData::refresh_class_identifiers`].
+    pub fn legacy_player_class_identifiers(&self) -> &[String] {
+        &self.legacy_player_class_identifiers
+    }
+
+    /// Refreshes `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` by scanning all
+    /// loaded exports in memory (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 3.1, UNVERIFIED). Does not re-run the guarded
+    /// `bClassDropsInitialized` pool fill.
+    pub fn refresh_class_identifiers(&mut self) {
+        self.player_class_identifiers.clear();
+        self.player_name_identifiers.clear();
+        self.legacy_player_class_identifiers.clear();
+        for (path, class) in &self.exports {
+            match short(class) {
+                "PlayerClassIdentifierDefinition" => self.player_class_identifiers.push(path.clone()),
+                "PlayerNameIdentifierDefinition" => self.player_name_identifiers.push(path.clone()),
+                "DLCLegacyPlayerClassIdentifierDefinition" => {
+                    self.legacy_player_class_identifiers.push(path.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs `WillowGlobals`'s guarded runtime class-drop initialization (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2.2
+    /// and 3.2, UNVERIFIED):
+    ///
+    /// 1. Refreshes `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers`.
+    /// 2. If `bClassDropsInitialized` is already `true`, returns without double-populating.
+    /// 3. Indexes all loaded `KeyedItemPoolDefinition` exports by `Key` and appends matching single-entry
+    ///    `CharacterCustomizations` pools from `PlayerClassIdentifiers` and `LegacyPlayerClassIdentifiers` (also
+    ///    attaching legacy `AsterClassMods` / `LobeliaClassMods` onto their associated player class identifier).
+    /// 4. Empties and populates the six base class mod pools referenced on `globals_definition` (or the unique loaded
+    ///    `GlobalsDefinition` export when `None`) for every class whose six per-class pools are all non-None, plus
+    ///    [`ASTER_CLASS_MOD_POOL`] and [`LOBELIA_CLASS_MOD_POOL`] when loaded.
+    /// 5. Sets `bClassDropsInitialized = true`.
+    pub fn initialize_class_drops(
+        &mut self,
+        globals_definition: Option<&str>,
+    ) -> Result<(), ItemError> {
+        self.refresh_class_identifiers();
+        if self.class_drops_initialized {
+            return Ok(());
+        }
+
+        let mut runtime_entries: DetMap<String, Vec<Pv>> = DetMap::new();
+        let mut inner_overrides: DetMap<String, (f32, f32)> = DetMap::new();
+        let mut legacy_mods: DetMap<String, (Option<String>, Option<String>)> = DetMap::new();
+
+        // 1. Index loaded KeyedItemPoolDefinition exports by Key (default 0).
+        let mut keyed_by_key: DetMap<i64, String> = DetMap::new();
+        for (path, class) in &self.exports {
+            if short(class) != "KeyedItemPoolDefinition" {
+                continue;
+            }
+            let key_val = self.field(path, "Key", Kind::Int)?;
+            let key = match key_val {
+                Pv::Int(i) => i,
+                other => {
+                    return Err(bad(format!(
+                        "{path}: KeyedItemPoolDefinition.Key holds {}, expected integer",
+                        other.to_json()
+                    )));
+                }
+            };
+            keyed_by_key.insert(key, path.clone());
+            // Start keyed pools empty before appending matching customization entries (unless no build touches it).
+            runtime_entries.insert(path.clone(), Vec::new());
+        }
+
+        let make_runtime_entry = |sub_pool: &str, class_id: &str, base_const: f64| -> Pv {
+            Pv::Map(DetMap::from([
+                ("ItmPoolDefinition".to_string(), Pv::Str(sub_pool.to_string())),
+                ("InvBalanceDefinition".to_string(), Pv::Null),
+                (
+                    "Probability".to_string(),
+                    Pv::Map(DetMap::from([
+                        ("BaseValueConstant".to_string(), Pv::Float(base_const)),
+                        ("BaseValueAttribute".to_string(), Pv::Null),
+                        ("InitializationDefinition".to_string(), Pv::Null),
+                        ("BaseValueScaleConstant".to_string(), Pv::Float(1.0)),
+                        (CLASS_DROP_CLASS_KEY.to_string(), Pv::Str(class_id.to_string())),
+                    ])),
+                ),
+                ("bDropOnDeath".to_string(), Pv::Bool(true)),
+            ]))
+        };
+
+        let mut append_customizations = |owner_path: &str,
+                                         assoc_class_id: &str,
+                                         entries: &[Pv]|
+         -> Result<(), ItemError> {
+            for item in entries {
+                let Some(custom_pool) = entry_path(item, "CustomizationItemPool", owner_path)? else {
+                    continue;
+                };
+                if !self.classes.contains_key(&custom_pool) {
+                    continue;
+                }
+                let inner_items = self.field(&custom_pool, "BalancedItems", Kind::Array)?;
+                if inner_items.items().len() != 1 {
+                    continue;
+                }
+                let key = match tagged(item, "ItemPoolKey", Kind::Int, owner_path)? {
+                    Some(Pv::Int(i)) => *i,
+                    None => 0,
+                    Some(other) => {
+                        return Err(bad(format!(
+                            "{owner_path}: CharacterCustomizations.ItemPoolKey holds {}, expected integer",
+                            other.to_json()
+                        )));
+                    }
+                };
+                let Some(keyed_pool) = keyed_by_key.get(&key) else {
+                    continue;
+                };
+                inner_overrides.insert(custom_pool.clone(), (1.0, 1.0));
+                runtime_entries
+                    .entry(keyed_pool.clone())
+                    .or_default()
+                    .push(make_runtime_entry(&custom_pool, assoc_class_id, 1.0));
+            }
+            Ok(())
+        };
+
+        // 2. Pass 1: base PlayerClassIdentifiers.
+        let class_ids = self.player_class_identifiers.clone();
+        for class_id in &class_ids {
+            let props = self.props(class_id)?;
+            if let Some(customs) = tagged(&props, "CharacterCustomizations", Kind::Array, class_id)? {
+                append_customizations(class_id, class_id, customs.items())?;
+            }
+        }
+
+        // 3. Pass 2: DLC LegacyPlayerClassIdentifiers.
+        let legacy_ids = self.legacy_player_class_identifiers.clone();
+        for legacy_path in &legacy_ids {
+            let props = self.props(legacy_path)?;
+            let assoc_str = match tagged(
+                &props,
+                "AssociatedPlayerClassIdentifierPath",
+                Kind::Str,
+                legacy_path,
+            )? {
+                Some(Pv::Str(s)) if !s.is_empty() => s.as_str(),
+                Some(Pv::Str(_)) | None => continue,
+                Some(other) => {
+                    return Err(bad(format!(
+                        "{legacy_path}: AssociatedPlayerClassIdentifierPath holds {}, expected string",
+                        other.to_json()
+                    )));
+                }
+            };
+            let Some(assoc_class) = class_ids
+                .iter()
+                .find(|c| c.eq_ignore_ascii_case(assoc_str))
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(customs) =
+                tagged(&props, "CharacterCustomizations", Kind::Array, legacy_path)?
+            {
+                append_customizations(legacy_path, &assoc_class, customs.items())?;
+            }
+            let aster = entry_path(&props, "AsterClassMods", legacy_path)?;
+            let lobelia = entry_path(&props, "LobeliaClassMods", legacy_path)?;
+            if aster.is_some() || lobelia.is_some() {
+                let slot = legacy_mods.entry(assoc_class).or_insert((None, None));
+                if aster.is_some() {
+                    slot.0 = aster;
+                }
+                if lobelia.is_some() {
+                    slot.1 = lobelia;
+                }
+            }
+        }
+
+        // 4. Class mod pool build pass: six base global pools from GlobalsDefinition + Aster + Lobelia.
+        let gd_path: Option<String> = match globals_definition {
+            Some(p) => Some(p.to_string()),
+            None => self
+                .exports
+                .iter()
+                .find(|(_, c)| short(c) == "GlobalsDefinition")
+                .map(|(p, _)| p.clone()),
+        };
+        if let Some(gd_path) = gd_path {
+            let gd_props = self.props(&gd_path)?;
+            let mut global_pools: Vec<(&str, String)> = Vec::new();
+            for field in BASE_CLASS_MOD_FIELDS {
+                if let Some(pool_path) = entry_path(&gd_props, field, &gd_path)? {
+                    runtime_entries.insert(pool_path.clone(), Vec::new());
+                    global_pools.push((field, pool_path));
+                }
+            }
+            for class_id in &class_ids {
+                let props = self.props(class_id)?;
+                let mut per_class: Vec<(&str, String)> = Vec::with_capacity(BASE_CLASS_MOD_FIELDS.len());
+                let mut all_six = true;
+                for field in BASE_CLASS_MOD_FIELDS {
+                    match entry_path(&props, field, class_id)? {
+                        Some(p) => per_class.push((field, p)),
+                        None => {
+                            all_six = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_six {
+                    continue;
+                }
+                for (field, global_pool) in &global_pools {
+                    if let Some((_, sub_pool)) = per_class.iter().find(|(f, _)| f == field) {
+                        runtime_entries
+                            .entry(global_pool.clone())
+                            .or_default()
+                            .push(make_runtime_entry(sub_pool, class_id, 0.0));
+                    }
+                }
+            }
+        }
+
+        // Aster and Lobelia global class mod pools when loaded.
+        for (global_pool, field_name, legacy_slot_idx) in [
+            (ASTER_CLASS_MOD_POOL, "AsterClassMods", 0usize),
+            (LOBELIA_CLASS_MOD_POOL, "LobeliaClassMods", 1usize),
+        ] {
+            if !self.classes.contains_key(global_pool) {
+                continue;
+            }
+            runtime_entries.insert(global_pool.to_string(), Vec::new());
+            for class_id in &class_ids {
+                let props = self.props(class_id)?;
+                let attached = legacy_mods.get(class_id).and_then(|pair| {
+                    if legacy_slot_idx == 0 {
+                        pair.0.clone()
+                    } else {
+                        pair.1.clone()
+                    }
+                });
+                let per_class = match attached {
+                    Some(p) => Some(p),
+                    None => entry_path(&props, field_name, class_id)?,
+                };
+                if let Some(sub_pool) = per_class {
+                    runtime_entries
+                        .entry(global_pool.to_string())
+                        .or_default()
+                        .push(make_runtime_entry(&sub_pool, class_id, 0.0));
+                }
+            }
+        }
+
+        self.runtime_entries = runtime_entries;
+        self.runtime_inner_prob_override = inner_overrides;
+        self.runtime_legacy_class_mods = legacy_mods;
+        self.class_drops_initialized = true;
+        Ok(())
+    }
+
+    /// Runs `WillowGlobals`'s class-drop teardown (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2.2 and 3.2, UNVERIFIED):
+    /// clears runtime keyed-pool and class-mod-pool entries, clears legacy class-mod attachments, and resets
+    /// `bClassDropsInitialized = false` so a subsequent [`PoolData::initialize_class_drops`] can run cleanly.
+    pub fn teardown_class_drops(&mut self) {
+        if !self.class_drops_initialized {
+            return;
+        }
+        self.runtime_entries.clear();
+        self.runtime_inner_prob_override.clear();
+        self.runtime_legacy_class_mods.clear();
+        self.class_drops_initialized = false;
     }
 
     /// The census input of one file of a store's census (`file` relative to `root`, as `PARITY_PACKAGE`): its exports
@@ -350,9 +770,10 @@ impl PoolData {
     }
 
     /// Off mode's read of an object's field: the tagged value (`Kind`: a tagged value that did not decode is
-    /// `BadData`), else the first default object along the class-default chain ([`DEFAULT_CHAIN`]) that tags it,
-    /// else the chain end's value for the kind. A class outside the chain, or a chain step whose default object is
-    /// not in the scan, is `NotYet`.
+    /// `BadData`), else the first default object along the class-default chain ([`DEFAULT_CHAIN`]) that tags it (using
+    /// cooked `WillowGame.upk` class defaults from `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.2 when a known class's
+    /// default object is absent from the scan), else the cooked chain-end default (`Null`, `false`, `[]`, `0`, or
+    /// `AttributeInitializationData = (0.0, None, None, 1.0)`). A class outside [`DEFAULT_CHAIN`] stays `NotYet`.
     fn field(&self, path: &str, key: &str, kind: Kind) -> Result<Pv, ItemError> {
         let props = self.props(path)?;
         if let Some(v) = tagged(&props, key, kind, path)? {
@@ -369,15 +790,12 @@ impl PoolData {
                 )
                 .into());
             };
-            let Some(default) = self.class_default(&class) else {
-                return Err(NotYet::not_read(
-                    format!("{path}: an untagged {key} (no Default__{class} object in the scan)"),
-                    RECORD,
-                )
-                .into());
-            };
-            if let Some(v) = tagged(&default, key, kind, &format!("Default__{class}"))? {
-                return Ok(v.clone());
+            if let Some(default) = self.class_default(&class) {
+                if let Some(v) = tagged(&default, key, kind, &format!("Default__{class}"))? {
+                    return Ok(v.clone());
+                }
+            } else if let Some(v) = cooked_class_default(&class, key, kind) {
+                return Ok(v);
             }
             match parent {
                 Some(p) => class = (*p).to_string(),
@@ -388,14 +806,9 @@ impl PoolData {
             Kind::Object => Ok(Pv::Null),
             Kind::Flag => Ok(Pv::Bool(false)),
             Kind::Array => Ok(Pv::List(Vec::new())),
-            Kind::Struct => Err(NotYet::not_read(
-                format!(
-                    "{path}: {key} is tagged by no default object of its class chain (the struct's zero value is \
-                     not read)"
-                ),
-                RECORD,
-            )
-            .into()),
+            Kind::Int => Ok(Pv::Int(0)),
+            Kind::Str => Ok(Pv::Str(String::new())),
+            Kind::Struct => Ok(cooked_init_data(0.0)),
         }
     }
 
@@ -1170,8 +1583,99 @@ pub enum Listing {
     Every,
     /// The death roll (`WillowPawn.DropLootOnDeath`): pools whose `bAutoReadyItems` is false (Off mode).
     OnDeath,
-    /// The readied roll (`AddPoolItems`): pools whose `bAutoReadyItems` is true. Off mode answers `NotYet`.
+    /// The readied roll (`WillowPawn.AddPoolItems`): pools whose `bAutoReadyItems` is true (Off mode,
+    /// `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 7, UNVERIFIED).
     Readied,
+}
+
+/// Party composition and optional controller context for evaluating runtime `ClassDropInitializationDefinition`
+/// weights (`A * B`, `NATIVE_ITEM_RULES.md` section 3 and `NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2–3,
+/// UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDropContext {
+    /// `PlayerClassIdentifierDefinition` paths of the active party players (`n` in `1..=4`).
+    pub party_classes: Vec<String>,
+    /// When rolling under a player-controller context (e.g. mission reward), that player's class identifier path
+    /// (`A = 1` for this class, `0` for all others). `None` for non-controller contexts (e.g. enemy death roll, where
+    /// `A = 1` for every class).
+    pub controller_class: Option<String>,
+    /// `GlobalsDefinition.ClassDropChance[0..4]` (defaults to [`DEFAULT_CLASS_DROP_CHANCE`]).
+    pub class_drop_chance: [f32; 4],
+}
+
+impl ClassDropContext {
+    /// A party of `party_classes` under a non-controller context (such as an enemy death roll) using stock
+    /// [`DEFAULT_CLASS_DROP_CHANCE`].
+    pub fn new(party_classes: Vec<String>) -> Self {
+        ClassDropContext {
+            party_classes,
+            controller_class: None,
+            class_drop_chance: DEFAULT_CLASS_DROP_CHANCE,
+        }
+    }
+
+    /// Evaluates under a player controller of `class_id` (`A = 1` only for `class_id`, `0` for all other classes).
+    pub fn with_controller_class(mut self, class_id: impl Into<String>) -> Self {
+        self.controller_class = Some(class_id.into());
+        self
+    }
+
+    /// Overrides `GlobalsDefinition.ClassDropChance[0..4]`.
+    pub fn with_class_drop_chance(mut self, chances: [f32; 4]) -> Self {
+        self.class_drop_chance = chances;
+        self
+    }
+}
+
+/// Evaluates the runtime `ClassDropInitializationDefinition` weight `A * B` for `class_id`
+/// (`NATIVE_ITEM_RULES.md` section 3; `NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2–3 and 10.2, UNVERIFIED in game):
+///
+/// - `A`: `1.0` when `ctx.controller_class` is `None` or equals `class_id`, else `0.0`.
+/// - `B`: let `n = ctx.party_classes.len()`, `C = loaded_class_count`. If `n` is outside `1..=4`, `B = 0.0`.
+///   Otherwise let `f = ctx.class_drop_chance[n - 1]` and `k` be the number of party players matching `class_id`:
+///   - `k >= 1`: `B = k * f`
+///   - `k == 0`: `B = (1 - n * f) / C` (`0.0` when `C == 0`).
+pub fn class_drop_weight(
+    class_id: &str,
+    loaded_class_count: usize,
+    ctx: &ClassDropContext,
+) -> Result<f32, ItemError> {
+    let a = match ctx.controller_class.as_deref() {
+        None => 1.0f32,
+        Some(ctrl) if ctrl == class_id => 1.0f32,
+        Some(_) => 0.0f32,
+    };
+    let n = ctx.party_classes.len();
+    if !(1..=4).contains(&n) {
+        return Ok(0.0);
+    }
+    let f = ctx.class_drop_chance[n - 1];
+    if !f.is_finite() {
+        return Err(bad(format!(
+            "ClassDropChance[{}] is non-finite ({f})",
+            n - 1
+        )));
+    }
+    let k = ctx
+        .party_classes
+        .iter()
+        .filter(|c| c.as_str() == class_id)
+        .count();
+    let b = if k >= 1 {
+        (k as f32) * f
+    } else if loaded_class_count == 0 {
+        0.0
+    } else {
+        (1.0f32 - (n as f32) * f) / (loaded_class_count as f32)
+    };
+    let w = a * b;
+    if !w.is_finite() {
+        return Err(bad(format!(
+            "class drop weight for {class_id} is non-finite ({w})"
+        )));
+    }
+    Ok(w)
 }
 
 /// What a caller passes besides the pool and the roll context.
@@ -1184,6 +1688,9 @@ pub struct PoolRequest {
     pub variance: Option<Pv>,
     /// The interpreter whose `sum()` the oracle ran on (Reference mode only; default [`PySum::Py314`]).
     pub python_sum: PySum,
+    /// Optional party/controller context for runtime `ClassDropInitializationDefinition` entries created by
+    /// [`PoolData::initialize_class_drops`] (Off mode only).
+    pub class_drops: Option<ClassDropContext>,
 }
 
 impl PoolRequest {
@@ -1197,6 +1704,7 @@ impl PoolRequest {
             },
             variance: None,
             python_sum: PySum::Py314,
+            class_drops: None,
         }
     }
 
@@ -1212,6 +1720,11 @@ impl PoolRequest {
 
     pub fn with_listing(mut self, listing: Listing) -> Self {
         self.listing = listing;
+        self
+    }
+
+    pub fn with_class_drops(mut self, class_drops: ClassDropContext) -> Self {
+        self.class_drops = Some(class_drops);
         self
     }
 }
@@ -1263,6 +1776,7 @@ pub fn roll_pool(
                 reg,
                 cx,
                 cap,
+                class_drops: request.class_drops.as_ref(),
             };
             off.source(source.as_str(), stage, request)
         }
@@ -1334,6 +1848,7 @@ struct Off<'r, 'c, 'a> {
     reg: &'r Registry,
     cx: &'c mut RollCx<'a>,
     cap: i32,
+    class_drops: Option<&'r ClassDropContext>,
 }
 
 /// An entry's tagged value of `kind`, `Null` when untagged.
@@ -1341,23 +1856,367 @@ fn entry_value(entry: &Pv, key: &str, kind: Kind, pool: &str) -> Result<Pv, Item
     Ok(tagged(entry, key, kind, pool)?.cloned().unwrap_or(Pv::Null))
 }
 
-/// The `NotYet` of an untagged entry probability: the struct's default is not read.
-fn untagged_probability(owner: &str, key: &str, struct_name: &str) -> ItemError {
-    NotYet::not_read(
-        format!(
-            "{owner}: an entry with no {key} (the struct default of {struct_name} is not read)"
-        ),
-        RECORD,
-    )
-    .into()
-}
-
-/// An entry's `Probability` (`BalancedInventoryData`): `NotYet` when untagged.
+/// An entry's `Probability` (`BalancedInventoryData`): cooked struct default `(1.0, None, None, 1.0)` when untagged
+/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.3, UNVERIFIED). A tagged-but-undecoded value stays `BadData`.
 fn entry_probability(entry: &Pv, key: &str, pool: &str) -> Result<Pv, ItemError> {
     match tagged(entry, key, Kind::Struct, pool)? {
         Some(v) => Ok(v.clone()),
-        None => Err(untagged_probability(pool, key, "BalancedInventoryData")),
+        None => Ok(cooked_init_data(1.0)),
     }
+}
+
+/// An entry's `bDropOnDeath` (`BalancedInventoryData`): cooked struct default `true` when untagged
+/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 9.3, UNVERIFIED). A tagged-but-undecoded value stays `BadData`.
+fn entry_drop_on_death(entry: &Pv, pool: &str) -> Result<Option<bool>, ItemError> {
+    match tagged(entry, "bDropOnDeath", Kind::Flag, pool)? {
+        Some(v) => Ok(Some(v.truthy())),
+        None => Ok(Some(true)),
+    }
+}
+
+fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
+    defs.is_some_and(|d| d.is_skipped(space, obj, prop))
+}
+
+/// `WillowGlobals` playthrough modifier table lookup (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED):
+/// indexes `WillowGlobals.PlayThroughBasedBalanceModifiers[playthrough]` directly with no clamping and no wrapping.
+/// Returns `Ok(None)` when `playthrough < 0`, when the world has no `WillowGlobals`, when `WillowGlobals` declares no
+/// `PlayThroughBasedBalanceModifiers`, or when the slot is absent / `None`.
+fn balance_modifier_for_playthrough(
+    cx: &mut RollCx<'_>,
+    playthrough: i32,
+) -> Result<Option<ObjRef>, ItemError> {
+    if playthrough < 0 {
+        return Ok(None);
+    }
+    let wg = match cx.eval.world.globals_object() {
+        Ok(Some(wg)) => wg,
+        Ok(None) => return Ok(None),
+        Err(AttrError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    ensure_loaded(&mut cx.eval, wg)?;
+
+    let bm = {
+        let WorldParts { space, defs, .. } = cx.eval.world.parts();
+        let class = space.heap.get(wg).map_err(AttrError::from)?.class;
+        let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
+            return Ok(None);
+        };
+        if is_skipped(defs.as_deref(), space, wg, prop) {
+            return Err(NotYet::not_read(
+                "WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        match space.classes.decl(prop) {
+            Some(d)
+                if d.array_dim == 1
+                    && matches!(
+                        &d.kind,
+                        PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
+                    ) => {}
+            other => {
+                return Err(bad(format!(
+                    "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+                )));
+            }
+        }
+        let val = space
+            .read(wg, PropAddr::scalar(prop))
+            .map_err(AttrError::from)?;
+        let Some(elems) = val.elements() else {
+            return Err(bad(format!(
+                "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
+                val.kind_name()
+            )));
+        };
+        let slot = usize::try_from(playthrough).ok();
+        match slot.and_then(|i| elems.get(i)) {
+            None | Some(Value::Object(None)) => None,
+            Some(Value::Object(Some(obj))) => Some(*obj),
+            Some(other) => {
+                return Err(bad(format!(
+                    "WillowGlobals.PlayThroughBasedBalanceModifiers[{playthrough}] holds {}, not an object",
+                    other.kind_name()
+                )));
+            }
+        }
+    };
+
+    if let Some(bm) = bm {
+        ensure_loaded(&mut cx.eval, bm)?;
+    }
+    Ok(bm)
+}
+
+/// Reads a `BalanceModification.MinEffectiveLevel` field (`Core.ByteProperty` in cooked `WillowGame.upk`; synthetic
+/// `IntProperty` also accepted).
+fn balance_mod_entry_level(space: &ObjectSpace, v: &Value) -> Result<i32, ItemError> {
+    let s = v.as_struct().ok_or_else(|| {
+        bad(format!(
+            "BalanceModifiers entry is {}, not a struct",
+            v.kind_name()
+        ))
+    })?;
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| bad(format!("struct {:?} has no layout", s.ty)))?;
+    let id = space.names.find("MinEffectiveLevel").ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no MinEffectiveLevel",
+            layout.path().as_str()
+        ))
+    })?;
+    let (idx, decl) = layout.field(id).ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no MinEffectiveLevel",
+            layout.path().as_str()
+        ))
+    })?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Byte { .. } | PropKind::Int) {
+        return Err(bad(format!(
+            "MinEffectiveLevel is declared as {:?}[{}], not a scalar byte or int",
+            decl.kind, decl.array_dim
+        )));
+    }
+    match usize::try_from(idx).ok().and_then(|i| s.fields.get(i)) {
+        Some(Value::Byte(b)) => Ok(i32::from(*b)),
+        Some(Value::Int(i)) => Ok(*i),
+        Some(other) => Err(bad(format!(
+            "MinEffectiveLevel holds {}, not a byte or int",
+            other.kind_name()
+        ))),
+        None => Err(bad(format!(
+            "struct {} value lacks field MinEffectiveLevel",
+            layout.path().as_str()
+        ))),
+    }
+}
+
+/// Reads an `AttributeInitializationData` struct field from a `BalanceModification` entry.
+fn balance_mod_entry_init(
+    space: &ObjectSpace,
+    v: &Value,
+    field_name: &str,
+) -> Result<InitData, ItemError> {
+    let s = v.as_struct().ok_or_else(|| {
+        bad(format!(
+            "BalanceModifiers entry is {}, not a struct",
+            v.kind_name()
+        ))
+    })?;
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| bad(format!("struct {:?} has no layout", s.ty)))?;
+    let id = space.names.find(field_name).ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no {field_name}",
+            layout.path().as_str()
+        ))
+    })?;
+    let (idx, decl) = layout.field(id).ok_or_else(|| {
+        bad(format!(
+            "struct {} declares no {field_name}",
+            layout.path().as_str()
+        ))
+    })?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Struct(_)) {
+        return Err(bad(format!(
+            "{field_name} is declared as {:?}[{}], not a scalar struct",
+            decl.kind, decl.array_dim
+        )));
+    }
+    let Some(field_val) = usize::try_from(idx).ok().and_then(|i| s.fields.get(i)) else {
+        return Err(bad(format!(
+            "struct {} value lacks field {field_name}",
+            layout.path().as_str()
+        )));
+    };
+    eval_init_data(space, field_val).map_err(ItemError::from)
+}
+
+/// Evaluates a top-level `AttributeInitializationData` property on a `BalanceModifierDefinition` object.
+fn eval_balance_mod_prop(
+    cx: &mut RollCx<'_>,
+    bm: ObjRef,
+    field_name: &str,
+    context: Option<ObjRef>,
+) -> Result<f32, ItemError> {
+    let data = {
+        let WorldParts { space, defs, .. } = cx.eval.world.parts();
+        let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+        let Some(prop) = space.prop(class, field_name) else {
+            return Err(bad(format!(
+                "BalanceModifierDefinition declares no {field_name}"
+            )));
+        };
+        if is_skipped(defs.as_deref(), space, bm, prop) {
+            return Err(NotYet::not_read(
+                format!("BalanceModifierDefinition.{field_name} was skipped during decode"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        match space.classes.decl(prop) {
+            Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Struct(_)) => {}
+            other => {
+                return Err(bad(format!(
+                    "BalanceModifierDefinition.{field_name} has invalid layout {other:?}"
+                )));
+            }
+        }
+        let val = space
+            .read(bm, PropAddr::scalar(prop))
+            .map_err(AttrError::from)?;
+        eval_init_data(space, val).map_err(ItemError::from)?
+    };
+    let val = cx.sys.evaluate_init(&data, context, None, &mut cx.eval)?;
+    if !val.is_finite() {
+        return Err(bad(format!(
+            "BalanceModifierDefinition.{field_name} evaluated to non-finite {val}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Scans `bm.BalanceModifiers` backwards for the first entry with `MinEffectiveLevel <= stage` and evaluates
+/// `field_name` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.2, UNVERIFIED).
+fn eval_balance_mod_stage_entry(
+    cx: &mut RollCx<'_>,
+    bm: ObjRef,
+    stage: i32,
+    field_name: &str,
+    context: Option<ObjRef>,
+) -> Result<Option<f32>, ItemError> {
+    let data = {
+        let WorldParts { space, defs, .. } = cx.eval.world.parts();
+        let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+        let Some(prop) = space.prop(class, "BalanceModifiers") else {
+            return Err(bad(
+                "BalanceModifierDefinition declares no BalanceModifiers",
+            ));
+        };
+        if is_skipped(defs.as_deref(), space, bm, prop) {
+            return Err(NotYet::not_read(
+                "BalanceModifierDefinition.BalanceModifiers was skipped during decode",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        match space.classes.decl(prop) {
+            Some(d)
+                if d.array_dim == 1
+                    && matches!(
+                        &d.kind,
+                        PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))
+                    ) => {}
+            other => {
+                return Err(bad(format!(
+                    "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
+                )));
+            }
+        }
+        let val = space
+            .read(bm, PropAddr::scalar(prop))
+            .map_err(AttrError::from)?;
+        let Some(entries) = val.elements() else {
+            return Err(bad(format!(
+                "BalanceModifierDefinition.BalanceModifiers holds {}, not an array",
+                val.kind_name()
+            )));
+        };
+        let mut matched = None;
+        for entry in entries.iter().rev() {
+            let min_level = balance_mod_entry_level(space, entry)?;
+            if min_level <= stage {
+                matched = Some(balance_mod_entry_init(space, entry, field_name)?);
+                break;
+            }
+        }
+        matched
+    };
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let val = cx.sys.evaluate_init(&data, context, None, &mut cx.eval)?;
+    if !val.is_finite() {
+        return Err(bad(format!(
+            "BalanceModification.{field_name} evaluated to non-finite {val}"
+        )));
+    }
+    Ok(Some(val))
+}
+
+/// `BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier(GameStage)`
+/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 5, UNVERIFIED):
+/// - `playthrough >= 2`: scans `PlayThroughBasedBalanceModifiers[playthrough].BalanceModifiers` backwards for
+///   `MinEffectiveLevel <= stage` and evaluates `ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with no context.
+/// - `playthrough == 0` or `1`: looks up hardcoded index `2` (`BalanceMod_PT3`) and evaluates
+///   `ChestItemPool_Weight_2_Uncommon_PT1_Multiplier` / `_PT2_Multiplier` with no context.
+/// - Missing object, unmatched stage, negative or out-of-range playthrough, or `abs(result) < 1e-8` yields `1.0`.
+fn uncommon_chest_multiplier_for(
+    cx: &mut RollCx<'_>,
+    playthrough: i32,
+    stage: i32,
+) -> Result<f32, ItemError> {
+    let mut result = 1.0f32;
+    if playthrough >= 2 {
+        if let Some(bm) = balance_modifier_for_playthrough(cx, playthrough)?
+            && let Some(v) = eval_balance_mod_stage_entry(
+                cx,
+                bm,
+                stage,
+                "ChestItemPool_Weight_2_Uncommon_PT3_Multiplier",
+                None,
+            )?
+        {
+            result = v;
+        }
+    } else if playthrough == 0 || playthrough == 1 {
+        if let Some(bm) = balance_modifier_for_playthrough(cx, 2)? {
+            let field = if playthrough == 0 {
+                "ChestItemPool_Weight_2_Uncommon_PT1_Multiplier"
+            } else {
+                "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier"
+            };
+            result = eval_balance_mod_prop(cx, bm, field, None)?;
+        }
+    }
+    if result.abs() < 1e-8 {
+        result = 1.0;
+    }
+    Ok(result)
+}
+
+/// `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)`
+/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 6, UNVERIFIED):
+/// - `playthrough < 2` (including negative), missing/unpopulated slot, out-of-range index, or unmatched `stage`
+///   returns `1.0`.
+/// - `playthrough >= 2`: scans `PlayThroughBasedBalanceModifiers[playthrough].BalanceModifiers` backwards for
+///   `MinEffectiveLevel <= stage` and evaluates `AmmoDropsPerPlayerMultiplier` with `context`, returning it directly
+///   with **no `1e-8` clamp**.
+fn ammo_multiplier_for(
+    cx: &mut RollCx<'_>,
+    playthrough: i32,
+    stage: i32,
+    context: Option<ObjRef>,
+) -> Result<f32, ItemError> {
+    if playthrough < 2 {
+        return Ok(1.0);
+    }
+    if let Some(bm) = balance_modifier_for_playthrough(cx, playthrough)?
+        && let Some(v) =
+            eval_balance_mod_stage_entry(cx, bm, stage, "AmmoDropsPerPlayerMultiplier", context)?
+    {
+        return Ok(v);
+    }
+    Ok(1.0)
 }
 
 /// An entry's object path, `None` when untagged, null or empty.
@@ -1416,7 +2275,10 @@ impl Off<'_, '_, '_> {
     }
 
     /// An `AttributeInitializationData` through the evaluator with no context source. An untagged
-    /// `BaseValueScaleConstant` is the struct default 1 and an untagged constant 0 (as W4-ROLL reads them).
+    /// `BaseValueScaleConstant` is the struct default 1 and an untagged constant 0 (as W4-ROLL reads them). Runtime
+    /// class-drop entries created by [`PoolData::initialize_class_drops`] evaluate `A * B` via [`class_drop_weight`]
+    /// when [`PoolRequest::class_drops`] is provided (or fall back to the class's `ClassDropInitializationDefinition`
+    /// object in `cx.known` / `DefStore`).
     fn init(&mut self, init: &Pv) -> Result<f32, ItemError> {
         let number = |v: &Pv, default: f32| -> Result<f32, ItemError> {
             match v {
@@ -1428,6 +2290,43 @@ impl Off<'_, '_, '_> {
                     .ok_or_else(|| bad(format!("a number expected, got {}", other.to_json()))),
             }
         };
+        if let Some(Pv::Str(class_id)) = init.get(CLASS_DROP_CLASS_KEY) {
+            let scale = number(init.at("BaseValueScaleConstant"), 1.0)?;
+            if let Some(ctx) = self.class_drops {
+                let w = class_drop_weight(
+                    class_id,
+                    self.pools.player_class_identifiers.len(),
+                    ctx,
+                )?;
+                let out = w * scale;
+                if !out.is_finite() {
+                    return Err(bad(format!("scaled class drop weight is non-finite ({out})")));
+                }
+                return Ok(out);
+            }
+            if let Ok(props) = self.pools.props(class_id)
+                && let Some(def_path) =
+                    entry_path(&props, "ClassDropInitializationDefinition", class_id)?
+                && let Ok(def_obj) = self.find(&def_path)
+            {
+                let data = InitData {
+                    base_value_constant: number(init.at("BaseValueConstant"), 0.0)?,
+                    base_value_attribute: None,
+                    initialization_definition: Some(def_obj),
+                    base_value_scale_constant: scale,
+                };
+                let sys = self.cx.sys;
+                return Ok(sys.evaluate_init(&data, None, None, &mut self.cx.eval)?);
+            }
+            return Err(NotYet::layer_absent(
+                format!(
+                    "evaluating runtime ClassDropInitializationDefinition for {class_id} without a ClassDropContext"
+                ),
+                "ow-world",
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let data = InitData {
             base_value_constant: number(init.at("BaseValueConstant"), 0.0)?,
             base_value_attribute: self.find_opt(init.at("BaseValueAttribute"))?,
@@ -1467,41 +2366,40 @@ impl Off<'_, '_, '_> {
         Ok((min, max))
     }
 
-    /// A pool's `BalancedItems`. A `KeyedItemPoolDefinition` with none is `NotYet`: on the installed game all 83
-    /// tag only `Key` and `bAutoReadyItems`, and how a key yields items is not read.
+    /// A pool's `BalancedItems`: runtime entries populated by [`PoolData::initialize_class_drops`] when present,
+    /// otherwise the package's `BalancedItems` (with any keyed-pool inner probability override applied). Both
+    /// `KeyedItemPoolDefinition` and global class mod pools roll strictly over `BalancedItems` at roll time
+    /// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2–3, UNVERIFIED): empty means no entries.
     fn entries(&self, pool: &str) -> Result<Vec<Pv>, ItemError> {
-        let entries = self
-            .pools
-            .field(pool, "BalancedItems", Kind::Array)?
-            .items()
-            .to_vec();
-        if entries.is_empty() && short(self.pools.class_of(pool)) == "KeyedItemPoolDefinition" {
-            return Err(NotYet::not_read(
-                format!(
-                    "{pool}: a keyed pool with no entries of its own (how its Key yields items)"
-                ),
-                RECORD,
-            )
-            .into());
+        let mut entries = if let Some(runtime) = self.pools.runtime_entries.get(pool) {
+            runtime.clone()
+        } else {
+            self.pools
+                .field(pool, "BalancedItems", Kind::Array)?
+                .items()
+                .to_vec()
+        };
+        if let Some(&(base_const, scale_const)) = self.pools.runtime_inner_prob_override.get(pool)
+            && entries.len() == 1
+            && let Some(Pv::Map(entry_map)) = entries.get_mut(0)
+        {
+            let prob_entry = entry_map
+                .entry("Probability".to_string())
+                .or_insert_with(|| cooked_init_data(1.0));
+            if let Pv::Map(prob_map) = prob_entry {
+                prob_map.insert("BaseValueConstant".to_string(), Pv::Float(f64::from(base_const)));
+                prob_map.insert(
+                    "BaseValueScaleConstant".to_string(),
+                    Pv::Float(f64::from(scale_const)),
+                );
+            }
         }
         Ok(entries)
     }
 
-    /// Whether `pool` has entries of its own; a global class mod pool, empty in the packages and filled at run time,
-    /// is `NotYet`.
+    /// Whether `pool` has entries (`BalancedItems` non-empty).
     fn has_entries(&self, pool: &str) -> Result<bool, ItemError> {
-        let has = !self.entries(pool)?.is_empty();
-        if !has && pool.starts_with(CLASS_MOD_POOLS) {
-            return Err(NotYet::not_read(
-                format!(
-                    "{pool}: the run-time fill of the class mod pools (decision 2026-11-13-04; what triggers it and \
-                     the class identifier list are open)"
-                ),
-                RECORD,
-            )
-            .into());
-        }
-        Ok(has)
+        Ok(!self.entries(pool)?.is_empty())
     }
 
     /// The pool gate (window and a reachable entry) at `stage`; `seen` is the path of pools being gated above, and a
@@ -1583,7 +2481,7 @@ impl Off<'_, '_, '_> {
             .truthy();
         let mut list: Vec<(Candidate, f32)> = Vec::new();
         for entry in self.entries(pool)? {
-            let drop = flag(&entry_value(&entry, "bDropOnDeath", Kind::Flag, pool)?);
+            let drop = entry_drop_on_death(&entry, pool)?;
             // Read where it is used: an entry with neither a pool nor a balance needs none.
             let probability = || entry_probability(&entry, "Probability", pool);
             if let Some(sub) = entry_path(&entry, "ItmPoolDefinition", pool)?
@@ -1594,16 +2492,16 @@ impl Off<'_, '_, '_> {
                     .at("InitializationDefinition")
                     .as_str()
                     .unwrap_or("");
-                if uncommon && object_name(def) == "Weight_2_Uncommon" {
-                    return Err(NotYet::not_read(
-                        format!(
-                            "{pool}: the uncommon chest multiplier (GetUncommonChestItemPoolWeightMultiplier's values)"
-                        ),
-                        RECORD,
-                    )
-                    .into());
-                }
                 let mut w = self.init(&probability)?;
+                if uncommon && object_name(def) == "Weight_2_Uncommon" {
+                    let pt = i32::from(self.cx.balance.playthrough.index());
+                    w *= uncommon_chest_multiplier_for(self.cx, pt, stage)?;
+                    if !w.is_finite() {
+                        return Err(bad(format!(
+                            "{pool}: uncommon chest multiplier produced non-finite weight {w}"
+                        )));
+                    }
+                }
                 if !self.gate(&sub, stage, seen)? {
                     w = 0.0;
                 }
@@ -1661,10 +2559,11 @@ impl Off<'_, '_, '_> {
         }
     }
 
-    /// One draw over the list in single precision: the first closed interval holding `r`.
-    fn draw(&mut self, list: &[(Candidate, f32)]) -> Result<usize, ItemError> {
+    /// One draw over the list in single precision: the first closed interval holding `r`, or `None` when rounding
+    /// leaves `r` strictly past every interval (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED).
+    fn draw(&mut self, list: &[(Candidate, f32)]) -> Result<Option<usize>, ItemError> {
         let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
-        single_draw(list.iter().map(|(_, w)| *w), rng.rand15())
+        Ok(single_draw(list.iter().map(|(_, w)| *w), rng.rand15()))
     }
 
     /// `SpawnBalancedInventoryFromPool` on `pool`. `chain` is the spawn path above it; a pool already on it is a
@@ -1698,7 +2597,11 @@ impl Off<'_, '_, '_> {
             if list.is_empty() {
                 continue;
             }
-            let i = self.draw(&list)?;
+            let Some(i) = self.draw(&list)? else {
+                // Single-precision interval miss (NATIVE_ITEM_POOL_ROLL_GAPS.md section 8, UNVERIFIED):
+                // spawns nothing for this iteration (no last-entry fallback, no retry) and continues.
+                continue;
+            };
             match &list[i].0 {
                 Candidate::Pool { path, drop } => {
                     let flag = and_flags(*drop, may_drop);
@@ -1792,20 +2695,12 @@ impl Off<'_, '_, '_> {
         Ok(out)
     }
 
-    /// `GetAmmoDropsPerPlayerMultiplier` (NATIVE_LOOT.md): 1.0 below playthrough index 2 (UNVERIFIED, read from
-    /// native code); from index 2 the `BalanceModifiers` entry's value, which is not read (`NotYet`).
-    fn ammo_multiplier(&self, pool: &str) -> Result<f32, ItemError> {
-        if self.cx.balance.playthrough.index() < 2 {
-            return Ok(1.0);
-        }
-        Err(NotYet::not_read(
-            format!(
-                "{pool}: the per-player ammo multiplier from playthrough index 2 (GetAmmoDropsPerPlayerMultiplier's \
-                 BalanceModifiers values)"
-            ),
-            RECORD,
-        )
-        .into())
+    /// `GetAmmoDropsPerPlayerMultiplier` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 6, UNVERIFIED): 1.0 below
+    /// playthrough index 2, when no matching `BalanceModifierDefinition` / stage entry exists, or when out of range;
+    /// otherwise `AmmoDropsPerPlayerMultiplier` with no `1e-8` clamp.
+    fn ammo_multiplier(&mut self, stage: i32) -> Result<f32, ItemError> {
+        let pt = i32::from(self.cx.balance.playthrough.index());
+        ammo_multiplier_for(self.cx, pt, stage, None)
     }
 
     fn source(
@@ -1826,41 +2721,59 @@ impl Off<'_, '_, '_> {
             self.pool(source, stage, variance, Some(true), &[], &mut drops)?;
             return Ok(drops);
         }
-        if request.listing == Listing::Readied {
-            return Err(NotYet::not_read(
-                "the readied roll of bAutoReadyItems pools (whether AddPoolItems tests the pool probability)",
-                RECORD,
-            )
-            .into());
-        }
+        let want_readied = match request.listing {
+            Listing::Readied => true,
+            Listing::OnDeath => false,
+            Listing::Every => {
+                return Err(ItemError::WrongMode {
+                    call: "roll_pool with every listed pool (the oracle's reading)",
+                    mode: self.cx.mode,
+                });
+            }
+        };
         for (pool, probability) in self.listed(source)? {
-            // bAutoReadyItems: class default true; the death roll keeps the pools that set it false.
-            if flag(&self.pools.field(&pool, "bAutoReadyItems", Kind::Flag)?) != Some(false) {
+            // bAutoReadyItems: class default true; AddPoolItems keeps true, DropLootOnDeath keeps false.
+            let auto_ready = self
+                .pools
+                .field(&pool, "bAutoReadyItems", Kind::Flag)?
+                .truthy();
+            if auto_ready != want_readied {
                 continue;
             }
-            if matches!(probability, Pv::Null) {
-                return Err(untagged_probability(
-                    &pool,
-                    "PoolProbability",
-                    "ItemPoolInfo",
-                ));
-            }
-            let def = probability
-                .at("InitializationDefinition")
-                .as_str()
-                .unwrap_or("");
-            // The multiplier first: from playthrough index 2 it is NotYet before anything is evaluated.
-            let multiplier = if object_name(def) == "AmmoDrops_PerPlayer" {
-                self.ammo_multiplier(&pool)?
+            // Both AddPoolItems and DropLootOnDeath draw FRand() BEFORE evaluating PoolProbability and BEFORE
+            // checking chance > 0.0 (NATIVE_ITEM_POOL_ROLL_GAPS.md section 7, UNVERIFIED).
+            let r = {
+                let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
+                frand_f32(rng)
+            };
+            let probability = if matches!(probability, Pv::Null) {
+                // Cooked ItemPoolInfo.PoolProbability struct default: (0.0, None, None, 1.0) (section 9.3).
+                cooked_init_data(0.0)
             } else {
+                probability
+            };
+            let chance = self.init(&probability)?;
+            let multiplier = if !want_readied {
+                let def = probability
+                    .at("InitializationDefinition")
+                    .as_str()
+                    .unwrap_or("");
+                if object_name(def) == "AmmoDrops_PerPlayer" {
+                    self.ammo_multiplier(stage)?
+                } else {
+                    1.0
+                }
+            } else {
+                // WillowPawn.AddPoolItems does NOT apply GetAmmoDropsPerPlayerMultiplier (section 7).
                 1.0
             };
-            let chance = self.init(&probability)? * multiplier;
-            if chance <= 0.0 {
-                continue;
+            let effective = chance * multiplier;
+            if !effective.is_finite() {
+                return Err(bad(format!(
+                    "{pool}: effective pool probability is non-finite ({effective})"
+                )));
             }
-            let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
-            if frand_f32(rng) <= chance {
+            if effective > 0.0 && r <= effective {
                 self.pool(&pool, stage, variance, Some(true), &[], &mut drops)?;
             }
         }
@@ -1880,23 +2793,24 @@ fn add_candidate(list: &mut Vec<(Candidate, f32)>, c: Candidate, w: f32) {
     }
 }
 
-/// The single-precision pool draw: `r = total * rand / 32767`, the first closed interval holding `r`; `NotYet` when
-/// rounding leaves `r` past every interval (what the native does then is not read).
-fn single_draw(weights: impl Iterator<Item = f32> + Clone, rand: u16) -> Result<usize, ItemError> {
+/// The single-precision pool draw: `r = total * (float)rand() * (1.0f / 32767.0f)`, the first closed interval
+/// holding `r`; returns `None` when rounding leaves `r` strictly past every interval or the candidate list is empty
+/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED: no last-entry fallback and no retry).
+fn single_draw(weights: impl Iterator<Item = f32> + Clone, rand: u16) -> Option<usize> {
     let total = weights.clone().fold(0.0f32, |t, w| t + w);
-    let r = total * f32::from(rand) / 32_767.0;
+    let r = total * f32::from(rand) * (1.0f32 / 32_767.0f32);
+    single_draw_at(weights, r)
+}
+
+fn single_draw_at(weights: impl Iterator<Item = f32>, r: f32) -> Option<usize> {
     let mut running = 0.0f32;
     for (i, w) in weights.enumerate() {
         if running <= r && r <= running + w {
-            return Ok(i);
+            return Some(i);
         }
         running += w;
     }
-    Err(NotYet::not_read(
-        "a single-precision pool draw past every interval (what the native does then)",
-        RECORD,
-    )
-    .into())
+    None
 }
 
 /// The `ItemPoolInfo` entries of a list with a pool, in order (Off mode: an undecoded value is `BadData`).
@@ -2744,6 +3658,7 @@ mod tests {
             reg: &fx.reg,
             cx: &mut cx,
             cap: 50,
+            class_drops: None,
         };
         let list = off
             .candidates("Off.Gear", 8, None, &mut vec!["Off.Gear".to_string()])
@@ -2780,14 +3695,14 @@ mod tests {
         // Off.Untagged has no Quantity: the default object (here the fixture's Off.Default) gives 1.
         let drops = fx.off("Off.Untagged", 8, 3).unwrap();
         assert_eq!(drops.len(), 1);
-        // An untagged entry flag: its struct default is not read.
-        assert_eq!(drops[0].drop_on_death, None);
-        // Without a default object, the field is NotYet.
+        // Untagged BalancedInventoryData.bDropOnDeath defaults to true (NATIVE_ITEM_POOL_ROLL_GAPS.md section 9.3).
+        assert_eq!(drops[0].drop_on_death, Some(true));
+        // Without a Default__ItemPoolDefinition in the scan, cooked WillowGame.upk defaults apply (Quantity = 1.0).
         let bare = PoolData::new(fx.fx.input.clone()).unwrap();
-        assert!(matches!(
-            bare.field("Off.Untagged", "Quantity", Kind::Struct),
-            Err(ItemError::NotYet(_))
-        ));
+        assert_eq!(
+            bare.field("Off.Untagged", "Quantity", Kind::Struct).unwrap(),
+            cooked_init_data(1.0)
+        );
         assert_eq!(
             bare.field("Off.Gear", "Quantity", Kind::Struct).unwrap(),
             fx.fx
@@ -2798,14 +3713,23 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_answers_not_yet_where_the_records_stop() {
+    fn off_mode_handles_retired_gaps_and_enforces_mode_boundaries() {
         let fx = OffFx::new("off-notyet");
-        let not_read = |r: Result<Vec<PoolDrop>, ItemError>| matches!(r, Err(ItemError::NotYet(n)) if n.missing == Missing::NotRead);
-        assert!(not_read(fx.off("Off.ClassMods", 8, 1)));
+        // Unfilled global class mod pool is empty: gate fails, 0 drops, 0 RNG draws.
+        let (cm_drops, mut cm_rng) = fx.roll(
+            "Off.ClassMods",
+            8,
+            1,
+            ParityMode::Off,
+            &PoolRequest::for_mode(ParityMode::Off),
+        );
+        assert_eq!(cm_drops.unwrap(), vec![]);
+        assert_eq!(cm_rng.rand15(), 41);
+        // The readied roll keeps only pools whose bAutoReadyItems is true (Off.Gear, Quantity 3).
         let readied = PoolRequest::for_mode(ParityMode::Off).with_listing(Listing::Readied);
-        assert!(not_read(
-            fx.roll("Off.List", 8, 1, ParityMode::Off, &readied).0
-        ));
+        let ready_drops = fx.roll("Off.List", 8, 1, ParityMode::Off, &readied).0.unwrap();
+        assert_eq!(ready_drops.len(), 3);
+        assert!(ready_drops.iter().all(|d| d.chain == ["Off.Gear"]));
         // The death roll keeps only the pool whose bAutoReadyItems is false.
         let death = fx.off("Off.List", 8, 1).unwrap();
         assert_eq!(death.len(), 1);
@@ -2875,7 +3799,7 @@ mod tests {
             KEYED,
             vec![items(vec![off_entry(SHIELD, 1.0, Some(true))])],
         );
-        p.add("Off.KeyedEmpty", KEYED, vec![("Key", V::Name("SomeKey"))]);
+        p.add("Off.KeyedEmpty", KEYED, vec![("Key", V::Int(999))]);
         p.add("Gate10", ATTR, vec![]);
         p.add(
             "Off.Max",
@@ -3066,10 +3990,16 @@ mod tests {
         let fx = OffFx::new("off-keyed");
         // Default__KeyedItemPoolDefinition tags no Quantity: Default__ItemPoolDefinition's 1 applies.
         assert_eq!(fx.off("Off.Keyed", 8, 1).unwrap().len(), 1);
-        assert!(matches!(
-            fx.off("Off.KeyedEmpty", 8, 1),
-            Err(ItemError::NotYet(n)) if n.missing == Missing::NotRead
-        ));
+        // An empty KeyedItemPoolDefinition has no roll-time special branch: gate fails, 0 drops, 0 RNG draws.
+        let (empty_drops, mut empty_rng) = fx.roll(
+            "Off.KeyedEmpty",
+            8,
+            1,
+            ParityMode::Off,
+            &PoolRequest::for_mode(ParityMode::Off),
+        );
+        assert_eq!(empty_drops.unwrap(), vec![]);
+        assert_eq!(empty_rng.rand15(), 41);
         assert_eq!(
             fx.fx
                 .pools
@@ -3080,7 +4010,7 @@ mod tests {
                 .field("Off.Default", "Quantity", Kind::Struct)
                 .unwrap()
         );
-        // The chain's end: no object, false, an empty array; a struct is NotYet.
+        // The chain's end: no object, false, an empty array, and cooked AttributeInitializationData (0, None, None, 1).
         assert_eq!(
             fx.fx
                 .pools
@@ -3106,10 +4036,13 @@ mod tests {
                 .unwrap(),
             Pv::List(vec![])
         );
-        assert!(matches!(
-            fx.fx.pools.field("Off.Keyed", "Probability", Kind::Struct),
-            Err(ItemError::NotYet(_))
-        ));
+        assert_eq!(
+            fx.fx
+                .pools
+                .field("Off.Keyed", "Probability", Kind::Struct)
+                .unwrap(),
+            cooked_init_data(0.0)
+        );
         // A tagged value that did not decode is BadData, never read as untagged.
         let undecoded = Pv::Map(DetMap::from([("Quantity".to_string(), Pv::Null)]));
         assert!(matches!(
@@ -3147,14 +4080,13 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_multipliers_answer_where_the_record_stops() {
+    fn off_mode_multipliers_default_to_one_without_balance_modifier() {
         let fx = OffFx::new("off-multipliers");
-        let not_read = |r: Result<Vec<PoolDrop>, ItemError>| matches!(r, Err(ItemError::NotYet(n)) if n.missing == Missing::NotRead);
-        assert!(not_read(fx.off("Off.Uncommon", 8, 1)));
-        // The per-player ammo multiplier: NotYet from playthrough index 2, 1.0 below it.
-        assert!(not_read(fx.roll_snap("Off.AmmoList", &snap_uvhm(8), 1)));
         let snap = snapshot(8);
+        let uvhm = snap_uvhm(8);
         let mut world = TestWorld::new();
+        let uncommon_def = constant_definition(&mut world, 1.0);
+        let ammo_def = constant_definition(&mut world, 1.0);
         let mut rng = CrtRand::new(1);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
         let mut cx = RollCx::new(
@@ -3163,14 +4095,46 @@ mod tests {
             &fx.sys,
             &fx.data,
             ParityMode::Off,
-        );
-        let off = Off {
+        )
+        .with_known("GD_PoolTest.Weight_2_Uncommon", uncommon_def)
+        .with_known("GD_PoolTest.AmmoDrops_PerPlayer", ammo_def);
+        // Without a loaded BalanceMod_PT3, both uncommon chest and ammo multipliers yield 1.0.
+        let drops = roll_pool(
+            &fx.fx.pools,
+            Some(&fx.reg),
+            &ObjectPath::parse("Off.Uncommon").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Off),
+            &mut cx,
+        )
+        .unwrap();
+        assert_eq!(drops.len(), 1);
+        let mut off = Off {
             pools: &fx.fx.pools,
             reg: &fx.reg,
             cx: &mut cx,
             cap: 50,
+            class_drops: None,
         };
-        assert_eq!(off.ammo_multiplier("Off.Death").unwrap(), 1.0);
+        assert_eq!(off.ammo_multiplier(8).unwrap(), 1.0);
+
+        // UVHM without BalanceMod_PT3 also yields 1.0 and fires Off.AmmoList.
+        let mut cx_uvhm = RollCx::new(
+            &uvhm,
+            EvalCx::new(&mut rw),
+            &fx.sys,
+            &fx.data,
+            ParityMode::Off,
+        )
+        .with_known("GD_PoolTest.AmmoDrops_PerPlayer", ammo_def);
+        let ammo_drops = roll_pool(
+            &fx.fx.pools,
+            Some(&fx.reg),
+            &ObjectPath::parse("Off.AmmoList").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Off),
+            &mut cx_uvhm,
+        )
+        .unwrap();
+        assert_eq!(ammo_drops.len(), 1);
     }
 
     #[test]
@@ -3194,14 +4158,15 @@ mod tests {
         assert_eq!(shown, [("A".to_string(), 5.0), ("C".to_string(), 1.0)]);
         // The draw: total 6, rand 0 -> A, rand 32767 -> C (the closed last interval).
         let ws = [5.0f32, 1.0];
-        assert_eq!(single_draw(ws.iter().copied(), 0).unwrap(), 0);
-        assert_eq!(single_draw(ws.iter().copied(), 32_767).unwrap(), 1);
-        // Weights whose single-precision total times 32767 over 32767 lands past the last interval: NotYet.
-        let past = [f32::from_bits(0x4013_1c7f), f32::from_bits(0x3fc6_4701)];
-        assert!(matches!(
-            single_draw(past.iter().copied(), 32_767),
-            Err(ItemError::NotYet(n)) if n.missing == Missing::NotRead
-        ));
+        assert_eq!(single_draw(ws.iter().copied(), 0), Some(0));
+        assert_eq!(single_draw(ws.iter().copied(), 32_767), Some(1));
+        // Empty list or r strictly past every accumulated interval returns None (no last-entry fallback, no error).
+        assert_eq!(single_draw(std::iter::empty(), 0), None);
+        assert_eq!(single_draw_at(ws.iter().copied(), 6.001), None);
+        // Single-precision overflow on total * rand puts r past every interval -> None.
+        let big = [1.0e35f32, 1.0e35f32];
+        assert_eq!(single_draw(big.iter().copied(), 32_767), None);
+        assert_eq!(single_draw(big.iter().copied(), 0), Some(0));
     }
 
     // ---- review r2 ----
@@ -3280,14 +4245,32 @@ mod tests {
         );
     }
 
-    /// An `AttributeInitializationDefinition` whose value is an integer random variance from `low` to `high` (the
-    /// field names the evaluator reads; every other field at its zero value: no formula, no condition, no range).
-    fn random_definition(world: &mut TestWorld, low: f32, high: f32) -> ObjRef {
-        use ow_object::heap::Origin;
-        use ow_object::ids::{PropAddr, StructId};
+    fn ensure_init_def_class(
+        world: &mut TestWorld,
+    ) -> (
+        ow_object::ids::ClassId,
+        ow_object::ids::StructId,
+        ow_object::ids::StructId,
+        ow_object::ids::StructId,
+    ) {
         use ow_object::layout::{PropKind, PropertyDecl};
-        use ow_object::value::Value;
         let space = &mut world.space;
+        let prefix = "Engine.AttributeInitializationDefinition.";
+        if let Some(class) = space.classes.by_path("Engine.AttributeInitializationDefinition") {
+            let aid = space
+                .classes
+                .struct_by_path(&format!("{prefix}AttributeInitializationData"))
+                .unwrap();
+            let conditional = space
+                .classes
+                .struct_by_path(&format!("{prefix}ConditionalInitializationExpressions"))
+                .unwrap();
+            let variance = space
+                .classes
+                .struct_by_path(&format!("{prefix}Variance"))
+                .unwrap();
+            return (class, aid, conditional, variance);
+        }
         let object = space.classes.by_path("Core.Object").unwrap();
         let decl = |space: &mut ow_object::heap::ObjectSpace, n: &str, k: PropKind| {
             PropertyDecl::new(space.names.intern(n), k)
@@ -3298,7 +4281,6 @@ mod tests {
             let decls = fields.into_iter().map(|(n, k)| decl(space, n, k)).collect();
             space.classes.define_struct(path, None, decls).unwrap()
         };
-        let prefix = "Engine.AttributeInitializationDefinition.";
         let aid = st(
             space,
             &format!("{prefix}AttributeInitializationData"),
@@ -3317,10 +4299,22 @@ mod tests {
             &format!("{prefix}BalanceFormula"),
             vec![("bEnabled", PropKind::Bool)],
         );
+        let entry = st(
+            space,
+            &format!("{prefix}ConditionalExpression"),
+            vec![("BaseValueIfTrue", PropKind::Struct(aid))],
+        );
         let conditional = st(
             space,
             &format!("{prefix}ConditionalInitializationExpressions"),
-            vec![("bEnabled", PropKind::Bool)],
+            vec![
+                ("bEnabled", PropKind::Bool),
+                (
+                    "ConditionalExpressionList",
+                    PropKind::Array(Box::new(PropKind::Struct(entry))),
+                ),
+                ("DefaultBaseValue", PropKind::Struct(aid)),
+            ],
         );
         let variance = st(
             space,
@@ -3361,24 +4355,33 @@ mod tests {
                 decls,
             )
             .unwrap();
-        let value =
-            |space: &mut ow_object::heap::ObjectSpace, ty: StructId, fields: Vec<(&str, Value)>| {
-                let mut v = space.classes.struct_defaults(ty).unwrap();
-                for (n, x) in fields {
-                    let id = space.names.find(n).unwrap();
-                    let at = space
-                        .classes
-                        .struct_layout(ty)
-                        .unwrap()
-                        .field(id)
-                        .unwrap()
-                        .0;
-                    v.struct_mut().unwrap().fields[at as usize] = x;
-                }
-                v
-            };
-        let k = |space: &mut ow_object::heap::ObjectSpace, x: f32| {
-            value(
+        (class, aid, conditional, variance)
+    }
+
+    fn set_struct_fields(
+        space: &ow_object::heap::ObjectSpace,
+        ty: ow_object::ids::StructId,
+        fields: Vec<(&str, ow_object::value::Value)>,
+    ) -> ow_object::value::Value {
+        let mut v = space.classes.struct_defaults(ty).unwrap();
+        for (n, x) in fields {
+            let id = space.names.find(n).unwrap();
+            let at = space.classes.struct_layout(ty).unwrap().field(id).unwrap().0;
+            v.struct_mut().unwrap().fields[at as usize] = x;
+        }
+        v
+    }
+
+    /// An `AttributeInitializationDefinition` whose value is an integer random variance from `low` to `high` (the
+    /// field names the evaluator reads; every other field at its zero value: no formula, no condition, no range).
+    fn random_definition(world: &mut TestWorld, low: f32, high: f32) -> ObjRef {
+        use ow_object::heap::Origin;
+        use ow_object::ids::PropAddr;
+        use ow_object::value::Value;
+        let (class, aid, _, variance) = ensure_init_def_class(world);
+        let space = &mut world.space;
+        let k = |space: &ow_object::heap::ObjectSpace, x: f32| {
+            set_struct_fields(
                 space,
                 aid,
                 vec![
@@ -3388,7 +4391,7 @@ mod tests {
             )
         };
         let (lo, hi) = (k(space, low), k(space, high));
-        let v = value(
+        let v = set_struct_fields(
             space,
             variance,
             vec![
@@ -3506,13 +4509,74 @@ mod tests {
         assert_eq!(chains(&drops), [vec!["Off.Death"], vec!["Off.Death"]]);
     }
 
-    #[test]
-    fn an_untagged_entry_probability_is_not_yet() {
-        let fx = OffFx::new("off-noprob");
-        let not_read = |r: Result<Vec<PoolDrop>, ItemError>| matches!(r, Err(ItemError::NotYet(n)) if n.missing == Missing::NotRead);
-        assert!(not_read(fx.off("Off.NoProb", 8, 1)));
-        assert!(not_read(fx.off("Off.ListNoProb", 8, 1)));
-        // A pool the death roll does not keep needs no chance.
-        assert_eq!(fx.off("Off.ListNoProbReadied", 8, 1).unwrap(), vec![]);
+    /// An `AttributeInitializationDefinition` evaluating to constant `val` with zero RNG draws (enabled
+    /// `ConditionalInitialization` with empty expression list and `DefaultBaseValue = val`).
+    fn constant_definition(world: &mut TestWorld, val: f32) -> ObjRef {
+        use ow_object::heap::Origin;
+        use ow_object::ids::PropAddr;
+        use ow_object::value::Value;
+        let (class, aid, conditional, _) = ensure_init_def_class(world);
+        let space = &mut world.space;
+        let k = set_struct_fields(
+            space,
+            aid,
+            vec![
+                ("BaseValueConstant", Value::Float(val)),
+                ("BaseValueScaleConstant", Value::Float(1.0)),
+            ],
+        );
+        let cond = set_struct_fields(
+            space,
+            conditional,
+            vec![
+                ("bEnabled", Value::Bool(true)),
+                ("DefaultBaseValue", k),
+            ],
+        );
+        let o = space
+            .alloc(class, "ConstDef", None, Origin::Runtime)
+            .unwrap();
+        let p = space.prop(class, "ConditionalInitialization").unwrap();
+        space.write(o, PropAddr::scalar(p), cond).unwrap();
+        o
     }
+
+    #[test]
+    fn untagged_entry_probabilities_use_cooked_struct_defaults() {
+        let fx = OffFx::new("off-noprob");
+        // BalancedInventoryData.Probability defaults to (1.0, None, None, 1.0), bDropOnDeath defaults to true.
+        let drops = fx.off("Off.NoProb", 8, 1).unwrap();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].balance, SHIELD);
+        assert_eq!(drops[0].drop_on_death, Some(true));
+        // ItemPoolInfo.PoolProbability defaults to (0.0, None, None, 1.0): never fires, draws 1 FRand() on match.
+        let (list_drops, rng_death) = fx.roll(
+            "Off.ListNoProb",
+            8,
+            1,
+            ParityMode::Off,
+            &PoolRequest::for_mode(ParityMode::Off),
+        );
+        assert_eq!(list_drops.unwrap(), vec![]);
+        let mut once = CrtRand::new(1);
+        once.rand15();
+        assert_eq!(rng_death, once);
+        // A readied pool skipped by the death roll consumes 0 draws; under Readied it draws 1 FRand() and does not fire.
+        let (skipped_drops, mut rng_skip) = fx.roll(
+            "Off.ListNoProbReadied",
+            8,
+            1,
+            ParityMode::Off,
+            &PoolRequest::for_mode(ParityMode::Off),
+        );
+        assert_eq!(skipped_drops.unwrap(), vec![]);
+        assert_eq!(rng_skip.rand15(), 41);
+        let readied = PoolRequest::for_mode(ParityMode::Off).with_listing(Listing::Readied);
+        let (ready_drops, rng_ready) = fx.roll("Off.ListNoProbReadied", 8, 1, ParityMode::Off, &readied);
+        assert_eq!(ready_drops.unwrap(), vec![]);
+        assert_eq!(rng_ready, once);
+    }
+
+    #[path = "../../pools_gaps_tests.rs"]
+    mod gaps_tests;
 }

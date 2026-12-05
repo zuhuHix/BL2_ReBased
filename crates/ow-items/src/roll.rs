@@ -103,6 +103,10 @@ impl AttrWorld for RollWorld<'_> {
         self.inner.globals()
     }
 
+    fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        self.inner.globals_object()
+    }
+
     fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
         self.inner.game_info()
     }
