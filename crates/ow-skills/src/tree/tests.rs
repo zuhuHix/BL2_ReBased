@@ -747,8 +747,9 @@ fn uninitialized_tree_iterators_and_has_trained_yield_empty_and_false() {
     ));
 }
 
-/// NATIVE_L3_L5_TAIL.md §3: unloaded `PlayerSkillTree` refuses with `NotRead` before writing, and `ParityMode::Reference`
-/// binds none of `AllSkillsOfType`, `AllSkills`, or `HasTrainedASkillOfType`.
+/// NATIVE_L3_L5_TAIL.md §3: unloaded `PlayerSkillTree` refuses with `NotRead` before writing; in `ParityMode::Reference`,
+/// `init::Pack` binds none of these queries, while `tree::Pack` keeps `origin/main`'s Reference bindings for
+/// `GetActionSkill` and `HasTrainedASkillOfType` (and leaves `AllSkillsOfType` and `AllSkills` unbound).
 #[test]
 fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
     use ow_vm::api::{Arg, NativeCall};
@@ -764,10 +765,12 @@ fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
     let (all_of_type_r, all_skills_r, trained_r, get_action_r) = declare_query_natives(&mut vm_ref);
     init::Pack.register(&mut vm_ref).unwrap();
     assert!(!vm_ref.is_bound(get_action_r), "Reference init::Pack leaves GetActionSkill unbound");
+    assert!(!vm_ref.is_bound(trained_r), "Reference init::Pack leaves HasTrainedASkillOfType unbound");
     Pack.register(&mut vm_ref).unwrap();
     assert!(vm_ref.iterator_for(all_of_type_r).is_none(), "Reference leaves AllSkillsOfType unbound");
     assert!(vm_ref.iterator_for(all_skills_r).is_none(), "Reference leaves AllSkills unbound");
-    assert!(!vm_ref.is_bound(trained_r), "Reference leaves HasTrainedASkillOfType unbound");
+    assert!(vm_ref.is_bound(get_action_r), "Reference tree::Pack binds GetActionSkill");
+    assert!(vm_ref.is_bound(trained_r), "Reference tree::Pack binds HasTrainedASkillOfType");
     let ref_cls = vm_ref.find_class("WillowGame.PlayerSkillTree").unwrap();
     let ref_tree = vm_ref.instantiate(ref_cls, "RefUninitTree").unwrap();
     assert!(
@@ -776,6 +779,13 @@ fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
             Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
         ),
         "Reference tree::Pack keeps legacy uninitialized GetActionSkill NotRead"
+    );
+    assert!(
+        matches!(
+            vm_ref.call(trained_r, Some(ref_tree), vec![Value::Byte(1)]),
+            Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+        ),
+        "Reference tree::Pack keeps legacy uninitialized HasTrainedASkillOfType NotRead"
     );
 
     // Reverse registration order (tree::Pack -> init::Pack) in Off: ZERO native shadows!

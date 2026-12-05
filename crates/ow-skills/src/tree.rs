@@ -1145,7 +1145,7 @@ impl NativePack for Pack {
         install(vm)?;
         register_player_skill_query(vm)?;
         register_query_natives(vm)?;
-        let [init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
+        let [init, upgrade, set, spent, action, trained] = NATIVE_PATHS;
         bind(
             vm,
             init,
@@ -1230,6 +1230,16 @@ impl NativePack for Pack {
                 action,
                 Rc::new(move |c: &mut NativeCall<'_>| {
                     with_tree(c, action, |_, t| Ok(Value::Object(t.action_skill)))
+                }),
+            )?;
+            bind(
+                vm,
+                trained,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let (_, t) = parse_skill_type_arg(c, trained)?;
+                    with_tree(c, trained, |_, tree| {
+                        Ok(Value::Bool(tree.has_trained_of_type(t)?))
+                    })
                 }),
             )?;
         }
