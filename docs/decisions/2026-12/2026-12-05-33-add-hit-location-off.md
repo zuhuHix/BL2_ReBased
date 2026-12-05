@@ -29,9 +29,15 @@ executable, `local/analysis/`, Ghidra, or REA output was read. No new dependency
       when `BodyClass == None || Controller == None || MyWillowMind == None || SMComponent == None || bDeleteMe ||
       bIsDead`; otherwise checks `MyWillowMind` residency and refuses write-free with typed `NotRead`
       (`"WillowAIPawn.PlayHardFlinch: live hard-flinch animation selection and special move"`).
-  - `crates/ow-combat/src/l3_death_tail_tests.rs`: added synthetic unit tests covering root-body walk, cycle guard,
-    unloaded body/world `NotRead`, `bShowDamageLocations == false`, throttle window, `DamageLocationInfo` + `bNetDirty`
-    writes, all `PlayHardFlinch` early-exit gates vs live `NotRead`, `ParityMode::Reference` unbound, and zero
+  - `crates/ow-combat/src/death.rs` (`prepare_for_death`, **`ParityMode::Off` only**): right after loading
+    `pawn.BodyClass`, walks `AnimationParentBody` up to the root (bounded at 64 with a cycle guard), preloading any
+    unloaded ancestor via `loaded()` and logging `harness input: set-up preload: AnimationParentBody <path>
+    (UNVERIFIED: streamed with the character)`. `AddHitLocation` itself stays strictly load-free, and
+    `ParityMode::Reference` is unchanged.
+  - `crates/ow-combat/src/l3_death_tail_tests.rs` and `crates/ow-combat/src/death/tests.rs`: added synthetic unit tests
+    covering root-body walk, cycle guard, unloaded body/world `NotRead`, `bShowDamageLocations == false`, throttle
+    window, `DamageLocationInfo` + `bNetDirty` writes, all `PlayHardFlinch` early-exit gates vs live `NotRead`,
+    Off-only `prepare_for_death` `AnimationParentBody` chain preload vs `Reference` invariance, and zero
     `native_shadows()`.
 - **Verification status:** every rule remains **UNVERIFIED** in the running game; verified by synthetic unit tests,
   full workspace build/test suite, `tests/crate_edges_test.py`, and `tools/leak_gate.py`.

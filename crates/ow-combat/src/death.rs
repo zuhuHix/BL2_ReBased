@@ -193,6 +193,30 @@ pub fn prepare_for_death(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     }
     if let Some(body) = object(vm, pawn, "BodyClass")? {
         let body = loaded(vm, body)?;
+        if vm.parity == ow_core::ParityMode::Off {
+            let mut seen = std::collections::BTreeSet::new();
+            seen.insert(body);
+            let mut cur = body;
+            while seen.len() <= 64
+                && let Some(parent) = object(vm, cur, "AnimationParentBody")?
+            {
+                if !seen.insert(parent) {
+                    break;
+                }
+                let was_unloaded = vm.defs.is_unloaded(&vm.space, parent);
+                let parent = loaded(vm, parent)?;
+                if was_unloaded {
+                    let label = vm
+                        .defs
+                        .handle_path(parent)
+                        .unwrap_or_else(|| name_of(vm, parent));
+                    vm.log.push(format!(
+                        "harness input: set-up preload: AnimationParentBody {label} (UNVERIFIED: streamed with the character)"
+                    ));
+                }
+                cur = parent;
+            }
+        }
         if let Some(definition) = object(vm, body, "DeathDef")? {
             let definition = loaded(vm, definition)?;
             set_required(

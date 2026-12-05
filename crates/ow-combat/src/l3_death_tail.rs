@@ -808,7 +808,12 @@ fn add_hit_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         if !visited.insert(root_body) || visited.len() > BODY_CHAIN_LIMIT {
             return Err(script_err(WHAT, "BodyClass AnimationParentBody cycle or depth exceeded"));
         }
-        require_resident(c.vm, root_body, "BodyClass", WHAT, RECORD_ADD_HIT_LOC)?;
+        let label = if visited.len() == 1 {
+            "BodyClass"
+        } else {
+            "BodyClass.AnimationParentBody"
+        };
+        require_resident(c.vm, root_body, label, WHAT, RECORD_ADD_HIT_LOC)?;
         let (_, parent) = read_obj(c.vm, root_body, "AnimationParentBody", WHAT)?;
         match parent {
             Some(p) => root_body = p,

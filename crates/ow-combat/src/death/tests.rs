@@ -195,3 +195,88 @@ fn set_rb_channel_is_the_no_op_in_reference_only() {
         }
     }
 }
+
+/// Off-only `prepare_for_death` preloads unloaded `BodyClass.AnimationParentBody` ancestors and logs one
+/// `harness input: set-up preload:` line per unloaded parent; `ParityMode::Reference` is unchanged.
+#[test]
+fn prepare_for_death_preloads_animation_parent_body_chain_in_off_only() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::ScriptToy;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    let mut eng = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let obj = eng.class("Object", 0);
+    let actor = eng.class("Actor", obj);
+    let pawn_cls = eng.class("Pawn", actor);
+    let body_cls = eng.class("BodyClassDefinition", obj);
+    eng.prop("Object", body_cls, "AnimationParentBody", 0, body_cls);
+    eng.prop("Object", pawn_cls, "BodyClass", 0, body_cls);
+    let eng_bytes = eng.p.build();
+
+    let mut defs_toy = ScriptToy::with_imports(&["Class"]);
+    let eng_pkg = defs_toy.p.add_import("Core", "Package", 0, "Engine");
+    let body_imp = defs_toy.p.add_import("Core", "Class", eng_pkg, "BodyClassDefinition");
+    let mut root_body = ints(&[0]);
+    root_body.extend_from_slice(&defs_toy.none);
+    let root_exp = defs_toy.p.add_export(body_imp, "Body_Root", root_body);
+    let mut mid_body = ints(&[0]);
+    mid_body.extend(defs_toy.p.tag("AnimationParentBody", "ObjectProperty", &ints(&[root_exp])));
+    mid_body.extend_from_slice(&defs_toy.none);
+    let mid_exp = defs_toy.p.add_export(body_imp, "Body_Mid", mid_body);
+    let mut child_body = ints(&[0]);
+    child_body.extend(defs_toy.p.tag("AnimationParentBody", "ObjectProperty", &ints(&[mid_exp])));
+    child_body.extend_from_slice(&defs_toy.none);
+    defs_toy.p.add_export(body_imp, "Body_Child", child_body);
+    let defs_bytes = defs_toy.p.build();
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-body-preload-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 2] = [("Engine.upk", &eng_bytes), ("GD_ToyBodies.upk", &defs_bytes)];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), mode);
+        vm.add_service(crate::hit::CombatState::default()).unwrap();
+        let pawn_id = vm.find_class("Engine.Pawn").unwrap();
+        let pawn = vm
+            .space
+            .alloc(pawn_id, "ToyPawn", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let child_path = ow_core::ObjectPath::parse("GD_ToyBodies.Body_Child").unwrap();
+        let child = vm.defs.find(&mut vm.space, &child_path).unwrap().unwrap();
+        let mid_before = object(&mut vm, child, "AnimationParentBody").unwrap().unwrap();
+        assert!(vm.defs.is_unloaded(&vm.space, mid_before), "Body_Mid starts unloaded");
+        set(&mut vm, pawn, "BodyClass", Value::Object(Some(child))).unwrap();
+
+        let log_before = vm.log.len();
+        prepare_for_death(&mut vm, pawn).unwrap();
+
+        let preload_lines: Vec<String> = vm.log[log_before..]
+            .iter()
+            .filter(|l| l.starts_with("harness input: set-up preload: AnimationParentBody "))
+            .cloned()
+            .collect();
+        match mode {
+            ParityMode::Off => {
+                assert!(!vm.defs.is_unloaded(&vm.space, mid_before), "Off: Body_Mid preloaded");
+                let root = object(&mut vm, mid_before, "AnimationParentBody").unwrap().unwrap();
+                assert!(!vm.defs.is_unloaded(&vm.space, root), "Off: Body_Root preloaded");
+                assert_eq!(preload_lines.len(), 2, "logged both unloaded parents: {preload_lines:?}");
+            }
+            ParityMode::Reference => {
+                assert!(vm.defs.is_unloaded(&vm.space, mid_before), "Reference: Body_Mid stays unloaded");
+                assert!(preload_lines.is_empty(), "Reference logs no preload line: {preload_lines:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
