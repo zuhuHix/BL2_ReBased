@@ -42,7 +42,7 @@ Right after script `Destroyed()` returns (and before unbasing, untouching, and `
 2. Fetches the `GearboxEngineGlobals` singleton (`WillowGlobals` at runtime). If it is `None`, returns immediately
    with no writes.
 3. Invokes the globals object's overridable actor-destroyed notification (`NotifyActorDestroyed(Actor)`), which
-   chains through three class layers in order:
+   chains across four manager layers in order:
 
    - **Layer 1 — `WillowGlobals.TheEffectsCoordinator` (`WillowEffectCoordinator`):**
      - If `TheEffectsCoordinator != None`, invokes `WillowEffectCoordinator.PopAllEffects(Actor)`.
@@ -92,32 +92,55 @@ Right after script `Destroyed()` returns (and before unbasing, untouching, and `
      - **Exact no-op condition:** `TheTargetableList == None`, OR `Actor` does not implement `ITargetable`, OR
        (`FullTargetableList` is empty and no allegiance entry exists for `Actor`).
 
-### 1.2 Off contract (uniform across ALL actors, load-free preflight before any write)
+### 1.2 Off contract (uniform across ALL actors, two-phase preflight and point-of-use re-check)
 
 Because every layer is gated by a nullable manager pointer on `WillowGlobals` (and, for Layers 3 and 4, by an
 interface check on `Actor`), the actor step's engine notification no longer needs a blanket controller refusal or a
 non-controller special case (resolving `NATIVE_ACTOR_DESTROY_CONTROLLER.md` open question 6):
 
-1. Look up the world's `WillowGlobals` (via the world's globals service, without loading anything). If no globals
-   object is registered in the world, the notification is an exact no-op (zero writes).
-2. If a resident `WillowGlobals` (or `GearboxGlobals` / `GearboxEngineGlobals`) is present, inspect the four manager
-   references (each must be resident if non-None, else typed `NotRead`):
-   - `TheEffectsCoordinator`: if `None`, ok; if non-None and `Processes` is empty, ok; if `Processes` is non-empty,
-     emit a headless presentation diagnostic log and skip under **Approved Hub Ruling R1** (§5, `HeadlessPresentation`
-     enabled), or refuse write-free with typed `NotPorted` (`"Actor.Destroy: WillowEffectCoordinator.PopAllEffects on non-empty Processes"`) when disabled.
-   - `ThePopulationMaster`: if `None`, ok; if non-None and `OpportunityList` is empty (and, on
-     `WillowPopulationMaster`, both `VehicleSpawnStationSlots` lists are empty), ok; otherwise return typed `NotRead`
-     (`"Actor.Destroy: PopulationMaster actor-destroyed tracking on non-empty OpportunityList / VehicleSpawnStationSlots"`).
-   - `TheGFxManager`: if `None`, or `Actor` does not implement `IGFxActorMovie`, or `MoviePools` is empty, ok;
-     otherwise emit a headless presentation diagnostic log and skip under **Approved Hub Ruling R1** (§5,
-     `HeadlessPresentation` enabled), or refuse write-free with typed `NotPorted`
-     (`"Actor.Destroy: GFxMovieManager.UnregisterTarget on non-empty MoviePools"`) when disabled.
-   - `TheTargetableList`: if `None`, or `Actor` does not implement `ITargetable`, ok; if non-None on an `ITargetable`
-     actor and `FullTargetableList` is empty (with no tracked targetables), ok; otherwise return typed `NotRead`
-     (`"Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty TargetableList"`).
+1. **Phase 1 — Read-only, load-free preflight before `bPendingDelete` (`destroy_preflight`, also called by
+   `Dying.BeginState` at `crates/ow-world/src/actors.rs:1542`):**
+   - Look up the world's `WillowGlobals` via the world's globals service without loading anything. If no globals object
+     is registered in the world, the notification preflight passes as an exact no-op.
+   - If a resident `WillowGlobals` (or `GearboxGlobals` / `GearboxEngineGlobals`) is present, inspect the four manager
+     references (each must be resident if non-`None`, else refuse write-free with typed `NotRead`):
+     - `TheEffectsCoordinator`: passes if `None` or if `Processes` is empty. If `Processes` is non-empty, passes under
+       **Approved Hub Ruling R1** (§5) when `HeadlessPresentation` is enabled (**without** emitting any diagnostic log
+       during preflight), or refuses write-free with typed `NotPorted`
+       (`"Actor.Destroy: WillowEffectCoordinator.PopAllEffects on non-empty Processes"`) when disabled.
+     - `ThePopulationMaster`: passes if `None` or if `OpportunityList` is empty (and, on `WillowPopulationMaster`, both
+       `VehicleSpawnStationSlots` lists are empty); otherwise refuses write-free with typed `NotRead`
+       (`"Actor.Destroy: PopulationMaster actor-destroyed tracking on non-empty OpportunityList / VehicleSpawnStationSlots"`),
+       regardless of `HeadlessPresentation`.
+     - `TheGFxManager`: passes if `None`, if the destroyed actor does not implement `IGFxActorMovie`, or if `MoviePools`
+       is empty. Otherwise passes under **Approved Hub Ruling R1** (§5) when `HeadlessPresentation` is enabled
+       (**without** emitting any diagnostic log during preflight), or refuses write-free with typed `NotPorted`
+       (`"Actor.Destroy: GFxMovieManager.UnregisterTarget on non-empty MoviePools"`) when disabled.
+     - `TheTargetableList`: passes if `None`, if the destroyed actor does not implement `ITargetable`, or if **both**
+       `FullTargetableList` is empty **and** `TargetableAllegianceMap` holds no allegiance entry (neither the list nor
+       the map tracks targetables); otherwise refuses write-free with typed `NotRead`
+       (`"Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty TargetableList or TargetableAllegianceMap"`),
+       regardless of `HeadlessPresentation`.
+   - When `destroy_preflight` runs from `Actor.Destroy` directly, any refusal returns before `bPendingDelete` with zero
+     writes (no `after_partial_writes` mark). When `destroy_preflight` runs from the `Dying.BeginState` wrapper
+     (`crates/ow-world/src/actors.rs:1542`), preserve the existing `after_writes` (`after_partial_writes`) marking on
+     any `NotYet` because `Pawn.Died` and `PlayDying` have already mutated state.
+2. **Phase 2 — Point-of-use re-check on live state (inside `world_drop` / `PostScriptDestroyed`, after `bPendingDelete`
+   and script `Destroyed()`):**
+   - Because script `Destroyed()` callbacks (and nested destroys) can mutate `WillowGlobals` managers,
+     `GearboxMind.MyRuleEngine`, `Base`/`Attached`, `Touching`, or `GeneratedEvents` after `destroy_preflight` passed,
+     re-run the live-state manager check at `PostScriptDestroyed` (and similarly re-check live state before
+     `MyRuleEngine` teardown in §2.2, unbasing in §4.2, and untouching in §4.1).
+   - Emit **Approved Hub Ruling R1**'s headless presentation skip diagnostic log **only when the skip actually executes**
+     at `PostScriptDestroyed` (never during `destroy_preflight` or `Dying.BeginState` preflight, and never when a
+     manager is absent/empty or an interface does not match).
+   - If live state changed during `Destroyed()` (or a nested callback) so that a manager, `MyRuleEngine`, unbase, or
+     untouch check now refuses, return that `NotYet` through `destroy`'s existing `after_writes` wrapper
+     (`crates/ow-world/src/actors.rs:1373`), which marks it with `after_partial_writes` (preserving kind and record,
+     with no rollback).
 3. **Result for headless L3/L5 worlds today:** all four managers are absent or empty (and `WillowMind` implements
    neither `IGFxActorMovie` nor `ITargetable`), so `NOTIFICATION_NOT_READ` resolves to an **exact no-op** with zero
-   stand-in needed!
+   stand-in and zero R1 log lines needed.
 
 ---
 
@@ -153,18 +176,20 @@ Immediately after `AController::PostScriptDestroyed` returns, `AGearboxMind::Pos
      empties `RuleEngine.RuleSetStack` (emptying `RuleSetStack` unconditionally even when `TheAIFactory == None`).
 3. Unconditionally writes `GearboxMind.MyRuleEngine = None`.
 
-**Off contract (load-free preflight before any write):**
+**Off contract (load-free preflight before `bPendingDelete`, re-checked on live state at `world_drop`):**
 
-- Check `GearboxMind.MyRuleEngine` declaration (already checked in `plan_world_drop`).
-- If `MyRuleEngine == None`: exact no-op (no refusal, `MyRuleEngine` stays `None`).
-- If `MyRuleEngine != None`:
+- Check `GearboxMind.MyRuleEngine` declaration in `destroy_preflight` (already checked in `plan_world_drop`) and
+  re-check `MyRuleEngine` on live state when `world_drop` reaches the `GearboxMind` tail (in case `Destroyed()`
+  mutated `MyRuleEngine`; any post-`bPendingDelete` refusal gets `after_partial_writes` via `actors.rs:1373`).
+- If `MyRuleEngine` is `None`: exact no-op (no refusal, `MyRuleEngine` stays `None`).
+- If `MyRuleEngine` is non-`None`:
   - Require `MyRuleEngine` to be resident (`NotRead` if unloaded).
   - Read `RunningRules`, `TheAIFactory`, `CurRuleSet`, and `RuleSetStack` on `MyRuleEngine`.
-  - If `RunningRules` contains no non-None entries AND (`TheAIFactory == None` OR (`CurRuleSet == None` AND
-    `RuleSetStack` is empty)): at world-drop time, empty `RunningRules` and `RuleSetStack` (if non-empty) and write
-    `GearboxMind.MyRuleEngine = None` (exact native parity!).
-  - Otherwise (active `RunningRules` entry, or `TheAIFactory != None` with non-None `CurRuleSet` or non-empty
-    `RuleSetStack`): return typed `NotRead` (`"the rule engine's active rules or AI-factory rule-set release at its mind's destroy"`).
+  - If `RunningRules` contains no non-`None` entries (empty or all `None`) and either `TheAIFactory` is `None` or both
+    `CurRuleSet` is `None` and `RuleSetStack` is empty: at world-drop time, empty `RunningRules` and `RuleSetStack` (if
+    non-empty) and clear `GearboxMind.MyRuleEngine` to `None` (exact native parity).
+  - Otherwise (any non-`None` `RunningRules` entry, or `TheAIFactory` non-`None` with non-`None` `CurRuleSet` or
+    non-empty `RuleSetStack`): return typed `NotRead` (`"the rule engine's active rules or AI-factory rule-set release at its mind's destroy"`).
 
 ---
 
@@ -200,50 +225,72 @@ after `NOTIFICATION_NOT_READ` is cleared, we also inspected the remaining four `
 
 **Read behavior in `UWorld::DestroyActor` and `AActor::EndTouch`:**
 
-1. In `UWorld::DestroyActor` (after unbasing `Base` and `Attached`, before `SetOwner(None)`):
-   - While `!this.bDeleteMe`, iterates `i` from `0` while `i < this.Touching.len()`:
-     - Let `other = this.Touching[i]`.
-     - If `other != None` and `other.Touching` contains `this`:
-       - Calls `this.EndTouch(other, bNoNotifySelf = true)`.
-       - Decrements `i` by `1` (because `EndTouch` removes `other` from `this.Touching`).
-       - If `this.bDeleteMe` became true during `EndTouch`, returns `true` immediately.
-2. Inside `AActor::EndTouch(other, bNoNotifySelf)`:
-   - **Self `UnTouch` notification:** only when `bNoNotifySelf == false` (so **skipped** during `DestroyActor`, which
-     passes `bNoNotifySelf = true`).
-   - **Remove from self:** removes `other` from `this.Touching`.
-   - **Kismet `SeqEvent_Touch` notification:** when the game loop is running (`GIsRunning != 0`), scans
-     `this.GeneratedEvents` and `other.GeneratedEvents` for any `Engine.SeqEvent_Touch` event and calls its untouch
-     callback. (Exact no-op when neither actor's `GeneratedEvents` contains a `SeqEvent_Touch`.)
-   - **Other `UnTouch` notification and remove:** if `other.Touching` contains `this`:
-     - If `other` has the `UnTouch` probe enabled (or no state frame), dispatches script event `other.UnTouch(this)`.
-     - Removes `this` from `other.Touching`.
+- **Reciprocal touch sweep during destroy:** after unbasing `Base` and `Attached` and before `SetOwner(None)`, while
+  the destroyed actor's `bDeleteMe` remains false, `UWorld::DestroyActor` examines the destroyed actor's `Touching`
+  list in order for reciprocal pairs — each non-`None` neighbor whose own `Touching` list also contains the destroyed
+  actor. Non-reciprocal entries (where the neighbor's `Touching` list does not contain the destroyed actor) are skipped
+  without calling `EndTouch`.
+- **Per-pair untouch (`AActor::EndTouch` with self notification suppressed):** for each reciprocal neighbor,
+  `UWorld::DestroyActor` invokes `EndTouch` with self notification disabled (`bNoNotifySelf` true):
+  1. Because self notification is disabled, the destroyed actor's own `UnTouch` event is skipped.
+  2. The neighbor is removed from the destroyed actor's `Touching` list (and the destroy sweep adjusts cleanly for the
+     shortened list so no following entry is skipped).
+  3. When the game loop is running, both the destroyed actor's `GeneratedEvents` and the neighbor's `GeneratedEvents`
+     are searched for any `Engine.SeqEvent_Touch` entries, and each matching Kismet touch event receives its untouch
+     callback (an exact no-op when neither actor's `GeneratedEvents` holds a `SeqEvent_Touch`).
+  4. If the neighbor's `Touching` list still contains the destroyed actor, the neighbor's `UnTouch` script event is
+     dispatched with the destroyed actor as argument whenever the neighbor's `UnTouch` probe is enabled (or it has no
+     state frame), and the destroyed actor is removed from the neighbor's `Touching` list.
+- **Early completion:** if an untouch callback causes the destroyed actor's `bDeleteMe` to become true,
+  `UWorld::DestroyActor` stops sweeping and returns `true` immediately.
 
 **Off contract (for `DestroyActor` when `Touching` is non-empty):**
 
-- Preflight every non-None entry `other` in `this.Touching`: require `other` resident and `other.GeneratedEvents`
-  free of `Engine.SeqEvent_Touch` (if any `SeqEvent_Touch` is present, return `LayerAbsent` for `ow-mission kismet`,
-  matching line 1500 of `actors.rs`).
-- At destroy time (after unbasing, before `SetOwner(None)`): run the exact loop above (`this.Touching` removal,
-  `other.UnTouch(this)` script event dispatch, `other.Touching` removal, stopping early if `this.bDeleteMe` becomes
-  true). Notice that `bNoNotifySelf = true` guarantees `this.UnTouch` is never called during destroy!
+- **Preserve the existing destroyed-event guard (`crates/ow-world/src/actors.rs:1499`):** any non-`None` entry in the
+  destroyed actor's `GeneratedEvents` continues to refuse write-free during `destroy_preflight` with `LayerAbsent` for
+  `ow-mission kismet (lane W5-KISMET)`.
+- **Reciprocal touch preflight (read-only and load-free before `bPendingDelete`, and re-checked on live state at
+  untouch time after `Destroyed()` and unbasing):**
+  - Inspect **both** actors' `GeneratedEvents` (the destroyed actor's and each reciprocal neighbor's — in case
+    `Destroyed()` or an earlier callback added a `SeqEvent_Touch` to either actor) and require every non-`None`
+    reciprocal neighbor and event entry to be resident (`NotRead` if unloaded).
+  - If either the destroyed actor's `GeneratedEvents` or a reciprocal neighbor's `GeneratedEvents` contains an
+    `Engine.SeqEvent_Touch` entry, refuse with `LayerAbsent` for `ow-mission kismet (lane W5-KISMET)` (write-free
+    during `destroy_preflight`, or marked `after_partial_writes` via `actors.rs:1373` if introduced during `Destroyed()`
+    or an earlier callback).
+  - Non-reciprocal entries (neighbors whose own `Touching` list does not contain the destroyed actor) do not invoke
+    `EndTouch` and are skipped without dispatching `UnTouch` or mutating the neighbor's `Touching` list.
+- **Execution order at untouch time (after unbasing, before `SetOwner(None)`):** for each live reciprocal pair while
+  the destroyed actor's `bDeleteMe` is false, remove the neighbor from the destroyed actor's `Touching` list, verify
+  neither actor's `GeneratedEvents` holds an `Engine.SeqEvent_Touch`, and when the neighbor's `Touching` list still
+  contains the destroyed actor, dispatch `UnTouch` to the neighbor using the VM's probe-aware world dispatch
+  (`ow_vm::states::send_world_event(vm, other, "UnTouch", vec![Value::Object(Some(actor))])`, respecting the `UnTouch`
+  probe bit on the neighbor's state frame), then remove the destroyed actor from the neighbor's `Touching` list. Never
+  dispatch `UnTouch` to the destroyed actor itself, and return `true` immediately if the destroyed actor's `bDeleteMe`
+  becomes true.
 
-### 4.2 `Base != None` and `Attached` non-empty — `SetBase(None)` (UNVERIFIED)
+### 4.2 `Base` non-`None` and `Attached` non-empty — `SetBase(None)` (UNVERIFIED)
 
 (`crates/ow-world/src/actors.rs:1508` and `:1512`)
 
 **Read behavior in `UWorld::DestroyActor` (right after `PostScriptDestroyed`):**
 
-1. If `this.Base != None`: calls `this.SetBase(None, (0.0, 0.0, 1.0), None, 'None')`, then checks `this.bDeleteMe`
-   and returns `true` early if set.
-2. Copies `this.Attached` into a local snapshot; for each non-None `child` in the snapshot where
-   `child.Base == this && !child.bDeleteMe`, calls `child.SetBase(None, (0.0, 0.0, 1.0), None, 'None')`.
-3. Empties `this.Attached`.
+1. When the destroyed actor's `Base` is non-`None`, unbases the destroyed actor via `SetBase(None, (0.0, 0.0, 1.0),
+   None, 'None')`, then returns `true` early if the destroyed actor's `bDeleteMe` became true.
+2. Snapshots the destroyed actor's `Attached` list; for each non-`None` child in the snapshot whose `Base` is still the
+   destroyed actor and whose `bDeleteMe` is false, unbases the child via `SetBase(None, (0.0, 0.0, 1.0), None, 'None')`.
+3. Empties the destroyed actor's `Attached` list.
 
-**Off contract:** `Actor.SetBase` is already read and implemented in `NATIVE_ACTOR_SETBASE.md`
-(`crates/ow-world/src/world/set_base.rs`) for `Actor`, `WillowInventory`, `WillowWeapon`, `WillowItem`,
-`WillowPickup`, `Trigger`, `InteractionProxy`, and `PawnInteractionProxy`. `destroy` can delegate `Base != None` /
-`Attached` unbasing to that shared `SetBase(None)` preflight and write rule for those read classes, keeping typed
-`NotRead` only when an unread class (such as a `Pawn` with `Base != None`) needs unbasing.
+**Off contract:** delegate `Base` non-`None` and `Attached` child unbasing to the shared `Actor.SetBase(None)`
+preflight and commit rule in `crates/ow-world/src/world/set_base.rs` (`NATIVE_ACTOR_SETBASE.md`), gated by the exact
+first-native-class allowlist in `crates/ow-world/src/world/set_base.rs:52` (`READ_CLASSES`: `Engine.Actor`,
+`Engine.Inventory`, `Engine.Weapon`, `WillowGame.WillowWeapon`, `Engine.WillowInventory`, `Engine.DroppedPickup`,
+`WillowGame.WillowPickup`, and `WillowGame.PawnInteractionProxy`). Preflight the destroyed receiver (when `Base` is
+non-`None`) and every living attached child whose `Base` is the destroyed actor before `bPendingDelete`, and re-check
+live state at unbase time after `Destroyed()`. Any receiver or attached child needing unbase whose first native class
+is outside `READ_CLASSES` (such as a `Pawn`), or whose receiver/base is unloaded, refuses with `set_base`'s typed
+`NotRead` (`NOT_RESOLVED` / `NOT_LOADED`) — write-free during `destroy_preflight`, or marked `after_partial_writes`
+if introduced after `bPendingDelete`.
 
 ### 4.3 Re-entrant `Destroy()` while `bPendingDelete` is set (UNVERIFIED)
 
@@ -267,12 +314,14 @@ nested destroys (`WillowMind` destroying its `ResourcePoolManager` or `Interacti
   UNVERIFIED):**
   - If a future headless world populates `WillowGlobals.TheEffectsCoordinator` with non-empty `Processes`, or
     `GearboxGlobals.TheGFxManager` with non-empty `MoviePools` when destroying an `IGFxActorMovie` actor, `Actor.Destroy`
-    logs a headless presentation diagnostic line and skips those two pure visual/UI manager cleanups when
-    `HeadlessPresentation` is enabled, or refuses write-free with typed `NotPorted` when disabled.
+    logs a headless presentation diagnostic line (only when the skip actually executes at `PostScriptDestroyed`, never
+    during preflight) and skips those two pure visual/UI manager cleanups when `HeadlessPresentation` is enabled, or
+    refuses write-free with typed `NotPorted` when disabled.
   - Keep `GearboxGlobals.ThePopulationMaster` (non-empty `OpportunityList` / `VehicleSpawnStationSlots`) and
-    `GearboxEngineGlobals.TheTargetableList` (non-empty `FullTargetableList` on an `ITargetable` actor) as typed
-    `NotRead` (under either setting) until those gameplay managers are ported (matching `2026-12-04-05`'s rule that
-    gameplay-affecting managers are never silently skipped).
+    `GearboxEngineGlobals.TheTargetableList` (non-empty `FullTargetableList` **or** any allegiance entry in
+    `TargetableAllegianceMap` on an `ITargetable` actor) as typed `NotRead` (under either `HeadlessPresentation`
+    setting) until those gameplay managers are ported (matching `2026-12-04-05`'s rule that gameplay-affecting managers
+    are never silently skipped).
 
 ---
 
@@ -282,37 +331,78 @@ All tests use invented classes and objects built with the existing synthetic tes
 
 1. **Actor-step engine notification (uniform across controllers, pawns, and generic actors):**
    - No `WillowGlobals` registered -> `WillowMind.Destroy()`, `WillowAIPawn.Destroy()`, and generic `Actor.Destroy()`
-     all succeed cleanly (`NOTIFICATION_NOT_READ` and `LOOKUPS_NOT_READ` removed).
+     all succeed cleanly (`NOTIFICATION_NOT_READ` and `LOOKUPS_NOT_READ` removed, zero R1 log lines).
    - `WillowGlobals` present with all four managers `None` -> exact no-op, destroy succeeds.
    - `WillowGlobals` present with `TheEffectsCoordinator.Processes` empty, `ThePopulationMaster.OpportunityList` and
-     `VehicleSpawnStationSlots` empty, `TheGFxManager.MoviePools` empty, `TheTargetableList.FullTargetableList` empty
-     -> exact no-op, destroy succeeds.
-   - Non-empty `TheGFxManager.MoviePools` when destroying a `WillowMind` (does **not** implement `IGFxActorMovie`) ->
-     exact no-op, destroy succeeds; same setup when destroying a `WillowPlayerPawn` (implements `IGFxActorMovie`) ->
-     typed `NotRead` before any write (or logged no-op under R1 if approved).
-   - Non-empty `TheTargetableList.FullTargetableList` when destroying a `WillowMind` (does **not** implement
-     `ITargetable`) -> exact no-op, destroy succeeds; same setup when destroying a `WillowAIPawn` or `WillowProjectile`
-     (implements `ITargetable`) -> typed `NotRead` before any write.
-   - Non-empty `TheEffectsCoordinator.Processes` or `ThePopulationMaster.OpportunityList` -> typed `NotRead` before
-     `bPendingDelete` is written (and at the `Dying.BeginState` earliest-certain-point boundary for a mind destroy).
+     `VehicleSpawnStationSlots` empty, `TheGFxManager.MoviePools` empty, and `TheTargetableList` having both an empty
+     `FullTargetableList` and an empty `TargetableAllegianceMap` -> exact no-op, destroy succeeds.
+   - **Active presentation managers under settled Approved Hub Ruling R1 (`TheEffectsCoordinator.Processes` non-empty,
+     or `TheGFxManager.MoviePools` non-empty on an `IGFxActorMovie` actor such as `WillowPlayerPawn`):**
+     - With `HeadlessPresentation` **disabled**: refuses write-free with typed `NotPorted` before `bPendingDelete` is
+       written (and emits no R1 log line).
+     - With `HeadlessPresentation` **enabled**: skips the visual/UI manager cleanup, emits the R1 diagnostic log only
+       when `PostScriptDestroyed` executes, and destroys cleanly.
+     - With `TheGFxManager.MoviePools` non-empty when destroying a `WillowMind` (does **not** implement
+       `IGFxActorMovie`): exact no-op under either `HeadlessPresentation` setting, with zero R1 log lines.
+   - **Active gameplay managers (`ThePopulationMaster` and `TheTargetableList`) — typed `NotRead` under either
+     `HeadlessPresentation` setting:**
+     - Non-empty `ThePopulationMaster.OpportunityList` or `VehicleSpawnStationSlots` -> typed `NotRead` before
+       `bPendingDelete` (under both `HeadlessPresentation` enabled and disabled), and preserving `after_partial_writes`
+       marking when hit from the `Dying.BeginState` mind preflight wrapper.
+     - Non-empty `TheTargetableList.FullTargetableList` when destroying a `WillowMind` (does **not** implement
+       `ITargetable`) -> exact no-op, destroy succeeds; same setup when destroying a `WillowAIPawn` or `WillowProjectile`
+       (implements `ITargetable`) -> typed `NotRead` before any write under either `HeadlessPresentation` setting.
+     - **Map-only `TheTargetableList` fixture:** `FullTargetableList` empty, `TargetableAllegianceMap` holding an
+       allegiance entry, destroying an `ITargetable` actor (`WillowAIPawn` or `WillowProjectile`) -> typed `NotRead`
+       before any write under either `HeadlessPresentation` setting.
+   - **Post-`Destroyed()` mutation fixture (point-of-use re-check and `after_partial_writes`):** `destroy_preflight`
+     passes on an idle/empty manager (zero R1 logs emitted during preflight), then the actor's script `Destroyed()`
+     callback populates an active manager (test both an active gameplay manager such as `ThePopulationMaster` and an
+     active presentation manager such as `TheEffectsCoordinator.Processes` with `HeadlessPresentation` disabled) ->
+     refuses at `PostScriptDestroyed` with `after_partial_writes` set on the `NotYet` (and emits no R1 log when
+     disabled); also test `Destroyed()` populating `TheEffectsCoordinator.Processes` with `HeadlessPresentation`
+     enabled -> emits the R1 skip log at `PostScriptDestroyed` and completes cleanly.
 2. **`GearboxMind.MyRuleEngine` teardown:**
-   - `MyRuleEngine == None`: destroy unlinks `ControllerList`, clears `NextController`, destroys `InteractionProxy`,
+   - `MyRuleEngine` is `None`: destroy unlinks `ControllerList`, clears `NextController`, destroys `InteractionProxy`,
      succeeds.
-   - `MyRuleEngine != None` with empty `RunningRules` and `TheAIFactory == None` (or `CurRuleSet == None` and empty
-     `RuleSetStack`): empties `RuleSetStack`, writes `MyRuleEngine = None`, succeeds.
-   - `MyRuleEngine != None` with a non-None `RunningRules` entry or `TheAIFactory != None` + non-None `CurRuleSet`:
-     typed `NotRead` before any write.
+   - `MyRuleEngine` non-`None` with `RunningRules` empty (or containing only `None` entries) and `TheAIFactory` `None`
+     (or `CurRuleSet` `None` and empty `RuleSetStack`): empties `RunningRules` and `RuleSetStack`, clears
+     `MyRuleEngine` to `None`, succeeds.
+   - `MyRuleEngine` non-`None` with a non-`None` `RunningRules` entry or `TheAIFactory` non-`None` with non-`None`
+     `CurRuleSet` or non-empty `RuleSetStack`: typed `NotRead` before any write (and `after_partial_writes` when
+     triggered at `Dying.BeginState` or introduced during `Destroyed()`).
 3. **`EndTouch` during `Destroy()` (`Touching` non-empty):**
-   - Destroy actor `A` whose `Touching` contains `B` (and `B.Touching` contains `A`), with no `SeqEvent_Touch` in
-     either `GeneratedEvents`: `B.UnTouch(A)` runs, `A.UnTouch` does **not** run, `A` is removed from `B.Touching`,
-     `B` is removed from `A.Touching`, and `A` finishes destroying cleanly.
-   - `B.GeneratedEvents` containing a `SeqEvent_Touch`: refuses with `LayerAbsent` (`ow-mission kismet`) before any
-     write.
-4. **Full L3 `WillowMind` destroy sequence (`Dying.BeginState` -> `Controller.PawnDied` -> `WillowMind.Destroy`):**
-   - With `WorldInfo.ControllerList` holding the mind, `MyRuleEngine == None`, and empty/absent `WillowGlobals`
+   - **Reciprocal touch:** destroy actor `A` whose `Touching` contains `B` (and `B.Touching` contains `A`), with no
+     `SeqEvent_Touch` in either `GeneratedEvents`: `B.UnTouch(A)` runs via probe-aware `send_world_event`, `A.UnTouch`
+     does **not** run, `A` is removed from `B.Touching`, `B` is removed from `A.Touching`, and `A` finishes destroying
+     cleanly.
+   - **Suppressed `UnTouch` probe on neighbor:** same reciprocal pair with `UnTouch` probe disabled on `B`'s state
+     frame -> `B.UnTouch` does **not** run, while both `A.Touching` and `B.Touching` drop the pair and `A` destroys
+     cleanly.
+   - **One-sided touch:** `A.Touching` contains `B`, while `B.Touching` does **not** contain `A` -> `EndTouch` is not
+     called, `B.UnTouch` does not run, `B.Touching` is untouched, and `A` destroys cleanly.
+   - **Neighbor-side `SeqEvent_Touch`:** `B.GeneratedEvents` containing a `SeqEvent_Touch` on a reciprocal pair ->
+     refuses with `LayerAbsent` (`ow-mission kismet`) before any write.
+   - **Self-side `SeqEvent_Touch`:** `A.GeneratedEvents` containing a `SeqEvent_Touch` (tested both at preflight —
+     preserving `actors.rs:1499`'s destroyed-event guard — and when added to `A.GeneratedEvents` during `Destroyed()`
+     on a reciprocal pair -> refuses at untouch time with `LayerAbsent` marked `after_partial_writes`).
+4. **`Base` / `Attached` unbasing during `Destroy()` (`set_base.rs:52` `READ_CLASSES`):**
+   - **Receiver unbase:** destroy a `READ_CLASSES` actor (e.g. `Engine.Actor` or `WillowGame.WillowPickup`) whose
+     `Base` is a resident actor -> detaches from the base's `Attached`, runs `Detach`/`BaseChange`, clears `Base`, and
+     destroys cleanly.
+   - **Attached children unbase:** destroy an actor whose `Attached` holds living `READ_CLASSES` children based on it
+     -> snapshots `Attached`, unbases each child, empties `Attached`, and destroys cleanly.
+   - **Unsupported or unloaded receiver/child refusal:** destroy a non-`READ_CLASSES` actor (e.g. `Pawn` with `Base`
+     non-`None`), an actor with an attached non-`READ_CLASSES` child, or an actor with an unloaded receiver/base ->
+     refuses write-free with `set_base`'s typed `NotRead` (`NOT_RESOLVED` / `NOT_LOADED`) before `bPendingDelete`.
+5. **Full L3 `WillowMind` destroy sequence (`Dying.BeginState` -> `Controller.PawnDied` -> `WillowMind.Destroy`):**
+   - With `WorldInfo.ControllerList` holding the mind, `MyRuleEngine` `None`, and empty/absent `WillowGlobals`
      managers: `Dying.BeginState` preflight passes, `WillowMind.Destroyed` clears perches, `world_drop` destroys any
      remaining authority `ResourcePoolManager`, unlinks `WillowMind` from `ControllerList`, clears `NextController`,
      and destroys `InteractionProxy` if set.
+   - With `Dying.BeginState` hitting a preflight refusal on the mind (e.g. active `ThePopulationMaster` or active
+     `MyRuleEngine`), preserves the existing `after_partial_writes` error marking while leaving the pawn's dying state
+     and possession links unwritten.
 
 ---
 

@@ -35,28 +35,44 @@ no code, no dependency, and no bounds check changed.
     `FullTargetableList` and `TargetableAllegianceMap`, gated on `Engine.ITargetable`, declared on `Pawn` subclasses,
     `WillowInteractiveObject`, and `WillowProjectile`, and **not** on `WillowMind` / `Controller` / `WillowWeapon` /
     `WillowInventory` / `WillowPickup` / `InteractionProxy` / `ResourcePoolManager`). When the globals object is
-    absent or each manager is `None`/empty (or the interface does not match), the entire notification is an **exact
-    no-op** with zero writes, resolving Open Question 6 uniformly across all actors;
+    absent or each manager is `None` or empty (for `TheTargetableList`, requiring both an empty `FullTargetableList`
+    and no allegiance entry in `TargetableAllegianceMap`) or the interface does not match, the entire notification is
+    an **exact no-op** with zero writes, resolving Open Question 6 uniformly across all actors;
   - **`GearboxMind`'s two engine lookups (`LOOKUPS_NOT_READ`):** `AGearboxMind::PostScriptDestroyed` calls
     `GetGearboxEngineGlobals()` and reads `GearboxGlobals.TheAIFactory`, then discards the returned pointer with zero
     calls or writes — exact dead-code no-op;
-  - **`RuleEngine` teardown (`RULE_ENGINE_NOT_READ`):** stops/clears `RunningRules`, releases `CurRuleSet` and
-    `RuleSetStack` to `TheAIFactory` when non-None, clears `RuleSetStack`, and writes `MyRuleEngine = None`; exact
-    parity when `RunningRules` is empty and (`TheAIFactory == None` or `CurRuleSet == None` & `RuleSetStack` empty),
-    else typed `NotRead`;
+  - **`RuleEngine` teardown (`RULE_ENGINE_NOT_READ`):** stops and clears `RunningRules`, releases `CurRuleSet` and
+    `RuleSetStack` to `TheAIFactory` when non-`None`, clears `RuleSetStack`, and clears `MyRuleEngine` to `None`; exact
+    parity when `RunningRules` contains no non-`None` entries (empty or all `None`) and either `TheAIFactory` is `None`
+    or both `CurRuleSet` is `None` and `RuleSetStack` is empty, else typed `NotRead`;
   - **L3/L5 class coverage:** `WillowWeapon`, `WillowInventory`, `WillowPickup`, `WillowProjectile`,
     `InteractionProxy`, `PawnInteractionProxy`, and `ResourcePoolManager` inherit `Actor`'s post-script destroy
     unchanged; `WillowPawn`, `WillowAIPawn`, and `WillowPlayerPawn` inherit `Pawn`'s unchanged;
-  - **Remaining `destroy_preflight` guards:** `Touching` runs `AActor::EndTouch(Other, bNoNotifySelf = true)` (skips
-    self `UnTouch`, removes `Other` from `this.Touching`, checks `Engine.SeqEvent_Touch` in `GeneratedEvents`,
-    dispatches `Other.UnTouch(this)` and removes `this` from `Other.Touching`); `Base`/`Attached` delegate to
-    `SetBase(None, (0, 0, 1), None, 'None')` (`NATIVE_ACTOR_SETBASE.md`); re-entrant destroy stays typed `NotRead`.
+  - **Remaining `destroy_preflight` guards:** reciprocal `Touching` pairs run `AActor::EndTouch` with self notification
+    suppressed (skipping the destroyed actor's own `UnTouch`, removing the neighbor from the destroyed actor's
+    `Touching` list, checking `Engine.SeqEvent_Touch` in both actors' `GeneratedEvents`, dispatching probe-aware
+    `UnTouch` to the neighbor, and removing the destroyed actor from the neighbor's `Touching` list); `Base`/`Attached`
+    delegate to `SetBase(None)` for `set_base.rs`'s `READ_CLASSES` first-native-class allowlist; re-entrant destroy
+    stays typed `NotRead`; two-phase preflight and point-of-use live re-checks preserve `after_partial_writes` after
+    `bPendingDelete` and at `Dying.BeginState`.
 - **Approved Hub Ruling (`2026-12-05-07`, extending `2026-12-04-05`, `ParityMode::Off` only, gated by explicit
   `HeadlessPresentation` setting, logged as harness inputs, `ParityMode::Reference` unchanged, UNVERIFIED):**
   - **No stand-in is needed for current L3/L5 headless worlds** where the four `WillowGlobals` managers are
     absent/empty.
   - **R1 (approved):** if a future headless world populates `TheEffectsCoordinator.Processes` or
     `TheGFxManager.MoviePools` (on an `IGFxActorMovie` actor), `Actor.Destroy` emits a headless presentation diagnostic
-    log and skips those two pure visual/UI manager cleanups when `HeadlessPresentation` is enabled (or refuses
-    write-free with typed `NotPorted` when disabled), while keeping `ThePopulationMaster` and `TheTargetableList` as
-    typed `NotRead` whenever non-empty on matching actors (regardless of `HeadlessPresentation`).
+    log (only when the skip executes at `PostScriptDestroyed`, never during preflight) and skips those two pure
+    visual/UI manager cleanups when `HeadlessPresentation` is enabled (or refuses write-free with typed `NotPorted`
+    when disabled), while keeping `ThePopulationMaster` and `TheTargetableList` (whenever `FullTargetableList` is
+    non-empty or `TargetableAllegianceMap` holds an entry on an `ITargetable` actor) as typed `NotRead` regardless of
+    `HeadlessPresentation`.
+- **Review r1 (#880):** Updated `EndTouch` to preflight both actors' `GeneratedEvents`, preserve the existing
+  destroyed-event guard, use probe-aware `ow_vm::states::send_world_event`, and add self-side `SeqEvent_Touch`,
+  suppressed-probe, and one-sided-touch fixtures; applied settled Ruling R1 across §6 and
+  `NATIVE_ACTOR_DESTROY_CONTROLLER.md` §5.2 (keeping current Rust refusals clearly distinguished); required both empty
+  `FullTargetableList` and empty `TargetableAllegianceMap` for `TheTargetableList` no-op with a map-only `NotRead`
+  fixture; specified load-free preflight vs post-`Destroyed()` point-of-use re-checks, `after_partial_writes`
+  boundaries, R1 execution-only log timing, and `Dying.BeginState` error marking; aligned §4.2 with `set_base.rs:52`'s
+  `READ_CLASSES` allowlist and destroy-level unbase fixtures; rewrote §4.1 untouch behavior in plain behavioral prose
+  and cleaned decision/index shorthand; fixed layer count ("four"), `RunningRules` all-`None` alignment, and `GATES.md`
+  evidence-vs-runtime wording.

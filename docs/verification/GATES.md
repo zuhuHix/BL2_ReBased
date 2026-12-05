@@ -62,16 +62,17 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
-NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) closes all three
-`WillowMind` / `Actor.Destroy` `NotRead` stops in `crates/ow-world/src/actors.rs`: (1) `NOTIFICATION_NOT_READ`
-(`AActor::PostScriptDestroyed` -> `WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals` `NotifyActorDestroyed`
-across `TheEffectsCoordinator`, `ThePopulationMaster`, `TheGFxManager` for `IGFxActorMovie`, and `TheTargetableList`
-for `ITargetable` — exact no-op when managers are absent/empty or interfaces do not match, resolving open question 6
-uniformly across all actors, with approved Hub ruling R1 in `2026-12-05-07` for live visual/GFx managers); (2) `LOOKUPS_NOT_READ`
-(`GearboxMind` calls `GetGearboxEngineGlobals` + `TheAIFactory` and discards the return value — exact no-op); (3)
-`RULE_ENGINE_NOT_READ` (`RuleEngine` stops/clears `RunningRules`, releases `CurRuleSet`/`RuleSetStack` to
-`TheAIFactory` when set, clears `MyRuleEngine`); plus world-drop class coverage across all L3/L5 actor classes and
-`AActor::EndTouch(Other, bNoNotifySelf = true)` / `SetBase(None)` unbasing in `UWorld::DestroyActor`. No code
+NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
+evidence gaps for all three `WillowMind` / `Actor.Destroy` `NotRead` stops in `crates/ow-world/src/actors.rs` (runtime
+stops await the follow-up implementation lane): (1) `NOTIFICATION_NOT_READ` (`AActor::PostScriptDestroyed` ->
+`WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals` `NotifyActorDestroyed` across `TheEffectsCoordinator`,
+`ThePopulationMaster`, `TheGFxManager` for `IGFxActorMovie`, and `TheTargetableList` for `ITargetable` — exact no-op
+when managers are absent/empty, including both `FullTargetableList` and `TargetableAllegianceMap` empty, or interfaces
+do not match, resolving open question 6 uniformly across all actors, with approved Hub ruling R1 in `2026-12-05-07` for
+live visual/GFx managers); (2) `LOOKUPS_NOT_READ` (`GearboxMind` calls `GetGearboxEngineGlobals` + `TheAIFactory` and
+discards the return value — exact no-op); (3) `RULE_ENGINE_NOT_READ` (`RuleEngine` stops/clears `RunningRules`,
+releases `CurRuleSet`/`RuleSetStack` to `TheAIFactory` when set, clears `MyRuleEngine`); plus world-drop class coverage
+across all L3/L5 actor classes and `AActor::EndTouch` / `SetBase(None)` unbasing in `UWorld::DestroyActor`. No code
 changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-07`.
 
 **ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
