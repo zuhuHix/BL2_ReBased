@@ -33,7 +33,7 @@ use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
-use ow_vm::api::{NativeCall, NativePack, Vm};
+use ow_vm::api::{IteratorResult, NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 
 use crate::skills::{DEPTH_BUDGET, SkillError, SkillType, int, is_a, read_skill};
@@ -637,6 +637,21 @@ impl SkillTree {
             points: self.tier_points(b, tier)?,
             unlocked,
         }))
+    }
+
+    /// `AllSkillsOfType(Type, out SkillDef)` (`NATIVE_SKILLS.md` §3, PR #881 r1 finding 6): returns the tree's skill
+    /// definitions of type `t` in tree order. Refuses `SkillType::Proficiency` with [`no_proficiencies`] when the tree
+    /// was built without the globals' proficiency skills.
+    pub fn skills_of_type(&self, t: SkillType) -> Result<Vec<ObjRef>, SkillError> {
+        if t == SkillType::Proficiency && !self.proficiencies_read {
+            return Err(no_proficiencies("AllSkillsOfType(Proficiency)"));
+        }
+        Ok(self
+            .skills
+            .iter()
+            .filter(|s| s.skill_type == t)
+            .map(|s| s.definition)
+            .collect())
     }
 
     /// `HasTrainedASkillOfType(Type)`: a skill of that type with grade above 0 whose tier is unlocked (a tierless
@@ -1285,13 +1300,59 @@ fn skill_type_of_byte(b: u8) -> Option<SkillType> {
     })
 }
 
+/// Native iterator key for `PlayerSkillTree.AllSkillsOfType(byte SkillType, out SkillDefinition SkillDef)`.
+pub const ALL_SKILLS_OF_TYPE: &str = "PlayerSkillTree.AllSkillsOfType(byte,object)";
+
+/// Marker service ensuring [`register_all_skills_of_type`] is idempotent when both [`Pack`] and [`init::Pack`]
+/// register on one VM.
+struct AllSkillsOfTypeBound;
+
+/// Registers the `PlayerSkillTree.AllSkillsOfType(byte,object)` native iterator in `ParityMode::Off` only, reading
+/// from [`Trees`] (populated by `PlayerSkillTree.Initialize`) and preserving [`SkillTree::skills_of_type`]'s
+/// proficiency policy (PR #881 r1 finding 6). `ParityMode::Reference` binds nothing.
+pub fn register_all_skills_of_type(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<AllSkillsOfTypeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    vm.register_iterator(
+        ALL_SKILLS_OF_TYPE,
+        Rc::new(|c: &mut NativeCall<'_>| {
+            let b = match c.arg(0)? {
+                Value::Byte(b) => *b,
+                other => {
+                    return Err(VmError::Script {
+                        function: ALL_SKILLS_OF_TYPE.to_string(),
+                        message: format!("SkillType: expected a byte, found {}", other.kind_name()),
+                    });
+                }
+            };
+            let t = skill_type_of_byte(b).ok_or_else(|| VmError::Script {
+                function: ALL_SKILLS_OF_TYPE.to_string(),
+                message: format!("SkillType {b} is outside ESkillType"),
+            })?;
+            let defs = with_tree(c, ALL_SKILLS_OF_TYPE, |_, tree| tree.skills_of_type(t))?;
+            Ok(IteratorResult::new(
+                1,
+                defs.into_iter().map(|d| Value::Object(Some(d))).collect(),
+            ))
+        }),
+    )?;
+    vm.add_service(AllSkillsOfTypeBound)?;
+    Ok(())
+}
+
 /// The tree natives as a [`NativePack`]:
 /// - `ParityMode::Reference`: keeps the six legacy `NATIVE_PATHS` bindings unchanged (`Initialize` without globals'
 ///   proficiencies, `GetSkillState`/`GetBranchState`/`GetTierState`/`RegisterListener`/`UnRegisterListener` unbound).
 /// - `ParityMode::Off`: `Initialize` supports `None` and loads `GlobalsDefinition.WeaponProficiencySkills` with
 ///   load-free preflight; `UpgradeSkill` enforces the grade-1 `Action`/`Kill` `PlayerStats` hook; binds
-///   `GetSkillState`, `GetBranchState`, `GetTierState` (with untouched-on-miss and layout-capped accounting), and
-///   `RegisterListener` / `UnRegisterListener` (all UNVERIFIED in the running game; NATIVE_MAYA_SKILL_TREE_GAPS.md).
+///   `GetSkillState`, `GetBranchState`, `GetTierState` (with untouched-on-miss and layout-capped accounting),
+///   `RegisterListener` / `UnRegisterListener`, and `AllSkillsOfType` (all UNVERIFIED in the running game;
+///   NATIVE_MAYA_SKILL_TREE_GAPS.md).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pack;
 
@@ -1700,6 +1761,7 @@ impl NativePack for Pack {
                 }),
             )?;
         }
+        register_all_skills_of_type(vm)?;
         Ok(())
     }
 }

@@ -716,7 +716,8 @@ impl NativePack for Pack {
                 let refund = reset_skill_tree(c.vm, controller, ignore_prof, is_char_load)?;
                 Ok(Value::Int(refund))
             }),
-        )
+        )?;
+        super::register_all_skills_of_type(vm)
     }
 }
 

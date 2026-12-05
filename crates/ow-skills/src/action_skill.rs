@@ -687,7 +687,7 @@ impl NativePack for Pack {
             }),
         )?;
         register_events(vm)?;
-        register_sm_component(vm)?;
+        register_get_sm_component(vm)?;
         special_move::register(vm)?;
         flag_expression::register(vm)?;
         provider_definition::register(vm)?;
@@ -799,18 +799,31 @@ pub const GET_SM_COMPONENT: &str = "GearboxPawn.GetSMComponent()";
 /// The record of the special-move component native.
 pub const RECORD_SM_COMPONENT: &str = "NATIVE_SPECIAL_MOVE_COMPONENT.md";
 
-/// `GearboxPawn.GetSMComponent()`, coded from NATIVE_SPECIAL_MOVE_COMPONENT.md and NATIVE_MAYA_SKILL_TREE_GAPS.md
-/// §4.1 (UNVERIFIED in the running game): a single direct read of `GearboxPawn.SMComponent`, with no outer check,
-/// no subobject-instancing check, no component allocation/registration, and no destroyed check. Whatever object
-/// reference (or `None`) is stored in `SMComponent` is returned verbatim. A class that declares no `SMComponent`, or
-/// one holding a non-object, is a typed script error; an unloaded receiver is `NotYet { NotRead }`.
+/// Marker service: [`register_get_sm_component`] already bound [`GET_SM_COMPONENT`] on this VM, so repeat calls (for
+/// example `ow_skills::action_skill::Pack` after the combat world's Off set-up, or vice versa) reuse it without a
+/// duplicate-native error. Any external binding of the key still hits `Vm::register_native`'s duplicate error.
+struct GetSmComponentBound;
+
+/// Binds `GearboxPawn.GetSMComponent()` in `ParityMode::Off`; Reference binds nothing (R3). Idempotent across repeat
+/// calls on the same VM (`GetSmComponentBound` marker).
+///
+/// Coded from NATIVE_SPECIAL_MOVE_COMPONENT.md and NATIVE_MAYA_SKILL_TREE_GAPS.md §4.1 (UNVERIFIED in the running
+/// game): a single direct read of `GearboxPawn.SMComponent`, with no outer check, no subobject-instancing check, no
+/// component allocation/registration, and no destroyed check. Whatever object reference (or `None`) is stored in
+/// `SMComponent` is returned verbatim. A class that declares no `SMComponent`, or one holding a non-object, is a typed
+/// script error; an unloaded receiver is `NotYet { NotRead }`.
 ///
 /// Reference: unbound. The C++ has no stand-in, so the VM's stub policy answers, as before (R3).
-fn register_sm_component(vm: &mut Vm) -> Result<(), VmError> {
+pub fn register_get_sm_component(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off {
         return Ok(());
     }
-    vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))
+    if vm.service::<GetSmComponentBound>().is_some() {
+        return Ok(());
+    }
+    vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))?;
+    vm.add_service(GetSmComponentBound)?;
+    Ok(())
 }
 
 const RECORD_MAYA_GAPS: &str = "docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md";
