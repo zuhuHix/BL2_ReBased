@@ -453,6 +453,9 @@ struct Running {
     stop: Option<Stop>,
     /// Push-stack length at the start of the current top-level statement (for post-`foreach` resume fixup).
     orig_stack_len: usize,
+    /// Frame code position recorded at the start of the current top-level statement (identifies whether
+    /// `stack[orig_stack_len]` was pushed from this `foreach` rather than after a mid-loop `GotoState`/`PopState`).
+    orig_code: Option<CodePos>,
     /// The step's gate flags ([`StepRule`]).
     gate: Option<ActionGate>,
 }
@@ -1562,6 +1565,7 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
                 state: pos.state,
                 stop: None,
                 orig_stack_len: stack_len,
+                orig_code: Some(pos),
                 gate: rule.gate,
             })
         })?;
@@ -1582,8 +1586,24 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
                 }
             }
             None => {
-                frame(vm, object, |fr| fr.code = None)?;
-                return Ok(());
+                let (moved, latent) = with(vm, |m| {
+                    m.frames
+                        .get(&object)
+                        .map_or((false, false), |fr| (fr.moved, fr.latent.is_some()))
+                })?;
+                if !moved && !latent {
+                    frame(vm, object, |fr| fr.code = None)?;
+                    return Ok(());
+                }
+                if latent {
+                    return Ok(());
+                }
+                if changes(vm, object)? != before {
+                    if restarts == rule.restarts {
+                        return Ok(());
+                    }
+                    restarts += 1;
+                }
             }
         }
     }
@@ -1654,33 +1674,36 @@ pub(crate) fn at_statement(vm: &mut Vm, o: ObjRef, pc: usize, no_loop: bool) -> 
             return;
         };
         if let Some(fr) = m.frames.get_mut(&o) {
-            running.orig_stack_len = fr.stack.len();
-            fr.code = Some(CodePos {
+            let next_pos = Some(CodePos {
                 state: running.state,
                 pc: pc + 1,
             });
+            running.orig_stack_len = fr.stack.len();
+            running.orig_code = next_pos;
+            fr.code = next_pos;
         }
     })
 }
 
 /// The interpreter's seam when the outermost `IteratorPop` empties the `foreach` stack and advances to `after_pc`
 /// (`NATIVE_VM_STATES_GAPS.md` section 4; UNVERIFIED):
-/// - If a `PushState` ran during the `foreach` and remained on the stack (`stack.len() > orig_stack_len`), patches
-///   `stack[orig_stack_len].code` to `(running_state, after_pc)`.
+/// - If a `PushState` ran during the `foreach` from this loop's own state and remained on the stack
+///   (`stack.len() > orig_stack_len && stack[orig_stack_len].code == orig_code`), patches `stack[orig_stack_len].code`
+///   to `(running_state, after_pc)`.
 /// - If the state frame was not moved during the `foreach`, commits `fr.code` to `(running_state, after_pc)`.
 pub(crate) fn end_foreach(vm: &mut Vm, o: ObjRef, after_pc: usize) -> Result<(), VmError> {
     with(vm, |m| {
-        let Some((state, orig_stack_len)) = m
+        let Some((state, orig_stack_len, orig_code)) = m
             .running
             .last()
             .filter(|r| r.object == o)
-            .map(|r| (r.state, r.orig_stack_len))
+            .map(|r| (r.state, r.orig_stack_len, r.orig_code))
         else {
             return;
         };
         if let Some(fr) = m.frames.get_mut(&o) {
             let after = Some(CodePos { state, pc: after_pc });
-            if fr.stack.len() > orig_stack_len {
+            if fr.stack.len() > orig_stack_len && fr.stack[orig_stack_len].code == orig_code {
                 fr.stack[orig_stack_len].code = after;
             }
             if !fr.moved {
@@ -2302,6 +2325,48 @@ mod tests {
             finish(&mut t, a, &[("Begin", begin)])
         };
         state(&mut t, mach, "FPushGoto", 0, Some(&code_fpushgoto));
+
+        // FGotoPush: Begin: foreach Items(Item) { GotoState('RTarget'); PushState('Q'); } Trace $= "never"; Stop.
+        // Proves end_foreach does NOT overwrite RTarget's pushed resume position with FGotoPush's after_pc.
+        let code_fgotopush = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            call_with_name(&mut a, goto, name_rtarget);
+            call_with_name(&mut a, push, name_q);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "never");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FGotoPush", 0, Some(&code_fgotopush));
+
+        // FGotoStop: Begin: foreach Items(Item) { GotoState('RTarget'); Stop; } Trace $= "never"; Stop.
+        // Proves Stop inside foreach after GotoState does not wipe the moved target's code position.
+        let code_fgotostop = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            call_with_name(&mut a, goto, name_rtarget);
+            a.stmt().raw(&[0x08]);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "never");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FGotoStop", 0, Some(&code_fgotostop));
 
         // FGotoLabel: Begin: foreach Items(Item) { Trace $= "l"; goto 'Target'; } Trace $= "skip"; Stop.
         //             Target: Trace $= "T"; Stop.
@@ -3298,6 +3363,25 @@ mod tests {
         r.step(o);
         assert_eq!(r.trace(o), "bPa;Pu;qPo;Co;after");
         assert_eq!(r.state(o), "FBreakPush");
+
+        // 7. GotoState('RTarget') followed by PushState('Q') inside foreach: end_foreach must NOT overwrite
+        //    RTarget's pushed resume entry with FGotoPush's post-loop code position.
+        let o = r.mach();
+        set_items(&mut r, o, &[1]);
+        r.goto(o, &["FGotoPush"]);
+        r.step(o);
+        assert_eq!(r.state(o), "RTarget");
+        assert!(r.trace(o).contains("qPo;Co;rt"), "{}", r.trace(o));
+        assert!(!r.trace(o).contains("never"), "{}", r.trace(o));
+
+        // 8. GotoState('RTarget') followed by Stop inside foreach: step() must not wipe RTarget's code position.
+        let o = r.mach();
+        set_items(&mut r, o, &[1]);
+        r.goto(o, &["FGotoStop"]);
+        r.step(o);
+        assert_eq!(r.state(o), "RTarget");
+        assert!(r.trace(o).ends_with("rt"), "{}", r.trace(o));
+        assert!(!r.trace(o).contains("never"), "{}", r.trace(o));
     }
 
     /// `find_loaded_event` (review r1 of #570): in state B (extends A), `EndState` is A's, found through the parent
