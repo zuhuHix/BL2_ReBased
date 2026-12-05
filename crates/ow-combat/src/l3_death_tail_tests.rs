@@ -61,6 +61,8 @@ struct Toy {
     gbx_mind: ClassId,
     willow_mind: ClassId,
     willow_ai_comp: ClassId,
+    world_info_cls: ClassId,
+    vec_struct: StructId,
     bal_state_struct: StructId,
     status_entry_struct: StructId,
     tech_death_struct: StructId,
@@ -103,6 +105,16 @@ impl Toy {
             "GearboxFramework.AIComponent.CurrentStateData",
             vec![("State", obj.clone())],
         );
+        let vec_struct = def_st(
+            &mut space,
+            "Core.Object.Vector",
+            vec![("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+        );
+        let dmg_loc_struct = def_st(
+            &mut space,
+            "WillowGame.WillowAIPawn.DamageLocationData",
+            vec![("Time", PropKind::Float), ("Location", PropKind::Struct(vec_struct))],
+        );
 
         let mut def_cls = |path: &str, sup: ClassId, fields: Vec<(&str, PropKind)>, native: bool| -> ClassId {
             let props = fields.into_iter().map(|(n, k)| decl(&mut space.names, n, k)).collect();
@@ -113,9 +125,20 @@ impl Toy {
             id
         };
 
-        let actor = def_cls("Engine.Actor", object, vec![("bDeleteMe", PropKind::Bool)], true);
-        let pawn = def_cls("Engine.Pawn", actor, vec![], true);
-        let gbx_pawn = def_cls("GearboxFramework.GearboxPawn", pawn, vec![], true);
+        let actor = def_cls(
+            "Engine.Actor",
+            object,
+            vec![
+                ("bDeleteMe", PropKind::Bool),
+                ("WorldInfo", obj.clone()),
+                ("Location", PropKind::Struct(vec_struct)),
+                ("bNetDirty", PropKind::Bool),
+            ],
+            true,
+        );
+        let world_info_cls = def_cls("Engine.WorldInfo", actor, vec![("TimeSeconds", PropKind::Float)], true);
+        let pawn = def_cls("Engine.Pawn", actor, vec![("Controller", obj.clone())], true);
+        let gbx_pawn = def_cls("GearboxFramework.GearboxPawn", pawn, vec![("SMComponent", obj.clone())], true);
         let willow_pawn = def_cls(
             "WillowGame.WillowPawn",
             gbx_pawn,
@@ -138,6 +161,7 @@ impl Toy {
                 ("BalanceDefinitionState", PropKind::Struct(bal_state_struct)),
                 ("MyWillowMind", obj.clone()),
                 ("bInjured", PropKind::Byte { enum_: None }),
+                ("DamageLocationInfo", PropKind::Struct(dmg_loc_struct)),
             ],
             true,
         );
@@ -189,6 +213,9 @@ impl Toy {
                 ("AnimationParentBody", obj.clone()),
                 ("bCanBeInjured", PropKind::Bool),
                 ("InjuredHealthPct", PropKind::Float),
+                ("bShowDamageLocations", PropKind::Bool),
+                ("DamageLocationTime", PropKind::Float),
+                ("bUseDamageLocationParent", PropKind::Bool),
             ],
             true,
         );
@@ -291,6 +318,18 @@ impl Toy {
             false,
         );
         declare(CHECK_INJURED, ai_pawn, vec![], None, true);
+        declare(ADD_HIT_LOCATION, ai_pawn, vec![("HitLocation", PropKind::Struct(vec_struct))], None, true);
+        declare(
+            PLAY_HARD_FLINCH,
+            ai_pawn,
+            vec![
+                ("HitLocation", PropKind::Struct(vec_struct)),
+                ("HitRegion", obj.clone()),
+                ("InstigatedBy", obj.clone()),
+            ],
+            None,
+            true,
+        );
         declare(AI_SET_TARGET, ai_comp, vec![("NewTarget", obj.clone())], None, true);
         declare(AI_CLEAR_STATE, ai_comp, vec![], None, true);
         declare(WILLOW_AI_CLEAR_STATE, willow_ai_comp, vec![], None, false);
@@ -339,6 +378,8 @@ impl Toy {
             gbx_mind,
             willow_mind,
             willow_ai_comp,
+            world_info_cls,
+            vec_struct,
             bal_state_struct,
             status_entry_struct,
             tech_death_struct,
@@ -1328,7 +1369,7 @@ fn non_resident_receivers_and_reference_mode_are_handled_cleanly() {
         .space
         .alloc_stand_in(t.ai_pawn, "ShortPawn", Origin::Default { class: t.ai_pawn })
         .unwrap();
-    for path in [IS_CHARMED, AI_PAWN_IS_CHAMPION, PLAY_TECH_DEATH, CHECK_INJURED] {
+    for path in [IS_CHARMED, AI_PAWN_IS_CHAMPION, PLAY_TECH_DEATH, CHECK_INJURED, ADD_HIT_LOCATION, PLAY_HARD_FLINCH] {
         match t.call(path, short_pawn, vec![]) {
             Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{path}: {n}"),
             other => panic!("expected NotRead for non-resident receiver on {path}, got {other:?}"),
@@ -1347,10 +1388,187 @@ fn non_resident_receivers_and_reference_mode_are_handled_cleanly() {
         GEARBOX_ACTIVATE_EVENT_RULE,
         WILLOW_ACTIVATE_EVENT_RULE,
         CHECK_INJURED,
+        ADD_HIT_LOCATION,
+        PLAY_HARD_FLINCH,
         AI_SET_TARGET,
         AI_CLEAR_STATE,
         WILLOW_AI_CLEAR_STATE,
     ] {
         assert!(!r.vm.has_native(path), "Reference must not bind {path}");
+    }
+    assert!(t.vm.native_shadows().is_empty(), "Off must produce zero native shadows");
+}
+
+#[test]
+fn add_hit_location_walks_parent_body_throttles_and_writes_relative_offset() {
+    let _audit = ow_vm::api::audit_new_vms(true);
+    let mut t = Toy::new(ParityMode::Off);
+    let vec_val = |t: &Toy, x: f32, y: f32, z: f32| {
+        t.make_struct(t.vec_struct, &[("X", Value::Float(x)), ("Y", Value::Float(y)), ("Z", Value::Float(z))])
+    };
+    let ai = t.make(t.ai_pawn, "Skag_0");
+    let world = t.make(t.world_info_cls, "WorldInfo_0");
+    let hit = vec_val(&t, 15.0, 18.0, 42.0);
+    t.set(ai, "Location", vec_val(&t, 10.0, 20.0, 30.0));
+
+    // 1. BodyClass == None -> exact no-op.
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert_eq!(t.get(ai, "bNetDirty"), Value::Bool(false));
+
+    // 2. Root BodyClass.bShowDamageLocations == false -> exact no-op.
+    let root = t.make(t.body_cls, "RootBody");
+    let child = t.make(t.body_cls, "ChildBody");
+    t.set(child, "AnimationParentBody", Value::Object(Some(root)));
+    t.set(child, "bUseDamageLocationParent", Value::Bool(false));
+    t.set(ai, "BodyClass", Value::Object(Some(child)));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 3. WorldInfo == None -> exact no-op even when bShowDamageLocations == true.
+    t.set(root, "bShowDamageLocations", Value::Bool(true));
+    t.set(root, "DamageLocationTime", Value::Float(0.5));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 4. First hit at t = 1.0 (1.0 - 0.0 >= 0.5): writes relative Location (5, -2, 12), Time = 1.0, bNetDirty = true.
+    t.set(ai, "WorldInfo", Value::Object(Some(world)));
+    t.set(world, "TimeSeconds", Value::Float(1.0));
+    assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]).unwrap(), Value::None);
+    assert_eq!(t.get(ai, "bNetDirty"), Value::Bool(true));
+    let info = t.get(ai, "DamageLocationInfo");
+    assert_eq!(struct_field(&t.vm, &info, "Time", "test").unwrap(), &Value::Float(1.0));
+    assert_eq!(
+        read_vector_xyz(&t.vm, struct_field(&t.vm, &info, "Location", "test").unwrap(), "loc", "test").unwrap(),
+        (5.0, -2.0, 12.0)
+    );
+
+    // 5. Second hit at t = 1.2 (1.2 - 1.0 < 0.5): throttled no-op (zero writes, bNetDirty stays false).
+    t.set(ai, "bNetDirty", Value::Bool(false));
+    t.set(world, "TimeSeconds", Value::Float(1.2));
+    let hit2 = vec_val(&t, 99.0, 99.0, 99.0);
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit2]).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert_eq!(t.get(ai, "bNetDirty"), Value::Bool(false));
+
+    // 6. Third hit at t = 1.5 (1.5 - 1.0 >= 0.5): updates Location, Time = 1.5, bNetDirty = true.
+    t.set(world, "TimeSeconds", Value::Float(1.5));
+    let hit3 = vec_val(&t, 20.0, 25.0, 40.0);
+    assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit3]).unwrap(), Value::None);
+    assert_eq!(t.get(ai, "bNetDirty"), Value::Bool(true));
+    let info = t.get(ai, "DamageLocationInfo");
+    assert_eq!(struct_field(&t.vm, &info, "Time", "test").unwrap(), &Value::Float(1.5));
+    assert_eq!(
+        read_vector_xyz(&t.vm, struct_field(&t.vm, &info, "Location", "test").unwrap(), "loc", "test").unwrap(),
+        (10.0, 5.0, 10.0)
+    );
+
+    // 7. Cyclic AnimationParentBody -> VmError::Script, write-free.
+    t.set(root, "AnimationParentBody", Value::Object(Some(child)));
+    let before = t.vm.space.heap.committed_writes();
+    assert!(matches!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]), Err(VmError::Script { .. })));
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 8. Unloaded BodyClass / AnimationParentBody / WorldInfo -> NotRead, write-free.
+    let unloaded_body = t.vm.space.alloc_stand_in(t.body_cls, "UnloadedBody", Origin::Default { class: t.body_cls }).unwrap();
+    t.set(root, "AnimationParentBody", Value::Object(Some(unloaded_body)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(ai, "AddHitLocation", vec![hit.clone()]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on unloaded parent body, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    t.set(root, "AnimationParentBody", Value::Object(None));
+    let unloaded_wi = t
+        .vm
+        .space
+        .alloc_stand_in(t.world_info_cls, "UnloadedWorld", Origin::Default { class: t.world_info_cls })
+        .unwrap();
+    t.set(ai, "WorldInfo", Value::Object(Some(unloaded_wi)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(ai, "AddHitLocation", vec![hit]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on unloaded WorldInfo, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert!(t.vm.native_shadows().is_empty(), "zero native shadows");
+}
+
+#[test]
+fn play_hard_flinch_early_exits_and_refuses_live_flinch() {
+    let mut t = Toy::new(ParityMode::Off);
+    let ai = t.make(t.ai_pawn, "Skag_1");
+    let body = t.make(t.body_cls, "Body_1");
+    let ctrl = t.make(t.object, "Ctrl_1");
+    let mind = t.make(t.willow_mind, "Mind_1");
+    let sm = t.make(t.object, "SMComp_1");
+    let hit = t.make_struct(t.vec_struct, &[("X", Value::Float(0.0)), ("Y", Value::Float(0.0)), ("Z", Value::Float(0.0))]);
+    let args = || vec![hit.clone(), Value::Object(None), Value::Object(None)];
+
+    // Gate 1: BodyClass == None -> no-op.
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Gate 2: Controller == None -> no-op.
+    t.set(ai, "BodyClass", Value::Object(Some(body)));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Gate 3: MyWillowMind == None -> no-op.
+    t.set(ai, "Controller", Value::Object(Some(ctrl)));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Gate 4: SMComponent == None -> no-op.
+    t.set(ai, "MyWillowMind", Value::Object(Some(mind)));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Gate 5: bIsDead == true or bDeleteMe == true -> no-op.
+    t.set(ai, "SMComponent", Value::Object(Some(sm)));
+    t.set(ai, "bIsDead", Value::Bool(true));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    t.set(ai, "bIsDead", Value::Bool(false));
+    t.set(ai, "bDeleteMe", Value::Bool(true));
+    let before = t.vm.space.heap.committed_writes();
+    assert_eq!(t.call_method(ai, "PlayHardFlinch", args()).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Live pawn with all five present -> typed NotRead, write-free.
+    t.set(ai, "bDeleteMe", Value::Bool(false));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(ai, "PlayHardFlinch", args()) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.what.as_ref(), PLAY_HARD_FLINCH_NOT_READ);
+        }
+        other => panic!("expected NotRead on live PlayHardFlinch, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Unloaded MyWillowMind on live pawn -> typed NotRead (not resident), write-free.
+    let unloaded_mind = t
+        .vm
+        .space
+        .alloc_stand_in(t.willow_mind, "UnloadedMind", Origin::Default { class: t.willow_mind })
+        .unwrap();
+    t.set(ai, "MyWillowMind", Value::Object(Some(unloaded_mind)));
+    match t.call_method(ai, "PlayHardFlinch", args()) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("MyWillowMind"), "{n}");
+        }
+        other => panic!("expected NotRead on unloaded MyWillowMind, got {other:?}"),
     }
 }

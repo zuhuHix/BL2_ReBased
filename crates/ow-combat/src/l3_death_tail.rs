@@ -6,13 +6,14 @@
 //! `ParityMode::Reference` is unchanged (nothing bound).
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use ow_attr::api::AttrError;
 use ow_attr::value_resolvers::targetable::is_champion_off;
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
-use ow_object::value::Value;
+use ow_object::value::{StructValue, Value};
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 use ow_world::world::mapload::game_info::WriteMark;
@@ -27,6 +28,10 @@ pub const RECORD_TECH_DEATH: &str = "NATIVE_STAGE15_ARM_AND_TECH_DEATH.md (secti
 pub const RECORD_AI_MELEE: &str = "NATIVE_AI_MELEE.md";
 /// Record for `WillowAIComponent.ClearState`.
 pub const RECORD_AI_AWARENESS: &str = "NATIVE_AI_AWARENESS.md";
+/// Record for `WillowAIPawn.AddHitLocation` and `WillowAIPawn.PlayHardFlinch`.
+pub const RECORD_ADD_HIT_LOC: &str = "docs/verification/NATIVE_ADD_HIT_LOCATION.md";
+pub const PLAY_HARD_FLINCH_NOT_READ: &str =
+    "WillowAIPawn.PlayHardFlinch: live hard-flinch animation selection and special move";
 
 /// Native paths bound by this module (Off only).
 pub const IS_CHARMED: &str = "WillowGame.WillowPawn.IsCharmed";
@@ -38,6 +43,8 @@ pub const GET_TECH_DEATH_INDEX: &str = "WillowGame.WillowPawn.GetTechDeathIndexF
 pub const GEARBOX_ACTIVATE_EVENT_RULE: &str = "GearboxFramework.GearboxMind.ActivateEventRule";
 pub const WILLOW_ACTIVATE_EVENT_RULE: &str = "WillowGame.WillowMind.ActivateEventRule";
 pub const CHECK_INJURED: &str = "WillowGame.WillowAIPawn.CheckInjured";
+pub const ADD_HIT_LOCATION: &str = "WillowGame.WillowAIPawn.AddHitLocation";
+pub const PLAY_HARD_FLINCH: &str = "WillowGame.WillowAIPawn.PlayHardFlinch";
 pub const AI_SET_TARGET: &str = "GearboxFramework.AIComponent.SetTarget";
 pub const AI_CLEAR_STATE: &str = "GearboxFramework.AIComponent.ClearState";
 pub const WILLOW_AI_CLEAR_STATE: &str = "WillowGame.WillowAIComponent.ClearState";
@@ -57,6 +64,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, GEARBOX_ACTIVATE_EVENT_RULE, activate_event_rule)?;
     bind_fn(vm, WILLOW_ACTIVATE_EVENT_RULE, activate_event_rule)?;
     bind_fn(vm, CHECK_INJURED, check_injured)?;
+    bind_fn(vm, ADD_HIT_LOCATION, add_hit_location)?;
+    bind_fn(vm, PLAY_HARD_FLINCH, play_hard_flinch)?;
     bind_fn(vm, AI_SET_TARGET, ai_set_target)?;
     bind_fn(vm, AI_CLEAR_STATE, ai_clear_state)?;
     bind_fn(vm, WILLOW_AI_CLEAR_STATE, ai_clear_state)
@@ -707,6 +716,208 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
     Ok(Value::None)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 8. WillowAIPawn.AddHitLocation(vector) & PlayHardFlinch(...) (NATIVE_ADD_HIT_LOCATION.md; UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn struct_field_index(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usize, PropKind), VmError> {
+    let s = v
+        .as_struct()
+        .ok_or_else(|| script_err(what, format!("expected struct for field {name}, found {}", v.kind_name())))?;
+    let id = vm
+        .space
+        .names
+        .find(name)
+        .ok_or_else(|| script_err(what, format!("struct declares no field {name}")))?;
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| script_err(what, format!("struct layout missing for {name}")))?;
+    let (idx, decl) = layout
+        .field(id)
+        .ok_or_else(|| script_err(what, format!("struct declares no field {name}")))?;
+    if decl.array_dim != 1 {
+        return Err(script_err(
+            what,
+            format!("{name}: expected scalar struct field (array_dim == 1), found {}", decl.array_dim),
+        ));
+    }
+    let i = usize::try_from(idx).map_err(|_| script_err(what, format!("bad field index for {name}")))?;
+    if i >= s.fields.len() {
+        return Err(script_err(what, format!("struct missing slot for {name}")));
+    }
+    Ok((i, decl.kind.clone()))
+}
+
+fn read_vector_xyz(vm: &Vm, v: &Value, label: &str, what: &str) -> Result<(f32, f32, f32), VmError> {
+    let s = v
+        .as_struct()
+        .ok_or_else(|| script_err(what, format!("{label}: expected vector struct, found {}", v.kind_name())))?;
+    let axis = |name: &str| -> Result<f32, VmError> {
+        let (idx, kind) = struct_field_index(vm, v, name, what)?;
+        if !matches!(kind, PropKind::Float) {
+            return Err(script_err(what, format!("{label}.{name}: expected float field")));
+        }
+        match s.fields[idx] {
+            Value::Float(f) if f.is_finite() => Ok(f),
+            Value::Float(f) => Err(script_err(what, format!("{label}.{name}: non-finite float ({f})"))),
+            ref other => Err(script_err(
+                what,
+                format!("{label}.{name}: expected float, found {}", other.kind_name()),
+            )),
+        }
+    };
+    Ok((axis("X")?, axis("Y")?, axis("Z")?))
+}
+
+fn build_vector_value(vm: &Vm, template: &Value, xyz: (f32, f32, f32), what: &str) -> Result<Value, VmError> {
+    let s = template
+        .as_struct()
+        .ok_or_else(|| script_err(what, format!("DamageLocationInfo.Location: expected vector struct, found {}", template.kind_name())))?;
+    let mut fields = s.fields.clone();
+    for (name, val) in [("X", xyz.0), ("Y", xyz.1), ("Z", xyz.2)] {
+        let (idx, kind) = struct_field_index(vm, template, name, what)?;
+        if !matches!(kind, PropKind::Float) {
+            return Err(script_err(what, format!("DamageLocationInfo.Location.{name}: expected float field")));
+        }
+        fields[idx] = Value::Float(val);
+    }
+    Ok(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })))
+}
+
+fn add_hit_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowAIPawn.AddHitLocation";
+    let me = this(c, WHAT)?;
+    require_resident(c.vm, me, "receiver", WHAT, RECORD_ADD_HIT_LOC)?;
+    if !c.has(0) {
+        return Err(script_err(WHAT, "missing HitLocation argument"));
+    }
+    let (hit_x, hit_y, hit_z) = read_vector_xyz(c.vm, c.arg(0)?, "HitLocation", WHAT)?;
+
+    let (_, body_opt) = read_obj(c.vm, me, "BodyClass", WHAT)?;
+    let Some(mut root_body) = body_opt else {
+        return Ok(Value::None);
+    };
+
+    // Unconditional walk through `AnimationParentBody` to the root ancestor (NATIVE_ADD_HIT_LOCATION.md §1.1).
+    let mut visited = BTreeSet::new();
+    loop {
+        if !visited.insert(root_body) || visited.len() > BODY_CHAIN_LIMIT {
+            return Err(script_err(WHAT, "BodyClass AnimationParentBody cycle or depth exceeded"));
+        }
+        require_resident(c.vm, root_body, "BodyClass", WHAT, RECORD_ADD_HIT_LOC)?;
+        let (_, parent) = read_obj(c.vm, root_body, "AnimationParentBody", WHAT)?;
+        match parent {
+            Some(p) => root_body = p,
+            None => break,
+        }
+    }
+
+    let (_, show_damage) = read_bool(c.vm, root_body, "bShowDamageLocations", WHAT)?;
+    if !show_damage {
+        return Ok(Value::None);
+    }
+
+    let (_, world_opt) = read_obj(c.vm, me, "WorldInfo", WHAT)?;
+    let Some(world) = world_opt else {
+        return Ok(Value::None);
+    };
+    require_resident(c.vm, world, "WorldInfo", WHAT, RECORD_ADD_HIT_LOC)?;
+    let (_, now) = read_finite_float(c.vm, world, "TimeSeconds", WHAT)?;
+    let (_, damage_location_time) = read_finite_float(c.vm, root_body, "DamageLocationTime", WHAT)?;
+
+    let (p_info, info_kind) = scalar_prop(c.vm, me, "DamageLocationInfo", WHAT)?;
+    if !matches!(info_kind, PropKind::Struct(_)) {
+        return Err(script_err(WHAT, "DamageLocationInfo: expected DamageLocationData struct property"));
+    }
+    let info_val = c.vm.space.read(me, PropAddr::scalar(p_info))?.clone();
+    let (f_time, k_time) = struct_field_index(c.vm, &info_val, "Time", WHAT)?;
+    if !matches!(k_time, PropKind::Float) {
+        return Err(script_err(WHAT, "DamageLocationInfo.Time: expected float field"));
+    }
+    let (f_loc, k_loc) = struct_field_index(c.vm, &info_val, "Location", WHAT)?;
+    if !matches!(k_loc, PropKind::Struct(_)) {
+        return Err(script_err(WHAT, "DamageLocationInfo.Location: expected vector struct field"));
+    }
+    let info_sv = info_val.as_struct().expect("validated struct above");
+    let prev_time = match info_sv.fields[f_time] {
+        Value::Float(f) if f.is_finite() => f,
+        Value::Float(f) => return Err(script_err(WHAT, format!("DamageLocationInfo.Time: non-finite float ({f})"))),
+        ref other => {
+            return Err(script_err(
+                WHAT,
+                format!("DamageLocationInfo.Time: expected float, found {}", other.kind_name()),
+            ));
+        }
+    };
+
+    let (p_loc, loc_kind) = scalar_prop(c.vm, me, "Location", WHAT)?;
+    if !matches!(loc_kind, PropKind::Struct(_)) {
+        return Err(script_err(WHAT, "Location: expected vector struct property"));
+    }
+    let (loc_x, loc_y, loc_z) = read_vector_xyz(c.vm, c.vm.space.read(me, PropAddr::scalar(p_loc))?, "Location", WHAT)?;
+    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
+
+    let elapsed = now - prev_time;
+    if !elapsed.is_finite() {
+        return Err(script_err(WHAT, format!("TimeSeconds - DamageLocationInfo.Time is non-finite ({elapsed})")));
+    }
+    if elapsed < damage_location_time {
+        return Ok(Value::None);
+    }
+
+    let rel = (hit_x - loc_x, hit_y - loc_y, hit_z - loc_z);
+    if !rel.0.is_finite() || !rel.1.is_finite() || !rel.2.is_finite() {
+        return Err(script_err(WHAT, "HitLocation - Location is non-finite"));
+    }
+    let new_loc = build_vector_value(c.vm, &info_sv.fields[f_loc], rel, WHAT)?;
+    let mut new_fields = info_sv.fields.clone();
+    new_fields[f_loc] = new_loc;
+    new_fields[f_time] = Value::Float(now);
+    let new_info = Value::Struct(Rc::new(StructValue { ty: info_sv.ty, fields: new_fields }));
+
+    // Write-free preflight dry-run of both writes before mutating any state.
+    check_write(c.vm, me, p_info, &new_info, WHAT)?;
+    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
+
+    c.vm.space.write(me, PropAddr::scalar(p_info), new_info)?;
+    c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+    Ok(Value::None)
+}
+
+fn play_hard_flinch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowAIPawn.PlayHardFlinch";
+    let me = this(c, WHAT)?;
+    require_resident(c.vm, me, "receiver", WHAT, RECORD_ADD_HIT_LOC)?;
+
+    // Early-exit gates (`NATIVE_ADD_HIT_LOCATION.md` §2.1; cooked `GearboxPawn.SMComponent` verified in
+    // `GearboxFramework.upk`, as `WillowMind` / `GearboxMind` declare no `SpecialMoveComponent` property).
+    let (_, body_class) = read_obj(c.vm, me, "BodyClass", WHAT)?;
+    if body_class.is_none() {
+        return Ok(Value::None);
+    }
+    let (_, controller) = read_obj(c.vm, me, "Controller", WHAT)?;
+    if controller.is_none() {
+        return Ok(Value::None);
+    }
+    let (_, mind_opt) = read_obj(c.vm, me, "MyWillowMind", WHAT)?;
+    let Some(mind) = mind_opt else {
+        return Ok(Value::None);
+    };
+    let (_, sm_comp) = read_obj(c.vm, me, "SMComponent", WHAT)?;
+    if sm_comp.is_none() {
+        return Ok(Value::None);
+    }
+    let (_, delete_me) = read_bool(c.vm, me, "bDeleteMe", WHAT)?;
+    let (_, is_dead) = read_bool(c.vm, me, "bIsDead", WHAT)?;
+    if delete_me || is_dead {
+        return Ok(Value::None);
+    }
+    require_resident(c.vm, mind, "MyWillowMind", WHAT, RECORD_ADD_HIT_LOC)?;
+    Err(NotYet::not_read(PLAY_HARD_FLINCH_NOT_READ, RECORD_ADD_HIT_LOC).into())
 }
 
 #[cfg(test)]
