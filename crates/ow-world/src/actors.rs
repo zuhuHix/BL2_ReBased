@@ -989,13 +989,60 @@ fn collision(what: &'static str) -> VmError {
 ///
 /// Not checked: the abstract and "not instantiable" class-flag refusals. The class table holds no class flags and
 /// the record does not identify the bits (open item, decision 2026-11-15-26).
-pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
-    let before = crate::pools::Counters::read(vm);
-    let made = spawn_from(vm, spawner, req);
-    if vm.parity == ParityMode::Off { made.map_err(|e| crate::pools::after_counted_writes(vm, before, e)) } else { made }
+/// Outcome of [`spawn_tracking_inserted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnTracked {
+    /// No actor was inserted (refused/empty pre-insertion check).
+    NotInserted,
+    /// The actor was inserted and survived begin-play.
+    Live(ObjRef),
+    /// The actor was inserted, then `PreBeginPlay`, `PostBeginPlay`, or `SetInitialState` marked it destroyed
+    /// (either via `Actor.Destroy` or by setting `bDeleteMe = true` directly) and returned normally.
+    DestroyedDuringBeginPlay(ObjRef),
 }
 
-fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
+pub fn spawn(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option<ObjRef>, VmError> {
+    match spawn_tracking_inserted(vm, spawner, req) {
+        Ok(SpawnTracked::Live(actor)) => Ok(Some(actor)),
+        Ok(SpawnTracked::NotInserted | SpawnTracked::DestroyedDuringBeginPlay(_)) => Ok(None),
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// Like [`spawn`], except preserves the exact inserted actor handle both when begin-play marks the actor destroyed
+/// and returns normally ([`SpawnTracked::DestroyedDuringBeginPlay`]) and on error (`(Option<ObjRef>, VmError)`).
+/// Callers that roll back a spawn use this exact handle rather than slicing `Actors.list` from a saved offset, so
+/// callbacks that destroy earlier actors or spawn unrelated actors cannot misidentify the target.
+pub fn spawn_tracking_inserted(
+    vm: &mut Vm,
+    spawner: ObjRef,
+    req: &SpawnRequest,
+) -> Result<SpawnTracked, (Option<ObjRef>, VmError)> {
+    let before = crate::pools::Counters::read(vm);
+    let mut inserted = None;
+    match spawn_from(vm, spawner, req, &mut inserted) {
+        Ok(Some(actor)) => Ok(SpawnTracked::Live(actor)),
+        Ok(None) => Ok(match inserted {
+            Some(actor) => SpawnTracked::DestroyedDuringBeginPlay(actor),
+            None => SpawnTracked::NotInserted,
+        }),
+        Err(e) => {
+            let e = if vm.parity == ParityMode::Off {
+                crate::pools::after_counted_writes(vm, before, e)
+            } else {
+                e
+            };
+            Err((inserted, e))
+        }
+    }
+}
+
+fn spawn_from(
+    vm: &mut Vm,
+    spawner: ObjRef,
+    req: &SpawnRequest,
+    inserted: &mut Option<ObjRef>,
+) -> Result<Option<ObjRef>, VmError> {
     let Some(class) = req.class else {
         return Ok(None);
     };
@@ -1161,6 +1208,7 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     };
     level.list.push(actor);
     drop(level);
+    *inserted = Some(actor);
     // The actor is registered: in Off, every error from here on goes through the partial-write rule (review r1 of
     // #463, item 1): a `NotYet` is terminal and prefixed, its kind kept; any other error propagates unchanged; the actor
     // stays (no rollback). Reference keeps its errors as they were.
@@ -1464,6 +1512,18 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
     if events? {
         return Ok(true);
     }
+    finish_destroy_teardown(vm, &actors, actor, off)?;
+    Ok(true)
+}
+
+/// Completes world-owned registry cleanup for `actor` without running script (`Actors` removal, `bDeleteMe`, heap
+/// destroy, state frame, `SceneLayer`, and `Timers` cleanup).
+fn finish_destroy_teardown(
+    vm: &mut Vm,
+    actors: &Rc<RefCell<Actors>>,
+    actor: ObjRef,
+    off: bool,
+) -> Result<(), VmError> {
     actors
         .try_borrow_mut()
         .map_err(borrow_mut_err)?
@@ -1477,7 +1537,10 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
     // The attach record drops the destroyed actor's entries, as owner and as component (lane IMPL-COMPONENT-BOUNDS).
     // The preflight checked the layer is not borrowed (review r1 of #643, item 3).
     if let Some(layer) = vm.service::<SceneLayer>() {
-        layer.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?.forget(actor);
+        layer
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
+            .forget(actor);
     }
     // The destroyed actor's timer entries go with it (its update pass never runs again).
     if let Some(timers) = vm.service::<crate::timers::Timers>() {
@@ -1486,7 +1549,246 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             .map_err(|_| VmError::ServiceBorrowed("Timers"))?
             .forget(actor);
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Whether `actor` still requires rollback teardown: true when `actor` is still registered in `Actors` (`list` or
+/// `destroying`) or its heap slot is still live and not marked `destroyed`.
+///
+/// Unlike [`is_destroyed`], a bare `bDeleteMe = true` write without running [`destroy`] still returns `true` so
+/// rollback cannot be bypassed by setting the flag alone.
+pub fn needs_rollback_teardown(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
+    let actors = actors_of(vm)?;
+    let in_actors = {
+        let a = actors.try_borrow().map_err(borrow_err)?;
+        a.list.contains(&actor) || a.destroying.contains(&actor)
+    };
+    let live_not_destroyed = match vm.space.heap.get(actor) {
+        Ok(o) => !o.destroyed,
+        Err(_) => false,
+    };
+    Ok(in_actors || live_not_destroyed)
+}
+
+/// Script-free cleanup of both sides of the `Base` / `Attached` / `Touching` relationships for `actor` during
+/// rollback teardown: works even when `actor` is already marked `destroyed` in the heap (for example, when a
+/// succeeding `Destroyed()` or `LostChild()` callback created a `Base`/`Attached`/`Touching` link after `Destroy`'s
+/// checks ran, or when `BaseChange` added a `Touching` contact that forced rollback).
+///
+/// Removes `actor` from its surviving `Base`'s `Attached` array and clears `actor`'s `Base`, `BaseSkelComponent`, and
+/// `BaseBoneName`; clears `Base`, `BaseSkelComponent`, and `BaseBoneName` for every child in `actor.Attached` before
+/// emptying `actor.Attached`; removes `actor` from every neighbor's `Touching` array before emptying `actor.Touching`;
+/// and sweeps surviving `Actors` entries for any remaining one-sided `Base`/`Attached`/`Touching` references to
+/// `actor`.
+pub fn unlink_base_and_attached_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
+    let remove_from_array = |space: &mut ObjectSpace, holder: ObjRef, prop_name: &str| -> Result<(), VmError> {
+        let Ok(holder_obj) = space.heap.get(holder) else {
+            return Ok(());
+        };
+        let holder_class = holder_obj.class;
+        if let Some(arr_p) = space.prop(holder_class, prop_name)
+            && space
+                .classes
+                .decl(arr_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+            && let Ok(Value::Array(items)) = space.read(holder, PropAddr::scalar(arr_p))
+            && items.iter().any(|v| *v == Value::Object(Some(actor)))
+        {
+            let kept: Vec<Value> = items
+                .iter()
+                .filter(|v| **v != Value::Object(Some(actor)))
+                .cloned()
+                .collect();
+            space.write(holder, PropAddr::scalar(arr_p), Value::array(kept))?;
+        }
+        Ok(())
+    };
+    let clear_base_fields = |space: &mut ObjectSpace, target: ObjRef| -> Result<(), VmError> {
+        let Ok(target_obj) = space.heap.get(target) else {
+            return Ok(());
+        };
+        let target_class = target_obj.class;
+        if let Some(base_p) = space.prop(target_class, "Base")
+            && space
+                .classes
+                .decl(base_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+        {
+            space.write(target, PropAddr::scalar(base_p), Value::Object(None))?;
+        }
+        if let Some(skel_p) = space.prop(target_class, "BaseSkelComponent")
+            && space
+                .classes
+                .decl(skel_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+        {
+            space.write(target, PropAddr::scalar(skel_p), Value::Object(None))?;
+        }
+        if let Some(bone_p) = space.prop(target_class, "BaseBoneName")
+            && space
+                .classes
+                .decl(bone_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Name))
+        {
+            space.write(
+                target,
+                PropAddr::scalar(bone_p),
+                Value::Name(ow_object::ids::NameId::NONE),
+            )?;
+        }
+        Ok(())
+    };
+    let clear_base_if_actor = |space: &mut ObjectSpace, child: ObjRef| -> Result<(), VmError> {
+        let Ok(child_obj) = space.heap.get(child) else {
+            return Ok(());
+        };
+        let child_class = child_obj.class;
+        if let Some(child_base_p) = space.prop(child_class, "Base")
+            && space
+                .classes
+                .decl(child_base_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+            && matches!(
+                space.read(child, PropAddr::scalar(child_base_p)),
+                Ok(Value::Object(Some(b))) if *b == actor
+            )
+        {
+            clear_base_fields(space, child)?;
+        }
+        Ok(())
+    };
+
+    if let Ok(obj) = vm.space.heap.get(actor) {
+        let class = obj.class;
+        if let Some(base_p) = vm.space.prop(class, "Base")
+            && vm
+                .space
+                .classes
+                .decl(base_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+            && let Ok(Value::Object(Some(base))) = vm.space.read(actor, PropAddr::scalar(base_p)).cloned()
+        {
+            remove_from_array(&mut vm.space, base, "Attached")?;
+            clear_base_fields(&mut vm.space, actor)?;
+        }
+        if let Some(att_p) = vm.space.prop(class, "Attached")
+            && vm
+                .space
+                .classes
+                .decl(att_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+            && let Ok(Value::Array(items)) = vm.space.read(actor, PropAddr::scalar(att_p))
+            && !items.is_empty()
+        {
+            let children: Vec<ObjRef> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                })
+                .collect();
+            for child in children {
+                clear_base_if_actor(&mut vm.space, child)?;
+            }
+            vm.space
+                .write(actor, PropAddr::scalar(att_p), Value::array(Vec::new()))?;
+        }
+        if let Some(touch_p) = vm.space.prop(class, "Touching")
+            && vm
+                .space
+                .classes
+                .decl(touch_p)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+            && let Ok(Value::Array(items)) = vm.space.read(actor, PropAddr::scalar(touch_p))
+            && !items.is_empty()
+        {
+            let neighbors: Vec<ObjRef> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                })
+                .collect();
+            for neighbor in neighbors {
+                remove_from_array(&mut vm.space, neighbor, "Touching")?;
+            }
+            vm.space
+                .write(actor, PropAddr::scalar(touch_p), Value::array(Vec::new()))?;
+        }
+    }
+
+    // Also sweep surviving actors in `Actors` so a one-sided link created by a callback cannot linger.
+    let surviving: Vec<ObjRef> = {
+        let actors = actors_of(vm)?;
+        let a = actors.try_borrow().map_err(borrow_err)?;
+        a.list.iter().copied().filter(|&o| o != actor).collect()
+    };
+    for other in surviving {
+        remove_from_array(&mut vm.space, other, "Attached")?;
+        remove_from_array(&mut vm.space, other, "Touching")?;
+        clear_base_if_actor(&mut vm.space, other)?;
+    }
+    Ok(())
+}
+
+/// Script-free world teardown used by rollback paths when [`destroy`] cannot finish (for example when `Destroyed()`
+/// hits `VmError::StepLimit`, `Actor.Destroy` refuses on a modified flag or `Base`/`Attached` link, or a callback set
+/// `bDeleteMe = true` without completing `Actor.Destroy`): unlinks `actor` from `PawnList` / `ControllerList`, cleans
+/// both sides of `Base` / `Attached`, clears `Owner` without firing `LostChild`, removes `actor` from `Actors`, marks
+/// `bPendingDelete` and `bDeleteMe`, destroys its heap slot, and forgets its state frame, `SceneLayer`, and `Timers`
+/// entries.
+pub fn teardown_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
+    let actors = actors_of(vm)?;
+    let off = vm.parity == ParityMode::Off;
+    if vm.space.heap.get(actor).is_err() {
+        {
+            let mut a = actors.try_borrow_mut().map_err(borrow_mut_err)?;
+            a.destroying.retain(|&o| o != actor);
+            a.remove(actor);
+        }
+        if off {
+            ow_vm::states::forget(vm, actor)?;
+        }
+        if let Some(layer) = vm.service::<SceneLayer>() {
+            layer
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
+                .forget(actor);
+        }
+        if let Some(timers) = vm.service::<crate::timers::Timers>() {
+            timers
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("Timers"))?
+                .forget(actor);
+        }
+        return Ok(());
+    }
+    if let Some(list) = WorldList::of(&vm.space, actor)? {
+        let holder = {
+            let a = actors.try_borrow().map_err(borrow_err)?;
+            list_holder(&vm.space, &a, list)?
+        };
+        if let Some(holder) = holder {
+            unlink(&mut vm.space, holder, list, actor)?;
+            if list == WorldList::Controllers {
+                set_field(&mut vm.space, actor, list.next(), Value::Object(None))?;
+            }
+        }
+    }
+    unlink_base_and_attached_for_rollback(vm, actor)?;
+    let class = vm.space.heap.get(actor)?.class;
+    if vm.space.prop(class, "Owner").is_some() {
+        set_field(&mut vm.space, actor, "Owner", Value::Object(None))?;
+    }
+    if vm.space.prop(class, "bPendingDelete").is_some() {
+        set_field(&mut vm.space, actor, "bPendingDelete", Value::Bool(true))?;
+    }
+    actors
+        .try_borrow_mut()
+        .map_err(borrow_mut_err)?
+        .destroying
+        .retain(|&o| o != actor);
+    finish_destroy_teardown(vm, &actors, actor, off)
 }
 
 /// Removes the most recent active destroy frame for `actor` (leaving any outer frames intact).
