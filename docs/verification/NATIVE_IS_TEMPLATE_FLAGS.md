@@ -1,7 +1,7 @@
 # Native rules: `UObject::IsTemplate` and export `ObjectFlags` for `Actor.GetBoundingCylinder` (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE` (decision
-`2026-12-05-NNN`), unblocking refusal **T** (`Actor.GetBoundingCylinder: whether the actor is a template`) in
+`2026-12-05-22`), unblocking refusal **T** (`Actor.GetBoundingCylinder: whether the actor is a template`) in
 `crates/ow-world/src/world/bounding_cylinder.rs` for vertical-slice links 3 and 5 (`kill_enemy` / `loot_drop_on_kill`).
 
 **How it was read.** No `bl-sdk` session was granted and no live evidence was recorded for this pass. Native behaviour

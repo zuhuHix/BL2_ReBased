@@ -1,4 +1,4 @@
-# Native rules for `UObject::IsTemplate` and export `ObjectFlags`
+## 2026-12-05: Native rules for UObject::IsTemplate and export ObjectFlags
 
 AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE` (docs only, clean room,
 unblocking vertical-slice links 3 and 5 refusal **T** in `crates/ow-world/src/world/bounding_cylinder.rs`).

@@ -62,7 +62,7 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE (2026-12-05, pc-hummer, docs only, on
 docs/native-get-bounding-cylinder-template from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
-NATIVE_IS_TEMPLATE_FLAGS.md (decision `2026-12-05-NNN`) resolves refusal **T** (`Actor.GetBoundingCylinder: whether the
+NATIVE_IS_TEMPLATE_FLAGS.md (decision `2026-12-05-22`) resolves refusal **T** (`Actor.GetBoundingCylinder: whether the
 actor is a template` in `crates/ow-world/src/world/bounding_cylinder.rs`) for links 3 and 5: `RF_ClassDefaultObject`
 is bit 9 (`0x200`), `RF_ArchetypeObject` is bit 10 (`0x400`), `Pawn.GetBoundingCylinder` queries `UObject::IsTemplate`
 with their union (`0x600`) along `this` and its `Outer` chain, and `ULinkerLoad::CreateExport` preserves both bits
