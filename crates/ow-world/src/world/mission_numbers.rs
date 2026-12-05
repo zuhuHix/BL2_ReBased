@@ -1,10 +1,12 @@
-//! Owner: lane IMPL-MISSION-NUMBERS (decision 2026-11-19-93). The two mission numbers of the online game settings
-//! refresh, and the mission screen's calls the accept reaches after it. AI-assisted (Claude Code).
+//! Owner: lane IMPL-MISSION-NUMBERS (decision 2026-11-19-93; updated by lane
+//! IMPL-WORLD-PAWN-MESHES-ONLINE-MISSION-NUMBERS-GAPS, decision 2026-12-05-100). The two mission numbers of the online
+//! game settings refresh, and the mission screen's calls the accept reaches after it. AI-assisted (Claude Code /
+//! Antigravity).
 //!
-//! Coded from NATIVE_MISSION_NUMBERS.md alone (#473 at f586ab9c, its review r2, the final round; analyst lane
-//! ANALYST-MISSION-NUMBERS, decision 2026-11-19-86). No
-//! native code or analysis output was opened. **Every rule is UNVERIFIED in the running game.** Off only: the caller
-//! (`datastore::register`) binds nothing here under `ParityMode::Reference`, so the VM's stub policy answers there.
+//! Coded from `NATIVE_MISSION_NUMBERS.md`, `NATIVE_PLAYTHROUGH_QUERY.md`, `NATIVE_MISSION_TEXT_LIST.md`, and
+//! `NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` §4 alone. No native code or analysis output was opened.
+//! **Every rule is UNVERIFIED in the running game.** Off only: the caller (`datastore::register`) binds nothing here
+//! under `ParityMode::Reference`, so the VM's stub policy answers there.
 //!
 //! **The two reads NATIVE_MISSION_NUMBERS.md left open** are settled by NATIVE_PLAYTHROUGH_QUERY.md (#486 at 3bb3f6de,
 //! analyst lane LINK-10-MISSIONLIST, decision 2026-11-19-99; implemented by lane IMPL-PLAYTHROUGH-VIRTUAL): the
@@ -41,8 +43,8 @@
 //! refusal), propagated unchanged. Inside the settings refresh, the refresh's write mark (decision 2026-11-19-80) turns
 //! such a `NotYet`, and these natives' own, into a terminal stop after partial writes, kind and record kept. A
 //! definition or record that lacks one of the fields read here, or holds the wrong kind there, is bad data: a
-//! `VmError::Script` naming the field. A `None` entry in the tracker's list is [`NONE_ENTRY`], `NotYet { NotRead }`:
-//! the game's loop reads each entry with no `None` test, and what it does with one was not read.
+//! `VmError::Script` naming the field. A `None` entry in the tracker's list is [`NONE_ENTRY`], a `VmError::Script`
+//! bad-data error (gaps §4.2: the game's loop dereferences each entry unchecked).
 //!
 //! **The mission screen** (section 3). The slice's accept reaches it through the controller's
 //! `ClientUpdateUIMissionList`, the movie's `UpdateMissionList` and `extPopulateQuestEntries`, after the accept's own
@@ -65,11 +67,11 @@
 //!     those two writes in that order and no other (`InterpFocusOffset` is not written). Before either write:
 //!     - the class must declare `FocusObject` as an object and `FocusOffset` as a struct declaring float `X`, `Y` and
 //!       `Z`, else a `VmError::Script` naming the field;
-//!     - the clamp's Y bound ([`y_bound`]): half the margin between the stage height and the stage height times the
-//!       scale. The port's stand-in for a movie with no native player is a stage of height 0 and scale 0
-//!       ([`FocusStage::NO_PLAYER`]), so the bound is 0. A bound that is negative or NaN is [`FOCUS_BOUND`],
-//!       `NotYet { NotRead }`, record [`RECORD_TEXT_LIST`] (#504's note, which lands before or with this). The
-//!       offset is zero with no `FocusObject`, so the clamp leaves it zero.
+//!     - the clamp's Y bound ([`y_bound`]) and [`clamp_focus_y`]: half the margin between the stage height and
+//!       `scale * height`, clamped by exact IEEE 754 order (`if y < -bound { -bound } else if y < bound { y } else
+//!       { bound }`; gaps §4.3). The port's stand-in for a movie with no native player is [`FocusStage::NO_PLAYER`]
+//!       (`(0.0, 0.0)`), so the bound is `0.0` and `Y` stays `0.0`. Negative bounds write `-bound > 0.0` and `NaN`
+//!       bounds write `NaN`.
 //! - **`WillowLeviathanService.RecordMissionStatusChangedEventForPlayer(ForPlayer, Status, MissionDefinition)`**
 //!   (section 5, with the hub's ruling R3 on #504): the shared statistics submit routine answers nothing, with no write,
 //!   for every player. A port answer, the same as the revived event's (#500); UNVERIFIED. The player argument must be
@@ -133,17 +135,14 @@ pub const GRI_CLASS: &str = "WillowGame.WillowGameReplicationInfo";
 /// `GFxMoviePlayer.GetVariableObject` and `WillowGFxMovie3D.FocusOn`, the focus pair of the screen's `SetFocus`.
 pub const GET_VARIABLE_OBJECT: &str = "GFxUI.GFxMoviePlayer.GetVariableObject";
 pub const FOCUS_ON: &str = "WillowGame.WillowGFxMovie3D.FocusOn";
-/// The `NotYet` of a `None` entry in the tracker's mission list (section 1, Off step 5).
+/// The bad-data message of a `None` entry in the tracker's mission list (gaps §4.2: native dereferences unchecked).
 pub const NONE_ENTRY: &str = "a None entry in the tracker's mission list";
 /// The record of the current-playthrough query.
 pub const RECORD_PLAYTHROUGH: &str = "docs/verification/NATIVE_PLAYTHROUGH_QUERY.md";
+/// The gaps note closing all `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md";
 /// The controller class whose current-playthrough virtual was read.
 pub const CONTROLLER_CLASS: &str = "WillowGame.WillowPlayerController";
-/// The `NotYet` of a controller whose class is not exactly [`CONTROLLER_CLASS`] (NATIVE_PLAYTHROUGH_QUERY.md section
-/// 4, step 1).
-pub const CONTROLLER_OVERRIDE: &str = "a subclass override of the controller's current-playthrough query";
-/// The `NotYet` of a replication info of a strict subclass of [`GRI_CLASS`] (section 4, step 5).
-pub const GRI_OVERRIDE: &str = "a subclass override of the replication info's current-playthrough answer";
 /// The record of the screen's calls (the note's section 3 names it for the text list).
 pub const RECORD_GFX: &str = "docs/verification/NATIVE_GFX_BRIDGE.md";
 /// The `NotYet` of the mission screen's text list update (section 3, step 1).
@@ -159,55 +158,75 @@ pub const RECORD_OBJECTIVE_CHANGED: &str =
 pub const RECORD_OBJECTIVE_TELEMETRY: &str = "docs/verification/NATIVE_RECORD_MISSION_OBJECTIVE_CHANGED.md";
 /// The record of the text list body, `GetVariableObject`'s no-player answer and the status telemetry.
 pub const RECORD_TEXT_LIST: &str = "docs/verification/NATIVE_MISSION_TEXT_LIST.md";
-/// The `NotYet` of a focus clamp whose Y bound is negative or NaN (the hub's ruling R2 on #504, its text).
-pub const FOCUS_BOUND: &str = "WillowGFxMovie3D.FocusOn: the focus offset's clamp bound";
 /// The layer the port lacks for [`TEXT_LIST`] and [`FOCUS`].
 pub const TEXT_LIST_LAYER: &str = "a hosted Flash movie (the port hosts none)";
 
+fn require_resident_not_ported(vm: &Vm, o: ObjRef, unit: &str) -> Result<(), VmError> {
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return Err(NotYet::not_ported(
+            format!("{unit}: {} is not resident (a load is a write)", super::pawn_meshes::handle_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// `WillowPlayerController.GetCurrentPlaythrough()`, the controller's current-playthrough virtual
-/// (NATIVE_PLAYTHROUGH_QUERY.md section 4), in its order; the class tests are exact:
-/// 1. a controller whose class is not exactly `WillowPlayerController`: [`CONTROLLER_OVERRIDE`], `NotYet { NotRead }`;
-/// 2. and 3. no world, or no `WorldInfo` (the world's actor list holds none): 0;
-/// 4. the `WorldInfo`'s `GRI` None, or not a `WillowGameReplicationInfo` (that class or a subclass): 0;
-/// 5. a `GRI` of a strict subclass of it: [`GRI_OVERRIDE`], `NotYet { NotRead }`;
-/// 6. the `GRI`'s `CurrentPlaythrough`, an int or a byte; any other kind is bad data, a `VmError::Script`.
+/// (`NATIVE_PLAYTHROUGH_QUERY.md` §4 & `NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` §4.1):
+/// 1. `controller` must be `WillowPlayerController` or a subclass (else `VmError::Script`; `WillowPendingLevelPlayerController`
+///    is pure UnrealScript with no native override, and it is the sole strict subclass across all 9 cooked packages);
+/// 2. no world, or no `WorldInfo` (the world's actor list holds none): 0;
+/// 3. `WorldInfo.GRI` None, or not a `WillowGameReplicationInfo` (or subclass; 0 strict subclasses exist across all 9
+///    cooked packages): 0;
+/// 4. `GRI.CurrentPlaythrough`, a scalar int or byte (`array_dim == 1`); any other kind is bad data (`VmError::Script`).
 ///
-/// It reads nothing of the controller but its class, so every exactly-`WillowPlayerController` controller gets the
-/// same answer, and it writes nothing. The objects it reads are run-time objects, never store handles, so it loads
-/// nothing. **UNVERIFIED** in the running game.
+/// Writes nothing and loads nothing. **UNVERIFIED** in the running game.
 pub fn current_playthrough(vm: &Vm, controller: ObjRef) -> Result<i32, VmError> {
     const UNIT: &str = "WillowPlayerController.GetCurrentPlaythrough";
+    require_resident_not_ported(vm, controller, UNIT)?;
     let class = vm.space.heap.get(controller)?.class;
-    if vm.space.classes.by_path(CONTROLLER_CLASS) != Some(class) {
-        return Err(NotYet::not_read(CONTROLLER_OVERRIDE, RECORD_PLAYTHROUGH).into());
+    let is_wpc = vm
+        .space
+        .classes
+        .by_path(CONTROLLER_CLASS)
+        .is_some_and(|base| vm.space.classes.is_child_of(class, base));
+    if !is_wpc {
+        return Err(bad(
+            UNIT,
+            format!("{} is not a {CONTROLLER_CLASS}", ow_attr::eval::class_path(&vm.space, controller)),
+        ));
     }
     let world_info = match vm.service::<Actors>() {
         Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
         None => None,
     };
     let Some(world_info) = world_info else { return Ok(0) };
+    require_resident_not_ported(vm, world_info, UNIT)?;
     let Some(gri) = object_of(plain_field(vm, world_info, "GRI", UNIT)?, "WorldInfo.GRI", UNIT)? else {
         return Ok(0);
     };
+    require_resident_not_ported(vm, gri, UNIT)?;
     let Some(gri_class) = vm.space.classes.by_path(GRI_CLASS) else { return Ok(0) };
     let own = vm.space.heap.get(gri)?.class;
     if !vm.space.classes.is_child_of(own, gri_class) {
         return Ok(0);
     }
-    if own != gri_class {
-        return Err(NotYet::not_read(GRI_OVERRIDE, RECORD_PLAYTHROUGH).into());
-    }
     int_of(&plain_field(vm, gri, "CurrentPlaythrough", UNIT)?, "CurrentPlaythrough", UNIT)
 }
 
-/// The value of a run-time object's `name` (no store load: these objects are never handles); a class that does not
-/// declare it is bad data.
+/// The value of a run-time object's scalar (`array_dim == 1`) `name` (no store load); a class that does not declare it
+/// as a scalar is bad data.
 fn plain_field(vm: &Vm, o: ObjRef, name: &str, unit: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm
         .space
         .prop(class, name)
         .ok_or_else(|| bad(unit, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(unit, format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(unit, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -269,6 +288,10 @@ fn field(vm: &mut Vm, _cx: &mut Cx, o: ObjRef, name: &str, unit: &str) -> Result
         .space
         .prop(class, name)
         .ok_or_else(|| bad(unit, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(unit, format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(unit, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -388,7 +411,7 @@ fn from_tracker(vm: &mut Vm, cx: &mut Cx, tracker: ObjRef, unit: &str) -> Result
     let mut scan = Scan::default();
     for entry in list {
         let Some(def) = object_of(entry, "a mission of the tracker's list", unit)? else {
-            return Err(NotYet::not_read(NONE_ENTRY, RECORD).into());
+            return Err(bad(unit, NONE_ENTRY.to_string()));
         };
         let Some(number) = plot_mission(vm, cx, def, unit)? else { continue };
         let status = call_required(vm, tracker, "GetMissionStatus", vec![Value::Object(Some(def))], unit)?.ret;
@@ -458,12 +481,15 @@ fn plot_with(vm: &mut Vm, cx: &mut Cx, controller: ObjRef, index: i32) -> Result
     Ok(scan.end())
 }
 
-/// Field `name` of the struct value `v`, or bad data.
+/// Scalar (`array_dim == 1`) field `name` of the struct value `v`, or bad data.
 fn struct_field(vm: &Vm, v: &Value, name: &str, unit: &str) -> Result<Value, VmError> {
     let missing = || bad(unit, format!("a record without the field {name}"));
     let s = v.as_struct().ok_or_else(missing)?;
     let id = vm.space.names.find(name).ok_or_else(missing)?;
-    let (index, _) = vm.space.classes.struct_layout(s.ty).and_then(|l| l.field(id)).ok_or_else(missing)?;
+    let (index, decl) = vm.space.classes.struct_layout(s.ty).and_then(|l| l.field(id)).ok_or_else(missing)?;
+    if decl.array_dim != 1 {
+        return Err(bad(unit, format!("field {name} has array_dim {}, expected 1", decl.array_dim)));
+    }
     let index = usize::try_from(index).map_err(|_| missing())?;
     s.fields.get(index).cloned().ok_or_else(missing)
 }
@@ -487,13 +513,22 @@ fn screen_not_yet(what: &'static str) -> Result<Value, VmError> {
 pub(crate) fn n_update_mission_text_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = UPDATE_MISSION_TEXT_LIST;
     let movie = c.this.ok_or_else(|| bad(UNIT, "called with no movie".to_string()))?;
+    require_resident_not_ported(c.vm, movie, UNIT)?;
     let class = c.vm.space.heap.get(movie)?.class;
     for name in ["MissionTextList", "MissionCategories"] {
-        if c.vm.space.prop(class, name).is_none() {
+        let Some(p) = c.vm.space.prop(class, name) else {
             return Err(bad(UNIT, format!("{} declares no {name}", ow_attr::eval::class_path(&c.vm.space, movie))));
+        };
+        let decl = c.vm.space.classes.decl(p).ok_or_else(|| bad(UNIT, format!("{name} has no declaration")))?;
+        if decl.array_dim != 1 {
+            return Err(bad(UNIT, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
         }
     }
     let p = c.vm.space.prop(class, "MissionTextList").expect("checked above");
+    let decl = c.vm.space.classes.decl(p).expect("checked above");
+    if !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(bad(UNIT, "MissionTextList is not declared as an object".to_string()));
+    }
     let list = object_of(c.vm.space.read(movie, PropAddr::scalar(p))?.clone(), "MissionTextList", UNIT)?;
     match list {
         // The read None branch: nothing more is read, nothing is written (NATIVE_MISSION_TEXT_LIST.md section 2).
@@ -553,14 +588,26 @@ impl FocusStage {
 }
 
 /// The focus clamp's Y bound on `stage`: half the margin between the stage height and the stage height times the
-/// scale. A negative or NaN bound (a garbage height, or a scale above 1) is [`FOCUS_BOUND`], `NotYet { NotRead }`
-/// (ruling R2).
-pub fn y_bound(stage: FocusStage) -> Result<f32, VmError> {
-    let bound = (stage.height - stage.height * stage.scale) * 0.5;
-    if bound.is_nan() || bound < 0.0 {
-        return Err(NotYet::not_read(FOCUS_BOUND, RECORD_TEXT_LIST).into());
+/// scale (`(height - scale * height) * 0.5`, single-precision `f32`).
+pub fn y_bound(stage: FocusStage) -> f32 {
+    (stage.height - stage.scale * stage.height) * 0.5
+}
+
+/// Exact IEEE 754 Y-clamp of `WillowGFxMovie3D.FocusOn`
+/// (`NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` §4.3; UNVERIFIED in game):
+/// - `if y < -bound { -bound } else if y < bound { y } else { bound }`
+/// - For `y == 0.0` and `bound >= 0.0` (including `FocusStage::NO_PLAYER`), returns `0.0`.
+/// - For `y == 0.0` and `bound < 0.0` (e.g. `scale > 1.0`), `0.0 < -bound` is true -> returns `-bound` (`> 0.0`).
+/// - For `bound.is_nan()`, both `<` tests are false -> returns `bound` (`NaN`).
+pub fn clamp_focus_y(y: f32, stage: FocusStage) -> f32 {
+    let bound = y_bound(stage);
+    if y < -bound {
+        -bound
+    } else if y < bound {
+        y
+    } else {
+        bound
     }
-    Ok(bound)
 }
 
 /// The stage `FocusOn` reads: the no-player stand-in, or in a test the [`TestFocusStage`] service's.
@@ -577,56 +624,96 @@ fn stage_for(vm: &Vm) -> FocusStage {
 #[cfg(test)]
 pub(crate) struct TestFocusStage(pub FocusStage);
 
-/// The zero `Vector` of struct `ty`: its defaults with float `X`, `Y` and `Z` each 0; a struct that does not declare
-/// all three as floats is a `VmError::Script`.
-fn zero_vector(vm: &Vm, ty: ow_object::ids::StructId) -> Result<Value, VmError> {
+/// Verifies `ty` and every transitively nested struct type has a layout in the class table so `struct_defaults` /
+/// `zero_value` cannot panic on declared-only nested structs.
+fn check_struct_layouts(
+    vm: &Vm,
+    ty: ow_object::ids::StructId,
+    seen: &mut Vec<ow_object::ids::StructId>,
+    unit: &str,
+) -> Result<(), VmError> {
+    if seen.contains(&ty) {
+        return Ok(());
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad(unit, "FocusOffset struct has no layout".to_string()))?;
+    seen.push(ty);
+    for (_, decl) in layout.fields() {
+        check_kind_layouts(vm, &decl.kind, seen, unit)?;
+    }
+    Ok(())
+}
+
+fn check_kind_layouts(
+    vm: &Vm,
+    kind: &PropKind,
+    seen: &mut Vec<ow_object::ids::StructId>,
+    unit: &str,
+) -> Result<(), VmError> {
+    match kind {
+        PropKind::Struct(sid) => check_struct_layouts(vm, *sid, seen, unit),
+        PropKind::Array(inner) => check_kind_layouts(vm, inner, seen, unit),
+        _ => Ok(()),
+    }
+}
+
+/// The `FocusOffset` `Vector` of struct `ty`: its defaults with scalar float `X = 0.0`, `Y = y_clamped`, `Z = 0.0`;
+/// a struct that lacks a layout (recursively) or does not declare scalar float `X`, `Y`, and `Z` is a `VmError::Script`.
+fn focus_vector(vm: &Vm, ty: ow_object::ids::StructId, y_clamped: f32) -> Result<Value, VmError> {
     const UNIT: &str = FOCUS_ON;
+    check_struct_layouts(vm, ty, &mut Vec::new(), UNIT)?;
     let mut v = vm.space.classes.struct_defaults(ty).map_err(|e| bad(UNIT, format!("FocusOffset's defaults: {e:?}")))?;
     let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| bad(UNIT, "FocusOffset has no layout".to_string()))?;
-    for name in ["X", "Y", "Z"] {
+    for (name, val) in [("X", 0.0), ("Y", y_clamped), ("Z", 0.0)] {
         let field = vm.space.names.find(name).and_then(|id| layout.field(id));
         let index = match field {
-            Some((index, d)) if matches!(d.kind, PropKind::Float) => index,
-            _ => return Err(bad(UNIT, format!("FocusOffset does not declare {name} as a float"))),
+            Some((index, d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => index,
+            _ => return Err(bad(UNIT, format!("FocusOffset does not declare {name} as a scalar float"))),
         };
         let index = usize::try_from(index).map_err(|_| bad(UNIT, format!("FocusOffset's {name} is out of range")))?;
         let s = v.struct_mut().ok_or_else(|| bad(UNIT, "FocusOffset's defaults are not a struct".to_string()))?;
         *s.fields.get_mut(index).ok_or_else(|| bad(UNIT, format!("FocusOffset's {name} is out of range")))? =
-            Value::Float(0.0);
+            Value::Float(val);
     }
     Ok(v)
 }
 
 /// `FocusOn(None)`'s writes on `movie`, in order, planned with nothing written (module documentation): `FocusObject`
-/// = None, then `FocusOffset` = the zero `Vector`, after the declarations, the clamp's bound and both destination
-/// slots on the receiver are checked.
+/// = None, then `FocusOffset` = `(0.0, clamp_focus_y(0.0, stage), 0.0)`, after the declarations, recursive struct
+/// layouts, and both destination slots on the receiver are checked.
 pub(crate) fn focus_writes(vm: &Vm, movie: ObjRef) -> Result<[(PropAddr, Value); 2], VmError> {
     const UNIT: &str = FOCUS_ON;
+    require_resident_not_ported(vm, movie, UNIT)?;
     let class = vm.space.heap.get(movie)?.class;
     let declared = |name: &str| {
         let p = vm
             .space
             .prop(class, name)
             .ok_or_else(|| bad(UNIT, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, movie))))?;
-        let kind = vm.space.classes.decl(p).map(|d| d.kind.clone());
-        Ok::<_, VmError>((p, kind))
+        let decl = vm.space.classes.decl(p).ok_or_else(|| bad(UNIT, format!("{name} has no declaration")))?;
+        if decl.array_dim != 1 {
+            return Err(bad(UNIT, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
+        }
+        Ok::<_, VmError>((p, decl.kind.clone()))
     };
     let (object_field, kind) = declared("FocusObject")?;
-    if !matches!(kind, Some(PropKind::Object { .. })) {
+    if !matches!(kind, PropKind::Object { .. }) {
         return Err(bad(UNIT, "FocusObject is not declared as an object".to_string()));
     }
     let (offset_field, kind) = declared("FocusOffset")?;
-    let Some(PropKind::Struct(ty)) = kind else {
+    let PropKind::Struct(ty) = kind else {
         return Err(bad(UNIT, "FocusOffset is not declared as a struct".to_string()));
     };
-    let offset = zero_vector(vm, ty)?;
-    // The clamp: Y within the bound. With no `FocusObject` the offset is not centred, so Y stays 0 for any valid bound.
-    y_bound(stage_for(vm))?;
+    let clamped_y = clamp_focus_y(0.0, stage_for(vm));
+    let offset = focus_vector(vm, ty, clamped_y)?;
     let writes = [(PropAddr::scalar(object_field), Value::Object(None)), (PropAddr::scalar(offset_field), offset)];
-    // Both destination slots must exist on the receiver (review r2 of #509): a read of each, so a slot missing from
-    // the object is the heap's own error before the first write, not after it.
-    for (at, _) in &writes {
+    // Both destination slots must exist and accept the planned writes on the receiver before the first write.
+    for (at, val) in &writes {
         vm.space.read(movie, *at)?;
+        vm.space.heap.check_write_in(&vm.space.classes, movie, *at, &[], val)?;
     }
     Ok(writes)
 }
