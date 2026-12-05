@@ -61,9 +61,9 @@ A lane adds its row directly under the next line, above the newest row, in the f
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
 **ANALYST-PARTICLE-ACTIVATION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-particle-activation-gaps from
-main 36afe7232):** AI-assisted (Antigravity). `NATIVE_PARTICLE_ACTIVATION_GAPS.md` closes all 14 remaining `NotRead`
-stops in `crates/ow-inventory/src/attach_mesh/particle_activation.rs` (zero `NotRead`s remain; `ParityMode::Reference`
-remains unbound): (1) `StopAudio` `LoopingAkPlayingInfo` playing test requires both `SourceComponent != None` and
+main 36afe7232):** AI-assisted (Antigravity). `NATIVE_PARTICLE_ACTIVATION_GAPS.md` analyzes the 14 listed `NotRead`
+stops in `crates/ow-inventory/src/attach_mesh/particle_activation.rs` (docs-only; runtime refusals remain on `main`
+until an implementer PR lands; `ParityMode::Reference` remains unbound): (1) `StopAudio` `LoopingAkPlayingInfo` playing test requires both `SourceComponent != None` and
 `AkPlayingId != 0` before querying the audio component (retiring `LOOPING_UNREAD`; either half alone is not playing,
 `StopLoopingAudioEvent` only posts when playing, and `destroyed` skips reading `Template`); (2) `SetTemplate` PhysX
 swap calls single-hop `EffectiveParticleSystemAfterPhysXMutator()` against `EngineObject.PhysXLevel` (0, 1, or 2,

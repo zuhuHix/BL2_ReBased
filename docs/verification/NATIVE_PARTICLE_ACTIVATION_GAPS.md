@@ -15,13 +15,13 @@ UNVERIFIED in the running game** until confirmed by the live `bl-sdk` session in
 [NATIVE_ATTACH_MESH_TO_PICKUP.md](NATIVE_ATTACH_MESH_TO_PICKUP.md), and
 [NATIVE_GETPHYSXLEVEL_AND_AFTER.md](NATIVE_GETPHYSXLEVEL_AND_AFTER.md).
 
-**What this note closes.** Every remaining `NotRead` stop in
-`crates/ow-inventory/src/attach_mesh/particle_activation.rs` (all 14 sites on `origin/main` `36afe7232`). After these
-rules and port-boundary reclassifications land, **zero `NotRead` stops remain in `particle_activation.rs`**; the only
-remaining `NotYet` stops are typed `LayerAbsent` (absent engine/audio/particle/camera/clock/scene/flags service layers)
-and typed `NotPorted` (unported scene detach/reattach, static-owner immediate component refresh, active ownerless
-transform update, lazy-load/stand-in residency guards, editor/non-game sessions, delay-range draws, and LOD-level
-changes). `ParityMode::Reference` remains unbound.
+**What this note covers.** The 14 listed `NotRead` stops in
+`crates/ow-inventory/src/attach_mesh/particle_activation.rs` on `origin/main` (`36afe7232`). This branch is docs-only:
+analysis is complete for these 14 listed stops, while the runtime `NotRead` refusals remain present on `main` until a
+follow-up implementer PR lands. Once implemented, those 14 stops are replaced by behavior, typed `LayerAbsent` (absent
+engine/audio/particle/camera/clock/scene/flags service layers), or typed `NotPorted` (unported scene detach/reattach,
+static-owner immediate component refresh, active ownerless transform update, lazy-load/stand-in residency guards,
+editor/non-game sessions, delay-range draws, and LOD-level changes). `ParityMode::Reference` remains unbound.
 
 ## Summary
 
@@ -30,7 +30,7 @@ changes). `ParityMode::Reference` remains unbound.
 | `362`, `365` (`conditional_update`) | `REATTACH_OWNER`, `REATTACH_SCENE` | `ConditionalUpdateComponent` (called only when `Owner` is set) does not call the owner's update; when `bAttached` and `bNeedsReattach` are both set, it directly runs `ParticleSystemComponent` detach (clearing `bAttached`, stopping audio, resetting instances) and immediate reattach (light environment, `bAcceptsLights`, `TickGroup`, scene proxy, optional `InitParticles` / `ActivateSystem`, `bJustAttached`). | Single **`NotPorted`** refusal on `bAttached && bNeedsReattach` inside `conditional_update` (scene detach/reattach not ported). | high | UNVERIFIED |
 | `404` (`stop_audio`), `689` (`require_resident_particle`) | `OLD_NOT_LOADED`, `T_NOT_LOADED`, unloaded component/template | Neither `SetTemplate`, `ActivateSystem`, nor `StopAudio` lazy-loads packages from disk (`ConditionalPostLoad` is a no-op on already-loaded objects). In `StopAudio`, when the component is being destroyed (`destroyed`), `Template` is never read at all. | Skip template residency check in `stop_audio` when `destroyed` is true; otherwise reclassify unloaded/failed/short/stand-in residency checks to **`NotPorted`**. | high | UNVERIFIED |
 | `423` (`stop_audio`) | `LOOPING_UNREAD` | The looping-sound playing test requires **both** `SourceComponent` non-null **and** `AkPlayingId` non-zero, then queries the audio component. Either field zero/null means not playing; `StopLoopingAudioEvent` is posted only when playing; `StopAudioEvent` is posted only when not destroyed and (in a game session) `Owner` is non-null. | **Implemented** (section 2): `SourceComponent == None` or `AkPlayingId == 0` is not playing; both set -> `LayerAbsent` (`AUDIO_LAYER`). | high | UNVERIFIED |
-| `450` (`set_template`) | `PHYSX` | Before the particles-allowed check, when `NewTemplate` is set in a game session (not cooking, engine present), `EffectiveParticleSystemAfterPhysXMutator` swaps to `PhysxParticleSystemRef` in a single hop iff `PhysxParticleSystemRef` is set and the engine's `PhysXLevel` (0, 1, or 2 — the same `EngineObject.PhysXLevel` read by `Engine.GetPhysXLevel`) matches the corresponding `bLoadIfPhysXLevel{0,1,2}` bool. | **Implemented** (section 3): no swap if `PhysxParticleSystemRef` is absent or all three flags are false; otherwise read `EngineObject.PhysXLevel` (`LayerAbsent` for missing engine object) and single-hop swap when the level matches. | high | UNVERIFIED |
+| `450` (`set_template`) | `PHYSX` | Before the particles-allowed check, when `NewTemplate` is set in a game session (not cooking, engine present), `EffectiveParticleSystemAfterPhysXMutator` swaps to `PhysxParticleSystemRef` in a single hop iff `PhysxParticleSystemRef` is set and the engine's `PhysXLevel` (0, 1, or 2 — the same `EngineObject.PhysXLevel` read by `Engine.GetPhysXLevel`) matches the corresponding `bLoadIfPhysXLevel0`, `bLoadIfPhysXLevel1`, or `bLoadIfPhysXLevel2` bool. | **Implemented** (section 3): no swap if `PhysxParticleSystemRef` is absent or all three flags are false; otherwise read `EngineObject.PhysXLevel` (`LayerAbsent` for missing engine object) and single-hop swap when the level matches. | high | UNVERIFIED |
 | `509` (`deferred_reattach`), `523` (`transform_refusals`) | `REATTACH_OWNER`, `C2` | Both `BeginDeferredReattach` and `BeginDeferredUpdateTransform` share the exact same owned branch: they call `Owner`'s immediate component update (`NATIVE_ATTACH_MESH_TO_PICKUP.md` section 2.1 step 3) only when `(bStatic \|\| bTickIsDisabled) && !bDeleteMe && !pending_kill && !is_template_owner`. | Exclude `destroyed` and template/CDO owners (checking `Owner` residency as **`NotPorted`** first); when the refined guard triggers -> **`NotPorted`**. | high | UNVERIFIED |
 | `513` (`deferred_reattach`) | `REATTACH_SCENE` | In `BeginDeferredReattach`'s ownerless branch, when `bAttached` is false and the component is not pending kill, the reattach context exits immediately as a no-op even if `Scene` is non-zero. Only when `Scene` is non-zero and (`bAttached` or pending kill) does it run immediate detach/reattach. | When `Scene` is zero, or (`!bAttached && !destroyed`), plan only `bNeedsReattach := true`; otherwise **`NotPorted`**. | high | UNVERIFIED |
 | `525` (`transform_refusals`), `621` (`activate_with`) | `D` | Both ownerless `bAttached` paths call `ParticleSystemComponent`'s `UpdateTransform`. When `bIsActive` is **false**, it returns immediately with zero writes. When `bIsActive` is **true**, it recomputes local/world transform matrices (clamping near-zero scale), recomputes `Bounds`, updates physics kinematic data, and (unless `bSkipUpdateDynamicDataDuringTick`) updates octree, scene proxy transform, and active particle list. | When `Owner == None && bAttached`: no-op if `!bIsActive`; **`NotPorted`** if `bIsActive`. | high | UNVERIFIED |
@@ -55,7 +55,7 @@ From the installed `Engine.upk` enum exports (retiring `NATIVE_PARTICLE_ACTIVATI
   - `2` = `DM_High`
   - `3` = `DM_MAX`
 
-## 2. `StopAudio` and the `LoopingAkPlayingInfo` test (closes `particle_activation.rs:423` and `404`, UNVERIFIED)
+## 2. `StopAudio` and the `LoopingAkPlayingInfo` test (`particle_activation.rs:423` and `404`, UNVERIFIED)
 
 ### 2.1 Native behavior
 
@@ -115,22 +115,22 @@ with zero `AkPlayingId` returned `NotRead` (`LOOPING_UNREAD`). Update those test
 above (for example, testing `AUDIO_LAYER` with `StopAudioEvent` on an owned component, or with both `SourceComponent`
 and a non-zero `AkPlayingId` set, and asserting that either half alone completes and zeroes `LoopingAkPlayingInfo`).
 
-## 3. `PhysxParticleSystemRef` template swap (closes `particle_activation.rs:450`, UNVERIFIED)
+## 3. `PhysxParticleSystemRef` template swap (`particle_activation.rs:450`, UNVERIFIED)
 
 ### 3.1 Native behavior
 
 At the start of `ParticleSystemComponent.SetTemplate(NewTemplate)`, when `NewTemplate` is non-null:
 
-1. If `(GIsPlayInEditorWorld || (GIsEditor && GWorld == null) || GIsGame)` and `!GIsCooking` and the engine object
-   (`GEngine`) is non-null, it calls `NewTemplate.EffectiveParticleSystemAfterPhysXMutator()`.
+1. When running in a game session, play-in-editor world, or editor without a world, and neither cooking nor lacking an
+   engine object (`GEngine`), it calls `NewTemplate.EffectiveParticleSystemAfterPhysXMutator()`.
 2. `EffectiveParticleSystemAfterPhysXMutator()` executes a single-hop check (never recursive):
-   - if `PhysxParticleSystemRef` is null, return `this`;
-   - otherwise read the engine's integer `PhysXLevel` (the exact same `Engine.PhysXLevel` field returned by
+   - if `PhysxParticleSystemRef` is null, returns the original template;
+   - otherwise reads the engine's integer `PhysXLevel` (the exact same `Engine.PhysXLevel` field returned by
      `Engine.GetPhysXLevel()`, documented in [NATIVE_GETPHYSXLEVEL_AND_AFTER.md](NATIVE_GETPHYSXLEVEL_AND_AFTER.md)
      section 2.A);
-   - if `(level == 0 && bLoadIfPhysXLevel0)` or `(level == 1 && bLoadIfPhysXLevel1)` or
-     `(level == 2 && bLoadIfPhysXLevel2)`, return `PhysxParticleSystemRef`;
-   - otherwise (including any `level` outside `0..=2`) return `this`.
+   - when `PhysXLevel` is `0` with `bLoadIfPhysXLevel0` set, `1` with `bLoadIfPhysXLevel1` set, or `2` with
+     `bLoadIfPhysXLevel2` set, returns `PhysxParticleSystemRef`;
+   - otherwise (including any level outside `0..=2`), returns the original template.
 3. If the resulting template pointer is non-null, it calls `ConditionalPostLoad()` (a no-op on already-loaded objects;
    only executes load-time post-load when the need-post-load object flag is set).
 
@@ -143,8 +143,8 @@ disabled-particle test paths):
 
 1. Check `PhysxParticleSystemRef` and `bLoadIfPhysXLevel0`, `bLoadIfPhysXLevel1`, `bLoadIfPhysXLevel2` on `t` (already
    validated by `TEMPLATE_FIELDS`).
-2. If `PhysxParticleSystemRef` is absent, or all three `bLoadIfPhysXLevel{0,1,2}` bools are false, keep `t` with no
-   `EngineObject` lookup.
+2. If `PhysxParticleSystemRef` is absent, or all three `bLoadIfPhysXLevel0`/`bLoadIfPhysXLevel1`/`bLoadIfPhysXLevel2`
+   bools are false, keep `t` with no `EngineObject` lookup.
 3. Otherwise (`PhysxParticleSystemRef` is present as `physx_t` and at least one of the three level flags is true):
    - Look up the world's `EngineObject` service (`ow_world::world::online::EngineObject`). If no `EngineObject` service
      is installed in the world, refuse write-free with **`LayerAbsent`** using `ow_world::world::physx_level::ENGINE_LAYER`
@@ -158,7 +158,7 @@ disabled-particle test paths):
      (`VmError::Script` otherwise), then run the rest of `SetTemplate` using `physx_t` (including `changed = old != Some(physx_t)`,
      `Template := Some(physx_t)`, `WarmupTime`, activation/initialisation, and `LODSettings`).
 
-## 4. Conditional update, deferred reattach, and transform updates (closes `particle_activation.rs:362`, `365`, `509`, `513`, `523`, `525`, `621`, UNVERIFIED)
+## 4. Conditional update, deferred reattach, and transform updates (`particle_activation.rs:362`, `365`, `509`, `513`, `523`, `525`, `621`, UNVERIFIED)
 
 ### 4.1 `ConditionalUpdateComponent` (`particle_activation.rs:362` and `365`)
 
@@ -242,9 +242,10 @@ disabled-particle test paths):
 
 ### 4.3 `ParticleSystemComponent` own `UpdateTransform` (`particle_activation.rs:525` and `621`)
 
-**Native behavior.** Both `BeginDeferredUpdateTransform` (when `Owner == None && bAttached`) and `ActivateSystem` step
-10 (when `Owner == None && old_bWasDeactivated`, which calls the zero-arg `ConditionalUpdateTransform` helper that
-tests `if (bAttached)`) invoke the exact same `ParticleSystemComponent` `UpdateTransform` virtual:
+**Native behavior.** Both `BeginDeferredUpdateTransform` (when `Owner` is null and `bAttached` is set) and
+`ActivateSystem` step 10 (when `Owner` is null and `old_bWasDeactivated` is set, calling the zero-argument
+`ConditionalUpdateTransform` helper which proceeds only when `bAttached` is set) invoke the exact same
+`ParticleSystemComponent` `UpdateTransform` virtual:
 
 1. **Inactive fast path:** if **`bIsActive` is false**, `UpdateTransform` **returns immediately with zero writes and
    zero side effects**.
@@ -269,7 +270,7 @@ tests `if (bAttached)`) invoke the exact same `ParticleSystemComponent` `UpdateT
   true, and `bAttached` is true (`bIsActive` was already set to `true` at step 5) -> refuse write-free with the same
   **`NotPorted`** refusal.
 
-## 5. Unloaded, failed, and stand-in residency guards (closes `particle_activation.rs:404` and `689`, UNVERIFIED)
+## 5. Unloaded, failed, and stand-in residency guards (`particle_activation.rs:404` and `689`, UNVERIFIED)
 
 **Native behavior.** In the game executable, every `UObject` pointer passed into `SetTemplate`, `ActivateSystem`, and
 `StopAudio` is already resident in memory. `SetTemplate` calls `ConditionalPostLoad()` on `NewTemplate`, which only
@@ -282,7 +283,7 @@ template check (`404`), `static_owner`'s owner residency check, and a swapped `P
 — is a port-boundary guard against lazy `DefStore` loading or truncated/slotless stand-ins, not unread native logic.
 Reclassify all of them from `NotRead` to **`NotPorted`**, remaining strictly write-free and load-free.
 
-## 6. Engine globals and `ParticleEngineFlags` (closes `particle_activation.rs:677`, UNVERIFIED)
+## 6. Engine globals and `ParticleEngineFlags` (`particle_activation.rs:677`, UNVERIFIED)
 
 All nine engine globals read by `SetTemplate`, `ActivateSystem`, and their callees were audited in `Borderlands2.exe`:
 
@@ -303,7 +304,7 @@ Because every global is read and `ParticleEngineFlags` is a world/harness servic
 dedicated layer constant (for example, `"the particle engine flags service (the port's world has none)"`), matching
 `SCENE_LAYER`, `CLOCK_LAYER`, and `ENGINE_LAYER`.
 
-## 7. `ParticleSystemComponent.SetTemplate(None)` (closes `particle_activation.rs:703`, UNVERIFIED)
+## 7. `ParticleSystemComponent.SetTemplate(None)` (`particle_activation.rs:703`, UNVERIFIED)
 
 ### 7.1 Native behavior
 
@@ -361,7 +362,7 @@ Extend `Setup::set_template` to accept an optional template (`None` or `Some(t)`
 and `SetTemplate(Some(t))` is faithful to the executable (keeping `stop_audio` after `bIsActive := false` and before
 `Template := ...`).
 
-## 8. `ParticleSystemComponent.ActivateSystem` with `Template == None` (closes `particle_activation.rs:756`, UNVERIFIED)
+## 8. `ParticleSystemComponent.ActivateSystem` with `Template == None` (`particle_activation.rs:756`, UNVERIFIED)
 
 ### 8.1 Native behavior
 
@@ -384,10 +385,11 @@ return early; it executes the full activation flow with `Template`-dependent sub
 - **Step 7 (`EmitterInstances`):**
   - if `EmitterInstances` is non-empty -> particle layer (`INSTANCES_RESET`, as native re-initializes or rewinds
     existing instances);
-  - if `EmitterInstances` is empty -> calls `InitParticles`: the inner virtual checks `if (!is_template && Template != null)`
-    and returns immediately with **zero writes** (leaving `WarmupTime`, `bSkipSpawnCountCheck`, `SMComponents`,
-    `SMMaterialInterfaces`, and `bWasCompleted` untouched); the outer helper then checks `if (bAttached)` and writes
-    `AccumTickTime := 0.0` (the auto-activate check does not recurse because `bIsActive` is already `true`).
+  - if `EmitterInstances` is empty -> calls `InitParticles`: the inner virtual returns immediately with **zero writes**
+    when the component is a template object or `Template` is null (leaving `WarmupTime`, `bSkipSpawnCountCheck`,
+    `SMComponents`, `SMMaterialInterfaces`, and `bWasCompleted` untouched); the outer helper then writes
+    `AccumTickTime := 0.0` whenever `bAttached` is set (the auto-activate check does not recurse because `bIsActive` is
+    already `true`).
 - **Step 8:** writes `bHasBeenActivated := true`.
 - **Step 9 (`automatic`):** if `bOverrideLODMethod` is true, `automatic = (c.LODMethod != 1)`; otherwise, because
   `Template` is null, `automatic` is **false**.

@@ -7,12 +7,14 @@ alone. Every behavioral rule is **UNVERIFIED** in the running game (no live `bl-
 
 ### Decision
 
-Record clean-room native rules and port-boundary reclassifications closing all 14 remaining `NotRead` stops in
-`crates/ow-inventory/src/attach_mesh/particle_activation.rs` on `origin/main` (`36afe7232`):
+Record clean-room native rules and port-boundary reclassifications analyzing the 14 listed `NotRead` stops in
+`crates/ow-inventory/src/attach_mesh/particle_activation.rs` on `origin/main` (`36afe7232`) (docs-only; the runtime
+`NotRead` refusals remain present on `main` until an implementer PR lands):
 
 1. **`StopAudio` and `LoopingAkPlayingInfo` (`particle_activation.rs:423`, `404`):**
-   - Native `FAkPlayingInfo` playing test requires **both** `SourceComponent` non-null **and** `AkPlayingId` non-zero
-     before querying the audio component; either field null/zero is immediately not playing (retiring `LOOPING_UNREAD`).
+   - Native `LoopingAkPlayingInfo` playing test requires **both** `SourceComponent` non-null **and** `AkPlayingId`
+     non-zero before querying the audio component; either field null/zero is immediately not playing (retiring
+     `LOOPING_UNREAD`).
    - `StopLoopingAudioEvent` is posted only when the looping sound is playing; `StopAudioEvent` is posted only when
      `!destroyed`, `Template` is non-null, `StopAudioEvent` is non-null, and (in a game session) `Owner` is non-null.
    - When `destroyed` is true, `Template` is not read at all (skip template residency check), while `bStartEventPlayed`
@@ -22,7 +24,7 @@ Record clean-room native rules and port-boundary reclassifications closing all 1
    - Native `SetTemplate` calls `ParticleSystem.EffectiveParticleSystemAfterPhysXMutator()`, which performs a
      single-hop swap to `PhysxParticleSystemRef` iff `PhysxParticleSystemRef` is set and `Engine.PhysXLevel` (0, 1, or
      2 — the same `EngineObject.PhysXLevel` int already modeled by `ow-world`'s `physx_level`) matches the
-     corresponding `bLoadIfPhysXLevel{0,1,2}` bool.
+     corresponding `bLoadIfPhysXLevel0`, `bLoadIfPhysXLevel1`, or `bLoadIfPhysXLevel2` bool.
    - In Off: no swap (and no `EngineObject` lookup) when `PhysxParticleSystemRef` is absent or all three flags are
      false; otherwise read `EngineObject.PhysXLevel` (`LayerAbsent` for missing `EngineObject`, `NotPorted` if
      unloaded, `VmError::Script` if wrong kind) and single-hop swap when matched (retiring `PHYSX` `NotRead`).
@@ -55,7 +57,7 @@ Record clean-room native rules and port-boundary reclassifications closing all 1
      and executes all component-level flag writes, deferred transform update, owner conditional update / ownerless
      `UpdateTransform`, forced-lowest override writes, component `WarmupTime` check, `AccumTickTime := 0.0`, and
      `LastRenderTime`.
-6. **`ParityMode::Reference`:** remains unbound. Zero `NotRead` stops remain in `particle_activation.rs`.
+6. **`ParityMode::Reference`:** remains unbound. Analysis covers all 14 listed stops in `particle_activation.rs` (runtime refusals remain on `main` until implemented).
 
 ### Verification
 
