@@ -47,7 +47,37 @@ fn float(vm: &mut Vm, pool: ObjRef, name: &str) -> Result<f32, VmError> {
 /// Read-only preflight for `ShieldResourcePool`'s post-stamp hook, registered into `ow-world` alongside
 /// `ResetIdleTimerOff` so `SetCurrentValue` refuses unloaded/malformed shield data before writing.
 fn shield_hook_preflight(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
+    if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
+        return Ok(());
+    }
     shield_plan(vm, pool).map(|_| ())
+}
+
+/// Applies a planned shield-primed state transition (`bPrimed` write + `ShieldPrimedStateChanged` dispatch).
+fn apply_shield_plan(vm: &mut Vm, plan: Option<(ObjRef, bool)>) -> Result<(), VmError> {
+    match plan {
+        Some((shield, primed)) => {
+            let p = vm.space.prop(vm.space.heap.get(shield)?.class, "bPrimed").ok_or_else(|| shield_bad("no bPrimed"))?;
+            vm.space.write(shield, ow_object::ids::PropAddr::scalar(p), Value::Bool(primed))?;
+            super::call_method(vm, shield, SHIELD_EVENT, Vec::new())
+                .map(|_| ())
+                .map_err(|e| match e {
+                    VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+                    other => other,
+                })
+        }
+        None => Ok(()),
+    }
+}
+
+/// Post-stamp shield-primed hook invoked by `ResourcePool.SetCurrentValue` in Off mode after `CurrentValue` and
+/// `PoolIdleDelayStartTime` have been written (does not re-query `WorldTimeQuery` or re-stamp).
+fn shield_post_stamp_hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
+    if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
+        return Ok(());
+    }
+    let shield = shield_plan(vm, pool)?;
+    apply_shield_plan(vm, shield)
 }
 
 /// Complete 5-class `ResourcePool` post-stamp hook (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1, UNVERIFIED in game):
@@ -68,20 +98,7 @@ pub fn reset_idle_timer(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
     if !is_shield {
         return Ok(());
     }
-    match shield {
-        // `bPrimed` changed: written, then the shield's script event (its refusals come after the stamp).
-        Some((shield, primed)) => {
-            let p = vm.space.prop(vm.space.heap.get(shield)?.class, "bPrimed").ok_or_else(|| shield_bad("no bPrimed"))?;
-            vm.space.write(shield, ow_object::ids::PropAddr::scalar(p), Value::Bool(primed))?;
-            super::call_method(vm, shield, SHIELD_EVENT, Vec::new())
-                .map(|_| ())
-                .map_err(|e| match e {
-                    VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
-                    other => other,
-                })
-        }
-        None => Ok(()),
-    }
+    apply_shield_plan(vm, shield)
 }
 
 /// The record of the shield hook (lane IMPL-MAYA9-NATIVES).
@@ -231,6 +248,7 @@ pub(super) fn register(vm: &mut Vm) -> Result<(), VmError> {
         return Ok(());
     }
     vm.add_service(ow_world::pools::ResetIdleTimerOff(reset_idle_timer))?;
+    vm.add_service(ow_world::pools::ShieldPostStampHookOff(shield_post_stamp_hook))?;
     vm.add_service(ow_world::pools::ShieldHookPreflightOff(shield_hook_preflight))?;
     bind_fn(vm, "Engine.ResourcePoolManager.ShutDown", |c| {
         let manager = this(c, "ResourcePoolManager.ShutDown")?;
@@ -506,14 +524,18 @@ fn object_field(vm: &mut Vm, o: ObjRef, name: &str, unit: &str) -> Result<Option
 ///   creation will produce a valid reference).
 fn check_plan(vm: &mut Vm, controller: ObjRef, plan: &[Step], unit: &str) -> Result<Vec<Option<StructId>>, VmError> {
     let creates = can_create_pools(vm, controller)?;
+    let mut seen_defs = Vec::new();
     let mut seen_resources = Vec::new();
     let mut types = Vec::new();
     for &(def, field) in plan {
         let def = super::access::loaded(vm, def)?;
         let resource = object(vm, def, "Resource")?;
-        let duplicate = resource.is_some() && seen_resources.contains(&resource);
+        let duplicate = seen_defs.contains(&def) || (resource.is_some() && seen_resources.contains(&resource));
         if !duplicate {
-            seen_resources.push(resource);
+            seen_defs.push(def);
+            if resource.is_some() {
+                seen_resources.push(resource);
+            }
         }
         let will_create = creates && !duplicate;
         let pool_class = ow_world::pools::pool_class_of(vm, def)?;
@@ -747,22 +769,31 @@ fn ow_combat_field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
 /// - `WillowGame.WillowAIPawn`, `WillowGame.WillowAICranePawn`, `WillowGame.DeployableTurretActor`: returns `ExpLevel`.
 /// - Bare abstract `WillowGame.WillowPawn`: `VmError::Script`.
 pub fn get_exp_level(vm: &mut Vm, pawn: ObjRef) -> Result<Value, VmError> {
+    shield_resident(vm, pawn)?;
     if shield_is_a(vm, pawn, "WillowGame.WillowPlayerPawn")? {
-        let mut pri = object(vm, pawn, "PlayerReplicationInfo")?
-            .filter(|&o| shield_is_a(vm, o, "WillowGame.WillowPlayerReplicationInfo").unwrap_or(false));
+        let mut pri = match object(vm, pawn, "PlayerReplicationInfo")? {
+            Some(o) if shield_is_a(vm, o, "WillowGame.WillowPlayerReplicationInfo")? => Some(o),
+            _ => None,
+        };
         if pri.is_none()
             && let Some(veh) = object(vm, pawn, "DrivenVehicle")?
         {
-            pri = object(vm, veh, "PlayerReplicationInfo")?
-                .filter(|&o| shield_is_a(vm, o, "WillowGame.WillowPlayerReplicationInfo").unwrap_or(false));
+            shield_resident(vm, veh)?;
+            pri = match object(vm, veh, "PlayerReplicationInfo")? {
+                Some(o) if shield_is_a(vm, o, "WillowGame.WillowPlayerReplicationInfo")? => Some(o),
+                _ => None,
+            };
         }
         return match pri {
-            Some(pri) => match get(vm, pri, "ExpLevel")? {
-                Some(v @ Value::Int(_)) => Ok(v),
-                _ => Err(super::access::error(
-                    "WillowPlayerPawn.GetExpLevel: WillowPlayerReplicationInfo has no int ExpLevel",
-                )),
-            },
+            Some(pri) => {
+                shield_resident(vm, pri)?;
+                match get(vm, pri, "ExpLevel")? {
+                    Some(v @ Value::Int(_)) => Ok(v),
+                    _ => Err(super::access::error(
+                        "WillowPlayerPawn.GetExpLevel: WillowPlayerReplicationInfo has no int ExpLevel",
+                    )),
+                }
+            }
             None => Ok(Value::Int(0)),
         };
     }
@@ -856,8 +887,8 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool
 pub const RECORD_PERCH: &str = "docs/verification/NATIVE_DROP_COMBAT_PERCH.md";
 /// The declaration bound to [`drop_combat_perch`].
 pub const DROP_COMBAT_PERCH: &str = "WillowGame.WillowAIPawn.DropCombatPerch";
-/// D3's text: the drop itself, read only to its edge.
-pub const PERCH_DROP: &str = "WillowAIPawn.DropCombatPerch: the perch projectile's spawn and launch (not read)";
+/// D3's text: the active drop's projectile spawn and launch boundary (mapped to `LayerAbsent`).
+pub const PERCH_DROP: &str = "WillowAIPawn.DropCombatPerch: perch projectile spawn and launch";
 /// `ROLE_Authority` as the raw byte the guard compares (the stock enum, UNVERIFIED).
 pub const ROLE_AUTHORITY: u8 = 3;
 

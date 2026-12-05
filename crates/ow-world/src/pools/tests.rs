@@ -3278,7 +3278,8 @@ mod resource_pool_gaps {
                 r_gri.data
             );
 
-            // 2. WillowVehicle via VehicleAttributeContextResolver (and WillowWeaponPawn -> None).
+            // 2. WillowVehicle via VehicleAttributeContextResolver (direct Vehicle or Controller whose Pawn is Vehicle;
+            // Pawn and WillowWeaponPawn -> None, matching Engine.upk VehicleAttributeContextResolver.GetAttributeContext).
             let veh = x.new_obj("WillowVehicle");
             let veh_mgr = x.new_obj("ResourcePoolManager");
             x.set(veh_mgr, "Role", Value::Byte(3));
@@ -3288,11 +3289,22 @@ mod resource_pool_gaps {
             let veh_resolver = x.new_obj("VehicleAttributeContextResolver");
             x.set(res_veh, "ResourceContextResolver", Value::Object(Some(veh_resolver)));
             let (r_veh, _) = x.create(Some(veh_mgr), Some(veh), Some(def_veh), false);
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, veh).unwrap(),
+                r_veh.data
+            );
+            let (veh_ctrl, _) = x.controller_with_manager("Controller");
+            x.set(veh_ctrl, "Pawn", Value::Object(Some(veh)));
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, veh_ctrl).unwrap(),
+                r_veh.data
+            );
             let driver = x.new_obj("Pawn");
             x.set(driver, "DrivenVehicle", Value::Object(Some(veh)));
             assert_eq!(
                 x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, driver).unwrap(),
-                r_veh.data
+                None,
+                "Engine.VehicleAttributeContextResolver checks Vehicle(src) and Controller(src).Pawn, not Pawn.DrivenVehicle"
             );
             let weapon_pawn = x.new_obj("WillowWeaponPawn");
             assert_eq!(
@@ -3301,7 +3313,7 @@ mod resource_pool_gaps {
                 "WillowWeaponPawn is not an IResourcePoolProvider"
             );
 
-            // 3. Non-provider owner (Pawn) via OwnerAttributeContextResolver -> Ok(None).
+            // 3. Non-provider owner (Pawn) via OwnerAttributeContextResolver -> Ok(None); non-Actor -> Ok(None).
             let (res_own, _) = x.resource();
             let own_resolver = x.new_obj("OwnerAttributeContextResolver");
             x.set(res_own, "ResourceContextResolver", Value::Object(Some(own_resolver)));
@@ -3310,6 +3322,11 @@ mod resource_pool_gaps {
             assert_eq!(
                 x.vm().engine_query(EngineQuery::ResourcePool { resource: res_own }, child).unwrap(),
                 None
+            );
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_gri }, res_own).unwrap(),
+                None,
+                "Engine.GameReplicationInfoAttributeContextResolver returns None for non-Actor sources"
             );
 
             // 4. Controller resolver falls back to driven WillowVehicle when controller has no pool.
@@ -3321,6 +3338,112 @@ mod resource_pool_gaps {
                 x.vm().engine_query(EngineQuery::ResourcePool { resource: res_veh }, controller).unwrap(),
                 r_veh.data
             );
+        });
+    }
+
+    #[test]
+    fn reference_mode_keeps_pre_gaps_not_read_refusals() {
+        run(|| {
+            let mut r = fx_mode(ParityMode::Reference);
+            let owner = r.new_obj("Controller");
+            r.set(owner, "Role", Value::Byte(3));
+            let (res, def) = r.resource();
+
+            // 1. CreatePoolAtIndex with Mgr == None stays NotRead in Reference.
+            let err = r
+                .call(
+                    "ResourcePoolManager.CreatePoolAtIndex",
+                    None,
+                    vec![
+                        Value::Object(None),
+                        Value::Object(Some(owner)),
+                        Value::Object(Some(def)),
+                        Value::Int(0),
+                        Value::Byte(1),
+                    ],
+                )
+                .unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead), "{err:?}");
+
+            // 2. DeletePool with Mgr != PoolRef.PoolManager stays NotRead in Reference.
+            let m_a = r.new_obj("ResourcePoolManager");
+            let m_b = r.new_obj("ResourcePoolManager");
+            let (pool_ref, _) = r.create(Some(m_b), Some(owner), Some(def), false);
+            let ref_val = r.ref_value(pool_ref);
+            let err = r
+                .call(
+                    "ResourcePoolManager.DeletePool",
+                    None,
+                    vec![Value::Object(Some(m_a)), ref_val],
+                )
+                .unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead), "{err:?}");
+
+            // 3. Controller lookup + preflight with Vehicle pawn stay NotRead in Reference.
+            let (ctrl, _) = r.controller_with_manager("Controller");
+            let veh = r.new_obj("WillowVehicle");
+            r.set(ctrl, "Pawn", Value::Object(Some(veh)));
+            let err = controller_pool_preflight(r.vm(), ctrl, Some(res)).unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead), "{err:?}");
+            let err = r
+                .call(
+                    "Controller.GetResourcePoolForResourceDefinition",
+                    Some(ctrl),
+                    vec![Value::Object(Some(res)), Value::Bool(false)],
+                )
+                .unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead), "{err:?}");
+
+            // 4. query_pool with non-ControllerAttributeContextResolver stays NotRead in Reference.
+            let gri_resolver = r.new_obj("GameReplicationInfoAttributeContextResolver");
+            r.set(res, "ResourceContextResolver", Value::Object(Some(gri_resolver)));
+            let dummy = r.new_obj("Actor");
+            let err = r.vm().engine_query(EngineQuery::ResourcePool { resource: res }, dummy).unwrap_err();
+            assert!(
+                matches!(err, ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "{err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn post_write_refusals_in_set_current_and_create_pool_at_index_mark_after_partial_writes() {
+        run(|| {
+            // 1. SetCurrentValue hook failure after writing CurrentValue marks after_partial_writes.
+            let mut x = fx();
+            fn failing_hook(_vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+                Err(NotYet::not_ported("synthetic post-stamp hook stop", GAPS_RECORD).into())
+            }
+            x.vm().add_service(ShieldPostStampHookOff(failing_hook)).unwrap();
+            let shield = x.pool("ShieldResourcePool");
+            x.setf(shield, "MaxValue", 100.0);
+            let err = x
+                .call("ResourcePool.SetCurrentValue", Some(shield), vec![Value::Float(25.0)])
+                .unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.what.starts_with("stopped after partial writes:")),
+                "SetCurrentValue post-write failure must carry after_partial_writes: {err:?}"
+            );
+            assert_eq!(x.f(shield, "CurrentValue"), 25.0);
+
+            // 2. DeletePool on an unloaded/slotless manager refuses write-free with NotRead.
+            let mgr_cls = x.vm().find_class("Engine.ResourcePoolManager").unwrap();
+            let stand_in = x
+                .vm()
+                .space
+                .alloc_stand_in(mgr_cls, "LazyMgr", ow_object::heap::Origin::Default { class: mgr_cls })
+                .unwrap();
+            let invalid = x.ref_value(PoolRef::INVALID);
+            let writes_before = x.vm().space.heap.committed_writes();
+            let err = x
+                .call(
+                    "ResourcePoolManager.DeletePool",
+                    None,
+                    vec![Value::Object(Some(stand_in)), invalid],
+                )
+                .unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead), "{err:?}");
+            assert_eq!(x.vm().space.heap.committed_writes(), writes_before);
         });
     }
 }
