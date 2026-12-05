@@ -1,33 +1,38 @@
-//! Owner: lane IMPL-PAWN-INTERACTION-PROXY (decision 2026-11-26-62). `Actor.SetCollisionSize(Radius, Height)` and
-//! `Actor.SetHardAttach(optional bNewHardAttach)` in `ParityMode::Off`, for the player's trade interaction proxy.
-//! AI-assisted (Claude Code).
+//! Owner: lane IMPL-PAWN-INTERACTION-PROXY (decision 2026-11-26-62; updated by IMPL-ATTR-BALANCED-AND-WORLD-MISC-GAPS,
+//! decision 2026-12-05-110). `Actor.SetCollisionSize(Radius, Height)` and `Actor.SetHardAttach(optional bNewHardAttach)`
+//! in `ParityMode::Off`. AI-assisted (Claude Code / Antigravity).
 //!
 //! **Clean room.** Implemented from docs/verification/NATIVE_PAWN_INTERACTION_PROXY.md sections 3 and 4 (#802 as
-//! landed, r1) alone; this lane did not read the executable. **Every rule is UNVERIFIED in the running game.** Reference
-//! binds nothing. Section 5 (`SetBase` on the proxy) is in [`super::set_base`].
+//! landed, r1) and docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md section 4 alone; this lane did not
+//! read the executable. **Every rule is UNVERIFIED in the running game.** Reference binds nothing. Section 5 (`SetBase`
+//! on the proxy) is in [`super::set_base`].
 //!
 //! **`SetCollisionSize`** (one body for every class). The preflight, write-free and load-free: `CollisionComponent`
-//! declared as an object; on a `CylinderComponent` its `CollisionHeight` and `CollisionRadius` (floats) and the
-//! deferred reattach's declarations and refusals (`component_setters`); `bNetDirty` a bool; the `CollisionChanged`
-//! event resolved as Off event dispatch resolves it, in loaded code only (code not loaded is [`EVENT_NOT_LOADED`]); then
-//! **the touch update**: a world with no collision service is [`TOUCH_UPDATE`] (`LayerAbsent`), unless the Off-only
-//! harness setting [`NothingTouched`] is on (the hub's ruling on review of #802: no touch begins or ends, one
-//! harness-input line, [`NOTHING_TOUCHED_LINE`]); under the same setting a service with no level geometry
-//! ([`crate::placement::NoLevel`], which the combat world installs since #807) takes the stand-in too, with its own
-//! line [`NOTHING_TOUCHED_NO_LEVEL_LINE`] (lane IMPL-PLAYER-PAWN-FLAG, UNVERIFIED); any other service is
-//! [`TOUCH_RULE`] (`NotRead`, the overlap rule is not read). The commit, in the note's order: `CollisionHeight` := Height, `CollisionRadius` := Radius (by fit), the
-//! deferred reattach (`bNeedsReattach`), the event, then `bNetDirty` := true. A refusal after the first write is
-//! prefixed.
+//! declared as a scalar (`array_dim == 1`) object; on a `CylinderComponent` its `CollisionHeight` and `CollisionRadius`
+//! (floats) and the deferred reattach's declarations and refusals (`component_setters`); `bNetDirty` a scalar bool;
+//! the `CollisionChanged` event resolved in loaded code only (code not loaded is [`EVENT_NOT_LOADED`],
+//! `LayerAbsent("ow-vm")`, host script-code loading boundary; when found, entry-checked via `Vm::check_call`); then
+//! **the touch update** (`Actor.FindTouchingActors`): a world with no collision service is [`TOUCH_UPDATE`]
+//! (`LayerAbsent`), unless the Off-only harness setting [`NothingTouched`] is on (the hub's ruling on review of #802:
+//! no touch begins or ends, one harness-input line, [`NOTHING_TOUCHED_LINE`]); under the same setting a service with no
+//! level geometry ([`crate::placement::NoLevel`], which the combat world installs since #807) takes the stand-in too,
+//! with its own line [`NOTHING_TOUCHED_NO_LEVEL_LINE`] (lane IMPL-PLAYER-PAWN-FLAG, UNVERIFIED); any other collision
+//! service is [`TOUCH_RULE`] (`NotPorted`: actor-overlap collision hash not ported). The commit, in order:
+//! `CollisionHeight` := Height, `CollisionRadius` := Radius, the deferred reattach (`bNeedsReattach`), the stand-in log,
+//! the event, then `bNetDirty` := true. A refusal after the first write is prefixed.
 //!
-//! **`SetHardAttach`**: bound for a receiver whose first native class is `Actor`, `Trigger`, `InteractionProxy` or
-//! `PawnInteractionProxy` ([`HARD_ATTACH_CLASSES`]); any other is [`HARD_ATTACH_UNRESOLVED`] (`NotRead`), decided
-//! first. `bHardAttach` declared as a bool; an omitted argument is the current value. The same value: nothing. A change
-//! with no `Base`: the flag. A change with a `Base`: the first `SetBase(None)`'s preflight and the flag's declaration
-//! decide its refusals (no prefix); then `SetBase(None)`, the flag, and, if the receiver's `bDeleteMe` is now set (an
-//! `InteractionProxy`'s `BaseChange` destroys a base-less proxy), [`DESTROYED`] with the prefix; otherwise
-//! `SetBase(the old base, , the kept BaseSkelComponent and BaseBoneName)` with its full preflight, a refusal prefixed.
+//! **`SetHardAttach`** (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md section 4.3, UNVERIFIED in game): complete
+//! 322-actor vtable audit found only 2 implementations — `Actor.SetHardAttach` (all non-`Pawn` actors) and
+//! `Pawn.SetHardAttach` (all `Pawn` subclasses, also preserving `Floor` across the re-base). `bHardAttach` declared as
+//! a scalar bool; an omitted argument is the current value. The same value: nothing. A change with no `Base`: the flag.
+//! A change with a `Base`: saves `OldBase`, `OldSkel`, `OldBone` (and `Floor` on `Pawn` when declared); runs the first
+//! `SetBase(None)`'s preflight (no prefix); then calls `SetBase(None, bNotifyActor = false)`, writes `bHardAttach`, and
+//! unconditionally calls `SetBase(OldBase, bNotifyActor = false, OldSkel, OldBone)` (neither `SetHardAttach` nor
+//! `SetBase` checks `this.bDeleteMe`, and `bNotifyActor = false` suppresses `BaseChange` on both internal `SetBase`
+//! calls while `Detach`/`Attach` still fire). A refusal after the first write is prefixed.
 
 use ow_core::{NotYet, ParityMode};
+use ow_object::heap::Origin;
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -36,20 +41,19 @@ use ow_vm::error::VmError;
 
 use super::component_setters::{self as setters, Slots, Want};
 
-/// The record of the rules.
+/// The original record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_PAWN_INTERACTION_PROXY.md";
+/// The follow-up analysis record closing the `NotRead`s and `bNotifyActor = false` correction (decision 2026-12-05-110).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md";
+pub const RESIDENCY_LAYER: &str = "ow-defs";
+pub const CODE_LAYER: &str = "ow-vm";
 pub const SET_COLLISION_SIZE: &str = "Actor.SetCollisionSize(float,float)";
 pub const SET_HARD_ATTACH: &str = "Actor.SetHardAttach(bool)";
 const PACKAGE: &str = "Engine";
 pub const TOUCH_UPDATE: &str = "Actor.SetCollisionSize: the touch update";
 pub const TOUCH_LAYER: &str = "collision (the world has no collision service)";
-pub const TOUCH_RULE: &str = "Actor.SetCollisionSize: the touch update (its overlap rule is not read)";
+pub const TOUCH_RULE: &str = "Actor.SetCollisionSize: the touch update (actor-overlap collision hash not ported)";
 pub const EVENT_NOT_LOADED: &str = "Actor.SetCollisionSize: the code of CollisionChanged is not loaded";
-pub const HARD_ATTACH_UNRESOLVED: &str = "Actor.SetHardAttach: the class's own implementation is not resolved";
-pub const DESTROYED: &str = "Actor.SetHardAttach: the receiver was destroyed by its BaseChange";
-/// The first native classes whose `SetHardAttach` the note read (section 4).
-pub const HARD_ATTACH_CLASSES: [&str; 4] =
-    ["Engine.Actor", "Engine.Trigger", "WillowGame.InteractionProxy", "WillowGame.PawnInteractionProxy"];
 /// The harness line of the touch update's stand-in, once per call.
 pub const NOTHING_TOUCHED_LINE: &str = "harness input: Actor.SetCollisionSize's touch update found nothing (a world \
      with no collision service; UNVERIFIED stand-in, the hub's ruling on review of #802)";
@@ -89,8 +93,11 @@ fn bad(what: &str, message: impl Into<String>) -> VmError {
 fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
-    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(what, format!("{name} is declared as a static array (array_dim != 1)")));
+    }
+    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
 fn object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -109,10 +116,15 @@ fn boolean(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> 
 
 fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let short = !matches!(x.origin, Origin::Runtime)
+        && vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
-        return Err(NotYet::not_read(format!("{}: an object the store has not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)), RECORD)
-            .into());
+        return Err(NotYet::layer_absent(
+            format!("{}: an object the store has not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)),
+            RESIDENCY_LAYER,
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok(())
 }
@@ -171,8 +183,12 @@ pub fn plan_collision_size(vm: &Vm, actor: ObjRef) -> Result<SizePlan, VmError> 
         }
     }
     let event = match ow_vm::states::find_loaded_event(vm, actor, "CollisionChanged")? {
-        Some(f) => f.is_some(),
-        None => return Err(NotYet::not_read(EVENT_NOT_LOADED, RECORD).into()),
+        Some(Some(f)) => {
+            vm.check_call(f, Vec::new())?;
+            true
+        }
+        Some(None) => false,
+        None => return Err(NotYet::layer_absent(EVENT_NOT_LOADED, CODE_LAYER, RECORD_GAPS).into()),
     };
     // The stand-in is Off only also here, so a `NothingTouched` marker added directly cannot apply it in Reference
     // through the public helper (review of #813, LOW 4).
@@ -181,7 +197,7 @@ pub fn plan_collision_size(vm: &Vm, actor: ObjRef) -> Result<SizePlan, VmError> 
         // A service with no geometry (link 9's NoLevel, which the combat world installs since #807) under the setting:
         // the same stand-in (lane IMPL-PLAYER-PAWN-FLAG; UNVERIFIED, NATIVE_SPAWN_SETBASEVALUE.md open question 4).
         Some(m) if m.holds_no_geometry() && setting => Some(NOTHING_TOUCHED_NO_LEVEL_LINE),
-        Some(_) => return Err(NotYet::not_read(TOUCH_RULE, RECORD).into()),
+        Some(_) => return Err(NotYet::not_ported(TOUCH_RULE, RECORD_GAPS).into()),
         None if setting => Some(NOTHING_TOUCHED_LINE),
         None => return Err(NotYet::layer_absent(TOUCH_UPDATE, TOUCH_LAYER, RECORD).into()),
     };
@@ -223,11 +239,10 @@ fn collision_size_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 /// `SetHardAttach(value)` on `actor` (module documentation); `None` is an omitted argument.
 pub fn set_hard_attach(vm: &mut Vm, actor: ObjRef, value: Option<bool>) -> Result<(), VmError> {
-    let native = super::set_base::first_native(vm, actor)?;
-    if !native.as_deref().is_some_and(|n| HARD_ATTACH_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(n))) {
-        return Err(NotYet::not_read(HARD_ATTACH_UNRESOLVED, RECORD).into());
-    }
     resident(vm, actor)?;
+    if !is_a(vm, actor, "Engine.Actor")? {
+        return Err(bad(HARD, format!("{} is not an Engine.Actor", ow_attr::eval::class_path(&vm.space, actor))));
+    }
     let current = boolean(vm, actor, "bHardAttach", HARD)?;
     let new = value.unwrap_or(current);
     if new == current {
@@ -236,23 +251,40 @@ pub fn set_hard_attach(vm: &mut Vm, actor: ObjRef, value: Option<bool>) -> Resul
     let Some(base) = object(vm, actor, "Base", HARD)? else {
         return setters::write(vm, actor, "bHardAttach", Value::Bool(new), HARD);
     };
-    // The kept attachment, the first SetBase(None)'s preflight and the flag's declaration decide the refusals up front.
+    // The kept attachment, Pawn.Floor (if Pawn), the first SetBase(None)'s preflight and the flag's declaration
+    // decide the refusals up front.
     let skel = object(vm, actor, "BaseSkelComponent", HARD)?;
     let bone = match read(vm, actor, "BaseBoneName", HARD)? {
         (v @ Value::Name(_), PropKind::Name) => v,
         _ => return Err(bad(HARD, "BaseBoneName is not declared as a name")),
     };
-    boolean(vm, actor, "bDeleteMe", HARD)?;
+    // Pawn.SetHardAttach saves Floor before SetBase(None) and passes it to the second SetBase (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md §4.3).
+    let saved_floor = if is_a(vm, actor, "Engine.Pawn")? {
+        let class = vm.space.heap.get(actor)?.class;
+        if vm.space.prop(class, "Floor").is_some() {
+            match read(vm, actor, "Floor", HARD)? {
+                (v @ Value::Struct(_), PropKind::Struct(_)) => Some(v),
+                _ => return Err(bad(HARD, "Floor is not declared as a struct")),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let none = Value::Name(ow_object::ids::NameId::NONE);
     super::set_base::preflight(vm, actor, None, None, &none)?;
     let entry = marks(vm);
     let run = (|| -> Result<(), VmError> {
-        super::set_base::run(vm, actor, None, None, &none)?;
+        // Both internal SetBase calls pass bNotifyActor = false, so BaseChange never fires during SetHardAttach
+        // (and neither SetHardAttach nor SetBase checks this.bDeleteMe).
+        super::set_base::run_with_notify(vm, actor, None, None, &none, false)?;
         setters::write(vm, actor, "bHardAttach", Value::Bool(new), HARD)?;
-        if boolean(vm, actor, "bDeleteMe", HARD)? || crate::actors::is_destroyed(&vm.space, actor)? {
-            return Err(NotYet::not_read(DESTROYED, RECORD).into());
+        super::set_base::run_with_notify(vm, actor, Some(base), skel, &bone, false)?;
+        if let Some(floor) = saved_floor {
+            setters::write(vm, actor, "Floor", floor, HARD)?;
         }
-        super::set_base::run(vm, actor, Some(base), skel, &bone)
+        Ok(())
     })();
     match run {
         Err(e) if marks(vm) != entry => Err(crate::pools::after_partial_writes(e)),
