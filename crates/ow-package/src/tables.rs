@@ -12,6 +12,14 @@ pub const NAME_ENTRY_MIN: usize = 12;
 pub const IMPORT_ENTRY_SIZE: usize = 28;
 /// The smallest export entry (no net objects).
 pub const EXPORT_ENTRY_MIN: usize = 68;
+/// `ObjectFlags` bit 9 (`0x200`): class default object (`RF_ClassDefaultObject`; NATIVE_IS_TEMPLATE_FLAGS.md,
+/// UNVERIFIED in the running game; confirmed across 102,676 cooked UPK exports).
+pub const RF_CLASS_DEFAULT_OBJECT: u64 = 1 << 9;
+/// `ObjectFlags` bit 10 (`0x400`): archetype object (`RF_ArchetypeObject`; NATIVE_IS_TEMPLATE_FLAGS.md, UNVERIFIED in
+/// the running game).
+pub const RF_ARCHETYPE_OBJECT: u64 = 1 << 10;
+/// Default `UObject::IsTemplate` mask (`RF_ClassDefaultObject | RF_ArchetypeObject`, `0x600`; UNVERIFIED in game).
+pub const RF_TEMPLATE_MASK: u64 = RF_CLASS_DEFAULT_OBJECT | RF_ARCHETYPE_OBJECT;
 
 /// One import or export (C++ `Object`). References are package-relative: negative for imports (`-1` is the first),
 /// positive for exports (`1` is the first), 0 for none.
@@ -24,6 +32,9 @@ pub struct ObjectEntry {
     pub outer: i32,
     /// Export: the archetype reference. Imports leave it 0.
     pub archetype: i32,
+    /// Export: 64-bit little-endian `ObjectFlags` from the export table (NATIVE_IS_TEMPLATE_FLAGS.md). Imports leave
+    /// it 0.
+    pub object_flags: u64,
     /// The name with its number, as `Name_N-1` when the number is nonzero.
     pub name: String,
     /// Export: the serial size. Imports leave it 0.
@@ -143,7 +154,17 @@ pub fn read_exports(
         let outer = r.reference(imports, exports)?;
         let name = read_name(r, names)?;
         let archetype = r.reference(imports, exports)?;
-        r.skip(8)?;
+        let flag_bytes = r.take(8)?;
+        let object_flags = u64::from_le_bytes([
+            flag_bytes[0],
+            flag_bytes[1],
+            flag_bytes[2],
+            flag_bytes[3],
+            flag_bytes[4],
+            flag_bytes[5],
+            flag_bytes[6],
+            flag_bytes[7],
+        ]);
         let size = r.i32()?;
         let payload_offset = r.i32()?;
         if size < 0
@@ -165,6 +186,7 @@ pub fn read_exports(
             super_,
             outer,
             archetype,
+            object_flags,
             name,
             size,
             offset: payload_offset,
@@ -172,6 +194,35 @@ pub fn read_exports(
         });
     }
     Ok(table)
+}
+
+/// Walks the strict package-local `outer` ancestors of export `index` (1-based) in `exports`:
+/// - `Some(true)` if any ancestor export carries [`RF_TEMPLATE_MASK`] (`RF_ClassDefaultObject | RF_ArchetypeObject`);
+/// - `Some(false)` if the outer chain reaches package root (`0`) with no template bit set;
+/// - `None` if `index` is not a valid export (`<= 0` or out of range), or the chain reaches an import (`< 0`), an
+///   out-of-range export, a cycle, or exceeds [`crate::package::MAX_OUTER_DEPTH`].
+pub fn export_outer_template(exports: &[ObjectEntry], index: i32) -> Option<bool> {
+    let mut cur = usize::try_from(index)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| exports.get(i))?
+        .outer;
+    let mut seen = vec![index];
+    while cur != 0 {
+        if cur < 0 || seen.len() > crate::package::MAX_OUTER_DEPTH || seen.contains(&cur) {
+            return None;
+        }
+        seen.push(cur);
+        let entry = usize::try_from(cur)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| exports.get(i))?;
+        if (entry.object_flags & RF_TEMPLATE_MASK) != 0 {
+            return Some(true);
+        }
+        cur = entry.outer;
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -283,5 +334,65 @@ mod tests {
             read_exports(&mut Reader::new(&le(&bad_net)), &names(), 0, 1, 0),
             Err(TableError::Read(ReadError::Truncated))
         );
+    }
+
+    #[test]
+    fn exports_decode_object_flags_le_u64_and_imports_leave_zero() {
+        let cases: [u64; 6] = [
+            0,
+            RF_CLASS_DEFAULT_OBJECT,
+            RF_ARCHETYPE_OBJECT,
+            RF_TEMPLATE_MASK,
+            0x0008_0000_0000_0400,
+            0x1234_5678_9abc_def0,
+        ];
+        for flags in cases {
+            let mut row = export(0, 0, 0);
+            row[6] = flags as u32 as i32;
+            row[7] = (flags >> 32) as u32 as i32;
+            let data = le(&row);
+            let exports = read_exports(&mut Reader::new(&data), &names(), 0, 1, 0).unwrap();
+            assert_eq!(exports[0].object_flags, flags, "flags {flags:#x}");
+        }
+        let import_data = le(&[1, 0, 0, 1, 0, 1, 0]);
+        let imports = read_imports(&mut Reader::new(&import_data), &names(), 1, 0, 0).unwrap();
+        assert_eq!(imports[0].object_flags, 0);
+    }
+
+    #[test]
+    fn export_outer_template_walks_ancestors_and_guards_imports_and_cycles() {
+        let entry = |outer: i32, object_flags: u64| ObjectEntry {
+            outer,
+            object_flags,
+            ..ObjectEntry::default()
+        };
+        let exports = vec![
+            entry(0, 0),                        // 1: root live
+            entry(1, 0),                        // 2: child of live
+            entry(0, RF_CLASS_DEFAULT_OBJECT),  // 3: CDO
+            entry(3, 0),                        // 4: child of CDO
+            entry(0, RF_ARCHETYPE_OBJECT),      // 5: archetype
+            entry(5, 0),                        // 6: child of archetype
+            entry(6, 0),                        // 7: grandchild of archetype
+            entry(-1, 0),                       // 8: import outer (unresolved from table alone)
+            entry(9, 0),                        // 9: self-cycle
+            entry(11, 0),                       // 10: 2-node cycle
+            entry(10, 0),                       // 11: 2-node cycle
+            entry(99, 0),                       // 12: out-of-range outer
+        ];
+        assert_eq!(export_outer_template(&exports, 1), Some(false));
+        assert_eq!(export_outer_template(&exports, 2), Some(false));
+        assert_eq!(export_outer_template(&exports, 3), Some(false)); // strict ancestors only
+        assert_eq!(export_outer_template(&exports, 4), Some(true));
+        assert_eq!(export_outer_template(&exports, 5), Some(false));
+        assert_eq!(export_outer_template(&exports, 6), Some(true));
+        assert_eq!(export_outer_template(&exports, 7), Some(true));
+        assert_eq!(export_outer_template(&exports, 8), None);
+        assert_eq!(export_outer_template(&exports, 9), None);
+        assert_eq!(export_outer_template(&exports, 10), None);
+        assert_eq!(export_outer_template(&exports, 12), None);
+        assert_eq!(export_outer_template(&exports, 0), None);
+        assert_eq!(export_outer_template(&exports, -1), None);
+        assert_eq!(export_outer_template(&exports, 13), None);
     }
 }

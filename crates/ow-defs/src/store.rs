@@ -792,7 +792,14 @@ impl Linker<'_> {
             package: cx.code.filed_id(package),
             index,
         };
-        Ok(Some(cx.space.alloc_stand_in(class, &entry.name, origin)?))
+        let o = cx.space.alloc_stand_in(class, &entry.name, origin)?;
+        if index > 0 {
+            let h = cx.space.heap.get_mut(o)?;
+            h.object_flags = Some(entry.object_flags);
+            h.package_outer_template =
+                ow_package::tables::export_outer_template(&pkg.exports, index);
+        }
+        Ok(Some(o))
     }
 
     /// The holder of `path` under the policy (module documentation of `crate::identity`), cached by its key.
@@ -1051,6 +1058,8 @@ impl Loader<'_, '_> {
             object.name = built.name;
             object.slots = built.slots;
             object.origin = Origin::Export { package, index };
+            object.object_flags = built.object_flags;
+            object.package_outer_template = built.package_outer_template;
         }
         let pkg = self.cx.store.shared(package);
         let entry = pkg.object(index).map_err(package_error)?.clone();
@@ -1318,7 +1327,13 @@ impl Loader<'_, '_> {
             let object =
                 cx.space
                     .alloc(id, &entry.name, None, Origin::Export { package, index })?;
-            cx.space.heap.get_mut(object)?.slots = slots;
+            {
+                let h = cx.space.heap.get_mut(object)?;
+                h.slots = slots;
+                h.object_flags = Some(entry.object_flags);
+                h.package_outer_template =
+                    ow_package::tables::export_outer_template(&pkg.exports, index);
+            }
             match cx.apply_tags(object, class, package, index, prefix.bytes()) {
                 Ok(end) => Ok((object, end)),
                 Err(error) => {

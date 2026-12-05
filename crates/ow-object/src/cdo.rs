@@ -185,6 +185,11 @@ fn instantiate(
     let object = cx
         .space
         .alloc(id, &exported.name, None, Origin::Export { package, index })?;
+    {
+        let h = cx.space.heap.get_mut(object)?;
+        h.object_flags = Some(exported.object_flags);
+        h.package_outer_template = ow_package::tables::export_outer_template(&pkg.exports, index);
+    }
     cx.allocated(object);
     let applied = cx
         .space

@@ -11,10 +11,13 @@
 //! 1. **The body, by the receiver's exact class:** main's `placement::PAWN_RULE_CLASSES` take the pawn rule,
 //!    `Engine.NavigationPoint` the navigation-point rule, `Engine.Actor` and `WillowGame.WillowPickup` the actor default.
 //!    Any other class is refusal **C**, main's "the bounding-cylinder rule of <class>" on main's record.
-//! 2. **Template or live**, from the heap `Origin` of the receiver and of every object on its outer chain
-//!    ([`template`]), read-only and asked only where it is used. A class default anywhere on the chain wins: a
-//!    template. Otherwise an export or resource stand-in anywhere on the chain (the receiver included) is refusal
-//!    **T**. Only a chain made wholly of run-time objects is live.
+//! 2. **Template or live**, from the heap `Origin` and recorded export `ObjectFlags` of the receiver and of every
+//!    object on its outer chain ([`template`]; `NATIVE_IS_TEMPLATE_FLAGS.md`, UNVERIFIED in game), read-only and asked
+//!    only where it is used. A class default anywhere on the chain wins: a template. An export or resource stand-in
+//!    with recorded `object_flags` tests `(flags & RF_TEMPLATE_MASK) != 0` (`RF_ClassDefaultObject |
+//!    RF_ArchetypeObject`, `0x600`): non-zero is a template, zero continues up the outer chain. An export or resource
+//!    stand-in without recorded `object_flags` (e.g. an import or synthetic stand-in) is refusal **T** unless a
+//!    template ancestor wins first.
 //! 3. **The pawn rule:** a `CylinderComponent` that differs from the `CollisionComponent`, on a template, and set,
 //!    answers that component's `CollisionRadius` and `CollisionHeight`. Otherwise the actor default. No class test is
 //!    made on the component.
@@ -214,16 +217,17 @@ pub fn answer(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
     }
 }
 
-/// Step 2: whether `this` is a template. The game tests the receiver and every object on its outer chain for the
-/// class-default and archetype flags, and the port reads that chain from heap origins, read-only (heap reads only, no
-/// load, no write):
-/// - a class default anywhere on the chain: a template;
-/// - otherwise an export or a resource stand-in on the chain (the receiver included): refusal T, because it could be
-///   a placed object or an archetype (the port keeps no archetype flag);
-/// - otherwise (every object on the chain made at run time): live.
-///
-/// A run-time object is not enough on its own: VM `new` can give it any outer, a template among them (a recheck of
-/// #595). UNVERIFIED in the running game.
+/// Step 2: whether `this` is a template (`NATIVE_IS_TEMPLATE_FLAGS.md`; UNVERIFIED in the running game). Walks
+/// `this` and each successive `outer` read-only (heap reads only, no load, no write):
+/// - `Origin::Default` anywhere on the chain: a template (`RF_ClassDefaultObject`);
+/// - `Origin::Export` / `Origin::Resource` with recorded `object_flags`: non-zero `(flags & RF_TEMPLATE_MASK)`
+///   (`RF_ClassDefaultObject | RF_ArchetypeObject`, `0x600`) is a template; zero continues walking `outer` (and when
+///   `outer` is `None`, checks `package_outer_template` recorded from the package export table so unloaded stand-ins
+///   under a template ancestor still resolve as templates without loading);
+/// - `Origin::Export` / `Origin::Resource` without recorded `object_flags` (or with `outer == None` and unknown
+///   `package_outer_template`), or any unknown origin: marks `unknown` and continues walking so a template ancestor
+///   still wins; if the chain ends without matching, returns refusal **T**;
+/// - `Origin::Runtime`: neither template bit is set on the object itself; continues walking `outer`.
 fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
     let mut seen: DetSet<ObjRef> = DetSet::new();
     let mut unknown = false;
@@ -234,7 +238,21 @@ fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
         match obj.origin {
             Origin::Default { .. } => return Ok(true),
             Origin::Runtime => {}
-            // An export, a resource stand-in, or any origin the heap adds later.
+            Origin::Export { .. } | Origin::Resource { .. } => {
+                match obj.object_flags {
+                    Some(flags) if (flags & ow_package::tables::RF_TEMPLATE_MASK) != 0 => return Ok(true),
+                    Some(_) => {}
+                    None => unknown = true,
+                }
+                if obj.outer.is_none() {
+                    match obj.package_outer_template {
+                        Some(true) => return Ok(true),
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+            }
+            // Any origin the heap adds later.
             _ => unknown = true,
         }
         cursor = obj.outer;
