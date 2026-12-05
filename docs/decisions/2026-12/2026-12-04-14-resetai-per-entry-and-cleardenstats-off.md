@@ -36,7 +36,7 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-RESET-AI-AND-CLEAR-DEN-STAT
     present. `ParityMode::Reference` is untouched.
   - **`StatusEffectsComponent.ClearDenStats`, `RemoveDenStat`, `WillowAIPawn.RemoveDenStat`, and
     `WillowAIPawn.TranslateToDenStat`** (§4):
-    - Validates `ActiveStatusEffects` (struct array with scalar object `StatusEffectDef`) and `Owner` (scalar object);
+    - Validates `ActiveStatusEffects` (struct array with scalar object `StatusEffectDefinition`) and `Owner` (scalar object);
       deduplicates active `StatusEffectType` bytes `1..=6` in `t = 1..=6` order and translates to `EDenStat` `2..=7`
       (`0` and unknown bytes map to `0` and are skipped even when a den tracks `0`).
     - Non-`WillowAIPawn` owners, `MyWillowMind == None`, absent [`PopulationMaster`], and unresolved or non-den

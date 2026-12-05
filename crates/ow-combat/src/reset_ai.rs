@@ -1478,7 +1478,7 @@ fn clear_den_stats(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, elem_sid, active) = read_struct_array(c.vm, me, "ActiveStatusEffects", WHAT)?;
     let (_, owner_opt) = read_obj(c.vm, me, "Owner", WHAT)?;
 
-    // Validate ActiveStatusEffects element struct declares scalar PropKind::Object StatusEffectDef.
+    // Validate ActiveStatusEffects element struct declares scalar PropKind::Object StatusEffectDefinition.
     let elem_layout = c
         .vm
         .space
@@ -1489,15 +1489,15 @@ fn clear_den_stats(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .vm
         .space
         .names
-        .find("StatusEffectDef")
-        .ok_or_else(|| bad(WHAT, "ActiveStatusEffects element declares no StatusEffectDef"))?;
+        .find("StatusEffectDefinition")
+        .ok_or_else(|| bad(WHAT, "ActiveStatusEffects element declares no StatusEffectDefinition"))?;
     let (def_idx, def_decl) = elem_layout
         .field(def_name)
-        .ok_or_else(|| bad(WHAT, "ActiveStatusEffects element declares no StatusEffectDef"))?;
+        .ok_or_else(|| bad(WHAT, "ActiveStatusEffects element declares no StatusEffectDefinition"))?;
     if !matches!(def_decl.kind, PropKind::Object { .. }) || def_decl.array_dim != 1 {
         return Err(bad(
             WHAT,
-            "ActiveStatusEffects.StatusEffectDef is not declared as a scalar object",
+            "ActiveStatusEffects.StatusEffectDefinition is not declared as a scalar object",
         ));
     }
 
@@ -1505,7 +1505,7 @@ fn clear_den_stats(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::None);
     }
 
-    // Scan every element: verify StatusEffectDef residency and StatusEffectType declaration; record present types 1..=6.
+    // Scan every element: verify StatusEffectDefinition residency and StatusEffectType declaration; record present types 1..=6.
     let mut present = [false; 7];
     for elem in &active {
         let Value::Struct(st) = elem else {
@@ -1516,10 +1516,10 @@ fn clear_den_stats(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             Some(other) => {
                 return Err(bad(
                     WHAT,
-                    format!("StatusEffectDef holds {}, not an object", other.kind_name()),
+                    format!("StatusEffectDefinition holds {}, not an object", other.kind_name()),
                 ));
             }
-            None => return Err(bad(WHAT, "StatusEffectDef missing from ActiveStatusEffects element")),
+            None => return Err(bad(WHAT, "StatusEffectDefinition missing from ActiveStatusEffects element")),
         };
         let Some(def) = def_obj else {
             continue;

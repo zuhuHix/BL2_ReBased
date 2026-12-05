@@ -470,7 +470,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         .define_struct("WillowGame.StatusEffectsComponent.OngoingEffectInfo", None, ongoing_fields)
         .unwrap();
 
-    let active_fields = vec![decl(&mut vm, "StatusEffectDef", obj_kind.clone())];
+    let active_fields = vec![decl(&mut vm, "StatusEffectDefinition", obj_kind.clone())];
     let active_effect_sid = vm
         .space
         .classes
@@ -1582,7 +1582,7 @@ fn clear_den_stats_preflight_refusals_and_underflow_leave_heap_untouched() {
         .borrow_mut()
         .set_opportunity(3, primary);
 
-    // 1. Unloaded StatusEffectDef -> NotRead, 0 writes.
+    // 1. Unloaded StatusEffectDefinition -> NotRead, 0 writes.
     let unloaded_def = stand_in(&mut x.vm, x.status_effect_def, "UnloadedDef");
     let e_unloaded = make_active_effect(&mut x, Some(unloaded_def));
     set(&mut x.vm, sc, "ActiveStatusEffects", Value::array(vec![e_unloaded])).unwrap();
