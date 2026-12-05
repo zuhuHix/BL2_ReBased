@@ -170,6 +170,33 @@ impl Senses for VmSenses<'_> {
         })
     }
 
+    fn targeted_by_if_countable(&mut self, actor: ObjRef) -> Result<Option<i32>, VmError> {
+        // NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §6.2 (UNVERIFIED in game): casts target to
+        // WillowPawn or WillowInteractiveObject; neither -> None (OnePriority = 1.0 directly).
+        let countable = is_a(self.vm, actor, "WillowGame.WillowPawn")?
+            || is_a(self.vm, actor, "WillowGame.WillowInteractiveObject")?;
+        if !countable {
+            return Ok(None);
+        }
+        let class = self.vm.space.heap.get(actor)?.class;
+        if let Some(p) = self.vm.space.prop(class, "NumAICurrentlyTargeting")
+            && !self.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1)
+        {
+            return Err(VmError::Script {
+                function: "ai awareness".to_string(),
+                message: "NumAICurrentlyTargeting is not a scalar property (array_dim != 1)".to_string(),
+            });
+        }
+        match get(self.vm, actor, "NumAICurrentlyTargeting")? {
+            Some(Value::Int(i)) => Ok(Some(i)),
+            None => Ok(Some(0)),
+            Some(other) => Err(VmError::Script {
+                function: "ai awareness".to_string(),
+                message: format!("NumAICurrentlyTargeting holds {}, expected an int", other.kind_name()),
+            }),
+        }
+    }
+
     fn is_registered(&mut self, actor: ObjRef) -> Result<bool, VmError> {
         self.host.is_registered(self.vm, actor)
     }

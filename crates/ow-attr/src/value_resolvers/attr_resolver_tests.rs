@@ -107,9 +107,9 @@ fn currency_reference_refuses_a_context_without_a_table_and_a_slot_past_it() {
     mode(&mut fx, ParityMode::Reference);
     let (_, _, a) = currency(&mut fx, &c, 0, 5, 0);
     let pool = fx.obj(c.pool, "Toy_NoTable", vec![]);
-    assert_eq!(not_yet(value(&mut fx, a, pool)), Missing::NotRead);
+    assert_eq!(not_yet(value(&mut fx, a, pool)), Missing::NotPorted);
     let (info, _, past) = currency(&mut fx, &c, 0, 5, 13);
-    assert_eq!(not_yet(value(&mut fx, past, info)), Missing::NotRead);
+    assert_eq!(not_yet(value(&mut fx, past, info)), Missing::NotPorted);
 }
 
 /// Off (decision 80): a replication info answers its `GetCurrencyOnHand(FormOfCurrency)`; anything else, a controller
@@ -170,28 +170,29 @@ fn random_reference_draws_once_from_the_variance_stream_and_replaces_the_value()
     assert_eq!(fx.w.streams.len(), 16, "one draw per read");
 }
 
-/// Off (decision 80), no lifetime: real `low + r / 32767 * (high - low)`; integer `trunc(low) + trunc(r / 32768 *
-/// span)` with `span = trunc(high) + 1 - trunc(low)`; a span below 1 draws nothing; a span past 512 is `NotYet`.
+/// Off (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §5.1, UNVERIFIED in game), no lifetime:
+/// real `((r as f32) * (1/32767)) * (high - low) + low`; integer `trunc(low) + trunc(((r as f32) * (1/32768)) * (span as f32))`
+/// in single precision for every positive span including `span > 512`; `span <= 0` draws nothing.
 #[test]
 fn random_off_draws_as_the_note_reads() {
     let mut fx = Fx::new();
     let c = classes(&mut fx);
     mode(&mut fx, ParityMode::Off);
     let source = fx.obj(c.pool, "Toy_Source", vec![]);
-    // trunc(-2.7) = -2, trunc(1.9) = 1: span 4 (the stand-in's ceil and floor would give -2..1 too, so also check
-    // a case where they differ: trunc(-2.2) = -2 where ceil is -2, trunc(-0.5) = 0 where floor is -1).
     let int = random(&mut fx, &c, -2.7, 1.9, true);
     let neg = random(&mut fx, &c, -2.2, -0.5, true);
     let real = random(&mut fx, &c, 1.5, 3.5, false);
     fx.w.rng = Some(CrtRand::new(20_261_116));
     let mut expected = CrtRand::new(20_261_116);
+    const RECIP_32767: f32 = 1.0f32 / 32767.0f32;
+    const RECIP_32768: f32 = 1.0f32 / 32768.0f32;
     for _ in 0..8 {
-        let r = f64::from(expected.rand15());
-        assert_eq!(value(&mut fx, int, source).unwrap(), (-2.0 + (r / 32768.0 * 4.0).trunc()) as f32);
-        let r = f64::from(expected.rand15());
-        assert_eq!(value(&mut fx, neg, source).unwrap(), (-2.0 + (r / 32768.0 * 3.0).trunc()) as f32);
         let r = f32::from(expected.rand15());
-        assert_eq!(value(&mut fx, real, source).unwrap(), 1.5f32 + r / 32767.0 * (3.5 - 1.5));
+        assert_eq!(value(&mut fx, int, source).unwrap(), (-2 + ow_core::num::trunc_i32((r * RECIP_32768) * 4.0)) as f32);
+        let r = f32::from(expected.rand15());
+        assert_eq!(value(&mut fx, neg, source).unwrap(), (-2 + ow_core::num::trunc_i32((r * RECIP_32768) * 3.0)) as f32);
+        let r = f32::from(expected.rand15());
+        assert_eq!(value(&mut fx, real, source).unwrap(), (r * RECIP_32767) * (3.5f32 - 1.5f32) + 1.5f32);
     }
     assert!(fx.w.streams.iter().all(|s| *s == CrtStream::AttributeVariance));
     assert_eq!(fx.w.streams.len(), 24);
@@ -199,9 +200,13 @@ fn random_off_draws_as_the_note_reads() {
     let empty = random(&mut fx, &c, 3.9, 2.1, true);
     assert_eq!(value(&mut fx, empty, source).unwrap(), 3.0);
     assert_eq!(fx.w.streams.len(), 24, "no draw");
-    // A span of 1001: the product's precision would matter (decision 80), so NotYet.
-    let wide = random(&mut fx, &c, 0.0, 1000.0, true);
-    assert_eq!(not_yet(value(&mut fx, wide, source)), Missing::NotRead);
+    // Wide span > 512 (e.g. 0..=100_000): evaluated in single-precision f32 with no NotRead stop!
+    let wide = random(&mut fx, &c, 0.0, 100_000.0, true);
+    for _ in 0..8 {
+        let r = f32::from(expected.rand15());
+        let want = ow_core::num::trunc_i32((r * RECIP_32768) * 100_001.0f32) as f32;
+        assert_eq!(value(&mut fx, wide, source).unwrap(), want);
+    }
 }
 
 /// A random resolver with a lifetime (a constant), on the shared fixture.
@@ -523,5 +528,108 @@ fn constraint_off_preserves_nan_while_reference_keeps_its_stand_in() {
                 assert_eq!(got, reference);
             }
         }
+    }
+}
+
+fn make_modifier(fx: &mut Fx, kind: u8, val: f32) -> ObjRef {
+    let cls = match fx.w.space.classes.by_path("Core.AttributeModifier") {
+        Some(c) => c,
+        None => {
+            let object = fx.c.object;
+            let t = PropertyDecl::new(fx.w.space.names.intern("Type"), PropKind::Byte { enum_: None });
+            let v = PropertyDecl::new(fx.w.space.names.intern("Value"), PropKind::Float);
+            fx.w.space.classes.define("Core.AttributeModifier", Some(object), vec![t, v]).unwrap()
+        }
+    };
+    fx.obj(cls, "Toy_Mod", vec![("Type", Value::Byte(kind)), ("Value", Value::Float(val))])
+}
+
+#[test]
+fn currency_off_writes_via_set_currency_on_hand_and_remove_is_false_noop() {
+    use crate::api::{AddModifierOutcome, Refusal, RemoveModifierOutcome};
+    let mut fx = Fx::new();
+    let c = classes(&mut fx);
+    mode(&mut fx, ParityMode::Off);
+    let object = fx.c.object;
+    let pri = fx.w.space.classes.define("WillowGame.WillowPlayerReplicationInfo", Some(object), vec![]).unwrap();
+    let info = fx.obj(pri, "Toy_Pri", vec![]);
+    let other = fx.obj(c.pool, "Toy_NonPri", vec![]);
+    let r = fx.obj(c.currency, "Toy_Eridium", vec![("FormOfCurrency", Value::Byte(1))]);
+    let a = attr(&mut fx, r);
+    let m_add = make_modifier(&mut fx, 1, 25.9); // MT_PreAdd
+    let m_scale = make_modifier(&mut fx, 0, 2.5); // MT_Scale
+    let m_unknown = make_modifier(&mut fx, 9, 999.0);
+    fx.w.currency = Some(vec![(info, 1, 100)]);
+    let sys = system();
+
+    // Scale: trunc(100 * 2.5) = 250.
+    let out = sys.add_modifier(a, Some(info), m_scale, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::AppliedInPlace);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 250.0);
+
+    // PreAdd: trunc(250 + 25.9) = 275.
+    let out = sys.add_modifier(a, Some(info), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::AppliedInPlace);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 275.0);
+
+    // Unknown modifier type leaves amount unchanged and still succeeds.
+    let out = sys.add_modifier(a, Some(info), m_unknown, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::AppliedInPlace);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 275.0);
+
+    // RemoveAttributeModifier is the constant-false no-op stub and leaves currency unchanged.
+    let rem = sys.remove_modifier(a, Some(info), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(rem, RemoveModifierOutcome::Refused(Refusal::NotWritable));
+    assert!(!rem.succeeded());
+    assert_eq!(value(&mut fx, a, info).unwrap(), 275.0);
+
+    // SetAttributeBaseValue truncates and caps above (Eridium cap 500), allows negative without clamping to 0.
+    assert_eq!(sys.set_base(a, Some(info), 999.9, false, &mut EvalCx::new(&mut fx.w)).unwrap(), true);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 500.0);
+    assert_eq!(sys.set_base(a, Some(info), -12.9, false, &mut EvalCx::new(&mut fx.w)).unwrap(), true);
+    assert_eq!(value(&mut fx, a, info).unwrap(), -12.0);
+
+    // Non-PRI context answers false and writes nothing.
+    let out = sys.add_modifier(a, Some(other), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::Refused(Refusal::NotWritable));
+    assert_eq!(sys.set_base(a, Some(other), 42.0, false, &mut EvalCx::new(&mut fx.w)).unwrap(), false);
+
+    // Reference mode stays unchanged (NotPorted).
+    mode(&mut fx, ParityMode::Reference);
+    let err = sys.add_modifier(a, Some(info), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+    assert!(matches!(err, AttrError::NotYet(n) if n.missing == Missing::NotPorted));
+}
+
+#[test]
+fn random_ammo_constraint_off_writes_return_false_and_reference_stays_not_ported() {
+    use crate::api::{AddModifierOutcome, Refusal, RemoveModifierOutcome};
+    let mut fx = Fx::new();
+    let c = classes(&mut fx);
+    let source = fx.obj(c.pool, "Toy_Source", vec![]);
+    let m = make_modifier(&mut fx, 1, 5.0);
+    let a_rand = random(&mut fx, &c, 0.0, 10.0, false);
+    let ammo_r = fx.obj(c.ammo, "Toy_AmmoWrite", vec![]);
+    let a_ammo = attr(&mut fx, ammo_r);
+    let range = fx.range(Some(1.0), Some(5.0));
+    let constraint_cls = fx.by_path("GearboxFramework.ConstraintAttributeValueResolver");
+    let constraint_r = fx.obj(constraint_cls, "Toy_ConstraintWrite", vec![("Constraints", range)]);
+    let a_constraint = attr(&mut fx, constraint_r);
+    let sys = system();
+
+    for a in [a_rand, a_ammo, a_constraint] {
+        mode(&mut fx, ParityMode::Off);
+        assert_eq!(
+            sys.add_modifier(a, Some(source), m, false, &mut EvalCx::new(&mut fx.w)).unwrap(),
+            AddModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            sys.remove_modifier(a, Some(source), m, false, &mut EvalCx::new(&mut fx.w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(sys.set_base(a, Some(source), 9.0, false, &mut EvalCx::new(&mut fx.w)).unwrap(), false);
+
+        mode(&mut fx, ParityMode::Reference);
+        let err = sys.add_modifier(a, Some(source), m, false, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+        assert!(matches!(err, AttrError::NotYet(n) if n.missing == Missing::NotPorted));
     }
 }

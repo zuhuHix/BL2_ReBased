@@ -7,8 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::registry::AttributeSystem;
-use ow_core::notyet::Missing;
-use ow_core::{NotYet, ParityMode};
+use ow_core::ParityMode;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
@@ -124,13 +123,20 @@ fn the_cost_rules_compare_with_at_most_and_pay_by_negating() {
 }
 
 #[test]
-fn golden_keys_are_spent_one_by_one_and_their_count_is_not_read() {
+fn golden_keys_are_spent_one_by_one_and_profile_records_sum_signed() {
     let key = Some(UseCost::new(GOLDEN_KEYS, 2));
     assert_eq!(payment(key), Ok(Payment::SpendGoldenKeys(2)));
     assert_eq!(payment(Some(UseCost::new(GOLDEN_KEYS, -1))), Ok(Payment::SpendGoldenKeys(0)));
     assert!(payment(Some(UseCost::new(GOLDEN_KEYS, MAX_GOLDEN_KEY_COST + 1))).is_err());
-    let e = can_afford(key, 5).unwrap_err();
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(can_afford(key, 5), Ok(true));
+    assert_eq!(can_afford(key, 2), Ok(true));
+    assert_eq!(can_afford(key, 1), Ok(false));
+    assert_eq!(golden_keys_available_from_profile(&[]), 0);
+    assert_eq!(golden_keys_available_from_profile(&[0, 5]), 0, "non-multiple of 3 returns 0");
+    // (source=0, acq=5, spent=2) => +3, (source=1, acq=1, spent=4) => -3 (no per-record clamp) => sum 0.
+    assert_eq!(golden_keys_available_from_profile(&[0, 5, 2, 1, 1, 4]), 0);
+    assert_eq!(golden_keys_available_from_profile(&[0, 10, 3, 2, 1, 0]), 8);
+    assert_eq!(golden_keys_available_from_profile(&[0, 0, 2]), -2, "no total clamp");
 }
 
 // ---- the natives on invented packages ---------------------------------------------------------------------------
@@ -148,7 +154,7 @@ struct Toy {
 impl Toy {
     fn new() -> Toy {
         Toy {
-            t: ScriptToy::new(&["Byte", "Object", "Int", "Bool", "Struct"]),
+            t: ScriptToy::new(&["Byte", "Object", "Int", "Bool", "Struct", "Array"]),
             root: 0,
         }
     }
@@ -224,11 +230,17 @@ fn engine() -> Vec<u8> {
     let mut e = Toy::new();
     e.root = e.t.class("Object", 0);
     let actor = e.cls("Actor", 0);
+    let wi = e.cls("WorldInfo", actor);
+    e.prop("Byte", wi, "NetMode");
+    e.prop("Object", actor, "WorldInfo");
+    let local_player = e.cls("LocalPlayer", 0);
+    let _ = local_player;
     let pawn = e.cls("Pawn", actor);
     e.prop("Object", pawn, "Controller");
     let controller = e.cls("Controller", actor);
     e.prop("Object", controller, "Pawn");
     e.prop("Object", controller, "PlayerReplicationInfo");
+    e.prop("Object", controller, "Player");
     e.t.build()
 }
 
@@ -249,12 +261,38 @@ fn willow_game() -> Vec<u8> {
     cost_fields(&mut w, ai_pawn);
     let object = w.cls("WillowInteractiveObject", actor);
     cost_fields(&mut w, object);
+    let cd_s = w.strukt(object, "ComponentData");
+    w.prop("Object", cd_s, "Component");
+    w.prop("Bool", cd_s, "bIsUsable");
+    w.prop("Bool", cd_s, "bIsSecondaryUsable");
+    let union_s = w.strukt(object, "InstanceDataUnion");
+    w.prop_dim("Struct", union_s, "ComponentData", 1, cd_s);
+    let set_s = w.strukt(object, "InstanceDataSet");
+    ow_package::testkit::reflect::toy_array_of(&mut w.t, set_s, "Data", "Struct", union_s);
+    w.prop_dim("Struct", object, "InstanceDataState", 1, set_s);
     w.function(object, "IsComponentUsable", &[("Object", "UsableComponent"), ("Byte", "UsedType")], Some("Bool"), NATIVE);
+    let proxy = w.cls("InteractionProxy", actor);
+    w.prop("Bool", proxy, "bCostsToUse");
+    w.prop("Byte", proxy, "CostsToUseType");
+    w.prop("Int", proxy, "CostsToUseAmount");
+    w.prop("Bool", proxy, "bCostsToSecondaryUse");
+    w.prop("Byte", proxy, "CostsToSecondaryUseType");
+    w.prop("Int", proxy, "CostsToSecondaryUseAmount");
+    let trigger = w.cls("WillowTrigger", actor);
+    w.prop("Bool", trigger, "bCostsToUse");
+    w.prop("Byte", trigger, "CostsToUseType");
+    w.prop("Int", trigger, "CostsToUseAmount");
+    let vehicle = w.cls("WillowVehicle", actor);
+    w.prop("Bool", vehicle, "bCostsToUse");
+    w.prop("Byte", vehicle, "CostsToUseType");
+    w.prop("Int", vehicle, "CostsToUseAmount");
     w.cls("ToyUsable", actor);
     let pc = w.cls("WillowPlayerController", controller);
+    w.prop("Int", pc, "RemoteNumGoldenKeysAvailable");
     let params = [("Object", "UsedObject"), ("Byte", "UsabilityType")];
     w.function(pc, "CanAffordToUseUsableObject", &params, Some("Bool"), NATIVE);
     w.function(pc, "PayForUsedObject", &params, None, NATIVE);
+    w.function(pc, "GetNumGoldenKeysAvailable", &[], Some("Int"), NATIVE);
     w.function(pc, "SpendGoldenKey", &[], None, NATIVE);
     let info = w.cls("WillowPlayerReplicationInfo", actor);
     let currency = w.strukt(info, "CurrencyState");
@@ -343,13 +381,6 @@ impl Env {
     }
 }
 
-fn not_yet(e: VmError) -> NotYet {
-    match e {
-        VmError::NotYet(n) => n,
-        other => panic!("expected NotYet, got {other:?}"),
-    }
-}
-
 #[test]
 fn a_free_or_absent_object_is_affordable_and_paying_for_it_changes_nothing() {
     let mut env = Env::new(ParityMode::Off);
@@ -390,38 +421,114 @@ fn an_ai_pawn_reads_the_same_three_fields() {
 }
 
 #[test]
-fn a_controller_without_a_willow_replication_info_can_afford_and_cannot_pay() {
+fn a_controller_without_a_willow_replication_info_can_afford_and_pay_is_noop() {
     let mut env = Env::new(ParityMode::Off);
     let pc = env.make("WillowGame.WillowPlayerController");
     let chest = env.costly(INTERACTIVE_OBJECT, 0, 0, 30);
     assert_eq!(env.call(CAN_AFFORD, pc, Some(chest), 0).unwrap(), Value::Bool(true));
-    let e = not_yet(env.call(PAY, pc, Some(chest), 0).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
+    let before = env.vm.space.heap.committed_writes();
+    assert_eq!(env.call(PAY, pc, Some(chest), 0).unwrap(), Value::None);
+    assert_eq!(env.vm.space.heap.committed_writes(), before, "PayForUsedObject without PRI is a silent no-op");
 }
 
 #[test]
-fn golden_keys_fire_spend_golden_key_per_unit_and_their_count_is_not_yet() {
+fn golden_keys_check_profile_and_remote_count_and_spend_per_unit() {
     let mut env = Env::new(ParityMode::Off);
     let (pc, info) = env.controller(100);
     let golden = env.costly(INTERACTIVE_OBJECT, 0, GOLDEN_KEYS, 2);
+
+    // No profile service -> 0 keys available -> cannot afford cost 2.
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(false));
+
+    // Local profile with (source=0, acq=3, spent=1) -> 2 keys available -> affordable!
+    let mut prof = GoldenKeyProfile::default();
+    prof.set_records(pc, vec![0, 3, 1]);
+    env.vm.add_service(prof).unwrap();
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(true));
+
+    // Remote controller (NetMode = 2, non-LocalPlayer) reads RemoteNumGoldenKeysAvailable.
+    let wi = env.make("Engine.WorldInfo");
+    env.write(wi, "NetMode", 0, Value::Byte(2));
+    env.write(pc, "WorldInfo", 0, Value::Object(Some(wi)));
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(1));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(false));
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(2));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(true));
+
+    // Pay spends 2 golden keys and leaves cash untouched.
     env.call(PAY, pc, Some(golden), 0).unwrap();
     assert_eq!(env.keys_spent.get(), 2);
     assert_eq!(ow_combat::down::currency_on_hand(&mut env.vm, info, 0).unwrap(), 100);
-    let e = not_yet(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
 }
 
 #[test]
-fn an_unread_class_and_an_unread_native_are_not_yet() {
+fn all_iusable_class_trees_and_is_component_usable_match_spec() {
     let mut env = Env::new(ParityMode::Off);
-    let (pc, _) = env.controller(1);
+    let (pc, _) = env.controller(10);
+
+    // 1. InteractionProxy: primary AND secondary scalar cost fields.
+    let proxy = env.make(INTERACTION_PROXY);
+    env.write(proxy, "bCostsToUse", 0, Value::Bool(true));
+    env.write(proxy, "CostsToUseType", 0, Value::Byte(0));
+    env.write(proxy, "CostsToUseAmount", 0, Value::Int(15));
+    env.write(proxy, "bCostsToSecondaryUse", 0, Value::Bool(true));
+    env.write(proxy, "CostsToSecondaryUseType", 0, Value::Byte(0));
+    env.write(proxy, "CostsToSecondaryUseAmount", 0, Value::Int(5));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(proxy), UT_PRIMARY).unwrap(), Value::Bool(false));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(proxy), UT_SECONDARY).unwrap(), Value::Bool(true));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(proxy), 2).unwrap(), Value::Bool(true));
+
+    // 2. WillowTrigger & WillowVehicle: primary cost only, secondary always free.
+    for cls in [WILLOW_TRIGGER, WILLOW_VEHICLE] {
+        let obj = env.make(cls);
+        env.write(obj, "bCostsToUse", 0, Value::Bool(true));
+        env.write(obj, "CostsToUseType", 0, Value::Byte(0));
+        env.write(obj, "CostsToUseAmount", 0, Value::Int(20));
+        assert_eq!(env.call(CAN_AFFORD, pc, Some(obj), UT_PRIMARY).unwrap(), Value::Bool(false), "{cls} primary");
+        assert_eq!(env.call(CAN_AFFORD, pc, Some(obj), UT_SECONDARY).unwrap(), Value::Bool(true), "{cls} secondary");
+    }
+
+    // 3. Other classes: no cost (affordable).
     let other = env.make("WillowGame.ToyUsable");
-    let e = not_yet(env.call(CAN_AFFORD, pc, Some(other), 0).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(other), UT_PRIMARY).unwrap(), Value::Bool(true));
+
+    // 4. WillowInteractiveObject.IsComponentUsable: linear scan of InstanceDataState.Data by component identity.
     let chest = env.make(INTERACTIVE_OBJECT);
+    let comp_a = env.make("Engine.Actor");
+    let comp_b = env.make("Engine.Actor");
+    let cd_sid = env.vm.space.classes.struct_by_path("WillowGame.WillowInteractiveObject.ComponentData").unwrap();
+    let union_sid = env.vm.space.classes.struct_by_path("WillowGame.WillowInteractiveObject.InstanceDataUnion").unwrap();
+    let set_sid = env.vm.space.classes.struct_by_path("WillowGame.WillowInteractiveObject.InstanceDataSet").unwrap();
+    let make_cd = |vm: &Vm, comp: ObjRef, primary: bool, secondary: bool| {
+        let layout = vm.space.classes.struct_layout(cd_sid).unwrap();
+        let mut fields = vec![Value::None; layout.fields().count()];
+        for (name, val) in [
+            ("Component", Value::Object(Some(comp))),
+            ("bIsUsable", Value::Bool(primary)),
+            ("bIsSecondaryUsable", Value::Bool(secondary)),
+        ] {
+            let nid = vm.space.names.find(name).unwrap();
+            let (slot, _) = layout.field(nid).unwrap();
+            fields[slot as usize] = val;
+        }
+        Value::structure(cd_sid, fields)
+    };
+    let cd_a = make_cd(&env.vm, comp_a, true, false);
+    let cd_b = make_cd(&env.vm, comp_b, false, true);
+    let entries = Value::array(vec![
+        Value::structure(union_sid, vec![cd_a]),
+        Value::structure(union_sid, vec![cd_b]),
+    ]);
+    env.write(chest, "InstanceDataState", 0, Value::structure(set_sid, vec![entries]));
+
     let f = env.vm.find_function(IS_COMPONENT_USABLE).unwrap();
-    let e = not_yet(env.vm.call(f, Some(chest), vec![Value::Object(None), Value::Byte(0)]).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(None), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_a)), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(true));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_a)), Value::Byte(UT_SECONDARY)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_b)), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_b)), Value::Byte(UT_SECONDARY)]).unwrap().ret, Value::Bool(true));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_a)), Value::Byte(2)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(other)), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(false));
 }
 
 #[test]
