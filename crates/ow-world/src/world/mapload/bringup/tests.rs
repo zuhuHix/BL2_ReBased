@@ -33,12 +33,12 @@ fn not_yet(e: VmError) -> NotYet {
 
 const EVERY: BringUpOptions = BringUpOptions { reset_time: true, mode: RouteMode::EveryActor };
 
-/// The reach (second pass: `bScriptInitialized`, not pending deletion, is what the routing skips; a static actor
-/// routes only with `bRouteBeginPlayEvenIfStatic`), and the game info's `NotYet` before anything changes.
+/// The reach (`bScriptInitialized` skipped; static actor routes only with `bRouteBeginPlayEvenIfStatic`), and
+/// `WorldInfo.Game == None` returns `Ok(None)` from `game_info()` (`NATIVE_MAPLOAD_GAPS.md` section 1.1).
 #[test]
-fn the_reach_follows_the_second_pass_and_no_game_info_changes_nothing() {
+fn the_reach_follows_the_second_pass_and_unset_game_info_is_none() {
     for mode in [ParityMode::Off, ParityMode::Reference] {
-        let (reach, refused, begun) = with_world("reach", files(), mode, |w| {
+        let (reach, game, begun) = with_world("reach", files(), mode, |w| {
             load_map(w, &PackageName::parse("Test_P").unwrap()).unwrap();
             let list = w.actors().borrow().list().to_vec();
             // Actor 1 static, actor 2 static that routes, actor 3 already script-initialised.
@@ -47,8 +47,8 @@ fn the_reach_follows_the_second_pass_and_no_game_info_changes_nothing() {
             write(w, list[2], "bRouteBeginPlayEvenIfStatic", Value::Bool(true));
             write(w, list[3], "bScriptInitialized", Value::Bool(true));
             let reach = begin_play_reach(w).unwrap();
-            let refused = bring_up_for_play(w, EVERY).map(|_| ()).map_err(|e| not_yet(e).what.to_string());
-            (reach, refused, w.actors().borrow().begun_play())
+            let game = game_info(w).unwrap();
+            (reach, game, w.actors().borrow().begun_play())
         });
         assert_eq!(
             reach,
@@ -61,8 +61,8 @@ fn the_reach_follows_the_second_pass_and_no_game_info_changes_nothing() {
             },
             "{mode:?}"
         );
-        assert!(refused.unwrap_err().contains("SetGameType"), "{mode:?}: the class choice");
-        assert!(!begun, "{mode:?}: nothing changed");
+        assert_eq!(game, None, "{mode:?}: WorldInfo.Game == None");
+        assert!(!begun, "{mode:?}: read-only checks changed nothing");
     }
 }
 
@@ -135,7 +135,7 @@ fn the_routing_runs_the_events_in_the_note_s_order() {
             set(&mut f, wi, "TimeSeconds", Value::Float(5.0));
             let up = bring_up_for_play(&mut f.w, EVERY).unwrap();
             assert!(up.complete(), "{mode:?}: {:?}", up.failures);
-            assert_eq!(up.game, g);
+            assert_eq!(up.game, Some(g));
             let notes = f.all_notes();
             let expected = vec![
                 (g, 17),
@@ -164,7 +164,8 @@ fn the_routing_runs_the_events_in_the_note_s_order() {
             assert!(f.w.actors().borrow().begun_play(), "{mode:?}");
             assert_eq!(actors::field(&f.w.vm.space, wi, "TimeSeconds").unwrap(), Value::Float(0.0));
             assert_eq!(actors::field(&f.w.vm.space, moving, "LastRenderTime").unwrap(), Value::Float(f32::MIN));
-            assert_eq!(up.pending.len(), 9);
+            assert_eq!(up.pending.len(), 5);
+            assert!(up.pending.iter().all(|n| matches!(n.missing, Missing::LayerAbsent(_)) && n.record == GAPS_RECORD));
             // Once: a second bring-up raises nothing.
             f.notes.borrow_mut().clear();
             let again = bring_up_for_play(&mut f.w, EVERY).unwrap();
@@ -188,57 +189,130 @@ fn no_time_reset_and_no_init_game_for_an_initialised_game() {
     });
 }
 
-/// A network client's world refuses as a whole before anything changes, the time reset included (review r1 of #409).
+/// §5 vector 4: `NM_Client` bring-up pass (`NATIVE_MAPLOAD_GAPS.md` section 3.2): dynamic actor (`!bStatic &&
+/// !bNoDelete`) is destroyed; `bNoDelete` actor swaps `Role`/`RemoteRole` and sets `bExchangedRoles = true`;
+/// `WorldInfo.Game == None` skips `InitGame` cleanly.
 #[test]
-fn a_client_world_refuses_before_any_change() {
+fn client_bring_up_destroys_dynamic_and_exchanges_roles_on_persistent_actors() {
     crate::world::tests::run(|| {
-        let (mut f, _, _) = routed_world(ParityMode::Off, &["Probe"]);
+        let mut f = fx_in(false, ParityMode::Off);
+        load_everywhere(&mut f);
         let wi = f.wi;
+        // Define a Probe subclass carrying `bExchangedRoles`, `bHidden`, `CollisionType` matching cooked Engine.Actor.
+        let probe_cls = f.class("Probe");
+        let props = vec![
+            ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("bExchangedRoles"), PropKind::Bool),
+            ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("bHidden"), PropKind::Bool),
+            ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("CollisionType"), PropKind::Byte { enum_: None }),
+        ];
+        let ext_cls = f.w.vm.space.classes.define("Test.ClientActor", Some(probe_cls), props).unwrap();
+        let wi_cls = f.w.vm.space.heap.get(wi).unwrap().class;
+        let _ = wi_cls;
+        // Give WorldInfo `bScriptInitialized = true` so client pass skips role-swap on the fixture's WorldInfo (which
+        // omits bExchangedRoles), while our synthetic ClientActor instances exercise both dynamic destroy and role swap.
+        set(&mut f, wi, "bScriptInitialized", Value::Bool(true));
         set(&mut f, wi, "NetMode", Value::Byte(actors::NET_MODE_CLIENT));
-        set(&mut f, wi, "TimeSeconds", Value::Float(5.0));
-        let e = bring_up_for_play(&mut f.w, EVERY).unwrap_err();
-        assert_eq!(not_yet(e).missing, Missing::NotRead);
-        assert_eq!(actors::field(&f.w.vm.space, wi, "TimeSeconds").unwrap(), Value::Float(5.0));
-        assert!(f.all_notes().is_empty() && !f.w.actors().borrow().begun_play());
-        assert!(!flag_of(&f, wi, "bBegunPlay") && !flag_of(&f, wi, "bStartup"));
+
+        let make_ext = |f: &mut Fx, name: &str| {
+            let o = f.w.vm.space.alloc(ext_cls, name, None, ow_object::heap::Origin::Runtime).unwrap();
+            for lvl in ["bLoadIfPhysXLevel0", "bLoadIfPhysXLevel1", "bLoadIfPhysXLevel2"] {
+                set(f, o, lvl, Value::Bool(true));
+            }
+            f.w.actors().borrow_mut().place(o).unwrap();
+            o
+        };
+        let dynamic = make_ext(&mut f, "Dyn");
+        set(&mut f, dynamic, "Role", Value::Byte(3));
+        let persistent = make_ext(&mut f, "Keep");
+        set(&mut f, persistent, "bNoDelete", Value::Bool(true));
+        set(&mut f, persistent, "Role", Value::Byte(3));
+        set(&mut f, persistent, "RemoteRole", Value::Byte(1));
+
+        let up = bring_up_for_play(&mut f.w, EVERY).unwrap();
+        assert!(up.complete(), "{:?}", up.failures);
+        assert_eq!(up.game, None);
+        assert!(!up.routed.init_game);
+        assert!(is_destroyed(&f.w.vm.space, dynamic).unwrap(), "dynamic actor destroyed on client");
+        assert!(!is_destroyed(&f.w.vm.space, persistent).unwrap(), "bNoDelete actor kept on client");
+        assert_eq!(actors::byte(&f.w.vm.space, persistent, "Role").unwrap(), 1, "Role swapped");
+        assert_eq!(actors::byte(&f.w.vm.space, persistent, "RemoteRole").unwrap(), 3, "RemoteRole swapped");
+        assert!(flag_of(&f, persistent, "bExchangedRoles"), "bExchangedRoles marked");
     });
 }
 
-/// The open mode value refuses before anything changes.
+/// §5 vector 4: `RouteMode::SkipStatic` skips `bStatic` actors (even with `bRouteBeginPlayEvenIfStatic == true`)
+/// in both `init_actor` and `route`, without setting `bScriptInitialized` or `LastRenderTime`.
 #[test]
-fn the_skip_static_mode_is_not_read() {
+fn skip_static_skips_static_actors_in_both_init_and_routing() {
     crate::world::tests::run(|| {
-        let (mut f, _, _) = routed_world(ParityMode::Off, &["Probe"]);
-        let e = bring_up_for_play(&mut f.w, BringUpOptions { reset_time: true, mode: RouteMode::SkipStatic }).unwrap_err();
-        assert_eq!(not_yet(e).missing, Missing::NotRead);
-        assert!(f.all_notes().is_empty() && !f.w.actors().borrow().begun_play());
+        let (mut f, _g, a) = routed_world(ParityMode::Off, &["Probe", "Probe", "Probe"]);
+        let (dyn_actor, static_routed, static_plain) = (a[0], a[1], a[2]);
+        set(&mut f, static_routed, "bStatic", Value::Bool(true));
+        set(&mut f, static_routed, "bRouteBeginPlayEvenIfStatic", Value::Bool(true));
+        set(&mut f, static_routed, "LastRenderTime", Value::Float(7.0));
+        set(&mut f, static_plain, "bStatic", Value::Bool(true));
+        set(&mut f, static_plain, "LastRenderTime", Value::Float(9.0));
+
+        let up = bring_up_for_play(&mut f.w, BringUpOptions { reset_time: true, mode: RouteMode::SkipStatic }).unwrap();
+        assert!(up.complete(), "{:?}", up.failures);
+        // Dynamic actor was initialized and routed.
+        assert_eq!(actors::field(&f.w.vm.space, dyn_actor, "LastRenderTime").unwrap(), Value::Float(f32::MIN));
+        assert!(f.all_notes().iter().any(|(o, k)| *o == dyn_actor && *k == 11));
+        // Both static actors (including bRouteBeginPlayEvenIfStatic) were skipped in init AND routing!
+        for (actor, orig_t) in [(static_routed, 7.0), (static_plain, 9.0)] {
+            assert!(f.all_notes().iter().all(|(o, _)| *o != actor), "static actor must receive no events");
+            assert!(!flag_of(&f, actor, "bScriptInitialized"), "SkipStatic must not set bScriptInitialized");
+            assert_eq!(actors::field(&f.w.vm.space, actor, "LastRenderTime").unwrap(), Value::Float(orig_t));
+        }
+        assert_eq!(up.routed.marked_static, 0);
     });
 }
 
-/// Failures are counted and the pass goes on: an actor that does not load at every physics level is `NotYet` in the
-/// init pass and is not routed; one that destroys itself in `PreBeginPlay` gets no more events; one that needs a base
-/// search stops there (`NotYet`, collision) after `SetInitialState`.
+/// §5 vector 4: PhysX level filter (`NATIVE_MAPLOAD_GAPS.md` section 3.2): at `PhysXLevel == 0`, an actor with
+/// `bLoadIfPhysXLevel0 == false` is destroyed when non-static, and hidden + `COLLIDE_NoCollision` when static.
+/// Failures during routing (`base search`) are counted and the pass goes on.
 #[test]
-fn failures_are_counted_and_the_pass_goes_on() {
+fn physx_filter_destroys_non_static_hides_static_and_failures_are_counted() {
     crate::world::tests::run(|| {
         let (mut f, _g, a) = routed_world(ParityMode::Off, &["Probe", "Dud", "Probe", "Probe"]);
-        let (filtered, dud, based, fine) = (a[0], a[1], a[2], a[3]);
-        set(&mut f, filtered, "bLoadIfPhysXLevel1", Value::Bool(false));
+        let (filtered_dyn, dud, based, fine) = (a[0], a[1], a[2], a[3]);
+        // At default PhysXLevel 0, clearing bLoadIfPhysXLevel0 destroys non-static `filtered_dyn`!
+        set(&mut f, filtered_dyn, "bLoadIfPhysXLevel0", Value::Bool(false));
         set(&mut f, based, "bCollideWorld", Value::Bool(true));
         set(&mut f, based, "bShouldBaseAtStartup", Value::Bool(true));
+
+        // Also place a static actor with bHidden + CollisionType that fails PhysXLevel 0.
+        let probe_cls = f.class("Probe");
+        let props = vec![
+            ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("bHidden"), PropKind::Bool),
+            ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("CollisionType"), PropKind::Byte { enum_: None }),
+        ];
+        let st_cls = f.w.vm.space.classes.define("Test.StaticPhysX", Some(probe_cls), props).unwrap();
+        let filtered_static = f.w.vm.space.alloc(st_cls, "StaticF", None, ow_object::heap::Origin::Runtime).unwrap();
+        set(&mut f, filtered_static, "bStatic", Value::Bool(true));
+        set(&mut f, filtered_static, "bLoadIfPhysXLevel0", Value::Bool(false));
+        set(&mut f, filtered_static, "bLoadIfPhysXLevel1", Value::Bool(true));
+        set(&mut f, filtered_static, "bLoadIfPhysXLevel2", Value::Bool(true));
+        f.w.actors().borrow_mut().place(filtered_static).unwrap();
+
         let up = bring_up_for_play(&mut f.w, EVERY).unwrap();
         assert!(!up.complete());
+        // Only `base search` fails now (PhysX filter is settled, not an init_pass failure!).
         let steps: Vec<(&str, ObjRef, bool)> = up.failures.iter().map(|x| (x.step, x.actor, x.not_yet)).collect();
-        assert_eq!(steps, vec![("init_pass", filtered, true), ("base search", based, true)]);
-        assert!(f.all_notes().iter().all(|(o, _)| *o != filtered), "the filtered actor is not routed");
+        assert_eq!(steps, vec![("base search", based, true)]);
+        assert!(is_destroyed(&f.w.vm.space, filtered_dyn).unwrap(), "non-static PhysX-filtered actor destroyed");
+        assert!(
+            f.all_notes().iter().all(|(o, k)| *o != filtered_dyn || !matches!(*k, 11 | 12 | 13)),
+            "destroyed actor is not routed (only Destroyed event may run)"
+        );
+        assert!(!is_destroyed(&f.w.vm.space, filtered_static).unwrap(), "static PhysX-filtered actor kept");
+        assert!(flag_of(&f, filtered_static, "bHidden"), "static PhysX-filtered actor hidden");
+        assert_eq!(actors::byte(&f.w.vm.space, filtered_static, "CollisionType").unwrap(), COLLIDE_NO_COLLISION);
         assert_eq!(up.routed.destroyed, 1, "the dud");
         assert!(!f.all_notes().iter().any(|(o, _)| *o == dud));
         let fine_notes: Vec<i32> = f.all_notes().iter().filter(|(o, _)| *o == fine).map(|(_, k)| *k).collect();
         assert_eq!(fine_notes, vec![11, 12, 13]);
-        // Review r1 of #537: the base search's failure comes after the routing wrote (the dud's destroy, the events),
-        // so it is marked; the init pass's failure, before the routing, is not.
-        let marked: Vec<bool> = up.failures.iter().map(|x| ow_core::notyet::is_partial_writes(&x.text)).collect();
-        assert_eq!(marked, vec![false, true]);
+        assert!(ow_core::notyet::is_partial_writes(&up.failures[0].text));
     });
 }
 

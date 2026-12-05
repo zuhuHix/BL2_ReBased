@@ -166,57 +166,47 @@ fn login_then_the_attachment_then_post_login_then_the_play_actor() {
     });
 }
 
-/// `Login` answering None: with an error text, the load's failure carrying the text unchanged; without one, "Login
-/// returned None without an error" (`NotYet { NotRead }`, marked only when `Login` wrote). Nothing after `Login` runs:
-/// no attachment, no `PostLogin`, no local player.
+/// `Login` answering `None`: both non-empty and empty error strings clear `LocalPlayer.Actor = None` and return
+/// `PlayActorOutcome::LoginFailed { error }` (`NATIVE_MAPLOAD_GAPS.md` section 2.3). Nothing after `Login` runs.
 #[test]
 fn a_none_login_attaches_nothing_and_keeps_the_error() {
     for (error, write) in [("toy server full", false), ("toy server full", true), ("", false), ("", true)] {
         run(move || {
             let mut x = toy(ParityMode::Off, Answer::None { error, write });
             let player = make_local_player(&mut x.f.w, "Engine.LocalPlayer").unwrap();
-            let got = spawn_play_actor(&mut x.f.w, player, &input(&[player]));
-            if error.is_empty() {
-                let n = not_yet(got.unwrap_err());
-                assert_eq!(n.missing, Missing::NotRead);
-                assert!(n.what.ends_with("Login returned None without an error"), "{}", n.what);
-                assert_eq!(is_partial_writes(&n.what), write, "marked only after Login wrote: {}", n.what);
-            } else {
-                assert_eq!(got.unwrap(), PlayActorOutcome::LoginFailed { error: error.to_string() }, "the text unchanged");
-            }
+            // Even when LocalPlayer.Actor was previously populated, Login returning None clears it to None.
+            let old = x.start;
+            actors::set_field(&mut x.f.w.vm.space, player, "Actor", Value::Object(Some(old))).unwrap();
+            let got = spawn_play_actor(&mut x.f.w, player, &input(&[player])).unwrap();
+            assert_eq!(got, PlayActorOutcome::LoginFailed { error: error.to_string() }, "the text unchanged");
             assert!(x.seen.borrow().post_login.is_empty(), "no PostLogin");
-            assert_eq!(field(&x.f, player, "Actor"), Value::Object(None), "no attachment");
+            assert_eq!(field(&x.f, player, "Actor"), Value::Object(None), "LocalPlayer.Actor cleared to None");
             assert!(x.f.w.actors().borrow().local_players().is_empty());
         });
     }
 }
 
-/// Every refusal before any write: unmarked, `Login` not called, the counters unchanged.
+/// Remaining preflight refusals before any write: unmarked `LayerAbsent` / data error, `Login` not called,
+/// counters unchanged (`NATIVE_MAPLOAD_GAPS.md` section 2).
 #[test]
 fn the_preflight_refuses_before_login() {
-    type Case = (&'static str, Missing, fn(&mut Toy, ObjRef) -> (Vec<ObjRef>, PlayActorInput<'static>));
-    let cases: [Case; 7] = [
-        ("unknown id", Missing::NotRead, |_, p| (vec![p], PlayActorInput { net_id: NetIdAnswer::Unknown, ..input(&[]) })),
-        ("no remote role", Missing::NotRead, |_, p| (vec![p], PlayActorInput { remote_role: None, ..input(&[]) })),
-        ("authority as the remote role", Missing::NotRead, |_, p| {
-            (vec![p], PlayActorInput { remote_role: Some(ROLE_AUTHORITY), ..input(&[]) })
-        }),
-        ("a client", Missing::NotRead, |x, p| {
-            let wi = x.f.wi;
-            actors::set_field(&mut x.f.w.vm.space, wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
-            (vec![p], input(&[]))
-        }),
-        ("already an actor", Missing::NotRead, |x, p| {
-            let s = x.start;
-            actors::set_field(&mut x.f.w.vm.space, p, "Actor", Value::Object(Some(s))).unwrap();
-            (vec![p], input(&[]))
-        }),
-        ("no game info", Missing::NotRead, |x, p| {
-            let wi = x.f.wi;
-            actors::set_field(&mut x.f.w.vm.space, wi, "Game", Value::Object(None)).unwrap();
-            (vec![p], input(&[]))
-        }),
-        ("not in GamePlayers", Missing::NotRead, |_, _| (Vec::new(), input(&[]))),
+    type Case = (&'static str, Option<Missing>, fn(&mut Toy, ObjRef) -> (Vec<ObjRef>, PlayActorInput<'static>));
+    let cases: [Case; 3] = [
+        (
+            "online subsystem",
+            Some(Missing::LayerAbsent("online subsystem")),
+            |_, p| (vec![p], PlayActorInput { net_id: NetIdAnswer::Unknown, ..input(&[]) }),
+        ),
+        (
+            "no game info",
+            Some(Missing::LayerAbsent("the game info routine (game_info::spawn_game_info)")),
+            |x, p| {
+                let wi = x.f.wi;
+                actors::set_field(&mut x.f.w.vm.space, wi, "Game", Value::Object(None)).unwrap();
+                (vec![p], input(&[]))
+            },
+        ),
+        ("not in GamePlayers", None, |_, _| (Vec::new(), input(&[]))),
     ];
     for (name, missing, setup) in cases {
         run(move || {
@@ -226,18 +216,111 @@ fn the_preflight_refuses_before_login() {
             let given = PlayActorInput { game_players: &players, ..given };
             let mark = WriteMark::now(&x.f.w.vm);
             let e = spawn_play_actor(&mut x.f.w, player, &given).unwrap_err();
-            if name == "not in GamePlayers" {
-                assert!(matches!(&e, VmError::Script { message, .. } if message.contains("GamePlayers")), "{e:?}");
-            } else {
-                let n = not_yet(e);
-                assert_eq!(n.missing, missing, "{name}: {}", n.what);
-                assert!(!is_partial_writes(&n.what), "{name}: unmarked");
+            match missing {
+                None => {
+                    assert!(matches!(&e, VmError::Script { message, .. } if message.contains("GamePlayers")), "{e:?}");
+                }
+                Some(want) => {
+                    let n = not_yet(e);
+                    assert_eq!(n.missing, want, "{name}: {}", n.what);
+                    assert!(!is_partial_writes(&n.what), "{name}: unmarked");
+                }
             }
             assert!(mark.still(&x.f.w.vm), "{name}: nothing written");
             assert!(x.seen.borrow().login.is_empty(), "{name}: Login not called");
             assert!(x.f.w.actors().borrow().local_players().is_empty(), "{name}");
         });
     }
+}
+
+/// §5 vector 3: standalone unconditionally passes `RemoteRole = ROLE_SimulatedProxy`, sets `Role = ROLE_Authority`,
+/// and unconditionally overwrites an already-populated `LocalPlayer.Actor`; `NM_Client` spawns
+/// `PendingLevelPlayerControllerClassName` (or falls back to `Engine.PlayerController`) without calling `Login`,
+/// sets `NetPlayerIndex` from `GamePlayers` (or `255` when absent), and clears `bSentSplitJoin`.
+#[test]
+fn settled_remote_role_overwrite_and_client_spawn_play_actor() {
+    // 1. Standalone with remote_role: None / Some(ROLE_AUTHORITY) and already-set LocalPlayer.Actor.
+    for role_arg in [None, Some(ROLE_AUTHORITY)] {
+        run(move || {
+            let mut x = toy(ParityMode::Off, Answer::Spawn);
+            let player = make_local_player(&mut x.f.w, "Engine.LocalPlayer").unwrap();
+            let old = x.start;
+            actors::set_field(&mut x.f.w.vm.space, player, "Actor", Value::Object(Some(old))).unwrap();
+            let players = [player];
+            let given = PlayActorInput { remote_role: role_arg, ..input(&players) };
+            let PlayActorOutcome::Spawned(made) = spawn_play_actor(&mut x.f.w, player, &given).unwrap() else {
+                panic!("expected Spawned")
+            };
+            assert_eq!(field(&x.f, made.controller, "Role"), Value::Byte(ROLE_AUTHORITY));
+            assert_eq!(field(&x.f, made.controller, "RemoteRole"), Value::Byte(ROLE_SIMULATED_PROXY));
+            assert_eq!(field(&x.f, player, "Actor"), Value::Object(Some(made.controller)));
+        });
+    }
+
+    // 2. NM_Client: spawns Engine.PlayerController fallback without GameInfo / Login, index 0 then 255 when absent.
+    run(|| {
+        let mut x = toy(ParityMode::Off, Answer::Spawn);
+        let wi = x.f.wi;
+        actors::set_field(&mut x.f.w.vm.space, wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
+        actors::set_field(&mut x.f.w.vm.space, wi, "Game", Value::Object(None)).unwrap();
+        let p0 = make_local_player(&mut x.f.w, "Engine.LocalPlayer").unwrap();
+        let p_absent = make_local_player(&mut x.f.w, "Engine.LocalPlayer").unwrap();
+        let players = [p0];
+        let PlayActorOutcome::Spawned(m0) = spawn_play_actor(&mut x.f.w, p0, &input(&players)).unwrap() else {
+            panic!("expected client Spawned")
+        };
+        assert_eq!(m0.index, 0);
+        assert_eq!(field(&x.f, m0.controller, "NetPlayerIndex"), Value::Byte(0));
+        assert_eq!(field(&x.f, p0, "Actor"), Value::Object(Some(m0.controller)));
+        assert!(x.seen.borrow().login.is_empty(), "NM_Client must not call Login");
+        assert!(x.seen.borrow().post_login.is_empty(), "NM_Client must not call PostLogin");
+
+        let PlayActorOutcome::Spawned(m_absent) = spawn_play_actor(&mut x.f.w, p_absent, &input(&players)).unwrap() else {
+            panic!("expected client Spawned for absent player")
+        };
+        assert_eq!(m_absent.index, 255);
+        assert_eq!(field(&x.f, m_absent.controller, "NetPlayerIndex"), Value::Byte(255));
+        assert_eq!(field(&x.f, p_absent, "Actor"), Value::Object(Some(m_absent.controller)));
+    });
+
+    // 3. NM_Client with GameEngine.PendingLevelPlayerControllerClassName (explicit & unloadable fallback) and LocalPlayer.bSentSplitJoin.
+    run(|| {
+        let mut x = toy(ParityMode::Off, Answer::Spawn);
+        let wi = x.f.wi;
+        actors::set_field(&mut x.f.w.vm.space, wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
+        actors::set_field(&mut x.f.w.vm.space, wi, "Game", Value::Object(None)).unwrap();
+        let obj_c = x.f.w.vm.find_class("Engine.Object").unwrap();
+        let lp_c = x.f.w.vm.find_class("Engine.LocalPlayer").unwrap();
+        let ge_prop = ow_object::layout::PropertyDecl::new(
+            x.f.w.vm.space.names.intern("PendingLevelPlayerControllerClassName"),
+            PropKind::Str,
+        );
+        let ge_c = x.f.w.vm.space.classes.define("Engine.GameEngine", Some(obj_c), vec![ge_prop]).unwrap();
+        let ge = x.f.w.vm.space.alloc(ge_c, "GameEngine_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        // Unloadable PendingLevelPlayerControllerClassName falls back cleanly to Engine.PlayerController.
+        actors::set_field(&mut x.f.w.vm.space, ge, "PendingLevelPlayerControllerClassName", Value::Str("MissingPkg.BadPC".into())).unwrap();
+        x.f.w.vm.add_service(EngineObject(ge)).unwrap();
+        let split_prop = ow_object::layout::PropertyDecl::new(
+            x.f.w.vm.space.names.intern("bSentSplitJoin"),
+            PropKind::Bool,
+        );
+        let lp_sub = x.f.w.vm.space.classes.define("Test.ClientLocalPlayer", Some(lp_c), vec![split_prop]).unwrap();
+        let player = x.f.w.vm.space.alloc(lp_sub, "LP_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        actors::set_field(&mut x.f.w.vm.space, player, "bSentSplitJoin", Value::Bool(true)).unwrap();
+        let players = [player];
+        let PlayActorOutcome::Spawned(made) = spawn_play_actor(&mut x.f.w, player, &input(&players)).unwrap() else {
+            panic!("expected client fallback PlayerController Spawned")
+        };
+        assert_eq!(ow_attr::eval::class_path(&x.f.w.vm.space, made.controller), "Engine.PlayerController");
+        assert_eq!(field(&x.f, player, "bSentSplitJoin"), Value::Bool(false), "bSentSplitJoin cleared");
+        // Valid PendingLevelPlayerControllerClassName spawns that class and overwrites LocalPlayer.Actor.
+        actors::set_field(&mut x.f.w.vm.space, ge, "PendingLevelPlayerControllerClassName", Value::Str("Engine.PlayerController".into())).unwrap();
+        let PlayActorOutcome::Spawned(made2) = spawn_play_actor(&mut x.f.w, player, &input(&players)).unwrap() else {
+            panic!("expected second client Spawned")
+        };
+        assert_ne!(made2.controller, made.controller);
+        assert_eq!(field(&x.f, player, "Actor"), Value::Object(Some(made2.controller)), "LocalPlayer.Actor overwritten");
+    });
 }
 
 /// A game info whose class defines no `Login`: a plain data error (not a `NotYet`), unmarked, nothing written.
