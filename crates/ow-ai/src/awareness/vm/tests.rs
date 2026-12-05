@@ -1004,3 +1004,67 @@ fn settings_aidef_fallback_is_off_only_and_refuses_slotless_without_loading() {
         }
     }
 }
+
+/// PR #909 r3 MED: in Off `mind_attacked_by`, if a reflected `Last*` write fails `Heap::check_write_in` (e.g.
+/// `LastHurtTime` declared as `Int`, rejecting the float), neither cached awareness (`Minds`) nor earlier reflected
+/// fields (`LastAttackedTime`, `CurrentTarget`, etc.) may be mutated.
+#[test]
+fn off_mind_attacked_by_preflights_last_writes_before_publishing_cache() {
+    let mut e = env(ParityMode::Off);
+    let world_cls = class(&mut e.vm, "Toy.WorldInfoR3", e.object, &[]);
+    let world_obj = make(&mut e.vm, world_cls, "WorldInfoR3_0");
+    let mind_base = e.vm.space.heap.get(e.mind).unwrap().class;
+    let mind_cls = class(
+        &mut e.vm,
+        "Toy.WillowMindWithWorldR3",
+        mind_base,
+        &[("WorldInfo", PropKind::Object { class: world_cls })],
+    );
+    let comp_base = e.vm.space.heap.get(e.component).unwrap().class;
+    let bad_comp_cls = class(
+        &mut e.vm,
+        "Toy.WillowAICompIntLastHurt",
+        comp_base,
+        &[("LastHurtTime", PropKind::Int)],
+    );
+    let mind = make(&mut e.vm, mind_cls, "MindR3_0");
+    let bad_comp = make(&mut e.vm, bad_comp_cls, "BadCompR3_0");
+    set(&mut e.vm, bad_comp, "AIDef", Value::Object(Some(e.aidef))).unwrap();
+    set(&mut e.vm, bad_comp, "TargetingDef", Value::Object(Some(e.targeting))).unwrap();
+    set(&mut e.vm, bad_comp, "UpdateRate", Value::Float(0.25)).unwrap();
+    set(&mut e.vm, bad_comp, "LastAttackedTime", Value::Float(1.5)).unwrap();
+    set(&mut e.vm, mind, "WorldInfo", Value::Object(Some(world_obj))).unwrap();
+    set(&mut e.vm, mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+    set(&mut e.vm, mind, "MyWillowPawn", Value::Object(Some(e.ai))).unwrap();
+    set(&mut e.vm, mind, "AIComponent", Value::Object(Some(bad_comp))).unwrap();
+    set(&mut e.vm, mind, "SightViewCone", Value::Float(0.5)).unwrap();
+    set(&mut e.vm, mind, "MinAggroTimeToConsiderAwareOfTarget", Value::Float(2.0)).unwrap();
+
+    // Seed a cached awareness entry in Minds via tick_mind first so we verify an existing cache entry stays untouched.
+    let mut host = ToyHost {
+        exposure: DetMap::default(),
+        registry: Vec::new(),
+    };
+    e.vm.clock.advance(5.0);
+    tick_mind(&mut e.vm, &mut host, mind, e.globals).unwrap();
+    let cached_before = state(&e.vm, mind).expect("cached awareness before");
+    assert_eq!(cached_before.last_attacked_time, 0.0);
+    assert!(cached_before.records.is_empty());
+
+    e.vm.clock.advance(4.0);
+    host.exposure.insert(e.player, 1.0);
+    let writes_before = e.vm.space.heap.committed_writes();
+    let err = mind_attacked_by(&mut e.vm, &mut host, mind, e.globals, Some(e.player), true).unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "expected Heap write-check error, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), writes_before, "zero heap writes on rejected LastHurtTime");
+    assert_eq!(
+        get(&mut e.vm, bad_comp, "LastAttackedTime").unwrap(),
+        Some(Value::Float(1.5)),
+        "LastAttackedTime must remain unchanged"
+    );
+    let cached_after = state(&e.vm, mind).expect("cached awareness after");
+    assert_eq!(cached_after.last_attacked_time, cached_before.last_attacked_time);
+    assert_eq!(cached_after.last_hurt_time, cached_before.last_hurt_time);
+    assert_eq!(cached_after.last_attacker, cached_before.last_attacker);
+    assert_eq!(cached_after.records.len(), cached_before.records.len());
+}

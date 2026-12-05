@@ -572,6 +572,18 @@ fn is_class_no_load(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
     Ok(false)
 }
 
+/// Dry-runs an optional reflected write (`set` skips undeclared fields, so only a declared property is checked).
+fn check_opt_write(vm: &Vm, o: ObjRef, name: &str, v: &Value) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, o, PropAddr::scalar(prop), &[], v)?;
+    Ok(())
+}
+
 /// `WillowMind.NotifyAttackedBy(Attacker, bDamaged)` on `mind` at the VM's world time ([`threat::mind_attacked_by`]);
 /// the three `Last*` fields are written on the component when it declares them.
 pub fn mind_attacked_by(
@@ -619,8 +631,23 @@ pub fn mind_attacked_by(
     let now = vm.clock.time_seconds();
     threat::mind_attacked_by(&mut c, &mut VmSenses { vm: &mut *vm, host }, now, attacker, damaged)?;
     let (attacked, hurt, last) = (c.last_attacked_time, c.last_hurt_time, c.last_attacker);
-    put(vm, mind, c, &[])?;
+    // Preflight all reflected writes (`put` + `Last*`) via `Heap::check_write_in` BEFORE publishing the working copy
+    // into `Minds` or committing any heap write, so a rejected destination slot leaves cache and heap untouched.
     let component = object(vm, mind, "AIComponent")?.ok_or_else(|| missing(vm, mind, "AIComponent"))?;
+    check_opt_write(vm, component, "CurrentTarget", &Value::Object(c.current))?;
+    check_opt_write(vm, component, "LastStateUpdateTime", &Value::Float(c.last_state_update))?;
+    check_opt_write(vm, component, "LastTargetUpdateTime", &Value::Float(c.last_target_update))?;
+    check_opt_write(vm, mind, "bProvoked", &Value::Bool(c.provoked))?;
+    if let Some(mut v) = get(vm, mind, "ProvokedLocation")? {
+        for (axis, x) in ["X", "Y", "Z"].iter().zip(c.provoked_location) {
+            set_field(vm, &mut v, axis, Value::Float(x));
+        }
+        check_opt_write(vm, mind, "ProvokedLocation", &v)?;
+    }
+    check_opt_write(vm, component, "LastAttackedTime", &Value::Float(attacked))?;
+    check_opt_write(vm, component, "LastHurtTime", &Value::Float(hurt))?;
+    check_opt_write(vm, component, "LastAttacker", &Value::Object(last))?;
+    put(vm, mind, c, &[])?;
     set(vm, component, "LastAttackedTime", Value::Float(attacked))?;
     set(vm, component, "LastHurtTime", Value::Float(hurt))?;
     set(vm, component, "LastAttacker", Value::Object(last))?;
