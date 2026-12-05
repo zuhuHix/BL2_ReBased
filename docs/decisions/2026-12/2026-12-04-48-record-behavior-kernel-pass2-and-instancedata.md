@@ -3,7 +3,7 @@
 AI-assisted (Antigravity / Gemini 4 Neon). Lane ANALYST-BEHAVIOR-KERNEL-PASS2-AND-INSTANCEDATA, analyst only. Docs
 only: no code, no dependency, and no bounds check changed.
 
-- **Why:** Three modules in `crates/ow-behavior/src/kernel/` still contained `NotYet::NotRead` refusals for unread
+- **Why:** Three modules in `crates/ow-behavior/src/kernel/` still contained `NotRead` refusals for unread
   native rules left open by earlier records (`NATIVE_BEHAVIOR_KERNEL_PASS2.md`, `NATIVE_RUN_BEHAVIORS.md`,
   `NATIVE_BEHAVIOR_CONTEXT.md`, and `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md`): `pass2.rs` (14 `not_read` sites),
   `run.rs` (`NextExecutionDelayTime`, `Engine.IInstanceData`, `StaticGetAllBehaviorContexts` non-empty `Contexts`,
@@ -45,7 +45,7 @@ only: no code, no dependency, and no bounds check changed.
       (base `SequenceEvent` no-op, `WillowSeqEvent_CustomEvent` activates on matching `EventName`), rather than
       advancing due kernel threads.
   - **Pawn providers (`pawn_providers.rs`):** recorded `WillowAIPawn.InitializeBehaviorProviders` (`Role ==
-    ROLE_Authority && Controller == None` early return, `WillowPawn` part, then `AIClass` and `AIClass.AIDef`
+    ROLE_Authority` and `Controller == None` early return, `WillowPawn` part, then `AIClass` and `AIClass.AIDef`
     providers even when `ConsumerHandle.PID != -1`; both native subclasses inherit unchanged); duplicate provider
     registration on one consumer is idempotent (consumes a deferred registration if pending, else no-op); recorded
     `ProcessReplicatedBehaviorConsumerState` deterministic bit-index (`0..31` / `32`) apply step and suspension toggle;

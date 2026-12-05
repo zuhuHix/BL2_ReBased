@@ -7,7 +7,7 @@ note.** Docs only: zero production code edits; `ParityMode::Reference` unchanged
 struct widths, alignments, vtable indices, cross-reference counts, or listing structure. **Every rule here is
 UNVERIFIED in the running game.**
 
-**Why.** Three modules in `crates/ow-behavior/src/kernel/` still hold `NotYet::NotRead` stops for unread native rules
+**Why.** Three modules in `crates/ow-behavior/src/kernel/` still hold `NotRead` stops for unread native rules
 left open by earlier notes (`NATIVE_BEHAVIOR_KERNEL_PASS2.md`, `NATIVE_RUN_BEHAVIORS.md`, `NATIVE_BEHAVIOR_CONTEXT.md`,
 and `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md`):
 
@@ -215,15 +215,15 @@ All three hooks on `BehaviorSequenceEnableByMission` run only on non-client net 
 none of the three `bCreateWaypoint` hooks can ever veto sequence enable/disable or change mission/objective state.
 In headless `ParityMode::Off`, skipping `MissionObjectiveWaypointComponent` creation, registration, and destruction
 in `BeforeEnable` / `BeforeDisable` / `AlreadyEnabled` is approved when presentation stand-ins are enabled, logging
-each skipped waypoint hook as a presentation stand-in under `2026-12-04-05` (and returning `NotYet::LayerAbsent`
-when presentation stand-ins are disabled). This unblocks sequences with `bCreateWaypoint == true` (such as the Fire
-target dummy's `FireDamage`, `AmpDamage`, and `Slagged` sequences) without constructing HUD waypoint components.
+each skipped waypoint hook as a presentation stand-in under `2026-12-04-05` (and returning `LayerAbsent` when
+presentation stand-ins are disabled). This unblocks sequences with `bCreateWaypoint == true` (such as the Fire target
+dummy's `FireDamage`, `AmpDamage`, and `Slagged` sequences) without constructing HUD waypoint components.
 
 ### 2.6 `WorldInfo == None`, running providers, and complete `pass2.rs` disposition
 
 - **`WorldInfo == None` (`pass2.rs:276`):** in the native binary, `BehaviorSequenceEnableByMission`'s `Link` reads the
   net mode from the global world's persistent level (`GWorld`'s level `WorldInfo.NetMode`), and `AfterLink` fetches
-  `WorldInfo` from `GWorld->GetWorldInfo()` (not from `consumer.WorldInfo`). When `GWorld` or its `WorldInfo` is
+  `WorldInfo` from `GWorld`'s `GetWorldInfo()` (not from `consumer.WorldInfo`). When `GWorld` or its `WorldInfo` is
   null, `AfterLink` does nothing (no tracker -> condition is linked, never registered, sequence remains as pass 1 left
   it). In the port, if `consumer.WorldInfo` is `None`, the implementer should check a VM/world-level `WorldInfo` if
   available; if no `WorldInfo` exists at all, treat as "no tracker" (after confirming non-client or keeping `NotRead`
@@ -358,24 +358,18 @@ This settles `run.rs:565` and corrects a bug in `NATIVE_BEHAVIOR_CONTEXT.md` and
 This closes and corrects `NATIVE_RUN_BEHAVIORS.md` open question 3 and removes `run.rs:146`:
 
 - **Exact package:** `GearboxFramework.GearboxAnimDefinition` (not `Engine`).
-- **Exact behavior of `OnStart` and `OnServerStart`** (each takes `BehaviorConsumerHandle ConsumerHandle`):
-  1. Fetches the anim definition's `BehaviorProviderDefinition` through its `IBehaviorProvider` getter (returns its
-     `BehaviorProviderDefinition` property).
-  2. Checks that the behavior kernel exists, the provider is non-None, and `ConsumerHandle` names a live consumer
-     process. If any check fails, does nothing.
-  3. **Step 1 — behavior event activation:** activates the behavior event named `OnStart` (or `OnServerStart`) with
-     link id `-1`, no instigator, no other participant, and empty event data on that consumer **for that provider
-     only** (the exact same kernel event-activation path used by `AIClassDefinition.OnSpawned`,
-     `ActionSkill.OnTimerEvent`, and `BehaviorKernel.ActivateBehaviorEventFromScript`).
-  4. **Step 2 — consumer actor `GeneratedEvents` notification (corrects `NATIVE_RUN_BEHAVIORS.md`):** resolves the
-     consumer object as an `Engine.Actor`; if it is an actor and `Actor.GeneratedEvents` (`array<SequenceEvent>`) is
-     non-empty, walks each non-None `SequenceEvent` in index order and invokes its C++ behavior-event virtual with
-     `(actor, eventName, linkId = -1)`.
-     - On base `Engine.SequenceEvent` (and subclasses that do not override it, such as `SeqEvent_PopulatedActor`),
-       this virtual is an **empty no-op**.
-     - On `WillowGame.WillowSeqEvent_CustomEvent`, if `EventName == eventName` (exact name match), it activates the
-       Kismet sequence event (`CheckActivate(actor, None, false, ...)`).
-     - Note: this step does **not** advance due behavior-kernel threads.
+- **Exact behavior of `OnStart` and `OnServerStart`** (each taking `BehaviorConsumerHandle ConsumerHandle`): queries
+  the anim definition's `BehaviorProviderDefinition` through its `IBehaviorProvider` getter and returns immediately
+  when the behavior kernel is absent, the provider is `None`, or `ConsumerHandle` does not name a live consumer
+  process. Otherwise it first activates the behavior event named `OnStart` (or `OnServerStart`) with link id `-1`, no
+  instigator, no other participant, and empty event data on that consumer **for that provider only** (the exact same
+  kernel event-activation path used by `AIClassDefinition.OnSpawned`, `ActionSkill.OnTimerEvent`, and
+  `BehaviorKernel.ActivateBehaviorEventFromScript`). It then resolves the consumer as an `Engine.Actor` and, when
+  `Actor.GeneratedEvents` (`array<SequenceEvent>`) is non-empty, walks each non-`None` `SequenceEvent` in index order
+  and invokes its C++ behavior-event virtual with `(actor, eventName, linkId = -1)` (an empty no-op on base
+  `Engine.SequenceEvent` and non-overriding subclasses such as `SeqEvent_PopulatedActor`, and activating Kismet via
+  `CheckActivate(actor, None, false, ...)` on `WillowGame.WillowSeqEvent_CustomEvent` when `EventName == eventName`).
+  This step does **not** advance due behavior-kernel threads (correcting `NATIVE_RUN_BEHAVIORS.md`).
 
 ### 3.5 `SpecialMoveComponent.CanPlayBehaviorData` `PlayLocal` (UNVERIFIED)
 
@@ -401,8 +395,8 @@ This closes `run.rs:690`, `:704`, `:721` and corrects `NATIVE_RUN_BEHAVIORS.md` 
     or standalone worlds!)
   - On `Engine.PlayerController` (including `WillowPlayerController`), `IsLocalPlayerController()` returns **true iff
     `Player != None` and `Player` is an `Engine.LocalPlayer`** (pure read-only check, zero side effects).
-- `CanPlayBehaviorData` returns true iff `(PlayServer && !client)` or `(PlayClient && client)` or
-  `(PlayLocal && local_player)`.
+- `CanPlayBehaviorData` returns true iff `PlayServer` is true while not on a client, or `PlayClient` is true on a
+  client, or `PlayLocal` is true while `local_player` is true.
 - Side check on `SpecialMoveComponent.RunBehaviors(SMBehaviors)`: the native loop re-reads `SMBehaviors.Length` on
   each iteration (though the passed-in array parameter is a value copy from the caller unless mutated via alias), calls
   `CanPlayBehaviorData` per entry, and passes `SMI.GetActor()` as `SelfObject` with None/empty remaining arguments to
@@ -430,19 +424,16 @@ This settles `pawn_providers.rs:284` (`AI_PAWN`) and refines `NATIVE_BEHAVIOR_PO
   which dispatches through the pawn's C++ virtual.
 - `WillowPlayerPawn` inherits `WillowPawn`'s virtual unchanged; both native subclasses of `WillowAIPawn` inherit
   `WillowAIPawn`'s virtual unchanged.
-- **`WillowAIPawn`'s exact body:**
-  1. **Authority-without-controller gate:** if `Actor.Role == ROLE_Authority` **and** `Pawn.Controller == None`,
-     returns immediately without doing anything (not even registering the consumer or setting `ConsumerHandle`).
-     Otherwise (`Role != ROLE_Authority` **or** `Controller != None`), continues.
-  2. Calls `WillowPawn.InitializeBehaviorProviders()` (which registers the consumer, registers the `BodyClass` /
-     `InstanceDataState` providers, and applies `ReplicatedBehaviorConsumerState` if `bNeedToApplyThisState` is set —
-     only when `ConsumerHandle.PID == -1`).
-  3. **Unconditionally after step 2** (even if `ConsumerHandle.PID` was already non-`-1` before step 2!), if
-     `WillowAIPawn.AIClass` is non-None:
-     - Hands `AIClass.BehaviorProviderDefinition` (declared on `WillowCharacterClassDefinition`) to
-       `IntializeBehaviorProviderForConsumer(ConsumerHandle, ...)`.
-     - If `AIClass.AIDef` is non-None, hands `AIClass.AIDef.BehaviorProviderDefinition` (declared on
-       `GearboxFramework.AIDefinition`) to `IntializeBehaviorProviderForConsumer(ConsumerHandle, ...)`.
+- **`WillowAIPawn`'s exact body:** First checks the authority-without-controller gate: when `Actor.Role ==
+  ROLE_Authority` and `Pawn.Controller` is `None`, it returns immediately without doing anything (not even registering
+  the consumer or setting `ConsumerHandle`). Otherwise (`Role != ROLE_Authority` or `Controller` non-`None`), it calls
+  `WillowPawn.InitializeBehaviorProviders()` (which registers the consumer, registers the `BodyClass` /
+  `InstanceDataState` providers, and applies `ReplicatedBehaviorConsumerState` if `bNeedToApplyThisState` is set —
+  only when `ConsumerHandle.PID == -1`). Then, unconditionally (even if `ConsumerHandle.PID` was already non-`-1`
+  beforehand), whenever `WillowAIPawn.AIClass` is non-`None`, it hands `AIClass.BehaviorProviderDefinition` (declared
+  on `WillowCharacterClassDefinition`) and — if `AIClass.AIDef` is non-`None` —
+  `AIClass.AIDef.BehaviorProviderDefinition` (declared on `GearboxFramework.AIDefinition`) to
+  `IntializeBehaviorProviderForConsumer(ConsumerHandle, ...)`.
 
 ### 4.2 Duplicate provider registration and deferred branch in `IntializeBehaviorProviderForConsumer` (UNVERIFIED)
 
@@ -517,14 +508,17 @@ now directly confirmed from native code:
 | `pawn_providers.rs` site | Native / port cause | Disposition after this note |
 |---|---|---|
 | `:104` (`RECEIVER_NOT_LOADED`, `NOT_LOADED`) | Unloaded receiver or referenced definition | **Keep** (port write-free preflight boundary: a store load is a write) |
-| `:284` (`AI_PAWN`) | `WillowAIPawn.InitializeBehaviorProviders` | **Settled (§4.1):** implement `Role == ROLE_Authority && Controller == None` gate, `WillowPawn` part, then `AIClass` and `AIClass.AIDef` providers |
+| `:284` (`AI_PAWN`) | `WillowAIPawn.InitializeBehaviorProviders` | **Settled (§4.1):** implement `Role == ROLE_Authority` and `Controller == None` gate, `WillowPawn` part, then `AIClass` and `AIClass.AIDef` providers |
 | `:324` (`provider_twice`) | Repeat provider on one consumer | **Removed (§4.2):** repeat registration on one consumer is idempotent (no-op when no deferred registration is pending) |
 | `:337` (`APPLY_REPLICATED`) | `ReplicatedBehaviorConsumerState.bNeedToApplyThisState` | **Settled (§4.3):** implement deterministic bit-index tracking (`0..31` until `BeginNondeterministicProviderRegistration`, else `32`) and `ProcessReplicatedBehaviorConsumerState` apply step |
 
 ## 5. Strict `ParityMode::Off` implementer contracts
 
 Every rule below applies to `ParityMode::Off` only (`ParityMode::Reference` unchanged). All rules remain `UNVERIFIED`
-in the running game until live checks confirm them.
+in the running game until live checks confirm them. All preflight checks are write-free and load-free, checking
+residency only on dereferenced objects (never pre-loading unreachable branches); any refusal raised after an earlier
+provider registration, sequence toggle, or script callback (`GetObjectiveBit`, `GetInstanceData`,
+`OnBehaviorSequenceEnabled`/`Disabled`, `ApplyBehavior`) has already mutated state must carry `after_partial_writes`.
 
 ### 5.1 Pass 2 (`ow-behavior` `kernel::natives::pass2` + `ow-mission` `MissionConditions`)
 
@@ -533,8 +527,8 @@ in the running game until live checks confirm them.
      `WillowGame.BehaviorSequenceEnableByMission`, and
      `GearboxFramework.BehaviorSequenceEnableByMultipleConditions` (checking `EnableConditions` array and `Operator`
      enum with `EMCL_OR` / `EMCL_AND` resolved by enum name, never hardcoded constants).
-   - Keep `NotYet::NotRead` only for any unrecognized condition subclass, and keep load-free preflight `NotYet::NotRead`
-     for any unloaded condition, child condition, tracker, mission, or objective.
+   - Keep `NotRead` only for any unrecognized condition subclass, and keep load-free preflight `NotRead` for any
+     unloaded condition, child condition, tracker, mission, or objective.
    - Check `BeforeEnable` / `BeforeDisable` / `AlreadyEnabled` hooks on the **sequence's** top-level
      `CustomEnableCondition` inside the shared enable/disable kernel routines (so `MultipleConditions` vetoes work on
      initial pass 2, later mission notifications, script `ChangeBehaviorSequenceActivationStatus`, and replicated
@@ -546,12 +540,12 @@ in the running game until live checks confirm them.
      (reaction skips the record; `Evaluate` returns false). When a consumer implements `IMissionObjective`, dispatch
      `GetObjectiveBit()` (or for write-free preflight, validate that `GetObjectiveBit` is loaded and on the read-only
      stock `WillowInteractiveObject` / `WillowUsableItem` body returning `ObjectiveBit`, or execute during commit with
-     partial-writes marking on refusal).
+     `after_partial_writes` marking on refusal).
 3. **Waypoints (`bCreateWaypoint`, approved Hub Ruling R1, decision `2026-12-04-48`):**
    - When `bCreateWaypoint` is true and presentation stand-ins are enabled in headless `Off`, skip
      `MissionObjectiveWaypointComponent` creation, registration, and destruction, and log each skipped hook as a
-     presentation stand-in (`2026-12-04-05`). When presentation stand-ins are disabled, return `NotYet::LayerAbsent`
-     ("HUD waypoint components").
+     presentation stand-in (`2026-12-04-05`). When presentation stand-ins are disabled, return `LayerAbsent` ("HUD
+     waypoint components").
 4. **Re-entrant running provider (`linked_states`) and `WorldInfo == None`:**
    - Keep per-sequence activation flags on `Process` outside the lent-out execution handle so `linked_states` and
      enable/disable never fail because a provider is running.
@@ -588,9 +582,8 @@ in the running game until live checks confirm them.
      `GearboxFramework.GearboxAnimDefinition.OnServerStart` (drop the non-existent `Engine` aliases).
    - Preflight: check receiver's `BehaviorProviderDefinition`, kernel presence, live consumer process, and consumer's
      `Actor.GeneratedEvents` (if non-empty and any non-None entry is a `WillowSeqEvent_CustomEvent` whose `EventName`
-     matches `OnStart` / `OnServerStart`, return `NotYet::LayerAbsent` for Kismet sequence-event activation; if any
-     entry is an unread custom `SequenceEvent` subclass not known to inherit base `SequenceEvent`'s no-op, return
-     `NotYet::NotRead`).
+     matches `OnStart` / `OnServerStart`, return `LayerAbsent` for Kismet sequence-event activation; if any entry is an
+     unread custom `SequenceEvent` subclass not known to inherit base `SequenceEvent`'s no-op, return `NotRead`).
    - Commit: activate `OnStart` / `OnServerStart` (link id `-1`, no payload) on the definition's
      `BehaviorProviderDefinition` for that consumer.
 5. **`SpecialMoveComponent.CanPlayBehaviorData` `PlayLocal`:**
@@ -606,7 +599,7 @@ in the running game until live checks confirm them.
 1. **`WillowAIPawn.InitializeBehaviorProviders`:**
    - Remove the `AI_PAWN` refusal. When the receiver is a `WillowAIPawn` (or subclass):
      - Preflight `Role` (enum-resolved `ROLE_Authority`) and `Controller` on the pawn; if `Role == ROLE_Authority` and
-       `Controller == None`, return `Value::None` with zero writes.
+       `Controller == None`, return with zero writes.
      - Otherwise preflight the `WillowPawn` part (only if `ConsumerHandle.PID == -1`) **plus** `AIClass`
        (`BehaviorProviderDefinition`) and `AIClass.AIDef` (`BehaviorProviderDefinition`), respecting resident checks
        and pass-2 preflight for all non-empty providers.
@@ -646,12 +639,12 @@ in the running game until live checks confirm them.
 3. **Waypoint condition (`bCreateWaypoint`):**
    - Under Hub Ruling R1 (presentation stand-ins enabled): enabling and disabling a `bCreateWaypoint` sequence succeeds,
      toggles sequence activation, fires enabled/disabled events, and logs the skipped waypoint hook.
-   - With presentation stand-ins disabled: returns `NotYet::LayerAbsent`.
+   - With presentation stand-ins disabled: returns `LayerAbsent`.
 4. **Re-entrant running provider:** triggering pass 2 or a mission status change while a provider on the same consumer
    is executing updates the sequence's enabled bit cleanly without a borrow/`NotRead` failure.
 5. **`BehaviorBase.RunBehaviors` with `NextExecutionDelayTime`:**
    - First behavior writes `NextExecutionDelayTime = 2.5`; second behavior in the same list reads `2.5` from
-     `KernelInfo`; `RunBehaviors` completes with `Ok` and schedules no wait.
+     `KernelInfo`; `RunBehaviors` succeeds and schedules no wait.
 6. **`StaticGetAllBehaviorContexts` parameter order & append:**
    - Calling with cooked order `(DebugCaller, out Contexts, ContextData, Self, Instigator, Other, EventData)` where
      `Contexts` starts with `[PreExisting]` appends the resolved context(s) to yield `[PreExisting, Resolved]` and
@@ -681,8 +674,12 @@ in the running game until live checks confirm them.
     - Calling a second time (or `DefaultHitRegion` present in `HitRegionList`): idempotent, no `provider_twice` error.
 11. **`ReplicatedBehaviorConsumerState` (`bNeedToApplyThisState`):**
     - Two deterministic sequences (bits 0 and 1) and one post-`BeginNondeterministicProviderRegistration` sequence:
-      applying `BehaviorSequenceEnabledFlags = 0b10` disables bit 0, enables bit 1, leaves the non-deterministic
-      sequence untouched, transitions `bIsProcessSuspended` when set, and clears `bNeedToApplyThisState` to false.
+      applying `BehaviorSequenceEnabledFlags = 2` (bit 1 set, bit 0 clear) disables bit 0, enables bit 1, leaves the
+      non-deterministic sequence untouched, transitions `bIsProcessSuspended` when set, and clears
+      `bNeedToApplyThisState` to false.
+12. **Partial-write discipline:** a refusal raised inside `ProcessReplicatedBehaviorConsumerState` or
+    `WillowAIPawn.InitializeBehaviorProviders` after an earlier sequence toggle or provider registration has already
+    mutated kernel/heap state carries `after_partial_writes`.
 
 ## 7. Live checks that would confirm these rules (`bl-sdk`, the RTSE way; none run, no session granted)
 
