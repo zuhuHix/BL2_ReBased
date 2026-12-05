@@ -60,6 +60,20 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-DESTROY-REENTRANT (2026-12-05, pc-hummer, docs only, on docs/native-actor-destroy-reentrant from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ACTOR_DESTROY_REENTRANT.md resolves the analyst evidence gap for
+re-entrant `Actor.Destroy` (`crates/ow-world/src/actors.rs:1459`, `"Destroy of an actor whose destroy routine is
+running"`), the final `NotRead` hit by Link 14 (`bleed_out_respawn`, `bleed:50`): `WillowPawn.DestroyInjuredInteraction`
+destroys `InjuredInteractionProxy` (`PawnInteractionProxy`), whose `SetBase(None)` unbase dispatches
+`InteractionProxy.BaseChange` (`Base == None` -> re-entrant `Destroy()`). Read behavior: neither `AActor::execDestroy`
+nor `UWorld::DestroyActor` tests `bPendingDelete`; the inner destroy runs to completion and sets `bDeleteMe = true`, and
+the outer destroy re-checks `bDeleteMe` (returning `true` immediately) after `EndState`, after receiver `Base` unbasing,
+after emptying `Attached` (before `Touching`/`SetOwner`/finalization), after each reciprocal `EndTouch`, and after
+`SetOwner(None)` — and does not re-check `bDeleteMe` immediately after `Destroyed()` or `PostScriptDestroyed()`. Adds a
+bounded per-actor nesting cap returning `VmError::Script` against infinite script recursion; zero Hub rulings needed. No
+code changed, so no measured number moved. UNVERIFIED in game. Placeholder decision
+`2026-12-05-NNN-native-actor-destroy-reentrant.md`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
