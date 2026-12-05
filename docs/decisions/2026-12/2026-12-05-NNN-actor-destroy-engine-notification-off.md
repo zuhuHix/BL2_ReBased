@@ -31,9 +31,14 @@ and updated controller-destroy tests in `crates/ow-world/src/world/tests.rs`) in
      visual/UI manager cleanups; when disabled, they refuse write-free before `bPendingDelete` with typed `NotPorted`
      (`EFFECTS_COORDINATOR_NOT_PORTED` / `GFX_MANAGER_NOT_PORTED`);
    - `ThePopulationMaster` (`OpportunityList` and, on `WillowPopulationMaster`, both `VehicleSpawnStationSlots`
-     entries' `PooledVehicles`) and `TheTargetableList.FullTargetableList` (gated load-free on `Engine.ITargetable`):
-     always refuse write-free with typed `NotRead` (`POPULATION_MASTER_NOT_READ` / `TARGETABLE_LIST_NOT_READ`) when
-     non-empty on matching actors, regardless of `HeadlessDestroyPresentation`.
+     entries' `PooledVehicles`) and `TheTargetableList` (requiring BOTH `FullTargetableList` empty AND
+     `TargetableAllegianceMap` zero/empty, gated load-free on `Engine.ITargetable`): always refuse write-free with
+     typed `NotRead` (`POPULATION_MASTER_NOT_READ` / `TARGETABLE_LIST_NOT_READ`) when non-empty on matching actors,
+     regardless of `HeadlessDestroyPresentation`.
+   - **Post-`Destroyed()` live re-check:** `destroy_preflight` runs load-free and write-free before `bPendingDelete`
+     (emitting zero R1 log lines), and `world_drop` re-checks the live state of all four `WillowGlobals` managers and
+     `MyRuleEngine` right after `Destroyed()` returns (emitting R1 logs only at commit time, and marking any refusal
+     triggered by a `Destroyed()` callback activating a manager or rule engine with `PARTIAL_WRITES`).
 2. **`GearboxMind` destroy tail (`AGearboxMind::PostScriptDestroyed`):**
    - Remove `LOOKUPS_NOT_READ` unconditionally (the discarded `GetGearboxEngineGlobals()` / `TheAIFactory` lookup is an
      exact dead-code no-op);
@@ -54,13 +59,15 @@ and updated controller-destroy tests in `crates/ow-world/src/world/tests.rs`) in
 
 - **Verified in the running game:** nothing yet; every rule remains `UNVERIFIED` until confirmed via the bl-sdk checks
   in section 7 of `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`.
-- **Automated tests (synthetic fixtures only):** 7 new tests in
+- **Automated tests (synthetic fixtures only):** 9 new tests in
   `crates/ow-world/src/actors/destroy_notification_tests.rs` plus updated controller-destroy tests in
   `crates/ow-world/src/world/tests.rs` (covering absent/None/empty globals across all L3/L5 actor classes, R1
   `TheEffectsCoordinator` and `TheGFxManager` opt-in/refusal, always-`NotRead` `ThePopulationMaster` including
-  `VehicleSpawnStationSlots` and `TheTargetableList`, all `MyRuleEngine` idle/active branches, `PlayerController`
-  clears, unloaded stand-ins, corrupt declarations, package-backed load-free interface checks with zero class-code
-  loads, and `ParityMode::Reference` invariance).
+  `VehicleSpawnStationSlots` and `TheTargetableList` including map-only `TargetableAllegianceMap` under both headless
+  settings, post-`Destroyed()` callback live re-checks with `PARTIAL_WRITES` and commit-only R1 logging, all
+  `MyRuleEngine` idle/active branches including all-`None` `RunningRules`, `PlayerController` clears, unloaded
+  stand-ins, corrupt declarations, package-backed load-free interface checks with zero class-code loads, and
+  `ParityMode::Reference` invariance).
 - **Left out of scope:** non-empty `ThePopulationMaster` / `TheTargetableList` runtime cleanup, active `RuleEngine`
   rule stopping and `TheAIFactory` pool release, and wiring `HeadlessDestroyPresentation` from higher-level crates
   (not needed for current L3/L5 headless worlds where the four managers are absent/empty).

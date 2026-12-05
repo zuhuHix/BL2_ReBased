@@ -67,6 +67,7 @@ struct Fx {
     gfx_mgr_c: ClassId,
     targetable_list_c: ClassId,
     vehicle_slot_s: StructId,
+    multimap_s: StructId,
     world_info: ObjRef,
 }
 
@@ -223,11 +224,22 @@ impl Fx {
             Some(object_c),
             vec![("MoviePools", objs.clone(), 1)],
         );
+        let multimap_s = reg_struct(
+            &mut space,
+            "Core.Object.MultiMap_Mirror",
+            vec![
+                ("Elements", objs.clone()),
+                ("HashSize", PropKind::Int),
+            ],
+        );
         let targetable_list_c = reg_class(
             &mut space,
             "Engine.TargetableList",
             Some(object_c),
-            vec![("FullTargetableList", objs, 1)],
+            vec![
+                ("FullTargetableList", objs, 1),
+                ("TargetableAllegianceMap", PropKind::Struct(multimap_s), 1),
+            ],
         );
         let engine_globals_c = reg_class(
             &mut space,
@@ -285,6 +297,7 @@ impl Fx {
             gfx_mgr_c,
             targetable_list_c,
             vehicle_slot_s,
+            multimap_s,
             world_info,
         }
     }
@@ -703,6 +716,7 @@ fn package_backed_interface_check_is_load_free_when_interface_not_loaded() {
     }
     let tl_cls = t.class("TargetableList", object);
     toy_array_of(&mut t, tl_cls, "FullTargetableList", "Object", object);
+    toy_array_of(&mut t, tl_cls, "TargetableAllegianceMap", "Object", object);
     let wg_cls = t.class("GearboxEngineGlobals", object);
     t.prop("Object", wg_cls, "TheTargetableList", 0, tl_cls);
 
@@ -753,4 +767,199 @@ fn package_backed_interface_check_is_load_free_when_interface_not_loaded() {
     assert_eq!(vm.space.heap.committed_writes(), writes0, "0 writes allowed");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn targetable_allegiance_map_only_refuses_not_read_under_both_settings() {
+    for enable_headless in [false, true] {
+        let mut fx = Fx::new(ParityMode::Off);
+        if enable_headless {
+            enable_headless_destroy_presentation(&mut fx.vm).unwrap();
+        }
+        let (_wg, _ec, pm, _gfx, tl) = fx.install_globals();
+        let dummy = fx.item("Dummy_MapOnly");
+
+        // Also confirm ThePopulationMaster refuses NotRead under BOTH headless settings.
+        fx.set(pm, "OpportunityList", Value::array(vec![Value::Object(Some(dummy))]));
+        let pop_actor = fx.place_actor(fx.actor_c, "Actor_PopBoth");
+        let wp = fx.vm.space.heap.committed_writes();
+        assert!(matches!(
+            destroy(&mut fx.vm, pop_actor),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what == POPULATION_MASTER_NOT_READ
+        ));
+        assert_eq!(fx.vm.space.heap.committed_writes(), wp);
+        fx.set(pm, "OpportunityList", Value::array(vec![]));
+
+        // FullTargetableList is EMPTY, but TargetableAllegianceMap has a non-empty entry!
+        let mut map_val = fx
+            .vm
+            .space
+            .classes
+            .struct_layout(fx.multimap_s)
+            .unwrap()
+            .zero()
+            .as_struct()
+            .unwrap()
+            .clone();
+        map_val.fields[0] = Value::array(vec![Value::Object(Some(dummy))]);
+        map_val.fields[1] = Value::Int(1);
+        fx.set(tl, "TargetableAllegianceMap", Value::Struct(Rc::new(map_val)));
+
+        // Non-ITargetable (WillowMind) -> exact no-op, destroys cleanly.
+        let mind = fx.place_actor(fx.willow_mind_c, "Mind_MapOnly");
+        assert!(destroy(&mut fx.vm, mind).unwrap());
+        assert_eq!(fx.get(mind, "bDeleteMe"), Value::Bool(true));
+
+        // ITargetable (WillowAIPawn, WillowProjectile) -> ALWAYS NotRead with 0 writes!
+        for (cls, label) in [(fx.willow_ai_pawn_c, "AIPawn_MapOnly"), (fx.projectile_c, "Proj_MapOnly")] {
+            let a = fx.place_actor(cls, label);
+            let w0 = fx.vm.space.heap.committed_writes();
+            match destroy(&mut fx.vm, a).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, TARGETABLE_LIST_NOT_READ);
+                    assert!(!n.what.starts_with(PARTIAL_WRITES_PREFIX));
+                }
+                other => panic!("{label} (headless={enable_headless}): expected NotRead, got {other:?}"),
+            }
+            assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+            assert_eq!(fx.get(a, "bPendingDelete"), Value::Bool(false));
+        }
+    }
+}
+
+#[test]
+fn post_destroyed_callback_rechecks_live_managers_and_rule_engine_and_logs_only_at_commit() {
+    use ow_core::ObjectPath;
+    use ow_vm::api::FunctionDecl;
+
+    // 1. Preflight alone with HeadlessDestroyPresentation ON and non-empty Processes must emit ZERO log lines!
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        enable_headless_destroy_presentation(&mut fx.vm).unwrap();
+        let (_wg, ec, _pm, _gfx, _tl) = fx.install_globals();
+        let proc0 = fx.item("Proc_PreflightOnly");
+        fx.set(ec, "Processes", Value::array(vec![Value::Object(Some(proc0))]));
+        let actor = fx.place_actor(fx.actor_c, "Actor_PreflightOnly");
+        let log_before = fx.vm.log.len();
+        let actors = actors_of(&fx.vm).unwrap();
+        assert!(matches!(destroy_preflight(&fx.vm, &actors, actor).unwrap(), Preflight::Run(Some(_))));
+        assert_eq!(fx.vm.log.len(), log_before, "destroy_preflight must never emit R1 log lines");
+    }
+
+    // 2. Destroyed() callback activating an initially-empty PopulationMaster -> PARTIAL_WRITES + NotRead!
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        let (_wg, _ec, pm, _gfx, _tl) = fx.install_globals();
+        let dummy = fx.item("CallbackTracker");
+        let cb_actor_c = reg_class(&mut fx.vm.space, "Test.PopCallbackActor", Some(fx.actor_c), vec![]);
+        let decl = FunctionDecl::native(
+            ObjectPath::parse("Test.PopCallbackActor.Destroyed").unwrap(),
+            "PopCallbackActor.Destroyed()",
+        )
+        .with_owner(cb_actor_c);
+        let f_dest = fx.vm.declare_function(decl).unwrap();
+        fx.vm.declare_method(cb_actor_c, "Destroyed", None, f_dest).unwrap();
+        fx.vm
+            .register_native_for(
+                f_dest,
+                Rc::new(move |c| {
+                    set_field(&mut c.vm.space, pm, "OpportunityList", Value::array(vec![Value::Object(Some(dummy))]))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+
+        let a = fx.place_actor(cb_actor_c, "CB_Pop");
+        match destroy(&mut fx.vm, a).unwrap_err() {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert!(n.what.starts_with(PARTIAL_WRITES_PREFIX), "{n}");
+                assert!(n.what.ends_with(POPULATION_MASTER_NOT_READ), "{n}");
+            }
+            other => panic!("expected PARTIAL_WRITES + NotRead, got {other:?}"),
+        }
+        assert_eq!(fx.get(a, "bPendingDelete"), Value::Bool(true));
+        assert_eq!(fx.get(a, "bDeleteMe"), Value::Bool(false));
+    }
+
+    // 3. Destroyed() callback activating an initially-idle RuleEngine on the SAME RuleEngine object -> PARTIAL_WRITES + NotRead!
+    {
+        let mut fx = Fx::new(ParityMode::Off);
+        let rule = fx.item("MidDestroyRule");
+        let cb_mind_c = reg_class(&mut fx.vm.space, "Test.RuleCallbackMind", Some(fx.willow_mind_c), vec![]);
+        let mind = fx.place_actor(cb_mind_c, "CB_Mind");
+        let re = fx.vm.instantiate(fx.rule_engine_c, "CB_RE").unwrap();
+        fx.set(mind, "MyRuleEngine", Value::Object(Some(re)));
+        let decl = FunctionDecl::native(
+            ObjectPath::parse("Test.RuleCallbackMind.Destroyed").unwrap(),
+            "RuleCallbackMind.Destroyed()",
+        )
+        .with_owner(cb_mind_c);
+        let f_dest = fx.vm.declare_function(decl).unwrap();
+        fx.vm.declare_method(cb_mind_c, "Destroyed", None, f_dest).unwrap();
+        fx.vm
+            .register_native_for(
+                f_dest,
+                Rc::new(move |c| {
+                    set_field(&mut c.vm.space, re, "RunningRules", Value::array(vec![Value::Object(Some(rule))]))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+
+        match destroy(&mut fx.vm, mind).unwrap_err() {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert!(n.what.starts_with(PARTIAL_WRITES_PREFIX), "{n}");
+                assert!(n.what.ends_with(RULE_ENGINE_ACTIVE_NOT_READ), "{n}");
+            }
+            other => panic!("expected PARTIAL_WRITES + NotRead, got {other:?}"),
+        }
+        assert_eq!(fx.get(mind, "MyRuleEngine"), Value::Object(Some(re)));
+    }
+
+    // 4. Destroyed() callback populating TheEffectsCoordinator.Processes mid-destroy:
+    //    - with HeadlessDestroyPresentation OFF -> PARTIAL_WRITES + NotPorted!
+    //    - with HeadlessDestroyPresentation ON  -> succeeds and logs EFFECTS_COORDINATOR_HEADLESS_LINE at commit!
+    for enable_headless in [false, true] {
+        let mut fx = Fx::new(ParityMode::Off);
+        if enable_headless {
+            enable_headless_destroy_presentation(&mut fx.vm).unwrap();
+        }
+        let (_wg, ec, _pm, _gfx, _tl) = fx.install_globals();
+        let proc0 = fx.item("MidDestroyProc");
+        let cb_c = reg_class(&mut fx.vm.space, "Test.EffectsCallbackActor", Some(fx.actor_c), vec![]);
+        let decl = FunctionDecl::native(
+            ObjectPath::parse("Test.EffectsCallbackActor.Destroyed").unwrap(),
+            "EffectsCallbackActor.Destroyed()",
+        )
+        .with_owner(cb_c);
+        let f_dest = fx.vm.declare_function(decl).unwrap();
+        fx.vm.declare_method(cb_c, "Destroyed", None, f_dest).unwrap();
+        fx.vm
+            .register_native_for(
+                f_dest,
+                Rc::new(move |c| {
+                    set_field(&mut c.vm.space, ec, "Processes", Value::array(vec![Value::Object(Some(proc0))]))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+        let a = fx.place_actor(cb_c, "CB_EC");
+        if enable_headless {
+            assert!(destroy(&mut fx.vm, a).unwrap());
+            assert_eq!(fx.get(a, "bDeleteMe"), Value::Bool(true));
+            assert!(fx.vm.log.iter().any(|l| l == EFFECTS_COORDINATOR_HEADLESS_LINE));
+        } else {
+            match destroy(&mut fx.vm, a).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotPorted);
+                    assert!(n.what.starts_with(PARTIAL_WRITES_PREFIX), "{n}");
+                    assert!(n.what.ends_with(EFFECTS_COORDINATOR_NOT_PORTED), "{n}");
+                }
+                other => panic!("expected PARTIAL_WRITES + NotPorted, got {other:?}"),
+            }
+        }
+    }
 }

@@ -1615,16 +1615,12 @@ struct RuleEngineTeardown {
 /// The world-drop step of one destroy, checked before the destroy's first write.
 #[derive(Debug)]
 pub(crate) struct WorldDrop {
-    /// Headless presentation log actions from §1's `NotifyActorDestroyed` (Approved Hub Ruling R1).
-    notify: NotifyPlan,
     /// `PlayerController` pre-§1 clears (`CheatManager`, `PlayerInput`, `NavigationHandle`, when declared).
     pc_clears: Vec<PropId>,
     /// The list the actor leaves, and its holder.
     list: Option<(WorldList, ObjRef)>,
     /// A controller: whether it is the authority (its pool manager is destroyed then).
     authority: bool,
-    /// A `GearboxMind` with a non-None idle `MyRuleEngine`: teardown + clear `MyRuleEngine = None`.
-    rule_engine: Option<RuleEngineTeardown>,
     /// A `WillowMind`: whether its `InteractionProxy` is destroyed.
     proxy: bool,
 }
@@ -1927,6 +1923,51 @@ fn population_vehicle_slots_non_empty(space: &ObjectSpace, pm: ObjRef) -> Result
     Ok(false)
 }
 
+/// Checks `TargetableList.TargetableAllegianceMap` (cooked `Core.Object.MultiMap_Mirror` struct property, or an
+/// array in minimal synthetic fixtures): returns `Ok(true)` if the map holds any non-zero / non-empty state.
+fn targetable_allegiance_map_non_empty(space: &ObjectSpace, tl: ObjRef) -> Result<bool, VmError> {
+    let (p, decl) = strict_scalar_prop(space, tl, "TargetableAllegianceMap")?;
+    let val = space.read(tl, PropAddr::scalar(p))?;
+    match &decl.kind {
+        PropKind::Struct(sid) => {
+            match val {
+                Value::Struct(sv) if sv.ty == *sid => {}
+                other => {
+                    return Err(wrong_kind(
+                        space,
+                        tl,
+                        "TargetableAllegianceMap",
+                        "a matching MultiMap_Mirror struct",
+                        other,
+                    ));
+                }
+            }
+            let zero = space
+                .classes
+                .struct_layout(*sid)
+                .ok_or_else(|| {
+                    rule_error(
+                        "TargetableAllegianceMap",
+                        "TargetableAllegianceMap struct has no layout".to_string(),
+                    )
+                })?
+                .zero();
+            Ok(!ow_object::value::same_value(val, zero))
+        }
+        PropKind::Array(_) => match val {
+            Value::Array(items) => Ok(!items.is_empty()),
+            other => Err(wrong_kind(space, tl, "TargetableAllegianceMap", "an array", other)),
+        },
+        other => Err(rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap is declared as {other:?}, expected a struct or array",
+                ow_attr::eval::class_path(space, tl)
+            ),
+        )),
+    }
+}
+
 /// Uniform load-free, write-free preflight of `AActor::PostScriptDestroyed`'s `NotifyActorDestroyed` across
 /// `WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals`'s four nullable managers
 /// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §1.2 & Approved Hub Ruling R1; UNVERIFIED).
@@ -1982,12 +2023,14 @@ fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmErro
         }
     }
 
-    // Layer 4: GearboxEngineGlobals.TheTargetableList -> FullTargetableList (gated load-free on ITargetable).
-    // Gameplay manager: ALWAYS typed NotRead when non-empty on an ITargetable actor.
+    // Layer 4: GearboxEngineGlobals.TheTargetableList -> BOTH FullTargetableList AND TargetableAllegianceMap
+    // (gated load-free on ITargetable). Gameplay manager: ALWAYS typed NotRead when either is non-empty on an
+    // ITargetable actor.
     if let Some((_, Some(tl))) = opt_strict_object(space, globals, "TheTargetableList")? {
         ensure_resident_for_destroy(vm, tl, "Actor.Destroy: TheTargetableList")?;
         let (_, list) = strict_array(space, tl, "FullTargetableList")?;
-        if !list.is_empty() && actor_implements_interface_load_free(vm, actor, ITARGETABLE_IFACE)? {
+        let map_non_empty = targetable_allegiance_map_non_empty(space, tl)?;
+        if (!list.is_empty() || map_non_empty) && actor_implements_interface_load_free(vm, actor, ITARGETABLE_IFACE)? {
             return Err(NotYet::not_read(TARGETABLE_LIST_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
         }
     }
@@ -2090,16 +2133,16 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
         }
     }
 
-    // Uniform §1 engine notification across ALL actors (Actor, Pawn, Controller, L3/L5 subclasses).
-    let notify = plan_engine_notification(vm, actor)?;
+    // Uniform §1 engine notification across ALL actors (Actor, Pawn, Controller, L3/L5 subclasses);
+    // re-checked live in `world_drop` after `Destroyed()` so R1 logs emit only at commit time and any mid-destroy
+    // manager activation by a script callback is caught with `PARTIAL_WRITES`.
+    let _ = plan_engine_notification(vm, actor)?;
 
     let Some(list) = WorldList::of(space, actor)? else {
         return Ok(WorldDrop {
-            notify,
             pc_clears,
             list: None,
             authority: false,
-            rule_engine: None,
             proxy: false,
         });
     };
@@ -2118,11 +2161,9 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
         let (next_prop, _) = strict_object(space, actor, WorldList::Controllers.next())?;
         dry_run_write(space, actor, next_prop, &Value::Object(None))?;
 
-        let rule_engine = if class_named_in_chain(space, class, "GearboxMind") {
-            plan_rule_engine_teardown(vm, actor)?
-        } else {
-            None
-        };
+        if class_named_in_chain(space, class, "GearboxMind") {
+            let _ = plan_rule_engine_teardown(vm, actor)?;
+        }
 
         let proxy = if class_named_in_chain(space, class, "WillowMind") {
             let (_, proxy_opt) = strict_object(space, actor, "InteractionProxy")?;
@@ -2135,21 +2176,17 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
         };
 
         return Ok(WorldDrop {
-            notify,
             pc_clears,
             list: Some((WorldList::Controllers, holder)),
             authority,
-            rule_engine,
             proxy,
         });
     }
 
     Ok(WorldDrop {
-        notify,
         pc_clears,
         list: Some((list, list_ready(space, actors, actor, list)?)),
         authority: false,
-        rule_engine: None,
         proxy: false,
     })
 }
@@ -2169,21 +2206,24 @@ fn list_ready(space: &ObjectSpace, actors: &Rc<RefCell<Actors>>, actor: ObjRef, 
 /// The class's world-drop step, run right after `Destroyed()` (`NATIVE_ACTOR_DESTROY_CONTROLLER.md` §2 step 4 &
 /// `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1–3; UNVERIFIED), in order:
 /// - `PlayerController`: clears `CheatManager`, `PlayerInput`, `NavigationHandle` (when declared) to `None`;
-/// - uniform `Actor` engine notification: emits any staged R1 headless presentation diagnostic logs;
+/// - uniform `Actor` engine notification: re-checks live state of the 4 `WillowGlobals` managers after `Destroyed()`
+///   (so any manager activated mid-destroy refuses with `PARTIAL_WRITES`), and emits R1 headless presentation logs
+///   only at commit time;
 /// - `Controller`: destroys and clears `ResourcePoolManager` when set on authority, unlinks `ControllerList`, and
 ///   clears `NextController = None`;
-/// - `GearboxMind`: empties `RunningRules`/`RuleSetStack` (if non-empty) and clears `MyRuleEngine = None` when idle
-///   (dead `TheAIFactory` lookups are an exact no-op);
+/// - `GearboxMind`: re-checks live `MyRuleEngine` after `Destroyed()`; empties `RunningRules`/`RuleSetStack` (if
+///   non-empty) and clears `MyRuleEngine = None` when idle (dead `TheAIFactory` lookups are an exact no-op);
 /// - `WillowMind`: destroys `InteractionProxy` when set (field kept as is);
 /// - `Pawn`: unlinks `PawnList` (`NextPawn` left as is).
 pub(crate) fn world_drop(vm: &mut Vm, actor: ObjRef, drop: &WorldDrop) -> Result<(), VmError> {
     for &p in &drop.pc_clears {
         vm.space.write(actor, PropAddr::scalar(p), Value::Object(None))?;
     }
-    if drop.notify.log_effects_coordinator {
+    let live_notify = plan_engine_notification(vm, actor)?;
+    if live_notify.log_effects_coordinator {
         vm.log.push(EFFECTS_COORDINATOR_HEADLESS_LINE.to_string());
     }
-    if drop.notify.log_gfx_manager {
+    if live_notify.log_gfx_manager {
         vm.log.push(GFX_MANAGER_HEADLESS_LINE.to_string());
     }
     let Some((list, holder)) = drop.list else {
@@ -2198,31 +2238,16 @@ pub(crate) fn world_drop(vm: &mut Vm, actor: ObjRef, drop: &WorldDrop) -> Result
         }
         unlink(&mut vm.space, holder, list, actor)?;
         set_field(&mut vm.space, actor, list.next(), Value::Object(None))?;
-        if drop.rule_engine.is_some() || class_named_in_chain(&vm.space, vm.space.heap.get(actor)?.class, "GearboxMind") {
-            let current_re = object(&vm.space, actor, "MyRuleEngine")?;
-            let teardown = match (&drop.rule_engine, current_re) {
-                (Some(staged), Some(cur)) if staged.engine == cur => Some((
-                    staged.engine,
-                    staged.running_prop,
-                    staged.clear_running,
-                    staged.stack_prop,
-                    staged.clear_stack,
-                    staged.mind_prop,
-                )),
-                (_, None) => None,
-                (_, Some(_)) => plan_rule_engine_teardown(vm, actor)?.map(|s| {
-                    (s.engine, s.running_prop, s.clear_running, s.stack_prop, s.clear_stack, s.mind_prop)
-                }),
-            };
-            if let Some((engine, running_prop, clear_running, stack_prop, clear_stack, mind_prop)) = teardown {
-                if clear_running {
-                    vm.space.write(engine, PropAddr::scalar(running_prop), Value::array(Vec::new()))?;
-                }
-                if clear_stack {
-                    vm.space.write(engine, PropAddr::scalar(stack_prop), Value::array(Vec::new()))?;
-                }
-                vm.space.write(actor, PropAddr::scalar(mind_prop), Value::Object(None))?;
+        if class_named_in_chain(&vm.space, vm.space.heap.get(actor)?.class, "GearboxMind")
+            && let Some(teardown) = plan_rule_engine_teardown(vm, actor)?
+        {
+            if teardown.clear_running {
+                vm.space.write(teardown.engine, PropAddr::scalar(teardown.running_prop), Value::array(Vec::new()))?;
             }
+            if teardown.clear_stack {
+                vm.space.write(teardown.engine, PropAddr::scalar(teardown.stack_prop), Value::array(Vec::new()))?;
+            }
+            vm.space.write(actor, PropAddr::scalar(teardown.mind_prop), Value::Object(None))?;
         }
         if drop.proxy
             && let Some(proxy) = object(&vm.space, actor, "InteractionProxy")?
