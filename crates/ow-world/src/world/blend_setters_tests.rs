@@ -896,3 +896,24 @@ fn reference_binds_none_of_the_eight_blend_setter_keys() {
         assert!(!vm.has_native(key), "Reference must not bind {key}");
     }
 }
+
+#[test]
+fn read_as_rejects_static_array_property_write_free() {
+    let mut x = list_fx();
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut bad_prop = decl(&mut x.vm, "ActiveChildIndex", PropKind::Int);
+    bad_prop.array_dim = 2;
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.StaticBlendList", Some(obj_cls), vec![bad_prop])
+        .unwrap();
+    let obj = x.make(bad_cls, "BadList");
+    let before = x.vm.space.heap.committed_writes();
+    match read_as(&x.vm, obj, "ActiveChildIndex", ACTIVE) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("array_dim"), "{message}"),
+        other => panic!("expected VmError::Script for static-array ActiveChildIndex, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+}

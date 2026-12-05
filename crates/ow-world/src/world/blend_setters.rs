@@ -157,6 +157,17 @@ fn is_subclass(vm: &Vm, class: ClassId, base_path: &str) -> bool {
 fn read_as(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("no {name}")))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(
+            what,
+            format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim),
+        ));
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
