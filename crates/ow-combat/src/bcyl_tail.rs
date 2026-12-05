@@ -874,9 +874,11 @@ pub fn try_full_body_gib(
     // state-aware dispatches; NATIVE_TRY_FULL_BODY_GIB.md §§1.2, 1.4).
     if is_a(vm, pawn, "WillowGame.WillowPlayerPawn")? {
         let first = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
+        vm.check_call(first, Vec::new())?;
         let before = marks(vm);
         vm.call(first, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
         let second = resolve_check_go_to_dying_state(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
+        vm.check_call(second, Vec::new()).map_err(|e| wrap(vm, before, e))?;
         vm.call(second, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
         return scalar_bool(vm, pawn, "bGibbed", WHAT).map_err(|e| wrap(vm, before, e));
     }
@@ -901,7 +903,8 @@ pub fn try_full_body_gib(
         None => false,
     };
     check_instigator_stats(vm, instigated_by, WHAT)?;
-    let _ = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
+    let check_dying_fn = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
+    vm.check_call(check_dying_fn, Vec::new())?;
 
     let bpd = if !censored {
         let bpd = scalar_object(vm, death_def, "BehaviorProviderDefinition", WHAT)?;
@@ -1005,6 +1008,7 @@ pub fn try_full_body_gib(
 
     // Trailing WillowPawn.CheckGoToDyingState() script call.
     let func = resolve_check_go_to_dying_state(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
+    vm.check_call(func, Vec::new()).map_err(|e| wrap(vm, before, e))?;
     vm.call(func, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
 
     scalar_bool(vm, pawn, "bGibbed", WHAT).map_err(|e| wrap(vm, before, e))

@@ -1269,3 +1269,39 @@ fn try_full_body_gib_rejects_malformed_targetable_allegiance_map_fields() {
     assert!(matches!(err, VmError::Script { .. }), "expected Script error for fixed-array NumFreeIndices, got {err}");
     assert_eq!(x.marks(), before);
 }
+
+/// Regression: an uncallable (unbound native or missing-bytecode) `CheckGoToDyingState` must fail in preflight
+/// via `Vm::check_call` BEFORE any gibbing writes (`bGibbed`, `bHidden`, `bDidServerGibPawn`, `bNetDirty`).
+#[test]
+fn try_full_body_gib_check_call_refuses_uncallable_check_go_to_dying_state_write_free() {
+    for unbound_native in [true, false] {
+        let mut x = fx();
+        let willow_cls = x.class("WillowGame.WillowPawn");
+        let path = ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap();
+        let decl = if unbound_native {
+            FunctionDecl::native(path, "WillowPawn.CheckGoToDyingState()").with_owner(willow_cls)
+        } else {
+            FunctionDecl::script(path).with_owner(willow_cls)
+        };
+        let fn_id = x.vm.declare_function(decl).unwrap();
+        x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, fn_id).unwrap();
+
+        let world = x.make("Engine.WorldInfo");
+        let death = x.make("WillowGame.BodyClassDeathDefinition");
+        let ai = x.make("WillowGame.WillowAIPawn");
+        x.set(ai, "WorldInfo", Value::Object(Some(world)));
+        x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+        x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+
+        let before = x.marks();
+        let err = try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(_) | VmError::Script { .. }),
+            "expected call-entry refusal (unbound_native={unbound_native}), got {err}"
+        );
+        assert_eq!(x.marks(), before, "zero heap writes on check_call refusal (unbound_native={unbound_native})");
+        assert_eq!(x.get(ai, "bGibbed"), Value::Bool(false));
+        assert_eq!(x.get(ai, "bHidden"), Value::Bool(false));
+        assert_eq!(x.get(ai, "bNetDirty"), Value::Bool(false));
+    }
+}
