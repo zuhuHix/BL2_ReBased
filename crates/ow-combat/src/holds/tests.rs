@@ -216,8 +216,8 @@ fn declare(
     vm.declare_function(d).unwrap()
 }
 
-fn not_read(e: &VmError) -> bool {
-    matches!(e, VmError::NotYet(n) if n.missing == Missing::NotRead)
+fn not_ported(e: &VmError) -> bool {
+    matches!(e, VmError::NotYet(n) if n.missing == Missing::NotPorted)
 }
 
 /// Each kind: a None tag does nothing, a pair is appended once, a release of a pair not there or with a None tag does
@@ -262,27 +262,61 @@ fn each_kind_keeps_name_and_tag_pairs_on_its_own_list() {
     }
 }
 
-/// Whether the entries after a removed one keep their order is not read: a release before the last entry is `NotYet`
-/// and leaves the list as it was.
+/// Order-preserving release across all four base hold kinds (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.1):
+/// removing first, middle, or duplicate matching `(HoldName, Tag)` entries removes every match and keeps the exact
+/// relative order of all remaining entries; releasing an absent pair or `None` tag writes nothing.
 #[test]
-fn a_release_before_the_last_entry_is_not_yet_and_changes_nothing() {
+fn release_removes_all_matching_entries_preserving_order() {
     let mut e = Env::new(ParityMode::Off);
     register(&mut e.vm).unwrap();
-    let component = e.make(e.component, "ToyComponent_0");
     let t = e.make(e.thing, "ToyTag_0");
-    e.hold("HoldGod", component, "First", Some(t)).unwrap();
-    e.hold("HoldGod", component, "Second", Some(t)).unwrap();
-    let err = e.hold("ReleaseGod", component, "First", Some(t)).unwrap_err();
-    assert!(not_read(&err), "{err}");
-    assert!(err.to_string().contains("NATIVE_AI_HOLDS.md"), "{err}");
-    assert_eq!(e.pairs(component, "GodHolds").len(), 2);
+    for (kind, list) in KINDS {
+        let component = e.make(e.component, "ToyComponent_0");
+        let hold = format!("Hold{kind}");
+        let release = format!("Release{kind}");
+        for name in ["A", "B", "C"] {
+            e.hold(&hold, component, name, Some(t)).unwrap();
+        }
+        // Release first (`A`) -> [B, C].
+        e.hold(&release, component, "A", Some(t)).unwrap();
+        assert_eq!(e.pairs(component, list), [("B".into(), Some(t)), ("C".into(), Some(t))], "{kind}: first removed");
+        // Push D -> [B, C, D], release middle (`C`) -> [B, D].
+        e.hold(&hold, component, "D", Some(t)).unwrap();
+        e.hold(&release, component, "C", Some(t)).unwrap();
+        assert_eq!(e.pairs(component, list), [("B".into(), Some(t)), ("D".into(), Some(t))], "{kind}: middle removed");
+        // Pre-populate duplicate matching entries [A, B, A, C], release A -> [B, C].
+        let hold_ty = e.vm.space.classes.struct_by_path("Toy.ToyObject.AIHoldData").unwrap();
+        let mk = |vm: &mut Vm, s: &str| {
+            Value::structure(hold_ty, vec![Value::Name(vm.space.names.intern(s)), Value::Object(Some(t))])
+        };
+        let dup_list = vec![mk(&mut e.vm, "A"), mk(&mut e.vm, "B"), mk(&mut e.vm, "A"), mk(&mut e.vm, "C")];
+        set(&mut e.vm, component, list, Value::array(dup_list)).unwrap();
+        e.hold(&release, component, "A", Some(t)).unwrap();
+        assert_eq!(e.pairs(component, list), [("B".into(), Some(t)), ("C".into(), Some(t))], "{kind}: duplicates removed");
+        // Release absent pair or None tag: exact no-op (zero writes).
+        let writes = e.vm.space.heap.committed_writes();
+        e.hold(&release, component, "Missing", Some(t)).unwrap();
+        e.hold(&release, component, "B", None).unwrap();
+        assert_eq!(e.vm.space.heap.committed_writes(), writes, "{kind}: no-op writes nothing");
+    }
 }
 
-/// The known append precedes the unread movement lookup. A duplicate skips it; release has no motion effect.
+/// `HoldMovement` motion side effect (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.2):
+/// - `Owner` deriving from `Engine.Controller` with base `Controller.Pawn` set zeroes `Pawn.Velocity` and
+///   `Pawn.Acceleration` to `(0.0, 0.0, 0.0)` on new-pair append;
+/// - reads base `Controller.Pawn` (NOT `MyWillowPawn` on `WillowMind`);
+/// - duplicate `(HoldName, Tag)` is a complete no-op (leaves `Velocity`/`Acceleration` untouched);
+/// - absent `Owner`, non-`Controller` `Owner`, or absent `Controller.Pawn` appends without touching motion;
+/// - preflight failures (unloaded `Owner`/`Pawn` -> `NotPorted`, missing/mistyped `Velocity`/`Acceleration` -> `Script`)
+///   leave `MovementHolds` untouched (zero partial writes).
 #[test]
-fn movement_appends_before_refusing_unresolved_side_effect() {
+fn hold_movement_zeroes_pawn_velocity_and_acceleration_with_write_free_preflight() {
     let mut e = Env::new(ParityMode::Off);
     register(&mut e.vm).unwrap();
+    let root = e.vm.space.classes.by_path("Toy.ToyObject").unwrap();
+    let o = PropKind::Object { class: root };
+    let willow_mind = class(&mut e.vm, "WillowGame.WillowMind", e.controller, &[("MyWillowPawn", o.clone())]);
+
     let component = e.make(e.component, "ToyComponent");
     let controller = e.make(e.controller, "ToyController");
     let pawn = e.make(e.pawn, "ToyPawn");
@@ -290,20 +324,86 @@ fn movement_appends_before_refusing_unresolved_side_effect() {
     set(&mut e.vm, component, "Owner", Value::Object(Some(controller))).unwrap();
     set(&mut e.vm, controller, "Pawn", Value::Object(Some(pawn))).unwrap();
     let motion = e.vector([10.0, -20.0, 30.0]);
+    let zero = e.vector([0.0, 0.0, 0.0]);
     set(&mut e.vm, pawn, "Velocity", motion.clone()).unwrap();
     set(&mut e.vm, pawn, "Acceleration", motion.clone()).unwrap();
-    let err = e.hold("HoldMovement", component, "Safe", Some(tag)).unwrap_err();
-    assert!(not_read(&err), "{err}");
-    assert_eq!(e.pairs(component, "MovementHolds"), [("Safe".into(), Some(tag))]);
-    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(motion.clone()));
-    assert_eq!(get(&mut e.vm, pawn, "Acceleration").unwrap(), Some(motion));
+
+    // 1. New pair appends and zeroes Velocity + Acceleration.
     e.hold("HoldMovement", component, "Safe", Some(tag)).unwrap();
+    assert_eq!(e.pairs(component, "MovementHolds"), [("Safe".into(), Some(tag))]);
+    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(zero.clone()));
+    assert_eq!(get(&mut e.vm, pawn, "Acceleration").unwrap(), Some(zero.clone()));
+
+    // 2. Duplicate pair leaves motion untouched (zero writes).
+    set(&mut e.vm, pawn, "Velocity", motion.clone()).unwrap();
+    set(&mut e.vm, pawn, "Acceleration", motion.clone()).unwrap();
+    let writes = e.vm.space.heap.committed_writes();
+    e.hold("HoldMovement", component, "Safe", Some(tag)).unwrap();
+    assert_eq!(e.vm.space.heap.committed_writes(), writes, "duplicate is a no-op");
+    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(motion.clone()));
+    assert_eq!(get(&mut e.vm, pawn, "Acceleration").unwrap(), Some(motion.clone()));
+
+    // Release has no motion side effect.
     e.hold("ReleaseMovement", component, "Safe", Some(tag)).unwrap();
     assert!(e.pairs(component, "MovementHolds").is_empty());
+    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(motion.clone()));
+
+    // 3. WillowMind with Pawn absent and MyWillowPawn set: reads Controller.Pawn (NOT MyWillowPawn).
+    let mind = e.make(willow_mind, "ToyWillowMind");
+    set(&mut e.vm, mind, "MyWillowPawn", Value::Object(Some(pawn))).unwrap();
+    set(&mut e.vm, component, "Owner", Value::Object(Some(mind))).unwrap();
+    e.hold("HoldMovement", component, "MindHold", Some(tag)).unwrap();
+    assert_eq!(e.pairs(component, "MovementHolds"), [("MindHold".into(), Some(tag))]);
+    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(motion.clone()), "MyWillowPawn untouched");
+    assert_eq!(get(&mut e.vm, pawn, "Acceleration").unwrap(), Some(motion.clone()));
+
+    // When WillowMind's base Controller.Pawn IS set, new hold zeroes it.
+    set(&mut e.vm, mind, "Pawn", Value::Object(Some(pawn))).unwrap();
+    e.hold("HoldMovement", component, "MindHold2", Some(tag)).unwrap();
+    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(zero.clone()));
+    assert_eq!(get(&mut e.vm, pawn, "Acceleration").unwrap(), Some(zero.clone()));
+
+    // 4. Non-Controller Owner (a Pawn): appends without touching motion.
+    set(&mut e.vm, pawn, "Velocity", motion.clone()).unwrap();
+    set(&mut e.vm, pawn, "Acceleration", motion.clone()).unwrap();
+    set(&mut e.vm, component, "Owner", Value::Object(Some(pawn))).unwrap();
+    e.hold("HoldMovement", component, "PawnOwner", Some(tag)).unwrap();
+    assert_eq!(get(&mut e.vm, pawn, "Velocity").unwrap(), Some(motion.clone()));
+
+    // 5. Preflight failures leave MovementHolds untouched (zero writes):
+    // 5a. Unloaded Owner -> NotPorted, zero writes.
+    let cold_ctrl = e.vm.space.alloc_stand_in(e.controller, "ColdCtrl", Origin::Default { class: e.controller }).unwrap();
+    set(&mut e.vm, component, "Owner", Value::Object(Some(cold_ctrl))).unwrap();
+    let writes = e.vm.space.heap.committed_writes();
+    let len_before = e.pairs(component, "MovementHolds").len();
+    let err = e.hold("HoldMovement", component, "ColdOwnerHold", Some(tag)).unwrap_err();
+    assert!(not_ported(&err), "{err}");
+    assert_eq!(e.vm.space.heap.committed_writes(), writes, "zero partial writes on unloaded Owner");
+    assert_eq!(e.pairs(component, "MovementHolds").len(), len_before);
+
+    // 5b. Unloaded Controller.Pawn -> NotPorted, zero writes.
+    let cold_pawn = e.vm.space.alloc_stand_in(e.pawn, "ColdPawn", Origin::Default { class: e.pawn }).unwrap();
+    set(&mut e.vm, controller, "Pawn", Value::Object(Some(cold_pawn))).unwrap();
+    set(&mut e.vm, component, "Owner", Value::Object(Some(controller))).unwrap();
+    let writes = e.vm.space.heap.committed_writes();
+    let err = e.hold("HoldMovement", component, "ColdPawnHold", Some(tag)).unwrap_err();
+    assert!(not_ported(&err), "{err}");
+    assert_eq!(e.vm.space.heap.committed_writes(), writes, "zero partial writes on unloaded Pawn");
+    assert_eq!(e.pairs(component, "MovementHolds").len(), len_before);
+
+    // 5c. Missing/mistyped Velocity or Acceleration -> Script error, zero writes.
+    let bad_pawn_cls = class(&mut e.vm, "Toy.BadMotionPawn", root, &[("Velocity", PropKind::Int)]);
+    let bad_pawn = e.make(bad_pawn_cls, "BadPawn");
+    set(&mut e.vm, controller, "Pawn", Value::Object(Some(bad_pawn))).unwrap();
+    let writes = e.vm.space.heap.committed_writes();
+    let err = e.hold("HoldMovement", component, "BadMotionHold", Some(tag)).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err}");
+    assert_eq!(e.vm.space.heap.committed_writes(), writes, "zero partial writes on mistyped Velocity");
+    assert_eq!(e.pairs(component, "MovementHolds").len(), len_before);
 }
 
-/// `WillowAIComponent` keeps the base routines of the four kinds (NATIVE_AI_HOLDS.md, read 2026-11-19; decision
-/// 2026-11-19-43): its holds follow the rule, as an `AIComponent`'s do.
+/// `WillowAIComponent` and any subclass of `AIComponent` keep the base routines of all four kinds; non-`AIComponent`
+/// receivers fail with a script error (not `NotRead`).
 #[test]
 fn willow_components_keep_the_four_kinds_routines() {
     let mut e = Env::new(ParityMode::Off);
@@ -313,23 +413,18 @@ fn willow_components_keep_the_four_kinds_routines() {
     let component = e.make(willow, "ToyWillowComponent");
     let tag = e.make(e.thing, "ToyTag");
     for (kind, list) in KINDS {
-        if kind == "Movement" {
-            continue; // its side effect on an owned component is the NotYet of movement_appends_before_refusing...
-        }
         e.hold(&format!("Hold{kind}"), component, "Safe", Some(tag)).unwrap();
         assert_eq!(e.pairs(component, list), vec![("Safe".to_string(), Some(tag))], "{kind}");
         assert_eq!(e.call(&format!("{kind}OnHold"), component, vec![]).unwrap(), Value::Bool(true), "{kind}");
         e.hold(&format!("Release{kind}"), component, "Safe", Some(tag)).unwrap();
         assert!(e.pairs(component, list).is_empty(), "{kind}");
     }
-    // Movement with no owner: no side effect, the pair kept.
-    e.hold("HoldMovement", component, "Safe", Some(tag)).unwrap();
-    assert_eq!(e.call("MovementOnHold", component, vec![]).unwrap(), Value::Bool(true));
 }
 
-/// Any other subclass's table was not read: refused for every kind before anything changes.
+/// Hierarchy admission (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.1): any synthetic subclass of `AIComponent` succeeds
+/// for all four base kinds, while a non-`AIComponent` receiver fails with `VmError::Script` (not `NotRead`).
 #[test]
-fn subclass_virtuals_are_refused_for_all_kinds_before_mutation() {
+fn ai_component_hierarchy_admits_subclasses_and_rejects_non_descendants() {
     let mut e = Env::new(ParityMode::Off);
     register(&mut e.vm).unwrap();
     let base = e.component;
@@ -337,14 +432,22 @@ fn subclass_virtuals_are_refused_for_all_kinds_before_mutation() {
     let component = e.make(subclass, "ToyOtherComponent");
     let tag = e.make(e.thing, "ToyTag");
     for (kind, list) in KINDS {
-        for verb in [format!("Hold{kind}"), format!("Release{kind}")] {
-            let err = e.hold(&verb, component, "Safe", Some(tag)).unwrap_err();
-            assert!(not_read(&err), "{err}");
-        }
-        let err = e.call(&format!("{kind}OnHold"), component, vec![]).unwrap_err();
-        assert!(not_read(&err), "{err}");
-        assert!(e.pairs(component, list).is_empty());
+        e.hold(&format!("Hold{kind}"), component, "Safe", Some(tag)).unwrap();
+        assert_eq!(e.call(&format!("{kind}OnHold"), component, vec![]).unwrap(), Value::Bool(true), "{kind}");
+        e.hold(&format!("Release{kind}"), component, "Safe", Some(tag)).unwrap();
+        assert!(e.pairs(component, list).is_empty(), "{kind}");
     }
+    // Non-AIComponent receiver -> VmError::Script (not NotRead).
+    let wrong = e.make(e.thing, "NotAComponent");
+    for (kind, _) in KINDS {
+        for verb in [format!("Hold{kind}"), format!("Release{kind}")] {
+            let err = e.hold(&verb, wrong, "Safe", Some(tag)).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "{verb}: {err}");
+        }
+        let err = e.call(&format!("{kind}OnHold"), wrong, vec![]).unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "{kind}OnHold: {err}");
+    }
+    assert!(e.vm.native_shadows().is_empty());
 }
 
 /// #518's three counters (heap committed writes, store load transitions, generator draws), then every heap object's
@@ -496,7 +599,7 @@ fn a_template_component_is_not_read() {
         let r = e.call("GetAIComponent", mind, vec![]);
         if template {
             let err = r.unwrap_err();
-            assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what == TEMPLATE_COMPONENT
+            assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotPorted && n.what == TEMPLATE_COMPONENT
                 && n.record == RECORD_GET_AI_COMPONENT), "{err}");
         } else {
             assert_eq!(r.unwrap(), Value::Object(Some(component)));
@@ -550,7 +653,7 @@ fn an_unloaded_mind_is_not_read_and_not_loaded() {
     let before = fingerprint(&vm);
     let err = mind_ai_component(&vm, peer).unwrap_err();
     assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("Peer is an unloaded definition handle")),
+        matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotPorted && n.what.contains("Peer is an unloaded definition handle")),
         "{err}"
     );
     assert_eq!(fingerprint(&vm), before, "not loaded");
@@ -559,12 +662,11 @@ fn an_unloaded_mind_is_not_read_and_not_loaded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The spawn's component update changes what `HoldMovement` answers (lane IMPL-SPAWN-COMPONENT-ATTACH): an AI
-/// component with no `Owner` holds with no motion side effect; once the step has attached it (its `Owner` the actor),
-/// a new movement hold appends the pair and then stops with the terminal `NotYet { NotRead }` of the unresolved owner
-/// controller lookup. The step runs here through `ow_world`'s own plan and writes, the copy standing in as itself.
+/// The spawn's component update sets `Owner` on the AI component: when attached to a non-`Controller` actor,
+/// `HoldMovement` appends without touching motion; when attached to a `Controller` whose `Pawn` is set, `HoldMovement`
+/// appends and zeroes `Pawn.Velocity` and `Pawn.Acceleration`.
 #[test]
-fn the_spawn_s_attach_makes_a_movement_hold_terminal() {
+fn the_spawn_s_attach_feeds_hold_movement_owner_check() {
     let mut e = Env::new(ParityMode::Off);
     register(&mut e.vm).unwrap();
     ow_world::actors::add_empty_scene(&mut e.vm).unwrap();
@@ -581,11 +683,10 @@ fn the_spawn_s_attach_makes_a_movement_hold_terminal() {
     let plan = ow_world::actors::component_attach::plan(&e.vm, actor, &instancing).unwrap();
     ow_world::actors::component_attach::apply(&mut e.vm, actor, &plan, &[(component, component)]).unwrap();
     assert_eq!(get(&mut e.vm, component, "Owner").unwrap(), Some(Value::Object(Some(actor))));
-    let err = e.hold("HoldMovement", component, "After", Some(tag)).unwrap_err();
-    assert!(not_read(&err), "{err}");
-    assert!(err.to_string().contains(PARTIAL_WRITES), "terminal: {err}");
+    // Non-Controller actor: HoldMovement succeeds and appends cleanly.
+    e.hold("HoldMovement", component, "After", Some(tag)).unwrap();
     let names: Vec<String> = e.pairs(component, "MovementHolds").into_iter().map(|(n, _)| n).collect();
-    assert_eq!(names, ["Before", "After"], "the pair was appended before the refusal");
+    assert_eq!(names, ["Before", "After"]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -709,18 +810,18 @@ fn script_message(r: Result<Value, VmError>) -> String {
     }
 }
 
-fn phase_not_read(r: Result<Value, VmError>, words: &str) {
+fn phase_not_ported(r: Result<Value, VmError>, words: &str) {
     match r {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
             assert_eq!(n.record, RECORD_PHASE_LOCK, "{n}");
             assert!(n.what.contains(words), "{n}");
         }
-        other => panic!("expected NotYet NotRead naming {words:?}, got {other:?}"),
+        other => panic!("expected NotYet NotPorted naming {words:?}, got {other:?}"),
     }
 }
 
-/// An exact `WillowAIComponent`: false with no entry, true with one; the list is unchanged.
+/// `WillowAIComponent` and its subclasses: false with no entry, true with one; the list is unchanged.
 #[test]
 fn phase_lock_on_hold_is_whether_the_list_has_an_entry() {
     let mut e = PhaseEnv::new(PhaseLockField::Array);
@@ -732,16 +833,18 @@ fn phase_lock_on_hold_is_whether_the_list_has_an_entry() {
     assert_eq!(array(&mut e.vm, me, "PhaseLockHolds").unwrap(), vec![Value::Object(Some(tag))], "unchanged");
 }
 
-/// The hub's order: no object is `Script`; a subclass is `NotRead` (its virtual is not read); an unloaded exact
-/// receiver is `NotRead` and stays unloaded.
+/// Hierarchy admission and residency: no object is `Script`; a subclass of `WillowAIComponent` succeeds; a non-
+/// `WillowAIComponent` receiver is `Script`; an unloaded receiver is `NotPorted` and stays unloaded.
 #[test]
-fn phase_lock_on_hold_refuses_no_object_a_subclass_and_an_unloaded_receiver() {
+fn phase_lock_on_hold_admits_subclasses_and_refuses_wrong_class_or_unloaded() {
     let mut e = PhaseEnv::new(PhaseLockField::Array);
     assert!(script_message(e.ask(None)).contains("called without an object"));
     let sub = e.make("WillowGame.ToySubWillowAIComponent", "ToySub_0");
-    phase_not_read(e.ask(Some(sub)), "PhaseLockOnHold on a WillowGame.ToySubWillowAIComponent is not read");
+    assert_eq!(e.ask(Some(sub)).unwrap(), Value::Bool(false));
+    let wrong = e.make("WillowGame.Object", "Wrong_0");
+    assert!(script_message(e.ask(Some(wrong))).contains("is not a WillowGame.WillowAIComponent"));
     let lazy = e.lazy();
-    phase_not_read(e.ask(Some(lazy)), "the component is an unloaded definition handle");
+    phase_not_ported(e.ask(Some(lazy)), "the component is an unloaded definition handle");
     assert!(e.vm.defs.is_unloaded(&e.vm.space, lazy), "still not loaded");
 }
 
@@ -804,6 +907,7 @@ fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_r
         ("WillowAIBlackboardComponent", bb),
         ("WillowAIDenComponent", den),
         ("WillowAIEncounterComponent", enc),
+        ("ToyUnknownSubAIComponent", unknown),
     ] {
         let comp = e.vm.instantiate(cls, label).unwrap();
         // PhaseLockHolds (`array<AIHoldData>`): initially false; explicit None tag ignored; omitted arg rejected via c.has.
@@ -826,26 +930,36 @@ fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_r
         e.vm.call(pl_hold, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
         assert_eq!(array(&mut e.vm, comp, "PhaseLockHolds").unwrap().len(), 1, "{label} exact-pair dedup");
         e.vm.call(pl_hold, Some(comp), vec![name_b.clone(), Value::Object(Some(tag1))]).unwrap();
+        let name_c = Value::Name(e.vm.space.names.intern("LockC"));
+        e.vm.call(pl_hold, Some(comp), vec![name_c.clone(), Value::Object(Some(tag1))]).unwrap();
         let items = array(&mut e.vm, comp, "PhaseLockHolds").unwrap();
-        assert_eq!(items.len(), 2, "{label}: two distinct hold names on same tag");
-        assert_eq!(field(&e.vm, &items[0], "HoldName"), Some(name_a.clone()));
-        assert_eq!(field(&e.vm, &items[1], "HoldName"), Some(name_b.clone()));
-        assert_eq!(field(&e.vm, &items[0], "Tag"), Some(Value::Object(Some(tag1))));
-        assert_eq!(field(&e.vm, &items[1], "Tag"), Some(Value::Object(Some(tag1))));
+        assert_eq!(items.len(), 3, "{label}: [LockA, LockB, LockC]");
         assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
 
-        // Non-last release refuses NotRead without mutating; releasing last (`LockB`) leaves `LockA`; then releasing `LockA` clears.
-        let writes_before_mid = e.vm.space.heap.committed_writes();
-        assert!(matches!(
-            e.vm.call(pl_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]),
-            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-        ));
-        assert_eq!(e.vm.space.heap.committed_writes(), writes_before_mid);
+        // Order-preserving non-last release: releasing LockA (first) leaves [LockB, LockC]; releasing LockB clears to [LockC].
+        e.vm.call(pl_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        let items = array(&mut e.vm, comp, "PhaseLockHolds").unwrap();
+        assert_eq!(items.len(), 2, "{label}: LockA removed, [LockB, LockC] remain");
+        assert_eq!(field(&e.vm, &items[0], "HoldName"), Some(name_b.clone()));
+        assert_eq!(field(&e.vm, &items[1], "HoldName"), Some(name_c.clone()));
+        // Duplicate matching entries [LockA, LockB, LockA, LockC] -> releasing LockA leaves [LockB, LockC].
+        let mk_e = |n: Value| Value::structure(hold_ty, vec![n, Value::Object(Some(tag1))]);
+        set(
+            &mut e.vm,
+            comp,
+            "PhaseLockHolds",
+            Value::array(vec![mk_e(name_a.clone()), mk_e(name_b.clone()), mk_e(name_a.clone()), mk_e(name_c.clone())]),
+        )
+        .unwrap();
+        e.vm.call(pl_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        let items = array(&mut e.vm, comp, "PhaseLockHolds").unwrap();
+        assert_eq!(items.len(), 2, "{label}: all duplicate LockA entries removed");
+        assert_eq!(field(&e.vm, &items[0], "HoldName"), Some(name_b.clone()));
+        assert_eq!(field(&e.vm, &items[1], "HoldName"), Some(name_c.clone()));
+
         e.vm.call(pl_rel, Some(comp), vec![name_b.clone(), Value::Object(None)]).unwrap();
         e.vm.call(pl_rel, Some(comp), vec![name_b.clone(), Value::Object(Some(tag1))]).unwrap();
-        assert_eq!(array(&mut e.vm, comp, "PhaseLockHolds").unwrap().len(), 1, "{label}: LockA remains");
-        assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
-        e.vm.call(pl_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
+        e.vm.call(pl_rel, Some(comp), vec![name_c.clone(), Value::Object(Some(tag1))]).unwrap();
         assert_eq!(e.vm.call(pl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(false), "{label}");
 
         // HeadLookOnHold: reflects HeadLookHolds.
@@ -854,7 +968,7 @@ fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_r
         set(&mut e.vm, comp, "HeadLookHolds", Value::array(vec![entry])).unwrap();
         assert_eq!(e.vm.call(hl_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
 
-        // Inherited AIComponent typed holds (Demigod + Target query) also admit all three subclasses.
+        // Inherited AIComponent typed holds (Demigod + Target query) also admit all subclasses.
         e.vm.call(demigod_hold, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
         assert_eq!(e.vm.call(demigod_on, Some(comp), vec![]).unwrap().ret, Value::Bool(true), "{label}");
         e.vm.call(demigod_rel, Some(comp), vec![name_a.clone(), Value::Object(Some(tag1))]).unwrap();
@@ -862,31 +976,25 @@ fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_r
         assert!(!typed_hold_query_off(&e.vm, Some(comp), "TargetHolds").unwrap(), "{label}");
     }
 
-    // Unknown subclass still refuses with NotRead on every hold native and all five typed queries.
-    let unk = e.vm.instantiate(unknown, "Unknown").unwrap();
+    // Base AIComponent (non-WillowAIComponent) fails with VmError::Script on PhaseLock/HeadLook natives (not NotRead).
+    let base_comp = e.vm.instantiate(e.component, "BaseAIComp").unwrap();
     for f in [pl_on, hl_on] {
-        phase_not_read(e.vm.call(f, Some(unk), vec![]).map(|r| r.ret), "ToyUnknownSubAIComponent is not read");
+        assert!(matches!(e.vm.call(f, Some(base_comp), vec![]), Err(VmError::Script { .. })));
     }
     for f in [pl_hold, pl_rel] {
-        phase_not_read(
-            e.vm.call(f, Some(unk), vec![name_a.clone(), Value::Object(Some(tag1))]).map(|r| r.ret),
-            "ToyUnknownSubAIComponent is not read",
-        );
-    }
-    for list in ["MovementHolds", "DemigodHolds", "GodHolds", "DialogHolds", "TargetHolds"] {
         assert!(matches!(
-            typed_hold_query_off(&e.vm, Some(unk), list),
-            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+            e.vm.call(f, Some(base_comp), vec![name_a.clone(), Value::Object(Some(tag1))]),
+            Err(VmError::Script { .. })
         ));
     }
 
-    // Cold (unloaded) receiver refuses NotRead without loading on all five typed queries.
+    // Cold (unloaded) receiver refuses NotPorted without loading on all five typed queries.
     let cold_wc = e.vm.space.alloc_stand_in(wc, "ColdWC", Origin::Default { class: wc }).unwrap();
     let loads_before = e.vm.defs.load_transitions();
     for list in ["MovementHolds", "DemigodHolds", "GodHolds", "DialogHolds", "TargetHolds"] {
         assert!(matches!(
             typed_hold_query_off(&e.vm, Some(cold_wc), list),
-            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
         ));
     }
     assert_eq!(e.vm.defs.load_transitions(), loads_before, "cold receiver stays unloaded");
@@ -904,4 +1012,232 @@ fn willow_ai_component_verified_subclasses_are_admitted_and_unknown_subclasses_r
     let bad_comp_cls = bad_vm.space.classes.define(COMPONENT, Some(root), vec![fixed_list]).unwrap();
     let bad_comp = bad_vm.space.alloc(bad_comp_cls, "BadComp", None, Origin::Runtime).unwrap();
     assert!(matches!(typed_hold_query_off(&bad_vm, Some(bad_comp), "DemigodHolds"), Err(VmError::Script { .. })));
+}
+
+/// `WillowGame.ActionSkill` `QueryInterface` (ordinary + read-only) and `apply_hold_behavior` (`judge_context`)
+/// (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2 & §5.5-5.6):
+/// - `ActionSkill` & `LiftActionSkill` delegate `IAIInterface` to `MyWillowPawn` (and `None` when absent);
+/// - `Engine.IWorldBody` (and subclasses) delegates to `MyWillowPawn` ahead of own class (and returns `None` if
+///   `MyWillowPawn` declines even when `ActionSkill` declares `IWorldBody`), falling back to own class when
+///   `MyWillowPawn` is absent;
+/// - cross-interface re-entrant cycle on read-only path hits `ActionSkill`'s repeat guard and returns `None`;
+/// - `apply_hold_behavior` in `Off` runs cleanly on `ActionSkill`, `WillowActionSequencePawn`, and
+///   `WillowNavigationHandle` with `MyWillowMind` set (no `NotRead`);
+/// - direct `apply_hold_behavior` under `ParityMode::Reference` on a `Pawn` or linked non-`Pawn` returns `NotPorted`.
+#[test]
+fn action_skill_query_interface_and_non_pawn_hold_contexts() {
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+    use ow_package::testkit::{Export, ints};
+    use ow_vm::api::InterfaceAsking;
+    use std::cell::RefCell;
+
+    const INTERFACE: u32 = 2 | 0x4000;
+    fn real_class(t: &mut ScriptToy, name: &str, super_ref: i32, within: i32, flags: u32, table: &[i32]) -> i32 {
+        let at = t.p.next_export();
+        let spec = ClassBodySpec {
+            flags,
+            interfaces: table.iter().map(|&c| (c, 0)).collect(),
+            ..ClassBodySpec::new(super_ref, within, at + 1)
+        };
+        let body = class_body(&mut t.p, &spec);
+        let mut export = Export::new(0, name, body);
+        export.super_ = super_ref;
+        assert_eq!(t.p.add_export_with(export), at);
+        let mut default = ints(&[0]);
+        default.extend_from_slice(&t.none);
+        t.p.add_export_with(Export::new(at, &format!("Default__{name}"), default));
+        at
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-action-skill-qi-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let object = real_class(&mut t, "Object", 0, 1, 2, &[]);
+        let world_body = real_class(&mut t, "IWorldBody", object, object, INTERFACE, &[]);
+        real_class(&mut t, "IToyWorldBodyChild", world_body, object, INTERFACE, &[]);
+        let other = real_class(&mut t, "IOther", object, object, INTERFACE, &[]);
+        let actor = real_class(&mut t, "Actor", object, object, 2, &[]);
+        let pawn = real_class(&mut t, "Pawn", actor, object, 2, &[]);
+        for f in ["Controller", "DrivenVehicle", "Mesh"] {
+            t.prop("Object", pawn, f, 0, object);
+        }
+        real_class(&mut t, "WorldPawn", pawn, object, 2, &[world_body]);
+        real_class(&mut t, "EchoSkillPawn", pawn, object, 2, &[]);
+        let ctrl = real_class(&mut t, "Controller", actor, object, 2, &[]);
+        for f in ["Pawn", "PlayerReplicationInfo"] {
+            t.prop("Object", ctrl, f, 0, object);
+        }
+        real_class(&mut t, "PlainHoldBehavior", object, object, 2, &[]);
+        let _ = other;
+        t.build()
+    };
+    let gearbox = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng, "Object");
+        let ctrl = t.p.add_import("Core", "Class", eng, "Controller");
+        let ai_iface = real_class(&mut t, "IAIInterface", obj, obj, INTERFACE, &[]);
+        real_class(&mut t, "GearboxMind", ctrl, obj, 2, &[ai_iface]);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let gf = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let obj = t.p.add_import("Core", "Class", eng, "Object");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let world_body = t.p.add_import("Core", "Class", eng, "IWorldBody");
+        let other = t.p.add_import("Core", "Class", eng, "IOther");
+        let gmind = t.p.add_import("Core", "Class", gf, "GearboxMind");
+        let wmind = real_class(&mut t, "WillowMind", gmind, obj, 2, &[]);
+        t.prop("Object", wmind, "MyWillowPawn", 0, obj);
+        t.prop("Object", wmind, "AIComponent", 0, obj);
+        let skill = real_class(&mut t, "ActionSkill", actor, obj, 2, &[world_body, other]);
+        t.prop("Object", skill, "MyWillowPawn", 0, obj);
+        t.prop("Object", skill, "MyWillowMind", 0, obj);
+        real_class(&mut t, "LiftActionSkill", skill, obj, 2, &[]);
+        let seq = real_class(&mut t, "WillowActionSequencePawn", obj, obj, 2, &[]);
+        t.prop("Object", seq, "MyWillowMind", 0, obj);
+        let nav = real_class(&mut t, "WillowNavigationHandle", obj, obj, 2, &[]);
+        t.prop("Object", nav, "MyWillowMind", 0, obj);
+        t.build()
+    };
+
+    let files = [
+        ("Engine.upk", engine.as_slice()),
+        ("GearboxFramework.upk", gearbox.as_slice()),
+        ("WillowGame.upk", willow.as_slice()),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for path in [
+        "Engine.Object",
+        "Engine.IWorldBody",
+        "Engine.IToyWorldBodyChild",
+        "Engine.IOther",
+        "Engine.Actor",
+        "Engine.Pawn",
+        "Engine.WorldPawn",
+        "Engine.EchoSkillPawn",
+        "Engine.Controller",
+        "Engine.PlainHoldBehavior",
+        "GearboxFramework.IAIInterface",
+        "GearboxFramework.GearboxMind",
+        "WillowGame.WillowMind",
+        "WillowGame.ActionSkill",
+        "WillowGame.LiftActionSkill",
+        "WillowGame.WillowActionSequencePawn",
+        "WillowGame.WillowNavigationHandle",
+    ] {
+        let c = vm.find_class(path).unwrap();
+        vm.resolve_interface_tables(c);
+    }
+    register(&mut vm).unwrap();
+
+    let ai_iface = vm.find_class("GearboxFramework.IAIInterface").unwrap();
+    let wb_iface = vm.find_class("Engine.IWorldBody").unwrap();
+    let wb_child = vm.find_class("Engine.IToyWorldBodyChild").unwrap();
+    let other_iface = vm.find_class("Engine.IOther").unwrap();
+
+    let mind_cls = vm.find_class("WillowGame.WillowMind").unwrap();
+    let pawn_cls = vm.find_class("Engine.Pawn").unwrap();
+    let wpawn_cls = vm.find_class("Engine.WorldPawn").unwrap();
+    let mind = vm.instantiate(mind_cls, "Mind_0").unwrap();
+    let pawn = vm.instantiate(pawn_cls, "Pawn_0").unwrap();
+    let wpawn = vm.instantiate(wpawn_cls, "WorldPawn_0").unwrap();
+    set(&mut vm, pawn, "Controller", Value::Object(Some(mind))).unwrap();
+
+    for skill_path in ["WillowGame.ActionSkill", "WillowGame.LiftActionSkill"] {
+        let cls = vm.find_class(skill_path).unwrap();
+        let skill = vm.instantiate(cls, "Skill_0").unwrap();
+        // Absent MyWillowPawn: IAIInterface -> None; IWorldBody -> own class (Some(skill)); IOther -> Some(skill).
+        assert_eq!(vm.query_interface(skill, ai_iface).unwrap(), None, "{skill_path}: absent pawn IAIInterface");
+        assert_eq!(crate::pawn_interface::read_only::query_read_only(&vm, skill, Some(ai_iface)).unwrap(), None);
+        assert_eq!(vm.query_interface(skill, wb_iface).unwrap(), Some(skill), "{skill_path}: absent pawn IWorldBody");
+        assert_eq!(crate::pawn_interface::read_only::query_read_only(&vm, skill, Some(wb_iface)).unwrap(), Some(skill));
+        assert_eq!(vm.query_interface(skill, other_iface).unwrap(), Some(skill), "{skill_path}: own IOther");
+
+        // Set MyWillowPawn to plain pawn (has Controller = mind, does NOT implement IWorldBody):
+        // - IAIInterface delegates to MyWillowPawn -> mind;
+        // - IWorldBody delegates to MyWillowPawn -> None (overrides ActionSkill's own IWorldBody!);
+        // - IToyWorldBodyChild (derives from IWorldBody) delegates to MyWillowPawn -> None;
+        // - IOther returns own class (Some(skill)) without delegating.
+        set(&mut vm, skill, "MyWillowPawn", Value::Object(Some(pawn))).unwrap();
+        assert_eq!(vm.query_interface(skill, ai_iface).unwrap(), Some(mind), "{skill_path}: IAIInterface via pawn");
+        assert_eq!(crate::pawn_interface::read_only::query_read_only(&vm, skill, Some(ai_iface)).unwrap(), Some(mind));
+        assert_eq!(vm.query_interface(skill, wb_iface).unwrap(), None, "{skill_path}: IWorldBody overridden by declining pawn");
+        assert_eq!(crate::pawn_interface::read_only::query_read_only(&vm, skill, Some(wb_iface)).unwrap(), None);
+        assert_eq!(vm.query_interface(skill, wb_child).unwrap(), None, "{skill_path}: IWorldBody subclass overridden");
+        assert_eq!(vm.query_interface(skill, other_iface).unwrap(), Some(skill), "{skill_path}: non-IWorldBody own hit");
+
+        // Set MyWillowPawn to WorldPawn (implements IWorldBody): returns WorldPawn ahead of own class.
+        set(&mut vm, skill, "MyWillowPawn", Value::Object(Some(wpawn))).unwrap();
+        assert_eq!(vm.query_interface(skill, wb_iface).unwrap(), Some(wpawn), "{skill_path}: IWorldBody returns pawn");
+        assert_eq!(crate::pawn_interface::read_only::query_read_only(&vm, skill, Some(wb_iface)).unwrap(), Some(wpawn));
+    }
+
+    // Cross-interface cycle on read-only path: EchoSkillPawn asks back to ActionSkill for IOther -> GUARD_ACTION_SKILL returns None.
+    let echo_cls = vm.find_class("Engine.EchoSkillPawn").unwrap();
+    let skill_cls = vm.find_class("WillowGame.ActionSkill").unwrap();
+    let cycle_skill = vm.instantiate(skill_cls, "CycleSkill").unwrap();
+    let echo_pawn = vm.instantiate(echo_cls, "EchoPawn").unwrap();
+    set(&mut vm, cycle_skill, "MyWillowPawn", Value::Object(Some(echo_pawn))).unwrap();
+    let seen_cycle = Rc::new(RefCell::new(Vec::new()));
+    let noted = seen_cycle.clone();
+    vm.register_read_only_interface_rule(
+        echo_cls,
+        Rc::new(move |vm: &Vm, asking: &mut InterfaceAsking, _this: ObjRef, _iface: ClassId| {
+            let back = vm.query_interface_read_only(asking, cycle_skill, other_iface)?;
+            noted.borrow_mut().push(back);
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    assert_eq!(crate::pawn_interface::read_only::query_read_only(&vm, cycle_skill, Some(wb_iface)).unwrap(), None);
+    assert_eq!(*seen_cycle.borrow(), [None], "GUARD_ACTION_SKILL stopped cross-interface re-entry");
+
+    // Unloaded MyWillowPawn on ActionSkill -> NotPorted without loading.
+    let cold_pawn = vm.space.alloc_stand_in(pawn_cls, "ColdSkillPawn", Origin::Default { class: pawn_cls }).unwrap();
+    let lazy_skill = vm.instantiate(skill_cls, "LazySkill").unwrap();
+    set(&mut vm, lazy_skill, "MyWillowPawn", Value::Object(Some(cold_pawn))).unwrap();
+    assert!(not_ported(&vm.query_interface(lazy_skill, ai_iface).unwrap_err()));
+    assert!(not_ported(&crate::pawn_interface::read_only::query_read_only(&vm, lazy_skill, Some(ai_iface)).unwrap_err()));
+
+    // Preflight in Off on ActionSkill, WillowActionSequencePawn, WillowNavigationHandle with MyWillowMind set: all succeed!
+    let lift_cls = vm.find_class("WillowGame.LiftActionSkill").unwrap();
+    let seq_cls = vm.find_class("WillowGame.WillowActionSequencePawn").unwrap();
+    let nav_cls = vm.find_class("WillowGame.WillowNavigationHandle").unwrap();
+    let lift = vm.instantiate(lift_cls, "Lift_0").unwrap();
+    let seq = vm.instantiate(seq_cls, "Seq_0").unwrap();
+    let nav = vm.instantiate(nav_cls, "Nav_0").unwrap();
+    set(&mut vm, lift, "MyWillowPawn", Value::Object(Some(pawn))).unwrap();
+    set(&mut vm, lift, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut vm, seq, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut vm, nav, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    preflight_hold_contexts(&mut vm, &[lift, seq, nav]).unwrap();
+
+    // Direct preflight under ParityMode::Reference on Pawn or linked non-Pawn returns NotPorted (not NotRead).
+    let defs_ref = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm_ref = Vm::new(ObjectSpace::new(), defs_ref, Rc::new(AttributeSystem::new_empty()), ParityMode::Reference);
+    register(&mut vm_ref).unwrap();
+    let ref_pawn_cls = vm_ref.find_class("Engine.Pawn").unwrap();
+    let ref_seq_cls = vm_ref.find_class("WillowGame.WillowActionSequencePawn").unwrap();
+    let ref_mind_cls = vm_ref.find_class("WillowGame.WillowMind").unwrap();
+    let ref_pawn = vm_ref.instantiate(ref_pawn_cls, "RefPawn").unwrap();
+    let ref_seq = vm_ref.instantiate(ref_seq_cls, "RefSeq").unwrap();
+    let ref_mind = vm_ref.instantiate(ref_mind_cls, "RefMind").unwrap();
+    set(&mut vm_ref, ref_seq, "MyWillowMind", Value::Object(Some(ref_mind))).unwrap();
+    assert!(not_ported(&preflight_hold_contexts(&mut vm_ref, &[ref_pawn]).unwrap_err()));
+    assert!(not_ported(&preflight_hold_contexts(&mut vm_ref, &[ref_seq]).unwrap_err()));
+    let ref_skill_cls = vm_ref.find_class("WillowGame.ActionSkill").unwrap();
+    assert!(vm_ref.interface_rule_for(ref_skill_cls).is_none());
+
+    drop(vm);
+    drop(vm_ref);
+    let _ = std::fs::remove_dir_all(&dir);
 }

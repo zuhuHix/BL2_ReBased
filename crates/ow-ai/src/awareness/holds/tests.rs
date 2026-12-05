@@ -120,7 +120,8 @@ fn the_script_runs_unless_the_context_has_an_ai() {
         let ran = seen.borrow().len();
         with_open_controller(vm, e.ai);
         let err = apply(vm, behavior, &[e.ai]).unwrap_err();
-        assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead), "{mode:?}: {err}");
+        let expected = if mode == ParityMode::Off { Missing::NotRead } else { Missing::NotPorted };
+        assert!(matches!(&err, VmError::NotYet(n) if n.missing == expected), "{mode:?}: {err}");
         let words = if mode == ParityMode::Off {
             "goes to its Controller, a WillowGame.WillowPlayerController"
         } else {
@@ -190,7 +191,8 @@ fn off_judges_every_context_first_and_reference_keeps_its_order() {
         let last = make(vm, e.object, "ToyLast");
         with_open_controller(vm, e.ai);
         let err = apply(vm, behavior, &[first, e.ai, last]).unwrap_err();
-        assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead), "{mode:?}: {err}");
+        let expected = if mode == ParityMode::Off { Missing::NotRead } else { Missing::NotPorted };
+        assert!(matches!(&err, VmError::NotYet(n) if n.missing == expected), "{mode:?}: {err}");
         assert!(!err.to_string().contains(ow_combat::holds::PARTIAL_WRITES), "{mode:?}: {err}");
         match mode {
             ParityMode::Off => {
@@ -268,7 +270,7 @@ fn the_preflight_refuses_a_template_component_before_any_script() {
     .unwrap();
     let err = apply(vm, behavior, &[first_ctx, second_ctx]).unwrap_err();
     assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what == ow_combat::holds::TEMPLATE_COMPONENT),
+        matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotPorted && n.what == ow_combat::holds::TEMPLATE_COMPONENT),
         "{err}"
     );
     assert_eq!(*seen.borrow(), [], "no context's script ran");

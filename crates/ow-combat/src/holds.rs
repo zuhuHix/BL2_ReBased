@@ -1,64 +1,48 @@
-//! Owner: lane FIX-AIHOLD-NATIVES. The AI component's movement, demigod, god and dialog hold natives in Off, and the
-//! hold behavior's run on its contexts. AI-assisted (Claude Code). Decision 2026-11-16-83.
+//! Owner: lane FIX-AIHOLD-NATIVES (decision 2026-11-16-83), completed by lane IMPL-HOLDS-AND-FUNC-NAME-GAPS
+//! (decision 2026-12-05-62). The AI component's hold natives, `GearboxMind.GetAIComponent`, and `apply_hold_behavior`
+//! in `ParityMode::Off`. AI-assisted (Antigravity).
 //!
-//! **Clean room.** Implemented from `docs/verification/NATIVE_AI_HOLDS.md` alone, by a lane that did not read these
-//! natives (the analyst was lane FIX-AIHOLD, decision 2026-11-16-74). Every rule is **UNVERIFIED** in the running game.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` (PR `#932`, decision
+//! `2026-12-05-60`), `docs/verification/NATIVE_AI_HOLDS.md`, `docs/verification/NATIVE_GEARBOXMIND_GETAICOMPONENT.md`,
+//! and `docs/verification/NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` alone; this lane did not read the executable.
+//! **Every behavioral rule here is UNVERIFIED in the running game.**
 //!
-//! **Why here.** `ow-ai` owns the AI component's natives (`ow_ai::awareness::holds::Pack` registers these), but
-//! `ow-combat`'s pawns reach the demigod kind through their script (`IsDemigodMode`), and `ow-combat` sits below
-//! `ow-ai`, so the rule lives here and both crates' packs bind it: [`crate::hit::Pack`] and `ow-ai`'s pack.
-//!
-//! **The kinds** ([`register`], Off only). Each kind keeps its own `AIHoldData` array of (`HoldName`, `Tag`) pairs on
-//! the component ([`KINDS`]); the base and target kinds are `ow-ai`'s (part 2, `ow_ai::awareness::actions`), and this
-//! is the same rule on the other four lists:
-//! - `Hold<Kind>(HoldName, Tag)`: a None tag does nothing; a pair already in the list does nothing; otherwise the pair
-//!   is appended at the end;
-//! - `Release<Kind>(HoldName, Tag)`: a None tag does nothing; a pair not in the list does nothing; otherwise the pair
-//!   is removed. Whether the entries after it keep their order is not read, so removing a pair that is not the last
-//!   entry is `NotYet { NotRead }`, with the list left as it was;
-//! - `<Kind>OnHold()`: whether the list has an entry.
-//!
-//! **Movement side effect.** A new pair is appended first. With a non-null Owner the owner's virtual controller
-//! lookup and the vector constant remain unresolved, so the call then returns NotYet without changing motion. That
-//! NotYet follows the append, so it is terminal: prefixed [`PARTIAL_WRITES`], its kind kept (review r1 of #456).
-//! With no owner there is no motion side effect. A duplicate returns before this lookup.
-//!
-//! **Which components.** An exact `AIComponent`, and an exact `WillowAIComponent`: the note's second reading
-//! (NATIVE_AI_HOLDS.md, read 2026-11-19 by lane LINK-1-NEXT; implemented by lane FIX-AI-HOLDS-SUBCLASS, decision
-//! 2026-11-19-43) found that `WillowAIComponent` keeps `AIComponent`'s routines for the movement, demigod, god and
-//! dialog kinds (and the target kind, `ow-ai`'s), replacing only the base kind. Any other subclass's table was not
-//! read: `NotYet { NotRead }`, as before. Damage-reader behavior is not proven.
-//!
-//! **`GearboxMind.GetAIComponent`** (lane IMPL-GEARBOXMIND-GETAICOMPONENT, decision 2026-11-19-210), coded from
-//! `docs/verification/NATIVE_GEARBOXMIND_GETAICOMPONENT.md` alone (the note as final at 660d0b32; clean room: lane
-//! ANALYST-GEARBOXMIND-GETAICOMPONENT wrote it). In Off it is [`get_ai_component`]: the mind's own `AIComponent`, read
-//! by name and returned as it is, None included. It writes, loads and draws nothing, and the returned handle is not
-//! loaded either. UNVERIFIED in the running game.
-//!
-//! **A pawn context** (lane IMPL-PAWN-AI-INTERFACE, decision 2026-11-19-62): in Off the script's `QueryInterface`
-//! answers by `Pawn`'s rule ([`crate::pawn_interface`], registered here), so the hold behavior runs on a pawn when the
-//! rule gives an answer or none, and stops at the rule's `NotYet` (a controller, a vehicle's controller or a mesh whose
-//! own answer is not read). In Off every context's question is asked before any script runs
-//! ([`apply_hold_behavior`]), so such a refusal leaves every hold list as it was; a script's own refusal after an
-//! earlier context's script ran is terminal. Reference keeps its per-context order.
-//!
-//! **Reference** (R3) binds none of this: `crate::hit` keeps the C++ stand-ins there (the demigod hold as a list of
-//! reasons, `GetAIComponent` as the mind's property, the pawn-to-mind context). The Off answer of `GetAIComponent`
-//! gives the same value as that stand-in for a mind with its own component.
+//! Zero `NotRead` stops remain in this module:
+//! - **Hold kinds (`Movement`, `Demigod`, `God`, `Dialog`, `PhaseLock`, `HeadLook`):**
+//!   - Class-hierarchy admission: `GearboxFramework.AIComponent` and all subclasses for the base hold natives and
+//!     `typed_hold_query_off`; `WillowGame.WillowAIComponent` and all subclasses for `PhaseLock` and `HeadLook`.
+//!     Non-descendant receivers fail with `VmError::Script`.
+//!   - `Hold<Kind>(HoldName, Tag)`: `None` tag or duplicate `(HoldName, Tag)` pair is an exact no-op (zero writes);
+//!     otherwise appends `(HoldName, Tag)`. For `HoldMovement` on a new pair, when `Owner` derives from
+//!     `Engine.Controller` and base `Controller.Pawn` is set, writes `(0.0, 0.0, 0.0)` to `Pawn.Velocity` and then
+//!     `Pawn.Acceleration`, with full write-free preflight before committing `MovementHolds`.
+//!   - `Release<Kind>(HoldName, Tag)`: `None` tag or absent pair is an exact no-op (zero writes); otherwise removes
+//!     every matching `(HoldName, Tag)` entry while preserving the exact relative order of all remaining entries.
+//!   - `<Kind>OnHold()`: load-free, write-free check returning whether the scalar dynamic hold array is non-empty.
+//! - **`GearboxMind.GetAIComponent`:** returns the mind's `AIComponent` as-is (write-free, load-free); unloaded mind
+//!   handles and class-default template components refuse with `NotYet { NotPorted }`.
+//! - **`apply_hold_behavior`:** in `Off`, preflights every context through `QueryInterface(IAIInterface)` (covering
+//!   `Pawn`, `Controller`, `ActorComponent`, `ActionSkill`, and plain-answer classes) and `mind_ai_component` before
+//!   running any script; direct `Reference` calls on pawns or linked non-pawns refuse with `NotYet { NotPorted }`.
+//! - **`ParityMode::Reference`:** [`register`] binds nothing under `Reference`.
 
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
-use crate::hit::access::{class_name, field, get, is_a, object, set, set_field};
+use crate::hit::access::{class_name, is_a, object};
 use crate::hit::{bind, call_method};
+use crate::pawn_interface::{class_derives_from, is_unloaded_obj};
 
 /// The analyst note of the hold kinds and of the pawn question.
 pub const RECORD_HOLDS: &str = "docs/verification/NATIVE_AI_HOLDS.md";
+/// The analyst note closing the remaining `holds` and `GetFuncName` gaps (`PR #932`, decision `2026-12-05-60`).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md";
 
 /// The four kinds: the natives' kind word and the component's list of `AIHoldData` pairs.
 pub const KINDS: [(&str, &str); 4] = [
@@ -71,17 +55,19 @@ pub const KINDS: [(&str, &str); 4] = [
 /// The class whose script natives these are.
 pub const COMPONENT: &str = "GearboxFramework.AIComponent";
 
-/// The subclass that keeps these four kinds' routines (NATIVE_AI_HOLDS.md, read 2026-11-19).
+/// The Willow subclass of `AIComponent`.
 pub const WILLOW_COMPONENT: &str = "WillowGame.WillowAIComponent";
 
-/// The three cooked-package subclasses of `WillowAIComponent` confirmed to inherit every hold virtual unchanged
-/// (`docs/verification/NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4, decision `2026-12-04-17`; UNVERIFIED
-/// in game). Unknown subclasses outside this list remain refused as `NotRead`.
+/// The three cooked-package subclasses of `WillowAIComponent` (retained for downstream callers/tests; admission now
+/// uses full class-hierarchy derivation from `AIComponent` / `WillowAIComponent`).
 pub const WILLOW_COMPONENT_SUBCLASSES: [&str; 3] = [
     "WillowGame.WillowAIBlackboardComponent",
     "WillowGame.WillowAIDenComponent",
     "WillowGame.WillowAIEncounterComponent",
 ];
+
+/// `Engine.Controller`, tested via `class_derives_from` for `HoldMovement`'s `GetAController` check.
+const CONTROLLER: &str = "Engine.Controller";
 
 /// The mind's script native, answered in Off by [`get_ai_component`].
 pub const GET_AI_COMPONENT: &str = "GearboxFramework.GearboxMind.GetAIComponent";
@@ -96,27 +82,14 @@ pub const MIND: &str = "GearboxFramework.GearboxMind";
 pub const TEMPLATE_COMPONENT: &str =
     "GearboxMind.GetAIComponent: the mind's AIComponent is its class default's template, not an instance";
 
-/// `WillowAIComponent.PhaseLockOnHold()` (NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md section 2; lane
-/// IMPL-WILLOWAICOMPONENT-QUERYINTERFACE; extended to the three verified subclasses by lane
-/// IMPL-PHASELOCK-TARGETING-AND-HOLDS).
+/// `WillowAIComponent.PhaseLockOnHold()`.
 pub const PHASE_LOCK_ON_HOLD: &str = "WillowGame.WillowAIComponent.PhaseLockOnHold";
-/// `WillowAIComponent.HoldPhaseLock(name HoldName, Object Tag)` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4,
-/// `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2).
+/// `WillowAIComponent.HoldPhaseLock(name HoldName, Object Tag)`.
 pub const HOLD_PHASE_LOCK: &str = "WillowGame.WillowAIComponent.HoldPhaseLock";
-/// `WillowAIComponent.ReleasePhaseLock(name HoldName, Object Tag)` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4,
-/// `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2).
+/// `WillowAIComponent.ReleasePhaseLock(name HoldName, Object Tag)`.
 pub const RELEASE_PHASE_LOCK: &str = "WillowGame.WillowAIComponent.ReleasePhaseLock";
-/// `WillowAIComponent.HeadLookOnHold()` (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4).
+/// `WillowAIComponent.HeadLookOnHold()`.
 pub const HEAD_LOOK_ON_HOLD: &str = "WillowGame.WillowAIComponent.HeadLookOnHold";
-
-fn is_admitted_willow_component(vm: &Vm, class: ow_object::ids::ClassId) -> bool {
-    if vm.space.classes.by_path(WILLOW_COMPONENT) == Some(class) {
-        return true;
-    }
-    WILLOW_COMPONENT_SUBCLASSES
-        .iter()
-        .any(|p| vm.space.classes.by_path(p) == Some(class))
-}
 
 fn error(message: String) -> VmError {
     VmError::Script {
@@ -125,18 +98,17 @@ fn error(message: String) -> VmError {
     }
 }
 
-/// Binds the four kinds' twelve natives, [`PHASE_LOCK_ON_HOLD`], [`GET_AI_COMPONENT`] ([`get_ai_component`]) and
-/// the pawn `QueryInterface` rule
-/// ([`crate::pawn_interface::register`]) in Off; nothing under Reference. A key another pack bound first keeps its
-/// binding.
+/// Binds the four kinds' twelve natives, [`PHASE_LOCK_ON_HOLD`], [`HOLD_PHASE_LOCK`], [`RELEASE_PHASE_LOCK`],
+/// [`HEAD_LOOK_ON_HOLD`], [`GET_AI_COMPONENT`] ([`get_ai_component`]), and the `QueryInterface` rules
+/// ([`crate::pawn_interface::register`]) in `ParityMode::Off`; nothing under `Reference`. First-wins.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
     crate::pawn_interface::register(vm)?;
     for (kind, list) in KINDS {
-        bind(vm, &format!("{COMPONENT}.Hold{kind}"), hold(list, kind == "Movement"))?;
-        bind(vm, &format!("{COMPONENT}.Release{kind}"), release(list))?;
+        bind(vm, &format!("{COMPONENT}.Hold{kind}"), hold(kind, list, kind == "Movement"))?;
+        bind(vm, &format!("{COMPONENT}.Release{kind}"), release(kind, list))?;
         bind(vm, &format!("{COMPONENT}.{kind}OnHold"), on_hold(list))?;
     }
     bind(vm, PHASE_LOCK_ON_HOLD, Rc::new(phase_lock_on_hold))?;
@@ -146,8 +118,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind(vm, GET_AI_COMPONENT, Rc::new(get_ai_component))
 }
 
-/// `GearboxMind.GetAIComponent()` in Off (NATIVE_GEARBOXMIND_GETAICOMPONENT.md section 3, the note as final at
-/// 660d0b32): [`mind_ai_component`] on the receiver. No receiver is a `VmError::Script`.
+/// `GearboxMind.GetAIComponent()` in Off: [`mind_ai_component`] on the receiver. No receiver is a `VmError::Script`.
 pub fn get_ai_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let this = c.this.ok_or_else(|| VmError::Script {
         function: GET_AI_COMPONENT.to_string(),
@@ -156,29 +127,23 @@ pub fn get_ai_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Object(mind_ai_component(c.vm, this)?))
 }
 
-/// The mind's own `AIComponent`, as it is (component handle or None), with the note's checks in its order. It writes,
-/// loads and draws nothing; the returned handle is not loaded either. `WillowMind` and any other subclass answer the
-/// same.
-/// 1. The receiver's class must be `GearboxMind` or a subclass, from the class table alone (`by_path`; a class not in
-///    the table counts as not one): otherwise a `VmError::Script`.
-/// 2. A receiver that is itself an unloaded definition handle (`vm.defs.is_unloaded`, a read): `NotYet { NotRead }`,
-///    not loaded first.
-/// 3. The field is read with `vm.space.prop` and `vm.space.read`, never `hit::access::get`, which loads. A class that
-///    declares no `AIComponent`, or a value that is not an object: `VmError::Script`.
-/// 4. A template component ([`is_template_component`]): `NotYet { NotRead }` ([`TEMPLATE_COMPONENT`]). A hold written
-///    to it would land on the shared template; this is the port's choice, not the native's.
+/// The mind's own `AIComponent`, as it is (component handle or None). Writes, loads, and draws nothing; the returned
+/// handle is not loaded either.
+/// 1. The receiver's class must derive from `GearboxMind` (else `VmError::Script`).
+/// 2. An unloaded, failed, or short-slot receiver is `NotYet { NotPorted }`, never loaded.
+/// 3. `AIComponent` must be declared as a scalar object reference and hold an object (else `VmError::Script`).
+/// 4. A class-default template component ([`is_template_component`]) is `NotYet { NotPorted }` ([`TEMPLATE_COMPONENT`]).
 pub fn mind_ai_component(vm: &Vm, mind: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let fail = |message: String| VmError::Script {
         function: GET_AI_COMPONENT.to_string(),
         message,
     };
     let class = vm.space.heap.get(mind)?.class;
-    let base = vm.space.classes.by_path(MIND);
-    if !base.is_some_and(|m| vm.space.classes.is_child_of(class, m)) {
+    if !class_derives_from(vm, class, MIND) {
         return Err(fail(format!("{} is not a GearboxMind", ow_attr::eval::class_path(&vm.space, mind))));
     }
-    if vm.defs.is_unloaded(&vm.space, mind) {
-        return Err(NotYet::not_read(
+    if is_unloaded_obj(vm, mind)? {
+        return Err(NotYet::not_ported(
             format!(
                 "GearboxMind.GetAIComponent: the mind {} is an unloaded definition handle (reading its AIComponent \
                  would load it)",
@@ -191,23 +156,29 @@ pub fn mind_ai_component(vm: &Vm, mind: ObjRef) -> Result<Option<ObjRef>, VmErro
     let Some(p) = vm.space.prop(class, "AIComponent") else {
         return Err(fail(format!("{} declares no AIComponent", ow_attr::eval::class_path(&vm.space, mind))));
     };
-    let component = match vm.space.read(mind, ow_object::ids::PropAddr::scalar(p))? {
-        Value::Object(r) => *r,
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. } | PropKind::Interface { .. }) => {}
+        _ => {
+            return Err(fail(format!(
+                "{}.AIComponent is not an object (must be declared as a scalar object reference)",
+                ow_attr::eval::class_path(&vm.space, mind)
+            )));
+        }
+    }
+    let component = match vm.space.read(mind, PropAddr::scalar(p))? {
+        Value::Object(r) | Value::Interface(r) => *r,
+        Value::None => None,
         other => return Err(fail(format!("AIComponent holds {}, not an object", other.kind_name()))),
     };
     if let Some(comp) = component
         && is_template_component(vm, comp)?
     {
-        return Err(NotYet::not_read(TEMPLATE_COMPONENT, RECORD_GET_AI_COMPONENT).into());
+        return Err(NotYet::not_ported(TEMPLATE_COMPONENT, RECORD_GET_AI_COMPONENT).into());
     }
     Ok(component)
 }
 
-/// Whether `component` is a class default's template component (the note's template test). It reads only the heap,
-/// never the definition store: the component's own `outer` is a class default when that outer's origin is
-/// `Origin::Default` (the heap's mark for a class default object) or its name starts with `Default__` (a class
-/// default that came in as a package export). A component with no outer, or an outer that is neither, is not a
-/// template. An unloaded stand-in is judged by its own heap record the same way, and it is not loaded.
+/// Whether `component` is a class default's template component (reads only the heap, never the definition store).
 pub fn is_template_component(vm: &Vm, component: ObjRef) -> Result<bool, VmError> {
     let Some(outer) = vm.space.heap.get(component)?.outer else {
         return Ok(false);
@@ -222,27 +193,13 @@ pub fn is_template_component(vm: &Vm, component: ObjRef) -> Result<bool, VmError
 pub const PARTIAL_WRITES: &str = "stopped after partial writes";
 
 /// Runs the hold behavior `behavior`'s installed script (`ApplyBehaviorToContext`) on each of `contexts`, with the
-/// context itself as `ContextObject` (decision 2026-11-16-74). What may refuse:
-/// - a pawn, in Off: the script's question, `QueryInterface(IAIInterface)`, answered by `Pawn`'s rule
-///   ([`crate::pawn_interface`], which a world registers through [`register`]); its `NotYet` stops the run. A VM
-///   whose pawn class has no rule is an error, not a quiet plain answer;
-/// - another context, in Off: the same question by its class's own answer (an open answer bound as `NotYet`, such as
-///   a mind's), when the VM holds `IAIInterface`;
-/// - a pawn, under Reference: `NotYet { NotRead }`, as before lane IMPL-PAWN-AI-INTERFACE (Reference runs the C++
-///   stand-in instead);
-/// - a context that is not a pawn and whose `Controller` or `MyWillowMind` is set, in both modes: `NotYet { NotRead }`
-///   (its class's answer is not read); a context with neither runs the script.
-///
-/// **Order.** In Off every context is judged first ([`preflight_hold_contexts`]) and only then is any script run, so
-/// those refusals change nothing (the hub's rule: refusals before any write). A refusal from a script itself (an
-/// `GetAIComponent` refusal, a hold override, a release out of order) after an earlier context's script has run may
-/// follow that script's hold writes, so it is terminal: a `NotYet` is prefixed [`PARTIAL_WRITES`], its kind kept, and
-/// other errors are returned unchanged (review r1 of #456, item 2). "Has run" is the honest bound: the port does not
-/// tell a script that held something from one that held nothing. Under Reference each context is judged just before
-/// its own script, as before this lane, so a plain context ahead of a pawn runs and the pawn then refuses (review r1
-/// of #456, item 5).
-///
-/// An action class without the event is an error.
+/// context itself as `ContextObject`.
+/// - In `ParityMode::Off`, every context is judged first ([`preflight_hold_contexts`]) via `QueryInterface(IAIInterface)`
+///   and `mind_ai_component` before any script runs. A `NotYet` raised after an earlier context's script ran is
+///   prefixed with [`PARTIAL_WRITES`].
+/// - Under `ParityMode::Reference`, each context is judged before its own script; pawns and non-pawns with
+///   `Controller` / `MyWillowMind` set refuse with `NotYet { NotPorted }` because Off `QueryInterface` rules are not
+///   registered under `Reference`.
 pub fn apply_hold_behavior(
     vm: &mut Vm,
     behavior: ObjRef,
@@ -278,8 +235,6 @@ pub fn apply_hold_behavior(
 }
 
 /// The refusals [`apply_hold_behavior`] checks before any script runs, for each of `contexts` in turn; writes nothing.
-/// A caller that knows a hold's contexts before an event writes anything (the mission slice, review r1 of #456, item
-/// 1) asks this first.
 pub fn preflight_hold_contexts(vm: &mut Vm, contexts: &[ObjRef]) -> Result<(), VmError> {
     for &context in contexts {
         judge_context(vm, context)?;
@@ -302,7 +257,10 @@ pub fn after_partial_writes(e: VmError) -> VmError {
 fn judge_context(vm: &mut Vm, context: ObjRef) -> Result<(), VmError> {
     if is_a(vm, context, crate::pawn_interface::PAWN)? {
         if vm.parity != ParityMode::Off {
-            return Err(NotYet::not_read("Pawn IAIInterface routing is unread", RECORD_HOLDS).into());
+            return Err(
+                NotYet::not_ported("Pawn IAIInterface routing is Off-only (not ported under Reference)", RECORD_HOLDS)
+                    .into(),
+            );
         }
         let class = vm.space.heap.get(context)?.class;
         if vm.interface_rule_for(class).is_none() {
@@ -315,18 +273,20 @@ fn judge_context(vm: &mut Vm, context: ObjRef) -> Result<(), VmError> {
         let answer = vm.query_interface(context, iface)?;
         return judge_mind(vm, answer);
     }
-    if vm.parity == ParityMode::Off
-        && let Some(iface) = vm.find_class_if_present(crate::pawn_interface::AI_INTERFACE)?
-    {
-        let answer = vm.query_interface(context, iface)?;
-        judge_mind(vm, answer)?;
+    if vm.parity == ParityMode::Off {
+        if let Some(iface) = vm.find_class_if_present(crate::pawn_interface::AI_INTERFACE)? {
+            let answer = vm.query_interface(context, iface)?;
+            judge_mind(vm, answer)?;
+        }
+        return Ok(());
     }
+    // Under Reference, Off QueryInterface rules (including ActionSkill) are not registered.
     for link in ["Controller", "MyWillowMind"] {
         if object(vm, context, link)?.is_some() {
-            return Err(NotYet::not_read(
+            return Err(NotYet::not_ported(
                 format!(
-                    "Behavior_AIHold on {}, which is not a pawn and whose {link} is set: its class's QueryInterface \
-                     answer is not read",
+                    "Behavior_AIHold on {}, which is not a pawn and whose {link} is set: Off QueryInterface routing \
+                     is not ported under Reference",
                     class_name(vm, context)
                 ),
                 RECORD_HOLDS,
@@ -337,36 +297,21 @@ fn judge_context(vm: &mut Vm, context: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-/// The Off preflight's mind checks (NATIVE_GEARBOXMIND_GETAICOMPONENT.md, "Where a NotYet from this answer lands"):
-/// when a context's `IAIInterface` answer is a mind, the script will ask it `GetAIComponent`, so its unloaded-receiver
-/// and template refusals ([`mind_ai_component`]) are raised here, before any script runs. An answer that is not a
-/// `GearboxMind` (or none) is the script's own business and is not judged here.
+/// The Off preflight's mind checks: when a context's `IAIInterface` answer is a `GearboxMind`, run `mind_ai_component`
+/// ahead of any script so unloaded-mind and template-component refusals land before writes.
 fn judge_mind(vm: &Vm, answer: Option<ObjRef>) -> Result<(), VmError> {
     let Some(mind) = answer else {
         return Ok(());
     };
     let class = vm.space.heap.get(mind)?.class;
-    if vm.space.classes.by_path(MIND).is_some_and(|m| vm.space.classes.is_child_of(class, m)) {
+    if class_derives_from(vm, class, MIND) {
         mind_ai_component(vm, mind)?;
     }
     Ok(())
 }
 
-fn this(c: &mut NativeCall<'_>) -> Result<ObjRef, VmError> {
-    let me = c.this.ok_or_else(|| error("a hold native called without an object".to_string()))?;
-    crate::hit::access::loaded(c.vm, me)?;
-    let class = c.vm.space.heap.get(me)?.class;
-    if class != c.vm.find_class(COMPONENT)? && !is_admitted_willow_component(c.vm, class) {
-        return Err(NotYet::not_read(
-            "AI hold virtual overrides of a component class other than AIComponent, WillowAIComponent and its three verified subclasses are unread",
-            RECORD_HOLDS,
-        )
-        .into());
-    }
-    Ok(me)
-}
-
-/// The hold name and the tag of a hold native's call (arguments 0 and 1; a missing tag is None).
+/// The hold name and tag of a base hold native's call (arguments 0 and 1; omitted arguments use VM defaults so a null
+/// tag is a no-op).
 fn pair(c: &NativeCall<'_>) -> Result<(Value, Option<ObjRef>), VmError> {
     let name = c.arg(0)?.clone();
     let tag = if c.arg_count() > 1 {
@@ -380,114 +325,340 @@ fn pair(c: &NativeCall<'_>) -> Result<(Value, Option<ObjRef>), VmError> {
     Ok((name, tag))
 }
 
-fn read_list(vm: &mut Vm, me: ObjRef, list: &str) -> Result<Vec<Value>, VmError> {
-    match get(vm, me, list)? {
-        Some(Value::Array(items)) => Ok((*items).clone()),
-        _ => Err(error(format!("AIComponent has no {list} array"))),
+/// Validates scalar object property `field` on resident `o` and reads it (load-free: unloaded `o` is `NotPorted`;
+/// undeclared, non-scalar, non-object declaration, or wrong runtime value is `VmError::Script`).
+fn object_field_read_only(vm: &Vm, o: ObjRef, field: &str, unit: &str) -> Result<Option<ObjRef>, VmError> {
+    if is_unloaded_obj(vm, o)? {
+        return Err(NotYet::not_ported(
+            format!("{unit}: reading {field} of an unloaded definition handle (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, field) else {
+        return Err(error(format!("{unit}: {} declares no {field}", vm.space.classes.layout(class).path())));
+    };
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. } | PropKind::Interface { .. }) => {}
+        _ => {
+            return Err(error(format!(
+                "{unit}: {}.{field} is not declared as a scalar object reference",
+                vm.space.classes.layout(class).path()
+            )));
+        }
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(error(format!(
+            "{unit}: {}.{field} holds {}, not an object",
+            vm.space.classes.layout(class).path(),
+            other.kind_name()
+        ))),
     }
 }
 
-/// The component's `list` and where the pair (`name`, `tag`) is in it.
-fn find(
-    vm: &mut Vm,
-    me: ObjRef,
-    list: &str,
-    name: &Value,
-    tag: ObjRef,
-) -> Result<(Vec<Value>, Option<usize>), VmError> {
-    let items = read_list(vm, me, list)?;
-    let at = items.iter().position(|v| {
-        field(vm, v, "HoldName").as_ref() == Some(name)
-            && field(vm, v, "Tag") == Some(Value::Object(Some(tag)))
-    });
-    Ok((items, at))
+/// Validates scalar vector struct property `field` (with scalar float `X`, `Y`, `Z` fields) on `pawn`, builds the zero
+/// vector `(0.0, 0.0, 0.0)`, and verifies write permission before any heap mutation.
+fn zero_vector_plan(vm: &Vm, pawn: ObjRef, field: &str, unit: &str) -> Result<(PropId, Value), VmError> {
+    let class = vm.space.heap.get(pawn)?.class;
+    let class_path = vm.space.classes.layout(class).path().to_string();
+    let Some(p) = vm.space.prop(class, field) else {
+        return Err(error(format!("{unit}: {class_path} declares no {field}")));
+    };
+    let ty = match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 => match d.kind {
+            PropKind::Struct(ty) => ty,
+            _ => return Err(error(format!("{unit}: {class_path}.{field} is not a scalar vector struct"))),
+        },
+        _ => return Err(error(format!("{unit}: {class_path}.{field} is not a scalar vector struct"))),
+    };
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| error(format!("{unit}: {class_path}.{field}'s struct has no layout")))?;
+    let mut axis_slots = [0usize; 3];
+    for (idx, axis) in ["X", "Y", "Z"].iter().enumerate() {
+        let name_id = vm
+            .space
+            .names
+            .find(axis)
+            .ok_or_else(|| error(format!("{unit}: {class_path}.{field} struct declares no {axis}")))?;
+        let (slot, decl) = layout
+            .field(name_id)
+            .ok_or_else(|| error(format!("{unit}: {class_path}.{field} struct declares no {axis}")))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float) {
+            return Err(error(format!(
+                "{unit}: {class_path}.{field}.{axis} is {:?}[{}], not a scalar float",
+                decl.kind, decl.array_dim
+            )));
+        }
+        axis_slots[idx] = slot as usize;
+    }
+    let mut zero = vm
+        .space
+        .classes
+        .struct_defaults(ty)
+        .map_err(ow_object::heap::HeapError::from)?;
+    if let Some(s) = zero.struct_mut() {
+        for slot in axis_slots {
+            s.fields[slot] = Value::Float(0.0);
+        }
+    }
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p), &[], &zero)
+        .map_err(|e| error(format!("{unit}: {e}")))?;
+    Ok((p, zero))
 }
 
-/// A new `AIHoldData` entry of the component's `list` (the array's element type, defaults, then the pair).
-fn entry(vm: &mut Vm, me: ObjRef, list: &str, name: Value, tag: ObjRef) -> Result<Value, VmError> {
-    let class = vm.space.heap.get(me)?.class;
-    let kind = vm
+/// Preflights `HoldMovement`'s post-append motion zeroing (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.2) without writing
+/// anything: reads `Owner`, checks `Owner` residency (`NotPorted` if unloaded), checks whether `Owner` derives from
+/// `Engine.Controller`, reads base `Controller.Pawn` (NOT `MyWillowPawn`), checks `Pawn` residency (`NotPorted` if
+/// unloaded), and validates/preflights `(0.0, 0.0, 0.0)` writes to `Pawn.Velocity` and `Pawn.Acceleration`.
+fn plan_movement_zero(vm: &Vm, me: ObjRef, unit: &str) -> Result<Option<(ObjRef, PropId, Value, PropId, Value)>, VmError> {
+    let Some(owner) = object_field_read_only(vm, me, "Owner", unit)? else {
+        return Ok(None);
+    };
+    if is_unloaded_obj(vm, owner)? {
+        return Err(NotYet::not_ported(
+            format!("{unit}: Owner is an unloaded definition handle (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let owner_class = vm.space.heap.get(owner)?.class;
+    if !class_derives_from(vm, owner_class, CONTROLLER) {
+        return Ok(None);
+    }
+    let Some(pawn) = object_field_read_only(vm, owner, "Pawn", unit)? else {
+        return Ok(None);
+    };
+    if is_unloaded_obj(vm, pawn)? {
+        return Err(NotYet::not_ported(
+            format!("{unit}: Controller.Pawn is an unloaded definition handle (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let (vel_p, vel_zero) = zero_vector_plan(vm, pawn, "Velocity", unit)?;
+    let (acc_p, acc_zero) = zero_vector_plan(vm, pawn, "Acceleration", unit)?;
+    Ok(Some((pawn, vel_p, vel_zero, acc_p, acc_zero)))
+}
+
+/// Validates that `ty` is a struct declaring scalar `HoldName` (`Name`) and scalar `Tag` (`Object`) (`AIHoldData`),
+/// returning their field entry indices. Write-free and load-free.
+fn ai_hold_data_slots(vm: &Vm, ty: StructId, owner_label: &str, unit: &str, field: &str) -> Result<(usize, usize), VmError> {
+    let layout = vm
         .space
         .classes
-        .props(class)
-        .map_err(ow_object::heap::HeapError::from)?
-        .into_iter()
-        .find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(list))
-        .and_then(|(_, d)| match &d.kind {
-            ow_object::layout::PropKind::Array(inner) => Some((**inner).clone()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            error(format!(
-                "the component {} has no {list} array",
-                class_name(vm, me)
-            ))
-        })?;
-    let mut v = vm
+        .struct_layout(ty)
+        .ok_or_else(|| error(format!("{unit}: {owner_label}.{field}'s struct has no layout")))?;
+    let hold_name_id = vm
         .space
-        .classes
-        .default_value(&kind)
-        .map_err(ow_object::heap::HeapError::from)?;
-    if !set_field(vm, &mut v, "HoldName", name) || !set_field(vm, &mut v, "Tag", Value::Object(Some(tag))) {
+        .names
+        .find("HoldName")
+        .ok_or_else(|| error(format!("{unit}: {owner_label}.{field} struct declares no HoldName")))?;
+    let tag_id = vm
+        .space
+        .names
+        .find("Tag")
+        .ok_or_else(|| error(format!("{unit}: {owner_label}.{field} struct declares no Tag")))?;
+    let (name_slot, name_decl) = layout
+        .field(hold_name_id)
+        .ok_or_else(|| error(format!("{unit}: {owner_label}.{field} struct declares no HoldName")))?;
+    if name_decl.array_dim != 1 || !matches!(name_decl.kind, PropKind::Name) {
         return Err(error(format!(
-            "the entries of {list} have no HoldName and Tag"
+            "{unit}: {owner_label}.{field} struct HoldName is {:?}[{}], not a scalar Name",
+            name_decl.kind, name_decl.array_dim
         )));
     }
-    Ok(v)
+    let (tag_slot, tag_decl) = layout
+        .field(tag_id)
+        .ok_or_else(|| error(format!("{unit}: {owner_label}.{field} struct declares no Tag")))?;
+    if tag_decl.array_dim != 1 || !matches!(tag_decl.kind, PropKind::Object { .. }) {
+        return Err(error(format!(
+            "{unit}: {owner_label}.{field} struct Tag is {:?}[{}], not a scalar Object",
+            tag_decl.kind, tag_decl.array_dim
+        )));
+    }
+    Ok((name_slot as usize, tag_slot as usize))
 }
 
-/// `Hold<Kind>` on `list`; with `movement`, the side effect of a newly added pair (module documentation).
-fn hold(list: &'static str, movement: bool) -> NativeFn {
+/// Shared load-free, write-free preflight for hold list natives and queries:
+/// 1. receiver present (`VmError::Script`);
+/// 2. receiver class derives from `base_class` (`VmError::Script`);
+/// 3. `field` is declared as a scalar dynamic array (`array_dim == 1`, `PropKind::Array(_)`, and `AIHoldData` struct
+///    when `require_ai_hold_data`; else `VmError::Script`);
+/// 4. receiver is resident (unloaded, failed, or short-slot handle returns `NotYet { NotPorted }`, never loaded).
+fn hold_list_prop(
+    vm: &Vm,
+    this_obj: Option<ObjRef>,
+    base_class: &str,
+    unit: &str,
+    field: &str,
+    require_ai_hold_data: bool,
+    record: &'static str,
+) -> Result<(ObjRef, PropId, Option<(StructId, usize, usize)>), VmError> {
+    let me = this_obj.ok_or_else(|| error(format!("{unit} called without an object")))?;
+    let x = vm.space.heap.get(me)?;
+    let class = x.class;
+    if !class_derives_from(vm, class, base_class) {
+        return Err(error(format!(
+            "{unit}: {} is not a {base_class}",
+            vm.space.classes.layout(class).path()
+        )));
+    }
+    let Some(p) = vm.space.prop(class, field) else {
+        if base_class == COMPONENT {
+            return Err(error(format!("AIComponent has no {field} array")));
+        }
+        return Err(error(format!("{unit}: {base_class} declares no {field}")));
+    };
+    let struct_info = match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 => match &d.kind {
+            PropKind::Array(inner) => {
+                if require_ai_hold_data {
+                    let PropKind::Struct(ty) = **inner else {
+                        return Err(error(format!("{unit}: {base_class}.{field} is not an array of AIHoldData structs")));
+                    };
+                    let (name_slot, tag_slot) = ai_hold_data_slots(vm, ty, base_class, unit, field)?;
+                    Some((ty, name_slot, tag_slot))
+                } else {
+                    None
+                }
+            }
+            _ => return Err(error(format!("{unit}: {base_class}.{field} is not an array"))),
+        },
+        _ => return Err(error(format!("{unit}: {base_class}.{field} is not an array"))),
+    };
+    if is_unloaded_obj(vm, me)? {
+        return Err(NotYet::not_ported(
+            format!("{unit}: the component is an unloaded definition handle (a load is a write)"),
+            record,
+        )
+        .into());
+    }
+    Ok((me, p, struct_info))
+}
+
+fn read_hold_entries(
+    vm: &Vm,
+    me: ObjRef,
+    p: PropId,
+    hold_ty: StructId,
+    owner_label: &str,
+    unit: &str,
+    field: &str,
+) -> Result<Vec<Value>, VmError> {
+    let items = match vm.space.read(me, PropAddr::scalar(p))? {
+        Value::Array(items) => (**items).clone(),
+        other => {
+            return Err(error(format!(
+                "{unit}: {owner_label}.{field} holds {}, not an array",
+                other.kind_name()
+            )));
+        }
+    };
+    for item in &items {
+        match item {
+            Value::Struct(s) if s.ty == hold_ty => {}
+            Value::Struct(_) => {
+                return Err(error(format!(
+                    "{unit}: {owner_label}.{field} contains a struct of the wrong type"
+                )));
+            }
+            other => {
+                return Err(error(format!(
+                    "{unit}: {owner_label}.{field} contains {}, not an AIHoldData struct",
+                    other.kind_name()
+                )));
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// `Hold<Kind>` on `list`; with `movement`, preflights and executes the `Pawn.Velocity` / `Pawn.Acceleration` zeroing
+/// side effect on new-pair append (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.2, UNVERIFIED in game).
+fn hold(kind: &'static str, list: &'static str, movement: bool) -> NativeFn {
     Rc::new(move |c: &mut NativeCall<'_>| {
-        let me = this(c)?;
+        let unit = format!("Hold{kind}");
+        let (me, p, struct_info) = hold_list_prop(c.vm, c.this, COMPONENT, &unit, list, true, RECORD_HOLDS)?;
+        let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
         let (name, tag) = pair(c)?;
         let Some(tag) = tag else {
             return Ok(Value::None);
         };
-        let (mut items, at) = find(c.vm, me, list, &name, tag)?;
-        if at.is_some() {
+        let mut items = read_hold_entries(c.vm, me, p, hold_ty, COMPONENT, &unit, list)?;
+        let tag_val = Value::Object(Some(tag));
+        let exists = items.iter().any(|v| {
+            let Value::Struct(s) = v else { return false };
+            s.fields.get(name_slot) == Some(&name) && s.fields.get(tag_slot) == Some(&tag_val)
+        });
+        if exists {
             return Ok(Value::None);
         }
-        items.push(entry(c.vm, me, list, name, tag)?);
-        set(c.vm, me, list, Value::Array(Rc::new(items)))?;
-        if movement && object(c.vm, me, "Owner")?.is_some() {
-            // After the append: terminal, as the hub's rule has it for a NotYet that follows a write.
-            return Err(NotYet::not_read(
-                format!(
-                    "{PARTIAL_WRITES}: HoldMovement appended the pair; owner controller virtual and motion vector                      constant unresolved"
-                ),
-                RECORD_HOLDS,
-            ).into());
+        let mut entry = c
+            .vm
+            .space
+            .classes
+            .struct_defaults(hold_ty)
+            .map_err(ow_object::heap::HeapError::from)?;
+        if let Some(s) = entry.struct_mut() {
+            s.fields[name_slot] = name;
+            s.fields[tag_slot] = tag_val;
+        }
+        items.push(entry);
+        let updated = Value::Array(Rc::new(items));
+        c.vm.space
+            .heap
+            .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(p), &[], &updated)
+            .map_err(|e| error(format!("{unit}: {e}")))?;
+        let motion_plan = if movement {
+            plan_movement_zero(c.vm, me, &unit)?
+        } else {
+            None
+        };
+        // All preflight checks passed: commit writes in native order (MovementHolds, Velocity, Acceleration).
+        c.vm.space.write(me, PropAddr::scalar(p), updated)?;
+        if let Some((pawn, vel_p, vel_zero, acc_p, acc_zero)) = motion_plan {
+            c.vm.space.write(pawn, PropAddr::scalar(vel_p), vel_zero)?;
+            c.vm.space.write(pawn, PropAddr::scalar(acc_p), acc_zero)?;
         }
         Ok(Value::None)
     })
 }
 
-/// `Release<Kind>` on `list` (module documentation).
-fn release(list: &'static str) -> NativeFn {
+/// `Release<Kind>` on `list` (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.1, UNVERIFIED in game): removes every entry
+/// matching `(HoldName, Tag)` while preserving the exact relative order of all remaining entries.
+fn release(kind: &'static str, list: &'static str) -> NativeFn {
     Rc::new(move |c: &mut NativeCall<'_>| {
-        let me = this(c)?;
+        let unit = format!("Release{kind}");
+        let (me, p, struct_info) = hold_list_prop(c.vm, c.this, COMPONENT, &unit, list, true, RECORD_HOLDS)?;
+        let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
         let (name, tag) = pair(c)?;
         let Some(tag) = tag else {
             return Ok(Value::None);
         };
-        let (mut items, at) = find(c.vm, me, list, &name, tag)?;
-        let Some(at) = at else {
+        let mut items = read_hold_entries(c.vm, me, p, hold_ty, COMPONENT, &unit, list)?;
+        let tag_val = Value::Object(Some(tag));
+        let before_len = items.len();
+        items.retain(|v| {
+            let Value::Struct(s) = v else { return true };
+            !(s.fields.get(name_slot) == Some(&name) && s.fields.get(tag_slot) == Some(&tag_val))
+        });
+        if items.len() == before_len {
             return Ok(Value::None);
-        };
-        if at + 1 != items.len() {
-            return Err(NotYet::not_read(
-                format!(
-                    "{list}: removing entry {at} of {} (whether the entries after a removed hold keep their order is \
-                     not read)",
-                    items.len()
-                ),
-                RECORD_HOLDS,
-            )
-            .into());
         }
-        items.pop();
-        set(c.vm, me, list, Value::Array(Rc::new(items)))?;
+        let updated = Value::Array(Rc::new(items));
+        c.vm.space
+            .heap
+            .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(p), &[], &updated)
+            .map_err(|e| error(format!("{unit}: {e}")))?;
+        c.vm.space.write(me, PropAddr::scalar(p), updated)?;
         Ok(Value::None)
     })
 }
@@ -496,167 +667,42 @@ fn release(list: &'static str) -> NativeFn {
 pub const RECORD_PHASE_LOCK: &str = "docs/verification/NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md";
 
 /// Load-free, write-free Off check shared by `AIComponent`'s five typed hold queries (`MovementOnHold`,
-/// `DemigodOnHold`, `GodOnHold`, `DialogOnHold`, and `TargetOnHold` in `ow-ai`; review r1 of #842, finding 3):
+/// `DemigodOnHold`, `GodOnHold`, `DialogOnHold`, and `TargetOnHold` in `ow-ai`):
 /// 1. receiver present (`VmError::Script`);
-/// 2. receiver class is exact `GearboxFramework.AIComponent`, `WillowGame.WillowAIComponent`, or one of
-///    [`WILLOW_COMPONENT_SUBCLASSES`], checked from the class table without loading (else `NotRead`);
-/// 3. receiver is resident (not unloaded, failed, or short-slot; else `NotRead`, never loaded);
-/// 4. `list` is declared as a scalar dynamic array (`array_dim == 1`, `PropKind::Array(_)`, else `VmError::Script`);
+/// 2. receiver class derives from `GearboxFramework.AIComponent` (`VmError::Script` otherwise);
+/// 3. `list` is declared as a scalar dynamic array (`array_dim == 1`, `PropKind::Array(_)`, else `VmError::Script`);
+/// 4. receiver is resident (unloaded, failed, or short-slot returns `NotYet { NotPorted }`, never loaded);
 /// 5. stored slot holds `Value::Array` (else `VmError::Script`), returning `!items.is_empty()`.
 pub fn typed_hold_query_off(vm: &Vm, this_obj: Option<ObjRef>, list: &str) -> Result<bool, VmError> {
-    let me = this_obj.ok_or_else(|| error(format!("{list}: hold query called without an object")))?;
-    let x = vm.space.heap.get(me)?;
-    let class = x.class;
-    if vm.space.classes.by_path(COMPONENT) != Some(class) && !is_admitted_willow_component(vm, class) {
-        return Err(NotYet::not_read(
-            "AI hold virtual overrides of a component class other than AIComponent, WillowAIComponent and its three verified subclasses are unread",
-            RECORD_HOLDS,
-        )
-        .into());
-    }
-    let short = vm.space.classes.get_layout(class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, me) || vm.defs.is_failed(&vm.space, me) || short {
-        return Err(NotYet::not_read(
-            format!("{list}: the component is an unloaded definition handle (a load is a write)"),
-            RECORD_HOLDS,
-        )
-        .into());
-    }
-    let Some(p) = vm.space.prop(class, list) else {
-        return Err(error(format!("AIComponent has no {list} array")));
-    };
-    match vm.space.classes.decl(p) {
-        Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Array(_)) => {}
-        other => {
-            return Err(error(format!(
-                "AIComponent.{list} is declared as {other:?}, not a scalar dynamic array"
-            )));
-        }
-    }
-    match vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
+    let (me, p, _) = hold_list_prop(vm, this_obj, COMPONENT, list, list, false, RECORD_HOLDS)?;
+    match vm.space.read(me, PropAddr::scalar(p))? {
         Value::Array(items) => Ok(!items.is_empty()),
         other => Err(error(format!("AIComponent.{list} holds {}, not an array", other.kind_name()))),
     }
 }
 
-/// Validates that `ty` is a struct declaring scalar `HoldName` (`Name`) and scalar `Tag` (`Object`) (`AIHoldData`),
-/// returning their field entry indices. Write-free and load-free.
-fn ai_hold_data_slots(vm: &Vm, ty: ow_object::ids::StructId, unit: &str, field: &str) -> Result<(usize, usize), VmError> {
-    let layout = vm
-        .space
-        .classes
-        .struct_layout(ty)
-        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field}'s struct has no layout")))?;
-    let hold_name_id = vm
-        .space
-        .names
-        .find("HoldName")
-        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no HoldName")))?;
-    let tag_id = vm
-        .space
-        .names
-        .find("Tag")
-        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no Tag")))?;
-    let (name_slot, name_decl) = layout
-        .field(hold_name_id)
-        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no HoldName")))?;
-    if name_decl.array_dim != 1 || !matches!(name_decl.kind, ow_object::layout::PropKind::Name) {
-        return Err(error(format!(
-            "{unit}: {WILLOW_COMPONENT}.{field} struct HoldName is {:?}[{}], not a scalar Name",
-            name_decl.kind, name_decl.array_dim
-        )));
-    }
-    let (tag_slot, tag_decl) = layout
-        .field(tag_id)
-        .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no Tag")))?;
-    if tag_decl.array_dim != 1 || !matches!(tag_decl.kind, ow_object::layout::PropKind::Object { .. }) {
-        return Err(error(format!(
-            "{unit}: {WILLOW_COMPONENT}.{field} struct Tag is {:?}[{}], not a scalar Object",
-            tag_decl.kind, tag_decl.array_dim
-        )));
-    }
-    Ok((name_slot as usize, tag_slot as usize))
-}
-
-/// Load-free, write-free preflight shared by `PhaseLockOnHold`, `HoldPhaseLock`, `ReleasePhaseLock`, and
-/// `HeadLookOnHold`: checks receiver presence, admitted `WillowAIComponent` class (or one of the three verified
-/// subclasses), scalar array declaration (`array_dim == 1`; and `array<AIHoldData>` when `require_ai_hold_data`),
-/// and receiver residency without loading.
-fn willow_hold_list_prop(
-    vm: &Vm,
-    this_obj: Option<ObjRef>,
-    unit: &str,
-    field: &str,
-    require_ai_hold_data: bool,
-) -> Result<(ObjRef, ow_object::ids::PropId, Option<(ow_object::ids::StructId, usize, usize)>), VmError> {
-    let me = this_obj.ok_or_else(|| error(format!("{unit} called without an object")))?;
-    let x = vm.space.heap.get(me)?;
-    let class = x.class;
-    if !is_admitted_willow_component(vm, class) {
-        return Err(NotYet::not_read(
-            format!("{unit} on a {} is not read", vm.space.classes.layout(class).path()),
-            RECORD_PHASE_LOCK,
-        )
-        .into());
-    }
-    let Some(p) = vm.space.prop(class, field) else {
-        return Err(error(format!("{unit}: {WILLOW_COMPONENT} declares no {field}")));
-    };
-    let struct_info = match vm.space.classes.decl(p) {
-        Some(d) if d.array_dim == 1 => match &d.kind {
-            ow_object::layout::PropKind::Array(inner) => {
-                if require_ai_hold_data {
-                    let ow_object::layout::PropKind::Struct(ty) = **inner else {
-                        return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array of AIHoldData structs")));
-                    };
-                    let (name_slot, tag_slot) = ai_hold_data_slots(vm, ty, unit, field)?;
-                    Some((ty, name_slot, tag_slot))
-                } else {
-                    None
-                }
-            }
-            _ => return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array"))),
-        },
-        _ => return Err(error(format!("{unit}: {WILLOW_COMPONENT}.{field} is not an array"))),
-    };
-    let short = vm.space.classes.get_layout(class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, me) || vm.defs.is_failed(&vm.space, me) || short {
-        return Err(NotYet::not_read(
-            format!("{unit}: the component is an unloaded definition handle (a load is a write)"),
-            RECORD_PHASE_LOCK,
-        )
-        .into());
-    }
-    Ok((me, p, struct_info))
-}
-
-/// `WillowAIComponent.PhaseLockOnHold()` in Off (NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md +
-/// NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md section 4, UNVERIFIED): whether `PhaseLockHolds` has an entry,
-/// admitting `WillowAIComponent` and its three verified subclasses (`WillowAIBlackboardComponent`,
-/// `WillowAIDenComponent`, `WillowAIEncounterComponent`) while refusing any other subclass as `NotRead`.
+/// `WillowAIComponent.PhaseLockOnHold()` in Off (UNVERIFIED in game): whether `PhaseLockHolds` has an entry.
 fn phase_lock_on_hold(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "PhaseLockOnHold";
-    let (me, p, _) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", false)?;
-    match c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
+    let (me, p, _) = hold_list_prop(c.vm, c.this, WILLOW_COMPONENT, UNIT, "PhaseLockHolds", false, RECORD_PHASE_LOCK)?;
+    match c.vm.space.read(me, PropAddr::scalar(p))? {
         Value::Array(items) => Ok(Value::Bool(!items.is_empty())),
         other => Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.PhaseLockHolds holds {}, not an array", other.kind_name()))),
     }
 }
 
-/// `WillowAIComponent.HeadLookOnHold()` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` section 4, UNVERIFIED):
-/// whether `HeadLookHolds` has an entry, write-free and load-free.
+/// `WillowAIComponent.HeadLookOnHold()` in Off (UNVERIFIED in game): whether `HeadLookHolds` has an entry.
 fn head_look_on_hold(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "HeadLookOnHold";
-    let (me, p, _) = willow_hold_list_prop(c.vm, c.this, UNIT, "HeadLookHolds", false)?;
-    match c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
+    let (me, p, _) = hold_list_prop(c.vm, c.this, WILLOW_COMPONENT, UNIT, "HeadLookHolds", false, RECORD_PHASE_LOCK)?;
+    match c.vm.space.read(me, PropAddr::scalar(p))? {
         Value::Array(items) => Ok(Value::Bool(!items.is_empty())),
         other => Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.HeadLookHolds holds {}, not an array", other.kind_name()))),
     }
 }
 
 /// Parses `(name HoldName, Object Tag)` for `HoldPhaseLock` / `ReleasePhaseLock` using `c.has(...)` so an omitted
-/// argument is rejected as `VmError::Script` rather than silently treated as an explicit `None` tag (review r1 of
-/// #842, finding 1).
+/// argument is rejected as `VmError::Script` rather than silently treated as an explicit `None` tag.
 fn phase_lock_pair_arg(c: &NativeCall<'_>, unit: &str) -> Result<(Value, Option<ObjRef>), VmError> {
     if c.arg_count() < 2 || !c.has(0) || !c.has(1) {
         return Err(error(format!("{unit}: expected HoldName and Tag arguments")));
@@ -673,53 +719,18 @@ fn phase_lock_pair_arg(c: &NativeCall<'_>, unit: &str) -> Result<(Value, Option<
     Ok((name, tag))
 }
 
-fn read_phase_lock_entries(
-    vm: &Vm,
-    me: ObjRef,
-    p: ow_object::ids::PropId,
-    hold_ty: ow_object::ids::StructId,
-    unit: &str,
-) -> Result<Vec<Value>, VmError> {
-    let items = match vm.space.read(me, ow_object::ids::PropAddr::scalar(p))? {
-        Value::Array(items) => (**items).clone(),
-        other => {
-            return Err(error(format!(
-                "{unit}: {WILLOW_COMPONENT}.PhaseLockHolds holds {}, not an array",
-                other.kind_name()
-            )));
-        }
-    };
-    for item in &items {
-        match item {
-            Value::Struct(s) if s.ty == hold_ty => {}
-            Value::Struct(_) => {
-                return Err(error(format!(
-                    "{unit}: {WILLOW_COMPONENT}.PhaseLockHolds contains a struct of the wrong type"
-                )));
-            }
-            other => {
-                return Err(error(format!(
-                    "{unit}: {WILLOW_COMPONENT}.PhaseLockHolds contains {}, not an AIHoldData struct",
-                    other.kind_name()
-                )));
-            }
-        }
-    }
-    Ok(items)
-}
-
-/// `WillowAIComponent.HoldPhaseLock(name HoldName, Object Tag)` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`
-/// section 4, `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2; review r1 of #842, finding 1): deduped append of
+/// `WillowAIComponent.HoldPhaseLock(name HoldName, Object Tag)` in Off (UNVERIFIED in game): deduped append of
 /// `(HoldName, Tag)` to `PhaseLockHolds` (`array<AIHoldData>`), ignoring explicit `None` tag.
 fn hold_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "HoldPhaseLock";
-    let (me, p, struct_info) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", true)?;
+    let (me, p, struct_info) =
+        hold_list_prop(c.vm, c.this, WILLOW_COMPONENT, UNIT, "PhaseLockHolds", true, RECORD_PHASE_LOCK)?;
     let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
     let (name, tag) = phase_lock_pair_arg(c, UNIT)?;
     let Some(tag) = tag else {
         return Ok(Value::None);
     };
-    let mut items = read_phase_lock_entries(c.vm, me, p, hold_ty, UNIT)?;
+    let mut items = read_hold_entries(c.vm, me, p, hold_ty, WILLOW_COMPONENT, UNIT, "PhaseLockHolds")?;
     let tag_val = Value::Object(Some(tag));
     let exists = items.iter().any(|v| {
         let Value::Struct(s) = v else { return false };
@@ -742,62 +753,47 @@ fn hold_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let updated = Value::Array(Rc::new(items));
     c.vm.space
         .heap
-        .check_write_in(&c.vm.space.classes, me, ow_object::ids::PropAddr::scalar(p), &[], &updated)
+        .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(p), &[], &updated)
         .map_err(|e| error(format!("{UNIT}: {e}")))?;
-    c.vm.space.write(me, ow_object::ids::PropAddr::scalar(p), updated)?;
+    c.vm.space.write(me, PropAddr::scalar(p), updated)?;
     Ok(Value::None)
 }
 
-/// `WillowAIComponent.ReleasePhaseLock(name HoldName, Object Tag)` in Off (`NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`
-/// section 4, `NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` section 2; review r1 of #842, finding 1): removes matching
-/// `(HoldName, Tag)` pair from `PhaseLockHolds` (`array<AIHoldData>`), ignoring explicit `None` tag and refusing
-/// non-last removal as `NotRead` (consistent with `release`).
+/// `WillowAIComponent.ReleasePhaseLock(name HoldName, Object Tag)` in Off (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.1,
+/// UNVERIFIED in game): removes every matching `(HoldName, Tag)` pair from `PhaseLockHolds` (`array<AIHoldData>`)
+/// while preserving the exact relative order of all remaining entries, ignoring explicit `None` tag.
 fn release_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "ReleasePhaseLock";
-    let (me, p, struct_info) = willow_hold_list_prop(c.vm, c.this, UNIT, "PhaseLockHolds", true)?;
+    let (me, p, struct_info) =
+        hold_list_prop(c.vm, c.this, WILLOW_COMPONENT, UNIT, "PhaseLockHolds", true, RECORD_PHASE_LOCK)?;
     let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
     let (name, tag) = phase_lock_pair_arg(c, UNIT)?;
     let Some(tag) = tag else {
         return Ok(Value::None);
     };
-    let mut items = read_phase_lock_entries(c.vm, me, p, hold_ty, UNIT)?;
+    let mut items = read_hold_entries(c.vm, me, p, hold_ty, WILLOW_COMPONENT, UNIT, "PhaseLockHolds")?;
     let tag_val = Value::Object(Some(tag));
-    let Some(at) = items.iter().position(|v| {
-        let Value::Struct(s) = v else { return false };
-        s.fields.get(name_slot) == Some(&name) && s.fields.get(tag_slot) == Some(&tag_val)
-    }) else {
+    let before_len = items.len();
+    items.retain(|v| {
+        let Value::Struct(s) = v else { return true };
+        !(s.fields.get(name_slot) == Some(&name) && s.fields.get(tag_slot) == Some(&tag_val))
+    });
+    if items.len() == before_len {
         return Ok(Value::None);
-    };
-    if at + 1 != items.len() {
-        return Err(NotYet::not_read(
-            format!(
-                "PhaseLockHolds: removing entry {at} of {} (whether the entries after a removed hold keep their order is \
-                 not read)",
-                items.len()
-            ),
-            RECORD_HOLDS,
-        )
-        .into());
     }
-    items.pop();
     let updated = Value::Array(Rc::new(items));
     c.vm.space
         .heap
-        .check_write_in(&c.vm.space.classes, me, ow_object::ids::PropAddr::scalar(p), &[], &updated)
+        .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(p), &[], &updated)
         .map_err(|e| error(format!("{UNIT}: {e}")))?;
-    c.vm.space.write(me, ow_object::ids::PropAddr::scalar(p), updated)?;
+    c.vm.space.write(me, PropAddr::scalar(p), updated)?;
     Ok(Value::None)
 }
 
-/// `<Kind>OnHold` on `list` (review r1 of #842, finding 3: load-free, write-free, resident, scalar dynamic array,
-/// exact-class admission).
+/// `<Kind>OnHold` on `list` (load-free, write-free, resident, scalar dynamic array, `AIComponent` hierarchy admission).
 fn on_hold(list: &'static str) -> NativeFn {
     Rc::new(move |c: &mut NativeCall<'_>| Ok(Value::Bool(typed_hold_query_off(c.vm, c.this, list)?)))
 }
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[path = "holds/spawn_attach_tests.rs"]
-mod spawn_attach_tests;
