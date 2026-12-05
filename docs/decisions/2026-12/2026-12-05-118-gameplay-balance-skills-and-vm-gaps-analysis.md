@@ -22,21 +22,23 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      the saved `ValueIfNotMatched` value on non-`WillowWeapon` contexts, null type definitions, or misses. Recommended
      `ParityMode::Off` behavior evaluates `ValueIfNotMatched` once before matching and returns that saved value on a miss
      so RNG draw counts match when fallback data is randomized.
-   - `PlayerSkillAttributeValueResolver` casts context to `WillowPlayerController`, calls
-     `PlayerSkillTree.GetSkillState(AssociatedSkill, out State)`, and returns `(float)State.SkillGrade` (from
-     `PlayerSkillTreeSkillData.Grade`) or `0.0`. `GetSkillState` hashes `AssociatedSkill` straight into
-     `SkillDefinitionToIndex` with no null special case, so `AssociatedSkill == None` misses and returns `0.0`.
+   - `PlayerSkillAttributeValueResolver` checks whether the context is a `WillowPlayerController` with a skill tree,
+     queries `PlayerSkillTree.GetSkillState` for `AssociatedSkill`, and returns the resulting skill grade (stored in
+     `PlayerSkillTreeSkillData.Grade`) as a float, or `0.0` on a miss. `GetSkillState` hashes `AssociatedSkill`
+     straight into `SkillDefinitionToIndex` with no null special case, so an absent `AssociatedSkill` misses and
+     returns `0.0`.
 2. **`ow-balance` caps, XP curve, and DLC region stage (`cap.rs:73`, `curve.rs:52`, `stage.rs:200`):**
    - UVHM item stage cap calls `cap = GetMaxExpLevel(local_pc)` (`clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)`).
      Only when `cap == 80` (all three level-cap packs) does it add `min(OverpowerLevelModifier, 10)` (when non-negative);
      every partial pack subset (`50`, `58`, `61`, `69`, `72`) returns `cap` directly with zero Overpower bonus.
-   - `WillowPlayerController.GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when cold or dirty
-     (writing `1.0` to global slot `0` and evaluating the full `GlobalsDefinition.ExpPointsRequiredForLevel` initialization
-     data against `WorldInfo`), then for requested levels other than `1` writes the requested level to global slot `0` and
-     evaluates the full initialization data against `WorldInfo`, truncates toward zero to a 32-bit signed integer, and
-     subtracts cached level-1 (clamping `< 0` to `0`) only when cached level-1 is greater than `0`. (Whether a cold call
-     requesting level `1` performs a second evaluation or reuses the freshly cached baseline, and full dirty-flag triggers
-     beyond globals reloads, remain open/`UNVERIFIED`.)
+   - `WillowPlayerController.GetExpPointsRequiredForLevel` evaluates the requested level (including level `1`) on a
+     **warm** call (writing the requested level to global slot `0` and evaluating the full
+     `GlobalsDefinition.ExpPointsRequiredForLevel` initialization data against `WorldInfo`), truncates toward zero to a
+     32-bit signed integer, and subtracts cached level-1 (clamping `< 0` to `0`) only when cached level-1 is greater than
+     `0`. On a **cold or dirty** call, it refreshes the cached level-1 baseline first (writing `1.0` to global slot `0`
+     and evaluating level `1`), and for requested levels above `1` proceeds to evaluate the requested level; whether a
+     cold call specifically requesting level `1` performs a second evaluation or reuses the freshly cached baseline (and
+     full dirty-flag triggers beyond globals reloads) remains open/`UNVERIFIED`.
    - `WillowRegionDefinition.GetRegionGameStage` (outside UVHM) clamps the 0-based playthrough index against
      `GlobalsDefinition.RegionBalanceData.Num() - 1`, then reads `region.DlcExpansion.RegionBalanceData` (identical
      `Array<PlayThroughData>` layout) when `DlcExpansion != None`, bounds-checks the chosen table, and scans
@@ -48,10 +50,11 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      `DeployableTurretActor` all share the existing `WillowAIPawn` rule.
    - `WillowPawn.SetDefaultPhysics` casts `ObjectArchetype` to `Pawn` and returns immediately as an exact no-op when null
      or not a `Pawn`.
-   - `Actor.SetCollision` early-exits when all three flags match; otherwise drains `Touching` via reciprocal `EndTouch` on
-     `bCollideActors` `true -> false`, clears component collision state, writes the three flags, calls `UpdateComponents(false)`
-     on live actors when `bCollideActors` changed, runs `FindTouchingActors` on `false -> true` (`LayerAbsent("spatial collision")`
-     when headless), fires `CollisionChanged()`, and sets `bNetDirty = true`.
+   - `Actor.SetCollision` exits early when all three flags match; otherwise drains `Touching` via reciprocal untouch when
+     `bCollideActors` transitions from enabled to disabled, clears component collision state, stores the three flags,
+     refreshes components on live actors when `bCollideActors` changed, runs the spatial overlap query when
+     `bCollideActors` transitions from disabled to enabled (`LayerAbsent("spatial collision")` when headless), fires
+     `CollisionChanged`, and marks `bNetDirty` true.
    - `AttributeStartingValuesNew` is pure UnrealScript (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`): each
      `WillowCharacterClassDefinition.AttributeCategory` holds a `Category` string (ignored at runtime) and an `Attributes`
      array of `AttributeBaseValueData`, walked per class in parent-first order right after `AttributeStartingValues`.
@@ -59,19 +62,20 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
    - Complete 9-UPK census shows `WillowPendingLevelPlayerController` is the sole subclass of `WillowPlayerController`; it
      is pure UnrealScript with zero overrides of `GetCurrentPlaythrough`, so removing the `class != base` `NotRead` is safe.
    - `SkillEffectManager.DeactivateAllSkillsForInstigator` walks `ActiveSkills` with a live index and calls
-     `Skill.Deactivate()` (resolved `FName`: `"Deactivate"`, zero arguments) on each non-null skill whose `SkillInstigator`
-     equals the argument (including `None == None`).
+     `Skill.Deactivate` (resolved name `"Deactivate"`, zero arguments) on each non-null skill whose `SkillInstigator`
+     equals the argument (including when both are absent).
 5. **`ow-vm` string-to-float and local delegates (`convert.rs:174`, `delegate.rs:183`):**
    - String-to-float calls `MSVCR100.DLL::_wtof` (VS2010 CRT), which does not parse C99 hex floats or `inf`/`nan`:
      a zero-x-prefixed hex-float string parses `"0"` and returns `0.0`. `ParityMode::Off` should parse decimal prefixes
      only (no `NotRead`); `ParityMode::Reference` can implement IEEE-754 hex float parsing or reclassify to `NotPorted`.
-   - Opcode 42 (`DelegateFunction`) selects either the active frame's local delegate slot or the context object's instance
-     delegate slot and then follows one unified dispatch behavior: a bound live object invokes the stored function name on
-     that object in its class and current state; a pending-kill bound object logs a warning, clears the stored slot in
-     place, and falls through; an unbound delegate invokes its stored function name on the context object when non-empty,
-     else logs a warning and skips arguments (when linked to a source delegate) or invokes the declared fallback function
-     on the context object. `ParityMode::Off` can drop `delegate.rs:183`'s `NotRead` and dispatch bound local delegates
-     identically to instance delegates.
+   - Opcode 66 decimal (`DelegateFunction`) keeps `ow-vm`'s decoded operand roles (`e.bytes[0]` local flag, `e.names[0]`
+     delegate slot/property name, `e.refs[0]` declared fallback function reference), selects either the active frame's
+     local delegate slot or the context object's instance delegate slot, and then follows one unified dispatch behavior:
+     a bound live object invokes the stored function name on that object in its class and current state; a pending-kill
+     bound object logs a warning, clears the stored slot in place, and falls through; an unbound delegate invokes its
+     stored function name on the context object when non-empty, else logs a warning and skips arguments (when linked to a
+     source delegate) or invokes the declared fallback function on the context object. `ParityMode::Off` can drop
+     `delegate.rs:183`'s `NotRead` and dispatch bound local delegates identically to instance delegates.
 
 ### Verification
 

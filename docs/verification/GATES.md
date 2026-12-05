@@ -83,23 +83,25 @@ open: (1) `ManufacturerAttributeValueResolver` (`WillowInventory.GetManufacturer
 non-matching contexts, and `PlayerSkillAttributeValueResolver` hashes `AssociatedSkill == None` into
 `PlayerSkillTree.SkillDefinitionToIndex` -> miss -> `0.0` (reading `PlayerSkillTreeSkillData.Grade`); (2) UVHM item
 stage cap adds `min(OverpowerLevelModifier, 10)` only when `GetMaxExpLevel == 80` and returns the cap directly with zero
-Overpower bonus for partial pack subsets, `GetExpPointsRequiredForLevel` refreshes its cached level-1 baseline first when
-cold or dirty and evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` against
-`WorldInfo` for requested levels other than `1` (shifting/clamping only when cached level-1 `> 0`; whether a cold level-1
-call re-evaluates or reuses the freshly cached baseline and full dirty-flag triggers remain open/`UNVERIFIED`), and `WillowRegionDefinition.GetRegionGameStage`
-reads `DownloadableExpansionDefinition.RegionBalanceData` (clamped against `GlobalsDefinition.RegionBalanceData.Num() - 1`);
-(3) `default_physics.rs:105` is load-free (`LayerAbsent("ow-defs")`), 5-class `WillowPawn.GetDefaultPhysics` census gives
-`ObjectArchetype.Physics` (or `PHYS_Falling`) for `WillowPawn`/`WillowPlayerPawn` and shared AI logic for
-`WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor`, null/non-`Pawn` `ObjectArchetype` is an exact no-op in
-`SetDefaultPhysics`, `Actor.SetCollision` runs reciprocal `EndTouch`, 3 flag writes, `UpdateComponents(false)`,
-`FindTouchingActors`, `CollisionChanged()`, and `bNetDirty = true`, and `AttributeStartingValuesNew` is pure script
-(`WillowPawn.GetAttributeStartingValuesFromCharacterClass` walking `AttributeCategory.Attributes`); (4)
-`WillowPendingLevelPlayerController` is the sole `WillowPlayerController` subclass (pure script, zero
-`GetCurrentPlaythrough` overrides) and `SkillEffectManager.DeactivateAllSkillsForInstigator` calls `Skill.Deactivate()`
-in a live-index traversal over `ActiveSkills`; (5) string-to-float calls `MSVCR100.DLL::_wtof` (returns `0.0` on C99
-hex-float strings) and opcode 42 `DelegateFunction` runs one unified dispatch path for local and instance delegates
-(clearing pending-kill slots in place). No code changed in this branch, so no measured number on `main` moved. UNVERIFIED
-in game. Decision `2026-12-05-118`.
+Overpower bonus for partial pack subsets, `GetExpPointsRequiredForLevel` evaluates the full
+`GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` against `WorldInfo` for the requested level
+(including level `1`) on warm calls and refreshes cached level-1 first on cold/dirty calls before evaluating requested
+levels above `1` (shifting/clamping only when cached level-1 `> 0`; whether a cold level-1 call runs a second evaluation
+or reuses the freshly cached baseline and full dirty-flag triggers remain open/`UNVERIFIED`), and
+`WillowRegionDefinition.GetRegionGameStage` reads `DownloadableExpansionDefinition.RegionBalanceData` (clamped against
+`GlobalsDefinition.RegionBalanceData.Num() - 1`); (3) `default_physics.rs:105` is load-free (`LayerAbsent("ow-defs")`),
+5-class `WillowPawn.GetDefaultPhysics` census gives `ObjectArchetype.Physics` (or `PHYS_Falling`) for
+`WillowPawn`/`WillowPlayerPawn` and shared AI logic for `WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor`,
+null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, `Actor.SetCollision` runs reciprocal untouch
+when disabling collision, writes the three collision booleans, refreshes live components, runs the spatial overlap query
+when enabling collision, fires `CollisionChanged`, and marks `bNetDirty` true, and `AttributeStartingValuesNew` is pure
+script (`WillowPawn.GetAttributeStartingValuesFromCharacterClass` walking `AttributeCategory.Attributes`); (4)
+`WillowPendingLevelPlayerController` is the sole `WillowPlayerController` subclass (pure script, 7 functions, zero
+`GetCurrentPlaythrough` overrides) and `SkillEffectManager.DeactivateAllSkillsForInstigator` calls `Skill.Deactivate` in
+a live-index traversal over `ActiveSkills`; (5) string-to-float calls `MSVCR100.DLL::_wtof` (returns `0.0` on C99
+hex-float strings) and opcode 66 decimal `DelegateFunction` runs one unified dispatch path for local and instance
+delegates (clearing pending-kill slots in place and preserving `ow-vm`'s decoded operand roles). No code changed in this
+branch, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-118`.
 
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
