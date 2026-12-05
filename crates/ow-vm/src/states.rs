@@ -1471,10 +1471,18 @@ fn is_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     if obj.destroyed {
         return Ok(true);
     }
-    if let Some(p) = vm.space.prop(obj.class, "bDeleteMe")
-        && matches!(vm.space.read(o, PropAddr::scalar(p))?, Value::Bool(true))
-    {
-        return Ok(true);
+    if let Some(p) = vm.space.prop(obj.class, "bDeleteMe") {
+        let is_scalar_bool = vm
+            .space
+            .classes
+            .decl(p)
+            .is_some_and(|decl| matches!(decl.kind, PropKind::Bool) && decl.array_dim == 1);
+        if !is_scalar_bool {
+            return Err(internal("actor bDeleteMe property is not a scalar bool"));
+        }
+        if matches!(vm.space.read(o, PropAddr::scalar(p))?, Value::Bool(true)) {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -3634,5 +3642,31 @@ mod tests {
         let all = r.name("All");
         r.call("Core.Object.Disable", m, vec![all]).unwrap();
         assert!(send_world_event(&mut r.vm, m, "Bump", vec![]).unwrap(), "Reference ignores probe mask");
+    }
+
+    #[test]
+    fn is_destroyed_rejects_static_array_b_delete_me_write_free() {
+        use ow_object::layout::PropertyDecl;
+        let mut r = start(ParityMode::Off);
+        let obj_cls = r.vm.find_class("Core.Object").unwrap();
+        let mut decl = PropertyDecl::new(r.vm.space.names.intern("bDeleteMe"), PropKind::Bool);
+        decl.array_dim = 2;
+        let bad_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.StaticDeleteMeActor", Some(obj_cls), vec![decl])
+            .unwrap();
+        let obj = r
+            .vm
+            .space
+            .alloc(bad_cls, "BadActor", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_state(&mut r.vm, obj, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bDeleteMe"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bDeleteMe, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
     }
 }
