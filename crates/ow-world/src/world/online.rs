@@ -189,9 +189,9 @@ fn setup_input_devices(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .check_write_in(&c.vm.space.classes, this, PropAddr::scalar(prop), &[], &Value::Object(None))?;
     c.vm.check_call(update, vec![])?;
     if let Some(input) = object_prop(c.vm, this, "PlayerInput")? {
-        require_resident(c.vm, input, SETUP_INPUT_DEVICES)?;
         let input_class = c.vm.space.heap.get(input)?.class;
         if descends_from(c.vm, input_class, "WillowGame.WillowPlayerInput")? {
+            require_resident(c.vm, input, SETUP_INPUT_DEVICES)?;
             call_method(c.vm, input, "SetupInputDevices", vec![])?;
         }
     }
@@ -334,13 +334,13 @@ pub fn subsystem(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
         .into());
     };
     let engine = engine.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
-    require_resident(vm, engine, GET_ONLINE_SUBSYSTEM)?;
     let class = vm.space.heap.get(engine)?.class;
     // The engine object's own class chain, read from the layout table: no class is looked up or loaded to answer
     // None (review r1 of #479, item 2).
     if !descends_from(vm, class, GAME_ENGINE)? {
         return Ok(None);
     }
+    require_resident(vm, engine, GET_ONLINE_SUBSYSTEM)?;
     let (prop, prop_kind) = scalar_prop(vm, engine, "OnlineSubsystem", "GameEngine declares no OnlineSubsystem")?;
     if !matches!(prop_kind, PropKind::Object { .. }) {
         return Err(bad("GameEngine.OnlineSubsystem is not declared as a scalar object"));
@@ -370,7 +370,6 @@ pub fn subsystem(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
         other => return Err(bad(&format!("OnlineSubsystem.PlayerInterface holds a {}", other.kind_name()))),
     };
     if let Some(r) = receiver {
-        require_resident(vm, r, GET_ONLINE_SUBSYSTEM)?;
         let class = vm.space.heap.get(r)?.class;
         if !descends_from(vm, class, STEAMWORKS)? {
             let name = vm.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
@@ -383,6 +382,7 @@ pub fn subsystem(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
             )
             .into());
         }
+        require_resident(vm, r, GET_ONLINE_SUBSYSTEM)?;
     }
     Ok(Some(s))
 }

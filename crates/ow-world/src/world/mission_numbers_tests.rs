@@ -1019,3 +1019,76 @@ fn a_load_inside_the_dispatched_fallback_runs_only_without_the_world() {
         assert_eq!(t.vm.defs.is_unloaded(&t.vm.space, target), world, "world {world}: the fallback's load");
     }
 }
+
+/// Hardening:
+/// - `current_playthrough` checks `WillowPlayerController` and `WillowGameReplicationInfo` ancestry BEFORE
+///   residency, so a slotless non-WPC receiver reports `VmError::Script` and a slotless plain `GameReplicationInfo`
+///   returns `0` without refusing `NotPorted`;
+/// - a slotless `WillowGameReplicationInfo` refuses with `NotYet { NotPorted }`;
+/// - `check_struct_layouts` rejects cyclic `FocusOffset` struct layouts instead of recursing into `struct_defaults`.
+#[test]
+fn playthrough_ancestry_precedes_residency_and_cyclic_focus_struct_is_rejected() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut t = toy(true);
+    let obj_cls = t.vm.find_class("Engine.Object").unwrap();
+    let non_wpc_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NonWpcWithSlot",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let non_wpc = t.vm.space.alloc(non_wpc_cls, "NonWpc", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(non_wpc).unwrap().slots.clear();
+    let err = current_playthrough(&t.vm, non_wpc).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "slotless non-WPC must fail as Script, got {err:?}");
+
+    // Slotless plain GameReplicationInfo returns 0 without requiring GRI residency.
+    let plain_gri_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.PlainGriWithSlot",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let plain_gri = t.vm.space.alloc(plain_gri_cls, "PlainGri", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(plain_gri).unwrap().slots.clear();
+    let wi = t.world_info;
+    set(&mut t.vm, wi, "GRI", Value::Object(Some(plain_gri)));
+    assert_eq!(current_playthrough(&t.vm, t.pc).unwrap(), 0);
+
+    // Slotless WillowGameReplicationInfo refuses with NotPorted.
+    let w_gri_cls = t.vm.find_class(GRI_CLASS).unwrap();
+    let slotless_wgri = t.vm.space.alloc(w_gri_cls, "SlotlessWGri", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(slotless_wgri).unwrap().slots.clear();
+    set(&mut t.vm, wi, "GRI", Value::Object(Some(slotless_wgri)));
+    let err = current_playthrough(&t.vm, t.pc).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "slotless WillowGRI must refuse NotPorted, got {err:?}"
+    );
+
+    // Cyclic FocusOffset struct layout (via Array<Self>) is rejected by check_struct_layouts.
+    let cyc_id = t.vm.space.classes.declare_struct("Test.CyclicFocus").unwrap();
+    let f_self = PropertyDecl::new(
+        t.vm.space.names.intern("Children"),
+        PropKind::Array(Box::new(PropKind::Struct(cyc_id))),
+    );
+    t.vm.space
+        .classes
+        .define_struct("Test.CyclicFocus", None, vec![f_self])
+        .unwrap();
+    let mut seen = Vec::new();
+    let err = check_struct_layouts(&t.vm, cyc_id, &mut seen, "WillowGFxMovie3D.FocusOn").unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("cyclic")),
+        "cyclic struct must fail as Script, got {err:?}"
+    );
+}

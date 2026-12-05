@@ -162,7 +162,14 @@ pub const RECORD_TEXT_LIST: &str = "docs/verification/NATIVE_MISSION_TEXT_LIST.m
 pub const TEXT_LIST_LAYER: &str = "a hosted Flash movie (the port hosts none)";
 
 fn require_resident_not_ported(vm: &Vm, o: ObjRef, unit: &str) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+    let x = vm.space.heap.get(o)?;
+    let slotless = x.slots.is_empty()
+        && vm
+            .space
+            .classes
+            .get_layout(x.class)
+            .is_some_and(|l| l.slot_count() > 0);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_ported(
             format!("{unit}: {} is not resident (a load is a write)", super::pawn_meshes::handle_path(vm, o)),
             RECORD_GAPS,
@@ -184,7 +191,6 @@ fn require_resident_not_ported(vm: &Vm, o: ObjRef, unit: &str) -> Result<(), VmE
 /// Writes nothing and loads nothing. **UNVERIFIED** in the running game.
 pub fn current_playthrough(vm: &Vm, controller: ObjRef) -> Result<i32, VmError> {
     const UNIT: &str = "WillowPlayerController.GetCurrentPlaythrough";
-    require_resident_not_ported(vm, controller, UNIT)?;
     let class = vm.space.heap.get(controller)?.class;
     let is_wpc = vm
         .space
@@ -197,6 +203,7 @@ pub fn current_playthrough(vm: &Vm, controller: ObjRef) -> Result<i32, VmError> 
             format!("{} is not a {CONTROLLER_CLASS}", ow_attr::eval::class_path(&vm.space, controller)),
         ));
     }
+    require_resident_not_ported(vm, controller, UNIT)?;
     let world_info = match vm.service::<Actors>() {
         Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
         None => None,
@@ -206,12 +213,12 @@ pub fn current_playthrough(vm: &Vm, controller: ObjRef) -> Result<i32, VmError> 
     let Some(gri) = object_of(plain_field(vm, world_info, "GRI", UNIT)?, "WorldInfo.GRI", UNIT)? else {
         return Ok(0);
     };
-    require_resident_not_ported(vm, gri, UNIT)?;
     let Some(gri_class) = vm.space.classes.by_path(GRI_CLASS) else { return Ok(0) };
     let own = vm.space.heap.get(gri)?.class;
     if !vm.space.classes.is_child_of(own, gri_class) {
         return Ok(0);
     }
+    require_resident_not_ported(vm, gri, UNIT)?;
     int_of(&plain_field(vm, gri, "CurrentPlaythrough", UNIT)?, "CurrentPlaythrough", UNIT)
 }
 
@@ -633,7 +640,7 @@ fn check_struct_layouts(
     unit: &str,
 ) -> Result<(), VmError> {
     if seen.contains(&ty) {
-        return Ok(());
+        return Err(bad(unit, "cyclic FocusOffset struct layout".to_string()));
     }
     let layout = vm
         .space
@@ -644,6 +651,7 @@ fn check_struct_layouts(
     for (_, decl) in layout.fields() {
         check_kind_layouts(vm, &decl.kind, seen, unit)?;
     }
+    seen.pop();
     Ok(())
 }
 

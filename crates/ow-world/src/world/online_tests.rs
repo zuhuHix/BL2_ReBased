@@ -547,3 +547,82 @@ fn a_package_set_without_game_engine_registers_no_engine_object() {
     absent(subsystem(&mut vm).map(Value::Object), "the world has no engine object");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Residency checks run AFTER class ancestry checks:
+/// - a slotless non-`GameEngine` `EngineObject` returns `Ok(None)` without reading any properties;
+/// - a slotless non-`WillowPlayerInput` `PlayerInput` is skipped without refusing `NotPorted`;
+/// - a slotless non-Steamworks `PlayerInterface` reports the unsupported-class `NotPorted` message.
+#[test]
+fn class_ancestry_checks_precede_residency_checks() {
+    use ow_object::layout::PropertyDecl;
+
+    // 1. Slotless non-GameEngine object returns Ok(None) (does not read OnlineSubsystem).
+    let mut t = toy(ParityMode::Off, true);
+    let obj_cls = t.vm.find_class("Engine.Object").unwrap();
+    let other_eng_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NonGameEngine",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let other_eng = t.vm.space.alloc(other_eng_cls, "OtherEng", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(other_eng).unwrap().slots.clear();
+    t.vm.add_service(EngineObject(other_eng)).unwrap();
+    assert_eq!(subsystem(&mut t.vm).unwrap(), None);
+
+    // 2. Slotless non-WillowPlayerInput in PlayerInput is skipped by SetupInputDevices.
+    let mut t = toy(ParityMode::Off, true);
+    let pc = t.make("WillowGame.WillowPlayerController");
+    let obj_cls = t.vm.find_class("WillowGame.Object").unwrap();
+    let plain_input_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.PlainPlayerInput",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let plain_input = t.vm.space.alloc(plain_input_cls, "PlainInput", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(plain_input).unwrap().slots.clear();
+    let sel = t.make("WillowGame.WillowPlayerInput");
+    t.set(pc, "PlayerInput", Value::Object(Some(plain_input)));
+    t.set(pc, "InputContextSelector", Value::Object(Some(sel)));
+    t.call(SETUP_INPUT_DEVICES, Some(pc), vec![]).unwrap();
+    assert_eq!(selector(&mut t, pc), Value::Object(None));
+
+    // 3. Slotless non-Steamworks PlayerInterface reports unsupported-class NotPorted (not "not resident").
+    let mut t = toy(ParityMode::Off, true);
+    let eng = t.make(GAME_ENGINE);
+    let sub = t.make(STEAMWORKS);
+    let obj_cls = t.vm.find_class("Engine.Object").unwrap();
+    let other_pi_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.OtherOnlinePI",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let other_pi = t.vm.space.alloc(other_pi_cls, "OtherPI", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(other_pi).unwrap().slots.clear();
+    t.set(eng, "OnlineSubsystem", Value::Object(Some(sub)));
+    t.set(sub, "PlayerInterface", Value::Object(Some(other_pi)));
+    t.vm.add_service(EngineObject(eng)).unwrap();
+    t.vm.add_service(OnlineSetUp { interfaces: vec![sub], login_state: vec![sub] }).unwrap();
+    let err = subsystem(&mut t.vm).unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert!(n.what.contains("unsupported non-Steamworks"), "expected unsupported-class error, got {n:?}");
+        }
+        other => panic!("expected NotPorted unsupported non-Steamworks, got {other:?}"),
+    }
+}
