@@ -1776,10 +1776,16 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
             pawn_under_missing.outer = missing_anc;
             let pawn_under_missing = t.p.add_export_with(pawn_under_missing);
 
-            // Review r2 of #898, item 1: child under `AncRepoint` (clear in PkgA, RF_ArchetypeObject in PkgB).
+            // Review r2 of #898, item 1: child under `AncRepoint` (clear in PkgA, RF_ArchetypeObject in PkgB), plus
+            // Review r3 of #898, item 1: a child under `AncRepoint` whose payload is truncated so its load fails and
+            // caches `Entry::Failed` while keeping its slotless `Origin::Resource` handle.
             let mut pawn_under_repoint = ow_package::testkit::Export::new(player_pawn, "PawnUnderRepoint", empty(&t));
             pawn_under_repoint.outer = anc_repoint;
             let pawn_under_repoint = t.p.add_export_with(pawn_under_repoint);
+            let mut failed_under_repoint =
+                ow_package::testkit::Export::new(player_pawn, "FailedUnderRepoint", vec![0xff, 0xff]);
+            failed_under_repoint.outer = anc_repoint;
+            let failed_under_repoint = t.p.add_export_with(failed_under_repoint);
 
             // Review r2 of #898, item 2: ancestor flagged RF_ArchetypeObject whose class ref points to a non-class
             // local export (`group`), so `handle_for_target` cannot link it.
@@ -1794,14 +1800,38 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
             pawn_under_broken.outer = mid_under_broken;
             let pawn_under_broken = t.p.add_export_with(pawn_under_broken);
 
+            // Review r3 of #898, item 2: absent native class paths with `Core.Object` defined — a valid path
+            // (`MissingPkg.ValidNativeActor`) is linkable as a native stand-in, whereas a malformed path
+            // (`MissingPkg.Bad..Name`) is rejected by `ClassTable::define` and must keep refusal T.
+            let valid_native_cls = t.p.add_import("Core", "Class", missing_pkg, "ValidNativeActor");
+            let mut valid_native_grand = ow_package::testkit::Export::new(valid_native_cls, "ValidNativeGrand", empty(&t));
+            valid_native_grand.outer = group;
+            valid_native_grand.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+            let valid_native_grand = t.p.add_export_with(valid_native_grand);
+            let mut mid_under_valid_native = ow_package::testkit::Export::new(actor, "MidUnderValidNative", empty(&t));
+            mid_under_valid_native.outer = valid_native_grand;
+            let mid_under_valid_native = t.p.add_export_with(mid_under_valid_native);
+
+            let bad_native_cls = t.p.add_import("Core", "Class", missing_pkg, "Bad..Name");
+            let mut bad_native_grand = ow_package::testkit::Export::new(bad_native_cls, "BadNativeGrand", empty(&t));
+            bad_native_grand.outer = group;
+            bad_native_grand.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+            let bad_native_grand = t.p.add_export_with(bad_native_grand);
+            let mut mid_under_bad_native = ow_package::testkit::Export::new(actor, "MidUnderBadNative", empty(&t));
+            mid_under_bad_native.outer = bad_native_grand;
+            let mid_under_bad_native = t.p.add_export_with(mid_under_bad_native);
+
             for (name, target) in [
                 ("HolderClear", pawn_under_clear),
                 ("HolderArch", pawn_under_arch),
                 ("HolderMissing", pawn_under_missing),
                 ("HolderRepointOuter", anc_repoint),
                 ("HolderRepointChild", pawn_under_repoint),
+                ("HolderRepointFailedChild", failed_under_repoint),
                 ("HolderMidBroken", mid_under_broken),
                 ("HolderPawnBroken", pawn_under_broken),
+                ("HolderMidValidNative", mid_under_valid_native),
+                ("HolderMidBadNative", mid_under_bad_native),
             ] {
                 let mut holder = ow_package::testkit::ints(&[0]);
                 holder.extend(t.p.tag("CollisionComponent", "ObjectProperty", &ow_package::testkit::ints(&[target])));
@@ -1891,13 +1921,26 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
     x.set(pawn_missing, "CylinderComponent", Value::Object(Some(cyl)));
     assert!(matches!(answer(&x.vm, pawn_missing), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
 
-    // Case 4 (review r2 of #898, item 1): re-pointing `AncRepoint` via `load_export_of_file` from PkgA's clear copy
-    // to PkgB's RF_ArchetypeObject copy refreshes `package_outer_template` on the still-lazy child immediately.
+    // Case 4 (review r2 of #898, item 1 & review r3 of #898, item 1): re-pointing `AncRepoint` via
+    // `load_export_of_file` from PkgA's clear copy to PkgB's RF_ArchetypeObject copy refreshes
+    // `package_outer_template` on BOTH a still-lazy child AND a failed slotless descendant handle (`Entry::Failed`),
+    // while preserving the cached load error.
     let anc_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointOuter");
     let pawn_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointChild");
+    let failed_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointFailedChild");
     let rt_under_repoint = x.newed("WillowGame.WillowPlayerPawn", pawn_repoint);
+    let rt_under_failed = x.newed("WillowGame.WillowPlayerPawn", failed_repoint);
     assert_eq!(x.vm.space.heap.get(pawn_repoint).unwrap().package_outer_template, Some(false));
+    assert_eq!(x.vm.space.heap.get(failed_repoint).unwrap().package_outer_template, Some(false));
     assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), false);
+    assert_eq!(template(&x.vm, rt_under_failed).unwrap(), false);
+    let first_load_err = x
+        .vm
+        .defs
+        .load(&mut x.vm.space, failed_repoint)
+        .expect_err("truncated payload must fail to load and cache Entry::Failed");
+    assert_eq!(x.vm.space.heap.get(failed_repoint).unwrap().outer, None);
+    assert_eq!(x.vm.space.heap.get(failed_repoint).unwrap().package_outer_template, Some(false));
     let pkg_b_id = x
         .vm
         .defs
@@ -1915,7 +1958,19 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
         Some(true),
         "still-lazy child reflects re-pointed outer's template flag"
     );
+    assert_eq!(
+        x.vm.space.heap.get(failed_repoint).unwrap().package_outer_template,
+        Some(true),
+        "failed slotless child reflects re-pointed outer's template flag"
+    );
     assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), true);
+    assert_eq!(template(&x.vm, rt_under_failed).unwrap(), true);
+    let cached_load_err = x
+        .vm
+        .defs
+        .load(&mut x.vm.space, failed_repoint)
+        .expect_err("cached Entry::Failed error must be preserved after repoint refresh");
+    assert_eq!(cached_load_err.to_string(), first_load_err.to_string());
     x.vm.defs.load(&mut x.vm.space, pawn_repoint).unwrap();
     assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), true);
     x.set(pawn_repoint, "CylinderComponent", Value::Object(Some(cyl)));
@@ -1937,6 +1992,30 @@ fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
     assert!(matches!(template(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
     x.set(pawn_broken, "CylinderComponent", Value::Object(Some(cyl)));
     assert!(matches!(answer(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+
+    // Case 6 (review r3 of #898, item 2): with `Core.Object` defined, an RF_ArchetypeObject ancestor of a valid
+    // absent native class (`MissingPkg.ValidNativeActor`) IS linkable (`Some(true)`), whereas one with a malformed
+    // native class path (`MissingPkg.Bad..Name`) is rejected by `ClassTable::define` and must keep refusal T (`None`)
+    // both before and after loading.
+    if x.vm.space.classes.by_path("Core.Object").is_none() {
+        x.vm.space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    }
+    let mid_valid_native = lazy_from(&mut x, "SharedGroup.HolderMidValidNative");
+    assert_eq!(
+        x.vm.space.heap.get(mid_valid_native).unwrap().package_outer_template,
+        Some(true),
+        "valid absent native class ancestor is linkable when Core.Object is defined"
+    );
+    let mid_bad_native = lazy_from(&mut x, "SharedGroup.HolderMidBadNative");
+    assert_eq!(
+        x.vm.space.heap.get(mid_bad_native).unwrap().package_outer_template,
+        None,
+        "malformed native class path must not pass can_link_target"
+    );
+    assert!(matches!(template(&x.vm, mid_bad_native), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.vm.defs.load(&mut x.vm.space, mid_bad_native).unwrap();
+    assert_eq!(x.vm.space.heap.get(mid_bad_native).unwrap().outer, None);
+    assert!(matches!(template(&x.vm, mid_bad_native), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
 }
 
 /// Review r1 of #898, item 4: strict parent-child out-alias overlap (`GetBoundingCylinder(Arr, Arr[0])` and

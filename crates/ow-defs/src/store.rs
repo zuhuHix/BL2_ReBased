@@ -872,10 +872,12 @@ impl Linker<'_> {
                 {
                     return true;
                 }
-                cx.space
-                    .classes
-                    .by_path("Core.Object")
-                    .is_some_and(|id| cx.space.classes.get_layout(id).is_some_and(|l| l.is_defined()))
+                ow_object::layout::ClassTable::is_valid_path(&class_path)
+                    && cx
+                        .space
+                        .classes
+                        .by_path("Core.Object")
+                        .is_some_and(|id| cx.space.classes.get_layout(id).is_some_and(|l| l.is_defined()))
             }
             Err(_) => false,
         }
@@ -2178,7 +2180,8 @@ impl DefStore {
                 match (entry, obj.origin) {
                     (Entry::Unloaded { target, .. }, _) => Some((o, target.0, target.1)),
                     (
-                        Entry::Stays {
+                        Entry::Failed { .. }
+                        | Entry::Stays {
                             why: Stay::ClassDefault | Stay::Code | Stay::NativeClass,
                             ..
                         },
