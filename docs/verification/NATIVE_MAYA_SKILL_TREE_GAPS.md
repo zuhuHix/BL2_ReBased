@@ -27,8 +27,9 @@ AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-MAYA-SKILL-TREE
 inside `crates/ow-skills/` block end-to-end work on Maya's Motion, Harmony, and Cataclysm skill
 trees (`ServerUpgradeSkill`, `Initialize(None)`, proficiencies, existing-tree `InitPlayerSkillTree`
 reset, pending skill-tree load delivery, `GearboxPawn.GetSMComponent` on un-instanced components,
-and `ActionSkill` behavior events on consumers with zero or multiple providers). This note closes
-all four analyst clusters in one pass.
+and `ActionSkill` behavior events on consumers with zero or multiple providers). This note supplies
+clean-room behavioural contracts for all four analyst clusters in one pass (runtime refusals remain
+on `main` until implemented).
 
 ## Summary of target stops closed
 
@@ -153,20 +154,20 @@ This closes the `NotRead` stops at `crates/ow-skills/src/tree.rs:492` (`UpgradeS
 
 - **`Initialize(SkillTreeDef)`:**
   1. Validate receiver is a resident `PlayerSkillTree` (`NotRead` if unloaded; script error if
-     wrong class). If the tree is already initialized in `Trees`, return `Value::None`
-     immediately without reading arguments or globals.
-  2. Validate argument 0 is `Object(None)` or `Object(Some(def))` (else script error).
+     wrong class). If the tree is already initialized in `Trees`, return immediately without
+     reading arguments or globals.
+  2. Validate argument 0 is a `SkillTreeDefinition` object handle or `None` (else script error).
   3. **Load-free preflight (before any write to `Trees`):**
-     - If `SkillTreeDef` is `Some(def)`: require `def` and every reachable
+     - When `SkillTreeDef` is non-`None`: require `SkillTreeDef` and every reachable
        `SkillTreeBranchDefinition`, tier `SkillDefinition`, and non-`None` branch `Layout`
        (`SkillTreeBranchLayoutDefinition`) to be resident (`NotRead` if any is an unloaded store
        handle; zero lazy loads).
-     - Obtain the world's engine globals (propagating the world's `NotYet { LayerAbsent }` if
-       absent) and read `GlobalsDefinition` (requiring it to be resident if non-`None`, `NotRead`
-       if unloaded). When `GlobalsDefinition` is non-`None`, read its `WeaponProficiencySkills`
-       array (data error if missing or wrong property kind) and require every non-`None`
-       `SkillDefinition` entry in that array to be resident (`NotRead` if unloaded), reading its
-       `SkillType`, `MaxGrade`, and `DefaultStartingGrade`.
+     - Obtain the world's engine globals (propagating the world's `LayerAbsent` if absent) and read
+       `GlobalsDefinition` (requiring it to be resident if non-`None`, `NotRead` if unloaded). When
+       `GlobalsDefinition` is non-`None`, read its `WeaponProficiencySkills` array (data error if
+       missing or wrong property kind) and require every non-`None` `SkillDefinition` entry in that
+       array to be resident (`NotRead` if unloaded), reading its `SkillType`, `MaxGrade`, and
+       `DefaultStartingGrade`.
   4. **Commit:** Build the `SkillTree` (with empty branches/tiers when `SkillTreeDef` is `None`),
      append all non-`None` proficiency entries with `place = None`, mark `proficiencies_read = true`
      (removing the old `no_proficiencies` refusal path), apply the initial reset rules with
@@ -318,11 +319,14 @@ draining `PendingSkillTreeLoads`.
 ### 2.5 `ParityMode::Off` contract for Cluster 2
 
 - **Existing-tree `InitPlayerSkillTree()` (P2 unblocked):**
-  - When P2 finds `PlayerSkillTree` is `Object(Some(tree))`:
+  - When P2 finds `PlayerSkillTree` is non-`None` (`tree`):
     1. **Load-free preflight (before any write):**
        - Require `tree` to be resident (`NotRead` if unloaded) and an instance of
          `WillowGame.PlayerSkillTree` (data error otherwise).
-       - Read `Role` on the controller (data error if missing or wrong kind).
+       - Read `Role` on the controller (data error if missing or wrong kind). When `Role ==
+         ROLE_Authority` (`3`) and `bIsCharacterLoad` is `false`, preflight read-only
+         `ClientResetSkillTree` method lookup on the controller (refusing load-free if the class
+         code is unloaded or the method is an unbound native).
        - Inspect the tree's registered listeners (if any exist in `Trees` or the tree-listener
          table): require every non-`None` listener to be resident (`NotRead` if unloaded) and to
          be a `WillowPlayerController` (any other `ISkillTreeListener` implementation, such as
@@ -345,11 +349,11 @@ draining `PendingSkillTreeLoads`.
          stock `WillowPlayerController` with `Role == 3`, the cooked `Role < 3` guard returns
          immediately without re-entering `ResetSkillTree`; on `Role < 3` the native does not
          send it).
-       - Discard the integer refund and return `Value::None`.
+       - Discard the integer refund and return void.
 - **Standalone `WillowPlayerController.ResetSkillTree(bIgnoreProficiencies, bIsCharacterLoad)`:**
-  - Uses the exact same load-free preflight and commit rules as above, returning
-    `Value::Int(refund)`. When `PlayerSkillTree == None`, returns `Value::Int(0)` (and still runs
-    the `Role == 3 && !bIsCharacterLoad` `ClientResetSkillTree` dispatch).
+  - Uses the exact same load-free preflight and commit rules as above, returning integer `refund`.
+    When `PlayerSkillTree == None`, returns `0` (and still runs the `ClientResetSkillTree` dispatch
+    when `Role == 3` and `bIsCharacterLoad` is `false`).
 - **`PlayerSkillTree.RegisterListener` and `UnRegisterListener`:**
   - Track registered listeners per `PlayerSkillTree` `ObjRef` in a VM service (independent of
     whether `Initialize` has run yet, since listeners can exist on an uninitialized tree).
@@ -476,10 +480,10 @@ that **`MaxPointsForBranch` applies the exact same per-tier layout cell cap as
     `SkillTreeTierStateData`) fields with matching property kinds before mutating it.
   - Because `Initialize` preflights and caches every branch `Layout` (`bCellIsOccupied` counts)
     at initialization time (§1.3), all three state queries perform **zero** heap loads.
-- **Miss:** If the tree is uninitialized or lookup fails, return `Value::Bool(false)` without
-  writing the `out` parameter.
+- **Miss:** If the tree is uninitialized or lookup fails, return `false` without writing the `out`
+  parameter.
 - **Hit:** Write all fields of the `out` struct via the VM's out-parameter write-back and return
-  `Value::Bool(true)`.
+  `true`.
 - Update `SkillTree::branch_state` in `crates/ow-skills/src/tree.rs` to compute `max_points`
   using the per-tier layout cell cap (`max(1, cap)` when a tier is non-empty, default `3` when
   `Layout` is absent or shorter than `TierNumber + 1`), matching `PointsSpentInTier`.
@@ -507,9 +511,9 @@ Question 1 of `NATIVE_SPECIAL_MOVE_COMPONENT.md`.
 
 - Read `GearboxPawn.SMComponent` on the receiver (`NotRead` if receiver is unloaded; script error
   if `SMComponent` is undeclared or holds a non-object value).
-- Return `Value::Object(None)` when `SMComponent` is `None` and `Value::Object(Some(component))`
-  when `SMComponent` holds any object, **removing** the `outer != Some(pawn)` `NotRead` refusal
-  at `crates/ow-skills/src/action_skill.rs:835`.
+- Return `None` when `SMComponent` is `None` and the stored component handle otherwise,
+  **removing** the `outer != Some(pawn)` `NotRead` refusal at
+  `crates/ow-skills/src/action_skill.rs:835`.
 - **Separation of concerns (important for callers):** Component instancing belongs to actor
   spawning (`ow_world::actors::instance_components`, decision `2026-11-19-44`), not to
   `GetSMComponent`. Any pawn spawned through `ow-world` already owns an instanced copy of
@@ -569,21 +573,19 @@ with no provider or several") and refines `NATIVE_ACTION_SKILL.md` §9.
 1. Validate receiver (`this`) is a resident `ActionSkill` whose class declares
    `BehaviorProviderDefinition` as an object property (script error if missing or non-object).
 2. Validate argument `0` is a `BehaviorConsumerHandle` (extracting `PID`) and trailing arguments
-   are object values (`Object(None)` or `Object(Some(..))`).
+   are object handles (or `None`).
 3. Dispatch by consumer `PID` owner (`ow_behavior::kernel::natives::owner_of`):
-   - `None` or `Some(Owner::Released)` (including `PID == -1`): return `Value::None` immediately
-     (silent no-op).
-   - `Some(Owner::Crate(name))`: keep typed **`NotRead`** (crate-owned handles are a Rust-port
-     routing artifact for stand-in crates, not an engine concept; unchanged from
+   - Absent or released owner (including `PID == -1`): return immediately (silent no-op).
+   - Crate-owned handle (`Owner::Crate`): keep typed **`NotRead`** (crate-owned handles are a
+     Rust-port routing artifact for stand-in crates, not an engine concept; unchanged from
      `action_skill.rs:908`).
-   - `Some(Owner::Kernel)`:
-     1. Read `self.BehaviorProviderDefinition`. If `None`, return `Value::None` immediately
-        (silent no-op).
+   - Kernel-owned handle (`Owner::Kernel`):
+     1. Read `self.BehaviorProviderDefinition`. If `None`, return immediately (silent no-op).
      2. Collect all provider bindings on that kernel process (in registration order) whose
         `binding.definition == provider_def`.
      3. If zero bindings match (including a consumer with `0` providers, or a consumer holding
-        only unrelated providers): return `Value::None` immediately (**silent no-op**, removing
-        the `paths.len() != 1` `NotRead` refusal at `action_skill.rs:915`).
+        only unrelated providers): return immediately (**silent no-op**, removing the
+        `paths.len() != 1` `NotRead` refusal at `action_skill.rs:915`).
      4. Preflight borrow availability for every matching binding (any already lent-out re-entrant
         provider refuses with the kernel's existing `NotYet`, before firing).
      5. Fire `event` (`"OnActionSkillActivated"` or `"OnActionSkillDeactivated"`) on each
@@ -680,7 +682,7 @@ paths, or stat values copied from packages or saves):
      its outer is another object (e.g. a synthetic class default / archetype) without raising
      `NotRead`.
    - `OnActionSkillActivated` / `OnActionSkillDeactivated`:
-     - consumer with `0` providers -> silent no-op (`Value::None`);
+     - consumer with `0` providers -> silent no-op;
      - consumer with `ActionSkill.BehaviorProviderDefinition == None` -> silent no-op;
      - consumer with 2 providers (`ProviderA` matching `ActionSkill.BehaviorProviderDefinition`,
        `ProviderB` unrelated, both with an `OnActionSkillActivated` event): only `ProviderA`
