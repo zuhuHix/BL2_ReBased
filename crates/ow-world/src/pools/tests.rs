@@ -4629,4 +4629,268 @@ mod resource_pool_gaps {
             }
         });
     }
+
+    #[test]
+    fn sol_r2_query_pool_off_succeeds_for_stock_actor_resolver() {
+        run(|| {
+            let sys = AttributeSystem::standard().unwrap();
+            let mut x = fx_mode_with_attrs(ParityMode::Off, Rc::new(sys));
+
+            let obj_cls = x.vm().find_class("Engine.Object").unwrap();
+            let actor_res_cls = x
+                .vm()
+                .space
+                .classes
+                .define("GearboxFramework.ActorAttributeContextResolver", Some(obj_cls), vec![])
+                .unwrap();
+            let actor_resolver = x
+                .vm()
+                .space
+                .alloc(actor_res_cls, "ActorRes_0", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+
+            let (ctrl, mgr) = x.controller_with_manager("Controller");
+            let (res, def) = x.resource();
+            x.set(res, "ResourceContextResolver", Value::Object(Some(actor_resolver)));
+            let (pool, _) = x.create(Some(mgr), Some(ctrl), Some(def), false);
+
+            let before = Counters::read(x.vm());
+            let found = x
+                .vm()
+                .engine_query(EngineQuery::ResourcePool { resource: res }, ctrl)
+                .unwrap();
+            assert_eq!(found, pool.data, "stock ActorAttributeContextResolver must resolve live pool in Off mode");
+            assert_eq!(Counters::read(x.vm()), before, "0 heap writes / 0 loads on stock read-only resolver");
+        });
+    }
+
+    #[test]
+    fn sol_r2_query_pool_off_succeeds_for_player_controller_resolver_on_resident_metadata() {
+        run(|| {
+            use ow_package::testkit::reflect::{
+                CLASS_INTERFACE, ClassBodySpec, Declarations, PropSpec, class_body,
+            };
+
+            let dir = std::env::temp_dir().join(format!(
+                "ow-world-pools-pc-ro-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Synthetic Engine.upk with real decoded class bodies (matching real BL2 code packages so
+            // CodeIndex::implements_resolved_chain evaluates the interface table rather than structural fallback).
+            let mut e = Declarations::with_imports(&[
+                "Class",
+                "Function",
+                "StructProperty",
+                "ObjectProperty",
+                "ByteProperty",
+            ]);
+            let obj_body = class_body(&mut e.p, &ClassBodySpec::new(0, 1, 2));
+            let obj = e.p.add_export(0, "Object", obj_body);
+            e.default_object(obj, "Object");
+            let actor = e.real_class("Actor", obj, obj, 2, &[], None);
+            e.prop("Byte", actor, "Role", 0);
+            let mgr_cls_exp = e.real_class("ResourcePoolManager", actor, obj, 2, &[], None);
+            let pool_cls_exp = e.real_class("ResourcePool", obj, obj, 2, &[], None);
+            e.prop_with(&PropSpec {
+                kind: "Object".into(),
+                owner: mgr_cls_exp,
+                name: "ResourcePools".into(),
+                dim: 16,
+                type_ref: pool_cls_exp,
+                ..PropSpec::new("Object", mgr_cls_exp, "ResourcePools")
+            });
+            let ctrl_cls_exp = e.real_class("Controller", actor, obj, 2, &[], None);
+            e.prop("Object", ctrl_cls_exp, "ResourcePoolManager", mgr_cls_exp);
+            let res_cls_exp = e.real_class("ResourceDefinition", obj, obj, 2, &[], None);
+            e.prop("Object", res_cls_exp, "ResourceContextResolver", obj);
+            let engine_bytes = e.build();
+
+            // Synthetic WillowGame.upk declaring IPlayerBehavior, IPlayerMaster, PlayerControllerAttributeContextResolver,
+            // and two Controller subclasses implementing IPlayerBehavior (one resolved at set-up, one left unresolved).
+            let mut d = Declarations::with_imports(&["Class", "Function", "StructProperty", "ObjectProperty"]);
+            let engine_pkg = d.p.add_import("Core", "Package", 0, "Engine");
+            let object_imp = d.p.add_import("Core", "Class", engine_pkg, "Object");
+            let ctrl_imp = d.p.add_import("Core", "Class", engine_pkg, "Controller");
+            let base_body = class_body(&mut d.p, &ClassBodySpec::new(0, 1, 2));
+            let base = d.p.add_export(0, "TestIfaceBase", base_body);
+            d.default_object(base, "TestIfaceBase");
+            let behavior = d.real_class("IPlayerBehavior", base, base, 2 | CLASS_INTERFACE, &[], None);
+            let _master = d.real_class("IPlayerMaster", base, base, 2 | CLASS_INTERFACE, &[], None);
+            d.real_class("PlayerControllerAttributeContextResolver", object_imp, object_imp, 2, &[], None);
+            d.real_class("TestBehaviorCtrl", ctrl_imp, object_imp, 2, &[behavior], None);
+            d.real_class("TestUnresolvedCtrl", ctrl_imp, object_imp, 2, &[behavior], None);
+            let willow_bytes = d.build();
+
+            let defs = DefStore::from_synthetic(
+                &dir,
+                &[("Engine.upk", &engine_bytes), ("WillowGame.upk", &willow_bytes)],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .unwrap();
+            let attrs = Rc::new(AttributeSystem::standard().unwrap());
+            let vm = Vm::new(ObjectSpace::new(), defs, attrs, ParityMode::Off);
+            let mut w = World::new(vm, BalanceState::new(snapshot()), &[&natives_core::Pack]).unwrap();
+
+            // Load interface & controller classes, and resolve interface table ONLY on TestBehaviorCtrl.
+            let _ = w.vm.find_class("WillowGame.IPlayerBehavior").unwrap();
+            let _ = w.vm.find_class("WillowGame.IPlayerMaster").unwrap();
+            let pc_res_cls = w
+                .vm
+                .find_class("WillowGame.PlayerControllerAttributeContextResolver")
+                .unwrap();
+            let resolved_cls = w.vm.find_class("WillowGame.TestBehaviorCtrl").unwrap();
+            let unresolved_cls = w.vm.find_class("WillowGame.TestUnresolvedCtrl").unwrap();
+            {
+                let key = w.vm.defs.code().key_of(resolved_cls).unwrap();
+                let (code, store) = w.vm.defs.code_mut();
+                assert!(code.resolve_interfaces(store, key) > 0);
+            }
+
+            let pc_resolver = ow_vm::interp::instantiate_from_defaults(&mut w.vm, pc_res_cls).unwrap();
+            let resolved_ctrl = ow_vm::interp::instantiate_from_defaults(&mut w.vm, resolved_cls).unwrap();
+            let mgr_cls = w.vm.find_class("Engine.ResourcePoolManager").unwrap();
+            let mgr = ow_vm::interp::instantiate_from_defaults(&mut w.vm, mgr_cls).unwrap();
+            set_field(&mut w.vm.space, resolved_ctrl, "ResourcePoolManager", Value::Object(Some(mgr))).unwrap();
+
+            let res_cls = w.vm.find_class("Engine.ResourceDefinition").unwrap();
+            let res = ow_vm::interp::instantiate_from_defaults(&mut w.vm, res_cls).unwrap();
+            set_field(&mut w.vm.space, res, "ResourceContextResolver", Value::Object(Some(pc_resolver))).unwrap();
+            let pool_cls = w.vm.find_class("Engine.ResourcePool").unwrap();
+            let pool = ow_vm::interp::instantiate_from_defaults(&mut w.vm, pool_cls).unwrap();
+            set_slot(&mut w.vm.space, mgr, 0, Some(pool)).unwrap();
+            w.vm.service::<PoolMaps>().unwrap().borrow_mut().set(mgr, res, 0);
+
+            // 1. Resident resolved interface metadata succeeds load-free and write-free.
+            let before = Counters::read(&w.vm);
+            let found = w
+                .vm
+                .engine_query(EngineQuery::ResourcePool { resource: res }, resolved_ctrl)
+                .unwrap();
+            assert_eq!(
+                found,
+                Some(pool),
+                "PlayerControllerAttributeContextResolver must resolve live pool on resident interface metadata"
+            );
+            assert_eq!(Counters::read(&w.vm), before, "0 heap writes / 0 loads on resident PlayerController query");
+
+            // 2. Unresolved interface table entry refuses NotRead load-free without mutating DefStore.
+            let unresolved_ctrl = ow_vm::interp::instantiate_from_defaults(&mut w.vm, unresolved_cls).unwrap();
+            let before_unres = Counters::read(&w.vm);
+            let err = w
+                .vm
+                .engine_query(EngineQuery::ResourcePool { resource: res }, unresolved_ctrl)
+                .unwrap_err();
+            assert!(
+                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unresolved entry")),
+                "unresolved interface entry must refuse NotRead load-free, got {err:?}"
+            );
+            assert_eq!(Counters::read(&w.vm), before_unres, "0 heap writes / 0 loads on unresolved interface refusal");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn sol_r2_set_health_prepares_once_before_caching_and_marks_post_cache_failure() {
+        run(|| {
+            // Part A: ShieldHookPreflightOff accepts uncached HealthPool.Data == None and would refuse if re-run after
+            // caching. Pawn.SetHealth must prepare ONCE before caching and commit without re-running preflight.
+            {
+                static PREFLIGHT_CALLS: AtomicU32 = AtomicU32::new(0);
+                static POST_STAMP_CALLS: AtomicU32 = AtomicU32::new(0);
+                static TARGET_PAWN: std::sync::Mutex<Option<ObjRef>> = std::sync::Mutex::new(None);
+                PREFLIGHT_CALLS.store(0, Ordering::SeqCst);
+                POST_STAMP_CALLS.store(0, Ordering::SeqCst);
+
+                fn preflight_requires_uncached(
+                    vm: &Vm,
+                    _pool: ObjRef,
+                    _prospective: Option<f32>,
+                ) -> Result<(), VmError> {
+                    PREFLIGHT_CALLS.fetch_add(1, Ordering::SeqCst);
+                    let pawn = TARGET_PAWN.lock().unwrap().expect("pawn set");
+                    let v = field(&vm.space, pawn, "HealthPool")?;
+                    let r = read_ref(&vm.space, &v)?;
+                    if r.data.is_some() {
+                        return Err(NotYet::not_read(
+                            "preflight unexpectedly re-ran after HealthPool.Data was cached",
+                            GAPS_RECORD,
+                        )
+                        .into());
+                    }
+                    Ok(())
+                }
+                fn count_post_stamp(_vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+                    POST_STAMP_CALLS.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+
+                let mut x = fx();
+                x.vm().add_service(ShieldPostStampHookOff(count_post_stamp)).unwrap();
+                x.vm()
+                    .add_service(ShieldHookPreflightOff(preflight_requires_uncached))
+                    .unwrap();
+
+                let (ctrl, mgr) = x.controller_with_manager("Controller");
+                let shield = x.pool("ShieldResourcePool");
+                x.setf(shield, "MaxValue", 100.0);
+                x.setf(shield, "CurrentValue", 50.0);
+                x.set(shield, "PoolGUID", Value::Byte(9));
+                set_slot(&mut x.vm().space, mgr, 0, Some(shield)).unwrap();
+
+                let pawn = x.new_obj("Pawn");
+                x.set(pawn, "Controller", Value::Object(Some(ctrl)));
+                let uncached = x.ref_value(PoolRef::new(Some(mgr), 0, 9, None));
+                x.set(pawn, "HealthPool", uncached);
+                *TARGET_PAWN.lock().unwrap() = Some(pawn);
+
+                x.call("Pawn.SetHealth", Some(pawn), vec![Value::Float(42.0)]).unwrap();
+                assert_eq!(PREFLIGHT_CALLS.load(Ordering::SeqCst), 1, "preflight must run exactly once before caching");
+                assert_eq!(POST_STAMP_CALLS.load(Ordering::SeqCst), 1, "post-stamp hook must run once");
+                assert_eq!(x.read(&x.get(pawn, "HealthPool")).data, Some(shield), "HealthPool.Data must be cached");
+                assert_eq!(x.f(shield, "CurrentValue"), 42.0);
+            }
+
+            // Part B: A failure after caching HealthPool (inside ShieldPostStampHookOff) must carry after_partial_writes.
+            {
+                fn failing_post_stamp(_vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+                    Err(NotYet::not_read("post-stamp shield failure", GAPS_RECORD).into())
+                }
+
+                let mut x = fx();
+                x.vm().add_service(ShieldPostStampHookOff(failing_post_stamp)).unwrap();
+
+                let (ctrl, mgr) = x.controller_with_manager("Controller");
+                let shield = x.pool("ShieldResourcePool");
+                x.setf(shield, "MaxValue", 100.0);
+                x.setf(shield, "CurrentValue", 50.0);
+                x.set(shield, "PoolGUID", Value::Byte(10));
+                set_slot(&mut x.vm().space, mgr, 0, Some(shield)).unwrap();
+
+                let pawn = x.new_obj("Pawn");
+                x.set(pawn, "Controller", Value::Object(Some(ctrl)));
+                let uncached = x.ref_value(PoolRef::new(Some(mgr), 0, 10, None));
+                x.set(pawn, "HealthPool", uncached);
+
+                let err = x
+                    .call("Pawn.SetHealth", Some(pawn), vec![Value::Float(25.0)])
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        VmError::NotYet(ref n)
+                            if ow_core::notyet::is_partial_writes(&n.what)
+                                && n.what.contains("post-stamp shield failure")
+                    ),
+                    "post-cache-write failure in Pawn.SetHealth must carry after_partial_writes: {err:?}"
+                );
+                assert_eq!(x.read(&x.get(pawn, "HealthPool")).data, Some(shield));
+                assert_eq!(x.f(shield, "CurrentValue"), 25.0);
+            }
+        });
+    }
 }

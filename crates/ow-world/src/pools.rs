@@ -687,14 +687,25 @@ fn stored_value_load_free(vm: &Vm, pool: ObjRef, value: f32) -> Result<Option<St
     }))
 }
 
-/// `ResourcePool.SetCurrentValue(Value)` (record section 4, UNVERIFIED): nothing unless the pool is authoritative;
-/// an integer-only resource truncates the value and the maximum toward zero and keeps the value's fraction in
-/// `RateRemainder`; current becomes the value clamped to minimum..maximum, the minimum winning when it exceeds the
-/// maximum ([`stored_value`]); `PoolIdleDelayStartTime` becomes the world time; then the "current value changed" hook
-/// (module documentation: `NotYet` for a subclass in Off mode, checked before anything is written).
-pub fn set_current(vm: &mut Vm, pool: ObjRef, value: f32) -> Result<(), VmError> {
+enum PreparedSetCurrent {
+    NoOp,
+    Commit {
+        is_shield: bool,
+        stored: Stored,
+        time: f32,
+    },
+}
+
+/// Validates and computes a `SetCurrentValue` update once before any heap write: checks `bIsAuthoritative`,
+/// computes the clamped [`Stored`] value (strictly load-free for Off `ShieldResourcePool`), runs
+/// [`current_hook_refusal_for`] once, and reads [`world_time`].
+fn prepare_set_current(
+    vm: &mut Vm,
+    pool: ObjRef,
+    value: f32,
+) -> Result<PreparedSetCurrent, VmError> {
     if !flag(&vm.space, pool, "bIsAuthoritative")? {
-        return Ok(());
+        return Ok(PreparedSetCurrent::NoOp);
     }
     let is_shield = vm.parity == ParityMode::Off && is_a(&vm.space, pool, "ShieldResourcePool")?;
     let stored = if is_shield {
@@ -707,32 +718,63 @@ pub fn set_current(vm: &mut Vm, pool: ObjRef, value: f32) -> Result<(), VmError>
         }
         // Strictly load-free prospective value + shield hook preflight BEFORE any load or heap write.
         let Some(stored) = stored_value_load_free(vm, pool, value)? else {
-            return Ok(());
+            return Ok(PreparedSetCurrent::NoOp);
         };
         current_hook_refusal_for(vm, pool, Some(stored.current))?;
         stored
     } else {
         let Some(stored) = stored_value(vm, pool, value)? else {
-            return Ok(());
+            return Ok(PreparedSetCurrent::NoOp);
         };
         stored
     };
-    let t = world_time(vm)?;
+    let time = world_time(vm)?;
+    Ok(PreparedSetCurrent::Commit {
+        is_shield,
+        stored,
+        time,
+    })
+}
+
+/// Commits a [`PreparedSetCurrent`] without re-running preflight or value computation. Any failure after the first
+/// heap write (or whenever `already_wrote` is true, e.g. after `Pawn.SetHealth` cached `HealthPool`) is marked with
+/// [`after_partial_writes`].
+fn commit_set_current(
+    vm: &mut Vm,
+    pool: ObjRef,
+    prepared: PreparedSetCurrent,
+    already_wrote: bool,
+) -> Result<(), VmError> {
+    let PreparedSetCurrent::Commit {
+        is_shield,
+        stored,
+        time,
+    } = prepared
+    else {
+        return Ok(());
+    };
+    let mut wrote = already_wrote;
+    let mark = |e: VmError, wrote: bool| if wrote { after_partial_writes(e) } else { e };
     if let Some(r) = stored.remainder {
-        set_field(&mut vm.space, pool, "RateRemainder", Value::Float(r))?;
+        set_field(&mut vm.space, pool, "RateRemainder", Value::Float(r))
+            .map_err(|e| mark(e, wrote))?;
+        wrote = true;
     }
     set_field(
         &mut vm.space,
         pool,
         "CurrentValue",
         Value::Float(stored.current),
-    )?;
+    )
+    .map_err(|e| mark(e, wrote))?;
+    wrote = true;
     set_field(
         &mut vm.space,
         pool,
         "PoolIdleDelayStartTime",
-        Value::Float(t),
-    )?;
+        Value::Float(time),
+    )
+    .map_err(|e| mark(e, wrote))?;
     // NATIVE_RESOURCE_POOL_GAPS.md section 1.1: `SetCurrentValue` invokes the post-stamp hook on `ShieldResourcePool`
     // (`ShieldPostStampHookOff` specifically; the other 4 classes are empty no-ops).
     if is_shield {
@@ -752,6 +794,16 @@ pub fn set_current(vm: &mut Vm, pool: ObjRef, value: f32) -> Result<(), VmError>
         .map_err(after_partial_writes)?;
     }
     Ok(())
+}
+
+/// `ResourcePool.SetCurrentValue(Value)` (record section 4, UNVERIFIED): nothing unless the pool is authoritative;
+/// an integer-only resource truncates the value and the maximum toward zero and keeps the value's fraction in
+/// `RateRemainder`; current becomes the value clamped to minimum..maximum, the minimum winning when it exceeds the
+/// maximum ([`stored_value`]); `PoolIdleDelayStartTime` becomes the world time; then the "current value changed" hook
+/// (module documentation: `NotYet` for a subclass in Off mode, checked before anything is written).
+pub fn set_current(vm: &mut Vm, pool: ObjRef, value: f32) -> Result<(), VmError> {
+    let prepared = prepare_set_current(vm, pool, value)?;
+    commit_set_current(vm, pool, prepared, false)
 }
 
 /// Off mode preflight for the post-stamp hook `SetCurrentValue` ends with (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1,
@@ -1382,19 +1434,22 @@ pub fn set_health(vm: &mut Vm, pawn: ObjRef, v: f32) -> Result<(), VmError> {
     } else {
         v
     };
-    // Compute the prospective clamped value and run shield preflight load-free BEFORE writing the pawn's HealthPool cache.
-    if let Some(pool) = health_pool(&vm.space, pawn)? {
-        if vm.parity == ParityMode::Off && is_a(&vm.space, pool, "ShieldResourcePool")? {
-            if let Some(stored) = stored_value_load_free(vm, pool, v)? {
-                current_hook_refusal_for(vm, pool, Some(stored.current))?;
-            }
-        } else {
-            current_hook_refusal(vm, pool)?;
-        }
-    }
+    // Prepare the pool update ONCE (prospective clamped value, shield preflight, and world time) BEFORE writing
+    // the pawn's HealthPool cache, so caching never triggers a second preflight or an unmarked post-write refusal.
+    let prepared = match health_pool(&vm.space, pawn)? {
+        Some(pool) => Some((pool, prepare_set_current(vm, pool, v)?)),
+        None => None,
+    };
     match health_pool_cached(&mut vm.space, pawn)? {
-        Some(pool) => set_current(vm, pool, v),
-        None => set_field(&mut vm.space, pawn, "HealthVar", Value::Float(v)),
+        Some(pool) => {
+            let prepared = match prepared {
+                Some((p, prep)) if p == pool => prep,
+                _ => prepare_set_current(vm, pool, v).map_err(after_partial_writes)?,
+            };
+            commit_set_current(vm, pool, prepared, true)
+        }
+        None => set_field(&mut vm.space, pawn, "HealthVar", Value::Float(v))
+            .map_err(after_partial_writes),
     }
 }
 
@@ -1514,16 +1569,66 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
             .query
             .upgrade()
             .ok_or_else(|| AttrError::World("the world query service was dropped".into()))?;
-        let g = query
+        if let Some(g) = query
             .try_borrow()
             .map_err(|_| AttrError::World("the world query service is borrowed".into()))?
-            .game_info();
-        Ok(g)
+            .game_info()
+        {
+            return Ok(Some(g));
+        }
+        let wi = match self.actors {
+            Some(a) => a
+                .try_borrow()
+                .map_err(|_| AttrError::World("the game info object: the actor list is borrowed".into()))?
+                .world_info(),
+            None => None,
+        };
+        if let Some(info) = wi {
+            let cls = self.space.heap.get(info).map_err(VmError::from)?.class;
+            if self.space.prop(cls, "Game").is_some()
+                && let Some(game) = object(self.space, info, "Game")?
+            {
+                return Ok(Some(game));
+            }
+            return Err(NotYet::layer_absent(
+                "the game info object of this world (its WorldInfo's Game is None)",
+                "the map load that spawns the game info into WorldInfo.Game (or WorldQuery::set_game_info)",
+                crate::query::RECORD,
+            )
+            .into());
+        }
+        Err(NotYet::layer_absent(
+            "the game info object of this world",
+            "the map load that makes it (WorldQuery::set_game_info, or a placed WorldInfo's Game)",
+            crate::query::RECORD,
+        )
+        .into())
     }
 
-    fn engine_query(&self, q: EngineQuery, _source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
+    fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
         match q {
             EngineQuery::GameReplicationInfo => world_gri(self.space, self.actors),
+            EngineQuery::PlayerController => {
+                let query = self
+                    .query
+                    .upgrade()
+                    .ok_or_else(|| AttrError::World("the world query service was dropped".into()))?;
+                let has_handler = query
+                    .try_borrow()
+                    .map_err(|_| AttrError::World("the world query service is borrowed".into()))?
+                    .has_handler(QueryKind::PlayerController);
+                if !has_handler {
+                    return Err(NotYet::layer_absent(
+                        format!("engine query {q:?} from {source:?}"),
+                        "a handler for this query (the engine rule is not read: NATIVE_ATTRIBUTES.md sections 5, 10)",
+                        crate::query::RECORD,
+                    )
+                    .into());
+                }
+                ow_attr::context_resolvers::player_controller_of_read_only(
+                    self.space, self.defs, source,
+                )
+            }
             other => Err(NotYet::not_ported(
                 format!("read-only engine query {other:?} inside EngineQuery::ResourcePool"),
                 GAPS_RECORD,
