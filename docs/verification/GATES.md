@@ -62,19 +62,19 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-MAPLOAD-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mapload-gaps from main ef0b55b):**
 AI-assisted (Antigravity). NATIVE_MAPLOAD_GAPS.md supplies clean-room evidence for a follow-up Off implementation
-auditing all 30 `NotRead` / `not_read` mentions (23 runtime sites) across `crates/ow-world/src/world/mapload/game_info.rs`,
-`player.rs`, `bringup.rs`, and `mapload.rs` (runtime refusals remain on `main` awaiting implementation): covers
-`UWorld::SetGameInfo` (`NM_Client`/demo-client gate, `GAME=` + `GameInfoClassAliases` -> `DefaultGameType` ->
-`DefaultGame`/`DefaultServerGame` -> `Engine.GameInfo`, `SetGameType` receiver = candidate `GameClass` CDO, zero
-subclass overrides in cooked UPKs), `FConfigFile` INI rules (`BaseGame.ini` -> `DefaultGame.ini` -> `WillowGame.ini`
-override, quotes/escapes, `+`/`-`/`.`/`!` operators, last-wins duplicates, `ResolveName` `game-ini:`),
-`ULocalPlayer::SpawnPlayActor` / `UWorld::SpawnPlayActor` (`ROLE_SimulatedProxy`, `NM_Client` branch, overwrite existing
-`Actor`, empty-error `Login == None`, scripted `LocalPlayer.GetUniqueNetId`), `UWorld::BeginPlay` /
-`ULevel::InitializeActorsForPlay` / `ULevel::RouteActorInitialization` (`bResetTime = true`, `bSkipStatic = false`,
-`NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter, `RF_PendingKill` + `DefaultPhysicsVolume`,
-`WillowGameInfo.PreBeginPlay` `Hardcore` no-op, `ULevel::SortActorList`, and `ULevel::Serialize` tail order through
-`NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader pending items from `NotRead` to
-`LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-49`.
+auditing the 30 listed `NotRead` / `not_read` mentions (23 runtime sites) across
+`crates/ow-world/src/world/mapload/game_info.rs`, `player.rs`, `bringup.rs`, and `mapload.rs` (runtime refusals remain
+on `main` awaiting implementation): covers world game-info setup (`NM_Client`/demo-client gate, `GAME=` and
+`GameInfoClassAliases`, then `DefaultGameType`, then `DefaultGame`/`DefaultServerGame`, then `Engine.GameInfo`,
+`SetGameType` receiver = candidate game class CDO, zero subclass overrides in cooked UPKs), game INI rules
+(`BaseGame.ini`, then `DefaultGame.ini`, then `WillowGame.ini` override, quotes/escapes, `+`/`-`/`.`/`!` operators,
+last-wins duplicates, `game-ini:` lookup), local-player and world play-actor spawn (`ROLE_SimulatedProxy`, `NM_Client`
+branch, overwrite existing `Actor`, empty-error `Login == None`, scripted `Engine.LocalPlayer.GetUniqueNetId`), world
+begin-play, actor play-initialization, and actor initialization routing (`bResetTime = true`, `bSkipStatic = false`,
+`NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter, `RF_PendingKill` and `DefaultPhysicsVolume`,
+`WillowGame.WillowGameInfo.PreBeginPlay` `Hardcore` no-op, level actor-list sort, and cooked `Engine.Level` tail order
+through `NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader pending items from `NotRead`
+to `LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-49`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
