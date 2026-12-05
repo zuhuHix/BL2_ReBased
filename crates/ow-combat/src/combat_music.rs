@@ -583,7 +583,7 @@ fn caused_by_world_materialize(vm: &mut Vm, class: ClassId, what: &str) -> Resul
             .ok_or_else(|| bad(what, "damage type class has no layout"))?;
         let r = vm.defs.class_default(&mut vm.space, &cls_path);
         vm.log.extend(vm.defs.take_log());
-        let default = r.map_err(VmError::Def)?;
+        let default = r?;
         return Ok(matches!(vm.space.read(default, PropAddr::scalar(p))?, Value::Bool(true)));
     }
     caused_by_world_read_only(vm, class, what)
