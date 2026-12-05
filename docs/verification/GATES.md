@@ -60,6 +60,20 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ANIM-TREE-COPY-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-tree-copy-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_TREE_COPY_GAPS.md closes all nine remaining behavioural `NotRead`
+stops in `crates/ow-world/src/world/anim_tree_copy.rs` (runtime stops await the follow-up implementation lane):
+complete 59-class `AnimNode` link fix-up census (54 no-ops, 3 AimOffset adding
+`WillowAnimNodeAimOffset_BoundaryTurret`, 2 AnimTree), complete 7-class `MorphNodeBase` gather/copy/init
+(`RootMorphNodes`, `NodeConns[i].ChildNodes[j]`, `InitMorphNodes`), `ROOT_CHILDREN` (`AnimTree`/`WillowAnimTree` root
+copy + `Children[0].Anim`-only remap), `REBUILD` (`bRebuildAnimTickArray` clearing `Children[1..].Anim` on
+`Engine.AnimNodeSlot` subclasses), `PARENTS` (2-implementation `BuildParentNodesArray`), `TAG_COLLISION` (`Transient`
+`NodeTickTag`, `SetArchetype(CDO, false)`, direct `BuildAnimTickArray` tag check), `IN_STATE` (zero state-scoped
+`PostInitAnimTree` overrides in cooked packages), complete 5-override `PostInitAnimTree` census (adding
+`Engine.SkeletalMeshActorMAT` and `Engine.SVehicle`), and `OWN_MESH` (`Engine.Pawn.CacheAnimNodes` scanning
+`Mesh.AnimTickArray` for `Engine.AnimNodeSlot` subclasses into `Pawn.SlotNodes`). No code changed, so no measured
+number moved. UNVERIFIED in game. Decision `2026-12-05-NNN`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
