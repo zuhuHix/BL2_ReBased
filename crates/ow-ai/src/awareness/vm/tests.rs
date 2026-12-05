@@ -441,3 +441,70 @@ fn get_threat_level_without_state_keeps_the_friendly_rule() {
         assert_eq!(friend, Value::Byte(0), "{mode:?}: ETL_SeenInThreatRadius in the toy order");
     }
 }
+
+/// `WillowMind.NotifyAttackedBy` (NATIVE_AI_AWARENESS.md, "WillowMind.NotifyAttackedBy", UNVERIFIED): requires a
+/// possessed pawn (`mind.Pawn != None`) and a `WillowGame.WillowAIComponent`. In `ParityMode::Off`, `Pawn == None`,
+/// `AIComponent == None`, or a non-Willow `AIComponent` is a no-op (matching `WillowAIPawn.TakeDamage` after
+/// `PawnDied -> UnPossess`), while an undeclared `Pawn` property still returns `VmError::Script`.
+/// `ParityMode::Reference` is unchanged.
+#[test]
+fn notify_attacked_by_is_no_op_without_pawn_or_willow_component_in_off_only() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut e = env(mode);
+        let mind_class = e.vm.space.heap.get(e.mind).unwrap().class;
+        let mut d = FunctionDecl::native(ObjectPath::parse(NOTIFY_ATTACKED_BY).unwrap(), NOTIFY_ATTACKED_BY)
+            .with_owner(mind_class);
+        d.params = vec![
+            decl(&mut e.vm, "Attacker", PropKind::Object { class: mind_class }).with_flags(PropertyDecl::PARAM),
+            decl(&mut e.vm, "bDamaged", PropKind::Bool).with_flags(PropertyDecl::PARAM),
+        ];
+        let f = e.vm.declare_function(d).unwrap();
+        Pack.register(&mut e.vm).unwrap();
+        let h: Rc<RefCell<dyn Host>> = Rc::new(RefCell::new(host(&e, 0.0)));
+        install(&mut e.vm, h, e.globals).unwrap();
+        e.vm.clock.advance(3.0);
+
+        let args = vec![Value::Object(Some(e.player)), Value::Bool(true)];
+        // 1. mind.Pawn == None (as after PawnDied -> UnPossess).
+        set(&mut e.vm, e.mind, "Pawn", Value::Object(None)).unwrap();
+        match mode {
+            ParityMode::Off => {
+                e.vm.call(f, Some(e.mind), args.clone()).unwrap();
+                assert!(state(&e.vm, e.mind).is_none(), "Off: no-op leaves state absent");
+                assert_eq!(get(&mut e.vm, e.component, "LastAttacker").unwrap(), Some(Value::Object(None)));
+                assert_eq!(get(&mut e.vm, e.component, "LastHurtTime").unwrap(), Some(Value::Float(0.0)));
+            }
+            ParityMode::Reference => {
+                let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "Reference unchanged: {err:?}");
+            }
+        }
+
+        // 2. mind.AIComponent == None.
+        set(&mut e.vm, e.mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+        set(&mut e.vm, e.mind, "AIComponent", Value::Object(None)).unwrap();
+        match mode {
+            ParityMode::Off => {
+                e.vm.call(f, Some(e.mind), args.clone()).unwrap();
+                assert!(state(&e.vm, e.mind).is_none());
+            }
+            ParityMode::Reference => {
+                let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "Reference unchanged: {err:?}");
+            }
+        }
+
+        // 3. mind.AIComponent is not a WillowAIComponent (Off no-op).
+        if mode == ParityMode::Off {
+            let plain = make(&mut e.vm, e.object, "PlainComp_0");
+            set(&mut e.vm, e.mind, "AIComponent", Value::Object(Some(plain))).unwrap();
+            e.vm.call(f, Some(e.mind), args.clone()).unwrap();
+            assert!(state(&e.vm, e.mind).is_none());
+
+            // 4. Schema mismatch (class does not declare Pawn) still errors.
+            let broken = make(&mut e.vm, e.object, "BrokenMind_0");
+            let err = e.vm.call(f, Some(broken), args).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "undeclared Pawn still errors: {err:?}");
+        }
+    }
+}

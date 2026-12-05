@@ -680,9 +680,12 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
     w.prop("Object", ai_class_def, "AIDef", 0, obj);
     let ai_def_cls = w.class("WillowAIDefinition", obj);
     w.prop("Object", ai_def_cls, "TargetingDef", 0, obj);
+    w.prop("Object", ai_def_cls, "BehaviorProviderDefinition", 0, obj);
+    w.prop("Object", ai_def_cls, "AIBehaviorProviderDefinition", 0, obj);
     let targeting_cls = w.class("TargetingDefinition", obj);
+    let provider_cls = w.class("AIBehaviorProviderDefinition", obj);
     let hp_def_cls = w.class("ResourcePoolDefinition", obj);
-    let _ = (targeting_cls, hp_def_cls);
+    let _ = (targeting_cls, provider_cls, hp_def_cls);
     let wg_bytes = w.p.build();
 
     let mut d = ScriptToy::with_imports(&["Class"]);
@@ -690,13 +693,22 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
     let ai_class_imp = d.p.add_import("Core", "Class", wg_pkg, "AIClassDefinition");
     let ai_def_imp = d.p.add_import("Core", "Class", wg_pkg, "WillowAIDefinition");
     let tgt_imp = d.p.add_import("Core", "Class", wg_pkg, "TargetingDefinition");
+    let prov_imp = d.p.add_import("Core", "Class", wg_pkg, "AIBehaviorProviderDefinition");
     let hp_imp = d.p.add_import("Core", "Class", wg_pkg, "ResourcePoolDefinition");
     let mut empty = ints(&[0]);
     empty.extend_from_slice(&d.none);
     let hp_exp = d.p.add_export(hp_imp, "HP_Toy", empty.clone());
-    let tgt_exp = d.p.add_export(tgt_imp, "Targeting_Toy", empty);
+    let tgt_exp = d.p.add_export(tgt_imp, "Targeting_Toy", empty.clone());
+    let prov_exp = d.p.add_export(prov_imp, "BehaviorProvider_Toy", empty.clone());
+    let ai_prov_exp = d.p.add_export(prov_imp, "AIBehaviorProvider_Toy", empty);
     let mut aidef_body = ints(&[0]);
     aidef_body.extend(d.p.tag("TargetingDef", "ObjectProperty", &ints(&[tgt_exp])));
+    aidef_body.extend(d.p.tag("BehaviorProviderDefinition", "ObjectProperty", &ints(&[prov_exp])));
+    aidef_body.extend(d.p.tag(
+        "AIBehaviorProviderDefinition",
+        "ObjectProperty",
+        &ints(&[ai_prov_exp]),
+    ));
     aidef_body.extend_from_slice(&d.none);
     let aidef_exp = d.p.add_export(ai_def_imp, "AIDef_Toy", aidef_body);
     let mut cls_body = ints(&[0]);
@@ -730,12 +742,32 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
         let comp = access::object(&mut vm, enemy.mind, "AIComponent").unwrap().unwrap();
         let aidef = access::object(&mut vm, comp, "AIDef").unwrap();
         let targeting = access::object(&mut vm, comp, "TargetingDef").unwrap();
+        let raw_obj = |vm: &Vm, o: ObjRef, name: &str| -> Option<ObjRef> {
+            let cls = vm.space.heap.get(o).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            match vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).unwrap() {
+                Value::Object(r) => *r,
+                _ => None,
+            }
+        };
         match mode {
             ParityMode::Off => {
                 let aidef = aidef.expect("Off binds AIComponent.AIDef");
                 let targeting = targeting.expect("Off binds AIComponent.TargetingDef");
+                let prov = raw_obj(&vm, aidef, "BehaviorProviderDefinition")
+                    .expect("AIDef.BehaviorProviderDefinition set");
+                let ai_prov = raw_obj(&vm, aidef, "AIBehaviorProviderDefinition")
+                    .expect("AIDef.AIBehaviorProviderDefinition set");
                 assert!(!vm.defs.is_unloaded(&vm.space, aidef), "AIDef loaded");
                 assert!(!vm.defs.is_unloaded(&vm.space, targeting), "TargetingDef loaded");
+                assert!(
+                    !vm.defs.is_unloaded(&vm.space, prov),
+                    "BehaviorProviderDefinition preloaded in Off"
+                );
+                assert!(
+                    !vm.defs.is_unloaded(&vm.space, ai_prov),
+                    "AIBehaviorProviderDefinition preloaded in Off"
+                );
                 assert!(
                     vm.log.iter().any(|l| l.contains("adopt bound AIComponent.AIDef")),
                     "logs AIDef binding: {:?}",
@@ -746,11 +778,31 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
                     "logs TargetingDef binding: {:?}",
                     vm.log
                 );
+                assert!(
+                    vm.log
+                        .iter()
+                        .any(|l| l.contains("adopt preloaded AIDef.BehaviorProviderDefinition")),
+                    "logs BehaviorProviderDefinition preload: {:?}",
+                    vm.log
+                );
+                assert!(
+                    vm.log
+                        .iter()
+                        .any(|l| l.contains("adopt preloaded AIDef.AIBehaviorProviderDefinition")),
+                    "logs AIBehaviorProviderDefinition preload: {:?}",
+                    vm.log
+                );
             }
             ParityMode::Reference => {
                 assert_eq!(aidef, None, "Reference leaves AIComponent.AIDef None");
                 assert_eq!(targeting, None, "Reference leaves AIComponent.TargetingDef None");
+                let raw_aidef = raw_obj(&vm, ai_cls_obj, "AIDef").expect("AIClass.AIDef handle");
+                assert!(
+                    vm.defs.is_unloaded(&vm.space, raw_aidef),
+                    "Reference leaves AIDef (and its providers) unloaded"
+                );
                 assert!(!vm.log.iter().any(|l| l.contains("adopt bound AIComponent.")));
+                assert!(!vm.log.iter().any(|l| l.contains("adopt preloaded AIDef.")));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

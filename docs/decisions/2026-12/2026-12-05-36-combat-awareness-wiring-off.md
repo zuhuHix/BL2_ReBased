@@ -43,3 +43,21 @@ new dependency (`ow-cli` already depends on `ow-ai`) and no loosened bounds chec
 - **Verification status:** every newly wired harness rule (`adopt` `AIDef`/`TargetingDef` binding and `NoLevel`
   exposure = `1.0`) is **UNVERIFIED** in the running game; verified by synthetic unit tests, full workspace build/test
   suite, `tests/crate_edges_test.py`, and `tools/leak_gate.py`.
+- **Follow-up (2026-12-05, JOB 123 L3 + L14 stops):**
+  - `crates/ow-combat/src/hit.rs` (`adopt`, Off only; `ParityMode::Reference` unchanged): right after binding `AIDef`
+    and `TargetingDef`, preloads `AIDef.BehaviorProviderDefinition` and `AIDef.AIBehaviorProviderDefinition` when
+    declared and non-`None`, logging a `harness input:` line for each (UNVERIFIED), so `reset_ai.rs`
+    `preflight_ai_def_on_reset` sees the provider resident on L14 `bleed_out_respawn`. Cooked `Ice_Dynamic.upk` check
+    confirmed both `GD_PrimalBeastAdult.Character.AIDef_PrimalBeastAdult.AIBehaviorProviderDefinition_0` (export 238)
+    and `GD_PrimalBeastBaby.Character.AIDef_PrimalBeastBaby.AIBehaviorProviderDefinition_0` (export 239) have zero
+    `"OnReset"` events in `BehaviorSequences` (`EventData` empty; `EventData2` lists only `AISeqOp_Action_*`,
+    `OnBehaviorSequenceEnabled`, and `DeathBreathFX`).
+  - `crates/ow-ai/src/awareness/vm.rs` (`mind_attacked_by`, Off only; `ParityMode::Reference` unchanged): implements
+    the documented `WillowMind.NotifyAttackedBy` precondition from `docs/verification/NATIVE_AI_AWARENESS.md`
+    (UNVERIFIED in the running game) — when `mind.Pawn` is `None`, `mind.AIComponent` is `None`, or `AIComponent` is
+    not a `WillowGame.WillowAIComponent`, returns `Ok(())` no-op instead of `VmError::Script` (while still returning
+    `VmError::Script` if the class does not declare `Pawn` or `AIComponent`). Triggered in L3 (`kill_enemy`) because
+    `WillowAIPawn.TakeDamage` runs `WillowPawn.TakeDamage` (which kills the pawn -> `WillowMind.PawnDied` ->
+    `GearboxMind.PawnDied` -> `Controller.PawnDied` -> `UnPossess()` clearing `mind.Pawn = None` while leaving
+    `WillowAIPawn.MyWillowMind` set) and then calls `MyWillowMind.NotifyAttackedBy(attackerPawn, true)` at bytecode
+    offset 521.

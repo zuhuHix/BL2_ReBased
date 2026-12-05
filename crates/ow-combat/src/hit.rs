@@ -1536,6 +1536,18 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
                     "harness input: adopt bound AIComponent.TargetingDef = {targeting_path} from AIDef (UNVERIFIED)"
                 ));
             }
+            for field in ["BehaviorProviderDefinition", "AIBehaviorProviderDefinition"] {
+                if let Some(provider) = object(vm, aidef, field)? {
+                    let provider = loaded(vm, provider)?;
+                    let provider_path = vm
+                        .defs
+                        .handle_path(provider)
+                        .unwrap_or_else(|| access::name_of(vm, provider));
+                    vm.log.push(format!(
+                        "harness input: adopt preloaded AIDef.{field} = {provider_path} (UNVERIFIED)"
+                    ));
+                }
+            }
         }
     }
     set_required(vm, pawn, "Controller", Value::Object(Some(mind)), unit)?;

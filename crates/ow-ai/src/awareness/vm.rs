@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use ow_combat::hit::access::{field, get, is_a, number, object, set, set_field, truth};
 use ow_core::units::Rotator;
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, NativePack, Vm};
@@ -424,6 +424,27 @@ pub fn mind_attacked_by(
     attacker: Option<ObjRef>,
     damaged: bool,
 ) -> Result<(), VmError> {
+    // NATIVE_AI_AWARENESS.md ("WillowMind.NotifyAttackedBy", UNVERIFIED): requires the mind to have a pawn and a
+    // Willow AI component (`WillowGame.WillowAIComponent`); when either is absent (e.g. `WillowAIPawn.TakeDamage`
+    // calling `MyWillowMind.NotifyAttackedBy` after `PawnDied -> UnPossess` clears `mind.Pawn = None`), it is a
+    // no-op. Off only; `ParityMode::Reference` is unchanged.
+    if vm.parity == ParityMode::Off {
+        if get(vm, mind, "Pawn")?.is_none() {
+            return Err(missing(vm, mind, "Pawn"));
+        }
+        if object(vm, mind, "Pawn")?.is_none() {
+            return Ok(());
+        }
+        if get(vm, mind, "AIComponent")?.is_none() {
+            return Err(missing(vm, mind, "AIComponent"));
+        }
+        let Some(component) = object(vm, mind, "AIComponent")? else {
+            return Ok(());
+        };
+        if !is_a(vm, component, "WillowGame.WillowAIComponent")? {
+            return Ok(());
+        }
+    }
     let mut c = take(vm, mind, globals)?;
     let now = vm.clock.time_seconds();
     let result = threat::mind_attacked_by(&mut c, &mut VmSenses { vm: &mut *vm, host }, now, attacker, damaged);
