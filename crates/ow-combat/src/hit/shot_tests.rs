@@ -90,15 +90,14 @@ fn engine_pkg() -> Vec<u8> {
     t.prop("Object", impact_struct, "HitActor", 0, object);
     t.prop("Struct", impact_struct, "HitInfo", 0, hit_info);
 
-    let named_var = toy_struct(&mut t, object, "BehaviorNamedVariable", None);
-    t.prop("Name", named_var, "Name", 0, 0);
-    t.prop("Struct", named_var, "ImpactData", 0, impact_struct);
+    let param_union = toy_struct(&mut t, object, "BehaviorParameterUnion", None);
+    t.prop("Name", param_union, "ParameterName", 0, 0);
+    t.prop("Struct", param_union, "ImpactInfoData", 0, impact_struct);
 
-    let event_data = toy_struct(&mut t, object, "BehaviorEventData", None);
-    toy_array_of(&mut t, event_data, "NamedVariables", "Struct", named_var);
+    let event_data = toy_struct(&mut t, object, "BehaviorParameters", None);
+    toy_array_of(&mut t, event_data, "Parameters", "Struct", param_union);
 
-    // IDamageSurface interface + Actor/Controller/Pawn hierarchy with decoded class bodies.
-    let idamage = add_real_class(&mut t, "IDamageSurface", object, object, 2 | CLASS_INTERFACE, &[]);
+    // Actor/Controller/Pawn hierarchy with decoded class bodies (IDamageSurface lives in WillowGame.upk).
     let actor = add_real_class(&mut t, "Actor", object, object, 2, &[]);
     let controller = add_real_class(&mut t, "Controller", actor, object, 2, &[]);
     t.prop("Bool", controller, "bIsPlayer", 0, 0);
@@ -106,17 +105,6 @@ fn engine_pkg() -> Vec<u8> {
     let pawn = add_real_class(&mut t, "Pawn", actor, object, 2, &[]);
     t.prop("Object", pawn, "Controller", 0, controller);
 
-    let surf_actor = add_real_class(&mut t, "ToySurfaceActor", actor, object, 2, &[idamage]);
-    let surf_params = [Param { type_ref: hit_info, ..Param::new("Struct", "HitInfo") }];
-    t.function(
-        surf_actor,
-        "GetDamageSurfaceTypeFromHit",
-        &surf_params,
-        Some(("Byte", 0)),
-        &[],
-        &FunctionSpec::new(NATIVE_FLAGS, "GetDamageSurfaceTypeFromHit"),
-        |_| None,
-    );
     add_real_class(&mut t, "ToyPlainActor", actor, object, 2, &[]);
 
     // BehaviorBase with RunBehaviors native (exported in the package with real Array<Object> out param).
@@ -164,18 +152,6 @@ fn engine_pkg() -> Vec<u8> {
         |_| None,
     );
 
-    let explode = add_real_class(&mut t, "Behavior_Explode", bbase, object, 2, &[]);
-    t.prop("Object", explode, "ExplosionOverrideDefinition", 0, object);
-    t.function(
-        explode,
-        "ApplyBehavior",
-        &apply_params,
-        None,
-        &[],
-        &FunctionSpec::new(NATIVE_FLAGS, "ApplyBehavior"),
-        |_| None,
-    );
-
     let unbound_beh = add_real_class(&mut t, "ToyUnboundBehavior", bbase, object, 2, &[]);
     t.function(
         unbound_beh,
@@ -206,7 +182,45 @@ fn willow_pkg() -> Vec<u8> {
     ]);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let object = t.p.add_import("Core", "Class", engine, "Object");
+    let actor = t.p.add_import("Core", "Class", engine, "Actor");
     let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
+    let bbase = t.p.add_import("Core", "Class", engine, "BehaviorBase");
+    let hit_info = t.p.add_import("Core", "ScriptStruct", object, "TraceHitInfo");
+    let kernel_info = t.p.add_import("Core", "ScriptStruct", object, "BehaviorKernelInfo");
+    let event_data = t.p.add_import("Core", "ScriptStruct", object, "BehaviorParameters");
+
+    let idamage = add_real_class(&mut t, "IDamageSurface", object, object, 2 | CLASS_INTERFACE, &[]);
+    let surf_actor = add_real_class(&mut t, "ToySurfaceActor", actor, object, 2, &[idamage]);
+    let surf_params = [Param { type_ref: hit_info, ..Param::new("Struct", "HitInfo") }];
+    t.function(
+        surf_actor,
+        "GetDamageSurfaceTypeFromHit",
+        &surf_params,
+        Some(("Byte", 0)),
+        &[],
+        &FunctionSpec::new(NATIVE_FLAGS, "GetDamageSurfaceTypeFromHit"),
+        |_| None,
+    );
+
+    let with_ref = |kind: &str, name: &str, flags: u64, type_ref: i32| Param { flags, type_ref, ..Param::new(kind, name) };
+    let apply_params = [
+        with_ref("Object", "SelfObject", 0, object),
+        with_ref("Struct", "KernelInfo", CPF_OUT, kernel_info),
+        with_ref("Object", "MyInstigatorObject", 0, object),
+        with_ref("Object", "OtherEventParticipantObject", 0, object),
+        with_ref("Struct", "EventData", 0, event_data),
+    ];
+    let explode = add_real_class(&mut t, "Behavior_Explode", bbase, object, 2, &[]);
+    t.prop("Object", explode, "Definition", 0, object);
+    t.function(
+        explode,
+        "ApplyBehavior",
+        &apply_params,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_FLAGS, "ApplyBehavior"),
+        |_| None,
+    );
 
     let wpawn = t.class("WillowPawn", pawn);
     t.class("WillowPlayerPawn", wpawn);
@@ -293,16 +307,16 @@ impl ShotFx {
         // Preload classes and resolve interface tables for ToySurfaceActor/ToyPlainActor so tests stay load-free.
         for path in [
             "Core.AttributeModifier",
-            "Engine.IDamageSurface",
             "Engine.Actor",
             "Engine.Controller",
             "Engine.Pawn",
-            "Engine.ToySurfaceActor",
             "Engine.ToyPlainActor",
             "Engine.BehaviorBase",
             "Engine.ToyImpactBehavior",
-            "Engine.Behavior_Explode",
             "Engine.ToyUnboundBehavior",
+            "WillowGame.IDamageSurface",
+            "WillowGame.ToySurfaceActor",
+            "WillowGame.Behavior_Explode",
             "WillowGame.WillowPawn",
             "WillowGame.WillowPlayerPawn",
             "WillowGame.WillowAIPawn",
@@ -320,14 +334,14 @@ impl ShotFx {
         for fn_path in [
             "Engine.BehaviorBase.RunBehaviors",
             "Engine.ToyImpactBehavior.ApplyBehavior",
-            "Engine.Behavior_Explode.ApplyBehavior",
+            "WillowGame.Behavior_Explode.ApplyBehavior",
             "Engine.ToyUnboundBehavior.ApplyBehavior",
-            "Engine.ToySurfaceActor.GetDamageSurfaceTypeFromHit",
+            "WillowGame.ToySurfaceActor.GetDamageSurfaceTypeFromHit",
             "WillowGame.WillowWeapon.AddAmmo",
         ] {
             let _ = vm.find_function(fn_path).unwrap();
         }
-        let surf_fn = vm.find_function("Engine.ToySurfaceActor.GetDamageSurfaceTypeFromHit").unwrap();
+        let surf_fn = vm.find_function("WillowGame.ToySurfaceActor.GetDamageSurfaceTypeFromHit").unwrap();
         vm.register_native_for(
             surf_fn,
             Rc::new(|c: &mut NativeCall<'_>| {
@@ -343,8 +357,8 @@ impl ShotFx {
         )
         .unwrap();
 
-        let iface = vm.find_class("Engine.IDamageSurface").unwrap();
-        for cls in ["Engine.ToySurfaceActor", "Engine.ToyPlainActor"] {
+        let iface = vm.find_class("WillowGame.IDamageSurface").unwrap();
+        for cls in ["WillowGame.ToySurfaceActor", "Engine.ToyPlainActor"] {
             let c = vm.find_class(cls).unwrap();
             let _ = vm.implements_checked(c, iface).unwrap();
         }
@@ -587,31 +601,41 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     let player = x.make("WillowGame.WillowPlayerPawn");
     let w = x.weapon(1, 40.0, 40.0, &[], 1, 10);
     let dt_override = x.make("WillowGame.DamageTypeDefinition");
+    let explosion_def = x.make("WillowGame.ExplosionDefinition");
     let explosion_override = x.make("WillowGame.ExplosionDefinition");
     let mode = x.firing_mode_obj(0, Some(dt_override));
-    x.set(mode, "ExplosionOverrideDefinition", Value::Object(Some(explosion_override)));
 
     let plain_actor = x.make("Engine.ToyPlainActor");
-    let surf_actor = x.make("Engine.ToySurfaceActor");
+    let surf_actor = x.make("WillowGame.ToySurfaceActor");
 
-    // Trace record of ApplyBehavior invocations: (kind, seen_override, seen_impact_var_name).
-    let log: Rc<RefCell<Vec<(String, Option<ObjRef>, Option<String>)>>> = Rc::new(RefCell::new(Vec::new()));
+    // Trace record of ApplyBehavior invocations: (kind, seen_def, seen_impact_param_name, seen_hit_actor).
+    let log: Rc<RefCell<Vec<(String, Option<ObjRef>, Option<String>, Option<ObjRef>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let read_impact_param = |vm: &Vm, ev: &Value| -> (Option<String>, Option<ObjRef>) {
+        let Some(Value::Array(items)) = super::super::access::field(vm, ev, "Parameters") else {
+            return (None, None);
+        };
+        let Some(entry) = items.last() else { return (None, None) };
+        let name = super::super::access::field(vm, entry, "ParameterName").and_then(|v| match v {
+            Value::Name(id) => Some(vm.space.names.text(id).into_owned()),
+            _ => None,
+        });
+        let hit_actor = super::super::access::field(vm, entry, "ImpactInfoData").and_then(|imp| {
+            super::super::access::field(vm, &imp, "HitActor").and_then(|v| match v {
+                Value::Object(o) => o,
+                _ => None,
+            })
+        });
+        (name, hit_actor)
+    };
     let log_beh = log.clone();
     let f_toy = x.vm.find_function("Engine.ToyImpactBehavior.ApplyBehavior").unwrap();
     x.vm.register_native_for(
         f_toy,
         Rc::new(move |c: &mut NativeCall<'_>| {
             let ev = c.arg(4)?;
-            let var_name = super::super::access::field(c.vm, ev, "NamedVariables").and_then(|arr| match arr {
-                Value::Array(items) => items.last().and_then(|entry| {
-                    super::super::access::field(c.vm, entry, "Name").and_then(|v| match v {
-                        Value::Name(id) => Some(c.vm.space.names.text(id).into_owned()),
-                        _ => None,
-                    })
-                }),
-                _ => None,
-            });
-            log_beh.borrow_mut().push(("ToyImpactBehavior".to_string(), None, var_name));
+            let (var_name, hit_actor) = read_impact_param(c.vm, ev);
+            log_beh.borrow_mut().push(("ToyImpactBehavior".to_string(), None, var_name, hit_actor));
             Ok(Value::None)
         }),
     )
@@ -619,32 +643,27 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     let log_exp = log.clone();
     let fail_explode = Rc::new(std::cell::Cell::new(false));
     let fail_exp_flag = fail_explode.clone();
-    let f_exp = x.vm.find_function("Engine.Behavior_Explode.ApplyBehavior").unwrap();
+    let f_exp = x.vm.find_function("WillowGame.Behavior_Explode.ApplyBehavior").unwrap();
     x.vm.register_native_for(
         f_exp,
         Rc::new(move |c: &mut NativeCall<'_>| {
+            let b = c.this.unwrap();
             if fail_exp_flag.get() {
+                // Mutate a property before failing so partial writes are observed.
+                super::super::access::set(c.vm, b, "Definition", Value::Object(None))?;
                 return Err(NotYet::not_read("invented mid-behavior stop", RECORD_GUN_SHOTS).into());
             }
-            let b = c.this.unwrap();
-            let seen_ov = super::super::access::object(c.vm, b, "ExplosionOverrideDefinition")?;
+            let seen_def = super::super::access::object(c.vm, b, "Definition")?;
             let ev = c.arg(4)?;
-            let var_name = super::super::access::field(c.vm, ev, "NamedVariables").and_then(|arr| match arr {
-                Value::Array(items) => items.last().and_then(|entry| {
-                    super::super::access::field(c.vm, entry, "Name").and_then(|v| match v {
-                        Value::Name(id) => Some(c.vm.space.names.text(id).into_owned()),
-                        _ => None,
-                    })
-                }),
-                _ => None,
-            });
-            log_exp.borrow_mut().push(("Behavior_Explode".to_string(), seen_ov, var_name));
+            let (var_name, hit_actor) = read_impact_param(c.vm, ev);
+            log_exp.borrow_mut().push(("Behavior_Explode".to_string(), seen_def, var_name, hit_actor));
             Ok(Value::None)
         }),
     )
     .unwrap();
 
-    let explode_beh = x.make("Engine.Behavior_Explode");
+    let explode_beh = x.make("WillowGame.Behavior_Explode");
+    x.set(explode_beh, "Definition", Value::Object(Some(explosion_def)));
     let resp_beh = x.make("Engine.ToyImpactBehavior");
 
     // ImpactResponses: surface 4 disables regular bullet damage and runs resp_beh.
@@ -677,9 +696,10 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     assert_eq!(took_damage.unwrap().damage_type, Some(dt_override));
     assert!(log.borrow().is_empty());
 
-    // (b) & (c) Matching surface (surf_actor with hint=4) + non-empty OnAnyImpact([explode_beh]):
-    // skips TakeDamage, runs OnAnyImpact (with ExplosionOverrideDefinition bracketed) THEN ImpactResponses[0].Behaviors,
-    // both seeing named variable "ImpactData", and clears ExplosionOverrideDefinition back to None afterwards!
+    // (b) & (c) Matching surface (surf_actor with hint=4) + non-empty OnAnyImpact([explode_beh]) with
+    // ExplosionOverrideDefinition == None: skips TakeDamage, runs OnAnyImpact THEN ImpactResponses[0].Behaviors,
+    // packing BehaviorParameters.Parameters with ParameterName == "ImpactData" and ImpactInfoData.HitActor == surf_actor,
+    // without clobbering Behavior_Explode.Definition.
     x.set(mode, "OnAnyImpact", Value::array(vec![Value::Object(Some(explode_beh))]));
     let hi = x.hit_info_val(4);
     let imp_val = x.impact_val(Some(surf_actor), hi.clone());
@@ -706,17 +726,46 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     assert!(!out.regular_damage_applied);
     assert!(!called_td, "bDisableRegularBulletDamage skipped TakeDamage");
     assert_eq!(out.behavior_batches_run, 2);
-    assert_eq!(
-        x.get(explode_beh, "ExplosionOverrideDefinition"),
-        Value::Object(None),
-        "ExplosionOverrideDefinition cleared back to None afterwards"
-    );
+    assert_eq!(x.get(explode_beh, "Definition"), Value::Object(Some(explosion_def)));
     let recorded = log.borrow().clone();
     assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0], ("Behavior_Explode".to_string(), Some(explosion_override), Some(IMPACT_DATA_VAR_NAME.to_string())));
-    assert_eq!(recorded[1], ("ToyImpactBehavior".to_string(), None, Some(IMPACT_DATA_VAR_NAME.to_string())));
+    assert_eq!(
+        recorded[0],
+        ("Behavior_Explode".to_string(), Some(explosion_def), Some(IMPACT_DATA_VAR_NAME.to_string()), Some(surf_actor))
+    );
+    assert_eq!(
+        recorded[1],
+        ("ToyImpactBehavior".to_string(), None, Some(IMPACT_DATA_VAR_NAME.to_string()), Some(surf_actor))
+    );
 
-    // (d) Unbound behavior refuses in preflight BEFORE calling TakeDamage or writing ExplosionOverrideDefinition.
+    // (c2) Non-None FiringModeDefinition.ExplosionOverrideDefinition on a batch containing WillowGame.Behavior_Explode
+    // refuses write-free in preflight with NotRead (cooked Behavior_Explode has no ExplosionOverrideDefinition UProperty).
+    x.set(mode, "ExplosionOverrideDefinition", Value::Object(Some(explosion_override)));
+    let before = x.counters();
+    let mut td_ran_ov = false;
+    let err = process_instant_hit_bullet(
+        &mut x.vm,
+        w,
+        Some(mode),
+        Some(player),
+        &impact_plain,
+        Some(w),
+        Some(player),
+        Some(plain_actor),
+        None,
+        |_vm, _s| {
+            td_ran_ov = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
+    assert!(!td_ran_ov, "preflight refused before TakeDamage");
+    assert_eq!(x.counters(), before, "zero writes before NotRead refusal");
+    assert_eq!(x.get(explode_beh, "Definition"), Value::Object(Some(explosion_def)));
+    x.set(mode, "ExplosionOverrideDefinition", Value::Object(None));
+
+    // (d) Unbound behavior refuses in preflight BEFORE calling TakeDamage.
     let unbound = x.make("Engine.ToyUnboundBehavior");
     x.set(mode, "OnAnyImpact", Value::array(vec![Value::Object(Some(explode_beh)), Value::Object(Some(unbound))]));
     let before = x.counters();
@@ -740,7 +789,6 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err}");
     assert!(!td_ran, "preflight refused before TakeDamage");
     assert_eq!(x.counters(), before, "zero writes before refusal");
-    assert_eq!(x.get(explode_beh, "ExplosionOverrideDefinition"), Value::Object(None));
 
     // (e) IDamageSurface actor with absent HitInfo refuses with NotRead and zero writes.
     let before = x.counters();
@@ -748,8 +796,7 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
     assert_eq!(x.counters(), before, "zero writes on absent HitInfo");
 
-    // (f) Runtime error inside Behavior_Explode still clears ExplosionOverrideDefinition back to None and marks
-    // partial writes.
+    // (f) Runtime error inside Behavior_Explode after mutating state marks partial writes.
     fail_explode.set(true);
     x.set(mode, "OnAnyImpact", Value::array(vec![Value::Object(Some(explode_beh))]));
     let err = run_behaviors_for_impact(
@@ -764,11 +811,6 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     )
     .unwrap_err();
     assert!(err.to_string().contains("stopped after partial writes: "), "{err}");
-    assert_eq!(
-        x.get(explode_beh, "ExplosionOverrideDefinition"),
-        Value::Object(None),
-        "ExplosionOverrideDefinition still cleared after error"
-    );
 }
 
 #[test]

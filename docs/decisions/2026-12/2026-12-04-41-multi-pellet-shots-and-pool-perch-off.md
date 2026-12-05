@@ -1,7 +1,7 @@
 ## 2026-12-04: Multi-pellet shots, impact behaviors, and pool/perch closures in Off
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-MULTI-PELLET-AND-IMPACT-SHOTS, rebased onto `origin/main`
-(`5ecc6d82e`). Clean room: implemented solely from the own-words verification notes
+(`ef0b55b3e3`). Clean room: implemented solely from the own-words verification notes
 `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (PR #845, decision `2026-12-04-23`, sections 1 to 4) and
 `docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` (PR #857, decision `2026-12-04-35`, sections 3, 4, 5, and
 6, approved hub rulings R1 and R2). This lane did not read `Borderlands2.exe`, `local/analysis/`, Ghidra, or REA. No
@@ -30,12 +30,14 @@ real-game session was run. **Every rule is UNVERIFIED in the running game.** `Pa
     4. `damage_type_for_firing_mode` (also wired into `shot::shot` in `Off`): pure override taking
        `FiringModeDef.DamageTypeDefinition` when non-None, else `InstantHitDamageTypeDefinitions[0]`, else `None`.
     5. `damage_surface_type_from_impact`, `impact_response_index`, `run_behaviors_for_impact`, and
-       `process_instant_hit_bullet`: resolves surface via read-only `Engine.IDamageSurface` check and
-       `GetDamageSurfaceTypeFromHit(HitInfo)` (else `SURFACE_Default` `0`), scans `ImpactResponses` for the first
-       matching `DamageSurfaceType`, skips `TakeDamage` when `bDisableRegularBulletDamage` is true, packs
-       `"ImpactData"` into `EventData`, brackets every `Behavior_Explode` entry with
-       `FiringModeDef.ExplosionOverrideDefinition` (always cleared back to `None` afterwards), and dispatches
-       `OnAnyImpact` then `ImpactResponses[idx].Behaviors` via `Engine.BehaviorBase.RunBehaviors`.
+       `process_instant_hit_bullet`: resolves surface via read-only `WillowGame.IDamageSurface` check (verified in
+       cooked `WillowGame.upk`) and `GetDamageSurfaceTypeFromHit(HitInfo)` (else `SURFACE_Default` `0`), scans
+       `ImpactResponses` for the first matching `DamageSurfaceType`, skips `TakeDamage` when
+       `bDisableRegularBulletDamage` is true, packs `"ImpactData"` into cooked `Engine.BehaviorBase.BehaviorParameters`
+       (`Parameters` array of `BehaviorParameterUnion { ParameterName, ImpactInfoData }`), and dispatches `OnAnyImpact`
+       then `ImpactResponses[idx].Behaviors` via `Engine.BehaviorBase.RunBehaviors` (refusing write-free with `NotRead`
+       when a non-None `FiringModeDef.ExplosionOverrideDefinition` targets `WillowGame.Behavior_Explode`, whose cooked
+       UProperties do not include an override slot).
     6. All new Off helpers enforce strict read-only/load-free preflight, `array_dim == 1` scalar checks, and finite
        float checks before mutating state; post-write errors use `after_counted_writes`.
   - **Pools, stagger, and combat perch (`crates/ow-combat/src/hit/pools.rs`):**
@@ -53,15 +55,17 @@ real-game session was run. **Every rule is UNVERIFIED in the running game.** `Pa
        `HeadlessPerchDropVisuals` (`enable_headless_perch_drop_visuals`, hub ruling R1; refusing `NotPorted` before
        writes when disabled). Under R1, spawns `PerchProjectile.ProjectileClass` at pawn `Location`/`Rotation` (null
        owner/instigator; returning untouched on null class or failed spawn), clears `PerchState.AttachmentName`, clears
-       `bPerchAttached` only when `Mesh != None`, sets `Definition` and `GameStage = max(ExpLevel, 1)`, launches at
-       100 uu/s along pawn facing (`Velocity`, facing `Rotation`, `Acceleration`; `PHYS_RigidBody` with
-       `CollisionComponent != None` refuses `LayerAbsent`), clears `PerchProjectile`, and logs the R1 harness input.
+       `bPerchAttached` only when `Mesh != None`, sets `Definition` and `ExpLevel = max(ExpLevel, 1)` (cooked
+       `WillowProjectile.ExpLevel`), launches at 100 uu/s along pawn facing (`Velocity`, facing `Rotation`,
+       `Acceleration`; `PHYS_RigidBody` with `CollisionComponent != None` refuses `LayerAbsent`), clears
+       `PerchProjectile`, and logs the R1 harness input.
 - **Tests (synthetic fixtures):**
   - New `crates/ow-combat/src/hit/shot_tests.rs`: multi-pellet player/AI/HitScan/single-pellet damage split, once-per-
     shot ammo deduction + infinite ammo + no-firing-mode zero-pellet shot, pure-override `DamageTypeDefinition`,
-    `IDamageSurface` surface lookup + `bDisableRegularBulletDamage` + `RunBehaviorsForImpact` `"ImpactData"` packing +
-    `Behavior_Explode` override bracketing & error cleanup + preflight refusal before writes, non-finite float errors,
-    and `Reference` invariance.
+    `IDamageSurface` surface lookup + `bDisableRegularBulletDamage` + `RunBehaviorsForImpact` `"ImpactData"` packing
+    into `BehaviorParameters.Parameters` + write-free `NotRead` on non-None `ExplosionOverrideDefinition` with
+    `WillowGame.Behavior_Explode` + preflight refusal before writes, non-finite float errors, and `Reference`
+    invariance.
   - Updated `crates/ow-combat/src/hit/pools/stagger_tests.rs`, `perch_tests.rs`, `tests.rs`: S2 closures, D2/D3
     execution (with/without `Mesh`, null `ProjectileClass`, `AccelRate`, `PHYS_RigidBody` `LayerAbsent`, R1 opt-in and
     `Reference` refusal), duplicate-resource `NextPoolGUID` invariance, and R2 16-slot overflow opt-in & `Reference`

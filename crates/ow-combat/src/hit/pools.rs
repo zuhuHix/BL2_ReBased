@@ -1153,7 +1153,7 @@ pub fn drop_combat_perch(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
 /// 6. **D3** (guard holds): requires opt-in [`HeadlessPerchDropVisuals`] (hub ruling R1, else `NotYet { NotPorted }`
 ///    before any write); spawns `PerchProjectile.ProjectileClass` at pawn's `Location`/`Rotation`, clears
 ///    `PerchState.AttachmentName`, runs `UpdatePerchState(false)` (clearing `bPerchAttached` only when `Mesh != None`),
-///    runs `InitializeProjectile(PerchProjectile, ExpLevel)` gameplay state (`Definition`, `GameStage = max(ExpLevel, 1)`),
+///    runs `InitializeProjectile(PerchProjectile, ExpLevel)` gameplay state (`Definition`, `ExpLevel = max(ExpLevel, 1)`),
 ///    launches at 100 uu/s along pawn facing (`Velocity`, facing `Rotation`, `Acceleration`), skips `MatchCombatPerch`
 ///    and visual/FX hooks under R1, and clears `PerchProjectile = None`.
 pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, native: &[&str]) -> Result<(), VmError> {
@@ -1248,7 +1248,7 @@ struct PerchDropPlan {
     proj_accel_p: PropId,
     proj_accel_ty: StructId,
     proj_def_p: PropId,
-    proj_gamestage_p: PropId,
+    proj_exp_level_p: PropId,
     proj_physics_p: PropId,
     proj_accel_rate_p: Option<PropId>,
     proj_collision_p: Option<PropId>,
@@ -1409,7 +1409,7 @@ fn plan_perch_drop(
             "{WHAT}: Projectile.Definition cannot hold {def_path}"
         )));
     }
-    let proj_gamestage_p = scalar_prop(space, proj_class, "GameStage", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
+    let proj_exp_level_p = scalar_prop(space, proj_class, "ExpLevel", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
     let proj_physics_p = scalar_prop(space, proj_class, "Physics", WHAT, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
 
     let opt_scalar = |name: &str, want: &str, ok: fn(&PropKind) -> bool| -> Result<Option<PropId>, VmError> {
@@ -1441,7 +1441,7 @@ fn plan_perch_drop(
         proj_accel_p,
         proj_accel_ty,
         proj_def_p,
-        proj_gamestage_p,
+        proj_exp_level_p,
         proj_physics_p,
         proj_accel_rate_p,
         proj_collision_p,
@@ -1470,9 +1470,9 @@ fn execute_perch_drop(vm: &mut Vm, pawn: ObjRef, proj_def: ObjRef, plan: &PerchD
         vm.space.write(pawn, PropAddr::scalar(plan.attached_p), Value::Bool(false))?;
     }
     // Step 4: WillowProjectile.InitializeProjectile(PerchProjectile, ExpLevel) gameplay state (visual/FX skipped under R1).
-    let game_stage = plan.exp_level.max(1);
+    let clamped_level = plan.exp_level.max(1);
     vm.space.write(proj, PropAddr::scalar(plan.proj_def_p), Value::Object(Some(proj_def)))?;
-    vm.space.write(proj, PropAddr::scalar(plan.proj_gamestage_p), Value::Int(game_stage))?;
+    vm.space.write(proj, PropAddr::scalar(plan.proj_exp_level_p), Value::Int(clamped_level))?;
     // Step 5: WillowProjectile.Init(100 * forward(pawn.Rotation)).
     let physics = match vm.space.read(proj, PropAddr::scalar(plan.proj_physics_p))? {
         Value::Byte(b) => *b,

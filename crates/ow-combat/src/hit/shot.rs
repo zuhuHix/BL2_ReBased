@@ -51,8 +51,10 @@
 //!   [`damage_type_for_firing_mode`]; [`plan_shot`] / [`fire_shot_with_ammo`] handle multi-pellet `Bullet`/`HitScan`
 //!   shots (`GetMultiProjectileDamage` for player multi-pellet `Bullet`, full `InstantHitDamage` for AI, single-pellet,
 //!   and `HitScan`), once-per-shot ammo deduction (`ConsumeAmmo`), and no-firing-mode zero-pellet shots;
-//!   [`process_instant_hit_bullet`] handles `IDamageSurface` surface lookup, `ImpactResponses` (`bDisableRegularBulletDamage`),
-//!   and `RunBehaviorsForImpact` (`"ImpactData"` packing + `Behavior_Explode` `ExplosionOverrideDefinition` bracketing).
+//!   [`process_instant_hit_bullet`] handles `WillowGame.IDamageSurface` surface lookup, `ImpactResponses`
+//!   (`bDisableRegularBulletDamage`), and `RunBehaviorsForImpact` (`"ImpactData"` packing into
+//!   `Engine.BehaviorBase.BehaviorParameters`, refusing write-free `NotRead` when non-None
+//!   `ExplosionOverrideDefinition` targets `WillowGame.Behavior_Explode`).
 //!   Fire modes != 0 (`NotRead`) and `Beam`/`Rocket` (`NotPorted`) remain `NotYet`.
 //!
 //! **Bad data:** every property a refusal reads is read as declared (`access::required`): a weapon or firing mode
@@ -84,8 +86,8 @@ pub const RECORD: &str = "NATIVE_WEAPON_TRIGGER_AMMO.md (FiringModeDefinitionFir
 /// The note closing multi-pellet shots, no-firing-mode return, firing-mode `DamageTypeDefinition` override, and
 /// `ImpactResponses` / `RunBehaviorsForImpact` (PR #845, decision 2026-12-04-23). Every rule is UNVERIFIED in game.
 pub const RECORD_GUN_SHOTS: &str = "docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md";
-/// Surface interface queried by `WillowWeapon.GetDamageSurfaceTypeFromImpact`.
-pub const DAMAGE_SURFACE_INTERFACE: &str = "Engine.IDamageSurface";
+/// Surface interface queried by `WillowWeapon.GetDamageSurfaceTypeFromImpact` (cooked `WillowGame.upk`).
+pub const DAMAGE_SURFACE_INTERFACE: &str = "WillowGame.IDamageSurface";
 /// Named behavior variable key packed by `FiringModeDefinition.RunBehaviorsForImpact`.
 pub const IMPACT_DATA_VAR_NAME: &str = "ImpactData";
 /// `EDamageSurfaceType.SURFACE_Default` (returned when `HitActor` is None or does not implement `IDamageSurface`).
@@ -762,14 +764,12 @@ fn preflight_consume_ammo(vm: &Vm, weapon: ObjRef) -> Result<Option<(FuncId, i32
     check_resident(vm, weapon, WHAT)?;
     let space = &vm.space;
     let class = space.heap.get(weapon)?.class;
-    let cost_p = scalar_prop(space, class, "ShotCost", WHAT, "an int or float", |k| {
-        matches!(k, PropKind::Int | PropKind::IntAttribute | PropKind::Float | PropKind::FloatAttribute)
+    let cost_p = scalar_prop(space, class, "ShotCost", WHAT, "an int", |k| {
+        matches!(k, PropKind::Int | PropKind::IntAttribute)
     })?;
     let shot_cost = match space.read(weapon, PropAddr::scalar(cost_p))? {
         Value::Int(i) => *i,
-        Value::Float(f) if f.is_finite() => ow_core::num::trunc_i32_f64(f64::from(*f)),
-        Value::Float(_) => return Err(error(format!("{WHAT}: ShotCost is not finite"))),
-        other => return Err(error(format!("{WHAT}: ShotCost holds {}, not an int or float", other.kind_name()))),
+        other => return Err(error(format!("{WHAT}: ShotCost holds {}, not an int", other.kind_name()))),
     };
     if let Some(mgr) = read_scalar_object(space, weapon, "InvManager", WHAT)? {
         check_resident(vm, mgr, WHAT)?;
@@ -986,7 +986,7 @@ fn read_impact_responses(space: &ObjectSpace, mode: ObjRef, what: &str) -> Resul
 }
 
 /// `WillowWeapon.GetDamageSurfaceTypeFromImpact(Impact)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.1, UNVERIFIED):
-/// returns `SURFACE_Default` (`0`) when `hit_actor` is `None` or proven not to implement `Engine.IDamageSurface`;
+/// returns `SURFACE_Default` (`0`) when `hit_actor` is `None` or proven not to implement `WillowGame.IDamageSurface`;
 /// otherwise calls `GetDamageSurfaceTypeFromHit(HitInfo)` on `hit_actor` after load-free preflight.
 pub fn damage_surface_type_from_impact(
     vm: &mut Vm,
@@ -1077,10 +1077,12 @@ pub fn impact_response_index(vm: &Vm, mode: ObjRef, surface_type: u8) -> Result<
 
 fn is_behavior_explode(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
     let class = space.heap.get(o)?.class;
-    for path in ["WillowGame.Behavior_Explode", "GearboxFramework.Behavior_Explode"] {
-        if space.classes.by_path(path).is_some_and(|b| space.classes.is_child_of(class, b)) {
-            return Ok(true);
-        }
+    if space
+        .classes
+        .by_path("WillowGame.Behavior_Explode")
+        .is_some_and(|b| space.classes.is_child_of(class, b))
+    {
+        return Ok(true);
     }
     let mut cursor = Some(class);
     let mut steps = 0;
@@ -1095,10 +1097,91 @@ fn is_behavior_explode(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> 
     Ok(false)
 }
 
-/// Packs `impact_value` into named behavior variable `"ImpactData"` inside `EventData` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.2).
+/// Validated cooked `Engine.BehaviorBase.BehaviorParameters` layout (`Parameters` array of `BehaviorParameterUnion`
+/// holding `ParameterName: Name` and `ImpactInfoData: Struct`).
+struct BehaviorParamsLayout {
+    params_idx: usize,
+    union_ty: StructId,
+    name_idx: usize,
+    impact_idx: usize,
+}
+
+fn validate_behavior_params_layout(
+    space: &ObjectSpace,
+    event_ty: StructId,
+    impact_value: Option<&Value>,
+    what: &str,
+) -> Result<Option<BehaviorParamsLayout>, VmError> {
+    let layout = space
+        .classes
+        .struct_layout(event_ty)
+        .ok_or_else(|| error(format!("{what}: EventData struct has no layout")))?;
+    let Some(params_id) = space.names.find("Parameters").and_then(|id| layout.field(id)) else {
+        if impact_value.is_some() {
+            return Err(error(format!("{what}: EventData struct declares no Parameters for ImpactData")));
+        }
+        return Ok(None);
+    };
+    let (raw_idx, decl) = params_id;
+    if decl.array_dim != 1 {
+        return Err(error(format!(
+            "{what}: BehaviorParameters.Parameters is a static array of {} (expected scalar array)",
+            decl.array_dim
+        )));
+    }
+    let PropKind::Array(inner) = &decl.kind else {
+        return Err(error(format!("{what}: BehaviorParameters.Parameters is not an array")));
+    };
+    let PropKind::Struct(union_ty) = **inner else {
+        return Err(error(format!("{what}: BehaviorParameters.Parameters element is not a struct")));
+    };
+    let params_idx = usize::try_from(raw_idx)
+        .map_err(|_| error(format!("{what}: BehaviorParameters.Parameters index out of range")))?;
+    let name_idx = struct_scalar_field(space, union_ty, "ParameterName", what, "a name", |k| {
+        matches!(k, PropKind::Name)
+    })?;
+    let impact_idx = struct_scalar_field(space, union_ty, "ImpactInfoData", what, "a struct", |k| {
+        matches!(k, PropKind::Struct(_))
+    })?;
+    if let Some(iv) = impact_value {
+        let Some(iv_struct) = iv.as_struct() else {
+            return Err(error(format!(
+                "{what}: ImpactData value holds {}, expected a struct",
+                iv.kind_name()
+            )));
+        };
+        let ulayout = space
+            .classes
+            .struct_layout(union_ty)
+            .ok_or_else(|| error(format!("{what}: BehaviorParameterUnion struct has no layout")))?;
+        let impact_id = space
+            .names
+            .find("ImpactInfoData")
+            .ok_or_else(|| error(format!("{what}: BehaviorParameterUnion has no ImpactInfoData")))?;
+        let (_, idecl) = ulayout
+            .field(impact_id)
+            .ok_or_else(|| error(format!("{what}: BehaviorParameterUnion has no ImpactInfoData")))?;
+        if !matches!(idecl.kind, PropKind::Struct(expected) if expected == iv_struct.ty) {
+            return Err(error(format!(
+                "{what}: ImpactData struct type does not match BehaviorParameterUnion.ImpactInfoData"
+            )));
+        }
+    }
+    Ok(Some(BehaviorParamsLayout {
+        params_idx,
+        union_ty,
+        name_idx,
+        impact_idx,
+    }))
+}
+
+/// Packs `impact_value` into named behavior parameter `"ImpactData"` inside `Engine.BehaviorBase.BehaviorParameters`
+/// (`Parameters` array of `BehaviorParameterUnion { ParameterName, ImpactInfoData }`, cooked `Engine.upk`;
+/// NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.2).
 fn pack_impact_event_data(
     vm: &mut Vm,
     event_ty: StructId,
+    params_layout: Option<&BehaviorParamsLayout>,
     base: Option<Value>,
     impact_value: Option<&Value>,
     what: &str,
@@ -1116,68 +1199,29 @@ fn pack_impact_event_data(
             .struct_defaults(event_ty)
             .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?,
     };
-    let impact_var_name = vm.space.names.intern(IMPACT_DATA_VAR_NAME);
-    let layout_fields: Option<(usize, StructId)> = {
-        let layout = vm.space.classes.struct_layout(event_ty);
-        layout.and_then(|l| {
-            for candidate in ["NamedVariables", "Variables"] {
-                if let Some(id) = vm.space.names.find(candidate)
-                    && let Some((idx, decl)) = l.field(id)
-                    && decl.array_dim == 1
-                    && let PropKind::Array(inner) = &decl.kind
-                    && let PropKind::Struct(var_ty) = **inner
-                {
-                    return usize::try_from(idx).ok().map(|i| (i, var_ty));
-                }
-            }
-            None
-        })
-    };
-    if let Some((arr_idx, var_ty)) = layout_fields {
+    if let Some(pl) = params_layout {
+        let impact_var_name = vm.space.names.intern(IMPACT_DATA_VAR_NAME);
         let mut entry = vm
             .space
             .classes
-            .struct_defaults(var_ty)
+            .struct_defaults(pl.union_ty)
             .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?;
-        let (name_idx, payload_idx) = {
-            let vlayout = vm
-                .space
-                .classes
-                .struct_layout(var_ty)
-                .ok_or_else(|| error(format!("{what}: NamedVariable struct has no layout")))?;
-            let name_idx = ["Name", "VarName"]
-                .iter()
-                .find_map(|n| vm.space.names.find(n).and_then(|id| vlayout.field(id)))
-                .filter(|(_, d)| d.array_dim == 1 && matches!(d.kind, PropKind::Name))
-                .and_then(|(i, _)| usize::try_from(i).ok());
-            let payload_ty = impact_value.and_then(|v| v.as_struct()).map(|s| s.ty);
-            let payload_idx = payload_ty.and_then(|pty| {
-                ["ImpactData", "Value", "StructValue"]
-                    .iter()
-                    .find_map(|n| vm.space.names.find(n).and_then(|id| vlayout.field(id)))
-                    .filter(|(_, d)| d.array_dim == 1 && matches!(d.kind, PropKind::Struct(t) if t == pty))
-                    .and_then(|(i, _)| usize::try_from(i).ok())
-            });
-            (name_idx, payload_idx)
-        };
         if let Some(s) = entry.struct_mut() {
-            if let Some(ni) = name_idx
-                && ni < s.fields.len()
-            {
-                s.fields[ni] = Value::Name(impact_var_name);
+            if pl.name_idx < s.fields.len() {
+                s.fields[pl.name_idx] = Value::Name(impact_var_name);
             }
-            if let (Some(pi), Some(iv)) = (payload_idx, impact_value)
-                && pi < s.fields.len()
+            if let Some(iv) = impact_value
+                && pl.impact_idx < s.fields.len()
             {
-                s.fields[pi] = iv.clone();
+                s.fields[pl.impact_idx] = iv.clone();
             }
         }
         if let Some(ev_s) = event_val.struct_mut()
-            && let Some(Value::Array(existing)) = ev_s.fields.get(arr_idx)
+            && let Some(Value::Array(existing)) = ev_s.fields.get(pl.params_idx)
         {
             let mut list = (**existing).clone();
             list.push(entry);
-            ev_s.fields[arr_idx] = Value::array(list);
+            ev_s.fields[pl.params_idx] = Value::array(list);
         }
     }
     Ok(event_val)
@@ -1186,8 +1230,8 @@ fn pack_impact_event_data(
 struct PreparedImpactBehaviors {
     run_behaviors_fn: FuncId,
     event_ty: StructId,
-    override_def: Option<ObjRef>,
-    batches: Vec<(Vec<Value>, Vec<(ObjRef, PropId)>)>,
+    params_layout: Option<BehaviorParamsLayout>,
+    batches: Vec<Vec<Value>>,
 }
 
 /// Strictly read-only, load-free preflight for [`run_behaviors_for_impact`].
@@ -1196,6 +1240,7 @@ fn preflight_impact_behaviors(
     vm: &Vm,
     mode: ObjRef,
     response_index: Option<usize>,
+    impact_value: Option<&Value>,
     self_object: Option<ObjRef>,
     instigator: Option<ObjRef>,
     other: Option<ObjRef>,
@@ -1268,10 +1313,10 @@ fn preflight_impact_behaviors(
     {
         return Err(error(format!("{WHAT}: EventData struct type does not match RunBehaviors parameter")));
     }
-    // Check mode.ExplosionOverrideDefinition if declared (required when any Behavior_Explode is present).
+    let params_layout = validate_behavior_params_layout(space, event_ty, impact_value, WHAT)?;
+    // Read mode.ExplosionOverrideDefinition if declared (cooked WillowGame.FiringModeDefinition.ExplosionOverrideDefinition).
     let mode_cls = space.heap.get(mode)?.class;
-    let has_override_prop = space.prop(mode_cls, "ExplosionOverrideDefinition").is_some();
-    let override_def = if has_override_prop {
+    let override_def = if space.prop(mode_cls, "ExplosionOverrideDefinition").is_some() {
         read_scalar_object(space, mode, "ExplosionOverrideDefinition", WHAT)?
     } else {
         None
@@ -1279,7 +1324,6 @@ fn preflight_impact_behaviors(
 
     let mut batches = Vec::with_capacity(raw_batches.len());
     for batch in raw_batches {
-        let mut explodes = Vec::new();
         for entry in &batch {
             let b = match entry {
                 Value::Object(Some(b)) => *b,
@@ -1289,22 +1333,19 @@ fn preflight_impact_behaviors(
                 }
             };
             check_resident(vm, b, WHAT)?;
-            if is_behavior_explode(space, b)? {
-                if !has_override_prop {
-                    return Err(error(format!(
-                        "{WHAT}: {} declares no ExplosionOverrideDefinition for Behavior_Explode",
-                        ow_attr::eval::class_path(space, mode)
-                    )));
-                }
-                let b_cls = space.heap.get(b)?.class;
-                let ov_p = scalar_prop(space, b_cls, "ExplosionOverrideDefinition", WHAT, "an object", |k| {
-                    matches!(k, PropKind::Object { .. })
-                })?;
-                space.heap.check_write_in(&space.classes, b, PropAddr::scalar(ov_p), &[], &Value::Object(override_def))?;
-                space.heap.check_write_in(&space.classes, b, PropAddr::scalar(ov_p), &[], &Value::Object(None))?;
-                explodes.push((b, ov_p));
+            if is_behavior_explode(space, b)? && override_def.is_some() {
+                // Cooked WillowGame.Behavior_Explode declares no ExplosionOverrideDefinition UProperty (only
+                // Definition / OverrideActor / OverrideName / OverrideContext); do not invent a field or clobber
+                // Behavior_Explode.Definition when an override is present.
+                return Err(NotYet::not_read(
+                    format!(
+                        "{WHAT}: Behavior_Explode explosion override target field is not a cooked UProperty in WillowGame.upk"
+                    ),
+                    RECORD_GUN_SHOTS,
+                )
+                .into());
             }
-            // Preflight ApplyBehavior load-free before writing ExplosionOverrideDefinition or dispatching.
+            // Preflight ApplyBehavior load-free before dispatching.
             let b_obj = space.heap.get(b)?;
             let apply_fn = match vm.find_loaded_method(b_obj.class, "ApplyBehavior", b_obj.state) {
                 None => {
@@ -1345,20 +1386,22 @@ fn preflight_impact_behaviors(
                 ],
             )?;
         }
-        batches.push((batch, explodes));
+        batches.push(batch);
     }
     Ok(Some(PreparedImpactBehaviors {
         run_behaviors_fn,
         event_ty,
-        override_def,
+        params_layout,
         batches,
     }))
 }
 
 /// `FiringModeDefinition.RunBehaviorsForImpact(idx, Impact, ...)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §4.2, Off only,
-/// UNVERIFIED): packs `"ImpactData"` into `EventData`, brackets every `Behavior_Explode` with
-/// `mode.ExplosionOverrideDefinition` (clearing back to `None` afterwards), and runs `OnAnyImpact` then
-/// `ImpactResponses[idx].Behaviors` via `Engine.BehaviorBase.RunBehaviors`. Empty lists are exact no-ops.
+/// UNVERIFIED): packs `"ImpactData"` into `Engine.BehaviorBase.BehaviorParameters` (`Parameters` ->
+/// `BehaviorParameterUnion { ParameterName, ImpactInfoData }`) and runs `OnAnyImpact` then
+/// `ImpactResponses[idx].Behaviors` via `Engine.BehaviorBase.RunBehaviors`. Refuses write-free with `NotRead` when
+/// `mode.ExplosionOverrideDefinition` is non-None on a batch containing `WillowGame.Behavior_Explode` (whose cooked
+/// UProperties do not include an override slot). Empty lists are exact no-ops.
 #[allow(clippy::too_many_arguments)]
 pub fn run_behaviors_for_impact(
     vm: &mut Vm,
@@ -1381,6 +1424,7 @@ pub fn run_behaviors_for_impact(
         vm,
         mode,
         response_index,
+        impact.impact_value.as_ref(),
         self_object,
         instigator,
         other,
@@ -1392,20 +1436,15 @@ pub fn run_behaviors_for_impact(
     let packed_event = pack_impact_event_data(
         vm,
         prepared.event_ty,
+        prepared.params_layout.as_ref(),
         event_data,
         impact.impact_value.as_ref(),
         "FiringModeDefinition.RunBehaviorsForImpact",
     )?;
     let before = Counters::read(vm);
     let mut ran = 0usize;
-    for (batch, explodes) in prepared.batches {
-        // Bracket: temporarily write FiringModeDef.ExplosionOverrideDefinition onto every Behavior_Explode.
-        for &(b, ov_p) in &explodes {
-            vm.space
-                .write(b, PropAddr::scalar(ov_p), Value::Object(prepared.override_def))
-                .map_err(|e| after_counted_writes(vm, before, e.into()))?;
-        }
-        let call_res = vm.call(
+    for batch in prepared.batches {
+        vm.call(
             prepared.run_behaviors_fn,
             None,
             vec![
@@ -1415,12 +1454,8 @@ pub fn run_behaviors_for_impact(
                 Value::Object(other),
                 packed_event.clone(),
             ],
-        );
-        // Always clear ExplosionOverrideDefinition back to None afterwards.
-        for &(b, ov_p) in &explodes {
-            let _ = vm.space.write(b, PropAddr::scalar(ov_p), Value::Object(None));
-        }
-        call_res.map_err(|e| after_counted_writes(vm, before, e))?;
+        )
+        .map_err(|e| after_counted_writes(vm, before, e))?;
         ran += 1;
     }
     Ok(ran)
@@ -1487,6 +1522,7 @@ pub fn process_instant_hit_bullet(
         vm,
         mode,
         response_index,
+        impact.impact_value.as_ref(),
         self_object,
         instigator,
         other,

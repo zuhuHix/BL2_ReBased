@@ -488,7 +488,7 @@ mod d3_tests {
         t.prop_tail("Class", def, "ProjectileClass", 0, &ow_package::testkit::ints(&[actor, actor]));
         let proj = t.class("WillowProjectile", actor);
         t.prop("Object", proj, "Definition", 0, def);
-        t.prop("Int", proj, "GameStage", 0, 0);
+        t.prop("Int", proj, "ExpLevel", 0, 0);
         t.prop("Float", proj, "AccelRate", 0, 0);
         let pawn = t.class("WillowPawn", actor);
         t.prop("Object", pawn, "Mesh", 0, object);
@@ -637,7 +637,7 @@ mod d3_tests {
             assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(None), "{class}: PerchProjectile cleared");
             // Projectile initialized and launched at 100 uu/s along +Y.
             assert_eq!(x.get(proj, "Definition"), Value::Object(Some(def)));
-            assert_eq!(x.get(proj, "GameStage"), Value::Int(7));
+            assert_eq!(x.get(proj, "ExpLevel"), Value::Int(7));
             assert_eq!(x.get(proj, "Owner"), Value::Object(None));
             assert_eq!(x.get(proj, "Instigator"), Value::Object(None));
             let loc = read_vector_finite(&x.world.vm.space, &x.get(proj, "Location"), "test", "Location").unwrap();
@@ -665,7 +665,7 @@ mod d3_tests {
         let attach = access::field(&x.world.vm, &ps, "AttachmentName").unwrap();
         assert_eq!(attach, Value::Name(x.world.vm.space.names.find("None").unwrap()));
         assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(None));
-        assert_eq!(x.get(proj, "GameStage"), Value::Int(1), "ExpLevel 0 clamped to 1");
+        assert_eq!(x.get(proj, "ExpLevel"), Value::Int(1), "ExpLevel 0 clamped to 1");
     }
 
     #[test]
