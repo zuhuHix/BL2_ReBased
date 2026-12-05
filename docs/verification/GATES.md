@@ -60,6 +60,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-L14-BLEED-OUT-RESPAWN (2026-12-05, pc-hummer, docs only, on docs/native-l14-bleed-out-respawn from main
+c4e7c3cd1):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L14_BLEED_OUT_RESPAWN.md](NATIVE_L14_BLEED_OUT_RESPAWN.md)
+traces the full Link 14 (`bleed_out_respawn`, `bleed:50`) UnrealScript call graph and supplies clean-room evidence for
+future Off implementations of all 19 remaining unread/partial/unported Link 14 native functions (`Skill.GetSkillState`,
+`Skill.IsSkillForInstigator`, `Core.Object.NotEqual_InterfaceInterface`, `WillowPlayerController.GetInjuredDefinition`,
+`WillowHUD.GetHUDMovie`, `WillowHUD.StartFade`, `Pawn.SetAnchor` exact fields,
+`WillowGlobals.GetVehicleLifetimeManager` lazy spawn, `VehicleLifetimeManager.NotifySetCinematicMode`,
+`WorldInfo.GetStreamingPersistentMapName`, `SkeletalMeshComponent.GetBoneLocation`,
+`PrimitiveComponent.SetRBCollidesWithChannel`, `MaterialInterface.GetMaterial`,
+`ParticleSystemComponent.DeactivateSystem`, `Emitter.SetTemplate`, `EmitterPool.SpawnEmitter`,
+`WorldSoundManager.StaticPlayWorldAkEvent`, and `WillowEffectCoordinator.PushEffect` / `PopEffect`), plus
+`Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
+awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
+`ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
