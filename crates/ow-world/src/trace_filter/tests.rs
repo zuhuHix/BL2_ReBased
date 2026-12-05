@@ -139,7 +139,7 @@ fn only_the_read_classes_have_a_row() {
     let row = |p: &str| row_of(&w.space, w.space.classes.by_path(p).unwrap());
     assert_eq!(row("Engine.Actor"), Some(Row::Actor));
     assert_eq!(row("Engine.StaticMeshActor"), Some(Row::Actor));
-    assert_eq!(row("Engine.Terrain"), Some(Row::Actor));
+    assert_eq!(row("Engine.Terrain"), Some(Row::Terrain));
     assert_eq!(row("Engine.Volume"), Some(Row::Volume));
     assert_eq!(row("Engine.KActor"), Some(Row::Mover));
     assert_eq!(row("Engine.InterpActor"), Some(Row::Mover));
@@ -263,7 +263,7 @@ fn the_owner_is_the_component_s_field_when_set_else_the_walked_actor() {
 }
 
 #[test]
-fn an_unread_owner_class_is_unsupported_past_the_read_tests_and_terrain_ahead_of_them() {
+fn an_unread_owner_class_is_unsupported_past_the_read_tests_and_terrain_checks_component_gates_first() {
     let mut w = world();
     let prim = w.primitive;
     let blocking = w.obj(prim, &["BlockNonZeroExtent", "CollideActors"]);
@@ -278,25 +278,42 @@ fn an_unread_owner_class_is_unsupported_past_the_read_tests_and_terrain_ahead_of
     );
     assert_eq!(Unread::OwnerClass("Test.UnreadPawn".into()).rule(), "the trace filter of Test.UnreadPawn");
     assert_eq!(Unread::OwnerClass("Test.UnreadPawn".into()).record(), "NATIVE_SPAWN_PLACEMENT.md");
-    // A primitive a read test rejects is not tested, whatever its owner's class; terrain comes ahead of the tests.
+    // A primitive a read test rejects is not tested, including on Terrain (component gates run before ShouldTrace).
     assert_eq!(t(&w, idle, unread, box_test), Candidate::NotTested);
-    assert_eq!(t(&w, idle, terrain, box_test), Candidate::Unsupported(Unread::TerrainHandling));
-    assert_eq!(t(&w, blocking, terrain, Query::BoxSweep), Candidate::Unsupported(Unread::TerrainHandling));
+    assert_eq!(t(&w, idle, terrain, box_test), Candidate::NotTested);
+    // Terrain with TERRAIN bit (8192) set in box_test / BoxSweep passes ShouldTrace and reaches HashAdmission.
+    assert_eq!(t(&w, blocking, terrain, box_test), Candidate::Unsupported(Unread::HashAdmission));
+    assert_eq!(t(&w, blocking, terrain, Query::BoxSweep), Candidate::Unsupported(Unread::HashAdmission));
+    // Without the TERRAIN bit (8192), ATerrain::ShouldTrace returns false.
+    assert!(!owner_tested(Row::Terrain, &Owner::default(), false, WORLD_GEOMETRY | OTHER_ACTORS));
+    assert!(owner_tested(Row::Terrain, &Owner::default(), false, TERRAIN));
 }
 
 fn hit(x: f32, n: f32, fraction: f32) -> Hit {
-    Hit { location: [x, 0.0, 0.0], normal: [n, 0.0, 1.0], fraction }
+    Hit { location: [x, 0.0, 0.0], normal: [n, 0.0, 1.0], fraction, start_penetrating: false }
+}
+
+fn penetrating_hit(x: f32, n: f32, fraction: f32) -> Hit {
+    Hit { location: [x, 0.0, 0.0], normal: [n, 0.0, 1.0], fraction, start_penetrating: true }
 }
 
 #[test]
-fn a_sweep_answers_the_bsp_alone_or_the_actors_alone() {
+fn a_sweep_compares_bsp_and_actor_hits_by_fraction_and_start_penetrating() {
     // A 100-unit sweep with the BSP at 0.5: actors are walked up to 0.55.
     let bsp = hit(50.0, 0.0, 0.5);
     assert_eq!(choose_sweep_hit(Some(bsp), &[], 100.0), Ok(Some(bsp)));
     assert_eq!(choose_sweep_hit(Some(bsp), &[hit(60.0, 1.0, 0.6)], 100.0), Ok(Some(bsp)));
-    // A BSP hit and an actor hit within reach: the comparator decides, unread.
-    assert_eq!(choose_sweep_hit(Some(bsp), &[hit(40.0, 1.0, 0.4)], 100.0), Err(UnreadChoice::Comparator));
-    assert_eq!(choose_sweep_hit(Some(bsp), &[hit(52.0, 1.0, 0.52)], 100.0), Err(UnreadChoice::Comparator));
+    // Closer actor hit beats BSP; farther actor hit within reach loses to BSP.
+    let closer = hit(40.0, 1.0, 0.4);
+    assert_eq!(choose_sweep_hit(Some(bsp), &[closer], 100.0), Ok(Some(closer)));
+    assert_eq!(choose_sweep_hit(Some(bsp), &[hit(52.0, 1.0, 0.52)], 100.0), Ok(Some(bsp)));
+    // Equal fraction: bStartPenetrating == true sorts strictly before false.
+    let pen = penetrating_hit(50.0, 1.0, 0.5);
+    assert_eq!(choose_sweep_hit(Some(bsp), &[pen], 100.0), Ok(Some(pen)));
+    // Equal fraction and equal start_penetrating with distinct geometry -> TieOrder.
+    assert_eq!(choose_sweep_hit(Some(bsp), &[hit(50.0, 1.0, 0.5)], 100.0), Err(UnreadChoice::TieOrder));
+    // Non-finite fraction never panics and returns TieOrder.
+    assert_eq!(choose_sweep_hit(None, &[hit(0.0, 0.0, f32::NAN)], 100.0), Err(UnreadChoice::TieOrder));
     // Without a BSP hit, the whole sweep is walked and the smallest actor fraction kept.
     let actors = [hit(80.0, 1.0, 0.8), hit(30.0, 1.0, 0.3)];
     assert_eq!(choose_sweep_hit(None, &actors, 100.0), Ok(Some(hit(30.0, 1.0, 0.3))));
@@ -308,7 +325,8 @@ fn the_reach_past_the_bsp_is_capped_at_the_end_point() {
     // A 10-unit sweep, the BSP at 0.8: 5 units past it is 1.3, capped at 1, so a hit beyond the end is not walked.
     let bsp = hit(8.0, 0.0, 0.8);
     assert_eq!(choose_sweep_hit(Some(bsp), &[hit(12.0, 1.0, 1.2)], 10.0), Ok(Some(bsp)));
-    assert_eq!(choose_sweep_hit(Some(bsp), &[hit(9.5, 1.0, 0.95)], 10.0), Err(UnreadChoice::Comparator));
+    // A farther actor hit at 0.95 within reach loses to the closer BSP hit at 0.8.
+    assert_eq!(choose_sweep_hit(Some(bsp), &[hit(9.5, 1.0, 0.95)], 10.0), Ok(Some(bsp)));
 }
 
 #[test]
@@ -338,43 +356,39 @@ fn the_game_framework_controller_path_takes_the_actor_row() {
     assert_eq!(tested(&w.space, live, geometry, box_test).unwrap(), Candidate::Unsupported(Unread::HashAdmission));
 }
 
-/// Review r1 of #514, item 2: the walked terrain refuses before any owner is resolved, so a controller set as the
-/// component's owner cannot discard it; and a terrain set as the owner of a controller's primitive refuses too.
+/// NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3.1: `Terrain` resolves its explicit `Owner` like any other
+/// primitive and runs `ATerrain::ShouldTrace` (`flags & TERRAIN != 0`) after component gates.
 #[test]
-fn a_terrain_on_either_side_of_the_owner_refuses() {
+fn a_terrain_follows_explicit_owner_and_component_gates() {
     let mut w = world();
     let prim = w.primitive;
     let terrain = w.actor("Engine.Terrain", &["bCollideActors"]);
     let controller = w.actor("WillowGame.WillowPlayerController", &[]);
     let field = w.space.prop(prim, "Owner").unwrap();
     let box_test = Query::BoxTest { zero_extent: false, complex: false };
-    // The walked actor is the terrain; the component names the controller as its owner.
+    // The walked actor is the terrain; the component names the non-colliding controller as its owner -> NotTested.
     let p = w.obj(prim, &["BlockNonZeroExtent", "CollideActors"]);
     w.space.write(p, PropAddr::scalar(field), Value::Object(Some(controller))).unwrap();
-    assert_eq!(tested(&w.space, p, terrain, box_test).unwrap(), Candidate::Unsupported(Unread::TerrainHandling));
-    // The walked actor is the controller; the component names the terrain as its owner.
+    assert_eq!(tested(&w.space, p, terrain, box_test).unwrap(), Candidate::NotTested);
+    // The walked actor is the controller; the component names the terrain as its owner -> passes TERRAIN bit to HashAdmission.
     let q = w.obj(prim, &["BlockNonZeroExtent", "CollideActors"]);
     w.space.write(q, PropAddr::scalar(field), Value::Object(Some(terrain))).unwrap();
-    assert_eq!(tested(&w.space, q, controller, box_test).unwrap(), Candidate::Unsupported(Unread::TerrainHandling));
+    assert_eq!(tested(&w.space, q, controller, box_test).unwrap(), Candidate::Unsupported(Unread::HashAdmission));
 }
 
-/// Review r2 of #514: a walked `Terrain` actor whose primitive names a stale explicit `Owner` (a handle that no longer
-/// resolves) refuses on the terrain, not with a lookup error: the walked actor is checked before the owner is resolved.
-/// The same stale owner on a non-terrain walked actor shows the lookup does fail once it is reached.
+/// A stale explicit `Owner` fails lookup once reached for both `Terrain` and non-terrain actors.
 #[test]
-fn a_walked_terrain_refuses_before_a_stale_owner_is_resolved() {
+fn a_stale_explicit_owner_fails_lookup() {
     let mut w = world();
     let prim = w.primitive;
     let terrain = w.actor("Engine.Terrain", &["bCollideActors"]);
     let stale = w.actor("Engine.StaticMeshActor", &[]);
     let field = w.space.prop(prim, "Owner").unwrap();
     let p = w.obj(prim, &["BlockNonZeroExtent", "CollideActors"]);
-    // The free clears every reference held in the heap, so the stale handle is put back in the slot directly: the
-    // primitive's Owner then names a handle that no longer resolves.
     w.space.free(stale).unwrap();
     *w.space.slot_mut(p, PropAddr::scalar(field)).unwrap() = Value::Object(Some(stale));
     let box_test = Query::BoxTest { zero_extent: false, complex: false };
-    assert_eq!(tested(&w.space, p, terrain, box_test).unwrap(), Candidate::Unsupported(Unread::TerrainHandling));
+    assert!(tested(&w.space, p, terrain, box_test).is_err(), "stale explicit owner fails lookup");
     let walked = w.actor("Engine.StaticMeshActor", &["bWorldGeometry", "bCollideActors"]);
     assert!(tested(&w.space, p, walked, box_test).is_err(), "the stale owner fails its lookup once reached");
 }
@@ -406,4 +420,49 @@ fn the_pickup_classes_take_the_actor_row_exact_class() {
             "{p}: with bWorldGeometry the shortcut tests it"
         );
     }
+}
+
+/// NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3: `Volume`, `BlockingVolume`, `PhysicsVolume` check `bPawnsOnly`
+/// against whether the source actor is a `Pawn`, `Volume` checks `bBlockProjectiles` for a `Projectile` source,
+/// `PhysicsVolume` accepts immediately when `PHYSICS_VOLUMES` (32768) is set, and `LandscapeProxy` subclasses take
+/// `Row::Terrain`.
+#[test]
+fn volume_variants_pawns_only_block_projectiles_and_landscape_proxy() {
+    let mut w = world();
+    let actor = w.space.classes.by_path("Engine.Actor").unwrap();
+    let volume = w.space.classes.by_path("Engine.Volume").unwrap();
+    let blocking = w.space.classes.define("Engine.BlockingVolume", Some(volume), vec![]).unwrap();
+    w.space.classes.define("Engine.PhysicsVolume", Some(blocking), vec![]).unwrap();
+    let landscape = w.space.classes.define("Engine.LandscapeProxy", Some(actor), vec![]).unwrap();
+    w.space.classes.define("Test.LandscapeChild", Some(landscape), vec![]).unwrap();
+    let pawn_cls = w.space.classes.by_path("Engine.Pawn").unwrap();
+    let sub_pawn = w.space.classes.define("Test.SubPawnSrc", Some(pawn_cls), vec![]).unwrap();
+    let proj_cls = w.space.classes.define("Engine.Projectile", Some(actor), vec![]).unwrap();
+    let obj = PropKind::Object { class: actor };
+    let _ = obj;
+    // Add Owner to Actor so owner_chains works on source actors.
+    let owner_decl = PropertyDecl::new(w.space.names.intern("Owner"), PropKind::Object { class: actor });
+    let owned_actor = w.space.classes.define("Test.OwnedActor", Some(actor), vec![owner_decl.clone()]).unwrap();
+    let owned_pawn = w.space.classes.define("Test.OwnedPawn", Some(sub_pawn), vec![owner_decl.clone()]).unwrap();
+    let _ = (owned_actor, owned_pawn, proj_cls);
+
+    assert_eq!(row_of(&w.space, w.space.classes.by_path("Engine.BlockingVolume").unwrap()), Some(Row::BlockingVolume));
+    assert_eq!(row_of(&w.space, w.space.classes.by_path("Engine.PhysicsVolume").unwrap()), Some(Row::PhysicsVolume));
+    assert_eq!(row_of(&w.space, w.space.classes.by_path("Engine.LandscapeProxy").unwrap()), Some(Row::Terrain));
+    assert_eq!(row_of(&w.space, w.space.classes.by_path("Test.LandscapeChild").unwrap()), Some(Row::Terrain));
+
+    // bPawnsOnly on Volume / BlockingVolume / PhysicsVolume: requires source_is_pawn == true.
+    let pawns_only = Owner { pawns_only: true, world_geometry: true, ..Owner::default() };
+    for row in [Row::Volume, Row::BlockingVolume, Row::PhysicsVolume] {
+        assert!(!owner_tested_with_source(row, &pawns_only, false, WORLD_GEOMETRY, false, false, true));
+        assert!(owner_tested_with_source(row, &pawns_only, false, WORLD_GEOMETRY, true, false, true));
+    }
+    // Volume.bBlockProjectiles == false skips Projectile sources (unless world_geometry shortcut took it first).
+    let plain_vol = Owner::default();
+    assert!(!owner_tested_with_source(Row::Volume, &plain_vol, false, VOLUMES, false, true, false));
+    assert!(owner_tested_with_source(Row::Volume, &plain_vol, false, VOLUMES, false, true, true));
+    // PhysicsVolume accepts immediately when PHYSICS_VOLUMES (32768) is set (after bPawnsOnly passes).
+    assert!(owner_tested_with_source(Row::PhysicsVolume, &plain_vol, false, PHYSICS_VOLUMES, false, false, true));
+    assert!(!owner_tested_with_source(Row::PhysicsVolume, &pawns_only, false, PHYSICS_VOLUMES, false, false, true));
+    assert!(owner_tested_with_source(Row::PhysicsVolume, &pawns_only, false, PHYSICS_VOLUMES, true, false, true));
 }

@@ -102,6 +102,16 @@ fn not_read(e: VmError) -> String {
     }
 }
 
+fn not_ported(e: VmError) -> String {
+    match e {
+        VmError::NotYet(n) => {
+            assert_eq!((n.missing, n.record), (Missing::NotPorted, super::RECORD_GAPS));
+            n.what.into_owned()
+        }
+        other => panic!("expected NotYet, got {other:?}"),
+    }
+}
+
 /// A cylinder `CollisionComponent` gives its radius and height, on any class.
 #[test]
 fn a_cylinder_collision_component_gives_its_extent() {
@@ -212,12 +222,95 @@ fn an_attached_colliding_primitive_reads_the_skip_flag() {
     assert_eq!(marks(&x), before);
 }
 
-/// Any class other than the five read is a named `NotYet`, even a subclass of `Actor`.
+/// Any `Engine.Actor` subclass takes `Actor`'s default rule (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 1);
+/// classes outside `Engine.Actor` or through an engine-native stand-in refuse with `NotPorted`.
 #[test]
-fn another_class_s_rule_is_not_read() {
+fn actor_subclasses_take_actor_default_and_non_actor_is_not_ported() {
     let mut x = fx();
     let t = x.obj("Test.OtherActor");
-    assert_eq!(not_read(extent(&x.vm, t).unwrap_err()), format!("{BOUNDING_CYLINDER_OF} Test.OtherActor"));
+    assert_eq!(extent(&x.vm, t).unwrap(), [0.0; 3]);
+    // A class that does not inherit from Engine.Actor refuses with NotPorted.
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let obj = PropKind::Object { class: object };
+    let non_actor = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NonActorTemplate",
+            Some(object),
+            vec![PropertyDecl::new(x.vm.space.names.intern("CollisionComponent"), obj)],
+        )
+        .unwrap();
+    let bad = x.vm.space.alloc(non_actor, "NonActor", None, Origin::Runtime).unwrap();
+    assert_eq!(not_ported(extent(&x.vm, bad).unwrap_err()), format!("{BOUNDING_CYLINDER_OF} Test.NonActorTemplate"));
+    // An engine-native stand-in template class refuses with NotPorted.
+    let native_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NativeTemplate",
+            Some(object),
+            vec![PropertyDecl::new(x.vm.space.names.intern("CollisionComponent"), PropKind::Object { class: object })],
+        )
+        .unwrap();
+    x.vm.space.classes.mark_native(native_cls).unwrap();
+    let native_obj = x.vm.space.alloc(native_cls, "NativeTpl", None, Origin::Runtime).unwrap();
+    assert_eq!(not_ported(extent(&x.vm, native_obj).unwrap_err()), format!("{BOUNDING_CYLINDER_OF} Test.NativeTemplate"));
+}
+
+/// Full `GetBoundingCylinder` hierarchy (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 1):
+/// `NavigationPoint` subclasses read `CylinderComponent` (even when it equals `CollisionComponent` or is any object
+/// with radius/height); `Pawn` subclasses read `CylinderComponent` when distinct from `CollisionComponent`;
+/// unloaded/slotless cylinder components refuse with `NotPorted`, and non-scalar field declarations are Script errors.
+#[test]
+fn hierarchy_dispatch_covers_navigation_point_pawn_subclasses_residency_and_field_kinds() {
+    let mut x = fx();
+    let actor = x.class("Engine.Actor");
+    let pawn = x.class("Engine.Pawn");
+    let object = x.class("Core.Object");
+    let obj = PropKind::Object { class: object };
+    let nav = x
+        .vm
+        .space
+        .classes
+        .define("Engine.NavigationPoint", Some(actor), vec![PropertyDecl::new(x.vm.space.names.intern("CylinderComponent"), obj.clone())])
+        .unwrap();
+    let nav_sub = x.vm.space.classes.define("Test.SubNavPoint", Some(nav), vec![]).unwrap();
+    let pawn_sub = x.vm.space.classes.define("Test.SubPawn", Some(pawn), vec![]).unwrap();
+    // NavigationPoint subclass with CylinderComponent returns its radius/height; without, falls back to Actor default.
+    let np = x.vm.space.alloc(nav_sub, "NP", None, Origin::Runtime).unwrap();
+    assert_eq!(extent(&x.vm, np).unwrap(), [0.0; 3]);
+    let cyl = x.cylinder(25.0, 50.0);
+    x.set(np, "CylinderComponent", Value::Object(Some(cyl)));
+    assert_eq!(extent(&x.vm, np).unwrap(), [25.0, 25.0, 50.0]);
+    // Pawn subclass with distinct CylinderComponent returns its radius/height.
+    let ps = x.vm.space.alloc(pawn_sub, "PS", None, Origin::Runtime).unwrap();
+    x.set(ps, "CylinderComponent", Value::Object(Some(cyl)));
+    assert_eq!(extent(&x.vm, ps).unwrap(), [25.0, 25.0, 50.0]);
+    // Slotless/unloaded cylinder component refuses with NotPorted.
+    let cyl_class = x.class("Engine.CylinderComponent");
+    let stand_in_cyl = x.vm.space.alloc_stand_in(cyl_class, "LazyCyl", Origin::Resource { package: 0, index: -1 }).unwrap();
+    x.set(ps, "CylinderComponent", Value::Object(Some(stand_in_cyl)));
+    let what = not_ported(extent(&x.vm, ps).unwrap_err());
+    assert!(what.contains("a cylinder component the store has not loaded"), "{what}");
+    // Static-array float property on CollisionRadius is rejected as a Script error.
+    let mut bad_rad = PropertyDecl::new(x.vm.space.names.intern("CollisionRadius"), PropKind::Float);
+    bad_rad.array_dim = 2;
+    let bad_cyl_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.ArrayRadiusCylinder",
+            Some(x.class("Engine.PrimitiveComponent")),
+            vec![bad_rad, PropertyDecl::new(x.vm.space.names.intern("CollisionHeight"), PropKind::Float)],
+        )
+        .unwrap();
+    let bad_cyl = x.vm.space.alloc(bad_cyl_cls, "BadCyl", None, Origin::Runtime).unwrap();
+    x.set(np, "CylinderComponent", Value::Object(Some(bad_cyl)));
+    assert!(matches!(extent(&x.vm, np), Err(VmError::Script { .. })));
 }
 
 /// The box's cylinder (section 2, step 3): radius the horizontal half-diagonal, half height half the height.
@@ -230,15 +323,15 @@ fn the_box_cylinder_is_the_half_diagonal_and_half_height() {
     assert_eq!(union, [5.0, 5.0, 1.0]);
 }
 
-/// A loaded stand-in with no slots among the `Components` is a named `NotYet`, not a read of missing slots.
+/// A loaded stand-in with no slots among the `Components` is a named `NotPorted`, not a read of missing slots.
 #[test]
-fn a_stand_in_primitive_entry_is_not_read() {
+fn a_stand_in_primitive_entry_is_not_ported() {
     let mut x = fx();
     let t = x.obj("Engine.Actor");
     let c = x.class("Engine.PrimitiveComponent");
     let stand_in = x.vm.space.alloc_stand_in(c, "StandIn", Origin::Resource { package: 0, index: -1 }).unwrap();
     x.components(t, vec![Some(stand_in)]);
-    let what = not_read(extent(&x.vm, t).unwrap_err());
+    let what = not_ported(extent(&x.vm, t).unwrap_err());
     assert!(what.contains("a stand-in with no slots"), "{what}");
 }
 
@@ -385,7 +478,7 @@ fn the_source_actor_s_own_stand_in_part_is_left_out() {
     assert!(walk(Some(&own)).unwrap().is_empty(), "the source's own part");
     let other = trace_filter::Source { actor: elsewhere, unloaded: &unloaded, admission_established: false };
     let VmError::NotYet(n) = walk(Some(&other)).unwrap_err() else { panic!() };
-    assert_eq!((n.missing, n.record), (Missing::NotRead, "R"));
+    assert_eq!((n.missing, n.record), (Missing::NotPorted, "R"));
     assert!(n.what.contains(trace_filter::STAND_IN_PART), "{}", n.what);
 }
 
@@ -398,7 +491,7 @@ fn with_no_primitive_class_the_spawn_walk_still_refuses_a_stand_in_part() {
     let kind = trace_filter::Query::BoxTest { zero_extent: false, complex: false };
     let meeting = OneBounds(Some(REGION));
     let VmError::NotYet(n) = actor_walk(&x.vm, &meeting, kind, REGION, None, "spot", "R").unwrap_err() else { panic!() };
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     let far = OneBounds(Some(Bounds { min: [50.0; 3], max: [60.0; 3] }));
     assert!(actor_walk(&x.vm, &far, kind, REGION, None, "spot", "R").unwrap().is_empty());
     let bare = Fx { vm: vm_of(ObjectSpace::new()) };
@@ -415,7 +508,58 @@ fn invalid_bounds_do_not_rule_out_a_stand_in_part() {
         let model = OneBounds(Some(b));
         let kind = trace_filter::Query::BoxTest { zero_extent: false, complex: false };
         let VmError::NotYet(n) = actor_walk(&x.vm, &model, kind, REGION, None, "spot", "R").unwrap_err() else { panic!() };
-        assert_eq!((n.missing, n.record), (Missing::NotRead, "R"));
+        assert_eq!((n.missing, n.record), (Missing::NotPorted, "R"));
         assert!(n.what.contains(trace_filter::STAND_IN_PART), "{}", n.what);
     }
+}
+
+/// NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 4: `FindTouchingActors` refuses with `NotPorted` when
+/// `actor.Touching` is non-empty, skips actors whose `Base` chain reaches `actor`, and rejects malformed `Touching`
+/// declarations as `VmError::Script`.
+#[test]
+fn find_touching_actors_checks_touching_list_and_base_chain() {
+    let mut s = ObjectSpace::new();
+    let object = s.classes.define("Core.Object", None, vec![]).unwrap();
+    let obj = PropKind::Object { class: object };
+    let d = |s: &mut ObjectSpace, n: &str, k: PropKind| PropertyDecl::new(s.names.intern(n), k);
+    let prim_decls = vec![d(&mut s, "CollideActors", PropKind::Bool)];
+    let primitive = s.classes.define("Engine.PrimitiveComponent", Some(object), prim_decls).unwrap();
+    let actor_decls = vec![
+        d(&mut s, "bDeleteMe", PropKind::Bool),
+        d(&mut s, "bCollideActors", PropKind::Bool),
+        d(&mut s, "Base", obj.clone()),
+        d(&mut s, "CollisionComponent", obj.clone()),
+        d(&mut s, "Components", PropKind::Array(Box::new(obj.clone()))),
+        d(&mut s, "Touching", PropKind::Array(Box::new(obj))),
+    ];
+    let actor_cls = s.classes.define("Engine.Actor", Some(object), actor_decls).unwrap();
+    let bad_touch_decl = d(&mut s, "Touching", PropKind::Int);
+    let bad_touch_cls = s
+        .classes
+        .define("Test.BadTouchingActor", Some(actor_cls), vec![bad_touch_decl])
+        .unwrap();
+    let mut x = Fx { vm: vm_of(s) };
+    x.vm.add_service(crate::actors::Actors::new(actor_cls)).unwrap();
+    let wi = x.obj("Engine.Actor");
+    let a = x.obj("Engine.Actor");
+    let other = x.obj("Engine.Actor");
+    let p = x.vm.space.alloc(primitive, "P", None, Origin::Runtime).unwrap();
+    x.set(p, "CollideActors", Value::Bool(true));
+    x.set(other, "bCollideActors", Value::Bool(true));
+    x.set(other, "CollisionComponent", Value::Object(Some(p)));
+    // Based on `a`: skipped even with a colliding primitive and no collision service!
+    x.set(other, "Base", Value::Object(Some(a)));
+    let list = crate::actors::actors_of(&x.vm).unwrap();
+    list.borrow_mut().place_world_info(wi).unwrap();
+    list.borrow_mut().place(a).unwrap();
+    list.borrow_mut().place(other).unwrap();
+    let zero_loc = Value::None;
+    super::after_pre_begin_play(&x.vm, a, true, &zero_loc, &zero_loc).unwrap();
+    // Non-empty Touching list refuses with NotPorted.
+    x.set(a, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    let what = not_ported(super::after_pre_begin_play(&x.vm, a, true, &zero_loc, &zero_loc).unwrap_err());
+    assert!(what.contains("non-empty Touching list"), "{what}");
+    // Wrong-kind Touching declaration returns VmError::Script.
+    let bad = x.vm.space.alloc(bad_touch_cls, "Bad", None, Origin::Runtime).unwrap();
+    assert!(matches!(super::after_pre_begin_play(&x.vm, bad, true, &zero_loc, &zero_loc), Err(VmError::Script { .. })));
 }

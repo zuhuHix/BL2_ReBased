@@ -2825,7 +2825,7 @@ fn the_world_natives_without_a_world_are_not_yet() {
 mod placement {
     use super::*;
     use crate::placement::{
-        BOUNDING_CYLINDER_OF, Bounds, ENCROACHMENT, Mode, RELOCATION, SPOT_SEARCH, SpawnCollision,
+        Bounds, ENCROACHMENT, Mode, RELOCATION, SPOT_SEARCH, SpawnCollision,
         Sweep, Test, install_collision,
     };
 
@@ -2946,17 +2946,18 @@ mod placement {
     }
 
     #[test]
-    fn no_cylinder_is_not_read_even_in_a_clear_service() {
+    fn no_cylinder_actor_subclass_uses_actor_default_rule_in_clear_service() {
         run(|| {
             let mut x = fx();
             let wi = x.wi;
-            script(&mut x, vec![], vec![], Test::Clear);
+            let s = script(&mut x, vec![], vec![], Test::Clear);
             let probe = colliding_probe(&mut x, None);
             let before = count(&x);
-            let (missing, text) = what(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(probe))).unwrap_err());
-            // The probe's class is not one of the five whose rule was read (lane IMPL-LINK9-EXTENT).
-            assert_eq!((missing, text), (Missing::NotRead, format!("{BOUNDING_CYLINDER_OF} Engine.Probe")));
-            assert_eq!(count(&x), before);
+            // Full Actor hierarchy dispatch (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 1): Engine.Probe
+            // inherits Actor's default rule, giving zero extent and succeeding cleanly in a clear service.
+            assert!(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(probe))).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
+            assert!(matches!(s.asked.borrow().first(), Some(Asked::Test([0.0, 0.0, 0.0], ..))));
         });
     }
 
@@ -3121,7 +3122,7 @@ mod placement {
                 match want {
                     Some(rule) => {
                         let (missing, text) = what(got.unwrap_err());
-                        assert_eq!(missing, Missing::NotRead, "{class}");
+                        assert_eq!(missing, Missing::NotPorted, "{class}");
                         assert!(text.starts_with(SPOT_SEARCH), "{text}");
                         assert!(text.contains(rule), "{class}: {text}");
                         assert!(text.contains("whose bounds the collision service does not hold"), "{text}");
@@ -3154,7 +3155,7 @@ mod placement {
                 let got = spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(probe)));
                 if refused {
                     let (missing, text) = what(got.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead);
+                    assert_eq!(missing, Missing::NotPorted);
                     assert!(text.contains("the collision hash's admission beyond the per-component test (the live actor primitive"), "{text}");
                     assert!(!text.contains("does not hold"), "{text}");
                 } else {
@@ -3204,7 +3205,7 @@ mod placement {
                     assert_eq!(count(&x), before + 1);
                 } else {
                     let (missing, text) = what(got.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead, "{bounds:?}");
+                    assert_eq!(missing, Missing::NotPorted, "{bounds:?}");
                     assert!(text.starts_with(SPOT_SEARCH), "{text}");
                     assert!(text.contains(crate::trace_filter::STAND_IN_PART) && text.contains("Test.NativeOnlyComponent"), "{text}");
                     assert_eq!(count(&x), before, "nothing made");
@@ -3238,7 +3239,7 @@ mod placement {
                         continue;
                     }
                     let VmError::NotYet(n) = got.unwrap_err() else { panic!() };
-                    assert_eq!((n.missing, n.record), (Missing::NotRead, crate::world::actor_trace::RECORD), "{bounds:?}");
+                    assert_eq!((n.missing, n.record), (Missing::NotPorted, crate::world::actor_trace::RECORD), "{bounds:?}");
                     assert!(n.what.starts_with(SPOT_SEARCH) && n.what.contains(crate::placement::INVALID_BOUNDS), "{}", n.what);
                     assert!(crate::world::actor_trace::BAD_BOUNDS.ends_with(crate::placement::INVALID_BOUNDS));
                     assert_eq!(count(&x), before, "nothing made");
@@ -3258,7 +3259,7 @@ mod placement {
                         "R",
                     );
                     let (missing, text) = what(line.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead);
+                    assert_eq!(missing, Missing::NotPorted);
                     assert!(text.contains(crate::placement::INVALID_BOUNDS), "{text}");
                 }
             }
@@ -3293,7 +3294,7 @@ mod placement {
                 let got = crate::placement::box_sweep_in(&x.w.vm, [1.0; 3], [0.0; 3], [100.0, 0.0, 0.0]);
                 if refused {
                     let (missing, text) = what(got.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead);
+                    assert_eq!(missing, Missing::NotPorted);
                     assert!(text.contains("LazyCylinder, which is not loaded"), "{text}");
                 } else {
                     assert_eq!(got.unwrap(), Some(([50.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.5)));
@@ -3323,7 +3324,7 @@ mod placement {
                     Test::Blocked => assert_eq!(got.unwrap(), None, "the search fails; no actor read"),
                     _ => {
                         let (missing, text) = what(got.unwrap_err());
-                        assert_eq!(missing, Missing::NotRead);
+                        assert_eq!(missing, Missing::NotPorted);
                         assert!(text.contains("LazyCylinder, which is not loaded"), "{text}");
                     }
                 }
@@ -3360,28 +3361,58 @@ mod placement {
     #[test]
     fn the_encroachment_and_relocation_not_yets_follow_the_live_actor() {
         run(|| {
-            // With a service the check (lane IMPL-ENCROACHMENT-CHECK) passes the attach and location steps (no
-            // primitive, not moved) and stops at the live actor's shape: Collider is not one of the extent's five
-            // classes.
-            let shape = format!("{BOUNDING_CYLINDER_OF} Engine.Collider");
-            for (with_service, no_fail, want, layer) in [
-                (false, false, ENCROACHMENT, true),
-                (true, false, shape.as_str(), false),
-                (false, true, RELOCATION, false),
-            ] {
-                let mut x = fx();
-                let wi = x.wi;
-                if with_service {
-                    script(&mut x, vec![], vec![], Test::Clear);
-                }
-                let before = count(&x);
-                let c = x.class("Collider");
-                let req = SpawnRequest::new(Some(c)).with_no_collision_fail(no_fail);
-                let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
-                assert_eq!(text, format!("stopped after partial writes: {want}"));
-                assert_eq!(matches!(missing, Missing::LayerAbsent(_)), layer, "{missing:?}");
-                assert_eq!(count(&x), before + 1, "{want}: made, past PreBeginPlay");
-            }
+            // Without a service, non-no-collision-fail stops at ENCROACHMENT (LayerAbsent).
+            let mut x = fx();
+            let wi = x.wi;
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(false);
+            let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
+            assert_eq!(text, format!("stopped after partial writes: {ENCROACHMENT}"));
+            assert!(matches!(missing, Missing::LayerAbsent(_)), "{missing:?}");
+            assert_eq!(count(&x), before + 1, "made, past PreBeginPlay");
+            // With a clear service and no other actors, Collider (an Actor subclass) gets zero extent and completes.
+            let mut x = fx();
+            let wi = x.wi;
+            script(&mut x, vec![], vec![], Test::Clear);
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(false);
+            assert!(spawn(&mut x.w.vm, wi, &req).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
+            // With bNoCollisionFail = true and no overlapping colliding actors, FindTouchingActors returns cleanly
+            // with zero writes (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 4).
+            let mut x = fx();
+            let wi = x.wi;
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(true);
+            assert!(spawn(&mut x.w.vm, wi, &req).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
+            // With bNoCollisionFail = true and a live colliding actor with an overlapping colliding primitive,
+            // FindTouchingActors refuses with NotPorted marked "stopped after partial writes".
+            let mut x = fx();
+            let wi = x.wi;
+            let b = blocker(&mut x, "Actor", true, &["CollideActors"]);
+            set_field(&mut x.w.vm.space, b, "bCollideActors", Value::Bool(true)).unwrap();
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(true);
+            let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
+            assert_eq!(missing, Missing::NotPorted);
+            assert!(text.starts_with(&format!("stopped after partial writes: {RELOCATION}")), "{text}");
+            assert_eq!(count(&x), before + 1, "made, past PreBeginPlay");
+            // With disjoint service bounds for that colliding primitive, FindTouchingActors proves the miss and succeeds.
+            let mut x = fx();
+            let wi = x.wi;
+            script_with_bounds(&mut x, Bounds { min: [500.0; 3], max: [510.0; 3] });
+            let b = blocker(&mut x, "Actor", true, &["CollideActors"]);
+            set_field(&mut x.w.vm.space, b, "bCollideActors", Value::Bool(true)).unwrap();
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(true);
+            assert!(spawn(&mut x.w.vm, wi, &req).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
             // An actor that does not collide with actors passes, as before.
             let mut x = fx();
             let wi = x.wi;
@@ -4008,16 +4039,14 @@ fn a_spawn_refused_after_pre_begin_play_is_not_linked_and_is_marked() {
 }
 
 /// Review r1 of #514, item 3: a first spawn whose class default is cold builds and publishes it, a write, so its later
-/// `NotYet` is marked even with no archetype or extent load. `ColdCollider`'s default asks for the spot search, and its
-/// class is not one of the extent rule's five, so the search refuses on the extent; the same spawn after a warm default
-/// is unmarked.
+/// `NotYet` is marked even with no archetype or extent load. `ColdCollider`'s default asks for the spot search; without
+/// a collision service the search refuses on `SPOT_SEARCH` (`LayerAbsent`), and the same spawn after a warm default is
+/// unmarked.
 #[test]
 fn a_refusal_after_a_cold_class_default_build_is_marked() {
     run(|| {
         let mut x = fx();
         let wi = x.wi;
-        let installed = std::rc::Rc::new(crate::placement::NoLevel);
-        crate::placement::install_collision(&mut x.w.vm, installed).unwrap();
         let class = x.class("ColdCollider");
         let req = SpawnRequest::new(Some(class));
         let heap = x.w.vm.space.heap.len();
@@ -4026,8 +4055,8 @@ fn a_refusal_after_a_cold_class_default_build_is_marked() {
             other => panic!("{other:?}"),
         };
         assert!(x.w.vm.space.heap.len() > heap, "the default was built");
-        assert_eq!(missing, Missing::NotRead);
-        let want = "the bounding-cylinder rule of Engine.ColdCollider";
+        assert!(matches!(missing, Missing::LayerAbsent(_)), "{missing:?}");
+        let want = crate::placement::SPOT_SEARCH;
         assert_eq!(text, format!("{}: {want}", "stopped after partial writes"), "marked once");
         // The default is now cached: the same refusal is unmarked.
         match spawn(&mut x.w.vm, wi, &req).unwrap_err() {
@@ -4204,7 +4233,7 @@ fn a_refusal_after_the_spawn_s_definition_load_is_marked() {
         let arch = vm.defs.find(&mut vm.space, &path).unwrap().unwrap();
         let target = crate::actors::object(&x.w.vm.space, arch, "Body").unwrap().unwrap();
         assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, target));
-        let req = SpawnRequest::new(Some(class)).with_template(Some(arch)).with_no_collision_fail(true);
+        let req = SpawnRequest::new(Some(class)).with_template(Some(arch)).with_no_collision_fail(false);
         match spawn(&mut x.w.vm, wi, &req) {
             Err(VmError::NotYet(n)) => assert!(n.what.starts_with(crate::actors::PARTIAL_WRITES), "{n}"),
             other => panic!("expected a marked NotYet, got {other:?}"),

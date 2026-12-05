@@ -536,11 +536,12 @@ fn world_geometry_and_movers_are_tested() {
     // The same controller not the HUD's Owner: tested, the hash admission.
     x.set(hud, "Owner", Value::Object(None));
     assert!(refused(line(&x, &mut host, hud, target)).contains(ow_world::trace_filter::HASH_ADMISSION));
-    // A bPawnsOnly volume: the source's volume test.
+    // A bPawnsOnly volume with a non-pawn source (HUD): rejected by Volume.ShouldTrace
+    // (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3.2).
     let (mut x, hud, target, mut host) = line_world();
     let (v, _) = x.colliding("Engine.Volume", [60.0, 0.0, 40.0], 20.0, 20.0);
     x.set(v, "bPawnsOnly", Value::Bool(true));
-    assert!(refused(line(&x, &mut host, hud, target)).contains(ow_world::trace_filter::SOURCE_VOLUME_TEST));
+    assert_eq!(line(&x, &mut host, hud, target).unwrap(), None);
     // (f) A pickup subclass with no read filter row: NotRead, not skipped.
     let (mut x, hud, target, mut host) = line_world();
     x.colliding("WillowGame.ToyPickupChild", [60.0, 0.0, 40.0], 20.0, 20.0);
@@ -554,7 +555,7 @@ fn world_geometry_and_movers_are_tested() {
 /// it.
 #[test]
 fn the_fixed_note_s_section_6_4a_cases() {
-    use ow_world::trace_filter::{HASH_ADMISSION, OWNER_CHAIN_LINK, TERRAIN_HANDLING};
+    use ow_world::trace_filter::{HASH_ADMISSION, OWNER_CHAIN_LINK};
     // A mover whose CollisionComponent is None and whose only primitive is in Components.
     let (mut x, hud, target, mut host) = line_world();
     let (mover, c) = x.colliding("Engine.InterpActor", [60.0, 0.0, 40.0], 20.0, 20.0);
@@ -580,10 +581,11 @@ fn the_fixed_note_s_section_6_4a_cases() {
     let p = x.w.vm.space.prop(x.w.vm.space.heap.get(m).unwrap().class, "bWorldGeometry").unwrap();
     *x.w.vm.space.slot_mut(m, PropAddr::scalar(p)).unwrap() = Value::Int(1);
     assert!(matches!(host.line_blocker_for(&x.w.vm, FROM, TO, hud, target), Err(VmError::Script { .. })));
-    // A terrain on the line, and a Pawn subclass with no read row.
+    // A terrain on the line (TOUCH_TRACE sets TERRAIN = 8192, so ATerrain::ShouldTrace passes to HASH_ADMISSION),
+    // and a Pawn subclass with no read row.
     let (mut x, hud, target, mut host) = line_world();
     x.colliding("Engine.Terrain", [60.0, 0.0, 40.0], 20.0, 20.0);
-    assert!(not_yet(line(&x, &mut host, hud, target)).1.contains(TERRAIN_HANDLING));
+    assert!(not_yet(line(&x, &mut host, hud, target)).1.contains(HASH_ADMISSION));
     let (mut x, hud, target, mut host) = line_world();
     x.colliding("Engine.ToyPawnChild", [60.0, 0.0, 40.0], 20.0, 20.0);
     assert!(not_yet(line(&x, &mut host, hud, target)).1.contains("the trace filter of Engine.ToyPawnChild"));
@@ -604,16 +606,14 @@ fn the_review_of_818_cases() {
     x.set(m, "bWorldGeometry", Value::Bool(true));
     x.set(c, "CollisionRadius", Value::Float(3.0e38));
     assert!(not_yet(line(&x, &mut host, hud, target)).1.starts_with(LINE_MALFORMED));
-    // 2. A terrain lists a cylinder an exact WillowPickup owns: the terrain handling refuses (#514's rule, kept by the
-    // hub's ruling on the #818 fix: no note reads the game's answer, so the conservative one, UNVERIFIED).
+    // 2. A terrain lists a cylinder an exact WillowPickup owns: explicit Owner resolves to WillowPickup (Actor row
+    // with bWorldGeometry clear), so it is not tested (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3.1).
     let (mut x, hud, target, mut host) = line_world();
     let pickup = x.obj("WillowGame.WillowPickup");
     x.set(pickup, "bCollideActors", Value::Bool(true));
     let (_, c) = x.colliding("Engine.Terrain", [60.0, 0.0, 40.0], 20.0, 20.0);
     x.set(c, "Owner", Value::Object(Some(pickup)));
-    let (m, what) = not_yet(line(&x, &mut host, hud, target));
-    assert_eq!(m, Missing::NotRead);
-    assert!(what.contains(ow_world::trace_filter::TERRAIN_HANDLING), "{what}");
+    assert_eq!(line(&x, &mut host, hud, target).unwrap(), None);
     // 3. A mover on the line whose primitive is a static mesh (bounds not answered): the hash admission, not a layer.
     let (mut x, hud, target, mut host) = line_world();
     let (mover, _) = x.colliding("Engine.InterpActor", [60.0, 0.0, 40.0], 20.0, 20.0);
