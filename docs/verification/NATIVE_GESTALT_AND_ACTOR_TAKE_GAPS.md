@@ -51,14 +51,14 @@ This note closes all remaining `NotRead` stops across two native modules (14 sto
 
 | # | Current site | Constant / role | Disposition |
 |---|---|---|---|
-| GM1 | `composite_plan` (line 243 -> `resident_definition` -> `resident` line 184) | `NOT_LOADED`: `D.WeaponTypeDefinition` is an unloaded handle | Reclassify to `NotPorted` (host definition residency boundary; native performs no lazy load) |
-| GM2 | `composite_plan` (line 246 -> `resident_definition` -> `resident` line 184) | `NOT_LOADED`: `WeaponTypeDefinition.GestaltMesh` is an unloaded handle | Reclassify to `NotPorted` (host definition residency boundary; native performs no lazy load) |
-| GM3 | `composite_plan` (line 257 -> `resident_definition` -> `resident` line 184) | `NOT_LOADED`: a walked part in `WEAPON_ALL_PARTS` is an unloaded handle | Reclassify to `NotPorted` (host definition residency boundary; native performs no lazy load) |
+| GM1 | `composite_plan` (line 243 via `resident_definition` and `resident` line 184) | `NOT_LOADED`: `D.WeaponTypeDefinition` is an unloaded handle | Reclassify to `NotPorted` (host definition residency boundary; native performs no lazy load) |
+| GM2 | `composite_plan` (line 246 via `resident_definition` and `resident` line 184) | `NOT_LOADED`: `WeaponTypeDefinition.GestaltMesh` is an unloaded handle | Reclassify to `NotPorted` (host definition residency boundary; native performs no lazy load) |
+| GM3 | `composite_plan` (line 257 via `resident_definition` and `resident` line 184) | `NOT_LOADED`: a walked part in `WEAPON_ALL_PARTS` is an unloaded handle | Reclassify to `NotPorted` (host definition residency boundary; native performs no lazy load) |
 | GM4 | `resident_definition` (line 176) | `STAND_IN`: `WeaponTypeDefinition`, `GestaltMesh`, or a walked weapon part is a slotless stand-in with no properties | Reclassify to `NotPorted` (host stand-in / missing-package boundary) |
-| GM5 | `plan_build` (line 299 -> `resident` line 184) | `COMPONENT_NOT_LOADED`: `BuildCompositeMesh` `SkeletalMeshComponent` argument is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
-| GM6 | `receiver` (line 373 -> `operand` line 337 -> `resident` line 184) | `RECEIVER_NOT_LOADED`: `InitGestaltMeshDataFromOther` receiver component is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
-| GM7 | `plan_init` (line 324 -> `operand` line 337 -> `resident` line 184) | `ARGUMENT_NOT_LOADED`: `InitGestaltMeshDataFromOther` `ComponentToCopyFrom` argument is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
-| GM8 | `NOT_DECODED` constant (line 95, exercised via `plan_init` line 328 / `held_whole` line 353 -> `gestalt_data::held_whole`) | Undecoded `GestaltData` definition slots (alongside `gestalt_data.rs`'s `BUILD_NOT_DECODED`, `STAND_IN`, `INIT_STAND_IN`, `ARRAYS_NOT_DECODED`) | Reclassify to `NotPorted` (host on-demand decode / stand-in boundary; native expects decoded in-memory objects) |
+| GM5 | `plan_build` (line 299 via `resident` line 184) | `COMPONENT_NOT_LOADED`: `BuildCompositeMesh` `SkeletalMeshComponent` argument is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
+| GM6 | `receiver` (line 373 via `operand` line 337 and `resident` line 184) | `RECEIVER_NOT_LOADED`: `InitGestaltMeshDataFromOther` receiver component is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
+| GM7 | `plan_init` (line 324 via `operand` line 337 and `resident` line 184) | `ARGUMENT_NOT_LOADED`: `InitGestaltMeshDataFromOther` `ComponentToCopyFrom` argument is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
+| GM8 | `NOT_DECODED` constant (line 95, exercised via `plan_init` line 328 / `held_whole` line 353 and `gestalt_data::held_whole`) | Undecoded `GestaltData` definition slots (alongside `gestalt_data.rs`'s `BUILD_NOT_DECODED`, `STAND_IN`, `INIT_STAND_IN`, `ARRAYS_NOT_DECODED`) | Reclassify to `NotPorted` (host on-demand decode / stand-in boundary; native expects decoded in-memory objects) |
 
 ### 2.2 Binary confirmation of `BuildCompositeMesh` and `InitGestaltMeshDataFromOther`
 
@@ -80,10 +80,11 @@ Status: **UNVERIFIED** in the running game (high confidence from binary inspecti
    - Reads `ComponentToCopyFrom` and performs a member-wise assignment of `ComponentToCopyFrom.GestaltData` into
      `this.GestaltData` (4 dynamic arrays, 2 object pointers, and the reference-pose bounds). It performs zero
      `LoadObject` calls and zero lazy decoding.
-   - **Self-copy confirmation (resolves `gestalt.rs:43-44`):** Each dynamic-array assignment helper checks
-     `this != &other` on entry and returns immediately when copying an array onto itself, while the object pointers and
-     bounds overwrite themselves with identical values. Thus `this == ComponentToCopyFrom` is a **confirmed exact
-     no-op** (zero observable state change), matching `gestalt.rs:325-327`.
+   - **Self-copy confirmation (resolves `gestalt.rs:43-44`):** Each dynamic-array copy helper guards against
+     self-assignment (same source and destination) on entry and returns immediately when copying an array onto itself,
+     while the object references and bounds overwrite themselves with identical values. Thus
+     `this == ComponentToCopyFrom` is a **confirmed exact no-op** (zero observable state change), matching
+     `gestalt.rs:325-327`.
    - Therefore, GM6–GM8 (`RECEIVER_NOT_LOADED`, `ARGUMENT_NOT_LOADED`, and `NOT_DECODED` / stand-in checks delegated
      to `gestalt_data`) are strictly host residency / decode boundaries (`NotPorted`).
 
@@ -99,14 +100,14 @@ Status: **UNVERIFIED** in the running game (high confidence from binary inspecti
 | AT2 | `is_using_vehicle` (line 124, `NOT_LOADED`) | `Controller.Pawn` is an unloaded or failed handle | Reclassify to `NotPorted` (host residency boundary) |
 | AT3 | `is_using_vehicle` (line 130, `PAWN_ANSWER`) | `Controller.Pawn`'s first native class is not in `ON_FOOT` (`WillowPlayerPawn`, `WillowPawn`, `GearboxPawn`) | Implement directly (section 3.3): across all 21 `Pawn` subclasses, `GetAVehicle()` returns non-null if and only if `Pawn` is an `Engine.Vehicle` subclass |
 | AT4 | `is_using_vehicle` (line 134, `VEHICLE_ANSWER`) | `bCheckDrivenVehicle` is true and `Pawn.DrivenVehicle` is non-null | Implement directly (section 3.3): calls the exact same `GetAVehicle()` virtual on `Pawn.DrivenVehicle`, returning true if and only if `DrivenVehicle` is an `Engine.Vehicle` subclass |
-| AT5 | `set_owner_native` (line 179, `REFRESH_CHANGED`) | `LostChild` or `GainedChild` changed the set of components in `refresh_plan` | Implement directly (section 3.4): `AActor::SetOwner` never pre-plans the refresh before `LostChild`/`GainedChild`; it iterates `AllComponents` live **after** both script events return |
-| AT6 | `refresh_plan` (line 157 -> `component_setters::reattach_check`) | Deferred reattach check inside `Actor.SetOwner`'s owner-visibility refresh (`REATTACH_OWNER_NOT_LOADED`, `REATTACH_OWNER`, `REATTACH_SCENE`) | Exact inline `BeginDeferredReattach` behavior confirmed (section 3.4): `bNeedsReattach = true` is proven (no longer by fit); `Owner == None` enqueues onto the global deferred-reattach list without reading `Scene`; `Owner` with `bStatic`/`bTickIsDisabled` runs `Owner.UpdateComponentsInternal(false)` (`NotPorted` where unported) |
+| AT5 | `set_owner_native` (line 179, `REFRESH_CHANGED`) | `LostChild` or `GainedChild` changed the set of components in `refresh_plan` | Implement directly (section 3.4): `Engine.Actor.SetOwner` never pre-plans the refresh before `LostChild`/`GainedChild`; it iterates `AllComponents` live **after** both script events return |
+| AT6 | `refresh_plan` (line 157 via `component_setters::reattach_check`) | Deferred reattach check inside `Actor.SetOwner`'s owner-visibility refresh (`REATTACH_OWNER_NOT_LOADED`, `REATTACH_OWNER`, `REATTACH_SCENE`) | Exact inline `BeginDeferredReattach` behavior confirmed (section 3.4): `bNeedsReattach = true` is proven (no longer by fit); `Owner == None` enqueues onto the global deferred-reattach list without reading `Scene`; `Owner` with `bStatic`/`bTickIsDisabled` runs `Owner.UpdateComponentsInternal(false)` (`NotPorted` where unported) |
 
 ### 3.2 `Actor.ComponentList(class BaseClass, out ActorComponent)` live-index iteration (closes AT1)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`AActor::ComponentList` is an UnrealScript native iterator that executes directly against `this.Components` with a
+`Engine.Actor.ComponentList` is an UnrealScript native iterator that executes directly against `this.Components` with a
 live 0-based integer cursor `i = 0`:
 
 1. If `BaseClass` is null (`None`), no iterations run.
@@ -136,23 +137,23 @@ live 0-based integer cursor `i = 0`:
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`AController::IsUsingVehicle(bool bCheckDrivenVehicle)` executes the following exact logic:
+`Engine.Controller.IsUsingVehicle(bool bCheckDrivenVehicle)` executes the following exact logic:
 
 1. If `this.Pawn` is null (`None`): return `false`.
-2. Calls the `APawn::GetAVehicle()` virtual on `this.Pawn`:
-   - If the returned vehicle pointer is non-null: return `true`.
+2. Queries the vehicle-cast virtual (`Engine.Pawn.GetAVehicle`) on `this.Pawn`:
+   - If the returned vehicle reference is non-null: return `true`.
 3. Otherwise, if `bCheckDrivenVehicle` is true **and** `this.Pawn.DrivenVehicle` is non-null:
-   - Calls the exact same `APawn::GetAVehicle()` virtual on `this.Pawn.DrivenVehicle`:
-   - If the returned vehicle pointer is non-null: return `true`.
+   - Queries the exact same `Engine.Pawn.GetAVehicle` virtual on `this.Pawn.DrivenVehicle`:
+   - If the returned vehicle reference is non-null: return `true`.
 4. Otherwise: return `false`.
 
 **Exhaustive census of all 21 `Pawn` subclasses across all 9 cooked script packages:**
 
-Every single native `Pawn` vtable in `Borderlands2.exe` (19 native vtables covering all 20 native `Pawn` classes, plus
-1 script-only subclass `WillowVehicle_Turret` inheriting `WillowVehicle`) uses one of **only two** implementations of
+Every single native `Pawn` class in `Borderlands2.exe` (19 native dispatch tables covering all 20 native `Pawn` classes,
+plus 1 script-only subclass `WillowVehicle_Turret` inheriting `WillowVehicle`) uses one of **only two** behaviors for
 `GetAVehicle()`:
 
-- **Returns `NULL` (`false`) — all 11 non-`Vehicle` `Pawn` subclasses:**
+- **Returns null (`false`) — all 11 non-`Vehicle` `Pawn` subclasses:**
   `Engine.Pawn`, `Engine.MatineePawn`, `Engine.Scout`, `GameFramework.GamePawn`, `GearboxFramework.GearboxPawn`,
   `WillowGame.WillowPawn`, `WillowGame.WillowAIPawn`, `WillowGame.WillowAICranePawn`,
   `WillowGame.DeployableTurretActor`, `WillowGame.WillowPlayerPawn`, `WillowGame.WillowScout`.
@@ -180,7 +181,7 @@ There are **zero** exceptions and **zero** custom `GetAVehicle()` overrides anyw
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`AActor::SetOwner(Actor NewOwner)` executes in this exact order:
+`Engine.Actor.SetOwner(Actor NewOwner)` executes in this exact order:
 
 1. **Guards:** If `this.Owner == NewOwner`, or `this.bDeleteMe` is true, or `this` is pending kill: return immediately
    (no-op).

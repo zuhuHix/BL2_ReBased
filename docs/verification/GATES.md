@@ -65,12 +65,12 @@ docs/native-gestalt-and-actor-take-gaps from main 221bff25):** AI-assisted (Anti
 `NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md` closes all 14 remaining `NotRead` stops across
 `crates/ow-inventory/src/gestalt.rs` (8 paths) and `crates/ow-world/src/world/actor_take.rs` (6 paths): (1) confirms
 `WillowWeapon.BuildCompositeMesh` performs zero lazy `LoadObject` calls and `SkeletalMeshComponent.InitGestaltMeshDataFromOther`
-is an exact no-op on self-copy (`this != &other` array-copy guards), reclassifying all 8 residency / stand-in / decode
+is an exact no-op on self-copy (array-copy self-assignment guards), reclassifying all 8 residency / stand-in / decode
 `NotRead` paths in `gestalt.rs` (`NOT_LOADED`, `STAND_IN`, `COMPONENT_NOT_LOADED`, `RECEIVER_NOT_LOADED`,
 `ARGUMENT_NOT_LOADED`, `NOT_DECODED`) to host-only `NotPorted`; (2) confirms `Actor.ComponentList` walks `Components`
 with a live 0-based index (`COMPONENTS_CHANGED` reclassifies to `NotPorted` under `ow-vm`'s snapshot `IteratorResult`);
-(3) proves across all 21 `Pawn` subclasses (19 native vtables + script-only `WillowVehicle_Turret`) that
-`APawn::GetAVehicle()` returns non-null if and only if the object is an `Engine.Vehicle` subclass, closing both
+(3) proves across all 21 `Pawn` subclasses (19 native dispatch tables + script-only `WillowVehicle_Turret`) that
+`Engine.Pawn.GetAVehicle()` returns non-null if and only if the object is an `Engine.Vehicle` subclass, closing both
 `PAWN_ANSWER` and `VEHICLE_ANSWER` in `Controller.IsUsingVehicle` (`NOT_LOADED` reclassifies to `NotPorted`); and
 (4) proves `Actor.SetOwner` runs its owner-visibility refresh live **after** `LostChild`/`GainedChild` with
 `bNeedsReattach = true` confirmed directly (closing `REFRESH_CHANGED`; unported `BeginDeferredReattach` global-queue /

@@ -11,9 +11,9 @@ end is the link's end. Its evidence is the gun being the pawn's.
 
 **Read since (2026-12-05, decision `2026-12-05-89`):** `docs/verification/NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md`
 section 3 closes all 6 remaining `NotRead` stops in `crates/ow-world/src/world/actor_take.rs`: confirms live-index
-iteration in `Actor.ComponentList` (`COMPONENTS_CHANGED` -> `NotPorted` under snapshot `IteratorResult`), proves
-`Controller.IsUsingVehicle` returns true if and only if `Pawn` or `Pawn.DrivenVehicle` is an `Engine.Vehicle` across
-all 21 `Pawn` subclasses, and proves `Actor.SetOwner` runs its owner-visibility refresh (`bNeedsReattach = true`
+iteration in `Actor.ComponentList` (`COMPONENTS_CHANGED` reclassifies to `NotPorted` under snapshot `IteratorResult`),
+proves `Controller.IsUsingVehicle` returns true if and only if `Pawn` or `Pawn.DrivenVehicle` is an `Engine.Vehicle`
+across all 21 `Pawn` subclasses, and proves `Actor.SetOwner` runs its owner-visibility refresh (`bNeedsReattach = true`
 confirmed directly) live after `LostChild`/`GainedChild` (all UNVERIFIED in game).
 
 ## 1. Evidence

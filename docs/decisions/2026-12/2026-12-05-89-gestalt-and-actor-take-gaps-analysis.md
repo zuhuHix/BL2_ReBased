@@ -23,24 +23,25 @@ Record the complete behavior specifications and host-boundary reclassifications 
 1. **`crates/ow-inventory/src/gestalt.rs` (8 of 8 `NotRead` paths closed):**
    - Binary inspection confirms `WillowWeapon.BuildCompositeMesh` performs zero lazy `LoadObject` calls and
      `SkeletalMeshComponent.InitGestaltMeshDataFromOther` is an exact no-op on self-copy (`this == ComponentToCopyFrom`,
-     because its dynamic-array assignment helpers guard `this != &other` and scalar fields overwrite with identical
+     because its dynamic-array copy helpers guard against self-assignment and scalar fields overwrite with identical
      values).
    - All 8 `NotRead` paths (`NOT_LOADED` for `WeaponTypeDefinition`, `GestaltMesh`, and walked weapon parts; `STAND_IN`
      for slotless stand-in definitions; `COMPONENT_NOT_LOADED`; `RECEIVER_NOT_LOADED`; `ARGUMENT_NOT_LOADED`; and
      `NOT_DECODED` delegated to `gestalt_data::held_whole`) are strictly host residency / stand-in / decode boundaries
      and reclassify from `NotRead` to `NotPorted`.
 2. **`crates/ow-world/src/world/actor_take.rs` (6 of 6 `NotRead` paths closed):**
-   - **`Actor.ComponentList` (`COMPONENTS_CHANGED`):** Native `AActor::ComponentList` walks `this.Components` using a
-     live 0-based index re-checked against live `Components.len()` before each iteration. Refusing loop-body mutation
-     under `ow-vm`'s current pre-collected `IteratorResult` API reclassifies from `NotRead` to `NotPorted` until
-     stateful step-iterators exist.
+   - **`Actor.ComponentList` (`COMPONENTS_CHANGED`):** Native `Engine.Actor.ComponentList` walks `this.Components`
+     using a live 0-based index re-checked against live `Components.len()` before each iteration. Refusing loop-body
+     mutation under `ow-vm`'s current pre-collected `IteratorResult` API reclassifies from `NotRead` to `NotPorted`
+     until stateful step-iterators exist.
    - **`Controller.IsUsingVehicle` (`NOT_LOADED`, `PAWN_ANSWER`, `VEHICLE_ANSWER`):** Exhaustive inspection of all 21
-     `Pawn` subclasses across all 9 script packages (all 19 native vtables plus script-only `WillowVehicle_Turret`)
-     proves `APawn::GetAVehicle()` returns `this` (true) for all 10 `Engine.Vehicle` subclasses and `NULL` (false) for
-     all 11 non-`Vehicle` `Pawn` subclasses, with zero exceptions. Both `PAWN_ANSWER` and `VEHICLE_ANSWER` close with
-     a direct `Engine.Vehicle` inheritance check on `Pawn` and (when `bCheckDrivenVehicle` is true) on
-     `Pawn.DrivenVehicle`. Unloaded/failed `Pawn` (`NOT_LOADED`) reclassifies to `NotPorted`.
-   - **`Actor.SetOwner` (`REFRESH_CHANGED` and `reattach_check`):** `AActor::SetOwner` never pre-plans the
+     `Pawn` subclasses across all 9 script packages (all 19 native dispatch tables plus script-only
+     `WillowVehicle_Turret`) proves `Engine.Pawn.GetAVehicle()` returns `this` (true) for all 10 `Engine.Vehicle`
+     subclasses and null (false) for all 11 non-`Vehicle` `Pawn` subclasses, with zero exceptions. Both `PAWN_ANSWER`
+     and `VEHICLE_ANSWER` close with a direct `Engine.Vehicle` inheritance check on `Pawn` and (when
+     `bCheckDrivenVehicle` is true) on `Pawn.DrivenVehicle`. Unloaded/failed `Pawn` (`NOT_LOADED`) reclassifies to
+     `NotPorted`.
+   - **`Actor.SetOwner` (`REFRESH_CHANGED` and `reattach_check`):** `Engine.Actor.SetOwner` never pre-plans the
      owner-visibility refresh before `LostChild`/`GainedChild`; it iterates `this.AllComponents` live **after** both
      script events return, executing `BeginDeferredReattach()` inline (`bNeedsReattach = true` confirmed directly, no
      longer by fit; `Owner == None` enqueues onto the global deferred-reattach list without reading `Scene`;
