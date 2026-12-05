@@ -1111,7 +1111,7 @@ impl MissionScript {
             // verdict over this bridge's mission (`crate::conditions`).
             crate::conditions::install(vm, &self.inner.mission)?;
         }
-        const BOUND: [(&str, Body); 33] = [
+        const BOUND: [(&str, Body); 31] = [
             ("WillowGame.MissionTracker.ActivateMission", MissionScript::n_activate),
             ("WillowGame.MissionTracker.CompleteMission", MissionScript::n_complete),
             ("WillowGame.MissionTracker.PlayTurnIn", MissionScript::n_play_turn_in),
@@ -1122,9 +1122,7 @@ impl MissionScript {
             ("WillowGame.WillowPlayerController.NativeGetMissionIndex", MissionScript::n_mission_index),
             ("WillowGame.WillowPlayerController.GetCurrentPlaythrough", MissionScript::n_playthrough),
             ("Engine.PlayerController.IsPrimaryPlayer", MissionScript::n_primary),
-            ("WillowGame.WillowPlayerController.GetHUDMovie", MissionScript::n_hud_movie),
             ("WillowGame.WillowPlayerController.UpdateLcdMissionStatus", MissionScript::n_controller_noop),
-            ("WillowGame.WillowPlayerController.PlayUIAkEvent", MissionScript::n_controller_noop),
             ("Engine.WorldInfo.IsMenuLevel", MissionScript::n_menu_level),
             ("WillowGame.WillowGlobals.GetWillowGlobals", MissionScript::n_globals),
             ("GearboxFramework.GearboxGlobals.GetGearboxGlobals", MissionScript::n_globals),
@@ -1153,6 +1151,14 @@ impl MissionScript {
             }
             bind(vm, path, self.native(path, body))?;
         }
+        // Single shared binding owner for `GetHUDMovie` and `PlayUIAkEvent` (`ow_combat::l13_injured_tail`, PR #881
+        // r1 finding 3): composes cleanly in either registration order with zero shadows, and keeps Reference and
+        // standalone mission behavior unchanged.
+        ow_combat::l13_injured_tail::route_controller_helpers(
+            vm,
+            self.native("WillowGame.WillowPlayerController.GetHUDMovie", MissionScript::n_hud_movie),
+            self.native("WillowGame.WillowPlayerController.PlayUIAkEvent", MissionScript::n_controller_noop),
+        )?;
         const OPTIONAL: [(&str, Body); 2] = [
             ("WillowGame.WillowPawn.GetAWillowPawn", MissionScript::n_a_willow_pawn),
             ("WillowGame.WillowPawn.SetGameStage", MissionScript::n_set_game_stage),
