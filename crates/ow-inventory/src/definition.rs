@@ -525,6 +525,21 @@ fn compute_monetary_value(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     monetary_value_of(c.vm, me)
 }
 
+fn write_marks(vm: &Vm) -> (u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+    )
+}
+
+fn mark_partial_not_yet(vm: &Vm, before: (u64, u64, u64), err: VmError) -> VmError {
+    match err {
+        VmError::NotYet(n) if write_marks(vm) != before => n.after_partial_writes().into(),
+        other => other,
+    }
+}
+
 /// `ComputeMonetaryValue()`'s body on the inventory `me` (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 3,
 /// UNVERIFIED). `ComputeValueOfParts` ends with this same body (`crate::equip::value`).
 pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
@@ -537,15 +552,8 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
     let (monetary_prop, monetary_ty) = require_monetary_value_prop(vm, definition, NATIVE)?;
     let currency_prop = require_form_of_currency_prop(vm, definition, NATIVE)?;
 
-    let marks = |vm: &Vm| {
-        (
-            vm.space.heap.committed_writes(),
-            vm.rng.draws(),
-            vm.defs.load_transitions(),
-        )
-    };
-    let before = marks(vm);
-    let hydrated = hydrate_if_unloaded(vm, definition)?;
+    let before = write_marks(vm);
+    let hydrated = hydrate_if_unloaded(vm, definition).map_err(|e| mark_partial_not_yet(vm, before, e))?;
     let raw = vm
         .space
         .read(definition, PropAddr::scalar(monetary_prop))?
@@ -568,14 +576,18 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
     let init = ow_attr::eval::init_data(&vm.space, &raw)?;
     // Evaluate MonetaryValue before checking FormOfCurrency so any attribute-evaluator NotYet surfaces even when
     // FormOfCurrency >= 13. Context is the inventory itself (NATIVE_INVENTORY_VALUE.md section 3).
+    // Note: `evaluate_init` does not wrap itself in `ow_attr::eval::tracked`, so a `NotYet` raised before `fold`
+    // (for example an unregistered context resolver or slotless initialization definition) after `definition` was
+    // hydrated or an earlier operand mutated state is marked with `after_partial_writes` here.
     let sys = vm.attrs.clone();
-    let value = {
+    let eval_res = {
         let mut cx = EvalCx::new(&mut *vm);
         if hydrated {
             cx.note_writes();
         }
-        sys.evaluate_init(&init, Some(me), None, &mut cx)?
+        sys.evaluate_init(&init, Some(me), None, &mut cx)
     };
+    let value = eval_res.map_err(|e| mark_partial_not_yet(vm, before, e.into()))?;
     let truncated = truncate_monetary_float(value);
 
     // Re-read current inventory definition after evaluation (defaulting to byte 0 if it became None).
@@ -587,10 +599,7 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
             } else {
                 require_inventory_definition_class(vm, cur_def, NATIVE)?;
                 let p = require_form_of_currency_prop(vm, cur_def, NATIVE)?;
-                let _ = hydrate_if_unloaded(vm, cur_def).map_err(|e| match e {
-                    VmError::NotYet(n) if marks(vm) != before => n.after_partial_writes().into(),
-                    other => other,
-                })?;
+                let _ = hydrate_if_unloaded(vm, cur_def).map_err(|e| mark_partial_not_yet(vm, before, e))?;
                 p
             };
             match vm.space.read(cur_def, PropAddr::scalar(prop))? {
@@ -643,7 +652,8 @@ fn definition_space_requirement_of_for(
         // Schema preflight before any hydration.
         let p_player = require_scalar_bool_prop(vm, definition, "bPlayerUseItemOnPickup", native)?;
         let p_ai = require_scalar_bool_prop(vm, definition, "bAIUseItemOnPickup", native)?;
-        let _ = hydrate_if_unloaded(vm, definition)?;
+        let before = write_marks(vm);
+        let _ = hydrate_if_unloaded(vm, definition).map_err(|e| mark_partial_not_yet(vm, before, e))?;
         let player_use = match vm.space.read(definition, PropAddr::scalar(p_player))? {
             Value::Bool(b) => *b,
             other => {

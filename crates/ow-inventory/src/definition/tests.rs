@@ -10,10 +10,14 @@ use ow_core::notyet::Missing;
 use ow_core::rand::{CrtStream, Rand15};
 use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
+use ow_package::testkit::ints;
+use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+use ow_package::testkit::script::ScriptToy;
 use ow_vm::api::{FunctionDecl, StubPolicy, Vm};
 use ow_vm::error::VmError;
 
@@ -691,4 +695,173 @@ fn an_attribute_value_is_evaluated_with_the_inventory_as_context() {
     let d = t.definition(5.0, 2.0, 0, true);
     let w = t.weapon(Some(d), None);
     assert_eq!(t.call(COMPUTE_MONETARY_VALUE, w).unwrap(), Value::Int(10));
+}
+
+#[test]
+fn monetary_value_marks_partial_writes_when_not_yet_follows_hydration() {
+    let imports: &[&str] = &[
+        "Class",
+        "ScriptStruct",
+        "FloatProperty",
+        "ByteProperty",
+        "ObjectProperty",
+        "StructProperty",
+        "ArrayProperty",
+    ];
+    let engine_pkg = {
+        let mut t = ScriptToy::with_imports(imports);
+        let object = t.class("Object", 0);
+        let init_struct = toy_struct(&mut t, object, "AttributeInitializationData", None);
+        t.prop("Float", init_struct, "BaseValueConstant", 0, 0);
+        t.prop("Object", init_struct, "BaseValueAttribute", 0, object);
+        t.prop("Object", init_struct, "InitializationDefinition", 0, object);
+        t.prop("Float", init_struct, "BaseValueScaleConstant", 0, 0);
+
+        let attr_cls = t.class("AttributeDefinition", object);
+        toy_array_of(&mut t, attr_cls, "ContextResolverChain", "Object", object);
+        toy_array_of(&mut t, attr_cls, "ValueResolverChain", "Object", object);
+        t.class("UnregisteredCtxResolver", object);
+
+        let inv_base = t.class("WillowInventory", object);
+        let weapon_base = t.class("Weapon", inv_base);
+        let def_base = t.class("WillowInventoryDefinition", object);
+        t.prop("Struct", def_base, "MonetaryValue", 0, init_struct);
+        t.prop("Byte", def_base, "FormOfCurrency", 0, 0);
+
+        let _ = weapon_base;
+        t.build()
+    };
+    let willow_pkg = {
+        let mut t = ScriptToy::with_imports(imports);
+        let engine = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", engine, "Object");
+        let weapon_base = t.p.add_import("Core", "Class", engine, "Weapon");
+        let def_base = t.p.add_import("Core", "Class", engine, "WillowInventoryDefinition");
+        let attr_cls = t.p.add_import("Core", "Class", engine, "AttributeDefinition");
+        let bad_ctx_cls = t.p.add_import("Core", "Class", engine, "UnregisteredCtxResolver");
+
+        let willow_weapon = t.class("WillowWeapon", weapon_base);
+        let wdata = toy_struct(&mut t, willow_weapon, "WeaponDefinitionData", None);
+        t.prop("Object", wdata, "WeaponTypeDefinition", 0, def_base);
+        t.prop("Object", wdata, "ManufacturerDefinition", 0, object);
+        t.prop("Struct", willow_weapon, "DefinitionData", 0, wdata);
+
+        let wtype_cls = t.class("WeaponTypeDefinition", def_base);
+
+        // Build an attribute whose ContextResolverChain holds an unregistered context resolver so
+        // `evaluate_init` fails with `NotYet { NotRead }` inside `resolve_context` BEFORE `fold`.
+        let mut r_payload = ints(&[0]);
+        r_payload.extend_from_slice(&t.none);
+        let bad_ctx_exp = t.p.add_export(bad_ctx_cls, "BadCtx", r_payload);
+
+        let mut a_payload = ints(&[0]);
+        a_payload.extend(t.p.array_tag("ContextResolverChain", 1, &bad_ctx_exp.to_le_bytes()));
+        a_payload.extend_from_slice(&t.none);
+        let attr_exp = t.p.add_export(attr_cls, "BadAttr", a_payload);
+
+        let mut mv_body = Vec::new();
+        mv_body.extend(t.p.float_tag("BaseValueConstant", 10.0));
+        mv_body.extend(t.p.object_tag("BaseValueAttribute", attr_exp));
+        mv_body.extend(t.p.float_tag("BaseValueScaleConstant", 1.0));
+        mv_body.extend_from_slice(&t.none);
+
+        let mut d_payload = ints(&[0]);
+        d_payload.extend(t.p.struct_tag("MonetaryValue", "AttributeInitializationData", &mv_body));
+        d_payload.extend(t.p.byte_tag("FormOfCurrency", 0));
+        d_payload.extend_from_slice(&t.none);
+        let def_exp = t.p.add_export(wtype_cls, "CookedBadMoneyDef", d_payload);
+
+        let holder = t.class("ToyMoneyHolder", object);
+        t.prop("Object", holder, "Def", 0, def_base);
+        let mut h = ints(&[0]);
+        h.extend(t.p.object_tag("Def", def_exp));
+        h.extend_from_slice(&t.none);
+        t.p.add_export(holder, "HolderObj", h);
+
+        t.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inv-def-money-partial-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", &engine_pkg), ("WillowGame.upk", &willow_pkg)],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+
+    let holder = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.HolderObj").unwrap())
+        .unwrap()
+        .unwrap();
+    let def_obj = {
+        let cls = vm.space.heap.get(holder).unwrap().class;
+        let p = vm.space.prop(cls, "Def").unwrap();
+        match vm.space.read(holder, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("Def: {other:?}"),
+        }
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, def_obj));
+
+    let weapon_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let weapon = vm
+        .space
+        .alloc(weapon_cls, "Wep", None, Origin::Runtime)
+        .unwrap();
+    let p_data = vm.space.prop(weapon_cls, "DefinitionData").unwrap();
+    let mut data_val = vm.space.read(weapon, PropAddr::scalar(p_data)).unwrap().clone();
+    let wdata_ty = data_val.as_struct().unwrap().ty;
+    let wtype_field = vm
+        .space
+        .classes
+        .struct_layout(wdata_ty)
+        .unwrap()
+        .field(vm.space.names.find("WeaponTypeDefinition").unwrap())
+        .unwrap()
+        .0;
+    data_val.struct_mut().unwrap().fields[wtype_field as usize] = Value::Object(Some(def_obj));
+    vm.space.write(weapon, PropAddr::scalar(p_data), data_val).unwrap();
+
+    // First call: hydrates `def_obj` (load_transitions moves), then fails in `resolve_context` before `fold` ->
+    // `NotYet` MUST carry `after_partial_writes`.
+    match monetary_value_of(&mut vm, weapon) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(
+                ow_core::notyet::is_partial_writes(&n.what),
+                "expected partial-writes mark after hydrating definition, got: {n}"
+            );
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
+    assert!(!vm.defs.is_unloaded(&vm.space, def_obj), "definition was hydrated");
+
+    // Second call: `def_obj` (and its attribute/resolver) are now already resident; zero writes/loads occur ->
+    // `NotYet` MUST stay unmarked.
+    let before = write_marks(&vm);
+    match monetary_value_of(&mut vm, weapon) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(write_marks(&vm), before, "no writes on already-resident retry");
+            assert!(
+                !ow_core::notyet::is_partial_writes(&n.what),
+                "already-resident NotYet with zero writes must stay unmarked, got: {n}"
+            );
+        }
+        other => panic!("expected unmarked NotYet on resident retry, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
