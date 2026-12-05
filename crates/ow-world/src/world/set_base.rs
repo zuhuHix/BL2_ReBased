@@ -308,13 +308,13 @@ struct ActorBodyPlan {
 
 /// What the commit does.
 struct Plan {
-    /// On `Pawn` / `WillowAIPawn`: write `Pawn.Floor = new_floor` before `AActor::SetBase` (even when `AActor::SetBase`
-    /// returns early; `NATIVE_SET_PHYSICS_GAPS.md` §3.2).
-    floor_write: Option<[f32; 3]>,
+    /// On `Pawn` / `WillowAIPawn`: preflighted `Pawn.Floor = new_floor` value written before `Actor.SetBase` (even when
+    /// `Actor.SetBase` returns early; `NATIVE_SET_PHYSICS_GAPS.md` §3.2).
+    floor_write: Option<Value>,
     /// On `WillowAIPawn`: if `AIClass != None && AIClass.bIsCrawler` and prior `Floor != (0, 0, 0)`, restore it after
     /// `Pawn`'s `SetBase`.
     restore_floor: Option<Value>,
-    /// `Some` when `AActor::SetBase` steps 6-10 execute; `None` when steps 2-5 returned early.
+    /// `Some` when `Actor.SetBase` steps 6-10 execute; `None` when steps 2-5 returned early.
     actor_body: Option<ActorBodyPlan>,
 }
 
@@ -455,11 +455,27 @@ fn plan_with_floor(
         SetBaseKind::Pawn => {
             let cur = structure(vm, receiver, "Floor")?;
             let _ = vector_xyz(vm, &cur, "Floor")?;
-            (Some(new_floor), None)
+            let floor_val = with_xyz(vm, &cur, new_floor)?;
+            let r_cls = vm.space.heap.get(receiver)?.class;
+            let p_floor = vm.space.prop(r_cls, "Floor").ok_or_else(|| script("no Floor".to_string()))?;
+            let d_floor = vm.space.classes.decl(p_floor).ok_or_else(|| script("Floor has no declaration".to_string()))?;
+            if d_floor.array_dim != 1 {
+                return Err(script(format!("Floor has array_dim {}, expected scalar (1)", d_floor.array_dim)));
+            }
+            vm.space.heap.check_write_in(&vm.space.classes, receiver, PropAddr::scalar(p_floor), &[], &floor_val)?;
+            (Some(floor_val), None)
         }
         SetBaseKind::WillowAIPawn => {
             let cur = structure(vm, receiver, "Floor")?;
             let xyz = vector_xyz(vm, &cur, "Floor")?;
+            let floor_val = with_xyz(vm, &cur, new_floor)?;
+            let r_cls = vm.space.heap.get(receiver)?.class;
+            let p_floor = vm.space.prop(r_cls, "Floor").ok_or_else(|| script("no Floor".to_string()))?;
+            let d_floor = vm.space.classes.decl(p_floor).ok_or_else(|| script("Floor has no declaration".to_string()))?;
+            if d_floor.array_dim != 1 {
+                return Err(script(format!("Floor has array_dim {}, expected scalar (1)", d_floor.array_dim)));
+            }
+            vm.space.heap.check_write_in(&vm.space.classes, receiver, PropAddr::scalar(p_floor), &[], &floor_val)?;
             let crawler = match object(vm, receiver, "AIClass")? {
                 Some(ai_class) => {
                     resident(vm, ai_class)?;
@@ -468,10 +484,18 @@ fn plan_with_floor(
                 None => false,
             };
             let nonzero = xyz[0] != 0.0 || xyz[1] != 0.0 || xyz[2] != 0.0;
-            (Some(new_floor), (crawler && nonzero).then_some(cur))
+            let restore = (crawler && nonzero).then_some(cur);
+            if let Some(ref saved) = restore {
+                vm.space.heap.check_write_in(&vm.space.classes, receiver, PropAddr::scalar(p_floor), &[], saved)?;
+            }
+            (Some(floor_val), restore)
         }
     };
-    let early = || Ok(floor_write.map(|fw| Plan { floor_write: Some(fw), restore_floor: restore_floor.clone(), actor_body: None }));
+    let early = || {
+        Ok(floor_write
+            .clone()
+            .map(|fw| Plan { floor_write: Some(fw), restore_floor: restore_floor.clone(), actor_body: None }))
+    };
     let old = object(vm, receiver, "Base")?;
     if let Some(o) = old {
         check_actor(vm, o)?;
@@ -544,10 +568,8 @@ fn minus(vm: &Vm, a: &Value, b: &Value) -> Value {
 }
 
 fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
-    if let Some(nf) = plan.floor_write {
-        let template = structure(vm, receiver, "Floor")?;
-        let v = with_xyz(vm, &template, nf)?;
-        write(vm, receiver, "Floor", v)?;
+    if let Some(nf) = &plan.floor_write {
+        write(vm, receiver, "Floor", nf.clone())?;
     }
     if let Some(body) = &plan.actor_body {
         // Step 6.

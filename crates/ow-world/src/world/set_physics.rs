@@ -364,11 +364,12 @@ fn resolve_nav_mesh_walking(vm: &Vm, actor: ObjRef) -> Result<u8, VmError> {
     let classes = &vm.space.classes;
     let outer_pawn = match vm.space.heap.get(nav)?.outer {
         Some(o) => {
-            resident(vm, o)?;
             let oc = vm.space.heap.get(o)?.class;
             if classes.by_path("Engine.Controller").is_some_and(|c| classes.is_child_of(oc, c)) {
+                resident(vm, o)?;
                 object(vm, o, "Pawn")?
             } else if classes.by_path("Engine.Pawn").is_some_and(|p| classes.is_child_of(oc, p)) {
+                resident(vm, o)?;
                 Some(o)
             } else {
                 Some(actor)
@@ -870,22 +871,45 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 crate::trace_filter::Chain::Outside => {}
             }
             // Evaluate `UCylinderComponent::LineCheck` for CylinderComponent candidates whose owner filter is known
-            // (non-Volume); Volume owners retain `NotRead`, non-cylinder primitives return `LayerAbsent` (§5.2 & §6.5).
+            // (non-Volume, non-unread-Willow flags); Volume / unread Willow flags retain `NotRead`, non-cylinder
+            // primitives return `LayerAbsent` (§5.2 & §6.5).
             let is_cyl = cylinder_cls.is_some_and(|c| space.classes.is_child_of(part_class, c));
             let owner_class = space.heap.get(owner)?.class;
             let is_volume = volume_cls.is_some_and(|v| space.classes.is_child_of(owner_class, v));
-            if is_cyl && !is_volume {
+            let unread_willow = (space.prop(owner_class, "bIsWillowInteractiveObject").is_some()
+                && crate::actors::flag(space, owner, "bIsWillowInteractiveObject")?)
+                || (space.prop(owner_class, "bIsBlockingMesh").is_some()
+                    && crate::actors::flag(space, owner, "bIsBlockingMesh")?);
+            if is_volume || unread_willow {
+                return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+            }
+            if is_cyl {
+                let world_geom = space.prop(owner_class, "bWorldGeometry").is_some()
+                    && crate::actors::flag(space, owner, "bWorldGeometry")?;
+                if !world_geom {
+                    if space.prop(owner_class, "bBlockActors").is_some()
+                        && !crate::actors::flag(space, owner, "bBlockActors")?
+                    {
+                        continue;
+                    }
+                    let actor_class = space.heap.get(actor)?.class;
+                    if space.prop(actor_class, "bBlockActors").is_some()
+                        && !crate::actors::flag(space, actor, "bBlockActors")?
+                    {
+                        continue;
+                    }
+                }
                 let cr = crate::actors::float(space, part, "CollisionRadius")?;
                 let ch = crate::actors::float(space, part, "CollisionHeight")?;
+                if !(cr.is_finite() && ch.is_finite()) || cr < 0.0 || ch < 0.0 {
+                    return Err(NotYet::not_read(BASE_SWEPT_BOX, RECORD_FLOOR).into());
+                }
                 if let Some((time, normal)) = cylinder_line_check(s.start, end, swept_extent, centre, cr, ch)
                     && best.is_none_or(|(bt, _, _)| time < bt)
                 {
                     best = Some((time, owner, normal));
                 }
                 continue;
-            }
-            if is_volume {
-                return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
             }
             return Err(NotYet::layer_absent(
                 BASE_CANDIDATE,

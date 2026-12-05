@@ -1630,3 +1630,92 @@ fn fixed_array_force_floor_check_is_rejected_write_free() {
     assert_eq!(x.vm().space.heap.committed_writes(), writes, "zero writes on fixed-array bForceFloorCheck");
     assert_eq!(x.get(pawn, "Physics"), Value::Byte(PHYS_FALLING));
 }
+
+#[test]
+fn set_base_non_finite_floor_rejected_in_preflight_write_free() {
+    let mut x = fx();
+    let pawn = x.obj("Engine.ToyPlainPawn");
+    let before = x.vm().space.heap.committed_writes();
+    let err = crate::world::set_base::preflight_native(x.vm(), pawn, None, [f32::NAN, 0.0, 1.0]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for NaN NewFloor, got {err:?}");
+    assert_eq!(x.vm().space.heap.committed_writes(), before);
+}
+
+#[test]
+fn nav_mesh_slotless_non_controller_outer_does_not_fail_residency() {
+    let mut x = fx();
+    crate::placement::install_collision(x.vm(), Rc::new(crate::placement::NoLevel)).unwrap();
+    enable_no_level_base_search(x.vm()).unwrap();
+    let p = x.obj("WillowGame.ToyAIPawn");
+    let own = cylinder(&mut x, p, 30.0, 40.0);
+    x.set(p, "CollisionComponent", Value::Object(Some(own)));
+    x.set(p, "Physics", Value::Byte(PHYS_NAV_MESH_WALKING));
+    let mind = x.obj("WillowGame.WillowMind");
+    let nav = x.obj("WillowGame.WillowNavigationHandle");
+    // Give nav a slotless non-Controller/non-Pawn outer (with declared slots); class check must precede residency.
+    let holder = x.obj("Engine.Actor");
+    x.vm().space.heap.get_mut(holder).unwrap().slots.clear();
+    x.vm().space.heap.get_mut(nav).unwrap().outer = Some(holder);
+    let tmp = x.obj("Engine.Actor");
+    let vec_tpl = x.get(tmp, "Location");
+    let mut params = x.get(nav, "CachedPathParams");
+    if let Some(s) = params.struct_mut() {
+        let id = x.vm().space.names.find("SearchExtent").unwrap();
+        let (idx, _) = x.vm().space.classes.struct_layout(s.ty).unwrap().field(id).unwrap();
+        s.fields[idx as usize] = vec3(&mut x, &vec_tpl, [1.0, 0.0, 0.0]);
+    }
+    x.set(nav, "CachedPathParams", params);
+    x.set(mind, "WillowNav", Value::Object(Some(nav)));
+    x.set(p, "MyWillowMind", Value::Object(Some(mind)));
+    // Invalid Anchor (NavMesh == None) downgrades cleanly to PHYS_Walking without failing residency on `holder`.
+    x.physics(p, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p, "Physics"), Value::Byte(PHYS_WALKING));
+}
+
+#[test]
+fn floor_cylinder_owner_filter_skips_non_blocking_and_refuses_unread_willow() {
+    let (mut x, source, template) = floor_world();
+    let actor_cls = x.vm().space.classes.by_path("Engine.Actor").unwrap();
+    let p_block = ow_object::layout::PropertyDecl::new(x.vm().space.names.intern("bBlockActors"), PropKind::Bool);
+    let non_block_cls = x
+        .vm()
+        .space
+        .classes
+        .define("Test.NonBlockingFloor", Some(actor_cls), vec![p_block])
+        .unwrap();
+    let nb = x.vm().space.alloc(non_block_cls, "NBFloor", None, Origin::Runtime).unwrap();
+    let nb_loc = vec3(&mut x, &template, [0.0, 0.0, -84.0]);
+    x.set(nb, "Location", nb_loc);
+    x.set(nb, "bCollideActors", Value::Bool(true));
+    x.set(nb, "bWorldGeometry", Value::Bool(false));
+    x.set(nb, "bBlockActors", Value::Bool(false));
+    let nb_cyl = cylinder(&mut x, nb, 10.0, 40.0);
+    x.set(nb, "CollisionComponent", Value::Object(Some(nb_cyl)));
+    let actors = crate::actors::actors_of(x.vm()).unwrap();
+    actors.borrow_mut().place(nb).unwrap();
+    // Non-blocking candidate must NOT become the floor (no hit).
+    x.physics(source, PHYS_NONE).unwrap();
+    assert_eq!(x.get(source, "Base"), Value::Object(None));
+
+    // Unread Willow interactive-object flag on cylinder candidate must refuse NotRead(BASE_CANDIDATE) write-free.
+    let p_wio = ow_object::layout::PropertyDecl::new(
+        x.vm().space.names.intern("bIsWillowInteractiveObject"),
+        PropKind::Bool,
+    );
+    let wio_cls = x
+        .vm()
+        .space
+        .classes
+        .define("Test.WillowIOFloor", Some(actor_cls), vec![p_wio])
+        .unwrap();
+    let wio = x.vm().space.alloc(wio_cls, "WIOFloor", None, Origin::Runtime).unwrap();
+    let wio_loc = vec3(&mut x, &template, [0.0, 0.0, -84.0]);
+    x.set(wio, "Location", wio_loc);
+    x.set(wio, "bCollideActors", Value::Bool(true));
+    x.set(wio, "bIsWillowInteractiveObject", Value::Bool(true));
+    let wio_cyl = cylinder(&mut x, wio, 10.0, 40.0);
+    x.set(wio, "CollisionComponent", Value::Object(Some(wio_cyl)));
+    actors.borrow_mut().place(wio).unwrap();
+    x.set(source, "Physics", Value::Byte(PHYS_FALLING));
+    assert_eq!(floor(&mut x, source), Err((Missing::NotRead, BASE_CANDIDATE.to_string())));
+}
