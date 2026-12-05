@@ -254,17 +254,25 @@ partial-writes prefix and `bAllowSkillActivation` stays unchanged on any refusal
   `Value::Object` slots, else `VmError::Script`;
 - **a matching skill** (`SkillInstigator` equals the instigator argument, including both None, and `Definition` is
   set):
-  - if the event's handler is not fully read (events 10, 11, 14, whose response filter is still open, 17 to 22, 27 to
-    36 and 38 to 42), or argument 4 (`Pipeline`) holds `Value::Object(Some(_))` (its controller write target is
-    unread): a typed `NotRead`, naming the event (or the damage-data write); **read since** (2026-12-04,
-    [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 4, aligned with
-    [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.4):
-    all remaining switch cases (`0..=42`) and the `SkillDamagedEventConstraintData` filter are now read, while the
-    `Pipeline` controller write target (`WillowPlayerController.LastKillExcessDamageDealt`, identified by layout fit,
-    UNVERIFIED (fitted)) keeps `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write") whenever `Pipeline` is
-    non-`None` and `SkillInstigator` is a `WillowPlayerController` until confirmed past `MapProperty`;
-  - otherwise (read events 0 to 3, 23, 24 and 37, and no-handler events 4 to 9, 12, 13, 15, 16, 25, 26 and numbers past
-    42, with no damage data): a typed `NotPorted`, "NotifySkillEvent: the skill's handler";
+  - **Superseded earlier rules (2026-12-04):** the older rules below — returning `NotRead` for *any* non-null
+    `Pipeline` (`Value::Object(Some(_))`) and returning `NotPorted` for no-handler events without damage — are
+    **superseded** by [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md)
+    section 4, aligned with
+    [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.4. All
+    switch cases (`0..=42`, plus `>= 43` no-op) and the `SkillDamagedEventConstraintData` filter are now read:
+    - whenever `Pipeline` is non-`None` and `SkillInstigator` is a `WillowPlayerController` (or `Pipeline` /
+      `SkillInstigator` is unloaded): keep typed `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write") before
+      any write until `WillowPlayerController.LastKillExcessDamageDealt` (identified by layout fit, UNVERIFIED (fitted))
+      is confirmed past `MapProperty` (even on no-handler or unmatched events);
+    - when **no pending controller write applies** (`Pipeline` is `None`, or `SkillInstigator` is `None` or a resident
+      non-`WillowPlayerController`): no-handler events (`4..=9, 12, 13, 15, 16, 25, 26, >= 43`) and unmatched
+      `11`/`14`/`40`/`41` calls are no-ops; handled events whose event-data preflight fails due to unmapped/unreadable
+      fields (such as event `41` with unmapped `OngoingEffects` fields) preserve typed `NotRead` before any write; and
+      only after event-data preflight passes do unwired handled events return typed `NotPorted`, "NotifySkillEvent: the
+      skill's handler";
+  - *(superseded older bullet kept for history: previously events 10, 11, 14, 17–22, 27–36, 38–42 or any non-null
+    `Pipeline` returned `NotRead`, and events 0–3, 23, 24, 37 plus no-handler events 4–9, 12, 13, 15, 16, 25, 26, >42
+    without damage data returned `NotPorted`);*
 - **a non-empty `DeferredSkillActivationList`:** a typed `NotPorted`, "NotifySkillEvent: the deferred activations" (the
   rule is read above; running script `ActivateSkill` from the native is left to a later lane).
 

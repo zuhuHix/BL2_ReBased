@@ -134,8 +134,16 @@ After the `ActiveSkills` loop finishes, the trailing drainer runs:
        complete switch table `0..=42`).
      - For `EventType` in `11` or `14`: validate `Definition.KillEvents` array and constraint fields; require
        `DamageTypeConstraint` / `DamageSourceConstraint` resident if checked.
-     - Verify every behavior event that will fire is routable through the behavior kernel (or return `NotRead` for
-       unsupported event kinds such as `41` with unmapped `OngoingEffects` fields before any write).
+     - Validate event-specific data before dispatch (reconciled with
+       [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 4.4 and
+       superseding the older blanket rules in
+       [NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md](NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md) section 5.1): when no
+       pending controller write applies, no-handler events (`4..=9, 12, 13, 15, 16, 25, 26, >= 43`) and unmatched
+       `11`/`14`/`40`/`41` calls complete as no-ops; if required event-specific fields are unmapped or unreadable (such
+       as event `41` with unmapped `OngoingEffects` fields), return typed `NotRead` before any write; otherwise, only
+       after event-data preflight passes, verify every behavior event that will fire is routable through the behavior
+       kernel (or return typed `NotPorted`, `"NotifySkillEvent: the skill's handler"`, for any unwired handled event
+       before any write).
   6. For `DeferredSkillActivationList`: validate each queued struct's declared fields (`SkillInstigator`, `Definition`,
      `AdditionalSkillTarget`, `SkillGrade`, `StateChangeDelegate`). Note that once `ActivateSkill` script dispatch
      runs, mutations occur in FIFO order after `ActiveSkills` finishes; if the script VM cannot re-enter

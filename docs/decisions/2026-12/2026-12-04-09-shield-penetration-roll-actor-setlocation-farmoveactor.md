@@ -36,15 +36,20 @@ code, no dependency, and no bounds check changed.
     `FindSpot` search (NATIVE_SPAWN_PLACEMENT.md), and actor-colliding actors with `bNoEncroachCheck` clear run the
     shared `CheckEncroachment` check in non-touching mode (`bTouch = false`, NATIVE_ENCROACHMENT_CHECK.md). A failed
     placement or encroachment check leaves `Location`, `bJustTeleported`, `Base`, and `Attached` unchanged and skips
-    `SetZone`, yet still refreshes components (`UpdateComponents`) and (when `bCollideActors` is set) touches
-    (`FindTouchingActors`), unless an external relocation during checks aborted early on a non-encroacher. **Successful
+    `SetZone`, yet still runs component refresh (`UpdateComponents`), then (for eligible attached moves)
+    `RelativeLocation` recomputation, and then (when `bCollideActors` is set) touch refresh (`FindTouchingActors`).
+    Immediate exits — static/immovable refusal or external-relocation early exit on a non-encroacher (any actor not
+    satisfying `bCollideActors` AND (`PHYS_RigidBody`, `PHYS_Interpolating`, or `bCollideAsEncroacher`)) — skip all
+    three (component refresh, `RelativeLocation` recomputation, and touch refresh) as well as `SetZone`. **Successful
     movement:** marks `bJustTeleported`, unbases a top-level actor (`SetBase(None)`), recursively moves `Attached`
-    children before writing the parent's `Location`, refreshes components and (when `bCollideActors` is set)
-    `FindTouchingActors` (a no-op when both collision hash and `Touching` are empty), and runs `SetZone`.
-    **Attached-actor effects:** recursive child moves inherit check-bypass mode, keep their `Base`, and (whether the
-    child move succeeded or failed) recompute `RelativeLocation := Location - Base.Location` after their component
-    refresh whenever `Base` is non-`None`, `bHardAttach` is clear, `Physics` is not `PHYS_Interpolating`, and
-    `BaseSkelComponent` is `None`.
+    children before writing the parent's `Location`, refreshes components, recomputes `RelativeLocation` (for eligible
+    attached moves, between component refresh and touch refresh), refreshes touches (`FindTouchingActors`, when
+    `bCollideActors` is set — a no-op when both collision hash and `Touching` are empty), and runs `SetZone`.
+    **Attached-actor effects:** recursive child moves inherit check-bypass mode, keep their `Base`, and — for eligible
+    attached moves (`Base` non-`None`, `bHardAttach` clear, `Physics != PHYS_Interpolating`, `BaseSkelComponent` `None`),
+    including ordinary placement or encroachment failures — recompute `RelativeLocation := Location - Base.Location`
+    **between component refresh (`UpdateComponents`) and touch refresh (`FindTouchingActors`)**, while immediate exits
+    skip all three.
   - All 43 `ESkillEventType` cases (`0..=42`) in `Skill.NotifySkillEvent` are now read: `Pipeline != None` writes
     `max(0, FinalDamage - PreviousHealth)` to `WillowPlayerController.LastKillExcessDamageDealt` (identified by layout
     fit, UNVERIFIED (fitted)), so Off preserves `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` section 1.4's
