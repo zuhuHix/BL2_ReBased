@@ -454,8 +454,7 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
 }
 
 fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    let p = vm.space.prop(class, name).ok_or_else(|| script(format!("no {name} to write")))?;
+    let p = prop(vm, o, name)?;
     vm.space.write(o, PropAddr::scalar(p), v)?;
     Ok(())
 }
@@ -491,7 +490,20 @@ pub fn commit(vm: &mut Vm, component: ObjRef, plan: Plan) -> Result<(), VmError>
 
 fn prop(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
-    vm.space.prop(class, name).ok_or_else(|| script(format!("no {name}")))
+    let p = vm.space.prop(class, name).ok_or_else(|| script(format!("no {name}")))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| script(format!("{}.{name} has no declaration", class_path(vm, o).unwrap_or_default())))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!(
+            "{}.{name} has array_dim {}, expected scalar (1)",
+            class_path(vm, o)?,
+            decl.array_dim
+        )));
+    }
+    Ok(p)
 }
 
 #[cfg(test)]

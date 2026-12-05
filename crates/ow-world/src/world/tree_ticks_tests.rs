@@ -694,3 +694,25 @@ fn a_partly_slotted_tick_node_counts_as_resident() {
     x.update(c).unwrap();
     assert_eq!(x.get(c, "InitTag"), Value::Int(8), "the tag, after the node's empty step");
 }
+
+#[test]
+fn write_rejects_static_array_property_write_free() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    let mut x = fx();
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut decl = PropertyDecl::new(x.vm.space.names.intern("InitTag"), PropKind::Int);
+    decl.array_dim = 2;
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.StaticInitTag", Some(obj_cls), vec![decl])
+        .unwrap();
+    let obj = x.vm.space.alloc(bad_cls, "BadTag", None, ow_object::heap::Origin::Runtime).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    match write(&mut x.vm, obj, "InitTag", Value::Int(9)) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("array_dim"), "{message}"),
+        other => panic!("expected VmError::Script for static-array InitTag, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+}
