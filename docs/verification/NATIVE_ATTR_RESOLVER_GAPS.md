@@ -51,20 +51,16 @@ shields, class mods, grenade mods, skills, and Sanctuary combat:
 
 ### 2.1 Which `IBodyPawn` accessor is called
 
-`WillowGame.EquippedInventoryAttributeContextResolver` has no script override; its native `GetAttributeContext` virtual
-executes in this order:
-
-1. If the source object is `None`, return `None`.
-2. If the source is a `WillowGame.WillowEquipAbleItem` (or any subclass, by class ancestry), return the source itself
-   immediately. `EquipmentLocation` is not read on this path, and whether the item is currently equipped is not checked.
-3. Otherwise, ask the source for its native `WillowGame.IBodyPawn` interface table. A source with no native `IBodyPawn`
-   table (including any script-only implementation) fails the cast and returns `None`.
-4. Call **`IBodyPawn.GetAWillowPawn()`** on the source — not `GetAWillowPlayerPawn()` and not `GetAWillowAIPawn()`. If
-   `GetAWillowPawn()` returns `None`, return `None`.
-5. Index the returned `WillowPawn`'s fixed four-slot array `EquippedItems` by the resolver's `EquipmentLocation` byte
-   (`WillowDeclarations.EEquipmentLoc`: `0` `EQUIPLOC_Shield`, `1` `EQUIPLOC_GrenadeMod`, `2` `EQUIPLOC_ClassMod`, `3`
-   `EQUIPLOC_Artifact`, `4` `EQUIPLOC_None`, `5` `EQUIPLOC_MAX`) and return that element (or `None` if the slot is
-   empty). The native body does not range-check `EquipmentLocation` before indexing.
+`WillowGame.EquippedInventoryAttributeContextResolver` has no script override. When `GetAttributeContext` receives a
+`None` source, it returns `None`. When the source is a `WillowGame.WillowEquipAbleItem` (or any subclass by class
+ancestry), it returns the source itself immediately without reading `EquipmentLocation` and without checking whether
+the item is currently equipped. Otherwise it queries the source's native `WillowGame.IBodyPawn` interface table
+(returning `None` for any source lacking a native table, including script-only implementations) and calls
+**`IBodyPawn.GetAWillowPawn()`** — not `GetAWillowPlayerPawn()` and not `GetAWillowAIPawn()`. When `GetAWillowPawn()`
+returns a non-`None` `WillowPawn`, it indexes that pawn's fixed four-slot `EquippedItems` array by the resolver's
+`EquipmentLocation` byte (`WillowDeclarations.EEquipmentLoc`: `0` `EQUIPLOC_Shield`, `1` `EQUIPLOC_GrenadeMod`, `2`
+`EQUIPLOC_ClassMod`, `3` `EQUIPLOC_Artifact`, `4` `EQUIPLOC_None`, `5` `EQUIPLOC_MAX`; the native performs no bounds
+check before indexing) and returns that element (or `None` when empty or when `GetAWillowPawn()` returned `None`).
 
 This settles the open accessor question in `NATIVE_INVENTORY_CONTEXT.md` section 4 (`UNVERIFIED` in game).
 
@@ -100,25 +96,25 @@ through script (`AttrWorld::script_context`), and `ParityMode::Reference` remain
 
 ### 2.4 Proposed `ParityMode::Off` contract (`inventory.rs`)
 
-Write-free after any existing resolver load (no new loads on the source, driver, or item):
+Write-free after any existing resolver load (no new loads on the source, driver, or item; residency is checked only on
+dereferenced objects):
 
-1. `source` is `None`: return `Ok(None)`.
-2. Load the resolver if unloaded (`ensure_loaded`, honoring `load_free`).
-3. If `source` is `WillowGame.WillowEquipAbleItem` (by `is_a`): return `Ok(Some(source))` without reading
-   `EquipmentLocation` (preserves current rule and matches native).
-4. Determine whether `source` implements native `WillowGame.IBodyPawn` by class ancestry (`WillowGame.WillowPawn` or
-   `WillowGame.WillowVehicleBase`), keeping `NotYet` (`NotRead`) if the ancestry ends at an unknown native stand-in
-   class. If neither ancestry matches: return `Ok(None)`.
-5. Resolve the `WillowPawn` through `GetAWillowPawn()`:
-   - On a `WillowPawn` subclass: the target pawn is `source`.
-   - On a `WillowVehicleBase` subclass: read `Driver` on the vehicle (refusing with `NotYet` (`NotRead`) if the vehicle
-     is unloaded/slotless or if `Driver` is an unloaded handle; `BadData` if `Driver` is missing or not an object
-     reference). Follow `Driver` through `GetAWillowPawn()` with a cycle guard (for example a small step bound such as
-     16 hops, returning `BadData` on a driver cycle). If `Driver` is `None` or lacks `IBodyPawn`, return `Ok(None)`.
-6. Read `EquipmentLocation` (byte, else `BadData`). If `location >= 4` (`EQUIPLOC_None`, `EQUIPLOC_MAX`, or above),
-   return `AttrError::BadData` rather than indexing past the four-slot array (AGENTS.md rule 5).
-7. Read `EquippedItems[location]` on the resolved `WillowPawn` (verify `EquippedItems` is declared as a four-element
-   object array, else `BadData`; refuse if the resolved pawn is unloaded/slotless) and return `Ok(item)`.
+- Return `None` when `source` is `None`. Otherwise ensure the resolver is loaded (honoring `load_free`).
+- When `source` is a `WillowGame.WillowEquipAbleItem` subclass, return `source` immediately without reading
+  `EquipmentLocation` (matching native).
+- Check native `WillowGame.IBodyPawn` support by class ancestry (`WillowGame.WillowPawn` or
+  `WillowGame.WillowVehicleBase`), keeping `NotYet` (`NotRead`) if ancestry ends at an unknown native stand-in class,
+  and returning `None` if neither ancestry matches.
+- Resolve the target `WillowPawn` via `GetAWillowPawn()`: a `WillowPawn` subclass yields `source`, while a
+  `WillowVehicleBase` subclass reads `Driver` (refusing with `NotYet` (`NotRead`) if the vehicle is unloaded/slotless
+  or if `Driver` is an unloaded handle, and `BadData` if `Driver` is missing or non-object) and follows `Driver`
+  through `GetAWillowPawn()` with a cycle guard (for example 16 hops, returning `BadData` on a driver cycle), returning
+  `None` if `Driver` is `None` or lacks `IBodyPawn`.
+- Read `EquipmentLocation` (byte, else `BadData`), returning `AttrError::BadData` when `location >= 4` (`EQUIPLOC_None`,
+  `EQUIPLOC_MAX`, or above) rather than indexing past the four-slot array (AGENTS.md rule 5).
+- Read `EquippedItems[location]` on the resolved `WillowPawn` (validating that `EquippedItems` is declared as a
+  four-element object array, else `BadData`, and refusing if the resolved pawn is unloaded/slotless) and return the
+  item reference.
 
 `ParityMode::Reference` stays unchanged (`EngineQuery::EquippedInventory`).
 
@@ -130,15 +126,13 @@ Write-free after any existing resolver load (no new loads on the source, driver,
 (`EAttributeSlotEffectProperty`: `0` `ATTRSLOTEFFECTPROP_Grade`, `1` `ATTRSLOTEFFECTPROP_ComputedModifierValue`, `2`
 `ATTRSLOTEFFECTPROP_MAX`) and `SlotName` (name).
 
-- **`GetValue(context, previous)`** (ignores `previous`):
-  1. Cast `context` to native `Engine.IAttributeSlotEffectProvider`. If `context` is `None` or lacks a native
-     `IAttributeSlotEffectProvider` table, return `0.0`.
-  2. If `SlotName` is `NAME_None` (zero index and zero number), return `0.0`.
-  3. If `SlotProperty` is `0` (`ATTRSLOTEFFECTPROP_Grade`), call `IAttributeSlotEffectProvider.GetAttributeSlotGrade`
-     with `SlotName` and convert the returned signed integer to single-precision float.
-  4. If `SlotProperty` is `1` (`ATTRSLOTEFFECTPROP_ComputedModifierValue`), call
-     `IAttributeSlotEffectProvider.GetAttributeSlotModifierValue` with `SlotName` and return the single-precision float.
-  5. For any other `SlotProperty` value (including `2` `ATTRSLOTEFFECTPROP_MAX` or higher), return `0.0`.
+- **`GetValue(context, previous)`** (ignores `previous`): casts `context` to native `Engine.IAttributeSlotEffectProvider`,
+  returning `0.0` if `context` is `None`, lacks a native `IAttributeSlotEffectProvider` table, or `SlotName` is
+  `NAME_None` (zero index and zero number). When `SlotProperty` is `0` (`ATTRSLOTEFFECTPROP_Grade`), it calls
+  `IAttributeSlotEffectProvider.GetAttributeSlotGrade(SlotName)` and converts the signed integer to single-precision
+  float; when `SlotProperty` is `1` (`ATTRSLOTEFFECTPROP_ComputedModifierValue`), it returns
+  `IAttributeSlotEffectProvider.GetAttributeSlotModifierValue(SlotName)`; any other `SlotProperty` value (`>= 2`,
+  including `ATTRSLOTEFFECTPROP_MAX`) returns `0.0`.
 - **`GetBaseValue`**: forwards to `GetValue`.
 - **`AddModifier`, `RemoveModifier`, `SetBaseValue`**: all point to the shared refuse-false stub (return `false`, write
   nothing).
@@ -156,25 +150,16 @@ two interface methods:
 - **`GetAttributeSlotModifierValue(SlotName)`**: calls `GetAttributeSlotIndex(SlotName)`. If the index lies in `0..19`,
   returns `AttributeSlots[index].ComputedModifierValue` (single-precision float); otherwise returns `0.0`.
 
-**Exact slot selection in `WillowInventory.GetAttributeSlotIndex(SlotName)`:**
-
-1. Obtain the inventory's definition through virtual `GetInventoryDefinition()`:
-   - `WillowWeapon` (and `WillowVehicleWeapon`, `WillowTurretWeapon`, script-only `WillowBuzzAxeWeapon`): returns
-     `DefinitionData.WeaponTypeDefinition` (`UNVERIFIED` fitted layout match).
-   - `WillowItem` (and `WillowEquipAbleItem`, `WillowShield`, `WillowGrenadeMod`, `WillowClassMod`, `WillowArtifact`,
-     `WillowMissionItem`, `WillowUsableItem`, `WillowUsableCustomizationItem`): returns `DefinitionData.ItemDefinition`
-     (`UNVERIFIED` fitted layout match).
-   - Base `Engine.WillowInventory` and `Engine.Weapon`: logs a pure-virtual error naming
-     `AWillowInventory::GetInventoryDefinition` and returns `None`.
-2. Determine the search limit `max_slots`:
-   - If the definition is `None`, `max_slots = 0` (no slot can match; returns `-1`).
-   - Otherwise read `AttributeSlotMaxActivated` (signed integer) from that definition: if it lies in `1..=19`,
-     `max_slots` is that value; otherwise (`<= 0` or `> 19`), `max_slots = 19` (confirming
-     `NATIVE_INIT_ATTRIBUTE_SLOTS.md`).
-3. If `SlotName` is `NAME_None` or `max_slots <= 0`, return `-1`.
-4. Scan `AttributeSlots[0 .. max_slots]` in ascending index order. Return the **first** index whose `SlotName` equals
-   the requested `SlotName` (exact name equality, number suffix included) **and** whose `bActivated` bool is true.
-5. If no slot matches, return `-1`.
+**Exact slot selection in `WillowInventory.GetAttributeSlotIndex(SlotName)`:** Obtains the inventory's definition via
+virtual `GetInventoryDefinition()` (`DefinitionData.WeaponTypeDefinition` on `WillowWeapon` and its subclasses,
+`DefinitionData.ItemDefinition` on `WillowItem` and its subclasses — both `UNVERIFIED` fitted layout matches — and a
+pure-virtual log returning `None` on base `Engine.WillowInventory` and `Engine.Weapon`). When the definition is `None`,
+the search limit `max_slots` is `0` (immediately returning `-1`); otherwise `max_slots` is
+`definition.AttributeSlotMaxActivated` when in `1..=19`, or `19` for any value `<= 0` or `> 19` (confirming
+`NATIVE_INIT_ATTRIBUTE_SLOTS.md`). If `SlotName` is `NAME_None` or `max_slots <= 0`, it returns `-1`; otherwise it
+scans `AttributeSlots[0 .. max_slots]` in ascending index order and returns the **first** index whose `SlotName` equals
+the target (exact name equality including number suffix) **and** whose `bActivated` flag is true, or `-1` if none
+matches.
 
 **What the resolver does not do:** it does not recompute `ComputedModifierValue` (it reads the stored field populated
 earlier by `InitializeAttributeSlots` or replication, `NATIVE_INIT_ATTRIBUTE_SLOTS.md` section 5), and it does not
@@ -182,34 +167,27 @@ filter by `bExternalSlot`, `bRunEffectsAsSkill`, or `ConstraintAttribute`.
 
 ### 3.3 Proposed `ParityMode::Off` contract (`attribute_slot_effect.rs`)
 
-Write-free and load-free on the context/definition (resolver fields read via existing `required` check; `base_value`
-forwards to `value`; `storage` returns `Ok(None)`):
+Write-free and load-free on the context and definition (resolver fields read via existing `required` check; `base_value`
+forwards to `value`; `storage` returns `None`; residency is checked only as each object is dereferenced):
 
-1. Read `SlotName` (name) and `SlotProperty` (byte), else `BadData`.
-2. **Enum-range handling (approved Hub ruling R1, decision `2026-12-04-38`, Off only):** match native and return
-   `Ok(0.0)` for `SlotProperty >= 2` (mirroring `targetable.rs`'s `ValueToResolve != 0 -> 0.0`), while keeping strict
-   property-type and `array_dim == 1` checks (`BadData`) for corrupt declarations. (When `SlotName` is `NAME_None`,
-   return `Ok(0.0)`.)
-3. Check whether `context` is an `Engine.WillowInventory` subclass (refusing with `NotYet` (`NotRead`) if the class
-   chain cannot be walked to `Core.Object` or hits an unknown native stand-in). If not a `WillowInventory`, return
-   `Ok(0.0)`.
-4. Verify `context` is resident (not an unloaded/failed store handle or slotless stand-in); otherwise refuse with
-   `NotYet` (`NotRead`).
-5. Resolve the inventory definition by class ancestry:
-   - `WillowGame.WillowWeapon` subclass: read `DefinitionData.WeaponTypeDefinition` (else `BadData`).
-   - `WillowGame.WillowItem` subclass: read `DefinitionData.ItemDefinition` (else `BadData`).
-   - Bare `Engine.WillowInventory` or `Engine.Weapon`: return `Ok(0.0)` (matching native's `None` definition fallback;
-     or `BadData` if preferred — recommend `Ok(0.0)`).
-   - Any other unexpected subclass: `NotYet` (`NotRead`).
-6. If the definition is `None`, return `Ok(0.0)`. If the definition is an unloaded/failed store handle or slotless
-   stand-in, refuse with `NotYet` (`NotRead`) (do not lazy-load inside a read-only value resolver).
-7. Read `AttributeSlotMaxActivated` (int, else `BadData`) on the definition; compute `max_slots` as `raw` if `1..=19`,
-   else `19`.
-8. Scan `AttributeSlots[0 .. max_slots]` (fixed array of 19 `AttributeSlotData` structs, else `BadData`) in order for
-   the first slot with `SlotName == target` and `bActivated == true`.
-9. If no slot matches, return `Ok(0.0)`. Otherwise:
-   - `SlotProperty == 0`: return `Ok(slot.EffectGrade as f32)`.
-   - `SlotProperty == 1`: return `Ok(slot.ComputedModifierValue)`.
+- Read `SlotName` (name) and `SlotProperty` (byte), else `BadData`. Under approved Hub ruling R1 (decision
+  `2026-12-04-38`, Off only), return `0.0` for `SlotProperty >= 2` (mirroring `targetable.rs`'s `ValueToResolve != 0 ->
+  0.0`) while keeping strict property-type and `array_dim == 1` checks (`BadData`) for corrupt declarations; also
+  return `0.0` when `SlotName` is `NAME_None`.
+- Check whether `context` is an `Engine.WillowInventory` subclass (refusing with `NotYet` (`NotRead`) if the class
+  chain cannot be walked to `Core.Object` or hits an unknown native stand-in), returning `0.0` if not a
+  `WillowInventory`. Verify `context` is resident (otherwise refuse with `NotYet` (`NotRead`)).
+- Resolve the inventory definition by class ancestry: `WillowGame.WillowWeapon` subclasses read
+  `DefinitionData.WeaponTypeDefinition` (else `BadData`), `WillowGame.WillowItem` subclasses read
+  `DefinitionData.ItemDefinition` (else `BadData`), bare `Engine.WillowInventory` or `Engine.Weapon` return `0.0`
+  (matching native's `None` definition fallback), and any unexpected subclass refuses with `NotYet` (`NotRead`).
+- Return `0.0` when the definition is `None`; refuse with `NotYet` (`NotRead`) if the definition is an unloaded/failed
+  store handle or slotless stand-in (no lazy loading inside a read-only value resolver).
+- Read `AttributeSlotMaxActivated` (int, else `BadData`) on the definition, deriving `max_slots` as the raw value when
+  in `1..=19` else `19`, then scan `AttributeSlots[0 .. max_slots]` (fixed array of 19 `AttributeSlotData` structs,
+  else `BadData`) in ascending order for the first activated slot matching `SlotName`. Return `0.0` if none matches;
+  otherwise return `EffectGrade` converted to single-precision float when `SlotProperty == 0` or
+  `ComputedModifierValue` when `SlotProperty == 1`.
 
 `ParityMode::Reference` stays unchanged (or can keep its `NotRead` until explicitly widened; note C++ had no slot-effect
 value resolver).
@@ -221,10 +199,9 @@ value resolver).
 `WillowGame.ResourcePoolStateAttributeValueResolver` declares `PoolState` (`Engine.ResourcePool.EResourcePoolState`:
 `0` `RPS_Depleted`, `1` `RPS_Filled`, `2` `RPS_Regenerating`, `3` `RPS_MAX`).
 
-- **`GetValue(context, previous)`** (ignores `previous`):
-  1. Cast `context` to `Engine.ResourcePool` (class ancestry check). If `context` is `None` or not a `ResourcePool`
-     subclass, return `0.0`.
-  2. Call `ResourcePool.IsResourcePoolInState(PoolState)`. Return `1.0` if non-zero, else `0.0`.
+- **`GetValue(context, previous)`** (ignores `previous`): casts `context` to `Engine.ResourcePool` by class ancestry
+  (returning `0.0` when `context` is `None` or not a `ResourcePool` subclass), then calls
+  `ResourcePool.IsResourcePoolInState(PoolState)` and returns `1.0` if non-zero, else `0.0`.
 - **`GetBaseValue`**: forwards to `GetValue`.
 - **`AddModifier`, `RemoveModifier`, `SetBaseValue`**: all point to the shared refuse-false stub (return `false`, write
   nothing).
@@ -258,29 +235,22 @@ Notice the subtle asymmetry between `RPS_Depleted` and `RPS_Filled`:
 
 ### 4.2 Proposed `ParityMode::Off` contract (`resource_pool_state.rs`)
 
-Write-free and load-free on context/definitions (`base_value` forwards to `value`; `storage` returns `Ok(None)`):
+Write-free and load-free on context and definitions (`base_value` forwards to `value`; `storage` returns `None`;
+residency is checked only as each object is dereferenced):
 
-1. Read `PoolState` (byte, else `BadData`).
-2. **Enum-range handling (approved Hub ruling R1, decision `2026-12-04-38`, Off only):** match native and return
-   `Ok(0.0)` for `PoolState >= 3` (`RPS_MAX` or above), while keeping strict property-type and `array_dim == 1` checks
-   (`BadData`) for corrupt declarations.
-3. Check whether `context` is an `Engine.ResourcePool` subclass (refusing with `NotYet` (`NotRead`) if the class chain
-   stops at an unknown stand-in). If not a `ResourcePool`, return `Ok(0.0)`.
-4. Verify `context` is resident; otherwise refuse with `NotYet` (`NotRead`).
-5. Read `MaxValue`, `MinValue`, `CurrentValue` (floats) and `IsRegenerating` (int), else `BadData`.
-6. Resolve `bIntegerOnlyUpdates` for `effective_max`:
-   - Read `Definition` (object, else `BadData`). If `Definition` is `None`, native would dereference null — refuse with
-     `AttrError::BadData` (missing `ResourcePool.Definition`). If `Definition` is unloaded/failed/slotless, refuse with
-     `NotYet` (`NotRead`).
-   - Read `Definition.Resource` (object, else `BadData`). If `None`, return `AttrError::BadData` (missing
-     `ResourcePoolDefinition.Resource`). If unloaded/failed/slotless, refuse with `NotYet` (`NotRead`).
-   - Read `Resource.bIntegerOnlyUpdates` (bool, else `BadData`).
-   - *(Note: reading `Definition` and `Resource` unconditionally for states `0`, `1`, and `2` matches native's execution
-     order, where the dereference happens before the state switch. If the hub prefers skipping `Definition`/`Resource`
-     reads for `RPS_Depleted` and `RPS_Regenerating` so synthetic pools without definitions can test those states, that
-     can be decided as an Off-only ergonomic choice — document clearly if taken.)*
-7. Evaluate the table above (`0` -> `RPS_Depleted`, `1` -> `RPS_Filled`, `2` -> `RPS_Regenerating`), returning `1.0` for
-   true and `0.0` for false.
+- Read `PoolState` (byte, else `BadData`). Under approved Hub ruling R1 (decision `2026-12-04-38`, Off only), return
+  `0.0` for `PoolState >= 3` (`RPS_MAX` or above) while keeping strict property-type and `array_dim == 1` checks
+  (`BadData`) for corrupt declarations.
+- Check whether `context` is an `Engine.ResourcePool` subclass (refusing with `NotYet` (`NotRead`) if the class chain
+  stops at an unknown stand-in), returning `0.0` if not a `ResourcePool`. Verify `context` is resident (otherwise
+  refuse with `NotYet` (`NotRead`)) and read `MaxValue`, `MinValue`, `CurrentValue` (floats) and `IsRegenerating`
+  (int), else `BadData`.
+- Resolve `bIntegerOnlyUpdates` for `effective_max` before state branching (matching native's dereference order): read
+  `Definition` (object, else `BadData`; `None` -> `AttrError::BadData` because native dereferences null; unloaded/failed/slotless
+  -> `NotYet` (`NotRead`)), then read `Definition.Resource` (object, else `BadData`; `None` -> `AttrError::BadData`;
+  unloaded/failed/slotless -> `NotYet` (`NotRead`)), then read `Resource.bIntegerOnlyUpdates` (bool, else `BadData`).
+- Evaluate the table above (`0` -> `RPS_Depleted`, `1` -> `RPS_Filled`, `2` -> `RPS_Regenerating`), returning `1.0` for
+  true and `0.0` for false.
 
 `ParityMode::Reference` keeps its existing `NotRead` (C++ has no `ResourcePoolStateAttributeValueResolver`).
 
@@ -295,7 +265,7 @@ the remaining balance classes. All three are now completely read across every co
 - `TargetableAttributeValueResolver.ETargetableValue` has only two entries: `0` (`TARGETABLE_IsChampion`) and `1`
   (`TARGETABLE_MAX`). No other condition attribute exists on this resolver class; any byte other than `0` returns `0.0`.
 - `AddModifier`, `RemoveModifier`, and `SetBaseValue` all point to the shared refuse-false stub (return `false`, write
-  nothing). In `ParityMode::Off`, `storage()` should return `Ok(None)` instead of `NotYet` (`NotRead`).
+  nothing). In `ParityMode::Off`, `storage()` returns `None` instead of `NotYet` (`NotRead`).
   `ParityMode::Reference` keeps `NotYet` (`NotPorted`) because the C++ stand-in has no write.
 
 ### 5.2 Complete `ITargetable.IsChampion` table (every native `ITargetable` class)
@@ -339,10 +309,10 @@ Keep the existing write-free, load-free preflight of `NATIVE_TARGETABLE_RESOLVER
    - `WillowGame.AIPawnBalanceDefinition` or `WillowGame.VehicleBalanceDefinition`: read its `Champion` bool (else
      `BadData`).
    - `WillowGame.InteractiveObjectBalanceDefinition`: `false`.
-   - `Engine.BaseBalanceDefinition` and the inventory/item/weapon/class-mod balance subclasses: return `Ok(false)` in
-     Off (approved Hub ruling R2, decision `2026-12-04-38`; the native pure-virtual body is now read on all 6 classes
-     and returns `false`).
-3. **`storage()` in Off:** return `Ok(None)` (refusing add/remove/set-base as `false`, matching native's shared false
+   - `Engine.BaseBalanceDefinition` and the inventory/item/weapon/class-mod balance subclasses: return `false` in Off
+     (approved Hub ruling R2, decision `2026-12-04-38`; the native pure-virtual body is now read on all 6 classes and
+     returns `false`).
+3. **`storage()` in Off:** return `None` (refusing add/remove/set-base as `false`, matching native's shared false
    stub). `Reference` stays unchanged (`NotYet` (`NotPorted`)).
 
 ## 6. Gap 5: `NounAttributeValueResolver` open step 3 (`noun.rs`)
@@ -352,9 +322,10 @@ Keep the existing write-free, load-free preflight of `NATIVE_TARGETABLE_RESOLVER
 
 ### 6.1 Complete `INounAttributeProvider` table (every cooked class)
 
-Across all nine cooked script packages, only four base classes carry `VfTable_IINounAttributeProvider` and declare
-`NounState`: `WillowGame.WillowPawn`, `WillowGame.WillowPlayerReplicationInfo`, `GearboxFramework.GearboxMind`, and
-`WillowGame.WillowWeapon`. Every native subclass in all four hierarchies has now been checked:
+Across all nine cooked script packages, only four base classes carry the native `INounAttributeProvider` interface
+table and declare `NounState`: `WillowGame.WillowPawn`, `WillowGame.WillowPlayerReplicationInfo`,
+`GearboxFramework.GearboxMind`, and `WillowGame.WillowWeapon`. Every native subclass in all four hierarchies has now
+been checked:
 
 | Base hierarchy | All cooked subclasses checked | `NounState` handed over | `ReplicatedNouns` handed over | Count / capacity | Replicated-copy-changed callback |
 |---|---|---|---|---|---|
@@ -394,17 +365,14 @@ non-replicated vs replicated storage) and `ReplicationStrategy == 1` (to set `bO
 ### 7.1 Superclass property lookup and caching
 
 Both `Engine.ObjectPropertyAttributeValueResolver` and its subclass
-`Engine.ReadOnlyObjectPropertyAttributeValueResolver` resolve `PropertyName` on `context` through the same lookup:
-
-1. If `context` is `None`, reads return `0.0` and writes return `false`.
-2. If `CachedProperty` is non-null and `context`'s class derives from `CachedProperty`'s owning class (walking the
-   superclass chain), reuse `CachedProperty`.
-3. Otherwise call `FindProperty(context->Class, PropertyName)` and store the result in `CachedProperty` (even when
-   null).
-4. **Superclass walk proven:** `FindProperty` initializes the engine's property field iterator with superclass inclusion
-   enabled (`bIncludeSuper = true`), walking `context`'s own class property list first and then ascending through each
-   superclass in inheritance order, returning the first property matching `PropertyName` (index and number). This closes
-   `NATIVE_ATTRIBUTES.md` Open item 1 and `object_property.rs`'s real-game question 12 (`UNVERIFIED` in game).
+`Engine.ReadOnlyObjectPropertyAttributeValueResolver` resolve `PropertyName` on `context` through the same lookup: when
+`context` is `None`, reads return `0.0` and writes return `false`; otherwise, if `CachedProperty` is already populated
+and `context`'s class derives from `CachedProperty`'s owning class along the superclass chain, `CachedProperty` is
+reused, else `FindProperty` runs over `context`'s class and stores the result (even if null) into `CachedProperty`.
+**Superclass walk proven:** `FindProperty` walks `context`'s own class property list first and then ascends through
+each superclass in inheritance order (`bIncludeSuper = true`), returning the first property matching `PropertyName`
+(index and number). This settles `NATIVE_ATTRIBUTES.md` Open item 1 and `object_property.rs`'s real-game question 12
+(`UNVERIFIED` in game).
 
 ### 7.2 Missing property (`CachedProperty == None`)
 
@@ -413,19 +381,20 @@ When `PropertyName` is not declared anywhere on `context`'s class chain (includi
 - `GetBaseValue`: returns **`0.0`**.
 - `AddModifier`, `RemoveModifier`, `SetBaseValue`: each returns **`false`** (writes nothing).
 
-No error or crash occurs. This closes the `NotYet` (`NotRead`) guard in `object_property.rs` for missing properties.
+No error or crash occurs. This supplies the clean-room rule for the `NotYet` (`NotRead`) guard in `object_property.rs`
+for missing properties.
 
 ### 7.3 Plain (non-attribute) property fallback: `ObjectProperty` vs `ReadOnlyObjectProperty`
 
 Both resolvers share one property-reading helper that takes a boolean `bAllowNonAttribute`:
 
 - **`Engine.ObjectPropertyAttributeValueResolver`** calls the helper with **`bAllowNonAttribute = false`**:
-  - **Plain (non-attribute) property** (neither the stack-attribute flag bit 31 nor the plain-attribute flag bit 30 is
-    set):
+  - **Plain (non-attribute) property** (carrying neither the stack-attribute property flag nor the plain-attribute
+    property flag):
     - `GetValue`: returns **`0.0`**.
     - `GetBaseValue`: returns **`0.0`**.
     - `AddModifier`, `RemoveModifier`, `SetBaseValue`: each returns **`false`** (writes nothing).
-  - **Attribute property** (stack bit 31 or plain bit 30 set):
+  - **Attribute property** (carrying either the stack-attribute or plain-attribute property flag):
     - Only `FloatProperty` (`FloatAttributeProperty`), `IntProperty` (`IntAttributeProperty`), and `ByteProperty`
       (`ByteAttributeProperty`) are numeric. Ints convert as signed integer to float; bytes convert as unsigned byte to
       float. Any other property kind returns `0.0` on read.
@@ -434,9 +403,10 @@ Both resolvers share one property-reading helper that takes a boolean `bAllowNon
       (plain), recomputes the stack attribute when stacked, marks the property changed, and notifies unless
       `bSuppressNotify`.
     - **Plain-attribute `AddModifier` companion recompute (side finding):** when `AddModifier` modifies a plain
-      attribute (bit 30 only, such as a `...BaseValue` companion) in place, native also checks whether that property has
-      a paired stack attribute; if so, and that paired stack attribute has a modifier stack, it immediately recomputes
-      the paired stack attribute from the updated base and stack and notifies on the paired stack attribute.
+      attribute (plain-attribute flag only, such as a `...BaseValue` companion) in place, native also checks whether
+      that property has a paired stack attribute; if so, and that paired stack attribute has a modifier stack, it
+      immediately recomputes the paired stack attribute from the updated base and stack and notifies on the paired stack
+      attribute.
     - Fixed-size arrays (`ArrayDim > 1`): native reads or writes element 0 of the fixed-size array.
 - **`Engine.ReadOnlyObjectPropertyAttributeValueResolver`** calls the same helper with **`bAllowNonAttribute = true`**:
   - **Plain (non-attribute) property**: reads **`FloatProperty`** (as float), **`IntProperty`** (signed int to float),
@@ -449,9 +419,9 @@ Both resolvers share one property-reading helper that takes a boolean `bAllowNon
 ### 7.4 Proposed `ParityMode::Off` contract (`object_property.rs`)
 
 1. **`ObjectPropertyAttributeValueResolver`:**
-   - Replace the missing-property `NotYet` (`NotRead`) with `Target::Neither` (`value` -> `Ok(0.0)`, `base_value` ->
-     `Ok(0.0)`, `storage` -> `Ok(None)`), matching native. Keep the `NotYet` (`NotRead`) guard only if the class
-     ancestry ends at an unknown native stand-in class where a superclass property could not be ruled out.
+   - Replace the missing-property `NotYet` (`NotRead`) with `Target::Neither` (`value` -> `0.0`, `base_value` -> `0.0`,
+     `storage` -> `None`), matching native. Keep the `NotYet` (`NotRead`) guard only if the class ancestry ends at an
+     unknown native stand-in class where a superclass property could not be ruled out.
    - Keep `Target::Neither` (`0.0` / `0.0` / `None`) for any plain (non-attribute) property: confirmed by native.
    - Keep full superclass walk (`space.classes.prop(class, property)`): confirmed by native.
    - Do not mutate `CachedProperty` on the resolver in `ow-attr` (keeps reads write-free; observationally identical for
@@ -461,30 +431,31 @@ Both resolvers share one property-reading helper that takes a boolean `bAllowNon
 2. **`ReadOnlyObjectPropertyAttributeValueResolver`** (optional follow-up registration in `value_resolvers/mod.rs`, used
    by `D_Attributes.Weapon.WeaponBodyVariation` in `Startup.upk`):
    - Same superclass property lookup; missing property -> `0.0`; any `Float`/`FloatAttribute`, `Int`/`IntAttribute`, or
-     `Byte`/`ByteAttribute` (attribute flags not required) -> its numeric value as `f32`; any other property kind ->
-     `0.0`; `base_value` forwards to `value`; `storage` returns `Ok(None)`.
+     `Byte`/`ByteAttribute` (attribute flags not required) -> its numeric value as single-precision float; any other
+     property kind -> `0.0`; `base_value` forwards to `value`; `storage` returns `None`.
 
 ## 8. Synthetic test oracle checklist (for the implementing lane)
 
 All fixtures use invented values built with `package()` / `tag()` (AGENTS.md rule 9):
 
 1. **`EquippedInventoryAttributeContextResolver` (`inventory.rs`):**
-   - `WillowEquipAbleItem` source -> returns itself at any `EquipmentLocation` (even `>= 4`? verify order).
+   - `WillowEquipAbleItem` source -> returns itself at any `EquipmentLocation` (including `>= 4`, because
+     `WillowEquipAbleItem` short-circuits before `EquipmentLocation` is read).
    - `WillowPlayerPawn` and `WillowAIPawn` sources with populated `EquippedItems[0..4]` -> returns the matching slot
      for `0..=3`, `None` for an empty slot, `BadData` for `EquipmentLocation >= 4`.
    - `WillowVehicle` / `WillowWeaponPawn` source with a `WillowPlayerPawn` `Driver` -> forwards to
      `Driver.EquippedItems`.
    - Vehicle with `Driver = None`, or non-`IBodyPawn` source (`WillowWeapon`, `WillowPlayerController`, `WillowMind`) ->
-     `Ok(None)`.
+     `None`.
    - Vehicle driver cycle -> `BadData` (no infinite loop); unloaded vehicle/driver/pawn -> `NotRead` without loading.
 2. **`AttributeSlotEffectAttributeValueResolver` (`attribute_slot_effect.rs`):**
    - `WillowWeapon` (`DefinitionData.WeaponTypeDefinition`) and `WillowItem` / `WillowClassMod`
      (`DefinitionData.ItemDefinition`) with `AttributeSlotMaxActivated` in `1..=19`, `0`, and `25` (fallback `19`).
    - First activated slot matching `SlotName` wins; inactive matching slot skipped; slot at index `>= max_slots`
      ignored; `SlotName == NAME_None` -> `0.0`; `Definition == None` -> `0.0`.
-   - `SlotProperty == 0` returns `EffectGrade as f32` (including negative grade); `SlotProperty == 1` returns
-     `ComputedModifierValue`; `SlotProperty >= 2` matches Hub ruling R1; non-`WillowInventory` context -> `0.0`;
-     `base_value == value`; writes return `false` (`storage() == Ok(None)`).
+   - `SlotProperty == 0` returns `EffectGrade` converted to single-precision float (including negative grade);
+     `SlotProperty == 1` returns `ComputedModifierValue`; `SlotProperty >= 2` matches Hub ruling R1;
+     non-`WillowInventory` context -> `0.0`; `base_value == value`; writes return `false` (`storage()` returns `None`).
    - Unloaded context or unloaded definition -> `NotRead`, zero loads/writes.
 3. **`ResourcePoolStateAttributeValueResolver` (`resource_pool_state.rs`):**
    - `RPS_Depleted (0)`: `CurrentValue = MinValue` with `MinValue < MaxValue` -> `1.0`; within `0.00009` -> `1.0`;
@@ -503,7 +474,7 @@ All fixtures use invented values built with `package()` / `tag()` (AGENTS.md rul
      `GearboxPawn` -> `0.0` (no `IS_CHAMPION` `NotRead`).
    - `WillowAICranePawn` and `DeployableTurretActor` with `AIPawnBalanceDefinition` -> reads `Champion`.
    - `InteractiveObjectBalanceDefinition` -> `0.0`; base/inventory balance classes per Hub ruling R2.
-   - `storage()` in Off returns `Ok(None)` (add/remove/set-base return `false`); Reference keeps `NotYet` (`NotPorted`).
+   - `storage()` in Off returns `None` (add/remove/set-base return `false`); Reference keeps `NotYet` (`NotPorted`).
 5. **`NounAttributeValueResolver` (`noun.rs`):**
    - `WillowMind` with `Role = 3` and strategy 0 -> reads/creates/writes `NounState`; with `Role != 3` -> `0.0` /
      `false`.
@@ -547,11 +518,11 @@ All fixtures use invented values built with `package()` / `tag()` (AGENTS.md rul
 
 - **UNVERIFIED in game:** every rule in this note rests on static Ghidra and cooked-package analysis and stays
   `UNVERIFIED` until confirmed in a maintainer-approved bl-sdk session.
-- **Hub ruling R1 (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):** match native (`Ok(0.0)`) in
-  Off for out-of-range enum bytes in `AttributeSlotEffect` (`SlotProperty >= 2`) and `ResourcePoolState`
-  (`PoolState >= 3`), keeping strict type and `array_dim == 1` checks (`BadData`) for corrupt declarations.
-- **Hub ruling R2 (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):** match native (`Ok(false)`) in
-  Off for `Engine.BaseBalanceDefinition` and the five inventory/item/weapon/class-mod balance classes in `targetable.rs`
+- **Hub ruling R1 (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):** match native (`0.0`) in Off
+  for out-of-range enum bytes in `AttributeSlotEffect` (`SlotProperty >= 2`) and `ResourcePoolState` (`PoolState >= 3`),
+  keeping strict type and `array_dim == 1` checks (`BadData`) for corrupt declarations.
+- **Hub ruling R2 (approved 2026-12-04, Off only, `Reference` unchanged, `UNVERIFIED`):** match native (`false`) in Off
+  for `Engine.BaseBalanceDefinition` and the five inventory/item/weapon/class-mod balance classes in `targetable.rs`
   (the native pure-virtual body is now read, returning `false`).
 - **Open (out of scope for these six resolvers):**
   - What `WillowInventoryManager.ItemActors` uses for `BaseClass == None` (a class in `Engine`, never reached by
