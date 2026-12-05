@@ -823,3 +823,24 @@ fn combat_music_manager_rejects_static_array_properties_write_free() {
     }
     assert_eq!(x.marks(), before, "static-array refusal must be write-free");
 }
+
+/// Wave 3 Class E hardening (#878): overflowing `base_weight / scale` in `calculate_threat` refuses immediately with
+/// `VmError::Script` and zero writes.
+#[test]
+fn calculate_threat_rejects_scaled_division_overflow_write_free() {
+    let mut x = fx();
+    let globals = x.make("WillowGame.WillowGlobals");
+    let pop = x.make("GearboxFramework.PopulationMaster");
+    x.set(pop, "MaxActorCost", Value::Int(50)); // clamps to 0.75
+    x.set(globals, "ThePopulationMaster", Value::Object(Some(pop)));
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+    let params = x.make("WillowGame.CombatMusicParameters");
+
+    let before = x.marks();
+    match calculate_threat(&x.vm, params, None, None, f32::MAX, "test") {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+        other => panic!("expected VmError::Script on scaled threat overflow, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "scaled overflow refusal must be write-free");
+}

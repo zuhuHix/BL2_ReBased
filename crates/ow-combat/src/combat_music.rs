@@ -717,6 +717,9 @@ pub fn calculate_threat(
             let raw_scale = (max_cost as f32) * 0.01_f32;
             let scale = raw_scale.clamp(0.75_f32, 1.0_f32);
             weight = base_weight / scale;
+            if !weight.is_finite() {
+                return Err(bad(what, format!("scaled threat weight is not finite ({weight})")));
+            }
         }
     }
     // 2. Player IBalancedActor candidate: WillowPlayerPawn, else Engine.Vehicle (GetAVehicle).
