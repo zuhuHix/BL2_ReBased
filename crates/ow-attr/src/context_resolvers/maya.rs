@@ -15,7 +15,7 @@ use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use super::{SECTION_5_UNREAD, is_a, native_stand_in, not_declared};
-use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
+use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx, ReadOnlyAttrWorld};
 use crate::registry::AttributeSystem;
 
 /// The record these Off rules follow.
@@ -426,15 +426,14 @@ fn declares_interface_read_only(
 /// 3. `WorldInfo.Game` cast to `WillowGameInfo` -> `SkillEffectManager` (else `None`).
 /// 4. Matches `AssociatedSkill.ObjectName` (or `AssociatedSkillPathName.PathComponentNames[5]` when `AssociatedSkill`
 ///    is `None`) in `SkillEffectManager.ActiveSkills` for `Controller`, regardless of `SkillState`.
-pub(crate) fn skill_off(
+pub(crate) fn skill_off_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
     resolver: ObjRef,
     source: Option<ObjRef>,
-    cx: &mut EvalCx<'_>,
 ) -> Result<Option<ObjRef>, AttrError> {
     const WHO: &str = "SkillAttributeContextResolver";
     let Some(s) = source else { return Ok(None) };
-    let parts = cx.world.parts();
-    let (space, defs) = (&*parts.space, parts.defs.as_deref());
     if !is_a(space, s, CONTROLLER)? {
         return Ok(Some(s));
     }
@@ -457,6 +456,15 @@ pub(crate) fn skill_off(
     active_skill_for_instigator_by_name(space, defs, manager, s, &target_name, WHO)
 }
 
+pub(crate) fn skill_off(
+    resolver: ObjRef,
+    source: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let parts = cx.world.parts();
+    skill_off_read_only(parts.space, parts.defs.as_deref(), resolver, source)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Section 3.2: WillowMindAttributeContextResolver (Off)
 // ---------------------------------------------------------------------------------------------------------------
@@ -466,16 +474,15 @@ pub(crate) fn skill_off(
 /// 2. Any `Engine.Pawn` -> casts `Pawn.Controller` to `WillowGame.WillowMind` (else `None`).
 /// 3. Any other `Engine.Actor` -> recurses on `Actor.Owner` (cycle- and depth-guarded).
 /// 4. Else (including `None`) -> `None`.
-pub(crate) fn willow_mind_off(
+pub(crate) fn willow_mind_off_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
     source: Option<ObjRef>,
-    cx: &mut EvalCx<'_>,
 ) -> Result<Option<ObjRef>, AttrError> {
     const WHO: &str = "WillowMindAttributeContextResolver";
     let Some(mut cur) = source else {
         return Ok(None);
     };
-    let parts = cx.world.parts();
-    let (space, defs) = (&*parts.space, parts.defs.as_deref());
     let mut visited = Vec::new();
     loop {
         if visited.contains(&cur) {
@@ -513,6 +520,14 @@ pub(crate) fn willow_mind_off(
     }
 }
 
+pub(crate) fn willow_mind_off(
+    source: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<Option<ObjRef>, AttrError> {
+    let parts = cx.world.parts();
+    willow_mind_off_read_only(parts.space, parts.defs.as_deref(), source)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Section 3.3: StatusEffectChanceModifierResolver (Off)
 // ---------------------------------------------------------------------------------------------------------------
@@ -546,6 +561,24 @@ pub(crate) fn status_effect_chance_off(
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn status_effect_chance_off_read_only(
+    source: Option<ObjRef>,
+    world: &dyn ReadOnlyAttrWorld,
+) -> Result<Option<ObjRef>, AttrError> {
+    const WHO: &str = "StatusEffectChanceModifierResolver";
+    let Some(s) = source else { return Ok(None) };
+    let (space, defs) = (world.space(), world.defs());
+    if is_a(space, s, STATUS_EFFECTS_COMPONENT)? {
+        return Ok(Some(s));
+    }
+    let implements = declares_interface_read_only(space, defs, s, STATUS_EFFECT_TARGET_INTERFACE, WHO)?;
+    if !implements {
+        return Ok(None);
+    }
+    require_resident(space, defs, s, WHO, "IStatusEffectTarget")?;
+    world.engine_query(EngineQuery::StatusEffectsComponent, s)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -615,6 +648,48 @@ impl ContextResolver for CurrentProficiencySkill {
         };
         let parts = cx.world.parts();
         let (space, defs) = (&*parts.space, parts.defs.as_deref());
+        let def_name = object_leaf_name(space, prof_def)?;
+        active_skill_for_instigator_by_name(space, defs, manager, s, &def_name, WHO)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        const WHO: &str = "CurrentProficiencySkillAttributeContextResolver";
+        let (space, defs) = (world.space(), world.defs());
+        if world.parity() == ParityMode::Reference {
+            let class = space
+                .heap
+                .get(resolver)
+                .ok()
+                .and_then(|o| space.classes.get_layout(o.class))
+                .map(|l| l.path().as_str().to_string())
+                .unwrap_or_default();
+            return Err(NotYet::not_read(format!("context resolver class {class}"), SECTION_5_UNREAD).into());
+        }
+        let Some(s) = source else { return Ok(None) };
+        if !is_a(space, s, WILLOW_PC)? {
+            return Ok(Some(s));
+        }
+        require_resident(space, defs, s, WHO, "WillowPlayerController")?;
+        let Some(world_info) = scalar_object(space, s, "WorldInfo", WHO)? else {
+            return Ok(Some(s));
+        };
+        let Some(tree) = scalar_object(space, s, "PlayerSkillTree", WHO)? else {
+            return Ok(Some(s));
+        };
+        let Some(manager) = skill_manager_from_world_info(space, defs, world_info, WHO)? else {
+            return Ok(None);
+        };
+        require_resident(space, defs, tree, WHO, "PlayerSkillTree")?;
+        let Some(prof_def) = world.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree)? else {
+            return Ok(None);
+        };
         let def_name = object_leaf_name(space, prof_def)?;
         active_skill_for_instigator_by_name(space, defs, manager, s, &def_name, WHO)
     }

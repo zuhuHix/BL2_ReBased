@@ -636,6 +636,9 @@ impl ContextResolver for WillowMind {
         source: Option<ObjRef>,
         world: &dyn ReadOnlyAttrWorld,
     ) -> Result<Option<ObjRef>, AttrError> {
+        if world.parity() == ow_core::ParityMode::Off {
+            return super::maya::willow_mind_off_read_only(world.space(), world.defs(), source);
+        }
         willow_mind_resolve_read_only(world.space(), world.defs(), source)
     }
 }

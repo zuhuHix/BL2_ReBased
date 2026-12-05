@@ -1525,6 +1525,7 @@ struct ReadOnlyQueryWorld<'a> {
     defs: Option<&'a DefStore>,
     query: &'a Weak<RefCell<WorldQuery>>,
     actors: Option<&'a Rc<RefCell<Actors>>>,
+    parity: ParityMode,
 }
 
 fn world_gri(
@@ -1557,6 +1558,10 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
 
     fn defs(&self) -> Option<&DefStore> {
         self.defs
+    }
+
+    fn parity(&self) -> ParityMode {
+        self.parity
     }
 
     fn globals(&self) -> Result<ObjRef, AttrError> {
@@ -1777,6 +1782,7 @@ fn query_provider_miss_boundary(
 /// execution; subclasses and any other resolver dispatch through `AttributeSystem::context_resolver` via the
 /// strictly read-only [`ReadOnlyAttrWorld`] interface.
 fn resolve_resource_owner(
+    parity: ParityMode,
     attrs: &AttributeSystem,
     query: &Weak<RefCell<WorldQuery>>,
     actors: Option<&Rc<RefCell<Actors>>>,
@@ -1844,6 +1850,7 @@ fn resolve_resource_owner(
         defs: defs_ro,
         query,
         actors,
+        parity,
     };
     let r = attrs.context_resolver(space, resolver)?;
     r.resolve_read_only(attrs, resolver, resource, Some(source), &adapter)
@@ -1925,6 +1932,7 @@ fn query_pool(
         "EngineQuery::ResourcePool(ResourceContextResolver)",
     )?;
     let Some(owner) = resolve_resource_owner(
+        parity,
         attrs,
         query,
         actors,

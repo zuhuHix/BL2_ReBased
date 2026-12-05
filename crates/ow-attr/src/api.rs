@@ -562,6 +562,9 @@ pub trait ReadOnlyAttrWorld {
     fn globals(&self) -> Result<ObjRef, AttrError>;
     fn game_info(&self) -> Result<Option<ObjRef>, AttrError>;
     fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError>;
+    fn parity(&self) -> ow_core::ParityMode {
+        ow_core::ParityMode::Reference
+    }
 }
 
 /// A context resolver class's `GetAttributeContext(Attribute, AttributeContextSource)` (NATIVE_ATTRIBUTES.md

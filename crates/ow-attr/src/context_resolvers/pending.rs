@@ -51,8 +51,11 @@ impl ContextResolver for StatusEffectChance {
         _resolver: ObjRef,
         _attr: ObjRef,
         source: Option<ObjRef>,
-        _world: &dyn ReadOnlyAttrWorld,
+        world: &dyn ReadOnlyAttrWorld,
     ) -> Result<Option<ObjRef>, AttrError> {
+        if world.parity() == ParityMode::Off {
+            return super::maya::status_effect_chance_off_read_only(source, world);
+        }
         status_effect_chance_resolve(source)
     }
 }
@@ -163,11 +166,14 @@ impl ContextResolver for Skill {
     fn resolve_read_only(
         &self,
         _sys: &AttributeSystem,
-        _resolver: ObjRef,
+        resolver: ObjRef,
         _attr: ObjRef,
         source: Option<ObjRef>,
-        _world: &dyn ReadOnlyAttrWorld,
+        world: &dyn ReadOnlyAttrWorld,
     ) -> Result<Option<ObjRef>, AttrError> {
+        if world.parity() == ParityMode::Off {
+            return super::maya::skill_off_read_only(world.space(), world.defs(), resolver, source);
+        }
         skill_resolve(source)
     }
 }

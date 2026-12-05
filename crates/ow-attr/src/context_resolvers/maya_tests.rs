@@ -644,3 +644,103 @@ fn current_proficiency_skill_off_covers_none_passthrough_active_lookup_and_refer
         }
     }
 }
+
+#[test]
+fn resolve_read_only_matches_off_and_reference_for_all_four_maya_resolvers() {
+    use crate::api::ReadOnlyAttrWorld;
+
+    struct RoView<'a> {
+        w: &'a World,
+        parity: ParityMode,
+    }
+    impl ReadOnlyAttrWorld for RoView<'_> {
+        fn space(&self) -> &ow_object::heap::ObjectSpace {
+            &self.w.space
+        }
+        fn defs(&self) -> Option<&ow_defs::DefStore> {
+            self.w.defs.as_ref()
+        }
+        fn globals(&self) -> Result<ObjRef, AttrError> {
+            Err(AttrError::World("no globals".into()))
+        }
+        fn game_info(&self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
+            Ok(self.w.queries.iter().find(|((k, s), _)| *k == q && *s == source).map(|(_, v)| *v))
+        }
+        fn parity(&self) -> ParityMode {
+            self.parity
+        }
+    }
+
+    let mut m = maya_world();
+    let wi = m.w.obj(m.world_info_c, "WorldInfo_0");
+    let game = m.w.obj(m.willow_game_c, "WillowGameInfo_0");
+    let mgr = m.w.obj(m.manager_c, "SkillEffectManager_0");
+    m.w.link(wi, "Game", game);
+    m.w.link(game, "GlobalSkillManager", mgr);
+
+    let mind = m.w.obj(m.mind, "Mind_0");
+    let pawn = m.w.obj(m.pawn, "Pawn_0");
+    let weapon = m.w.obj(m.actor, "Weapon_0");
+    m.w.link(pawn, "Controller", mind);
+    m.w.link(weapon, "Owner", pawn);
+
+    let wpc = m.w.obj(m.wpc, "WPC_0");
+    let tree = m.w.obj(m.tree_c, "PlayerSkillTree_0");
+    m.w.link(wpc, "WorldInfo", wi);
+    m.w.link(wpc, "PlayerSkillTree", tree);
+    let skill_def = m.w.obj(m.skill_def_c, "Skill_Phaselock");
+    let skill = make_skill(&mut m, "Active_Phaselock", Some(skill_def), Some(wpc), 1);
+    m.w.set(mgr, "ActiveSkills", Value::array(vec![Value::Object(Some(skill))]));
+    m.w.queries
+        .push(((EngineQuery::CurrentProficiencySkillDefinition, tree), skill_def));
+
+    let status_comp_c = m.w.space.classes.define(STATUS_EFFECTS_COMPONENT, Some(m.object), vec![]).unwrap();
+    let comp = m.w.obj(status_comp_c, "StatusComp_0");
+    let attr = m.w.obj(m.object, "DummyAttr");
+
+    let mind_res_c = resolver_class(&mut m.w.space, m.object, WILLOW_MIND_RESOLVER, vec![]);
+    let skill_res_c = resolver_class(
+        &mut m.w.space,
+        m.object,
+        SKILL_RESOLVER,
+        vec![("AssociatedSkill", obj_kind(m.skill_def_c))],
+    );
+    let status_res_c = resolver_class(&mut m.w.space, m.object, STATUS_EFFECT_RESOLVER, vec![]);
+    let prof_res_c = resolver_class(&mut m.w.space, m.object, PROFICIENCY_RESOLVER, vec![]);
+    let r_mind = m.w.obj(mind_res_c, "MindRes");
+    let r_skill = m.w.obj(skill_res_c, "SkillRes");
+    m.w.link(r_skill, "AssociatedSkill", skill_def);
+    let r_status = m.w.obj(status_res_c, "StatusRes");
+    let r_prof = m.w.obj(prof_res_c, "ProfRes");
+
+    let off = RoView { w: &m.w, parity: ParityMode::Off };
+    let r_mind_impl = m.sys.context_resolver(&m.w.space, r_mind).unwrap();
+    let r_skill_impl = m.sys.context_resolver(&m.w.space, r_skill).unwrap();
+    let r_status_impl = m.sys.context_resolver(&m.w.space, r_status).unwrap();
+    let r_prof_impl = m.sys.context_resolver(&m.w.space, r_prof).unwrap();
+
+    // Off: all 4 resolvers match resolve() via resolve_read_only.
+    assert_eq!(r_mind_impl.resolve_read_only(&m.sys, r_mind, attr, Some(weapon), &off), Ok(Some(mind)));
+    assert_eq!(r_skill_impl.resolve_read_only(&m.sys, r_skill, attr, Some(wpc), &off), Ok(Some(skill)));
+    assert_eq!(r_status_impl.resolve_read_only(&m.sys, r_status, attr, Some(comp), &off), Ok(Some(comp)));
+    assert_eq!(r_prof_impl.resolve_read_only(&m.sys, r_prof, attr, Some(wpc), &off), Ok(Some(skill)));
+
+    // Reference: WillowMind uses C++ stand-in (None for Weapon->Pawn), Skill/Status/Prof return NotRead.
+    let ref_view = RoView { w: &m.w, parity: ParityMode::Reference };
+    assert_eq!(r_mind_impl.resolve_read_only(&m.sys, r_mind, attr, Some(weapon), &ref_view), Ok(None));
+    assert!(matches!(
+        r_skill_impl.resolve_read_only(&m.sys, r_skill, attr, Some(wpc), &ref_view),
+        Err(AttrError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        r_status_impl.resolve_read_only(&m.sys, r_status, attr, Some(comp), &ref_view),
+        Err(AttrError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        r_prof_impl.resolve_read_only(&m.sys, r_prof, attr, None, &ref_view),
+        Err(AttrError::NotYet(n)) if n.missing == Missing::NotRead && n.record == SECTION_5_UNREAD
+    ));
+}
