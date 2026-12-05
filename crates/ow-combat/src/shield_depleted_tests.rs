@@ -932,3 +932,82 @@ fn audit_regressions_base_dt_depletion_ai_cloak_none_body_foreign_deferred_array
     ));
     assert_eq!(x.marks(), before_smv);
 }
+
+#[test]
+fn pre_sol_residency_on_deref_primed_event_preflight_and_zero_shadows() {
+    let mut x = fx_in(ParityMode::Off);
+    x.vm.audit_native_shadows();
+    crate::go_down::register(&mut x.vm).unwrap();
+    assert!(x.vm.native_shadows().is_empty(), "shadows: {:?}", x.vm.native_shadows());
+
+    // 1. plan_shield_primed: non-WillowShield slotless stand-in in EquippedItems[0] exits cleanly as Ok(None) without
+    //    requiring residency; unbound ShieldPrimedStateChanged on a real WillowShield refuses NotPorted write-free!
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let (_, pool) = x.wire_pool(victim, "WillowGame.ShieldResourcePool", 50.0, 100.0);
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let ctrl = x.make("Engine.Controller");
+    x.set(ctrl, "Pawn", Value::Object(Some(victim)));
+    x.set(pool, "Definition", Value::Object(Some(pdef)));
+    x.set(pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+    let lazy_actor = x.lazy("Engine.Actor");
+    x.set_elem(victim, "EquippedItems", 0, Value::Object(Some(lazy_actor)));
+    assert!(plan_shield_primed(&x.vm, pool, 0.0).unwrap().is_none());
+
+    // Unbound native ShieldPrimedStateChanged on a WillowShield subclass refuses NotPorted BEFORE any write.
+    let sh_cls = x.vm.space.classes.by_path("WillowGame.WillowShield").unwrap();
+    let unbound_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.UnboundPrimedShield", Some(sh_cls), vec![])
+        .unwrap();
+    let fdecl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Test.UnboundPrimedShield.ShieldPrimedStateChanged").unwrap(),
+        "Test.UnboundPrimedShield.ShieldPrimedStateChanged",
+    );
+    let fid = x.vm.declare_function(fdecl).unwrap();
+    // Create a fresh VM where WillowShield doesn't already have ShieldPrimedStateChanged bound on the parent chain.
+    let mut vm2 = Vm::new(
+        x.vm.space.clone(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let fid2 = vm2
+        .declare_function(ow_vm::api::FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.UnboundPrimedShield.ShieldPrimedStateChanged").unwrap(),
+            "Test.UnboundPrimedShield.ShieldPrimedStateChanged",
+        ))
+        .unwrap();
+    vm2.declare_method(unbound_cls, crate::hit::pools::SHIELD_EVENT, None, fid2).unwrap();
+    let _ = fid;
+    let unb_shield = vm2.space.alloc(unbound_cls, "UnbShield", None, Origin::Runtime).unwrap();
+    let sdef_cls = vm2.space.classes.by_path("WillowGame.ShieldDefinition").unwrap();
+    let sdef = vm2.space.alloc(sdef_cls, "SDef", None, Origin::Runtime).unwrap();
+    let p_mech = vm2.space.prop(sdef_cls, "ShieldPrimeMechanism").unwrap();
+    vm2.space.write(sdef, PropAddr::scalar(p_mech), Value::Byte(3)).unwrap();
+    let p_sdef = vm2.space.prop(unbound_cls, "ShieldDef").unwrap();
+    vm2.space.write(unb_shield, PropAddr::scalar(p_sdef), Value::Object(Some(sdef))).unwrap();
+    let p_eq = vm2.space.prop(vm2.space.heap.get(victim).unwrap().class, "EquippedItems").unwrap();
+    vm2.space.write(victim, PropAddr::element(p_eq, 0), Value::Object(Some(unb_shield))).unwrap();
+    let writes_before = vm2.space.heap.committed_writes();
+    not_ported(plan_shield_primed(&vm2, pool, 0.0));
+    assert_eq!(vm2.space.heap.committed_writes(), writes_before);
+
+    // 2. plan_on_shield_depleted: non-WillowGameInfo slotless Game and uncloaked WillowPlayerPawn with slotless
+    //    BodyClass are not dereferenced and do not trigger spurious NotRead.
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let actors = x.vm.add_service(Actors::new(actor_cls)).unwrap();
+    let wi = x.make("Engine.WorldInfo");
+    actors.borrow_mut().place_world_info(wi).unwrap();
+    let lazy_game = x.lazy("Engine.Actor");
+    x.set(wi, "Game", Value::Object(Some(lazy_game)));
+    let lazy_body = x.lazy("WillowGame.BodyClassDefinition");
+    let uncloaked = x.make("WillowGame.WillowPlayerPawn");
+    x.set(uncloaked, "BodyClass", Value::Object(Some(lazy_body)));
+    x.set(uncloaked, "bCloaked", Value::Byte(0));
+    let (_, p2) = x.wire_pool(uncloaked, "Engine.ResourcePool", 10.0, 10.0);
+    let plan = plan_on_shield_depleted(&x.vm, uncloaked, None, 0, Some(p2)).unwrap();
+    assert!(plan.skill_manager_write.is_none());
+    assert!(plan.combat_music_write.is_none());
+}

@@ -69,4 +69,10 @@ natives are untouched.
   `cargo test --workspace`, `tests/crate_edges_test.py`, `tools/decisions_index.py --check --baseline origin/main`,
   `tools/leak_gate.py --range origin/main..HEAD`; CTest and `tools/verify_packages.py` not run for Rust-only
   `crates/ow-combat/` change; visual N/A; `--slice-gate` not run). **Not verified:** everything in the running game.
+- **Pre-Sol alignment (`#831` @ `a103e7e8c`, merged `origin/main`):** resolved the `go_down.rs` registration merge with
+  `origin/main`, narrowed residency checks in `plan_shield_primed` (`AssociatedProvider`/`Pawn`/`EquippedItems[0]`) and
+  `plan_on_shield_depleted` (`WorldInfo.Game` and uncloaked player `BodyClass`) to dereferenced paths only, added
+  read-only `ShieldPrimedStateChanged` method-lookup preflight (`find_loaded_method` + `is_bound_unaudited`) in
+  `plan_shield_primed`, wrapped `commit_on_shield_depleted` with `after_counted_writes`, and verified 0
+  `native_shadows()`.
 - **Sensitive files:** none.

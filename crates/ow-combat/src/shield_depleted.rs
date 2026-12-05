@@ -292,24 +292,24 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
     let Some(provider) = scalar_object(vm, pool, "AssociatedProvider", WHAT_PRIMED)? else {
         return Ok(None);
     };
-    resident(vm, provider)?;
     if !is_a(vm, provider, CONTROLLER_CLASS)? {
         return Ok(None);
     }
+    resident(vm, provider)?;
     let Some(pawn) = scalar_object(vm, provider, "Pawn", WHAT_PRIMED)? else {
         return Ok(None);
     };
-    resident(vm, pawn)?;
     if !is_a(vm, pawn, WILLOW_PAWN)? {
         return Ok(None);
     }
+    resident(vm, pawn)?;
     let Some(shield) = equipped_shield_slot(vm, pawn)? else {
         return Ok(None);
     };
-    resident(vm, shield)?;
     if !is_a(vm, shield, WILLOW_SHIELD)? {
         return Ok(None);
     }
+    resident(vm, shield)?;
     let Some(sdef) = scalar_object(vm, shield, "ShieldDef", WHAT_PRIMED)? else {
         return Ok(None);
     };
@@ -332,6 +332,29 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
         .heap
         .check_write_in(&vm.space.classes, shield, PropAddr::scalar(primed_prop), &[], &Value::Bool(now))
         .map_err(|e| bad(WHAT_PRIMED, e.to_string()))?;
+    let shield_entry = vm.space.heap.get(shield)?;
+    let method = vm
+        .find_loaded_method(shield_entry.class, crate::hit::pools::SHIELD_EVENT, shield_entry.state)
+        .ok_or_else(|| {
+            NotYet::not_read(
+                format!(
+                    "{WHAT_PRIMED}: class code for {} is unloaded (a load is a write)",
+                    crate::hit::pools::SHIELD_EVENT
+                ),
+                DEPLETED_RECORD,
+            )
+        })?;
+    if let Some(f) = method
+        && let Some(d) = vm.function(f)
+        && let Some(key) = &d.native_key
+        && !vm.is_bound_unaudited(f)
+    {
+        return Err(NotYet::not_ported(
+            format!("{WHAT_PRIMED}: unbound native {} ({key})", crate::hit::pools::SHIELD_EVENT),
+            DEPLETED_RECORD,
+        )
+        .into());
+    }
     Ok(Some(PrimedWrite { shield, prop: primed_prop, primed: now }))
 }
 
@@ -416,9 +439,11 @@ pub fn plan_on_shield_depleted(
         };
         if let Some(info) = info {
             resident(vm, info)?;
-            if let Some(game) = scalar_object(vm, info, "Game", WHAT_DEPLETED)? {
+            if let Some(game) = scalar_object(vm, info, "Game", WHAT_DEPLETED)?
+                && is_a(vm, game, WILLOW_GAME_INFO)?
+            {
                 resident(vm, game)?;
-                if is_a(vm, game, WILLOW_GAME_INFO)? {
+                {
                     notified_after_full = scalar_bool(vm, pool, "bHasPoolBeenFullSinceLastBeingDepleted", WHAT_DEPLETED)?;
                     let victim_ctrl = scalar_object(vm, victim, "Controller", WHAT_DEPLETED)?;
                     if let Some(c) = victim_ctrl {
@@ -566,20 +591,21 @@ pub fn plan_on_shield_depleted(
 
     // 2. Cloak check (always runs, even without WorldInfo/Game or valid ShieldArmor).
     //    On WillowAIPawn, Uncloak() still fires AIClass.OnUncloak when bCloaked != 0 even if BodyClass is None.
+    //    Only require residency on BodyClass when its fields are actually dereferenced (AI bVehicleBlockingActor /
+    //    LostShieldAnim walk).
     let body_class = scalar_object(vm, victim, "BodyClass", WHAT_DEPLETED)?;
     let cloaked = scalar_byte(vm, victim, "bCloaked", WHAT_DEPLETED)?;
     let is_ai = is_a(vm, victim, WILLOW_AI_PAWN)?;
-    if let Some(bc) = body_class {
-        resident(vm, bc)?;
-    }
     if cloaked != 0 && (body_class.is_some() || is_ai) {
         return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
     }
     if is_ai
         && let Some(bc) = body_class
-        && scalar_bool(vm, bc, "bVehicleBlockingActor", WHAT_DEPLETED)?
     {
-        return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
+        resident(vm, bc)?;
+        if scalar_bool(vm, bc, "bVehicleBlockingActor", WHAT_DEPLETED)? {
+            return Err(NotYet::not_read(UNCLOAK_ACTIVE, DEPLETED_RECORD).into());
+        }
     }
 
     // 3. WillowAIPawn LostShieldAnim walk along AnimationParentBody.
@@ -635,15 +661,20 @@ pub fn check_depleted_commit(vm: &Vm, plan: &DepletedPlan) -> Result<(), VmError
 
 /// Commits [`DepletedPlan`] in engine order: skill manager `bAllowSkillActivation := true`, then combat music
 /// `LastTimeAddedShieldDownThreat := TimeSeconds` + [`SHIELD_DOWN_THREAT_LINE`] when `ThreatModelNoOp` is enabled.
+/// Wraps any escaping refusal after the first counted write with `after_counted_writes`.
 pub fn commit_on_shield_depleted(vm: &mut Vm, plan: &DepletedPlan) -> Result<(), VmError> {
-    if let Some((sm, allow_prop)) = plan.skill_manager_write {
-        vm.space.write(sm, PropAddr::scalar(allow_prop), Value::Bool(true))?;
-    }
-    if let Some((cmm, last_prop, now)) = plan.combat_music_write {
-        vm.space.write(cmm, PropAddr::scalar(last_prop), Value::Float(now))?;
-        vm.log.push(SHIELD_DOWN_THREAT_LINE.to_string());
-    }
-    Ok(())
+    let before = ow_world::pools::Counters::read(vm);
+    let committed = (|| -> Result<(), VmError> {
+        if let Some((sm, allow_prop)) = plan.skill_manager_write {
+            vm.space.write(sm, PropAddr::scalar(allow_prop), Value::Bool(true))?;
+        }
+        if let Some((cmm, last_prop, now)) = plan.combat_music_write {
+            vm.space.write(cmm, PropAddr::scalar(last_prop), Value::Float(now))?;
+            vm.log.push(SHIELD_DOWN_THREAT_LINE.to_string());
+        }
+        Ok(())
+    })();
+    committed.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))
 }
 
 /// Standalone `WillowPawn.OnShieldDepleted(DamageInstigator, DamageType)` (and `WillowPlayerPawn` / `WillowAIPawn`
