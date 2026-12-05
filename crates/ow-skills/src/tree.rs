@@ -895,10 +895,16 @@ fn this_tree(c: &NativeCall<'_>, key: &str) -> Result<ObjRef, VmError> {
     c.this.ok_or_else(|| script_err(key, "called without a skill tree"))
 }
 
-/// Checks that `obj` is resident (not an unloaded store handle), refusing write-free with `NotYet { NotRead }`
-/// without triggering a lazy load.
+/// Checks that `obj` is resident (neither unloaded, failed, nor short-slotted), refusing write-free with
+/// `NotYet { NotRead }` without triggering a lazy load.
 pub(crate) fn require_resident(vm: &Vm, obj: ObjRef, what: &str) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, obj) {
+    let entry = vm.space.heap.get(obj)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) || short {
         return Err(NotYet::not_read(format!("{what} is not loaded"), RECORD_GAPS).into());
     }
     Ok(())

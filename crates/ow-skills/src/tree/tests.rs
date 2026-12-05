@@ -1685,3 +1685,23 @@ fn all_skills_of_type_iterates_initialized_trees_and_enforces_proficiency_policy
     let err = vm.call(f_collect, Some(tree_obj), vec![Value::Byte(9)]).unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "{err:?}");
 }
+
+#[test]
+fn require_resident_refuses_slotless_stand_in_write_free() {
+    let t = build();
+    let cls = t.fx.w.space.heap.get(t.tree).unwrap().class;
+    let mut vm = Vm::new(
+        t.fx.w.space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let slotless = vm
+        .space
+        .alloc_stand_in(cls, "SlotlessTree", ow_object::heap::Origin::Default { class: cls })
+        .unwrap();
+    let before = vm.space.heap.committed_writes();
+    let err = require_resident(&vm, slotless, "test slotless tree").unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before);
+}
