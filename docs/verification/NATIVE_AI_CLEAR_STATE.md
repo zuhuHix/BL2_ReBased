@@ -167,11 +167,14 @@ refuses, return `NotYet` with zero writes.
          - On any resident shared definition, package archetype/template, or definition without positive evidence of
            private ownership that carries non-default node fields: **explicitly refuse** with `NotYet { NotPorted }`
            ("AIComponent.ClearState: resident shared or unverified-ownership AIDef has non-default NodeList fields").
-     - **Unloaded `AIDef` handle (load-free guard — total over `bInitialized`, `ResourceData`, and parent AI):**
+     - **Unloaded `AIDef` handle (load-free guard — total over `CurrentState`, `bInitialized`, `ResourceData`, and parent AI):**
+       - If `CurrentState` is non-null/non-zero (for example, when `AI` is unbound so Step 1 did not refuse):
+         **explicitly refuse** with `NotYet { NotRead }` ("AIComponent.ClearState: unloaded AIDef with non-null
+         CurrentState") and zero writes.
        - If `ResourceData` is non-empty: **explicitly refuse** with `NotYet { NotRead }` ("AIComponent.ClearState:
-         unloaded AIDef with non-empty ResourceData").
+         unloaded AIDef with non-empty ResourceData") and zero writes.
        - If `bInitialized == true` (or a parent AI component exists with an unloaded `AIDef`): **explicitly refuse** with
-         `NotYet { NotRead }` (load-free guard).
+         `NotYet { NotRead }` (load-free guard) and zero writes.
        - Otherwise (`bInitialized == false`, `CurrentState == None`, `ResourceData` is empty, and no parent AI component
          exists): plan clearing `AIComponent.AIDef = None` without loading the package definition.
 4. **Step 3 preflight (`WillowAIComponent` leader cleanup — closes line 703):**
@@ -180,19 +183,33 @@ refuses, return `NotYet` with zero writes.
    - Shutdown-state gate: assumed clear in `ParityMode::Off` **only for the supported live UnrealScript call path**
      (both underlying flags are `UNVERIFIED` inferences; if Off is ever called during engine destruction or GC, that
      gate must be evaluated explicitly rather than assumed).
-   - Parent traversal preflight: check whether `Owner` / component parent linkage reaches a parent `WillowAIComponent`.
-     If parent traversal is required and not yet wired, refuse with `NotYet { NotRead }` here during preflight so that
-     zero Step 2 writes occur before refusal; otherwise resolve the root `WillowAIComponent`.
+   - Parent traversal preflight: check whether `Owner` / component parent linkage reaches a parent `WillowAIComponent`
+     using load-free, read-only checks. If parent traversal is required and not yet wired (or an intermediate/root
+     component is unloaded/unreadable), refuse with `NotYet { NotRead }` here during preflight so that zero Step 2
+     writes occur before refusal; otherwise resolve the resident root `WillowAIComponent`.
+   - Leader-read and actor-liveness preflight (read-only, load-free, non-pruning): on the resolved root
+     `WillowAIComponent`, read `root.TargetLeader` and `root.FormationLeader` directly without loading any object and
+     without pruning either link yet.
+     - If either leader field cannot be read (for example, an unloaded/short-slot root component or unreadable
+       `TargetLeader`/`FormationLeader` property), refuse with `NotYet { NotRead }` with zero writes.
+     - If `root.FormationLeader` is non-null, inspect its referenced actor's liveness (`bDeleteMe` / `bPendingDelete`)
+       using read-only, load-free reads; if the leader reference or its actor liveness cannot be resolved without
+       loading, refuse with `NotYet { NotRead }` with zero writes.
+     - Compute the planned leader writes solely from those preflighted values:
+       - `clear_target_on_target_match`: `this.AI.is_some()` and `root.TargetLeader == this.AI`.
+       - `prune_formation_leader`: `root.FormationLeader` is non-null and its actor is dead/destroyed (`bDeleteMe` or
+         `bPendingDelete`).
+       - `effective_formation_leader`: `None` if `prune_formation_leader` is true, else `root.FormationLeader`.
+       - `clear_target_on_formation_match`: `this.AI.is_some()` and `effective_formation_leader == this.AI`.
 5. **Write phase (runs only after Steps 1–3 preflights all succeed):**
    - Execute any planned Step 2 writes: reset non-default `AI`/`NextTimedRun`/`NextTimedFail` fields on a proven-private
      resident `AIDef` (if planned) and clear `AIComponent.AIDef = None`.
-   - For `WillowAIComponent` and its subclasses:
-     - Compare root `TargetLeader` against `this.AI` (both as `Option<ObjRef>`): if `this.AI.is_some()` and
-       `root.TargetLeader == this.AI`, write `root.TargetLeader = None`.
-     - Check root `FormationLeader`: if set and its actor is dead/destroyed (`bDeleteMe` or `bPendingDelete`), clear
-       `root.FormationLeader = None` (matching `GetFormationLeader()`'s dead-leader prune). If `this.AI.is_some()` and
-       the resulting `root.FormationLeader == this.AI`, match the executable inspection result (**UNVERIFIED in the
-       running game**): clear `root.TargetLeader = None` (not `root.FormationLeader`).
+   - For `WillowAIComponent` and its subclasses, apply the preflighted Step 3 writes in order:
+     - If `clear_target_on_target_match` is true, write `root.TargetLeader = None`.
+     - If `prune_formation_leader` is true, write `root.FormationLeader = None` (matching `GetFormationLeader()`'s
+       dead-leader prune).
+     - If `clear_target_on_formation_match` is true, write `root.TargetLeader = None` (matching the executable
+       inspection result — **UNVERIFIED in the running game** — rather than clearing `root.FormationLeader`).
 
 ---
 
@@ -239,11 +256,16 @@ All tests use synthetic packages and objects only (no game-derived data).
      unverified-ownership `AIDef`, refuses with `NotPorted` and performs zero writes.
    - `CurrentState == None` with non-null resident `AIDef` whose `NodeList` has a non-null `Action`: refuses with
      `NotPorted` (unported `TheAIFactory` action pool return) with zero writes.
-   - `CurrentState == None` with unloaded `AIDef` handle and `bInitialized == false`: clears `AIComponent.AIDef = None`
-     without loading when `ResourceData` is empty; refuses with `NotRead` (and zero writes) when `ResourceData` is
-     non-empty or `bInitialized == true`.
+   - `CurrentState == None` with unloaded `AIDef` handle, `bInitialized == false`, empty `ResourceData`, and no parent
+     AI component: clears `AIComponent.AIDef = None` without loading; refuses with `NotRead` (and zero writes) when
+     `ResourceData` is non-empty, `bInitialized == true`, or a parent AI component exists.
+   - Unbound `AI` with non-null `CurrentState` and unloaded `AIDef` handle (even with `bInitialized == false`, empty
+     `ResourceData`, and no parent AI component): Step 1 passes, and Step 2 explicitly refuses with `NotRead` and zero
+     writes.
    - Non-null `CurrentState` with bound `AI` and non-null `AIDef`: refuses with `NotPorted` before any write; similarly,
-     a Step 3 refusal (such as unwired parent `WillowAIComponent` traversal) leaves `AIDef` and `NodeList` untouched.
+     a Step 3 refusal (such as unwired parent `WillowAIComponent` traversal, an unreadable/unloaded root leader field,
+     or an unloaded `FormationLeader` whose actor liveness cannot be resolved without loading) leaves `AIDef`,
+     `NodeList`, `TargetLeader`, and `FormationLeader` completely untouched (zero writes).
    - `WillowAIComponent` with `TargetLeader == this.AI`: clears `TargetLeader = None` (shutdown-state gate assumed clear
      on the supported live script call path, `UNVERIFIED` inference).
    - `WillowAIComponent` with `FormationLeader == this.AI` and `TargetLeader == other`: clears `TargetLeader = None`

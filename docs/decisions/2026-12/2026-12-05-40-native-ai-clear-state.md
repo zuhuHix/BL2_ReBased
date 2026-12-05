@@ -17,10 +17,11 @@ and L14 (`WillowPawn.IsSplitScreen`) vertical-slice stops:
    - When `AIDef` is non-null, releases any non-null `Resource` entries across `AIDef.NodeList` (no-op when none are
      set or `AI` is unbound), returns `AIDef` to `TheAIFactory` (resetting each node's `AI`, `Action`, `NextTimedRun`,
      and `NextTimedFail`), and clears `AIComponent.AIDef` to `None`.
-   - The `ParityMode::Off` contract is total and write-free before refusal: all refusal checks across Steps 1–3 finish
-     before any write, private `AIDef` resets require positive ownership evidence, resident shared definitions with
-     non-default node fields and non-null `Action` pool returns are explicitly refused (`NotPorted`), and unloaded
-     definitions with non-empty `ResourceData` or `bInitialized == true` are explicitly refused (`NotRead`).
+   - The `ParityMode::Off` contract is total and write-free before refusal: all refusal checks across Steps 1–3
+     (including load-free, non-pruning leader and actor-liveness reads) finish before any write, private `AIDef` resets
+     require positive ownership evidence, resident shared definitions with non-default node fields and non-null `Action`
+     pool returns are explicitly refused (`NotPorted`), and unloaded definitions with non-null `CurrentState`,
+     non-empty `ResourceData`, `bInitialized == true`, or a parent AI component are explicitly refused (`NotRead`).
 2. **`WillowGame.WillowAIComponent.ClearState()` (closing `l3_death_tail.rs:703`):**
    - Shared across all 4 Willow subclasses (`WillowAIComponent`, `WillowAIBlackboardComponent`, `WillowAIDenComponent`,
      `WillowAIEncounterComponent`).
