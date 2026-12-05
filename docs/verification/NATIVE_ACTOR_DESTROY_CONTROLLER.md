@@ -169,23 +169,30 @@ The calls the controller's destroy makes on the modelled path, one by one:
 |---|---|---|
 | The entry checks and the controller case (NATIVE_ACTOR_DESTROY.md) | supported: the generic path | read; a `WillowMind` is not a player controller |
 | `bPendingDelete`, the script `Destroyed()` chain, the generic tail | supported, as the port's generic path runs them | read (section 2) |
-| The actor step's engine notification | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the actor step's engine notification at destroy". **Read since (2026-12-05, awaiting implementation):** exact no-op when `WillowGlobals`'s four managers are absent/empty (for `TheTargetableList`, both `FullTargetableList` and `TargetableAllegianceMap` empty) or interfaces do not match; under Approved Hub Ruling R1 (`2026-12-05-07`), active `TheEffectsCoordinator`/`TheGFxManager` (on `IGFxActorMovie`) refuse `NotPorted` when `HeadlessPresentation` is disabled and log + skip when enabled, while active `ThePopulationMaster`/`TheTargetableList` stay `NotRead` under either setting (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1, 5) | read; awaits Off implementation |
+| The actor step's engine notification | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the actor step's engine notification at destroy". **Read since (2026-12-05, awaiting implementation):** exact no-op when `WillowGlobals`'s four managers are absent/empty (for `TheTargetableList`, both `FullTargetableList` and `TargetableAllegianceMap` empty) or interfaces do not match; under Approved Hub Ruling R1 (`2026-12-05-07`), active `TheEffectsCoordinator`/`TheGFxManager` (on `IGFxActorMovie`) refuse `NotPorted` when `HeadlessPresentation` is disabled (write-free in preflight; marked `after_partial_writes` if introduced after `Destroyed()`) and skip while logging only when the skip executes inside `PostScriptDestroyed` when enabled, while active `ThePopulationMaster`/`TheTargetableList` stay `NotRead` under either setting (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1, 5) | read; awaits Off implementation |
 | `GearboxMind`'s two engine lookups | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the mind's two engine lookups at destroy". **Read since (2026-12-05, awaiting implementation):** exact no-op (dead `TheAIFactory` getter whose return value is discarded; `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §2.1) | read; awaits Off implementation |
 | The pool manager on the authority, if still set | supported: the destroy routine on it, the field None | read; `Controller.Destroyed` has normally cleared it already |
 | The `ControllerList` unlink | supported where the world holds the list; else **`NotYet { LayerAbsent }`**, "the world's controller list" | read |
 | `MyRuleEngine` set: the call on the rule engine | **Current Rust (`actors.rs`):** `NotYet { NotRead }`, "the rule engine's call at its mind's destroy". **Read since (2026-12-05, awaiting implementation):** exact cleanup when `RunningRules` has no non-`None` entries (empty or all `None`) and either `TheAIFactory` is `None` or both `CurRuleSet` is `None` and `RuleSetStack` is empty, else `NotRead` (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §2.2) | read; awaits Off implementation |
 | `InteractionProxy` set: its destroy | supported: a nested destroy under these same rules | read |
 
-- **No refusal is skipped because another one is absent.** An empty `MyRuleEngine` removes only the rule engine's
-  row. The notification and the two lookups run on every `GearboxMind` destroy whatever its fields hold, so the Off
-  destroy of a mind refuses with the notification's `NotYet` until one of them is read. It never reports success with
-  those effects unknown.
+- **No refusal is skipped because another one is absent (current Rust behavior, awaiting implementation).** In the
+  current Rust implementation (`crates/ow-world/src/actors.rs`), an empty `MyRuleEngine` removes only the rule engine's
+  row while `plan_world_drop` still refuses every Off controller destroy with `NOTIFICATION_NOT_READ`. The notification
+  and the two lookups are now read (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1–2, decision `2026-12-05-07`):
+  under the settled uniform Off contract, both clear cleanly when `WillowGlobals`'s managers are absent/empty (or
+  interfaces do not match), with Approved Hub Ruling R1 logging only when a presentation-manager skip actually executes
+  inside `PostScriptDestroyed`.
 - **Checked before any write.** Each of those refusals is certain once the target is known (its class, and the world's
-  list), so all of them are checked at 5.1's earliest certain point, in table order. The first one found is the answer.
-- **The generic path today.** The actor step's notification belongs to every actor's destroy, not only a
-  controller's. The port's generic path omits it today, and its Off destroys of pawns and other actors succeed without
-  it. Applying the same refusal there would stop every Off destroy that now succeeds. That is a hub decision. The
-  alternative is to keep the omission as a documented, UNVERIFIED gap for non-controllers only.
+  list), so all of them are checked at 5.1's earliest certain point, in table order (with live re-checks after
+  `Destroyed()` under `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §1.2). The first one found is the answer.
+- **The generic path today (current Rust behavior; settled uniformly in `2026-12-05-07`).** The actor step's
+  notification belongs to every actor's destroy, not only a controller's. The current Rust generic path omits it on
+  non-controllers; that omission is no longer an open unread question — the settled uniform Off contract in
+  `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §1.2 applies the same four-manager preflight and `PostScriptDestroyed`
+  live re-check across all actors (an exact no-op when `WillowGlobals`'s managers are absent/empty or interfaces do not
+  match, and logging under Approved Hub Ruling R1 only when a skip executes inside `PostScriptDestroyed`), awaiting
+  follow-up implementation.
 
 ### 5.3 States (W5-STATES)
 

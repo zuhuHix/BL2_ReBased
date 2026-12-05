@@ -251,23 +251,31 @@ after `NOTIFICATION_NOT_READ` is cleared, we also inspected the remaining four `
   `ow-mission kismet (lane W5-KISMET)`.
 - **Reciprocal touch preflight (read-only and load-free before `bPendingDelete`, and re-checked on live state at
   untouch time after `Destroyed()` and unbasing):**
-  - Inspect **both** actors' `GeneratedEvents` (the destroyed actor's and each reciprocal neighbor's — in case
-    `Destroyed()` or an earlier callback added a `SeqEvent_Touch` to either actor) and require every non-`None`
-    reciprocal neighbor and event entry to be resident (`NotRead` if unloaded).
+  - First require **every** non-`None` candidate in the destroyed actor's `Touching` list to be resident **before**
+    reading its `Touching` list in both preflight and live phases, returning typed `NotRead` if any candidate is
+    unloaded (write-free during `destroy_preflight`, or preserving `after_partial_writes` via `actors.rs:1373` at point
+    of use).
+  - For each resident candidate whose own `Touching` list contains the destroyed actor (a reciprocal pair), inspect
+    **both** actors' `GeneratedEvents` (the destroyed actor's and the reciprocal neighbor's — in case `Destroyed()` or
+    an earlier callback added a `SeqEvent_Touch` to either actor) and require every non-`None` event entry to be
+    resident (`NotRead` if unloaded, preserving `after_partial_writes` at point of use). `GeneratedEvents` checks stay
+    limited to reciprocal pairs.
   - If either the destroyed actor's `GeneratedEvents` or a reciprocal neighbor's `GeneratedEvents` contains an
     `Engine.SeqEvent_Touch` entry, refuse with `LayerAbsent` for `ow-mission kismet (lane W5-KISMET)` (write-free
     during `destroy_preflight`, or marked `after_partial_writes` via `actors.rs:1373` if introduced during `Destroyed()`
     or an earlier callback).
-  - Non-reciprocal entries (neighbors whose own `Touching` list does not contain the destroyed actor) do not invoke
-    `EndTouch` and are skipped without dispatching `UnTouch` or mutating the neighbor's `Touching` list.
-- **Execution order at untouch time (after unbasing, before `SetOwner(None)`):** for each live reciprocal pair while
-  the destroyed actor's `bDeleteMe` is false, remove the neighbor from the destroyed actor's `Touching` list, verify
-  neither actor's `GeneratedEvents` holds an `Engine.SeqEvent_Touch`, and when the neighbor's `Touching` list still
-  contains the destroyed actor, dispatch `UnTouch` to the neighbor using the VM's probe-aware world dispatch
-  (`ow_vm::states::send_world_event(vm, other, "UnTouch", vec![Value::Object(Some(actor))])`, respecting the `UnTouch`
-  probe bit on the neighbor's state frame), then remove the destroyed actor from the neighbor's `Touching` list. Never
-  dispatch `UnTouch` to the destroyed actor itself, and return `true` immediately if the destroyed actor's `bDeleteMe`
-  becomes true.
+  - Non-reciprocal entries (resident neighbors whose own `Touching` list does not contain the destroyed actor) do not
+    invoke `EndTouch` and are skipped without checking their `GeneratedEvents`, dispatching `UnTouch`, or mutating the
+    neighbor's `Touching` list.
+- **Execution order at untouch time (after unbasing, before `SetOwner(None)`):** while the destroyed actor's `bDeleteMe`
+  is false, require each non-`None` candidate in the destroyed actor's live `Touching` list to be resident before
+  reading its `Touching` list (`NotRead` with `after_partial_writes` if unloaded). For each live reciprocal pair, remove
+  the neighbor from the destroyed actor's `Touching` list, verify neither actor's `GeneratedEvents` holds an unloaded
+  entry or `Engine.SeqEvent_Touch`, and when the neighbor's `Touching` list still contains the destroyed actor, dispatch
+  `UnTouch` to the neighbor using the VM's probe-aware world dispatch (`ow_vm::states::send_world_event(vm, other,
+  "UnTouch", vec![Value::Object(Some(actor))])`, respecting the `UnTouch` probe bit on the neighbor's state frame), then
+  remove the destroyed actor from the neighbor's `Touching` list. Never dispatch `UnTouch` to the destroyed actor
+  itself, and return `true` immediately if the destroyed actor's `bDeleteMe` becomes true.
 
 ### 4.2 `Base` non-`None` and `Attached` non-empty — `SetBase(None)` (UNVERIFIED)
 
@@ -313,10 +321,14 @@ nested destroys (`WillowMind` destroying its `ResourcePoolManager` or `Interacti
   `HeadlessPresentation` extending `2026-12-04-05`, logged as harness inputs, `ParityMode::Reference` unchanged,
   UNVERIFIED):**
   - If a future headless world populates `WillowGlobals.TheEffectsCoordinator` with non-empty `Processes`, or
-    `GearboxGlobals.TheGFxManager` with non-empty `MoviePools` when destroying an `IGFxActorMovie` actor, `Actor.Destroy`
-    logs a headless presentation diagnostic line (only when the skip actually executes at `PostScriptDestroyed`, never
-    during preflight) and skips those two pure visual/UI manager cleanups when `HeadlessPresentation` is enabled, or
-    refuses write-free with typed `NotPorted` when disabled.
+    `GearboxGlobals.TheGFxManager` with non-empty `MoviePools` when destroying an `IGFxActorMovie` actor:
+    - When `HeadlessPresentation` is enabled, `Actor.Destroy` skips those two pure visual/UI manager cleanups and logs
+      a headless presentation diagnostic line **only when the skip actually executes at `PostScriptDestroyed`** (never
+      during preflight).
+    - When `HeadlessPresentation` is disabled, `destroy_preflight` refuses write-free with typed `NotPorted` (before
+      `bPendingDelete`; marked `after_partial_writes` if reached from `Dying.BeginState`), and if a live re-check after
+      `Destroyed()` finds a newly active presentation manager, `PostScriptDestroyed` refuses with typed `NotPorted`
+      marked `after_partial_writes` (via `actors.rs:1373`).
   - Keep `GearboxGlobals.ThePopulationMaster` (non-empty `OpportunityList` / `VehicleSpawnStationSlots`) and
     `GearboxEngineGlobals.TheTargetableList` (non-empty `FullTargetableList` **or** any allegiance entry in
     `TargetableAllegianceMap` on an `ITargetable` actor) as typed `NotRead` (under either `HeadlessPresentation`
@@ -388,8 +400,9 @@ All tests use invented classes and objects built with the existing synthetic tes
      on a reciprocal pair -> refuses at untouch time with `LayerAbsent` marked `after_partial_writes`).
 4. **`Base` / `Attached` unbasing during `Destroy()` (`set_base.rs:52` `READ_CLASSES`):**
    - **Receiver unbase:** destroy a `READ_CLASSES` actor (e.g. `Engine.Actor` or `WillowGame.WillowPickup`) whose
-     `Base` is a resident actor -> detaches from the base's `Attached`, runs `Detach`/`BaseChange`, clears `Base`, and
-     destroys cleanly.
+     `Base` is a resident, non-`bWorldGeometry` actor (`bWorldGeometry` false, since `set_base.rs:410` skips `Detach`
+     and `Attached` removal for world geometry) -> detaches from the base's `Attached`, runs `Detach`/`BaseChange`,
+     clears `Base`, and destroys cleanly.
    - **Attached children unbase:** destroy an actor whose `Attached` holds living `READ_CLASSES` children based on it
      -> snapshots `Attached`, unbases each child, empties `Attached`, and destroys cleanly.
    - **Unsupported or unloaded receiver/child refusal:** destroy a non-`READ_CLASSES` actor (e.g. `Pawn` with `Base`

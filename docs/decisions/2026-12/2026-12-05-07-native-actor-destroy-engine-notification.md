@@ -60,12 +60,14 @@ no code, no dependency, and no bounds check changed.
   - **No stand-in is needed for current L3/L5 headless worlds** where the four `WillowGlobals` managers are
     absent/empty.
   - **R1 (approved):** if a future headless world populates `TheEffectsCoordinator.Processes` or
-    `TheGFxManager.MoviePools` (on an `IGFxActorMovie` actor), `Actor.Destroy` emits a headless presentation diagnostic
-    log (only when the skip executes at `PostScriptDestroyed`, never during preflight) and skips those two pure
-    visual/UI manager cleanups when `HeadlessPresentation` is enabled (or refuses write-free with typed `NotPorted`
-    when disabled), while keeping `ThePopulationMaster` and `TheTargetableList` (whenever `FullTargetableList` is
-    non-empty or `TargetableAllegianceMap` holds an entry on an `ITargetable` actor) as typed `NotRead` regardless of
-    `HeadlessPresentation`.
+    `TheGFxManager.MoviePools` (on an `IGFxActorMovie` actor), `Actor.Destroy` skips those two pure visual/UI manager
+    cleanups and emits a headless presentation diagnostic log **only when the skip executes at `PostScriptDestroyed`**
+    (never during preflight) when `HeadlessPresentation` is enabled; when `HeadlessPresentation` is disabled,
+    `destroy_preflight` refuses write-free with typed `NotPorted` (marked `after_partial_writes` at `Dying.BeginState`),
+    and a live re-check after `Destroyed()` finding a newly active presentation manager refuses with typed `NotPorted`
+    marked `after_partial_writes`. `ThePopulationMaster` and `TheTargetableList` (whenever `FullTargetableList` is
+    non-empty or `TargetableAllegianceMap` holds an entry on an `ITargetable` actor) remain typed `NotRead` regardless
+    of `HeadlessPresentation`.
 - **Review r1 (#880):** Updated `EndTouch` to preflight both actors' `GeneratedEvents`, preserve the existing
   destroyed-event guard, use probe-aware `ow_vm::states::send_world_event`, and add self-side `SeqEvent_Touch`,
   suppressed-probe, and one-sided-touch fixtures; applied settled Ruling R1 across §6 and
@@ -76,3 +78,10 @@ no code, no dependency, and no bounds check changed.
   `READ_CLASSES` allowlist and destroy-level unbase fixtures; rewrote §4.1 untouch behavior in plain behavioral prose
   and cleaned decision/index shorthand; fixed layer count ("four"), `RunningRules` all-`None` alignment, and `GATES.md`
   evidence-vs-runtime wording.
+- **Review r2 (#880):** Required every non-`None` candidate in `Touching` to be resident before reading its `Touching`
+  in both preflight and live phases (`NotRead`, preserving `after_partial_writes` at point of use) while keeping
+  `GeneratedEvents` checks limited to reciprocal pairs; limited R1's "write-free refusal" to preflight and specified
+  `NotPorted` with `after_partial_writes` on post-`Destroyed()` live re-check failures; labeled the existing §5.2
+  refusal and generic-path omission in `NATIVE_ACTOR_DESTROY_CONTROLLER.md` as current Rust behavior pointing to the
+  settled uniform Off contract and execution-only R1 logging; specified a resident, non-`bWorldGeometry` base in the
+  receiver-unbase fixture (`set_base.rs:410`).
