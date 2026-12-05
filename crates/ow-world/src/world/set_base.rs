@@ -73,7 +73,7 @@ fn script(message: String) -> VmError {
     VmError::Script { function: WHAT.to_string(), message: format!("{WHAT}: {message}") }
 }
 
-fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+pub(crate) fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {

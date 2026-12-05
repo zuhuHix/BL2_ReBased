@@ -4834,6 +4834,31 @@ mod link6 {
             assert_eq!(obj(&x, mid, "Owner"), Some(owner), "early return skipped SetOwner(None)");
             // actors.destroying was cleaned up so a repeat destroy returns Ok(true) cleanly (not re-entrant NotRead).
             assert!(crate::actors::destroy(&mut x.w.vm, mid).unwrap());
+
+            // 4. Short-slot stand-in in Attached refuses write-free with set_base::NOT_LOADED (not HeapError).
+            let mut x = fx();
+            let base = destroyable(&mut x, "Actor");
+            let actor_cls = x.class("Actor");
+            let stand_in = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(
+                    actor_cls,
+                    "ShortAttached",
+                    ow_object::heap::Origin::Resource { package: 0, index: 1 },
+                )
+                .unwrap();
+            set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(stand_in))])).unwrap();
+            let before = counters(&x);
+            match crate::actors::destroy(&mut x.w.vm, base) {
+                Err(VmError::NotYet(n)) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, crate::world::set_base::NOT_LOADED);
+                }
+                other => panic!("expected set_base::NOT_LOADED on short-slot Attached child, got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "short-slot Attached refusal must be write-free");
         });
     }
 

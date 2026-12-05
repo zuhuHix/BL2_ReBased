@@ -1384,18 +1384,14 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             let attached_snapshot: Vec<ObjRef> =
                 objects(&vm.space, actor, "Attached")?.into_iter().flatten().collect();
             for child in attached_snapshot {
-                if vm.defs.is_unloaded(&vm.space, child) || vm.defs.is_failed(&vm.space, child) {
-                    return Err(NotYet::not_read(
-                        crate::world::set_base::NOT_LOADED,
-                        crate::world::set_base::RECORD,
-                    )
-                    .into());
-                }
+                crate::world::set_base::resident(vm, child)?;
                 if !is_destroyed(&vm.space, child)? && object(&vm.space, child, "Base")? == Some(actor) {
                     crate::world::set_base::commit_unbase(vm, child)?;
                 }
             }
-            set_field(&mut vm.space, actor, "Attached", Value::array(Vec::new()))?;
+            if !objects(&vm.space, actor, "Attached")?.is_empty() {
+                set_field(&mut vm.space, actor, "Attached", Value::array(Vec::new()))?;
+            }
             if is_destroyed(&vm.space, actor)? {
                 return Ok(true);
             }
@@ -1556,12 +1552,8 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         }
     }
     for b in objects(space, actor, "Attached")?.into_iter().flatten() {
-        if off && (vm.defs.is_unloaded(space, b) || vm.defs.is_failed(space, b)) {
-            return Err(NotYet::not_read(
-                crate::world::set_base::NOT_LOADED,
-                crate::world::set_base::RECORD,
-            )
-            .into());
+        if off {
+            crate::world::set_base::resident(vm, b)?;
         }
         if !is_destroyed(space, b)? && object(space, b, "Base")? == Some(actor) {
             if off {
