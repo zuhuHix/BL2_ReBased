@@ -1391,17 +1391,19 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
                 }
             }
             set_field(&mut vm.space, actor, "Attached", Value::array(Vec::new()))?;
+            if is_destroyed(&vm.space, actor)? {
+                return Ok(true);
+            }
         }
         set_owner(vm, actor, None)?;
+        if off && is_destroyed(&vm.space, actor)? {
+            return Ok(true);
+        }
         Ok(false)
     })();
     // A NotYet after the first write is terminal (the hub's ruling): marked, its kind kept; nothing rolled back.
     let events = if off { events.map_err(after_writes) } else { events };
-    actors
-        .try_borrow_mut()
-        .map_err(borrow_mut_err)?
-        .destroying
-        .retain(|&o| o != actor);
+    pop_destroying_frame(&actors, actor)?;
     if events? {
         return Ok(true);
     }
@@ -1428,6 +1430,21 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
             .forget(actor);
     }
     Ok(true)
+}
+
+/// Maximum per-actor re-entrant `Actor.Destroy` nesting depth in `ParityMode::Off`
+/// (`NATIVE_ACTOR_DESTROY_REENTRANT.md` §3; UNVERIFIED). Normal finite chains (such as Link 14's
+/// `PawnInteractionProxy` `BaseChange` -> `Destroy`) reach depth 2; unguarded infinite script recursion stops
+/// cleanly with `VmError::Script` instead of overflowing the stack.
+pub const MAX_DESTROY_REENTRY_DEPTH: usize = 8;
+
+/// Removes the most recent active destroy frame for `actor` (leaving any outer frames intact).
+fn pop_destroying_frame(actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<(), VmError> {
+    let mut a = actors.try_borrow_mut().map_err(borrow_mut_err)?;
+    if let Some(pos) = a.destroying.iter().rposition(|&o| o == actor) {
+        a.destroying.remove(pos);
+    }
+    Ok(())
 }
 
 /// A failure after a first write (the hub's ruling): a `NotYet` gets the partial-writes mark once (`ow_core::notyet`),
@@ -1482,12 +1499,23 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
     }
     // The attach record is changed after the writes: the scene layer must not be borrowed (review r1 of #643).
     record_ready(vm)?;
+    let off = vm.parity == ParityMode::Off;
     let a = actors.try_borrow().map_err(borrow_err)?;
-    if a.destroying.contains(&actor) {
-        return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
+    let depth = a.destroying.iter().filter(|&&o| o == actor).count();
+    if depth > 0 {
+        if !off {
+            return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
+        }
+        if depth >= MAX_DESTROY_REENTRY_DEPTH {
+            return Err(VmError::Script {
+                function: "Engine.Actor.Destroy".to_string(),
+                message: format!(
+                    "Actor.Destroy: exceeded maximum per-actor re-entrant destroy depth ({MAX_DESTROY_REENTRY_DEPTH})"
+                ),
+            });
+        }
     }
     let x = space.heap.get(actor)?;
-    let off = vm.parity == ParityMode::Off;
     if class_named_in_chain(space, x.class, "Controller") {
         if !off {
             return Ok(Preflight::ReferenceStandIn);
