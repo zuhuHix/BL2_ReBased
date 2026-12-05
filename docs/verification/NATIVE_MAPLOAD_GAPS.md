@@ -38,7 +38,7 @@ Doc-comment mentions (`game_info.rs` lines 9, 39, 102; `player.rs` line 29; `bri
 | 15 | `bringup.rs:158` | `game_info()` outside map route when `WorldInfo.Game == None` | **Closed** (§1.1) | Same full `UWorld::SetGameInfo` rule as items 4–8 (or, inside `UWorld::BeginPlay` itself, `WorldInfo.Game == None` simply skips `InitGame` and post-bringup `GameInfo` hooks without spawning a `GameInfo`). |
 | 16 | `bringup.rs:271` | `bringup::pending()` list of 9 `NotYet::not_read` items | **Closed / Reclassified** (§3.4) | All 9 items are now identified: `WillowGameInfo.PreBeginPlay`'s `Hardcore` command-line check discards its result (no-op); the pre-bringup flag is an engine global, not a `GameInfo` field; `PhysicsVolume`, `RF_PendingKill`, `InitExecution`, `DefaultPhysicsVolume`, and `SpawnPlayActor` call-site are closed; remaining engine-subsystem items (time-reset helper, Kismet `GameSequences`, `ULevel::SortActorList`, component/volume/registration layers) reclassify from `NotRead` to `LayerAbsent`. |
 | 17 | `bringup.rs:279` | `bLoadIfPhysXLevel0/1/2` filter in `init_actor` | **Closed** (§3.2) | Reads `Engine.PhysXLevel` (`0`, `1`, `2`). Keeps actor iff the matching `bLoadIfPhysXLevel{0,1,2}` flag is set. If clear: non-static actors are destroyed (`DestroyActor`); static actors are hidden (`SetHidden(true)`) and have `SetCollisionType(COLLIDE_NoCollision)`. |
-| 18 | `bringup.rs:328` | Network client bring-up pass | **Closed** (§3.2) | In `ULevel::InitializeActorsForPlay`, when `NetMode == NM_Client` and `!actor.bScriptInitialized`: destroys actors with `!bStatic && !bNoDelete`; otherwise if `!bExchangedRoles`, swaps `Role` and `RemoteRole` and sets `bExchangedRoles = true`. |
+| 18 | `bringup.rs:328` | Network client bring-up pass | **Closed** (§3.2) | In `ULevel::InitializeActorsForPlay`, on a network client for actors not yet script-initialized: destroys dynamic deletable actors (neither `bStatic` nor `bNoDelete`); otherwise, when `bExchangedRoles` is clear, swaps `Role` and `RemoteRole` and sets `bExchangedRoles` to true. |
 | 19 | `bringup.rs:387` | `map_route_pending()`: `WorldInfo.NavigationPointList` at load | **Partially Closed / Layer Guard** (§3.5) | `UWorld::AddLevelNavList` prepends each level's `NavListStart..NavListEnd` (plus `CoverList` and `PylonList`) onto `WorldInfo.NavigationPointList` after calling each point's level-added registration virtual; dynamic additions use `ULevel::AddToNavList`. Reading the untagged tail of `ULevel` from cooked packages stays a package-loader gap (`LayerAbsent` / loader follow-up; see §3.5). |
 | 20 | `bringup.rs:410` | `skip_static()` (`RouteMode::SkipStatic`) | **Closed** (§3.1, §3.3) | `UEngine::LoadMap` calls `UWorld::BeginPlay(URL, bResetTime = true)`, and `UWorld::BeginPlay` passes `bSkipStatic = false` (`RouteMode::EveryActor`) to both `InitializeActorsForPlay` and `RouteActorInitialization`. When `bSkipStatic = true` is passed (e.g. level streaming), both passes skip `bStatic` actors completely and `RouteActorInitialization` skips `AddLevelNavList` and world-level navigation/path setup. |
 | 21 | `mapload.rs:252` | `mapload::pending()`: "the begin-play pass" | **Reclassified** (§3.6) | Placeholder predating `bringup.rs`; behavior is read and implemented in `bringup::bring_up_for_play`. Keep as caller-boundary `LayerAbsent` (not run by `load_map` itself) or remove once wired. |
@@ -49,47 +49,21 @@ Doc-comment mentions (`game_info.rs` lines 9, 39, 102; `player.rs` line 29; `bri
 
 ## 1. `UWorld::SetGameInfo` and game INI resolution (`game_info.rs`)
 
-### 1.1 Exact `UWorld::SetGameInfo` control flow
+### 1.1 Observable behavior of `UWorld::SetGameInfo`
 
 **Class census (cooked packages, all 9 core UPKs):**
 - `Engine.WorldInfo`: 1 class (no subclasses).
 - `Engine.GameInfo`: 5 classes total across all cooked packages: `Engine.GameInfo`, `GameFramework.PlayerCollectorGame`, `GearboxFramework.GearboxGameInfo`, `WillowGame.WillowCoopGameInfo`, and `WillowGame.WillowGameInfo`.
 - `SetGameType(string MapName, string Options, string Portal)`: defined **only** on `Engine.GameInfo`. Zero subclass overrides exist in the cooked packages. Its UnrealScript body simply returns `default.Class`.
 
-**Native behavior (`UWorld::SetGameInfo`, `UNVERIFIED` in game):**
+**Observable native rules (`UWorld::SetGameInfo`, `UNVERIFIED` in game):**
 
-1. **Early no-op gate.** The routine immediately returns without modifying the world if ANY of the following holds:
-   - The world has a `NetDriver` whose `ServerConnection` is non-null (network client, `NM_Client`).
-   - The world has a `DemoRecDriver` whose `ServerConnection` is non-null (demo playback client).
-   - `WorldInfo.Game` is already non-None.
-   - Note: `NM_Standalone` (`0`), `NM_DedicatedServer` (`1`), and `NM_ListenServer` (`2`) all proceed past this gate. `WorldInfo.bBegunPlay` is **not** checked here; `UEngine::LoadMap` always calls `SetGameInfo` before `UWorld::BeginPlay`, and if `SetGameInfo` were called after `bBegunPlay` became true, `SpawnActor` would run standard post-begin-play actor spawning.
-
-2. **URL options formatting.** Builds the `?`-prefixed option string from the URL's `Op` array (each option joined with a leading `?`) and extracts the `GAME=` value (case-insensitive key match).
-
-3. **Step A — `GAME=` URL option.** If `GAME=` is non-empty:
-   - Resolves short aliases by checking `Engine.GameInfo`'s class default object (`GameInfoClassAliases` array: case-insensitive match on `ShortName` replaces the string with `GameClassName`; if no alias matches, the original string is kept).
-   - Calls `StaticLoadClass(Engine.GameInfo, None, GameClassName)`.
-   - If loading fails (or the loaded class is not a subclass of `Engine.GameInfo`), logs `"WARNING: GameInfo class '<name>' not found (or could not be loaded)"`, leaves `GameClass = None`, and falls through to Step B.
-
-4. **Step B — `WorldInfo.DefaultGameType`.** If `GameClass` is still `None`:
-   - Reads `WorldInfo.DefaultGameType`. If non-None, sets `GameClass = WorldInfo.DefaultGameType`.
-
-5. **Step C — Game INI fallback.** If `GameClass` is still `None` (i.e. `DefaultGameType` was `None` and `GAME=` was absent or failed to load):
-   - Chooses the INI config path:
-     - When the engine has a `Client` viewport subsystem AND the URL does NOT contain the `Listen` option: `game-ini:Engine.GameInfo.DefaultGame`.
-     - Otherwise (dedicated server without a `Client`, or listen server with `?Listen`): `game-ini:Engine.GameInfo.DefaultServerGame`.
-   - Calls `StaticLoadClass(Engine.GameInfo, None, <config-path>)`.
-   - If that load fails (including when the INI key is missing or empty), sets `GameClass = Engine.GameInfo` directly and **skips Step D (`SetGameType`)**.
-
-6. **Step D — `SetGameType` event.** Whenever `GameClass` is non-None from Steps A, B, or a successful Step C (everything except the Step C failure fallback to `Engine.GameInfo`):
-   - Obtains `GameClass`'s class default object (CDO), cast to `Engine.GameInfo`.
-   - Invokes the UnrealScript event `SetGameType(MapName, Options, Portal)` on that CDO.
-   - Replaces `GameClass` with the returned class. (Because no class in the cooked packages overrides `Engine.GameInfo.SetGameType`, which returns `default.Class`, this returns `GameClass` unchanged for all installed classes; synthetic tests with an overriding `SetGameType` on `GameClass`'s CDO must honor the returned class.)
-
-7. **Step E — Spawn and store.**
-   - Spawns an instance of `GameClass` into the persistent level and stores the result in `WorldInfo.Game`.
-   - If spawn returns `None`, logs `"GameInfo class '<name>' not found (or could not be loaded)"` and leaves `WorldInfo.Game = None`.
-   - Note: `SetGameInfo` does **not** set any extra flag on the spawned `GameInfo`.
+- **Early no-op boundary:** `UWorld::SetGameInfo` performs no writes whenever `WorldInfo.Game` is already set, or whenever a network client connection (`NetDriver` with a non-null `ServerConnection`, i.e., `NM_Client`) or demo playback client connection (`DemoRecDriver` with a non-null `ServerConnection`) is active. Standalone (`NM_Standalone`), dedicated server (`NM_DedicatedServer`), and listen server (`NM_ListenServer`) worlds all proceed. `WorldInfo.bBegunPlay` is **not** checked; `UEngine::LoadMap` always calls `SetGameInfo` before `UWorld::BeginPlay`, and calling it after play begins runs standard post-begin-play actor spawning.
+- **Class selection precedence:** Joining the URL's `Op` entries with leading `?` separators and parsing `GAME=` case-insensitively, native resolves the candidate `GameClass` in strict priority order:
+  - **Priority 1 (`GAME=` URL option):** When `GAME=` is non-empty, native first maps short aliases through `Engine.GameInfo`'s class default object (`GameInfoClassAliases`: case-insensitive match on `ShortName` yields `GameClassName`, otherwise the raw string is kept) and loads the class as a subclass of `Engine.GameInfo`. If loading fails, it logs a warning and falls through to Priority 2.
+  - **Priority 2 (`WorldInfo.DefaultGameType`):** When Priority 1 did not yield a class and `WorldInfo.DefaultGameType` is non-`None`, `GameClass` takes `WorldInfo.DefaultGameType`.
+  - **Priority 3 (Game INI fallback):** When neither Priority 1 nor Priority 2 produced a class, native loads the class named by `game-ini:Engine.GameInfo.DefaultGame` (when the engine has a `Client` viewport and the URL lacks `?Listen`) or `game-ini:Engine.GameInfo.DefaultServerGame` (on dedicated servers or `?Listen` listen servers). If that INI key is absent, empty, or fails to load, native falls back directly to `Engine.GameInfo` and **skips `SetGameType`**.
+- **`SetGameType` hook and spawn:** Whenever `GameClass` came from Priority 1, Priority 2, or a successful Priority 3 INI load, native invokes `SetGameType(MapName, Options, Portal)` on **`GameClass`'s class default object** (replacing `GameClass` with the returned class). Native then spawns an instance of `GameClass` into the persistent level and stores it in `WorldInfo.Game` (logging and leaving `WorldInfo.Game` unset if spawning returns `None`), without setting any extra flag on the spawned `GameInfo`.
 
 ### 1.2 Receiver of `SetGameType` (closes `game_info.rs:267` and `:276`)
 
@@ -188,12 +162,7 @@ Disassembled directly from `Engine.upk` (`research/script_disasm.py`, `UNVERIFIE
 
 ### 2.3 `Login` returning `None` with empty `ErrorMessage` (closes `player.rs:198`)
 
-Traced end-to-end across `UWorld::SpawnPlayActor` -> `ULocalPlayer::SpawnPlayActor` -> `UEngine::LoadMap` (`UNVERIFIED` in game):
-
-1. When `GameInfo.Login(...)` returns `None`, `UWorld::SpawnPlayActor` logs the failure and returns `None` immediately (regardless of whether `Error` is empty or non-empty).
-2. `ULocalPlayer::SpawnPlayActor` stores `LocalPlayer.Actor = None` and returns `false`.
-3. `UEngine::LoadMap` tests whether `OutError` is non-empty; only when non-empty does it localize/format the failure string. It logs the failure and continues the `GamePlayers` loop cleanly without crashing or raising an error.
-4. **Disposition:** `player.rs:198` should return `Ok(PlayActorOutcome::LoginFailed { error: String::new() })` (or equivalent non-`NotRead` outcome), matching the non-empty-error path.
+Traced across `UWorld::SpawnPlayActor`, `ULocalPlayer::SpawnPlayActor`, and `UEngine::LoadMap` (`UNVERIFIED` in game): when `GameInfo.Login` returns `None`, `UWorld::SpawnPlayActor` logs the failure and returns `None` regardless of whether `OutError` is empty; `ULocalPlayer::SpawnPlayActor` clears `LocalPlayer.Actor` to `None` and returns `false`; and `UEngine::LoadMap` skips error localization whenever `OutError` is empty, logs the failure, and continues its `GamePlayers` loop cleanly. Accordingly, `player.rs:198` should return the same login-failed outcome with an empty error string rather than refusing with `NotRead`.
 
 ---
 
@@ -211,37 +180,15 @@ Verified directly from the x86 call sites in `UEngine::LoadMap` and `UWorld::Beg
 
 ### 3.2 `ULevel::InitializeActorsForPlay`: network client pass, PhysX filter, and actor init (closes `bringup.rs:279, 328`)
 
-Exact per-actor order in `ULevel::InitializeActorsForPlay(bSkipStatic)` (`UNVERIFIED` in game), iterating `Level.Actors` in index order:
+Across non-null entries in `Level.Actors` (in index order, skipping `bStatic` actors completely whenever `bSkipStatic` is true), `ULevel::InitializeActorsForPlay` enforces three ordered per-actor rules (`UNVERIFIED` in game):
 
-1. **Skip guard:** Skip null slots. If `bSkipStatic` is true and `actor.bStatic` is true, skip the actor entirely.
-2. **Network client pass (closes `bringup.rs:328`):** When `!World.IsServer()` (`NetMode == NM_Client`) AND `!actor.bScriptInitialized`:
-   - If `!actor.bStatic && !actor.bNoDelete`: destroy the actor (`DestroyActor(actor, bNetForce = false, bShouldModifyLevel = true)`).
-   - Else if `!actor.bExchangedRoles`: swap `actor.Role` and `actor.RemoteRole`, and set `actor.bExchangedRoles = true`.
-3. **PhysX level filter (closes `bringup.rs:279`):** Reads `level = Engine.GetPhysXLevel()` (backed by `Engine.PhysXLevel`: `0` = low, `1` = medium, `2` = high).
-   - An actor passes the filter iff `(level == 0 && actor.bLoadIfPhysXLevel0) || (level == 1 && actor.bLoadIfPhysXLevel1) || (level == 2 && actor.bLoadIfPhysXLevel2)`.
-   - If the actor fails the filter:
-     - When `!actor.bStatic`: destroy the actor (`DestroyActor(actor, false, true)`).
-     - When `actor.bStatic`: call `actor.SetHidden(true)` and `actor.SetCollisionType(COLLIDE_NoCollision)` (value `1`).
-4. **Core actor initialization:** When `!actor.bDeleteMe && !actor.IsPendingKill()` (`RF_PendingKill` clear):
-   - Set `actor.LastRenderTime = -f32::MAX` (largest-magnitude negative finite IEEE-754 `f32`, equal to Rust `f32::MIN`).
-   - Set `actor.PhysicsVolume = WorldInfo.GetDefaultPhysicsVolume()`.
-   - Clear `actor.Touching` to an empty array.
-   - If `!actor.bScriptInitialized` or the actor has no script `StateFrame`: invoke `InitExecution()` (initializes the actor's script execution state frame).
+- **Network client pass (closes `bringup.rs:328`):** On `NM_Client` (`!World.IsServer()`) for any actor with `bScriptInitialized` clear, destroys actors that are neither `bStatic` nor `bNoDelete` (`DestroyActor` with network-force false and level-modify true); otherwise, if `bExchangedRoles` is clear, swaps `Role` and `RemoteRole` and sets `bExchangedRoles` to true.
+- **PhysX level filter (closes `bringup.rs:279`):** Reads `Engine.PhysXLevel` (`0` = low, `1` = medium, `2` = high). An actor passes only when the flag corresponding to that level (`bLoadIfPhysXLevel0`, `bLoadIfPhysXLevel1`, or `bLoadIfPhysXLevel2`) is set. When an actor fails the filter (or `PhysXLevel` is outside `0..=2`), non-static actors are destroyed (`DestroyActor`) while `bStatic` actors are hidden (`SetHidden(true)`) and have collision disabled (`SetCollisionType(COLLIDE_NoCollision)`, value `1`).
+- **Core actor initialization:** For surviving actors with both `bDeleteMe` and `RF_PendingKill` clear, initializes `LastRenderTime` to the largest-magnitude negative finite IEEE-754 single-precision float (`-f32::MAX` / `f32::MIN`), assigns `PhysicsVolume` to `WorldInfo.GetDefaultPhysicsVolume()`, empties `Touching`, and invokes `InitExecution()` whenever `bScriptInitialized` is clear or the actor has no script `StateFrame`.
 
 ### 3.3 `ULevel::RouteActorInitialization` details
 
-Confirmed from `ULevel::RouteActorInitialization(bSkipStatic)` (`UNVERIFIED` in game):
-
-- When `!bSkipStatic`: runs `UWorld::AddLevelNavList(Level, true)`, navigation/path setup, and checks the engine game-info/world setup hook before Pass 1.
-- **Pass 1:** For every non-null actor (skipping `bStatic` if `bSkipStatic`):
-  - If `!bScriptInitialized` and (`!bStatic || bRouteBeginPlayEvenIfStatic`): calls the actor's native `PreBeginPlay` virtual (which fires script `PreBeginPlay`, calls the post-pre setup virtual, and adjusts `TickGroup` for `PHYS_RigidBody` actors).
-  - Queries the actor's physics volume and collects non-blocking physics volumes into a temporary list for Pass 2.
-- **Pass 2:** For every non-null actor (skipping `bStatic` if `bSkipStatic`):
-  - If `!bScriptInitialized`: assigns physics volumes using the collected list.
-  - If `!bStatic || bRouteBeginPlayEvenIfStatic`: invokes component `BeginPlay` on each `bAttached` entry in `actor.Components`.
-  - If `!bScriptInitialized`:
-    - If `!bStatic || bRouteBeginPlayEvenIfStatic`: calls the actor's native `PostBeginPlay` virtual (fires script `PostBeginPlay`, then if `!bDeleteMe` fires `SetInitialState`, then if `Base == None && bCollideWorld && bShouldBaseAtStartup && Physics in {PHYS_None, PHYS_Rotating}` calls `FindBase`), and if the actor is a `Pawn` or `SkeletalMeshActor` (or subclass), registers it with the world's subsystem list.
-    - Else (non-routing static actor): sets `actor.bScriptInitialized = true`.
+Confirmed from `ULevel::RouteActorInitialization(bSkipStatic)` (`UNVERIFIED` in game): when `bSkipStatic` is false, native first runs `UWorld::AddLevelNavList(Level, true)` and world navigation/path setup before two sequential passes over non-null actors in `Level.Actors` (skipping `bStatic` actors in both passes when `bSkipStatic` is true). An actor routes begin-play events when `bStatic` is false or `bRouteBeginPlayEvenIfStatic` is true. Pass 1 invokes the native `PreBeginPlay` virtual on routing actors with `bScriptInitialized` clear (firing script `PreBeginPlay`, running post-pre setup, and adjusting `TickGroup` for `PHYS_RigidBody` actors) and collects non-blocking physics volumes into a temporary list. Pass 2 assigns physics volumes to uninitialized actors, invokes component `BeginPlay` on attached components of routing actors, and—for uninitialized actors—either runs native `PostBeginPlay` (firing script `PostBeginPlay`, then `SetInitialState` when `bDeleteMe` is clear, then `FindBase` when `Base` is `None`, `bCollideWorld` and `bShouldBaseAtStartup` are true, and `Physics` is `PHYS_None` or `PHYS_Rotating`) plus `Pawn`/`SkeletalMeshActor` subsystem registration on routing actors, or simply marks `bScriptInitialized` true on non-routing static actors.
 
 ### 3.4 Resolution of all 9 items in `bringup::pending()` (closes `bringup.rs:271`)
 
@@ -276,6 +223,8 @@ The three `NotYet::not_read` items in `mapload::pending()` ("the begin-play pass
 
 ## 4. Implementer checklists (for the follow-up implementation lane)
 
+Every mutating entry point (`spawn_game_info`, `spawn_play_actor`, `bring_up_for_play`, `bring_up_map_for_play`) must preserve write-free preflight before its first mutation (including lazy class/code loads tracked by `WriteMark`) and mark any subsequent failure after any committed write with `after_partial_writes`.
+
 ### 4.1 `crates/ow-world/src/world/mapload/game_info.rs`
 1. **INI parser (`default_game_from_ini` + overlay support):**
    - Support quoted values (`"`...`"` with `\\`, `\"`, `\n`, `\XX` unescaping).
@@ -294,12 +243,12 @@ The three `NotYet::not_read` items in `mapload::pending()` ("the begin-play pass
 2. Line 143: Default offline `GetUniqueNetId` to `NetIdAnswer::Empty` (exact script behavior when `OnlineSubsystem` is absent); use `LayerAbsent("online subsystem")` only if an active online subsystem is modeled.
 3. Lines 148 & 153: Remove `NotRead` guards on `remote_role`; default/unconditionally pass `ROLE_SimulatedProxy` (`1`), writing `Role = ROLE_Authority` (`3`) and `RemoteRole = ROLE_SimulatedProxy` (`1`).
 4. Line 156: Remove the existing-`LocalPlayer.Actor` `NotRead` guard; overwrite `LocalPlayer.Actor` unconditionally.
-5. Line 198: Handle `Login` returning `None` with empty `ErrorMessage` cleanly as `PlayActorOutcome::LoginFailed { error: String::new() }`.
+5. Line 198: Handle `Login` returning `None` with empty `ErrorMessage` cleanly as a login-failed outcome with an empty error string rather than `NotRead`.
 
 ### 4.3 `crates/ow-world/src/world/mapload/bringup.rs` and `mapload.rs`
 1. `bringup.rs:158`: Either route through the full `spawn_game_info` or allow `WorldInfo.Game == None` inside `bring_up_for_play` (skipping `InitGame` and post-bringup `GameInfo` hooks, matching native `UWorld::BeginPlay`).
-2. `bringup.rs:279`: Read `Engine.PhysXLevel` (defaulting to the configured engine level `0`/`1`/`2`), check `bLoadIfPhysXLevel{0,1,2}`, destroy failing non-static actors, and set `Hidden` + `COLLIDE_NoCollision` on failing static actors.
-3. `bringup.rs:328`: Implement the `NM_Client` actor-init pass (destroy `!bStatic && !bNoDelete`; else swap `Role`/`RemoteRole` and set `bExchangedRoles = true` when `!bExchangedRoles`).
+2. `bringup.rs:279`: Read `Engine.PhysXLevel` (defaulting to the configured engine level `0`/`1`/`2`), check the matching `bLoadIfPhysXLevel0`/`1`/`2` flag, destroy failing non-static actors, and set `Hidden` + `COLLIDE_NoCollision` on failing static actors.
+3. `bringup.rs:328`: Implement the `NM_Client` actor-init pass (destroy actors that are neither `bStatic` nor `bNoDelete`; otherwise swap `Role` and `RemoteRole` and set `bExchangedRoles` to true when `bExchangedRoles` is clear).
 4. `bringup.rs:410`: Implement `RouteMode::SkipStatic` (skip `bStatic` actors in both `init_actor` and `route`, and skip nav-list join). Document `RouteMode::EveryActor` + `bResetTime = true` as `UEngine::LoadMap`'s call arguments.
 5. `bringup.rs:271`, `bringup.rs:387`, `mapload.rs:252/256/260`: Remove closed items (`Hardcore`, pre-bringup flag, `SpawnPlayActor` call-site) and reclassify remaining engine-subsystem / loader items from `NotRead` to `LayerAbsent`.
 
@@ -321,11 +270,11 @@ All vectors use invented names and synthetic packages (`AGENTS.md` rule 9).
    - `DefaultGameType == None`, `GAME=` absent, `DefaultGame` missing: spawns `Engine.GameInfo` and does **not** invoke `SetGameType`.
 3. **`SpawnPlayActor` (`player.rs`):**
    - Standalone: passes `RemoteRole = ROLE_SimulatedProxy`, sets `Role = ROLE_Authority`, overwrites an already-populated `LocalPlayer.Actor`.
-   - `Login` returns `None` with `Error == ""`: sets `LocalPlayer.Actor = None`, returns `LoginFailed { error: "" }` (not `NotRead`).
+   - `Login` returns `None` with empty `Error`: clears `LocalPlayer.Actor` to `None` and returns a login-failed outcome with empty error string (not `NotRead`).
    - `NM_Client`: spawns `PendingLevelPlayerControllerClassName` (or `Engine.PlayerController` fallback) without calling `Login`, sets `NetPlayerIndex` from `GamePlayers` position (or `255`).
 4. **Bring-up (`bringup.rs`):**
    - `PhysXLevel == 0` with `bLoadIfPhysXLevel0 == false`: non-static actor is destroyed; static actor becomes hidden with `COLLIDE_NoCollision`.
-   - `NM_Client` with `!bScriptInitialized`: dynamic actor (`!bStatic && !bNoDelete`) destroyed; `bNoDelete` actor swaps `Role`/`RemoteRole` and sets `bExchangedRoles = true`.
+   - `NM_Client` with `bScriptInitialized` clear: dynamic deletable actor (neither `bStatic` nor `bNoDelete`) destroyed; `bNoDelete` actor swaps `Role` and `RemoteRole` and sets `bExchangedRoles` to true.
    - `RouteMode::SkipStatic`: `bStatic` actor with `bRouteBeginPlayEvenIfStatic == true` is skipped in both init and routing passes.
 
 ---
