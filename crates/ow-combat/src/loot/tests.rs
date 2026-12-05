@@ -1102,6 +1102,20 @@ impl OffPoolFixture {
             add_array(&mut t, actor, "AllComponents", obj);
             add_array(&mut t, actor, "Touching", obj);
             add_array(&mut t, actor, "GeneratedEvents", obj);
+            t.function(
+                actor,
+                "LostChild",
+                &[Param { type_ref: obj, ..Param::new("Object", "Other") }],
+                None,
+                &[],
+                &FunctionSpec::new(0x2 | 0x800 | 0x20000, "LostChild"),
+                |_| {
+                    let mut a = Asm::new();
+                    a.stmt().return_nothing();
+                    a.end();
+                    Some(a)
+                },
+            );
             let inv = t.class("WillowInventory", actor);
             t.prop("Name", inv, "SourceDefinitionName", 0, 0);
             t.prop("Bool", inv, "bDropOnDeath", 0, 0);
@@ -3623,12 +3637,13 @@ fn off_spawn_from_pool_succeeding_post_begin_play_b_delete_me_still_tears_down()
 fn off_spawn_from_pool_rollback_cleans_base_and_attached_created_inside_destroyed() {
     use ow_vm::api::NativeCall;
 
-    // Sol r5 MED 2: if a succeeding `Destroyed()` callback creates a `Base`/`Attached` link to a surviving actor
-    // after `destroy_preflight` checked them and returns `Ok(())`, `Actor.Destroy` completes and marks the item
-    // destroyed (`needs_rollback_teardown == false`), yet `destroy_spawned` must still invoke
-    // `unlink_base_and_attached_for_rollback` so the surviving actor's `Attached` array and child's `Base` are clean.
+    // Sol r5 MED 2 (with #899's post-Destroyed unbase landed): if a succeeding `LostChild()` callback (fired by
+    // `SetOwner(None)` AFTER #899's unbase pass) creates a `Base`/`Attached` link to a surviving actor and returns
+    // `Ok(())`, `Actor.Destroy` completes and marks the item destroyed (`needs_rollback_teardown == false`), yet
+    // `destroy_spawned` must still invoke `unlink_base_and_attached_for_rollback` so the surviving actor's `Attached`
+    // array and child's `Base` are clean.
     let mut fx = OffPoolFixture::new(ParityMode::Off);
-    let (bal_weapon, _) = fx.make_balance("Bal_DestroyedLinks", fx.step_limit_destroyed_weapon_cls, false, 1, 50);
+    let (bal_weapon, _) = fx.make_balance("Bal_DestroyedLinks", fx.weapon_cls, false, 1, 50);
     let (bal_noop, _) = fx.make_balance("Bal_DestroyedLinksNoOp", fx.non_inv_cls, false, 1, 50);
     let burn_pool = fx.make_pool(
         "Pool_DestroyedLinksBurn",
@@ -3648,16 +3663,26 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_created_inside_destroye
     let base_pawn = fx.alloc(fx.pawn_cls, "Pawn_SurvivingBase");
     let attached_child = fx.alloc(fx.pawn_cls, "Pawn_SurvivingChild");
 
+    // Set `item.Owner = base_pawn` during `InitializeInventory` so `Actor.Destroy`'s `SetOwner(None)` calls
+    // `base_pawn.LostChild(item)` AFTER `Destroyed()` and after #899's unbase pass.
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let item = c.this.unwrap();
+        crate::hit::access::set(c.vm, item, "Owner", Value::Object(Some(base_pawn)))?;
+        Ok(Value::None)
+    }));
+
     let destroyed_actors: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
     let destroyed_ref = destroyed_actors.clone();
     fx.vm
         .override_script(
-            "WillowGame.WillowWeaponStepLimitDestroyed.Destroyed",
+            "Engine.Actor.LostChild",
             Rc::new(move |c: &mut NativeCall<'_>| {
-                let item = c.this.unwrap();
+                let &Value::Object(Some(item)) = c.arg(0)? else {
+                    return Ok(Value::None);
+                };
                 let first = destroyed_ref.borrow().is_empty();
                 destroyed_ref.borrow_mut().push(item);
-                // Create Base/Attached links AFTER destroy_preflight has already passed, then return Ok(()).
+                // Create Base/Attached links AFTER #899's post-Destroyed unbase pass, then return Ok(()).
                 crate::hit::access::set(c.vm, item, "Base", Value::Object(Some(base_pawn)))?;
                 let mut att = match get(c.vm, base_pawn, "Attached")? {
                     Some(Value::Array(a)) => (*a).clone(),
@@ -3695,24 +3720,25 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_created_inside_destroye
             ],
         )
         .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
 
     let destroyed = destroyed_actors.borrow().clone();
-    assert!(!destroyed.is_empty(), "Destroyed() must have run during rollback");
+    assert!(!destroyed.is_empty(), "LostChild() must have run during rollback");
     assert!(
         matches!(err, VmError::Script { ref message, .. } if message.contains("budget") && !message.contains("cleanup also failed")),
-        "expected clean budget exhaustion rollback after succeeding Destroyed(), got {err:?}"
+        "expected clean budget exhaustion rollback after succeeding LostChild(), got {err:?}"
     );
     let actors_after = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
     assert_eq!(actors_after, actors_before, "every rolled-back actor must be unregistered from Actors");
     assert_eq!(
         get(&mut fx.vm, base_pawn, "Attached").unwrap(),
         Some(Value::array(vec![])),
-        "surviving base's Attached array must be empty after rollback even when Destroyed() succeeded"
+        "surviving base's Attached array must be empty after rollback even when LostChild() succeeded"
     );
     assert_eq!(
         get(&mut fx.vm, attached_child, "Base").unwrap(),
         Some(Value::Object(None)),
-        "surviving child's Base must be cleared after rollback even when Destroyed() succeeded"
+        "surviving child's Base must be cleared after rollback even when LostChild() succeeded"
     );
     for actor in destroyed {
         assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, actor).unwrap());

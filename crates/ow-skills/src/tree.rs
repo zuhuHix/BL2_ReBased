@@ -28,10 +28,10 @@ use std::rc::Rc;
 use ow_attr::api::EvalCx;
 use ow_attr::eval::{elements, ensure_loaded, field, flag, object, required};
 use ow_combat::hit::bind;
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
-use ow_vm::api::{NativeCall, NativePack, Vm};
+use ow_vm::api::{IteratorResult, NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 
 use crate::skills::{DEPTH_BUDGET, SkillError, SkillType, int, read_skill};
@@ -578,6 +578,21 @@ impl SkillTree {
         }))
     }
 
+    /// `AllSkillsOfType(Type, out SkillDef)` (`NATIVE_SKILLS.md` §3, PR #881 r1 finding 6): returns the tree's skill
+    /// definitions of type `t` in tree order. Refuses `SkillType::Proficiency` with [`no_proficiencies`] when the tree
+    /// was built without the globals' proficiency skills.
+    pub fn skills_of_type(&self, t: SkillType) -> Result<Vec<ObjRef>, SkillError> {
+        if t == SkillType::Proficiency && !self.proficiencies_read {
+            return Err(no_proficiencies("AllSkillsOfType(Proficiency)"));
+        }
+        Ok(self
+            .skills
+            .iter()
+            .filter(|s| s.skill_type == t)
+            .map(|s| s.definition)
+            .collect())
+    }
+
     /// `HasTrainedASkillOfType(Type)`: a skill of that type with grade above 0 whose tier is unlocked. A skill outside
     /// every tier of that type is `NotYet { NotRead }`, and so is the Proficiency type on a tree built without them.
     pub fn has_trained_of_type(&self, t: SkillType) -> Result<bool, SkillError> {
@@ -820,6 +835,149 @@ fn skill_type_of_byte(b: u8) -> Option<SkillType> {
     })
 }
 
+/// Native iterator key for `PlayerSkillTree.AllSkillsOfType(byte SkillType, out SkillDefinition SkillDef)`.
+pub const ALL_SKILLS_OF_TYPE: &str = "PlayerSkillTree.AllSkillsOfType(byte,object)";
+
+/// Marker service ensuring [`register_initialize`] is idempotent when both [`Pack`] and [`init::Pack`] register
+/// on one VM.
+struct InitializeBound;
+
+/// Binds `WillowGame.PlayerSkillTree.Initialize` idempotently (zero duplicate keys and zero `native_shadows()`
+/// when both [`Pack`] and [`init::Pack`] register on one VM).
+pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<InitializeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    let init = NATIVE_PATHS[0];
+    bind(
+        vm,
+        init,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let this = this_tree(c, init)?;
+            let trees = install(c.vm)?;
+            if trees
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                .get(this)
+                .is_some()
+            {
+                return Ok(Value::None);
+            }
+            let Some(def) = obj_arg(c, 0)? else {
+                return Err(NotYet::not_read(
+                    "PlayerSkillTree.Initialize with no definition",
+                    RECORD,
+                )
+                .into());
+            };
+            let tree = {
+                let mut cx = EvalCx::new(&mut *c.vm);
+                let d = read_tree(&mut cx, def)?;
+                SkillTree::initialize(&mut cx, d, None)?
+            };
+            trees
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                .put(this, tree);
+            Ok(Value::None)
+        }),
+    )?;
+    if let Ok(id) = vm.find_function(init)
+        && vm.is_bound_unaudited(id)
+    {
+        vm.add_service(InitializeBound)?;
+    }
+    Ok(())
+}
+
+/// Marker service ensuring [`register_has_trained_a_skill_of_type`] is idempotent when both [`Pack`] and
+/// [`init::Pack`] register on one VM.
+struct HasTrainedASkillOfTypeBound;
+
+/// Binds `WillowGame.PlayerSkillTree.HasTrainedASkillOfType` idempotently (zero duplicate keys and zero
+/// `native_shadows()` when both [`Pack`] and [`init::Pack`] register on one VM).
+pub fn register_has_trained_a_skill_of_type(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<HasTrainedASkillOfTypeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    let trained = NATIVE_PATHS[5];
+    bind(
+        vm,
+        trained,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let b = match c.arg(0)? {
+                Value::Byte(b) => *b,
+                other => {
+                    return Err(VmError::Script {
+                        function: trained.to_string(),
+                        message: format!(
+                            "SkillType: expected a byte, found {}",
+                            other.kind_name()
+                        ),
+                    });
+                }
+            };
+            let t = skill_type_of_byte(b).ok_or_else(|| VmError::Script {
+                function: trained.to_string(),
+                message: format!("SkillType {b} is outside ESkillType"),
+            })?;
+            with_tree(c, trained, |_, tree| {
+                Ok(Value::Bool(tree.has_trained_of_type(t)?))
+            })
+        }),
+    )?;
+    if let Ok(id) = vm.find_function(trained)
+        && vm.is_bound_unaudited(id)
+    {
+        vm.add_service(HasTrainedASkillOfTypeBound)?;
+    }
+    Ok(())
+}
+
+/// Marker service ensuring [`register_all_skills_of_type`] is idempotent when both [`Pack`] and [`init::Pack`]
+/// register on one VM.
+struct AllSkillsOfTypeBound;
+
+/// Registers the `PlayerSkillTree.AllSkillsOfType(byte,object)` native iterator in `ParityMode::Off` only, reading
+/// from [`Trees`] (populated by `PlayerSkillTree.Initialize`) and preserving [`SkillTree::skills_of_type`]'s
+/// proficiency policy (PR #881 r1 finding 6). `ParityMode::Reference` binds nothing.
+pub fn register_all_skills_of_type(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<AllSkillsOfTypeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    vm.register_iterator(
+        ALL_SKILLS_OF_TYPE,
+        Rc::new(|c: &mut NativeCall<'_>| {
+            let b = match c.arg(0)? {
+                Value::Byte(b) => *b,
+                other => {
+                    return Err(VmError::Script {
+                        function: ALL_SKILLS_OF_TYPE.to_string(),
+                        message: format!("SkillType: expected a byte, found {}", other.kind_name()),
+                    });
+                }
+            };
+            let t = skill_type_of_byte(b).ok_or_else(|| VmError::Script {
+                function: ALL_SKILLS_OF_TYPE.to_string(),
+                message: format!("SkillType {b} is outside ESkillType"),
+            })?;
+            let defs = with_tree(c, ALL_SKILLS_OF_TYPE, |_, tree| tree.skills_of_type(t))?;
+            Ok(IteratorResult::new(
+                1,
+                defs.into_iter().map(|d| Value::Object(Some(d))).collect(),
+            ))
+        }),
+    )?;
+    vm.add_service(AllSkillsOfTypeBound)?;
+    Ok(())
+}
+
 /// The tree natives as a [`NativePack`]: `Initialize` builds the [`SkillTree`] of the object (a second call is a
 /// no-op, as the record says) marked as built without the globals' proficiencies (the field is not named in the
 /// record), so every answer about a proficiency is `NotYet`; the others read or change it. Not bound:
@@ -832,40 +990,8 @@ impl NativePack for Pack {
     fn register(&self, vm: &mut Vm) -> Result<(), VmError> {
         install(vm)?;
         register_player_skill_query(vm)?;
-        let [init, upgrade, set, spent, action, trained] = NATIVE_PATHS;
-        bind(
-            vm,
-            init,
-            Rc::new(move |c: &mut NativeCall<'_>| {
-                let this = this_tree(c, init)?;
-                let trees = install(c.vm)?;
-                if trees
-                    .try_borrow()
-                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
-                    .get(this)
-                    .is_some()
-                {
-                    return Ok(Value::None);
-                }
-                let Some(def) = obj_arg(c, 0)? else {
-                    return Err(NotYet::not_read(
-                        "PlayerSkillTree.Initialize with no definition",
-                        RECORD,
-                    )
-                    .into());
-                };
-                let tree = {
-                    let mut cx = EvalCx::new(&mut *c.vm);
-                    let d = read_tree(&mut cx, def)?;
-                    SkillTree::initialize(&mut cx, d, None)?
-                };
-                trees
-                    .try_borrow_mut()
-                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
-                    .put(this, tree);
-                Ok(Value::None)
-            }),
-        )?;
+        let [_init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
+        register_initialize(vm)?;
         bind(
             vm,
             upgrade,
@@ -918,31 +1044,8 @@ impl NativePack for Pack {
                 with_tree(c, action, |_, t| Ok(Value::Object(t.action_skill)))
             }),
         )?;
-        bind(
-            vm,
-            trained,
-            Rc::new(move |c: &mut NativeCall<'_>| {
-                let b = match c.arg(0)? {
-                    Value::Byte(b) => *b,
-                    other => {
-                        return Err(VmError::Script {
-                            function: trained.to_string(),
-                            message: format!(
-                                "SkillType: expected a byte, found {}",
-                                other.kind_name()
-                            ),
-                        });
-                    }
-                };
-                let t = skill_type_of_byte(b).ok_or_else(|| VmError::Script {
-                    function: trained.to_string(),
-                    message: format!("SkillType {b} is outside ESkillType"),
-                })?;
-                with_tree(c, trained, |_, tree| {
-                    Ok(Value::Bool(tree.has_trained_of_type(t)?))
-                })
-            }),
-        )?;
+        register_has_trained_a_skill_of_type(vm)?;
+        register_all_skills_of_type(vm)?;
         Ok(())
     }
 }
