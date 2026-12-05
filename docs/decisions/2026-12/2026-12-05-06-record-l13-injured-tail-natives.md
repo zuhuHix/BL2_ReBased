@@ -54,17 +54,20 @@ code, no dependency, and no bounds check changed.
     `WillowPlayerController.PlayUIAkEvent`, `WillowPlayerController.GetHUDMovie`, `PlayerSkillTree.AllSkillsOfType`,
     `GearboxDialogComponent.TriggerEvent`) plus `ParticleSystemComponent.SetTemplate`/`ActivateSystem` that are
     documented elsewhere or bound in other crates (`ow-mission`, `ow-inventory`) but not yet wired into `ow-combat`.
-- **Needs the hub (proposed rulings extending `2026-12-04-05`, Off only, gated by an explicit headless setting,
-  logged as harness inputs, Reference unchanged, UNVERIFIED):**
-  - **R1:** allow `TickPostProcessChainModifiers` to act as a logged presentation no-op when `PostProcessChainRecords`
-    is non-empty under the headless presentation setting (exact no-op when empty or `WorldInfo == None`, `NotRead`
-    without the setting);
-  - **R2:** decide whether `WillowPlayerStats.IncrementIntStat` on a non-None `PlayerStats` stays typed `NotRead`
-    until `MapProperty` and challenge managers are ported, or may log a headless stats/telemetry no-op under an
-    explicit setting;
-  - **R3:** under the headless presentation setting, allow `SetOnlyOwnerSee`/`SetIgnoreOwnerHidden`/
-    `SetDepthPriorityGroup`/`SetInWorldForeground` to write only their reflected properties, `SetAbsolute` to write
-    its three flags + `bNeedsUpdateTransform` without the attached/owned refresh, `SetFloatParameter` on
-    `Part_DownState_Screen` to skip the visual emitter-distribution lifetime clamp while updating `InstanceParameters`,
-    and `SetInstanceDataOwnerVisibility`/`SetOwnerNoSee` on owned components to skip the unread owner-component
-    refresh (consistent with `Actor.SetHidden` in `2026-12-04-05`).
+- **Approved Hub Rulings (`2026-12-05-06`, extending `2026-12-04-05`, `ParityMode::Off` only, gated by explicit
+  `HeadlessPresentation` setting, logged as harness inputs, `ParityMode::Reference` unchanged, UNVERIFIED):**
+  - **R1 (approved):** `TickPostProcessChainModifiers` keeps its exact no-op when `WorldInfo == None` or
+    `PostProcessChainRecords` is empty; when `PostProcessChainRecords` is non-empty, it emits a headless presentation
+    diagnostic log and returns `Ok(())` when `HeadlessPresentation` is enabled, or refuses write-free with typed
+    `NotRead`/`NotPorted` when disabled.
+  - **R2 (approved — strict option (a)):** `WillowBaseStats.IncrementIntStat` / `WillowPlayerStats.IncrementIntStat`
+    keeps `Accessed None` script skip when `PlayerStats == None`, and returns typed `NotRead` on a non-None
+    `PlayerStats` until `MapProperty` and challenge managers are ported (no silent stats drop).
+  - **R3 (approved):** under `HeadlessPresentation`, allow `SetOnlyOwnerSee`/`SetIgnoreOwnerHidden`/
+    `SetDepthPriorityGroup`/`SetInWorldForeground` to validate and write their reflected properties while skipping the
+    unread scene-proxy reattach, `SetAbsolute` to write its three flags + `bNeedsUpdateTransform` while skipping the
+    unread attached/owned transform refresh, `SetFloatParameter` on `Part_DownState_Screen` to skip the visual
+    emitter-distribution lifetime clamp while updating `InstanceParameters`, and
+    `SetInstanceDataOwnerVisibility`/`SetOwnerNoSee` on owned components to commit `bOwnerNoSee` + `bNeedsReattach`
+    while skipping the unread owner-component refresh (consistent with `Actor.SetHidden` in `2026-12-04-05`); each
+    refuses write-free with typed `NotRead`/`NotPorted` when `HeadlessPresentation` is disabled.

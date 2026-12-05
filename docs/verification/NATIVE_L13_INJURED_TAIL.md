@@ -1,7 +1,7 @@
 # Link 13 (`go_down`) injured-entry and injured-tick tail natives (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-L13-INJURED-TAIL-NATIVES`, analyst only (decision
-`2026-12-05-NNN`, placeholder pending hub numbering).
+`2026-12-05-06`).
 
 - **Scope.** Link 13 (`go_down`) enters `WillowPawn.PlayInjured` -> `WillowPlayerPawn.injured.BeginState`, where
   `GD_PlayerShared.injured.PlayerInjuredDefinition.InjuredBehaviors` runs `Behavior_PostProcessOverlay_0`, calling
@@ -213,7 +213,7 @@ machine over `WillowPlayerController.PostProcessOverlayList` (an array of
 - Receiver resident (`NotRead` if unloaded) and a `WillowPlayerController`; validate finite `DeltaTime`.
 - When `WorldInfo == None` or `PostProcessChainRecords` is empty (always true in headless worlds with no
   `LocalPlayer` chain pushed): exact no-op, zero writes!
-- When `PostProcessChainRecords` is non-empty: return typed `NotRead` (`"WillowPlayerController.TickPostProcessChainModifiers: non-empty PostProcessChainRecords"`) by default, or act as a logged presentation no-op if **Proposed Hub Ruling R1** (§6) is approved.
+- When `PostProcessChainRecords` is non-empty: emit a headless presentation diagnostic log and return `Ok(())` under **Approved Hub Ruling R1** (§6, `HeadlessPresentation` enabled), or refuse write-free with typed `NotRead`/`NotPorted` (`"WillowPlayerController.TickPostProcessChainModifiers: non-empty PostProcessChainRecords"`) when disabled.
 
 ---
 
@@ -265,7 +265,7 @@ machine over `WillowPlayerController.PostProcessOverlayList` (an array of
   `NATIVE_ATTACH_MESH_TO_PICKUP.md` (`ow-world/src/world/component_setters.rs`) across all matching components in
   index order, preflighting every component before writing any. (Note: if a matching component has an active `Owner`
   that triggers the unread deferred-reattach owner-component refresh, `SetOwnerNoSee` returns its existing typed
-  `NotRead` unless **Proposed Hub Ruling R3** in §6 covers headless owner-visibility presentation refresh.)
+  `NotRead`/`NotPorted` when `HeadlessPresentation` is disabled, or commit `bOwnerNoSee` + `bNeedsReattach` and skip the unread refresh under **Approved Hub Ruling R3** in §6.)
 
 ### 3.3 `WillowPlayerPawn.UpdateInjuredOverrideAnimNode()` (UNVERIFIED)
 
@@ -419,8 +419,7 @@ combat harness default), UnrealScript's `Context` skips the call as `Accessed No
 - On a `WillowPlayerStats` receiver: because `StatIDToStatArrayMapping` is an engine `MapProperty` not yet
   represented in the reflected property store, and `ChallengeManager` / `PlayerStatsNotifier` notifications are
   unread, return typed `NotRead` (`"WillowPlayerStats.IncrementIntStat: StatIDToStatArrayMapping and challenge/stats notifications"`) by default.
-- See **Proposed Hub Ruling R2** (§6) for an explicit Off-only headless stats/telemetry stand-in if a future
-  harness spawns a non-None `WillowPlayerStats`.
+- Under **Approved Hub Ruling R2** (§6, strict option), `WillowPlayerStats.IncrementIntStat` keeps typed `NotRead` on a non-None `PlayerStats` until `MapProperty` and challenge managers are ported (`PlayerStats == None` continues to skip via script `Accessed None`).
 
 ---
 
@@ -466,7 +465,7 @@ effects, zero scene/owner calls).
 - When `Owner != None` or `bAttached` is true (such as `ShowScreenParticle`, which calls `AttachComponent` right
   before `SetAbsolute(true, true, true)`): return typed `NotRead`
   (`"PrimitiveComponent.SetAbsolute: attached/owned transform update"`) by default, or apply **Proposed Hub
-  Ruling R3** (§6) to commit the four reflected flags and skip the headless transform-update refresh.
+  Ruling R3** (§6, approved) to commit the four reflected flags and skip the headless transform-update refresh.
 
 ### 5.3 `PrimitiveComponent.SetOnlyOwnerSee(bool)`, `SetIgnoreOwnerHidden(bool)`, `SetDepthPriorityGroup(ESceneDepthPriorityGroup)`, `SetInWorldForeground(bool)` (UNVERIFIED)
 
@@ -483,7 +482,7 @@ effects, zero scene/owner calls).
 **Off contract:**
 
 - By default: return typed `NotRead` (`"PrimitiveComponent.<Name>: overridable setter implementation not resolved"`).
-- Under **Proposed Hub Ruling R3** (§6, Off only, gated by an explicit headless presentation setting extending
+- Under **Approved Hub Ruling R3** (§6, Off only, gated by `HeadlessPresentation` extending
   `2026-12-04-05`): write the corresponding reflected property (`bOnlyOwnerSee`, `bIgnoreOwnerHidden`,
   `DepthPriorityGroup`, `bInWorldForeground`) and skip the unread rendering/scene proxy reattach.
 
@@ -537,11 +536,11 @@ effects, zero scene/owner calls).
   `(ParameterName, PSPT_Scalar, Param)` entry in `InstanceParameters` (no-op when `ParameterName == 'None'`),
   dry-running `check_write` before commit.
 - When `Template != None && Template.Name == 'Part_DownState_Screen'` (the exact L13 `GoToInjuredAndTargeted`
-  call!): return typed `NotRead` (`"ParticleSystemComponent.SetFloatParameter: Part_DownState_Screen emitter-distribution lifetime clamp"`) by default, or apply **Proposed Hub Ruling R3** (§6) to skip the visual emitter-distribution clamp and perform the exact `InstanceParameters` update.
+  call!): apply **Approved Hub Ruling R3** (§6) to log and skip the visual emitter-distribution clamp while performing the exact `InstanceParameters` update when `HeadlessPresentation` is enabled, or refuse write-free with typed `NotRead`/`NotPorted` (`"ParticleSystemComponent.SetFloatParameter: Part_DownState_Screen emitter-distribution lifetime clamp"`) when disabled.
 
 ---
 
-## 6. Proposed Hub Rulings (extending `2026-12-04-05`, pending hub approval)
+## 6. Approved Hub Rulings (`2026-12-05-06`, extending `2026-12-04-05`)
 
 Notice that **`SetupPostProcessOverlay` (when `Min == Max`), `UpdatePlayerPostProcessOverlay` (when `Min == Max`),
 `TickPostProcessChainModifiers` (when `PostProcessChainRecords` is empty), `WillowWeapon.bZoomed`,
@@ -549,31 +548,29 @@ Notice that **`SetupPostProcessOverlay` (when `Min == Max`), `UpdatePlayerPostPr
 `SkillAction != ISA_KilledEnemy`), `ActorComponent.SetTickGroup`, and `ParticleSystemComponent.SetMaterialParameter`**
 require **zero** stand-ins — their read native behavior runs directly in `ParityMode::Off`!
 
-Only the following three headless presentation/stats boundaries need a hub decision (all **Off only**, gated by an
-explicit headless setting, logged as harness inputs, `Reference` unchanged, **UNVERIFIED**):
+The following three headless presentation/stats rulings are settled in decision `2026-12-05-06` (all **Off only**, gated
+by `HeadlessPresentation`, logged as harness inputs, `Reference` unchanged, **UNVERIFIED**):
 
-- **Proposed Ruling R1 (`TickPostProcessChainModifiers` non-empty chains):** Keep exact no-op when
-  `WorldInfo == None` or `PostProcessChainRecords` is empty. When `PostProcessChainRecords` is non-empty under the
-  headless presentation setting (extending `2026-12-04-05`), allow `TickPostProcessChainModifiers` to act as a
-  logged presentation no-op instead of refusing on DOF traces and material-effect shader updates. (Without the
-  setting, keep typed `NotRead`.)
-- **Proposed Ruling R2 (`WillowPlayerStats.IncrementIntStat`):** Keep `Accessed None` skip when `PlayerStats ==
-  None` (the current combat harness state). If a future headless world spawns a non-None `WillowPlayerStats`,
-  decide whether to (a) keep typed `NotRead` until `MapProperty` and challenge managers are ported, or (b) allow a
-  logged headless stats/telemetry no-op under an explicit setting (matching `WillowLeviathanService` telemetry in
-  `go_down.rs` and `2026-12-04-05`).
-- **Proposed Ruling R3 (Headless `ShowScreenParticle` / `SetBehindView` rendering-component setters):** Under an
-  explicit headless presentation setting extending `2026-12-04-05` (logged as harness inputs, `Reference`
-  unchanged, `UNVERIFIED`):
-  1. allow `PrimitiveComponent.SetOnlyOwnerSee`, `SetIgnoreOwnerHidden`, `SetDepthPriorityGroup`, and
-     `SetInWorldForeground` to write only their reflected properties (`bOnlyOwnerSee`, `bIgnoreOwnerHidden`,
+- **Approved Ruling R1 (`TickPostProcessChainModifiers` non-empty chains):** Keep exact no-op when
+  `WorldInfo == None` or `PostProcessChainRecords` is empty. When `PostProcessChainRecords` is non-empty under
+  `HeadlessPresentation` (extending `2026-12-04-05`), `TickPostProcessChainModifiers` emits a headless presentation
+  diagnostic log and returns `Ok(())` instead of refusing on DOF traces and material-effect shader updates. (Without
+  `HeadlessPresentation`, refuse write-free with typed `NotRead`/`NotPorted`.)
+- **Approved Ruling R2 (`WillowPlayerStats.IncrementIntStat` — strict option):** Keep `Accessed None` skip when
+  `PlayerStats == None` (the current combat harness state). On a non-None `WillowPlayerStats`, keep typed `NotRead`
+  until `MapProperty` and challenge managers are ported (no silent stats drop).
+- **Approved Ruling R3 (Headless `ShowScreenParticle` / `SetBehindView` rendering-component setters):** Under
+  `HeadlessPresentation` extending `2026-12-04-05` (logged as harness inputs, `Reference` unchanged, `UNVERIFIED`;
+  refuse write-free with typed `NotRead`/`NotPorted` when disabled):
+  1. `PrimitiveComponent.SetOnlyOwnerSee`, `SetIgnoreOwnerHidden`, `SetDepthPriorityGroup`, and
+     `SetInWorldForeground` validate and write their reflected properties (`bOnlyOwnerSee`, `bIgnoreOwnerHidden`,
      `DepthPriorityGroup`, `bInWorldForeground`) and skip the unresolved scene-proxy reattach;
-  2. allow `PrimitiveComponent.SetAbsolute` to write `AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`,
+  2. `PrimitiveComponent.SetAbsolute` writes `AbsoluteTranslation`, `AbsoluteRotation`, `AbsoluteScale`,
      and `bNeedsUpdateTransform = true`, skipping the unread attached/owned transform refresh;
-  3. allow `ParticleSystemComponent.SetFloatParameter` on `Part_DownState_Screen` to skip the visual
+  3. `ParticleSystemComponent.SetFloatParameter` on `Part_DownState_Screen` logs and skips the visual
      emitter-distribution `max(30.0, Param)` clamp while still performing the exact `InstanceParameters` update;
-  4. optionally allow `WillowPawn.SetInstanceDataOwnerVisibility` (and `PrimitiveComponent.SetOwnerNoSee` on owned
-     components) to commit `bOwnerNoSee` + `bNeedsReattach` while skipping the unread owner-component refresh
+  4. `WillowPawn.SetInstanceDataOwnerVisibility` (and `PrimitiveComponent.SetOwnerNoSee` on owned
+     components) commits `bOwnerNoSee` + `bNeedsReattach` while skipping the unread owner-component refresh
      (consistent with `Actor.SetHidden`'s approved component-refresh skip in `2026-12-04-05`).
 
 ---
@@ -598,7 +595,7 @@ All tests use invented packages/classes built with the existing synthetic test h
    - `Min != Max` returns typed `NotRead` with zero partial writes on `PostProcessOverlayList`.
 2. **`TickPostProcessChainModifiers`:**
    - `WorldInfo == None` or empty `PostProcessChainRecords` is an exact no-op.
-   - Non-empty `PostProcessChainRecords` returns typed `NotRead` (or logged no-op under R1 if approved).
+   - Non-empty `PostProcessChainRecords` returns typed `NotRead`/`NotPorted` when `HeadlessPresentation` is disabled, and logs a presentation no-op under Approved Ruling R1 when enabled.
 3. **`WillowWeapon.bZoomed`:**
    - Returns `false` for `ZST_NotZoomed (0)` and `true` for `ZST_ZoomingIn (1)`, `ZST_Zoomed (2)`,
      `ZST_ZoomingOut (3)`, with zero writes.
@@ -620,17 +617,16 @@ All tests use invented packages/classes built with the existing synthetic test h
      `PEM_PlayerDown (19)`: exact no-op, zero writes.
    - Unloaded `BehaviorProviderDefinition` refuses with `NotRead`.
 8. **`WillowBaseStats.IncrementIntStat`:**
-   - Non-`WillowPlayerStats` receiver refuses with `NotRead`; `WillowPlayerStats` refuses with `NotRead` (or logs
-     headless no-op if R2 is approved).
+   - Non-`WillowPlayerStats` receiver refuses with `NotRead`; `WillowPlayerStats` refuses with `NotRead` (Approved Ruling R2, strict option).
 9. **`SetTickGroup`, `SetAbsolute`, `SetOnlyOwnerSee` / `SetIgnoreOwnerHidden` / `SetDepthPriorityGroup` /
    `SetInWorldForeground`, `SetMaterialParameter`, `SetFloatParameter`:**
    - `SetTickGroup` writes `TickGroup` cleanly.
    - `SetAbsolute` defaults omitted args to current flags, writes all three + `bNeedsUpdateTransform = true` when
-     unattached/unowned, and refuses (or skips refresh under R3) when attached/owned.
+     unattached/unowned, and refuses when `HeadlessPresentation` is disabled or skips refresh under Approved Ruling R3 when attached/owned.
    - `SetMaterialParameter` updates existing `(Name, PSPT_Material)` entry in place or appends one, updating
      `bIsViewRelevanceDirty`; `'None'` name is a no-op.
    - `SetFloatParameter` updates existing `(Name, PSPT_Scalar)` entry in place or appends one on normal templates,
-     and refuses (or skips visual clamp under R3) when `Template.Name == 'Part_DownState_Screen'`.
+     and refuses when `HeadlessPresentation` is disabled or skips visual clamp under Approved Ruling R3 when `Template.Name == 'Part_DownState_Screen'`.
 
 ---
 

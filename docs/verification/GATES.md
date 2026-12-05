@@ -70,8 +70,10 @@ already-bound vs. already-documented-elsewhere vs. newly read natives, reads 13 
 `WillowBaseStats.IncrementIntStat` via `WillowPlayerStats`, `ActorComponent.SetTickGroup`,
 `PrimitiveComponent.SetAbsolute` / `SetOnlyOwnerSee` / `SetIgnoreOwnerHidden` / `SetDepthPriorityGroup` /
 `SetInWorldForeground`, and `ParticleSystemComponent.SetMaterialParameter` / `SetFloatParameter`), and proposes Hub
-rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved. UNVERIFIED in
-game. Decision `2026-12-05-NNN` (placeholder pending hub numbering).
+rulings R1-R3 approved in `2026-12-05-06` (extending `2026-12-04-05`, Off only: R1 `TickPostProcessChainModifiers`
+logged presentation no-op under `HeadlessPresentation`, R2 `WillowPlayerStats.IncrementIntStat` strict `NotRead` on
+non-None `PlayerStats`, R3 headless presentation property commits for `ShowScreenParticle`/`SetBehindView` component
+setters). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-06`.
 
 **ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
 docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
