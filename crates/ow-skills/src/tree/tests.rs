@@ -1762,3 +1762,79 @@ fn preflight_branch_resident_propagates_malformed_tier_skills_field_error() {
     );
     assert_eq!(vm.space.heap.committed_writes(), before);
 }
+
+/// Sol r4 finding 3: `register_initialize` and `register_has_trained_a_skill_of_type` must NOT install their
+/// idempotency markers when the target native was not yet declared on the VM; declaring the natives later and
+/// registering `tree::Pack` binds both cleanly with zero `native_shadows()`.
+#[test]
+fn register_initialize_and_has_trained_defer_markers_until_actually_bound() {
+    use ow_core::ObjectPath;
+    use ow_object::heap::ObjectSpace;
+    use ow_vm::api::{FunctionDecl, NativePack};
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    vm.audit_native_shadows();
+
+    // 1. Called before WillowGame.PlayerSkillTree natives are declared -> skips without setting markers.
+    register_initialize(&mut vm).unwrap();
+    register_has_trained_a_skill_of_type(&mut vm).unwrap();
+
+    // 2. Declare WillowGame.PlayerSkillTree.Initialize and HasTrainedASkillOfType later.
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let pst_cls = vm
+        .space
+        .classes
+        .define("WillowGame.PlayerSkillTree", Some(obj_cls), vec![])
+        .unwrap();
+    let p_def = PropertyDecl::new(vm.space.names.intern("Definition"), PropKind::Object { class: obj_cls });
+    let f_init = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(NATIVE_PATHS[0]).unwrap(),
+                "PlayerSkillTree.Initialize(object)",
+            )
+            .with_owner(pst_cls)
+            .with_params(vec![p_def]),
+        )
+        .unwrap();
+    vm.declare_method(pst_cls, "Initialize", None, f_init).unwrap();
+
+    let p_type = PropertyDecl::new(vm.space.names.intern("SkillType"), PropKind::Byte { enum_: None });
+    let r_bool = PropertyDecl::new(vm.space.names.intern("ReturnValue"), PropKind::Bool);
+    let f_trained = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(NATIVE_PATHS[5]).unwrap(),
+                "PlayerSkillTree.HasTrainedASkillOfType(byte)",
+            )
+            .with_owner(pst_cls)
+            .with_params(vec![p_type])
+            .with_result(r_bool),
+        )
+        .unwrap();
+    vm.declare_method(pst_cls, "HasTrainedASkillOfType", None, f_trained)
+        .unwrap();
+
+    assert!(!vm.is_bound_unaudited(f_init));
+    assert!(!vm.is_bound_unaudited(f_trained));
+
+    // 3. Registering the full Pack now binds both natives; subsequent calls remain idempotent with 0 shadows.
+    Pack.register(&mut vm).unwrap();
+    assert!(vm.is_bound_unaudited(f_init), "Initialize must be bound once declared");
+    assert!(
+        vm.is_bound_unaudited(f_trained),
+        "HasTrainedASkillOfType must be bound once declared"
+    );
+    register_initialize(&mut vm).unwrap();
+    register_has_trained_a_skill_of_type(&mut vm).unwrap();
+    assert!(
+        vm.native_shadows().is_empty(),
+        "expected 0 native shadows, got {:?}",
+        vm.native_shadows()
+    );
+}
