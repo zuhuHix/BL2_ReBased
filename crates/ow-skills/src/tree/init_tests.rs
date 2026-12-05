@@ -882,3 +882,63 @@ fn reset_delegate_with_none_object_defaults_to_listener_and_unbound_client_reset
     assert_eq!(res.ret, Value::Int(3));
     assert_eq!(*seen.borrow(), vec![(Some(c), 3)]);
 }
+
+/// Regression: an uncallable `UpdateSkillsAfterTreeReset` or `__OnSkillTreeReset__Delegate` target on a skill tree
+/// listener must fail in `preflight_reset` via `Vm::check_call` BEFORE `st.reset(...)` mutates the skill tree or
+/// writes any heap state.
+#[test]
+fn reset_skill_tree_preflights_listener_delegate_and_update_skills_via_check_call() {
+    // 1. Uncallable UpdateSkillsAfterTreeReset (unbound native) refuses before tree reset.
+    let mut x = fx();
+    let c = x.controller;
+    let tree_obj = x.make(TREE_CLASS);
+    x.set(c, "PlayerSkillTree", Value::Object(Some(tree_obj)));
+    x.set(c, "Role", Value::Byte(ROLE_AUTHORITY));
+    seed_initialized_tree(&mut x.vm, tree_obj);
+    let reset_fn = x.vm.find_function(RESET_PATH).unwrap();
+    // Leave UpdateSkillsAfterTreeReset unbound (only attach ClientResetSkillTree).
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.ClientResetSkillTree",
+        |_| Ok(Value::None),
+    );
+    install_listeners(&mut x.vm).unwrap().borrow_mut().register(tree_obj, c);
+    let before_writes = x.vm.space.heap.committed_writes();
+    let err = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::UnboundNative { .. } | VmError::NotYet(_)),
+        "expected check_call refusal on UpdateSkillsAfterTreeReset, got {err:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before_writes, "zero writes on UpdateSkillsAfterTreeReset refusal");
+    // Verify skill tree grades were NOT reset (still 3 spent points!).
+    let spent = install(&mut x.vm).unwrap().borrow().get(tree_obj).unwrap().points_spent().unwrap();
+    assert_eq!(spent, 3, "skill tree must stay unmutated after check_call refusal");
+
+    // 2. Uncallable __OnSkillTreeReset__Delegate (unbound native) refuses before tree reset.
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.UpdateSkillsAfterTreeReset",
+        |_| Ok(Value::None),
+    );
+    let del_fn = x.vm.space.names.intern("OnResetCallback");
+    x.set(
+        c,
+        "__OnSkillTreeReset__Delegate",
+        Value::Delegate(Some(DelegateValue { object: None, function: del_fn })),
+    );
+    let before_writes = x.vm.space.heap.committed_writes();
+    let err2 = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap_err();
+    assert!(
+        matches!(err2, VmError::UnboundNative { .. } | VmError::NotYet(_)),
+        "expected check_call refusal on delegate, got {err2:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before_writes, "zero writes on delegate refusal");
+    let spent2 = install(&mut x.vm).unwrap().borrow().get(tree_obj).unwrap().points_spent().unwrap();
+    assert_eq!(spent2, 3, "skill tree must stay unmutated after delegate check_call refusal");
+}

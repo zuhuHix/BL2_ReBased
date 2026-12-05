@@ -230,8 +230,10 @@ fn read_reset_delegate(vm: &Vm, listener: ObjRef) -> Result<Option<(ObjRef, Stri
     }
 }
 
-/// Validates a single reset listener (load-free): resident, a `WillowGame.WillowPlayerController`, and if its
-/// `__OnSkillTreeReset__Delegate` is bound to a live non-pending-kill target, that target is resident.
+/// Validates a single reset listener (load-free): resident, a `WillowGame.WillowPlayerController`, if its
+/// `__OnSkillTreeReset__Delegate` is bound to a live non-pending-kill target, that target is resident and its
+/// method passes `check_prepared` + `check_call`, and the listener's `UpdateSkillsAfterTreeReset` (when declared)
+/// passes `check_prepared` + `check_call`.
 fn validate_reset_listener(vm: &Vm, listener: ObjRef) -> Result<(), VmError> {
     require_resident(vm, listener, "ResetSkillTree: skill tree listener")?;
     if !is_a(&vm.space, listener, CONTROLLER_CLASS).map_err(crate::skills::SkillError::from)? {
@@ -241,10 +243,46 @@ fn validate_reset_listener(vm: &Vm, listener: ObjRef) -> Result<(), VmError> {
         )
         .into());
     }
-    if let Some((target, _)) = read_reset_delegate(vm, listener)?
+    if let Some((target, func_name)) = read_reset_delegate(vm, listener)?
         && !is_pending_kill(vm, target)?
     {
         require_resident(vm, target, "ResetSkillTree: __OnSkillTreeReset__Delegate target")?;
+        let (t_class, t_state) = {
+            let o = vm.space.heap.get(target)?;
+            (o.class, o.state)
+        };
+        match vm.find_loaded_method(t_class, &func_name, t_state) {
+            None => {
+                return Err(NotYet::not_read(
+                    "ResetSkillTree: __OnSkillTreeReset__Delegate target class code is not loaded (a load is a write)",
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+            Some(Some(func)) => {
+                vm.check_prepared(func)?;
+                vm.check_call(func, vec![Value::Int(0)])?;
+            }
+            Some(None) => {}
+        }
+    }
+    let (l_class, l_state) = {
+        let o = vm.space.heap.get(listener)?;
+        (o.class, o.state)
+    };
+    match vm.find_loaded_method(l_class, "UpdateSkillsAfterTreeReset", l_state) {
+        None => {
+            return Err(NotYet::not_read(
+                "ResetSkillTree: UpdateSkillsAfterTreeReset class code is not loaded (a load is a write)",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        Some(Some(func)) => {
+            vm.check_prepared(func)?;
+            vm.check_call(func, Vec::new())?;
+        }
+        Some(None) => {}
     }
     Ok(())
 }
