@@ -114,7 +114,12 @@ impl Toy {
         };
 
         let actor = def_cls("Engine.Actor", object, vec![("bDeleteMe", PropKind::Bool)], true);
-        let pawn = def_cls("Engine.Pawn", actor, vec![], true);
+        let pawn = def_cls(
+            "Engine.Pawn",
+            actor,
+            vec![("BalanceDefinitionState", PropKind::Struct(bal_state_struct))],
+            true,
+        );
         let gbx_pawn = def_cls("GearboxFramework.GearboxPawn", pawn, vec![], true);
         let willow_pawn = def_cls(
             "WillowGame.WillowPawn",
@@ -135,16 +140,22 @@ impl Toy {
             "WillowGame.WillowAIPawn",
             willow_pawn,
             vec![
-                ("BalanceDefinitionState", PropKind::Struct(bal_state_struct)),
                 ("MyWillowMind", obj.clone()),
                 ("bInjured", PropKind::Byte { enum_: None }),
             ],
             true,
         );
         let vehicle = def_cls("WillowGame.WillowVehicle", pawn, vec![], true);
+        let base_balance = def_cls("Engine.BaseBalanceDefinition", object, vec![], true);
         let ai_balance = def_cls(
             "WillowGame.AIPawnBalanceDefinition",
-            object,
+            base_balance,
+            vec![("Champion", PropKind::Bool)],
+            true,
+        );
+        let _veh_balance = def_cls(
+            "WillowGame.VehicleBalanceDefinition",
+            base_balance,
             vec![("Champion", PropKind::Bool)],
             true,
         );
@@ -418,7 +429,7 @@ fn is_charmed_reads_charmed_parent_across_pawn_classes() {
 }
 
 #[test]
-fn is_champion_delegates_to_targetable_rule_and_refuses_unread_vehicle() {
+fn is_champion_delegates_to_targetable_rule_for_ai_pawns_and_vehicles() {
     let mut t = Toy::new(ParityMode::Off);
     for (cls, name) in [
         (t.pawn, "P"),
@@ -445,15 +456,20 @@ fn is_champion_delegates_to_targetable_rule_and_refuses_unread_vehicle() {
     assert_eq!(t.call_method(ai, "IsChampion", vec![]).unwrap(), Value::Bool(true));
     assert_eq!(t.call(AI_PAWN_IS_CHAMPION, ai, vec![]).unwrap(), Value::Bool(true));
 
+    // WillowVehicle shares the same balance-delegating IsChampion rule (VehicleBalanceDefinition.Champion).
     let veh = t.make(t.vehicle, "Runner");
-    match t.call_method(veh, "IsChampion", vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead via inherited lookup for WillowVehicle.IsChampion, got {other:?}"),
-    }
-    match t.call(VEHICLE_IS_CHAMPION, veh, vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-        other => panic!("expected NotRead via explicit binding for WillowVehicle.IsChampion, got {other:?}"),
-    }
+    assert_eq!(t.call_method(veh, "IsChampion", vec![]).unwrap(), Value::Bool(false));
+    assert_eq!(t.call(VEHICLE_IS_CHAMPION, veh, vec![]).unwrap(), Value::Bool(false));
+
+    let veh_bal_cls = t.vm.space.classes.by_path("WillowGame.VehicleBalanceDefinition").unwrap();
+    let veh_bal = t.make(veh_bal_cls, "VehBalDef");
+    let vst = t.make_struct(t.bal_state_struct, &[("BalanceDefinition", Value::Object(Some(veh_bal)))]);
+    t.set(veh, "BalanceDefinitionState", vst);
+    assert_eq!(t.call(VEHICLE_IS_CHAMPION, veh, vec![]).unwrap(), Value::Bool(false));
+
+    t.set(veh_bal, "Champion", Value::Bool(true));
+    assert_eq!(t.call_method(veh, "IsChampion", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(t.call(VEHICLE_IS_CHAMPION, veh, vec![]).unwrap(), Value::Bool(true));
 }
 
 /// `#841` section 3: verifies the exact swapped Shock/Corrosive mapping (`1->1, 2->3, 4->2, 7->4`).
@@ -1328,10 +1344,15 @@ fn non_resident_receivers_and_reference_mode_are_handled_cleanly() {
         .space
         .alloc_stand_in(t.ai_pawn, "ShortPawn", Origin::Default { class: t.ai_pawn })
         .unwrap();
-    for path in [IS_CHARMED, AI_PAWN_IS_CHAMPION, PLAY_TECH_DEATH, CHECK_INJURED] {
+    for (path, expected) in [
+        (IS_CHARMED, Missing::NotRead),
+        (AI_PAWN_IS_CHAMPION, Missing::NotPorted),
+        (PLAY_TECH_DEATH, Missing::NotRead),
+        (CHECK_INJURED, Missing::NotRead),
+    ] {
         match t.call(path, short_pawn, vec![]) {
-            Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{path}: {n}"),
-            other => panic!("expected NotRead for non-resident receiver on {path}, got {other:?}"),
+            Err(VmError::NotYet(n)) => assert_eq!(n.missing, expected, "{path}: {n}"),
+            other => panic!("expected {expected:?} for non-resident receiver on {path}, got {other:?}"),
         }
     }
 
