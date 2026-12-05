@@ -23,6 +23,8 @@ across eleven Rust files on `origin/main` (`67c36a1af`):
 - `crates/ow-vm/src/interp/convert.rs:174`
 - `crates/ow-vm/src/interp/delegate.rs:183`
 
+All recommendations in sections 1-5 and section 6.2 apply to `ParityMode::Off` only, leaving `ParityMode::Reference` untouched; section 6.1 separately notes the `ParityMode::Reference` UCRT hex-float handling.
+
 ## Summary matrix (`origin/main` `67c36a1af`)
 
 | `origin/main` site | Question / stop | Native or script finding (own words) | Recommended `ParityMode::Off` change | Confidence | Status |
