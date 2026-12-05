@@ -4485,3 +4485,53 @@ fn gaps_pre_sol_matinee_preflight_and_partial_writes() {
     assert_eq!(x.get(rnd, "RandomInfo").elements().unwrap().len(), 0, "RandomInfo must not be resized");
     assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
 }
+
+/// Wave 3 Class E hardening (#911): non-finite `BlendTime`, child `Weight`, or overflowing `(1.0 - w) * blend_time`
+/// in `SetActiveChild` (`BlendByAimState` / `BlendSwitch`) refuses write-free in preflight and before writing
+/// `BlendTimeToGo`.
+#[test]
+fn anim_node_init_set_active_child_rejects_non_finite_blend_time_and_weight_write_free() {
+    use crate::world::anim_node_init::{plan, write_head};
+
+    let mut x = Fx::new();
+    let blend_base = x.vm.space.classes.by_path(BLEND).unwrap();
+    let aim_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeBlendByAimState", blend_base, &[
+        ("TargetWeight", arr(PropKind::Float)),
+        ("ActiveChildIndex", PropKind::Int),
+        ("BlendTimeToGo", PropKind::Float),
+        ("bCurrentAimAtTarget", PropKind::Bool),
+        ("BlendTime", PropKind::Float),
+    ]);
+    let comp = x.component();
+    let node = x.vm.space.alloc(aim_cls, "AimBad", None, Origin::Runtime).unwrap();
+    slots_of(&mut x, node, &[(None, 0.5, false, 1.0), (None, 0.5, false, 1.0)]);
+
+    // 1. NaN BlendTime refuses write-free in plan().
+    x.set(node, "BlendTime", Value::Float(f32::NAN));
+    let before = x.vm.space.heap.committed_writes();
+    match plan(&x.vm, comp, &[node], None) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+        other => panic!("expected VmError::Script for NaN BlendTime, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 2. Non-finite child Weight refuses write-free in plan().
+    x.set(node, "BlendTime", Value::Float(0.25));
+    slots_of(&mut x, node, &[(None, f32::NAN, false, 1.0), (None, 0.5, false, 1.0)]);
+    let before = x.vm.space.heap.committed_writes();
+    match plan(&x.vm, comp, &[node], None) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("non-finite"), "{message}"),
+        other => panic!("expected VmError::Script for NaN child Weight, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 3. Overflowing `(1.0 - w) * blend_time` refuses before writing BlendTimeToGo.
+    x.set(node, "BlendTime", Value::Float(f32::MAX));
+    slots_of(&mut x, node, &[(None, -2.0, false, 1.0), (None, 3.0, false, 1.0)]);
+    let before = x.vm.space.heap.committed_writes();
+    assert!(matches!(plan(&x.vm, comp, &[node], None), Err(VmError::Script { .. })));
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+    // Direct write_head also rejects without writing Inf into BlendTimeToGo.
+    assert!(matches!(write_head(&mut x.vm, comp, node, None), Err(VmError::Script { .. })));
+    assert_eq!(x.get(node, "BlendTimeToGo"), Value::Float(0.0));
+}

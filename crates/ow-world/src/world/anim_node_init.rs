@@ -1099,7 +1099,8 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
         }
         Kind::BlendByAimState => {
             read(vm, node, "bCurrentAimAtTarget")?;
-            read(vm, node, "BlendTime")?;
+            let blend_time = float(&read(vm, node, "BlendTime")?);
+            preflight_blend_time_finite(vm, &children, blend_time)?;
             let aim = match object_of(&read(vm, component, "Owner")?) {
                 Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN) => {
                     if !resident(vm, o)? {
@@ -1115,11 +1116,12 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
             let def_sw = read(vm, node, "DefaultSwitch")?;
             let switches = elements(&read(vm, node, "ChildSwitches")?, "ChildSwitches")?;
             read(vm, node, "CurrentSwitch")?;
-            read(vm, node, "BlendTime")?;
+            let blend_time = float(&read(vm, node, "BlendTime")?);
             if let Value::Name(def_sw) = def_sw
                 && def_sw != NameId::NONE
                 && let Some(idx) = switches.iter().position(|v| matches!(v, Value::Name(n) if *n == def_sw))
             {
+                preflight_blend_time_finite(vm, &children, blend_time)?;
                 preflight_blend_list_replay(vm, node, &children, i32::try_from(idx).unwrap_or(0))?;
             }
         }
@@ -1282,6 +1284,24 @@ fn invoke_replay_anim(vm: &mut Vm, seq: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Write-free numeric guard for `SetActiveChild` blend-time arithmetic (`(1.0 - w) * blend_time`).
+fn preflight_blend_time_finite(vm: &Vm, children: &[Value], blend_time: f32) -> Result<(), VmError> {
+    if !blend_time.is_finite() {
+        return Err(script(format!("SetActiveChild: BlendTime is not finite ({blend_time})")));
+    }
+    if blend_time > 0.0 {
+        for slot in children {
+            let w = float(&field(vm, slot, "Weight", "AnimBlendChild")?);
+            if !w.is_finite() || !((1.0 - w) * blend_time).is_finite() {
+                return Err(script(format!(
+                    "SetActiveChild: non-finite blend weight ({w}) or BlendTimeToGo for BlendTime {blend_time}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `AnimNodeBlendList::SetActiveChild(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.1).
 fn set_active_child_blend_list(
     vm: &mut Vm,
@@ -1290,6 +1310,9 @@ fn set_active_child_blend_list(
     child_index: i32,
     blend_time: f32,
 ) -> Result<(), VmError> {
+    if !blend_time.is_finite() {
+        return Err(script(format!("SetActiveChild: BlendTime is not finite ({blend_time})")));
+    }
     let mut list = slots(vm, node)?;
     let n = list.len();
     let ci = usize::try_from(child_index).ok().filter(|&i| i < n).unwrap_or(0);
@@ -1314,11 +1337,17 @@ fn set_active_child_blend_list(
             } else {
                 float(&field(vm, &list[ci], "Weight", "AnimBlendChild")?)
             };
+            if !w.is_finite() {
+                return Err(script(format!("SetActiveChild: child Weight is not finite ({w})")));
+            }
             (1.0 - w) * blend_time
         } else {
             blend_time
         }
     };
+    if !eff.is_finite() {
+        return Err(script(format!("SetActiveChild: BlendTimeToGo is not finite ({eff})")));
+    }
     let mut tw = vec![Value::Float(0.0); n];
     if n > 0 {
         tw[ci] = Value::Float(1.0);
@@ -1350,6 +1379,9 @@ fn set_target_anim_slot(
     child_index: i32,
     blend_time: f32,
 ) -> Result<(), VmError> {
+    if !blend_time.is_finite() {
+        return Err(script(format!("SetTargetAnim: BlendTime is not finite ({blend_time})")));
+    }
     let mut list = slots(vm, node)?;
     let n = list.len();
     let ci = usize::try_from(child_index).ok().filter(|&i| i < n).unwrap_or(0);
@@ -1360,14 +1392,23 @@ fn set_target_anim_slot(
         0.0
     } else if n > 0 {
         let w_ci = float(&field(vm, &list[ci], "Weight", "AnimBlendChild")?);
+        if !w_ci.is_finite() {
+            return Err(script(format!("SetTargetAnim: child Weight is not finite ({w_ci})")));
+        }
         let scale = match usize::try_from(old_target).ok().filter(|&i| i < n) {
             None => 1.0 - w_ci,
             Some(old_i) => {
                 let w_old = float(&field(vm, &list[old_i], "Weight", "AnimBlendChild")?);
+                if !w_old.is_finite() {
+                    return Err(script(format!("SetTargetAnim: old child Weight is not finite ({w_old})")));
+                }
                 (1.0 - w_ci).max(w_old)
             }
         };
         let raw = scale * blend_time;
+        if !raw.is_finite() {
+            return Err(script(format!("SetTargetAnim: BlendTimeToGo is not finite ({raw})")));
+        }
         if raw < 1e-5 { 0.0 } else { raw }
     } else {
         0.0
