@@ -132,3 +132,27 @@ landing first so every cross-reference resolves on `main`.
   synchronous `InjuredDefOverridePath` loading, skeletal pose evaluation / `SpaceBases` bone transform lookup, live
   PhysX rigid-body filter sync, and non-headless particle/audio/coordinated-effect rendering remain `NotRead` /
   `LayerAbsent` / `NotPorted`.
+- **Pre-Sol alignment with finalized PR `#884` (`83de18143`, 2026-12-05):**
+  - `GetVehicleLifetimeManager`: resolves `WorldInfo` and checks `NetMode` first (absent world or `NM_Client` returns
+    `None` with zero writes without requiring `Actors`), verifies `WillowGame.VehicleLifetimeManager` is an `Engine.Actor`
+    subclass on the creation path only, handles `Ok(None)` spawn results cleanly, and tracks `class_code_loads` in
+    `after_counted_writes`.
+  - `NotifySetCinematicMode`: wraps the commit loop with `after_counted_writes` on top of whole-list write-free
+    `preflight_set_hidden` (requiring `HeadlessPresentation` only on vehicles with non-empty `Components`, writing
+    `bHidden` + `bNetDirty`).
+  - `SetAnchor`: validates `NewAnchor` class load-free without requiring residency on the human-controlled pawn path
+    (only requires `NewAnchor` residency when writing `NewAnchor.AnchoredPawn` for non-human pawns).
+  - `GetBoneLocation`: drops unconditional `SkeletalMesh` residency, checks `ParentAnimComponent` residency and
+    `SpaceBases`, and returns typed `LayerAbsent` on any populated pose (own or parent) while retaining L14-R1
+    `(0, 0, 0)` + log on empty `SpaceBases`.
+  - `PushEffect`/`PopEffect`: runs load-free target-proxy check before `TheDefinition == None` (proxy + `None` def ->
+    write-free `NotRead`), drops residency check on reference-only `Target`, applies the single consistent clamp rule
+    (clamping non-finite, negative `EffectDuration`, and `StartingPercent >= 1.0` to `0.0`), and implements tracked-slot
+    `PopEffect` (sets `bPendingDelete = true` + logs + returns `true` on matching active slot; returns `false`
+    write-free with zero logs on miss; refuses write-free with `NotRead` when slot metadata is untracked).
+  - `Emitter.SetTemplate`: preflights and commits conditional `TickGroup = TG_PostUpdateWork` when
+    `bPostUpdateTickGroup` is true while keeping the `None`-component `bDestroyOnSystemFinish` write unconditional.
+  - `SetRBCollidesWithChannel`: preflights `check_write` before the live rigid-body check and uses exact layer string
+    `"a physics layer (rigid bodies)"`.
+  - `SetLocation`: retains Lane E's `#831` alignment and adds non-colliding zero-stand-in-log coverage under
+    `HeadlessNoGeometryTeleport`.

@@ -460,7 +460,19 @@ fn fx(parity: ParityMode) -> Fx {
         &[
             ("SkeletalMesh", obj_k.clone(), 1),
             ("SpaceBases", PropKind::Array(Box::new(PropKind::Int)), 1),
+            ("ParentAnimComponent", obj_k.clone(), 1),
             ("PhysicsAssetInstance", obj_k.clone(), 1),
+        ],
+    );
+    let tg_enum = def_enum(
+        &mut vm,
+        "Core.Object.ETickingGroup",
+        &[
+            "TG_PreAsyncWork",
+            "TG_DuringAsyncWork",
+            "TG_PostAsyncWork",
+            "TG_PostUpdateWork",
+            "TG_EffectsUpdateWork",
         ],
     );
     let psc = def_class(
@@ -473,6 +485,7 @@ fn fx(parity: ParityMode) -> Fx {
             ("bCheckForKillWhileIdle", PropKind::Bool, 1),
             ("EmitterInstances", PropKind::Array(Box::new(PropKind::Int)), 1),
             ("Template", obj_k.clone(), 1),
+            ("TickGroup", PropKind::Byte { enum_: Some(tg_enum) }, 1),
         ],
     );
     let emitter = def_class(
@@ -993,15 +1006,29 @@ fn pawn_set_anchor_rules() {
     assert_eq!(get(&mut x.vm, pawn, "Anchor").unwrap(), Some(Value::Object(None)));
     assert_eq!(get(&mut x.vm, pawn, "LastAnchor").unwrap(), Some(Value::Object(Some(nav2))));
 
-    // Unloaded NewAnchor -> NotRead before any write.
+    // #884 §2.7: on the human-controlled pawn path (bIsHumanPlayer == true), NewAnchor is validated for class without
+    // requiring residency (succeeds with unloaded NavigationPoint handle without loading it).
     let cold_nav = x
         .vm
         .space
         .alloc_stand_in(x.nav_point, "ColdNav", Origin::Resource { package: 0, index: -1 })
         .unwrap();
+    set(&mut x.vm, wi, "TimeSeconds", Value::Float(30.0)).unwrap();
+    let loads_before = x.vm.defs.load_transitions();
+    x.vm.call(x.f_set_anchor, Some(pawn), vec![Value::Object(Some(cold_nav))]).unwrap();
+    assert_eq!(x.vm.defs.load_transitions(), loads_before, "unloaded NewAnchor must not be loaded on human path");
+    assert_eq!(get(&mut x.vm, pawn, "Anchor").unwrap(), Some(Value::Object(Some(cold_nav))));
+    assert_eq!(get(&mut x.vm, pawn, "LastAnchor").unwrap(), Some(Value::Object(Some(cold_nav))));
+    assert_eq!(get(&mut x.vm, pawn, "LastValidAnchorTime").unwrap(), Some(Value::Float(30.0)));
+
+    // Non-human pawn (bIsHumanPlayer == false) with unloaded NewAnchor -> refuses write-free with NotRead (because
+    // NewAnchor.AnchoredPawn would be written).
+    let ai_pawn = make(&mut x.vm, x.player_pawn, "AIPawn");
+    set(&mut x.vm, ai_pawn, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(&mut x.vm, ai_pawn, "Controller", Value::Object(Some(ai_ctrl))).unwrap();
     let before = counters(&x.vm);
     assert!(matches!(
-        x.vm.call(x.f_set_anchor, Some(pawn), vec![Value::Object(Some(cold_nav))]),
+        x.vm.call(x.f_set_anchor, Some(ai_pawn), vec![Value::Object(Some(cold_nav))]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(counters(&x.vm), before);
@@ -1155,13 +1182,51 @@ fn skeletal_mesh_get_bone_location() {
         Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
     ));
 
-    // Under approved L14-R1 (HeadlessPresentation ON) -> (0, 0, 0) + harness input log line.
+    // Under approved L14-R1 (HeadlessPresentation ON) -> (0, 0, 0) + harness input log line, even when SkeletalMesh
+    // handle is unloaded (#884 §3.2: mesh residency is not required unless reading mesh data).
     enable_headless_presentation(&mut x.vm).unwrap();
     assert_eq!(
         x.vm.call(x.f_get_bone_loc, Some(comp), vec![Value::Name(hips)]).unwrap().ret,
         zero
     );
     assert!(x.vm.log.iter().any(|l| l == GET_BONE_LOCATION_HEADLESS_LINE));
+    let cold_mesh = x
+        .vm
+        .space
+        .alloc_stand_in(x.object, "ColdMesh", Origin::Resource { package: 0, index: -1 })
+        .unwrap();
+    set(&mut x.vm, comp, "SkeletalMesh", Value::Object(Some(cold_mesh))).unwrap();
+    assert_eq!(
+        x.vm.call(x.f_get_bone_loc, Some(comp), vec![Value::Name(hips)]).unwrap().ret,
+        zero
+    );
+
+    // Populated own SpaceBases -> typed LayerAbsent even with HeadlessPresentation ON (#884 §3.2).
+    set(&mut x.vm, comp, "SpaceBases", Value::array(vec![Value::Int(1)])).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_get_bone_loc, Some(comp), vec![Value::Name(hips)]),
+        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
+    set(&mut x.vm, comp, "SpaceBases", Value::array(vec![])).unwrap();
+
+    // Populated ParentAnimComponent.SpaceBases -> typed LayerAbsent; unloaded ParentAnimComponent -> NotRead.
+    let parent_comp = make(&mut x.vm, x.skel_comp, "ParentSkelComp");
+    set(&mut x.vm, parent_comp, "SpaceBases", Value::array(vec![Value::Int(1)])).unwrap();
+    set(&mut x.vm, comp, "ParentAnimComponent", Value::Object(Some(parent_comp))).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_get_bone_loc, Some(comp), vec![Value::Name(hips)]),
+        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
+    let cold_parent = x
+        .vm
+        .space
+        .alloc_stand_in(x.skel_comp, "ColdParent", Origin::Resource { package: 0, index: -1 })
+        .unwrap();
+    set(&mut x.vm, comp, "ParentAnimComponent", Value::Object(Some(cold_parent))).unwrap();
+    assert!(matches!(
+        x.vm.call(x.f_get_bone_loc, Some(comp), vec![Value::Name(hips)]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
 }
 
 /// §6.10: PrimitiveComponent.SetRBCollidesWithChannel.
@@ -1199,6 +1264,16 @@ fn set_rb_collides_with_channel_updates_single_bit() {
     assert!(matches!(
         x.vm.call(x.f_set_rb_collides, Some(comp), vec![Value::Byte(99), Value::Bool(true)]),
         Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
+
+    // #884 §3.3: live rigid body (`BodyInstance != None`) returns LayerAbsent("a physics layer (rigid bodies)") write-free.
+    let body = make(&mut x.vm, x.object, "LiveBody");
+    set(&mut x.vm, comp, "BodyInstance", Value::Object(Some(body))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_rb_collides, Some(comp), vec![Value::Byte(0), Value::Bool(true)]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::LayerAbsent("a physics layer (rigid bodies)")
     ));
     assert_eq!(counters(&x.vm), before);
 }
@@ -1430,17 +1505,276 @@ fn presentation_natives_headless_gating_and_noops() {
         Value::Float(0.0)
     );
 
-    assert_eq!(
+    // Untracked Processes entry (CoordinatedEffectProcess has no Threads field in this fixture):
+    // #884 §4.6 requires write-free NotRead rather than guessing false/true.
+    let before = counters(&x.vm);
+    assert!(matches!(
         x.vm.call(
             x.f_pop_effect,
             Some(coord),
             vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(Some(target))]
+        ),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+}
+
+/// #884 r1+r2 alignment tests:
+/// - GetVehicleLifetimeManager on NM_Client or absent WorldInfo with NO Actors service installed -> None, 0 writes.
+/// - NotifySetCinematicMode with component-free vehicle succeeds without HeadlessPresentation (bHidden + bNetDirty,
+///   0 logs), and a later vehicle refusal leaves earlier vehicles untouched.
+/// - Emitter.SetTemplate conditional TickGroup = TG_PostUpdateWork when bPostUpdateTickGroup is true.
+/// - PushEffect/PopEffect target-proxy check runs BEFORE TheDefinition == None; unloaded non-proxy Target succeeds;
+///   negative EffectDuration + StartingPercent > 1.0 clamps to 0.0; tracked-slot PopEffect sets bPendingDelete + logs +
+///   returns true on match and returns false write-free with 0 logs on miss.
+#[test]
+fn r2_884_vlm_cinematic_emitter_tick_group_and_coordinator_refinements() {
+    // 1. GetVehicleLifetimeManager without Actors service: absent WorldInfo -> None; NM_Client -> None (0 writes).
+    {
+        let mut x = fx(ParityMode::Off);
+        let g = make(&mut x.vm, x.globals, "Globals");
+        let before = counters(&x.vm);
+        assert_eq!(x.vm.call(x.f_get_vlm, Some(g), vec![]).unwrap().ret, Value::Object(None));
+        assert_eq!(counters(&x.vm), before);
+
+        // Provide WorldInfo via WorldInfo.Outer/Actors absent? Use WorldQuery? Actually resolve_world_info checks
+        // receiver.WorldInfo or Actors::world_info. Give Globals a WorldInfo prop on a subclass with NM_Client!
+        let wi = make(&mut x.vm, x.world_info, "ClientWI");
+        set(&mut x.vm, wi, "NetMode", Value::Byte(3)).unwrap(); // NM_Client
+        let g_with_wi_cls = def_class(
+            &mut x.vm,
+            "WillowGame.GlobalsWithWI",
+            Some(x.globals),
+            &[("WorldInfo", PropKind::Object { class: x.object }, 1)],
+        );
+        let g2 = make(&mut x.vm, g_with_wi_cls, "GlobalsClient");
+        set(&mut x.vm, g2, "WorldInfo", Value::Object(Some(wi))).unwrap();
+        let before = counters(&x.vm);
+        assert_eq!(x.vm.call(x.f_get_vlm, Some(g2), vec![]).unwrap().ret, Value::Object(None));
+        assert_eq!(counters(&x.vm), before);
+    }
+
+    // 2. NotifySetCinematicMode: component-free vehicle commits bHidden + bNetDirty with HeadlessPresentation OFF (0 logs);
+    //    later vehicle with Components refuses NotPorted leaving earlier component-free vehicle completely untouched.
+    {
+        let mut x = fx(ParityMode::Off);
+        let vlm_cls = x.vm.space.classes.by_path("WillowGame.VehicleLifetimeManager").unwrap();
+        let vlm = make(&mut x.vm, vlm_cls, "VLM");
+        let veh_empty = make(&mut x.vm, x.actor, "VehEmpty");
+        let veh_comps = make(&mut x.vm, x.actor, "VehComps");
+        let comp = make(&mut x.vm, x.prim_comp, "Comp");
+        set(&mut x.vm, veh_comps, "Components", Value::array(vec![Value::Object(Some(comp))])).unwrap();
+
+        // Component-free vehicle alone -> succeeds without HeadlessPresentation, writes bHidden + bNetDirty, 0 logs.
+        set(&mut x.vm, vlm, "AllVehicles", Value::array(vec![Value::Object(Some(veh_empty))])).unwrap();
+        x.vm.call(x.f_notify_cinematic, Some(vlm), vec![Value::Bool(true)]).unwrap();
+        assert_eq!(get(&mut x.vm, veh_empty, "bHidden").unwrap(), Some(Value::Bool(true)));
+        assert_eq!(get(&mut x.vm, veh_empty, "bNetDirty").unwrap(), Some(Value::Bool(true)));
+        assert!(x.vm.log.is_empty());
+
+        // [veh_empty (would change to false), veh_comps (has Components, HeadlessPresentation OFF)] -> NotPorted,
+        // leaving veh_empty's bHidden == true and bNetDirty == false untouched!
+        set(&mut x.vm, veh_empty, "bNetDirty", Value::Bool(false)).unwrap();
+        set(&mut x.vm, veh_comps, "bHidden", Value::Bool(true)).unwrap();
+        set(
+            &mut x.vm,
+            vlm,
+            "AllVehicles",
+            Value::array(vec![Value::Object(Some(veh_empty)), Value::Object(Some(veh_comps))]),
         )
-        .unwrap()
-        .ret,
-        Value::Bool(false)
-    );
-    assert!(x.vm.log.iter().any(|l| l == POP_EFFECT_HEADLESS_LINE));
+        .unwrap();
+        let before = counters(&x.vm);
+        assert!(matches!(
+            x.vm.call(x.f_notify_cinematic, Some(vlm), vec![Value::Bool(false)]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+        ));
+        assert_eq!(counters(&x.vm), before);
+        assert_eq!(get(&mut x.vm, veh_empty, "bHidden").unwrap(), Some(Value::Bool(true)));
+        assert_eq!(get(&mut x.vm, veh_empty, "bNetDirty").unwrap(), Some(Value::Bool(false)));
+    }
+
+    // 3. Emitter.SetTemplate conditional TickGroup = TG_PostUpdateWork (3) when bPostUpdateTickGroup is true.
+    {
+        let mut x = fx(ParityMode::Off);
+        enable_headless_presentation(&mut x.vm).unwrap();
+        let emitter = make(&mut x.vm, x.emitter, "Emit");
+        let psc = make(&mut x.vm, x.psc, "PSC");
+        let tpl = make(&mut x.vm, x.object, "Tpl");
+        set(&mut x.vm, emitter, "ParticleSystemComponent", Value::Object(Some(psc))).unwrap();
+        set(&mut x.vm, emitter, "bPostUpdateTickGroup", Value::Bool(true)).unwrap();
+        set(&mut x.vm, psc, "TickGroup", Value::Byte(0)).unwrap();
+
+        x.vm.call(x.f_emitter_set_tpl, Some(emitter), vec![Value::Object(Some(tpl)), Value::Bool(true)]).unwrap();
+        assert_eq!(get(&mut x.vm, psc, "Template").unwrap(), Some(Value::Object(Some(tpl))));
+        assert_eq!(get(&mut x.vm, psc, "TickGroup").unwrap(), Some(Value::Byte(3)));
+        assert_eq!(get(&mut x.vm, emitter, "bDestroyOnSystemFinish").unwrap(), Some(Value::Bool(true)));
+
+        // Preflight atomicity: if bPostUpdateTickGroup is true and the component lacks TickGroup, SetTemplate refuses
+        // write-free before modifying Template or bDestroyOnSystemFinish.
+        let bare_psc_cls = def_class(
+            &mut x.vm,
+            "Engine.BarePSCNoTickGroup",
+            Some(x.object),
+            &[("Template", PropKind::Object { class: x.object }, 1)],
+        );
+        let bare_psc = make(&mut x.vm, bare_psc_cls, "BarePSC");
+        let emitter2 = make(&mut x.vm, x.emitter, "EmitBare");
+        set(&mut x.vm, emitter2, "ParticleSystemComponent", Value::Object(Some(bare_psc))).unwrap();
+        set(&mut x.vm, emitter2, "bPostUpdateTickGroup", Value::Bool(true)).unwrap();
+        let before = counters(&x.vm);
+        assert!(x.vm.call(x.f_emitter_set_tpl, Some(emitter2), vec![Value::Object(Some(tpl)), Value::Bool(true)]).is_err());
+        assert_eq!(counters(&x.vm), before);
+        assert_eq!(get(&mut x.vm, bare_psc, "Template").unwrap(), Some(Value::Object(None)));
+        assert_eq!(get(&mut x.vm, emitter2, "bDestroyOnSystemFinish").unwrap(), Some(Value::Bool(false)));
+    }
+
+    // 4. PushEffect & PopEffect: proxy target before TheDefinition == None, unloaded non-proxy target,
+    //    negative EffectDuration + StartingPercent > 1.0 clamp, and tracked-slot PopEffect (true + bPendingDelete,
+    //    false write-free on miss).
+    {
+        let mut x = fx(ParityMode::Off);
+        enable_headless_presentation(&mut x.vm).unwrap();
+        let obj_k = PropKind::Object { class: x.object };
+        let proxy_cls = def_class(&mut x.vm, "WillowGame.StatusEffectProxyActor", Some(x.actor), &[]);
+        let proxy = make(&mut x.vm, proxy_cls, "ProxyTarget");
+        let edef = make(&mut x.vm, x.effect_def, "Def1");
+        let edef2 = make(&mut x.vm, x.effect_def, "Def2");
+        let owner = make(&mut x.vm, x.actor, "Owner");
+        let other_owner = make(&mut x.vm, x.actor, "OtherOwner");
+        let target = make(&mut x.vm, x.actor, "Target");
+        let cold_target = x
+            .vm
+            .space
+            .alloc_stand_in(x.actor, "ColdTarget", Origin::Resource { package: 0, index: -1 })
+            .unwrap();
+
+        // Build tracked-slot CoordinatedEffectProcess with Threads array of CoordinatedEffectThread.
+        let thread_sid = def_struct(
+            &mut x.vm,
+            "WillowGame.WillowEffectCoordinator.CoordinatedEffectThread",
+            &[
+                ("EffectDefinition", obj_k.clone(), 1),
+                ("EffectOwner", obj_k.clone(), 1),
+                ("bPendingDelete", PropKind::Bool, 1),
+            ],
+        );
+        let tracked_proc_sid = def_struct(
+            &mut x.vm,
+            "WillowGame.WillowEffectCoordinator.TrackedProcess",
+            &[
+                ("Target", obj_k.clone(), 1),
+                ("Threads", PropKind::Array(Box::new(PropKind::Struct(thread_sid))), 1),
+            ],
+        );
+        let tracked_coord_cls = def_class(
+            &mut x.vm,
+            "WillowGame.TrackedEffectCoordinator",
+            Some(x.object),
+            &[
+                ("Processes", PropKind::Array(Box::new(PropKind::Struct(tracked_proc_sid))), 1),
+                ("SupportedEffects", PropKind::Array(Box::new(obj_k)), 1),
+            ],
+        );
+        let coord = make(&mut x.vm, tracked_coord_cls, "TrackedCoord");
+
+        // 4a. Proxy target with TheDefinition == None -> write-free NotRead on BOTH PushEffect and PopEffect!
+        let before = counters(&x.vm);
+        assert!(matches!(
+            x.vm.call(x.f_push_effect, Some(coord), vec![Value::Object(Some(proxy)), Value::Object(None), Value::Object(None)]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        ));
+        assert!(matches!(
+            x.vm.call(x.f_pop_effect, Some(coord), vec![Value::Object(Some(proxy)), Value::Object(None), Value::Object(None)]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        ));
+        assert_eq!(counters(&x.vm), before);
+
+        // 4b. Unloaded non-proxy Target succeeds in PushEffect; negative EffectDuration + StartingPercent > 1.0 clamps to 0.0!
+        set(&mut x.vm, edef, "EffectDuration", Value::Float(4.0)).unwrap();
+        let loads_before = x.vm.defs.load_transitions();
+        assert_eq!(
+            x.vm.call(
+                x.f_push_effect,
+                Some(coord),
+                vec![Value::Object(Some(cold_target)), Value::Object(Some(edef)), Value::Object(Some(owner)), Value::Float(0.25)]
+            )
+            .unwrap()
+            .ret,
+            Value::Float(3.0)
+        );
+        assert_eq!(x.vm.defs.load_transitions(), loads_before, "PushEffect must not load Target");
+
+        set(&mut x.vm, edef, "EffectDuration", Value::Float(-5.0)).unwrap();
+        assert_eq!(
+            x.vm.call(
+                x.f_push_effect,
+                Some(coord),
+                vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(Some(owner)), Value::Float(2.0)]
+            )
+            .unwrap()
+            .ret,
+            Value::Float(0.0)
+        );
+        assert_eq!(
+            x.vm.call(
+                x.f_push_effect,
+                Some(coord),
+                vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(Some(owner)), Value::Float(f32::NAN)]
+            )
+            .unwrap()
+            .ret,
+            Value::Float(0.0)
+        );
+
+        // 4c. Tracked-slot PopEffect: miss returns false write-free with 0 logs; match sets bPendingDelete=true + logs + returns true;
+        //     second call (already bPendingDelete=true) returns false write-free with 0 logs!
+        let active_thread = Value::structure(
+            thread_sid,
+            vec![Value::Object(Some(edef)), Value::Object(Some(owner)), Value::Bool(false)],
+        );
+        let proc_entry = Value::structure(
+            tracked_proc_sid,
+            vec![Value::Object(Some(target)), Value::array(vec![active_thread])],
+        );
+        set(&mut x.vm, coord, "Processes", Value::array(vec![proc_entry])).unwrap();
+
+        let log_before = x.vm.log.len();
+        let writes_before = x.vm.space.heap.committed_writes();
+        assert_eq!(
+            x.vm.call(x.f_pop_effect, Some(coord), vec![Value::Object(Some(target)), Value::Object(Some(edef2)), Value::Object(Some(owner))])
+                .unwrap()
+                .ret,
+            Value::Bool(false)
+        );
+        assert_eq!(
+            x.vm.call(x.f_pop_effect, Some(coord), vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(Some(other_owner))])
+                .unwrap()
+                .ret,
+            Value::Bool(false)
+        );
+        assert_eq!(x.vm.space.heap.committed_writes(), writes_before, "miss must be write-free");
+        assert_eq!(x.vm.log.len(), log_before, "miss must emit zero logs");
+
+        // Matching call -> sets bPendingDelete = true, logs POP_EFFECT_HEADLESS_LINE, returns true.
+        assert_eq!(
+            x.vm.call(x.f_pop_effect, Some(coord), vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(Some(owner))])
+                .unwrap()
+                .ret,
+            Value::Bool(true)
+        );
+        assert_eq!(x.vm.log.last().map(String::as_str), Some(POP_EFFECT_HEADLESS_LINE));
+        // Second call sees bPendingDelete == true -> returns false with 0 writes and 0 new logs.
+        let log_after = x.vm.log.len();
+        let writes_after = x.vm.space.heap.committed_writes();
+        assert_eq!(
+            x.vm.call(x.f_pop_effect, Some(coord), vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(Some(owner))])
+                .unwrap()
+                .ret,
+            Value::Bool(false)
+        );
+        assert_eq!(x.vm.space.heap.committed_writes(), writes_after);
+        assert_eq!(x.vm.log.len(), log_after);
+    }
 }
 
 /// NATIVE_AI_CLEAR_STATE.md §2 (PR #913): `WillowPawn.IsSplitScreen()` ignores `this`, writes/loads nothing, returns

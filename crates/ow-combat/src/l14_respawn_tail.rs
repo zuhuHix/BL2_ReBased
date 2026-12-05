@@ -161,15 +161,16 @@ fn after_partial_writes(e: VmError) -> VmError {
     }
 }
 
-fn marks(vm: &Vm) -> (u64, u64, u64) {
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
     (
         vm.space.heap.committed_writes(),
         vm.rng.draws(),
         vm.defs.load_transitions(),
+        vm.class_code_loads(),
     )
 }
 
-fn after_counted_writes(vm: &Vm, before: (u64, u64, u64), e: VmError) -> VmError {
+fn after_counted_writes(vm: &Vm, before: (u64, u64, u64, u64), e: VmError) -> VmError {
     if marks(vm) != before {
         after_partial_writes(e)
     } else {
@@ -431,14 +432,13 @@ fn req_finite_float_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<f32,
     }
 }
 
-fn opt_finite_float_arg(c: &NativeCall<'_>, i: usize, default: f32, what: &str) -> Result<f32, VmError> {
+fn opt_float_arg(c: &NativeCall<'_>, i: usize, default: f32, what: &str) -> Result<f32, VmError> {
     if !c.has(i) {
         return Ok(default);
     }
     match c.arg(i)? {
+        Value::Float(f) => Ok(*f),
         Value::None => Ok(default),
-        Value::Float(f) if f.is_finite() => Ok(*f),
-        Value::Float(f) => Err(bad(what, format!("argument {i} holds non-finite float {f}"))),
         other => Err(bad(what, format!("argument {i} holds {}, not a float", other.kind_name()))),
     }
 }
@@ -747,7 +747,8 @@ fn pawn_set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     resident(c.vm, me)?;
     let new_anchor = req_obj_arg(c, 0, WHAT)?;
     if let Some(na) = new_anchor {
-        resident(c.vm, na)?;
+        // #884 §2.7: validate Engine.NavigationPoint class from the handle without loading; residency is required
+        // only when NewAnchor.AnchoredPawn will actually be written (non-human-controlled pawn path).
         if !is_a(c.vm, na, "Engine.NavigationPoint")? {
             return Err(bad(
                 WHAT,
@@ -756,14 +757,18 @@ fn pawn_set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
 
-    let wi = require_world_info(c.vm, me, WHAT)?;
-    let (_, time_seconds) = read_finite_float(c.vm, wi, "TimeSeconds", WHAT)?;
-
     let (p_anchor, old_anchor) = read_obj(c.vm, me, "Anchor", WHAT)?;
     let (p_last_anchor, _) = read_obj(c.vm, me, "LastAnchor", WHAT)?;
     let (p_last_valid_time, _) = read_float(c.vm, me, "LastValidAnchorTime", WHAT)?;
     let (_, controller) = read_obj(c.vm, me, "Controller", WHAT)?;
     let (_, driven_vehicle) = read_obj(c.vm, me, "DrivenVehicle", WHAT)?;
+
+    let time_seconds = if old_anchor.is_some() || new_anchor.is_some() {
+        let wi = require_world_info(c.vm, me, WHAT)?;
+        read_finite_float(c.vm, wi, "TimeSeconds", WHAT)?.1
+    } else {
+        0.0
+    };
 
     let clear_old = if let Some(old) = old_anchor {
         resident(c.vm, old)?;
@@ -805,6 +810,7 @@ fn pawn_set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             None => false,
         };
         if !is_human {
+            resident(c.vm, na)?;
             let (p_na_pawn, _) = read_obj(c.vm, na, "AnchoredPawn", WHAT)?;
             check_write(c.vm, na, p_na_pawn, &Value::Object(Some(me)), WHAT)?;
             Some((na, p_na_pawn))
@@ -815,22 +821,27 @@ fn pawn_set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         None
     };
 
-    // Commit in native order.
-    if let Some((old, p_old_pawn, p_old_time)) = clear_old {
-        c.vm.space.write(old, PropAddr::scalar(p_old_pawn), Value::Object(None))?;
-        c.vm.space
-            .write(old, PropAddr::scalar(p_old_time), Value::Float(time_seconds))?;
-    }
-    c.vm.space.write(me, PropAddr::scalar(p_anchor), Value::Object(new_anchor))?;
-    if let Some(na) = new_anchor {
-        c.vm.space
-            .write(me, PropAddr::scalar(p_last_valid_time), Value::Float(time_seconds))?;
-        c.vm.space.write(me, PropAddr::scalar(p_last_anchor), Value::Object(Some(na)))?;
-        if let Some((na_ref, p_na_pawn)) = set_new_anchored {
+    // Commit in native order (marking any unexpected post-write failure `after_partial_writes`).
+    let before = marks(c.vm);
+    let commit = (|| -> Result<(), VmError> {
+        if let Some((old, p_old_pawn, p_old_time)) = clear_old {
+            c.vm.space.write(old, PropAddr::scalar(p_old_pawn), Value::Object(None))?;
             c.vm.space
-                .write(na_ref, PropAddr::scalar(p_na_pawn), Value::Object(Some(me)))?;
+                .write(old, PropAddr::scalar(p_old_time), Value::Float(time_seconds))?;
         }
-    }
+        c.vm.space.write(me, PropAddr::scalar(p_anchor), Value::Object(new_anchor))?;
+        if let Some(na) = new_anchor {
+            c.vm.space
+                .write(me, PropAddr::scalar(p_last_valid_time), Value::Float(time_seconds))?;
+            c.vm.space.write(me, PropAddr::scalar(p_last_anchor), Value::Object(Some(na)))?;
+            if let Some((na_ref, p_na_pawn)) = set_new_anchored {
+                c.vm.space
+                    .write(na_ref, PropAddr::scalar(p_na_pawn), Value::Object(Some(me)))?;
+            }
+        }
+        Ok(())
+    })();
+    commit.map_err(|e| after_counted_writes(c.vm, before, e))?;
     Ok(Value::None)
 }
 
@@ -848,11 +859,17 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         return Ok(Value::Object(current));
     }
 
-    let wi = require_world_info(c.vm, me, WHAT)?;
+    // #884 §2.8: resolve WorldInfo and check NetMode FIRST — absent world or NM_Client returns None with zero writes
+    // and without requiring the actor spawning service.
+    let Some(wi) = resolve_world_info(c.vm, me, WHAT)? else {
+        return Ok(Value::Object(None));
+    };
+    resident(c.vm, wi)?;
     if net_mode_matches(c.vm, wi, "NM_Client", WHAT)? {
         return Ok(Value::Object(None));
     }
 
+    // Creation path only (live world with NetMode != NM_Client): require Actors service & level WorldInfo.
     let Some(actors_svc) = c.vm.service::<ow_world::actors::Actors>() else {
         return Err(NotYet::layer_absent(
             "WillowGlobals.GetVehicleLifetimeManager: lazy VehicleLifetimeManager spawn",
@@ -898,21 +915,42 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
             Err(e) => return Err(after_counted_writes(c.vm, before, e)),
         },
     };
+    let Some(actor_class) = c.vm.space.classes.by_path("Engine.Actor") else {
+        return Err(after_counted_writes(
+            c.vm,
+            before,
+            NotYet::not_read("WillowGlobals.GetVehicleLifetimeManager: Engine.Actor class is not registered", RECORD).into(),
+        ));
+    };
+    if !c.vm.space.classes.is_child_of(vlm_class, actor_class) {
+        return Err(after_counted_writes(
+            c.vm,
+            before,
+            bad(WHAT, format!("{VLM_CLASS} is not an Engine.Actor subclass")),
+        ));
+    }
     // Verify required scalar bool declarations on the manager class before spawning.
     for field in ["Initialized", "bNetDirty"] {
-        let p = c
-            .vm
-            .space
-            .prop(vlm_class, field)
-            .ok_or_else(|| bad(WHAT, format!("{VLM_CLASS} declares no {field}")))?;
-        let d = c
-            .vm
-            .space
-            .classes
-            .decl(p)
-            .ok_or_else(|| bad(WHAT, format!("{field} has no declaration")))?;
+        let Some(p) = c.vm.space.prop(vlm_class, field) else {
+            return Err(after_counted_writes(
+                c.vm,
+                before,
+                bad(WHAT, format!("{VLM_CLASS} declares no {field}")),
+            ));
+        };
+        let Some(d) = c.vm.space.classes.decl(p) else {
+            return Err(after_counted_writes(
+                c.vm,
+                before,
+                bad(WHAT, format!("{field} has no declaration")),
+            ));
+        };
         if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
-            return Err(bad(WHAT, format!("{VLM_CLASS}.{field} is not declared as a scalar bool")));
+            return Err(after_counted_writes(
+                c.vm,
+                before,
+                bad(WHAT, format!("{VLM_CLASS}.{field} is not declared as a scalar bool")),
+            ));
         }
     }
 
@@ -957,9 +995,14 @@ fn notify_set_cinematic_mode(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     for veh in vehicles.into_iter().flatten() {
         plans.push(preflight_set_hidden(c.vm, veh, in_cinematic, WHAT)?);
     }
-    for plan in plans {
-        commit_set_hidden(c.vm, plan)?;
-    }
+    let before = marks(c.vm);
+    let commit = (|| -> Result<(), VmError> {
+        for plan in plans {
+            commit_set_hidden(c.vm, plan)?;
+        }
+        Ok(())
+    })();
+    commit.map_err(|e| after_counted_writes(c.vm, before, e))?;
     Ok(Value::None)
 }
 
@@ -1108,26 +1151,35 @@ fn get_bone_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, space_bases) = read_any_array(c.vm, me, "SpaceBases", WHAT)?;
 
     let bone_is_none = c.vm.space.names.text(bone_name).eq_ignore_ascii_case("None");
-    let Some(mesh) = skel_mesh.filter(|_| !bone_is_none) else {
+    let Some(_mesh) = skel_mesh.filter(|_| !bone_is_none) else {
         return Ok(c.vm.space.classes.zero_value(&PropKind::Struct(vector_sid)));
     };
-    resident(c.vm, mesh)?;
+    // #884 §3.2: do NOT require SkeletalMesh residency solely to refuse or return the headless stand-in.
+    // Inspect ParentAnimComponent and SpaceBases:
+    let parent_populated = if let Some(parent) = read_opt_obj(c.vm, me, "ParentAnimComponent", WHAT)? {
+        resident(c.vm, parent)?;
+        let (_, parent_bases) = read_any_array(c.vm, parent, "SpaceBases", WHAT)?;
+        !parent_bases.is_empty()
+    } else {
+        false
+    };
 
-    if space_bases.is_empty() {
-        if headless_presentation(c.vm) {
-            c.vm.log.push(GET_BONE_LOCATION_HEADLESS_LINE.to_string());
-            return Ok(c.vm.space.classes.zero_value(&PropKind::Struct(vector_sid)));
-        }
+    if !space_bases.is_empty() || parent_populated {
         return Err(NotYet::layer_absent(
-            "SkeletalMeshComponent.GetBoneLocation: unpopulated SpaceBases",
-            "skeletal animation / bone pose evaluation",
+            "SkeletalMeshComponent.GetBoneLocation: populated bone-pose lookup and LocalToWorld transform",
+            "skeletal bone-pose lookup and LocalToWorld transform evaluation",
             RECORD,
         )
         .into());
     }
 
-    Err(NotYet::not_read(
-        "SkeletalMeshComponent.GetBoneLocation: reference-skeleton bone lookup and SpaceBases transform",
+    if headless_presentation(c.vm) {
+        c.vm.log.push(GET_BONE_LOCATION_HEADLESS_LINE.to_string());
+        return Ok(c.vm.space.classes.zero_value(&PropKind::Struct(vector_sid)));
+    }
+    Err(NotYet::layer_absent(
+        "SkeletalMeshComponent.GetBoneLocation: unpopulated SpaceBases",
+        "skeletal animation / bone pose evaluation",
         RECORD,
     )
     .into())
@@ -1200,20 +1252,6 @@ fn set_rb_collides_with_channel(c: &mut NativeCall<'_>) -> Result<Value, VmError
         ));
     }
 
-    let body_field = if is_a(c.vm, me, "Engine.SkeletalMeshComponent")? {
-        "PhysicsAssetInstance"
-    } else {
-        "BodyInstance"
-    };
-    if read_opt_obj(c.vm, me, body_field, WHAT)?.is_some() {
-        return Err(NotYet::layer_absent(
-            "PrimitiveComponent.SetRBCollidesWithChannel: rigid-body physics filter sync",
-            "rigid-body physics (PhysX bodies are not modelled)",
-            RECORD,
-        )
-        .into());
-    }
-
     let Value::Struct(existing) = channels_val else {
         return Err(bad(WHAT, "RBCollideWithChannels does not hold a struct"));
     };
@@ -1225,6 +1263,21 @@ fn set_rb_collides_with_channel(c: &mut NativeCall<'_>) -> Result<Value, VmError
     let updated = Value::structure(existing.ty, fields);
 
     check_write(c.vm, me, p_channels, &updated, WHAT)?;
+
+    let body_field = if is_a(c.vm, me, "Engine.SkeletalMeshComponent")? {
+        "PhysicsAssetInstance"
+    } else {
+        "BodyInstance"
+    };
+    if read_opt_obj(c.vm, me, body_field, WHAT)?.is_some() {
+        return Err(NotYet::layer_absent(
+            "PrimitiveComponent.SetRBCollidesWithChannel: rigid-body physics filter sync",
+            "a physics layer (rigid bodies)",
+            RECORD,
+        )
+        .into());
+    }
+
     c.vm.space.write(me, PropAddr::scalar(p_channels), updated)?;
     Ok(Value::None)
 }
@@ -1339,13 +1392,14 @@ fn psc_deactivate_system(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn emitter_set_template(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Emitter.SetTemplate";
+    const TG_POST_UPDATE_WORK_DEFAULT: u8 = 3;
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
     let new_template = req_obj_arg(c, 0, WHAT)?;
     let destroy_on_finish = opt_bool_arg(c, 1, false, WHAT)?;
 
     let (_, psc) = read_obj(c.vm, me, "ParticleSystemComponent", WHAT)?;
-    let (_, _) = read_bool(c.vm, me, "bPostUpdateTickGroup", WHAT)?;
+    let (_, post_update_tg) = read_bool(c.vm, me, "bPostUpdateTickGroup", WHAT)?;
     let (p_destroy, _) = read_bool(c.vm, me, "bDestroyOnSystemFinish", WHAT)?;
     check_write(c.vm, me, p_destroy, &Value::Bool(destroy_on_finish), WHAT)?;
 
@@ -1359,6 +1413,33 @@ fn emitter_set_template(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (p_template, _) = read_obj(c.vm, psc_ref, "Template", WHAT)?;
     check_write(c.vm, psc_ref, p_template, &Value::Object(new_template), WHAT)?;
 
+    // #884 §4.3: when bPostUpdateTickGroup is true, preflight ParticleSystemComponent.TickGroup = TG_PostUpdateWork
+    // before committing any write.
+    let tg_write = if post_update_tg {
+        let (p_tg, tg_decl, _) = read_byte(c.vm, psc_ref, "TickGroup", WHAT)?;
+        let tg_val = match tg_decl.kind {
+            PropKind::Byte { enum_: Some(eid) } => {
+                let layout = c
+                    .vm
+                    .space
+                    .classes
+                    .enum_layout(eid)
+                    .ok_or_else(|| bad(WHAT, "TickGroup enum has no layout"))?;
+                layout
+                    .values()
+                    .iter()
+                    .position(|n| c.vm.space.names.text(*n).eq_ignore_ascii_case("TG_PostUpdateWork"))
+                    .and_then(|i| u8::try_from(i).ok())
+                    .ok_or_else(|| bad(WHAT, "TickGroup enum declares no TG_PostUpdateWork"))?
+            }
+            _ => TG_POST_UPDATE_WORK_DEFAULT,
+        };
+        check_write(c.vm, psc_ref, p_tg, &Value::Byte(tg_val), WHAT)?;
+        Some((p_tg, tg_val))
+    } else {
+        None
+    };
+
     if !headless_presentation(c.vm) {
         return Err(NotYet::not_ported(
             "Emitter.SetTemplate: ParticleSystemComponent.SetTemplate and reattach context",
@@ -1369,9 +1450,12 @@ fn emitter_set_template(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
     c.vm.log.push(EMITTER_SET_TEMPLATE_HEADLESS_LINE.to_string());
     c.vm.space
-        .write(me, PropAddr::scalar(p_destroy), Value::Bool(destroy_on_finish))?;
-    c.vm.space
         .write(psc_ref, PropAddr::scalar(p_template), Value::Object(new_template))?;
+    if let Some((p_tg, tg_val)) = tg_write {
+        c.vm.space.write(psc_ref, PropAddr::scalar(p_tg), Value::Byte(tg_val))?;
+    }
+    c.vm.space
+        .write(me, PropAddr::scalar(p_destroy), Value::Bool(destroy_on_finish))?;
     Ok(Value::None)
 }
 
@@ -1459,6 +1543,28 @@ fn static_play_world_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 // §4.6 WillowGame.WillowEffectCoordinator.PushEffect / PopEffect
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Load-free check of whether `target` is a coordinator target-proxy object/interface implementer (`#884` §4.6).
+/// Evaluated on any non-`None` `Target` BEFORE `TheDefinition == None`, without requiring residency on `target`.
+fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef) -> Result<bool, VmError> {
+    if is_a(vm, target, "WillowGame.StatusEffectProxyActor")?
+        || is_a(vm, target, "WillowGame.InteractionProxy")?
+        || is_a(vm, target, "WillowGame.ICoordinatedEffectTargetProxy")?
+    {
+        return Ok(true);
+    }
+    let class = vm.space.heap.get(target)?.class;
+    let code = vm.defs.code();
+    if let Some(iface) = vm.space.classes.by_path("WillowGame.ICoordinatedEffectTargetProxy")
+        && let (Some(c_key), Some(i_key)) = (code.key_of(class), code.key_of(iface))
+        && code.class(i_key).body_decoded()
+        && code.super_chain(c_key).all(|k| code.class(k).body_decoded())
+        && matches!(code.implements_resolved_chain(c_key, i_key), Ok(true))
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowEffectCoordinator.PushEffect";
     let me = this(c, WHAT)?;
@@ -1469,7 +1575,7 @@ fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let target = req_obj_arg(c, 0, WHAT)?;
     let def = req_obj_arg(c, 1, WHAT)?;
     let _owner = req_obj_arg(c, 2, WHAT)?;
-    let starting_percent = opt_finite_float_arg(c, 3, 0.0, WHAT)?;
+    let starting_percent = opt_float_arg(c, 3, 0.0, WHAT)?;
     if c.has(4) && !matches!(c.arg(4)?, Value::None | Value::Name(_)) {
         return Err(bad(
             WHAT,
@@ -1484,12 +1590,24 @@ fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         ));
     }
 
-    let (Some(target_ref), Some(def_ref)) = (target, def) else {
+    // #884 §4.6: target-proxy check runs on any non-None Target BEFORE checking TheDefinition == None, without
+    // requiring residency on Target.
+    let Some(target_ref) = target else {
         return Ok(Value::Float(0.0));
     };
-    resident(c.vm, target_ref)?;
-    resident(c.vm, def_ref)?;
-    let (_, duration) = read_finite_float(c.vm, def_ref, "EffectDuration", WHAT)?;
+    if is_coordinator_target_proxy(c.vm, target_ref)? {
+        return Err(NotYet::not_read(
+            format!(
+                "{WHAT}: coordinator target-proxy unwrapping on {} is not read",
+                path_of(c.vm, target_ref)
+            ),
+            RECORD,
+        )
+        .into());
+    }
+    let Some(def_ref) = def else {
+        return Ok(Value::Float(0.0));
+    };
 
     if !headless_presentation(c.vm) {
         return Err(NotYet::not_ported(
@@ -1499,14 +1617,17 @@ fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .into());
     }
 
-    let remaining = if duration <= 0.0 || starting_percent >= 1.0 {
+    // Only TheDefinition is read (Target and EffectOwner are reference-only).
+    resident(c.vm, def_ref)?;
+    let (_, duration) = read_float(c.vm, def_ref, "EffectDuration", WHAT)?;
+
+    // #884 §4.6 single consistent clamp rule: 0.0 whenever EffectDuration or StartingPercent is non-finite,
+    // EffectDuration <= 0.0, or StartingPercent >= 1.0; otherwise EffectDuration * (1.0 - StartingPercent).
+    let remaining = if !duration.is_finite() || !starting_percent.is_finite() || duration <= 0.0 || starting_percent >= 1.0 {
         0.0
     } else {
         let r = duration * (1.0 - starting_percent);
-        if !r.is_finite() {
-            return Err(bad(WHAT, format!("computed non-finite remaining duration {r}")));
-        }
-        r.max(0.0)
+        if r.is_finite() { r.max(0.0) } else { 0.0 }
     };
     c.vm.log.push(PUSH_EFFECT_HEADLESS_LINE.to_string());
     Ok(Value::Float(remaining))
@@ -1516,15 +1637,30 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowEffectCoordinator.PopEffect";
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
-    let (_, proc_sid, processes) = read_struct_array(c.vm, me, "Processes", WHAT)?;
-    let _ = read_any_array(c.vm, me, "SupportedEffects", WHAT)?;
+    let (p_processes, proc_sid, processes) = read_struct_array(c.vm, me, "Processes", WHAT)?;
+    let (_, supported_effects) = read_any_array(c.vm, me, "SupportedEffects", WHAT)?;
 
     let target = req_obj_arg(c, 0, WHAT)?;
     let def = req_obj_arg(c, 1, WHAT)?;
-    let _owner = req_obj_arg(c, 2, WHAT)?;
+    let owner = req_obj_arg(c, 2, WHAT)?;
     let _include_chained = opt_bool_arg(c, 3, true, WHAT)?;
 
-    let (Some(target_ref), Some(_def_ref)) = (target, def) else {
+    // #884 §4.6: target-proxy check runs on any non-None Target BEFORE checking TheDefinition == None, without
+    // requiring residency on Target.
+    let Some(target_ref) = target else {
+        return Ok(Value::Bool(false));
+    };
+    if is_coordinator_target_proxy(c.vm, target_ref)? {
+        return Err(NotYet::not_read(
+            format!(
+                "{WHAT}: coordinator target-proxy unwrapping on {} is not read",
+                path_of(c.vm, target_ref)
+            ),
+            RECORD,
+        )
+        .into());
+    }
+    let Some(def_ref) = def else {
         return Ok(Value::Bool(false));
     };
 
@@ -1533,7 +1669,8 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .space
         .classes
         .struct_layout(proc_sid)
-        .ok_or_else(|| bad(WHAT, "CoordinatedEffectProcess struct has no layout"))?;
+        .ok_or_else(|| bad(WHAT, "CoordinatedEffectProcess struct has no layout"))?
+        .clone();
     let target_name = c
         .vm
         .space
@@ -1547,15 +1684,15 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(bad(WHAT, "CoordinatedEffectProcess.Target is not a scalar object"));
     }
 
-    let mut matched = false;
-    for entry in &processes {
+    let mut matched_proc_idx = None;
+    for (p_idx, entry) in processes.iter().enumerate() {
         let Value::Struct(st) = entry else {
             return Err(bad(WHAT, "Processes contains a non-struct entry"));
         };
         match st.fields.get(target_idx as usize) {
             Some(Value::Object(r)) => {
                 if *r == Some(target_ref) {
-                    matched = true;
+                    matched_proc_idx = Some(p_idx);
                     break;
                 }
             }
@@ -1569,9 +1706,9 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
 
-    if !matched {
+    let Some(proc_idx) = matched_proc_idx else {
         return Ok(Value::Bool(false));
-    }
+    };
     if !headless_presentation(c.vm) {
         return Err(NotYet::not_ported(
             "WillowEffectCoordinator.PopEffect: coordinated effect teardown",
@@ -1579,8 +1716,189 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         )
         .into());
     }
+
+    // #884 §4.6: inspect whether tracked per-slot active-effect metadata (`Threads`) is modelled on the process struct.
+    // If untracked, refuse write-free with NotRead. If tracked, locate the active slot matching `TheDefinition` (by
+    // `EffectDefinition` or by `EffectID` index in `SupportedEffects`) and `EffectOwner`: mark `bPendingDelete = true`,
+    // log one `harness input:` line, and return `true` on a match, or return `false` write-free with zero logs on miss.
+    let threads_meta = c.vm.space.names.find("Threads").and_then(|n| layout.field(n));
+    let Some((threads_idx, threads_decl)) = threads_meta else {
+        return Err(NotYet::not_read(
+            "WillowEffectCoordinator.PopEffect: per-slot active-effect metadata is not tracked on CoordinatedEffectProcess",
+            RECORD,
+        )
+        .into());
+    };
+    let PropKind::Array(elem_kind) = &threads_decl.kind else {
+        return Err(bad(WHAT, "CoordinatedEffectProcess.Threads is not an array"));
+    };
+    let PropKind::Struct(thread_sid) = **elem_kind else {
+        return Err(bad(WHAT, "CoordinatedEffectProcess.Threads is not an array of structs"));
+    };
+    let thread_layout = c
+        .vm
+        .space
+        .classes
+        .struct_layout(thread_sid)
+        .ok_or_else(|| bad(WHAT, "CoordinatedEffectThread struct has no layout"))?
+        .clone();
+    let owner_field = c
+        .vm
+        .space
+        .names
+        .find("EffectOwner")
+        .and_then(|n| thread_layout.field(n));
+    let pending_field = c
+        .vm
+        .space
+        .names
+        .find("bPendingDelete")
+        .and_then(|n| thread_layout.field(n));
+    let def_field = c
+        .vm
+        .space
+        .names
+        .find("EffectDefinition")
+        .and_then(|n| thread_layout.field(n));
+    let id_field = c
+        .vm
+        .space
+        .names
+        .find("EffectID")
+        .and_then(|n| thread_layout.field(n));
+    let (Some((owner_idx, owner_decl)), Some((pending_idx, pending_decl))) = (owner_field, pending_field) else {
+        return Err(NotYet::not_read(
+            "WillowEffectCoordinator.PopEffect: tracked thread slot lacks EffectOwner or bPendingDelete",
+            RECORD,
+        )
+        .into());
+    };
+    if !matches!(owner_decl.kind, PropKind::Object { .. }) || owner_decl.array_dim != 1 {
+        return Err(bad(WHAT, "CoordinatedEffectThread.EffectOwner is not a scalar object"));
+    }
+    if !matches!(pending_decl.kind, PropKind::Bool) || pending_decl.array_dim != 1 {
+        return Err(bad(WHAT, "CoordinatedEffectThread.bPendingDelete is not a scalar bool"));
+    }
+    if def_field.is_none() && id_field.is_none() {
+        return Err(NotYet::not_read(
+            "WillowEffectCoordinator.PopEffect: tracked thread slot lacks EffectDefinition and EffectID",
+            RECORD,
+        )
+        .into());
+    }
+
+    // Optional SupportedEffects index for `def_ref` (by object reference or object name, when matching by `EffectID`).
+    let def_name = c.vm.space.heap.get(def_ref).ok().map(|e| e.name);
+    let supported_idx: Option<u8> = supported_effects.iter().position(|entry| match entry {
+        Value::Object(Some(o)) => *o == def_ref,
+        Value::Name(n) => def_name == Some(*n),
+        _ => false,
+    }).and_then(|i| u8::try_from(i).ok());
+
+    let Value::Struct(proc_st) = &processes[proc_idx] else {
+        return Err(bad(WHAT, "Processes entry is not a struct"));
+    };
+    let Some(Value::Array(threads_rc)) = proc_st.fields.get(threads_idx as usize) else {
+        return Err(bad(WHAT, "CoordinatedEffectProcess.Threads does not hold an array"));
+    };
+
+    let mut matched_thread_idx = None;
+    for (t_idx, t_val) in threads_rc.iter().enumerate() {
+        let Value::Struct(tst) = t_val else {
+            return Err(bad(WHAT, "CoordinatedEffectProcess.Threads contains a non-struct entry"));
+        };
+        let is_pending = match tst.fields.get(pending_idx as usize) {
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(bad(
+                    WHAT,
+                    format!("CoordinatedEffectThread.bPendingDelete holds {}, not a bool", other.kind_name()),
+                ));
+            }
+            None => return Err(bad(WHAT, "CoordinatedEffectThread missing bPendingDelete field")),
+        };
+        if is_pending {
+            continue;
+        }
+        let slot_owner = match tst.fields.get(owner_idx as usize) {
+            Some(Value::Object(o)) => *o,
+            Some(Value::None) => None,
+            Some(other) => {
+                return Err(bad(
+                    WHAT,
+                    format!("CoordinatedEffectThread.EffectOwner holds {}, not an object", other.kind_name()),
+                ));
+            }
+            None => return Err(bad(WHAT, "CoordinatedEffectThread missing EffectOwner field")),
+        };
+        if slot_owner != owner {
+            continue;
+        }
+        let def_matches = if let Some((d_idx, _)) = def_field {
+            match tst.fields.get(d_idx as usize) {
+                Some(Value::Object(Some(d))) => *d == def_ref,
+                Some(Value::Object(None)) | Some(Value::None) => {
+                    if let Some((id_i, _)) = id_field {
+                        match tst.fields.get(id_i as usize) {
+                            Some(Value::Byte(b)) => supported_idx == Some(*b),
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Some(other) => {
+                    return Err(bad(
+                        WHAT,
+                        format!("CoordinatedEffectThread.EffectDefinition holds {}, not an object", other.kind_name()),
+                    ));
+                }
+                None => return Err(bad(WHAT, "CoordinatedEffectThread missing EffectDefinition field")),
+            }
+        } else if let Some((id_i, _)) = id_field {
+            match tst.fields.get(id_i as usize) {
+                Some(Value::Byte(b)) => supported_idx == Some(*b),
+                Some(other) => {
+                    return Err(bad(
+                        WHAT,
+                        format!("CoordinatedEffectThread.EffectID holds {}, not a byte", other.kind_name()),
+                    ));
+                }
+                None => return Err(bad(WHAT, "CoordinatedEffectThread missing EffectID field")),
+            }
+        } else {
+            false
+        };
+        if def_matches {
+            matched_thread_idx = Some(t_idx);
+            break;
+        }
+    }
+
+    let Some(t_idx) = matched_thread_idx else {
+        return Ok(Value::Bool(false));
+    };
+
+    // Build updated Processes array with the matched active slot's bPendingDelete = true, preflight, then commit.
+    let mut new_threads: Vec<Value> = threads_rc.iter().cloned().collect();
+    let Value::Struct(ref old_t) = new_threads[t_idx] else {
+        unreachable!();
+    };
+    let mut t_fields = old_t.fields.clone();
+    t_fields[pending_idx as usize] = Value::Bool(true);
+    new_threads[t_idx] = Value::structure(old_t.ty, t_fields);
+
+    let proc_ty = proc_st.ty;
+    let mut new_proc_fields = proc_st.fields.clone();
+    new_proc_fields[threads_idx as usize] = Value::array(new_threads);
+    let mut new_processes = processes;
+    new_processes[proc_idx] = Value::structure(proc_ty, new_proc_fields);
+    let updated = Value::array(new_processes);
+
+    check_write(c.vm, me, p_processes, &updated, WHAT)?;
+    c.vm.space.write(me, PropAddr::scalar(p_processes), updated)?;
     c.vm.log.push(POP_EFFECT_HEADLESS_LINE.to_string());
-    Ok(Value::Bool(false))
+    Ok(Value::Bool(true))
 }
 
 // ---------------------------------------------------------------------------------------------------------------

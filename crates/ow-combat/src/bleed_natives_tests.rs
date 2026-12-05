@@ -1890,3 +1890,56 @@ fn set_hidden_handles_noop_empty_components_and_headless_presentation_setting() 
     let r = fx(ParityMode::Reference);
     assert!(!r.vm.is_bound(r.f_set_hidden));
 }
+
+/// #884 / #831 alignment: with `HeadlessNoGeometryTeleport` enabled on a no-geometry world, non-colliding moves on
+/// `NoFailSetPawnLocation` / `Actor.SetRotation` and static/immovable `Actor.SetLocation` after `BegunPlay` emit ZERO
+/// stand-in logs, while non-colliding movable `Actor.SetLocation` keeps `#831` §3.2 (`SetZone`) exact behavior intact.
+#[test]
+fn non_colliding_moves_and_static_set_location_emit_zero_standin_logs_with_headless_teleport_on() {
+    let mut x = fx(ParityMode::Off);
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    actors.begin_play();
+    x.vm.add_service(actors).unwrap();
+    install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
+    enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+    set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, pawn, "bCollideActors", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "bCollideWhenPlacing", Value::Bool(false)).unwrap();
+    set(&mut x.vm, pawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+
+    let log_before = x.vm.log.len();
+    let loc1 = vec_val(x.vector_sid, 11.0, 22.0, 33.0);
+    let rot1 = rot_val(x.rotator_sid, 0, 8192, 0);
+    assert_eq!(
+        x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(pawn)), loc1.clone()])
+            .unwrap()
+            .ret,
+        Value::Bool(true)
+    );
+    assert_eq!(x.vm.call(x.f_set_rot, Some(pawn), vec![rot1.clone()]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc1.clone()));
+    assert_eq!(get(&mut x.vm, pawn, "Rotation").unwrap(), Some(rot1));
+    assert_eq!(
+        x.vm.log.len(),
+        log_before,
+        "non-colliding NoFailSetPawnLocation / SetRotation must emit zero stand-in logs"
+    );
+
+    // Static actor SetLocation after BegunPlay -> false, zero writes, zero stand-in logs even with headless teleport ON.
+    set(&mut x.vm, pawn, "bStatic", Value::Bool(true)).unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(
+        x.vm.call(x.f_set_loc, Some(pawn), vec![vec_val(x.vector_sid, 99.0, 88.0, 77.0)])
+            .unwrap()
+            .ret,
+        Value::Bool(false)
+    );
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(x.vm.log.len(), log_before);
+}
