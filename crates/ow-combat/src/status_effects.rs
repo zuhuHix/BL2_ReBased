@@ -2280,11 +2280,10 @@ fn resolve_owner_skill_manager(vm: &mut Vm, wpc: ObjRef, what: &str) -> Result<O
         resident(vm, wi)?;
         if has_prop(vm, wi, "Game")?
             && let Some(game) = read_obj(vm, wi, "Game", what)?.1
+            && is_a(vm, game, "WillowGame.WillowGameInfo")?
         {
             resident(vm, game)?;
-            if is_a(vm, game, "WillowGame.WillowGameInfo")?
-                && has_prop(vm, game, "GlobalSkillManager")?
-            {
+            if has_prop(vm, game, "GlobalSkillManager")? {
                 let mgr = read_obj(vm, game, "GlobalSkillManager", what)?.1;
                 if let Some(m) = mgr {
                     resident(vm, m)?;
@@ -2745,9 +2744,10 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
             && is_a(vm, o, "Engine.Pawn")?
             && has_prop(vm, o, "Controller")?
             && let Some(ctrl) = read_obj(vm, o, "Controller", WHAT)?.1
+            && is_a(vm, ctrl, "WillowGame.WillowPlayerController")?
         {
             resident(vm, ctrl)?;
-            if is_a(vm, ctrl, "WillowGame.WillowPlayerController")? {
+            {
                 if let Some(get_mgr_fn) = find_loaded_method_strict(vm, ctrl, "GetSkillManager", WHAT)? {
                     vm.check_call(get_mgr_fn, Vec::new())?;
                     let is_canonical = vm.function(get_mgr_fn).is_some_and(|d| {
@@ -2768,10 +2768,10 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     resident(vm, wi)?;
                     if has_prop(vm, wi, "Game")?
                         && let Some(game) = read_obj(vm, wi, "Game", WHAT)?.1
+                        && is_a(vm, game, "WillowGame.WillowGameInfo")?
                     {
                         resident(vm, game)?;
-                        if is_a(vm, game, "WillowGame.WillowGameInfo")?
-                            && has_prop(vm, game, "GlobalSkillManager")?
+                        if has_prop(vm, game, "GlobalSkillManager")?
                             && let Some(mgr) = read_obj(vm, game, "GlobalSkillManager", WHAT)?.1
                         {
                             resident(vm, mgr)?;
@@ -2958,6 +2958,29 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                 )
                 .map_err(|e| after_counted_writes(vm, before, e))?;
 
+                let damage_source = info.damage_source.or_else(|| {
+                    vm.space
+                        .classes
+                        .by_path("WillowGame.WillowDmgSource_StatusEffect")
+                });
+                let take_args = match build_take_damage_args(
+                    vm,
+                    take_fn,
+                    dot_damage,
+                    info.instigator,
+                    damage_source,
+                    info.hit_info.as_ref(),
+                    info.causer,
+                    pipeline,
+                    WHAT,
+                ) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        let _ = release_pipeline(vm, pipeline);
+                        return Err(after_counted_writes(vm, before, e));
+                    }
+                };
+
                 let saved_can_apply = match read_bool(vm, comp, "bCanApplyStatusEffects", WHAT) {
                     Ok((_, v)) => v,
                     Err(e) => {
@@ -2969,24 +2992,6 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     let _ = release_pipeline(vm, pipeline);
                     return Err(after_counted_writes(vm, before, e.into()));
                 }
-
-                let damage_source = info.damage_source.or_else(|| {
-                    vm.space
-                        .classes
-                        .by_path("WillowGame.WillowDmgSource_StatusEffect")
-                });
-                let take_args = build_take_damage_args(
-                    vm,
-                    take_fn,
-                    dot_damage,
-                    info.instigator,
-                    damage_source,
-                    info.hit_info.as_ref(),
-                    info.causer,
-                    pipeline,
-                    WHAT,
-                )
-                .map_err(|e| after_counted_writes(vm, before, e))?;
                 let call_res = vm.call(take_fn, Some(owner), take_args);
 
                 // Always restore bCanApplyStatusEffects and release the acquired pipeline on EVERY exit.
@@ -3142,38 +3147,40 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                                 .map_err(|e| after_counted_writes(vm, before, e))?
                                 .1
                         {
-                            resident(vm, ctrl).map_err(|e| after_counted_writes(vm, before, e))?;
                             if is_a(vm, ctrl, "WillowGame.WillowPlayerController")
                                 .map_err(|e| after_counted_writes(vm, before, e))?
-                                && let Some(mgr) = resolve_owner_skill_manager(vm, ctrl, WHAT)
-                                    .map_err(|e| after_counted_writes(vm, before, e))?
                             {
-                                // Natural expiration passes OwnerWPC as BOTH EventInstigator and EventRecipient (§2.4).
-                                if let Some(notify_fn) =
-                                    find_loaded_method_strict(vm, mgr, "NotifySkillEvent", WHAT)
-                                        .map_err(|e| after_counted_writes(vm, before, e))?
+                                resident(vm, ctrl).map_err(|e| after_counted_writes(vm, before, e))?;
+                                if let Some(mgr) = resolve_owner_skill_manager(vm, ctrl, WHAT)
+                                    .map_err(|e| after_counted_writes(vm, before, e))?
                                 {
-                                    let args = build_notify_skill_event_args(
-                                        vm,
-                                        notify_fn,
-                                        SKILL_EVENT_STATUS_EFFECT_TYPE_END,
-                                        Some(ctrl),
-                                        Some(ctrl),
-                                        Some(def),
-                                        WHAT,
-                                    )
-                                    .map_err(|e| after_counted_writes(vm, before, e))?;
-                                    vm.call(notify_fn, Some(mgr), args)
+                                    // Natural expiration passes OwnerWPC as BOTH EventInstigator and EventRecipient (§2.4).
+                                    if let Some(notify_fn) =
+                                        find_loaded_method_strict(vm, mgr, "NotifySkillEvent", WHAT)
+                                            .map_err(|e| after_counted_writes(vm, before, e))?
+                                    {
+                                        let args = build_notify_skill_event_args(
+                                            vm,
+                                            notify_fn,
+                                            SKILL_EVENT_STATUS_EFFECT_TYPE_END,
+                                            Some(ctrl),
+                                            Some(ctrl),
+                                            Some(def),
+                                            WHAT,
+                                        )
                                         .map_err(|e| after_counted_writes(vm, before, e))?;
-                                } else {
-                                    crate::skill_event::notify_skill_event(
-                                        vm,
-                                        mgr,
-                                        SKILL_EVENT_STATUS_EFFECT_TYPE_END,
-                                        Some(ctrl),
-                                        false,
-                                    )
-                                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                                        vm.call(notify_fn, Some(mgr), args)
+                                            .map_err(|e| after_counted_writes(vm, before, e))?;
+                                    } else {
+                                        crate::skill_event::notify_skill_event(
+                                            vm,
+                                            mgr,
+                                            SKILL_EVENT_STATUS_EFFECT_TYPE_END,
+                                            Some(ctrl),
+                                            false,
+                                        )
+                                        .map_err(|e| after_counted_writes(vm, before, e))?;
+                                    }
                                 }
                             }
                         }

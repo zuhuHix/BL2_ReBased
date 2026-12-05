@@ -3098,3 +3098,27 @@ fn undefined_struct_param_kinds_return_write_free_script_error() {
     assert!(matches!(err2, VmError::Script { .. }), "expected Script error for undefined TakeDamage param, got {err2:?}");
     assert_eq!(marks_all(&x.vm), m1, "zero writes on undefined TakeDamage param");
 }
+
+/// Pre-Sol audit regression: expiring a status effect on a pawn whose `Controller` is a cold non-`WillowPlayerController`
+/// (e.g. an AI `Controller`) checks class ancestry before residency and completes without spurious `NotRead`.
+#[test]
+fn tick_expiration_skips_cold_non_player_controller_without_not_read() {
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+    enable_headless_status_effect_presentation(&mut x.vm).unwrap();
+
+    let ctrl_cls = x.vm.space.classes.by_path("Engine.Controller").unwrap();
+    let ai_ctrl = x.vm.space.alloc(ctrl_cls, "ColdAICtrl", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(ai_ctrl).unwrap().slots.clear();
+    assert!(x.vm.space.classes.get_layout(ctrl_cls).unwrap().slot_count() > 0);
+    let pawn = x.vm.space.alloc(x.willow_pawn, "AIPawn", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, pawn, "Controller", Value::Object(Some(ai_ctrl))).unwrap();
+
+    let reg = x.vm.space.alloc(x.hit_region, "Reg", None, Origin::Runtime).unwrap();
+    let comp = make_comp(&mut x, Some(pawn), None);
+    let def = make_def(&mut x, "DefExpireAI", 1, false, None, &[], 1.0);
+    let entry = make_ase(&x, comp, Some(def), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![entry])).unwrap();
+
+    tick_status_effects(&mut x.vm, comp, 0.2).unwrap();
+    assert_eq!(get(&mut x.vm, comp, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
+}
