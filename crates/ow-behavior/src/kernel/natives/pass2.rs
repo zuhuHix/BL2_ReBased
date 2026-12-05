@@ -534,24 +534,42 @@ fn preflight_objective_bit(vm: &Vm, consumer: ObjRef) -> Result<Option<i32>, VmE
     if !implements_mission_objective(vm, consumer)? {
         return Ok(None);
     }
-    let class = vm.space.heap.get(consumer)?.class;
+    let (class, state) = {
+        let x = vm.space.heap.get(consumer)?;
+        (x.class, x.state)
+    };
+    // Match `eval_objective_bit`'s precedence: check `GetObjectiveBit` first (write-free), including `check_call`
+    // so an unloaded class body, unbound native, or wrong-arity method fails in preflight rather than after writes.
+    match vm.find_loaded_method(class, "GetObjectiveBit", state) {
+        None => {
+            return Err(not_read_870(naming(
+                vm,
+                "pass 2 per-instance objective: consumer class code for GetObjectiveBit is not loaded (a load is a write)",
+                consumer,
+            )));
+        }
+        Some(Some(fn_id)) => {
+            vm.check_call(fn_id, Vec::new())?;
+            let has_scalar_int_bit = vm
+                .space
+                .prop(class, "ObjectiveBit")
+                .and_then(|p| vm.space.classes.decl(p))
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Int));
+            return Ok(Some(if has_scalar_int_bit {
+                scalar_int(vm, consumer, "ObjectiveBit")?
+            } else {
+                0
+            }));
+        }
+        Some(None) => {}
+    }
     if vm.space.prop(class, "ObjectiveBit").is_some() {
         return Ok(Some(scalar_int(vm, consumer, "ObjectiveBit")?));
     }
-    // Custom IMissionObjective implementer with GetObjectiveBit method only: verify method is loaded (write-free).
-    let state = vm.space.heap.get(consumer)?.state;
-    match vm.find_loaded_method(class, "GetObjectiveBit", state) {
-        Some(Some(_)) => Ok(Some(0)),
-        None => Err(not_read_870(naming(
-            vm,
-            "pass 2 per-instance objective: consumer class code for GetObjectiveBit is not loaded (a load is a write)",
-            consumer,
-        ))),
-        Some(None) => Err(script(format!(
-            "{} implements IMissionObjective but declares neither GetObjectiveBit nor ObjectiveBit",
-            provider::class_path_of(vm, consumer).unwrap_or_default()
-        ))),
-    }
+    Err(script(format!(
+        "{} implements IMissionObjective but declares neither GetObjectiveBit nor ObjectiveBit",
+        provider::class_path_of(vm, consumer).unwrap_or_default()
+    )))
 }
 
 /// Evaluates `IMissionObjective.GetObjectiveBit()` on `consumer` during commit/evaluation (#870 §2.4): dispatches
@@ -686,10 +704,16 @@ fn is_objective_bit_set(
             return Err(not_read(naming(vm, MISSION_NOT_LOADED, mission)));
         }
         let obj_defs = object_array(vm, mission, "ObjectiveDefs")?;
-        let Some(idx) = obj_defs.iter().position(|o| match o {
-            Some(o) => same_object(vm, *o, objective).unwrap_or(false),
-            None => false,
-        }) else {
+        let mut idx = None;
+        for (i, o) in obj_defs.iter().enumerate() {
+            if let Some(o) = o
+                && same_object(vm, *o, objective)?
+            {
+                idx = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = idx else {
             return Ok(false);
         };
         let progress = struct_field_checked(

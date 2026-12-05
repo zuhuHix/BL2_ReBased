@@ -1396,3 +1396,101 @@ fn pre_sol_reevaluate_unloaded_tracker_and_consumer_refuse_write_free() {
     assert_eq!(x.t.marks(), before, "unloaded consumer write-free");
     assert!(x.t.vm.native_shadows().is_empty(), "zero native shadows");
 }
+
+/// Pre-Sol audit (#874): `preflight_objective_bit` must check `GetObjectiveBit` before `ObjectiveBit` and run
+/// `vm.check_call` so an unbound native `GetObjectiveBit` refuses write-free in preflight (not during commit after
+/// registering the provider), both when `ObjectiveBit` is also declared and when only `GetObjectiveBit` is declared.
+#[test]
+fn preflight_objective_bit_checks_get_objective_bit_before_objective_bit_write_free() {
+    let mut x = p2(true);
+    let (world, tracker) = x.world("NM_Standalone", Tracker::Role(true));
+    let tracker = tracker.unwrap();
+
+    let ret_name = x.t.vm.space.names.intern("ReturnValue");
+    // Case 1: WillowInteractiveObject declares BOTH ObjectiveBit AND an unbound native GetObjectiveBit.
+    let decl_both = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowInteractiveObject.GetObjectiveBit").unwrap(),
+        "WillowInteractiveObject.GetObjectiveBit()",
+    )
+    .with_owner(x.interactive_consumer)
+    .with_result(PropertyDecl::new(ret_name, PropKind::Int).with_flags(PropertyDecl::RETURN));
+    let fn_both = x.t.vm.declare_function(decl_both).unwrap();
+    x.t.vm
+        .declare_method(x.interactive_consumer, "GetObjectiveBit", None, fn_both)
+        .unwrap();
+    let (_, h_both) = x.interactive(world, "InteractiveWithUnboundMethod", 1);
+
+    // Case 2: Custom IMissionObjective subclass with NO ObjectiveBit field, only an unbound native GetObjectiveBit.
+    let custom_cls = x
+        .t
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowUsableItem", Some(x.consumer), vec![])
+        .unwrap();
+    let decl_only = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowUsableItem.GetObjectiveBit").unwrap(),
+        "WillowUsableItem.GetObjectiveBit()",
+    )
+    .with_owner(custom_cls)
+    .with_result(PropertyDecl::new(ret_name, PropKind::Int).with_flags(PropertyDecl::RETURN));
+    let fn_only = x.t.vm.declare_function(decl_only).unwrap();
+    x.t.vm
+        .declare_method(custom_cls, "GetObjectiveBit", None, fn_only)
+        .unwrap();
+    let c_only = x.t.object(custom_cls, "UsableWithUnboundMethodOnly");
+    x.set(c_only, "WorldInfo", Value::Object(Some(world)));
+    let h_only = x
+        .t
+        .call(REGISTER_CONSUMER, None, vec![Value::Object(Some(c_only))])
+        .unwrap();
+
+    let m = x.t.object(x.mission, "PreflightMission");
+    let obj = x.t.object(x.objective, "PreflightObj");
+    x.set(obj, "bRememberItemsWithinObjective", Value::Bool(true));
+    x.set(m, "ObjectiveDefs", Value::array(vec![Value::Object(Some(obj))]));
+    x.set_mission_list_entry(tracker, m, 1, &[1]);
+
+    let c = x.condition(Some(m));
+    x.set(c, "bIsObjectiveSpecific", Value::Bool(true));
+    x.set(c, "LinkedObjective", Value::Object(Some(obj)));
+    let states = Value::structure(
+        x.objective_states,
+        vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
+    );
+    x.set(c, "ObjectiveStatesToLinkTo", states);
+    x.verdict(c, true);
+    let d = x.definition(OFF.0, OFF.1, c);
+
+    for (label, handle, expected_key) in [
+        (
+            "both ObjectiveBit + GetObjectiveBit",
+            &h_both,
+            "WillowInteractiveObject.GetObjectiveBit()",
+        ),
+        (
+            "GetObjectiveBit only",
+            &h_only,
+            "WillowUsableItem.GetObjectiveBit()",
+        ),
+    ] {
+        let before = x.t.marks();
+        let err = x.register(handle, d).unwrap_err();
+        let VmError::NotYet(ny) = err else {
+            panic!("{label}: expected VmError::NotYet from Vm::check_call for unbound GetObjectiveBit, got {err:?}");
+        };
+        assert_eq!(ny.missing, Missing::NotPorted, "{label}: {ny:?}");
+        assert!(ny.what.contains(expected_key), "{label}: {}", ny.what);
+        assert!(
+            !ny.what.contains("stopped after partial writes"),
+            "{label}: must fail write-free in preflight, got: {}",
+            ny.what
+        );
+        assert_eq!(x.t.marks(), before, "{label}: preflight refusal must be write-free");
+        assert!(
+            provider_paths(&x.t.vm, x.t.pid_of(handle)).unwrap().unwrap().is_empty(),
+            "{label}: provider must not be registered when preflight refuses"
+        );
+    }
+    assert!(x.t.vm.native_shadows().is_empty(), "zero native shadows");
+}
