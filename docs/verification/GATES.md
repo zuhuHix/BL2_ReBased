@@ -60,6 +60,19 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-FULL-BODY-GIB-EXECUTION (2026-12-05, pc-hummer, docs only, addendum on docs/native-try-full-body-gib from
+c6cc987a):** AI-assisted (Antigravity / Gemini 4 Neon). Adds §1.5 (`FullBodyGib` execution contract, retiring `THE_GIB`
+for L3/L5 overkill gibs) to `NATIVE_TRY_FULL_BODY_GIB.md` and updates decision `2026-12-05-19` (every rule UNVERIFIED
+in game; zero new Hub rulings needed): confirms `WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor`
+inherit `WillowPawn::FullBodyGib` unchanged (only `WillowPlayerPawn` overrides it), records exact execution order
+(`ShouldCensorContent()` via `Default__GameInfo.GoreLevel` + `bCensorGibs`, `bGibbed = true`, `OnDeathGib` via
+`BehaviorKernel`, `Actor.SetHidden(true)` under `HeadlessPresentation`, `TheTargetableList.UnRegisterTargetable` per
+`2026-12-05-07`, `GearboxPawn.DyingScream` `AkPlayingInfo` audio stop — confirming zero component/actor attachment
+teardown in `FullBodyGib` — off-client `bDidServerGibPawn` / `bNetDirty` / `bSkipHiddenReplication` correcting the
+earlier `bForceNetUpdate` note, `PlayerStats.IncrementIntStat('STAT_PLAYER_NUM_GIB_KILLS', 1)` per `2026-12-05-06` R2,
+and trailing `CheckGoToDyingState()`). No code, build, or runtime tests were run (docs only);
+`leak_gate.py --range origin/main..HEAD` -> 0 error(s), 0 warning(s); `git diff --check` clean.
+
 **ANALYST-TRY-FULL-BODY-GIB (2026-12-05, pc-hummer, docs only, on docs/native-try-full-body-gib from main ef0b55b3):**
 AI-assisted (Antigravity / Gemini 4 Neon). `NATIVE_TRY_FULL_BODY_GIB.md` resolves the final `NotRead` stop on link 13
 (`go_down`, `crates/ow-combat/src/bcyl_tail.rs:222`, `GIB_TEST`; runtime update awaits a follow-up lane; every rule is
