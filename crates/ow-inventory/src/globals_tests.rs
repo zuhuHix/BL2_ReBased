@@ -833,6 +833,17 @@ fn willow_population_master_remove_spawned_actor_syncs_vehicle_pool_and_gri() {
 
     let f = x.vm.find_function(REMOVE_SPAWNED_ACTOR[1]).unwrap();
     // Removing veh0: index 1 -> 0, current vehicle is still veh1, so GRI.PlayerSpawnedVehicles[0] unchanged -> bNetDirty = false.
+    // First, verify a live mutable borrow on Actors surfaces ServiceBorrowed("Actors") directly instead of skipping GRI sync.
+    let actors_svc = ow_world::actors::actors_of(&x.vm).unwrap();
+    {
+        let _held = actors_svc.borrow_mut();
+        let err = world_info_from_actors(&x.vm).unwrap_err();
+        assert!(
+            matches!(err, VmError::ServiceBorrowed("Actors")),
+            "expected ServiceBorrowed(\"Actors\"), got {err:?}"
+        );
+    }
+    assert_eq!(world_info_from_actors(&x.vm).unwrap(), Some(wi));
     x.vm.call(f, Some(wpm), vec![Value::Object(Some(veh0))]).unwrap();
     let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
     assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(0), "PooledVehicleIndex decremented 1 -> 0");
@@ -961,4 +972,52 @@ fn remove_spawned_actor_rejects_mismatched_or_truncated_structs_write_free() {
         other => panic!("expected VmError::Script for mismatched tracker type, got {other:?}"),
     }
     assert_eq!(x.vm.space.heap.committed_writes(), before, "mismatched tracker error must be write-free");
+}
+
+#[test]
+fn willow_population_master_remove_spawned_actor_without_actors_service_succeeds() {
+    use ow_object::layout::PropertyDecl;
+    let mut x = fx(ParityMode::Off);
+    assert!(x.vm.service::<ow_world::actors::Actors>().is_none());
+    let obj_cls = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let o_kind = PropKind::Object { class: obj_cls };
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+
+    let pv_fields = vec![d(&mut x.vm, "SpawnedVehicle", o_kind)];
+    let pv_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleSpawnStationPooledVehicle", None, pv_fields)
+        .unwrap();
+    let slot_fields = vec![
+        d(&mut x.vm, "PooledVehicles", PropKind::Array(Box::new(PropKind::Struct(pv_ty)))),
+        d(&mut x.vm, "PooledVehicleIndex", PropKind::Int),
+    ];
+    let slot_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleSpawnStationSlot", None, slot_fields)
+        .unwrap();
+    let mut slots_decl = d(&mut x.vm, "VehicleSpawnStationSlots", PropKind::Struct(slot_ty));
+    slots_decl.array_dim = 2;
+    let wpm_cls = x.vm.find_class("WillowGame.WillowPopulationMaster").unwrap();
+    let sub_wpm = x.vm.space.classes.define("Test.NoActorsWPM", Some(wpm_cls), vec![slots_decl]).unwrap();
+    let wpm = x.vm.space.alloc(sub_wpm, "WPM", None, Origin::Runtime).unwrap();
+    let veh = make(&mut x.vm, "Engine.Object");
+    let p_slots = x.vm.space.prop(sub_wpm, "VehicleSpawnStationSlots").unwrap();
+    let slot0 = Value::structure(
+        slot_ty,
+        vec![
+            Value::array(vec![Value::structure(pv_ty, vec![Value::Object(Some(veh))])]),
+            Value::Int(0),
+        ],
+    );
+    x.vm.space.write(wpm, PropAddr { prop: p_slots, index: 0 }, slot0).unwrap();
+
+    let f = x.vm.find_function(REMOVE_SPAWNED_ACTOR[1]).unwrap();
+    x.vm.call(f, Some(wpm), vec![Value::Object(Some(veh))]).unwrap();
+    let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
+    assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(-1));
 }

@@ -957,9 +957,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
                 // Check WorldInfo.GRI (WillowGameReplicationInfo on ROLE_Authority).
                 let mut gri_sync = None;
-                let world_info = ow_world::actors::actors_of(c.vm)
-                    .ok()
-                    .and_then(|a| a.try_borrow().ok().and_then(|list| list.world_info()));
+                let world_info = world_info_from_actors(c.vm)?;
                 if let Some(wi) = world_info {
                     if is_unready(c.vm, wi) {
                         return Err(NotYet::not_ported(format!("{WHAT}: WorldInfo is not loaded"), RECORD_GAPS).into());
@@ -1363,6 +1361,16 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         st.depth = st.depth.saturating_sub(1);
     }
     result
+}
+
+fn world_info_from_actors(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+    match vm.service::<ow_world::actors::Actors>() {
+        Some(actors) => Ok(actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info()),
+        None => Ok(None),
+    }
 }
 
 fn add_pickup(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
