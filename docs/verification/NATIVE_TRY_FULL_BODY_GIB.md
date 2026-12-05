@@ -186,8 +186,10 @@ preflight and partial-write contract.
   `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo` fields `SourceComponent` and
   `AkPlayingId`). When `SourceComponent` is absent or `AkPlayingId` is zero, this has no effect.
   When both `SourceComponent` is present and `AkPlayingId` is non-zero, native checks whether the
-  sound is still playing on `SourceComponent`, stops the playing ID on the Wwise audio device if
-  the audio device is active, and clears `SourceComponent` to `None` and `AkPlayingId` to zero.
+  sound is still playing on `SourceComponent` and whether the Wwise audio device is active: only
+  when **both** active playback on `SourceComponent` and an active Wwise audio device hold does it
+  stop the playing ID on the audio device, and it clears `SourceComponent` to `None` and
+  `AkPlayingId` to zero.
 - **Always-run tail effects (run after the uncensored effects, even when censored):**
   Whenever `WorldInfo` is present and `WorldInfo.NetMode` is not `NM_Client` (byte `3`), the pawn
   marks `WillowPawn.bDidServerGibPawn`, `Actor.bNetDirty`, and `Actor.bSkipHiddenReplication` true
@@ -295,7 +297,8 @@ All tests must use **synthetic fixtures only** (`AGENTS.md` rule 9):
        `'Dying'`, and the second dispatch resolves against the updated `'Dying'` state and returns
        immediately.
      - *Starting in state `injured` (with `InjuredDeadState` at `IDS_None`):* the first dispatch
-       invokes `WillowPlayerPawn.injured.CheckGoToDyingState()`, and the second dispatch resolves
+       invokes `WillowPlayerPawn.injured.CheckGoToDyingState()`, which calls
+       `HandlePlayerDeathResurrection` with reason `Gibbed`, and the second dispatch resolves
        against whatever state the first dispatch leaves (including a fixture where the first
        dispatch changes state to prove the second dispatch is re-resolved against the new state,
        not cached from entry).
