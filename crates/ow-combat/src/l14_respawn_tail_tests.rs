@@ -1844,3 +1844,74 @@ fn reference_binds_nothing_and_off_has_zero_shadows() {
     let shadows = vm.native_shadows();
     assert!(shadows.is_empty(), "expected zero native shadows, got {shadows:?}");
 }
+
+/// Pre-Sol hardening: PopEffect validates `EffectDefinition` / `EffectID` / `Threads` scalar declarations upfront
+/// (even when `Threads` is empty), and `GetInjuredDefinition` rejects non-scalar `PathComponentNames` (`array_dim != 1`).
+#[test]
+fn pop_effect_and_injured_override_path_reject_malformed_struct_field_decls() {
+    let mut x = fx(ParityMode::Off);
+    enable_headless_presentation(&mut x.vm).unwrap();
+    let obj_k = PropKind::Object { class: x.object };
+    let bad_thread_sid = def_struct(
+        &mut x.vm,
+        "Toy.BadCoordThread",
+        &[
+            ("EffectOwner", obj_k.clone(), 1),
+            ("bPendingDelete", PropKind::Bool, 1),
+            ("EffectID", PropKind::Int, 1),
+        ],
+    );
+    let bad_proc_sid = def_struct(
+        &mut x.vm,
+        "Toy.BadCoordProc",
+        &[
+            ("Target", obj_k.clone(), 1),
+            ("Threads", PropKind::Array(Box::new(PropKind::Struct(bad_thread_sid))), 1),
+        ],
+    );
+    let bad_coord_cls = def_class(
+        &mut x.vm,
+        "Toy.BadEffectCoordinator",
+        Some(x.object),
+        &[
+            ("Processes", PropKind::Array(Box::new(PropKind::Struct(bad_proc_sid))), 1),
+            ("SupportedEffects", PropKind::Array(Box::new(obj_k.clone())), 1),
+        ],
+    );
+    let coord = make(&mut x.vm, bad_coord_cls, "BadCoord");
+    let tgt = make(&mut x.vm, x.actor, "Tgt");
+    let edef = make(&mut x.vm, x.effect_def, "Def");
+    let proc_v = Value::structure(bad_proc_sid, vec![Value::Object(Some(tgt)), Value::array(vec![])]);
+    set(&mut x.vm, coord, "Processes", Value::array(vec![proc_v])).unwrap();
+
+    let err = x
+        .vm
+        .call(
+            x.f_pop_effect,
+            Some(coord),
+            vec![Value::Object(Some(tgt)), Value::Object(Some(edef)), Value::Object(None)],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "malformed EffectID decl must fail write-free: {err:?}");
+
+    // Non-scalar PathComponentNames (`array_dim == 2`) on NameBasedObjectPath is rejected by GetInjuredDefinition.
+    let bad_path_sid = def_struct(&mut x.vm, "Toy.BadPath", &[("PathComponentNames", PropKind::Name, 2)]);
+    let bad_pc_cls = def_class(
+        &mut x.vm,
+        "Toy.BadPlayerClass",
+        Some(x.object),
+        &[
+            ("CharacterInjuredDefinition", obj_k.clone(), 1),
+            ("CharacterInjuredDefinitionOverride", obj_k, 1),
+            ("InjuredDefOverridePath", PropKind::Struct(bad_path_sid), 1),
+        ],
+    );
+    let bad_pc = make(&mut x.vm, bad_pc_cls, "BadPC");
+    let ctrl = make(&mut x.vm, x.wpc, "Ctrl");
+    let pawn = make(&mut x.vm, x.player_pawn, "Pawn");
+    set(&mut x.vm, pawn, "UseInjuredDefinitionOverride", Value::Int(1)).unwrap();
+    set(&mut x.vm, ctrl, "PlayerClass", Value::Object(Some(bad_pc))).unwrap();
+    set(&mut x.vm, ctrl, "Pawn", Value::Object(Some(pawn))).unwrap();
+    let err = x.vm.call(x.f_get_injured_def, Some(ctrl), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "array_dim != 1 PathComponentNames must fail: {err:?}");
+}

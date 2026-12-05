@@ -595,9 +595,18 @@ fn name_based_path_non_empty(vm: &Vm, path_val: &Value, sid: StructId, what: &st
     let Some(field_name) = vm.space.names.find("PathComponentNames") else {
         return Err(bad(what, "NameBasedObjectPath declares no PathComponentNames"));
     };
-    let (idx, _) = layout
+    let (idx, field_decl) = layout
         .field(field_name)
         .ok_or_else(|| bad(what, "NameBasedObjectPath declares no PathComponentNames"))?;
+    if field_decl.array_dim != 1 {
+        return Err(bad(
+            what,
+            format!(
+                "NameBasedObjectPath.PathComponentNames has array_dim {}, expected scalar 1",
+                field_decl.array_dim
+            ),
+        ));
+    }
     let Some(slot) = st.fields.get(idx as usize) else {
         return Err(bad(what, "NameBasedObjectPath.PathComponentNames field is missing"));
     };
@@ -1732,6 +1741,9 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let PropKind::Array(elem_kind) = &threads_decl.kind else {
         return Err(bad(WHAT, "CoordinatedEffectProcess.Threads is not an array"));
     };
+    if threads_decl.array_dim != 1 {
+        return Err(bad(WHAT, "CoordinatedEffectProcess.Threads is not a scalar dynamic array"));
+    }
     let PropKind::Struct(thread_sid) = **elem_kind else {
         return Err(bad(WHAT, "CoordinatedEffectProcess.Threads is not an array of structs"));
     };
@@ -1778,6 +1790,16 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     if !matches!(pending_decl.kind, PropKind::Bool) || pending_decl.array_dim != 1 {
         return Err(bad(WHAT, "CoordinatedEffectThread.bPendingDelete is not a scalar bool"));
+    }
+    if let Some((_, def_decl)) = def_field
+        && (!matches!(def_decl.kind, PropKind::Object { .. }) || def_decl.array_dim != 1)
+    {
+        return Err(bad(WHAT, "CoordinatedEffectThread.EffectDefinition is not a scalar object"));
+    }
+    if let Some((_, id_decl)) = id_field
+        && (!matches!(id_decl.kind, PropKind::Byte { .. }) || id_decl.array_dim != 1)
+    {
+        return Err(bad(WHAT, "CoordinatedEffectThread.EffectID is not a scalar byte"));
     }
     if def_field.is_none() && id_field.is_none() {
         return Err(NotYet::not_read(
@@ -1841,7 +1863,13 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     if let Some((id_i, _)) = id_field {
                         match tst.fields.get(id_i as usize) {
                             Some(Value::Byte(b)) => supported_idx == Some(*b),
-                            _ => false,
+                            Some(other) => {
+                                return Err(bad(
+                                    WHAT,
+                                    format!("CoordinatedEffectThread.EffectID holds {}, not a byte", other.kind_name()),
+                                ));
+                            }
+                            None => return Err(bad(WHAT, "CoordinatedEffectThread missing EffectID field")),
                         }
                     } else {
                         false

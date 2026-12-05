@@ -574,7 +574,7 @@ pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off || vm.service::<GetContextBound>().is_some() {
         return Ok(());
     }
-    let Ok(id) = vm.find_function(GET_CONTEXT) else {
+    let Some(id) = vm.find_function_if_any(GET_CONTEXT)? else {
         return Ok(());
     };
     if !vm.function(id).is_some_and(|d| d.is_native()) {
