@@ -11,6 +11,7 @@ use std::rc::Rc;
 use ow_attr::api::AttrError;
 use ow_attr::value_resolvers::targetable::is_champion_off;
 use ow_core::{NotYet, ParityMode};
+use ow_object::heap::{Origin, Step};
 use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::{StructValue, Value};
@@ -37,6 +38,16 @@ pub const PLAY_HARD_FLINCH_NOT_READ: &str =
 pub const CLEAR_STATE_ACTIVE_NOT_PORTED: &str =
     "AIComponent.ClearState: active CurrentState ActionSequence teardown requires the AI tree runtime layer";
 pub const CLEAR_STATE_RESOURCE_NOT_PORTED: &str = "AIComponent.ClearState: active AIResource release";
+pub const CLEAR_STATE_ACTION_NOT_PORTED: &str =
+    "AIComponent.ClearState: non-null AITreeData.Action requires TheAIFactory action pool return";
+pub const CLEAR_STATE_OWNERSHIP_NOT_PORTED: &str =
+    "AIComponent.ClearState: resident shared or unverified-ownership AIDef has non-default NodeList fields";
+pub const CLEAR_STATE_UNLOADED_AIDEF_CURRENT_STATE: &str =
+    "AIComponent.ClearState: unloaded AIDef with non-null CurrentState";
+pub const CLEAR_STATE_UNLOADED_AIDEF_RESOURCE_DATA: &str =
+    "AIComponent.ClearState: unloaded AIDef with non-empty ResourceData";
+pub const CLEAR_STATE_PARENT_NOT_READ: &str =
+    "WillowAIComponent.ClearState: parent WillowAIComponent traversal is not yet wired";
 
 /// Native paths bound by this module (Off only).
 pub const IS_CHARMED: &str = "WillowGame.WillowPawn.IsCharmed";
@@ -263,9 +274,13 @@ fn opt_arg_obj(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Option<ObjRef
 }
 
 fn check_write(vm: &Vm, obj: ObjRef, prop: PropId, value: &Value, what: &str) -> Result<(), VmError> {
+    check_write_in(vm, obj, prop, &[], value, what)
+}
+
+fn check_write_in(vm: &Vm, obj: ObjRef, prop: PropId, path: &[Step], value: &Value, what: &str) -> Result<(), VmError> {
     vm.space
         .heap
-        .check_write_in(&vm.space.classes, obj, PropAddr::scalar(prop), &[], value)
+        .check_write_in(&vm.space.classes, obj, PropAddr::scalar(prop), path, value)
         .map_err(|e| script_err(what, format!("write check failed: {e}")))
 }
 
@@ -694,6 +709,99 @@ fn read_opt_bool_if_declared(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Re
     Ok(read_bool(vm, obj, name, what)?.1)
 }
 
+fn read_opt_obj_if_declared(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(None);
+    }
+    Ok(read_obj_or_iface(vm, obj, name, what)?.1)
+}
+
+/// Load-free, read-only detection of whether an `AIComponent` / `WillowAIComponent` has a parent AI component
+/// (den parent, blackboard parent, parent den AI, owning `AIComponent`, or `SpawnParent` on its bound `AI` / `Owner`).
+fn detect_parent_ai_component(
+    vm: &Vm,
+    me: ObjRef,
+    this_ai: Option<ObjRef>,
+    what: &str,
+) -> Result<bool, VmError> {
+    for prop_name in ["MyDen", "MyBlackboard", "ParentDenAI"] {
+        if read_opt_obj_if_declared(vm, me, prop_name, what)?.is_some() {
+            return Ok(true);
+        }
+    }
+    if let Some(outer) = vm.space.heap.get(me)?.outer
+        && outer != me
+    {
+        if !is_resident(vm, outer)? {
+            return Err(NotYet::not_read(
+                format!("{what}: outer component/owner is not resident (cannot check parent AI without loading)"),
+                RECORD_AI_CLEAR_STATE,
+            )
+            .into());
+        }
+        if is_a_loaded(vm, outer, "GearboxFramework.AIComponent")? {
+            return Ok(true);
+        }
+    }
+    if let Some(owner) = read_opt_obj_if_declared(vm, me, "Owner", what)?
+        && owner != me
+    {
+        require_resident(vm, owner, "Owner", what, RECORD_AI_CLEAR_STATE)?;
+        if is_a_loaded(vm, owner, "GearboxFramework.AIComponent")?
+            || read_opt_obj_if_declared(vm, owner, "SpawnParent", what)?.is_some()
+            || read_opt_obj_if_declared(vm, owner, "MyDen", what)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(ai_obj) = this_ai {
+        require_resident(vm, ai_obj, "AIComponent.AI", what, RECORD_AI_CLEAR_STATE)?;
+        if read_opt_obj_if_declared(vm, ai_obj, "SpawnParent", what)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Required load-free root leader field read on `WillowAIComponent`; refuses with typed `NotRead` if missing or
+/// unreadable (`NATIVE_AI_CLEAR_STATE.md` §1.5 Step 3).
+fn read_required_leader(
+    vm: &Vm,
+    root: ObjRef,
+    name: &str,
+    what: &str,
+) -> Result<(PropId, PropKind, Option<ObjRef>), VmError> {
+    let class = vm.space.heap.get(root)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Err(NotYet::not_read(format!("{what}: root {name} property cannot be read"), RECORD_AI_CLEAR_STATE).into());
+    };
+    let Some(decl) = vm.space.classes.decl(prop) else {
+        return Err(NotYet::not_read(format!("{what}: root {name} declaration missing"), RECORD_AI_CLEAR_STATE).into());
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(NotYet::not_read(format!("{what}: root {name} has unreadable leader kind"), RECORD_AI_CLEAR_STATE).into());
+    }
+    let val = vm.space.read(root, PropAddr::scalar(prop)).map_err(|_| {
+        VmError::NotYet(NotYet::not_read(
+            format!("{what}: root {name} slot cannot be read"),
+            RECORD_AI_CLEAR_STATE,
+        ))
+    })?;
+    let cur = match val {
+        Value::Object(o) | Value::Interface(o) => *o,
+        Value::None => None,
+        _ => {
+            return Err(NotYet::not_read(
+                format!("{what}: root {name} has unexpected value kind"),
+                RECORD_AI_CLEAR_STATE,
+            )
+            .into());
+        }
+    };
+    Ok((prop, decl.kind.clone(), cur))
+}
+
 fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "AIComponent.ClearState";
     let me = this(c, WHAT)?;
@@ -718,18 +826,34 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     } else {
         true
     };
+    let is_willow_ai = is_a_loaded(c.vm, me, "WillowGame.WillowAIComponent")?;
 
-    // Step 1 (`NATIVE_AI_CLEAR_STATE.md` §1.2 & §1.5): active CurrentState with bound AI and non-null AIDef.
+    // Step 1 preflight (`NATIVE_AI_CLEAR_STATE.md` §1.2 & §1.5): active CurrentState with bound AI and non-null AIDef.
     if has_current_state && this_ai.is_some() && aidef_opt.is_some() {
         return Err(NotYet::not_ported(CLEAR_STATE_ACTIVE_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
     }
 
-    // Step 2 (`AIDef` resource release, `AIDef.Reset()`, and `AIComponent.AIDef = None`).
+    // Load-free parent AI component detection (needed for Step 2 resource/unloaded guards and Step 3 root traversal).
+    let has_parent = if aidef_opt.is_some() || is_willow_ai {
+        detect_parent_ai_component(c.vm, me, this_ai, WHAT)?
+    } else {
+        false
+    };
+
+    // Step 2 preflight (`AIDef` resource release, `Action` pool return, `AIDef.Reset()` ownership, and `AIDef = None`).
     let mut node_list_write: Option<(ObjRef, PropId, Value)> = None;
     let mut clear_aidef = false;
     if let Some(aidef) = aidef_opt {
         if !is_resident(c.vm, aidef)? {
-            if initialized || has_current_state || !resource_data_empty {
+            // Unloaded `AIDef` handle — total load-free guard over `CurrentState`, `ResourceData`, `bInitialized`,
+            // and parent AI (`NATIVE_AI_CLEAR_STATE.md` §1.5).
+            if has_current_state {
+                return Err(NotYet::not_read(CLEAR_STATE_UNLOADED_AIDEF_CURRENT_STATE, RECORD_AI_CLEAR_STATE).into());
+            }
+            if !resource_data_empty {
+                return Err(NotYet::not_read(CLEAR_STATE_UNLOADED_AIDEF_RESOURCE_DATA, RECORD_AI_CLEAR_STATE).into());
+            }
+            if initialized || has_parent {
                 return Err(NotYet::not_read(
                     format!("{WHAT}: AIDef is not resident (a load is a write)"),
                     RECORD_AI_CLEAR_STATE,
@@ -740,125 +864,129 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         } else {
             let aidef_entry = c.vm.space.heap.get(aidef)?;
             let aidef_class = aidef_entry.class;
-            let is_shared_template = matches!(
-                aidef_entry.origin,
-                ow_object::heap::Origin::Export { .. } | ow_object::heap::Origin::Default { .. }
-            );
-            if c.vm.space.prop(aidef_class, "NodeList").is_some() {
-                let (p_nodes, nodes_kind) = scalar_prop(c.vm, aidef, "NodeList", WHAT)?;
-                if !matches!(nodes_kind, PropKind::Array(_)) {
-                    return Err(script_err(WHAT, "AIDef.NodeList: expected dynamic array property"));
-                }
-                let nodes = c
-                    .vm
-                    .space
-                    .read(aidef, PropAddr::scalar(p_nodes))?
-                    .elements()
-                    .ok_or_else(|| script_err(WHAT, "AIDef.NodeList: expected array"))?
-                    .to_vec();
+            // Positive evidence of private per-component ownership: runtime-allocated AND outer-owned by `me`.
+            let is_proven_private = matches!(aidef_entry.origin, Origin::Runtime) && aidef_entry.outer == Some(me);
+            let Some(p_nodes) = c.vm.space.prop(aidef_class, "NodeList") else {
+                return Err(NotYet::not_read(
+                    format!("{WHAT}: resident AIDef.NodeList cannot be read"),
+                    RECORD_AI_CLEAR_STATE,
+                )
+                .into());
+            };
+            let (_, nodes_kind) = scalar_prop(c.vm, aidef, "NodeList", WHAT)?;
+            if !matches!(nodes_kind, PropKind::Array(_)) {
+                return Err(script_err(WHAT, "AIDef.NodeList: expected dynamic array property"));
+            }
+            let nodes = c
+                .vm
+                .space
+                .read(aidef, PropAddr::scalar(p_nodes))?
+                .elements()
+                .ok_or_else(|| script_err(WHAT, "AIDef.NodeList: expected array"))?
+                .to_vec();
 
-                let mut any_resource = false;
-                let mut any_runtime_node_state = false;
-                let mut reset_nodes = Vec::with_capacity(nodes.len());
+            let mut any_resource = false;
+            let mut any_action = false;
+            let mut any_resettable_state = false;
+            let mut reset_nodes = Vec::with_capacity(nodes.len());
 
-                for node in &nodes {
-                    let s = node
-                        .as_struct()
-                        .ok_or_else(|| script_err(WHAT, "AIDef.NodeList entry: expected AITreeData struct"))?;
-                    let mut fields = s.fields.clone();
+            for node in &nodes {
+                let s = node
+                    .as_struct()
+                    .ok_or_else(|| script_err(WHAT, "AIDef.NodeList entry: expected AITreeData struct"))?;
+                let mut fields = s.fields.clone();
 
-                    // Check `Resource` (if declared on AITreeData).
-                    if let Ok((f_res, _)) = struct_field_index(c.vm, node, "Resource", WHAT)
-                        && matches!(s.fields[f_res], Value::Object(Some(_)))
-                    {
-                        any_resource = true;
-                    }
-
-                    // Check and build reset for `AI`, `Action`, `NextTimedRun`, `NextTimedFail`.
-                    if let Ok((f_ai, k_ai)) = struct_field_index(c.vm, node, "AI", WHAT)
-                        && matches!(s.fields[f_ai], Value::Interface(Some(_)) | Value::Object(Some(_)))
-                    {
-                        any_runtime_node_state = true;
-                        fields[f_ai] = null_for_ref_kind(&k_ai);
-                    }
-                    if let Ok((f_act, k_act)) = struct_field_index(c.vm, node, "Action", WHAT)
-                        && matches!(s.fields[f_act], Value::Object(Some(_)) | Value::Interface(Some(_)))
-                    {
-                        any_runtime_node_state = true;
-                        fields[f_act] = null_for_ref_kind(&k_act);
-                    }
-                    if let Ok((f_run, _)) = struct_field_index(c.vm, node, "NextTimedRun", WHAT)
-                        && matches!(s.fields[f_run], Value::Float(f) if f != 0.0)
-                    {
-                        any_runtime_node_state = true;
-                        fields[f_run] = Value::Float(0.0);
-                    }
-                    if let Ok((f_fail, _)) = struct_field_index(c.vm, node, "NextTimedFail", WHAT)
-                        && matches!(s.fields[f_fail], Value::Float(f) if f != 0.0)
-                    {
-                        any_runtime_node_state = true;
-                        fields[f_fail] = Value::Float(0.0);
-                    }
-                    reset_nodes.push(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })));
+                // Check `Resource` (if declared on AITreeData).
+                if let Ok((f_res, _)) = struct_field_index(c.vm, node, "Resource", WHAT)
+                    && matches!(s.fields[f_res], Value::Object(Some(_)))
+                {
+                    any_resource = true;
                 }
 
-                // Step 2a: non-null Resource with bound AI and non-empty ResourceData -> NotPorted.
-                if this_ai.is_some() && any_resource && !resource_data_empty {
-                    return Err(NotYet::not_ported(CLEAR_STATE_RESOURCE_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
+                // Check `Action` (`TheAIFactory` action pool return is not ported in Off).
+                if let Ok((f_act, _)) = struct_field_index(c.vm, node, "Action", WHAT)
+                    && matches!(s.fields[f_act], Value::Object(Some(_)) | Value::Interface(Some(_)))
+                {
+                    any_action = true;
                 }
 
-                // Step 2b: reset NodeList ONLY on a per-component runtime instance (never mutate a shared cooked
-                // template `Origin::Export` / `Origin::Default` when `InitAI` never cloned it).
-                if any_runtime_node_state && !is_shared_template {
-                    node_list_write = Some((aidef, p_nodes, Value::Array(Rc::new(reset_nodes))));
+                // Check and build reset for `AI`, `NextTimedRun`, `NextTimedFail`.
+                if let Ok((f_ai, k_ai)) = struct_field_index(c.vm, node, "AI", WHAT)
+                    && matches!(s.fields[f_ai], Value::Interface(Some(_)) | Value::Object(Some(_)))
+                {
+                    any_resettable_state = true;
+                    fields[f_ai] = null_for_ref_kind(&k_ai);
                 }
+                if let Ok((f_run, _)) = struct_field_index(c.vm, node, "NextTimedRun", WHAT)
+                    && matches!(s.fields[f_run], Value::Float(f) if f != 0.0)
+                {
+                    any_resettable_state = true;
+                    fields[f_run] = Value::Float(0.0);
+                }
+                if let Ok((f_fail, _)) = struct_field_index(c.vm, node, "NextTimedFail", WHAT)
+                    && matches!(s.fields[f_fail], Value::Float(f) if f != 0.0)
+                {
+                    any_resettable_state = true;
+                    fields[f_fail] = Value::Float(0.0);
+                }
+                reset_nodes.push(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })));
+            }
+
+            // Step 2a: non-null Resource with bound AI and (non-empty ResourceData or parent AI) -> NotPorted.
+            if this_ai.is_some() && any_resource && (!resource_data_empty || has_parent) {
+                return Err(NotYet::not_ported(CLEAR_STATE_RESOURCE_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
+            }
+
+            // Step 2b: non-null Action on any node -> NotPorted (TheAIFactory action pool return).
+            if any_action {
+                return Err(NotYet::not_ported(CLEAR_STATE_ACTION_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
+            }
+
+            // Step 2c: non-default AI/timers require positive evidence of private per-component ownership.
+            if any_resettable_state {
+                if !is_proven_private {
+                    return Err(NotYet::not_ported(CLEAR_STATE_OWNERSHIP_NOT_PORTED, RECORD_AI_CLEAR_STATE).into());
+                }
+                node_list_write = Some((aidef, p_nodes, Value::Array(Rc::new(reset_nodes))));
             }
             clear_aidef = true;
         }
     }
 
-    // Step 3 (`WillowAIComponent.ClearState`, §1.3 & §1.5): shutdown-state gate always passes on live script calls;
-    // compare TargetLeader and FormationLeader against `this.AI` (NOT `this`), prune dead FormationLeader, and clear
-    // TargetLeader = None when either matches `this.AI` (reproducing the verified native SetTargetLeader quirk).
-    let mut clear_target_leader: Option<(PropId, Value)> = None;
-    let mut clear_formation_leader: Option<(PropId, Value)> = None;
-    if is_a_loaded(c.vm, me, "WillowGame.WillowAIComponent")? {
-        let target_info = if c.vm.space.prop(class, "TargetLeader").is_some() {
-            let (p, k) = scalar_prop(c.vm, me, "TargetLeader", WHAT)?;
-            let (_, cur) = read_obj_or_iface(c.vm, me, "TargetLeader", WHAT)?;
-            Some((p, k, cur))
-        } else {
-            None
-        };
-        let formation_info = if c.vm.space.prop(class, "FormationLeader").is_some() {
-            let (p, k) = scalar_prop(c.vm, me, "FormationLeader", WHAT)?;
-            let (_, cur) = read_obj_or_iface(c.vm, me, "FormationLeader", WHAT)?;
-            Some((p, k, cur))
-        } else {
-            None
-        };
+    // Step 3 preflight (`WillowAIComponent.ClearState`, §1.3 & §1.5): all parent/leader/liveness checks complete
+    // before ANY write so every refusal leaves zero writes across Steps 1–3.
+    let mut step3_clear_target_first: Option<(ObjRef, PropId, Value)> = None;
+    let mut step3_prune_formation: Option<(ObjRef, PropId, Value)> = None;
+    let mut step3_clear_target_second: Option<(ObjRef, PropId, Value)> = None;
+    if is_willow_ai {
+        if has_parent {
+            return Err(NotYet::not_read(CLEAR_STATE_PARENT_NOT_READ, RECORD_AI_CLEAR_STATE).into());
+        }
+        let root = me;
+        let (p_tgt, k_tgt, cur_target) = read_required_leader(c.vm, root, "TargetLeader", WHAT)?;
+        let (p_form, k_form, cur_formation) = read_required_leader(c.vm, root, "FormationLeader", WHAT)?;
 
-        let mut want_clear_target = false;
-        if let Some((_, _, cur_target)) = &target_info
-            && this_ai.is_some()
-            && *cur_target == this_ai
-        {
-            want_clear_target = true;
+        let clear_target_on_target_match = this_ai.is_some() && cur_target == this_ai;
+        let prune_formation_leader = if let Some(fl) = cur_formation {
+            require_resident(c.vm, fl, "FormationLeader", WHAT, RECORD_AI_CLEAR_STATE)?;
+            c.vm.space.heap.get(fl)?.destroyed
+                || read_opt_bool_if_declared(c.vm, fl, "bDeleteMe", WHAT)?
+                || read_opt_bool_if_declared(c.vm, fl, "bPendingDelete", WHAT)?
+        } else {
+            false
+        };
+        let effective_formation_leader = if prune_formation_leader { None } else { cur_formation };
+        let clear_target_on_formation_match = this_ai.is_some() && effective_formation_leader == this_ai;
+
+        if clear_target_on_target_match {
+            step3_clear_target_first = Some((root, p_tgt, null_for_ref_kind(&k_tgt)));
         }
-        if let Some((p_form, k_form, Some(fl))) = &formation_info {
-            require_resident(c.vm, *fl, "FormationLeader", WHAT, RECORD_AI_CLEAR_STATE)?;
-            let dead = c.vm.space.heap.get(*fl)?.destroyed
-                || read_opt_bool_if_declared(c.vm, *fl, "bDeleteMe", WHAT)?
-                || read_opt_bool_if_declared(c.vm, *fl, "bPendingDelete", WHAT)?;
-            if dead {
-                clear_formation_leader = Some((*p_form, null_for_ref_kind(k_form)));
-            } else if this_ai.is_some() && Some(*fl) == this_ai {
-                // Verified native quirk (§1.3): FormationLeader == this.AI calls SetTargetLeader(None, false).
-                want_clear_target = true;
-            }
+        if prune_formation_leader {
+            step3_prune_formation = Some((root, p_form, null_for_ref_kind(&k_form)));
         }
-        if want_clear_target && let Some((p_tgt, k_tgt, _)) = target_info {
-            clear_target_leader = Some((p_tgt, null_for_ref_kind(&k_tgt)));
+        if clear_target_on_formation_match {
+            // Native quirk (§1.3, UNVERIFIED in game): FormationLeader == this.AI clears TargetLeader a second time.
+            step3_clear_target_second = Some((root, p_tgt, null_for_ref_kind(&k_tgt)));
         }
     }
 
@@ -869,25 +997,32 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if clear_aidef {
         check_write(c.vm, me, p_aidef, &Value::Object(None), WHAT)?;
     }
-    if let Some((p_form, ref val)) = clear_formation_leader {
-        check_write(c.vm, me, p_form, val, WHAT)?;
+    if let Some((root, p_tgt, ref val)) = step3_clear_target_first {
+        check_write(c.vm, root, p_tgt, val, WHAT)?;
     }
-    if let Some((p_tgt, ref val)) = clear_target_leader {
-        check_write(c.vm, me, p_tgt, val, WHAT)?;
+    if let Some((root, p_form, ref val)) = step3_prune_formation {
+        check_write(c.vm, root, p_form, val, WHAT)?;
+    }
+    if let Some((root, p_tgt, ref val)) = step3_clear_target_second {
+        check_write(c.vm, root, p_tgt, val, WHAT)?;
     }
 
-    // Commit in §1.2 -> §1.3 order.
+    // Commit in exact §1.5 item 5 order: Step 2 (`NodeList` reset, `AIDef = None`) then Step 3
+    // (`TargetLeader` match, `FormationLeader` dead prune, `FormationLeader` match -> `TargetLeader = None`).
     if let Some((aidef, p_nodes, val)) = node_list_write {
         c.vm.space.write(aidef, PropAddr::scalar(p_nodes), val)?;
     }
     if clear_aidef {
         c.vm.space.write(me, PropAddr::scalar(p_aidef), Value::Object(None))?;
     }
-    if let Some((p_form, val)) = clear_formation_leader {
-        c.vm.space.write(me, PropAddr::scalar(p_form), val)?;
+    if let Some((root, p_tgt, val)) = step3_clear_target_first {
+        c.vm.space.write(root, PropAddr::scalar(p_tgt), val)?;
     }
-    if let Some((p_tgt, val)) = clear_target_leader {
-        c.vm.space.write(me, PropAddr::scalar(p_tgt), val)?;
+    if let Some((root, p_form, val)) = step3_prune_formation {
+        c.vm.space.write(root, PropAddr::scalar(p_form), val)?;
+    }
+    if let Some((root, p_tgt, val)) = step3_clear_target_second {
+        c.vm.space.write(root, PropAddr::scalar(p_tgt), val)?;
     }
     Ok(Value::None)
 }
@@ -1053,17 +1188,24 @@ fn add_hit_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(script_err(WHAT, "HitLocation - Location is non-finite"));
     }
     let new_loc = build_vector_value(c.vm, &info_sv.fields[f_loc], rel, WHAT)?;
-    let mut new_fields = info_sv.fields.clone();
-    new_fields[f_loc] = new_loc;
-    new_fields[f_time] = Value::Float(now);
-    let new_info = Value::Struct(Rc::new(StructValue { ty: info_sv.ty, fields: new_fields }));
+    let f_loc_u32 = u32::try_from(f_loc).map_err(|_| script_err(WHAT, "bad DamageLocationInfo.Location index"))?;
+    let f_time_u32 = u32::try_from(f_time).map_err(|_| script_err(WHAT, "bad DamageLocationInfo.Time index"))?;
+    let loc_path = [Step::Field(f_loc_u32)];
+    let time_path = [Step::Field(f_time_u32)];
+    let new_time = Value::Float(now);
 
-    // Write-free preflight dry-run of both writes before mutating any state.
-    check_write(c.vm, me, p_info, &new_info, WHAT)?;
+    // Write-free preflight dry-run of all three writes before mutating any state (`#905` @ `f62e48bba` §1.2).
+    check_write_in(c.vm, me, p_info, &loc_path, &new_loc, WHAT)?;
     check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
+    check_write_in(c.vm, me, p_info, &time_path, &new_time, WHAT)?;
 
-    c.vm.space.write(me, PropAddr::scalar(p_info), new_info)?;
+    // Commit atomically in exact native order (`#905` @ `f62e48bba` §1.1 & §1.2):
+    // 1. DamageLocationInfo.Location = HitLocation - Actor.Location
+    // 2. Actor.bNetDirty = true
+    // 3. DamageLocationInfo.Time = WorldInfo.TimeSeconds
+    c.vm.space.write_in(me, PropAddr::scalar(p_info), &loc_path, new_loc)?;
     c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+    c.vm.space.write_in(me, PropAddr::scalar(p_info), &time_path, new_time)?;
     Ok(Value::None)
 }
 
@@ -1072,7 +1214,7 @@ fn play_hard_flinch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c, WHAT)?;
     require_resident(c.vm, me, "receiver", WHAT, RECORD_ADD_HIT_LOC)?;
 
-    // Early-exit gates in exact `#905` (`e251d6a11`) §2.1 order:
+    // Early-exit gates in exact `#905` (`f62e48bba`) §2.1 order:
     // 1. BodyClass == None
     // 2. SMComponent == None (`GearboxPawn.SMComponent` on receiver)
     // 3. MyWillowMind == None

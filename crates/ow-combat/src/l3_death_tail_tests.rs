@@ -250,7 +250,12 @@ impl Toy {
             ],
             true,
         );
-        let willow_mind = def_cls("WillowGame.WillowMind", gbx_mind, vec![], true);
+        let willow_mind = def_cls(
+            "WillowGame.WillowMind",
+            gbx_mind,
+            vec![("SpawnParent", obj.clone())],
+            true,
+        );
         let ai_comp = def_cls(
             "GearboxFramework.AIComponent",
             object,
@@ -271,6 +276,8 @@ impl Toy {
             vec![
                 ("TargetLeader", PropKind::Interface { class: object }),
                 ("FormationLeader", PropKind::Interface { class: object }),
+                ("MyDen", obj.clone()),
+                ("MyBlackboard", obj.clone()),
             ],
             true,
         );
@@ -851,36 +858,14 @@ fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
     let res = t.make(t.object, "Resource_0");
     t.set(comp, "AI", Value::Interface(Some(mind)));
 
-    // 1. Shared cooked template AIDef (Origin::Export) with non-null Action in NodeList:
-    // clears AIComponent.AIDef = None WITHOUT mutating the shared template's NodeList!
+    // 1. Shared cooked template AIDef (Origin::Export) with default NodeList:
+    // clears AIComponent.AIDef = None WITHOUT touching NodeList.
     let shared_aidef = t
         .vm
         .space
         .alloc(t.ai_def_cls, "SharedAIDef", None, Origin::Export { package: 0, index: 1 })
         .unwrap();
-    let shared_node = t.make_struct(
-        t.ai_tree_data_struct,
-        &[
-            ("AI", Value::Interface(None)),
-            ("Resource", Value::Object(None)),
-            ("NextTimedRun", Value::Float(0.0)),
-            ("NextTimedFail", Value::Float(0.0)),
-            ("Action", Value::Object(Some(action))),
-        ],
-    );
-    t.set(shared_aidef, "NodeList", Value::Array(Rc::new(vec![shared_node.clone()])));
-    t.set(comp, "AIDef", Value::Object(Some(shared_aidef)));
-    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
-    assert_eq!(t.get(comp, "AIDef"), Value::Object(None), "AIDef cleared");
-    assert_eq!(
-        t.get(shared_aidef, "NodeList"),
-        Value::Array(Rc::new(vec![shared_node])),
-        "shared template NodeList untouched"
-    );
-
-    // 2. Runtime AIDef with already-zeroed NodeList: clears AIDef = None without rewriting NodeList.
-    let zero_aidef = t.make(t.ai_def_cls, "ZeroAIDef");
-    let zero_node = t.make_struct(
+    let default_node = t.make_struct(
         t.ai_tree_data_struct,
         &[
             ("AI", Value::Interface(None)),
@@ -890,16 +875,49 @@ fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
             ("Action", Value::Object(None)),
         ],
     );
-    t.set(zero_aidef, "NodeList", Value::Array(Rc::new(vec![zero_node.clone()])));
-    t.set(comp, "AIDef", Value::Object(Some(zero_aidef)));
+    t.set(shared_aidef, "NodeList", Value::Array(Rc::new(vec![default_node.clone()])));
+    t.set(comp, "AIDef", Value::Object(Some(shared_aidef)));
     let before = t.vm.space.heap.committed_writes();
-    assert_eq!(t.call(AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
-    assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
+    assert_eq!(t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(None), "AIDef cleared");
     assert_eq!(t.vm.space.heap.committed_writes(), before + 1, "only AIDef = None written");
+    assert_eq!(
+        t.get(shared_aidef, "NodeList"),
+        Value::Array(Rc::new(vec![default_node.clone()])),
+        "shared template NodeList untouched"
+    );
 
-    // 3. Runtime AIDef with active NodeList runtime fields (AI, Action, NextTimedRun, NextTimedFail):
-    // resets all four fields on NodeList and clears AIDef = None.
-    let rt_aidef = t.make(t.ai_def_cls, "RuntimeAIDef");
+    // 2. Resident AIDef with non-null Action in NodeList -> explicitly refuses NotPorted (TheAIFactory action pool
+    // return) with zero writes, regardless of ownership.
+    let action_node = t.make_struct(
+        t.ai_tree_data_struct,
+        &[
+            ("AI", Value::Interface(None)),
+            ("Resource", Value::Object(None)),
+            ("NextTimedRun", Value::Float(0.0)),
+            ("NextTimedFail", Value::Float(0.0)),
+            ("Action", Value::Object(Some(action))),
+        ],
+    );
+    let private_action_aidef = t
+        .vm
+        .space
+        .alloc(t.ai_def_cls, "PrivateActionAIDef", Some(comp), Origin::Runtime)
+        .unwrap();
+    t.set(private_action_aidef, "NodeList", Value::Array(Rc::new(vec![action_node])));
+    t.set(comp, "AIDef", Value::Object(Some(private_action_aidef)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_ACTION_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted for non-null Action, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on Action refusal");
+
+    // 3. Shared (Origin::Export) or unverified-ownership (Origin::Runtime, outer=None) resident AIDef with non-default
+    // AI/timers -> explicitly refuses NotPorted with zero writes.
     let dirty_node = t.make_struct(
         t.ai_tree_data_struct,
         &[
@@ -907,12 +925,44 @@ fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
             ("Resource", Value::Object(Some(res))),
             ("NextTimedRun", Value::Float(3.5)),
             ("NextTimedFail", Value::Float(1.25)),
-            ("Action", Value::Object(Some(action))),
+            ("Action", Value::Object(None)),
         ],
     );
-    t.set(rt_aidef, "NodeList", Value::Array(Rc::new(vec![dirty_node])));
-    t.set(comp, "AIDef", Value::Object(Some(rt_aidef)));
-    // Non-empty ResourceData with non-null Resource -> NotPorted write-free!
+    t.set(shared_aidef, "NodeList", Value::Array(Rc::new(vec![dirty_node.clone()])));
+    t.set(comp, "AIDef", Value::Object(Some(shared_aidef)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_OWNERSHIP_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted for dirty shared AIDef, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on shared AIDef refusal");
+
+    let unverified_rt_aidef = t.make(t.ai_def_cls, "UnverifiedRuntimeAIDef");
+    t.set(unverified_rt_aidef, "NodeList", Value::Array(Rc::new(vec![dirty_node.clone()])));
+    t.set(comp, "AIDef", Value::Object(Some(unverified_rt_aidef)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_OWNERSHIP_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted for unverified-ownership runtime AIDef, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on unverified-ownership refusal");
+
+    // 4. Proven-private runtime AIDef (Origin::Runtime, outer == Some(comp)) with non-default AI/timers and
+    // Action == None: refuses NotPorted when ResourceData is non-empty, otherwise resets AI/timers (preserving
+    // Resource) and clears AIDef = None.
+    let private_aidef = t
+        .vm
+        .space
+        .alloc(t.ai_def_cls, "PrivateRuntimeAIDef", Some(comp), Origin::Runtime)
+        .unwrap();
+    t.set(private_aidef, "NodeList", Value::Array(Rc::new(vec![dirty_node])));
+    t.set(comp, "AIDef", Value::Object(Some(private_aidef)));
     t.set(comp, "ResourceData", Value::Array(Rc::new(vec![Value::Object(Some(res))])));
     let before = t.vm.space.heap.committed_writes();
     match t.call(AI_CLEAR_STATE, comp, vec![]) {
@@ -923,7 +973,6 @@ fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
         other => panic!("expected NotPorted on active ResourceData, got {other:?}"),
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
-    // With empty ResourceData -> resets NodeList fields (preserving Resource) and clears AIDef = None.
     t.set(comp, "ResourceData", Value::Array(Rc::new(vec![])));
     assert_eq!(t.call(AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
     assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
@@ -937,9 +986,11 @@ fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
             ("Action", Value::Object(None)),
         ],
     );
-    assert_eq!(t.get(rt_aidef, "NodeList"), Value::Array(Rc::new(vec![expected_node])));
+    assert_eq!(t.get(private_aidef, "NodeList"), Value::Array(Rc::new(vec![expected_node])));
 
-    // 4. Unloaded AIDef handle: bInitialized == false clears AIDef without loading; bInitialized == true -> NotRead.
+    // 5. Unloaded AIDef handle: refuses NotRead with zero writes when bInitialized == true, ResourceData is
+    // non-empty, parent AI exists, or CurrentState is non-null with unbound AI; clears AIDef without loading
+    // when bInitialized == false, CurrentState == None, ResourceData is empty, and no parent AI exists.
     let unloaded_aidef = t
         .vm
         .space
@@ -953,9 +1004,206 @@ fn clear_state_covers_aidef_reset_shared_template_unloaded_and_resources() {
         other => panic!("expected NotRead on initialized unloaded AIDef, got {other:?}"),
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Non-empty ResourceData with unloaded AIDef -> NotRead, zero writes.
     t.set(comp, "bInitialized", Value::Bool(false));
+    t.set(comp, "ResourceData", Value::Array(Rc::new(vec![Value::Object(Some(res))])));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_UNLOADED_AIDEF_RESOURCE_DATA);
+        }
+        other => panic!("expected NotRead on unloaded AIDef + ResourceData, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    t.set(comp, "ResourceData", Value::Array(Rc::new(vec![])));
+
+    // Parent AI present (`MyDen != None`) with unloaded AIDef -> NotRead, zero writes.
+    let den = t.make(t.object, "PopDen_0");
+    t.set(comp, "MyDen", Value::Object(Some(den)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on unloaded AIDef + parent AI, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    t.set(comp, "MyDen", Value::Object(None));
+
+    // Unbound AI with non-null CurrentState and unloaded AIDef -> Step 1 passes, Step 2 refuses NotRead zero writes.
+    t.set(comp, "AI", Value::Interface(None));
+    let state_obj = t.make(t.object, "UnboundStateObj");
+    let cs = t.make_struct(t.current_state_struct, &[("State", Value::Object(Some(state_obj)))]);
+    t.set(comp, "CurrentState", cs);
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_UNLOADED_AIDEF_CURRENT_STATE);
+        }
+        other => panic!("expected NotRead on unloaded AIDef + non-null CurrentState + unbound AI, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // Clean unloaded AIDef (CurrentState == None, bInitialized == false, empty ResourceData, no parent AI) -> clears.
+    let zero_cs = t.make_struct(t.current_state_struct, &[("State", Value::Object(None))]);
+    t.set(comp, "CurrentState", zero_cs);
+    t.set(comp, "AI", Value::Interface(Some(mind)));
     assert_eq!(t.call(AI_CLEAR_STATE, comp, vec![]).unwrap(), Value::None);
     assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
+}
+
+/// Standalone Step 3 leader-read preflight atomicity regression (`NATIVE_AI_CLEAR_STATE.md` §3):
+/// When Steps 1 & 2 pass — including a proven-private resident `AIDef` with non-default `NodeList` fields that
+/// Step 2 would otherwise reset and clear — ANY Step 3 leader-read / liveness / parent-traversal preflight failure
+/// MUST refuse with `NotRead` and ZERO writes across `AIDef`, `AI`, `AIDef.NodeList`, `TargetLeader`, `FormationLeader`.
+#[test]
+fn clear_state_step3_leader_preflight_failure_leaves_zero_writes() {
+    // Subcase A: unloaded FormationLeader whose actor liveness cannot be resolved without loading.
+    let mut t = Toy::new(ParityMode::Off);
+    let comp = t.make(t.willow_ai_comp, "AIComp_Step3");
+    let mind = t.make(t.willow_mind, "Mind_Step3");
+    let unloaded_fl = t
+        .vm
+        .space
+        .alloc_stand_in(t.willow_mind, "UnloadedFormationLeader", Origin::Resource { package: 0, index: 7 })
+        .unwrap();
+    let private_aidef = t
+        .vm
+        .space
+        .alloc(t.ai_def_cls, "PrivateAIDef_Step3", Some(comp), Origin::Runtime)
+        .unwrap();
+    let dirty_node = t.make_struct(
+        t.ai_tree_data_struct,
+        &[
+            ("AI", Value::Interface(Some(mind))),
+            ("Resource", Value::Object(None)),
+            ("NextTimedRun", Value::Float(4.25)),
+            ("NextTimedFail", Value::Float(2.5)),
+            ("Action", Value::Object(None)),
+        ],
+    );
+    let dirty_nodes = Value::Array(Rc::new(vec![dirty_node]));
+    t.set(private_aidef, "NodeList", dirty_nodes.clone());
+    t.set(comp, "AI", Value::Interface(Some(mind)));
+    t.set(comp, "AIDef", Value::Object(Some(private_aidef)));
+    t.set(comp, "TargetLeader", Value::Interface(Some(mind)));
+    t.set(comp, "FormationLeader", Value::Interface(Some(unloaded_fl)));
+
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on unloaded FormationLeader, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on unloaded FormationLeader");
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(Some(private_aidef)));
+    assert_eq!(t.get(comp, "AI"), Value::Interface(Some(mind)));
+    assert_eq!(t.get(private_aidef, "NodeList"), dirty_nodes);
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(mind)));
+    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(Some(unloaded_fl)));
+
+    // Subcase B: unwired parent WillowAIComponent traversal (`MyDen != None`) with live leaders.
+    t.set(comp, "FormationLeader", Value::Interface(Some(mind)));
+    let den = t.make(t.object, "PopDen_Step3");
+    t.set(comp, "MyDen", Value::Object(Some(den)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call(WILLOW_AI_CLEAR_STATE, comp, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_PARENT_NOT_READ);
+        }
+        other => panic!("expected NotRead on unwired parent WillowAIComponent traversal, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on unwired parent traversal");
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(Some(private_aidef)));
+    assert_eq!(t.get(comp, "AI"), Value::Interface(Some(mind)));
+    assert_eq!(t.get(private_aidef, "NodeList"), dirty_nodes);
+    assert_eq!(t.get(comp, "TargetLeader"), Value::Interface(Some(mind)));
+    assert_eq!(t.get(comp, "FormationLeader"), Value::Interface(Some(mind)));
+
+    // Subcase C: unreadable/missing root TargetLeader/FormationLeader property on a WillowAIComponent layout.
+    let mut space = ObjectSpace::new();
+    let obj = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let ok = PropKind::Object { class: obj };
+    let decl = |names: &mut ow_object::names::NameTable, name: &str, kind: PropKind| {
+        PropertyDecl::new(names.intern(name), kind)
+    };
+    let iai = space.classes.define("GearboxFramework.IAIInterface", Some(obj), vec![]).unwrap();
+    let tree_st = space
+        .classes
+        .define_struct(
+            "GearboxFramework.AIComponent.AITreeData",
+            None,
+            vec![
+                decl(&mut space.names, "AI", PropKind::Interface { class: iai }),
+                decl(&mut space.names, "NextTimedRun", PropKind::Float),
+                decl(&mut space.names, "NextTimedFail", PropKind::Float),
+                decl(&mut space.names, "Action", ok.clone()),
+            ],
+        )
+        .unwrap();
+    let ai_def_c = space
+        .classes
+        .define(
+            "GearboxFramework.AIDefinition",
+            Some(obj),
+            vec![decl(&mut space.names, "NodeList", PropKind::Array(Box::new(PropKind::Struct(tree_st))))],
+        )
+        .unwrap();
+    let ai_c = space
+        .classes
+        .define(
+            "GearboxFramework.AIComponent",
+            Some(obj),
+            vec![
+                decl(&mut space.names, "AI", PropKind::Interface { class: iai }),
+                decl(&mut space.names, "AIDef", ok.clone()),
+            ],
+        )
+        .unwrap();
+    // WillowAIComponent intentionally missing `TargetLeader` and `FormationLeader` properties.
+    let willow_ai_c = space.classes.define("WillowGame.WillowAIComponent", Some(ai_c), vec![]).unwrap();
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(WILLOW_AI_CLEAR_STATE).unwrap(), WILLOW_AI_CLEAR_STATE)
+                .with_owner(willow_ai_c),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let c_comp = vm.instantiate(willow_ai_c, "ShortLeaderComp").unwrap();
+    let c_mind = vm.instantiate(obj, "ShortLeaderMind").unwrap();
+    let c_aidef = vm.space.alloc(ai_def_c, "PrivateAIDef_Short", Some(c_comp), Origin::Runtime).unwrap();
+    let mut s_val = vm.space.classes.struct_layout(tree_st).unwrap().zero().clone();
+    if let Value::Struct(ref mut rc) = s_val {
+        let sv = Rc::make_mut(rc);
+        sv.fields[0] = Value::Interface(Some(c_mind));
+        sv.fields[1] = Value::Float(7.0);
+        sv.fields[2] = Value::Float(1.0);
+    }
+    let nodes_val = Value::Array(Rc::new(vec![s_val]));
+    let p_nl = vm.space.prop(ai_def_c, "NodeList").unwrap();
+    let p_ai = vm.space.prop(willow_ai_c, "AI").unwrap();
+    let p_ad = vm.space.prop(willow_ai_c, "AIDef").unwrap();
+    vm.space.write(c_aidef, PropAddr::scalar(p_nl), nodes_val.clone()).unwrap();
+    vm.space.write(c_comp, PropAddr::scalar(p_ai), Value::Interface(Some(c_mind))).unwrap();
+    vm.space.write(c_comp, PropAddr::scalar(p_ad), Value::Object(Some(c_aidef))).unwrap();
+
+    let before = vm.space.heap.committed_writes();
+    match vm.call(f_clear, Some(c_comp), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead on missing root leader property, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before, "zero writes on missing root leader property");
+    assert_eq!(vm.space.read(c_comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(c_aidef)));
+    assert_eq!(vm.space.read(c_comp, PropAddr::scalar(p_ai)).unwrap(), &Value::Interface(Some(c_mind)));
+    assert_eq!(vm.space.read(c_aidef, PropAddr::scalar(p_nl)).unwrap(), &nodes_val);
 }
 
 /// Review r1 (#847) Finding 2: `ActivateEventRule` verifies `IAIInterface` implementation read-only before refusing
@@ -1595,10 +1843,13 @@ fn add_hit_location_walks_parent_body_throttles_and_writes_relative_offset() {
     assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]).unwrap(), Value::None);
     assert_eq!(t.vm.space.heap.committed_writes(), before);
 
-    // 4. First hit at t = 1.0 (1.0 - 0.0 >= 0.5): writes relative Location (5, -2, 12), Time = 1.0, bNetDirty = true.
+    // 4. First hit at t = 1.0 (1.0 - 0.0 >= 0.5): writes 3 fields in native order (`#905` @ `f62e48bba`):
+    // DamageLocationInfo.Location = (5, -2, 12), bNetDirty = true, DamageLocationInfo.Time = 1.0.
     t.set(ai, "WorldInfo", Value::Object(Some(world)));
     t.set(world, "TimeSeconds", Value::Float(1.0));
+    let before = t.vm.space.heap.committed_writes();
     assert_eq!(t.call_method(ai, "AddHitLocation", vec![hit.clone()]).unwrap(), Value::None);
+    assert_eq!(t.vm.space.heap.committed_writes(), before + 3, "Location, bNetDirty, Time");
     assert_eq!(t.get(ai, "bNetDirty"), Value::Bool(true));
     let info = t.get(ai, "DamageLocationInfo");
     assert_eq!(struct_field(&t.vm, &info, "Time", "test").unwrap(), &Value::Float(1.0));
