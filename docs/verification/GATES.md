@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
+AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
+the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
+`BodyClassDefinition` unconditionally along `AnimationParentBody` (shared with `GetHitLocationBody`), checks
+`WorldInfo` and `bShowDamageLocations`, and when `WorldInfo.TimeSeconds - DamageLocationInfo.Time >= DamageLocationTime`
+commits `DamageLocationInfo.Location = HitLocation - Location`, `bNetDirty = true`, and `DamageLocationInfo.Time =
+TimeSeconds` in order; (2) audits the remaining `WillowAIPawn.TakeDamage` tail and documents `WillowAIPawn.PlayHardFlinch`'s
+five early-exit gates (absent `BodyClass`, absent pawn `GearboxPawn.SMComponent`, absent `MyWillowMind`, absent
+`MyWillowMind.AIComponent`, or `bDeleteMe` / `bIsDead` -> exact no-op); (3) confirms `PlayerSkillTree.GetActionSkill()`
+bounds-checks `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` against `Skills` and returns a null `SkillDefinition` object
+reference (`Value::Object(None)`) write-free on any uninitialized tree (empty `Skills`); and (4) reconciles
+`AIComponent.ForceRemoveTarget` (already partially bound on `origin/main` in `crates/ow-combat/src/l13_injured_tail.rs`,
+PR `#881`, decision `2026-12-05-08`), giving parent delegation's `NotRead` precedence over local no-match and retaining
+`NotRead` for active `CurrentTarget` teardown, transfer, and pooling. Zero Hub rulings needed. No code changed,
+so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-32`.
+
 **ANALYST-FULL-BODY-GIB-EXECUTION (2026-12-05, pc-hummer, docs only, addendum on docs/native-try-full-body-gib from
 c6cc987a):** AI-assisted (Antigravity / Gemini 4 Neon). Adds §1.5 (`FullBodyGib` execution contract, superseding the
 initial `THE_GIB` refusal recommendation below; on `origin/main` both `GIB_TEST` and `THE_GIB` remain in place in
