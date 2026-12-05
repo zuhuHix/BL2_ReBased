@@ -2,8 +2,10 @@
 
 AI-assisted (Antigravity / Gemini 4 Neon). Implementing lane `IMPL-ATTR-RESOLVER-GAPS` (clean room, coded solely from
 [NATIVE_ATTR_RESOLVER_GAPS.md](../../verification/NATIVE_ATTR_RESOLVER_GAPS.md) and decision `2026-12-04-38` / PR
-#860, with Hub rulings R1 and R2 applied). **Every rule implemented here is UNVERIFIED in the running game** pending
-live `bl-sdk` confirmation (`NATIVE_ATTR_RESOLVER_GAPS.md` section 9).
+#860, with Hub rulings R1 and R2 applied; rebased onto `origin/main` `ef0b55b3e`). **Dependency:** docs PR #860
+(`docs/native-attr-resolver-gaps`, decision `2026-12-04-38`) must land so `NATIVE_ATTR_RESOLVER_GAPS.md` exists on
+`main`. **Every rule implemented here is UNVERIFIED in the running game** pending live `bl-sdk` confirmation
+(`NATIVE_ATTR_RESOLVER_GAPS.md` section 9).
 
 ## Context
 
