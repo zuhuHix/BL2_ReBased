@@ -570,7 +570,14 @@ fn a_bad_default_grade_and_an_unknown_branch_are_refused() {
 }
 
 /// Helper: declares `AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` on `WillowGame.PlayerSkillTree`.
-fn declare_query_natives(vm: &mut Vm) -> (ow_object::ids::FuncId, ow_object::ids::FuncId, ow_object::ids::FuncId) {
+fn declare_query_natives(
+    vm: &mut Vm,
+) -> (
+    ow_object::ids::FuncId,
+    ow_object::ids::FuncId,
+    ow_object::ids::FuncId,
+    ow_object::ids::FuncId,
+) {
     let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
     let object = vm.find_class("Core.Object").unwrap();
     let obj_kind = PropKind::Object { class: object };
@@ -604,12 +611,14 @@ fn declare_query_natives(vm: &mut Vm) -> (ow_object::ids::FuncId, ow_object::ids
         .unwrap();
 
     let trained = declare(vm, HAS_TRAINED_OF_TYPE, vec![byte_kind], Some(PropKind::Bool));
-    (all_of_type, all_skills, trained)
+    let get_action = declare(vm, GET_ACTION_SKILL, vec![], Some(PropKind::Object { class: object }));
+    (all_of_type, all_skills, trained, get_action)
 }
 
-/// NATIVE_L3_L5_TAIL.md §3: a freshly allocated, uninitialized `PlayerSkillTree` yields 0 iterations (`OutSkill = None`)
-/// for `AllSkillsOfType` and `AllSkills` and returns `false` for `HasTrainedASkillOfType` across all 5 `ESkillType`
-/// values including `Proficiency`, while `UpgradeSkill`/`GetActionSkill`/etc. still refuse with `NotRead`.
+/// NATIVE_L3_L5_TAIL.md §3 & NATIVE_ADD_HIT_LOCATION.md §3.1: a freshly allocated, uninitialized `PlayerSkillTree`
+/// yields 0 iterations (`OutSkill = None`) for `AllSkillsOfType` and `AllSkills`, returns `false` for
+/// `HasTrainedASkillOfType` across all 5 `ESkillType` values including `Proficiency`, and returns `None` for
+/// `GetActionSkill` with zero writes and zero loads, while `UpgradeSkill`/etc. still refuse with `NotRead`.
 #[test]
 fn uninitialized_tree_iterators_and_has_trained_yield_empty_and_false() {
     use ow_vm::api::{Arg, NativeCall, audit_new_vms};
@@ -625,7 +634,7 @@ fn uninitialized_tree_iterators_and_has_trained_yield_empty_and_false() {
     );
     audit_new_vms(false);
 
-    let (all_of_type, all_skills, trained) = declare_query_natives(&mut vm);
+    let (all_of_type, all_skills, trained, get_action) = declare_query_natives(&mut vm);
     let object = vm.find_class("Core.Object").unwrap();
     let up = declare(
         &mut vm,
@@ -694,6 +703,14 @@ fn uninitialized_tree_iterators_and_has_trained_yield_empty_and_false() {
         Err(VmError::Script { .. })
     ));
 
+    // Uninitialized GetActionSkill returns None with 0 writes and 0 loads (NATIVE_ADD_HIT_LOCATION.md §3.1).
+    let loads_before = vm.defs.load_transitions();
+    assert_eq!(
+        vm.call(get_action, Some(tree_obj), vec![]).unwrap().ret,
+        Value::Object(None)
+    );
+    assert_eq!(vm.defs.load_transitions(), loads_before);
+
     // Uninitialized UpgradeSkill still refuses with NotRead.
     assert!(matches!(
         vm.call(up, Some(tree_obj), vec![Value::Object(Some(t.action))]),
@@ -702,8 +719,13 @@ fn uninitialized_tree_iterators_and_has_trained_yield_empty_and_false() {
 
     assert_eq!(vm.space.heap.committed_writes(), writes_before, "preflight & empty queries wrote nothing");
 
-    // Once initialized: AllSkillsOfType yields skills of that type (and Proficiency still NotRead without proficiencies).
+    // Once initialized: GetActionSkill returns the recorded action skill, and AllSkillsOfType yields skills of that
+    // type (and Proficiency still NotRead without proficiencies).
     vm.call(init_fn, Some(tree_obj), vec![Value::Object(Some(t.tree))]).unwrap();
+    assert_eq!(
+        vm.call(get_action, Some(tree_obj), vec![]).unwrap().ret,
+        Value::Object(Some(t.action))
+    );
     let mut call_action = NativeCall::new(
         &mut vm,
         all_of_type,
@@ -739,12 +761,35 @@ fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
         Rc::new(AttributeSystem::standard().unwrap()),
         ParityMode::Reference,
     );
-    let (all_of_type_r, all_skills_r, trained_r) = declare_query_natives(&mut vm_ref);
+    let (all_of_type_r, all_skills_r, trained_r, get_action_r) = declare_query_natives(&mut vm_ref);
     init::Pack.register(&mut vm_ref).unwrap();
+    assert!(!vm_ref.is_bound(get_action_r), "Reference init::Pack leaves GetActionSkill unbound");
     Pack.register(&mut vm_ref).unwrap();
     assert!(vm_ref.iterator_for(all_of_type_r).is_none(), "Reference leaves AllSkillsOfType unbound");
     assert!(vm_ref.iterator_for(all_skills_r).is_none(), "Reference leaves AllSkills unbound");
     assert!(!vm_ref.is_bound(trained_r), "Reference leaves HasTrainedASkillOfType unbound");
+    let ref_cls = vm_ref.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let ref_tree = vm_ref.instantiate(ref_cls, "RefUninitTree").unwrap();
+    assert!(
+        matches!(
+            vm_ref.call(get_action_r, Some(ref_tree), vec![]),
+            Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+        ),
+        "Reference tree::Pack keeps legacy uninitialized GetActionSkill NotRead"
+    );
+
+    // Reverse registration order (tree::Pack -> init::Pack) in Off: ZERO native shadows!
+    let mut vm_rev = Vm::new(
+        space.clone(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let _ = declare_query_natives(&mut vm_rev);
+    vm_rev.audit_native_shadows();
+    Pack.register(&mut vm_rev).unwrap();
+    init::Pack.register(&mut vm_rev).unwrap();
+    assert!(vm_rev.native_shadows().is_empty(), "reverse shadows: {:?}", vm_rev.native_shadows());
 
     // Short-slot (unloaded stand-in) receiver in Off -> NotRead.
     let mut vm = Vm::new(
@@ -753,7 +798,7 @@ fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
         Rc::new(AttributeSystem::standard().unwrap()),
         ParityMode::Off,
     );
-    let (all_of_type, all_skills, trained) = declare_query_natives(&mut vm);
+    let (all_of_type, all_skills, trained, get_action) = declare_query_natives(&mut vm);
     init::Pack.register(&mut vm).unwrap();
     let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
     let unloaded = vm.instantiate(class, "UnloadedTree").unwrap();
@@ -789,4 +834,49 @@ fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
         vm.call(trained, Some(standin), vec![Value::Byte(0)]),
         Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
     ));
+    assert!(matches!(
+        vm.call(get_action, Some(standin), vec![]),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+
+    // Reflected Skills + FirstSkillTypeIndex[5] bounds check on uninitialized subclass (NATIVE_ADD_HIT_LOCATION.md §3.1).
+    let skill_data_st = vm
+        .space
+        .classes
+        .define_struct(
+            "WillowGame.PlayerSkillTree.PlayerSkillTreeSkillData",
+            None,
+            vec![PropertyDecl::new(
+                vm.space.names.intern("Definition"),
+                PropKind::Object { class: obj_cls },
+            )],
+        )
+        .unwrap();
+    let reflected_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.ToyReflectedSkillTree",
+            Some(class),
+            vec![
+                PropertyDecl::new(
+                    vm.space.names.intern("Skills"),
+                    PropKind::Array(Box::new(PropKind::Struct(skill_data_st))),
+                ),
+                PropertyDecl::new(vm.space.names.intern("FirstSkillTypeIndex"), PropKind::Int).with_array_dim(5),
+            ],
+        )
+        .unwrap();
+    let rtree = vm.instantiate(reflected_cls, "ReflectedTree").unwrap();
+    let p_skills = vm.space.prop(reflected_cls, "Skills").unwrap();
+    let p_idx = vm.space.prop(reflected_cls, "FirstSkillTypeIndex").unwrap();
+    // Empty Skills + default FirstSkillTypeIndex[1] == 0 -> None.
+    assert_eq!(vm.call(get_action, Some(rtree), vec![]).unwrap().ret, Value::Object(None));
+    // Non-empty Skills + out-of-bounds index (-1) -> None; in-bounds index (0) -> Skills[0].Definition.
+    let entry = Value::structure(skill_data_st, vec![Value::Object(Some(t.action))]);
+    vm.space.write(rtree, PropAddr::scalar(p_skills), Value::array(vec![entry])).unwrap();
+    vm.space.write(rtree, PropAddr::element(p_idx, 1), Value::Int(-1)).unwrap();
+    assert_eq!(vm.call(get_action, Some(rtree), vec![]).unwrap().ret, Value::Object(None));
+    vm.space.write(rtree, PropAddr::element(p_idx, 1), Value::Int(0)).unwrap();
+    assert_eq!(vm.call(get_action, Some(rtree), vec![]).unwrap().ret, Value::Object(Some(t.action)));
 }

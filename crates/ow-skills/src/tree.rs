@@ -50,6 +50,8 @@ pub const ALL_SKILLS_OF_TYPE: &str = "WillowGame.PlayerSkillTree.AllSkillsOfType
 pub const ALL_SKILLS: &str = "WillowGame.PlayerSkillTree.AllSkills";
 /// Function path for `PlayerSkillTree.HasTrainedASkillOfType`.
 pub const HAS_TRAINED_OF_TYPE: &str = "WillowGame.PlayerSkillTree.HasTrainedASkillOfType";
+/// Function path for `PlayerSkillTree.GetActionSkill`.
+pub const GET_ACTION_SKILL: &str = "WillowGame.PlayerSkillTree.GetActionSkill";
 
 /// The level below which the skill tree UI refuses a spend (`CanUpgradeSkill`, a constant in the script).
 pub const TRAINING_LEVEL: i32 = 5;
@@ -1021,13 +1023,76 @@ fn all_skills_iter(c: &mut NativeCall<'_>) -> Result<IteratorResult, VmError> {
     Ok(IteratorResult::new(0, items))
 }
 
-/// Marker service: [`register_query_natives`] already bound `AllSkillsOfType`, `AllSkills`, and
-/// `HasTrainedASkillOfType` on this VM, so registering both [`Pack`] and [`init::Pack`] on the same VM incurs zero
+/// `WillowGame.PlayerSkillTree.GetActionSkill()` in `ParityMode::Off` (`NATIVE_ADD_HIT_LOCATION.md` §3.1; UNVERIFIED):
+/// - If `this` is initialized in [`Trees`], returns `tree.action_skill`.
+/// - If `this` is uninitialized (not in [`Trees`]): validates resident receiver and declared reflected `Skills` /
+///   `FirstSkillTypeIndex` layout, reads `idx = FirstSkillTypeIndex[1]` (`SKILL_TYPE_Action`), bounds-checks
+///   `0 <= idx < Skills.len()`, and returns `Skills[idx].Definition` (or `None` when `Skills` is empty or `idx` is
+///   out of bounds). Zero writes, zero loads.
+fn get_action_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let this = this_tree(c, GET_ACTION_SKILL)?;
+    require_resident_tree(c.vm, this, GET_ACTION_SKILL)?;
+    let reflected_non_empty = validate_tree_query_layout(c.vm, this, Some(1), GET_ACTION_SKILL)?;
+    let trees = install(c.vm)?;
+    let trees = trees
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+    if let Some(tree) = trees.get(this) {
+        return Ok(Value::Object(tree.action_skill));
+    }
+    if !reflected_non_empty {
+        return Ok(Value::Object(None));
+    }
+    let class = c.vm.space.heap.get(this)?.class;
+    let Some(p_idx) = c.vm.space.prop(class, "FirstSkillTypeIndex") else {
+        return Ok(Value::Object(None));
+    };
+    let idx = match c.vm.space.read(this, PropAddr::element(p_idx, 1))? {
+        Value::Int(i) => *i,
+        other => {
+            return Err(VmError::Script {
+                function: GET_ACTION_SKILL.to_string(),
+                message: format!(
+                    "FirstSkillTypeIndex[1] holds {}, not an int",
+                    other.kind_name()
+                ),
+            });
+        }
+    };
+    let Ok(idx) = usize::try_from(idx) else {
+        return Ok(Value::Object(None));
+    };
+    let Some(p_skills) = c.vm.space.prop(class, "Skills") else {
+        return Ok(Value::Object(None));
+    };
+    let Value::Array(items) = c.vm.space.read(this, PropAddr::scalar(p_skills))? else {
+        return Ok(Value::Object(None));
+    };
+    let Some(entry) = items.get(idx) else {
+        return Ok(Value::Object(None));
+    };
+    let def_val = field(&c.vm.space, entry, "Definition").map_err(SkillError::from)?;
+    match def_val {
+        Value::Object(o) => Ok(Value::Object(*o)),
+        Value::None => Ok(Value::Object(None)),
+        other => Err(VmError::Script {
+            function: GET_ACTION_SKILL.to_string(),
+            message: format!(
+                "Skills[{idx}].Definition holds {}, not an object",
+                other.kind_name()
+            ),
+        }),
+    }
+}
+
+/// Marker service: [`register_query_natives`] already bound `AllSkillsOfType`, `AllSkills`, `HasTrainedASkillOfType`,
+/// and `GetActionSkill` on this VM, so registering both [`Pack`] and [`init::Pack`] on the same VM incurs zero
 /// duplicate-iterator errors and zero native shadows.
 struct TreeQueryNativesBound;
 
-/// Binds `PlayerSkillTree.AllSkillsOfType`, `PlayerSkillTree.AllSkills`, and `PlayerSkillTree.HasTrainedASkillOfType`
-/// in `ParityMode::Off` only (`ParityMode::Reference` binds nothing). Idempotent across [`Pack`] and [`init::Pack`].
+/// Binds `PlayerSkillTree.AllSkillsOfType`, `PlayerSkillTree.AllSkills`, `PlayerSkillTree.HasTrainedASkillOfType`,
+/// and `PlayerSkillTree.GetActionSkill` in `ParityMode::Off` only (`ParityMode::Reference` binds nothing). Idempotent
+/// across [`Pack`] and [`init::Pack`].
 pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
@@ -1047,6 +1112,7 @@ pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
         vm.register_iterator(&key, Rc::new(all_skills_iter))?;
     }
     bind(vm, HAS_TRAINED_OF_TYPE, Rc::new(has_trained_of_type_native))?;
+    bind(vm, GET_ACTION_SKILL, Rc::new(get_action_skill_native))?;
     vm.add_service(TreeQueryNativesBound)?;
     Ok(())
 }
@@ -1143,13 +1209,15 @@ impl NativePack for Pack {
                 with_tree(c, spent, |_, t| Ok(Value::Int(t.points_spent()?)))
             }),
         )?;
-        bind(
-            vm,
-            action,
-            Rc::new(move |c: &mut NativeCall<'_>| {
-                with_tree(c, action, |_, t| Ok(Value::Object(t.action_skill)))
-            }),
-        )?;
+        if vm.parity != ParityMode::Off {
+            bind(
+                vm,
+                action,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    with_tree(c, action, |_, t| Ok(Value::Object(t.action_skill)))
+                }),
+            )?;
+        }
         Ok(())
     }
 }
