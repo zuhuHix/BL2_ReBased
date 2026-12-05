@@ -257,9 +257,12 @@ partial-writes prefix and `bAllowSkillActivation` stays unchanged on any refusal
   - if the event's handler is not fully read (events 10, 11, 14, whose response filter is still open, 17 to 22, 27 to
     36 and 38 to 42), or argument 4 (`Pipeline`) holds `Value::Object(Some(_))` (its controller write target is
     unread): a typed `NotRead`, naming the event (or the damage-data write); **read since** (2026-12-04,
-    [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 4): all
-    remaining switch cases (`0..=42`), the `SkillDamagedEventConstraintData` filter, and the `Pipeline` write target
-    (`WillowPlayerController.LastKillExcessDamageDealt`, identified by layout fit, UNVERIFIED (fitted)) are now read;
+    [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 4, aligned with
+    [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.4):
+    all remaining switch cases (`0..=42`) and the `SkillDamagedEventConstraintData` filter are now read, while the
+    `Pipeline` controller write target (`WillowPlayerController.LastKillExcessDamageDealt`, identified by layout fit,
+    UNVERIFIED (fitted)) keeps `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write") whenever `Pipeline` is
+    non-`None` and `SkillInstigator` is a `WillowPlayerController` until confirmed past `MapProperty`;
   - otherwise (read events 0 to 3, 23, 24 and 37, and no-handler events 4 to 9, 12, 13, 15, 16, 25, 26 and numbers past
     42, with no damage data): a typed `NotPorted`, "NotifySkillEvent: the skill's handler";
 - **a non-empty `DeferredSkillActivationList`:** a typed `NotPorted`, "NotifySkillEvent: the deferred activations" (the

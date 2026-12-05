@@ -29,23 +29,36 @@ code, no dependency, and no bounds check changed.
     `PercentChanceInstigatedBulletDmgIgnoresShields <= 0.001` (identified by layout fit, UNVERIFIED (fitted)). Above
     `0.001`, rolls `rand() / 32767.0 * 100.0 <= chance`. On `true`, stage 10 skips shield absorption/tracking/depletion,
     leaves `IncomingDamage` unchanged, and still calls `SetShieldStrength(S_before)`.
-  - `Actor.SetLocation` calls `UWorld.FarMoveActor` (`bTest = false`, `bNoCheck = false`, `bAttachedMove = false`):
-    static/immovable guard -> shared `FindSpot` (NATIVE_SPAWN_PLACEMENT.md) when `bCollideWorld` or off-client
-    `bCollideWhenPlacing` -> shared `CheckEncroachment` with `bTouch = false` (NATIVE_ENCROACHMENT_CHECK.md; skipped
-    when `!bCollideActors` or `bNoEncroachCheck`) -> on success sets `bJustTeleported`, `SetBase(None)`, moves
-    `Attached`, writes `Location` -> always runs `UpdateComponents` and (when `bCollideActors`) `FindTouchingActors`
-    (no-op when collision hash and `Touching` are both empty) -> on success runs `SetZone`.
+  - `Actor.SetLocation` delegates to `UWorld.FarMoveActor` as a top-level non-test move with collision checks enabled
+    (whereas `NoFailSetPawnLocation` invokes the same routine with checks disabled). **Refused movement:** static or
+    immovable actors after play began are refused immediately with zero writes and no component, touch, or zone
+    updates; otherwise world-colliding actors (`bCollideWorld`, or off-client `bCollideWhenPlacing`) run the shared
+    `FindSpot` search (NATIVE_SPAWN_PLACEMENT.md), and actor-colliding actors with `bNoEncroachCheck` clear run the
+    shared `CheckEncroachment` check in non-touching mode (`bTouch = false`, NATIVE_ENCROACHMENT_CHECK.md). A failed
+    placement or encroachment check leaves `Location`, `bJustTeleported`, `Base`, and `Attached` unchanged and skips
+    `SetZone`, yet still refreshes components (`UpdateComponents`) and (when `bCollideActors` is set) touches
+    (`FindTouchingActors`), unless an external relocation during checks aborted early on a non-encroacher. **Successful
+    movement:** marks `bJustTeleported`, unbases a top-level actor (`SetBase(None)`), recursively moves `Attached`
+    children before writing the parent's `Location`, refreshes components and (when `bCollideActors` is set)
+    `FindTouchingActors` (a no-op when both collision hash and `Touching` are empty), and runs `SetZone`.
+    **Attached-actor effects:** recursive child moves inherit check-bypass mode, keep their `Base`, and (whether the
+    child move succeeded or failed) recompute `RelativeLocation := Location - Base.Location` after their component
+    refresh whenever `Base` is non-`None`, `bHardAttach` is clear, `Physics` is not `PHYS_Interpolating`, and
+    `BaseSkelComponent` is `None`.
   - All 43 `ESkillEventType` cases (`0..=42`) in `Skill.NotifySkillEvent` are now read: `Pipeline != None` writes
     `max(0, FinalDamage - PreviousHealth)` to `WillowPlayerController.LastKillExcessDamageDealt` (identified by layout
-    fit, UNVERIFIED (fitted)); events 11
+    fit, UNVERIFIED (fitted)), so Off preserves `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` section 1.4's
+    `NotRead` refusal ("Skill.NotifySkillEvent: WPC overkill field write") whenever `Pipeline` is non-`None` and
+    `SkillInstigator` is a `WillowPlayerController` (never silently dropping pending overkill writes on no-handler or
+    unmatched events); events 11
     and 14 filter `Definition.KillEvents` by `EventType` and `SkillDamagedEventConstraintData` (OR over entries) and
     pass 6 parameters; events 17, 18, 22, 27, 28, 32, 42 pass `(SkillInstigator)`; 19 passes none; 20, 21, 29, 33, 35
     pass `(SkillInstigator, ContextObject)`; 36 passes `(SkillInstigator, EventRecipient, ContextObject)`; 40 passes
     `(SkillInstigator, StatusEffectType)`; 41 passes `(SkillInstigator, StatusEffectType, TotalDamageDealtToHealth,
     TotalDamageDealtToShields, Duration)` from `OngoingEffects[StatusEffectType]`.
-  - `WillowPlayerController.PlayUIAkEvent` returns immediately on `None`, otherwise calls `ClientPlayAkEvent` ->
-    `WwiseClientHearSound` (pure Wwise audio presentation, zero gameplay writes; `WillowPlayerPawn.PlayUIAkEvent`
-    forwards to `WillowPlayerController` only).
+  - `WillowPlayerController.PlayUIAkEvent` returns immediately on `None`, otherwise invokes `ClientPlayAkEvent`, which
+    forwards to `WwiseClientHearSound` (pure Wwise audio presentation, zero gameplay writes;
+    `WillowPlayerPawn.PlayUIAkEvent` forwards to `WillowPlayerController` only).
 - **Hub rulings (2026-12-04):**
   - **Approved** (Off only, added to decision `2026-12-04-05`'s explicit headless presentation stand-in, logged as a
     harness input, no `AkEvent` load, Reference unchanged, UNVERIFIED): `WillowPlayerController.PlayUIAkEvent` and
@@ -53,9 +66,10 @@ code, no dependency, and no bounds check changed.
     enabled.
   - **Approved** (Off only, gated by decision `2026-12-04-05`'s explicit headless teleport setting, logged as a harness
     input, Reference unchanged, UNVERIFIED): extend the no-geometry headless teleport stand-in to `Actor.SetLocation`
-    ONLY when no collision geometry / `SpawnCollision` service is installed AND `Base` is None, `Attached` is empty,
-    and `Touching` is empty; whenever collision geometry is held (or the headless setting is off), keep the real
-    `FindSpot`/`CheckEncroachment` check or typed refusal.
+    when **no level geometry is held** — explicitly covering both `collision_model(vm) == None` and `Some(NoLevel)`
+    (`holds_no_geometry() == true`) — AND `Base` is `None`, `Attached` is empty, and `Touching` is empty; whenever a
+    geometry-bearing `SpawnCollision` service is installed (`holds_no_geometry() == false`), or when the headless
+    setting is off, keep the real `FindSpot`/`CheckEncroachment` check or typed refusal.
 - **Pre-review hygiene (#831):** rebased onto `origin/main` (`ef0b55b3e3`), merged `Actor.SetLocation` into the existing
   `NATIVE_INDEX.md` row without duplicating it, settled both approved hub rulings directly inside
   `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` and `GATES.md` (removing stale `Proposed` / `For the hub` / `Needs the

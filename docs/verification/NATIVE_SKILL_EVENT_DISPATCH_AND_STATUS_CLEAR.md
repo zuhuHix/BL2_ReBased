@@ -127,7 +127,11 @@ After the `ActiveSkills` loop finishes, the trailing drainer runs:
      - If `Pipeline != None`: require `Pipeline` resident (else `NotRead`), validate `DamageSummary` scalar fields
        (`FinalDamage`, `DamageDealtToShields`, `PreviousHealth` finite floats, `bWasCrit` bool); if `SkillInstigator`
        is a resident `WillowPlayerController`, return `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write")
-       until that controller field is confirmed past `MapProperty`.
+       until that controller field is confirmed past `MapProperty` (see also
+       [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 4, which
+       identifies `LastKillExcessDamageDealt` by layout fit, UNVERIFIED (fitted), preserves this exact `NotRead`
+       refusal even on no-handler / unmatched events so pending overkill writes are never dropped, and documents the
+       complete switch table `0..=42`).
      - For `EventType` in `11` or `14`: validate `Definition.KillEvents` array and constraint fields; require
        `DamageTypeConstraint` / `DamageSourceConstraint` resident if checked.
      - Verify every behavior event that will fire is routable through the behavior kernel (or return `NotRead` for

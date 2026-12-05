@@ -61,21 +61,20 @@ Refines NATIVE_DAMAGE_DEATH.md section 7 and closes `#822`'s unresolved shield-p
 ### 2.1 What `WillowDamageSource.ShouldDamageSourcePenetrateShields` does
 
 Signature: `static native function bool ShouldDamageSourcePenetrateShields(class<DamageType> DamageSource,
-Controller DamageInstigator)`. Stage 10 calls its C++ body with `(Pipeline.DamageSource, Pipeline.DamageInstigator)`
+Controller DamageInstigator)`. Stage 10 consults this rule with `(Pipeline.DamageSource, Pipeline.DamageInstigator)`
 whenever `S_before > 0.0`.
 
-1. Casts `DamageInstigator` to `WillowGame.WillowPlayerController`. If None or not a `WillowPlayerController` (for
-   example an AI `WillowMind` or a plain `Controller`): returns **`false`** immediately (no attribute read, no RNG
-   call).
-2. Checks `DamageSource`: if None, or not `WillowGame.WillowDmgSource_Bullet` (or a subclass of it, walking the class
-   super chain): returns **`false`** immediately (no attribute read, no RNG call).
-3. Reads `chance = DamageInstigator.PercentChanceInstigatedBulletDmgIgnoresShields` (single-precision float, identified
-   by layout fit, UNVERIFIED (fitted)).
-4. **Threshold guard:** if `chance <= 0.001` (which covers Maya's default `0.0` and any controller without a
-   shield-bypass bonus): returns **`false`** immediately **without calling `rand()`**.
-5. **Random roll (only when `chance > 0.001`):** calls the C runtime `rand()` (integers `0..=32767`), computes
-   `roll = (rand() as f32) * (1.0 / 32767.0) * 100.0` (single-precision percentage in `[0.0, 100.0]`), and returns
-   **`true` iff `roll <= chance`**.
+- **Early rejections (no attribute read, no RNG draw):** the rule answers `false` without touching attributes or RNG
+  when `DamageInstigator` is `None` or not a `WillowGame.WillowPlayerController` (for example an AI `WillowMind` or a
+  plain `Controller`), or when `DamageSource` is `None` or neither `WillowGame.WillowDmgSource_Bullet` nor a subclass
+  of it.
+- **Threshold guard (no RNG draw):** for a `WillowPlayerController` instigator and a bullet `DamageSource`, the rule
+  reads `chance = DamageInstigator.PercentChanceInstigatedBulletDmgIgnoresShields` (single-precision float, identified
+  by layout fit, UNVERIFIED (fitted)). Whenever `chance <= 0.001` (covering Maya's default `0.0` and any controller
+  without a shield-bypass bonus), it answers `false` without drawing from the RNG.
+- **Random roll (only when `chance > 0.001`):** draws from the C runtime `rand()` (integers `0..=32767`), converts the
+  draw to a single-precision percentage `roll = (rand() as f32) * (1.0 / 32767.0) * 100.0` in `[0.0, 100.0]`, and
+  answers `true` iff `roll <= chance`.
 
 **Stage 10 bypass behavior when `ShouldDamageSourcePenetrateShields` returns `true`:**
 - Skips shield surface/pawn modifier evaluation, `CanDamageSourceBeAbsorbedByShields` / `ShieldAbsorbedAmmo`, shield
@@ -119,58 +118,74 @@ Keep `ParityMode::Reference` unchanged. Preflight is strictly write-free and loa
 Closes the unread internals of `Actor.SetLocation` for link 14's `ResurrectAtLocation`, where script calls
 `SetLocation` first and falls back to `NoFailSetPawnLocation` only if `SetLocation` returns false.
 
-### 3.1 Exact `UWorld.FarMoveActor` order for `Actor.SetLocation(Vector NewLocation)`
+### 3.1 Behavioral rules for `UWorld.FarMoveActor` (`Actor.SetLocation` and `NoFailSetPawnLocation`)
 
-`Actor.SetLocation(NewLocation)` calls `UWorld.FarMoveActor(Actor = Self, DestLocation = NewLocation, bTest = false,
-bNoCheck = false, bAttachedMove = false)`. (`WillowPlayerController.NoFailSetPawnLocation(P, Loc)` calls the same
-routine with `bNoCheck = true`.)
+`Actor.SetLocation(NewLocation)` invokes `UWorld.FarMoveActor` as a top-level, non-test move with collision checks
+enabled. `WillowPlayerController.NoFailSetPawnLocation(P, Loc)` invokes the same routine as a top-level, non-test move
+with collision checks disabled.
 
-1. **Static / immovable gate:** if `bStatic` is true or `bMovable` is false after the world has begun play: returns
-   **`false`** immediately, with zero writes and zero component, touch or zone calls.
-2. **`FindSpot` (when `!bNoCheck` AND (`bCollideWorld` OR (`bCollideWhenPlacing` AND `NetMode != NM_Client`))):**
-   - Computes extent via `Actor.GetCylinderExtent()`: if `CollisionComponent` is attached and is a `CylinderComponent`,
-     uses `(CollisionRadius, CollisionRadius, CollisionHeight)`; otherwise calls `Actor.GetBoundingCylinder`
-     (NATIVE_SPAWN_EXTENT.md).
-   - Calls the **exact same `UWorld.FindSpot`** documented in NATIVE_SPAWN_PLACEMENT.md section 3 (box test at
-     `DestLocation` using `bCollideComplex`, with slice/corner/sweep nudges if blocked, updating `DestLocation` in
-     place). `FindSpot` tests only world geometry (BSP and `bWorldGeometry` actors, plus movers in sweeps); pawns and
-     ordinary actors are never tested.
-   - If `FindSpot` returns `false`: sets `success = false` and **skips `CheckEncroachment`**.
-   - **When no world collision geometry exists (`NoLevel`):** `FindSpot`'s first box test is immediately clear, so
-     `FindSpot` succeeds at the exact requested `DestLocation` without moving it.
-3. **`CheckEncroachment` (when `success` is still `true`, `!bTest`, `!bNoCheck`, and `!bNoEncroachCheck`):**
-   - Calls the **exact same `UWorld.CheckEncroachment`** documented in NATIVE_ENCROACHMENT_CHECK.md section 2, EXCEPT
-     `FarMoveActor` passes **`bTouch = false`** (whereas spawn passes `bTouch = true`), so `CheckEncroachment` here
-     checks only blocking overlaps and sends **no touches** of its own.
-   - Inside `CheckEncroachment`: if **`!Actor.bCollideActors`**, returns `0` (not encroached) immediately with no
-     writes.
-   - Otherwise: if `Actor` is an encroacher (`PHYS_RigidBody`, `PHYS_Interpolating` or `bCollideAsEncroacher`),
-     temporarily writes `DestLocation`/`Rotation` and updates components; queries the world's actor collision hash
-     (returns empty if the world has no hash); checks non-self, non-world-geometry, non-based-on-self blocking overlaps
-     (`BlockZeroExtent` / `BlockNonZeroExtent`, `IsBlockedBy`, optional push of `bPushedByEncroachers` movers, and
-     `IsEncroachedBy`). If encroached: restores `Location`/`Rotation`, updates components, and sets `success = false`.
-4. **External location-change guard:** if `Actor.Location` changed during step 2 or 3, `!bTest`, and `!IsEncroacher()`
-   (`bCollideActors` with `PHYS_RigidBody`, `PHYS_Interpolating` or `bCollideAsEncroacher`): returns `success`
-   immediately without writing `Location`.
-5. **Commit (only when `success == true`):**
-   - Sets `bJustTeleported := true`;
-   - When `!bAttachedMove`: calls `Actor.SetBase(None, (0, 0, 1), bNotifyActor = true, None)`;
-   - Moves every non-None entry of `Attached` recursively by `(DestLocation - OldLocation)` with `bAttachedMove = true`
-     and the same `bNoCheck`;
-   - Writes `Actor.Location := DestLocation`.
-6. **Post-move update (runs whenever `!bTest`, EVEN WHEN `success == false`):**
-   - Calls `Actor.UpdateComponents(false, true)`;
-   - If `bAttachedMove`, `Base != None`, `!bHardAttach`, `Physics != PHYS_Interpolating` and `BaseSkelComponent` is
-     None, recomputes `RelativeLocation := Location - Base.Location`;
-   - **Touch update (only when `bCollideActors` is set):** calls `Actor.FindTouchingActors()`:
-     - queries the world's actor collision hash at `Actor.Location` / `Actor.Rotation` (returns empty if the world has
-       no collision hash);
-     - for each non-self, non-based-on-self, non-`WorldInfo`, non-blocking overlapping primitive whose collision flags
-       match zero/non-zero extent, marks the actor overlapping and calls `BeginTouch` on both actors;
-     - walks `Actor.Touching`: for each non-None actor no longer in the overlapping set, calls `EndTouch(other, false)`.
-     - **With an empty collision hash (no overlaps) and empty `Touching`:** makes zero writes and sends zero events.
-7. **Zone update (only when `success == true`):** calls `Actor.SetZone(bTest = false, bForceRefresh = false)`.
-8. Returns `success` (`true` or `false`).
+#### Refused movement
+
+- **Static or immovable actor:** once the world has begun play, attempting to move a static actor (`bStatic`) or an
+  immovable actor (`bMovable` clear) is refused immediately. The call answers `false` with zero field writes and skips
+  all component, touch, and zone updates.
+- **World-placement failure:** when collision checks are enabled and the actor participates in world placement
+  (`bCollideWorld`, or `bCollideWhenPlacing` off-client, i.e. `NetMode != NM_Client`), the routine computes the actor's
+  cylinder extent (using `CollisionComponent`'s `CollisionRadius` and `CollisionHeight` when it is an attached
+  `CylinderComponent`, otherwise `Actor.GetBoundingCylinder`, NATIVE_SPAWN_EXTENT.md) and runs the shared
+  `UWorld.FindSpot` search (NATIVE_SPAWN_PLACEMENT.md section 3, using `bCollideComplex` against BSP, `bWorldGeometry`
+  actors, and swept movers, never ordinary actors or pawns). If `FindSpot` finds no clear spot, the move is refused
+  without running the actor encroachment check. When a world has no level geometry, `FindSpot`'s first box test is
+  clear and keeps the requested destination unchanged.
+- **Actor encroachment failure:** when collision checks are enabled, placement succeeded (or did not apply), and the
+  actor checks actor encroachment (`bCollideActors` set and `bNoEncroachCheck` clear), the routine runs the shared
+  `UWorld.CheckEncroachment` check (NATIVE_ENCROACHMENT_CHECK.md section 2) in non-touching mode (`bTouch = false`),
+  testing only blocking overlaps and sending no touch events. Actors with `bCollideActors` clear pass immediately. An
+  encroacher (`PHYS_RigidBody`, `PHYS_Interpolating`, or `bCollideAsEncroacher`) temporarily tests at the candidate
+  destination with refreshed components against the actor collision hash (which is empty when the world has no hash),
+  checking non-self, non-world-geometry, non-based-on-self blocking overlaps (`BlockZeroExtent` / `BlockNonZeroExtent`,
+  `IsBlockedBy`, optional pushing of `bPushedByEncroachers` movers, and `IsEncroachedBy`). If blocked, the actor
+  restores its prior location and rotation, refreshes components, and fails the move.
+- **External relocation during checks:** if an external callback changed `Actor.Location` during the placement or
+  encroachment checks for a non-encroacher actor (on a non-test move), the routine exits immediately without writing
+  `Location`, without committing or refreshing components/touches/zones, and returns whether the checks had succeeded.
+- **Updates that still run after a failed move:** for a non-test move that fails placement or encroachment (other than
+  the immediate static/immovable refusal or external-relocation early exit), `Location`, `bJustTeleported`, `Base`, and
+  `Attached` are left unchanged and `Actor.SetZone` does not run, **yet the routine still refreshes components via
+  `Actor.UpdateComponents` and, when `bCollideActors` is set, refreshes touching overlaps via
+  `Actor.FindTouchingActors`**. If the failed move was a recursive attached-actor move, `RelativeLocation` is also
+  recomputed relative to `Base` under the attached-actor rule below.
+
+#### Successful movement
+
+When checks pass (or are bypassed) and no external relocation aborted the move, the routine commits the teleport in
+this observable order and returns `true`:
+
+- Marks `bJustTeleported` true.
+- For a top-level move (not an attached-child move), detaches the actor from its current base via `Actor.SetBase` with
+  a `None` base, upward normal `(0, 0, 1)`, actor notification enabled, and no skeletal component.
+- Recursively moves all non-`None` attached children (below) before writing the parent's own `Location` to the
+  destination (either the requested point or the adjusted spot returned by `FindSpot`).
+- Refreshes components via `Actor.UpdateComponents`.
+- When `bCollideActors` is set, refreshes touching overlaps via `Actor.FindTouchingActors` at the actor's location and
+  rotation: queries the world's actor collision hash (empty when the world has no hash), calls `BeginTouch` on both
+  actors for each new non-self, non-based-on-self, non-`WorldInfo`, non-blocking overlap whose flags match the extent,
+  and calls `EndTouch` for each non-`None` entry in `Touching` that is no longer overlapping. When both the collision
+  hash and `Touching` are empty, this produces zero writes and zero events.
+- Updates the actor's physics zone via `Actor.SetZone` (runs only when the move succeeds).
+
+#### Attached-actor effects
+
+- During a successful commit, after unbasing the parent (if top-level) and **before** writing the parent's new
+  `Location`, every non-`None` entry in the parent's `Attached` array is moved recursively by the displacement
+  `(DestLocation - OldLocation)`. Each child move is marked as an attached move and inherits whether collision checks
+  are disabled (so `NoFailSetPawnLocation` also bypasses checks on attached children).
+- Because the child move is an attached move, the child does **not** clear its `Base`.
+- After the child's component refresh — whether the child's recursive move succeeded or failed — if the child still has
+  a non-`None` `Base`, is not hard-attached (`bHardAttach` clear), is not in `PHYS_Interpolating`, and has a `None`
+  `BaseSkelComponent`, the child recomputes `RelativeLocation := Location - Base.Location`. Because recursive child
+  moves run before the parent writes its own `Location`, a child based on the parent observes the parent's pre-move
+  `Location` during that recomputation.
 
 ### 3.2 Geometry vs no-geometry behavior and Off contract for `Actor.SetLocation`
 
@@ -183,36 +198,60 @@ Keep `ParityMode::Reference` unchanged.
     `bCollideComplex`, `bCollideActors`, `bNoEncroachCheck`, `bCollideAsEncroacher`, `bJustTeleported` (bools),
     `Physics` (byte), `Location` (Vector struct), `Base` (object), `Attached` (array of objects) and `Touching` (array
     of objects), else `VmError::Script`.
-- **Static / immovable after play began:** returns `false` with zero writes (no collision service needed).
-- **Non-None `Base` or non-empty `Attached` or non-empty `Touching`:** typed `NotRead` (naming `SetBase`, `Attached`
-  or `FindTouchingActors` un-touch), before any write.
-- **When collision checks do NOT apply** (`!bCollideWorld`, `!bCollideWhenPlacing` or `NetMode == NM_Client`, and
-  either `bNoEncroachCheck` or `!bCollideActors`, plus `!bCollideActors` so `FindTouchingActors` does not run):
-  dry-run `bJustTeleported := true` and `Location := NewLocation` via `Heap::check_write_in`; commit both; return
-  `true` (note: `SetZone` is unread; keep `NotRead` if zone tracking is required, or log alongside teleport).
-- **When collision checks DO apply (`bCollideWorld`, `bCollideWhenPlacing` off-client, or `!bNoEncroachCheck` with
-  `bCollideActors`), two cases:**
-  1. **A `SpawnCollision` service is installed (`ow_world::placement::collision_model` is `Some`):**
-     - Run the shared `FindSpot` (`ow_world::placement`) when `bCollideWorld` is true, or when `bCollideWhenPlacing` is
-       true and `NetMode` is not `NM_Client`. If `FindSpot` returns `false` (blocked spot): `SetLocation` returns
-       **`false`** cleanly without writing `Location` or `bJustTeleported` (letting `ResurrectAtLocation` fall through
-       to `NoFailSetPawnLocation`). If `FindSpot` returns `true` with an adjusted location `L`: keep `L` as the
-       destination.
-     - Run `CheckEncroachment` (`bTouch = false`) when `bNoEncroachCheck` is false and `bCollideActors` is true,
-       reusing NATIVE_ENCROACHMENT_CHECK.md section 3's Off boundaries (clear -> proceed; colliding primitive attach
+- **Static or immovable after play began:** returns `false` with zero writes (no collision service needed).
+- **Non-None `Base`, non-empty `Attached`, or non-empty `Touching`:** typed `NotRead` (naming `SetBase`, `Attached`
+  recursive move, or `FindTouchingActors` un-touch), before any write.
+- **Collision-service classification (`ow_world::placement::collision_model(vm)`):** `ow_world::placement::NoLevel`
+  implements `SpawnCollision` and returns `holds_no_geometry() == true` (whereas geometry-bearing services return
+  `holds_no_geometry() == false`, `crates/ow-world/src/placement.rs`). To give `Some(NoLevel)` one single unambiguous
+  outcome, the Off contract partitions worlds strictly by whether level geometry is held:
+  1. **No level geometry (`collision_model(vm)` is `None` OR `Some(m)` with `m.holds_no_geometry() == true`, i.e.
+     `NoLevel`) — settled hub ruling (2026-12-04, decision `2026-12-04-09`, extending decision `2026-12-04-05`, Off
+     only, `Reference` unchanged, UNVERIFIED):**
+     - **When the explicit headless no-geometry teleport setting is enabled:** explicitly covers **both**
+       `collision_model == None` and `Some(NoLevel)` (`holds_no_geometry() == true`) whenever `Base` is `None`,
+       `Attached` is empty, and `Touching` is empty. Dry-run `bJustTeleported := true` and `Location := NewLocation`
+       via `Heap::check_write_in`, commit both, log a harness input (noting no level geometry and skipped
+       `FindTouchingActors`/`SetZone`), and return `true`.
+     - **When the headless no-geometry teleport setting is off:**
+       - if `collision_model` is `None` and any collision or touch check applies (`bCollideWorld`, off-client
+         `bCollideWhenPlacing`, or `bCollideActors`, including touch-only actors with `bCollideActors` and
+         `bNoEncroachCheck` set): refuse **before any write** with `LayerAbsent` ("collision (the world's collision
+         service, a SpawnCollision)");
+       - if `collision_model` is `None` and no collision or touch check applies (`!bCollideWorld`,
+         `!bCollideWhenPlacing` or `NM_Client`, `!bCollideActors`): refuse **before any write** with typed `NotRead`
+         ("Actor.SetLocation: SetZone (physics zone update)");
+       - if `collision_model` is `Some(NoLevel)`: `FindSpot` (if applicable) passes at `NewLocation`; if
+         `bCollideActors` and `!bNoEncroachCheck`, run `CheckEncroachment` (`bTouch = false`, reusing
+         NATIVE_ENCROACHMENT_CHECK.md section 3); then refuse **before any write** with typed `NotRead` (naming
+         `FindTouchingActors` overlap query and `SetZone` when `bCollideActors` is true — including touch-only actors
+         with `bNoEncroachCheck` set — or `SetZone` when `bCollideActors` is false).
+  2. **Level geometry is held (`collision_model(vm)` is `Some(m)` with `m.holds_no_geometry() == false`):**
+     The headless no-geometry teleport setting **never** applies here, even when enabled. Every path has an explicit
+     result and write boundary:
+     - **World-placement check (`bCollideWorld`, or `bCollideWhenPlacing` with `NetMode != NM_Client`):** run shared
+       `FindSpot` (`ow_world::placement`). If `FindSpot` returns `false` (blocked spot): return **`false`** cleanly
+       with **zero writes** (`Location` and `bJustTeleported` unchanged, enabling `ResurrectAtLocation`'s
+       `NoFailSetPawnLocation` fallback). If `FindSpot` returns `true` (at `NewLocation` or an adjusted destination
+       `L`): hold `L` as the candidate destination without writing yet.
+     - **Encroachment check (`bCollideActors` true and `bNoEncroachCheck` false):** run `CheckEncroachment`
+       (`bTouch = false`), reusing NATIVE_ENCROACHMENT_CHECK.md section 3's Off boundaries (colliding primitive attach
        step or blocking overlap -> typed `NotRead` before any write).
-     - On `bCollideActors` true: `FindTouchingActors` overlap query (with `Touching` empty) and `SetZone` are not yet
-       ported -> typed `NotRead` when geometry is held (unless `NoLevel` / explicit headless no-geometry ruling below
-       applies).
-  2. **No collision geometry is installed (`collision_model` is `None`, or `NoLevel` with no geometry) — settled hub
-     ruling (2026-12-04, decision `2026-12-04-09`, extending decision `2026-12-04-05`, Off only, `Reference` unchanged,
-     UNVERIFIED):**
-     - **When the explicit headless no-geometry teleport setting is enabled:** ONLY when no collision geometry /
-       `SpawnCollision` service is installed AND `Base` is None, `Attached` is empty, and `Touching` is empty, dry-run
-       and commit `bJustTeleported := true` and `Location := NewLocation`, log a harness input, and return `true`.
-     - **When collision geometry IS held, or when the headless teleport setting is off:** keep the real
-       `FindSpot`/`CheckEncroachment` check or return `LayerAbsent` ("collision (the world's collision service, a
-       SpawnCollision)") / typed `NotRead` before any write.
+     - **Touch-only actor (`bCollideActors` true, `bNoEncroachCheck` true, world placement disabled):** skips
+       `FindSpot` and `CheckEncroachment`, then reaches `FindTouchingActors` overlap query and `SetZone` -> refuses
+       **before any write** with typed `NotRead` ("Actor.SetLocation: FindTouchingActors overlap query and SetZone"),
+       leaving `Location` and `bJustTeleported` unchanged.
+     - **World-only actor passing `FindSpot` (`bCollideActors` false, `FindSpot` succeeded at requested or adjusted
+       destination `L`):** skips `CheckEncroachment` and `FindTouchingActors`, then reaches unread `SetZone` -> does
+       **not** commit `L` or `bJustTeleported`; refuses **before any write** with typed `NotRead` ("Actor.SetLocation:
+       SetZone (physics zone update)") so there are zero partial writes.
+     - **Colliding actor passing `FindSpot` and `CheckEncroachment` (`bCollideActors` true):** refuses **before any
+       write** with typed `NotRead` ("Actor.SetLocation: FindTouchingActors overlap query and SetZone"), leaving
+       `Location` and `bJustTeleported` unchanged.
+     - **Non-colliding actor (`!bCollideWorld`, `!bCollideWhenPlacing` or `NM_Client`, `!bCollideActors`):** skips
+       `FindSpot`, `CheckEncroachment`, and `FindTouchingActors`, and refuses **before any write** with typed `NotRead`
+       ("Actor.SetLocation: SetZone (physics zone update)") because level geometry/zones are held and `SetZone` is
+       unread.
 
 ## 4. Remaining switch cases in `Skill.NotifySkillEvent`
 
@@ -271,40 +310,47 @@ Used by `KillEvents` (events 11 and 14) and `DamageEvents`:
 
 ### 4.4 Off update to `SkillEffectManager.NotifySkillEvent`
 
-Updates NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5.1:
+Updates NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5.1 and aligns with the resolved preflight contract in
+[NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.4:
+- **Pending controller overkill write (`Pipeline` non-`None` with a `WillowPlayerController` `SkillInstigator`) —
+  preserve `NotRead`:** because `WillowPlayerController.LastKillExcessDamageDealt` is currently identified only by
+  layout fit past `MapProperty` (`UNVERIFIED (fitted)`), keep `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md`
+  section 1.4's refusal bar intact. Whenever a matching active skill receives `Pipeline = Value::Object(Some(_))`:
+  - require `Pipeline` resident (else `NotRead`) and validate `DamageSummary` scalar fields (`FinalDamage`,
+    `DamageDealtToShields`, `PreviousHealth` finite floats, `bWasCrit` bool, else `VmError::Script`);
+  - if `SkillInstigator` is a `WillowPlayerController` (requiring residency, else `NotRead`), **keep returning typed
+    `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write") before any write** until that controller field is
+    confirmed past `MapProperty`. Because the overkill prelude runs before the event switch, this refusal applies even
+    when the event has no behavior handler or no matching `KillEvents` entry — never silently drop a pending overkill
+    write by treating the call as a no-op.
 - **Every event `0..=42` (plus `>= 43` no-op) is now read.** On a matching active skill (with `State != Deactivated`,
-  and when `Paused` only events `1` or `2`):
-  - any event whose behavior dispatch is not yet wired answers typed **`NotPorted`** ("NotifySkillEvent: the skill's
-    handler") instead of `NotRead`, **including** when `Pipeline` is `Value::Object(Some(_))` (since the
-    `LastKillExcessDamageDealt` write rule is now read; validate `LastKillExcessDamageDealt` scalar float /
-    `FloatAttribute` (`array_dim == 1`, cooked `WillowGame.upk` uses `FloatAttributeProperty`) and finite
-    `FinalDamage`/`PreviousHealth` in preflight, `VmError::Script` on mismatch);
-  - no-op cases on a matching active skill can even succeed cleanly without behavior dispatch: events `4..=9, 12, 13,
-    15, 16, 25, 26` and `>= 43` (with `Pipeline` None), event `40` when `ContextObject` is not a
-    `StatusEffectDefinition`, event `41` when `ContextObject` is not a `StatusEffectDefinition` or `EventRecipient`
-    does not implement `IStatusEffectTarget`, and events `11` / `14` when no `KillEvents` entry matches (checked
-    load-free in preflight).
+  and when `Paused` only events `1` or `2`), **when no pending controller write applies** (i.e. `Pipeline` is `None`,
+  or `SkillInstigator` is `None` or a resident non-`WillowPlayerController`):
+  - any handled event whose behavior dispatch is not yet wired answers typed **`NotPorted`** ("NotifySkillEvent: the
+    skill's handler") instead of `NotRead`;
+  - **no-op cases (strictly scoped to calls with no pending controller write):** events `4..=9, 12, 13, 15, 16, 25, 26`,
+    and `>= 43`; event `40` when `ContextObject` is not a `StatusEffectDefinition`; event `41` when `ContextObject` is
+    not a `StatusEffectDefinition` or `EventRecipient` does not implement `IStatusEffectTarget`; and events `11` / `14`
+    when no `KillEvents` entry matches (checked load-free in preflight).
 
 ## 5. `WillowPlayerController.PlayUIAkEvent` (and `WillowPlayerPawn.PlayUIAkEvent`)
 
 Confirms NATIVE_CONTROLLER_HELPERS.md directly from the C++ and script bodies.
 
-### 5.1 Exact C++ and script chain
+### 5.1 Behavioral chain
 
-1. **`WillowPlayerController.PlayUIAkEvent(AkEvent Event)`:**
-   - If `Event == None`: returns immediately (zero calls, zero writes).
-   - Otherwise: calls script event `ClientPlayAkEvent(Event)` on `Self`.
-2. **`Engine.PlayerController.ClientPlayAkEvent(AkEvent Event)` (script):**
-   - Calls native `WwiseClientHearSound(Event, Self, Location, true, false)` and discards the returned handle.
-3. **`Engine.PlayerController.WwiseClientHearSound(Event, SoundActor, Location, bStopWhenOwnerDestroyed, ...)`:**
-   - If `Event == None`: returns zero handle immediately.
-   - When `SoundActor` (`Self`) is non-None: queries the controller's Wwise actor-component helper, registers with the
-     global Wwise audio device if initialized, and posts the Wwise event. When no Wwise audio device is initialized
-     (headless mode), returns a zero handle immediately with **zero gameplay writes**.
-4. **`WillowPlayerPawn.PlayUIAkEvent(AkEvent Event)`:**
-   - If `Event == None`, or `Pawn.Controller` is None or not a `WillowPlayerController`: returns immediately (zero
-     calls, zero writes).
-   - Otherwise: calls `WillowPlayerController.PlayUIAkEvent(Event)` on `Pawn.Controller`.
+- **`WillowPlayerController.PlayUIAkEvent(AkEvent Event)`:** ignores a `None` event with zero calls and zero writes;
+  for a non-`None` event, invokes script `ClientPlayAkEvent(Event)` on `Self`.
+- **`Engine.PlayerController.ClientPlayAkEvent(AkEvent Event)` (script):** forwards the event to native
+  `WwiseClientHearSound(Event, Self, Location, true, false)` and discards the returned handle.
+- **`Engine.PlayerController.WwiseClientHearSound(Event, SoundActor, Location, bStopWhenOwnerDestroyed, ...)`:**
+  returns a zero handle immediately when `Event` is `None`. When `SoundActor` is non-`None`, it queries the
+  controller's Wwise actor-component helper, registers with the global Wwise audio device if initialized, and posts the
+  Wwise event; when no Wwise audio device is initialized (headless mode), it returns a zero handle immediately with
+  **zero gameplay writes**.
+- **`WillowPlayerPawn.PlayUIAkEvent(AkEvent Event)`:** ignores `None` events and pawns whose `Controller` is `None` or
+  not a `WillowPlayerController` (zero calls, zero writes); otherwise forwards `Event` to
+  `WillowPlayerController.PlayUIAkEvent` on `Pawn.Controller`.
 
 **Verdict:** 100% pure Wwise audio presentation with zero gameplay field writes.
 
@@ -345,27 +391,43 @@ Keep `ParityMode::Reference` unchanged. Preflight is write-free and load-free:
 
 **`Actor.SetLocation`:**
 1. Static or non-movable actor after play began: returns `false`, zero writes (no collision service required).
-2. Non-colliding actor (`!bCollideWorld`, `!bCollideWhenPlacing`, `!bCollideActors`, `Base` None, `Attached` empty,
-   `Touching` empty): sets `bJustTeleported := true`, `Location := NewLocation`, returns `true`.
-3. `SpawnCollision` installed with blocked world geometry: `FindSpot` fails -> `SetLocation` returns `false` with
-   `Location` and `bJustTeleported` unchanged (enabling `ResurrectAtLocation`'s `NoFailSetPawnLocation` fallback).
-4. `SpawnCollision` installed with clear world geometry and `bCollideActors` true: respects encroachment/touch
-   refusal when geometry is held; with no collision geometry installed: `LayerAbsent` when headless no-geometry
-   teleport is off, or logged teleport write returning `true` under settled hub ruling `2026-12-04-09` (still refusing
-   when `Base` non-None, `Attached` non-empty, `Touching` non-empty, or geometry held).
-5. Non-finite `NewLocation` vector or mistyped / fixed-array (`array_dim > 1`) flag declaration: `VmError::Script`
+2. No level geometry (`collision_model` is `None` **and** `Some(NoLevel)` where `holds_no_geometry() == true`): with
+   headless no-geometry teleport enabled and `Base` `None`, `Attached` empty, `Touching` empty, commits
+   `bJustTeleported := true`, `Location := NewLocation`, logs a harness input, and returns `true` (and still refuses
+   with `NotRead` before any write when `Base` is non-`None`, `Attached` is non-empty, or `Touching` is non-empty);
+   with headless teleport disabled, returns `LayerAbsent` (`None` service with collision/touch flags) or typed
+   `NotRead` (`Some(NoLevel)` or `None` service on unread `FindTouchingActors`/`SetZone`), with zero writes.
+3. Geometry-bearing `SpawnCollision` (`holds_no_geometry() == false`) with blocked world geometry: `FindSpot` fails ->
+   `SetLocation` returns `false` with `Location` and `bJustTeleported` unchanged (enabling `ResurrectAtLocation`'s
+   `NoFailSetPawnLocation` fallback), even when headless no-geometry teleport is enabled.
+4. **World-only actor passing `FindSpot` at an adjusted destination `L`** (`bCollideWorld = true`, `bCollideActors =
+   false`, geometry-bearing `SpawnCollision`): `FindSpot` succeeds at adjusted `L`, skips `CheckEncroachment` and
+   `FindTouchingActors`, and refuses **before any write** with typed `NotRead` (`SetZone`) — verifying `Location` and
+   `bJustTeleported` stay unchanged (never partially commits `L`).
+5. **Touch-only actor** (`bCollideActors = true`, `bNoEncroachCheck = true`, `bCollideWorld = false`,
+   `bCollideWhenPlacing = false`): under a geometry-bearing `SpawnCollision` (or `Some(NoLevel)` with headless
+   teleport off), skips `FindSpot` and `CheckEncroachment` and refuses **before any write** with typed `NotRead`
+   (`FindTouchingActors` overlap query and `SetZone`); under `collision_model == None` with headless teleport off,
+   refuses with `LayerAbsent`; under `None` or `Some(NoLevel)` with headless teleport on (and empty
+   `Base`/`Attached`/`Touching`), commits `bJustTeleported := true`, `Location := NewLocation`, logs, and returns
+   `true`.
+6. Non-finite `NewLocation` vector or mistyped / fixed-array (`array_dim > 1`) flag declaration: `VmError::Script`
    before any write; Reference unchanged.
 
 **`Skill.NotifySkillEvent` remaining cases:**
-1. Matching active skill with `Pipeline` None across events `11, 14, 17..=22, 27..=29, 32, 33, 35, 36, 40..=42`:
+1. Matching active skill with `Pipeline` `None` across events `11, 14, 17..=22, 27..=29, 32, 33, 35, 36, 40..=42`:
    every handled event reports typed `NotPorted` (no longer `NotRead`) before any write.
 2. Event `11` / `14` with `KillEvents` empty or `EventConstraints` not matching (`DamageTypeConstraint`,
-   `DamageSourceConstraint`, `bMustBeCriticalDamage`, `bMustBeOneShotKill`): no event fires; with `Pipeline` None,
-   completes cleanly.
-3. Event `40` with non-`StatusEffectDefinition` `ContextObject` and event `41` with non-`IStatusEffectTarget`
-   `EventRecipient`: no event fires.
-4. `Pipeline` non-None with mistyped / fixed-array `LastKillExcessDamageDealt` or non-finite `FinalDamage` /
-   `PreviousHealth`: `VmError::Script` before any write; Reference unchanged.
+   `DamageSourceConstraint`, `bMustBeCriticalDamage`, `bMustBeOneShotKill`), event `40` with
+   non-`StatusEffectDefinition` `ContextObject`, and event `41` with non-`IStatusEffectTarget` `EventRecipient`: when
+   no controller write is pending (`Pipeline` `None`, or non-`WillowPlayerController` `SkillInstigator`), completes
+   cleanly with no event fired.
+3. **`Pipeline` non-`None` with a `WillowPlayerController` `SkillInstigator`:** preserves typed `NotRead`
+   ("Skill.NotifySkillEvent: WPC overkill field write") before any write — **including** on no-handler events (such as
+   event `4`) and unmatched `KillEvents` / `40` / `41` calls — so pending overkill writes are never silently dropped.
+4. `Pipeline` non-`None` with non-finite `FinalDamage` / `DamageDealtToShields` / `PreviousHealth` or mistyped
+   `DamageSummary` fields: `VmError::Script` before any write; unloaded `Pipeline` or `SkillInstigator`: typed
+   `NotRead`; Reference unchanged.
 
 **`PlayUIAkEvent`:**
 1. `WillowPlayerController.PlayUIAkEvent(None)`: no-op even when headless presentation is off.
@@ -380,17 +442,20 @@ Keep `ParityMode::Reference` unchanged. Preflight is write-free and load-free:
 1. **UNVERIFIED:** every rule above (no bl-sdk session was run).
 2. **Fitted fields:** `WillowPlayerController.PercentChanceInstigatedBulletDmgIgnoresShields` and
    `WillowPlayerController.LastKillExcessDamageDealt` are identified by layout fit, UNVERIFIED (fitted).
-3. **Not read:** `Actor.SetZone` internals (step 7 of `FarMoveActor`); `WillowPlayerPawn.ShieldAbsorbedAmmo` body;
-   `Actor.UpdateComponents` render-proxy refresh; `WillowVehicle.PlayUIAkEvent` native implementation.
+3. **Not read:** `Actor.SetZone` internals (post-commit physics-zone update in `FarMoveActor`);
+   `WillowPlayerPawn.ShieldAbsorbedAmmo` body; `Actor.UpdateComponents` render-proxy refresh;
+   `WillowVehicle.PlayUIAkEvent` native implementation.
 4. **Settled hub rulings (2026-12-04, decision `2026-12-04-09`, extending `2026-12-04-05`, Off only, `Reference`
    unchanged, UNVERIFIED):**
    - **`WillowPlayerController.PlayUIAkEvent` / `WillowPlayerPawn.PlayUIAkEvent`:** approved as headless Off
      presentation no-ops when the explicit headless presentation setting is enabled (logged as harness inputs, no
      `AkEvent` load).
    - **`Actor.SetLocation` on no-geometry headless worlds (link 14):** approved to extend the no-geometry headless
-     teleport stand-in ONLY when no collision geometry / `SpawnCollision` service is installed AND `Base` is None,
-     `Attached` is empty, and `Touching` is empty (logged as a harness input); whenever collision geometry is held (or
-     the headless setting is off), keep the real `FindSpot`/`CheckEncroachment` check or typed refusal.
+     teleport stand-in when **no level geometry is held** — explicitly covering both `collision_model(vm) == None` and
+     `Some(NoLevel)` (`holds_no_geometry() == true`) — AND `Base` is `None`, `Attached` is empty, and `Touching` is
+     empty (logged as a harness input); whenever a geometry-bearing `SpawnCollision` service is installed
+     (`holds_no_geometry() == false`), or when the headless setting is off, keep the real `FindSpot`/`CheckEncroachment`
+     check or typed refusal.
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
