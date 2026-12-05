@@ -1,88 +1,63 @@
-//! Owner: lane IMPL-COPY-ANIM-TREE (decision 2026-11-19-172, number pending). The animation tree's copy
+//! Owner: lane IMPL-COPY-ANIM-TREE (decision 2026-11-19-172), extended by lane IMPL-ANIM-TREE-COPY-GAPS
+//! (`docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md`, PR #910 / decision 2026-12-05-37). The animation tree's copy
 //! (`CopyAnimTree`, fresh path) and its initialisation on a skeletal mesh component, in `ParityMode::Off`.
-//! AI-assisted (Claude Code).
+//! AI-assisted (Claude Code, Antigravity).
 //!
-//! **Clean room.** Implemented from `docs/verification/NATIVE_COPY_ANIM_TREE.md` alone (analyst lane
-//! ANALYST-COPY-ANIM-TREE, PR #551, accepted at 4a363c0c) with NATIVE_ANIM_NODE_LOOKUP.md (#543 at b09720f6) and the hub's
-//! rulings and port answers; this lane did not read the executable. **Every rule is UNVERIFIED in the running game.**
-//! Off only; Reference binds nothing here.
+//! **Clean room.** Implemented strictly from `docs/verification/NATIVE_COPY_ANIM_TREE.md`,
+//! `docs/verification/NATIVE_ANIM_NODE_LOOKUP.md`, `docs/verification/NATIVE_TREE_INIT_OWNER_EVENT.md`, and
+//! `docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md`; this lane did not read the executable. **Every rule is
+//! UNVERIFIED in the running game.** Off only; Reference binds nothing here.
 //!
 //! **The preflight** ([`plan`]) reads only, writes and loads nothing, and raises every refusal before the first write:
-//! 1. an unloaded handle (the template, or any node or control the gather reaches) is #543's refusal, kept unchanged:
-//!    `NotYet { LayerAbsent }` ([`crate::world::anim_node_lookup::refusal`]);
+//! 1. an unloaded handle (the template, or any node, control, or morph node the gather reaches) is #543's refusal,
+//!    kept unchanged: `NotYet { LayerAbsent }` ([`crate::world::anim_node_lookup::refusal`]);
 //! 2. the declared fields the copy and the initialisation use (a missing one is a `VmError::Script` naming it);
-//! 3. the link fix-ups (the note's rule 2), each `NotYet { NotRead }`: a node class whose fix-up was not checked
-//!    ([`fix_up`]: any class outside [`CHECKED`], the classes of Maya's tree the note checked); the aim-offset node
-//!    ([`AIM_OFFSET`]: its fix-up's last call is unread); any morph node ([`fix_up`]). The check is by exact class: the
-//!    note's inheritance rule (a subclass that does not override a checked fix-up uses it) needs to know which classes
-//!    override, which the port cannot tell, so a subclass outside the set is refused;
-//! 4. rule 2a, a root with more than one child slot ([`ROOT_CHILDREN`]); rule 2b, the template's
-//!    `bRebuildAnimTickArray` set ([`REBUILD`]) or its `bParentNodeArrayBuilt` clear ([`PARENTS`]); all
-//!    `NotYet { NotRead }`;
-//! 5. the component must be a `SkeletalMeshComponent` (a `VmError::Script` otherwise, review r1 of #561);
-//! 6. the initialisation runs when the component's `ParentAnimComponent` is None and its `bAnimTreeInitialised` is
-//!    clear (the call does not force it; the note's section 2, and NATIVE_TREE_INIT_OWNER_EVENT.md section 1: the
-//!    initialisation's own gate comes first; review r1 of #631, item 1). A component with a parent animation component
-//!    gets the copy and no initialisation, so no owner event. Then: a gathered node whose `NodeTickTag` already equals the component's next tick tag is
-//!    `NotYet { NotRead }` ([`TAG_COLLISION`]): the copies take their templates' tags, so the tick rule would take such
-//!    a node as listed (how the game avoids it was not read; hub ruling, review r1 of #561); then the initialisation's
-//!    unread steps (the note's section 2, steps 4 to 6), in order: the per-node initialisation ([`PER_NODE_INIT`],
-//!    every tree), the init tag, the two per-node arrays, the pass over the component and the per-bone control arrays
-//!    (planned by `crate::world::control_arrays`, lane IMPL-COPY-COMPONENT-PASS) and the owner's event
-//!    (`PostInitAnimTree`, lane IMPL-TREE-INIT-OWNER-EVENT, NATIVE_TREE_INIT_OWNER_EVENT.md: [`owner_event`]).
-//!    With the flag set, the initialisation is skipped and none of these apply.
-//!
-//! **The writes** ([`instance`]), in the note's order, all in the VM heap, under #518's counters (a `NotYet` after a
-//! counter moved is marked "stopped after partial writes"):
-//! 1. the copy (section 1.2, fresh path; the port has no pool): the tree, then each node in gather order, each with the
-//!    component as outer and its template object's values (the port's archetype: the heap has no archetype link, so a
-//!    copy takes its template's slots at copy time); `AnimTreeTemplate` names the original; the links through the maps
-//!    (`Children[i].Anim` of blend nodes, the root's first child, `ParentNodes`, the cached `AnimTickArray`); the
-//!    `AnimGroups` run-time lists emptied; `bRebuildAnimTickArray` copied; then the controls (section 1.4) with
-//!    `NextControl` and the `SkelControlLists` heads mapped;
-//! 2. the component's `Animations` = the copy: the `SetAnimTreeTemplate` path's write (#495), made before the
-//!    initialisation (the hub's port answer). The #495 integration must not write `Animations` a second time;
-//! 3. the initialisation (section 2): the tick counter (`TickTag`) up by one, the tick list built by the note's rule
-//!    (always built: the hub's port answer; the unidentified gate field counts as clear), stored on the component and
-//!    in the tree's cache, each node's `SkelComponent`, `TickArrayIndex` and `NodeTickTag`; the owner's
-//!    `PostInitAnimTree(component)` run through the VM when the preflight planned it; the component's
-//!    `bAnimTreeInitialised` set. Skipped when that flag was already set.
-//!
-//! **Left out, port answers, UNVERIFIED:** the post-construction call each new copy gets (the note's open question 5;
-//! its effect was not read), and the engine-wide "duplicating" flag set around the copies (its effect was not read).
-//!
-//! **The root in the map.** The note's map holds the nodes after the root is removed; the port also maps the template
-//! root to the new tree, so a child's `ParentNodes` entry for the root names the copy. Without it the tick rule could
-//! never list the root's children (their parent would be the untagged template). A port reading, UNVERIFIED.
+//! 3. the link fix-ups across all 59 `Engine.AnimNode` subclasses (54 no-ops, 3 aim-offset classes including
+//!    `WillowAnimNodeAimOffset_BoundaryTurret`, 2 `AnimTree` classes) and all 7 `Engine.MorphNodeBase` classes;
+//! 4. `ROOT_CHILDREN` (slot 0 remapped, extra slots left as copied), `REBUILD` (`bRebuildAnimTickArray` clearing
+//!    `Children[1..].Anim := None` on `Engine.AnimNodeSlot` subclasses), `PARENTS` (`BuildParentNodesArray`), and
+//!    `TAG_COLLISION` (pre-tagged nodes skipped as already tagged, matching `build_tick_list`);
+//! 5. the component must be a `SkeletalMeshComponent` (`VmError::Script` otherwise);
+//! 6. the initialisation runs when `ParentAnimComponent == None` and `bAnimTreeInitialised == false`, planning
+//!    `anim_node_init`, `control_arrays`, `InitMorphNodes`, and `PostInitAnimTree` (`Actor`, `Pawn` +
+//!    `Pawn.CacheAnimNodes`, `WillowPlayerPawn`, `SVehicle`, `SkeletalMeshActorMAT`, including owners in a state).
+
+use std::rc::Rc;
 
 use ow_core::{DetMap, DetSet, NotYet};
 use ow_object::heap::Origin;
-use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
-use ow_vm::api::Vm;
+use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use crate::world::body_composition::{Counters, after_writes, field, set_field};
 
-/// The analyst note.
+/// The original analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_COPY_ANIM_TREE.md";
+/// The gaps analyst note (PR #910 / decision 2026-12-05-37).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md";
 const UNIT: &str = "CopyAnimTree";
 
 pub const TREE: &str = "Engine.AnimTree";
 pub const NODE: &str = "Engine.AnimNode";
 pub const BLEND: &str = "Engine.AnimNodeBlendBase";
 pub const SEQUENCE: &str = "Engine.AnimNodeSequence";
+pub const SLOT: &str = "Engine.AnimNodeSlot";
 pub const SKELETAL: &str = "Engine.SkeletalMeshComponent";
+pub const MORPH_BASE: &str = "Engine.MorphNodeBase";
+pub const MORPH_POSE: &str = "Engine.MorphNodePose";
+pub const MORPH_MULTI_POSE: &str = "Engine.MorphNodeMultiPose";
+pub const MORPH_WEIGHT_BASE: &str = "Engine.MorphNodeWeightBase";
+pub const SKEL_CONTROL_WHEEL: &str = "Engine.SkelControlWheel";
 
-/// The node classes whose link fix-up the note checked (its section 1.2 step 4: `AnimNode`, `AnimNodeBlendBase`,
-/// `AnimNodeSequence`, `AnimNodeSlot` and every node class of Maya's tree, all doing nothing), the aim-offset node
-/// excepted ([`AIM_OFFSET_CLASS`]). The tree's classes are the class names of `AnimTree_Player`'s node exports in the
-/// installed packages (names only).
+/// Historical 18-class list kept for reference; all 59 `Engine.AnimNode` subclasses are now covered by section 1.
 pub const CHECKED: [&str; 18] = [
     NODE,
     BLEND,
     SEQUENCE,
-    "Engine.AnimNodeSlot",
+    SLOT,
     "Engine.AnimNodeAdditiveBlending",
     "Engine.AnimNodeBlendByPhysics",
     "Engine.AnimNodeBlendByPosture",
@@ -98,18 +73,20 @@ pub const CHECKED: [&str; 18] = [
     "WillowGame.WillowAnimNode_ClimbLadder",
     "WillowGame.WillowAnimNode_Condition",
 ];
-/// The aim-offset classes, whose fix-up (NATIVE_ANIM_NODE_INIT.md section 1, lane IMPL-ANIM-NODE-INIT) sets the
-/// copy's `TemplateNode` to its source node and empties the copy's own `Profiles`, when the outers differ.
+/// The aim-offset classes, whose fix-up sets `TemplateNode` to the source node and empties `Profiles` when outers
+/// differ (`NATIVE_ANIM_NODE_INIT.md` section 1; `NATIVE_ANIM_TREE_COPY_GAPS.md` section 1).
 pub const AIM_OFFSET_CLASS: &str = "WillowGame.WillowAnimNodeAimOffset";
-pub const AIM_OFFSET_CLASSES: [&str; 2] = ["Engine.AnimNodeAimOffset", AIM_OFFSET_CLASS];
-/// Rules 2a and 2b (#551 r1), the note's texts.
+pub const AIM_OFFSET_TURRET_CLASS: &str = "WillowGame.WillowAnimNodeAimOffset_BoundaryTurret";
+pub const AIM_OFFSET_CLASSES: [&str; 3] = ["Engine.AnimNodeAimOffset", AIM_OFFSET_CLASS, AIM_OFFSET_TURRET_CLASS];
+
+/// Historical refusal texts kept as public constants for reference/tests.
 pub const ROOT_CHILDREN: &str = "CopyAnimTree: a root with more than one child";
 pub const REBUILD: &str = "the animation tree's rebuild step (the unidentified class whose extra children it drops)";
 pub const PARENTS: &str = "the animation tree's parent node array build";
-/// A gathered node whose `NodeTickTag` equals the component's next tick tag (hub ruling, review r1 of #561).
 pub const TAG_COLLISION: &str =
     "CopyAnimTree: a template node whose NodeTickTag equals the component's next tick tag (how the game keeps the \
      copies' tags apart was not read)";
+
 /// The owner event's note (lane IMPL-TREE-INIT-OWNER-EVENT; #612).
 pub const EVENT_RECORD: &str = "docs/verification/NATIVE_TREE_INIT_OWNER_EVENT.md";
 /// The event the initialisation sends to the component's owner, with the component as its argument.
@@ -117,27 +94,29 @@ pub const EVENT: &str = "PostInitAnimTree";
 pub const ACTOR_EVENT: &str = "Engine.Actor.PostInitAnimTree";
 pub const PAWN_EVENT: &str = "Engine.Pawn.PostInitAnimTree";
 pub const PLAYER_EVENT: &str = "WillowGame.WillowPlayerPawn.PostInitAnimTree";
-/// The three versions the note read (compared by path).
-pub const READ_EVENTS: [&str; 3] = [ACTOR_EVENT, PAWN_EVENT, PLAYER_EVENT];
+pub const MAT_EVENT: &str = "Engine.SkeletalMeshActorMAT.PostInitAnimTree";
+pub const SVEHICLE_EVENT: &str = "Engine.SVehicle.PostInitAnimTree";
+/// All five `PostInitAnimTree` definitions across the nine cooked code packages (`NATIVE_ANIM_TREE_COPY_GAPS.md` §7.2).
+pub const READ_EVENTS: [&str; 5] = [ACTOR_EVENT, PAWN_EVENT, PLAYER_EVENT, MAT_EVENT, SVEHICLE_EVENT];
 /// A chain class of the owner whose code is not loaded (finding the event would be a load).
 pub const EVENT_NOT_LOADED: &str = "the owner's PostInitAnimTree on a class whose code is not loaded";
-/// `Pawn`'s branch on the owner's own `Mesh`.
+/// Historical text kept for reference.
 pub const OWN_MESH: &str = "the owner's PostInitAnimTree on its own Mesh: Pawn.CacheAnimNodes (native) is not read";
-/// An owner in a state (rule 3): `find_loaded_method` reads the state's own table only, the game's lookup the state
-/// chain (by fit).
 pub const IN_STATE: &str =
     "the owner's PostInitAnimTree while the owner is in a state (the state chain lookup is not planned read-only)";
-/// The two lookups `WillowPlayerPawn`'s version calls, each unbound in Off (rule 7).
+/// The native keys checked in Off.
 pub const ANIM_NODE_UNBOUND: &str = "SkeletalMeshComponent.FindAnimNode in Off";
 pub const SKEL_CONTROL_UNBOUND: &str = "SkeletalMeshComponent.FindSkelControl in Off";
-/// Either lookup bound to a handler other than this port's read-only one (a binding kept from before, review r2 of
-/// #631, item 1): its answers cannot be predicted before the writes.
 pub const ANIM_NODE_OTHER: &str =
     "SkeletalMeshComponent.FindAnimNode bound to a handler other than the port's read-only lookup";
 pub const SKEL_CONTROL_OTHER: &str =
     "SkeletalMeshComponent.FindSkelControl bound to a handler other than the port's read-only lookup";
-/// The three classes `WillowPlayerPawn`'s version casts its finds to, with the field each find fills and the name it
-/// looks up (`None`: the body class's `AimOffsetNodeName`).
+/// `Engine.Pawn.CacheAnimNodes()` native key and unbound refusal (`NATIVE_ANIM_TREE_COPY_GAPS.md` §7.3).
+pub const CACHE_ANIM_NODES: &str = "Pawn.CacheAnimNodes()";
+pub const CACHE_ANIM_NODES_UNBOUND: &str = "Pawn.CacheAnimNodes in Off";
+/// `Engine.SkeletalMeshComponent.AllAnimNodes` unbound refusal (`NATIVE_ANIM_TREE_COPY_GAPS.md` §7.2).
+pub const ALL_ANIM_NODES_UNBOUND: &str = "SkeletalMeshComponent.AllAnimNodes in Off";
+/// The three classes `WillowPlayerPawn`'s version casts its finds to.
 pub const PER_BONE_CLASS: &str = "Engine.AnimNodeBlendPerBone";
 pub const LEFT_HAND_CLASS: &str = "WillowGame.SkelControlLeftHandGripWeapon";
 pub const CAST_CLASSES: [&str; 3] = [PER_BONE_CLASS, AIM_OFFSET_CLASS, LEFT_HAND_CLASS];
@@ -160,7 +139,7 @@ pub enum EventOwner {
     Given(Option<ObjRef>),
 }
 
-/// `"CopyAnimTree: the link fix-up of <class>"` (the note's section 5, rule 2).
+/// `"CopyAnimTree: the link fix-up of <class>"`.
 pub fn fix_up(class: &str) -> String {
     format!("CopyAnimTree: the link fix-up of {class}")
 }
@@ -169,8 +148,6 @@ thread_local! {
     static ATTACH_CHECK_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// For the tests only: skip [`attach_check`] on this thread, so the body composition's lookup tests (#557, whose
-/// fixture tree has no copy fields) reach the lookups the check now comes before.
 #[cfg(test)]
 pub(crate) fn skip_attach_check_for_tests(on: bool) {
     ATTACH_CHECK_SKIPPED.with(|c| c.set(on));
@@ -178,10 +155,6 @@ pub(crate) fn skip_attach_check_for_tests(on: bool) {
 
 fn script(message: String) -> VmError {
     VmError::Script { function: UNIT.to_string(), message }
-}
-
-fn not_read(what: impl Into<String>) -> VmError {
-    NotYet::not_read(what.into(), RECORD).into()
 }
 
 pub(crate) fn object_of(v: &Value) -> Option<ObjRef> {
@@ -201,6 +174,10 @@ pub(crate) fn class_path(vm: &Vm, class: ClassId) -> String {
 
 fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
     vm.space.classes.by_path(path).is_some_and(|p| vm.space.classes.is_child_of(class, p))
+}
+
+fn has_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    Ok(vm.space.prop(class_of(vm, o)?, name).is_some())
 }
 
 pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
@@ -231,8 +208,7 @@ fn int(v: &Value) -> i32 {
     }
 }
 
-/// #543's refusal for an unloaded (or failed) handle, raised with nothing loaded: the lookup lane's own
-/// ([`crate::world::anim_node_lookup::refusal`]), so both lanes refuse with one text, layer and record.
+/// #543's refusal for an unloaded (or failed) handle, raised with nothing loaded.
 fn unloaded(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
         return Err(crate::world::anim_node_lookup::refusal());
@@ -240,22 +216,45 @@ fn unloaded(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-/// The attach's check for a made `Mesh` from component template `template` (the body composition's preflight, before
-/// the animation-node lookups): the attach instances the template's tree first (copy, then initialisation; the note's
-/// section 2 and NATIVE_ANIM_NODE_LOOKUP.md section 3), so its write-free preflight ([`plan`]) runs here, with the
-/// component template standing for the new component (it does not exist before the writes). An unloaded template is
-/// the lookup's refusal; no `AnimTreeTemplate` has nothing to copy. Reads only. The instance's writes join the made
-/// `Mesh`'s writes when the body composition's `Mesh` step has an Off answer past the lookups.
-///
-/// `owner` is the actor the component is attached to, whose `PostInitAnimTree` the initialisation will send
-/// (NATIVE_TREE_INIT_OWNER_EVENT.md section 3, step 1).
+/// `Engine.Pawn.CacheAnimNodes()` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §7.3, UNVERIFIED): iterates `self.Mesh.AnimTickArray`
+/// in index order and appends every element whose dynamic class is `Engine.AnimNodeSlot` or a subclass to
+/// `self.SlotNodes`.
+fn cache_anim_nodes_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pawn = c.this.ok_or_else(|| script(format!("{CACHE_ANIM_NODES} called without an object")))?;
+    let Some(mesh) = object_field(c.vm, pawn, "Mesh")? else {
+        return Ok(Value::None);
+    };
+    let slot_class = c.vm.space.classes.by_path(SLOT);
+    let ticks = elements(&read(c.vm, mesh, "AnimTickArray")?, "AnimTickArray")?;
+    let mut slot_nodes = elements(&read(c.vm, pawn, "SlotNodes")?, "SlotNodes")?;
+    if let Some(sc) = slot_class {
+        for entry in ticks {
+            if let Some(node) = object_of(&entry)
+                && c.vm.space.classes.is_child_of(class_of(c.vm, node)?, sc)
+            {
+                slot_nodes.push(Value::Object(Some(node)));
+            }
+        }
+    }
+    write(c.vm, pawn, "SlotNodes", Value::array(slot_nodes))?;
+    Ok(Value::None)
+}
+
+/// Binds `Engine.Pawn.CacheAnimNodes()` in `ParityMode::Off` (keep-existing by key in `Engine`).
+pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
+    let pkg = crate::world::tree_lookup::PACKAGE;
+    if !vm.is_bound_in(pkg, CACHE_ANIM_NODES) {
+        vm.register_native_in(pkg, CACHE_ANIM_NODES, Rc::new(cache_anim_nodes_native))?;
+    }
+    Ok(())
+}
+
+/// The attach's check for a made `Mesh` from component template `template`.
 pub fn attach_check(vm: &Vm, template: ObjRef, owner: Option<ObjRef>) -> Result<(), VmError> {
     attach_plan(vm, template, owner).map(|_| ())
 }
 
-/// [`attach_check`] with its plan: `None` when there is no tree to copy (or the check is switched off in tests). The
-/// body composition's lookups search the planned copy (lane FIX-BODY-COMPOSITION-LOOKUP-STALE); the plan's owner
-/// event is planned for `owner` (lane IMPL-TREE-INIT-OWNER-EVENT).
+/// [`attach_check`] with its plan: `None` when there is no tree to copy (or the check is switched off in tests).
 pub fn attach_plan(vm: &Vm, template: ObjRef, owner: Option<ObjRef>) -> Result<Option<Plan>, VmError> {
     if ATTACH_CHECK_SKIPPED.with(std::cell::Cell::get) {
         return Ok(None);
@@ -274,8 +273,6 @@ fn children(vm: &Vm, o: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     }
     let mut out = Vec::new();
     for slot in elements(&read(vm, o, "Children")?, "Children")? {
-        // Only an object-typed link: the copy remaps object links, so an interface-typed one would be planned as a
-        // copied node and walked as its source (review r2 of #575, item 2). The preflight's gather meets it first.
         match field(vm, &slot, "Anim", "AnimBlendChild")? {
             Value::Object(Some(a)) => out.push(a),
             Value::Object(None) => {}
@@ -299,17 +296,25 @@ pub struct Plan {
     pub nodes: Vec<ObjRef>,
     /// The controls in `SkelControlLists` order, each list's head then its `NextControl` chain (section 1.4).
     pub controls: Vec<ObjRef>,
-    /// The initialisation runs (the component's `bAnimTreeInitialised` was clear).
+    /// The morph nodes gathered from `RootMorphNodes` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2).
+    pub morph_nodes: Vec<ObjRef>,
+    /// Whether `bRebuildAnimTickArray` was set on the template (`§4`).
+    rebuild: bool,
+    /// Whether `ParentNodes` must be rebuilt (`rebuild || !bParentNodeArrayBuilt`, `§5`).
+    build_parents: bool,
+    /// The initialisation runs (the component's `ParentAnimComponent == None` and `bAnimTreeInitialised` was clear).
     pub initialise: bool,
-    /// The initialisation's planned steps, on template nodes (lane IMPL-ANIM-NODE-INIT, review r1 of #575).
+    /// The initialisation's planned steps, on template nodes.
     pub steps: Vec<crate::world::anim_node_init::Step>,
     /// The planned tick list, on template nodes.
     pub order: Vec<ObjRef>,
-    /// The F heads' planned builds, which their steps index (review r1 of #585, item 2).
+    /// Nodes in `order` reached through unmapped `root.Children[1..]` (kept as external template refs in `build_tick_list`).
+    external_in_order: DetSet<ObjRef>,
+    /// The F heads' planned builds, which their steps index.
     pub builds: Vec<crate::world::per_bone_weights::Build>,
-    /// Step 5's planned arrays, on template controls (lane IMPL-COPY-COMPONENT-PASS).
+    /// Step 5's planned arrays, on template controls.
     pub arrays: crate::world::control_arrays::Arrays,
-    /// The owner's `PostInitAnimTree` to run after step 5 (lane IMPL-TREE-INIT-OWNER-EVENT): the owner and the event.
+    /// The owner's `PostInitAnimTree` to run after step 5: the owner and the event.
     pub event: Option<(ObjRef, ow_object::ids::FuncId)>,
 }
 
@@ -318,7 +323,6 @@ pub struct Plan {
 fn gather(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     let mut seen = DetSet::new();
     let mut out = Vec::new();
-    // An explicit stack of child lists, so a deep tree does not recurse.
     seen.insert(root);
     out.push(root);
     let mut stack: Vec<std::vec::IntoIter<ObjRef>> = vec![children(vm, root)?.into_iter()];
@@ -337,8 +341,42 @@ fn gather(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     Ok(out)
 }
 
-/// The controls of `SkelControlLists`, in order (section 1.4), by #557's chain rule (6803b3b): a repeat within one
-/// chain is a loop, a `VmError::Script`; a control an earlier list already reached keeps its first place.
+/// Gathers morph nodes uniquely from `tree.RootMorphNodes` (`AnimTree::GetMorphNodes` -> `MorphNodeBase::GetNodes`,
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §2). Checks `unloaded` on every reached morph node.
+fn gather_morph_nodes(vm: &Vm, tree: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let mut seen = DetSet::new();
+    let mut out = Vec::new();
+    let roots: Vec<ObjRef> = elements(&read(vm, tree, "RootMorphNodes")?, "RootMorphNodes")?
+        .into_iter()
+        .filter_map(|v| object_of(&v))
+        .collect();
+    let mut stack: Vec<std::vec::IntoIter<ObjRef>> = vec![roots.into_iter()];
+    while let Some(top) = stack.last_mut() {
+        let Some(m) = top.next() else {
+            stack.pop();
+            continue;
+        };
+        unloaded(vm, m)?;
+        if !seen.insert(m) {
+            continue;
+        }
+        out.push(m);
+        if is_a(vm, class_of(vm, m)?, MORPH_WEIGHT_BASE) {
+            let mut kids = Vec::new();
+            for conn in elements(&read(vm, m, "NodeConns")?, "NodeConns")? {
+                for ch in elements(&field(vm, &conn, "ChildNodes", "MorphNodeConn")?, "ChildNodes")? {
+                    if let Some(child) = object_of(&ch) {
+                        kids.push(child);
+                    }
+                }
+            }
+            stack.push(kids.into_iter());
+        }
+    }
+    Ok(out)
+}
+
+/// The controls of `SkelControlLists`, in order (section 1.4).
 fn controls(vm: &Vm, tree: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     let mut seen = DetSet::new();
     let mut out = Vec::new();
@@ -372,6 +410,218 @@ fn node_fields(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Node identity in the planned post-copy graph: `Copy(t)` is a copied node in `tree`, `External(o)` is an uncopied
+/// node (either outside `tree` or reached through unmapped `root.Children[1..]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PlannedNode {
+    Copy(ObjRef),
+    External(ObjRef),
+}
+
+impl PlannedNode {
+    fn raw(self) -> ObjRef {
+        match self {
+            PlannedNode::Copy(o) | PlannedNode::External(o) => o,
+        }
+    }
+}
+
+/// Children of `node` in the planned post-copy graph (modeling `root.Children[0]` mapped vs `1..` unmapped, and
+/// `REBUILD` clearing `Children[1..]` on `Engine.AnimNodeSlot` subclasses).
+fn planned_children(
+    vm: &Vm,
+    node: PlannedNode,
+    template_root: ObjRef,
+    tree: &DetSet<ObjRef>,
+    rebuild: bool,
+) -> Result<Vec<PlannedNode>, VmError> {
+    let raw = node.raw();
+    if !is_a(vm, class_of(vm, raw)?, BLEND) {
+        return Ok(Vec::new());
+    }
+    let slots = elements(&read(vm, raw, "Children")?, "Children")?;
+    let drop_extra_slots = rebuild && is_a(vm, class_of(vm, raw)?, SLOT);
+    let mut out = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        if drop_extra_slots && i > 0 {
+            break;
+        }
+        if let Some(a) = object_of(&field(vm, slot, "Anim", "AnimBlendChild")?) {
+            let child = match node {
+                PlannedNode::Copy(t) if t == template_root => {
+                    if i == 0 && tree.contains(&a) {
+                        PlannedNode::Copy(a)
+                    } else {
+                        PlannedNode::External(a)
+                    }
+                }
+                PlannedNode::Copy(_) => {
+                    if tree.contains(&a) {
+                        PlannedNode::Copy(a)
+                    } else {
+                        PlannedNode::External(a)
+                    }
+                }
+                PlannedNode::External(_) => PlannedNode::External(a),
+            };
+            out.push(child);
+        }
+    }
+    Ok(out)
+}
+
+/// Pure in-memory `BuildParentNodesArray` over the planned post-copy graph (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5).
+fn planned_build_parents(
+    vm: &Vm,
+    template_root: ObjRef,
+    tree: &DetSet<ObjRef>,
+    rebuild: bool,
+) -> Result<DetMap<PlannedNode, Vec<PlannedNode>>, VmError> {
+    let mut seen: DetSet<PlannedNode> = DetSet::new();
+    let mut parents: DetMap<PlannedNode, Vec<PlannedNode>> = DetMap::new();
+    fn visit(
+        vm: &Vm,
+        cur: PlannedNode,
+        template_root: ObjRef,
+        tree: &DetSet<ObjRef>,
+        rebuild: bool,
+        seen: &mut DetSet<PlannedNode>,
+        parents: &mut DetMap<PlannedNode, Vec<PlannedNode>>,
+    ) -> Result<(), VmError> {
+        if !seen.insert(cur) {
+            return Ok(());
+        }
+        parents.insert(cur, Vec::new());
+        for child in planned_children(vm, cur, template_root, tree, rebuild)? {
+            if !seen.contains(&child) {
+                visit(vm, child, template_root, tree, rebuild, seen, parents)?;
+            }
+            let list = parents.entry(child).or_default();
+            if !list.contains(&cur) {
+                list.push(cur);
+            }
+        }
+        Ok(())
+    }
+    visit(vm, PlannedNode::Copy(template_root), template_root, tree, rebuild, &mut seen, &mut parents)?;
+    Ok(parents)
+}
+
+/// Planned tick order matching `build_tick_list` across `ROOT_CHILDREN`, `REBUILD`, `PARENTS`, and `TAG_COLLISION`.
+fn planned_tick_order(
+    vm: &Vm,
+    template_root: ObjRef,
+    tree: &DetSet<ObjRef>,
+    next_tag: i32,
+    rebuild: bool,
+    build_parents: bool,
+) -> Result<(Vec<ObjRef>, DetSet<ObjRef>), VmError> {
+    let rebuilt = if build_parents {
+        Some(planned_build_parents(vm, template_root, tree, rebuild)?)
+    } else {
+        None
+    };
+    let root_node = PlannedNode::Copy(template_root);
+    let mut list = vec![template_root];
+    let mut external_in_order = DetSet::new();
+    let mut listed: DetSet<PlannedNode> = DetSet::new();
+    listed.insert(root_node);
+    // Section 6 (`TAG_COLLISION`): any copied node whose NodeTickTag already equals next_tag counts as already tagged.
+    for &n in tree {
+        if n != template_root && int(&read(vm, n, "NodeTickTag")?) == next_tag {
+            listed.insert(PlannedNode::Copy(n));
+        }
+    }
+    let mut stack: Vec<std::vec::IntoIter<PlannedNode>> =
+        vec![planned_children(vm, root_node, template_root, tree, rebuild)?.into_iter()];
+    while let Some(top) = stack.last_mut() {
+        let Some(c) = top.next() else {
+            stack.pop();
+            continue;
+        };
+        if listed.contains(&c) {
+            continue;
+        }
+        if let PlannedNode::External(o) = c
+            && int(&read(vm, o, "NodeTickTag")?) == next_tag
+        {
+            continue;
+        }
+        let mut ready = true;
+        let p_list: Vec<PlannedNode> = match &rebuilt {
+            Some(map) => map.get(&c).cloned().unwrap_or_default(),
+            None => elements(&read(vm, c.raw(), "ParentNodes")?, "ParentNodes")?
+                .into_iter()
+                .filter_map(|v| object_of(&v))
+                .map(|p| match c {
+                    PlannedNode::Copy(_) if tree.contains(&p) => PlannedNode::Copy(p),
+                    _ => PlannedNode::External(p),
+                })
+                .collect(),
+        };
+        for p in p_list {
+            let in_list = match p {
+                PlannedNode::Copy(_) => listed.contains(&p),
+                PlannedNode::External(o) => listed.contains(&p) || int(&read(vm, o, "NodeTickTag")?) == next_tag,
+            };
+            if !in_list {
+                ready = false;
+            }
+        }
+        if !ready {
+            continue;
+        }
+        listed.insert(c);
+        list.push(c.raw());
+        if let PlannedNode::External(o) = c {
+            external_in_order.insert(o);
+        }
+        stack.push(planned_children(vm, c, template_root, tree, rebuild)?.into_iter());
+    }
+    Ok((list, external_in_order))
+}
+
+/// Strips `Step::Child` sub-steps emitted between `Head(slot)` and `Tail(slot)` when `REBUILD` clears
+/// `AnimNodeSlot.Children[1..]` before `InitAnim` runs.
+fn strip_rebuilt_slot_children(
+    steps: Vec<crate::world::anim_node_init::Step>,
+    builds: Vec<crate::world::per_bone_weights::Build>,
+) -> (Vec<crate::world::anim_node_init::Step>, Vec<crate::world::per_bone_weights::Build>) {
+    use crate::world::anim_node_init::Step;
+    let mut out_steps = Vec::with_capacity(steps.len());
+    let mut out_builds = Vec::new();
+    let mut skip_depth: usize = 0;
+    for step in steps {
+        match step {
+            Step::Child(_) => {
+                skip_depth += 1;
+            }
+            Step::Tail(n) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                } else {
+                    out_steps.push(Step::Tail(n));
+                }
+            }
+            Step::Head(n, b) => {
+                if skip_depth == 0 {
+                    let mapped_b = b.map(|i| {
+                        out_builds.push(builds[i].clone());
+                        out_builds.len() - 1
+                    });
+                    out_steps.push(Step::Head(n, mapped_b));
+                }
+            }
+            Step::Tick(n) => {
+                if skip_depth == 0 {
+                    out_steps.push(Step::Tick(n));
+                }
+            }
+        }
+    }
+    (out_steps, out_builds)
+}
+
 /// The preflight (module documentation) for copying `template` onto `component` and initialising it; the event goes to
 /// the component's own `Owner`.
 pub fn plan(vm: &Vm, component: ObjRef, template: ObjRef) -> Result<Plan, VmError> {
@@ -386,7 +636,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
     if !is_a(vm, tree_class, TREE) {
         return Err(script(format!("the template is a {}, not an AnimTree", class_path(vm, tree_class))));
     }
-    // 2. The declared fields; the component is a skeletal mesh component (review r1 of #561, item 3).
+    // 2. The declared fields; the component is a skeletal mesh component.
     let component_class = class_of(vm, component)?;
     if !is_a(vm, component_class, SKELETAL) {
         return Err(script(format!(
@@ -416,7 +666,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
             field(vm, &group, name, "AnimGroup")?;
         }
     }
-    // Rule 1 on each handle the gather reaches, then rule 2 (the fix-ups).
+    // Rule 1 on each handle the gather reaches, then section 1 link fix-ups (all 59 AnimNode classes covered).
     let mut nodes = gather(vm, template)?;
     nodes.remove(0);
     let controls = controls(vm, template)?;
@@ -424,78 +674,80 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         node_fields(vm, n)?;
         let path = class_path(vm, class_of(vm, n)?);
         if AIM_OFFSET_CLASSES.contains(&path.as_str()) {
-            // The aim-offset fix-up's fields (lane IMPL-ANIM-NODE-INIT), and, when it will run (the copy's outer, the
-            // component, differs from the source's), the note's checked cast of the source to AnimNodeAimOffset
-            // (review r1 of #575, item 5).
             read(vm, n, "TemplateNode")?;
             elements(&read(vm, n, "Profiles")?, "Profiles")?;
             if vm.space.heap.get(n)?.outer != Some(component) && !is_a(vm, class_of(vm, n)?, "Engine.AnimNodeAimOffset") {
                 return Err(script(format!("{path} is not an Engine.AnimNodeAimOffset (the fix-up's checked cast)")));
             }
-            continue;
-        }
-        if !CHECKED.contains(&path.as_str()) {
-            return Err(not_read(fix_up(&path)));
         }
     }
     for &c in &controls {
         read(vm, c, "NextControl")?;
     }
-    for m in elements(&read(vm, template, "RootMorphNodes")?, "RootMorphNodes")? {
-        if let Some(m) = object_of(&m) {
-            unloaded(vm, m)?;
-            let path = class_path(vm, class_of(vm, m)?);
-            return Err(not_read(fix_up(&path)));
+    // Section 2 (`RootMorphNodes`): gather and validate all 7 MorphNodeBase classes.
+    let morph_nodes = gather_morph_nodes(vm, template)?;
+    let rebuild = truth(&read(vm, template, "bRebuildAnimTickArray")?);
+    let build_parents = rebuild || !truth(&read(vm, template, "bParentNodeArrayBuilt")?);
+    let initialise = parent.is_none() && !truth(&read(vm, component, "bAnimTreeInitialised")?);
+    if initialise {
+        for &m in &morph_nodes {
+            let mc = class_of(vm, m)?;
+            if has_prop(vm, m, "SkelComponent")? {
+                read(vm, m, "SkelComponent")?;
+            }
+            if is_a(vm, mc, MORPH_POSE) {
+                read(vm, m, "Target")?;
+                read(vm, m, "MorphName")?;
+            } else if is_a(vm, mc, MORPH_MULTI_POSE) {
+                elements(&read(vm, m, "Targets")?, "Targets")?;
+                elements(&read(vm, m, "MorphNames")?, "MorphNames")?;
+            }
         }
     }
-    // Rule 2a, rule 2b, and the initialisation's gate.
-    if elements(&read(vm, template, "Children")?, "Children")?.len() > 1 {
-        return Err(not_read(ROOT_CHILDREN));
-    }
-    if truth(&read(vm, template, "bRebuildAnimTickArray")?) {
-        return Err(not_read(REBUILD));
-    }
-    if !truth(&read(vm, template, "bParentNodeArrayBuilt")?) {
-        return Err(not_read(PARENTS));
-    }
-    // The initialisation (no parent animation component, and the flag clear): the tag collision, then its unread
-    // steps in order.
-    let initialise = parent.is_none() && !truth(&read(vm, component, "bAnimTreeInitialised")?);
     let mut order = Vec::new();
+    let mut external_in_order = DetSet::new();
     let mut steps = Vec::new();
     let mut builds = Vec::new();
     let mut arrays = crate::world::control_arrays::Arrays::default();
     let mut event = None;
     if initialise {
         let next = int(&read(vm, component, "TickTag")?).wrapping_add(1);
-        for &n in &nodes {
-            if int(&read(vm, n, "NodeTickTag")?) == next {
-                return Err(not_read(TAG_COLLISION));
-            }
-        }
-        // The per-node initialisation (lane IMPL-ANIM-NODE-INIT): the tick list by the writes' own parent rule, then the
-        // planned steps and their checks (review r1 of #575, item 1).
         let tree: DetSet<ObjRef> = std::iter::once(template).chain(nodes.iter().copied()).collect();
-        let planned_order = tick_order(vm, template, &tree, next)?;
-        // H's owner test asks the owner the instance will have (review r1 of #667, item 1): for an attach, the actor.
+        let (planned_order, ext) = planned_tick_order(vm, template, &tree, next, rebuild, build_parents)?;
         let h_owner = match owner {
             EventOwner::Component => object_of(&read(vm, component, "Owner")?),
             EventOwner::Given(o) => o,
         };
-        let (planned_steps, planned_builds) =
+        let (raw_steps, raw_builds) =
             crate::world::anim_node_init::plan(vm, component, &planned_order, h_owner)?;
+        let (planned_steps, planned_builds) = if rebuild {
+            strip_rebuilt_slot_children(raw_steps, raw_builds)
+        } else {
+            (raw_steps, raw_builds)
+        };
         order = planned_order;
+        external_in_order = ext;
         steps = planned_steps;
         builds = planned_builds;
-        // The init tag, the per-node arrays and step 5, the component pass and the per-bone control arrays (lane
-        // IMPL-COPY-COMPONENT-PASS, NATIVE_COPY_COMPONENT_PASS.md): planned on the template, the copies keeping their
-        // templates' values.
         let tick_tag = int(&read(vm, component, "TickTag")?);
         arrays = crate::world::control_arrays::plan(vm, component, template, tick_tag, order.len())?;
-        // The owner's event (#551 rule 4; NATIVE_TREE_INIT_OWNER_EVENT.md section 3).
         event = owner_event(vm, component, template, &order, &controls, owner)?;
     }
-    Ok(Plan { template, nodes, controls, initialise, steps, order, builds, arrays, event })
+    Ok(Plan {
+        template,
+        nodes,
+        controls,
+        morph_nodes,
+        rebuild,
+        build_parents,
+        initialise,
+        steps,
+        order,
+        external_in_order,
+        builds,
+        arrays,
+        event,
+    })
 }
 
 fn event_not_read(what: impl Into<String>) -> VmError {
@@ -507,15 +759,44 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmErro
     let class = class_of(vm, o)?;
     let declared = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
     match declared {
-        Some(ow_object::layout::PropKind::Object { .. }) => Ok(object_of(&read(vm, o, name)?)),
+        Some(PropKind::Object { .. }) => Ok(object_of(&read(vm, o, name)?)),
         other => Err(script(format!("{} declares {name} as {other:?}, not an object reference", class_path(vm, class)))),
     }
 }
 
-/// The owner event's preflight (NATIVE_TREE_INIT_OWNER_EVENT.md section 3, rules 1 to 8), write-free and load-free:
-/// the owner and the event to send, `None` when nothing is sent. `order` is the planned tick list and `controls` the
-/// planned control order, on template objects: the copies keep each one's class and name (#543 rule 3), so a find on
-/// the copy answers the copy of what it answers here.
+/// Resolves `owner`'s `PostInitAnimTree` method read-only, supporting owners currently in a state (§7.1).
+fn resolve_post_init_event(vm: &Vm, owner: ObjRef, class: ClassId, state: Option<NameId>) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if state.is_some_and(|s| s != NameId::NONE) {
+        if let Some(found) = ow_vm::states::find_loaded_event(vm, owner, EVENT)? {
+            return Ok(found);
+        }
+    }
+    match vm.find_loaded_method(class, EVENT, state.filter(|&s| s != NameId::NONE)) {
+        Some(found) => Ok(found),
+        None => Err(event_not_read(EVENT_NOT_LOADED)),
+    }
+}
+
+/// Preflights `Pawn.CacheAnimNodes` when `instance && mesh == Some(component)` (§7.3).
+fn check_pawn_own_mesh(vm: &Vm, owner: ObjRef) -> Result<(), VmError> {
+    let pkg = crate::world::tree_lookup::PACKAGE;
+    if !vm.is_bound_in(pkg, CACHE_ANIM_NODES) {
+        return Err(NotYet::not_ported(CACHE_ANIM_NODES_UNBOUND, RECORD_GAPS).into());
+    }
+    elements(&read(vm, owner, "SlotNodes")?, "SlotNodes")?;
+    let slot_defined = vm
+        .space
+        .classes
+        .by_path(SLOT)
+        .is_some_and(|c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()));
+    if !slot_defined {
+        return Err(event_not_read(cast_undefined(SLOT)));
+    }
+    Ok(())
+}
+
+/// The owner event's preflight (NATIVE_TREE_INIT_OWNER_EVENT.md section 3 + NATIVE_ANIM_TREE_COPY_GAPS.md section 7),
+/// write-free and load-free.
 fn owner_event(
     vm: &Vm,
     component: ObjRef,
@@ -535,19 +816,12 @@ fn owner_event(
     };
     // 2. Resident.
     unloaded(vm, owner)?;
-    // 3. The owner's state: only an owner in no state is looked up.
+    // 3 & 4. Resolve PostInitAnimTree read-only (including owners in a state, §7.1).
     let (class, state) = {
         let o = vm.space.heap.get(owner)?;
         (o.class, o.state)
     };
-    if state.is_some_and(|s| s != ow_object::ids::NameId::NONE) {
-        return Err(event_not_read(IN_STATE));
-    }
-    // 4. The event, found without loading, compared by path.
-    let Some(found) = vm.find_loaded_method(class, EVENT, None) else {
-        return Err(event_not_read(EVENT_NOT_LOADED));
-    };
-    let Some(f) = found else {
+    let Some(f) = resolve_post_init_event(vm, owner, class, state)? else {
         return Ok(None);
     };
     let path = vm.function(f).map(|d| d.path.as_str().to_string()).unwrap_or_default();
@@ -559,12 +833,60 @@ fn owner_event(
     if *read_path == ACTOR_EVENT {
         return Ok(Some((owner, f)));
     }
-    // 6. Pawn's branch: on its own Mesh it would run ClearAnimNodes and the native CacheAnimNodes.
+    // 5b. SkeletalMeshActorMAT.PostInitAnimTree (§7.2): validates fields and AllAnimNodes iterator binding.
+    if *read_path == MAT_EVENT {
+        object_field(vm, owner, "SkeletalMeshComponent")?;
+        elements(&read(vm, owner, "SlotNodes")?, "SlotNodes")?;
+        let iter_bound = vm
+            .space
+            .classes
+            .by_path(SKELETAL)
+            .and_then(|c| vm.find_loaded_method(c, "AllAnimNodes", None))
+            .flatten()
+            .is_some_and(|iter_f| vm.iterator_for(iter_f).is_some());
+        if !iter_bound {
+            return Err(NotYet::not_ported(ALL_ANIM_NODES_UNBOUND, RECORD_GAPS).into());
+        }
+        return Ok(Some((owner, f)));
+    }
+    // 6. Pawn's branch (shared by Pawn, WillowPlayerPawn, and SVehicle): on its own Mesh, runs ClearAnimNodes + CacheAnimNodes (§7.3).
     let mesh = object_field(vm, owner, "Mesh")?;
     if instance && mesh == Some(component) {
-        return Err(event_not_read(OWN_MESH));
+        check_pawn_own_mesh(vm, owner)?;
     }
     if *read_path == PAWN_EVENT {
+        return Ok(Some((owner, f)));
+    }
+    // 6b. SVehicle.PostInitAnimTree (§7.2): when on own Mesh, validates Wheels, FindSkelControl, and SkelControlWheel.
+    if *read_path == SVEHICLE_EVENT {
+        if instance && mesh == Some(component) {
+            use crate::world::tree_lookup::{FIND_SKEL_CONTROL, PACKAGE};
+            if !vm.is_bound_in(PACKAGE, FIND_SKEL_CONTROL) {
+                return Err(NotYet::not_ported(SKEL_CONTROL_UNBOUND, EVENT_RECORD).into());
+            }
+            if !crate::world::tree_lookup::bound_to_ours(vm, FIND_SKEL_CONTROL)? {
+                return Err(NotYet::not_ported(SKEL_CONTROL_OTHER, EVENT_RECORD).into());
+            }
+            let wheel_ctrl_cls = vm
+                .space
+                .classes
+                .by_path(SKEL_CONTROL_WHEEL)
+                .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
+                .ok_or_else(|| event_not_read(cast_undefined(SKEL_CONTROL_WHEEL)))?;
+            let tree_is_tree = is_a(vm, class_of(vm, template)?, TREE);
+            for w_val in elements(&read(vm, owner, "Wheels")?, "Wheels")? {
+                let Some(w) = object_of(&w_val) else { continue };
+                unloaded(vm, w)?;
+                let cname = name_of(vm, w, "SkelControlName")?;
+                object_field(vm, w, "WheelControl")?;
+                if tree_is_tree
+                    && cname != NameId::NONE
+                    && let Some(found) = first_named(vm, controls, "ControlName", Some(cname))?
+                {
+                    vm.is_child_checked(class_of(vm, found)?, wheel_ctrl_cls)?;
+                }
+            }
+        }
         return Ok(Some((owner, f)));
     }
     // 7. WillowPlayerPawn's lookups.
@@ -576,13 +898,11 @@ fn owner_event(
         unloaded(vm, body)?;
         let class = class_of(vm, body)?;
         let declared = vm.space.prop(class, "AimOffsetNodeName").and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
-        if !matches!(declared, Some(ow_object::layout::PropKind::Name)) {
+        if !matches!(declared, Some(PropKind::Name)) {
             return Err(script(format!("{} declares AimOffsetNodeName as {declared:?}, not a name", class_path(vm, class))));
         }
         aim_name = Some(name_of(vm, body, "AimOffsetNodeName")?);
     }
-    // Engine's two natives by their package-qualified identity (review r1 of #631, item 4): a same-key binding in
-    // another package does not bind them.
     use crate::world::tree_lookup::{FIND_ANIM_NODE, FIND_SKEL_CONTROL, PACKAGE};
     if !vm.is_bound_in(PACKAGE, FIND_ANIM_NODE) {
         return Err(NotYet::not_ported(ANIM_NODE_UNBOUND, EVENT_RECORD).into());
@@ -590,15 +910,12 @@ fn owner_event(
     if !vm.is_bound_in(PACKAGE, FIND_SKEL_CONTROL) {
         return Err(NotYet::not_ported(SKEL_CONTROL_UNBOUND, EVENT_RECORD).into());
     }
-    // The answers below are predicted from this module's own scan, which holds only for the port's two read-only
-    // lookups; a binding kept from before is not predicted (review r2 of #631, item 1).
     if !crate::world::tree_lookup::bound_to_ours(vm, FIND_ANIM_NODE)? {
         return Err(NotYet::not_ported(ANIM_NODE_OTHER, EVENT_RECORD).into());
     }
     if !crate::world::tree_lookup::bound_to_ours(vm, FIND_SKEL_CONTROL)? {
         return Err(NotYet::not_ported(SKEL_CONTROL_OTHER, EVENT_RECORD).into());
     }
-    // The cast classes, read only: a defined layout, else the cast would define one.
     let casts = CAST_CLASSES
         .iter()
         .map(|path| {
@@ -609,13 +926,10 @@ fn owner_event(
                 .ok_or_else(|| event_not_read(cast_undefined(path)))
         })
         .collect::<Result<Vec<_>, VmError>>()?;
-    // Each find the script makes (a cache only while it is None), planned on the template, and its cast's answer. A
-    // literal not interned yet can match nothing (the run interns it, and no field holds it), but the run's search
-    // still reads every node or control it walks, so the walk is checked all the same (review r1 of #631, item 5).
     let arm_name = vm.space.names.find("ArmBoneBlend");
     let grip_name = vm.space.names.find("LeftHandGrip");
     let tree_is_tree = is_a(vm, class_of(vm, template)?, TREE);
-    let mut finds: Vec<(Option<ObjRef>, ow_object::ids::ClassId)> = Vec::new();
+    let mut finds: Vec<(Option<ObjRef>, ClassId)> = Vec::new();
     if arm.is_none() {
         finds.push((first_named(vm, order, "NodeName", arm_name)?, casts[0]));
     }
@@ -632,26 +946,19 @@ fn owner_event(
             vm.is_child_checked(class_of(vm, t)?, want)?;
         }
     }
-    // 8. No random number on these paths.
     Ok(Some((owner, f)))
 }
 
 /// The name `prop` of `o`, else a `VmError::Script`.
-fn name_of(vm: &Vm, o: ObjRef, prop: &str) -> Result<ow_object::ids::NameId, VmError> {
+fn name_of(vm: &Vm, o: ObjRef, prop: &str) -> Result<NameId, VmError> {
     match read(vm, o, prop)? {
         Value::Name(n) => Ok(n),
         other => Err(script(format!("{}'s {prop} holds {}, not a name", class_path(vm, class_of(vm, o)?), other.kind_name()))),
     }
 }
 
-/// The first of `objects` whose `prop` is `name` (a whole name), as the lookups answer. `None` (a literal not
-/// interned) matches nothing, and every object's `prop` is still read, as the run's search reads it.
-fn first_named(
-    vm: &Vm,
-    objects: &[ObjRef],
-    prop: &str,
-    name: Option<ow_object::ids::NameId>,
-) -> Result<Option<ObjRef>, VmError> {
+/// The first of `objects` whose `prop` is `name` (a whole name), as the lookups answer.
+fn first_named(vm: &Vm, objects: &[ObjRef], prop: &str, name: Option<NameId>) -> Result<Option<ObjRef>, VmError> {
     for &o in objects {
         if Some(name_of(vm, o, prop)?) == name {
             return Ok(Some(o));
@@ -660,7 +967,7 @@ fn first_named(
     Ok(None)
 }
 
-/// A copy of `t` with outer `outer`: its class and name, and its values (the port's archetype, module documentation).
+/// A copy of `t` with outer `outer`: its class and name, and its values.
 fn duplicate(vm: &mut Vm, t: ObjRef, outer: ObjRef) -> Result<ObjRef, VmError> {
     let (class, name, slots) = {
         let o = vm.space.heap.get(t)?;
@@ -731,21 +1038,20 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
             map_children(vm, c, &map, false)?;
         }
     }
-    // 3. The root's first child.
+    // 3. The root's first child only (`NATIVE_ANIM_TREE_COPY_GAPS.md` §3).
     map_children(vm, root, &map, true)?;
-    // 4. Each node's ParentNodes from its template node's (the per-class fix-ups of these classes do nothing).
+    // 4. Each node's ParentNodes from its template node's, plus AimOffset fix-up (3 classes).
     for &(n, c) in &made {
         let parents = read(vm, n, "ParentNodes")?;
         map_array(vm, c, "ParentNodes", &map, parents)?;
-        // The aim-offset fix-up (NATIVE_ANIM_NODE_INIT.md section 1): when the outers differ, the copy's
-        // TemplateNode is its source node and its own Profiles are emptied.
         let path = class_path(vm, class_of(vm, c)?);
         if AIM_OFFSET_CLASSES.contains(&path.as_str()) && vm.space.heap.get(c)?.outer != vm.space.heap.get(n)?.outer {
             write(vm, c, "TemplateNode", Value::Object(Some(n)))?;
             write(vm, c, "Profiles", Value::array(Vec::new()))?;
         }
     }
-    // 5. The tree's fix-up: the groups' run-time state, and the cached tick list unless a rebuild is asked for.
+    // 5. The tree's fix-up (§1 item 3): AnimGroups cleared, AnimTickArray mapped (or emptied when rebuilding),
+    // bParentNodeArrayBuilt and bRebuildAnimTickArray copied.
     let mut groups = read(vm, root, "AnimGroups")?;
     if let Some(items) = groups.array_mut() {
         let mut list = std::mem::take(items);
@@ -758,11 +1064,14 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
         *groups.array_mut().expect("checked") = list;
     }
     write(vm, root, "AnimGroups", groups)?;
-    if !truth(&read(vm, root, "bRebuildAnimTickArray")?) {
+    if truth(&read(vm, root, "bRebuildAnimTickArray")?) {
+        write(vm, root, "AnimTickArray", Value::array(Vec::new()))?;
+    } else {
         let cached = read(vm, t, "AnimTickArray")?;
         map_array(vm, root, "AnimTickArray", &map, cached)?;
     }
-    // 6. The flag.
+    let built = read(vm, t, "bParentNodeArrayBuilt")?;
+    write(vm, root, "bParentNodeArrayBuilt", built)?;
     let flag = read(vm, t, "bRebuildAnimTickArray")?;
     write(vm, root, "bRebuildAnimTickArray", flag)?;
     // The controls (section 1.4), their chain, and the list heads.
@@ -787,54 +1096,151 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
         *lists.array_mut().expect("checked") = list;
     }
     write(vm, root, "SkelControlLists", lists)?;
-    // The controls' copies join the map, so the initialisation's step 5 writes them (lane IMPL-COPY-COMPONENT-PASS).
+    // Section 2 (`CopyMorphNodes`): duplicate gathered morph nodes, remap NodeConns[*].ChildNodes and RootMorphNodes.
+    let mut mmap = DetMap::new();
+    let mut mmade = Vec::with_capacity(plan.morph_nodes.len());
+    for &m in &plan.morph_nodes {
+        let c = duplicate(vm, m, component)?;
+        mmap.insert(m, c);
+        mmade.push(c);
+    }
+    for &mc in &mmade {
+        if is_a(vm, class_of(vm, mc)?, MORPH_WEIGHT_BASE) {
+            let mut conns = elements(&read(vm, mc, "NodeConns")?, "NodeConns")?;
+            for conn in &mut conns {
+                let mut kids = elements(&field(vm, conn, "ChildNodes", "MorphNodeConn")?, "ChildNodes")?;
+                for ch in &mut kids {
+                    *ch = mapped(&mmap, ch);
+                }
+                set_field(vm, conn, "ChildNodes", Value::array(kids), "MorphNodeConn")?;
+            }
+            write(vm, mc, "NodeConns", Value::array(conns))?;
+        }
+    }
+    if !plan.morph_nodes.is_empty() {
+        let roots = read(vm, root, "RootMorphNodes")?;
+        map_array(vm, root, "RootMorphNodes", &mmap, roots)?;
+    }
     for (t, c) in cmap {
         map.insert(t, c);
     }
-    // The world's record of this copy, for the lookups' membership check (review r2 of #631, item 3).
+    for (t, c) in mmap {
+        map.insert(t, c);
+    }
     crate::world::tree_lookup::record_copy(vm, root, map.values().copied())?;
     Ok((root, map))
 }
 
-/// The tick order of tree `root` by the same rule as [`build_tick_list`], read only (the preflight's order). A node of
-/// `tree` counts as listed once this walk lists it (its copy's tag is `next_tag` only then: the tag collision check
-/// rules out an earlier match); a parent outside `tree` is not copied, so the writes read its own tag, and it counts as
-/// listed exactly when that tag is `next_tag` (review r1 of #575, item 1).
-pub(crate) fn tick_order(vm: &Vm, root: ObjRef, tree: &DetSet<ObjRef>, next_tag: i32) -> Result<Vec<ObjRef>, VmError> {
-    let mut list = vec![root];
-    let mut listed = DetSet::new();
-    listed.insert(root);
-    let mut stack: Vec<std::vec::IntoIter<ObjRef>> = vec![children(vm, root)?.into_iter()];
-    while let Some(top) = stack.last_mut() {
-        let Some(c) = top.next() else {
-            stack.pop();
-            continue;
-        };
-        if listed.contains(&c) {
+/// `SkeletalMeshComponent::FindMorphTarget(MorphTargetName)` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2): returns `None` when
+/// `name == NameId::NONE` or `MorphSets` is empty/unmatched; otherwise matches by `MorphTarget` object name.
+fn find_morph_target(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
+    if name == NameId::NONE || !has_prop(vm, component, "MorphSets")? {
+        return Ok(None);
+    }
+    let want = vm.space.names.text(name);
+    for mset_val in elements(&read(vm, component, "MorphSets")?, "MorphSets")? {
+        let Some(mset) = object_of(&mset_val) else { continue };
+        unloaded(vm, mset)?;
+        if !has_prop(vm, mset, "Targets")? {
             continue;
         }
-        let mut ready = true;
-        for p in elements(&read(vm, c, "ParentNodes")?, "ParentNodes")? {
-            let Some(p) = object_of(&p) else { continue };
-            let in_list = if tree.contains(&p) { listed.contains(&p) } else { int(&read(vm, p, "NodeTickTag")?) == next_tag };
-            if !in_list {
-                ready = false;
+        for mt_val in elements(&read(vm, mset, "Targets")?, "Targets")? {
+            let Some(mt) = object_of(&mt_val) else { continue };
+            unloaded(vm, mt)?;
+            let mt_name = vm.space.heap.get(mt)?.name;
+            if mt_name == name || vm.space.names.text(mt_name).eq_ignore_ascii_case(&want) {
+                return Ok(Some(mt));
             }
         }
-        if !ready {
-            continue;
-        }
-        listed.insert(c);
-        list.push(c);
-        stack.push(children(vm, c)?.into_iter());
     }
-    Ok(list)
+    Ok(None)
 }
 
-/// The tick list of the tree `root` (section 2, step 3), with `tag` the component's new counter: the root first, then
-/// depth first from the root, each child that is set and not yet tagged gets the component; it is appended only when
-/// every node in its `ParentNodes` already carries the tag, and then its own children are visited. Writes each node's
-/// `SkelComponent`, `TickArrayIndex` and `NodeTickTag` as it goes.
+/// `AnimTree::InitMorphNodes(SkelComp)` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2 item 3).
+fn init_morph_nodes(
+    vm: &mut Vm,
+    component: ObjRef,
+    plan: &Plan,
+    map: &DetMap<ObjRef, ObjRef>,
+) -> Result<(), VmError> {
+    for &t_m in &plan.morph_nodes {
+        let m = map.get(&t_m).copied().unwrap_or(t_m);
+        if has_prop(vm, m, "SkelComponent")? {
+            write(vm, m, "SkelComponent", Value::Object(Some(component)))?;
+        }
+        let mc = class_of(vm, m)?;
+        if is_a(vm, mc, MORPH_POSE) {
+            write(vm, m, "Target", Value::Object(None))?;
+            if let Value::Name(mn) = read(vm, m, "MorphName")?
+                && mn != NameId::NONE
+            {
+                let found = find_morph_target(vm, component, mn)?;
+                write(vm, m, "Target", Value::Object(found))?;
+            }
+        } else if is_a(vm, mc, MORPH_MULTI_POSE) {
+            let names = elements(&read(vm, m, "MorphNames")?, "MorphNames")?;
+            if !names.is_empty() {
+                let mut targets = Vec::with_capacity(names.len());
+                for nv in names {
+                    let found = match nv {
+                        Value::Name(mn) if mn != NameId::NONE => find_morph_target(vm, component, mn)?,
+                        _ => None,
+                    };
+                    targets.push(Value::Object(found));
+                }
+                write(vm, m, "Targets", Value::array(targets))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `AnimNode::BuildParentNodesArray()` on runtime tree `root` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5).
+fn build_parent_nodes_array(vm: &mut Vm, root: ObjRef) -> Result<(), VmError> {
+    let mut seen: DetSet<ObjRef> = DetSet::new();
+    fn visit(vm: &mut Vm, cur: ObjRef, seen: &mut DetSet<ObjRef>) -> Result<(), VmError> {
+        if !seen.insert(cur) {
+            return Ok(());
+        }
+        write(vm, cur, "ParentNodes", Value::array(Vec::new()))?;
+        if is_a(vm, class_of(vm, cur)?, BLEND) {
+            for child in children(vm, cur)? {
+                if !seen.contains(&child) {
+                    visit(vm, child, seen)?;
+                }
+                let mut parents = elements(&read(vm, child, "ParentNodes")?, "ParentNodes")?;
+                let cur_val = Value::Object(Some(cur));
+                if !parents.contains(&cur_val) {
+                    parents.push(cur_val);
+                    write(vm, child, "ParentNodes", Value::array(parents))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    visit(vm, root, &mut seen)?;
+    write(vm, root, "bParentNodeArrayBuilt", Value::Bool(true))
+}
+
+/// `REBUILD` step (`NATIVE_ANIM_TREE_COPY_GAPS.md` §4): gathers nodes from `root`, clears `Children[1..].Anim := None`
+/// on every `Engine.AnimNodeSlot` (or subclass), and clears `root.bRebuildAnimTickArray := false`.
+fn run_rebuild(vm: &mut Vm, root: ObjRef) -> Result<(), VmError> {
+    let gathered = gather(vm, root)?;
+    for n in gathered {
+        if is_a(vm, class_of(vm, n)?, SLOT) {
+            let mut ch = elements(&read(vm, n, "Children")?, "Children")?;
+            if ch.len() > 1 {
+                for slot in ch.iter_mut().skip(1) {
+                    set_field(vm, slot, "Anim", Value::Object(None), "AnimBlendChild")?;
+                }
+                write(vm, n, "Children", Value::array(ch))?;
+            }
+        }
+    }
+    write(vm, root, "bRebuildAnimTickArray", Value::Bool(false))
+}
+
+/// The tick list of the tree `root` (section 2, step 3), with `tag` the component's new counter.
 pub fn build_tick_list(vm: &mut Vm, component: ObjRef, root: ObjRef, tag: i32) -> Result<Vec<ObjRef>, VmError> {
     let mut list = vec![root];
     write(vm, root, "TickArrayIndex", Value::Int(0))?;
@@ -878,6 +1284,14 @@ fn initialise(
     plan: &Plan,
     map: &DetMap<ObjRef, ObjRef>,
 ) -> Result<(), VmError> {
+    // Step 1 (`REBUILD`, §4) and Step 2 (`PARENTS`, §5).
+    if plan.rebuild {
+        run_rebuild(vm, root)?;
+    }
+    if plan.build_parents {
+        build_parent_nodes_array(vm, root)?;
+    }
+    // Step 3 (tick list, §6).
     let tag = int(&read(vm, component, "TickTag")?).wrapping_add(1);
     write(vm, component, "TickTag", Value::Int(tag))?;
     write(vm, component, "AnimTickArray", Value::array(Vec::new()))?;
@@ -885,15 +1299,20 @@ fn initialise(
     let values: Vec<Value> = list.iter().map(|o| Value::Object(Some(*o))).collect();
     write(vm, root, "AnimTickArray", Value::array(values.clone()))?;
     write(vm, component, "AnimTickArray", Value::array(values))?;
-    // The built list is the planned one (the same rule; review r1 of #575, item 1).
-    let copy_of = |t: &ObjRef| map.get(t).copied().unwrap_or(*t);
+    let copy_of = |t: &ObjRef| {
+        if plan.external_in_order.contains(t) {
+            *t
+        } else {
+            map.get(t).copied().unwrap_or(*t)
+        }
+    };
     let planned: Vec<ObjRef> = plan.order.iter().map(copy_of).collect();
     if planned != list {
         return Err(script("the built tick list differs from the planned one".into()));
     }
-    // The init tag and the two per-node arrays, before the per-node loop (lane IMPL-COPY-COMPONENT-PASS).
+    // The init tag and the two per-node arrays, before the per-node loop.
     crate::world::control_arrays::write_init(vm, component, &plan.arrays)?;
-    // Step 4, the planned steps replayed in order, iteratively (lane IMPL-ANIM-NODE-INIT).
+    // Step 4, the planned steps replayed in order, iteratively.
     use crate::world::anim_node_init::{Step, write_head, write_tail};
     for step in &plan.steps {
         match *step {
@@ -907,24 +1326,23 @@ fn initialise(
             Step::Tail(t) => write_tail(vm, component, copy_of(&t))?,
         }
     }
-    // Step 5 (lane IMPL-COPY-COMPONENT-PASS): the component pass writes nothing for its empty list; the control arrays.
-    crate::world::control_arrays::write_arrays(vm, component, &plan.arrays, |t| copy_of(&t))?;
-    // Step 6, the owner's event, as planned: an ordinary event call, the owner the receiver, the component the
-    // argument (NATIVE_TREE_INIT_OWNER_EVENT.md section 1). Its script writes on the owner only.
+    // Step 4.5 (`InitMorphNodes`, §2 item 3): after InitAnim and before per-bone control arrays.
+    init_morph_nodes(vm, component, plan, map)?;
+    // Step 5: the component pass and per-bone control arrays.
+    crate::world::control_arrays::write_arrays(vm, component, &plan.arrays, |t| map.get(&t).copied().unwrap_or(t))?;
+    // Step 6: the owner's event, as planned.
     if let Some((owner, f)) = plan.event {
         vm.call(f, Some(owner), vec![Value::Object(Some(component))])?;
     }
     write(vm, component, "bAnimTreeInitialised", Value::Bool(true))
 }
 
-/// Copies `template` onto `component`, sets the component's `Animations` and initialises the tree (module
-/// documentation); the new tree. The preflight first, then the writes under #518's counters.
+/// Copies `template` onto `component`, sets the component's `Animations` and initialises the tree.
 pub fn instance(vm: &mut Vm, component: ObjRef, template: ObjRef) -> Result<ObjRef, VmError> {
     instance_with_map(vm, component, template).map(|(root, _)| root)
 }
 
-/// [`instance`] with the copy's map from each template object (the root, its nodes and its controls) to its copy, for
-/// a caller that planned on the template (the body composition's lookups, lane FIX-BODY-COMPOSITION-LOOKUP-STALE).
+/// [`instance`] with the copy's map from each template object to its copy.
 pub fn instance_with_map(
     vm: &mut Vm,
     component: ObjRef,

@@ -1549,9 +1549,9 @@ fn a_tree_with_no_planned_copy_is_the_refusal() {
 }
 
 /// Review r1 of #561, item 8: with the attach's tree-copy check on (lane IMPL-COPY-ANIM-TREE), a tree the copy refuses
-/// stops at the copy's own check, before the lookups, and nothing is written. Since review r1 of #618 the fixture
-/// declares the copy's fields, so the refusal is the copy's first unread step (its parent node array not built), not a
-/// missing field.
+/// stops at the copy's own check, before the lookups, and nothing is written. Since `PARENTS` is now implemented
+/// (`NATIVE_ANIM_TREE_COPY_GAPS.md`), a non-empty `MorphSets` triggers the copy preflight's `MORPH_SETS` refusal before
+/// the lookups.
 #[test]
 fn with_the_copy_check_on_the_copy_refuses_before_the_lookups() {
     let mut e = env();
@@ -1560,10 +1560,12 @@ fn with_the_copy_check_on_the_copy_refuses_before_the_lookups() {
     let arm = t.node(&mut e, "AnimNode", "ArmBoneBlend", 1);
     t.children(&mut e, t.root, &[arm]);
     let skel = skel_with(&mut e, Some(t.root));
+    let morph_set = e.vm.space.alloc(e.vm.space.classes.by_path("Core.Object").unwrap(), "ToyMorphSet", None, Origin::Runtime).unwrap();
+    put(&mut e.vm, skel, "MorphSets", Value::array(vec![Value::Object(Some(morph_set))]));
     let p = mesh_pawn(&mut e, skel);
     let before = Counters::read(&e.vm);
     match run(&mut e, p).unwrap_err() {
-        VmError::NotYet(n) => assert_eq!(&*n.what, crate::world::anim_tree_copy::PARENTS, "{n}"),
+        VmError::NotYet(n) => assert_eq!(&*n.what, crate::world::control_arrays::MORPH_SETS, "{n}"),
         other => panic!("expected the copy's refusal, got {other:?}"),
     }
     assert_eq!(Counters::read(&e.vm), before, "write-free");

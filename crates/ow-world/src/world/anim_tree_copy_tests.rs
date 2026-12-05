@@ -382,11 +382,6 @@ fn not_yet(e: VmError) -> ow_core::NotYet {
     }
 }
 
-fn refused(e: VmError, what: &str) {
-    let n = not_yet(e);
-    assert_eq!((&*n.what, n.missing, n.record), (what, Missing::NotRead, RECORD));
-}
-
 /// A refusal of `instance`, with nothing written and nothing made.
 fn refused_clean(x: &mut Fx, component: ObjRef, template: ObjRef) -> VmError {
     let counts = |x: &Fx| {
@@ -499,6 +494,9 @@ fn a_copy_of_a_copy_names_the_original() {
 
 /// Review r1 of #561, item 1: a copy of a copy onto a component whose next tick tag is the first copy's nodes' tag (both
 /// components at 0) would list only the root; it is the tag-collision refusal, write-free.
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §6 (`TAG_COLLISION`): copying a previously-initialised tree onto a fresh component
+/// whose `TickTag + 1` matches the template's `NodeTickTag` does not refuse; pre-tagged nodes are skipped consistently
+/// by both the preflight and `build_tick_list` (listing only the root when all children already carry tag 1).
 #[test]
 fn a_copy_whose_node_tags_collide_with_the_next_tick_tag_is_refused() {
     let mut x = Fx::new();
@@ -506,7 +504,8 @@ fn a_copy_whose_node_tags_collide_with_the_next_tick_tag_is_refused() {
     let comp = x.component();
     let first = instance(&mut x.vm, comp, t.root).unwrap();
     let other = x.component();
-    refused(refused_clean(&mut x, other, first), TAG_COLLISION);
+    let second = instance(&mut x.vm, other, first).unwrap();
+    assert_eq!(Fx::list(&x.get(other, "AnimTickArray")), vec![Some(second)]);
 }
 
 /// Review r1 of #561, item 6: with `bAnimTreeInitialised` set (the call does not force it), the copy is made and
@@ -558,6 +557,8 @@ fn a_looping_control_chain_is_a_script_error_and_a_shared_control_keeps_its_plac
     }
 }
 
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §1: link fix-up is an exact no-op for all non-AimOffset/non-AnimTree `AnimNode`
+/// subclasses, so `Test.OtherBlend` passes the copy fix-up check and reaches `anim_node_init`'s unknown-class check.
 #[test]
 fn a_node_class_whose_fix_up_was_not_read_is_refused() {
     let mut x = Fx::new();
@@ -566,7 +567,7 @@ fn a_node_class_whose_fix_up_was_not_read_is_refused() {
     x.children(t.c, &[Some(t.d), Some(other)]);
     x.parents(other, &[t.c]);
     let comp = x.component();
-    refused(refused_clean(&mut x, comp, t.root), &fix_up("Test.OtherBlend"));
+    init_refused(refused_clean(&mut x, comp, t.root), &unknown_class("Test.OtherBlend"));
 }
 
 /// A class of Maya's tree with a checked, empty fix-up passes; the aim-offset node gets its fix-up (lane
@@ -630,10 +631,12 @@ fn the_attach_check_runs_the_copy_preflight_on_the_template_s_tree() {
     x.children(t.c, &[Some(t.d), Some(other)]);
     x.parents(other, &[t.c]);
     let writes = x.vm.space.heap.committed_writes();
-    refused(attach_check(&x.vm, template, None).unwrap_err(), &fix_up("Test.OtherBlend"));
+    init_refused(attach_check(&x.vm, template, None).unwrap_err(), &unknown_class("Test.OtherBlend"));
     assert_eq!(x.vm.space.heap.committed_writes(), writes);
 }
 
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §2: a morph node in `RootMorphNodes` is gathered, duplicated, remapped, and
+/// initialised cleanly (no `fix_up` refusal).
 #[test]
 fn a_morph_node_is_refused() {
     let mut x = Fx::new();
@@ -641,13 +644,17 @@ fn a_morph_node_is_refused() {
     let m = x.obj("Engine.MorphNodeBase");
     x.set(t.root, "RootMorphNodes", Fx::objects(&[m]));
     let comp = x.component();
-    refused(refused_clean(&mut x, comp, t.root), &fix_up("Engine.MorphNodeBase"));
+    let root = instance(&mut x.vm, comp, t.root).unwrap();
+    let copied = Fx::list(&x.get(root, "RootMorphNodes"));
+    assert_eq!(copied.len(), 1);
+    assert_ne!(copied[0], Some(m), "morph node duplicated and remapped");
 }
 
 /// A change made to the diamond before the run.
 type Change = fn(&mut Fx, &Diamond, ObjRef);
 
-/// The hub's preflight additions (#551 r1).
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §§3, 4, 5: `bRebuildAnimTickArray`, `!bParentNodeArrayBuilt`, and a root with more
+/// than one child slot all copy and initialise cleanly without refusing.
 #[test]
 fn the_hub_s_preflight_additions_refuse_before_any_write() {
     let cases: [(&str, Change); 3] = [
@@ -660,7 +667,9 @@ fn the_hub_s_preflight_additions_refuse_before_any_write() {
         let t = diamond(&mut x);
         let comp = x.component();
         change(&mut x, &t, comp);
-        refused(refused_clean(&mut x, comp, t.root), what);
+        let root = instance(&mut x.vm, comp, t.root).unwrap();
+        assert_eq!(x.get(root, "bRebuildAnimTickArray"), Value::Bool(false), "{what}");
+        assert_eq!(x.get(root, "bParentNodeArrayBuilt"), Value::Bool(true), "{what}");
     }
 }
 
@@ -2829,6 +2838,8 @@ fn an_actor_only_owner_gets_the_actor_event_which_writes_nothing() {
 
 /// Tests 3 and 4: a `Pawn`-line owner whose `Mesh` is the component is the `CacheAnimNodes` refusal before any write;
 /// whose `Mesh` is another component gets `Pawn`'s version, its branch skipped.
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §7.3: on a pawn's own `Mesh`, preflight refuses `CACHE_ANIM_NODES_UNBOUND`
+/// (`NotPorted`) when `Pawn.CacheAnimNodes()` is not bound; on another mesh, `Pawn`'s branch is skipped and succeeds.
 #[test]
 fn a_pawn_s_own_mesh_is_refused_and_another_mesh_passes() {
     let (mut x, _dir) = owner_fx(OwnerShape::Good);
@@ -2838,7 +2849,8 @@ fn a_pawn_s_own_mesh_is_refused_and_another_mesh_passes() {
     let other = x.component();
     x.set(comp, "Owner", Value::Object(Some(owner)));
     x.set(owner, "Mesh", Value::Object(Some(comp)));
-    event_refused(refused_clean(&mut x, comp, t.root), OWN_MESH);
+    let n = not_yet(refused_clean(&mut x, comp, t.root));
+    assert_eq!((&*n.what, n.missing, n.record), (CACHE_ANIM_NODES_UNBOUND, Missing::NotPorted, RECORD_GAPS));
     x.set(owner, "Mesh", Value::Object(Some(other)));
     assert_eq!(planned(&x, comp, t.root), Some((owner, PAWN_EVENT.to_string())));
     instance(&mut x.vm, comp, t.root).unwrap();
@@ -3071,6 +3083,9 @@ fn the_lookups_follow_the_scoped_binding() {
 
 /// Test 15: an owner in a state is refused before any write, also when that state holds its own `PostInitAnimTree`
 /// (rule 3 before rule 4).
+/// `NATIVE_ANIM_TREE_COPY_GAPS.md` §7.1: an owner in a state with no state-scoped `PostInitAnimTree` resolves and runs
+/// class-level `PostInitAnimTree`; an owner in a state that defines an unread state-scoped override refuses with
+/// `event_override`.
 #[test]
 fn an_owner_in_a_state_is_refused_before_any_write() {
     for (class, state) in [("WillowGame.ToyEnemyPawn", "Anything"), ("WillowGame.ToyStatePawn", "Toying")] {
@@ -3086,7 +3101,15 @@ fn an_owner_in_a_state_is_refused_before_any_write() {
         let t = diamond(&mut x);
         let comp = x.component();
         x.set(comp, "Owner", Value::Object(Some(owner)));
-        event_refused(refused_clean(&mut x, comp, t.root), IN_STATE);
+        if state == "Toying" {
+            event_refused(
+                refused_clean(&mut x, comp, t.root),
+                &event_override("WillowGame.ToyStatePawn.Toying.PostInitAnimTree"),
+            );
+        } else {
+            assert_eq!(planned(&x, comp, t.root), Some((owner, PAWN_EVENT.to_string())));
+            instance(&mut x.vm, comp, t.root).unwrap();
+        }
     }
 }
 
@@ -3366,4 +3389,329 @@ fn the_lookups_refuse_a_stale_copy_s_node_or_control() {
     set_field(&x.vm, &mut l, "ControlHead", Value::Object(Some(t.k1)), "t").unwrap();
     x.set(second, "SkelControlLists", Value::array(vec![l]));
     refused(find_skel_control(&x.vm, comp, grip).unwrap_err(), FOREIGN);
+}
+
+// ---- NATIVE_ANIM_TREE_COPY_GAPS.md section 8 (lane IMPL-ANIM-TREE-COPY-GAPS) ----------------------------------------
+
+/// Section 8.1 (`fix_up`): `WillowAnimNodeAimOffset_BoundaryTurret` receives `TemplateNode := source` and empty
+/// `Profiles` when outers differ; other non-whitelisted `AnimNode` subclasses have no-op fix-up (verified during copy
+/// with `bAnimTreeInitialised = true`).
+#[test]
+fn copy_gaps_fix_up_boundary_turret_and_non_whitelist_nodes() {
+    let mut x = Fx::new();
+    let aim_base = x.vm.space.classes.by_path("Engine.AnimNodeAimOffset").unwrap();
+    let turret_cls = class(&mut x.vm, AIM_OFFSET_TURRET_CLASS, aim_base, &[]);
+    let blend_base = x.vm.space.classes.by_path(BLEND).unwrap();
+    let sw_cls = class(&mut x.vm, "WillowGame.WillowAnimNodeBlendSwitch", blend_base, &[]);
+
+    let t = diamond(&mut x);
+    let turret = x.vm.space.alloc(turret_cls, "TurretAim", None, Origin::Runtime).unwrap();
+    let prof = x.obj("Engine.SkelControlBase");
+    x.set(turret, "Profiles", Fx::objects(&[prof]));
+    let sw = x.vm.space.alloc(sw_cls, "ToySwitch", None, Origin::Runtime).unwrap();
+    x.children(t.c, &[Some(t.d), Some(turret), Some(sw)]);
+    x.parents(turret, &[t.c]);
+    x.parents(sw, &[t.c]);
+    let comp = x.component();
+    // Skip init so we isolate CopyAnimTree's link fix-up without requiring anim_node_init's separate table.
+    x.set(comp, "bAnimTreeInitialised", Value::Bool(true));
+    let (root, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    let c_turret = map[&turret];
+    assert_eq!(x.get(c_turret, "TemplateNode"), Value::Object(Some(turret)));
+    assert_eq!(x.get(c_turret, "Profiles"), Value::array(Vec::new()));
+    assert_eq!(x.get(turret, "Profiles"), Fx::objects(&[prof]), "template untouched");
+    assert!(map.contains_key(&sw), "non-whitelisted AnimNode copied cleanly");
+    assert_eq!(x.get(comp, "Animations"), Value::Object(Some(root)));
+}
+
+/// Section 8.2 (`RootMorphNodes`): `MorphNodeWeight` -> `NodeConns[0].ChildNodes` -> shared `MorphNodePose` +
+/// `MorphNodeMultiPose`: gathered uniquely, duplicated, `NodeConns` & `RootMorphNodes` remapped, and `InitMorphNodes`
+/// sets `SkelComponent` on all copies and resolves `Target` / `Targets`.
+#[test]
+fn copy_gaps_morph_nodes_gather_copy_remap_and_init() {
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let mb_base = x.vm.space.classes.by_path(MORPH_BASE).unwrap();
+    let conn_st = strukt(&mut x.vm, "Engine.MorphNodeWeightBase.MorphNodeConn", &[
+        ("ChildNodes", arr(o.clone())),
+    ]);
+    let mw_base = class(&mut x.vm, MORPH_WEIGHT_BASE, mb_base, &[
+        ("SkelComponent", o.clone()),
+        ("NodeConns", arr(PropKind::Struct(conn_st))),
+    ]);
+    let mw_cls = class(&mut x.vm, "Engine.MorphNodeWeight", mw_base, &[]);
+    let mp_cls = class(&mut x.vm, MORPH_POSE, mb_base, &[
+        ("SkelComponent", o.clone()),
+        ("Target", o.clone()),
+        ("MorphName", PropKind::Name),
+    ]);
+    let mmp_cls = class(&mut x.vm, MORPH_MULTI_POSE, mb_base, &[
+        ("SkelComponent", o.clone()),
+        ("Targets", arr(o.clone())),
+        ("MorphNames", arr(PropKind::Name)),
+    ]);
+
+    let smile = x.vm.space.names.intern("Smile");
+    let blink = x.vm.space.names.intern("Blink");
+    let pose = x.vm.space.alloc(mp_cls, "PoseNode", None, Origin::Runtime).unwrap();
+    x.set(pose, "MorphName", Value::Name(smile));
+    let multi = x.vm.space.alloc(mmp_cls, "MultiNode", None, Origin::Runtime).unwrap();
+    x.set(multi, "MorphNames", Value::array(vec![Value::Name(smile), Value::Name(NameId::NONE), Value::Name(blink)]));
+    let weight = x.vm.space.alloc(mw_cls, "WeightNode", None, Origin::Runtime).unwrap();
+    let mut c0 = x.vm.space.classes.struct_defaults(conn_st).unwrap();
+    // Shared pose appears twice in ChildNodes -> must be gathered uniquely once.
+    set_field(&x.vm, &mut c0, "ChildNodes", Fx::objects(&[pose, multi, pose]), "mc").unwrap();
+    x.set(weight, "NodeConns", Value::array(vec![c0]));
+
+    let t = diamond(&mut x);
+    x.set(t.root, "RootMorphNodes", Fx::objects(&[weight]));
+    let comp = x.component();
+    let (root, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    let c_weight = map[&weight];
+    let c_pose = map[&pose];
+    let c_multi = map[&multi];
+    assert_eq!(Fx::list(&x.get(root, "RootMorphNodes")), vec![Some(c_weight)]);
+    let conns = x.get(c_weight, "NodeConns");
+    let kids = field(&x.vm, &conns.elements().unwrap()[0], "ChildNodes", "mc").unwrap();
+    assert_eq!(Fx::list(&kids), vec![Some(c_pose), Some(c_multi), Some(c_pose)], "shared morph node remapped identically");
+    for mc in [c_weight, c_pose, c_multi] {
+        assert_eq!(x.get(mc, "SkelComponent"), Value::Object(Some(comp)), "SkelComponent set");
+    }
+    assert_eq!(x.get(c_pose, "Target"), Value::Object(None), "empty MorphSets -> None");
+    assert_eq!(x.get(c_multi, "Targets"), Value::array(vec![Value::Object(None); 3]));
+
+    // Direct FindMorphTarget resolution when MorphSets holds a MorphTargetSet with a matching MorphTarget.
+    let mt_cls = class(&mut x.vm, "Engine.MorphTarget", x.object, &[]);
+    let mts_cls = class(&mut x.vm, "Engine.MorphTargetSet", x.object, &[("Targets", arr(o))]);
+    let mt_smile = x.vm.space.alloc(mt_cls, "Smile", None, Origin::Runtime).unwrap();
+    let mts = x.vm.space.alloc(mts_cls, "FaceSet", None, Origin::Runtime).unwrap();
+    x.set(mts, "Targets", Fx::objects(&[mt_smile]));
+    x.set(comp, "MorphSets", Fx::objects(&[mts]));
+    assert_eq!(find_morph_target(&x.vm, comp, smile).unwrap(), Some(mt_smile));
+    assert_eq!(find_morph_target(&x.vm, comp, blink).unwrap(), None);
+}
+
+/// Section 8.3 (`ROOT_CHILDREN`): root `AnimTree` with 2 child slots copies cleanly, remaps `root.Children[0].Anim`,
+/// and leaves `root.Children[1].Anim` as copied from the template.
+#[test]
+fn copy_gaps_root_children_remaps_slot_zero_only() {
+    let mut x = Fx::new();
+    let t = diamond(&mut x);
+    let extra = x.obj(NODE);
+    x.parents(extra, &[t.root]);
+    x.children(t.root, &[Some(t.a), Some(extra)]);
+    let comp = x.component();
+    let (root, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    let ch = x.get(root, "Children");
+    let slots = ch.elements().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(field(&x.vm, &slots[0], "Anim", "c").unwrap(), Value::Object(Some(map[&t.a])), "slot 0 remapped");
+    assert_eq!(field(&x.vm, &slots[1], "Anim", "c").unwrap(), Value::Object(Some(extra)), "slot 1 kept as copied");
+}
+
+/// Section 8.4 (`REBUILD`): `bRebuildAnimTickArray = true` clears `Children[1..].Anim = None` on `AnimNodeSlot` and
+/// `AnimNodeSpecialMoveBlend`, keeps `Children[0].Anim`, clears `bRebuildAnimTickArray = false`, rebuilds
+/// `ParentNodes`, and builds a fresh `AnimTickArray`.
+#[test]
+fn copy_gaps_rebuild_clears_slot_children_and_rebuilds() {
+    let mut x = Fx::new();
+    let t = diamond(&mut x);
+    let slot = x.obj(SLOT);
+    let smb = x.obj("GearboxFramework.AnimNodeSpecialMoveBlend");
+    let s0 = x.obj(NODE);
+    let s1 = x.obj(NODE);
+    let s2 = x.obj(NODE);
+    let m0 = x.obj(NODE);
+    let m1 = x.obj(NODE);
+    let m2 = x.obj(NODE);
+    slots_of(&mut x, slot, &[(Some(s0), 1.0, false, 1.0), (Some(s1), 0.0, false, 1.0), (Some(s2), 0.0, false, 1.0)]);
+    slots_of(&mut x, smb, &[(Some(m0), 1.0, false, 1.0), (Some(m1), 0.0, false, 1.0), (Some(m2), 0.0, false, 1.0)]);
+    x.children(t.c, &[Some(slot), Some(smb)]);
+    x.set(t.root, "bRebuildAnimTickArray", Value::Bool(true));
+    let comp = x.component();
+    let (root, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    assert_eq!(x.get(root, "bRebuildAnimTickArray"), Value::Bool(false));
+    assert_eq!(x.get(root, "bParentNodeArrayBuilt"), Value::Bool(true));
+    let c_slot = map[&slot];
+    let c_smb = map[&smb];
+    assert_eq!(slot_field(&x, c_slot, 0, "Anim"), Value::Object(Some(map[&s0])));
+    assert_eq!(slot_field(&x, c_slot, 1, "Anim"), Value::Object(None));
+    assert_eq!(slot_field(&x, c_slot, 2, "Anim"), Value::Object(None));
+    assert_eq!(slot_field(&x, c_smb, 0, "Anim"), Value::Object(Some(map[&m0])));
+    assert_eq!(slot_field(&x, c_smb, 1, "Anim"), Value::Object(None));
+    assert_eq!(slot_field(&x, c_smb, 2, "Anim"), Value::Object(None));
+    let ticks = Fx::list(&x.get(comp, "AnimTickArray"));
+    assert!(ticks.contains(&Some(map[&s0])) && ticks.contains(&Some(map[&m0])));
+    assert!(!ticks.contains(&Some(map[&s1])) && !ticks.contains(&Some(map[&m1])));
+}
+
+/// Section 8.5 (`PARENTS`): template nodes with empty `ParentNodes` and `bParentNodeArrayBuilt = false` rebuild
+/// `ParentNodes` uniquely (including diamond node D with two parents B and C), set `bParentNodeArrayBuilt = true`,
+/// and produce the topological `AnimTickArray`.
+#[test]
+fn copy_gaps_parents_rebuilds_diamond_and_sets_flag() {
+    let mut x = Fx::new();
+    let t = diamond(&mut x);
+    for n in [t.root, t.a, t.b, t.c, t.d] {
+        x.set(n, "ParentNodes", Value::array(Vec::new()));
+    }
+    x.set(t.root, "bParentNodeArrayBuilt", Value::Bool(false));
+    let comp = x.component();
+    let (root, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    assert_eq!(x.get(root, "bParentNodeArrayBuilt"), Value::Bool(true));
+    assert_eq!(Fx::list(&x.get(map[&t.d], "ParentNodes")), vec![Some(map[&t.b]), Some(map[&t.c])]);
+    assert_eq!(
+        Fx::list(&x.get(comp, "AnimTickArray")),
+        vec![Some(root), Some(map[&t.a]), Some(map[&t.b]), Some(map[&t.c]), Some(map[&t.d])]
+    );
+}
+
+/// Section 8.6 (`TAG_COLLISION`): a template node whose `NodeTickTag` already equals `component.TickTag + 1` is
+/// skipped by both the preflight and `build_tick_list`, while its ready children are still listed consistently.
+#[test]
+fn copy_gaps_tag_collision_skips_pretagged_and_lists_ready_children() {
+    let mut x = Fx::new();
+    let t = diamond(&mut x);
+    // Pre-tag B with 1 (= component.TickTag + 1). B is skipped from AnimTickArray, while C -> D still lists D
+    // because B already has NodeTickTag == 1 (counts as ready in D.ParentNodes)!
+    x.set(t.b, "NodeTickTag", Value::Int(1));
+    let comp = x.component();
+    let (root, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    assert_eq!(
+        Fx::list(&x.get(comp, "AnimTickArray")),
+        vec![Some(root), Some(map[&t.a]), Some(map[&t.c]), Some(map[&t.d])]
+    );
+}
+
+/// Section 8.7 (`OWN_MESH`, `SVehicle`, `SkeletalMeshActorMAT`, and `ParityMode::Reference`):
+/// - `Pawn.CacheAnimNodes()` binds in Off only (Reference leaves it unbound) and appends `AnimNodeSlot` /
+///   `AnimNodeSpecialMoveBlend` nodes from `Mesh.AnimTickArray` to `Pawn.SlotNodes` in tick order;
+/// - `SVehicle.PostInitAnimTree` on `owner.Mesh` validates `Wheels` / `SkelControlWheel` / `FindSkelControl` and
+///   runs;
+/// - `SkeletalMeshActorMAT.PostInitAnimTree` refuses `ALL_ANIM_NODES_UNBOUND` (`NotPorted`) when `AllAnimNodes` is
+///   unbound.
+#[test]
+fn copy_gaps_pawn_cache_anim_nodes_svehicle_mat_and_reference() {
+    // 1. Pawn.CacheAnimNodes() registered in Off populates SlotNodes in tick order; Reference binds nothing.
+    let mut x = Fx::new();
+    register(&mut x.vm).unwrap();
+    let o = PropKind::Object { class: x.object };
+    let pawn_cls = class(&mut x.vm, "Engine.Pawn", x.object, &[
+        ("Mesh", o.clone()),
+        ("SlotNodes", arr(o.clone())),
+    ]);
+    let fn_decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Engine.Pawn.CacheAnimNodes").unwrap(),
+        CACHE_ANIM_NODES,
+    )
+    .with_owner(pawn_cls);
+    let fid = x.vm.declare_function(fn_decl).unwrap();
+    x.vm.declare_method(pawn_cls, "CacheAnimNodes", None, fid).unwrap();
+
+    let t = diamond(&mut x);
+    let slot = x.obj(SLOT);
+    let smb = x.obj("GearboxFramework.AnimNodeSpecialMoveBlend");
+    let leaf1 = x.obj(NODE);
+    let leaf2 = x.obj(NODE);
+    slots_of(&mut x, slot, &[(Some(leaf1), 1.0, false, 1.0)]);
+    slots_of(&mut x, smb, &[(Some(leaf2), 1.0, false, 1.0)]);
+    x.children(t.c, &[Some(slot), Some(smb)]);
+    x.parents(slot, &[t.c]);
+    x.parents(smb, &[t.c]);
+    x.parents(leaf1, &[slot]);
+    x.parents(leaf2, &[smb]);
+    let comp = x.component();
+    let (_, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    let pawn = x.vm.space.alloc(pawn_cls, "ToyPawn", None, Origin::Runtime).unwrap();
+    x.set(pawn, "Mesh", Value::Object(Some(comp)));
+    x.vm.call(fid, Some(pawn), vec![]).unwrap();
+    assert_eq!(Fx::list(&x.get(pawn, "SlotNodes")), vec![Some(map[&slot]), Some(map[&smb])]);
+
+    // 2. SVehicle.PostInitAnimTree on own Mesh binds WheelControl via FindSkelControl.
+    let mut x = Fx::new();
+    register(&mut x.vm).unwrap();
+    crate::world::tree_lookup::register(&mut x.vm).unwrap();
+    let o = PropKind::Object { class: x.object };
+    let ctrl_base = x.vm.space.classes.by_path("Engine.SkelControlBase").unwrap();
+    let wheel_ctrl_cls = class(&mut x.vm, SKEL_CONTROL_WHEEL, ctrl_base, &[]);
+    let wheel_cls = class(&mut x.vm, "Engine.SVehicleWheel", x.object, &[
+        ("SkelControlName", PropKind::Name),
+        ("WheelControl", o.clone()),
+    ]);
+    let sv_cls = class(&mut x.vm, "Engine.SVehicle", x.object, &[
+        ("Mesh", o.clone()),
+        ("SlotNodes", arr(o.clone())),
+        ("Wheels", arr(o.clone())),
+    ]);
+    let sv_fn = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse(SVEHICLE_EVENT).unwrap(),
+        "Test.SVehicle.PostInitAnimTree(object)",
+    )
+    .with_owner(sv_cls)
+    .with_params(vec![decl(&mut x.vm, "SkelComp", o.clone())]);
+    let sv_fid = x.vm.declare_function(sv_fn).unwrap();
+    x.vm.declare_method(sv_cls, EVENT, None, sv_fid).unwrap();
+    x.vm.register_native(
+        "Test.SVehicle.PostInitAnimTree(object)",
+        Rc::new(|call| {
+            let veh = call.this.unwrap();
+            let comp = object_of(call.arg(0)?).unwrap();
+            let wheels = elements(&read(call.vm, veh, "Wheels")?, "Wheels")?;
+            for wv in wheels {
+                let Some(w) = object_of(&wv) else { continue };
+                let Value::Name(cn) = read(call.vm, w, "SkelControlName")? else { continue };
+                let found = crate::world::tree_lookup::find_skel_control(call.vm, comp, cn)?;
+                write(call.vm, w, "WheelControl", Value::Object(found))?;
+            }
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    let t = diamond(&mut x);
+    let fl_name = x.vm.space.names.intern("WheelFL");
+    let wc = x.vm.space.alloc(wheel_ctrl_cls, "FLCtrl", None, Origin::Runtime).unwrap();
+    x.set(wc, "ControlName", Value::Name(fl_name));
+    let lt = x.list_head;
+    let mut head = x.vm.space.classes.struct_defaults(lt).unwrap();
+    set_field(&x.vm, &mut head, "ControlHead", Value::Object(Some(wc)), "h").unwrap();
+    x.set(t.root, "SkelControlLists", Value::array(vec![head]));
+    let wheel = x.vm.space.alloc(wheel_cls, "Wheel0", None, Origin::Runtime).unwrap();
+    x.set(wheel, "SkelControlName", Value::Name(fl_name));
+    let veh = x.vm.space.alloc(sv_cls, "Runner", None, Origin::Runtime).unwrap();
+    let comp = x.component();
+    x.set(comp, "Owner", Value::Object(Some(veh)));
+    x.set(veh, "Mesh", Value::Object(Some(comp)));
+    x.set(veh, "Wheels", Fx::objects(&[wheel]));
+    let (_, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
+    assert_eq!(x.get(wheel, "WheelControl"), Value::Object(Some(map[&wc])), "SVehicle bound WheelControl");
+
+    // 3. SkeletalMeshActorMAT.PostInitAnimTree refuses ALL_ANIM_NODES_UNBOUND (NotPorted) when AllAnimNodes unbound.
+    let mat_cls = class(&mut x.vm, "Engine.SkeletalMeshActorMAT", x.object, &[
+        ("SkeletalMeshComponent", o.clone()),
+        ("SlotNodes", arr(o.clone())),
+    ]);
+    let mat_fn = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse(MAT_EVENT).unwrap(),
+        "Test.MAT.PostInitAnimTree(object)",
+    )
+    .with_owner(mat_cls)
+    .with_params(vec![decl(&mut x.vm, "SkelComp", o)]);
+    let mat_fid = x.vm.declare_function(mat_fn).unwrap();
+    x.vm.declare_method(mat_cls, EVENT, None, mat_fid).unwrap();
+    x.vm.register_native("Test.MAT.PostInitAnimTree(object)", Rc::new(|_| Ok(Value::None))).unwrap();
+    let mat = x.vm.space.alloc(mat_cls, "MatActor", None, Origin::Runtime).unwrap();
+    let comp2 = x.component();
+    x.set(comp2, "Owner", Value::Object(Some(mat)));
+    let n = not_yet(refused_clean(&mut x, comp2, t.root));
+    assert_eq!((&*n.what, n.missing, n.record), (ALL_ANIM_NODES_UNBOUND, Missing::NotPorted, RECORD_GAPS));
+
+    // 4. ParityMode::Reference leaves Pawn.CacheAnimNodes() unbound.
+    let mut ref_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Reference,
+    );
+    ow_vm::api::NativePack::register(&crate::world::Pack, &mut ref_vm).unwrap();
+    assert!(!ref_vm.is_bound_in(crate::world::tree_lookup::PACKAGE, CACHE_ANIM_NODES));
 }
