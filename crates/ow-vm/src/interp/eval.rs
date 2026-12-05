@@ -28,6 +28,7 @@
 
 use std::rc::Rc;
 
+use ow_core::detmap::{FixedHashMap, FixedHashSet};
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::{HeapError, Step};
 use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
@@ -130,7 +131,7 @@ pub(crate) fn check_alias_write(vm: &Vm, alias: &Alias, value: &Value) -> Result
                 .ok_or_else(|| HeapError::from(ow_object::layout::LayoutError::NotAProperty(a.prop)))?;
             let value = fit_for_heap(vm, &kind, value.clone());
             vm.space.heap.check_write_in(&vm.space.classes, *o, *a, &[], &value).map_err(|e| match e {
-                HeapError::WrongClass { found, .. } if through_native(vm, found) => NotYet::not_read(
+                HeapError::WrongClass { found, .. } if through_native(vm, found) => NotYet::not_ported(
                     "whether an object of an engine-native stand-in class fits a typed object property",
                     "decision 2026-11-15-08 (engine-native stand-in classes)",
                 )
@@ -581,8 +582,9 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
             }
             // A label table is data.
             op::LABEL_TABLE => pc += 1,
-            // In state code a GotoLabel jumps to the label (W5-STATES). In a function (none in the installed
-            // packages) the C++ steps over it, which Reference keeps; where the game resumes then is not read.
+            // In state code a GotoLabel jumps to the label (W5-STATES). In a non-state function
+            // (NATIVE_VM_INTERP_EVAL_GAPS.md §2, UNVERIFIED), Reference keeps C++'s step-over while Off evaluates
+            // the label, updates the receiver's active StateFrame if any, and continues the function at pc + 1.
             op::GOTO_LABEL => match state_object {
                 Some(o) => {
                     let label = eval(vm, f, &s.kids[0], f.this)?;
@@ -593,14 +595,11 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
                 }
                 None if vm.parity == ParityMode::Reference => pc += 1,
                 None => {
-                    return Err(NotYet::not_read(
-                        format!(
-                            "a GotoLabel in the function {}: where the game resumes",
-                            f.path()
-                        ),
-                        "NATIVE_ENGINE_CORE.md (Object state machine)",
-                    )
-                    .into());
+                    let label = eval(vm, f, &s.kids[0], f.this)?;
+                    if let Some(o) = f.this {
+                        crate::states::goto_label_in_function(vm, o, &label)?;
+                    }
+                    pc += 1;
                 }
             },
             _ => {
@@ -889,9 +888,9 @@ fn store_property(vm: &mut Vm, object: ObjRef, at: PropAddr, value: Value) -> Re
     // A class into an object property declared as a class's ancestor is the heap's own rule (`check_value`).
     let value = fit_for_heap(vm, &kind, value);
     match vm.space.write(object, at, value) {
-        // An object of an engine-native stand-in class: its real chain is unknown, so the refusal is not proven.
+        // An object of an engine-native stand-in class: host stand-in class-chain boundary (NotPorted).
         Err(HeapError::WrongClass { found, .. }) if through_native(vm, found) => {
-            Err(NotYet::not_read(
+            Err(NotYet::not_ported(
                 "whether an object of an engine-native stand-in class fits a typed object property",
                 "decision 2026-11-15-08 (engine-native stand-in classes)",
             )
@@ -1129,8 +1128,11 @@ fn meta_cast(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, Vm
 }
 
 /// The record of `New`'s operands and its template rule (decision 2026-11-26, NEW-FIVE-OPERANDS).
+#[allow(dead_code)]
 pub const RECORD_NEW: &str = "docs/verification/NATIVE_TOUCH_COMPONENT_TEMPLATE.md (section 3)";
-/// `New`'s template refusals (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.3), in the order they are checked.
+/// The follow-up gaps record closing all 14 `NotRead` stops in `eval.rs` (decision 2026-12-05-76).
+pub const RECORD_EVAL_GAPS: &str = "docs/verification/NATIVE_VM_INTERP_EVAL_GAPS.md";
+/// `New`'s template refusals (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.3 & NATIVE_VM_INTERP_EVAL_GAPS.md §§3, 7).
 pub const NEW_TEMPLATE_NOT_LOADED: &str = "new: a template the store has not loaded (a load is a write)";
 pub const NEW_DEFAULT_NOT_BUILT: &str = "new: a class default the store has not built (building it is a write)";
 pub const NEW_TEMPLATE_OTHER_CLASS: &str = "new: a template of another class";
@@ -1138,35 +1140,39 @@ pub const NEW_TEMPLATE_OTHER_CLASS: &str = "new: a template of another class";
 pub const NEW_INSTANCING: &str = "new: instancing a template's components";
 pub const NEW_CONFIG: &str = "new: a per-object configuration read";
 /// The record of the component-instancing pass and the configuration read (decision 2026-11-26-08).
+#[allow(dead_code)]
 pub const RECORD_INSTANCING: &str = "docs/verification/NATIVE_NEW_COMPONENT_INSTANCING.md (section 3)";
-/// The instancing pass's refusals (NATIVE_NEW_COMPONENT_INSTANCING.md section 3), met in the walk order.
+/// The instancing pass's refusals (NATIVE_NEW_COMPONENT_INSTANCING.md section 3 & NATIVE_VM_INTERP_EVAL_GAPS.md §§5, 7).
 pub const NEW_CLASSIFY_NOT_LOADED: &str =
     "new: classifying an object field whose class is not loaded (a load is a write)";
 pub const NEW_COMPONENT_INSTANCING: &str = "new: instancing a referenced component";
-/// The class flag bits the construction tests (by fit: "has components", per-object config).
-const CLASS_HAS_COMPONENTS: u32 = 0x0080_0000;
-const CLASS_PER_OBJECT_CONFIG: u32 = 0x0000_0400;
 
-/// `New(outer, name, flags, class, template)`. **UNVERIFIED in the running game**; the operand count is the
-/// handler's read and the argument-count census (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 2).
+/// Class flag bits tested by `StaticConstructObject` (`NATIVE_VM_INTERP_EVAL_GAPS.md` §§4–5, fitted/UNVERIFIED).
+const CLASS_CONFIG: u32 = 1 << 2;
+const CLASS_LOCALIZED: u32 = 1 << 5;
+const CLASS_PER_OBJECT_CONFIG: u32 = 0x0000_0400;
+const CLASS_HAS_COMPONENTS: u32 = 0x0080_0000;
+
+/// Property flag bits tested by `InitProperties`, `LoadConfig`, and `InstanceComponentTemplates` (UNVERIFIED).
+const CPF_NATIVE: u64 = 1 << 12;
+const CPF_CONFIG: u64 = 1 << 14;
+const CPF_DUPLICATE_TRANSIENT: u64 = 1 << 37;
+
+/// Maximum recursion depth for `FObjectInstancingGraph` owned subobject construction.
+const MAX_INSTANCING_DEPTH: usize = 64;
+
+/// `New(outer, name, flags, class, template)`. **UNVERIFIED in the running game** (`NATIVE_TOUCH_COMPONENT_TEMPLATE.md`,
+/// `NATIVE_NEW_COMPONENT_INSTANCING.md`, and `NATIVE_VM_INTERP_EVAL_GAPS.md` §§3–5, 7).
 ///
-/// **Off** (section 3.1): all five operands are evaluated first, in that order, so outer, name, flags and the
-/// template are evaluated even with no class. Then:
-/// 1. no class: None, as before;
-/// 2. a class whose chain reaches `Engine.Actor` (by name, no load): None, with the script error logged and no
-///    object made;
-/// 3. a template (an object): a typed refusal before anything is made, the first of section 3.3's checks that
-///    fails ([`template_preflight`]), then the class flags' rule on the would-be values ([`flags_preflight`]); a
-///    template all of them pass is copied ([`copy_template`], option B);
-/// 4. otherwise the class defaults' values and the VM's generated name, the outer set as before. With class flag bit
-///    23 or bit 10 set, the class default must be resident (else [`NEW_DEFAULT_NOT_BUILT`]) and its values go through
-///    the same [`flags_preflight`] first (NATIVE_NEW_COMPONENT_INSTANCING.md section 3, "Both paths"). A class whose
-///    body did not decode keeps the old path unchecked on this branch. **The name and flags operands are evaluated
-///    and not applied** (today's naming; flags are not modelled).
+/// **Off:** evaluates all five operands in order. Rejects null class and `Engine.Actor` subclasses (`None`).
+/// Supports exact-class and strict-superclass templates (`would_be_slots` zero-fills strict subclass fields and resets
+/// transient/duplicate-transient fields from the CDO); strict-subclass or unrelated templates refuse with `NotPorted`.
+/// Runs `FObjectInstancingGraph` for `CLASS_HasComponents` (skipping `CPF_Native`, preserving external non-owned
+/// references, stripping owned `DistributionFloat`/`DistributionVector` to `None`, and recursively instancing owned
+/// subobjects with deduplication) and gates `CLASS_PerObjectConfig` on `(CLASS_Config && has CPF_Config) ||
+/// CLASS_Localized` (`NotPorted` for the external configuration/localization store, pure no-op otherwise).
 ///
-/// **Reference** keeps the C++ evaluation: the C++ decoder reads four operands, so its template operand is the next
-/// statement or the call's next argument. So: the class first, then (for a class) the object and the outer, and then
-/// the template, its value dropped. The name and flags are not evaluated, as before.
+/// **Reference:** keeps the C++ four-operand evaluation unchanged.
 fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
     if vm.parity == ParityMode::Reference {
         let class = eval(vm, f, &e.kids[3], ctx)?;
@@ -1197,15 +1203,24 @@ fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
     let flags = class_flags(vm, class);
     if let Value::Object(Some(template)) | Value::Interface(Some(template)) = template {
         let default = template_preflight(vm, class, template)?;
-        let flags = flags.ok_or_else(|| NotYet::not_read(NEW_INSTANCING, RECORD_NEW))?;
+        let flags = flags.ok_or_else(|| NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS))?;
         let slots = would_be_slots(vm, class, template, default)?;
-        flags_preflight(vm, class, flags, &slots)?;
+        let needs_instancing = flags_preflight(vm, class, flags, &slots, template)?;
+        if needs_instancing {
+            return construct_with_instancing(vm, class, template, Some(template), slots, outer, flags)
+                .map(|o| Value::Object(Some(o)));
+        }
         return copy_template(vm, class, template, slots, outer).map(|o| Value::Object(Some(o)));
     }
     if let Some(flags) = flags.filter(|f| f & (CLASS_HAS_COMPONENTS | CLASS_PER_OBJECT_CONFIG) != 0) {
-        let default = built_default(vm, class).ok_or_else(|| NotYet::not_read(NEW_DEFAULT_NOT_BUILT, RECORD_NEW))?;
+        let default = built_default(vm, class)
+            .ok_or_else(|| NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS))?;
         let slots = vm.space.heap.get(default)?.slots.clone();
-        flags_preflight(vm, class, flags, &slots)?;
+        let needs_instancing = flags_preflight(vm, class, flags, &slots, default)?;
+        if needs_instancing {
+            return construct_with_instancing(vm, class, default, None, slots, outer, flags)
+                .map(|o| Value::Object(Some(o)));
+        }
     }
     let object = instantiate_from_defaults(vm, class)?;
     if let Value::Object(outer) = outer {
@@ -1227,6 +1242,22 @@ fn class_named(vm: &Vm, class: ClassId, path: &str) -> bool {
             return false;
         };
         if layout.path().as_str().eq_ignore_ascii_case(path) {
+            return true;
+        }
+        cursor = layout.super_class();
+    }
+    false
+}
+
+/// Whether `class` or a loaded ancestor is `DistributionFloat` or `DistributionVector` (§5.2 item 3).
+fn is_distribution_class(vm: &Vm, class: ClassId) -> bool {
+    let mut cursor = Some(class);
+    while let Some(c) = cursor {
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return false;
+        };
+        let n = layout.path().name();
+        if n.eq_ignore_ascii_case("DistributionFloat") || n.eq_ignore_ascii_case("DistributionVector") {
             return true;
         }
         cursor = layout.super_class();
@@ -1256,69 +1287,140 @@ fn built_default(vm: &Vm, class: ClassId) -> Option<ObjRef> {
     })
 }
 
-/// Section 3.3's preflight for `New` with a template, read only: the first check that fails, in order (a template not
-/// loaded, a class default not built, a template of another class), else the class default object the copy's
-/// transient fields come from. A class default with fewer slots than the class (a stand-in) counts as not built.
-fn template_preflight(vm: &Vm, class: ClassId, template: ObjRef) -> Result<ObjRef, NotYet> {
-    let not_read = |what: &'static str| Err(NotYet::not_read(what, RECORD_NEW));
-    let short = vm.space.heap.get(template).is_ok_and(|t| {
-        vm.space.classes.get_layout(t.class).is_some_and(|l| t.slots.len() < l.slot_count() as usize)
-    });
-    if vm.defs.is_unloaded(&vm.space, template) || vm.defs.is_failed(&vm.space, template) || short {
-        return not_read(NEW_TEMPLATE_NOT_LOADED);
+/// Whether `o` is not loaded, failed to load, or shorter than its class layout's slot count.
+fn is_unready_object(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let t = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(t.class).is_some_and(|l| t.slots.len() < l.slot_count() as usize);
+    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+}
+
+/// Whether `obj` is owned by `root` via its `Outer` chain (bounded at 256 links; §5.1 step 3).
+/// Propagates stale handles (`VmError::Heap`) and refuses cyclic or >256-deep `Outer` chains write-free.
+fn is_owned_by(vm: &Vm, obj: ObjRef, root: ObjRef) -> Result<bool, VmError> {
+    let mut cursor = vm.space.heap.get(obj)?.outer;
+    for _ in 0..256 {
+        let Some(outer) = cursor else {
+            return Ok(false);
+        };
+        if outer == root {
+            return Ok(true);
+        }
+        cursor = vm.space.heap.get(outer)?.outer;
+    }
+    Err(VmError::Script {
+        function: "new".into(),
+        message: format!("Outer chain for {obj:?} exceeded 256 links (cycle or excessive depth)"),
+    })
+}
+
+/// Preflight for `New` with a template (`NATIVE_VM_INTERP_EVAL_GAPS.md` §§3, 7), read only:
+/// template live (`VmError::Heap`), resident (`NotPorted`), class default built (`NotPorted`), and template class equal
+/// to `class` or a strict superclass of `class` (strict subclass or unrelated class -> `NotPorted`).
+fn template_preflight(vm: &Vm, class: ClassId, template: ObjRef) -> Result<ObjRef, VmError> {
+    let not_ported = |what: &'static str| Err(VmError::from(NotYet::not_ported(what, RECORD_EVAL_GAPS)));
+    let template_class = vm.space.heap.get(template)?.class;
+    if is_unready_object(vm, template)? {
+        return not_ported(NEW_TEMPLATE_NOT_LOADED);
     }
     let Some(default) = built_default(vm, class) else {
-        return not_read(NEW_DEFAULT_NOT_BUILT);
+        return not_ported(NEW_DEFAULT_NOT_BUILT);
     };
-    if vm.space.heap.get(template).map(|t| t.class).ok() != Some(class) {
-        return not_read(NEW_TEMPLATE_OTHER_CLASS);
+    if template_class != class && !vm.space.classes.is_child_of(class, template_class) {
+        return not_ported(NEW_TEMPLATE_OTHER_CLASS);
     }
     Ok(default)
 }
 
-/// The class flags' rule on the new object's would-be values `slots` (NATIVE_NEW_COMPONENT_INSTANCING.md section 3,
-/// decision 2026-11-26-14), read only, before anything is made. **UNVERIFIED in the running game.**
-/// - **bit 23** ("has components", by fit): every field of the class and its super classes (super class first, then
-///   declaration order, array elements in order, struct members recursively) whose kind is an object reference, a
-///   dynamic array of them or a struct holding them. A None value (an empty array) needs nothing, so its declared class
-///   is never walked. A non-None value classifies the field's declared class by its chain: a class the walk cannot
-///   reach without a load (declared, not defined) is [`NEW_CLASSIFY_NOT_LOADED`]; one reaching `Core.Component` (the
-///   census stand-in for a `ComponentProperty`, which the layout folds into `PropKind::Object`) is
-///   [`NEW_COMPONENT_INSTANCING`]; any other class is not a component field. With every component value None the
-///   pass writes nothing;
-/// - then **bit 10** ("per-object config", by fit): [`NEW_CONFIG`]. Without the bit, nothing.
-fn flags_preflight(vm: &Vm, class: ClassId, flags: u32, slots: &[Value]) -> Result<(), NotYet> {
-    if flags & CLASS_HAS_COMPONENTS != 0 {
+/// Checks `CLASS_PerObjectConfig` (§4.2): pure no-op unless `(CLASS_Config && at least one CPF_Config property)` or
+/// `CLASS_Localized` is set; otherwise `NotPorted(NEW_CONFIG)`.
+fn check_per_object_config(vm: &Vm, class: ClassId, flags: u32) -> Result<(), NotYet> {
+    if flags & CLASS_PER_OBJECT_CONFIG == 0 {
+        return Ok(());
+    }
+    if flags & CLASS_LOCALIZED != 0 {
+        return Err(NotYet::not_ported(NEW_CONFIG, RECORD_EVAL_GAPS));
+    }
+    if flags & CLASS_CONFIG != 0 {
         let props = vm
             .space
             .classes
             .props(class)
-            .map_err(|_| NotYet::not_read(NEW_CLASSIFY_NOT_LOADED, RECORD_INSTANCING))?;
-        for (p, d) in props {
-            for i in 0..d.array_dim.max(1) as usize {
-                if let Some(v) = slots.get(p.slot as usize + i) {
-                    walk_component_value(vm, &d.kind, v)?;
-                }
-            }
+            .map_err(|_| NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS))?;
+        if props.iter().any(|(_, d)| d.flags & CPF_CONFIG != 0) {
+            return Err(NotYet::not_ported(NEW_CONFIG, RECORD_EVAL_GAPS));
         }
-    }
-    if flags & CLASS_PER_OBJECT_CONFIG != 0 {
-        return Err(NotYet::not_read(NEW_CONFIG, RECORD_INSTANCING));
     }
     Ok(())
 }
 
-/// One would-be value of kind `kind` in [`flags_preflight`]'s walk.
-fn walk_component_value(vm: &Vm, kind: &PropKind, v: &Value) -> Result<(), NotYet> {
+/// Write-free preflight of `CLASS_HasComponents` and `CLASS_PerObjectConfig` (`NATIVE_VM_INTERP_EVAL_GAPS.md` §§4–5,
+/// UNVERIFIED). Returns `Ok(true)` if at least one owned component or distribution needs instancing or stripping.
+fn flags_preflight(
+    vm: &Vm,
+    class: ClassId,
+    flags: u32,
+    slots: &[Value],
+    source_root: ObjRef,
+) -> Result<bool, VmError> {
+    let mut needs_instancing = false;
+    if flags & CLASS_HAS_COMPONENTS != 0 {
+        let mut visited = FixedHashSet::default();
+        visited.insert(source_root);
+        preflight_component_slots(vm, class, slots, source_root, &mut visited, 0, &mut needs_instancing)?;
+    }
+    check_per_object_config(vm, class, flags)?;
+    Ok(needs_instancing)
+}
+
+fn preflight_component_slots(
+    vm: &Vm,
+    class: ClassId,
+    slots: &[Value],
+    source_root: ObjRef,
+    visited: &mut FixedHashSet<ObjRef>,
+    depth: usize,
+    needs_instancing: &mut bool,
+) -> Result<(), VmError> {
+    let props = vm
+        .space
+        .classes
+        .props(class)
+        .map_err(|_| NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS))?;
+    for (p, d) in props {
+        if d.flags & CPF_NATIVE != 0 {
+            continue;
+        }
+        for i in 0..d.array_dim.max(1) as usize {
+            if let Some(v) = slots.get(p.slot as usize + i) {
+                preflight_component_value(vm, &d.kind, v, source_root, visited, depth, needs_instancing)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_component_value(
+    vm: &Vm,
+    kind: &PropKind,
+    v: &Value,
+    source_root: ObjRef,
+    visited: &mut FixedHashSet<ObjRef>,
+    depth: usize,
+    needs_instancing: &mut bool,
+) -> Result<(), VmError> {
     match kind {
         PropKind::Object { class } => {
-            if let Value::Object(Some(_)) = v {
-                classify_component_field(vm, *class)?;
+            if let Value::Object(Some(obj)) = *v
+                && is_component_field(vm, *class)?
+                && is_owned_by(vm, obj, source_root)?
+            {
+                *needs_instancing = true;
+                preflight_owned_subobject(vm, obj, source_root, visited, depth)?;
             }
         }
         PropKind::Array(inner) => {
             for e in v.elements().unwrap_or(&[]) {
-                walk_component_value(vm, inner, e)?;
+                preflight_component_value(vm, inner, e, source_root, visited, depth, needs_instancing)?;
             }
         }
         PropKind::Struct(s) => {
@@ -1326,9 +1428,12 @@ fn walk_component_value(vm: &Vm, kind: &PropKind, v: &Value) -> Result<(), NotYe
                 return Ok(());
             };
             for (first, d) in layout.fields() {
+                if d.flags & CPF_NATIVE != 0 {
+                    continue;
+                }
                 for i in 0..d.array_dim.max(1) as usize {
                     if let Some(f) = value.fields.get(first as usize + i) {
-                        walk_component_value(vm, &d.kind, f)?;
+                        preflight_component_value(vm, &d.kind, f, source_root, visited, depth, needs_instancing)?;
                     }
                 }
             }
@@ -1338,37 +1443,94 @@ fn walk_component_value(vm: &Vm, kind: &PropKind, v: &Value) -> Result<(), NotYe
     Ok(())
 }
 
-/// A non-None object field's declared class: a component class (its chain reaches `Core.Component`) is refused, a
-/// chain the walk cannot follow without a load is refused, any other class passes. Loads nothing.
-fn classify_component_field(vm: &Vm, declared: ClassId) -> Result<(), NotYet> {
-    let mut cursor = Some(declared);
-    while let Some(c) = cursor {
-        let Some(layout) = vm.space.classes.get_layout(c).filter(|l| l.is_defined()) else {
-            return Err(NotYet::not_read(NEW_CLASSIFY_NOT_LOADED, RECORD_INSTANCING));
+/// Write-free preflight for one owned subobject `src` to be instanced (or stripped if distribution).
+fn preflight_owned_subobject(
+    vm: &Vm,
+    src: ObjRef,
+    source_root: ObjRef,
+    visited: &mut FixedHashSet<ObjRef>,
+    depth: usize,
+) -> Result<(), VmError> {
+    if depth >= MAX_INSTANCING_DEPTH {
+        return Err(NotYet::not_ported(NEW_COMPONENT_INSTANCING, RECORD_EVAL_GAPS).into());
+    }
+    let (src_class, parent_outer) = {
+        let o = vm.space.heap.get(src)?;
+        (o.class, o.outer)
+    };
+    if is_unready_object(vm, src)? {
+        return Err(NotYet::not_ported(NEW_TEMPLATE_NOT_LOADED, RECORD_EVAL_GAPS).into());
+    }
+    if is_distribution_class(vm, src_class) {
+        return Ok(());
+    }
+    if !visited.insert(src) {
+        return Ok(());
+    }
+    if let Some(parent_outer) = parent_outer
+        && parent_outer != source_root
+        && is_owned_by(vm, parent_outer, source_root)?
+    {
+        preflight_owned_subobject(vm, parent_outer, source_root, visited, depth + 1)?;
+    }
+    let Some(src_default) = built_default(vm, src_class) else {
+        return Err(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS).into());
+    };
+    let Some(src_flags) = class_flags(vm, src_class) else {
+        return Err(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS).into());
+    };
+    check_per_object_config(vm, src_class, src_flags)?;
+    if src_flags & CLASS_HAS_COMPONENTS != 0 {
+        let sub_slots = match would_be_slots(vm, src_class, src, src_default) {
+            Ok(s) => s,
+            Err(VmError::Heap(HeapError::Layout(_))) => {
+                return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
+            }
+            Err(e) => return Err(e),
         };
-        if layout.path().as_str().eq_ignore_ascii_case("Core.Component") {
-            return Err(NotYet::not_read(NEW_COMPONENT_INSTANCING, RECORD_INSTANCING));
-        }
-        cursor = layout.super_class();
+        let mut nested = false;
+        preflight_component_slots(vm, src_class, &sub_slots, source_root, visited, depth + 1, &mut nested)?;
     }
     Ok(())
 }
 
-/// The new object's would-be slots from a template (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.2, option B), built
-/// before anything is written:
-/// 1. every slot from the template (a slot holds its value, so an array or string is the object's own copy, its
-///    object references shared);
-/// 2. every slot of a property declared transient ([`PropertyDecl::TRANSIENT`]) from the class default `default`;
-/// 3. when the class declares `ObjectArchetype` as an object (`Core.Object`'s declaration, loaded from the store), that
-///    slot := the template.
-///
-/// [`PropertyDecl::TRANSIENT`]: ow_object::layout::PropertyDecl::TRANSIENT
-fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) -> Result<Vec<Value>, VmError> {
+/// Whether `declared`'s class chain reaches `Core.Component` (loads nothing; undefined layout -> `NotPorted`).
+fn is_component_field(vm: &Vm, declared: ClassId) -> Result<bool, NotYet> {
+    let mut cursor = Some(declared);
+    while let Some(c) = cursor {
+        let Some(layout) = vm.space.classes.get_layout(c).filter(|l| l.is_defined()) else {
+            return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS));
+        };
+        if layout.path().as_str().eq_ignore_ascii_case("Core.Component") {
+            return Ok(true);
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
 
-    let mut slots = vm.space.heap.get(template)?.slots.clone();
+/// The new object's would-be slots from a template (`NATIVE_TOUCH_COMPONENT_TEMPLATE.md` §3.2 &
+/// `NATIVE_VM_INTERP_EVAL_GAPS.md` §3.2), built before anything is written:
+/// 1. start from `class`'s zero-valued slots (so fields declared strictly below a superclass template stay zeroed);
+/// 2. copy every slot of `template`'s class (and its superclasses) from `template`;
+/// 3. reset every transient (`PropertyDecl::TRANSIENT`) or duplicate-transient (`CPF_DUPLICATE_TRANSIENT`) property
+///    of `class` from `default`;
+/// 4. when `class` declares scalar `ObjectArchetype` as an object (`array_dim == 1`), set that slot to `template`.
+fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) -> Result<Vec<Value>, VmError> {
+    let mut slots = vm.space.classes.zero_slots(class).map_err(HeapError::Layout)?;
+    let tpl = vm.space.heap.get(template)?;
+    let tpl_class = tpl.class;
+    let tpl_slots = &tpl.slots;
+    for (p, d) in vm.space.classes.props(tpl_class).map_err(HeapError::Layout)? {
+        for s in p.slot as usize..(p.slot as usize + d.array_dim.max(1) as usize) {
+            if let (Some(to), Some(from)) = (slots.get_mut(s), tpl_slots.get(s)) {
+                *to = from.clone();
+            }
+        }
+    }
     let defaults = &vm.space.heap.get(default)?.slots;
     for (p, d) in vm.space.classes.props(class).map_err(HeapError::Layout)? {
-        if !d.is_transient() {
+        if !d.is_transient() && d.flags & CPF_DUPLICATE_TRANSIENT == 0 {
             continue;
         }
         for s in p.slot as usize..(p.slot as usize + d.array_dim.max(1) as usize) {
@@ -1378,7 +1540,10 @@ fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) ->
         }
     }
     let archetype_slot = vm.space.prop(class, "ObjectArchetype").filter(|&p| {
-        vm.space.classes.decl(p).is_some_and(|d| matches!(d.kind, PropKind::Object { .. }))
+        vm.space
+            .classes
+            .decl(p)
+            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
     });
     if let Some(slot) = archetype_slot.and_then(|p| slots.get_mut(p.slot as usize)) {
         *slot = Value::Object(Some(template));
@@ -1386,12 +1551,174 @@ fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) ->
     Ok(slots)
 }
 
-/// Option B's copy (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.2, decision 2026-11-26-14), after
-/// [`template_preflight`] and [`flags_preflight`] passed on [`would_be_slots`]' `slots`. **UNVERIFIED in the running
-/// game.** The writes: the object with the VM's generated name (the name intern and the object are the first writes),
-/// its slots, its heap archetype := the template, and the outer when one was given. The instancing pass writes nothing
-/// (every component value was None). Nothing is loaded. A failure after the object is made carries the partial-writes
-/// prefix when it is a `NotYet`.
+/// Allocates `new_obj` and runs the recursive `FObjectInstancingGraph` commit pass (§5.2) after write-free preflight.
+fn construct_with_instancing(
+    vm: &mut Vm,
+    class: ClassId,
+    source_root: ObjRef,
+    archetype: Option<ObjRef>,
+    mut slots: Vec<Value>,
+    outer: Value,
+    flags: u32,
+) -> Result<ObjRef, VmError> {
+    let object = vm.instantiate(class, "")?;
+    let finish = (|| -> Result<(), VmError> {
+        {
+            let o = vm.space.heap.get_mut(object)?;
+            o.archetype = archetype;
+            if let Value::Object(Some(outer_ref)) = outer {
+                o.outer = Some(outer_ref);
+            }
+            vm.space.heap.note_write();
+        }
+        let mut graph = FixedHashMap::default();
+        graph.insert(source_root, object);
+        if flags & CLASS_HAS_COMPONENTS != 0 {
+            rewrite_component_slots(vm, class, &mut slots, source_root, &mut graph, 0)?;
+        }
+        vm.space.heap.get_mut(object)?.slots = slots;
+        vm.space.heap.note_write();
+        Ok(())
+    })();
+    match finish {
+        Ok(()) => Ok(object),
+        Err(VmError::NotYet(n)) => Err(VmError::NotYet(n.after_partial_writes())),
+        Err(e) => Err(e),
+    }
+}
+
+fn rewrite_component_slots(
+    vm: &mut Vm,
+    class: ClassId,
+    slots: &mut [Value],
+    source_root: ObjRef,
+    graph: &mut FixedHashMap<ObjRef, ObjRef>,
+    depth: usize,
+) -> Result<(), VmError> {
+    let props: Vec<(usize, usize, PropKind)> = vm
+        .space
+        .classes
+        .props(class)
+        .map_err(|_| VmError::from(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS)))?
+        .into_iter()
+        .filter(|(_, d)| d.flags & CPF_NATIVE == 0)
+        .map(|(p, d)| (p.slot as usize, d.array_dim.max(1) as usize, d.kind.clone()))
+        .collect();
+    for (base, dim, kind) in props {
+        for i in 0..dim {
+            if let Some(v) = slots.get_mut(base + i) {
+                rewrite_component_value(vm, &kind, v, source_root, graph, depth)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_component_value(
+    vm: &mut Vm,
+    kind: &PropKind,
+    v: &mut Value,
+    source_root: ObjRef,
+    graph: &mut FixedHashMap<ObjRef, ObjRef>,
+    depth: usize,
+) -> Result<(), VmError> {
+    match kind {
+        PropKind::Object { class } => {
+            if let Value::Object(Some(src)) = *v
+                && is_component_field(vm, *class)?
+                && is_owned_by(vm, src, source_root)?
+            {
+                let src_class = vm.space.heap.get(src)?.class;
+                if is_distribution_class(vm, src_class) {
+                    *v = Value::Object(None);
+                } else {
+                    let inst = instance_owned_subobject(vm, src, source_root, graph, depth)?;
+                    *v = Value::Object(Some(inst));
+                }
+            }
+        }
+        PropKind::Array(inner) => {
+            if let Some(elems) = v.array_mut() {
+                for e in elems.iter_mut() {
+                    rewrite_component_value(vm, inner, e, source_root, graph, depth)?;
+                }
+            }
+        }
+        PropKind::Struct(s) => {
+            let fields_meta: Vec<(usize, usize, PropKind)> = match vm.space.classes.struct_layout(*s) {
+                Some(layout) => layout
+                    .fields()
+                    .filter(|(_, d)| d.flags & CPF_NATIVE == 0)
+                    .map(|(first, d)| (first as usize, d.array_dim.max(1) as usize, d.kind.clone()))
+                    .collect(),
+                None => return Ok(()),
+            };
+            if let Some(sv) = v.struct_mut() {
+                for (first, dim, fk) in fields_meta {
+                    for i in 0..dim {
+                        if let Some(f) = sv.fields.get_mut(first + i) {
+                            rewrite_component_value(vm, &fk, f, source_root, graph, depth)?;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Recursively instances one owned subobject `src` into `graph`, mapping its `Outer` through `graph`.
+fn instance_owned_subobject(
+    vm: &mut Vm,
+    src: ObjRef,
+    source_root: ObjRef,
+    graph: &mut FixedHashMap<ObjRef, ObjRef>,
+    depth: usize,
+) -> Result<ObjRef, VmError> {
+    if let Some(&existing) = graph.get(&src) {
+        return Ok(existing);
+    }
+    if depth >= MAX_INSTANCING_DEPTH {
+        return Err(NotYet::not_ported(NEW_COMPONENT_INSTANCING, RECORD_EVAL_GAPS).into());
+    }
+    let (src_class, src_outer) = {
+        let o = vm.space.heap.get(src)?;
+        (o.class, o.outer)
+    };
+    let mapped_outer = match src_outer {
+        Some(parent) if graph.contains_key(&parent) => Some(graph[&parent]),
+        Some(parent) => {
+            if is_owned_by(vm, parent, source_root)? {
+                Some(instance_owned_subobject(vm, parent, source_root, graph, depth + 1)?)
+            } else {
+                Some(parent)
+            }
+        }
+        None => None,
+    };
+    let src_default = built_default(vm, src_class)
+        .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS)))?;
+    let src_flags = class_flags(vm, src_class)
+        .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS)))?;
+    let mut sub_slots = would_be_slots(vm, src_class, src, src_default)?;
+    let dest = vm.instantiate(src_class, "")?;
+    {
+        let o = vm.space.heap.get_mut(dest)?;
+        o.archetype = Some(src);
+        o.outer = mapped_outer;
+        vm.space.heap.note_write();
+    }
+    graph.insert(src, dest);
+    if src_flags & CLASS_HAS_COMPONENTS != 0 {
+        rewrite_component_slots(vm, src_class, &mut sub_slots, source_root, graph, depth + 1)?;
+    }
+    vm.space.heap.get_mut(dest)?.slots = sub_slots;
+    vm.space.heap.note_write();
+    Ok(dest)
+}
+
+/// Template copy fast path when no component instancing or distribution stripping is needed.
 fn copy_template(
     vm: &mut Vm,
     class: ClassId,
@@ -1556,7 +1883,7 @@ pub(crate) fn is_child(vm: &Vm, class: ClassId, want: ClassId) -> Result<bool, V
             let path = classes
                 .get_layout(c)
                 .map_or_else(String::new, |l| l.path().as_str().to_string());
-            return Err(NotYet::not_read(
+            return Err(NotYet::not_ported(
                 format!(
                     "whether a class derives from another through the engine-native class {path}"
                 ),
@@ -1584,7 +1911,7 @@ pub(crate) fn is_a_named(vm: &Vm, class: ClassId, name: &str) -> Result<bool, Vm
             return Ok(true);
         }
         if classes.is_native(c) {
-            return Err(NotYet::not_read(
+            return Err(NotYet::not_ported(
                 format!(
                     "whether a class is named {name} above the engine-native class {}",
                     layout.path().as_str()
