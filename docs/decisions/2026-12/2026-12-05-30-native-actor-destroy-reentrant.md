@@ -5,10 +5,12 @@ bounds check changed.
 
 - **Why:** On an exploratory branch with `SetBase(None)` unbasing already wired inside `Actor.Destroy` (from
   `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2, PR `#899`, which is a prerequisite on `origin/main` `ef0b55b3e`
-  before `destroy_preflight` can reach `BaseChange`), Link 14 (`bleed_out_respawn`, `bleed:50`) cleared `SetBase(None)`
-  and stopped in `destroy_preflight` (`crates/ow-world/src/actors.rs`) at `"Destroy of an actor whose destroy routine is
-  running"`. Settling the exact native behavior of `AActor::execDestroy` and `UWorld::DestroyActor` on re-entrant
-  `Destroy()` gives the follow-up implementation lane the clean-room rule for that path.
+  so the outer `destroy` dispatches `InteractionProxy.BaseChange` through `SetBase(None)` after preflight), Link 14
+  (`bleed_out_respawn`, `bleed:50`) cleared the outer preflight, dispatched `BaseChange`, and stopped when the
+  callback's inner `Destroy()` reached the refusal in `destroy_preflight` (`crates/ow-world/src/actors.rs`) at
+  `"Destroy of an actor whose destroy routine is running"`. Settling the exact native behavior of `AActor::execDestroy`
+  and `UWorld::DestroyActor` on re-entrant `Destroy()` gives the follow-up implementation lane the clean-room rule for
+  that path.
 - **What:**
   - the new note `docs/verification/NATIVE_ACTOR_DESTROY_REENTRANT.md`;
   - cross-references in `docs/verification/NATIVE_ENGINE_CORE.md` and

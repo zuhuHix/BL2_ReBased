@@ -5,10 +5,12 @@ AI-assisted (Antigravity). Lane `ANALYST-DESTROY-REENTRANT`, analyst only (decis
 
 - **Scope.** On an exploratory branch that already had `SetBase(None)` unbasing inside `Actor.Destroy` wired (from
   [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) §4.2, PR `#899`), Link 14
-  (`bleed_out_respawn`, `bleed:50`) cleared `SetBase(None)` unbasing and stopped in `destroy_preflight`
-  (`crates/ow-world/src/actors.rs`) at `"Destroy of an actor whose destroy routine is running"`. (On `origin/main`
-  `ef0b55b3e`, `SetBase(None)` unbasing inside `Actor.Destroy` is a prerequisite before `destroy_preflight` can reach
-  `InteractionProxy.BaseChange`.) This note records the observable native behavior of `AActor::execDestroy` and
+  (`bleed_out_respawn`, `bleed:50`) cleared the outer `destroy_preflight`, dispatched `InteractionProxy.BaseChange`
+  through `SetBase(None)` after preflight, and then stopped when `BaseChange`'s inner `Destroy()` reached the refusal
+  in `destroy_preflight` (`crates/ow-world/src/actors.rs`) at `"Destroy of an actor whose destroy routine is running"`.
+  (On `origin/main` `ef0b55b3e`, `SetBase(None)` unbasing inside `Actor.Destroy` is a prerequisite before the outer
+  `destroy` can dispatch `InteractionProxy.BaseChange` after preflight so that the callback's inner `Destroy()` reaches
+  the refusal in `destroy_preflight`.) This note records the observable native behavior of `AActor::execDestroy` and
   `UWorld::DestroyActor` when `Destroy()` is invoked re-entrantly on an actor whose outer destroy is still active
   (`bPendingDelete` is already `true` and `bDeleteMe` is still `false`), documents the Link 14 script trigger, and
   specifies the proposed Rust `ow-world` contract.
@@ -85,8 +87,9 @@ This section refines and supersedes the earlier completion-check summaries in
 
 **Prerequisite:** Integrating `SetBase(None)` unbasing inside `Actor.Destroy` (per
 [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) §4.2, PR `#899`) is required
-before `destroy_preflight` can reach `InteractionProxy.BaseChange` on `origin/main` (`ef0b55b3e`). Once that unbasing
-path is in place, the follow-up implementation lane can retire the re-entrancy refusal in `destroy_preflight`
+on `origin/main` (`ef0b55b3e`) so that the outer `destroy` dispatches `InteractionProxy.BaseChange` through
+`SetBase(None)` after preflight, allowing the callback's inner `Destroy()` to reach `destroy_preflight`. Once that
+unbasing path is in place, the follow-up implementation lane can retire the re-entrancy refusal in `destroy_preflight`
 (`"Destroy of an actor whose destroy routine is running"`):
 
 1. **Allow re-entrant `Destroy()` with accurate push/pop frame tracking.**
@@ -97,10 +100,10 @@ path is in place, the follow-up implementation lane can retire the re-entrancy r
      frame's record when an inner destroy unwinds).
    - **Recursion bound (`Limits::max_call_depth`):** Do **not** add a separate arbitrary host cap (such as an 8-frame
      policy cap) for bytecode re-entry. Every script re-entry path (`EndState`, `Destroyed`, `BaseChange`, `UnTouch`,
-     `LostChild`) executes UnrealScript bytecode frames and is already bounded cleanly by the VM's existing
-     `Limits::max_call_depth` check (`Vm::check_depth` in `crates/ow-vm/src/api.rs:1586`), which fails cleanly with
-     `VmError::Script` before any stack overflow. No non-bytecode path in `ow-world` invokes `Destroy()` re-entrantly
-     on the same actor.
+     `LostChild`) executes UnrealScript bytecode frames governed by the VM's existing `Limits::max_call_depth` check
+     (`Vm::check_depth` in `crates/ow-vm/src/api.rs:1586`), which returns `VmError::Script` when exceeded (confirming
+     that unbounded callback re-entry trips this limit before any stack overflow is an acceptance criterion in §4
+     item 4). No non-bytecode path in `ow-world` invokes `Destroy()` re-entrantly on the same actor.
 2. **Run inner preflight normally and preserve `after_partial_writes`.**
    - On a re-entrant call where `bDeleteMe` is still `false`, `destroy_preflight` runs its normal checks (`bDeleteMe`,
      static/no-delete, `Role`/`bNetTemporary`, controller guards, `EndState` lift, `GeneratedEvents`, `Base`,

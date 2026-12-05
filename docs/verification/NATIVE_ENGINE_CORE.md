@@ -264,7 +264,9 @@ is marked dirty for replication.
 ### Actor.Destroy
 - **Signature:** no parameters, returns bool.
 - **Does:** asks the world to destroy this actor with no forced network destroy and level modification allowed, and returns
-  the routine's result: true when the actor was destroyed or already being destroyed, false when it was refused.
+  the routine's result: true when the actor was destroyed or is already marked `bDeleteMe` at entry (see
+  [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §2 for actors whose destruction is still
+  active with `bPendingDelete` set and `bDeleteMe` clear), false when it was refused.
 - **Refusals (return false):** actor is `bStatic` or `bNoDelete`; actor is already destroyed (this one returns true);
   the actor is not authority and is not a "net temporary" actor.
 - **Destroy routine, in order (inferred as the world's destroy):**
