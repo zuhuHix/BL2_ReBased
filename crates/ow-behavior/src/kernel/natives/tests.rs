@@ -1377,5 +1377,6 @@ fn reference_does_not_bind_on_create() {
 }
 
 // WillowPawn.InitializeBehaviorProviders (lane IMPL-INITIALIZE-BEHAVIOR-PROVIDERS).
+mod allocators;
 mod pass2;
 mod pawn_providers;

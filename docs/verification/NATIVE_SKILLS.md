@@ -325,8 +325,9 @@ removed on deactivation (modes 1 and 2 skip it) was not resolved; see Open.
 - **Per-frame refresh** (native, run for every skill in `ActiveSkills` from the manager's tick, before anything else
   about the skill): nothing for a Deactivated skill. Otherwise: take the new state from the constraint check; for timed
   skills (`DurationType` Timed), if the clock is before the start time and `bDoNotShiftPastCurrentTime` is set pull the
-  start time back to now, and when `StartTime + max(Duration, 0) <= now` the skill expires (state Deactivated), except that a
-  skill with an `ActionSkillArchetype` waits for that action skill object to report the ability finished (not read in detail);
+  start time back to now, and when `StartTime + max(Duration, 0) <= now` the skill expires (state Deactivated), except
+  that a skill with an `ActionSkillArchetype` waits for that action skill object to report the ability finished (read
+  since: [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4);
   dispatch Deactivate / Resume / Pause when the state differs from the current one; **then, if the skill is not Deactivated
   and (the force flag is set, or the definition has `bAutoUpdateContexts` and the next context-update time has passed)**:
   if Active, remove the non-simple modifiers (mode 2); re-gather the contexts and recompute each effect's modifier
