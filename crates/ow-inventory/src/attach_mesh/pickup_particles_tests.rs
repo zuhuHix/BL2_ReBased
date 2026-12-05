@@ -483,8 +483,9 @@ fn the_slice_case_activates_a_new_component_in_order() {
     let want = [
         // The new component and part 1's attach.
         "PickupParticleComponent", "Translation", "bNeedsReattach", "bNeedsUpdateTransform", "Owner", "Components",
-        // SetTemplate, its reset (the stop-audio step on the old template, None) and the template.
-        "bIsViewRelevanceDirty", "bWasCompleted", "SMComponents", "SMMaterialInterfaces", "bIsActive",
+        // SetTemplate, its reset (`bIsActive := false` before clearing SM* per NATIVE_PARTICLE_ACTIVATION_GAPS.md §7.2;
+        // then stop-audio on the old template, None) and the template.
+        "bIsViewRelevanceDirty", "bWasCompleted", "bIsActive", "SMComponents", "SMMaterialInterfaces",
         "bStartEventPlayed", "LoopingAkPlayingInfo", "Template", "WarmupTime",
         // The activation: delays, the stop-audio step on T, the four flags, the transform request.
         "EmitterDelay", "AudioEventDelay", "bStartEventPlayed", "LoopingAkPlayingInfo", "bWasCompleted",
@@ -540,9 +541,9 @@ fn the_slice_case_activates_a_new_component_in_order() {
     let [_, draws_after, loads_after] = x.state().3;
     assert_eq!((draws_after, loads_after), (draws, loads), "#518: only writes moved");
     // A second call finds the reattach the first requested still pending (the port runs no end-of-frame reattach):
-    // part 1's refusal, before any write. With it cleared, as the engine's reattach would, the component is reused and
-    // the parameter updated in place.
-    refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
+    // ConditionalUpdateComponent refuses NotPorted before any write. With it cleared, as the engine's reattach would,
+    // the component is reused and the parameter updated in place.
+    refused(&mut x, Missing::NotPorted, CONDITIONAL_REATTACH, RECORD_GAPS);
     x.set(c, "bNeedsReattach", Value::Bool(false));
     x.call().unwrap();
     assert_eq!(x.component(), c);
@@ -589,27 +590,32 @@ fn the_initialisations_auto_activation_runs_when_attached() {
     x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
     let t = x.template;
     let mut s = Setup::new(&x.vm, c, false, ParticleEngineFlags::SLICE);
-    s.initialise(t).unwrap();
+    s.initialise(Some(t)).unwrap();
     let names: Vec<&str> = s.writes.iter().map(|w| w.1).collect();
     assert!(names.contains(&"bHasBeenActivated") && names.contains(&"LastRenderTime"), "{names:?}");
     // Not attached: no activation.
     let lone = make(&mut x.vm, COMPONENT_CLASS);
     x.set(lone, "bAutoActivate", Value::Bool(true));
     let mut s = Setup::new(&x.vm, lone, false, ParticleEngineFlags::SLICE);
-    s.initialise(t).unwrap();
+    s.initialise(Some(t)).unwrap();
     assert!(!s.writes.iter().any(|w| w.1 == "bHasBeenActivated"));
 }
 
 /// The note's test 4, part one: the template's refusals, each before any write.
 #[test]
 fn the_templates_refusals_come_before_any_write() {
-    // The PhysX swap.
+    // The PhysX swap without EngineObject in the world: LayerAbsent(ENGINE_LAYER).
     let mut x = slice();
     let (t, other) = (x.template, make(&mut x.vm, "Engine.ParticleSystem"));
     x.set(t, "PhysxParticleSystemRef", Value::Object(Some(other)));
     x.set(t, "bLoadIfPhysXLevel1", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, PHYSX, RECORD_ACTIVATION);
-    // A reference with no level flag is no swap.
+    refused(
+        &mut x,
+        Missing::LayerAbsent(ow_world::world::physx_level::ENGINE_LAYER),
+        PHYSX,
+        RECORD_GAPS,
+    );
+    // A reference with no level flag is no swap (zero EngineObject lookup).
     x.set(t, "bLoadIfPhysXLevel1", Value::Bool(false));
     x.call().unwrap();
     // The LOD for location.
@@ -622,10 +628,15 @@ fn the_templates_refusals_come_before_any_write() {
     let t = x.template;
     x.set(t, "bUseDelayRange", Value::Bool(true));
     refused(&mut x, Missing::NotPorted, DELAY_RANGE, RECORD_ACTIVATION);
-    // T's stop audio events, in the activation.
+    // T's StopAudioEvent on an owned component in activation -> AUDIO_LAYER (StopLoopingAudioEvent alone does NOT post
+    // when LoopingAkPlayingInfo is not playing, §2.2).
     let mut x = slice();
     let (t, event) = (x.template, make(&mut x.vm, "Engine.AkEvent"));
     x.set(t, "StopLoopingAudioEvent", Value::Object(Some(event)));
+    x.call().unwrap();
+    let mut x = slice();
+    let (t, event) = (x.template, make(&mut x.vm, "Engine.AkEvent"));
+    x.set(t, "StopAudioEvent", Value::Object(Some(event)));
     refused(&mut x, AUDIO, TEMPLATE_AUDIO, RECORD_ACTIVATION);
     // With AudioEnabled clear the step does not run.
     let d = x.defaults;
@@ -647,25 +658,33 @@ fn the_held_components_refusals_come_before_any_write() {
     let ptr = x.element(c, "EmitterInstances", &[]);
     x.set(c, "EmitterInstances", Value::array(vec![ptr]));
     refused(&mut x, PARTICLE, INSTANCES_RESET, RECORD_ACTIVATION);
-    // The old template's stop audio events, in the reset.
+    // The old template's StopAudioEvent on an owned component, in the reset.
     let mut x = slice();
     let c = x.held();
+    let p = x.pickup;
+    x.set(c, "Owner", Value::Object(Some(p)));
+    x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
     let (old, event) = (make(&mut x.vm, "Engine.ParticleSystem"), make(&mut x.vm, "Engine.AkEvent"));
     x.set(old, "StopAudioEvent", Value::Object(Some(event)));
     x.set(c, "Template", Value::Object(Some(old)));
     x.set(c, "AudioEnabled", Value::Bool(true));
     refused(&mut x, AUDIO, OLD_AUDIO, RECORD_ACTIVATION);
-    // An old template the store has not loaded, read by the stop-audio step (AudioEnabled set): its own refusal, and
-    // it is not loaded (review r1 of #609, item a).
+    // An old template the store has not loaded, read by the stop-audio step (AudioEnabled set): NotPorted, and it is
+    // not loaded (§5).
     let u = x.unloaded;
     x.set(c, "Template", Value::Object(Some(u)));
-    refused(&mut x, Missing::NotRead, OLD_NOT_LOADED, RECORD_ACTIVATION);
+    refused(&mut x, Missing::NotPorted, OLD_NOT_LOADED, RECORD_GAPS);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, u));
-    // A looping sound recorded is the audio layer too.
+    // A looping sound recorded (BOTH SourceComponent != None AND AkPlayingId != 0) is the audio layer too (§2.2).
     let mut x = slice();
     let c = x.held();
     x.set(c, "AudioEnabled", Value::Bool(true));
-    let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("AkPlayingId", Value::Int(4))]);
+    let src = make(&mut x.vm, "Engine.AkComponent");
+    let info = with(
+        &x.vm,
+        &x.get(c, "LoopingAkPlayingInfo"),
+        &[("SourceComponent", Value::Object(Some(src))), ("AkPlayingId", Value::Int(4))],
+    );
     x.set(c, "LoopingAkPlayingInfo", info);
     refused(&mut x, AUDIO, OLD_AUDIO, RECORD_ACTIVATION);
     // An LOD level that would change.
@@ -680,56 +699,62 @@ fn the_held_components_refusals_come_before_any_write() {
 /// with no scene, part 1's REATTACH_OWNER with `bNeedsReattach`, and #581's C1 and REATTACH_SCENE.
 #[test]
 fn the_owner_and_attach_refusals_come_before_any_write() {
-    // C2: the pickup static.
+    // C2: the pickup static -> NotPorted (§4.2).
     let mut x = slice();
     let p = x.pickup;
     x.set(p, "bStatic", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, C2, RECORD_PARTICLES);
+    refused(&mut x, Missing::NotPorted, C2, RECORD_GAPS);
     // ... unless it is being deleted: then part 1 attaches nothing, and the component has no owner.
     x.set(p, "bDeleteMe", Value::Bool(true));
     x.call().unwrap();
-    // D: no owner and bAttached.
+    // D: no owner, bAttached, and active (bAutoActivate -> bIsActive = true) -> NotPorted (§4.3).
     let mut x = slice();
     let c = x.held();
     x.set(c, "bAutoActivate", Value::Bool(true));
     x.set(c, "bAttached", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, D, RECORD_PARTICLES);
+    refused(&mut x, Missing::NotPorted, D, RECORD_GAPS);
     // ATTACH: an owner whose Components lack the component, not bAttached, and no scene layer.
     let mut x = slice_with(Opts { scene: false, ..OPTS });
     let c = x.held();
     let other = make(&mut x.vm, "WillowGame.WillowPickup");
     x.set(c, "Owner", Value::Object(Some(other)));
     refused(&mut x, Missing::LayerAbsent(SCENE_LAYER), ATTACH, RECORD);
-    // REATTACH_OWNER: attached (in the owner's Components) with bNeedsReattach.
+    // ConditionalUpdateComponent: attached (in the owner's Components) with bNeedsReattach -> NotPorted (§4.1).
     let mut x = slice();
     let c = x.held();
     let p = x.pickup;
     x.set(c, "Owner", Value::Object(Some(p)));
     x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
     x.set(c, "bNeedsReattach", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
-    // C1: the initialisation branch, then SetTemplate's reattach request with a static owner.
+    refused(&mut x, Missing::NotPorted, CONDITIONAL_REATTACH, RECORD_GAPS);
+    // C1: the initialisation branch, then SetTemplate's reattach request with a static/tick-disabled owner -> NotPorted.
     let mut x = fx();
     let c = x.held();
     let p = x.pickup;
     x.set(c, "Owner", Value::Object(Some(p)));
     x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
     x.set(p, "bTickIsDisabled", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
-    // REATTACH_SCENE: no owner, a scene.
+    refused(&mut x, Missing::NotPorted, REATTACH_OWNER, RECORD_GAPS);
+    // REATTACH_SCENE: no owner, non-zero scene, and bAttached -> NotPorted (§4.2); with !bAttached && !destroyed it
+    // is a no-op and completes cleanly!
     let mut x = fx();
     let c = x.held();
     let scene = with(&x.vm, &x.get(c, "Scene"), &[("Dummy", Value::Int(1))]);
+    x.set(c, "Scene", scene.clone());
+    x.call().unwrap();
+    let mut x = fx();
+    let c = x.held();
+    x.set(c, "bAttached", Value::Bool(true));
     x.set(c, "Scene", scene);
-    refused(&mut x, Missing::NotRead, REATTACH_SCENE, RECORD);
+    refused(&mut x, Missing::NotPorted, REATTACH_SCENE, RECORD_GAPS);
 }
 
-/// The note's test 4, part four: the engine flags (hub ruling 1): none supplied is NotRead, a non-game session
-/// NotPorted (the implementer's guard).
+/// The note's test 4, part four: the engine flags (hub ruling 1): none supplied is LayerAbsent(FLAGS_LAYER) (§6),
+/// a non-game or editor session is NotPorted.
 #[test]
 fn the_engine_flags_are_a_harness_input() {
     let mut x = slice_with(Opts { flags: None, ..OPTS });
-    refused(&mut x, Missing::NotRead, FLAGS, RECORD_ACTIVATION);
+    refused(&mut x, Missing::LayerAbsent(FLAGS_LAYER), FLAGS, RECORD_GAPS);
     let outside = ParticleEngineFlags { is_game: false, ..ParticleEngineFlags::SLICE };
     let mut x = slice_with(Opts { flags: Some(outside), ..OPTS });
     refused(&mut x, Missing::NotPorted, OUTSIDE_SESSION, RECORD_ACTIVATION);
@@ -800,26 +825,56 @@ fn step_11_sets_the_forced_lowest_level() {
     }
 }
 
-/// Review r1 of #609, item c, and review r1 of #617, item 1: a non-zero `AkPlayingId` counts as a recorded looping
-/// sound (the audio layer is absent); a `SourceComponent` with a zero playing id is the test the note did not read,
-/// `NotYet { NotRead }`, before any write; and that refusal interns no parameter name (item 3).
+/// `NATIVE_PARTICLE_ACTIVATION_GAPS.md` §2: the looping-sound playing test requires BOTH `SourceComponent != None`
+/// AND `AkPlayingId != 0`. Either half alone is not playing (completes cleanly and zeroes `LoopingAkPlayingInfo`);
+/// both set together refuse `LayerAbsent(AUDIO_LAYER)` without interning `RColor`.
 #[test]
-fn a_looping_sound_is_recorded_by_its_playing_id_only() {
+fn a_looping_sound_requires_both_source_component_and_nonzero_playing_id() {
+    // 1. SourceComponent != None with AkPlayingId == 0 -> not playing, completes and zeroes LoopingAkPlayingInfo.
     let mut x = slice();
     let c = x.held();
     x.set(c, "AudioEnabled", Value::Bool(true));
+    x.set(c, "bStartEventPlayed", Value::Bool(true));
     let source = make(&mut x.vm, "Engine.AkComponent");
     let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("SourceComponent", Value::Object(Some(source)))]);
     x.set(c, "LoopingAkPlayingInfo", info);
-    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "the fixture has no RColor name");
-    refused(&mut x, Missing::NotRead, LOOPING_UNREAD, RECORD_ACTIVATION);
-    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "not interned by a refusal");
+    x.call().unwrap();
+    assert_eq!(x.get(c, "bStartEventPlayed"), Value::Bool(false));
+    assert_eq!(
+        ow_attr::eval::field(&x.vm.space, &x.get(c, "LoopingAkPlayingInfo"), "SourceComponent").unwrap(),
+        &Value::Object(None)
+    );
+    assert_eq!(
+        ow_attr::eval::field(&x.vm.space, &x.get(c, "LoopingAkPlayingInfo"), "AkPlayingId").unwrap(),
+        &Value::Int(0)
+    );
+
+    // 2. SourceComponent == None with AkPlayingId != 0 -> not playing, completes and zeroes LoopingAkPlayingInfo.
     let mut x = slice();
     let c = x.held();
     x.set(c, "AudioEnabled", Value::Bool(true));
     let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("AkPlayingId", Value::Int(7))]);
     x.set(c, "LoopingAkPlayingInfo", info);
+    x.call().unwrap();
+    assert_eq!(
+        ow_attr::eval::field(&x.vm.space, &x.get(c, "LoopingAkPlayingInfo"), "AkPlayingId").unwrap(),
+        &Value::Int(0)
+    );
+
+    // 3. BOTH SourceComponent != None AND AkPlayingId != 0 -> LayerAbsent(AUDIO_LAYER), RColor not interned.
+    let mut x = slice();
+    let c = x.held();
+    x.set(c, "AudioEnabled", Value::Bool(true));
+    let source = make(&mut x.vm, "Engine.AkComponent");
+    let info = with(
+        &x.vm,
+        &x.get(c, "LoopingAkPlayingInfo"),
+        &[("SourceComponent", Value::Object(Some(source))), ("AkPlayingId", Value::Int(7))],
+    );
+    x.set(c, "LoopingAkPlayingInfo", info);
+    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "the fixture has no RColor name");
     refused(&mut x, Missing::LayerAbsent(AUDIO_LAYER), OLD_AUDIO, RECORD_ACTIVATION);
+    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "not interned by a refusal");
 }
 
 /// Review r1 of #609, item d: the plan holds the whole `InstanceParameters` value (the "RColor" entry built), and the
@@ -870,7 +925,7 @@ fn a_template_object_gets_set_templates_own_writes_only() {
     let (p, d) = (x.pickup, x.defaults);
     x.set(p, "PickupParticleComponent", Value::Object(Some(d)));
     let mut s = Setup::new(&x.vm, d, false, ParticleEngineFlags::SLICE);
-    s.set_template(x.template).unwrap();
+    s.set_template(Some(x.template)).unwrap();
     let names: Vec<&str> = s.writes.iter().map(|w| w.1).collect();
     assert_eq!(names, ["bIsViewRelevanceDirty", "bWasCompleted", "Template", "WarmupTime", "bAcceptsLights"]);
     x.call().unwrap();
@@ -1036,4 +1091,221 @@ fn malformed_inputs_are_data_errors_naming_the_field() {
 fn reference_binds_nothing() {
     let x = fx_with(ParityMode::Reference, true, true);
     assert!(!x.vm.has_native(SPAWN_PICKUP_PARTICLES));
+}
+
+/// `NATIVE_PARTICLE_ACTIVATION_GAPS.md` §2: destroyed component skips reading `Template` (even unloaded) while still
+/// clearing `bStartEventPlayed` and zeroing `LoopingAkPlayingInfo`; ownerless component in a game session does not
+/// post `StopAudioEvent`.
+#[test]
+fn stop_audio_destroyed_skips_template_and_ownerless_skips_stop_event() {
+    let mut x = slice();
+    let c = x.held();
+    let u = x.unloaded;
+    x.set(c, "Template", Value::Object(Some(u)));
+    x.set(c, "AudioEnabled", Value::Bool(true));
+    x.set(c, "bStartEventPlayed", Value::Bool(true));
+    let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("AkPlayingId", Value::Int(9))]);
+    x.set(c, "LoopingAkPlayingInfo", info);
+    x.vm.space.heap.get_mut(c).unwrap().destroyed = true;
+    run_set_template(&mut x.vm, c, None).unwrap();
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, u), "destroyed StopAudio must not load or refuse unloaded template");
+    assert_eq!(x.get(c, "bStartEventPlayed"), Value::Bool(false));
+    assert_eq!(
+        ow_attr::eval::field(&x.vm.space, &x.get(c, "LoopingAkPlayingInfo"), "AkPlayingId").unwrap(),
+        &Value::Int(0)
+    );
+
+    // Ownerless component in a game session with old StopAudioEvent set does NOT post StopAudioEvent.
+    let mut x = slice();
+    let c = x.held();
+    let (old, event) = (make(&mut x.vm, "Engine.ParticleSystem"), make(&mut x.vm, "Engine.AkEvent"));
+    x.set(old, "StopAudioEvent", Value::Object(Some(event)));
+    x.set(c, "Template", Value::Object(Some(old)));
+    x.set(c, "Owner", Value::Object(None));
+    x.set(c, "AudioEnabled", Value::Bool(true));
+    x.set(c, "bStartEventPlayed", Value::Bool(true));
+    run_set_template(&mut x.vm, c, None).unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(None));
+    assert_eq!(x.get(c, "bStartEventPlayed"), Value::Bool(false));
+}
+
+/// `NATIVE_PARTICLE_ACTIVATION_GAPS.md` §3: single-hop `PhysxParticleSystemRef` swap against `EngineObject.PhysXLevel`.
+#[test]
+fn physx_template_swap_single_hop_and_level_matching() {
+    let mut x = slice();
+    let root = x.vm.find_class("Engine.Object").unwrap();
+    let eng_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Engine.ToyEngineForPhysX",
+            Some(root),
+            vec![ow_object::layout::PropertyDecl::new(
+                x.vm.space.names.intern("PhysXLevel"),
+                PropKind::Int,
+            )],
+        )
+        .unwrap();
+    let eng = x.vm.instantiate(eng_cls, "ToyEng").unwrap();
+    x.vm.add_service(ow_world::world::online::EngineObject(eng)).unwrap();
+
+    let c = x.held();
+    let t1 = make(&mut x.vm, "Engine.ParticleSystem");
+    let t2 = make(&mut x.vm, "Engine.ParticleSystem");
+    let t3 = make(&mut x.vm, "Engine.ParticleSystem");
+    x.set(t1, "PhysxParticleSystemRef", Value::Object(Some(t2)));
+    x.set(t1, "bLoadIfPhysXLevel1", Value::Bool(true));
+    // Give t2 its own PhysxParticleSystemRef to verify single-hop (never swaps a second time to t3).
+    x.set(t2, "PhysxParticleSystemRef", Value::Object(Some(t3)));
+    x.set(t2, "bLoadIfPhysXLevel1", Value::Bool(true));
+    let lod_lit = x.lod(true);
+    x.set(t2, "LODSettings", Value::array(vec![lod_lit]));
+
+    // Level 0 does not match bLoadIfPhysXLevel1 -> keeps t1.
+    x.set(eng, "PhysXLevel", Value::Int(0));
+    run_set_template(&mut x.vm, c, Some(t1)).unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(Some(t1)));
+    assert_eq!(x.get(c, "bAcceptsLights"), Value::Bool(false));
+
+    // Level 1 matches bLoadIfPhysXLevel1 -> single-hop swap to t2 (not t3!), taking t2's LODSettings.
+    x.set(eng, "PhysXLevel", Value::Int(1));
+    run_set_template(&mut x.vm, c, Some(t1)).unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(Some(t2)));
+    assert_eq!(x.get(c, "bAcceptsLights"), Value::Bool(true));
+
+    // Out-of-range level (3) does not match -> keeps t1.
+    x.set(eng, "PhysXLevel", Value::Int(3));
+    run_set_template(&mut x.vm, c, Some(t1)).unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(Some(t1)));
+
+    // Unloaded PhysxParticleSystemRef when level matches -> NotPorted without loading.
+    let u = x.unloaded;
+    x.set(t1, "PhysxParticleSystemRef", Value::Object(Some(u)));
+    x.set(eng, "PhysXLevel", Value::Int(1));
+    let err = run_set_template(&mut x.vm, c, Some(t1)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, u));
+}
+
+/// `NATIVE_PARTICLE_ACTIVATION_GAPS.md` §4: refined `static_owner` excludes destroyed and template/CDO owners, and
+/// ownerless attached inactive `UpdateTransform` is an exact no-op.
+#[test]
+fn refined_static_owner_and_inactive_ownerless_transform_are_no_ops() {
+    // 1. Destroyed bStatic owner is excluded from static_owner -> SetTemplate succeeds.
+    let mut x = fx();
+    let c = x.held();
+    let p = x.pickup;
+    x.set(c, "Owner", Value::Object(Some(p)));
+    x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
+    x.set(p, "bStatic", Value::Bool(true));
+    x.vm.space.heap.get_mut(p).unwrap().destroyed = true;
+    run_set_template(&mut x.vm, c, Some(x.template)).unwrap();
+    assert_eq!(x.get(c, "bNeedsReattach"), Value::Bool(true));
+
+    // 2. Class-default (template) bStatic owner is excluded from static_owner -> SetTemplate succeeds.
+    let mut x = fx();
+    let c = x.held();
+    let cdo = x.vm.defs.class_default(&mut x.vm.space, "WillowGame.WillowPickup").unwrap();
+    x.set(c, "Owner", Value::Object(Some(cdo)));
+    x.set(cdo, "Components", Value::array(vec![Value::Object(Some(c))]));
+    x.set(cdo, "bStatic", Value::Bool(true));
+    run_set_template(&mut x.vm, c, Some(x.template)).unwrap();
+    assert_eq!(x.get(c, "bNeedsReattach"), Value::Bool(true));
+
+    // 3. Ownerless attached INACTIVE component (bIsActive == false): UpdateTransform is an exact no-op!
+    let mut x = fx();
+    let c = x.held();
+    x.set(c, "Owner", Value::Object(None));
+    x.set(c, "bAttached", Value::Bool(true));
+    x.set(c, "bAutoActivate", Value::Bool(false));
+    x.set(c, "bIsActive", Value::Bool(false));
+    x.call().unwrap();
+    assert_eq!(x.get(c, "bIsActive"), Value::Bool(false));
+    assert_eq!(x.get(c, "bNeedsUpdateTransform"), Value::Bool(true));
+}
+
+/// `NATIVE_PARTICLE_ACTIVATION_GAPS.md` §7: `SetTemplate(None)` writes the full null-template reset & tail without
+/// setting `bNeedsReattach` or activating, and `!particles_allowed` writes only `Template := None`.
+#[test]
+fn set_template_none_full_rule_and_particles_disallowed() {
+    let mut x = slice();
+    let c = x.held();
+    let old = x.template;
+    x.set(c, "Template", Value::Object(Some(old)));
+    x.set(c, "WarmupTime", Value::Float(1.5));
+    x.set(c, "bAcceptsLights", Value::Bool(true));
+    x.set(c, "bIsActive", Value::Bool(true));
+    x.set(c, "bWasCompleted", Value::Bool(true));
+    x.set(c, "bIsViewRelevanceDirty", Value::Bool(false));
+    x.set(c, "bStartEventPlayed", Value::Bool(true));
+    x.set(c, "bNeedsReattach", Value::Bool(false));
+    x.set(c, "AudioEnabled", Value::Bool(true));
+
+    run_set_template(&mut x.vm, c, None).unwrap();
+    assert_eq!(x.get(c, "bIsViewRelevanceDirty"), Value::Bool(true));
+    assert_eq!(x.get(c, "bWasCompleted"), Value::Bool(false));
+    assert_eq!(x.get(c, "bIsActive"), Value::Bool(false));
+    assert_eq!(x.get(c, "bStartEventPlayed"), Value::Bool(false));
+    assert_eq!(x.get(c, "Template"), Value::Object(None));
+    assert_eq!(x.get(c, "bAcceptsLights"), Value::Bool(false));
+    assert_eq!(x.get(c, "WarmupTime"), Value::Float(0.0));
+    assert_eq!(x.get(c, "bNeedsReattach"), Value::Bool(false), "SetTemplate(None) skips BeginDeferredReattach");
+
+    // With particles_allowed == false: writes only Template := None (leaves bIsViewRelevanceDirty and WarmupTime alone).
+    let no_particles = ParticleEngineFlags { particles_allowed: false, ..ParticleEngineFlags::SLICE };
+    let mut y = slice_with(Opts { flags: Some(no_particles), ..OPTS });
+    let c2 = y.held();
+    y.set(c2, "Template", Value::Object(Some(y.template)));
+    y.set(c2, "bIsViewRelevanceDirty", Value::Bool(false));
+    y.set(c2, "WarmupTime", Value::Float(2.0));
+    run_set_template(&mut y.vm, c2, None).unwrap();
+    assert_eq!(y.get(c2, "Template"), Value::Object(None));
+    assert_eq!(y.get(c2, "bIsViewRelevanceDirty"), Value::Bool(false));
+    assert_eq!(y.get(c2, "WarmupTime"), Value::Float(2.0));
+}
+
+/// `NATIVE_PARTICLE_ACTIVATION_GAPS.md` §8: `ActivateSystem` with `Template == None` executes all component-level
+/// steps while skipping template timings, StopAudio, and inner InitParticles.
+#[test]
+fn activate_system_with_none_template_runs_component_level_steps() {
+    let lowest = ParticleEngineFlags { force_lowest: true, ..ParticleEngineFlags::SLICE };
+    let mut x = slice_with(Opts { flags: Some(lowest), ..OPTS });
+    let c = x.held();
+    let p = x.pickup;
+    x.set(c, "Owner", Value::Object(Some(p)));
+    x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
+    x.set(c, "Template", Value::Object(None));
+    x.set(c, "EmitterDelay", Value::Float(3.5));
+    x.set(c, "AudioEventDelay", Value::Float(1.25));
+    x.set(c, "WarmupTime", Value::Float(0.0));
+    x.set(c, "bWasDeactivated", Value::Bool(true));
+    x.set(c, "bWasCompleted", Value::Bool(true));
+    x.set(c, "bSuppressSpawning", Value::Bool(true));
+    x.set(c, "bIsActive", Value::Bool(false));
+    x.set(c, "bHasBeenActivated", Value::Bool(false));
+    x.set(c, "bJustAttached", Value::Bool(false));
+    x.set(c, "AccumTickTime", Value::Float(9.0));
+    x.set(c, "LastRenderTime", Value::Float(-1.0));
+
+    run_activate_system(&mut x.vm, c, true).unwrap();
+    assert_eq!(x.get(c, "bJustAttached"), Value::Bool(true));
+    assert_eq!(x.get(c, "EmitterDelay"), Value::Float(3.5), "step 4 skipped");
+    assert_eq!(x.get(c, "AudioEventDelay"), Value::Float(1.25), "step 4 skipped");
+    assert_eq!(x.get(c, "bIsActive"), Value::Bool(true));
+    assert_eq!(x.get(c, "bHasBeenActivated"), Value::Bool(true));
+    assert_eq!(x.get(c, "bWasCompleted"), Value::Bool(false));
+    assert_eq!(x.get(c, "bSuppressSpawning"), Value::Bool(false));
+    assert_eq!(x.get(c, "bWasDeactivated"), Value::Bool(false));
+    assert_eq!(x.get(c, "bOverrideLODMethod"), Value::Bool(true));
+    assert_eq!(x.get(c, "LODMethod"), Value::Byte(1));
+    assert_eq!(x.get(c, "AccumTickTime"), Value::Float(0.0));
+    assert_eq!(x.get(c, "LastRenderTime"), Value::Float(0.0));
+
+    // Non-zero component WarmupTime with Template == None still hits PARTICLE_LAYER (WARM_UP) before any write.
+    x.set(c, "WarmupTime", Value::Float(0.25));
+    let w_before = x.vm.space.heap.committed_writes();
+    let err = run_activate_system(&mut x.vm, c, false).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent(PARTICLE_LAYER)), "{err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), w_before, "write-free preflight on WARM_UP");
 }

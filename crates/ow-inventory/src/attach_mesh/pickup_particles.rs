@@ -329,7 +329,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
             required(vm, o, name, WHAT)?;
             s.planned(o, name, v);
         }
-        s.set_template(template)?;
+        s.set_template(Some(template))?;
         // 6. #581's step 6: the absolute flags and Rotation.
         s.set(c, "AbsoluteTranslation", Value::Bool(false))?;
         s.set(c, "AbsoluteRotation", Value::Bool(true))?;
