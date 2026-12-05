@@ -224,7 +224,7 @@ establishes why binding a shared cooked `AIDefinition` asset onto `AIComponent.A
 
 | Cooked asset (`Ice_Dynamic.upk`) | `NodeList` entries | Non-null `Action` templates | Non-null `Resource` entries | Non-default `AI` / `NextTimedRun` / `NextTimedFail` |
 |---|---|---|---|---|
-| `GD_PrimalBeastAdult.Character.AIDef_PrimalBeastAdult` | 14 | 10 (cooked `ActionSequence` sub-exports) | 3 (`AIResource_Leap` on indices 9 and 10; `AIResource_Throw` on index 11) | 0 / 0 / 0 |
+| `GD_PrimalBeastAdult.Character.AIDef_PrimalBeastAdult` | 14 | 10 (cooked `ActionSequence` sub-exports) | 3 (2 `AIResource_Leap`, 1 `AIResource_Throw`) | 0 / 0 / 0 |
 | `GD_PrimalBeastBaby.Character.AIDef_PrimalBeastBaby` | 7 | 5 (cooked `ActionSequence` sub-exports) | 0 | 0 / 0 / 0 |
 
 Those `NodeList[*].Action` references are **shared cooked package archetype templates**, never per-AI runtime instances.
@@ -254,7 +254,12 @@ behavioural rules (**UNVERIFIED** in game):
   then **unconditionally invokes `AIDefinition.Reset()`**, and zeroes the caller's reference (`AIComponent.AIDef =
   None`). `AIDefinition.Reset()` unconditionally walks every entry of `NodeList`: it clears `node.AI` to `None`, hands
   every non-null `node.Action` to `AIFactoryBase.ReturnActionSequence` (which zeroes `node.Action` to `None`), and
-  zeroes `NextTimedRun` and `NextTimedFail`.
+  zeroes `NextTimedRun` and `NextTimedFail`. *(Unresolved edge case — **UNVERIFIED** in game: because `ReturnAIDef`
+  and `ReturnActionSequence` leave any pre-existing matching pool record in place while appending another inactive
+  record, returning an object that already has a record in `AIDefinitionRecords` or `ActionSequences` could leave
+  duplicate entries so a second `GetAIDef`/`GetActionSequence` pop could hand out the same object while it is still
+  owned; the Off contract below treats duplicate-return of an already-pooled object as an explicit write-free
+  `NotPorted` boundary until resolved before implementing pooled cloning.)*
 - **Unconditional `AIFactoryBase.ReturnActionSequence` and `ActionSequence.Reset`:** `ReturnActionSequence` mirrors
   `ReturnAIDef` over `ActionSequences`: it clears `InUse` to `0` on any matching record, unconditionally appends a
   timestamped inactive record whenever a world exists, **unconditionally invokes `ActionSequence.Reset()`**, and zeroes
@@ -291,20 +296,26 @@ corrupt the shared cooked asset on the first `ClearState()` call.
   Step 2 path with zero `NotPorted` refusals. Any harness or future `InitAI` implementation that populates
   `AIComponent.AIDef` must bind a **private per-AI runtime clone** (with per-AI cloned actions), never the shared
   cooked package asset.
-- **`AIComponent.ClearState` guard on shared vs private `AIDef` (`crates/ow-combat/src/l3_death_tail.rs`):**
-  - Keep the strict write-free `NotPorted` refusal for any shared cooked package `AIDefinition` (or unverified-ownership
-    definition) carrying non-null `NodeList[*].Action` or non-default node fields, protecting shared cooked archetypes
-    from destructive reset.
+- **`AIComponent.ClearState` guard on shared vs private `AIDef` (`crates/ow-combat/src/l3_death_tail.rs`, follow-up
+  work in PR `#906` — `origin/main` still returns `NotRead` for every non-null `AIDef` without inspecting
+  `NodeList`):**
+  - In follow-up work (PR `#906` and future pooled-cloning lanes), keep the strict write-free `NotPorted` refusal for
+    any shared cooked package `AIDefinition` (or unverified-ownership definition) carrying non-null `NodeList[*].Action`
+    or non-default node fields, protecting shared cooked archetypes from destructive reset.
   - On a **proven-private per-component runtime `AIDef` clone** whose `NodeList` carries non-null `Action` entries, keep
-    `NotPorted` until `TheAIFactory` pooling is wired in Off. Once `TheAIFactory` pooling is wired, preflight
-    write-free and load-free (checking residency only on dereferenced objects) across `AIDef.NodeList`, every non-null
-    `node.Action` and recursively its `ParentSequence` / `ChildSequence` (with a cycle guard), `TheAIFactory`
-    (`AIDefinitionRecords`, `ActionSequences`, `TimeStampedRecordLifetime`), and any `ScriptCleanUp` override before the
-    first write; then commit resource release, `ReturnAIDef`, `AIDefinition.Reset`, `ReturnActionSequence`,
-    `ActionSequence.Reset` (dispatching `ScriptCleanUp()`, returning `ParentSequence` and `ChildSequence`, calling
-    `EndLatentAction()`, clearing `bInitialized`/`bDoWorkFinished`/`bInAtomicSection`, `AttachedRule`, `MyRuleEngine`,
-    and `TheAIFactory`, and zeroing `node.Action`), and `AIComponent.AIDef = None`. If a non-stock `ScriptCleanUp`
-    override refuses after an earlier write has committed, surface the refusal with `after_partial_writes`.
+    `NotPorted` until `TheAIFactory` pooling is wired in Off. Before implementing pooled cloning, resolve or preserve
+    the **duplicate-return ownership boundary** (`UNVERIFIED` in game): if a returned `AIDef` or `ActionSequence`
+    already has a record in `AIDefinitionRecords` / `ActionSequences`, refuse write-free with typed `NotPorted` rather
+    than appending a duplicate pool record that a later `GetAIDef`/`GetActionSequence` pop could hand out while still
+    owned. Once `TheAIFactory` pooling is wired, preflight write-free and load-free (checking residency only on
+    dereferenced objects) across `AIDef.NodeList`, every non-null `node.Action` and recursively its `ParentSequence` /
+    `ChildSequence` (with a cycle guard), `TheAIFactory` (`AIDefinitionRecords`, `ActionSequences`,
+    `TimeStampedRecordLifetime`), and any `ScriptCleanUp` override before the first write; then commit resource release,
+    `ReturnAIDef`, `AIDefinition.Reset`, `ReturnActionSequence`, `ActionSequence.Reset` (dispatching `ScriptCleanUp()`,
+    returning `ParentSequence` and `ChildSequence`, calling `EndLatentAction()`, clearing
+    `bInitialized`/`bDoWorkFinished`/`bInAtomicSection`, `AttachedRule`, `MyRuleEngine`, and `TheAIFactory`, and zeroing
+    `node.Action`), and `AIComponent.AIDef = None`. If a non-stock `ScriptCleanUp` override refuses after an earlier
+    write has committed, surface the refusal with `after_partial_writes`.
 
 ---
 

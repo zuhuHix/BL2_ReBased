@@ -7,12 +7,15 @@ contracts from [NATIVE_AI_CLEAR_STATE.md](../../verification/NATIVE_AI_CLEAR_STA
 
 ### Context
 
-Combining `adopt` preloading of `AIDef_PrimalBeastAdult` / `AIDef_PrimalBeastBaby` with the aligned
-`AIComponent.ClearState` contract (`2026-12-05-40`) caused all five combat links (L3, L4, L5, L13, L14) to stop at
-`AIComponent.ClearState: non-null AITreeData.Action requires TheAIFactory action pool return`. This decision records
-the cooked `Ice_Dynamic.upk` `NodeList` census and the exact native rules of `AIFactoryBase.ReturnAIDef`,
-`AIDefinition.Reset`, `AIFactoryBase.ReturnActionSequence`, `ActionSequence.Reset`, `AIFactoryBase.GetAIDef`,
-`AIFactoryBase.GetActionSequence`, `AIComponent.InitAI`, and spawn-time `AIComponent.AIDef` ownership.
+In a pre-landing integration probe combining PR `#906` (`fix/rust-add-hit-location`, which adds `NodeList` inspection
+to `AIComponent.ClearState` under `2026-12-05-40`) and PR `#909` (`fix/rust-combat-awareness-wiring`, which preloads
+`AIDef_PrimalBeastAdult` / `AIDef_PrimalBeastBaby` during `adopt`), all five combat links (L3, L4, L5, L13, L14)
+stopped at `AIComponent.ClearState: non-null AITreeData.Action requires TheAIFactory action pool return`. (On
+`origin/main`, `crates/ow-combat/src/l3_death_tail.rs:679` still returns `NotRead` for every non-null `AIDef` and does
+not inspect `NodeList`.) This decision records the cooked `Ice_Dynamic.upk` `NodeList` census and the exact native
+rules of `AIFactoryBase.ReturnAIDef`, `AIDefinition.Reset`, `AIFactoryBase.ReturnActionSequence`,
+`ActionSequence.Reset`, `AIFactoryBase.GetAIDef`, `AIFactoryBase.GetActionSequence`, `AIComponent.InitAI`, and
+spawn-time `AIComponent.AIDef` ownership.
 
 ### Decision
 
@@ -62,11 +65,14 @@ zero production code changed here):
      until `InitAI` creates a private per-AI runtime clone. Leaving `AIComponent.AIDef == None` matches the real engine
      at spawn, lets `WillowGameInfo.ResetAI` run cleanly (`ai_def == None` heals and skips `AIDef.OnReset`), and lets
      `AIComponent.ClearState` take its exact no-op Step 2 path without corrupting shared cooked `Action` templates.
-   - **`AIComponent.ClearState` (`crates/ow-combat/src/l3_death_tail.rs`):** retains the strict write-free `NotPorted`
-     refusal for any shared cooked / unverified-ownership `AIDef` carrying non-null `Action` or non-default node fields.
-     For proven-private runtime `AIDef` clones, documents the full write-free preflight and commit contract for
-     `TheAIFactory` return/reset (`after_partial_writes` if a non-stock `ScriptCleanUp` override refuses after earlier
-     writes).
+   - **`AIComponent.ClearState` (`crates/ow-combat/src/l3_death_tail.rs`, follow-up work in PR `#906` — `origin/main`
+     still returns `NotRead` for every non-null `AIDef` without inspecting `NodeList`):** in follow-up work (PR `#906`
+     and future pooled-cloning lanes), retain the strict write-free `NotPorted` refusal for any shared cooked /
+     unverified-ownership `AIDef` carrying non-null `Action` or non-default node fields. For proven-private runtime
+     `AIDef` clones, documents the full write-free preflight and commit contract for `TheAIFactory` return/reset
+     (keeping duplicate-return of an already-pooled `AIDef` or `ActionSequence` explicitly unresolved as a write-free
+     `NotPorted` / `UNVERIFIED` boundary until resolved before pooled cloning lands, and marking any post-write
+     `ScriptCleanUp` refusal `after_partial_writes`).
 
 ### Verification
 

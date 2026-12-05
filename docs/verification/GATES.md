@@ -61,19 +61,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
-36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 resolves the 14/14 combat-link
-blocker between `adopt` `AIDef` preloading and `AIComponent.ClearState`: (1) cooked `Ice_Dynamic.upk` census shows
-`AIDef_PrimalBeastAdult` carries 10 cooked `Action` templates (and 3 `Resource` entries) across 14 `NodeList` entries
-and `AIDef_PrimalBeastBaby` carries 5 cooked `Action` templates (0 `Resource`) across 7 entries; (2) in
-`Borderlands2.exe`, `AIFactoryBase.ReturnAIDef`, `AIDefinition.Reset`, `AIFactoryBase.ReturnActionSequence`, and
-`ActionSequence.Reset` run unconditionally (never skipping reset when absent from `AIDefinitionRecords`), wiping every
-`NodeList[*].Action` to `None`, running `ActionSequence.ScriptCleanUp` (empty on `ActionSequence` and `Action_Patrol`),
-returning `ParentSequence`/`ChildSequence`, calling `EndLatentAction`, and clearing flags/rule/factory pointers; (3)
-`Default__WillowAIComponent` and `WillowMind.Possess` / `InitializeCharacterClass` / `PostSpawn` all leave
-`AIComponent.AIDef == None` until `InitAI` binds a private per-AI runtime clone via `TheAIFactory.GetAIDef` /
-`GetActionSequence` (while the cooked asset stays on `AIClass.AIDef`); so `adopt` must preload `AIClass.AIDef`
-without binding the shared cooked asset onto `AIComponent.AIDef` (unblocking L3, L4, L5, L13, L14 in `ResetAI` and
-`ClearState` cleanly). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-52`.
+36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis and
+proposed follow-up fix (no code landed on `main` and no measured gate result yet) for the pre-landing integration
+blocker observed when combining `#906` (`ClearState` `NodeList` guard) and `#909` (`adopt` `AIDef` preloading): (1)
+cooked `Ice_Dynamic.upk` census shows `AIDef_PrimalBeastAdult` carries 10 cooked `Action` templates (and 3 `Resource`
+entries) across 14 `NodeList` entries and `AIDef_PrimalBeastBaby` carries 5 cooked `Action` templates (0 `Resource`)
+across 7 entries; (2) in `Borderlands2.exe`, `AIFactoryBase.ReturnAIDef`, `AIDefinition.Reset`,
+`AIFactoryBase.ReturnActionSequence`, and `ActionSequence.Reset` run unconditionally (never skipping reset when absent
+from `AIDefinitionRecords`), wiping every `NodeList[*].Action` to `None`, running `ActionSequence.ScriptCleanUp` (empty
+on `ActionSequence` and `Action_Patrol`), returning `ParentSequence`/`ChildSequence`, calling `EndLatentAction`, and
+clearing flags/rule/factory pointers; (3) `Default__WillowAIComponent`, `WillowMind.Possess` /
+`InitializeCharacterClass`, and `WillowAIPawn.PostSpawn` all leave `AIComponent.AIDef == None` until `InitAI` binds a
+private per-AI runtime clone via `TheAIFactory.GetAIDef` / `GetActionSequence` (while the cooked asset stays on
+`AIClass.AIDef`); so the proposed follow-up fix has `adopt` preload `AIClass.AIDef` without binding the shared cooked
+asset onto `AIComponent.AIDef` (expected to unblock L3, L4, L5, L13, L14 in `ResetAI` and `ClearState` once implemented
+and measured). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-52`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
