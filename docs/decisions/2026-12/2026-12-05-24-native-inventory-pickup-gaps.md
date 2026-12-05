@@ -1,4 +1,4 @@
-# Native rules for remaining `ow-inventory` pickup, targeting, and cost gaps
+## 2026-12-05: Native rules for remaining ow-inventory pickup, targeting, and cost gaps
 
 AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-INVENTORY-PICKUP-GAPS` (docs only, clean room, closing
 the remaining `NotRead` stops across `crates/ow-inventory/src/pickup.rs`, `pickup_targeting.rs`, and `pickup_cost.rs`).
