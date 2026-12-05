@@ -103,9 +103,44 @@ pub const CURRENCY_ENTRIES: usize = 13;
 /// The stream the two `GenerateUniqueID` draws come from (module documentation).
 pub const ID_STREAM: CrtStream = CrtStream::LootPool;
 
-/// Binds the four natives in Off, by function path: a function confirmed absent (no declaration, no code layer or no
-/// export there) is skipped, every other lookup failure is returned unchanged (review r2 of #462), and a key some
-/// other pack bound first is left alone.
+/// Resolves `path` without masking real package load/corruption errors (`ow-combat/src/dialog_templates.rs` pattern):
+/// skips confirmed `PackageNotFound` while still binding manually declared in-memory functions and propagating real
+/// package corruption errors.
+fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let pkg_name = path.split('.').next().unwrap_or("");
+    let pkg = ow_core::PackageName::parse(pkg_name).map_err(|e| VmError::Script {
+        function: path.to_string(),
+        message: format!("invalid package name: {e}"),
+    })?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: path.to_string(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        match vm.find_function_if_any(path) {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Binds the five natives in Off, by function path: a function confirmed absent (no declaration, no code layer,
+/// missing package file, or no export there) is skipped, every other lookup failure is returned unchanged (review r2
+/// of #462), and a key some other pack bound first is left alone.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
@@ -121,7 +156,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         (GET_INVENTORY_SPACE_REQUIREMENT, Rc::new(get_inventory_space_requirement)),
     ];
     for (path, f) in natives {
-        let Some(id) = vm.find_function_if_any(path)? else {
+        let Some(id) = find_optional_function_if_any(vm, path)? else {
             continue;
         };
         if !vm.function(id).is_some_and(|d| d.is_native()) {
@@ -254,7 +289,7 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
         let r = vm.defs.ensure_loaded(&mut vm.space, definition);
         let log = vm.defs.take_log();
         vm.log.extend(log);
-        r.map_err(VmError::Def)?;
+        r?;
     }
     let raw = crate::equip::required(vm, definition, "MonetaryValue", NATIVE)?;
     let init = ow_attr::eval::init_data(&vm.space, &raw)?;
@@ -338,16 +373,19 @@ pub const READ_ITEM_CLASSES: [&str; 9] = [
     "WillowGame.WillowUsableCustomizationItem",
 ];
 
-/// The exact base, which answers None (section 3, step 3).
+/// The exact base classes that answer None (NATIVE_INVENTORY_DEFINITION.md section 3 step 3;
+/// NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2: `Engine.Weapon` inherits `Engine.WillowInventory`'s rule, completing
+/// all 15 `WillowInventory` classes in the nine cooked code packages; UNVERIFIED).
 pub const INVENTORY_BASE: &str = "Engine.WillowInventory";
+pub const WEAPON_BASE: &str = "Engine.Weapon";
 
 fn definition_not_read(what: String) -> VmError {
     NotYet::not_read(what, DEFINITION_RECORD).into()
 }
 
-/// `GetInventoryDefinition()`'s answer for the inventory `me` (NATIVE_INVENTORY_DEFINITION.md section 3): the field
-/// is chosen by `me`'s exact class, never by which field is set, and is answered as stored. It reads nothing else and
-/// writes nothing.
+/// `GetInventoryDefinition()`'s answer for the inventory `me` (NATIVE_INVENTORY_DEFINITION.md section 3;
+/// NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2): the field is chosen by `me`'s exact class, never by which field is
+/// set, and is answered as stored. It reads nothing else and writes nothing.
 pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, VmError> {
     const NATIVE: &str = "GetInventoryDefinition";
     let class = vm.space.heap.get(me)?.class;
@@ -359,12 +397,12 @@ pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, Vm
         "WeaponTypeDefinition"
     } else if is(&READ_ITEM_CLASSES) {
         "ItemDefinition"
-    } else if is(&[INVENTORY_BASE]) {
+    } else if is(&[INVENTORY_BASE, WEAPON_BASE]) {
         // Step 3: None, with no diagnostic (the game's log line changes no state script can see).
         return Ok(None);
     } else {
-        // Step 4: a plain Engine.Weapon, a subclass outside the two trees, or a descendant beyond the thirteen read
-        // classes; its engine rule was not read.
+        // Step 4: a subclass outside the two trees or a descendant beyond the 15 read classes; its engine rule was
+        // not read.
         let path = classes.layout(class).path().as_str().to_string();
         return Err(definition_not_read(format!(
             "{NATIVE} on a {path}: a class whose engine rule was not read"
