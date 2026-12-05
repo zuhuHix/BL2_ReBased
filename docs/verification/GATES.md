@@ -60,6 +60,19 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-L13-INJURED-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l13-injured-tail-natives from
+main 51358c50):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_L13_INJURED_TAIL.md traces the full L13 `go_down`
+-> `injured.BeginState` -> `SwitchToSidearm` -> `GoToInjuredAndTargeted` -> `PlayerTick` call chain, inventories
+already-bound vs. already-documented-elsewhere vs. newly read natives, reads 13 newly reached natives
+(`WillowPlayerController.SetupPostProcessOverlay`, `UpdatePlayerPostProcessOverlay`, `TickPostProcessChainModifiers`,
+`NotifyInstinctSkillAction`, `WillowWeapon.bZoomed`, `WillowPawn.SetInstanceDataOwnerVisibility`,
+`WillowPlayerPawn.UpdateInjuredOverrideAnimNode`, `PlayerEventProviderDefinition.OnPlayerEvent`,
+`WillowBaseStats.IncrementIntStat` via `WillowPlayerStats`, `ActorComponent.SetTickGroup`,
+`PrimitiveComponent.SetAbsolute` / `SetOnlyOwnerSee` / `SetIgnoreOwnerHidden` / `SetDepthPriorityGroup` /
+`SetInWorldForeground`, and `ParticleSystemComponent.SetMaterialParameter` / `SetFloatParameter`), and proposes Hub
+rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved. UNVERIFIED in
+game. Decision `2026-12-05-NNN` (placeholder pending hub numbering).
+
 **ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
 docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
 Gemini 4 Neon). Docs only: no code, no test and no measured number changed. Evidence for future Off implementation in
