@@ -42,8 +42,8 @@ dependency, and no bounds check changed.
     `(0, 0, 0)` on `None` bone/mesh or unknown bone, falls back to the identity component-space matrix on empty
     `SpaceBases` (which still passes through `LocalToWorld` for `Space == 0`), and transforms component- or world-space
     bone translations otherwise; `PrimitiveComponent.SetRBCollidesWithChannel` toggles the channel flag in
-    `RBCollideWithChannels` and calls the rigid-body filter sync virtual (no-op without a live physics body;
-    `LayerAbsent` when a live rigid body is present).
+    `RBCollideWithChannels` and calls the rigid-body filter sync virtual (no-op without a live physics body; in
+    `ParityMode::Off`, refuses write-free with host `LayerAbsent` when a live rigid body is present).
   - **Presentation, audio, particles, and coordinated effects:** `MaterialInterface.GetMaterial` walks
     `MaterialInstance.Parent` with `ReentrantFlag` cycle protection to `Engine.Material` or `Engine.DefaultMaterial`;
     `ParticleSystemComponent.DeactivateSystem` sets `bSuppressSpawning`, `bWasDeactivated`, clears

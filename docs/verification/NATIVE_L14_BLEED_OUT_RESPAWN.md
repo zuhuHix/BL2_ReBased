@@ -84,11 +84,13 @@ Link 14 (`crates/ow-combat/src/run.rs`, `bleed_step` -> `bleed` -> `bleed_frame`
 
 ## 2. Group A — Pure Gameplay and State Bookkeeping Natives
 
-None of the ten natives in Group A require a headless presentation stand-in. Every `ParityMode::Off` contract below
-checks residency only for objects whose fields are actually read on the path taken (any unloaded dereferenced object
-returns typed `NotRead` before any write), validates reflected property declarations and argument kinds (`VmError::Script`
-on mismatch), dry-runs all heap/output writes before committing, and marks any error raised after a committed mutation
-with `after_partial_writes`. `ParityMode::Reference` remains unchanged.
+Nine of the ten natives in Group A require no headless presentation stand-in; `VehicleLifetimeManager.NotifySetCinematicMode`
+delegates to `Actor.SetHidden`, which requires `HeadlessPresentation` only when a vehicle whose `bHidden` changes has
+non-empty `Components` (section 2.9). Every `ParityMode::Off` contract below checks residency only for objects whose
+fields are actually read on the path taken (any unloaded dereferenced object returns typed `NotRead` before any write),
+validates reflected property declarations and argument kinds (`VmError::Script` on mismatch), dry-runs all heap/output
+writes before committing, and marks any error raised after a committed mutation with `after_partial_writes`.
+`ParityMode::Reference` remains unchanged.
 
 ### 2.1 `WillowGame.Skill.GetSkillState()`
 - **Signature:** `ESkillState GetSkillState()` (returns `ByteProperty` with enum `SkillDefinition.ESkillState`).
@@ -194,13 +196,16 @@ with `after_partial_writes`. `ParityMode::Reference` remains unchanged.
 - **Off contract:**
   - Require resident `WillowGlobals` receiver; read `TheVehicleLifetimeManager`. If already non-`None`, return it
     immediately without inspecting `WorldInfo`.
-  - **Pre-spawn preparation and checks (before calling `ow_world::actors::spawn`):** verify the actor spawning service
-    (`ow-world::actors`) is installed (typed `LayerAbsent` if absent); resolve `WorldInfo` (returning `None` with zero
-    writes when no world is present), require `WorldInfo` resident, and check `WorldInfo.NetMode` by enum name
-    `NM_Client` (never a hardcoded integer; on `NM_Client`, return `None` with zero writes). Confirm
-    `WillowGame.VehicleLifetimeManager` is registered in the class table as an `Engine.Actor` subclass (`NotRead` if
-    absent) and declares `Initialized` and `Actor.bNetDirty` as bool properties, and preflight the writeability of
-    `WillowGlobals.TheVehicleLifetimeManager` (`check_write_in`).
+  - **World / role check first, then creation-path preflight (before calling `ow_world::actors::spawn`):**
+    1. Resolve `WorldInfo` first: when no world is present, return `None` cleanly with zero writes (do not require the
+       actor spawning service). Otherwise require `WorldInfo` resident and check `WorldInfo.NetMode` by enum name
+       `NM_Client` (never a hardcoded integer); on `NM_Client`, return `None` cleanly with zero writes (again without
+       requiring the actor spawning service).
+    2. **Creation path only** (live world with `NetMode != NM_Client`): verify the actor spawning service
+       (`ow-world::actors`) is installed (typed `LayerAbsent` if absent), confirm `WillowGame.VehicleLifetimeManager` is
+       registered in the class table as an `Engine.Actor` subclass (`NotRead` if absent) and declares `Initialized` and
+       `Actor.bNetDirty` as bool properties, and preflight the writeability of `WillowGlobals.TheVehicleLifetimeManager`
+       (`check_write_in`).
   - **Write-counter capture and handling of every `ow_world::actors::spawn` result:** snapshot the VM write counters
     before calling `ow_world::actors::spawn` (because `spawn` itself may publish a cold class default object or perform
     pre-creation/post-creation mutations before failing, per `crates/ow-world/src/actors.rs`):
@@ -469,14 +474,18 @@ Section 5).
   - Validate receiver residency (`WillowEffectCoordinator`), argument types, and `Processes` / `SupportedEffects`
     declarations. Do **not** require residency on reference-only inputs (`Target` and `EffectOwner`) when their fields
     are not read.
-  - **Target-proxy check (for both `PushEffect` and `PopEffect`):** when `Target` is non-`None`, inspect `Target`'s
+  - **Target-proxy check and precedence (for both `PushEffect` and `PopEffect`):** evaluate this check on any non-`None`
+    `Target` **before** checking `TheDefinition == None`, matching native's target-unwrapping order. Inspect `Target`'s
     class on the handle (without loading `Target`) to check whether it implements the coordinator target-proxy
-    interface. If `Target` implements that proxy interface, refuse write-free with typed `NotRead` (proxy unwrapping is
-    not bound in Off); otherwise match/use `Target` directly by reference.
-  - **Exact no-op paths (always allowed without a stand-in, whether `HeadlessPresentation` is on or off):**
-    - `PushEffect`: when `Target` is `None` or `TheDefinition` is `None`, return `0.0` with zero writes.
-    - `PopEffect`: when `Target` is `None`, `TheDefinition` is `None`, or `Processes` has no entry matching `Target`
-      (after the proxy check above), return `false` with zero writes.
+    interface. If `Target` implements that proxy interface, refuse write-free with typed `NotRead` (even when
+    `TheDefinition` is `None`, because native invokes the proxy unwrapping virtual before checking `TheDefinition`);
+    otherwise match/use `Target` directly by reference.
+  - **Exact no-op paths (after the proxy check above; always allowed without a stand-in, whether `HeadlessPresentation`
+    is on or off):**
+    - `PushEffect`: when `Target` is `None`, or `Target` is a non-proxy object and `TheDefinition` is `None`, return
+      `0.0` with zero writes.
+    - `PopEffect`: when `Target` is `None`, `Target` is a non-proxy object and `TheDefinition` is `None`, or `Processes`
+      has no entry matching non-proxy `Target`, return `false` with zero writes.
   - **Active presentation paths (non-`None`, non-proxy `Target` and non-`None` `TheDefinition`):**
     - **With `HeadlessPresentation` off:** `PushEffect` refuses write-free with typed `NotPorted`; `PopEffect` returns
       `false` when `Processes` has no entry matching `Target`, and refuses write-free with typed `NotPorted` when a
@@ -570,8 +579,10 @@ aborts script execution inside `SetLocation` rather than returning `false`, so `
      `EffectDuration <= 0.0`, or `StartingPercent >= 1.0`, else `EffectDuration * (1.0 - StartingPercent)` without
      spawning managed VFX/audio/materials (and without requiring `Target` residency); `PopEffect` returns `false` with
      zero writes whenever `Processes` has no matching entry for `Target` (even with `HeadlessPresentation` off), refuses
-     with `NotRead` when a matching entry lacks tracked slot metadata, or toggles the matching slot's popping flag and
-     logs when tracked slot metadata is present. `None` target/definition stay unconditional no-ops.
+     with `NotRead` when a matching entry lacks tracked slot metadata, or—when tracked slot metadata is present—returns
+     `false` with zero writes if no active slot matches `TheDefinition` and `EffectOwner`, and sets the matching active
+     slot's popping flag, logs one `harness input:` line, and returns `true` when an active slot matches. `None` target
+     (or non-proxy target with `None` definition) stay unconditional no-ops.
 
   Without `HeadlessPresentation`, every active presentation branch above refuses write-free with typed `NotPorted`
   (preserving `Emitter.SetTemplate`'s `bDestroyOnSystemFinish` write when `ParticleSystemComponent` is `None`, the
@@ -624,9 +635,10 @@ verify load-free/write-free preflight on every refusal:
    - Returns existing `TheVehicleLifetimeManager` without spawning.
    - When `None` in `NM_Standalone`, spawns `VehicleLifetimeManager`, writes `Initialized = true`, `bNetDirty = true`,
      and caches it in `TheVehicleLifetimeManager`.
-   - When `None` in `NM_Client`, returns `None` without spawning; when `spawn` returns no actor (`None`), returns
-     `None` leaving `TheVehicleLifetimeManager` unset; when `spawn` fails after publishing a cold class default or
-     mutating state, preserves `after_partial_writes`.
+   - When `None` in `NM_Client` (including when the actor spawning service is **absent**), returns `None` without
+     spawning or returning `LayerAbsent`; when `spawn` returns no actor (`None`), returns `None` leaving
+     `TheVehicleLifetimeManager` unset; when `spawn` fails after publishing a cold class default or mutating state,
+     preserves `after_partial_writes`.
    - `NotifySetCinematicMode` on empty `AllVehicles` is a clean no-op; on a vehicle whose `bHidden` already matches,
      no-op; on a vehicle with **empty `Components`** whose `bHidden` differs, succeeds even with `HeadlessPresentation`
      off, writing **both** `bHidden` and `bNetDirty = true` with zero `harness input:` log lines; on a vehicle with
@@ -668,16 +680,22 @@ verify load-free/write-free preflight on every refusal:
       `bPostUpdateTickGroup` is true), return values (`PushEffect` with unloaded non-proxy `Target` succeeds and clamps
       negative `EffectDuration` + `StartingPercent > 1.0` to `0.0`, and otherwise returns `EffectDuration * (1.0 -
       StartingPercent)`), and `harness input:` log lines when `HeadlessPresentation` is enabled.
-    - Proxy `Target` on `PushEffect`/`PopEffect` -> `NotRead` write-free; late destination-write preflight failure on
+    - Proxy `Target` on `PushEffect`/`PopEffect` (both with non-`None` `TheDefinition` and with `TheDefinition == None`)
+      -> `NotRead` write-free; `PopEffect` on a matching `Processes` entry with untracked slot metadata -> `NotRead`
+      write-free; `PopEffect` with tracked slot metadata -> sets the matching active slot's popping flag, logs one
+      `harness input:` line, and returns `true` on a match, or returns `false` with zero writes and zero `harness input:`
+      logs when no slot matches `TheDefinition` and `EffectOwner`; late destination-write preflight failure on
       `DeactivateSystem` (`LastRenderTime`) or `Emitter.SetTemplate` (`TickGroup`) -> fails write-free leaving earlier
       fields untouched.
 13. **`Actor.SetLocation` (approved L14-R3 Option A):**
-    - Non-colliding moves succeed without `HeadlessNoGeometryTeleport` and emit zero `harness input:` logs; static or
-      immovable actor after `BegunPlay` still returns `false` with zero writes and zero `harness input:` logs even when
-      `HeadlessNoGeometryTeleport` is enabled.
-    - Refuses without `HeadlessNoGeometryTeleport` or when collision geometry is held; commits `Location` and
-      `bJustTeleported` + logs when `HeadlessNoGeometryTeleport` is enabled and no geometry is held, with `Base == None`
-      and `Attached` empty (preflighting both writes before logging or mutating either field).
+    - Non-colliding moves succeed with zero `harness input:` logs **both** with `HeadlessNoGeometryTeleport` off and
+      with `HeadlessNoGeometryTeleport` enabled; static or immovable actor after `BegunPlay` still returns `false` with
+      zero writes and zero `harness input:` logs even when `HeadlessNoGeometryTeleport` is enabled.
+    - For a move that would otherwise hit a collision refusal (`bCollideWorld`, non-client `bCollideWhenPlacing`, unset
+      `bNoEncroachCheck`, or `bCollideActors`): refuses without `HeadlessNoGeometryTeleport` or when collision geometry
+      is held; commits `Location` and `bJustTeleported` + logs one `harness input:` line when
+      `HeadlessNoGeometryTeleport` is enabled and no geometry is held, with `Base == None` and `Attached` empty
+      (preflighting both writes before logging or mutating either field).
     - **Write-free boundary refusals under `HeadlessNoGeometryTeleport`:** non-empty `Base` (`Base != None`) refuses
       with exact `NotRead`, zero writes to `Location` and `bJustTeleported`, and zero `harness input:` logs; non-empty
       `Attached` refuses with exact `NotRead`, zero writes to `Location` and `bJustTeleported`, and zero `harness
