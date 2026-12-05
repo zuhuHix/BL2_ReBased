@@ -742,3 +742,79 @@ fn owned_components_instanced_deduped_distributions_stripped_and_native_skipped(
     assert_eq!(r.get(inst_g, "Val"), Value::Int(99), "non-transient copied from template subobject");
     assert_eq!(r.get(inst_g, "TempVal"), Value::Int(33), "transient reset from Gadget CDO");
 }
+
+/// Wave 4 Class H hardening (#951): stale `template` or subobject/`Outer` handles propagate `VmError::Heap`
+/// write-free instead of being swallowed or misclassified as `NEW_TEMPLATE_OTHER_CLASS`, and cyclic `Outer` chains
+/// refuse with `VmError::Script` write-free instead of silently returning `false`.
+#[test]
+fn stale_handles_and_outer_cycle_refuse_write_free() {
+    // 1. Stale template handle propagates `VmError::Heap` write-free.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let plain = r.class("Core.Plain");
+        let stale_tpl = r.vm.instantiate(plain, "StalePlain").unwrap();
+        r.vm.space.heap.free(stale_tpl).unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(stale_tpl))]).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "expected VmError::Heap for stale template, got {err:?}");
+        assert_eq!(r.marks(), before, "stale template refusal must be write-free");
+    }
+
+    // 2. Stale component subobject handle in template propagates `VmError::Heap` write-free.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, owned_g) = r.holds_template();
+        r.vm.space.heap.free(owned_g).unwrap();
+        let part_slot = r.slot(template, "Part");
+        r.vm.space.heap.get_mut(template).unwrap().slots[part_slot] = Value::Object(Some(owned_g));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "expected VmError::Heap for stale subobject, got {err:?}");
+        assert_eq!(r.marks(), before, "stale subobject refusal must be write-free");
+    }
+
+    // 3. Stale `Outer` handle along a component's `Outer` chain propagates `VmError::Heap` write-free.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, owned_g) = r.holds_template();
+        let gadget = r.class("Core.Gadget");
+        let stale_mid = r.vm.instantiate(gadget, "StaleMid").unwrap();
+        r.vm.space.heap.free(stale_mid).unwrap();
+        r.vm.space.heap.get_mut(owned_g).unwrap().outer = Some(stale_mid);
+        r.set(template, "Part", Value::Object(Some(owned_g)));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "expected VmError::Heap for stale Outer, got {err:?}");
+        assert_eq!(r.marks(), before, "stale Outer refusal must be write-free");
+    }
+
+    // 4. Cyclic `Outer` chain refuses with `VmError::Script` write-free instead of silently returning `false`.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, g1) = r.holds_template();
+        let gadget = r.class("Core.Gadget");
+        let g2 = r.vm.instantiate(gadget, "CycleG2").unwrap();
+        r.vm.space.heap.get_mut(g1).unwrap().outer = Some(g2);
+        r.vm.space.heap.get_mut(g2).unwrap().outer = Some(g1);
+        r.set(template, "Part", Value::Object(Some(g1)));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]).unwrap_err();
+        match err {
+            VmError::Script { message, .. } => assert!(message.contains("Outer chain"), "{message}"),
+            other => panic!("expected VmError::Script for cyclic Outer chain, got {other:?}"),
+        }
+        assert_eq!(r.marks(), before, "cyclic Outer chain refusal must be write-free");
+    }
+}

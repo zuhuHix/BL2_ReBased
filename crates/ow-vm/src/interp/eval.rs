@@ -1288,41 +1288,42 @@ fn built_default(vm: &Vm, class: ClassId) -> Option<ObjRef> {
 }
 
 /// Whether `o` is not loaded, failed to load, or shorter than its class layout's slot count.
-fn is_unready_object(vm: &Vm, o: ObjRef) -> bool {
-    let short = vm.space.heap.get(o).is_ok_and(|t| {
-        vm.space.classes.get_layout(t.class).is_some_and(|l| t.slots.len() < l.slot_count() as usize)
-    });
-    vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short
+fn is_unready_object(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let t = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(t.class).is_some_and(|l| t.slots.len() < l.slot_count() as usize);
+    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
 }
 
 /// Whether `obj` is owned by `root` via its `Outer` chain (bounded at 256 links; §5.1 step 3).
-fn is_owned_by(vm: &Vm, obj: ObjRef, root: ObjRef) -> bool {
-    let mut cursor = vm.space.heap.get(obj).ok().and_then(|o| o.outer);
+/// Propagates stale handles (`VmError::Heap`) and refuses cyclic or >256-deep `Outer` chains write-free.
+fn is_owned_by(vm: &Vm, obj: ObjRef, root: ObjRef) -> Result<bool, VmError> {
+    let mut cursor = vm.space.heap.get(obj)?.outer;
     for _ in 0..256 {
         let Some(outer) = cursor else {
-            return false;
+            return Ok(false);
         };
         if outer == root {
-            return true;
+            return Ok(true);
         }
-        cursor = vm.space.heap.get(outer).ok().and_then(|o| o.outer);
+        cursor = vm.space.heap.get(outer)?.outer;
     }
-    false
+    Err(VmError::Script {
+        function: "new".into(),
+        message: format!("Outer chain for {obj:?} exceeded 256 links (cycle or excessive depth)"),
+    })
 }
 
 /// Preflight for `New` with a template (`NATIVE_VM_INTERP_EVAL_GAPS.md` §§3, 7), read only:
-/// template resident (`NotPorted`), class default built (`NotPorted`), and template class equal to `class` or a
-/// strict superclass of `class` (strict subclass or unrelated class -> `NotPorted`).
-fn template_preflight(vm: &Vm, class: ClassId, template: ObjRef) -> Result<ObjRef, NotYet> {
-    let not_ported = |what: &'static str| Err(NotYet::not_ported(what, RECORD_EVAL_GAPS));
-    if is_unready_object(vm, template) {
+/// template live (`VmError::Heap`), resident (`NotPorted`), class default built (`NotPorted`), and template class equal
+/// to `class` or a strict superclass of `class` (strict subclass or unrelated class -> `NotPorted`).
+fn template_preflight(vm: &Vm, class: ClassId, template: ObjRef) -> Result<ObjRef, VmError> {
+    let not_ported = |what: &'static str| Err(VmError::from(NotYet::not_ported(what, RECORD_EVAL_GAPS)));
+    let template_class = vm.space.heap.get(template)?.class;
+    if is_unready_object(vm, template)? {
         return not_ported(NEW_TEMPLATE_NOT_LOADED);
     }
     let Some(default) = built_default(vm, class) else {
         return not_ported(NEW_DEFAULT_NOT_BUILT);
-    };
-    let Some(template_class) = vm.space.heap.get(template).map(|t| t.class).ok() else {
-        return not_ported(NEW_TEMPLATE_OTHER_CLASS);
     };
     if template_class != class && !vm.space.classes.is_child_of(class, template_class) {
         return not_ported(NEW_TEMPLATE_OTHER_CLASS);
@@ -1360,7 +1361,7 @@ fn flags_preflight(
     flags: u32,
     slots: &[Value],
     source_root: ObjRef,
-) -> Result<bool, NotYet> {
+) -> Result<bool, VmError> {
     let mut needs_instancing = false;
     if flags & CLASS_HAS_COMPONENTS != 0 {
         let mut visited = FixedHashSet::default();
@@ -1379,7 +1380,7 @@ fn preflight_component_slots(
     visited: &mut FixedHashSet<ObjRef>,
     depth: usize,
     needs_instancing: &mut bool,
-) -> Result<(), NotYet> {
+) -> Result<(), VmError> {
     let props = vm
         .space
         .classes
@@ -1406,12 +1407,12 @@ fn preflight_component_value(
     visited: &mut FixedHashSet<ObjRef>,
     depth: usize,
     needs_instancing: &mut bool,
-) -> Result<(), NotYet> {
+) -> Result<(), VmError> {
     match kind {
         PropKind::Object { class } => {
             if let Value::Object(Some(obj)) = *v
                 && is_component_field(vm, *class)?
-                && is_owned_by(vm, obj, source_root)
+                && is_owned_by(vm, obj, source_root)?
             {
                 *needs_instancing = true;
                 preflight_owned_subobject(vm, obj, source_root, visited, depth)?;
@@ -1449,41 +1450,44 @@ fn preflight_owned_subobject(
     source_root: ObjRef,
     visited: &mut FixedHashSet<ObjRef>,
     depth: usize,
-) -> Result<(), NotYet> {
+) -> Result<(), VmError> {
     if depth >= MAX_INSTANCING_DEPTH {
-        return Err(NotYet::not_ported(NEW_COMPONENT_INSTANCING, RECORD_EVAL_GAPS));
+        return Err(NotYet::not_ported(NEW_COMPONENT_INSTANCING, RECORD_EVAL_GAPS).into());
     }
-    if is_unready_object(vm, src) {
-        return Err(NotYet::not_ported(NEW_TEMPLATE_NOT_LOADED, RECORD_EVAL_GAPS));
+    let (src_class, parent_outer) = {
+        let o = vm.space.heap.get(src)?;
+        (o.class, o.outer)
+    };
+    if is_unready_object(vm, src)? {
+        return Err(NotYet::not_ported(NEW_TEMPLATE_NOT_LOADED, RECORD_EVAL_GAPS).into());
     }
-    let src_class = vm
-        .space
-        .heap
-        .get(src)
-        .map(|o| o.class)
-        .map_err(|_| NotYet::not_ported(NEW_TEMPLATE_NOT_LOADED, RECORD_EVAL_GAPS))?;
     if is_distribution_class(vm, src_class) {
         return Ok(());
     }
     if !visited.insert(src) {
         return Ok(());
     }
-    if let Some(parent_outer) = vm.space.heap.get(src).ok().and_then(|o| o.outer)
+    if let Some(parent_outer) = parent_outer
         && parent_outer != source_root
-        && is_owned_by(vm, parent_outer, source_root)
+        && is_owned_by(vm, parent_outer, source_root)?
     {
         preflight_owned_subobject(vm, parent_outer, source_root, visited, depth + 1)?;
     }
     let Some(src_default) = built_default(vm, src_class) else {
-        return Err(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS));
+        return Err(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS).into());
     };
     let Some(src_flags) = class_flags(vm, src_class) else {
-        return Err(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS));
+        return Err(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS).into());
     };
     check_per_object_config(vm, src_class, src_flags)?;
     if src_flags & CLASS_HAS_COMPONENTS != 0 {
-        let sub_slots = would_be_slots(vm, src_class, src, src_default)
-            .map_err(|_| NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS))?;
+        let sub_slots = match would_be_slots(vm, src_class, src, src_default) {
+            Ok(s) => s,
+            Err(VmError::Heap(HeapError::Layout(_))) => {
+                return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
+            }
+            Err(e) => return Err(e),
+        };
         let mut nested = false;
         preflight_component_slots(vm, src_class, &sub_slots, source_root, visited, depth + 1, &mut nested)?;
     }
@@ -1622,7 +1626,7 @@ fn rewrite_component_value(
         PropKind::Object { class } => {
             if let Value::Object(Some(src)) = *v
                 && is_component_field(vm, *class)?
-                && is_owned_by(vm, src, source_root)
+                && is_owned_by(vm, src, source_root)?
             {
                 let src_class = vm.space.heap.get(src)?.class;
                 if is_distribution_class(vm, src_class) {
@@ -1684,10 +1688,14 @@ fn instance_owned_subobject(
     };
     let mapped_outer = match src_outer {
         Some(parent) if graph.contains_key(&parent) => Some(graph[&parent]),
-        Some(parent) if is_owned_by(vm, parent, source_root) => {
-            Some(instance_owned_subobject(vm, parent, source_root, graph, depth + 1)?)
+        Some(parent) => {
+            if is_owned_by(vm, parent, source_root)? {
+                Some(instance_owned_subobject(vm, parent, source_root, graph, depth + 1)?)
+            } else {
+                Some(parent)
+            }
         }
-        other => other,
+        None => None,
     };
     let src_default = built_default(vm, src_class)
         .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS)))?;
