@@ -1165,3 +1165,107 @@ fn undeclared_fields_are_script_errors() {
     assert!(matches!(force_feedback(&x.vm, thing, None), Err(VmError::Script { .. })));
     assert!(matches!(combat_music_manager(&x.vm, thing), Err(VmError::Script { .. })));
 }
+
+/// Regression: mistyped or fixed-array `Pairs` / `NumFreeIndices` fields in `TargetableAllegianceMap` must refuse
+/// with `VmError::Script` (write-free) rather than silently falling through to empty.
+#[test]
+fn try_full_body_gib_rejects_malformed_targetable_allegiance_map_fields() {
+    let mut x = fx();
+    let obj_cls = x.class("Core.Object");
+    let fn_id = x
+        .vm
+        .declare_function(
+            FunctionDecl::script(
+                ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+            )
+            .with_owner(x.class("WillowGame.WillowPawn")),
+        )
+        .unwrap();
+    let _ = fn_id;
+
+    let world = x.make("Engine.WorldInfo");
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+
+    // Case 1: Pairs declared as Int (value 0 -> all-zero struct must still fail with VmError::Script, not empty).
+    let bad_pairs_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadPairsMap",
+            None,
+            vec![PropertyDecl::new(x.vm.space.names.intern("Pairs"), PropKind::Int)],
+        )
+        .unwrap();
+    let tl1_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadPairsTargetableList",
+            Some(obj_cls),
+            vec![
+                PropertyDecl::new(
+                    x.vm.space.names.intern("FullTargetableList"),
+                    PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+                ),
+                PropertyDecl::new(x.vm.space.names.intern("TargetableAllegianceMap"), PropKind::Struct(bad_pairs_sid)),
+            ],
+        )
+        .unwrap();
+    let tl1 = x.vm.space.alloc(tl1_cls, "TL1", None, Origin::Runtime).unwrap();
+    let globals = x.make("Engine.GearboxEngineGlobals");
+    x.set(globals, "TheTargetableList", Value::Object(Some(tl1)));
+    let wq = x.vm.add_service(ow_world::query::WorldQuery::default()).unwrap();
+    wq.borrow_mut().set_globals(globals);
+
+    let before = x.marks();
+    let err = try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for mistyped Pairs, got {err}");
+    assert_eq!(x.marks(), before);
+
+    // Case 2: NumFreeIndices declared with array_dim == 2 must fail with VmError::Script, not default to 0.
+    let bad_free_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.BadFreeSparse",
+            None,
+            vec![
+                PropertyDecl::new(
+                    x.vm.space.names.intern("Elements"),
+                    PropKind::Array(Box::new(PropKind::Int)),
+                ),
+                PropertyDecl::new(x.vm.space.names.intern("NumFreeIndices"), PropKind::Int).with_array_dim(2),
+            ],
+        )
+        .unwrap();
+    let tl2_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadFreeTargetableList",
+            Some(obj_cls),
+            vec![
+                PropertyDecl::new(
+                    x.vm.space.names.intern("FullTargetableList"),
+                    PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+                ),
+                PropertyDecl::new(x.vm.space.names.intern("TargetableAllegianceMap"), PropKind::Struct(bad_free_sid)),
+            ],
+        )
+        .unwrap();
+    let tl2 = x.vm.space.alloc(tl2_cls, "TL2", None, Origin::Runtime).unwrap();
+    x.set(globals, "TheTargetableList", Value::Object(Some(tl2)));
+
+    let before = x.marks();
+    let err = try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for fixed-array NumFreeIndices, got {err}");
+    assert_eq!(x.marks(), before);
+}

@@ -355,49 +355,118 @@ fn should_censor_gore(vm: &Vm, what: &str) -> Result<bool, VmError> {
     Ok(scalar_int(vm, cdo, "GoreLevel", what)? > 0)
 }
 
-fn struct_field_value<'a>(vm: &'a Vm, sv: &'a StructValue, name: &str) -> Option<&'a Value> {
-    let layout = vm.space.classes.struct_layout(sv.ty)?;
-    let nid = vm.space.names.find(name)?;
-    let (idx, decl) = layout.field(nid)?;
+enum StructFieldLookup<'a> {
+    Missing,
+    Scalar(&'a ow_object::layout::PropertyDecl, &'a Value),
+}
+
+fn struct_scalar_field<'a>(
+    vm: &'a Vm,
+    sv: &'a StructValue,
+    name: &str,
+    what: &str,
+) -> Result<StructFieldLookup<'a>, VmError> {
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sv.ty)
+        .ok_or_else(|| bad(what, "TargetableAllegianceMap struct has no layout"))?;
+    let Some(nid) = vm.space.names.find(name) else {
+        return Ok(StructFieldLookup::Missing);
+    };
+    let Some((idx, decl)) = layout.field(nid) else {
+        return Ok(StructFieldLookup::Missing);
+    };
     if decl.array_dim != 1 {
-        return None;
+        return Err(bad(
+            what,
+            format!("TargetableAllegianceMap.{name} has array_dim {}, expected 1", decl.array_dim),
+        ));
     }
-    sv.fields.get(idx as usize)
+    let val = sv
+        .fields
+        .get(idx as usize)
+        .ok_or_else(|| bad(what, format!("TargetableAllegianceMap.{name} field slot {idx} out of bounds")))?;
+    Ok(StructFieldLookup::Scalar(decl, val))
 }
 
 fn sparse_elements_empty(vm: &Vm, sv: &StructValue, what: &str) -> Result<Option<bool>, VmError> {
-    let Some(elems_val) = struct_field_value(vm, sv, "Elements") else {
+    let StructFieldLookup::Scalar(elems_decl, elems_val) = struct_scalar_field(vm, sv, "Elements", what)? else {
         return Ok(None);
     };
-    let total: usize = match elems_val {
-        Value::Array(items) => items.len(),
-        Value::Struct(arr_sv) => match struct_field_value(vm, arr_sv, "ArrayNum") {
-            Some(Value::Int(n)) if *n >= 0 => *n as usize,
-            Some(Value::Int(n)) => return Err(bad(what, format!("TargetableAllegianceMap ArrayNum is negative ({n})"))),
-            Some(other) => {
-                return Err(bad(what, format!("TargetableAllegianceMap.ArrayNum holds {}, not an int", other.kind_name())));
+    let total: usize = match &elems_decl.kind {
+        PropKind::Array(_) => match elems_val {
+            Value::Array(items) => items.len(),
+            other => {
+                return Err(bad(
+                    what,
+                    format!("TargetableAllegianceMap.Elements holds {}, not an array", other.kind_name()),
+                ));
             }
-            None => return Ok(None),
         },
+        PropKind::Struct(arr_sid) => {
+            let Value::Struct(arr_sv) = elems_val else {
+                return Err(bad(
+                    what,
+                    format!("TargetableAllegianceMap.Elements holds {}, not an Array_Mirror struct", elems_val.kind_name()),
+                ));
+            };
+            if arr_sv.ty != *arr_sid {
+                return Err(bad(what, "TargetableAllegianceMap.Elements has wrong struct type"));
+            }
+            match struct_scalar_field(vm, arr_sv, "ArrayNum", what)? {
+                StructFieldLookup::Scalar(num_decl, num_val) => {
+                    if !matches!(num_decl.kind, PropKind::Int) {
+                        return Err(bad(
+                            what,
+                            format!("TargetableAllegianceMap.ArrayNum is declared as {:?}, expected an int", num_decl.kind),
+                        ));
+                    }
+                    match num_val {
+                        Value::Int(n) if *n >= 0 => *n as usize,
+                        Value::Int(n) => {
+                            return Err(bad(what, format!("TargetableAllegianceMap ArrayNum is negative ({n})")));
+                        }
+                        other => {
+                            return Err(bad(
+                                what,
+                                format!("TargetableAllegianceMap.ArrayNum holds {}, not an int", other.kind_name()),
+                            ));
+                        }
+                    }
+                }
+                StructFieldLookup::Missing => return Ok(None),
+            }
+        }
         other => {
             return Err(bad(
                 what,
-                format!("TargetableAllegianceMap.Elements holds {}, not an array or Array_Mirror", other.kind_name()),
+                format!("TargetableAllegianceMap.Elements is declared as {other:?}, expected an array or Array_Mirror struct"),
             ));
         }
     };
-    let free: usize = match struct_field_value(vm, sv, "NumFreeIndices") {
-        Some(Value::Int(n)) if *n >= 0 && (*n as usize) <= total => *n as usize,
-        Some(Value::Int(n)) => {
-            return Err(bad(what, format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}")));
+    let free: usize = match struct_scalar_field(vm, sv, "NumFreeIndices", what)? {
+        StructFieldLookup::Scalar(free_decl, free_val) => {
+            if !matches!(free_decl.kind, PropKind::Int) {
+                return Err(bad(
+                    what,
+                    format!("TargetableAllegianceMap.NumFreeIndices is declared as {:?}, expected an int", free_decl.kind),
+                ));
+            }
+            match free_val {
+                Value::Int(n) if *n >= 0 && (*n as usize) <= total => *n as usize,
+                Value::Int(n) => {
+                    return Err(bad(what, format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}")));
+                }
+                other => {
+                    return Err(bad(
+                        what,
+                        format!("TargetableAllegianceMap.NumFreeIndices holds {}, not an int", other.kind_name()),
+                    ));
+                }
+            }
         }
-        Some(other) => {
-            return Err(bad(
-                what,
-                format!("TargetableAllegianceMap.NumFreeIndices holds {}, not an int", other.kind_name()),
-            ));
-        }
-        None => 0,
+        StructFieldLookup::Missing => 0,
     };
     Ok(Some(total <= free))
 }
@@ -413,11 +482,50 @@ fn targetable_allegiance_map_empty(vm: &Vm, tl: ObjRef, what: &str) -> Result<bo
             if sv.ty != sid {
                 return Err(bad(what, "TargetableAllegianceMap has wrong struct type"));
             }
-            if let Some(Value::Struct(pairs_sv)) = struct_field_value(vm, sv, "Pairs")
-                && let Some(Value::Struct(sparse_sv)) = struct_field_value(vm, pairs_sv, "Elements")
-                && let Some(empty) = sparse_elements_empty(vm, sparse_sv, what)?
-            {
-                return Ok(empty);
+            if let StructFieldLookup::Scalar(pairs_decl, pairs_val) = struct_scalar_field(vm, sv, "Pairs", what)? {
+                let PropKind::Struct(pairs_sid) = &pairs_decl.kind else {
+                    return Err(bad(
+                        what,
+                        format!("TargetableAllegianceMap.Pairs is declared as {:?}, expected a Set_Mirror struct", pairs_decl.kind),
+                    ));
+                };
+                let Value::Struct(pairs_sv) = pairs_val else {
+                    return Err(bad(
+                        what,
+                        format!("TargetableAllegianceMap.Pairs holds {}, not a Set_Mirror struct", pairs_val.kind_name()),
+                    ));
+                };
+                if pairs_sv.ty != *pairs_sid {
+                    return Err(bad(what, "TargetableAllegianceMap.Pairs has wrong struct type"));
+                }
+                if let StructFieldLookup::Scalar(sparse_decl, sparse_val) =
+                    struct_scalar_field(vm, pairs_sv, "Elements", what)?
+                {
+                    let PropKind::Struct(sparse_sid) = &sparse_decl.kind else {
+                        return Err(bad(
+                            what,
+                            format!(
+                                "TargetableAllegianceMap.Pairs.Elements is declared as {:?}, expected a SparseArray_Mirror struct",
+                                sparse_decl.kind
+                            ),
+                        ));
+                    };
+                    let Value::Struct(sparse_sv) = sparse_val else {
+                        return Err(bad(
+                            what,
+                            format!(
+                                "TargetableAllegianceMap.Pairs.Elements holds {}, not a SparseArray_Mirror struct",
+                                sparse_val.kind_name()
+                            ),
+                        ));
+                    };
+                    if sparse_sv.ty != *sparse_sid {
+                        return Err(bad(what, "TargetableAllegianceMap.Pairs.Elements has wrong struct type"));
+                    }
+                    if let Some(empty) = sparse_elements_empty(vm, sparse_sv, what)? {
+                        return Ok(empty);
+                    }
+                }
             }
             if let Some(empty) = sparse_elements_empty(vm, sv, what)? {
                 return Ok(empty);
