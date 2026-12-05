@@ -1,4 +1,4 @@
-# 2026-12-05-83: Clean-room analysis of remaining `NotRead` stops in `ow-inventory` globals and material_instances
+## 2026-12-05: Clean-room analysis of remaining NotRead stops in ow-inventory globals and material_instances
 
 AI-assisted (Antigravity). Lane `ANALYST-INVENTORY-GLOBALS-AND-MATERIAL-INSTANCES-GAPS` (docs only, clean room,
 `docs/LANE_BRIEF.md`).
