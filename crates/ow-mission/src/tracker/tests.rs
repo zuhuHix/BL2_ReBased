@@ -1119,8 +1119,10 @@ fn a_refused_zero_bit_leaves_no_progress_line() {
     assert_eq!(m.save_state(), "status=1\nactive=ToyMission.SetB\n");
 }
 
-/// `CanStartMission` of a Complete repeatable mission: restarting is not read, so `NotYet` in Off mode; Reference
-/// answers the C++ false. A NotStarted repeatable mission starts as any other.
+/// Oracle 1 (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.1 / 4.3(1), UNVERIFIED):
+/// `CanStartMission` and `SetMissionStatus(..., Active)` on a `Complete` repeatable mission accept and reset old
+/// progress/sets in Off mode (subject to dependencies), while `Reference` keeps the C++ `false` and non-repeatable
+/// `Complete` missions stay `false` in both modes.
 #[test]
 fn a_repeatable_complete_mission_is_not_yet() {
     let mut toy = toy_mission();
@@ -1128,25 +1130,45 @@ fn a_repeatable_complete_mission_is_not_yet() {
     let mut env = Env::new(&toy);
     let m = env.mission();
     assert!(m.can_start(&DetSet::new(), &env.vm).unwrap());
-    assert!(m.load_state("status=3\nactive=\n"));
-    let refused = m.can_start(&DetSet::new(), &env.vm).unwrap_err();
-    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotRead));
-    assert!(m.accept(&mut env.vm, &DetSet::new()).is_err());
+    // Load a Complete mission with old progress & completed sets/objectives, then restart in Off.
+    assert!(m.load_state("status=3\nactive=\nobjective=Count3\nset=ToyMission.SetA\nprogress=Mask:3\n"));
+    assert!(m.can_start(&DetSet::new(), &env.vm).unwrap());
+    assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    assert_eq!(m.status(), Status::Active);
+    assert_eq!(m.active_set(), "ToyMission.SetA", "InitialObjectiveSet activated on repeatable restart");
+    assert_eq!(m.objective_progress("Count3"), 0, "old progress cleared");
+    assert!(!m.objective_complete("Count3"), "old completed objective cleared");
+    assert_eq!(m.objective_progress("Mask"), 0, "old mask progress cleared");
+    // Unmet dependency still blocks repeatable restart.
+    let mut dep_toy = toy_mission();
+    dep_toy.repeatable = true;
+    dep_toy.dependencies = vec!["Before"];
+    let mut dep_env = Env::new(&dep_toy);
+    let dm = dep_env.mission();
+    assert!(dm.load_state("status=3\nactive=\n"));
+    assert!(!dm.can_start(&DetSet::new(), &dep_env.vm).unwrap());
+    let mut done = DetSet::new();
+    done.insert("Before".to_string());
+    assert!(dm.can_start(&done, &dep_env.vm).unwrap());
+    // Reference mode unchanged: Complete repeatable mission stays false.
     let mut reference = Env::with_mode(&toy, ParityMode::Reference);
     let m = reference.mission();
     assert!(m.load_state("status=3\nactive=\n"));
     assert!(!m.can_start(&DetSet::new(), &reference.vm).unwrap());
-    // Not repeatable: the C++ false in both modes.
+    assert!(!m.accept(&mut reference.vm, &DetSet::new()).unwrap());
+    // Not repeatable: false and SetMissionStatus(Active) ignored in both modes.
     let mut env = Env::new(&toy_mission());
     let m = env.mission();
     assert!(m.load_state("status=3\nactive=\n"));
     assert!(!m.can_start(&DetSet::new(), &env.vm).unwrap());
+    assert!(!m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    assert_eq!(m.status(), Status::Complete);
 }
 
-/// A plot-critical mission whose activation finds a pending kickoff record: the overwrite is not read, so Off refuses
-/// before the status changes; Reference keeps the C++, which does not overwrite: the record that was pending stays
-/// (not one from this activation), so the tick plays `PlayKickoffDialogOnly` (id 13, linked to nothing here) instead of
-/// the activation's `PlayKickoff` (id 12, `R:Kick`). A one-mission tracker reaches this state only through a test.
+/// Oracle 2 (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.2 / 4.3(2), UNVERIFIED):
+/// In Off mode, a `bPlotCritical` mission unconditionally overwrites `PendingMissionKickoff` (so the tick plays
+/// `PlayKickoff` id 12, `R:Kick`), whereas a non-plot-critical mission fills only an empty pending kickoff slot.
+/// `Reference` keeps the C++ behavior (does not overwrite a pending kickoff record).
 #[test]
 fn a_plot_critical_overwrite_is_not_yet() {
     let mut toy = toy_mission();
@@ -1154,10 +1176,82 @@ fn a_plot_critical_overwrite_is_not_yet() {
     let mut env = Env::new(&toy);
     let m = env.mission();
     assert!(m.plot_critical());
+    // Pre-existing non-activation pending kickoff is overwritten by plot-critical accept in Off.
     m.inner.state.borrow_mut().kickoff_pending = true;
-    let refused = m.accept(&mut env.vm, &DetSet::new()).unwrap_err();
-    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotRead));
-    assert_eq!(m.status(), Status::NotStarted);
+    m.inner.state.borrow_mut().kickoff_from_activation = false;
+    assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    assert_eq!(m.status(), Status::Active);
+    assert_eq!(
+        m.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(m.definition()),
+            player: None,
+            from_activation: true,
+        })
+    );
+    m.drain();
+    m.tick(&mut env.vm, 0.5).unwrap();
+    assert_eq!(short(&m.drain()), ["R:Kick"], "plot-critical accept overwrote pending kickoff");
+    // Explicit SetActiveMission: non-plot-critical fills empty slot, never overwrites existing; plot-critical does.
+    let mut side_env = Env::new(&toy_mission());
+    let sm = side_env.mission();
+    assert!(sm.accept(&mut side_env.vm, &DetSet::new()).unwrap());
+    // Clear the accept kickoff so we test empty -> filled -> non-overwrite -> plot-critical overwrite.
+    {
+        let mut s = sm.inner.state.borrow_mut();
+        s.kickoff_pending = false;
+        s.kickoff_mission = None;
+        s.kickoff_player = None;
+        s.heard_kickoff = false;
+    }
+    let side_def = sm.definition();
+    assert!(sm.set_active_mission(&side_env.vm, Some(side_def), false, None).unwrap());
+    assert_eq!(
+        sm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(side_def),
+            player: None,
+            from_activation: false,
+        })
+    );
+    // Second non-plot-critical call does NOT overwrite.
+    assert!(!sm.set_active_mission(&side_env.vm, Some(side_def), true, Some(side_def)).unwrap());
+    assert_eq!(
+        sm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(side_def),
+            player: None,
+            from_activation: false,
+        })
+    );
+    // Plot-critical mission DOES overwrite mission, player, and from_activation.
+    let plot_cls = side_env.vm.space.heap.get(side_def).unwrap().class;
+    let plot_def = side_env
+        .vm
+        .space
+        .alloc(plot_cls, "PlotMission", None, Origin::Runtime)
+        .unwrap();
+    let p_plot = side_env.vm.space.prop(plot_cls, "bPlotCritical").unwrap();
+    side_env
+        .vm
+        .space
+        .write(plot_def, PropAddr::scalar(p_plot), Value::Bool(true))
+        .unwrap();
+    let fake_player = side_env
+        .vm
+        .space
+        .alloc(plot_cls, "FakePlayer", None, Origin::Runtime)
+        .unwrap();
+    assert!(sm.set_active_mission(&side_env.vm, Some(plot_def), true, Some(fake_player)).unwrap());
+    assert_eq!(
+        sm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(plot_def),
+            player: Some(fake_player),
+            from_activation: true,
+        })
+    );
+    // Reference mode unchanged: does not overwrite a pending kickoff.
     let mut env = Env::with_mode(&toy, ParityMode::Reference);
     let m = env.mission();
     m.inner.state.borrow_mut().kickoff_pending = true;
