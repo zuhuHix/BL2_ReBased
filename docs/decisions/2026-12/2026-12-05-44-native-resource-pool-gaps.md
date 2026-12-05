@@ -40,11 +40,13 @@ Record clean-room native behavioural specifications for all 16 behavioural `NotR
 3. **`IResourcePoolProvider`, vehicle fallback, and `query_pool`:** across all 9 cooked packages, only `Controller`,
    `GameReplicationInfo`, and `WillowVehicleBase` (`WillowVehicle` owns a manager; `WillowVehicleBase` /
    `WillowWeaponPawn` return invalid) implement `IResourcePoolProvider`. `ResourcePoolAttributeContextResolver` and
-   `WeaponResourcePoolAttributeContextResolver` handle off-hand selection and load-free checks in the outer `ow-attr`
-   resolvers, dispatch `Resource.ResourceContextResolver` generically without lazy definition loads on refusal paths,
-   return `None` for non-providers, non-creating misses, or full 16-slot managers, refuse `NotRead` on unloaded
-   `DefaultResourcePoolDefinition` handles, and refuse write-free with `LayerAbsent` when entering a mutable manager or
-   pool creation boundary. `Controller.GetResourcePoolForResourceDefinition` (both preflight
+   `WeaponResourcePoolAttributeContextResolver` handle off-hand selection in the outer `ow-attr` resolvers, load cooked
+   resolver and selected `Resource` definitions via `ensure_loaded` outside `ow_attr::eval::load_free` (marking any
+   downstream `query_pool` `NotYet` after a load `after_partial_writes`, and refusing write-free `NotRead` inside
+   `load_free`), while `query_pool` itself stays strictly load-free: it dispatches `Resource.ResourceContextResolver`
+   generically, returns `None` for non-providers, non-creating misses, or full 16-slot managers, refuses `NotRead` on
+   unloaded `DefaultResourcePoolDefinition` handles, and refuses write-free with `LayerAbsent` when entering a mutable
+   manager or pool creation boundary. `Controller.GetResourcePoolForResourceDefinition` (both preflight
    and runtime sites) falls back to `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only on a
    controller miss when `Pawn` is an `Engine.Vehicle` implementing `IResourcePoolProvider` (skipping `Pawn` whenever
    `Controller.ResourcePoolManager` is `None` with `bCreate` false or controller lookup already succeeds).

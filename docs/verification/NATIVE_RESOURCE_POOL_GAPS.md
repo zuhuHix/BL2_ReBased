@@ -277,10 +277,15 @@ Plain `Engine.Vehicle` and `Engine.SVehicle` do **not** implement `IResourcePool
   1318):**
   - **Outer `ow-attr` resolvers (`ResourcePoolAttributeContextResolver` and `WeaponResourcePoolAttributeContextResolver`):**
     - Perform `OffHandResourceDefinition` vs `ResourceDefinition` selection (checking `ContextObject` as a
-      `WillowWeapon` with `bIsOffHand` set for `WeaponResourcePoolAttributeContextResolver`) and load-free residency
-      checks on the resolver and selected `Resource` **in the outer `ow-attr` resolvers** before calling
-      `EngineQuery::ResourcePool` (`query_pool`), avoiding outer `ensure_loaded` mutations before refusal conditions are
-      settled.
+      `WillowWeapon` with `bIsOffHand` set for `WeaponResourcePoolAttributeContextResolver`).
+    - During normal attribute evaluation (outside an `ow_attr::eval::load_free` scope), load cooked resolver and
+      selected `Resource` definitions via `ensure_loaded` (matching every other `ow-attr` context resolver) and track
+      whether any `DefStore` load occurred before calling `EngineQuery::ResourcePool` (`query_pool`): if `query_pool`
+      returns a `NotYet` after a load occurred, mark it `after_partial_writes`; when the resolver and selected
+      `Resource` are already resident (zero loads), `query_pool`'s refusal stays write-free without
+      `after_partial_writes`.
+    - Inside an `ow_attr::eval::load_free` scope, `ensure_loaded` refuses unloaded resolver or `Resource` handles
+      write-free with typed `NotRead` and zero loads.
   - **Inner `query_pool` (`crates/ow-world/src/pools.rs`, lines 1306 and 1318):**
     - Receives the already-selected `Resource`, inspects already-resident objects on `&ObjectSpace` without calling
       `WorldParts.defs.ensure_loaded` (refusing write-free with typed `NotRead` whenever any object read on the path —
@@ -480,13 +485,19 @@ Across all 9 cooked packages, `WillowGame.WillowAIPawn` has exactly 3 classes (`
        true`) selects `OffHandResourceDefinition` rather than `ResourceDefinition`.
      - Resolving to a non-`IResourcePoolProvider` actor (e.g. a `WillowPawn` or `WillowWeapon`) or a
        `WillowWeaponPawn` returns `None` (no `NotRead`).
-     - **Read-only creation boundary and load-free checks:** authoritative provider missing the pool with a free slot
-       and resident `DefaultResourcePoolDefinition != None` (or `ResourcePoolManager == None` on an authoritative
-       provider in a live world) refuses write-free with typed `LayerAbsent` (asserting zero heap/store writes,
-       including zero outer `ensure_loaded` calls); a **full 16-slot authoritative manager**, `DefaultResourcePoolDefinition
-       == None` on an existing manager, or a non-authoritative manager returns `None` cleanly with zero writes; an
-       **unloaded `DefaultResourcePoolDefinition` handle** (or unloaded resolver/resource) refuses write-free with typed
-       `NotRead`.
+     - **Read-only creation boundary, `load_free` vs normal evaluation, and `after_partial_writes`:**
+       - With resident resolver and `Resource`, an authoritative provider missing the pool with a free slot and resident
+         `DefaultResourcePoolDefinition != None` (or `ResourcePoolManager == None` on an authoritative provider in a
+         live world) refuses write-free with typed `LayerAbsent` (asserting zero heap/store writes and no
+         `after_partial_writes` mark); a **full 16-slot authoritative manager**, `DefaultResourcePoolDefinition == None`
+         on an existing manager, or a non-authoritative manager returns `None` cleanly with zero writes; an **unloaded
+         `DefaultResourcePoolDefinition` handle** refuses write-free with typed `NotRead`.
+       - Inside an `ow_attr::eval::load_free` scope, an unloaded resolver or `Resource` handle refuses write-free with
+         typed `NotRead`, zero loads, and no `after_partial_writes` mark.
+       - Outside `load_free` (normal attribute evaluation), an unloaded cooked
+         `WeaponResourcePoolAttributeContextResolver` loads cleanly and resolves the weapon's pool; when an unloaded
+         resolver or `Resource` is loaded and `query_pool` then refuses `LayerAbsent`, the refusal carries
+         `after_partial_writes`.
 4. **`WillowPawn` helpers:**
    - `WillowPlayerPawn.GetExpLevel()`: returns `PlayerReplicationInfo.ExpLevel`; when `PlayerReplicationInfo == None`
      and `DrivenVehicle.PlayerReplicationInfo` is a `WillowPlayerReplicationInfo`, returns its `ExpLevel`; when both
