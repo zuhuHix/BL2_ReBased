@@ -60,6 +60,31 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-MISSION-VENDORS-AND-ATTR-RESOLVER-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-mission-vendors-and-attr-resolver-gaps from main 67c36a1a):** AI-assisted (Antigravity).
+NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md supplies clean-room evidence for a follow-up Off implementation
+closing all 13 remaining literal `NotRead` stops across `crates/ow-mission/src/interactive.rs` (4),
+`crates/ow-mission/src/vendors.rs` (3), `crates/ow-attr/src/value_resolvers/currency.rs` (2),
+`crates/ow-attr/src/value_resolvers/random.rs` (2), and `crates/ow-ai/src/awareness/iterators.rs` (2) (runtime
+refusals remain on `main` awaiting implementation): (1) `WillowPlayerController` golden-key count
+(`GetNumGoldenKeysAvailable` summing 3-byte profile records locally and returning `RemoteNumGoldenKeysAvailable`
+remotely), `PayForUsedObject` silent no-op without `WillowPlayerReplicationInfo`, exhaustive 28-class `IUsable`
+cost-query census across all 6 core packages (`WillowInteractiveObject`, `WillowAIPawn`, `WillowPawn`,
+`InteractionProxy`, `WillowTrigger`, `WillowVehicle`), and `WillowInteractiveObject.IsComponentUsable` shared across
+all 13 interactive-object classes; (2) `WillowVendingMachine.GenerateInventory` two-phase attachment roll (30-slot
+cap, featured stage/awesome override, completed-`MissionItemDefinition` filter, no deduplication), player sell and
+buy-back prices (`WillowInventory.GetMonetaryValue` raw `MonetaryValue * Quantity`), and authority `WillowGameInfo`
+shop reset countdown (10 s `WillowGameReplicationInfo` resends, `bIsShopping` deferral, `IShop.ResetInventory`
+dispatch, client tick); (3) `CurrencyAttributeValueResolver` `WillowPlayerReplicationInfo` cast confirmed at high
+confidence, Reference-only `refused` reclassification, and correction to `NATIVE_ATTR_RESOLVERS.md`
+(`AddAttributeModifier` and `SetAttributeBaseValue` call `SetCurrencyOnHand` immediately, only
+`RemoveAttributeModifier` is a false no-op), plus `RandomAttributeValueResolver` integer `span > 512` single-precision
+`f32` multiply and constant-false write stubs across `Random`, `AmmoDropWeight`, and `Constraint` resolvers; and
+(4) `TargetIteratorPrioritizeNearbyTarget` (`MaxDistance <= 0.0`) and `WillowTI_PrioritizeIdle`
+(`MaxAICurrentlyTargeting <= 0` / absent) unguarded `f32` division with ordered SSE clamping (`0/0` `NaN` -> `1.0`)
+and direct `OnePriority = 1.0` for non-`WillowPawn` / non-`WillowInteractiveObject` targets. No code changed in this
+PR, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-113`.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
