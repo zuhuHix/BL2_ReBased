@@ -1,6 +1,6 @@
-AI-assisted (Antigravity / Claude Opus 5.5).
+## 2026-12-05: Decode export ObjectFlags and retire Actor.GetBoundingCylinder refusal T in ParityMode::Off
 
-# Decode export `ObjectFlags` and retire `Actor.GetBoundingCylinder` refusal T in `ParityMode::Off`
+AI-assisted (Antigravity).
 
 **Date:** 2026-12-05
 **Lane:** `IMPL-GET-BOUNDING-CYLINDER-TEMPLATE` (`fix/rust-get-bounding-cylinder-template`)
