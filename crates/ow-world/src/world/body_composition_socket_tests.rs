@@ -747,3 +747,66 @@ fn undefined_attachments_entry_struct_returns_write_free_script_error() {
     assert!(matches!(err, VmError::Script { .. }), "expected Script error for undefined Attachments struct, got {err:?}");
     assert_eq!(e.vm.space.heap.committed_writes(), before, "zero writes on undefined struct");
 }
+
+#[test]
+fn detach_unattached_component_rejects_fixed_array_components_and_attachments() {
+    let mut e = env();
+    let obj_cls = e.vm.space.classes.by_path("Core.Object").unwrap();
+    let skel_cls = e.vm.space.classes.by_path("Engine.SkeletalMeshComponent").unwrap();
+
+    // 1. Fixed-size array `Components` (array_dim == 2) -> VmError::Script, 0 writes.
+    let p_bad_comps = PropertyDecl::new(
+        e.vm.space.names.intern("Components"),
+        PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+    )
+    .with_array_dim(2);
+    let bad_owner_cls = e
+        .vm
+        .space
+        .classes
+        .define("Test.BadCompsOwner", Some(obj_cls), vec![p_bad_comps])
+        .unwrap();
+    let bad_owner = e.vm.space.alloc(bad_owner_cls, "BadOwner", None, Origin::Runtime).unwrap();
+    let comp = e.vm.space.alloc(skel_cls, "Comp", None, Origin::Runtime).unwrap();
+    let before = e.vm.space.heap.committed_writes();
+    let err = detach_unattached_component(&mut e.vm, bad_owner, comp).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for array_dim=2 Components, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), before);
+
+    // 2. Fixed-size array `Attachments` (array_dim == 2) on sibling SkeletalMeshComponent -> VmError::Script, 0 writes.
+    let p_good_comps = PropertyDecl::new(
+        e.vm.space.names.intern("Components"),
+        PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+    );
+    let good_owner_cls = e
+        .vm
+        .space
+        .classes
+        .define("Test.GoodCompsOwner", Some(obj_cls), vec![p_good_comps])
+        .unwrap();
+    let p_bad_att = PropertyDecl::new(
+        e.vm.space.names.intern("Attachments"),
+        PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+    )
+    .with_array_dim(2);
+    let bad_skel_cls = e
+        .vm
+        .space
+        .classes
+        .define("Test.BadAttSkel", Some(skel_cls), vec![p_bad_att])
+        .unwrap();
+    let good_owner = e.vm.space.alloc(good_owner_cls, "GoodOwner", None, Origin::Runtime).unwrap();
+    let sibling = e.vm.space.alloc(bad_skel_cls, "BadSibling", None, Origin::Runtime).unwrap();
+    let p_c = e.vm.space.prop(good_owner_cls, "Components").unwrap();
+    e.vm.space
+        .write(
+            good_owner,
+            PropAddr::scalar(p_c),
+            Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(sibling))]),
+        )
+        .unwrap();
+    let before = e.vm.space.heap.committed_writes();
+    let err = detach_unattached_component(&mut e.vm, good_owner, comp).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for array_dim=2 Attachments, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), before, "Components must not be mutated before Attachments check");
+}

@@ -1245,14 +1245,33 @@ fn apply_menu_writes(vm: &mut Vm, made: ObjRef, mw: &MenuWrites) -> Result<(), V
 fn detach_unattached_component(vm: &mut Vm, owner: ObjRef, comp: ObjRef) -> Result<(), VmError> {
     let o_class = vm.space.heap.get(owner)?.class;
     if let Some(p) = vm.space.prop(o_class, "Components") {
+        let decl = vm.space.classes.decl(p).ok_or_else(|| script("Components has no declaration".into()))?;
+        if decl.array_dim != 1 {
+            return Err(script(format!("Components has array_dim {}, expected scalar (1)", decl.array_dim)));
+        }
         let list = vm.space.read(owner, PropAddr::scalar(p))?.clone();
         if let Some(items) = list.elements() {
+            // Validate scalar `Attachments` declarations across sibling skeletal components BEFORE mutating `Components`.
+            let owners_comps: Vec<ObjRef> = items.iter().filter_map(object_of).collect();
+            for &other in &owners_comps {
+                if other == comp {
+                    continue;
+                }
+                let oc = vm.space.heap.get(other)?.class;
+                if is_a(vm, oc, SKELETAL)
+                    && let Some(ap) = vm.space.prop(oc, "Attachments")
+                {
+                    let adecl = vm.space.classes.decl(ap).ok_or_else(|| script("Attachments has no declaration".into()))?;
+                    if adecl.array_dim != 1 {
+                        return Err(script(format!("Attachments has array_dim {}, expected scalar (1)", adecl.array_dim)));
+                    }
+                }
+            }
             let kept: Vec<Value> = items.iter().filter(|v| object_of(v) != Some(comp)).cloned().collect();
             if kept.len() != items.len() {
                 vm.space.write(owner, PropAddr::scalar(p), Value::array(kept))?;
             }
             // Also unlink from any skeletal component's `Attachments` in `Owner.Components`.
-            let owners_comps: Vec<ObjRef> = items.iter().filter_map(object_of).collect();
             for other in owners_comps {
                 if other == comp {
                     continue;
