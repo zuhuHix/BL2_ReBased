@@ -32,5 +32,12 @@ Implement all 16 behavioural `NotRead` stops documented in `docs/verification/NA
 ### Verification
 
 - **Cooked UPK cross-check:** Verified all 22 referenced classes, reflected properties, and native functions against installed `Engine.upk`, `GearboxFramework.upk`, and `WillowGame.upk` via `ow-package --exports`.
-- **Automated unit tests:** Synthetic fixtures covering all 4 sections (`ow-world` and `ow-combat` suites, full workspace build and tests, `tests/crate_edges_test.py`).
+- **Automated unit tests:** Synthetic fixtures covering all 4 sections (`ow-attr`, `ow-world`, and `ow-combat` suites, full workspace build and tests, `tests/crate_edges_test.py`).
 - **Real-game parity:** Every rule implemented here remains **UNVERIFIED** in the running game.
+
+### Pre-Sol alignment with finalized `#917` r2 (`d5daa767a`)
+
+- `delete_pool_at_index` and `ResourcePoolManager.DeletePool` (Off): track `PoolMaps` removal explicitly (outside VM heap write counters) so a `ShutDown` refusal before any heap write still carries `after_partial_writes`; check `PoolRef.PoolIndexInManager >= 16` before requiring `PoolRef.PoolManager` residency; preflight destination pool/definition/resource residency, `ResourcePools[i]` writeability, and read-only `ShutDown` lookup (`find_loaded_method` + `is_bound_unaudited`) before removing the map entry.
+- Shared shield preflight (`ShieldHookPreflightOff` / `shield_plan`): preserve clean no-op early exits (checking class before residency on provider/pawn/equipped shield), evaluate prospective clamped `CurrentValue` for `SetCurrentValue` and `shield_stage` vs stored `CurrentValue` for `ResetIdleTimer`, and preflight `bPrimed` writeability plus read-only `ShieldPrimedStateChanged` lookup when `bPrimed` changes.
+- Outer `ow-attr` pool resolvers (`ResourcePoolAttributeContextResolver` and `WeaponResourcePoolAttributeContextResolver`) and `query_pool` (Off): perform off-hand selection and load-free residency checks in the outer resolvers (skipping `load_entry` / `ensure_loaded` in Off so zero loads fire before refusal), enforce load-free reads inside `query_pool` (including `ow_attr::eval::load_free` around generic resolver dispatch), return `Ok(None)` for full 16-slot managers / non-authority / absent world / `DefaultResourcePoolDefinition == None`, refuse `NotRead` for unloaded `DefaultResourcePoolDefinition`, and refuse `LayerAbsent` strictly when mutable manager/pool creation must be entered.
+- `WillowPawn.IsStaggered`: keep class validation and unloaded-handle checks for all receivers while narrowing the slotless-receiver guard strictly to the `WillowAIPawn` branch (`WillowPawn` and `WillowPlayerPawn` slotless stand-ins return `false` cleanly).

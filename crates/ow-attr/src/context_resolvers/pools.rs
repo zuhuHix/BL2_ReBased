@@ -2,7 +2,7 @@
 //! confidence medium). Finding the owner (the resource definition's own owner resolver) and its pool for the resource
 //! is the engine's, through [`EngineQuery::ResourcePool`]. UNVERIFIED in the running game.
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
@@ -10,20 +10,65 @@ use super::{RECORD, ensure_loaded, is_a, not_declared, object_prop};
 use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
 use crate::registry::AttributeSystem;
 
+const GAPS_RECORD: &str = "docs/verification/NATIVE_RESOURCE_POOL_GAPS.md";
+
+/// Load-free residency check for Off pool resolvers (`NATIVE_RESOURCE_POOL_GAPS.md` section 3.2): refuses unloaded or
+/// failed store handles with `NotYet { NotRead }` without mutating `DefStore`, and delegates slotless stand-ins to
+/// [`crate::eval::slotless_refusal`] (preserving `LayerAbsent("ow-defs")` without a store and `"stays a stand-in"`
+/// with an empty store).
+fn require_resident_off(cx: &mut EvalCx<'_>, o: ObjRef, who: &'static str) -> Result<(), AttrError> {
+    let parts = cx.world.parts();
+    let space = &*parts.space;
+    if let Some(defs) = parts.defs.as_deref()
+        && (defs.is_unloaded(space, o) || defs.is_failed(space, o))
+    {
+        return Err(NotYet::not_read(
+            format!("{who}: unloaded handle {o:?} (a load is a write)"),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    crate::eval::slotless_refusal(space, parts.defs.is_some(), o)?;
+    let entry = space.heap.get(o)?;
+    let slotless = space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if slotless {
+        return Err(NotYet::not_read(format!("{who}: slotless object {o:?}"), GAPS_RECORD).into());
+    }
+    Ok(())
+}
+
 /// The resource the resolver object names in property `name`: `Ok(None)` for a None reference, `NotYet { NotRead }`
-/// when the resolver's class declares no such property.
+/// when the resolver's class declares no such property. In `ParityMode::Off`, verifies residency load-free (zero
+/// `ensure_loaded` calls) on both `resolver` and any returned resource; `ParityMode::Reference` preserves the prior
+/// `ensure_loaded(cx, resolver)` behaviour.
 fn resource_of(
     cx: &mut EvalCx<'_>,
     resolver: ObjRef,
     name: &str,
     who: &'static str,
 ) -> Result<Option<ObjRef>, AttrError> {
-    ensure_loaded(cx, resolver)?;
-    let parts = cx.world.parts();
-    match object_prop(parts.space, resolver, name)? {
-        Some(r) => Ok(r),
-        None => Err(not_declared(parts.space, resolver, name, who)),
+    let off = crate::eval::parity(cx) == ParityMode::Off;
+    if off {
+        require_resident_off(cx, resolver, who)?;
+    } else {
+        ensure_loaded(cx, resolver)?;
     }
+    let res = {
+        let parts = cx.world.parts();
+        match object_prop(parts.space, resolver, name)? {
+            Some(r) => r,
+            None => return Err(not_declared(parts.space, resolver, name, who)),
+        }
+    };
+    if off
+        && let Some(r) = res
+    {
+        require_resident_off(cx, r, who)?;
+    }
+    Ok(res)
 }
 
 /// `ResourcePoolAttributeContextResolver`: the source's pool for the resolver's `Resource`
@@ -70,16 +115,23 @@ impl ContextResolver for WeaponResourcePool {
     ) -> Result<Option<ObjRef>, AttrError> {
         const WHO: &str = "WeaponResourcePoolAttributeContextResolver";
         let Some(s) = source else { return Ok(None) };
+        let is_weapon = {
+            let parts = cx.world.parts();
+            is_a(parts.space, s, "Engine.Weapon")?
+        };
+        if !is_weapon {
+            return Err(NotYet::not_read(
+                format!("{WHO} on a source that is not a weapon"),
+                RECORD,
+            )
+            .into());
+        }
+        if crate::eval::parity(cx) == ParityMode::Off {
+            require_resident_off(cx, s, WHO)?;
+        }
         let off_hand = {
             let parts = cx.world.parts();
             let space = &*parts.space;
-            if !is_a(space, s, "Engine.Weapon")? {
-                return Err(NotYet::not_read(
-                    format!("{WHO} on a source that is not a weapon"),
-                    RECORD,
-                )
-                .into());
-            }
             let class = space.heap.get(s)?.class;
             let Some(prop) = space.prop(class, "bOffHand") else {
                 return Err(not_declared(space, s, "bOffHand", WHO));

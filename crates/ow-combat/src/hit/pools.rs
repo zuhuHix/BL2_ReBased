@@ -45,12 +45,13 @@ fn float(vm: &mut Vm, pool: ObjRef, name: &str) -> Result<f32, VmError> {
 /// in `WillowGame`. The note names the classes without their package. Before this, all five were matched under
 /// `Engine`, so the installed `WillowGame.AmmoResourcePool` met the unrecorded-override refusal.
 /// Read-only preflight for `ShieldResourcePool`'s post-stamp hook, registered into `ow-world` alongside
-/// `ResetIdleTimerOff` so `SetCurrentValue` refuses unloaded/malformed shield data before writing.
-fn shield_hook_preflight(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
+/// `ResetIdleTimerOff` so `SetCurrentValue` and combat stages refuse unloaded/malformed shield data before writing.
+/// Evaluates `primed(...)` against `prospective_current` (`Some(v)` for `SetCurrentValue`, `None` for stored value).
+fn shield_hook_preflight(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<(), VmError> {
     if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
         return Ok(());
     }
-    shield_plan(vm, pool).map(|_| ())
+    shield_plan(vm, pool, prospective_current).map(|_| ())
 }
 
 /// Applies a planned shield-primed state transition (`bPrimed` write + `ShieldPrimedStateChanged` dispatch).
@@ -76,7 +77,7 @@ fn shield_post_stamp_hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
     if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
         return Ok(());
     }
-    let shield = shield_plan(vm, pool)?;
+    let shield = shield_plan(vm, pool, None)?;
     apply_shield_plan(vm, shield)
 }
 
@@ -86,7 +87,7 @@ fn shield_post_stamp_hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
 /// script descendants) share an empty no-op hook.
 pub fn reset_idle_timer(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
     let is_shield = shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")?;
-    let shield = if is_shield { shield_plan(vm, pool)? } else { None };
+    let shield = if is_shield { shield_plan(vm, pool, None)? } else { None };
     let time = vm.world_time_seconds()?;
     set_required(
         vm,
@@ -180,10 +181,15 @@ pub fn primed(mechanism: u8, c: f32, min: f32, max: f32, full: bool) -> bool {
     }
 }
 
-/// The shield hook's plan (section 3.2), read only: `Some((shield, primed))` when `bPrimed` changes.
-fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError> {
-    let (c, min, max) = (
-        shield_float(vm, pool, "CurrentValue")?,
+/// The shield hook's plan (`NATIVE_RESOURCE_POOL_GAPS.md` section 1.1, read only): `Some((shield, primed))` when
+/// `bPrimed` changes. Evaluates `primed(...)` against `prospective_current` (`Some(v)` for `SetCurrentValue`) or the
+/// stored `CurrentValue` (`None` for `ResetIdleTimer`), preserves clean no-op early exits when `Definition` or the
+/// provider/pawn/shield chain is absent or wrong-class without requiring further residency, and preflights `bPrimed`
+/// writeability plus read-only `ShieldPrimedStateChanged` method lookup when `bPrimed` will change.
+fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<Option<(ObjRef, bool)>, VmError> {
+    let stored_c = shield_float(vm, pool, "CurrentValue")?;
+    let c = prospective_current.unwrap_or(stored_c);
+    let (min, max) = (
         shield_float(vm, pool, "MinValue")?,
         shield_float(vm, pool, "MaxValue")?,
     );
@@ -192,15 +198,15 @@ fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError>
         return Ok(None);
     }
     let Some(provider) = shield_object(vm, pool, "AssociatedProvider")? else { return Ok(None) };
-    shield_resident(vm, provider)?;
     if !shield_is_a(vm, provider, "Engine.Controller")? {
         return Ok(None);
     }
+    shield_resident(vm, provider)?;
     let Some(pawn) = shield_object(vm, provider, "Pawn")? else { return Ok(None) };
-    shield_resident(vm, pawn)?;
     if !shield_is_a(vm, pawn, "WillowGame.WillowPawn")? {
         return Ok(None);
     }
+    shield_resident(vm, pawn)?;
     let first = match shield_read(vm, pawn, "EquippedItems")? {
         (v, _) => v.elements().and_then(|e| e.first()).and_then(|v| match v {
             Value::Object(o) => *o,
@@ -208,10 +214,10 @@ fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError>
         }),
     };
     let Some(shield) = first else { return Ok(None) };
-    shield_resident(vm, shield)?;
     if !shield_is_a(vm, shield, "WillowGame.WillowShield")? {
         return Ok(None);
     }
+    shield_resident(vm, shield)?;
     let Some(def) = shield_object(vm, shield, "ShieldDef")? else {
         // NATIVE_RESOURCE_POOL_GAPS.md section 1.2: native dereferences ShieldDef unchecked -> VmError::Script.
         return Err(shield_bad(SHIELD_NO_DEFINITION));
@@ -223,6 +229,44 @@ fn shield_plan(vm: &Vm, pool: ObjRef) -> Result<Option<(ObjRef, bool)>, VmError>
     };
     let now = primed(mechanism, c, min, max, full);
     let was = shield_bool(vm, shield, "bPrimed")?;
+    if now != was {
+        let shield_entry = vm.space.heap.get(shield)?;
+        let p_primed = vm
+            .space
+            .prop(shield_entry.class, "bPrimed")
+            .ok_or_else(|| shield_bad("no bPrimed"))?;
+        vm.space
+            .heap
+            .check_write_in(
+                &vm.space.classes,
+                shield,
+                ow_object::ids::PropAddr::scalar(p_primed),
+                &[],
+                &Value::Bool(now),
+            )
+            .map_err(|e| shield_bad(format!("bPrimed write preflight failed: {e}")))?;
+        let method = vm
+            .find_loaded_method(shield_entry.class, SHIELD_EVENT, shield_entry.state)
+            .ok_or_else(|| {
+                NotYet::not_read(
+                    format!(
+                        "ShieldResourcePool idle-reset hook: class code for {SHIELD_EVENT} is unloaded (a load is a write)"
+                    ),
+                    RECORD_SHIELD,
+                )
+            })?;
+        if let Some(f) = method
+            && let Some(d) = vm.function(f)
+            && let Some(key) = &d.native_key
+            && !vm.is_bound_unaudited(f)
+        {
+            return Err(NotYet::not_ported(
+                format!("ShieldResourcePool idle-reset hook: unbound native {SHIELD_EVENT} ({key})"),
+                RECORD_SHIELD,
+            )
+            .into());
+        }
+    }
     Ok((now != was).then_some((shield, now)))
 }
 
@@ -850,20 +894,22 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool
         )
         .into());
     }
-    // A stand-in with no properties: no slots although its class has fields (ow-attr's eval.rs condition).
-    let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
-    if obj.slots.is_empty() && fields > 0 {
-        return Err(NotYet::not_read(
-            format!(
-                "WillowPawn.IsStaggered: the pawn {object} is a stand-in with no properties (an object the store \
-                 cannot load)"
-            ),
-            RECORD_STAGGER,
-        )
-        .into());
-    }
     let ai = space.classes.by_path("WillowGame.WillowAIPawn");
     if ai.is_some_and(|a| space.classes.is_child_of(class, a)) {
+        // A stand-in with no properties: only the AI branch reads `StaggerState.bIsStaggered`, so the slotless guard
+        // applies strictly here (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2); `WillowPawn`/`WillowPlayerPawn` read zero
+        // fields and return `false` cleanly even on a slotless stand-in.
+        let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
+        if obj.slots.is_empty() && fields > 0 {
+            return Err(NotYet::not_read(
+                format!(
+                    "WillowPawn.IsStaggered: the pawn {object} is a stand-in with no properties (an object the store \
+                     cannot load)"
+                ),
+                RECORD_STAGGER,
+            )
+            .into());
+        }
         let bad = |why: &str| super::access::error(format!("WillowAIPawn.IsStaggered: {path}.StaggerState {why}"));
         let p = space.prop(class, "StaggerState").ok_or_else(|| bad("is not declared"))?;
         let Some(PropKind::Struct(sid)) = space.classes.decl(p).map(|d| &d.kind) else {

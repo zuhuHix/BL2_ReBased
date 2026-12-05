@@ -684,4 +684,67 @@ mod shield_hook_tests {
             assert_eq!(x.value(pool, "CurrentValue"), Value::Float(100.0), "preflight refused before write");
         });
     }
+
+    #[test]
+    fn shield_preflight_preserves_early_exits_and_uses_prospective_vs_stored_value() {
+        run(|| {
+            // 1. Prospective clamped value for SetCurrentValue vs stored value for ResetIdleTimer:
+            //    Mechanism 3 (c <= min): CurrentValue = 50, Min = 0, Max = 100, bPrimed = false.
+            //    Leave WillowShield.ShieldPrimedStateChanged unbound (class code loaded) so preflight fails ONLY when
+            //    bPrimed would change!
+            let mut x = Fx::new(ParityMode::Off);
+            x.time(8.0);
+            let (pool, _shield) = shield_pool(&mut x, 3, false);
+            let _ = x.vm().find_function("WillowGame.WillowShield.ShieldPrimedStateChanged").unwrap();
+            let obj_c = x.vm().find_class("Engine.Object").unwrap();
+            let res_prop = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Resource"),
+                ow_object::layout::PropKind::Object { class: obj_c },
+            );
+            let def_c = x.vm().space.classes.define("Test.PoolDef2", Some(obj_c), vec![res_prop]).unwrap();
+            let pdef = x.vm().space.alloc(def_c, "PDef2", None, ow_object::heap::Origin::Runtime).unwrap();
+            x.set(pool, "Definition", Value::Object(Some(pdef)));
+            x.set(pool, "bIsAuthoritative", Value::Bool(true));
+            x.set(pool, "MinValue", Value::Float(0.0));
+            x.set(pool, "MaxValue", Value::Float(100.0));
+            x.set(pool, "CurrentValue", Value::Float(50.0));
+            let provider = match x.value(pool, "AssociatedProvider") {
+                Value::Object(Some(o)) => o,
+                other => panic!("expected provider, got {other:?}"),
+            };
+            let pawn = match x.value(provider, "Pawn") {
+                Value::Object(Some(o)) => o,
+                other => panic!("expected pawn, got {other:?}"),
+            };
+
+            // ResetIdleTimer uses stored CurrentValue (50 > 0) -> bPrimed stays false -> succeeds cleanly.
+            x.call("ResourcePool.ResetIdleTimer", pool, vec![]).unwrap();
+            assert_eq!(x.value(pool, "PoolIdleDelayStartTime"), Value::Float(8.0));
+
+            // SetCurrentValue(40.0) uses prospective clamped 40.0 (> 0) -> bPrimed stays false -> succeeds cleanly.
+            ow_world::pools::set_current(x.vm(), pool, 40.0).unwrap();
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(40.0));
+
+            // SetCurrentValue(-10.0) clamps to prospective 0.0 (<= 0) -> bPrimed would change false -> true -> preflight
+            // detects unbound ShieldPrimedStateChanged and refuses write-free BEFORE writing CurrentValue!
+            let writes_before = x.vm().space.heap.committed_writes();
+            let err = ow_world::pools::set_current(x.vm(), pool, -10.0).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotPorted),
+                "expected write-free NotPorted preflight on prospective prime change, got {err:?}"
+            );
+            assert_eq!(x.vm().space.heap.committed_writes(), writes_before);
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(40.0));
+
+            // 2. Clean no-op early exit when EquippedItems[0] is wrong class (even if slotless stand-in): zero refusal.
+            let slotless_other = x
+                .vm()
+                .space
+                .alloc_stand_in(def_c, "WrongItemStandIn", ow_object::heap::Origin::Resource { package: 0, index: 7 })
+                .unwrap();
+            x.set(pawn, "EquippedItems", Value::array(vec![Value::Object(Some(slotless_other))]));
+            ow_world::pools::set_current(x.vm(), pool, 0.0).unwrap();
+            assert_eq!(x.value(pool, "CurrentValue"), Value::Float(0.0));
+        });
+    }
 }

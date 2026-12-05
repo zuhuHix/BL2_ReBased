@@ -452,6 +452,16 @@ fn package() -> Vec<u8> {
         },
     );
 
+    let refusing_shutdown = t.class("RefusingShutDownPool", pool);
+    let spec = FunctionSpec::new(SCRIPT, "ShutDown");
+    t.function(refusing_shutdown, "ShutDown", &[], None, &[], &spec, |_| {
+        let mut a = Asm::new();
+        a.stmt().final_function(reset_idle, |_| {});
+        a.stmt().return_nothing();
+        a.end();
+        Some(a)
+    });
+
     // The manager.
     let manager = t.class("ResourcePoolManager", actor);
     prop_dim(&mut t, "Object", manager, "ResourcePools", 16, pool);
@@ -1978,10 +1988,15 @@ fn the_resource_pool_query_finds_a_controllers_pool_through_the_controller_resol
             Value::Object(Some(resolver)),
         );
         let q = EngineQuery::ResourcePool { resource };
-        assert_eq!(
-            x.vm().engine_query(q, controller).unwrap(),
-            None,
-            "no pool yet"
+        // Authoritative manager with free slots and resident DefaultResourcePoolDefinition != None would enter mutable
+        // CreatePool under NATIVE_RESOURCE_POOL_GAPS.md §3.2 -> write-free LayerAbsent.
+        assert!(
+            matches!(
+                x.vm().engine_query(q, controller),
+                Err(ow_attr::api::AttrError::NotYet(ref n))
+                    if n.missing == ow_core::Missing::LayerAbsent("mutable world/pool creation inside EngineQuery::ResourcePool")
+            ),
+            "missing pool on authoritative manager with free slot and DefaultResourcePoolDefinition must refuse LayerAbsent"
         );
         let (r, _) = x.create(Some(m), Some(controller), Some(def), false);
         assert_eq!(x.vm().engine_query(q, controller).unwrap(), r.data);
@@ -3444,6 +3459,322 @@ mod resource_pool_gaps {
                 .unwrap_err();
             assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead), "{err:?}");
             assert_eq!(x.vm().space.heap.committed_writes(), writes_before);
+        });
+    }
+
+    #[test]
+    fn delete_pool_shutdown_refusal_before_heap_write_marks_after_partial_writes() {
+        run(|| {
+            let mut x = fx();
+            let owner = x.new_obj("Controller");
+            x.set(owner, "Role", Value::Byte(3));
+            let m_a = x.new_obj("ResourcePoolManager");
+            x.set(m_a, "Role", Value::Byte(3));
+            x.set(m_a, "Owner", Value::Object(Some(owner)));
+            let m_b = x.new_obj("ResourcePoolManager");
+            x.set(m_b, "Role", Value::Byte(3));
+            x.set(m_b, "Owner", Value::Object(Some(owner)));
+            let (res, def) = x.resource();
+            // Create a RefusingShutDownPool in MgrA (its ShutDown calls ResetIdleTimer, refusing with NotYet before
+            // performing any heap write) and a normal ResourcePool in MgrB for the same Resource.
+            let ref_cls = x.vm().find_class("Engine.RefusingShutDownPool").unwrap();
+            x.set(res, "DefaultResourcePoolClass", Value::Class(Some(ref_cls)));
+            let (ref_a, _) = x.create(Some(m_a), Some(owner), Some(def), false);
+            let dest_fail = ref_a.data.unwrap();
+            let base_pool_cls = x.vm().find_class("Engine.ResourcePool").unwrap();
+            x.set(res, "DefaultResourcePoolClass", Value::Class(Some(base_pool_cls)));
+            let (ref_b, _) = x.create(Some(m_b), Some(owner), Some(def), false);
+            // Preload RefusingShutDownPool class code so DeletePool's load-free ShutDown check passes and enters ShutDown.
+            let _ = x.vm().find_method(ref_cls, "ShutDown", None).unwrap();
+
+            let ref_val = x.ref_value(ref_b);
+            let writes_before = x.vm().space.heap.committed_writes();
+            let err = x
+                .call("ResourcePoolManager.DeletePool", None, vec![Value::Object(Some(m_a)), ref_val])
+                .unwrap_err();
+            assert_eq!(
+                x.vm().space.heap.committed_writes(),
+                writes_before,
+                "ShutDown refused before performing any heap write"
+            );
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.what.starts_with("stopped after partial writes:")),
+                "PoolMaps removal before ShutDown refusal must carry after_partial_writes: {err:?}"
+            );
+            // (a) PoolMaps entry for Resource is already removed from MgrA.
+            assert_eq!(map_slot(x.vm(), m_a, res).unwrap(), None);
+            // (b) MgrA's slot still holds dest_fail.
+            assert_eq!(slot(&x.vm().space, m_a, ref_a.index).unwrap(), Some(dest_fail));
+            // (c) MgrB is untouched.
+            assert_eq!(map_slot(x.vm(), m_b, res).unwrap(), Some(ref_b.index));
+            assert_eq!(slot(&x.vm().space, m_b, ref_b.index).unwrap(), ref_b.data);
+        });
+    }
+
+    #[test]
+    fn query_pool_creation_boundary_and_outer_resolvers_are_load_free() {
+        run(|| {
+            const CREATION_LAYER: &str = "mutable world/pool creation inside EngineQuery::ResourcePool";
+            let mut x = fx();
+            // Install standard ow-attr resolvers so we exercise the full outer resolver entry points.
+            x.vm().attrs = Rc::new(ow_attr::registry::AttributeSystem::standard().unwrap());
+            let (ctrl, m) = x.controller_with_manager("Controller");
+            let ctrl_res = x.new_obj("ControllerAttributeContextResolver");
+
+            // 1. Authoritative manager with free slot + DefaultResourcePoolDefinition == None -> Ok(None) (0 writes).
+            let (res_no_def, _) = x.resource();
+            x.set(res_no_def, "ResourceContextResolver", Value::Object(Some(ctrl_res)));
+            x.set(res_no_def, "DefaultResourcePoolDefinition", Value::Object(None));
+            let before = Counters::read(x.vm());
+            assert_eq!(
+                x.vm()
+                    .engine_query(EngineQuery::ResourcePool { resource: res_no_def }, ctrl)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(Counters::read(x.vm()), before);
+
+            // 2. Non-authoritative manager -> Ok(None) (0 writes).
+            let (res_miss, _) = x.resource();
+            x.set(res_miss, "ResourceContextResolver", Value::Object(Some(ctrl_res)));
+            x.set(m, "Role", Value::Byte(1));
+            let before = Counters::read(x.vm());
+            assert_eq!(
+                x.vm()
+                    .engine_query(EngineQuery::ResourcePool { resource: res_miss }, ctrl)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(Counters::read(x.vm()), before);
+            x.set(m, "Role", Value::Byte(3));
+
+            // 3. Unloaded/slotless DefaultResourcePoolDefinition -> write-free NotRead.
+            let def_cls = x.vm().find_class("Engine.ResourcePoolDefinition").unwrap();
+            let lazy_def = x
+                .vm()
+                .space
+                .alloc_stand_in(def_cls, "LazyPoolDef", ow_object::heap::Origin::Resource { package: 0, index: 99 })
+                .unwrap();
+            let (res_lazy_def, _) = x.resource();
+            x.set(res_lazy_def, "ResourceContextResolver", Value::Object(Some(ctrl_res)));
+            x.set(res_lazy_def, "DefaultResourcePoolDefinition", Value::Object(Some(lazy_def)));
+            let before = Counters::read(x.vm());
+            let err = x
+                .vm()
+                .engine_query(EngineQuery::ResourcePool { resource: res_lazy_def }, ctrl)
+                .unwrap_err();
+            assert!(
+                matches!(err, ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "{err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before);
+
+            // 4. Authoritative provider with ResourcePoolManager == None in a live world -> LayerAbsent (0 writes);
+            //    non-authoritative provider with ResourcePoolManager == None -> Ok(None) (0 writes).
+            let ctrl_no_mgr = x.new_obj("Controller");
+            x.set(ctrl_no_mgr, "Role", Value::Byte(3));
+            let before = Counters::read(x.vm());
+            let err = x
+                .vm()
+                .engine_query(EngineQuery::ResourcePool { resource: res_miss }, ctrl_no_mgr)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::LayerAbsent(CREATION_LAYER)
+                ),
+                "{err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before);
+            x.set(ctrl_no_mgr, "Role", Value::Byte(1));
+            assert_eq!(
+                x.vm()
+                    .engine_query(EngineQuery::ResourcePool { resource: res_miss }, ctrl_no_mgr)
+                    .unwrap(),
+                None
+            );
+
+            // 5. Full 16-slot authoritative manager -> Ok(None) (0 writes, no LayerAbsent).
+            let (full_ctrl, full_m) = x.controller_with_manager("Controller");
+            for _ in 0..POOL_SLOTS {
+                let (_, d) = x.resource();
+                let (made, _) = x.create(Some(full_m), Some(full_ctrl), Some(d), false);
+                assert!(made.data.is_some());
+            }
+            let before = Counters::read(x.vm());
+            assert_eq!(
+                x.vm()
+                    .engine_query(EngineQuery::ResourcePool { resource: res_miss }, full_ctrl)
+                    .unwrap(),
+                None,
+                "full 16-slot authoritative manager cannot create and must return None"
+            );
+            assert_eq!(Counters::read(x.vm()), before);
+
+            // 6. Full outer ow-attr resolver entry points (ResourcePoolAttributeContextResolver and
+            //    WeaponResourcePoolAttributeContextResolver): off-hand selection + load-free checks.
+            let obj_c = x.vm().find_class("Engine.Object").unwrap();
+            let actor_c = x.vm().find_class("Engine.Actor").unwrap();
+            let res_def_c = x.vm().find_class("Engine.ResourceDefinition").unwrap();
+            let n_resource = x.vm().space.names.intern("Resource");
+            let n_primary = x.vm().space.names.intern("PrimaryHandResource");
+            let n_offhand = x.vm().space.names.intern("OffHandResource");
+            let n_boffhand = x.vm().space.names.intern("bOffHand");
+            let n_instigator = x.vm().space.names.intern("Instigator");
+            let n_chain = x.vm().space.names.intern("ContextResolverChain");
+            let rp_cls = x
+                .vm()
+                .space
+                .classes
+                .define(
+                    "Engine.ResourcePoolAttributeContextResolver",
+                    Some(obj_c),
+                    vec![ow_object::layout::PropertyDecl::new(
+                        n_resource,
+                        PropKind::Object { class: res_def_c },
+                    )],
+                )
+                .unwrap();
+            let wrp_cls = x
+                .vm()
+                .space
+                .classes
+                .define(
+                    "Engine.WeaponResourcePoolAttributeContextResolver",
+                    Some(obj_c),
+                    vec![
+                        ow_object::layout::PropertyDecl::new(
+                            n_primary,
+                            PropKind::Object { class: res_def_c },
+                        ),
+                        ow_object::layout::PropertyDecl::new(
+                            n_offhand,
+                            PropKind::Object { class: res_def_c },
+                        ),
+                    ],
+                )
+                .unwrap();
+            let weapon_c = x
+                .vm()
+                .space
+                .classes
+                .define(
+                    "Engine.Weapon",
+                    Some(actor_c),
+                    vec![
+                        ow_object::layout::PropertyDecl::new(
+                            n_boffhand,
+                            PropKind::Byte { enum_: None },
+                        ),
+                        ow_object::layout::PropertyDecl::new(
+                            n_instigator,
+                            PropKind::Object { class: actor_c },
+                        ),
+                    ],
+                )
+                .unwrap();
+            let willow_weapon_c = x
+                .vm()
+                .space
+                .classes
+                .define("WillowGame.WillowWeapon", Some(weapon_c), vec![])
+                .unwrap();
+
+            let (res_primary, def_primary) = x.resource();
+            let (res_offhand, def_offhand) = x.resource();
+            x.set(res_primary, "ResourceContextResolver", Value::Object(Some(ctrl_res)));
+            x.set(res_offhand, "ResourceContextResolver", Value::Object(Some(ctrl_res)));
+            let (pool_primary, _) = x.create(Some(m), Some(ctrl), Some(def_primary), false);
+            let (pool_offhand, _) = x.create(Some(m), Some(ctrl), Some(def_offhand), false);
+            let pawn = x.new_obj("Pawn");
+            x.set(pawn, "Controller", Value::Object(Some(ctrl)));
+            let off_gun = x
+                .vm()
+                .space
+                .alloc(willow_weapon_c, "OffGun", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(off_gun, "Instigator", Value::Object(Some(pawn)));
+            x.set(off_gun, "bOffHand", Value::Byte(1));
+            let wrp = x
+                .vm()
+                .space
+                .alloc(wrp_cls, "WeaponPoolResolver", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(wrp, "PrimaryHandResource", Value::Object(Some(res_primary)));
+            x.set(wrp, "OffHandResource", Value::Object(Some(res_offhand)));
+
+            let attr_c = x
+                .vm()
+                .space
+                .classes
+                .define(
+                    "Engine.AttributeDefinition",
+                    Some(obj_c),
+                    vec![ow_object::layout::PropertyDecl::new(
+                        n_chain,
+                        PropKind::Array(Box::new(PropKind::Object { class: obj_c })),
+                    )],
+                )
+                .unwrap();
+            let attr_wrp = x
+                .vm()
+                .space
+                .alloc(attr_c, "AttrWRP", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(attr_wrp, "ContextResolverChain", Value::array(vec![Value::Object(Some(wrp))]));
+
+            let sys = Rc::clone(&x.vm().attrs);
+            // Off-hand WillowWeapon selects OffHandResource -> resolves to pool_offhand (not pool_primary).
+            assert_eq!(
+                sys.resolve_context(attr_wrp, Some(off_gun), &mut EvalCx::new(x.vm()))
+                    .unwrap(),
+                pool_offhand.data
+            );
+            assert_ne!(pool_offhand.data, pool_primary.data);
+
+            // Outer ResourcePoolAttributeContextResolver with missing pool on authoritative manager -> LayerAbsent with
+            // zero heap writes and zero DefStore load transitions.
+            let rp_miss = x
+                .vm()
+                .space
+                .alloc(rp_cls, "RPMiss", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(rp_miss, "Resource", Value::Object(Some(res_miss)));
+            let attr_rp = x
+                .vm()
+                .space
+                .alloc(attr_c, "AttrRP", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(attr_rp, "ContextResolverChain", Value::array(vec![Value::Object(Some(rp_miss))]));
+            let before = Counters::read(x.vm());
+            let err = sys
+                .resolve_context(attr_rp, Some(ctrl), &mut EvalCx::new(x.vm()))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::LayerAbsent(CREATION_LAYER)
+                ),
+                "{err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before);
+
+            // Outer ResourcePoolAttributeContextResolver holding an unloaded/slotless resolver -> NotRead, 0 loads.
+            let lazy_rp = x
+                .vm()
+                .space
+                .alloc_stand_in(rp_cls, "LazyRP", ow_object::heap::Origin::Resource { package: 0, index: 123 })
+                .unwrap();
+            x.set(attr_rp, "ContextResolverChain", Value::array(vec![Value::Object(Some(lazy_rp))]));
+            let before = Counters::read(x.vm());
+            let err = sys
+                .resolve_context(attr_rp, Some(ctrl), &mut EvalCx::new(x.vm()))
+                .unwrap_err();
+            assert!(
+                matches!(err, ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "{err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before);
         });
     }
 }

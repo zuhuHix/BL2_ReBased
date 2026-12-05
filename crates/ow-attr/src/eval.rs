@@ -597,6 +597,18 @@ fn load_entry(cx: &mut EvalCx<'_>, entry: ObjRef, what: &str) -> Result<(), Attr
     if parity(cx) != ow_core::ParityMode::Off {
         return Ok(());
     }
+    // `ResourcePoolAttributeContextResolver` and `WeaponResourcePoolAttributeContextResolver` enforce load-free
+    // residency themselves in Off mode (`NATIVE_RESOURCE_POOL_GAPS.md` section 3.2) so `ensure_loaded` never mutates
+    // `DefStore` before a read-only pool query refusal settles.
+    {
+        let space = &*cx.world.parts().space;
+        let path = class_path(space, entry);
+        if path.eq_ignore_ascii_case("Engine.ResourcePoolAttributeContextResolver")
+            || path.eq_ignore_ascii_case("Engine.WeaponResourcePoolAttributeContextResolver")
+        {
+            return Ok(());
+        }
+    }
     match ensure_loaded_as(cx, entry, what) {
         Ok(()) => Ok(()),
         Err(e) => {

@@ -294,6 +294,16 @@ fn an_unloaded_pawn_is_s1() {
         stand_in,
         "the pawn WillowGame.WillowAIPawn ToyStandIn is a stand-in with no properties (an object the store cannot load)",
     );
+    // NATIVE_RESOURCE_POOL_GAPS.md §4.2: the slotless-receiver guard applies strictly to the AI branch; a slotless
+    // stand-in WillowPlayerPawn or WillowPawn reads zero fields and returns false cleanly (0 writes/loads/draws),
+    // while class validation still rejects non-WillowPawn receivers.
+    for cls in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowPawn"] {
+        let cid = x.vm.find_class(cls).unwrap();
+        let slotless = x.vm.space.alloc_stand_in(cid, "SlotlessPlayer", Origin::Resource { package: 0, index: -1 }).unwrap();
+        let before = x.counters();
+        assert!(!is_staggered(&x.vm, slotless).unwrap(), "{cls}: slotless stand-in must return false");
+        assert_eq!(x.counters(), before);
+    }
 }
 
 /// The wrong shape, three cases, each a `VmError::Script` naming the field.
