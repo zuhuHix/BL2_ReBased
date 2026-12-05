@@ -1321,3 +1321,68 @@ fn a_disabled_shrink_needs_no_pickup_default() {
         assert!(n.what.contains("class default"), "enabled: the default is needed ({pickups}): {n}");
     }
 }
+
+#[test]
+fn load_globals_definition_residency_and_definition_register_package_not_found() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_package::testkit::script::ScriptToy;
+
+    // 1. Unloaded WillowGlobals / GlobalsDefinition stand-ins refuse write-free NotRead.
+    let mut x = fx();
+    let wg_cls = x.vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let gd_cls = x.vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let lazy_wg = x
+        .vm
+        .space
+        .alloc_stand_in(wg_cls, "LazyWG", Origin::Default { class: wg_cls })
+        .unwrap();
+    let lazy_gd = x
+        .vm
+        .space
+        .alloc_stand_in(gd_cls, "LazyGD", Origin::Default { class: gd_cls })
+        .unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    let err = load_globals_definition(&mut x.vm, lazy_wg).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    let err = number_globals_challenges(&mut x.vm, lazy_gd).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 2. definition::register skips missing Engine.upk cleanly and propagates corrupt Engine.upk.
+    let base = std::env::temp_dir().join(format!("ow-inv-def-reg-{}", std::process::id()));
+    let dir_missing = base.join("missing");
+    let dir_corrupt = base.join("corrupt");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir_missing).unwrap();
+    std::fs::create_dir_all(&dir_corrupt).unwrap();
+    let toy_bytes = {
+        let mut s = ScriptToy::new(&["Object"]);
+        let _ = s.class("Object", 0);
+        s.build()
+    };
+    std::fs::write(dir_missing.join("ToyPkg.upk"), &toy_bytes).unwrap();
+    std::fs::write(dir_corrupt.join("ToyPkg.upk"), &toy_bytes).unwrap();
+    std::fs::write(dir_corrupt.join("Engine.upk"), b"NOT_A_VALID_UPK").unwrap();
+
+    let defs_ok = DefStore::open(dir_missing, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_ok = Vm::new(
+        ObjectSpace::new(),
+        defs_ok,
+        Rc::new(ow_attr::registry::AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    crate::definition::register(&mut vm_ok).unwrap();
+
+    let defs_bad = DefStore::open(dir_corrupt, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_bad = Vm::new(
+        ObjectSpace::new(),
+        defs_bad,
+        Rc::new(ow_attr::registry::AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let err = crate::definition::register(&mut vm_bad).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "corrupt Engine.upk must error: {err:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}

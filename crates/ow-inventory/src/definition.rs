@@ -103,9 +103,44 @@ pub const CURRENCY_ENTRIES: usize = 13;
 /// The stream the two `GenerateUniqueID` draws come from (module documentation).
 pub const ID_STREAM: CrtStream = CrtStream::LootPool;
 
-/// Binds the four natives in Off, by function path: a function confirmed absent (no declaration, no code layer or no
-/// export there) is skipped, every other lookup failure is returned unchanged (review r2 of #462), and a key some
-/// other pack bound first is left alone.
+/// Resolves `path` without masking real package load/corruption errors (`ow-combat/src/dialog_templates.rs` pattern):
+/// skips confirmed `PackageNotFound` while still binding manually declared in-memory functions and propagating real
+/// package corruption errors.
+fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let pkg_name = path.split('.').next().unwrap_or("");
+    let pkg = ow_core::PackageName::parse(pkg_name).map_err(|e| VmError::Script {
+        function: path.to_string(),
+        message: format!("invalid package name: {e}"),
+    })?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: path.to_string(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        match vm.find_function_if_any(path) {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Binds the five natives in Off, by function path: a function confirmed absent (no declaration, no code layer,
+/// missing package file, or no export there) is skipped, every other lookup failure is returned unchanged (review r2
+/// of #462), and a key some other pack bound first is left alone.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
@@ -121,7 +156,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         (GET_INVENTORY_SPACE_REQUIREMENT, Rc::new(get_inventory_space_requirement)),
     ];
     for (path, f) in natives {
-        let Some(id) = vm.find_function_if_any(path)? else {
+        let Some(id) = find_optional_function_if_any(vm, path)? else {
             continue;
         };
         if !vm.function(id).is_some_and(|d| d.is_native()) {
@@ -254,7 +289,7 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
         let r = vm.defs.ensure_loaded(&mut vm.space, definition);
         let log = vm.defs.take_log();
         vm.log.extend(log);
-        r.map_err(VmError::Def)?;
+        r?;
     }
     let raw = crate::equip::required(vm, definition, "MonetaryValue", NATIVE)?;
     let init = ow_attr::eval::init_data(&vm.space, &raw)?;

@@ -287,6 +287,9 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
     if vm.parity != ow_core::ParityMode::Off {
         return Err(NotYet::not_read("WillowGlobals.GetGlobalsDefinition challenge numbering is Off-only", RECORD_GAPS).into());
     }
+    if unloaded(vm, globals_def) {
+        return Err(NotYet::not_read(format!("{GD_WHAT}: unloaded GlobalsDefinition"), RECORD_GAPS).into());
+    }
     let Some(list) = object_field(vm, globals_def, "ChallengeList")? else {
         return Ok(());
     };
@@ -294,7 +297,7 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
         let r = vm.defs.ensure_loaded(&mut vm.space, list);
         let log = vm.defs.take_log();
         vm.log.extend(log);
-        r.map_err(VmError::Def)?;
+        r?;
     }
     let entries = match required(vm, list, "PlayerChallenges", GD_WHAT)? {
         Value::Array(a) => a.as_ref().clone(),
@@ -310,7 +313,7 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
             let r = vm.defs.ensure_loaded(&mut vm.space, challenge);
             let log = vm.defs.take_log();
             vm.log.extend(log);
-            r.map_err(VmError::Def)?;
+            r?;
         }
         let challenge_type = match required(vm, challenge, "ChallengeType", GD_WHAT)? {
             Value::Byte(b) => b,
@@ -357,6 +360,9 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
     if vm.parity != ow_core::ParityMode::Off {
         return Err(NotYet::not_read("WillowGlobals.GetGlobalsDefinition first-load is Off-only", RECORD_GAPS).into());
     }
+    if unloaded(vm, globals) {
+        return Err(NotYet::not_read(format!("{GD_WHAT}: unloaded WillowGlobals"), RECORD_GAPS).into());
+    }
     let gd_class = table_class(vm, GLOBALS_DEFINITION_CLASS)?;
     if let Some(d) = object_field(vm, globals, "TheGlobalsDefinition")?
         && !unloaded(vm, d)
@@ -385,7 +391,7 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
             let r = vm.defs.find(&mut vm.space, &path);
             let log = vm.defs.take_log();
             vm.log.extend(log);
-            r.map_err(VmError::Def)?
+            r?
         }
         Err(_) => None,
     };
