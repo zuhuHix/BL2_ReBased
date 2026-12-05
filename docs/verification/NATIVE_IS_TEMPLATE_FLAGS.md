@@ -167,5 +167,8 @@ in a future `bl-sdk` session:
    `CylinderComponent` differs from `CollisionComponent` versus an archetype `WillowAIPawn`, confirming the archetype
    uses `CylinderComponent` while the placed/spawned pawn uses the colliding components' bounding box.
 4. **Scope limit (all-ones mask stays `UNVERIFIED`):** Because `GetBoundingCylinder` only queries the two-bit union
-   `0x600`, passing items 1–3 above confirms the `0x600` outer-chain predicate only; the all-ones (`u64::MAX`) mask
-   special case remains **`UNVERIFIED`** unless directly exercised in a live call with an all-ones mask.
+   `0x600`, passing items 1–3 above confirms the `0x600` outer-chain predicate only. Calling `IsTemplate(u64::MAX)` on a
+   receiver whose own `ObjectFlags` or any ancestor's `ObjectFlags` is nonzero cannot distinguish the all-ones special
+   case from ordinary mask intersection (which already returns `true`). Therefore, the all-ones (`u64::MAX`) mask
+   special case remains **`UNVERIFIED`** unless a live check targets a receiver whose entire `Outer` chain has zero
+   `ObjectFlags` and confirms that `u64::MAX` returns `true` while `0x600` returns `false`.
