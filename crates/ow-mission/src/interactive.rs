@@ -20,26 +20,27 @@
 //! - [`choose_usable`]: the per-frame choice of the usable object along the view ray (a native rule, offline: the
 //!   caller gives the ray's hits).
 //! - [`next_evaluation`]: the per-frame throttle (`UsableObjectUpdateRate`, class default 30 per second).
-//! - [`cost_of`], [`can_afford`] and [`payment`]: the cost natives' rules on plain inputs.
+//! - [`cost_of`], [`can_afford`], [`golden_keys_available_from_profile`] and [`payment`]: the cost natives' rules on
+//!   plain inputs.
 //! - [`census`]: the interactive objects a map places or spawns at its opportunity points, with the definition each
 //!   one's use would reach (package data), for the headless count.
-//! - [`Pack`]: `WillowPlayerController.CanAffordToUseUsableObject` and `PayForUsedObject` bound into the VM in
-//!   [`ParityMode::Off`] (Reference binds nothing: the C++ reference binds neither, so the VM's stub policy answers
-//!   there as before), and `WillowInteractiveObject.IsComponentUsable` bound to `NotYet` in Off (not read).
+//! - [`Pack`]: `WillowPlayerController.CanAffordToUseUsableObject`, `PayForUsedObject`, `GetNumGoldenKeysAvailable`,
+//!   and `WillowInteractiveObject.IsComponentUsable` bound into the VM in [`ParityMode::Off`] (Reference binds nothing:
+//!   the C++ reference binds none of these, so the VM's stub policy answers there as before).
 //!
-//! **Not read, so `NotYet`:** `WillowInteractiveObject.IsComponentUsable` (a virtual of the object, NATIVE_CONTROLLER_HELPERS.md
-//! "Not read yet"); the definition's event natives (`InteractiveObjectDefinition.OnUsedBy` and its three twins: the AI
-//! class's `OnUsed` was read, the interactive definition's was not, so the event name and filter are not assumed);
-//! the golden-key count a currency-3 afford check compares with (the key record layout is not read); the cost query
-//! of any `IUsable` class other than `WillowInteractiveObject`, `WillowAIPawn` and the `WillowPawn` base; and the
-//! payment when the controller has no `WillowPlayerReplicationInfo`.
+//! **Closed gaps (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §2, decision 2026-12-05-116, UNVERIFIED in game):**
+//! golden-key count via `GetNumGoldenKeysAvailable` (local 3-byte profile records / remote `RemoteNumGoldenKeysAvailable`),
+//! exhaustive 5-tree / 28-class `IUsable` cost query (`WillowInteractiveObject`, `WillowAIPawn`, `WillowPawn`,
+//! `InteractionProxy`, `WillowTrigger`, `WillowVehicle`), silent no-op in `PayForUsedObject` without
+//! `WillowPlayerReplicationInfo`, and `WillowInteractiveObject.IsComponentUsable` component-table scan.
 
 use std::rc::Rc;
 
 use ow_combat::hit::access::{get, integer, is_a, object_of};
 use ow_combat::hit::{arg_object, call_method, this};
-use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_core::{DetMap, NotYet, ParityMode};
+use ow_object::ids::{ObjRef, PropAddr, StructId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, NativePack, Vm};
 use ow_vm::error::VmError;
@@ -55,6 +56,8 @@ pub const RECORD_USE: &str = "docs/verification/NATIVE_USE_INTERACTION.md";
 /// The record of the cost natives.
 pub const RECORD_COST: &str =
     "docs/verification/NATIVE_CONTROLLER_HELPERS.md (CanAffordToUseUsableObject / PayForUsedObject)";
+/// The gaps record closing the remaining `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md";
 
 /// `GlobalsDefinition.PlayerInteractionDistance` as the package holds it (`GD_Globals.General.Globals`): the length of
 /// the view ray, in uu (package data, NATIVE_USE_INTERACTION.md; UNVERIFIED that the game reads no other value).
@@ -76,9 +79,13 @@ pub const MAX_GOLDEN_KEY_COST: i32 = 1_000;
 pub const INTERACTIVE_OBJECT: &str = "WillowGame.WillowInteractiveObject";
 pub const AI_PAWN: &str = "WillowGame.WillowAIPawn";
 pub const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
+pub const INTERACTION_PROXY: &str = "WillowGame.InteractionProxy";
+pub const WILLOW_TRIGGER: &str = "WillowGame.WillowTrigger";
+pub const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
 pub const REPLICATION_INFO: &str = "WillowGame.WillowPlayerReplicationInfo";
 pub const CAN_AFFORD: &str = "WillowGame.WillowPlayerController.CanAffordToUseUsableObject";
 pub const PAY: &str = "WillowGame.WillowPlayerController.PayForUsedObject";
+pub const GET_NUM_GOLDEN_KEYS_AVAILABLE: &str = "WillowGame.WillowPlayerController.GetNumGoldenKeysAvailable";
 pub const IS_COMPONENT_USABLE: &str = "WillowGame.WillowInteractiveObject.IsComponentUsable";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -207,14 +214,43 @@ pub fn cost_of(costs_to_use: u8, currency: u8, amount: i32) -> Option<UseCost> {
     (costs_to_use != 0).then_some(UseCost::new(currency, amount))
 }
 
-/// `CanAffordToUseUsableObject` for a cost that is not in golden keys: true for no cost, else `amount <= on_hand`
-/// (the replication info's `GetCurrencyOnHand(currency)`). A golden-key cost compares with the controller's key count,
-/// which is not read: `NotYet`.
+/// `CanAffordToUseUsableObject`: true for no cost, else `amount <= on_hand` (the replication info's
+/// `GetCurrencyOnHand(currency)`, or for currency 3 the controller's `GetNumGoldenKeysAvailable()`).
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §2.1, UNVERIFIED in the running game.
 pub fn can_afford(cost: Option<UseCost>, on_hand: i64) -> Result<bool, NotYet> {
     match cost {
         None => Ok(true),
-        Some(c) if c.currency == GOLDEN_KEYS => Err(golden_key_count()),
         Some(c) => Ok(i64::from(c.amount) <= on_hand),
+    }
+}
+
+/// Decodes the 3-byte `(source_id, num_acquired, num_spent)` golden-key profile records (profile setting 162) and
+/// returns the signed sum `sum((num_acquired as i32) - (num_spent as i32))` with no per-record or total clamp
+/// (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §2.1, UNVERIFIED in the running game).
+/// Returns `0` when `records` is empty or its byte length is not a multiple of 3.
+pub fn golden_keys_available_from_profile(records: &[u8]) -> i32 {
+    if records.is_empty() || !records.len().is_multiple_of(3) {
+        return 0;
+    }
+    records.chunks_exact(3).fold(0i32, |acc, r| {
+        acc.wrapping_add(i32::from(r[1]).wrapping_sub(i32::from(r[2])))
+    })
+}
+
+/// Optional VM service storing raw 3-byte golden-key profile records (setting 162) per local controller.
+/// When absent (or no records exist for a controller), `GetNumGoldenKeysAvailable` returns `0`.
+#[derive(Debug, Default)]
+pub struct GoldenKeyProfile {
+    records: DetMap<ObjRef, Vec<u8>>,
+}
+
+impl GoldenKeyProfile {
+    pub fn set_records(&mut self, controller: ObjRef, bytes: Vec<u8>) {
+        self.records.insert(controller, bytes);
+    }
+
+    pub fn records(&self, controller: ObjRef) -> &[u8] {
+        self.records.get(&controller).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -252,13 +288,6 @@ pub fn payment(cost: Option<UseCost>) -> Result<Payment, String> {
     })
 }
 
-fn golden_key_count() -> NotYet {
-    NotYet::not_read(
-        "the golden-key count a currency-3 use cost compares with (the controller's key records are not read)",
-        RECORD_COST,
-    )
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // The natives
 // ---------------------------------------------------------------------------------------------------------------
@@ -268,6 +297,19 @@ fn script_error(text: impl Into<String>) -> VmError {
         function: "interactive".to_string(),
         message: text.into(),
     }
+}
+
+fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        return Err(NotYet::not_ported(format!("{what}: object is not resident"), RECORD_GAPS).into());
+    }
+    Ok(())
 }
 
 /// Element `index` of the property `name` of `o` (a static array, or a scalar at index 0); `None` when the class has
@@ -297,8 +339,87 @@ fn element(vm: &mut Vm, o: ObjRef, name: &str, index: u8) -> Result<Option<Value
     ))
 }
 
-/// The `IUsable` cost query of `object` for usability type `ty` (module documentation): `Ok(None)` for no cost.
+fn scalar_prop_value(
+    vm: &mut Vm,
+    o: ObjRef,
+    name: &str,
+    want_kind: impl Fn(&PropKind) -> bool,
+    label: &str,
+) -> Result<Value, VmError> {
+    if get(vm, o, name)?.is_none() {
+        return Err(script_error(format!("the usable object's class has no {name}")));
+    }
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| script_error(format!("the usable object's class has no {name}")))?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && want_kind(&d.kind) => {}
+        _ => {
+            return Err(script_error(format!("{name} is not declared as a scalar {label}")));
+        }
+    }
+    Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
+}
+
+fn scalar_cost_fields(
+    vm: &mut Vm,
+    object: ObjRef,
+    flag_name: &str,
+    type_name: &str,
+    amount_name: &str,
+) -> Result<Option<UseCost>, VmError> {
+    let flag_v = scalar_prop_value(
+        vm,
+        object,
+        flag_name,
+        |k| matches!(k, PropKind::Bool | PropKind::Byte { .. }),
+        "bool or byte",
+    )?;
+    let costs = match flag_v {
+        Value::Bool(b) => u8::from(b),
+        Value::Byte(b) => b,
+        other => {
+            return Err(script_error(format!(
+                "{flag_name} holds {}, expected bool or byte",
+                other.kind_name()
+            )));
+        }
+    };
+    let type_v = scalar_prop_value(
+        vm,
+        object,
+        type_name,
+        |k| matches!(k, PropKind::Byte { .. }),
+        "byte",
+    )?;
+    let Value::Byte(currency) = type_v else {
+        return Err(script_error(format!(
+            "{type_name} holds {}, expected byte",
+            type_v.kind_name()
+        )));
+    };
+    let amount_v = scalar_prop_value(
+        vm,
+        object,
+        amount_name,
+        |k| matches!(k, PropKind::Int),
+        "int",
+    )?;
+    let Value::Int(amount) = amount_v else {
+        return Err(script_error(format!(
+            "{amount_name} holds {}, expected int",
+            amount_v.kind_name()
+        )));
+    };
+    Ok(cost_of(costs, currency, amount))
+}
+
+/// The `IUsable` cost query of `object` for usability type `ty` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md`
+/// §2.2 exhaustive 28-class census, UNVERIFIED in game): `Ok(None)` for no cost.
 pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>, VmError> {
+    let _ = vm.space.heap.get(object)?;
     if is_a(vm, object, INTERACTIVE_OBJECT)? || is_a(vm, object, AI_PAWN)? {
         let read = |vm: &mut Vm, name: &str| -> Result<i64, VmError> {
             element(vm, object, name, ty)?
@@ -319,18 +440,132 @@ pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>
     if is_a(vm, object, WILLOW_PAWN)? {
         return Ok(None);
     }
-    let class = vm.space.heap.get(object)?.class;
-    let name = vm
-        .space
-        .classes
-        .get_layout(class)
-        .map(|l| l.path().as_str().to_string())
-        .unwrap_or_default();
-    Err(NotYet::not_read(
-        format!("the IUsable cost query of {name} (read for WillowInteractiveObject, WillowAIPawn, WillowPawn only)"),
-        RECORD_COST,
-    )
-    .into())
+    if is_a(vm, object, INTERACTION_PROXY)? {
+        return match ty {
+            UT_PRIMARY => scalar_cost_fields(vm, object, "bCostsToUse", "CostsToUseType", "CostsToUseAmount"),
+            UT_SECONDARY => scalar_cost_fields(
+                vm,
+                object,
+                "bCostsToSecondaryUse",
+                "CostsToSecondaryUseType",
+                "CostsToSecondaryUseAmount",
+            ),
+            _ => Ok(None),
+        };
+    }
+    if is_a(vm, object, WILLOW_TRIGGER)? || is_a(vm, object, WILLOW_VEHICLE)? {
+        return match ty {
+            UT_PRIMARY => scalar_cost_fields(vm, object, "bCostsToUse", "CostsToUseType", "CostsToUseAmount"),
+            _ => Ok(None),
+        };
+    }
+    Ok(None)
+}
+
+/// Whether `controller` is treated as local for golden-key counting (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md`
+/// §2.1, UNVERIFIED in game): always true in `NM_Standalone` (`NetMode == 0`) or without a `WorldInfo`; in networked
+/// modes delegates to `Player` being an `Engine.LocalPlayer`.
+fn is_local_controller(vm: &mut Vm, controller: ObjRef) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(controller)?.class;
+    let mut wi = if let Some(wi_p) = vm.space.prop(class, "WorldInfo") {
+        if !matches!(
+            vm.space.classes.decl(wi_p).map(|d| (&d.kind, d.array_dim)),
+            Some((PropKind::Object { .. }, 1))
+        ) {
+            return Err(script_error("WorldInfo is not declared as a scalar object property"));
+        }
+        match vm.space.read(controller, PropAddr::scalar(wi_p))?.clone() {
+            Value::Object(o) => o,
+            other => {
+                return Err(script_error(format!(
+                    "WorldInfo holds {}, expected object",
+                    other.kind_name()
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    if wi.is_none()
+        && let Some(actors) = vm.service::<ow_world::actors::Actors>()
+    {
+        wi = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info();
+    }
+    if let Some(wi) = wi {
+        require_resident(vm, wi, "GetNumGoldenKeysAvailable (WorldInfo)")?;
+        let wi_class = vm.space.heap.get(wi)?.class;
+        if let Some(nm_p) = vm.space.prop(wi_class, "NetMode") {
+            if !matches!(
+                vm.space.classes.decl(nm_p).map(|d| (&d.kind, d.array_dim)),
+                Some((PropKind::Byte { .. }, 1))
+            ) {
+                return Err(script_error("WorldInfo.NetMode is not declared as a scalar byte property"));
+            }
+            if let Value::Byte(nm) = vm.space.read(wi, PropAddr::scalar(nm_p))?
+                && *nm != 0
+            {
+                if let Some(pl_p) = vm.space.prop(class, "Player") {
+                    if !matches!(
+                        vm.space.classes.decl(pl_p).map(|d| (&d.kind, d.array_dim)),
+                        Some((PropKind::Object { .. }, 1))
+                    ) {
+                        return Err(script_error("Player is not declared as a scalar object property"));
+                    }
+                    return match vm.space.read(controller, PropAddr::scalar(pl_p))?.clone() {
+                        Value::Object(Some(p)) => {
+                            require_resident(vm, p, "GetNumGoldenKeysAvailable (Player)")?;
+                            is_a(vm, p, "Engine.LocalPlayer")
+                        }
+                        _ => Ok(false),
+                    };
+                }
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `WillowPlayerController.GetNumGoldenKeysAvailable()` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §2.1,
+/// UNVERIFIED in game).
+pub fn golden_keys_available(vm: &mut Vm, controller: ObjRef) -> Result<i32, VmError> {
+    require_resident(vm, controller, "GetNumGoldenKeysAvailable")?;
+    if !is_local_controller(vm, controller)? {
+        let class = vm.space.heap.get(controller)?.class;
+        let Some(p) = vm.space.prop(class, "RemoteNumGoldenKeysAvailable") else {
+            return Ok(0);
+        };
+        if !matches!(
+            vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)),
+            Some((PropKind::Int, 1))
+        ) {
+            return Err(script_error(
+                "RemoteNumGoldenKeysAvailable is not declared as a scalar int property",
+            ));
+        }
+        return match vm.space.read(controller, PropAddr::scalar(p))? {
+            Value::Int(n) => Ok(*n),
+            other => Err(script_error(format!(
+                "RemoteNumGoldenKeysAvailable holds {}, expected int",
+                other.kind_name()
+            ))),
+        };
+    }
+    let Some(svc) = vm.service::<GoldenKeyProfile>() else {
+        return Ok(0);
+    };
+    let guard = svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("GoldenKeyProfile"))?;
+    Ok(golden_keys_available_from_profile(guard.records(controller)))
+}
+
+fn get_num_golden_keys_available_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let controller = this(c, "GetNumGoldenKeysAvailable")?;
+    Ok(Value::Int(golden_keys_available(c.vm, controller)?))
 }
 
 /// The controller's `PlayerReplicationInfo` when it is a `WillowPlayerReplicationInfo`.
@@ -364,7 +599,17 @@ fn can_afford_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Bool(true));
     };
     if cost.currency == GOLDEN_KEYS {
-        return Err(golden_key_count().into());
+        let available = match call_method(c.vm, controller, "GetNumGoldenKeysAvailable", Vec::new())? {
+            Some(Value::Int(n)) => n,
+            Some(other) => {
+                return Err(script_error(format!(
+                    "GetNumGoldenKeysAvailable returned {}, expected int",
+                    other.kind_name()
+                )));
+            }
+            None => golden_keys_available(c.vm, controller)?,
+        };
+        return Ok(Value::Bool(can_afford(Some(cost), i64::from(available))?));
     }
     let Some(info) = replication_info(c.vm, controller)? else {
         return Ok(Value::Bool(true));
@@ -374,7 +619,8 @@ fn can_afford_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Bool(can_afford(Some(cost), integer(&on_hand))?))
 }
 
-/// `PayForUsedObject(UsedObject, UsabilityType)` (module documentation).
+/// `PayForUsedObject(UsedObject, UsabilityType)` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §2.3, UNVERIFIED
+/// in game).
 fn pay_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let controller = this(c, "PayForUsedObject")?;
     let Some(object) = arg_object(c, 0)? else {
@@ -392,12 +638,10 @@ fn pay_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
         Payment::AddCurrency { currency, delta } => {
             let Some(info) = replication_info(c.vm, controller)? else {
-                return Err(NotYet::not_read(
-                    "PayForUsedObject with no WillowPlayerReplicationInfo on the controller",
-                    RECORD_COST,
-                )
-                .into());
+                // NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §2.3: null/wrong-class PRI is a silent no-op.
+                return Ok(Value::None);
             };
+            call_method(c.vm, info, "GetCurrencyOnHand", vec![Value::Byte(currency)])?;
             call_method(
                 c.vm,
                 info,
@@ -410,13 +654,185 @@ fn pay_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-/// `WillowInteractiveObject.IsComponentUsable` (not read).
-fn is_component_usable_native(_: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    Err(NotYet::not_read(
-        "WillowInteractiveObject.IsComponentUsable (a virtual of the object; NATIVE_CONTROLLER_HELPERS.md, Not read yet)",
-        RECORD_COST,
-    )
-    .into())
+fn struct_scalar_field(
+    vm: &Vm,
+    sid: StructId,
+    name: &str,
+    want_kind: impl Fn(&PropKind) -> bool,
+    label: &str,
+) -> Result<(usize, PropKind), VmError> {
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| script_error(format!("IsComponentUsable: struct {sid:?} has no layout")))?;
+    let nid = vm
+        .space
+        .names
+        .find(name)
+        .ok_or_else(|| script_error(format!("IsComponentUsable: struct {} declares no {name}", layout.path().as_str())))?;
+    let (slot, decl) = layout
+        .field(nid)
+        .ok_or_else(|| script_error(format!("IsComponentUsable: struct {} declares no {name}", layout.path().as_str())))?;
+    if decl.array_dim != 1 || !want_kind(&decl.kind) {
+        return Err(script_error(format!(
+            "IsComponentUsable: {}.{} is not a scalar {label}",
+            layout.path().as_str(),
+            name
+        )));
+    }
+    let idx = usize::try_from(slot).map_err(|_| script_error(format!("IsComponentUsable: {name} slot out of range")))?;
+    Ok((idx, decl.kind.clone()))
+}
+
+/// `WillowInteractiveObject.IsComponentUsable(UsableComponent, UsedType)`
+/// (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §2.4, UNVERIFIED in game): linearly scans the object's
+/// `InstanceDataState.Data` (or `InstanceState.Data`) component list by component identity and returns `bIsUsable`
+/// (primary) or `bIsSecondaryUsable` (secondary), else `false`.
+fn is_component_usable_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let obj = this(c, "IsComponentUsable")?;
+    require_resident(c.vm, obj, "WillowInteractiveObject.IsComponentUsable")?;
+    let Some(target) = arg_object(c, 0)? else {
+        return Ok(Value::Bool(false));
+    };
+    let used_type = usability_type(c, 1)?;
+    let class = c.vm.space.heap.get(obj)?.class;
+    let state_prop = c
+        .vm
+        .space
+        .prop(class, "InstanceDataState")
+        .or_else(|| c.vm.space.prop(class, "InstanceState"))
+        .ok_or_else(|| script_error("IsComponentUsable: receiver declares neither InstanceDataState nor InstanceState"))?;
+    let state_sid = match c.vm.space.classes.decl(state_prop) {
+        Some(d) if d.array_dim == 1 => match d.kind {
+            PropKind::Struct(sid) => sid,
+            _ => return Err(script_error("IsComponentUsable: InstanceDataState is not a struct")),
+        },
+        _ => return Err(script_error("IsComponentUsable: InstanceDataState is not a scalar struct")),
+    };
+    let (data_idx, data_kind) = struct_scalar_field(
+        c.vm,
+        state_sid,
+        "Data",
+        |k| matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))),
+        "array of structs",
+    )?;
+    let PropKind::Array(inner) = data_kind else {
+        unreachable!();
+    };
+    let PropKind::Struct(entry_sid) = *inner else {
+        unreachable!();
+    };
+    // Support both cooked `InstanceDataUnion { ComponentData: ComponentData { Component, bIsUsable, bIsSecondaryUsable } }`
+    // and flat synthetic entries declaring `Component`, `bIsUsable`, `bIsSecondaryUsable` directly.
+    let (cd_idx, flags_sid) = if let Some(nid) = c.vm.space.names.find("ComponentData")
+        && c.vm
+            .space
+            .classes
+            .struct_layout(entry_sid)
+            .and_then(|l| l.field(nid))
+            .is_some()
+    {
+        let (idx, kind) = struct_scalar_field(
+            c.vm,
+            entry_sid,
+            "ComponentData",
+            |k| matches!(k, PropKind::Struct(_)),
+            "struct",
+        )?;
+        let PropKind::Struct(cd_sid) = kind else {
+            unreachable!();
+        };
+        (Some(idx), cd_sid)
+    } else {
+        (None, entry_sid)
+    };
+    let (comp_idx, _) = struct_scalar_field(
+        c.vm,
+        flags_sid,
+        "Component",
+        |k| matches!(k, PropKind::Object { .. }),
+        "object",
+    )?;
+    let (primary_idx, _) = struct_scalar_field(
+        c.vm,
+        flags_sid,
+        "bIsUsable",
+        |k| matches!(k, PropKind::Bool),
+        "bool",
+    )?;
+    let (secondary_idx, _) = struct_scalar_field(
+        c.vm,
+        flags_sid,
+        "bIsSecondaryUsable",
+        |k| matches!(k, PropKind::Bool),
+        "bool",
+    )?;
+    let state_val = c.vm.space.read(obj, PropAddr::scalar(state_prop))?;
+    let state_s = state_val
+        .as_struct()
+        .filter(|s| s.ty == state_sid)
+        .ok_or_else(|| script_error("IsComponentUsable: InstanceDataState value has unexpected type"))?;
+    let data_val = state_s
+        .fields
+        .get(data_idx)
+        .ok_or_else(|| script_error("IsComponentUsable: InstanceDataState.Data slot out of bounds"))?;
+    let Value::Array(entries) = data_val else {
+        return Err(script_error(format!(
+            "IsComponentUsable: InstanceDataState.Data holds {}, expected array",
+            data_val.kind_name()
+        )));
+    };
+    for entry in entries.iter() {
+        let entry_s = entry
+            .as_struct()
+            .filter(|s| s.ty == entry_sid)
+            .ok_or_else(|| script_error("IsComponentUsable: Data entry has unexpected struct type"))?;
+        let cd_s = match cd_idx {
+            Some(idx) => entry_s
+                .fields
+                .get(idx)
+                .and_then(Value::as_struct)
+                .filter(|s| s.ty == flags_sid)
+                .ok_or_else(|| script_error("IsComponentUsable: ComponentData value has unexpected type"))?,
+            None => entry_s,
+        };
+        let comp_val = cd_s
+            .fields
+            .get(comp_idx)
+            .ok_or_else(|| script_error("IsComponentUsable: Component slot out of bounds"))?;
+        let Value::Object(comp_ref) = comp_val else {
+            return Err(script_error(format!(
+                "IsComponentUsable: Component holds {}, expected object",
+                comp_val.kind_name()
+            )));
+        };
+        if *comp_ref == Some(target) {
+            let answer = match used_type {
+                UT_PRIMARY => match cd_s.fields.get(primary_idx) {
+                    Some(Value::Bool(b)) => *b,
+                    other => {
+                        return Err(script_error(format!(
+                            "IsComponentUsable: bIsUsable holds {:?}, expected bool",
+                            other.map(Value::kind_name)
+                        )));
+                    }
+                },
+                UT_SECONDARY => match cd_s.fields.get(secondary_idx) {
+                    Some(Value::Bool(b)) => *b,
+                    other => {
+                        return Err(script_error(format!(
+                            "IsComponentUsable: bIsSecondaryUsable holds {:?}, expected bool",
+                            other.map(Value::kind_name)
+                        )));
+                    }
+                },
+                _ => false,
+            };
+            return Ok(Value::Bool(answer));
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 /// Binds `f` to the native at `path` when the package set declares it native and no pack bound it yet (the binding
@@ -437,6 +853,7 @@ impl NativePack for Pack {
         }
         bind(vm, CAN_AFFORD, Rc::new(can_afford_native))?;
         bind(vm, PAY, Rc::new(pay_native))?;
+        bind(vm, GET_NUM_GOLDEN_KEYS_AVAILABLE, Rc::new(get_num_golden_keys_available_native))?;
         bind(vm, IS_COMPONENT_USABLE, Rc::new(is_component_usable_native))
     }
 }

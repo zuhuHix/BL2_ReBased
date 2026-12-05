@@ -1361,6 +1361,12 @@ pub fn willow_game() -> Vec<u8> {
         &[P("Byte", "Type", 0, 0), P("Int", "Delta", 0, 0)],
         None,
     );
+    w.native(
+        info,
+        "SetCurrencyOnHand",
+        &[P("Byte", "Type", 0, 0), P("Int", "NewAmount", 0, 0)],
+        None,
+    );
     w.function(info, "NotifyCurrencyDelegates", &[], None, SCRIPT, |_| {
         let mut a = Asm::new();
         a.stmt().return_nothing();

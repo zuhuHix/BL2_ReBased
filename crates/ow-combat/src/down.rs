@@ -282,6 +282,36 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             Ok(Value::None)
         },
     )?;
+    // WillowPlayerReplicationInfo.SetCurrencyOnHand (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §4.2,
+    // Off only so Reference is unchanged, UNVERIFIED in game): ignores currency > 12 or golden keys (3); caps above
+    // without clamping negative inputs up to 0; fires NotifyCurrencyDelegates().
+    if vm.parity == ParityMode::Off {
+        bind_fn(
+            vm,
+            "WillowGame.WillowPlayerReplicationInfo.SetCurrencyOnHand",
+            |c| {
+                let me = this(c, "SetCurrencyOnHand")?;
+                let ty = integer(c.arg(0)?);
+                let new_amount = integer(c.arg(1)?);
+                if !(0..CURRENCY_TYPES).contains(&ty) || ty == GOLDEN_KEYS {
+                    return Ok(Value::None);
+                }
+                let cap = match ty {
+                    0 => CREDITS_CAP,
+                    1 => ERIDIUM_CAP,
+                    _ => OTHER_CAP,
+                };
+                let capped = i64::from(crate::hit::access::low_i32(new_amount)).min(cap);
+                set_currency_on_hand(c.vm, me, ty, capped)?;
+                note(
+                    c.vm,
+                    format!("SetCurrencyOnHand type {ty} -> {capped}"),
+                )?;
+                call_method(c.vm, me, "NotifyCurrencyDelegates", Vec::new())?;
+                Ok(Value::None)
+            },
+        )?;
+    }
 
     // WillowPlayerController.NoFailSetPawnLocation(Pawn, Location): in Reference, the C++ stand-in puts the pawn at
     // the location whatever is there; Off binds the read far-move rule in `crate::bleed_natives` (lane

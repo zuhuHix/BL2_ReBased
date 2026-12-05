@@ -1837,6 +1837,58 @@ impl AttrWorld for Vm {
         }
     }
 
+    fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        let (class, state) = {
+            let o = self.space.heap.get(info)?;
+            (o.class, o.state)
+        };
+        let Some(function) = self.find_method(class, "SetCurrencyOnHand", state)? else {
+            return Err(AttrError::BadData {
+                reason: "SetCurrencyOnHand: the replication info's class has no such function".into(),
+            });
+        };
+        self.call(function, Some(info), vec![Value::Byte(form), Value::Int(amount)])
+            .map_err(|e| self.attr_boundary(e))?;
+        Ok(())
+    }
+
+    fn check_currency_write(&mut self, info: ObjRef, form: u8) -> Result<(), AttrError> {
+        if self.parity != ParityMode::Reference && form == 3 {
+            return Err(NotYet::not_ported(
+                "GetCurrencyOnHand: the owner controller's golden-key count is not wired in AttrWorld",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        }
+        let (class, state) = {
+            let o = self.space.heap.get(info)?;
+            (o.class, o.state)
+        };
+        if self.defs.is_unloaded(&self.space, info)
+            || self.defs.is_failed(&self.space, info)
+            || !self.class_code_loaded(class)
+        {
+            return Err(NotYet::not_ported(
+                "CurrencyAttributeValueResolver: replication info or class code is not loaded",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        }
+        let Some(f_get) = self.find_method(class, "GetCurrencyOnHand", state)? else {
+            return Err(AttrError::BadData {
+                reason: "GetCurrencyOnHand: the replication info's class has no such function".into(),
+            });
+        };
+        let Some(f_set) = self.find_method(class, "SetCurrencyOnHand", state)? else {
+            return Err(AttrError::BadData {
+                reason: "SetCurrencyOnHand: the replication info's class has no such function".into(),
+            });
+        };
+        self.check_call(f_get, vec![Value::Byte(form)]).map_err(|e| self.attr_boundary(e))?;
+        self.check_call(f_set, vec![Value::Byte(form), Value::Int(0)]).map_err(|e| self.attr_boundary(e))?;
+        Ok(())
+    }
+
     /// The VM's own pair ([`Vm::global_slots`]).
     fn global_slots(&mut self) -> &mut GlobalSlots {
         &mut self.global_slots

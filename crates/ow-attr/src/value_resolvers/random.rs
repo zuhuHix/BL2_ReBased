@@ -39,7 +39,6 @@ use crate::api::{AttrError, EvalCx, Storage, ValueResolver};
 use crate::eval::{elements, evaluate_init, field, flag, init_data, name, number, parity, random_between, required};
 use crate::registry::AttributeSystem;
 
-pub(crate) const RECORD: &str = "NATIVE_ATTR_RESOLVERS.md (RandomAttributeValueResolver)";
 const CPP: &str = "src/progression.cpp (RandomAttributeValueResolver, randomBetween)";
 
 pub(crate) struct Random;
@@ -57,58 +56,57 @@ fn bound(
     evaluate_init(sys, &data, Some(context), None, cx)
 }
 
-/// Values at or below this lifetime are not saved (the note).
-const KEEP_ABOVE: f32 = 0.0001;
+/// Values at or below this lifetime are not saved (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §5.1).
+const KEEP_ABOVE: f64 = 0.0001;
 
-/// The widest integer span whose pick is the same in single and double precision: `r / 32768` is exact in both, and
-/// `r * span` stays below 2^24 for `r < 2^15` and `span <= 2^9`.
-const EXACT_SPAN: i64 = 512;
+/// Single-precision reciprocal constants used by the native SSE draw helper
+/// (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §5.1, UNVERIFIED in the running game).
+const RECIP_32767: f32 = 1.0f32 / 32767.0f32;
+const RECIP_32768: f32 = 1.0f32 / 32768.0f32;
 
-/// `trunc`: the float-to-int conversion toward zero, for a value in the int range; outside it (or not finite) bad
-/// data, since what the engine's conversion gives there is not read.
-fn trunc(what: &str, x: f32) -> Result<i64, AttrError> {
+/// `trunc`: the float-to-int conversion toward zero, for a value in the `i32` range; outside it (or not finite) bad
+/// data.
+fn trunc(what: &str, x: f32) -> Result<i32, AttrError> {
     // i32::MIN and i32::MAX + 1 are exact in f32, so the check is exact and the cast below cannot saturate.
-    if !(x.is_finite() && x >= -2_147_483_648.0 && x < 2_147_483_648.0) {
+    if !(x.is_finite() && (-2_147_483_648.0..2_147_483_648.0).contains(&x)) {
         return Err(AttrError::BadData {
-            reason: format!("RandomAttributeValueResolver: {what} {} is outside the int range", ow_core::fmt::fmt_g(f64::from(x), 9)).into(),
+            reason: format!(
+                "RandomAttributeValueResolver: {what} {} is outside the int range",
+                ow_core::fmt::fmt_g(f64::from(x), 9)
+            )
+            .into(),
         });
     }
-    Ok(x as i64)
+    Ok(x as i32)
 }
 
-/// The native's draw (module documentation).
+/// The native's draw (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §5.1, UNVERIFIED in game).
 fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, AttrError> {
     let integer = flag("bUseIntegerRandomization", &required(cx, resolver, "bUseIntegerRandomization")?)?;
     let low = bound(sys, cx, resolver, context, "LowerBound")?;
     let high = bound(sys, cx, resolver, context, "UpperBound")?;
-    // A draw is a write in Off (review r2 of #523, the hub's ruling).
+    if !integer {
+        let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
+        // A draw is a write in Off (review r2 of #523, the hub's ruling); note only after the draw occurs.
+        if crate::eval::parity(cx) == ow_core::ParityMode::Off {
+            cx.note_writes();
+        }
+        return Ok((r * RECIP_32767) * (high - low) + low);
+    }
+    let (first, last) = (trunc("LowerBound", low)?, trunc("UpperBound", high)?);
+    let span = last.wrapping_add(1i32.wrapping_sub(first));
+    if span <= 0 {
+        // In the int range, so exact up to 2^24 and rounded beyond, as the engine's int-to-float conversion; no draw.
+        return Ok(first as f32);
+    }
+    let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
     if crate::eval::parity(cx) == ow_core::ParityMode::Off {
         cx.note_writes();
     }
-    if !integer {
-        let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
-        return Ok(low + r / 32767.0 * (high - low));
-    }
-    let (first, last) = (trunc("LowerBound", low)?, trunc("UpperBound", high)?);
-    let span = last + 1 - first;
-    if span < 1 {
-        // In the int range, so exact up to 2^24 and rounded beyond, as the engine's int-to-float conversion.
-        return Ok(first as f32);
-    }
-    if span > EXACT_SPAN {
-        return Err(NotYet::not_read(
-            format!(
-                "RandomAttributeValueResolver: an integer span of {span}, where the precision of r / 32768 * span \
-                 (not given by the note) changes the pick"
-            ),
-            RECORD,
-        )
-        .into());
-    }
-    let r = f64::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
-    // Exact for this span in either precision (EXACT_SPAN); the product is below `span`, so the cast cannot saturate.
-    let pick = (r / 32768.0 * span as f64).trunc() as i64;
-    Ok((first + pick) as f32)
+    let frac = r * RECIP_32768;
+    let scaled = frac * (span as f32);
+    let pick = ow_core::num::trunc_i32(scaled);
+    Ok(first.wrapping_add(pick) as f32)
 }
 
 /// Writes field `name` of the struct value `v`.
@@ -126,7 +124,7 @@ fn set_field(space: &ow_object::heap::ObjectSpace, v: &mut Value, name: &str, x:
 /// The native's value with a lifetime (module documentation).
 fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, AttrError> {
     let lifetime = bound(sys, cx, resolver, context, "ValueLifetime")?;
-    if lifetime <= KEEP_ABOVE {
+    if f64::from(lifetime) <= KEEP_ABOVE {
         return draw(sys, cx, resolver, context);
     }
     let key = cx.world.parts().space.heap.get(context)?.name;
@@ -162,11 +160,20 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
     }
     let value = draw(sys, cx, resolver, context)?;
     let space = cx.world.parts().space;
-    let mut entry = match space.classes.decl(p).map(|d| d.kind.clone()) {
-        Some(PropKind::Array(inner)) => space.classes.zero_value(&inner),
+    let mut entry = match space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 => match &d.kind {
+            PropKind::Array(inner) => space.classes.default_value(inner).map_err(|e| AttrError::BadData {
+                reason: format!("RandomAttributeValueResolver.SavedRandomValues element layout error: {e}").into(),
+            })?,
+            _ => {
+                return Err(AttrError::BadData {
+                    reason: "RandomAttributeValueResolver.SavedRandomValues is not an array".into(),
+                });
+            }
+        },
         _ => {
             return Err(AttrError::BadData {
-                reason: "RandomAttributeValueResolver.SavedRandomValues is not an array".into(),
+                reason: "RandomAttributeValueResolver.SavedRandomValues is not a scalar array property".into(),
             });
         }
     };
@@ -209,13 +216,15 @@ impl ValueResolver for Random {
         _context: ObjRef,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<Storage>, AttrError> {
-        Err(match parity(cx) {
-            ParityMode::Reference => NotYet::not_ported(
+        if parity(cx) == ParityMode::Reference {
+            return Err(NotYet::not_ported(
                 "RandomAttributeValueResolver add, remove or set-base: the C++ has no write for this class",
                 CPP,
-            ),
-            _ => NotYet::not_read("RandomAttributeValueResolver add, remove or set-base", RECORD),
+            )
+            .into());
         }
-        .into())
+        // All three write operations point to the shared constant-false stub
+        // (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §5.2, UNVERIFIED in game).
+        Ok(None)
     }
 }
