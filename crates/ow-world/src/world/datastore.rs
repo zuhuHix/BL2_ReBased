@@ -450,16 +450,20 @@ fn fill_error(function: &str, message: String) -> VmError {
     VmError::Script { function: function.to_string(), message }
 }
 
-fn scalar_prop_id(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, unit: &str) -> Result<PropId, VmError> {
-    let class = space.heap.get(o)?.class;
+fn class_scalar_prop_id(space: &ow_object::heap::ObjectSpace, class: ClassId, name: &str, unit: &str) -> Result<PropId, VmError> {
     let p = space.prop(class, name).ok_or_else(|| {
-        fill_error(unit, format!("{} declares no {name}", ow_attr::eval::class_path(space, o)))
+        fill_error(unit, format!("{} declares no {name}", class_name(space, class)))
     })?;
     let d = space.classes.decl(p).ok_or_else(|| fill_error(unit, format!("{name} has no declaration")))?;
     if d.array_dim != 1 {
         return Err(fill_error(unit, format!("{name} has array_dim {}, expected scalar (1)", d.array_dim)));
     }
     Ok(p)
+}
+
+fn scalar_prop_id(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, unit: &str) -> Result<PropId, VmError> {
+    let class = space.heap.get(o)?.class;
+    class_scalar_prop_id(space, class, name, unit)
 }
 
 /// The value of `o.name`; a class that does not declare it as a scalar is bad data.
@@ -674,7 +678,7 @@ fn bind_settings_provider(
     write_field(&mut vm.space, provider, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
     write_field(&mut vm.space, provider, "DataClass", Value::Class(Some(settings_class)), FILL_UNIT)?;
     if vm.space.prop(p_cls, "DataSource").is_some() {
-        let bound = bind_provider_instance_impl(vm, provider, Some(settings), FILL_UNIT)?;
+        let bound = bind_provider_instance_impl(vm, provider, Some(settings), FILL_UNIT, false)?;
         if !bound {
             return Ok(());
         }
@@ -702,7 +706,19 @@ fn bind_settings_provider(
         return Ok(());
     };
 
-    let mut providers_out: Vec<Value> = Vec::new();
+    enum PlannedArrayValue {
+        Named { id: i32, name: NameId },
+        Text { id: i32, text: String },
+    }
+    struct PlannedArrayProvider {
+        id: i32,
+        name: NameId,
+        header: String,
+        values: Vec<PlannedArrayValue>,
+    }
+
+    // Preflight both passes read-only before allocating any `UIDataProvider_SettingsArray` or interning names.
+    let mut planned: Vec<PlannedArrayProvider> = Vec::new();
 
     // Pass 1: Settings.LocalizedSettingsMappings
     if vm.space.prop(settings_class, "LocalizedSettingsMappings").is_some() {
@@ -721,11 +737,11 @@ fn bind_settings_provider(
                 continue;
             }
             let header = match struct_get(&vm.space, entry, "ColumnHeaderText", FILL_UNIT)? {
-                Value::Str(s) => s,
+                Value::Str(s) => s.to_string(),
                 other => return Err(fill_error(FILL_UNIT, format!("ColumnHeaderText holds {}", other.kind_name()))),
             };
             let val_maps = struct_get(&vm.space, entry, "ValueMappings", FILL_UNIT)?;
-            let mut values_vec = Vec::new();
+            let mut values = Vec::new();
             for vm_entry in val_maps.elements().unwrap_or(&[]) {
                 let vid = match struct_get(&vm.space, vm_entry, "Id", FILL_UNIT)? {
                     Value::Int(i) => i,
@@ -735,23 +751,9 @@ fn bind_settings_provider(
                     Value::Name(n) => n,
                     other => return Err(fill_error(FILL_UNIT, format!("ValueMappings.Name holds {}", other.kind_name()))),
                 };
-                let mut item = zero_struct_checked(vm, id_to_str_ty, FILL_UNIT)?;
-                struct_set(&vm.space, &mut item, "Id", Value::Int(vid), FILL_UNIT)?;
-                struct_set(&vm.space, &mut item, "Name", Value::Name(vname), FILL_UNIT)?;
-                values_vec.push(item);
+                values.push(PlannedArrayValue::Named { id: vid, name: vname });
             }
-            let arr_prov = make(vm, arr_prov_class)?;
-            write_field(&mut vm.space, arr_prov, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "SettingsId", Value::Int(id), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "ColumnHeaderText", Value::Str(header), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "Values", Value::array(values_vec), FILL_UNIT)?;
-
-            let mut row = zero_struct_checked(vm, sap_struct_ty, FILL_UNIT)?;
-            struct_set(&vm.space, &mut row, "SettingsId", Value::Int(id), FILL_UNIT)?;
-            struct_set(&vm.space, &mut row, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
-            struct_set(&vm.space, &mut row, "Provider", Value::Object(Some(arr_prov)), FILL_UNIT)?;
-            providers_out.push(row);
+            planned.push(PlannedArrayProvider { id, name: name_id, header, values });
         }
     }
 
@@ -779,38 +781,64 @@ fn bind_settings_provider(
                 continue;
             }
             let header = match struct_get(&vm.space, entry, "ColumnHeaderText", FILL_UNIT)? {
-                Value::Str(s) => s,
+                Value::Str(s) => s.to_string(),
                 other => return Err(fill_error(FILL_UNIT, format!("ColumnHeaderText holds {}", other.kind_name()))),
             };
             let predefined = struct_get(&vm.space, entry, "PredefinedValues", FILL_UNIT)?;
-            let mut values_vec = Vec::new();
+            let mut values = Vec::new();
             for (idx, pv) in predefined.elements().unwrap_or(&[]).iter().enumerate() {
                 let idx_i32 = i32::try_from(idx).map_err(|_| fill_error(FILL_UNIT, "PredefinedValues index past i32".into()))?;
                 let text = settings_data_to_string(&vm.space, pv);
-                let vname = vm.space.names.intern(&text);
-                let mut item = zero_struct_checked(vm, id_to_str_ty, FILL_UNIT)?;
-                struct_set(&vm.space, &mut item, "Id", Value::Int(idx_i32), FILL_UNIT)?;
-                struct_set(&vm.space, &mut item, "Name", Value::Name(vname), FILL_UNIT)?;
-                values_vec.push(item);
+                values.push(PlannedArrayValue::Text { id: idx_i32, text });
             }
-            let arr_prov = make(vm, arr_prov_class)?;
-            write_field(&mut vm.space, arr_prov, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "SettingsId", Value::Int(id), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "ColumnHeaderText", Value::Str(header), FILL_UNIT)?;
-            write_field(&mut vm.space, arr_prov, "Values", Value::array(values_vec), FILL_UNIT)?;
-
-            let mut row = zero_struct_checked(vm, sap_struct_ty, FILL_UNIT)?;
-            struct_set(&vm.space, &mut row, "SettingsId", Value::Int(id), FILL_UNIT)?;
-            struct_set(&vm.space, &mut row, "SettingsName", Value::Name(name_id), FILL_UNIT)?;
-            struct_set(&vm.space, &mut row, "Provider", Value::Object(Some(arr_prov)), FILL_UNIT)?;
-            providers_out.push(row);
+            planned.push(PlannedArrayProvider { id, name: name_id, header, values });
         }
     }
 
-    if !providers_out.is_empty() {
-        write_field(&mut vm.space, provider, "SettingsArrayProviders", Value::array(providers_out), FILL_UNIT)?;
+    if planned.is_empty() {
+        return Ok(());
     }
+
+    // Validate target schemas on `arr_prov_class`, `id_to_str_ty`, and `sap_struct_ty` before any heap allocation.
+    for field in ["Settings", "SettingsId", "SettingsName", "ColumnHeaderText", "Values"] {
+        class_scalar_prop_id(&vm.space, arr_prov_class, field, FILL_UNIT)?;
+    }
+    let id_to_str_zero = zero_struct_checked(vm, id_to_str_ty, FILL_UNIT)?;
+    struct_index(&vm.space, &id_to_str_zero, "Id", FILL_UNIT)?;
+    struct_index(&vm.space, &id_to_str_zero, "Name", FILL_UNIT)?;
+    let sap_zero = zero_struct_checked(vm, sap_struct_ty, FILL_UNIT)?;
+    struct_index(&vm.space, &sap_zero, "SettingsId", FILL_UNIT)?;
+    struct_index(&vm.space, &sap_zero, "SettingsName", FILL_UNIT)?;
+    struct_index(&vm.space, &sap_zero, "Provider", FILL_UNIT)?;
+
+    let mut providers_out: Vec<Value> = Vec::with_capacity(planned.len());
+    for entry in planned {
+        let mut values_vec = Vec::with_capacity(entry.values.len());
+        for v in entry.values {
+            let (vid, vname) = match v {
+                PlannedArrayValue::Named { id, name } => (id, name),
+                PlannedArrayValue::Text { id, text } => (id, vm.space.names.intern(&text)),
+            };
+            let mut item = id_to_str_zero.clone();
+            struct_set(&vm.space, &mut item, "Id", Value::Int(vid), FILL_UNIT)?;
+            struct_set(&vm.space, &mut item, "Name", Value::Name(vname), FILL_UNIT)?;
+            values_vec.push(item);
+        }
+        let arr_prov = make(vm, arr_prov_class)?;
+        write_field(&mut vm.space, arr_prov, "Settings", Value::Object(Some(settings)), FILL_UNIT)?;
+        write_field(&mut vm.space, arr_prov, "SettingsId", Value::Int(entry.id), FILL_UNIT)?;
+        write_field(&mut vm.space, arr_prov, "SettingsName", Value::Name(entry.name), FILL_UNIT)?;
+        write_field(&mut vm.space, arr_prov, "ColumnHeaderText", Value::Str(entry.header.into()), FILL_UNIT)?;
+        write_field(&mut vm.space, arr_prov, "Values", Value::array(values_vec), FILL_UNIT)?;
+
+        let mut row = sap_zero.clone();
+        struct_set(&vm.space, &mut row, "SettingsId", Value::Int(entry.id), FILL_UNIT)?;
+        struct_set(&vm.space, &mut row, "SettingsName", Value::Name(entry.name), FILL_UNIT)?;
+        struct_set(&vm.space, &mut row, "Provider", Value::Object(Some(arr_prov)), FILL_UNIT)?;
+        providers_out.push(row);
+    }
+
+    write_field(&mut vm.space, provider, "SettingsArrayProviders", Value::array(providers_out), FILL_UNIT)?;
     Ok(())
 }
 
@@ -837,7 +865,7 @@ fn require_resident(vm: &Vm, o: ObjRef, unit: &str) -> Result<(), VmError> {
         return Err(NotYet::not_ported(format!("{unit}: object is not resident (a load is a write)"), RECORD_GAPS).into());
     }
     let entry = vm.space.heap.get(o)?;
-    if entry.slots.is_empty() && vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0) {
+    if vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize) {
         return Err(NotYet::not_ported(format!("{unit}: object is a slotless stand-in"), RECORD_GAPS).into());
     }
     Ok(())
@@ -1004,13 +1032,13 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
     let Some(dlc_mgr) = dlc_mgr else {
         return make_id(c.vm, 0, 0);
     };
-    require_resident(c.vm, dlc_mgr, UNIT)?;
     let Some(willow_dlc_cls) = c.vm.space.classes.by_path(WILLOW_DLC_MANAGER_CLASS) else {
         return make_id(c.vm, 0, 0);
     };
     if !c.vm.space.classes.is_child_of(c.vm.space.heap.get(dlc_mgr)?.class, willow_dlc_cls) {
         return make_id(c.vm, 0, 0);
     }
+    require_resident(c.vm, dlc_mgr, UNIT)?;
 
     // 5. Expansion map table scan.
     let exp_list = read_field(&c.vm.space, dlc_mgr, "Expansions", UNIT)?;
@@ -1128,6 +1156,7 @@ fn bind_provider_instance_impl(
     provider: ObjRef,
     instance: Option<ObjRef>,
     unit: &str,
+    mark_refresh: bool,
 ) -> Result<bool, VmError> {
     require_resident(vm, provider, unit)?;
     let Some(inst) = instance else {
@@ -1149,6 +1178,10 @@ fn bind_provider_instance_impl(
     vm.space
         .heap
         .check_write_in(&vm.space.classes, provider, PropAddr::scalar(ds_prop), &[], &val)?;
+    if mark_refresh {
+        let stores = service(vm)?;
+        let _ = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
+    }
     let bound_event = match vm.find_loaded_method(p_cls, "ProviderInstanceBound", p_state) {
         Some(ev) => ev,
         None => {
@@ -1163,8 +1196,11 @@ fn bind_provider_instance_impl(
         vm.check_call(ev, vec![val.clone()])?;
     }
     vm.space.write(provider, PropAddr::scalar(ds_prop), val.clone())?;
+    if mark_refresh {
+        mark_written(vm)?;
+    }
     if let Some(ev) = bound_event {
-        vm.call(ev, Some(provider), vec![val])?;
+        vm.call(ev, Some(provider), vec![val]).map_err(after_writes)?;
     }
     Ok(true)
 }
@@ -1178,7 +1214,7 @@ fn bind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Value::None => None,
         other => return Err(fill_error(UNIT, format!("DataSourceInstance holds {}, not an object", other.kind_name()))),
     };
-    let ok = bind_provider_instance_impl(c.vm, me, inst, UNIT)?;
+    let ok = bind_provider_instance_impl(c.vm, me, inst, UNIT, true)?;
     Ok(Value::Bool(ok))
 }
 
@@ -1201,6 +1237,10 @@ fn unbind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         c.vm.space
             .heap
             .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(ds_prop), &[], &Value::Object(None))?;
+        {
+            let stores = service(c.vm)?;
+            let _ = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
+        }
         let unbound_event = match c.vm.find_loaded_method(p_cls, "ProviderInstanceUnbound", p_state) {
             Some(ev) => ev,
             None => {
@@ -1215,8 +1255,9 @@ fn unbind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             c.vm.check_call(ev, vec![Value::Object(Some(prev_obj))])?;
         }
         c.vm.space.write(me, PropAddr::scalar(ds_prop), Value::Object(None))?;
+        mark_written(c.vm)?;
         if let Some(ev) = unbound_event {
-            c.vm.call(ev, Some(me), vec![Value::Object(Some(prev_obj))])?;
+            c.vm.call(ev, Some(me), vec![Value::Object(Some(prev_obj))]).map_err(after_writes)?;
         }
     }
     Ok(Value::Bool(true))

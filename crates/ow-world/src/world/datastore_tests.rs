@@ -1106,6 +1106,13 @@ fn dlc_queries_compatibility_data_and_current_map_content_id() {
     vm.space.heap.get_mut(wi).unwrap().outer = Some(fake_pkg);
     let err = vm.call(f_map, Some(mgr), vec![Value::Bool(true)]).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+
+    // Slotless non-WillowDownloadableContentManager in Engine.DLCManager -> returns {0, 0} (class check precedes residency).
+    vm.space.heap.get_mut(wi).unwrap().outer = Some(map_pkg);
+    let wrong_mgr = vm.space.alloc(pkg_def_c, "NotADlcMgr", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(wrong_mgr).unwrap().slots.clear();
+    write_field(&mut vm.space, eng, "DLCManager", Value::Object(Some(wrong_mgr)), "test").unwrap();
+    assert_eq!(vm.call(f_map, Some(mgr), vec![]).unwrap().ret, zero_id);
 }
 
 /// Gaps sections 2.3–2.4: `ParseArrayDelimiter`, `BindProviderInstance`, `UnbindProviderInstance`,
@@ -1258,9 +1265,11 @@ fn provider_natives_and_two_pass_settings_array_providers() {
         .unwrap();
     register(&mut vm).unwrap();
 
-    // Record ProviderInstanceBound / ProviderInstanceUnbound callbacks.
+    // Record ProviderInstanceBound / ProviderInstanceUnbound callbacks (toggleable to return NotYet).
     let bound_log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let fail_events: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     let b1 = bound_log.clone();
+    let f1 = fail_events.clone();
     let f_ev_bound = vm
         .declare_function(
             FunctionDecl::native(
@@ -1275,12 +1284,16 @@ fn provider_natives_and_two_pass_settings_array_providers() {
     vm.register_native_for(
         f_ev_bound,
         Rc::new(move |_| {
+            if f1.get() {
+                return Err(NotYet::not_ported("bound event not ported", RECORD_GAPS).into());
+            }
             b1.borrow_mut().push("bound".into());
             Ok(Value::None)
         }),
     )
     .unwrap();
     let b2 = bound_log.clone();
+    let f2 = fail_events.clone();
     let f_ev_unbound = vm
         .declare_function(
             FunctionDecl::native(
@@ -1295,6 +1308,9 @@ fn provider_natives_and_two_pass_settings_array_providers() {
     vm.register_native_for(
         f_ev_unbound,
         Rc::new(move |_| {
+            if f2.get() {
+                return Err(NotYet::not_ported("unbound event not ported", RECORD_GAPS).into());
+            }
             b2.borrow_mut().push("unbound".into());
             Ok(Value::None)
         }),
@@ -1398,4 +1414,49 @@ fn provider_natives_and_two_pass_settings_array_providers() {
     let ap1_vals = read_field(&vm.space, ap1, "Values", "test").unwrap();
     assert_eq!(ap1_vals.elements().unwrap().len(), 1);
     assert_eq!(struct_get(&vm.space, &ap1_vals.elements().unwrap()[0], "Id", "test").unwrap(), Value::Int(0));
+
+    // 5. Preflight rejects malformed Pass 2 before allocating any Pass 1 UIDataProvider_SettingsArray objects.
+    let prov2 = vm.space.alloc(settings_prov_c, "ProvBad", None, Origin::Runtime).unwrap();
+    write_field(&mut vm.space, prov2, "SettingsArrayProviders", Value::array(vec![]), "test").unwrap();
+    let pm_prop = scalar_prop_id(&vm.space, settings, "PropertyMappings", "test").unwrap();
+    *vm.space.heap.slot_mut(&vm.space.classes, settings, PropAddr::scalar(pm_prop)).unwrap() =
+        Value::array(vec![Value::structure(
+            prop_meta_s,
+            vec![
+                Value::Str("not-an-int".into()),
+                Value::Name(n_mapped),
+                Value::Str("Bad".into()),
+                Value::Byte(1),
+                Value::array(vec![]),
+            ],
+        )]);
+    let mut allocs = 0usize;
+    let mut counted_alloc = |vm: &mut Vm, c: ClassId| -> Result<ObjRef, VmError> {
+        allocs += 1;
+        Ok(vm.space.alloc(c, "NeverAlloc", None, Origin::Runtime)?)
+    };
+    let err = bind_settings_provider(&mut vm, prov2, settings, settings_c, &mut counted_alloc).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(allocs, 0, "malformed Pass 2 must fail before allocating Pass 1 array providers");
+    assert_eq!(
+        read_field(&vm.space, prov2, "SettingsArrayProviders", "test").unwrap().elements().unwrap().len(),
+        0
+    );
+
+    // 6. BindProviderInstance / UnbindProviderInstance mark NotYet from event callbacks with PARTIAL_WRITES.
+    fail_events.set(true);
+    let prov3 = vm.space.alloc(settings_prov_c, "ProvPartial", None, Origin::Runtime).unwrap();
+    write_field(&mut vm.space, prov3, "DataClass", Value::Class(Some(settings_c)), "test").unwrap();
+    let err = vm.call(f_bind, Some(prov3), vec![Value::Object(Some(settings))]).unwrap_err();
+    match err {
+        VmError::NotYet(n) => assert!(n.what.starts_with(PARTIAL_WRITES), "{n}"),
+        other => panic!("expected partial-writes NotYet from BindProviderInstance, got {other:?}"),
+    }
+    assert_eq!(read_field(&vm.space, prov3, "DataSource", "test").unwrap(), Value::Object(Some(settings)));
+    let err = vm.call(f_unbind, Some(prov3), vec![]).unwrap_err();
+    match err {
+        VmError::NotYet(n) => assert!(n.what.starts_with(PARTIAL_WRITES), "{n}"),
+        other => panic!("expected partial-writes NotYet from UnbindProviderInstance, got {other:?}"),
+    }
+    assert_eq!(read_field(&vm.space, prov3, "DataSource", "test").unwrap(), Value::Object(None));
 }

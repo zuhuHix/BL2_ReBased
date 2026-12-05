@@ -186,7 +186,7 @@ fn mind_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
         return Err(NotYet::not_ported(MIND_NOT_LOADED, RECORD_GAPS).into());
     }
     let x = vm.space.heap.get(o)?;
-    let slotless = x.slots.is_empty() && vm.space.classes.get_layout(x.class).is_some_and(|l| l.slot_count() > 0);
+    let slotless = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if slotless {
         return Err(NotYet::not_ported(MIND_NOT_LOADED, RECORD_GAPS).into());
     }
@@ -252,7 +252,7 @@ fn class_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
         return Err(NotYet::not_ported(format!("{CLASS_NOT_LOADED}: {named}"), RECORD_GAPS).into());
     }
     let x = vm.space.heap.get(o)?;
-    let slotless = x.slots.is_empty() && vm.space.classes.get_layout(x.class).is_some_and(|l| l.slot_count() > 0);
+    let slotless = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if slotless {
         let named = vm.defs.handle_path(o).unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, o));
         return Err(NotYet::not_ported(format!("{CLASS_NOT_LOADED}: {named}"), RECORD_GAPS).into());
@@ -619,6 +619,13 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             });
             continue;
         };
+        if state != 1 {
+            return Err(NotYet::not_ported(
+                "WillowMind skill refresh: non-Active skill state transition",
+                RECORD_GAPS,
+            )
+            .into());
+        }
         mind_resident(vm, def)?;
         let def_cls = vm.space.heap.get(def)?.class;
         let skill_cls = vm.space.heap.get(skill)?.class;

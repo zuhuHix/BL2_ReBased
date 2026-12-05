@@ -346,4 +346,12 @@ fn willow_mind_skill_refresh_recomputes_grade_formula_and_guards_reentrancy_and_
     let err = recalculate_attribute_initialized_state(&mut vm, mind).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
     assert_eq!(vm.space.heap.committed_writes(), before);
+
+    // Paused (SkillState == 2) without failing constraints would transition to Active -> NotPorted write-free.
+    set(&mut vm, sdef, "SkillConstraints", Value::array(vec![]));
+    set(&mut vm, skill, "SkillState", Value::Byte(2));
+    let before = vm.space.heap.committed_writes();
+    let err = recalculate_attribute_initialized_state(&mut vm, mind).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before);
 }

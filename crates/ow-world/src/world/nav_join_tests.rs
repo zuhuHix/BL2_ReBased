@@ -518,3 +518,20 @@ fn the_receiver_must_be_a_world_info() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Class ancestry checks precede residency checks: slotless wrong-class receivers and list entries return
+/// `VmError::Script`, never `NotPorted`.
+#[test]
+fn slotless_wrong_class_is_script_error_not_residency() {
+    let mut x = fx();
+    // Give `Engine.Prop` a slotless cover link (which has slots declared) to test non-WorldInfo & non-NavigationPoint.
+    let wrong_wi = x.obj("Engine.CoverLink", "SlotlessWrongWi");
+    x.vm.space.heap.get_mut(wrong_wi).unwrap().slots.clear();
+    match join_level_lists(&mut x.vm, wrong_wi, &LevelLists::default()) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("is not a WorldInfo"), "{message}"),
+        other => panic!("expected Script error for slotless non-WorldInfo, got {other:?}"),
+    }
+    let wrong_pylon = x.obj("Engine.CoverLink", "SlotlessWrongPylon");
+    x.vm.space.heap.get_mut(wrong_pylon).unwrap().slots.clear();
+    refused(x.join(&LevelLists { pylon: pair(wrong_pylon, wrong_pylon), ..LevelLists::default() }), NOT_OF_KIND);
+}

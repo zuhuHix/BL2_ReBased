@@ -190,7 +190,7 @@ fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
         return Err(not_ported(None, what));
     }
     let obj = vm.space.heap.get(o)?;
-    if obj.slots.is_empty() && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0) {
+    if vm.space.classes.get_layout(obj.class).is_some_and(|l| obj.slots.len() < l.slot_count() as usize) {
         return Err(not_ported(None, what));
     }
     Ok(())
@@ -481,13 +481,15 @@ enum Plan {
 /// splices. Off only.
 pub fn join_level_lists(vm: &mut Vm, world_info: ObjRef, lists: &LevelLists) -> Result<JoinOutcome, VmError> {
     off_only(vm)?;
-    require_resident(vm, world_info, "WorldInfo is not resident (a load is a write)")?;
-    let space = &vm.space;
-    let world_info_class = space.classes.by_path("Engine.WorldInfo");
-    let class = space.heap.get(world_info)?.class;
-    if !world_info_class.is_some_and(|w| space.classes.is_child_of(class, w)) {
-        return Err(script(format!("{} is not a WorldInfo", space.classes.layout(class).path())));
+    {
+        let space = &vm.space;
+        let world_info_class = space.classes.by_path("Engine.WorldInfo");
+        let class = space.heap.get(world_info)?.class;
+        if !world_info_class.is_some_and(|w| space.classes.is_child_of(class, w)) {
+            return Err(script(format!("{} is not a WorldInfo", space.classes.layout(class).path())));
+        }
     }
+    require_resident(vm, world_info, "WorldInfo is not resident (a load is a write)")?;
     // 1. The preflight, every kind, reads only.
     let mut plans = Vec::with_capacity(3);
     for kind in ListKind::ALL {
@@ -524,9 +526,11 @@ fn check(vm: &Vm, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<
     };
     let base = space.classes.by_path(kind.class_path()).ok_or_else(|| not_ported(Some(kind), KIND_CLASS))?;
     let of_kind = |o: ObjRef| -> Result<(), VmError> {
-        require_resident(vm, o, "list entry is not resident (a load is a write)")?;
         let class: ClassId = space.heap.get(o)?.class;
-        if space.classes.is_child_of(class, base) { Ok(()) } else { Err(data_err(Some(kind), NOT_OF_KIND)) }
+        if !space.classes.is_child_of(class, base) {
+            return Err(data_err(Some(kind), NOT_OF_KIND));
+        }
+        require_resident(vm, o, "list entry is not resident (a load is a write)")
     };
     // The world's list of this kind.
     let head = object_field(space, world_info, kind.head())?;
