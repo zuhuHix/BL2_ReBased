@@ -282,9 +282,12 @@ impl ContextResolver for Actor {
     }
 }
 
-/// `WillowMindAttributeContextResolver`: not in the native notes; its rule is the C++ oracle's (`src/combat.cpp`
-/// `describe`, `src/progression.cpp`): a `WillowMind` -> itself; a `WillowAIPawn` -> its `MyWillowMind`; anything
-/// else -> None. The native body is not read; UNVERIFIED.
+/// `WillowMindAttributeContextResolver` (UNVERIFIED in the running game):
+/// - `ParityMode::Reference`: the C++ oracle's stand-in (`src/combat.cpp` `describe`, `src/progression.cpp`): a
+///   `WillowMind` -> itself; a `WillowAIPawn` -> its `MyWillowMind`; anything else -> None.
+/// - `ParityMode::Off` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.2): a `WillowMind` -> itself; any
+///   `Engine.Pawn` -> its `Controller` cast to `WillowMind`; any other `Engine.Actor` -> recurses on `Actor.Owner`
+///   (cycle-guarded); else -> None.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WillowMind;
 
@@ -297,6 +300,9 @@ impl ContextResolver for WillowMind {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
+        if crate::eval::parity(cx) == ow_core::ParityMode::Off {
+            return super::maya::willow_mind_off(source, cx);
+        }
         let Some(s) = source else { return Ok(None) };
         let parts = cx.world.parts();
         let space = &*parts.space;

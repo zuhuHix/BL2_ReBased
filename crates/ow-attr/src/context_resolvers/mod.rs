@@ -23,6 +23,7 @@
 mod actors;
 mod balanced;
 mod inventory;
+mod maya;
 mod pending;
 mod player;
 mod pools;
@@ -37,6 +38,9 @@ pub use balanced::{BALANCED_ACTOR_INTERFACE, BalancedActor, implements_interface
 pub use inventory::{
     BODY_PAWN_INTERFACE, EQUIP_ABLE_ITEM, EQUIPPED_SLOTS, EquippedInventory, Inventory,
     RECORD_INVENTORY_CONTEXT, equipped_off,
+};
+pub use maya::{
+    CurrentProficiencySkill, RECORD_MAYA, STATUS_EFFECT_TARGET_INTERFACE, STATUS_EFFECTS_COMPONENT,
 };
 pub use pending::{Designer, Script, Skill, StatusEffectChance, Unread};
 pub use player::{
@@ -66,19 +70,20 @@ pub const READ_FROM_PACKAGES: &[&str] = &[
 ];
 
 /// Where an unread class is known from: named in the notes' section 5 table, body not read in detail.
-const SECTION_5_UNREAD: &str = "NATIVE_ATTRIBUTES.md section 5 (named, not read in detail)";
+pub(crate) const SECTION_5_UNREAD: &str = "NATIVE_ATTRIBUTES.md section 5 (named, not read in detail)";
 
 /// Context resolver classes whose rule is not read, each under the path `research/native_by_class.json` records and
 /// with the place it is known from. Each is registered as [`Unread`], so a chain naming one says which class is
 /// missing.
 ///
+/// `WillowGame.CurrentProficiencySkillAttributeContextResolver` left the list (lane
+/// IMPL-MAYA-RESOLVERS-AND-EVALUATORS, `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.4): [`CurrentProficiencySkill`]
+/// implements its Off rule and preserves the `NotYet { NotRead }` answer in `ParityMode::Reference`.
+///
 /// Not listed (an unregistered class answers the registry's `NotYet { NotRead }` all the same): the context resolver
 /// classes the code packages export that no note names, `WillowGame.InstanceDataContextResolver` among them (the
 /// packages show it is a direct subclass of `Engine.AttributeContextResolver`; decision 2026-11-15-22 lists the rest).
-pub const UNREAD: &[(&str, &str)] = &[(
-    "WillowGame.CurrentProficiencySkillAttributeContextResolver",
-    SECTION_5_UNREAD,
-)];
+pub const UNREAD: &[(&str, &str)] = &[];
 
 /// Context resolver classes whose `GetAttributeContext` is a script function in the installed code packages (each
 /// decoded with `research/script_disasm.py`, flags Defined and Public, not native; lane FIX-DESIGNER-RESOLVER,
@@ -141,6 +146,10 @@ pub(crate) fn register(sys: AttributeSystem) -> Result<AttributeSystem, AttrErro
         .with_context_resolver(
             "WillowGame.StatusEffectChanceModifierResolver",
             StatusEffectChance,
+        )?
+        .with_context_resolver(
+            "WillowGame.CurrentProficiencySkillAttributeContextResolver",
+            CurrentProficiencySkill,
         )?
         .with_context_resolver(
             "WillowGame.DesignerAttributeContextResolver",
