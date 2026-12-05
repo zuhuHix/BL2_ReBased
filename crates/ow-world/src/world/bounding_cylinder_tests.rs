@@ -72,6 +72,9 @@ fn engine() -> Vec<u8> {
     t.prop("Float", cylinder, "CollisionHeight", 0, 0);
     let skeletal = t.class("SkeletalMeshComponent", primitive);
     t.prop("Int", skeletal, "FramesPhysicsAsleep", 0, 0);
+    for i_prop in ["bRemoveRootBoneScale", "bForceRawOffset", "bTransformFromAnimParent"] {
+        t.prop("Int", skeletal, i_prop, 0, 0);
+    }
     for b in ["bSkipUpdateSkelPose", "bComponentUseFixedSkelBounds", "bUseBoundsFromParentAnimComponent", "bHasValidBodies"] {
         t.prop("Bool", skeletal, b, 0, 0);
     }
@@ -84,6 +87,8 @@ fn engine() -> Vec<u8> {
     t.prop("Int", bases, "SpaceBases", 0, 0);
     t.class("ToySkeletalKind", skeletal);
     let mesh = t.class("SkeletalMesh", object);
+    t.prop("Struct", mesh, "Origin", 0, vector);
+    t.prop("Struct", mesh, "RotOrigin", 0, rotator);
     let kdops = t.p.next_export();
     t.prop("Array", mesh, "PerPolyCollisionBones", 0, kdops + 1);
     t.prop("Int", kdops, "PerPolyCollisionBones", 0, 0);
@@ -134,6 +139,8 @@ fn engine() -> Vec<u8> {
     let nav = t.class("NavigationPoint", actor);
     t.prop("Object", nav, "CylinderComponent", 0, object);
     t.class("Trigger", actor);
+    let world_info = t.class("WorldInfo", actor);
+    t.prop("Bool", world_info, "bBegunPlay", 0, 0);
     let mut on_actor = None;
     for class in [actor, pawn, nav] {
         let spec = FunctionSpec::new(NATIVE_FLAGS, "GetBoundingCylinder");
@@ -1078,8 +1085,8 @@ fn both_class_tests_give_the_same_answer() {
 
 use crate::world::skeletal::{MeshBounds, ReferenceSkeleton, SkeletalMeshes, SkeletonSource};
 use crate::world::skeletal_bounds::{
-    BODIES, BODIES_LAYER, DETAIL_MODE, HIDDEN_NO_MESH, PARENT_BOUNDS, PARENT_ROOT, PER_BONE, SKELETAL_BOUNDS,
-    SKIP_POSE, SLEEPING, STORED_LAYER, TEMPLATE,
+    BODIES, BODIES_LAYER, BONES_LAYER as SKEL_BONES_LAYER, GAPS_RECORD, PARENT_BOUNDS, PER_BONE,
+    PER_BONE_LAYER, SKELETAL_BOUNDS, SKIP_POSE, SLEEPING, STORED_LAYER, TEMPLATE,
 };
 
 /// A source whose only answer is the mesh bounds it was given, for any mesh export.
@@ -1193,10 +1200,8 @@ fn the_pickup_gun_s_copied_component_takes_source_f() {
     x.answers(pickup, (want[0], want[2]), "the stored box at unit scale");
 }
 
-/// The hub's ruling (lane SCALED-BOUNDS-TRANSFORM): a uniform, positive combined scale is answered, the box scaled by
-/// it (the extents, so the cylinder's radius and height); the factor may come from the owner's `DrawScale`. A
-/// non-uniform scale (the component's `Scale3D` or the owner's `DrawScale3D`), a zero, a negative or a NaN scale is the
-/// world transform's `NotRead`.
+/// Uniform, non-uniform, zero, and negative scales transform the stored box through `CalcLocalToWorld` +
+/// `FBoxSphereBounds::TransformBy` (NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md section 1.6).
 #[test]
 fn a_uniform_positive_scale_scales_the_stored_box() {
     let mut x = fx();
@@ -1218,30 +1223,27 @@ fn a_uniform_positive_scale_scales_the_stored_box() {
     let half = box_cylinder(&[([0.5, 1.0, 1.5], [2.0, 2.5, 3.0])]);
     x.answers(pickup, (half[0], half[2]), "the owner's DrawScale");
     x.set(pickup, "DrawScale", Value::Float(1.0));
-    // Non-uniform: the component's Scale3D, then the owner's DrawScale3D.
+    // Non-uniform Scale3D and DrawScale3D transform each axis independently.
     x.vector3(c, "Scale3D", [1.0, 1.0, 0.5]);
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let non_unif = box_cylinder(&[([1.0, 2.0, 1.5], [4.0, 5.0, 3.0])]);
+    x.answers(pickup, (non_unif[0], non_unif[2]), "non-uniform Scale3D");
     x.vector3(c, "Scale3D", [1.0; 3]);
     x.vector3(pickup, "DrawScale3D", [2.0, 1.0, 1.0]);
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let non_unif_draw = box_cylinder(&[([2.0, 2.0, 3.0], [8.0, 5.0, 6.0])]);
+    x.answers(pickup, (non_unif_draw[0], non_unif_draw[2]), "non-uniform DrawScale3D");
     x.vector3(pickup, "DrawScale3D", [1.0; 3]);
-    // Zero, negative and NaN.
-    for bad in [0.0f32, -1.0, f32::NAN] {
-        x.set(c, "Scale", Value::Float(bad));
-        x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
-    }
+    // Zero and negative scale compute exact bounds via abs(ex * M[0][k]) + ...
+    x.set(c, "Scale", Value::Float(0.0));
+    let zero_box = box_cylinder(&[([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])]);
+    x.answers(pickup, (zero_box[0], zero_box[2]), "zero scale");
+    x.set(c, "Scale", Value::Float(-1.0));
+    let neg_box = box_cylinder(&[([-1.0, -2.0, -3.0], [4.0, 5.0, 6.0])]);
+    x.answers(pickup, (neg_box[0], neg_box[2]), "negative scale");
     x.set(c, "Scale", Value::Float(1.0));
-    // Review of #764, item 2: "uniform" is exactly equal, with no tolerance. One ulp above 1 on one axis is refused.
-    let near = 1.000_000_1f32;
-    assert_ne!(near, 1.0, "the axis differs from 1 as an f32");
-    x.vector3(c, "Scale3D", [1.0, 1.0, near]);
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
-    x.vector3(c, "Scale3D", [1.0; 3]);
     x.answers(pickup, (unit[0], unit[2]), "unit scale again");
 }
 
-/// Review of #764, item 4: a non-zero owner `PrePivot` leaves the simplest transform, so the stored box is the world
-/// transform's `NotRead` (UNVERIFIED: the port's reading that a pre-pivot moves the owner's frame); zero answers again.
+/// Non-zero owner `PrePivot` shifts the transformed box by `-PrePivot` (section 1.6 step 1).
 #[test]
 fn a_non_zero_pre_pivot_is_the_world_transform() {
     let mut x = fx();
@@ -1252,18 +1254,19 @@ fn a_non_zero_pre_pivot_is_the_world_transform() {
     x.unit_scales(pickup, c, 1.0);
     let unit = box_cylinder(&[([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])]);
     x.answers(pickup, (unit[0], unit[2]), "zero PrePivot");
-    for pivot in [[0.0, 0.0, 1.0], [-0.5, 0.0, 0.0]] {
-        x.vector3(pickup, "PrePivot", pivot);
-        x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
-    }
+    x.vector3(pickup, "PrePivot", [0.0, 0.0, 1.0]);
+    let shifted = box_cylinder(&[([1.0, 2.0, 2.0], [4.0, 5.0, 6.0])]);
+    x.answers(pickup, (shifted[0], shifted[2]), "PrePivot Z = 1");
+    x.vector3(pickup, "PrePivot", [-0.5, 0.0, 0.0]);
+    let shifted2 = box_cylinder(&[([1.5, 2.0, 3.0], [4.0, 5.0, 6.0])]);
+    x.answers(pickup, (shifted2[0], shifted2[2]), "PrePivot X = -0.5");
     x.vector3(pickup, "PrePivot", [0.0; 3]);
     x.answers(pickup, (unit[0], unit[2]), "zero PrePivot again");
 }
 
-/// 9.7 tests 2 and 9a: a mesh takes source f. With no accessor answer, the stored-bounds `LayerAbsent`. With one, the
-/// simplest transform gives `Location` + the mesh origin + `RootBoneTranslation` and the extent × `BoundsScale`, each
-/// times a uniform scale (lane SCALED-BOUNDS-TRANSFORM); a non-zero owner `Rotation`, a non-uniform scale or a component
-/// `Translation` is the world transform's `NotRead`.
+/// 9.7 tests 2 and 9a + gaps section 1.6 & 1.7: stored bounds through `CalcLocalToWorld` (including non-uniform
+/// scale, rotation, and scaled translation); non-empty `SpaceBases` + `PerPolyCollisionBones` is
+/// `LayerAbsent(PER_BONE_LAYER)`.
 #[test]
 fn a_skeletal_entry_with_a_mesh_takes_the_stored_bounds() {
     let mut x = fx();
@@ -1274,56 +1277,57 @@ fn a_skeletal_entry_with_a_mesh_takes_the_stored_bounds() {
     x.bounds_source(TOY_BOUNDS);
     x.unit_scales(pickup, c, 2.0);
     x.vector3(c, "Scale3D", [1.0, 1.0, 2.0]);
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let non_unif = box_cylinder(&[([1.0, 2.0, 6.0], [8.0, 10.0, 24.0])]);
+    x.answers(pickup, (non_unif[0], non_unif[2]), "non-uniform Scale3D");
     x.vector3(c, "Scale3D", [1.0; 3]);
     x.vector3(pickup, "Location", [10.0, 20.0, 30.0]);
     x.vector3(c, "RootBoneTranslation", [0.5, 0.0, 0.0]);
     let want = box_cylinder(&[([11.5, 22.0, 33.0], [8.0, 10.0, 12.0])]);
     x.answers(pickup, (want[0], want[2]), "the simplest transform");
+    // 90-degree owner Yaw swaps X and Y: (1.5, 2.0, 3.0) -> (-2.0, 1.5, 3.0), extent (4, 5, 6) -> (5, 4, 6) * BoundsScale 2.
     x.member(pickup, "Rotation", "Yaw", Value::Int(16384));
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let yaw90 = box_cylinder(&[([8.0, 21.5, 33.0], [10.0, 8.0, 12.0])]);
+    x.answers(pickup, (yaw90[0], yaw90[2]), "90-degree owner Yaw");
     x.member(pickup, "Rotation", "Yaw", Value::Int(0));
     // A uniform 2: the box scaled about the owner (origin and root offset times 2, the extent times 2 × BoundsScale).
     x.set(c, "Scale", Value::Float(2.0));
     let doubled = box_cylinder(&[([13.0, 24.0, 36.0], [16.0, 20.0, 24.0])]);
     x.answers(pickup, (doubled[0], doubled[2]), "a uniform scale of 2");
     x.set(c, "Scale", Value::Float(1.0));
-    // A translated component (lane IMPL-BOUNDING-CYLINDER-AND-AFTER, NATIVE_BOUNDING_CYLINDER_AND_AFTER.md section 2):
-    // under zero rotations and unit scale the box moves by the translation; scaled or rotated, the NotRead.
+    // Translated component: component's own Scale does not scale Component.Translation (section 1.6 step 3).
     x.vector3(c, "Translation", [0.0, 0.0, -86.0]);
     let moved = box_cylinder(&[([11.5, 22.0, -53.0], [8.0, 10.0, 12.0])]);
     x.answers(pickup, (moved[0], moved[2]), "translated, unit scale");
     x.set(c, "Scale", Value::Float(2.0));
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let moved_scaled = box_cylinder(&[([13.0, 24.0, 30.0 + (-86.0) + 6.0], [16.0, 20.0, 24.0])]);
+    x.answers(pickup, (moved_scaled[0], moved_scaled[2]), "translated, component Scale 2");
     x.set(c, "Scale", Value::Float(1.0));
-    x.member(c, "Rotation", "Pitch", Value::Int(100));
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
-    x.member(c, "Rotation", "Pitch", Value::Int(0));
     x.vector3(c, "Translation", [0.0; 3]);
-    // A non-empty SpaceBases with a mesh that lists per-poly collision bones: the per-bone step, not read.
+    // A non-empty SpaceBases with a mesh that lists per-poly collision bones: reclassified to LayerAbsent(PER_BONE_LAYER).
     x.set(c, "SpaceBases", Value::array(vec![Value::Int(0), Value::Int(0)]));
     x.set(mesh, "PerPolyCollisionBones", Value::array(vec![Value::Int(0)]));
-    x.refuses(pickup, not_read(), PER_BONE, BOUNDS_RECORD);
+    x.refuses(pickup, Missing::LayerAbsent(PER_BONE_LAYER), PER_BONE, GAPS_RECORD);
     x.set(mesh, "PerPolyCollisionBones", Value::array(vec![]));
     x.answers(pickup, (want[0], want[2]), "no per-poly collision bones");
 }
 
-/// 9.7 tests 3, 3a, 4 and 5: visibility and source a. `HiddenGame` (or an owner's `bHidden` without
-/// `bIgnoreOwnerHidden`, or `bComponentUseFixedSkelBounds`) takes source a: with no mesh the "no mesh" `NotRead`, with
-/// one the stored-bounds `LayerAbsent`. `bCastHiddenShadow` makes a hidden component visible again.
+/// 9.7 tests 3, 3a, 4 and 5 + gaps section 1.4: visibility and source a. `HiddenGame` (or an owner's `bHidden`
+/// without `bIgnoreOwnerHidden`, or `bComponentUseFixedSkelBounds`) takes source a: with no mesh it is now
+/// `VmError::Script` (native dereferences `SkeletalMesh` unchecked), with one the stored-bounds `LayerAbsent`.
+/// `bCastHiddenShadow` makes a hidden component visible again.
 #[test]
 fn a_hidden_or_fixed_skeletal_entry_takes_source_a() {
     let mut x = fx();
     let (pickup, c) = x.skeletal();
     x.set(c, "HiddenGame", Value::Bool(true));
-    x.refuses(pickup, not_read(), HIDDEN_NO_MESH, BOUNDS_RECORD);
+    script_error(x.same("hidden no mesh", |x| answer(&x.vm, pickup)), "SkeletalMesh == None");
     // 3a: a parent with a fixed-bounds mesh does not come first.
     let parent = x.live("Engine.SkeletalMeshComponent");
     let parent_mesh = x.mesh_export();
     x.set(parent, "SkeletalMesh", Value::Object(Some(parent_mesh)));
     x.set(parent, "bComponentUseFixedSkelBounds", Value::Bool(true));
     x.set(c, "ParentAnimComponent", Value::Object(Some(parent)));
-    x.refuses(pickup, not_read(), HIDDEN_NO_MESH, BOUNDS_RECORD);
+    script_error(x.same("hidden no mesh with parent", |x| answer(&x.vm, pickup)), "SkeletalMesh == None");
     x.set(c, "ParentAnimComponent", Value::Object(None));
     let mesh = x.mesh_export();
     x.set(c, "SkeletalMesh", Value::Object(Some(mesh)));
@@ -1335,34 +1339,50 @@ fn a_hidden_or_fixed_skeletal_entry_takes_source_a() {
     x.set(c, "HiddenGame", Value::Bool(false));
     // 4: the owner hidden.
     x.set(pickup, "bHidden", Value::Bool(true));
-    x.refuses(pickup, not_read(), HIDDEN_NO_MESH, BOUNDS_RECORD);
+    script_error(x.same("owner hidden no mesh", |x| answer(&x.vm, pickup)), "SkeletalMesh == None");
     x.set(c, "bIgnoreOwnerHidden", Value::Bool(true));
     x.refuses(pickup, not_read(), TEMPLATE, BOUNDS_RECORD); // "the owner's bHidden ignored", source e
     x.set(pickup, "bHidden", Value::Bool(false));
     // 5: fixed bounds while visible.
     x.set(c, "bComponentUseFixedSkelBounds", Value::Bool(true));
-    x.refuses(pickup, not_read(), HIDDEN_NO_MESH, BOUNDS_RECORD);
+    script_error(x.same("fixed bounds no mesh", |x| answer(&x.vm, pickup)), "SkeletalMesh == None");
 }
 
-/// 9.7 tests 6, 7 and 8: the early refusals, before any source. `DetailMode` 1; a sleeping rigid-body owner (5 frames
-/// or another `Physics` goes on); `bSkipUpdateSkelPose`.
+/// 9.7 tests 6, 7 and 8 + gaps sections 1.1–1.3: `DetailMode` 1 and 2 pass under `DM_High` (2) while 3 forces
+/// `visible = false` -> Source a; sleeping rigid body proceeds when `WorldInfo.bBegunPlay == false` and refuses with
+/// `LayerAbsent(BOUNDS_LAYER)` when `true`; `bSkipUpdateSkelPose` refuses with `LayerAbsent(BOUNDS_LAYER)`.
 #[test]
 fn the_early_returns_refuse_before_the_source() {
     let mut x = fx();
     let (pickup, c) = x.skeletal();
+    // DetailMode 1 (DM_Medium) and 2 (DM_High) are <= ENGINE_DETAIL_MODE (2) -> visible -> Source e (TEMPLATE).
     x.set(c, "DetailMode", Value::Byte(1));
-    x.refuses(pickup, not_read(), DETAIL_MODE, BOUNDS_RECORD);
+    x.refuses(pickup, not_read(), TEMPLATE, BOUNDS_RECORD);
+    x.set(c, "DetailMode", Value::Byte(2));
+    x.refuses(pickup, not_read(), TEMPLATE, BOUNDS_RECORD);
+    // DetailMode 3 > ENGINE_DETAIL_MODE (2) forces visible = false -> Source a -> Script error with no mesh.
+    x.set(c, "DetailMode", Value::Byte(3));
+    script_error(x.same("DetailMode > DM_High", |x| answer(&x.vm, pickup)), "SkeletalMesh == None");
     x.set(c, "DetailMode", Value::Byte(0));
+
+    // Sleeping rigid body: WorldInfo.bBegunPlay == false -> proceeds to Source e (TEMPLATE).
+    let actor_cls = x.vm.find_class("Engine.Actor").unwrap();
+    let wi = x.live("Engine.WorldInfo");
+    let actors = x.vm.add_service(crate::actors::Actors::new(actor_cls)).unwrap();
+    actors.borrow_mut().place_world_info(wi).unwrap();
     x.set(pickup, "Physics", Value::Byte(3));
     x.set(c, "FramesPhysicsAsleep", Value::Int(6));
-    x.refuses(pickup, not_read(), SLEEPING, BOUNDS_RECORD);
+    x.refuses(pickup, not_read(), TEMPLATE, BOUNDS_RECORD);
+    // WorldInfo.bBegunPlay == true -> LayerAbsent(BOUNDS_LAYER) (SLEEPING).
+    x.set(wi, "bBegunPlay", Value::Bool(true));
+    x.refuses(pickup, l(), SLEEPING, GAPS_RECORD);
     x.set(c, "FramesPhysicsAsleep", Value::Int(5));
     x.refuses(pickup, not_read(), TEMPLATE, BOUNDS_RECORD); // "five frames asleep goes on", source e
     x.set(c, "FramesPhysicsAsleep", Value::Int(6));
     x.set(pickup, "Physics", Value::Byte(2));
     x.refuses(pickup, not_read(), TEMPLATE, BOUNDS_RECORD); // "another Physics goes on", source e
     x.set(c, "bSkipUpdateSkelPose", Value::Bool(true));
-    x.refuses(pickup, not_read(), SKIP_POSE, BOUNDS_RECORD);
+    x.refuses(pickup, l(), SKIP_POSE, GAPS_RECORD);
 }
 
 /// 9.7 tests 9 and 10: the physics sources. Its own `PhysicsAsset` with `bHasValidBodies` clear is skipped; set, with
@@ -1395,26 +1415,30 @@ fn the_physics_and_parent_sources() {
     let want = box_cylinder(&[([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])]);
     x.answers(pickup, (want[0], want[2]), "a bone count that differs");
     x.set(c, "PhysicsAsset", Value::Object(None));
-    // Source b.
+    // Source b (section 1.5): uses ParentAnimComponent.RootBoneTranslation (not this.RootBoneTranslation) transformed
+    // by this.LocalToWorld, with extent scaled by this.BoundsScale.
     let parent = x.live("Engine.SkeletalMeshComponent");
     let parent_mesh = x.mesh_export();
     x.set(parent, "SkeletalMesh", Value::Object(Some(parent_mesh)));
     x.set(parent, "bComponentUseFixedSkelBounds", Value::Bool(true));
+    x.vector3(parent, "RootBoneTranslation", [2.0, 0.0, 0.0]);
+    x.vector3(c, "RootBoneTranslation", [99.0, 0.0, 0.0]);
     x.set(c, "ParentAnimComponent", Value::Object(Some(parent)));
-    x.refuses(pickup, not_read(), PARENT_ROOT, BOUNDS_RECORD);
-    // Review r1 of #707: PARENT_ROOT only in the simplest transform; otherwise the world transform's NotRead.
+    let src_b = box_cylinder(&[([3.0, 2.0, 3.0], [4.0, 5.0, 6.0])]);
+    x.answers(pickup, (src_b[0], src_b[2]), "source b adds parent RootBoneTranslation");
     x.vector3(c, "Scale3D", [1.0, 2.0, 1.0]);
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let src_b_nu = box_cylinder(&[([3.0, 4.0, 3.0], [4.0, 10.0, 6.0])]);
+    x.answers(pickup, (src_b_nu[0], src_b_nu[2]), "source b non-uniform Scale3D");
     x.vector3(c, "Scale3D", [1.0; 3]);
-    // Review of #764, item 3: a uniform non-unit scale is the simplest transform since the scaled-bounds ruling, so
-    // source b answers PARENT_ROOT there, no longer the world transform's NotRead.
     x.set(c, "Scale", Value::Float(2.0));
-    x.refuses(pickup, not_read(), PARENT_ROOT, BOUNDS_RECORD);
+    let src_b_s2 = box_cylinder(&[([6.0, 4.0, 6.0], [8.0, 10.0, 12.0])]);
+    x.answers(pickup, (src_b_s2[0], src_b_s2[2]), "source b uniform Scale 2");
     x.set(c, "Scale", Value::Float(1.0));
-    // Review of #764, item 4: a non-zero owner PrePivot on source b is the world transform's NotRead.
     x.vector3(pickup, "PrePivot", [0.0, 0.0, 1.0]);
-    x.refuses(pickup, not_read(), WORLD_TRANSFORM, BOUNDS_RECORD);
+    let src_b_pp = box_cylinder(&[([3.0, 2.0, 2.0], [4.0, 5.0, 6.0])]);
+    x.answers(pickup, (src_b_pp[0], src_b_pp[2]), "source b with PrePivot");
     x.vector3(pickup, "PrePivot", [0.0; 3]);
+    x.vector3(c, "RootBoneTranslation", [0.0; 3]);
     // Source d.
     x.set(parent, "bComponentUseFixedSkelBounds", Value::Bool(false));
     let parent_asset = x.live("Engine.PhysicsAsset");
@@ -1508,4 +1532,97 @@ fn a_translated_cylinder_under_unit_scale_moves_by_its_translation() {
     x.set(c, "AbsoluteTranslation", Value::Bool(false));
     x.set(c, "Owner", Value::Object(None));
     assert!(matches!(entry_box(&x.vm, pickup, c), Err(VmError::NotYet(n)) if n.what.as_ref() == WORLD_TRANSFORM), "Owner");
+}
+
+/// Section 3.1 (`NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md` section 1): full `CalcLocalToWorld` + `TransformBy`
+/// coverage: owner scale acting on `Component.Translation`, `AbsoluteTranslation` / `AbsoluteScale` /
+/// `AbsoluteRotation`, `bRemoveRootBoneScale`, `SkeletalMesh.Origin` / `RotOrigin` with `bForceRawOffset`,
+/// `bTransformFromAnimParent` `LayerAbsent`, and `DetailMode == 3` routing directly to Source a.
+#[test]
+fn skeletal_bounds_gaps_calc_local_to_world_flags_and_mesh_origin() {
+    let mut x = fx();
+    let (pickup, c) = x.skeletal();
+    let mesh = x.mesh_export();
+    x.set(c, "SkeletalMesh", Value::Object(Some(mesh)));
+    x.bounds_source(TOY_BOUNDS); // origin = (1, 2, 3), extent = (4, 5, 6)
+    x.unit_scales(pickup, c, 1.0);
+    x.vector3(pickup, "Location", [10.0, 20.0, 30.0]);
+
+    // 1. Owner DrawScale = 2 scales Component.Translation (1, 0, 0) -> (+2, 0, 0), plus local origin * 2 = (2, 4, 6).
+    x.set(pickup, "DrawScale", Value::Float(2.0));
+    x.vector3(c, "Translation", [1.0, 0.0, 0.0]);
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!(orig, [14.0, 24.0, 36.0], "owner DrawScale scales Component.Translation");
+    assert_eq!(ext, [8.0, 10.0, 12.0]);
+
+    // 2. AbsoluteTranslation zeroes M_parent's translation (Location), leaving Component.Translation scaled by owner.
+    x.set(c, "AbsoluteTranslation", Value::Bool(true));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!(orig, [4.0, 4.0, 6.0], "AbsoluteTranslation drops owner Location");
+    assert_eq!(ext, [8.0, 10.0, 12.0]);
+
+    // 3. AbsoluteScale strips owner DrawScale = 2 (basis rows normalized to 1), keeping Location zeroed.
+    x.set(c, "AbsoluteScale", Value::Bool(true));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!(orig, [2.0, 2.0, 3.0], "AbsoluteScale removes owner scale");
+    assert_eq!(ext, [4.0, 5.0, 6.0]);
+
+    // 4. AbsoluteRotation removes owner 90-degree Yaw while keeping remaining scale (here unit after AbsoluteScale).
+    x.member(pickup, "Rotation", "Yaw", Value::Int(16384));
+    x.set(c, "AbsoluteRotation", Value::Bool(true));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!(orig, [2.0, 2.0, 3.0], "AbsoluteRotation removes owner Yaw");
+    assert_eq!(ext, [4.0, 5.0, 6.0]);
+
+    // Reset flags and owner transforms.
+    x.set(c, "AbsoluteTranslation", Value::Bool(false));
+    x.set(c, "AbsoluteScale", Value::Bool(false));
+    x.set(c, "AbsoluteRotation", Value::Bool(false));
+    x.member(pickup, "Rotation", "Yaw", Value::Int(0));
+    x.set(pickup, "DrawScale", Value::Float(1.0));
+    x.vector3(pickup, "Location", [0.0; 3]);
+    x.vector3(c, "Translation", [0.0; 3]);
+
+    // 5. bRemoveRootBoneScale != 0 ignores component Scale (keeps Scale3D).
+    x.set(c, "Scale", Value::Float(3.0));
+    x.set(c, "bRemoveRootBoneScale", Value::Int(1));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!(orig, [1.0, 2.0, 3.0], "bRemoveRootBoneScale ignores Scale");
+    assert_eq!(ext, [4.0, 5.0, 6.0]);
+    x.set(c, "bRemoveRootBoneScale", Value::Int(0));
+    x.set(c, "Scale", Value::Float(1.0));
+
+    // 6. SkeletalMesh.Origin and RotOrigin (90-degree Yaw) applied when bForceRawOffset == 0, skipped when != 0.
+    // M_mesh = Translation(10, 0, 0) * Rotation(Yaw=90):
+    // local (1, 2, 3) + (10, 0, 0) = (11, 2, 3) -> rotated 90 deg Yaw -> (-2, 11, 3); extent (4, 5, 6) -> (5, 4, 6).
+    x.vector3(mesh, "Origin", [10.0, 0.0, 0.0]);
+    x.member(mesh, "RotOrigin", "Yaw", Value::Int(16384));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert!((orig[0] - (-2.0)).abs() < 1e-4 && (orig[1] - 11.0).abs() < 1e-4 && (orig[2] - 3.0).abs() < 1e-4, "{orig:?}");
+    assert!((ext[0] - 5.0).abs() < 1e-4 && (ext[1] - 4.0).abs() < 1e-4 && (ext[2] - 6.0).abs() < 1e-4, "{ext:?}");
+    x.set(c, "bForceRawOffset", Value::Int(1));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!(orig, [1.0, 2.0, 3.0], "bForceRawOffset skips SkeletalMesh Origin/RotOrigin");
+    assert_eq!(ext, [4.0, 5.0, 6.0]);
+    x.set(c, "bForceRawOffset", Value::Int(0));
+    x.vector3(mesh, "Origin", [0.0; 3]);
+    x.member(mesh, "RotOrigin", "Yaw", Value::Int(0));
+
+    // 7. bTransformFromAnimParent != 0 with ParentAnimComponent refuses LayerAbsent(BONES_LAYER).
+    let parent = x.live("Engine.SkeletalMeshComponent");
+    x.set(c, "ParentAnimComponent", Value::Object(Some(parent)));
+    x.set(c, "bTransformFromAnimParent", Value::Int(1));
+    x.refuses(pickup, Missing::LayerAbsent(SKEL_BONES_LAYER), WORLD_TRANSFORM, GAPS_RECORD);
+    x.set(c, "bTransformFromAnimParent", Value::Int(0));
+    x.set(c, "ParentAnimComponent", Value::Object(None));
+
+    // 8. DetailMode == 3 (> ENGINE_DETAIL_MODE = 2) forces visible = false -> Source a returns stored bounds even when
+    // PhysicsAsset + bHasValidBodies would otherwise hit Source c.
+    let asset = x.live("Engine.PhysicsAsset");
+    x.set(c, "PhysicsAsset", Value::Object(Some(asset)));
+    x.set(c, "bHasValidBodies", Value::Bool(true));
+    x.set(c, "SpaceBases", Value::array(vec![Value::Int(0), Value::Int(0)]));
+    x.set(c, "DetailMode", Value::Byte(3));
+    let (orig, ext) = crate::world::skeletal_bounds::skeletal_box(&x.vm, pickup, c).unwrap();
+    assert_eq!((orig, ext), ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]), "DetailMode > 2 routes to Source a");
 }

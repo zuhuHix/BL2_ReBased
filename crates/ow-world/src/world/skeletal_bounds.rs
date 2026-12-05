@@ -1,93 +1,68 @@
-//! Owner: lane IMPL-SKELMESH-BOUNDS-SOURCE (decision 2026-11-25-41). The bounds of a live
-//! `Engine.SkeletalMeshComponent` entry for `Actor.GetBoundingCylinder`, in Off. AI-assisted (Claude Code).
+//! Owner: lanes IMPL-SKELMESH-BOUNDS-SOURCE (decision 2026-11-25-41) and IMPL-SKEL-BOUNDS-AND-RENDER-HOOKS-GAPS. The
+//! bounds of a live `Engine.SkeletalMeshComponent` entry for `Actor.GetBoundingCylinder`, in Off. AI-assisted
+//! (Claude Code, Antigravity).
 //!
-//! Coded from NATIVE_COMPONENT_BOUNDS.md section 9 alone, as landed on main 6dad61f (#694, analyst lane
-//! ANALYST-SKELMESH-BOUNDS-SOURCE; clean room: no native code or analysis output was opened). **Every rule is
-//! UNVERIFIED in the running game**, and the field names are the note's by-fit names.
+//! Coded from `NATIVE_COMPONENT_BOUNDS.md` section 9 and `NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md` section 1 alone
+//! (clean room: no native code or analysis output was opened). **Every rule is UNVERIFIED in the running game.**
 //!
 //! The box routine reads a component's stored `Bounds`, which the skeletal bounds update writes; the port has no bounds
-//! update, so [`skeletal_box`] recomputes at the query what that update would write (note section 9.2), in the note's
-//! section 9.6 order. Reads are resident and by name only: nothing is written, loaded or drawn, and no name is
-//! interned. A required object that is not resident is the bounding cylinder's refusal N. A field of the wrong kind is
-//! a `VmError::Script` naming it (the world's field reads).
+//! update, so [`skeletal_box`] recomputes at the query what that update would write, in the note's order. Reads are
+//! resident and by name only: nothing is written, loaded or drawn, and no name is interned. A required object that is
+//! not resident is the bounding cylinder's refusal N. A field of the wrong kind is a `VmError::Script` naming it.
 //!
-//! 1. **A sleeping rigid body** (`Owner` set, its `Physics` the `EPhysics` value `PHYS_RigidBody`, and the
-//!    component's `FramesPhysicsAsleep` above 5): `NotYet { NotRead }` ([`SLEEPING`]); the owner's further physics
-//!    test is not read.
-//! 2. **`bSkipUpdateSkelPose`** set: `NotYet { NotRead }` ([`SKIP_POSE`]); the port keeps no previous `Bounds`.
-//! 3. **`DetailMode`** above 0: `NotYet { NotRead }` ([`DETAIL_MODE`]); the engine's detail mode is not in the port.
-//!    Otherwise the component is visible when it is shown (`HiddenGame` clear, and no `Owner`, the owner's `bHidden`
-//!    clear, or `bIgnoreOwnerHidden` set) or `bCastHiddenShadow` is set.
-//! 4. **Source a** (not visible, or `bComponentUseFixedSkelBounds`): no `SkeletalMesh` is [`HIDDEN_NO_MESH`]'s
-//!    `NotRead`; otherwise the mesh's stored bounds ([`stored_box`]).
-//! 5. **Source b** (a `ParentAnimComponent` with a `SkeletalMesh` and its own `bComponentUseFixedSkelBounds`): the
-//!    parent mesh's stored bounds through the accessor (the parent's flag is read before its mesh is required
-//!    resident). While it answers none, the stored-bounds `LayerAbsent`. Once it answers, the world transform's
-//!    `NotRead` unless the transform is the simplest one (below), and then [`PARENT_ROOT`]'s `NotRead`: the note did
-//!    not check whether the root offset is added on this source.
-//! 6. **Sources c and d**, each asked only when its object is there:
-//!    - **c**, the component's own `PhysicsAsset` with `bHasValidBodies` set and "can use the bones": the bodies'
-//!      `LayerAbsent` ([`BODIES_LAYER`]), its text naming the bone transforms' layer too;
-//!    - **d**, a parent with a `PhysicsAsset` and "can use the bones": `bUseBoundsFromParentAnimComponent` set is the
-//!      bounding cylinder's `BOUNDS_LAYER` (the parent's stored `Bounds`); otherwise c's refusal.
+//! 1. **A sleeping rigid body** (`Owner` set, its `Physics` is `PHYS_RigidBody`, `FramesPhysicsAsleep > 5`, and
+//!    `WorldInfo.bBegunPlay` is true): `NotYet { LayerAbsent(BOUNDS_LAYER) }` ([`SLEEPING`]; native keeps previous
+//!    `Bounds`). When `WorldInfo.bBegunPlay` is false (or there is no world), continues to step 2.
+//! 2. **`bSkipUpdateSkelPose`** set: `NotYet { LayerAbsent(BOUNDS_LAYER) }` ([`SKIP_POSE`]; native keeps previous
+//!    `Bounds`).
+//! 3. **`DetailMode`** compared against [`ENGINE_DETAIL_MODE`] (`DM_High = 2`, UNVERIFIED PC harness constant): when
+//!    `DetailMode > ENGINE_DETAIL_MODE`, `visible = false` (routing to Source a); otherwise `visible` is
+//!    `(!HiddenGame && (Owner == None || !Owner.bHidden || bIgnoreOwnerHidden)) || bCastHiddenShadow`.
+//! 4. **Source a** (not visible, or `bComponentUseFixedSkelBounds`): `SkeletalMesh == None` is `VmError::Script`
+//!    (native dereferences `SkeletalMesh` unchecked); otherwise the mesh's stored bounds through [`stored_box`].
+//! 5. **Source b** (a `ParentAnimComponent` with its own `bComponentUseFixedSkelBounds` true and a non-null
+//!    `SkeletalMesh`): transforms `ParentAnimComponent.SkeletalMesh.Bounds` plus `ParentAnimComponent.RootBoneTranslation`
+//!    by `this.LocalToWorld`, applies step 6's per-bone check on `this`, and scales extent by `this.BoundsScale`.
+//! 6. **Sources c and d** (physics-asset bodies): unchanged `LayerAbsent` refusals.
+//! 7. **Source e** (no `SkeletalMesh`): keeps [`TEMPLATE`] (`NotRead`, Hub port guard until `new` applies templates).
+//! 8. **Source f**: `this.SkeletalMesh`'s stored bounds through [`stored_box`].
 //!
-//!    "Can use the bones" ([`can_use_bones`]): a uniform combined scale (`Scale` × `Scale3D`, times the owner's
-//!    `DrawScale` × `DrawScale3D`, the three axes within 0.0001 of each other), a `SkeletalMesh`, and either
-//!    `SpaceBases` as long as the mesh's bone count or a parent with a `PhysicsAsset`. With `SpaceBases` empty the
-//!    count half is false. With it not empty, the bone count comes from the accessor; while that answers none, the
-//!    stored-bounds `LayerAbsent`.
-//! 7. **Source e** (no `SkeletalMesh`): the game's base rule (origin 0, a half extent of 262144) is **not answered**:
-//!    `NotYet { NotRead }` ([`TEMPLATE`]), by the hub's revised ruling on the template gap (below).
-//! 8. **Source f**: the mesh's stored bounds ([`stored_box`]).
-//!
-//! **The stored box** ([`stored_box`], sources a and f): the accessor ([`crate::world::skeletal::mesh_bounds`]); while
-//! it answers none, `NotYet { LayerAbsent }` ([`SKELETAL_BOUNDS`], [`STORED_LAYER`]). Once it answers, only the
-//! simplest world transform is answered: the cylinder rule's conditions (`Translation` zero, none of the three
-//! Absolute flags, `Owner` the receiver), a zero component and owner `Rotation`, a zero owner `PrePivot` (review of
-//! #764, item 4: the port's reading that a pre-pivot moves the owner's frame, **UNVERIFIED**), and a **uniform,
-//! positive** combined
-//! scale `s` (`Scale` × `Scale3D` × the owner's `DrawScale` × `DrawScale3D`, the three axes exactly equal, finite and
-//! above 0; the hub's ruling, lane SCALED-BOUNDS-TRANSFORM). Then the box is (`Location` + `s` × the mesh origin + `s`
-//! × `RootBoneTranslation`, the mesh extent × `s` × `BoundsScale`): the standard UE3 bounds transform with no rotation
-//! (the root-adjusted local box scaled, then moved to the owner), **UNVERIFIED**: the port's reading of the engine
-//! maths, not read from the native. At `s` = 1 it is the earlier unit-scale rule, term for term. Any other case (a
-//! non-uniform, zero, negative or non-finite scale among them) is the bounding cylinder's `WORLD_TRANSFORM`
-//! `NotRead`. **A translated component** (lane IMPL-BOUNDING-CYLINDER-AND-AFTER, NATIVE_BOUNDING_CYLINDER_AND_AFTER.md
-//! section 2, UNVERIFIED): a non-zero `Translation` is accepted only when both rotations are zero and the combined
-//! scale is exactly 1 on every axis ([`translated_unit_transform`]): each matrix is then a pure translation, so the
-//! origin is `Location` + `Translation` + the mesh origin + `RootBoneTranslation`, the extent unchanged; a scaled or
-//! rotated translated component stays the `NotRead`. A non-empty `SpaceBases` with a mesh that lists
-//! per-poly collision bones (`PerPolyCollisionBones`) is [`PER_BONE`]'s `NotRead`: the per-bone step is not read.
-//!
-//! **The template gap** (note section 9.5): the port's `new` ignores a component's template, so the slice's pickup
-//! component holds class defaults and no mesh. The note recommends refusing a component made from a template that
-//! holds a mesh (option B), which needs the port to record a `new` component's template; it does not. The hub's
-//! revised ruling (review r1 of #707): a component with no mesh is not answered at all, since in the port that is
-//! always the class-default input the game never has. Source e is [`TEMPLATE`]'s `NotRead`.
+//! **World transform** (`CalcLocalToWorld` + `FBoxSphereBounds::TransformBy`, section 1.6): computes the exact row-vector
+//! `LocalToWorld` matrix from `Owner` (`DrawScale`, `DrawScale3D`, `PrePivot`, `Rotation`, `Location`), `Absolute*`
+//! flags, component (`Scale` / `bRemoveRootBoneScale`, `Scale3D`, `Rotation`, `Translation`), and mesh asset
+//! (`Origin`, `RotOrigin` when `bForceRawOffset == 0` and not parent-transform-driven). Socket/bone parent attachment
+//! (`Owner != receiver` with `Owner` set, or `bTransformFromAnimParent != 0` with `ParentAnimComponent`) refuses with
+//! `LayerAbsent(BONES_LAYER)`. Non-empty `SpaceBases` with non-empty `PerPolyCollisionBones` refuses with
+//! `LayerAbsent(PER_BONE_LAYER)`.
 
 use ow_core::NotYet;
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use crate::actors::{byte, field, flag, float, object, physics};
+use crate::actors::{Actors, byte, field, flag, float, object, physics};
 use crate::world::bounding_cylinder::{BOUNDS_LAYER, BOUNDS_RECORD, WORLD_TRANSFORM, resident, vector};
 
-/// Step 1: a sleeping rigid body keeps its bounds, behind an owner physics test that is not read.
+/// The record for the resolved/reclassified skeletal-bounds gaps.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md";
+/// Step 1: a sleeping rigid body after `WorldInfo.bBegunPlay` keeps its previous bounds.
 pub const SLEEPING: &str =
-    "Actor.GetBoundingCylinder: a sleeping rigid body's kept bounds (the owner's physics test is not read)";
+    "Actor.GetBoundingCylinder: a sleeping rigid body's kept bounds (WorldInfo.bBegunPlay set)";
 /// Step 2: `bSkipUpdateSkelPose` keeps the previous bounds, which the port does not store.
 pub const SKIP_POSE: &str = "Actor.GetBoundingCylinder: a skeletal mesh component's kept bounds (bSkipUpdateSkelPose)";
-/// Step 3: a `DetailMode` above `DM_Low` is compared with the engine's detail mode, which the port does not hold.
+/// Step 3: retired `DetailMode` text (retained as constant; `ENGINE_DETAIL_MODE` now resolves it).
 pub const DETAIL_MODE: &str = "Actor.GetBoundingCylinder: the engine's detail mode";
-/// Source a with no mesh: the game reads the mesh unchecked.
+/// Default PC `GSystemSettings.DetailMode` (`DM_High = 2`), UNVERIFIED PC harness constant.
+pub const ENGINE_DETAIL_MODE: u8 = 2;
+/// Source a with no mesh (now `VmError::Script`).
 pub const HIDDEN_NO_MESH: &str =
-    "Actor.GetBoundingCylinder: a hidden or fixed-bounds skeletal component with no mesh (the game reads it unchecked)";
+    "Actor.GetBoundingCylinder: hidden or fixed-bounds SkeletalMeshComponent has SkeletalMesh == None";
 /// A skeletal entry whose box needs the mesh's stored bounds, and the layer that would hold them.
 pub const SKELETAL_BOUNDS: &str = "Actor.GetBoundingCylinder: a skeletal mesh component's bounds";
 pub const STORED_LAYER: &str = "a skeletal mesh's stored bounds";
-/// Source b once the parent mesh's bounds are known: whether the root offset is added was not checked.
+/// Source b retired constant (resolved by reading `ParentAnimComponent.RootBoneTranslation`).
 pub const PARENT_ROOT: &str =
     "Actor.GetBoundingCylinder: a parent anim component's fixed bounds (whether the root offset is added is not read)";
 /// Sources c and d: the physics-asset bodies' box under the current bone transforms.
@@ -96,64 +71,135 @@ pub const BODIES: &str = "Actor.GetBoundingCylinder: a skeletal mesh component's
 pub const BODIES_LAYER: &str = "a physics asset's bodies";
 /// Source d with `bUseBoundsFromParentAnimComponent`: a copy of the parent's stored `Bounds`.
 pub const PARENT_BOUNDS: &str = "Actor.GetBoundingCylinder: a parent anim component's stored bounds";
-/// The per-bone collision boxes of a mesh that lists per-poly collision bones, with a non-empty `SpaceBases`.
+/// Step 6: the per-bone collision boxes of a mesh that lists per-poly collision bones, with a non-empty `SpaceBases`.
 pub const PER_BONE: &str = "Actor.GetBoundingCylinder: a skeletal mesh's per-bone collision boxes";
-/// Source e, a component with no mesh: the game's base rule would apply, but in the port such a component holds class
-/// defaults only (its template is ignored by `new`), an input the game never has. Refused (the hub's revised ruling
-/// on note section 9.5, review r1 of #707).
+pub const PER_BONE_LAYER: &str = "a skeletal mesh's per-poly bone KDOPs";
+/// Socket/bone parent attachment transform layer.
+pub const BONES_LAYER: &str = "a skeletal mesh component's bone transforms";
+/// Source e, a component with no mesh: Hub port guard until `new` applies component templates.
 pub const TEMPLATE: &str = "Actor.GetBoundingCylinder: the component's template (option B) is not read";
 /// The largest difference between two axes of a combined scale that still counts as uniform.
 const UNIFORM: f32 = 0.0001;
+const UNREAL_TO_RAD: f64 = std::f64::consts::TAU / 65536.0;
+
+type Mat4 = [[f64; 4]; 4];
+
+fn mat_identity() -> Mat4 {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let mut out = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn mat_translation(t: [f64; 3]) -> Mat4 {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+fn mat_scale(s: [f64; 3]) -> Mat4 {
+    [
+        [s[0], 0.0, 0.0, 0.0],
+        [0.0, s[1], 0.0, 0.0],
+        [0.0, 0.0, s[2], 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// UE3 row-vector rotation matrix for `(Pitch, Yaw, Roll)` in Unreal rotator units (`[0..65535]` -> `2*pi`),
+/// matching section 1.6 step 3.
+fn mat_rotation(rot: [i32; 3]) -> Mat4 {
+    let [pitch, yaw, roll] = rot;
+    let p = (pitch & 0xFFFF) as f64 * UNREAL_TO_RAD;
+    let y = (yaw & 0xFFFF) as f64 * UNREAL_TO_RAD;
+    let r = (roll & 0xFFFF) as f64 * UNREAL_TO_RAD;
+    let (sp, cp) = (sin_f64(p), cos_f64(p));
+    let (sy, cy) = (sin_f64(y), cos_f64(y));
+    let (sr, cr) = (sin_f64(r), cos_f64(r));
+    [
+        [cy * cp, sy * cp, sp, 0.0],
+        [sp * sr * cy - cr * sy, sp * sr * sy + cr * cy, -cp * sr, 0.0],
+        [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cp * cr, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Whether `GWorld.HasBegunPlay()` (`WorldInfo.bBegunPlay`) is true; `false` with no world. Read-only.
+fn world_has_begun_play(vm: &Vm) -> Result<bool, VmError> {
+    let wi = match vm.service::<Actors>() {
+        Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
+        None => None,
+    };
+    match wi {
+        Some(wi) => {
+            resident(vm, wi)?;
+            flag(&vm.space, wi, "bBegunPlay")
+        }
+        None => Ok(false),
+    }
+}
 
 /// The box (origin, box extent) of live, recorded, colliding entry `c` of exact class `Engine.SkeletalMeshComponent`
 /// on receiver `owner` (module documentation, steps 1 to 8). Writes, loads and draws nothing.
 pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32; 3]), VmError> {
     let space = &vm.space;
     let component_owner = object(space, c, "Owner")?;
-    // 1. A sleeping rigid body.
+    // 1. A sleeping rigid body (section 1.1: gated on WorldInfo.bBegunPlay).
     if let Some(o) = component_owner {
         resident(vm, o)?;
-        if physics(space, o)? == "PHYS_RigidBody" && int(vm, c, "FramesPhysicsAsleep")? > 5 {
-            return Err(NotYet::not_read(SLEEPING, BOUNDS_RECORD).into());
+        if physics(space, o)? == "PHYS_RigidBody" && int(vm, c, "FramesPhysicsAsleep")? > 5 && world_has_begun_play(vm)? {
+            return Err(NotYet::layer_absent(SLEEPING, BOUNDS_LAYER, GAPS_RECORD).into());
         }
     }
-    // 2. A skipped pose update.
+    // 2. A skipped pose update (section 1.2: keeps previous Bounds).
     if flag(space, c, "bSkipUpdateSkelPose")? {
-        return Err(NotYet::not_read(SKIP_POSE, BOUNDS_RECORD).into());
+        return Err(NotYet::layer_absent(SKIP_POSE, BOUNDS_LAYER, GAPS_RECORD).into());
     }
-    // 3. Visible or not.
-    if byte(space, c, "DetailMode")? > 0 {
-        return Err(NotYet::not_read(DETAIL_MODE, BOUNDS_RECORD).into());
-    }
-    let owner_shown = match component_owner {
-        None => true,
-        Some(o) => !flag(space, o, "bHidden")? || flag(space, c, "bIgnoreOwnerHidden")?,
+    // 3. Visible or not (section 1.3: DetailMode > ENGINE_DETAIL_MODE forces visible = false).
+    let detail_mode = byte(space, c, "DetailMode")?;
+    let visible = if detail_mode > ENGINE_DETAIL_MODE {
+        false
+    } else {
+        let owner_shown = match component_owner {
+            None => true,
+            Some(o) => !flag(space, o, "bHidden")? || flag(space, c, "bIgnoreOwnerHidden")?,
+        };
+        (!flag(space, c, "HiddenGame")? && owner_shown) || flag(space, c, "bCastHiddenShadow")?
     };
-    let shown = !flag(space, c, "HiddenGame")? && owner_shown;
-    let visible = shown || flag(space, c, "bCastHiddenShadow")?;
     let mesh = resident_object(vm, c, "SkeletalMesh")?;
-    // 4. Source a.
+    // 4. Source a (section 1.4: unchecked SkeletalMesh dereference -> VmError::Script).
     if !visible || flag(space, c, "bComponentUseFixedSkelBounds")? {
         let Some(mesh) = mesh else {
-            return Err(NotYet::not_read(HIDDEN_NO_MESH, BOUNDS_RECORD).into());
+            return Err(VmError::Script {
+                function: "Actor.GetBoundingCylinder".to_string(),
+                message: HIDDEN_NO_MESH.to_string(),
+            });
         };
-        return stored_box(vm, owner, c, mesh);
+        let parent = resident_object(vm, c, "ParentAnimComponent")?;
+        return stored_box(vm, owner, c, mesh, c, Some(mesh), parent);
     }
-    // 5. Source b: the parent's flag first, so the parent's mesh must be resident only when this source applies
-    // (review r1 of #707).
+    // 5. Source b (section 1.5: ParentAnimComponent fixed bounds + ParentAnimComponent.RootBoneTranslation).
     let parent = resident_object(vm, c, "ParentAnimComponent")?;
     if let Some(p) = parent
         && flag(space, p, "bComponentUseFixedSkelBounds")?
         && let Some(parent_mesh) = resident_object(vm, p, "SkeletalMesh")?
     {
-        if crate::world::skeletal::mesh_bounds(vm, parent_mesh)?.is_none() {
-            return Err(NotYet::layer_absent(SKELETAL_BOUNDS, STORED_LAYER, BOUNDS_RECORD).into());
-        }
-        // The root offset question arises only where the box would be answered: in the simplest world transform.
-        if simple_transform(vm, owner, c)?.is_none() {
-            return Err(NotYet::not_read(WORLD_TRANSFORM, BOUNDS_RECORD).into());
-        }
-        return Err(NotYet::not_read(PARENT_ROOT, BOUNDS_RECORD).into());
+        return stored_box(vm, owner, c, parent_mesh, p, mesh, parent);
     }
     // 6. Sources c and d.
     let parent_asset = match parent {
@@ -172,17 +218,104 @@ pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32
         }
         return Err(NotYet::layer_absent(BODIES, BODIES_LAYER, BOUNDS_RECORD).into());
     }
-    // 7. Source e: refused (the hub's revised ruling on 9.5, review r1 of #707), and 8. source f.
+    // 7. Source e: Hub port guard until `new` applies templates (section 1.8), and 8. Source f.
     match mesh {
         None => Err(NotYet::not_read(TEMPLATE, BOUNDS_RECORD).into()),
-        Some(mesh) => stored_box(vm, owner, c, mesh),
+        Some(mesh) => stored_box(vm, owner, c, mesh, c, Some(mesh), parent),
     }
 }
 
-/// The simplest world transform the stored box answers (module documentation, "The stored box"): zero `Translation`,
-/// none of the three Absolute flags, `owner` as the component's `Owner`, zero component and owner `Rotation`, a zero
-/// owner `PrePivot` (UNVERIFIED), and a uniform, positive combined scale, which is the answer; `None` for any other
-/// transform.
+/// Computes `USkeletalMeshComponent::CalcLocalToWorld` for component `c` on receiver `owner` (section 1.6). Read-only.
+fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, parent: Option<ObjRef>) -> Result<Mat4, VmError> {
+    let space = &vm.space;
+    let component_owner = object(space, c, "Owner")?;
+    let transform_from_parent = int(vm, c, "bTransformFromAnimParent")? != 0;
+    if parent.is_some() && transform_from_parent {
+        return Err(NotYet::layer_absent(WORLD_TRANSFORM, BONES_LAYER, GAPS_RECORD).into());
+    }
+    // 1. Parent matrix M_parent.
+    let mut m_parent = match component_owner {
+        None => mat_identity(),
+        Some(o) if o != owner => {
+            return Err(NotYet::layer_absent(WORLD_TRANSFORM, BONES_LAYER, GAPS_RECORD).into());
+        }
+        Some(o) => {
+            let draw = float(space, o, "DrawScale")? as f64;
+            let draw3 = vector(space, o, &field(space, o, "DrawScale3D")?, "DrawScale3D")?;
+            let pre_pivot = vector(space, o, &field(space, o, "PrePivot")?, "PrePivot")?;
+            let owner_rot = rotator(vm, o, "Rotation")?;
+            let location = vector(space, o, &field(space, o, "Location")?, "Location")?;
+            let s = mat_scale([draw * draw3[0] as f64, draw * draw3[1] as f64, draw * draw3[2] as f64]);
+            let neg_pivot = mat_translation([-(pre_pivot[0] as f64), -(pre_pivot[1] as f64), -(pre_pivot[2] as f64)]);
+            let rot = mat_rotation(owner_rot);
+            let loc = mat_translation([location[0] as f64, location[1] as f64, location[2] as f64]);
+            mat_mul(mat_mul(mat_mul(s, neg_pivot), rot), loc)
+        }
+    };
+    // 2. Absolute* modifiers applied to M_parent in exact order.
+    if flag(space, c, "AbsoluteTranslation")? {
+        m_parent[3][0] = 0.0;
+        m_parent[3][1] = 0.0;
+        m_parent[3][2] = 0.0;
+    }
+    if flag(space, c, "AbsoluteScale")? {
+        for row in m_parent.iter_mut().take(3) {
+            let sq = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
+            if sq > 1e-8 {
+                let inv = 1.0 / sqrt_f64(sq);
+                row[0] *= inv;
+                row[1] *= inv;
+                row[2] *= inv;
+            }
+        }
+    }
+    if flag(space, c, "AbsoluteRotation")? {
+        let mut lens = [0.0; 3];
+        for r in 0..3 {
+            let sq = m_parent[r][0] * m_parent[r][0] + m_parent[r][1] * m_parent[r][1] + m_parent[r][2] * m_parent[r][2];
+            lens[r] = sqrt_f64(sq);
+        }
+        for r in 0..3 {
+            for k in 0..3 {
+                m_parent[r][k] = if r == k { lens[r] } else { 0.0 };
+            }
+        }
+    }
+    // 3. Component local matrix M_comp.
+    let s_comp = if int(vm, c, "bRemoveRootBoneScale")? != 0 {
+        1.0
+    } else {
+        float(space, c, "Scale")? as f64
+    };
+    let scale3 = vector(space, c, &field(space, c, "Scale3D")?, "Scale3D")?;
+    let comp_rot = rotator(vm, c, "Rotation")?;
+    let comp_trans = vector(space, c, &field(space, c, "Translation")?, "Translation")?;
+    let m_comp = mat_mul(
+        mat_mul(
+            mat_scale([s_comp * scale3[0] as f64, s_comp * scale3[1] as f64, s_comp * scale3[2] as f64]),
+            mat_rotation(comp_rot),
+        ),
+        mat_translation([comp_trans[0] as f64, comp_trans[1] as f64, comp_trans[2] as f64]),
+    );
+    let mut m = mat_mul(m_comp, m_parent);
+    // 4. Skeletal mesh asset origin / rotation offset (M_mesh).
+    let force_raw = int(vm, c, "bForceRawOffset")? != 0;
+    if let Some(mesh) = own_mesh
+        && !force_raw
+        && (parent.is_none() || !transform_from_parent)
+    {
+        let mesh_origin = vector(space, mesh, &field(space, mesh, "Origin")?, "Origin")?;
+        let mesh_rot = rotator(vm, mesh, "RotOrigin")?;
+        let m_mesh = mat_mul(
+            mat_translation([mesh_origin[0] as f64, mesh_origin[1] as f64, mesh_origin[2] as f64]),
+            mat_rotation(mesh_rot),
+        );
+        m = mat_mul(m_mesh, m);
+    }
+    Ok(m)
+}
+
+/// The simplest world transform kept for `CylinderComponent`'s [`translated_unit_transform`].
 fn simple_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<(f32, [f32; 3])>, VmError> {
     let space = &vm.space;
     let component_owner = object(space, c, "Owner")?;
@@ -200,17 +333,15 @@ fn simple_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<(f32, [f
         return Ok(None);
     }
     let Some(s) = uniform_scale(combined_scale(vm, c, component_owner)?) else { return Ok(None) };
-    // A translated component only under unit scale (the note's section 2; the composition order is not settled for
-    // a scaled one).
     if translation != [0.0; 3] && s != 1.0 {
         return Ok(None);
     }
     Ok(Some((s, translation)))
 }
 
-/// The translated case of the simplest world transform (module documentation), for the cylinder rule: the
-/// component's `Translation` when the three Absolute flags are clear, `owner` is its `Owner`, both rotations and the
-/// owner's `PrePivot` are zero and the combined scale is exactly 1 on every axis; `None` otherwise. Reads only.
+/// The translated case of the simplest world transform, for `CylinderComponent`: the component's `Translation` when
+/// the three Absolute flags are clear, `owner` is its `Owner`, both rotations and the owner's `PrePivot` are zero and
+/// the combined scale is exactly 1 on every axis; `None` otherwise. Reads only.
 pub(crate) fn translated_unit_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<[f32; 3]>, VmError> {
     Ok(match simple_transform(vm, owner, c)? {
         Some((s, t)) if s == 1.0 => Some(t),
@@ -218,14 +349,12 @@ pub(crate) fn translated_unit_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Re
     })
 }
 
-/// The one factor of a uniform, positive scale: the three axes exactly equal, finite and above 0 (the hub's ruling;
-/// strict, unlike step 6's `UNIFORM` tolerance, so the factor is never a choice between axes). `None` otherwise.
 fn uniform_scale(scale: [f32; 3]) -> Option<f32> {
     let s = scale[0];
     (scale[1] == s && scale[2] == s && s.is_finite() && s > 0.0).then_some(s)
 }
 
-/// Step 6's "can use the bones" (module documentation).
+/// Step 6's "can use the bones".
 fn can_use_bones(
     vm: &Vm,
     c: ObjRef,
@@ -253,26 +382,45 @@ fn can_use_bones(
     }
 }
 
-/// Sources a and f: the mesh's stored bounds through the simplest world transform (module documentation, "The
-/// stored box").
-fn stored_box(vm: &Vm, owner: ObjRef, c: ObjRef, mesh: ObjRef) -> Result<([f32; 3], [f32; 3]), VmError> {
+/// Sources a, b, and f: transforms `bounds_mesh`'s stored bounds plus `root_source.RootBoneTranslation` by `c`'s
+/// `LocalToWorld`, checks step 6 (`PER_BONE` on `own_mesh`), and applies `c.BoundsScale`.
+fn stored_box(
+    vm: &Vm,
+    owner: ObjRef,
+    c: ObjRef,
+    bounds_mesh: ObjRef,
+    root_source: ObjRef,
+    own_mesh: Option<ObjRef>,
+    parent: Option<ObjRef>,
+) -> Result<([f32; 3], [f32; 3]), VmError> {
     let space = &vm.space;
-    let Some(bounds) = crate::world::skeletal::mesh_bounds(vm, mesh)? else {
+    let Some(bounds) = crate::world::skeletal::mesh_bounds(vm, bounds_mesh)? else {
         return Err(NotYet::layer_absent(SKELETAL_BOUNDS, STORED_LAYER, BOUNDS_RECORD).into());
     };
-    let Some((s, translation)) = simple_transform(vm, owner, c)? else {
-        return Err(NotYet::not_read(WORLD_TRANSFORM, BOUNDS_RECORD).into());
-    };
-    if space_bases(vm, c)? > 0 && list_len(vm, mesh, "PerPolyCollisionBones")? > 0 {
-        return Err(NotYet::not_read(PER_BONE, BOUNDS_RECORD).into());
+    let m = local_to_world(vm, owner, c, own_mesh, parent)?;
+    // Step 6 (section 1.7): per-poly collision bone KDOP union on `this`.
+    if let Some(m_own) = own_mesh
+        && space_bases(vm, c)? > 0
+        && list_len(vm, m_own, "PerPolyCollisionBones")? > 0
+    {
+        return Err(NotYet::layer_absent(PER_BONE, PER_BONE_LAYER, GAPS_RECORD).into());
     }
-    let location = vector(space, owner, &field(space, owner, "Location")?, "Location")?;
-    let root = vector(space, c, &field(space, c, "RootBoneTranslation")?, "RootBoneTranslation")?;
-    let scale = float(space, c, "BoundsScale")?;
-    // UNVERIFIED: the port's reading of the UE3 bounds transform (module documentation, "The stored box").
-    // The translation is zero unless the scale is exactly 1 (`simple_transform`).
-    let origin = [0, 1, 2].map(|k| location[k] + translation[k] + s * bounds.origin[k] + s * root[k]);
-    let extent = bounds.extent.map(|e| e * s * scale);
+    let root = vector(space, root_source, &field(space, root_source, "RootBoneTranslation")?, "RootBoneTranslation")?;
+    let bounds_scale = float(space, c, "BoundsScale")? as f64;
+    let o = [
+        bounds.origin[0] as f64 + root[0] as f64,
+        bounds.origin[1] as f64 + root[1] as f64,
+        bounds.origin[2] as f64 + root[2] as f64,
+    ];
+    let ex = bounds.extent[0] as f64;
+    let ey = bounds.extent[1] as f64;
+    let ez = bounds.extent[2] as f64;
+    let mut origin = [0.0f32; 3];
+    let mut extent = [0.0f32; 3];
+    for k in 0..3 {
+        origin[k] = (o[0] * m[0][k] + o[1] * m[1][k] + o[2] * m[2][k] + m[3][k]) as f32;
+        extent[k] = (((ex * m[0][k]).abs() + (ey * m[1][k]).abs() + (ez * m[2][k]).abs()) * bounds_scale) as f32;
+    }
     Ok((origin, extent))
 }
 
@@ -311,13 +459,14 @@ fn int(vm: &Vm, o: ObjRef, name: &str) -> Result<i32, VmError> {
     }
 }
 
-/// Whether rotator field `Rotation` of `o` is zero in its three members, read by name lookup only.
-fn rotation_zero(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+/// Reads rotator field `name` of `o` as `[Pitch, Yaw, Roll]`, read by name lookup only.
+fn rotator(vm: &Vm, o: ObjRef, name: &str) -> Result<[i32; 3], VmError> {
     let space = &vm.space;
-    let v = field(space, o, "Rotation")?;
-    let s = v.as_struct().ok_or_else(|| wrong(vm, o, "Rotation", "a rotator", &v))?;
-    let layout = space.classes.struct_layout(s.ty).ok_or_else(|| wrong(vm, o, "Rotation", "a rotator", &v))?;
-    for member in ["Pitch", "Yaw", "Roll"] {
+    let v = field(space, o, name)?;
+    let s = v.as_struct().ok_or_else(|| wrong(vm, o, name, "a rotator", &v))?;
+    let layout = space.classes.struct_layout(s.ty).ok_or_else(|| wrong(vm, o, name, "a rotator", &v))?;
+    let mut out = [0i32; 3];
+    for (idx, member) in ["Pitch", "Yaw", "Roll"].iter().enumerate() {
         let slot = space
             .names
             .find(member)
@@ -325,12 +474,16 @@ fn rotation_zero(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
             .and_then(|(entry, _)| usize::try_from(entry).ok())
             .and_then(|i| s.fields.get(i));
         match slot {
-            Some(Value::Int(0)) => {}
-            Some(Value::Int(_)) => return Ok(false),
-            _ => return Err(wrong(vm, o, "Rotation", "a rotator", &v)),
+            Some(Value::Int(n)) => out[idx] = *n,
+            _ => return Err(wrong(vm, o, name, "a rotator", &v)),
         }
     }
-    Ok(true)
+    Ok(out)
+}
+
+/// Whether rotator field `Rotation` of `o` is zero in its three members, read by name lookup only.
+fn rotation_zero(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    Ok(rotator(vm, o, "Rotation")? == [0, 0, 0])
 }
 
 /// Object field `name` of `o`, which must be resident when set (else refusal N).

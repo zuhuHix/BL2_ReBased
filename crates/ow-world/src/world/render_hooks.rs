@@ -58,6 +58,10 @@ use crate::world::component_setters::{self, LightPlan, Slots};
 
 /// The record every refusal here carries.
 pub const RECORD: &str = "docs/verification/NATIVE_BODYCOMP_RENDER_HOOKS.md";
+/// The record for the resolved/reclassified render-hook gaps.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md";
+/// Hook 3 static-mesh lightmap layer (section 2.3 of `GAPS_RECORD`).
+pub const STATIC_LIGHTMAP_LAYER: &str = "a static mesh component's LOD lightmap data";
 /// The interface hook 1 asks about (by fit, WillowGame's only gear-likeness interface name).
 pub const GEAR_LIKENESS: &str = "WillowGame.IGearLikenessConsumer";
 pub const GEAR_INTERFACE: &str = "the gear-likeness interface not resolved at set-up";
@@ -94,13 +98,12 @@ const WHAT: &str = "InitializeBodyComposition";
 pub(crate) const OWNER_NO_SEE: &str = "PrimitiveComponent.SetOwnerNoSee(bool)";
 const PRIMITIVE: &str = "Engine.PrimitiveComponent";
 const MESH: &str = "Engine.MeshComponent";
+const ACTOR: &str = "Engine.Actor";
+const PAWN: &str = "Engine.Pawn";
+const LOCAL_PLAYER: &str = "Engine.LocalPlayer";
 const PLAYER_CONTROLLER: &str = "Engine.PlayerController";
 const WILLOW_PLAYER_PAWN: &str = "WillowGame.WillowPlayerPawn";
-/// The first native classes whose pawn test reads `Controller.bIsPlayer` (`Engine.Pawn`'s body, kept by these).
-const PAWN_BODY: [&str; 4] = ["Engine.Pawn", "GearboxFramework.GearboxPawn", "WillowGame.WillowPawn", "WillowGame.WillowAIPawn"];
 const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
-/// The first native classes whose controller test is the engine's camera test (not read in detail).
-const CAMERA_BODY: [&str; 2] = ["Engine.PlayerController", "GearboxFramework.GearboxPlayerController"];
 
 fn script(message: String) -> VmError {
     VmError::Script { function: WHAT.to_string(), message }
@@ -198,8 +201,18 @@ pub fn first_native(vm: &Vm, class: ClassId) -> Option<String> {
     None
 }
 
-fn is_one_of(path: &str, list: &[&str]) -> bool {
-    list.iter().any(|p| path.eq_ignore_ascii_case(p))
+/// `name` on `o`, declared as a name, else `VmError::Script` naming it.
+fn name_field(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::NameId, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", path_of(vm, class))))?;
+    match vm.space.classes.decl(p).map(|d| &d.kind) {
+        Some(PropKind::Name) => {}
+        _ => return Err(script(format!("{}.{name} is not declared as a name", path_of(vm, class)))),
+    }
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Name(n) => Ok(*n),
+        other => Err(script(format!("{}.{name} holds {}, not a name", path_of(vm, class), other.kind_name()))),
+    }
 }
 
 /// `name` on `o`, declared as a bool, else `VmError::Script` naming it.
@@ -279,19 +292,27 @@ enum PawnRule {
     Unlisted(String),
 }
 
+/// Complete 21-class `Pawn.IsPlayerPawn()` census (section 2.1 of `GAPS_RECORD`, UNVERIFIED in game):
+/// `WillowPlayerPawn` (and subclasses) -> `Pass`; any other `Engine.Pawn` subclass -> `Controller != None &&
+/// Controller.bIsPlayer`; non-`Pawn` `Engine.Actor` -> `Fail`.
 fn pawn_rule(vm: &Vm, pawn: ObjRef) -> Result<PawnRule, VmError> {
     let class = vm.space.heap.get(pawn)?.class;
-    let native = first_native(vm, class);
-    match native.as_deref() {
-        Some(p) if p.eq_ignore_ascii_case(WILLOW_PLAYER_PAWN) => Ok(PawnRule::Pass),
-        Some(p) if is_one_of(p, &PAWN_BODY) => Ok(match controller(vm, pawn)? {
+    if is_a(vm, class, WILLOW_PLAYER_PAWN) {
+        return Ok(PawnRule::Pass);
+    }
+    if is_a(vm, class, PAWN) || is_a(vm, class, "WillowGame.WillowPawn") {
+        return Ok(match controller(vm, pawn)? {
             Controller::None => PawnRule::Fail,
             Controller::NotLoaded => PawnRule::ControllerNotLoaded,
             Controller::Resident(c) if bool_field(vm, c, "bIsPlayer")? => PawnRule::Pass,
             Controller::Resident(_) => PawnRule::Fail,
-        }),
-        other => Ok(PawnRule::Unlisted(other.map_or_else(|| path_of(vm, class), str::to_string))),
+        });
     }
+    if is_a(vm, class, ACTOR) {
+        return Ok(PawnRule::Fail);
+    }
+    let named = first_native(vm, class).unwrap_or_else(|| path_of(vm, class));
+    Ok(PawnRule::Unlisted(named))
 }
 
 /// Hook 2's pawn test (module documentation): [`pawn_rule`] with hook 2's own refusals.
@@ -306,24 +327,40 @@ fn pawn_test(vm: &Vm, pawn: ObjRef) -> Result<Test, VmError> {
     })
 }
 
-/// The controller test, `PlayerController.UsingFirstPersonCamera` (module documentation), on a `PlayerController`
-/// (resident or a lazy handle: only the `WillowPlayerController` rule reads it).
+/// Complete 7-class `PlayerController.UsingFirstPersonCamera()` census (section 2.2 of `GAPS_RECORD`, UNVERIFIED in
+/// game): `WillowPlayerController` (and subclasses, including `WillowPendingLevelPlayerController`) reads
+/// `!bBehindView && !bViewingThirdPersonMenu`; all other `Engine.PlayerController` subclasses read
+/// `(PlayerCamera == None || PlayerCamera.CameraStyle == 'FirstPerson') && Player != None && Player.IsA(LocalPlayer)`.
 fn camera_test(vm: &Vm, pc: ObjRef) -> Result<Test, VmError> {
     let class = vm.space.heap.get(pc)?.class;
-    let native = first_native(vm, class);
-    let named = match native.as_deref() {
-        Some(p) if p.eq_ignore_ascii_case(WILLOW_PLAYER_CONTROLLER) => {
-            if vm.defs.is_unloaded(&vm.space, pc) {
+    if is_a(vm, class, WILLOW_PLAYER_CONTROLLER) {
+        if vm.defs.is_unloaded(&vm.space, pc) {
+            return Ok(Test::Undecided(not_loaded()));
+        }
+        let behind = bool_field(vm, pc, "bBehindView")?;
+        let menu = bool_field(vm, pc, "bViewingThirdPersonMenu")?;
+        return Ok(if behind || menu { Test::Fail } else { Test::Pass });
+    }
+    if is_a(vm, class, PLAYER_CONTROLLER) {
+        if vm.defs.is_unloaded(&vm.space, pc) {
+            return Ok(Test::Undecided(not_loaded()));
+        }
+        if let Some(cam) = object_field(vm, pc, "PlayerCamera")? {
+            if vm.defs.is_unloaded(&vm.space, cam) {
                 return Ok(Test::Undecided(not_loaded()));
             }
-            let behind = bool_field(vm, pc, "bBehindView")?;
-            let menu = bool_field(vm, pc, "bViewingThirdPersonMenu")?;
-            return Ok(if behind || menu { Test::Fail } else { Test::Pass });
+            let style = name_field(vm, cam, "CameraStyle")?;
+            if !vm.space.names.text(style).eq_ignore_ascii_case("FirstPerson") {
+                return Ok(Test::Fail);
+            }
         }
-        Some(p) if is_one_of(p, &CAMERA_BODY) => "PlayerController".to_string(),
-        Some(p) => p.to_string(),
-        None => path_of(vm, class),
-    };
+        let Some(player) = object_field(vm, pc, "Player")? else {
+            return Ok(Test::Fail);
+        };
+        let player_class = vm.space.heap.get(player)?.class;
+        return Ok(if is_a(vm, player_class, LOCAL_PLAYER) { Test::Pass } else { Test::Fail });
+    }
+    let named = first_native(vm, class).unwrap_or_else(|| path_of(vm, class));
     Ok(Test::Undecided(NotYet::not_read(format!("{CAMERA_TEST}{named})"), RECORD).into()))
 }
 
@@ -386,10 +423,10 @@ pub fn light_environment(vm: &Vm, pawn: ObjRef, template: ObjRef, class: ClassId
     if !component_setters::bool_of(&accepts, "bAcceptsLights", WHAT)? {
         return Ok(None);
     }
-    // Section 7.1 step 2 (lane IMPL-HOOK3-ARRAY-CHECK): a made static mesh component's first-LOD lightmap test reads
-    // `LODData`, which the port does not decode.
+    // Section 2.3 of `GAPS_RECORD`: a made static mesh component's first-LOD lightmap test reads native bulk
+    // `LODData`, which the port does not decode -> LayerAbsent.
     if is_a(vm, class, STATIC_MESH) {
-        return Err(NotYet::not_read(STATIC_LIGHTMAP, RECORD).into());
+        return Err(NotYet::layer_absent(STATIC_LIGHTMAP, STATIC_LIGHTMAP_LAYER, GAPS_RECORD).into());
     }
     // Step 3: `SetLightEnvironment(Pawn.LightEnvironment)`'s planner, on the slots the attach produces (`Owner` the
     // pawn, the two update flags cleared; `bAttached` as the template has it).
@@ -401,4 +438,8 @@ pub fn light_environment(vm: &Vm, pawn: ObjRef, template: ObjRef, class: ClassId
         plan => Ok(Some(plan)),
     }
 }
+
+#[cfg(test)]
+#[path = "render_hooks_tests.rs"]
+mod tests;
 
