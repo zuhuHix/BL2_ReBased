@@ -4424,8 +4424,20 @@ mod link6 {
             rot.struct_mut().unwrap().fields[1] = Value::Int(100);
             *x.w.vm.space.slot_mut(turned, PropAddr::scalar(p)).unwrap() = rot;
             assert_eq!(refused(&mut x, r, Some(turned)), crate::world::set_base::TURNED);
+            // `Probe` is an `Engine.Actor` subclass, so `SetBase` now resolves it to `Actor`'s rule
+            // (`NATIVE_SET_PHYSICS_GAPS.md` §3.2); a non-`Actor` object still refuses with `NOT_RESOLVED`.
             let probe = x.spawn("Probe");
-            assert_eq!(refused(&mut x, probe, None), crate::world::set_base::NOT_RESOLVED, "not one of the seven");
+            set_base(&mut x, probe, None).unwrap();
+            let obj_class = x.w.vm.find_class("Engine.Object").unwrap();
+            let non_actor = x.w.vm.space.alloc(obj_class, "NonActor", None, ow_object::heap::Origin::Runtime).unwrap();
+            let f = x.w.vm.find_function("Engine.Actor.SetBase").unwrap();
+            match x.w.vm.call(f, Some(non_actor), vec![Value::Object(None)]).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead, "{n}");
+                    assert_eq!(n.what.as_ref(), crate::world::set_base::NOT_RESOLVED);
+                }
+                other => panic!("{other:?}"),
+            }
         });
     }
 

@@ -45,11 +45,14 @@ use ow_vm::error::VmError;
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_ACTOR_SETBASE.md (section 3)";
+/// The record of the expanded 410-class `SetBase` rules (decision 2026-12-05-27, UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_SET_PHYSICS_GAPS.md (section 3)";
 /// The script native's key and package.
 pub const KEY: &str = "Actor.SetBase(object,vector,object,name)";
 const PACKAGE: &str = "Engine";
 const WHAT: &str = "Actor.SetBase";
-/// The first native classes whose tables the note read.
+/// The first native classes whose tables the earlier note read (retained for compatibility; `SetBase` now covers all
+/// 410 `Engine.Actor` subclasses via `Actor` / `Pawn` / `WillowAIPawn` dispatch in `NATIVE_SET_PHYSICS_GAPS.md` §3.2).
 pub const READ_CLASSES: [&str; 8] = [
     "Engine.Actor",
     "Engine.Inventory",
@@ -68,6 +71,67 @@ pub const BONE_PLACEMENT: &str = "SetBase: the bone and socket placement";
 pub const TURNED: &str = "SetBase: the relative rotation to a turned base";
 pub const HARD_ATTACH: &str = "SetBase: the hard-attach relative transform";
 const COLLECTION_CLASSES: [&str; 2] = ["StaticMeshCollectionActor", "BlockingMeshCollectionActor"];
+
+/// Which of the three distinct `SetBase` behaviours applies across all 410 `Engine.Actor` subclasses
+/// (`NATIVE_SET_PHYSICS_GAPS.md` §3.2, UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetBaseKind {
+    /// `Engine.Actor` and all non-`Pawn` `Actor` subclasses (319 native classes + script subclasses).
+    Actor,
+    /// `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses (17 native classes + script subclasses): writes
+    /// `Pawn.Floor = NewFloor` before `AActor::SetBase`.
+    Pawn,
+    /// `WillowGame.WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor` (3 native classes + script subclasses):
+    /// saves `Pawn.Floor`, runs `Pawn`'s `SetBase`, and restores prior non-zero `Pawn.Floor` when
+    /// `AIClass != None && AIClass.bIsCrawler`.
+    WillowAIPawn,
+}
+
+/// Classifies `receiver` across all 410 `Engine.Actor` subclasses using resident class inheritance (load-free).
+fn set_base_kind(vm: &Vm, receiver: ObjRef) -> Result<SetBaseKind, VmError> {
+    let class = vm.space.heap.get(receiver)?.class;
+    let classes = &vm.space.classes;
+    if !classes.by_path("Engine.Actor").is_some_and(|a| classes.is_child_of(class, a)) {
+        return Err(NotYet::not_read(NOT_RESOLVED, RECORD).into());
+    }
+    if classes.by_path("WillowGame.WillowAIPawn").is_some_and(|ai| classes.is_child_of(class, ai)) {
+        return Ok(SetBaseKind::WillowAIPawn);
+    }
+    if classes.by_path("Engine.Pawn").is_some_and(|p| classes.is_child_of(class, p)) {
+        return Ok(SetBaseKind::Pawn);
+    }
+    Ok(SetBaseKind::Actor)
+}
+
+/// Reads `[X, Y, Z]` floats from a vector struct value; returns a script error if malformed.
+fn vector_xyz(vm: &Vm, v: &Value, what: &str) -> Result<[f32; 3], VmError> {
+    let mut out = [0.0f32; 3];
+    for (slot, f) in out.iter_mut().zip(["X", "Y", "Z"]) {
+        match struct_field(vm, v, f) {
+            Some(Value::Float(x)) => *slot = x,
+            other => return Err(script(format!("{what}.{f} is {other:?}, not a float"))),
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `template` (a vector struct) with `X`, `Y`, `Z` set to `xyz`.
+fn with_xyz(vm: &Vm, template: &Value, xyz: [f32; 3]) -> Result<Value, VmError> {
+    let mut out = template.clone();
+    let Some(s) = out.struct_mut() else {
+        return Err(script("Floor is not a struct".to_string()));
+    };
+    let Some(layout) = vm.space.classes.struct_layout(s.ty) else {
+        return Err(script("Floor's struct has no layout".to_string()));
+    };
+    for (val, f) in xyz.into_iter().zip(["X", "Y", "Z"]) {
+        let id = vm.space.names.find(f).ok_or_else(|| script(format!("Floor has no {f}")))?;
+        let (i, _) = layout.field(id).ok_or_else(|| script(format!("Floor has no {f}")))?;
+        let slot = s.fields.get_mut(i as usize).ok_or_else(|| script(format!("Floor.{f} out of range")))?;
+        *slot = Value::Float(val);
+    }
+    Ok(out)
+}
 
 fn script(message: String) -> VmError {
     VmError::Script { function: WHAT.to_string(), message: format!("{WHAT}: {message}") }
@@ -225,11 +289,23 @@ fn check_actor(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-/// What the commit does.
-struct Plan {
+/// What `AActor::SetBase` steps 6-10 do when steps 2-5 do not early-return.
+struct ActorBodyPlan {
     old: Option<ObjRef>,
     new: Option<ObjRef>,
     pose: bool,
+}
+
+/// What the commit does.
+struct Plan {
+    /// On `Pawn` / `WillowAIPawn`: write `Pawn.Floor = new_floor` before `AActor::SetBase` (even when `AActor::SetBase`
+    /// returns early; `NATIVE_SET_PHYSICS_GAPS.md` §3.2).
+    floor_write: Option<[f32; 3]>,
+    /// On `WillowAIPawn`: if `AIClass != None && AIClass.bIsCrawler` and prior `Floor != (0, 0, 0)`, restore it after
+    /// `Pawn`'s `SetBase`.
+    restore_floor: Option<Value>,
+    /// `Some` when `AActor::SetBase` steps 6-10 execute; `None` when steps 2-5 returned early.
+    actor_body: Option<ActorBodyPlan>,
 }
 
 /// The receiver's declarations the commit reads (`Role` an enum byte, `bHardAttach`, `BaseSkelComponent`,
@@ -309,6 +385,26 @@ fn identity(vm: &Vm, receiver: ObjRef, new: ObjRef) -> Result<bool, VmError> {
         && vector_is(vm, &pivot, 0.0, "PrePivot")?)
 }
 
+/// `SetBase(new, new_floor, None, 'None')` preflight for native callers (`SetPhysics` `BASE_CLEAR` and `FindBase`
+/// `BASE_SETTER`; `NATIVE_SET_PHYSICS_GAPS.md` §3.1, UNVERIFIED). Reads only.
+pub(crate) fn preflight_native(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, new_floor: [f32; 3]) -> Result<(), VmError> {
+    plan_with_floor(vm, receiver, new, new_floor, None, &Value::Name(ow_object::ids::NameId::NONE)).map(|_| ())
+}
+
+/// `SetBase(new, new_floor, None, 'None')` for native callers (`SetPhysics` `BASE_CLEAR` and `FindBase` `BASE_SETTER`;
+/// `NATIVE_SET_PHYSICS_GAPS.md` §3.1, UNVERIFIED).
+pub(crate) fn run_native(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, new_floor: [f32; 3]) -> Result<(), VmError> {
+    let Some(plan) = plan_with_floor(vm, receiver, new, new_floor, None, &Value::Name(ow_object::ids::NameId::NONE))? else {
+        return Ok(());
+    };
+    let entry = marks(vm);
+    match commit(vm, receiver, &plan) {
+        Ok(()) => Ok(()),
+        Err(e) if marks(vm) != entry => Err(crate::pools::after_partial_writes(e)),
+        Err(e) => Err(e),
+    }
+}
+
 /// `SetBase(new, , skel, attach)`'s preflight alone, for a caller that must decide its refusals before its own writes
 /// (lane IMPL-PAWN-INTERACTION-PROXY: `SetHardAttach`'s first `SetBase(None)`). Reads only.
 pub(crate) fn preflight(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<(), VmError> {
@@ -331,11 +427,41 @@ pub(crate) fn run(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Opti
 
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
 fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<Option<Plan>, VmError> {
-    let native = first_native(vm, receiver)?;
-    if !native.as_deref().is_some_and(|n| READ_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(n))) {
-        return Err(NotYet::not_read(NOT_RESOLVED, RECORD).into());
-    }
+    plan_with_floor(vm, receiver, new, [0.0, 0.0, 0.0], skel, attach)
+}
+
+fn plan_with_floor(
+    vm: &Vm,
+    receiver: ObjRef,
+    new: Option<ObjRef>,
+    new_floor: [f32; 3],
+    skel: Option<ObjRef>,
+    attach: &Value,
+) -> Result<Option<Plan>, VmError> {
+    let kind = set_base_kind(vm, receiver)?;
     check_receiver(vm, receiver)?;
+    let (floor_write, restore_floor) = match kind {
+        SetBaseKind::Actor => (None, None),
+        SetBaseKind::Pawn => {
+            let cur = structure(vm, receiver, "Floor")?;
+            let _ = vector_xyz(vm, &cur, "Floor")?;
+            (Some(new_floor), None)
+        }
+        SetBaseKind::WillowAIPawn => {
+            let cur = structure(vm, receiver, "Floor")?;
+            let xyz = vector_xyz(vm, &cur, "Floor")?;
+            let crawler = match object(vm, receiver, "AIClass")? {
+                Some(ai_class) => {
+                    resident(vm, ai_class)?;
+                    flag(vm, ai_class, "bIsCrawler")?
+                }
+                None => false,
+            };
+            let nonzero = xyz[0] != 0.0 || xyz[1] != 0.0 || xyz[2] != 0.0;
+            (Some(new_floor), (crawler && nonzero).then_some(cur))
+        }
+    };
+    let early = || Ok(floor_write.map(|fw| Plan { floor_write: Some(fw), restore_floor: restore_floor.clone(), actor_body: None }));
     let old = object(vm, receiver, "Base")?;
     if let Some(o) = old {
         check_actor(vm, o)?;
@@ -351,7 +477,7 @@ fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, at
         let mut cursor = Some(n);
         while let Some(c) = cursor {
             if c == receiver {
-                return Ok(None);
+                return early();
             }
             if seen.contains(&c) || seen.len() > 1024 {
                 return Err(script("the new base's Base chain loops without reaching the receiver".to_string()));
@@ -363,7 +489,7 @@ fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, at
         // Step 3.
         if flag(vm, receiver, "bStatic")? || !flag(vm, receiver, "bMovable")? {
             if (!flag(vm, n, "bStatic")? && flag(vm, n, "bMovable")?) || flag(vm, n, "bDeleteMe")? {
-                return Ok(None);
+                return early();
             }
         }
     }
@@ -371,17 +497,17 @@ fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, at
     if let Some(s) = skel {
         resident(vm, s)?;
         if object(vm, s, "Owner")? != new {
-            return Ok(None);
+            return early();
         }
         return Err(NotYet::not_read(BONE_PLACEMENT, RECORD).into());
     }
     // Step 5.
     let same_skel = object(vm, receiver, "BaseSkelComponent")?.is_none();
     if new == old && same_skel && name_of(vm, receiver, "BaseBoneName")? == *attach {
-        return Ok(None);
+        return early();
     }
     let pose = check_pose(vm, receiver, new)?;
-    Ok(Some(Plan { old, new, pose }))
+    Ok(Some(Plan { floor_write, restore_floor, actor_body: Some(ActorBodyPlan { old, new, pose }) }))
 }
 
 fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
@@ -408,39 +534,49 @@ fn minus(vm: &Vm, a: &Value, b: &Value) -> Value {
 }
 
 fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
-    // Step 6.
-    if let Some(old) = plan.old
-        && !flag(vm, old, "bWorldGeometry")?
-    {
-        let kept: Vec<Value> =
-            objects(vm, old, "Attached")?.into_iter().filter(|v| *v != Value::Object(Some(receiver))).collect();
-        write(vm, old, "Attached", Value::array(kept))?;
-        crate::actors::send_event(vm, old, "Detach", vec![Value::Object(Some(receiver))])?;
+    if let Some(nf) = plan.floor_write {
+        let template = structure(vm, receiver, "Floor")?;
+        let v = with_xyz(vm, &template, nf)?;
+        write(vm, receiver, "Floor", v)?;
     }
-    // The checks again, on the state `Detach` left.
-    let pose = if plan.old.is_some() { check_pose(vm, receiver, plan.new)? } else { plan.pose };
-    // Step 7.
-    write(vm, receiver, "Base", Value::Object(plan.new))?;
-    write(vm, receiver, "BaseSkelComponent", Value::Object(None))?;
-    write(vm, receiver, "BaseBoneName", Value::Name(ow_object::ids::NameId::NONE))?;
-    if let Some(new) = plan.new
-        && !flag(vm, new, "bWorldGeometry")?
-    {
-        // Step 8.
-        if pose {
-            let relative = minus(vm, &structure(vm, receiver, "Location")?, &structure(vm, new, "Location")?);
-            write(vm, receiver, "RelativeLocation", relative)?;
-            let rotation = structure(vm, receiver, "Rotation")?;
-            write(vm, receiver, "RelativeRotation", rotation)?;
+    if let Some(body) = &plan.actor_body {
+        // Step 6.
+        if let Some(old) = body.old
+            && !flag(vm, old, "bWorldGeometry")?
+        {
+            let kept: Vec<Value> =
+                objects(vm, old, "Attached")?.into_iter().filter(|v| *v != Value::Object(Some(receiver))).collect();
+            write(vm, old, "Attached", Value::array(kept))?;
+            crate::actors::send_event(vm, old, "Detach", vec![Value::Object(Some(receiver))])?;
         }
-        // Step 9.
-        let mut attached = objects(vm, new, "Attached")?;
-        attached.push(Value::Object(Some(receiver)));
-        write(vm, new, "Attached", Value::array(attached))?;
-        crate::actors::send_event(vm, new, "Attach", vec![Value::Object(Some(receiver))])?;
+        // The checks again, on the state `Detach` left.
+        let pose = if body.old.is_some() { check_pose(vm, receiver, body.new)? } else { body.pose };
+        // Step 7.
+        write(vm, receiver, "Base", Value::Object(body.new))?;
+        write(vm, receiver, "BaseSkelComponent", Value::Object(None))?;
+        write(vm, receiver, "BaseBoneName", Value::Name(ow_object::ids::NameId::NONE))?;
+        if let Some(new) = body.new
+            && !flag(vm, new, "bWorldGeometry")?
+        {
+            // Step 8.
+            if pose {
+                let relative = minus(vm, &structure(vm, receiver, "Location")?, &structure(vm, new, "Location")?);
+                write(vm, receiver, "RelativeLocation", relative)?;
+                let rotation = structure(vm, receiver, "Rotation")?;
+                write(vm, receiver, "RelativeRotation", rotation)?;
+            }
+            // Step 9.
+            let mut attached = objects(vm, new, "Attached")?;
+            attached.push(Value::Object(Some(receiver)));
+            write(vm, new, "Attached", Value::array(attached))?;
+            crate::actors::send_event(vm, new, "Attach", vec![Value::Object(Some(receiver))])?;
+        }
+        // Step 10.
+        crate::actors::send_event(vm, receiver, "BaseChange", vec![])?;
     }
-    // Step 10.
-    crate::actors::send_event(vm, receiver, "BaseChange", vec![])?;
+    if let Some(saved) = &plan.restore_floor {
+        write(vm, receiver, "Floor", saved.clone())?;
+    }
     Ok(())
 }
 
@@ -461,6 +597,15 @@ fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     };
     let new = object_arg(c, 0)?;
+    let new_floor = if c.arg_count() > 1 && c.has(1) {
+        match c.arg(1)? {
+            v @ Value::Struct(_) => vector_xyz(c.vm, v, "NewFloor")?,
+            Value::None => [0.0, 0.0, 0.0],
+            other => return Err(script(format!("NewFloor is {}, not a vector", other.kind_name()))),
+        }
+    } else {
+        [0.0, 0.0, 0.0]
+    };
     let skel = object_arg(c, 2)?;
     let attach = if c.arg_count() > 3 && c.has(3) {
         match c.arg(3)? {
@@ -471,7 +616,7 @@ fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     } else {
         Value::Name(ow_object::ids::NameId::NONE)
     };
-    let Some(plan) = plan(c.vm, receiver, new, skel, &attach)? else {
+    let Some(plan) = plan_with_floor(c.vm, receiver, new, new_floor, skel, &attach)? else {
         return Ok(Value::None);
     };
     let entry = marks(c.vm);

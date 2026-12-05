@@ -36,7 +36,7 @@ use crate::world::{BalanceState, World};
 
 const NATIVE_FLAGS: u32 = 0x400 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const IMPORTS: [&str; 11] = [
+const IMPORTS: [&str; 13] = [
     "Class",
     "Function",
     "Enum",
@@ -48,6 +48,8 @@ const IMPORTS: [&str; 11] = [
     "ScriptStruct",
     "StructProperty",
     "FloatProperty",
+    "IntProperty",
+    "ArrayProperty",
 ];
 const SCRIPT_FLAGS: u32 = 0x1 | 0x2 | 0x20000;
 const ROLES: [&str; 5] = ["ROLE_None", "ROLE_SimulatedProxy", "ROLE_AutonomousProxy", "ROLE_Authority", "ROLE_MAX"];
@@ -146,21 +148,32 @@ fn engine() -> Vec<u8> {
     t.prop("Byte", actor, "Physics", 0, 0);
     t.prop("Byte", actor, "Role", 0, roles);
     t.prop("Object", actor, "Base", 0, actor);
+    t.prop("Object", actor, "BaseSkelComponent", 0, object);
+    t.prop("Name", actor, "BaseBoneName", 0, 0);
     let volume = t.class("PhysicsVolume", actor);
     t.prop("Object", actor, "PhysicsVolume", 0, volume);
     t.prop("Object", actor, "CollisionComponent", 0, object);
-    t.prop("Bool", actor, "bTearOff", 0, 0);
-    t.prop("Bool", actor, "bHardAttach", 0, 0);
-    // The vectors the transition into PHYS_None or PHYS_Rotating zeroes (lane IMPL-LINK34-AFTER-MIND).
+    ow_package::testkit::reflect::toy_array_of(&mut t, actor, "Components", "Object", object);
+    ow_package::testkit::reflect::toy_array_of(&mut t, actor, "Attached", "Object", actor);
+    for b in ["bTearOff", "bHardAttach", "bStatic", "bMovable", "bDeleteMe", "bWorldGeometry"] {
+        t.prop("Bool", actor, b, 0, 0);
+    }
+    let world_info = t.class("WorldInfo", actor);
+    t.prop("Bool", world_info, "bBegunPlay", 0, 0);
+    t.prop("Object", actor, "WorldInfo", 0, world_info);
+    // The vectors and rotators `SetPhysics` and `SetBase` read.
     let vector = ow_package::testkit::reflect::toy_struct(&mut t, actor, "Vector", None);
     for f in ["X", "Y", "Z"] {
         t.prop("Float", vector, f, 0, 0);
     }
-    // The floor trace's start and the cylinder the geometric test reads (lane IMPL-COMBAT-WORLD-COLLISION): the actor's
-    // Location, and a CylinderComponent with the fields the bounding-cylinder rule's cylinder case reads.
+    let rotator = ow_package::testkit::reflect::toy_struct(&mut t, actor, "Rotator", None);
+    for f in ["Pitch", "Yaw", "Roll"] {
+        t.prop("Int", rotator, f, 0, 0);
+    }
     t.prop("Struct", actor, "Location", 0, vector);
-    // The floor trace's walk (NATIVE_FLOOR_TRACE_FLAGS.md, lane IMPL-FLOOR-TRACE-RULINGS): the actor's Owner and
-    // bCollideActors, and a primitive base with the flags the walk reads, below which the cylinder sits.
+    t.prop("Struct", actor, "Rotation", 0, rotator);
+    t.prop("Struct", actor, "RelativeLocation", 0, vector);
+    t.prop("Struct", actor, "RelativeRotation", 0, rotator);
     t.prop("Object", actor, "Owner", 0, actor);
     t.prop("Bool", actor, "bCollideActors", 0, 0);
     let primitive = t.class("PrimitiveComponent", object);
@@ -180,6 +193,10 @@ fn engine() -> Vec<u8> {
         t.prop("Struct", actor, f, 0, vector);
     }
     native(&mut t, actor, "SetPhysics", &[Param::new("Byte", "NewPhysics")]);
+    let other_arg = Param { type_ref: actor, ..Param::new("Object", "Other") };
+    native(&mut t, actor, "Attach", std::slice::from_ref(&other_arg));
+    native(&mut t, actor, "Detach", std::slice::from_ref(&other_arg));
+    native(&mut t, actor, "BaseChange", &[]);
     let other = Param { type_ref: actor, ..Param::new("Object", "Other") };
     native(&mut t, volume, "PhysicsChangedFor", std::slice::from_ref(&other));
     // A volume subclass whose code a test leaves unloaded, one class that declares no PhysicsChangedFor, and one that
@@ -192,8 +209,31 @@ fn engine() -> Vec<u8> {
     let unrelated = t.class("ToyUnrelatedVolume", actor);
     let other_volume = Param { type_ref: volume, ..Param::new("Object", "Other") };
     native(&mut t, unrelated, "PhysicsChangedFor", std::slice::from_ref(&other_volume));
+    // Additional Actor subclasses for 410-class dispatch, FindBase no-op, and Volume candidate filter.
+    t.class("Volume", actor);
+    t.class("ApexDestructibleActor", actor);
+    t.class("NavigationPoint", actor);
+    t.class("TargetPoint", actor);
+    t.class("DynamicPylon", actor);
     let pawn = t.class("Pawn", actor);
     t.prop("Bool", pawn, "bForceFloorCheck", 0, 0);
+    t.prop("Struct", pawn, "Floor", 0, vector);
+    let vehicle = t.class("Vehicle", pawn);
+    let svehicle = t.class("SVehicle", vehicle);
+    t.prop("Bool", svehicle, "bAllowPhysFlying", 0, 0);
+    let controller = t.class("Controller", actor);
+    t.prop("Object", controller, "Pawn", 0, pawn);
+    let nav_handle = t.class("NavigationHandle", object);
+    let path_params = ow_package::testkit::reflect::toy_struct(&mut t, nav_handle, "NavMeshPathParams", None);
+    t.prop("Struct", path_params, "SearchExtent", 0, vector);
+    t.prop("Struct", nav_handle, "CachedPathParams", 0, path_params);
+    let gbx_nav_mesh = t.class("GBXNavMesh", object);
+    let poly_ref = ow_package::testkit::reflect::toy_struct(&mut t, gbx_nav_mesh, "GBXNavMeshPolyRef", None);
+    t.prop("Object", poly_ref, "NavMesh", 0, gbx_nav_mesh);
+    t.prop("Int", poly_ref, "PolyIdx", 0, 0);
+    t.prop("Struct", nav_handle, "Anchor", 0, poly_ref);
+    t.prop("Struct", nav_handle, "LastValidAnchor", 0, poly_ref);
+    t.prop("Byte", nav_handle, "ActiveSpecialNavMeshMove", 0, 0);
     script_class(&mut t, "ToyPlainPawn", pawn);
     // A lazy volume and a lazy base, held by a holder export.
     let holder = t.class("ToyHolder", object);
@@ -222,6 +262,12 @@ fn gearbox() -> Vec<u8> {
 
 fn willow(variant: Variant) -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
+    let engine = t.p.add_import("Core", "Package", 0, "Engine");
+    let object = t.p.add_import("Core", "Class", engine, "Object");
+    let actor = t.p.add_import("Core", "Class", engine, "Actor");
+    let controller = t.p.add_import("Core", "Class", engine, "Controller");
+    let svehicle = t.p.add_import("Core", "Class", engine, "SVehicle");
+    let nav_handle = t.p.add_import("Core", "Class", engine, "NavigationHandle");
     let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
     let gearbox_pawn = t.p.add_import("Core", "Class", gbx, "GearboxPawn");
     let willow_pawn = t.class("WillowPawn", gearbox_pawn);
@@ -240,7 +286,21 @@ fn willow(variant: Variant) -> Vec<u8> {
     }
     native(&mut t, willow_pawn, "BeganWalking", &[Param::new("Byte", "PreviousPhysics")]);
     native(&mut t, willow_pawn, "StoppedWalking", &[]);
+    let ai_class_def = t.class("AIClassDefinition", object);
+    t.prop("Bool", ai_class_def, "bIsCrawler", 0, 0);
+    let willow_nav = t.class("WillowNavigationHandle", nav_handle);
+    t.prop("Byte", willow_nav, "FixMode", 0, 0);
+    let mind = t.class("WillowMind", controller);
+    t.prop("Object", mind, "WillowNav", 0, willow_nav);
     let ai = t.class("WillowAIPawn", willow_pawn);
+    t.prop("Object", ai, "MyWillowMind", 0, mind);
+    t.prop("Object", ai, "AIClass", 0, ai_class_def);
+    let instigator = Param { type_ref: actor, ..Param::new("Object", "StaggerInstigator") };
+    native(&mut t, ai, "Stagger", &[instigator]);
+    t.class("DeployableTurretActor", ai);
+    t.class("WillowAICranePawn", ai);
+    t.class("WillowVehicle", svehicle);
+    t.class("WillowPickup", actor);
     t.class("WillowPlayerPawn", willow_pawn);
     script_class(&mut t, "ToyAIPawn", ai);
     script_class(&mut t, "ToyWillowPawn", willow_pawn);
@@ -259,12 +319,16 @@ fn willow(variant: Variant) -> Vec<u8> {
 }
 
 /// The spy events, by function path: what they saw, in order.
-const SPIES: [&str; 5] = [
+const SPIES: [&str; 9] = [
     "Engine.PhysicsVolume.PhysicsChangedFor",
     "WillowGame.WillowPawn.StoppedFalling",
     "WillowGame.WillowPawn.BeganFalling",
     "WillowGame.WillowPawn.BeganWalking",
     "WillowGame.WillowPawn.StoppedWalking",
+    "WillowGame.WillowAIPawn.Stagger",
+    "Engine.Actor.Attach",
+    "Engine.Actor.Detach",
+    "Engine.Actor.BaseChange",
 ];
 
 struct Fx {
@@ -542,7 +606,12 @@ fn the_falling_and_walking_events_follow_the_transition() {
     assert!(x.calls().is_empty());
 }
 
-/// The note's tests 6, 7 and 8: the transition refusals, before any write.
+/// The note's tests 6, 7 and 8 updated for `NATIVE_SET_PHYSICS_GAPS.md`:
+/// - no collision service -> `LayerAbsent(BASE_TRACE_LAYER)` before any write;
+/// - `BASE_CLEAR` clears `Base` via `SetBase(None, (0, 0, 1))`, writing `Pawn.Floor = (0, 0, 1)`;
+/// - `PHYS_RigidBody` with `CollisionComponent` -> `LayerAbsent(RIGID_LAYER)` before any write;
+/// - `PHYS_RigidBody` below authority without `CollisionComponent` dispatches `WillowAIPawn.Stagger(None)`;
+/// - `PHYS_NavMeshWalking` with `MyWillowMind != None && WillowNav != None && FixMode != 4` -> `LayerAbsent(NAV_MESH_LAYER)`.
 #[test]
 fn the_transition_refusals_come_before_any_write() {
     let mut x = fx();
@@ -551,19 +620,34 @@ fn the_transition_refusals_come_before_any_write() {
     // The base search (lane IMPL-LINK34-AFTER-MIND): this world has no collision service.
     assert_eq!(not_yet(x.same(plain, 1)), (Missing::LayerAbsent(BASE_TRACE_LAYER), BASE_TRACE.to_string()));
     assert_eq!(x.get(plain, "bForceFloorCheck"), Value::Bool(false));
+    // BASE_CLEAR now clears Base via SetBase(None, (0, 0, 1)) and updates Pawn.Floor.
     let pawn = x.obj("WillowGame.ToyAIPawn");
     let base = x.obj("Engine.Actor");
     x.set(pawn, "Base", Value::Object(Some(base)));
-    assert_eq!(not_yet(x.same(pawn, CUSTOM)), (Missing::NotRead, BASE_CLEAR.to_string()));
+    x.physics(pawn, CUSTOM).unwrap();
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(CUSTOM));
+    assert_eq!(x.get(pawn, "Base"), Value::Object(None));
+    assert_eq!(read_vec3(&x, pawn, "Floor"), [0.0, 0.0, 1.0]);
+    // PHYS_RigidBody with CollisionComponent still refuses with LayerAbsent(RIGID_LAYER).
     let pawn = x.obj("WillowGame.ToyAIPawn");
     x.set(pawn, "Role", Value::Byte(AUTHORITY));
     let component = x.obj("Engine.Actor");
     x.set(pawn, "CollisionComponent", Value::Object(Some(component)));
     assert_eq!(not_yet(x.same(pawn, 10)), (Missing::LayerAbsent(RIGID_LAYER), RIGID_BODY.to_string()));
+    // PHYS_RigidBody below authority dispatches Stagger(None) even when Physics transitions cleanly.
+    x.calls.borrow_mut().clear();
     let below = x.obj("WillowGame.ToyAIPawn");
     x.set(below, "Role", Value::Byte(SIMULATED));
-    assert_eq!(not_yet(x.same(below, 10)), (Missing::NotRead, RIGID_EVENT.to_string()));
-    assert_eq!(not_yet(x.same(below, 12)), (Missing::NotRead, NAV_MESH.to_string()));
+    x.physics(below, 10).unwrap();
+    assert_eq!(x.get(below, "Physics"), Value::Byte(10));
+    assert!(x.calls().iter().any(|c| c.starts_with("Stagger(Object(None))")), "{:?}", x.calls());
+    // PHYS_NavMeshWalking with WillowMind + WillowNav (FixMode != 4) refuses with LayerAbsent(NAV_MESH_LAYER).
+    let nav_pawn = x.obj("WillowGame.ToyAIPawn");
+    let mind = x.obj("WillowGame.WillowMind");
+    let nav = x.obj("WillowGame.WillowNavigationHandle");
+    x.set(mind, "WillowNav", Value::Object(Some(nav)));
+    x.set(nav_pawn, "MyWillowMind", Value::Object(Some(mind)));
+    assert_eq!(not_yet(x.same(nav_pawn, 12)), (Missing::LayerAbsent(NAV_MESH_LAYER), NAV_MESH.to_string()));
 }
 
 /// The note's test 9: a resident `PhysicsVolume`'s spy event runs with the actor, after `Physics` is written.
@@ -627,16 +711,19 @@ fn residency_is_checked_only_where_used() {
     }
 }
 
-/// The note's tests 12 and 13: an unlisted native class (and `WillowPlayerPawn`, not read) is the class `NotRead`;
-/// `Physics` of another kind is a script error naming it.
+/// Full 410-class dispatch (`NATIVE_SET_PHYSICS_GAPS.md` §1): any `Pawn` subclass (such as `GearboxFramework.ToyNativePawn`)
+/// takes the `Pawn` layer cleanly, while a non-`Actor` object refuses with the class `NotRead`; `Physics` of another
+/// kind is a script error naming it.
 #[test]
 fn unlisted_classes_and_a_wrong_physics_kind_are_refused() {
     let mut x = fx();
-    for class in ["GearboxFramework.ToyNativePawn"] {
-        let pawn = x.obj(class);
-        let (missing, text) = not_yet(x.same(pawn, CUSTOM));
-        assert_eq!((missing, text), (Missing::NotRead, format!("Actor.SetPhysics: the physics change of {class}")));
-    }
+    let toy_pawn = x.obj("GearboxFramework.ToyNativePawn");
+    x.physics(toy_pawn, CUSTOM).unwrap();
+    assert_eq!(x.get(toy_pawn, "Physics"), Value::Byte(CUSTOM));
+    let non_actor = x.obj("Engine.Object");
+    let f = x.vm().find_function("Engine.Actor.SetPhysics").unwrap();
+    let (missing, text) = not_yet(x.vm().call(f, Some(non_actor), vec![Value::Byte(CUSTOM)]).map(|r| r.ret));
+    assert_eq!((missing, text), (Missing::NotRead, "Actor.SetPhysics: the physics change of Engine.Object".to_string()));
     let pawn = x.obj("WillowGame.ToyAIPawn");
     let class = x.world.vm.space.heap.get(pawn).unwrap().class;
     let p = x.world.vm.space.prop(class, "Physics").unwrap();
@@ -685,7 +772,7 @@ fn an_override_in_a_parent_state_is_the_event_called() {
     x.set(pawn, "bNotifyStopFalling", Value::Bool(true));
     let plan = preflight(&x.world.vm, pawn, CUSTOM).unwrap().unwrap();
     let paths: Vec<String> =
-        plan.events.iter().map(|(name, shape, _)| {
+        plan.transition.as_ref().unwrap().events.iter().map(|(name, shape, _)| {
             let f = event(&x.world.vm, pawn, name, *shape, pawn).unwrap();
             x.world.vm.function(f).unwrap().path.as_str().to_string()
         }).collect();
@@ -721,16 +808,17 @@ fn the_rule_is_bound_for_engine_only() {
     assert!(!x.world.vm.is_bound_in("SomeOtherPackage", KEY), "another package's same-keyed function stays unbound");
 }
 
-/// Review r1 of #696, item 4: the AI layer answers before `Physics` is read, so a malformed `Physics` does not turn a
-/// nav-mesh request or a `bHardAttach` stop into a script error.
+/// Review r1 of #696, item 4: the AI layer's `bHardAttach` stop and `Stagger` check run before `Physics` is read,
+/// so a malformed `Physics` does not turn a `bHardAttach` stop into a script error.
 #[test]
 fn the_ai_layer_answers_before_physics_is_read() {
     let mut x = fx();
     let pawn = x.obj("WillowGame.ToyAIPawn");
     x.put(pawn, "Physics", Value::Int(0));
-    assert_eq!(not_yet(x.same(pawn, 12)), (Missing::NotRead, NAV_MESH.to_string()));
     x.set(pawn, "bHardAttach", Value::Bool(true));
     assert_eq!(x.same(pawn, CUSTOM).unwrap(), Value::None);
+    // With MyWillowMind == None, PHYS_NavMeshWalking skips nav-mesh and reaches bHardAttach before Physics is read.
+    assert_eq!(x.same(pawn, 12).unwrap(), Value::None);
 }
 
 /// Review r2 of #696: the volume's `PhysicsChangedFor` moves the pawn into state `Landing` (whose parent `Falling`
@@ -746,7 +834,11 @@ fn a_callback_s_state_change_is_followed_at_dispatch() {
     x.set(pawn, "Physics", Value::Byte(2));
     x.set(pawn, "bNotifyStopFalling", Value::Bool(true));
     let plan = preflight(&x.world.vm, pawn, CUSTOM).unwrap().unwrap();
-    assert_eq!(plan.events.iter().map(|e| e.0).collect::<Vec<_>>(), ["StoppedFalling"], "validated in preflight");
+    assert_eq!(
+        plan.transition.as_ref().unwrap().events.iter().map(|e| e.0).collect::<Vec<_>>(),
+        ["StoppedFalling"],
+        "validated in preflight"
+    );
     *x.goto_on_volume.borrow_mut() = Some("Landing");
     x.physics(pawn, CUSTOM).unwrap();
     assert_eq!(x.calls(), vec!["PhysicsChangedFor(actor) physics=Byte(14)"], "the class body's spy is not called");
@@ -830,18 +922,18 @@ fn the_base_search() {
         assert!(zero.as_struct().unwrap().fields.iter().all(|f| *f == Value::Float(0.0)), "{f}: {zero:?}");
     }
     assert!(x.vm().log.iter().any(|l| l == BASE_STAND_IN), "logged");
-    // Another placed actor with a colliding cylinder on the source's swept box (review of #798, finding 4; now
-    // NATIVE_FLOOR_TRACE_FLAGS.md section 6.1): the candidate's NotRead, nothing written.
-    let other = x.obj("Engine.ToyPlainPawn");
-    let component = cylinder(&mut x, other, 10.0, 40.0);
-    x.set(other, "CollisionComponent", Value::Object(Some(component)));
-    actors.borrow_mut().place(other).unwrap();
+    // Another placed Volume actor with a colliding cylinder on the source's swept box: Volume filter is unread
+    // (`BASE_CANDIDATE`), nothing written.
+    let other_vol = x.obj("Engine.Volume");
+    let component = cylinder(&mut x, other_vol, 10.0, 40.0);
+    x.set(other_vol, "CollisionComponent", Value::Object(Some(component)));
+    actors.borrow_mut().place(other_vol).unwrap();
     let pawn2 = x.obj("Engine.ToyPlainPawn");
     let own2 = cylinder(&mut x, pawn2, 30.0, 40.0);
     x.set(pawn2, "CollisionComponent", Value::Object(Some(own2)));
     x.set(pawn2, "Physics", Value::Byte(2));
     assert_eq!(not_yet(x.same(pawn2, 0)), (Missing::NotRead, BASE_CANDIDATE.to_string()));
-    x.set(other, "CollisionComponent", Value::Object(None));
+    x.set(other_vol, "CollisionComponent", Value::Object(None));
     x.set(pawn, "CollisionComponent", Value::Object(None));
     // Into PHYS_Walking: bForceFloorCheck set, the vectors kept.
     let pawn = x.obj("Engine.ToyPlainPawn");
@@ -850,14 +942,34 @@ fn the_base_search() {
     x.set(pawn, "Physics", Value::Byte(2));
     x.physics(pawn, 1).unwrap();
     assert_eq!((x.get(pawn, "Physics"), x.get(pawn, "bForceFloorCheck")), (Value::Byte(1), Value::Bool(true)));
-    // A Base set: the base setter's NotRead, nothing written.
+    // A Base set with no floor hit: `FindBase` calls `SetBase(None, (0, 0, 0))`, clearing `Base` and writing `Floor = (0,0,0)`.
     let pawn = x.obj("Engine.ToyPlainPawn");
     let own = cylinder(&mut x, pawn, 30.0, 40.0);
     x.set(pawn, "CollisionComponent", Value::Object(Some(own)));
     let base = x.obj("Engine.ToyPlainPawn");
     x.set(pawn, "Physics", Value::Byte(2));
     x.set(pawn, "Base", Value::Object(Some(base)));
-    assert_eq!(not_yet(x.same(pawn, 0)), (Missing::NotRead, BASE_SETTER.to_string()));
+    x.physics(pawn, 0).unwrap();
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(0));
+    assert_eq!(x.get(pawn, "Base"), Value::Object(None));
+    assert_eq!(read_vec3(&x, pawn, "Floor"), [0.0, 0.0, 0.0]);
+}
+
+/// Reads `[X, Y, Z]` floats of vector property `name` on `o` by field name.
+fn read_vec3(x: &Fx, o: ObjRef, name: &str) -> [f32; 3] {
+    let space = &x.world.vm.space;
+    let class = space.heap.get(o).unwrap().class;
+    let p = space.prop(class, name).unwrap();
+    let v = space.read(o, PropAddr::scalar(p)).unwrap();
+    let s = v.as_struct().unwrap();
+    let layout = space.classes.struct_layout(s.ty).unwrap();
+    ["X", "Y", "Z"].map(|axis| {
+        let (slot, _) = layout.field(space.names.find(axis).unwrap()).unwrap();
+        match s.fields[slot as usize] {
+            Value::Float(f) => f,
+            ref other => panic!("{name}.{axis} = {other:?}"),
+        }
+    })
 }
 
 /// A vector value `v` of the toy `Vector` struct (`template` is any vector the fixture holds), written by field name.
@@ -901,6 +1013,17 @@ fn cylinder(x: &mut Fx, owner: ObjRef, r: f32, h: f32) -> ObjRef {
     }
     x.set(owner, "bCollideActors", Value::Bool(true));
     c
+}
+
+/// Another placed `Volume` at `at` with a colliding cylinder (hits the unread Volume owner filter -> `BASE_CANDIDATE`).
+fn other_volume(x: &mut Fx, template: &Value, at: [f32; 3]) -> (ObjRef, ObjRef) {
+    let o = x.obj("Engine.Volume");
+    let v = vec3(x, template, at);
+    x.set(o, "Location", v);
+    let c = cylinder(x, o, 10.0, 40.0);
+    x.set(o, "CollisionComponent", Value::Object(Some(c)));
+    crate::actors::actors_of(x.vm()).unwrap().borrow_mut().place(o).unwrap();
+    (o, c)
 }
 
 /// Another placed pawn at `at` with a colliding cylinder of radius 10 and half-height 40.
@@ -950,12 +1073,30 @@ fn the_floor_trace_sweeps_the_source_s_cylinder_box() {
     let (mut x, source, _) = floor_world();
     floor(&mut x, source).unwrap();
     assert!(x.vm().log.iter().any(|l| l == BASE_STAND_IN));
-    // Meets: 35 units off on X (35 < 10 + 30, where the old line test cleared it), touching at 40, at the origin,
-    // the box's bottom end touching the candidate's top (-8 - 40 = -88 + 40), its top touching the candidate's bottom.
+    // Meets swept box on a Volume candidate (unread filter -> BASE_CANDIDATE): 35 off on X, touching at 40,
+    // at origin, bottom touching candidate top (-8 - 40 = -88 + 40), top touching candidate bottom.
     for at in [[35.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, -88.0], [0.0, 0.0, 80.0]] {
         let (mut x, source, template) = floor_world();
-        other(&mut x, &template, at);
+        other_volume(&mut x, &template, at);
         assert_eq!(floor(&mut x, source), Err(candidate()), "{at:?}");
+    }
+    // CylinderComponent candidate directly below at [0, 0, -84] (top plane at -4, crossed by [0, -8]):
+    // `UCylinderComponent::LineCheck` hits and `FindBase` calls `SetBase(Some(floor), (0, 0, 1))`!
+    {
+        let (mut x, source, template) = floor_world();
+        x.set(source, "bMovable", Value::Bool(true));
+        let (fl, _) = other(&mut x, &template, [0.0, 0.0, -84.0]);
+        x.set(fl, "bWorldGeometry", Value::Bool(true));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(Some(fl)));
+        assert_eq!(read_vec3(&x, source, "Floor"), [0.0, 0.0, 1.0]);
+    }
+    // CylinderComponent candidate where source starts strictly inside ([35, 0, 0]): vertical sweep misses!
+    {
+        let (mut x, source, template) = floor_world();
+        other(&mut x, &template, [35.0, 0.0, 0.0]);
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None));
     }
     // Disjoint: 45 off on X or Y, wholly below, wholly above, far away.
     for at in [[45.0, 0.0, 0.0], [0.0, -45.0, 0.0], [0.0, 0.0, -89.0], [0.0, 0.0, 81.0], [1000.0, 0.0, 0.0]] {
@@ -974,12 +1115,22 @@ fn the_swept_box_needs_a_well_formed_cylinder_extent() {
     let (mut x, source, template) = floor_world();
     let plain = x.obj("Engine.PrimitiveComponent");
     x.set(source, "CollisionComponent", Value::Object(Some(plain)));
-    // Review of #816, item 1: the extent is checked before the walk, so even with no candidate it refuses.
-    assert_eq!(floor(&mut x, source), Err((Missing::NotRead, BASE_EXTENT.to_string())), "no candidate");
-    other(&mut x, &template, [0.0, 0.0, 0.0]);
-    assert_eq!(floor(&mut x, source), Err((Missing::NotRead, BASE_EXTENT.to_string())));
+    // Non-cylinder and None CollisionComponent now delegate to `Actor.GetBoundingCylinder` (`NATIVE_SET_PHYSICS_GAPS.md` §4.2):
+    // on `Engine.ToyPlainPawn` (not in `bounding_cylinder`'s exact-class list), that returns `bounding_cylinder`'s `NotRead`,
+    // while on `Engine.Actor` with `CollisionComponent == None` and empty `Components`, it resolves to `(0, 0)` cleanly!
+    let bc_not_read = (Missing::NotRead, "the bounding-cylinder rule of Engine.ToyPlainPawn".to_string());
+    assert_eq!(floor(&mut x, source), Err(bc_not_read.clone()), "non-cylinder delegates to GetBoundingCylinder");
+    other_volume(&mut x, &template, [0.0, 0.0, 0.0]);
+    assert_eq!(floor(&mut x, source), Err(bc_not_read.clone()));
     x.set(source, "CollisionComponent", Value::Object(None));
-    assert_eq!(floor(&mut x, source), Err((Missing::NotRead, BASE_EXTENT.to_string())), "no CollisionComponent");
+    assert_eq!(floor(&mut x, source), Err(bc_not_read), "no CollisionComponent delegates to GetBoundingCylinder");
+    {
+        let (mut x, _, _) = floor_world();
+        let actor_no_col = x.obj("Engine.Actor");
+        x.set(actor_no_col, "Physics", Value::Byte(2));
+        x.physics(actor_no_col, 0).unwrap();
+        assert_eq!(x.get(actor_no_col, "Physics"), Value::Byte(0));
+    }
     // A source radius of -5 against a radius of 10 at an X gap of 8 (8 > 10 - 5 would wrongly clear it).
     let (mut x, source, template) = floor_world();
     let own = match x.get(source, "CollisionComponent") {
@@ -1028,10 +1179,10 @@ fn the_swept_box_s_review_cases() {
         assert_eq!(floor(&mut x, source), Err(swept.clone()), "{field} {bad}, no candidate");
     }
     let (mut x, source, template) = floor_world();
-    other(&mut x, &template, [35.0, 35.0, 0.0]);
+    other_volume(&mut x, &template, [35.0, 35.0, 0.0]);
     assert_eq!(floor(&mut x, source), Err(candidate()), "per axis, not a circle");
     let (mut x, source, template) = floor_world();
-    other(&mut x, &template, [100.0, 0.0, 0.0]);
+    other_volume(&mut x, &template, [100.0, 0.0, 0.0]);
     floor(&mut x, source).unwrap();
     let c = own(&mut x, source);
     let v = vec3(&mut x, &template, [100.0, 0.0, 0.0]);
@@ -1090,11 +1241,11 @@ fn the_owner_chains_are_passed_over_both_ways() {
     let a = x.obj("Engine.Actor");
     x.set(source, "Owner", Value::Object(Some(a)));
     x.set(a, "Owner", Value::Object(Some(source)));
-    other(&mut x, &template, [0.0, 0.0, 0.0]);
+    other_volume(&mut x, &template, [0.0, 0.0, 0.0]);
     assert_eq!(floor(&mut x, source), Err(candidate()), "the walk ended");
     // Only the source's Base: not passed over (the chain is Owner, not Base).
     let (mut x, source, template) = floor_world();
-    let (b, _) = other(&mut x, &template, [0.0, 0.0, 0.0]);
+    let (b, _) = other_volume(&mut x, &template, [0.0, 0.0, 0.0]);
     x.put(source, "Base", Value::Object(Some(b)));
     assert_eq!(floor(&mut x, source), Err(candidate()));
     // An unloaded link that decides the candidate: the NotRead, the link still unloaded.
@@ -1154,4 +1305,291 @@ fn the_base_search_setting_is_off_only() {
         other => panic!("{other:?}"),
     }
     assert!(!r.vm().log.iter().any(|l| l == BASE_STAND_IN_INPUT));
+}
+
+/// Full 410-class dispatch (`NATIVE_SET_PHYSICS_GAPS.md` §1 & §7.1, UNVERIFIED):
+/// - `WillowPickup` takes the `Actor` layer cleanly;
+/// - `WillowVehicle` (`SVehicle`) ignores `PHYS_Walking`/`PHYS_Custom`, accepts `PHYS_Interpolating`/`PHYS_RigidBody`,
+///   and gates `PHYS_Flying (4)` on `bAllowPhysFlying`;
+/// - `DeployableTurretActor` forces `PHYS_Custom (14)` regardless of requested mode;
+/// - `ApexDestructibleActor` and `WillowAICranePawn` are exact no-ops.
+#[test]
+fn class_dispatch_covers_actor_svehicle_turret_and_noops() {
+    let mut x = fx();
+    // Non-pawn Actor (WillowPickup): Actor layer writes Physics and notifies PhysicsVolume.
+    let pickup = x.obj("WillowGame.WillowPickup");
+    let vol = x.obj("Engine.PhysicsVolume");
+    x.set(pickup, "PhysicsVolume", Value::Object(Some(vol)));
+    x.physics(pickup, CUSTOM).unwrap();
+    assert_eq!(x.get(pickup, "Physics"), Value::Byte(CUSTOM));
+    assert_eq!(x.calls(), vec!["PhysicsChangedFor(actor) physics=Byte(14)"]);
+
+    // SVehicle / WillowVehicle mode gate.
+    x.calls.borrow_mut().clear();
+    let car = x.obj("WillowGame.WillowVehicle");
+    x.set(car, "PhysicsVolume", Value::Object(Some(vol)));
+    // Ignored modes (PHYS_Walking = 1, PHYS_Custom = 14, PHYS_Flying = 4 with bAllowPhysFlying == false).
+    for ignored in [PHYS_WALKING, CUSTOM, PHYS_FLYING] {
+        x.same(car, ignored).unwrap();
+        assert_eq!(x.get(car, "Physics"), Value::Byte(0), "SVehicle ignores {ignored}");
+        assert!(x.calls().is_empty(), "SVehicle fires no events on {ignored}");
+    }
+    // Allowed: PHYS_Interpolating (7), PHYS_RigidBody (10), and PHYS_Flying (4) when bAllowPhysFlying == true.
+    x.physics(car, PHYS_INTERPOLATING).unwrap();
+    assert_eq!(x.get(car, "Physics"), Value::Byte(PHYS_INTERPOLATING));
+    x.physics(car, PHYS_RIGID_BODY).unwrap();
+    assert_eq!(x.get(car, "Physics"), Value::Byte(PHYS_RIGID_BODY));
+    x.set(car, "bAllowPhysFlying", Value::Bool(true));
+    x.physics(car, PHYS_FLYING).unwrap();
+    assert_eq!(x.get(car, "Physics"), Value::Byte(PHYS_FLYING));
+
+    // DeployableTurretActor forces PHYS_Custom (14).
+    let turret = x.obj("WillowGame.DeployableTurretActor");
+    x.physics(turret, PHYS_FALLING).unwrap();
+    assert_eq!(x.get(turret, "Physics"), Value::Byte(PHYS_CUSTOM));
+
+    // ApexDestructibleActor and WillowAICranePawn are exact no-ops.
+    for cls in ["Engine.ApexDestructibleActor", "WillowGame.WillowAICranePawn"] {
+        let o = x.obj(cls);
+        x.set(o, "PhysicsVolume", Value::Object(Some(vol)));
+        x.calls.borrow_mut().clear();
+        x.same(o, CUSTOM).unwrap();
+        assert_eq!(x.get(o, "Physics"), Value::Byte(0), "{cls}: no-op");
+        assert!(x.calls().is_empty(), "{cls}: no events");
+    }
+}
+
+/// `WillowAIPawn` `PHYS_NavMeshWalking (12)` branches (`NATIVE_SET_PHYSICS_GAPS.md` §2.1 & §7.2, UNVERIFIED).
+#[test]
+fn willow_ai_pawn_nav_mesh_walking_branches() {
+    let mut x = fx();
+    crate::placement::install_collision(x.vm(), Rc::new(crate::placement::NoLevel)).unwrap();
+    enable_no_level_base_search(x.vm()).unwrap();
+    let actors = crate::actors::actors_of(x.vm()).unwrap();
+    let info = x.obj("Engine.Actor");
+    actors.borrow_mut().place_world_info(info).unwrap();
+
+    // 1. MyWillowMind == None -> skips nav-mesh, transitions cleanly to 12.
+    let p1 = x.obj("WillowGame.ToyAIPawn");
+    x.physics(p1, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p1, "Physics"), Value::Byte(PHYS_NAV_MESH_WALKING));
+
+    // 2. MyWillowMind != None, WillowNav == None -> skips nav-mesh, transitions cleanly to 12.
+    let p2 = x.obj("WillowGame.ToyAIPawn");
+    let mind = x.obj("WillowGame.WillowMind");
+    x.set(p2, "MyWillowMind", Value::Object(Some(mind)));
+    x.physics(p2, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p2, "Physics"), Value::Byte(PHYS_NAV_MESH_WALKING));
+
+    // Helper: set CachedPathParams.SearchExtent and Anchor on a WillowNavigationHandle.
+    let set_nav = |x: &mut Fx, nav: ObjRef, fix: u8, extent: [f32; 3], special: u8, mesh: Option<ObjRef>, poly: i32| {
+        x.set(nav, "FixMode", Value::Byte(fix));
+        x.set(nav, "ActiveSpecialNavMeshMove", Value::Byte(special));
+        let mut params = x.get(nav, "CachedPathParams");
+        let ext_tpl = params.as_struct().unwrap().fields[0].clone();
+        let ext_val = vec3(x, &ext_tpl, extent);
+        params.struct_mut().unwrap().fields[0] = ext_val;
+        x.set(nav, "CachedPathParams", params);
+        let mut anchor = x.get(nav, "Anchor");
+        let (nm_slot, pi_slot) = {
+            let space = &x.world.vm.space;
+            let layout = space.classes.struct_layout(anchor.as_struct().unwrap().ty).unwrap();
+            (
+                layout.field(space.names.find("NavMesh").unwrap()).unwrap().0 as usize,
+                layout.field(space.names.find("PolyIdx").unwrap()).unwrap().0 as usize,
+            )
+        };
+        let af = &mut anchor.struct_mut().unwrap().fields;
+        af[nm_slot] = Value::Object(mesh);
+        af[pi_slot] = Value::Int(poly);
+        x.set(nav, "Anchor", anchor);
+    };
+
+    // 3. FixMode == PathFix_Failed (4) + zero SearchExtent + invalid Anchor -> keeps mode 12.
+    let p3 = x.obj("WillowGame.ToyAIPawn");
+    let mind3 = x.obj("WillowGame.WillowMind");
+    let nav3 = x.obj("WillowGame.WillowNavigationHandle");
+    set_nav(&mut x, nav3, PATH_FIX_FAILED, [0.0, 0.0, 0.0], 0, None, -1);
+    x.set(mind3, "WillowNav", Value::Object(Some(nav3)));
+    x.set(p3, "MyWillowMind", Value::Object(Some(mind3)));
+    x.physics(p3, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p3, "Physics"), Value::Byte(PHYS_NAV_MESH_WALKING));
+
+    // 4. Non-zero SearchExtent + ActiveSpecialNavMeshMove == 2 -> downgrades to PHYS_Walking (1).
+    let p4 = x.obj("WillowGame.ToyAIPawn");
+    let own4 = cylinder(&mut x, p4, 30.0, 40.0);
+    x.set(p4, "CollisionComponent", Value::Object(Some(own4)));
+    let mind4 = x.obj("WillowGame.WillowMind");
+    let nav4 = x.obj("WillowGame.WillowNavigationHandle");
+    set_nav(&mut x, nav4, PATH_FIX_FAILED, [20.0, 20.0, 40.0], GBX_NAV_SPECIAL_MOVE_FORCE_MOVE_TO_DEST, None, -1);
+    x.set(mind4, "WillowNav", Value::Object(Some(nav4)));
+    x.set(p4, "MyWillowMind", Value::Object(Some(mind4)));
+    x.physics(p4, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p4, "Physics"), Value::Byte(PHYS_WALKING));
+    assert_eq!(x.get(p4, "bForceFloorCheck"), Value::Bool(true));
+
+    // 5. Non-zero SearchExtent + Base.Physics == PHYS_Interpolating (7) -> downgrades to PHYS_Walking (1).
+    let p5 = x.obj("WillowGame.ToyAIPawn");
+    let own5 = cylinder(&mut x, p5, 30.0, 40.0);
+    x.set(p5, "CollisionComponent", Value::Object(Some(own5)));
+    let mover = x.obj("Engine.Actor");
+    x.set(mover, "Physics", Value::Byte(PHYS_INTERPOLATING));
+    x.set(p5, "Base", Value::Object(Some(mover)));
+    let mind5 = x.obj("WillowGame.WillowMind");
+    let nav5 = x.obj("WillowGame.WillowNavigationHandle");
+    set_nav(&mut x, nav5, PATH_FIX_FAILED, [10.0, 0.0, 0.0], 0, None, -1);
+    x.set(mind5, "WillowNav", Value::Object(Some(nav5)));
+    x.set(p5, "MyWillowMind", Value::Object(Some(mind5)));
+    x.physics(p5, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p5, "Physics"), Value::Byte(PHYS_WALKING));
+
+    // 6. Non-zero SearchExtent + invalid Anchor (PolyIdx < 0) -> downgrades to PHYS_Walking (1).
+    let p6 = x.obj("WillowGame.ToyAIPawn");
+    let own6 = cylinder(&mut x, p6, 30.0, 40.0);
+    x.set(p6, "CollisionComponent", Value::Object(Some(own6)));
+    let mind6 = x.obj("WillowGame.WillowMind");
+    let nav6 = x.obj("WillowGame.WillowNavigationHandle");
+    set_nav(&mut x, nav6, PATH_FIX_FAILED, [10.0, 0.0, 0.0], 0, None, -1);
+    x.set(mind6, "WillowNav", Value::Object(Some(nav6)));
+    x.set(p6, "MyWillowMind", Value::Object(Some(mind6)));
+    x.physics(p6, PHYS_NAV_MESH_WALKING).unwrap();
+    assert_eq!(x.get(p6, "Physics"), Value::Byte(PHYS_WALKING));
+
+    // 7. Non-zero SearchExtent + non-null Anchor.NavMesh with PolyIdx >= 0 -> LayerAbsent(NAV_MESH_LAYER).
+    let p7 = x.obj("WillowGame.ToyAIPawn");
+    x.set(p7, "Physics", Value::Byte(PHYS_NAV_MESH_WALKING));
+    let mind7 = x.obj("WillowGame.WillowMind");
+    let nav7 = x.obj("WillowGame.WillowNavigationHandle");
+    let mesh = x.obj("Engine.GBXNavMesh");
+    set_nav(&mut x, nav7, PATH_FIX_FAILED, [10.0, 0.0, 0.0], 0, Some(mesh), 0);
+    x.set(mind7, "WillowNav", Value::Object(Some(nav7)));
+    x.set(p7, "MyWillowMind", Value::Object(Some(mind7)));
+    assert_eq!(not_yet(x.same(p7, PHYS_NAV_MESH_WALKING)), (Missing::LayerAbsent(NAV_MESH_LAYER), NAV_MESH.to_string()));
+}
+
+/// `WillowAIPawn` `PHYS_RigidBody (10)` dispatches `Stagger(None)` BEFORE `bHardAttach` and same-mode gates
+/// (`NATIVE_SET_PHYSICS_GAPS.md` §2.2 & §7.2, UNVERIFIED).
+#[test]
+fn willow_ai_pawn_rigid_body_stagger_fires_before_hard_attach_and_same_mode() {
+    let mut x = fx();
+    // With bHardAttach == true and Role != Authority: Stagger(None) fires, Physics stays unchanged!
+    let p = x.obj("WillowGame.ToyAIPawn");
+    x.set(p, "Role", Value::Byte(SIMULATED));
+    x.set(p, "bHardAttach", Value::Bool(true));
+    x.set(p, "Physics", Value::Byte(PHYS_FALLING));
+    x.physics(p, PHYS_RIGID_BODY).unwrap();
+    assert_eq!(x.get(p, "Physics"), Value::Byte(PHYS_FALLING), "bHardAttach blocked mode change");
+    assert_eq!(x.calls(), vec!["Stagger(Object(None)) physics=Byte(2)"]);
+
+    // Already in PHYS_RigidBody (same mode) and Role != Authority: Stagger(None) still fires!
+    x.calls.borrow_mut().clear();
+    let p2 = x.obj("WillowGame.ToyAIPawn");
+    x.set(p2, "Role", Value::Byte(SIMULATED));
+    x.set(p2, "Physics", Value::Byte(PHYS_RIGID_BODY));
+    x.physics(p2, PHYS_RIGID_BODY).unwrap();
+    assert_eq!(x.calls(), vec!["Stagger(Object(None)) physics=Byte(10)"]);
+
+    // With bTearOff == true or Role == Authority: Stagger does NOT fire.
+    x.calls.borrow_mut().clear();
+    let p3 = x.obj("WillowGame.ToyAIPawn");
+    x.set(p3, "Role", Value::Byte(SIMULATED));
+    x.set(p3, "bTearOff", Value::Bool(true));
+    x.physics(p3, PHYS_RIGID_BODY).unwrap();
+    let p4 = x.obj("WillowGame.ToyAIPawn");
+    x.set(p4, "Role", Value::Byte(AUTHORITY));
+    x.physics(p4, PHYS_RIGID_BODY).unwrap();
+    assert!(x.calls().is_empty(), "no Stagger on bTearOff or Authority: {:?}", x.calls());
+}
+
+/// `SetBase` across `Pawn` and `WillowAIPawn` (`NATIVE_SET_PHYSICS_GAPS.md` §3.2 & §7.3, UNVERIFIED):
+/// - `Pawn` writes `Pawn.Floor = NewFloor` even when `AActor::SetBase` early-returns (`NewBase == Base`);
+/// - `WillowAIPawn` restores prior non-zero `Pawn.Floor` when `AIClass != None && AIClass.bIsCrawler`, and keeps
+///   `NewFloor` when `bIsCrawler == false` or prior `Floor == (0, 0, 0)`.
+#[test]
+fn set_base_pawn_floor_and_crawler_restoration() {
+    let mut x = fx();
+    let tmp_actor = x.obj("Engine.Actor");
+    let tpl = x.get(tmp_actor, "Location");
+    // Pawn early-return (NewBase == Base == None) still writes Pawn.Floor = NewFloor.
+    let pawn = x.obj("Engine.ToyPlainPawn");
+    crate::world::set_base::run_native(x.vm(), pawn, None, [0.0, 0.5, 0.866]).unwrap();
+    assert_eq!(read_vec3(&x, pawn, "Floor"), [0.0, 0.5, 0.866]);
+
+    // WillowAIPawn crawler with non-zero prior Floor restores it after SetBase (including via SetPhysics BASE_CLEAR).
+    let crawler_def = x.obj("WillowGame.AIClassDefinition");
+    x.set(crawler_def, "bIsCrawler", Value::Bool(true));
+    let crawler = x.obj("WillowGame.ToyAIPawn");
+    let base = x.obj("Engine.Actor");
+    x.set(crawler, "AIClass", Value::Object(Some(crawler_def)));
+    x.set(crawler, "Base", Value::Object(Some(base)));
+    let wall_normal = vec3(&mut x, &tpl, [1.0, 0.0, 0.0]);
+    x.set(crawler, "Floor", wall_normal);
+    x.physics(crawler, CUSTOM).unwrap();
+    assert_eq!(x.get(crawler, "Base"), Value::Object(None));
+    assert_eq!(read_vec3(&x, crawler, "Floor"), [1.0, 0.0, 0.0], "crawler restores prior non-zero Floor");
+
+    // Crawler with zero prior Floor keeps NewFloor = (0, 0, 1).
+    let crawler_zero = x.obj("WillowGame.ToyAIPawn");
+    x.set(crawler_zero, "AIClass", Value::Object(Some(crawler_def)));
+    x.set(crawler_zero, "Base", Value::Object(Some(base)));
+    x.physics(crawler_zero, CUSTOM).unwrap();
+    assert_eq!(read_vec3(&x, crawler_zero, "Floor"), [0.0, 0.0, 1.0], "zero prior Floor is not restored");
+}
+
+/// `NavigationPoint`, `TargetPoint`, and `DynamicPylon` `FindBase` is an exact no-op once `WorldInfo.bBegunPlay == true`
+/// (`NATIVE_SET_PHYSICS_GAPS.md` §4.1 & §6.3, UNVERIFIED).
+#[test]
+fn nav_actors_skip_find_base_when_world_begun_play() {
+    let mut x = fx();
+    let wi_begun = x.obj("Engine.WorldInfo");
+    x.set(wi_begun, "bBegunPlay", Value::Bool(true));
+    let wi_pre = x.obj("Engine.WorldInfo");
+    x.set(wi_pre, "bBegunPlay", Value::Bool(false));
+    for cls in ["Engine.NavigationPoint", "Engine.TargetPoint", "Engine.DynamicPylon"] {
+        let a = x.obj(cls);
+        x.set(a, "Physics", Value::Byte(PHYS_FALLING));
+        x.set(a, "WorldInfo", Value::Object(Some(wi_begun)));
+        // No collision service installed, yet FindBase is skipped cleanly!
+        x.physics(a, PHYS_NONE).unwrap();
+        assert_eq!(x.get(a, "Physics"), Value::Byte(PHYS_NONE), "{cls} begun play");
+        // Before begun play: reaches FindBase and hits LayerAbsent(BASE_TRACE_LAYER).
+        x.set(a, "Physics", Value::Byte(PHYS_FALLING));
+        x.set(a, "WorldInfo", Value::Object(Some(wi_pre)));
+        assert_eq!(
+            not_yet(x.same(a, PHYS_NONE)),
+            (Missing::LayerAbsent(BASE_TRACE_LAYER), BASE_TRACE.to_string()),
+            "{cls} pre-begun play"
+        );
+    }
+}
+
+/// Direct unit tests for `UCylinderComponent::LineCheck` (`NATIVE_SET_PHYSICS_GAPS.md` §5.1, UNVERIFIED).
+#[test]
+fn cylinder_line_check_equations() {
+    // Vertical floor sweep hitting top plane at z = -4 from z = 0..=-8: t0 = 0.5 -> hit time = 0.499, normal (0,0,1).
+    let hit = cylinder_line_check([0.0, 0.0, 0.0], [0.0, 0.0, -8.0], [30.0, 30.0, 40.0], [0.0, 0.0, -84.0], 10.0, 40.0);
+    let (time, normal) = hit.expect("top plane hit");
+    assert!((time - 0.499).abs() < 1e-5, "time={time}");
+    assert_eq!(normal, [0.0, 0.0, 1.0]);
+    // Purely vertical sweep starting strictly inside expanded cylinder -> no hit.
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, 0.0], [0.0, 0.0, -8.0], [30.0, 30.0, 40.0], [35.0, 0.0, 0.0], 10.0, 40.0),
+        None
+    );
+    // Horizontally outside expanded radius (35^2 + 35^2 = 2450 > 40^2 = 1600) -> no hit.
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, 0.0], [0.0, 0.0, -8.0], [30.0, 30.0, 40.0], [35.0, 35.0, -84.0], 10.0, 40.0),
+        None
+    );
+    // NaN input -> no hit (IEEE-754 comparisons).
+    assert_eq!(
+        cylinder_line_check([f32::NAN, 0.0, 0.0], [0.0, 0.0, -8.0], [30.0, 30.0, 40.0], [0.0, 0.0, -84.0], 10.0, 40.0),
+        None
+    );
+    // Horizontal side sweep into cylinder along -X from x = 50 to x = 30 (R = 40 -> enters at x = 40, t0 = 0.5).
+    let (t_side, n_side) =
+        cylinder_line_check([50.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 30.0, 40.0], [0.0, 0.0, 0.0], 10.0, 40.0)
+            .expect("side cylinder hit");
+    assert!((t_side - 0.499).abs() < 1e-5, "t_side={t_side}");
+    assert_eq!(n_side, [1.0, 0.0, 0.0]);
 }
