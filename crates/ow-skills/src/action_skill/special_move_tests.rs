@@ -907,10 +907,11 @@ fn play_local_runs_both_starts_and_keeps_no_current_move() {
 }
 
 /// The toy `GetPlayerAnimation` script (the cast's choice) through the action skill pack's one cast path (review r2 of
-/// #437): in Off `Pawn.IsFriendly` is NATIVE_IS_FRIENDLY.md's rule (lane IMPL-IS-FRIENDLY), never the combat
-/// allegiance boolean, and this fixture's targets are plain pawns, not `WillowPawn`s, whose allegiance the note does
-/// not read: its `NotYet`. In Reference the stand-in answers, so a friend gets the fizzle move, and an enemy reaches
-/// `IsAliveAndWell`, which Reference leaves unbound. (The rule on `WillowPawn`s is `ow-combat`'s `hit::opinion` tests.)
+/// #437): in Off `Pawn.IsFriendly` uses `NATIVE_IS_FRIENDLY.md` extended by
+/// `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` section 4 (all `Engine.Pawn` subclasses report
+/// `Pawn.Allegiance`), so a friend gets the fizzle move (`miss`) and an enemy reaches `IsAliveAndWell` (`hit`). In
+/// Reference the stand-in answers, so a friend gets `miss` and an enemy reaches `IsAliveAndWell`, which Reference
+/// leaves unbound.
 #[test]
 fn the_cast_script_asks_is_friendly_through_the_pack() {
     for mode in [ParityMode::Off, ParityMode::Reference] {
@@ -932,15 +933,8 @@ fn the_cast_script_asks_is_friendly_through_the_pack() {
             x.call("Engine.ToyLiftSkill.GetPlayerAnimation", skill, vec![Value::Object(Some(target))])
         };
         if mode == ParityMode::Off {
-            for target in [friend, enemy] {
-                match choose(&mut x, target).unwrap_err() {
-                    VmError::NotYet(n) => {
-                        assert_eq!(n.missing, Missing::NotRead);
-                        assert_eq!(n.record, crate::action_skill::RECORD_IS_FRIENDLY);
-                    }
-                    e => panic!("expected the IsFriendly NotYet, got {e}"),
-                }
-            }
+            assert_eq!(choose(&mut x, friend).unwrap(), Value::Object(Some(miss)), "Off: a friend fizzles");
+            assert_eq!(choose(&mut x, enemy).unwrap(), Value::Object(Some(hit)), "Off: an alive enemy hits");
         } else {
             assert_eq!(choose(&mut x, friend).unwrap(), Value::Object(Some(miss)), "a friend: fizzle");
             assert!(choose(&mut x, enemy).is_err(), "an enemy: IsAliveAndWell is unbound in Reference");

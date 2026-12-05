@@ -47,15 +47,19 @@
 //! bool is a `VmError::Script`. `ActorComponent` and `SkeletalMeshComponent` keep "`Owner` None answers none". Their
 //! subclasses keep the open answer. `WillowAIComponent.PhaseLockOnHold` is `crate::holds`'.
 //!
-//! **`WillowAIPawn`** ([`willow_ai_pawn_answer`], section 3): `Pawn`'s rule, then, only when that gives none and the
-//! asked class is `IPlayerMaster`, its player master. That field's identification is open (UNVERIFIED), so the step
-//! is `NotYet`. For `IAIInterface` a `WillowAIPawn` answers exactly as `Pawn` does.
+//! **`WillowAIPawn`** ([`willow_ai_pawn_answer`], section 3; extended by
+//! `docs/verification/NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` section 5): guarded against reentrancy on
+//! `this` across any interface, runs `Pawn`'s rule first, then, only when that gives none and the asked class is exact
+//! `WillowGame.IPlayerMaster` and `PlayerMaster` is set, forwards `PlayerMaster.QueryInterface(IPlayerMaster)`
+//! (UNVERIFIED (fitted) in the running game). For `IAIInterface` a `WillowAIPawn` answers as `Pawn` does.
 //!
 //! **`WillowVehicle`** answers its own way (the note's "Vehicles", recorded for completeness and not on the slice path):
 //! not implemented, so a vehicle's question is `NotYet` rather than `Pawn`'s rule.
 //!
 //! **Reference** (R3) registers none of this: `crate::hit::ai_interface_for` keeps the C++ stand-in there.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
@@ -63,9 +67,6 @@ use ow_object::ids::{ClassId, ObjRef};
 use ow_object::value::Value;
 use ow_vm::api::{InterfaceAsking, InterfaceRuleFn, ReadOnlyInterfaceRuleFn, Vm};
 use ow_vm::error::VmError;
-
-use crate::hit::access::object_of;
-use std::collections::BTreeMap;
 
 /// The analyst note this module implements.
 pub const RECORD: &str = "docs/verification/NATIVE_PAWN_AI_INTERFACE.md";
@@ -191,9 +192,9 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
     vm.space.classes.layout(class).path().to_string()
 }
 
-/// Object property `name` of `o`, which its class must declare (a `VmError::Script` otherwise). It loads nothing
-/// (review r1 of #524, item 2): a load is a store write, so an `o` that is an unloaded definition handle is
-/// `NotYet { NotRead }` naming the read.
+/// Object property `name` of `o`, which its class must declare as a scalar object/interface reference (a
+/// `VmError::Script` otherwise). It loads nothing (review r1 of #524, item 2): a load is a store write, so an `o` that
+/// is an unloaded definition handle is `NotYet { NotRead }` naming the read.
 fn field(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     const UNIT: &str = "the pawn QueryInterface rule";
     if vm.defs.is_unloaded(&vm.space, o) {
@@ -210,7 +211,28 @@ fn field(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> 
             crate::hit::access::class_name(vm, o)
         )));
     };
-    Ok(object_of(vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?))
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.{name} has no declaration",
+            crate::hit::access::class_name(vm, o)
+        )));
+    };
+    if decl.array_dim != 1
+        || !matches!(decl.kind, ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. })
+    {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.{name} is not a scalar object property",
+            crate::hit::access::class_name(vm, o)
+        )));
+    }
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        other => Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.{name} holds {}, not an object",
+            crate::hit::access::class_name(vm, o),
+            other.kind_name()
+        ))),
+    }
 }
 
 /// Steps 2 and 3: `step`'s object `o` answers `iface` by its own rule, through the one dispatch
@@ -253,19 +275,56 @@ pub fn pawn_answer(vm: &mut Vm, pawn: ObjRef, iface: ClassId) -> Result<Option<O
     Ok(None)
 }
 
-/// `WillowAIPawn`'s answer: `Pawn`'s, then the player master step for exactly `IPlayerMaster` (`NotYet`: the field is
-/// not identified).
+thread_local! {
+    /// Per-class reentrancy stack for `WillowAIPawn.QueryInterface` (breaks cycles on `this` across any interface,
+    /// matching `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` section 5.1; UNVERIFIED).
+    static WILLOW_AI_PAWN_ASKING: RefCell<Vec<ObjRef>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn willow_ai_pawn_is_asking(pawn: ObjRef) -> bool {
+    WILLOW_AI_PAWN_ASKING.with(|stack| stack.borrow().contains(&pawn))
+}
+
+pub(crate) struct WillowAiPawnGuard(ObjRef);
+
+impl WillowAiPawnGuard {
+    pub(crate) fn enter(pawn: ObjRef) -> Option<Self> {
+        WILLOW_AI_PAWN_ASKING.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if s.contains(&pawn) {
+                return None;
+            }
+            s.push(pawn);
+            Some(Self(pawn))
+        })
+    }
+}
+
+impl Drop for WillowAiPawnGuard {
+    fn drop(&mut self) {
+        WILLOW_AI_PAWN_ASKING.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if let Some(pos) = s.iter().rposition(|&o| o == self.0) {
+                s.remove(pos);
+            }
+        });
+    }
+}
+
+/// `WillowAIPawn`'s answer (UNVERIFIED (fitted)): per-class reentrancy guard on `pawn`, `Pawn`'s rule first, then
+/// only when that gives none and `iface` is exact `WillowGame.IPlayerMaster`, forwards `PlayerMaster.QueryInterface`
+/// when `PlayerMaster` is non-`None`.
 pub fn willow_ai_pawn_answer(vm: &mut Vm, pawn: ObjRef, iface: ClassId) -> Result<Option<ObjRef>, VmError> {
+    let Some(_guard) = WillowAiPawnGuard::enter(pawn) else {
+        return Ok(None);
+    };
     if let Some(answer) = pawn_answer(vm, pawn, iface)? {
         return Ok(Some(answer));
     }
-    if is_interface(vm, iface, PLAYER_MASTER_INTERFACE)? {
-        return Err(NotYet::not_read(
-            "WillowAIPawn's QueryInterface(IPlayerMaster) after Pawn's rule declines: it asks the pawn's player \
-             master, a field the layout does not place exactly (PlayerMaster, identified by meaning only)",
-            RECORD,
-        )
-        .into());
+    if is_interface(vm, iface, PLAYER_MASTER_INTERFACE)?
+        && let Some(master) = field(vm, pawn, "PlayerMaster")?
+    {
+        return ask(vm, master, iface, "its PlayerMaster");
     }
     Ok(None)
 }

@@ -108,7 +108,8 @@ fn fx_kind(mode: ParityMode, kind: Kind) -> Fx {
     let objects = PropKind::Array(Box::new(o.clone()));
     let props = vec![decl(&mut vm, "Instigator", o.clone()), decl(&mut vm, "GRI", o.clone())];
     let actor = vm.space.classes.define("Engine.Actor", Some(object), props).unwrap();
-    vm.space.classes.define("Engine.WorldInfo", Some(actor), vec![]).unwrap();
+    let wi_props = vec![decl(&mut vm, "TimeSeconds", PropKind::Float)];
+    vm.space.classes.define("Engine.WorldInfo", Some(actor), wi_props).unwrap();
     let props = vec![decl(&mut vm, "CurrentPlaythrough", PropKind::Int)];
     vm.space.classes.define("WillowGame.WillowGameReplicationInfo", Some(actor), props).unwrap();
     vm.space.classes.define("Engine.GameReplicationInfo", Some(actor), vec![]).unwrap();
@@ -120,11 +121,41 @@ fn fx_kind(mode: ParityMode, kind: Kind) -> Fx {
     vm.space.classes.define("WillowGame.AIPawnBalanceDefinition", Some(base), props).unwrap();
     let props = vec![decl(&mut vm, "BalanceDefinition", o.clone())];
     let balance_state = vm.space.classes.define_struct("Engine.Pawn.BalanceDefinitionStateData", None, props).unwrap();
-    let props = vec![decl(&mut vm, "Mesh", o.clone()), decl(&mut vm, "BalanceDefinitionState", PropKind::Struct(balance_state))];
+    let pri_props = vec![decl(&mut vm, "ExpLevel", PropKind::Int)];
+    vm.space.classes.define("WillowGame.WillowPlayerReplicationInfo", Some(actor), pri_props).unwrap();
+    let props = vec![
+        decl(&mut vm, "Mesh", o.clone()),
+        decl(&mut vm, "BalanceDefinitionState", PropKind::Struct(balance_state)),
+        decl(&mut vm, "PlayerReplicationInfo", o.clone()),
+    ];
     let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), props).unwrap();
-    vm.space.classes.define("WillowGame.WillowAIPawn", Some(pawn), vec![]).unwrap();
+    let willow_pawn = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn), vec![]).unwrap();
+    let ai_props = vec![decl(&mut vm, "ExpLevel", PropKind::Int)];
+    vm.space.classes.define("WillowGame.WillowAIPawn", Some(willow_pawn), ai_props).unwrap();
+    vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(willow_pawn), vec![]).unwrap();
+    let veh_props = vec![decl(&mut vm, "Driver", o.clone()), decl(&mut vm, "ExpLevel", PropKind::Int)];
+    vm.space.classes.define("Engine.Vehicle", Some(pawn), veh_props).unwrap();
+    let ctrl_props = vec![decl(&mut vm, "Pawn", o.clone())];
+    let controller = vm.space.classes.define("Engine.Controller", Some(actor), ctrl_props).unwrap();
+    vm.space.classes.define("WillowGame.WillowMind", Some(controller), vec![]).unwrap();
+    let pop_props = vec![decl(&mut vm, "MaxActorCost", PropKind::Int)];
+    vm.space.classes.define("GearboxFramework.PopulationMaster", Some(object), pop_props).unwrap();
     // The music manager, its parameters, the game info, the globals and their definition.
-    let props = vec![decl(&mut vm, "EnemyDamagesPlayerWeight", PropKind::Float)];
+    let props = vec![
+        decl(&mut vm, "EnemyDamagesPlayerWeight", PropKind::Float),
+        decl(&mut vm, "HighestThreatAllowed", PropKind::Float),
+        decl(&mut vm, "RequiredThreatValueIfTargeted", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsPlus5", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsPlus4", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsPlus3", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsPlus2", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsPlus1", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsMinus1", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsMinus2", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsMinus3", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsMinus4", PropKind::Float),
+        decl(&mut vm, "EnemyThreatMultiplierWhenLevelIsMinus5", PropKind::Float),
+    ];
     vm.space.classes.define("WillowGame.CombatMusicParameters", Some(object), props).unwrap();
     let params_kind = match (kind, cold_class) {
         (Kind::MistypedParams, _) => PropKind::Object { class: damage },
@@ -134,6 +165,12 @@ fn fx_kind(mode: ParityMode, kind: Kind) -> Fx {
     let props = vec![
         decl(&mut vm, "bCombatMusicManagerEnabled", PropKind::Bool),
         decl(&mut vm, "CombatMusicParams", params_kind),
+        decl(&mut vm, "CurrentThreatValue", PropKind::Float),
+        decl(&mut vm, "TimeOfNewCombatAction", PropKind::Float),
+        decl(&mut vm, "LastTimeMusicTimedOut", PropKind::Float),
+        decl(&mut vm, "MaxDurationOfThisMoratorium", PropKind::Float),
+        decl(&mut vm, "TargetedPlayerStates", PropKind::Array(Box::new(PropKind::Int))),
+        decl(&mut vm, "UpdateThreatDelta", PropKind::Float),
     ];
     if manager {
         vm.space.classes.define("WillowGame.CombatMusicManager", Some(object), props).unwrap();
@@ -147,7 +184,10 @@ fn fx_kind(mode: ParityMode, kind: Kind) -> Fx {
     if kind != Kind::ColdDefinition {
         vm.space.classes.define("WillowGame.GlobalsDefinition", Some(gearbox), props).unwrap();
     }
-    let props = vec![decl(&mut vm, "TheGlobalsDefinition", PropKind::Object { class: gearbox })];
+    let props = vec![
+        decl(&mut vm, "TheGlobalsDefinition", PropKind::Object { class: gearbox }),
+        decl(&mut vm, "ThePopulationMaster", o.clone()),
+    ];
     vm.space.classes.define("WillowGame.WillowGlobals", Some(object), props).unwrap();
     Fx { vm, play_through, balance_state }
 }
@@ -249,7 +289,7 @@ fn apply_grade_customizations_by_the_balance_s_own_index() {
     assert_eq!(answer(plan(&x, none, Some(pawn)).unwrap()), (false, false), "no PlayThroughs");
     assert_eq!(answer(plan(&x, balance, None).unwrap()), (false, false), "no pawn");
     let thing = x.make("Engine.Actor");
-    assert_eq!(not_read(plan(&x, balance, Some(thing)).err().unwrap()), PAWN_QUERY, "not a pawn");
+    assert_eq!(answer(plan(&x, balance, Some(thing)).unwrap()), (false, false), "non-Pawn actor: false, no log");
     let base = x.make("Engine.BaseBalanceDefinition");
     assert_eq!(answer(plan(&x, base, Some(pawn)).unwrap()), (false, true), "a base balance: false, logged");
     // A one-behaviour list: the behaviour is run on the pawn with its Instigator.
@@ -276,7 +316,7 @@ fn apply_grade_customizations_by_the_balance_s_own_index() {
     assert!(not_read(plan(&x, lazy, Some(pawn)).err().unwrap()).contains("has not loaded"));
 }
 
-/// Test 2: `UpdatePlayThroughMaterial`.
+/// Test 2: `UpdatePlayThroughMaterial` (Approved Hub Ruling R1).
 #[test]
 fn update_play_through_material_s_gates() {
     let mut x = fx();
@@ -288,21 +328,35 @@ fn update_play_through_material_s_gates() {
     let plain = x.entry(vec![], None);
     let balance = x.balance(vec![plain]);
     let before = x.marks();
-    update_material(&x.vm, pawn).unwrap();
+    update_material(&mut x.vm, pawn).unwrap();
     x.set(pawn, "BalanceDefinitionState", state(&x, Some(balance)));
-    update_material(&x.vm, pawn).unwrap();
+    update_material(&mut x.vm, pawn).unwrap();
     assert_eq!(x.marks().1, before.1);
     x.set(pawn, "Mesh", Value::Object(Some(mesh)));
-    update_material(&x.vm, pawn).unwrap();
+    update_material(&mut x.vm, pawn).unwrap();
     let base = x.make("Engine.BaseBalanceDefinition");
     x.set(pawn, "BalanceDefinitionState", state(&x, Some(base)));
-    update_material(&x.vm, pawn).unwrap();
+    update_material(&mut x.vm, pawn).unwrap();
     let set = x.entry(vec![], Some(material));
     let painted = x.balance(vec![set]);
     x.set(pawn, "BalanceDefinitionState", state(&x, Some(painted)));
+    // Without HeadlessPresentation: typed NotPorted (not NotRead), zero writes.
     let before = x.marks();
-    assert_eq!(not_read(update_material(&x.vm, pawn).unwrap_err()), MATERIAL_SLOTS);
+    match update_material(&mut x.vm, pawn).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.what, MATERIAL_SLOTS);
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
     assert_eq!(x.marks(), before, "nothing written");
+    // With HeadlessPresentation (Approved Hub Ruling R1): one diagnostic log line, Ok(()).
+    crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
+    let logged = x.vm.log.len();
+    let before = x.marks();
+    update_material(&mut x.vm, pawn).unwrap();
+    assert_eq!(x.marks(), before, "headless presentation writes no heap slots");
+    assert_eq!(&x.vm.log[logged..], [UPDATE_MATERIAL_HEADLESS_LINE.to_string()]);
 }
 
 /// Test 3: `GetCombatMusicManager`.
@@ -348,12 +402,18 @@ fn get_combat_music_manager_creates_it_once() {
     assert_eq!(y.marks(), before);
 }
 
-/// Test 4: `PlayerDamagedByEnemy`, with and without the harness setting.
+/// Test 4: `PlayerDamagedByEnemy` gates, CDO superclass inheritance, real threat calculation, and opt-in no-op.
 #[test]
 fn player_damaged_by_enemy_s_gates_and_the_no_op() {
     let mut x = fx();
+    x.world(0);
+    let info = x.vm.service::<ow_world::actors::Actors>().unwrap().borrow().world_info().unwrap();
+    x.set(info, "TimeSeconds", Value::Float(25.0));
     let manager = x.make("WillowGame.CombatMusicManager");
+    x.set(manager, "bCombatMusicManagerEnabled", Value::Bool(true));
     let params = x.make("WillowGame.CombatMusicParameters");
+    x.set(params, "EnemyDamagesPlayerWeight", Value::Float(15.0));
+    x.set(params, "HighestThreatAllowed", Value::Float(100.0));
     let enemy = x.make("Engine.Actor");
     let damage = x.class("Engine.DamageType");
     let default = x.vm.space.alloc(damage, "Default__DamageType", None, Origin::Default { class: damage }).unwrap();
@@ -365,20 +425,22 @@ fn player_damaged_by_enemy_s_gates_and_the_no_op() {
     assert_eq!(x.marks().0, before.0 + 1, "one fixture write only");
     x.set(default, "bCausedByWorld", Value::Bool(true));
     assert!(!damage_gates(&x.vm, manager, Some(enemy), Some(damage)).unwrap(), "caused by the world");
-    // A damage type whose class default is not built: NotRead (building it loads).
+    // A synthetic subclass without its own CDO inherits bCausedByWorld from Engine.DamageType's CDO.
     let other = x.vm.space.classes.define("Test.UnbuiltDamage", Some(damage), vec![]).unwrap();
-    assert_eq!(not_read(damage_gates(&x.vm, manager, Some(enemy), Some(other)).unwrap_err()), DAMAGE_DEFAULT);
+    assert!(!damage_gates(&x.vm, manager, Some(enemy), Some(other)).unwrap(), "inherited bCausedByWorld = true");
+    x.set(default, "bCausedByWorld", Value::Bool(false));
+    assert!(damage_gates(&x.vm, manager, Some(enemy), Some(other)).unwrap(), "inherited bCausedByWorld = false");
     // A params object that declares no weight: a script error.
     let wrong = x.make("Core.Object");
     x.set(manager, "CombatMusicParams", Value::Object(Some(wrong)));
     assert!(matches!(damage_gates(&x.vm, manager, Some(enemy), None), Err(VmError::Script { .. })));
-    // Past the gates: the threat model's NotRead, nothing written; under the harness setting a no-op with one line.
+    // Past the gates: real threat model runs by default (updating CurrentThreatValue, TimeOfNewCombatAction, UpdateThreatDelta).
     x.set(manager, "CombatMusicParams", Value::Object(Some(params)));
-    x.set(default, "bCausedByWorld", Value::Bool(false));
-    let before = x.marks();
-    assert_eq!(not_read(player_damaged_answer(&mut x.vm, manager, Some(enemy), Some(damage)).unwrap_err()), THREAT_MODEL);
-    assert_eq!(x.marks(), before);
-    // The harness setting: Off only, once, logged.
+    player_damaged_answer(&mut x.vm, manager, Some(enemy), Some(damage)).unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(15.0));
+    assert_eq!(x.get(manager, "TimeOfNewCombatAction"), Value::Float(25.0));
+    assert_eq!(x.get(manager, "UpdateThreatDelta"), Value::Float(15.0));
+    // The opt-in harness no-op setting: Off only, once, logged, writes nothing.
     enable_threat_model_no_op(&mut x.vm).unwrap();
     let (before, logged) = (x.marks(), x.vm.log.len());
     player_damaged_answer(&mut x.vm, manager, Some(enemy), Some(damage)).unwrap();
@@ -390,6 +452,136 @@ fn player_damaged_by_enemy_s_gates_and_the_no_op() {
     assert!(matches!(enable_threat_model_no_op(&mut x.vm), Err(VmError::Registration { .. })), "twice");
     let mut r = fx_in(ParityMode::Reference);
     assert!(matches!(enable_threat_model_no_op(&mut r.vm), Err(VmError::Registration { .. })), "Off only");
+}
+
+/// Full threat model tests: `PopulationMaster.MaxActorCost` clamping, all 11 level-diff multiplier buckets,
+/// `AddThreat` moratorium/enabled/clamps/zero-floor/surge accumulator, and lazy package CDO materialization.
+#[test]
+fn combat_music_calculate_threat_and_add_threat_rules() {
+    let mut x = fx();
+    x.world(0);
+    let info = x.vm.service::<ow_world::actors::Actors>().unwrap().borrow().world_info().unwrap();
+    x.set(info, "TimeSeconds", Value::Float(100.0));
+
+    let globals = x.make("WillowGame.WillowGlobals");
+    let pop = x.make("GearboxFramework.PopulationMaster");
+    x.set(globals, "ThePopulationMaster", Value::Object(Some(pop)));
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+
+    let params = x.make("WillowGame.CombatMusicParameters");
+    x.set(params, "EnemyDamagesPlayerWeight", Value::Float(10.0));
+    x.set(params, "HighestThreatAllowed", Value::Float(50.0));
+    x.set(params, "RequiredThreatValueIfTargeted", Value::Float(12.0));
+    let mults = [
+        ("EnemyThreatMultiplierWhenLevelIsPlus5", 2.5_f32),
+        ("EnemyThreatMultiplierWhenLevelIsPlus4", 2.0),
+        ("EnemyThreatMultiplierWhenLevelIsPlus3", 1.75),
+        ("EnemyThreatMultiplierWhenLevelIsPlus2", 1.5),
+        ("EnemyThreatMultiplierWhenLevelIsPlus1", 1.25),
+        ("EnemyThreatMultiplierWhenLevelIsMinus1", 0.9),
+        ("EnemyThreatMultiplierWhenLevelIsMinus2", 0.8),
+        ("EnemyThreatMultiplierWhenLevelIsMinus3", 0.7),
+        ("EnemyThreatMultiplierWhenLevelIsMinus4", 0.6),
+        ("EnemyThreatMultiplierWhenLevelIsMinus5", 0.5),
+    ];
+    for (name, val) in mults {
+        x.set(params, name, Value::Float(val));
+    }
+
+    // PopulationMaster.MaxActorCost clamping: < 75 -> 0.75, 75..=100 -> raw, > 100 -> 1.0.
+    x.set(pop, "MaxActorCost", Value::Int(50));
+    let low = calculate_threat(&x.vm, params, None, None, 15.0, "test").unwrap();
+    assert!((low - 20.0).abs() < 1e-4, "50 clamps to 0.75 -> 15 / 0.75 = 20, got {low}");
+    x.set(pop, "MaxActorCost", Value::Int(80));
+    let mid = calculate_threat(&x.vm, params, None, None, 16.0, "test").unwrap();
+    assert!((mid - 20.0).abs() < 1e-4, "80 -> 0.80 -> 16 / 0.80 = 20, got {mid}");
+    x.set(pop, "MaxActorCost", Value::Int(150));
+    let hi = calculate_threat(&x.vm, params, None, None, 15.0, "test").unwrap();
+    assert!((hi - 15.0).abs() < 1e-4, "150 clamps to 1.0 -> 15 / 1.0 = 15, got {hi}");
+
+    // Level-difference multipliers across all 11 buckets (<= -5 .. >= +5).
+    x.set(pop, "MaxActorCost", Value::Int(100));
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let pri = x.make("WillowGame.WillowPlayerReplicationInfo");
+    x.set(pri, "ExpLevel", Value::Int(10));
+    x.set(player, "PlayerReplicationInfo", Value::Object(Some(pri)));
+    let enemy_mind = x.make("WillowGame.WillowMind");
+    let enemy_pawn = x.make("WillowGame.WillowAIPawn");
+    x.set(enemy_mind, "Pawn", Value::Object(Some(enemy_pawn)));
+
+    for (enemy_lvl, expected_mult) in [
+        (3, 0.5_f32),
+        (5, 0.5),
+        (6, 0.6),
+        (7, 0.7),
+        (8, 0.8),
+        (9, 0.9),
+        (10, 1.0),
+        (11, 1.25),
+        (12, 1.5),
+        (13, 1.75),
+        (14, 2.0),
+        (15, 2.5),
+        (20, 2.5),
+    ] {
+        x.set(enemy_pawn, "ExpLevel", Value::Int(enemy_lvl));
+        let got = calculate_threat(&x.vm, params, Some(player), Some(enemy_mind), 10.0, "test").unwrap();
+        assert!((got - 10.0 * expected_mult).abs() < 1e-4, "enemy_lvl={enemy_lvl}: got {got}");
+    }
+
+    // AddThreat rules:
+    let manager = x.make("WillowGame.CombatMusicManager");
+    x.set(manager, "CombatMusicParams", Value::Object(Some(params)));
+    x.set(manager, "bCombatMusicManagerEnabled", Value::Bool(true));
+    x.set(manager, "LastTimeMusicTimedOut", Value::Float(90.0));
+    x.set(manager, "MaxDurationOfThisMoratorium", Value::Float(10.0));
+
+    // Exact boundary elapsed == MaxDurationOfThisMoratorium (100 - 90 == 10): strict '>' blocks!
+    add_threat(&mut x.vm, manager, params, 20.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(0.0), "moratorium blocks at elapsed == max");
+    assert_eq!(x.get(manager, "TimeOfNewCombatAction"), Value::Float(0.0), "zero floor clears action time");
+    assert_eq!(x.get(manager, "UpdateThreatDelta"), Value::Float(0.0));
+
+    // Past moratorium (101 - 90 = 11 > 10): first positive threat sets TimeOfNewCombatAction & accumulates surge.
+    x.set(info, "TimeSeconds", Value::Float(101.0));
+    add_threat(&mut x.vm, manager, params, 20.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(20.0));
+    assert_eq!(x.get(manager, "TimeOfNewCombatAction"), Value::Float(101.0));
+    assert_eq!(x.get(manager, "UpdateThreatDelta"), Value::Float(20.0));
+
+    // Moratorium also blocks negative deltas when elapsed <= max.
+    x.set(manager, "LastTimeMusicTimedOut", Value::Float(95.0));
+    x.set(manager, "MaxDurationOfThisMoratorium", Value::Float(10.0));
+    add_threat(&mut x.vm, manager, params, -15.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(20.0), "moratorium blocks negative delta");
+
+    // bCombatMusicManagerEnabled = false blocks positive delta only; negative delta still applies!
+    x.set(manager, "LastTimeMusicTimedOut", Value::Float(0.0));
+    x.set(manager, "bCombatMusicManagerEnabled", Value::Bool(false));
+    add_threat(&mut x.vm, manager, params, 10.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(20.0), "disabled blocks positive delta");
+    add_threat(&mut x.vm, manager, params, -5.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(15.0), "disabled allows negative delta");
+    assert_eq!(x.get(manager, "UpdateThreatDelta"), Value::Float(20.0), "negative delta does not change surge");
+
+    // HighestThreatAllowed upper clamp (50.0) caps net increase in UpdateThreatDelta too.
+    x.set(manager, "bCombatMusicManagerEnabled", Value::Bool(true));
+    add_threat(&mut x.vm, manager, params, 100.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(50.0));
+    assert_eq!(x.get(manager, "UpdateThreatDelta"), Value::Float(55.0), "+35 net increase");
+
+    // RequiredThreatValueIfTargeted lower clamp when TargetedPlayerStates is non-empty.
+    x.set(manager, "TargetedPlayerStates", Value::array(vec![Value::Int(1)]));
+    add_threat(&mut x.vm, manager, params, -100.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(12.0), "clamped to RequiredThreatValueIfTargeted");
+    assert_eq!(x.get(manager, "TimeOfNewCombatAction"), Value::Float(101.0), "still positive, action time kept");
+
+    // Empty TargetedPlayerStates + negative past zero floors to 0 and clears TimeOfNewCombatAction.
+    x.set(manager, "TargetedPlayerStates", Value::array(vec![]));
+    add_threat(&mut x.vm, manager, params, -20.0, "test").unwrap();
+    assert_eq!(x.get(manager, "CurrentThreatValue"), Value::Float(0.0));
+    assert_eq!(x.get(manager, "TimeOfNewCombatAction"), Value::Float(0.0));
 }
 
 /// The globals, their definition and the params for the lazy creation; answers (game, params).
@@ -521,4 +713,86 @@ fn the_manager_inputs_preload_lets_the_creation_succeed() {
     assert_eq!(x.get(manager, "CombatMusicParams"), Value::Object(Some(cold)));
     // A second preload loads nothing.
     assert_eq!(preload_manager_inputs(&mut x.vm).unwrap(), 0);
+}
+
+/// Package-backed DamageType subclass with an uncached CDO: `PlayerDamagedByEnemy` lazily materializes its CDO
+/// (`GetDefaultObject(false)`) and respects `bCausedByWorld = true` without adding threat (section 2.4; UNVERIFIED).
+#[test]
+fn player_damaged_materializes_lazy_package_damage_type_cdo() {
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    let mut t = ScriptToy::with_imports(&["Class", "BoolProperty"]);
+    let object = t.class("Object", 0);
+    let dmg = t.class("DamageType", object);
+    t.prop("Bool", dmg, "bCausedByWorld", 0, 0);
+    // Subclass with Default__ToyFallDamage setting bCausedByWorld = true.
+    let sub_at = t.p.next_export();
+    let body = class_body(&mut t.p, &ClassBodySpec::new(dmg, object, sub_at + 1));
+    let mut exp = Export::new(0, "ToyFallDamage", body);
+    exp.super_ = dmg;
+    assert_eq!(t.p.add_export_with(exp), sub_at);
+    let mut def = ints(&[0]);
+    def.extend(t.p.bool_tag("bCausedByWorld", true));
+    def.extend_from_slice(&t.none);
+    t.p.add_export_with(Export::new(sub_at, "Default__ToyFallDamage", def));
+    let bytes = t.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-combat-music-cdo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", bytes.as_slice())],
+        ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let fall_cls = vm.find_class("Engine.ToyFallDamage").unwrap();
+    // Confirm CDO is NOT built yet.
+    assert!(built_default(&vm, fall_cls).is_none());
+
+    let obj_cls = vm.find_class("Engine.Object").unwrap();
+    let o = PropKind::Object { class: obj_cls };
+    let wi_props = vec![decl(&mut vm, "TimeSeconds", PropKind::Float)];
+    let wi_cls = vm.space.classes.define("Engine.WorldInfo", Some(obj_cls), wi_props).unwrap();
+    let params_props = vec![
+        decl(&mut vm, "EnemyDamagesPlayerWeight", PropKind::Float),
+        decl(&mut vm, "HighestThreatAllowed", PropKind::Float),
+        decl(&mut vm, "RequiredThreatValueIfTargeted", PropKind::Float),
+    ];
+    let params_cls = vm.space.classes.define("WillowGame.CombatMusicParameters", Some(obj_cls), params_props).unwrap();
+    let mgr_props = vec![
+        decl(&mut vm, "bCombatMusicManagerEnabled", PropKind::Bool),
+        decl(&mut vm, "CombatMusicParams", o.clone()),
+        decl(&mut vm, "CurrentThreatValue", PropKind::Float),
+        decl(&mut vm, "TimeOfNewCombatAction", PropKind::Float),
+        decl(&mut vm, "LastTimeMusicTimedOut", PropKind::Float),
+        decl(&mut vm, "MaxDurationOfThisMoratorium", PropKind::Float),
+        decl(&mut vm, "TargetedPlayerStates", PropKind::Array(Box::new(PropKind::Int))),
+        decl(&mut vm, "UpdateThreatDelta", PropKind::Float),
+    ];
+    let mgr_cls = vm.space.classes.define("WillowGame.CombatMusicManager", Some(obj_cls), mgr_props).unwrap();
+    let wi = vm.space.alloc(wi_cls, "WorldInfo_0", None, Origin::Runtime).unwrap();
+    let mut actors = ow_world::actors::Actors::new(obj_cls);
+    actors.place_world_info(wi).unwrap();
+    vm.add_service(actors).unwrap();
+    let params = vm.space.alloc(params_cls, "Params_0", None, Origin::Runtime).unwrap();
+    let p_w = vm.space.prop(params_cls, "EnemyDamagesPlayerWeight").unwrap();
+    vm.space.write(params, PropAddr::scalar(p_w), Value::Float(20.0)).unwrap();
+    let mgr = vm.space.alloc(mgr_cls, "Mgr_0", None, Origin::Runtime).unwrap();
+    let p_p = vm.space.prop(mgr_cls, "CombatMusicParams").unwrap();
+    let p_e = vm.space.prop(mgr_cls, "bCombatMusicManagerEnabled").unwrap();
+    vm.space.write(mgr, PropAddr::scalar(p_p), Value::Object(Some(params))).unwrap();
+    vm.space.write(mgr, PropAddr::scalar(p_e), Value::Bool(true)).unwrap();
+    let enemy = vm.space.alloc(obj_cls, "Enemy_0", None, Origin::Runtime).unwrap();
+
+    // Read-only damage_gates refuses an unbuilt package CDO; live PlayerDamagedByEnemy materializes it and gates!
+    assert_eq!(not_read(damage_gates(&vm, mgr, Some(enemy), Some(fall_cls)).unwrap_err()), DAMAGE_DEFAULT);
+    player_damaged_answer(&mut vm, mgr, Some(enemy), Some(fall_cls)).unwrap();
+    assert!(built_default(&vm, fall_cls).is_some(), "CDO lazily materialized");
+    let p_cur = vm.space.prop(mgr_cls, "CurrentThreatValue").unwrap();
+    assert_eq!(vm.space.read(mgr, PropAddr::scalar(p_cur)).unwrap(), &Value::Float(0.0), "world damage added no threat");
+    let _ = std::fs::remove_dir_all(&dir);
 }

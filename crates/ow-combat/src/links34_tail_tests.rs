@@ -18,6 +18,12 @@ use super::*;
 struct Fx {
     vm: Vm,
     play_through: StructId,
+    io_grade: StructId,
+    io_grade_mods: StructId,
+    veh_grade: StructId,
+    veh_grade_mods: StructId,
+    fixup_row: StructId,
+    ach_row: StructId,
 }
 
 fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
@@ -30,7 +36,10 @@ fn fx() -> Fx {
     let o = PropKind::Object { class: object };
     let props = vec![decl(&mut vm, "GRI", o.clone()), decl(&mut vm, "WorldInfo", o.clone())];
     let actor = vm.space.classes.define("Engine.Actor", Some(object), props).unwrap();
-    vm.space.classes.define("Engine.WorldInfo", Some(actor), vec![]).unwrap();
+    let wi_props = vec![decl(&mut vm, "TimeSeconds", PropKind::Float), decl(&mut vm, "Game", o.clone())];
+    vm.space.classes.define("Engine.WorldInfo", Some(actor), wi_props).unwrap();
+    let gi_props = vec![decl(&mut vm, "GlobalSkillManager", o.clone())];
+    vm.space.classes.define("WillowGame.WillowGameInfo", Some(actor), gi_props).unwrap();
     let props = vec![decl(&mut vm, "CurrentPlaythrough", PropKind::Int)];
     vm.space.classes.define("WillowGame.WillowGameReplicationInfo", Some(actor), props).unwrap();
     vm.space.classes.define("Engine.GameReplicationInfo", Some(actor), vec![]).unwrap();
@@ -43,32 +52,103 @@ fn fx() -> Fx {
     vm.space.classes.define("Engine.DamagePipeline", Some(object), props).unwrap();
     let props = vec![decl(&mut vm, "BarrelSourceTime", PropKind::Int)];
     vm.space.classes.define("Test.BadPipeline", Some(object), props).unwrap();
-    // The balance classes.
+    // The balance classes (all 8 subclasses plus one invented unknown class).
     let props = vec![decl(&mut vm, "DisplayName", PropKind::Str)];
     let play_through = vm.space.classes.define_struct("WillowGame.AIPawnBalanceDefinition.PlayThroughData", None, props).unwrap();
     let base = vm.space.classes.define("Engine.BaseBalanceDefinition", Some(object), vec![]).unwrap();
-    let props = vec![decl(&mut vm, "PlayThroughs", PropKind::Array(Box::new(PropKind::Struct(play_through))))];
+    let byte = PropKind::Byte { enum_: None };
+    let props = vec![
+        decl(&mut vm, "PlayThroughs", PropKind::Array(Box::new(PropKind::Struct(play_through)))),
+        decl(&mut vm, "FixupAIPawnNameIndex", PropKind::Int),
+        decl(&mut vm, "HasLookedUpFixupIndex", byte.clone()),
+    ];
     vm.space.classes.define("WillowGame.AIPawnBalanceDefinition", Some(base), props).unwrap();
+    let p = vec![decl(&mut vm, "DisplayName", PropKind::Str)];
+    let io_grade_mods = vm.space.classes.define_struct("WillowGame.InteractiveObjectGradeModifierData", None, p).unwrap();
+    let p = vec![decl(&mut vm, "GradeModifiers", PropKind::Struct(io_grade_mods))];
+    let io_grade = vm.space.classes.define_struct("WillowGame.InteractiveObjectGameStageGradeWeightData", None, p).unwrap();
+    let p = vec![
+        decl(&mut vm, "Grades", PropKind::Array(Box::new(PropKind::Struct(io_grade)))),
+        decl(&mut vm, "DefaultDisplayName", PropKind::Str),
+    ];
+    vm.space.classes.define("WillowGame.InteractiveObjectBalanceDefinition", Some(base), p).unwrap();
+    let p = vec![decl(&mut vm, "DisplayName", PropKind::Str)];
+    let veh_grade_mods = vm.space.classes.define_struct("WillowGame.VehicleGradeModifierData", None, p).unwrap();
+    let p = vec![decl(&mut vm, "GradeModifiers", PropKind::Struct(veh_grade_mods))];
+    let veh_grade = vm.space.classes.define_struct("WillowGame.VehicleGameStageGradeWeightData", None, p).unwrap();
+    let p = vec![decl(&mut vm, "Grades", PropKind::Array(Box::new(PropKind::Struct(veh_grade))))];
+    vm.space.classes.define("WillowGame.VehicleBalanceDefinition", Some(base), p).unwrap();
+    let inv_bal = vm.space.classes.define("WillowGame.InventoryBalanceDefinition", Some(base), vec![]).unwrap();
+    let weap_bal = vm.space.classes.define("WillowGame.WeaponBalanceDefinition", Some(inv_bal), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.MissionWeaponBalanceDefinition", Some(weap_bal), vec![]).unwrap();
+    let item_bal = vm.space.classes.define("WillowGame.ItemBalanceDefinition", Some(inv_bal), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.ClassModBalanceDefinition", Some(item_bal), vec![]).unwrap();
     vm.space.classes.define("Test.OtherBalance", Some(base), vec![]).unwrap();
-    // The controller, the pawn, the globals and the dialog.
+    // UVHM fixup tables.
+    let p = vec![
+        decl(&mut vm, "AIPawnBalanceDefinitionFullObjectName", PropKind::Str),
+        decl(&mut vm, "DisplayName", PropKind::Str),
+    ];
+    let fixup_row = vm.space.classes.define_struct("WillowGame.AIPawnPlaythroughThreeData", None, p).unwrap();
+    let p = vec![decl(&mut vm, "PlayThroughThree", PropKind::Array(Box::new(PropKind::Struct(fixup_row))))];
+    vm.space.classes.define("WillowGame.DownloadableFixupAIPawnNamesDefinition", Some(object), p).unwrap();
+    let p = vec![decl(&mut vm, "NewAIPawnNamesForThisPlayThrough", o.clone())];
+    vm.space.classes.define("WillowGame.BalanceModifierDefinition", Some(object), p).unwrap();
+    // PlayerStats, SkillManager, PlayerClass, SkillTree, and Controller.
+    let p = vec![decl(&mut vm, "Type", byte.clone()), decl(&mut vm, "Value1", PropKind::Int)];
+    let settings_data = vm.space.classes.define_struct("Engine.Settings.SettingsData", None, p).unwrap();
+    let p = vec![decl(&mut vm, "Id", PropKind::Name), decl(&mut vm, "Data", PropKind::Struct(settings_data))];
+    let stat_prop = vm.space.classes.define_struct("WillowGame.WillowStatProperty", None, p).unwrap();
+    let p = vec![decl(&mut vm, "StatProperties", PropKind::Array(Box::new(PropKind::Struct(stat_prop))))];
+    vm.space.classes.define("WillowGame.WillowBaseStats", Some(object), p).unwrap();
+    let p = vec![
+        decl(&mut vm, "Definition", o.clone()),
+        decl(&mut vm, "SkillInstigator", o.clone()),
+        decl(&mut vm, "SkillState", byte.clone()),
+    ];
+    vm.space.classes.define("WillowGame.Skill", Some(object), p).unwrap();
+    let p = vec![decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o.clone())))];
+    vm.space.classes.define("WillowGame.SkillEffectManager", Some(object), p).unwrap();
+    let p = vec![decl(&mut vm, "ActionSkill", o.clone())];
+    vm.space.classes.define("WillowGame.PlayerSkillTree", Some(object), p).unwrap();
+    let p = vec![decl(&mut vm, "CharacterName", PropKind::Str)];
+    vm.space.classes.define("WillowGame.PlayerNameIdentifierDefinition", Some(object), p).unwrap();
+    let p = vec![decl(&mut vm, "CharacterNameId", o.clone())];
+    vm.space.classes.define("WillowGame.PlayerClassDefinition", Some(object), p).unwrap();
+    let p = vec![decl(&mut vm, "VictimName", PropKind::Str), decl(&mut vm, "VictimKillTime", PropKind::Float)];
+    let speed_kill = vm.space.classes.define_struct("WillowGame.WillowPlayerController.SpeedKillData", None, p).unwrap();
     let props = vec![
         decl(&mut vm, "PlayerStats", o.clone()),
         decl(&mut vm, "PlayerClass", o.clone()),
         decl(&mut vm, "PlayerSkillTree", o.clone()),
-        decl(&mut vm, "RecentKillHistory", PropKind::Array(Box::new(PropKind::Int))),
+        decl(&mut vm, "RecentKillHistory", PropKind::Array(Box::new(PropKind::Struct(speed_kill)))),
         decl(&mut vm, "CurrKillingSpree", PropKind::Int),
     ];
     vm.space.classes.define("WillowGame.WillowPlayerController", Some(actor), props).unwrap();
     let props = vec![decl(&mut vm, "MyActionSkill", o.clone())];
     vm.space.classes.define("WillowGame.WillowPawn", Some(actor), props).unwrap();
     vm.space.classes.define("WillowGame.WillowDialogGlobalsDefinition", Some(object), vec![]).unwrap();
-    let props = vec![decl(&mut vm, "Dialog", o.clone())];
+    let p = vec![
+        decl(&mut vm, "UnlockType", byte.clone()),
+        decl(&mut vm, "Achievement", byte),
+        decl(&mut vm, "StringData", PropKind::Str),
+        decl(&mut vm, "IntData", PropKind::Int),
+    ];
+    let ach_row = vm.space.classes.define_struct("WillowGame.AchievementUnlockData", None, p).unwrap();
+    let props = vec![
+        decl(&mut vm, "Dialog", o.clone()),
+        decl(&mut vm, "MaxTimeBetweenSpreeKills", PropKind::Float),
+        decl(&mut vm, "AchievementData", PropKind::Array(Box::new(PropKind::Struct(ach_row)))),
+    ];
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), props).unwrap();
     let props = vec![decl(&mut vm, "Dialog", PropKind::Int)];
     vm.space.classes.define("Test.BadDefinition", Some(object), props).unwrap();
-    let props = vec![decl(&mut vm, "TheGlobalsDefinition", o)];
+    let props = vec![
+        decl(&mut vm, "TheGlobalsDefinition", o.clone()),
+        decl(&mut vm, "PlayThroughBasedBalanceModifiers", PropKind::Array(Box::new(o))),
+    ];
     vm.space.classes.define("WillowGame.WillowGlobals", Some(object), props).unwrap();
-    Fx { vm, play_through }
+    Fx { vm, play_through, io_grade, io_grade_mods, veh_grade, veh_grade_mods, fixup_row, ach_row }
 }
 
 impl Fx {
@@ -87,6 +167,11 @@ impl Fx {
         let class = self.vm.space.heap.get(o).unwrap().class;
         let p = self.vm.space.prop(class, name).unwrap();
         self.vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    }
+    fn get(&self, o: ObjRef, name: &str) -> Value {
+        let class = self.vm.space.heap.get(o).unwrap().class;
+        let p = self.vm.space.prop(class, name).unwrap();
+        self.vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
     }
     /// A world: a world info whose GRI is a Willow replication info at `playthrough` (None: no replication info), and
     /// a globals object (`globals` false: none). Answers the globals object.
@@ -167,18 +252,112 @@ fn get_display_name_at_grade_by_its_own_playthrough_source() {
     x.world(Some(0), false);
     let b = x.balance(&["Normal"]);
     assert_eq!(display_name(&mut x.vm, b).unwrap(), "");
-    // Playthrough 2: the fixup's NotRead, nothing written.
+    // Playthrough 2 without a fixup definition falls through to PlayThroughs[clamped].DisplayName cleanly.
     let mut x = fx();
     x.world(Some(2), true);
     let b = x.balance(&["Normal", "True", "Ultimate"]);
     let before = x.marks();
-    assert_eq!(not_read(display_name(&mut x.vm, b)), NAME_FIXUP);
-    assert_eq!(x.marks(), before);
-    // The base class: an empty string; another balance class: NotRead.
-    let base = x.make("Engine.BaseBalanceDefinition");
-    assert_eq!(display_name(&mut x.vm, base).unwrap(), "");
+    assert_eq!(display_name(&mut x.vm, b).unwrap(), "Ultimate");
+    assert_eq!(x.marks(), before, "no fixup table present -> zero writes");
+    // The base class and all 5 inventory subclasses: pure-virtual log + ""; unknown class outside the 8: NotRead.
+    for cls in [
+        "Engine.BaseBalanceDefinition",
+        "WillowGame.InventoryBalanceDefinition",
+        "WillowGame.WeaponBalanceDefinition",
+        "WillowGame.MissionWeaponBalanceDefinition",
+        "WillowGame.ItemBalanceDefinition",
+        "WillowGame.ClassModBalanceDefinition",
+    ] {
+        let log_before = x.vm.log.len();
+        let obj = x.make(cls);
+        assert_eq!(display_name(&mut x.vm, obj).unwrap(), "", "{cls}");
+        assert_eq!(x.vm.log.len(), log_before + 1, "{cls}: pure-virtual log");
+    }
     let other = x.make("Test.OtherBalance");
     assert!(not_read(display_name(&mut x.vm, other)).starts_with(OTHER_BALANCE));
+}
+
+/// InteractiveObjectBalanceDefinition & VehicleBalanceDefinition grade display names, plus UVHM PT >= 2
+/// AIPawnBalanceDefinition fixup table matching, caching, and fallback (sections 3.1-3.2; UNVERIFIED).
+#[test]
+fn get_display_name_at_grade_subclasses_and_uvhm_fixup() {
+    let mut x = fx();
+    let globals = x.world(Some(2), true).unwrap();
+
+    // InteractiveObjectBalanceDefinition: non-empty grade wins, empty or OOB falls back to DefaultDisplayName.
+    let io = x.make("WillowGame.InteractiveObjectBalanceDefinition");
+    x.set(io, "DefaultDisplayName", Value::Str("DefaultChest".into()));
+    let io_grades = vec![
+        Value::structure(x.io_grade, vec![Value::structure(x.io_grade_mods, vec![Value::Str("RedChest".into())])]),
+        Value::structure(x.io_grade, vec![Value::structure(x.io_grade_mods, vec![Value::Str("".into())])]),
+    ];
+    x.set(io, "Grades", Value::array(io_grades));
+    assert_eq!(display_name_at_grade(&mut x.vm, io, 0).unwrap(), "RedChest");
+    assert_eq!(display_name_at_grade(&mut x.vm, io, 1).unwrap(), "DefaultChest", "empty grade falls back");
+    assert_eq!(display_name_at_grade(&mut x.vm, io, -1).unwrap(), "DefaultChest", "negative OOB falls back");
+    assert_eq!(display_name_at_grade(&mut x.vm, io, 5).unwrap(), "DefaultChest", "high OOB falls back");
+
+    // VehicleBalanceDefinition: in-bounds grade name, else "".
+    let veh = x.make("WillowGame.VehicleBalanceDefinition");
+    let veh_grades = vec![Value::structure(
+        x.veh_grade,
+        vec![Value::structure(x.veh_grade_mods, vec![Value::Str("Runner".into())])],
+    )];
+    x.set(veh, "Grades", Value::array(veh_grades));
+    assert_eq!(display_name_at_grade(&mut x.vm, veh, 0).unwrap(), "Runner");
+    assert_eq!(display_name_at_grade(&mut x.vm, veh, 1).unwrap(), "");
+    assert_eq!(display_name_at_grade(&mut x.vm, veh, -1).unwrap(), "");
+
+    // AIPawnBalanceDefinition UVHM fixup table (PT >= 2): give each balance a Core.Package outer so PathName works.
+    let fixup = x.make("WillowGame.DownloadableFixupAIPawnNamesDefinition");
+    let obj_cls = x.class("Core.Object");
+    let pkg_cls = x.vm.space.classes.define("Core.Package", Some(obj_cls), vec![]).unwrap();
+    let pkg = x.vm.space.alloc(pkg_cls, "GD_ToyEnemies", None, Origin::Runtime).unwrap();
+    let c_ai = x.class("WillowGame.AIPawnBalanceDefinition");
+    let matched_bal = x.vm.space.alloc(c_ai, "ToyEnemy_Matched", Some(pkg), Origin::Runtime).unwrap();
+    let empty_bal = x.vm.space.alloc(c_ai, "ToyEnemy_EmptyFixup", Some(pkg), Origin::Runtime).unwrap();
+    let missing_bal = x.vm.space.alloc(c_ai, "ToyEnemy_Missing", Some(pkg), Origin::Runtime).unwrap();
+    for b in [matched_bal, empty_bal, missing_bal] {
+        let entries = ["Normal", "True", "Ultimate"]
+            .iter()
+            .map(|n| Value::structure(x.play_through, vec![Value::Str((*n).into())]))
+            .collect();
+        x.set(b, "PlayThroughs", Value::array(entries));
+    }
+    let rows = vec![
+        Value::structure(
+            x.fixup_row,
+            vec![Value::Str("gd_toyenemies.toyenemy_matched".into()), Value::Str("UVHM Fixed Name".into())],
+        ),
+        Value::structure(x.fixup_row, vec![Value::Str("GD_ToyEnemies.ToyEnemy_EmptyFixup".into()), Value::Str("".into())]),
+    ];
+    x.set(fixup, "PlayThroughThree", Value::array(rows));
+    let mod2 = x.make("WillowGame.BalanceModifierDefinition");
+    x.set(mod2, "NewAIPawnNamesForThisPlayThrough", Value::Object(Some(fixup)));
+    x.set(
+        globals,
+        "PlayThroughBasedBalanceModifiers",
+        Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(Some(mod2))]),
+    );
+
+    // Case-insensitive PathName match caches index 0 and HasLookedUpFixupIndex = 1.
+    assert_eq!(display_name(&mut x.vm, matched_bal).unwrap(), "UVHM Fixed Name");
+    assert_eq!(x.get(matched_bal, "FixupAIPawnNameIndex"), Value::Int(0));
+    assert_eq!(x.get(matched_bal, "HasLookedUpFixupIndex"), Value::Byte(1));
+    // Second call uses cached index with zero writes.
+    let before = x.marks();
+    assert_eq!(display_name(&mut x.vm, matched_bal).unwrap(), "UVHM Fixed Name");
+    assert_eq!(x.marks(), before, "cached lookup writes nothing");
+
+    // Empty fixup DisplayName caches index 1 and falls back to PlayThroughs[2].DisplayName.
+    assert_eq!(display_name(&mut x.vm, empty_bal).unwrap(), "Ultimate");
+    assert_eq!(x.get(empty_bal, "FixupAIPawnNameIndex"), Value::Int(1));
+    assert_eq!(x.get(empty_bal, "HasLookedUpFixupIndex"), Value::Byte(1));
+
+    // No match caches -1 and falls back to PlayThroughs[2].DisplayName.
+    assert_eq!(display_name(&mut x.vm, missing_bal).unwrap(), "Ultimate");
+    assert_eq!(x.get(missing_bal, "FixupAIPawnNameIndex"), Value::Int(-1));
+    assert_eq!(x.get(missing_bal, "HasLookedUpFixupIndex"), Value::Byte(1));
 }
 
 // Test 3, with review r1 of #822, item 7: `PlayerStats` None is nothing before the globals are looked at.
@@ -191,27 +370,159 @@ fn notify_killed_enemy_s_gates() {
     x.set(controller, "WorldInfo", Value::Object(Some(info)));
     // PlayerStats None: nothing, even with the globals cold (no definition yet, then a lazy one).
     let before = x.marks();
-    notify_killed_enemy(&x.vm, controller).unwrap();
+    notify_killed_enemy(&mut x.vm, controller).unwrap();
     let lazy = x.lazy("WillowGame.GlobalsDefinition");
     x.set(globals, "TheGlobalsDefinition", Value::Object(Some(lazy)));
-    notify_killed_enemy(&x.vm, controller).unwrap();
+    notify_killed_enemy(&mut x.vm, controller).unwrap();
     // PlayerStats set with cold globals: the definition's NotRead, nothing drawn or loaded.
     let stats = x.make("Core.Object");
     x.set(controller, "PlayerStats", Value::Object(Some(stats)));
-    assert!(not_read(notify_killed_enemy(&x.vm, controller)).contains("WillowGame.GlobalsDefinition"));
+    assert!(not_read(notify_killed_enemy(&mut x.vm, controller)).contains("WillowGame.GlobalsDefinition"));
     x.set(globals, "TheGlobalsDefinition", Value::Object(None));
-    assert_eq!(not_read(notify_killed_enemy(&x.vm, controller)), DEFINITION_COLD, "its first load");
+    assert_eq!(not_read(notify_killed_enemy(&mut x.vm, controller)), DEFINITION_COLD, "its first load");
     assert_eq!((x.marks().1, x.marks().2), (before.1, before.2), "nothing drawn or loaded");
-    // A built definition: the bookkeeping's NotRead, nothing written.
+    // A built definition with a bare Core.Object PlayerStats (no StatProperties): explicit NotPorted storage boundary.
     let definition = x.make("WillowGame.GlobalsDefinition");
     x.set(globals, "TheGlobalsDefinition", Value::Object(Some(definition)));
     let before_set = x.marks();
-    assert_eq!(not_read(notify_killed_enemy(&x.vm, controller)), KILL_BOOKKEEPING);
-    assert_eq!(x.marks(), before_set);
+    match notify_killed_enemy(&mut x.vm, controller).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.what, PLAYER_STATS_STORAGE);
+        }
+        other => panic!("expected NotPorted for unmodelled PlayerStats storage, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before_set, "write-free refusal");
     // No WorldInfo: nothing, before the definition is read.
     x.set(controller, "WorldInfo", Value::Object(None));
     x.set(globals, "TheGlobalsDefinition", Value::Object(None));
-    notify_killed_enemy(&x.vm, controller).unwrap();
+    notify_killed_enemy(&mut x.vm, controller).unwrap();
+}
+
+/// Full `NotifyKilledEnemy` Stages 1-3: action-skill kill stat + `AUT_ActionSkillKill`, `RecentKillHistory` prepend
+/// and 25-entry cap, `CurrKillingSpree` + `STAT_PLAYER_KILLS_HIGHEST_SPREE` high-water mark, `AUT_SpeedyKills` timed
+/// multi-kill parsing/matching, and Approved Hub Ruling R2 (`HeadlessPresentation`).
+#[test]
+fn notify_killed_enemy_stages_one_two_and_three() {
+    let mut x = fx();
+    let globals = x.world(Some(0), true).unwrap();
+    let info = x.make("Engine.WorldInfo");
+    let game = x.make("WillowGame.WillowGameInfo");
+    let skill_mgr = x.make("WillowGame.SkillEffectManager");
+    x.set(game, "GlobalSkillManager", Value::Object(Some(skill_mgr)));
+    x.set(info, "Game", Value::Object(Some(game)));
+    x.set(info, "TimeSeconds", Value::Float(10.0));
+
+    let definition = x.make("WillowGame.GlobalsDefinition");
+    x.set(definition, "MaxTimeBetweenSpreeKills", Value::Float(5.0));
+    let ach_entries = vec![
+        // Stage 1: AUT_ActionSkillKill (7), Maya, threshold 2 -> achievement 11.
+        Value::structure(
+            x.ach_row,
+            vec![Value::Byte(AUT_ACTION_SKILL_KILL), Value::Byte(11), Value::Str("Maya".into()), Value::Int(2)],
+        ),
+        // Stage 3: AUT_SpeedyKills (10), "3-Skag" within 10s -> achievement 22.
+        Value::structure(
+            x.ach_row,
+            vec![Value::Byte(AUT_SPEEDY_KILLS), Value::Byte(22), Value::Str("3-Skag".into()), Value::Int(10)],
+        ),
+        // Malformed StringData (missing '-' and '-' at index 0) must be skipped cleanly.
+        Value::structure(
+            x.ach_row,
+            vec![Value::Byte(AUT_SPEEDY_KILLS), Value::Byte(33), Value::Str("NoDash".into()), Value::Int(10)],
+        ),
+        Value::structure(
+            x.ach_row,
+            vec![Value::Byte(AUT_SPEEDY_KILLS), Value::Byte(34), Value::Str("-Skag".into()), Value::Int(10)],
+        ),
+    ];
+    x.set(definition, "AchievementData", Value::array(ach_entries));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(definition)));
+
+    let controller = x.make("WillowGame.WillowPlayerController");
+    let stats = x.make("WillowGame.WillowBaseStats");
+    let tree = x.make("WillowGame.PlayerSkillTree");
+    let action_def = x.make("Core.Object");
+    x.set(tree, "ActionSkill", Value::Object(Some(action_def)));
+    let p_cls = x.make("WillowGame.PlayerClassDefinition");
+    let name_id = x.make("WillowGame.PlayerNameIdentifierDefinition");
+    x.set(name_id, "CharacterName", Value::Str("MAYA".into()));
+    x.set(p_cls, "CharacterNameId", Value::Object(Some(name_id)));
+
+    x.set(controller, "WorldInfo", Value::Object(Some(info)));
+    x.set(controller, "PlayerStats", Value::Object(Some(stats)));
+    x.set(controller, "PlayerClass", Value::Object(Some(p_cls)));
+    x.set(controller, "PlayerSkillTree", Value::Object(Some(tree)));
+
+    // Active action skill owned by controller.
+    let active_skill = x.make("WillowGame.Skill");
+    x.set(active_skill, "Definition", Value::Object(Some(action_def)));
+    x.set(active_skill, "SkillInstigator", Value::Object(Some(controller)));
+    x.set(active_skill, "SkillState", Value::Byte(1));
+    x.set(skill_mgr, "ActiveSkills", Value::array(vec![Value::Object(Some(active_skill))]));
+
+    let read_stat = |x: &Fx, name: &str| -> i32 {
+        read_stat_storage_schema(&x.vm, stats, "test").unwrap().get_int(&x.vm, name, "test").unwrap()
+    };
+
+    // Kill 1 (t=10.0): action skill active -> STAT_ACTION_SKILL_KILLS = 1 (below threshold 2), spree = 1, best = 1.
+    notify_killed_enemy_named(&mut x.vm, controller, "Skag").unwrap();
+    assert_eq!(read_stat(&x, STAT_ACTION_SKILL_KILLS), 1);
+    assert_eq!(read_stat(&x, STAT_HIGHEST_SPREE), 1);
+    assert_eq!(x.get(controller, "CurrKillingSpree"), Value::Int(1));
+
+    // Kill 2 (t=14.0, gap 4.0 < 5.0): triggers AUT_ActionSkillKill (total 2 >= 2), WITHOUT HeadlessPresentation ->
+    // refuses with NotPorted BEFORE any write (zero partial writes!).
+    x.set(info, "TimeSeconds", Value::Float(14.0));
+    let before = x.marks();
+    match notify_killed_enemy_named(&mut x.vm, controller, "skag").unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.what, ACHIEVEMENT_UNLOCK_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted without HeadlessPresentation, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "achievement refusal wrote nothing");
+
+    // Enable HeadlessPresentation (Approved Hub Ruling R2) and retry Kill 2: commits stats, spree=2, logs ach 11.
+    crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
+    let logged = x.vm.log.len();
+    notify_killed_enemy_named(&mut x.vm, controller, "skag").unwrap();
+    assert_eq!(read_stat(&x, STAT_ACTION_SKILL_KILLS), 2);
+    assert_eq!(read_stat(&x, STAT_HIGHEST_SPREE), 2);
+    assert_eq!(x.get(controller, "CurrKillingSpree"), Value::Int(2));
+    assert_eq!(&x.vm.log[logged..], [achievement_headless_line(11)]);
+
+    // Kill 3 (t=19.0, gap == 5.0 >= MaxTimeBetweenSpreeKills): spree resets to 1 (best stays 2), action skill
+    // deactivated so STAT_ACTION_SKILL_KILLS stays 2, but 3 Skags within [9.0, 19.0] unlocks AUT_SpeedyKills (22)!
+    x.set(active_skill, "SkillState", Value::Byte(0));
+    x.set(info, "TimeSeconds", Value::Float(19.0));
+    let logged = x.vm.log.len();
+    notify_killed_enemy_named(&mut x.vm, controller, "SKAG").unwrap();
+    assert_eq!(read_stat(&x, STAT_ACTION_SKILL_KILLS), 2, "inactive action skill did not increment stat");
+    assert_eq!(read_stat(&x, STAT_HIGHEST_SPREE), 2, "reset spree did not lower high-water mark");
+    assert_eq!(x.get(controller, "CurrKillingSpree"), Value::Int(1), "elapsed == MaxTimeBetweenSpreeKills resets spree");
+    assert_eq!(&x.vm.log[logged..], [achievement_headless_line(22)], "AUT_SpeedyKills matched 3 Skags within 10s");
+
+    // RecentKillHistory prepends newest at index 0 and caps at 25 entries.
+    for i in 0..30 {
+        x.set(info, "TimeSeconds", Value::Float(100.0 + i as f32));
+        notify_killed_enemy_named(&mut x.vm, controller, &format!("Bandit_{i}")).unwrap();
+    }
+    let Value::Array(hist) = x.get(controller, "RecentKillHistory") else {
+        panic!("expected array");
+    };
+    assert_eq!(hist.len(), RECENT_KILL_HISTORY_CAP, "capped at 25");
+    assert_eq!(
+        struct_member(&x.vm, &hist[0], "VictimName", "test").unwrap().1,
+        Value::Str("Bandit_29".into()),
+        "newest kill at index 0"
+    );
+    assert_eq!(
+        struct_member(&x.vm, &hist[24], "VictimName", "test").unwrap().1,
+        Value::Str("Bandit_5".into()),
+        "oldest kept kill at index 24"
+    );
 }
 
 // Test 4.
