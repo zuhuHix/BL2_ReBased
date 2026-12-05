@@ -260,7 +260,8 @@ fn modifiers(vm: &Vm, stack: &Value, what: &str) -> Result<Vec<Modifier>, VmErro
             other => return Err(bad(what, format!("a modifier Type is a {}", other.kind_name()))),
         };
         let value = match required(vm, m, "Value", what)? {
-            Value::Float(x) => x,
+            Value::Float(x) if x.is_finite() => x,
+            Value::Float(x) => return Err(bad(what, format!("a modifier Value is not finite ({x})"))),
             other => return Err(bad(what, format!("a modifier Value is a {}", other.kind_name()))),
         };
         if let Some(kind) = ModifierType::from_raw(raw) {
@@ -293,7 +294,11 @@ pub fn combine_normalized_damage(base: f32, mods: &[Modifier]) -> f32 {
         }
     }
     let pre = f64::from(pre_add) + f64::from(base);
-    let scale = (f64::from(pos_scale) + 1.0_f64) / (1.0_f64 - f64::from(neg_scale));
+    let denom = 1.0_f64 - f64::from(neg_scale);
+    if denom == 0.0 || !denom.is_finite() {
+        return f32::NAN;
+    }
+    let scale = (f64::from(pos_scale) + 1.0_f64) / denom;
     (pre * scale + f64::from(post_add)) as f32
 }
 
@@ -354,7 +359,13 @@ fn recompute_normalized_damage(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmErro
         let Some(base) = init_value(vm, definition, n.definition, weapon)? else {
             return Err(bad(what, format!("the weapon type definition declares no {}", n.definition)));
         };
+        if !base.is_finite() {
+            return Err(bad(what, format!("{} base value is not finite ({base})", n.definition)));
+        }
         let value = combine_normalized_damage(base, &mods);
+        if !value.is_finite() {
+            return Err(bad(what, format!("{} combined value is not finite ({value})", n.out_value)));
+        }
         writes.push((at[0], stack));
         writes.push((at[1], Value::Float(base)));
         writes.push((at[2], Value::Float(value)));

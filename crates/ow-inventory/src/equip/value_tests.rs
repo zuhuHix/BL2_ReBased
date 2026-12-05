@@ -743,3 +743,36 @@ fn a_bare_none_type_definition_is_a_script_error() {
     assert!(matches!(e, VmError::Script { .. }), "{e}");
     assert!(e.to_string().contains("without a WeaponTypeDefinition"), "{e}");
 }
+
+/// Wave 3 Class E hardening (#869): non-finite modifier values, non-finite base values, and overflowing combined
+/// normalized damage values refuse write-free with `VmError::Script`.
+#[test]
+fn non_finite_normalized_damage_inputs_and_overflow_refuse_write_free() {
+    // 1. Non-finite modifier value refuses write-free.
+    let mut t = Toy::new(ParityMode::Off);
+    let definition = t.definition("Test.Definition", 0.0, 1.0, 0.0, 0);
+    let instant = t.init(10.0);
+    t.set(definition, "NormalizedInstantHitDamage", instant);
+    let melee = t.init(5.0);
+    t.set(definition, "NormalizedMeleeDamage", melee);
+    let w = t.weapon(Some(definition), &[]);
+    let bad_mod = t.modifier("BadMod", 0, f32::NAN);
+    t.set(w, "InstantHitDamageModifierStack", Value::array(vec![bad_mod]));
+    t.set(w, "MeleeDamageModifierStack", Value::array(vec![]));
+    let before = t.vm.space.heap.committed_writes();
+    let e = t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap_err();
+    assert!(matches!(e, VmError::Script { .. }), "{e}");
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on NaN modifier");
+
+    // 2. Finite inputs whose combined `(pre * scale + post_add) as f32` overflows to Inf refuse write-free.
+    let big_mod = t.modifier("BigScale", 0, 10.0);
+    t.set(w, "InstantHitDamageModifierStack", Value::array(vec![big_mod]));
+    let huge = t.init(f32::MAX);
+    t.set(definition, "NormalizedInstantHitDamage", huge);
+    let before = t.vm.space.heap.committed_writes();
+    let e = t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap_err();
+    assert!(matches!(e, VmError::Script { .. }), "{e}");
+    assert!(e.to_string().contains("not finite"), "{e}");
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on combined overflow");
+    assert_eq!(t.get(w, "NormalizedInstantHitDamage"), Value::Float(0.0));
+}
