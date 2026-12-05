@@ -1237,7 +1237,10 @@ fn class_label(vm: &Vm, class: ClassId) -> String {
 /// Whether `class` or a loaded super class has the path `path` (case-insensitive). Loads nothing.
 fn class_named(vm: &Vm, class: ClassId, path: &str) -> bool {
     let mut cursor = Some(class);
-    while let Some(c) = cursor {
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            break;
+        };
         let Some(layout) = vm.space.classes.get_layout(c) else {
             return false;
         };
@@ -1252,7 +1255,10 @@ fn class_named(vm: &Vm, class: ClassId, path: &str) -> bool {
 /// Whether `class` or a loaded ancestor is `DistributionFloat` or `DistributionVector` (§5.2 item 3).
 fn is_distribution_class(vm: &Vm, class: ClassId) -> bool {
     let mut cursor = Some(class);
-    while let Some(c) = cursor {
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            break;
+        };
         let Some(layout) = vm.space.classes.get_layout(c) else {
             return false;
         };
@@ -1415,7 +1421,13 @@ fn preflight_component_value(
                 && is_owned_by(vm, obj, source_root)?
             {
                 *needs_instancing = true;
-                preflight_owned_subobject(vm, obj, source_root, visited, depth)?;
+                if is_unready_object(vm, obj)? {
+                    return Err(NotYet::not_ported(NEW_TEMPLATE_NOT_LOADED, RECORD_EVAL_GAPS).into());
+                }
+                let obj_class = vm.space.heap.get(obj)?.class;
+                if !is_distribution_class(vm, obj_class) {
+                    preflight_owned_subobject(vm, obj, source_root, visited, depth)?;
+                }
             }
         }
         PropKind::Array(inner) => {
@@ -1443,7 +1455,7 @@ fn preflight_component_value(
     Ok(())
 }
 
-/// Write-free preflight for one owned subobject `src` to be instanced (or stripped if distribution).
+/// Write-free preflight for one owned subobject `src` to be instanced (mirrors `instance_owned_subobject` 1:1).
 fn preflight_owned_subobject(
     vm: &Vm,
     src: ObjRef,
@@ -1451,6 +1463,9 @@ fn preflight_owned_subobject(
     visited: &mut FixedHashSet<ObjRef>,
     depth: usize,
 ) -> Result<(), VmError> {
+    if visited.contains(&src) {
+        return Ok(());
+    }
     if depth >= MAX_INSTANCING_DEPTH {
         return Err(NotYet::not_ported(NEW_COMPONENT_INSTANCING, RECORD_EVAL_GAPS).into());
     }
@@ -1461,12 +1476,7 @@ fn preflight_owned_subobject(
     if is_unready_object(vm, src)? {
         return Err(NotYet::not_ported(NEW_TEMPLATE_NOT_LOADED, RECORD_EVAL_GAPS).into());
     }
-    if is_distribution_class(vm, src_class) {
-        return Ok(());
-    }
-    if !visited.insert(src) {
-        return Ok(());
-    }
+    visited.insert(src);
     if let Some(parent_outer) = parent_outer
         && parent_outer != source_root
         && is_owned_by(vm, parent_outer, source_root)?
@@ -1480,14 +1490,14 @@ fn preflight_owned_subobject(
         return Err(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS).into());
     };
     check_per_object_config(vm, src_class, src_flags)?;
+    let sub_slots = match would_be_slots(vm, src_class, src, src_default) {
+        Ok(s) => s,
+        Err(VmError::Heap(HeapError::Layout(_))) => {
+            return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
+        }
+        Err(e) => return Err(e),
+    };
     if src_flags & CLASS_HAS_COMPONENTS != 0 {
-        let sub_slots = match would_be_slots(vm, src_class, src, src_default) {
-            Ok(s) => s,
-            Err(VmError::Heap(HeapError::Layout(_))) => {
-                return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
-            }
-            Err(e) => return Err(e),
-        };
         let mut nested = false;
         preflight_component_slots(vm, src_class, &sub_slots, source_root, visited, depth + 1, &mut nested)?;
     }
@@ -1497,7 +1507,10 @@ fn preflight_owned_subobject(
 /// Whether `declared`'s class chain reaches `Core.Component` (loads nothing; undefined layout -> `NotPorted`).
 fn is_component_field(vm: &Vm, declared: ClassId) -> Result<bool, NotYet> {
     let mut cursor = Some(declared);
-    while let Some(c) = cursor {
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            break;
+        };
         let Some(layout) = vm.space.classes.get_layout(c).filter(|l| l.is_defined()) else {
             return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS));
         };
@@ -1686,6 +1699,26 @@ fn instance_owned_subobject(
         let o = vm.space.heap.get(src)?;
         (o.class, o.outer)
     };
+    let src_default = built_default(vm, src_class)
+        .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS)))?;
+    let src_flags = class_flags(vm, src_class)
+        .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS)))?;
+    let mut sub_slots = match would_be_slots(vm, src_class, src, src_default) {
+        Ok(s) => s,
+        Err(VmError::Heap(HeapError::Layout(_))) => {
+            return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
+        }
+        Err(e) => return Err(e),
+    };
+    let dest = vm.instantiate(src_class, "")?;
+    {
+        let o = vm.space.heap.get_mut(dest)?;
+        o.archetype = Some(src);
+        vm.space.heap.note_write();
+    }
+    // Insert before resolving `src_outer` so if `parent` also references `src` in its own component slots,
+    // `graph.get(&src)` returns `dest` instead of allocating a duplicate instance.
+    graph.insert(src, dest);
     let mapped_outer = match src_outer {
         Some(parent) if graph.contains_key(&parent) => Some(graph[&parent]),
         Some(parent) => {
@@ -1697,19 +1730,11 @@ fn instance_owned_subobject(
         }
         None => None,
     };
-    let src_default = built_default(vm, src_class)
-        .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS)))?;
-    let src_flags = class_flags(vm, src_class)
-        .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS)))?;
-    let mut sub_slots = would_be_slots(vm, src_class, src, src_default)?;
-    let dest = vm.instantiate(src_class, "")?;
     {
         let o = vm.space.heap.get_mut(dest)?;
-        o.archetype = Some(src);
         o.outer = mapped_outer;
         vm.space.heap.note_write();
     }
-    graph.insert(src, dest);
     if src_flags & CLASS_HAS_COMPONENTS != 0 {
         rewrite_component_slots(vm, src_class, &mut sub_slots, source_root, graph, depth + 1)?;
     }

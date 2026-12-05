@@ -818,3 +818,59 @@ fn stale_handles_and_outer_cycle_refuse_write_free() {
         assert_eq!(r.marks(), before, "cyclic Outer chain refusal must be write-free");
     }
 }
+
+/// Regression (#951 cross-lane audit): when an owned subobject's `Outer` is itself an owned
+/// `CLASS_HasComponents` subobject that references the child back, instancing must deduplicate the child
+/// to a single instance; and when an owned subobject's `Outer` is an owned distribution missing its CDO,
+/// preflight must refuse write-free instead of failing after partial writes.
+#[test]
+fn parent_outer_backreference_dedups_and_distribution_outer_preflights_write_free() {
+    // 1. Parent outer with CLASS_HasComponents referencing child back -> single deduplicated child.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, child) = r.holds_template();
+        let holds = r.class("Core.Holds");
+        let parent_holds = r.vm.instantiate(holds, "ParentHolds").unwrap();
+        r.vm.space.heap.get_mut(parent_holds).unwrap().outer = Some(template);
+        r.vm.space.heap.get_mut(child).unwrap().outer = Some(parent_holds);
+        r.set(parent_holds, "Part", Value::Object(Some(child)));
+        r.set(template, "Part", Value::Object(Some(child)));
+
+        let foo = r.object("Core.Foo");
+        let objs_before = r.vm.space.heap.handles().len();
+        let made = r.make_on(foo, "MakeHolds", template);
+        // Exactly 3 new objects: `made`, `inst_parent`, and ONE deduplicated `inst_child`.
+        assert_eq!(r.vm.space.heap.handles().len(), objs_before + 3);
+        let inst_child = object_of(&r.get(made, "Part"));
+        assert_ne!(inst_child, child);
+        let inst_parent = r.vm.space.heap.get(inst_child).unwrap().outer.expect("inst_child outer");
+        assert_ne!(inst_parent, parent_holds);
+        assert_eq!(r.vm.space.heap.get(inst_parent).unwrap().outer, Some(made));
+        assert_eq!(
+            r.get(inst_parent, "Part"),
+            Value::Object(Some(inst_child)),
+            "parent's reference to child must share the single deduplicated instance"
+        );
+    }
+
+    // 2. Non-distribution subobject whose Outer is an owned DistributionFloat missing its CDO -> write-free NotPorted.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, child) = r.holds_template();
+        let dist_class = r.class("Core.DistributionFloat");
+        let dist_outer = r.vm.instantiate(dist_class, "DistOuter").unwrap();
+        r.vm.space.heap.get_mut(dist_outer).unwrap().outer = Some(template);
+        r.vm.space.heap.get_mut(child).unwrap().outer = Some(dist_outer);
+        r.set(template, "Part", Value::Object(Some(child)));
+
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]));
+        assert_eq!(n.missing, Missing::NotPorted);
+        assert_eq!(n.what, NEW_DEFAULT_NOT_BUILT, "distribution-outer CDO check must be write-free");
+        assert_eq!(r.marks(), before, "must not allocate or write before refusing");
+    }
+}
