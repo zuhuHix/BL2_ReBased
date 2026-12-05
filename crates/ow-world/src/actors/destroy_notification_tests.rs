@@ -1389,3 +1389,158 @@ fn off_receiver_residency_and_required_player_controller_clears() {
         assert_eq!(vm.space.read(pc, PropAddr::scalar(p)).unwrap(), &Value::Bool(false));
     }
 }
+
+/// Sol r2 finding 1 (MED): retrying `Destroy` on an already-freed handle returns `Ok(true)` in `ParityMode::Off`
+/// (and `ParityMode::Reference`) instead of `HeapError::Stale`, while live unloaded handles still refuse `NotRead`.
+#[test]
+fn destroy_retrying_freed_handle_returns_ok_true_in_off() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut fx = Fx::new(mode);
+        let doomed = fx.place_actor(fx.actor_c, "FreedActor");
+        fx.vm.space.heap.free(doomed).unwrap();
+        let w0 = fx.vm.space.heap.committed_writes();
+        assert!(destroy(&mut fx.vm, doomed).unwrap(), "freed handle must return Ok(true) in {mode:?}");
+        assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+    }
+}
+
+/// Sol r2 finding 2 (MED): `TargetableAllegianceMap` refuses fixed-array `Pairs[2]` (which could hide live entries
+/// in index 1 behind an empty index 0) with `VmError::Script` and zero writes.
+#[test]
+fn targetable_allegiance_map_fixed_array_pairs_refuses_script_error() {
+    let mut fx = Fx::new(ParityMode::Off);
+    let obj = PropKind::Object { class: fx.object_c };
+    let objs = PropKind::Array(Box::new(obj));
+    let sparse_s = reg_struct(
+        &mut fx.vm.space,
+        "Test.FixedArrSparse",
+        vec![
+            ("Elements", PropKind::Array(Box::new(PropKind::Int))),
+            ("NumFreeIndices", PropKind::Int),
+        ],
+    );
+    let set_s = reg_struct(
+        &mut fx.vm.space,
+        "Test.FixedArrSet",
+        vec![("Elements", PropKind::Struct(sparse_s))],
+    );
+    let pairs_field = PropertyDecl::new(fx.vm.space.names.intern("Pairs"), PropKind::Struct(set_s)).with_array_dim(2);
+    let bad_mm_s = fx
+        .vm
+        .space
+        .classes
+        .define_struct("Test.FixedArrMultiMap", None, vec![pairs_field])
+        .unwrap();
+    let bad_tl_c = reg_class(
+        &mut fx.vm.space,
+        "Test.FixedArrPairsTL",
+        Some(fx.object_c),
+        vec![
+            ("FullTargetableList", objs, 1),
+            ("TargetableAllegianceMap", PropKind::Struct(bad_mm_s), 1),
+        ],
+    );
+    let (wg, _ec, _pm, _gfx, _tl) = fx.install_globals();
+    let tl = fx.vm.instantiate(bad_tl_c, "FixedArrPairsTL").unwrap();
+    // Populate Pairs[0] empty and Pairs[1] occupied to verify index 0 cannot mask index 1.
+    let mut sparse_live = fx
+        .vm
+        .space
+        .classes
+        .struct_layout(sparse_s)
+        .unwrap()
+        .zero()
+        .as_struct()
+        .unwrap()
+        .clone();
+    sparse_live.fields[0] = Value::array(vec![Value::Int(7)]);
+    sparse_live.fields[1] = Value::Int(0);
+    let mut set_live = fx
+        .vm
+        .space
+        .classes
+        .struct_layout(set_s)
+        .unwrap()
+        .zero()
+        .as_struct()
+        .unwrap()
+        .clone();
+    set_live.fields[0] = Value::Struct(Rc::new(sparse_live));
+    let mut mm_val = fx
+        .vm
+        .space
+        .classes
+        .struct_layout(bad_mm_s)
+        .unwrap()
+        .zero()
+        .as_struct()
+        .unwrap()
+        .clone();
+    mm_val.fields[1] = Value::Struct(Rc::new(set_live));
+    fx.set(tl, "TargetableAllegianceMap", Value::Struct(Rc::new(mm_val)));
+    fx.set(wg, "TheTargetableList", Value::Object(Some(tl)));
+
+    let pawn = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_FixedPairs");
+    let w0 = fx.vm.space.heap.committed_writes();
+    match destroy(&mut fx.vm, pawn).unwrap_err() {
+        VmError::Script { message, .. } => assert!(message.contains("Pairs") && message.contains("fixed array"), "{message}"),
+        other => panic!("expected VmError::Script for fixed-array Pairs[2], got {other:?}"),
+    }
+    assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+    assert_eq!(fx.get(pawn, "bPendingDelete"), Value::Bool(false));
+}
+
+/// Sol r2 finding 3 (LOW): non-empty `FullTargetableList` returns `TARGETABLE_LIST_NOT_READ` before inspecting
+/// `TargetableAllegianceMap`, so a malformed map (e.g. negative `NumFreeIndices`) cannot mask a definite `NotRead`.
+#[test]
+fn non_empty_full_targetable_list_refuses_not_read_before_malformed_allegiance_map() {
+    let mut fx = Fx::new(ParityMode::Off);
+    let (wg, _ec, _pm, _gfx, _tl) = fx.install_globals();
+    let obj = PropKind::Object { class: fx.object_c };
+    let objs = PropKind::Array(Box::new(obj));
+    let sparse_s = reg_struct(
+        &mut fx.vm.space,
+        "Test.BadFreeSparse",
+        vec![
+            ("Elements", PropKind::Array(Box::new(PropKind::Int))),
+            ("NumFreeIndices", PropKind::Int),
+        ],
+    );
+    let tl_c = reg_class(
+        &mut fx.vm.space,
+        "Test.NonEmptyListBadMapTL",
+        Some(fx.object_c),
+        vec![
+            ("FullTargetableList", objs, 1),
+            ("TargetableAllegianceMap", PropKind::Struct(sparse_s), 1),
+        ],
+    );
+    let tl = fx.vm.instantiate(tl_c, "NonEmptyListBadMapTL").unwrap();
+    let entry = fx.place_actor(fx.willow_ai_pawn_c, "TargetEntry");
+    fx.set(tl, "FullTargetableList", Value::array(vec![Value::Object(Some(entry))]));
+    let mut bad_map = fx
+        .vm
+        .space
+        .classes
+        .struct_layout(sparse_s)
+        .unwrap()
+        .zero()
+        .as_struct()
+        .unwrap()
+        .clone();
+    bad_map.fields[1] = Value::Int(-1);
+    fx.set(tl, "TargetableAllegianceMap", Value::Struct(Rc::new(bad_map)));
+    fx.set(wg, "TheTargetableList", Value::Object(Some(tl)));
+
+    let pawn = fx.place_actor(fx.willow_ai_pawn_c, "AIPawn_ListBeforeBadMap");
+    let w0 = fx.vm.space.heap.committed_writes();
+    match destroy(&mut fx.vm, pawn).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.what, TARGETABLE_LIST_NOT_READ);
+        }
+        other => panic!("expected TARGETABLE_LIST_NOT_READ before malformed map check, got {other:?}"),
+    }
+    assert_eq!(fx.vm.space.heap.committed_writes(), w0);
+    assert_eq!(fx.get(pawn, "bPendingDelete"), Value::Bool(false));
+}

@@ -1493,6 +1493,12 @@ pub(crate) enum Preflight {
 pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<Preflight, VmError> {
     let space = &vm.space;
     let off = vm.parity == ParityMode::Off;
+    // Heap-only freed / pending-kill short-circuit MUST precede residency checks so retrying Destroy on an already-
+    // freed handle returns Ok(true) instead of HeapError::Stale, while live unloaded handles still refuse NotRead
+    // before reading bDeleteMe.
+    if !space.heap.contains(actor) || space.heap.get(actor)?.destroyed {
+        return Ok(Preflight::Answer(true));
+    }
     if off {
         ensure_resident_for_destroy(vm, actor, "Actor.Destroy")?;
     }
@@ -1939,70 +1945,162 @@ enum MapOccupancy {
     OpaqueNonZero,
 }
 
-fn struct_field_value<'a>(
-    space: &ObjectSpace,
-    sv: &'a ow_object::value::StructValue,
-    name: &str,
-) -> Option<&'a Value> {
-    let nid = space.names.find(name)?;
-    let layout = space.classes.struct_layout(sv.ty)?;
-    let (idx, _) = layout.field(nid)?;
-    sv.fields.get(idx as usize)
+enum StructFieldLookup<'a> {
+    Absent,
+    Scalar(&'a ow_object::layout::PropertyDecl, &'a Value),
 }
 
-/// Evaluates live element count from a `Core.Object.SparseArray_Mirror` (or simplified struct holding `Elements`
-/// and optional `NumFreeIndices`). Returns `Ok(None)` when the struct has no recognized `Elements` field.
+/// Strictly scalar (`array_dim == 1`) struct field lookup on `sv`: rejects non-scalar fixed arrays (e.g. `Pairs[2]`)
+/// with `VmError::Script` instead of silently reading element 0.
+fn struct_scalar_field<'a>(
+    space: &'a ObjectSpace,
+    tl: ObjRef,
+    sv: &'a ow_object::value::StructValue,
+    name: &str,
+) -> Result<StructFieldLookup<'a>, VmError> {
+    let Some(nid) = space.names.find(name) else {
+        return Ok(StructFieldLookup::Absent);
+    };
+    let Some(layout) = space.classes.struct_layout(sv.ty) else {
+        return Err(rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap struct has no layout",
+                ow_attr::eval::class_path(space, tl)
+            ),
+        ));
+    };
+    let Some((idx, decl)) = layout.field(nid) else {
+        return Ok(StructFieldLookup::Absent);
+    };
+    if decl.array_dim != 1 {
+        return Err(rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap.{name} is declared as a fixed array [{}], expected a scalar",
+                ow_attr::eval::class_path(space, tl),
+                decl.array_dim
+            ),
+        ));
+    }
+    let val = sv.fields.get(idx as usize).ok_or_else(|| {
+        rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap.{name} field slot {idx} out of bounds",
+                ow_attr::eval::class_path(space, tl)
+            ),
+        )
+    })?;
+    Ok(StructFieldLookup::Scalar(decl, val))
+}
+
+/// Evaluates live element count from a `Core.Object.SparseArray_Mirror` (or simplified struct holding scalar `Elements`
+/// and optional scalar `NumFreeIndices`). Returns `Ok(None)` when the struct has no recognized `Elements` field.
 fn sparse_elements_occupancy(
     space: &ObjectSpace,
     tl: ObjRef,
     sv: &ow_object::value::StructValue,
 ) -> Result<Option<MapOccupancy>, VmError> {
-    let Some(elems_val) = struct_field_value(space, sv, "Elements") else {
+    let StructFieldLookup::Scalar(elems_decl, elems_val) = struct_scalar_field(space, tl, sv, "Elements")? else {
         return Ok(None);
     };
-    let total: usize = match elems_val {
-        Value::Array(items) => items.len(),
-        Value::Struct(arr_sv) => match struct_field_value(space, arr_sv, "ArrayNum") {
-            Some(Value::Int(n)) if *n >= 0 => *n as usize,
-            Some(Value::Int(n)) => {
-                return Err(rule_error(
-                    "TargetableAllegianceMap",
-                    format!("TargetableAllegianceMap ArrayNum is negative ({n})"),
+    let total: usize = match &elems_decl.kind {
+        PropKind::Array(_) => match elems_val {
+            Value::Array(items) => items.len(),
+            other => {
+                return Err(wrong_kind(
+                    space,
+                    tl,
+                    "TargetableAllegianceMap.Elements",
+                    "an array",
+                    other,
                 ));
             }
-            Some(other) => {
-                return Err(wrong_kind(space, tl, "TargetableAllegianceMap.ArrayNum", "an int", other));
-            }
-            None => return Ok(None),
         },
+        PropKind::Struct(arr_sid) => {
+            let arr_sv = match elems_val {
+                Value::Struct(s) if s.ty == *arr_sid => s,
+                other => {
+                    return Err(wrong_kind(
+                        space,
+                        tl,
+                        "TargetableAllegianceMap.Elements",
+                        "a matching Array_Mirror struct",
+                        other,
+                    ));
+                }
+            };
+            match struct_scalar_field(space, tl, arr_sv, "ArrayNum")? {
+                StructFieldLookup::Absent => return Ok(None),
+                StructFieldLookup::Scalar(an_decl, an_val) => {
+                    if !matches!(an_decl.kind, PropKind::Int) {
+                        return Err(rule_error(
+                            "TargetableAllegianceMap",
+                            format!(
+                                "{}.TargetableAllegianceMap.ArrayNum is declared as {:?}, expected an int",
+                                ow_attr::eval::class_path(space, tl),
+                                an_decl.kind
+                            ),
+                        ));
+                    }
+                    match an_val {
+                        Value::Int(n) if *n >= 0 => *n as usize,
+                        Value::Int(n) => {
+                            return Err(rule_error(
+                                "TargetableAllegianceMap",
+                                format!("TargetableAllegianceMap ArrayNum is negative ({n})"),
+                            ));
+                        }
+                        other => {
+                            return Err(wrong_kind(space, tl, "TargetableAllegianceMap.ArrayNum", "an int", other));
+                        }
+                    }
+                }
+            }
+        }
         other => {
-            return Err(wrong_kind(
-                space,
-                tl,
-                "TargetableAllegianceMap.Elements",
-                "an array or Array_Mirror struct",
-                other,
+            return Err(rule_error(
+                "TargetableAllegianceMap",
+                format!(
+                    "{}.TargetableAllegianceMap.Elements is declared as {other:?}, expected an array or Array_Mirror struct",
+                    ow_attr::eval::class_path(space, tl)
+                ),
             ));
         }
     };
-    let free: usize = match struct_field_value(space, sv, "NumFreeIndices") {
-        Some(Value::Int(n)) if *n >= 0 && (*n as usize) <= total => *n as usize,
-        Some(Value::Int(n)) => {
-            return Err(rule_error(
-                "TargetableAllegianceMap",
-                format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}"),
-            ));
+    let free: usize = match struct_scalar_field(space, tl, sv, "NumFreeIndices")? {
+        StructFieldLookup::Absent => 0,
+        StructFieldLookup::Scalar(nf_decl, nf_val) => {
+            if !matches!(nf_decl.kind, PropKind::Int) {
+                return Err(rule_error(
+                    "TargetableAllegianceMap",
+                    format!(
+                        "{}.TargetableAllegianceMap.NumFreeIndices is declared as {:?}, expected an int",
+                        ow_attr::eval::class_path(space, tl),
+                        nf_decl.kind
+                    ),
+                ));
+            }
+            match nf_val {
+                Value::Int(n) if *n >= 0 && (*n as usize) <= total => *n as usize,
+                Value::Int(n) => {
+                    return Err(rule_error(
+                        "TargetableAllegianceMap",
+                        format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}"),
+                    ));
+                }
+                other => {
+                    return Err(wrong_kind(
+                        space,
+                        tl,
+                        "TargetableAllegianceMap.NumFreeIndices",
+                        "an int",
+                        other,
+                    ));
+                }
+            }
         }
-        Some(other) => {
-            return Err(wrong_kind(
-                space,
-                tl,
-                "TargetableAllegianceMap.NumFreeIndices",
-                "an int",
-                other,
-            ));
-        }
-        None => 0,
     };
     Ok(Some(if total > free {
         MapOccupancy::Occupied
@@ -2014,8 +2112,9 @@ fn sparse_elements_occupancy(
 /// Checks `TargetableList.TargetableAllegianceMap` (cooked `Core.Object.MultiMap_Mirror` struct property, or an
 /// array in minimal synthetic fixtures):
 /// - Cooked `MultiMap_Mirror` (`Pairs: Set_Mirror -> Elements: SparseArray_Mirror -> Elements + NumFreeIndices`)
-///   and simplified `Elements` structs compute live occupancy (`total - free`), ignoring retained hash/capacity
-///   bookkeeping (`HashSize`, `Hash`, `InlineHash`, `FirstFreeIndex`, `AllocationFlags`).
+///   and simplified `Elements` structs require scalar (`array_dim == 1`) declarations with expected kinds at every
+///   step and compute live occupancy (`total - free`), ignoring retained hash/capacity bookkeeping (`HashSize`,
+///   `Hash`, `InlineHash`, `FirstFreeIndex`, `AllocationFlags`).
 /// - An opaque native mirror struct without recognized `Pairs`/`Elements` count fields is `Empty` when all-zero
 ///   and `OpaqueNonZero` otherwise (refused as typed `NotRead` naming `TargetableAllegianceMap`).
 fn targetable_allegiance_map_state(space: &ObjectSpace, tl: ObjRef) -> Result<MapOccupancy, VmError> {
@@ -2035,14 +2134,60 @@ fn targetable_allegiance_map_state(space: &ObjectSpace, tl: ObjRef) -> Result<Ma
                     ));
                 }
             };
-            // Cooked `Core.Object.MultiMap_Mirror`: `Pairs` (`Set_Mirror`) -> `Elements` (`SparseArray_Mirror`).
-            if let Some(pairs_val) = struct_field_value(space, sv, "Pairs")
-                && let Some(pairs_sv) = pairs_val.as_struct()
-                && let Some(sparse_val) = struct_field_value(space, pairs_sv, "Elements")
-                && let Some(sparse_sv) = sparse_val.as_struct()
-                && let Some(occ) = sparse_elements_occupancy(space, tl, sparse_sv)?
-            {
-                return Ok(occ);
+            // Cooked `Core.Object.MultiMap_Mirror`: scalar `Pairs` (`Set_Mirror`) -> scalar `Elements`
+            // (`SparseArray_Mirror`). Non-scalar or mistyped `Pairs` / `Pairs.Elements` is refused with VmError::Script.
+            if let StructFieldLookup::Scalar(pairs_decl, pairs_val) = struct_scalar_field(space, tl, sv, "Pairs")? {
+                let PropKind::Struct(pairs_sid) = &pairs_decl.kind else {
+                    return Err(rule_error(
+                        "TargetableAllegianceMap",
+                        format!(
+                            "{}.TargetableAllegianceMap.Pairs is declared as {:?}, expected a Set_Mirror struct",
+                            ow_attr::eval::class_path(space, tl),
+                            pairs_decl.kind
+                        ),
+                    ));
+                };
+                let pairs_sv = match pairs_val {
+                    Value::Struct(s) if s.ty == *pairs_sid => s,
+                    other => {
+                        return Err(wrong_kind(
+                            space,
+                            tl,
+                            "TargetableAllegianceMap.Pairs",
+                            "a matching Set_Mirror struct",
+                            other,
+                        ));
+                    }
+                };
+                if let StructFieldLookup::Scalar(sparse_decl, sparse_val) =
+                    struct_scalar_field(space, tl, pairs_sv, "Elements")?
+                {
+                    let PropKind::Struct(sparse_sid) = &sparse_decl.kind else {
+                        return Err(rule_error(
+                            "TargetableAllegianceMap",
+                            format!(
+                                "{}.TargetableAllegianceMap.Pairs.Elements is declared as {:?}, expected a SparseArray_Mirror struct",
+                                ow_attr::eval::class_path(space, tl),
+                                sparse_decl.kind
+                            ),
+                        ));
+                    };
+                    let sparse_sv = match sparse_val {
+                        Value::Struct(s) if s.ty == *sparse_sid => s,
+                        other => {
+                            return Err(wrong_kind(
+                                space,
+                                tl,
+                                "TargetableAllegianceMap.Pairs.Elements",
+                                "a matching SparseArray_Mirror struct",
+                                other,
+                            ));
+                        }
+                    };
+                    if let Some(occ) = sparse_elements_occupancy(space, tl, sparse_sv)? {
+                        return Ok(occ);
+                    }
+                }
             }
             // Direct `Elements` (+ optional `NumFreeIndices`) struct layout.
             if let Some(occ) = sparse_elements_occupancy(space, tl, sv)? {
@@ -2161,11 +2306,10 @@ fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmErro
             Ok(false) => {}
             Ok(true) => {
                 let (_, list) = strict_array(space, tl, "FullTargetableList")?;
-                let map_state = targetable_allegiance_map_state(space, tl)?;
                 if !list.is_empty() {
                     return Err(NotYet::not_read(TARGETABLE_LIST_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
                 }
-                if map_state != MapOccupancy::Empty {
+                if targetable_allegiance_map_state(space, tl)? != MapOccupancy::Empty {
                     return Err(
                         NotYet::not_read(TARGETABLE_ALLEGIANCE_MAP_NOT_READ, RECORD_ENGINE_NOTIFICATION).into(),
                     );
@@ -2173,8 +2317,7 @@ fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmErro
             }
             Err(iface_err) => {
                 let (_, list) = strict_array(space, tl, "FullTargetableList")?;
-                let map_state = targetable_allegiance_map_state(space, tl)?;
-                if !list.is_empty() || map_state != MapOccupancy::Empty {
+                if !list.is_empty() || targetable_allegiance_map_state(space, tl)? != MapOccupancy::Empty {
                     return Err(iface_err);
                 }
             }
