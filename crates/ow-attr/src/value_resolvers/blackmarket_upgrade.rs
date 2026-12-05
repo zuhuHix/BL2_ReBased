@@ -8,9 +8,9 @@
 //!
 //! **Parity modes** (architecture R3):
 //!
-//! - `ParityMode::Reference`: the C++ has no rule for this class, so every get, get-base and write answers the same
-//!   `NotYet { NotRead }` an unregistered class gives (`value resolver class ...`, NATIVE_ATTRIBUTES.md section 6).
-//!   Reference is unchanged.
+//! - `ParityMode::Reference`: the C++ has no rule for this class, so every get, get-base and write answers
+//!   `NotYet { NotPorted }` (`value resolver class ...`, `NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 6:
+//!   native behavior is already read and implemented in Off). Reference behavior is otherwise unchanged.
 //! - `ParityMode::Off`, the note's sections 2 to 4 and 6. Get and get-base are one rule; the chain's previous value is
 //!   not used. Given the resolved context (a None context never reaches a value resolver: `GetValue` answers before
 //!   the value chain runs), in this order:
@@ -136,12 +136,12 @@ fn load_for_write(cx: &mut EvalCx<'_>, upgrade: ObjRef) -> Result<(), AttrError>
     Ok(())
 }
 
-/// What the registry answers for a class it does not implement, with the resolver's class as the object space spells
-/// it (the registry matches without case and printed that spelling; review r3 of #458, item 4): Reference keeps it.
+/// What the Reference mode stand-in answers for this class (native behavior is already read and implemented in Off;
+/// `NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 6).
 fn reference_refusal(space: &ObjectSpace, resolver: ObjRef) -> AttrError {
-    NotYet::not_read(
+    NotYet::not_ported(
         format!("value resolver class {}", crate::eval::class_path(space, resolver)),
-        "NATIVE_ATTRIBUTES.md section 6",
+        "NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md section 6",
     )
     .into()
 }

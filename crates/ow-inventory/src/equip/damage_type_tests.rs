@@ -153,7 +153,7 @@ impl Fx {
 fn refused(r: Result<Option<ObjRef>, VmError>, what: &str) {
     match r {
         Err(VmError::NotYet(n)) => {
-            assert_eq!((&*n.what, n.missing, n.record), (what, Missing::NotRead, RECORD));
+            assert_eq!((&*n.what, n.missing, n.record), (what, Missing::LayerAbsent("ow-defs"), GAPS_RECORD));
             assert!(!n.what.contains("partial writes"));
         }
         other => panic!("expected NotYet, got {other:?}"),
@@ -292,7 +292,7 @@ fn call(x: &mut Fx, arg: Value) -> Result<Value, VmError> {
 
 fn refused_literal(r: Result<Value, VmError>, what: &str) {
     match r {
-        Err(VmError::NotYet(n)) => assert_eq!((&*n.what, n.missing), (what, Missing::NotRead)),
+        Err(VmError::NotYet(n)) => assert_eq!((&*n.what, n.missing), (what, Missing::LayerAbsent("ow-defs"))),
         other => panic!("expected NotYet {what:?}, got {other:?}"),
     }
 }
