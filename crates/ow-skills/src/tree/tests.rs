@@ -505,12 +505,26 @@ fn the_tree_natives_build_change_and_read_the_objects_tree() {
     assert!(vm.native_shadows().is_empty());
     let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
     let tree_obj = vm.instantiate(class, "PlayerSkillTree_0").unwrap();
-    let e = vm
-        .call(up, Some(tree_obj), vec![Value::Object(Some(t.action))])
-        .unwrap_err();
-    assert!(
-        matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
-        "{e:?}"
+    // Uninitialized tree in Off returns false / 0 cleanly without error (NATIVE_MAYA_SKILL_TREE_GAPS.md §1.2–§1.3).
+    assert_eq!(
+        vm.call(up, Some(tree_obj), vec![Value::Object(Some(t.action))])
+            .unwrap()
+            .ret,
+        Value::Bool(false)
+    );
+    assert_eq!(
+        vm.call(set, Some(tree_obj), vec![Value::Object(Some(t.action)), Value::Int(1)])
+            .unwrap()
+            .ret,
+        Value::Bool(false)
+    );
+    assert_eq!(
+        vm.call(spent, Some(tree_obj), vec![]).unwrap().ret,
+        Value::Int(0)
+    );
+    assert_eq!(
+        vm.call(trained, Some(tree_obj), vec![Value::Byte(1)]).unwrap().ret,
+        Value::Bool(false)
     );
     vm.call(init, Some(tree_obj), vec![Value::Object(Some(t.tree))])
         .unwrap();

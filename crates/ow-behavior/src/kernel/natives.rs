@@ -507,6 +507,11 @@ pub fn fire_provider_event_for_definition(
         }
         ids
     };
+    let entry_marks = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+    );
     let mut fired_any = false;
     for binding_id in matching {
         let slot = {
@@ -530,8 +535,16 @@ pub fn fire_provider_event_for_definition(
         });
         match res {
             Ok(()) => fired_any = true,
-            Err(VmError::NotYet(n)) if fired_any => {
-                return Err(n.after_partial_writes().into());
+            Err(VmError::NotYet(n)) => {
+                let moved = (
+                    vm.space.heap.committed_writes(),
+                    vm.rng.draws(),
+                    vm.defs.load_transitions(),
+                ) != entry_marks;
+                if fired_any || moved {
+                    return Err(n.after_partial_writes().into());
+                }
+                return Err(n.into());
             }
             Err(e) => return Err(e),
         }

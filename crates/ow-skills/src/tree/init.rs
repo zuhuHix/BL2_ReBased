@@ -213,20 +213,16 @@ fn read_reset_delegate(vm: &Vm, listener: ObjRef) -> Result<Option<(ObjRef, Stri
         }
     }
     match vm.space.read(listener, PropAddr::scalar(p))? {
-        Value::Delegate(Some(DelegateValue {
-            object: Some(target),
-            function,
-        })) => {
+        Value::Delegate(Some(DelegateValue { object, function })) => {
             let name = vm.space.names.text(*function).into_owned();
-            if name.is_empty() {
+            if name.is_empty() || name.eq_ignore_ascii_case("None") {
                 Ok(None)
             } else {
-                Ok(Some((*target, name)))
+                // NATIVE_MAYA_SKILL_TREE_GAPS.md §2.3 item 1: object defaults to listener itself when None.
+                Ok(Some((object.unwrap_or(listener), name)))
             }
         }
-        Value::Delegate(None) | Value::Delegate(Some(DelegateValue { object: None, .. })) | Value::None => {
-            Ok(None)
-        }
+        Value::Delegate(None) | Value::None => Ok(None),
         other => Err(bad_reset(format!(
             "__OnSkillTreeReset__Delegate holds a {}, not a delegate",
             other.kind_name()
@@ -255,7 +251,12 @@ fn validate_reset_listener(vm: &Vm, listener: ObjRef) -> Result<(), VmError> {
 
 /// Load-free, write-free preflight for `WillowPlayerController.ResetSkillTree` (NATIVE_MAYA_SKILL_TREE_GAPS.md
 /// §2.2 & §2.5). Returns `(tree_opt, role)`.
-fn preflight_reset(vm: &Vm, controller: ObjRef) -> Result<(Option<ObjRef>, u8), VmError> {
+fn preflight_reset(
+    vm: &Vm,
+    controller: ObjRef,
+    b_ignore_proficiencies: bool,
+    b_is_character_load: bool,
+) -> Result<(Option<ObjRef>, u8), VmError> {
     require_resident(vm, controller, RESET_WHAT)?;
     let tree_prop = declared(vm, controller, "PlayerSkillTree", "an object property", is_object)?;
     let tree_opt = object_value(vm.space.read(controller, PropAddr::scalar(tree_prop))?, "PlayerSkillTree")?;
@@ -269,6 +270,26 @@ fn preflight_reset(vm: &Vm, controller: ObjRef) -> Result<(Option<ObjRef>, u8), 
             )));
         }
     };
+    if role == ROLE_AUTHORITY && !b_is_character_load {
+        let (c_class, c_state) = {
+            let o = vm.space.heap.get(controller)?;
+            (o.class, o.state)
+        };
+        match vm.find_loaded_method(c_class, "ClientResetSkillTree", c_state) {
+            None => {
+                return Err(NotYet::not_read(
+                    "ResetSkillTree: ClientResetSkillTree class code is not loaded (a load is a write)",
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+            Some(Some(func)) => {
+                vm.check_prepared(func)?;
+                vm.check_call(func, vec![Value::Bool(b_ignore_proficiencies)])?;
+            }
+            Some(None) => {}
+        }
+    }
     if let Some(tree) = tree_opt {
         require_resident(vm, tree, "ResetSkillTree: PlayerSkillTree")?;
         if !is_a(&vm.space, tree, TREE_CLASS).map_err(crate::skills::SkillError::from)? {
@@ -337,7 +358,12 @@ pub fn reset_skill_tree(
     b_ignore_proficiencies: bool,
     b_is_character_load: bool,
 ) -> Result<i32, VmError> {
-    let (tree_opt, role) = preflight_reset(vm, controller)?;
+    let (tree_opt, role) = preflight_reset(vm, controller, b_ignore_proficiencies, b_is_character_load)?;
+    let entry_marks = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+    );
     let mut mutated = false;
     let refund = if let Some(tree) = tree_opt {
         let trees = install(vm)?;
@@ -354,8 +380,13 @@ pub fn reset_skill_tree(
     } else {
         0
     };
-    let map_err = |e: VmError, did_mutate: bool| {
-        if did_mutate { after_write(e) } else { e }
+    let map_err = |vm: &Vm, e: VmError, did_mutate: bool| {
+        let moved = (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+        ) != entry_marks;
+        if did_mutate || moved { after_write(e) } else { e }
     };
     if let Some(tree) = tree_opt {
         let listeners_svc = install_listeners(vm)?;
@@ -371,9 +402,12 @@ pub fn reset_skill_tree(
                 break;
             };
             idx += 1;
-            validate_reset_listener(vm, listener).map_err(|e| map_err(e, mutated))?;
-            handle_skill_tree_reset(vm, listener, refund, &mut mutated)
-                .map_err(|e| map_err(e, mutated))?;
+            if let Err(e) = validate_reset_listener(vm, listener) {
+                return Err(map_err(vm, e, mutated));
+            }
+            if let Err(e) = handle_skill_tree_reset(vm, listener, refund, &mut mutated) {
+                return Err(map_err(vm, e, mutated));
+            }
         }
     }
     if role == ROLE_AUTHORITY && !b_is_character_load {
@@ -381,12 +415,14 @@ pub fn reset_skill_tree(
             let o = vm.space.heap.get(controller)?;
             (o.class, o.state)
         };
-        if let Some(func) = vm
-            .find_method(c_class, "ClientResetSkillTree", c_state)
-            .map_err(|e| map_err(e, mutated))?
+        let found = match vm.find_method(c_class, "ClientResetSkillTree", c_state) {
+            Ok(f) => f,
+            Err(e) => return Err(map_err(vm, e, mutated)),
+        };
+        if let Some(func) = found
+            && let Err(e) = vm.call(func, Some(controller), vec![Value::Bool(b_ignore_proficiencies)])
         {
-            vm.call(func, Some(controller), vec![Value::Bool(b_ignore_proficiencies)])
-                .map_err(|e| map_err(e, mutated))?;
+            return Err(map_err(vm, e, mutated));
         }
     }
     Ok(refund)

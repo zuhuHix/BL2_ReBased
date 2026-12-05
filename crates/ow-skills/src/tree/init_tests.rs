@@ -822,3 +822,63 @@ fn pending_skill_tree_load_delivery_runs_streaming_data_event_and_initializes_tr
         vec![(0.0001, false, "NotifyReadyToLoadPendingSavegame".to_string())]
     );
 }
+
+#[test]
+fn reset_delegate_with_none_object_defaults_to_listener_and_unbound_client_reset_preflights_write_free() {
+    let mut x = fx();
+    let c = x.controller;
+    let tree_obj = x.make(TREE_CLASS);
+    x.set(c, "PlayerSkillTree", Value::Object(Some(tree_obj)));
+    x.set(c, "Role", Value::Byte(ROLE_AUTHORITY));
+    seed_initialized_tree(&mut x.vm, tree_obj);
+
+    // 1. ClientResetSkillTree is declared native and unbound: Role == 3, bIsCharacterLoad == false refuses write-free
+    //    before mutating tree grades (NATIVE_MAYA_SKILL_TREE_GAPS.md §2.5).
+    let reset_fn = x.vm.find_function(RESET_PATH).unwrap();
+    let err = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::UnboundNative { .. }), "{err:?}");
+    assert_eq!(
+        install(&mut x.vm).unwrap().borrow().get(tree_obj).unwrap().points_spent().unwrap(),
+        3,
+        "tree grades untouched when ClientResetSkillTree preflight fails"
+    );
+
+    // 2. DelegateValue { object: None, function } defaults target to the listener itself (§2.3 item 1).
+    let seen: Rc<RefCell<Vec<(Option<ObjRef>, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_cb = seen.clone();
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.OnResetCallback",
+        move |call| {
+            let pts = match call.arg(0)? { Value::Int(i) => *i, _ => -1 };
+            seen_cb.borrow_mut().push((call.this, pts));
+            Ok(Value::None)
+        },
+    );
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.UpdateSkillsAfterTreeReset",
+        |_| Ok(Value::None),
+    );
+    attach_hook(
+        &mut x.vm,
+        "WillowGame.WillowPlayerController.ClientResetSkillTree",
+        |_| Ok(Value::None),
+    );
+    let del_fn = x.vm.space.names.intern("OnResetCallback");
+    x.set(
+        c,
+        "__OnSkillTreeReset__Delegate",
+        Value::Delegate(Some(DelegateValue { object: None, function: del_fn })),
+    );
+    install_listeners(&mut x.vm).unwrap().borrow_mut().register(tree_obj, c);
+    let res = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap();
+    assert_eq!(res.ret, Value::Int(3));
+    assert_eq!(*seen.borrow(), vec![(Some(c), 3)]);
+}

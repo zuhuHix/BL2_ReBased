@@ -1318,6 +1318,14 @@ impl NativePack for Pack {
                     }
                     let def = obj_arg(c, 0)?;
                     if let Some(def_ref) = def {
+                        if !is_a(&c.vm.space, def_ref, "WillowGame.SkillTreeDefinition")
+                            .map_err(SkillError::from)?
+                        {
+                            return Err(script_err(
+                                init,
+                                "SkillTreeDef is not a WillowGame.SkillTreeDefinition",
+                            ));
+                        }
                         preflight_tree_resident(c.vm, def_ref)?;
                     }
                     let profs = read_proficiencies_preflight(c.vm, init)?;
@@ -1369,27 +1377,32 @@ impl NativePack for Pack {
             upgrade,
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let skill = obj_arg(c, 0)?;
-                if c.vm.parity == ParityMode::Off
-                    && let Some(s) = skill
-                {
-                    let this = this_tree(c, upgrade)?;
-                    require_resident(c.vm, this, upgrade)?;
-                    let needs_stats_check = {
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, upgrade)?;
+                    let Some(s) = skill else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let state = {
                         let trees = install(c.vm)?;
                         let guard = trees
                             .try_borrow()
                             .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
                         match guard.get(this) {
-                            Some(t) => matches!(
+                            None => None,
+                            Some(t) => Some(matches!(
                                 t.would_upgrade_zero_to_one(s)?,
                                 Some(SkillType::Action | SkillType::Kill)
-                            ),
-                            None => false,
+                            )),
                         }
+                    };
+                    let Some(needs_stats_check) = state else {
+                        // Uninitialized tree in Off: returns false with zero writes (§1.2 item 2, §1.3).
+                        return Ok(Value::Bool(false));
                     };
                     if needs_stats_check {
                         preflight_upgrade_player_stats(c.vm, this, upgrade)?;
                     }
+                    return with_tree(c, upgrade, |cx, t| Ok(Value::Bool(t.upgrade(cx, s)?)));
                 }
                 with_tree(c, upgrade, |cx, t| {
                     Ok(Value::Bool(match skill {
@@ -1405,6 +1418,22 @@ impl NativePack for Pack {
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let skill = obj_arg(c, 0)?;
                 let grade = int_arg(c, 1, "SkillGrade", set)?;
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, set)?;
+                    let trees = install(c.vm)?;
+                    let mut guard = trees
+                        .try_borrow_mut()
+                        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                    let Some(t) = guard.get_mut(this) else {
+                        // Uninitialized tree in Off: returns false with zero writes (§1.2 item 3, §1.3).
+                        return Ok(Value::Bool(false));
+                    };
+                    let mut cx = EvalCx::new(&mut *c.vm);
+                    return Ok(Value::Bool(match skill {
+                        Some(s) => t.set_grade(&mut cx, s, grade)?,
+                        None => false,
+                    }));
+                }
                 with_tree(c, set, |cx, t| {
                     Ok(Value::Bool(match skill {
                         Some(s) => t.set_grade(cx, s, grade)?,
@@ -1417,6 +1446,18 @@ impl NativePack for Pack {
             vm,
             spent,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, spent)?;
+                    let trees = install(c.vm)?;
+                    let guard = trees
+                        .try_borrow()
+                        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                    let Some(t) = guard.get(this) else {
+                        // Uninitialized tree in Off: returns 0 (§1.2 item 7, §1.3).
+                        return Ok(Value::Int(0));
+                    };
+                    return Ok(Value::Int(t.points_spent()?));
+                }
                 with_tree(c, spent, |_, t| Ok(Value::Int(t.points_spent()?)))
             }),
         )?;
@@ -1447,6 +1488,18 @@ impl NativePack for Pack {
                     function: trained.to_string(),
                     message: format!("SkillType {b} is outside ESkillType"),
                 })?;
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, trained)?;
+                    let trees = install(c.vm)?;
+                    let guard = trees
+                        .try_borrow()
+                        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                    let Some(tree) = guard.get(this) else {
+                        // Uninitialized tree in Off: returns false (§1.2 item 5, §1.3).
+                        return Ok(Value::Bool(false));
+                    };
+                    return Ok(Value::Bool(tree.has_trained_of_type(t)?));
+                }
                 with_tree(c, trained, |_, tree| {
                     Ok(Value::Bool(tree.has_trained_of_type(t)?))
                 })

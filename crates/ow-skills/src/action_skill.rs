@@ -815,9 +815,19 @@ fn register_sm_component(vm: &mut Vm) -> Result<(), VmError> {
 
 const RECORD_MAYA_GAPS: &str = "docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md";
 
+fn is_unloaded_obj(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+}
+
 fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = this(c, GET_SM_COMPONENT)?;
-    if c.vm.defs.is_unloaded(&c.vm.space, pawn) {
+    if is_unloaded_obj(c.vm, pawn)? {
         return Err(NotYet::not_read(
             "GearboxPawn.GetSMComponent on an unloaded pawn",
             RECORD_MAYA_GAPS,
@@ -898,7 +908,7 @@ fn fire_action_skill_event(
     };
     let event = path.rsplit('.').next().unwrap_or(path);
     let skill = this(c, path)?;
-    if c.vm.defs.is_unloaded(&c.vm.space, skill) {
+    if is_unloaded_obj(c.vm, skill)? {
         return Err(NotYet::not_read(
             format!("{event} on an unloaded ActionSkill receiver"),
             RECORD_MAYA_GAPS,
