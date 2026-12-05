@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-PLACEMENT-AND-ENCROACHMENT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-placement-and-encroachment-gaps from main 36afe723):**
+AI-assisted (Antigravity). NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md closes all 16 remaining runtime `NotRead` stops
+across `crates/ow-world/src/placement.rs` (10) and `crates/ow-world/src/placement_encroachment.rs` (6): (1) confirms
+only 3 `GetBoundingCylinder` implementations exist across all 322 `Actor` class tables (`NavigationPoint` subtree 21,
+`Pawn` subtree 19, `Actor` default 282), closing full-hierarchy dispatch; (2) reads `UWorld::MultiLineCheck`'s two-key
+`qsort` comparator (ascending `Time`, then `bStartPenetrating` true before false, then `0`); (3) reads
+`ATerrain::ShouldTrace` (terrain trace bit `8192` only) and `Volume`/`BlockingVolume`/`PhysicsVolume` `bPawnsOnly`
+(source is `Pawn`; `Volume` also checks `bBlockProjectiles` vs `Projectile`); (4) identifies the `bNoCollisionFail &&
+bCollideActors` branch as `AActor::FindTouchingActors()` + `bDeleteMe` check (not relocation); (5) identifies the
+pre-encroachment component loop as `UActorComponent::ConditionalBeginPlay()` (empty no-op on 143 of 155 component
+classes; 4 override families only); (6) settles `CheckEncroachment` `MOVE_STEP` (`IsEncroacher`: `bCollideActors` and
+`PHYS_Interpolating`/`PHYS_RigidBody`/`bCollideAsEncroacher`), removes `LEVEL_PART` (no level BSP query in
+`CheckEncroachment`), reads `ActorEncroachmentCheck` + `IsOverlapping` (2 bodies) + `IsBlockedBy` (5 bodies) + push +
+`EncroachingOn`/`RanInto`/`UnTouchActors`/`BeginTouch`/`EncroachedBy`, and reclassifies all host residency, stand-in,
+and unported spatial-collision boundaries to `NotPorted`. No code changed, so no measured number moved. UNVERIFIED in
+game. Decision `2026-12-05-73`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root

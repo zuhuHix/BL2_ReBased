@@ -15,6 +15,13 @@ rules from this note alone.
 **Why it matters.** Slice link 9 (the Phaselock cast, PR #454) spawns through `ow_world::actors::spawn`, which stops at
 its own `NotYet`, "the spawn placement spot search".
 
+**Read since (2026-12-05, decision `2026-12-05-73`):** [NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md](NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md)
+closes the remaining unread rules here: the full `Actor`-hierarchy `GetBoundingCylinder` dispatch (section 1),
+`MultiLineCheck`'s two-key `(Time, !bStartPenetrating)` sweep comparator (section 2), `ATerrain::ShouldTrace` and
+`bPawnsOnly` volume source tests (section 3), and the `bNoCollisionFail && bCollideActors` branch, which is
+`AActor::FindTouchingActors()` + `bDeleteMe` check rather than a relocation step (section 4). Every rule remains
+UNVERIFIED in the running game.
+
 ## Summary
 
 | Question | Answer | Confidence | Status |
