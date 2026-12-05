@@ -1214,3 +1214,35 @@ fn bsp_hit_without_world_info_refuses_not_ported() {
     let args = x.link9([0.0; 3]);
     x.refuses(t, args, not_ported(), LEVEL_HIT);
 }
+
+#[test]
+fn truncated_or_mismatched_hit_info_returns_script_error_write_free() {
+    let (mut x, _toy) = fx(Some(Toy::default()));
+    let t = x.target();
+    let engine = x.live("Engine.Engine", "ToyEngine");
+    let phys_mat = x.live("Core.Object", "ToyDefaultPhysMat");
+    x.set(engine, "DefaultPhysMaterial", Value::Object(Some(phys_mat)));
+    x.vm.add_service(EngineObject(engine)).unwrap();
+
+    // 1. Truncated TraceHitInfo (too few field slots for Material..HitComponent) -> VmError::Script, write-free.
+    let ty = x.vm.space.classes.struct_by_path("Core.Object.TraceHitInfo").unwrap();
+    let short_hit = Value::structure(ty, vec![Value::Object(None)]);
+    let mut args = x.link9([0.0; 3]);
+    args.push(short_hit);
+    let before = x.counters();
+    match x.call(Some(t), args) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("truncated"), "{message}"),
+        other => panic!("expected VmError::Script for truncated HitInfo, got {other:?}"),
+    }
+    assert_eq!(x.counters(), before, "truncated HitInfo error must be write-free");
+
+    // 2. Mismatched struct type (Vector passed as HitInfo) -> VmError::Script, write-free.
+    let mut args = x.link9([0.0; 3]);
+    args.push(x.vector([0.0; 3]));
+    let before = x.counters();
+    match x.call(Some(t), args) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("TraceHitInfo"), "{message}"),
+        other => panic!("expected VmError::Script for mismatched HitInfo type, got {other:?}"),
+    }
+    assert_eq!(x.counters(), before, "mismatched HitInfo error must be write-free");
+}

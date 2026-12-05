@@ -275,9 +275,15 @@ fn with_xyz(space: &ObjectSpace, v: &Value, xyz: [f32; 3], what: &str) -> Result
         struct_scalar_field(space, ty, "Y", what)?.0,
         struct_scalar_field(space, ty, "Z", what)?.0,
     ];
-    let s = out.struct_mut().expect("checked by vector");
+    let s = out
+        .struct_mut()
+        .ok_or_else(|| script(format!("{what} is not a struct")))?;
     for (k, i) in at.into_iter().enumerate() {
-        s.fields[i] = Value::Float(xyz[k]);
+        let slot = s
+            .fields
+            .get_mut(i)
+            .ok_or_else(|| script(format!("{what} is missing vector field slot {i}")))?;
+        *slot = Value::Float(xyz[k]);
     }
     Ok(out)
 }
@@ -401,6 +407,22 @@ fn prepare_miss_hit_info(vm: &Vm, info_arg: &Value) -> Result<Value, VmError> {
     let s = info_arg
         .as_struct()
         .ok_or_else(|| script(format!("HitInfo is a {}, not a struct", info_arg.kind_name())))?;
+    let hit_layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| script("HitInfo struct has no layout".to_string()))?;
+    if !hit_layout
+        .path()
+        .as_str()
+        .rsplit('.')
+        .next()
+        .is_some_and(|n| n.eq_ignore_ascii_case("TraceHitInfo"))
+    {
+        return Err(script(format!(
+            "HitInfo is a {}, not a TraceHitInfo struct",
+            hit_layout.path().as_str()
+        )));
+    }
     let engine = match vm.service::<EngineObject>() {
         Some(svc) => svc
             .try_borrow()
@@ -431,19 +453,41 @@ fn prepare_miss_hit_info(vm: &Vm, info_arg: &Value) -> Result<Value, VmError> {
     {
         return Err(script("HitInfo does not declare the expected TraceHitInfo field kinds".to_string()));
     }
+    for (idx, field_name) in [
+        (idx_mat, "Material"),
+        (idx_phys, "PhysMaterial"),
+        (idx_item, "Item"),
+        (idx_lvl, "LevelIndex"),
+        (idx_bone, "BoneName"),
+        (idx_comp, "HitComponent"),
+    ] {
+        if idx >= s.fields.len() {
+            return Err(script(format!("HitInfo is truncated (missing {field_name} slot {idx})")));
+        }
+    }
 
     let none_name = space
         .names
         .find("None")
         .ok_or_else(|| script("HitInfo cannot resolve the None name without interning".to_string()))?;
     let mut out = info_arg.clone();
-    let out_s = out.struct_mut().expect("checked as struct");
-    out_s.fields[idx_mat] = Value::Object(None);
-    out_s.fields[idx_phys] = Value::Object(default_phys_mat);
-    out_s.fields[idx_item] = Value::Int(-1);
-    out_s.fields[idx_lvl] = Value::Int(-1);
-    out_s.fields[idx_bone] = Value::Name(none_name);
-    out_s.fields[idx_comp] = Value::Object(None);
+    let out_s = out
+        .struct_mut()
+        .ok_or_else(|| script("HitInfo is not a struct".to_string()))?;
+    for (idx, val, field_name) in [
+        (idx_mat, Value::Object(None), "Material"),
+        (idx_phys, Value::Object(default_phys_mat), "PhysMaterial"),
+        (idx_item, Value::Int(-1), "Item"),
+        (idx_lvl, Value::Int(-1), "LevelIndex"),
+        (idx_bone, Value::Name(none_name), "BoneName"),
+        (idx_comp, Value::Object(None), "HitComponent"),
+    ] {
+        let slot = out_s
+            .fields
+            .get_mut(idx)
+            .ok_or_else(|| script(format!("HitInfo is truncated (missing {field_name} slot {idx})")))?;
+        *slot = val;
+    }
     Ok(out)
 }
 
