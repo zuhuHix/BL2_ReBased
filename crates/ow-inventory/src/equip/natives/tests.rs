@@ -452,3 +452,31 @@ fn all_parts_is_bound_in_off_only() {
     register(&mut w.vm).unwrap();
     assert!(w.vm.iterator_for(f).is_none());
 }
+
+/// Standalone `register_remove_modifier` binds `REMOVE_MODIFIER` in Off, composes idempotently in both orders with
+/// `equip::natives::register` with zero native shadows, and binds nothing in Reference.
+#[test]
+fn register_remove_modifier_is_off_only_and_idempotent_with_zero_shadows() {
+    // Forward order: register_remove_modifier (twice) -> register.
+    let mut w1 = World::new();
+    w1.vm.audit_native_shadows();
+    register_remove_modifier(&mut w1.vm).unwrap();
+    register_remove_modifier(&mut w1.vm).unwrap();
+    register(&mut w1.vm).unwrap();
+    assert!(w1.vm.native_shadows().is_empty(), "forward order shadows: {:?}", w1.vm.native_shadows());
+    assert!(w1.vm.has_native(REMOVE_MODIFIER));
+
+    // Reverse order: register -> register_remove_modifier.
+    let mut w2 = World::new();
+    w2.vm.audit_native_shadows();
+    register(&mut w2.vm).unwrap();
+    register_remove_modifier(&mut w2.vm).unwrap();
+    assert!(w2.vm.native_shadows().is_empty(), "reverse order shadows: {:?}", w2.vm.native_shadows());
+    assert!(w2.vm.has_native(REMOVE_MODIFIER));
+
+    // Reference: binds nothing.
+    let mut r = World::new();
+    r.vm.parity = ParityMode::Reference;
+    register_remove_modifier(&mut r.vm).unwrap();
+    assert!(!r.vm.has_native(REMOVE_MODIFIER));
+}
