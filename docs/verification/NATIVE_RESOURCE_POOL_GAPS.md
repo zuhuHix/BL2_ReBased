@@ -80,7 +80,11 @@ new `CurrentValue`) invoke the **exact same virtual post-stamp hook** on `self` 
 - `ow-world/src/pools.rs` previously placed `WillowGame.ShieldResourcePool` in `KNOWN_HOOK_CLASSES` as an empty no-op
   for `SetCurrentValue`, while refusing `AmmoResourcePool` and `ExperienceResourcePool` with `NotRead`.
 - Native behaviour is the reverse:
-  - `AmmoResourcePool` and `ExperienceResourcePool` are **empty no-ops** on both `ResetIdleTimer` and `SetCurrentValue`.
+  - `AmmoResourcePool` and `ExperienceResourcePool` have an **empty post-stamp hook** (hook no-op only) on both
+    `ResetIdleTimer` and `SetCurrentValue`; each caller still performs its own guarded writes (`ResetIdleTimer` writes
+    `PoolIdleDelayStartTime`; `SetCurrentValue` writes `CurrentValue`, optional `RateRemainder`, and
+    `PoolIdleDelayStartTime` when `bIsAuthoritative` is true, and performs zero writes when `bIsAuthoritative` is
+    false).
   - `ShieldResourcePool` **must run the shield-primed hook** on **both** `ResetIdleTimer` and `SetCurrentValue`!
 - **ParityMode::Off contract:**
   - `ResetIdleTimer` and `SetCurrentValue` share one **post-stamp shield-primed hook** (distinct from
@@ -455,8 +459,11 @@ Across all 9 cooked packages, `WillowGame.WillowAIPawn` has exactly 3 classes (`
 ## 5. Synthetic test plan (for the follow-up implementation lane)
 
 1. **`ResourcePool` post-stamp hook (`ResetIdleTimer` and `SetCurrentValue`):**
-   - `AmmoResourcePool` and `ExperienceResourcePool`: both `ResetIdleTimer` and `SetCurrentValue` succeed as no-ops
-     with zero `NotRead` refusals.
+   - `AmmoResourcePool` and `ExperienceResourcePool`: both `ResetIdleTimer` and `SetCurrentValue` treat only the shared
+     post-stamp hook as a no-op with zero `NotRead` refusals, while asserting each caller's own writes when its guards
+     permit (`ResetIdleTimer` writes `PoolIdleDelayStartTime`; `SetCurrentValue` writes `CurrentValue`,
+     `PoolIdleDelayStartTime`, and optional `RateRemainder` when `bIsAuthoritative == true`, and performs zero writes
+     when `bIsAuthoritative == false`).
    - `ShieldResourcePool`: `SetCurrentValue` preserves the `bIsAuthoritative` gate (when `bIsAuthoritative == false`,
      returns with zero writes and does not invoke the hook); when `bIsAuthoritative == true`, writes `CurrentValue` and
      `PoolIdleDelayStartTime` (and `RateRemainder` on integer-only pools, without double-writing via
