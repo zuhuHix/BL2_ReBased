@@ -1135,3 +1135,20 @@ fn audit_cdos_skipped_case_insensitive_class_drop_and_reference_mode_unchanged()
     };
     assert_eq!(ref_before, ref_after);
 }
+
+/// Pre-Sol audit (#875 vs #871 `eeb302482`): `initialize_class_drops` commits atomically so a malformed pool leaves
+/// `player_class_identifiers`, `class_drops_initialized`, and `runtime_entries` completely untouched.
+#[test]
+fn initialize_class_drops_is_write_free_on_error() {
+    let (_dir, _input, mut pools, _reg, _data) = build_pkg("audit-init-atomic", |p| {
+        p.add("GD_PlayerClassId.Siren", PCID, vec![]);
+        p.add("Keyed.BadKey", KEYED, vec![("Key", V::Str("not-an-int"))]);
+    });
+    assert!(pools.player_class_identifiers().is_empty());
+    assert!(!pools.class_drops_initialized());
+    let err = pools.initialize_class_drops(None).unwrap_err();
+    assert!(matches!(err, ItemError::BadData(_)), "expected BadData, got {err:?}");
+    assert!(pools.player_class_identifiers().is_empty(), "identifiers unchanged on error");
+    assert!(!pools.class_drops_initialized(), "guard unchanged on error");
+    assert!(pools.runtime_entries.is_empty(), "runtime_entries unchanged on error");
+}

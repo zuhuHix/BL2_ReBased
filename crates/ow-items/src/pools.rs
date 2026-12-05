@@ -432,26 +432,32 @@ impl PoolData {
         &self.legacy_player_class_identifiers
     }
 
-    /// Refreshes `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` by scanning all
-    /// loaded exports in memory (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 3.1, UNVERIFIED). Does not re-run the guarded
-    /// `bClassDropsInitialized` pool fill.
-    pub fn refresh_class_identifiers(&mut self) {
-        self.player_class_identifiers.clear();
-        self.player_name_identifiers.clear();
-        self.legacy_player_class_identifiers.clear();
+    fn collect_class_identifiers(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut class_ids = Vec::new();
+        let mut name_ids = Vec::new();
+        let mut legacy_ids = Vec::new();
         for (path, class) in &self.exports {
             if is_class_default(path) {
                 continue;
             }
             match short(class) {
-                "PlayerClassIdentifierDefinition" => self.player_class_identifiers.push(path.clone()),
-                "PlayerNameIdentifierDefinition" => self.player_name_identifiers.push(path.clone()),
-                "DLCLegacyPlayerClassIdentifierDefinition" => {
-                    self.legacy_player_class_identifiers.push(path.clone());
-                }
+                "PlayerClassIdentifierDefinition" => class_ids.push(path.clone()),
+                "PlayerNameIdentifierDefinition" => name_ids.push(path.clone()),
+                "DLCLegacyPlayerClassIdentifierDefinition" => legacy_ids.push(path.clone()),
                 _ => {}
             }
         }
+        (class_ids, name_ids, legacy_ids)
+    }
+
+    /// Refreshes `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` by scanning all
+    /// loaded exports in memory (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 3.1, UNVERIFIED). Does not re-run the guarded
+    /// `bClassDropsInitialized` pool fill.
+    pub fn refresh_class_identifiers(&mut self) {
+        let (class_ids, name_ids, legacy_ids) = self.collect_class_identifiers();
+        self.player_class_identifiers = class_ids;
+        self.player_name_identifiers = name_ids;
+        self.legacy_player_class_identifiers = legacy_ids;
     }
 
     /// Runs `WillowGlobals`'s guarded runtime class-drop initialization (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 2.2
@@ -470,8 +476,11 @@ impl PoolData {
         &mut self,
         globals_definition: Option<&str>,
     ) -> Result<(), ItemError> {
-        self.refresh_class_identifiers();
+        let (class_ids, name_ids, legacy_ids) = self.collect_class_identifiers();
         if self.class_drops_initialized {
+            self.player_class_identifiers = class_ids;
+            self.player_name_identifiers = name_ids;
+            self.legacy_player_class_identifiers = legacy_ids;
             return Ok(());
         }
 
@@ -556,7 +565,6 @@ impl PoolData {
         };
 
         // 2. Pass 1: base PlayerClassIdentifiers.
-        let class_ids = self.player_class_identifiers.clone();
         for class_id in &class_ids {
             let props = self.props(class_id)?;
             if let Some(customs) = tagged(&props, "CharacterCustomizations", Kind::Array, class_id)? {
@@ -565,7 +573,6 @@ impl PoolData {
         }
 
         // 3. Pass 2: DLC LegacyPlayerClassIdentifiers.
-        let legacy_ids = self.legacy_player_class_identifiers.clone();
         for legacy_path in &legacy_ids {
             let props = self.props(legacy_path)?;
             let assoc_str = match tagged(
@@ -684,6 +691,9 @@ impl PoolData {
             }
         }
 
+        self.player_class_identifiers = class_ids;
+        self.player_name_identifiers = name_ids;
+        self.legacy_player_class_identifiers = legacy_ids;
         self.runtime_entries = runtime_entries;
         self.runtime_inner_prob_override = inner_overrides;
         self.runtime_legacy_class_mods = legacy_mods;
