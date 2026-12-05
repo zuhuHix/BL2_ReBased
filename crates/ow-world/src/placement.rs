@@ -940,12 +940,23 @@ pub(crate) fn box_sweep_in(
 /// The spot search for a spawn of `template` at `location` (module documentation, steps 2 and 3): the location to
 /// make the actor at, or `None` when the search fails. Reads only; it runs before anything is made.
 pub fn spot_search(vm: &Vm, template: ObjRef, location: &Value) -> Result<Option<Value>, VmError> {
+    spot_search_for(vm, template, location, true)
+}
+
+/// The spot search (`UWorld::FindSpot`, **UNVERIFIED**) for a live `actor` (such as `Actor.SetLocation`): uses live
+/// `GetBoundingCylinder` (`is_template = false`, so `Pawn` reads `CollisionComponent` -> `Actor`'s rule rather than
+/// template `Pawn.CylinderComponent`). Reads only.
+pub fn spot_search_live(vm: &Vm, actor: ObjRef, location: &Value) -> Result<Option<Value>, VmError> {
+    spot_search_for(vm, actor, location, false)
+}
+
+fn spot_search_for(vm: &Vm, actor: ObjRef, location: &Value, is_template: bool) -> Result<Option<Value>, VmError> {
     let space = &vm.space;
     let Some(model) = collision_model(vm)? else {
         return Err(NotYet::layer_absent(SPOT_SEARCH, LAYER, RECORD).into());
     };
-    let e = extent(vm, template)?;
-    let complex = flag(space, template, "bCollideComplex")?;
+    let e = extent_for(vm, actor, is_template)?;
+    let complex = flag(space, actor, "bCollideComplex")?;
     let l0 = vector(space, location)?;
     let q = Queries { model: model.as_ref(), vm: Some(vm) };
     match search(&q, e, l0, complex)? {

@@ -1204,6 +1204,8 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
 
     // 10g. Headless teleport ON + collision service WITH geometry -> SetLocation, NoFailSetPawnLocation, and SetRotation refuse!
     let mut g = fx(ParityMode::Off);
+    let g_actor_cls = g.vm.find_class("Engine.Actor").unwrap();
+    g.vm.add_service(ow_world::actors::Actors::new(g_actor_cls)).unwrap();
     install_collision(&mut g.vm, Rc::new(WithGeometry)).unwrap();
     enable_headless_no_geometry_teleport(&mut g.vm).unwrap();
     let gwpc = make(&mut g.vm, g.willow_player_controller, "WPC");
