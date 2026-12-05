@@ -27,7 +27,7 @@
 //! 7. **Source e** (no `SkeletalMesh`): keeps [`TEMPLATE`] (`NotRead`, Hub port guard until `new` applies templates).
 //! 8. **Source f**: `this.SkeletalMesh`'s stored bounds through [`stored_box`].
 //!
-//! **World transform** (`CalcLocalToWorld` + `FBoxSphereBounds::TransformBy`, section 1.6): computes the exact row-vector
+//! **World transform** (local-to-world and bounds transform, section 1.6): computes the exact row-vector
 //! `LocalToWorld` matrix from `Owner` (`DrawScale`, `DrawScale3D`, `PrePivot`, `Rotation`, `Location`), `Absolute*`
 //! flags, component (`Scale` / `bRemoveRootBoneScale`, `Scale3D`, `Rotation`, `Translation`), and mesh asset
 //! (`Origin`, `RotOrigin` when `bForceRawOffset == 0` and not parent-transform-driven). Socket/bone parent attachment
@@ -190,7 +190,9 @@ pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32
                 message: HIDDEN_NO_MESH.to_string(),
             });
         };
-        let parent = resident_object(vm, c, "ParentAnimComponent")?;
+        // Source a / local_to_world only checks whether `ParentAnimComponent` is set (never reads its fields),
+        // so an unloaded parent handle must not trigger a spurious residency refusal here.
+        let parent = object(space, c, "ParentAnimComponent")?;
         return stored_box(vm, owner, c, mesh, c, Some(mesh), parent);
     }
     // 5. Source b (section 1.5: ParentAnimComponent fixed bounds + ParentAnimComponent.RootBoneTranslation).
@@ -225,7 +227,7 @@ pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32
     }
 }
 
-/// Computes `USkeletalMeshComponent::CalcLocalToWorld` for component `c` on receiver `owner` (section 1.6). Read-only.
+/// Computes the skeletal component local-to-world matrix for component `c` on receiver `owner` (section 1.6). Read-only.
 fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, parent: Option<ObjRef>) -> Result<Mat4, VmError> {
     let space = &vm.space;
     let component_owner = object(space, c, "Owner")?;

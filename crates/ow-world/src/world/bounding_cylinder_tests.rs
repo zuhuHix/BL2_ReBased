@@ -2161,3 +2161,26 @@ fn overlapping_out_aliases_reject_parent_child_and_allow_same_scalar_float() {
     let ret = x.same("same scalar float out", |x| x.vm.call(same_f, Some(nav), vec![]).unwrap().ret);
     assert_eq!(ret, Value::Float(42.0), "height must overwrite radius when both outs alias the same float");
 }
+
+/// Pre-Sol audit fix: Source a (`HiddenGame` / `bComponentUseFixedSkelBounds`) never reads any field of
+/// `ParentAnimComponent`, so an unloaded `ParentAnimComponent` must succeed when `bTransformFromAnimParent == 0`
+/// and return `LayerAbsent(BONES_LAYER)` (not `NotRead(NOT_LOADED)`) when `bTransformFromAnimParent != 0`.
+#[test]
+fn source_a_does_not_require_unloaded_parent_anim_component_resident() {
+    let mut x = fx();
+    let (pickup, c) = x.skeletal();
+    x.unit_scales(pickup, c, 1.0);
+    let mesh = x.mesh_export();
+    x.set(c, "SkeletalMesh", Value::Object(Some(mesh)));
+    x.set(c, "bComponentUseFixedSkelBounds", Value::Bool(true));
+    let bounds = MeshBounds { origin: [1.0, 2.0, 3.0], extent: [4.0, 5.0, 6.0], bones: 0 };
+    x.bounds_source(bounds);
+    let lazy_parent = x.lazy("HolderCyl");
+    x.set(c, "ParentAnimComponent", Value::Object(Some(lazy_parent)));
+
+    let want = box_cylinder(&[(bounds.origin, bounds.extent)]);
+    x.answers(pickup, (want[0], want[2]), "Source a ignores unloaded ParentAnimComponent when bTransformFromAnimParent == 0");
+
+    x.set(c, "bTransformFromAnimParent", Value::Int(1));
+    x.refuses(pickup, Missing::LayerAbsent(SKEL_BONES_LAYER), WORLD_TRANSFORM, GAPS_RECORD);
+}

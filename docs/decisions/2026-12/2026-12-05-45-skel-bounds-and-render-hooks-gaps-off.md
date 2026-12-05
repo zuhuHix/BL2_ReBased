@@ -31,7 +31,7 @@ Implement all resolved and reclassified rules in `ParityMode::Off` only (`Parity
    - **Source b (`PARENT_ROOT`):** read `ParentAnimComponent.RootBoneTranslation` (ignoring `this.RootBoneTranslation`),
      transform `ParentAnimComponent.SkeletalMesh.Bounds` by `this.LocalToWorld`, run step 6's per-bone check on `this`,
      and scale extent by `this.BoundsScale`.
-   - **`WORLD_TRANSFORM`:** implement full `CalcLocalToWorld` + `FBoxSphereBounds::TransformBy` using deterministic
+   - **`WORLD_TRANSFORM`:** implement full local-to-world and box-bounds transform using deterministic
      `ow_core::num::{sin_f64, cos_f64, sqrt_f64}` (`Owner` `DrawScale`/`DrawScale3D`/`PrePivot`/`Rotation`/`Location`,
      `AbsoluteTranslation`/`AbsoluteScale`/`AbsoluteRotation`, `Scale`/`bRemoveRootBoneScale`/`Scale3D`/`Rotation`/
      `Translation`, and `SkeletalMesh.Origin`/`RotOrigin` gated on `bForceRawOffset == 0`); refuse socket/bone parent
