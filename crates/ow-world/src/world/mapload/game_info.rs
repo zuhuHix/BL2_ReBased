@@ -319,8 +319,10 @@ pub fn installed_default_server_game(root: &Path) -> Result<Option<String>, VmEr
 fn strip_class_syntax(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() >= 7
-        && trimmed[..5].eq_ignore_ascii_case("class")
-        && trimmed.as_bytes()[5] == b'\''
+        && trimmed
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|b| b[..5].eq_ignore_ascii_case(b"class") && b[5] == b'\'')
         && trimmed.ends_with('\'')
     {
         &trimmed[6..trimmed.len() - 1]

@@ -586,6 +586,64 @@ fn non_resident_engine_and_player_refuse_write_free() {
     });
 }
 
+/// Pre-Sol audit (#924):
+/// - `strip_class_syntax` does not panic when a non-ASCII UTF-8 string crosses byte offset 5;
+/// - `bring_up_for_play` refuses an unloaded `WorldInfo.Game` write-free in preflight;
+/// - `NM_Client` `spawn_play_actor` validates `LocalPlayer.bSentSplitJoin` write-free before spawning.
+#[test]
+fn utf8_class_syntax_and_mapload_preflight_boundaries() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::PropertyDecl;
+    use crate::world::mapload::bringup::bring_up_for_play;
+    use crate::world::mapload::player::{NetIdAnswer, PlayActorInput, spawn_play_actor};
+
+    // 1. Multi-byte UTF-8 where byte 5 falls inside a char ("éééé" = 8 bytes).
+    assert_eq!(strip_class_syntax("éééé"), "éééé");
+    assert_eq!(strip_class_syntax("Class'Engine.GameInfo'"), "Engine.GameInfo");
+    assert_eq!(strip_class_syntax("class'é.é'"), "é.é");
+
+    run(|| {
+        // 2. Unloaded WorldInfo.Game refuses write-free in bring_up_for_play (no TimeSeconds/bBegunPlay writes).
+        let mut f = fx_in(false, ParityMode::Off);
+        load_everywhere(&mut f);
+        let gi_cls = f.class("Probe");
+        let short_gi = f.w.vm.space.alloc_stand_in(gi_cls, "ShortGI", Origin::Default { class: gi_cls }).unwrap();
+        actors::set_field(&mut f.w.vm.space, f.wi, "Game", Value::Object(Some(short_gi))).unwrap();
+        let mark = WriteMark::now(&f.w.vm);
+        unmarked(bring_up_for_play(&mut f.w, EVERY).unwrap_err(), Missing::NotRead);
+        assert!(mark.still(&f.w.vm), "bring_up_for_play write-free on unloaded WorldInfo.Game");
+
+        // 3. Mistyped LocalPlayer.bSentSplitJoin refuses write-free on NM_Client before spawning PlayerController.
+        let obj = f.class("Object");
+        let bad_lp_cls = f
+            .w
+            .vm
+            .space
+            .classes
+            .define(
+                "Engine.BadLocalPlayer",
+                Some(obj),
+                vec![
+                    PropertyDecl::new(f.w.vm.space.names.intern("Actor"), PropKind::Object { class: obj }),
+                    PropertyDecl::new(f.w.vm.space.names.intern("bSentSplitJoin"), PropKind::Int),
+                ],
+            )
+            .unwrap();
+        let bad_lp = f.w.vm.space.alloc(bad_lp_cls, "BadLP", None, Origin::Runtime).unwrap();
+        actors::set_field(&mut f.w.vm.space, f.wi, "NetMode", Value::Byte(NET_MODE_CLIENT)).unwrap();
+        let players = [bad_lp];
+        let input = PlayActorInput {
+            url: "Map_P",
+            game_players: &players,
+            net_id: NetIdAnswer::Empty,
+            remote_role: Some(1),
+        };
+        let mark = WriteMark::now(&f.w.vm);
+        assert!(matches!(spawn_play_actor(&mut f.w, bad_lp, &input), Err(VmError::Script { .. })));
+        assert!(mark.still(&f.w.vm), "NM_Client mistyped bSentSplitJoin fails write-free");
+    });
+}
+
 // ------------------------------------------------------------------------------------------ installed
 
 /// Sanctuary on the installed game (`OW_BL2_ROOT`) in Off through the map route: the map load, the game info routine

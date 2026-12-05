@@ -142,6 +142,10 @@ fn preflight(world: &World, player: ObjRef, input: &PlayActorInput<'_>) -> Resul
     actors::object(space, player, "Actor")?;
     let net_mode = actors::byte(space, info, "NetMode")?;
     if net_mode == NET_MODE_CLIENT {
+        let player_class = space.heap.get(player)?.class;
+        if space.prop(player_class, "bSentSplitJoin").is_some() {
+            actors::flag(space, player, "bSentSplitJoin")?;
+        }
         let index = match input.game_players.iter().position(|&p| p == player) {
             Some(pos) => u8::try_from(pos).map_err(|_| data_error(format!("a player index of {pos}")))?,
             None => u8::MAX,

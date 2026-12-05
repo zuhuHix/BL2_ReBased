@@ -360,6 +360,9 @@ struct BringUpPreflight {
 fn preflight_bring_up(world: &World, options: BringUpOptions) -> Result<BringUpPreflight, VmError> {
     let reach = begin_play_reach(world)?;
     let game = game_info(world)?;
+    if let Some(g) = game {
+        require_resident(&world.vm, g, "bring_up_for_play (GameInfo)")?;
+    }
     let info = world_info_of(world)?.ok_or_else(|| VmError::Script {
         function: "bring_up_for_play".into(),
         message: "no WorldInfo".into(),
