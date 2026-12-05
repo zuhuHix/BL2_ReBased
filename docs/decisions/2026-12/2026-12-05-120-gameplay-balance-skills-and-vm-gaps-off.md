@@ -1,0 +1,66 @@
+## 2026-12-05: Close 13 gameplay, balance, skills, and VM NotRead stops in ParityMode::Off
+
+AI-assisted (Antigravity). Lane `IMPL-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS`, clean-room implementation from analyst
+spec `docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` (PR `#991`, commit `cd4a5cf86`). No executable
+or raw Ghidra output was read. No dependency and no bounds check changed. **`ParityMode::Reference` is unchanged.**
+All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-sdk`.
+
+- **Why:** Across six runtime crates (`ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, `ow-vm`), 13
+  remaining `NotYet { Missing::NotRead }` boundaries had been documented by PR `#991`. Closing them in
+  `ParityMode::Off` removes unread native stops across attribute value resolvers, balance caps/curves/DLC region tables,
+  pawn default physics / collision copying / starting-value categories, mission subclass queries, skill deactivation,
+  and VM string-to-float casts and local delegate calls.
+- **What (all `ParityMode::Off` only; `ParityMode::Reference` unchanged; `0 native_shadows()`):**
+  1. **`ow-attr` (`crates/ow-attr/src/value_resolvers/manufacturer.rs`, `weapon_type.rs`, `player_skill.rs`):**
+     - `ManufacturerAttributeValueResolver` and `WeaponTypeAttributeValueResolver`: in `ParityMode::Off`, type-check the
+       context against the expected base classes (`WillowInventory`/`WillowWeapon`/`WillowItem` for manufacturer,
+       `WillowWeapon` for weapon type) and return `Ok(None)` when the context does not match or lacks `DefinitionData`
+       so `select()` evaluates `ValueIfNotMatched` (`ParityMode::Reference` keeps `NotRead`).
+     - `PlayerSkillAttributeValueResolver`: in `ParityMode::Off`, `AssociatedSkill == None` returns `Ok(0.0)` without
+       querying `EngineQuery::PlayerSkill` (`ParityMode::Reference` keeps `NotRead`).
+  2. **`ow-balance` (`crates/ow-balance/src/cap.rs`, `curve.rs`, `stage.rs`):**
+     - `item_stage_cap`: removes the partial-upgrade `NotRead`; computes `cap = max_exp_level(upgrades).get()` and adds
+       `min(op, 10)` only when `cap == 80`, otherwise returns `GameStage(cap)` with zero OP bonus.
+     - `ExpPointsRequiredForLevel` (`curve.rs`): replaces the narrow shape gate with full `AttributeInitializationData`
+       evaluation via `AttributeSystem::evaluate_init(..., world_info, None, cx)`, subtracting and clamping at `0` only
+       when the level-1 baseline evaluates above `0`.
+     - `region_game_stage` (`stage.rs`): in `ParityMode::Off`, clamps the playthrough index against
+       `GlobalsDefinition.RegionBalanceData.len() - 1`, reads `DownloadableExpansionDefinition.RegionBalanceData` when
+       `DlcExpansion` is set, bounds-checks `idx < dlc_rows.len()` (else `RegionStage::DEFAULT`), and runs the shared
+       region scan (`ParityMode::Reference` keeps `NotRead`).
+  3. **`ow-combat` (`crates/ow-combat/src/default_physics.rs`, `starting_values.rs`):**
+     - `default_physics::resident`: reclassifies the confirmed load-free residency guard from `Missing::NotRead` to
+       `Missing::LayerAbsent("ow-defs")`.
+     - `default_physics::default_physics`: non-`WillowAIPawn` pawns (`WillowPawn`, `WillowPlayerPawn`) use
+       `archetype.Physics` when `!= PHYS_None`, else `PHYS_Falling`.
+     - `default_physics::plan`: missing or non-`Engine.Pawn` `ObjectArchetype` returns an exact no-op (`Ok(None)`).
+     - `default_physics::plan` / `past_the_gates`: implements `Actor.SetCollision` for flag-only updates (`bBlockActors`,
+       `bIgnoreEncroachers`) and `bCollideActors` `true -> false` (reciprocal `Touching` drain + `UnTouch`, flag writes,
+       `CollisionChanged()` if declared, `bNetDirty = true` if declared), while `bCollideActors` `false -> true` refuses
+       write-free as `Missing::LayerAbsent("spatial collision")`. Post-write/code-load errors carry
+       `after_partial_writes`.
+     - `starting_values`: validates and walks `WillowCharacterClassDefinition.AttributeStartingValuesNew`
+       (`array<AttributeCategory { Category: string, Attributes: array<AttributeBaseValueData> }>`) right after
+       `AttributeStartingValues` per class in parent-first order.
+  4. **`ow-mission` (`crates/ow-mission/src/side_missions.rs`):**
+     - Removes the `if class != base` `NotRead` guard while keeping `is_child_of(class, base)` so
+       `WillowPlayerController` and `WillowPendingLevelPlayerController` share the playthrough query.
+  5. **`ow-skills` (`crates/ow-skills/src/action_skill/manager.rs`):**
+     - Replaces the `NotRead` stop in `SkillEffectManager.DeactivateAllSkillsForInstigator(Controller)` with a live-index
+       loop (`i = 0; i < ActiveSkills.len(); i += 1`) checking residency, matching `skill.SkillInstigator == controller`
+       (including `None == None`), and invoking `Skill.Deactivate()` with zero arguments, marking post-write/code-load
+       refusals with `after_partial_writes`.
+  6. **`ow-vm` (`crates/ow-vm/src/interp/convert.rs`, `delegate.rs`):**
+     - `CST_StringToFloat` (`convert.rs`): in `ParityMode::Off`, `c_strtod_for` matches `MSVCR100.DLL::_wtof` (hex-float
+       prefixes, `inf`/`infinity`, and `nan` parse to `0.0`); `ParityMode::Reference` keeps `c_strtod` unchanged.
+     - `DelegateFunction` opcode 42 (`delegate.rs`): in `ParityMode::Off`, removes the `NotRead` guard on bound local
+       delegates so local and instance delegates share one unified dispatch path, clears pending-kill/destroyed delegate
+       slots in place with a script warning and fallback, and dispatches `FunctionName` on `ctx` when `Object == None`
+       and `FunctionName != None`; `ParityMode::Reference` is unchanged.
+- **Verification:**
+  - Automated unit and synthetic-package tests across `ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`,
+    `ow-vm`, and the full workspace (`cargo test --workspace --no-fail-fast`, `cargo build --workspace`,
+    `python tests/crate_edges_test.py`, `python tools/decisions_index.py --check --baseline origin/main`,
+    `python tools/leak_gate.py --range origin/main..HEAD`, `git diff --check`).
+  - Visual validation: none (logic/runtime changes only).
+  - Real-game validation: none run; all 13 rules stay **UNVERIFIED** in the running game.

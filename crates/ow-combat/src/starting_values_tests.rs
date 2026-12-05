@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
-use ow_core::{Missing, ObjectPath, ParityMode};
+use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
@@ -24,7 +24,7 @@ use ow_vm::error::VmError;
 use super::*;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const KINDS: [&str; 7] = ["Object", "Float", "Struct", "Array", "Int", "Byte", "Bool"];
+const KINDS: [&str; 8] = ["Object", "Float", "Struct", "Array", "Int", "Byte", "Bool", "Str"];
 /// The holder's fields, each naming one export.
 const HELD: [&str; 13] = [
     "Attr", "BaseAttr", "Def", "ParentAttr", "OwnAttr", "Broken", "NestAttr", "OperandAttr", "IfTrueAttr", "DefaultAttr",
@@ -82,7 +82,10 @@ fn engine(categories: bool) -> Vec<u8> {
     toy_array_of(&mut t, class, "AttributeStartingValues", "Struct", entry);
     t.prop("Object", class, "AttributeParentClass", 0, class);
     if categories {
-        toy_array_of(&mut t, class, "AttributeStartingValuesNew", "Struct", entry);
+        let cat = toy_struct(&mut t, class, "AttributeCategory", None);
+        t.prop("Str", cat, "Category", 0, 0);
+        toy_array_of(&mut t, cat, "Attributes", "Struct", entry);
+        toy_array_of(&mut t, class, "AttributeStartingValuesNew", "Struct", cat);
     }
     let archetype = t.class("ToyPawn", object);
     t.prop("Object", archetype, "AIClass", 0, class);
@@ -322,9 +325,10 @@ fn a_mistyped_list_is_a_script_error_with_nothing_loaded() {
     assert!(matches!(preload_from(&mut x.vm, plain), Err(VmError::Script { .. })));
 }
 
-// Test 4: the categories.
+// Test 4: AttributeStartingValuesNew categories are walked right after AttributeStartingValues per class
+// (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.2).
 #[test]
-fn a_non_empty_category_list_is_not_read_before_any_definition_loads() {
+fn attribute_starting_values_new_categories_are_preloaded_in_parent_first_order() {
     let mut x = fx_with(ParityMode::Off, true);
     let archetype = x.chain();
     let class = {
@@ -335,19 +339,34 @@ fn a_non_empty_category_list_is_not_read_before_any_definition_loads() {
             other => panic!("{other:?}"),
         }
     };
-    // Declared but empty: no refusal (a fixture of its own, so the run above loads nothing here).
+    // Declared but empty: preloads the standard 7 objects.
     let mut y = fx_with(ParityMode::Off, true);
     let other = y.chain();
     assert_eq!(preload_from(&mut y.vm, other).unwrap(), 7, "an empty category list refuses nothing");
-    let e = x.entry(x.held[0], None, None);
-    x.set(class, "AttributeStartingValuesNew", Value::array(vec![e]));
-    let before = x.vm.defs.load_transitions();
-    match preload_from(&mut x.vm, archetype) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, CATEGORIES)),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(x.vm.defs.load_transitions(), before, "no definition loaded");
-    assert!(x.unloaded(x.held[0]));
+
+    // Non-empty AttributeStartingValuesNew holding an AttributeCategory { Category: "Combat", Attributes: [own] }
+    // preloads `own` right after `AttributeStartingValues`.
+    let own = x.held[4];
+    assert!(x.unloaded(own));
+    let e = x.entry(own, None, None);
+    let cat_sid = x
+        .vm
+        .space
+        .classes
+        .struct_by_path("Engine.AIClassDefinition.AttributeCategory")
+        .unwrap();
+    let mut cat = x
+        .vm
+        .space
+        .classes
+        .default_value(&PropKind::Struct(cat_sid))
+        .unwrap();
+    put(&x.vm, &mut cat, "Category", Value::string("Combat"));
+    put(&x.vm, &mut cat, "Attributes", Value::array(vec![e]));
+    x.set(class, "AttributeStartingValuesNew", Value::array(vec![cat]));
+
+    assert_eq!(preload_from(&mut x.vm, archetype).unwrap(), 8);
+    assert!(!x.unloaded(own), "AttributeStartingValuesNew category entry must be preloaded");
 }
 
 // Test 5: a failed load is logged and left.

@@ -8,11 +8,11 @@
 //! world gives until the skill lanes land, never a guessed 0. That the grade is the skill object's `Grade` is
 //! UNVERIFIED (the tree's layout is not read).
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 
 use crate::api::{AttrError, EngineQuery, EvalCx, ValueResolver};
-use crate::eval::{number, object, required};
+use crate::eval::{number, object, parity, required};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct PlayerSkill;
@@ -31,6 +31,11 @@ impl ValueResolver for PlayerSkill {
             &required(cx, resolver, "AssociatedSkill")?,
         )?
         else {
+            // NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §1.2 (UNVERIFIED in game): GetSkillState hashes
+            // AssociatedSkill == None into SkillDefinitionToIndex, misses, and returns 0.0. Reference unchanged.
+            if parity(cx) == ParityMode::Off {
+                return Ok(0.0);
+            }
             return Err(NotYet::not_read(
                 "PlayerSkillAttributeValueResolver with no AssociatedSkill",
                 super::RECORD,

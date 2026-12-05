@@ -12,26 +12,81 @@
 //! 2026-10-23 (NATIVE_WEAPON_RULES.md section 5) went through. A context with no `DefinitionData` (not an item) is
 //! `NotYet { NotRead }`; an item with no manufacturer matches no entry. Status: UNVERIFIED.
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
 use super::RECORD;
 use crate::api::{AttrError, EvalCx, ValueResolver};
-use crate::eval::{class_path, elements, evaluate_value, field, name, object, property, required};
+use crate::eval::{class_path, elements, evaluate_value, field, name, object, parity, property, required};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct Manufacturer;
 
-/// The context item's `DefinitionData` field `name` (an object reference), or `NotYet { NotRead }` for a context
-/// that is not an item (no `DefinitionData`).
+fn is_a_name(space: &ObjectSpace, obj: ObjRef, wanted: &str) -> Result<bool, AttrError> {
+    let mut cursor = Some(space.heap.get(obj)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            break;
+        }
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().name().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// The context item's `DefinitionData` field `name` (an object reference):
+/// - `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §1.1, UNVERIFIED in game): checks the expected
+///   base class (`expected_classes`: `WillowInventory`/`WillowWeapon`/`WillowItem` for manufacturer, `WillowWeapon` for
+///   weapon type); returns `Ok(None)` when `context` does not inherit from it or lacks `DefinitionData` / `name`, so
+///   [`select`] evaluates `ValueIfNotMatched`.
+/// - `ParityMode::Reference`: keeps the pre-gaps `NotYet { NotRead }` refusal when `DefinitionData` is absent.
 pub(super) fn definition_data_object(
     cx: &mut EvalCx<'_>,
     resolver_class: &str,
+    expected_classes: &[&str],
     context: ObjRef,
-    name: &str,
+    field_name: &str,
 ) -> Result<Option<ObjRef>, AttrError> {
+    let mode = parity(cx);
+    if mode == ParityMode::Off {
+        let space = cx.world.parts().space;
+        let mut matched_class = false;
+        for &wanted in expected_classes {
+            if is_a_name(space, context, wanted)? {
+                matched_class = true;
+                break;
+            }
+        }
+        if !matched_class {
+            return Ok(None);
+        }
+        let Some(data) = property(cx, context, "DefinitionData")? else {
+            return Ok(None);
+        };
+        let space = cx.world.parts().space;
+        let Value::Struct(sv) = &data else {
+            return Ok(None);
+        };
+        let Some(layout) = space.classes.struct_layout(sv.ty) else {
+            return Ok(None);
+        };
+        let Some((idx, _)) = space.names.find(field_name).and_then(|n| layout.field(n)) else {
+            return Ok(None);
+        };
+        let Some(val) = sv.fields.get(idx as usize) else {
+            return Ok(None);
+        };
+        return object(field_name, val);
+    }
     let Some(data) = property(cx, context, "DefinitionData")? else {
         let class = class_path(cx.world.parts().space, context);
         return Err(NotYet::not_read(
@@ -41,7 +96,7 @@ pub(super) fn definition_data_object(
         .into());
     };
     let space = cx.world.parts().space;
-    object(name, field(space, &data, name)?)
+    object(field_name, field(space, &data, field_name)?)
 }
 
 /// Evaluates the `ValueIfMatched` of the first entry of `entries` that `matches`, else the resolver's
@@ -84,6 +139,7 @@ impl ValueResolver for Manufacturer {
         let maker = definition_data_object(
             cx,
             "ManufacturerAttributeValueResolver",
+            &["WillowInventory", "WillowWeapon", "WillowItem"],
             context,
             "ManufacturerDefinition",
         )?;

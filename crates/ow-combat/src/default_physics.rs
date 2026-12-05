@@ -8,14 +8,13 @@
 //!
 //! **The gates** are [`crate::hit::pools::set_default_physics`]'s, unchanged. Past them, **the preflight** (write-free
 //! and load-free; each field read with its declared kind, else `VmError::Script`; each object read resident, else
-//! [`NOT_LOADED`]):
-//! 1. the archetype: the untouched copy the spawn recorded for this pawn ([`crate::hit::archetype_of`]); none is
-//!    [`NO_ARCHETYPE`] (`NotRead`);
-//! 2. the default physics, `WillowAIPawn`'s rule (another pawn class's default physics is not read: [`NOT_AI`]):
-//!    no `AIClass` `PHYS_Falling`; the class's `bIsTurret` `PHYS_None`; no `MyWillowMind`, or a mind with no
-//!    `WillowNav`, the class's `Physics`; else, the handle "flying" (its `FlightMode` neither 0 nor 4) or the class's
-//!    `Physics` `PHYS_Flying`, `PHYS_Flying`, otherwise `PHYS_NavMeshWalking`. The modes are named by the pawn's
-//!    declared `EPhysics`;
+//! [`NOT_LOADED`] as `LayerAbsent("ow-defs")`):
+//! 1. the archetype: the untouched copy the spawn recorded for this pawn ([`crate::hit::archetype_of`]); none or not an
+//!    `Engine.Pawn` is an exact no-op;
+//! 2. the default physics: `WillowAIPawn` (and its children `WillowAICranePawn`, `DeployableTurretActor`) uses the AI
+//!    class / mind / nav rule (no `AIClass` `PHYS_Falling`; `bIsTurret` `PHYS_None`; no `MyWillowMind` or `WillowNav`,
+//!    class `Physics`; else flying handle or flying class `PHYS_Flying`, otherwise `PHYS_NavMeshWalking`); `WillowPawn`
+//!    and `WillowPlayerPawn` use `archetype.Physics` when `!= PHYS_None`, else `PHYS_Falling`;
 //! 3. `Actor.SetPhysics`' own preflight for that mode ([`ow_world::world::set_physics::preflight_check`]): its
 //!    refusals (the base search, the nav-mesh check) come here, before any write;
 //! 4. the collision copy is skipped only when both queries hold: query 1 the pawn's `bCloaked` (a byte, set when not
@@ -24,31 +23,38 @@
 //!    `bCloakingRequiresShields` false when the maximum shield is above 0 and the current below 0.0001; otherwise true.
 //!    The shield: the `ShieldArmor` pool's `CurrentValue` / `MaxValue` when the reference names a live pool (the port's
 //!    pool handle rule), else `ShieldVar` / `ShieldMaxVar`;
-//! 5. the copy itself: the three flags (`bCollideActors`, `bBlockActors`, `bIgnoreEncroachers`) equal to the
-//!    archetype's, nothing; otherwise `Actor.SetCollision`'s `NotRead` ([`SET_COLLISION`]).
+//! 5. the copy itself (`Actor.SetCollision`): the three flags (`bCollideActors`, `bBlockActors`, `bIgnoreEncroachers`)
+//!    equal to the archetype's, nothing; `bCollideActors` `false -> true` refuses write-free with
+//!    `LayerAbsent("spatial collision")` ([`SPATIAL_COLLISION_ENABLE`]); `true -> false` drains `Touching` reciprocally
+//!    with `UnTouch`, writes the three flags, calls `CollisionChanged()` if declared, and sets `bNetDirty = true` if
+//!    declared; flag-only changes (`bBlockActors` / `bIgnoreEncroachers`) write the flags, call `CollisionChanged()`,
+//!    and set `bNetDirty = true`.
 //!
-//! **The commit:** the physics set through the bound `Actor.SetPhysics` (its own rule and its own prefix), then
-//! `bCollideWorld` from the archetype. `SetDefaultPhysics` writes nothing before the physics set, so a refusal decided
-//! in the preflight carries no prefix.
+//! **The commit:** the physics set through the bound `Actor.SetPhysics`, then `bCollideWorld` from the archetype, then
+//! the collision copy when planned. `SetDefaultPhysics` writes nothing before the commit, so a refusal decided in the
+//! preflight carries no prefix; any error after a write or class-code load carries `after_partial_writes`.
 //!
 //! **The can-cloak flag:** a VM-wide value in the combat state, initially true; `StaticCanCloak` reads it and
 //! `StaticSetCanCloak` writes it.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
+use ow_world::pools::{Counters, after_partial_writes};
 
 use crate::hit::bind_fn;
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_SET_DEFAULT_PHYSICS_AND_SPAWN_BALANCE.md (section 2)";
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md (section 3.1)";
 pub const NO_ARCHETYPE: &str = "SetDefaultPhysics: the pawn's archetype";
 pub const NOT_LOADED: &str = "SetDefaultPhysics: an object the store has not loaded (a load is a write)";
 pub const NOT_AI: &str = "SetDefaultPhysics: the default physics of a pawn that is not a WillowAIPawn";
 pub const SET_COLLISION: &str = "SetDefaultPhysics: the collision copy (Actor.SetCollision with a change)";
+pub const SPATIAL_COLLISION_ENABLE: &str = "Actor.SetCollision: FindTouchingActors spatial overlap query";
 pub const CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticCanCloak";
 pub const SET_CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticSetCanCloak";
 const WHAT: &str = "WillowPawn.SetDefaultPhysics";
@@ -102,7 +108,8 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
-        return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
+        // NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1: confirmed load-free (no LoadObject in native).
+        return Err(NotYet::layer_absent(NOT_LOADED, "ow-defs", GAPS_RECORD).into());
     }
     Ok(())
 }
@@ -136,12 +143,20 @@ pub(crate) fn physics_mode(vm: &Vm, o: ObjRef, name: &str) -> Result<u8, VmError
     u8::try_from(at).map_err(|_| bad(format!("{name} is past a byte")))
 }
 
-/// The default physics (module documentation, step 2). Reads only.
-fn default_physics(vm: &Vm, pawn: ObjRef) -> Result<u8, VmError> {
-    if !is_a(vm, pawn, "WillowGame.WillowAIPawn")? {
-        return Err(NotYet::not_read(format!("{NOT_AI} ({})", path(vm, pawn)), RECORD).into());
-    }
+/// The default physics (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1, UNVERIFIED in game):
+/// - `WillowAIPawn` (and its children `WillowAICranePawn`, `DeployableTurretActor`): AI class / mind / nav rule.
+/// - `WillowPawn` and `WillowPlayerPawn`: archetype's `Physics` when non-`PHYS_None`, else `PHYS_Falling`.
+/// Reads only.
+fn default_physics(vm: &Vm, pawn: ObjRef, archetype: ObjRef) -> Result<u8, VmError> {
     let mode = |name: &str| physics_mode(vm, pawn, name);
+    if !is_a(vm, pawn, "WillowGame.WillowAIPawn")? {
+        let arch_phys = byte(vm, archetype, "Physics")?;
+        return if arch_phys != mode("PHYS_None")? {
+            Ok(arch_phys)
+        } else {
+            mode("PHYS_Falling")
+        };
+    }
     let Some(class) = object(vm, pawn, "AIClass")? else {
         return mode("PHYS_Falling");
     };
@@ -208,40 +223,293 @@ fn cloak_allowed(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
     Ok(true)
 }
 
+/// Collision copy plan when `Actor.SetCollision` runs (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1).
+struct CollisionPlan {
+    collide_actors: bool,
+    block_actors: bool,
+    ignore_encroachers: bool,
+    p_col: PropId,
+    p_block: PropId,
+    p_ignore: PropId,
+    p_dirty: Option<PropId>,
+    drain_touching: bool,
+    collision_changed: Option<FuncId>,
+    need_load_collision_changed: bool,
+}
+
 /// What the commit does.
 struct Plan {
     mode: u8,
     collide_world: bool,
+    p_collide_world: PropId,
+    collision: Option<CollisionPlan>,
 }
 
-/// The preflight past the gates (module documentation). Reads only.
-fn plan(vm: &Vm, pawn: ObjRef) -> Result<Plan, VmError> {
-    let archetype = crate::hit::archetype_of(vm, pawn)?.ok_or_else(|| VmError::from(NotYet::not_read(NO_ARCHETYPE, RECORD)))?;
+fn scalar_bool_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, bool), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", path(vm, o))))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} undeclared")))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return Err(bad(format!("{name} is not declared as a scalar bool")));
+    }
+    let Value::Bool(b) = vm.space.read(o, PropAddr::scalar(p))? else {
+        return Err(bad(format!("{name} does not hold a bool")));
+    };
+    Ok((p, *b))
+}
+
+fn chain_declares_function(vm: &Vm, o: ObjRef, fn_name: &str) -> Result<bool, VmError> {
+    let lower = fn_name.to_ascii_lowercase();
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        if let Some(key) = vm.defs.code().key_of(c)
+            && vm.defs.code().class(key).functions.contains_key(&lower)
+        {
+            return Ok(true);
+        }
+        cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+    }
+    Ok(false)
+}
+
+/// The preflight past the gates (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1). Reads only.
+/// Returns `Ok(None)` when `ObjectArchetype` is missing or not an `Engine.Pawn` (exact native no-op).
+fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
+    let Some(archetype) = crate::hit::archetype_of(vm, pawn)? else {
+        return Ok(None);
+    };
+    if !is_a(vm, archetype, "Engine.Pawn")? {
+        return Ok(None);
+    }
     resident(vm, archetype)?;
-    let mode = default_physics(vm, pawn)?;
+    let mode = default_physics(vm, pawn, archetype)?;
     ow_world::world::set_physics::preflight_check(vm, pawn, mode)?;
-    let collide_world = boolean(vm, archetype, "bCollideWorld")?;
-    boolean(vm, pawn, "bCollideWorld")?;
+    let (_, collide_world) = scalar_bool_prop(vm, archetype, "bCollideWorld")?;
+    let (p_collide_world, _) = scalar_bool_prop(vm, pawn, "bCollideWorld")?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_collide_world), &[], &Value::Bool(collide_world))?;
     let cloaked = byte(vm, pawn, "bCloaked")? != 0;
     let skip = cloaked && cloak_allowed(vm, pawn)?;
-    if !skip {
-        for f in ["bCollideActors", "bBlockActors", "bIgnoreEncroachers"] {
-            if boolean(vm, pawn, f)? != boolean(vm, archetype, f)? {
-                return Err(NotYet::not_read(SET_COLLISION, RECORD).into());
+    let collision = if skip {
+        None
+    } else {
+        let (p_col, cur_col) = scalar_bool_prop(vm, pawn, "bCollideActors")?;
+        let (p_block, cur_block) = scalar_bool_prop(vm, pawn, "bBlockActors")?;
+        let (p_ignore, cur_ignore) = scalar_bool_prop(vm, pawn, "bIgnoreEncroachers")?;
+        let (_, new_col) = scalar_bool_prop(vm, archetype, "bCollideActors")?;
+        let (_, new_block) = scalar_bool_prop(vm, archetype, "bBlockActors")?;
+        let (_, new_ignore) = scalar_bool_prop(vm, archetype, "bIgnoreEncroachers")?;
+        if (new_col, new_block, new_ignore) == (cur_col, cur_block, cur_ignore) {
+            None
+        } else {
+            if !cur_col && new_col {
+                return Err(NotYet::layer_absent(SPATIAL_COLLISION_ENABLE, "spatial collision", GAPS_RECORD).into());
+            }
+            let drain_touching = cur_col && !new_col;
+            if drain_touching {
+                let class = vm.space.heap.get(pawn)?.class;
+                if let Some(p_touch) = vm.space.prop(class, "Touching") {
+                    let decl = vm.space.classes.decl(p_touch).ok_or_else(|| bad("Touching undeclared"))?;
+                    if decl.array_dim != 1 || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
+                        return Err(bad("Touching is not declared as an object array"));
+                    }
+                    let Value::Array(items) = vm.space.read(pawn, PropAddr::scalar(p_touch))? else {
+                        return Err(bad("Touching does not hold an array"));
+                    };
+                    let me_untouch = match ow_vm::states::find_loaded_event(vm, pawn, "UnTouch")? {
+                        Some(Some(f)) => Some(f),
+                        _ => None,
+                    };
+                    for item in items.iter() {
+                        match item {
+                            Value::Object(None) => {}
+                            Value::Object(Some(other)) => {
+                                resident(vm, *other)?;
+                                let o_cls = vm.space.heap.get(*other)?.class;
+                                if let Some(op_touch) = vm.space.prop(o_cls, "Touching") {
+                                    let o_decl = vm.space.classes.decl(op_touch).ok_or_else(|| bad("Touching undeclared"))?;
+                                    if o_decl.array_dim != 1 || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
+                                        return Err(bad("Touching is not declared as an object array"));
+                                    }
+                                    if !matches!(vm.space.read(*other, PropAddr::scalar(op_touch))?, Value::Array(_)) {
+                                        return Err(bad("Touching does not hold an array"));
+                                    }
+                                }
+                                if let Some(f) = me_untouch {
+                                    vm.check_call(f, vec![Value::Object(Some(*other))])?;
+                                }
+                                if let Some(Some(f)) = ow_vm::states::find_loaded_event(vm, *other, "UnTouch")? {
+                                    vm.check_call(f, vec![Value::Object(Some(pawn))])?;
+                                }
+                            }
+                            other => return Err(bad(format!("Touching holds {}, not an object", other.kind_name()))),
+                        }
+                    }
+                }
+            }
+            let (collision_changed, need_load_collision_changed) = match ow_vm::states::find_loaded_event(vm, pawn, "CollisionChanged")? {
+                Some(Some(f)) => {
+                    vm.check_call(f, Vec::new())?;
+                    (Some(f), false)
+                }
+                Some(None) => (None, false),
+                None => (None, chain_declares_function(vm, pawn, "CollisionChanged")?),
+            };
+            let class = vm.space.heap.get(pawn)?.class;
+            let p_dirty = if vm.space.prop(class, "bNetDirty").is_some() {
+                let (p, _) = scalar_bool_prop(vm, pawn, "bNetDirty")?;
+                vm.space
+                    .heap
+                    .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p), &[], &Value::Bool(true))?;
+                Some(p)
+            } else {
+                None
+            };
+            vm.space
+                .heap
+                .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_col), &[], &Value::Bool(new_col))?;
+            vm.space
+                .heap
+                .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_block), &[], &Value::Bool(new_block))?;
+            vm.space
+                .heap
+                .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_ignore), &[], &Value::Bool(new_ignore))?;
+            Some(CollisionPlan {
+                collide_actors: new_col,
+                block_actors: new_block,
+                ignore_encroachers: new_ignore,
+                p_col,
+                p_block,
+                p_ignore,
+                p_dirty,
+                drain_touching,
+                collision_changed,
+                need_load_collision_changed,
+            })
+        }
+    };
+    Ok(Some(Plan {
+        mode,
+        collide_world,
+        p_collide_world,
+        collision,
+    }))
+}
+
+fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let class = vm.space.heap.get(me)?.class;
+    let Some(p_touch) = vm.space.prop(class, "Touching") else {
+        return Ok(());
+    };
+    let mut guard = 0usize;
+    while guard < 1024 {
+        guard += 1;
+        let next = {
+            let Value::Array(items) = vm.space.read(me, PropAddr::scalar(p_touch))? else {
+                break;
+            };
+            let Some(pos) = items.iter().position(|v| matches!(v, Value::Object(Some(_)))) else {
+                if !items.is_empty() {
+                    vm.space.write(me, PropAddr::scalar(p_touch), Value::array(Vec::new()))?;
+                }
+                break;
+            };
+            let Value::Object(Some(other)) = items[pos] else { break };
+            let mut rest = (**items).clone();
+            rest.remove(pos);
+            (other, rest)
+        };
+        let (other, rest) = next;
+        vm.space.write(me, PropAddr::scalar(p_touch), Value::array(rest))?;
+        if vm.space.heap.get(other).is_ok() {
+            resident(vm, other)?;
+            let o_cls = vm.space.heap.get(other)?.class;
+            if let Some(op_touch) = vm.space.prop(o_cls, "Touching") {
+                let o_decl = vm.space.classes.decl(op_touch).ok_or_else(|| bad("Touching undeclared"))?;
+                if o_decl.array_dim != 1 || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
+                    return Err(bad("Touching is not declared as an object array"));
+                }
+                let Value::Array(o_items) = vm.space.read(other, PropAddr::scalar(op_touch))? else {
+                    return Err(bad("Touching does not hold an array"));
+                };
+                let kept: Vec<Value> = o_items
+                    .iter()
+                    .filter(|v| !matches!(v, Value::Object(Some(x)) if *x == me))
+                    .cloned()
+                    .collect();
+                if kept.len() != o_items.len() {
+                    vm.space.write(other, PropAddr::scalar(op_touch), Value::array(kept))?;
+                }
+            }
+            if let Some(f) = vm.find_method(class, "UnTouch", vm.space.heap.get(me)?.state)? {
+                vm.call(f, Some(me), vec![Value::Object(Some(other))])?;
+            }
+            if let Ok(o_ent) = vm.space.heap.get(other)
+                && let Some(f) = vm.find_method(o_ent.class, "UnTouch", o_ent.state)?
+            {
+                vm.call(f, Some(other), vec![Value::Object(Some(me))])?;
             }
         }
     }
-    Ok(Plan { mode, collide_world })
+    Ok(())
 }
 
-/// `SetDefaultPhysics` past its gates (module documentation), Off.
+/// `SetDefaultPhysics` past its gates (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1), Off.
 pub fn past_the_gates(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
-    let plan = plan(vm, pawn)?;
-    let set_physics = vm.find_function("Engine.Actor.SetPhysics")?;
-    vm.call(set_physics, Some(pawn), vec![Value::Byte(plan.mode)])?;
-    let class = vm.space.heap.get(pawn)?.class;
-    let p = vm.space.prop(class, "bCollideWorld").ok_or_else(|| bad("no bCollideWorld"))?;
-    vm.space.write(pawn, PropAddr::scalar(p), Value::Bool(plan.collide_world))?;
+    let Some(mut plan) = plan(vm, pawn)? else {
+        return Ok(());
+    };
+    let before = Counters::read(vm);
+    let code_loads = vm.class_code_loads();
+    let mark = |vm: &Vm, e: VmError| {
+        if before.moved(vm) || vm.class_code_loads() != code_loads {
+            after_partial_writes(e)
+        } else {
+            e
+        }
+    };
+    if let Some(col) = plan.collision.as_mut()
+        && col.need_load_collision_changed
+    {
+        let (class, state) = {
+            let e = vm.space.heap.get(pawn)?;
+            (e.class, e.state)
+        };
+        if let Some(f) = vm.find_method(class, "CollisionChanged", state).map_err(|e| mark(vm, e))? {
+            vm.check_call(f, Vec::new()).map_err(|e| mark(vm, e))?;
+            col.collision_changed = Some(f);
+        }
+    }
+    let set_physics = vm.find_function("Engine.Actor.SetPhysics").map_err(|e| mark(vm, e))?;
+    vm.call(set_physics, Some(pawn), vec![Value::Byte(plan.mode)]).map_err(|e| mark(vm, e))?;
+    vm.space
+        .write(pawn, PropAddr::scalar(plan.p_collide_world), Value::Bool(plan.collide_world))
+        .map_err(|e| mark(vm, e.into()))?;
+    if let Some(col) = plan.collision {
+        if col.drain_touching {
+            drain_touching_pairs(vm, pawn).map_err(|e| mark(vm, e))?;
+        }
+        vm.space
+            .write(pawn, PropAddr::scalar(col.p_col), Value::Bool(col.collide_actors))
+            .map_err(|e| mark(vm, e.into()))?;
+        vm.space
+            .write(pawn, PropAddr::scalar(col.p_block), Value::Bool(col.block_actors))
+            .map_err(|e| mark(vm, e.into()))?;
+        vm.space
+            .write(pawn, PropAddr::scalar(col.p_ignore), Value::Bool(col.ignore_encroachers))
+            .map_err(|e| mark(vm, e.into()))?;
+        if let Some(f) = col.collision_changed {
+            vm.call(f, Some(pawn), Vec::new()).map_err(|e| mark(vm, e))?;
+        }
+        if let Some(p_dirty) = col.p_dirty {
+            vm.space
+                .write(pawn, PropAddr::scalar(p_dirty), Value::Bool(true))
+                .map_err(|e| mark(vm, e.into()))?;
+        }
+    }
     Ok(())
 }
 

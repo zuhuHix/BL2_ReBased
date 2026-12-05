@@ -42,7 +42,7 @@
 use ow_attr::AttributeSystem;
 use ow_attr::api::EvalCx;
 use ow_core::num::trunc_i32;
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
@@ -194,8 +194,16 @@ pub fn region_game_stage(
         .into());
     }
     // Step 3: the table.
-    if let Some(v) = property(cx, q.region, "DlcExpansion")?
-        && object("DlcExpansion", &v)?.is_some()
+    let dlc_expansion = match property(cx, q.region, "DlcExpansion")? {
+        Some(v) => object("DlcExpansion", &v)?,
+        None => None,
+    };
+    if dlc_expansion.is_some()
+        && cx
+            .world
+            .parts()
+            .defs
+            .is_some_and(|d| d.mode() == ParityMode::Reference)
     {
         return Err(NotYet::not_read(
             format!(
@@ -206,7 +214,7 @@ pub fn region_game_stage(
         )
         .into());
     }
-    let Some(entry) = region_entry(cx, globals_definition, q)? else {
+    let Some(entry) = region_entry(cx, globals_definition, dlc_expansion, q)? else {
         return Ok(RegionStage::DEFAULT);
     };
     // Step 4: the stored stage.
@@ -219,19 +227,35 @@ pub fn region_game_stage(
     Ok(stage)
 }
 
-/// The `RegionBalanceData` entry naming the region in the playthrough's table, if any.
+/// The `RegionBalanceData` entry naming the region in the playthrough's table, if any
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.3, UNVERIFIED in game):
+/// always clamps the 0-based playthrough index against `GlobalsDefinition.RegionBalanceData.len() - 1`, then chooses
+/// `DownloadableExpansionDefinition.RegionBalanceData` when `dlc_expansion` is `Some` (or `GlobalsDefinition`'s when
+/// `None`), bounds-checking `idx < selected_table.len()`.
 fn region_entry(
     cx: &mut EvalCx<'_>,
     globals_definition: ObjRef,
+    dlc_expansion: Option<ObjRef>,
     q: &RegionQuery<'_>,
 ) -> Result<Option<Value>, BalanceError> {
-    let table = required(cx, globals_definition, "RegionBalanceData")?;
-    let rows = elements("RegionBalanceData", &table)?;
-    let Some(last) = rows.len().checked_sub(1) else {
+    let global_table = required(cx, globals_definition, "RegionBalanceData")?;
+    let global_rows = elements("RegionBalanceData", &global_table)?;
+    let Some(last) = global_rows.len().checked_sub(1) else {
         return Ok(None);
     };
-    // "entry chosen by playthrough index, clamped to the table".
-    let row = rows[usize::from(q.playthrough.index()).min(last)].clone();
+    // Native always clamps playthrough index against GlobalsDefinition.RegionBalanceData.Num() - 1.
+    let idx = usize::from(q.playthrough.index()).min(last);
+    let row = match dlc_expansion {
+        Some(expansion) => {
+            let dlc_table = required(cx, expansion, "RegionBalanceData")?;
+            let dlc_rows = elements("RegionBalanceData", &dlc_table)?;
+            let Some(row) = dlc_rows.get(idx) else {
+                return Ok(None);
+            };
+            row.clone()
+        }
+        None => global_rows[idx].clone(),
+    };
     let definitions = field(cx.world.parts().space, &row, "BalanceDefinitions")?.clone();
     for d in elements("BalanceDefinitions", &definitions)? {
         let Some(definition) = object("BalanceDefinitions", d)? else {
@@ -548,10 +572,13 @@ mod tests {
     }
 
     #[test]
-    fn uvhm_and_dlc_regions_are_not_yet() {
+    fn uvhm_is_needs_real_game_and_dlc_regions_use_expansion_region_balance_data() {
         let mut fx = Fx::new();
         let r = sanctuary(&mut fx);
-        let dlc = fx.dlc_region();
+        // Sanctuary globals has 2 playthrough rows; DLC expansion has only 1 row (PT1 bounds 15..22) so:
+        // - PT1 (idx 0): reads DLC table row 0 -> player level 18 clamps to [15, 22] = 18;
+        // - PT2 (idx 1, clamped against GlobalsDefinition's 2 rows -> 1): out of bounds for 1-row DLC table -> default 1.
+        let dlc_region = fx.dlc_region_with_rows(&[(15, 22)]);
         let mut w = fx.into_world();
         let mut stages = RegionStages::new();
         match ask(&mut w, &r, &mut stages, Playthrough::UVHM, Some(60), &[]) {
@@ -559,12 +586,15 @@ mod tests {
             other => panic!("expected NotYet, got {other:?}"),
         }
         let mut d = r.clone();
-        d.region = dlc;
-        match ask(&mut w, &d, &mut stages, Playthrough::NORMAL, Some(8), &[]) {
-            Err(BalanceError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-            other => panic!("expected NotYet, got {other:?}"),
-        }
-        assert!(stages.is_empty());
+        d.region = dlc_region;
+        assert_eq!(
+            ask(&mut w, &d, &mut stages, Playthrough::NORMAL, Some(18), &[]).unwrap(),
+            GameStage(18)
+        );
+        assert_eq!(
+            ask(&mut w, &d, &mut stages, Playthrough::TVHM, Some(30), &[]).unwrap(),
+            DEFAULT_STAGE
+        );
     }
 
     #[test]

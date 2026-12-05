@@ -16,6 +16,7 @@ use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
+use ow_package::testkit::reflect::toy_array_of;
 use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
 use ow_package::testkit::{Export, ints};
 use ow_vm::api::{StubPolicy, Vm};
@@ -50,7 +51,7 @@ const FLYING: u8 = 4;
 const NAV_MESH_WALKING: u8 = 12;
 
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct"]);
+    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct", "Array"]);
     let object = t.class("Object", 0);
     let actor = t.class("Actor", object);
     let mut payload = ints(&[0]);
@@ -66,9 +67,18 @@ fn engine() -> Vec<u8> {
     for f in ["Base", "PhysicsVolume", "CollisionComponent"] {
         t.prop("Object", actor, f, 0, object);
     }
-    for f in ["bCollideWorld", "bCollideActors", "bBlockActors", "bIgnoreEncroachers", "bHardAttach", "bTearOff"] {
+    for f in [
+        "bCollideWorld",
+        "bCollideActors",
+        "bBlockActors",
+        "bIgnoreEncroachers",
+        "bHardAttach",
+        "bTearOff",
+        "bNetDirty",
+    ] {
         t.prop("Bool", actor, f, 0, 0);
     }
+    toy_array_of(&mut t, actor, "Touching", "Object", actor);
     t.prop("Byte", actor, "Role", 0, 0);
     let spec = FunctionSpec::new(NATIVE, "SetPhysics");
     t.function(actor, "SetPhysics", &[Param::new("Byte", "NewPhysics")], None, &[], &spec, |_| None);
@@ -311,19 +321,22 @@ fn the_modes_set_physics_refuses_are_refused_before_any_write() {
     }
 }
 
-// Test 3: the collision copy.
+// Test 3: the collision copy (`Actor.SetCollision` closed in NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1).
 #[test]
 fn the_collision_copy() {
     // Uncloaked, equal flags: nothing (and query 2 not read: no BodyClass, which would answer false).
     let mut x = fx();
     let pawn = x.ai(NONE, false, FLYING);
     x.run(pawn).unwrap();
-    // Uncloaked, a flag differs: SetCollision's NotRead.
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(false));
+    // Uncloaked, a non-bCollideActors flag differs: copied, bNetDirty set.
     let mut x = fx();
     let pawn = x.ai(NONE, false, FLYING);
     x.set(pawn, "bBlockActors", Value::Bool(true));
-    assert_eq!(x.not_read(pawn), SET_COLLISION);
-    // Cloaked, a body class needing shields, max 50: current 0 copies (refused), current 10 skips (answers).
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false), "archetype's false copied");
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
+    // Cloaked, a body class needing shields, max 50: current 0 copies, current 10 skips.
     for (current, copied) in [(0.0f32, true), (10.0, false)] {
         let mut x = fx();
         let pawn = x.ai(NONE, false, FLYING);
@@ -334,11 +347,13 @@ fn the_collision_copy() {
         x.set(pawn, "ShieldMaxVar", Value::Float(50.0));
         x.set(pawn, "ShieldVar", Value::Float(current));
         x.set(pawn, "bBlockActors", Value::Bool(true));
+        x.run(pawn).unwrap();
         if copied {
-            assert_eq!(x.not_read(pawn), SET_COLLISION, "current {current}: copied");
+            assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false), "current {current}: copied");
+            assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
         } else {
-            x.run(pawn).unwrap();
             assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(true), "current {current}: skipped");
+            assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(false));
         }
     }
     // Cloaked with the can-cloak flag clear: copied.
@@ -349,9 +364,11 @@ fn the_collision_copy() {
     x.set(pawn, "bCloaked", Value::Byte(1));
     x.set(pawn, "bBlockActors", Value::Bool(true));
     x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(true), "can-cloak on: skipped");
     crate::hit::with_state(x.vm(), |s| s.set_can_cloak(false)).unwrap();
     x.set(pawn, "Physics", Value::Byte(NONE));
-    assert_eq!(x.not_read(pawn), SET_COLLISION, "can-cloak clear: copied");
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false), "can-cloak clear: copied");
     // bCloakUseParentData: the parent's requirement counts.
     let mut x = fx();
     let pawn = x.ai(NONE, false, FLYING);
@@ -363,16 +380,93 @@ fn the_collision_copy() {
     x.set(pawn, "bCloaked", Value::Byte(1));
     x.set(pawn, "ShieldMaxVar", Value::Float(50.0));
     x.set(pawn, "bBlockActors", Value::Bool(true));
-    assert_eq!(x.not_read(pawn), SET_COLLISION, "the parent requires shields, none left: copied");
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false), "the parent requires shields, none left: copied");
 }
 
-// Test 4: no archetype recorded.
+// `bCollideActors` transitions: true -> false drains Touching reciprocally; false -> true refuses write-free as LayerAbsent.
 #[test]
-fn no_archetype_is_not_read() {
+fn set_collision_collide_actors_transitions() {
+    // true -> false drains Touching reciprocally and updates flags.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = x.make("Engine.Actor");
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(false));
+    assert_eq!(x.get(pawn, "Touching"), Value::array(vec![]));
+    assert_eq!(x.get(other, "Touching"), Value::array(vec![]));
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
+
+    // false -> true refuses write-free with LayerAbsent("spatial collision").
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let arch = crate::hit::archetype_of(x.vm(), pawn).unwrap().unwrap();
+    x.set(arch, "bCollideActors", Value::Bool(true));
+    assert_eq!(x.absent(pawn), SPATIAL_COLLISION_ENABLE);
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(NONE), "refused before SetPhysics wrote");
+}
+
+// Test 4: missing or non-Pawn archetype is an exact no-op (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1).
+#[test]
+fn missing_or_non_pawn_archetype_is_noop() {
     let mut x = fx();
     let pawn = x.ai(NONE, false, FLYING);
     crate::hit::with_state(x.vm(), |s| s.archetypes.remove(&pawn)).unwrap();
-    assert_eq!(x.not_read(pawn), NO_ARCHETYPE);
+    let before = x.writes();
+    x.run(pawn).unwrap();
+    assert_eq!(x.writes(), before, "missing archetype writes nothing");
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(NONE));
+
+    // Non-Pawn archetype (Engine.Actor) is also an exact no-op.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let actor = x.make("Engine.Actor");
+    crate::hit::with_state(x.vm(), |s| s.archetypes.insert(pawn, actor)).unwrap();
+    let before = x.writes();
+    x.run(pawn).unwrap();
+    assert_eq!(x.writes(), before, "non-Pawn archetype writes nothing");
+}
+
+// Non-WillowAIPawn (WillowPawn) uses archetype.Physics if != PHYS_None, else PHYS_Falling.
+#[test]
+fn non_ai_pawn_uses_archetype_physics_or_falling() {
+    let mut x = fx();
+    let pawn = x.make("WillowGame.WillowPawn");
+    let sm = x.make("Engine.Object");
+    x.set(pawn, "SMComponent", Value::Object(Some(sm)));
+    let arch = x.make("WillowGame.WillowPawn");
+    x.set(arch, "Physics", Value::Byte(FLYING));
+    x.set(arch, "bCollideWorld", Value::Bool(true));
+    crate::hit::with_state(x.vm(), |s| s.archetypes.insert(pawn, arch)).unwrap();
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(FLYING));
+    assert_eq!(x.get(pawn, "bCollideWorld"), Value::Bool(true));
+
+    // Archetype Physics == PHYS_None -> falls back to PHYS_Falling.
+    let mut x = fx();
+    let pawn = x.make("WillowGame.WillowPawn");
+    let sm = x.make("Engine.Object");
+    x.set(pawn, "SMComponent", Value::Object(Some(sm)));
+    let arch = x.make("WillowGame.WillowPawn");
+    x.set(arch, "Physics", Value::Byte(NONE));
+    crate::hit::with_state(x.vm(), |s| s.archetypes.insert(pawn, arch)).unwrap();
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(FALLING));
+}
+
+// Unloaded stand-in object refuses with LayerAbsent("ow-defs"), not NotRead.
+#[test]
+fn unloaded_stand_in_is_layer_absent_ow_defs() {
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let c = x.vm().find_class("WillowGame.BodyClassDefinition").unwrap();
+    let stand_in = x.vm().space.alloc_stand_in(c, "Lazy", ow_object::heap::Origin::Default { class: c }).unwrap();
+    x.set(pawn, "BodyClass", Value::Object(Some(stand_in)));
+    x.set(pawn, "bCloaked", Value::Byte(1));
+    assert_eq!(x.absent(pawn), NOT_LOADED);
 }
 
 // The can-cloak natives through the VM.

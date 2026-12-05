@@ -11,10 +11,10 @@
 //! world that cannot spawn answers `NotYet` from the spawn itself (no actor list, no `WorldInfo`, the collision
 //! layer), never None.
 //!
-//! **DeactivateAllSkillsForInstigator(Controller).** The manager's `ActiveSkills` in index order; for an entry that is
-//! set and whose `SkillInstigator` is the controller, the record's walk calls one script function of the skill whose
-//! name it did not resolve. So: no such entry (an empty list, only empty entries, only other instigators' skills) is a
-//! no-op, and the first matching entry is `NotYet { NotRead }`, before anything is called.
+//! **DeactivateAllSkillsForInstigator(Controller).** Live-index loop (`i = 0; i < ActiveSkills.len(); i += 1`,
+//! re-reading `ActiveSkills` on each iteration to match native): for each non-null entry whose `SkillInstigator` equals
+//! `Controller` (including `None == None`), invokes `Skill.Deactivate()` with zero arguments
+//! (`docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §5, UNVERIFIED in the running game).
 //!
 //! **Only in `ParityMode::Off`.** The C++ reference has no stand-in for either native, so under Reference both stay
 //! unbound and the stub policy answers them, as before (architecture R3).
@@ -26,17 +26,20 @@ use std::rc::Rc;
 use ow_combat::hit::access::set_required;
 use ow_combat::hit::bind;
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::{SpawnRequest, spawn};
+use ow_world::pools::{Counters, after_partial_writes};
 
 use super::{arg_obj, byte_of, need, obj_value, script_error, this};
 
 /// The record these natives follow.
 pub const RECORD: &str = "NATIVE_SKILL_MANAGER.md";
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md (section 5)";
+const MAX_DEACTIVATE_ITERATIONS: usize = 65_536;
 
 /// `ROLE_Authority`.
 const ROLE_AUTHORITY: u8 = 3;
@@ -104,32 +107,94 @@ pub fn deactivate_all_skills_for_instigator(
     controller: Option<ObjRef>,
 ) -> Result<(), VmError> {
     let what = NATIVE_PATHS[1];
-    let list = need(vm, manager, "ActiveSkills")?;
-    let entries = list.elements().ok_or_else(|| {
-        script_error(
-            what,
-            format!(
-                "ActiveSkills: expected an array, found {}",
-                list.kind_name()
-            ),
-        )
-    })?;
-    let mut skills = Vec::with_capacity(entries.len());
-    for e in entries {
-        if let Some(s) = obj_value("ActiveSkills", e)? {
-            skills.push(s);
-        }
+    let manager_class = vm.space.heap.get(manager)?.class;
+    let p_active = vm
+        .space
+        .prop(manager_class, "ActiveSkills")
+        .ok_or_else(|| script_error(what, "the object has no property ActiveSkills"))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p_active)
+        .ok_or_else(|| script_error(what, "ActiveSkills is undeclared"))?;
+    if decl.array_dim != 1
+        || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    {
+        return Err(script_error(what, "ActiveSkills: expected an object array property"));
     }
-    for s in skills {
-        let instigator = obj_value("SkillInstigator", &need(vm, s, "SkillInstigator")?)?;
-        if instigator == controller {
-            return Err(NotYet::not_read(
-                "DeactivateAllSkillsForInstigator on a skill of the instigator: the script function the walk calls \
-                 on it (its name is not resolved)",
-                RECORD,
-            )
-            .into());
+    let before = Counters::read(vm);
+    let code_loads = vm.class_code_loads();
+    let mark = |vm: &Vm, e: VmError| {
+        if before.moved(vm) || vm.class_code_loads() != code_loads {
+            after_partial_writes(e)
+        } else {
+            e
         }
+    };
+    let mut i = 0usize;
+    loop {
+        if i >= MAX_DEACTIVATE_ITERATIONS {
+            return Err(mark(vm, script_error(what, "ActiveSkills iteration limit exceeded")));
+        }
+        let entry = {
+            let list = vm
+                .space
+                .read(manager, PropAddr::scalar(p_active))
+                .map_err(|e| mark(vm, e.into()))?;
+            let entries = list.elements().ok_or_else(|| {
+                mark(
+                    vm,
+                    script_error(
+                        what,
+                        format!("ActiveSkills: expected an array, found {}", list.kind_name()),
+                    ),
+                )
+            })?;
+            if i >= entries.len() {
+                break;
+            }
+            entries[i].clone()
+        };
+        i += 1;
+        let Some(skill) = obj_value("ActiveSkills", &entry).map_err(|e| mark(vm, e))? else {
+            continue;
+        };
+        let (skill_class, skill_state, short) = {
+            let x = vm.space.heap.get(skill).map_err(|e| mark(vm, e.into()))?;
+            let short = vm
+                .space
+                .classes
+                .get_layout(x.class)
+                .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+            (x.class, x.state, short)
+        };
+        if vm.defs.is_unloaded(&vm.space, skill) || vm.defs.is_failed(&vm.space, skill) || short {
+            return Err(mark(
+                vm,
+                NotYet::layer_absent(
+                    "DeactivateAllSkillsForInstigator: an ActiveSkills entry the store has not loaded",
+                    "ow-defs",
+                    GAPS_RECORD,
+                )
+                .into(),
+            ));
+        }
+        let instigator = obj_value(
+            "SkillInstigator",
+            &need(vm, skill, "SkillInstigator").map_err(|e| mark(vm, e))?,
+        )
+        .map_err(|e| mark(vm, e))?;
+        if instigator != controller {
+            continue;
+        }
+        let Some(f) = vm
+            .find_method(skill_class, "Deactivate", skill_state)
+            .map_err(|e| mark(vm, e))?
+        else {
+            return Err(mark(vm, script_error(what, "Skill declares no Deactivate")));
+        };
+        vm.check_call(f, Vec::new()).map_err(|e| mark(vm, e))?;
+        vm.call(f, Some(skill), Vec::new()).map_err(|e| mark(vm, e))?;
     }
     Ok(())
 }
