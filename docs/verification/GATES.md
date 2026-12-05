@@ -78,7 +78,7 @@ questions 1–2); (4) `FindAlreadyLoadedObject` (`StaticFindObject(Object, None,
 `LoadPlayerPawnData` / `LoadDataPackage` family read (empty `""` -> `None`, single-segment partial path -> `Outer ==
 None` only, non-`Transient` dotted path skips outerless runtime objects, unloaded package hit -> `LayerAbsent` /
 `None`, closing open question 3). No code changed, so no measured number moved. UNVERIFIED in game. Decision
-`2026-12-05-NNN`.
+`2026-12-05-46`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
