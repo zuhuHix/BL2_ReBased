@@ -60,6 +60,19 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ATTR-EFFECTS-AND-ADD-NATIVE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-effects-and-add-native-gaps from main 67c36a1af):**
+AI-assisted (Antigravity). Decision `2026-12-05-95` and `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` close all 10
+remaining `NotRead` paths across `crates/ow-attr/src/effects.rs` (5) and `crates/ow-attr/src/add_native.rs` (5) for
+follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running game): (1) exhaustive 35-class sweep of
+all cooked `AttributeValueResolver` subclasses in `Borderlands2.exe` confirms 28 of 34 concrete subclasses share the
+`false` refuse stub across `AddAttributeModifier`, `RemoveAttributeModifier`, and `SetAttributeBaseValue`, while only 6
+override any write virtual (`ObjectProperty`, `Noun`, `AmmoResourceUpgrade` `Add`/`Remove`-true-no-op/`SetBase`,
+`Badass` `SetBase`-only, `Currency` `Add`/`SetBase`, and `ShopTimerRate` `Add`/`Remove`), all decoded in full; (2) zero
+lazy object loads across `AttributeDefinitionBase.AddAttributeModifier`, `ObjectProperty`, and `Noun`, reclassifying
+A1/A0/A2/load-free probe residency stops and unwired writable resolvers from `NotRead` to `NotPorted`; and (3) confirms
+`AttributeEffect.ApplyAttributeEffects`/`RemoveAttributeEffects` are pure UnrealScript matching `effects.rs`. Docs only;
+no Rust build or code edits run.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
