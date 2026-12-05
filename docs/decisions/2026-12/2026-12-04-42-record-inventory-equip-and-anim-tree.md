@@ -78,8 +78,9 @@ confirmation checks in
 
 ## Consequences
 
-- Closes all remaining `NotRead` native analysis gaps across `crates/ow-inventory/` without changing production code or
-  `ParityMode::Reference`.
+- Supplies clean-room evidence and contracts for the remaining `NotRead` native analysis gaps across
+  `crates/ow-inventory/` without changing production code or `ParityMode::Reference` (runtime refusals remain on `main`
+  until implemented).
 - **Hub rulings approved (2026-12-04, Off only, Reference unchanged, UNVERIFIED in game):**
   - **R1 (unguarded null definitions):** classify `IAS-NO-DEFINITION` (`GetInventoryDefinition() == None`) and
     `WeaponTypeDefinition == None` in `RecomputeNormalizedDamageValues` as `VmError::Script` data errors before any

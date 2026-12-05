@@ -93,8 +93,10 @@ the class filter.
   and `ItemActors` keep a write-free `NotYet` (`NotRead`) refusal (`NO_FALLBACK`), or world set-up guarantees
   `Engine.Inventory` is laid out before running either iterator.
 - `InventoryActors`'s `NOT_LOADED` guard on unloaded lazy inventory handles remains a port write-avoidance boundary
-  (loading a lazy handle is a store write). `ItemActors` should apply the same load-free guard if lazy handles can
-  appear on `ItemChain`.
+  (loading a lazy handle is a store write), checking residency only when dereferencing a chain entry. `ItemActors`
+  should apply the same residency-on-dereference guard if lazy handles can appear on `ItemChain`. When an unloaded
+  handle is encountered after an earlier iteration has already written `out` or run a body that mutated state, the
+  refusal must carry `after_partial_writes`.
 - Keep `ItemActors`'s existing revisit / `MAX_CHAIN` safety bounds as documented port restrictions (the native would
   hang on a matching cycle). `ParityMode::Reference` is unchanged.
 
@@ -157,29 +159,23 @@ therefore fully specified and can be evaluated in `ParityMode::Off` rather than 
 Both entry points handle non-packed or duplicate activated slots in `AttributeSlots` within `0..limit`
 deterministically:
 
-- **Write step (shared by both entry points):**
-  1. Scan `AttributeSlots[0..limit]` in ascending index order and insert the `SlotName` of every activated slot
-     (`bActivated == true`) into a set of distinct kept names. Let `K` be the number of **distinct** names in that set.
-  2. Set the write cursor `dest = K`.
-  3. Iterate the working-set map of candidate slot records in **first-found (insertion) order** (no removals occur from
-     this map during slot collection).
-  4. For each activated candidate whose `SlotName` is not already in the kept-names set:
-     - insert `SlotName` into the kept-names set;
-     - copy the candidate record into `AttributeSlots[dest]` (overwriting whatever occupies index `dest`, even if an
-       existing activated slot sits at `dest` because earlier slots were inactive or repeated a name);
-     - clamp `AttributeSlots[dest].EffectGrade` (`bEnforceMaximumGrade` checked first, then `bEnforceMinimumGrade`,
-       so minimum wins if `MinimumGrade > MaximumGrade`);
-     - increment `dest`, stopping the loop as soon as `dest >= limit`.
-- **Name-part seeding (`InitializeAttributeSlotsForNameParts`):**
-  1. Iterate `AttributeSlots[0..limit]` in ascending index order. For each activated slot, insert `SlotName -> slot`
-     into the working-set map. Inserting a key that is already present overwrites the stored slot reference in place,
-     so when two activated slots in `0..limit` share the same `SlotName`, the **last** (highest-index) activated slot
-     is the one upgraded in place by name-part upgrades.
-  2. Confirmed: in-place grade upgrades during the name-part pass are **not** re-clamped against
-     `MinimumGrade`/`MaximumGrade`.
-  3. Confirmed: when a name-part upgrade activates a new `SlotName` not already present in the working-set map, the
-     effect definition lookup searches the inventory definition's `AttributeSlotEffects` and then the nine regular
-     parts' `AttributeSlotEffects` only — never the name parts' own `AttributeSlotEffects`.
+- **Write step (shared by both entry points):** The writer scans `AttributeSlots[0..limit]` in ascending index order to
+  collect the distinct `SlotName` values of all activated slots (`bActivated == true`) into a kept-names set of size
+  `K`, and initializes the write index `dest = K`. It then walks the working-set map of candidate slot records in
+  first-found (insertion) order (no removals occur during slot collection). For each activated candidate whose
+  `SlotName` is not yet in the kept-names set, it records `SlotName` in the kept-names set, copies the candidate record
+  into `AttributeSlots[dest]` (overwriting whatever occupies index `dest`, even if an existing activated slot sits at
+  `dest` because earlier slots were inactive or repeated a name), clamps `AttributeSlots[dest].EffectGrade` (checking
+  `bEnforceMaximumGrade` first and `bEnforceMinimumGrade` second, so minimum wins when `MinimumGrade > MaximumGrade`),
+  and increments `dest`, stopping as soon as `dest >= limit`.
+- **Name-part seeding (`InitializeAttributeSlotsForNameParts`):** Seeding walks `AttributeSlots[0..limit]` in ascending
+  index order and inserts each activated slot under its `SlotName` into the working-set map, overwriting any prior
+  entry with the same key so that when two activated slots in `0..limit` share a `SlotName`, the highest-index
+  activated slot is the one upgraded in place by name-part upgrades. In-place grade upgrades during the name-part pass
+  are **not** re-clamped against `MinimumGrade`/`MaximumGrade`. When a name-part upgrade activates a new `SlotName` not
+  already present in the working-set map, the effect definition lookup searches the inventory definition's
+  `AttributeSlotEffects` and then the nine regular parts' `AttributeSlotEffects` only — never the name parts' own
+  `AttributeSlotEffects`.
 
 ### 3.5 `IAS-ROUNDING-RANGE`: exact rounding and integer wrap rules
 
@@ -211,55 +207,46 @@ Exact enum names and values from the cooked packages:
   - `4` = `TARGET_All`
   - `5` = `TARGET_Pets`
 
-During `UpdateAttributeSlotValues`, when `Role == ROLE_Authority` and `def != None` and
-`def.AttributeSlotEffectMode != ATTRSLOTEFFECTMODE_Custom` (2):
+During `UpdateAttributeSlotValues`, when `Role == ROLE_Authority`, `def` is non-`None`, and
+`def.AttributeSlotEffectMode != ATTRSLOTEFFECTMODE_Custom` (2), the value pass walks `AttributeSlots[0..limit]` in
+ascending index order with a local `SkillDefinition` reference initially `None`. For each slot whose `bActivated`,
+`bExternalSlot`, and `bRunEffectsAsSkill` flags are all true, it lazily constructs a fresh `WillowGame.SkillDefinition`
+on the first qualifying slot via the class's virtual runtime-skill factory (outered to the inventory item `this`, with
+`NAME_None` auto-generated naming, `RF_Transient` flag, and class defaults rather than a template), then appends a
+populated `SkillEffectData` entry to `skill.SkillEffectDefinitions`:
 
-1. Maintain a local `SkillDefinition` reference initialized to `None`, and walk `AttributeSlots[0..limit]` in ascending
-   index order.
-2. For each slot with `bActivated == true`, `bExternalSlot == true`, and `bRunEffectsAsSkill == true`:
-   - If the local skill reference is still `None`, call the class's virtual runtime-skill factory to construct a fresh
-     `WillowGame.SkillDefinition`:
-     - **Outer:** the inventory item itself (`this`);
-     - **Name:** `NAME_None` (auto-generated unique object name);
-     - **Flags:** transient object flag (`RF_Transient`), no template (class default values).
-     - **Base (`WillowInventory`, `Weapon`, all 4 `WillowWeapon` subclasses):** sets `BaseRange = 1000000000.0`. If
-       `def.AttributeSlotEffectMode == ATTRSLOTEFFECTMODE_Timed` (1), sets `DurationType = DURATION_Timed` (1) and
-       `InitialDuration = Evaluate(def.AttributeSlotEffectSkillDuration, item, None)`. Otherwise leaves `DurationType`
-       and `InitialDuration` at `SkillDefinition`'s class defaults.
-     - **`WillowItem` override (`WillowItem`, `WillowEquipAbleItem`, `WillowShield`, `WillowClassMod`,
-       `WillowGrenadeMod`, `WillowArtifact`):** runs the base factory, then if
-       `ItemDefinition.AttributeSlotEffectMode == ATTRSLOTEFFECTMODE_Default` (0), sets
-       `DurationType = DURATION_Infinite` (0).
-     - **`WillowUsableItem` override (`WillowUsableItem`, `WillowMissionItem`, `WillowUsableCustomizationItem`):** runs
-       the base factory, then if `ItemDefinition.AttributeSlotEffectMode == ATTRSLOTEFFECTMODE_Default` (0), sets
-       `DurationType = DURATION_Timed` (1) and `InitialDuration = 0.0`.
-   - Append a zero-initialized `SkillEffectData` entry to `skill.SkillEffectDefinitions` and populate:
-     - `AttributeToModify` = `slot.AttributeToModify`
-     - `bIncludeSelfAsTarget` = `true`
-     - `EffectTarget` = `TARGET_Allies` (2) if `slot.bIncludeAlliesAsTarget` is true, else `TARGET_None` (0)
-     - `TargetInstanceDataName` = `slot.TargetInstanceDataName`
-     - `ModifierType` = `slot.ModifierType`
-     - `BaseModifierValue.BaseValueConstant` = `1.0`
-     - `BaseModifierValue.BaseValueAttribute` = `slot.ConstraintAttribute`
-     - `BaseModifierValue.BaseValueScaleConstant` = `slot.ComputedModifierValue`
-     - `GradeToStartApplyingEffect` = `1`
-     - `PerGradeUpgradeInterval` = `1`
-3. After the slot loop finishes, if the local skill reference is non-`None` (at least one effect was appended), assign
-   `item.RuntimeAttributeSlotSkill = skill`. If no slot qualified, `RuntimeAttributeSlotSkill` is left untouched.
-4. When `def.AttributeSlotEffectMode == ATTRSLOTEFFECTMODE_Custom` (2), no skill is constructed, no effects are
-   appended, and `RuntimeAttributeSlotSkill` is left untouched.
-5. In `InitializeAttributeSlots(true)`, the value pass runs twice (once inside `InitializeAttributeSlotsForNameParts`
-   and once after it); each pass starts with a local `None` skill reference and constructs a brand-new transient
-   `SkillDefinition`, overwriting `RuntimeAttributeSlotSkill` on the second pass rather than mutating the first one.
+- **Factory class behaviour:** The base factory (`WillowInventory`, `Weapon`, and all 4 `WillowWeapon` subclasses) sets
+  `BaseRange = 1000000000.0`, and when `def.AttributeSlotEffectMode == ATTRSLOTEFFECTMODE_Timed` (1) sets
+  `DurationType = DURATION_Timed` (1) and `InitialDuration = Evaluate(def.AttributeSlotEffectSkillDuration, item,
+  None)`, otherwise leaving `DurationType` and `InitialDuration` at class defaults. The `WillowItem` override
+  (`WillowItem`, `WillowEquipAbleItem`, `WillowShield`, `WillowClassMod`, `WillowGrenadeMod`, `WillowArtifact`) runs
+  the base factory and, on `ATTRSLOTEFFECTMODE_Default` (0), sets `DurationType = DURATION_Infinite` (0). The
+  `WillowUsableItem` override (`WillowUsableItem`, `WillowMissionItem`, `WillowUsableCustomizationItem`) runs the base
+  factory and, on `ATTRSLOTEFFECTMODE_Default` (0), sets `DurationType = DURATION_Timed` (1) and `InitialDuration =
+  0.0`.
+- **Appended `SkillEffectData` fields:** Each qualifying slot appends a zero-initialized `SkillEffectData` entry with
+  `AttributeToModify = slot.AttributeToModify`, `bIncludeSelfAsTarget = true`, `EffectTarget = TARGET_Allies` (2) when
+  `slot.bIncludeAlliesAsTarget` is true else `TARGET_None` (0), `TargetInstanceDataName = slot.TargetInstanceDataName`,
+  `ModifierType = slot.ModifierType`, `BaseModifierValue.BaseValueConstant = 1.0`,
+  `BaseModifierValue.BaseValueAttribute = slot.ConstraintAttribute`, `BaseModifierValue.BaseValueScaleConstant =
+  slot.ComputedModifierValue`, `GradeToStartApplyingEffect = 1`, and `PerGradeUpgradeInterval = 1`.
+- **Commit and repeat-pass semantics:** Once the slot scan finishes, `item.RuntimeAttributeSlotSkill` is overwritten
+  with the newly built skill only if at least one slot qualified; if no slot qualified or if
+  `def.AttributeSlotEffectMode == ATTRSLOTEFFECTMODE_Custom` (2), no skill is created and `RuntimeAttributeSlotSkill`
+  remains untouched. Because `InitializeAttributeSlots(true)` runs the value pass twice (once inside
+  `InitializeAttributeSlotsForNameParts` and once after it), each pass starts with a fresh local `None` reference and
+  constructs a brand-new transient `SkillDefinition`, replacing `RuntimeAttributeSlotSkill` on the second pass rather
+  than mutating the first object.
 
 ### 3.7 `ParityMode::Off` contract
 
 - Retire `IAS-SLOT-SHAPE`, `IAS-BASE-GRADE-CONTEXT`, `IAS-VALUE-CONTEXT`, `IAS-RUNTIME-SKILL`, and the non-weapon/item
   class refusal in favour of the exact rules above.
-- Keep all planning write-free before the first heap mutation: evaluate context-dependent `AttributeInitializationData`
-  against the planned `TempStatModifier` state in memory (still refusing unloaded lazy handles before writing), and
-  construct the fresh `RF_Transient` `SkillDefinition` (with outer = item) only in the commit phase once all planned
-  reads and schema checks succeed.
+- Keep all planning write-free before the first heap mutation: check `GetInventoryDefinition()` first (`None` ->
+  `VmError::Script` per R1), check residency of referenced definitions/parts/name-parts only as each is dereferenced,
+  evaluate context-dependent `AttributeInitializationData` against the planned `TempStatModifier` state in memory
+  (refusing unloaded lazy handles write-free before writing), and construct the fresh `RF_Transient` `SkillDefinition`
+  (with outer = item) only in the commit phase once all planned reads and schema checks succeed.
 - Keep `IAS-NO-DEFINITION` and `IAS-ROUNDING-RANGE` aligned with Hub rulings R1 and R2 (section 9).
   `ParityMode::Reference` is unchanged.
 
@@ -298,8 +285,9 @@ dereferences it unconditionally (null-pointer crash). No valid game behaviour ex
 
 - Match the exact single-precision accumulation plus double-precision final formula (rounded to single precision) and
   plain property writes with zero attribute-change notifications.
-- Handle `WeaponTypeDefinition == None` per Hub ruling R1 (section 9), deciding it before any write.
-  `ParityMode::Reference` is unchanged.
+- Preflight `WeaponTypeDefinition` (returning `VmError::Script` when `None` per Hub ruling R1, and checking residency
+  only on dereference) plus residency and declared fields of all referenced modifier entries in both stacks before
+  performing the first normalized-damage array or float write. `ParityMode::Reference` is unchanged.
 
 ## 5. Area 4: `WillowWeapon.CacheWeaponCard`
 
@@ -400,9 +388,10 @@ Instruction-level inspection settles all three remaining `NotRead` guards in `NA
 ### 5.6 `ParityMode::Off` contract
 
 - Retire `VISIT`, `REMAP_CONTEXT`, `PRECISION`, and `CUTOFF` in favour of the exact rules above.
-- For `REMAP_CONTEXT`: resolve `WorldInfo.GRI` from the world's `WorldInfo` service/object (if the world has no
-  `WorldInfo` layer installed, surface `NotYet` (`LayerAbsent`) rather than `NotRead`; if `WorldInfo` exists with
-  `GRI == None`, pass `None`).
+- For `REMAP_CONTEXT`: resolve `WorldInfo.GRI` from the world's `WorldInfo` service/object only when remapping with
+  `bUseContextOverride == false` (if the world has no `WorldInfo` layer installed, surface `NotYet` (`LayerAbsent`)
+  rather than `NotRead`; if `WorldInfo` exists with `GRI == None`, pass `None`). Check residency of visited definition,
+  part, name-part, and `GRI` objects only as each is dereferenced.
 - Keep `RANGE` and `UNORDERED` aligned with Hub rulings R2 and R3 (section 9).
 - All calculations still complete before the first card write, preserving the clean-room preflight and partial-write
   contract. `ParityMode::Reference` is unchanged.
@@ -414,102 +403,80 @@ Supersedes the unread teardown and template-install items in
 
 ### 6.1 `TICK_NODES`: non-empty `AnimTickArray` during teardown
 
-During `ClearAnimTree` (before the registry walk and before clearing `Animations`):
-1. Walk `component.AnimTickArray` in ascending index order (`0..len`).
-2. For each non-`None` element that is an `Engine.AnimNodeSequence` (or subclass) whose `ActiveCameraAnimInstance` is
-   non-`None`, call `AnimNodeSequence.StopCameraAnim()`:
-   - Call `ActiveCameraAnimInstance.Stop(bImmediate = true)`:
-     - if `InterpGroupInst` is non-`None` and its `Group` is non-`None`, terminate the interpolation group instance;
-     - set `bFinished = true`;
-     - set `MoveTrack = None`, `MoveInst = None`, and `SourceAnimNode = None`.
-   - Set `ActiveCameraAnimInstance.bAutoReleaseWhenFinished = true`.
-   - Set `node.ActiveCameraAnimInstance = None`.
-3. Non-`AnimNodeSequence` nodes and `AnimNodeSequence` nodes with `ActiveCameraAnimInstance == None` are untouched.
+During `ClearAnimTree` (before the registry walk and before clearing `Animations`), teardown walks
+`component.AnimTickArray` in ascending index order. For every non-`None` entry that is an `Engine.AnimNodeSequence` (or
+subclass) with a non-`None` `ActiveCameraAnimInstance`, it runs `AnimNodeSequence.StopCameraAnim()`: that calls
+`ActiveCameraAnimInstance.Stop(bImmediate = true)` (terminating `InterpGroupInst` when both `InterpGroupInst` and its
+`Group` are non-`None`, setting `bFinished = true`, and clearing `MoveTrack`, `MoveInst`, and `SourceAnimNode` to
+`None`), sets `ActiveCameraAnimInstance.bAutoReleaseWhenFinished = true`, and clears `node.ActiveCameraAnimInstance =
+None`. Non-`AnimNodeSequence` nodes and sequence nodes with `ActiveCameraAnimInstance == None` are untouched.
 
 ### 6.2 `REGISTRY_ENTRY`: engine-wide pooled `AnimNodeSequence` registry during teardown
 
 **Identity and adders:** The global registry walked during teardown is the engine's global **pooled
 `AnimNodeSequence` registry**, used exclusively by `Engine.AnimNodeSlot` custom-animation playback (`PlayCustomAnim`,
 `TickChildWeights`, `TickAnim`) to allocate, track, and recycle pooled `AnimNodeSequence` children attached under
-`AnimNodeSlot.Children[1..]`. Each registry slot holds a pair `(Node: AnimNodeSequence, State: int)` where:
-- `0` = free in pool;
-- `2` = active in an `AnimNodeSlot`;
-- `3` = detached / pending return to pool.
+`AnimNodeSlot.Children[1..]`. Each registry slot holds a node reference (`AnimNodeSequence`) and a pool state (`0` =
+free in pool, `2` = active in an `AnimNodeSlot`, `3` = detached / pending return to pool).
 
-During `ClearAnimTree`, two sequential passes run over the registry in ascending index order:
+During `ClearAnimTree`, two sequential passes scan the registry in ascending index order:
 
-- **Pass 1 (`State == 2`, active slots):** For each entry with `State == 2` and `entry.Node.SkelComponent == component`:
-  1. Walk `entry.Node.ParentNodes` in ascending index order.
-  2. For each parent that is an `Engine.AnimNodeSlot` (or subclass), scan `parent.Children` in ascending index order;
-     at the **first** child whose `Anim == entry.Node`, set `child.Anim = None`, `child.bMirrorSkeleton = false`, and
-     `child.bIsAdditive = false`, then break out of the inner `Children` scan.
-  3. Transition the registry entry's `State` from `2` to `3`.
+- **Pass 1 (`State == 2`, active slots):** For every entry with `State == 2` whose `Node.SkelComponent == component`,
+  teardown scans `Node.ParentNodes` in ascending order; for each parent that is an `Engine.AnimNodeSlot` (or subclass),
+  it finds the **first** entry in `parent.Children` whose `Anim == Node`, clears `child.Anim = None`,
+  `child.bMirrorSkeleton = false`, and `child.bIsAdditive = false` (stopping the inner scan at that first match), and
+  transitions the registry entry's `State` from `2` to `3`.
 - **Pass 2 (`State == 3`, detached slots — runs immediately after Pass 1, so entries moved `2 -> 3` also run Pass 2):**
-  For each entry with `State == 3` and `entry.Node.SkelComponent == component`:
-  1. Set the registry entry's `State = 0` (free).
-  2. Reset `entry.Node`:
-     - call `SetAnim(NAME_None)` (clears `AnimSeqName` / cached `AnimSeq` reference);
-     - set `SkelComponent = None`, empty `ParentNodes`, reset node playback state, empty `MetaDataSkelControlList`;
-     - clear `bPlaying`, `bRelevant`, `bJustBecameRelevant`, `bTickDuringPausedAnims`, and `bDisableCaching`;
-     - set `ActiveCameraAnimInstance = None`;
-     - set `CurrentTime = 0.0`, `PreviousTime = 0.0`, and `NodeTotalWeight = 0.0`.
-  3. If `component != None` and `component.Animations` is an `Engine.AnimTree` (or subclass), walk
-     `Animations.AnimGroups`: for each group, if `SynchMaster == entry.Node` set `SynchMaster = None`, if
-     `NotifyMaster == entry.Node` set `NotifyMaster = None`, and set `SynchPctPosition = 0.0`.
+  For every entry with `State == 3` whose `Node.SkelComponent == component`, teardown sets `State = 0` (free), resets
+  `entry.Node` (invoking `SetAnim(NAME_None)` to clear `AnimSeqName` and cached `AnimSeq`, clearing `SkelComponent`,
+  `ActiveCameraAnimInstance`, `ParentNodes`, `MetaDataSkelControlList`, playback state, `bPlaying`, `bRelevant`,
+  `bJustBecameRelevant`, `bTickDuringPausedAnims`, and `bDisableCaching`, and zeroing `CurrentTime`, `PreviousTime`,
+  and `NodeTotalWeight`), and — when `component` is non-`None` and `component.Animations` is an `Engine.AnimTree` (or
+  subclass) — walks `Animations.AnimGroups` to clear matching `SynchMaster`/`NotifyMaster` references to `None` and
+  zero `SynchPctPosition`.
 
 ### 6.3 `CURRENT_TREE`: non-`None` `Animations` during teardown
 
-After the registry passes:
-1. Call virtual `GetAnimTree()` on `component.Animations` (`Engine.AnimTree` and subclasses return `this`; other
-   `Engine.AnimNode` subclasses return `None`).
-2. If non-`None`, the teardown invokes a helper that is an **empty no-op** (immediate return; zero writes, zero side
-   effects).
-3. Teardown then performs the writes already recorded in `NATIVE_SET_ANIM_TREE_TEMPLATE.md`:
-   - `bAnimTreeInitialised = false`;
-   - `Animations = None`;
-   - empty `AnimTickArray`, `AnimAlwaysTickArray`, `SkelControlTickArray`, `MorphTargetIndexMap`, `ActiveMorphs`, and
-     `ActiveCurveMorphs`.
+After the registry passes, teardown calls virtual `GetAnimTree()` on `component.Animations` (`Engine.AnimTree` and
+subclasses return `this`; other `Engine.AnimNode` subclasses return `None`) and, when non-`None`, invokes a hook that
+is an **empty no-op** (immediate return; zero writes, zero side effects). It then performs the teardown writes already
+recorded in `NATIVE_SET_ANIM_TREE_TEMPLATE.md`: setting `bAnimTreeInitialised = false` and `Animations = None`, and
+emptying `AnimTickArray`, `AnimAlwaysTickArray`, `SkelControlTickArray`, `MorphTargetIndexMap`, `ActiveMorphs`, and
+`ActiveCurveMorphs`.
 
 ### 6.4 `WITH_TEMPLATE`: installing a non-`None` `NewTemplate`
 
-After `ClearAnimTree` finishes:
+Once `ClearAnimTree` completes, `SetAnimTreeTemplate` unconditionally clears
+`component.bForceNonThreadedSkelUpdate = false`.
 
-1. Clear **`component.bForceNonThreadedSkelUpdate = false`**.
-2. If `NewTemplate != None`:
-   - Read `NewTemplate.bEnablePooling`. Choose the outer for tree instantiation: the current world (`UWorld`) if
-     `bEnablePooling` is true, else `component`.
-   - Obtain a tree instance from `NewTemplate`:
-     - **Pool hit path (`bEnablePooling == true`):** search the world's `AnimTreePool` for a pooled `AnimTree` whose
-       `AnimTreeTemplate == NewTemplate`. If found, pop it from the pool and verify that its node, morph-node, and
-       skel-control counts match `NewTemplate`; if they match, re-initialize each node from the matching template node
-       and reuse the tree; otherwise discard the pool mismatch and fall through to fresh instantiation.
-     - **Fresh instantiation path:** construct a new `AnimTree` of the same class as `NewTemplate` (preserving
-       `WillowGame.WillowAnimTree` for `WillowAnimTree` templates) with the chosen outer; set its `AnimTreeTemplate`
-       to `NewTemplate.AnimTreeTemplate` if non-`None`, else `NewTemplate`; duplicate every reachable `AnimNode`,
-       `MorphNodeBase`, and `SkelControlBase` outered to the new tree; remap all internal `Children`, `ParentNodes`,
-       `SkelControlLists`, and `RootMorphNodes` references to the duplicated instances; copy `bRebuildAnimTickArray`.
-   - Store the resulting tree in `component.Animations`.
-   - If the resulting tree is non-`None`:
-     - set `component.AnimTreeTemplate = NewTemplate`;
-     - run **`InitAnimTree(bForceReinit = true)`**:
-       1. If `component.Animations == None` or `component.ParentAnimComponent != None`, return early.
-       2. If `component.Animations` is an `AnimTree` and `bRebuildAnimTickArray` is true: clear `Children[1..]` on
-          every `AnimNodeSlot` in the tree and set `bRebuildAnimTickArray = false`.
-       3. Unless `bParentNodeArrayBuilt` is already true (and not rebuilding), rebuild `ParentNodes` across all
-          reachable nodes in the tree and set `bParentNodeArrayBuilt = true`.
-       4. Rebuild `component.AnimTickArray`: increment the component's tick tag, walk reachable nodes in tree order,
-          assign each node's `SkelComponent = component`, `NodeTickTag`, and `TickArrayIndex`, cache
-          `AnimTree.AnimTickArray` when applicable, resize `AnimTickRelevancyArray` and `AnimTickWeightsArray`, and
-          call each node's virtual `InitAnim(component, parent)`.
-       5. Rebuild `MorphTargetIndexMap` from `component.MorphSets` (when `SkeletalMesh` matches), initialize reachable
-          morph nodes, and rebuild `SkelControlIndex`, `PostPhysSkelControlIndex`, and `SkelControlTickArray` from
-          `AnimTree.SkelControlLists` (when `SkeletalMesh != None`).
-       6. If `component.Animations` is an `AnimTree` and `component.Owner != None`, dispatch script event
-          **`Owner.PostInitAnimTree(component)`**!
-       7. Set `component.bAnimTreeInitialised = true`.
-   - If the copy returned `None`, set `component.AnimTreeTemplate = None`.
-3. If `NewTemplate == None`, set `component.AnimTreeTemplate = None`.
-4. Finally, if `component.Owner != None`, dispatch script event **`Owner.AnimTreeUpdated(component)`**.
+- **When `NewTemplate` is `None`:** sets `component.AnimTreeTemplate = None` and proceeds directly to the final
+  `Owner.AnimTreeUpdated(component)` event (when `component.Owner` is non-`None`).
+- **When `NewTemplate` is non-`None`:** chooses the instantiation outer (`UWorld` when `NewTemplate.bEnablePooling` is
+  true, else `component`) and obtains an `AnimTree` instance:
+  - *Pool hit path (`bEnablePooling == true`):* searches the world's `AnimTreePool` for a pooled `AnimTree` whose
+    `AnimTreeTemplate == NewTemplate`. When found, pops it and checks that its node, morph-node, and skel-control
+    counts match `NewTemplate`; on a match, re-initializes each node from the matching template node and reuses the
+    tree, otherwise discards the mismatch and falls through to fresh instantiation.
+  - *Fresh instantiation path:* constructs a new `AnimTree` of `NewTemplate`'s exact class (preserving
+    `WillowGame.WillowAnimTree` for `WillowAnimTree` templates) with the chosen outer; sets its `AnimTreeTemplate` to
+    `NewTemplate.AnimTreeTemplate` when non-`None` else `NewTemplate`; duplicates every reachable `AnimNode`,
+    `MorphNodeBase`, and `SkelControlBase` outered to the new tree; remaps all internal `Children`, `ParentNodes`,
+    `SkelControlLists`, and `RootMorphNodes` references to the duplicated instances; and copies `bRebuildAnimTickArray`.
+- **Tree attachment and `InitAnimTree(bForceReinit = true)`:** stores the resulting tree in `component.Animations`. If
+  instantiation returned `None`, sets `component.AnimTreeTemplate = None`; otherwise sets `component.AnimTreeTemplate =
+  NewTemplate` and runs `InitAnimTree(true)`. Unless `component.Animations` is `None` or `component.ParentAnimComponent`
+  is non-`None`, `InitAnimTree(true)` clears `Children[1..]` on every `AnimNodeSlot` and clears `bRebuildAnimTickArray`
+  when `bRebuildAnimTickArray` is set; rebuilds `ParentNodes` and sets `bParentNodeArrayBuilt = true` when not already
+  built (or when rebuilding); increments the component's tick tag and rebuilds `component.AnimTickArray` in reachable
+  tree order (updating `SkelComponent`, `NodeTickTag`, `TickArrayIndex`, cached `AnimTree.AnimTickArray`,
+  `AnimTickRelevancyArray`, `AnimTickWeightsArray`, and calling each node's virtual `InitAnim(component, parent)`);
+  rebuilds `MorphTargetIndexMap` from `component.MorphSets` (when `SkeletalMesh` matches), initializes reachable morph
+  nodes, and rebuilds `SkelControlIndex`, `PostPhysSkelControlIndex`, and `SkelControlTickArray` from
+  `AnimTree.SkelControlLists` (when `SkeletalMesh` is non-`None`); dispatches script event
+  **`Owner.PostInitAnimTree(component)`** when `component.Animations` is an `AnimTree` and `component.Owner` is
+  non-`None`; and finally sets `component.bAnimTreeInitialised = true`.
+- **Completion event:** regardless of whether `NewTemplate` was `None` or non-`None`, whenever `component.Owner` is
+  non-`None`, `SetAnimTreeTemplate` finishes by dispatching script event **`Owner.AnimTreeUpdated(component)`**.
 
 ### 6.5 Script event overrides in the cooked packages
 
@@ -525,18 +492,24 @@ Census across all nine cooked script packages:
 - **`CURRENT_TREE`** can be retired immediately: `GetAnimTree()`'s teardown hook is a pure no-op, so a non-`None`
   `Animations` needs no refusal once `TICK_NODES` and `REGISTRY_ENTRY` are handled.
 - **`TICK_NODES`** can be retired by implementing the `AnimNodeSequence.StopCameraAnim()` / `CameraAnimInst.Stop(true)`
-  teardown sequence over `AnimTickArray` (with schema validation before writes; if an `InterpGroupInst` with a
-  non-`None` `Group` requires an unported Matinee teardown layer, keep a narrow `NotYet` only for that non-`None`
-  group case).
-- **`REGISTRY_ENTRY`** can be retired by extending `ComponentRegistry` from `Vec<ObjRef>` to entries holding
-  `(node: ObjRef, state: u8)` (with `AnimNodeSlot` pool allocation adding entries when ported) and executing Pass 1
-  (`state == 2`) then Pass 2 (`state == 3`) in order.
+  teardown sequence over `AnimTickArray` (with schema and residency validation before the first write; if an
+  `InterpGroupInst` with a non-`None` `Group` requires an unported Matinee teardown layer, keep a narrow write-free
+  `NotYet` preflight refusal for that non-`None` group case).
+- **`REGISTRY_ENTRY`** can be retired by extending `ComponentRegistry` from bare node references to entries pairing the
+  node reference with its pool state (with `AnimNodeSlot` pool allocation adding entries when ported) and executing
+  Pass 1 (`state == 2`) then Pass 2 (`state == 3`) in order.
 - **`WITH_TEMPLATE`** can be implemented in Off by clearing `bForceNonThreadedSkelUpdate`, duplicating the template
   tree (with an optional world `AnimTreePool` service for `bEnablePooling == true`), running `InitAnimTree(true)`
   (including node `InitAnim`, `SkelControlTickArray`, morph map, and `Owner.PostInitAnimTree(component)`), setting
   `bAnimTreeInitialised = true`, and finishing with `Owner.AnimTreeUpdated(component)`. Any per-node `InitAnim`
   subclass override not yet ported should surface its own narrow `NotYet` (`NotRead`) rather than blocking the whole
   template path.
+- **Preflight and `after_partial_writes` discipline:** preflight schema and residency checks for `ClearAnimTree`
+  (`AnimTickArray` camera-anim instances, `InterpGroupInst.Group`, `ComponentRegistry` entries, and `NewTemplate` root
+  residency when non-`None`) before the first mutation so pure preflight refusals remain write-free. Because
+  `ClearAnimTree` mutates the component and registry before `NewTemplate` duplication, `InitAnimTree(true)`,
+  `Owner.PostInitAnimTree`, and `Owner.AnimTreeUpdated` run, any refusal raised after `ClearAnimTree` (or after an
+  earlier node's `InitAnim` or callback) has mutated state must carry `after_partial_writes`.
 - `bForceNonThreadedSkelUpdate = false` should also be written on the `NewTemplate == None` path (it runs
   unconditionally right after `ClearAnimTree` in the native). `ParityMode::Reference` is unchanged.
 
@@ -589,6 +562,9 @@ Census across all nine cooked script packages:
    - Non-`None` `NewTemplate` duplicates tree/nodes/morphs/skel-controls, runs `InitAnimTree(true)` including
      `Owner.PostInitAnimTree(component)`, sets `bAnimTreeInitialised = true`, and dispatches
      `Owner.AnimTreeUpdated(component)` last.
+   - Preflight vs partial writes: a non-`None` `InterpGroupInst.Group` refuses write-free before `ClearAnimTree`
+     mutates the component, whereas an unported per-node `InitAnim` override or callback refusal raised after
+     `ClearAnimTree` has committed carries `after_partial_writes`.
 
 ## 8. Live `bl-sdk` confirmation checklist (RTSE way)
 

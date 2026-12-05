@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-INVENTORY-EQUIP-AND-ANIM-TREE (2026-12-04, pc-hummer, docs only, on
+docs/native-inventory-equip-and-anim-tree from main 0c70b77e, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md supplies clean-room evidence and contracts for the remaining
+unread native rules behind `NotRead` guards in `crates/ow-inventory/`: (1) `InventoryActors` / `ItemActors`
+(`BaseClass == None` resolves `Engine.Inventory` for both; 100-examined vs 100-skipped caps; no `bDeleteMe` check; FIFO
+vs LIFO `AddInventory`); (2) `InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` across all 15
+`WillowInventory` classes (`(item, None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot
+write and last-slot name-part seeding, 3-tier `RF_Transient` runtime `SkillDefinition` factory, unguarded null
+definition and 32-bit wrap/indefinite); (3) `RecomputeNormalizedDamageValues` (unguarded null `WeaponTypeDefinition`,
+zero notifications, single-accum / double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONTEXT`
+corrected to `WorldInfo.GRI`, single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter
+pass); and (5) `SkeletalMeshComponent.SetAnimTreeTemplate` (`AnimNodeSequence.StopCameraAnim`, pooled `AnimNodeSlot`
+registry passes 1-2, no-op `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, `AnimTreePool`/duplication,
+`InitAnimTree(true)` + `Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Records approved Hub rulings R1-R3. No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-42.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
@@ -136,7 +152,7 @@ handshake in `Skill.Refresh`, `StartActiveSkillCooldown`, and the `WillowHUDGFxM
 `ActionSkillCooldownComplete`. UNVERIFIED in game.
 
 **ANALYST-DIALOG-TEMPLATE-AND-LOOT-GAMESTAGE (2026-12-04, pc-hummer, on docs/native-dialog-template-and-loot-gamestage,
-base 66356be9a, rebased onto ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
+base 66356be9a, rebased onto 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon). Docs only: no code, no test and no
 measured number changed. Evidence for future Off implementation in
 [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) (decision 2026-12-04-11):
 `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (exact no-op without
@@ -148,21 +164,6 @@ typed `NotRead` on that branch per settled Hub ruling `2026-12-04-11` until `Tri
 pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across the five examined paths, tick
 `ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
 `ObjectVariables` allocators). UNVERIFIED in game.
-**ANALYST-INVENTORY-EQUIP-AND-ANIM-TREE (2026-12-04, pc-hummer, docs only, on
-docs/native-inventory-equip-and-anim-tree from main 0c70b77e, rebased onto 5ecc6d82):** AI-assisted (Antigravity /
-Gemini 4 Neon). NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md closes the remaining unread native rules behind `NotRead`
-guards in `crates/ow-inventory/`: (1) `InventoryActors` / `ItemActors` (`BaseClass == None` resolves `Engine.Inventory`
-for both; 100-examined vs 100-skipped caps; no `bDeleteMe` check; FIFO vs LIFO `AddInventory`); (2)
-`InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` across all 15 `WillowInventory` classes (`(item,
-None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot write and last-slot name-part
-seeding, 3-tier `RF_Transient` runtime `SkillDefinition` factory, unguarded null definition and 32-bit wrap/indefinite);
-(3) `RecomputeNormalizedDamageValues` (unguarded null `WeaponTypeDefinition`, zero notifications, single-accum /
-double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONTEXT` corrected to `WorldInfo.GRI`,
-single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter pass); and (5)
-`SkeletalMeshComponent.SetAnimTreeTemplate` (`AnimNodeSequence.StopCameraAnim`, pooled `AnimNodeSlot` registry passes
-1-2, no-op `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, `AnimTreePool`/duplication, `InitAnimTree(true)` +
-`Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Records approved Hub rulings R1-R3. No code changed, so no measured number
-moved. UNVERIFIED in game. Decision 2026-12-04-42.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
