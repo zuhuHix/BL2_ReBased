@@ -1016,9 +1016,16 @@ fn with_provider<T>(
             .and_then(|d| make_provider(vm, d, pawn, which, preflight));
         match made {
             Ok((p, pre_reg, schema)) => {
-                if let Some(held) = borrow(&service)?.held.get_mut(&(pawn, which)) {
-                    held.reported = p.trace.len();
-                    held.schema = Some(Rc::clone(&schema));
+                {
+                    let mut s = borrow(&service)?;
+                    // Cold registration committed a new provider to retention in `s.held` (and registered it with
+                    // `Kernel`), so count it as a provider mutation even if its `ProviderStateSnapshot` is otherwise
+                    // unchanged.
+                    s.mutation_seq = s.mutation_seq.wrapping_add(1);
+                    if let Some(held) = s.held.get_mut(&(pawn, which)) {
+                        held.reported = p.trace.len();
+                        held.schema = Some(Rc::clone(&schema));
+                    }
                 }
                 guard.p = Some(Box::new(p));
                 guard.p_before = Some(pre_reg);

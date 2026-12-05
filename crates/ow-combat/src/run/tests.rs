@@ -9738,3 +9738,196 @@ fn checkout_guard_drop_records_mutation_on_caught_panic_for_off_and_leaves_refer
         }
     }
 }
+
+/// PR #889 merge review r2 (Medium): when a nested AI raise registers cold provider A (retaining it in `s.held` and
+/// `Kernel` with an otherwise unchanged `ProviderStateSnapshot`), fires an unhandled event on A, and then hits a
+/// provider-only `NotYet` while registering cold sibling B, `Off` MUST mark the refusal `after_partial_writes` while
+/// `Reference` remains untouched and a standalone failed registration (no provider retained) stays unmarked.
+#[test]
+fn cold_provider_retention_marks_partial_writes_when_sibling_registration_refuses() {
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use packages::{Seq, Spec, beh, ev, install, provider_package};
+
+    let seq_quiet_a = Seq {
+        name: "QuietASeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnSomethingElse", (0, 1))],
+        behaviors: vec![beh("NoopA", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        ..Seq::default()
+    };
+    let seq_fail_b = Seq {
+        name: "FailBSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnBehaviorSequenceEnabled", (0, 1))],
+        behaviors: vec![beh("FailColdB", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, -1, 0.0)],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyRetainPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    let ai_cls = d.cls("ToyRetainAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+    d.prop("Object", ai_cls, "AIBehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyQuietA", provider_package(&Spec::new("ToyQuietA", vec![seq_quiet_a], vec![]))),
+        ("ToyFailB", provider_package(&Spec::new("ToyFailB", vec![seq_fail_b], vec![]))),
+    ]);
+    files.push(("SolMergeRetain.upk".into(), d.build()));
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-merge-retain-{mode:?}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::new_empty()),
+            mode,
+        );
+        let _guard = Dir(dir);
+
+        ow_vm::natives_core::register(&mut vm).unwrap();
+        crate::hit::Pack.register(&mut vm).unwrap();
+        vm.add_service(Providers::default()).unwrap();
+
+        let pawn_id = vm.find_class("SolMergeRetain.ToyRetainPawn").unwrap();
+        let ai_id = vm.find_class("SolMergeRetain.ToyRetainAiDef").unwrap();
+        let a_bpd = def(&mut vm, "ToyQuietA");
+        let b_bpd = def(&mut vm, "ToyFailB");
+        let _ = ow_behavior::provider::decode(&mut vm, a_bpd).unwrap();
+        let _ = ow_behavior::provider::decode(&mut vm, b_bpd).unwrap();
+
+        let pawn = vm
+            .space
+            .alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let ai_only_b = vm
+            .space
+            .alloc(ai_id, "AiOnlyB", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        set(&mut vm, ai_only_b, "BehaviorProviderDefinition", Value::Object(Some(b_bpd))).unwrap();
+        let ai_pair = vm
+            .space
+            .alloc(ai_id, "AiPair", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        set(&mut vm, ai_pair, "BehaviorProviderDefinition", Value::Object(Some(a_bpd))).unwrap();
+        set(&mut vm, ai_pair, "AIBehaviorProviderDefinition", Value::Object(Some(b_bpd))).unwrap();
+
+        register_behavior(
+            &mut vm,
+            "WillowGame.Behavior_ToySame",
+            Handler::run(|_, p, id, _| match p.behavior(id).name.as_str() {
+                "FailColdB" => Err(ow_behavior::provider::BehaviorError::Vm(
+                    ow_core::NotYet::not_read("toy cold sibling b refusal", "test").into(),
+                )),
+                _ => Ok(Vec::new()),
+            }),
+        )
+        .unwrap();
+
+        // 1. Standalone failed cold registration (nothing retained in s.held): MUST stay unmarked in both modes.
+        let failed_only = raise_behavior_event(
+            &mut vm,
+            &BehaviorEvent {
+                pawn,
+                definition: Some(ai_only_b),
+                killer: None,
+                name: "OnUnmatchedStep".into(),
+                broadcast: false,
+                target: BehaviorTarget::AiDefinition,
+                payload: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &failed_only,
+                VmError::NotYet(n)
+                    if matches!(n.missing, ow_core::Missing::NotRead)
+                        && !ow_core::notyet::is_partial_writes(&n.what)
+            ),
+            "failed cold registration with nothing retained must stay unmarked in {mode:?}: {failed_only:?}"
+        );
+        assert!(providers(&vm).unwrap().borrow().held.is_empty());
+
+        // 2. Nested raise (depth 2): cold A registers quietly (unchanged snapshot, retained in s.held) and does not
+        // handle OnUnmatchedStep, then cold sibling B fails registration with provider-only NotYet.
+        let marks_before = (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        );
+        let mut inner_err: Option<VmError> = None;
+        as_raise(&mut vm, |vm| {
+            let err = raise_behavior_event(
+                vm,
+                &BehaviorEvent {
+                    pawn,
+                    definition: Some(ai_pair),
+                    killer: None,
+                    name: "OnUnmatchedStep".into(),
+                    broadcast: false,
+                    target: BehaviorTarget::AiDefinition,
+                    payload: None,
+                },
+            )
+            .unwrap_err();
+            inner_err = Some(err);
+            Ok(())
+        })
+        .unwrap();
+        let marks_after = (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        );
+        assert_eq!(marks_after, marks_before, "zero VM heap/RNG/load writes occurred in {mode:?}");
+
+        let service = providers(&vm).unwrap();
+        let s = service.borrow();
+        assert!(
+            s.held.get(&(pawn, Which::Ai(a_bpd))).and_then(|h| h.provider.as_ref()).is_some(),
+            "cold provider A must remain cached in s.held in {mode:?}"
+        );
+        assert!(
+            !s.held.contains_key(&(pawn, Which::Ai(b_bpd))),
+            "failed cold sibling B must not remain in s.held in {mode:?}"
+        );
+        drop(s);
+
+        let err = inner_err.expect("nested raise returned error");
+        match mode {
+            ParityMode::Off => assert!(
+                matches!(
+                    &err,
+                    VmError::NotYet(n)
+                        if matches!(n.missing, ow_core::Missing::NotRead)
+                            && ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "Off must mark escaping NotYet after cold provider A was retained in s.held: {err:?}"
+            ),
+            ParityMode::Reference => assert!(
+                matches!(
+                    &err,
+                    VmError::NotYet(n)
+                        if matches!(n.missing, ow_core::Missing::NotRead)
+                            && !ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "Reference mode must remain untouched (unmarked NotYet): {err:?}"
+            ),
+        }
+    }
+}
