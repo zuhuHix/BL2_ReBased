@@ -13,8 +13,9 @@ alone.
 
 ## 1. Summary
 
-This note closes all seven remaining `NotYet::NotRead` loot-pool roll gaps in `crates/ow-items/src/pools.rs` (Phase 4
-loot path), extending [NATIVE_LOOT.md](NATIVE_LOOT.md) and [NATIVE_ITEM_RULES.md](NATIVE_ITEM_RULES.md):
+This note supplies clean-room contracts for all seven remaining `NotRead` loot-pool roll gaps in
+`crates/ow-items/src/pools.rs` (Phase 4 loot path; runtime refusals remain on `main` until implemented), extending
+[NATIVE_LOOT.md](NATIVE_LOOT.md) and [NATIVE_ITEM_RULES.md](NATIVE_ITEM_RULES.md):
 
 | Gap | `pools.rs` site | Rule summary | Confidence | Status |
 |---|---|---|---|---|
@@ -22,8 +23,8 @@ loot path), extending [NATIVE_LOOT.md](NATIVE_LOOT.md) and [NATIVE_ITEM_RULES.md
 | 2 | Class mod pool runtime fill (`pools.rs:1495`, dec `2026-11-13-04`) | `WillowGlobals` populates `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` by scanning all loaded instances in memory (all loaded installed classes, not only active players: 4 in `Startup.upk`, plus Mechromancer and Psycho in `Tulip_Startup_SF.upk` / `Lilac_Startup_SF.upk` / `Anemone_Startup_SF.upk`). Triggered during `WillowGlobals` initialization (guarded by `bClassDropsInitialized`), undone by `WillowGlobals` teardown (clears guard so it can re-run on the next initialization cycle). DLC mount/unmount refreshes the identifier arrays and clears cached balance modifiers. | high | UNVERIFIED |
 | 3 | Uncommon chest multiplier (`pools.rs:1598`) | `BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier(GameStage)`: reads local player 0's 0-based playthrough index (`0` if no active world/player). For `playthrough >= 2`, scans `PlayThroughBasedBalanceModifiers[playthrough].BalanceModifiers` backwards for the first entry with `MinEffectiveLevel <= GameStage` and evaluates `ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with no context (`0.18` at 50, `0.075` at 61, `0.0375` at 73 in `BalanceMod_PT3`). For `playthrough == 0` or `1`, evaluates `ChestItemPool_Weight_2_Uncommon_PT1_Multiplier` (`1.0`) or `_PT2_Multiplier` (`0.45`) from index `2` (`BalanceMod_PT3`). Missing object, unmatched stage (`< 50` in PT3), negative or out-of-range playthrough, or `abs(result) < 1e-8` yields `1.0`. | high | UNVERIFIED |
 | 4 | Per-player ammo multiplier (`pools.rs:1801`) | `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)`: returns `1.0` when no active world/player or `playthrough < 2` (including negative). For `playthrough >= 2`, looks up `PlayThroughBasedBalanceModifiers[playthrough]` directly (no clamping or wrapping; index `3` or `>= 4` returns `1.0`), scans `BalanceModifiers` backwards for `MinEffectiveLevel <= GameStage`, and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for levels 50, 61, 73 in `BalanceMod_PT3`; no `1e-8` clamp; unmatched stage `< 50` returns `1.0`). | high | UNVERIFIED |
-| 5 | `bAutoReadyItems` readied roll (`pools.rs:1830`) | Script `WillowPawn.AddPoolItems(ItemsToAdd, bReadiedItems)` DOES test `PoolProbability`: for each entry whose `ItemPool.bAutoReadyItems == bReadiedItems`, draws `r = FRand()`, evaluates `chance = EvaluateInitializationData(PoolProbability, Controller)` (no `AmmoDrops_PerPlayer` multiplier), fires iff `chance > 0.0 && r <= chance`, calls `SpawnBalancedInventoryFromPool`, and calls `GiveTo(Self, pool.bAutoReadyItems)`. Both `AddPoolItems` and `DropLootOnDeath` draw `FRand()` before testing `chance > 0.0`. | high (script bytecode) | UNVERIFIED |
-| 6 | Single-precision draw past every interval (`pools.rs:1895`) | Both `SpawnBalancedInventoryFromPool` and `SpawnBalancedInventoryFromInventoryBalanceDefinition` use the same weighted-pick helper (`r = total * (float)rand() * (1.0f / 32767.0f)`). If rounding leaves `r` strictly past every accumulated closed interval, the draw returns `false` (neither selecting the last entry nor retrying): that `Quantity` iteration spawns nothing, sets the overall boolean return value to `false`, and continues remaining iterations. | high | UNVERIFIED |
+| 5 | `bAutoReadyItems` readied roll (`pools.rs:1830`) | Script `WillowPawn.AddPoolItems(ItemsToAdd, bReadiedItems)` DOES test `PoolProbability`: for each entry whose `ItemPool.bAutoReadyItems == bReadiedItems`, draws `r = FRand()`, evaluates `chance = EvaluateInitializationData(PoolProbability, Controller)` (no `AmmoDrops_PerPlayer` multiplier), fires iff `chance > 0.0` and `r <= chance`, calls `SpawnBalancedInventoryFromPool`, and calls `GiveTo(Self, pool.bAutoReadyItems)`. Both `AddPoolItems` and `DropLootOnDeath` draw `FRand()` before testing `chance > 0.0`. | high (script bytecode) | UNVERIFIED |
+| 6 | Single-precision draw past every interval (`pools.rs:1895`) | Both `SpawnBalancedInventoryFromPool` and `SpawnBalancedInventoryFromInventoryBalanceDefinition` use the same weighted-pick helper (`r = total * float(rand) * (1.0 / 32767.0)` in single precision). If rounding leaves `r` strictly past every accumulated closed interval, the draw returns `false` (neither selecting the last entry nor retrying): that `Quantity` iteration spawns nothing, sets the overall boolean return value to `false`, and continues remaining iterations. | high | UNVERIFIED |
 | 7 | Untagged class & struct defaults (`pools.rs:364,373,391,1346`) | Exact cooked defaults from `WillowGame.upk` and `Engine.upk`: `AttributeInitializationData` = `(0.0, None, None, 1.0)`; `ItemPoolInfo.PoolProbability` = `(0.0, None, None, 1.0)`; `BalancedInventoryData.Probability` = `(1.0, None, None, 1.0)` and `bDropOnDeath = true`; `Default__ItemPoolDefinition.Quantity` = `(1.0, None, None, 1.0)`, `bAutoReadyItems = true`, `bSupportsGameStageVariance = true`; `KeyedItemPoolDefinition` and `CrossDLCItemPoolDefinition` inherit `Default__ItemPoolDefinition` with no overrides. No class or struct named `ItemPoolPartDefinition` exists in cooked packages. | high (cooked data) | UNVERIFIED |
 
 ## 2. Keyed item pools (`KeyedItemPoolDefinition`, `pools.rs:1479`)
@@ -163,29 +164,22 @@ internal helpers:
 
 ### 4.1 `WillowGlobals` playthrough modifier table (`PlayThroughBasedBalanceModifiers`)
 
-Given a 0-based `playthrough_index`:
-
-1. If no active world or no `WillowGlobals` exists, returns `None`.
-2. If `WillowGlobals.PlayThroughBasedBalanceModifiers` is empty, lazily allocates 4 null entries (indices `0..=3`,
-   matching `GlobalsDefinition.MaxAllowedPlayThroughs = 4`):
-   - In normal game runs, iterates active DLC `DownloadableBalanceModifierDefinition` entries and registers each
-     non-None `BalanceModifier` at index `BalanceModifier.PlaythroughToBalance - 1` when that index is in `0..=3`.
-   - In editor builds, scans all loaded `BalanceModifierDefinition` objects and places each at
-     `PlaythroughToBalance - 1` when in `0..=3`.
-3. If `0 <= playthrough_index < PlayThroughBasedBalanceModifiers.Length`, returns
-   `PlayThroughBasedBalanceModifiers[playthrough_index]`; otherwise returns `None`. **There is no clamping and no
-   wrapping.**
+Given a 0-based `playthrough_index`, the lookup returns `None` when no active world or no `WillowGlobals` exists. When
+`WillowGlobals.PlayThroughBasedBalanceModifiers` is empty, it lazily allocates four `None` slots (indices `0..=3`,
+matching `GlobalsDefinition.MaxAllowedPlayThroughs = 4`): normal game runs walk active DLC
+`DownloadableBalanceModifierDefinition` entries and place each non-None `BalanceModifier` at index
+`BalanceModifier.PlaythroughToBalance - 1` when that index falls in `0..=3`, while editor builds scan all loaded
+`BalanceModifierDefinition` objects and place each at `PlaythroughToBalance - 1` when in `0..=3`. Finally, the helper
+returns `PlayThroughBasedBalanceModifiers[playthrough_index]` when `0 <= playthrough_index <
+PlayThroughBasedBalanceModifiers.Length`, and `None` otherwise — **with no clamping and no wrapping**.
 
 ### 4.2 `BalanceModification` stage lookup
 
-Given `(playthrough_index, game_stage)`:
-
-1. Looks up `mod_def = GetBalanceModifierForPlaythrough(playthrough_index)`. If `None` or `mod_def.BalanceModifiers`
-   is empty, returns `None`.
-2. Scans `mod_def.BalanceModifiers` **backwards** from the last entry (`len - 1` down to `0`) and returns the first
-   entry whose `MinEffectiveLevel <= game_stage`.
-3. If no entry has `MinEffectiveLevel <= game_stage` (for example `game_stage < 50` against stock `BalanceMod_PT3`),
-   returns `None`.
+Given `(playthrough_index, game_stage)`, the lookup retrieves `mod_def =
+GetBalanceModifierForPlaythrough(playthrough_index)` and returns `None` if `mod_def` is `None` or
+`mod_def.BalanceModifiers` is empty. Otherwise it scans `mod_def.BalanceModifiers` **backwards** from the last entry
+(`len - 1` down to `0`) and returns the first entry with `MinEffectiveLevel <= game_stage`, or `None` if no entry
+matches (for example `game_stage < 50` against stock `BalanceMod_PT3`).
 
 ### 4.3 Stock cooked data (`GD_Playthrough3Tuning.Balance.BalanceMod_PT3`)
 
@@ -210,24 +204,19 @@ None`, `InitializationDefinition = None`, `BaseValueScaleConstant = 1.0`):
 
 ## 5. Uncommon chest multiplier (`GetUncommonChestItemPoolWeightMultiplier`, `pools.rs:1598`)
 
-`BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier(int GameStage)` executes in this exact order:
+`BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier(int GameStage)` determines the 0-based playthrough
+index from local player 0's `WillowPlayerController.GetCurrentPlaythrough()`, falling back to `0` if there is no active
+world, no local player 0, or a non-`WillowPlayerController` actor, with a default multiplier of `1.0`.
 
-1. Sets `playthrough = 0` and `result = 1.0`.
-2. If an active world exists, local player 0 exists, and its actor casts to `WillowPlayerController`, reads
-   `playthrough = controller.GetCurrentPlaythrough()`. Otherwise `playthrough` remains `0`.
-3. **If `playthrough >= 2`:**
-   - Looks up the `BalanceModification` entry via section 4.2 for `(playthrough, GameStage)`.
-   - If found, evaluates `entry.ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with **no context** (`None`) and stores
-     the float into `result`. If not found (`None`), `result` stays `1.0`.
-4. **Else (`playthrough < 2`):**
-   - Looks up `mod_def = GetBalanceModifierForPlaythrough(2)` (hardcoded index `2`, i.e., PT3's
-     `BalanceModifierDefinition`).
-   - If `mod_def != None`:
-     - If `playthrough == 0`: evaluates `mod_def.ChestItemPool_Weight_2_Uncommon_PT1_Multiplier` with no context.
-     - Else if `playthrough == 1`: evaluates `mod_def.ChestItemPool_Weight_2_Uncommon_PT2_Multiplier` with no context.
-     - Else (`playthrough < 0`): leaves `result = 1.0`.
-5. **Near-zero guard:** if `abs(result) < 1e-8`, replaces `result = 1.0`.
-6. Returns `result`.
+- **When `playthrough >= 2`:** looks up the `BalanceModification` entry via section 4.2 for `(playthrough, GameStage)`
+  and, when found, evaluates `entry.ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with **no context** (`None`); when
+  no entry matches, keeps `1.0`.
+- **When `playthrough < 2`:** looks up `mod_def = GetBalanceModifierForPlaythrough(2)` (hardcoded index `2`, i.e.,
+  PT3's `BalanceModifierDefinition`). When `mod_def` is non-`None`, evaluates
+  `mod_def.ChestItemPool_Weight_2_Uncommon_PT1_Multiplier` (for `playthrough == 0`) or
+  `mod_def.ChestItemPool_Weight_2_Uncommon_PT2_Multiplier` (for `playthrough == 1`) with no context; negative
+  playthrough values or an absent `mod_def` keep `1.0`.
+- **Near-zero guard:** before returning, if `abs(result) < 1e-8`, replaces `result` with `1.0`.
 
 **Player count:** player count is not directly read by this native (it would matter only if an
 `AttributeInitializationData` referenced a player-count attribute, which stock `BalanceMod_PT3` does not).
@@ -240,20 +229,15 @@ pools setting `bEligibleForUncommonWeightMultiplier = true`.
 
 ## 6. Per-player ammo multiplier (`GetAmmoDropsPerPlayerMultiplier`, `pools.rs:1801`)
 
-`BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Object Context, int GameStage)` executes in this exact
-order:
-
-1. Checks active world, local player 0, and cast to `WillowPlayerController`; reads `playthrough =
-   controller.GetCurrentPlaythrough()`. If any check fails, returns `1.0`.
-2. **Playthrough guard:** if `playthrough < 2` (covers negative values, `0`, and `1`), returns `1.0`.
-3. **For `playthrough >= 2`:**
-   - Looks up the `BalanceModification` entry via section 4.2 for `(playthrough, GameStage)`.
-   - Because section 4.1 indexes `PlayThroughBasedBalanceModifiers[playthrough]` directly without clamping or wrapping,
-     any unpopulated entry (`playthrough == 3` on stock data) or out-of-range index (`playthrough >= 4`) yields `None`
-     and returns `1.0`. Similarly, any `GameStage < 50` on stock `BalanceMod_PT3` matches no `MinEffectiveLevel` entry
-     and returns `1.0`.
-   - When an entry matches, evaluates `entry.AmmoDropsPerPlayerMultiplier` with the caller's `Context` and returns it
-     directly (**no `abs(result) < 1e-8` guard**, unlike `GetUncommonChestItemPoolWeightMultiplier`).
+`BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Object Context, int GameStage)` checks the active world,
+local player 0, and cast to `WillowPlayerController` to read `playthrough = controller.GetCurrentPlaythrough()`,
+returning `1.0` if any check fails or if `playthrough < 2` (covering negative values, `0`, and `1`). For
+`playthrough >= 2`, it looks up the `BalanceModification` entry via section 4.2 for `(playthrough, GameStage)`:
+because section 4.1 indexes `PlayThroughBasedBalanceModifiers[playthrough]` directly without clamping or wrapping, any
+unpopulated slot (`playthrough == 3` on stock data), out-of-range index (`playthrough >= 4`), or unmatched stage
+(`GameStage < 50` on stock `BalanceMod_PT3`) yields `None` and returns `1.0`. When an entry matches, it evaluates
+`entry.AmmoDropsPerPlayerMultiplier` with the caller's `Context` and returns the result directly (**with no
+`abs(result) < 1e-8` guard**, unlike `GetUncommonChestItemPoolWeightMultiplier`).
 
 **Call-site detail (`WillowPawn.DropLootOnDeath`, script):** `DropLootOnDeath` checks `PoolProbability`'s
 `InitializationDefinition.Name == 'AmmoDrops_PerPlayer'`, caches `GetAmmoDropsPerPlayerMultiplier(Controller,
@@ -265,25 +249,19 @@ and multiplies the evaluated `PoolProbability` by that cached float.
 Disassembling `WillowPawn.AddDefaultInventory` and `WillowPawn.AddPoolItems(out array<ItemPoolInfo> ItemsToAdd, bool
 bReadiedItems)` from `WillowGame.upk` settles the readied roll completely:
 
-1. `WillowPawn.AddDefaultInventory` calls `AddPoolItems(ItemPoolList, true)`, then if `Weapon == None` calls
-   `AddDefaultWeapon()`, then calls `RefreshPawnGearLikenessComponents()`.
-2. `WillowPawn.AddPoolItems(ItemsToAdd, bReadiedItems)` executes:
-   - Reads `game_stage = GetGameStageForSpawnedInventory()` and `awesome = GetAwesomeLevel()`.
-   - Loops `i` from `0` to `ItemsToAdd.Length - 1`:
-     1. Reads `pool = ItemsToAdd[i].ItemPool`.
-     2. Checks **`pool.bAutoReadyItems == bReadiedItems`** (if `pool == None`, the null-context bool evaluates to
-        `false`, so it is skipped when `bReadiedItems == true`). Non-matching pools skip immediately without calling
-        `FRand()` or evaluating `PoolProbability`.
-     3. **`PoolProbability` IS tested (not bypassed):**
-        - Draws **`r = FRand()`** first (unconditionally, before evaluating `PoolProbability` or checking `chance > 0.0`).
-        - Evaluates `chance = AttributeInitializationDefinition.EvaluateInitializationData(ItemsToAdd[i].PoolProbability, Controller)`.
-        - Does **not** apply `GetAmmoDropsPerPlayerMultiplier` (unlike `DropLootOnDeath`).
-        - Fires the pool if and only if **`chance > 0.0 && r <= chance`** (inclusive upper bound).
-     4. When firing, calls `ItemPool.SpawnBalancedInventoryFromPool(pool, game_stage, awesome, Self, SpawnedInventory)`
-        with omitted optional arguments (no variance formula, default `OuterPoolChance = 1.0`, default
-        `bInventoryMayDropOnDeath = true`).
-     5. For each spawned item `inv` in `SpawnedInventory`, calls `inv.GiveTo(Self, pool.bAutoReadyItems)`, then clears
-        `SpawnedInventory`.
+- **`WillowPawn.AddDefaultInventory`** invokes `AddPoolItems(ItemPoolList, true)`, then calls `AddDefaultWeapon()` when
+  `Weapon` is still `None`, and finishes with `RefreshPawnGearLikenessComponents()`.
+- **`WillowPawn.AddPoolItems(ItemsToAdd, bReadiedItems)`** captures `game_stage = GetGameStageForSpawnedInventory()`
+  and `awesome = GetAwesomeLevel()`, then iterates `ItemsToAdd` in index order. For each entry, it checks
+  `pool.bAutoReadyItems == bReadiedItems` (a `None` pool evaluates the flag as `false`, skipping it when `bReadiedItems`
+  is true); non-matching entries are skipped immediately without drawing `FRand()` or evaluating `PoolProbability`. For
+  every matching entry, **`PoolProbability` IS tested (not bypassed)**: it unconditionally draws `r = FRand()` first,
+  then evaluates `chance = AttributeInitializationDefinition.EvaluateInitializationData(ItemsToAdd[i].PoolProbability,
+  Controller)` without applying `GetAmmoDropsPerPlayerMultiplier`, and fires the pool if and only if **`chance > 0.0`
+  and `r <= chance`** (inclusive upper bound). When firing, it calls `ItemPool.SpawnBalancedInventoryFromPool(pool,
+  game_stage, awesome, Self, SpawnedInventory)` with omitted optional arguments (no variance formula, default
+  `OuterPoolChance = 1.0`, default `bInventoryMayDropOnDeath = true`), calls `inv.GiveTo(Self, pool.bAutoReadyItems)`
+  for each spawned item, and clears `SpawnedInventory`.
 
 **Draw-order detail shared with `DropLootOnDeath`:** disassembling `WillowPawn.DropLootOnDeath` shows the exact same
 instruction order: for every pool whose `bAutoReadyItems == false`, `FRand()` is drawn **before** evaluating
@@ -293,20 +271,16 @@ instruction order: for every pool whose `bAutoReadyItems == false`, `FRand()` is
 ## 8. Single-precision draw past every interval (`pools.rs:1895`)
 
 Both `ItemPool.SpawnBalancedInventoryFromPool` and `ItemPool.SpawnBalancedInventoryFromInventoryBalanceDefinition` call
-matching single-precision weighted-pick helpers:
+matching single-precision weighted-pick helpers. Each draw computes `r = total_weight * float(rand()) * (1.0 / 32767.0)`
+in single precision (multiplying by the single-precision reciprocal `3.051851e-05` rather than dividing by `32767.0`)
+and walks active candidates in list order with a single-precision accumulator `running` starting at `0.0`: candidate `i`
+with weight `w` matches when `running <= r <= running + w` (writing candidate `i` to the output parameter and returning
+`true`), otherwise `running` advances by `w`.
 
-1. Draws `r = total_weight * (float)rand() * (1.0f / 32767.0f)` (`3.051851e-05` in single precision; multiplies by the
-   single-precision reciprocal rather than dividing by `32767.0f`).
-2. Initializes `running = 0.0f` and walks active candidates in list order.
-3. For each candidate `i` with weight `w`:
-   - If `running <= r && r <= running + w`, writes candidate `i` to the output parameter and returns `true`.
-   - Otherwise `running += w`.
-4. **Past every interval (or empty list):** if single-precision rounding leaves `r` strictly greater than the final
-   accumulated `running` (or if there are no candidates), the loop terminates without matching and the helper **returns
-   `false`**. It does **not** select the last candidate and does **not** retry.
-5. **Caller behavior on `false` (both spawn natives):** that iteration of the `Quantity` loop spawns **nothing**, sets
-   the native's overall boolean return flag to `false`, and continues to the next iteration of the `Quantity` loop
-   (remaining draws still run).
+**Past every interval (or empty list):** if single-precision rounding leaves `r` strictly greater than the final
+accumulated `running` (or if there are no candidates), the helper **returns `false`** without selecting the last
+candidate and without retrying. On a `false` return, that iteration of the `Quantity` loop spawns **nothing**, sets the
+native's overall boolean return flag to `false`, and continues executing any remaining `Quantity` iterations.
 
 ## 9. Untagged class and struct defaults (`pools.rs:364,373,391,1346`)
 
@@ -347,6 +321,14 @@ In UE3, an untagged struct property or an untagged field inside a struct element
 **No Hub presentation stand-ins are required:** all seven gaps resolve to exact native, script, or cooked-package
 rules.
 
+**Preflight, residency, and partial-write discipline:** read-only pool evaluation, balance-modifier queries, and default
+lookups perform zero mutations on refusal, checking residency of referenced pool, class-identifier, customization, and
+balance-modifier objects only as each is dereferenced (never pre-loading unreachable entries). On mutating paths
+(`WillowGlobals` class-drop init/teardown and multi-item `AddPoolItems` / `SpawnBalancedInventoryFromPool` loops),
+preflight referenced targets before the first write whenever possible; if a later step or later `Quantity` / list
+iteration refuses after an earlier pool mutation, item spawn, or `GiveTo` call has already committed, surface the
+refusal with `after_partial_writes`.
+
 1. **Keyed pools (`pools.rs:1479`, Off):**
    - When runtime class-drop initialization has been applied over the loaded `PlayerClassIdentifierDefinition` and
      `DLCLegacyPlayerClassIdentifierDefinition` objects, populate each `KeyedItemPoolDefinition`'s `BalancedItems` by
@@ -384,26 +366,27 @@ rules.
 5. **Readied roll (`Listing::Readied`, `pools.rs:1830`, Off):**
    - Keep listed pools where `bAutoReadyItems == true` (class default `true`).
    - Evaluate `PoolProbability` (no `AmmoDrops_PerPlayer` multiplier), draw `r = FRand()` before testing `chance > 0.0`
-     (matching script bytecode order; note `DropLootOnDeath` shares this draw order), and fire iff `chance > 0.0 && r <=
-     chance`.
+     (matching script bytecode order; note `DropLootOnDeath` shares this draw order), and fire iff `chance > 0.0` and
+     `r <= chance`.
    - **Synthetic tests:** `bAutoReadyItems == true` pool with `PoolProbability = 0.0` does not fire (and consumes one
      `FRand()` if matching script draw order); pool with `PoolProbability = 1.0` fires; `AmmoDrops_PerPlayer`
      initialization definition is NOT scaled by `GetAmmoDropsPerPlayerMultiplier` in `Listing::Readied`.
 6. **Single-precision draw past every interval (`pools.rs:1895`, Off):**
-   - Use `r = total * (rand as f32) * (1.0f32 / 32_767.0f32)` (single-precision reciprocal multiply).
-   - Return `Option<usize>` (`None` when `r` falls past every accumulated closed interval). When `None`, skip spawning
-     for that iteration, mark the pool roll's success boolean `false`, and continue remaining `Quantity` iterations.
+   - Use `r = total * float(rand) * (1.0 / 32767.0)` in single precision (reciprocal multiply).
+   - Return an optional candidate index (`None` when `r` falls past every accumulated closed interval). When `None`,
+     skip spawning for that iteration, mark the pool roll's success boolean `false`, and continue remaining `Quantity`
+     iterations.
    - **Synthetic tests:** construct weights where single-precision rounding puts `r` strictly past the last accumulated
      interval (e.g. `rand = 32767` with non-exact binary fractions summing below `total`), verifying that iteration yields
      zero drops without erroring or selecting the last candidate, and a second `Quantity` iteration still runs.
 7. **Untagged class and struct defaults (`pools.rs:364,373,391,1346`, Off):**
-   - Extend `DEFAULT_CHAIN` to include `CrossDLCItemPoolDefinition -> Some("ItemPoolDefinition")`.
+   - Extend `DEFAULT_CHAIN` so `CrossDLCItemPoolDefinition` chains to `ItemPoolDefinition`.
    - Apply cooked struct defaults from section 9.3: untagged `AttributeInitializationData` = `(0.0, None, None, 1.0)`,
      untagged `ItemPoolInfo.PoolProbability` = `(0.0, None, None, 1.0)`, untagged `BalancedInventoryData.Probability` =
      `(1.0, None, None, 1.0)`, and untagged `BalancedInventoryData.bDropOnDeath = true` (eliminating `None` on
      `PoolDrop::drop_on_death`).
    - **Synthetic tests:** untagged `ItemPoolInfo.PoolProbability` evaluates to `0.0` (never fires); untagged
-     `BalancedInventoryData.Probability` evaluates to `1.0` and `bDropOnDeath` resolves to `Some(true)`; untagged
+     `BalancedInventoryData.Probability` evaluates to `1.0` and `bDropOnDeath` resolves to `true`; untagged
      `ItemPoolDefinition.Quantity` inherits `1.0` from `Default__ItemPoolDefinition`; untagged `CrossDLCItemPoolDefinition`
      fields inherit `Default__ItemPoolDefinition`.
 

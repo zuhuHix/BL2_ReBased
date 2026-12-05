@@ -49,12 +49,12 @@ unchanged and no production code modified in this lane:
    (unmatched `< 50` returns `1.0`), and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for levels 50,
    61, 73 in `BalanceMod_PT3`, with no `1e-8` clamp).
 5. **Readied roll (`WillowPawn.AddPoolItems`):** tests `PoolProbability` identically to `DropLootOnDeath` (`chance >
-   0.0 && r <= chance`, with `FRand()` drawn before testing `chance > 0.0` in both script functions), omitting
+   0.0` and `r <= chance`, with `FRand()` drawn before testing `chance > 0.0` in both script functions), omitting
    `GetAmmoDropsPerPlayerMultiplier`, then calls `GiveTo(Self, pool.bAutoReadyItems)`.
 6. **Single-precision interval miss:** both `SpawnBalancedInventoryFromPool` and
-   `SpawnBalancedInventoryFromInventoryBalanceDefinition` use `r = total * (float)rand() * (1.0f / 32767.0f)` and
-   return `false` on a miss (neither selecting the last entry nor retrying); the iteration spawns nothing, marks the
-   overall return value `false`, and continues remaining `Quantity` iterations.
+   `SpawnBalancedInventoryFromInventoryBalanceDefinition` use `r = total * float(rand()) * (1.0 / 32767.0)` in single
+   precision and return `false` on a miss (neither selecting the last entry nor retrying); the iteration spawns nothing,
+   marks the overall return value `false`, and continues remaining `Quantity` iterations.
 7. **Untagged defaults:** cooked class and `UScriptStruct` defaults settle all untagged struct/field cases:
    `AttributeInitializationData = (0.0, None, None, 1.0)`, `ItemPoolInfo.PoolProbability = (0.0, None, None, 1.0)`,
    `BalancedInventoryData.Probability = (1.0, None, None, 1.0)` and `bDropOnDeath = true`, `Default__ItemPoolDefinition`

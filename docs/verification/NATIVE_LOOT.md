@@ -51,7 +51,7 @@ loot level is NATIVE_PROGRESSION.md section 5 ("Region game stage"; the mission'
    inventory is added (script `AddDefaultInventory` calls `WillowPawn.AddPoolItems` with "readied" true) and the items are
    given to the pawn: this is the gear the enemy fights with. *(Read since, 2026-12-04, UNVERIFIED in game:
    [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 7 reads from bytecode that `AddPoolItems`
-   tests `PoolProbability` via `chance > 0.0 && FRand() <= chance` without `GetAmmoDropsPerPlayerMultiplier`, drawing
+   tests `PoolProbability` via `chance > 0.0` and `FRand() <= chance` without `GetAmmoDropsPerPlayerMultiplier`, drawing
    `FRand()` before the `chance > 0.0` guard just like `DropLootOnDeath`.)* If the pawn still has no weapon afterwards, script
    `AddDefaultWeapon` rolls the pawn class's `DefaultWeapon` balance once through
    `SpawnBalancedInventoryFromInventoryBalanceDefinition` at the pawn's own `GameStage` (not the item game stage).
