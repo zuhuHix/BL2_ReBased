@@ -1372,20 +1372,41 @@ fn mark_dles_for_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // §5.14 WillowPawn.RefreshPawnGearLikenessComponents()
 // ---------------------------------------------------------------------------------------------------------------
 
-fn value_is_empty(vm: &Vm, v: &Value) -> bool {
+fn value_is_empty(vm: &Vm, v: &Value, what: &str) -> Result<bool, VmError> {
     match v {
-        Value::None => true,
-        Value::Bool(b) => !*b,
-        Value::Byte(b) => *b == 0,
-        Value::Int(n) => *n == 0,
-        Value::Float(f) => *f == 0.0,
-        Value::Str(s) => s.is_empty(),
-        Value::Name(n) => vm.space.names.text(*n).eq_ignore_ascii_case("None"),
-        Value::Object(o) | Value::Interface(o) => o.is_none(),
-        Value::Class(c) => c.is_none(),
-        Value::Array(items) => items.iter().all(|x| value_is_empty(vm, x)),
-        Value::Struct(st) => st.fields.iter().all(|x| value_is_empty(vm, x)),
-        Value::Delegate(_) => false,
+        Value::None => Ok(true),
+        Value::Bool(b) => Ok(!*b),
+        Value::Byte(b) => Ok(*b == 0),
+        Value::Int(n) => Ok(*n == 0),
+        Value::Float(f) => Ok(*f == 0.0),
+        Value::Str(s) => Ok(s.is_empty()),
+        Value::Name(n) => {
+            let text = vm
+                .space
+                .names
+                .get(*n)
+                .ok_or_else(|| bad(what, format!("invalid NameId {n:?}")))?;
+            Ok(text.eq_ignore_ascii_case("None"))
+        }
+        Value::Object(o) | Value::Interface(o) => Ok(o.is_none()),
+        Value::Class(c) => Ok(c.is_none()),
+        Value::Array(items) => {
+            for x in items.iter() {
+                if !value_is_empty(vm, x, what)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Value::Struct(st) => {
+            for x in st.fields.iter() {
+                if !value_is_empty(vm, x, what)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Value::Delegate(_) => Ok(false),
     }
 }
 
@@ -1399,7 +1420,7 @@ fn holstered_slots_all_empty(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Resu
     }
     for i in 0..3 {
         let v = vm.space.read(o, PropAddr::element(p, i))?;
-        if !value_is_empty(vm, v) {
+        if !value_is_empty(vm, v, what)? {
             return Ok(false);
         }
     }

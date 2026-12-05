@@ -307,6 +307,20 @@ fn read_opt_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Obj
     Ok(read_obj(vm, o, name, what)?.1)
 }
 
+fn check_not_skipped(vm: &Vm, obj: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(format!("{what}: {name} was skipped when decoded"), RECORD).into());
+    }
+    Ok(())
+}
+
+fn name_text<'a>(vm: &'a Vm, id: ow_object::ids::NameId, what: &str) -> Result<std::borrow::Cow<'a, str>, VmError> {
+    vm.space
+        .names
+        .get(id)
+        .ok_or_else(|| bad(what, format!("invalid NameId {id:?}")))
+}
+
 fn read_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Value), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
     let PropKind::Struct(sid) = d.kind else {
@@ -316,10 +330,11 @@ fn read_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, St
         return Err(bad(what, format!("{name} is not declared as a scalar struct")));
     }
     let v = vm.space.read(o, PropAddr::scalar(p))?.clone();
-    if !matches!(v, Value::Struct(_)) {
-        return Err(bad(what, format!("{name} holds {}, not a struct", v.kind_name())));
+    match &v {
+        Value::Struct(st) if st.ty == sid => Ok((p, sid, v)),
+        Value::Struct(_) => Err(bad(what, format!("{name} holds a struct of unexpected type"))),
+        _ => Err(bad(what, format!("{name} holds {}, not a struct", v.kind_name()))),
     }
-    Ok((p, sid, v))
 }
 
 fn read_any_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Vec<Value>), VmError> {
@@ -372,11 +387,15 @@ fn read_struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Prop
         return Err(bad(what, format!("{name} does not hold an array")));
     };
     for item in items.iter() {
-        if !matches!(item, Value::Struct(_)) {
-            return Err(bad(
-                what,
-                format!("{name} contains {}, not a struct", item.kind_name()),
-            ));
+        match item {
+            Value::Struct(st) if st.ty == sid => {}
+            Value::Struct(_) => return Err(bad(what, format!("{name} contains a struct of unexpected type"))),
+            _ => {
+                return Err(bad(
+                    what,
+                    format!("{name} contains {}, not a struct", item.kind_name()),
+                ));
+            }
         }
     }
     Ok((p, sid, items.as_ref().clone()))
@@ -443,10 +462,26 @@ fn opt_float_arg(c: &NativeCall<'_>, i: usize, default: f32, what: &str) -> Resu
     }
 }
 
-fn validate_vector_value(vm: &Vm, v: &Value, what: &str) -> Result<(), VmError> {
+fn expected_param_struct_id(c: &NativeCall<'_>, idx: usize, fallback_path: &str) -> Option<StructId> {
+    if let Some(func) = c.vm.function(c.function)
+        && let Some(param) = func.params.get(idx)
+        && let PropKind::Struct(sid) = param.kind
+    {
+        return Some(sid);
+    }
+    c.vm.space.classes.struct_by_path(fallback_path)
+}
+
+fn validate_vector_arg(c: &NativeCall<'_>, idx: usize, v: &Value, what: &str) -> Result<(), VmError> {
+    let vm = &*c.vm;
     let Value::Struct(st) = v else {
         return Err(bad(what, format!("expected a Vector struct, got {}", v.kind_name())));
     };
+    if let Some(expected) = expected_param_struct_id(c, idx, "Core.Object.Vector")
+        && st.ty != expected
+    {
+        return Err(bad(what, "argument struct type does not match Core.Object.Vector"));
+    }
     let layout = vm
         .space
         .classes
@@ -468,6 +503,41 @@ fn validate_vector_value(vm: &Vm, v: &Value, what: &str) -> Result<(), VmError> 
             Some(Value::Float(f)) if f.is_finite() => {}
             Some(Value::Float(_)) => return Err(bad(what, format!("Vector.{axis} is not finite"))),
             _ => return Err(bad(what, format!("Vector.{axis} is not a float"))),
+        }
+    }
+    Ok(())
+}
+
+fn validate_rotator_arg(c: &NativeCall<'_>, idx: usize, v: &Value, what: &str) -> Result<(), VmError> {
+    let vm = &*c.vm;
+    let Value::Struct(st) = v else {
+        return Err(bad(what, format!("SpawnRotation holds {}, not a Rotator struct", v.kind_name())));
+    };
+    if let Some(expected) = expected_param_struct_id(c, idx, "Core.Object.Rotator")
+        && st.ty != expected
+    {
+        return Err(bad(what, "SpawnRotation struct type does not match Core.Object.Rotator"));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(st.ty)
+        .ok_or_else(|| bad(what, "Rotator struct has no layout"))?;
+    for axis in ["Pitch", "Yaw", "Roll"] {
+        let name = vm
+            .space
+            .names
+            .find(axis)
+            .ok_or_else(|| bad(what, format!("Rotator declares no {axis}")))?;
+        let (fidx, decl) = layout
+            .field(name)
+            .ok_or_else(|| bad(what, format!("Rotator declares no {axis}")))?;
+        if !matches!(decl.kind, PropKind::Int) || decl.array_dim != 1 {
+            return Err(bad(what, format!("Rotator.{axis} is not a scalar int")));
+        }
+        match st.fields.get(fidx as usize) {
+            Some(Value::Int(_)) => {}
+            _ => return Err(bad(what, format!("Rotator.{axis} is not an int"))),
         }
     }
     Ok(())
@@ -594,7 +664,17 @@ fn not_equal_interface_interface(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     const WHAT: &str = "Object.NotEqual_InterfaceInterface";
     let a = interface_arg(c, 0, WHAT)?;
     let b = interface_arg(c, 1, WHAT)?;
-    Ok(Value::Bool(a != b))
+    // #884 §2.3: Value::Interface(Option<ObjRef>) does not carry interface descriptor identity, so two non-None
+    // interface values referencing the same object must refuse write-free with NotPorted.
+    match (a, b) {
+        (None, None) => Ok(Value::Bool(false)),
+        (Some(x), Some(y)) if x == y => Err(NotYet::not_ported(
+            "Object.NotEqual_InterfaceInterface: same-object interface identity comparison",
+            RECORD,
+        )
+        .into()),
+        _ => Ok(Value::Bool(true)),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -605,6 +685,9 @@ fn name_based_path_non_empty(vm: &Vm, path_val: &Value, sid: StructId, what: &st
     let Value::Struct(st) = path_val else {
         return Err(bad(what, format!("InjuredDefOverridePath holds {}, not a struct", path_val.kind_name())));
     };
+    if st.ty != sid {
+        return Err(bad(what, "InjuredDefOverridePath struct type does not match declaration"));
+    }
     let layout = vm
         .space
         .classes
@@ -631,7 +714,7 @@ fn name_based_path_non_empty(vm: &Vm, path_val: &Value, sid: StructId, what: &st
     let is_real_name = |v: &Value| -> Result<bool, VmError> {
         match v {
             Value::Name(n) => {
-                let t = vm.space.names.text(*n);
+                let t = name_text(vm, *n, what)?;
                 Ok(!t.is_empty() && !t.eq_ignore_ascii_case("None"))
             }
             Value::None => Ok(false),
@@ -689,11 +772,13 @@ fn get_injured_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     };
 
     if use_override {
-        let (_, override_def) = read_obj(c.vm, pc, "CharacterInjuredDefinitionOverride", WHAT)?;
+        let (p_override_def, override_def) = read_obj(c.vm, pc, "CharacterInjuredDefinitionOverride", WHAT)?;
+        check_not_skipped(c.vm, pc, p_override_def, "CharacterInjuredDefinitionOverride", WHAT)?;
         if override_def.is_some() {
             return Ok(Value::Object(override_def));
         }
-        let (_, path_sid, path_val) = read_struct(c.vm, pc, "InjuredDefOverridePath", WHAT)?;
+        let (p_override_path, path_sid, path_val) = read_struct(c.vm, pc, "InjuredDefOverridePath", WHAT)?;
+        check_not_skipped(c.vm, pc, p_override_path, "InjuredDefOverridePath", WHAT)?;
         if name_based_path_non_empty(c.vm, &path_val, path_sid, WHAT)? {
             return Err(NotYet::not_read(
                 "WillowPlayerController.GetInjuredDefinition: synchronous load of InjuredDefOverridePath",
@@ -703,7 +788,8 @@ fn get_injured_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
 
-    let (_, base_def) = read_obj(c.vm, pc, "CharacterInjuredDefinition", WHAT)?;
+    let (p_base_def, base_def) = read_obj(c.vm, pc, "CharacterInjuredDefinition", WHAT)?;
+    check_not_skipped(c.vm, pc, p_base_def, "CharacterInjuredDefinition", WHAT)?;
     Ok(Value::Object(base_def))
 }
 
@@ -790,24 +876,31 @@ fn pawn_set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, controller) = read_obj(c.vm, me, "Controller", WHAT)?;
     let (_, driven_vehicle) = read_obj(c.vm, me, "DrivenVehicle", WHAT)?;
 
-    let time_seconds = if old_anchor.is_some() || new_anchor.is_some() {
+    let old_anchor_info = if let Some(old) = old_anchor {
+        resident(c.vm, old)?;
+        let (p_old_pawn, old_anchored) = read_obj(c.vm, old, "AnchoredPawn", WHAT)?;
+        let (p_old_time, _) = read_float(c.vm, old, "LastAnchoredPawnTime", WHAT)?;
+        if old_anchored == Some(me) {
+            Some((old, p_old_pawn, p_old_time))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // #884 §2.7: require WorldInfo only when OldAnchor.LastAnchoredPawnTime or Pawn.LastValidAnchorTime is written.
+    let time_seconds = if old_anchor_info.is_some() || new_anchor.is_some() {
         let wi = require_world_info(c.vm, me, WHAT)?;
         read_finite_float(c.vm, wi, "TimeSeconds", WHAT)?.1
     } else {
         0.0
     };
 
-    let clear_old = if let Some(old) = old_anchor {
-        resident(c.vm, old)?;
-        let (p_old_pawn, old_anchored) = read_obj(c.vm, old, "AnchoredPawn", WHAT)?;
-        let (p_old_time, _) = read_float(c.vm, old, "LastAnchoredPawnTime", WHAT)?;
-        if old_anchored == Some(me) {
-            check_write(c.vm, old, p_old_pawn, &Value::Object(None), WHAT)?;
-            check_write(c.vm, old, p_old_time, &Value::Float(time_seconds), WHAT)?;
-            Some((old, p_old_pawn, p_old_time))
-        } else {
-            None
-        }
+    let clear_old = if let Some((old, p_old_pawn, p_old_time)) = old_anchor_info {
+        check_write(c.vm, old, p_old_pawn, &Value::Object(None), WHAT)?;
+        check_write(c.vm, old, p_old_time, &Value::Float(time_seconds), WHAT)?;
+        Some((old, p_old_pawn, p_old_time))
     } else {
         None
     };
@@ -958,6 +1051,23 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
             bad(WHAT, format!("{VLM_CLASS} is not an Engine.Actor subclass")),
         ));
     }
+    let (_, vlm_prop_decl) = prop_decl(c.vm, me, "TheVehicleLifetimeManager", WHAT)?;
+    let PropKind::Object { class: vlm_field_cls } = vlm_prop_decl.kind else {
+        return Err(bad(WHAT, "TheVehicleLifetimeManager is not declared as a scalar object"));
+    };
+    if vlm_prop_decl.array_dim != 1 {
+        return Err(bad(WHAT, "TheVehicleLifetimeManager is not declared as a scalar object"));
+    }
+    if !c.vm.space.classes.is_child_of(vlm_class, vlm_field_cls) {
+        return Err(after_counted_writes(
+            c.vm,
+            before,
+            bad(
+                WHAT,
+                format!("{VLM_CLASS} does not fit TheVehicleLifetimeManager's declared object class"),
+            ),
+        ));
+    }
     // Verify required scalar bool declarations on the manager class before spawning.
     for field in ["Initialized", "bNetDirty"] {
         let Some(p) = c.vm.space.prop(vlm_class, field) else {
@@ -1040,6 +1150,7 @@ fn notify_set_cinematic_mode(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn outermost_name(vm: &Vm, start: ObjRef, allow_bare_runtime_self: bool, what: &str) -> Result<String, VmError> {
     let mut cursor = start;
     let mut visited = Vec::with_capacity(8);
+    let mut reached_root = false;
     for _ in 0..64 {
         if visited.contains(&cursor) {
             return Err(bad(what, "outer chain contains a cycle"));
@@ -1049,8 +1160,17 @@ fn outermost_name(vm: &Vm, start: ObjRef, allow_bare_runtime_self: bool, what: &
         let obj = vm.space.heap.get(cursor)?;
         match obj.outer {
             Some(outer) => cursor = outer,
-            None => break,
+            None => {
+                reached_root = true;
+                break;
+            }
         }
+    }
+    if !reached_root {
+        if visited.contains(&cursor) {
+            return Err(bad(what, "outer chain contains a cycle"));
+        }
+        return Err(NotYet::not_read(format!("{what}: outer chain depth exceeded 64 hops"), RECORD).into());
     }
     let root = vm.space.heap.get(cursor)?;
     match root.origin {
@@ -1178,7 +1298,7 @@ fn get_bone_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, skel_mesh) = read_obj(c.vm, me, "SkeletalMesh", WHAT)?;
     let (_, space_bases) = read_any_array(c.vm, me, "SpaceBases", WHAT)?;
 
-    let bone_is_none = c.vm.space.names.text(bone_name).eq_ignore_ascii_case("None");
+    let bone_is_none = name_text(c.vm, bone_name, WHAT)?.eq_ignore_ascii_case("None");
     let Some(_mesh) = skel_mesh.filter(|_| !bone_is_none) else {
         return Ok(zero_vec);
     };
@@ -1283,6 +1403,9 @@ fn set_rb_collides_with_channel(c: &mut NativeCall<'_>) -> Result<Value, VmError
     let Value::Struct(existing) = channels_val else {
         return Err(bad(WHAT, "RBCollideWithChannels does not hold a struct"));
     };
+    if existing.ty != channels_sid {
+        return Err(bad(WHAT, "RBCollideWithChannels struct type does not match declaration"));
+    }
     let mut fields = existing.fields.clone();
     let Some(slot) = fields.get_mut(field_idx as usize) else {
         return Err(bad(WHAT, format!("RBCollisionChannelContainer missing slot for {field_name_str}")));
@@ -1327,7 +1450,8 @@ fn resolve_default_material(vm: &Vm, what: &str) -> Result<Value, VmError> {
         .map_err(|_| VmError::ServiceBorrowed("EngineObject"))?
         .0;
     resident(vm, engine)?;
-    let (_, default_mat) = read_obj(vm, engine, "DefaultMaterial", what)?;
+    let (p_default_mat, default_mat) = read_obj(vm, engine, "DefaultMaterial", what)?;
+    check_not_skipped(vm, engine, p_default_mat, "DefaultMaterial", what)?;
     if let Some(dm) = default_mat {
         resident(vm, dm)?;
     }
@@ -1350,7 +1474,8 @@ fn material_interface_get_material(c: &mut NativeCall<'_>) -> Result<Value, VmEr
                 return resolve_default_material(c.vm, WHAT);
             }
             visited.push(cur);
-            let (_, parent) = read_obj(c.vm, cur, "Parent", WHAT)?;
+            let (p_parent, parent) = read_obj(c.vm, cur, "Parent", WHAT)?;
+            check_not_skipped(c.vm, cur, p_parent, "Parent", WHAT)?;
             match parent {
                 Some(next) => cur = next,
                 None => return resolve_default_material(c.vm, WHAT),
@@ -1369,6 +1494,29 @@ fn material_interface_get_material(c: &mut NativeCall<'_>) -> Result<Value, VmEr
 // §4.2 Engine.ParticleSystemComponent.DeactivateSystem()
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Walks `start` and its `outer` chain (cycle- & depth-guarded) to detect CDOs and subobject templates inside a CDO.
+fn is_template_object(vm: &Vm, start: ObjRef, what: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(start);
+    let mut visited = Vec::with_capacity(8);
+    while let Some(cur) = cursor {
+        if visited.contains(&cur) {
+            return Err(bad(what, "outer chain contains a cycle"));
+        }
+        if visited.len() >= 64 {
+            return Err(NotYet::not_read(format!("{what}: outer chain depth exceeded 64 hops"), RECORD).into());
+        }
+        visited.push(cur);
+        resident(vm, cur)?;
+        let obj = vm.space.heap.get(cur)?;
+        let name = name_text(vm, obj.name, what)?;
+        if matches!(obj.origin, Origin::Default { .. }) || name.starts_with("Default__") {
+            return Ok(true);
+        }
+        cursor = obj.outer;
+    }
+    Ok(false)
+}
+
 fn psc_deactivate_system(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "ParticleSystemComponent.DeactivateSystem";
     let me = this(c, WHAT)?;
@@ -1380,10 +1528,7 @@ fn psc_deactivate_system(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (p_last_render, _) = read_float(c.vm, me, "LastRenderTime", WHAT)?;
     let _ = read_any_array(c.vm, me, "EmitterInstances", WHAT)?;
 
-    let obj = c.vm.space.heap.get(me)?;
-    let is_template = matches!(obj.origin, Origin::Default { .. })
-        || c.vm.space.names.text(obj.name).starts_with("Default__");
-    if is_template {
+    if is_template_object(c.vm, me, WHAT)? {
         return Ok(Value::None);
     }
 
@@ -1500,9 +1645,9 @@ fn emitter_pool_spawn_emitter(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     if !c.has(1) {
         return Err(bad(WHAT, "missing SpawnLocation argument"));
     }
-    validate_vector_value(c.vm, c.arg(1)?, WHAT)?;
-    if c.has(2) && !matches!(c.arg(2)?, Value::None | Value::Struct(_)) {
-        return Err(bad(WHAT, format!("SpawnRotation holds {}, not a struct", c.arg(2)?.kind_name())));
+    validate_vector_arg(c, 1, c.arg(1)?, WHAT)?;
+    if c.has(2) && !matches!(c.arg(2)?, Value::None) {
+        validate_rotator_arg(c, 2, c.arg(2)?, WHAT)?;
     }
     for (idx, label) in [(3, "AttachToActor"), (4, "InInstigator")] {
         if c.has(idx) && !matches!(c.arg(idx)?, Value::None | Value::Object(_)) {
@@ -1542,7 +1687,7 @@ fn static_play_world_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     if !c.has(1) {
         return Err(bad(WHAT, "missing SoundLocation argument"));
     }
-    validate_vector_value(c.vm, c.arg(1)?, WHAT)?;
+    validate_vector_arg(c, 1, c.arg(1)?, WHAT)?;
     let _ = opt_bool_arg(c, 2, false, WHAT)?;
     let _ = opt_bool_arg(c, 3, false, WHAT)?;
     let _ = opt_bool_arg(c, 4, false, WHAT)?;
@@ -1573,7 +1718,9 @@ fn static_play_world_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 
 /// Load-free check of whether `target` is a coordinator target-proxy object/interface implementer (`#884` §4.6).
 /// Evaluated on any non-`None` `Target` BEFORE `TheDefinition == None`, without requiring residency on `target`.
-fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef) -> Result<bool, VmError> {
+/// Refuses write-free with `NotRead` if `ICoordinatedEffectTargetProxy` or `target`'s class chain lacks decoded bodies
+/// or has an unresolved interface chain rather than silently answering `Ok(false)`.
+fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef, what: &str) -> Result<bool, VmError> {
     if is_a(vm, target, "WillowGame.StatusEffectProxyActor")?
         || is_a(vm, target, "WillowGame.InteractionProxy")?
         || is_a(vm, target, "WillowGame.ICoordinatedEffectTargetProxy")?
@@ -1582,15 +1729,37 @@ fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef) -> Result<bool, VmError>
     }
     let class = vm.space.heap.get(target)?.class;
     let code = vm.defs.code();
-    if let Some(iface) = vm.space.classes.by_path("WillowGame.ICoordinatedEffectTargetProxy")
-        && let (Some(c_key), Some(i_key)) = (code.key_of(class), code.key_of(iface))
-        && code.class(i_key).body_decoded()
-        && code.super_chain(c_key).all(|k| code.class(k).body_decoded())
-        && matches!(code.implements_resolved_chain(c_key, i_key), Ok(true))
-    {
-        return Ok(true);
+    let Some(c_key) = code.key_of(class) else {
+        return Ok(false);
+    };
+    let Some(iface) = vm.space.classes.by_path("WillowGame.ICoordinatedEffectTargetProxy") else {
+        return Ok(false);
+    };
+    let Some(i_key) = code.key_of(iface) else {
+        return Ok(false);
+    };
+    if !code.class(i_key).body_decoded() || !code.super_chain(c_key).all(|k| code.class(k).body_decoded()) {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: cannot verify ICoordinatedEffectTargetProxy on {} without decoded class bodies",
+                path_of(vm, target)
+            ),
+            RECORD,
+        )
+        .into());
     }
-    Ok(false)
+    match code.implements_resolved_chain(c_key, i_key) {
+        Ok(b) => Ok(b),
+        Err(unresolved) => Err(NotYet::not_read(
+            format!(
+                "{what}: cannot resolve interface chain for {} (unresolved {})",
+                path_of(vm, target),
+                code.class(unresolved).path
+            ),
+            RECORD,
+        )
+        .into()),
+    }
 }
 
 fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -1604,11 +1773,19 @@ fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let def = req_obj_arg(c, 1, WHAT)?;
     let _owner = req_obj_arg(c, 2, WHAT)?;
     let starting_percent = opt_float_arg(c, 3, 0.0, WHAT)?;
-    if c.has(4) && !matches!(c.arg(4)?, Value::None | Value::Name(_)) {
-        return Err(bad(
-            WHAT,
-            format!("IgnoreInstanceData holds {}, not a name", c.arg(4)?.kind_name()),
-        ));
+    if c.has(4) {
+        match c.arg(4)? {
+            Value::None => {}
+            Value::Name(n) => {
+                let _ = name_text(c.vm, *n, WHAT)?;
+            }
+            other => {
+                return Err(bad(
+                    WHAT,
+                    format!("IgnoreInstanceData holds {}, not a name", other.kind_name()),
+                ));
+            }
+        }
     }
     let _ = opt_bool_arg(c, 5, false, WHAT)?;
     if c.has(6) && !matches!(c.arg(6)?, Value::None | Value::Delegate(_)) {
@@ -1623,7 +1800,7 @@ fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(target_ref) = target else {
         return Ok(Value::Float(0.0));
     };
-    if is_coordinator_target_proxy(c.vm, target_ref)? {
+    if is_coordinator_target_proxy(c.vm, target_ref, WHAT)? {
         return Err(NotYet::not_read(
             format!(
                 "{WHAT}: coordinator target-proxy unwrapping on {} is not read",
@@ -1647,7 +1824,8 @@ fn effect_coordinator_push(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
     // Only TheDefinition is read (Target and EffectOwner are reference-only).
     resident(c.vm, def_ref)?;
-    let (_, duration) = read_float(c.vm, def_ref, "EffectDuration", WHAT)?;
+    let (p_duration, duration) = read_float(c.vm, def_ref, "EffectDuration", WHAT)?;
+    check_not_skipped(c.vm, def_ref, p_duration, "EffectDuration", WHAT)?;
 
     // #884 §4.6 single consistent clamp rule: 0.0 whenever EffectDuration or StartingPercent is non-finite,
     // EffectDuration <= 0.0, or StartingPercent >= 1.0; otherwise EffectDuration * (1.0 - StartingPercent).
@@ -1678,7 +1856,7 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(target_ref) = target else {
         return Ok(Value::Bool(false));
     };
-    if is_coordinator_target_proxy(c.vm, target_ref)? {
+    if is_coordinator_target_proxy(c.vm, target_ref, WHAT)? {
         return Err(NotYet::not_read(
             format!(
                 "{WHAT}: coordinator target-proxy unwrapping on {} is not read",
@@ -1717,6 +1895,9 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let Value::Struct(st) = entry else {
             return Err(bad(WHAT, "Processes contains a non-struct entry"));
         };
+        if st.ty != proc_sid {
+            return Err(bad(WHAT, "Processes contains a struct of unexpected type"));
+        }
         match st.fields.get(target_idx as usize) {
             Some(Value::Object(r)) => {
                 if *r == Some(target_ref) {
@@ -1848,6 +2029,9 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let Value::Struct(tst) = t_val else {
             return Err(bad(WHAT, "CoordinatedEffectProcess.Threads contains a non-struct entry"));
         };
+        if tst.ty != thread_sid {
+            return Err(bad(WHAT, "CoordinatedEffectProcess.Threads contains a struct of unexpected type"));
+        }
         let is_pending = match tst.fields.get(pending_idx as usize) {
             Some(Value::Bool(b)) => *b,
             Some(other) => {

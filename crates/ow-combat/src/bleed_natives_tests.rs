@@ -1846,6 +1846,44 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
         Err(VmError::Script { .. })
     ));
     assert_eq!(counters(&x.vm), before);
+
+    // Foreign NameId inside HolsteredWeaponSlots must return VmError::Script without panicking.
+    let mut foreign_names = ow_object::names::NameTable::new();
+    for i in 0..500 {
+        foreign_names.intern(&format!("Foreign{i}Slot"));
+    }
+    let foreign_id = foreign_names.intern("ForeignWeaponName");
+    let weapon_name_decl = decl(&mut x.vm, "WeaponName", PropKind::Name);
+    let name_slot_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Test.NamedHolsterSlot", None, vec![weapon_name_decl])
+        .unwrap();
+    let named_props = vec![
+        decl(&mut x.vm, "InvManager", PropKind::Object { class: x.object }),
+        decl(&mut x.vm, "Mesh", PropKind::Object { class: x.object }),
+        decl(&mut x.vm, "HolsteredWeaponSlotUsed", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "CurrentNumOfHolsteredWeaponSlots", PropKind::Byte { enum_: None }),
+        decl_arr(&mut x.vm, "HolsteredWeaponSlots", PropKind::Struct(name_slot_sid), 3),
+        decl_arr(&mut x.vm, "HolsteredWeaponDisplaySlots", PropKind::Struct(name_slot_sid), 3),
+    ];
+    let named_cls = def_class(&mut x.vm, "Test.NamedHolsterPawn", x.object, named_props);
+    let named_pawn = make(&mut x.vm, named_cls, "NamedPawn");
+    let p_slots = x.vm.space.prop(named_cls, "HolsteredWeaponSlots").unwrap();
+    x.vm.space
+        .write(
+            named_pawn,
+            PropAddr::element(p_slots, 0),
+            Value::structure(name_slot_sid, vec![Value::Name(foreign_id)]),
+        )
+        .unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(named_pawn), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before);
 }
 
 /// §7 item 13: `Actor.SetHidden`
