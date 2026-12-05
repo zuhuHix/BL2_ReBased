@@ -697,6 +697,19 @@ fn require_kind(vm: &Vm, class: ClassId, name: &str, want: Want) -> Result<(), V
     }
 }
 
+/// Returns `NotRead` when `o` is unloaded, failed to load, or lacks its class's slot buffer (a load is a write).
+fn require_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    if vm.defs.is_failed(&vm.space, o) {
+        return Err(not_read(failed_template(&crate::world::pawn_meshes::handle_path(vm, o))));
+    }
+    let entry = vm.space.heap.get(o)?;
+    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, o) || slotless {
+        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, o))));
+    }
+    Ok(())
+}
+
 /// Preflights `WillowPawn.ReattachWeapons` (`NATIVE_BODY_COMPOSITION_GAPS.md` §1, UNVERIFIED):
 /// - no definition (`Some(None)`): exact no-op;
 /// - `WillowGame.WillowPawn.ReattachWeapons`: checks `Weapon` and `OffHandWeapon`; non-`WillowWeapon` is a no-op;
@@ -715,12 +728,7 @@ fn plan_reattach(vm: &Vm, owner: ObjRef, owner_class: ClassId) -> Result<Reattac
                 let Some(w) = object_of(&val) else {
                     continue;
                 };
-                if vm.defs.is_unloaded(&vm.space, w) {
-                    return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, w))));
-                }
-                if vm.defs.is_failed(&vm.space, w) {
-                    return Err(not_read(failed_template(&crate::world::pawn_meshes::handle_path(vm, w))));
-                }
+                require_resident(vm, w)?;
                 let w_class = vm.space.heap.get(w)?.class;
                 if !is_a(vm, w_class, WILLOW_WEAPON) {
                     continue;
@@ -899,9 +907,7 @@ fn socket_plan(vm: &Vm, x: &Socket, socket: &Value) -> Result<Option<SocketAttac
         },
     };
     // 5. The attach's gates (`NATIVE_BODY_COMPOSITION_GAPS.md` §2.1-2.3, UNVERIFIED).
-    if vm.defs.is_unloaded(&vm.space, x.template) {
-        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, x.template))));
-    }
+    require_resident(vm, x.template)?;
     // §2.3: exact `Engine.DecalComponent` with parent `bAcceptsDynamicDecals == false` sets the flag and calls
     // `BeginDeferredReattach` (checked before `AttachComponent`).
     let mut decal_reattach = false;
@@ -1076,12 +1082,7 @@ fn plan_rebuild(
                 let Some(comp) = object_of(&field(vm, &cd, "Component", "ComponentData")?) else {
                     continue;
                 };
-                if vm.defs.is_unloaded(&vm.space, comp) {
-                    return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, comp))));
-                }
-                if vm.defs.is_failed(&vm.space, comp) {
-                    return Err(not_read(failed_template(&crate::world::pawn_meshes::handle_path(vm, comp))));
-                }
+                require_resident(vm, comp)?;
                 let c_class = vm.space.heap.get(comp)?.class;
                 let delete_by_owner = int(&field(vm, entry, "DeleteByOwner", "InstanceDataUnion")?) != 0;
                 if is_a(vm, c_class, PARTICLE_SYSTEM) && !delete_by_owner {
@@ -1121,12 +1122,7 @@ fn plan_rebuild(
 /// exact no-op when not `WillowGame.BodyHitRegionDefinition`, `BehaviorProviderDefinition == None`, or
 /// `BehaviorSequences` is empty; `NotPorted` when active provider registration is required.
 fn plan_hit_region(vm: &Vm, hr: ObjRef) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, hr) {
-        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, hr))));
-    }
-    if vm.defs.is_failed(&vm.space, hr) {
-        return Err(not_read(failed_template(&crate::world::pawn_meshes::handle_path(vm, hr))));
-    }
+    require_resident(vm, hr)?;
     let hr_class = vm.space.heap.get(hr)?.class;
     if !is_a(vm, hr_class, BODY_HIT_REGION) {
         return Ok(());
@@ -1134,12 +1130,7 @@ fn plan_hit_region(vm: &Vm, hr: ObjRef) -> Result<(), VmError> {
     let Some(bpd) = read_prop(vm, hr, "BehaviorProviderDefinition")?.and_then(|v| object_of(&v)) else {
         return Ok(());
     };
-    if vm.defs.is_unloaded(&vm.space, bpd) {
-        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, bpd))));
-    }
-    if vm.defs.is_failed(&vm.space, bpd) {
-        return Err(not_read(failed_template(&crate::world::pawn_meshes::handle_path(vm, bpd))));
-    }
+    require_resident(vm, bpd)?;
     let seqs = read_prop(vm, bpd, "BehaviorSequences")?;
     if seqs.as_ref().and_then(|v| v.elements()).is_none_or(|e| e.is_empty()) {
         return Ok(());
@@ -1152,9 +1143,7 @@ fn plan_menu_writes(vm: &Vm, owner: ObjRef, template: ObjRef, class: ClassId, mo
     if !is_a(vm, class, PRIMITIVE) || !matches!(mode, 1 | 2 | 4 | 5) {
         return Ok(MenuWrites::default());
     }
-    if vm.defs.is_unloaded(&vm.space, template) {
-        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, template))));
-    }
+    require_resident(vm, template)?;
     let (want_dpg, want_only_owner, want_hidden, want_sort) = match mode {
         1 => (Some(2u8), true, false, true),  // EBCAM_BackMenu
         2 => (Some(1u8), true, false, true),  // EBCAM_BackMenuInspection
@@ -1273,7 +1262,9 @@ fn is_net_client(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
     let Some(wi) = read_prop(vm, owner, "WorldInfo")?.and_then(|v| object_of(&v)) else {
         return Ok(false);
     };
-    if vm.defs.is_unloaded(&vm.space, wi) || vm.defs.is_failed(&vm.space, wi) {
+    let entry = vm.space.heap.get(wi)?;
+    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, wi) || vm.defs.is_failed(&vm.space, wi) || slotless {
         return Ok(false);
     }
     Ok(read_prop(vm, wi, "NetMode")?.is_some_and(|v| byte(&v) == 3))
@@ -1284,6 +1275,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
     let Some(owner) = i.owner else {
         return Ok(None);
     };
+    require_resident(vm, owner)?;
     // 1. Shapes.
     let list = field(vm, &i.composition, "Attachments", "BodyComposition")?;
     let items = list.elements().ok_or_else(|| script("BodyComposition.Attachments is not an array".into()))?.to_vec();
@@ -1335,9 +1327,12 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
         require_prop(vm, owner_class, "bForceNetUpdate")?;
     }
     let body_class = read_prop(vm, owner, "BodyClass")?.and_then(|v| object_of(&v));
-    let mesh_for_collision = match body_class {
-        Some(b) if !vm.defs.is_unloaded(&vm.space, b) => read_prop(vm, b, "bUseMeshForCollision")?.is_some_and(|v| int(&v) != 0),
-        _ => false,
+    let mesh_for_collision = || -> Result<bool, VmError> {
+        let Some(b) = body_class else {
+            return Ok(false);
+        };
+        require_resident(vm, b)?;
+        Ok(read_prop(vm, b, "bUseMeshForCollision")?.is_some_and(|v| int(&v) != 0))
     };
     // The pawn fields an earlier attachment's PostInitBodyComposition assigned in this walk (review r1 of #542, item 4).
     let mut assigned_cylinder: Option<usize> = None;
@@ -1404,9 +1399,16 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
         .into_iter()
         .filter(|c| !torn_down_comps.contains(c))
         .collect();
+    if !teardown.is_empty() {
+        for &other in &existing_owner_comps {
+            let oc = vm.space.heap.get(other)?.class;
+            if is_a(vm, oc, SKELETAL) {
+                require_resident(vm, other)?;
+            }
+        }
+    }
     // Tracks earlier made components in this build that are actor-attached (so `ACTOR_SOCKETS` sees them in order).
     let mut actor_attached_made: Vec<(usize, ObjRef, ClassId, ([f32; 3], [i32; 3]))> = Vec::new();
-    let client_net = is_net_client(vm, owner)?;
 
     // 4. The walk (section 3), each attachment once, in list order; a base's record is read as it stands.
     let mut made: Vec<Made> = Vec::with_capacity(n);
@@ -1458,7 +1460,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     continue;
                 };
                 let rep = field(vm, &a.data, "Replication", "InstanceDataUnion").ok().map(|v| byte(&v)).unwrap_or(0);
-                if rep == 0 && client_net {
+                if rep == 0 && is_net_client(vm, owner)? {
                     made.push(Made::No);
                     continue;
                 }
@@ -1512,9 +1514,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             let Value::Name(want_sock) = socket else { unreachable!() };
                             let mut found_socket: Option<([f32; 3], [i32; 3])> = None;
                             for &ec in &existing_owner_comps {
-                                if vm.defs.is_unloaded(&vm.space, ec) {
-                                    return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, ec))));
-                                }
+                                require_resident(vm, ec)?;
                                 let ec_class = vm.space.heap.get(ec)?.class;
                                 if is_a(vm, ec_class, SOCKET_COMPONENT)
                                     && read_prop(vm, ec, "SocketName")?.is_some_and(|v| matches!(v, Value::Name(n) if n == want_sock))
@@ -1526,9 +1526,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             if found_socket.is_none() {
                                 for &(_, mt, mc, mdelta) in &actor_attached_made {
                                     if is_a(vm, mc, SOCKET_COMPONENT) {
-                                        if vm.defs.is_unloaded(&vm.space, mt) {
-                                            return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, mt))));
-                                        }
+                                        require_resident(vm, mt)?;
                                         if read_prop(vm, mt, "SocketName")?.is_some_and(|v| matches!(v, Value::Name(n) if n == want_sock)) {
                                             found_socket = Some(add_offset(local_offset_of(vm, mt)?, mdelta));
                                             break;
@@ -1548,9 +1546,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                                         unreachable!()
                                     };
                                     if is_a(vm, *pc, SKELETAL) {
-                                        if vm.defs.is_unloaded(&vm.space, *pt) {
-                                            return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, *pt))));
-                                        }
+                                        require_resident(vm, *pt)?;
                                         match socket_plan(
                                             vm,
                                             &Socket { target: SocketTarget::Made(m_idx), pt: *pt, pc: *pc, template, class, owner },
@@ -1565,9 +1561,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                                 } else if let Some(existing_mesh) =
                                     read_prop(vm, owner, "Mesh")?.and_then(|v| object_of(&v)).filter(|m| !torn_down_comps.contains(m))
                                 {
-                                    if vm.defs.is_unloaded(&vm.space, existing_mesh) {
-                                        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, existing_mesh))));
-                                    }
+                                    require_resident(vm, existing_mesh)?;
                                     let mc = vm.space.heap.get(existing_mesh)?.class;
                                     if is_a(vm, mc, SKELETAL) {
                                         match socket_plan(
@@ -1594,9 +1588,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             unreachable!("a component parent's record is a component")
                         };
                         if is_a(vm, *pc, SKELETAL) {
-                            if vm.defs.is_unloaded(&vm.space, *pt) {
-                                return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, *pt))));
-                            }
+                            require_resident(vm, *pt)?;
                             skeletal_parent = true;
                             match socket_plan(
                                 vm,
@@ -1619,9 +1611,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                                 }
                                 AttachPlan::Actor { delta: pdelta } => {
                                     let base_off = if is_a(vm, *pc, PRIMITIVE) {
-                                        if vm.defs.is_unloaded(&vm.space, *pt) {
-                                            return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, *pt))));
-                                        }
+                                        require_resident(vm, *pt)?;
                                         local_offset_of(vm, *pt)?
                                     } else {
                                         ([0.0; 3], [0; 3])
@@ -1649,9 +1639,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             unreachable!("a component parent's record is a component")
                         };
                         parent_link_declarations(vm, *pt, class)?;
-                        if vm.defs.is_unloaded(&vm.space, template) {
-                            return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, template))));
-                        }
+                        require_resident(vm, template)?;
                         Some(parent_link_plan(vm, b, *pt, template, class)?)
                     }
                     _ => None,
@@ -1671,12 +1659,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     if torn_down_comps.contains(&old) {
                         return Ok(None);
                     }
-                    if vm.defs.is_unloaded(&vm.space, old) {
-                        return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, old))));
-                    }
-                    if vm.defs.is_failed(&vm.space, old) {
-                        return Err(not_read(failed_template(&crate::world::pawn_meshes::handle_path(vm, old))));
-                    }
+                    require_resident(vm, old)?;
                     if read_prop(vm, old, "bAttached")?.is_some_and(|v| matches!(v, Value::Bool(true))) {
                         return Err(NotYet::layer_absent(releasing_old(name), SCENE_LAYER, RECORD_GAPS).into());
                     }
@@ -1686,6 +1669,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                 // Section 4.5.1: `Mesh` runs only in modes 0 and 3 (§3.3).
                 if game_or_preview && name_is(vm, &a.parent_id, MESH_ID) {
                     post.release_mesh = check_old_release("Mesh", assigned_mesh)?;
+                    let mfc = mesh_for_collision()?;
                     if skeletal {
                         let tree_owner = if matches!(attach, AttachPlan::Socket(_)) {
                             read_prop(vm, template, "Owner")?.and_then(|v| object_of(&v))
@@ -1694,17 +1678,17 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                         };
                         let copy = crate::world::anim_tree_copy::attach_plan(vm, template, tree_owner)?;
                         let settled = crate::world::anim_node_lookup::check(vm, template, body_class, copy.as_ref())?;
-                        let rest = Rest { owner, owner_class, class, authority, mesh_for_collision };
+                        let rest = Rest { owner, owner_class, class, authority, mesh_for_collision: mfc };
                         post.mesh = Some(mesh_rest(vm, &rest, idx, settled, template)?);
                     } else {
                         // `MESH_NOT_SKELETAL` (§1): `Pawn.Mesh = None`, optional `CollisionComponent = None`,
                         // skip skeletal writes, still run `ReattachWeapons`.
                         require_kind(vm, owner_class, "Mesh", Want::AnyObject)?;
-                        if mesh_for_collision {
+                        if mfc {
                             require_kind(vm, owner_class, "CollisionComponent", Want::AnyObject)?;
                         }
                         let reattach = plan_reattach(vm, owner, owner_class)?;
-                        post.mesh_non_skeletal = Some(NonSkeletalMesh { collision: mesh_for_collision, reattach });
+                        post.mesh_non_skeletal = Some(NonSkeletalMesh { collision: mfc, reattach });
                     }
                     assigned_mesh = Some(idx);
                 }
@@ -1712,10 +1696,11 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     require_prop(vm, owner_class, "CylinderComponent")?;
                     post.release_cylinder = check_old_release("CylinderComponent", assigned_cylinder)?;
                     assigned_cylinder = Some(idx);
-                    if !mesh_for_collision {
+                    let mfc = mesh_for_collision()?;
+                    if !mfc {
                         require_prop(vm, owner_class, "CollisionComponent")?;
                     }
-                    post.cylinder = Some(!mesh_for_collision);
+                    post.cylinder = Some(!mfc);
                 }
                 // Gear-likeness runs only in modes 0 and 3; `CustomHead` and `LightEnvironment` run in all modes;
                 // `owner_no_see` runs only in mode 0 (§3.3).

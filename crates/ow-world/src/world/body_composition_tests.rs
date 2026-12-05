@@ -3390,3 +3390,95 @@ fn object_templates_unknown_type_and_hit_region() {
     let p = pawn_with(&mut e, vec![a0, a1]);
     assert_eq!(refused(&mut e, p), (Missing::LayerAbsent(ANIM_LAYER), OBJECT_TEMPLATES.to_string()));
 }
+
+/// Pre-Sol audit (#907 vs #904 `ebaa96657`):
+/// - non-resident `owner` refuses write-free with `NotRead`;
+/// - non-resident `BodyClass` does NOT refuse when no `Mesh`/`CylinderComponent` dereferences `bUseMeshForCollision`,
+///   and refuses write-free with `NotRead` when `CylinderComponent` dereferences it;
+/// - non-resident skeletal sibling in `Owner.Components` during `REBUILD` refuses write-free with `NotRead`;
+/// - zero native shadows.
+#[test]
+fn pre_sol_residency_on_dereference_and_rebuild_sibling() {
+    let mut e = env();
+    let cyl = make(&mut e.vm, e.cylinder, "CylTpl");
+    let plain_a = attachment(&mut e, A { template: Some(cyl), ..A::default() });
+    let p_ok = pawn_with(&mut e, vec![plain_a.clone()]);
+    let composition = prop(&e.vm, prop_object(&e, p_ok, "BodyClass"), "BodyComposition");
+    let set = prop(&e.vm, p_ok, "InstanceDataState");
+    let replicated = prop(&e.vm, p_ok, "ReplicatedInstanceDataState");
+
+    // 1. Non-resident owner refuses write-free with NotRead.
+    let short_owner = e
+        .vm
+        .space
+        .alloc_stand_in(e.pawn, "ShortOwner", Origin::Default { class: e.pawn })
+        .unwrap();
+    let before = Counters::read(&e.vm);
+    let err = build(
+        &mut e.vm,
+        Inputs {
+            owner: Some(short_owner),
+            composition: composition.clone(),
+            set: set.clone(),
+            replicated: replicated.clone(),
+            mode: 0,
+        },
+    )
+    .unwrap_err();
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(Counters::read(&e.vm), before, "unloaded owner write-free");
+
+    // 2. Non-resident BodyClass: plain attachment (no Mesh/Cylinder hook) succeeds without dereferencing BodyClass.
+    let short_bc = e
+        .vm
+        .space
+        .alloc_stand_in(e.body, "ShortBodyClass", Origin::Default { class: e.body })
+        .unwrap();
+    put(&mut e.vm, p_ok, "BodyClass", Value::Object(Some(short_bc)));
+    build(
+        &mut e.vm,
+        Inputs { owner: Some(p_ok), composition: composition.clone(), set, replicated, mode: 0 },
+    )
+    .unwrap();
+    assert_eq!(entries(&e, p_ok).len(), 1);
+
+    // 3. Non-resident BodyClass + CylinderComponent hook refuses write-free with NotRead.
+    let cyl_a = attachment(&mut e, A { template: Some(cyl), parent: CYLINDER_ID, ..A::default() });
+    let p_cyl = pawn_with(&mut e, vec![cyl_a]);
+    let cyl_comp = prop(&e.vm, prop_object(&e, p_cyl, "BodyClass"), "BodyComposition");
+    let cyl_set = prop(&e.vm, p_cyl, "InstanceDataState");
+    let cyl_rep = prop(&e.vm, p_cyl, "ReplicatedInstanceDataState");
+    put(&mut e.vm, p_cyl, "BodyClass", Value::Object(Some(short_bc)));
+    let before = Counters::read(&e.vm);
+    let err = build(
+        &mut e.vm,
+        Inputs { owner: Some(p_cyl), composition: cyl_comp, set: cyl_set, replicated: cyl_rep, mode: 0 },
+    )
+    .unwrap_err();
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(Counters::read(&e.vm), before, "unloaded BodyClass on Cylinder hook write-free");
+
+    // 4. REBUILD with an unloaded skeletal sibling in Owner.Components refuses write-free before tearing down.
+    let short_skel = e
+        .vm
+        .space
+        .alloc_stand_in(e.skeletal, "ShortSkelSibling", Origin::Default { class: e.skeletal })
+        .unwrap();
+    let mut comps = prop(&e.vm, p_ok, "Components").elements().unwrap().to_vec();
+    comps.push(Value::Object(Some(short_skel)));
+    put(&mut e.vm, p_ok, "Components", Value::array(comps));
+    let set_after = prop(&e.vm, p_ok, "InstanceDataState");
+    let rep_after = prop(&e.vm, p_ok, "ReplicatedInstanceDataState");
+    let before = Counters::read(&e.vm);
+    let err = build(
+        &mut e.vm,
+        Inputs { owner: Some(p_ok), composition, set: set_after, replicated: rep_after, mode: 0 },
+    )
+    .unwrap_err();
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(Counters::read(&e.vm), before, "REBUILD with unloaded skeletal sibling write-free");
+    assert!(e.vm.native_shadows().is_empty(), "zero native shadows");
+}
