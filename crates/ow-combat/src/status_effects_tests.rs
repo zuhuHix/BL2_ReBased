@@ -3021,3 +3021,80 @@ fn hit_pack_off_registration_has_zero_native_shadows() {
     let shadows = vm.native_shadows();
     assert!(shadows.is_empty(), "expected zero native shadows, got {shadows:?}");
 }
+
+/// Regression: undefined struct parameter kinds in `TakeDamage` or `ApplyBehavior` (`EventData`) must return
+/// `VmError::Script` write-free in preflight instead of panicking inside `ClassTable::zero_value`.
+#[test]
+fn undefined_struct_param_kinds_return_write_free_script_error() {
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+    enable_headless_status_effect_presentation(&mut x.vm).unwrap();
+
+    // 1. Expiring OnDurationEnd behavior whose EventData (param 4) is an undefined struct.
+    let kinfo_fields = vec![
+        decl(&mut x.vm, "bIsInitialRunOfThisBehavior", PropKind::Bool),
+        decl(&mut x.vm, "NextExecutionDelayTime", PropKind::Float),
+    ];
+    let kinfo_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.GoodKernelInfoForUndefEventTest", None, kinfo_fields)
+        .unwrap();
+    let undef_ev_sid = x.vm.space.classes.declare_struct("Engine.UndefinedEventData").unwrap();
+    let beh_cls = def_class(&mut x.vm, "WillowGame.UndefEventBehavior", x.object, Vec::new());
+    add_method_native(
+        &mut x.vm,
+        beh_cls,
+        "WillowGame.UndefEventBehavior",
+        "ApplyBehavior",
+        &[
+            ("SelfObject", PropKind::Object { class: x.object }, 0),
+            ("KernelInfo", PropKind::Struct(kinfo_sid), CPF_OUT_PARM),
+            ("Instigator", PropKind::Object { class: x.object }, 0),
+            ("Other", PropKind::Object { class: x.object }, 0),
+            ("EventData", PropKind::Struct(undef_ev_sid), 0),
+        ],
+        None,
+        |_| Ok(Value::None),
+    );
+    let beh = x.vm.space.alloc(beh_cls, "UndefBeh", None, Origin::Runtime).unwrap();
+    let pawn = x.vm.space.alloc(x.willow_pawn, "Pawn", None, Origin::Runtime).unwrap();
+    let reg = x.vm.space.alloc(x.hit_region, "Reg", None, Origin::Runtime).unwrap();
+    let comp = make_comp(&mut x, Some(pawn), Some(pawn));
+    let def = make_def(&mut x, "DefUndefBeh", 4, false, None, &[], 1.0);
+    set(&mut x.vm, def, "OnDurationEnd", Value::array(vec![Value::Object(Some(beh))])).unwrap();
+    let entry = make_ase(&x, comp, Some(def), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![entry])).unwrap();
+
+    let m0 = marks_all(&x.vm);
+    let err = tick_status_effects(&mut x.vm, comp, 0.2).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for undefined EventData, got {err:?}");
+    assert_eq!(marks_all(&x.vm), m0, "zero writes on undefined EventData struct");
+
+    // 2. DoT TakeDamage with an undefined trailing struct parameter -> VmError::Script, zero writes.
+    let undef_td_sid = x.vm.space.classes.declare_struct("Engine.UndefinedTakeDamageExtra").unwrap();
+    let td_pawn_cls = def_class(&mut x.vm, "WillowGame.UndefTakeDamagePawn", x.object, Vec::new());
+    add_method_native(
+        &mut x.vm,
+        td_pawn_cls,
+        "WillowGame.UndefTakeDamagePawn",
+        "TakeDamage",
+        &[
+            ("Damage", PropKind::Float, 0),
+            ("Extra", PropKind::Struct(undef_td_sid), 0),
+        ],
+        None,
+        |_| Ok(Value::None),
+    );
+    let td_pawn = x.vm.space.alloc(td_pawn_cls, "TDPawn", None, Origin::Runtime).unwrap();
+    let dt = x.vm.space.alloc(x.dmg_type_def, "DT_UndefTD", None, Origin::Runtime).unwrap();
+    let ignite = make_def(&mut x, "DefUndefTD", 1, true, Some(dt), &[(1, 30.0)], 1.0);
+    let comp2 = make_comp(&mut x, Some(td_pawn), None);
+    let e2 = make_ase(&x, comp2, Some(ignite), Some(reg), 5.0, 0.0, 0.30, 100.0, None);
+    set(&mut x.vm, comp2, "ActiveStatusEffects", Value::array(vec![e2])).unwrap();
+
+    let m1 = marks_all(&x.vm);
+    let err2 = tick_status_effects(&mut x.vm, comp2, 0.10).unwrap_err();
+    assert!(matches!(err2, VmError::Script { .. }), "expected Script error for undefined TakeDamage param, got {err2:?}");
+    assert_eq!(marks_all(&x.vm), m1, "zero writes on undefined TakeDamage param");
+}

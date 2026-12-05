@@ -1360,6 +1360,42 @@ fn call_causer_f32(
     }
 }
 
+fn check_struct_defined_rec(
+    vm: &Vm,
+    sid: StructId,
+    seen: &mut Vec<StructId>,
+    what: &str,
+) -> Result<(), VmError> {
+    if seen.contains(&sid) {
+        return Err(bad(what, format!("cyclic struct layout {sid:?}")));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad(what, format!("struct {sid:?} has no layout")))?;
+    seen.push(sid);
+    let nested: Vec<StructId> = layout
+        .fields()
+        .filter_map(|(_, d)| match d.kind {
+            PropKind::Struct(inner) => Some(inner),
+            _ => None,
+        })
+        .collect();
+    for inner in nested {
+        check_struct_defined_rec(vm, inner, seen, what)?;
+    }
+    seen.pop();
+    Ok(())
+}
+
+fn safe_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined_rec(vm, *sid, &mut Vec::new(), what)?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
+}
+
 fn build_apply_args(
     vm: &Vm,
     apply_fn: FuncId,
@@ -1372,7 +1408,8 @@ fn build_apply_args(
     hit_info: Option<&Value>,
     damage_causer: Option<ObjRef>,
     hit_region: Option<ObjRef>,
-) -> Vec<Value> {
+    what: &str,
+) -> Result<Vec<Value>, VmError> {
     let params = vm
         .function(apply_fn)
         .map(|d| d.params.clone())
@@ -1382,15 +1419,17 @@ fn build_apply_args(
         let lower = vm.space.names.text(p.name).to_ascii_lowercase();
         let val = match lower.as_str() {
             "instigatedby" | "eventinstigator" => Value::Object(instigated_by),
-            "hitlocation" => hit_location
-                .cloned()
-                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
-            "momentum" => momentum
-                .cloned()
-                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "hitlocation" => match hit_location {
+                Some(v) => v.clone(),
+                None => safe_zero_value(vm, &p.kind, what)?,
+            },
+            "momentum" => match momentum {
+                Some(v) => v.clone(),
+                None => safe_zero_value(vm, &p.kind, what)?,
+            },
             "damagetype" => {
                 if matches!(damage_type, Value::None) {
-                    vm.space.classes.zero_value(&p.kind)
+                    safe_zero_value(vm, &p.kind, what)?
                 } else {
                     damage_type.clone()
                 }
@@ -1398,20 +1437,22 @@ fn build_apply_args(
             "statuseffectdefinition" | "in_statuseffectdefinition" | "statuseffect" => {
                 Value::Object(Some(status_def))
             }
-            "damagesummary" => damage_summary
-                .cloned()
-                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
-            "hitinfo" => hit_info
-                .cloned()
-                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "damagesummary" => match damage_summary {
+                Some(v) => v.clone(),
+                None => safe_zero_value(vm, &p.kind, what)?,
+            },
+            "hitinfo" => match hit_info {
+                Some(v) => v.clone(),
+                None => safe_zero_value(vm, &p.kind, what)?,
+            },
             "damagecauser" => crate::hit::causer_arg(vm, &p.kind, damage_causer),
             "hitregion" => Value::Object(hit_region),
             "bisfromspreading" => Value::Bool(false),
-            _ => vm.space.classes.zero_value(&p.kind),
+            _ => safe_zero_value(vm, &p.kind, what)?,
         };
         args.push(val);
     }
-    args
+    Ok(args)
 }
 
 fn resolve_roll_surface(
@@ -1533,7 +1574,8 @@ fn roll_chance_for_status_effect(c: &mut NativeCall<'_>) -> Result<Value, VmErro
         hit_info.as_ref(),
         damage_causer,
         hit_region,
-    );
+        WHAT,
+    )?;
     c.vm.check_call(apply_fn, apply_args.clone())?;
     let apply_is_script = c.vm.function(apply_fn).is_some_and(|d| !d.is_native());
     let reaches_disabled_presentation = apply_is_script
@@ -2161,7 +2203,8 @@ fn build_take_damage_args(
     hit_info: Option<&Value>,
     causer: Option<ObjRef>,
     pipeline: ObjRef,
-) -> Vec<Value> {
+    what: &str,
+) -> Result<Vec<Value>, VmError> {
     let params = vm
         .function(take_fn)
         .map(|d| d.params.clone())
@@ -2173,16 +2216,17 @@ fn build_take_damage_args(
             "damage" | "damageamount" => Value::Float(damage),
             "instigatedby" | "eventinstigator" => Value::Object(instigator),
             "damagetype" => Value::Class(source),
-            "hitinfo" => hit_info
-                .cloned()
-                .unwrap_or_else(|| vm.space.classes.zero_value(&p.kind)),
+            "hitinfo" => match hit_info {
+                Some(v) => v.clone(),
+                None => safe_zero_value(vm, &p.kind, what)?,
+            },
             "damagecauser" => crate::hit::causer_arg(vm, &p.kind, causer),
             "pipeline" => Value::Object(Some(pipeline)),
-            _ => vm.space.classes.zero_value(&p.kind),
+            _ => safe_zero_value(vm, &p.kind, what)?,
         };
         args.push(v);
     }
-    args
+    Ok(args)
 }
 
 fn build_notify_skill_event_args(
@@ -2192,7 +2236,8 @@ fn build_notify_skill_event_args(
     instigator: Option<ObjRef>,
     recipient: Option<ObjRef>,
     status_def: Option<ObjRef>,
-) -> Vec<Value> {
+    what: &str,
+) -> Result<Vec<Value>, VmError> {
     let params = vm
         .function(func)
         .map(|d| d.params.clone())
@@ -2203,13 +2248,13 @@ fn build_notify_skill_event_args(
             0 => Value::Byte(event_type),
             1 => Value::Object(instigator),
             2 => Value::Object(recipient),
-            3 | 4 => vm.space.classes.zero_value(&p.kind),
+            3 | 4 => safe_zero_value(vm, &p.kind, what)?,
             5 => Value::Object(status_def),
-            _ => vm.space.classes.zero_value(&p.kind),
+            _ => safe_zero_value(vm, &p.kind, what)?,
         };
         args.push(v);
     }
-    args
+    Ok(args)
 }
 
 fn resolve_owner_skill_manager(vm: &mut Vm, wpc: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -2420,11 +2465,11 @@ fn preflight_duration_end_behaviors(
             if !matches!(delay_decl.kind, PropKind::Float) || delay_decl.array_dim != 1 {
                 return Err(bad(what, "kernel-info NextExecutionDelayTime is not a scalar float"));
             }
-            let mut rec = vm.space.classes.zero_value(&params[1].kind);
+            let mut rec = safe_zero_value(vm, &params[1].kind, what)?;
             set_struct_field(&mut rec, idx_init, Value::Bool(true), what)?;
             record = Some(rec);
         }
-        let event_zero = vm.space.classes.zero_value(&params[4].kind);
+        let event_zero = safe_zero_value(vm, &params[4].kind, what)?;
         let args = vec![
             Value::Object(owner),
             record.clone().unwrap_or(Value::None),
@@ -2643,7 +2688,8 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     info.hit_info.as_ref(),
                     info.causer,
                     comp, // placeholder ObjRef for call-entry type validation only
-                );
+                    WHAT,
+                )?;
                 vm.check_call(take_fn, pre_args)?;
             }
         }
@@ -2741,7 +2787,8 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                                         Some(ctrl),
                                         Some(ctrl),
                                         None,
-                                    );
+                                        WHAT,
+                                    )?;
                                     vm.check_call(notify_fn, pre_args)?;
                                     if installed_skill == Some(notify_fn) {
                                         crate::skill_event::preflight_notify_skill_event(
@@ -2937,7 +2984,9 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     info.hit_info.as_ref(),
                     info.causer,
                     pipeline,
-                );
+                    WHAT,
+                )
+                .map_err(|e| after_counted_writes(vm, before, e))?;
                 let call_res = vm.call(take_fn, Some(owner), take_args);
 
                 // Always restore bCanApplyStatusEffects and release the acquired pipeline on EVERY exit.
@@ -3111,7 +3160,9 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                                         Some(ctrl),
                                         Some(ctrl),
                                         Some(def),
-                                    );
+                                        WHAT,
+                                    )
+                                    .map_err(|e| after_counted_writes(vm, before, e))?;
                                     vm.call(notify_fn, Some(mgr), args)
                                         .map_err(|e| after_counted_writes(vm, before, e))?;
                                 } else {
