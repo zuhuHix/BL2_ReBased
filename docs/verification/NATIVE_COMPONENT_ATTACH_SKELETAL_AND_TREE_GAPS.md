@@ -21,13 +21,15 @@ simulation engine on `origin/main` (`46d458852`):
 9. `crates/ow-world/src/world/component_setters.rs` (4 sites: `L158`, `L163`, `L176`, `L271`)
 10. `crates/ow-world/src/world/tree_lookup.rs` (4 sites: `L153`, `L158`, `L180`, `L190`)
 
+All recommendations below apply to `ParityMode::Off` only; `ParityMode::Reference` remains unchanged across every file listed.
+
 ---
 
 ## Summary matrix (`origin/main` `46d458852`)
 
 | File & lines | Stop constant / site | Category | Native finding (own words) | Recommended `ParityMode::Off` change | Confidence | Status |
 |---|---|---|---|---|---|---|
-| `attach_mesh.rs:140` | `HIDE_BONE` (`SkeletalMeshComponent.HideBoneByName`) | State + optional PhysX | Calls `MatchRefBone(BoneName)` (no-op on `None` name, `None` `SkeletalMesh`, or miss). On hit: resizes reflected `BoneVisibilityStates` to `RefSkeleton.len()` filled with `1` (`BVS_Visible`) if lengths differ, zeroes scale of `SpaceBases[idx]` if in range, sets `BoneVisibilityStates[idx] = 2` (`BVS_ExplicitlyHidden`), rebuilds child visibility (`0` `BVS_HiddenByParent` when `parentIndex != 0 && BoneVisibilityStates[parentIndex] != 1`, else `1`), clears native update frame stamp, and only when `PhysBodyOption != 0` (`PBO_None`) and `PhysicsAssetInstance != None` calls `TermBodiesBelow` (`1`) or disables bodies (`2`). | Implement `MatchRefBone` + reflected `BoneVisibilityStates` update/rebuild (and `SpaceBases` scale zeroing if present); refuse only `PhysBodyOption != 0 && PhysicsAssetInstance != None` as `LayerAbsent("physics layer (rigid bodies)")`. | high | UNVERIFIED |
+| `attach_mesh.rs:140` | `HIDE_BONE` (`SkeletalMeshComponent.HideBoneByName`) | State + optional PhysX | Calls `MatchRefBone(BoneName)` (no-op on `None` name, `None` `SkeletalMesh`, or miss). On hit: resizes reflected `BoneVisibilityStates` to `RefSkeleton.len()` filled with `1` (`BVS_Visible`) if lengths differ, zeroes scale of `SpaceBases[idx]` if in range, sets `BoneVisibilityStates[idx] = 2` (`BVS_ExplicitlyHidden`), rebuilds child visibility (`0` `BVS_HiddenByParent` when `parentIndex != 0 && BoneVisibilityStates[parentIndex] != 1`, else `1` — literally testing `parentIndex != 0`, not bone index `i != 0`), clears native update frame stamp, and only when `PhysBodyOption != 0` (`PBO_None`) and `PhysicsAssetInstance != None` calls `TermBodiesBelow` (`1`) or disables bodies (`2`). | Implement `MatchRefBone` + reflected `BoneVisibilityStates` update/rebuild (and `SpaceBases` scale zeroing if present); refuse only `PhysBodyOption != 0 && PhysicsAssetInstance != None` as `LayerAbsent("physics layer (rigid bodies)")`. | high | UNVERIFIED |
 | `attach_mesh.rs:176` | `ATTACH_DETACH` (`Actor.AttachComponent` when `bAttached` is set) | State + scene detach | Inside `ConditionalAttach`, if `bAttached` is already set, calls `ConditionalDetach()` first: without `Owner`, calls `Detach(false)` and clears `Scene`/`Owner`; with `Owner`, calls `Owner.DetachComponent(this)` (removes all copies from `Owner.Components`, notifies scene manager, detaches, clears `Scene`/`Owner`) and if still attached walks `Owner.Components` / nested `SkeletalMeshComponent.Attachments` to detach; then proceeds with attach (`bNeedsReattach`/`bNeedsUpdateTransform` cleared, `Scene` & `Owner` set, component appended to `Actor.Components`). | Replace `NotRead` by running the detach cleanup (removing from prior `Owner.Components` if `Owner` is set, clearing `bAttached` / prior `Owner`) before attaching to the new actor under the empty-scene rule. | high | UNVERIFIED |
 | `component_setters.rs:163`, `particle_activation.rs:362, 509, 523`, `pickup_rb.rs:245` | `REATTACH_OWNER` & `C2` (deferred reattach / deferred transform update with `Owner` having `bStatic \|\| bTickIsDisabled` and `!bDeleteMe`) | Scene/render refresh | Both `BeginDeferredReattach` and `BeginDeferredUpdateTransform` check `(Owner.bStatic \|\| Owner.bTickIsDisabled) && !Owner.bDeleteMe && !Owner.IsPendingKill() && !Owner.IsTemplate()`, and when true call `Owner.ForceUpdateComponents(false)`. `ForceUpdateComponents(false)` walks `Owner.Components` and calls `ConditionalUpdateComponent` on each non-null component: clears `bNeedsReattach`/`bNeedsUpdateTransform`, sets `Owner` / `Scene`, and re-registers render/physics proxies (`bNeedsReattach` and `bNeedsUpdateTransform` are cleared by the immediate update). | Under the headless empty-scene layer (or `HeadlessPresentation`), clear `bNeedsReattach` / `bNeedsUpdateTransform` on `Owner`'s components (or treat the immediate proxy refresh as `LayerAbsent("scene/render layer")` / `HeadlessPresentation` no-op matching hub ruling R3 `2026-12-05-06`, rather than `NotRead`). | high | UNVERIFIED |
 | `component_setters.rs:176, 271`, `particle_activation.rs:365, 513, 525, 621`, `pickup_rb.rs:252` | `REATTACH_SCENE` & `D` (ownerless deferred reattach with non-zero `Scene`, or ownerless deferred transform update with `bAttached`) | Pure scene/render proxy | `BeginDeferredReattach` with `Owner == None` builds a scoped reattach context: if `Scene != 0`, detaches with `bWillReattach = true`, clears and immediately restores `Scene` & `Owner`, reattaches to `Scene`, and notifies the scene manager — zero reflected gameplay state change (`bNeedsReattach` stays set). `BeginDeferredUpdateTransform` with `Owner == None && bAttached` calls `ConditionalUpdateTransform()` (pure bounds/render-proxy transform update, clears `bNeedsUpdateTransform`). | Reclassify from `NotRead` to `LayerAbsent("scene/render layer")` (or `HeadlessPresentation` no-op clearing `bNeedsUpdateTransform` for `D` and keeping `bNeedsReattach = true` for `REATTACH_SCENE`). | high | UNVERIFIED |
@@ -64,7 +66,9 @@ simulation engine on `origin/main` (`46d458852`):
        - Entries equal to `2` (`BVS_ExplicitlyHidden`) are left at `2`.
        - For every other bone `i`, reads `parent = RefSkeleton[i].ParentIndex`. If `parent != 0` and
          `BoneVisibilityStates[parent] != 1`, sets `BoneVisibilityStates[i] = 0` (`BVS_HiddenByParent`); otherwise sets
-         `BoneVisibilityStates[i] = 1` (`BVS_Visible`).
+         `BoneVisibilityStates[i] = 1` (`BVS_Visible`). (The binary literally tests `parent != 0`, not bone index
+         `i != 0`, so neither bone `0` nor its direct children whose `ParentIndex == 0` inherit `BVS_HiddenByParent`
+         from bone `0`.)
      - Clears a native-only cached update frame stamp (no reflected property write).
      - **Physics bodies (`PhysBodyOption != 0` and `PhysicsAssetInstance != None`):**
        - `PhysBodyOption == 1` (`PBO_Term`): terminates rigid bodies at and below `BoneName` (`TermBodiesBelow`).
@@ -328,9 +332,7 @@ Covers **12 sites** across three files: `component_setters.rs:163, 176, 271`, `p
 - **Recommended `ParityMode::Off` change (`tree_lookup.rs:153, 158, 180, 190`):**
   - Remove both `GATHER` and `FOREIGN` `NotRead` stops and drop the artificial `Outer == component` / `TreeLookups`
     copy-membership restriction.
-  - For `FindAnimNode`: use `AnimTickArray` when `Animations` is at index 0 of a non-empty `AnimTickArray`; otherwise
-    run a depth-first pre-order, cycle-guarded walk starting at `Animations` over `Children[*].Anim`, returning the first
-    match on `NodeName`.
+  - For `FindAnimNode`: use the `AnimTickArray` fast path when `SkelComponent != None && SkelComponent.Animations == Animations && !AnimTickArray.is_empty()` (matching the native fast-path check above); otherwise run a depth-first pre-order, cycle-guarded walk starting at `Animations` over `Children[*].Anim`, returning the first match on `NodeName`.
   - For `FindSkelControl`: walk `SkelControlLists[*].ControlHead` -> `NextControl` directly on any resident `AnimTree`.
 
 ---
