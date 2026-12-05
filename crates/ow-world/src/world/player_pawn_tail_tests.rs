@@ -52,7 +52,12 @@ fn fx_in(mode: ParityMode) -> Fx {
     // note did not read and a script subclass of the cylinder.
     let props = vec![decl(&mut vm, "Owner", PropKind::Object { class: actor }), decl(&mut vm, "bAttached", PropKind::Bool)];
     let base = vm.space.classes.define("Engine.ActorComponent", Some(object), props).unwrap();
-    let props = vec![decl(&mut vm, "CollideActors", PropKind::Bool)];
+    let props = vec![
+        decl(&mut vm, "CollideActors", PropKind::Bool),
+        decl(&mut vm, "BlockRigidBody", PropKind::Bool),
+        decl(&mut vm, "BodyInstance", PropKind::Object { class: object }),
+        decl(&mut vm, "bDisableAllRigidBody", PropKind::Bool),
+    ];
     let component = vm.space.classes.define("Engine.PrimitiveComponent", Some(base), props).unwrap();
     let mesh_component = vm.space.classes.define("Engine.MeshComponent", Some(component), vec![]).unwrap();
     let cylinder = vm.space.classes.define("Engine.CylinderComponent", Some(component), vec![]).unwrap();
@@ -64,7 +69,6 @@ fn fx_in(mode: ParityMode) -> Fx {
     let cloth = vec![decl(&mut vm, "bClothMetal", PropKind::Bool)];
     let mesh = vm.space.classes.define("Engine.SkeletalMesh", Some(object), cloth).unwrap();
     let props = vec![
-        decl(&mut vm, "bDisableAllRigidBody", PropKind::Bool),
         decl(&mut vm, "bHasPhysicsAssetInstance", PropKind::Bool),
         decl(&mut vm, "bSkelCompFixed", PropKind::Bool),
         decl(&mut vm, "bEnableSoftBodySimulation", PropKind::Bool),
@@ -77,9 +81,78 @@ fn fx_in(mode: ParityMode) -> Fx {
     ];
     let skeletal = vm.space.classes.define("Engine.SkeletalMeshComponent", Some(mesh_component), props).unwrap();
     let gear = vm.space.classes.define("WillowGame.GearLikenessMeshComponent", Some(skeletal), vec![]).unwrap();
+    let preview = vm.space.classes.define("WillowGame.WillowPreviewComponent", Some(skeletal), vec![]).unwrap();
+    // Bucket 1: non-primitive and shape-less primitive classes outside the old 11-class allowlist.
+    let audio = vm.space.classes.define("Engine.AudioComponent", Some(base), vec![]).unwrap();
+    let ai_comp = vm.space.classes.define("GearboxFramework.AIComponent", Some(base), vec![]).unwrap();
+    let waypoint = vm.space.classes.define("WillowGame.WaypointComponent", Some(base), vec![]).unwrap();
+    let particle = vm.space.classes.define("Engine.ParticleSystemComponent", Some(component), vec![]).unwrap();
+    let sphere = vm.space.classes.define("Engine.SphereComponent", Some(component), vec![]).unwrap();
+    let decal = vm.space.classes.define("Engine.DecalComponent", Some(component), vec![]).unwrap();
+    let sprite = vm.space.classes.define("Engine.SpriteComponent", Some(component), vec![]).unwrap();
+    let bullet_listener = vm.space.classes.define("WillowGame.BulletListenerComponent", Some(component), vec![]).unwrap();
+    let apex_base = vm.space.classes.define("Engine.ApexComponentBase", Some(mesh_component), vec![]).unwrap();
+    let apex_dest = vm.space.classes.define("Engine.ApexStaticDestructibleComponent", Some(apex_base), vec![]).unwrap();
+    // Bucket 3: StaticMeshComponent + InstancedStaticMeshComponent (which overrides back to Bucket 1).
+    let static_mesh_asset = vm.space.classes.define("Engine.StaticMesh", Some(object), vec![]).unwrap();
+    let sm_props = vec![
+        decl(&mut vm, "StaticMesh", PropKind::Object { class: static_mesh_asset }),
+        decl(&mut vm, "BlockRigidBodyPhysX", PropKind::Bool),
+    ];
+    let static_mesh_comp = vm.space.classes.define("Engine.StaticMeshComponent", Some(mesh_component), sm_props).unwrap();
+    let instanced_sm = vm.space.classes.define("Engine.InstancedStaticMeshComponent", Some(static_mesh_comp), vec![]).unwrap();
+    // Bucket 4: NxForceFieldComponent + NxForceFieldRadialComponent.
+    let ff_props = vec![decl(&mut vm, "ForceField", PropKind::Struct(pointer))];
+    let force_field = vm.space.classes.define("Engine.NxForceFieldComponent", Some(base), ff_props).unwrap();
+    let ff_radial = vm.space.classes.define("Engine.NxForceFieldRadialComponent", Some(force_field), vec![]).unwrap();
+    // Bucket 5: BrushComponent with cooked KCachedConvexData_Mirror struct.
+    let kcached_field = decl(&mut vm, "CachedConvexElements", PropKind::Array(Box::new(PropKind::Int)));
+    let kcached = vm
+        .space
+        .classes
+        .define_struct("Engine.BrushComponent.KCachedConvexData_Mirror", None, vec![kcached_field])
+        .unwrap();
+    let brush_props = vec![
+        decl(&mut vm, "Brush", PropKind::Object { class: object }),
+        decl(&mut vm, "BrushPhysDesc", PropKind::Struct(pointer)),
+        decl(&mut vm, "CachedPhysBrushData", PropKind::Struct(kcached)),
+    ];
+    let brush = vm.space.classes.define("Engine.BrushComponent", Some(component), brush_props).unwrap();
+    // Bucket 6: TerrainComponent and LandscapeHeightfieldCollisionComponent.
+    let terrain = vm.space.classes.define("Engine.TerrainComponent", Some(component), vec![]).unwrap();
+    let landscape = vm.space.classes.define("Engine.LandscapeHeightfieldCollisionComponent", Some(component), vec![]).unwrap();
+    // GameEngine for PhysXLevel tests.
+    let engine_props = vec![decl(&mut vm, "PhysXLevel", PropKind::Int)];
+    vm.space.classes.define("Engine.GameEngine", Some(object), engine_props).unwrap();
     let toy = vm.space.classes.define("Test.ToyNativeComponent", Some(base), vec![]).unwrap();
     vm.space.classes.define("Test.ToyScriptCylinder", Some(cylinder), vec![]).unwrap();
-    for c in [base, component, cylinder, light, skeletal, gear, toy] {
+    for c in [
+        base,
+        component,
+        cylinder,
+        light,
+        skeletal,
+        gear,
+        preview,
+        audio,
+        ai_comp,
+        waypoint,
+        particle,
+        sphere,
+        decal,
+        sprite,
+        bullet_listener,
+        apex_base,
+        apex_dest,
+        static_mesh_comp,
+        instanced_sm,
+        force_field,
+        ff_radial,
+        brush,
+        terrain,
+        landscape,
+        toy,
+    ] {
         vm.space.classes.mark_native(c).unwrap();
     }
     let bytes: Vec<_> = ["B", "G", "R", "A"].iter().map(|n| decl(&mut vm, n, PropKind::Byte { enum_: None })).collect();
@@ -496,35 +569,71 @@ fn an_unrecorded_attachment_is_not_visited() {
     assert!(!x.fixed(head), "not visited");
 }
 
-/// Test 8: an attached component of an unread class (a toy native component class) is the `NotRead` naming it, as is
-/// an attachment of that class; nothing is written.
+/// Test 8 (updated for NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §1.1): Bucket 1 covers all 137 non-primitive
+/// `ActorComponent`s, `ApexComponentBase` subclasses, `InstancedStaticMeshComponent`, and shape-less
+/// `PrimitiveComponent`s as exact no-ops with zero writes. A non-`ActorComponent` entry is a `VmError::Script` data
+/// error, not `NotRead`.
 #[test]
-fn an_unread_class_is_not_read() {
+fn non_primitive_and_shapeless_components_are_bucket1_noops() {
     let mut x = fx();
-    let (p, _) = pawn_with(&mut x, &[("Engine.SkeletalMeshComponent", "Body"), ("Test.ToyNativeComponent", "Toy")]);
-    let (what, record) = not_read_what(x.rb(p).unwrap_err());
-    assert_eq!((what.as_str(), record), (format!("{UNREAD_CLASS} Test.ToyNativeComponent").as_str(), RECORD_LAYER));
+    let (p, _) = pawn_with(&mut x, &[
+        ("Engine.AudioComponent", "Audio"),
+        ("GearboxFramework.AIComponent", "AI"),
+        ("WillowGame.WaypointComponent", "Waypoint"),
+        ("Engine.ParticleSystemComponent", "Particles"),
+        ("Engine.SphereComponent", "Sphere"),
+        ("Engine.DecalComponent", "Decal"),
+        ("Engine.SpriteComponent", "Sprite"),
+        ("WillowGame.BulletListenerComponent", "Bullets"),
+        ("Engine.InstancedStaticMeshComponent", "Instanced"),
+        ("Engine.ApexStaticDestructibleComponent", "Apex"),
+        ("Test.ToyNativeComponent", "Toy"),
+    ]);
+    assert_eq!(x.rb_writes(p), 0);
+    // An attached Bucket 1 component inside a skeletal component's Attachments is also a no-op.
     let mut x = fx();
     let (p, made) = pawn_with(&mut x, &[("Engine.SkeletalMeshComponent", "Body")]);
-    let toy = x.part("Test.ToyNativeComponent", "Toy", p, true);
-    x.attach(made[0], &[toy]);
-    assert_eq!(not_read_what(x.rb(p).unwrap_err()).0, format!("{UNREAD_CLASS} Test.ToyNativeComponent"));
-    assert!(!x.fixed(made[0]));
+    let fx_part = x.part("Engine.ParticleSystemComponent", "Particles", p, true);
+    x.attach(made[0], &[fx_part]);
+    x.rb(p).unwrap();
+    assert!(x.fixed(made[0]));
+    // A non-ActorComponent class (declaring Owner) is a Script data error, not NotRead.
+    let mut x = fx();
+    let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let actor = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let alien_props = vec![decl(&mut x.vm, "Owner", PropKind::Object { class: actor })];
+    let alien_cls = x.vm.space.classes.define("Test.NotAComponent", Some(object), alien_props).unwrap();
+    x.vm.space.classes.mark_native(alien_cls).unwrap();
+    let p = x.pawn(&[]);
+    let alien = x.make(alien_cls, "Alien");
+    x.set(alien, "Owner", Value::Object(Some(p)));
+    crate::actors::publish_attach(&mut x.vm, alien, p).unwrap();
+    x.set(p, "Components", Value::array(vec![Value::Object(Some(alien))]));
+    match x.rb(p) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("ActorComponent"), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }
 
-/// Test 9: the mesh's cloth bool set with `ClothSim` zero is the cloth `NotRead`. With `ClothSim` not zero there is
-/// no cloth step: the writes, and `ClothMeshIndexData` is kept.
+/// Test 9 (updated for NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §1.2): the mesh's `bClothMetal` set with
+/// `ClothSim` zero now succeeds (the cloth-metal helper is an exact no-op when `ClothSim` is zero): sets
+/// `bSkelCompFixed` and empties `ClothMeshIndexData`. With `ClothSim` non-zero, `ClothMeshIndexData` is kept.
 #[test]
-fn the_cloth_bool_with_no_cloth_sim_is_not_read() {
+fn the_cloth_bool_with_no_cloth_sim_is_a_noop() {
     let mut x = fx();
     let (p, made) = pawn_with(&mut x, &[("Engine.SkeletalMeshComponent", "Body")]);
     let m = x.mesh(true);
     x.set(made[0], "SkeletalMesh", Value::Object(Some(m)));
-    assert_eq!(not_read_what(x.rb(p).unwrap_err()), (CLOTH.to_string(), RECORD_LAYER));
+    x.set(made[0], "ClothMeshIndexData", Value::array(vec![Value::Int(1), Value::Int(2)]));
+    assert_eq!(x.rb_writes(p), 2, "bSkelCompFixed and ClothMeshIndexData");
+    assert!(x.fixed(made[0]));
+    assert_eq!(x.get(made[0], "ClothMeshIndexData"), Value::array(Vec::new()));
     let ty = x.vm.space.classes.struct_by_path("Core.Object.Pointer").unwrap();
+    x.set(made[0], "bSkelCompFixed", Value::Bool(false));
     x.set(made[0], "ClothSim", Value::structure(ty, vec![Value::Int(7)]));
     x.set(made[0], "ClothMeshIndexData", Value::array(vec![Value::Int(1)]));
     assert_eq!(x.rb_writes(p), 1, "bSkelCompFixed only");
+    assert!(x.fixed(made[0]));
     assert_eq!(x.get(made[0], "ClothMeshIndexData"), Value::array(vec![Value::Int(1)]));
 }
 
@@ -607,27 +716,164 @@ fn a_skeletal_class_missing_a_field_is_a_data_error() {
     x.vm.space.classes.mark_native(bare).unwrap();
     let (p, made) = pawn_with(&mut x, &[("Engine.SkeletalMeshComponent", "Body"), ("WillowGame.CustomSkeletalMeshComponent", "Bare")]);
     match x.rb(p) {
-        Err(VmError::Script { message, .. }) => assert!(message.contains("bDisableAllRigidBody"), "{message}"),
+        Err(VmError::Script { message, .. }) => assert!(message.contains("bHasPhysicsAssetInstance"), "{message}"),
         other => panic!("{other:?}"),
     }
     assert!(!x.fixed(made[0]));
 }
 
-/// Review of #770: an `Attachments` component not in the attach record whose `AttachedToSkelComponent` is the entry is
-/// the "cannot tell" `NotRead`, with nothing written; one back-linked elsewhere (or not at all) is still not visited
-/// (test 7).
+/// Section 1.3: an `Attachments` component not in the attach record whose `AttachedToSkelComponent` is the entry is
+/// reclassified from `NotRead` to `LayerAbsent(BOUNDS_LAYER)`, with nothing written; one back-linked elsewhere (or not
+/// at all) is still not visited (test 7).
 #[test]
-fn an_unrecorded_back_linked_attachment_is_not_read() {
+fn an_unrecorded_back_linked_attachment_is_layer_absent() {
     let mut x = fx();
     let (p, made) = pawn_with(&mut x, &[("Engine.SkeletalMeshComponent", "Body")]);
     let head = x.part("WillowGame.GearLikenessMeshComponent", "Head", p, false);
     x.set(head, "AttachedToSkelComponent", Value::Object(Some(made[0])));
     x.attach(made[0], &[head]);
-    assert_eq!(not_read_what(x.rb(p).unwrap_err()), (UNRECORDED_ATTACHMENT.to_string(), RECORD_LAYER));
+    match x.rb(p) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(&*n.what, UNRECORDED_ATTACHMENT);
+            assert_eq!(n.record, RECORD_GAPS);
+            assert!(matches!(n.missing, Missing::LayerAbsent(l) if l == BOUNDS_LAYER), "{n}");
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(!x.fixed(made[0]) && !x.fixed(head), "nothing written");
     // Back-linked to another component: not visited, as before.
     let other = x.part("Engine.SkeletalMeshComponent", "Other", p, false);
     x.set(head, "AttachedToSkelComponent", Value::Object(Some(other)));
     x.rb(p).unwrap();
     assert!(x.fixed(made[0]) && !x.fixed(head));
+}
+
+/// Bucket 2 (section 1.1): `WillowGame.WillowPreviewComponent` (skeletal subclass outside the old 4-class list) runs
+/// the skeletal rule, sets `bSkelCompFixed`, and empties `ClothMeshIndexData`.
+#[test]
+fn willow_preview_component_takes_the_skeletal_rule() {
+    let mut x = fx();
+    let (p, made) = pawn_with(&mut x, &[("WillowGame.WillowPreviewComponent", "Preview")]);
+    x.set(made[0], "ClothMeshIndexData", Value::array(vec![Value::Int(9)]));
+    assert_eq!(x.rb_writes(p), 2);
+    assert!(x.fixed(made[0]));
+    assert_eq!(x.get(made[0], "ClothMeshIndexData"), Value::array(Vec::new()));
+}
+
+/// Bucket 3 (section 1.1): `StaticMeshComponent` guards (`StaticMesh`, `BodyInstance`, `bDisableAllRigidBody`, cooked
+/// `PrimitiveComponent.BlockRigidBody`, and `BlockRigidBodyPhysX` when `EngineObject.PhysXLevel > 0`).
+#[test]
+fn static_mesh_component_bucket3_guards_and_physx_level() {
+    let mut x = fx();
+    let sm_cls = x.vm.space.classes.by_path("Engine.StaticMesh").unwrap();
+    let sm_asset = x.make(sm_cls, "SM_Toy");
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let body_inst = x.make(obj_cls, "BodyInst_0");
+    let (p, made) = pawn_with(&mut x, &[("Engine.SkeletalMeshComponent", "Body"), ("Engine.StaticMeshComponent", "Mesh")]);
+    let sm = made[1];
+    // StaticMesh == None: no-op.
+    assert_eq!(x.rb_writes(p), 2, "skeletal writes only");
+    // StaticMesh != None, BlockRigidBody == false (and BlockRigidBodyPhysX == true at PhysXLevel 0): no-op.
+    x.set(sm, "StaticMesh", Value::Object(Some(sm_asset)));
+    x.set(sm, "BlockRigidBodyPhysX", Value::Bool(true));
+    x.set(made[0], "bSkelCompFixed", Value::Bool(false));
+    assert_eq!(x.rb_writes(p), 2);
+    // BlockRigidBody == true with bDisableAllRigidBody == true: no-op.
+    x.set(sm, "BlockRigidBody", Value::Bool(true));
+    x.set(sm, "bDisableAllRigidBody", Value::Bool(true));
+    x.set(made[0], "bSkelCompFixed", Value::Bool(false));
+    assert_eq!(x.rb_writes(p), 2);
+    // BlockRigidBody == true, bDisableAllRigidBody == false, BodyInstance != None: no-op.
+    x.set(sm, "bDisableAllRigidBody", Value::Bool(false));
+    x.set(sm, "BodyInstance", Value::Object(Some(body_inst)));
+    x.set(made[0], "bSkelCompFixed", Value::Bool(false));
+    assert_eq!(x.rb_writes(p), 2);
+    // All guards open: LayerAbsent(RIGID_LAYER), preflight writes nothing.
+    x.set(sm, "BodyInstance", Value::Object(None));
+    x.set(made[0], "bSkelCompFixed", Value::Bool(false));
+    assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY);
+    assert!(!x.fixed(made[0]), "preflight refuses before skeletal writes");
+    // PhysXLevel > 0 OR-s BlockRigidBodyPhysX into BlockRigidBody.
+    let eng_cls = x.vm.space.classes.by_path("Engine.GameEngine").unwrap();
+    let eng = x.make(eng_cls, "GameEngine_0");
+    x.set(eng, "PhysXLevel", Value::Int(1));
+    x.vm.add_service(EngineObject(eng)).unwrap();
+    x.set(sm, "BlockRigidBody", Value::Bool(false));
+    x.set(sm, "BlockRigidBodyPhysX", Value::Bool(true));
+    assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY);
+    assert!(!x.fixed(made[0]));
+    x.set(sm, "BlockRigidBodyPhysX", Value::Bool(false));
+    assert_eq!(x.rb_writes(p), 2);
+}
+
+/// Bucket 4 (section 1.1): `NxForceFieldRadialComponent` refuses with `LayerAbsent` when `ForceField` is zero and is
+/// a no-op when non-zero.
+#[test]
+fn force_field_component_bucket4_guards() {
+    let mut x = fx();
+    let (p, made) = pawn_with(&mut x, &[("Engine.NxForceFieldRadialComponent", "Force")]);
+    assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY);
+    let ptr = x.vm.space.classes.struct_by_path("Core.Object.Pointer").unwrap();
+    x.set(made[0], "ForceField", Value::structure(ptr, vec![Value::Int(1)]));
+    assert_eq!(x.rb_writes(p), 0);
+}
+
+/// Bucket 5 (section 1.1): `BrushComponent` no-op guards (`Brush`, `BrushPhysDesc`, cooked `CachedPhysBrushData`
+/// struct's `CachedConvexElements`, `BodyInstance`, `bDisableAllRigidBody`) vs `LayerAbsent`.
+#[test]
+fn brush_component_bucket5_guards() {
+    let mut x = fx();
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let brush_asset = x.make(obj_cls, "Model_0");
+    let body_inst = x.make(obj_cls, "BodyInst_0");
+    let ptr = x.vm.space.classes.struct_by_path("Core.Object.Pointer").unwrap();
+    let kcached = x.vm.space.classes.struct_by_path("Engine.BrushComponent.KCachedConvexData_Mirror").unwrap();
+    let (p, made) = pawn_with(&mut x, &[("Engine.BrushComponent", "BrushComp")]);
+    let b = made[0];
+    // Brush == None, BrushPhysDesc zero, CachedConvexElements empty: no-op.
+    assert_eq!(x.rb_writes(p), 0);
+    // Brush != None, BodyInstance == None: LayerAbsent.
+    x.set(b, "Brush", Value::Object(Some(brush_asset)));
+    assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY);
+    // BodyInstance != None: no-op.
+    x.set(b, "BodyInstance", Value::Object(Some(body_inst)));
+    assert_eq!(x.rb_writes(p), 0);
+    // bDisableAllRigidBody == true: no-op.
+    x.set(b, "BodyInstance", Value::Object(None));
+    x.set(b, "bDisableAllRigidBody", Value::Bool(true));
+    assert_eq!(x.rb_writes(p), 0);
+    // Brush == None, BrushPhysDesc non-zero: LayerAbsent.
+    x.set(b, "bDisableAllRigidBody", Value::Bool(false));
+    x.set(b, "Brush", Value::Object(None));
+    x.set(b, "BrushPhysDesc", Value::structure(ptr, vec![Value::Int(42)]));
+    assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY);
+    // Brush == None, BrushPhysDesc zero, CachedPhysBrushData.CachedConvexElements non-empty: LayerAbsent.
+    x.set(b, "BrushPhysDesc", Value::structure(ptr, vec![Value::Int(0)]));
+    x.set(b, "CachedPhysBrushData", Value::structure(kcached, vec![Value::array(vec![Value::Int(1)])]));
+    assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY);
+}
+
+/// Bucket 6 (section 1.1): `TerrainComponent` and `LandscapeHeightfieldCollisionComponent` guards (`BlockRigidBody`,
+/// `BodyInstance`, `bDisableAllRigidBody`) vs `LayerAbsent`.
+#[test]
+fn heightfield_components_bucket6_guards() {
+    for cls in ["Engine.TerrainComponent", "Engine.LandscapeHeightfieldCollisionComponent"] {
+        let mut x = fx();
+        let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+        let body_inst = x.make(obj_cls, "BodyInst_0");
+        let (p, made) = pawn_with(&mut x, &[(cls, "Height")]);
+        let h = made[0];
+        // BlockRigidBody == false: no-op.
+        assert_eq!(x.rb_writes(p), 0, "{cls}");
+        // BlockRigidBody == true, BodyInstance == None: LayerAbsent.
+        x.set(h, "BlockRigidBody", Value::Bool(true));
+        assert_eq!(layer(x.rb(p).unwrap_err()), RIGID_BODY, "{cls}");
+        // BodyInstance != None: no-op.
+        x.set(h, "BodyInstance", Value::Object(Some(body_inst)));
+        assert_eq!(x.rb_writes(p), 0, "{cls}");
+        // bDisableAllRigidBody == true: no-op.
+        x.set(h, "BodyInstance", Value::Object(None));
+        x.set(h, "bDisableAllRigidBody", Value::Bool(true));
+        assert_eq!(x.rb_writes(p), 0, "{cls}");
+    }
 }

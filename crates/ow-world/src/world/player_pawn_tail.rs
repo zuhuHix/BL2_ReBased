@@ -1,16 +1,18 @@
-//! Owner: lane IMPL-LINK1-RBPHYSICS. `maya:8` after the collision setters, in `ParityMode::Off`:
-//! `WillowPawn.InitializeRBPhysics` (2.A), `WillowPlayerPawn.GetLinearColor` (2.D) and
+//! Owner: lane IMPL-LINK1-RBPHYSICS / IMPL-PLAYER-PAWN-TAIL-AND-PAWN-DATA-GAPS. `maya:8` after the collision setters,
+//! in `ParityMode::Off`: `WillowPawn.InitializeRBPhysics` (2.A), `WillowPlayerPawn.GetLinearColor` (2.D) and
 //! `WillowPlayerPawn.OnNativeApplyBodyClassStartingValuesHook` (2.F). 2.C (`GetFirstPersonWeaponHoldDef`) is in
 //! [`super::weapon_hold`]. 2.B (`WillowPawn.InitializeBehaviorProviders`) is not bound here: the kernel pack binds its
 //! rule (`ow_behavior::kernel::natives`, NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; #744), and a placeholder here made
 //! that binding a duplicate registration (#744's landing check). Nor is 2.E
 //! (`MeshComponent.GetInstancedMaterialInstanceConstant`): its rule is `ow_inventory::equip::material_instances`
 //! (#744), and the `NotRead` placeholder this module bound kept that rule out wherever both were registered, with no
-//! error (lane PLACEHOLDER-SHADOWS). AI-assisted (Claude Code).
+//! error (lane PLACEHOLDER-SHADOWS). AI-assisted (Claude Code; updated by Antigravity / Gemini 4 Neon).
 //!
-//! **Clean room.** Implemented from docs/verification/NATIVE_LINK1_RBPHYSICS_AND_AFTER.md section 2 alone (lane
-//! ANALYST-LINK1-RBPHYSICS-AND-AFTER, #738 with its r1 fix, on main); this lane did not read the executable. **Every
-//! rule is UNVERIFIED in the running game.** Reference keeps the stub policy.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_LINK1_RBPHYSICS_AND_AFTER.md` section 2 (#738),
+//! `docs/verification/NATIVE_LINK1_RIGID_BODY_LAYER.md` section 3.1 (#763), and
+//! `docs/verification/NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md` section 1 (#919, decision 2026-12-05-46) alone;
+//! this lane did not read the executable. **Every rule is UNVERIFIED in the running game.** Reference keeps the stub
+//! policy.
 //!
 //! **2.A `InitializeRBPhysics`**, load-free. The pawn declares `bDeleteMe`, `Physics` (a byte),
 //! `Components` (an array of object references), `CollisionComponent` and `bPushesRigidBodies`, else
@@ -28,32 +30,42 @@
 //! **A template receiver** (review r1 of #763, the hub's ruling): an attached entry is [`RIGID_BODY`] (`LayerAbsent`,
 //! [`RIGID_LAYER`]), as before, and a template is never written.
 //!
-//! **A live receiver: the class table** (lane IMPL-LINK1-RIGID-BODY-CLASS-TABLE, decision 2026-11-26-25), coded from
-//! docs/verification/NATIVE_LINK1_RIGID_BODY_LAYER.md section 3.1 alone (lane ANALYST-LINK1-RIGID-BODY-LAYER, #763
-//! with its r1 fix; clean room: this lane did not read the executable). It replaces the attached entry's
-//! `LayerAbsent`: the game makes no body for these cases. The visit is **fixed** unless the pawn's `Physics` is
-//! `PHYS_RigidBody` (10). Each attached entry is answered by its **first native class**
-//! (`render_hooks::first_native`):
-//! - [`SET_UP_NOTHING`] (the non-primitive components Maya holds, and `PrimitiveComponent` and `CylinderComponent`,
-//!   which have no shape): nothing;
-//! - [`SET_UP_SKELETAL`] (`SkeletalMeshComponent` and three subclasses): the skeletal rule below;
-//! - any other: [`UNREAD_CLASS`] (`NotRead`), naming the class.
+//! **A live receiver: the 6-bucket class dispatch** (NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md section 1.1,
+//! covering all 160 `Engine.ActorComponent` classes across all 9 installed packages with zero remainder). The visit is
+//! **fixed** unless the pawn's `Physics` is `PHYS_RigidBody` (10). Each attached entry is answered by its **first
+//! native class** (`render_hooks::first_native`):
+//! - **Bucket 2** ([`SET_UP_SKELETAL`], 8 classes: `SkeletalMeshComponent` and its 7 subclasses): the skeletal rule
+//!   below;
+//! - **Bucket 3** ([`SET_UP_STATIC_MESH`], 6 classes: `StaticMeshComponent` and its 5 non-instanced subclasses): no-op
+//!   when `StaticMesh` is None, `BodyInstance` is Some, `bDisableAllRigidBody` is set, or `BlockRigidBody` is clear
+//!   (cooked `Engine.upk` name `PrimitiveComponent.BlockRigidBody`, no leading `b`; OR-ed with `BlockRigidBodyPhysX`
+//!   when `EngineObject`'s `PhysXLevel > 0`), else [`RIGID_BODY`] (`LayerAbsent`, [`RIGID_LAYER`]);
+//! - **Bucket 4** ([`SET_UP_FORCE_FIELD`], 6 classes: `NxForceFieldComponent` and its 5 subclasses): no-op when
+//!   `ForceField` pointer is non-zero, else [`RIGID_BODY`] (`LayerAbsent`, [`RIGID_LAYER`]);
+//! - **Bucket 5** ([`SET_UP_BRUSH`], `Engine.BrushComponent`): no-op when (`Brush` is None, `BrushPhysDesc` is zero,
+//!   and `CachedPhysBrushData.CachedConvexElements` is empty — cooked `Engine.upk` `KCachedConvexData_Mirror` struct),
+//!   or `BodyInstance` is Some, or `bDisableAllRigidBody` is set, else [`RIGID_BODY`] (`LayerAbsent`, [`RIGID_LAYER`]);
+//! - **Bucket 6** ([`SET_UP_HEIGHTFIELD`], `Engine.TerrainComponent` and
+//!   `Engine.LandscapeHeightfieldCollisionComponent`): no-op when `BlockRigidBody` is clear, `BodyInstance` is Some,
+//!   or `bDisableAllRigidBody` is set, else [`RIGID_BODY`] (`LayerAbsent`, [`RIGID_LAYER`]);
+//! - **Bucket 1** (all remaining 137 `Engine.ActorComponent` subclasses — all 64 non-primitive `ActorComponent`s, all
+//!   4 `ApexComponentBase` subclasses, `InstancedStaticMeshComponent`, and all 68 shape-less `PrimitiveComponent`s):
+//!   exact no-op with zero writes. A non-`ActorComponent` entry is a `VmError::Script` data error.
 //!
 //! **The skeletal rule.** With `bDisableAllRigidBody` set: nothing (its attachments are not visited). Else, in order:
 //! `bUseSingleBodyPhysics` not 0 is [`RIGID_BODY`] (one body from the asset); `bHasPhysicsAssetInstance` set with a
-//! `SkeletalMesh` is [`RIGID_BODY`] (the asset's bodies); `ClothSim` zero with the mesh's cloth bool set is [`CLOTH`]
-//! (`NotRead`; the bool is [`CLOTH_BOOL`] by place, **fitted, UNVERIFIED**, read only when `ClothSim` is zero and there
-//! is a mesh); `bEnableSoftBodySimulation` set is [`RIGID_BODY`] (the soft body). Otherwise the writes:
-//! `bSkelCompFixed` := fixed, and `ClothMeshIndexData` := empty when `ClothSim` is zero. Then each `Attachments`
-//! entry's `Component` in the attach record under the same owner gets the same table, recursively, in array order;
-//! one not in the record is not visited, unless its `AttachedToSkelComponent` names this entry: then the port cannot
-//! tell whether it is attached, and it is [`UNRECORDED_ATTACHMENT`] (`NotRead`; review of #770, as #766's release
-//! rule refuses where the port cannot tell). Since socket attaches publish (lane SOCKETS-PUBLISH-AND-PHYSX-LEVEL),
-//! Maya's never meets it.
+//! `SkeletalMesh` is [`RIGID_BODY`] (the asset's bodies); when `ClothSim` is zero and `SkeletalMesh` is Some, the mesh
+//! must be resident (else [`NOT_LOADED`], `NotRead`), while the cloth-metal helper itself is an exact no-op because
+//! `ClothSim` is guaranteed zero inside `InitializeRBPhysics` (section 1.2); `bEnableSoftBodySimulation` set is
+//! [`RIGID_BODY`] (the soft body). Otherwise the writes: `bSkelCompFixed` := fixed, and `ClothMeshIndexData` := empty
+//! when `ClothSim` is zero. Then each `Attachments` entry's `Component` in the attach record under the same owner gets
+//! the same 6-bucket dispatch, recursively, in array order; one not in the record is not visited, unless its
+//! `AttachedToSkelComponent` names this entry: then the port's attach record cannot tell whether it is attached, and
+//! it is [`UNRECORDED_ATTACHMENT`] (`LayerAbsent`, [`BOUNDS_LAYER`], matching Refusal L; section 1.3).
 //!
 //! **The preflight.** Every refusal comes **before the first write**, over the whole walk and its recursion: the
 //! declarations (each flag and field with its kind, else `VmError::Script`); every entry, attachment component and
-//! mesh resident (else [`NOT_LOADED`], `NotRead`); refusal L; the rows above; and `SetPushesRigidBodies`' own
+//! mesh resident (else [`NOT_LOADED`], `NotRead`); refusal L; the buckets above; and `SetPushesRigidBodies`' own
 //! refusal, folded in (set, with a `CollisionComponent`: the same attached test, [`RIGID_BODY`] or refusal L). So no
 //! refusal follows a write, and none needs the partial-writes prefix (the game writes component by component; the
 //! ordering is the port's). The physics scene is treated as present, as the note rules. Then
@@ -70,7 +82,7 @@ use std::rc::Rc;
 
 use ow_core::NotYet;
 use ow_object::heap::Origin;
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ClassId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -78,6 +90,7 @@ use ow_vm::error::VmError;
 
 use super::bounding_cylinder::{BOUNDS_LAYER, REFUSAL_L};
 use super::component_setters::{Want, bad, bool_of, object_of, schemas, write};
+use super::online::EngineObject;
 
 /// The record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_LINK1_RBPHYSICS_AND_AFTER.md";
@@ -91,30 +104,45 @@ pub const RIGID_LAYER: &str = "a physics layer (rigid bodies)";
 pub const NOT_LOADED: &str = "WillowPawn.InitializeRBPhysics: a component the store has not loaded (a load is a write)";
 /// The class table's record.
 pub const RECORD_LAYER: &str = "docs/verification/NATIVE_LINK1_RIGID_BODY_LAYER.md";
-/// First native classes whose component set-up does nothing (section 3.1's table, its first two rows).
-pub const SET_UP_NOTHING: [&str; 7] = [
-    "Engine.ActorComponent",
-    "Engine.DynamicLightEnvironmentComponent",
-    "GearboxFramework.SpecialMoveComponent",
-    "GearboxFramework.GearboxDialogComponent",
-    "WillowGame.StatusEffectsComponent",
-    "Engine.PrimitiveComponent",
-    "Engine.CylinderComponent",
-];
-/// First native classes that take the skeletal rule (section 3.1's table, its third row).
-pub const SET_UP_SKELETAL: [&str; 4] = [
+/// The full 160-class dispatch, cloth no-op, and back-linked attachment record.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md";
+/// Bucket 2: first native classes that take the skeletal rule (all 8 `SkeletalMeshComponent` classes; section 1.1).
+pub const SET_UP_SKELETAL: [&str; 8] = [
     "Engine.SkeletalMeshComponent",
     "GearboxFramework.GearboxSkeletalMeshComponent",
     "WillowGame.CustomSkeletalMeshComponent",
     "WillowGame.GearLikenessMeshComponent",
+    "WillowGame.WillowPreviewComponent",
+    "WillowGame.PerchPreviewComponent",
+    "WillowGame.PhysicsJumpPreviewComponent",
+    "WillowGame.WillowPopulationPointPreviewComponent",
 ];
-/// Any other first native class: `"<UNREAD_CLASS> <class>"` (`NotRead`).
-pub const UNREAD_CLASS: &str = "WillowPawn.InitializeRBPhysics: the rigid-body set-up of";
-/// The cloth step (`NotRead`).
-pub const CLOTH: &str = "InitializeRBPhysics: the cloth set-up";
-/// The mesh's cloth bool, by place (fitted, UNVERIFIED).
-pub const CLOTH_BOOL: &str = "bClothMetal";
-/// An `Attachments` component back-linked to its entry but not in the attach record (`NotRead`).
+/// Bucket 3: first native classes that take `StaticMeshComponent`'s set-up (all 6 non-instanced subclasses; section 1.1).
+pub const SET_UP_STATIC_MESH: [&str; 6] = [
+    "Engine.StaticMeshComponent",
+    "Engine.BlockingMeshComponent",
+    "Engine.CoverMeshComponent",
+    "Engine.InteractiveFoliageComponent",
+    "Engine.SplineMeshComponent",
+    "GearboxFramework.GearboxStaticMeshComponent",
+];
+/// Bucket 4: first native classes that take `NxForceFieldComponent`'s set-up (all 6 force-field classes; section 1.1).
+pub const SET_UP_FORCE_FIELD: [&str; 6] = [
+    "Engine.NxForceFieldComponent",
+    "Engine.NxForceFieldCylindricalComponent",
+    "Engine.NxForceFieldGenericComponent",
+    "Engine.NxForceFieldRadialComponent",
+    "Engine.NxForceFieldTornadoComponent",
+    "WillowGame.NxFootForceFieldComponent",
+];
+/// Bucket 5: `Engine.BrushComponent` (section 1.1).
+pub const SET_UP_BRUSH: [&str; 1] = ["Engine.BrushComponent"];
+/// Bucket 6: heightfield components (section 1.1).
+pub const SET_UP_HEIGHTFIELD: [&str; 2] = [
+    "Engine.TerrainComponent",
+    "Engine.LandscapeHeightfieldCollisionComponent",
+];
+/// An `Attachments` component back-linked to its entry but not in the attach record (`LayerAbsent`, [`BOUNDS_LAYER`]).
 pub const UNRECORDED_ATTACHMENT: &str = "WillowPawn.InitializeRBPhysics: an attachment back-linked to its parent but \
      not in the attach record (the port cannot tell whether it is attached)";
 /// The skeletal fields the rule reads, with their kinds (the two arrays' element kinds are checked apart).
@@ -128,6 +156,27 @@ const SKELETAL_FIELDS: [(&str, Want); 9] = [
     ("ClothMeshIndexData", Want::Array),
     ("SkeletalMesh", Want::Object),
     ("Attachments", Want::Array),
+];
+/// Bucket 3 (`StaticMeshComponent`) fields (cooked `Engine.upk`: `PrimitiveComponent.BlockRigidBody`, no leading `b`).
+const STATIC_MESH_FIELDS: [(&str, Want); 4] = [
+    ("StaticMesh", Want::Object),
+    ("BodyInstance", Want::Object),
+    ("bDisableAllRigidBody", Want::Bool),
+    ("BlockRigidBody", Want::Bool),
+];
+/// Bucket 5 (`BrushComponent`) fields (cooked `Engine.upk`: `CachedPhysBrushData` is `KCachedConvexData_Mirror` struct).
+const BRUSH_FIELDS: [(&str, Want); 5] = [
+    ("Brush", Want::Object),
+    ("BrushPhysDesc", Want::Struct),
+    ("CachedPhysBrushData", Want::Struct),
+    ("BodyInstance", Want::Object),
+    ("bDisableAllRigidBody", Want::Bool),
+];
+/// Bucket 6 (`TerrainComponent` / `LandscapeHeightfieldCollisionComponent`) fields.
+const HEIGHTFIELD_FIELDS: [(&str, Want); 3] = [
+    ("BlockRigidBody", Want::Bool),
+    ("BodyInstance", Want::Object),
+    ("bDisableAllRigidBody", Want::Bool),
 ];
 
 /// [`NOT_LOADED`] naming the entry: `"<NOT_LOADED>: <class> <path>"`, the path the store's handle records (else the
@@ -227,7 +276,123 @@ fn flag(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
     bool_of(&read(vm, o, name, RB)?, name, RB)
 }
 
-/// The class table on the attached, resident `entry` (module documentation): reads only. A skeletal entry that
+/// Whether `class` is `Engine.ActorComponent` or inherits from it.
+fn is_actor_component(vm: &Vm, class: ClassId) -> bool {
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        let layout = vm.space.classes.layout(c);
+        if layout.path().as_str().eq_ignore_ascii_case("Engine.ActorComponent") {
+            return true;
+        }
+        cur = layout.super_class();
+    }
+    false
+}
+
+/// The world's `Engine.PhysXLevel`, or `0` when no `EngineObject` service is registered (section 1.1).
+fn physx_level(vm: &Vm) -> Result<i32, VmError> {
+    let Some(engine) = vm.service::<EngineObject>() else {
+        return Ok(0);
+    };
+    let engine = engine.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+    let class = vm.space.heap.get(engine)?.class;
+    let p = vm.space.prop(class, "PhysXLevel").ok_or_else(|| bad(RB, "the engine object declares no PhysXLevel"))?;
+    match vm.space.classes.decl(p).map(|d| &d.kind) {
+        Some(PropKind::Int) => {}
+        Some(k) => return Err(bad(RB, format!("PhysXLevel is declared as {}, not an int", k.kind_name()))),
+        None => return Err(bad(RB, "PhysXLevel has no declaration")),
+    }
+    match vm.space.read(engine, PropAddr::scalar(p))? {
+        Value::Int(i) => Ok(*i),
+        other => Err(bad(RB, format!("PhysXLevel holds {}, not an int", other.kind_name()))),
+    }
+}
+
+/// Bucket 3 (`StaticMeshComponent` and its 5 non-instanced subclasses; section 1.1, UNVERIFIED in game).
+fn plan_static_mesh(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
+    schemas(vm, entry, &STATIC_MESH_FIELDS, RB)?;
+    if object_of(&read(vm, entry, "StaticMesh", RB)?, RB)?.is_none()
+        || object_of(&read(vm, entry, "BodyInstance", RB)?, RB)?.is_some()
+        || flag(vm, entry, "bDisableAllRigidBody")?
+    {
+        return Ok(());
+    }
+    let level = physx_level(vm)?;
+    let mut block_rb = flag(vm, entry, "BlockRigidBody")?;
+    if level > 0 {
+        schemas(vm, entry, &[("BlockRigidBodyPhysX", Want::Bool)], RB)?;
+        if flag(vm, entry, "BlockRigidBodyPhysX")? {
+            block_rb = true;
+        }
+    }
+    if !block_rb {
+        return Ok(());
+    }
+    Err(NotYet::layer_absent(RIGID_BODY, RIGID_LAYER, RECORD_GAPS).into())
+}
+
+/// Bucket 4 (`NxForceFieldComponent` and its 5 subclasses; section 1.1, UNVERIFIED in game).
+fn plan_force_field(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
+    schemas(vm, entry, &[("ForceField", Want::Struct)], RB)?;
+    if !pointer_zero(&read(vm, entry, "ForceField", RB)?, "ForceField")? {
+        return Ok(());
+    }
+    Err(NotYet::layer_absent(RIGID_BODY, RIGID_LAYER, RECORD_GAPS).into())
+}
+
+/// Whether `BrushComponent.CachedPhysBrushData` (`KCachedConvexData_Mirror` in cooked `Engine.upk`) has an empty
+/// `CachedConvexElements` array.
+fn cached_convex_empty(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
+    let val = read(vm, entry, "CachedPhysBrushData", RB)?;
+    let s = val.as_struct().ok_or_else(|| bad(RB, format!("CachedPhysBrushData holds {}, not a struct", val.kind_name())))?;
+    let layout = vm.space.classes.struct_layout(s.ty).ok_or_else(|| bad(RB, "CachedPhysBrushData struct has no layout"))?;
+    let (idx, decl) = vm
+        .space
+        .names
+        .find("CachedConvexElements")
+        .and_then(|n| layout.field(n))
+        .ok_or_else(|| bad(RB, "CachedPhysBrushData declares no CachedConvexElements"))?;
+    if !matches!(decl.kind, PropKind::Array(_)) {
+        return Err(bad(
+            RB,
+            format!("CachedPhysBrushData.CachedConvexElements is declared as {}, not an array", decl.kind.kind_name()),
+        ));
+    }
+    let elements = s
+        .fields
+        .get(idx as usize)
+        .and_then(Value::elements)
+        .ok_or_else(|| bad(RB, "CachedPhysBrushData.CachedConvexElements does not hold an array"))?;
+    Ok(elements.is_empty())
+}
+
+/// Bucket 5 (`Engine.BrushComponent`; section 1.1, UNVERIFIED in game).
+fn plan_brush(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
+    schemas(vm, entry, &BRUSH_FIELDS, RB)?;
+    let brush_none = object_of(&read(vm, entry, "Brush", RB)?, RB)?.is_none();
+    let desc_zero = pointer_zero(&read(vm, entry, "BrushPhysDesc", RB)?, "BrushPhysDesc")?;
+    let cached_empty = cached_convex_empty(vm, entry)?;
+    let has_body = object_of(&read(vm, entry, "BodyInstance", RB)?, RB)?.is_some();
+    let disabled = flag(vm, entry, "bDisableAllRigidBody")?;
+    if (brush_none && desc_zero && cached_empty) || has_body || disabled {
+        return Ok(());
+    }
+    Err(NotYet::layer_absent(RIGID_BODY, RIGID_LAYER, RECORD_GAPS).into())
+}
+
+/// Bucket 6 (`Engine.TerrainComponent` and `Engine.LandscapeHeightfieldCollisionComponent`; section 1.1, UNVERIFIED in game).
+fn plan_heightfield(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
+    schemas(vm, entry, &HEIGHTFIELD_FIELDS, RB)?;
+    if !flag(vm, entry, "BlockRigidBody")?
+        || object_of(&read(vm, entry, "BodyInstance", RB)?, RB)?.is_some()
+        || flag(vm, entry, "bDisableAllRigidBody")?
+    {
+        return Ok(());
+    }
+    Err(NotYet::layer_absent(RIGID_BODY, RIGID_LAYER, RECORD_GAPS).into())
+}
+
+/// The 6-bucket dispatch on the attached, resident `entry` (module documentation): reads only. A skeletal entry that
 /// passes adds its writes to `writes`, then its attachments in the record under `owner` are planned the same way.
 /// `seen` stops a component met twice: a port guard (a data error here); the note does not rule a double visit, and the
 /// attach record maps a component to its owner actor, not to an attachment parent (review of #768).
@@ -245,12 +410,25 @@ fn plan(
     let class = vm.space.heap.get(entry)?.class;
     let native = super::render_hooks::first_native(vm, class);
     let is = |list: &[&str]| native.as_deref().is_some_and(|n| list.iter().any(|p| n.eq_ignore_ascii_case(p)));
-    if is(&SET_UP_NOTHING) {
-        return Ok(());
+    if is(&SET_UP_STATIC_MESH) {
+        return plan_static_mesh(vm, entry);
+    }
+    if is(&SET_UP_FORCE_FIELD) {
+        return plan_force_field(vm, entry);
+    }
+    if is(&SET_UP_BRUSH) {
+        return plan_brush(vm, entry);
+    }
+    if is(&SET_UP_HEIGHTFIELD) {
+        return plan_heightfield(vm, entry);
     }
     if !is(&SET_UP_SKELETAL) {
+        if is_actor_component(vm, class) {
+            // Bucket 1 (137 of 160 classes; section 1.1): exact no-op with zero writes.
+            return Ok(());
+        }
         let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, entry));
-        return Err(NotYet::not_read(format!("{UNREAD_CLASS} {named}"), RECORD_LAYER).into());
+        return Err(bad(RB, format!("{named} is not an Engine.ActorComponent")));
     }
     schemas(vm, entry, &SKELETAL_FIELDS, RB)?;
     if !matches!(element_kind(vm, entry, "ClothMeshIndexData")?, PropKind::Int) {
@@ -279,11 +457,9 @@ fn plan(
     }
     let empty_cloth = pointer_zero(&read(vm, entry, "ClothSim", RB)?, "ClothSim")?;
     if empty_cloth && let Some(mesh) = mesh {
+        // Residency guard kept (section 0.1): native inspects SkeletalMesh before the cloth-metal helper no-ops when
+        // ClothSim is zero (section 1.2).
         require_resident(vm, mesh)?;
-        schemas(vm, mesh, &[(CLOTH_BOOL, Want::Bool)], RB)?;
-        if flag(vm, mesh, CLOTH_BOOL)? {
-            return Err(NotYet::not_read(CLOTH, RECORD_LAYER).into());
-        }
     }
     if flag(vm, entry, "bEnableSoftBodySimulation")? {
         return Err(NotYet::layer_absent(RIGID_BODY, RIGID_LAYER, RECORD).into());
@@ -297,8 +473,9 @@ fn plan(
         if crate::actors::attached_to(vm, component, owner)? {
             plan(vm, owner, component, seen, writes)?;
         } else if back_linked(vm, component, entry)? {
-            // Review of #770: a back-linked component the record does not hold is not skipped silently.
-            return Err(NotYet::not_read(UNRECORDED_ATTACHMENT, RECORD_LAYER).into());
+            // Section 1.3: native checks Component.bAttached, not AttachedToSkelComponent; unknown attachment in the
+            // port's attach record matches Refusal L's LayerAbsent boundary.
+            return Err(NotYet::layer_absent(UNRECORDED_ATTACHMENT, BOUNDS_LAYER, RECORD_GAPS).into());
         }
     }
     Ok(())
