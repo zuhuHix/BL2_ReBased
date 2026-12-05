@@ -140,13 +140,19 @@ pub const RECORD_TAIL: &str = "NATIVE_MAYA_ACTION_SKILL_TAIL.md";
 pub const RECORD_REPLICATED: &str = "docs/verification/NATIVE_SET_REPLICATED_SMDATA.md";
 /// The native classes whose `SetReplicatedSMData` writes `ReplicatedSMData` + `DirtyCounter` + `bNetDirty`
 /// (`NATIVE_SET_REPLICATED_SMDATA.md` §2 and `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.2).
-pub const REPLICATED_OWNERS: [&str; 6] = [
+pub const REPLICATED_OWNERS: [&str; 12] = [
     "GearboxFramework.GearboxPawn",
     "WillowGame.WillowPawn",
     "WillowGame.WillowPlayerPawn",
     "WillowGame.WillowAIPawn",
+    "WillowGame.WillowAICranePawn",
+    "WillowGame.DeployableTurretActor",
     "WillowGame.WillowInteractiveObject",
     "WillowGame.WillowVehicle",
+    "WillowGame.WillowVehicle_WheeledVehicle",
+    "WillowGame.WillowVehicle_Tank",
+    "WillowGame.WillowVehicle_ChopperVehicle",
+    "WillowGame.WillowVehicle_FlyingVehicle",
 ];
 /// The native `SpecialMoveInterface` implementer whose `SetReplicatedSMData` is an exact no-op (`§2.2`).
 pub const REPLICATED_NOOP_OWNER: &str = "WillowGame.WillowPopulationPoint";
@@ -793,33 +799,46 @@ fn callback_of(
     Ok(Callback::Call { target, f })
 }
 
-fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: StructId) -> Result<(), String> {
+fn check_struct_defined(
+    classes: &ow_object::layout::ClassTable,
+    sid: StructId,
+    stack: &mut Vec<StructId>,
+) -> Result<(), String> {
+    if stack.contains(&sid) {
+        return Err("cyclic struct layout".to_string());
+    }
     let Some(layout) = classes.struct_layout(sid) else {
         return Err("struct layout is not defined".to_string());
     };
+    stack.push(sid);
     for (_, decl) in layout.fields() {
         if let PropKind::Struct(nested) = decl.kind {
-            check_struct_defined(classes, nested)?;
+            check_struct_defined(classes, nested, stack)?;
         }
     }
+    stack.pop();
     Ok(())
 }
 
 fn checked_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
     if let PropKind::Struct(sid) = kind {
-        check_struct_defined(&vm.space.classes, *sid)
+        let mut stack = Vec::new();
+        check_struct_defined(&vm.space.classes, *sid, &mut stack)
             .map_err(|e| script_error(what, format!("callback parameter: {e}")))?;
     }
     Ok(vm.space.classes.zero_value(kind))
 }
 
-/// Builds a zero-filled parameter frame for callback `f`, setting every non-return `Bool` parameter named
+/// Builds a zero-filled parameter frame for callback `f`, setting every non-return scalar `Bool` parameter named
 /// `bInterrupted` (case-insensitive) to `interrupted` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.4 item 1).
 fn callback_args(vm: &Vm, f: FuncId, interrupted: bool, what: &str) -> Result<Vec<Value>, VmError> {
     let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
     let mut args = Vec::with_capacity(params.len());
     for p in &params {
-        if vm.space.names.text(p.name).eq_ignore_ascii_case("bInterrupted") && p.kind == PropKind::Bool {
+        if vm.space.names.text(p.name).eq_ignore_ascii_case("bInterrupted")
+            && p.kind == PropKind::Bool
+            && p.array_dim == 1
+        {
             args.push(Value::Bool(interrupted));
         } else {
             args.push(checked_zero_value(vm, &p.kind, what)?);
@@ -926,7 +945,7 @@ fn stop(
         vm.call(f, Some(target), args)?;
     }
     // §2.3 item 2: drain SMDQueue[0] once when !clear_queue, CurrentSMData.SMD == None, and SMDQueue is non-empty.
-    if !clear_queue && depth < MAX_STOP_DRAIN_DEPTH {
+    if !clear_queue {
         let now_current = need(vm, component, "CurrentSMData")?;
         if object(&field(vm, &now_current, "SMD", what)?, what)?.is_none() {
             let mut queue_val = need(vm, component, "SMDQueue")?;
@@ -934,7 +953,13 @@ fn stop(
                 let items = queue_val
                     .array_mut()
                     .ok_or_else(|| script_error(what, "SMDQueue is not an array"))?;
-                if items.is_empty() { None } else { Some(items.remove(0)) }
+                if items.is_empty() {
+                    None
+                } else if depth >= MAX_STOP_DRAIN_DEPTH {
+                    return Err(script_error(what, "SMDQueue drain depth exceeded"));
+                } else {
+                    Some(items.remove(0))
+                }
             };
             if let Some(entry) = popped {
                 write(vm, component, "SMDQueue", queue_val, what)?;

@@ -2451,3 +2451,63 @@ fn fixed_array_special_move_properties_are_rejected_write_free() {
     assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("bNetDirty")), "{err:?}");
     assert_eq!(x.vm().space.heap.committed_writes(), before);
 }
+
+#[test]
+fn cooked_vehicle_subclass_replicated_record_and_stop_drain_depth_limit() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = fx(ParityMode::Off);
+    let veh_cls = x.vm().find_class("WillowGame.WillowVehicle").unwrap();
+    let wheeled_cls = x
+        .vm()
+        .space
+        .classes
+        .define("WillowGame.WillowVehicle_WheeledVehicle", Some(veh_cls), vec![])
+        .unwrap();
+    x.vm().space.classes.mark_native(wheeled_cls).unwrap();
+    let wheeled = x.vm().space.alloc(wheeled_cls, "Wheeled_0", None, Origin::Runtime).unwrap();
+    assert!(matches!(record_preflight(x.vm(), wheeled).unwrap(), Record::Write { receiver, .. } if receiver == wheeled));
+
+    // Fixed-array `bool bInterrupted[2]` must NOT receive scalar `Value::Bool(true)` in `callback_args`.
+    let p_arr = PropertyDecl::new(x.vm().space.names.intern("bInterrupted"), PropKind::Bool).with_array_dim(2);
+    let cb_fn = x
+        .vm()
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.ArrInterruptedCb").unwrap(),
+                "WillowPlayerPawn.ArrInterruptedCb",
+            )
+            .with_params(vec![p_arr]),
+        )
+        .unwrap();
+    let args = callback_args(x.vm(), cb_fn, true, "test").unwrap();
+    assert_eq!(args, vec![Value::Bool(false)], "array_dim=2 bInterrupted stays zero-filled");
+
+    // `stop` at `MAX_STOP_DRAIN_DEPTH` with non-empty `SMDQueue` fails loudly instead of silently dropping queue.
+    let d = x.definition("GearboxFramework.ToyMove", false);
+    let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+    let ty = data_type(x.vm(), component, "test").unwrap();
+    let mut cur = x.vm().space.classes.struct_defaults(ty).unwrap();
+    cur = with_field(x.vm(), cur, "SMD", Value::Object(Some(d)), "test").unwrap();
+    write(x.vm(), component, "CurrentSMData", cur, "test").unwrap();
+    let q_entry = x.vm().space.classes.struct_defaults(ty).unwrap();
+    write(x.vm(), component, "SMDQueue", Value::array(vec![q_entry]), "test").unwrap();
+    let err = stop(
+        x.vm(),
+        component,
+        pawn,
+        d,
+        &Callback::None,
+        false,
+        false,
+        None,
+        "test",
+        MAX_STOP_DRAIN_DEPTH,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("SMDQueue drain depth exceeded")),
+        "{err:?}"
+    );
+}

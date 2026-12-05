@@ -1705,3 +1705,46 @@ fn timed_test_returns_false_if_context_resolver_clears_value_resolver() {
         assert_eq!(x.get(def, "ValueResolver"), Value::Object(None));
     }
 }
+
+#[test]
+fn class_and_schema_checks_precede_load_for_expression_resolver_and_property() {
+    let mut x = fx();
+    let obj_cls = x.class("Core.Object");
+    let mind = x.obj("GearboxFramework.GearboxMind", "Mind");
+
+    // 1. Slotless resource non-ExpressionEvaluator fails VmError::Script without attempting load.
+    let bad_expr_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Toy.NotAnExpr",
+            Some(obj_cls),
+            vec![PropertyDecl::new(x.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let bad_expr = x
+        .vm
+        .space
+        .alloc(bad_expr_cls, "BadExpr", None, Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    x.vm.space.heap.get_mut(bad_expr).unwrap().slots.clear();
+    let def1 = x.definition("DefBadExpr");
+    x.set(def1, "EvaluationExpression", Value::Object(Some(bad_expr)));
+    let ev1 = x.evaluator(&[(0, Some(def1))], 1);
+    let err1 = x.eval(ev1, Some(mind)).unwrap_err();
+    assert!(
+        matches!(err1, VmError::Script { ref message, .. } if message.contains("not an Engine.ExpressionEvaluator")),
+        "expected Script error before load, got {err1:?}"
+    );
+
+    // 2. ObjectPropertyFlagValueResolver on a slotless resource object without PropertyName returns Ok(false) without load.
+    let prop_vr = x.obj("GearboxFramework.ObjectPropertyFlagValueResolver", "PropVR");
+    let missing_name = x.vm.space.names.intern("NoSuchFlagProp");
+    x.set(prop_vr, "PropertyName", Value::Name(missing_name));
+    let def3 = x.obj("GearboxFramework.FlagDefinition", "DefMissingProp");
+    x.set(def3, "ContextResolverChain", Value::array(vec![]));
+    x.set(def3, "ValueResolver", Value::Object(Some(prop_vr)));
+    let ev3 = x.evaluator(&[(0, Some(def3))], 1);
+    assert_eq!(x.eval(ev3, Some(bad_expr)).unwrap(), false);
+}

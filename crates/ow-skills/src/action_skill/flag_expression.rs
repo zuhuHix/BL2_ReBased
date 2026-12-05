@@ -519,8 +519,7 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
 fn is_slotless_resource(vm: &Vm, o: ObjRef) -> bool {
     vm.space.heap.get(o).is_ok_and(|obj| {
         matches!(obj.origin, ow_object::heap::Origin::Resource { .. })
-            && obj.slots.is_empty()
-            && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0)
+            && vm.space.classes.get_layout(obj.class).is_some_and(|l| obj.slots.len() < l.slot_count() as usize)
     })
 }
 
@@ -805,7 +804,6 @@ fn definition_answer(
         }
     }
     if let Some(expression) = object_field(vm, definition, "EvaluationExpression")? {
-        load(vm, expression)?;
         let answer = call_evaluate(vm, expression, Some(resolved))?;
         if resolver.is_some() {
             let _ = definition_set_value(vm, definition, resolved, answer, depth + 1)?;
@@ -996,7 +994,6 @@ fn resolve_flag_property(
     if prop_name.is_empty() || prop_name.eq_ignore_ascii_case("None") {
         return Ok(None);
     }
-    load(vm, resolved)?;
     let class = vm.space.heap.get(resolved)?.class;
     let Some(prop_id) = vm.space.prop(class, &prop_name) else {
         return Ok(None);
@@ -1015,7 +1012,11 @@ fn resolve_flag_property(
         .classes
         .struct_layout(sid)
         .is_some_and(|l| l.path().as_str().eq_ignore_ascii_case(OBJECT_FLAG_STRUCT));
-    Ok(is_flag.then_some(prop_id))
+    if !is_flag {
+        return Ok(None);
+    }
+    load(vm, resolved)?;
+    Ok(Some(prop_id))
 }
 
 /// The interface class at `path`, which must be loaded: the class tables only answer for a loaded class, and loading
@@ -1077,24 +1078,23 @@ fn rule_engine_store(vm: &mut Vm, context: ObjRef) -> Result<Option<(ObjRef, Sto
 /// Validates and classifies one of the three cooked `IFlagProvider` stores (`GearboxMind`, `WillowPlayerController`,
 /// `RuleEngine`/`GearboxRuleEngine`; `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.3).
 fn check_store(vm: &mut Vm, store: ObjRef) -> Result<StoreKind, VmError> {
+    let kind = if is_a(vm, store, MIND)? {
+        StoreKind::Mind
+    } else if is_a(vm, store, WILLOW_PC)? {
+        StoreKind::WillowPlayerController
+    } else if is_a(vm, store, GEARBOX_RULE_ENGINE)? {
+        StoreKind::GearboxRuleEngine
+    } else if is_a(vm, store, RULE_ENGINE)? {
+        StoreKind::RuleEngine
+    } else {
+        return Err(NotYet::not_read(
+            format!("FlagDefinition: the flag store of a {} is not read", path_of(vm, store)),
+            RECORD_TAIL,
+        )
+        .into());
+    };
     load(vm, store)?;
-    if is_a(vm, store, MIND)? {
-        return Ok(StoreKind::Mind);
-    }
-    if is_a(vm, store, WILLOW_PC)? {
-        return Ok(StoreKind::WillowPlayerController);
-    }
-    if is_a(vm, store, GEARBOX_RULE_ENGINE)? {
-        return Ok(StoreKind::GearboxRuleEngine);
-    }
-    if is_a(vm, store, RULE_ENGINE)? {
-        return Ok(StoreKind::RuleEngine);
-    }
-    Err(NotYet::not_read(
-        format!("FlagDefinition: the flag store of a {} is not read", path_of(vm, store)),
-        RECORD_TAIL,
-    )
-    .into())
+    Ok(kind)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1183,7 +1183,6 @@ fn lookup_in_store(
                     mind
                 }
             };
-            load(vm, expr)?;
             let ans = call_evaluate(vm, expr, refresh_ctx)?;
             set_flag(vm, store, index, ans, false)?;
             update_entry(vm, store, index, |vm, e| {
@@ -1307,21 +1306,31 @@ fn eval_flag_test_in_store(vm: &mut Vm, store: ObjRef, index: usize, test: FlagT
     Ok(answer)
 }
 
-fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: ow_object::ids::StructId) -> Result<(), String> {
+fn check_struct_defined(
+    classes: &ow_object::layout::ClassTable,
+    sid: ow_object::ids::StructId,
+    stack: &mut Vec<ow_object::ids::StructId>,
+) -> Result<(), String> {
+    if stack.contains(&sid) {
+        return Err("cyclic struct layout".to_string());
+    }
     let Some(layout) = classes.struct_layout(sid) else {
         return Err("struct layout is not defined".to_string());
     };
+    stack.push(sid);
     for (_, decl) in layout.fields() {
         if let PropKind::Struct(nested) = decl.kind {
-            check_struct_defined(classes, nested)?;
+            check_struct_defined(classes, nested, stack)?;
         }
     }
+    stack.pop();
     Ok(())
 }
 
 fn checked_zero_value(vm: &Vm, kind: &PropKind) -> Result<Value, VmError> {
     if let PropKind::Struct(sid) = kind {
-        check_struct_defined(&vm.space.classes, *sid)
+        let mut stack = Vec::new();
+        check_struct_defined(&vm.space.classes, *sid, &mut stack)
             .map_err(|e| script(format!("FunctionCall parameter: {e}")))?;
     }
     Ok(vm.space.classes.zero_value(kind))
@@ -1383,13 +1392,13 @@ fn call_evaluate(vm: &mut Vm, expression: ObjRef, context: Option<ObjRef>) -> Re
     if is_a(vm, expression, EVALUATOR)? {
         return evaluate(vm, Some(expression), context);
     }
-    load(vm, expression)?;
     if !is_a(vm, expression, EXPRESSION_EVALUATOR)? {
         return Err(script(format!(
             "EvaluationExpression {} is not an Engine.ExpressionEvaluator",
             path_of(vm, expression)
         )));
     }
+    load(vm, expression)?;
     let Some(f) = crate::action_skill::method_of(vm, expression, "Evaluate")? else {
         return Err(script(format!(
             "Evaluate on {} (its class declares no such function)",
