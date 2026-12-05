@@ -1054,9 +1054,11 @@ pub fn display_generic_revive(
     if !is_a(vm, movie, HUD_GFX_MOVIE_CLASS)? {
         return Err(bad(WHAT, "receiver is not a WillowGame.WillowHUDGFxMovie"));
     }
-    if let Some(def) = revive_def {
-        resident(vm, def, WHAT)?;
-    }
+    let Some(def) = revive_def else {
+        // §3.2.5: native DisplayGenericRevive does nothing when ReviveDef is None (never reads OtherPRI or Flash).
+        return Ok(());
+    };
+    resident(vm, def, WHAT)?;
     if let Some(pri) = other_pri {
         resident(vm, pri, WHAT)?;
     }
@@ -1139,19 +1141,21 @@ fn classify_damage_causer_type(
     let mut causer_type: u8 = 0;
     let mut cand = damage_causer;
 
-    // #851 §2.3: unwrap DamageCauser to an Actor; a non-Actor interface implementer requires the interface-to-actor
-    // getter, which is not yet read — refuse write-free with NotRead rather than silently falling through to Unknown.
-    if let Some(obj) = cand
-        && !is_a(vm, obj, ACTOR_CLASS)?
-    {
-        return Err(NotYet::not_read(
-            format!(
-                "{what}: non-Actor DamageCauser ({}) interface-to-actor getter is not read (#851 §2.3)",
-                path_of(vm, obj)
-            ),
-            RECORD,
-        )
-        .into());
+    // #851 §2.3: unwrap DamageCauser to an Actor (residency checked only on dereference here, not on status-effect
+    // kills); a non-Actor interface implementer requires the interface-to-actor getter, which is not yet read —
+    // refuse write-free with NotRead rather than silently falling through to Unknown.
+    if let Some(obj) = cand {
+        resident(vm, obj, what)?;
+        if !is_a(vm, obj, ACTOR_CLASS)? {
+            return Err(NotYet::not_read(
+                format!(
+                    "{what}: non-Actor DamageCauser ({}) interface-to-actor getter is not read (#851 §2.3)",
+                    path_of(vm, obj)
+                ),
+                RECORD,
+            )
+            .into());
+        }
     }
 
     if let Some(actor) = cand
@@ -1251,6 +1255,7 @@ fn second_wind_stat_category(
         let Some(def) = damage_type_def else {
             return Ok(None);
         };
+        resident(vm, def, what)?;
         if !is_a(vm, def, WILLOW_DAMAGE_TYPE_DEF_CLASS)? {
             return Ok(None);
         }
@@ -1294,12 +1299,6 @@ pub fn increment_player_second_wind_stat(
     resident(vm, stats, WHAT)?;
     if !is_a(vm, stats, PLAYER_STATS_CLASS)? {
         return Err(bad(WHAT, "receiver is not a WillowGame.WillowPlayerStats"));
-    }
-    if let Some(def) = damage_type_def {
-        resident(vm, def, WHAT)?;
-    }
-    if let Some(causer) = damage_causer {
-        resident(vm, causer, WHAT)?;
     }
     let Some(category) = second_wind_stat_category(vm, damage_type_class, damage_type_def, damage_causer, WHAT)? else {
         return Ok(());

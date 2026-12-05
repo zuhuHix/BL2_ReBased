@@ -1646,3 +1646,78 @@ fn r2_non_actor_damage_causer_interface_refuses_write_free_with_not_read() {
     );
     assert_eq!(x.marks(), before);
 }
+
+#[test]
+fn residency_only_on_dereference_in_display_generic_revive_and_second_wind_stat() {
+    let mut x = fx();
+    let movie = x.make(HUD_GFX_MOVIE_CLASS);
+    let stats = x.make(PLAYER_STATS_CLASS);
+    let dt_shock = x.make(WILLOW_DAMAGE_TYPE_DEF_CLASS);
+    x.set(dt_shock, "DamageType", Value::Byte(2)); // Shock
+    let pistol = x.make_weapon_with_type(0);
+    let lazy_pri = x.lazy(WILLOW_PRI_CLASS);
+    let lazy_def = x.lazy(WILLOW_DAMAGE_TYPE_DEF_CLASS);
+    let lazy_causer = x.lazy(WILLOW_WEAPON_CLASS);
+
+    // 1. DisplayGenericRevive with ReviveDef == None is a silent no-op even with headless opt-in OFF
+    //    and an unloaded OtherPRI (native skips Flash and never dereferences OtherPRI).
+    let before = x.marks();
+    x.vm.call(
+        x.fn_display_revive,
+        Some(movie),
+        vec![Value::Object(None), Value::Object(Some(lazy_pri)), Value::Bool(false)],
+    )
+    .unwrap();
+    assert_eq!(x.marks(), before);
+
+    // 2. IncrementPlayerSecondWindStat with headless opt-in ON:
+    enable_headless_second_wind_presentation_no_op(&mut x.vm).unwrap();
+    let log_before = x.vm.log.len();
+    // 2a. DisplayGenericRevive with ReviveDef == None still produces zero log lines and ignores unloaded OtherPRI.
+    x.vm.call(
+        x.fn_display_revive,
+        Some(movie),
+        vec![Value::Object(None), Value::Object(Some(lazy_pri)), Value::Bool(true)],
+    )
+    .unwrap();
+    assert_eq!(x.vm.log.len(), log_before);
+
+    // 2b. Status-effect kill inspects DamageTypeDef ONLY, ignoring an unloaded DamageCauser.
+    x.vm.call(
+        x.fn_inc_sw_stat,
+        Some(stats),
+        vec![
+            Value::Class(Some(x.cls_status_effect_src)),
+            Value::Object(Some(dt_shock)),
+            Value::Interface(Some(lazy_causer)),
+        ],
+    )
+    .unwrap();
+    assert!(x.vm.log.last().unwrap().contains("status_effect:shock"));
+
+    // 2c. Status-effect kill with unloaded DamageTypeDef DOES refuse NotRead write-free.
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(
+            x.fn_inc_sw_stat,
+            Some(stats),
+            vec![
+                Value::Class(Some(x.cls_status_effect_src)),
+                Value::Object(Some(lazy_def)),
+                Value::Interface(None),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+    assert_eq!(x.marks(), before);
+
+    // 2d. Non-status-effect weapon kill inspects DamageCauser ONLY, ignoring an unloaded DamageTypeDef.
+    x.vm.call(
+        x.fn_inc_sw_stat,
+        Some(stats),
+        vec![Value::Class(None), Value::Object(Some(lazy_def)), Value::Interface(Some(pistol))],
+    )
+    .unwrap();
+    assert!(x.vm.log.last().unwrap().contains("causer:pistol"));
+}
