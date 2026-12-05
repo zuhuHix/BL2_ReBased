@@ -455,6 +455,10 @@ impl Fx {
                 vec![("PropertyName", PropKind::Name)],
             ),
             (
+                "Engine.ReadOnlyObjectPropertyAttributeValueResolver",
+                vec![("PropertyName", PropKind::Name)],
+            ),
+            (
                 "GearboxFramework.ConstantAttributeValueResolver",
                 vec![("ConstantValue", PropKind::Float)],
             ),

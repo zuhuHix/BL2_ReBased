@@ -15,43 +15,46 @@
 //!   ("unsupported condition attribute"), so it is `NotYet { NotRead }` here too. The attribute is the resolver's
 //!   outer, checked as the Noun resolver checks it: an outer that is not an attribute definition listing this
 //!   resolver in its `ValueResolverChain` is `NotYet { NotRead }`.
-//! - `ParityMode::Off` (lane IMPL-TARGETABLE-RESOLVER, decision 2026-11-26-44; clean room: implemented from
-//!   docs/verification/NATIVE_TARGETABLE_RESOLVER.md section 5 alone, the executable not read; **UNVERIFIED in the
-//!   running game**). Get and get-base answer the same, in order, the first answer met:
+//! - `ParityMode::Off` (lane IMPL-TARGETABLE-RESOLVER, decision 2026-11-26-44, closed by lane IMPL-ATTR-RESOLVER-GAPS
+//!   from `NATIVE_ATTR_RESOLVER_GAPS.md` section 5; clean room; **UNVERIFIED in the running game**). Get and get-base
+//!   answer the same, in order, the first answer met:
 //!   0. a resolver the store has not loaded: [`RESOLVER_NOT_LOADED`] (the hub's ruling on review of #783: the get
 //!      does not load it);
-//!   1. `ValueToResolve` declared as a byte, else `BadData`; not 0 (`TARGETABLE_IsChampion`): **0.0**;
+//!   1. `ValueToResolve` declared as a scalar byte, else `BadData`; not 0 (`TARGETABLE_IsChampion`): **0.0**;
 //!   2. no context: **0.0**; a context the store has not loaded (a handle, or a stand-in without its slots):
 //!      [`CONTEXT_NOT_LOADED`];
 //!   3. the `ITargetable` cast by the context's class chain (the class table only): none of [`TARGETABLE_CLASSES`] on
 //!      it: **0.0**; a chain it cannot walk to its end cannot answer: an ancestry that ends, short of
 //!      `Core.Object`, at a class with no super class, a class with no layout, or more than 256 classes: `NotRead`;
-//!   4. `IsChampion` by the context's first native class: `Engine.Pawn`, `WillowGame.WillowPawn` and
-//!      `WillowGame.WillowPlayerPawn` **0.0**; `WillowGame.WillowAIPawn` its `BalanceDefinitionState.BalanceDefinition`
-//!      (None **0.0**; not loaded [`BALANCE_NOT_LOADED`]; first native class `WillowGame.AIPawnBalanceDefinition`: its
-//!      `Champion`, **1.0 or 0.0**; another class: [`DOES_SPAWN_CHAMPION`] naming it); any other class:
+//!   4. `IsChampion` by the context's first native class: every cooked `NEVER_CHAMPION` class (`Pawn`, `GamePawn`,
+//!      `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, `Vehicle`, `SVehicle`, `WillowVehicleBase`,
+//!      `WillowWeaponPawn`, `WillowInteractiveObject` and its 12 subclasses, `WillowProjectile` and
+//!      `WillowServerSideProjectile`) -> **0.0**; every cooked `BALANCE_CHAMPION` class (`WillowAIPawn`,
+//!      `WillowAICranePawn`, `DeployableTurretActor`, `WillowVehicle` and its 4 native subclasses) -> reads
+//!      `BalanceDefinitionState.BalanceDefinition` (`None` -> **0.0**; not loaded -> [`BALANCE_NOT_LOADED`]; first
+//!      native class `WillowGame.AIPawnBalanceDefinition` or `WillowGame.VehicleBalanceDefinition` -> its `Champion`
+//!      bool, **1.0 or 0.0**; `WillowGame.InteractiveObjectBalanceDefinition`, `Engine.BaseBalanceDefinition`, or any
+//!      of the 5 inventory/item/weapon/class-mod balance subclasses -> **0.0** per Hub ruling R2; any unknown synthetic
+//!      balance class -> [`DOES_SPAWN_CHAMPION`] naming it); any unknown synthetic native targetable class ->
 //!      [`IS_CHAMPION`] naming it.
 //!
 //!   It writes, loads and interns nothing. The first native class: a class with code in the store by its decoded
 //!   body's native bit (a body that did not decode counts as native, as `ow-world`'s `first_native` does), a class
 //!   without code by the class table's native mark.
 //!
-//! **Writes** (add, remove, set-base): `NotYet` in both modes (`NotPorted` in Reference, the C++ has no write;
-//! `NotRead` in Off).
+//! **Writes** (add, remove, set-base): `NotYet { NotPorted }` in Reference (the C++ has no write); `Ok(None)` in Off
+//! (all three native write virtuals point to the shared return-false stub, `NATIVE_ATTR_RESOLVER_GAPS.md` section 5.1).
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, ObjRef};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, EvalCx, Storage, ValueResolver, WorldParts};
-use crate::eval::{class_path, elements, ensure_loaded, object, property};
+use crate::eval::{class_path, elements, ensure_loaded, not_resident, object, property, scalar_field, scalar_struct_field};
 use crate::registry::AttributeSystem;
 
-/// The record that lists the native as not read.
-pub(crate) const RECORD: &str =
-    "NATIVE_ATTRIBUTES.md (Not read yet: TargetableAttributeValueResolver)";
 /// The C++ stand-in Reference mode follows.
 const CPP: &str = "src/progression.cpp operandValue (AttributeContext::champion, false)";
 /// The attribute name the C++ stand-in answers for (a path suffix there).
@@ -72,26 +75,70 @@ pub const DOES_SPAWN_CHAMPION: &str = "TargetableAttributeValueResolver: DoesSpa
 /// The classes with a native `ITargetable` table (the note's section 1).
 pub const TARGETABLE_CLASSES: [&str; 3] =
     ["Engine.Pawn", "WillowGame.WillowInteractiveObject", "WillowGame.WillowProjectile"];
-/// The first native classes whose `IsChampion` is false (`NATIVE_TARGETABLE_RESOLVER.md` section 3,
-/// `NATIVE_L3_DEATH_TAIL.md` section 3).
-const NEVER_CHAMPION: [&str; 4] = [
+/// Every cooked native `ITargetable` class whose `IsChampion` always returns `false`
+/// (`NATIVE_TARGETABLE_RESOLVER.md` section 3, `NATIVE_ATTR_RESOLVER_GAPS.md` section 5.2; UNVERIFIED in game).
+const NEVER_CHAMPION: [&str; 24] = [
     "Engine.Pawn",
+    "GameFramework.GamePawn",
     "GearboxFramework.GearboxPawn",
     "WillowGame.WillowPawn",
     "WillowGame.WillowPlayerPawn",
+    "Engine.Vehicle",
+    "Engine.SVehicle",
+    "WillowGame.WillowVehicleBase",
+    "WillowGame.WillowWeaponPawn",
+    "WillowGame.WillowInteractiveObject",
+    "WillowGame.WillowPropObject",
+    "WillowGame.WillowInteractiveSwitch",
+    "WillowGame.WillowElevatorButton",
+    "WillowGame.WillowVendingMachineBase",
+    "WillowGame.WillowVendingMachine",
+    "WillowGame.WillowVendingMachineBlackMarket",
+    "WillowGame.TravelStation",
+    "WillowGame.FastTravelStation",
+    "WillowGame.LevelTravelStation",
+    "WillowGame.ResurrectTravelStation",
+    "WillowGame.VehicleSpawnStationPlatform",
+    "WillowGame.VehicleSpawnStationTerminal",
+    "WillowGame.WillowProjectile",
+    "WillowGame.WillowServerSideProjectile",
+];
+/// Every cooked native `ITargetable` class whose `IsChampion` delegates to
+/// `BalanceDefinitionState.BalanceDefinition.DoesSpawnChampion()` (`NATIVE_ATTR_RESOLVER_GAPS.md` section 5.2;
+/// UNVERIFIED in game).
+const BALANCE_CHAMPION: [&str; 8] = [
+    "WillowGame.WillowAIPawn",
+    "WillowGame.WillowAICranePawn",
+    "WillowGame.DeployableTurretActor",
+    "WillowGame.WillowVehicle",
+    "WillowGame.WillowVehicle_WheeledVehicle",
+    "WillowGame.WillowVehicle_ChopperVehicle",
+    "WillowGame.WillowVehicle_FlyingVehicle",
+    "WillowGame.WillowVehicle_Tank",
+];
+/// Balance classes whose `DoesSpawnChampion()` returns their `Champion` bool (`NATIVE_ATTR_RESOLVER_GAPS.md`
+/// section 5.3; UNVERIFIED in game; `VehicleBalanceDefinition.Champion` is a fitted layout match).
+const CHAMPION_BALANCE_CLASSES: [&str; 2] = [
+    "WillowGame.AIPawnBalanceDefinition",
+    "WillowGame.VehicleBalanceDefinition",
+];
+/// Balance classes whose `DoesSpawnChampion()` returns `false` (`InteractiveObjectBalanceDefinition` shared false
+/// stub; `BaseBalanceDefinition` and the five inventory/item/weapon/class-mod balance subclasses per Hub ruling R2,
+/// `NATIVE_ATTR_RESOLVER_GAPS.md` section 5.3; UNVERIFIED in game).
+const FALSE_BALANCE_CLASSES: [&str; 7] = [
+    "WillowGame.InteractiveObjectBalanceDefinition",
+    "Engine.BaseBalanceDefinition",
+    "WillowGame.InventoryBalanceDefinition",
+    "WillowGame.ItemBalanceDefinition",
+    "WillowGame.WeaponBalanceDefinition",
+    "WillowGame.ClassModBalanceDefinition",
+    "WillowGame.MissionWeaponBalanceDefinition",
 ];
 
 pub(crate) struct Targetable;
 
 fn bad(reason: String) -> AttrError {
     AttrError::BadData { reason: reason.into() }
-}
-
-/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots.
-fn not_resident(space: &ObjectSpace, defs: Option<&ow_defs::DefStore>, o: ObjRef) -> Result<bool, AttrError> {
-    let x = space.heap.get(o)?;
-    let stand_in = x.slots.is_empty() && space.classes.get_layout(x.class).is_some_and(|l| l.slot_count() > 0);
-    Ok(stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
 }
 
 /// The path of the first native class on `class`'s chain, itself included (module documentation).
@@ -150,30 +197,8 @@ pub(super) fn targetable(space: &ObjectSpace, class: ClassId) -> Result<bool, At
     Ok(false)
 }
 
-/// Scalar `name` of `o` with its declared kind (`BadData` when undeclared or fixed-array).
-fn field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(Value, PropKind), AttrError> {
-    let class = space.heap.get(o)?.class;
-    let p = space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", class_path(space, o))))?;
-    let decl = space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
-    if decl.array_dim != 1 {
-        return Err(bad(format!("{name} is not a scalar property (array_dim == {})", decl.array_dim)));
-    }
-    Ok((space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
-}
-
-/// Scalar field `name` of the struct value `v`, by its layout (`None` when missing or fixed-array).
-fn struct_field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
-    let s = v.as_struct()?;
-    let id = space.names.find(name)?;
-    let (i, decl) = space.classes.struct_layout(s.ty)?.field(id)?;
-    if decl.array_dim != 1 {
-        return None;
-    }
-    s.fields.get(usize::try_from(i).ok()?)
-}
-
 /// `ITargetable.IsChampion()` in `ParityMode::Off` (`NATIVE_TARGETABLE_RESOLVER.md` section 3,
-/// `NATIVE_L3_DEATH_TAIL.md` section 3; UNVERIFIED in the running game). Pure read: writes, loads, and interns
+/// `NATIVE_ATTR_RESOLVER_GAPS.md` section 5; UNVERIFIED in the running game). Pure read: writes, loads, and interns
 /// nothing.
 pub fn is_champion_off(
     space: &ObjectSpace,
@@ -191,15 +216,15 @@ pub fn is_champion_off(
     if NEVER_CHAMPION.iter().any(|n| n.eq_ignore_ascii_case(&native)) {
         return Ok(false);
     }
-    if !native.eq_ignore_ascii_case("WillowGame.WillowAIPawn") {
+    if !BALANCE_CHAMPION.iter().any(|n| n.eq_ignore_ascii_case(&native)) {
         return Err(NotYet::not_read(format!("{IS_CHAMPION} {native}"), RECORD_OFF).into());
     }
-    let state = match field(space, context, "BalanceDefinitionState")? {
+    let state = match scalar_field(space, context, "BalanceDefinitionState")? {
         (v, PropKind::Struct(_)) => v,
         _ => return Err(bad("BalanceDefinitionState is not declared as a struct".into())),
     };
-    let balance = match struct_field(space, &state, "BalanceDefinition") {
-        Some(Value::Object(b)) => *b,
+    let balance = match scalar_struct_field(space, state, "BalanceDefinition") {
+        Ok((Value::Object(b), PropKind::Object { .. })) => *b,
         _ => return Err(bad("BalanceDefinitionState declares no object BalanceDefinition".into())),
     };
     let Some(balance) = balance else { return Ok(false) };
@@ -208,13 +233,16 @@ pub fn is_champion_off(
     }
     let balance_class = space.heap.get(balance)?.class;
     let balance_native = first_native(space, defs, balance_class).unwrap_or_else(|| class_path(space, balance));
-    if !balance_native.eq_ignore_ascii_case("WillowGame.AIPawnBalanceDefinition") {
-        return Err(NotYet::not_read(format!("{DOES_SPAWN_CHAMPION} {balance_native}"), RECORD_OFF).into());
+    if CHAMPION_BALANCE_CLASSES.iter().any(|n| n.eq_ignore_ascii_case(&balance_native)) {
+        return match scalar_field(space, balance, "Champion")? {
+            (Value::Bool(b), PropKind::Bool) => Ok(*b),
+            _ => Err(bad("Champion is not declared as a bool".into())),
+        };
     }
-    match field(space, balance, "Champion")? {
-        (Value::Bool(b), PropKind::Bool) => Ok(b),
-        _ => Err(bad("Champion is not declared as a bool".into())),
+    if FALSE_BALANCE_CLASSES.iter().any(|n| n.eq_ignore_ascii_case(&balance_native)) {
+        return Ok(false);
     }
+    Err(NotYet::not_read(format!("{DOES_SPAWN_CHAMPION} {balance_native}"), RECORD_OFF).into())
 }
 
 /// The Off get (module documentation). Reads only.
@@ -225,7 +253,7 @@ pub(super) fn read_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<Ob
     if not_resident(space, defs, resolver)? {
         return Err(NotYet::not_read(RESOLVER_NOT_LOADED, RECORD_OFF).into());
     }
-    match field(space, resolver, "ValueToResolve")? {
+    match scalar_field(space, resolver, "ValueToResolve")? {
         (Value::Byte(0), PropKind::Byte { .. }) => {}
         (Value::Byte(_), PropKind::Byte { .. }) => return Ok(0.0),
         _ => return Err(bad("ValueToResolve is not declared as a byte".into())),
@@ -237,14 +265,6 @@ pub(super) fn read_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<Ob
 /// The world's parity mode: its store's. A world without a store runs the Rust rules (`Off`).
 fn mode(cx: &mut EvalCx<'_>) -> ParityMode {
     cx.world.parts().defs.map_or(ParityMode::Off, |d| d.mode())
-}
-
-fn unread(what: &str) -> AttrError {
-    NotYet::not_read(
-        format!("TargetableAttributeValueResolver {what}: its native is not read"),
-        RECORD,
-    )
-    .into()
 }
 
 /// The attribute this resolver serves: its outer, which must be an attribute definition whose `ValueResolverChain`
@@ -334,7 +354,7 @@ impl ValueResolver for Targetable {
                 CPP,
             )
             .into()),
-            _ => Err(unread("add, remove or set-base")),
+            _ => Ok(None),
         }
     }
 }

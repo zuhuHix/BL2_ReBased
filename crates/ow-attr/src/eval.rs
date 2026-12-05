@@ -55,7 +55,8 @@ use ow_core::NotYet;
 use ow_core::num::{RoundingMode, round_mode};
 use ow_core::rand::CrtStream;
 use ow_object::heap::{ObjectSpace, Origin};
-use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, AttrValue, EvalCx, ExprMode, InitData, WorldParts};
@@ -742,14 +743,154 @@ fn resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrErro
     Ok(())
 }
 
-/// Property `name` of the resident `obj`, read without a load (`BadData` when its class has none).
+/// Scalar property `name` (`array_dim == 1`) of the resident `obj`, read without a load (`BadData` when its class has
+/// none or declares a static array).
 pub(crate) fn resident_field(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
     let space = cx.world.parts().space;
     let class = space.heap.get(obj)?.class;
-    match space.prop(class, name) {
-        Some(p) => Ok(space.read(obj, PropAddr::scalar(p))?.clone()),
-        None => Err(AttrError::BadData { reason: format!("{} has no property {name}", class_path(space, obj)).into() }),
+    let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
+        reason: format!("{} has no property {name}", class_path(space, obj)).into(),
+    })?;
+    let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
+        reason: format!("{name} has no declaration").into(),
+    })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!("{name} is not a scalar property (array_dim == {})", decl.array_dim).into(),
+        });
     }
+    Ok(space.read(obj, PropAddr::scalar(p))?.clone())
+}
+
+/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots. Pure read:
+/// writes, loads, and interns nothing.
+pub(crate) fn not_resident(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+) -> Result<bool, AttrError> {
+    let x = space.heap.get(o)?;
+    let stand_in = space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    Ok(stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
+}
+
+/// Scalar property `name` of resident `o` with its declared [`PropKind`] (`BadData` when undeclared, missing a
+/// declaration, or `array_dim != 1`). Pure read: loads and interns nothing.
+pub(crate) fn scalar_field<'s>(
+    space: &'s ObjectSpace,
+    o: ObjRef,
+    name: &str,
+) -> Result<(&'s Value, &'s PropKind), AttrError> {
+    let class = space.heap.get(o)?.class;
+    let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
+        reason: format!("{} declares no {name}", class_path(space, o)).into(),
+    })?;
+    let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
+        reason: format!("{name} has no declaration").into(),
+    })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!("{name} is not a scalar property (array_dim == {})", decl.array_dim).into(),
+        });
+    }
+    Ok((space.read(o, PropAddr::scalar(p))?, &decl.kind))
+}
+
+/// Scalar field `name` of struct value `v` with its declared [`PropKind`] (`BadData` when `v` is not a struct, the
+/// field is missing, or `array_dim != 1`). Pure read: loads and interns nothing.
+pub(crate) fn scalar_struct_field<'s>(
+    space: &'s ObjectSpace,
+    v: &'s Value,
+    name: &str,
+) -> Result<(&'s Value, &'s PropKind), AttrError> {
+    let s = v.as_struct().ok_or_else(|| AttrError::BadData {
+        reason: format!("expected a struct with field {name}, found {}", v.kind_name()).into(),
+    })?;
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {:?} has no layout", s.ty).into(),
+        })?;
+    let (index, decl) = space
+        .names
+        .find(name)
+        .and_then(|id| layout.field(id))
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {} has no field {name}", layout.path().as_str()).into(),
+        })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!(
+                "struct {} field {name} is not a scalar field (array_dim == {})",
+                layout.path().as_str(),
+                decl.array_dim
+            )
+            .into(),
+        });
+    }
+    let val = usize::try_from(index)
+        .ok()
+        .and_then(|i| s.fields.get(i))
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {} value lacks field {name}", layout.path().as_str()).into(),
+        })?;
+    Ok((val, &decl.kind))
+}
+
+/// Walks `class`'s superclass chain (capped at 256 classes) looking for any path in `targets` (ASCII case-insensitive).
+/// Returns `Ok(true)` on the first match. If no match is found, returns `Ok(false)` only when the chain cleanly reaches
+/// `Core.Object` without hitting an engine-native stand-in (`ClassTable::is_native`), an unknown super class, a missing
+/// layout, or the 256-class cap; otherwise returns `NotYet { NotRead }` naming `who` and `record`.
+pub(crate) fn is_a_complete(
+    space: &ObjectSpace,
+    class: ClassId,
+    targets: &[&str],
+    who: &str,
+    record: &'static str,
+) -> Result<bool, AttrError> {
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry longer than 256 classes"),
+                record,
+            )
+            .into());
+        }
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry hit a class with no layout ({c:?})"),
+                record,
+            )
+            .into());
+        };
+        let path = layout.path().as_str();
+        if targets.iter().any(|t| t.eq_ignore_ascii_case(path)) {
+            return Ok(true);
+        }
+        if space.classes.is_native(c) {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry runs through the engine-native stand-in {path}"),
+                record,
+            )
+            .into());
+        }
+        if layout.super_class().is_none() && !path.eq_ignore_ascii_case("Core.Object") {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry stops at {path}, whose super class is not known"),
+                record,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
 /// The mark of a refusal after committed writes (the hub's ruling, the same text the script-native wrappers use).
@@ -1485,5 +1626,29 @@ mod load_free_tests {
         });
         assert!(outer.is_err());
         assert_eq!(load_free_unit(), None, "closed after an error");
+    }
+
+    #[test]
+    fn resident_field_rejects_static_array_property_write_free() {
+        use crate::api::{AttrError, EvalCx};
+        use ow_object::heap::Origin;
+        use ow_object::layout::{PropKind, PropertyDecl};
+
+        let (mut w, c) = crate::effects::fixture::world();
+        let mut decl = PropertyDecl::new(w.space.names.intern("ValueResolverChain"), PropKind::Int);
+        decl.array_dim = 2;
+        let bad_cls = w
+            .space
+            .classes
+            .define("Test.StaticResidentField", Some(c.object), vec![decl])
+            .unwrap();
+        let obj = w.space.alloc(bad_cls, "BadDef", None, Origin::Runtime).unwrap();
+        let before = w.space.heap.committed_writes();
+        let err = super::resident_field(&mut EvalCx::new(&mut w), obj, "ValueResolverChain").unwrap_err();
+        match err {
+            AttrError::BadData { reason } => assert!(reason.contains("array_dim"), "{reason}"),
+            other => panic!("expected AttrError::BadData, got {other:?}"),
+        }
+        assert_eq!(w.space.heap.committed_writes(), before, "static-array refusal must be write-free");
     }
 }
