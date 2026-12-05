@@ -828,3 +828,33 @@ fn reference_leaves_ai_init_and_process_replicated_unbound() {
         x.t.vm.log
     );
 }
+
+/// Hardening: a slotless non-`BodyHitRegionDefinition` in `InstanceDataState.Data` is skipped cleanly (class check
+/// precedes residency) rather than refused with `NOT_LOADED`.
+#[test]
+fn slotless_non_body_hit_region_in_instance_data_is_skipped() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = pawns(ParityMode::Off, true, true);
+    let non_body_cls = x
+        .t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NonBodyHitRegion",
+            Some(x.t.bare),
+            vec![PropertyDecl::new(x.t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let non_body = x.t.vm.space.alloc(non_body_cls, "OtherRegion", None, Origin::Runtime).unwrap();
+    x.t.vm.space.heap.get_mut(non_body).unwrap().slots.clear();
+
+    let body = x.obj(x.body, "EmptyBody");
+    let p = x.pawn(Some(body));
+    x.set_instances(p, &[Some(non_body)]);
+
+    x.run(p).unwrap();
+    assert!(x.providers(p).is_empty());
+}

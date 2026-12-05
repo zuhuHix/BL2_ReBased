@@ -308,7 +308,6 @@ fn listed_body(vm: &Vm, body: ObjRef, instance: &Value) -> Result<Vec<Option<Obj
             other => return Err(bad(format!("HitRegionDefinition holds {}, not an object", other.kind_name()))),
         };
         let Some(region) = region else { continue };
-        resident(vm, region, NOT_LOADED)?;
         if is_named(vm, vm.space.heap.get(region)?.class, BODY_HIT_REGION) {
             list.push(definition_of(vm, region)?);
         }

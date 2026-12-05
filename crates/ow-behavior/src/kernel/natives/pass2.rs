@@ -478,7 +478,7 @@ pub(super) fn world_is_client(vm: &Vm, consumer: ObjRef, who: &str) -> Result<bo
 /// `None` tracker when `WorldInfo`, `GRI`, or `MissionTracker` is missing.
 fn tracker(vm: &Vm, consumer: ObjRef) -> Result<(bool, Option<ObjRef>), VmError> {
     let Some(world) = resolve_world_info(vm, consumer)? else {
-        // Native `GWorld->GetWorldInfo() == nullptr`: no client WorldInfo and no tracker -> Link only (#870 §2.6).
+        // No WorldInfo in the host: treat as non-client with no tracker -> Link only (#870 §2.6).
         return Ok((false, None));
     };
     if !resident(vm, world)? {
@@ -490,11 +490,11 @@ fn tracker(vm: &Vm, consumer: ObjRef) -> Result<(bool, Option<ObjRef>), VmError>
     let Some(gri) = object(vm, world, "GRI")? else {
         return Ok((false, None));
     };
-    if !resident(vm, gri)? {
-        return Err(not_read_870(naming(vm, WORLD_NOT_LOADED, gri)));
-    }
     if !is_named(vm, gri, GRI_CLASS)? {
         return Ok((false, None));
+    }
+    if !resident(vm, gri)? {
+        return Err(not_read_870(naming(vm, WORLD_NOT_LOADED, gri)));
     }
     Ok((false, object(vm, gri, "MissionTracker")?))
 }
@@ -524,15 +524,15 @@ fn implements_mission_objective(vm: &Vm, consumer: ObjRef) -> Result<bool, VmErr
 /// Validates a consumer's `IMissionObjective.GetObjectiveBit()` in write-free preflight and returns its `ObjectiveBit`
 /// when available read-only (stock `WillowInteractiveObject` / `WillowUsableItem`).
 fn preflight_objective_bit(vm: &Vm, consumer: ObjRef) -> Result<Option<i32>, VmError> {
+    if !implements_mission_objective(vm, consumer)? {
+        return Ok(None);
+    }
     if !resident(vm, consumer)? {
         return Err(not_read_870(naming(
             vm,
             "pass 2 per-instance objective: consumer is not loaded",
             consumer,
         )));
-    }
-    if !implements_mission_objective(vm, consumer)? {
-        return Ok(None);
     }
     let (class, state) = {
         let x = vm.space.heap.get(consumer)?;
@@ -576,15 +576,15 @@ fn preflight_objective_bit(vm: &Vm, consumer: ObjRef) -> Result<Option<i32>, VmE
 /// `GetObjectiveBit()` when declared on `consumer`, else reads scalar `Int` `ObjectiveBit`. Returns `Ok(None)` if
 /// `consumer` does not implement `IMissionObjective`.
 fn eval_objective_bit(vm: &mut Vm, consumer: ObjRef) -> Result<Option<i32>, VmError> {
+    if !implements_mission_objective(vm, consumer)? {
+        return Ok(None);
+    }
     if !resident(vm, consumer)? {
         return Err(not_read_870(naming(
             vm,
             "pass 2 per-instance objective: consumer is not loaded",
             consumer,
         )));
-    }
-    if !implements_mission_objective(vm, consumer)? {
-        return Ok(None);
     }
     let (class, state) = {
         let x = vm.space.heap.get(consumer)?;
@@ -980,8 +980,11 @@ pub(super) fn check_waypoint_tree(
     would_trigger: bool,
     depth: usize,
 ) -> Result<(), VmError> {
-    if !would_trigger || depth > MAX_CONDITION_DEPTH {
+    if !would_trigger {
         return Ok(());
+    }
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(script("cyclic CustomEnableCondition hierarchy".to_string()));
     }
     if !resident(vm, condition)? {
         return Err(not_read(naming(vm, CONDITION_NOT_LOADED, condition)));
@@ -1485,6 +1488,7 @@ fn react(
     condition: ObjRef,
     per_instance_ctx: Option<(ObjRef, ObjRef, ObjRef)>,
     standard_v: bool,
+    mutated: Option<&mut bool>,
 ) -> Result<(), VmError> {
     let records = {
         let k = kernel(vm)?;
@@ -1494,6 +1498,7 @@ fn react(
             .cloned()
             .unwrap_or_default()
     };
+    let mut mutated = mutated;
     for r in records {
         let found = {
             let k = kernel(vm)?;
@@ -1518,6 +1523,9 @@ fn react(
             standard_v
         };
         set_sequence_enabled_checked(vm, r.pid, slot, r.seq, desired)?;
+        if let Some(flag) = mutated.as_deref_mut() {
+            *flag = true;
+        }
     }
     Ok(())
 }
@@ -1569,7 +1577,7 @@ pub(super) fn commit(
             } else {
                 None
             };
-            react(vm, leaf.condition, pi_ctx, *verdict)?;
+            react(vm, leaf.condition, pi_ctx, *verdict, None)?;
             if *store
                 && let Some(cell) = vm.service::<MissionConditions>()
             {
@@ -1661,17 +1669,14 @@ fn reevaluate_conditions_inner(vm: &mut Vm, mission: &str, mutated: &mut bool) -
                 };
                 let desired =
                     per_instance_verdict_with_bit(vm, condition, tracker_obj, mission_obj, objective_obj, bit)?;
-                *mutated = true;
                 set_sequence_enabled_checked(vm, r.pid, slot, r.seq, desired)?;
+                *mutated = true;
             }
         } else {
             let v = standard_verdict(vm, condition)?;
             let existing = linked_states(vm, condition)?;
             check_waypoint_for_condition(vm, condition, existing.iter().any(|(_, s)| *s != v))?;
-            if !existing.is_empty() {
-                *mutated = true;
-            }
-            react(vm, condition, None, v)?;
+            react(vm, condition, None, v, Some(mutated))?;
         }
     }
     Ok(())

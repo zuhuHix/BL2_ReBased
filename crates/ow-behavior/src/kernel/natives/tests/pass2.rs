@@ -1494,3 +1494,85 @@ fn preflight_objective_bit_checks_get_objective_bit_before_objective_bit_write_f
     }
     assert!(x.t.vm.native_shadows().is_empty(), "zero native shadows");
 }
+
+/// Hardening:
+/// 1. Slotless plain (non-`WillowGameReplicationInfo`) `GRI` returns link-only without refusing `WORLD_NOT_LOADED`.
+/// 2. `check_waypoint_tree` rejects cyclic `MultipleConditions` hierarchies with `VmError::Script`.
+/// 3. `reevaluate_conditions` refusing write-free on the first per-instance record (waypoint `LayerAbsent`) does NOT
+///    stamp `after_partial_writes`.
+#[test]
+fn class_precedes_residency_cyclic_waypoint_rejected_and_first_record_waypoint_is_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    // 1. Slotless plain GRI (not WillowGameReplicationInfo) -> link-only, not WORLD_NOT_LOADED.
+    let mut x = p2(true);
+    let world = x.t.object(x.world, "PlainGriWorld");
+    x.set(world, "NetMode", Value::Byte(0));
+    let plain_gri_cls = x
+        .t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.PlainGriWithSlot",
+            Some(x.t.bare),
+            vec![PropertyDecl::new(x.t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let plain_gri = x.t.vm.space.alloc(plain_gri_cls, "PlainGri", None, Origin::Runtime).unwrap();
+    x.t.vm.space.heap.get_mut(plain_gri).unwrap().slots.clear();
+    x.set(world, "GRI", Value::Object(Some(plain_gri)));
+    let c_obj = x.t.object(x.consumer, "PlainGriConsumer");
+    x.set(c_obj, "WorldInfo", Value::Object(Some(world)));
+    let h = x.t.call(REGISTER_CONSUMER, None, vec![Value::Object(Some(c_obj))]).unwrap();
+    let m = x.mission();
+    let cond = x.condition(Some(m));
+    let d = x.definition(ON.0, ON.1, cond);
+    x.register(&h, d).unwrap();
+    assert_eq!(x.links(cond).len(), 1);
+    assert!(x.stored(m).is_empty());
+
+    // 2. Cyclic MultipleConditions rejected by check_waypoint_tree.
+    let cyc = x.t.object(x.multi_condition, "CycMulti");
+    x.set(cyc, "Operator", Value::Byte(0));
+    x.set(cyc, "EnableConditions", Value::array(vec![Value::Object(Some(cyc))]));
+    match super::super::pass2::check_waypoint_tree(&x.t.vm, cyc, true, 0) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("cyclic"), "{message}"),
+        other => panic!("expected cyclic Script error from check_waypoint_tree, got {other:?}"),
+    }
+
+    // 3. First per-instance record refusing waypoint LayerAbsent during reevaluate_conditions is NOT marked partial.
+    let mut y = p2(true);
+    let (world, tracker) = y.world("NM_Standalone", Tracker::Role(true));
+    let tracker = tracker.unwrap();
+    let (_, h1) = y.interactive(world, "Pickup_Wp", 1);
+    let m = y.t.object(y.mission, "WpMission");
+    let obj = y.t.object(y.objective, "WpObj");
+    y.set(obj, "bRememberItemsWithinObjective", Value::Bool(true));
+    y.set(m, "ObjectiveDefs", Value::array(vec![Value::Object(Some(obj))]));
+    y.set_mission_list_entry(tracker, m, 1, &[0]);
+    let cond = y.condition(Some(m));
+    y.set(cond, "bIsObjectiveSpecific", Value::Bool(true));
+    y.set(cond, "LinkedObjective", Value::Object(Some(obj)));
+    y.set(cond, "bCreateWaypoint", Value::Bool(true));
+    y.set(
+        cond,
+        "ObjectiveStatesToLinkTo",
+        Value::structure(y.objective_states, vec![Value::Bool(true), Value::Bool(false), Value::Bool(false)]),
+    );
+    y.verdict(cond, false);
+    let d = y.definition(OFF.0, OFF.1, cond);
+    y.register(&h1, d).unwrap();
+    // Now set bit 1 -> per-instance verdict flips false -> true and triggers waypoint LayerAbsent on first record!
+    y.set_mission_list_entry(tracker, m, 1, &[1]);
+    let before = y.t.marks();
+    let mp = super::super::pass2::mission_key(&y.t.vm, m).unwrap();
+    let err = reevaluate_conditions(&mut y.t.vm, &mp).unwrap_err();
+    let VmError::NotYet(ny) = err else {
+        panic!("expected LayerAbsent waypoint refusal, got {err:?}");
+    };
+    assert!(matches!(ny.missing, Missing::LayerAbsent(_)), "expected LayerAbsent, got {ny:?}");
+    assert!(!ny.what.contains("stopped after partial writes"), "write-free refusal must not be stamped partial: {ny:?}");
+    assert_eq!(y.t.marks(), before);
+}

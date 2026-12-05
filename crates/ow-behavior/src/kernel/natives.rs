@@ -1415,7 +1415,9 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
                             .position(|b| b.binding_id == self.binding_id && b.provider.is_none())
                             .map(|pos| {
                                 process.providers.remove(pos);
-                                process.next_rep_bit = self.saved_next_rep_bit;
+                                if pos == process.providers.len() {
+                                    process.next_rep_bit = self.saved_next_rep_bit;
+                                }
                             })
                     })
                     .is_some();
@@ -1435,8 +1437,8 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
     };
     let result = p.register_consumer(vm).map_err(to_vm);
     if result.is_ok() {
-        guard.armed = false;
-        // Drain any re-entrant sequence enable/disable updates queued during pass 1.
+        // Drain any re-entrant sequence enable/disable updates queued during pass 1 while `guard` remains armed so an
+        // error during draining removes the `provider: None` placeholder instead of leaking it.
         loop {
             let pending = {
                 let mut held = borrow(&k)?;
@@ -1464,6 +1466,7 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
             entry.seq_enabled = enabled_snapshot;
             entry.provider = Some(p);
         }
+        guard.armed = false;
     } else {
         // Dropping `guard` removes the placeholder and releases `provider_index` ONLY if `pid` still owns it.
         drop(guard);
