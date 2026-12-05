@@ -300,7 +300,7 @@ assertions expecting `NotRead` should be updated to match the new contracts:
 
 - `crates/ow-vm/src/interp/tests.rs` (around lines 1782, 2386–2398, 2445, 2747, 2757): `GotoLabel` in a non-state
   function and `through_native` stand-in class assertions.
-- `crates/ow-vm/src/interp/new_tests.rs` (around lines 341–358, 489–557, 600–602): `NEW_TEMPLATE_NOT_LOADED`,
+- `crates/ow-vm/src/interp/tests/new_tests.rs` (around lines 341–358, 489–557, 600–602): `NEW_TEMPLATE_NOT_LOADED`,
   `NEW_DEFAULT_NOT_BUILT`, `NEW_TEMPLATE_OTHER_CLASS`, `NEW_INSTANCING`, `NEW_CONFIG`, `NEW_CLASSIFY_NOT_LOADED`, and
   `NEW_COMPONENT_INSTANCING`.
 
