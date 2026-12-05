@@ -11,7 +11,9 @@ use ow_attr::AttributeSystem;
 use ow_core::Missing;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
-use ow_object::heap::ObjectSpace;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::PropAddr;
+use ow_package::testkit::ints;
 use ow_package::testkit::reflect::{toy_array_of, toy_struct};
 use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
 use ow_vm::api::StubPolicy;
@@ -22,7 +24,7 @@ const NATIVE: u32 = 0x400 | 0x20000;
 const STATIC_NATIVE: u32 = 0x2000 | NATIVE;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-const IMPORTS: [&str; 9] = [
+const IMPORTS: [&str; 11] = [
     "Class",
     "Function",
     "ScriptStruct",
@@ -32,6 +34,8 @@ const IMPORTS: [&str; 9] = [
     "StructProperty",
     "ArrayProperty",
     "BoolProperty",
+    "StrProperty",
+    "NameProperty",
 ];
 
 fn native(t: &mut ScriptToy, owner: i32, name: &str, flags: u32, params: &[Param], result: Option<(&str, i32)>) {
@@ -52,7 +56,42 @@ fn gearbox() -> Vec<u8> {
     let object = t.p.add_import("Core", "Class", engine, "Object");
     let definition = t.class("GearboxGlobalsDefinition", object);
     let master = t.class("PopulationMaster", object);
-    native(&mut t, master, "RemoveSpawnedActor", NATIVE, &[Param { type_ref: object, ..Param::new("Object", "Actor") }], None);
+    let nb_path = toy_struct(&mut t, master, "NameBasedObjectPath", None);
+    t.prop("Name", nb_path, "PathComponentNames", 0, 0);
+    let rem_actor = toy_struct(&mut t, master, "RemovedPopulationActor", None);
+    t.prop("Bool", rem_actor, "bReuseActor", 0, 0);
+    t.prop("Int", rem_actor, "CreationFlags", 0, 0);
+    t.prop("Struct", rem_actor, "FactoryPath", 0, nb_path);
+    let sa = toy_struct(&mut t, master, "SpawnedPopulationActor", None);
+    t.prop("Object", sa, "SpawnedActor", 0, object);
+    t.prop("Bool", sa, "bIsDead", 0, 0);
+    t.prop("Bool", sa, "bShouldRemove", 0, 0);
+    t.prop("Int", sa, "SpawnCost", 0, 0);
+    t.prop("Int", sa, "CreationFlags", 0, 0);
+    t.prop("Bool", sa, "Reuse", 0, 0);
+    t.prop("Object", sa, "SpawnFactory", 0, object);
+    let tracker = toy_struct(&mut t, master, "PopulationOpportunityTracker", None);
+    toy_array_of(&mut t, tracker, "SpawnedActors", "Struct", sa);
+    t.prop("Object", tracker, "LoadedOpportunity", 0, object);
+    t.prop("Name", tracker, "OpportunityOutermostName", 0, 0);
+    toy_array_of(&mut t, tracker, "ActorsRemovedWhileUnloaded", "Struct", rem_actor);
+    t.prop("Int", master, "ActiveActorCost", 0, 0);
+    toy_array_of(&mut t, master, "OpportunityList", "Struct", tracker);
+    native(
+        &mut t,
+        master,
+        "RemoveSpawnedActor",
+        NATIVE,
+        &[
+            Param { type_ref: object, ..Param::new("Object", "TheActor") },
+            Param { flags: 0x10, ..Param::new("Bool", "bKeepBody") },
+            Param { flags: 0x10, ..Param::new("Bool", "bActorDied") },
+        ],
+        None,
+    );
+    let opp = t.class("PopulationOpportunity", object);
+    t.prop("Object", opp, "Aspect", 0, object);
+    toy_array_of(&mut t, opp, "Aspects", "Object", object);
     let globals = t.class("GearboxGlobals", object);
     t.prop("Object", globals, "TheGlobalsDefinition", 0, definition);
     t.prop("Object", globals, "ThePopulationMaster", 0, master);
@@ -68,19 +107,47 @@ fn willow_game() -> Vec<u8> {
     let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
     let gearbox_globals = t.p.add_import("Core", "Class", gbx, "GearboxGlobals");
     let gearbox_definition = t.p.add_import("Core", "Class", gbx, "GearboxGlobalsDefinition");
+    let pop_master = t.p.add_import("Core", "Class", gbx, "PopulationMaster");
     let pickup = t.class("WillowPickup", object);
     let globals = t.class("WillowGlobals", gearbox_globals);
     toy_array_of(&mut t, globals, "PickupList", "Object", pickup);
+    t.prop("Str", globals, "DefaultGlobalsDefinitionName", 0, 0);
     native(&mut t, globals, "GetWillowGlobals", STATIC_NATIVE, &[], Some(("Object", globals)));
     native(&mut t, globals, "AddPickup", NATIVE, &[Param { type_ref: pickup, ..Param::new("Object", "Pickup") }], None);
     native(&mut t, globals, "GetGlobalsDefinition", NATIVE, &[], Some(("Object", object)));
+    let ch_def = t.class("ChallengeDefinition", object);
+    t.prop("Byte", ch_def, "ChallengeType", 0, 0);
+    t.prop("Object", ch_def, "DlcExpansion", 0, object);
+    t.prop("Byte", ch_def, "LevelChallengeObjectGroupIdx", 0, 0);
+    t.prop("Int", ch_def, "LevelChallengeOneOffIdx", 0, 0);
+    let ch_list = t.class("PlayerChallengeListDefinition", object);
+    toy_array_of(&mut t, ch_list, "PlayerChallenges", "Object", ch_def);
     let gd = t.class("GlobalsDefinition", gearbox_definition);
     let band = toy_struct(&mut t, gd, "RarityLevelColor", None);
     t.prop("Int", band, "MinLevel", 0, 0);
     t.prop("Int", band, "MaxLevel", 0, 0);
     t.prop("Byte", band, "DropLifeSpanType", 0, 0);
     toy_array_of(&mut t, gd, "RarityLevelColors", "Struct", band);
+    t.prop("Object", gd, "ChallengeList", 0, ch_list);
     native(&mut t, gd, "GetDropLifeSpanType", NATIVE, &[Param::new("Int", "RarityLevel")], Some(("Byte", 0)));
+    // Synthetic GlobalsDefinition export for testing GetGlobalsDefinition first-load via DefStore::find.
+    let mut gd_body = ints(&[0]);
+    gd_body.extend_from_slice(&t.none);
+    t.p.add_export(gd, "ToyFirstLoadGD", gd_body);
+    // WillowPopulationMaster subclass with RemoveSpawnedActor native declaration.
+    let wpm = t.class("WillowPopulationMaster", pop_master);
+    native(
+        &mut t,
+        wpm,
+        "RemoveSpawnedActor",
+        NATIVE,
+        &[
+            Param { type_ref: object, ..Param::new("Object", "TheActor") },
+            Param { flags: 0x10, ..Param::new("Bool", "bKeepBody") },
+            Param { flags: 0x10, ..Param::new("Bool", "bActorDied") },
+        ],
+        None,
+    );
     let bad = t.class("ToyBadGlobals", object);
     toy_array_of(&mut t, bad, "PickupList", "Int", 0);
     // The right shapes with the wrong reference types: elements of Object, a definition field of Object.
@@ -242,18 +309,33 @@ fn the_declared_schemas_are_checked() {
     assert!(matches!(rarity_bands(&x.vm, bad, "test"), Err(VmError::Script { message, .. }) if message.contains("RarityLevelColors")));
 }
 
-/// `GetGlobalsDefinition` answers `TheGlobalsDefinition` when it holds a `GlobalsDefinition`; otherwise the named
-/// `NotYet { NotRead }` (the first load is not run).
+/// `GetGlobalsDefinition` returns `TheGlobalsDefinition` with zero writes when it already holds a `GlobalsDefinition`;
+/// otherwise executes the first-load path (§2.2): empty `DefaultGlobalsDefinitionName` clears `TheGlobalsDefinition` to
+/// `None` and returns `None`, unloadable package refuses `NotPorted`, and a loadable `GlobalsDefinition` export is
+/// stored and numbered.
 #[test]
-fn the_globals_definition_is_a_read_or_not_yet() {
+fn the_globals_definition_is_a_read_or_first_load() {
     let mut x = fx(ParityMode::Off);
     let g = Some(x.globals);
-    assert_eq!(missing(x.call(GET_GLOBALS_DEFINITION, g, vec![])), Missing::NotRead);
+    // Empty DefaultGlobalsDefinitionName: first-load clears None and returns None.
+    assert_eq!(x.call(GET_GLOBALS_DEFINITION, g, vec![]).unwrap(), Value::Object(None));
+    // Non-GlobalsDefinition is overwritten by first-load (empty name -> None).
     let other = make(&mut x.vm, "GearboxFramework.GearboxGlobalsDefinition");
     x.set(x.globals, "TheGlobalsDefinition", Value::Object(Some(other)));
-    assert_eq!(missing(x.call(GET_GLOBALS_DEFINITION, g, vec![])), Missing::NotRead, "not a GlobalsDefinition");
+    assert_eq!(x.call(GET_GLOBALS_DEFINITION, g, vec![]).unwrap(), Value::Object(None));
+    assert_eq!(
+        required(&x.vm, x.globals, "TheGlobalsDefinition", "test").unwrap(),
+        Value::Object(None),
+        "non-GlobalsDefinition overwritten"
+    );
+    // Missing package refuses with NotPorted.
+    x.set(x.globals, "DefaultGlobalsDefinitionName", Value::Str("NoSuchPkg.MissingGD".into()));
+    assert_eq!(missing(x.call(GET_GLOBALS_DEFINITION, g, vec![])), Missing::NotPorted);
+    // Already holding a GlobalsDefinition returns it with zero writes.
     x.set(x.globals, "TheGlobalsDefinition", Value::Object(Some(x.gd)));
+    let before = x.vm.space.heap.committed_writes();
     assert_eq!(x.call(GET_GLOBALS_DEFINITION, g, vec![]).unwrap(), Value::Object(Some(x.gd)));
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "already loaded is zero-write");
 }
 
 /// `GetDropLifeSpanType`: the first band holding the level, both ends included; 3 outside every band and with none.
@@ -268,7 +350,8 @@ fn the_drop_life_span_type_is_the_first_band_holding_the_level() {
     }
 }
 
-/// `GetPopulationMaster` answers the field as it is, None included.
+/// `GetPopulationMaster` answers the field as it is, None included; `RemoveSpawnedActor` on an untracked actor is an
+/// exact write-free no-op (§2.3).
 #[test]
 fn the_population_master_is_the_field_as_it_is() {
     let mut x = fx(ParityMode::Off);
@@ -277,10 +360,9 @@ fn the_population_master_is_the_field_as_it_is() {
     let master = make(&mut x.vm, "GearboxFramework.PopulationMaster");
     x.set(x.globals, "ThePopulationMaster", Value::Object(Some(master)));
     let f = x.vm.find_function(REMOVE_SPAWNED_ACTOR[0]).unwrap();
-    match x.vm.call(f, Some(master), vec![Value::Object(None)]).unwrap_err() {
-        VmError::NotYet(n) => assert!(n.missing == Missing::NotRead && n.what.contains("RemoveSpawnedActor"), "{n}"),
-        e => panic!("{e}"),
-    }
+    let before = x.vm.space.heap.committed_writes();
+    assert_eq!(x.vm.call(f, Some(master), vec![Value::Object(None)]).unwrap().ret, Value::None);
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "untracked actor is a write-free no-op");
     assert_eq!(x.call(GET_POPULATION_MASTER, g, vec![]).unwrap(), Value::Object(Some(master)));
 }
 
@@ -471,11 +553,295 @@ fn the_resident_definition_lookup_keeps_the_missing_class_error() {
     let before = caches(&vm);
     match globals_definition_resident(&mut vm, globals, "test").unwrap_err() {
         VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(n.what.contains("the class WillowGame.GlobalsDefinition, not loaded"), "{n}");
         }
         e => panic!("{e}"),
     }
     assert_eq!(caches(&vm), before, "nothing opened, loaded or indexed");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md §2.2: first-load via `DefStore::find` numbers
+/// `ChallengeList.PlayerChallenges`: `ECT_LevelObject` skips index 20 (-> 21), skips base-game `"Fyrestone_FindChest"`
+/// (`DlcExpansion == None`) while numbering a DLC copy, halts immediately after writing 127 (incremented > 127), and
+/// `ECT_DesignerTriggered` numbers `LevelChallengeOneOffIdx` from 0 while `ECT_Stat` / `None` entries are skipped.
+#[test]
+fn get_globals_definition_first_load_numbers_challenges_with_exceptions_and_cap() {
+    let mut x = fx(ParityMode::Off);
+    let ch_cls = x.vm.find_class("WillowGame.ChallengeDefinition").unwrap();
+    let cl_cls = x.vm.find_class("WillowGame.PlayerChallengeListDefinition").unwrap();
+    let dlc_obj = make(&mut x.vm, "Engine.Object");
+    let gd_path = ObjectPath::parse("WillowGame.ToyFirstLoadGD").unwrap();
+    let gd_export = x.vm.defs.find(&mut x.vm.space, &gd_path).unwrap().unwrap();
+    let cl = ow_vm::interp::instantiate_from_defaults(&mut x.vm, cl_cls).unwrap();
+
+    let mut mk_ch = |name: &str, ctype: u8, dlc: Option<ObjRef>| -> ObjRef {
+        let o = x.vm.space.alloc(ch_cls, name, None, Origin::Runtime).unwrap();
+        x.set(o, "ChallengeType", Value::Byte(ctype));
+        x.set(o, "DlcExpansion", Value::Object(dlc));
+        x.set(o, "LevelChallengeObjectGroupIdx", Value::Byte(255));
+        x.set(o, "LevelChallengeOneOffIdx", Value::Int(-99));
+        o
+    };
+
+    let mut list: Vec<Value> = Vec::new();
+    let stat_ch = mk_ch("StatChallenge", 0, None);
+    let one_off_0 = mk_ch("OneOff0", 2, None);
+    let fyrestone_base = mk_ch("Fyrestone_FindChest", 1, None);
+    let fyrestone_dlc = mk_ch("Fyrestone_FindChest", 1, Some(dlc_obj));
+    list.push(Value::Object(None));
+    list.push(Value::Object(Some(stat_ch)));
+    list.push(Value::Object(Some(one_off_0)));
+    // 19 normal level-object challenges (indices 0..=18), then DLC Fyrestone (index 19), then base Fyrestone (skipped),
+    // then next normal (skips 20 -> gets 21!).
+    let mut group_objs: Vec<ObjRef> = Vec::new();
+    for i in 0..19 {
+        let o = mk_ch(&format!("LvlObj_{i}"), 1, None);
+        group_objs.push(o);
+        list.push(Value::Object(Some(o)));
+    }
+    list.push(Value::Object(Some(fyrestone_dlc)));
+    list.push(Value::Object(Some(fyrestone_base)));
+    let after_skip_20 = mk_ch("LvlObj_After20", 1, None);
+    list.push(Value::Object(Some(after_skip_20)));
+    let one_off_1 = mk_ch("OneOff1", 2, None);
+    list.push(Value::Object(Some(one_off_1)));
+    // Fill up through group_idx == 127 (indices 22..=127 => 106 more entries), then add trailing entries past cap.
+    let mut last_numbered = after_skip_20;
+    for i in 22..=127 {
+        let o = mk_ch(&format!("LvlObj_{i}"), 1, None);
+        last_numbered = o;
+        list.push(Value::Object(Some(o)));
+    }
+    let after_cap_one_off = mk_ch("OneOff_AfterCap", 2, None);
+    let after_cap_lvl = mk_ch("LvlObj_AfterCap", 1, None);
+    list.push(Value::Object(Some(after_cap_one_off)));
+    list.push(Value::Object(Some(after_cap_lvl)));
+
+    x.set(cl, "PlayerChallenges", Value::array(list));
+    x.set(gd_export, "ChallengeList", Value::Object(Some(cl)));
+    x.set(x.globals, "DefaultGlobalsDefinitionName", Value::Str("WillowGame.ToyFirstLoadGD".into()));
+
+    let g = Some(x.globals);
+    assert_eq!(x.call(GET_GLOBALS_DEFINITION, g, vec![]).unwrap(), Value::Object(Some(gd_export)));
+    assert_eq!(required(&x.vm, x.globals, "TheGlobalsDefinition", "test").unwrap(), Value::Object(Some(gd_export)));
+
+    let grp = |vm: &Vm, o: ObjRef| match required(vm, o, "LevelChallengeObjectGroupIdx", "t").unwrap() {
+        Value::Byte(b) => b,
+        v => panic!("{v:?}"),
+    };
+    let one = |vm: &Vm, o: ObjRef| match required(vm, o, "LevelChallengeOneOffIdx", "t").unwrap() {
+        Value::Int(i) => i,
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(grp(&x.vm, stat_ch), 255, "ECT_Stat untouched");
+    assert_eq!(one(&x.vm, stat_ch), -99);
+    assert_eq!(one(&x.vm, one_off_0), 0);
+    assert_eq!(one(&x.vm, one_off_1), 1);
+    assert_eq!(grp(&x.vm, group_objs[0]), 0);
+    assert_eq!(grp(&x.vm, group_objs[18]), 18);
+    assert_eq!(grp(&x.vm, fyrestone_dlc), 19, "DLC Fyrestone_FindChest IS numbered");
+    assert_eq!(grp(&x.vm, fyrestone_base), 255, "base-game Fyrestone_FindChest skipped");
+    assert_eq!(grp(&x.vm, after_skip_20), 21, "index 20 skipped -> 21");
+    assert_eq!(grp(&x.vm, last_numbered), 127, "127 is the final numbered index");
+    assert_eq!(one(&x.vm, after_cap_one_off), -99, "loop halted after 127");
+    assert_eq!(grp(&x.vm, after_cap_lvl), 255, "loop halted after 127");
+}
+
+/// NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md §2.3: `PopulationMaster.RemoveSpawnedActor` updates
+/// `ActiveActorCost`, `ActorsRemovedWhileUnloaded`, `bIsDead`, `bShouldRemove`, and outermost deferred compaction,
+/// and refuses live-opportunity callbacks write-free with `NotPorted`.
+#[test]
+fn population_master_remove_spawned_actor_accounting_compaction_and_callbacks() {
+    let mut x = fx(ParityMode::Off);
+    let master = make(&mut x.vm, "GearboxFramework.PopulationMaster");
+    let actor_a = make(&mut x.vm, "Engine.Object");
+    let actor_b = make(&mut x.vm, "Engine.Object");
+    let factory = make(&mut x.vm, "Engine.Object");
+    let opp_obj = make(&mut x.vm, "GearboxFramework.PopulationOpportunity");
+    let aspect_obj = make(&mut x.vm, "Engine.Object");
+
+    let m_cls = x.vm.space.heap.get(master).unwrap().class;
+    let opp_prop = x.vm.space.prop(m_cls, "OpportunityList").unwrap();
+    let PropKind::Array(inner) = &x.vm.space.classes.decl(opp_prop).unwrap().kind else { panic!() };
+    let PropKind::Struct(tracker_ty) = **inner else { panic!() };
+    let sa_ty = {
+        let (_, k) = struct_scalar_field(&x.vm, tracker_ty, "SpawnedActors", "arr", |_| true, "t").unwrap();
+        let PropKind::Array(i) = k else { panic!() };
+        let PropKind::Struct(t) = *i else { panic!() };
+        t
+    };
+
+    let set_sf = |vm: &Vm, v: &mut Value, ty: StructId, name: &str, fv: Value| {
+        let (idx, _) = struct_scalar_field(vm, ty, name, "any", |_| true, "t").unwrap();
+        v.struct_mut().unwrap().fields[idx] = fv;
+    };
+    let get_sf = |vm: &Vm, v: &Value, ty: StructId, name: &str| -> Value {
+        let (idx, _) = struct_scalar_field(vm, ty, name, "any", |_| true, "t").unwrap();
+        v.as_struct().unwrap().fields[idx].clone()
+    };
+
+    let mk_sa = |vm: &Vm, actor: Option<ObjRef>, cost: i32, cflags: i32, reuse: bool| -> Value {
+        let mut v = vm.space.classes.zero_value(&PropKind::Struct(sa_ty));
+        set_sf(vm, &mut v, sa_ty, "SpawnedActor", Value::Object(actor));
+        set_sf(vm, &mut v, sa_ty, "SpawnCost", Value::Int(cost));
+        set_sf(vm, &mut v, sa_ty, "CreationFlags", Value::Int(cflags));
+        set_sf(vm, &mut v, sa_ty, "Reuse", Value::Bool(reuse));
+        set_sf(vm, &mut v, sa_ty, "SpawnFactory", Value::Object(Some(factory)));
+        v
+    };
+
+    let map_name = x.vm.space.names.intern("Sanctuary_P");
+    let mut tracker = x.vm.space.classes.zero_value(&PropKind::Struct(tracker_ty));
+    set_sf(&x.vm, &mut tracker, tracker_ty, "OpportunityOutermostName", Value::Name(map_name));
+    set_sf(
+        &x.vm,
+        &mut tracker,
+        tracker_ty,
+        "SpawnedActors",
+        Value::array(vec![mk_sa(&x.vm, Some(actor_a), 5, 42, true), mk_sa(&x.vm, Some(actor_b), 3, 7, false)]),
+    );
+    x.set(master, "ActiveActorCost", Value::Int(10));
+    x.set(master, "OpportunityList", Value::array(vec![tracker]));
+
+    let f = x.vm.find_function(REMOVE_SPAWNED_ACTOR[0]).unwrap();
+    // 1. bKeepBody = true on actor_a (LoadedOpportunity == None): decrements cost 10 -> 5, sets bIsDead = true,
+    // keeps entry in SpawnedActors, appends RemovedPopulationActor to ActorsRemovedWhileUnloaded.
+    x.vm.call(f, Some(master), vec![Value::Object(Some(actor_a)), Value::Bool(true), Value::Bool(true)])
+        .unwrap();
+    assert_eq!(required(&x.vm, master, "ActiveActorCost", "t").unwrap(), Value::Int(5));
+    let opps = match required(&x.vm, master, "OpportunityList", "t").unwrap() {
+        Value::Array(a) => a,
+        v => panic!("{v:?}"),
+    };
+    let sa_list = match get_sf(&x.vm, &opps[0], tracker_ty, "SpawnedActors") {
+        Value::Array(a) => a,
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(sa_list.len(), 2, "bKeepBody=true keeps entry");
+    assert_eq!(get_sf(&x.vm, &sa_list[0], sa_ty, "bIsDead"), Value::Bool(true));
+    let rem_list = match get_sf(&x.vm, &opps[0], tracker_ty, "ActorsRemovedWhileUnloaded") {
+        Value::Array(a) => a,
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(rem_list.len(), 1, "unloaded opportunity recorded RemovedPopulationActor");
+
+    // 2. Second call on actor_a with bKeepBody = false: does NOT decrement cost again, compacts actor_a out!
+    x.vm.call(f, Some(master), vec![Value::Object(Some(actor_a)), Value::Bool(false), Value::Bool(false)])
+        .unwrap();
+    assert_eq!(required(&x.vm, master, "ActiveActorCost", "t").unwrap(), Value::Int(5), "no double cost decrement");
+    let opps = match required(&x.vm, master, "OpportunityList", "t").unwrap() {
+        Value::Array(a) => a,
+        v => panic!("{v:?}"),
+    };
+    let sa_list = match get_sf(&x.vm, &opps[0], tracker_ty, "SpawnedActors") {
+        Value::Array(a) => a,
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(sa_list.len(), 1, "actor_a compacted out");
+    assert_eq!(get_sf(&x.vm, &sa_list[0], sa_ty, "SpawnedActor"), Value::Object(Some(actor_b)));
+
+    // 3. LoadedOpportunity with non-null Aspect + bActorDied = true refuses write-free with NotPorted!
+    x.set(opp_obj, "Aspect", Value::Object(Some(aspect_obj)));
+    let mut tracker_live = opps[0].clone();
+    set_sf(&x.vm, &mut tracker_live, tracker_ty, "LoadedOpportunity", Value::Object(Some(opp_obj)));
+    x.set(master, "OpportunityList", Value::array(vec![tracker_live]));
+    let before = x.vm.space.heap.committed_writes();
+    assert_eq!(
+        missing(
+            x.vm.call(f, Some(master), vec![Value::Object(Some(actor_b)), Value::Bool(false), Value::Bool(true)])
+                .map(|r| r.ret)
+        ),
+        Missing::NotPorted
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "OnActorDeath refusal is write-free");
+    // Even with bActorDied = false, non-null LoadedOpportunity + non-None OpportunityOutermostName refuses NotPorted.
+    assert_eq!(
+        missing(
+            x.vm.call(f, Some(master), vec![Value::Object(Some(actor_b)), Value::Bool(false), Value::Bool(false)])
+                .map(|r| r.ret)
+        ),
+        Missing::NotPorted
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "loaded opportunity hook refusal is write-free");
+}
+
+/// NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md §2.3: `WillowPopulationMaster.RemoveSpawnedActor` removes
+/// the first matching vehicle from `VehicleSpawnStationSlots[0..2].PooledVehicles`, adjusts `PooledVehicleIndex`, and
+/// syncs `WorldInfo.GRI.PlayerSpawnedVehicles[0..2]` + `bNetDirty` on `ROLE_Authority`.
+#[test]
+fn willow_population_master_remove_spawned_actor_syncs_vehicle_pool_and_gri() {
+    use ow_object::layout::PropertyDecl;
+    let mut x = fx(ParityMode::Off);
+    let obj_cls = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let o_kind = PropKind::Object { class: obj_cls };
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+
+    let pv_fields = vec![d(&mut x.vm, "SpawnedVehicle", o_kind.clone())];
+    let pv_ty = x.vm.space.classes.define_struct("WillowGame.VehicleSpawnStationPooledVehicle", None, pv_fields).unwrap();
+    let slot_fields = vec![
+        d(&mut x.vm, "PooledVehicles", PropKind::Array(Box::new(PropKind::Struct(pv_ty)))),
+        d(&mut x.vm, "PooledVehicleIndex", PropKind::Int),
+    ];
+    let slot_ty = x.vm.space.classes.define_struct("WillowGame.VehicleSpawnStationSlot", None, slot_fields).unwrap();
+    let mut slots_decl = d(&mut x.vm, "VehicleSpawnStationSlots", PropKind::Struct(slot_ty));
+    slots_decl.array_dim = 2;
+
+    let wpm_cls = x.vm.find_class("WillowGame.WillowPopulationMaster").unwrap();
+    let sub_wpm = x.vm.space.classes.define("Test.FullWillowPopMaster", Some(wpm_cls), vec![slots_decl]).unwrap();
+    let mut psv_decl = d(&mut x.vm, "PlayerSpawnedVehicles", o_kind.clone());
+    psv_decl.array_dim = 2;
+    let gri_fields = vec![
+        d(&mut x.vm, "Role", PropKind::Byte { enum_: None }),
+        psv_decl,
+        d(&mut x.vm, "bNetDirty", PropKind::Bool),
+    ];
+    let wgri_cls = x
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowGameReplicationInfo", Some(obj_cls), gri_fields)
+        .unwrap();
+    let wi_fields = vec![d(&mut x.vm, "GRI", o_kind)];
+    let wi_cls = x.vm.space.classes.define("Engine.WorldInfo", Some(obj_cls), wi_fields).unwrap();
+
+    x.vm.add_service(ow_world::actors::Actors::new(obj_cls)).unwrap();
+    let wi = x.vm.space.alloc(wi_cls, "WorldInfo", None, Origin::Runtime).unwrap();
+    let gri = x.vm.space.alloc(wgri_cls, "WGRI", None, Origin::Runtime).unwrap();
+    let veh0 = make(&mut x.vm, "Engine.Object");
+    let veh1 = make(&mut x.vm, "Engine.Object");
+    x.set(gri, "Role", Value::Byte(3)); // ROLE_Authority
+    let p_psv = x.vm.space.prop(wgri_cls, "PlayerSpawnedVehicles").unwrap();
+    x.vm.space.write(gri, PropAddr { prop: p_psv, index: 0 }, Value::Object(Some(veh1))).unwrap();
+    x.set(wi, "GRI", Value::Object(Some(gri)));
+    ow_world::actors::actors_of(&x.vm).unwrap().borrow_mut().place_world_info(wi).unwrap();
+
+    let wpm = x.vm.space.alloc(sub_wpm, "WPM", None, Origin::Runtime).unwrap();
+    let p_slots = x.vm.space.prop(sub_wpm, "VehicleSpawnStationSlots").unwrap();
+    let slot0 = Value::structure(
+        slot_ty,
+        vec![
+            Value::array(vec![
+                Value::structure(pv_ty, vec![Value::Object(Some(veh0))]),
+                Value::structure(pv_ty, vec![Value::Object(Some(veh1))]),
+            ]),
+            Value::Int(1), // points at veh1; removing veh0 (idx 0 < 1) decrements index 1 -> 0 (still veh1!)
+        ],
+    );
+    x.vm.space.write(wpm, PropAddr { prop: p_slots, index: 0 }, slot0).unwrap();
+
+    let f = x.vm.find_function(REMOVE_SPAWNED_ACTOR[1]).unwrap();
+    // Removing veh0: index 1 -> 0, current vehicle is still veh1, so GRI.PlayerSpawnedVehicles[0] unchanged -> bNetDirty = false.
+    x.vm.call(f, Some(wpm), vec![Value::Object(Some(veh0))]).unwrap();
+    let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
+    assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(0), "PooledVehicleIndex decremented 1 -> 0");
+    assert_eq!(required(&x.vm, gri, "bNetDirty", "t").unwrap(), Value::Bool(false), "no GRI slot changed");
+
+    // Removing veh1 (now at index 0 == PooledVehicleIndex): index -> -1, GRI.PlayerSpawnedVehicles[0] -> None, bNetDirty = true!
+    x.vm.call(f, Some(wpm), vec![Value::Object(Some(veh1))]).unwrap();
+    let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
+    assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(-1), "PooledVehicleIndex reset to -1");
+    assert_eq!(x.vm.space.read(gri, PropAddr { prop: p_psv, index: 0 }).unwrap(), &Value::Object(None));
+    assert_eq!(required(&x.vm, gri, "bNetDirty", "t").unwrap(), Value::Bool(true), "GRI slot changed -> bNetDirty=true");
 }
