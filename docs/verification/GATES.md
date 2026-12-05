@@ -74,7 +74,7 @@ and ragdoll tail natives (`WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelp
 `WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`, `GearboxEngineGlobals`/`WillowGlobals`
 `NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, and
 `WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
-No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-NNN` (pending Hub numbering).
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).

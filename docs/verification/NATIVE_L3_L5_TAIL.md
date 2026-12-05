@@ -1,7 +1,7 @@
 # Link 3 (`kill_enemy`) and Link 5 (`loot_drop_on_kill`) Tail Natives, plus Uninitialized `PlayerSkillTree` Iterators (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-L3-L5-TAIL-NATIVES` (decision
-`docs/decisions/2026-12/2026-12-05-NNN-native-l3-l5-tail.md`, number pending). Analyst only: zero code edits, zero Rust
+`docs/decisions/2026-12/2026-12-05-13-native-l3-l5-tail.md`). Analyst only: zero code edits, zero Rust
 builds, and no real-game session. A separate clean-room lane implements any `ParityMode::Off` bindings from this note
 alone.
 
