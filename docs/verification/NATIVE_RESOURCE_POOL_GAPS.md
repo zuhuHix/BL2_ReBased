@@ -27,7 +27,7 @@ session (section 6).
 | 561 | `ApplyCharacterClassStartingValues`: non-authoritative manager or no manager and none spawned (`NATIVE_CLASS_STARTING_VALUES.md` open question 3) | **CLOSED** | §2.5: No refusal; `CreatePool` returns an invalid `ResourcePoolReference` when the manager is absent/non-authoritative, which is stored into any named reference field whose definition is set while leaving `ResourcePoolManager` unchanged; `WillowPlayerController`'s own tail is gated by `Role == ROLE_Authority`. |
 | 767 | `GetExpLevel` on a `WillowPawn` that is not a `WillowAIPawn` | **CLOSED** | §4.1: Complete 5-class `WillowPawn` census; `WillowPlayerPawn` reads `WillowPlayerReplicationInfo.ExpLevel` (falling back to `DrivenVehicle.PlayerReplicationInfo`, or `0` if neither is a `WillowPlayerReplicationInfo`); all three AI/turret classes read `ExpLevel`. |
 | 825 | `IsStaggered` S1: unloaded receiver handle | **KEEP** | VM loader/residency guard. |
-| 834 | `IsStaggered` S1: slotless stand-in receiver | **KEEP** | VM loader/residency guard. |
+| 834 | `IsStaggered` S1: slotless stand-in receiver | **KEEP (AI only)** | §4.2: VM loader/residency guard kept only for the AI branch that reads `StaggerState`; constant-`false` `WillowPawn`/`WillowPlayerPawn` branch needs no slots. |
 | 844 | `IsStaggered` S2: subclasses of `WillowPawn` / `WillowAIPawn` (used at lines 857 and 880) | **CLOSED** | §4.2: Complete 5-class `WillowPawn` census; `WillowPawn` and `WillowPlayerPawn` both return `false`; `WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor` all return `StaggerState.bIsStaggered`. |
 | 928 | `DropCombatPerch` D1: unloaded receiver handle | **KEEP** | VM loader/residency guard. |
 | 932 | `DropCombatPerch` D1: slotless stand-in receiver | **KEEP** | VM loader/residency guard. |
@@ -44,8 +44,8 @@ session (section 6).
 | 1458 | `RESET_IDLE_TIMER`: `ResetIdleTimerOff` service handler not installed | **KEEP** | Internal VM service-wiring guard (not unread native behaviour). |
 | 1492 | `ResourcePoolManager.CreatePoolAtIndex` called with `Mgr == None` | **CLOSED** | §2.1: When `PoolDef != None`, invokes `CreateResourcePoolManagerIfNecessary(Mgr, ActorOwner)`, writes back `out Mgr`, and calls `InternalCreatePoolAtIndex` if a manager now exists; when `PoolDef == None`, returns `None` without spawning a manager. |
 | 1525 | `ResourcePoolManager.DeletePool(Mgr, PoolRef)` when `Mgr != PoolRef.PoolManager` | **CLOSED** | §2.2: Resolves `PoolRef` via `PoolRef.PoolManager` to obtain `Resource = pool.Definition.Resource`, then looks up `Resource` in `Mgr`'s resource-to-slot map and deletes that slot from `Mgr` (leaving `PoolRef.PoolManager` untouched). |
-| 1656 | `VEHICLE_POOL_LOOKUP`: `Controller.GetResourcePoolForResourceDefinition` when `Controller.Pawn` is set (`bCreate == false` or miss path) | **CLOSED** | §3.3: Complete `Controller` lookup order read; falls back to `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only when `Pawn` is an `Engine.Vehicle` implementing `IResourcePoolProvider` (`WillowVehicle` reads its `ResourcePoolManager` without creating; `WillowVehicleBase` / `WillowWeaponPawn` returns invalid; plain `Vehicle` / `SVehicle` is skipped). |
-| 1700 | `VEHICLE_POOL_LOOKUP`: second check site in `Controller.GetResourcePoolForResourceDefinition` | **CLOSED** | §3.3: Same rule as line 1656. |
+| 1656 | `VEHICLE_POOL_LOOKUP`: `controller_pool_preflight` (write-free preflight helper on `&Vm`) | **CLOSED** | §3.3: Mirrors runtime early exits without spawning/loading (skipping `Pawn` and vehicle-manager reads whenever `Resource` is `None`, `bCreate` is false with `ResourcePoolManager == None`, or controller lookup already succeeds); checks `WillowVehicle` residency and `PoolMaps` only on a controller miss. |
+| 1700 | `VEHICLE_POOL_LOOKUP`: `controller_pool` (runtime dispatch on `&mut Vm`) | **CLOSED** | §3.3: On a controller-manager miss, queries `Pawn.GetResourcePoolForResourceDefinition(Resource, bCreate = false)` only when `Pawn` is an `Engine.Vehicle` implementing `IResourcePoolProvider` (`WillowVehicle` reads its `ResourcePoolManager` without creating; `WillowVehicleBase`/`WillowWeaponPawn` returns invalid; plain `Vehicle`/`SVehicle` is skipped). |
 
 **Summary:** 16 of 22 `NotRead` sites are **CLOSED** by native analysis, leaving 6 loader/residency/service-wiring
 guards (5 in `hit/pools.rs` at lines 134, 825, 834, 928, and 932, plus 1 in `ow-world/src/pools.rs` at line 1458; note
@@ -83,16 +83,25 @@ new `CurrentValue`) invoke the **exact same virtual post-stamp hook** on `self` 
   - `AmmoResourcePool` and `ExperienceResourcePool` are **empty no-ops** on both `ResetIdleTimer` and `SetCurrentValue`.
   - `ShieldResourcePool` **must run the shield-primed hook** on **both** `ResetIdleTimer` and `SetCurrentValue`!
 - **ParityMode::Off contract:**
-  - `ResetIdleTimer` and `SetCurrentValue` share one post-stamp hook dispatch:
+  - `ResetIdleTimer` and `SetCurrentValue` share one **post-stamp shield-primed hook** (distinct from
+    `ResetIdleTimer`'s own idle-timestamp write; do **not** point `SetCurrentValue` at `ResetIdleTimerOff` directly,
+    since `ResetIdleTimerOff` writes the idle timestamp itself):
+    - Each caller owns its own timestamp/value writes (`ResetIdleTimer` writes the idle timestamp; `SetCurrentValue`
+      clamps and writes `CurrentValue` and `LastUpdateTime`), then dispatches the shared post-stamp hook.
     - For `ResourcePool`, `HealthResourcePool`, `AmmoResourcePool`, and `ExperienceResourcePool` (or script-only
       descendants): no-op.
-    - For `ShieldResourcePool` (or script-only descendants): invoke the `ResetIdleTimerOff` / shield-primed hook
-      handler (via the existing `ResetIdleTimerOff` service seam in `ow-world`, keeping the `RESET_IDLE_TIMER`
-      service-wiring guard at `ow-world/src/pools.rs:1458` when `ow-combat` has not registered the handler).
-    - Because `SetCurrentValue` invokes this hook after writing `CurrentValue`, any shield-primed side effects (such
-      as clearing `bPrimed` or dispatching `OnShieldDepleted`) occur under the same rules already established for
-      `ResetIdleTimer`; any error raised by the hook after `CurrentValue` has been written carries
-      `after_partial_writes`.
+    - For `ShieldResourcePool` (or script-only descendants): the shared hook updates `WillowShield.bPrimed` from
+      `ShieldDef.ShieldPrimeMechanism` and, when `bPrimed` changes, dispatches script event
+      `WillowShield.ShieldPrimedStateChanged()` (per `NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §3.1; `OnShieldDepleted`
+      is **not** dispatched here — the damage pipeline owns `OnShieldDepleted`).
+    - **Write-free preflight before caller writes:** before `SetCurrentValue` writes `CurrentValue` (or
+      `ResetIdleTimer` writes its idle timestamp), preflight both hook service availability (keeping the
+      `RESET_IDLE_TIMER` service-wiring guard at `ow-world/src/pools.rs:1458` when `ow-combat` has not registered the
+      hook service) and the shield-chain residency/schema (`AssociatedProvider`, `Pawn`, `EquippedItems[0]`
+      `WillowShield`, `ShieldDef` non-`None` and resident, and `bPrimed` writeability), so missing-service (`NotRead`),
+      unloaded-shield (`SHIELD_NOT_LOADED`), and missing-`ShieldDef` (`VmError::Script`) failures remain strictly
+      write-free. Any refusal or error raised later inside `WillowShield.ShieldPrimedStateChanged()` after
+      `CurrentValue` / `bPrimed` has been written carries `after_partial_writes`.
 
 ### 1.2 `ShieldResourcePool` hook with `ShieldDef == None` (`SHIELD_NO_DEFINITION`, `UNVERIFIED` in game)
 
@@ -127,9 +136,31 @@ In the `ShieldResourcePool` post-stamp hook:
   and non-null `pool.Definition` and `pool.Definition.Resource` (otherwise no-op). Looks up that `Resource` in
   **`Mgr`'s** resource-to-slot map and, if mapped, calls `Mgr.DeletePoolAtIndex(slot)`. `PoolRef.PoolManager` itself is
   never mutated when it differs from `Mgr`.
-- **ParityMode::Off contract:** Lift the `NotRead` at `ow-world/src/pools.rs:1525`. Preflight residency of `Mgr`,
-  `PoolRef.PoolManager`, the referenced pool, and its `Definition`, extract `Resource`, and when `Mgr` holds a slot for
-  `Resource`, delete that slot from `Mgr` via `delete_pool_at_index` (write-free on every no-op or refusal).
+- **ParityMode::Off contract:** Lift the `NotRead` at `ow-world/src/pools.rs:1525`. Because `delete_pool_at_index`
+  (`crates/ow-world/src/pools.rs:1055`) removes the `PoolMaps` entry **before** invoking the destination pool's script
+  `ShutDown` and clearing the slot, check residency lazily only as each object is needed, preflight destination checks
+  before the first deletion mutation, and mark post-mutation failures `after_partial_writes`:
+  - **Lazy residency and early-exit checks (write-free):**
+    - When `Mgr` is `None`, return cleanly without reading `PoolRef`. Otherwise require `Mgr` resident and check
+      `Mgr.Role == ROLE_Authority`; if non-authoritative, return cleanly without requiring residency on
+      `PoolRef.PoolManager`.
+    - When `PoolRef.PoolManager` is `None` or `PoolRef.PoolIndexInManager >= 16`, return cleanly without inspecting
+      `PoolRef.PoolManager`. Otherwise require `PoolRef.PoolManager` resident and read slot
+      `PoolRef.PoolIndexInManager`; if the slot is empty, return cleanly.
+    - Require the referenced pool resident and check `pool.PoolGUID == PoolRef.PoolGUID`; if mismatched, return cleanly.
+      Read `pool.Definition`; if `None`, return cleanly. Require `Definition` resident and read `Definition.Resource`;
+      if `None`, return cleanly.
+    - Query `Mgr`'s `PoolMaps` for `Resource` (refusing write-free with `LayerAbsent` if `PoolMaps` is absent); if
+      `Mgr` has no slot mapped for `Resource`, return cleanly with zero writes.
+  - **Destination checks before removing the map entry (write-free):** before calling `delete_pool_at_index`, verify
+    that `Mgr`'s target slot (`index < 16`) holds a resident destination pool (`dest_pool`, returning cleanly if the
+    slot is empty), validate `dest_pool.Definition` and `Definition.Resource` residency (when non-`None`) and `Mgr`'s
+    slot array writeability, and perform read-only `ShutDown` method lookup on `dest_pool`'s class/state (refusing
+    load-free if `dest_pool`'s class code is unloaded or `ShutDown` is an unbound native).
+  - **Deletion and `after_partial_writes`:** once `delete_pool_at_index` removes `Resource` from `Mgr`'s `PoolMaps`
+    entry (the first mutation), any subsequent error or `NotYet` raised inside `dest_pool.ShutDown()` or while clearing
+    the slot in `Mgr` must carry `after_partial_writes` (via write-counter capture). `PoolRef.PoolManager` is never
+    mutated when it differs from `Mgr`.
 
 ### 2.3 `ApplyCharacterClassStartingValues` duplicate resource (`bReinitializeExistingPool`, `UNVERIFIED` in game)
 
@@ -181,15 +212,20 @@ non-authoritative or cannot be spawned:
   authority, each `CreatePool` call leaves `ResourcePoolManager` unchanged and returns an invalid reference, which is
   stored into any set named field (while unset named fields remain untouched).
 - **`WillowPlayerController.ApplyCharacterClassStartingValues(StartingValues)`** runs the `Controller` base logic
-  first and then gates its player-controller tail on `this.Role == ROLE_Authority`. Without authority, it returns
-  immediately without touching `ExpPool`, `SkillCooldownPool`, `MeleeSkillCooldownPool`, or firing the trailing
-  cooldown-update event. With authority, whenever `PlayerClass` is present it invokes `CreatePool(..., false)` for each
-  non-null definition among `ExperiencePoolDefinition`, `SkillCooldownPoolDefinition`, and
-  `MeleeSkillCooldownPoolDefinition`, storing the returned reference (valid or invalid) into the matching field, and
-  then fires the trailing `UpdateSkillCooldownPool` event.
+  first and then gates its player-controller tail on `this.Role == ROLE_Authority` (per
+  `NATIVE_CLASS_STARTING_VALUES.md` §2). Without authority, it returns immediately without touching `ExpPool`,
+  `SkillCooldownPool`, `MeleeSkillCooldownPool`, or firing `OnPlayerClassChange`. With authority:
+  - When `PlayerClass` is present, it invokes `CreatePool(..., false)` for each non-null definition among
+    `ExperiencePoolDefinition`, `SkillCooldownPoolDefinition`, and `MeleeSkillCooldownPoolDefinition`, storing the
+    returned reference (valid or invalid) into `ExpPool`, `SkillCooldownPool`, and `MeleeSkillCooldownPool`.
+  - When `PlayerClass` is absent (`None`), it skips those three pool creations and leaves `ExpPool`,
+    `SkillCooldownPool`, and `MeleeSkillCooldownPool` untouched.
+  - Then—**with or without a `PlayerClass`**, whenever `this.Role == ROLE_Authority`—it invokes the controller's
+    no-argument script event **`OnPlayerClassChange`**.
 - **ParityMode::Off contract:** remove `check_creation`'s `NotRead` at `hit/pools.rs:561` and follow the exact
-  authority and write-through rules above (retaining write-free preflight validation of field types and loaded
-  definitions before any mutation, and marking any mid-sequence failure `after_partial_writes`).
+  authority, absent-`PlayerClass`, `OnPlayerClassChange`, and write-through rules above (retaining write-free preflight
+  validation of field types and loaded definitions before any mutation, and marking any mid-sequence failure or
+  post-write error inside `OnPlayerClassChange` `after_partial_writes`).
 
 ---
 
@@ -235,16 +271,34 @@ Plain `Engine.Vehicle` and `Engine.SVehicle` do **not** implement `IResourcePool
       than refusing non-`ControllerAttributeContextResolver` resolvers (and support
       `WeaponResourcePoolAttributeContextResolver`'s `OffHandResourceDefinition` selection when called through that
       resolver).
-    - Return `None` cleanly whenever `Owner` is not an `IResourcePoolProvider` or is a non-`WillowVehicle`
-      `WillowVehicleBase` (such as `WillowWeaponPawn`); for `Controller`, `GameReplicationInfo`, and `WillowVehicle`,
-      read `ResourcePoolManager` (plus `Controller`'s driven-`WillowVehicle` fallback from §3.3) and return the matching
-      `ResourcePool` if present.
-    - **Read-only query boundary note:** `EngineQuery::ResourcePool` in `ow-attr` / `ow-world` runs on an immutable
-      `&ObjectSpace` / `&RefCell<PoolMaps>` without mutating the heap or spawning managers, whereas native
-      `ResolveContext` passes `bCreate = true`. When an existing pool is already present on the provider's manager (the
-      normal case after `ApplyCharacterClassStartingValues` / pawn init), the read-only lookup returns the exact same
-      pool; if a provider with authority lacks the pool while `Resource.DefaultResourcePoolDefinition` is non-`None`,
-      guard that creation boundary explicitly rather than mislabelling it `NotRead`.
+    - **Write-free resolver dispatch and no lazy loads on refusal paths:** `query_pool` and the dispatched context
+      resolvers must inspect already-resident state on `&ObjectSpace` rather than mutating the store via
+      `WorldParts.defs.ensure_loaded` before refusal conditions are settled (refusing write-free with typed `NotRead`
+      whenever `Resource`, `Resource.ResourceContextResolver`, `Owner`, `ResourcePoolManager`, driven `WillowVehicle` /
+      its manager, or `Resource.DefaultResourcePoolDefinition` is unloaded on a path that reads it), so every refusal
+      leaves the heap and object store completely unmodified.
+    - **Fields read per path:** on `Resource`, read `ResourceContextResolver` (and, only on a lookup miss,
+      `DefaultResourcePoolDefinition`); on `WeaponResourcePoolAttributeContextResolver`, read
+      `OffHandResourceDefinition` when `ContextObject` is a `WillowWeapon` with `bIsOffHand` set, else
+      `ResourceDefinition`; on a provider `Owner` (`Controller`, `GameReplicationInfo`, or `WillowVehicle`), read
+      `ResourcePoolManager` (plus `Owner.Role` only on a miss when `ResourcePoolManager` is `None`; plus
+      `Controller.Pawn` and, when `Pawn` is a `WillowVehicle`, `Pawn.ResourcePoolManager` on a controller-manager
+      miss); on an existing `ResourcePoolManager`, query `PoolMaps` (and read `Manager.Role` only on a miss).
+    - **Creation-boundary typed refusal vs. `None` cases:** because `EngineQuery::ResourcePool` is a read-only query
+      whereas native `ResolveContext` passes `bCreate = true`:
+      - Return **`None`** cleanly (zero writes, no refusal) when `Resource` is `None`, `Resource.ResourceContextResolver`
+        is `None`, `Owner` is `None` or not an `IResourcePoolProvider` (or is a non-`WillowVehicle` `WillowVehicleBase`
+        such as `WillowWeaponPawn`), OR no existing pool is found and native creation could not run either — namely
+        `Resource.DefaultResourcePoolDefinition` is `None`, the provider already has a `ResourcePoolManager` with
+        `Role != ROLE_Authority`, or the provider has `ResourcePoolManager == None` and cannot spawn a manager
+        (`Owner.Role != ROLE_Authority` or no world exists).
+      - Return the live `ResourcePool` when found on the provider's `ResourcePoolManager` (or via `Controller`'s
+        read-only driven-`WillowVehicle` fallback from §3.3).
+      - Refuse write-free with typed **`LayerAbsent`** (`"mutable pool creation from a read-only attribute query"`,
+        layer `"mutable world/pool creation inside EngineQuery::ResourcePool"`) ONLY when no existing pool is found and
+        native `bCreate = true` would create one (i.e. `Resource.DefaultResourcePoolDefinition` is non-`None` and either
+        the provider's existing `ResourcePoolManager` has `Role == ROLE_Authority` or `ResourcePoolManager` is `None`
+        and the provider has `Role == ROLE_Authority` in a live world).
 
 ### 3.3 `Controller.GetResourcePoolForResourceDefinition(Resource, bCreate)` vehicle fallback (`VEHICLE_POOL_LOOKUP`, `UNVERIFIED` in game)
 
@@ -260,10 +314,29 @@ Plain `Engine.Vehicle` and `Engine.SVehicle` do **not** implement `IResourcePool
   unresolved and `bCreate` is true, it creates the pool on `this.ResourcePoolManager` via
   `CreatePool(out this.ResourcePoolManager, this, Resource.DefaultResourcePoolDefinition, false)` and returns the
   result; otherwise it returns invalid.
-- **ParityMode::Off contract:** Remove `VEHICLE_POOL_LOOKUP` `NotRead` at `ow-world/src/pools.rs` lines 1656 and 1700.
-  Implement the driven-`WillowVehicle` lookup (`bCreate = false`) on a controller-manager miss when `Pawn` is a
-  `WillowVehicle` subclass, falling through to `bCreate` or invalid for all other pawn classes (marking any error after
-  manager/pool creation `after_partial_writes`).
+- **ParityMode::Off contract (distinguishing both sites in `crates/ow-world/src/pools.rs`):**
+  - **Site 1 — `controller_pool_preflight` (line 1656, write-free read-only preflight helper on `&Vm`):** mirror
+    runtime early exits without spawning or loading:
+    - When `Resource` is `None`, or when `bCreate` is false and `controller.ResourcePoolManager` is `None`, return
+      immediately without reading `controller.Pawn` or any vehicle manager.
+    - When `controller.ResourcePoolManager` is present, check `PoolMaps` (`existing_pool`, refusing `LayerAbsent` if
+      `PoolMaps` is absent); **if controller lookup already finds the pool, return immediately without reading
+      `controller.Pawn` or any vehicle manager.**
+    - Only on a controller miss (when `ResourcePoolManager` is present and misses, or `bCreate` is true with no
+      controller manager): read `controller.Pawn`. If `Pawn` is a `WillowVehicle` subclass (skipping plain `Vehicle`,
+      `SVehicle`, `WillowVehicleBase`, `WillowWeaponPawn`, and non-vehicle pawns with zero vehicle-manager reads),
+      require `Pawn` resident (load-free `NotRead` if unloaded), read `Pawn.ResourcePoolManager`, and if non-`None`
+      require it resident and verify `PoolMaps` availability — without spawning a manager or loading definitions.
+  - **Site 2 — `controller_pool` (line 1700, runtime dispatch on `&mut Vm`):** remove `VEHICLE_POOL_LOOKUP` `NotRead`.
+    Check `Resource == None` and `ResourcePoolManager == None` with `bCreate` false first (returning invalid without
+    reading `Pawn` or vehicle manager). Ensure `controller.ResourcePoolManager` via `ensure_manager` when `bCreate` is
+    true and query the controller's manager first (if found, return it without reading `Pawn`). On a controller miss,
+    when `controller.Pawn` is a `WillowVehicle` subclass, perform the read-only `bCreate = false` lookup on
+    `Pawn.ResourcePoolManager` (returning its live pool if present without mutating `Pawn.ResourcePoolManager`), while
+    falling through for `WillowVehicleBase` / `WillowWeaponPawn` and all non-provider or non-vehicle pawn classes. If
+    still unresolved and `bCreate` is true, create the pool on `controller.ResourcePoolManager` via `CreatePool(...,
+    false)` (preserving `after_partial_writes` or existing manager-creation rollback on post-creation error); otherwise
+    return invalid.
 
 ---
 
@@ -275,12 +348,10 @@ Across all 9 cooked packages, `WillowGame.WillowPawn` has exactly 5 classes (bas
 
 1. **`WillowGame.WillowPawn`**: abstract pure virtual (`IBalancedActor::GetExpLevel`). A direct bare `WillowPawn`
    instance cannot execute this in native (treat as `VmError::Script` if ever invoked on a bare abstract `WillowPawn`).
-2. **`WillowGame.WillowPlayerPawn`** (and script-only subclasses):
-   - Reads `PRI = this.PlayerReplicationInfo` cast to `WillowGame.WillowPlayerReplicationInfo`.
-   - If `PRI == None` and `this.DrivenVehicle != None`: reads `PRI = this.DrivenVehicle.PlayerReplicationInfo` cast to
-     `WillowGame.WillowPlayerReplicationInfo`.
-   - If `PRI != None`: returns `PRI.ExpLevel` (`IntProperty`).
-   - Otherwise: returns **`0`**.
+2. **`WillowGame.WillowPlayerPawn`** (and script-only subclasses): returns `ExpLevel` (`IntProperty`) from the pawn's
+   preferred player replication record (`this.PlayerReplicationInfo`) whenever it is an instance of
+   `WillowGame.WillowPlayerReplicationInfo`; otherwise falls back to `this.DrivenVehicle.PlayerReplicationInfo` when
+   `DrivenVehicle` is present and holds a `WillowGame.WillowPlayerReplicationInfo`; otherwise defaults to **`0`**.
 3. **`WillowGame.WillowAIPawn`**, **`WillowGame.WillowAICranePawn`**, **`WillowGame.DeployableTurretActor`** (and
    script-only subclasses):
    - All three share the same implementation returning `this.ExpLevel` (`IntProperty`).
@@ -301,9 +372,12 @@ Across all 5 `WillowPawn` classes in the 9 cooked packages:
    script-only subclasses):
    - All three share the same implementation returning **`this.StaggerState.bIsStaggered`** (`BoolProperty`).
 
-- **ParityMode::Off contract:** remove `S2` (`NotRead` at `hit/pools.rs:844`, referenced at lines 857 and 880). Any
-  `WillowAIPawn` subclass returns `StaggerState.bIsStaggered`; any other `WillowPawn` subclass (including
-  `WillowPlayerPawn`) returns `false`. Loader/residency guards `S1` (lines 825 and 834) remain unchanged.
+- **ParityMode::Off contract:** remove `S2` (`NotRead` at `hit/pools.rs:844`, referenced at lines 857 and 880). Keep
+  receiver class validation (must be a `WillowGame.WillowPawn` subclass; unloaded-handle guard `S1` at line 825 stays
+  unchanged so the handle's class is known) for all receivers. Require `StaggerState` field residency (slotful receiver,
+  guard `S1` at line 834) **only** for the AI branch (`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`)
+  that reads `StaggerState.bIsStaggered`; the constant-`false` branch (`WillowPawn` and `WillowPlayerPawn`) reads zero
+  fields and returns `false` cleanly even on a slotless stand-in receiver.
 
 ### 4.3 `WillowAIPawn.DropCombatPerch()` — complete 3-class census and full drop body (`UNVERIFIED` in game)
 
@@ -334,25 +408,41 @@ Across all 9 cooked packages, `WillowGame.WillowAIPawn` has exactly 3 classes (`
 1. **`ResourcePool` post-stamp hook (`ResetIdleTimer` and `SetCurrentValue`):**
    - `AmmoResourcePool` and `ExperienceResourcePool`: both `ResetIdleTimer` and `SetCurrentValue` succeed as no-ops
      with zero `NotRead` refusals.
-   - `ShieldResourcePool`: `SetCurrentValue` invokes the shield-primed hook (same behaviour as `ResetIdleTimer`),
-     updating primed state / firing `OnShieldDepleted` when depleted.
-   - `ShieldResourcePool` with `AssociatedShield != None` and `ShieldDef == None`: returns `VmError::Script` (not
-     `NotRead`).
+   - `ShieldResourcePool`: `SetCurrentValue` writes `CurrentValue` / `LastUpdateTime` (without double-writing via
+     `ResetIdleTimerOff`) and invokes the shared shield-primed hook, updating `WillowShield.bPrimed` and firing
+     `WillowShield.ShieldPrimedStateChanged` when `bPrimed` changes (not `OnShieldDepleted`). Missing hook service or
+     unloaded shield refuses write-free before writing `CurrentValue`.
+   - `ShieldResourcePool` with `AssociatedShield != None` and `ShieldDef == None`: returns `VmError::Script` write-free
+     (not `NotRead`).
 2. **`ResourcePoolManager` and `ApplyCharacterClassStartingValues`:**
    - `CreatePoolAtIndex(Mgr = None, Owner = auth, PoolDef = valid, 0, 1)`: spawns a `ResourcePoolManager`, writes it
      back to `out Mgr`, and creates the pool at slot 0.
    - `CreatePoolAtIndex(Mgr = None, Owner = auth, PoolDef = None, 0, 1)`: returns `None` and leaves `Mgr == None`.
    - `DeletePool(MgrA, PoolRef_from_MgrB)`: deletes the pool matching `PoolRef`'s `Resource` from `MgrA` while leaving
      `MgrB` untouched; no-op if `MgrA` has no pool for that `Resource`.
+   - **Invalid / stale cross-manager `DeletePool` refs:** `PoolRef.PoolIndexInManager >= 16`, mismatched `PoolGUID`,
+     empty slot on `MgrB`, null `Definition`, or null `Definition.Resource` all return cleanly with zero writes (leaving
+     both `MgrA` and `MgrB` untouched, and not requiring residency on objects past the early exit).
+   - **`DeletePool` preflight vs. `ShutDown` refusal after map removal:** a preflight refusal (e.g., unloaded `MgrA`,
+     unloaded `MgrB` when needed, or missing `PoolMaps`) asserts the exact refusal and **zero writes**; a refusal raised
+     inside `dest_pool.ShutDown()` after `delete_pool_at_index` has removed the `PoolMaps` entry asserts
+     **`after_partial_writes`**.
+   - **Missing / unbound `InitializeAuthoritative` on creation path vs. skipped path:** on an authoritative manager
+     creating a pool whose synthetic class omits `InitializeAuthoritative`, returns `VmError::Script` with zero writes;
+     when declared as an unbound native, refuses `NotPorted` with zero writes; on a non-authoritative manager or a
+     duplicate-resource call where `InitializeAuthoritative` is skipped, succeeds without error even if the class omits
+     `InitializeAuthoritative`.
    - `ApplyCharacterClassStartingValues` with duplicate `Resource` in `StartingValues.ResourcePools` and a named field
      (e.g. `AccuracyPoolDefinition`): keeps the first pool untouched and stores an invalid `ResourcePoolReference` into
      `AccuracyPool`.
    - `ApplyCharacterClassStartingValues` on a non-authoritative `WillowPlayerController` (with `AccuracyPoolDefinition`
      and `ExperiencePoolDefinition` set): stores an invalid reference into `AccuracyPool`, does not spawn a manager,
-     and skips `ExpPool` / `SkillCooldownPool` / `MeleeSkillCooldownPool` and the trailing event.
+     and skips `ExpPool` / `SkillCooldownPool` / `MeleeSkillCooldownPool` and `OnPlayerClassChange`.
    - `ApplyCharacterClassStartingValues` on an authoritative `WillowPlayerController` with a pre-existing
      non-authoritative `ResourcePoolManager`: stores invalid references into all set named fields (`AccuracyPool`,
-     `ExpPool`, etc.) and still fires the trailing event without refusing.
+     `ExpPool`, etc.) and still fires `OnPlayerClassChange` without refusing.
+   - **Absent `PlayerClass` on authoritative `WillowPlayerController`:** skips `ExpPool`, `SkillCooldownPool`, and
+     `MeleeSkillCooldownPool` (leaving them untouched) while still firing `OnPlayerClassChange`.
 3. **`IResourcePoolProvider`, vehicle fallback, and `query_pool`:**
    - `Controller.GetResourcePoolForResourceDefinition(Res, bCreate = false)` when `Controller` has a
      `ResourcePoolManager` missing `Res` and `Controller.Pawn` is a `WillowVehicle` whose `ResourcePoolManager` holds
@@ -360,18 +450,26 @@ Across all 9 cooked packages, `WillowGame.WillowAIPawn` has exactly 3 classes (`
    - Same call when `Controller.Pawn` is a `WillowWeaponPawn`, `WillowPlayerPawn`, or plain `Vehicle`: returns invalid
      (or creates on `Controller.ResourcePoolManager` when `bCreate = true`).
    - Same call when `Controller.ResourcePoolManager == None` and `bCreate == false`, even if `Pawn` is a
-     `WillowVehicle` holding `Res`: returns invalid immediately without inspecting the vehicle.
+     `WillowVehicle` holding `Res`: returns invalid immediately without inspecting the vehicle (and
+     `controller_pool_preflight` skips `Pawn` / vehicle-manager reads whenever `Resource == None`, `mgr == None` with
+     `bCreate == false`, or controller lookup already succeeds).
    - `query_pool` with a non-`ControllerAttributeContextResolver` resolving to a `GameReplicationInfo` or
      `WillowVehicle` with a pool: returns that pool.
    - `query_pool` resolving to a non-`IResourcePoolProvider` actor (e.g. a `WillowPawn` or `WillowWeapon`) or a
      `WillowWeaponPawn`: returns `None` (no `NotRead`).
+   - **Read-only creation boundary (`query_pool`):** authoritative provider missing the pool with
+     `Resource.DefaultResourcePoolDefinition != None` refuses write-free with typed `LayerAbsent` (asserting zero heap
+     or store writes, including zero lazy loads on unloaded definitions); missing pool with
+     `DefaultResourcePoolDefinition == None` or non-authoritative manager returns `None` cleanly with zero writes.
 4. **`WillowPawn` helpers:**
    - `WillowPlayerPawn.GetExpLevel()`: returns `PlayerReplicationInfo.ExpLevel`; when `PlayerReplicationInfo == None`
      and `DrivenVehicle.PlayerReplicationInfo` is a `WillowPlayerReplicationInfo`, returns its `ExpLevel`; when both
      are null, returns `0`.
    - `WillowAICranePawn.GetExpLevel()` and `DeployableTurretActor.GetExpLevel()`: return `ExpLevel`.
-   - `WillowPlayerPawn.IsStaggered()`: returns `false`; `WillowAICranePawn.IsStaggered()` and
-     `DeployableTurretActor.IsStaggered()`: return `StaggerState.bIsStaggered`.
+   - `WillowPlayerPawn.IsStaggered()`: returns `false` on both a slotful receiver and a **slotless stand-in**
+     `WillowPlayerPawn`; `WillowAICranePawn.IsStaggered()` and `DeployableTurretActor.IsStaggered()`: return
+     `StaggerState.bIsStaggered` on a slotful receiver, and a **slotless stand-in `WillowAIPawn`** refuses write-free
+     with `S1` (`NotRead`).
    - `WillowAICranePawn.DropCombatPerch()` and `DeployableTurretActor.DropCombatPerch()` with guard false: no-op;
      with guard true: hits the projectile-initialisation `LayerAbsent` boundary cleanly (not `NotRead`).
 
