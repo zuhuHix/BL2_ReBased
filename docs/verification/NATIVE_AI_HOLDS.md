@@ -6,7 +6,10 @@ reproduced here. Field names come from the cooked packages (`tools/ghidra/class_
 in the running game**; each section ends with the live observation that would confirm it.
 
 **Clean room.** The lane that wrote this note does not implement it. In the Rust port these natives answer `NotYet` in
-Off until a fresh implementer codes them from this note alone (decision 2026-11-16-74).
+Off until a fresh implementer codes them from this note alone (decision 2026-11-16-74). **Read since (2026-12-05):**
+order-preserving `Release*` removal, `HoldMovement`'s `GetAController` and zero-vector motion side effect, the full
+5-class `AIComponent` subtree census, and `ActionSkill.QueryInterface` are recorded in
+[NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md](NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md) (decision `2026-12-05-60`).
 
 ## Summary
 
