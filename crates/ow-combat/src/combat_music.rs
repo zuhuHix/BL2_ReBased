@@ -185,8 +185,13 @@ pub(crate) fn arg_object(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Opt
     }
 }
 
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
 }
 
 // --- The playthrough index ------------------------------------------------------------------------------------------
@@ -857,24 +862,32 @@ pub fn player_damaged_with_player(
     damage_type: Option<ClassId>,
 ) -> Result<(), VmError> {
     const WHAT: &str = "CombatMusicManager.PlayerDamagedByEnemy";
-    resident(vm, manager)?;
-    let Some(params) = scalar_object(vm, manager, "CombatMusicParams", WHAT)? else { return Ok(()) };
-    if enemy.is_none() {
-        return Ok(());
+    let entry = marks(vm);
+    let run = (|| -> Result<(), VmError> {
+        resident(vm, manager)?;
+        let Some(params) = scalar_object(vm, manager, "CombatMusicParams", WHAT)? else { return Ok(()) };
+        if enemy.is_none() {
+            return Ok(());
+        }
+        if let Some(class) = damage_type
+            && caused_by_world_materialize(vm, class, WHAT)?
+        {
+            return Ok(());
+        }
+        resident(vm, params)?;
+        let base_weight = scalar_float(vm, params, "EnemyDamagesPlayerWeight", WHAT)?.1;
+        if vm.service::<ThreatModelNoOp>().is_some() {
+            vm.log.push(THREAT_LINE.to_string());
+            return Ok(());
+        }
+        let threat = calculate_threat(vm, params, player, enemy, base_weight, WHAT)?;
+        add_threat(vm, manager, params, threat, WHAT)
+    })();
+    match run {
+        Ok(()) => Ok(()),
+        Err(e) if marks(vm) != entry => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) => Err(e),
     }
-    if let Some(class) = damage_type
-        && caused_by_world_materialize(vm, class, WHAT)?
-    {
-        return Ok(());
-    }
-    resident(vm, params)?;
-    let base_weight = scalar_float(vm, params, "EnemyDamagesPlayerWeight", WHAT)?.1;
-    if vm.service::<ThreatModelNoOp>().is_some() {
-        vm.log.push(THREAT_LINE.to_string());
-        return Ok(());
-    }
-    let threat = calculate_threat(vm, params, player, enemy, base_weight, WHAT)?;
-    add_threat(vm, manager, params, threat, WHAT)
 }
 
 /// `PlayerDamagedByEnemy` without a player argument (compatibility wrapper over [`player_damaged_with_player`]).

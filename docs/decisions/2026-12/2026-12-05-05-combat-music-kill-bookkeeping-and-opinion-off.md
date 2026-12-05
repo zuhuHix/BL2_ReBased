@@ -1,7 +1,7 @@
 ## 2026-12-05: Combat music, kill bookkeeping, balance display names, opinion, and WillowAIPawn IPlayerMaster in Off
 
-AI-assisted (Antigravity). Lane `IMPL-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION`, branched from `origin/main`
-(`5ecc6d82e5`). Clean room: implemented solely from the analyst verification record
+AI-assisted (Antigravity / Claude Opus 5.5). Lane `IMPL-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION`, rebased onto
+`origin/main` (`ef0b55b3e`). Clean room: implemented solely from the analyst verification record
 `docs/verification/NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` (PR #877, decision `2026-12-05-04`, with
 Approved Hub Rulings R1 and R2 extending `2026-12-04-05`); this lane did not read `Borderlands2.exe`,
 `local/analysis/`, Ghidra, or REA. No real-game session was run. **Every rule is UNVERIFIED in the running game.**
@@ -64,11 +64,12 @@ Approved Hub Rulings R1 and R2 extending `2026-12-04-05`); this lane did not rea
        any interface, run `Pawn`'s rule first, and only when that declines and the asked class is exact
        `WillowGame.IPlayerMaster`, read `WillowAIPawn.PlayerMaster` (`UNVERIFIED (fitted)`) and forward through
        `QueryInterface`.
-- **Verification:** Synthetic unit tests across `combat_music_tests.rs`, `links34_tail_tests.rs`, `opinion_tests.rs`,
-  `pawn_interface/tests.rs`, `pawn_interface/read_only_tests.rs`, and the downstream plain-`Pawn` expectation in
-  `crates/ow-skills/src/action_skill/special_move_tests.rs`; full workspace build (0 warnings), full workspace test
-  suite (4244 passed, 0 failed, 59 ignored), `tests/crate_edges_test.py` (19/19), `tools/decisions_index.py --check`,
-  and `tools/leak_gate.py`. All rules remain **UNVERIFIED** in the running game until checked with a dedicated bl-sdk
-  session.
-- **Reversibility:** Self-contained in four `crates/ow-combat` modules, their unit tests, and this decision file;
-  cleanly revertible in one commit.
+- **Verification:** Automated synthetic unit tests across `combat_music_tests.rs`, `links34_tail_tests.rs`,
+  `opinion_tests.rs`, `pawn_interface/tests.rs`, `pawn_interface/read_only_tests.rs`, and the downstream plain-`Pawn`
+  expectation in `crates/ow-skills/src/action_skill/special_move_tests.rs`; `cargo build --workspace` (0 warnings),
+  `cargo test --workspace`, `tests/crate_edges_test.py` (19/19), `tools/decisions_index.py --check --baseline origin/main`,
+  and `tools/leak_gate.py --range origin/main..HEAD`. CTest and `tools/verify_packages.py` not run (Rust-only change).
+  Visual validation N/A. `--slice-gate` and real-game session not run; all rules remain **UNVERIFIED** in the running
+  game until checked with a dedicated bl-sdk session.
+- **Reversibility:** Self-contained in four `crates/ow-combat` modules, their unit tests, one downstream test
+  expectation in `crates/ow-skills/src/action_skill/special_move_tests.rs`, and this decision file; cleanly revertible.

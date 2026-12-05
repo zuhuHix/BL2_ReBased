@@ -192,8 +192,13 @@ pub fn display_playthrough(vm: &Vm) -> Result<i32, VmError> {
     Ok(playthrough.max(-1))
 }
 
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
 }
 
 /// Validates a scalar property declaration (`array_dim == 1`) and returns `(PropId, Value, PropKind)`.
@@ -285,17 +290,26 @@ const PURE_VIRTUAL_BALANCE_CLASSES: [&str; 5] = [
 
 /// Reads `Grades[grade_index].GradeModifiers.DisplayName` on a `Grades`-bearing balance definition.
 fn grade_modifiers_display_name(vm: &Vm, balance: ObjRef, grade_index: i32, what: &str) -> Result<Option<String>, VmError> {
-    let list = match scalar_read(vm, balance, "Grades", what)? {
-        (_, Value::Array(items), PropKind::Array(inner)) if matches!(*inner, PropKind::Struct(_)) => items,
+    let (list, grade_ty) = match scalar_read(vm, balance, "Grades", what)? {
+        (_, Value::Array(items), PropKind::Array(inner)) => match *inner {
+            PropKind::Struct(ty) => (items, ty),
+            other => return Err(bad(what, format!("Grades holds {other:?}, not a struct"))),
+        },
         (_, _, kind) => return Err(bad(what, format!("Grades is declared as {kind:?}, not an array of structs"))),
     };
+    let (_, mod_kind) = struct_field_decl(vm, grade_ty, "GradeModifiers", what)?;
+    let mod_ty = match mod_kind {
+        PropKind::Struct(ty) => ty,
+        _ => return Err(bad(what, "GradeModifiers is not declared as a struct")),
+    };
+    let (_, disp_kind) = struct_field_decl(vm, mod_ty, "DisplayName", what)?;
+    if !matches!(disp_kind, PropKind::Str) {
+        return Err(bad(what, "GradeModifiers.DisplayName is not declared as a scalar string"));
+    }
     let Some(entry) = usize::try_from(grade_index).ok().and_then(|i| list.get(i)) else {
         return Ok(None);
     };
-    let (_, modifiers, mod_kind) = struct_member(vm, entry, "GradeModifiers", what)?;
-    if !matches!(mod_kind, PropKind::Struct(_)) {
-        return Err(bad(what, "GradeModifiers is not declared as a struct"));
-    }
+    let (_, modifiers, _) = struct_member(vm, entry, "GradeModifiers", what)?;
     match struct_member(vm, &modifiers, "DisplayName", what)? {
         (_, Value::Str(s), PropKind::Str) => Ok(Some(s.to_string())),
         _ => Err(bad(what, "GradeModifiers.DisplayName is not declared as a scalar string")),
@@ -366,6 +380,15 @@ pub fn display_name_at_grade(vm: &mut Vm, balance: ObjRef, grade_index: i32) -> 
         (_, _, kind) => return Err(bad(WHAT, format!("PlayThroughs is declared as {kind:?}, not an array of structs"))),
     };
     let playthrough = display_playthrough(vm)?;
+    // Preflight the fallback PlayThroughs entry BEFORE any cache write so a malformed fallback never fails post-write.
+    let index = playthrough.min(i32::try_from(list.len()).unwrap_or(i32::MAX) - 1);
+    let fallback_name = match usize::try_from(index).ok().and_then(|i| list.get(i)) {
+        Some(entry) => match struct_member(vm, entry, "DisplayName", WHAT)? {
+            (_, Value::Str(s), PropKind::Str) => s.to_string(),
+            _ => return Err(bad(WHAT, "DisplayName is not declared as a scalar string")),
+        },
+        None => String::new(),
+    };
     if playthrough >= 2
         && let Some(fixup) = playthrough_three_fixup_def(vm, WHAT)?
     {
@@ -417,12 +440,7 @@ pub fn display_name_at_grade(vm: &mut Vm, balance: ObjRef, grade_index: i32) -> 
             return Ok(disp.clone());
         }
     }
-    let index = playthrough.min(i32::try_from(list.len()).unwrap_or(i32::MAX) - 1);
-    let Some(entry) = usize::try_from(index).ok().and_then(|i| list.get(i)) else { return Ok(String::new()) };
-    match struct_member(vm, entry, "DisplayName", WHAT)? {
-        (_, Value::Str(s), PropKind::Str) => Ok(s.to_string()),
-        _ => Err(bad(WHAT, "DisplayName is not declared as a scalar string")),
-    }
+    Ok(fallback_name)
 }
 
 /// `GetDisplayNameAtGrade(0)` on `balance` (compatibility wrapper over [`display_name_at_grade`]).
@@ -789,141 +807,141 @@ pub fn notify_killed_enemy_named(vm: &mut Vm, controller: ObjRef, enemy_name: &s
     let player_class = scalar_object(vm, controller, "PlayerClass", WHAT)?;
     let player_skill_tree = scalar_object(vm, controller, "PlayerSkillTree", WHAT)?;
 
-    let mut stage1_new_total: Option<i32> = None;
-    let mut achievements_to_unlock: Vec<u8> = Vec::new();
-    if let (Some(mgr), Some(p_cls), Some(p_tree)) = (skill_manager, player_class, player_skill_tree) {
-        resident(vm, p_cls)?;
-        resident(vm, p_tree)?;
-        if let Some(action_skill) = resolve_action_skill(vm, p_tree, WHAT)?
-            && skill_manager_is_active(vm, mgr, controller, action_skill, WHAT)?
-        {
-            let prev_total = stat_storage.get_int(vm, STAT_ACTION_SKILL_KILLS, WHAT)?;
-            let new_total = prev_total.wrapping_add(1);
-            stage1_new_total = Some(new_total);
-            let char_name = match scalar_object(vm, p_cls, "CharacterNameId", WHAT)? {
-                Some(cid) => {
-                    resident(vm, cid)?;
-                    scalar_str(vm, cid, "CharacterName", WHAT)?
-                }
-                None => String::new(),
-            };
-            for row in &ach_rows {
-                if row.achievement != 0
-                    && row.unlock_type == AUT_ACTION_SKILL_KILL
-                    && !row.string_data.is_empty()
-                    && row.string_data.eq_ignore_ascii_case(&char_name)
-                    && row.int_data >= 1
-                    && new_total >= row.int_data
-                {
-                    achievements_to_unlock.push(row.achievement);
+    // Snapshot counters BEFORE resolve_action_skill (which may load class code or call script) and all heap commits so
+    // any NotYet returned after a write/load carries "stopped after partial writes: " once.
+    let outer_entry = marks(vm);
+    let body = (|| -> Result<(), VmError> {
+        let mut stage1_new_total: Option<i32> = None;
+        let mut achievements_to_unlock: Vec<u8> = Vec::new();
+        if let (Some(mgr), Some(p_cls), Some(p_tree)) = (skill_manager, player_class, player_skill_tree) {
+            resident(vm, p_cls)?;
+            resident(vm, p_tree)?;
+            if let Some(action_skill) = resolve_action_skill(vm, p_tree, WHAT)?
+                && skill_manager_is_active(vm, mgr, controller, action_skill, WHAT)?
+            {
+                let prev_total = stat_storage.get_int(vm, STAT_ACTION_SKILL_KILLS, WHAT)?;
+                let new_total = prev_total.wrapping_add(1);
+                stage1_new_total = Some(new_total);
+                let char_name = match scalar_object(vm, p_cls, "CharacterNameId", WHAT)? {
+                    Some(cid) => {
+                        resident(vm, cid)?;
+                        scalar_str(vm, cid, "CharacterName", WHAT)?
+                    }
+                    None => String::new(),
+                };
+                for row in &ach_rows {
+                    if row.achievement != 0
+                        && row.unlock_type == AUT_ACTION_SKILL_KILL
+                        && !row.string_data.is_empty()
+                        && row.string_data.eq_ignore_ascii_case(&char_name)
+                        && row.int_data >= 1
+                        && new_total >= row.int_data
+                    {
+                        achievements_to_unlock.push(row.achievement);
+                    }
                 }
             }
         }
-    }
 
-    // Stage 2 computation: prepend SpeedKillData, cap at 25, update CurrKillingSpree and high-water stat.
-    let best_spree = stat_storage.get_int(vm, STAT_HIGHEST_SPREE, WHAT)?;
-    let mut new_entry = vm.space.classes.struct_defaults(history_ty).map_err(|e| bad(WHAT, format!("struct defaults: {e}")))?;
-    if let Some(es) = new_entry.struct_mut() {
-        if let Some(slot) = es.fields.get_mut(victim_name_idx) {
-            *slot = Value::Str(enemy_name.into());
-        }
-        if let Some(slot) = es.fields.get_mut(victim_time_idx) {
-            *slot = Value::Float(now);
-        }
-    }
-    let mut new_history = Vec::with_capacity((old_history.len() + 1).min(RECENT_KILL_HISTORY_CAP));
-    new_history.push(new_entry);
-    let post_insert_len = old_history.len() + 1;
-    let prev_kill_time = old_history
-        .first()
-        .and_then(Value::as_struct)
-        .and_then(|s| s.fields.get(victim_time_idx))
-        .and_then(|v| match v {
-            Value::Float(t) => Some(*t),
-            _ => None,
-        });
-    for e in old_history.into_iter().take(RECENT_KILL_HISTORY_CAP - 1) {
-        new_history.push(e);
-    }
-    let within_spree = match prev_kill_time {
-        _ if post_insert_len == 1 => true,
-        Some(prev_t) => finite(WHAT, "spree elapsed", now - prev_t)? < max_spree_gap,
-        None => false,
-    };
-    let (new_spree, stage2_new_best) = if within_spree {
-        let next = curr_spree.wrapping_add(1);
-        let new_best = (next > best_spree).then_some(next);
-        (next, new_best)
-    } else {
-        (1, None)
-    };
-
-    // Stage 3 computation: AUT_SpeedyKills scan against updated RecentKillHistory.
-    for row in &ach_rows {
-        if row.unlock_type != AUT_SPEEDY_KILLS {
-            continue;
-        }
-        let cutoff = finite(WHAT, "speedy kill cutoff", now - (row.int_data as f32))?;
-        let Some(dash) = row.string_data.find('-') else { continue };
-        if dash == 0 {
-            continue;
-        }
-        let required_count = parse_c_atoi(&row.string_data[..dash]);
-        let target_name = &row.string_data[dash + 1..];
-        if !target_name.eq_ignore_ascii_case(enemy_name) {
-            continue;
-        }
-        let mut count: i32 = 0;
-        for entry in &new_history {
-            let Some(s) = entry.as_struct() else { continue };
-            let name_match = matches!(s.fields.get(victim_name_idx), Some(Value::Str(n)) if n.eq_ignore_ascii_case(enemy_name));
-            let time_match = matches!(s.fields.get(victim_time_idx), Some(Value::Float(t)) if *t >= cutoff);
-            if name_match && time_match {
-                count = count.saturating_add(1);
+        // Stage 2 computation: prepend SpeedKillData, cap at 25, update CurrKillingSpree and high-water stat.
+        let best_spree = stat_storage.get_int(vm, STAT_HIGHEST_SPREE, WHAT)?;
+        let mut new_entry = vm.space.classes.struct_defaults(history_ty).map_err(|e| bad(WHAT, format!("struct defaults: {e}")))?;
+        if let Some(es) = new_entry.struct_mut() {
+            if let Some(slot) = es.fields.get_mut(victim_name_idx) {
+                *slot = Value::Str(enemy_name.into());
+            }
+            if let Some(slot) = es.fields.get_mut(victim_time_idx) {
+                *slot = Value::Float(now);
             }
         }
-        if count >= required_count {
-            achievements_to_unlock.push(row.achievement);
+        let mut new_history = Vec::with_capacity((old_history.len() + 1).min(RECENT_KILL_HISTORY_CAP));
+        new_history.push(new_entry);
+        let post_insert_len = old_history.len() + 1;
+        let prev_kill_time = old_history
+            .first()
+            .and_then(Value::as_struct)
+            .and_then(|s| s.fields.get(victim_time_idx))
+            .and_then(|v| match v {
+                Value::Float(t) => Some(*t),
+                _ => None,
+            });
+        for e in old_history.into_iter().take(RECENT_KILL_HISTORY_CAP - 1) {
+            new_history.push(e);
         }
-    }
+        let within_spree = match prev_kill_time {
+            _ if post_insert_len == 1 => true,
+            Some(prev_t) => finite(WHAT, "spree elapsed", now - prev_t)? < max_spree_gap,
+            None => false,
+        };
+        let (new_spree, stage2_new_best) = if within_spree {
+            let next = curr_spree.wrapping_add(1);
+            let new_best = (next > best_spree).then_some(next);
+            (next, new_best)
+        } else {
+            (1, None)
+        };
 
-    // Filter achievements by ClientUnlockAchievement's own 1..100 guard and check R2 sink BEFORE any writes.
-    let valid_unlocks: Vec<u8> = achievements_to_unlock.into_iter().filter(|&id| id > 0 && id < 100).collect();
-    let headless_ok = vm.parity == ParityMode::Off && vm.service::<crate::bleed_natives::HeadlessPresentation>().is_some();
-    if !valid_unlocks.is_empty() && !headless_ok {
-        return Err(NotYet::not_ported(ACHIEVEMENT_UNLOCK_NOT_PORTED, RECORD_GAPS).into());
-    }
+        // Stage 3 computation: AUT_SpeedyKills scan against updated RecentKillHistory.
+        for row in &ach_rows {
+            if row.unlock_type != AUT_SPEEDY_KILLS {
+                continue;
+            }
+            let cutoff = finite(WHAT, "speedy kill cutoff", now - (row.int_data as f32))?;
+            let Some(dash) = row.string_data.find('-') else { continue };
+            if dash == 0 {
+                continue;
+            }
+            let required_count = parse_c_atoi(&row.string_data[..dash]);
+            let target_name = &row.string_data[dash + 1..];
+            if !target_name.eq_ignore_ascii_case(enemy_name) {
+                continue;
+            }
+            let mut count: i32 = 0;
+            for entry in &new_history {
+                let Some(s) = entry.as_struct() else { continue };
+                let name_match = matches!(s.fields.get(victim_name_idx), Some(Value::Str(n)) if n.eq_ignore_ascii_case(enemy_name));
+                let time_match = matches!(s.fields.get(victim_time_idx), Some(Value::Float(t)) if *t >= cutoff);
+                if name_match && time_match {
+                    count = count.saturating_add(1);
+                }
+            }
+            if count >= required_count {
+                achievements_to_unlock.push(row.achievement);
+            }
+        }
 
-    // Apply stat mutations into stat_storage before commit.
-    let mut stats_dirty = false;
-    if let Some(total) = stage1_new_total {
-        stat_storage.set_int(vm, STAT_ACTION_SKILL_KILLS, total, WHAT)?;
-        stats_dirty = true;
-    }
-    if let Some(best) = stage2_new_best {
-        stat_storage.set_int(vm, STAT_HIGHEST_SPREE, best, WHAT)?;
-        stats_dirty = true;
-    }
+        // Filter achievements by ClientUnlockAchievement's own 1..100 guard and check R2 sink BEFORE any heap writes.
+        let valid_unlocks: Vec<u8> = achievements_to_unlock.into_iter().filter(|&id| id > 0 && id < 100).collect();
+        let headless_ok = vm.parity == ParityMode::Off && vm.service::<crate::bleed_natives::HeadlessPresentation>().is_some();
+        if !valid_unlocks.is_empty() && !headless_ok {
+            return Err(NotYet::not_ported(ACHIEVEMENT_UNLOCK_NOT_PORTED, RECORD_GAPS).into());
+        }
 
-    // Commit all heap writes wrapped with partial-writes guard.
-    let entry = marks(vm);
-    let commit = (|| -> Result<(), VmError> {
+        // Apply stat mutations into stat_storage before commit.
+        let mut stats_dirty = false;
+        if let Some(total) = stage1_new_total {
+            stat_storage.set_int(vm, STAT_ACTION_SKILL_KILLS, total, WHAT)?;
+            stats_dirty = true;
+        }
+        if let Some(best) = stage2_new_best {
+            stat_storage.set_int(vm, STAT_HIGHEST_SPREE, best, WHAT)?;
+            stats_dirty = true;
+        }
+
+        // Commit all heap writes.
         if stats_dirty {
             vm.space.write(player_stats, PropAddr::scalar(stat_storage.prop), Value::array(stat_storage.entries))?;
         }
         vm.space.write(controller, PropAddr::scalar(p_history), Value::array(new_history))?;
         vm.space.write(controller, PropAddr::scalar(p_spree), Value::Int(new_spree))?;
+        for ach_id in valid_unlocks {
+            vm.log.push(achievement_headless_line(ach_id));
+        }
         Ok(())
     })();
-    match commit {
-        Ok(()) => {
-            for ach_id in valid_unlocks {
-                vm.log.push(achievement_headless_line(ach_id));
-            }
-            Ok(())
-        }
-        Err(e) if marks(vm) != entry => Err(ow_world::pools::after_partial_writes(e)),
+    match body {
+        Ok(()) => Ok(()),
+        Err(e) if marks(vm) != outer_entry => Err(ow_world::pools::after_partial_writes(e)),
         Err(e) => Err(e),
     }
 }
