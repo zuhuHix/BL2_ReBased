@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-PAWN-INTERFACE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-pawn-interface-gaps from main
+36afe7232):** AI-assisted (Antigravity). `NATIVE_PAWN_INTERFACE_GAPS.md` records a complete 193-class virtual-table
+census across the nine cooked script packages and supplies clean-room `QueryInterface` rules closing all 16 remaining
+`NotRead` stops in `crates/ow-combat/src/pawn_interface.rs` (8) and `crates/ow-combat/src/pawn_interface/read_only.rs`
+(8), plus a read-only form for `Engine.ActorComponent` and the previously undiscovered `WillowGame.WillowWeaponPawn`
+override: (1) all 160 `ActorComponent` classes share one read-only rule (retiring `COMPONENT_RULE_CLASSES`; keeping
+the unattached-AI-component guard reclassified from `NotRead` to `NotPorted` across the `AIComponent` subtree); (2) all
+12 `Controller` classes are covered (`MyWillowPawn` on `WillowMind` and `WillowPlayerController`, `Pawn` on the other 8
+native classes; `WillowPlayerController` adds an exact `WillowGame.IWeatherBehavior` fallback via `Controller.Pawn` or
+`Vehicle.Driver`; retiring `Engine.PlayerController` `NotRead`, `OPEN_ANSWERS`, and `ClassPolicy`); (3) all 21 `Pawn`
+classes are covered (`WillowAIPawn` `PlayerMaster` for exact `WillowGame.IPlayerMaster`; `WillowVehicle` `IAnimBehavior`
+via `Mesh` and AI-controlled `IAIInterface` via `Controller` with `Pawn` fallback; `WillowWeaponPawn` exact
+`Engine.IBalancedActor` via `MyVehicle` without `Pawn` fallback); and (4) unloaded handle and undefined/unresolved
+interface-layout refusals are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-57`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
