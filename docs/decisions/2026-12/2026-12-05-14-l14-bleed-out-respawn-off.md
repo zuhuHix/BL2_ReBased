@@ -7,7 +7,9 @@ L14-R2, and L14-R3 Option A); this lane did not read `Borderlands2.exe`, `local/
 real-game session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
 
 **Merge dependency:** depends on docs PR #884 (`docs/decisions/2026-12/2026-12-05-11-native-l14-bleed-out-respawn.md`
-and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) landing first so every cross-reference resolves on `main`.
+and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) and docs PR #831
+(`docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6) landing first so every cross-reference
+resolves on `main`.
 
 - **Problem:** Link 14 (`bleed_out_respawn`, `bleed:50`) still stopped on unread/partial/placeholder natives across the
   bleed-out death camera, ragdoll init/term, resurrection teleport, and respawn dialog path: `Actor.Trace` refused
@@ -29,12 +31,18 @@ and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) landing first so every 
     `NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`, and returns `None`; `bTraceActors == true`, any geometry-bearing
     `SpawnCollision`, or leaving the service disabled preserves `NO_BOUNDS`.
   - **`crates/ow-combat/src/bleed_natives.rs` (+ `bleed_natives_tests.rs`):** implemented approved Hub ruling
-    **L14-R3 Option A** (`2026-12-05-11` extending `2026-12-04-05`): when `HeadlessNoGeometryTeleport` is enabled, no
-    collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`), `Base` is `None`, and `Attached`
-    is empty, `Actor.SetLocation` commits `bJustTeleported = true` and `Location = NewLocation`, logs
-    `SET_LOCATION_HEADLESS_LINE`, and returns `true`; strict `LayerAbsent`/`NotRead` refusals remain whenever geometry
-    is held, `Base`/`Attached` is non-empty, or `HeadlessNoGeometryTeleport` is off. Extracted `preflight_set_hidden` /
-    `commit_set_hidden` helpers for shared write-free preflight.
+    **L14-R3 Option A** (`2026-12-05-11` extending `2026-12-04-05`) and recursive `Attached` actor movement from
+    `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6 (PR #831; `UNVERIFIED`): when
+    `HeadlessNoGeometryTeleport` is enabled, no collision geometry is held (`collision_model` is `None` or
+    `holds_no_geometry()`), and root `Base` is `None`, `far_move` (`Actor.SetLocation` and
+    `WillowPlayerController.NoFailSetPawnLocation`) recursively plans every non-`None` entry of `Attached` by
+    `DestLocation - OldLocation` (`bAttachedMove = true`, same `no_check`, `DetSet<ObjRef>` cycle/duplicate guard, max
+    depth 64, static/immovable children skipped with zero writes to their subtree, and Step 6 `RelativeLocation`
+    recomputation for moved children with `Base != None`, `!bHardAttach`, `Physics != PHYS_Interpolating`, and
+    `BaseSkelComponent == None`), validating and `check_write`-dry-running the full tree before logging or committing
+    any write; strict `LayerAbsent`/`NotRead` refusals remain whenever geometry is held, root `Base` is non-`None`, an
+    `Attached` child is unloaded/colliding-without-headless-teleport/cyclic, or `HeadlessNoGeometryTeleport` is off.
+    Extracted `preflight_set_hidden` / `commit_set_hidden` helpers for shared write-free preflight.
   - **New module `crates/ow-combat/src/l14_respawn_tail.rs` (`pub mod l14_respawn_tail;` in `lib.rs`, wired into
     `crates/ow-combat/src/go_down.rs`):** binds all 19 Link 14 tail natives in `ParityMode::Off` with write-free,
     load-free preflight and zero `audit_native_shadows()` conflicts:
@@ -77,8 +85,10 @@ and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) landing first so every 
     `NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`, returns `None`; `bTraceActors=true` and `holds_no_geometry() == false`
     still refuse `NO_BOUNDS`; `ParityMode::Reference` refuses registration).
   - `crates/ow-combat/src/bleed_natives_tests.rs`: updated §7 item 10 for approved L14-R3 Option A (`Actor.SetLocation`
-    succeeds and logs under `HeadlessNoGeometryTeleport` with no geometry and clear `Base`/`Attached`, and still
-    refuses with `Base != None`, held geometry, or setting off).
+    succeeds and logs under `HeadlessNoGeometryTeleport` with no geometry and clear root `Base`, and still refuses with
+    `Base != None`, held geometry, or setting off) and added recursive `Attached` move tests (#831 §3.1 steps 5–6:
+    root + child + grandchild + `None` slot + `RelativeLocation` recompute/preservation, static/immovable child subtree
+    skip, and write-free refusal on unloaded child, colliding child, held geometry, and cycles).
 - **Verified:** automated `cargo build --workspace` (0 warnings), `cargo test --workspace`, `tests/crate_edges_test.py`,
   `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py --range origin/main..HEAD` (0
   errors, 0 warnings); exact counts reported in the lane hand-back.

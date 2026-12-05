@@ -279,13 +279,16 @@ fn fx(mode: ParityMode) -> Fx {
             decl(vm, "WorldInfo", o.clone()),
             decl(vm, "Owner", o.clone()),
             decl(vm, "Base", o.clone()),
+            decl(vm, "BaseSkelComponent", o.clone()),
             decl(vm, "Attached", o_arr.clone()),
             decl(vm, "Components", o_arr.clone()),
             decl(vm, "Location", PropKind::Struct(vector_sid)),
+            decl(vm, "RelativeLocation", PropKind::Struct(vector_sid)),
             decl(vm, "Rotation", PropKind::Struct(rotator_sid)),
             decl(vm, "Physics", PropKind::Byte { enum_: Some(phys_enum) }),
             decl(vm, "bStatic", PropKind::Bool),
             decl(vm, "bMovable", PropKind::Bool),
+            decl(vm, "bHardAttach", PropKind::Bool),
             decl(vm, "bDeleteMe", PropKind::Bool),
             decl(vm, "bHidden", PropKind::Bool),
             decl(vm, "bNetDirty", PropKind::Bool),
@@ -1211,8 +1214,8 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     ));
     assert_eq!(counters(&g.vm), before);
 
-    // 10h. Non-empty Attached array containing only None entries -> NotRead, zero writes on SetLocation,
-    // NoFailSetPawnLocation, and SetRotation.
+    // 10h. Non-empty Attached array containing only None entries: SetLocation and NoFailSetPawnLocation skip None
+    // entries cleanly (#831 §3.1 step 5), while SetRotation still refuses with NotRead and zero writes.
     let mut a = fx(ParityMode::Off);
     let awpc = make(&mut a.vm, a.willow_player_controller, "AWPC");
     let apawn = make(&mut a.vm, a.willow_player_pawn, "APawn");
@@ -1220,16 +1223,19 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     set(&mut a.vm, apawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
     set(&mut a.vm, apawn, "Attached", Value::array(vec![Value::Object(None)])).unwrap();
     let aloc = vec_val(a.vector_sid, 9.0, 8.0, 7.0);
+    let aloc2 = vec_val(a.vector_sid, 12.0, 13.0, 14.0);
     let arot = rot_val(a.rotator_sid, 11, 22, 33);
+    assert_eq!(a.vm.call(a.f_set_loc, Some(apawn), vec![aloc.clone()]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(&mut a.vm, apawn, "Location").unwrap(), Some(aloc));
+    assert_eq!(get(&mut a.vm, apawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(
+        a.vm.call(a.f_no_fail_loc, Some(awpc), vec![Value::Object(Some(apawn)), aloc2.clone()])
+            .unwrap()
+            .ret,
+        Value::Bool(true)
+    );
+    assert_eq!(get(&mut a.vm, apawn, "Location").unwrap(), Some(aloc2));
     let before = counters(&a.vm);
-    assert!(matches!(
-        a.vm.call(a.f_set_loc, Some(apawn), vec![aloc.clone()]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-    assert!(matches!(
-        a.vm.call(a.f_no_fail_loc, Some(awpc), vec![Value::Object(Some(apawn)), aloc]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
     assert!(matches!(
         a.vm.call(a.f_set_rot, Some(apawn), vec![arot]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
@@ -1242,6 +1248,218 @@ fn set_location_no_fail_location_and_set_rotation_respect_teleport_and_geometry_
     assert!(!r.vm.is_bound(r.f_set_loc));
     assert!(!r.vm.is_bound(r.f_no_fail_loc));
     assert!(!r.vm.is_bound(r.f_set_rot));
+}
+
+/// #831 §3.1 steps 5–6: `far_move` recursively moves `Attached` children and grandchildren (skipping `None` slots),
+/// sets `bJustTeleported`, recomputes `RelativeLocation` when `Base != None && !bHardAttach && Physics !=
+/// PHYS_Interpolating && BaseSkelComponent == None`, and preserves `RelativeLocation` otherwise.
+#[test]
+fn far_move_recursively_moves_attached_tree_and_recomputes_relative_location() {
+    let mut x = fx(ParityMode::Off);
+    let root = make(&mut x.vm, x.willow_player_pawn, "Root");
+    let child = make(&mut x.vm, x.willow_player_pawn, "Child");
+    let grand = make(&mut x.vm, x.willow_player_pawn, "Grand");
+    let hard_child = make(&mut x.vm, x.willow_player_pawn, "HardChild");
+    let skel_child = make(&mut x.vm, x.willow_player_pawn, "SkelChild");
+    let interp_child = make(&mut x.vm, x.willow_player_pawn, "InterpChild");
+    let ext_child = make(&mut x.vm, x.willow_player_pawn, "ExtChild");
+    let stationary_base = make(&mut x.vm, x.willow_player_pawn, "StationaryBase");
+    let skel_comp = make(&mut x.vm, x.other_component, "SkelComp");
+
+    for a in [root, child, grand, hard_child, skel_child, interp_child, ext_child, stationary_base] {
+        set(&mut x.vm, a, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut x.vm, a, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    }
+
+    set(&mut x.vm, root, "Location", vec_val(x.vector_sid, 10.0, 20.0, 30.0)).unwrap();
+    set(&mut x.vm, child, "Location", vec_val(x.vector_sid, 15.0, 25.0, 35.0)).unwrap();
+    set(&mut x.vm, child, "Base", Value::Object(Some(root))).unwrap();
+    set(&mut x.vm, child, "RelativeLocation", vec_val(x.vector_sid, 999.0, 999.0, 999.0)).unwrap();
+
+    set(&mut x.vm, grand, "Location", vec_val(x.vector_sid, 17.0, 28.0, 40.0)).unwrap();
+    set(&mut x.vm, grand, "Base", Value::Object(Some(child))).unwrap();
+    set(&mut x.vm, grand, "RelativeLocation", vec_val(x.vector_sid, 888.0, 888.0, 888.0)).unwrap();
+
+    set(&mut x.vm, hard_child, "Location", vec_val(x.vector_sid, 11.0, 21.0, 31.0)).unwrap();
+    set(&mut x.vm, hard_child, "Base", Value::Object(Some(root))).unwrap();
+    set(&mut x.vm, hard_child, "bHardAttach", Value::Bool(true)).unwrap();
+    set(&mut x.vm, hard_child, "RelativeLocation", vec_val(x.vector_sid, 1.0, 2.0, 3.0)).unwrap();
+
+    set(&mut x.vm, skel_child, "Location", vec_val(x.vector_sid, 12.0, 22.0, 32.0)).unwrap();
+    set(&mut x.vm, skel_child, "Base", Value::Object(Some(root))).unwrap();
+    set(&mut x.vm, skel_child, "BaseSkelComponent", Value::Object(Some(skel_comp))).unwrap();
+    set(&mut x.vm, skel_child, "RelativeLocation", vec_val(x.vector_sid, 4.0, 5.0, 6.0)).unwrap();
+
+    set(&mut x.vm, interp_child, "Location", vec_val(x.vector_sid, 13.0, 23.0, 33.0)).unwrap();
+    set(&mut x.vm, interp_child, "Base", Value::Object(Some(root))).unwrap();
+    set(&mut x.vm, interp_child, "Physics", Value::Byte(3)).unwrap(); // PHYS_Interpolating in fx()
+    set(&mut x.vm, interp_child, "RelativeLocation", vec_val(x.vector_sid, 7.0, 8.0, 9.0)).unwrap();
+
+    set(&mut x.vm, stationary_base, "Location", vec_val(x.vector_sid, 100.0, 100.0, 100.0)).unwrap();
+    set(&mut x.vm, ext_child, "Location", vec_val(x.vector_sid, 14.0, 24.0, 34.0)).unwrap();
+    set(&mut x.vm, ext_child, "Base", Value::Object(Some(stationary_base))).unwrap();
+
+    set(&mut x.vm, child, "Attached", Value::array(vec![Value::Object(None), Value::Object(Some(grand))])).unwrap();
+    set(
+        &mut x.vm,
+        root,
+        "Attached",
+        Value::array(vec![
+            Value::Object(None),
+            Value::Object(Some(child)),
+            Value::Object(Some(hard_child)),
+            Value::Object(Some(skel_child)),
+            Value::Object(Some(interp_child)),
+            Value::Object(Some(ext_child)),
+        ]),
+    )
+    .unwrap();
+
+    // Move root by delta = (+100, +200, +300) -> (110, 220, 330).
+    let dest = vec_val(x.vector_sid, 110.0, 220.0, 330.0);
+    assert_eq!(x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]).unwrap().ret, Value::Bool(true));
+
+    assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(dest));
+    assert_eq!(get(&mut x.vm, child, "Location").unwrap(), Some(vec_val(x.vector_sid, 115.0, 225.0, 335.0)));
+    assert_eq!(get(&mut x.vm, grand, "Location").unwrap(), Some(vec_val(x.vector_sid, 117.0, 228.0, 340.0)));
+    assert_eq!(get(&mut x.vm, hard_child, "Location").unwrap(), Some(vec_val(x.vector_sid, 111.0, 221.0, 331.0)));
+    assert_eq!(get(&mut x.vm, skel_child, "Location").unwrap(), Some(vec_val(x.vector_sid, 112.0, 222.0, 332.0)));
+    assert_eq!(get(&mut x.vm, interp_child, "Location").unwrap(), Some(vec_val(x.vector_sid, 113.0, 223.0, 333.0)));
+    assert_eq!(get(&mut x.vm, ext_child, "Location").unwrap(), Some(vec_val(x.vector_sid, 114.0, 224.0, 334.0)));
+
+    for moved in [root, child, grand, hard_child, skel_child, interp_child, ext_child] {
+        assert_eq!(get(&mut x.vm, moved, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    }
+    // Recomputed RelativeLocation for non-hard, non-skel, non-interpolating children.
+    assert_eq!(get(&mut x.vm, child, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 5.0, 5.0, 5.0)));
+    assert_eq!(get(&mut x.vm, grand, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 2.0, 3.0, 5.0)));
+    assert_eq!(get(&mut x.vm, ext_child, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 14.0, 124.0, 234.0)));
+    // Preserved RelativeLocation for hard-attached, skel-attached, and PHYS_Interpolating children.
+    assert_eq!(get(&mut x.vm, hard_child, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 1.0, 2.0, 3.0)));
+    assert_eq!(get(&mut x.vm, skel_child, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 4.0, 5.0, 6.0)));
+    assert_eq!(get(&mut x.vm, interp_child, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 7.0, 8.0, 9.0)));
+}
+
+/// #831 §3.1 step 1 + step 5: a static/immovable `Attached` child skips moving with zero writes to itself and its
+/// subtree while the root actor still moves.
+#[test]
+fn far_move_skips_static_or_immovable_attached_child_subtree_while_moving_root() {
+    let mut x = fx(ParityMode::Off);
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    actors.begin_play();
+    x.vm.add_service(actors).unwrap();
+
+    let root = make(&mut x.vm, x.willow_player_pawn, "Root");
+    let static_child = make(&mut x.vm, x.willow_player_pawn, "StaticChild");
+    let nested_grand = make(&mut x.vm, x.willow_player_pawn, "NestedGrand");
+
+    set(&mut x.vm, root, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, root, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut x.vm, static_child, "bStatic", Value::Bool(true)).unwrap();
+    set(&mut x.vm, static_child, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, static_child, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut x.vm, static_child, "Location", vec_val(x.vector_sid, 5.0, 5.0, 5.0)).unwrap();
+    set(&mut x.vm, static_child, "Base", Value::Object(Some(root))).unwrap();
+    set(&mut x.vm, static_child, "RelativeLocation", vec_val(x.vector_sid, 42.0, 42.0, 42.0)).unwrap();
+
+    set(&mut x.vm, nested_grand, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, nested_grand, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut x.vm, nested_grand, "Location", vec_val(x.vector_sid, 6.0, 6.0, 6.0)).unwrap();
+
+    set(&mut x.vm, static_child, "Attached", Value::array(vec![Value::Object(Some(nested_grand))])).unwrap();
+    set(&mut x.vm, root, "Attached", Value::array(vec![Value::Object(Some(static_child))])).unwrap();
+
+    let dest = vec_val(x.vector_sid, 50.0, 60.0, 70.0);
+    assert_eq!(x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]).unwrap().ret, Value::Bool(true));
+
+    assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(dest));
+    assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, static_child, "Location").unwrap(), Some(vec_val(x.vector_sid, 5.0, 5.0, 5.0)));
+    assert_eq!(get(&mut x.vm, static_child, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(&mut x.vm, static_child, "RelativeLocation").unwrap(), Some(vec_val(x.vector_sid, 42.0, 42.0, 42.0)));
+    assert_eq!(get(&mut x.vm, nested_grand, "Location").unwrap(), Some(vec_val(x.vector_sid, 6.0, 6.0, 6.0)));
+    assert_eq!(get(&mut x.vm, nested_grand, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+}
+
+/// Strict two-phase atomicity on recursive `Attached` moves: unloaded child, colliding child without headless
+/// no-geometry teleport, colliding child with held geometry, and cycles in `Attached` all refuse write-free.
+#[test]
+fn far_move_attached_errors_refuse_write_free() {
+    let mut x = fx(ParityMode::Off);
+    let root = make(&mut x.vm, x.willow_player_pawn, "Root");
+    set(&mut x.vm, root, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, root, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    let orig_loc = vec_val(x.vector_sid, 1.0, 2.0, 3.0);
+    let dest = vec_val(x.vector_sid, 90.0, 80.0, 70.0);
+    set(&mut x.vm, root, "Location", orig_loc.clone()).unwrap();
+
+    // (a) Unloaded Attached child -> NotRead, zero writes.
+    let lazy_child = x
+        .vm
+        .space
+        .alloc_stand_in(x.willow_player_pawn, "LazyChild", Origin::Default { class: x.willow_player_pawn })
+        .unwrap();
+    set(&mut x.vm, root, "Attached", Value::array(vec![Value::Object(Some(lazy_child))])).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(orig_loc.clone()));
+    assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+
+    // (b) Colliding Attached child without HeadlessNoGeometryTeleport -> NotRead, zero writes.
+    let col_child = make(&mut x.vm, x.willow_player_pawn, "ColChild");
+    set(&mut x.vm, col_child, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, col_child, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut x.vm, col_child, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut x.vm, root, "Attached", Value::array(vec![Value::Object(Some(col_child))])).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(orig_loc.clone()));
+    assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+
+    // (c) Cycle in Attached (root -> child -> root) -> NotRead, zero writes.
+    let cyc_child = make(&mut x.vm, x.willow_player_pawn, "CycleChild");
+    set(&mut x.vm, cyc_child, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut x.vm, cyc_child, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut x.vm, cyc_child, "Attached", Value::array(vec![Value::Object(Some(root))])).unwrap();
+    set(&mut x.vm, root, "Attached", Value::array(vec![Value::Object(Some(cyc_child))])).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(orig_loc.clone()));
+    assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+
+    // (d) Colliding Attached child with WithGeometry + HeadlessNoGeometryTeleport ON -> NotRead, zero writes.
+    let mut g = fx(ParityMode::Off);
+    install_collision(&mut g.vm, Rc::new(WithGeometry)).unwrap();
+    enable_headless_no_geometry_teleport(&mut g.vm).unwrap();
+    let groot = make(&mut g.vm, g.willow_player_pawn, "GRoot");
+    let gchild = make(&mut g.vm, g.willow_player_pawn, "GChild");
+    set(&mut g.vm, groot, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut g.vm, groot, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut g.vm, gchild, "bMovable", Value::Bool(true)).unwrap();
+    set(&mut g.vm, gchild, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+    set(&mut g.vm, gchild, "bCollideActors", Value::Bool(true)).unwrap();
+    set(&mut g.vm, groot, "Attached", Value::array(vec![Value::Object(Some(gchild))])).unwrap();
+    let gdest = vec_val(g.vector_sid, 20.0, 30.0, 40.0);
+    let before = counters(&g.vm);
+    assert!(matches!(
+        g.vm.call(g.f_set_loc, Some(groot), vec![gdest]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&g.vm), before);
 }
 
 /// §7 item 12: `WillowPawn.RefreshPawnGearLikenessComponents`

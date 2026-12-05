@@ -15,13 +15,15 @@
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
 //!   teleport stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
 //!   `Actor.SetLocation` (approved Hub ruling L14-R3 Option A, decision `2026-12-05-11` extending `2026-12-04-05`) ONLY
-//!   when no collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`) and `Base` is
-//!   `None` with `Attached` empty. Default off; refuses with typed `LayerAbsent` / `NotRead` whenever geometry is held
-//!   or the setting is off.
+//!   when no collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`) and root `Base` is
+//!   `None` (`Attached` actors are moved recursively per `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1 steps 5–6,
+//!   PR #831, under the same geometry/teleport checks). Default off; refuses with typed `LayerAbsent` / `NotRead`
+//!   whenever geometry is held or the setting is off.
 //!
 //! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
 //! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
 
+use ow_core::detmap::{DetMap, DetSet};
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
@@ -792,7 +794,10 @@ fn term_ragdoll(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // §5.10 Actor.SetLocation / WillowPlayerController.NoFailSetPawnLocation
 // ---------------------------------------------------------------------------------------------------------------
 
-fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<(), VmError> {
+const MAX_ATTACHED_MOVE_DEPTH: usize = 64;
+const PHYS_INTERPOLATING: u8 = 7;
+
+fn vector_xyz(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<[f32; 3], VmError> {
     let Value::Struct(st) = v else {
         return Err(bad(what, format!("expected a Vector struct, got {}", v.kind_name())));
     };
@@ -804,7 +809,8 @@ fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result
         .classes
         .struct_layout(st.ty)
         .ok_or_else(|| bad(what, "Vector struct has no layout"))?;
-    for axis in ["X", "Y", "Z"] {
+    let mut out = [0.0f32; 3];
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
         let name = vm
             .space
             .names
@@ -817,35 +823,142 @@ fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result
             return Err(bad(what, format!("Vector.{axis} is not a scalar float")));
         }
         match st.fields.get(idx as usize) {
-            Some(Value::Float(f)) if f.is_finite() => {}
+            Some(Value::Float(f)) if f.is_finite() => out[i] = *f,
             Some(Value::Float(_)) => return Err(bad(what, format!("Vector.{axis} is not finite"))),
             _ => return Err(bad(what, format!("Vector.{axis} is not a float"))),
         }
     }
-    Ok(())
+    Ok(out)
 }
 
-fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &str) -> Result<bool, VmError> {
-    resident(vm, target)?;
-    let (_, b_static) = read_bool(vm, target, "bStatic", what)?;
-    let (_, b_movable) = read_bool(vm, target, "bMovable", what)?;
-    let (_, b_collide_world) = read_bool(vm, target, "bCollideWorld", what)?;
-    let (_, b_collide_placing) = read_bool(vm, target, "bCollideWhenPlacing", what)?;
-    let (_, b_no_encroach) = read_bool(vm, target, "bNoEncroachCheck", what)?;
-    let (_, b_collide_actors) = read_bool(vm, target, "bCollideActors", what)?;
-    let (p_teleported, _) = read_bool(vm, target, "bJustTeleported", what)?;
-    let (p_loc, loc_sid, _) = read_struct(vm, target, "Location", what)?;
-    let (_, base) = read_obj(vm, target, "Base", what)?;
-    let (_, attached) = read_obj_array(vm, target, "Attached", what)?;
+fn build_vector(vm: &Vm, sid: StructId, xyz: [f32; 3], what: &str) -> Result<Value, VmError> {
+    if !xyz.iter().all(|f| f.is_finite()) {
+        return Err(bad(what, "computed Vector component is not finite"));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| bad(what, "Vector struct has no layout"))?;
+    let Value::Struct(st) = vm.space.classes.zero_value(&PropKind::Struct(sid)) else {
+        return Err(bad(what, "Vector struct zero value is not a struct"));
+    };
+    let mut fields = st.fields.clone();
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+        let name = vm
+            .space
+            .names
+            .find(axis)
+            .ok_or_else(|| bad(what, format!("Vector declares no {axis}")))?;
+        let (idx, decl) = layout
+            .field(name)
+            .ok_or_else(|| bad(what, format!("Vector declares no {axis}")))?;
+        if !matches!(decl.kind, PropKind::Float) || decl.array_dim != 1 {
+            return Err(bad(what, format!("Vector.{axis} is not a scalar float")));
+        }
+        let slot = fields
+            .get_mut(idx as usize)
+            .ok_or_else(|| bad(what, format!("Vector.{axis} index out of bounds")))?;
+        *slot = Value::Float(xyz[i]);
+    }
+    Ok(Value::structure(sid, fields))
+}
 
-    validate_vector(vm, &new_loc, loc_sid, what)?;
+fn physics_is_interpolating(vm: &Vm, decl: &PropertyDecl, mode: u8, what: &str) -> Result<bool, VmError> {
+    let PropKind::Byte { enum_: Some(eid) } = decl.kind else {
+        return Ok(mode == PHYS_INTERPOLATING);
+    };
+    let layout = vm
+        .space
+        .classes
+        .enum_layout(eid)
+        .ok_or_else(|| bad(what, "Physics enum has no layout"))?;
+    let Some(name_id) = layout.values().get(mode as usize) else {
+        return Err(bad(what, format!("Physics byte {mode} is out of enum range")));
+    };
+    Ok(vm.space.names.text(*name_id).eq_ignore_ascii_case("PHYS_Interpolating"))
+}
 
-    if (b_static || !b_movable) && world_begun_play(vm)? {
-        return Ok(false);
+struct RelLocPending {
+    child: ObjRef,
+    base_ref: ObjRef,
+    child_new_xyz: [f32; 3],
+    p_rel: PropId,
+    rel_sid: StructId,
+}
+
+#[derive(Default)]
+struct FarMovePlan {
+    writes: Vec<(ObjRef, PropId, Value)>,
+    planned_locs: DetMap<ObjRef, [f32; 3]>,
+    pending_rel: Vec<RelLocPending>,
+    visited: DetSet<ObjRef>,
+    used_headless_teleport: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_far_move_node(
+    vm: &Vm,
+    actor: ObjRef,
+    dest_override: Option<Value>,
+    delta: [f32; 3],
+    no_check: bool,
+    attached_move: bool,
+    depth: usize,
+    can_headless_teleport: bool,
+    world_begun: bool,
+    what: &str,
+    plan: &mut FarMovePlan,
+) -> Result<bool, VmError> {
+    if depth > MAX_ATTACHED_MOVE_DEPTH {
+        return Err(NotYet::not_read(
+            format!("{what}: Attached hierarchy exceeds max depth {MAX_ATTACHED_MOVE_DEPTH}"),
+            RECORD,
+        )
+        .into());
+    }
+    resident(vm, actor)?;
+    if !plan.visited.insert(actor) {
+        return Err(NotYet::not_read(format!("{what}: cycle or duplicate actor in Attached"), RECORD).into());
     }
 
+    let (_, b_static) = read_bool(vm, actor, "bStatic", what)?;
+    let (_, b_movable) = read_bool(vm, actor, "bMovable", what)?;
+    let (_, b_collide_world) = read_bool(vm, actor, "bCollideWorld", what)?;
+    let (_, b_collide_placing) = read_bool(vm, actor, "bCollideWhenPlacing", what)?;
+    let (_, b_no_encroach) = read_bool(vm, actor, "bNoEncroachCheck", what)?;
+    let (_, b_collide_actors) = read_bool(vm, actor, "bCollideActors", what)?;
+    let (p_teleported, _) = read_bool(vm, actor, "bJustTeleported", what)?;
+    let (p_loc, loc_sid, old_loc) = read_struct(vm, actor, "Location", what)?;
+    let (_, base) = read_obj(vm, actor, "Base", what)?;
+    let (_, attached) = read_obj_array(vm, actor, "Attached", what)?;
+
+    let old_xyz = vector_xyz(vm, &old_loc, loc_sid, what)?;
+
+    let (dest_val, dest_xyz, move_delta) = match dest_override {
+        Some(v) => {
+            let d_xyz = vector_xyz(vm, &v, loc_sid, what)?;
+            if (b_static || !b_movable) && world_begun {
+                return Ok(false);
+            }
+            let d = [d_xyz[0] - old_xyz[0], d_xyz[1] - old_xyz[1], d_xyz[2] - old_xyz[2]];
+            if !d.iter().all(|f| f.is_finite()) {
+                return Err(bad(what, "move delta is not finite"));
+            }
+            (v, d_xyz, d)
+        }
+        None => {
+            if (b_static || !b_movable) && world_begun {
+                return Ok(false);
+            }
+            let d_xyz = [old_xyz[0] + delta[0], old_xyz[1] + delta[1], old_xyz[2] + delta[2]];
+            let v = build_vector(vm, loc_sid, d_xyz, what)?;
+            (v, d_xyz, delta)
+        }
+    };
+
     let needs_spot_check = if !no_check {
-        let is_client = match resolve_world_info(vm, target, what)? {
+        let is_client = match resolve_world_info(vm, actor, what)? {
             Some(wi) => {
                 resident(vm, wi)?;
                 if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
@@ -861,7 +974,6 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
         false
     };
 
-    let can_headless_teleport = headless_no_geometry_teleport(vm)?;
     if needs_spot_check && !can_headless_teleport {
         if ow_world::placement::collision_model(vm)?.is_none() {
             return Err(NotYet::layer_absent(
@@ -878,20 +990,13 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
         .into());
     }
 
-    if base.is_some() {
+    if !attached_move && base.is_some() {
         return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), RECORD).into());
     }
-    if !attached.is_empty() {
-        return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
-    }
 
-    let teleport_line = if needs_spot_check || b_collide_actors {
+    if needs_spot_check || b_collide_actors {
         if can_headless_teleport {
-            Some(if no_check {
-                NO_FAIL_TELEPORT_HEADLESS_LINE
-            } else {
-                SET_LOCATION_HEADLESS_LINE
-            })
+            plan.used_headless_teleport = true;
         } else {
             return Err(NotYet::not_read(
                 if no_check {
@@ -903,18 +1008,109 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
             )
             .into());
         }
-    } else {
-        None
-    };
+    }
 
-    check_write(vm, target, p_teleported, &Value::Bool(true), what)?;
-    check_write(vm, target, p_loc, &new_loc, what)?;
+    // Step 6 (#831 §3.1): attached child with a Base validates attachment properties and schedules RelativeLocation
+    // recomputation when !bHardAttach && Physics != PHYS_Interpolating && BaseSkelComponent == None.
+    if attached_move
+        && let Some(base_ref) = base
+    {
+        let (_, b_hard_attach) = read_bool(vm, actor, "bHardAttach", what)?;
+        let (_, phys_decl, phys_byte) = read_byte(vm, actor, "Physics", what)?;
+        let (_, base_skel) = read_obj(vm, actor, "BaseSkelComponent", what)?;
+        let (p_rel, rel_sid, _) = read_struct(vm, actor, "RelativeLocation", what)?;
+        let phys_interp = physics_is_interpolating(vm, &phys_decl, phys_byte, what)?;
+        if !b_hard_attach && !phys_interp && base_skel.is_none() {
+            plan.pending_rel.push(RelLocPending {
+                child: actor,
+                base_ref,
+                child_new_xyz: dest_xyz,
+                p_rel,
+                rel_sid,
+            });
+        }
+    }
 
-    if let Some(line) = teleport_line {
+    check_write(vm, actor, p_teleported, &Value::Bool(true), what)?;
+    check_write(vm, actor, p_loc, &dest_val, what)?;
+
+    plan.planned_locs.insert(actor, dest_xyz);
+    plan.writes.push((actor, p_teleported, Value::Bool(true)));
+
+    // Step 5 (#831 §3.1): move every non-None entry of Attached recursively by delta with bAttachedMove = true.
+    for child in attached.into_iter().flatten() {
+        plan_far_move_node(
+            vm,
+            child,
+            None,
+            move_delta,
+            no_check,
+            true,
+            depth + 1,
+            can_headless_teleport,
+            world_begun,
+            what,
+            plan,
+        )?;
+    }
+
+    plan.writes.push((actor, p_loc, dest_val));
+    Ok(true)
+}
+
+fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &str) -> Result<bool, VmError> {
+    let can_headless_teleport = headless_no_geometry_teleport(vm)?;
+    let world_begun = world_begun_play(vm)?;
+    let mut plan = FarMovePlan::default();
+
+    let moved = plan_far_move_node(
+        vm,
+        target,
+        Some(new_loc),
+        [0.0; 3],
+        no_check,
+        false,
+        0,
+        can_headless_teleport,
+        world_begun,
+        what,
+        &mut plan,
+    )?;
+    if !moved {
+        return Ok(false);
+    }
+
+    // Complete Step 6 (#831 §3.1) preflight before any log line or write: resolve each Base's final location
+    // (planned location if Base moved in this far_move, else Base's current Location) and dry-run RelativeLocation.
+    for pending in plan.pending_rel {
+        resident(vm, pending.base_ref)?;
+        let base_final_xyz = if let Some(&planned) = plan.planned_locs.get(&pending.base_ref) {
+            planned
+        } else {
+            let (_, base_loc_sid, base_loc_val) = read_struct(vm, pending.base_ref, "Location", what)?;
+            vector_xyz(vm, &base_loc_val, base_loc_sid, what)?
+        };
+        let rel_xyz = [
+            pending.child_new_xyz[0] - base_final_xyz[0],
+            pending.child_new_xyz[1] - base_final_xyz[1],
+            pending.child_new_xyz[2] - base_final_xyz[2],
+        ];
+        let rel_val = build_vector(vm, pending.rel_sid, rel_xyz, what)?;
+        check_write(vm, pending.child, pending.p_rel, &rel_val, what)?;
+        plan.writes.push((pending.child, pending.p_rel, rel_val));
+    }
+
+    if plan.used_headless_teleport {
+        let line = if no_check {
+            NO_FAIL_TELEPORT_HEADLESS_LINE
+        } else {
+            SET_LOCATION_HEADLESS_LINE
+        };
         vm.log.push(line.to_string());
     }
-    vm.space.write(target, PropAddr::scalar(p_teleported), Value::Bool(true))?;
-    vm.space.write(target, PropAddr::scalar(p_loc), new_loc)?;
+    for (obj, prop, val) in plan.writes {
+        vm.space.write(obj, PropAddr::scalar(prop), val)?;
+    }
     Ok(true)
 }
 
