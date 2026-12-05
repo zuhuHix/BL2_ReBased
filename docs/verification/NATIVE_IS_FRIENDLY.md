@@ -18,6 +18,12 @@ the target, and a friendly target cannot be phaselocked.
 This note extends NATIVE_COMBAT_GROUNDWORK.md section 6, which gave the generic opinion rule and a low-confidence
 reading of the `WillowPawn` layer. The generic rule is confirmed here; the layer is now read and named.
 
+**Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
+section 4 closes all three remaining `hit/opinion.rs` `NotRead` gaps: non-`WillowPawn` `Engine.Pawn` subclasses inherit
+`Pawn.Allegiance` / `Pawn.GetOpinion` with no charm layer; `WillowInteractiveObject` and `WillowProjectile` are the only
+other `ITargetable` actor hierarchies (both read their `Allegiance` field and delegate to `Allegiance.GetObjectOpinion`);
+and `Class` objects plus non-targetable / non-`PawnAllegiance` objects resolve `B = None` -> `OPINION_Neutral`.
+
 ## Summary
 
 | Piece | Script declaration (from the package) | Confidence | Status |

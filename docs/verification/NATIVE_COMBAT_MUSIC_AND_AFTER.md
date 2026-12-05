@@ -9,6 +9,12 @@ here is UNVERIFIED in the running game.**
 `WillowGameInfo.GetCombatMusicManager`'s lazy creation. On main 03a8a09, which now runs #788's balance step and
 SetDefaultPhysics' rule, the spawns of links 3 and 4 also meet new stops first. This note reads both.
 
+**Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
+section 2 closes all five remaining `combat_music.rs` `NotRead` gaps (`PAWN_QUERY` via `Actor.GetAPawn()`,
+`MATERIAL_SLOTS` via `WillowEffectCoordinator` + `Mesh.SetMaterial` with proposed Hub ruling R1, `MANAGER_CLASS` and
+`DAMAGE_DEFAULT` residency/CDO boundaries, and the full `CombatMusicManager` `THREAT_MODEL` including `CalculateThreat`,
+`AddThreat`, `Update`, and `GameReplicationInfo.MusicInfo`).
+
 ## 1. Evidence
 
 - **bl-sdk live reads:** none. No session was granted.

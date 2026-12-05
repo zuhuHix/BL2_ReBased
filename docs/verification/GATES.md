@@ -149,6 +149,25 @@ pool), and `BehaviorKernel` open questions 1 to 3 (slot-number readers across th
 `ProcessDeathList` drain into `Processes` LIFO free list, per-consumer unregister sweep, and `Providers`/
 `ObjectVariables` allocators). UNVERIFIED in game.
 
+**ANALYST-COMBAT-MUSIC-KILL-BOOKKEEPING-AND-OPINION (2026-12-04, pc-hummer, docs only, on
+docs/native-combat-music-kill-bookkeeping-and-opinion from main 5ecc6d82):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md closes all 12 remaining `NotYet::NotRead` sites across four Phase 4
+`crates/ow-combat` modules: (1) `combat_music.rs` (`PAWN_QUERY` via `Actor.GetAPawn()`, `MATERIAL_SLOTS` via
+`WillowEffectCoordinator` + `Mesh.SetMaterial`, `MANAGER_CLASS` and `DAMAGE_DEFAULT` residency/CDO boundaries, and the
+full `CombatMusicManager` `THREAT_MODEL`: `CalculateThreat` with clamped `PopulationMaster.MaxActorCost * 0.01` and
+level-delta multipliers, `AddThreat` clamping/moratorium, `Update` state machine, `GameReplicationInfo.MusicInfo`, and
+`WillowSeqEvent_CombatMusicStarted`); (2) `links34_tail.rs` (`OTHER_BALANCE` across all 8 `BaseBalanceDefinition`
+subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()` + cached
+`FixupAIPawnNameIndex`, and `KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy`: action-skill kill stat +
+`AUT_ActionSkillKill`, `RecentKillHistory` capped at 25 + `CurrKillingSpree` / `STAT_PLAYER_KILLS_HIGHEST_SPREE`, and
+`AUT_SpeedyKills`); (3) `hit/opinion.rs` (complete `ITargetable` census across `Engine.Pawn`, `WillowInteractiveObject`,
+and `WillowProjectile`, plus `Class` / non-targetable objects -> `OPINION_Neutral`); and (4) `pawn_interface.rs`
+(`WillowAIPawn.QueryInterface(IPlayerMaster)` on `WillowAIPawn.PlayerMaster`, identified by layout fit, UNVERIFIED
+(fitted), with reentrancy guard). Proposes Hub
+rulings R1 (`UpdatePlayThroughMaterial` headless presentation no-op) and R2 (`ClientUnlockAchievement` headless
+presentation sink), both extending `2026-12-04-05` (Off only). No code changed, so no measured number moved. UNVERIFIED
+in game. Placeholder decision 2026-12-04-NNN (pending Hub numbering).
+
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3

@@ -9,6 +9,12 @@ is UNVERIFIED in the running game.**
 `AttributeInitializationDefinition.SetBaseValue` ("a definition it names is not loaded"), which lane E is reading. This
 note reads on past that point: link 3's lethal hit and link 4's melee swing, with `SetBaseValue` stood in.
 
+**Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
+section 3 closes all three remaining `links34_tail.rs` `NotRead` gaps (`OTHER_BALANCE` across all 8
+`BaseBalanceDefinition` subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()`
+and cached `FixupAIPawnNameIndex` lookup, and `KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy` with
+proposed Hub ruling R2 for headless `ClientUnlockAchievement`).
+
 ## 1. Evidence
 
 - **bl-sdk live reads:** none. No session was granted.
