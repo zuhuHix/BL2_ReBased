@@ -1521,3 +1521,44 @@ fn object_function_resolver_rejects_undefined_struct_param_write_free() {
     assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
+
+/// Fleet hardening: fixed-array (`array_dim > 1`) properties passed to scalar helpers (`field`, `may_need_store`,
+/// `flags_struct`, `write_field`) return `VmError::Script` write-free instead of indexing slot 0 via `PropAddr::scalar`.
+#[test]
+fn fixed_array_flag_properties_are_rejected_write_free() {
+    let mut x = fx();
+    let obj_cls = x.class("Core.Object");
+    let flag_entry = x
+        .vm
+        .space
+        .classes
+        .struct_by_path("GearboxFramework.RuleEngine.DynamicFlagInstanceData")
+        .unwrap();
+    let p_resolver = PropertyDecl::new(x.vm.space.names.intern("ValueResolver"), PropKind::Object { class: obj_cls }).with_array_dim(2);
+    let p_flags = PropertyDecl::new(
+        x.vm.space.names.intern("DynamicFlags"),
+        PropKind::Array(Box::new(PropKind::Struct(flag_entry))),
+    )
+    .with_array_dim(2);
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Toy.FixedArrayFlagObj", Some(obj_cls), vec![p_resolver, p_flags])
+        .unwrap();
+    let bad = x.vm.space.alloc(bad_cls, "BadFlagObj", None, Origin::Runtime).unwrap();
+
+    let before = x.vm.space.heap.committed_writes();
+    let err = field(&x.vm, bad, "ValueResolver").unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = may_need_store(&x.vm, bad).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = flags_struct(&x.vm, bad).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = write_field(&mut x.vm, bad, "ValueResolver", Value::Object(None)).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}

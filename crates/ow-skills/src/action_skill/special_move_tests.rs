@@ -2421,3 +2421,33 @@ fn stop_preflights_server_finished_and_callback_struct_param_before_writes() {
         assert_eq!(need(x.vm(), component, "SMDQueue").unwrap().elements().map(<[Value]>::len), Some(1));
     }
 }
+
+/// Fleet hardening: fixed-array (`array_dim > 1`) properties passed to `loaded_field`, `write`, or `record_preflight`
+/// (`bNetDirty`) return `VmError::Script` write-free instead of reading/writing slot 0 via `PropAddr::scalar`.
+#[test]
+fn fixed_array_special_move_properties_are_rejected_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = fx(ParityMode::Off);
+    let pawn_cls = x.vm().find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let p_dirty = PropertyDecl::new(x.vm().space.names.intern("bNetDirty"), PropKind::Bool).with_array_dim(2);
+    let bad_pawn_cls = x
+        .vm()
+        .space
+        .classes
+        .define("WillowGame.ToyFixedArrayDirtyPawn", Some(pawn_cls), vec![p_dirty])
+        .unwrap();
+    let bad_pawn = x.vm().space.alloc(bad_pawn_cls, "BadDirtyPawn", None, Origin::Runtime).unwrap();
+
+    let before = x.vm().space.heap.committed_writes();
+    let err = loaded_field(x.vm(), bad_pawn, "bNetDirty", "test").unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = write(x.vm(), bad_pawn, "bNetDirty", Value::Bool(true), "test").unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = record_preflight(x.vm(), bad_pawn).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("bNetDirty")), "{err:?}");
+    assert_eq!(x.vm().space.heap.committed_writes(), before);
+}

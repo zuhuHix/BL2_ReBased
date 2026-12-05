@@ -210,6 +210,10 @@ fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value, what: &str) -> Result<(),
         .space
         .prop(class, name)
         .ok_or_else(|| script_error(what, format!("the class declares no {name}")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script_error(what, format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script_error(what, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     vm.space.write(o, PropAddr::scalar(p), v)?;
     Ok(())
 }
@@ -596,6 +600,10 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 fn loaded_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script_error(what, format!("the class declares no {name}")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script_error(what, format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script_error(what, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -724,8 +732,8 @@ fn record_preflight(vm: &Vm, receiver: ObjRef) -> Result<Record, VmError> {
         }
     }
     let dirty = vm.space.prop(class, "bNetDirty").ok_or_else(|| bad("the owner declares no bNetDirty".into()))?;
-    if !matches!(vm.space.classes.decl(dirty).map(|d| &d.kind), Some(PropKind::Bool)) {
-        return Err(bad("bNetDirty is not declared as a bool".into()));
+    if !matches!(vm.space.classes.decl(dirty).map(|d| (&d.kind, d.array_dim)), Some((PropKind::Bool, 1))) {
+        return Err(bad("bNetDirty is not declared as a scalar bool".into()));
     }
     Ok(Record::Write { receiver, replicated, dirty })
 }

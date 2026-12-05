@@ -218,6 +218,10 @@ fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{} declares no {name}", path_of(vm, o))));
     };
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -644,6 +648,12 @@ fn may_need_store(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
         let Some(p) = vm.space.prop(class, name) else {
             return Ok(true);
         };
+        let Some(decl) = vm.space.classes.decl(p) else {
+            return Ok(true);
+        };
+        if decl.array_dim != 1 {
+            return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+        }
         match vm.space.read(definition, PropAddr::scalar(p))? {
             Value::Object(None) | Value::Interface(None) => {}
             _ => return Ok(true),
@@ -1063,9 +1073,13 @@ fn check_store(vm: &mut Vm, store: ObjRef) -> Result<StoreKind, VmError> {
 fn flags_struct(vm: &Vm, store: ObjRef) -> Result<StructId, VmError> {
     let class = vm.space.heap.get(store)?.class;
     let p = vm.space.prop(class, "DynamicFlags").ok_or_else(|| script(format!("{} declares no DynamicFlags", path_of(vm, store))))?;
-    match vm.space.classes.decl(p).map(|d| d.kind.clone()) {
-        Some(PropKind::Array(inner)) => match *inner {
-            PropKind::Struct(s) => Ok(s),
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script("DynamicFlags has no declaration".to_string()))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("DynamicFlags has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    match &decl.kind {
+        PropKind::Array(inner) => match inner.as_ref() {
+            PropKind::Struct(s) => Ok(*s),
             _ => Err(script("DynamicFlags is not an array of structs".to_string())),
         },
         _ => Err(script("DynamicFlags is not an array".to_string())),
@@ -1075,6 +1089,10 @@ fn flags_struct(vm: &Vm, store: ObjRef) -> Result<StructId, VmError> {
 fn write_field(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} declares no {name}", path_of(vm, o))))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     vm.space.write(o, PropAddr::scalar(p), v)?;
     Ok(())
 }
