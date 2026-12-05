@@ -1830,10 +1830,11 @@ fn the_spawn_s_component_update_refusals_leave_no_actor() {
             let toolbox = x.class("Toolbox");
             let archetype = toy_archetype(&mut x, toolbox, "Toolbox_ToyArchetype");
             let class = x.class(if case == "no Owner" { "ToyBareComponent" } else { "ToyComponent" });
-            let outer = if case == "not a copy" { None } else { Some(archetype) };
+            let outer = if case == "not a copy" || case == "AllComponents" { None } else { Some(archetype) };
             let component = x.w.vm.space.alloc(class, "ToyComponent0", outer, ow_object::heap::Origin::Runtime).unwrap();
             if case == "attached" {
                 set_field(&mut x.w.vm.space, component, "bAttached", Value::Bool(true)).unwrap();
+                set_field(&mut x.w.vm.space, component, "bNeedsReattach", Value::Bool(true)).unwrap();
             }
             let list = Value::array(vec![Value::Object(Some(component))]);
             let components = x.w.vm.space.prop(toolbox, "Components").unwrap();
@@ -1848,14 +1849,15 @@ fn the_spawn_s_component_update_refusals_leave_no_actor() {
             match (case, e) {
                 ("no Owner", VmError::Script { message, .. }) => assert!(message.contains("declares no Owner"), "{message}"),
                 ("not a copy", VmError::NotYet(n)) => {
-                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.missing, Missing::NotPorted);
                     assert!(n.what.contains(crate::actors::component_attach::NOT_A_COPY_WHY), "{n}");
                 }
                 ("attached", VmError::NotYet(n)) => {
-                    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::actors::component_attach::ATTACHED));
+                    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, crate::actors::component_attach::ATTACHED));
                 }
                 ("AllComponents", VmError::NotYet(n)) => {
-                    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::actors::component_attach::PRE_PASS));
+                    assert_eq!(n.missing, Missing::NotPorted);
+                    assert!(n.what.starts_with(crate::actors::component_attach::PRE_PASS), "{n}");
                 }
                 (case, other) => panic!("{case}: unexpected {other:?}"),
             }
