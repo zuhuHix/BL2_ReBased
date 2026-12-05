@@ -316,7 +316,7 @@ pub fn installed_default_server_game(root: &Path) -> Result<Option<String>, VmEr
 }
 
 /// Strips optional UE3 single-quoted class syntax (`Class'Pkg.Name'` -> `Pkg.Name`, `NATIVE_MAPLOAD_GAPS.md` §1.4).
-fn strip_class_syntax(raw: &str) -> &str {
+pub(crate) fn strip_class_syntax(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() >= 7
         && trimmed

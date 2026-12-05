@@ -316,6 +316,40 @@ fn physx_filter_destroys_non_static_hides_static_and_failures_are_counted() {
     });
 }
 
+/// Regression: `init_actor` skips actors already `bDeleteMe` or `RF_PendingKill` (`heap.destroy`) before running the
+/// `NM_Client` role swap, PhysX hiding, or `LastRenderTime`/`Touching` init (`NATIVE_MAPLOAD_GAPS.md` §3.2).
+#[test]
+fn init_actor_skips_pending_kill_and_delete_me_actors_without_mutating() {
+    crate::world::tests::run(|| {
+        let (mut f, _g, a) = routed_world(ParityMode::Off, &["Probe", "Probe"]);
+        let (pending_kill, delete_me) = (a[0], a[1]);
+        let wi = f.wi;
+        set(&mut f, wi, "NetMode", Value::Byte(NET_MODE_CLIENT));
+        for actor in [pending_kill, delete_me] {
+            set(&mut f, actor, "bStatic", Value::Bool(true));
+            set(&mut f, actor, "bNoDelete", Value::Bool(true));
+            set(&mut f, actor, "Role", Value::Byte(3));
+            set(&mut f, actor, "RemoteRole", Value::Byte(1));
+            set(&mut f, actor, "bLoadIfPhysXLevel0", Value::Bool(false));
+            set(&mut f, actor, "LastRenderTime", Value::Float(42.0));
+        }
+        f.w.vm.space.heap.destroy(pending_kill).unwrap();
+        set(&mut f, delete_me, "bDeleteMe", Value::Bool(true));
+
+        let up = bring_up_for_play(&mut f.w, EVERY).unwrap();
+        assert!(up.complete(), "{:?}", up.failures);
+        for actor in [pending_kill, delete_me] {
+            assert_eq!(actors::byte(&f.w.vm.space, actor, "Role").unwrap(), 3, "no role swap on dead actor");
+            assert_eq!(actors::byte(&f.w.vm.space, actor, "RemoteRole").unwrap(), 1);
+            assert_eq!(
+                actors::field(&f.w.vm.space, actor, "LastRenderTime").unwrap(),
+                Value::Float(42.0),
+                "no LastRenderTime init on dead actor"
+            );
+        }
+    });
+}
+
 /// `WillowGameInfo.TravelPostCountdownInProcess` (NATIVE_TRAVEL.md): `TravelPostCountdownTime > 0`, in Off; unbound
 /// under Reference (the C++ stubs it).
 #[test]

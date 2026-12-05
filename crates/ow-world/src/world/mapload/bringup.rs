@@ -286,6 +286,11 @@ fn init_actor(
     physx_level: i32,
     skip_static: bool,
 ) -> Result<InitOutcome, VmError> {
+    // 0. Skip actors already marked `bDeleteMe` or `RF_PendingKill` (`o.destroyed`), e.g. destroyed earlier in the
+    //    pass by another actor's `Destroyed` event (`NATIVE_MAPLOAD_GAPS.md` section 3.2).
+    if is_destroyed(&vm.space, o)? {
+        return Ok(InitOutcome::Skipped);
+    }
     let is_static = actors::flag(&vm.space, o, "bStatic")?;
     // 1. Skip guard.
     if skip_static && is_static {
@@ -328,8 +333,8 @@ fn init_actor(
         }
     }
 
-    // 4. Core actor initialization (`!bDeleteMe`).
-    if actors::flag(&vm.space, o, "bDeleteMe")? {
+    // 4. Core actor initialization (`!bDeleteMe && !RF_PendingKill`).
+    if is_destroyed(&vm.space, o)? {
         return Ok(InitOutcome::Skipped);
     }
     actors::float(&vm.space, o, "LastRenderTime")?;

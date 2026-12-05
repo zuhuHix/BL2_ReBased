@@ -35,7 +35,7 @@ use ow_vm::error::VmError;
 
 use super::{GAPS_RECORD, RECORD};
 use super::bringup::game_info;
-use super::game_info::{WriteMark, require_resident};
+use super::game_info::{WriteMark, require_resident, strip_class_syntax};
 use crate::actors::{
     self, NET_MODE_CLIENT, ROLE_AUTHORITY, ROLE_SIMULATED_PROXY, SpawnRequest, call_with_zeros, send_event,
 };
@@ -308,11 +308,14 @@ fn run_client(
     let vm = &mut world.vm;
     let base_pc = vm.find_class("Engine.PlayerController")?;
     let pc_class = match pending_pc {
-        Some(name) => {
-            let loaded = if let Some(c) = vm.space.classes.by_path(&name) {
+        Some(raw) => {
+            let name = strip_class_syntax(&raw);
+            let loaded = if name.is_empty() {
+                None
+            } else if let Some(c) = vm.space.classes.by_path(name) {
                 Some(c)
             } else if name.contains('.') {
-                match vm.find_class_if_present(&name) {
+                match vm.find_class_if_present(name) {
                     Ok(c) => c,
                     Err(VmError::Def(ow_defs::store::DefError::Store(
                         ow_package::store::StoreError::PackageNotFound(_),
