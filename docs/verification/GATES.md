@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-L13-INJURED-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l13-injured-tail-natives from
+main 51358c50):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_L13_INJURED_TAIL.md traces three distinct scopes
+— link 13 injured entry (`PlayInjured` -> `injured.BeginState`), link 14 bleed progression (`SwitchToSidearm` ->
+`GoToInjuredAndTargeted` / `SetupInjuredInteraction` / `ShowScreenParticle` inside `bleed_frame`), and controller
+`PlayerTick` — inventories already-bound vs. already-documented-elsewhere vs. newly read natives, reads 13 newly
+reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `UpdatePlayerPostProcessOverlay`,
+`TickPostProcessChainModifiers`, `NotifyInstinctSkillAction`, `WillowWeapon.bZoomed`,
+`WillowPawn.SetInstanceDataOwnerVisibility`, `WillowPlayerPawn.UpdateInjuredOverrideAnimNode`,
+`PlayerEventProviderDefinition.OnPlayerEvent`, `WillowBaseStats.IncrementIntStat` via `WillowPlayerStats`,
+`ActorComponent.SetTickGroup`, `PrimitiveComponent.SetAbsolute` / `SetOnlyOwnerSee` / `SetIgnoreOwnerHidden` /
+`SetDepthPriorityGroup` / `SetInWorldForeground`, and `ParticleSystemComponent.SetMaterialParameter` /
+`SetFloatParameter`), and records approved Hub rulings R1-R3 in `2026-12-05-06` (extending `2026-12-04-05`, Off only:
+`HeadlessPresentation` gates R1 `TickPostProcessChainModifiers` non-empty chains and R3 `ShowScreenParticle` /
+`SetBehindView` component setters, while R2 `WillowPlayerStats.IncrementIntStat` stays strict `NotRead` on non-None
+`PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-06`.
+
 **ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
 docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
 / Gemini 4 Neon). NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md supplies the evidence for future Off implementations of
