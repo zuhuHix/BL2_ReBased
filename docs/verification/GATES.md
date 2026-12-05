@@ -60,6 +60,38 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-FULL-BODY-GIB-EXECUTION (2026-12-05, pc-hummer, docs only, addendum on docs/native-try-full-body-gib from
+c6cc987a):** AI-assisted (Antigravity / Gemini 4 Neon). Adds §1.5 (`FullBodyGib` execution contract, superseding the
+initial `THE_GIB` refusal recommendation below; on `origin/main` both `GIB_TEST` and `THE_GIB` remain in place in
+`crates/ow-combat/src/bcyl_tail.rs` awaiting a follow-up implementation lane) to `NATIVE_TRY_FULL_BODY_GIB.md` and
+updates decision `2026-12-05-19` (every rule UNVERIFIED in game; zero new Hub rulings needed): confirms `WillowAIPawn`,
+`WillowAICranePawn`, and `DeployableTurretActor` inherit `WillowPawn::FullBodyGib` unchanged followed by one
+`CheckGoToDyingState()` dispatch, while `WillowPlayerPawn` overrides `FullBodyGib` to never gib and dispatches
+`CheckGoToDyingState()` twice in sequence (covering `WillowPlayerPawn.injured.CheckGoToDyingState` calling
+`HandlePlayerDeathResurrection` with reason `Gibbed`); records the uncensored execution order (gore censorship via
+`ShouldCensorContent()` and `bCensorGibs`, marking `bGibbed` true, `OnDeathGib` via `BehaviorKernel`,
+`Actor.SetHidden(true)` under `HeadlessPresentation`, `TheTargetableList.UnRegisterTargetable` per `2026-12-05-07`, and
+`GearboxPawn.DyingScream` `AkPlayingInfo` audio stop — confirming zero component/actor attachment teardown in
+`FullBodyGib`, with empty `DyingScream` an exact no-op and active `DyingScream` staying a typed `LayerAbsent` /
+`NotPorted` refusal in Off without extending `2026-12-04-05`), off-client `bDidServerGibPawn` / `bNetDirty` /
+`bSkipHiddenReplication` (correcting the earlier `bForceNetUpdate` note), `PlayerStats.IncrementIntStat` per
+`2026-12-05-06` R2, branch-scoped preflight, and `after_partial_writes` after any committed mutation. Slice outcomes for
+Maya's FFYL hit and overkill enemy kills are recorded as UNVERIFIED predictions. No code, build, or runtime tests were
+run (docs only); `leak_gate.py --range origin/main..HEAD` -> 0 error(s), 0 warning(s); `git diff --check` clean.
+
+**ANALYST-TRY-FULL-BODY-GIB (2026-12-05, pc-hummer, docs only, on docs/native-try-full-body-gib from main ef0b55b3;
+initial finding superseded by `ANALYST-FULL-BODY-GIB-EXECUTION` above):** AI-assisted (Antigravity / Gemini 4 Neon).
+Initial clean-room analysis in `NATIVE_TRY_FULL_BODY_GIB.md` documenting `WillowPawn.TryFullBodyGib`'s eligibility rules
+(damage fraction `Damage / MaxHealth` or `1.0` when `MaxHealth` is non-positive, liveness check, `MyDeathDef.GibTriggers`
+`GoreTriggerData` threshold and damage-type/source matching, and same-frame `TimeSeconds` / `DeathTime` absolute
+difference strictly below `0.0001`, predicted to return `false` write-free on Maya's link 13 FFYL hit and non-gibbing
+enemy kills; every rule UNVERIFIED in game; current Rust refusals `GIB_TEST` and `THE_GIB` in
+`crates/ow-combat/src/bcyl_tail.rs` remain in place on `origin/main` awaiting an implementation lane) and confirming
+`GearboxEngineGlobals.GetGearboxEngineGlobals()` returns the same globals singleton as `GetGearboxGlobals()` and
+`GetWillowGlobals()`. The initial note left `WillowPawn`/`WillowAIPawn` `FullBodyGib` execution at `THE_GIB`, which the
+addendum row above supersedes with the full §1.5 execution contract. No code, build, or runtime tests were run (docs
+only); `leak_gate.py --range origin/main..HEAD` and `git diff --check` passed cleanly.
+
 **ANALYST-AI-CLEAR-STATE (2026-12-05, pc-hummer, docs only, on docs/native-ai-clear-state from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_AI_CLEAR_STATE.md closes the last L3/L5 (`AIComponent.ClearState` and
 `WillowAIComponent.ClearState`, `crates/ow-combat/src/l3_death_tail.rs` lines 681 and 703) and L14
