@@ -192,8 +192,11 @@ UNVERIFIED). `bUpdateCurrentValueOnExtremaChange` is false (a maximum change doe
 active regen) x dt (NATIVE_SKILLS 5.2); ready when current <= 0; fizzle: current := 0.
 
 **Open.** `ActionSkillCooldownComplete` (script, plays the class's "action skill available" sound when the grade is above 0, an
-event-style function): its native caller was not found. The pool has no depleted behavior in the data, so the call comes from
-native code; the HUD update (section 13) plays its own "active ability ready" cue at the moment the displayed cooldown reaches 0.
+event-style function): its native caller was not found at the time (resolved since: called from
+`WillowHUDGFxMovie.UpdateActionSkill`; see
+[NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4.1 item 4).
+The pool has no depleted behavior in the data, so the call comes from native code; the HUD update (section 13) plays
+its own "active ability ready" cue at the moment the displayed cooldown reaches 0.
 
 ## 6. The action skill actor: `WillowPawn.ActionSkillStarted`, `EnableActionSkill`, end, `TearOff` (script)
 
@@ -304,8 +307,11 @@ timers as absolute times from the cast; an early target kill shortens the end to
   object registered in `Skill.Activate`, section 4). Names read: 0 -> `OnActivated`, 1 -> `OnDeactivated`, 2 -> `OnPaused`,
   3 -> `OnResumed`, 23 -> `OnActionSkillCooldownAbilityActivated`, 24 -> `OnActionSkillActiveAbilityActivated` (the last two pass
   the controller and the controller's stored action-skill target). Events 11 (killed enemy) and 14 (killed by enemy) instead walk
-  the definition's `EventResponses` list and fire one event per response of the matching kind that passes its target-criteria
-  filter. Events 4 to 9, 10, 12, 13, 15 to 22, 25 to 42 each have their own handler (or are ignored); only the shapes were
+  the definition's `KillEvents` list (corrected from `EventResponses`; damage events use `DamageEvents` via
+  `NotifySkillDamagedEvent` — see
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.2) and
+  fire one event per response of the matching kind that passes its target-criteria filter. Events 4 to 9, 10, 12, 13,
+  15 to 22, 25 to 42 each have their own handler (or are ignored); only the shapes were
   seen, not each name.
 - **Calls into script:** none directly from `Skill.NotifySkillEvent` (the behavior kernel runs the linked behaviors);
   `SkillEffectManager.NotifySkillEvent`'s trailing step calls script `ActivateSkill` directly while draining
@@ -314,8 +320,10 @@ timers as absolute times from the cast; an early target kill shortens the end to
 - **Edge cases:** an unknown number does nothing.
 - **Implementer checklist:** skill-level events 0 and 1 are delivered to that skill's provider with the instigator as the one
   parameter; events 23 and 24 carry (instigator, action-skill target).
-- **Open:** events 4 to 9, 11 to 16 response filters (only the shape was read), and which cases of 10 to 42 beyond those named
-  have handlers.
+- **Open:** events 4 to 9, 11 to 16 response filters (only the shape was read), and which cases of 10 to 42 beyond
+  those named have handlers. Read since (`KillEvents` / `DamageEvents` filters, `NotifySkillDamagedEvent`, and FIFO
+  empty-delegate drain):
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 1.
 
 ## 9. The `ActionSkill` event natives (native, behavior-event senders)
 
@@ -387,23 +395,28 @@ Reload abort and the weapon-busy state are not in this list; they come from the 
 - **Reads:** the skill's `Duration`, `StartTime`, state, the definition's `DurationType`, `bDoNotShiftPastCurrentTime`,
   `ActionSkillArchetype`, and the controller's pawn's `MyActionSkill`.
 - **Does:** when a Timed skill has `StartTime + max(Duration, 0)` in the past: if the definition has **no** action skill
-  archetype, the state becomes Deactivated at once (as NATIVE_SKILLS says). If it has one: fetch (and cache in the skill) the pawn's
-  action skill actor; **once** (a per-skill flag) call its script `OnActionSkillWantsToDeactivate` (sets the actor's
-  `bWantsDeactivate` and tells the owning client); then every frame call the script function `IsDeactivateBlocked` (returns
-  `bBlockDeactivate`, default false). While blocked the skill stays in its current state; when not blocked the state becomes
-  Deactivated and the cache is cleared. If there is no action skill actor the skill expires normally.
-  *(Correction, 2026-12-04, [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) section
-  2.1 step 3: when `ActionSkillArchetype` is set and either `CachedActionSkill` is still None or `IsDeactivateBlocked`
-  returns true, expiry does not force `SKILL_Deactivated` and instead keeps the **constraint-derived target state** from
-  `CalculateStateBasedOnConstraints(false)` rather than freezing `SkillState` or expiring immediately;
-  `CachedActionSkill`, `bWantsToDeactivate`, and `MyActionSkill` match package layouts and remain `UNVERIFIED` in
-  game.)*
+  archetype, the target state becomes `SKILL_Deactivated` at once (as NATIVE_SKILLS says). If `ActionSkillArchetype` is
+  set: fetch (and cache in `CachedActionSkill`) the pawn's `MyActionSkill` actor. If there is still no action skill actor
+  (`CachedActionSkill == None`), the timer does **not** force `SKILL_Deactivated` and instead preserves the
+  **constraint-derived target state** from `CalculateStateBasedOnConstraints(false)` (not merely the prior current
+  `SkillState`). Otherwise, **once** (guarded by the per-skill `bWantsToDeactivate` flag) call the actor's script
+  `OnActionSkillWantsToDeactivate` (sets the actor's `bWantsDeactivate` and tells the owning client); then every frame
+  call the script function `IsDeactivateBlocked` (returns `bBlockDeactivate`, default false). While `IsDeactivateBlocked`
+  returns true, expiry likewise preserves the **constraint-derived target state** from
+  `CalculateStateBasedOnConstraints(false)` (not merely the prior current `SkillState`); when `IsDeactivateBlocked`
+  returns false, the target state becomes `SKILL_Deactivated` and `CachedActionSkill` is cleared (corrected 2026-12-04,
+  [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) section 2.1 step 3 and
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4;
+  `CachedActionSkill`, `bWantsToDeactivate`, and `MyActionSkill` match package layouts and remain `UNVERIFIED` in game).
 - **Calls into script:** `OnActionSkillWantsToDeactivate`, `IsDeactivateBlocked`, then `Deactivate` / `Resume` / `Pause` per
   the new state (as before).
 - **Constants:** none (Phaselock: Duration 120).
 - **Implementer checklist:** the 120 s limit exists but is shadowed by the actor's schedule (ends at 6.7 s); keep it as a
   backstop, with the want-to-deactivate / blocked handshake, so a blocking subclass would be honoured.
-- **Open:** per-frame reset of the "wants to deactivate" flag when the skill is re-activated.
+- **Open:** per-frame reset of the "wants to deactivate" flag when the skill is re-activated. Read since (with the
+  `CachedActionSkill == None` skip correction and the `WillowHUDGFxMovie.UpdateActionSkill` caller of
+  `ActionSkillCooldownComplete`):
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4.
 
 ### 12b. Cast special move blocks weapon actions (script; resolves "why the reload aborts")
 `Phaselock_1st3rd_SM` and `Phaselock_Fizzle_1st3rd_SM` are `SpecialMove_FirstAndThirdPersonAnimation` data with
@@ -474,7 +487,10 @@ only when an authority-side target exists (section 10, as read), a cast with no 
 - Maya downed during the hold: the skill ends within a frame, the target is released at once.
 
 ## Open
-- Native caller of `SetActionSkillTime` and of `ActionSkillCooldownComplete`.
+- Native caller of `SetActionSkillTime` and of `ActionSkillCooldownComplete` (`ActionSkillCooldownComplete` resolved
+  since: `WillowHUDGFxMovie.UpdateActionSkill` — see
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4.1
+  item 4).
 - The body of `IsActionSkillRunning` and the two `GetActiveSkillForInstigator*` natives (virtual, class vtable not resolvable by
   the tool).
 - Pool start value (pool creation native) and whether `ActiveSkillCooldownPool_Siren` is created refilled or empty.
@@ -515,3 +531,12 @@ Read since (2026-12-04): [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_
   statement) and that the cast aborts a reload; added that a failed check leaves no cooldown (section 4).
 - **NATIVE_PHASELOCK_PRESENTATION 2.2 step 1**: the cast move is played only when the role is authority and a target exists; with
   no target nothing in `OnActionSkillStarted` plays a clip (still open who, if anyone, does).
+- **NATIVE_ACTION_SKILL sections 8 and 12a (2026-12-04,
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md))**: events 11 and
+  14 walk `Definition.KillEvents` (not `EventResponses`; damage events walk `Definition.DamageEvents` via
+  `NotifySkillDamagedEvent`), and when `ActionSkillArchetype != None` with no action skill actor (`CachedActionSkill ==
+  None`), `Skill.Refresh` does **not** expire the skill on the timer (UNVERIFIED).
+- **NATIVE_ACTION_SKILL section 5 and Open (2026-12-04,
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 4.1 item
+  4)**: the native caller of `WillowPlayerController.ActionSkillCooldownComplete` is
+  `WillowHUDGFxMovie.UpdateActionSkill` (audio cue only; UNVERIFIED).

@@ -76,6 +76,55 @@ const REMOTE_ROLE_VARIANT: u8 = 2;
 /// A step a layer above provides for one actor: the actor and this tick's delta.
 pub type ActorStep = Rc<dyn Fn(&mut Vm, ObjRef, f32) -> Result<(), VmError>>;
 
+/// A per-world-tick hook registered by a higher crate (e.g. `ow-behavior`'s kernel tick) as a VM service, run by
+/// [`World::tick`] after the actor tick loop in `ParityMode::Off` only (`Reference` unchanged).
+pub type WorldTickHook = Rc<dyn Fn(&mut Vm, f32) -> Result<(), VmError>>;
+
+#[derive(Default)]
+struct WorldTickHooks {
+    hooks: Vec<(&'static str, WorldTickHook)>,
+}
+
+/// Registers a named per-tick hook run by [`World::tick`] in `ParityMode::Off` (deduplicated by `key`).
+/// No-op in `ParityMode::Reference`.
+pub fn add_tick_hook(vm: &mut Vm, key: &'static str, hook: WorldTickHook) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let svc = match vm.service::<WorldTickHooks>() {
+        Some(s) => s,
+        None => vm.add_service(WorldTickHooks::default())?,
+    };
+    let mut guard = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::WorldTickHooks"))?;
+    if !guard.hooks.iter().any(|(k, _)| *k == key) {
+        guard.hooks.push((key, hook));
+    }
+    Ok(())
+}
+
+/// Runs all registered [`WorldTickHooks`] on `vm` for `dt` seconds (no-op in `Reference` or when none registered).
+pub fn run_tick_hooks(vm: &mut Vm, dt: f32) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let Some(svc) = vm.service::<WorldTickHooks>() else {
+        return Ok(());
+    };
+    let hooks: Vec<WorldTickHook> = svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::WorldTickHooks"))?
+        .hooks
+        .iter()
+        .map(|(_, h)| Rc::clone(h))
+        .collect();
+    for hook in hooks {
+        hook(vm, dt)?;
+    }
+    Ok(())
+}
+
 /// The balance inputs of this world and its region stages (decision 2026-11-15-18: the store of stages is the
 /// caller's, because the controller field the game keeps them in is not read). A VM service.
 #[non_exhaustive]
@@ -296,6 +345,7 @@ impl World {
             }
             index += 1;
         }
+        run_tick_hooks(&mut self.vm, step.dt)?;
         Ok(step)
     }
 

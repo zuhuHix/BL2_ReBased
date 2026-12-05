@@ -110,15 +110,21 @@ G4 (AI hold tokens, pawn helpers), G5 (echo HUD, subtitles), C1 (mission tracker
   6. Activates output 0 of the event node (graph flow, below). The whole chain up to the first Talk act, and that act's
      start, runs **synchronously inside this call**.
   7. Returns the event data (active or not).
-- **FindEvent (group):** walks `DialogEvents` in order; an entry counts if its `Tag` is the requested tag (identity
-  comparison) and it is enabled (or disabled entries were explicitly allowed). The **last** matching entry wins. The
+- **FindEvent (group):** walks `DialogEvents` in order; an entry is **eligible** if its `Tag` matches the requested tag
+  and it is enabled (or disabled entries were explicitly allowed). The first eligible exact match wins; with none, the
+  last eligible ancestor match (UNVERIFIED;
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 3). Note:
+  `src/dialog.cpp` diverges by selecting the last enabled **exact-path** match and has **no ancestor fallback**. The
   group's shared event node is then bound to that entry: its `bDisabled`, `Tag`, and its single output link are copied
   from the entry (`OutputAction`), and its `NodeID` is the entry's 1-based index.
 - **Pool:** the manager keeps `EventDataPool` (initial size 5, from the ini key `DialogEventDataPoolSize` in section
   `GearboxDialog`). The first pooled data that is not active is reset, bound to the event, and its `UseCount` incremented
   (20-bit wrap); if all are active a new one is created and appended.
-- **Implementer checklist:** the last enabled matching entry wins; the chain runs inside the call; return value is the data
-  even when nothing started; `UseCount` increments on reuse.
+- **Implementer checklist:** the first eligible exact match wins; with none, the last eligible ancestor match
+  (UNVERIFIED; [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md)
+  section 3; `WillowDialogManager` does not override `TriggerGroupEvent`; `src/dialog.cpp` selects the last enabled
+  exact-path match and has no ancestor fallback); the chain runs inside the call; return value is the data even when
+  nothing started; `UseCount` increments on reuse.
 
 ## Graph flow: node outputs and the Activate natives
 - **ActivateOutput(n)** (node): if output `n` has a direct link in the node's own link list, its first target is activated.
@@ -171,8 +177,10 @@ G4 (AI hold tokens, pawn helpers), G5 (echo HUD, subtitles), C1 (mission tracker
   - **Validity test:** needs an actor; accepted at once for a sound-effect event; otherwise needs TalkData for the
     candidate's name tag (exact tag, or an entry whose tag is an ancestor of the candidate's tag through `ParentTag`), a
     positive can-talk answer from the interface, and the candidate not already in the act's own exclusion list.
-- **Implementer checklist:** no-audio acts pass through; link-table lookup; last enabled entry wins; chance rules as above;
-  talker choice order variable > instigator > random TalkData.
+- **Implementer checklist:** no-audio acts pass through; link-table lookup; the first enabled exact match wins; with
+  none, the last enabled ancestor match (UNVERIFIED;
+  [NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md](NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md) section 3); chance
+  rules as above; talker choice order variable > instigator > random TalkData.
 
 ## GearboxDialogComponent.Talk
 - **Signature:** `Talk(GearboxDialogAct_Talk Act)`, virtual; reads the live event context from the manager.
@@ -325,9 +333,11 @@ natives (`StaticShowEchoPortrait` / `StaticHideEchoPortrait`) and `WillowHUDGFxM
   match, "interface name tag equals the variable's tag", was seen).
 - `AIComponent.HoldDialog` / `ReleaseDialog` / `DialogOnHold` (hold tokens), `AIPawn.CanTalk`, pawn `SetDialogNameTag`
   (G4); `WillowDialogNameTag.BeginStance`/`EndStance` internals; the emote/stance data.
-- The audio-device availability predicate behind the Talk gate; `AkAudioUniqueID`-only playback; the interface notification
-  hook; `bOncePerSession` storage details; RandomBranch weighting and modes; `WillowDialogGlobalsDefinition.TriggerTemplateEvent`
-  contents (pain/kill chatter tables); replication helpers (`TalkReplicated`, `ServerDialog_TriggerEvent`, replicated data).
+- The audio-device availability predicate behind the Talk gate; `AkAudioUniqueID`-only playback; the interface
+  notification hook; `bOncePerSession` storage details; RandomBranch weighting and modes;
+  `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` (read since:
+  [NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md](NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md) section 1);
+  replication helpers (`TalkReplicated`, `ServerDialog_TriggerEvent`, replicated data).
 - Echo actor placement axis; `DrawDialogDebug`.
 
 ## Corrections to earlier notes

@@ -44,6 +44,7 @@ struct Env {
     tree: ClassId,
     ai: ClassId,
     set_default: FuncId,
+    ai_default: FuncId,
     pawn_default: FuncId,
 }
 
@@ -130,7 +131,11 @@ fn env_with(handle_declared: bool) -> Env {
         pawn_fields.into_iter().filter(|(n, _)| handle_declared || *n != "ConsumerHandle").collect();
     let willow_pawn = class(&mut vm, "WillowGame.WillowPawn", Some(bare), &pawn_fields);
     let pawn = class(&mut vm, "WillowGame.WillowPlayerPawn", Some(willow_pawn), &[]);
-    let ai = class(&mut vm, "WillowGame.WillowAIPawn", Some(willow_pawn), &[]);
+    let ai = class(&mut vm, "WillowGame.WillowAIPawn", Some(willow_pawn), &[
+        ("bIsCharging", PropKind::Bool),
+        ("bInjured", PropKind::Byte { enum_: None }),
+        ("bIsPatrolling", PropKind::Bool),
+    ]);
     // A mesh with an anim tree, for the aim-offset lookup (FindAnimNode's reads).
     let mesh = class(&mut vm, "Toy.SkeletalMeshComponent", Some(bare), &[
         ("Animations", o.clone()),
@@ -150,6 +155,12 @@ fn env_with(handle_declared: bool) -> Env {
                 .with_owner(pawn),
         )
         .unwrap();
+    let ai_default = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_SET_DEFAULT_STANCE).unwrap(), AI_SET_DEFAULT_STANCE)
+                .with_owner(ai),
+        )
+        .unwrap();
     // The kernel's RegisterBehaviorConsumer, so a test can make a kernel-owned consumer.
     let consumer = decl(&mut vm, "Consumer", PropKind::Object { class: bare }).with_flags(PropertyDecl::PARAM);
     let result = decl(&mut vm, "ReturnValue", PropKind::Struct(handle));
@@ -164,7 +175,7 @@ fn env_with(handle_declared: bool) -> Env {
     ow_behavior::kernel::natives::Pack.register(&mut vm).unwrap();
     register(&mut vm).unwrap();
     FIRED.with(|f| f.borrow_mut().clear());
-    Env { vm, _dir: dir, pawn, body, stance, aim, control, bare, mesh, tree, ai, set_default, pawn_default }
+    Env { vm, _dir: dir, pawn, body, stance, aim, control, bare, mesh, tree, ai, set_default, ai_default, pawn_default }
 }
 
 impl Env {
@@ -356,7 +367,8 @@ fn a_differing_aim_offset_name_is_looked_up_on_the_mesh() {
     }
 }
 
-/// Review of #781, item 3 (the hub's ruling): `WillowPawn.SetDefaultStance` dispatches on the receiver's class.
+/// Review of #781, item 3 (the hub's ruling) & `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5: `WillowPawn.SetDefaultStance`
+/// dispatches on the receiver's class (`WillowPlayerPawn` -> player rule, `WillowAIPawn` -> AI rule, other -> no-op).
 #[test]
 fn the_willow_pawn_body_dispatches_on_the_receiver() {
     let mut e = env();
@@ -364,11 +376,22 @@ fn the_willow_pawn_body_dispatches_on_the_receiver() {
     let p = e.pawn(b);
     e.vm.call(e.pawn_default, Some(p), vec![]).unwrap();
     assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])), "a player pawn gets the player rule");
+    // Headless WillowAIPawn (Mesh == None): returns cleanly with zero writes via WillowPawn.SetDefaultStance!
     let ai = e.make(e.ai, "Enemy");
+    e.set(ai, "BodyClass", Value::Object(Some(b)));
+    e.set(ai, "Role", Value::Byte(3));
+    let before_ai = e.writes();
+    assert_eq!(e.vm.call(e.pawn_default, Some(ai), vec![]).unwrap().ret, Value::None);
+    assert_eq!(e.writes(), before_ai);
+    // WillowAIPawn with non-None Mesh transitioning stance -> NotRead (post-base AI hooks), zero writes!
+    let mesh = e.make(e.mesh, "EnemyMesh");
+    e.set(ai, "Mesh", Value::Object(Some(mesh)));
+    let before_mesh = e.writes();
     match e.vm.call(e.pawn_default, Some(ai), vec![]) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, AI_PAWN)),
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, AI_STANCE_POST_BASE_HOOKS)),
         other => panic!("{other:?}"),
     }
+    assert_eq!(e.writes(), before_mesh);
     let other = class(&mut e.vm, "Toy.OtherPawn", Some(e.bare), &[]);
     let o = e.make(other, "Other");
     let before = e.writes();
@@ -576,4 +599,188 @@ fn an_undeclared_consumer_handle_is_a_script_error_before_any_write() {
     assert_eq!(e.writes(), before, "nothing written");
     assert_eq!(e.get(p, "CurrentStance"), Value::Object(None));
     assert!(fired().is_empty());
+}
+
+/// `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5 & §6.4: `WillowAIPawn.SetDefaultStance` 5-way priority order,
+/// `bUseParentStances` inheritance, early-exit gates (headless `Mesh == None`, `BodyClass == None`, non-authority,
+/// unchanged stance, held override), unread post-base AI hooks refusal on non-None `Mesh` transition, residency /
+/// `array_dim != 1` / cycle refusals, and `hit::Pack` Off-only wiring (Reference unbound).
+#[test]
+fn willow_ai_pawn_set_default_stance_priority_early_exits_refusals_and_reference() {
+    let mut e = env();
+    let (b, five) = e.body("BanditBody");
+    // FIVE order: [0: RunStance, 1: PatrolStance, 2: SprintStance, 3: InjuredStance, 4: CrouchStance].
+    let ai = e.make(e.ai, "Bandit");
+    e.set(ai, "Role", Value::Byte(3)); // ROLE_Authority
+
+    // 1. BodyClass == None -> clean no-op with zero writes.
+    let w0 = e.writes();
+    assert_eq!(e.vm.call(e.ai_default, Some(ai), vec![]).unwrap().ret, Value::None);
+    assert_eq!(e.writes(), w0);
+
+    // 2. Headless AI pawn (BodyClass set, Mesh == None) -> clean no-op with zero writes!
+    e.set(ai, "BodyClass", Value::Object(Some(b)));
+    let w1 = e.writes();
+    assert_eq!(e.vm.call(e.ai_default, Some(ai), vec![]).unwrap().ret, Value::None);
+    assert_eq!(e.writes(), w1);
+
+    // 3. Non-None Mesh + exact 5-way AI priority proof:
+    //    bIsCrouched (4) > bIsCharging (2) > bInjured != 0 (3) > bIsPatrolling (1) > RunStance (0).
+    //    When CurrentStance == expected, early-exit returns Ok(None); when CurrentStance != expected, refuses NotRead
+    //    (AI_STANCE_POST_BASE_HOOKS) with zero writes and no partial-writes prefix!
+    let mesh = e.make(e.mesh, "BanditMesh");
+    e.set(ai, "Mesh", Value::Object(Some(mesh)));
+    let cases = [
+        // (crouched, charging, injured_byte, patrolling, expected_five_idx, other_five_idx)
+        (false, false, 0u8, false, 0usize, 1usize), // RunStance
+        (false, false, 0, true, 1, 0),              // PatrolStance
+        (false, false, 1, true, 3, 1),              // InjuredStance beats PatrolStance
+        (false, true, 1, true, 2, 3),               // SprintStance (bIsCharging) beats InjuredStance & PatrolStance
+        (true, true, 1, true, 4, 2),                // CrouchStance beats Sprint/Injured/Patrol/Run
+    ];
+    for (crouch, charge, inj, patrol, want_idx, other_idx) in cases {
+        e.set(ai, "bIsCrouched", Value::Bool(crouch));
+        e.set(ai, "bIsCharging", Value::Bool(charge));
+        e.set(ai, "bInjured", Value::Byte(inj));
+        e.set(ai, "bIsPatrolling", Value::Bool(patrol));
+
+        // Matching CurrentStance -> early return Ok(None) proves exact picked stance!
+        e.set(ai, "CurrentStance", Value::Object(Some(five[want_idx])));
+        let w = e.writes();
+        assert_eq!(
+            e.vm.call(e.ai_default, Some(ai), vec![]).unwrap().ret,
+            Value::None,
+            "matching expected stance idx={want_idx}"
+        );
+        assert_eq!(e.writes(), w);
+
+        // Non-matching CurrentStance -> would transition on non-None Mesh -> NotRead (post-base hooks), 0 writes!
+        e.set(ai, "CurrentStance", Value::Object(Some(five[other_idx])));
+        let w = e.writes();
+        match e.vm.call(e.ai_default, Some(ai), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!((n.missing, &*n.what), (Missing::NotRead, AI_STANCE_POST_BASE_HOOKS));
+                assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
+            }
+            other => panic!("expected NotRead for transition to idx={want_idx}, got {other:?}"),
+        }
+        assert_eq!(e.writes(), w);
+    }
+
+    // 4. Other early-exit gates on non-None Mesh: Role != ROLE_Authority, held OverrideStance, picked stance None.
+    e.set(ai, "bIsCrouched", Value::Bool(false));
+    e.set(ai, "bIsCharging", Value::Bool(false));
+    e.set(ai, "bInjured", Value::Byte(0));
+    e.set(ai, "bIsPatrolling", Value::Bool(false));
+    e.set(ai, "CurrentStance", Value::Object(None));
+    e.set(ai, "Role", Value::Byte(1)); // not authority
+    assert_eq!(e.vm.call(e.ai_default, Some(ai), vec![]).unwrap().ret, Value::None);
+    e.set(ai, "Role", Value::Byte(3)); // authority
+    let held = e.stance("HeldOverride", true);
+    e.set(ai, "OverrideStance", Value::Object(Some(held)));
+    assert_eq!(e.vm.call(e.ai_default, Some(ai), vec![]).unwrap().ret, Value::None);
+    e.set(ai, "OverrideStance", Value::Object(None));
+
+    // 5. bUseParentStances / AnimationParentBody resolution.
+    let (child_b, _) = e.body("ChildBandit");
+    let (parent_b, parent_five) = e.body("ParentBandit");
+    e.set(child_b, "bUseParentStances", Value::Bool(true));
+    e.set(child_b, "AnimationParentBody", Value::Object(Some(parent_b)));
+    e.set(ai, "BodyClass", Value::Object(Some(child_b)));
+    e.set(ai, "CurrentStance", Value::Object(Some(parent_five[0])));
+    assert_eq!(e.vm.call(e.ai_default, Some(ai), vec![]).unwrap().ret, Value::None, "parent RunStance matched");
+
+    // 6. AnimationParentBody cycle -> VmError::Script, zero writes.
+    e.set(parent_b, "bUseParentStances", Value::Bool(true));
+    e.set(parent_b, "AnimationParentBody", Value::Object(Some(child_b)));
+    assert!(matches!(e.vm.call(e.ai_default, Some(ai), vec![]), Err(VmError::Script { .. })));
+
+    // 7. Cold/slotless BodyClass & wrong receiver class & static array_dim != 1.
+    let cold_body = e.vm.space.alloc_stand_in(e.body, "ColdBody", Origin::Default { class: e.body }).unwrap();
+    e.set(ai, "BodyClass", Value::Object(Some(cold_body)));
+    match e.vm.call(e.ai_default, Some(ai), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, NOT_LOADED)),
+        other => panic!("{other:?}"),
+    }
+    let player = e.pawn(b);
+    assert!(matches!(e.vm.call(e.ai_default, Some(player), vec![]), Err(VmError::Script { .. })));
+
+    let bad_ai_fields = vec![decl(&mut e.vm, "bInjured", PropKind::Byte { enum_: None }).with_array_dim(2)];
+    let bad_ai_cls = e
+        .vm
+        .space
+        .classes
+        .define("Toy.BadArrayAIPawn", Some(e.ai), bad_ai_fields)
+        .unwrap();
+    let bad_ai = e.make(bad_ai_cls, "BadAI");
+    assert!(matches!(e.vm.call(e.ai_default, Some(bad_ai), vec![]), Err(VmError::Script { .. })));
+
+    // 8. Production wiring via hit::Pack: Off binds all 3 keys; Reference binds none.
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            mode,
+        );
+        let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let wp = vm.space.classes.define("WillowGame.WillowPawn", Some(obj), vec![]).unwrap();
+        let wpp = vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(wp), vec![]).unwrap();
+        let wap = vm.space.classes.define("WillowGame.WillowAIPawn", Some(wp), vec![]).unwrap();
+        let f_wp = vm
+            .declare_function(FunctionDecl::native(ObjectPath::parse(PAWN_SET_DEFAULT_STANCE).unwrap(), PAWN_SET_DEFAULT_STANCE).with_owner(wp))
+            .unwrap();
+        let f_wpp = vm
+            .declare_function(FunctionDecl::native(ObjectPath::parse(PLAYER_SET_DEFAULT_STANCE).unwrap(), PLAYER_SET_DEFAULT_STANCE).with_owner(wpp))
+            .unwrap();
+        let f_wap = vm
+            .declare_function(FunctionDecl::native(ObjectPath::parse(AI_SET_DEFAULT_STANCE).unwrap(), AI_SET_DEFAULT_STANCE).with_owner(wap))
+            .unwrap();
+        crate::hit::Pack.register(&mut vm).unwrap();
+        let want = mode == ParityMode::Off;
+        assert_eq!(vm.is_bound(f_wp), want, "PAWN_SET_DEFAULT_STANCE in {mode:?}");
+        assert_eq!(vm.is_bound(f_wpp), want, "PLAYER_SET_DEFAULT_STANCE in {mode:?}");
+        assert_eq!(vm.is_bound(f_wap), want, "AI_SET_DEFAULT_STANCE in {mode:?}");
+    }
+}
+
+/// Review r1 of #873 (item 3): `WillowPawn.SetDefaultStance` dispatches via read-only class metadata so a cold plain
+/// `WillowPawn` (outside `WillowPlayerPawn` / `WillowAIPawn`) returns clean no-op, while cold `WillowPlayerPawn` and
+/// cold `WillowAIPawn` receivers still enforce residency inside their handlers.
+#[test]
+fn pawn_set_default_stance_skips_cold_plain_pawn_and_checks_residency_for_player_and_ai() {
+    let mut e = env();
+    let plain_pawn_cls = e.vm.space.classes.by_path("WillowGame.WillowPawn").unwrap();
+    let cold_plain = e
+        .vm
+        .space
+        .alloc_stand_in(plain_pawn_cls, "ColdPlainPawn", Origin::Default { class: plain_pawn_cls })
+        .unwrap();
+    let w0 = e.writes();
+    assert_eq!(
+        e.vm.call(e.pawn_default, Some(cold_plain), vec![]).unwrap().ret,
+        Value::None,
+        "cold plain WillowPawn must be a clean no-op"
+    );
+    assert_eq!(e.writes(), w0);
+
+    let cold_player = e
+        .vm
+        .space
+        .alloc_stand_in(e.pawn, "ColdPlayerPawn", Origin::Default { class: e.pawn })
+        .unwrap();
+    match e.vm.call(e.pawn_default, Some(cold_player), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, NOT_LOADED)),
+        other => panic!("expected NotRead for cold WillowPlayerPawn, got {other:?}"),
+    }
+
+    let cold_ai = e
+        .vm
+        .space
+        .alloc_stand_in(e.ai, "ColdAIPawn", Origin::Default { class: e.ai })
+        .unwrap();
+    match e.vm.call(e.pawn_default, Some(cold_ai), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, NOT_LOADED)),
+        other => panic!("expected NotRead for cold WillowAIPawn, got {other:?}"),
+    }
 }

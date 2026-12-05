@@ -2347,7 +2347,18 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
             }
             vm.call(on_wants, Some(as_plan.as_obj), Vec::new())?;
         }
-        let blocked = match vm.call(as_plan.is_blocked, Some(as_plan.as_obj), Vec::new())?.ret {
+        let is_blocked_fn = if as_plan.on_wants.is_some() {
+            loaded_method_of(vm, as_plan.as_obj, "IsDeactivateBlocked", WHAT)?.ok_or_else(|| -> VmError {
+                NotYet::not_read(
+                    "Skill.Refresh: ActionSkill.IsDeactivateBlocked is not declared",
+                    RECORD,
+                )
+                .into()
+            })?
+        } else {
+            as_plan.is_blocked
+        };
+        let blocked = match vm.call(is_blocked_fn, Some(as_plan.as_obj), Vec::new())?.ret {
             Value::Bool(b) => b,
             other => {
                 return Err(script_error(
