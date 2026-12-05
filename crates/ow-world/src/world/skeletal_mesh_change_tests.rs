@@ -827,7 +827,7 @@ fn reference_binds_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Section 5.4 (`NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md` section 4): `FComponentReattachContext` is a no-op when
+/// Section 5.4 (`NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md` section 4): the scoped component reattach guard is a no-op when
 /// `Scene` is zero even with `bAttached == true`, and refuses with `LayerAbsent("the render scene")` when `Scene` is
 /// non-zero and (`bAttached == true` or old `SkeletalMesh == None`).
 #[test]
