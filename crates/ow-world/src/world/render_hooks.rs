@@ -121,8 +121,8 @@ fn path_of(vm: &Vm, class: ClassId) -> String {
 fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", path_of(vm, class))))?;
-    match vm.space.classes.decl(p).map(|d| &d.kind) {
-        Some(PropKind::Object { .. }) => {}
+    match vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)) {
+        Some((PropKind::Object { .. }, 1)) => {}
         _ => return Err(script(format!("{}.{name} is not declared as an object reference", path_of(vm, class)))),
     }
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
@@ -205,8 +205,8 @@ pub fn first_native(vm: &Vm, class: ClassId) -> Option<String> {
 fn name_field(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::NameId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", path_of(vm, class))))?;
-    match vm.space.classes.decl(p).map(|d| &d.kind) {
-        Some(PropKind::Name) => {}
+    match vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)) {
+        Some((PropKind::Name, 1)) => {}
         _ => return Err(script(format!("{}.{name} is not declared as a name", path_of(vm, class)))),
     }
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {

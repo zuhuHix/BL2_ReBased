@@ -471,6 +471,7 @@ fn rotator(vm: &Vm, o: ObjRef, name: &str) -> Result<[i32; 3], VmError> {
             .names
             .find(member)
             .and_then(|id| layout.field(id))
+            .filter(|(_, d)| matches!(d.kind, ow_object::layout::PropKind::Int) && d.array_dim == 1)
             .and_then(|(entry, _)| usize::try_from(entry).ok())
             .and_then(|i| s.fields.get(i));
         match slot {
