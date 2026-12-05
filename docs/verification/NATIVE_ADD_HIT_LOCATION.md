@@ -106,16 +106,14 @@ whenever `Damage` is strictly positive and `DType` is not `6`:
 ### 2.1 `WillowGame.WillowAIPawn.PlayHardFlinch` — early-exit gates (UNVERIFIED)
 
 - **Signature:** `native function PlayHardFlinch(vector HitLocation, BodyHitRegionDefinition HitRegion, Controller InstigatedBy)`.
-- **Early-exit preconditions:** The native returns immediately with zero writes whenever any of the following five
-  preconditions fails (evaluated before allegiance, AI hold, and special-move checks):
-  1. `WillowPawn.BodyClass` is absent;
-  2. `GearboxPawn.SMComponent` (the `SpecialMoveComponent` on the receiver pawn itself) is absent;
-  3. `WillowAIPawn.MyWillowMind` is absent;
-  4. `GearboxMind.AIComponent` on `MyWillowMind` is absent;
-  5. the pawn is dead (`bDeleteMe` or `bIsDead` is true).
-  Following those five gates, native also returns without side effects if friendly-fire / allegiance checks against
-  `InstigatedBy` block the flinch, if `MyWillowMind.AIComponent` holds disallow hard flinching, or if the active
-  special-move / AI-class policy disallows it.
+- **Early-exit gates (ordered):** Before allegiance, AI hold, or special-move checks, the native evaluates five exit
+  conditions in order and returns immediately with zero writes as soon as it encounters any of them: first,
+  `WillowPawn.BodyClass` is absent; second, `GearboxPawn.SMComponent` (the `SpecialMoveComponent` on the receiver pawn
+  itself) is absent; third, `WillowAIPawn.MyWillowMind` is absent; fourth, `GearboxMind.AIComponent` on `MyWillowMind`
+  is absent; and fifth, the pawn is dead (`bDeleteMe` or `bIsDead` is true). Following those five gates, native also
+  returns without side effects if friendly-fire / allegiance checks against `InstigatedBy` block the flinch, if
+  `MyWillowMind.AIComponent` holds disallow hard flinching, or if the active special-move / AI-class policy disallows
+  it.
 - **Live flinch body (when all gates pass):** Resolves the hit-flinch body via `bInjuredUseParent` /
   `AnimationParentBody`, selects a random animation from `AIClass` overrides or `BodyClass` directional/critical/generic
   hard-flinch animation arrays, plays it on `GearboxPawn.SMComponent`, and registers `'HardFlinchFinished'` when the
@@ -140,13 +138,14 @@ whenever `Damage` is strictly positive and `DType` is not `6`:
   `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` and checks whether that index is non-negative and strictly less than
   `Skills.Num()`. When in bounds, it returns that entry's `SkillDefinition`; otherwise — including on any uninitialized
   `PlayerSkillTree` whose `Skills` array is empty, regardless of whether `FirstSkillTypeIndex[1]` holds `0` or `-1` — it
-  returns `None` immediately with zero writes.
+  returns a null `SkillDefinition` object reference (`Value::Object(None)`) immediately with zero writes.
 - **Proposed `ParityMode::Off` contract (`crates/ow-skills/src/tree.rs`):** Align with the uninitialized-tree rule
   recorded for `AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` (`NATIVE_L3_L5_TAIL.md` §3): when the
   resident `PlayerSkillTree` has never been initialized in `ow_skills::tree::Trees` (`bInitialized` is false and
-  `Skills` is empty), return `None` immediately with zero writes and zero loads rather than refusing with typed
-  `NotRead`. Keep existing `SkillTree::action_skill` behavior unchanged on initialized trees. Once `GetActionSkill()`
-  returns `None`, `SkillEffectManager.DeactivateSkill` runs pure UnrealScript over `ActiveSkills` and completes cleanly.
+  `Skills` is empty), return a null `SkillDefinition` object reference (`Value::Object(None)`) immediately with zero
+  writes and zero loads rather than refusing with typed `NotRead`. Keep existing `SkillTree::action_skill` behavior
+  unchanged on initialized trees. Once `GetActionSkill()` returns a null `SkillDefinition` object reference,
+  `SkillEffectManager.DeactivateSkill` runs pure UnrealScript over `ActiveSkills` and completes cleanly.
 
 ### 3.2 Remaining Link 14 (`bleed:50`) respawn tail audit (`AIComponent.ForceRemoveTarget`)
 
@@ -166,27 +165,32 @@ after `GetActionSkill()`:
 - **Observable native behavior (`UAIComponent::ForceRemoveTarget(Actor Target)`, shared unchanged by `WillowAIComponent`):**
   - First checks `GetParentComponent()` (used when a child AI component is linked to a parent AI component; absent on
     standalone `WillowMind` instances); when a parent component exists, it delegates `ForceRemoveTarget(Target)` to the
-    parent first.
-  - Searches `Targets` (`MindTargetInfo` array) in order for the first non-`None` entry whose `Target` matches the
-    argument (`FindTargetInfo` without parent recursion). When `Target` is `None`, `Targets` is empty, or no entry
-    matches, the call performs no writes.
+    parent **before** searching locally (so the parent can still have work even when the child has no local match).
+  - Then searches its own `Targets` (`MindTargetInfo` array) in order for the first non-`None` entry whose `Target`
+    matches the argument (`FindTargetInfo` without parent recursion). On a standalone component with no parent (or for
+    the local half after parent delegation), when `Target` is `None`, `Targets` is empty, or no entry matches, the local
+    search performs no writes.
   - When a matching `MindTargetInfo` entry exists, native runs `OnTargetRemoved(Info)` (a no-op on base `AIComponent`;
     on `WillowAIComponent`, transfers target/threat state to a vehicle, mounted occupant, or summon owner only when
     applicable, and does nothing for an unmounted `WillowPlayerPawn` with no vehicle or owner transfer), removes `Info`
     from `Targets`, and returns `Info` to `GearboxGlobals.TheAIFactory`'s `MindTargetInfo` pool when `TheAIFactory` is
     present.
 - **Reconciled `ParityMode::Off` contract (`crates/ow-combat/src/l13_injured_tail.rs`):**
-  - Preserve the existing write-free no-op when `Target` is `None` or neither `CurrentTarget` nor `Targets` matches.
-  - **Retain typed `NotRead`** for:
-    - active-target (`CurrentTarget` matching `Target`) teardown (`TargetRemoved` / `Target_Lost` reconciliation with
-      `NATIVE_AI_MELEE.md` remains unread here),
-    - parent AI component delegation (`GetParentComponent()` non-`None`),
-    - vehicle/occupant/minion threat transfer in `WillowAIComponent::OnTargetRemoved`, and
-    - `GearboxGlobals.TheAIFactory` pooling when present.
-  - Only when `CurrentTarget` does **not** match `Target`, the receiver is a standalone AI component with no parent
-    component, `TheAIFactory` is absent, and a matching `MindTargetInfo` entry in `Targets` refers to an unmounted
-    `WillowPlayerPawn` (no vehicle/minion transfer) may the follow-up implementation remove that matching entry from
-    `Targets` cleanly.
+  - **Parent delegation takes precedence over local no-match:** check `GetParentComponent()` first. Whenever a parent AI
+    component is present, **refuse with typed `NotRead` and zero writes before evaluating any local no-match no-op**
+    (even when the child's `CurrentTarget` does not match and its `Targets` has no match, because native delegates to
+    the parent first and the parent may still have work).
+  - Only on a **standalone** AI component (no parent component):
+    - Preserve the write-free no-op when `Target` is `None`, or when neither `CurrentTarget` nor any `Targets` entry
+      matches `Target`.
+    - **Retain typed `NotRead`** with zero writes for:
+      - active-target (`CurrentTarget` matching `Target`) teardown (`TargetRemoved` / `Target_Lost` reconciliation with
+        `NATIVE_AI_MELEE.md` remains unread here — including when no `Targets` entry matches),
+      - vehicle/occupant/minion threat transfer in `WillowAIComponent::OnTargetRemoved`, and
+      - `GearboxGlobals.TheAIFactory` pooling when present.
+    - Only when `CurrentTarget` does **not** match `Target`, `TheAIFactory` is absent, and a matching `MindTargetInfo`
+      entry in `Targets` refers to an unmounted `WillowPlayerPawn` (no vehicle/minion transfer) may the follow-up
+      implementation remove that matching entry from `Targets` cleanly.
 
 ---
 
@@ -213,13 +217,16 @@ All tests use invented synthetic classes and objects, zero game payloads:
    - Live pawn with all five present -> refuses with typed `NotRead` and zero writes.
 3. **`PlayerSkillTree.GetActionSkill()` on uninitialized tree:**
    - Resident `PlayerSkillTree` never registered in `ow_skills::tree::Trees` (`bInitialized` false, empty `Skills`)
-     returns `None` with zero writes and zero loads.
+     returns a null `SkillDefinition` object reference (`Value::Object(None)`) with zero writes and zero loads.
    - Initialized `PlayerSkillTree` continues returning its configured action `SkillDefinition`.
 4. **`AIComponent.ForceRemoveTarget(Actor)`:**
-   - Absent `Target`, or empty `Targets` with non-matching `CurrentTarget`, or `Targets` containing only other actors ->
-     exact no-op with zero writes.
-   - `CurrentTarget` matching `Target` -> retains typed `NotRead` with zero writes (active-target teardown).
-   - Receiver with a parent AI component -> retains typed `NotRead` with zero writes (parent delegation).
+   - Standalone AI component (no parent) with absent `Target`, or with non-matching `CurrentTarget` and either empty
+     `Targets` or `Targets` containing only other actors -> exact no-op with zero writes.
+   - Standalone AI component with `CurrentTarget` matching `Target` and no matching `Targets` entry (as well as when a
+     matching `Targets` entry also exists) -> retains typed `NotRead` with zero writes (active-target teardown).
+   - Receiver with a parent AI component, **even when the child has no local match** (`CurrentTarget` does not match
+     `Target` and `Targets` is empty or contains only other actors) -> retains typed `NotRead` with zero writes (parent
+     delegation takes precedence over local no-match).
    - Standalone AI component with `CurrentTarget` not matching `Target`, `TheAIFactory` absent, and `Targets` containing
      a `MindTargetInfo` matching an unmounted `WillowPlayerPawn` -> removes that matching entry from `Targets`.
 

@@ -69,10 +69,11 @@ commits `DamageLocationInfo.Location = HitLocation - Location`, `bNetDirty = tru
 TimeSeconds` in order; (2) audits the remaining `WillowAIPawn.TakeDamage` tail and documents `WillowAIPawn.PlayHardFlinch`'s
 five early-exit gates (absent `BodyClass`, absent pawn `GearboxPawn.SMComponent`, absent `MyWillowMind`, absent
 `MyWillowMind.AIComponent`, or `bDeleteMe` / `bIsDead` -> exact no-op); (3) confirms `PlayerSkillTree.GetActionSkill()`
-bounds-checks `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` against `Skills` and returns `None` write-free on any
-uninitialized tree (empty `Skills`); and (4) reconciles `AIComponent.ForceRemoveTarget` (already partially bound on
-`origin/main` in `crates/ow-combat/src/l13_injured_tail.rs`, PR `#881`, decision `2026-12-05-08`), retaining `NotRead`
-for active `CurrentTarget` teardown, parent delegation, transfer, and pooling. Zero Hub rulings needed. No code changed,
+bounds-checks `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` against `Skills` and returns a null `SkillDefinition` object
+reference (`Value::Object(None)`) write-free on any uninitialized tree (empty `Skills`); and (4) reconciles
+`AIComponent.ForceRemoveTarget` (already partially bound on `origin/main` in `crates/ow-combat/src/l13_injured_tail.rs`,
+PR `#881`, decision `2026-12-05-08`), giving parent delegation's `NotRead` precedence over local no-match and retaining
+`NotRead` for active `CurrentTarget` teardown, transfer, and pooling. Zero Hub rulings needed. No code changed,
 so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-32`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on

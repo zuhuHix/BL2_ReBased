@@ -39,16 +39,19 @@ bounds check changed.
     return immediately with zero writes on every lethal kill.
   - **`PlayerSkillTree.GetActionSkill()` on an uninitialized tree:** checks whether
     `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` is non-negative and strictly less than `Skills.Num()`, returning that
-    entry's `SkillDefinition` when in bounds and `None` otherwise — so on an uninitialized `PlayerSkillTree` (empty
-    `Skills`), it returns `None` write-free without requiring `ow_skills::tree::Trees` initialization (matching
-    `AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType`).
+    entry's `SkillDefinition` when in bounds and a null `SkillDefinition` object reference (`Value::Object(None)`)
+    otherwise — so on an uninitialized `PlayerSkillTree` (empty `Skills`), it returns a null `SkillDefinition` object
+    reference write-free without requiring `ow_skills::tree::Trees` initialization (matching `AllSkillsOfType`,
+    `AllSkills`, and `HasTrainedASkillOfType`).
   - **Remaining Link 14 respawn tail (`AIComponent.ForceRemoveTarget`):** `AIComponent.ForceRemoveTarget` is already
     partially bound on `origin/main` (`crates/ow-combat/src/l13_injured_tail.rs`, PR `#881`, decision `2026-12-05-08`).
-    Natively it delegates to a parent AI component if present, returns write-free when `Target` is `None` or absent from
-    `Targets`, and on a match runs `OnTargetRemoved` (no-op for an unmounted `WillowPlayerPawn`), removes the entry from
-    `Targets`, and returns it to `TheAIFactory` if present. The reconciled Off contract keeps typed `NotRead` for
-    active-target (`CurrentTarget`) teardown, parent delegation, vehicle/minion threat transfer, and `TheAIFactory`
-    pooling until reconciled, allowing `Targets`-only removal only for standalone unmounted-pawn entries when
-    `CurrentTarget` does not match. Zero Hub rulings needed.
+    Natively it delegates to a parent AI component **before** searching locally (so the parent can have work even when
+    the child has no local match); on a standalone component with no parent, it performs no writes when `Target` is
+    `None` or absent from `Targets`, and on a match runs `OnTargetRemoved` (no-op for an unmounted `WillowPlayerPawn`),
+    removes the entry from `Targets`, and returns it to `TheAIFactory` if present. The reconciled Off contract gives
+    parent delegation's typed `NotRead` precedence over the local no-match path (even when the child has no local
+    match), retains typed `NotRead` for active-target (`CurrentTarget`) teardown (including with no matching `Targets`
+    entry), vehicle/minion threat transfer, and `TheAIFactory` pooling until reconciled, and allows `Targets`-only
+    removal only for standalone unmounted-pawn entries when `CurrentTarget` does not match. Zero Hub rulings needed.
 - **Verification:** docs only; `python tools/leak_gate.py --range origin/main..HEAD` and `git diff --check` pass cleanly
   (no code or tests changed). All rules stay **UNVERIFIED** in the running game until checked with `bl-sdk`.
