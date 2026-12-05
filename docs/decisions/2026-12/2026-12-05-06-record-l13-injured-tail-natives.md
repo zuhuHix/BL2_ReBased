@@ -1,13 +1,15 @@
-## 2026-12-05: Record link 13 (`go_down`) injured-entry and tick tail natives
+## 2026-12-05: Record link 13 (`go_down`) injured-entry, link 14 bleed-frame, and controller tick tail natives
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-L13-INJURED-TAIL-NATIVES`, analyst only. Docs only: no
 code, no dependency, and no bounds check changed.
 
 - **Why:** After clearing `HealthRegenerationDisabled` and `BehaviorContext` on link 13 (`go_down`), the combat
   driver reached unbound native `WillowPlayerController.SetupPostProcessOverlay(int, bool)` inside
-  `GD_PlayerShared.injured.PlayerInjuredDefinition.Behavior_PostProcessOverlay_0`. Reading the full
-  `PlayInjured` -> `injured.BeginState` -> `SwitchToSidearm` -> `GoToInjuredAndTargeted` -> `PlayerTick` tail in one
-  analyst pass lets the follow-up implementation lane clear link 13 end to end without hitting further unread stops.
+  `GD_PlayerShared.injured.PlayerInjuredDefinition.Behavior_PostProcessOverlay_0`. Reading three adjacent scopes in
+  one analyst pass — link 13 injured entry (`PlayInjured` -> `injured.BeginState`), link 14 bleed progression
+  (`SwitchToSidearm` -> `GoToInjuredAndTargeted` / `ShowScreenParticle` inside `bleed_frame`), and controller
+  `PlayerTick` (`UpdatePlayerPostProcessOverlay`, `TickPostProcessChainModifiers`) — lets follow-up implementation
+  lanes clear link 13 and its adjacent link 14 / tick hand-offs cleanly.
 - **What:**
   - the new note `docs/verification/NATIVE_L13_INJURED_TAIL.md`;
   - four concise rows in `docs/verification/NATIVE_INDEX.md`;
@@ -26,7 +28,10 @@ code, no dependency, and no bounds check changed.
     `LocalPlayer` calls: they are a pure state machine and tick loop over `WillowPlayerController.PostProcessOverlayList`
     (`PPUPDATEPHASE_None -> TransitionIn -> TransitionHold -> TransitionOut -> Remove`), where a negative
     `SceneInterpolationDuration` (`-1.0` on `Behavior_PostProcessOverlay_0`'s hold phase) holds indefinitely until
-    `ClearPostProcessOverlayQueue` removes the entry, and `Min == Max` is deterministic with no `rand()` draw;
+    `ClearPostProcessOverlayQueue` removes the entry. The executable calls C-runtime `rand()` unconditionally on
+    every transition even when `Min == Max`; Off computes `Min` deterministically without consuming a shared C-runtime
+    `rand()` draw (an explicit UNVERIFIED Off divergence, authorized for `Min == Max`) and refuses `Min != Max` with
+    typed `NotPorted` (matching `NATIVE_PARTICLE_ACTIVATION.md`);
   - `TickPostProcessChainModifiers(float)` is an exact no-op when `WorldInfo == None` or `PostProcessChainRecords`
     is empty (the headless L13 state), and drives DOF traces and material-effect parameter updates otherwise;
   - `WillowWeapon.bZoomed()` is a pure read-only check of `ZoomState != ZST_NotZoomed (0)`;
@@ -54,20 +59,36 @@ code, no dependency, and no bounds check changed.
     `WillowPlayerController.PlayUIAkEvent`, `WillowPlayerController.GetHUDMovie`, `PlayerSkillTree.AllSkillsOfType`,
     `GearboxDialogComponent.TriggerEvent`) plus `ParticleSystemComponent.SetTemplate`/`ActivateSystem` that are
     documented elsewhere or bound in other crates (`ow-mission`, `ow-inventory`) but not yet wired into `ow-combat`.
-- **Approved Hub Rulings (`2026-12-05-06`, extending `2026-12-04-05`, `ParityMode::Off` only, gated by explicit
-  `HeadlessPresentation` setting, logged as harness inputs, `ParityMode::Reference` unchanged, UNVERIFIED):**
-  - **R1 (approved):** `TickPostProcessChainModifiers` keeps its exact no-op when `WorldInfo == None` or
-    `PostProcessChainRecords` is empty; when `PostProcessChainRecords` is non-empty, it emits a headless presentation
-    diagnostic log and returns `Ok(())` when `HeadlessPresentation` is enabled, or refuses write-free with typed
-    `NotRead`/`NotPorted` when disabled.
-  - **R2 (approved — strict option (a)):** `WillowBaseStats.IncrementIntStat` / `WillowPlayerStats.IncrementIntStat`
-    keeps `Accessed None` script skip when `PlayerStats == None`, and returns typed `NotRead` on a non-None
-    `PlayerStats` until `MapProperty` and challenge managers are ported (no silent stats drop).
-  - **R3 (approved):** under `HeadlessPresentation`, allow `SetOnlyOwnerSee`/`SetIgnoreOwnerHidden`/
-    `SetDepthPriorityGroup`/`SetInWorldForeground` to validate and write their reflected properties while skipping the
-    unread scene-proxy reattach, `SetAbsolute` to write its three flags + `bNeedsUpdateTransform` while skipping the
-    unread attached/owned transform refresh, `SetFloatParameter` on `Part_DownState_Screen` to skip the visual
-    emitter-distribution lifetime clamp while updating `InstanceParameters`, and
-    `SetInstanceDataOwnerVisibility`/`SetOwnerNoSee` on owned components to commit `bOwnerNoSee` + `bNeedsReattach`
-    while skipping the unread owner-component refresh (consistent with `Actor.SetHidden` in `2026-12-04-05`); each
-    refuses write-free with typed `NotRead`/`NotPorted` when `HeadlessPresentation` is disabled.
+- **Approved Hub Rulings (`2026-12-05-06`, extending `2026-12-04-05`, `ParityMode::Off` only, `ParityMode::Reference`
+  unchanged, UNVERIFIED; `HeadlessPresentation` gates R1 and R3 only — R2 applies unconditionally under either
+  setting):**
+  - **R1 (approved, gated by `HeadlessPresentation`):** `TickPostProcessChainModifiers` keeps its exact no-op when
+    `WorldInfo == None` or `PostProcessChainRecords` is empty regardless of setting; when `WorldInfo != None` and
+    `PostProcessChainRecords` is non-empty, it emits a headless presentation diagnostic log and returns `None` when
+    `HeadlessPresentation` is enabled, or refuses write-free with typed `NotPorted` when disabled.
+  - **R2 (approved — strict option (a), unconditional under either setting):** `WillowBaseStats.IncrementIntStat` /
+    `WillowPlayerStats.IncrementIntStat` keeps `Accessed None` script skip when `PlayerStats == None`, and always
+    returns typed `NotRead` on a non-None `PlayerStats` regardless of `HeadlessPresentation` until `MapProperty` and
+    challenge managers are ported (no silent stats drop).
+  - **R3 (approved, gated by `HeadlessPresentation`, logged as harness inputs):** under `HeadlessPresentation`, allow
+    `SetOnlyOwnerSee`/`SetIgnoreOwnerHidden`/`SetDepthPriorityGroup`/`SetInWorldForeground` to validate declarations,
+    dry-run, and write their reflected properties while skipping the unread scene-proxy reattach; `SetAbsolute` to
+    validate declarations, dry-run, and write its three flags + `bNeedsUpdateTransform` while skipping the unread
+    attached/owned transform refresh; `SetFloatParameter` on `Part_DownState_Screen` (classified load-free) to skip
+    the visual emitter-distribution lifetime clamp while updating `InstanceParameters`; and
+    `SetInstanceDataOwnerVisibility`/`SetOwnerNoSee` on owned components to preserve `NATIVE_ATTACH_MESH_TO_PICKUP.md`
+    §2.1.1's equality short-circuit, owner-residency, owner flag-declaration, and ownerless-scene checks while
+    bypassing only the immediate static/tick-disabled owner refresh and committing `bOwnerNoSee` (`UNVERIFIED (fitted)`)
+    + `bNeedsReattach`. Each R3 bypass refuses write-free with typed `NotPorted` when `HeadlessPresentation` is
+    disabled, while unread non-R3 paths (unloaded objects, ownerless non-zero `Scene`) keep typed `NotRead`.
+- **Review of #879, r1:** rewrote assignment-style pseudocode and local aliases in §§2–4 as plain behavioral prose;
+  settled the `SetupPostProcessOverlay` `Min == Max` unconditional `rand()` draw as an explicit UNVERIFIED Off
+  divergence and switched `Min != Max` to `NotPorted` (`NATIVE_PARTICLE_ACTIVATION.md`); replaced stale placeholder
+  numbering and draft ruling wording across `NATIVE_INDEX.md`, `GATES.md`, and `SetAbsolute`, and scoped
+  `HeadlessPresentation` strictly to R1 & R3; added `Actor.SetTimer`, `WillowPlayerPawn.HasActiveDuel`, and
+  `Actor.Spawn` to the inventory and separated link 13 entry, link 14 `bleed_frame`, and controller `PlayerTick`
+  scopes; tightened `OnPlayerEvent` guard precedence, missing-kernel no-op, and `NATIVE_ACTIVATE_BEHAVIOR_EVENT_PARAMETERS.md`
+  payload preflight; tightened R3 write-free preflight, preserved `SetOwnerNoSee` invariants, load-free `Template`
+  classification, consistent `NotPorted` vs `NotRead` refusal kinds, and added the missing §7 fixtures; replaced
+  parity-claim wording with "implements the documented `UNVERIFIED` branch" and carried `bOwnerNoSee`'s
+  `UNVERIFIED (fitted)` qualifier forward.
