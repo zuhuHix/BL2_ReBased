@@ -1584,3 +1584,43 @@ fn stop_state_respects_owner_delete_me_and_preflight_rejects_non_scalar_array_di
     assert!(matches!(err, VmError::Script { .. }), "array_dim != 1 refused: {err:?}");
     let _ = (&mut h, &mut w);
 }
+
+#[test]
+fn actions_pack_register_in_off_has_zero_native_shadows_and_residency_is_on_deref() {
+    let mut e = env(ParityMode::Off);
+    let vm = &mut e.vm;
+    let w_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let obj_k = PropKind::Object { class: e.object };
+    let hold_p = decl(vm, "HoldName", PropKind::Name);
+    let tag_p = decl(vm, "Tag", obj_k);
+    declare(vm, w_cls, WILLOW_BASE_KIND[0], vec![hold_p.clone(), tag_p.clone()], None);
+    declare(vm, w_cls, WILLOW_BASE_KIND[1], vec![hold_p, tag_p], None);
+    declare(vm, w_cls, WILLOW_BASE_KIND[2], vec![], Some(PropKind::Bool));
+    vm.audit_native_shadows();
+    Pack.register(vm).unwrap();
+    assert!(
+        vm.native_shadows().is_empty(),
+        "actions::Pack::register must incur zero self-shadows: {:?}",
+        vm.native_shadows()
+    );
+
+    // Non-WillowMind slotless Owner on WillowAIComponent.OnHold is never dereferenced and returns false cleanly.
+    let core_obj = vm.find_class("Core.Object").unwrap();
+    let o_core = PropKind::Object { class: core_obj };
+    let (hn, tg) = (decl(vm, "HoldName", PropKind::Name), decl(vm, "Tag", o_core.clone()));
+    let hold_struct = vm.space.classes.define_struct("WillowGame.AIComponent.AIHoldData", None, vec![hn, tg]).unwrap();
+    let full_comp = class(vm, "WillowGame.WillowAIResidencyTestComp", w_cls, &[
+        ("Owner", o_core.clone()),
+        ("Holds", PropKind::Array(Box::new(PropKind::Struct(hold_struct)))),
+        ("CurrentTarget", o_core),
+    ]);
+    let non_mind_cls = class(vm, "Toy.NonMindOwner", e.object, &[("Dummy", PropKind::Bool)]);
+    let lazy_owner = vm
+        .space
+        .alloc_stand_in(non_mind_cls, "LazyOwner", ow_object::heap::Origin::Default { class: non_mind_cls })
+        .unwrap();
+    let comp = make(vm, full_comp, "WComp");
+    set(vm, comp, "Owner", Value::Object(Some(lazy_owner))).unwrap();
+    let on_hold_f = vm.find_function(WILLOW_BASE_KIND[2]).unwrap();
+    assert_eq!(vm.call(on_hold_f, Some(comp), vec![]).unwrap().ret, Value::Bool(false));
+}

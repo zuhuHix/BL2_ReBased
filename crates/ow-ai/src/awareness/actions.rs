@@ -1443,38 +1443,33 @@ pub const INIT_SEQUENCE_PATHS: [&str; 2] = [
 fn willow_ai_pawn_get_parent(vm: &Vm, pawn: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
     resident(vm, pawn)?;
     if is_a(vm, pawn, "WillowGame.WillowAIPawn")? {
-        // 1. SpawnParent.
+        // 1. SpawnParent (returned by reference without dereferencing).
         if let Some((_, Some(sp))) = read_opt_obj(vm, pawn, "SpawnParent", what)? {
-            resident(vm, sp)?;
             return Ok(Some(sp));
         }
-        // 2. BodyClass.bOnlyDisplayParentInfoWhileAttached && Base is a WillowPawn.
+        // 2. BodyClass.bOnlyDisplayParentInfoWhileAttached && Base is a WillowPawn (load-free IsA, no deref).
         if let Some((_, Some(body_class))) = read_opt_obj(vm, pawn, "BodyClass", what)? {
             resident(vm, body_class)?;
             if let Some((_, true)) = read_opt_bool(vm, body_class, "bOnlyDisplayParentInfoWhileAttached", what)?
                 && let Some((_, Some(base))) = read_opt_obj(vm, pawn, "Base", what)?
+                && is_a(vm, base, "WillowGame.WillowPawn")?
             {
-                resident(vm, base)?;
-                if is_a(vm, base, "WillowGame.WillowPawn")? {
-                    return Ok(Some(base));
-                }
+                return Ok(Some(base));
             }
         }
     }
     // 3. Fallback: WillowPawn.GetParent().
-    if let Some((_, Some(veh))) = read_opt_obj(vm, pawn, "DrivenVehicle", what)? {
-        resident(vm, veh)?;
+    if let Some((_, Some(_veh))) = read_opt_obj(vm, pawn, "DrivenVehicle", what)? {
         return Err(NotYet::not_read(
             "WillowPawn.GetParent with DrivenVehicle set: vehicle live-driver presence virtuals",
             RECORD_HOLDS_AND_MOVEMENT,
         )
         .into());
     }
-    if let Some((_, Some(owner))) = read_opt_obj(vm, pawn, "Owner", what)? {
-        resident(vm, owner)?;
-        if is_a(vm, owner, "WillowGame.WillowPawn")? {
-            return Ok(Some(owner));
-        }
+    if let Some((_, Some(owner))) = read_opt_obj(vm, pawn, "Owner", what)?
+        && is_a(vm, owner, "WillowGame.WillowPawn")?
+    {
+        return Ok(Some(owner));
     }
     Ok(None)
 }
@@ -1525,11 +1520,11 @@ fn willow_on_hold_eval(vm: &Vm, comp: ObjRef, depth: usize, visited: &mut Vec<Ob
     resident(vm, comp)?;
     if depth == 0 || is_a(vm, comp, "WillowGame.WillowAIComponent")? {
         let (_, _, holds, owner) = preflight_willow_hold_component(vm, comp, WHAT)?;
-        if let Some(owner_obj) = owner {
+        if let Some(owner_obj) = owner
+            && is_a(vm, owner_obj, "WillowGame.WillowMind")?
+        {
             resident(vm, owner_obj)?;
-            if is_a(vm, owner_obj, "WillowGame.WillowMind")?
-                && let Some(pawn) = read_obj(vm, owner_obj, "MyWillowPawn", WHAT)?.1
-            {
+            if let Some(pawn) = read_obj(vm, owner_obj, "MyWillowPawn", WHAT)?.1 {
                 resident(vm, pawn)?;
                 let (_, hard_attach) = read_bool(vm, pawn, "bHardAttach", WHAT)?;
                 if hard_attach
@@ -1564,10 +1559,10 @@ fn preflight_set_look_at_target(
     let Some(owner_obj) = owner else {
         return Ok(None);
     };
-    resident(vm, owner_obj)?;
     if !is_a(vm, owner_obj, "WillowGame.WillowMind")? {
         return Ok(None);
     }
+    resident(vm, owner_obj)?;
     let Some(pawn) = read_obj(vm, owner_obj, "MyWillowPawn", what)?.1 else {
         return Ok(None);
     };
@@ -1702,7 +1697,8 @@ impl NativePack for Pack {
         bind(vm, TRIGGER_BEHAVIOR, Rc::new(n_trigger_behavior))?;
         // The Willow component's own Hold, Release and OnHold (other native keys):
         // in Off, hard-attach parent delegation + SetLookAtTarget (section 1.1, UNVERIFIED in game);
-        // under Reference, unchanged (keeps the base rule below).
+        // under Reference, unchanged (keeps the base rule below). Bound in mutually exclusive branches so
+        // `actions::Pack::register` incurs zero self-shadows.
         if vm.parity == ParityMode::Off {
             bind(vm, WILLOW_BASE_KIND[0], Rc::new(|c| n_willow_hold_or_release(c, true)))?;
             bind(vm, WILLOW_BASE_KIND[1], Rc::new(|c| n_willow_hold_or_release(c, false)))?;
@@ -1713,25 +1709,33 @@ impl NativePack for Pack {
             for path in INIT_SEQUENCE_PATHS {
                 bind(vm, path, Rc::new(n_init_sequence))?;
             }
+        } else {
+            bind(vm, WILLOW_BASE_KIND[0], hold_body("Holds", true))?;
+            bind(vm, WILLOW_BASE_KIND[1], hold_body("Holds", false))?;
+            bind(
+                vm,
+                WILLOW_BASE_KIND[2],
+                Rc::new(|c: &mut NativeCall<'_>| {
+                    let me = this(c)?;
+                    Ok(Value::Bool(!array(c.vm, me, "Holds")?.is_empty()))
+                }),
+            )?;
         }
         for (list, path) in [
             ("Holds", "GearboxFramework.AIComponent.Hold"),
             ("TargetHolds", "GearboxFramework.AIComponent.HoldTarget"),
-            ("Holds", WILLOW_BASE_KIND[0]),
         ] {
             bind(vm, path, hold_body(list, true))?;
         }
         for (list, path) in [
             ("Holds", "GearboxFramework.AIComponent.Release"),
             ("TargetHolds", "GearboxFramework.AIComponent.ReleaseTarget"),
-            ("Holds", WILLOW_BASE_KIND[1]),
         ] {
             bind(vm, path, hold_body(list, false))?;
         }
         for (list, path) in [
             ("Holds", "GearboxFramework.AIComponent.OnHold"),
             ("TargetHolds", "GearboxFramework.AIComponent.TargetOnHold"),
-            ("Holds", WILLOW_BASE_KIND[2]),
         ] {
             bind(
                 vm,

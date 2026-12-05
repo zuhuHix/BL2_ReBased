@@ -84,6 +84,10 @@ rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
   `python tests/crate_edges_test.py`, `python -I -S tools/leak_gate.py --range origin/main..HEAD`, and
   `python tools/decisions_index.py --check --baseline origin/main` (CTest and `tools/verify_packages.py` not run for
   Rust-only `crates/ow-ai/` change; visual N/A; `--slice-gate` not run).
+- **Pre-Sol alignment (`#857` @ `27ea222ab`):** eliminated 3 self-shadows in `actions::Pack::register` by binding
+  `WILLOW_BASE_KIND[0..3]` in mutually exclusive `Off` vs `Reference` branches (verified `0 native_shadows()`), and
+  narrowed residency checks strictly to dereferenced objects in `willow_ai_pawn_get_parent`, `willow_on_hold_eval`,
+  `preflight_set_look_at_target`, `get_pop_op_den`, `n_in_scripted_movement`, and `n_look_at_player`.
 - **Not verified:** every rule and fitted field remains UNVERIFIED in the running game; `FollowPath` / `FinishPath`
   nav-mesh waits, `WillowPawn.GetParent` `DrivenVehicle` live-driver virtuals, `bArbitraryOrientation &&
   bUseLikeHeadLookAt` skeletal socket transforms, `!bFoundPerches` spatial actor query, and non-empty

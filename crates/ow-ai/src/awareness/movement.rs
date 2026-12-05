@@ -754,7 +754,6 @@ pub fn get_pop_op_den(vm: &Vm, mind: ObjRef) -> Result<Option<ObjRef>, VmError> 
     let Some(opp) = struct_obj(vm, entry, "LoadedOpportunity", WHAT)? else {
         return Ok(None);
     };
-    resident(vm, opp)?;
     if is_a(vm, opp, "WillowGame.PopulationOpportunityDen")? {
         Ok(Some(opp))
     } else {
@@ -802,14 +801,14 @@ fn n_in_scripted_movement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (_, hold_pos) = read_bool(c.vm, me, "bScriptedHoldPosition", WHAT)?;
 
     let mut clear_follow = false;
-    if let Some(fa) = follow_actor {
+    if let Some(fa) = follow_actor
+        && is_a(c.vm, fa, "Engine.Pawn")?
+    {
         resident(c.vm, fa)?;
-        if is_a(c.vm, fa, "Engine.Pawn")? {
-            let (_, delete_me) = read_bool(c.vm, fa, "bDeleteMe", WHAT)?;
-            let (_, is_dead) = read_bool(c.vm, fa, "bIsDead", WHAT)?;
-            if delete_me || is_dead {
-                clear_follow = true;
-            }
+        let (_, delete_me) = read_bool(c.vm, fa, "bDeleteMe", WHAT)?;
+        let (_, is_dead) = read_bool(c.vm, fa, "bIsDead", WHAT)?;
+        if delete_me || is_dead {
+            clear_follow = true;
         }
     }
     if clear_follow {
@@ -863,8 +862,6 @@ fn n_look_at_player(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(now) = world_now(c.vm, me, WHAT)? else {
         return Ok(Value::Bool(false));
     };
-    resident(c.vm, pawn)?;
-    resident(c.vm, ai_class)?;
 
     // Preflight LookAtPlayer (Object.Flag).
     let (lap_prop, _, mut lap_val) = read_struct(c.vm, me, "LookAtPlayer", WHAT)?;
@@ -888,6 +885,7 @@ fn n_look_at_player(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let mut fallback_answer = false;
 
     if !lap_after {
+        resident(c.vm, pawn)?;
         let (pu_prop, _, users) = read_array(c.vm, pawn, "PawnsUsingMe", WHAT)?;
         pawns_using_prop = Some(pu_prop);
         for item in users {
@@ -931,6 +929,7 @@ fn n_look_at_player(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             }
         }
         if live_front.is_none() {
+            resident(c.vm, ai_class)?;
             let (_, watch) = read_bool(c.vm, ai_class, "bWatchPlayerWhenUsed", WHAT)?;
             let (_, watch_time) = read_finite_float(c.vm, ai_class, "WatchPlayerTime", WHAT)?;
             let (_, last_used) = read_finite_float(c.vm, me, "LastUsedTime", WHAT)?;
