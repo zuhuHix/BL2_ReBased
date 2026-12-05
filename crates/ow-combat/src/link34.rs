@@ -268,6 +268,57 @@ fn name_in(v: &Value, vm: &Vm, field: &str) -> Option<NameId> {
     }
 }
 
+/// Resolves `pawn`'s hit region for `hit` (`HitInfo.BoneName` matched against `BodyClass.HitRegionList`,
+/// falling back to `BodyClass.DefaultHitRegion`), returning `None` when `MyHitRegionHelper` or `BodyClass` is
+/// absent/None. Strictly read-only and load-free.
+pub(crate) fn hit_region_from_hit(vm: &Vm, pawn: ObjRef, hit: &Value, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let helper = object(vm, pawn, "MyHitRegionHelper", what)?;
+    let body = object(vm, pawn, "BodyClass", what)?;
+    let (Some(_), Some(body)) = (helper, body) else {
+        return Ok(None);
+    };
+    resident(vm, body, NOT_LOADED)?;
+    let bone = name_in(hit, vm, "BoneName");
+    let mut region = None;
+    if let (Value::Array(list), PropKind::Array(_)) = read(vm, body, "HitRegionList", what)? {
+        for entry in list.iter() {
+            let Value::Object(Some(r)) = entry else { continue };
+            resident(vm, *r, NOT_LOADED)?;
+            let bones = match read(vm, *r, "RegionBoneNames", what)? {
+                (Value::Array(b), PropKind::Array(_)) => b,
+                _ => return Err(bad(what, "RegionBoneNames is not declared as an array")),
+            };
+            if bone.is_some_and(|n| bones.iter().any(|v| *v == Value::Name(n))) {
+                region = Some(*r);
+                break;
+            }
+        }
+    } else {
+        return Err(bad(what, "HitRegionList is not declared as an array"));
+    }
+    match region {
+        Some(r) => Ok(Some(r)),
+        None => object(vm, body, "DefaultHitRegion", what),
+    }
+}
+
+/// Resolves the damage surface byte of a hit region: `PhysicalMaterial.PhysicalMaterialProperty.DamageSurfaceType`
+/// when the material property is a `WillowGame.WillowPhysicalMaterialProperty`, else `DefaultDamageSurfaceType`.
+/// Strictly read-only and load-free.
+pub(crate) fn region_surface(vm: &Vm, region: ObjRef, what: &str) -> Result<u8, VmError> {
+    resident(vm, region, NOT_LOADED)?;
+    if let Some(material) = object(vm, region, "PhysicalMaterial", what)? {
+        resident(vm, material, NOT_LOADED)?;
+        if let Some(property) = object(vm, material, "PhysicalMaterialProperty", what)?
+            && is_a(vm, property, "WillowGame.WillowPhysicalMaterialProperty")?
+        {
+            resident(vm, property, NOT_LOADED)?;
+            return byte(vm, property, "DamageSurfaceType", what);
+        }
+    }
+    byte(vm, region, "DefaultDamageSurfaceType", what)
+}
+
 /// The victim's damage surface for a hit (section 7): 3 for a live shield pool with value; else the hit region's
 /// physical material property's `DamageSurfaceType` (a `WillowPhysicalMaterialProperty`), else the region's
 /// `DefaultDamageSurfaceType`; no region, or no helper or body class, 0. Reads only.
@@ -286,44 +337,10 @@ pub fn surface(vm: &Vm, pawn: ObjRef, hit: &Value) -> Result<u8, VmError> {
             return Ok(3);
         }
     }
-    let helper = object(vm, pawn, "MyHitRegionHelper", MOMENTUM)?;
-    let body = object(vm, pawn, "BodyClass", MOMENTUM)?;
-    let (Some(_), Some(body)) = (helper, body) else { return Ok(0) };
-    resident(vm, body, NOT_LOADED)?;
-    let bone = name_in(hit, vm, "BoneName");
-    let mut region = None;
-    if let (Value::Array(list), PropKind::Array(_)) = read(vm, body, "HitRegionList", MOMENTUM)? {
-        for entry in list.iter() {
-            let Value::Object(Some(r)) = entry else { continue };
-            resident(vm, *r, NOT_LOADED)?;
-            let bones = match read(vm, *r, "RegionBoneNames", MOMENTUM)? {
-                (Value::Array(b), PropKind::Array(_)) => b,
-                _ => return Err(bad(MOMENTUM, "RegionBoneNames is not declared as an array")),
-            };
-            if bone.is_some_and(|n| bones.iter().any(|v| *v == Value::Name(n))) {
-                region = Some(*r);
-                break;
-            }
-        }
-    } else {
-        return Err(bad(MOMENTUM, "HitRegionList is not declared as an array"));
-    }
-    let region = match region {
-        Some(r) => Some(r),
-        None => object(vm, body, "DefaultHitRegion", MOMENTUM)?,
+    let Some(region) = hit_region_from_hit(vm, pawn, hit, MOMENTUM)? else {
+        return Ok(0);
     };
-    let Some(region) = region else { return Ok(0) };
-    resident(vm, region, NOT_LOADED)?;
-    if let Some(material) = object(vm, region, "PhysicalMaterial", MOMENTUM)? {
-        resident(vm, material, NOT_LOADED)?;
-        if let Some(property) = object(vm, material, "PhysicalMaterialProperty", MOMENTUM)?
-            && is_a(vm, property, "WillowGame.WillowPhysicalMaterialProperty")?
-        {
-            resident(vm, property, NOT_LOADED)?;
-            return byte(vm, property, "DamageSurfaceType", MOMENTUM);
-        }
-    }
-    byte(vm, region, "DefaultDamageSurfaceType", MOMENTUM)
+    region_surface(vm, region, MOMENTUM)
 }
 
 /// The momentum scale's init data for `surface` (section 7): `Some(data)` for a `WillowDamageTypeDefinition` and

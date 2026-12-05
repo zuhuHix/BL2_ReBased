@@ -234,7 +234,11 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
     let init_data_sid = vm
         .space
         .classes
-        .define_struct("Engine.AttributeInitializationData", None, init_fields)
+        .define_struct(
+            "Engine.AttributeInitializationDefinition.AttributeInitializationData",
+            None,
+            init_fields,
+        )
         .unwrap();
 
     let surf_fields = vec![
@@ -291,6 +295,7 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
         decl(&mut vm, "bCanSpread", PropKind::Bool),
         decl(&mut vm, "SpreadTimeInterval", PropKind::Float),
         decl(&mut vm, "AccumulatedSpreadTime", PropKind::Float),
+        decl(&mut vm, "OwnerComponent", o.clone()),
     ];
     let ase_sid = vm
         .space
@@ -382,6 +387,8 @@ fn make_fx(parity: ParityMode, reg_mode: RegMode) -> Fx {
 
     let hr_props = vec![
         decl(&mut vm, "DefaultDamageSurfaceType", byte.clone()),
+        decl(&mut vm, "PhysicalMaterial", o.clone()),
+        decl(&mut vm, "RegionBoneNames", PropKind::Array(Box::new(PropKind::Name))),
         decl(&mut vm, "StatusEffectResistanceOverride", o.clone()),
         decl(&mut vm, "StatusEffectBaseChanceOverride", PropKind::Struct(init_data_sid)),
     ];
@@ -835,6 +842,7 @@ fn make_def(
 
 fn make_ase(
     x: &Fx,
+    comp: ObjRef,
     def: Option<ObjRef>,
     region: Option<ObjRef>,
     duration: f32,
@@ -852,6 +860,7 @@ fn make_ase(
     set_struct_field(&mut v, 5, Value::Float(dps), "test").unwrap();
     set_struct_field(&mut v, 6, Value::Object(instigator), "test").unwrap();
     set_struct_field(&mut v, 8, Value::Class(Some(x.dmg_src_status)), "test").unwrap();
+    set_struct_field(&mut v, 14, Value::Object(Some(comp)), "test").unwrap();
     v
 }
 
@@ -981,9 +990,9 @@ fn query_helpers_scan_and_out_affected_index_rules() {
     assert_eq!(marks_all(&x.vm), m0);
 
     // Populate [None def, shock @ reg_a, ignite @ reg_b].
-    let e0 = make_ase(&x, None, Some(reg_a), 5.0, 0.0, 0.0, 10.0, None);
-    let e1 = make_ase(&x, Some(shock), Some(reg_a), 5.0, 0.0, 0.0, 10.0, None);
-    let e2 = make_ase(&x, Some(ignite), Some(reg_b), 5.0, 0.0, 0.0, 10.0, None);
+    let e0 = make_ase(&x, comp, None, Some(reg_a), 5.0, 0.0, 0.0, 10.0, None);
+    let e1 = make_ase(&x, comp, Some(shock), Some(reg_a), 5.0, 0.0, 0.0, 10.0, None);
+    let e2 = make_ase(&x, comp, Some(ignite), Some(reg_b), 5.0, 0.0, 0.0, 10.0, None);
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![e0, e1, e2])).unwrap();
 
     let m1 = marks_all(&x.vm);
@@ -1126,7 +1135,7 @@ fn refusals_on_cold_objects_static_arrays_and_non_finite_floats_leave_zero_side_
         decl(&mut x.vm, "ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Struct(x.ase_sid)))),
         decl(&mut x.vm, "OngoingEffects", PropKind::Array(Box::new(PropKind::Struct(x.ongoing_sid)))),
     ];
-    let bad_comp_cls = def_class(&mut x.vm, "WillowGame.BadArrayDimComp", x.object, bad_props);
+    let bad_comp_cls = def_class(&mut x.vm, "WillowGame.BadArrayDimComp", x.status_comp, bad_props);
     let bad_comp = x.vm.space.alloc(bad_comp_cls, "BadComp", None, Origin::Runtime).unwrap();
     let m2 = marks_all(&x.vm);
     let err_dim = tick_status_effects(&mut x.vm, bad_comp, 0.1).unwrap_err();
@@ -1173,7 +1182,7 @@ fn refusals_on_cold_objects_static_arrays_and_non_finite_floats_leave_zero_side_
     set(&mut x.vm, comp, "OngoingEffects", ongoing).unwrap();
 
     // 3f. Active spreading (`bCanSpread && SpreadTimeInterval > 0.0001`) -> NotRead before any write.
-    let mut spread_entry = make_ase(&x, Some(ignite), Some(reg), 5.0, 0.0, 0.0, 10.0, None);
+    let mut spread_entry = make_ase(&x, comp, Some(ignite), Some(reg), 5.0, 0.0, 0.0, 10.0, None);
     set_struct_field(&mut spread_entry, 11, Value::Bool(true), "test").unwrap();
     set_struct_field(&mut spread_entry, 12, Value::Float(1.0), "test").unwrap();
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![spread_entry])).unwrap();
@@ -1183,7 +1192,7 @@ fn refusals_on_cold_objects_static_arrays_and_non_finite_floats_leave_zero_side_
     assert_eq!(marks_all(&x.vm), m5);
 
     // 3g. Non-empty ActiveEmitters on expiring entry -> NotRead before any write.
-    let exp_entry = make_ase(&x, Some(ignite), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
+    let exp_entry = make_ase(&x, comp, Some(ignite), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
     let em = x.vm.space.alloc(x.emitter_cls, "Em", None, Origin::Runtime).unwrap();
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![exp_entry])).unwrap();
     set(&mut x.vm, comp, "ActiveEmitters", Value::array(vec![Value::Object(Some(em))])).unwrap();
@@ -1374,9 +1383,9 @@ fn tick_once_per_type_ongoing_duration_and_dot_033_cadence_and_final_partial_and
     let reg_b = x.vm.space.alloc(x.hit_region, "RegB", None, Origin::Runtime).unwrap();
 
     // Two active Ignite entries (type 1, DPS 100, durations 0.50 & 0.80) + one non-DoT Shock (type 3, dur 2.0).
-    let e0 = make_ase(&x, Some(ignite), Some(reg_a), 0.50, 0.0, 0.0, 100.0, Some(owner_wpc));
-    let e1 = make_ase(&x, Some(ignite), Some(reg_b), 0.80, 0.0, 0.0, 100.0, Some(owner_wpc));
-    let e2 = make_ase(&x, Some(shock), Some(reg_a), 2.00, 0.0, 0.0, 0.0, Some(owner_wpc));
+    let e0 = make_ase(&x, comp, Some(ignite), Some(reg_a), 0.50, 0.0, 0.0, 100.0, Some(owner_wpc));
+    let e1 = make_ase(&x, comp, Some(ignite), Some(reg_b), 0.80, 0.0, 0.0, 100.0, Some(owner_wpc));
+    let e2 = make_ase(&x, comp, Some(shock), Some(reg_a), 2.00, 0.0, 0.0, 0.0, Some(owner_wpc));
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![e0, e1, e2])).unwrap();
 
     // Also attach a watcher to verify bCanApplyStatusEffects is false DURING TakeDamage.
@@ -1478,8 +1487,8 @@ fn tick_lethal_dot_returns_immediately_skipping_remaining_entries_step5_and_step
     set(&mut x.vm, comp, "LastPrimaryStatusEffect", Value::Object(Some(shock))).unwrap();
     set(&mut x.vm, comp, "bUpdateAudio", Value::Bool(true)).unwrap();
 
-    let e0 = make_ase(&x, Some(ignite), None, 5.0, 0.0, 0.30, 100.0, None);
-    let e1 = make_ase(&x, Some(shock), None, 5.0, 0.0, 0.30, 100.0, None);
+    let e0 = make_ase(&x, comp, Some(ignite), None, 5.0, 0.0, 0.30, 100.0, None);
+    let e1 = make_ase(&x, comp, Some(shock), None, 5.0, 0.0, 0.30, 100.0, None);
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![e0, e1])).unwrap();
 
     // Lethal DoT on entry 0 simulates ClearAllStatusEffects: sets bStatusEffectsCleared=true & clears array.
@@ -1502,8 +1511,8 @@ fn tick_lethal_dot_returns_immediately_skipping_remaining_entries_step5_and_step
     let comp2 = make_comp(&mut x, Some(pawn), Some(pawn));
     set(&mut x.vm, comp2, "LastPrimaryStatusEffect", Value::Object(Some(ignite))).unwrap();
     set(&mut x.vm, comp2, "bUpdateAudio", Value::Bool(true)).unwrap();
-    let e0b = make_ase(&x, Some(ignite), None, 5.0, 0.0, 0.30, 100.0, None);
-    let e1b = make_ase(&x, Some(shock), None, 5.0, 0.0, 0.30, 100.0, None);
+    let e0b = make_ase(&x, comp2, Some(ignite), None, 5.0, 0.0, 0.30, 100.0, None);
+    let e1b = make_ase(&x, comp2, Some(shock), None, 5.0, 0.0, 0.30, 100.0, None);
     set(&mut x.vm, comp2, "ActiveStatusEffects", Value::array(vec![e0b, e1b])).unwrap();
     {
         let mut st = x.spy.borrow_mut();
@@ -1531,8 +1540,8 @@ fn tick_last_primary_tail_priority_and_entry_gate_noop() {
     let def_b = make_def(&mut x, "DefB", 4, false, None, &[], 1.0);
 
     // Entry gate: !bEnabled -> 0 writes.
-    let e_a = make_ase(&x, Some(def_a), None, 5.0, 0.0, 0.0, 0.0, None);
-    let e_b = make_ase(&x, Some(def_b), None, 0.5, 0.0, 0.0, 0.0, None);
+    let e_a = make_ase(&x, comp, Some(def_a), None, 5.0, 0.0, 0.0, 0.0, None);
+    let e_b = make_ase(&x, comp, Some(def_b), None, 0.5, 0.0, 0.0, 0.0, None);
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![e_a, e_b])).unwrap();
     set(&mut x.vm, comp, "bEnabled", Value::Bool(false)).unwrap();
     let m0 = marks_all(&x.vm);
@@ -1634,7 +1643,7 @@ fn tick_infinite_duration_and_per_element_chance_modifiers_and_preflight_vs_part
 
     // 1. Infinite-duration effect: accumulates OngoingEffects.Duration and TotalElapsedTime, NEVER ticks DoT or expires.
     let inf_def = make_def(&mut x, "DefInf", 2, true, Some(dt), &[(1, 100.0)], 1.0);
-    let mut inf_entry = make_ase(&x, Some(inf_def), Some(reg), 0.1, 0.0, 0.0, 50.0, Some(wpc));
+    let mut inf_entry = make_ase(&x, comp, Some(inf_def), Some(reg), 0.1, 0.0, 0.0, 50.0, Some(wpc));
     set_struct_field(&mut inf_entry, 10, Value::Bool(true), "test").unwrap(); // bIsInfiniteDuration = true
     set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![inf_entry])).unwrap();
 
@@ -1681,7 +1690,7 @@ fn tick_infinite_duration_and_per_element_chance_modifiers_and_preflight_vs_part
     // 3. Unsupported OwnerTarget (declares no ReactToPrimaryStatusEffect) when primary changes -> NotRead, 0 writes, NO partial-writes prefix!
     let plain_target = x.vm.space.alloc(x.object, "PlainTarget", None, Origin::Runtime).unwrap();
     let comp_bad_t = make_comp(&mut x, Some(pawn), Some(plain_target));
-    let e_change = make_ase(&x, Some(inf_def), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
+    let e_change = make_ase(&x, comp_bad_t, Some(inf_def), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
     set(&mut x.vm, comp_bad_t, "ActiveStatusEffects", Value::array(vec![e_change])).unwrap();
     let m0 = marks_all(&x.vm);
     let err_react = tick_status_effects(&mut x.vm, comp_bad_t, 0.1).unwrap_err();
@@ -1708,43 +1717,66 @@ fn tick_infinite_duration_and_per_element_chance_modifiers_and_preflight_vs_part
     }
     assert_eq!(marks_all(&x.vm), m1);
 
-    // 5. Post-write NotYet escaping from TakeDamage carries PARTIAL_WRITES_PREFIX!
-    let fail_pawn_cls = def_class(&mut x.vm, "WillowGame.FailingTakeDamagePawn", x.object, Vec::new());
-    let f_fail_td = def_native(
-        &mut x.vm,
-        "WillowGame.FailingTakeDamagePawn.TakeDamage",
-        fail_pawn_cls,
-        &[("Damage", PropKind::Float, 0)],
-        None,
-    );
-    x.vm
-        .register_native_for(
-            f_fail_td,
-            Rc::new(|_| Err(NotYet::not_read("simulated mid-tick refusal", RECORD).into())),
-        )
+    // 5. Expiring entry whose OnDurationEnd behavior has an incomplete kernel-info record (no NextExecutionDelayTime)
+    //    refuses write-free in preflight, preserving full VM state (no elapsed/removal writes, NO PARTIAL_WRITES_PREFIX).
+    let bad_kinfo_field = decl(&mut x.vm, "bIsInitialRunOfThisBehavior", PropKind::Bool);
+    let bad_kinfo_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.BadKernelInfo", None, vec![bad_kinfo_field])
         .unwrap();
-    x.vm.declare_method(fail_pawn_cls, "TakeDamage", None, f_fail_td).unwrap();
-    let fail_pawn = x.vm.space.alloc(fail_pawn_cls, "FailPawn", None, Origin::Runtime).unwrap();
-    let comp_fail = make_comp(&mut x, Some(fail_pawn), None);
-    let e_dot = make_ase(&x, Some(inf_def), Some(reg), 5.0, 0.0, 0.30, 100.0, None);
-    set(&mut x.vm, comp_fail, "ActiveStatusEffects", Value::array(vec![e_dot])).unwrap();
-    let err_post = tick_status_effects(&mut x.vm, comp_fail, 0.10).unwrap_err();
-    match err_post {
+    let bad_ev_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.BadEventData", None, Vec::new())
+        .unwrap();
+    let bad_beh_cls = def_class(&mut x.vm, "WillowGame.BadDurationEndBehavior", x.object, Vec::new());
+    add_method_native(
+        &mut x.vm,
+        bad_beh_cls,
+        "WillowGame.BadDurationEndBehavior",
+        "ApplyBehavior",
+        &[
+            ("SelfObject", PropKind::Object { class: x.object }, 0),
+            ("KernelInfo", PropKind::Struct(bad_kinfo_sid), CPF_OUT_PARM),
+            ("Instigator", PropKind::Object { class: x.object }, 0),
+            ("Other", PropKind::Object { class: x.object }, 0),
+            ("EventData", PropKind::Struct(bad_ev_sid), 0),
+        ],
+        None,
+        |_| Ok(Value::None),
+    );
+    let bad_beh = x.vm.space.alloc(bad_beh_cls, "BadBeh", None, Origin::Runtime).unwrap();
+    let comp_bad_beh = make_comp(&mut x, Some(pawn), Some(pawn));
+    let def_bad_beh = make_def(&mut x, "DefBadBeh", 4, false, None, &[], 1.0);
+    set(&mut x.vm, def_bad_beh, "OnDurationEnd", Value::array(vec![Value::Object(Some(bad_beh))])).unwrap();
+    let e_bad_beh = make_ase(&x, comp_bad_beh, Some(def_bad_beh), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
+    set(&mut x.vm, comp_bad_beh, "ActiveStatusEffects", Value::array(vec![e_bad_beh.clone()])).unwrap();
+    let m_beh = marks_all(&x.vm);
+    let err_beh = tick_status_effects(&mut x.vm, comp_bad_beh, 0.2).unwrap_err();
+    match err_beh {
         VmError::NotYet(ref n) => {
             assert_eq!(n.missing, Missing::NotRead);
             assert!(
-                n.what.starts_with(PARTIAL_WRITES_PREFIX),
-                "post-write refusal must carry PARTIAL_WRITES_PREFIX: {n}"
+                !n.what.starts_with(PARTIAL_WRITES_PREFIX),
+                "expiration behavior preflight refusal must not carry PARTIAL_WRITES_PREFIX: {n}"
             );
         }
-        other => panic!("expected NotYet, got {other:?}"),
+        other => panic!("expected NotRead, got {other:?}"),
     }
+    assert_eq!(marks_all(&x.vm), m_beh, "refusal must preserve full VM state");
+    assert_eq!(
+        get(&mut x.vm, comp_bad_beh, "ActiveStatusEffects").unwrap(),
+        Some(Value::array(vec![e_bad_beh]))
+    );
 
     // 6. Expiring entry with bUpdateAudio=false initially + OnStatusEffectEnd + headless presentation OFF
     //    must refuse NotPorted in PREFLIGHT (0 writes, NO partial-writes prefix)!
     let comp_exp_audio = make_comp(&mut x, Some(pawn), Some(pawn));
     let non_dot = make_def(&mut x, "DefNonDot", 4, false, None, &[], 1.0);
-    let e_exp = make_ase(&x, Some(non_dot), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
+    let e_exp = make_ase(&x, comp_exp_audio, Some(non_dot), Some(reg), 0.1, 0.0, 0.0, 0.0, None);
     set(&mut x.vm, comp_exp_audio, "ActiveStatusEffects", Value::array(vec![e_exp])).unwrap();
     set(&mut x.vm, comp_exp_audio, "bUpdateAudio", Value::Bool(false)).unwrap();
     let m_exp = marks_all(&x.vm);
@@ -1913,4 +1945,1064 @@ fn cooked_script_presentation_functions_override_in_off_and_stay_bytecode_in_ref
     assert!(vm_ref.log.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ===============================================================================================================
+// 9. Review r1 -> r2 targeted regressions (Findings 1-7)
+// ===============================================================================================================
+
+#[test]
+fn dot_preflight_and_cleanup_restore_can_apply_and_release_pipeline_on_every_exit() {
+    use ow_core::notyet::PARTIAL_WRITES_PREFIX;
+
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+    enable_headless_status_effect_presentation(&mut x.vm).unwrap();
+
+    let dt_status = x.vm.space.alloc(x.dmg_type_def, "DT_Dot", None, Origin::Runtime).unwrap();
+    let ignite = make_def(&mut x, "DefIgnite", 1, true, Some(dt_status), &[(1, 30.0)], 1.0);
+    let reg = x.vm.space.alloc(x.hit_region, "Reg", None, Origin::Runtime).unwrap();
+
+    // 1. Runtime TakeDamage error restores bCanApplyStatusEffects=true AND releases acquired pipeline.
+    let err_pawn_cls = def_class(&mut x.vm, "WillowGame.ErrDotPawn", x.object, Vec::new());
+    add_method_native(
+        &mut x.vm,
+        err_pawn_cls,
+        "WillowGame.ErrDotPawn",
+        "TakeDamage",
+        &[("Damage", PropKind::Float, 0)],
+        None,
+        |_| Err(NotYet::not_read("simulated mid-dot failure", RECORD).into()),
+    );
+    let err_pawn = x.vm.space.alloc(err_pawn_cls, "ErrPawn", None, Origin::Runtime).unwrap();
+    let comp_err = make_comp(&mut x, Some(err_pawn), None);
+    let e_err = make_ase(&x, comp_err, Some(ignite), Some(reg), 5.0, 0.0, 0.30, 100.0, None);
+    set(&mut x.vm, comp_err, "ActiveStatusEffects", Value::array(vec![e_err])).unwrap();
+    let e = tick_status_effects(&mut x.vm, comp_err, 0.10).unwrap_err();
+    assert!(matches!(e, VmError::NotYet(ref n) if n.what.starts_with(PARTIAL_WRITES_PREFIX)), "{e:?}");
+    assert_eq!(
+        get(&mut x.vm, comp_err, "bCanApplyStatusEffects").unwrap(),
+        Some(Value::Bool(true)),
+        "bCanApplyStatusEffects must be restored on TakeDamage error"
+    );
+    let (_, in_use_after_err) = crate::hit::pipeline_counts(&x.vm).unwrap();
+    assert_eq!(in_use_after_err, 0, "pipeline must be released on TakeDamage error");
+
+    // 2. Runtime non-finite DamageSummary.FinalDamage restores bCanApplyStatusEffects AND releases pipeline.
+    let nan_pawn_cls = def_class(&mut x.vm, "WillowGame.NanSummaryPawn", x.object, Vec::new());
+    let summary_sid = x.summary_sid;
+    add_method_native(
+        &mut x.vm,
+        nan_pawn_cls,
+        "WillowGame.NanSummaryPawn",
+        "TakeDamage",
+        &[
+            ("Damage", PropKind::Float, 0),
+            ("Pipeline", PropKind::Object { class: x.object }, 0),
+        ],
+        None,
+        move |c| {
+            if let Value::Object(Some(pipe)) = c.arg(1)? {
+                let mut sum = c.vm.space.classes.zero_value(&PropKind::Struct(summary_sid));
+                let (idx_fin, _) = struct_field_decl(c.vm, summary_sid, "FinalDamage", "test")?;
+                set_struct_field(&mut sum, idx_fin, Value::Float(f32::NAN), "test")?;
+                set(c.vm, *pipe, "DamageSummary", sum)?;
+            }
+            Ok(Value::None)
+        },
+    );
+    let nan_pawn = x.vm.space.alloc(nan_pawn_cls, "NanPawn", None, Origin::Runtime).unwrap();
+    let comp_nan = make_comp(&mut x, Some(nan_pawn), None);
+    let e_nan = make_ase(&x, comp_nan, Some(ignite), Some(reg), 5.0, 0.0, 0.30, 100.0, None);
+    set(&mut x.vm, comp_nan, "ActiveStatusEffects", Value::array(vec![e_nan])).unwrap();
+    let e_nan_res = tick_status_effects(&mut x.vm, comp_nan, 0.10).unwrap_err();
+    assert!(matches!(e_nan_res, VmError::Script { .. }), "{e_nan_res:?}");
+    assert_eq!(
+        get(&mut x.vm, comp_nan, "bCanApplyStatusEffects").unwrap(),
+        Some(Value::Bool(true)),
+        "bCanApplyStatusEffects must stay true after non-finite DamageSummary"
+    );
+    let (_, in_use_after_nan) = crate::hit::pipeline_counts(&x.vm).unwrap();
+    assert_eq!(in_use_after_nan, 0, "pipeline must be released after non-finite DamageSummary");
+
+    // 3. Synthetic WillowDamagePipeline without loaded package defaults refuses in preflight with 0 writes.
+    let mut vm_no_pkg = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj = vm_no_pkg.space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let o = PropKind::Object { class: obj };
+    let byte = PropKind::Byte { enum_: None };
+    let cls_k = PropKind::Class { meta: obj };
+    let pipe_props = vec![
+        decl(&mut vm_no_pkg, "DamageTypeDef", o.clone()),
+        decl(&mut vm_no_pkg, "ImpactDefinition", o.clone()),
+        decl(&mut vm_no_pkg, "bCanHitFriendly", PropKind::Bool),
+        decl(&mut vm_no_pkg, "DirectHitObject", o.clone()),
+    ];
+    let _pipe_synth = def_class(&mut vm_no_pkg, "WillowGame.WillowDamagePipeline", obj, pipe_props);
+    let ong_fields = vec![
+        decl(&mut vm_no_pkg, "TotalDamageDealtToHealth", PropKind::Float),
+        decl(&mut vm_no_pkg, "TotalDamageDealtToShields", PropKind::Float),
+        decl(&mut vm_no_pkg, "Duration", PropKind::Float),
+    ];
+    let ong_sid = vm_no_pkg
+        .space
+        .classes
+        .define_struct("WillowGame.StatusEffectsComponent.OngoingEffectInfo", None, ong_fields)
+        .unwrap();
+    let ase_fields = vec![
+        decl(&mut vm_no_pkg, "StatusEffectDefinition", o.clone()),
+        decl(&mut vm_no_pkg, "OwnerComponent", o.clone()),
+        decl(&mut vm_no_pkg, "HitRegion", o.clone()),
+        decl(&mut vm_no_pkg, "Duration", PropKind::Float),
+        decl(&mut vm_no_pkg, "TotalElapsedTime", PropKind::Float),
+        decl(&mut vm_no_pkg, "AccumulatedTime", PropKind::Float),
+        decl(&mut vm_no_pkg, "DamagePerSecond", PropKind::Float),
+        decl(&mut vm_no_pkg, "EventInstigator", o.clone()),
+        decl(&mut vm_no_pkg, "DamageCauser", o.clone()),
+        decl(&mut vm_no_pkg, "DamageSource", cls_k),
+        decl(&mut vm_no_pkg, "bIsInfiniteDuration", PropKind::Bool),
+        decl(&mut vm_no_pkg, "bCanSpread", PropKind::Bool),
+        decl(&mut vm_no_pkg, "SpreadTimeInterval", PropKind::Float),
+        decl(&mut vm_no_pkg, "AccumulatedSpreadTime", PropKind::Float),
+    ];
+    let ase_sid = vm_no_pkg
+        .space
+        .classes
+        .define_struct("WillowGame.StatusEffectsComponent.ActiveStatusEffect", None, ase_fields)
+        .unwrap();
+    let sc_props = vec![
+        decl(&mut vm_no_pkg, "bEnabled", PropKind::Bool),
+        decl(&mut vm_no_pkg, "bOwnerDied", PropKind::Bool),
+        decl(&mut vm_no_pkg, "bCanApplyStatusEffects", PropKind::Bool),
+        decl(&mut vm_no_pkg, "bStatusEffectsCleared", PropKind::Bool),
+        decl(&mut vm_no_pkg, "bUpdateAudio", PropKind::Bool),
+        decl(&mut vm_no_pkg, "Owner", o.clone()),
+        decl(&mut vm_no_pkg, "LastPrimaryStatusEffect", o.clone()),
+        decl(&mut vm_no_pkg, "ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Struct(ase_sid)))),
+        decl(&mut vm_no_pkg, "OngoingEffects", PropKind::Array(Box::new(PropKind::Struct(ong_sid)))),
+    ];
+    let sc_cls = def_class(&mut vm_no_pkg, "WillowGame.StatusEffectsComponent", obj, sc_props);
+    let def_props = vec![
+        decl(&mut vm_no_pkg, "StatusEffectType", byte),
+        decl(&mut vm_no_pkg, "bDoesDamageOverTime", PropKind::Bool),
+        decl(&mut vm_no_pkg, "DamageTypeDefinition", o.clone()),
+        decl(&mut vm_no_pkg, "OnDurationEnd", PropKind::Array(Box::new(o.clone()))),
+    ];
+    let def_cls = def_class(&mut vm_no_pkg, "WillowGame.StatusEffectDefinition", obj, def_props);
+    let pawn_cls = def_class(&mut vm_no_pkg, "WillowGame.WillowPawn", obj, Vec::new());
+    add_method_native(&mut vm_no_pkg, pawn_cls, "WillowGame.WillowPawn", "TakeDamage", &[("Damage", PropKind::Float, 0)], None, |_| Ok(Value::None));
+    crate::hit::Pack.register(&mut vm_no_pkg).unwrap();
+    let p_obj = vm_no_pkg.space.alloc(pawn_cls, "P", None, Origin::Runtime).unwrap();
+    let dt_obj = vm_no_pkg.space.alloc(obj, "DT", None, Origin::Runtime).unwrap();
+    let d_obj = vm_no_pkg.space.alloc(def_cls, "D", None, Origin::Runtime).unwrap();
+    set(&mut vm_no_pkg, d_obj, "StatusEffectType", Value::Byte(1)).unwrap();
+    set(&mut vm_no_pkg, d_obj, "bDoesDamageOverTime", Value::Bool(true)).unwrap();
+    set(&mut vm_no_pkg, d_obj, "DamageTypeDefinition", Value::Object(Some(dt_obj))).unwrap();
+    let c_obj = vm_no_pkg.space.alloc(sc_cls, "C", None, Origin::Runtime).unwrap();
+    set(&mut vm_no_pkg, c_obj, "bEnabled", Value::Bool(true)).unwrap();
+    set(&mut vm_no_pkg, c_obj, "bCanApplyStatusEffects", Value::Bool(true)).unwrap();
+    set(&mut vm_no_pkg, c_obj, "Owner", Value::Object(Some(p_obj))).unwrap();
+    let ong = alloc_ongoing_zeros(&vm_no_pkg, ong_sid);
+    set(&mut vm_no_pkg, c_obj, "OngoingEffects", ong).unwrap();
+    let mut ase = vm_no_pkg.space.classes.zero_value(&PropKind::Struct(ase_sid));
+    set_struct_field(&mut ase, 0, Value::Object(Some(d_obj)), "test").unwrap();
+    set_struct_field(&mut ase, 1, Value::Object(Some(c_obj)), "test").unwrap();
+    set_struct_field(&mut ase, 3, Value::Float(5.0), "test").unwrap();
+    set_struct_field(&mut ase, 5, Value::Float(0.30), "test").unwrap();
+    set_struct_field(&mut ase, 6, Value::Float(100.0), "test").unwrap();
+    set(&mut vm_no_pkg, c_obj, "ActiveStatusEffects", Value::array(vec![ase])).unwrap();
+    let m0 = marks_all(&vm_no_pkg);
+    let e_pref = tick_status_effects(&mut vm_no_pkg, c_obj, 0.10).unwrap_err();
+    assert!(
+        matches!(e_pref, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !n.what.starts_with(PARTIAL_WRITES_PREFIX)),
+        "{e_pref:?}"
+    );
+    assert_eq!(marks_all(&vm_no_pkg), m0, "missing pipeline defaults must refuse in preflight with 0 writes");
+    assert_eq!(get(&mut vm_no_pkg, c_obj, "bCanApplyStatusEffects").unwrap(), Some(Value::Bool(true)));
+}
+
+#[test]
+fn expiration_preflight_refuses_matching_skill_event_41_write_free() {
+    use ow_core::notyet::PARTIAL_WRITES_PREFIX;
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj = vm.space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let o = PropKind::Object { class: obj };
+    let byte = PropKind::Byte { enum_: None };
+    let cls_k = PropKind::Class { meta: obj };
+
+    let actor_p = vec![decl(&mut vm, "WorldInfo", o.clone())];
+    let actor = def_class(&mut vm, "Engine.Actor", obj, actor_p);
+    let pawn_p = vec![decl(&mut vm, "Controller", o.clone())];
+    let pawn_cls = def_class(&mut vm, "Engine.Pawn", actor, pawn_p);
+    let ctrl_cls = def_class(&mut vm, "Engine.Controller", actor, Vec::new());
+    let wpc_cls = def_class(&mut vm, "WillowGame.WillowPlayerController", ctrl_cls, Vec::new());
+    let wi_p = vec![decl(&mut vm, "Game", o.clone())];
+    let wi_cls = def_class(&mut vm, "Engine.WorldInfo", actor, wi_p);
+    let gi_p = vec![decl(&mut vm, "GlobalSkillManager", o.clone())];
+    let gi_cls = def_class(&mut vm, "WillowGame.WillowGameInfo", actor, gi_p);
+
+    let def_act_sid = vm
+        .space
+        .classes
+        .define_struct("WillowGame.SkillEffectManager.DeferredSkillActivationData", None, Vec::new())
+        .unwrap();
+    let skill_p = vec![
+        decl(&mut vm, "SkillInstigator", o.clone()),
+        decl(&mut vm, "Definition", o.clone()),
+    ];
+    let skill_cls = def_class(&mut vm, "WillowGame.Skill", obj, skill_p);
+    let sm_p = vec![
+        decl(&mut vm, "bAllowSkillActivation", PropKind::Bool),
+        decl(&mut vm, "ActiveSkills", PropKind::Array(Box::new(o.clone()))),
+        decl(
+            &mut vm,
+            "DeferredSkillActivationList",
+            PropKind::Array(Box::new(PropKind::Struct(def_act_sid))),
+        ),
+    ];
+    let sm_cls = def_class(&mut vm, "WillowGame.SkillEffectManager", obj, sm_p);
+    let f_notify = def_native(
+        &mut vm,
+        crate::skill_event::NOTIFY_SKILL_EVENT,
+        sm_cls,
+        &[
+            ("EventType", byte.clone(), 0),
+            ("EventInstigator", o.clone(), 0),
+            ("EventRecipient", o.clone(), 0),
+            ("DamageSource", cls_k.clone(), CPF_OPTIONAL_PARM),
+            ("Pipeline", o.clone(), CPF_OPTIONAL_PARM),
+            ("ContextObject", o.clone(), CPF_OPTIONAL_PARM),
+        ],
+        None,
+    );
+    vm.declare_method(sm_cls, "NotifySkillEvent", None, f_notify).unwrap();
+
+    let ong_fields = vec![
+        decl(&mut vm, "TotalDamageDealtToHealth", PropKind::Float),
+        decl(&mut vm, "TotalDamageDealtToShields", PropKind::Float),
+        decl(&mut vm, "Duration", PropKind::Float),
+    ];
+    let ong_sid = vm
+        .space
+        .classes
+        .define_struct("WillowGame.StatusEffectsComponent.OngoingEffectInfo", None, ong_fields)
+        .unwrap();
+    let ase_fields = vec![
+        decl(&mut vm, "StatusEffectDefinition", o.clone()),
+        decl(&mut vm, "OwnerComponent", o.clone()),
+        decl(&mut vm, "HitRegion", o.clone()),
+        decl(&mut vm, "Duration", PropKind::Float),
+        decl(&mut vm, "TotalElapsedTime", PropKind::Float),
+        decl(&mut vm, "AccumulatedTime", PropKind::Float),
+        decl(&mut vm, "DamagePerSecond", PropKind::Float),
+        decl(&mut vm, "EventInstigator", o.clone()),
+        decl(&mut vm, "DamageCauser", o.clone()),
+        decl(&mut vm, "DamageSource", cls_k),
+        decl(&mut vm, "bIsInfiniteDuration", PropKind::Bool),
+        decl(&mut vm, "bCanSpread", PropKind::Bool),
+        decl(&mut vm, "SpreadTimeInterval", PropKind::Float),
+        decl(&mut vm, "AccumulatedSpreadTime", PropKind::Float),
+    ];
+    let ase_sid = vm
+        .space
+        .classes
+        .define_struct("WillowGame.StatusEffectsComponent.ActiveStatusEffect", None, ase_fields)
+        .unwrap();
+    let sc_p = vec![
+        decl(&mut vm, "bEnabled", PropKind::Bool),
+        decl(&mut vm, "bOwnerDied", PropKind::Bool),
+        decl(&mut vm, "bCanApplyStatusEffects", PropKind::Bool),
+        decl(&mut vm, "bStatusEffectsCleared", PropKind::Bool),
+        decl(&mut vm, "bUpdateAudio", PropKind::Bool),
+        decl(&mut vm, "Owner", o.clone()),
+        decl(&mut vm, "LastPrimaryStatusEffect", o.clone()),
+        decl(&mut vm, "ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Struct(ase_sid)))),
+        decl(&mut vm, "OngoingEffects", PropKind::Array(Box::new(PropKind::Struct(ong_sid)))),
+    ];
+    let sc_cls = def_class(&mut vm, "WillowGame.StatusEffectsComponent", obj, sc_p);
+    let def_p = vec![
+        decl(&mut vm, "StatusEffectType", byte),
+        decl(&mut vm, "bDoesDamageOverTime", PropKind::Bool),
+        decl(&mut vm, "DamageTypeDefinition", o.clone()),
+        decl(&mut vm, "OnDurationEnd", PropKind::Array(Box::new(o.clone()))),
+    ];
+    let def_cls = def_class(&mut vm, "WillowGame.StatusEffectDefinition", obj, def_p);
+
+    // Register real hit::Pack (which installs real skill_event::notify_skill_event_native!).
+    crate::hit::Pack.register(&mut vm).unwrap();
+    enable_headless_status_effect_presentation(&mut vm).unwrap();
+
+    let wi = vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    let gi = vm.space.alloc(gi_cls, "GI", None, Origin::Runtime).unwrap();
+    let sm = vm.space.alloc(sm_cls, "SM", None, Origin::Runtime).unwrap();
+    let wpc = vm.space.alloc(wpc_cls, "WPC", None, Origin::Runtime).unwrap();
+    let pawn = vm.space.alloc(pawn_cls, "Pawn", None, Origin::Runtime).unwrap();
+    let skill_def = vm.space.alloc(obj, "SkillDef", None, Origin::Runtime).unwrap();
+    let skill = vm.space.alloc(skill_cls, "ActiveSkill", None, Origin::Runtime).unwrap();
+    set(&mut vm, wi, "Game", Value::Object(Some(gi))).unwrap();
+    set(&mut vm, gi, "GlobalSkillManager", Value::Object(Some(sm))).unwrap();
+    set(&mut vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(&mut vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
+    set(&mut vm, skill, "SkillInstigator", Value::Object(Some(wpc))).unwrap();
+    set(&mut vm, skill, "Definition", Value::Object(Some(skill_def))).unwrap();
+    set(&mut vm, sm, "bAllowSkillActivation", Value::Bool(false)).unwrap();
+    set(&mut vm, sm, "ActiveSkills", Value::array(vec![Value::Object(Some(skill))])).unwrap();
+
+    let sdef = vm.space.alloc(def_cls, "DefSlag", None, Origin::Runtime).unwrap();
+    set(&mut vm, sdef, "StatusEffectType", Value::Byte(4)).unwrap();
+    let comp = vm.space.alloc(sc_cls, "Comp", None, Origin::Runtime).unwrap();
+    set(&mut vm, comp, "bEnabled", Value::Bool(true)).unwrap();
+    set(&mut vm, comp, "bCanApplyStatusEffects", Value::Bool(true)).unwrap();
+    set(&mut vm, comp, "Owner", Value::Object(Some(pawn))).unwrap();
+    let ong = alloc_ongoing_zeros(&vm, ong_sid);
+    set(&mut vm, comp, "OngoingEffects", ong).unwrap();
+    let mut ase = vm.space.classes.zero_value(&PropKind::Struct(ase_sid));
+    set_struct_field(&mut ase, 0, Value::Object(Some(sdef)), "test").unwrap();
+    set_struct_field(&mut ase, 1, Value::Object(Some(comp)), "test").unwrap();
+    set_struct_field(&mut ase, 3, Value::Float(0.1), "test").unwrap();
+    set(&mut vm, comp, "ActiveStatusEffects", Value::array(vec![ase.clone()])).unwrap();
+
+    // Matching active skill for OwnerWPC refuses event 41 write-free in preflight!
+    let m0 = marks_all(&vm);
+    let err = tick_status_effects(&mut vm, comp, 0.2).unwrap_err();
+    match err {
+        VmError::NotYet(ref n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                !n.what.starts_with(PARTIAL_WRITES_PREFIX),
+                "skill-event 41 refusal must happen in preflight without PARTIAL_WRITES_PREFIX: {n}"
+            );
+        }
+        other => panic!("expected NotRead, got {other:?}"),
+    }
+    assert_eq!(marks_all(&vm), m0, "skill-event 41 preflight refusal must leave zero writes");
+    assert_eq!(
+        get(&mut vm, comp, "ActiveStatusEffects").unwrap(),
+        Some(Value::array(vec![ase])),
+        "expiring entry must not be removed on refusal"
+    );
+    assert_eq!(get(&mut vm, sm, "bAllowSkillActivation").unwrap(), Some(Value::Bool(false)));
+
+    // Clearing matching skill allows expiration to succeed and sets bAllowSkillActivation = true.
+    set(&mut vm, sm, "ActiveSkills", Value::array(Vec::new())).unwrap();
+    tick_status_effects(&mut vm, comp, 0.2).unwrap();
+    assert_eq!(get(&mut vm, comp, "ActiveStatusEffects").unwrap(), Some(Value::array(Vec::new())));
+    assert_eq!(get(&mut vm, sm, "bAllowSkillActivation").unwrap(), Some(Value::Bool(true)));
+}
+
+#[test]
+fn roll_preflight_validates_apply_and_attribute_graph_before_queries_or_rng() {
+    use ow_package::testkit::script::{Asm, Param};
+
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+    let pawn = x.vm.space.alloc(x.willow_pawn, "Pawn", None, Origin::Runtime).unwrap();
+    let causer = x.vm.space.alloc(x.causer_cls, "Causer", None, Origin::Runtime).unwrap();
+    let reg = x.vm.space.alloc(x.hit_region, "Reg", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, reg, "DefaultDamageSurfaceType", Value::Byte(1)).unwrap();
+
+    // Track query dispatches via a counting pawn & causer.
+    let query_calls = Rc::new(RefCell::new(0usize));
+    let counting_pawn_cls = def_class(&mut x.vm, "WillowGame.CountingPawn", x.object, Vec::new());
+    {
+        let qc = query_calls.clone();
+        add_method_native(
+            &mut x.vm,
+            counting_pawn_cls,
+            "WillowGame.CountingPawn",
+            "CanReceiveStatusEffects",
+            &[],
+            Some(PropKind::Bool),
+            move |_| {
+                *qc.borrow_mut() += 1;
+                Ok(Value::Bool(true))
+            },
+        );
+    }
+    {
+        let qc = query_calls.clone();
+        add_method_native(
+            &mut x.vm,
+            counting_pawn_cls,
+            "WillowGame.CountingPawn",
+            "GetAttributeContextSource",
+            &[],
+            Some(PropKind::Object { class: x.object }),
+            move |c| {
+                *qc.borrow_mut() += 1;
+                Ok(Value::Object(c.this))
+            },
+        );
+    }
+    let counting_causer_cls = def_class(&mut x.vm, "WillowGame.CountingCauser", x.object, Vec::new());
+    {
+        let qc = query_calls.clone();
+        add_method_native(
+            &mut x.vm,
+            counting_causer_cls,
+            "WillowGame.CountingCauser",
+            "GetFireIntervalChanceModifier",
+            &[],
+            Some(PropKind::Float),
+            move |_| {
+                *qc.borrow_mut() += 1;
+                Ok(Value::Float(1.0))
+            },
+        );
+    }
+    add_method_native(
+        &mut x.vm,
+        counting_causer_cls,
+        "WillowGame.CountingCauser",
+        "GetStatusEffectBaseChanceModifier",
+        &[("Def", PropKind::Object { class: x.object }, 0)],
+        Some(PropKind::Float),
+        |_| Ok(Value::Float(1.0)),
+    );
+    add_method_native(
+        &mut x.vm,
+        counting_causer_cls,
+        "WillowGame.CountingCauser",
+        "GetStatusEffectChanceModifier",
+        &[("Def", PropKind::Object { class: x.object }, 0)],
+        Some(PropKind::Float),
+        |_| Ok(Value::Float(1.0)),
+    );
+    let c_pawn = x.vm.space.alloc(counting_pawn_cls, "CPawn", None, Origin::Runtime).unwrap();
+    let c_causer = x.vm.space.alloc(counting_causer_cls, "CCauser", None, Origin::Runtime).unwrap();
+    let ignite = make_def(&mut x, "DefIgnite", 1, false, None, &[(1, 100.0)], 1.0);
+
+    // 1. Cold ApplyStatusEffect refuses BEFORE calling CanReceiveStatusEffects, GetAttributeContextSource,
+    //    or DamageCauser methods, and with 0 RNG draws.
+    let cold_cls = {
+        let (code, store) = x.vm.defs.code_mut();
+        let key = code.find_class(store, "WillowGame.ColdStatusComp").unwrap();
+        code.define_layout(store, &mut x.vm.space.names, &mut x.vm.space.classes, key)
+            .unwrap()
+    };
+    let cold_sub_p = vec![
+        decl(&mut x.vm, "bEnabled", PropKind::Bool),
+        decl(&mut x.vm, "bOwnerDied", PropKind::Bool),
+        decl(&mut x.vm, "bCanApplyStatusEffects", PropKind::Bool),
+        decl(&mut x.vm, "Owner", PropKind::Object { class: x.object }),
+        decl(&mut x.vm, "OwnerTarget", PropKind::Object { class: x.object }),
+    ];
+    let cold_sub = def_class(&mut x.vm, "WillowGame.ColdStatusCompQ", cold_cls, cold_sub_p);
+    let cold_inst = x.vm.space.alloc(cold_sub, "ColdQ", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, cold_inst, "bEnabled", Value::Bool(true)).unwrap();
+    set(&mut x.vm, cold_inst, "bCanApplyStatusEffects", Value::Bool(true)).unwrap();
+    set(&mut x.vm, cold_inst, "Owner", Value::Object(Some(c_pawn))).unwrap();
+    set(&mut x.vm, cold_inst, "OwnerTarget", Value::Object(Some(c_pawn))).unwrap();
+    let m0 = marks_all(&x.vm);
+    let err_cold = x
+        .vm
+        .call(
+            x.f_roll,
+            Some(cold_inst),
+            vec![
+                Value::Object(None),
+                Value::None,
+                Value::None,
+                Value::None,
+                Value::Object(Some(ignite)),
+                Value::None,
+                Value::None,
+                Value::Object(Some(c_causer)),
+                Value::Object(Some(reg)),
+                Value::Float(1.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err_cold, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_cold:?}");
+    assert_eq!(*query_calls.borrow(), 0, "must not dispatch context or causer queries before ApplyStatusEffect preflight");
+    assert_eq!(marks_all(&x.vm), m0);
+
+    // 2. RandomVariance enabled on BaseChance + unloaded attribute on TargetStatusEffectChanceModifier ->
+    //    refuses in preflight with 0 query calls and 0 RNG draws!
+    let attr_p = vec![
+        decl(&mut x.vm, "ContextResolverChain", PropKind::Array(Box::new(PropKind::Object { class: x.object }))),
+        decl(&mut x.vm, "ValueResolverChain", PropKind::Array(Box::new(PropKind::Object { class: x.object }))),
+    ];
+    let attr_cls = def_class(&mut x.vm, "Engine.AttributeDefinition", x.object, attr_p);
+    let cold_attr = x.vm.space.alloc(attr_cls, "ColdAttr", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(cold_attr).unwrap().slots.clear();
+
+    let f_en = decl(&mut x.vm, "bEnabled", PropKind::Bool);
+    let f_lo = decl(&mut x.vm, "LowerBound", PropKind::Struct(x.init_data_sid));
+    let f_hi = decl(&mut x.vm, "UpperBound", PropKind::Struct(x.init_data_sid));
+    let f_int = decl(&mut x.vm, "bUseIntegerRandomization", PropKind::Bool);
+    let var_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.AttributeInitializationDefinition.RandomVarianceData", None, vec![f_en, f_lo, f_hi, f_int])
+        .unwrap();
+    let f_en2 = decl(&mut x.vm, "bEnabled", PropKind::Bool);
+    let form_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.AttributeInitializationDefinition.FormulaData", None, vec![f_en2])
+        .unwrap();
+    let f_en3 = decl(&mut x.vm, "bEnabled", PropKind::Bool);
+    let cond_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.AttributeInitializationDefinition.CondData", None, vec![f_en3])
+        .unwrap();
+    let f_min = decl(&mut x.vm, "bEnableMinValueRestriction", PropKind::Bool);
+    let f_max = decl(&mut x.vm, "bEnableMaxValueRestriction", PropKind::Bool);
+    let range_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.AttributeInitializationDefinition.RangeData", None, vec![f_min, f_max])
+        .unwrap();
+    let init_def_p = vec![
+        decl(&mut x.vm, "BaseValueMode", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "RoundingMode", PropKind::Byte { enum_: None }),
+        decl(&mut x.vm, "ValueFormula", PropKind::Struct(form_sid)),
+        decl(&mut x.vm, "ConditionalInitialization", PropKind::Struct(cond_sid)),
+        decl(&mut x.vm, "RandomVariance", PropKind::Struct(var_sid)),
+        decl(&mut x.vm, "RangeRestriction", PropKind::Struct(range_sid)),
+    ];
+    let init_def_cls = def_class(&mut x.vm, "Engine.AttributeInitializationDefinition", x.object, init_def_p);
+    let rand_def = x.vm.space.alloc(init_def_cls, "RandInitDef", None, Origin::Runtime).unwrap();
+    let mut var_val = x.vm.space.classes.zero_value(&PropKind::Struct(var_sid));
+    set_struct_field(&mut var_val, 0, Value::Bool(true), "test").unwrap();
+    set_struct_field(&mut var_val, 1, init_const(&x.vm, x.init_data_sid, 0.0, 1.0), "test").unwrap();
+    set_struct_field(&mut var_val, 2, init_const(&x.vm, x.init_data_sid, 10.0, 1.0), "test").unwrap();
+    set(&mut x.vm, rand_def, "RandomVariance", var_val).unwrap();
+
+    let def_graph = make_def(&mut x, "DefGraph", 1, false, None, &[], 1.0);
+    let mut bc_rand = init_const(&x.vm, x.init_data_sid, 50.0, 1.0);
+    set_struct_field(&mut bc_rand, 2, Value::Object(Some(rand_def)), "test").unwrap();
+    let mut row = x.vm.space.classes.zero_value(&PropKind::Struct(x.surf_chance_sid));
+    set_struct_field(&mut row, 0, Value::Byte(1), "test").unwrap();
+    set_struct_field(&mut row, 1, bc_rand, "test").unwrap();
+    set(&mut x.vm, def_graph, "DamageSurfaceChanceModifiers", Value::array(vec![row])).unwrap();
+    let mut tm_cold = init_const(&x.vm, x.init_data_sid, 1.0, 1.0);
+    set_struct_field(&mut tm_cold, 1, Value::Object(Some(cold_attr)), "test").unwrap();
+    set(&mut x.vm, def_graph, "TargetStatusEffectChanceModifier", tm_cold).unwrap();
+
+    let comp = make_comp(&mut x, Some(c_pawn), Some(c_pawn));
+    let m1 = marks_all(&x.vm);
+    let err_graph = x
+        .vm
+        .call(
+            x.f_roll,
+            Some(comp),
+            vec![
+                Value::Object(None),
+                Value::None,
+                Value::None,
+                Value::None,
+                Value::Object(Some(def_graph)),
+                Value::None,
+                Value::None,
+                Value::Object(Some(c_causer)),
+                Value::Object(Some(reg)),
+                Value::Float(1.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err_graph, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_graph:?}");
+    assert_eq!(*query_calls.borrow(), 0, "attribute graph preflight must refuse before any query call");
+    assert_eq!(marks_all(&x.vm), m1, "attribute graph preflight must draw 0 RNG and write/load nothing");
+
+    // 3. Shipped script ApplyStatusEffect with disabled headless presentation stand-ins refuses NotPorted
+    //    BEFORE running script bytecode, appending ActiveStatusEffects, or drawing RNG!
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ow_se_script_apply_{}_{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let core = {
+        let mut t = ScriptToy::new(&[]);
+        t.class("Object", 0);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::new(&["Bool", "Object", "Byte", "Float", "Struct"]);
+        let c = t.p.add_import("Core", "Package", 0, "Core");
+        let obj = t.p.add_import("Core", "Class", c, "Object");
+        let sc = t.class("StatusEffectsComponent", obj);
+        t.prop("Bool", sc, "bEnabled", 0, 0);
+        t.prop("Bool", sc, "bOwnerDied", 0, 0);
+        t.prop("Bool", sc, "bCanApplyStatusEffects", 0, 0);
+        t.prop("Bool", sc, "bUpdateAudio", 0, 0);
+        t.prop("Object", sc, "Owner", 0, obj);
+        t.function(
+            sc,
+            "RollChanceForStatusEffect",
+            &[
+                Param { type_ref: obj, ..Param::new("Object", "InstigatedBy") },
+                Param { type_ref: obj, ..Param::new("Object", "HitLocation") },
+                Param { type_ref: obj, ..Param::new("Object", "Momentum") },
+                Param { type_ref: obj, ..Param::new("Object", "DamageType") },
+                Param { type_ref: obj, ..Param::new("Object", "StatusEffectDefinition") },
+            ],
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "RollChanceForStatusEffect"),
+            |_| None,
+        );
+        t.function(sc, "UpdateAudio", &[], None, &[], &FunctionSpec::new(SCRIPT, "UpdateAudio"), |_| {
+            let mut a = Asm::new();
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        });
+        t.function(
+            sc,
+            "ApplyStatusEffect",
+            &[Param { type_ref: obj, ..Param::new("Object", "StatusEffectDefinition") }],
+            None,
+            &[],
+            &FunctionSpec::new(SCRIPT, "ApplyStatusEffect"),
+            |_| {
+                let mut a = Asm::new();
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+        t.build()
+    };
+    let files = [("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice())];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_s = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let obj_s = vm_s.find_class("Core.Object").unwrap();
+    let _sc_s = vm_s.find_class("WillowGame.StatusEffectsComponent").unwrap();
+    crate::hit::Pack.register(&mut vm_s).unwrap();
+    let init_s_fields = vec![
+        decl(&mut vm_s, "BaseValueConstant", PropKind::Float),
+        decl(&mut vm_s, "BaseValueAttribute", PropKind::Object { class: obj_s }),
+        decl(&mut vm_s, "InitializationDefinition", PropKind::Object { class: obj_s }),
+        decl(&mut vm_s, "BaseValueScaleConstant", PropKind::Float),
+    ];
+    let init_s = vm_s
+        .space
+        .classes
+        .define_struct("Engine.AttributeInitializationDefinition.AttributeInitializationData", None, init_s_fields)
+        .unwrap();
+    let sc_s_cls = vm_s.find_class("WillowGame.StatusEffectsComponent").unwrap();
+    let sc_s = vm_s.space.alloc(sc_s_cls, "SC", None, Origin::Runtime).unwrap();
+    let own_s = vm_s.space.alloc(obj_s, "Own", None, Origin::Runtime).unwrap();
+    set(&mut vm_s, sc_s, "bEnabled", Value::Bool(true)).unwrap();
+    set(&mut vm_s, sc_s, "bCanApplyStatusEffects", Value::Bool(true)).unwrap();
+    set(&mut vm_s, sc_s, "Owner", Value::Object(Some(own_s))).unwrap();
+    let sd_s_p = vec![
+        decl(&mut vm_s, "StatusEffectType", PropKind::Byte { enum_: None }),
+        decl(&mut vm_s, "DamageSurfaceChanceModifiers", PropKind::Array(Box::new(PropKind::Struct(init_s)))),
+        decl(&mut vm_s, "TargetStatusEffectChanceModifier", PropKind::Struct(init_s)),
+    ];
+    let sd_s_cls = def_class(&mut vm_s, "WillowGame.StatusEffectDefinition", obj_s, sd_s_p);
+    let sd_s = vm_s.space.alloc(sd_s_cls, "SD", None, Origin::Runtime).unwrap();
+    let f_roll_s = vm_s.find_function(ROLL_CHANCE_FOR_STATUS_EFFECT).unwrap();
+    let ms0 = marks_all(&vm_s);
+    let err_pres = vm_s
+        .call(
+            f_roll_s,
+            Some(sc_s),
+            vec![
+                Value::Object(None),
+                Value::None,
+                Value::None,
+                Value::None,
+                Value::Object(Some(sd_s)),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err_pres, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err_pres:?}");
+    assert_eq!(marks_all(&vm_s), ms0, "disabled presentation stand-ins must refuse script ApplyStatusEffect before RNG/writes");
+    let _ = (pawn, causer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn roll_surface_reuses_material_and_default_region_resolution() {
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+    let o = PropKind::Object { class: x.object };
+    let byte = PropKind::Byte { enum_: None };
+
+    // Define Engine.PhysicalMaterial, WillowGame.WillowPhysicalMaterialProperty, and pawn body-class hierarchy.
+    let mat_prop_p = vec![decl(&mut x.vm, "DamageSurfaceType", byte)];
+    let mat_prop_cls = def_class(&mut x.vm, "WillowGame.WillowPhysicalMaterialProperty", x.object, mat_prop_p);
+    let phys_mat_p = vec![decl(&mut x.vm, "PhysicalMaterialProperty", o.clone())];
+    let phys_mat_cls = def_class(&mut x.vm, "Engine.PhysicalMaterial", x.object, phys_mat_p);
+    let body_p = vec![
+        decl(&mut x.vm, "HitRegionList", PropKind::Array(Box::new(o.clone()))),
+        decl(&mut x.vm, "DefaultHitRegion", o.clone()),
+    ];
+    let body_cls = def_class(&mut x.vm, "WillowGame.BodyClassDefinition", x.object, body_p);
+    let body_pawn_p = vec![
+        decl(&mut x.vm, "MyHitRegionHelper", o.clone()),
+        decl(&mut x.vm, "BodyClass", o.clone()),
+    ];
+    let body_pawn_cls = def_class(&mut x.vm, "WillowGame.BodyClassPawn", x.willow_pawn, body_pawn_p);
+
+    // Region has DefaultDamageSurfaceType = 1 (Flesh), but PhysicalMaterialProperty has DamageSurfaceType = 2 (Armor).
+    let mat_prop = x.vm.space.alloc(mat_prop_cls, "ArmorMatProp", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, mat_prop, "DamageSurfaceType", Value::Byte(2)).unwrap();
+    let phys_mat = x.vm.space.alloc(phys_mat_cls, "ArmorPhysMat", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, phys_mat, "PhysicalMaterialProperty", Value::Object(Some(mat_prop))).unwrap();
+
+    let reg_head = x.vm.space.alloc(x.hit_region, "RegHead", None, Origin::Runtime).unwrap();
+    let head_bone = x.vm.space.names.intern("Head");
+    set(&mut x.vm, reg_head, "DefaultDamageSurfaceType", Value::Byte(1)).unwrap();
+    set(&mut x.vm, reg_head, "PhysicalMaterial", Value::Object(Some(phys_mat))).unwrap();
+    set(&mut x.vm, reg_head, "RegionBoneNames", Value::array(vec![Value::Name(head_bone)])).unwrap();
+
+    let reg_default = x.vm.space.alloc(x.hit_region, "RegDefault", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, reg_default, "DefaultDamageSurfaceType", Value::Byte(1)).unwrap();
+
+    let body = x.vm.space.alloc(body_cls, "Body", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, body, "HitRegionList", Value::array(vec![Value::Object(Some(reg_head))])).unwrap();
+    set(&mut x.vm, body, "DefaultHitRegion", Value::Object(Some(reg_default))).unwrap();
+    let helper = x.vm.space.alloc(x.object, "Helper", None, Origin::Runtime).unwrap();
+    let pawn = x.vm.space.alloc(body_pawn_cls, "Pawn", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, pawn, "MyHitRegionHelper", Value::Object(Some(helper))).unwrap();
+    set(&mut x.vm, pawn, "BodyClass", Value::Object(Some(body))).unwrap();
+
+    let comp = make_comp(&mut x, Some(pawn), Some(pawn));
+    // 0% on Flesh (1), 100% on Armor (2), 0% on Shield (3).
+    let corrosive = make_def(&mut x, "DefCorrosive", 2, false, None, &[(1, 0.0), (2, 100.0), (3, 0.0)], 1.0);
+
+    // 1. Explicit HitRegion with differing PhysicalMaterial (2) vs DefaultDamageSurfaceType (1): material wins!
+    x.spy.borrow_mut().apply_calls.clear();
+    let d0 = x.vm.rng.draws();
+    x.vm.call(
+        x.f_roll,
+        Some(comp),
+        vec![
+            Value::Object(None),
+            Value::None,
+            Value::None,
+            Value::None,
+            Value::Object(Some(corrosive)),
+            Value::None,
+            Value::None,
+            Value::Object(None),
+            Value::Object(Some(reg_head)),
+            Value::Float(1.0),
+        ],
+    )
+    .unwrap();
+    assert_eq!(x.vm.rng.draws(), d0 + 1, "material surface (Armor=2, 100%) must beat region default (Flesh=1, 0%)");
+    assert_eq!(x.spy.borrow().apply_calls.len(), 1);
+
+    // 2. HitRegion = None + HitInfo.BoneName = "Head" -> resolves reg_head -> material surface 2 wins!
+    let hit_info_sid = x.vm.space.classes.struct_by_path("Engine.Actor.TraceHitInfo").unwrap();
+    let mut hi_head = x.vm.space.classes.zero_value(&PropKind::Struct(hit_info_sid));
+    set_struct_field(&mut hi_head, 0, Value::Name(head_bone), "test").unwrap();
+    x.spy.borrow_mut().apply_calls.clear();
+    let d1 = x.vm.rng.draws();
+    x.vm.call(
+        x.f_roll,
+        Some(comp),
+        vec![
+            Value::Object(None),
+            Value::None,
+            Value::None,
+            Value::None,
+            Value::Object(Some(corrosive)),
+            Value::None,
+            hi_head.clone(),
+            Value::Object(None),
+            Value::Object(None),
+            Value::Float(1.0),
+        ],
+    )
+    .unwrap();
+    assert_eq!(x.vm.rng.draws(), d1 + 1, "HitInfo.BoneName must resolve HitRegionList + physical material");
+    assert_eq!(x.spy.borrow().apply_calls.len(), 1);
+
+    // 3. HitRegion = None + unmatched bone -> falls back to DefaultHitRegion (Flesh=1, 0%) -> 0 draws!
+    let other_bone = x.vm.space.names.intern("Foot");
+    let mut hi_foot = x.vm.space.classes.zero_value(&PropKind::Struct(hit_info_sid));
+    set_struct_field(&mut hi_foot, 0, Value::Name(other_bone), "test").unwrap();
+    let d2 = x.vm.rng.draws();
+    x.vm.call(
+        x.f_roll,
+        Some(comp),
+        vec![
+            Value::Object(None),
+            Value::None,
+            Value::None,
+            Value::None,
+            Value::Object(Some(corrosive)),
+            Value::None,
+            hi_foot,
+            Value::Object(None),
+            Value::Object(None),
+            Value::Float(1.0),
+        ],
+    )
+    .unwrap();
+    assert_eq!(x.vm.rng.draws(), d2, "unmatched bone must fall back to DefaultHitRegion (Flesh=1, 0%)");
+
+    // 4. DamageDealtToShields > 0.0 still overrides material surface to Shield (3, 0%) -> 0 draws!
+    let mut summary = x.vm.space.classes.zero_value(&PropKind::Struct(x.summary_sid));
+    let (idx_sh, _) = struct_field_decl(&x.vm, x.summary_sid, "DamageDealtToShields", "test").unwrap();
+    set_struct_field(&mut summary, idx_sh, Value::Float(12.0), "test").unwrap();
+    let d3 = x.vm.rng.draws();
+    x.vm.call(
+        x.f_roll,
+        Some(comp),
+        vec![
+            Value::Object(None),
+            Value::None,
+            Value::None,
+            Value::None,
+            Value::Object(Some(corrosive)),
+            summary,
+            hi_head,
+            Value::Object(None),
+            Value::Object(Some(reg_head)),
+            Value::Float(1.0),
+        ],
+    )
+    .unwrap();
+    assert_eq!(x.vm.rng.draws(), d3, "DamageDealtToShields > 0 must override to Shield surface (3)");
+}
+
+#[test]
+fn early_exit_gates_skip_unrelated_cold_and_malformed_data() {
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+
+    // Cold/slotless objects used as unrelated inputs.
+    let cold_reg = x.vm.space.alloc(x.hit_region, "ColdReg", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(cold_reg).unwrap().slots.clear();
+    let cold_owner = x.vm.space.alloc(x.willow_pawn, "ColdOwner", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(cold_owner).unwrap().slots.clear();
+    let cold_primary = x.vm.space.alloc(x.status_def, "ColdPrimary", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(cold_primary).unwrap().slots.clear();
+
+    // 1. IsRegionAffectedWithStatusEffect(cold_region, None, ...) returns false BEFORE inspecting region,
+    //    out parameter, or malformed ActiveStatusEffects!
+    let comp_q = x.vm.space.alloc(x.status_comp, "CompQ", None, Origin::Runtime).unwrap();
+    // Leave OngoingEffects empty (malformed for Tick) and put a broken entry in ActiveStatusEffects (OwnerComponent = None).
+    let bad_ase = x.vm.space.classes.zero_value(&PropKind::Struct(x.ase_sid));
+    set(&mut x.vm, comp_q, "ActiveStatusEffects", Value::array(vec![bad_ase.clone()])).unwrap();
+    let m0 = marks_all(&x.vm);
+    let ret = x
+        .vm
+        .call(
+            x.f_is_region_affected,
+            Some(comp_q),
+            vec![Value::Object(Some(cold_reg)), Value::Object(None), Value::Int(99)],
+        )
+        .unwrap()
+        .ret;
+    assert_eq!(ret, Value::Bool(false));
+    assert_eq!(marks_all(&x.vm), m0);
+
+    // 2. tick_status_effects with bEnabled = false (and bOwnerDied = true) returns Ok(()) BEFORE reading
+    //    cold Owner, cold LastPrimaryStatusEffect, or malformed ActiveStatusEffects/OngoingEffects!
+    let comp_t = x.vm.space.alloc(x.status_comp, "CompT", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, comp_t, "bEnabled", Value::Bool(false)).unwrap();
+    set(&mut x.vm, comp_t, "bOwnerDied", Value::Bool(false)).unwrap();
+    set(&mut x.vm, comp_t, "Owner", Value::Object(Some(cold_owner))).unwrap();
+    set(&mut x.vm, comp_t, "LastPrimaryStatusEffect", Value::Object(Some(cold_primary))).unwrap();
+    set(&mut x.vm, comp_t, "ActiveStatusEffects", Value::array(vec![bad_ase])).unwrap();
+    // OngoingEffects left empty (length 0 < 7)!
+    let m1 = marks_all(&x.vm);
+    tick_status_effects(&mut x.vm, comp_t, 0.25).unwrap();
+    assert_eq!(marks_all(&x.vm), m1);
+
+    set(&mut x.vm, comp_t, "bEnabled", Value::Bool(true)).unwrap();
+    set(&mut x.vm, comp_t, "bOwnerDied", Value::Bool(true)).unwrap();
+    let m2 = marks_all(&x.vm);
+    tick_status_effects(&mut x.vm, comp_t, 0.25).unwrap();
+    assert_eq!(marks_all(&x.vm), m2);
+}
+
+#[test]
+fn strict_cooked_schema_ancestry_owner_component_and_seven_slot_bounds() {
+    let mut x = make_fx(ParityMode::Off, RegMode::HitPack);
+    enable_headless_status_effect_presentation(&mut x.vm).unwrap();
+
+    let pawn = x.vm.space.alloc(x.willow_pawn, "Pawn", None, Origin::Runtime).unwrap();
+    let reg = x.vm.space.alloc(x.hit_region, "Reg", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, reg, "DefaultDamageSurfaceType", Value::Byte(1)).unwrap();
+
+    // 1. Non-StatusEffectsComponent receiver on tick_status_effects -> load-free VmError::Script.
+    let m0 = marks_all(&x.vm);
+    let err_anc = tick_status_effects(&mut x.vm, pawn, 0.1).unwrap_err();
+    assert!(matches!(err_anc, VmError::Script { .. }), "non-StatusEffectsComponent must fail: {err_anc:?}");
+    assert_eq!(marks_all(&x.vm), m0);
+
+    // 2. ActiveStatusEffect.OwnerComponent = None or other component -> VmError::Script on Tick AND queries!
+    let comp_a = make_comp(&mut x, Some(pawn), Some(pawn));
+    let comp_b = make_comp(&mut x, Some(pawn), Some(pawn));
+    let def = make_def(&mut x, "DefIgnite", 1, false, None, &[(1, 100.0)], 1.0);
+    let ase_wrong_owner = make_ase(&x, comp_b, Some(def), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
+    let mut ase_none_owner = make_ase(&x, comp_a, Some(def), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
+    set_struct_field(&mut ase_none_owner, 14, Value::Object(None), "test").unwrap();
+
+    for bad_entry in [ase_wrong_owner, ase_none_owner] {
+        set(&mut x.vm, comp_a, "ActiveStatusEffects", Value::array(vec![bad_entry])).unwrap();
+        let m = marks_all(&x.vm);
+        assert!(matches!(tick_status_effects(&mut x.vm, comp_a, 0.1), Err(VmError::Script { .. })));
+        assert!(matches!(
+            x.vm.call(x.f_is_affected, Some(comp_a), vec![Value::Byte(1)]),
+            Err(VmError::Script { .. })
+        ));
+        assert_eq!(marks_all(&x.vm), m);
+    }
+
+    // 3. StatusEffectType = 7 rejected even when OngoingEffects has 8 slots!
+    let def_oob = make_def(&mut x, "DefOob7", 7, false, None, &[(1, 100.0)], 1.0);
+    let comp_8 = make_comp(&mut x, Some(pawn), Some(pawn));
+    let zero_ong = x.vm.space.classes.zero_value(&PropKind::Struct(x.ongoing_sid));
+    set(&mut x.vm, comp_8, "OngoingEffects", Value::array(vec![zero_ong; 8])).unwrap();
+    let ase_oob = make_ase(&x, comp_8, Some(def_oob), Some(reg), 5.0, 0.0, 0.0, 0.0, None);
+    set(&mut x.vm, comp_8, "ActiveStatusEffects", Value::array(vec![ase_oob])).unwrap();
+    let m_oob = marks_all(&x.vm);
+    assert!(matches!(tick_status_effects(&mut x.vm, comp_8, 0.1), Err(VmError::Script { .. })));
+    assert_eq!(marks_all(&x.vm), m_oob);
+
+    // 4. Reject plain Float / arbitrary struct on TargetStatusEffectChanceModifier, plain Float on
+    //    InstigatedStatusEffectStatusChanceModifier, and FloatAttribute on FriendlyStatusEffectChanceModifier.
+    let bad_def_float_p = vec![
+        decl(&mut x.vm, "StatusEffectType", PropKind::Byte { enum_: None }),
+        decl(
+            &mut x.vm,
+            "DamageSurfaceChanceModifiers",
+            PropKind::Array(Box::new(PropKind::Struct(x.surf_chance_sid))),
+        ),
+        decl(&mut x.vm, "TargetStatusEffectChanceModifier", PropKind::Float),
+    ];
+    let bad_def_float_cls = def_class(&mut x.vm, "WillowGame.BadFloatChanceDef", x.object, bad_def_float_p);
+    let bad_def_float = x.vm.space.alloc(bad_def_float_cls, "BadDefF", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, bad_def_float, "StatusEffectType", Value::Byte(1)).unwrap();
+    let m_s1 = marks_all(&x.vm);
+    assert!(matches!(
+        x.vm.call(
+            x.f_roll,
+            Some(comp_a),
+            vec![
+                Value::Object(None),
+                Value::None,
+                Value::None,
+                Value::None,
+                Value::Object(Some(bad_def_float)),
+                Value::None,
+                Value::None,
+                Value::Object(None),
+                Value::Object(Some(reg)),
+                Value::Float(1.0),
+            ],
+        ),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(marks_all(&x.vm), m_s1);
+
+    let fake_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.FakeStruct", None, Vec::new())
+        .unwrap();
+    let bad_def_struct_p = vec![
+        decl(&mut x.vm, "StatusEffectType", PropKind::Byte { enum_: None }),
+        decl(
+            &mut x.vm,
+            "DamageSurfaceChanceModifiers",
+            PropKind::Array(Box::new(PropKind::Struct(x.surf_chance_sid))),
+        ),
+        decl(&mut x.vm, "TargetStatusEffectChanceModifier", PropKind::Struct(fake_sid)),
+    ];
+    let bad_def_struct_cls = def_class(&mut x.vm, "WillowGame.BadStructChanceDef", x.object, bad_def_struct_p);
+    let bad_def_struct = x.vm.space.alloc(bad_def_struct_cls, "BadDefS", None, Origin::Runtime).unwrap();
+    set(&mut x.vm, bad_def_struct, "StatusEffectType", Value::Byte(1)).unwrap();
+    let m_s2 = marks_all(&x.vm);
+    assert!(matches!(
+        x.vm.call(
+            x.f_roll,
+            Some(comp_a),
+            vec![
+                Value::Object(None),
+                Value::None,
+                Value::None,
+                Value::None,
+                Value::Object(Some(bad_def_struct)),
+                Value::None,
+                Value::None,
+                Value::Object(None),
+                Value::Object(Some(reg)),
+                Value::Float(1.0),
+            ],
+        ),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(marks_all(&x.vm), m_s2);
+
+    // InstigatedStatusEffectStatusChanceModifier declared as plain Float (not FloatAttribute) -> VmError::Script.
+    let bad_inst_p = vec![decl(&mut x.vm, "InstigatedStatusEffectStatusChanceModifier", PropKind::Float)];
+    let bad_inst_cls = def_class(&mut x.vm, "WillowGame.BadFloatInstigator", x.object, bad_inst_p);
+    let bad_inst = x.vm.space.alloc(bad_inst_cls, "BadInst", None, Origin::Runtime).unwrap();
+    let m_s3 = marks_all(&x.vm);
+    assert!(matches!(
+        x.vm.call(
+            x.f_roll,
+            Some(comp_a),
+            vec![
+                Value::Object(Some(bad_inst)),
+                Value::None,
+                Value::None,
+                Value::None,
+                Value::Object(Some(def)),
+                Value::None,
+                Value::None,
+                Value::Object(None),
+                Value::Object(Some(reg)),
+                Value::Float(1.0),
+            ],
+        ),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(marks_all(&x.vm), m_s3);
+}
+
+#[test]
+fn tick_invokes_preexisting_update_audio_with_headless_presentation_off() {
+    let mut x = make_fx(ParityMode::Off, RegMode::None);
+    let audio_calls = Rc::new(RefCell::new(0usize));
+    {
+        let calls = audio_calls.clone();
+        x.vm
+            .register_native_for(
+                x.f_update_audio,
+                Rc::new(move |c| {
+                    *calls.borrow_mut() += 1;
+                    if let Some(me) = c.this {
+                        set(c.vm, me, "bUpdateAudio", Value::Bool(false))?;
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+    }
+    // Register status_effects AFTER the pre-existing UpdateAudio binding; keep headless presentation OFF!
+    register(&mut x.vm).unwrap();
+    assert!(!headless_presentation_enabled(&x.vm));
+
+    let pawn = x.vm.space.alloc(x.willow_pawn, "Pawn", None, Origin::Runtime).unwrap();
+    let comp = make_comp(&mut x, Some(pawn), Some(pawn));
+    set(&mut x.vm, comp, "bUpdateAudio", Value::Bool(true)).unwrap();
+
+    tick_status_effects(&mut x.vm, comp, 0.1).unwrap();
+    assert_eq!(*audio_calls.borrow(), 1, "Tick must invoke pre-existing UpdateAudio binding");
+    assert_eq!(get(&mut x.vm, comp, "bUpdateAudio").unwrap(), Some(Value::Bool(false)));
 }
