@@ -262,10 +262,14 @@ All tests use synthetic packages and objects only (no game-derived data).
    - Unbound `AI` with non-null `CurrentState` and unloaded `AIDef` handle (even with `bInitialized == false`, empty
      `ResourceData`, and no parent AI component): Step 1 passes, and Step 2 explicitly refuses with `NotRead` and zero
      writes.
-   - Non-null `CurrentState` with bound `AI` and non-null `AIDef`: refuses with `NotPorted` before any write; similarly,
-     a Step 3 refusal (such as unwired parent `WillowAIComponent` traversal, an unreadable/unloaded root leader field,
-     or an unloaded `FormationLeader` whose actor liveness cannot be resolved without loading) leaves `AIDef`,
-     `NodeList`, `TargetLeader`, and `FormationLeader` completely untouched (zero writes).
+   - Non-null `CurrentState` with bound `AI` and non-null `AIDef`: refuses with `NotPorted` before any write.
+   - **Step 3 leader-read preflight atomicity (standalone regression):** on a `WillowAIComponent` fixture where Steps 1
+     and 2 pass — including a proven-private resident `AIDef` carrying non-default `NodeList` fields (`AI`,
+     `NextTimedRun`, `NextTimedFail`, with `Action == None` and empty `ResourceData`) that Step 2 would otherwise reset
+     and clear — force a required root leader read to fail (an unreadable/unloaded root `TargetLeader` or
+     `FormationLeader` field, an unloaded `FormationLeader` whose actor liveness cannot be resolved without loading, or
+     unwired parent `WillowAIComponent` traversal), and assert `NotRead` with **zero writes** to `AIComponent.AIDef`,
+     `AIComponent.AI`, `AIDef.NodeList`, `TargetLeader`, or `FormationLeader`.
    - `WillowAIComponent` with `TargetLeader == this.AI`: clears `TargetLeader = None` (shutdown-state gate assumed clear
      on the supported live script call path, `UNVERIFIED` inference).
    - `WillowAIComponent` with `FormationLeader == this.AI` and `TargetLeader == other`: clears `TargetLeader = None`
