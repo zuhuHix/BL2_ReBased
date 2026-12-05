@@ -60,6 +60,24 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-INVENTORY-PICKUP-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-inventory-pickup-gaps from main
+ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_INVENTORY_PICKUP_GAPS.md (decision `2026-12-05-NNN`)
+closes every remaining unread native gap (`NotRead`) in `crates/ow-inventory/src/pickup.rs`, `pickup_targeting.rs`, and
+`pickup_cost.rs` (checked against `origin/docs/native-inventory-equip-and-anim-tree`, zero overlap): (1) `pickup.rs`:
+`GetInventoryPawn` / `GetPawnInventoryManager` vehicle/driver resolution across all 21 `Pawn` subclasses, 9-UPK
+`DroppedPickup`/`IPickupable` census (`DroppedPickup` and `WillowPickup` are the only two implementers/subclasses;
+`DroppedPickup.Pickupable_IsEnabled` returns `true`, `GetPickupableInventoryDefinition` returns `None` on null
+`Inventory` and calls `WillowInventory`'s C++ virtual, and `Engine.Weapon` shares `Engine.WillowInventory`'s `None`
+stub for 15/15 coverage); (2) `pickup_targeting.rs`: `WillowGlobals.GetGlobalsDefinition` first-load and challenge
+numbering, HUD suspend query (`IsDead` + `Controller.IsUsingVehicle(true)` across all 21 `Pawn` classes and
+`DrivenVehicle`), post-score `WillowPlayerPawn`-only cast, `shrink_step` `PlayerController.IsSplitscreenPlayer` rule,
+and unguarded `WPlayerOwner` dispatch confirmation; (3) `pickup_cost.rs`: `IPickupable` cost virtual (`DroppedPickup`
+returns `false`, `WillowPickup` reads `bCostsToPickUp`/`CostsToPickUpType`/`CostsToPickUpAmount`) and golden-key
+affordability/payment (`GetNumGoldenKeysAvailable`, `RemoteNumGoldenKeysAvailable`, `CachedProfileSettings` setting
+`WPS_GoldenKeysEarned = 162`, returning `0` cleanly when `CachedProfileSettings == None`, `SpendGoldenKey`). Zero Hub
+rulings needed. No code changed; ctest, verify_packages, and cargo tests not run.
+`leak_gate.py --range origin/main..HEAD`: 0 error(s), 0 warning(s); `git diff --check origin/main..HEAD`: clean.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
