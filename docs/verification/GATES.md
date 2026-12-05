@@ -60,6 +60,22 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-VM-INTERFACE-INSTANCING-AND-PICKUP-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-vm-interface-instancing-and-pickup-spawn-gaps from main 67c36a1a):** AI-assisted (Antigravity). New native
+verification note `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` closes every remaining runtime `NotRead`
+stop across `crates/ow-vm/src/interface_read_only.rs` (lines 111, 192), `crates/ow-world/src/actors/instancing.rs` (10
+call sites via helpers at lines 444, 448), and `crates/ow-combat/src/l5_pickup_spawn.rs` (lines 260, 531, 1094) from
+read-only Ghidra 12.1.4 inspection of `Borderlands2.exe` and all 9 installed script packages: zero lazy loads in
+`Object.QueryInterface` / `GetInterfaceAddress` and all 19 `l5_pickup_spawn.rs` natives (`NotPorted` residency
+boundaries); complete two-pass spawn instancing (`InitProperties` flag `4194304` on object properties, CDO delegate
+re-pointing, non-delegate self-reference unchanged, `InstanceSubobjectTemplates` component flag `524288`, recursive
+nested instancing with outer remapping, name-disambiguated inherited stand-ins, shared parent-CDO fallback); complete
+15-class `Engine.WillowInventory.GetUniqueID` census (`Engine.Weapon` shares base `0`); and complete 3-class
+`IWeaponBoneController` census (`WillowSkelControlLerpSingleBone`, `WillowSkelControl_RotateFlapFromFiring`,
+`WillowSkelControl_RotateWeaponBoneFromFiring`) with `SkelControlBase.ControlName` matching and all 4
+`NotifyWeaponBoneControl` actions (`0..=3`). No code changed in this branch, so no measured number on `main` moved.
+UNVERIFIED in game. Decision `2026-12-05-102`.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
