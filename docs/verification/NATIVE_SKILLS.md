@@ -188,6 +188,11 @@ unlocked** (it is the load/replay path). Used by `ClientSetSkillGrade` and `Serv
   `HasTrainedASkillOfType(type)`: true if any skill of that type has grade above 0 and its tier unlocked.
   `AllSkills()` / `AllSkillsOfType(type)` are the iterators `UpdateSkillsAfterTreeReset` and `ActionSkillCallback` use;
   they include proficiency skills.
+  *(Read since, 2026-12-05, [NATIVE_L3_L5_TAIL.md](NATIVE_L3_L5_TAIL.md) section 3: on a freshly allocated,
+  uninitialized `PlayerSkillTree` where `Skills` is empty, `AllSkillsOfType` and `AllSkills` do not check `bInitialized`
+  or assert — their `Skills` bounds check immediately yields zero loop iterations and writes `None` to the output
+  variable for every `ESkillType` including `Proficiency`, and `HasTrainedASkillOfType` immediately returns `false`.
+  UNVERIFIED in game.)*
 
 ### PlayerSkillTree.Initialize(Definition)
 Does nothing if already initialised. Builds the branch / tier / skill records from the definition (2.3), records the
