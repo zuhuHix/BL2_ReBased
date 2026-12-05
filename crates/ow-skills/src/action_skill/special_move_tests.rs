@@ -2077,3 +2077,52 @@ fn special_move_register_is_idempotent_with_pack_in_both_orders() {
     drop((vm1, vm2, vm3, vm_ref));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review r1 of PR #885: if `action_skill::Pack` / `special_move::register` runs on a VM before
+/// `SpecialMoveComponent.Play` is declared, declaring `Play` later and calling `special_move::register` again retries
+/// the unresolved path, binds `Play`, and records zero shadows (and a third call stays a zero-shadow no-op).
+#[test]
+fn special_move_register_retries_paths_declared_after_first_call() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-sm-late-decl-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let attrs = AttributeSystem::standard().unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), ParityMode::Off)
+        .with_stub_policy(StubPolicy::refuse_all());
+    vm.audit_native_shadows();
+
+    // First registration on a VM with no special-move declarations.
+    super::super::Pack.register(&mut vm).unwrap();
+    assert!(vm.find_function(PATHS[5]).is_err(), "Play not declared yet");
+
+    // Declare SpecialMoveComponent.Play and register again.
+    let smc = vm
+        .space
+        .classes
+        .define("GearboxFramework.SpecialMoveComponent", None, Vec::new())
+        .unwrap();
+    let play_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse(PATHS[5]).unwrap(),
+        "SpecialMoveComponent.Play()",
+    )
+    .with_owner(smc);
+    let play_id = vm.declare_function(play_decl).unwrap();
+    assert!(!vm.is_bound_unaudited(play_id), "Play unbound before retry");
+
+    register(&mut vm).unwrap();
+    assert!(vm.is_bound_unaudited(play_id), "Play bound on retry");
+    assert!(vm.native_shadows().is_empty(), "zero shadows on retry: {:#?}", vm.native_shadows());
+
+    // Repeat call stays idempotent with zero shadows.
+    register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty(), "zero shadows on repeat: {:#?}", vm.native_shadows());
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
