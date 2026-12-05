@@ -27,7 +27,7 @@ use crate::placement::{Bounds, Mode, SpawnCollision, Sweep, Test, install_collis
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const NATIVE_FLAGS: u32 = 0x400 | 0x20000;
 
-const KINDS: [&str; 9] = [
+const KINDS: [&str; 10] = [
     "Class",
     "Function",
     "ScriptStruct",
@@ -35,12 +35,13 @@ const KINDS: [&str; 9] = [
     "BoolProperty",
     "FloatProperty",
     "IntProperty",
+    "NameProperty",
     "ArrayProperty",
     "StructProperty",
 ];
 
-/// `Core.upk` (invented): `Object` with `Vector`, a toy `TraceHitInfo`, and `ToyLookalike`, a struct that is not a
-/// vector but has float X, Y and Z (review r1 of #633, item 3).
+/// `Core.upk` (invented): `Object` with `Vector`, `TraceHitInfo` (with the 6 cooked fields), and `ToyLookalike`,
+/// a struct that is not a vector but has float X, Y and Z (review r1 of #633, item 3).
 fn core() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&KINDS);
     let object = t.class("Object", 0);
@@ -51,13 +52,17 @@ fn core() -> Vec<u8> {
         }
     }
     let info = toy_struct(&mut t, object, "TraceHitInfo", None);
-    t.prop("Float", info, "ToyField", 0, 0);
+    t.prop("Object", info, "Material", 0, object);
+    t.prop("Object", info, "PhysMaterial", 0, object);
+    t.prop("Int", info, "Item", 0, 0);
+    t.prop("Int", info, "LevelIndex", 0, 0);
+    t.prop("Name", info, "BoneName", 0, 0);
+    t.prop("Object", info, "HitComponent", 0, object);
     t.p.build()
 }
 
-/// `Engine.upk` (invented): `Actor` (`Location`, `bCollideActors`, `bDeleteMe`, `CollisionComponent`, `Components`,
-/// and the native `Trace` with the game's ten parameters), `Pawn`, `Terrain` and `PrimitiveComponent` (with its
-/// `Owner`), over `Core.upk`'s `Object` and structs.
+/// `Engine.upk` (invented): `Actor`, `Pawn`, `Controller`, `Volume`, `BlockingVolume`, `PhysicsVolume`, `Projectile`,
+/// `InterpActor`, `Terrain`, `Engine`, and `PrimitiveComponent` subclasses over `Core.upk`'s `Object` and structs.
 fn engine() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&KINDS);
     let core = t.p.add_import("Core", "Package", 0, "Core");
@@ -69,6 +74,7 @@ fn engine() -> Vec<u8> {
     t.prop("Struct", actor, "Location", 0, vector);
     t.prop("Bool", actor, "bCollideActors", 0, 0);
     t.prop("Bool", actor, "bDeleteMe", 0, 0);
+    t.prop("Object", actor, "Owner", 0, actor);
     t.prop("Object", actor, "CollisionComponent", 0, object);
     toy_array_of(&mut t, actor, "Components", "Object", object);
     let s = |kind: &str, name: &str, flags: u64, type_ref: i32| Param { flags, type_ref, ..Param::new(kind, name) };
@@ -85,11 +91,28 @@ fn engine() -> Vec<u8> {
         s("Object", "BulletListenerSource", CPF_OPT, object),
     ];
     t.function(actor, "Trace", &params, Some(("Object", actor)), &[], &FunctionSpec::new(NATIVE_FLAGS, "Trace"), |_| None);
-    t.class("Pawn", actor);
+    let pawn = t.class("Pawn", actor);
+    t.prop("Bool", pawn, "bIgnoreAllTraces", 0, 0);
+    let ctrl = t.class("Controller", actor);
+    t.prop("Object", ctrl, "Pawn", 0, pawn);
+    let vol = t.class("Volume", actor);
+    t.prop("Bool", vol, "bPawnsOnly", 0, 0);
+    t.prop("Bool", vol, "bWorldGeometry", 0, 0);
+    t.prop("Bool", vol, "bBlockProjectiles", 0, 0);
+    t.class("BlockingVolume", vol);
+    t.class("PhysicsVolume", vol);
+    t.class("Projectile", actor);
+    t.class("InterpActor", actor);
     t.class("Terrain", actor);
+    let engine_cls = t.class("Engine", object);
+    t.prop("Object", engine_cls, "DefaultPhysMaterial", 0, object);
     let primitive = t.class("PrimitiveComponent", object);
     t.prop("Object", primitive, "Owner", 0, actor);
     t.prop("Bool", primitive, "CollideActors", 0, 0);
+    let filter_prim = t.class("ToyFilterPrimitive", primitive);
+    t.prop("Bool", filter_prim, "BulletListener", 0, 0);
+    t.prop("Bool", filter_prim, "BlockZeroExtent", 0, 0);
+    t.prop("Bool", filter_prim, "BlockNonZeroExtent", 0, 0);
     // NATIVE_ACTOR_TRACE.md section 5, test 8: a primitive class declaring `CollideActors` as an int.
     let int_collide = t.class("ToyIntCollidePrimitive", primitive);
     t.prop("Int", int_collide, "CollideActors", 0, 0);
@@ -198,8 +221,16 @@ fn fx(service: Option<Toy>) -> (Fx, Option<Rc<Toy>>) {
         "Core.Object",
         "Engine.Actor",
         "Engine.Pawn",
+        "Engine.Controller",
+        "Engine.Volume",
+        "Engine.BlockingVolume",
+        "Engine.PhysicsVolume",
+        "Engine.Projectile",
+        "Engine.InterpActor",
         "Engine.Terrain",
+        "Engine.Engine",
         "Engine.PrimitiveComponent",
+        "Engine.ToyFilterPrimitive",
         "Engine.ToyLightComponent",
         "WillowGame.WillowPawn",
         "WillowGame.WillowAIPawn",
@@ -279,7 +310,7 @@ impl Fx {
 
     fn hit_info(&self) -> Value {
         let ty = self.vm.space.classes.struct_by_path("Core.Object.TraceHitInfo").expect("the toy TraceHitInfo");
-        Value::structure(ty, vec![Value::Float(0.0)])
+        self.vm.space.classes.struct_layout(ty).unwrap().zero().clone()
     }
 
     /// A target `WillowAIPawn` at the origin, placed in the level (the source actor of link 9's trace).
@@ -319,10 +350,14 @@ impl Fx {
     /// The call must refuse with a `NotYet` of `missing` whose text is `what`, write nothing to the outs, and leave
     /// the three counters and the name table as they were.
     fn refuses(&mut self, this: ObjRef, args: Vec<Value>, missing: Missing, what: &str) {
+        let expected_record = match missing {
+            Missing::NotPorted => RECORD_GAPS,
+            _ => RECORD,
+        };
         let before = self.counters();
         match self.call(Some(this), args) {
             Err(VmError::NotYet(n)) => {
-                assert_eq!((n.missing, n.what.as_ref(), n.record), (missing, what, RECORD), "{n:?}");
+                assert_eq!((n.missing, n.what.as_ref(), n.record), (missing, what, expected_record), "{n:?}");
             }
             other => panic!("expected NotYet {what:?}, got {other:?}"),
         }
@@ -349,8 +384,8 @@ impl Fx {
     }
 }
 
-fn not_read() -> Missing {
-    Missing::NotRead
+fn not_ported() -> Missing {
+    Missing::NotPorted
 }
 
 fn layer(name: &'static str) -> Missing {
@@ -377,18 +412,39 @@ fn link_9_on_an_empty_world_is_a_miss_with_zero_outs() {
     assert_eq!(x.call(Some(t), args).unwrap().0, Value::Object(None));
 }
 
-/// Test 2: a level hit from the service is T6, with no out written; `Unsupported` is the level sweep's refusal.
+/// Test 2 (§3.3 & §3.5): a BSP level hit returns `WorldInfo` with exact `HitLocation`/`HitNormal` when all actors clear
+/// the shortened segment, refuses with `NotPorted` when an obstacle meets the shortened segment or `WorldInfo` is
+/// absent, and `Unsupported` refuses with `NotPorted(LEVEL_SWEEP)`.
 #[test]
 fn a_level_hit_is_t6_and_an_unsupported_sweep_is_named() {
     let (mut x, toy) = fx(Some(Toy::default()));
     let toy = toy.unwrap();
     let t = x.target();
+    let wi = crate::actors::actors_of(&x.vm).unwrap().borrow().world_info().unwrap();
     toy.level.set(Some(Sweep::Hit { location: [0.0, 0.0, -100.0], normal: [0.0, 0.0, 1.0], fraction: 0.5 }));
     let args = x.link9([0.0; 3]);
-    x.refuses(t, args, not_read(), LEVEL_HIT);
+    let (ret, loc, norm) = x.call(Some(t), args).unwrap();
+    assert_eq!(ret, Value::Object(Some(wi)));
+    assert_eq!(loc, x.vector([0.0, 0.0, -100.0]));
+    assert_eq!(norm, x.vector([0.0, 0.0, 1.0]));
+
+    // Obstacle beyond the shortened segment (z = -150..-180, whereas shortened end is around z = -105) is skipped.
+    let (_, past_bsp) = x.obstacle("Engine.Actor", "PastBsp");
+    toy.bounds.borrow_mut().insert(past_bsp, Bounds { min: [-5.0, -5.0, -180.0], max: [5.0, 5.0, -150.0] });
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(t), args).unwrap().0, Value::Object(Some(wi)));
+
+    // Obstacle meeting the shortened segment refuses with NotPorted(SOURCE_FILTERS).
+    let (_, before_bsp) = x.obstacle("Engine.Actor", "BeforeBsp");
+    toy.bounds.borrow_mut().insert(before_bsp, Bounds { min: [-5.0, -5.0, -60.0], max: [5.0, 5.0, -40.0] });
+    let args = x.link9([0.0; 3]);
+    let what = format!("Actor.Trace: {SOURCE_FILTERS} (the live actor primitive BeforeBsp's BeforeBspMesh)");
+    x.refuses(t, args, not_ported(), &what);
+
+    // Unsupported sweep refuses with NotPorted(LEVEL_SWEEP).
     toy.level.set(Some(Sweep::Unsupported));
     let args = x.link9([0.0; 3]);
-    x.refuses(t, args, not_read(), LEVEL_SWEEP);
+    x.refuses(t, args, not_ported(), LEVEL_SWEEP);
 }
 
 /// The source actor's own primitive, read from its `CollisionComponent`.
@@ -439,7 +495,7 @@ fn a_meeting_primitive_is_t7_and_the_source_is_left_out() {
         let mut args = x.link9([0.0; 3]);
         args[4] = Value::Bool(trace_actors);
         let what = format!("Actor.Trace: {SOURCE_FILTERS} (the live actor primitive Crate's CrateMesh)");
-        x.refuses(t, args, not_read(), &what);
+        x.refuses(t, args, not_ported(), &what);
     }
     assert_ne!(trace_flags(false, 8) & crate::trace_filter::SWEEP_HASH_MASK, 0);
 }
@@ -462,7 +518,7 @@ fn an_owned_primitive_is_left_out_and_a_terrain_names_its_handling() {
     toy.bounds.borrow_mut().insert(ground, MEETS);
     let args = x.link9([0.0; 3]);
     let what = format!("Actor.Trace: {} (the live actor primitive Ground's GroundMesh)", crate::trace_filter::TERRAIN_HANDLING);
-    x.refuses(t, args, not_read(), &what);
+    x.refuses(t, args, not_ported(), &what);
 }
 
 /// Test 5: a primitive with known-disjoint bounds is left out before any filter field past the two collide flags is
@@ -516,21 +572,36 @@ fn omitted_arguments_take_the_defaults() {
     toy.bounds.borrow_mut().insert(near, Bounds { min: [5.0, 15.0, -100.0], max: [15.0, 25.0, 0.0] });
     let args = vec![x.vector([9.0; 3]), x.vector([9.0; 3]), x.vector([10.0, 20.0, -170.0])];
     let what = format!("Actor.Trace: {SOURCE_FILTERS} (the live actor primitive Crate's CrateMesh)");
-    x.refuses(t, args, not_read(), &what);
+    x.refuses(t, args, not_ported(), &what);
 }
 
-/// The flag word (note section 1).
+/// The flag word (§3.1: all 12 mapped `ExtraTraceFlags` bits + unmapped bits ignored).
 #[test]
 fn the_flag_word_follows_the_note() {
     use crate::trace_filter::*;
     assert_eq!(trace_flags(false, 0), SWEEP);
+    assert_eq!(trace_flags(false, EXTRA_NO_MOVERS), SWEEP & !MOVERS);
     let actors = PAWNS | MOVERS | LEVEL_BSP | VOLUMES | OTHER_ACTORS | WORLD_GEOMETRY | TERRAIN;
     assert_eq!(trace_flags(true, 0), actors | PROJ_TARGETS);
-    assert_eq!(trace_flags(true, 8), actors | BLOCKING_ONLY);
+    assert_eq!(trace_flags(true, EXTRA_BLOCKING), actors | BLOCKING_ONLY);
+    assert_eq!(trace_flags(true, EXTRA_NO_MOVERS | EXTRA_BLOCKING), (actors & !MOVERS) | BLOCKING_ONLY);
+    // Unmapped bits (e.g. 16, 32, 64, 128, 256, 4096) are ignored.
+    assert_eq!(trace_flags(true, 16 | 32 | 64 | 128 | 256 | 4096), actors | PROJ_TARGETS);
+    // All 10 remaining mapped bits set their exact world flag words.
+    assert_eq!(trace_flags(false, EXTRA_COMPLEX_COLLISION), SWEEP | TRACE_COMPLEX_COLLISION);
+    assert_eq!(trace_flags(false, EXTRA_PHYSICS_VOLUMES), SWEEP | TRACE_PHYSICS_VOLUMES);
+    assert_eq!(trace_flags(false, EXTRA_WILLOW_SKIP_CYLINDER), SWEEP | TRACE_WILLOW_SKIP_CYLINDER);
+    assert_eq!(trace_flags(false, EXTRA_FLAG_16384), SWEEP | TRACE_FLAG_33554432);
+    assert_eq!(trace_flags(false, EXTRA_FLAG_32768), SWEEP | TRACE_FLAG_536870912);
+    assert_eq!(trace_flags(false, EXTRA_FLAG_65536), SWEEP | TRACE_FLAG_268435456);
+    assert_eq!(trace_flags(false, EXTRA_BULLET_LISTENERS), SWEEP | TRACE_BULLET_LISTENERS);
+    assert_eq!(trace_flags(false, EXTRA_FLAG_262144), SWEEP | TRACE_FLAG_8388608);
+    assert_eq!(trace_flags(false, EXTRA_FLAG_524288), SWEEP | TRACE_FLAG_4194304);
+    assert_eq!(trace_flags(false, EXTRA_FLAG_1048576), SWEEP | TRACE_FLAG_16777216);
 }
 
-/// Test 8: no receiver, T1, a malformed argument, T2 (each option, ahead of T3), T3 and T4, each before any write,
-/// with the counters and the name table unchanged.
+/// Test 8: no receiver, T1, a malformed argument, T2 (each option), T3 (full Actor hierarchy + Controller -> Pawn),
+/// and T4, each before any write, with the counters and the name table unchanged.
 #[test]
 fn the_preflight_refusals_are_write_free_and_in_order() {
     let (mut x, toy) = fx(Some(Toy::default()));
@@ -541,20 +612,21 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     let ai = x.vm.find_class(SOURCE_CLASS).unwrap();
     let stand_in = x.vm.space.alloc_stand_in(ai, "ToyStandIn", Origin::Resource { package: 0, index: -1 }).unwrap();
     let args = x.link9([0.0; 3]);
-    x.refuses(stand_in, args, not_read(), "Actor.Trace: the actor ToyStandIn is not loaded (a load is a write)");
+    x.refuses(stand_in, args, not_ported(), "Actor.Trace: the actor ToyStandIn is not loaded (a load is a write)");
     let mut args = x.link9([0.0; 3]);
     args[2] = Value::Float(1.0);
     let before = x.counters();
     assert!(matches!(x.call(Some(t), args), Err(VmError::Script { .. })), "TraceEnd is not a vector");
     assert_eq!(x.counters(), before);
-    // T2 on a class T3 would refuse, so each option is seen to come first.
+    // T2: HitInfo without EngineObject, unported mapped ExtraTraceFlags, and bTraceBulletListeners / bit 131072
+    // refuse with NotPorted write-free.
     let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
     let info = x.hit_info();
     let cases: [(usize, Value, &str); 4] = [
-        (6, info, "a HitInfo argument"),
-        (7, Value::Int(8 | 2), "ExtraTraceFlags 10 (a bit other than 8)"),
-        (8, Value::Bool(true), "bTraceBulletListeners set"),
-        (9, Value::Object(Some(t)), "a BulletListenerSource"),
+        (6, info, "a HitInfo argument without EngineObject.DefaultPhysMaterial"),
+        (7, Value::Int((EXTRA_BLOCKING | EXTRA_PHYSICS_VOLUMES) as i32), "ExtraTraceFlags 10 (mapped bit mask 2)"),
+        (7, Value::Int(EXTRA_BULLET_LISTENERS as i32), "bTraceBulletListeners / NotifyBulletListeners"),
+        (8, Value::Bool(true), "bTraceBulletListeners / NotifyBulletListeners"),
     ];
     for (at, v, option) in cases {
         let mut args: Vec<Option<Value>> = x.link9([0.0; 3]).into_iter().map(Some).collect();
@@ -563,28 +635,48 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
         let before = x.counters();
         match x.direct(player, args) {
             Err(VmError::NotYet(n)) => {
-                let what = format!("Actor.Trace: {option} (its effect on the query was not read)");
-                assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, what.as_str()));
+                let what = format!("Actor.Trace: {option} (not ported)");
+                assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotPorted, what.as_str(), RECORD_GAPS));
             }
             other => panic!("{option}: {other:?}"),
         }
         assert_eq!(x.counters(), before, "{option}");
     }
-    // Bit 8 alone, a clear bTraceBulletListeners and a None source are read options: no T2.
+    // Bit 8, bit 4, unmapped bits (e.g. 16 | 64), and BulletListenerSource (even non-null/unloaded!) with
+    // bTraceBulletListeners == false and bit 131072 clear are all accepted cleanly.
     let mut args: Vec<Option<Value>> = x.link9([0.0; 3]).into_iter().map(Some).collect();
-    args.extend([None, Some(Value::Byte(8)), Some(Value::Bool(false)), Some(Value::Object(None))]);
+    args.extend([
+        None,
+        Some(Value::Int((EXTRA_BLOCKING | EXTRA_NO_MOVERS | 16 | 64) as i32)),
+        Some(Value::Bool(false)),
+        Some(Value::Object(Some(stand_in))),
+    ]);
     assert_eq!(x.direct(t, args).unwrap(), Value::Object(None));
-    // T3: every class but WillowAIPawn and its script-only children.
-    for class in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor", "Engine.Actor"] {
+    // T3 (§3.2): all Actor subclasses trace as `this` (no narrow WillowAIPawn allowlist).
+    toy.bounds.borrow_mut().insert(own_primitive(&x, t), FAR);
+    for class in [
+        "WillowGame.WillowPlayerPawn",
+        "WillowGame.WillowAICranePawn",
+        "WillowGame.DeployableTurretActor",
+        "Engine.Actor",
+        "WillowGame.ToyScriptAIPawn",
+    ] {
         let o = x.live(class, "ToySource");
         let args = x.link9([0.0; 3]);
-        x.refuses(o, args, not_read(), &format!("Actor.Trace: the trace source of {class} (its virtual was not read)"));
+        assert_eq!(x.call(Some(o), args).unwrap().0, Value::Object(None), "{class} traces as this");
     }
-    // From another source the first target is just another actor: its primitive is given far bounds.
-    toy.bounds.borrow_mut().insert(own_primitive(&x, t), FAR);
-    let child = x.live("WillowGame.ToyScriptAIPawn", "ToyChild");
+    // T3 non-Actor / engine-native stand-in class not reaching Engine.Actor -> NotPorted.
+    let obj_cls = x.vm.find_class("Core.Object").unwrap();
+    let non_actor_cls = x.vm.space.classes.define("Test.NativeOnlyThing", Some(obj_cls), vec![]).unwrap();
+    x.vm.space.classes.mark_native(non_actor_cls).unwrap();
+    let non_actor = x.vm.space.alloc(non_actor_cls, "ToyNonActor", None, Origin::Runtime).unwrap();
     let args = x.link9([0.0; 3]);
-    assert_eq!(x.call(Some(child), args).unwrap().0, Value::Object(None), "a script-only child takes the rule");
+    x.refuses(
+        non_actor,
+        args,
+        not_ported(),
+        "Actor.Trace: the trace source of Test.NativeOnlyThing (class chain does not reach Engine.Actor)",
+    );
     // T4: no collision service.
     let (mut y, _) = fx(None);
     let t2 = y.target();
@@ -604,7 +696,7 @@ fn unresident_candidates_and_owners_refuse_without_a_load() {
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "a genuinely unloaded handle");
     x.place(holder);
     let args = x.link9([0.0; 3]);
-    x.refuses(t, args, not_read(), "Actor.Trace: the component Lazy is not loaded (a load is a write)");
+    x.refuses(t, args, not_ported(), "Actor.Trace: the component Lazy is not loaded (a load is a write)");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "still unloaded");
     let (mut x, _toy) = fx(Some(Toy::default()));
     let t = x.target();
@@ -613,7 +705,7 @@ fn unresident_candidates_and_owners_refuse_without_a_load() {
     let (_, part) = x.obstacle("Engine.Actor", "Haunted");
     x.set(part, "Owner", Value::Object(Some(ghost)));
     let args = x.link9([0.0; 3]);
-    x.refuses(t, args, not_read(), "Actor.Trace: the actor ToyGhost is not loaded (a load is a write)");
+    x.refuses(t, args, not_ported(), "Actor.Trace: the actor ToyGhost is not loaded (a load is a write)");
 }
 
 
@@ -693,7 +785,7 @@ fn bad_query_values_and_unsound_bounds_refuse() {
     for (at, v) in cases {
         let mut args = x.link9([0.0; 3]);
         args[at] = x.vector(v);
-        x.refuses(t, args, not_read(), BAD_QUERY);
+        x.refuses(t, args, not_ported(), BAD_QUERY);
     }
     assert!(toy.asked.borrow().is_empty(), "no sweep was asked");
     let (_, odd) = x.obstacle("Engine.Actor", "Odd");
@@ -704,7 +796,7 @@ fn bad_query_values_and_unsound_bounds_refuse() {
     ] {
         toy.bounds.borrow_mut().insert(odd, bounds);
         let args = x.link9([0.0; 3]);
-        x.refuses(t, args, not_read(), BAD_BOUNDS);
+        x.refuses(t, args, not_ported(), BAD_BOUNDS);
     }
 }
 
@@ -763,7 +855,7 @@ fn an_admissible_primitive_keeps_t5_and_t7() {
     toy.bounds.borrow_mut().insert(p, MEETS);
     let args = x.link9([0.0; 3]);
     let what = format!("Actor.Trace: {SOURCE_FILTERS} (the live actor primitive Crate's CrateMesh)");
-    x.refuses(t, args, not_read(), &what);
+    x.refuses(t, args, not_ported(), &what);
 }
 
 /// NATIVE_ACTOR_TRACE.md section 5, test 8: a primitive class declaring `CollideActors` as an int, or as a static
@@ -824,7 +916,7 @@ fn a_clear_flag_wins_over_meeting_bounds_but_not_for_terrain() {
         "Actor.Trace: {} (the live actor primitive Ground's GroundMesh)",
         crate::trace_filter::TERRAIN_HANDLING
     );
-    x.refuses(t, args, not_read(), &what);
+    x.refuses(t, args, not_ported(), &what);
     assert!(toy.bounds_asked.borrow().contains(&gp), "a terrain's primitive goes on to its bounds");
     assert!(!toy.bounds_asked.borrow().contains(&p), "the skipped primitive's bounds were still never asked");
 }
@@ -841,7 +933,7 @@ fn residency_comes_before_the_skip() {
     x.set(part, "CollideActors", Value::Bool(false));
     x.set(part, "Owner", Value::Object(Some(ghost)));
     let args = x.link9([0.0; 3]);
-    x.refuses(t, args, not_read(), "Actor.Trace: the actor ToyGhost is not loaded (a load is a write)");
+    x.refuses(t, args, not_ported(), "Actor.Trace: the actor ToyGhost is not loaded (a load is a write)");
 }
 
 /// Lane LIVE-COLLISION-STANDIN: a live actor's component whose class runs through an engine-native stand-in is not
@@ -877,7 +969,7 @@ fn a_live_stand_in_component_is_ruled_out_only_by_its_bounds() {
                  component Holder's NativePart)",
                 crate::trace_filter::STAND_IN_PART
             );
-            x.refuses(t, args, not_read(), &what);
+            x.refuses(t, args, not_ported(), &what);
         }
     }
 }
@@ -913,14 +1005,212 @@ fn with_no_primitive_class_the_trace_walk_still_refuses_a_stand_in_part() {
         let toy = Rc::new(Toy::default());
         toy.bounds.borrow_mut().insert(part, bounds);
         install_collision(&mut vm, toy).unwrap();
-        let q = Query { start: [0.0, 0.0, -100.0], end: [0.0, 0.0, -100.0], extent: [1.0; 3], flags: trace_flags(true, 0) };
+        let q = Query {
+            start: [0.0, 0.0, -100.0],
+            end: [0.0, 0.0, -100.0],
+            extent: [1.0; 3],
+            flags: trace_flags(true, 0),
+            has_hit_info: false,
+        };
         let got = answer(&vm, source, &q);
         if refused {
             let Err(VmError::NotYet(n)) = got else { panic!("{got:?}") };
-            assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD));
+            assert_eq!((n.missing, n.record), (Missing::NotPorted, RECORD_GAPS));
             assert!(n.what.contains(crate::trace_filter::STAND_IN_PART), "{}", n.what);
         } else {
             got.unwrap();
         }
     }
+}
+
+/// §3.2 (`AActor::GetAController`): `Controller` with resident `Pawn` traces as `Pawn` (ignoring its pawn's colliding
+/// primitive), with `Pawn == None` traces as `this`, and with an unloaded `Pawn` refuses with `NotPorted`.
+#[test]
+fn controller_traces_as_its_pawn_when_possessed() {
+    let (mut x, toy) = fx(Some(Toy::default()));
+    let toy = toy.unwrap();
+    let pawn = x.target();
+    collide_source(&mut x, pawn);
+    let pawn_prim = own_primitive(&x, pawn);
+    toy.bounds.borrow_mut().insert(pawn_prim, MEETS);
+
+    let ctrl = x.live("Engine.Controller", "ToyController");
+    x.place(ctrl);
+    // Unpossessed controller traces as `this`, so `pawn`'s meeting primitive is NOT skipped.
+    let args = x.link9([0.0; 3]);
+    let what = format!("Actor.Trace: {SOURCE_FILTERS} (the live actor primitive ToyTarget's ToyTargetCylinder)");
+    x.refuses(ctrl, args, not_ported(), &what);
+
+    // Possessed controller substitutes `Pawn` as SourceActor, skipping `pawn`'s meeting primitive cleanly!
+    x.set(ctrl, "Pawn", Value::Object(Some(pawn)));
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(ctrl), args).unwrap().0, Value::Object(None));
+
+    // Unloaded Pawn on Controller refuses with NotPorted write-free.
+    let pawn_cls = x.vm.find_class("Engine.Pawn").unwrap();
+    let cold_pawn = x.vm.space.alloc_stand_in(pawn_cls, "ColdPawn", Origin::Resource { package: 0, index: -1 }).unwrap();
+    x.set(ctrl, "Pawn", Value::Object(Some(cold_pawn)));
+    let args = x.link9([0.0; 3]);
+    x.refuses(ctrl, args, not_ported(), "Actor.Trace: the actor ColdPawn is not loaded (a load is a write)");
+}
+
+/// §3.1 (`HitInfo`): on a miss with `EngineObject` installed, populates all 6 `TraceHitInfo` fields (`Item = -1`,
+/// `LevelIndex = -1`, `PhysMaterial = GEngine.DefaultPhysMaterial`, `Material = None`, `BoneName = None`,
+/// `HitComponent = None`); on a BSP hit, refuses with `NotPorted` write-free.
+#[test]
+fn hit_info_miss_populates_default_phys_material_and_bsp_hit_refuses() {
+    let (mut x, toy) = fx(Some(Toy::default()));
+    let toy = toy.unwrap();
+    let t = x.target();
+    let engine = x.live("Engine.Engine", "ToyEngine");
+    let phys_mat = x.live("Core.Object", "ToyDefaultPhysMat");
+    x.set(engine, "DefaultPhysMaterial", Value::Object(Some(phys_mat)));
+    x.vm.add_service(EngineObject(engine)).unwrap();
+
+    let mut args = x.link9([0.0; 3]);
+    args.push(x.hit_info());
+    let f = x.vm.find_function(PATH).unwrap();
+    let r = x.vm.call(f, Some(t), args).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    let info = r.outs[6].as_struct().unwrap();
+    let layout = x.vm.space.classes.struct_layout(info.ty).unwrap();
+    let field = |name: &str| {
+        let (idx, _) = layout.field(x.vm.space.names.find(name).unwrap()).unwrap();
+        info.fields[idx as usize].clone()
+    };
+    let none_name = x.vm.space.names.find("None").unwrap();
+    assert_eq!(field("Material"), Value::Object(None));
+    assert_eq!(field("PhysMaterial"), Value::Object(Some(phys_mat)));
+    assert_eq!(field("Item"), Value::Int(-1));
+    assert_eq!(field("LevelIndex"), Value::Int(-1));
+    assert_eq!(field("BoneName"), Value::Name(none_name));
+    assert_eq!(field("HitComponent"), Value::Object(None));
+
+    // On a BSP hit with HitInfo supplied, refuses with NotPorted write-free.
+    toy.level.set(Some(Sweep::Hit { location: [0.0, 0.0, -100.0], normal: [0.0, 0.0, 1.0], fraction: 0.5 }));
+    let mut args = x.link9([0.0; 3]);
+    args.push(x.hit_info());
+    x.refuses(t, args, not_ported(), "Actor.Trace: a HitInfo argument on a BSP hit (surface material resolution) (not ported)");
+}
+
+/// §3.4 (`T7` filters): bidirectional `Owner` chain exclusion, `Volume.bPawnsOnly`, `Volume.bBlockProjectiles`,
+/// `Pawn.bIgnoreAllTraces`, `ExtraTraceFlags` bit `4` (`EXTRA_NO_MOVERS`), primitive `BulletListener` /
+/// `BlockNonZeroExtent`, and `Terrain` bit `8192`.
+#[test]
+fn source_aware_filters_prove_misses_and_terrain_respects_bit_8192() {
+    let (mut x, toy) = fx(Some(Toy::default()));
+    let toy = toy.unwrap();
+    let pawn_src = x.target();
+
+    // 1. Bidirectional Owner-chain exclusion: source owned by obstacle AND obstacle owned by source.
+    let (parent_obs, parent_prim) = x.obstacle("Engine.Actor", "OwnerParent");
+    toy.bounds.borrow_mut().insert(parent_prim, MEETS);
+    x.set(pawn_src, "Owner", Value::Object(Some(parent_obs)));
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(pawn_src), args).unwrap().0, Value::Object(None), "source's Owner chain excludes parent");
+    x.set(pawn_src, "Owner", Value::Object(None));
+    x.set(parent_obs, "Owner", Value::Object(Some(pawn_src)));
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(pawn_src), args).unwrap().0, Value::Object(None), "obstacle's Owner chain excludes child");
+    x.set(parent_obs, "bCollideActors", Value::Bool(false));
+
+    // 2. Volume.bPawnsOnly: skipped for non-Pawn source, refuses NotPorted for Pawn source.
+    let (vol, vol_prim) = x.obstacle("Engine.Volume", "PawnOnlyVol");
+    x.set(vol, "bPawnsOnly", Value::Bool(true));
+    toy.bounds.borrow_mut().insert(vol_prim, MEETS);
+    let plain_actor = x.live("Engine.Actor", "PlainActor");
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(plain_actor), args).unwrap().0, Value::Object(None), "non-Pawn skips bPawnsOnly volume");
+    let args = x.link9([0.0; 3]);
+    let what = format!("Actor.Trace: {SOURCE_FILTERS} (the live actor primitive PawnOnlyVol's PawnOnlyVolMesh)");
+    x.refuses(pawn_src, args, not_ported(), &what);
+    x.set(vol, "bCollideActors", Value::Bool(false));
+
+    // 3. Volume.bBlockProjectiles == false: skipped for Projectile source.
+    let (pvol, pvol_prim) = x.obstacle("Engine.Volume", "NoProjVol");
+    x.set(pvol, "bBlockProjectiles", Value::Bool(false));
+    toy.bounds.borrow_mut().insert(pvol_prim, MEETS);
+    let proj = x.live("Engine.Projectile", "ToyProj");
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(proj), args).unwrap().0, Value::Object(None), "Projectile skips bBlockProjectiles=false volume");
+    x.set(pvol, "bCollideActors", Value::Bool(false));
+
+    // 4. Pawn.bIgnoreAllTraces == true: skipped.
+    let (ign_pawn, ign_prim) = x.obstacle("Engine.Pawn", "IgnoredPawn");
+    x.set(ign_pawn, "bIgnoreAllTraces", Value::Bool(true));
+    toy.bounds.borrow_mut().insert(ign_prim, MEETS);
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(pawn_src), args).unwrap().0, Value::Object(None), "bIgnoreAllTraces Pawn skipped");
+    x.set(ign_pawn, "bCollideActors", Value::Bool(false));
+
+    // 5. ExtraTraceFlags bit 4 (EXTRA_NO_MOVERS) skips InterpActor.
+    let (mover, mover_prim) = x.obstacle("Engine.InterpActor", "ToyMover");
+    toy.bounds.borrow_mut().insert(mover_prim, MEETS);
+    let mut args: Vec<Option<Value>> = x.link9([0.0; 3]).into_iter().map(Some).collect();
+    args.extend([None, Some(Value::Int(EXTRA_NO_MOVERS as i32))]);
+    assert_eq!(x.direct(pawn_src, args).unwrap(), Value::Object(None), "bit 4 clears MOVERS and skips InterpActor");
+    x.set(mover, "bCollideActors", Value::Bool(false));
+
+    // 6. Primitive BulletListener and BlockNonZeroExtent filters.
+    let (fa, fp) = x.obstacle_of("Engine.Actor", "Engine.ToyFilterPrimitive", "Filtered");
+    x.set(fp, "CollideActors", Value::Bool(true));
+    x.set(fp, "BulletListener", Value::Bool(true));
+    x.set(fp, "BlockNonZeroExtent", Value::Bool(true));
+    toy.bounds.borrow_mut().insert(fp, MEETS);
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(pawn_src), args).unwrap().0, Value::Object(None), "BulletListener primitive skipped");
+    x.set(fp, "BulletListener", Value::Bool(false));
+    x.set(fp, "BlockNonZeroExtent", Value::Bool(false));
+    let args = x.link9([0.0; 3]);
+    assert_eq!(x.call(Some(pawn_src), args).unwrap().0, Value::Object(None), "BlockNonZeroExtent=false skipped");
+    x.set(fa, "bCollideActors", Value::Bool(false));
+
+    // 7. Terrain with TERRAIN bit (8192) cleared in flags skips cleanly.
+    let (ground_clear, gp) = x.obstacle("Engine.Terrain", "GroundClear");
+    toy.bounds.borrow_mut().insert(gp, MEETS);
+    let q_no_terrain = Query {
+        start: [0.0; 3],
+        end: [0.0, 0.0, -200.0],
+        extent: [1.0; 3],
+        flags: trace_flags(true, 0) & !TERRAIN,
+        has_hit_info: false,
+    };
+    assert!(matches!(answer(&x.vm, pawn_src, &q_no_terrain).unwrap(), TraceAnswer::Miss));
+    x.set(ground_clear, "bDeleteMe", Value::Bool(true));
+
+    // 8. Unloaded Owner-chain link refuses with NotPorted write-free.
+    let actor_cls = x.vm.find_class("Engine.Actor").unwrap();
+    let cold_owner = x.vm.space.alloc_stand_in(actor_cls, "ColdOwner", Origin::Resource { package: 0, index: -1 }).unwrap();
+    let (chained, chained_prim) = x.obstacle("Engine.Actor", "ChainedObs");
+    x.set(chained, "Owner", Value::Object(Some(cold_owner)));
+    toy.bounds.borrow_mut().insert(chained_prim, MEETS);
+    let args = x.link9([0.0; 3]);
+    x.refuses(pawn_src, args, not_ported(), "Actor.Trace: the actor ColdOwner is not loaded (a load is a write)");
+}
+
+/// §3.3: BSP hit when `Actors` has no `WorldInfo` refuses with `NotPorted(LEVEL_HIT)` write-free.
+#[test]
+fn bsp_hit_without_world_info_refuses_not_ported() {
+    let dir = std::env::temp_dir().join(format!("ow-world-trace-nowi-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (c, e, w, d) = (core(), engine(), willow(), definitions());
+    let files: [(&str, &[u8]); 4] =
+        [("Core.upk", &c), ("Engine.upk", &e), ("WillowGame.upk", &w), ("GD_ToyTrace.upk", &d)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for class in ["Core.Object", "Engine.Actor", "Engine.Pawn", "WillowGame.WillowPawn", "WillowGame.WillowAIPawn"] {
+        vm.find_class(class).unwrap();
+    }
+    let f = vm.find_function(PATH).unwrap();
+    vm.register_native_for(f, Rc::new(trace)).unwrap();
+    let actor = vm.find_class("Engine.Actor").unwrap();
+    vm.add_service(Actors::new(actor)).unwrap();
+    let t_cls = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let t = vm.space.alloc(t_cls, "NoWiTarget", None, Origin::Runtime).unwrap();
+    let toy = Rc::new(Toy::default());
+    toy.level.set(Some(Sweep::Hit { location: [0.0, 0.0, -100.0], normal: [0.0, 0.0, 1.0], fraction: 0.5 }));
+    install_collision(&mut vm, toy).unwrap();
+    let mut x = Fx { vm, dir };
+    let args = x.link9([0.0; 3]);
+    x.refuses(t, args, not_ported(), LEVEL_HIT);
 }
