@@ -809,6 +809,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
                 // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): no-geometry teleport stand-in is limited
                 // to the mapless combat world (`NoLevel` holds no collision geometry; UNVERIFIED).
                 ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
+                // Hub ruling L14-R5: mapless `NoLevel` world-geometry `Actor.Trace` (`bTraceActors=false`) returns a
+                // logged miss because `NoLevel` holds no level geometry or component bounds (Off only; UNVERIFIED).
+                ow_world::world::actor_trace::enable_no_level_world_geometry_trace_miss(&mut world.vm)?;
                 let bridge = combat::MissionBridge::new(&mut world)?;
                 (world, bridge)
             }
@@ -845,6 +848,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
                 flags.system_detail_mode
             ));
         }
+        // Hub ruling on NATIVE_ACTOR_SETBASE.md §4.2: headless audio stand-in for `Actor.PlayAkEvent` in Off
+        // (logs `AUDIO_INPUT`; UNVERIFIED).
+        ow_inventory::link6::enable_audio_stand_in(&mut world.vm)?;
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
         // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,
@@ -917,7 +923,21 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         let mut r = Ran::default();
         let rows_before: Vec<String> = run.row_ids().map(str::to_string).collect();
         let log_before = run.world().vm.log.len();
+        if LINKS[i].name == "bleed_out_respawn" {
+            // Link 14-only setup (PR #887 Sol r2 finding 4): preload `WillowGame.ICoordinatedEffectTargetProxy`
+            // (logged UNVERIFIED harness input) so Link 14's load-free `PushEffect`/`PopEffect` proxy check has a
+            // proven negative on `WillowPlayerPawn` without allowing a load error to block L1-L13.
+            let (line, outcome) =
+                preload_class(&mut run.world().vm, ow_combat::l14_respawn_tail::COORDINATOR_TARGET_PROXY_INTERFACE);
+            run.world().vm.log.push(line);
+            if let Err(e) = outcome {
+                r.stop = Some(typed_stop("setup", &e));
+            }
+        }
         for step in LINKS[i].steps {
+            if r.stop.is_some() {
+                break;
+            }
             let step = match bind(step, &bound) {
                 Ok(s) => s,
                 Err(text) => {
