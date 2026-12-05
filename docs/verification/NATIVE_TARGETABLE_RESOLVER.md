@@ -3,7 +3,11 @@
 AI-assisted (Claude Code, Opus 5.5). Lane ANALYST-TARGETABLE-RESOLVER (decision 2026-11-26-41), the analyst half of
 the clean room: **another lane implements this note.** Raw output stays under ignored `local/analysis/targetable/`.
 This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or listing structure. **Every rule
-here is UNVERIFIED in the running game.**
+here is UNVERIFIED in the running game.** **Read since (2026-12-05):** the remaining open `IsChampion` classes
+(including `WillowVehicle`, `WillowProjectile`, and `WillowInteractiveObject`), all 9 `BaseBalanceDefinition`
+`DoesSpawnChampion` bodies (including `VehicleBalanceDefinition.Champion`), the resolver's read-only write slots, and
+`NotPorted` boundary reclassifications are recorded in [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md)
+(decision `2026-12-05-61`).
 
 **Why.** NATIVE_MAYA9_AND_AFTER.md predicts that once link 1 passes, links 3, 4, 13 and 14 reach their own spawn steps
 and stop at `TargetableAttributeValueResolver`'s Off get, which no record had read (NATIVE_ATTRIBUTES.md, "Not read
