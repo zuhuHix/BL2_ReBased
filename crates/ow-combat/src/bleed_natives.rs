@@ -827,7 +827,6 @@ fn term_ragdoll(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // §5.10 Actor.SetLocation / WillowPlayerController.NoFailSetPawnLocation
 // ---------------------------------------------------------------------------------------------------------------
 
-const MAX_ATTACHED_MOVE_DEPTH: usize = 64;
 const PHYS_INTERPOLATING: u8 = 7;
 
 fn vector_xyz(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<[f32; 3], VmError> {
@@ -937,222 +936,250 @@ struct FarMovePlan {
     used_headless_teleport: bool,
 }
 
+enum FarMoveFrame {
+    Enter {
+        actor: ObjRef,
+        dest_override: Option<Value>,
+        delta: [f32; 3],
+        is_attached: bool,
+    },
+    Exit {
+        actor: ObjRef,
+        p_loc: PropId,
+        dest_val: Value,
+        dest_xyz: [f32; 3],
+        eligible_rel: Option<(ObjRef, PropId, StructId)>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-fn plan_far_move_node(
+fn plan_far_move(
     vm: &Vm,
-    actor: ObjRef,
-    dest_override: Option<Value>,
-    delta: [f32; 3],
+    target: ObjRef,
+    new_loc: Value,
     no_check: bool,
-    is_attached: bool,
-    depth: usize,
     can_headless_teleport: bool,
     has_geometry: bool,
     world_begun: bool,
     what: &str,
     plan: &mut FarMovePlan,
 ) -> Result<bool, VmError> {
-    if depth > MAX_ATTACHED_MOVE_DEPTH {
-        return Err(bad(
-            what,
-            format!("Attached hierarchy exceeds max depth {MAX_ATTACHED_MOVE_DEPTH}"),
-        ));
-    }
-    resident(vm, actor)?;
-    if !plan.visited.insert(actor) {
-        return Err(bad(what, "Attached hierarchy contains a cycle or duplicate actor"));
-    }
+    let mut stack = vec![FarMoveFrame::Enter {
+        actor: target,
+        dest_override: Some(new_loc),
+        delta: [0.0; 3],
+        is_attached: false,
+    }];
+    let mut root_moved = false;
 
-    // Full `#831` §3.2 preflight (write-free, load-free, before any refusal or write).
-    let (_, b_static) = read_bool(vm, actor, "bStatic", what)?;
-    let (_, b_movable) = read_bool(vm, actor, "bMovable", what)?;
-    let (_, b_collide_world) = read_bool(vm, actor, "bCollideWorld", what)?;
-    let (_, b_collide_placing) = read_bool(vm, actor, "bCollideWhenPlacing", what)?;
-    let (_, _b_collide_complex) = read_bool(vm, actor, "bCollideComplex", what)?;
-    let (_, b_collide_actors) = read_bool(vm, actor, "bCollideActors", what)?;
-    let (_, b_no_encroach) = read_bool(vm, actor, "bNoEncroachCheck", what)?;
-    let (_, b_collide_as_encroacher) = read_bool(vm, actor, "bCollideAsEncroacher", what)?;
-    let (p_teleported, _) = read_bool(vm, actor, "bJustTeleported", what)?;
-    let (_, phys_decl, phys_byte) = read_byte(vm, actor, "Physics", what)?;
-    // Validate Physics enum range and compute the `#831` §3.1 encroacher predicate
-    // (`bCollideActors && (PHYS_RigidBody || PHYS_Interpolating || bCollideAsEncroacher)`).
-    let _encroacher = is_encroacher(vm, b_collide_actors, b_collide_as_encroacher, &phys_decl, phys_byte, what)?;
-    let (p_loc, loc_sid, old_loc) = read_struct(vm, actor, "Location", what)?;
-    let (_, base) = read_obj(vm, actor, "Base", what)?;
-    let (_, attached) = read_obj_array(vm, actor, "Attached", what)?;
-    let (_, touching) = read_obj_array(vm, actor, "Touching", what)?;
+    while let Some(frame) = stack.pop() {
+        match frame {
+            FarMoveFrame::Enter { actor, dest_override, delta, is_attached } => {
+                resident(vm, actor)?;
+                if !plan.visited.insert(actor) {
+                    return Err(bad(what, "Attached hierarchy contains a cycle or duplicate actor"));
+                }
 
-    let old_xyz = vector_xyz(vm, &old_loc, loc_sid, what)?;
+                // Full `#831` §3.2 preflight (write-free, load-free, before any refusal or write).
+                let (_, b_static) = read_bool(vm, actor, "bStatic", what)?;
+                let (_, b_movable) = read_bool(vm, actor, "bMovable", what)?;
+                // Attached children exit immediately when static/immovable after play began, before
+                // reading `Location` or other movement fields (preserving top-level `!is_attached`
+                // preflight order unchanged).
+                if is_attached && (b_static || !b_movable) && world_begun {
+                    continue;
+                }
 
-    let (dest_val, dest_xyz, move_delta) = match dest_override {
-        Some(v) => {
-            let d_xyz = vector_xyz(vm, &v, loc_sid, what)?;
-            if (b_static || !b_movable) && world_begun {
-                return Ok(false);
-            }
-            let d = [d_xyz[0] - old_xyz[0], d_xyz[1] - old_xyz[1], d_xyz[2] - old_xyz[2]];
-            if !d.iter().all(|f| f.is_finite()) {
-                return Err(bad(what, "move delta is not finite"));
-            }
-            (v, d_xyz, d)
-        }
-        None => {
-            if (b_static || !b_movable) && world_begun {
-                return Ok(false);
-            }
-            let d_xyz = [old_xyz[0] + delta[0], old_xyz[1] + delta[1], old_xyz[2] + delta[2]];
-            let v = build_vector(vm, loc_sid, d_xyz, what)?;
-            (v, d_xyz, delta)
-        }
-    };
+                let (_, b_collide_world) = read_bool(vm, actor, "bCollideWorld", what)?;
+                let (_, b_collide_placing) = read_bool(vm, actor, "bCollideWhenPlacing", what)?;
+                let (_, _b_collide_complex) = read_bool(vm, actor, "bCollideComplex", what)?;
+                let (_, b_collide_actors) = read_bool(vm, actor, "bCollideActors", what)?;
+                let (_, b_no_encroach) = read_bool(vm, actor, "bNoEncroachCheck", what)?;
+                let (_, b_collide_as_encroacher) = read_bool(vm, actor, "bCollideAsEncroacher", what)?;
+                let (p_teleported, _) = read_bool(vm, actor, "bJustTeleported", what)?;
+                let (_, phys_decl, phys_byte) = read_byte(vm, actor, "Physics", what)?;
+                // Validate Physics enum range and compute the `#831` §3.1 encroacher predicate
+                // (`bCollideActors && (PHYS_RigidBody || PHYS_Interpolating || bCollideAsEncroacher)`).
+                let _encroacher =
+                    is_encroacher(vm, b_collide_actors, b_collide_as_encroacher, &phys_decl, phys_byte, what)?;
+                let (p_loc, loc_sid, old_loc) = read_struct(vm, actor, "Location", what)?;
+                let (_, base) = read_obj(vm, actor, "Base", what)?;
+                let (_, attached) = read_obj_array(vm, actor, "Attached", what)?;
+                let (_, touching) = read_obj_array(vm, actor, "Touching", what)?;
 
-    let refusal_record = if no_check { RECORD } else { RECORD_SET_LOCATION };
-    if !is_attached && base.is_some() {
-        return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), refusal_record).into());
-    }
-    if !touching.is_empty() {
-        return Err(NotYet::not_read(SET_LOCATION_UNTOUCH_NOT_READ, RECORD_SET_LOCATION).into());
-    }
+                let old_xyz = vector_xyz(vm, &old_loc, loc_sid, what)?;
 
-    if !no_check {
-        // `Actor.SetLocation` (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.2):
-        // Partition worlds strictly by whether level geometry is held (`!has_geometry` covers BOTH
-        // `collision_model == None` and `Some(NoLevel)` where `holds_no_geometry() == true`).
-        if !has_geometry {
-            if can_headless_teleport {
-                plan.used_headless_teleport = true;
-            } else {
-                return Err(NotYet::not_read(
-                    if b_collide_actors {
-                        SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+                let (dest_val, dest_xyz, move_delta) = match dest_override {
+                    Some(v) => {
+                        let d_xyz = vector_xyz(vm, &v, loc_sid, what)?;
+                        if (b_static || !b_movable) && world_begun {
+                            return Ok(false);
+                        }
+                        let d = [d_xyz[0] - old_xyz[0], d_xyz[1] - old_xyz[1], d_xyz[2] - old_xyz[2]];
+                        if !d.iter().all(|f| f.is_finite()) {
+                            return Err(bad(what, "move delta is not finite"));
+                        }
+                        (v, d_xyz, d)
+                    }
+                    None => {
+                        let d_xyz = [old_xyz[0] + delta[0], old_xyz[1] + delta[1], old_xyz[2] + delta[2]];
+                        let v = build_vector(vm, loc_sid, d_xyz, what)?;
+                        let child_delta = [d_xyz[0] - old_xyz[0], d_xyz[1] - old_xyz[1], d_xyz[2] - old_xyz[2]];
+                        if !child_delta.iter().all(|f| f.is_finite()) {
+                            return Err(bad(what, "move delta is not finite"));
+                        }
+                        (v, d_xyz, child_delta)
+                    }
+                };
+
+                let refusal_record = if no_check { RECORD } else { RECORD_SET_LOCATION };
+                if !is_attached && base.is_some() {
+                    return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), refusal_record).into());
+                }
+                if !touching.is_empty() {
+                    return Err(NotYet::not_read(SET_LOCATION_UNTOUCH_NOT_READ, RECORD_SET_LOCATION).into());
+                }
+
+                if !no_check {
+                    // `Actor.SetLocation` (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.2):
+                    // Partition worlds strictly by whether level geometry is held (`!has_geometry` covers BOTH
+                    // `collision_model == None` and `Some(NoLevel)` where `holds_no_geometry() == true`).
+                    if !has_geometry {
+                        if can_headless_teleport {
+                            plan.used_headless_teleport = true;
+                        } else {
+                            return Err(NotYet::not_read(
+                                if b_collide_actors {
+                                    SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+                                } else {
+                                    SET_LOCATION_ZONE_NOT_READ
+                                },
+                                RECORD_SET_LOCATION,
+                            )
+                            .into());
+                        }
                     } else {
-                        SET_LOCATION_ZONE_NOT_READ
-                    },
-                    RECORD_SET_LOCATION,
-                )
-                .into());
-            }
-        } else {
-            // Level geometry is held (`holds_no_geometry() == false`): headless teleport NEVER applies.
-            let is_client = match resolve_world_info(vm, actor, what)? {
-                Some(wi) => {
-                    resident(vm, wi)?;
-                    if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
-                        net_mode_matches(vm, wi, "NM_Client", what)?
+                        // Level geometry is held (`holds_no_geometry() == false`): headless teleport NEVER applies.
+                        let is_client = match resolve_world_info(vm, actor, what)? {
+                            Some(wi) => {
+                                resident(vm, wi)?;
+                                if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
+                                    net_mode_matches(vm, wi, "NM_Client", what)?
+                                } else {
+                                    false
+                                }
+                            }
+                            None => false,
+                        };
+                        let world_placement = b_collide_world || (b_collide_placing && !is_client);
+                        let candidate_loc = if world_placement {
+                            match ow_world::placement::spot_search(vm, actor, &dest_val)? {
+                                None => return Ok(false),
+                                Some(adjusted) => adjusted,
+                            }
+                        } else {
+                            dest_val
+                        };
+                        if b_collide_actors && !b_no_encroach {
+                            let (_, _, cur_rot) = read_struct(vm, actor, "Rotation", what)?;
+                            ow_world::placement::encroachment::check(vm, actor, &candidate_loc, &cur_rot)?;
+                        }
+                        // Write-free refusal boundary before `FindTouchingActors` / `SetZone` (even if `FindSpot`
+                        // succeeded at an adjusted destination `L`, `Location` and `bJustTeleported` stay unchanged).
+                        return Err(NotYet::not_read(
+                            if b_collide_actors {
+                                SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+                            } else {
+                                SET_LOCATION_ZONE_NOT_READ
+                            },
+                            RECORD_SET_LOCATION,
+                        )
+                        .into());
+                    }
+                } else if b_collide_actors {
+                    // `NoFailSetPawnLocation` (`#827` §5.10): skips spot search & encroachment; touch update requires
+                    // `HeadlessNoGeometryTeleport` on a no-geometry world.
+                    if can_headless_teleport {
+                        plan.used_headless_teleport = true;
                     } else {
-                        false
+                        return Err(NotYet::not_read(
+                            "WillowPlayerController.NoFailSetPawnLocation: collision touch update",
+                            RECORD,
+                        )
+                        .into());
                     }
                 }
-                None => false,
-            };
-            let world_placement = b_collide_world || (b_collide_placing && !is_client);
-            let candidate_loc = if world_placement {
-                match ow_world::placement::spot_search(vm, actor, &dest_val)? {
-                    None => return Ok(false),
-                    Some(adjusted) => adjusted,
-                }
-            } else {
-                dest_val
-            };
-            if b_collide_actors && !b_no_encroach {
-                let (_, _, cur_rot) = read_struct(vm, actor, "Rotation", what)?;
-                ow_world::placement::encroachment::check(vm, actor, &candidate_loc, &cur_rot)?;
-            }
-            // Write-free refusal boundary before `FindTouchingActors` / `SetZone` (even if `FindSpot`
-            // succeeded at an adjusted destination `L`, `Location` and `bJustTeleported` stay unchanged).
-            return Err(NotYet::not_read(
-                if b_collide_actors {
-                    SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+
+                // Validate eligible attached-move fields before scheduling writes (`Base != None && !bHardAttach &&
+                // Physics != PHYS_Interpolating && BaseSkelComponent == None`).
+                let eligible_rel = if is_attached && let Some(base_ref) = base {
+                    let (_, b_hard_attach) = read_bool(vm, actor, "bHardAttach", what)?;
+                    let (_, base_skel) = read_obj(vm, actor, "BaseSkelComponent", what)?;
+                    let phys_interp = physics_is_interpolating(vm, &phys_decl, phys_byte, what)?;
+                    if !b_hard_attach && !phys_interp && base_skel.is_none() {
+                        let (p_rel, rel_sid, _) = read_struct(vm, actor, "RelativeLocation", what)?;
+                        Some((base_ref, p_rel, rel_sid))
+                    } else {
+                        None
+                    }
                 } else {
-                    SET_LOCATION_ZONE_NOT_READ
-                },
-                RECORD_SET_LOCATION,
-            )
-            .into());
-        }
-    } else if b_collide_actors {
-        // `NoFailSetPawnLocation` (`#827` §5.10): skips spot search & encroachment; touch update requires
-        // `HeadlessNoGeometryTeleport` on a no-geometry world.
-        if can_headless_teleport {
-            plan.used_headless_teleport = true;
-        } else {
-            return Err(NotYet::not_read(
-                "WillowPlayerController.NoFailSetPawnLocation: collision touch update",
-                RECORD,
-            )
-            .into());
+                    None
+                };
+
+                check_write(vm, actor, p_teleported, &Value::Bool(true), what)?;
+                check_write(vm, actor, p_loc, &dest_val, what)?;
+
+                // Commit order (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1):
+                // 1. Mark `bJustTeleported = true`.
+                plan.writes.push((actor, p_teleported, Value::Bool(true)));
+                if !is_attached {
+                    root_moved = true;
+                }
+
+                // 2. Schedule post-order `Exit` (writes this actor's `Location` and eligible `RelativeLocation`)
+                //    after all non-`None` `Attached` children finish moving in forward array order.
+                stack.push(FarMoveFrame::Exit { actor, p_loc, dest_val, dest_xyz, eligible_rel });
+                for child in attached.into_iter().flatten().rev() {
+                    stack.push(FarMoveFrame::Enter {
+                        actor: child,
+                        dest_override: None,
+                        delta: move_delta,
+                        is_attached: true,
+                    });
+                }
+            }
+            FarMoveFrame::Exit { actor, p_loc, dest_val, dest_xyz, eligible_rel } => {
+                // 3. Write this actor's `Location` and record it in `committed_locs`.
+                plan.writes.push((actor, p_loc, dest_val));
+                plan.committed_locs.insert(actor, dest_xyz);
+
+                // 4. For an eligible attached move (`Base != None && !bHardAttach && Physics != PHYS_Interpolating &&
+                //    BaseSkelComponent == None`), recompute `RelativeLocation := Location - Base.Location` after
+                //    writing this child's `Location`. Because attached children exit before their parent writes its own
+                //    `Location`, a child based on its parent observes the parent's pre-move `Location`, while a sibling
+                //    based on an earlier moved sibling observes that sibling's updated `Location` in `committed_locs`.
+                if let Some((base_ref, p_rel, rel_sid)) = eligible_rel {
+                    resident(vm, base_ref)?;
+                    let base_xyz = if let Some(&committed) = plan.committed_locs.get(&base_ref) {
+                        committed
+                    } else {
+                        let (_, base_loc_sid, base_loc_val) = read_struct(vm, base_ref, "Location", what)?;
+                        vector_xyz(vm, &base_loc_val, base_loc_sid, what)?
+                    };
+                    let rel_xyz = [
+                        dest_xyz[0] - base_xyz[0],
+                        dest_xyz[1] - base_xyz[1],
+                        dest_xyz[2] - base_xyz[2],
+                    ];
+                    let rel_val = build_vector(vm, rel_sid, rel_xyz, what)?;
+                    check_write(vm, actor, p_rel, &rel_val, what)?;
+                    plan.writes.push((actor, p_rel, rel_val));
+                }
+            }
         }
     }
 
-    // Validate eligible attached-move fields before scheduling writes (`Base != None && !bHardAttach &&
-    // Physics != PHYS_Interpolating && BaseSkelComponent == None`).
-    let eligible_rel = if is_attached && let Some(base_ref) = base {
-        let (_, b_hard_attach) = read_bool(vm, actor, "bHardAttach", what)?;
-        let (_, base_skel) = read_obj(vm, actor, "BaseSkelComponent", what)?;
-        let phys_interp = physics_is_interpolating(vm, &phys_decl, phys_byte, what)?;
-        if !b_hard_attach && !phys_interp && base_skel.is_none() {
-            let (p_rel, rel_sid, _) = read_struct(vm, actor, "RelativeLocation", what)?;
-            Some((base_ref, p_rel, rel_sid))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    check_write(vm, actor, p_teleported, &Value::Bool(true), what)?;
-    check_write(vm, actor, p_loc, &dest_val, what)?;
-
-    // Commit order (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1):
-    // 1. Mark `bJustTeleported = true`.
-    plan.writes.push((actor, p_teleported, Value::Bool(true)));
-
-    // 2. Recursively move every non-`None` entry of `Attached` BEFORE writing this actor's own `Location`.
-    for child in attached.into_iter().flatten() {
-        plan_far_move_node(
-            vm,
-            child,
-            None,
-            move_delta,
-            no_check,
-            true,
-            depth + 1,
-            can_headless_teleport,
-            has_geometry,
-            world_begun,
-            what,
-            plan,
-        )?;
-    }
-
-    // 3. Write this actor's `Location` and record it in `committed_locs`.
-    plan.writes.push((actor, p_loc, dest_val));
-    plan.committed_locs.insert(actor, dest_xyz);
-
-    // 4. For an eligible attached move (`Base != None && !bHardAttach && Physics != PHYS_Interpolating &&
-    //    BaseSkelComponent == None`), recompute `RelativeLocation := Location - Base.Location` after writing this
-    //    child's `Location`. Because recursive child moves run before the parent writes its own `Location`, a child
-    //    based on its parent observes the parent's pre-move `Location`, while a sibling based on an earlier moved
-    //    sibling observes that sibling's updated `Location` in `committed_locs`.
-    if let Some((base_ref, p_rel, rel_sid)) = eligible_rel {
-        resident(vm, base_ref)?;
-        let base_xyz = if let Some(&committed) = plan.committed_locs.get(&base_ref) {
-            committed
-        } else {
-            let (_, base_loc_sid, base_loc_val) = read_struct(vm, base_ref, "Location", what)?;
-            vector_xyz(vm, &base_loc_val, base_loc_sid, what)?
-        };
-        let rel_xyz = [
-            dest_xyz[0] - base_xyz[0],
-            dest_xyz[1] - base_xyz[1],
-            dest_xyz[2] - base_xyz[2],
-        ];
-        let rel_val = build_vector(vm, rel_sid, rel_xyz, what)?;
-        check_write(vm, actor, p_rel, &rel_val, what)?;
-        plan.writes.push((actor, p_rel, rel_val));
-    }
-
-    Ok(true)
+    Ok(root_moved)
 }
 
 fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &str) -> Result<bool, VmError> {
@@ -1163,14 +1190,11 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
     let world_begun = world_begun_play(vm)?;
     let mut plan = FarMovePlan::default();
 
-    let moved = plan_far_move_node(
+    let moved = plan_far_move(
         vm,
         target,
-        Some(new_loc),
-        [0.0; 3],
+        new_loc,
         no_check,
-        false,
-        0,
         can_headless_teleport,
         has_geometry,
         world_begun,

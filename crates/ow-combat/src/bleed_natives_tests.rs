@@ -2169,8 +2169,8 @@ fn set_location_static_or_immovable_attached_child_skips_subtree_while_parent_mo
 
 /// Decision `2026-12-05-122` (cases e & f): every attached-subtree preflight failure (descendant `Touching`, non-resident
 /// child, non-resident `Base` on an eligible child, cycle, duplicate/diamond entry, colliding child without headless
-/// teleport, colliding child with held geometry, non-finite child coordinate, depth > 64) leaves the parent AND earlier
-/// movable siblings completely untouched (`counters`, `vm.log`, `Location`, `bJustTeleported`, `RelativeLocation`), and
+/// teleport, colliding child with held geometry, non-finite child coordinate) leaves the parent AND earlier movable
+/// siblings completely untouched (`counters`, `vm.log`, `Location`, `bJustTeleported`, `RelativeLocation`), and
 /// `ParityMode::Reference` remains unbound.
 #[test]
 fn set_location_attached_preflight_failures_are_write_free() {
@@ -2370,31 +2370,168 @@ fn set_location_attached_preflight_failures_are_write_free() {
         assert_unchanged(&mut x, parent, good_sib, before, log_before);
     }
 
-    // 8. Depth > 64 chain refuses write-free with `VmError::Script`.
-    {
-        let (mut x, wpc, parent, good_sib, mut tail) = setup(true, false);
-        for i in 0..65 {
-            let next = make(&mut x.vm, x.willow_player_pawn, &format!("Deep{i}"));
-            set(&mut x.vm, next, "bMovable", Value::Bool(true)).unwrap();
-            set(&mut x.vm, tail, "Attached", Value::array(vec![Value::Object(Some(next))])).unwrap();
-            tail = next;
-        }
-        let before = counters(&x.vm);
-        let log_before = x.vm.log.len();
-        let dest = vec_val(x.vector_sid, 10.0, 20.0, 30.0);
-        assert!(matches!(
-            x.vm.call(x.f_set_loc, Some(parent), vec![dest.clone()]),
-            Err(VmError::Script { ref message, .. }) if message.contains("max depth")
-        ));
-        assert!(matches!(
-            x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(parent)), dest]),
-            Err(VmError::Script { ref message, .. }) if message.contains("max depth")
-        ));
-        assert_unchanged(&mut x, parent, good_sib, before, log_before);
-    }
-
     // (f) `ParityMode::Reference` remains unbound.
     let r = fx(ParityMode::Reference);
     assert!(!r.vm.is_bound(r.f_set_loc));
     assert!(!r.vm.is_bound(r.f_no_fail_loc));
+}
+
+/// Sol r1 regressions on PR #996 (`2026-12-05-122`):
+/// (a) `f32` rounding propagation: root delta `+1.0`, child at `16_777_216.0` rounds to `16_777_216.0` (`child_delta == 0.0`),
+///     so grandchild at `16_777_215.0` stays at `16_777_215.0` with matching `RelativeLocation = (-1.0, 0.0, 0.0)`;
+/// (b) static / immovable attached child with `Location.X = NaN` after `BegunPlay` exits before reading `Location`,
+///     letting the parent and movable sibling move cleanly with zero writes to the static/immovable child;
+/// (c) acyclic 65-edge-deep `Attached` chain succeeds via iterative DFS stack in exact child-before-parent order.
+#[test]
+fn set_location_sol_r1_f32_child_delta_static_nan_and_deep_chain() {
+    for use_no_fail in [false, true] {
+        // (a) `f32` rounding displacement propagation from child to grandchild.
+        {
+            let mut x = fx(ParityMode::Off);
+            enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+            let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+            let root = make(&mut x.vm, x.willow_player_pawn, "Root");
+            let child = make(&mut x.vm, x.willow_player_pawn, "Child");
+            let grandchild = make(&mut x.vm, x.willow_player_pawn, "Grandchild");
+            for a in [root, child, grandchild] {
+                set(&mut x.vm, a, "bMovable", Value::Bool(true)).unwrap();
+            }
+            set(&mut x.vm, root, "Location", vec_val(x.vector_sid, 0.0, 0.0, 0.0)).unwrap();
+            set(&mut x.vm, child, "Location", vec_val(x.vector_sid, 16_777_216.0, 0.0, 0.0)).unwrap();
+            set(&mut x.vm, child, "Base", Value::Object(Some(root))).unwrap();
+            set(&mut x.vm, grandchild, "Location", vec_val(x.vector_sid, 16_777_215.0, 0.0, 0.0)).unwrap();
+            set(&mut x.vm, grandchild, "Base", Value::Object(Some(child))).unwrap();
+            set(&mut x.vm, root, "Attached", Value::array(vec![Value::Object(Some(child))])).unwrap();
+            set(&mut x.vm, child, "Attached", Value::array(vec![Value::Object(Some(grandchild))])).unwrap();
+
+            let dest = vec_val(x.vector_sid, 1.0, 0.0, 0.0);
+            let res = if use_no_fail {
+                x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(root)), dest.clone()])
+            } else {
+                x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()])
+            }
+            .unwrap()
+            .ret;
+            assert_eq!(res, Value::Bool(true));
+            assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(dest));
+            assert_eq!(
+                get(&mut x.vm, child, "Location").unwrap(),
+                Some(vec_val(x.vector_sid, 16_777_216.0, 0.0, 0.0))
+            );
+            assert_eq!(
+                get(&mut x.vm, grandchild, "Location").unwrap(),
+                Some(vec_val(x.vector_sid, 16_777_215.0, 0.0, 0.0))
+            );
+            assert_eq!(
+                get(&mut x.vm, grandchild, "RelativeLocation").unwrap(),
+                Some(vec_val(x.vector_sid, -1.0, 0.0, 0.0))
+            );
+        }
+
+        // (b) Static and immovable attached children with `Location.X = NaN` after `BegunPlay` do not abort parent.
+        {
+            let mut x = fx(ParityMode::Off);
+            let wi = make(&mut x.vm, x.world_info, "WI");
+            let mut actors = Actors::new(x.actor);
+            actors.place_world_info(wi).unwrap();
+            actors.begin_play();
+            x.vm.add_service(actors).unwrap();
+            enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+
+            let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+            let parent = make(&mut x.vm, x.willow_player_pawn, "Parent");
+            let static_nan = make(&mut x.vm, x.willow_player_pawn, "StaticNaN");
+            let immov_nan = make(&mut x.vm, x.willow_player_pawn, "ImmovNaN");
+            let movable_sib = make(&mut x.vm, x.willow_player_pawn, "MovableSib");
+
+            set(&mut x.vm, parent, "bMovable", Value::Bool(true)).unwrap();
+            set(&mut x.vm, parent, "Location", vec_val(x.vector_sid, 1.0, 2.0, 3.0)).unwrap();
+
+            set(&mut x.vm, static_nan, "bStatic", Value::Bool(true)).unwrap();
+            set(&mut x.vm, static_nan, "bMovable", Value::Bool(true)).unwrap();
+            set(&mut x.vm, static_nan, "Location", vec_val(x.vector_sid, f32::NAN, 0.0, 0.0)).unwrap();
+
+            set(&mut x.vm, immov_nan, "bMovable", Value::Bool(false)).unwrap();
+            set(&mut x.vm, immov_nan, "Location", vec_val(x.vector_sid, f32::NAN, 0.0, 0.0)).unwrap();
+
+            set(&mut x.vm, movable_sib, "bMovable", Value::Bool(true)).unwrap();
+            set(&mut x.vm, movable_sib, "Location", vec_val(x.vector_sid, 5.0, 6.0, 7.0)).unwrap();
+
+            set(
+                &mut x.vm,
+                parent,
+                "Attached",
+                Value::array(vec![
+                    Value::Object(Some(static_nan)),
+                    Value::Object(Some(immov_nan)),
+                    Value::Object(Some(movable_sib)),
+                ]),
+            )
+            .unwrap();
+
+            let dest = vec_val(x.vector_sid, 11.0, 22.0, 33.0);
+            let res = if use_no_fail {
+                x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(parent)), dest.clone()])
+            } else {
+                x.vm.call(x.f_set_loc, Some(parent), vec![dest.clone()])
+            }
+            .unwrap()
+            .ret;
+            assert_eq!(res, Value::Bool(true));
+            assert_eq!(get(&mut x.vm, parent, "Location").unwrap(), Some(dest));
+            assert_eq!(get(&mut x.vm, parent, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+            assert_eq!(
+                get(&mut x.vm, movable_sib, "Location").unwrap(),
+                Some(vec_val(x.vector_sid, 15.0, 26.0, 37.0))
+            );
+            assert_eq!(get(&mut x.vm, static_nan, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+            assert_eq!(get(&mut x.vm, immov_nan, "bJustTeleported").unwrap(), Some(Value::Bool(false)));
+        }
+
+        // (c) Acyclic 65-edge-deep `Attached` chain succeeds in exact child-before-parent post-order.
+        {
+            let mut x = fx(ParityMode::Off);
+            enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+            let wpc = make(&mut x.vm, x.willow_player_controller, "WPC");
+            let root = make(&mut x.vm, x.willow_player_pawn, "ChainRoot");
+            set(&mut x.vm, root, "bMovable", Value::Bool(true)).unwrap();
+            set(&mut x.vm, root, "Location", vec_val(x.vector_sid, 0.0, 0.0, 0.0)).unwrap();
+
+            let mut chain = Vec::with_capacity(65);
+            let mut prev = root;
+            for i in 0..65usize {
+                let node = make(&mut x.vm, x.willow_player_pawn, &format!("Deep{i}"));
+                set(&mut x.vm, node, "bMovable", Value::Bool(true)).unwrap();
+                set(&mut x.vm, node, "Location", vec_val(x.vector_sid, (i + 1) as f32, 0.0, 0.0)).unwrap();
+                set(&mut x.vm, node, "Base", Value::Object(Some(prev))).unwrap();
+                set(&mut x.vm, prev, "Attached", Value::array(vec![Value::Object(Some(node))])).unwrap();
+                chain.push(node);
+                prev = node;
+            }
+
+            let dest = vec_val(x.vector_sid, 10.0, 0.0, 0.0);
+            let res = if use_no_fail {
+                x.vm.call(x.f_no_fail_loc, Some(wpc), vec![Value::Object(Some(root)), dest.clone()])
+            } else {
+                x.vm.call(x.f_set_loc, Some(root), vec![dest.clone()])
+            }
+            .unwrap()
+            .ret;
+            assert_eq!(res, Value::Bool(true));
+            assert_eq!(get(&mut x.vm, root, "Location").unwrap(), Some(dest));
+            assert_eq!(get(&mut x.vm, root, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+            for (i, &node) in chain.iter().enumerate() {
+                assert_eq!(
+                    get(&mut x.vm, node, "Location").unwrap(),
+                    Some(vec_val(x.vector_sid, (i + 11) as f32, 0.0, 0.0))
+                );
+                assert_eq!(get(&mut x.vm, node, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+                // Every child observes its parent's PRE-MOVE Location (`i`), so `(i + 11) - i == 11.0`.
+                assert_eq!(
+                    get(&mut x.vm, node, "RelativeLocation").unwrap(),
+                    Some(vec_val(x.vector_sid, 11.0, 0.0, 0.0))
+                );
+            }
+        }
+    }
 }
