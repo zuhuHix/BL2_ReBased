@@ -518,6 +518,24 @@ fn net_mode_matches(vm: &Vm, world: ObjRef, want: &str, what: &str) -> Result<bo
     Ok(mode == target)
 }
 
+fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: StructId) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn zero_struct(vm: &Vm, sid: StructId, label: &str, what: &str) -> Result<Value, VmError> {
+    check_struct_defined(&vm.space.classes, sid)
+        .map_err(|e| bad(what, format!("{label}: {e}")))?;
+    Ok(vm.space.classes.zero_value(&PropKind::Struct(sid)))
+}
+
 fn return_struct_id(c: &NativeCall<'_>, fallback_path: &str, what: &str) -> Result<StructId, VmError> {
     if let Some(func) = c.vm.function(c.function)
         && let Some(ret) = &func.result
@@ -721,7 +739,7 @@ fn hud_start_fade(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (p_color, color_sid, _) = read_struct(c.vm, me, "ScreenFadeColor", WHAT)?;
 
     let color_val = if !c.has(2) || matches!(c.arg(2)?, Value::None) {
-        c.vm.space.classes.zero_value(&PropKind::Struct(color_sid))
+        zero_struct(c.vm, color_sid, "ScreenFadeColor", WHAT)?
     } else {
         let arg = c.arg(2)?;
         match arg {
@@ -903,6 +921,8 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
 
     let (_, loc_sid, _) = read_struct(c.vm, wi, "Location", WHAT)?;
     let (_, rot_sid, _) = read_struct(c.vm, wi, "Rotation", WHAT)?;
+    let zero_loc = zero_struct(c.vm, loc_sid, "Location", WHAT)?;
+    let zero_rot = zero_struct(c.vm, rot_sid, "Rotation", WHAT)?;
     check_write(c.vm, me, p_vlm, &Value::Object(None), WHAT)?;
 
     let before = marks(c.vm);
@@ -963,8 +983,6 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         }
     }
 
-    let zero_loc = c.vm.space.classes.zero_value(&PropKind::Struct(loc_sid));
-    let zero_rot = c.vm.space.classes.zero_value(&PropKind::Struct(rot_sid));
     let req = ow_world::actors::SpawnRequest::new(Some(vlm_class))
         .with_location(zero_loc)
         .with_rotation(zero_rot);
@@ -1156,12 +1174,13 @@ fn get_bone_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 
     let vector_sid = return_struct_id(c, "Core.Object.Vector", WHAT)?;
+    let zero_vec = zero_struct(c.vm, vector_sid, "return Vector", WHAT)?;
     let (_, skel_mesh) = read_obj(c.vm, me, "SkeletalMesh", WHAT)?;
     let (_, space_bases) = read_any_array(c.vm, me, "SpaceBases", WHAT)?;
 
     let bone_is_none = c.vm.space.names.text(bone_name).eq_ignore_ascii_case("None");
     let Some(_mesh) = skel_mesh.filter(|_| !bone_is_none) else {
-        return Ok(c.vm.space.classes.zero_value(&PropKind::Struct(vector_sid)));
+        return Ok(zero_vec);
     };
     // #884 §3.2: do NOT require SkeletalMesh residency solely to refuse or return the headless stand-in.
     // Inspect ParentAnimComponent and SpaceBases:
@@ -1184,7 +1203,7 @@ fn get_bone_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
     if headless_presentation(c.vm) {
         c.vm.log.push(GET_BONE_LOCATION_HEADLESS_LINE.to_string());
-        return Ok(c.vm.space.classes.zero_value(&PropKind::Struct(vector_sid)));
+        return Ok(zero_vec);
     }
     Err(NotYet::layer_absent(
         "SkeletalMeshComponent.GetBoneLocation: unpopulated SpaceBases",
@@ -1532,7 +1551,7 @@ fn static_play_world_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     }
 
     let info_sid = return_struct_id(c, "Engine.AkEvent.AkPlayingInfo", WHAT)?;
-    let zeroed = c.vm.space.classes.zero_value(&PropKind::Struct(info_sid));
+    let zeroed = zero_struct(c.vm, info_sid, "AkPlayingInfo", WHAT)?;
 
     if sound_cue.is_none() {
         return Ok(zeroed);

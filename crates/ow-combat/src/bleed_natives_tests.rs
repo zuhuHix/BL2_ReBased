@@ -1943,3 +1943,28 @@ fn non_colliding_moves_and_static_set_location_emit_zero_standin_logs_with_headl
     assert_eq!(counters(&x.vm), before);
     assert_eq!(x.vm.log.len(), log_before);
 }
+
+/// Pre-Sol hardening: an empty `OngoingEffects` array whose element struct is only forward-declared (undefined)
+/// returns `VmError::Script` write-free instead of panicking inside `ClassTable::zero_value`.
+#[test]
+fn clear_all_status_effects_rejects_undefined_ongoing_struct_layout_write_free() {
+    let mut x = fx(ParityMode::Off);
+    let forward_sid = x.vm.space.classes.declare_struct("Toy.ForwardOngoingStruct").unwrap();
+    let obj_k = PropKind::Object { class: x.object };
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+    let props = vec![
+        d(&mut x.vm, "ActiveEmitters", PropKind::Array(Box::new(obj_k.clone()))),
+        d(&mut x.vm, "ActiveEffectSounds", PropKind::Array(Box::new(obj_k.clone()))),
+        d(&mut x.vm, "ActiveStatusEffects", PropKind::Array(Box::new(obj_k.clone()))),
+        d(&mut x.vm, "OngoingEffects", PropKind::Array(Box::new(PropKind::Struct(forward_sid)))),
+        d(&mut x.vm, "bStatusEffectsCleared", PropKind::Bool),
+        d(&mut x.vm, "LastPrimaryStatusEffect", obj_k.clone()),
+        d(&mut x.vm, "Owner", obj_k),
+    ];
+    let bad_sec_cls = def_class(&mut x.vm, "Toy.ForwardStatusEffectsComponent", x.object, props);
+    let sec = make(&mut x.vm, bad_sec_cls, "BadSEC");
+    let before = counters(&x.vm);
+    let err = x.vm.call(x.f_clear_status, Some(sec), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
+    assert_eq!(counters(&x.vm), before);
+}

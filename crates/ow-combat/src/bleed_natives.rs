@@ -338,6 +338,24 @@ fn read_obj_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId,
     Ok((p, out))
 }
 
+fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: StructId) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn zero_struct(vm: &Vm, sid: StructId, label: &str, what: &str) -> Result<Value, VmError> {
+    check_struct_defined(&vm.space.classes, sid)
+        .map_err(|e| bad(what, format!("{label}: {e}")))?;
+    Ok(vm.space.classes.zero_value(&PropKind::Struct(sid)))
+}
+
 fn read_struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Vec<Value>), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
     let PropKind::Array(inner) = &d.kind else {
@@ -504,7 +522,7 @@ pub(crate) fn preflight_clear_all_status_effects(
         .into());
     }
 
-    let zero_info = vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
+    let zero_info = zero_struct(vm, ongoing_sid, "OngoingEffects", what)?;
     let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
     check_write(vm, me, p_ongoing, &refilled, what)?;
     check_write(vm, me, p_cleared, &Value::Bool(true), what)?;

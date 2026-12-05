@@ -1915,3 +1915,40 @@ fn pop_effect_and_injured_override_path_reject_malformed_struct_field_decls() {
     let err = x.vm.call(x.f_get_injured_def, Some(ctrl), vec![]).unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "array_dim != 1 PathComponentNames must fail: {err:?}");
 }
+
+/// Pre-Sol hardening: forward-declared (undefined) return structs return `VmError::Script` write-free instead of
+/// panicking inside `ClassTable::zero_value`.
+#[test]
+fn undefined_struct_layout_returns_script_error_instead_of_panicking() {
+    let mut x = fx(ParityMode::Off);
+    let forward_sid = x.vm.space.classes.declare_struct("Toy.ForwardOnlyStruct").unwrap();
+    let ret = PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Struct(forward_sid));
+    let cue_param = PropertyDecl::new(
+        x.vm.space.names.intern("SoundCue"),
+        PropKind::Object { class: x.object },
+    )
+    .with_flags(PropertyDecl::PARAM);
+    let loc_param = PropertyDecl::new(
+        x.vm.space.names.intern("SoundLocation"),
+        PropKind::Struct(x.vector_sid),
+    )
+    .with_flags(PropertyDecl::PARAM);
+    let f = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.ToyForwardWorldSound.StaticPlayWorldAkEvent").unwrap(),
+                "ToyForwardWorldSound.StaticPlayWorldAkEvent",
+            )
+            .with_static(true)
+            .with_params(vec![cue_param, loc_param])
+            .with_result(ret),
+        )
+        .unwrap();
+    x.vm.register_native_for(f, Rc::new(static_play_world_ak_event)).unwrap();
+    let zero_loc = x.vm.space.classes.zero_value(&PropKind::Struct(x.vector_sid));
+    let before = counters(&x.vm);
+    let err = x.vm.call(f, None, vec![Value::Object(None), zero_loc]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
+    assert_eq!(counters(&x.vm), before);
+}
