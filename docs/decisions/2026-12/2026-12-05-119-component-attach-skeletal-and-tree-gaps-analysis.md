@@ -1,10 +1,10 @@
 ## 2026-12-05: Component attach, skeletal, particle, and tree lookup native gaps analysis
 
 AI-assisted (Antigravity). Clean-room native analysis (decision `2026-12-05-119`, lane
-`ANALYST-COMPONENT-ATTACH-SKELETAL-AND-TREE-GAPS`, Final Batch 2 of 2) closing all 44 literal `NotYet::not_read` sites
-across the final 10 uncovered simulation-engine files (`ow-inventory` attach/particle/pickup/effect modules and
-`ow-world` bone-transform, collision-setters, component-setters, and tree-lookup modules) on `origin/main` (`46d458852`),
-documented in
+`ANALYST-COMPONENT-ATTACH-SKELETAL-AND-TREE-GAPS`, Batch 2 of 2) documenting the 44 listed literal `NotYet::not_read`
+sites across 10 simulation-engine files (`ow-inventory` attach/particle/pickup/effect modules and `ow-world`
+bone-transform, collision-setters, component-setters, and tree-lookup modules) on `origin/main` (`46d458852`) (analysis
+complete; runtime refusals remain on `main` awaiting Off implementer lanes), documented in
 [NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](../../verification/NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md).
 
 ### Summary of findings (all UNVERIFIED in the running game)
@@ -44,7 +44,7 @@ documented in
    - `RARITY_Rainbow` (`A`) lazy-loads `GD_AnemonePackageDef.ItemSetDef_Anemone` (`DownloadableItemSetDefinition`) and
      uses its `RainbowRarityLocatorStickOverride` (`ParticleSystem`) when non-null, falling back to `PickupParticles`.
    - `InitializePickupForRBPhysics` on `NO_ASSET` calls `InitializeRBPhysics()` (`Actor.InitRBPhys()`, pure PhysX
-     at-rest no-op under `#574` / decision `2026-12-04-32` R3) and continues all remaining non-physics writes.
+     at-rest no-op under `#574` / decision `2026-12-04-32` R3) and continues the remaining non-physics pickup writes.
 5. **`ForceSkelUpdate`, `SetActorCollision`, and `FindAnimNode` / `FindSkelControl` (`bone_transform.rs:67`, `collision_setters.rs:152`, `tree_lookup.rs:153, 158, 180, 190`):**
    - `ForceSkelUpdate` (when `bAttached`) temporarily stamps `LastRenderTime = WorldInfo.TimeSeconds`, runs
      `TickAnimNodes(0.0)` and `TickMorphTargets(0.0)` when visible/animated, calls `UpdateLOD()`, `UpdateSkelPose(0.0, true)`,
@@ -53,15 +53,16 @@ documented in
    - `FindAnimNode` (`GATHER`) falls back to `Animations.GetNodes(Nodes)` (depth-first pre-order, cycle-guarded walk over
      `Children[*].Anim`); neither `FindAnimNode` nor `FindSkelControl` (`FOREIGN`) checks `Outer` or copy membership.
 6. **17 load-free residency / harness guards (including `FlagExpressionEvaluator` at `particle_effect.rs:222`):**
-   - Verified zero `LoadObject` calls in native across `SetOwnerNoSee`, `BeginDeferredReattach`, `SetTemplate`,
+   - Observed zero `LoadObject` calls in native across `SetOwnerNoSee`, `BeginDeferredReattach`, `SetTemplate`,
      `ActivateSystem`, `SetColorParameter`, `SpawnPickupParticles` (outside `RARITY_Rainbow`), `InitializePickupForRBPhysics`,
      `ForceSkelUpdate`, `UpdateAnimations`, `EffectCollectionDefinition.GetParticleEffect`, and
-     `FlagExpressionEvaluator.Evaluate`; reclassify all 17 from `NotRead` to `LayerAbsent("ow-defs")` / harness setup.
+     `FlagExpressionEvaluator.Evaluate`; reclassify these 17 listed guards from `NotRead` to `LayerAbsent("ow-defs")` /
+     harness setup.
 
 ### Verification
 
 - Docs-only change; no Rust or C++ code changed, no `ROADMAP.md`, `THIRD_PARTY.md`, or `LICENSE` edits.
 - All findings are `UNVERIFIED` in the running game (no live bl-sdk session granted); confirmation plan is recorded in
   `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` section 8.
-- Clean-room gates (`decisions_index.py --check`, `leak_gate.py`, `git diff --check`, `git merge-tree`, LF/BOM/prose
-  hygiene, and `NATIVE_INDEX.md` 7-pipe check) verified on `HEAD`.
+- Clean-room gates (`decisions_index.py --check`, `leak_gate.py`, `git diff --check`, LF/BOM/prose hygiene, and
+  `NATIVE_INDEX.md` 7-pipe check) checked on `HEAD`. Visual and real-game parity: not run.

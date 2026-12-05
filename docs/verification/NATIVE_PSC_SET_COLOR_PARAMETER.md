@@ -128,6 +128,7 @@ Synthetic, with `package()` / `tag()`. Each refusal leaves #518's three counters
 
 ## Read since (2026-12-05, decision `2026-12-05-119`)
 
-[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 6 confirms
-`ParticleSystemComponent.SetColorParameter` performs zero `LoadObject` calls; `psc_color.rs:85` (`NOT_LOADED`) is a
-residency guard to reclassify from `NotRead` to `LayerAbsent("ow-defs")` (`UNVERIFIED` in game).
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 6 records
+that `ParticleSystemComponent.SetColorParameter` performs zero `LoadObject` calls; `psc_color.rs:85` (`NOT_LOADED`) is a
+residency guard to reclassify from `NotRead` to `LayerAbsent("ow-defs")` (analysis complete; runtime refusal remains on
+`main` awaiting implementation, `UNVERIFIED` in game).

@@ -267,7 +267,8 @@ Once `SetActiveProfileByName` answers (it is a `LayerAbsent` today, #730):
 
 ## Read since (2026-12-05, decision `2026-12-05-119`)
 
-[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 5.2 closes
-`PrimitiveComponent.SetActorCollision`'s `OWNER_STEP` (`collision_setters.rs:152`): when `CollideActors` changes to
-`true` with `AlwaysCheckCollision == true` and `Owner != None`, it calls `Owner.FindTouchingActors()` (reclassify from
-`NotRead` to `LayerAbsent("spatial collision")`, `UNVERIFIED` in game).
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 5.2
+documents `PrimitiveComponent.SetActorCollision`'s `OWNER_STEP` (`collision_setters.rs:152`): when `CollideActors`
+changes to `true` with `AlwaysCheckCollision` set and `Owner` non-null, it calls `Owner.FindTouchingActors()`
+(reclassify from `NotRead` to `LayerAbsent("spatial collision")`; analysis complete, runtime refusal remains on `main`
+awaiting implementation, `UNVERIFIED` in game).

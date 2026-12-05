@@ -341,7 +341,8 @@ stop at `SetAnimTreeTemplate`. That stop comes from the #573 stack, which this b
 ## Read since (2026-12-05, decision `2026-12-05-119`)
 
 [NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 2, 4.1,
-and 6 close `PARTICLES_REMOVAL` (`PickupParticles == None` calls `DestroyPickupParticles()`), refusal `A` (`RARITY_Rainbow`
-lazy-loads `GD_AnemonePackageDef.ItemSetDef_Anemone` and uses `RainbowRarityLocatorStickOverride` when non-null else
-`PickupParticles`), `C2`/`D` deferred transform updates, and load-free residency/preload guards (`B`, `G`,
-`UNLOADED_DEFINITION`) (`UNVERIFIED` in game).
+and 6 document `PARTICLES_REMOVAL` (`PickupParticles == None` calls `DestroyPickupParticles()`), refusal `A`
+(`RARITY_Rainbow` lazy-loads `GD_AnemonePackageDef.ItemSetDef_Anemone` and uses `RainbowRarityLocatorStickOverride` when
+non-null else `PickupParticles`), `C2`/`D` deferred transform updates, and load-free residency/preload guards (`B`, `G`,
+`UNLOADED_DEFINITION`) (analysis complete; runtime refusals remain on `main` awaiting implementation, `UNVERIFIED` in
+game).
