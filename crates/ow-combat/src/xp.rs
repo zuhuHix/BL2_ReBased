@@ -1088,7 +1088,7 @@ pub fn award_combat_experience_to_party_off(
             if let (Some(e_lvl), Some(rows), Some(p_fn)) = (enemy_level, level_diff_rows.as_ref(), target.balanced_fn) {
                 let p_lvl = call_balanced_exp_level_off(vm, target.wpc, p_fn, WHAT_AWARD)?;
                 let diff = (i64::from(p_lvl) - i64::from(e_lvl)).unsigned_abs();
-                if diff > 0 {
+                if diff > 0 && !rows.is_empty() {
                     let idx = usize::try_from(diff).unwrap_or(usize::MAX).min(rows.len()) - 1;
                     let scale = if p_lvl < e_lvl {
                         struct_scalar_float(vm, &rows[idx], "HigherLevelEnemyExpScale", WHAT_AWARD)?

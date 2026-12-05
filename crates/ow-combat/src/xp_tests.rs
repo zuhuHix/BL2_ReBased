@@ -1461,3 +1461,20 @@ fn pre_sol_preflight_propagates_party_exp_pool_error_and_level_up_count_overflow
     assert_eq!(x.marks(), before_ovf, "LevelUpCount overflow must refuse write-free before calling ExpLevelUp");
     assert_eq!(x.get(pri1, "ExpLevel"), Value::Int(1));
 }
+
+/// Wave 5 hardening (#852): an empty `ExpScaleByLevelDifference` array with `p_lvl != e_lvl` must not underflow
+/// `min(rows.len()) - 1` or index out of bounds; it leaves the XP share unscaled.
+#[test]
+fn award_combat_experience_empty_level_diff_table_does_not_panic() {
+    let mut x = fx();
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    x.set(x.gdef, "ExpScaleByLevelDifference", Value::array(vec![]));
+    let (wpc, pri, _pawn, pool) = x.player(1, 0);
+    let enemy = x.enemy(5);
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri))]));
+
+    x.vm
+        .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc)), Value::Object(Some(enemy))])
+        .unwrap();
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(100.0));
+}
