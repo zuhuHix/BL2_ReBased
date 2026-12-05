@@ -1829,10 +1829,10 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 
     // Optional SupportedEffects index for `def_ref` (by object reference or object name, when matching by `EffectID`).
-    let def_name = c.vm.space.heap.get(def_ref).ok().map(|e| e.name);
+    let def_name = c.vm.space.heap.get(def_ref)?.name;
     let supported_idx: Option<u8> = supported_effects.iter().position(|entry| match entry {
         Value::Object(Some(o)) => *o == def_ref,
-        Value::Name(n) => def_name == Some(*n),
+        Value::Name(n) => def_name == *n,
         _ => false,
     }).and_then(|i| u8::try_from(i).ok());
 

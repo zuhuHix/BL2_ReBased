@@ -1952,3 +1952,54 @@ fn undefined_struct_layout_returns_script_error_instead_of_panicking() {
     assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
     assert_eq!(counters(&x.vm), before);
 }
+
+#[test]
+fn pop_effect_propagates_stale_definition_handle_write_free() {
+    let mut x = fx(ParityMode::Off);
+    enable_headless_presentation(&mut x.vm).unwrap();
+    let obj_k = PropKind::Object { class: x.object };
+    let thread_sid = def_struct(
+        &mut x.vm,
+        "Toy.StaleDefThread",
+        &[
+            ("EffectOwner", obj_k.clone(), 1),
+            ("bPendingDelete", PropKind::Bool, 1),
+            ("EffectDefinition", obj_k.clone(), 1),
+        ],
+    );
+    let proc_sid = def_struct(
+        &mut x.vm,
+        "Toy.StaleDefProc",
+        &[
+            ("Target", obj_k.clone(), 1),
+            ("Threads", PropKind::Array(Box::new(PropKind::Struct(thread_sid))), 1),
+        ],
+    );
+    let coord_cls = def_class(
+        &mut x.vm,
+        "Toy.StaleDefCoord",
+        Some(x.object),
+        &[
+            ("Processes", PropKind::Array(Box::new(PropKind::Struct(proc_sid))), 1),
+            ("SupportedEffects", PropKind::Array(Box::new(obj_k)), 1),
+        ],
+    );
+    let coord = make(&mut x.vm, coord_cls, "StaleDefCoord");
+    let tgt = make(&mut x.vm, x.actor, "Tgt");
+    let stale_def = make(&mut x.vm, x.effect_def, "StaleDef");
+    x.vm.space.free(stale_def).unwrap();
+    let proc_v = Value::structure(proc_sid, vec![Value::Object(Some(tgt)), Value::array(vec![])]);
+    set(&mut x.vm, coord, "Processes", Value::array(vec![proc_v])).unwrap();
+
+    let before = counters(&x.vm);
+    let err = x
+        .vm
+        .call(
+            x.f_pop_effect,
+            Some(coord),
+            vec![Value::Object(Some(tgt)), Value::Object(Some(stale_def)), Value::Object(None)],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "stale TheDefinition must propagate HeapError: {err:?}");
+    assert_eq!(counters(&x.vm), before, "stale handle refusal must be write-free");
+}
