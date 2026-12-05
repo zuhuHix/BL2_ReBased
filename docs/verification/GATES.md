@@ -62,23 +62,23 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-PHASELOCK-TARGET-AND-ACTOR-TRACE-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-phaselock-target-and-actor-trace-gaps from main 36afe723):** AI-assisted (Antigravity).
-NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md closes all **19** remaining runtime `NotRead` stops across
-`crates/ow-combat/src/phaselock_target.rs` (**10/10**) and `crates/ow-world/src/world/actor_trace.rs` (**9/9**; 0
-`NotRead` remaining in either file): (1) `phaselock_target.rs` — exhaustive 47-vtable `ITargetable` census (only
-`Pawn`, `WillowProjectile`, and `WillowInteractiveObject` families); `IsAutoAimTarget` checks `bHidden`/`bAutoAimTarget`
-before `DrivenVehicle`, then runs the exact `IsAttachedRiderSeat` (`WillowWeaponPawn`) and
-`DisplayHealthBarForPassenger` (`WillowVehicle` / `WillowWeaponPawn`) virtuals across all 9 `Vehicle` vtables;
-`WillowPawn.GetTargetableLocation` queries socket `"SnapZoom"` on `Mesh`, immediately falling back to
-`Location + (0, 0, BaseEyeHeight)` when `Mesh.SkeletalMesh == None` (with non-null `SkeletalMesh` socket lookup
-`NotPorted`); `BodyClassDefinition.GetCloakBody` has no cycle guard in the binary, reclassifying cycle/missing-field/
-non-`Pawn` guards to `NotPorted`; (2) `actor_trace.rs` — exhaustive 322-vtable `AActor::GetAController` scan closes T3
-across all `Actor` classes (10 `Controller` vtables trace as `Pawn` when non-null, 312 other `Actor` vtables trace as
-`this`); all 12 mapped `ExtraTraceFlags` bits, inactive `BulletListenerSource` no-op, active bullet-listener dispatch,
-and `HitInfo` miss layout (`Item = -1`, `LevelIndex = -1`, `PhysMaterial = GEngine.DefaultPhysMaterial`) close T2;
-BSP `WorldInfo` hit identity and shortening scale close T6; `Terrain` bit `8192`, `Volume.bPawnsOnly`, and bidirectional
-`Owner`-chain exclusion (cross-linked with PR `#946` and `NATIVE_FLOOR_TRACE_FLAGS.md`) close T7; and residency,
-`BAD_QUERY`, `LEVEL_SWEEP`, `STAND_IN_PART`, and `BAD_BOUNDS` reclassify to `NotPorted`. No code changed, so no
-measured number moved. UNVERIFIED in game. Decision `2026-12-05-78`.
+NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md documents the **19** recorded runtime `NotRead` stops across
+`crates/ow-combat/src/phaselock_target.rs` (**10/10**) and `crates/ow-world/src/world/actor_trace.rs` (**9/9**): (1)
+`phaselock_target.rs` — exhaustive 47-table `ITargetable` census (only `Pawn`, `WillowProjectile`, and
+`WillowInteractiveObject` families); `IsAutoAimTarget` checks `bHidden`/`bAutoAimTarget` before `DrivenVehicle`, then
+runs the exact `IsAttachedRiderSeat` (`WillowWeaponPawn`) and `DisplayHealthBarForPassenger` (`WillowVehicle` /
+`WillowWeaponPawn`) checks across all 9 `Vehicle` subclasses; `WillowPawn.GetTargetableLocation` queries socket
+`"SnapZoom"` on `Mesh`, immediately falling back to `Location + (0, 0, BaseEyeHeight)` when `Mesh.SkeletalMesh == None`
+(with non-null `SkeletalMesh` socket lookup `NotPorted`); `WillowGame.BodyClassDefinition.GetCloakBody` has no cycle
+guard in the binary, reclassifying cycle/missing-field/non-`Pawn` guards to `NotPorted`; (2) `actor_trace.rs` —
+exhaustive 322-class `Engine.Actor` controller-lookup scan resolves T3 across all `Actor` classes (10 `Controller`
+classes trace as `Pawn` when non-null, 312 other `Actor` classes trace as themselves); all 12 mapped `ExtraTraceFlags`
+bits, inactive `BulletListenerSource` no-op, active bullet-listener dispatch, and `HitInfo` miss layout (`Item = -1`,
+`LevelIndex = -1`, `PhysMaterial` falling back to the engine's `DefaultPhysMaterial`) resolve T2; BSP `WorldInfo` hit
+identity and shortening scale resolve T6; `Terrain` bit `8192`, `Volume.bPawnsOnly`, and bidirectional `Owner`-chain
+exclusion (cross-linked with PR `#946` and `NATIVE_FLOOR_TRACE_FLAGS.md`) resolve T7; and residency, `BAD_QUERY`,
+`LEVEL_SWEEP`, `STAND_IN_PART`, and `BAD_BOUNDS` reclassify to `NotPorted`. No code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-78`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on

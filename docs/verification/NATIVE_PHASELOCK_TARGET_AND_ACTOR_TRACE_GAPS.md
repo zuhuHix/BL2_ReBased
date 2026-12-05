@@ -1,4 +1,4 @@
-# Phaselock targeting and `Actor.Trace`: closing all remaining unread stops (2026-12-05)
+# Phaselock targeting and `Engine.Actor.Trace`: recorded unread stops (2026-12-05)
 
 AI-assisted (Antigravity). Analyst-only clean-room documentation lane (`ANALYST-PHASELOCK-TARGET-AND-ACTOR-TRACE-GAPS`,
 branch `docs/native-phaselock-target-and-actor-trace-gaps`, decision `2026-12-05-78`). No runtime code is edited here;
@@ -18,9 +18,9 @@ cooked package metadata and is **UNVERIFIED** in the running game (no live `bl-s
 
 ---
 
-## 1. Inventory of all 19 closed runtime `NotRead` stops
+## 1. Inventory of the 19 recorded runtime `NotRead` stops
 
-### 1.1 `crates/ow-combat/src/phaselock_target.rs` (10 of 10 closed; 0 `NotRead` remaining)
+### 1.1 `crates/ow-combat/src/phaselock_target.rs` (10 of 10)
 
 | # | Site in `phaselock_target.rs` | Previous stop | Disposition in Off mode |
 |---|---|---|---|
@@ -29,19 +29,19 @@ cooked package metadata and is **UNVERIFIED** in the running game (no live `bl-s
 | 3 | `phaselock_target.rs:316` (`is_auto_aim_target`) | `UNSUPPORTED_TARGET_CLASS` | **Implement** `WillowProjectile` and `WillowInteractiveObject` (plus `Vehicle` family); classes outside the three `ITargetable` families -> **`NotPorted`** (section 2.2) |
 | 4 | `phaselock_target.rs:320` (`is_auto_aim_target`) | `DRIVEN_VEHICLE_AUTO_AIM` | **Implement directly** — check `bHidden`/`bAutoAimTarget` BEFORE `DrivenVehicle`, then run the exact `Vehicle` virtuals across all 9 vehicle classes (section 2.3) |
 | 5 | `phaselock_target.rs:337` (`is_targetable`) | `UNSUPPORTED_TARGET_CLASS` | **Implement** `WillowProjectile`, `WillowInteractiveObject`, `WillowVehicleBase`, and `WillowVehicle`; classes outside those families -> **`NotPorted`** (section 2.2) |
-| 6 | `phaselock_target.rs:354` (`is_targetable`) | `CLOAK_PARENT_CYCLE` | **`NotPorted`** — `BodyClassDefinition::GetCloakBody` has no cycle guard in the binary (unbounded loop); refusing cyclic data is a host safety boundary (section 2.4) |
+| 6 | `phaselock_target.rs:354` (`is_targetable`) | `CLOAK_PARENT_CYCLE` | **`NotPorted`** — `WillowGame.BodyClassDefinition.GetCloakBody` has no cycle guard in the binary (unbounded loop); refusing cyclic data is a host safety boundary (section 2.4) |
 | 7 | `phaselock_target.rs:397` (`auto_aim_center`) | `UNSUPPORTED_TARGET_CLASS` | **Implement** `WillowProjectile` and `WillowInteractiveObject` (unported socket bone lookup -> `NotPorted`); classes outside those families -> **`NotPorted`** (section 2.2) |
 | 8 | `phaselock_target.rs:426` (`auto_aim_radius`) | `UNSUPPORTED_TARGET_CLASS` | **Implement** `WillowProjectile` and `WillowInteractiveObject` (or `NotPorted` if multi-component sphere merge is staged); classes outside those families -> **`NotPorted`** (section 2.2) |
 | 9 | `phaselock_target.rs:449` (`los_aim_point`) | `UNSUPPORTED_TARGET_CLASS` | **Implement** `WillowProjectile`, `WillowInteractiveObject`, and `WillowVehicle` fallback; classes outside those families -> **`NotPorted`** (section 2.2) |
 | 10 | `phaselock_target.rs:455` (`los_aim_point`) | `LOS_SOCKET_LOOKUP` | **Implement** `Mesh.SkeletalMesh == None` fallback directly (`Actor.Location + (0, 0, BaseEyeHeight)`); socket `"SnapZoom"` bone lookup when `Mesh.SkeletalMesh != None` -> **`NotPorted`** (section 2.5) |
 
-### 1.2 `crates/ow-world/src/world/actor_trace.rs` (9 of 9 closed; 0 `NotRead` remaining)
+### 1.2 `crates/ow-world/src/world/actor_trace.rs` (9 of 9)
 
 | # | Site in `actor_trace.rs` | Previous stop | Disposition in Off mode |
 |---|---|---|---|
 | 1 | `actor_trace.rs:127` (`option_refusal`, called from lines `254, 257, 260, 263`) | T2 unread options (`HitInfo`, `bTraceBulletListeners`, `BulletListenerSource`, `ExtraTraceFlags`) | **Implement** ignored extra bits, inactive `BulletListenerSource` no-op, exact `ExtraTraceFlags` flag mapping, and `HitInfo` miss layout; unported `DefaultPhysMaterial` / bullet-listener dispatch / unported trace-flag geometry -> **`NotPorted`** (section 3.1) |
 | 2 | `actor_trace.rs:138` (`resident`, called from lines `213, 354, 394, 396`) | T1 unloaded actor/component or slotless stand-in | **`NotPorted`** — host residency / stand-in boundary (section 3.5) |
-| 3 | `actor_trace.rs:269` (`preflight`) | T3 unread trace source virtual outside `WillowAIPawn` or on `NATIVE_DESCENDANTS` | **Implement across all 322 `Actor` classes** — virtual is `GetAController()`: `Controller` with non-null `Pawn` traces as `Pawn`, every other `Actor` traces as `this`; non-`Actor` stand-in -> **`NotPorted`** (section 3.2) |
+| 3 | `actor_trace.rs:269` (`preflight`) | T3 unread trace source virtual outside `WillowAIPawn` or on `NATIVE_DESCENDANTS` | **Implement across all 322 `Engine.Actor` classes** — the controller-lookup hook substitutes `Pawn` when non-null on `Engine.Controller` classes, and every other `Engine.Actor` traces as itself; non-`Actor` stand-in -> **`NotPorted`** (section 3.2) |
 | 4 | `actor_trace.rs:294` (`preflight`) | `BAD_QUERY` (non-finite endpoint/extent or negative extent) | **`NotPorted`** — binary has no NaN/infinity/negative-extent check; refusing degenerate queries is a host safety boundary (section 3.5) |
 | 5 | `actor_trace.rs:333` (`answer`) | `LEVEL_SWEEP` (unsupported level sweep) | **`NotPorted`** — host collision-service capability boundary (section 3.5) |
 | 6 | `actor_trace.rs:334` (`answer`) | `LEVEL_HIT` (actor returned for a BSP hit) | **Implement** `WorldInfo` return + `HitLocation`/`HitNormal` write when all actors on shortened segment are provably clear; missing `WorldInfo` or competing actor hit requiring primitive sweep -> **`NotPorted`** (section 3.3) |
@@ -63,8 +63,8 @@ host stand-in or caller boundary, so `phaselock_target.rs:258` reclassifies from
 
 ### 2.2 Exhaustive census of all `ITargetable` classes (`phaselock_target.rs:316, 337, 397, 426, 449`)
 
-An exhaustive scan of every `ITargetable` interface vtable in `Borderlands2.exe` (all 47 interface tables sharing the
-`ITargetable` LOS-aim-point forwarding stub) shows that **every `ITargetable` actor in the game belongs to one of
+An exhaustive scan of every `ITargetable` interface table in `Borderlands2.exe` (all 47 interface tables sharing the
+`ITargetable` LOS-aim-point forwarding entry) shows that **every `ITargetable` actor in the game belongs to one of
 three families** (`UNVERIFIED` in game):
 
 1. **`Engine.Pawn` subtree** (including `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`,
@@ -78,7 +78,7 @@ three families** (`UNVERIFIED` in game):
    - **`WillowVehicle`** (and its four native subclasses: `WillowVehicle_ChopperVehicle`,
      `WillowVehicle_FlyingVehicle`, `WillowVehicle_Tank`, `WillowVehicle_WheeledVehicle`):
      - `IsAutoAimTarget`: first runs a vehicle visibility/accessibility check (checking stealth/occupancy flags and
-       driver state; if it returns true, returns `false`), then delegates to `Pawn::IsAutoAimTarget`.
+       driver state; if it returns true, returns `false`), then delegates to `Engine.Pawn.IsAutoAimTarget`.
      - `IsTargetable(bIgnoreCloak)`: iterates `Seats`; for each entry whose `SeatPawn` is non-null, checks
        `Driver != None` if `SeatPawn == self`, otherwise recursively calls `SeatPawn.IsTargetable(bIgnoreCloak)`,
        returning `true` on the first seat that returns true (else `false`).
@@ -87,12 +87,12 @@ three families** (`UNVERIFIED` in game):
      - `LosAimPoint` (delegating to `GetTargetableLocation`): if `Mesh != None` and `VehicleDef != None`, attempts
        `Mesh.GetSocketWorldLocationAndRotation(VehicleDef.TargetableSocket, ...)`; if that succeeds, returns the
        socket world location, otherwise falls back to `Pawn` (`Actor.Location + (0, 0, BaseEyeHeight)`).
-2. **`WillowGame.WillowProjectile`** (including `WillowServerSideProjectile` — 2 vtables, outside `Pawn`):
+2. **`WillowGame.WillowProjectile`** (including `WillowServerSideProjectile` — 2 classes, outside `Pawn`):
    - `IsAutoAimTarget`: returns `bAutoAimTarget`.
    - `IsTargetable(bIgnoreCloak)`: unconditionally returns **`true`**.
    - `AutoAimCenter`, `GetTargetableLocation`, and `LosAimPoint`: all return **`Actor.Location`**.
    - `AutoAimRadius`: returns `MyMeshClone.Bounds.SphereRadius` when `MyMeshClone != None`, else **`0.0`**.
-3. **`WillowGame.WillowInteractiveObject`** (and its 12 native subclasses — 13 vtables, outside `Pawn`):
+3. **`WillowGame.WillowInteractiveObject`** (and its 12 native subclasses — 13 classes, outside `Pawn`):
    - `IsAutoAimTarget`: unconditionally returns **`true`**.
    - `IsTargetable(bIgnoreCloak)`: unconditionally returns **`true`**.
    - `AutoAimCenter`, `GetTargetableLocation`, and `LosAimPoint`:
@@ -115,30 +115,29 @@ On every `ITargetable` class in the binary, the LOS aim point virtual delegates 
 
 ### 2.3 `DrivenVehicle` auto-aim check (`phaselock_target.rs:320`, `DRIVEN_VEHICLE_AUTO_AIM`)
 
-Inspection of both `APawn::IsAutoAimTarget` and `AWillowAIPawn::IsAutoAimTarget`, plus an exhaustive scan of all 9
-`Vehicle`-derived vtables in `Borderlands2.exe`, settles both the evaluation order and every vehicle override
+Inspection of both `Engine.Pawn.IsAutoAimTarget` and `WillowGame.WillowAIPawn.IsAutoAimTarget`, plus an exhaustive scan
+of all 9 `Vehicle`-derived classes in `Borderlands2.exe`, settles both the evaluation order and every vehicle override
 (`UNVERIFIED` in game):
 
 1. **Evaluation order (correcting review r1 of `#842`):**
-   - **`AWillowAIPawn::IsAutoAimTarget`** (`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`): checks
-     `bHidden` and `bAutoAimTarget` **first**. If `bHidden` is true or `bAutoAimTarget` is false, it returns
-     **`false` immediately without reading `DrivenVehicle`**. Only when `!bHidden && bAutoAimTarget` and
-     `DrivenVehicle != None` does it invoke `DrivenVehicle`'s AI-passenger auto-aim virtual.
-   - **`APawn::IsAutoAimTarget`** (`Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, `Vehicle`,
+   - **`WillowGame.WillowAIPawn.IsAutoAimTarget`** (`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`):
+     checks `bHidden` and `bAutoAimTarget` **first**. If `bHidden` is true or `bAutoAimTarget` is false, it returns
+     **`false` immediately without reading `DrivenVehicle`**. Only when `bHidden` is false, `bAutoAimTarget` is true,
+     and `DrivenVehicle` is non-null does it invoke `DrivenVehicle`'s AI-passenger auto-aim check.
+   - **`Engine.Pawn.IsAutoAimTarget`** (`Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, `Vehicle`,
      `WillowVehicleBase`): checks `bAutoAimTarget` **first**. If `bAutoAimTarget` is false, it returns **`false`
-     immediately without reading `DrivenVehicle`**. Only when `bAutoAimTarget` is true and `DrivenVehicle != None`
-     does it invoke `DrivenVehicle`'s attached-rider virtual.
-2. **The two `Vehicle` virtuals (all 9 vehicle vtables scanned):**
-   - **Virtual A — called by `APawn::IsAutoAimTarget` (attached-rider check):**
+     immediately without reading `DrivenVehicle`**. Only when `bAutoAimTarget` is true and `DrivenVehicle` is non-null
+     does it invoke `DrivenVehicle`'s attached-rider check.
+2. **The two `Vehicle` overrides (all 9 vehicle classes scanned):**
+   - **Check A — called by `Engine.Pawn.IsAutoAimTarget` (attached-rider check):**
      - On **`WillowWeaponPawn`** (the sole non-trivial override): returns `true` iff `SeatIndexReceived` is true,
        `MyVehicle != None`, `MyVehicle.VehicleDef != None`, `0 <= MySeatIndex < MyVehicle.VehicleDef.Seats.Length`,
        `MyVehicle.VehicleDef.Seats[MySeatIndex].SeatDefinition != None`, and
        `SeatDefinition.IsAttachedRiderSeat` is true; otherwise returns `false`.
      - On **all other 8 vehicle classes** (`Vehicle`, `SVehicle`, `WillowVehicleBase`, `WillowVehicle`, and the four
-       `WillowVehicle` subclasses): shared constant-false stub — always returns **`false`**.
-   - **Virtual B — called by `AWillowAIPawn::IsAutoAimTarget` (AI passenger health-bar / auto-aim check):**
-     - On **`Vehicle`**, **`SVehicle`**, and **`WillowVehicleBase`**: shared constant-false stub — always returns
-       **`false`**.
+       `WillowVehicle` subclasses): always returns **`false`**.
+   - **Check B — called by `WillowGame.WillowAIPawn.IsAutoAimTarget` (AI passenger health-bar / auto-aim check):**
+     - On **`Vehicle`**, **`SVehicle`**, and **`WillowVehicleBase`**: always returns **`false`**.
      - On **`WillowVehicle`** (and its four subclasses): returns `true` iff `Driver != None`, `VehicleDef != None`,
        `VehicleDef.Seats.Length > 0`, `VehicleDef.Seats[0].SeatDefinition != None`, and
        `SeatDefinition.DisplayHealthBarForPassenger` is true; otherwise returns `false`.
@@ -151,7 +150,7 @@ Inspection of both `APawn::IsAutoAimTarget` and `AWillowAIPawn::IsAutoAimTarget`
 **Clean-room Off contract (`phaselock_target.rs:320`):**
 - Reorder the checks so `bHidden` (on `WillowAIPawn`) and `bAutoAimTarget` (on all pawns) short-circuit to `false`
   before `DrivenVehicle` is consulted.
-- When `DrivenVehicle` is non-null, implement Virtual A (for non-AI pawns) and Virtual B (for `WillowAIPawn` and its
+- When `DrivenVehicle` is non-null, implement Check A (for non-AI pawns) and Check B (for `WillowAIPawn` and its
   subclasses) directly from the reflected fields above.
 - If `DrivenVehicle`, `MyVehicle`, `VehicleDef`, or `SeatDefinition` is unresident or a stand-in missing its class
   chain, refuse with **`NotPorted`**, not `NotRead`.
@@ -162,32 +161,31 @@ Inspection of both `APawn::IsAutoAimTarget` and `AWillowAIPawn::IsAutoAimTarget`
    `bCloaked` and `BodyClass`, and `BodyClassDefinition` always declares `bCloakUseParentData`, `AnimationParentBody`,
    and `CloakStyle`. Missing fields arise only on incomplete synthetic fixtures or host stand-in schemas. Reclassify
    from `NotRead` to **`NotPorted`**.
-2. **`CLOAK_PARENT_CYCLE` (`phaselock_target.rs:354`):** `UBodyClassDefinition::GetCloakBody` walks
-   `AnimationParentBody` in a plain `while` loop (`while bCloakUseParentData && AnimationParentBody != None`) with
+2. **`CLOAK_PARENT_CYCLE` (`phaselock_target.rs:354`):** `WillowGame.BodyClassDefinition.GetCloakBody` walks
+   `AnimationParentBody` repeatedly while `bCloakUseParentData` is true and `AnimationParentBody` is non-null, with
    **no cycle detection** and no depth cap in the executable (cyclic data would hang the game). Keeping the visited
    set / 256-step bound is a host safety boundary against corrupt cyclic data; reclassify from `NotRead` to
    **`NotPorted`**.
 
 ### 2.5 `WillowPawn` LOS aim point socket lookup (`phaselock_target.rs:455`, `LOS_SOCKET_LOOKUP`)
 
-Inspection of `AWillowPawn::GetTargetableLocation`, its static `FName` initializer, and
-`USkeletalMeshComponent::GetSocketWorldLocationAndRotation` settles this stop completely (`UNVERIFIED` in game):
+Inspection of `WillowGame.WillowPawn.GetTargetableLocation`, its cached socket name, and
+`Engine.SkeletalMeshComponent.GetSocketWorldLocationAndRotation` settles this stop completely (`UNVERIFIED` in game):
 
 1. When both `Mesh` and `BodyClass` are non-null on a `WillowPawn` (including `WillowPlayerPawn` and `WillowAIPawn`),
-   `AWillowPawn::GetTargetableLocation` calls
-   `Mesh.GetSocketWorldLocationAndRotation(NAME_SnapZoom, out Loc, out Rot, 0)` where the cached static socket name is
-   **`"SnapZoom"`**.
-2. Inside `USkeletalMeshComponent::GetSocketWorldLocationAndRotation`:
+   `WillowGame.WillowPawn.GetTargetableLocation` queries `Mesh.GetSocketWorldLocationAndRotation` with the cached
+   socket name **`"SnapZoom"`** (transform space `0`, world space).
+2. Inside `Engine.SkeletalMeshComponent.GetSocketWorldLocationAndRotation`:
    - Resolves any socket alias for `"SnapZoom"`.
    - **Checks `Mesh.SkeletalMesh != None` first.** When `Mesh.SkeletalMesh` is null, it writes zero outputs and
      **immediately returns `false`**.
    - When `Mesh.SkeletalMesh` is non-null, searches the `SkeletalMesh` asset's socket list, finds the socket's bone
-     index, reads the live world-space bone transform matrix from the component's skeleton (`SpaceBases` + component
-     world transform), applies the socket's relative location and rotation, writes the world position, and returns
-     `true`.
+     index, reads the live world-space bone transform matrix from the component's evaluated skeleton transforms and
+     component world transform, applies the socket's relative location and rotation, writes the world position, and
+     returns `true`.
 3. Whenever `GetSocketWorldLocationAndRotation` returns `false` (including when `Mesh.SkeletalMesh == None`, or when
-   the mesh defines no `"SnapZoom"` socket, or when its bone is absent), `AWillowPawn::GetTargetableLocation` **falls
-   back to `APawn::GetTargetableLocation`, returning `Actor.Location + (0, 0, BaseEyeHeight)`**.
+   the mesh defines no `"SnapZoom"` socket, or when its bone is absent), `WillowGame.WillowPawn.GetTargetableLocation`
+   **falls back to `Engine.Pawn.GetTargetableLocation`, returning `Actor.Location + (0, 0, BaseEyeHeight)`**.
 
 **Clean-room Off contract (`phaselock_target.rs:455`):**
 - When both `Mesh` and `BodyClass` are non-null, inspect `Mesh.SkeletalMesh`:
@@ -198,12 +196,12 @@ Inspection of `AWillowPawn::GetTargetableLocation`, its static `FName` initializ
 
 ---
 
-## 3. `Actor.Trace` (`crates/ow-world/src/world/actor_trace.rs`)
+## 3. `Engine.Actor.Trace` (`crates/ow-world/src/world/actor_trace.rs`)
 
 ### 3.1 T2 options: `HitInfo`, `bTraceBulletListeners`, `BulletListenerSource`, and `ExtraTraceFlags` (`actor_trace.rs:127`)
 
-Full inspection of `AActor::execTrace`, `UWorld::SingleLineCheck`, `DetermineCorrectPhysicalMaterial`, and
-`NotifyBulletListeners` settles every T2 option (`UNVERIFIED` in game):
+Full inspection of `Engine.Actor.Trace`, the world single-line trace pass, the hit physical-material lookup, and the
+post-trace bullet-listener notification pass settles every T2 option (`UNVERIFIED` in game):
 
 1. **`ExtraTraceFlags` bit mapping:**
    - Base flags when `bTraceActors` is false: `MOVERS | LEVEL_BSP | WORLD_GEOMETRY | TERRAIN` (`8326`).
@@ -222,22 +220,23 @@ Full inspection of `AActor::execTrace`, `UWorld::SingleLineCheck`, `DetermineCor
      - bit `262144` -> sets `8388608`;
      - bit `524288` -> sets `4194304`;
      - bit `1048576` -> sets `16777216`.
-   - **Every other bit in `ExtraTraceFlags` (not in the 12 bits above) is completely ignored by `AActor::execTrace`.**
+   - **Every other bit in `ExtraTraceFlags` (not in the 12 bits above) is completely ignored by `Engine.Actor.Trace`.**
 2. **`bTraceBulletListeners` and `BulletListenerSource`:**
-   - `AActor::execTrace` passes an empty local bullet-listener hit array into `UWorld::SingleLineCheck`.
-   - Post-trace `NotifyBulletListeners` runs **only when `bTraceBulletListeners` is true or `ExtraTraceFlags` bit
+   - `Engine.Actor.Trace` passes an empty local bullet-listener hit list into the world single-line trace pass.
+   - Post-trace bullet-listener notification runs **only when `bTraceBulletListeners` is true or `ExtraTraceFlags` bit
      `131072` is set**.
    - **When both are clear, `BulletListenerSource` is never read and has zero effect (pure no-op).**
-   - When either is set, `NotifyBulletListeners` iterates the collected bullet-listener hits whose hit fraction is
+   - When either is set, the notification pass iterates the collected bullet-listener hits whose hit fraction is
      `<= Hit.Time` (or all entries when `Hit.Time == 1.0`) and dispatches the listener's script notification event
      passing `BulletListenerSource` (if non-null) or the hit record's own source actor.
 3. **`HitInfo` (`TraceHitInfo` out parameter):**
    - Supplying `HitInfo` adds `TRACE_Material` (`2048`) to the world flag word (requesting surface material resolution
      on a hit; it does not change which BSP polygons or actors are hit).
-   - After `SingleLineCheck`, whenever `HitInfo` was supplied, `execTrace` populates all six fields unconditionally:
-     - `PhysMaterial`: calls `DetermineCorrectPhysicalMaterial(&Hit)`. On a miss (`Hit.Component == None`,
-       `Hit.PhysMaterial == None`, `Hit.Material == None`), this falls back to **`GEngine.DefaultPhysMaterial`**!
-     - `Material`: `Hit.Material->GetMaterial()` if non-null, else `None` (`None` on a miss);
+   - After the world trace, whenever `HitInfo` was supplied, `Engine.Actor.Trace` populates all six fields
+     unconditionally:
+     - `PhysMaterial`: resolved by the hit physical-material lookup. On a miss (`Hit.Component == None`,
+       `Hit.PhysMaterial == None`, `Hit.Material == None`), this falls back to the engine's **`DefaultPhysMaterial`**!
+     - `Material`: the base material of `Hit.Material` when non-null, else `None` (`None` on a miss);
      - `Item`: `Hit.Item` (`-1` on a miss);
      - `LevelIndex`: `Hit.LevelIndex` (`-1` on a miss);
      - `BoneName`: `Hit.BoneName` (`None` on a miss);
@@ -252,49 +251,48 @@ Full inspection of `AActor::execTrace`, `UWorld::SingleLineCheck`, `DetermineCor
   listener collection/notification when `bTraceBulletListeners` or bit `131072` is set), refuse with **`NotPorted`**
   rather than `NotRead`.
 - For `HitInfo`: on a miss, either write the exact miss values (`Material = None`, `Item = -1`, `LevelIndex = -1`,
-  `BoneName = None`, `HitComponent = None`, and `PhysMaterial = GEngine.DefaultPhysMaterial` when available) or refuse
-  with **`NotPorted`** when `GEngine.DefaultPhysMaterial` / `HitInfo` material resolution is absent from the host.
+  `BoneName = None`, `HitComponent = None`, and `PhysMaterial` set to the engine's `DefaultPhysMaterial` when
+  available) or refuse with **`NotPorted`** when the engine's `DefaultPhysMaterial` / `HitInfo` material resolution is
+  absent from the host.
 
-### 3.2 T3: Trace source virtual across all 322 `Actor` classes (`actor_trace.rs:269`)
+### 3.2 T3: Trace source lookup across all 322 `Engine.Actor` classes (`actor_trace.rs:269`)
 
-`AActor::execTrace` calls a single virtual on the receiver actor; if that virtual returns a non-null pointer and that
-object's `Pawn` field is non-null, `execTrace` substitutes that `Pawn` as the `SourceActor` passed to
-`UWorld::SingleLineCheck`.
+`Engine.Actor.Trace` invokes a controller-lookup hook on the receiver actor; if that lookup returns a non-null
+controller whose `Pawn` field is non-null, `Trace` substitutes that `Pawn` as the trace source passed into the world
+single-line trace pass.
 
-An **exhaustive scan of all 322 `AActor`-derived primary vtables** in `Borderlands2.exe` confirms (`UNVERIFIED` in
-game):
+An **exhaustive scan of all 322 `Engine.Actor`-derived classes** in `Borderlands2.exe` confirms (`UNVERIFIED` in game):
 
-- **312 of 322 `AActor` vtables** (including `Actor`, `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`,
+- **312 of 322 `Engine.Actor` classes** (including `Actor`, `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`,
   `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`, `WillowVehicle`, `WillowInteractiveObject`,
-  `WillowProjectile`, and every other non-`Controller` actor): share the constant-null stub (`AActor::GetAController`
-  returns `NULL`), so the trace source is **`this`**.
-- **10 of 322 `AActor` vtables** (`AController` and all 9 of its native subclasses, including `PlayerController`,
-  `AIController`, `WillowPlayerController`, `GearboxMind`, and `WillowMind`): share the `return this` body
-  (`AController::GetAController`), so the trace source is **`this.Pawn` when `this.Pawn != None`, else `this`**.
+  `WillowProjectile`, and every other non-`Controller` actor): return null from the controller-lookup hook, so the
+  trace source is the **receiver itself**.
+- **10 of 322 `Engine.Actor` classes** (`Engine.Controller` and all 9 of its native subclasses, including
+  `PlayerController`, `AIController`, `WillowPlayerController`, `GearboxMind`, and `WillowMind`): return themselves
+  from the controller-lookup hook, so the trace source is **`Pawn` when `Pawn != None`, else the receiver itself**.
 
 **Clean-room Off contract (`actor_trace.rs:269`):**
 - Remove the narrow `WillowAIPawn` / `NATIVE_DESCENDANTS` allowlist completely.
 - For any receiver whose class chain reaches `Engine.Actor`:
   - If the receiver is an `Engine.Controller` subclass, read its `Pawn` field: if non-null (and resident), use that
-    `Pawn` as the trace source; if null, use `this`.
-  - Otherwise, use `this` as the trace source.
+    `Pawn` as the trace source; if null, use the receiver itself.
+  - Otherwise, use the receiver itself as the trace source.
 - If the receiver is an engine-native stand-in class whose super chain does not reach `Engine.Actor` (or if
   `Controller.Pawn` is unresident), refuse with **`NotPorted`** rather than `NotRead`.
 
 ### 3.3 T6: Level BSP hit identity and shortening (`actor_trace.rs:334`, `LEVEL_HIT`)
 
 As recorded in `NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` (PR `#946`, section 2) and re-verified directly through
-`AActor::execTrace` -> `UWorld::SingleLineCheck` -> `UWorld::MultiLineCheck` (`UNVERIFIED` in game):
+`Engine.Actor.Trace` and the world single-line / multi-line trace passes (`UNVERIFIED` in game):
 
-1. When the level BSP pass (`UModel::LineCheck`) hits at fraction `t_bsp` and point `HitLocation`,
-   `UWorld::MultiLineCheck` sets **`Hit.Actor = WorldInfo`** (the world's `AWorldInfo` singleton), records
-   `HitLocation` and `HitNormal`, computes
-   `scale = min(1.0, ((|HitLocation - Start| + 5.0) * t_bsp) / (|HitLocation - Start| + 0.0001))`, and shortens the
-   actor-octree trace endpoint to `Start + (End - Start) * scale`.
+1. When the level BSP line check hits at fraction `t_bsp` and point `HitLocation`, the world multi-line trace pass sets
+   **`Hit.Actor = WorldInfo`** (the world's `Engine.WorldInfo` singleton), records `HitLocation` and `HitNormal`,
+   computes `scale = min(1.0, ((|HitLocation - Start| + 5.0) * t_bsp) / (|HitLocation - Start| + 0.0001))`, and
+   shortens the actor-octree trace endpoint to `Start + (End - Start) * scale`.
 2. Any actor hits collected along the shortened segment have their `Time` multiplied by `scale` and are sorted
    together with the BSP hit using the two-key `(Time ascending, bStartPenetrating true before false)` comparator.
-3. `SingleLineCheck` returns the earliest hit, and `AActor::execTrace` writes its `Location` and `Normal` to the out
-   parameters and returns `Hit.Actor` (`WorldInfo` when the BSP hit wins).
+3. The world single-line trace pass returns the earliest hit, and `Engine.Actor.Trace` writes its `Location` and
+   `Normal` to the out parameters and returns `Hit.Actor` (`WorldInfo` when the BSP hit wins).
 
 **Clean-room Off contract (`actor_trace.rs:334`):**
 - On a level BSP hit from `SpawnCollision`:
@@ -311,16 +309,16 @@ Combining `NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` (PR `#946`, section 3) and
 [NATIVE_FLOOR_TRACE_FLAGS.md](NATIVE_FLOOR_TRACE_FLAGS.md) (sections 3 and 4), all native filtering rules are now
 read (`UNVERIFIED` in game):
 
-1. **`TERRAIN_HANDLING`:** `ATerrain::ShouldTrace` tests **only** the terrain trace bit (`8192`). When bit `8192` is
-   clear, a terrain primitive is skipped (miss); when bit `8192` is set and the swept box meets its bounds, testing
+1. **`TERRAIN_HANDLING`:** `Engine.Terrain.ShouldTrace` tests **only** the terrain trace bit (`8192`). When bit `8192`
+   is clear, a terrain primitive is skipped (miss); when bit `8192` is set and the swept box meets its bounds, testing
    the terrain heightfield itself is an unported collision-geometry layer (**`NotPorted`**).
 2. **`SOURCE_FILTERS`:**
    - **Bidirectional `Owner`-chain exclusion** ([NATIVE_FLOOR_TRACE_FLAGS.md](NATIVE_FLOOR_TRACE_FLAGS.md) section 4):
-     skip any candidate primitive whose owner equals `SourceActor`, lies on `SourceActor`'s `Owner` chain, or has
-     `SourceActor` on its own `Owner` chain.
+     skip any candidate primitive whose owner equals the trace source actor, lies on the source actor's `Owner` chain,
+     or has the source actor on its own `Owner` chain.
    - **`Volume` / `BlockingVolume` / `PhysicsVolume` `bPawnsOnly`** (PR `#946` section 3): when `bPawnsOnly` is set,
-     the volume is tested only when `SourceActor` is an `Engine.Pawn` subclass (and `Volume` skips `Projectile`
-     sources when `bBlockProjectiles` is clear).
+     the volume is tested only when the trace source actor is an `Engine.Pawn` subclass (and `Volume` skips
+     `Projectile` sources when `bBlockProjectiles` is clear).
    - **Per-class `ShouldTrace` and `IsBlockedBy`** ([NATIVE_FLOOR_TRACE_FLAGS.md](NATIVE_FLOOR_TRACE_FLAGS.md)
      section 3): `Actor`, `Pawn`, and `WillowPawn` filter rules (including `bIgnoreAllTraces`, `bWorldGeometry`,
      `BlockActors`, `bBlockActors`, `BlockZeroExtent` / `BlockNonZeroExtent`, and `WillowPawn`'s `MeshComponent` /
@@ -334,10 +332,10 @@ read (`UNVERIFIED` in game):
 
 Matching `NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` (PR `#946`):
 
-1. **`resident` (`actor_trace.rs:138`, T1):** the binary operates strictly on resident `AActor` and
-   `UPrimitiveComponent` pointers and never lazy-loads from disk -> **`NotPorted`**.
-2. **`BAD_QUERY` (`actor_trace.rs:294`):** neither `execTrace`, `SingleLineCheck`, nor `MultiLineCheck` has a NaN,
-   infinity, or negative-extent check; refusing degenerate queries is a host safety boundary -> **`NotPorted`**.
+1. **`resident` (`actor_trace.rs:138`, T1):** the binary operates strictly on resident `Engine.Actor` and
+   `Engine.PrimitiveComponent` objects and never lazy-loads from disk -> **`NotPorted`**.
+2. **`BAD_QUERY` (`actor_trace.rs:294`):** neither `Engine.Actor.Trace` nor the world line-check passes check for NaN,
+   infinity, or negative extents; refusing degenerate queries is a host safety boundary -> **`NotPorted`**.
 3. **`LEVEL_SWEEP` (`actor_trace.rs:333`):** `SpawnCollision` returning unsupported is a host collision-service
    capability boundary -> **`NotPorted`**.
 4. **`STAND_IN_PART` (`actor_trace.rs:383`):** real component classes always have complete super chains ->
@@ -372,4 +370,5 @@ When separate clean-room implementer lanes apply sections 2 and 3, the following
    `DeployableTurretActor`: confirm the possessed controller ignores its pawn's collision while the other two trace as
    themselves, and confirm a BSP floor hit returns `WorldInfo`.
 4. Call `Trace(...)` with a `TraceHitInfo` out variable into empty air: confirm `Item == -1`, `LevelIndex == -1`,
-   `Material == None`, `HitComponent == None`, `BoneName == None`, and `PhysMaterial == GEngine.DefaultPhysMaterial`.
+   `Material == None`, `HitComponent == None`, `BoneName == None`, and `PhysMaterial` equals the engine's
+   `DefaultPhysMaterial`.
