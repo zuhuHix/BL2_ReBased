@@ -3511,3 +3511,80 @@ fn client_apply_rejects_non_finite_template_float_write_free() {
         assert_eq!(Counters::read(&e.vm), before, "non-finite Float refusal must be write-free");
     }
 }
+
+/// Wave 4 Class H hardening (#907): malformed `Translation`, `InstanceDataUnion.Object`, and sibling skeletal
+/// `Attachments` entries propagate `VmError::Script` write-free instead of being swallowed by `.ok()`.
+#[test]
+fn malformed_optional_and_attachment_fields_refuse_write_free() {
+    // 1. Malformed `InstanceDataUnion.Object` (non-object value) on `Kind::Object` refuses write-free.
+    {
+        let mut e = env();
+        let p = pawn_with(&mut e, vec![]);
+        let mut a_obj = attachment(&mut e, A { ty: 4, index: 1, ..A::default() });
+        let mut d = field(&e.vm, &a_obj, "Data", "b").unwrap();
+        set_field(&e.vm, &mut d, "Object", Value::Int(7), "u").unwrap();
+        set_field(&e.vm, &mut a_obj, "Data", d, "b").unwrap();
+        let mut composition = prop(&e.vm, prop_object(&e, p, "BodyClass"), "BodyComposition");
+        set_field(&e.vm, &mut composition, "Attachments", Value::array(vec![a_obj]), "BodyComposition").unwrap();
+        let set = prop(&e.vm, p, "InstanceDataState");
+        let replicated = prop(&e.vm, p, "ReplicatedInstanceDataState");
+        let before = Counters::read(&e.vm);
+        match build(&mut e.vm, Inputs { owner: Some(p), composition, set, replicated, mode: 0 }) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("InstanceDataUnion.Object"), "{message}"),
+            other => panic!("expected VmError::Script for malformed Object, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&e.vm), before, "malformed Object refusal must be write-free");
+    }
+
+    // 2. Malformed `Translation` (non-struct prop) on a SocketComponent refuses write-free in `local_offset_of`.
+    {
+        let mut e = env();
+        let sock_comp_cls = class(&mut e.vm, SOCKET_COMPONENT, e.actor_component, &[
+            ("SocketName", PropKind::Name),
+            ("Translation", PropKind::Int),
+        ]);
+        let sc = make(&mut e.vm, sock_comp_cls, "BadOffsetSock");
+        let sn = name(&mut e.vm, "BackMount");
+        put(&mut e.vm, sc, "SocketName", sn);
+        put(&mut e.vm, sc, "Translation", Value::Int(12));
+        let kid_tpl = make(&mut e.vm, e.cylinder, "OffsetKid");
+        let a0 = attachment(&mut e, A { template: Some(kid_tpl), socket: "BackMount", index: 1, ..A::default() });
+        let p = pawn_with(&mut e, vec![a0]);
+        put(&mut e.vm, p, "Components", Value::array(vec![Value::Object(Some(sc))]));
+        let before = Counters::read(&e.vm);
+        match run(&mut e, p) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("Translation"), "{message}"),
+            other => panic!("expected VmError::Script for malformed Translation, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&e.vm), before, "malformed Translation refusal must be write-free");
+    }
+
+    // 3. Malformed `Attachment` entry in a sibling skeletal component's `Attachments` during REBUILD refuses write-free.
+    {
+        let mut e = env();
+        let cyl = make(&mut e.vm, e.cylinder, "RebuildCyl");
+        let a = attachment(&mut e, A { template: Some(cyl), index: 1, ..A::default() });
+        let p = pawn_with(&mut e, vec![a]);
+        run(&mut e, p).unwrap();
+
+        let bad_skel_cls = class(&mut e.vm, "Test.ToyBadAttachSkel", e.skeletal, &[
+            ("Attachments", PropKind::Array(Box::new(PropKind::Int))),
+        ]);
+        let bad_skel = make(&mut e.vm, bad_skel_cls, "SiblingBadAttach");
+        put(&mut e.vm, bad_skel, "Attachments", Value::array(vec![Value::Int(99)]));
+
+        let mut comps = prop(&e.vm, p, "Components").elements().unwrap().to_vec();
+        comps.push(Value::Object(Some(bad_skel)));
+        put(&mut e.vm, p, "Components", Value::array(comps));
+
+        let composition = prop(&e.vm, prop_object(&e, p, "BodyClass"), "BodyComposition");
+        let set_after = prop(&e.vm, p, "InstanceDataState");
+        let rep_after = prop(&e.vm, p, "ReplicatedInstanceDataState");
+        let before = Counters::read(&e.vm);
+        match build(&mut e.vm, Inputs { owner: Some(p), composition, set: set_after, replicated: rep_after, mode: 0 }) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("Attachment"), "{message}"),
+            other => panic!("expected VmError::Script for malformed Attachment entry, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&e.vm), before, "malformed sibling Attachment refusal must be write-free");
+    }
+}

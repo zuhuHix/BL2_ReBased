@@ -265,33 +265,58 @@ fn kind_of(vm: &Vm, type_enum: Option<ow_object::ids::EnumId>, n: u8) -> Kind {
     }
 }
 
-/// Reads struct field `name` of `v`.
-pub(crate) fn field(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<Value, VmError> {
+/// Reads optional scalar struct field `name` of `v`.
+/// Returns `Ok(None)` only when `v` is a valid struct with a known layout that does not declare `name`.
+/// Malformed struct values, missing layouts, non-scalar `array_dim != 1`, and truncated field vectors return `Err`.
+pub(crate) fn optional_field(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<Option<Value>, VmError> {
     let s = v.as_struct().ok_or_else(|| script(format!("{what} is not a struct")))?;
-    let id = vm.space.names.find(name).ok_or_else(|| script(format!("{what} has no {name}")))?;
-    let (index, _) = vm
+    let layout = vm
         .space
         .classes
         .struct_layout(s.ty)
-        .and_then(|l| l.field(id))
+        .ok_or_else(|| script(format!("{what} has no struct layout")))?;
+    let Some((index, decl)) = vm.space.names.find(name).and_then(|id| layout.field(id)) else {
+        return Ok(None);
+    };
+    if decl.array_dim != 1 {
+        return Err(script(format!("{what}.{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let val = usize::try_from(index)
+        .ok()
+        .and_then(|i| s.fields.get(i).cloned())
         .ok_or_else(|| script(format!("{what} has no {name}")))?;
-    usize::try_from(index).ok().and_then(|i| s.fields.get(i).cloned()).ok_or_else(|| script(format!("{what} has no {name}")))
+    Ok(Some(val))
 }
 
-/// Writes struct field `name` of `v`.
+/// Reads required scalar struct field `name` of `v`.
+pub(crate) fn field(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<Value, VmError> {
+    optional_field(vm, v, name, what)?.ok_or_else(|| script(format!("{what} has no {name}")))
+}
+
+/// Writes scalar struct field `name` of `v`.
 pub(crate) fn set_field(vm: &Vm, v: &mut Value, name: &str, x: Value, what: &str) -> Result<(), VmError> {
     let ty = v.as_struct().ok_or_else(|| script(format!("{what} is not a struct")))?.ty;
     let id = vm.space.names.find(name).ok_or_else(|| script(format!("{what} has no {name}")))?;
-    let (index, _) = vm
+    let (index, decl) = vm
         .space
         .classes
         .struct_layout(ty)
         .and_then(|l| l.field(id))
         .ok_or_else(|| script(format!("{what} has no {name}")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{what}.{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     let s = v.struct_mut().ok_or_else(|| script(format!("{what} is not a struct")))?;
     let slot = usize::try_from(index).ok().and_then(|i| s.fields.get_mut(i)).ok_or_else(|| script(format!("{what} has no {name}")))?;
     *slot = x;
     Ok(())
+}
+
+fn optional_object(v: &Value, what: &str) -> Result<Option<ObjRef>, VmError> {
+    match v {
+        Value::Object(o) => Ok(*o),
+        other => Err(script(format!("{what} is not an object ({other:?})"))),
+    }
 }
 
 fn object_of(v: &Value) -> Option<ObjRef> {
@@ -1052,9 +1077,19 @@ fn write_socket_attach(vm: &mut Vm, parent: ObjRef, child: ObjRef, sa: &SocketAt
     let class = vm.space.heap.get(parent)?.class;
     let p = vm.space.prop(class, "Attachments").ok_or_else(|| script(format!("{} has no Attachments", class_path(vm, class))))?;
     let mut list = vm.space.read(parent, PropAddr::scalar(p))?.clone();
-    let at = list.elements().and_then(|items| {
-        items.iter().position(|v| field(vm, v, "Component", "Attachment").is_ok_and(|c| object_of(&c) == Some(child)))
-    });
+    let at = if let Some(items) = list.elements() {
+        let mut found = None;
+        for (idx, v) in items.iter().enumerate() {
+            let c = field(vm, v, "Component", "Attachment")?;
+            if optional_object(&c, "Attachment.Component")? == Some(child) {
+                found = Some(idx);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
     let items = list.array_mut().ok_or_else(|| script(format!("{}.Attachments is not an array", class_path(vm, class))))?;
     match at {
         Some(i) => items[i] = e,
@@ -1073,15 +1108,17 @@ fn local_offset_of(vm: &Vm, o: ObjRef) -> Result<([f32; 3], [i32; 3]), VmError> 
     let mut rot = [0i32; 3];
     if let Some(v) = read_prop(vm, o, "Translation")? {
         for (slot, axis) in loc.iter_mut().zip(["X", "Y", "Z"]) {
-            if let Ok(Value::Float(f)) = field(vm, &v, axis, "Translation") {
-                *slot = f;
+            match field(vm, &v, axis, "Translation")? {
+                Value::Float(f) => *slot = f,
+                other => return Err(script(format!("Translation.{axis} is not a float ({other:?})"))),
             }
         }
     }
     if let Some(v) = read_prop(vm, o, "Rotation")? {
         for (slot, axis) in rot.iter_mut().zip(["Pitch", "Yaw", "Roll"]) {
-            if let Ok(Value::Int(i)) = field(vm, &v, axis, "Rotation") {
-                *slot = i;
+            match field(vm, &v, axis, "Rotation")? {
+                Value::Int(i) => *slot = i,
+                other => return Err(script(format!("Rotation.{axis} is not an int ({other:?})"))),
             }
         }
     }
@@ -1125,8 +1162,8 @@ fn plan_rebuild(
                 teardown.push(Teardown::Component(comp));
             }
             Kind::Object => {
-                if let Ok(v) = field(vm, entry, "Object", "InstanceDataUnion")
-                    && let Some(obj) = object_of(&v)
+                if let Some(v) = optional_field(vm, entry, "Object", "InstanceDataUnion")?
+                    && let Some(obj) = optional_object(&v, "InstanceDataUnion.Object")?
                 {
                     let o_class = vm.space.heap.get(obj)?.class;
                     if is_a(vm, o_class, SKEL_CONTROL_BASE) {
@@ -1135,8 +1172,8 @@ fn plan_rebuild(
                 }
             }
             Kind::Actor => {
-                if let Ok(v) = field(vm, entry, "Object", "InstanceDataUnion")
-                    && object_of(&v).is_some()
+                if let Some(v) = optional_field(vm, entry, "Object", "InstanceDataUnion")?
+                    && optional_object(&v, "InstanceDataUnion.Object")?.is_some()
                 {
                     return Err(NotYet::not_ported(REBUILD, RECORD_GAPS).into());
                 }
@@ -1282,11 +1319,13 @@ fn detach_unattached_component(vm: &mut Vm, owner: ObjRef, comp: ObjRef) -> Resu
                 {
                     let alist = vm.space.read(other, PropAddr::scalar(ap))?.clone();
                     if let Some(entries) = alist.elements() {
-                        let kept_a: Vec<Value> = entries
-                            .iter()
-                            .filter(|e| field(vm, e, "Component", "Attachment").ok().and_then(|c| object_of(&c)) != Some(comp))
-                            .cloned()
-                            .collect();
+                        let mut kept_a = Vec::with_capacity(entries.len());
+                        for e in entries {
+                            let c = field(vm, e, "Component", "Attachment")?;
+                            if optional_object(&c, "Attachment.Component")? != Some(comp) {
+                                kept_a.push(e.clone());
+                            }
+                        }
                         if kept_a.len() != entries.len() {
                             vm.space.write(other, PropAddr::scalar(ap), Value::array(kept_a))?;
                         }
@@ -1430,7 +1469,9 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
             let mask = if width >= 32 { u32::MAX } else { (1u32 << width).saturating_sub(1) };
             let mut val = (active_switch_values.wrapping_shr(bit_off & 31)) & mask;
             bit_off = bit_off.saturating_add(width);
-            let max_sw = field(vm, &a.data, "MaxSwitchValue", "InstanceDataUnion").ok().map(|v| u32::from(byte(&v))).unwrap_or(0);
+            let max_sw = optional_field(vm, &a.data, "MaxSwitchValue", "InstanceDataUnion")?
+                .map(|v| u32::from(byte(&v)))
+                .unwrap_or(0);
             if max_sw != 0 && val > max_sw {
                 val = 0;
             }
@@ -1459,6 +1500,19 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
             let oc = vm.space.heap.get(other)?.class;
             if is_a(vm, oc, SKELETAL) {
                 require_resident(vm, other)?;
+                if let Some(ap) = vm.space.prop(oc, "Attachments") {
+                    let adecl = vm.space.classes.decl(ap).ok_or_else(|| script("Attachments has no declaration".into()))?;
+                    if adecl.array_dim != 1 {
+                        return Err(script(format!("Attachments has array_dim {}, expected scalar (1)", adecl.array_dim)));
+                    }
+                    let alist = vm.space.read(other, PropAddr::scalar(ap))?;
+                    if let Some(entries) = alist.elements() {
+                        for e in entries {
+                            let c = field(vm, e, "Component", "Attachment")?;
+                            optional_object(&c, "Attachment.Component")?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1492,7 +1546,10 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
         match a.kind {
             Kind::Plain | Kind::Actor | Kind::Unknown(_) => made.push(Made::No),
             Kind::Object => {
-                let obj = field(vm, &a.data, "Object", "InstanceDataUnion").ok().and_then(|v| object_of(&v));
+                let obj = optional_field(vm, &a.data, "Object", "InstanceDataUnion")?
+                    .map(|v| optional_object(&v, "InstanceDataUnion.Object"))
+                    .transpose()?
+                    .flatten();
                 let Some(obj) = obj else {
                     made.push(Made::No);
                     continue;
@@ -1509,12 +1566,17 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                 return Err(NotYet::layer_absent(OBJECT_TEMPLATES, ANIM_LAYER, RECORD_GAPS).into());
             }
             Kind::ActorTemplate | Kind::PickupTemplate => {
-                let obj = field(vm, &a.data, "Object", "InstanceDataUnion").ok().and_then(|v| object_of(&v));
+                let obj = optional_field(vm, &a.data, "Object", "InstanceDataUnion")?
+                    .map(|v| optional_object(&v, "InstanceDataUnion.Object"))
+                    .transpose()?
+                    .flatten();
                 let Some(obj) = obj else {
                     made.push(Made::No);
                     continue;
                 };
-                let rep = field(vm, &a.data, "Replication", "InstanceDataUnion").ok().map(|v| byte(&v)).unwrap_or(0);
+                let rep = optional_field(vm, &a.data, "Replication", "InstanceDataUnion")?
+                    .map(|v| byte(&v))
+                    .unwrap_or(0);
                 if rep == 0 && is_net_client(vm, owner)? {
                     made.push(Made::No);
                     continue;
@@ -1526,10 +1588,10 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                 return Err(NotYet::not_ported(OBJECT_TEMPLATES, RECORD_GAPS).into());
             }
             Kind::Switch => {
-                let val = switch_overrides
-                    .get(&idx)
-                    .copied()
-                    .unwrap_or_else(|| field(vm, &a.data, "Int", "InstanceDataUnion").map(|v| int(&v)).unwrap_or(0));
+                let val = match switch_overrides.get(&idx) {
+                    Some(&v) => v,
+                    None => int(&field(vm, &a.data, "Int", "InstanceDataUnion")?),
+                };
                 made.push(Made::Switch { parent, value: val });
             }
             Kind::Custom => made.push(Made::Custom),
