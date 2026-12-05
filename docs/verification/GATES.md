@@ -173,6 +173,23 @@ to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 deat
 `WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
 No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
 
+**ANALYST-ITEM-POOL-ROLL-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-item-pool-roll-gaps from main
+5ecc6d82, rebased onto ef0b55b3e):** AI-assisted (Antigravity). NATIVE_ITEM_POOL_ROLL_GAPS.md supplies evidence for
+future `ParityMode::Off` implementation of all seven remaining `NotRead` loot-pool roll gaps in
+`crates/ow-items/src/pools.rs`: (1) `KeyedItemPoolDefinition` runtime build via `WillowGlobals`
+(`PlayerClassIdentifiers` + `LegacyPlayerClassIdentifiers` `CharacterCustomizations` keyed by `Key`, empty fallback on
+unmatched keys); (2) class mod pool runtime fill triggers (`WillowGlobals` init/teardown guarded by
+`bClassDropsInitialized`, loaded-object scan of all installed Vault Hunter classes including DLC `*_SF.upk`
+Mechromancer/Psycho, and DLC mount/unmount refresh); (3) `GetUncommonChestItemPoolWeightMultiplier` rules and cooked
+`BalanceMod_PT3` values (`1.0` PT1, `0.45` PT2, `0.18`/`0.075`/`0.0375` PT3, `1e-8` clamp); (4)
+`GetAmmoDropsPerPlayerMultiplier` bounds (no clamp/wrap, `3.0` from level 50 in PT3, no `1e-8` clamp); (5)
+`WillowPawn.AddPoolItems` readied roll (`PoolProbability` tested via `chance > 0.0` and `FRand() <= chance`, no ammo
+multiplier); (6) single-precision draw past every interval (returns `false`, skips spawn for that iteration, sets
+overall return `false`, no retry or last-entry fallback); and (7) cooked class and `UScriptStruct` defaults
+(`ItemPoolInfo.PoolProbability = 0.0`, `BalancedInventoryData.Probability = 1.0`, `bDropOnDeath = true`,
+`Default__ItemPoolDefinition.Quantity = 1.0`). No Hub rulings required; no code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-49.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
