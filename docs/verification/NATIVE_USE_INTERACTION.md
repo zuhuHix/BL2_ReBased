@@ -193,7 +193,10 @@ evaluation calls them (arguments, how the results are used) and from the code be
 | usable by this user | extra eligibility | always true |
 
 For `WillowInteractiveObject` and the other implementers the table is separate and was not read (`WillowInteractiveObject.IsComponentUsable`
-stays open, see G4).
+stays open, see G4). **Read since (2026-12-05, decision `2026-12-05-113`):**
+[NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 2 records
+the `IUsable` cost-query implementation for all 28 classes across the 5 root trees and
+`WillowInteractiveObject.IsComponentUsable` (identical to `WillowAIPawn.IsComponentUsable`; `UNVERIFIED` in game).
 
 - **Where the data comes from for Marcus:** the AI class `GD_Marcus.Character.CharClass_Marcus` has `bUsable` true (copied into the
   pawn's `bUsable[0]` when the mind applies the class defaults; `bSecondaryUsable` into `bUsable[1]`) and `UsableIconDef` =
