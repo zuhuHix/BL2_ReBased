@@ -6,14 +6,15 @@
 //! Antigravity). **UNVERIFIED** in the running game.
 
 use ow_core::NotYet;
-use ow_defs::store::DefError;
+use ow_defs::store::{DefError, DefStore};
+use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::reflect::ReflectError;
 use ow_object::value::Value;
 
 use super::{RECORD, native_stand_in};
-use crate::api::{AttrError, ContextResolver, EvalCx, WorldParts};
+use crate::api::{AttrError, ContextResolver, EvalCx, ReadOnlyAttrWorld, WorldParts};
 use crate::registry::AttributeSystem;
 
 /// The balanced-actor interface. NATIVE_CONTROLLER_HELPERS.md and NATIVE_INVENTORY_SORT.md name it `IBalancedActor`;
@@ -58,6 +59,25 @@ impl ContextResolver for BalancedActor {
         let Some(s) = source else { return Ok(None) };
         let mut visited = Vec::new();
         query_balanced_actor(cx.world.parts(), s, &mut visited)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        let Some(s) = source else { return Ok(None) };
+        let implements = implements_interface_read_only(
+            world.space(),
+            world.defs(),
+            s,
+            BALANCED_ACTOR_INTERFACE,
+            WHO,
+        )?;
+        Ok(implements.then_some(s))
     }
 }
 
@@ -249,4 +269,84 @@ pub fn implements_interface(
         }
     }
     Ok(false)
+}
+
+/// Strictly read-only, load-free counterpart to [`implements_interface`]: inspects only resident classes and resolved
+/// interface-table entries in `DefStore::code()` without loading packages or mutating `DefStore`. Refuses `NotRead`
+/// when `interface` is not resident in a non-empty store or when the source's class chain has an unresolved or missing
+/// interface-table entry.
+pub fn implements_interface_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    o: ObjRef,
+    interface: &str,
+    who: &str,
+) -> Result<bool, AttrError> {
+    let class = space.heap.get(o)?.class;
+    let Some(defs) = defs else {
+        return Err(NotYet::layer_absent(
+            format!("{who}: the interface table of the source's class (this world has no definition store)"),
+            "ow-defs",
+            RECORD,
+        )
+        .into());
+    };
+    let code = defs.code();
+    let iface_key = code
+        .classes()
+        .find(|(_, info)| info.path.eq_ignore_ascii_case(interface))
+        .map(|(k, _)| k);
+    let key = match iface_key {
+        Some(k) => Some(k),
+        None if defs.packages().indexed_package_count() == 0 => None,
+        None => {
+            return Err(NotYet::not_read(
+                format!(
+                    "{who}: interface {interface} is not resident in the code index (read-only query cannot load it)"
+                ),
+                RECORD,
+            )
+            .into());
+        }
+    };
+    let implements = match (key, code.key_of(class)) {
+        (Some(iface_k), Some(class_k)) => match code.implements_resolved_chain(class_k, iface_k) {
+            Ok(true) => true,
+            Ok(false) => {
+                if let Some(at) = code.interface_target_missing(class_k) {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{who}: the interface table of {} has a missing target entry (cannot settle {interface} read-only)",
+                            code.class(at).path
+                        ),
+                        RECORD,
+                    )
+                    .into());
+                }
+                false
+            }
+            Err(at) => {
+                return Err(NotYet::not_read(
+                    format!(
+                        "{who}: the interface table of {} has an unresolved entry (read-only query cannot resolve {interface})",
+                        code.class(at).path
+                    ),
+                    RECORD,
+                )
+                .into());
+            }
+        },
+        _ => false,
+    };
+    if implements {
+        return Ok(true);
+    }
+    match native_stand_in(space, class) {
+        Some(path) => Err(NotYet::not_read(
+            format!("{who}: whether an object of the native stand-in class {path} implements {interface}"),
+            RECORD,
+        )
+        .into()),
+        None => Ok(false),
+    }
 }

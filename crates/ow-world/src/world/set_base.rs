@@ -73,7 +73,7 @@ fn script(message: String) -> VmError {
     VmError::Script { function: WHAT.to_string(), message: format!("{WHAT}: {message}") }
 }
 
-fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+pub(crate) fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
@@ -335,6 +335,19 @@ pub(crate) fn run_with_notify(
         Err(e) if marks(vm) != entry => Err(crate::pools::after_partial_writes(e)),
         Err(e) => Err(e),
     }
+}
+
+/// `SetBase(None, , None, 'None')` preflight alone (load-free, write-free), for `Actor.Destroy` unbasing
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2; UNVERIFIED).
+pub(crate) fn preflight_unbase(vm: &Vm, actor: ObjRef) -> Result<(), VmError> {
+    preflight(vm, actor, None, None, &Value::Name(ow_object::ids::NameId::NONE))
+}
+
+/// `SetBase(None, , None, 'None')` commit (re-checking live state, clearing `Base`/`BaseSkelComponent`/`BaseBoneName`,
+/// detaching from old base's `Attached`, and firing `Detach` + `BaseChange`), for `Actor.Destroy` unbasing
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2; UNVERIFIED).
+pub(crate) fn commit_unbase(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
+    run_with_notify(vm, actor, None, None, &Value::Name(ow_object::ids::NameId::NONE), true)
 }
 
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
