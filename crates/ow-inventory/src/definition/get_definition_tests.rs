@@ -313,3 +313,36 @@ fn reference_leaves_it_unbound() {
         other => panic!("expected UnboundNative, got {other:?}"),
     }
 }
+
+#[test]
+fn mistyped_definition_data_struct_is_rejected_write_free() {
+    let mut w = world(ParityMode::Off);
+    let obj_cls = w.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut bad_field = PropertyDecl::new(
+        w.vm.space.names.intern("WeaponTypeDefinition"),
+        PropKind::Object { class: obj_cls },
+    );
+    bad_field.array_dim = 2;
+    let wrong_struct = w
+        .vm
+        .space
+        .classes
+        .define_struct("Test.WrongDefData", None, vec![bad_field])
+        .unwrap();
+    let d = w.def();
+    let wdata = w.wdata;
+    let g = w.inventory("WillowGame.WillowWeapon", wdata, &[Some(d), None]);
+    let cls = w.vm.space.heap.get(g).unwrap().class;
+    let p = w.vm.space.prop(cls, "DefinitionData").unwrap();
+    // Inject a mistyped struct value whose StructId differs from the declared DefinitionData struct.
+    *w.vm.space.slot_mut(g, PropAddr::scalar(p)).unwrap() = Value::Struct(Rc::new(ow_object::value::StructValue {
+        ty: wrong_struct,
+        fields: vec![Value::Object(Some(d))],
+    }));
+    let before = w.vm.space.heap.committed_writes();
+    match inventory_definition_of(&w.vm, g) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("DefinitionData"), "{message}"),
+        other => panic!("expected VmError::Script for mistyped DefinitionData struct, got {other:?}"),
+    }
+    assert_eq!(w.vm.space.heap.committed_writes(), before, "mistyped struct refusal must be write-free");
+}

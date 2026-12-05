@@ -43,7 +43,7 @@ use std::rc::Rc;
 use ow_attr::api::EvalCx;
 use ow_core::ParityMode;
 use ow_core::rand::{CrtStream, Rand15};
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -291,6 +291,21 @@ fn read_definition_data_object(
         }
     }
     let data = vm.space.read(me, PropAddr::scalar(prop))?.clone();
+    match data.as_struct() {
+        Some(s) if s.ty == ty => {}
+        Some(s) => {
+            return Err(bad(
+                native,
+                format!("DefinitionData holds struct {:?}, expected {ty:?}", s.ty),
+            ));
+        }
+        None => {
+            return Err(bad(
+                native,
+                format!("DefinitionData holds {}, expected a struct", data.kind_name()),
+            ));
+        }
+    }
     match field(vm, &data, field_name)? {
         Value::Object(o) => Ok(o),
         other => Err(bad(
@@ -330,16 +345,18 @@ fn require_inventory_definition_class(
     Ok(())
 }
 
-/// Hydrates `obj` from `vm.defs` only if unloaded; returns `true` if a load ran.
+/// Hydrates `obj` from `vm.defs` if unloaded, or re-surfaces its cached load error if previously failed; returns
+/// `true` if a load ran.
 fn hydrate_if_unloaded(vm: &mut Vm, obj: ObjRef) -> Result<bool, VmError> {
-    if !vm.defs.is_unloaded(&vm.space, obj) {
+    let failed = vm.defs.is_failed(&vm.space, obj);
+    if !failed && !vm.defs.is_unloaded(&vm.space, obj) {
         return Ok(false);
     }
     let r = vm.defs.ensure_loaded(&mut vm.space, obj);
     let log = vm.defs.take_log();
     vm.log.extend(log);
     r?;
-    Ok(true)
+    Ok(!failed)
 }
 
 fn require_scalar_bool_prop(vm: &Vm, obj: ObjRef, name: &str, native: &str) -> Result<PropId, VmError> {
@@ -382,7 +399,11 @@ fn require_form_of_currency_prop(vm: &Vm, definition: ObjRef, native: &str) -> R
     }
 }
 
-fn require_monetary_value_prop(vm: &Vm, definition: ObjRef, native: &str) -> Result<PropId, VmError> {
+fn require_monetary_value_prop(
+    vm: &Vm,
+    definition: ObjRef,
+    native: &str,
+) -> Result<(PropId, StructId), VmError> {
     let class = vm.space.heap.get(definition)?.class;
     let prop = vm
         .space
@@ -429,7 +450,7 @@ fn require_monetary_value_prop(vm: &Vm, definition: ObjRef, native: &str) -> Res
             }
         }
     }
-    Ok(prop)
+    Ok((prop, ty))
 }
 
 fn this(c: &NativeCall<'_>, native: &str) -> Result<ObjRef, VmError> {
@@ -513,7 +534,7 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
     };
     // Write-free, load-free schema preflight before any hydration or evaluation.
     require_inventory_definition_class(vm, definition, NATIVE)?;
-    let monetary_prop = require_monetary_value_prop(vm, definition, NATIVE)?;
+    let (monetary_prop, monetary_ty) = require_monetary_value_prop(vm, definition, NATIVE)?;
     let currency_prop = require_form_of_currency_prop(vm, definition, NATIVE)?;
 
     let marks = |vm: &Vm| {
@@ -529,6 +550,21 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
         .space
         .read(definition, PropAddr::scalar(monetary_prop))?
         .clone();
+    match raw.as_struct() {
+        Some(s) if s.ty == monetary_ty => {}
+        Some(s) => {
+            return Err(bad(
+                NATIVE,
+                format!("MonetaryValue holds struct {:?}, expected {monetary_ty:?}", s.ty),
+            ));
+        }
+        None => {
+            return Err(bad(
+                NATIVE,
+                format!("MonetaryValue holds {}, expected a struct", raw.kind_name()),
+            ));
+        }
+    }
     let init = ow_attr::eval::init_data(&vm.space, &raw)?;
     // Evaluate MonetaryValue before checking FormOfCurrency so any attribute-evaluator NotYet surfaces even when
     // FormOfCurrency >= 13. Context is the inventory itself (NATIVE_INVENTORY_VALUE.md section 3).
