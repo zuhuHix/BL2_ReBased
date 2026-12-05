@@ -563,3 +563,94 @@ fn find_touching_actors_checks_touching_list_and_base_chain() {
     let bad = x.vm.space.alloc(bad_touch_cls, "Bad", None, Origin::Runtime).unwrap();
     assert!(matches!(super::after_pre_begin_play(&x.vm, bad, true, &zero_loc, &zero_loc), Err(VmError::Script { .. })));
 }
+
+#[test]
+fn find_touching_actors_rejects_unsound_actor_region_and_static_arrays() {
+    let mut s = ObjectSpace::new();
+    let object = s.classes.define("Core.Object", None, vec![]).unwrap();
+    let obj = PropKind::Object { class: object };
+    let d = |s: &mut ObjectSpace, n: &str, k: PropKind| PropertyDecl::new(s.names.intern(n), k);
+    let vec_fields = vec![
+        d(&mut s, "X", PropKind::Float),
+        d(&mut s, "Y", PropKind::Float),
+        d(&mut s, "Z", PropKind::Float),
+    ];
+    let vec_id = s.classes.define_struct("Core.Object.Vector", None, vec_fields).unwrap();
+    let prim_decls = vec![d(&mut s, "CollideActors", PropKind::Bool)];
+    let primitive = s.classes.define("Engine.PrimitiveComponent", Some(object), prim_decls).unwrap();
+    let cyl_decls = vec![
+        d(&mut s, "CollisionRadius", PropKind::Float),
+        d(&mut s, "CollisionHeight", PropKind::Float),
+    ];
+    let cylinder = s.classes.define("Engine.CylinderComponent", Some(primitive), cyl_decls).unwrap();
+    let actor_decls = vec![
+        d(&mut s, "bDeleteMe", PropKind::Bool),
+        d(&mut s, "bCollideActors", PropKind::Bool),
+        d(&mut s, "Base", obj.clone()),
+        d(&mut s, "CollisionComponent", obj.clone()),
+        d(&mut s, "Components", PropKind::Array(Box::new(obj.clone()))),
+        d(&mut s, "Touching", PropKind::Array(Box::new(obj))),
+    ];
+    let actor_cls = s.classes.define("Engine.Actor", Some(object), actor_decls).unwrap();
+    let mut static_collide = d(&mut s, "bCollideActors", PropKind::Bool);
+    static_collide.array_dim = 2;
+    let bad_other_cls = s.classes.define("Test.StaticCollideActor", Some(actor_cls), vec![static_collide]).unwrap();
+
+    let mut x = Fx { vm: vm_of(s) };
+    x.vm.add_service(crate::actors::Actors::new(actor_cls)).unwrap();
+    super::install_collision(&mut x.vm, std::rc::Rc::new(OneBounds(Some(Bounds { min: [500.0; 3], max: [510.0; 3] })))).unwrap();
+    let wi = x.obj("Engine.Actor");
+    let a = x.obj("Engine.Actor");
+    let cyl = x.vm.space.alloc(cylinder, "Cyl", None, Origin::Runtime).unwrap();
+    x.set(cyl, "CollisionRadius", Value::Float(10.0));
+    x.set(cyl, "CollisionHeight", Value::Float(20.0));
+    x.set(a, "CollisionComponent", Value::Object(Some(cyl)));
+    let other = x.obj("Engine.Actor");
+    let p = x.vm.space.alloc(primitive, "P", None, Origin::Runtime).unwrap();
+    x.set(p, "CollideActors", Value::Bool(true));
+    x.set(other, "bCollideActors", Value::Bool(true));
+    x.set(other, "CollisionComponent", Value::Object(Some(p)));
+    let list = crate::actors::actors_of(&x.vm).unwrap();
+    list.borrow_mut().place_world_info(wi).unwrap();
+    list.borrow_mut().place(a).unwrap();
+    list.borrow_mut().place(other).unwrap();
+
+    let vec_val = |x: f32, y: f32, z: f32| {
+        Value::Struct(std::rc::Rc::new(ow_object::value::StructValue {
+            ty: vec_id,
+            fields: vec![Value::Float(x), Value::Float(y), Value::Float(z)],
+        }))
+    };
+    let before = x.vm.space.heap.committed_writes();
+    // Sound distant actor region passes.
+    super::after_pre_begin_play(&x.vm, a, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap();
+    // NaN location must NOT silently skip the colliding actor via `!bounds.meets(&region)`.
+    let VmError::NotYet(nan_err) =
+        super::after_pre_begin_play(&x.vm, a, true, &vec_val(f32::NAN, 0.0, 0.0), &Value::None).unwrap_err()
+    else {
+        panic!("expected NotYet::NotPorted for NaN actor location");
+    };
+    assert_eq!((nan_err.missing, nan_err.record), (Missing::NotPorted, crate::world::actor_trace::RECORD));
+    assert!(nan_err.what.contains(super::INVALID_BOUNDS), "{}", nan_err.what);
+    // Negative cylinder radius (unsound inverted bounds) must also refuse with INVALID_BOUNDS.
+    x.set(cyl, "CollisionRadius", Value::Float(-5.0));
+    let VmError::NotYet(neg_err) =
+        super::after_pre_begin_play(&x.vm, a, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap_err()
+    else {
+        panic!("expected NotYet::NotPorted for negative cylinder radius");
+    };
+    assert_eq!((neg_err.missing, neg_err.record), (Missing::NotPorted, crate::world::actor_trace::RECORD));
+    assert!(neg_err.what.contains(super::INVALID_BOUNDS), "{}", neg_err.what);
+    assert_eq!(x.vm.space.heap.committed_writes(), before + 1);
+
+    // Static-array bCollideActors on another actor returns VmError::Script write-free.
+    let bad_other = x.vm.space.alloc(bad_other_cls, "BadOther", None, Origin::Runtime).unwrap();
+    list.borrow_mut().place(bad_other).unwrap();
+    x.set(cyl, "CollisionRadius", Value::Float(10.0));
+    let before_static = x.vm.space.heap.committed_writes();
+    assert!(matches!(
+        super::after_pre_begin_play(&x.vm, a, true, &vec_val(0.0, 0.0, 0.0), &Value::None),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(x.vm.space.heap.committed_writes(), before_static);
+}

@@ -266,6 +266,38 @@ fn scalar_object_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Opt
     object(space, o, field)
 }
 
+fn scalar_bool_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    if let Some(p) = space.prop(class, field) {
+        let decl = space.classes.decl(p);
+        if decl.is_none_or(|d| !matches!(d.kind, PropKind::Bool) || d.array_dim != 1) {
+            return Err(VmError::Script {
+                function: field.to_string(),
+                message: format!("{}.{field} must be a scalar bool property", class_path(space, o)?),
+            });
+        }
+    }
+    flag(space, o, field)
+}
+
+fn scalar_object_array_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
+    let class = space.heap.get(o)?.class;
+    if let Some(p) = space.prop(class, field) {
+        let decl = space.classes.decl(p);
+        let valid = decl.is_some_and(|d| {
+            d.array_dim == 1
+                && matches!(&d.kind, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Object { .. }))
+        });
+        if !valid {
+            return Err(VmError::Script {
+                function: field.to_string(),
+                message: format!("{}.{field} must be a dynamic array of objects", class_path(space, o)?),
+            });
+        }
+    }
+    objects(space, o, field)
+}
+
 fn scalar_float_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<f32, VmError> {
     let class = space.heap.get(o)?.class;
     if let Some(p) = space.prop(class, field) {
@@ -513,7 +545,7 @@ fn xyz(space: &ObjectSpace, v: &Value) -> Result<[usize; 3], VmError> {
 
 fn vector(space: &ObjectSpace, v: &Value) -> Result<[f32; 3], VmError> {
     let at = xyz(space, v)?;
-    let s = v.as_struct().expect("checked by xyz");
+    let s = v.as_struct().ok_or_else(|| location_error("is not a vector".to_string()))?;
     let mut out = [0.0; 3];
     for (k, i) in at.iter().enumerate() {
         out[k] = match s.fields.get(*i) {
@@ -932,6 +964,13 @@ fn is_based_on(vm: &Vm, child: ObjRef, target: ObjRef) -> Result<bool, VmError> 
 /// potentially overlapping colliding primitive; otherwise refuses with `NotYet { NotPorted }`.
 fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), VmError> {
     let space = &vm.space;
+    if !is_resident_full(vm, actor)? {
+        return Err(NotYet::not_ported(
+            format!("{RELOCATION}: FindTouchingActors encountered an unloaded live actor"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let actor_class = space.heap.get(actor)?.class;
     let actor_who = name(space, actor)?;
     let actor_named = format!("{RELOCATION}: the data of live actor {actor_who}, which is not loaded");
@@ -983,7 +1022,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
             continue;
         }
         if space.prop(other_class, "bCollideActors").is_some()
-            && !missing_data(flag(space, other, "bCollideActors"), &named, RECORD_GAPS)?
+            && !missing_data(scalar_bool_prop(space, other, "bCollideActors"), &named, RECORD_GAPS)?
         {
             continue;
         }
@@ -993,10 +1032,13 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
 
         let mut parts: Vec<ObjRef> = Vec::new();
         if space.prop(other_class, "CollisionComponent").is_some() {
-            parts.extend(missing_data(object(space, other, "CollisionComponent"), &named, RECORD_GAPS)?);
+            parts.extend(missing_data(scalar_object_prop(space, other, "CollisionComponent"), &named, RECORD_GAPS)?);
         }
         if space.prop(other_class, "Components").is_some() {
-            for c in missing_data(objects(space, other, "Components"), &named, RECORD_GAPS)?.into_iter().flatten() {
+            for c in missing_data(scalar_object_array_prop(space, other, "Components"), &named, RECORD_GAPS)?
+                .into_iter()
+                .flatten()
+            {
                 if !parts.contains(&c) {
                     parts.push(c);
                 }
@@ -1015,7 +1057,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
                         .into());
                     }
                     let part_named = format!("{RELOCATION}: the data of live actor primitive {part_who}, which is not loaded");
-                    if !missing_data(flag(space, part, "CollideActors"), &part_named, RECORD_GAPS)? {
+                    if !missing_data(scalar_bool_prop(space, part, "CollideActors"), &part_named, RECORD_GAPS)? {
                         continue;
                     }
                 }
@@ -1037,6 +1079,13 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
                         let loc = vector(space, location)?;
                         let e = extent(vm, actor)?;
                         let r = swept(e, loc, loc);
+                        if !r.is_sound() {
+                            return Err(NotYet::not_ported(
+                                format!("{RELOCATION}: {INVALID_BOUNDS} (the live actor {actor_who})"),
+                                crate::world::actor_trace::RECORD,
+                            )
+                            .into());
+                        }
                         cached_actor_region = Some(r);
                         r
                     }
