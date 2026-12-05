@@ -355,6 +355,48 @@ fn reference_has_no_local_player_spawn() {
     });
 }
 
+#[test]
+fn zero_struct_field_preserves_absent_and_propagates_stale_and_broken_layout() {
+    run(|| {
+        let mut x = toy(ParityMode::Off, Answer::Spawn);
+        let obj_c = x.f.w.vm.find_class("Engine.Object").unwrap();
+        // 1. Genuinely absent optional field -> Ok(None).
+        let plain = x.f.w.vm.space.alloc(obj_c, "Plain_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        assert_eq!(zero_struct_field(&x.f.w.vm, plain, "Location").unwrap(), None);
+
+        // 2. Non-struct / non-scalar Location declaration -> Err(VmError::Script) instead of swallowing to None.
+        let loc_decl = ow_object::layout::PropertyDecl::new(
+            x.f.w.vm.space.names.intern("Location"),
+            PropKind::Int,
+        );
+        let bad_c = x
+            .f
+            .w
+            .vm
+            .space
+            .classes
+            .define("Test.BadStructActor", Some(obj_c), vec![loc_decl])
+            .unwrap();
+        let bad_actor = x
+            .f
+            .w
+            .vm
+            .space
+            .alloc(bad_c, "BadActor_0", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let err = zero_struct_field(&x.f.w.vm, bad_actor, "Location").unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "expected Script error on non-struct Location, got {err:?}");
+
+        // 3. Stale actor handle -> Err(VmError::Heap(HeapError::Stale)).
+        x.f.w.vm.space.free(plain).unwrap();
+        let err = zero_struct_field(&x.f.w.vm, plain, "Location").unwrap_err();
+        assert!(
+            matches!(err, VmError::Heap(ow_object::heap::HeapError::Stale(o)) if o == plain),
+            "expected HeapError::Stale, got {err:?}"
+        );
+    });
+}
+
 // ------------------------------------------------------------------------------------------ installed
 
 /// Sanctuary on the installed game (`OW_BL2_ROOT`) in Off: the map load, the map route (lane 2), then one local player

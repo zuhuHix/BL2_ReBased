@@ -280,13 +280,21 @@ fn pending_client_pc_class_name(vm: &Vm) -> Result<Option<String>, VmError> {
 }
 
 /// Zero-valued struct for `prop_name` on `actor` (if declared as a struct), used to spawn at zero origin/rotation.
-fn zero_struct_field(vm: &Vm, actor: ObjRef, prop_name: &str) -> Option<Value> {
-    let class = vm.space.heap.get(actor).ok()?.class;
-    let prop = vm.space.prop(class, prop_name)?;
-    let Some((PropKind::Struct(ty), 1)) = vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)) else {
-        return None;
+fn zero_struct_field(vm: &Vm, actor: ObjRef, prop_name: &str) -> Result<Option<Value>, VmError> {
+    let class = vm.space.heap.get(actor)?.class;
+    let Some(prop) = vm.space.prop(class, prop_name) else {
+        return Ok(None);
     };
-    vm.space.classes.struct_defaults(*ty).ok()
+    let Some((PropKind::Struct(ty), 1)) = vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)) else {
+        return Err(data_error(format!(
+            "{prop_name} is not declared as a scalar struct property"
+        )));
+    };
+    vm.space
+        .classes
+        .struct_defaults(*ty)
+        .map(Some)
+        .map_err(|e| data_error(format!("{prop_name} struct layout error: {e}")))
 }
 
 /// Network client branch (`NM_Client`, `NATIVE_MAPLOAD_GAPS.md` section 2.1, UNVERIFIED in game).
@@ -322,8 +330,8 @@ fn run_client(
         None => base_pc,
     };
     let req = SpawnRequest {
-        location: zero_struct_field(vm, info, "Location"),
-        rotation: zero_struct_field(vm, info, "Rotation"),
+        location: zero_struct_field(vm, info, "Location")?,
+        rotation: zero_struct_field(vm, info, "Rotation")?,
         ..SpawnRequest::new(Some(pc_class))
     };
     let Some(controller) = actors::spawn(vm, info, &req)? else {
