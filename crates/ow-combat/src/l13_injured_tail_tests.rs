@@ -2055,4 +2055,121 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
     assert_eq!(get_prop(&vm, psc, "bJustAttached"), Value::Bool(true));
     assert_eq!(vm.log.len(), logs_before + 2);
     assert_eq!(vm.log.last().map(String::as_str), Some(ACTIVATE_SYSTEM_HEADLESS_LINE));
+
+    // 4. Sol r2 MED: switching VM parity from Off to Reference disables L14-R4 stand-in even while
+    //    HeadlessPresentation remains registered (neither commits stand-in writes nor logs R4 lines).
+    vm.parity = ParityMode::Reference;
+    set_prop(&mut vm, psc, "bIsViewRelevanceDirty", Value::Bool(false));
+    set_prop(&mut vm, psc, "bIsActive", Value::Bool(false));
+    set_prop(&mut vm, psc, "bJustAttached", Value::Bool(false));
+    let logs_ref = vm.log.len();
+    let writes_ref = vm.space.heap.committed_writes();
+    {
+        let mut call = ow_vm::api::NativeCall::new(
+            &mut vm,
+            f_set_tpl,
+            Some(psc),
+            vec![ow_vm::api::Arg::new(Value::Object(Some(cold_tpl)), false, true)],
+        );
+        expect_not_yet(psc_set_template_native(&mut call).unwrap_err(), Missing::NotRead);
+    }
+    {
+        let mut call = ow_vm::api::NativeCall::new(
+            &mut vm,
+            f_act,
+            Some(psc),
+            vec![ow_vm::api::Arg::new(Value::Bool(true), false, true)],
+        );
+        expect_not_yet(psc_activate_system_native(&mut call).unwrap_err(), Missing::NotRead);
+    }
+    assert_eq!(vm.log.len(), logs_ref, "Reference mode switch must not log R4 headless lines");
+    assert_eq!(vm.space.heap.committed_writes(), writes_ref, "Reference mode switch must not commit R4 writes");
+    assert_eq!(get_prop(&vm, psc, "bIsViewRelevanceDirty"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, psc, "bIsActive"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, psc, "bJustAttached"), Value::Bool(false));
+}
+
+/// Sol r2 MED: when `OnPlayerEvent` matches an open event and mutates `BehaviorProvider` state (event trigger count
+/// and bound output variables) before a behavior returns `NotYet` with ZERO heap/RNG/load writes, the error is still
+/// marked `after_partial_writes`; payload preflight refusals before event dispatch stay unmarked.
+#[test]
+fn on_player_event_marks_not_yet_after_provider_state_mutation() {
+    let (mut vm, _dir) = setup_vm("player-event-partial", ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let pepd_cls = vm.find_class("WillowGame.PlayerEventProviderDefinition").unwrap();
+    let bk_cls = vm.find_class("GearboxFramework.BehaviorKernel").unwrap();
+    let pepd = vm.instantiate(pepd_cls, "PlayerEvents").unwrap();
+    let bk_obj = vm.instantiate(bk_cls, "Kernel").unwrap();
+    let consumer = vm.instantiate(actor_cls, "Consumer").unwrap();
+    let instigator = vm.instantiate(actor_cls, "Instigator").unwrap();
+    let other = vm.instantiate(actor_cls, "Other").unwrap();
+    let f_ev = vm.find_function(ON_PLAYER_EVENT).unwrap();
+
+    kernel_natives::Pack.register(&mut vm).unwrap();
+    let f_reg = vm.find_function("GearboxFramework.BehaviorKernel.RegisterBehaviorConsumer").unwrap();
+    let f_init = vm.find_function("GearboxFramework.BehaviorKernel.IntializeBehaviorProviderForConsumer").unwrap();
+    let handle_val = vm.call(f_reg, Some(bk_obj), vec![Value::Object(Some(consumer))]).unwrap().ret;
+    let pid = kernel_natives::consumer_pid(&vm, &handle_val).unwrap();
+
+    // 1. Payload preflight refusal (Kismet output var on LinkId 19): provider state untouched -> NOT marked partial.
+    let bad_bpd = make_two_output_bpd(&mut vm, "GearboxFramework.GoodBpdDef", 6, 5); // var 0 = BVAR_Kismet (unsupported)
+    vm.call(f_init, Some(bk_obj), vec![handle_val.clone(), Value::Object(Some(bad_bpd))]).unwrap();
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(bad_bpd)));
+    let err_preflight = vm
+        .call(
+            f_ev,
+            Some(pepd),
+            vec![handle_val.clone(), Value::Byte(19), Value::Object(Some(instigator)), Value::Object(Some(other))],
+        )
+        .unwrap_err();
+    match err_preflight {
+        VmError::NotYet(n) => {
+            assert!(!n.to_string().contains("stopped after partial writes"), "preflight must stay unmarked: {n}");
+        }
+        other => panic!("expected unmarked NotYet on payload preflight, got {other:?}"),
+    }
+
+    // 2. Matched event mutates provider trigger_count & bound vars, then behavior returns NotYet with 0 heap/RNG/load
+    //    writes -> MUST be marked "stopped after partial writes"!
+    let ok_bpd = make_two_output_bpd(&mut vm, "GearboxFramework.SplitBpdDef", 5, 5);
+    vm.call(f_init, Some(bk_obj), vec![handle_val.clone(), Value::Object(Some(ok_bpd))]).unwrap();
+    let ok_path = stock_path(&vm, ok_bpd).unwrap();
+    kernel_natives::with_provider(&mut vm, pid, &ok_path, |_vm, p| {
+        p.handle(
+            "GearboxFramework.Behavior_ToyOut19",
+            Handler::Run(Rc::new(|_, _, _, _| {
+                Err(VmError::NotYet(NotYet::not_read("toy zero-write behavior refusal", RECORD)).into())
+            })),
+        );
+    })
+    .unwrap()
+    .unwrap();
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(ok_bpd)));
+
+    let w0 = vm.space.heap.committed_writes();
+    let r0 = vm.rng.draws();
+    let l0 = vm.defs.load_transitions();
+    let err_dispatch = vm
+        .call(
+            f_ev,
+            Some(pepd),
+            vec![handle_val, Value::Byte(19), Value::Object(Some(instigator)), Value::Object(Some(other))],
+        )
+        .unwrap_err();
+    assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions()), (w0, r0, l0));
+    match err_dispatch {
+        VmError::NotYet(n) => {
+            assert!(
+                n.to_string().contains("stopped after partial writes"),
+                "NotYet after provider state mutation must be marked partial: {n}"
+            );
+        }
+        other => panic!("expected partial-writes NotYet after provider mutation, got {other:?}"),
+    }
+    let count = kernel_natives::with_provider(&mut vm, pid, &ok_path, |_vm, p| {
+        p.event_trigger_count("OnPlayerEvent")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(count, 1, "provider trigger count mutated before behavior returned NotYet");
 }

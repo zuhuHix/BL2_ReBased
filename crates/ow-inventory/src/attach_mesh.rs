@@ -295,6 +295,22 @@ pub fn plan_owner_no_see(vm: &Vm, component: ObjRef, value: bool, what: &str) ->
     if vm.defs.is_unloaded(&vm.space, component) || vm.defs.is_failed(&vm.space, component) || short {
         return Err(NotYet::not_read(format!("{what}: component is not loaded (a load is a write)"), RECORD).into());
     }
+    // Validate scalar dimensions (`array_dim == 1`) BEFORE the equality shortcut so a malformed fixed array such as
+    // `bNeedsReattach[2]` or `bOwnerNoSee[2]` never silently reads/writes element 0 (Sol r2 LOW).
+    let class = x.class;
+    for name in ["Owner", "Scene", "bNeedsReattach", OWNER_NO_SEE] {
+        let Some(p) = vm.space.prop(class, name) else {
+            continue;
+        };
+        if let Some(decl) = vm.space.classes.decl(p)
+            && decl.array_dim != 1
+        {
+            return Err(bad(
+                what,
+                format!("{name} is declared as a fixed array [{}], expected a scalar", decl.array_dim),
+            ));
+        }
+    }
     if !plan_flag(vm, Slots::of(component), OWNER_NO_SEE, value, what)? {
         return Ok(None);
     }
@@ -324,6 +340,16 @@ pub fn plan_owner_no_see(vm: &Vm, component: ObjRef, value: bool, what: &str) ->
     }
     fits(vm, component, OWNER_NO_SEE, &Value::Bool(value), what)?;
     fits(vm, component, "bNeedsReattach", &Value::Bool(true), what)?;
+    for (name, val) in [(OWNER_NO_SEE, Value::Bool(value)), ("bNeedsReattach", Value::Bool(true))] {
+        let p = vm
+            .space
+            .prop(class, name)
+            .ok_or_else(|| bad(what, format!("{name} is not declared")))?;
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, component, ow_object::ids::PropAddr::scalar(p), &[], &val)
+            .map_err(|e| bad(what, format!("{name} write preflight failed: {e}")))?;
+    }
     Ok(Some(log_headless))
 }
 

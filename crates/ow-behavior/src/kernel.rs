@@ -351,7 +351,43 @@ impl std::fmt::Debug for Provider {
     }
 }
 
+/// Snapshot of a [`Provider`]'s mutable event/variable/queue state for partial-write detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderStateSnapshot {
+    enabled: Vec<bool>,
+    events: Vec<Vec<(i32, u64)>>,
+    variables: Vec<Vec<(Option<ObjRef>, String)>>,
+    waiting: usize,
+    work: usize,
+    trace: usize,
+}
+
 impl Provider {
+    /// Captures a snapshot of mutable provider event/variable/queue state for partial-write detection.
+    pub fn state_snapshot(&self) -> ProviderStateSnapshot {
+        ProviderStateSnapshot {
+            enabled: self.enabled.clone(),
+            events: self
+                .events
+                .iter()
+                .map(|seq| {
+                    seq.iter()
+                        .map(|e| (e.trigger_count, f64::from(e.last_trigger_time).to_bits()))
+                        .collect()
+                })
+                .collect(),
+            variables: self
+                .data
+                .sequences
+                .iter()
+                .map(|s| s.variables.iter().map(|v| (v.live, v.object.clone())).collect())
+                .collect(),
+            waiting: self.waiting.len(),
+            work: self.work.len(),
+            trace: self.trace.len(),
+        }
+    }
+
     /// Decodes `definition` ([`provider::decode`]) and starts the kernel over it: each sequence enabled as its
     /// `bEnabledOnSpawn` says, time 0, nothing waiting.
     pub fn new(vm: &mut Vm, definition: ObjRef) -> Result<Self, BehaviorError> {

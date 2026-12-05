@@ -144,7 +144,7 @@ fn script_err(what: &str, message: impl Into<String>) -> VmError {
 }
 
 fn has_headless_presentation(vm: &Vm) -> bool {
-    vm.service::<HeadlessPresentation>().is_some()
+    vm.parity == ParityMode::Off && vm.service::<HeadlessPresentation>().is_some()
 }
 
 /// Requires `obj` to be resident in memory without loading from the store (`NotRead` if unloaded/failed/slotless).
@@ -1166,10 +1166,13 @@ fn on_player_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         provider
             .check_payload_for_link("OnPlayerEvent", link_id, &elements)
             .map_err(behavior_to_vm)?;
-        let before = marks(vm);
+        let before_vm = marks(vm);
+        let before_provider = provider.state_snapshot();
         match provider.fire_event_for_link(vm, "OnPlayerEvent", link_id, &elements) {
             Ok(()) => Ok(()),
-            Err(BehaviorError::Vm(VmError::NotYet(n))) if marks(vm) != before => {
+            Err(BehaviorError::Vm(VmError::NotYet(n)))
+                if marks(vm) != before_vm || provider.state_snapshot() != before_provider =>
+            {
                 Err(n.after_partial_writes().into())
             }
             Err(e) => Err(behavior_to_vm(e)),
@@ -1673,7 +1676,7 @@ fn psc_set_template_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(script_err(WHAT, "missing NewTemplate argument"));
     }
     let new_template = opt_arg_obj(c, 0, "NewTemplate", WHAT)?;
-    if has_headless_presentation(c.vm) {
+    if c.vm.parity == ParityMode::Off && has_headless_presentation(c.vm) {
         require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
         if let Some(tpl) = new_template
             && is_resident(c.vm, tpl)?
@@ -1721,7 +1724,7 @@ fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     let me = this(c, WHAT)?;
     require_is_a(c.vm, me, "Engine.ParticleSystemComponent", WHAT)?;
     let flag_just_attached = opt_arg_bool_or(c, 0, "bFlagAsJustAttached", false, WHAT)?;
-    if has_headless_presentation(c.vm) {
+    if c.vm.parity == ParityMode::Off && has_headless_presentation(c.vm) {
         require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
         let mut planned: Vec<(PropId, bool)> = Vec::with_capacity(5);
         for (name, val) in [
