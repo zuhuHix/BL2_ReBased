@@ -21,7 +21,7 @@
 //! `AlwaysCheckCollision` := `always` (false when omitted); when `CollideActors` differs from `collide`,
 //! `CollideActors` := it and the deferred reattach (`bNeedsReattach` := true; the owner rule's `REATTACH_OWNER`, or with
 //! no owner `REATTACH_SCENE` for a non-zero `Scene`, refused first); a change with `collide` and `always` set and an
-//! `Owner` also reaches an unread owner step ([`OWNER_STEP`], `NotRead`); then `BlockActors` := `block`.
+//! `Owner` also reaches the spatial-collision owner step ([`OWNER_STEP`], `LayerAbsent(SPATIAL_LAYER)`); then `BlockActors` := `block`.
 
 use std::rc::Rc;
 
@@ -46,7 +46,9 @@ pub const SET_NOTIFY_RIGID_BODY_COLLISION: &str = "PrimitiveComponent.SetNotifyR
 pub const RB_FILTER: &str = "the rigid-body collision filter update";
 /// The layer [`RB_FILTER`] names.
 pub const RB_LAYER: &str = "a physics layer (rigid bodies)";
-/// 2.F's unread owner step.
+/// The layer [`OWNER_STEP`] names (`Owner.FindTouchingActors`, NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §5.2).
+pub const SPATIAL_LAYER: &str = "spatial collision";
+/// 2.F's owner step (`Owner.FindTouchingActors`).
 pub const OWNER_STEP: &str =
     "PrimitiveComponent.SetActorCollision: the owner step when CollideActors and AlwaysCheckCollision are set";
 const SKELETAL: &str = "Engine.SkeletalMeshComponent";
@@ -149,7 +151,7 @@ pub fn set_actor_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         reattach_check(c.vm, Slots::of(o), WHAT)?;
         let owner = object_of(&read(c.vm, o, "Owner")?, WHAT)?;
         if collide && always && owner.is_some() {
-            return Err(NotYet::not_read(OWNER_STEP, RECORD).into());
+            return Err(NotYet::layer_absent(OWNER_STEP, SPATIAL_LAYER, RECORD).into());
         }
     }
     // Writes.

@@ -2033,6 +2033,39 @@ impl DefStore {
             )
     }
 
+    /// The already-loaded definition handle for `path`, if resident in `w`. Read-only; never loads or writes.
+    pub fn find_loaded(&self, w: &ObjectSpace, path: &ObjectPath) -> Option<ObjRef> {
+        let key = path_key(path.as_str());
+        let handles = self.handles.borrow();
+        let &o = handles.by_path.get(&key)?;
+        (w.heap.contains(o) && matches!(handles.entries.get(&o), Some(Entry::Loaded { .. }))).then_some(o)
+    }
+
+    /// Whether `path` already has an unloaded handle in this store (read-only; never loads or writes).
+    pub fn has_unloaded_path(&self, w: &ObjectSpace, path: &ObjectPath) -> bool {
+        let key = path_key(path.as_str());
+        let handles = self.handles.borrow();
+        handles
+            .by_path
+            .get(&key)
+            .is_some_and(|&o| w.heap.contains(o) && matches!(handles.entries.get(&o), Some(Entry::Unloaded { .. })))
+    }
+
+    /// If `path` already has a handle whose load failed (`Entry::Failed`), returns a clone of that [`DefError`].
+    /// Read-only; never loads or writes.
+    pub fn failed_error_at(&self, w: &ObjectSpace, path: &ObjectPath) -> Option<DefError> {
+        let key = path_key(path.as_str());
+        let handles = self.handles.borrow();
+        let &o = handles.by_path.get(&key)?;
+        if !w.heap.contains(o) {
+            return None;
+        }
+        match handles.entries.get(&o) {
+            Some(Entry::Failed { error, .. }) => Some(error.clone()),
+            _ => None,
+        }
+    }
+
     /// The object path an unloaded handle (one whose load failed included; review r2 of #616), or a stand-in that stays
     /// one, was made for, read from the store's own record
     /// without loading anything; None for any other object. For messages (review r1 of #615: refusal texts name the

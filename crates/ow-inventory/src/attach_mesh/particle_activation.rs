@@ -10,7 +10,7 @@
 //! writes after the whole plan has passed (`pickup_particles`).
 //!
 //! **Engine flags** (hub ruling 1 on #597): [`ParticleEngineFlags`], a world service the harness supplies and logs as
-//! UNVERIFIED. A world without it is [`FLAGS`] (`NotRead`) before any write. Only a game session is ported: the
+//! UNVERIFIED. A world without it is [`FLAGS`] (`LayerAbsent(HARNESS_LAYER)`) before any write. Only a game session is ported: the
 //! editor and a non-game session are [`OUTSIDE_SESSION`] (`NotPorted`, an implementer's guard, not a note refusal).
 //! The forced lowest LOD and the LOD bias are ported, as the note's section 3 steps 11 and 16 give them.
 //!
@@ -31,6 +31,7 @@ use ow_vm::error::VmError;
 
 use super::{ATTACH, RECORD, REATTACH_OWNER, REATTACH_SCENE, SCENE_LAYER, SceneLayer, declared, is_zero};
 use crate::equip::{bad, field, object_of, required};
+use ow_world::world::component_setters::{DEFS_LAYER, SCENE_RENDER_LAYER};
 
 /// The record of this module's refusals.
 pub const RECORD_ACTIVATION: &str = "docs/verification/NATIVE_PARTICLE_ACTIVATION.md";
@@ -68,6 +69,8 @@ pub const PARTICLE_LAYER: &str = "a particle simulation layer (the port has none
 pub const AUDIO_LAYER: &str = "an audio layer (the port has none)";
 pub const CAMERA_LAYER: &str = "a camera layer (the port has none)";
 pub const CLOCK_LAYER: &str = "a world clock (the port's world has none)";
+pub const PHYSX_LAYER: &str = "PhysX / rendering config";
+pub const HARNESS_LAYER: &str = "harness / world setup";
 /// #581's refusal C2.
 pub const C2: &str = "the deferred transform update: the owner's component update";
 /// #581's refusal D.
@@ -359,10 +362,10 @@ impl<'a> Setup<'a> {
         if self.attached()? {
             if self.flag(c, "bNeedsReattach")? {
                 if self.object(c, "Owner")?.is_some() {
-                    return Err(NotYet::not_read(REATTACH_OWNER, RECORD).into());
+                    return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into());
                 }
                 if !is_zero(&self.get(c, "Scene")?, WHAT)? {
-                    return Err(NotYet::not_read(REATTACH_SCENE, RECORD).into());
+                    return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
                 }
                 return Ok(());
             }
@@ -401,13 +404,13 @@ impl<'a> Setup<'a> {
         // The template the step reads, only now (review r1 of #609): loaded, and its three stop fields declared.
         if let Some(t) = template {
             if self.vm.defs.is_unloaded(&self.vm.space, t) || super::pickup_particles::stand_in(self.vm, t)? {
-                return Err(NotYet::not_read(unloaded, RECORD_ACTIVATION).into());
+                return Err(NotYet::layer_absent(unloaded, DEFS_LAYER, RECORD_ACTIVATION).into());
             }
             check(self.vm, t, &TEMPLATE_FIELDS[15..], WHAT)?;
         }
-        // A recorded looping sound. The note leaves the test unread (sections 7.2 and 7.4). A non-zero `AkPlayingId`
-        // counts as recorded (review r1 of #609) and the all-zero record as none; the mixed state, a `SourceComponent`
-        // with a zero id, is the unread test itself, [`LOOPING_UNREAD`] (review r1 of #617). UNVERIFIED.
+        // Native predicate (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.1; UNVERIFIED):
+        // `SourceComponent != None && AkPlayingId != 0 && SourceComponent.IsPlaying(AkPlayingId)`.
+        // When `AkPlayingId == 0` (even if `SourceComponent != None`), it is NOT an active looping sound.
         let info = self.get(c, "LoopingAkPlayingInfo")?;
         let id = match field(self.vm, &info, "AkPlayingId")? {
             Value::Int(id) => id,
@@ -419,10 +422,7 @@ impl<'a> Setup<'a> {
                 return Err(bad(WHAT, format!("LoopingAkPlayingInfo.SourceComponent holds {}, not an object", other.kind_name())));
             }
         };
-        if id == 0 && source.is_some() {
-            return Err(NotYet::not_read(LOOPING_UNREAD, RECORD_ACTIVATION).into());
-        }
-        let holds = id != 0;
+        let holds = id != 0 && source.is_some();
         let events = match template {
             Some(t) => self.object(t, "StopAudioEvent")?.is_some() || self.object(t, "StopLoopingAudioEvent")?.is_some(),
             None => false,
@@ -447,7 +447,7 @@ impl<'a> Setup<'a> {
         // Step 2, the PhysX swap (a game session).
         let level = self.flag(t, "bLoadIfPhysXLevel0")? || self.flag(t, "bLoadIfPhysXLevel1")? || self.flag(t, "bLoadIfPhysXLevel2")?;
         if self.object(t, "PhysxParticleSystemRef")?.is_some() && level {
-            return Err(NotYet::not_read(PHYSX, RECORD_ACTIVATION).into());
+            return Err(NotYet::layer_absent(PHYSX, PHYSX_LAYER, RECORD_ACTIVATION).into());
         }
         let template_object = self.is_template_object()?;
         self.set(c, "bIsViewRelevanceDirty", Value::Bool(true))?;
@@ -501,16 +501,46 @@ impl<'a> Setup<'a> {
         Ok(())
     }
 
+    /// `SetTemplate(None)` (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.3; UNVERIFIED): clears template,
+    /// resets particles/audio when not a template object, clears `bAcceptsLights` and `WarmupTime`, and returns without
+    /// activating, initializing, or requesting reattach.
+    pub fn set_template_none(&mut self) -> Result<(), VmError> {
+        let (c, f) = (self.c, self.flags);
+        check(self.vm, c, &COMPONENT_FIELDS, WHAT)?;
+        if !f.particles_allowed && !f.is_editor {
+            return self.set(c, "Template", Value::Object(None));
+        }
+        let template_object = self.is_template_object()?;
+        self.set(c, "bIsViewRelevanceDirty", Value::Bool(true))?;
+        self.set(c, "bWasCompleted", Value::Bool(false))?;
+        let old = self.object(c, "Template")?;
+        let changed = old.is_some();
+        if !template_object {
+            if !self.array(c, "EmitterInstances")?.is_empty() {
+                return Err(NotYet::layer_absent(INSTANCES_RESET, PARTICLE_LAYER, RECORD_ACTIVATION).into());
+            }
+            if changed {
+                self.set(c, "SMComponents", Value::array(Vec::new()))?;
+                self.set(c, "SMMaterialInterfaces", Value::array(Vec::new()))?;
+            }
+            self.set(c, "bIsActive", Value::Bool(false))?;
+            self.stop_audio(old, OLD_AUDIO, OLD_NOT_LOADED, RECORD_ACTIVATION)?;
+        }
+        self.set(c, "Template", Value::Object(None))?;
+        self.set(c, "bAcceptsLights", Value::Bool(false))?;
+        self.set(c, "WarmupTime", Value::Float(0.0))
+    }
+
     /// #581's reattach request (steps 5.3 and 9): C1 with a static owner, `REATTACH_SCENE` with no owner and a scene,
     /// else `bNeedsReattach` := true.
     pub fn deferred_reattach(&mut self) -> Result<(), VmError> {
         let c = self.c;
         match self.object(c, "Owner")? {
-            Some(o) if self.static_owner(o)? => return Err(NotYet::not_read(REATTACH_OWNER, RECORD).into()),
+            Some(o) if self.static_owner(o)? => return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into()),
             Some(_) => {}
             None => {
                 if !is_zero(&self.get(c, "Scene")?, WHAT)? {
-                    return Err(NotYet::not_read(REATTACH_SCENE, RECORD).into());
+                    return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
                 }
             }
         }
@@ -520,9 +550,9 @@ impl<'a> Setup<'a> {
     /// #581's refusals C2 and D for a deferred transform update.
     pub fn transform_refusals(&self) -> Result<(), VmError> {
         match self.object(self.c, "Owner")? {
-            Some(o) if self.static_owner(o)? => Err(NotYet::not_read(C2, RECORD_PARTICLES).into()),
+            Some(o) if self.static_owner(o)? => Err(NotYet::layer_absent(C2, SCENE_RENDER_LAYER, RECORD_PARTICLES).into()),
             Some(_) => Ok(()),
-            None if self.flag(self.c, "bAttached")? => Err(NotYet::not_read(D, RECORD_PARTICLES).into()),
+            None if self.flag(self.c, "bAttached")? => Err(NotYet::layer_absent(D, SCENE_RENDER_LAYER, RECORD_PARTICLES).into()),
             None => Ok(()),
         }
     }
@@ -569,11 +599,12 @@ impl<'a> Setup<'a> {
 
     /// The activation, `ActivateSystem(bFlagAsJustAttached)` (section 3; section 7.3, step 6).
     pub fn activate(&mut self, t: ObjRef) -> Result<(), VmError> {
-        self.activate_with(t, false)
+        self.activate_with_opt(Some(t), false)
     }
 
-    /// The activation, `ActivateSystem(bFlagAsJustAttached)` (section 3).
-    pub fn activate_with(&mut self, t: ObjRef, flag_as_just_attached: bool) -> Result<(), VmError> {
+    /// The activation, `ActivateSystem(bFlagAsJustAttached)`, accepting `t == None`
+    /// (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.4; UNVERIFIED).
+    pub fn activate_with_opt(&mut self, t: Option<ObjRef>, flag_as_just_attached: bool) -> Result<(), VmError> {
         let (c, f) = (self.c, self.flags);
         // Step 0: a template object does nothing at all.
         if self.is_template_object()? {
@@ -583,19 +614,23 @@ impl<'a> Setup<'a> {
         if !f.particles_allowed || self.byte(c, "DetailMode")? > f.system_detail_mode {
             return self.last_render_time();
         }
-        if f.game_thread_lod {
+        if f.game_thread_lod
+            && let Some(t) = t
+        {
             self.lod_for_location(t)?;
         }
         if flag_as_just_attached {
             self.set(c, "bJustAttached", Value::Bool(true))?;
         }
-        if self.flag(t, "bUseDelayRange")? {
-            return Err(NotYet::not_ported(DELAY_RANGE, RECORD_ACTIVATION).into());
+        if let Some(t) = t {
+            if self.flag(t, "bUseDelayRange")? {
+                return Err(NotYet::not_ported(DELAY_RANGE, RECORD_ACTIVATION).into());
+            }
+            let (delay, audio_delay) = (self.float(t, "Delay")?, self.float(t, "fAudioDelaySeconds")?);
+            self.set(c, "EmitterDelay", Value::Float(delay))?;
+            self.set(c, "AudioEventDelay", Value::Float(audio_delay))?;
+            self.stop_audio(Some(t), TEMPLATE_AUDIO, T_NOT_LOADED, RECORD_ACTIVATION)?;
         }
-        let (delay, audio_delay) = (self.float(t, "Delay")?, self.float(t, "fAudioDelaySeconds")?);
-        self.set(c, "EmitterDelay", Value::Float(delay))?;
-        self.set(c, "AudioEventDelay", Value::Float(audio_delay))?;
-        self.stop_audio(Some(t), TEMPLATE_AUDIO, T_NOT_LOADED, RECORD_ACTIVATION)?;
         let w = self.flag(c, "bWasDeactivated")?;
         for name in ["bWasCompleted", "bSuppressSpawning", "bWasDeactivated"] {
             self.set(c, name, Value::Bool(false))?;
@@ -608,7 +643,14 @@ impl<'a> Setup<'a> {
         if !self.array(c, "EmitterInstances")?.is_empty() {
             return Err(NotYet::layer_absent(INSTANCES_RESET, PARTICLE_LAYER, RECORD_ACTIVATION).into());
         }
-        self.initialise(t)?;
+        match t {
+            Some(t) => self.initialise(t)?,
+            None => {
+                if self.byte(c, "DetailMode")? <= f.system_detail_mode && self.attached()? {
+                    self.set(c, "AccumTickTime", Value::Float(0.0))?;
+                }
+            }
+        }
         self.set(c, "bHasBeenActivated", Value::Bool(true))?;
         // Step 10, the owner part.
         match self.object(c, "Owner")? {
@@ -618,24 +660,45 @@ impl<'a> Setup<'a> {
                 }
                 self.conditional_update(owner)?;
             }
-            None if w && self.flag(c, "bAttached")? => return Err(NotYet::not_read(D, RECORD_PARTICLES).into()),
+            None if w && self.flag(c, "bAttached")? => {
+                return Err(NotYet::layer_absent(D, SCENE_RENDER_LAYER, RECORD_PARTICLES).into());
+            }
             None => {}
         }
         // Step 11, the LOD level. With the forced lowest LOD: bOverrideLODMethod and LODMethod 1, and the level T's
-        // LOD count − 1, through step 16. Otherwise "automatic" by the raw byte, and the level for location.
+        // LOD count − 1 (or 0 when Template == None), through step 16. Otherwise "automatic" by the raw byte
+        // (`false` when `!bOverrideLODMethod && Template == None`), and the level for location.
         if f.force_lowest {
             self.set(c, "bOverrideLODMethod", Value::Bool(true))?;
             self.set(c, "LODMethod", Value::Byte(LOD_METHOD_FIXED))?;
-            let count = i32::try_from(self.array(t, "LODDistances")?.len()).unwrap_or(i32::MAX);
-            self.apply_lod_level(t, count.saturating_sub(1))?;
+            match t {
+                Some(t) => {
+                    let count = i32::try_from(self.array(t, "LODDistances")?.len()).unwrap_or(i32::MAX);
+                    self.apply_lod_level(t, count.saturating_sub(1))?;
+                }
+                None => {
+                    if self.int(c, "LODLevel")? != 0 {
+                        return Err(NotYet::not_ported(LOD_CHANGE, RECORD_ACTIVATION).into());
+                    }
+                }
+            }
         } else {
             let automatic = if self.flag(c, "bOverrideLODMethod")? {
                 self.byte(c, "LODMethod")? != LOD_METHOD_FIXED
-            } else {
+            } else if let Some(t) = t {
                 self.byte(t, "LODMethod")? != LOD_METHOD_FIXED
+            } else {
+                false
             };
             if automatic && f.game_thread_lod {
-                self.lod_for_location(t)?;
+                match t {
+                    Some(t) => self.lod_for_location(t)?,
+                    None => {
+                        if self.int(c, "LODLevel")? != 0 {
+                            return Err(NotYet::not_ported(LOD_CHANGE, RECORD_ACTIVATION).into());
+                        }
+                    }
+                }
             }
         }
         // Step 12, the warm-up.
@@ -674,7 +737,7 @@ impl<'a> Setup<'a> {
 pub fn engine_flags(vm: &Vm) -> Result<ParticleEngineFlags, VmError> {
     let flags = match vm.service::<ParticleEngineFlags>() {
         Some(f) => *f.try_borrow().map_err(|_| VmError::ServiceBorrowed("ParticleEngineFlags"))?,
-        None => return Err(NotYet::not_read(FLAGS, RECORD_ACTIVATION).into()),
+        None => return Err(NotYet::layer_absent(FLAGS, HARNESS_LAYER, RECORD_ACTIVATION).into()),
     };
     if !flags.is_game || flags.is_editor {
         return Err(NotYet::not_ported(OUTSIDE_SESSION, RECORD_ACTIVATION).into());
@@ -686,35 +749,34 @@ fn require_resident_particle(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
-        return Err(NotYet::not_read(what, RECORD_ACTIVATION).into());
+        return Err(NotYet::layer_absent(what, DEFS_LAYER, RECORD_ACTIVATION).into());
     }
     Ok(())
 }
 
 /// Standalone `ParticleSystemComponent.SetTemplate(ParticleSystem NewTemplate)` in `ParityMode::Off`
-/// (`NATIVE_PARTICLE_ACTIVATION.md` §2; UNVERIFIED). Write-free preflight before applying any writes.
+/// (`NATIVE_PARTICLE_ACTIVATION.md` §2; `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.3; UNVERIFIED).
+/// Write-free preflight before applying any writes.
 pub fn run_set_template(vm: &mut Vm, component: ObjRef, new_template: Option<ObjRef>) -> Result<(), VmError> {
     require_resident_particle(
         vm,
         component,
         "ParticleSystemComponent.SetTemplate: component not loaded (a load is a write)",
     )?;
-    let Some(t) = new_template else {
-        return Err(NotYet::not_read(
-            "ParticleSystemComponent.SetTemplate(None): clearing template",
-            RECORD_ACTIVATION,
-        )
-        .into());
-    };
-    require_resident_particle(
-        vm,
-        t,
-        "ParticleSystemComponent.SetTemplate: NewTemplate not loaded (a load is a write)",
-    )?;
+    if let Some(t) = new_template {
+        require_resident_particle(
+            vm,
+            t,
+            "ParticleSystemComponent.SetTemplate: NewTemplate not loaded (a load is a write)",
+        )?;
+    }
     let flags = engine_flags(vm)?;
     let writes = {
         let mut setup = Setup::new(vm, component, false, flags);
-        setup.set_template(t)?;
+        match new_template {
+            Some(t) => setup.set_template(t)?,
+            None => setup.set_template_none()?,
+        }
         setup.writes
     };
     for (idx, (obj, field_name, val)) in writes.into_iter().enumerate() {
@@ -727,7 +789,8 @@ pub fn run_set_template(vm: &mut Vm, component: ObjRef, new_template: Option<Obj
 }
 
 /// Standalone `ParticleSystemComponent.ActivateSystem(optional bool bFlagAsJustAttached)` in `ParityMode::Off`
-/// (`NATIVE_PARTICLE_ACTIVATION.md` §3; UNVERIFIED). Write-free preflight before applying any writes.
+/// (`NATIVE_PARTICLE_ACTIVATION.md` §3; `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.4; UNVERIFIED).
+/// Write-free preflight before applying any writes.
 /// Step 0 (template object) and step 1 (`!particles_allowed` or `DetailMode > system_detail_mode`) run BEFORE reading
 /// or resolving `Template` so those branches complete without a resident template (PR #881 r1 finding 5).
 pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached: bool) -> Result<(), VmError> {
@@ -752,16 +815,11 @@ pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached
             setup.writes
         } else {
             let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
-            let Some(t) = template else {
-                return Err(NotYet::not_read(
-                    "ParticleSystemComponent.ActivateSystem: component with Template == None",
-                    RECORD_ACTIVATION,
-                )
-                .into());
-            };
-            require_resident_particle(vm, t, T_NOT_LOADED)?;
-            check(vm, t, &TEMPLATE_FIELDS, ACTIVATE_WHAT)?;
-            setup.activate_with(t, flag_as_just_attached)?;
+            if let Some(t) = template {
+                require_resident_particle(vm, t, T_NOT_LOADED)?;
+                check(vm, t, &TEMPLATE_FIELDS, ACTIVATE_WHAT)?;
+            }
+            setup.activate_with_opt(template, flag_as_just_attached)?;
             setup.writes
         }
     };
