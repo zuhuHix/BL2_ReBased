@@ -9,13 +9,18 @@
 //!
 //! **Explicit Off headless settings (hub ruling 2026-12-04, decision `2026-12-04-05`):**
 //! - [`HeadlessPresentation`] ([`enable_headless_presentation`]): enables logged presentation stand-ins in `Off` for
-//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh (retaining
-//!   `SetHidden`'s `bHidden`/`bNetDirty` writes). Default off; without it each refuses with typed `NotPorted` before
-//!   writing.
+//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, `Actor.SetHidden`'s component refresh (retaining
+//!   `SetHidden`'s `bHidden`/`bNetDirty` writes), and `WillowPawn.RefreshPawnGearLikenessComponents`'s 3D holstered
+//!   gear likeness mesh refresh (Hub ruling L14-R6 extending `2026-12-04-05`, retaining the counter zeroes). Default
+//!   off; without it each refuses with typed `NotPorted` / `NotRead` before writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
-//!   touch stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation` and `Actor.SetRotation` ONLY when no
-//!   collision geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with
-//!   typed `NotRead` whenever geometry is held or the setting is off. Never applies to `Actor.SetLocation`.
+//!   teleport stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
+//!   `Actor.SetLocation` (approved Hub rulings `2026-12-04-09` and `2026-12-05-11` L14-R3 Option A, extending
+//!   `2026-12-04-05`) ONLY when no collision geometry is installed (`collision_model` is `None` or
+//!   `Some(m)` with `m.holds_no_geometry() == true`, i.e. `NoLevel`), `Base` is `None`, `Attached` is empty, and
+//!   `Touching` is empty. Default off; both `None` and `Some(NoLevel)` share the same write-free `NotRead` refusal
+//!   when the setting is off, and held geometry (`holds_no_geometry() == false`) always runs `FindSpot` /
+//!   `CheckEncroachment` and refuses write-free before `SetZone` / `FindTouchingActors`.
 //!
 //! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
 //! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
@@ -31,6 +36,14 @@ use crate::hit::{bind_fn, this, with_state};
 
 /// Where these rules are recorded.
 pub const RECORD: &str = "docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md";
+/// Finalized `Actor.SetLocation` specification (`#831` @ `c39bc37e3`, decision `2026-12-04-09`).
+pub const RECORD_SET_LOCATION: &str = "docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md";
+/// Shared write-free `NotRead` refusal when `bCollideActors` is true and `FindTouchingActors` / `SetZone` are unread.
+pub const SET_LOCATION_TOUCH_AND_ZONE_NOT_READ: &str = "Actor.SetLocation: FindTouchingActors overlap query and SetZone";
+/// Shared write-free `NotRead` refusal when `bCollideActors` is false and `SetZone` is unread.
+pub const SET_LOCATION_ZONE_NOT_READ: &str = "Actor.SetLocation: SetZone (physics zone update)";
+/// Write-free `NotRead` refusal when `Touching` is non-empty (`FindTouchingActors` un-touch).
+pub const SET_LOCATION_UNTOUCH_NOT_READ: &str = "Actor.SetLocation: FindTouchingActors un-touch";
 
 /// Native paths bound by this module in `ParityMode::Off` (keep-existing).
 pub const CLEAR_ALL_STATUS_EFFECTS: &str = "WillowGame.StatusEffectsComponent.ClearAllStatusEffects";
@@ -54,7 +67,8 @@ pub const SET_HIDDEN: &str = "Engine.Actor.SetHidden";
 pub const HEADLESS_PRESENTATION_INPUT: &str = "harness input: the world turns on headless presentation stand-ins \
      for StopSounds, MarkDLEsForUpdate, and SetHidden's component refresh (hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const HEADLESS_TELEPORT_INPUT: &str = "harness input: the world turns on headless no-geometry teleport stand-in \
-     for NoFailSetPawnLocation and Actor.SetRotation when no collision geometry is held (hub ruling 2026-12-04-05; UNVERIFIED)";
+     for NoFailSetPawnLocation, Actor.SetRotation, and Actor.SetLocation when no collision geometry is held (hub ruling \
+     2026-12-05-11 extending 2026-12-04-05; UNVERIFIED)";
 
 /// Per-call harness input log lines under the approved headless stand-ins.
 pub const STOP_SOUNDS_HEADLESS_LINE: &str = "harness input: WillowPawn.StopSounds skipped AkComponent Wwise audio \
@@ -63,10 +77,16 @@ pub const MARK_DLES_HEADLESS_LINE: &str = "harness input: WillowPlayerPawn.MarkD
      DynamicLightEnvironmentComponent render update (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const SET_HIDDEN_HEADLESS_LINE: &str = "harness input: Actor.SetHidden committed bHidden/bNetDirty and skipped \
      ForceUpdateComponents render refresh (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const SET_LOCATION_HEADLESS_LINE: &str = "harness input: Actor.SetLocation skipped spot search, encroachment check, \
+     and collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-05-11 \
+     L14-R3 Option A; UNVERIFIED)";
 pub const NO_FAIL_TELEPORT_HEADLESS_LINE: &str = "harness input: WillowPlayerController.NoFailSetPawnLocation skipped \
      collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const SET_ROTATION_HEADLESS_LINE: &str = "harness input: Actor.SetRotation skipped collision touch update (no \
      collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const REFRESH_GEAR_LIKENESS_HEADLESS_LINE: &str = "harness input: WillowPawn.RefreshPawnGearLikenessComponents \
+     skipped holstered gear likeness mesh refresh (headless presentation stand-in, hub ruling L14-R6 extending \
+     2026-12-04-05; UNVERIFIED)";
 
 /// Number of zeroed `OngoingEffectInfo` structs `ClearAllStatusEffects` refills `OngoingEffects` with (§5.1).
 pub const ONGOING_EFFECT_SLOTS: usize = 7;
@@ -315,6 +335,24 @@ fn read_obj_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId,
     Ok((p, out))
 }
 
+fn check_struct_defined(classes: &ow_object::layout::ClassTable, sid: StructId) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn zero_struct(vm: &Vm, sid: StructId, label: &str, what: &str) -> Result<Value, VmError> {
+    check_struct_defined(&vm.space.classes, sid)
+        .map_err(|e| bad(what, format!("{label}: {e}")))?;
+    Ok(vm.space.classes.zero_value(&PropKind::Struct(sid)))
+}
+
 fn read_struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Vec<Value>), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
     let PropKind::Array(inner) = &d.kind else {
@@ -386,7 +424,7 @@ fn marks(vm: &Vm) -> (u64, u64, u64) {
     )
 }
 
-fn headless_presentation(vm: &Vm) -> bool {
+pub(crate) fn headless_presentation(vm: &Vm) -> bool {
     vm.parity == ParityMode::Off && vm.service::<HeadlessPresentation>().is_some()
 }
 
@@ -481,7 +519,7 @@ pub(crate) fn preflight_clear_all_status_effects(
         .into());
     }
 
-    let zero_info = vm.space.classes.zero_value(&PropKind::Struct(ongoing_sid));
+    let zero_info = zero_struct(vm, ongoing_sid, "OngoingEffects", what)?;
     let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
     check_write(vm, me, p_ongoing, &refilled, what)?;
     check_write(vm, me, p_cleared, &Value::Bool(true), what)?;
@@ -786,7 +824,7 @@ fn term_ragdoll(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // §5.10 Actor.SetLocation / WillowPlayerController.NoFailSetPawnLocation
 // ---------------------------------------------------------------------------------------------------------------
 
-fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<(), VmError> {
+fn vector_xyz(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result<[f32; 3], VmError> {
     let Value::Struct(st) = v else {
         return Err(bad(what, format!("expected a Vector struct, got {}", v.kind_name())));
     };
@@ -798,7 +836,8 @@ fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result
         .classes
         .struct_layout(st.ty)
         .ok_or_else(|| bad(what, "Vector struct has no layout"))?;
-    for axis in ["X", "Y", "Z"] {
+    let mut out = [0.0f32; 3];
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
         let name = vm
             .space
             .names
@@ -811,76 +850,142 @@ fn validate_vector(vm: &Vm, v: &Value, expected: StructId, what: &str) -> Result
             return Err(bad(what, format!("Vector.{axis} is not a scalar float")));
         }
         match st.fields.get(idx as usize) {
-            Some(Value::Float(f)) if f.is_finite() => {}
+            Some(Value::Float(f)) if f.is_finite() => out[i] = *f,
             Some(Value::Float(_)) => return Err(bad(what, format!("Vector.{axis} is not finite"))),
             _ => return Err(bad(what, format!("Vector.{axis} is not a float"))),
         }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// `Actor.IsEncroacher()` (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.1): requires `bCollideActors` AND
+/// (`PHYS_RigidBody` || `PHYS_Interpolating` || `bCollideAsEncroacher`). A `PHYS_RigidBody` or `PHYS_Interpolating`
+/// actor with `bCollideActors` clear is a non-encroacher (taking the external-relocation early exit).
+pub(crate) fn is_encroacher(
+    vm: &Vm,
+    b_collide_actors: bool,
+    b_collide_as_encroacher: bool,
+    phys_decl: &PropertyDecl,
+    phys_byte: u8,
+    what: &str,
+) -> Result<bool, VmError> {
+    let rigid_or_interp = physics_is_rigid_or_interpolating(vm, phys_decl, phys_byte, what)?;
+    Ok(b_collide_actors && (rigid_or_interp || b_collide_as_encroacher))
 }
 
 fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &str) -> Result<bool, VmError> {
+    let model = ow_world::placement::collision_model(vm)?;
+    let has_geometry = matches!(model.as_deref(), Some(m) if !m.holds_no_geometry());
+    let can_headless_teleport =
+        vm.parity == ParityMode::Off && !has_geometry && vm.service::<HeadlessNoGeometryTeleport>().is_some();
+    let world_begun = world_begun_play(vm)?;
+
     resident(vm, target)?;
+
+    // Full `#831` §3.2 preflight (write-free, load-free, before any refusal or write).
     let (_, b_static) = read_bool(vm, target, "bStatic", what)?;
     let (_, b_movable) = read_bool(vm, target, "bMovable", what)?;
     let (_, b_collide_world) = read_bool(vm, target, "bCollideWorld", what)?;
     let (_, b_collide_placing) = read_bool(vm, target, "bCollideWhenPlacing", what)?;
-    let (_, b_no_encroach) = read_bool(vm, target, "bNoEncroachCheck", what)?;
+    let (_, _b_collide_complex) = read_bool(vm, target, "bCollideComplex", what)?;
     let (_, b_collide_actors) = read_bool(vm, target, "bCollideActors", what)?;
+    let (_, b_no_encroach) = read_bool(vm, target, "bNoEncroachCheck", what)?;
+    let (_, b_collide_as_encroacher) = read_bool(vm, target, "bCollideAsEncroacher", what)?;
     let (p_teleported, _) = read_bool(vm, target, "bJustTeleported", what)?;
-    let (p_loc, loc_sid, _) = read_struct(vm, target, "Location", what)?;
+    let (_, phys_decl, phys_byte) = read_byte(vm, target, "Physics", what)?;
+    // Validate Physics enum range and compute the `#831` §3.1 encroacher predicate
+    // (`bCollideActors && (PHYS_RigidBody || PHYS_Interpolating || bCollideAsEncroacher)`).
+    let _encroacher = is_encroacher(vm, b_collide_actors, b_collide_as_encroacher, &phys_decl, phys_byte, what)?;
+    let (p_loc, loc_sid, old_loc) = read_struct(vm, target, "Location", what)?;
     let (_, base) = read_obj(vm, target, "Base", what)?;
     let (_, attached) = read_obj_array(vm, target, "Attached", what)?;
+    let (_, touching) = read_obj_array(vm, target, "Touching", what)?;
 
-    validate_vector(vm, &new_loc, loc_sid, what)?;
+    let old_xyz = vector_xyz(vm, &old_loc, loc_sid, what)?;
+    let dest_xyz = vector_xyz(vm, &new_loc, loc_sid, what)?;
 
-    if (b_static || !b_movable) && world_begun_play(vm)? {
+    if (b_static || !b_movable) && world_begun {
         return Ok(false);
     }
+    if !(0..3).all(|i| (dest_xyz[i] - old_xyz[i]).is_finite()) {
+        return Err(bad(what, "move delta is not finite"));
+    }
 
+    // L14-R3 (`2026-12-05-11` Option A) & `NoFailSetPawnLocation` (`2026-12-04-05`) write-free guards:
+    // require `Base == None`, `Attached` empty, and `Touching` empty before scheduling any movement.
+    let refusal_record = if no_check { RECORD } else { RECORD_SET_LOCATION };
+    if base.is_some() {
+        return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), refusal_record).into());
+    }
+    if !attached.is_empty() {
+        return Err(NotYet::not_read(format!("{what}: moving Attached actors"), refusal_record).into());
+    }
+    if !touching.is_empty() {
+        return Err(NotYet::not_read(SET_LOCATION_UNTOUCH_NOT_READ, RECORD_SET_LOCATION).into());
+    }
+
+    let mut used_headless_teleport = false;
     if !no_check {
-        let is_client = match resolve_world_info(vm, target, what)? {
-            Some(wi) => {
-                resident(vm, wi)?;
-                if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
-                    net_mode_matches(vm, wi, "NM_Client", what)?
-                } else {
-                    false
-                }
-            }
-            None => false,
-        };
-        if b_collide_world || (b_collide_placing && !is_client) || !b_no_encroach {
-            if ow_world::placement::collision_model(vm)?.is_none() {
-                return Err(NotYet::layer_absent(
-                    "Actor.SetLocation: spot search and encroachment check",
-                    "collision (the world's collision hash is not modelled)",
-                    RECORD,
+        // `Actor.SetLocation` (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` §3.2):
+        // Partition worlds strictly by whether level geometry is held (`!has_geometry` covers BOTH
+        // `collision_model == None` and `Some(NoLevel)` where `holds_no_geometry() == true`).
+        if !has_geometry {
+            if can_headless_teleport {
+                used_headless_teleport = true;
+            } else {
+                return Err(NotYet::not_read(
+                    if b_collide_actors {
+                        SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+                    } else {
+                        SET_LOCATION_ZONE_NOT_READ
+                    },
+                    RECORD_SET_LOCATION,
                 )
                 .into());
             }
+        } else {
+            // Level geometry is held (`holds_no_geometry() == false`): headless teleport NEVER applies.
+            let is_client = match resolve_world_info(vm, target, what)? {
+                Some(wi) => {
+                    resident(vm, wi)?;
+                    if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
+                        net_mode_matches(vm, wi, "NM_Client", what)?
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            let world_placement = b_collide_world || (b_collide_placing && !is_client);
+            let candidate_loc = if world_placement {
+                match ow_world::placement::spot_search(vm, target, &new_loc)? {
+                    None => return Ok(false),
+                    Some(adjusted) => adjusted,
+                }
+            } else {
+                new_loc
+            };
+            if b_collide_actors && !b_no_encroach {
+                let (_, _, cur_rot) = read_struct(vm, target, "Rotation", what)?;
+                ow_world::placement::encroachment::check(vm, target, &candidate_loc, &cur_rot)?;
+            }
+            // Write-free refusal boundary before `FindTouchingActors` / `SetZone` (even if `FindSpot`
+            // succeeded at an adjusted destination `L`, `Location` and `bJustTeleported` stay unchanged).
             return Err(NotYet::not_read(
-                "Actor.SetLocation: spot search and encroachment check",
-                RECORD,
+                if b_collide_actors {
+                    SET_LOCATION_TOUCH_AND_ZONE_NOT_READ
+                } else {
+                    SET_LOCATION_ZONE_NOT_READ
+                },
+                RECORD_SET_LOCATION,
             )
             .into());
         }
-    }
-
-    if base.is_some() {
-        return Err(NotYet::not_read(format!("{what}: unbasing actor with Base"), RECORD).into());
-    }
-    if !attached.is_empty() {
-        return Err(NotYet::not_read(format!("{what}: moving Attached actors"), RECORD).into());
-    }
-
-    let mut log_teleport = false;
-    if b_collide_actors {
-        if !no_check {
-            return Err(NotYet::not_read("Actor.SetLocation: collision touch update", RECORD).into());
-        }
-        if headless_no_geometry_teleport(vm)? {
-            log_teleport = true;
+    } else if b_collide_actors {
+        // `NoFailSetPawnLocation` (`#827` §5.10): skips spot search & encroachment; touch update requires
+        // `HeadlessNoGeometryTeleport` on a no-geometry world.
+        if can_headless_teleport {
+            used_headless_teleport = true;
         } else {
             return Err(NotYet::not_read(
                 "WillowPlayerController.NoFailSetPawnLocation: collision touch update",
@@ -893,8 +998,13 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
     check_write(vm, target, p_teleported, &Value::Bool(true), what)?;
     check_write(vm, target, p_loc, &new_loc, what)?;
 
-    if log_teleport {
-        vm.log.push(NO_FAIL_TELEPORT_HEADLESS_LINE.to_string());
+    if used_headless_teleport {
+        let line = if no_check {
+            NO_FAIL_TELEPORT_HEADLESS_LINE
+        } else {
+            SET_LOCATION_HEADLESS_LINE
+        };
+        vm.log.push(line.to_string());
     }
     vm.space.write(target, PropAddr::scalar(p_teleported), Value::Bool(true))?;
     vm.space.write(target, PropAddr::scalar(p_loc), new_loc)?;
@@ -1019,8 +1129,9 @@ fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if new_parts == cur_parts && !b_always_encroach {
         return Ok(Value::Bool(true));
     }
-    let rigid_or_interp = physics_is_rigid_or_interpolating(c.vm, &phys_decl, phys_byte, WHAT)?;
-    if !attached.is_empty() || (b_collide_actors && (rigid_or_interp || b_collide_encroacher)) {
+    if !attached.is_empty()
+        || is_encroacher(c.vm, b_collide_actors, b_collide_encroacher, &phys_decl, phys_byte, WHAT)?
+    {
         return Err(NotYet::not_read(
             "Actor.SetRotation: attached actors or encroacher collision",
             RECORD,
@@ -1079,20 +1190,41 @@ fn mark_dles_for_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // §5.14 WillowPawn.RefreshPawnGearLikenessComponents()
 // ---------------------------------------------------------------------------------------------------------------
 
-fn value_is_empty(vm: &Vm, v: &Value) -> bool {
+fn value_is_empty(vm: &Vm, v: &Value, what: &str) -> Result<bool, VmError> {
     match v {
-        Value::None => true,
-        Value::Bool(b) => !*b,
-        Value::Byte(b) => *b == 0,
-        Value::Int(n) => *n == 0,
-        Value::Float(f) => *f == 0.0,
-        Value::Str(s) => s.is_empty(),
-        Value::Name(n) => vm.space.names.text(*n).eq_ignore_ascii_case("None"),
-        Value::Object(o) | Value::Interface(o) => o.is_none(),
-        Value::Class(c) => c.is_none(),
-        Value::Array(items) => items.iter().all(|x| value_is_empty(vm, x)),
-        Value::Struct(st) => st.fields.iter().all(|x| value_is_empty(vm, x)),
-        Value::Delegate(_) => false,
+        Value::None => Ok(true),
+        Value::Bool(b) => Ok(!*b),
+        Value::Byte(b) => Ok(*b == 0),
+        Value::Int(n) => Ok(*n == 0),
+        Value::Float(f) => Ok(*f == 0.0),
+        Value::Str(s) => Ok(s.is_empty()),
+        Value::Name(n) => {
+            let text = vm
+                .space
+                .names
+                .get(*n)
+                .ok_or_else(|| bad(what, format!("invalid NameId {n:?}")))?;
+            Ok(text.eq_ignore_ascii_case("None"))
+        }
+        Value::Object(o) | Value::Interface(o) => Ok(o.is_none()),
+        Value::Class(c) => Ok(c.is_none()),
+        Value::Array(items) => {
+            for x in items.iter() {
+                if !value_is_empty(vm, x, what)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Value::Struct(st) => {
+            for x in st.fields.iter() {
+                if !value_is_empty(vm, x, what)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Value::Delegate(_) => Ok(false),
     }
 }
 
@@ -1106,7 +1238,7 @@ fn holstered_slots_all_empty(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Resu
     }
     for i in 0..3 {
         let v = vm.space.read(o, PropAddr::element(p, i))?;
-        if !value_is_empty(vm, v) {
+        if !value_is_empty(vm, v, what)? {
             return Ok(false);
         }
     }
@@ -1124,7 +1256,8 @@ fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     let slots_empty = holstered_slots_all_empty(c.vm, me, "HolsteredWeaponSlots", WHAT)?;
     let display_empty = holstered_slots_all_empty(c.vm, me, "HolsteredWeaponDisplaySlots", WHAT)?;
 
-    if inv_mgr.is_some() || mesh.is_some() || !slots_empty || !display_empty {
+    let has_active = inv_mgr.is_some() || mesh.is_some() || !slots_empty || !display_empty;
+    if has_active && !headless_presentation(c.vm) {
         return Err(NotYet::not_read(
             "WillowPawn.RefreshPawnGearLikenessComponents: active inventory or likeness meshes",
             RECORD,
@@ -1134,6 +1267,9 @@ fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 
     check_write(c.vm, me, p_used, &Value::Byte(0), WHAT)?;
     check_write(c.vm, me, p_count, &Value::Byte(0), WHAT)?;
+    if has_active {
+        c.vm.log.push(REFRESH_GEAR_LIKENESS_HEADLESS_LINE.to_string());
+    }
     c.vm.space.write(me, PropAddr::scalar(p_used), Value::Byte(0))?;
     c.vm.space.write(me, PropAddr::scalar(p_count), Value::Byte(0))?;
     Ok(Value::None)
@@ -1143,34 +1279,80 @@ fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 // §5.15 Actor.SetHidden(bool bNewHidden)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "Actor.SetHidden";
-    let me = this(c, WHAT)?;
-    resident(c.vm, me)?;
-    let new_hidden = req_bool_arg(c, 0, WHAT)?;
-    let (p_hidden, cur_hidden) = read_bool(c.vm, me, "bHidden", WHAT)?;
-    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
-    let (_, comps) = read_obj_array(c.vm, me, "Components", WHAT)?;
+/// Validated, preflighted write plan for `Actor.SetHidden` (shared with `crate::l14_respawn_tail`).
+pub(crate) struct SetHiddenPlan {
+    target: ObjRef,
+    p_hidden: PropId,
+    p_dirty: PropId,
+    new_hidden: bool,
+    log_headless: bool,
+    changed: bool,
+}
+
+/// Strictly write-free, load-free preflight for `Actor.SetHidden`.
+pub(crate) fn preflight_set_hidden(
+    vm: &Vm,
+    target: ObjRef,
+    new_hidden: bool,
+    what: &str,
+) -> Result<SetHiddenPlan, VmError> {
+    resident(vm, target)?;
+    let (p_hidden, cur_hidden) = read_bool(vm, target, "bHidden", what)?;
+    let (p_dirty, _) = read_bool(vm, target, "bNetDirty", what)?;
+    let (_, comps) = read_obj_array(vm, target, "Components", what)?;
 
     if cur_hidden == new_hidden {
-        return Ok(Value::None);
+        return Ok(SetHiddenPlan {
+            target,
+            p_hidden,
+            p_dirty,
+            new_hidden,
+            log_headless: false,
+            changed: false,
+        });
     }
     let mut log_headless = false;
     if !comps.is_empty() {
-        if headless_presentation(c.vm) {
+        if headless_presentation(vm) {
             log_headless = true;
         } else {
             return Err(NotYet::not_ported("Actor.SetHidden: ForceUpdateComponents", RECORD).into());
         }
     }
 
-    check_write(c.vm, me, p_hidden, &Value::Bool(new_hidden), WHAT)?;
-    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
-    if log_headless {
-        c.vm.log.push(SET_HIDDEN_HEADLESS_LINE.to_string());
+    check_write(vm, target, p_hidden, &Value::Bool(new_hidden), what)?;
+    check_write(vm, target, p_dirty, &Value::Bool(true), what)?;
+    Ok(SetHiddenPlan {
+        target,
+        p_hidden,
+        p_dirty,
+        new_hidden,
+        log_headless,
+        changed: true,
+    })
+}
+
+/// Commits a preflighted [`SetHiddenPlan`].
+pub(crate) fn commit_set_hidden(vm: &mut Vm, plan: SetHiddenPlan) -> Result<(), VmError> {
+    if !plan.changed {
+        return Ok(());
     }
-    c.vm.space.write(me, PropAddr::scalar(p_hidden), Value::Bool(new_hidden))?;
-    c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+    if plan.log_headless {
+        vm.log.push(SET_HIDDEN_HEADLESS_LINE.to_string());
+    }
+    vm.space
+        .write(plan.target, PropAddr::scalar(plan.p_hidden), Value::Bool(plan.new_hidden))?;
+    vm.space
+        .write(plan.target, PropAddr::scalar(plan.p_dirty), Value::Bool(true))?;
+    Ok(())
+}
+
+fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetHidden";
+    let me = this(c, WHAT)?;
+    let new_hidden = req_bool_arg(c, 0, WHAT)?;
+    let plan = preflight_set_hidden(c.vm, me, new_hidden, WHAT)?;
+    commit_set_hidden(c.vm, plan)?;
     Ok(Value::None)
 }
 

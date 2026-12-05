@@ -87,6 +87,11 @@ pub(crate) fn bind_presentation_no_ops(vm: &mut Vm) -> Result<(), VmError> {
         if path == crate::bleed_natives::STOP_SOUNDS && vm.parity == ow_core::ParityMode::Off {
             continue;
         }
+        // In Off, SetRBCollidesWithChannel has its own rule (crate::l14_respawn_tail,
+        // NATIVE_L14_BLEED_OUT_RESPAWN.md §3.3; lane IMPL-L14-BLEED-OUT-RESPAWN); Reference keeps this no-op.
+        if path == crate::l14_respawn_tail::SET_RB_COLLIDES_WITH_CHANNEL && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     Ok(())

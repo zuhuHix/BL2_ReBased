@@ -161,6 +161,16 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // IMPL-COMBAT-GET-INVENTORY-PAWN): the combat go-down path reaches it. Off only; idempotent with
         // `ow_inventory::pickup::register` / `ow_inventory::manager::Pack`.
         ow_inventory::pickup::register_get_inventory_pawn(&mut world.vm)?;
+        // Actor.PlayAkEvent (NATIVE_ACTOR_SETBASE.md §4.2, UNVERIFIED): respawn/combat audio events reuse
+        // ow-inventory's existing Off binding (idempotent with `ow_inventory::link6::register`). Off only.
+        ow_inventory::link6::register_play_ak_event(&mut world.vm)?;
+        // AttributeDefinitionBase.RemoveAttributeModifier (NATIVE_ATTRIBUTES.md §1, UNVERIFIED): respawn/combat
+        // modifier teardown reuses ow-inventory's existing Off binding (idempotent with
+        // `ow_inventory::equip::natives::register`, zero shadows). Off only.
+        ow_inventory::equip::natives::register_remove_modifier(&mut world.vm)?;
+        // BehaviorBase.GetBehaviorContext (NATIVE_BEHAVIOR_CONTEXT.md, UNVERIFIED): reuses ow-behavior's existing
+        // context resolver without changing `ow-mission`'s director `bind_use` ordering (zero shadows). Off only.
+        ow_behavior::kernel::register_get_behavior_context(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
