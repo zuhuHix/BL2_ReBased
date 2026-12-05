@@ -1,5 +1,6 @@
-//! Tests of the class route's two natives (NATIVE_PLAYER_CLASS.md sections 2 and 3) on an invented `GearboxFramework`
-//! package (AGENTS.md rule 9: invented classes, objects and values), in both parity modes.
+//! Tests of the class route's two natives (`NATIVE_PLAYER_CLASS.md` sections 2 and 3; closed by
+//! `NATIVE_CLASS_ROUTE_GAPS.md`, decision `2026-12-05-67`) on an invented `GearboxFramework` package (AGENTS.md rule
+//! 9: invented classes, objects and values), in both parity modes. AI-assisted (Claude Code, Antigravity).
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -10,8 +11,9 @@ use ow_core::notyet::Missing;
 use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
-use ow_object::heap::ObjectSpace;
+use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
 use ow_vm::api::{NativePack, Vm};
@@ -150,6 +152,31 @@ fn package() -> Vec<u8> {
     }
     report(&mut t, context, Some(fields));
     t.class("ToyBystander", object);
+    // A class with a mismatched RunStreamingDataEvent signature (int instead of name as param 0).
+    let bad_sig = t.class("ToyBadSigController", object);
+    t.function(
+        bad_sig,
+        "RunStreamingDataEvent",
+        &[
+            Param::new("Int", "WrongFirst"),
+            obj("EventInstigator"),
+            obj("OtherEventParticipant"),
+            Param::new("Int", "IntParam"),
+            Param::new("Float", "FloatParam"),
+        ],
+        None,
+        &[],
+        &FunctionSpec::new(SCRIPT, "RunStreamingDataEvent"),
+        |_| {
+            let mut a = Asm::new();
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        },
+    );
+    // A delegating pawn class whose QueryInterface delegates to its Controller.
+    let pawn_cls = t.class("ToyDelegatingPawn", object);
+    t.prop("Object", pawn_cls, "Controller", 0, object);
     // Invented data exports: a class definition and a pawn archetype.
     for (class, name) in [
         (class_definition, "ToyClassDef"),
@@ -182,8 +209,7 @@ fn copy_package() -> Vec<u8> {
     let package_class = t.p.add_import("Core", "Class", core, "Package");
     let mut payload = 0i32.to_le_bytes().to_vec();
     payload.extend_from_slice(&t.none);
-    let group =
-        t.p.add_export(package_class, "GearboxFramework", payload.clone());
+    let group = t.p.add_export(package_class, "GearboxFramework", payload.clone());
     let copy = t.p.add_export(other, "ToyClassDef", payload);
     t.p.set_outer(copy, group);
     t.p.build()
@@ -218,15 +244,20 @@ fn fx_with(mode: ParityMode, copy: bool) -> Fx {
     if copy {
         files.push(("ZzCopy.upk", &copied));
     }
-    let defs =
-        DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
     let mut vm = Vm::new(
         ObjectSpace::new(),
         defs,
         Rc::new(AttributeSystem::new_empty()),
         mode,
     );
+    vm.audit_native_shadows();
     pawn_data::Pack.register(&mut vm).unwrap();
+    assert!(
+        vm.native_shadows().is_empty(),
+        "pawn_data::Pack::register must incur zero native shadows: {:?}",
+        vm.native_shadows()
+    );
     Fx { vm, dir }
 }
 
@@ -291,17 +322,18 @@ impl Fx {
     }
 }
 
-fn not_read(r: &Result<Value, VmError>) -> bool {
-    matches!(r, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead)
+fn not_ported(r: &Result<Value, VmError>) -> bool {
+    matches!(r, Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted)
 }
 
 #[test]
-fn get_definition_finds_in_memory_then_loads_by_name() {
+fn get_definition_supports_exact_and_subclass_isa_in_memory_and_from_store() {
     let mut x = fx(ParityMode::Off);
     let class = x.class("PlayerClassDefinition");
+    let base = x.class("GBXDefinition");
+    let thing = x.class("Thing");
     assert_eq!(
-        x.get_definition(None, "GearboxFramework.ToyClassDef")
-            .unwrap(),
+        x.get_definition(None, "GearboxFramework.ToyClassDef").unwrap(),
         Value::Object(None),
         "no class"
     );
@@ -310,58 +342,214 @@ fn get_definition_finds_in_memory_then_loads_by_name() {
         Value::Object(None),
         "an empty name"
     );
-    // Not in memory yet: the store loads it by that name; asked again, it is the same object.
+    // Cold load via superclass IsA(GBXDefinition): loads PlayerClassDefinition subclass and returns it.
     let loaded = x
-        .get_definition(Some(class), "GearboxFramework.ToyClassDef")
+        .get_definition(Some(base), "GearboxFramework.ToyClassDef")
         .unwrap();
     let Value::Object(Some(o)) = loaded else {
-        panic!("{loaded:?}")
+        panic!("expected subclass load, got {loaded:?}")
     };
     assert!(!x.vm.defs.is_unloaded(&x.vm.space, o), "loaded");
+    // Exact class and superclass both match in memory, case-insensitively, including Class'...' wrapper.
     assert_eq!(
-        x.get_definition(Some(class), "gearboxframework.TOYCLASSDEF")
-            .unwrap(),
+        x.get_definition(Some(class), "gearboxframework.TOYCLASSDEF").unwrap(),
         Value::Object(Some(o)),
-        "any case"
+        "exact class in memory, any case"
     );
-    // Nothing anywhere at that name: the retry is not read. A bare name: how it resolves in any package is not read.
-    assert!(not_read(
-        &x.get_definition(Some(class), "GearboxFramework.Missing")
-    ));
-    let bare = x.get_definition(Some(class), "ToyClassDef");
-    assert!(not_read(&bare), "a bare name: {bare:?}");
-    // An object at the path of another class: the lookup's class filter is not read.
-    let thing = x.class("Thing");
-    assert!(not_read(
-        &x.get_definition(Some(thing), "GearboxFramework.ToyClassDef")
-    ));
-    let base = x.class("GBXDefinition");
-    assert!(
-        not_read(&x.get_definition(Some(base), "GearboxFramework.ToyClassDef")),
-        "a derived class"
+    assert_eq!(
+        x.get_definition(Some(base), "PlayerClassDefinition'GearboxFramework.ToyClassDef'").unwrap(),
+        Value::Object(Some(o)),
+        "Class'...' wrapper in memory"
+    );
+    // Unrelated class in memory at that path is skipped and returns None (never refuses).
+    assert_eq!(
+        x.get_definition(Some(thing), "GearboxFramework.ToyClassDef").unwrap(),
+        Value::Object(None),
+        "unrelated class returns None"
+    );
+    // Missing dotted path and unparseable dotted path return None (Step 3 retry misses in indexed DefStore).
+    assert_eq!(
+        x.get_definition(Some(class), "GearboxFramework.Missing").unwrap(),
+        Value::Object(None),
+        "missing dotted path"
+    );
+    assert_eq!(
+        x.get_definition(Some(class), "GearboxFramework..Bad").unwrap(),
+        Value::Object(None),
+        "unparseable dotted path"
     );
 }
 
 #[test]
-fn load_async_reports_at_once_for_an_object_in_memory() {
+fn get_definition_bare_name_matches_live_isa_newest_first_and_never_loads_disk() {
+    let mut x = fx(ParityMode::Off);
+    let base = x.class("GBXDefinition");
+    let class = x.class("PlayerClassDefinition");
+    let thing = x.class("Thing");
+
+    // Cold export on disk: bare name cannot load from disk -> None, and nothing loaded.
+    assert_eq!(
+        x.get_definition(Some(class), "ToyClassDef").unwrap(),
+        Value::Object(None)
+    );
+    assert_eq!(x.vm.space.live(class).count(), 0, "bare name must not load from disk");
+
+    // Load ToyClassDef into memory: bare name finds it via both exact class and superclass GBXDefinition.
+    let disk_obj = x.load("GearboxFramework.ToyClassDef");
+    assert_eq!(
+        x.get_definition(Some(class), "toyclassdef").unwrap(),
+        Value::Object(Some(disk_obj))
+    );
+    assert_eq!(
+        x.get_definition(Some(base), "ToyClassDef").unwrap(),
+        Value::Object(Some(disk_obj))
+    );
+
+    // Allocate an unrelated Thing with the same bare name: skipped for GBXDefinition / PlayerClassDefinition.
+    let unrelated = x
+        .vm
+        .space
+        .alloc(thing, "ToyClassDef", None, Origin::Runtime)
+        .unwrap();
+    assert_eq!(
+        x.get_definition(Some(base), "ToyClassDef").unwrap(),
+        Value::Object(Some(disk_obj)),
+        "unrelated newer class skipped"
+    );
+    assert_eq!(
+        x.get_definition(Some(thing), "ToyClassDef").unwrap(),
+        Value::Object(Some(unrelated))
+    );
+
+    // Allocate a newer live PlayerClassDefinition with the same bare name: newest allocated wins.
+    let newer = x
+        .vm
+        .space
+        .alloc(class, "ToyClassDef", None, Origin::Runtime)
+        .unwrap();
+    assert_eq!(
+        x.get_definition(Some(base), "ToyClassDef").unwrap(),
+        Value::Object(Some(newer)),
+        "newest live IsA match wins"
+    );
+}
+
+#[test]
+fn get_definition_skips_top_level_and_refuses_unnameable_non_top_level_as_not_ported() {
+    let mut x = fx(ParityMode::Off);
+    let class = x.class("PlayerClassDefinition");
+    // Top-level runtime object (Outer == None) sharing the leaf name does NOT block dotted lookup or refuse.
+    let top = x
+        .vm
+        .space
+        .alloc(class, "ToyClassDef", None, Origin::Runtime)
+        .unwrap();
+    let loaded = x
+        .get_definition(Some(class), "GearboxFramework.ToyClassDef")
+        .unwrap();
+    let Value::Object(Some(disk_obj)) = loaded else {
+        panic!("expected disk object despite top-level leaf match, got {loaded:?}")
+    };
+    assert_ne!(disk_obj, top);
+
+    // Non-top-level runtime object (Outer == Some(top), where top has Outer == None) has an unnameable path ->
+    // NotPorted (not NotRead), and loads nothing from disk for a cold target.
+    let mut x2 = fx(ParityMode::Off);
+    let class2 = x2.class("PlayerClassDefinition");
+    let parent = x2
+        .vm
+        .space
+        .alloc(class2, "UnnamedParent", None, Origin::Runtime)
+        .unwrap();
+    x2.vm
+        .space
+        .alloc(class2, "ToyClassDef", Some(parent), Origin::Runtime)
+        .unwrap();
+    let r = x2.get_definition(Some(class2), "GearboxFramework.ToyClassDef");
+    assert!(not_ported(&r), "unnameable non-top-level must be NotPorted, got {r:?}");
+    assert_eq!(
+        x2.vm.space.live(class2).count(),
+        2,
+        "store loaded nothing: only the two runtime objects are live"
+    );
+}
+
+#[test]
+fn get_definition_wrong_class_and_synthetic_class_load_nothing() {
+    let mut x = fx(ParityMode::Off);
+    let thing = x.class("Thing");
+    // Cold export of PlayerClassDefinition asked as unrelated Thing: returns None without loading.
+    assert_eq!(
+        x.get_definition(Some(thing), "GearboxFramework.ToyClassDef").unwrap(),
+        Value::Object(None)
+    );
+    let class = x.class("PlayerClassDefinition");
+    assert_eq!(x.vm.space.live(class).count(), 0, "unrelated export must not be loaded");
+
+    // Synthetic class with no CodeIndex package export: returns None on mismatch without loading.
+    let obj_cls = x.class("Object");
+    let synth = x
+        .vm
+        .space
+        .classes
+        .define("Toy.SyntheticOnlyDef", Some(obj_cls), vec![])
+        .unwrap();
+    assert_eq!(
+        x.get_definition(Some(synth), "GearboxFramework.ToyClassDef").unwrap(),
+        Value::Object(None)
+    );
+    assert_eq!(x.vm.space.live(class).count(), 0, "synthetic class mismatch must not load");
+}
+
+#[test]
+fn load_async_reports_at_once_for_an_object_in_memory_and_via_query_interface() {
     let mut x = fx(ParityMode::Off);
     let manager = x.make("WillowPlayerPawnDataManager");
     let context = x.make("ToyController");
     let payload = x.load("GearboxFramework.ToyClassDef");
     let pawn = x.load("GearboxFramework.ToyPawn");
     assert_eq!(
-        x.load_async(
-            manager,
-            "GearboxFramework.ToyPawn",
-            Some(context),
-            Some(payload)
-        )
-        .unwrap(),
+        x.load_async(manager, "GearboxFramework.ToyPawn", Some(context), Some(payload)).unwrap(),
         Value::None
     );
     let event = Value::Name(x.vm.space.names.intern("SwitchPlayerClass"));
     assert_eq!(
         x.got(context),
+        vec![
+            event.clone(),
+            Value::Object(Some(payload)),
+            Value::Object(Some(pawn)),
+            Value::Int(7),
+            Value::Float(0.5)
+        ],
+        "direct implementer: name, payload, found, int, float"
+    );
+
+    // Delegating PlayerContext via QueryInterface (Pawn delegating IStreamingDataEvent to its Controller).
+    let delegating_cls = x.class("ToyDelegatingPawn");
+    let delegating_pawn = x.make("ToyDelegatingPawn");
+    let ctrl2 = x.make("ToyController");
+    let ctrl_prop = x.vm.space.prop(delegating_cls, "Controller").unwrap();
+    x.vm.space
+        .write(delegating_pawn, PropAddr::scalar(ctrl_prop), Value::Object(Some(ctrl2)))
+        .unwrap();
+    x.vm.register_interface_rule(
+        delegating_cls,
+        Rc::new(move |vm, this, iface| {
+            let c_prop = vm.space.prop(delegating_cls, "Controller").unwrap();
+            if let Value::Object(Some(ctrl)) = *vm.space.read(this, PropAddr::scalar(c_prop))? {
+                return vm.query_interface(ctrl, iface);
+            }
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        x.load_async(manager, "GearboxFramework.ToyPawn", Some(delegating_pawn), Some(payload)).unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        x.got(ctrl2),
         vec![
             event,
             Value::Object(Some(payload)),
@@ -369,55 +557,145 @@ fn load_async_reports_at_once_for_an_object_in_memory() {
             Value::Int(7),
             Value::Float(0.5)
         ],
-        "name, payload as the instigator, the found object, int, float"
+        "QueryInterface-delegated controller received RunStreamingDataEvent"
     );
 }
 
 #[test]
-fn load_async_without_a_package_part_and_the_rest_is_not_yet() {
+fn load_async_bare_paths_async_misses_and_declining_context() {
     let mut x = fx(ParityMode::Off);
     let manager = x.make("WillowPlayerPawnDataManager");
     let context = x.make("ToyController");
     let empty = x.got(context);
-    // No package part: the lookup cannot establish a miss for a partial path (review of #431), even with an object of
-    // that name live.
+
+    // Bare path with a loaded PACKAGED object of that name: packaged object has non-null Outer, so bare path
+    // does NOT match and is an exact no-op.
     x.load("GearboxFramework.ToyPawn");
-    assert!(not_read(&x.load_async(
-        manager,
-        "ToyPawn",
-        Some(context),
-        None
-    )));
-    assert_eq!(x.got(context), empty);
-    // Held by a package but not loaded, and held by nothing: the load and its report are not read.
-    assert!(not_read(&x.load_async(
-        manager,
-        "GearboxFramework.ToyOther",
-        Some(context),
-        None
-    )));
-    assert!(not_read(&x.load_async(
-        manager,
-        "GearboxFramework.Missing",
-        Some(context),
-        None
-    )));
-    assert_eq!(x.got(context), empty, "no report");
-    // In memory, but the context does not implement the interface: a "no" is not proven here.
-    x.load("GearboxFramework.ToyPawn");
-    let bystander = x.make("ToyBystander");
-    assert!(not_read(&x.load_async(
-        manager,
-        "GearboxFramework.ToyPawn",
-        Some(bystander),
-        None
-    )));
-    // In memory, no context: nothing to report to.
     assert_eq!(
-        x.load_async(manager, "GearboxFramework.ToyPawn", None, None)
-            .unwrap(),
+        x.load_async(manager, "ToyPawn", Some(context), None).unwrap(),
         Value::None
     );
+    assert_eq!(x.got(context), empty, "bare path must not match packaged export");
+
+    // Bare path with a live TOP-LEVEL (Outer == None) runtime object: matches and delivers synchronous callback.
+    let thing = x.class("Thing");
+    let top_obj = x
+        .vm
+        .space
+        .alloc(thing, "TopLevelBareObj", None, Origin::Runtime)
+        .unwrap();
+    assert_eq!(
+        x.load_async(manager, "toplevelbareobj", Some(context), None).unwrap(),
+        Value::None
+    );
+    let event = Value::Name(x.vm.space.names.intern("SwitchPlayerClass"));
+    assert_eq!(
+        x.got(context),
+        vec![
+            event,
+            Value::Object(None),
+            Value::Object(Some(top_obj)),
+            Value::Int(7),
+            Value::Float(0.5)
+        ],
+        "top-level Outer==None bare match delivers callback"
+    );
+
+    // Dotted path held by package (unloaded) or missing: NotPorted (async package streaming not ported).
+    let ctx2 = x.make("ToyController");
+    let empty2 = x.got(ctx2);
+    assert!(not_ported(&x.load_async(
+        manager,
+        "GearboxFramework.ToyOther",
+        Some(ctx2),
+        None
+    )));
+    assert!(not_ported(&x.load_async(
+        manager,
+        "GearboxFramework.Missing",
+        Some(ctx2),
+        None
+    )));
+    assert_eq!(x.got(ctx2), empty2, "no report on NotPorted miss");
+
+    // In memory, context whose QueryInterface(IStreamingDataEvent) returns None: clean no-op (no NotRead).
+    let bystander = x.make("ToyBystander");
+    assert_eq!(
+        x.load_async(manager, "GearboxFramework.ToyPawn", Some(bystander), None).unwrap(),
+        Value::None
+    );
+
+    // In memory, no context: clean no-op.
+    assert_eq!(
+        x.load_async(manager, "GearboxFramework.ToyPawn", None, None).unwrap(),
+        Value::None
+    );
+}
+
+#[test]
+fn load_async_bad_callback_signature_and_bad_args_are_script_errors() {
+    let mut x = fx(ParityMode::Off);
+    let manager = x.make("WillowPlayerPawnDataManager");
+    x.load("GearboxFramework.ToyPawn");
+
+    // Mismatched RunStreamingDataEvent parameter kinds -> VmError::Script (zero calls).
+    let bad_ctx = x.make("ToyBadSigController");
+    let r = x.load_async(manager, "GearboxFramework.ToyPawn", Some(bad_ctx), None);
+    assert!(
+        matches!(&r, Err(VmError::Script { message, .. }) if message.contains("RunStreamingDataEvent")),
+        "bad callback signature must be VmError::Script, got {r:?}"
+    );
+
+    // Wrong argument kinds for PlayerContext (arg 1) and Instigator (arg 3).
+    let f = x
+        .vm
+        .find_function("GearboxFramework.WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync")
+        .unwrap();
+    let event = Value::Name(x.vm.space.names.intern("SwitchPlayerClass"));
+    for (bad_idx, args, needle) in [
+        (
+            1,
+            vec![
+                Value::Str("GearboxFramework.ToyPawn".into()),
+                Value::Int(3),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Float(0.0),
+                event.clone(),
+            ],
+            "expected an object",
+        ),
+        (
+            3,
+            vec![
+                Value::Str("GearboxFramework.ToyPawn".into()),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(3),
+                Value::Int(0),
+                Value::Float(0.0),
+                event,
+            ],
+            "argument 3",
+        ),
+    ] {
+        let r = x.vm.call(f, Some(manager), args).map(|d| d.ret);
+        assert!(
+            matches!(&r, Err(VmError::Script { message, .. }) if message.contains(needle)),
+            "arg {bad_idx}: {r:?}"
+        );
+    }
+
+    // Slotless stand-in target implementing IStreamingDataEvent -> NotPorted before calling script.
+    let ctrl_cls = x.class("ToyController");
+    let stand_in = x
+        .vm
+        .space
+        .alloc_stand_in(ctrl_cls, "LazyCtrl", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    let r = x.load_async(manager, "GearboxFramework.ToyPawn", Some(stand_in), None);
+    assert!(not_ported(&r), "slotless target must refuse NotPorted, got {r:?}");
 }
 
 #[test]
@@ -425,76 +703,6 @@ fn reference_leaves_both_unbound() {
     let x = fx(ParityMode::Reference);
     assert!(!x.vm.has_native(GET_DEFINITION));
     assert!(!x.vm.has_native(LOAD_ASYNC));
-}
-
-/// Review r1 of #426: a run-time object with no outer that shares the name may be the object at the path, so the
-/// lookup answers `NotYet` before any load; and an object argument of the wrong kind is an error, never None.
-#[test]
-fn an_unnamed_match_is_not_yet_and_a_wrong_kind_argument_is_an_error() {
-    let mut x = fx(ParityMode::Off);
-    let class = x.class("PlayerClassDefinition");
-    x.vm.space
-        .alloc(class, "ToyClassDef", None, ow_object::heap::Origin::Runtime)
-        .unwrap();
-    assert!(not_read(
-        &x.get_definition(Some(class), "GearboxFramework.ToyClassDef")
-    ));
-    assert_eq!(
-        x.vm.space.live(class).count(),
-        1,
-        "the store loaded nothing: only the run-time object is live"
-    );
-    let manager = x.make("WillowPlayerPawnDataManager");
-    let f =
-        x.vm.find_function("GearboxFramework.WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync")
-            .unwrap();
-    let event = Value::Name(x.vm.space.names.intern("SwitchPlayerClass"));
-    let args = vec![
-        Value::Str("GearboxFramework.ToyPawn".into()),
-        Value::Int(3),
-        Value::Object(None),
-        Value::Object(None),
-        Value::Int(0),
-        Value::Float(0.0),
-        event,
-    ];
-    let r = x.vm.call(f, Some(manager), args).map(|d| d.ret);
-    assert!(
-        matches!(&r, Err(VmError::Script { message, .. }) if message.contains("expected an object")),
-        "{r:?}"
-    );
-}
-
-/// Review of #431: a cold `GetDefinition` for the wrong class is refused from the holders' class before anything is
-/// loaded, so no definition is left live for a later lookup; and an integer in the `Instigator` slot is an error.
-#[test]
-fn a_wrong_class_loads_nothing_and_instigator_is_kind_checked() {
-    let mut x = fx(ParityMode::Off);
-    let thing = x.class("Thing");
-    assert!(not_read(
-        &x.get_definition(Some(thing), "GearboxFramework.ToyClassDef")
-    ));
-    let class = x.class("PlayerClassDefinition");
-    assert_eq!(x.vm.space.live(class).count(), 0, "nothing was loaded");
-    let manager = x.make("WillowPlayerPawnDataManager");
-    let f =
-        x.vm.find_function("GearboxFramework.WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync")
-            .unwrap();
-    let event = Value::Name(x.vm.space.names.intern("SwitchPlayerClass"));
-    let args = vec![
-        Value::Str("GearboxFramework.ToyPawn".into()),
-        Value::Object(None),
-        Value::Object(None),
-        Value::Int(3),
-        Value::Int(0),
-        Value::Float(0.0),
-        event,
-    ];
-    let r = x.vm.call(f, Some(manager), args).map(|d| d.ret);
-    assert!(
-        matches!(&r, Err(VmError::Script { message, .. }) if message.contains("argument 3")),
-        "{r:?}"
-    );
 }
 
 /// Review of #431, item 1: a duplicate holder of another class that the identity policy does not pick does not refuse
@@ -516,10 +724,10 @@ fn a_duplicate_holder_the_policy_does_not_pick_does_not_refuse() {
 /// `ToyGroup.NestedDefinition`, which a comparison of path text would not match.
 const NESTED: &str = "GearboxFramework.ToyGroup.NestedDefinition";
 
-/// Review of #431, item 2: a class this file exports under an outer group is compared as a class, not by its path
-/// text, so a definition of it is found; asked as its parent class, it is still refused before anything loads.
+/// Review of #431, item 2 + IsA closure: a class exported under an outer group is compared as a class (both exact
+/// match and superclass `GBXDefinition` `IsA` match succeed).
 #[test]
-fn a_class_under_an_outer_compares_as_the_class() {
+fn a_class_under_an_outer_compares_as_the_class_and_supports_isa() {
     let mut x = fx(ParityMode::Off);
     let nested = x.vm.find_class(NESTED).expect("the nested class");
     let found = x
@@ -529,19 +737,22 @@ fn a_class_under_an_outer_compares_as_the_class() {
         panic!("{found:?}")
     };
     assert_eq!(x.vm.space.heap.get(o).unwrap().class, nested);
+
+    // Cold load asked via superclass GBXDefinition succeeds via CodeIndex::is_child_of.
     let mut x = fx(ParityMode::Off);
     let base = x.class("GBXDefinition");
     let nested = x.vm.find_class(NESTED).expect("the nested class");
-    assert!(not_read(
-        &x.get_definition(Some(base), "GearboxFramework.ToyNested")
-    ));
-    assert_eq!(x.vm.space.live(nested).count(), 0, "nothing was loaded");
+    let found = x
+        .get_definition(Some(base), "GearboxFramework.ToyNested")
+        .unwrap();
+    let Value::Object(Some(o)) = found else {
+        panic!("expected superclass load of nested definition, got {found:?}")
+    };
+    assert_eq!(x.vm.space.heap.get(o).unwrap().class, nested);
 }
 
-/// COLD-CLASS-AUDIT (lane COLD-CLASS-AUDIT-WORLD-INVENTORY): the not-implementing refusal of `LoadPlayerPawnDataAsync`
-/// with a context whose class has a layout and no loaded code (and the interface class never looked up): the refusal
-/// loads no class code and leaves #518's counters unchanged (lane COLD-LOAD-FIXES: the interface is taken by its
-/// code-index key, not `find_class`).
+/// COLD-CLASS-AUDIT: a cold context whose class does not implement `IStreamingDataEvent` returns `Ok(Value::None)`
+/// cleanly with zero class code loads, zero heap writes, zero RNG draws, and zero store load transitions.
 #[test]
 fn load_async_with_a_cold_context_loads_no_code() {
     let mut x = fx(ParityMode::Off);
@@ -550,14 +761,71 @@ fn load_async_with_a_cold_context_loads_no_code() {
     let vm = &mut x.vm;
     let (code, store) = vm.defs.code_mut();
     let key = code.find_class(store, "GearboxFramework.ToyBystander").unwrap();
-    let c = code.define_layout(store, &mut vm.space.names, &mut vm.space.classes, key).unwrap();
+    let c = code
+        .define_layout(store, &mut vm.space.names, &mut vm.space.classes, key)
+        .unwrap();
     assert!(!vm.class_code_loaded(c), "starts cold");
-    let bystander = vm.space.alloc(c, "Cold", None, ow_object::heap::Origin::Runtime).unwrap();
-    let marks = |vm: &ow_vm::api::Vm| (vm.class_code_loads(), vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let bystander = vm.space.alloc(c, "Cold", None, Origin::Runtime).unwrap();
+    let marks = |vm: &ow_vm::api::Vm| {
+        (
+            vm.class_code_loads(),
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+        )
+    };
     let before = marks(&x.vm);
     let r = x.load_async(manager, "GearboxFramework.ToyPawn", Some(bystander), None);
-    assert!(not_read(&r));
-    let Err(VmError::NotYet(n)) = &r else { unreachable!() };
-    assert!(n.what.contains("not implementing IStreamingDataEvent"), "the not-implementing refusal: {}", n.what);
+    assert_eq!(r.unwrap(), Value::None);
     assert_eq!(marks(&x.vm), before, "no code load, write, draw or store load");
+}
+
+#[test]
+fn load_async_non_scalar_callback_param_is_script_error() {
+    let mut x = fx(ParityMode::Off);
+    let manager = x.make("WillowPlayerPawnDataManager");
+    x.load("GearboxFramework.ToyPawn");
+    let obj_cls = x.class("Object");
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Toy.ArrayDimCallback", Some(obj_cls), vec![])
+        .unwrap();
+    x.vm.register_interface_rule(
+        bad_cls,
+        Rc::new(|_vm, this, _iface| Ok(Some(this))),
+    )
+    .unwrap();
+    let mk_p = |vm: &mut Vm, n: &str, k: PropKind, dim: i32| {
+        let mut d = PropertyDecl::new(vm.space.names.intern(n), k).with_flags(PropertyDecl::PARAM);
+        d.array_dim = dim;
+        d
+    };
+    let params = vec![
+        mk_p(&mut x.vm, "EventName", PropKind::Name, 2),
+        mk_p(&mut x.vm, "EventInstigator", PropKind::Object { class: obj_cls }, 1),
+        mk_p(&mut x.vm, "OtherEventParticipant", PropKind::Object { class: obj_cls }, 1),
+        mk_p(&mut x.vm, "IntParam", PropKind::Int, 1),
+        mk_p(&mut x.vm, "FloatParam", PropKind::Float, 1),
+    ];
+    let decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Toy.ArrayDimCallback.RunStreamingDataEvent").unwrap(),
+        "ArrayDimCallback.RunStreamingDataEvent",
+    )
+    .with_owner(bad_cls)
+    .with_params(params);
+    let f = x.vm.declare_function(decl).unwrap();
+    x.vm.declare_method(bad_cls, "RunStreamingDataEvent", None, f)
+        .unwrap();
+    let bad_obj = x
+        .vm
+        .space
+        .alloc(bad_cls, "BadArrDim", None, Origin::Runtime)
+        .unwrap();
+    let r = x.load_async(manager, "GearboxFramework.ToyPawn", Some(bad_obj), None);
+    assert!(
+        matches!(&r, Err(VmError::Script { message, .. }) if message.contains("RunStreamingDataEvent")),
+        "array_dim != 1 callback param must be VmError::Script, got {r:?}"
+    );
 }
