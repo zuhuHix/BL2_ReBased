@@ -79,6 +79,119 @@ cast, `shrink_step` `PlayerController.IsSplitscreenPlayer` rule, and unguarded `
 162`, returning `0` cleanly when `CachedProfileSettings == None`, `SpendGoldenKey`). Zero Hub rulings needed. No code
 changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-24`.
 
+**ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
+AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
+the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
+`BodyClassDefinition` unconditionally along `AnimationParentBody` (shared with `GetHitLocationBody`), checks
+`WorldInfo` and `bShowDamageLocations`, and when `WorldInfo.TimeSeconds - DamageLocationInfo.Time >= DamageLocationTime`
+commits `DamageLocationInfo.Location = HitLocation - Location`, `bNetDirty = true`, and `DamageLocationInfo.Time =
+TimeSeconds` in order; (2) audits the remaining `WillowAIPawn.TakeDamage` tail and documents `WillowAIPawn.PlayHardFlinch`'s
+five early-exit gates (absent `BodyClass`, absent pawn `GearboxPawn.SMComponent`, absent `MyWillowMind`, absent
+`MyWillowMind.AIComponent`, or `bDeleteMe` / `bIsDead` -> exact no-op); (3) confirms `PlayerSkillTree.GetActionSkill()`
+bounds-checks `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` against `Skills` and returns a null `SkillDefinition` object
+reference (`Value::Object(None)`) write-free on any uninitialized tree (empty `Skills`); and (4) reconciles
+`AIComponent.ForceRemoveTarget` (already partially bound on `origin/main` in `crates/ow-combat/src/l13_injured_tail.rs`,
+PR `#881`, decision `2026-12-05-08`), giving parent delegation's `NotRead` precedence over local no-match and retaining
+`NotRead` for active `CurrentTarget` teardown, transfer, and pooling. Zero Hub rulings needed. No code changed,
+so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-32`.
+
+**ANALYST-FULL-BODY-GIB-EXECUTION (2026-12-05, pc-hummer, docs only, addendum on docs/native-try-full-body-gib from
+c6cc987a):** AI-assisted (Antigravity / Gemini 4 Neon). Adds §1.5 (`FullBodyGib` execution contract, superseding the
+initial `THE_GIB` refusal recommendation below; on `origin/main` both `GIB_TEST` and `THE_GIB` remain in place in
+`crates/ow-combat/src/bcyl_tail.rs` awaiting a follow-up implementation lane) to `NATIVE_TRY_FULL_BODY_GIB.md` and
+updates decision `2026-12-05-19` (every rule UNVERIFIED in game; zero new Hub rulings needed): confirms `WillowAIPawn`,
+`WillowAICranePawn`, and `DeployableTurretActor` inherit `WillowPawn::FullBodyGib` unchanged followed by one
+`CheckGoToDyingState()` dispatch, while `WillowPlayerPawn` overrides `FullBodyGib` to never gib and dispatches
+`CheckGoToDyingState()` twice in sequence (covering `WillowPlayerPawn.injured.CheckGoToDyingState` calling
+`HandlePlayerDeathResurrection` with reason `Gibbed`); records the uncensored execution order (gore censorship via
+`ShouldCensorContent()` and `bCensorGibs`, marking `bGibbed` true, `OnDeathGib` via `BehaviorKernel`,
+`Actor.SetHidden(true)` under `HeadlessPresentation`, `TheTargetableList.UnRegisterTargetable` per `2026-12-05-07`, and
+`GearboxPawn.DyingScream` `AkPlayingInfo` audio stop — confirming zero component/actor attachment teardown in
+`FullBodyGib`, with empty `DyingScream` an exact no-op and active `DyingScream` staying a typed `LayerAbsent` /
+`NotPorted` refusal in Off without extending `2026-12-04-05`), off-client `bDidServerGibPawn` / `bNetDirty` /
+`bSkipHiddenReplication` (correcting the earlier `bForceNetUpdate` note), `PlayerStats.IncrementIntStat` per
+`2026-12-05-06` R2, branch-scoped preflight, and `after_partial_writes` after any committed mutation. Slice outcomes for
+Maya's FFYL hit and overkill enemy kills are recorded as UNVERIFIED predictions. No code, build, or runtime tests were
+run (docs only); `leak_gate.py --range origin/main..HEAD` -> 0 error(s), 0 warning(s); `git diff --check` clean.
+
+**ANALYST-TRY-FULL-BODY-GIB (2026-12-05, pc-hummer, docs only, on docs/native-try-full-body-gib from main ef0b55b3;
+initial finding superseded by `ANALYST-FULL-BODY-GIB-EXECUTION` above):** AI-assisted (Antigravity / Gemini 4 Neon).
+Initial clean-room analysis in `NATIVE_TRY_FULL_BODY_GIB.md` documenting `WillowPawn.TryFullBodyGib`'s eligibility rules
+(damage fraction `Damage / MaxHealth` or `1.0` when `MaxHealth` is non-positive, liveness check, `MyDeathDef.GibTriggers`
+`GoreTriggerData` threshold and damage-type/source matching, and same-frame `TimeSeconds` / `DeathTime` absolute
+difference strictly below `0.0001`, predicted to return `false` write-free on Maya's link 13 FFYL hit and non-gibbing
+enemy kills; every rule UNVERIFIED in game; current Rust refusals `GIB_TEST` and `THE_GIB` in
+`crates/ow-combat/src/bcyl_tail.rs` remain in place on `origin/main` awaiting an implementation lane) and confirming
+`GearboxEngineGlobals.GetGearboxEngineGlobals()` returns the same globals singleton as `GetGearboxGlobals()` and
+`GetWillowGlobals()`. The initial note left `WillowPawn`/`WillowAIPawn` `FullBodyGib` execution at `THE_GIB`, which the
+addendum row above supersedes with the full §1.5 execution contract. No code, build, or runtime tests were run (docs
+only); `leak_gate.py --range origin/main..HEAD` and `git diff --check` passed cleanly.
+
+**ANALYST-AI-CLEAR-STATE (2026-12-05, pc-hummer, docs only, on docs/native-ai-clear-state from main ef0b55b3):**
+AI-assisted (Antigravity). NATIVE_AI_CLEAR_STATE.md closes the last L3/L5 (`AIComponent.ClearState` and
+`WillowAIComponent.ClearState`, `crates/ow-combat/src/l3_death_tail.rs` lines 681 and 703) and L14
+(`WillowPawn.IsSplitScreen`) native gaps: (1) base `AIComponent.ClearState` does not touch `CurrentTarget`, `Targets`,
+or `Holds`; active-state teardown is a no-op unless `AI`, `CurrentState`, `CurrentState.Action`, and `AIDef` are all
+non-null; when `AIDef != None`, releases any non-null `NodeList` `Resource` entries, resets `NodeList` runtime fields
+(`AI`, `Action`, `NextTimedRun`, `NextTimedFail`) via `TheAIFactory`, and clears `AIDef = None` (with a total,
+write-free-before-refusal `ParityMode::Off` contract); (2) `WillowAIComponent.ClearState` (shared by all 4 Willow
+subclasses) gates its leader check on `RF_BeginDestroyed` and the GC/serialization re-entrancy global (both UNVERIFIED
+inferences, assumed clear in Off only on the supported live script call path), compares root `TargetLeader` /
+`FormationLeader` against `this.AI` (not `this`), and clears `TargetLeader` on both matches (from executable
+inspection, UNVERIFIED in the running game); and (3) `WillowPawn.IsSplitScreen()` (shared by all 5 `WillowPawn`
+subclasses) is identical to `Engine.IsSplitScreen()` (`GEngine.GamePlayers.len() > 1`, returning `false` in
+`ParityMode::Off`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-40`.
+
+**ANALYST-DESTROY-REENTRANT (2026-12-05, pc-hummer, docs only, on docs/native-actor-destroy-reentrant from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ACTOR_DESTROY_REENTRANT.md supplies clean-room evidence for a proposed
+follow-up Off implementation retiring the re-entrancy refusal in `destroy_preflight` (`crates/ow-world/src/actors.rs`,
+`"Destroy of an actor whose destroy routine is running"` — still in place on `origin/main`; prerequisite: `SetBase(None)`
+unbasing from `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2 / PR `#899`, which was present on the exploratory
+branch where `bleed:50` hit this stop). Read behavior: `WillowPawn.DestroyInjuredInteraction` destroys
+`InjuredInteractionProxy` (`PawnInteractionProxy`), whose `SetBase(None)` unbase dispatches
+`InteractionProxy.BaseChange` (`Base` now `None` -> re-entrant `Destroy()`); neither `AActor::execDestroy` nor
+`UWorld::DestroyActor` tests `bPendingDelete`; the inner destroy runs to completion and sets `bDeleteMe`, and the outer
+destroy re-checks `bDeleteMe` (returning `true` immediately) at five checkpoints — after `EndState`, after receiver
+`Base` unbasing, immediately after emptying `Attached` (before `Touching`/`SetOwner`/finalization), after each
+reciprocal `EndTouch`, and after `SetOwner(None)` — and not immediately after `Destroyed()` or `PostScriptDestroyed()`.
+Proposed Off contract relies on the VM's existing `Limits::max_call_depth` (`crates/ow-vm/src/api.rs`) to bound
+bytecode re-entry cleanly with `VmError::Script` (no arbitrary 8-frame cap, zero Hub rulings needed); cross-referenced
+from `NATIVE_ENGINE_CORE.md` and `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.3. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision `2026-12-05-30`.
+
+**ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE (2026-12-05, pc-hummer, docs only, on
+docs/native-get-bounding-cylinder-template from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_IS_TEMPLATE_FLAGS.md (decision `2026-12-05-22`) supplies clean-room evidence for a follow-up implementation lane
+targeting refusal **T** (`Actor.GetBoundingCylinder: whether the actor is a template` in
+`crates/ow-world/src/world/bounding_cylinder.rs`) for links 3 and 5 — refusal **T** remains in the host on `main` (and
+`crates/ow-package/src/tables.rs` still skips the 8 export flag bytes) awaiting implementation: `RF_ClassDefaultObject`
+is bit 9 (`0x200`), `RF_ArchetypeObject` is bit 10 (`0x400`), `Pawn.GetBoundingCylinder` evaluates `UObject::IsTemplate`
+with their union (`0x600`) across the receiver and its `Outer` chain, and `ULinkerLoad::CreateExport` preserves both
+bits directly from the export table's 8-byte little-endian `ObjectFlags`. Checked against cooked-package structural
+oracles (3,339/3,339 exact `Default__*` bit-9 match across 9 code UPKs / 102,676 exports; 574/574 local archetype
+targets in `Engine.upk`/`WillowGame.upk`; 0/6,319 `PersistentLevel` exports in `Sanctuary_P.upk`; 19/19 `WillowAIPawn`
+archetypes bit-10 set vs 10/10 placed instances clear in `Sanctuary_Dynamic.upk`). Zero Hub rulings needed. No live
+confirmation was run (**UNVERIFIED** in the running game). No code changed; ctest, verify_packages, and cargo tests not
+run. `leak_gate.py --range origin/main..HEAD`: 0 error(s), 0 warning(s); `git diff --check origin/main..HEAD`: clean.
+
+**ANALYST-L3-L5-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l3-l5-tail-natives from main
+ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L3_L5_TAIL.md](NATIVE_L3_L5_TAIL.md) (with cross-note
+in [NATIVE_SKILLS.md](NATIVE_SKILLS.md) §3) supplies clean-room evidence for future Off implementations of the next
+stops identified by static analysis and exploratory probes beyond `ef0b55b3e`'s `Actor.Destroy` (L3) /
+`SpecialMoveComponent.Play` (L13) stops: (1) `CombatMusicManager.EnemyTargetChanged(WillowMind, optional bool)`
+(`WillowMind.PawnDied` — pure reflected `TargetedPlayerStates` and `ModifyThreat(-InitialThreat)` bookkeeping with
+zero audio calls, requiring no headless stand-in); (2) `PlayerSkillTree.AllSkillsOfType`, `AllSkills`, and
+`HasTrainedASkillOfType` on a freshly allocated uninitialized `PlayerSkillTree` (empty `Skills` yields 0 iterations +
+`None` output / `false` across all `ESkillType` values including `Proficiency`, with `FirstSkillTypeIndex` scoped only
+to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 death and ragdoll tail natives
+(`WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelper.GetHitRegionFromBoneName`,
+`WillowObstacleUtility.UnRegisterObstacle`, `WillowDamageTypeDefinition` momentum getters,
+`WillowAIPawn.SetVehicleRBActorEnabled` replacing its `death.rs` no-op, `PrimitiveComponent`/`SkeletalMeshComponent.AddImpulse`,
+`WillowPawn.Uncharm`, `WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`,
+`GearboxEngineGlobals`/`WillowGlobals.NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, and
+`WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
