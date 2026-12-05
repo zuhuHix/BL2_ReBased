@@ -12,6 +12,9 @@ struct Pawns {
     t: Toy,
     pawn: ClassId,
     ai: ClassId,
+    ai_class: ClassId,
+    ai_def: ClassId,
+    world: ClassId,
     body: ClassId,
     region: ClassId,
     other_region: ClassId,
@@ -47,16 +50,47 @@ fn pawns(mode: ParityMode, declare: bool, pack: bool) -> Pawns {
     let data = f(&mut t, "Data", PropKind::Array(Box::new(PropKind::Struct(entry))));
     let instance = t.vm.space.classes.define_struct("WillowGame.ToyInstanceDataState", None, vec![data]).unwrap();
     let flag = f(&mut t, "bNeedToApplyThisState", PropKind::Bool);
-    let replicated = t.vm.space.classes.define_struct("WillowGame.ToyReplicatedState", None, vec![flag]).unwrap();
+    let flags_field = f(&mut t, "BehaviorSequenceEnabledFlags", PropKind::Int);
+    let susp_field = f(&mut t, "bIsProcessSuspended", PropKind::Bool);
+    let replicated = t
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.ToyReplicatedState", None, vec![flag, flags_field, susp_field])
+        .unwrap();
+    let role_vals = ["ROLE_None", "ROLE_SimulatedProxy", "ROLE_AutonomousProxy", "ROLE_Authority"]
+        .iter()
+        .map(|v| n(&mut t, v))
+        .collect();
+    let role_enum = t.vm.space.classes.define_enum("Engine.Actor.ENetRole", role_vals).unwrap();
+    let mode_vals = ["NM_Standalone", "NM_DedicatedServer", "NM_ListenServer", "NM_Client"]
+        .iter()
+        .map(|v| n(&mut t, v))
+        .collect();
+    let mode_enum = t.vm.space.classes.define_enum("Engine.WorldInfo.ENetMode", mode_vals).unwrap();
+    let net_mode_field = f(&mut t, "NetMode", PropKind::Byte { enum_: Some(mode_enum) });
+    let world = t.vm.space.classes.define("Engine.WorldInfo", None, vec![net_mode_field]).unwrap();
     let fields = vec![
         f(&mut t, "ConsumerHandle", PropKind::Struct(handle)),
         f(&mut t, "BodyClass", o.clone()),
         f(&mut t, "InstanceDataState", PropKind::Struct(instance)),
         f(&mut t, "ReplicatedBehaviorConsumerState", PropKind::Struct(replicated)),
+        f(&mut t, "Role", PropKind::Byte { enum_: Some(role_enum) }),
+        f(&mut t, "Controller", o.clone()),
+        f(&mut t, "WorldInfo", o.clone()),
     ];
     let pawn = t.vm.space.classes.define("WillowGame.WillowPawn", None, fields).unwrap();
-    let ai = t.vm.space.classes.define("WillowGame.WillowAIPawn", Some(pawn), vec![]).unwrap();
+    let ai_class_field = f(&mut t, "AIClass", o.clone());
+    let ai = t.vm.space.classes.define("WillowGame.WillowAIPawn", Some(pawn), vec![ai_class_field]).unwrap();
     let bpd = f(&mut t, "BehaviorProviderDefinition", o.clone());
+    let ai_def = t.vm.space.classes.define("GearboxFramework.AIDefinition", None, vec![bpd.clone()]).unwrap();
+    let ai_def_field = f(&mut t, "AIDef", o.clone());
+    let ai_class = t
+        .vm
+        .space
+        .classes
+        .define("WillowGame.AIClassDefinition", None, vec![bpd.clone(), ai_def_field])
+        .unwrap();
     let holder = t.vm.space.classes.define("WillowGame.ToyDefinitionHolder", None, vec![bpd.clone()]).unwrap();
     let base = t.vm.space.classes.define("WillowGame.HitRegionDefinition", None, vec![bpd]).unwrap();
     let death = f(&mut t, "OverrideDeathDef", o.clone());
@@ -78,11 +112,28 @@ fn pawns(mode: ParityMode, declare: bool, pack: bool) -> Pawns {
         )
         .with_owner(pawn);
         t.vm.declare_function(decl).expect("declared");
+        let ai_decl = FunctionDecl::native(
+            ObjectPath::parse(AI_INITIALIZE_BEHAVIOR_PROVIDERS).unwrap(),
+            AI_INITIALIZE_BEHAVIOR_PROVIDERS,
+        )
+        .with_owner(ai);
+        t.vm.declare_function(ai_decl).expect("declared");
+        let rep_decl = FunctionDecl::native(
+            ObjectPath::parse(PROCESS_REPLICATED_STATE).unwrap(),
+            PROCESS_REPLICATED_STATE,
+        )
+        .with_params(vec![
+            PropertyDecl::new(n(&mut t, "ConsumerHandle"), PropKind::Struct(handle)).with_flags(PropertyDecl::PARAM),
+            PropertyDecl::new(n(&mut t, "ReplicatedConsumerState"), PropKind::Struct(replicated))
+                .with_flags(PropertyDecl::PARAM),
+        ])
+        .with_result(PropertyDecl::new(n(&mut t, "ReturnValue"), PropKind::Bool).with_flags(PropertyDecl::RETURN));
+        t.vm.declare_function(rep_decl).expect("declared");
     }
     if pack {
         Pack.register(&mut t.vm).unwrap();
     }
-    Pawns { t, pawn, ai, body, region, other_region, holder, instance, entry, component, replicated }
+    Pawns { t, pawn, ai, ai_class, ai_def, world, body, region, other_region, holder, instance, entry, component, replicated }
 }
 
 impl Pawns {
@@ -130,7 +181,14 @@ impl Pawns {
     }
 
     fn set_flag(&mut self, pawn: ObjRef, on: bool) {
-        let v = Value::structure(self.replicated, vec![Value::Bool(on)]);
+        self.set_replicated(pawn, on, 0, false);
+    }
+
+    fn set_replicated(&mut self, pawn: ObjRef, need_apply: bool, flags: i32, suspended: bool) {
+        let v = Value::structure(
+            self.replicated,
+            vec![Value::Bool(need_apply), Value::Int(flags), Value::Bool(suspended)],
+        );
         self.set(pawn, "ReplicatedBehaviorConsumerState", v);
     }
 
@@ -304,9 +362,9 @@ fn a_conditioned_player_event_definition_with_an_unloaded_condition_is_refused()
     assert!(x.t.seen().is_empty(), "pass 1 never ran");
 }
 
-// 7.
+// 7. Repeat registration (DefaultHitRegion also present in HitRegionList) is idempotent (#870 §4.2).
 #[test]
-fn a_default_hit_region_in_the_list_is_the_repeat() {
+fn a_default_hit_region_in_the_list_is_idempotent() {
     let mut x = pawns(ParityMode::Off, true, true);
     let ok = x.def("TestPassOk", PASS_OK);
     let region = x.holding(x.region, "HitRegion_Body", Some(ok));
@@ -314,8 +372,8 @@ fn a_default_hit_region_in_the_list_is_the_repeat() {
     x.set(b, "DefaultHitRegion", Value::Object(Some(region)));
     x.list(b, "HitRegionList", &[Some(region)]);
     let p = x.pawn(Some(b));
-    let text = x.refused(p, Missing::NotRead);
-    assert!(text.contains("a provider registered twice on one consumer"), "{text}");
+    x.run(p).unwrap();
+    assert_eq!(x.providers(p), vec![x.path(ok)], "registered once, second call idempotent");
 }
 
 // 8.
@@ -374,14 +432,40 @@ fn instance_data_hit_regions_register_only_body_hit_regions() {
     assert_eq!(x.providers(p), vec![x.path(ok)]);
 }
 
-// 11.
+// 11. ReplicatedBehaviorConsumerState with bNeedToApplyThisState set is applied and cleared (#870 §4.3).
 #[test]
-fn the_replicated_state_flag_is_not_read() {
+fn the_replicated_state_flag_applies_and_clears() {
     let mut x = pawns(ParityMode::Off, true, true);
-    let p = x.pawn(None);
-    x.set_flag(p, true);
-    let text = x.refused(p, Missing::NotRead);
-    assert!(text.contains(APPLY_REPLICATED), "{text}");
+    let bpd = x.def("TestBpd", PROVIDER);
+    let stance = x.holding(x.holder, "Stance_Rep", Some(bpd));
+    let b = x.body_class();
+    x.list(b, "ScrapedStances", &[Some(stance)]);
+    let p = x.pawn(Some(b));
+    // TestBpd has Main (bit 0, on at spawn) and Side (bit 1, off at spawn); apply 0b10 + suspended=true.
+    x.set_replicated(p, true, 0b10, true);
+    x.run(p).unwrap();
+    let pid = x.pid(p);
+    assert_eq!(pid, 0);
+    assert!(is_process_suspended(&x.t.vm, pid).unwrap());
+    let h = x.get(p, "ConsumerHandle");
+    let main = x.t.name("Main");
+    let side = x.t.name("Side");
+    assert_eq!(
+        x.t.call(IS_SEQUENCE_ENABLED, None, vec![h.clone(), Value::Object(Some(bpd)), main]).unwrap(),
+        Value::Bool(false),
+        "bit 0 cleared"
+    );
+    assert_eq!(
+        x.t.call(IS_SEQUENCE_ENABLED, None, vec![h, Value::Object(Some(bpd)), side]).unwrap(),
+        Value::Bool(true),
+        "bit 1 set"
+    );
+    let rep = x.get(p, "ReplicatedBehaviorConsumerState");
+    assert_eq!(
+        crate::provider::field(&x.t.vm.space, &rep, "bNeedToApplyThisState"),
+        Some(&Value::Bool(false)),
+        "bNeedToApplyThisState cleared after apply"
+    );
 }
 
 // 12.
@@ -453,16 +537,21 @@ fn a_later_pass_one_refusal_carries_the_partial_writes_prefix() {
     assert_eq!(x.providers(p), vec![x.path(ok)], "the refused provider is not kept");
 }
 
-// 15.
+// 15. WillowAIPawn with Role == ROLE_Authority && Controller == None is a zero-write no-op (#870 §4.1).
 #[test]
-fn an_ai_pawn_is_the_ai_body_not_read() {
+fn an_ai_pawn_on_authority_without_controller_is_a_no_op() {
     let mut x = pawns(ParityMode::Off, true, true);
     let p = x.pawn_of(x.ai, None);
-    let text = x.refused(p, Missing::NotRead);
-    assert!(text.contains(AI_PAWN), "{text}");
+    x.set(p, "Role", Value::Byte(3)); // ROLE_Authority
+    x.set(p, "Controller", Value::Object(None));
+    let before = counters(&x.t.vm);
+    assert_eq!(x.run(p).unwrap(), Value::None);
+    assert_eq!(counters(&x.t.vm), before, "zero writes");
+    assert_eq!(x.pid(p), INVALID_PID, "PID stays -1");
+    assert_eq!(process_of(&x.t.vm, p).unwrap(), None);
 }
 
-// 16.
+// 16. Preflight catches an unloaded condition even when preceded by idempotent duplicate definitions.
 #[test]
 fn preflight_seven_takes_the_first_definition_that_refuses() {
     // A conditioned definition first, then a repeat of another: the condition.
@@ -477,7 +566,7 @@ fn preflight_seven_takes_the_first_definition_that_refuses() {
     let p = x.pawn(Some(b));
     let text = x.refused(p, Missing::NotRead);
     assert!(text.contains("a CustomEnableCondition the store has not loaded"), "{text}");
-    // A repeat first, then a conditioned definition: the repeat.
+    // Idempotent duplicate definitions followed by a conditioned definition: the conditioned definition refuses before any write.
     let mut y = pawns(ParityMode::Off, true, true);
     let cond = y.def("TestCond", CONDITIONAL);
     let ok = y.def("TestPassOk", PASS_OK);
@@ -488,7 +577,7 @@ fn preflight_seven_takes_the_first_definition_that_refuses() {
     y.list(b, "ScrapedStances", &[Some(s1), Some(s2), Some(s3)]);
     let p = y.pawn(Some(b));
     let text = y.refused(p, Missing::NotRead);
-    assert!(text.contains("a provider registered twice on one consumer"), "{text}");
+    assert!(text.contains("a CustomEnableCondition the store has not loaded"), "{text}");
 }
 
 // Preflight 5: a pawn the kernel already holds is RegisterBehaviorConsumer's refusal, before any write.
@@ -536,4 +625,206 @@ fn reference_leaves_the_native_unbound() {
     assert!(x.t.vm.log.iter().any(|l| l.starts_with("UNIMPLEMENTED")), "{:?}", x.t.vm.log);
     assert_eq!(x.pid(p), INVALID_PID);
     assert_eq!(process_of(&x.t.vm, p).unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// #870 pawn-provider & replicated-state extensions (decision 2026-12-04-48, section 6 oracles 10-11)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// #870 §6 oracle 10: `WillowAIPawn` with `Controller != None` registers `BodyClass` providers, then `AIClass`
+/// provider, then `AIClass.AIDef` provider in order; calling a second time (even when `PID != -1`) is idempotent,
+/// and adding a new `AIClass` provider when `PID != -1` still runs step 3 without repeating the `WillowPawn` part.
+#[test]
+fn ai_pawn_with_controller_registers_body_then_ai_class_then_ai_def() {
+    let mut x = pawns(ParityMode::Off, true, true);
+    let [body_prov, ai_prov, aidef_prov, late_prov] = [
+        x.def("TestPassOk", PASS_OK),
+        x.def("TestDelay", DELAYED),
+        x.def("TestBpd", PROVIDER),
+        x.def("TestCreateB", CREATE_B),
+    ];
+    let stance = x.holding(x.holder, "Stance_AI", Some(body_prov));
+    let body = x.body_class();
+    x.list(body, "ScrapedStances", &[Some(stance)]);
+
+    let aidef = x.holding(x.ai_def, "AIDef_Skag", Some(aidef_prov));
+    let aiclass = x.holding(x.ai_class, "AIClass_Skag", Some(ai_prov));
+    x.set(aiclass, "AIDef", Value::Object(Some(aidef)));
+
+    let ctrl = x.obj(x.t.bare, "WillowMind_0");
+    let p = x.pawn_of(x.ai, Some(body));
+    x.set(p, "Role", Value::Byte(3)); // ROLE_Authority
+    x.set(p, "Controller", Value::Object(None));
+    x.set(p, "AIClass", Value::Object(Some(aiclass)));
+
+    // Gate: Authority && Controller == None -> no-op.
+    x.t.call(AI_INITIALIZE_BEHAVIOR_PROVIDERS, Some(p), vec![]).unwrap();
+    assert_eq!(x.pid(p), INVALID_PID);
+    assert_eq!(process_of(&x.t.vm, p).unwrap(), None);
+
+    // Give it a Controller: registers BodyClass, then AIClass, then AIClass.AIDef in exact order.
+    x.set(p, "Controller", Value::Object(Some(ctrl)));
+    x.t.call(AI_INITIALIZE_BEHAVIOR_PROVIDERS, Some(p), vec![]).unwrap();
+    assert_eq!(x.pid(p), 0);
+    assert_eq!(
+        x.providers(p),
+        vec![x.path(body_prov), x.path(ai_prov), x.path(aidef_prov)]
+    );
+
+    // Calling again when PID != -1 is idempotent (no duplicate, no error).
+    x.t.call(AI_INITIALIZE_BEHAVIOR_PROVIDERS, Some(p), vec![]).unwrap();
+    assert_eq!(
+        x.providers(p),
+        vec![x.path(body_prov), x.path(ai_prov), x.path(aidef_prov)]
+    );
+
+    // Assigning a new AIClass provider when PID != -1 still runs step 3 and registers the new provider.
+    let late_aiclass = x.holding(x.ai_class, "AIClass_Late", Some(late_prov));
+    x.set(p, "AIClass", Value::Object(Some(late_aiclass)));
+    x.t.call(AI_INITIALIZE_BEHAVIOR_PROVIDERS, Some(p), vec![]).unwrap();
+    assert_eq!(
+        x.providers(p),
+        vec![x.path(body_prov), x.path(ai_prov), x.path(aidef_prov), x.path(late_prov)]
+    );
+}
+
+/// #870 §4.2: repeat `IntializeBehaviorProviderForConsumer` is idempotent and consumes one pending deferred
+/// registration entry when present.
+#[test]
+fn repeat_provider_registration_is_idempotent_and_consumes_deferred() {
+    let mut x = pawns(ParityMode::Off, true, true);
+    let ok = x.def("TestPassOk", PASS_OK);
+    let p = x.pawn(None);
+    x.run(p).unwrap();
+    let pid = x.pid(p);
+    let h = x.get(p, "ConsumerHandle");
+
+    x.t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), Value::Object(Some(ok))]).unwrap();
+    assert_eq!(x.providers(p), vec![x.path(ok)]);
+
+    assert!(queue_deferred_registration(&mut x.t.vm, pid, ok).unwrap());
+    assert_eq!(deferred_registrations_of(&x.t.vm, pid).unwrap(), vec![ok]);
+
+    // Repeat registration consumes the pending deferred entry without duplicating the provider.
+    x.t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), Value::Object(Some(ok))]).unwrap();
+    assert_eq!(x.providers(p), vec![x.path(ok)]);
+    assert!(deferred_registrations_of(&x.t.vm, pid).unwrap().is_empty());
+
+    // A third call with no pending deferred entry is a silent no-op.
+    x.t.call(INITIALIZE_PROVIDER, None, vec![h, Value::Object(Some(ok))]).unwrap();
+    assert_eq!(x.providers(p), vec![x.path(ok)]);
+}
+
+/// #870 §6 oracle 11: `ProcessReplicatedBehaviorConsumerState` applies deterministic bit indices `0..31`, skips
+/// sequences registered after `BeginNondeterministicProviderRegistration` (bit 32), toggles `bIsProcessSuspended`,
+/// mirrors updated snapshot fields on non-client worlds, and returns `true` for invalid/dead handles.
+#[test]
+fn replicated_state_applies_deterministic_bits_and_skips_nondeterministic() {
+    let mut x = pawns(ParityMode::Off, true, true);
+    let bpd = x.def("TestBpd", PROVIDER); // 2 sequences: Main (on at spawn, bit 0), Side (off at spawn, bit 1)
+    let ok = x.def("TestPassOk", PASS_OK); // 1 sequence: PO (on at spawn, registered after BeginNondeterministic -> bit 32)
+    let world = x.obj(x.world, "StandaloneWorld");
+    x.set(world, "NetMode", Value::Byte(0)); // NM_Standalone
+    let p = x.pawn(None);
+    x.set(p, "WorldInfo", Value::Object(Some(world)));
+    x.run(p).unwrap();
+    let pid = x.pid(p);
+    let h = x.get(p, "ConsumerHandle");
+
+    // Register deterministic provider (bits 0 and 1), then enter nondeterministic mode and register `ok` (bit 32).
+    x.t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), Value::Object(Some(bpd))]).unwrap();
+    x.t.call(BEGIN_NONDETERMINISTIC, None, vec![h.clone()]).unwrap();
+    x.t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), Value::Object(Some(ok))]).unwrap();
+
+    // Non-client world mirrored initial deterministic mask = 0b01 (Main on, Side off; PO bit 32 excluded).
+    let rep_before = x.get(p, "ReplicatedBehaviorConsumerState");
+    assert_eq!(
+        crate::provider::field(&x.t.vm.space, &rep_before, "BehaviorSequenceEnabledFlags"),
+        Some(&Value::Int(0b01))
+    );
+
+    // Apply flags = 0b10 (disable bit 0 Main, enable bit 1 Side; leave bit 32 PO enabled) + suspended = true.
+    let state = Value::structure(
+        x.replicated,
+        vec![Value::Bool(true), Value::Int(0b10), Value::Bool(true)],
+    );
+    let keep = x
+        .t
+        .call(PROCESS_REPLICATED_STATE, None, vec![h.clone(), state.clone()])
+        .unwrap();
+    assert_eq!(keep, Value::Bool(false), "applied -> clear bNeedToApplyThisState");
+
+    let main = x.t.name("Main");
+    let side = x.t.name("Side");
+    let create = x.t.name("Create");
+    assert_eq!(
+        x.t.call(IS_SEQUENCE_ENABLED, None, vec![h.clone(), Value::Object(Some(bpd)), main]).unwrap(),
+        Value::Bool(false),
+        "bit 0 disabled"
+    );
+    assert_eq!(
+        x.t.call(IS_SEQUENCE_ENABLED, None, vec![h.clone(), Value::Object(Some(bpd)), side]).unwrap(),
+        Value::Bool(true),
+        "bit 1 enabled"
+    );
+    assert_eq!(
+        x.t.call(IS_SEQUENCE_ENABLED, None, vec![h.clone(), Value::Object(Some(ok)), create]).unwrap(),
+        Value::Bool(true),
+        "nondeterministic sequence (bit 32) untouched"
+    );
+    assert!(is_process_suspended(&x.t.vm, pid).unwrap());
+
+    // Snapshot mirrored updated mask = 0b10 and bIsProcessSuspended = true on non-client world.
+    let rep_after = x.get(p, "ReplicatedBehaviorConsumerState");
+    assert_eq!(
+        crate::provider::field(&x.t.vm.space, &rep_after, "BehaviorSequenceEnabledFlags"),
+        Some(&Value::Int(0b10))
+    );
+    assert_eq!(
+        crate::provider::field(&x.t.vm.space, &rep_after, "bIsProcessSuspended"),
+        Some(&Value::Bool(true))
+    );
+
+    // Invalid PID (-1) or unknown PID returns true (keep bNeedToApplyThisState set).
+    let invalid_h = x.t.handle(INVALID_PID);
+    assert_eq!(
+        x.t.call(PROCESS_REPLICATED_STATE, None, vec![invalid_h, state.clone()]).unwrap(),
+        Value::Bool(true)
+    );
+    let dead_h = x.t.handle(999);
+    assert_eq!(
+        x.t.call(PROCESS_REPLICATED_STATE, None, vec![dead_h, state]).unwrap(),
+        Value::Bool(true)
+    );
+}
+
+/// Reference mode leaves `WillowAIPawn.InitializeBehaviorProviders` and `ProcessReplicatedBehaviorConsumerState` unbound.
+#[test]
+fn reference_leaves_ai_init_and_process_replicated_unbound() {
+    let mut x = pawns(ParityMode::Reference, true, true);
+    let p = x.pawn_of(x.ai, None);
+    assert_eq!(
+        x.t.call(AI_INITIALIZE_BEHAVIOR_PROVIDERS, Some(p), vec![]).unwrap(),
+        Value::None
+    );
+    assert!(
+        x.t.vm.log.iter().any(|l| l.contains("WillowAIPawn.InitializeBehaviorProviders")),
+        "{:?}",
+        x.t.vm.log
+    );
+    let h = x.t.handle(INVALID_PID);
+    let state = Value::structure(
+        x.replicated,
+        vec![Value::Bool(true), Value::Int(0), Value::Bool(false)],
+    );
+    assert_eq!(
+        x.t.call(PROCESS_REPLICATED_STATE, None, vec![h, state]).unwrap(),
+        Value::Bool(false),
+        "Reference stub returns default bool"
+    );
+    assert!(
+        x.t.vm.log.iter().any(|l| l.contains("ProcessReplicatedBehaviorConsumerState")),
+        "{:?}",
+        x.t.vm.log
+    );
 }

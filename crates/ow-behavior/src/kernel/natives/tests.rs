@@ -736,7 +736,9 @@ fn what_section_c_does_not_read_is_not_yet() {
     assert_eq!(not_yet(t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), gated])), Missing::NotRead);
     let p = Value::Object(Some(t.definition("TestBpd", PROVIDER)));
     t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), p.clone()]).unwrap();
-    assert_eq!(not_yet(t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), p.clone()])), Missing::NotRead);
+    // Repeat registration of an already-registered provider on the same consumer is idempotent (#870 §4.2).
+    assert_eq!(t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), p.clone()]).unwrap(), Value::None);
+    assert_eq!(provider_paths(&t.vm, t.pid_of(&h)).unwrap().unwrap().len(), 1);
     let side = t.name("Side");
     let none_provider = vec![h.clone(), Value::Object(None), side.clone(), Value::Byte(2)];
     assert_eq!(not_yet(t.call(CHANGE_SEQUENCE, None, none_provider)), Missing::NotRead);

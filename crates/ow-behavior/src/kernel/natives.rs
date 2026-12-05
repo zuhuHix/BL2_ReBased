@@ -84,13 +84,18 @@ mod pawn_providers;
 mod tests;
 
 pub use pass2::{
-    CONDITION_CLASS, CONDITION_NOT_LOADED, MISSION_NOT_LOADED, NO_ANSWERS, NO_ANSWERS_LAYER, OBJECTIVE_NOT_LOADED,
-    PER_INSTANCE, RECORD_PASS2, TRACKER_NOT_LOADED, WAYPOINT, other_condition, reevaluate_conditions,
+    BASE_CONDITION_CLASS, CONDITION_CLASS, CONDITION_NOT_LOADED, HeadlessWaypointStandIn,
+    MISSION_NOT_LOADED, MULTI_CONDITION_CLASS, NO_ANSWERS, NO_ANSWERS_LAYER, OBJECTIVE_NOT_LOADED,
+    RECORD_PASS2, RECORD_PASS2_870, TRACKER_NOT_LOADED, WAYPOINT, WAYPOINT_LAYER,
+    WAYPOINT_STAND_IN_LINE, WAYPOINT_STAND_IN_SETUP, WORLD_NOT_LOADED,
+    enable_headless_waypoint_stand_in, other_condition, reevaluate_conditions,
 };
 
 pub use pawn_providers::{
-    AI_PAWN, APPLY_REPLICATED, INITIALIZE_BEHAVIOR_PROVIDERS, NOT_LOADED as PROVIDERS_NOT_LOADED,
+    AI_INITIALIZE_BEHAVIOR_PROVIDERS, INITIALIZE_BEHAVIOR_PROVIDERS,
+    NOT_LOADED as PROVIDERS_NOT_LOADED, PROCESS_REPLICATED_STATE,
     RECEIVER_NOT_LOADED as PROVIDERS_RECEIVER_NOT_LOADED, RECORD_PAWN_PROVIDERS,
+    RECORD_PAWN_PROVIDERS_870,
 };
 
 /// The decision that records this pack.
@@ -168,14 +173,20 @@ pub enum Owner {
 pub type SequenceCleanupCallback = Rc<dyn Fn(&mut Vm, i32, ObjRef, &str) -> Result<(), VmError>>;
 
 /// One initialized provider binding on a kernel [`Process`]: its unique binding id, stock path, provider definition
-/// identity, shared slot index in `Kernel.providers_table`, sequence names (for cleanup notifications), and [`Provider`]
-/// instance (`None` while lent out).
+/// identity, shared slot index in `Kernel.providers_table`, sequence names (for cleanup notifications), per-sequence
+/// enabled flags & replication bit indices (`0..31` deterministic, `32` non-replicated, #870 §4.3), top-level
+/// `CustomEnableCondition` per sequence, queued re-entrant enable/disable updates while lent out (#870 §2.6), and
+/// [`Provider`] instance (`None` while lent out).
 pub(super) struct ProviderBinding {
     pub(super) binding_id: u64,
     pub(super) path: String,
     pub(super) definition: ObjRef,
     pub(super) provider_index: usize,
     pub(super) sequence_names: Vec<String>,
+    pub(super) seq_enabled: Vec<bool>,
+    pub(super) seq_rep_bits: Vec<u8>,
+    pub(super) seq_conditions: Vec<Option<ObjRef>>,
+    pub(super) pending_seq_updates: Vec<(usize, bool)>,
     pub(super) provider: Option<Provider>,
 }
 
@@ -187,14 +198,18 @@ struct ProviderSlot {
 }
 
 /// A consumer the kernel registered: its object, its providers in registration order, its owned object-variable
-/// slots `(slot, optional provider_index)`, its dynamic behavior runtime objects `(obj, optional provider_index)`, and
-/// whether `BeginNondeterministicProviderRegistration` capped its replication slot counter to 32 (#833 §4.1–§4.4).
+/// slots `(slot, optional provider_index)`, its dynamic behavior runtime objects `(obj, optional provider_index)`,
+/// replication slot tracking (`nondeterministic`, `next_rep_bit`, `suspended`, #870 §4.3), and pending deferred
+/// provider registrations (#870 §4.2).
 pub(super) struct Process {
     pub(super) consumer: ObjRef,
     pub(super) providers: Vec<ProviderBinding>,
     pub(super) object_var_slots: Vec<(usize, Option<usize>)>,
     pub(super) dynamic_behaviors: Vec<(ObjRef, Option<usize>)>,
     pub(super) nondeterministic: bool,
+    pub(super) next_rep_bit: u8,
+    pub(super) suspended: bool,
+    pub(super) deferred_registrations: Vec<ObjRef>,
 }
 
 /// The pack's VM service (module documentation).
@@ -310,9 +325,11 @@ impl NativePack for Pack {
             bind(vm, FORCE_UNREGISTER, Rc::new(force_unregister))?;
             // WillowWeapon.OnCreate (NATIVE_WEAPON_ON_CREATE.md; lane IMPL-WEAPON-ONCREATE).
             bind(vm, ON_CREATE, Rc::new(on_create))?;
-            // WillowPawn.InitializeBehaviorProviders (NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; lane
-            // IMPL-INITIALIZE-BEHAVIOR-PROVIDERS).
+            // WillowPawn / WillowAIPawn.InitializeBehaviorProviders and ProcessReplicatedBehaviorConsumerState
+            // (NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md §4).
             bind(vm, INITIALIZE_BEHAVIOR_PROVIDERS, Rc::new(pawn_providers::native))?;
+            bind(vm, AI_INITIALIZE_BEHAVIOR_PROVIDERS, Rc::new(pawn_providers::native))?;
+            bind(vm, PROCESS_REPLICATED_STATE, Rc::new(pawn_providers::process_replicated_native))?;
             // Running behavior lists outside the kernel (NATIVE_RUN_BEHAVIORS.md; decision 2026-11-19-54).
             super::run::register(vm)?;
             // The behavior-variable setters (NATIVE_SET_BEHAVIOR_VARIABLE.md; decision 2026-11-19-159).
@@ -535,9 +552,7 @@ pub fn tick(vm: &mut Vm, seconds: f64) -> Result<(), VmError> {
                     }
                 }
                 for path in &removed_paths {
-                    for records in guard.condition_links.values_mut() {
-                        records.retain(|r| !(r.pid == pid && r.path == *path));
-                    }
+                    pass2::unlink_provider(&mut guard, pid, path);
                 }
             }
         }
@@ -769,6 +784,38 @@ pub fn is_nondeterministic(vm: &Vm, pid: i32) -> Result<bool, VmError> {
     }
 }
 
+/// Whether kernel process `pid` is currently suspended (`ReplicatedBehaviorConsumerState.bIsProcessSuspended`, #870 §4.3).
+pub fn is_process_suspended(vm: &Vm, pid: i32) -> Result<bool, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?.processes.get(&pid).is_some_and(|p| p.suspended)),
+        None => Ok(false),
+    }
+}
+
+/// Queues a pending deferred provider registration on consumer `pid` (consumed when repeat
+/// `IntializeBehaviorProviderForConsumer` sees the provider already registered, #870 §4.2).
+pub fn queue_deferred_registration(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<bool, VmError> {
+    let k = kernel(vm)?;
+    let mut guard = borrow(&k)?;
+    let Some(proc) = guard.processes.get_mut(&pid) else {
+        return Ok(false);
+    };
+    proc.deferred_registrations.push(definition);
+    Ok(true)
+}
+
+/// Snapshot of pending deferred provider registrations on consumer `pid` (#870 §4.2).
+pub fn deferred_registrations_of(vm: &Vm, pid: i32) -> Result<Vec<ObjRef>, VmError> {
+    match vm.service::<Kernel>() {
+        Some(k) => Ok(borrow(&k)?
+            .processes
+            .get(&pid)
+            .map(|p| p.deferred_registrations.clone())
+            .unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The natives
 // ---------------------------------------------------------------------------------------------------------------
@@ -849,6 +896,9 @@ fn register_consumer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     object_var_slots: Vec::new(),
                     dynamic_behaviors: Vec::new(),
                     nondeterministic: false,
+                    next_rep_bit: 0,
+                    suspended: false,
+                    deferred_registrations: Vec::new(),
                 },
             );
             pid
@@ -869,6 +919,7 @@ fn begin_nondeterministic(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         && let Some(proc) = guard.processes.get_mut(&p)
     {
         proc.nondeterministic = true;
+        proc.next_rep_bit = 32;
     }
     Ok(Value::None)
 }
@@ -1217,11 +1268,6 @@ fn registered_twice() -> VmError {
     NotYet::not_read("RegisterBehaviorConsumer of a consumer the kernel already registered", RECORD_HANDLE).into()
 }
 
-/// The kernel rule's refusal of a provider registered twice on one consumer.
-fn provider_twice() -> VmError {
-    NotYet::not_read("a provider registered twice on one consumer", RECORD_SECTION_C).into()
-}
-
 // IntializeBehaviorProviderForConsumer(ConsumerHandle, ProviderDefinition), on a kernel process (section C).
 /// A None definition does nothing, as the game's gate does (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 5, lane
 /// IMPL-BEHAVIOR-KERNEL-PASS2; it was a `NotRead` before). A refusal after a write is marked "stopped after partial
@@ -1255,28 +1301,38 @@ fn no_sequences(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
 }
 
 /// The kernel rule of `IntializeBehaviorProviderForConsumer` for the loaded or unloaded `definition` on process `pid`
-/// (section C, and NATIVE_BEHAVIOR_KERNEL_PASS2.md section 4): the repeat refusal; the game's gate (no sequences:
-/// nothing); pass 2's plan (`pass2::plan`, read only); then decode, pass 1, and pass 2's commit once the provider is
-/// in its slot. A resident definition is gated and planned before the decode. One the store has not loaded yet is
-/// decoded first (the decode loads it, as before), then gated and planned before pass 1, so a refusal there comes
-/// after that load. Nothing for a `pid` the kernel holds no process for. `WillowPawn.InitializeBehaviorProviders` runs
-/// it once per definition.
+/// (section C, NATIVE_BEHAVIOR_KERNEL_PASS2.md section 4, and #870 §4.2–§4.3):
+/// - if `definition` is already registered on `pid`, consumes one matching pending deferred registration if present
+///   and succeeds as an idempotent no-op (#870 §4.2);
+/// - the game's gate (no sequences: nothing);
+/// - pass 2's plan (`pass2::plan`, read only);
+/// - decode, pass 1 (allocating deterministic replication bit indices `0..31` or `32` after
+///   `BeginNondeterministicProviderRegistration`, #870 §4.3), and pass 2's commit once the provider is in its slot.
 fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmError> {
     let path = stock_path(vm, definition).map_err(to_vm)?;
     let k = kernel(vm)?;
     let (consumer, known) = {
-        let k = borrow(&k)?;
-        let Some(process) = k.processes.get(&pid) else {
+        let mut k = borrow(&k)?;
+        let Some(process) = k.processes.get_mut(&pid) else {
             return Ok(Value::None);
         };
-        (
-            process.consumer,
-            process.providers.iter().any(|b| b.path == path),
-        )
+        let known = process
+            .providers
+            .iter()
+            .any(|b| b.definition == definition || (!path.is_empty() && b.path == path));
+        if known {
+            // Idempotent repeat registration (#870 §4.2): consume one matching deferred entry if present, else no-op.
+            if let Some(pos) = process.deferred_registrations.iter().position(|&d| {
+                d == definition
+                    || (!path.is_empty() && stock_path(vm, d).ok().as_deref() == Some(path.as_str()))
+            }) {
+                process.deferred_registrations.remove(pos);
+            }
+            return Ok(Value::None);
+        }
+        (process.consumer, known)
     };
-    if known {
-        return Err(provider_twice());
-    }
+    let _ = known;
     let mut planned = None;
     if definition_resident(vm, definition)? {
         if no_sequences(vm, definition)? {
@@ -1293,12 +1349,14 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         None => pass2::plan(vm, consumer, definition)?,
     };
     let sequence_names: Vec<String> = p.data().sequences.iter().map(|s| s.name.clone()).collect();
+    let seq_conditions: Vec<Option<ObjRef>> = p.data().sequences.iter().map(|s| s.condition).collect();
+    let seq_count = sequence_names.len();
     p.set_consumer(Some(consumer));
     // Pass 1 runs with the provider in its slot, lent out, so a behavior that reaches its own provider is refused
     // (module documentation) instead of finding it missing. Unwind-safe Pass1Guard ensures neither error nor panic
-    // leaks the placeholder or double-decrements a shared provider slot if an enable callback already unregistered
+    // leaks the placeholder, replication bit cursor, or shared provider slot if an enable callback already unregistered
     // this consumer.
-    let (binding_id, provider_index) = {
+    let (binding_id, provider_index, saved_next_rep_bit) = {
         let mut held = borrow(&k)?;
         if !held.processes.contains_key(&pid) {
             return Ok(Value::None);
@@ -1306,23 +1364,39 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         let bid = held.next_binding_id;
         held.next_binding_id = held.next_binding_id.wrapping_add(1);
         let idx = acquire_provider_slot(&mut held, &path, definition);
+        let mut saved_bit = 0u8;
         if let Some(process) = held.processes.get_mut(&pid) {
+            saved_bit = process.next_rep_bit;
+            let mut seq_rep_bits = Vec::with_capacity(seq_count);
+            for _ in 0..seq_count {
+                if process.nondeterministic || process.next_rep_bit >= 32 {
+                    seq_rep_bits.push(32);
+                } else {
+                    seq_rep_bits.push(process.next_rep_bit);
+                    process.next_rep_bit = process.next_rep_bit.saturating_add(1).min(32);
+                }
+            }
             process.providers.push(ProviderBinding {
                 binding_id: bid,
                 path: path.clone(),
                 definition,
                 provider_index: idx,
                 sequence_names,
+                seq_enabled: vec![false; seq_count],
+                seq_rep_bits,
+                seq_conditions,
+                pending_seq_updates: Vec::new(),
                 provider: None,
             });
         }
-        (bid, idx)
+        (bid, idx, saved_bit)
     };
     struct Pass1Guard {
         k: Rc<RefCell<Kernel>>,
         pid: i32,
         binding_id: u64,
         provider_index: usize,
+        saved_next_rep_bit: u8,
         armed: bool,
     }
     impl Drop for Pass1Guard {
@@ -1341,6 +1415,7 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
                             .position(|b| b.binding_id == self.binding_id && b.provider.is_none())
                             .map(|pos| {
                                 process.providers.remove(pos);
+                                process.next_rep_bit = self.saved_next_rep_bit;
                             })
                     })
                     .is_some();
@@ -1355,11 +1430,30 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         pid,
         binding_id,
         provider_index,
+        saved_next_rep_bit,
         armed: true,
     };
     let result = p.register_consumer(vm).map_err(to_vm);
     if result.is_ok() {
         guard.armed = false;
+        // Drain any re-entrant sequence enable/disable updates queued during pass 1.
+        loop {
+            let pending = {
+                let mut held = borrow(&k)?;
+                held.processes
+                    .get_mut(&pid)
+                    .and_then(|proc| proc.providers.iter_mut().find(|b| b.binding_id == binding_id))
+                    .map(|entry| std::mem::take(&mut entry.pending_seq_updates))
+                    .unwrap_or_default()
+            };
+            if pending.is_empty() {
+                break;
+            }
+            for (seq, desired) in pending {
+                p.set_index_enabled(vm, seq, desired).map_err(to_vm)?;
+            }
+        }
+        let enabled_snapshot = p.enabled.clone();
         let mut held = borrow(&k)?;
         if let Some(process) = held.processes.get_mut(&pid)
             && let Some(entry) = process
@@ -1367,6 +1461,7 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
                 .iter_mut()
                 .find(|b| b.binding_id == binding_id && b.provider.is_none())
         {
+            entry.seq_enabled = enabled_snapshot;
             entry.provider = Some(p);
         }
     } else {
@@ -1374,6 +1469,10 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         drop(guard);
     }
     result?;
+    pawn_providers::update_replicated_snapshot(vm, pid).map_err(|e| match e {
+        VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+        other => other,
+    })?;
     // Pass 2, after all of pass 1 (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 2.1), with the provider in its slot. Pass 1
     // has written by then (its enable bits, the provider's slot), though not every write moves #518's counters, so a
     // refusal from the commit is always marked "stopped after partial writes" (the hub's ruling on review of #775,
@@ -1383,6 +1482,84 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         other => other,
     })?;
     Ok(Value::None)
+}
+
+/// Shared sequence enable/disable routine (#870 §2.2, §2.3, §2.5, §2.6, §4.3):
+/// - runs `AlreadyEnabled` when enabling an already-enabled sequence;
+/// - runs `BeforeEnable` / `BeforeDisable` on the sequence's top-level `CustomEnableCondition` (vetoing if true);
+/// - updates the provider directly via `lend` when idle, or updates `binding.seq_enabled` and queues the transition in
+///   `pending_seq_updates` when the provider is lent out / running (draining when `lend` restores the provider);
+/// - mirrors the consumer's `ReplicatedBehaviorConsumerState` snapshot on non-client net modes.
+pub(super) fn set_sequence_enabled_checked(
+    vm: &mut Vm,
+    pid: i32,
+    slot: usize,
+    seq: usize,
+    desired: bool,
+) -> Result<(), VmError> {
+    let info = {
+        let k = kernel(vm)?;
+        let guard = borrow(&k)?;
+        guard.processes.get(&pid).and_then(|proc| {
+            let b = proc.providers.get(slot)?;
+            let cur = *b.seq_enabled.get(seq)?;
+            let cond = b.seq_conditions.get(seq).copied().flatten();
+            Some((b.binding_id, b.path.clone(), cur, cond))
+        })
+    };
+    let Some((binding_id, path, cur, top_cond)) = info else {
+        return Ok(());
+    };
+    if cur == desired {
+        if desired && let Some(cond) = top_cond {
+            pass2::already_enabled(vm, pid, cond)?;
+        }
+        return Ok(());
+    }
+    if desired {
+        if let Some(cond) = top_cond
+            && pass2::before_enable(vm, pid, &path, seq, cond)?
+        {
+            return Ok(());
+        }
+    } else if let Some(cond) = top_cond
+        && pass2::before_disable(vm, pid, &path, seq, cond)?
+    {
+        return Ok(());
+    }
+    // Re-locate slot by binding_id in case a hook mutated providers; apply immediately or queue if lent out (#870 §2.6).
+    let live_slot = {
+        let k = kernel(vm)?;
+        let mut guard = borrow(&k)?;
+        let Some(proc) = guard.processes.get_mut(&pid) else {
+            return Ok(());
+        };
+        let Some((cur_slot, entry)) = proc
+            .providers
+            .iter_mut()
+            .enumerate()
+            .find(|(_, b)| b.binding_id == binding_id)
+        else {
+            return Ok(());
+        };
+        if entry.provider.is_none() {
+            if let Some(flag) = entry.seq_enabled.get_mut(seq) {
+                *flag = desired;
+            }
+            entry.pending_seq_updates.push((seq, desired));
+            None
+        } else {
+            Some(cur_slot)
+        }
+    };
+    if let Some(cur_slot) = live_slot {
+        lend(vm, pid, cur_slot, |vm, p| p.set_index_enabled(vm, seq, desired).map_err(to_vm))?;
+    }
+    pawn_providers::update_replicated_snapshot(vm, pid).map_err(|e| match e {
+        VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+        other => other,
+    })?;
+    Ok(())
 }
 
 // ChangeBehaviorSequenceActivationStatus(ConsumerHandle, Provider, SequenceName, Action), on a kernel process.
@@ -1403,20 +1580,54 @@ fn change_sequence(c: &mut NativeCall<'_>, pid: i32) -> Result<Value, VmError> {
         )
         .into());
     };
-    lend(c.vm, pid, slot, |vm, p| {
-        let enable = match action.as_str() {
-            "change_enable" => true,
-            "change_disable" => false,
-            "change_toggle" => !p.sequence_enabled(&name),
-            other => {
-                return Err(error(format!(
-                    "ChangeBehaviorSequenceActivationStatus: unknown action {other}"
-                )));
-            }
+    let mode = match action.as_str() {
+        "change_enable" => Some(true),
+        "change_disable" => Some(false),
+        "change_toggle" => None,
+        other => {
+            return Err(error(format!(
+                "ChangeBehaviorSequenceActivationStatus: unknown action {other}"
+            )));
+        }
+    };
+    let targets: Vec<(u64, usize, bool)> = {
+        let k = kernel(c.vm)?;
+        let guard = borrow(&k)?;
+        let Some(entry) = guard.processes.get(&pid).and_then(|p| p.providers.get(slot)) else {
+            return Ok(Value::None);
         };
-        p.set_sequence_enabled(vm, &name, enable).map_err(to_vm)?;
-        Ok(Value::None)
-    })
+        entry
+            .sequence_names
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.eq_ignore_ascii_case(&name))
+            .map(|(seq, _)| {
+                let desired = mode.unwrap_or_else(|| !entry.seq_enabled.get(seq).copied().unwrap_or(false));
+                (entry.binding_id, seq, desired)
+            })
+            .collect()
+    };
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let before = marks(c.vm);
+    for (binding_id, seq, desired) in targets {
+        let cur_slot = {
+            let k = kernel(c.vm)?;
+            let guard = borrow(&k)?;
+            guard
+                .processes
+                .get(&pid)
+                .and_then(|p| p.providers.iter().position(|b| b.binding_id == binding_id))
+        };
+        if let Some(cur_slot) = cur_slot
+            && let Err(e) = set_sequence_enabled_checked(c.vm, pid, cur_slot, seq, desired)
+        {
+            return Err(match e {
+                VmError::NotYet(n) if marks(c.vm) != before => n.after_partial_writes().into(),
+                other => other,
+            });
+        }
+    }
+    Ok(Value::None)
 }
 
 /// The action argument's enum value name (lower case), named from the declaration's enum, never by position.
@@ -1830,6 +2041,7 @@ fn lend<T>(
                     .and_then(|q| q.providers.iter_mut().find(|b| b.binding_id == self.binding_id))
                 && entry.provider.is_none()
             {
+                entry.seq_enabled = p.enabled.clone();
                 entry.provider = Some(p);
             }
         }
@@ -1840,7 +2052,35 @@ fn lend<T>(
         binding_id,
         provider: Some(p),
     };
-    let result = f(vm, restore.provider.as_mut().expect("provider held"));
+    let result = {
+        let Some(provider_ref) = restore.provider.as_mut() else {
+            return Err(error("lend: provider missing before invocation".to_string()));
+        };
+        f(vm, provider_ref)
+    };
+    if result.is_ok() {
+        // Drain any re-entrant sequence enable/disable updates queued while the provider was lent out (#870 §2.6).
+        loop {
+            let pending = {
+                let mut guard = borrow(&k)?;
+                guard
+                    .processes
+                    .get_mut(&pid)
+                    .and_then(|q| q.providers.iter_mut().find(|b| b.binding_id == binding_id))
+                    .map(|entry| std::mem::take(&mut entry.pending_seq_updates))
+                    .unwrap_or_default()
+            };
+            if pending.is_empty() {
+                break;
+            }
+            let Some(provider_ref) = restore.provider.as_mut() else {
+                break;
+            };
+            for (seq, desired) in pending {
+                provider_ref.set_index_enabled(vm, seq, desired).map_err(to_vm)?;
+            }
+        }
+    }
     drop(restore);
     result
 }

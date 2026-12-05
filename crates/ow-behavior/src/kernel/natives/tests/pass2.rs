@@ -12,7 +12,10 @@ use std::cell::RefCell;
 use ow_vm::mission_conditions::{self, MissionConditionAnswers, MissionConditions};
 
 use super::*;
-use crate::kernel::natives::pass2::{Record, WAYPOINT};
+use crate::kernel::natives::pass2::{
+    BASE_CONDITION_CLASS, MULTI_CONDITION_CLASS, Record, WAYPOINT, WAYPOINT_LAYER,
+    WAYPOINT_STAND_IN_LINE, WAYPOINT_STAND_IN_SETUP, enable_headless_waypoint_stand_in,
+};
 
 /// The toy answers: a verdict per condition, and the Complete missions.
 #[derive(Default)]
@@ -38,15 +41,20 @@ impl MissionConditionAnswers for Answers {
 
 struct P2 {
     t: Toy,
+    base_condition: ClassId,
     condition: ClassId,
+    multi_condition: ClassId,
     world: ClassId,
     gri: ClassId,
     plain_gri: ClassId,
     tracker: ClassId,
+    mission_data: StructId,
     mission: ClassId,
     int_mission: ClassId,
     objective: ClassId,
+    objective_states: StructId,
     consumer: ClassId,
+    interactive_consumer: ClassId,
     net_mode: Vec<String>,
     answers: Rc<Answers>,
 }
@@ -115,19 +123,71 @@ fn p2_with(service: bool, mistyped: bool) -> P2 {
             .classes
             .define("Engine.GameReplicationInfo", None, vec![])
             .unwrap();
-    let tracker_fields = vec![f(
-        &mut t,
-        "Role",
-        PropKind::Byte {
-            enum_: Some(role_enum),
-        },
-    )];
+    let mission_status_vals = [
+        "MS_NotStarted",
+        "MS_Active",
+        "MS_RequiredObjectivesComplete",
+        "MS_ReadyToTurnIn",
+        "MS_Complete",
+        "MS_Failed",
+    ]
+    .iter()
+    .map(|v| n(&mut t, v))
+    .collect();
+    let mission_status_enum =
+        t.vm.space
+            .classes
+            .define_enum("WillowGame.MissionTracker.EMissionStatus", mission_status_vals)
+            .unwrap();
+    let mission_data_fields = vec![
+        f(&mut t, "MissionDef", o.clone()),
+        f(
+            &mut t,
+            "Status",
+            PropKind::Byte {
+                enum_: Some(mission_status_enum),
+            },
+        ),
+        f(
+            &mut t,
+            "ObjectivesProgress",
+            PropKind::Array(Box::new(PropKind::Int)),
+        ),
+        f(&mut t, "ActiveObjectiveSet", o.clone()),
+        f(
+            &mut t,
+            "SubObjectiveSets",
+            PropKind::Array(Box::new(o.clone())),
+        ),
+    ];
+    let mission_data =
+        t.vm.space
+            .classes
+            .define_struct("WillowGame.MissionTracker.MissionData", None, mission_data_fields)
+            .unwrap();
+    let tracker_fields = vec![
+        f(
+            &mut t,
+            "Role",
+            PropKind::Byte {
+                enum_: Some(role_enum),
+            },
+        ),
+        f(
+            &mut t,
+            "MissionList",
+            PropKind::Array(Box::new(PropKind::Struct(mission_data))),
+        ),
+    ];
     let tracker =
         t.vm.space
             .classes
             .define("WillowGame.MissionTracker", None, tracker_fields)
             .unwrap();
-    let mission_fields = vec![f(&mut t, "bRepeatable", PropKind::Bool)];
+    let mission_fields = vec![
+        f(&mut t, "bRepeatable", PropKind::Bool),
+        f(&mut t, "ObjectiveDefs", PropKind::Array(Box::new(o.clone()))),
+    ];
     let mission =
         t.vm.space
             .classes
@@ -204,24 +264,66 @@ fn p2_with(service: bool, mistyped: bool) -> P2 {
             PropKind::Array(Box::new(o.clone())),
         ),
     ];
+    let base_condition =
+        t.vm.space
+            .classes
+            .define(BASE_CONDITION_CLASS, None, vec![])
+            .unwrap();
+    let multi_op_vals = ["EMCL_OR", "EMCL_AND", "EMCL_MAX"]
+        .iter()
+        .map(|v| n(&mut t, v))
+        .collect();
+    let multi_op_enum =
+        t.vm.space
+            .classes
+            .define_enum(
+                "GearboxFramework.BehaviorSequenceEnableByMultipleConditions.EMultiConditionOperator",
+                multi_op_vals,
+            )
+            .unwrap();
+    let multi_fields = vec![
+        f(&mut t, "EnableConditions", PropKind::Array(Box::new(o.clone()))),
+        f(
+            &mut t,
+            "Operator",
+            PropKind::Byte {
+                enum_: Some(multi_op_enum),
+            },
+        ),
+    ];
+    let multi_condition =
+        t.vm.space
+            .classes
+            .define(MULTI_CONDITION_CLASS, Some(base_condition), multi_fields)
+            .unwrap();
     let condition =
         t.vm.space
             .classes
             .define(
                 "WillowGame.BehaviorSequenceEnableByMission",
-                None,
+                Some(base_condition),
                 condition_fields,
             )
             .unwrap();
     let handle = t.handle;
     let consumer_fields = vec![
         f(&mut t, "ConsumerHandle", PropKind::Struct(handle)),
-        f(&mut t, "WorldInfo", o),
+        f(&mut t, "WorldInfo", o.clone()),
     ];
     let consumer =
         t.vm.space
             .classes
             .define("ToyKernel.ToyWorldPawn", None, consumer_fields)
+            .unwrap();
+    let interactive_fields = vec![
+        f(&mut t, "ConsumerHandle", PropKind::Struct(handle)),
+        f(&mut t, "WorldInfo", o),
+        f(&mut t, "ObjectiveBit", PropKind::Int),
+    ];
+    let interactive_consumer =
+        t.vm.space
+            .classes
+            .define("WillowGame.WillowInteractiveObject", None, interactive_fields)
             .unwrap();
     let answers = Rc::new(Answers::default());
     if service {
@@ -229,15 +331,20 @@ fn p2_with(service: bool, mistyped: bool) -> P2 {
     }
     P2 {
         t,
+        base_condition,
         condition,
+        multi_condition,
         world,
         gri,
         plain_gri,
         tracker,
+        mission_data,
         mission,
         int_mission,
         objective,
+        objective_states,
         consumer,
+        interactive_consumer,
         net_mode: net_mode.iter().map(|s| s.to_string()).collect(),
         answers,
     }
@@ -580,7 +687,8 @@ fn the_refusals_come_before_any_write() {
         "{n}"
     );
 
-    // An unloaded LinkedObjective, a per-instance objective, and no service.
+    // An unloaded LinkedObjective and missing service still refuse before any write; a loaded per-instance
+    // objective on a non-IMissionObjective consumer is skipped cleanly (#870 §2.4).
     let mut x = p2(true);
     let (h, d, c, _) = standard(&mut x, OFF);
     x.set(c, "bIsObjectiveSpecific", Value::Bool(true));
@@ -591,8 +699,6 @@ fn the_refusals_come_before_any_write() {
         Value::Bool(true),
     );
     x.set(c, "LinkedObjective", Value::Object(Some(objective)));
-    let n = x.refused(&h, d, c);
-    assert_eq!((n.missing, &*n.what), (Missing::NotRead, PER_INSTANCE));
     let stand_in =
         x.t.vm
             .space
@@ -608,6 +714,11 @@ fn the_refusals_come_before_any_write() {
         (n.missing, &*n.what),
         (Missing::NotRead, OBJECTIVE_NOT_LOADED)
     );
+    // Restoring the loaded objective succeeds and skips the non-IMissionObjective consumer cleanly.
+    x.set(c, "LinkedObjective", Value::Object(Some(objective)));
+    x.register(&h, d).unwrap();
+    assert!(!x.enabled(&h, d), "non-IMissionObjective consumer untouched");
+    assert_eq!(x.links(c).len(), 1);
 
     let mut x = p2(false);
     let (h, d, c, _) = standard(&mut x, OFF);
@@ -778,8 +889,10 @@ fn the_waypoint_test_reads_another_consumer_s_record() {
     let (_, h1) = x.consumer(world, "Maya");
     let (_, h2) = x.consumer(world, "Mordecai");
     let m = x.mission();
+    let objective = x.t.object(x.objective, "WaypointObj");
     let c = x.condition(Some(m));
     x.set(c, "bCreateWaypoint", Value::Bool(true));
+    x.set(c, "LinkedObjective", Value::Object(Some(objective)));
     let d_off = x.definition(OFF.0, OFF.1, c);
     x.register(&h1, d_off).unwrap();
     assert!(
@@ -788,7 +901,10 @@ fn the_waypoint_test_reads_another_consumer_s_record() {
     );
     let d_on = x.definition(ON.0, ON.1, c);
     let n = x.refused_after_links(&h2, d_on, c);
-    assert_eq!((n.missing, &*n.what), (Missing::NotRead, WAYPOINT));
+    assert_eq!(
+        (n.missing, &*n.what),
+        (Missing::LayerAbsent(WAYPOINT_LAYER), WAYPOINT)
+    );
 }
 
 impl P2 {
@@ -842,4 +958,379 @@ fn a_borrowed_service_is_refused_before_any_write() {
     drop(held);
     assert_eq!(counters(&x.t.vm), before, "nothing written");
     assert!(x.links(c).is_empty(), "nothing linked");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// #870 pass-2 extensions (decision 2026-12-04-48, section 6 oracles 1-4)
+// ---------------------------------------------------------------------------------------------------------------
+
+impl P2 {
+    fn multi(&mut self, name: &str, op: u8, children: &[Option<ObjRef>]) -> ObjRef {
+        let mc = self.t.object(self.multi_condition, name);
+        self.set(
+            mc,
+            "EnableConditions",
+            Value::array(children.iter().map(|c| Value::Object(*c)).collect()),
+        );
+        self.set(mc, "Operator", Value::Byte(op));
+        mc
+    }
+
+    fn interactive(&mut self, world: ObjRef, name: &str, bit: i32) -> (ObjRef, Value) {
+        let c = self.t.object(self.interactive_consumer, name);
+        self.set(c, "WorldInfo", Value::Object(Some(world)));
+        self.set(c, "ObjectiveBit", Value::Int(bit));
+        let h = self
+            .t
+            .call(REGISTER_CONSUMER, None, vec![Value::Object(Some(c))])
+            .unwrap();
+        (c, h)
+    }
+
+    fn set_mission_list_entry(
+        &mut self,
+        tracker: ObjRef,
+        mission: ObjRef,
+        status: u8,
+        progress: &[i32],
+    ) {
+        let entry = Value::structure(
+            self.mission_data,
+            vec![
+                Value::Object(Some(mission)),
+                Value::Byte(status),
+                Value::array(progress.iter().copied().map(Value::Int).collect()),
+                Value::Object(None),
+                Value::array(vec![]),
+            ],
+        );
+        self.set(tracker, "MissionList", Value::array(vec![entry]));
+    }
+}
+
+/// #870 §2.2: base `BehaviorSequenceCustomEnableCondition` links cleanly without modifying pass-1 state or vetoing.
+#[test]
+fn base_condition_class_links_and_does_not_alter_sequence() {
+    let mut x = p2(true);
+    let (world, _) = x.world("NM_Standalone", Tracker::Role(true));
+    let (_, h) = x.consumer(world, "Maya");
+    let base = x.t.object(x.base_condition, "BaseCond");
+    let d = x.definition(ON.0, ON.1, base);
+    x.register(&h, d).unwrap();
+    assert!(x.enabled(&h, d), "pass 1 enabled bit preserved");
+    assert_eq!(x.links(base).len(), 1, "linked on base condition");
+}
+
+/// #870 §6 oracle 1 (`EMCL_AND`): true + false keeps disabled (`BeforeEnable` vetoes); flipping second true enables;
+/// flipping either false disables.
+#[test]
+fn multiple_conditions_and_operator_vetoes_until_all_true() {
+    let mut x = p2(true);
+    let (world, _) = x.world("NM_Standalone", Tracker::Role(true));
+    let (_, h) = x.consumer(world, "Maya");
+    let m1 = x.t.object(x.mission, "MissionA");
+    let m2 = x.t.object(x.mission, "MissionB");
+    let c1 = x.condition(Some(m1));
+    let c2 = x.condition(Some(m2));
+    x.verdict(c1, true);
+    x.verdict(c2, false);
+    let multi = x.multi("AndCond", 1 /* EMCL_AND */, &[Some(c1), Some(c2)]);
+    let d = x.definition(OFF.0, OFF.1, multi);
+
+    x.register(&h, d).unwrap();
+    assert!(!x.enabled(&h, d), "EMCL_AND vetoes enable while c2 is false");
+    assert!(x.t.seen().is_empty(), "no enable event fired on veto");
+    assert!(x.links(multi).is_empty(), "MultipleConditions stores no links of its own");
+    assert_eq!(x.links(c1).len(), 1);
+    assert_eq!(x.links(c2).len(), 1);
+
+    // Flipping c2 true satisfies EMCL_AND -> enables and fires OnBehaviorSequenceEnabled.
+    x.verdict(c2, true);
+    let p2_key = x.path(m2);
+    reevaluate_conditions(&mut x.t.vm, &p2_key).unwrap();
+    assert!(x.enabled(&h, d));
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceEnabled En consumer=Maya"]);
+
+    // Flipping c1 false disables immediately and fires OnBehaviorSequenceDisabled.
+    x.verdict(c1, false);
+    let p1_key = x.path(m1);
+    reevaluate_conditions(&mut x.t.vm, &p1_key).unwrap();
+    assert!(!x.enabled(&h, d));
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceDisabled Dis consumer=Maya"]);
+}
+
+/// #870 §6 oracle 1 (`EMCL_OR`): true + false enables; flipping first false while second is true vetoes disable;
+/// flipping both false disables.
+#[test]
+fn multiple_conditions_or_operator_keeps_enabled_while_any_true() {
+    let mut x = p2(true);
+    let (world, _) = x.world("NM_Standalone", Tracker::Role(true));
+    let (_, h) = x.consumer(world, "Maya");
+    let m1 = x.t.object(x.mission, "MissionOrA");
+    let m2 = x.t.object(x.mission, "MissionOrB");
+    let c1 = x.condition(Some(m1));
+    let c2 = x.condition(Some(m2));
+    x.verdict(c1, true);
+    x.verdict(c2, false);
+    let multi = x.multi("OrCond", 0 /* EMCL_OR */, &[Some(c1), Some(c2)]);
+    let d = x.definition(OFF.0, OFF.1, multi);
+
+    x.register(&h, d).unwrap();
+    assert!(x.enabled(&h, d), "EMCL_OR allows enable with c1 true");
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceEnabled En consumer=Maya"]);
+
+    // Set c2 true, then flip c1 false: EMCL_OR BeforeDisable sees c2 == true and vetoes disable.
+    x.verdict(c2, true);
+    x.verdict(c1, false);
+    let p1_key = x.path(m1);
+    reevaluate_conditions(&mut x.t.vm, &p1_key).unwrap();
+    assert!(x.enabled(&h, d), "EMCL_OR vetoes disable while c2 is true");
+    assert!(x.t.seen().is_empty());
+
+    // Flipping c2 false as well disables the sequence.
+    x.verdict(c2, false);
+    let p2_key = x.path(m2);
+    reevaluate_conditions(&mut x.t.vm, &p2_key).unwrap();
+    assert!(!x.enabled(&h, d));
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceDisabled Dis consumer=Maya"]);
+}
+
+/// #870 §6 oracle 1 bullet 3: nested `MultipleConditions` unconditionally returns `false` from `Evaluate`,
+/// causing an outer `EMCL_AND` to veto enable.
+#[test]
+fn multiple_conditions_nested_combinator_evaluates_false_and_vetoes_and() {
+    let mut x = p2(true);
+    let (world, _) = x.world("NM_Standalone", Tracker::Role(true));
+    let (_, h) = x.consumer(world, "Maya");
+    let m1 = x.t.object(x.mission, "MissionOuter");
+    let m2 = x.t.object(x.mission, "MissionInner");
+    let c1 = x.condition(Some(m1));
+    let c2 = x.condition(Some(m2));
+    x.verdict(c1, true);
+    x.verdict(c2, true);
+    let inner = x.multi("InnerOr", 0 /* EMCL_OR */, &[Some(c2)]);
+    let outer = x.multi("OuterAnd", 1 /* EMCL_AND */, &[Some(c1), Some(inner)]);
+    let d = x.definition(OFF.0, OFF.1, outer);
+
+    x.register(&h, d).unwrap();
+    assert!(
+        !x.enabled(&h, d),
+        "nested MultipleConditions evaluates false, so outer EMCL_AND vetoes enable"
+    );
+    assert!(x.t.seen().is_empty());
+}
+
+/// #870 §6 oracle 2: per-instance objective (`bRememberItemsWithinObjective`) differentiates two
+/// `WillowInteractiveObject` consumers by `ObjectiveBit`, skips non-`IMissionObjective` consumers (and evaluates false
+/// for them in `MultipleConditions`), and returns false from `IsObjectiveBitSet` when mission status is `Failed` or
+/// `NotStarted`.
+#[test]
+fn per_instance_objective_tracks_separate_consumers_and_respects_status() {
+    let mut x = p2(true);
+    let (world, tracker) = x.world("NM_Standalone", Tracker::Role(true));
+    let tracker = tracker.unwrap();
+    let (_, h1) = x.interactive(world, "Pickup_1", 1);
+    let (_, h2) = x.interactive(world, "Pickup_2", 2);
+    let (_, h_non_iface) = x.consumer(world, "PlainPawn");
+
+    let m = x.t.object(x.mission, "PerInstanceMission");
+    let obj = x.t.object(x.objective, "PerInstanceObj");
+    x.set(obj, "bRememberItemsWithinObjective", Value::Bool(true));
+    x.set(m, "ObjectiveDefs", Value::array(vec![Value::Object(Some(obj))]));
+    // Tracker progress word = 1 (bit 1 set, bit 2 clear), status = MS_Active (1).
+    x.set_mission_list_entry(tracker, m, 1, &[1]);
+
+    let c = x.condition(Some(m));
+    x.set(c, "bIsObjectiveSpecific", Value::Bool(true));
+    x.set(c, "LinkedObjective", Value::Object(Some(obj)));
+    // ObjectiveStatesToLinkTo: bComplete=false, bActive=true, bNotStarted=false.
+    let states = Value::structure(
+        x.objective_states,
+        vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
+    );
+    x.set(c, "ObjectiveStatesToLinkTo", states);
+    // Shared verdict when bit is NOT set: Active -> true.
+    x.verdict(c, true);
+
+    let d = x.definition(OFF.0, OFF.1, c);
+    x.register(&h1, d).unwrap();
+    x.register(&h2, d).unwrap();
+    x.register(&h_non_iface, d).unwrap();
+
+    assert!(!x.enabled(&h1, d), "bit 1 set -> Complete -> disabled");
+    assert!(x.enabled(&h2, d), "bit 2 clear -> Active -> enabled");
+    assert!(!x.enabled(&h_non_iface, d), "non-IMissionObjective consumer skipped cleanly");
+
+    // Mark both bits set (3) and re-evaluate: consumer 2 becomes Complete (disabled).
+    x.set_mission_list_entry(tracker, m, 1, &[3]);
+    let mp = x.path(m);
+    reevaluate_conditions(&mut x.t.vm, &mp).unwrap();
+    assert!(!x.enabled(&h1, d));
+    assert!(!x.enabled(&h2, d));
+
+    // Mission status MS_Failed (5) or MS_NotStarted (0): IsObjectiveBitSet returns false -> falls back to Active (true).
+    for status in [5u8, 0u8] {
+        x.set_mission_list_entry(tracker, m, status, &[3]);
+        reevaluate_conditions(&mut x.t.vm, &mp).unwrap();
+        assert!(x.enabled(&h1, d), "status {status}: IsObjectiveBitSet must be false");
+        assert!(x.enabled(&h2, d), "status {status}: IsObjectiveBitSet must be false");
+        // Reset back to active+both-set before next iteration.
+        x.set_mission_list_entry(tracker, m, 1, &[3]);
+        reevaluate_conditions(&mut x.t.vm, &mp).unwrap();
+    }
+
+    // Inside EMCL_AND MultipleConditions, a non-IMissionObjective consumer's Evaluate returns false (vetoing enable).
+    let m_other = x.t.object(x.mission, "CompanionMission");
+    let c_other = x.condition(Some(m_other));
+    x.verdict(c_other, true);
+    let multi = x.multi("AndPerInstance", 1 /* EMCL_AND */, &[Some(c), Some(c_other)]);
+    let d2 = x.definition("TestPass2Refuse", "ToyPass2Refuse", multi);
+    // Reuse a fresh non-IMissionObjective consumer with OFF provider so no refuse behavior runs.
+    let _ = d2;
+    let (_, h_plain2) = x.consumer(world, "PlainPawn2");
+    let d_and = x.definition(OFF.0, OFF.1, multi);
+    x.register(&h_plain2, d_and).unwrap();
+    assert!(
+        !x.enabled(&h_plain2, d_and),
+        "non-IMissionObjective Evaluate returns false -> EMCL_AND vetoes enable"
+    );
+}
+
+/// #870 §6 oracle 3: `bCreateWaypoint` with `LinkedObjective == None` is a no-op; with `LinkedObjective != None`,
+/// refuses `LayerAbsent` when stand-in is off, and succeeds with harness logs when Hub Ruling R1 stand-in is on;
+/// Reference rejects enabling the stand-in.
+#[test]
+fn waypoint_condition_under_hub_ruling_r1_and_without_objective() {
+    // LinkedObjective == None -> clean no-op even with stand-in disabled.
+    let mut x = p2(true);
+    let (h, d, c, _) = standard(&mut x, OFF);
+    x.set(c, "bCreateWaypoint", Value::Bool(true));
+    x.verdict(c, true);
+    x.register(&h, d).unwrap();
+    assert!(x.enabled(&h, d));
+
+    // LinkedObjective != None, stand-in disabled -> LayerAbsent before any write.
+    let mut x = p2(true);
+    let (h, d, c, m) = standard(&mut x, OFF);
+    let obj = x.t.object(x.objective, "WpObj");
+    x.set(c, "bCreateWaypoint", Value::Bool(true));
+    x.set(c, "LinkedObjective", Value::Object(Some(obj)));
+    x.verdict(c, true);
+    let n = x.refused(&h, d, c);
+    assert_eq!((n.missing, &*n.what), (Missing::LayerAbsent(WAYPOINT_LAYER), WAYPOINT));
+
+    // Enable Hub Ruling R1 headless presentation stand-in: enable, already-enabled, and disable all succeed & log.
+    enable_headless_waypoint_stand_in(&mut x.t.vm).unwrap();
+    assert!(x.t.vm.log.iter().any(|l| l == WAYPOINT_STAND_IN_SETUP));
+    x.register(&h, d).unwrap();
+    assert!(x.enabled(&h, d));
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceEnabled En consumer=Maya"]);
+    assert!(
+        x.t.vm
+            .log
+            .iter()
+            .any(|l| l.starts_with(&format!("{WAYPOINT_STAND_IN_LINE}.BeforeEnable"))),
+        "{:?}",
+        x.t.vm.log
+    );
+
+    // Re-evaluating true while already enabled triggers AlreadyEnabled stand-in log.
+    let mp = x.path(m);
+    reevaluate_conditions(&mut x.t.vm, &mp).unwrap();
+    assert!(
+        x.t.vm
+            .log
+            .iter()
+            .any(|l| l.starts_with(&format!("{WAYPOINT_STAND_IN_LINE}.AlreadyEnabled"))),
+        "{:?}",
+        x.t.vm.log
+    );
+
+    // Flipping false triggers BeforeDisable stand-in log and OnBehaviorSequenceDisabled.
+    x.verdict(c, false);
+    reevaluate_conditions(&mut x.t.vm, &mp).unwrap();
+    assert!(!x.enabled(&h, d));
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceDisabled Dis consumer=Maya"]);
+    assert!(
+        x.t.vm
+            .log
+            .iter()
+            .any(|l| l.starts_with(&format!("{WAYPOINT_STAND_IN_LINE}.BeforeDisable"))),
+        "{:?}",
+        x.t.vm.log
+    );
+
+    // ParityMode::Reference refuses enabling HeadlessWaypointStandIn.
+    let mut r = toy(ParityMode::Reference);
+    assert!(matches!(
+        enable_headless_waypoint_stand_in(&mut r.vm),
+        Err(VmError::Registration { .. })
+    ));
+}
+
+/// #870 §2.6: `consumer.WorldInfo == None` falls back to `ow_world::actors::Actors` world-level `WorldInfo`, and
+/// links without registering when no `WorldInfo` exists anywhere.
+#[test]
+fn world_info_none_uses_actors_fallback_or_links_without_tracker() {
+    // Case 1: WorldInfo == None everywhere -> link only (no NotRead).
+    let mut x = p2(true);
+    let c_obj = x.t.object(x.consumer, "NoWorldPawn");
+    let h = x
+        .t
+        .call(REGISTER_CONSUMER, None, vec![Value::Object(Some(c_obj))])
+        .unwrap();
+    let m = x.mission();
+    let cond = x.condition(Some(m));
+    x.verdict(cond, false);
+    let d = x.definition(ON.0, ON.1, cond);
+    x.register(&h, d).unwrap();
+    assert!(x.enabled(&h, d), "as pass 1 left it");
+    assert_eq!(x.links(cond).len(), 1);
+    assert!(x.stored(m).is_empty());
+
+    // Case 2: consumer.WorldInfo == None, but Actors service holds world-level WorldInfo -> applies verdict!
+    let mut y = p2(true);
+    let (world, _) = y.world("NM_Standalone", Tracker::Role(true));
+    let mut actors = ow_world::actors::Actors::new(y.t.bare);
+    actors.place_world_info(world).unwrap();
+    y.t.vm.add_service(actors).unwrap();
+    let c_obj = y.t.object(y.consumer, "FallbackPawn");
+    let h = y
+        .t
+        .call(REGISTER_CONSUMER, None, vec![Value::Object(Some(c_obj))])
+        .unwrap();
+    let m = y.mission();
+    let cond = y.condition(Some(m));
+    y.verdict(cond, true);
+    let d = y.definition(OFF.0, OFF.1, cond);
+    y.register(&h, d).unwrap();
+    assert!(y.enabled(&h, d), "resolved world-level WorldInfo from Actors");
+    assert_eq!(y.stored(m), vec![cond]);
+}
+
+/// #870 §6 oracle 4: re-entrant mission re-evaluation while a provider on the same consumer is lent out / running
+/// updates the sequence's enabled bit cleanly without a borrow/`NotRead` failure, and drains onto the provider when
+/// `lend` finishes.
+#[test]
+fn reentrant_running_provider_updates_sequence_without_refusal() {
+    let mut x = p2(true);
+    let (h, d, c, m) = standard(&mut x, OFF);
+    x.verdict(c, false);
+    x.register(&h, d).unwrap();
+    assert!(!x.enabled(&h, d));
+
+    let pid = x.t.pid_of(&h);
+    let d_path = stock_path(&x.t.vm, d).unwrap();
+    let mp = x.path(m);
+    x.verdict(c, true);
+
+    with_provider(&mut x.t.vm, pid, &d_path, |vm, _p| {
+        reevaluate_conditions(vm, &mp)
+    })
+    .unwrap()
+    .expect("registered")
+    .unwrap();
+
+    assert!(x.enabled(&h, d), "queued re-entrant update drained on lend exit");
+    assert_eq!(x.t.seen(), vec!["OnBehaviorSequenceEnabled En consumer=Maya"]);
 }
