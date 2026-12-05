@@ -165,6 +165,8 @@ fn engine() -> Vec<u8> {
     native(&mut t, base, "GetBehaviorContext", &resolve, Some(("Object", object)), NATIVE);
     // RunBehaviors, so a test can see who binds it (review r1 of #439, item 1).
     native(&mut t, base, "RunBehaviors", &[param("Object", "SelfObject", 0, object)], None, NATIVE | STATIC);
+    let eng_globals = t.class("GearboxEngineGlobals", object);
+    native(&mut t, eng_globals, "GetGearboxEngineGlobals", &[], Some(("Object", eng_globals)), NATIVE | STATIC);
     t.build()
 }
 
@@ -1251,6 +1253,23 @@ fn the_controller_helpers_and_the_globals() {
     assert_eq!(env.call("Engine.WorldInfo.IsMenuLevel", None, vec![], MissionScript::n_menu_level).unwrap(), Value::Bool(true));
     let g = env.call("WillowGame.WillowGlobals.GetWillowGlobals", None, vec![], MissionScript::n_globals).unwrap();
     assert_eq!(g, Value::Object(Some(s.inner.o.globals)));
+    // Engine.GearboxEngineGlobals.GetGearboxEngineGlobals: bound in Off only, returning the same globals singleton;
+    // Reference leaves it unbound.
+    let f_eng = env.vm().find_function("Engine.GearboxEngineGlobals.GetGearboxEngineGlobals").unwrap();
+    assert_eq!(
+        env.vm().call(f_eng, None, Vec::new()).unwrap().ret,
+        Value::Object(Some(s.inner.o.globals)),
+        "Off binds GetGearboxEngineGlobals to the bridge's globals singleton"
+    );
+    let mut ref_env = Env::with_mode(false, ParityMode::Reference);
+    let f_eng_ref = ref_env
+        .vm()
+        .find_function("Engine.GearboxEngineGlobals.GetGearboxEngineGlobals")
+        .unwrap();
+    assert!(
+        !ref_env.vm().is_bound(f_eng_ref),
+        "Reference must leave Engine.GearboxEngineGlobals.GetGearboxEngineGlobals unbound"
+    );
     let definition = env.call("WillowGame.WillowGlobals.GetGlobalsDefinition", None, vec![], MissionScript::n_globals_definition).unwrap();
     assert_eq!(definition, Value::Object(Some(env.object("GD_Globals.General.Globals"))));
     assert_eq!(s.player_interaction_distance(env.vm()).unwrap(), 420.0);

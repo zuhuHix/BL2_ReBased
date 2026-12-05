@@ -589,6 +589,21 @@ impl SkillTree {
         }))
     }
 
+    /// `AllSkillsOfType(Type, out SkillDef)` (`NATIVE_SKILLS.md` §3, PR #881 r1 finding 6): returns the tree's skill
+    /// definitions of type `t` in tree order. Refuses `SkillType::Proficiency` with [`no_proficiencies`] when the tree
+    /// was built without the globals' proficiency skills.
+    pub fn skills_of_type(&self, t: SkillType) -> Result<Vec<ObjRef>, SkillError> {
+        if t == SkillType::Proficiency && !self.proficiencies_read {
+            return Err(no_proficiencies("AllSkillsOfType(Proficiency)"));
+        }
+        Ok(self
+            .skills
+            .iter()
+            .filter(|s| s.skill_type == t)
+            .map(|s| s.definition)
+            .collect())
+    }
+
     /// `HasTrainedASkillOfType(Type)`: a skill of that type with grade above 0 whose tier is unlocked. A skill outside
     /// every tier of that type is `NotYet { NotRead }`, and so is the Proficiency type on a tree built without them.
     pub fn has_trained_of_type(&self, t: SkillType) -> Result<bool, SkillError> {
@@ -961,16 +976,11 @@ fn all_skills_of_type_iter(c: &mut NativeCall<'_>) -> Result<IteratorResult, VmE
             .try_borrow()
             .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
         match trees.get(this) {
-            Some(tree) => {
-                if t == SkillType::Proficiency && !tree.proficiencies_read {
-                    return Err(no_proficiencies("AllSkillsOfType(Proficiency)").into());
-                }
-                tree.skills
-                    .iter()
-                    .filter(|s| s.skill_type == t)
-                    .map(|s| Value::Object(Some(s.definition)))
-                    .collect()
-            }
+            Some(tree) => tree
+                .skills_of_type(t)?
+                .into_iter()
+                .map(|d| Value::Object(Some(d)))
+                .collect(),
             None if reflected_non_empty => {
                 return Err(NotYet::not_read(
                     "AllSkillsOfType: reflected Skills is populated on an uninitialized PlayerSkillTree",
@@ -1115,6 +1125,11 @@ pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
     bind(vm, GET_ACTION_SKILL, Rc::new(get_action_skill_native))?;
     vm.add_service(TreeQueryNativesBound)?;
     Ok(())
+}
+
+/// Back-compat alias for [`register_query_natives`] (PR #881 r1 finding 6 unified with #889).
+pub fn register_all_skills_of_type(vm: &mut Vm) -> Result<(), VmError> {
+    register_query_natives(vm)
 }
 
 /// The tree natives as a [`NativePack`]: `Initialize` builds the [`SkillTree`] of the object (a second call is a

@@ -22,6 +22,7 @@ pub mod bleed_natives;
 pub mod combat_music;
 pub mod link34;
 pub mod l3_death_tail;
+pub mod l13_injured_tail;
 pub mod l3_l5_tail;
 pub mod l5_pickup_spawn;
 pub mod shield_stage;

@@ -903,3 +903,60 @@ fn combat_world_binds_inventory_iterators_in_off_only() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Lane IMPL-COMBAT-GET-INVENTORY-PAWN: the Off combat world binds `WillowGame.WillowPlayerController.GetInventoryPawn`
+/// (idempotent with `ow_inventory::pickup::register_get_inventory_pawn` and `ow_inventory::pickup::register` with zero
+/// shadow-audit records), while `ParityMode::Reference` leaves it unbound.
+#[test]
+fn combat_world_binds_get_inventory_pawn_in_off_only() {
+    use ow_inventory::pickup::{GET_INVENTORY_PAWN, register, register_get_inventory_pawn};
+    use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+    const NATIVE: u32 = 0x400 | 0x20000;
+
+    let build_engine = || -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let object = t.class("Object", 0);
+        t.class("Actor", object);
+        t.build()
+    };
+    let build_willow = || -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty"]);
+        let object = t.class("Object", 0);
+        let controller = t.class("WillowPlayerController", object);
+        t.function(
+            controller,
+            "GetInventoryPawn",
+            &[],
+            Some(("Object", object)),
+            &[],
+            &FunctionSpec::new(NATIVE, "GetInventoryPawn"),
+            |_| None,
+        );
+        t.build()
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-get-inv-pawn-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), build_engine()).unwrap();
+        std::fs::write(dir.join("WillowGame.upk"), build_willow()).unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let f = w.vm.find_function("WillowGame.WillowPlayerController.GetInventoryPawn").unwrap();
+        assert_eq!(w.vm.has_native(GET_INVENTORY_PAWN), off, "GetInventoryPawn key in {mode:?}");
+        assert_eq!(w.vm.is_bound(f), off, "GetInventoryPawn bound in {mode:?}");
+        w.vm.audit_native_shadows();
+        register_get_inventory_pawn(&mut w.vm).unwrap();
+        register(&mut w.vm).unwrap();
+        assert!(w.vm.native_shadows().is_empty(), "shadows in {mode:?}: {:#?}", w.vm.native_shadows());
+        assert_eq!(w.vm.has_native(GET_INVENTORY_PAWN), off, "GetInventoryPawn after re-register in {mode:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -796,3 +796,51 @@ fn the_owner_rule_touches_only_the_component_and_checks_the_owner_first() {
         assert_eq!(x.written(mesh), before, "{owner_class}: nothing written");
     }
 }
+
+/// Sol r2 LOW: `plan_owner_no_see` validates scalar dimensions (`array_dim == 1`) BEFORE the equality shortcut and
+/// dry-runs destination writes, so a fixed-array `bNeedsReattach[2]` or `bOwnerNoSee[2]` refuses write-free with
+/// `VmError::Script` even when the flag value already matches.
+#[test]
+fn set_owner_no_see_refuses_fixed_array_reattach_and_flag_fields() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = fx(ParityMode::Off, true);
+    let obj_cls = x.vm.find_class("Engine.Object").unwrap();
+    let scene_ty = x.vm.space.classes.struct_by_path("Engine.Object.Pointer").unwrap();
+    let decl = |vm: &mut Vm, name: &str, kind: PropKind, dim: i32| {
+        PropertyDecl::new(vm.space.names.intern(name), kind).with_array_dim(dim)
+    };
+
+    // Case 1: bNeedsReattach[2] fixed array.
+    let p1 = vec![
+        decl(&mut x.vm, "Owner", PropKind::Object { class: obj_cls }, 1),
+        decl(&mut x.vm, "Scene", PropKind::Struct(scene_ty), 1),
+        decl(&mut x.vm, "bNeedsReattach", PropKind::Bool, 2),
+        decl(&mut x.vm, "bOwnerNoSee", PropKind::Bool, 1),
+    ];
+    let bad_reattach_cls = x.vm.space.classes.define("Test.FixedArrayReattachComp", Some(obj_cls), p1).unwrap();
+    let comp1 = x.vm.space.alloc(bad_reattach_cls, "Comp1", None, ow_object::heap::Origin::Runtime).unwrap();
+
+    // Case 2: bOwnerNoSee[2] fixed array.
+    let p2 = vec![
+        decl(&mut x.vm, "Owner", PropKind::Object { class: obj_cls }, 1),
+        decl(&mut x.vm, "Scene", PropKind::Struct(scene_ty), 1),
+        decl(&mut x.vm, "bNeedsReattach", PropKind::Bool, 1),
+        decl(&mut x.vm, "bOwnerNoSee", PropKind::Bool, 2),
+    ];
+    let bad_flag_cls = x.vm.space.classes.define("Test.FixedArrayFlagComp", Some(obj_cls), p2).unwrap();
+    let comp2 = x.vm.space.alloc(bad_flag_cls, "Comp2", None, ow_object::heap::Origin::Runtime).unwrap();
+
+    // Both equal-value (false) and changed-value (true) calls must refuse write-free with VmError::Script.
+    for (comp, field) in [(comp1, "bNeedsReattach"), (comp2, "bOwnerNoSee")] {
+        for arg in [false, true] {
+            let w0 = x.vm.space.heap.committed_writes();
+            let err = x.call(NO_SEE, comp, vec![Value::Bool(arg)]).unwrap_err();
+            assert!(
+                matches!(&err, VmError::Script { message, .. } if message.contains(field) && message.contains("fixed array")),
+                "({field}, {arg}): expected Script error naming fixed array, got {err:?}"
+            );
+            assert_eq!(x.vm.space.heap.committed_writes(), w0, "({field}, {arg}): write-free");
+        }
+    }
+}

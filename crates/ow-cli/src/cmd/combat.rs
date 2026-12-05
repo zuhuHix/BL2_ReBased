@@ -157,6 +157,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
         // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
         ow_inventory::manager::register_iterators(&mut world.vm)?;
+        // WillowPlayerController.GetInventoryPawn() (NATIVE_PICKUP.md, NATIVE_GO_DOWN_PATH.md, UNVERIFIED; lane
+        // IMPL-COMBAT-GET-INVENTORY-PAWN): the combat go-down path reaches it. Off only; idempotent with
+        // `ow_inventory::pickup::register` / `ow_inventory::manager::Pack`.
+        ow_inventory::pickup::register_get_inventory_pawn(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
