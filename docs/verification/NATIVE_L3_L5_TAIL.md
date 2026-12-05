@@ -44,7 +44,8 @@ entire remaining UnrealScript tail across `WillowAIPawn.Died` -> `WillowPawn.Die
 | `WillowAIPawn.SetVehicleRBActorEnabled` | **Registered presentation no-op** (`crates/ow-combat/src/death.rs` `PRESENTATION_NO_OPS`); replace with Off rule | **Section 4.5 below** |
 | `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`, `SetTraceBlocking`, `SetActorCollision`; `PrimitiveComponent.SetRBCollidesWithChannel` | **Off rules already registered** in `crates/ow-world/src/world/collision_setters.rs` (`death.rs` skips its `SetRBChannel` no-op in Off; verify harness registration on L3); `SetRBCollidesWithChannel` has a **registered presentation no-op** in `death.rs` | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.G |
 | `WillowPickup.InitializePickupForRBPhysics`, `WillowPickup.InitializeRBPhysics` | **Already registered** on `origin/main` (`ow-inventory/src/attach_mesh.rs` and `ow-combat/src/l5_pickup_spawn.rs`; verify harness registration / R3 setting where L5 exercises them) | `NATIVE_PICKUP_RB_MINIMAL.md`, `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` §4.8 |
-| `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier`, `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon` / `ReplaceHolsteredWeapon`, `MissionTracker.RegisterMissionDirector`, `WillowItem.OnPickupAssociated` | **Documented** (awaiting wiring only if reached on L5; `ow-combat/src/loot.rs` already covers playthroughs 1–2 for `GetAmmoDropsPerPlayerMultiplier`) | `NATIVE_LOOT.md`, `NATIVE_INVENTORY_EQUIP*`, `NATIVE_USE_INTERACTION.md` |
+| `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` | **Handled in Off pool evaluation for playthroughs 1–2; `NotRead` from playthrough 3** (`crates/ow-items/src/pools.rs` `ammo_multiplier` returns `1.0` for `playthrough.index() < 2` and `NotRead` for the unread `BalanceModifiers` table at `>= 2`; distinct from `ParityMode::Reference` in `crates/ow-combat/src/loot.rs`, which unconditionally scales the first `'AmmoDrops_PerPlayer'` pool by constant `1.0`) | `NATIVE_LOOT.md` |
+| `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon` / `ReplaceHolsteredWeapon`, `MissionTracker.RegisterMissionDirector`, `WillowItem.OnPickupAssociated` | **Documented** (awaiting wiring only if reached on L5) | `NATIVE_INVENTORY_EQUIP*`, `NATIVE_USE_INTERACTION.md` |
 | `Actor.SpawnForMap`, `DetachComponent`, `DetachFromAny`, `GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `NotifyWeaponBoneControl`, `RecentDropList.Add`/`Contains`, `WillowInventory.GetUniqueID`, `IsCharmed`, `IsChampion`, `PlayTechDeath`, `ActivateEventRule`, `AIComponent.SetTarget`, `ClearState`, `GetTechDeathIndexForDamageType`, `ResetAI`, `ClearDenStats` | **Already bound** on `origin/main` (`l5_pickup_spawn.rs`, `l3_death_tail.rs`, `reset_ai.rs`) | Existing records |
 
 ---
@@ -56,36 +57,42 @@ entire remaining UnrealScript tail across `WillowAIPawn.Died` -> `WillowPawn.Die
 - **L3 caller:** `WillowMind.PawnDied` calls `WillowGameInfo.GetCombatMusicManager().EnemyTargetChanged(Self)` with
   `bForceRemove` omitted (`false`), immediately after `AIComponent.SetTarget(None)`.
 - **Native behavior (`UNVERIFIED`):** Pure reflected threat-tracker bookkeeping; **makes no Wwise or audio calls**.
-  - **No-op boundary:** When `CombatMusicManager.CombatMusicParams` is `None` or the `Enemy` argument is `None`, the
-    call has no side effects.
-  - **Stale-entry pruning boundary:** The manager searches `CombatMusicManager.TargetedPlayerStates` from the front for
-    the first entry whose `Enemy` equals the argument. Any entry with `Enemy == None` encountered *before* that first
-    match (or across the entire array if no entry matches) is removed from `TargetedPlayerStates`, preserving the order
-    of remaining entries. Entries appearing *after* the first match (including any `None`-`Enemy` entries or duplicate
-    matches) are left untouched.
-  - **State update on a match:** On the first matching entry, the entry's `Player` reference is cleared to `None` and
-    its `StoppedTargetingPlayerTime` is updated to `WorldInfo.TimeSeconds`.
-  - **Retention versus removal:** The matched entry stays in `TargetedPlayerStates` with no threat adjustment when
-    `bForceRemove` is `false`, `Enemy` is not in UnrealScript state `'Dead'`, and either `Enemy.AIComponent` is `None`
-    or `Enemy.AIComponent.CurrentTarget` is non-`None`. Under all other conditions (`bForceRemove` is `true`, `Enemy` is
-    in state `'Dead'`, or `Enemy.AIComponent` is non-`None` with `CurrentTarget == None` — as in `WillowMind.PawnDied`
-    right after `SetTarget(None)`), the manager applies the threat adjustment below with delta `-entry.InitialThreat`
-    and then removes the matched entry from `TargetedPlayerStates`.
-- **Threat-adjustment formula (`ModifyThreat`, applied with delta `-InitialThreat` prior to removing the matched entry,
-  `UNVERIFIED`):**
-  - **New combat action timestamp:** A strictly positive delta applied while `CurrentThreatValue == 0.0` sets
-    `TimeOfNewCombatAction` to `WorldInfo.TimeSeconds` (negative deltas do not trigger this).
-  - **Moratorium and enable gate:** `CurrentThreatValue` is modified only when `(delta < 0.0 || bCombatMusicManagerEnabled)`
-    and `(WorldInfo.TimeSeconds - LastTimeMusicTimedOut) > MaxDurationOfThisMoratorium` (strictly greater than).
-  - **Clamping rule (before entry removal):** When modified, the candidate value
-    `min(CurrentThreatValue + delta, CombatMusicParams.HighestThreatAllowed)` is clamped upward to at least
-    `CombatMusicParams.RequiredThreatValueIfTargeted` whenever `TargetedPlayerStates` is non-empty. Because
-    `EnemyTargetChanged` runs this adjustment *before* removing the matched entry, `TargetedPlayerStates` is still
-    non-empty during the clamp, so the floor applies even when the removed entry is the last one in the array.
-  - **Zero-floor and delta bookkeeping:** Regardless of the moratorium gate, whenever `CurrentThreatValue <= 0.0` after
-    the adjustment, `CurrentThreatValue` is clamped to `0.0` and `TimeOfNewCombatAction` is cleared to `0.0`. Whenever
-    the final `CurrentThreatValue` is strictly greater than its value at entry, the net increase is added to
-    `UpdateThreatDelta`.
+  - **Observable outcomes on `TargetedPlayerStates`:**
+    - *No-op:* when `CombatMusicManager.CombatMusicParams` is `None` or the `Enemy` argument is `None`, all state is
+      unchanged.
+    - *Miss (`Enemy` absent from `TargetedPlayerStates`):* every `Enemy == None` entry is removed while preserving the
+      order of remaining entries; threat and timestamp fields are unchanged.
+    - *Match retained (`Enemy` present, `bForceRemove` is `false`, `Enemy` is not in UnrealScript state `'Dead'`, and
+      either `Enemy.AIComponent` is `None` or `Enemy.AIComponent.CurrentTarget` is non-`None`):* the first matching
+      entry remains in `TargetedPlayerStates` with its `Player` cleared to `None` and its `StoppedTargetingPlayerTime`
+      set to `WorldInfo.TimeSeconds`; any `Enemy == None` entries ahead of that first match are removed, while entries
+      after the first match (including any `Enemy == None` entries or duplicate matches) are untouched; threat and
+      timestamp fields are unchanged.
+    - *Match removed (`Enemy` present, and `bForceRemove` is `true`, `Enemy` is in state `'Dead'`, or
+      `Enemy.AIComponent` is non-`None` with `CurrentTarget == None` — including `WillowMind.PawnDied` right after
+      `SetTarget(None)`):* the first matching entry and any `Enemy == None` entries ahead of it are absent from the
+      final `TargetedPlayerStates` array (entries after the first match remain untouched), and the threat and timestamp
+      outcomes below apply with delta `-entry.InitialThreat`.
+  - **Observable outcomes on threat and timestamp fields (`ModifyThreat`, applied with delta `-entry.InitialThreat` on
+    match removal; `UNVERIFIED`):**
+    - *Candidate threat update (moratorium and enable gate):* the candidate calculation reads `CombatMusicParams` and
+      updates `CurrentThreatValue` **only when** `(delta < 0.0 || bCombatMusicManagerEnabled)` and
+      `(WorldInfo.TimeSeconds - LastTimeMusicTimedOut) > MaxDurationOfThisMoratorium` (strictly greater than). When
+      that gate is open, `CurrentThreatValue` becomes `min(CurrentThreatValue + delta,
+      CombatMusicParams.HighestThreatAllowed)`, floored upward to at least
+      `CombatMusicParams.RequiredThreatValueIfTargeted` whenever `TargetedPlayerStates` is non-empty. **Observable
+      ordering constraint:** this candidate calculation observes `TargetedPlayerStates` *before* the matched entry is
+      removed, so the array is still non-empty and the `RequiredThreatValueIfTargeted` floor still applies even when
+      the removed entry is the last one in `TargetedPlayerStates`. When the gate is closed, the candidate calculation
+      does not run and `CombatMusicParams` is not read.
+    - *Independent zero-floor cleanup:* regardless of whether the moratorium/enable gate passed, if
+      `CurrentThreatValue <= 0.0` (either after the candidate update or already `<= 0.0` with the gate closed),
+      `CurrentThreatValue` becomes `0.0` and `TimeOfNewCombatAction` becomes `0.0`.
+    - *Combat-action timestamp and delta bookkeeping:* a strictly positive delta applied while
+      `CurrentThreatValue == 0.0` sets `TimeOfNewCombatAction` to `WorldInfo.TimeSeconds` (negative deltas such as
+      `-InitialThreat` never set it, and the zero-floor cleanup clears it to `0.0` whenever final threat is `<= 0.0`).
+      Whenever the final `CurrentThreatValue` strictly exceeds its entry value, the net increase is added to
+      `UpdateThreatDelta`.
 - **Off contract (no headless stand-in or `ThreatModelNoOp` required; `ParityMode::Reference` unchanged):**
   - Require a resident `CombatMusicManager` receiver; validate its declared `CombatMusicParams` and
     `TargetedPlayerStates` fields (and `TargetedPlayerState` struct fields `Enemy`, `Player`, `InitialThreat`,
@@ -103,8 +110,13 @@ entire remaining UnrealScript tail across `WillowAIPawn.Died` -> `WillowPawn.Die
     - `Enemy.AIComponent` is required resident only when a matching entry is found, `bForceRemove` is `false`, `Enemy`
       is not in `'Dead'`, **and** `Enemy.AIComponent` is non-`None`. When `Enemy.AIComponent` is `None`, the native rule
       retains the matched entry without refusing.
-    - `CombatMusicParams` (for `HighestThreatAllowed` and `RequiredThreatValueIfTargeted`) is required resident only
-      when a matched entry is being removed and the moratorium/enable gate allows updating `CurrentThreatValue`.
+    - `CombatMusicParams` (for `HighestThreatAllowed` and `RequiredThreatValueIfTargeted`) is required resident
+      **strictly when the candidate calculation runs** — i.e., a matched entry is being removed **and** the
+      moratorium/enable gate is open (`(delta < 0.0 || bCombatMusicManagerEnabled)` and
+      `(WorldInfo.TimeSeconds - LastTimeMusicTimedOut) > MaxDurationOfThisMoratorium`). When that gate is closed,
+      `CombatMusicParams` is never dereferenced (an unloaded `CombatMusicParams` must not trigger `NotRead`), while the
+      independent zero-floor cleanup (`CurrentThreatValue <= 0.0` -> `0.0` and `TimeOfNewCombatAction = 0.0`) still
+      runs.
   - When mutations occur, compute the full post-call `TargetedPlayerStates` array and threat scalar updates
     (`CurrentThreatValue`, `TimeOfNewCombatAction`, `UpdateThreatDelta`) during preflight, dry-run every write with
     `check_write_in`, and commit atomically.
@@ -344,10 +356,17 @@ Auditing the full L5 chain (`WillowPawn.DropLootOnDeath` -> `ItemPool.SpawnBalan
    `WillowPickup.DestroyPickupParticles`, `WillowGlobals.AddPickup`, `LocalPlayerControllers`, `GetGlobalsDefinition`,
    `GetDropLifeSpanType`, `GetInventoryDefinition`, `SpawnPickupParticles`, `SetLightEnvironment`. (For the two pickup
    rigid-body entry points, only harness registration / R3 configuration needs checking where L5 exercises them.)
-2. **Documented and awaiting wiring only if reached on L5:**
-   - `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` (`NATIVE_LOOT.md`; `ow-combat/src/loot.rs` covers
-     playthroughs 1–2; reached only when a pool's `PoolProbability.InitializationDefinition` is named
-     `'AmmoDrops_PerPlayer'`).
+2. **Already handled in Off pool evaluation for playthroughs 1–2 (`NotRead` from playthrough 3), distinct from
+   Reference:**
+   - `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` (`NATIVE_LOOT.md`; reached only when a pool's
+     `PoolProbability.InitializationDefinition` is named `'AmmoDrops_PerPlayer'`):
+     - **Off (`crates/ow-items/src/pools.rs`, `ammo_multiplier`):** already handles playthroughs 1–2
+       (`playthrough.index() < 2`, returning `1.0`, `UNVERIFIED`) and returns typed `NotRead` for the unread
+       `BalanceModifiers` table starting at playthrough 3 (`playthrough.index() >= 2`).
+     - **Reference (`crates/ow-combat/src/loot.rs`, `roll_pools`):** distinct C++ reference handling in
+       `DropLootOnDeath`, which unconditionally scales the first `'AmmoDrops_PerPlayer'` pool by constant
+       `AMMO_DROPS_PER_PLAYER_MULTIPLIER = 1.0` without modelling playthrough 3.
+3. **Documented and awaiting wiring only if reached on L5:**
    - `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon`, `ReplaceHolsteredWeapon` (`NATIVE_INVENTORY_EQUIP*`, reached
      only when dropping a weapon out of an active `WillowInventoryManager` slot).
    - `MissionTracker.RegisterMissionDirector` (`NATIVE_USE_INTERACTION.md`, reached only when a dropped pickup's
@@ -388,13 +407,17 @@ Auditing the full L5 chain (`WillowPawn.DropLootOnDeath` -> `ItemPool.SpawnBalan
      None`: clears `Player`, writes `StoppedTargetingPlayerTime = TimeSeconds`, retains the entry, and does not change
      `CurrentThreatValue`.
    - Matching entry with `Enemy.AIComponent.CurrentTarget == None` (or `bForceRemove == true`, or `Enemy` in `'Dead'`):
-     subtracts `InitialThreat` via `ModifyThreat` while `TargetedPlayerStates` is still non-empty (respecting
+     applies `ModifyThreat` with `-InitialThreat` while `TargetedPlayerStates` is still non-empty (respecting
      `LastTimeMusicTimedOut` / `MaxDurationOfThisMoratorium`, `HighestThreatAllowed`, `RequiredThreatValueIfTargeted`,
-     and clamping `<= 0.0` to `0.0` + clearing `TimeOfNewCombatAction`), and then removes the entry from
+     and clamping `<= 0.0` to `0.0` + clearing `TimeOfNewCombatAction`), and removes the entry from
      `TargetedPlayerStates`.
+   - Moratorium gate closed with `CurrentThreatValue <= 0.0` (e.g. negative) and an unloaded `CombatMusicParams`:
+     skips the candidate calculation without refusing on `CombatMusicParams`, still runs the independent zero-floor
+     cleanup (`CurrentThreatValue := 0.0`, `TimeOfNewCombatAction := 0.0`), and removes the matched entry.
    - Unloaded receiver (always), unloaded `WorldInfo` (on match), unloaded `Enemy` (on match with `!bForceRemove`),
      unloaded non-`None` `Enemy.AIComponent` (on match with `!bForceRemove` and `!IsInState('Dead')`), or unloaded
-     `CombatMusicParams` (when threat adjustment modifies threat) -> `NotRead` with zero writes.
+     `CombatMusicParams` (strictly when a matched entry is removed **and** the moratorium/enable gate is open so the
+     candidate calculation reads `CombatMusicParams`) -> `NotRead` with zero writes.
 2. **`PlayerSkillTree.AllSkillsOfType`, `AllSkills`, `HasTrainedASkillOfType`:**
    - Freshly allocated uninitialized `PlayerSkillTree` (`bInitialized == false`, `Skills` empty, `FirstSkillTypeIndex`
      zeroed): `AllSkillsOfType` executes 0 iterations and writes `None` to `OutSkill` for every `ESkillType` including
