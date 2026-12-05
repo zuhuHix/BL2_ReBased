@@ -179,11 +179,29 @@ pub fn deactivate_all_skills_for_instigator(
                 .into(),
             ));
         }
-        let instigator = obj_value(
-            "SkillInstigator",
-            &need(vm, skill, "SkillInstigator").map_err(|e| mark(vm, e))?,
-        )
-        .map_err(|e| mark(vm, e))?;
+        let p_inst = vm
+            .space
+            .prop(skill_class, "SkillInstigator")
+            .ok_or_else(|| mark(vm, script_error(what, "Skill declares no SkillInstigator")))?;
+        let inst_decl = vm
+            .space
+            .classes
+            .decl(p_inst)
+            .ok_or_else(|| mark(vm, script_error(what, "SkillInstigator is undeclared")))?;
+        if inst_decl.array_dim != 1
+            || !matches!(inst_decl.kind, PropKind::Object { .. } | PropKind::Interface { .. })
+        {
+            return Err(mark(
+                vm,
+                script_error(what, "SkillInstigator: expected a scalar object property"),
+            ));
+        }
+        let inst_val = vm
+            .space
+            .read(skill, PropAddr::scalar(p_inst))
+            .map_err(|e| mark(vm, e.into()))?
+            .clone();
+        let instigator = obj_value("SkillInstigator", &inst_val).map_err(|e| mark(vm, e))?;
         if instigator != controller {
             continue;
         }

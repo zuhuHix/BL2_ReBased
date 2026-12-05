@@ -214,6 +214,15 @@ pub fn preload_from(vm: &mut Vm, archetype: ObjRef) -> Result<usize, VmError> {
             if vm.defs.is_skipped(&vm.space, c, p) {
                 return Err(bad("AttributeStartingValuesNew's tag did not decode (the decoder skipped it)"));
             }
+            let Some(prop_decl) = vm.space.classes.decl(p) else {
+                return Err(bad("AttributeStartingValuesNew is undeclared"));
+            };
+            if prop_decl.array_dim != 1 {
+                return Err(bad(format!(
+                    "AttributeStartingValuesNew has array_dim {}, expected 1",
+                    prop_decl.array_dim
+                )));
+            }
             match (declared(vm, class, "AttributeStartingValuesNew"), read(vm, c, "AttributeStartingValuesNew")?) {
                 (Some(PropKind::Array(inner)), Value::Array(_)) if matches!(*inner, PropKind::Struct(_)) => {
                     let PropKind::Struct(cat_sid) = *inner else { unreachable!() };

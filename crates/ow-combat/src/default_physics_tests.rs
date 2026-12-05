@@ -94,6 +94,7 @@ fn willow() -> Vec<u8> {
     let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct"]);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let object = t.p.add_import("Core", "Class", engine, "Object");
+    let actor = t.p.add_import("Core", "Class", engine, "Actor");
     let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
     let controller = t.p.add_import("Core", "Class", engine, "Controller");
     let willow_pawn = t.class("WillowPawn", pawn);
@@ -150,6 +151,30 @@ fn willow() -> Vec<u8> {
         p.extend_from_slice(&t.none);
         t.p.add_export(balance, name, p);
     }
+    // Cold UnTouch actor, bad-signature UnTouch actor, and a pawn with a state-scoped CollisionChanged event
+    // for SetCollision preflight regression tests.
+    let cold_touch = t.class("ToyColdTouchActor", actor);
+    let untouch_param = Param { type_ref: actor, ..Param::new("Object", "Other") };
+    let untouch_spec = FunctionSpec::new(NATIVE, "UnTouch");
+    t.function(cold_touch, "UnTouch", std::slice::from_ref(&untouch_param), None, &[], &untouch_spec, |_| None);
+
+    let bad_touch = t.class("ToyBadTouchActor", actor);
+    t.function(bad_touch, "UnTouch", &[], None, &[], &untouch_spec, |_| None);
+
+    let mut state_payload = ints(&[0]);
+    state_payload.extend_from_slice(&t.none);
+    state_payload.extend_from_slice(&ints(&[0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    state_payload.extend_from_slice(&0u32.to_le_bytes());
+    state_payload.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    state_payload.extend_from_slice(&0u16.to_le_bytes());
+    state_payload.extend_from_slice(&ints(&[0]));
+    let state_class = t.p.add_import("Core", "Class", 0, "State");
+    let mut state_export = Export::new(state_class, "Busy", state_payload);
+    state_export.outer = ai;
+    let busy_state = t.p.add_export_with(state_export);
+    let cc_spec = FunctionSpec::new(NATIVE, "CollisionChanged");
+    t.function(busy_state, "CollisionChanged", &[], None, &[], &cc_spec, |_| None);
+
     t.build()
 }
 
@@ -526,4 +551,133 @@ fn the_preflight_order_and_the_flight_modes() {
     x.set(pawn, "BodyClass", Value::Object(Some(stand_in)));
     x.run(pawn).unwrap();
     assert_eq!(x.get(pawn, "Physics"), Value::Byte(FLYING), "uncloaked: query 2 not read");
+}
+
+/// Allocate an object of `class` with layout only (class code NOT loaded).
+fn cold_actor(vm: &mut Vm, class: &str) -> ObjRef {
+    let (code, store) = vm.defs.code_mut();
+    let key = code.find_class(store, class).unwrap();
+    let c = code.define_layout(store, &mut vm.space.names, &mut vm.space.classes, key).unwrap();
+    assert!(!vm.class_code_loaded(c), "{class} starts cold");
+    vm.space.alloc(c, "Cold", None, ow_object::heap::Origin::Runtime).unwrap()
+}
+
+/// `SetCollision` (`bCollideActors` true -> false) preflights `UnTouch` on touching actors before any write
+/// (refusing write-free if `UnTouch` is unloaded or fails `check_call`), then drains `Touching` reciprocally and
+/// invokes `UnTouch` once loaded.
+#[test]
+fn bcollide_actors_clear_preflights_untouch_and_drains_touching_reciprocally() {
+    use std::cell::RefCell;
+
+    // 1. Cold touching actor whose class declares `UnTouch`: refuses write-free as LayerAbsent("ow-vm") with 0 loads.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = cold_actor(x.vm(), "WillowGame.ToyColdTouchActor");
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    let loads_before = x.vm().class_code_loads();
+    let what = x.absent(pawn);
+    assert!(what.contains("UnTouch"), "{what}");
+    assert_eq!(x.vm().class_code_loads(), loads_before, "cold UnTouch preflight must load no class code");
+
+    // 2. Loaded touching actor whose `UnTouch` fails `check_call` (unbound native OR wrong arity: 0 params for 1 arg):
+    //    refuses write-free before any write.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let unbound = x.make("WillowGame.ToyColdTouchActor");
+    let unbound_cls = x.vm().space.heap.get(unbound).unwrap().class;
+    let _ = x.vm().find_method(unbound_cls, "UnTouch", None).unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(unbound))]));
+    x.set(unbound, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    let writes_before = x.writes();
+    let got = x.run(pawn);
+    assert!(
+        matches!(&got, Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted && n.what.contains("UnTouch")),
+        "unbound UnTouch must be refused by plan() check_call, got {got:?}"
+    );
+    assert_eq!(x.writes(), writes_before, "nothing written when UnTouch is unbound");
+
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let bad = x.make("WillowGame.ToyBadTouchActor");
+    let bad_cls = x.vm().space.heap.get(bad).unwrap().class;
+    let bad_fn = x.vm().find_method(bad_cls, "UnTouch", None).unwrap().unwrap();
+    x.vm().register_native_for(bad_fn, Rc::new(|_| Ok(Value::None))).unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(bad))]));
+    x.set(bad, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    let writes_before = x.writes();
+    assert!(
+        matches!(x.run(pawn), Err(VmError::Script { .. })),
+        "0-param UnTouch given 1 arg must be refused by plan() check_call"
+    );
+    assert_eq!(x.writes(), writes_before, "nothing written when UnTouch check_call fails");
+
+    // 3. Loaded touching actor with valid bound `UnTouch`: drains Touching reciprocally, calls UnTouch(pawn),
+    //    clears bCollideActors, and sets bNetDirty = true.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = x.make("WillowGame.ToyColdTouchActor");
+    let other_cls = x.vm().space.heap.get(other).unwrap().class;
+    let seen: Rc<RefCell<Vec<(Option<ObjRef>, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_cb = Rc::clone(&seen);
+    let untouch_fn = x.vm().find_method(other_cls, "UnTouch", None).unwrap().unwrap();
+    x.vm()
+        .register_native_for(
+            untouch_fn,
+            Rc::new(move |cx| {
+                seen_cb.borrow_mut().push((cx.this, cx.arg(0)?.clone()));
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(false));
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
+    assert_eq!(x.get(pawn, "Touching"), Value::array(vec![]));
+    assert_eq!(x.get(other, "Touching"), Value::array(vec![]));
+    assert_eq!(seen.borrow().as_slice(), &[(Some(other), Value::Object(Some(pawn)))]);
+}
+
+/// `SetCollision` preflights state-scoped `CollisionChanged` events before committing writes: a cold pawn in state
+/// `Busy` (which declares `CollisionChanged`) refuses write-free as `LayerAbsent("ow-vm")`, and succeeds once loaded.
+#[test]
+fn state_scoped_collision_changed_is_preflighted_before_writes() {
+    use std::cell::Cell;
+
+    let mut x = fx();
+    let pawn = x.ai(FLYING, false, FLYING);
+    x.set(pawn, "bBlockActors", Value::Bool(true));
+    let busy = x.vm().space.names.intern("Busy");
+    // Unframed state `Busy` (no StateMachine frame yet): find_loaded_event returns None while CodeIndex shows
+    // `Busy` is declared on WillowAIPawn -> plan() refuses write-free as LayerAbsent("ow-vm") with 0 code loads.
+    x.vm().space.heap.get_mut(pawn).unwrap().state = Some(busy);
+
+    let loads_before = x.vm().class_code_loads();
+    let what = x.absent(pawn);
+    assert!(what.contains("CollisionChanged"), "{what}");
+    assert_eq!(x.vm().class_code_loads(), loads_before, "unframed state CollisionChanged preflight loads no code");
+
+    // Once framed & loaded via find_event and bound, the state-scoped CollisionChanged runs and flags update.
+    let cc_fn = ow_vm::states::find_event(x.vm(), pawn, "CollisionChanged").unwrap().unwrap();
+    let called = Rc::new(Cell::new(false));
+    let called_cb = Rc::clone(&called);
+    x.vm()
+        .register_native_for(
+            cc_fn,
+            Rc::new(move |_| {
+                called_cb.set(true);
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.run(pawn).unwrap();
+    assert!(called.get(), "state-scoped CollisionChanged must run");
+    assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false));
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
 }

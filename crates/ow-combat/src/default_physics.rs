@@ -234,7 +234,6 @@ struct CollisionPlan {
     p_dirty: Option<PropId>,
     drain_touching: bool,
     collision_changed: Option<FuncId>,
-    need_load_collision_changed: bool,
 }
 
 /// What the commit does.
@@ -258,9 +257,13 @@ fn scalar_bool_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, bool), Vm
     Ok((p, *b))
 }
 
-fn chain_declares_function(vm: &Vm, o: ObjRef, fn_name: &str) -> Result<bool, VmError> {
+/// Whether `o`'s class chain (or its active state when `o` is in a package-declared state) may declare `fn_name`
+/// in `CodeIndex`. Used only when `find_loaded_event` returned `Ok(None)` so preflight distinguishes "definitely
+/// absent" from "declared (class-scope or state-scope) but not loaded yet".
+fn chain_or_state_may_declare_event(vm: &Vm, o: ObjRef, fn_name: &str) -> Result<bool, VmError> {
     let lower = fn_name.to_ascii_lowercase();
-    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let entry = vm.space.heap.get(o)?;
+    let mut cursor = Some(entry.class);
     let mut steps = 0usize;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
@@ -271,7 +274,48 @@ fn chain_declares_function(vm: &Vm, o: ObjRef, fn_name: &str) -> Result<bool, Vm
         }
         cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
     }
+    if let Some(state_name) = entry.state
+        && state_name != ow_object::ids::NameId::NONE
+        && let Some(state_text) = vm.space.names.get(state_name)
+    {
+        let state_lower = state_text.to_ascii_lowercase();
+        let mut cur = Some(entry.class);
+        let mut depth = 0usize;
+        while let Some(c) = cur.filter(|_| depth < 256) {
+            depth += 1;
+            if let Some(key) = vm.defs.code().key_of(c)
+                && vm.defs.code().class(key).states().contains_key(&state_lower)
+            {
+                return Ok(true);
+            }
+            cur = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+        }
+    }
     Ok(false)
+}
+
+/// Resolves a preloaded event `fn_name` on `o` and verifies `vm.check_call(f, args)` write-free. If `find_loaded_event`
+/// returns `Ok(None)` and `chain_or_state_may_declare_event` is true (unloaded class-scope or state-scope event),
+/// refuses write-free with `LayerAbsent("ow-vm")` instead of loading or calling post-write without `check_call`.
+fn preflight_event(vm: &Vm, o: ObjRef, fn_name: &str, args: Vec<Value>) -> Result<Option<FuncId>, VmError> {
+    match ow_vm::states::find_loaded_event(vm, o, fn_name)? {
+        Some(Some(f)) => {
+            vm.check_call(f, args)?;
+            Ok(Some(f))
+        }
+        Some(None) => Ok(None),
+        None => {
+            if chain_or_state_may_declare_event(vm, o, fn_name)? {
+                return Err(NotYet::layer_absent(
+                    format!("Actor.SetCollision: {fn_name} event/state code is not loaded (loading class code is a write)"),
+                    "ow-vm",
+                    GAPS_RECORD,
+                )
+                .into());
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// The preflight past the gates (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1). Reads only.
@@ -319,10 +363,8 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
                     let Value::Array(items) = vm.space.read(pawn, PropAddr::scalar(p_touch))? else {
                         return Err(bad("Touching does not hold an array"));
                     };
-                    let me_untouch = match ow_vm::states::find_loaded_event(vm, pawn, "UnTouch")? {
-                        Some(Some(f)) => Some(f),
-                        _ => None,
-                    };
+                    let mut checked_me_untouch = false;
+                    let mut me_untouch: Option<FuncId> = None;
                     for item in items.iter() {
                         match item {
                             Value::Object(None) => {}
@@ -338,26 +380,20 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
                                         return Err(bad("Touching does not hold an array"));
                                     }
                                 }
-                                if let Some(f) = me_untouch {
+                                if !checked_me_untouch {
+                                    me_untouch = preflight_event(vm, pawn, "UnTouch", vec![Value::Object(Some(*other))])?;
+                                    checked_me_untouch = true;
+                                } else if let Some(f) = me_untouch {
                                     vm.check_call(f, vec![Value::Object(Some(*other))])?;
                                 }
-                                if let Some(Some(f)) = ow_vm::states::find_loaded_event(vm, *other, "UnTouch")? {
-                                    vm.check_call(f, vec![Value::Object(Some(pawn))])?;
-                                }
+                                let _ = preflight_event(vm, *other, "UnTouch", vec![Value::Object(Some(pawn))])?;
                             }
                             other => return Err(bad(format!("Touching holds {}, not an object", other.kind_name()))),
                         }
                     }
                 }
             }
-            let (collision_changed, need_load_collision_changed) = match ow_vm::states::find_loaded_event(vm, pawn, "CollisionChanged")? {
-                Some(Some(f)) => {
-                    vm.check_call(f, Vec::new())?;
-                    (Some(f), false)
-                }
-                Some(None) => (None, false),
-                None => (None, chain_declares_function(vm, pawn, "CollisionChanged")?),
-            };
+            let collision_changed = preflight_event(vm, pawn, "CollisionChanged", Vec::new())?;
             let class = vm.space.heap.get(pawn)?.class;
             let p_dirty = if vm.space.prop(class, "bNetDirty").is_some() {
                 let (p, _) = scalar_bool_prop(vm, pawn, "bNetDirty")?;
@@ -387,7 +423,6 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
                 p_dirty,
                 drain_touching,
                 collision_changed,
-                need_load_collision_changed,
             })
         }
     };
@@ -445,12 +480,16 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
                 }
             }
             if let Some(f) = vm.find_method(class, "UnTouch", vm.space.heap.get(me)?.state)? {
-                vm.call(f, Some(me), vec![Value::Object(Some(other))])?;
+                let args = vec![Value::Object(Some(other))];
+                vm.check_call(f, args.clone())?;
+                vm.call(f, Some(me), args)?;
             }
             if let Ok(o_ent) = vm.space.heap.get(other)
                 && let Some(f) = vm.find_method(o_ent.class, "UnTouch", o_ent.state)?
             {
-                vm.call(f, Some(other), vec![Value::Object(Some(me))])?;
+                let args = vec![Value::Object(Some(me))];
+                vm.check_call(f, args.clone())?;
+                vm.call(f, Some(other), args)?;
             }
         }
     }
@@ -459,7 +498,7 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
 
 /// `SetDefaultPhysics` past its gates (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1), Off.
 pub fn past_the_gates(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
-    let Some(mut plan) = plan(vm, pawn)? else {
+    let Some(plan) = plan(vm, pawn)? else {
         return Ok(());
     };
     let before = Counters::read(vm);
@@ -471,18 +510,6 @@ pub fn past_the_gates(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
             e
         }
     };
-    if let Some(col) = plan.collision.as_mut()
-        && col.need_load_collision_changed
-    {
-        let (class, state) = {
-            let e = vm.space.heap.get(pawn)?;
-            (e.class, e.state)
-        };
-        if let Some(f) = vm.find_method(class, "CollisionChanged", state).map_err(|e| mark(vm, e))? {
-            vm.check_call(f, Vec::new()).map_err(|e| mark(vm, e))?;
-            col.collision_changed = Some(f);
-        }
-    }
     let set_physics = vm.find_function("Engine.Actor.SetPhysics").map_err(|e| mark(vm, e))?;
     vm.call(set_physics, Some(pawn), vec![Value::Byte(plan.mode)]).map_err(|e| mark(vm, e))?;
     vm.space

@@ -503,4 +503,34 @@ fn a_cold_manager_s_deactivate_refusal_loads_no_code() {
     set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(theirs))]), "test").unwrap();
     assert_eq!(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]).unwrap(), Value::None);
     assert_eq!(x.value(theirs, "bDeactivated"), Value::Bool(true));
+
+    // A skill whose `SkillInstigator` is a static array (`array_dim > 1`) fails with `VmError::Script` and zero writes.
+    let base_skill = x.vm().find_class("WillowGame.Skill").unwrap();
+    let pc_cls = x.vm().find_class("WillowGame.ToyController").unwrap();
+    let arr_inst = ow_object::layout::PropertyDecl::new(
+        x.vm().space.names.intern("SkillInstigator"),
+        ow_object::layout::PropKind::Object { class: pc_cls },
+    )
+    .with_array_dim(2);
+    let bad_skill_cls = x
+        .vm()
+        .space
+        .classes
+        .define("WillowGame.ToyArrayInstigatorSkill", Some(base_skill), vec![arr_inst])
+        .unwrap();
+    let bad_skill = x
+        .vm()
+        .space
+        .alloc(bad_skill_cls, "BadSkill", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(bad_skill))]), "test").unwrap();
+    let before = cold_marks(&x.world.vm);
+    assert!(
+        matches!(
+            x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]),
+            Err(VmError::Script { .. })
+        ),
+        "static-array SkillInstigator must fail with VmError::Script"
+    );
+    assert_eq!(cold_marks(&x.world.vm), before, "no writes or code loads on bad SkillInstigator");
 }

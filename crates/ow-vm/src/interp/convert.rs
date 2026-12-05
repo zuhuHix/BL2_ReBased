@@ -175,16 +175,16 @@ pub(crate) fn c_strtod_for(parity: ParityMode, s: &str) -> Result<f64, VmError> 
     else {
         return Ok(0.0);
     };
-    if hexadecimal {
-        return Ok(0.0);
-    }
     let text = &s[start..end];
+    let negative = text.starts_with('-');
+    if hexadecimal {
+        return Ok(if negative { -0.0 } else { 0.0 });
+    }
     let lower = text.to_ascii_lowercase();
     let unsigned = lower.trim_start_matches(['+', '-']);
     if unsigned.starts_with("inf") || unsigned.starts_with("nan") {
         return Ok(0.0);
     }
-    let negative = lower.starts_with('-');
     let value = unsigned.parse::<f64>().unwrap_or(0.0);
     Ok(if negative { -value } else { value })
 }
@@ -485,4 +485,26 @@ pub(crate) fn unicode_text(bytes: &[u8]) -> Rc<str> {
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect::<String>()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use ow_core::ParityMode;
+
+    use super::c_strtod_for;
+
+    #[test]
+    fn off_c_strtod_preserves_negative_zero_on_signed_hex_float() {
+        let neg = c_strtod_for(ParityMode::Off, "-0x1.8p3").unwrap();
+        assert_eq!(neg, 0.0);
+        assert!(neg.is_sign_negative(), "expected -0.0, got {neg:?}");
+
+        let pos = c_strtod_for(ParityMode::Off, "0x1.8p3").unwrap();
+        assert_eq!(pos, 0.0);
+        assert!(pos.is_sign_positive(), "expected +0.0, got {pos:?}");
+
+        let neg_ws = c_strtod_for(ParityMode::Off, "  -0X1p0").unwrap();
+        assert_eq!(neg_ws, 0.0);
+        assert!(neg_ws.is_sign_negative(), "expected -0.0, got {neg_ws:?}");
+    }
 }

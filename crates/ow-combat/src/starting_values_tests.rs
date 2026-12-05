@@ -367,6 +367,40 @@ fn attribute_starting_values_new_categories_are_preloaded_in_parent_first_order(
 
     assert_eq!(preload_from(&mut x.vm, archetype).unwrap(), 8);
     assert!(!x.unloaded(own), "AttributeStartingValuesNew category entry must be preloaded");
+
+    // Static-array `AttributeStartingValuesNew` (array_dim > 1) fails preflight with VmError::Script and zero loads.
+    let mut z = fx_with(ParityMode::Off, true);
+    let cat_sid = z
+        .vm
+        .space
+        .classes
+        .struct_by_path("Engine.AIClassDefinition.AttributeCategory")
+        .unwrap();
+    let base_ai = z.vm.find_class("Engine.AIClassDefinition").unwrap();
+    let bad_prop = ow_object::layout::PropertyDecl::new(
+        z.vm.space.names.intern("AttributeStartingValuesNew"),
+        ow_object::layout::PropKind::Array(Box::new(ow_object::layout::PropKind::Struct(cat_sid))),
+    )
+    .with_array_dim(2);
+    let bad_cls = z
+        .vm
+        .space
+        .classes
+        .define("Engine.ToyArrayNewAIClass", Some(base_ai), vec![bad_prop])
+        .unwrap();
+    let bad_ai = z
+        .vm
+        .space
+        .alloc(bad_cls, "BadAI", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let bad_arch = z.make("Engine.ToyPawn");
+    z.set(bad_arch, "AIClass", Value::Object(Some(bad_ai)));
+    let before = z.vm.defs.load_transitions();
+    assert!(
+        matches!(preload_from(&mut z.vm, bad_arch), Err(VmError::Script { .. })),
+        "static-array AttributeStartingValuesNew must fail with VmError::Script"
+    );
+    assert_eq!(z.vm.defs.load_transitions(), before, "nothing loaded on preflight failure");
 }
 
 // Test 5: a failed load is logged and left.
