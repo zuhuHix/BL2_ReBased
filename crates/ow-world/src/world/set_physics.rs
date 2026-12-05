@@ -267,24 +267,23 @@ fn dispatch(vm: &Vm, o: ObjRef) -> Result<Dispatch, VmError> {
             None => classes.is_native(c),
         };
         if native {
-            let path = layout.path().as_str();
-            let is = |p: &str| path.eq_ignore_ascii_case(p);
-            if is("Engine.ApexDestructibleActor") || is("WillowGame.WillowAICranePawn") {
+            let native_is_child = |p: &str| classes.by_path(p).is_some_and(|base| classes.is_child_of(c, base));
+            if native_is_child("Engine.ApexDestructibleActor") || native_is_child("WillowGame.WillowAICranePawn") {
                 return Ok(Dispatch::NoOp);
             }
-            if is("WillowGame.DeployableTurretActor") {
+            if native_is_child("WillowGame.DeployableTurretActor") {
                 return Ok(Dispatch::DeployableTurret);
             }
-            if is("WillowGame.WillowAIPawn") {
+            if native_is_child("WillowGame.WillowAIPawn") {
                 return Ok(Dispatch::Layers(Layers { ai: true, willow: true, pawn: true }));
             }
-            if is("WillowGame.WillowPawn") || is("WillowGame.WillowPlayerPawn") {
+            if native_is_child("WillowGame.WillowPawn") {
                 return Ok(Dispatch::Layers(Layers { ai: false, willow: true, pawn: true }));
             }
-            if is_child("Engine.SVehicle") {
+            if native_is_child("Engine.SVehicle") {
                 return Ok(Dispatch::SVehicle);
             }
-            if is_child("Engine.Pawn") {
+            if native_is_child("Engine.Pawn") {
                 return Ok(Dispatch::Layers(Layers { ai: false, willow: false, pawn: true }));
             }
             return Ok(Dispatch::Layers(Layers { ai: false, willow: false, pawn: false }));
@@ -466,6 +465,8 @@ struct Transition {
 /// What the commit does, every check passed.
 struct Plan {
     actor: ObjRef,
+    layers: Layers,
+    mode: u8,
     /// `WillowAIPawn.Stagger(None)` when `mode == PHYS_RigidBody && !bTearOff && Role != ROLE_Authority`, dispatched
     /// BEFORE `bHardAttach` and same-mode exits (`NATIVE_SET_PHYSICS_GAPS.md` §2.2, UNVERIFIED).
     stagger: bool,
@@ -473,77 +474,82 @@ struct Plan {
     transition: Option<Transition>,
 }
 
-/// Whether `actor` is a `NavigationPoint`, `TargetPoint`, or `DynamicPylon` with `WorldInfo.bBegunPlay == true`,
-/// whose `FindBase` is an exact no-op (`NATIVE_SET_PHYSICS_GAPS.md` §4.1 & §6.3, UNVERIFIED).
-fn is_begun_play_nav_noop(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
-    let class = vm.space.heap.get(actor)?.class;
-    let classes = &vm.space.classes;
-    let nav_actor = ["Engine.NavigationPoint", "Engine.TargetPoint", "Engine.DynamicPylon"]
-        .iter()
-        .any(|p| classes.by_path(p).is_some_and(|c| classes.is_child_of(class, c)));
-    if !nav_actor {
-        return Ok(false);
-    }
-    let Some(wi) = object(vm, actor, "WorldInfo")? else {
-        return Ok(false);
-    };
-    resident(vm, wi)?;
-    flag(vm, wi, "bBegunPlay")
+/// `FindBase` dispatch across `Engine.Actor` subclasses (`NATIVE_SET_PHYSICS_GAPS.md` §4.1 & §6.3, UNVERIFIED).
+enum NavFindBase {
+    /// Normal `Engine.Actor::FindBase` (calls `FindFloor(8.0)` then `SetBase` if hit actor differs from `Base`).
+    Actor,
+    /// `NavigationPoint` / `TargetPoint` / `DynamicPylon` with `WorldInfo.bBegunPlay == true`: exact no-op.
+    NoOp,
+    /// `DynamicPylon` with `WorldInfo.bBegunPlay == false`: clears `Base` via `SetBase(None, (0,0,0))`.
+    ClearBase,
 }
 
-/// The preflight (module documentation): `Ok(None)` when nothing changes. Reads only.
-fn preflight(vm: &Vm, actor: ObjRef, mut mode: u8) -> Result<Option<Plan>, VmError> {
-    resident(vm, actor)?;
-    let layers = match dispatch(vm, actor)? {
-        Dispatch::NoOp => return Ok(None),
-        Dispatch::DeployableTurret => {
-            mode = PHYS_CUSTOM;
-            Layers { ai: true, willow: true, pawn: true }
+fn nav_find_base_rule(vm: &Vm, actor: ObjRef) -> Result<NavFindBase, VmError> {
+    let class = vm.space.heap.get(actor)?.class;
+    let classes = &vm.space.classes;
+    let is_pylon = classes.by_path("Engine.DynamicPylon").is_some_and(|c| classes.is_child_of(class, c));
+    let is_nav_pt = ["Engine.NavigationPoint", "Engine.TargetPoint"]
+        .iter()
+        .any(|p| classes.by_path(p).is_some_and(|c| classes.is_child_of(class, c)));
+    if !is_pylon && !is_nav_pt {
+        return Ok(NavFindBase::Actor);
+    }
+    let begun = match object(vm, actor, "WorldInfo")? {
+        Some(wi) => {
+            resident(vm, wi)?;
+            flag(vm, wi, "bBegunPlay")?
         }
-        Dispatch::SVehicle => {
-            let allowed = matches!(mode, PHYS_RIGID_BODY | PHYS_NONE | PHYS_INTERPOLATING)
-                || (mode == PHYS_FLYING && flag(vm, actor, "bAllowPhysFlying")?);
-            if !allowed {
-                return Ok(None);
-            }
-            Layers { ai: false, willow: false, pawn: true }
-        }
-        Dispatch::Layers(l) => l,
+        None => false,
     };
-    // Step 1, the AI layer, before `bHardAttach` and same-mode gates (`NATIVE_SET_PHYSICS_GAPS.md` §2).
-    let mut stagger = false;
-    if layers.ai {
-        if mode == PHYS_NAV_MESH_WALKING {
-            mode = resolve_nav_mesh_walking(vm, actor)?;
-        }
-        if mode == PHYS_RIGID_BODY && !flag(vm, actor, "bTearOff")? && !authority(vm, actor)? {
-            event(vm, actor, "Stagger", Shape::AnyObject, actor)?;
-            stagger = true;
-        }
-        if flag(vm, actor, "bHardAttach")? && mode != PHYS_INTERPOLATING {
-            return Ok(stagger.then_some(Plan { actor, stagger: true, transition: None }));
-        }
+    if begun {
+        return Ok(NavFindBase::NoOp);
+    }
+    if is_pylon {
+        return Ok(NavFindBase::ClearBase);
+    }
+    Err(NotYet::not_ported(
+        "Actor.SetPhysics: pre-play NavigationPoint/TargetPoint FindBase snapping (bBegunPlay == false)",
+        RECORD_GAPS,
+    )
+    .into())
+}
+
+/// Transition preflight after `WillowAIPawn` nav-mesh / `Stagger(None)` steps (`bHardAttach` gate through events).
+/// Reads only; returns `Ok(None)` when `bHardAttach` or same-mode causes an early exit.
+fn preflight_transition(vm: &Vm, actor: ObjRef, layers: Layers, mode: u8) -> Result<Option<Transition>, VmError> {
+    if layers.ai && flag(vm, actor, "bHardAttach")? && mode != PHYS_INTERPOLATING {
+        return Ok(None);
     }
     // Step 2.
     let old = byte(vm, actor, "Physics")?;
     if mode == old {
-        return Ok(stagger.then_some(Plan { actor, stagger: true, transition: None }));
+        return Ok(None);
     }
     // Step 3: the base search, decided here (`NATIVE_SET_PHYSICS_GAPS.md` §3-5).
     let base_search = matches!(mode, PHYS_NONE | PHYS_WALKING | PHYS_ROTATING | PHYS_SPIDER);
     let mut set_base: Option<(Option<ObjRef>, [f32; 3])> = None;
     let mut stand_in = false;
     if base_search {
-        if !is_begun_play_nav_noop(vm, actor)? {
-            let sr = search_base(vm, actor)?;
-            stand_in = sr.stand_in;
-            let (out_actor, out_normal) = match sr.hit {
-                Some((a, n)) => (Some(a), n),
-                None => (None, [0.0, 0.0, 0.0]),
-            };
-            if out_actor != object(vm, actor, "Base")? {
-                super::set_base::preflight_native(vm, actor, out_actor, out_normal)?;
-                set_base = Some((out_actor, out_normal));
+        match nav_find_base_rule(vm, actor)? {
+            NavFindBase::NoOp => {}
+            NavFindBase::ClearBase => {
+                if let Some(base) = object(vm, actor, "Base")? {
+                    resident(vm, base)?;
+                    super::set_base::preflight_native(vm, actor, None, [0.0, 0.0, 0.0])?;
+                    set_base = Some((None, [0.0, 0.0, 0.0]));
+                }
+            }
+            NavFindBase::Actor => {
+                let sr = search_base(vm, actor)?;
+                stand_in = sr.stand_in;
+                let (out_actor, out_normal) = match sr.hit {
+                    Some((a, n)) => (Some(a), n),
+                    None => (None, [0.0, 0.0, 0.0]),
+                };
+                if out_actor != object(vm, actor, "Base")? {
+                    super::set_base::preflight_native(vm, actor, out_actor, out_normal)?;
+                    set_base = Some((out_actor, out_normal));
+                }
             }
         }
     } else if mode != PHYS_INTERPOLATING
@@ -597,11 +603,44 @@ fn preflight(vm: &Vm, actor: ObjRef, mut mode: u8) -> Result<Option<Plan>, VmErr
             }
         }
     }
-    Ok(Some(Plan {
-        actor,
-        stagger,
-        transition: Some(Transition { mode, set_base, volume, events, stand_in, force_floor, zero }),
-    }))
+    Ok(Some(Transition { mode, set_base, volume, events, stand_in, force_floor, zero }))
+}
+
+/// The preflight (module documentation): `Ok(None)` when nothing changes. Reads only.
+fn preflight(vm: &Vm, actor: ObjRef, mut mode: u8) -> Result<Option<Plan>, VmError> {
+    resident(vm, actor)?;
+    let layers = match dispatch(vm, actor)? {
+        Dispatch::NoOp => return Ok(None),
+        Dispatch::DeployableTurret => {
+            mode = PHYS_CUSTOM;
+            Layers { ai: true, willow: true, pawn: true }
+        }
+        Dispatch::SVehicle => {
+            let allowed = matches!(mode, PHYS_RIGID_BODY | PHYS_NONE | PHYS_INTERPOLATING)
+                || (mode == PHYS_FLYING && flag(vm, actor, "bAllowPhysFlying")?);
+            if !allowed {
+                return Ok(None);
+            }
+            Layers { ai: false, willow: false, pawn: true }
+        }
+        Dispatch::Layers(l) => l,
+    };
+    // Step 1, the AI layer, before `bHardAttach` and same-mode gates (`NATIVE_SET_PHYSICS_GAPS.md` §2).
+    let mut stagger = false;
+    if layers.ai {
+        if mode == PHYS_NAV_MESH_WALKING {
+            mode = resolve_nav_mesh_walking(vm, actor)?;
+        }
+        if mode == PHYS_RIGID_BODY && !flag(vm, actor, "bTearOff")? && !authority(vm, actor)? {
+            event(vm, actor, "Stagger", Shape::AnyObject, actor)?;
+            stagger = true;
+        }
+    }
+    let transition = preflight_transition(vm, actor, layers, mode)?;
+    if !stagger && transition.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Plan { actor, layers, mode, stagger, transition }))
 }
 
 /// Outcome of `search_base` under `NoLevelBaseSearch`.
@@ -819,7 +858,7 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 crate::trace_filter::Chain::Outside => {}
             }
             // Evaluate `UCylinderComponent::LineCheck` for CylinderComponent candidates whose owner filter is known
-            // (non-Volume); non-cylinder primitives and Volume owners retain `BASE_CANDIDATE` (`NotRead`).
+            // (non-Volume); Volume owners retain `NotRead`, non-cylinder primitives return `LayerAbsent` (§5.2 & §6.5).
             let is_cyl = cylinder_cls.is_some_and(|c| space.classes.is_child_of(part_class, c));
             let owner_class = space.heap.get(owner)?.class;
             let is_volume = volume_cls.is_some_and(|v| space.classes.is_child_of(owner_class, v));
@@ -833,7 +872,15 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 }
                 continue;
             }
-            return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+            if is_volume {
+                return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+            }
+            return Err(NotYet::layer_absent(
+                BASE_CANDIDATE,
+                "mesh/collision geometry (non-cylinder primitive)",
+                RECORD_GAPS,
+            )
+            .into());
         }
     }
     Ok(BaseSearchResult { hit: best.map(|(_, o, n)| (o, n)), stand_in: best.is_none() })
@@ -957,12 +1004,22 @@ fn set_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn commit(c: &mut NativeCall<'_>, plan: &Plan) -> Result<Value, VmError> {
     // `WillowAIPawn.Stagger(None)` runs BEFORE `bHardAttach` and same-mode exits (`NATIVE_SET_PHYSICS_GAPS.md` §2.2).
-    if plan.stagger {
+    // Re-evaluate the post-stagger transition against live state because `Stagger` may mutate `bHardAttach`, `Physics`,
+    // `Base`, or `PhysicsVolume`.
+    let live_transition;
+    let tr = if plan.stagger {
         let f = event(c.vm, plan.actor, "Stagger", Shape::AnyObject, plan.actor)?;
         c.call_script(f, Some(plan.actor), vec![Value::Object(None)])?;
-    }
-    let Some(tr) = &plan.transition else {
-        return Ok(Value::None);
+        live_transition = preflight_transition(c.vm, plan.actor, plan.layers, plan.mode)?;
+        match &live_transition {
+            Some(t) => t,
+            None => return Ok(Value::None),
+        }
+    } else {
+        match &plan.transition {
+            Some(t) => t,
+            None => return Ok(Value::None),
+        }
     };
     let class = c.vm.space.heap.get(plan.actor)?.class;
     if tr.stand_in {

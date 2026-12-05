@@ -1545,6 +1545,7 @@ fn nav_actors_skip_find_base_when_world_begun_play() {
     x.set(wi_begun, "bBegunPlay", Value::Bool(true));
     let wi_pre = x.obj("Engine.WorldInfo");
     x.set(wi_pre, "bBegunPlay", Value::Bool(false));
+    let old_base = x.obj("Engine.Actor");
     for cls in ["Engine.NavigationPoint", "Engine.TargetPoint", "Engine.DynamicPylon"] {
         let a = x.obj(cls);
         x.set(a, "Physics", Value::Byte(PHYS_FALLING));
@@ -1552,14 +1553,20 @@ fn nav_actors_skip_find_base_when_world_begun_play() {
         // No collision service installed, yet FindBase is skipped cleanly!
         x.physics(a, PHYS_NONE).unwrap();
         assert_eq!(x.get(a, "Physics"), Value::Byte(PHYS_NONE), "{cls} begun play");
-        // Before begun play: reaches FindBase and hits LayerAbsent(BASE_TRACE_LAYER).
+        // Before begun play: NavigationPoint/TargetPoint -> NotPorted (pre-play snapping); DynamicPylon -> clears Base.
         x.set(a, "Physics", Value::Byte(PHYS_FALLING));
         x.set(a, "WorldInfo", Value::Object(Some(wi_pre)));
-        assert_eq!(
-            not_yet(x.same(a, PHYS_NONE)),
-            (Missing::LayerAbsent(BASE_TRACE_LAYER), BASE_TRACE.to_string()),
-            "{cls} pre-begun play"
-        );
+        if cls == "Engine.DynamicPylon" {
+            x.set(a, "Base", Value::Object(Some(old_base)));
+            x.set(old_base, "Attached", Value::array(vec![Value::Object(Some(a))]));
+            x.physics(a, PHYS_NONE).unwrap();
+            assert_eq!(x.get(a, "Physics"), Value::Byte(PHYS_NONE), "DynamicPylon pre-begun play");
+            assert_eq!(x.get(a, "Base"), Value::Object(None), "DynamicPylon pre-begun play clears Base");
+        } else {
+            let (m, what) = not_yet(x.same(a, PHYS_NONE));
+            assert_eq!(m, Missing::NotPorted, "{cls} pre-begun play: {what}");
+            assert_eq!(x.get(a, "Physics"), Value::Byte(PHYS_FALLING), "{cls} pre-begun play writes nothing");
+        }
     }
 }
 
