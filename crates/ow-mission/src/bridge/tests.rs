@@ -1535,8 +1535,34 @@ fn combat_and_mission_dialog_trigger_event_compose_in_either_order() {
                 assert!(dialog_shadows.is_empty(), "{mode:?} {label}: unexpected dialog shadows: {dialog_shadows:#?}");
             }
 
-            // Director's component reaches MissionScript::n_trigger_event in both modes and orders.
+            // PR #862 r2 finding 1: in Off, a malformed director call (bad Other, bad ObjectParameter, or bad
+            // TemplateEventData) fails reflected validation BEFORE n_trigger_event runs and leaves mission state untouched.
             let vm = env.vm();
+            if mode == ParityMode::Off {
+                let obj_cls = vm.find_class("Core.Object").unwrap();
+                let unrelated = vm.space.alloc(obj_cls, "UnrelatedArg", None, Origin::Runtime).unwrap();
+                for bad_args in [
+                    vec![Value::Object(Some(tag_use)), Value::Object(Some(unrelated))],
+                    vec![Value::Object(Some(tag_use)), Value::None, Value::Int(5)],
+                    vec![Value::Object(Some(tag_use)), Value::None, Value::None, Value::Object(Some(unrelated))],
+                ] {
+                    let err = vm.call(trigger_fn, Some(director_comp), bad_args);
+                    assert!(
+                        matches!(err, Err(VmError::Script { .. })),
+                        "{label}: malformed director call must fail validation in Off, got {err:?}"
+                    );
+                }
+                assert!(
+                    s.inner.state.borrow().use_.on_use_tag.is_empty(),
+                    "{label}: malformed director call must leave mission on_use_tag untouched"
+                );
+                assert!(
+                    dialog_lines(&m).is_empty(),
+                    "{label}: malformed director call must not start any dialog line"
+                );
+            }
+
+            // Valid director's component call reaches MissionScript::n_trigger_event in both modes and orders.
             vm.call(trigger_fn, Some(director_comp), vec![Value::Object(Some(tag_use))]).unwrap();
             assert_eq!(s.inner.state.borrow().use_.on_use_tag, "Tag_Use", "{mode:?} {label}: director routed to mission");
 

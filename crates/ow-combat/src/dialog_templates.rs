@@ -24,13 +24,15 @@
 //!   (single shared binding owned by `ow-combat`, with `ow-mission`'s director route registered via
 //!   [`route_component_trigger_event`] so both packs compose in either registration order with zero shadows):
 //!   - in `ParityMode::Reference`, [`register`] binds nothing and a routed `ow-mission` body handles every call as before;
-//!   - in `ParityMode::Off`, calls whose receiver matches the routed mission director's component dispatch to the mission
-//!     body; all other receivers run the combat gate below:
+//!   - in `ParityMode::Off`, receiver residency + `GearboxDialogComponent` class check and reflected parameter
+//!     validation (below) run BEFORE dispatching: calls whose receiver matches the routed mission director's component
+//!     then dispatch to the mission body, and all other receivers run the combat `bEnabled`/absent-manager gate;
 //!   - receiver resident (`NotRead`) and a `GearboxFramework.GearboxDialogComponent` (`VmError::Script`);
 //!   - `EventTag` (`arg(0)`) is required and any supplied optional args `1..=3` (`Other`, `ObjectParameter`,
-//!     `TemplateEventData`) must be `None` or an object whose class is a subclass of the reflected parameter class
+//!     `TemplateEventData`) must have a scalar object parameter declaration (`array_dim == 1`, `PropKind::Object`, even
+//!     when `None` is supplied) and, when non-None, an object whose class is a child of the reflected parameter class
 //!     (`GearboxDialogEventTag`, `Engine.Actor`, `Core.Object`, `GearboxDialogEventData` in cooked `GearboxFramework.upk`),
-//!     checked load-free on the object's class (`VmError::Script` on mismatch);
+//!     checked load-free via `ClassTable::is_child_of` (`VmError::Script` on mismatch);
 //!   - `EventTag == None` -> exact no-op returning `Value::Object(None)`;
 //!   - otherwise resolves `WorldQuery::globals()` -> scalar `TheDialogManager` (absent `WorldQuery`, `globals() == None`,
 //!     or `TheDialogManager == None` -> exact no-op returning `Value::Object(None)`; non-resident globals or manager ->
@@ -41,7 +43,7 @@
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -219,22 +221,10 @@ pub fn component_trigger_event(
     Err(NotYet::not_read(LIVE_COMPONENT_TRIGGER_EVENT, RECORD_DIALOG).into())
 }
 
-fn is_subclass(vm: &Vm, actual: ClassId, expected: ClassId) -> bool {
-    let mut cursor = Some(actual);
-    let mut steps = 0;
-    while let Some(c) = cursor.filter(|_| steps < 256) {
-        if c == expected {
-            return true;
-        }
-        steps += 1;
-        cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
-    }
-    false
-}
-
-/// Validates a supplied non-None object argument `i` against the reflected parameter's declared `Object` class
-/// without loading `obj` (PR #862 r1 finding 2).
-fn check_reflected_object_arg(c: &NativeCall<'_>, i: usize, obj: ObjRef, what: &str) -> Result<(), VmError> {
+/// Validates parameter `i`'s reflected declaration (`array_dim == 1`, `PropKind::Object { class }`) even when `None`
+/// is supplied, and for a non-None object checks its class against the declared class load-free via
+/// `ClassTable::is_child_of` (PR #862 r1 finding 2, r2 finding 3).
+fn check_reflected_object_arg(c: &NativeCall<'_>, i: usize, obj: Option<ObjRef>, what: &str) -> Result<(), VmError> {
     let decl = c
         .vm
         .function(c.function)
@@ -246,25 +236,27 @@ fn check_reflected_object_arg(c: &NativeCall<'_>, i: usize, obj: ObjRef, what: &
     let PropKind::Object { class: expected } = decl.kind else {
         return Err(bad(what, format!("parameter {i} is declared as {:?}, not an object", decl.kind)));
     };
-    let actual = c.vm.space.heap.get(obj)?.class;
-    if !is_subclass(c.vm, actual, expected) {
-        let param_name = c.vm.space.names.text(decl.name);
-        let expected_path = c
-            .vm
-            .space
-            .classes
-            .get_layout(expected)
-            .map_or("<unknown>", |l| l.path().as_str());
-        let actual_path = c
-            .vm
-            .space
-            .classes
-            .get_layout(actual)
-            .map_or("<unknown>", |l| l.path().as_str());
-        return Err(bad(
-            what,
-            format!("argument {i} ({param_name}) has class {actual_path}, expected {expected_path}"),
-        ));
+    if let Some(obj) = obj {
+        let actual = c.vm.space.heap.get(obj)?.class;
+        if !c.vm.space.classes.is_child_of(actual, expected) {
+            let param_name = c.vm.space.names.text(decl.name);
+            let expected_path = c
+                .vm
+                .space
+                .classes
+                .get_layout(expected)
+                .map_or("<unknown>", |l| l.path().as_str());
+            let actual_path = c
+                .vm
+                .space
+                .classes
+                .get_layout(actual)
+                .map_or("<unknown>", |l| l.path().as_str());
+            return Err(bad(
+                what,
+                format!("argument {i} ({param_name}) has class {actual_path}, expected {expected_path}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -290,22 +282,24 @@ impl std::fmt::Debug for DialogTriggerRoute {
     }
 }
 
-fn combat_trigger_event_call(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+/// Load-free, write-free validation of receiver and all supplied reflected arguments for
+/// `GearboxFramework.GearboxDialogComponent.TriggerEvent` in `Off` (runs before director or combat dispatch, PR #862
+/// r2 finding 1 & finding 3).
+fn validate_component_trigger_call(c: &NativeCall<'_>) -> Result<(ObjRef, Option<ObjRef>), VmError> {
     let receiver = c.this.ok_or_else(|| bad(WHAT_COMPONENT_TRIGGER, "called without a receiver"))?;
     resident(c.vm, receiver, RECORD_DIALOG)?;
     if !is_a(c.vm, receiver, DIALOG_COMPONENT_CLASS)? {
         return Err(bad(WHAT_COMPONENT_TRIGGER, "receiver is not a GearboxDialogComponent"));
     }
     let tag = arg_event_tag(c, WHAT_COMPONENT_TRIGGER)?;
-    if let Some(tag_obj) = tag {
-        check_reflected_object_arg(c, 0, tag_obj, WHAT_COMPONENT_TRIGGER)?;
-    }
+    check_reflected_object_arg(c, 0, tag, WHAT_COMPONENT_TRIGGER)?;
     for i in 1..=3 {
-        if let Some(obj) = arg_optional_object(c, i, WHAT_COMPONENT_TRIGGER)? {
+        if c.has(i) {
+            let obj = arg_optional_object(c, i, WHAT_COMPONENT_TRIGGER)?;
             check_reflected_object_arg(c, i, obj, WHAT_COMPONENT_TRIGGER)?;
         }
     }
-    Ok(Value::Object(component_trigger_event(c.vm, receiver, tag)?))
+    Ok((receiver, tag))
 }
 
 fn component_trigger_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -328,47 +322,107 @@ fn component_trigger_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmErr
             .into()),
         };
     }
+    // Off mode: validate receiver and reflected arguments BEFORE director dispatch so malformed calls never mutate
+    // mission state (PR #862 r2 finding 1).
+    let (receiver, tag) = validate_component_trigger_call(c)?;
     if let Some(m) = mission
-        && let Some(receiver) = c.this
         && (m.matches_receiver)(receiver)
     {
         return (m.body)(c);
     }
-    combat_trigger_event_call(c)
+    Ok(Value::Object(component_trigger_event(c.vm, receiver, tag)?))
+}
+
+enum TriggerBindOutcome {
+    Owned,
+    Absent,
+    NotNative,
+    ForeignOwner,
 }
 
 /// Makes [`component_trigger_event_native`] the binding of `GearboxDialogComponent.TriggerEvent` when nothing else
-/// owns it: `Ok(true)` when owned (now or already), `Ok(false)` when not declared or bound by another owner.
-fn own_component_trigger_event(vm: &mut Vm) -> Result<bool, VmError> {
+/// owns it. Preserves real `find_function` lookup/load errors unchanged (PR #862 r2 finding 2): when `required` is
+/// false, only confirmed absence (no code layer, `GearboxFramework` package absent, or class/function export absent)
+/// returns `Ok(TriggerBindOutcome::Absent)`; when `required` is true, `Vm::find_function` errors propagate verbatim.
+fn own_component_trigger_event(vm: &mut Vm, required: bool) -> Result<TriggerBindOutcome, VmError> {
     if vm.service::<DialogTriggerRoute>().is_some() {
-        return Ok(true);
+        return Ok(TriggerBindOutcome::Owned);
     }
-    let Ok(id) = vm.find_function(COMPONENT_TRIGGER_EVENT) else {
-        return Ok(false);
+    let id = if required {
+        vm.find_function(COMPONENT_TRIGGER_EVENT)?
+    } else if vm.defs.packages().root().as_os_str().is_empty() {
+        match vm.find_function_if_any(COMPONENT_TRIGGER_EVENT)? {
+            Some(id) => id,
+            None => return Ok(TriggerBindOutcome::Absent),
+        }
+    } else {
+        // Distinguish confirmed missing `GearboxFramework.upk` from real package load/corruption errors before
+        // consulting the package store; still allow a manually declared in-memory `TriggerEvent` when the package
+        // file is absent.
+        let pkg = ow_core::PackageName::parse("GearboxFramework")
+            .map_err(|e| bad(COMPONENT_TRIGGER_EVENT, format!("invalid package name: {e}")))?;
+        let pkg_present = {
+            let (_, store) = vm.defs.code_mut();
+            match store.load(&pkg) {
+                Ok(_) => true,
+                Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+                Err(e) => return Err(bad(COMPONENT_TRIGGER_EVENT, format!("{e}"))),
+            }
+        };
+        if pkg_present {
+            match vm.find_function_if_any(COMPONENT_TRIGGER_EVENT)? {
+                Some(id) => id,
+                None => return Ok(TriggerBindOutcome::Absent),
+            }
+        } else {
+            match vm.find_function_if_any(COMPONENT_TRIGGER_EVENT) {
+                Ok(Some(id)) => id,
+                Ok(None) | Err(_) => return Ok(TriggerBindOutcome::Absent),
+            }
+        }
     };
-    if !vm.function(id).is_some_and(|d| d.is_native()) || vm.is_bound(id) {
-        return Ok(false);
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(TriggerBindOutcome::NotNative);
+    }
+    if vm.is_bound(id) {
+        return Ok(TriggerBindOutcome::ForeignOwner);
     }
     vm.register_native_for(id, Rc::new(component_trigger_event_native))?;
     vm.add_service(DialogTriggerRoute::default())?;
-    Ok(true)
+    Ok(TriggerBindOutcome::Owned)
 }
 
 /// Routes `ow-mission`'s `GearboxFramework.GearboxDialogComponent.TriggerEvent` handler through `ow-combat`'s single
-/// binding (PR #862 r1 finding 1): in `Off`, calls whose receiver satisfies `matches_receiver` dispatch to `body` and
-/// non-matching receivers run the combat `bEnabled`/absent-manager gate, regardless of registration order; in
-/// `Reference`, `body` handles every call unchanged. Refuses if the function is undeclared, bound by another owner, or
-/// already routed by `ow-mission`.
+/// binding (PR #862 r1 finding 1, r2 findings 1–2): in `Off`, receiver and reflected argument validation runs first,
+/// then calls whose receiver satisfies `matches_receiver` dispatch to `body` and non-matching receivers run the combat
+/// `bEnabled`/absent-manager gate, regardless of registration order; in `Reference`, `body` handles every call
+/// unchanged. Propagates `Vm::find_function` lookup/load errors verbatim, and returns `VmError::Registration` if the
+/// function is non-native, bound by another owner, or already routed by `ow-mission`.
 pub fn route_component_trigger_event(
     vm: &mut Vm,
     matches_receiver: Rc<dyn Fn(ObjRef) -> bool>,
     body: NativeFn,
 ) -> Result<(), VmError> {
-    if !own_component_trigger_event(vm)? {
-        return Err(VmError::Registration {
-            key: COMPONENT_TRIGGER_EVENT.to_string(),
-            reason: "not declared, or bound by another owner",
-        });
+    match own_component_trigger_event(vm, true)? {
+        TriggerBindOutcome::Owned => {}
+        TriggerBindOutcome::Absent => {
+            return Err(VmError::Registration {
+                key: COMPONENT_TRIGGER_EVENT.to_string(),
+                reason: "not declared",
+            });
+        }
+        TriggerBindOutcome::NotNative => {
+            return Err(VmError::Registration {
+                key: COMPONENT_TRIGGER_EVENT.to_string(),
+                reason: "not a native function",
+            });
+        }
+        TriggerBindOutcome::ForeignOwner => {
+            return Err(VmError::Registration {
+                key: COMPONENT_TRIGGER_EVENT.to_string(),
+                reason: "already bound by another owner",
+            });
+        }
     }
     let service = vm
         .service::<DialogTriggerRoute>()
@@ -403,7 +457,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         trigger_template_event(c.vm, receiver, tag)?;
         Ok(Value::None)
     })?;
-    let _ = own_component_trigger_event(vm)?;
+    let _ = own_component_trigger_event(vm, false)?;
     Ok(())
 }
 

@@ -3,19 +3,25 @@
 //! `GearboxFramework.GearboxDialogComponent.TriggerEvent` on invented classes (AGENTS.md rule 9).
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
 use ow_core::{Missing, ObjectPath, ParityMode};
 use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{FuncId, ObjRef, PropAddr};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
+use ow_package::testkit::script::ScriptToy;
 use ow_vm::api::{FunctionDecl, NativeFn, NativePack, Vm, audit_new_vms};
 use ow_vm::error::VmError;
 
 use super::*;
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
 struct Fx {
     vm: Vm,
@@ -524,11 +530,15 @@ fn component_trigger_event_no_ops_refusals_and_class_validation() {
 /// handles every receiver unchanged.
 #[test]
 fn component_trigger_event_shared_routing_both_orders_and_reference() {
-    let make_mission_route = |director_comp: ObjRef, sentinel: ObjRef| -> (Rc<dyn Fn(ObjRef) -> bool>, NativeFn) {
-        let pred: Rc<dyn Fn(ObjRef) -> bool> = Rc::new(move |r| r == director_comp);
-        let body: NativeFn = Rc::new(move |_| Ok(Value::Object(Some(sentinel))));
-        (pred, body)
-    };
+    let make_mission_route =
+        |director_comp: ObjRef, sentinel: ObjRef, calls: Rc<Cell<usize>>| -> (Rc<dyn Fn(ObjRef) -> bool>, NativeFn) {
+            let pred: Rc<dyn Fn(ObjRef) -> bool> = Rc::new(move |r| r == director_comp);
+            let body: NativeFn = Rc::new(move |_| {
+                calls.set(calls.get() + 1);
+                Ok(Value::Object(Some(sentinel)))
+            });
+            (pred, body)
+        };
 
     // Both registration orders in Off under shadow audit: zero errors, zero shadows.
     for (label, combat_first) in [("combat_first", true), ("mission_first", false)] {
@@ -540,7 +550,8 @@ fn component_trigger_event_shared_routing_both_orders_and_reference() {
         let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
         let tag = x.make("GearboxFramework.GearboxDialogEventTag");
         let unrelated = x.make("Core.Object");
-        let (pred, body) = make_mission_route(director_comp, sentinel);
+        let calls = Rc::new(Cell::new(0usize));
+        let (pred, body) = make_mission_route(director_comp, sentinel, calls.clone());
 
         if combat_first {
             register(&mut x.vm).unwrap();
@@ -552,18 +563,39 @@ fn component_trigger_event_shared_routing_both_orders_and_reference() {
         assert!(x.vm.native_shadows().is_empty(), "{label}: unexpected shadows: {:?}", x.vm.native_shadows());
 
         // Duplicate mission route is refused cleanly.
-        let (dup_pred, dup_body) = make_mission_route(director_comp, sentinel);
+        let (dup_pred, dup_body) = make_mission_route(director_comp, sentinel, calls.clone());
         assert!(matches!(
             route_component_trigger_event(&mut x.vm, dup_pred, dup_body),
             Err(VmError::Registration { .. })
         ));
 
-        // Director's component routes to mission handler.
+        // PR #862 r2 finding 1: malformed director calls in Off fail validation BEFORE reaching mission handler!
+        let before = x.marks();
+        script(x.vm.call(
+            x.trigger_event_fn,
+            Some(director_comp),
+            vec![Value::Object(Some(tag)), Value::Object(Some(unrelated))],
+        ));
+        script(x.vm.call(
+            x.trigger_event_fn,
+            Some(director_comp),
+            vec![Value::Object(Some(tag)), Value::None, Value::Int(5)],
+        ));
+        script(x.vm.call(
+            x.trigger_event_fn,
+            Some(director_comp),
+            vec![Value::Object(Some(tag)), Value::None, Value::None, Value::Object(Some(unrelated))],
+        ));
+        assert_eq!(calls.get(), 0, "{label}: malformed director call must never invoke mission handler");
+        assert_eq!(x.marks(), before);
+
+        // Valid director call routes to mission handler.
         let r_dir = x
             .vm
             .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))])
             .unwrap();
         assert_eq!(r_dir.ret, Value::Object(Some(sentinel)), "{label}: director must reach mission handler");
+        assert_eq!(calls.get(), 1);
 
         // Non-director component routes to combat gate (absent manager -> Object(None), wrong class -> Script,
         // live manager bEnabled == true -> NotRead).
@@ -591,16 +623,34 @@ fn component_trigger_event_shared_routing_both_orders_and_reference() {
             .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))])
             .unwrap();
         assert_eq!(r_dir2.ret, Value::Object(Some(sentinel)), "{label}: director stays on mission handler");
+        assert_eq!(calls.get(), 2);
     }
 
-    // Reference mode (both orders): combat register is a no-op; mission handler answers BOTH director and non-director.
+    // Cold unloaded director component in Off refuses with NotRead BEFORE invoking mission handler.
+    {
+        let mut x = fx_in(ParityMode::Off);
+        let cold_dir = x.lazy(DIALOG_COMPONENT_CLASS);
+        let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
+        let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+        let calls = Rc::new(Cell::new(0usize));
+        let (pred, body) = make_mission_route(cold_dir, sentinel, calls.clone());
+        route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+        let msg = not_read(x.vm.call(x.trigger_event_fn, Some(cold_dir), vec![Value::Object(Some(tag))]));
+        assert!(msg.contains("an object the store has not loaded"), "{msg}");
+        assert_eq!(calls.get(), 0, "cold director receiver must refuse before invoking mission handler");
+    }
+
+    // Reference mode (both orders): combat register is a no-op; mission handler answers BOTH director (even with
+    // unvalidated optional args) and non-director unchanged.
     for (label, combat_first) in [("ref_combat_first", true), ("ref_mission_first", false)] {
         let mut x = fx_in(ParityMode::Reference);
         let director_comp = x.make(DIALOG_COMPONENT_CLASS);
         let other_comp = x.make(DIALOG_COMPONENT_CLASS);
         let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
         let tag = x.make("GearboxFramework.GearboxDialogEventTag");
-        let (pred, body) = make_mission_route(director_comp, sentinel);
+        let unrelated = x.make("Core.Object");
+        let calls = Rc::new(Cell::new(0usize));
+        let (pred, body) = make_mission_route(director_comp, sentinel, calls.clone());
         if combat_first {
             register(&mut x.vm).unwrap();
             route_component_trigger_event(&mut x.vm, pred, body).unwrap();
@@ -609,27 +659,160 @@ fn component_trigger_event_shared_routing_both_orders_and_reference() {
             register(&mut x.vm).unwrap();
         }
         assert_eq!(
-            x.vm.call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))]).unwrap().ret,
+            x.vm
+                .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag)), Value::Object(Some(unrelated))])
+                .unwrap()
+                .ret,
             Value::Object(Some(sentinel)),
-            "{label}: director"
+            "{label}: Reference dispatch unchanged"
         );
         assert_eq!(
             x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))]).unwrap().ret,
             Value::Object(Some(sentinel)),
             "{label}: non-director stays on mission handler in Reference"
         );
+        assert_eq!(calls.get(), 2);
     }
 
-    // Another third owner pre-bound TriggerEvent: route_component_trigger_event refuses with Registration error.
+    // Another third owner pre-bound TriggerEvent: route_component_trigger_event refuses with distinct Registration reason.
     let mut foreign = fx_in(ParityMode::Off);
     let sentinel = foreign.make("GearboxFramework.GearboxDialogEventData");
     let comp = foreign.make(DIALOG_COMPONENT_CLASS);
     bind_fn(&mut foreign.vm, COMPONENT_TRIGGER_EVENT, move |_| Ok(Value::Object(Some(sentinel)))).unwrap();
-    let (pred, body) = make_mission_route(comp, sentinel);
-    assert!(matches!(
-        route_component_trigger_event(&mut foreign.vm, pred, body),
-        Err(VmError::Registration { .. })
+    let (pred, body) = make_mission_route(comp, sentinel, Rc::new(Cell::new(0)));
+    match route_component_trigger_event(&mut foreign.vm, pred, body) {
+        Err(VmError::Registration { reason, .. }) => assert_eq!(reason, "already bound by another owner"),
+        other => panic!("expected foreign-owner Registration error, got {other:?}"),
+    }
+}
+
+/// PR #862 r2 finding 2: real `find_function` lookup/load errors are preserved verbatim (never collapsed into
+/// "not declared, or bound by another owner" or silently swallowed by combat `register`), while confirmed absence
+/// skips cleanly in `register` and preserves the original `find_function` error in `route_component_trigger_event`.
+#[test]
+fn registration_preserves_real_find_function_lookup_failures() {
+    let dummy_pred: Rc<dyn Fn(ObjRef) -> bool> = Rc::new(|_| false);
+    let dummy_body: NativeFn = Rc::new(|_| Ok(Value::Object(None)));
+
+    // 1. Confirmed absence (empty store, TriggerEvent not declared): combat register skips cleanly;
+    //    mission route preserves original LayerAbsent from Vm::find_function in both Off and Reference.
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
+        register(&mut vm).unwrap();
+        match route_component_trigger_event(&mut vm, dummy_pred.clone(), dummy_body.clone()) {
+            Err(VmError::NotYet(n)) => assert!(matches!(n.missing, Missing::LayerAbsent(_)), "got {n}"),
+            other => panic!("{mode:?}: expected original LayerAbsent from find_function, got {other:?}"),
+        }
+    }
+
+    // 2. Real lookup failure: GearboxFramework.upk defines GearboxDialogComponent with a non-Function export
+    //    named TriggerEvent (an IntProperty). Both combat register() and route_component_trigger_event() must
+    //    propagate the exact original VmError::Script("not a function: ...").
+    let mut t = ScriptToy::with_imports(&["Class", "IntProperty"]);
+    let obj = t.class("Object", 0);
+    let comp = t.class("GearboxDialogComponent", obj);
+    t.prop("Int", comp, "TriggerEvent", 0, 0);
+    let bad_upk = t.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-dialog-trigger-bad-fn-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("GearboxFramework.upk", &bad_upk)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_off = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    match register(&mut vm_off) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not a function"), "{message}"),
+        other => panic!("expected preserved not-a-function error from register(), got {other:?}"),
+    }
+    match route_component_trigger_event(&mut vm_off, dummy_pred.clone(), dummy_body.clone()) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not a function"), "{message}"),
+        other => panic!("expected preserved not-a-function error from route_component_trigger_event(), got {other:?}"),
+    }
+    let defs_ref = DefStore::from_synthetic(&dir, &[("GearboxFramework.upk", &bad_upk)], IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm_ref = Vm::new(ObjectSpace::new(), defs_ref, Rc::new(AttributeSystem::new_empty()), ParityMode::Reference);
+    match route_component_trigger_event(&mut vm_ref, dummy_pred.clone(), dummy_body.clone()) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not a function"), "{message}"),
+        other => panic!("Reference: expected preserved not-a-function error, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Corrupt GearboxFramework.upk on disk: real package load failure is propagated by BOTH register() and
+    //    route_component_trigger_event(), never silently skipped or collapsed.
+    let dir2 = std::env::temp_dir().join(format!(
+        "ow-combat-dialog-trigger-corrupt-upk-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let defs_corrupt = DefStore::from_synthetic(
+        &dir2,
+        &[("GearboxFramework.upk", b"NOT_A_VALID_UPK")],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm_corrupt = Vm::new(ObjectSpace::new(), defs_corrupt, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    match register(&mut vm_corrupt) {
+        Err(VmError::Script { .. }) => {}
+        other => panic!("expected corrupt-package error from register(), got {other:?}"),
+    }
+    match route_component_trigger_event(&mut vm_corrupt, dummy_pred, dummy_body) {
+        Err(VmError::Script { .. }) => {}
+        other => panic!("expected corrupt-package error from route_component_trigger_event(), got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// PR #862 r2 finding 3: reflected parameter declarations (`array_dim == 1`, `PropKind::Object`) are validated for
+/// every supplied argument even when the argument value is `None` / `Value::Object(None)`.
+#[test]
+fn malformed_reflected_param_declarations_fail_even_for_none() {
+    let build_with = |make_params: fn(&mut Vm, ow_object::ids::ClassId) -> Vec<PropertyDecl>| -> (Vm, ObjRef, FuncId) {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let dlg_comp = vm.space.classes.define(DIALOG_COMPONENT_CLASS, Some(object), vec![]).unwrap();
+        let params = make_params(&mut vm, object);
+        let ret = param_decl(&mut vm, "ReturnValue", PropKind::Object { class: object }, PropertyDecl::OUT | PropertyDecl::RETURN);
+        let f_decl = FunctionDecl::native(
+            ObjectPath::parse(COMPONENT_TRIGGER_EVENT).unwrap(),
+            "GearboxDialogComponent.TriggerEvent(object,object,object,object)",
+        )
+        .with_owner(dlg_comp)
+        .with_params(params)
+        .with_result(ret);
+        let f = vm.declare_function(f_decl).unwrap();
+        register(&mut vm).unwrap();
+        let comp = vm.space.alloc(dlg_comp, "Comp", None, Origin::Runtime).unwrap();
+        (vm, comp, f)
+    };
+
+    // Case A: EventTag declared as fixed-size array (array_dim = 2) -> fails even for Value::Object(None).
+    let (mut vm, comp, f) = build_with(|vm, obj| {
+        vec![param_decl(vm, "EventTag", PropKind::Object { class: obj }, 0).with_array_dim(2)]
+    });
+    script(vm.call(f, Some(comp), vec![Value::Object(None)]));
+
+    // Case B: optional Other declared as Int instead of Object -> fails even when supplied as Value::Object(None).
+    let (mut vm, comp, f) = build_with(|vm, obj| {
+        vec![
+            param_decl(vm, "EventTag", PropKind::Object { class: obj }, 0),
+            opt_decl(vm, "Other", PropKind::Int),
+        ]
+    });
+    script(vm.call(f, Some(comp), vec![Value::Object(None), Value::Object(None)]));
+
+    // Case C: optional TemplateEventData declared with array_dim = 2 -> fails even for Value::Object(None).
+    let (mut vm, comp, f) = build_with(|vm, obj| {
+        let o = PropKind::Object { class: obj };
+        vec![
+            param_decl(vm, "EventTag", o.clone(), 0),
+            opt_decl(vm, "Other", o.clone()),
+            opt_decl(vm, "ObjectParameter", o.clone()),
+            opt_decl(vm, "TemplateEventData", o).with_array_dim(2),
+        ]
+    });
+    script(vm.call(f, Some(comp), vec![Value::Object(None), Value::None, Value::None, Value::Object(None)]));
 }
 
 #[test]
