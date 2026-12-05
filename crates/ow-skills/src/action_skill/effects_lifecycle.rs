@@ -183,27 +183,57 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // `OnSkillStateChanged` delegate invocation and `BehaviorKernel` consumer registration/teardown), while wiring
     // write-free Off preflight (headless presentation stand-in gating + strict BehaviorProviderDefinition gating)
     // around those script entry points.
-    if let Ok(f) = vm.find_function(SKILL_ACTIVATE)
-        && vm.function(f).is_some_and(|d| !d.is_native())
-    {
-        vm.wrap_script(SKILL_ACTIVATE, Rc::new(wrap_skill_activate))?;
-    }
-    if let Ok(f) = vm.find_function(SKILL_DEACTIVATE)
-        && vm.function(f).is_some_and(|d| !d.is_native())
-    {
-        vm.wrap_script(SKILL_DEACTIVATE, Rc::new(wrap_skill_deactivate))?;
-    }
-    if let Ok(f) = vm.find_function(SKILL_PAUSE)
-        && vm.function(f).is_some_and(|d| !d.is_native())
-    {
-        vm.wrap_script(SKILL_PAUSE, Rc::new(wrap_skill_pause))?;
-    }
-    if let Ok(f) = vm.find_function(SKILL_RESUME)
-        && vm.function(f).is_some_and(|d| !d.is_native())
-    {
-        vm.wrap_script(SKILL_RESUME, Rc::new(wrap_skill_resume))?;
-    }
+    wrap_optional_script(vm, SKILL_ACTIVATE, Rc::new(wrap_skill_activate))?;
+    wrap_optional_script(vm, SKILL_DEACTIVATE, Rc::new(wrap_skill_deactivate))?;
+    wrap_optional_script(vm, SKILL_PAUSE, Rc::new(wrap_skill_pause))?;
+    wrap_optional_script(vm, SKILL_RESUME, Rc::new(wrap_skill_resume))?;
     Ok(())
+}
+
+/// Resolves an optional script function (`WillowGame.Skill.*`) while distinguishing confirmed missing `WillowGame.upk`
+/// (`StoreError::PackageNotFound`, still allowing a manually declared in-memory function) from real package load or
+/// corruption errors (`dialog_templates.rs` `PackageNotFound` guard).
+fn find_optional_script_function(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let Some((pkg_str, _)) = path.split_once('.') else {
+        return Ok(vm.declared_function(path));
+    };
+    let pkg = ow_core::PackageName::parse(pkg_str)
+        .map_err(|e| script_error(path, format!("invalid package name: {e}")))?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => return Err(script_error(path, format!("{e}"))),
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        Ok(vm.declared_function(path))
+    }
+}
+
+/// Wraps an optional script function once (idempotent on repeated [`register`] calls), propagating corrupt-package
+/// errors rather than swallowing them.
+fn wrap_optional_script(vm: &mut Vm, path: &str, f: ow_vm::api::ScriptWrapFn) -> Result<(), VmError> {
+    let Some(id) = find_optional_script_function(vm, path)? else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| !d.is_native()) {
+        return Ok(());
+    }
+    match vm.wrap_script(path, f) {
+        Ok(()) => Ok(()),
+        Err(VmError::Registration {
+            reason: "the script function is already wrapped",
+            ..
+        }) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

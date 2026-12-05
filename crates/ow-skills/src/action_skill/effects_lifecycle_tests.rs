@@ -3421,3 +3421,48 @@ fn r2_skill_class_rejects_object_declared_and_object_valued_slots() {
     assert!(matches!(err_val, VmError::Script { .. }), "Value::Object in Class slot must fail, got {err_val:?}");
     assert_eq!(h.vm.space.heap.committed_writes(), w2);
 }
+
+#[test]
+fn register_handles_missing_package_propagates_corrupt_package_and_is_idempotent() {
+    use ow_defs::identity::IdentityPolicy;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    // 1. Minimal toy directory lacking WillowGame.upk: register succeeds, wraps in-memory script function,
+    //    is idempotent on repeat calls, and introduces zero native shadows.
+    let dir_missing = std::env::temp_dir().join(format!(
+        "ow-skills-el-missing-{}-{}",
+        std::process::id(),
+        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir_missing);
+    let defs = DefStore::from_synthetic(&dir_missing, &[], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let act_path = ow_core::ObjectPath::parse(SKILL_ACTIVATE).unwrap();
+    vm.declare_function(ow_vm::api::FunctionDecl::script(act_path)).unwrap();
+    register(&mut vm).unwrap();
+    register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty());
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir_missing);
+
+    // 2. Corrupt WillowGame.upk on disk: register must propagate the error rather than swallowing it.
+    let dir_corrupt = std::env::temp_dir().join(format!(
+        "ow-skills-el-corrupt-{}-{}",
+        std::process::id(),
+        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir_corrupt);
+    let defs = DefStore::from_synthetic(
+        &dir_corrupt,
+        &[("WillowGame.upk", b"not a valid upk payload" as &[u8])],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let err = register(&mut vm).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "corrupt WillowGame.upk must propagate error, got {err:?}");
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir_corrupt);
+}
