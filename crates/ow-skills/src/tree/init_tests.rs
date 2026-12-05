@@ -839,7 +839,10 @@ fn reset_delegate_with_none_object_defaults_to_listener_and_unbound_client_reset
         .vm
         .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
         .unwrap_err();
-    assert!(matches!(err, VmError::UnboundNative { .. }), "{err:?}");
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotPorted),
+        "{err:?}"
+    );
     assert_eq!(
         install(&mut x.vm).unwrap().borrow().get(tree_obj).unwrap().points_spent().unwrap(),
         3,
@@ -993,5 +996,63 @@ fn static_array_declarations_fail_write_free_across_init_and_preflight() {
     let bad_td = x.vm.space.alloc(bad_td_cls, "BadTD", None, Origin::Runtime).unwrap();
     let before = x.vm.space.heap.committed_writes();
     assert!(crate::tree::preflight_tree_resident(&x.vm, bad_td).is_err());
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}
+
+/// Pre-Sol audit regression:
+/// 1. `ResetSkillTree` preflight uses `Vm::check_call` (not `Vm::check_prepared`), so calling `ResetSkillTree` with
+///    bound native `ClientResetSkillTree`, `UpdateSkillsAfterTreeReset`, and `__OnSkillTreeReset__Delegate` adds zero
+///    `native_shadows()` entries.
+/// 2. An unloaded slotless `__OnSkillTreeReset__Delegate` target returns `NotYet { NotRead }` write-free instead of
+///    failing with `HeapError::SlotOutOfRange` inside `is_pending_kill`.
+#[test]
+fn reset_skill_tree_preflight_keeps_zero_shadows_and_refuses_slotless_delegate_target_not_read() {
+    let mut x = fx();
+    let c = x.controller;
+    let tree_obj = x.make(TREE_CLASS);
+    x.set(c, "PlayerSkillTree", Value::Object(Some(tree_obj)));
+    x.set(c, "Role", Value::Byte(ROLE_AUTHORITY));
+    seed_initialized_tree(&mut x.vm, tree_obj);
+    install_listeners(&mut x.vm).unwrap().borrow_mut().register(tree_obj, c);
+
+    attach_hook(&mut x.vm, "WillowGame.WillowPlayerController.OnResetCallback", |_| Ok(Value::None));
+    attach_hook(&mut x.vm, "WillowGame.WillowPlayerController.UpdateSkillsAfterTreeReset", |_| Ok(Value::None));
+    attach_hook(&mut x.vm, "WillowGame.WillowPlayerController.ClientResetSkillTree", |_| Ok(Value::None));
+    let del_fn = x.vm.space.names.intern("OnResetCallback");
+    x.set(
+        c,
+        "__OnSkillTreeReset__Delegate",
+        Value::Delegate(Some(DelegateValue { object: Some(c), function: del_fn })),
+    );
+
+    let reset_fn = x.vm.find_function(RESET_PATH).unwrap();
+    let refund = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap()
+        .ret;
+    assert_eq!(refund, Value::Int(3));
+    assert!(x.vm.native_shadows().is_empty(), "shadows: {:?}", x.vm.native_shadows());
+
+    // Slotless (cold/unloaded) delegate target must refuse with NotRead, not HeapError.
+    let cold_target = x.make(CONTROLLER_CLASS);
+    x.vm.space.heap.get_mut(cold_target).unwrap().slots.clear();
+    x.set(
+        c,
+        "__OnSkillTreeReset__Delegate",
+        Value::Delegate(Some(DelegateValue {
+            object: Some(cold_target),
+            function: del_fn,
+        })),
+    );
+    let before = x.vm.space.heap.committed_writes();
+    let err = x
+        .vm
+        .call(reset_fn, Some(c), vec![Value::Bool(false), Value::Bool(false)])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+        "expected NotRead for slotless delegate target, got {err:?}"
+    );
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
