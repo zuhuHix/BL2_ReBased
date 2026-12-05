@@ -581,7 +581,7 @@ fn a_cold_operand_refuses_before_any_load() {
     let c = f.collection(&[(Some(e), Some(a))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert!(n.what.starts_with("the attribute definition (") && n.what.ends_with("is not loaded (a load is a write)"), "{}", n.what);
     assert!(!ow_core::notyet::is_partial_writes(&n.what));
     assert!(f.called().is_empty(), "no evaluator ran");
