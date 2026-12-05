@@ -60,6 +60,25 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-VM-INTERP-EVAL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-vm-interp-eval-gaps from main 36afe723):**
+AI-assisted (Antigravity). NATIVE_VM_INTERP_EVAL_GAPS.md closes all **14** remaining runtime `NotRead` stops in
+`crates/ow-vm/src/interp/eval.rs` (0 `NotRead` remaining): (1) `UObject::execGotoLabel` / `UObject::GotoLabel` in a
+non-state function (`eval.rs:596`) evaluates the label, updates only the receiver's `StateFrame` (no-op if absent,
+moves cursor on match, clears cursor on miss), logs on miss, and continues the calling function at the next statement;
+(2) `NEW_TEMPLATE_OTHER_CLASS` (`eval.rs:1274`) — `InitProperties` has no shipping runtime class check and copies up to
+the template class's property size before resetting transients from the new class default, so Off implements strict
+superclass templates directly and marks strict subclass or unrelated templates `NotPorted` (avoiding native buffer
+overflow UB); (3) `NEW_CONFIG` (`eval.rs:1306`) — `LoadConfig` and `LoadLocalized` are pure no-ops on
+`CLASS_PerObjectConfig` (bit 10) unless `CLASS_Config` (bit 2, with `CPF_Config` properties) or `CLASS_Localized`
+(bit 5) is set, in which case reading external `.ini` / `.int` files is `NotPorted`; (4) `NEW_COMPONENT_INSTANCING`
+(`eval.rs:1350`) — full `InstanceComponentTemplates`, property virtuals (`UObjectProperty` no-op; `CPF_Native` bit 12
+skipped), and `FObjectInstancingGraph::GetInstancedSubobject` read (non-owned external components preserved unchanged,
+`DistributionFloat` / `DistributionVector` cleared to `None`, owned subobjects instanced recursively with deduplication
+map; unported native component overrides or staged recursion are `NotPorted`); and (5) all 4 engine-native stand-in
+class sites (`eval.rs:133`, `894`, `1559`, `1587`) and 6 unloaded/undecoded residency sites (`eval.rs:1200`, `1206`,
+`1268`, `1271`, `1296`, `1347`) are host-boundary `NotPorted` stops, not unread native rules. No code changed, so no
+measured number moved. UNVERIFIED in game. Decision `2026-12-05-76`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
