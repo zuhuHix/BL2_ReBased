@@ -135,15 +135,22 @@ use super::{method_of, need, script_error};
 
 /// The record these natives follow.
 pub const RECORD: &str = "NATIVE_SPECIAL_MOVE_PLAY.md";
+/// The tail record covering remaining `SpecialMoveComponent` gaps (decision `2026-12-05-17`).
+pub const RECORD_TAIL: &str = "NATIVE_MAYA_ACTION_SKILL_TAIL.md";
 /// The record of the replicated-record write (lane IMPL-SET-REPLICATED-SMDATA).
 pub const RECORD_REPLICATED: &str = "docs/verification/NATIVE_SET_REPLICATED_SMDATA.md";
-/// The first native classes whose record write was read (the note, section 2).
-pub const REPLICATED_OWNERS: [&str; 4] = [
+/// The native classes whose `SetReplicatedSMData` writes `ReplicatedSMData` + `DirtyCounter` + `bNetDirty`
+/// (`NATIVE_SET_REPLICATED_SMDATA.md` §2 and `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.2).
+pub const REPLICATED_OWNERS: [&str; 6] = [
     "GearboxFramework.GearboxPawn",
     "WillowGame.WillowPawn",
     "WillowGame.WillowPlayerPawn",
     "WillowGame.WillowAIPawn",
+    "WillowGame.WillowInteractiveObject",
+    "WillowGame.WillowVehicle",
 ];
+/// The native `SpecialMoveInterface` implementer whose `SetReplicatedSMData` is an exact no-op (`§2.2`).
+pub const REPLICATED_NOOP_OWNER: &str = "WillowGame.WillowPopulationPoint";
 /// `ReplicatedSMData`'s struct, by its path in the installed packages: declared in the `SpecialMoveInterface`
 /// interface class, the only struct of that name (the runner's names-only read, 2026-11-25; review r1 of #689).
 pub const REPLICATED_STRUCT: &str = "GearboxFramework.SpecialMoveInterface.ReplicatedSpecialMoveData";
@@ -232,16 +239,21 @@ fn role_at_least(vm: &mut Vm, o: ObjRef, entry: &str, what: &str) -> Result<bool
     Ok(usize::from(raw) >= index)
 }
 
-/// Calls `name` on `o` (its class's function) and answers its result.
-fn call(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
+/// Calls `name` on `o` (its class's function) and answers its full [`ow_vm::api::CallResult`].
+/// Missing script events use `FindFunctionChecked` in the executable -> `VmError::Script` in `Off` (`§2.4 item 2`).
+fn call_result(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<ow_vm::api::CallResult, VmError> {
     let Some(f) = method_of(vm, o, name)? else {
-        return Err(NotYet::not_read(
-            format!("{name} on {} (the class declares no such function)", ow_attr::eval::class_path(&vm.space, o)),
-            RECORD,
-        )
-        .into());
+        return Err(script_error(
+            name,
+            format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o)),
+        ));
     };
-    Ok(vm.call(f, Some(o), args)?.ret)
+    vm.call(f, Some(o), args)
+}
+
+/// Calls `name` on `o` (its class's function) and answers its return value.
+fn call(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
+    Ok(call_result(vm, o, name, args)?.ret)
 }
 
 fn call_bool(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<bool, VmError> {
@@ -269,7 +281,8 @@ fn interface(owner: ObjRef) -> Value {
 fn is_local_authority_of(vm: &mut Vm, definition: ObjRef, smi: &Value) -> Result<bool, VmError> {
     const WHAT: &str = "SpecialMoveDefinition.IsLocalAuthority";
     let Some(owner) = object(smi, WHAT)? else {
-        return Err(NotYet::not_read("IsLocalAuthority with no owner interface (the note reads only an owner)", RECORD).into());
+        // NATIVE_MAYA_ACTION_SKILL_TAIL.md §2.1: None SMI returns false with zero writes.
+        return Ok(false);
     };
     if role_at_least(vm, owner, "ROLE_Authority", WHAT)? {
         return Ok(true);
@@ -646,15 +659,20 @@ fn exact_authority(vm: &mut Vm, o: ObjRef, what: &str) -> Result<bool, VmError> 
     Ok(usize::from(raw) == index)
 }
 
-/// The record write's target, checked by [`record_preflight`].
+/// The record write's target, checked by [`record_preflight`] (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.2).
 #[derive(Debug, Clone, Copy)]
-struct Record {
-    receiver: ObjRef,
-    replicated: ow_object::ids::PropId,
-    dirty: ow_object::ids::PropId,
+enum Record {
+    Write {
+        receiver: ObjRef,
+        replicated: ow_object::ids::PropId,
+        dirty: ow_object::ids::PropId,
+    },
+    /// `WillowGame.WillowPopulationPoint`: `SetReplicatedSMData` is an exact no-op (writes nothing, leaves `bNetDirty`).
+    NoOp,
 }
 
-/// The record's preflight on `receiver`, the `SMI` actor (module documentation): reads declarations only.
+/// The record's preflight on `receiver`, the `SMI` actor (`NATIVE_SET_REPLICATED_SMDATA.md` &
+/// `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.2): reads declarations only.
 fn record_preflight(vm: &Vm, receiver: ObjRef) -> Result<Record, VmError> {
     const WHAT: &str = "SpecialMoveComponent: the replicated record";
     let bad = |m: String| script_error(WHAT, m);
@@ -674,6 +692,9 @@ fn record_preflight(vm: &Vm, receiver: ObjRef) -> Result<Record, VmError> {
             break;
         }
         cursor = layout.super_class();
+    }
+    if first_native.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(REPLICATED_NOOP_OWNER)) {
+        return Ok(Record::NoOp);
     }
     let read = first_native.as_deref().is_some_and(|p| REPLICATED_OWNERS.iter().any(|r| r.eq_ignore_ascii_case(p)));
     if !read {
@@ -707,12 +728,15 @@ fn record_preflight(vm: &Vm, receiver: ObjRef) -> Result<Record, VmError> {
     if !matches!(vm.space.classes.decl(dirty).map(|d| &d.kind), Some(PropKind::Bool)) {
         return Err(bad("bNetDirty is not declared as a bool".into()));
     }
-    Ok(Record { receiver, replicated, dirty })
+    Ok(Record::Write { receiver, replicated, dirty })
 }
 
-/// The record write (`SetReplicatedSMData`, module documentation) from the move `data`.
+/// The record write (`SetReplicatedSMData`, §2.2) from the move `data`.
 fn write_record(vm: &mut Vm, record: &Record, data: &Value, what: &str) -> Result<(), VmError> {
-    let mut rep = vm.space.read(record.receiver, PropAddr::scalar(record.replicated))?.clone();
+    let Record::Write { receiver, replicated, dirty } = *record else {
+        return Ok(());
+    };
+    let mut rep = vm.space.read(receiver, PropAddr::scalar(replicated))?.clone();
     for name in ["SMD", "Data", "PlayRateScale", "Duration"] {
         let v = field(vm, data, name, what)?;
         rep = with_field(vm, rep, name, v, what)?;
@@ -722,95 +746,170 @@ fn write_record(vm: &mut Vm, record: &Record, data: &Value, what: &str) -> Resul
         other => return Err(script_error(what, format!("ReplicatedSMData.DirtyCounter holds {}", other.kind_name()))),
     };
     rep = with_field(vm, rep, "DirtyCounter", Value::Byte(counter), what)?;
-    vm.space.write(record.receiver, PropAddr::scalar(record.replicated), rep)?;
-    vm.space.write(record.receiver, PropAddr::scalar(record.dirty), Value::Bool(true))?;
+    vm.space.write(receiver, PropAddr::scalar(replicated), rep)?;
+    vm.space.write(receiver, PropAddr::scalar(dirty), Value::Bool(true))?;
     Ok(())
 }
 
-/// A stop's callback, resolved before anything changes: none, or the function on its target and whether it takes
-/// `bInterrupted`.
+/// A stop's callback, resolved before anything changes (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.4 item 1):
+/// missing `CallbackName` is a silent no-op; any callable signature is zero-filled with `bInterrupted` set on every
+/// non-return `Bool` parameter named `bInterrupted` (case-insensitive).
+#[derive(Clone, Copy)]
 enum Callback {
     None,
-    Call { target: ObjRef, f: FuncId, interrupted_param: bool },
+    Call { target: ObjRef, f: FuncId },
 }
 
-/// The callback a stop of the move `data` (definition `smd`) would call (module documentation), or the `NotYet` of an
-/// unsupported one.
-fn callback_of(vm: &mut Vm, data: &Value, smd: ObjRef, owner: ObjRef, zero: &Value, what: &str) -> Result<Callback, VmError> {
+/// Resolves the callback a stop of `data` (definition `smd`, interface actor `smi_actor`) would invoke (`§2.4 item 1`).
+fn callback_of(
+    vm: &mut Vm,
+    data: &Value,
+    smd: ObjRef,
+    smi_actor: ObjRef,
+    zero: &Value,
+    what: &str,
+) -> Result<Callback, VmError> {
     let name = field(vm, data, "CallbackName", what)?;
-    if name == field(vm, zero, "CallbackName", what)? || !is_local_authority_of(vm, smd, &interface(owner))? {
+    if name == field(vm, zero, "CallbackName", what)? || !is_local_authority_of(vm, smd, &interface(smi_actor))? {
         return Ok(Callback::None);
     }
     let Value::Name(name) = name else {
         return Err(script_error(what, "CallbackName is not a name"));
     };
-    let target = object(&field(vm, data, "CallbackObject", what)?, what)?.unwrap_or(owner);
+    let target = object(&field(vm, data, "CallbackObject", what)?, what)?.unwrap_or(smi_actor);
     let text = vm.space.names.text(name).to_string();
     resident(vm, target)?;
+    // Non-throwing FindFunction (§2.4 item 1): missing CallbackName is a silent no-op (never an error).
     let Some(f) = loaded_method(vm, target, &text)? else {
-        return Err(NotYet::not_read(format!("a special-move callback {text} the target does not declare"), RECORD).into());
+        return Ok(Callback::None);
     };
-    let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
-    let interrupted_param = match params.as_slice() {
-        [] => false,
-        [p] if vm.space.names.text(p.name).eq_ignore_ascii_case("bInterrupted") && p.kind == PropKind::Bool => true,
-        _ => {
-            return Err(NotYet::not_read(
-                format!(
-                    "a special-move callback {text} with parameters other than one bool bInterrupted (the note names \
-                     no other argument)"
-                ),
-                RECORD,
-            )
-            .into());
-        }
-    };
-    Ok(Callback::Call { target, f, interrupted_param })
+    Ok(Callback::Call { target, f })
 }
 
-/// `NotYet` unless `o`'s class declares `name` in loaded code (decided before a start changes anything; loads
-/// nothing, lane IMPL-SET-REPLICATED-SMDATA).
+/// Builds a zero-filled parameter frame for callback `f`, setting every non-return `Bool` parameter named
+/// `bInterrupted` (case-insensitive) to `interrupted` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.4 item 1).
+fn callback_args(vm: &Vm, f: FuncId, interrupted: bool) -> Vec<Value> {
+    let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+    let mut args = Vec::with_capacity(params.len());
+    for p in &params {
+        if vm.space.names.text(p.name).eq_ignore_ascii_case("bInterrupted") && p.kind == PropKind::Bool {
+            args.push(Value::Bool(interrupted));
+        } else {
+            args.push(vm.space.classes.zero_value(&p.kind));
+        }
+    }
+    args
+}
+
+/// Checks `o`'s class declares `name` in loaded code (`§2.4 item 2`, `FindFunctionChecked`):
+/// cold class code is `NotYet { NotRead }` (a load is a write); confirmed absence on loaded code is `VmError::Script`.
 fn require_method(vm: &mut Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
     match loaded_method(vm, o, name)? {
         Some(_) => Ok(()),
-        None => Err(NotYet::not_read(
-            format!("{name} on {} (the class declares no such function)", ow_attr::eval::class_path(&vm.space, o)),
-            RECORD,
-        )
-        .into()),
+        None => Err(script_error(
+            name,
+            format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o)),
+        )),
     }
 }
 
-/// Stops the component's current move `smd` with its resolved callback (module documentation), the queue emptied.
+/// Walks `smd`'s `NextSpecialMove` chain load-free, returning the follow-up definitions in chain order and refusing
+/// cold definitions (`NotRead`) or cycles (`VmError::Script`) before any write (`§2.3`, `§2.6`).
+fn preflight_next_chain(vm: &Vm, smd: ObjRef, what: &str) -> Result<Vec<ObjRef>, VmError> {
+    let mut follow_ups = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert((smd.index(), smd.generation()));
+    let mut cur = smd;
+    while let Some(next) = object(&loaded_field(vm, cur, "NextSpecialMove", what)?, what)? {
+        if !seen.insert((next.index(), next.generation())) {
+            return Err(script_error(what, "cyclic NextSpecialMove chain"));
+        }
+        resident(vm, next)?;
+        follow_ups.push(next);
+        cur = next;
+    }
+    Ok(follow_ups)
+}
+
+const MAX_STOP_DRAIN_DEPTH: usize = 64;
+
+/// Stops the component's current move `smd` with its resolved callback (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §§2.3-2.5).
+/// When `clear_queue` is true, empties `SMDQueue` first; when false, drains `SMDQueue[0]` once after `ClientFinished`
+/// and the completion callback if `CurrentSMData.SMD` is still `None`.
+#[allow(clippy::too_many_arguments)]
 fn stop(
     vm: &mut Vm,
     component: ObjRef,
-    owner: ObjRef,
+    smi_actor: ObjRef,
     smd: ObjRef,
     callback: &Callback,
+    clear_queue: bool,
     interrupted: bool,
     record: Option<&Record>,
     what: &str,
+    depth: usize,
 ) -> Result<(), VmError> {
-    write(vm, component, "SMDQueue", Value::array(Vec::new()), what)?;
-    // Only the SMD is cleared; the other fields keep the stopped move's values (NATIVE_SET_REPLICATED_SMDATA.md
-    // section 3).
+    if clear_queue {
+        write(vm, component, "SMDQueue", Value::array(Vec::new()), what)?;
+    }
+    // Only the SMD is cleared; the other fields keep the stopped move's values (NATIVE_SET_REPLICATED_SMDATA.md §3).
     let current = need(vm, component, "CurrentSMData")?;
     let cleared = with_field(vm, current, "SMD", Value::Object(None), what)?;
     write(vm, component, "CurrentSMData", cleared, what)?;
     if let Some(record) = record {
-        call(vm, smd, "ServerFinished", vec![interface(owner), Value::Bool(interrupted)])?;
+        call(vm, smd, "ServerFinished", vec![interface(smi_actor), Value::Bool(interrupted)])?;
         // The record copies CurrentSMData as it reads after the event.
         let after = need(vm, component, "CurrentSMData")?;
         write_record(vm, record, &after, what)?;
     }
-    call(vm, smd, "ClientFinished", vec![interface(owner), Value::Bool(interrupted)])?;
+    call(vm, smd, "ClientFinished", vec![interface(smi_actor), Value::Bool(interrupted)])?;
     // The authority is asked again at dispatch: `ClientFinished` may have changed it since the callback was resolved.
-    if let Callback::Call { target, f, interrupted_param } = *callback
-        && is_local_authority_of(vm, smd, &interface(owner))?
+    if let Callback::Call { target, f } = *callback
+        && is_local_authority_of(vm, smd, &interface(smi_actor))?
     {
-        let args = if interrupted_param { vec![Value::Bool(interrupted)] } else { Vec::new() };
+        let args = callback_args(vm, f, interrupted);
         vm.call(f, Some(target), args)?;
+    }
+    // §2.3 item 2: drain SMDQueue[0] once when !clear_queue, CurrentSMData.SMD == None, and SMDQueue is non-empty.
+    if !clear_queue && depth < MAX_STOP_DRAIN_DEPTH {
+        let now_current = need(vm, component, "CurrentSMData")?;
+        if object(&field(vm, &now_current, "SMD", what)?, what)?.is_none() {
+            let mut queue_val = need(vm, component, "SMDQueue")?;
+            let popped = {
+                let items = queue_val
+                    .array_mut()
+                    .ok_or_else(|| script_error(what, "SMDQueue is not an array"))?;
+                if items.is_empty() { None } else { Some(items.remove(0)) }
+            };
+            if let Some(entry) = popped {
+                write(vm, component, "SMDQueue", queue_val, what)?;
+                if let Some(next_smd) = object(&field(vm, &entry, "SMD", what)?, what)? {
+                    resident(vm, next_smd)?;
+                    let smi = interface(smi_actor);
+                    if is_local_authority_of(vm, next_smd, &smi)?
+                        && call_bool(vm, next_smd, "AuthorityCanPlay", vec![smi])?
+                    {
+                        let follow_ups = preflight_next_chain(vm, next_smd, what)?;
+                        let now = world_time(vm)?;
+                        let ty = data_type(vm, component, what)?;
+                        let zero = vm.space.classes.struct_defaults(ty).map_err(|e| script_error(what, e.to_string()))?;
+                        let own = callback_of(vm, &entry, next_smd, smi_actor, &zero, what)?;
+                        let next_start = Start {
+                            component,
+                            smi_actor,
+                            smd: next_smd,
+                            data: entry,
+                            now,
+                            follow_ups,
+                            old: None,
+                            own,
+                            record: record.copied(),
+                        };
+                        let _ = start(vm, &next_start, what, depth + 1)?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -818,37 +917,66 @@ fn stop(
 /// What a start needs, every check already passed.
 struct Start {
     component: ObjRef,
-    owner: ObjRef,
+    smi_actor: ObjRef,
     smd: ObjRef,
     data: Value,
     now: f32,
+    follow_ups: Vec<ObjRef>,
     old: Option<(ObjRef, Callback)>,
     own: Callback,
-    /// The record to write on an exact-authority owner (lane IMPL-SET-REPLICATED-SMDATA).
+    /// The record to write when `Owner` is at exact `ROLE_Authority` (`§2.2`, `§2.5`).
     record: Option<Record>,
 }
 
-/// The start of module documentation step 4.
-fn start(vm: &mut Vm, s: &Start, what: &str) -> Result<Value, VmError> {
-    write(vm, s.component, "SMDQueue", Value::array(Vec::new()), what)?;
+/// The start sequence (`NATIVE_SPECIAL_MOVE_PLAY.md` §1 & `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §§2.3-2.5).
+fn start(vm: &mut Vm, s: &Start, what: &str, depth: usize) -> Result<Value, VmError> {
+    if depth == 0 {
+        write(vm, s.component, "SMDQueue", Value::array(Vec::new()), what)?;
+    }
     if let Some((old, callback)) = &s.old {
-        stop(vm, s.component, s.owner, *old, callback, true, s.record.as_ref(), what)?;
+        stop(vm, s.component, s.smi_actor, *old, callback, true, true, s.record.as_ref(), what, depth)?;
     }
     write(vm, s.component, "CurrentSMData", s.data.clone(), what)?;
     write(vm, s.component, "StartTime", Value::Float(s.now), what)?;
+    // §2.3 item 1: prepend NextSpecialMove chain onto SMDQueue at index 0 (reverse order), carrying parent Data,
+    // PlayRateScale = 1.0, Duration = 0.0, and no callback, before SetReplicatedSMData / ServerStarted / ClientStarted.
+    if !s.follow_ups.is_empty() {
+        let ty = data_type(vm, s.component, what)?;
+        let parent_data = field(vm, &s.data, "Data", what)?;
+        let mut queue_val = need(vm, s.component, "SMDQueue")?;
+        let items = queue_val
+            .array_mut()
+            .ok_or_else(|| script_error(what, "SMDQueue is not an array"))?;
+        for &next_smd in &s.follow_ups {
+            let mut entry = vm.space.classes.struct_defaults(ty).map_err(|e| script_error(what, e.to_string()))?;
+            entry = with_field(vm, entry, "SMD", Value::Object(Some(next_smd)), what)?;
+            entry = with_field(vm, entry, "Data", parent_data.clone(), what)?;
+            entry = with_field(vm, entry, "PlayRateScale", Value::Float(1.0), what)?;
+            entry = with_field(vm, entry, "Duration", Value::Float(0.0), what)?;
+            items.insert(0, entry);
+        }
+        write(vm, s.component, "SMDQueue", queue_val, what)?;
+    }
     if let Some(record) = &s.record {
         write_record(vm, record, &s.data, what)?;
-        call(vm, s.smd, "ServerStarted", vec![interface(s.owner)])?;
+        call(vm, s.smd, "ServerStarted", vec![interface(s.smi_actor)])?;
     }
-    let duration = match call(vm, s.smd, "ClientStarted", vec![interface(s.owner), s.data.clone()])? {
+    let started = call_result(vm, s.smd, "ClientStarted", vec![interface(s.smi_actor), s.data.clone()])?;
+    let duration = match started.ret {
         Value::Float(d) => d,
         other => return Err(script_error(what, format!("ClientStarted answered {}", other.kind_name()))),
     };
-    // The current move is read again first: if `ClientStarted` already ended it, it is not stopped (and its
-    // `ClientFinished` not run) a second time.
+    // §2.4 item 2: propagate any `out SMData` mutations made by ClientStarted back into CurrentSMData before checking
+    // `duration <= 0.0`.
+    if let Some(updated) = started.outs.get(1)
+        && updated != &s.data
+    {
+        write(vm, s.component, "CurrentSMData", updated.clone(), what)?;
+    }
+    // The current move is read again first: if `ClientStarted` already ended it, it is not stopped a second time.
     let current = need(vm, s.component, "CurrentSMData")?;
     if duration <= 0.0 && object(&field(vm, &current, "SMD", what)?, what)? == Some(s.smd) {
-        stop(vm, s.component, s.owner, s.smd, &s.own, false, s.record.as_ref(), what)?;
+        stop(vm, s.component, s.smi_actor, s.smd, &s.own, true, false, s.record.as_ref(), what, depth)?;
     }
     Ok(Value::Float(duration))
 }
@@ -869,21 +997,34 @@ fn play(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     resident(c.vm, smi_actor)?;
     resident(c.vm, requested)?;
-    match owner_field {
-        None => return Err(NotYet::not_read(NO_OWNER, RECORD_REPLICATED).into()),
-        Some(o) if o != smi_actor => return Err(NotYet::not_read(OTHER_OWNER, RECORD_REPLICATED).into()),
-        Some(_) => {}
-    }
-    let Some((smd, owner)) = to_play(c, component, true, WHAT)? else {
+    let Some((smd, smi_actor)) = to_play(c, component, true, WHAT)? else {
         return Ok(Value::Float(0.0));
     };
     // The definition GetSMDToPlay answers: a script override can name another one, which must be resident too before
     // any read of it (review r1 of #689, item 1).
     resident(c.vm, smd)?;
-    let smi = interface(owner);
-    // Every refusal that can be decided is decided before the first event and before any write (module
-    // documentation, step 3; review r2 of #437).
-    let authority = role_at_least(c.vm, owner, "ROLE_Authority", WHAT)?;
+    let smi = interface(smi_actor);
+
+    // §2.5 item 1: Owner == None — GetSMDToPlay, IsLocalAuthority, and AuthorityCanPlay use SMI; once both gates pass,
+    // Play clears SMDQueue and Start exits immediately on Owner == None returning 0.0 (CurrentSMData untouched).
+    let Some(owner_actor) = owner_field else {
+        if !is_local_authority_of(c.vm, smd, &smi)? {
+            return Ok(Value::Float(0.0));
+        }
+        require_event(c.vm, smd, "AuthorityCanPlay")?;
+        let ty = data_type(c.vm, component, WHAT)?;
+        require_queue_of(c.vm, component, ty, WHAT)?;
+        let (passes, _node) = authority_can_play(c.vm, component, smd, smi)?;
+        if !passes {
+            return Ok(Value::Float(0.0));
+        }
+        write(c.vm, component, "SMDQueue", Value::array(Vec::new()), WHAT)?;
+        return Ok(Value::Float(0.0));
+    };
+
+    // §2.5 item 2: Owner supplies Role for the network-client forward guard and exact ROLE_Authority checks;
+    // SMI supplies the actor for IsLocalAuthority, AuthorityCanPlay, SetReplicatedSMData, events, and default callback.
+    let authority = role_at_least(c.vm, owner_actor, "ROLE_Authority", WHAT)?;
     if !authority && is_network_client(c.vm, WHAT)? {
         return Err(NotYet::not_ported(
             "Play by an owner below authority on a network client (the forward to the server, ServerSpecialMove_Play)",
@@ -894,9 +1035,7 @@ fn play(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !is_local_authority_of(c.vm, smd, &smi)? {
         return Ok(Value::Float(0.0));
     }
-    if object(&need(c.vm, smd, "NextSpecialMove")?, WHAT)?.is_some() {
-        return Err(NotYet::not_read("Play of a definition with a NextSpecialMove (what the queued follow-ups carry)", RECORD).into());
-    }
+    let follow_ups = preflight_next_chain(c.vm, smd, WHAT)?;
     let data = request(c, component, smd, WHAT)?;
     let vm = &mut *c.vm;
     let now = world_time(vm)?;
@@ -907,17 +1046,17 @@ fn play(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Some(o) => {
             resident(vm, o)?;
             require_method(vm, o, "ClientFinished")?;
-            Some((o, callback_of(vm, &current, o, owner, &zero, WHAT)?))
+            Some((o, callback_of(vm, &current, o, smi_actor, &zero, WHAT)?))
         }
         None => None,
     };
+    require_event(vm, smd, "AuthorityCanPlay")?;
     require_method(vm, smd, "ClientStarted")?;
     require_method(vm, smd, "ClientFinished")?;
-    let own = callback_of(vm, &data, smd, owner, &zero, WHAT)?;
-    // Step 4 of NATIVE_SET_REPLICATED_SMDATA.md's preflight, after Play's own refusals: only when the Owner (here the
-    // SMI actor, checked above) is exactly ROLE_Authority, the record and the server events the commit will call.
-    let record = if exact_authority(vm, owner, WHAT)? {
-        let record = record_preflight(vm, owner)?;
+    let own = callback_of(vm, &data, smd, smi_actor, &zero, WHAT)?;
+    // Only when Owner is at exact ROLE_Authority: preflight SetReplicatedSMData on SMI and server events.
+    let record = if exact_authority(vm, owner_actor, WHAT)? {
+        let record = record_preflight(vm, smi_actor)?;
         require_event(vm, smd, "ServerStarted")?;
         require_event(vm, smd, "ServerFinished")?;
         if let Some((o, _)) = &old {
@@ -933,12 +1072,12 @@ fn play(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Float(0.0));
     }
     // Committed: from here a refusal is terminal (module documentation).
-    let s = Start { component, owner, smd, data, now, old, own, record };
+    let s = Start { component, smi_actor, smd, data, now, follow_ups, old, own, record };
     let committed = |vm: &mut Vm| -> Result<Value, VmError> {
         if let Some(node) = node {
             write(vm, component, "SMBlendNode", Value::Object(Some(node)), WHAT)?;
         }
-        start(vm, &s, WHAT)
+        start(vm, &s, WHAT, 0)
     };
     committed(vm).map_err(after_partial_writes)
 }
@@ -976,7 +1115,7 @@ pub const QUEUE_CODE_NOT_LOADED: &str = "SpecialMoveComponent.Queue: the definit
 /// The residency refusal's text (the note's section 5, "Loaded-only reads").
 pub const QUEUE_NOT_LOADED: &str = "SpecialMoveComponent.Queue: an object the store has not loaded (a load is a write)";
 
-/// The refusal for an `Owner` that is not the owner interface's actor (the note's preflight step 4).
+/// Retained constant name for `Owner != SMI` diagnostics (no longer refused after `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.5).
 pub const QUEUE_OWNER_MISMATCH: &str = "SpecialMoveComponent.Queue: a component whose Owner is not its owner \
      interface's actor (the forward reads Owner, the gate reads SMI)";
 
@@ -1003,7 +1142,7 @@ fn play_args(c: &NativeCall<'_>) -> Result<Vec<ow_vm::api::Arg>, VmError> {
     Ok(args)
 }
 
-/// `Queue` (module documentation; NATIVE_SPECIAL_MOVE_QUEUE.md section 5 at 7dcb5cd).
+/// `Queue` (`NATIVE_SPECIAL_MOVE_QUEUE.md` §5 & `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §2.5 item 3).
 fn queue(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "SpecialMoveComponent.Queue";
     let component = this(c, WHAT)?;
@@ -1019,28 +1158,23 @@ fn queue(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     for o in owner.into_iter().chain([requested, interface_actor]) {
         loaded(c.vm, o)?;
     }
-    // 3. to 5. The Owner, the same actor as the owner interface's, and its Role (the forward is not ported).
+    // 3. Owner == None dereferences Owner unchecked in the executable -> VmError::Script write-free (§2.5 item 3).
     let Some(owner) = owner else {
-        return Err(NotYet::not_read(QUEUE_NO_OWNER, QUEUE_RECORD).into());
+        return Err(script_error(WHAT, QUEUE_NO_OWNER));
     };
-    if owner != interface_actor {
-        return Err(NotYet::not_read(QUEUE_OWNER_MISMATCH, QUEUE_RECORD).into());
-    }
+    // 4. Owner.Role < ROLE_Authority forwards unconditionally to SMI.ServerSpecialMove_Queue -> NotPorted (§2.5 item 3).
     if !role_at_least(c.vm, owner, "ROLE_Authority", WHAT)? {
-        return Err(NotYet::not_read(QUEUE_FORWARD, QUEUE_RECORD).into());
+        return Err(NotYet::not_ported(QUEUE_FORWARD, QUEUE_RECORD).into());
     }
-    // 6. The authority gate, on the definition as given.
+    // 5. The authority gate, on the definition as given (using SMI, independent of Owner).
     if !is_local_authority_of(c.vm, requested, &smi)? {
         return Ok(Value::None);
     }
-    // 7. The fields' shapes, then the current move.
+    // 6. The fields' shapes, then the current move.
     let ty = data_type(c.vm, component, WHAT)?;
     require_queue_of(c.vm, component, ty, WHAT)?;
     let current = need(c.vm, component, "CurrentSMData")?;
     if object(&field(c.vm, &current, "SMD", WHAT)?, WHAT)?.is_none() {
-        // 3a: Play's path; its answer dropped, its refusals as they are. Its first step dispatches `GetSMDToPlay` on
-        // the definition, by a lookup that loads cold class code; so the lookup must answer without a load first
-        // (review r2 of #682). With the code loaded, that lookup loads nothing.
         let (class, state) = {
             let d = c.vm.space.heap.get(requested)?;
             (d.class, d.state)

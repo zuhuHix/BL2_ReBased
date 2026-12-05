@@ -247,17 +247,34 @@ fn fx_impl(world_info: bool, missing: Option<&str>, package_evaluator: bool, pac
     let interface_class = |s: &mut ObjectSpace, path: &str, parent: ClassId| {
         if missing == Some(path) { parent } else { s.classes.define(path, Some(parent), vec![]).unwrap() }
     };
-    let owner = interface_class(&mut s, "GearboxFramework.IRuleEngineOwner", object);
+    let provider = interface_class(&mut s, "GearboxFramework.IFlagProvider", object);
+    let owner = interface_class(&mut s, "GearboxFramework.IRuleEngineOwner", provider);
     let decls = vec![d(&mut s, "MyRuleEngine", obj.clone())];
     s.classes.define("Toy.OtherRuleEngineOwner", Some(owner), decls).unwrap();
-    s.classes.define("GearboxFramework.RuleEngine", Some(object), vec![]).unwrap();
-    let provider = interface_class(&mut s, "GearboxFramework.IFlagProvider", owner);
+    let decls = vec![
+        d(&mut s, "DynamicFlagDefinitions", objs.clone()),
+        d(&mut s, "DynamicFlags", PropKind::Array(Box::new(PropKind::Struct(flag_entry)))),
+    ];
+    let rule_engine_c = s.classes.define("GearboxFramework.RuleEngine", Some(provider), decls).unwrap();
+    let decls = vec![d(&mut s, "MyGearboxMind", obj.clone())];
+    s.classes.define("GearboxFramework.GearboxRuleEngine", Some(rule_engine_c), decls).unwrap();
     let decls = vec![
         d(&mut s, "DynamicFlagDefinitions", objs.clone()),
         d(&mut s, "DynamicFlags", PropKind::Array(Box::new(PropKind::Struct(flag_entry)))),
         d(&mut s, "MyRuleEngine", obj.clone()),
     ];
-    s.classes.define("GearboxFramework.GearboxMind", Some(provider), decls).unwrap();
+    s.classes.define("GearboxFramework.GearboxMind", Some(owner), decls).unwrap();
+    let decls = vec![
+        d(&mut s, "DynamicFlagDefinitions", objs.clone()),
+        d(&mut s, "DynamicFlags", PropKind::Array(Box::new(PropKind::Struct(flag_entry)))),
+    ];
+    s.classes.define("WillowGame.WillowPlayerController", Some(provider), decls).unwrap();
+    let decls = vec![d(&mut s, "TransformType", byte.clone())];
+    s.classes.define("WillowGame.WillowAIPawn", Some(pawn), decls).unwrap();
+    let decls = vec![d(&mut s, "MyFlag", PropKind::Struct(flag)), d(&mut s, "NotAFlag", PropKind::Int)];
+    s.classes.define("Toy.FlagPropHolder", Some(object), decls).unwrap();
+    let grp = s.classes.define("GearboxFramework.IFlagProviderGroup", Some(object), vec![]).unwrap();
+    s.classes.define("Toy.FlagGroup", Some(grp), vec![]).unwrap();
     let decls = vec![
         d(&mut s, "EvaluationExpression", obj.clone()),
         d(&mut s, "ContextResolverChain", objs.clone()),
@@ -268,6 +285,14 @@ fn fx_impl(world_info: bool, missing: Option<&str>, package_evaluator: bool, pac
     s.classes.define("GearboxFramework.RuleEngineFlagValueResolver", Some(value_resolver), vec![]).unwrap();
     let decls = vec![d(&mut s, "CheckRate", PropKind::Float), d(&mut s, "FunctionCall", PropKind::Str)];
     s.classes.define("GearboxFramework.ObjectFunctionFlagValueResolver", Some(value_resolver), decls).unwrap();
+    let decls = vec![d(&mut s, "PropertyName", PropKind::Name)];
+    s.classes.define("GearboxFramework.ObjectPropertyFlagValueResolver", Some(value_resolver), decls).unwrap();
+    let decls = vec![d(&mut s, "FlagToLookUp", obj.clone()), d(&mut s, "AggregationType", byte.clone())];
+    s.classes.define("GearboxFramework.MultipleFlagValueResolver", Some(value_resolver), decls).unwrap();
+    let decls = vec![d(&mut s, "MyFlagDef", obj.clone())];
+    s.classes.define("WillowGame.FromContextFlagValueResolver", Some(value_resolver), decls).unwrap();
+    let decls = vec![d(&mut s, "Transform", byte.clone())];
+    s.classes.define("WillowGame.TransformedFlagValueResolver", Some(value_resolver), decls).unwrap();
     s.classes.define("Toy.OtherFlagValueResolver", Some(value_resolver), vec![]).unwrap();
     s.classes.define("Toy.PassContextResolver", Some(object), vec![]).unwrap();
     s.classes.define("Toy.FixedContextResolver", Some(object), vec![]).unwrap();
@@ -550,10 +575,11 @@ fn the_flag_tests_through_the_minds_store() {
     assert!(!x.eval(is_false, Some(pawn)).unwrap(), "IsFalse of a true flag; not called again within the rate");
     assert_eq!(calls.get(), 1);
     assert_eq!(x.get(mind, "DynamicFlags").elements().unwrap().len(), 1, "one entry, found again");
-    for kind in [2u8, 3] {
-        let timed = x.evaluator(&[(kind, Some(held))], 1);
-        not_read(x.eval(timed, Some(pawn)), "the timed flag tests");
-    }
+    // Timed tests (2: HasBeenTrueForXSeconds, 3: HasBeenFalseForXSeconds) now execute cleanly with threshold 0.0.
+    let timed_true = x.evaluator(&[(2, Some(held))], 1);
+    assert!(x.eval(timed_true, Some(pawn)).unwrap(), "threshold 0.0 <= elapsed_true 0.0");
+    let timed_false = x.evaluator(&[(3, Some(held))], 1);
+    assert!(x.eval(timed_false, Some(pawn)).unwrap(), "threshold 0.0 <= elapsed_false 0.0 (flag is true)");
 }
 
 /// The interface checks (lane FIX-FLAG-IMPLEMENTS-NOTYET, review r1 of #586): a loaded class that implements
@@ -610,9 +636,15 @@ fn an_unloaded_interface_class_is_not_read_before_any_write() {
             let start = WriteCounters::of(&x.vm);
             assert!(!x.eval(and, Some(mind)).unwrap(), "the And stops at the proven false");
             assert!(start.still(&x.vm), "nothing ran");
-            // The same definition answering IsFalse is the loop's own refusal, not the provider's.
+            // The same definition answering IsFalse is the loop's own VmError::Script, not the provider's.
             let and = x.evaluator(&[(1, Some(quiet)), (0, Some(f))], 1);
-            not_read(x.eval(and, Some(mind)), "IsFalse with neither an EvaluationExpression nor a ValueResolver");
+            match x.eval(and, Some(mind)).unwrap_err() {
+                VmError::Script { message, .. } => assert!(
+                    message.contains("IsFalse with neither an EvaluationExpression nor a ValueResolver"),
+                    "{message}"
+                ),
+                other => panic!("expected Script error, got {other:?}"),
+            }
         } else {
             // The rule engine search asks for IRuleEngineOwner before the definition's load.
             not_read(r, "is not loaded (a load is a write)");
@@ -672,31 +704,27 @@ fn the_refusals_come_before_any_write() {
     assert!(!text.starts_with("stopped after partial writes: "), "{text}");
 }
 
-/// After a write, a refusal is marked: the first lookup adds the entry, then the function's result is a fraction,
-/// which the port does not take (its own choice).
+/// After a write, a refusal is marked: the first conditional writes to the mind's store, then the second conditional
+/// hits an unread custom `FlagValueResolver` subclass.
 #[test]
 fn a_refusal_after_a_write_is_marked() {
     let mut x = fx();
     let (answer, calls) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(0)));
     let (pawn, _) = x.pawn_with_mind(answer, calls);
-    // Rebind the counted function's answer to a fraction through a second function.
-    let pawn_class = x.class("Engine.Pawn");
-    let decl = FunctionDecl::native(ObjectPath::parse("Engine.Pawn.ToyFraction").unwrap(), "Pawn.ToyFraction()")
-        .with_owner(pawn_class)
-        .with_result(PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Float));
-    x.vm.declare_function(decl).unwrap();
-    x.vm.register_native("Pawn.ToyFraction()", Rc::new(|_c| Ok(Value::Float(0.5)))).unwrap();
-    let f = x.function_flag("ToyFraction", 0.2);
+    let f = x.function_flag("IsToyHeld", 0.2);
+    let other = x.obj("Toy.OtherFlagValueResolver", "Other");
+    let f2 = x.definition("OtherFlag");
+    x.set(f2, "ValueResolver", Value::Object(Some(other)));
     x.set_time(1.0);
-    let e = x.evaluator(&[(0, Some(f))], 1);
-    let text = not_read(x.eval(e, Some(pawn)), "a fractional function-call flag result (the port takes only an integral");
+    let e = x.evaluator(&[(0, Some(f)), (0, Some(f2))], 1);
+    let text = not_read(x.eval(e, Some(pawn)), "the value resolver class Toy.OtherFlagValueResolver is not read");
     assert!(text.starts_with("stopped after partial writes: "), "{text}");
     let _ = x.flag_entry;
 }
 
-/// The definition path's cases (the accepted note, section 4.0): a None context answers false; an empty
+/// The definition path's cases (the accepted note, section 4.0 & tail §1.5): a None context answers false; an empty
 /// `ContextResolverChain` keeps the context; with neither an expression nor a value resolver `IsTrue` is false and
-/// `IsFalse` is `NotRead`.
+/// `IsFalse` is `VmError::Script` write-free.
 #[test]
 fn the_definition_path_cases() {
     let mut x = fx();
@@ -713,13 +741,20 @@ fn the_definition_path_cases() {
     let e = x.evaluator(&[(0, Some(nothing))], 1);
     assert!(!x.eval(e, Some(pawn)).unwrap(), "IsTrue with neither: false");
     let e = x.evaluator(&[(1, Some(nothing))], 1);
-    not_read(x.eval(e, Some(pawn)), "IsFalse with neither an EvaluationExpression nor a ValueResolver");
+    let before = WriteCounters::of(&x.vm);
+    match x.eval(e, Some(pawn)).unwrap_err() {
+        VmError::Script { message, .. } => assert!(
+            message.contains("IsFalse with neither an EvaluationExpression nor a ValueResolver"),
+            "{message}"
+        ),
+        other => panic!("expected Script error, got {other:?}"),
+    }
+    assert!(before.still(&x.vm), "IsFalse with neither field is write-free");
 }
 
-/// Branch S (the note's store path): with a rule engine `R` found for the context, a definition lacking a context
-/// resolver or a value resolver is "a rule engine's own flag store", `NotRead`, before any write. `R` is found on a
-/// rule engine owner (its `MyRuleEngine`), on a pawn's controller, on the controller of the vehicle a pawn drives, on
-/// and on a `RuleEngine` context; an owner other than a mind is `NotRead` (the port's choice).
+/// Branch S (`RuleEngine` store path, tail §1.3): with a rule engine `R` found for the context, a definition lacking
+/// a context resolver or a value resolver queries `R` without auto-creating (`false` with zero writes when absent).
+/// An owner other than a mind is still `NotRead` before the definition is loaded.
 #[test]
 fn the_store_path_with_a_rule_engine() {
     let mut x = fx();
@@ -730,20 +765,22 @@ fn the_store_path_with_a_rule_engine() {
     // A computed flag with a context chain but no value resolver.
     let computed = x.computed(empty);
     let e = x.evaluator(&[(0, Some(computed))], 1);
-    let text = not_read(x.eval(e, Some(mind)), "a rule engine's own flag store");
-    assert!(!text.starts_with("stopped after partial writes: "), "{text}");
+    let start = WriteCounters::of(&x.vm);
+    assert!(!x.eval(e, Some(mind)).unwrap(), "absent in RuleEngine -> false");
+    assert!(start.still(&x.vm), "RuleEngine miss writes nothing");
     // The owner lookup through a pawn's controller.
     let pawn = x.obj("GearboxFramework.GearboxPawn", "Pawn");
     x.set(pawn, "Controller", Value::Object(Some(mind)));
-    not_read(x.eval(e, Some(pawn)), "a rule engine's own flag store");
+    assert!(!x.eval(e, Some(pawn)).unwrap());
     // With no controller, the controller of the vehicle the pawn drives.
     let driver = x.obj("GearboxFramework.GearboxPawn", "Driver");
     let vehicle = x.obj("GearboxFramework.GearboxPawn", "Vehicle");
     x.set(vehicle, "Controller", Value::Object(Some(mind)));
     x.set(driver, "DrivenVehicle", Value::Object(Some(vehicle)));
-    not_read(x.eval(e, Some(driver)), "a rule engine's own flag store");
+    assert!(!x.eval(e, Some(driver)).unwrap());
     // A RuleEngine context is its own R.
-    not_read(x.eval(e, Some(engine)), "a rule engine's own flag store");
+    assert!(!x.eval(e, Some(engine)).unwrap());
+    assert_eq!(x.get(engine, "DynamicFlagDefinitions").elements().unwrap().len(), 0, "still empty");
     // A mind with no rule engine gives no R: the definition path runs.
     let free = x.obj("GearboxFramework.GearboxMind", "FreeMind");
     assert!(x.eval(e, Some(free)).unwrap());
@@ -756,17 +793,23 @@ fn the_store_path_with_a_rule_engine() {
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "R comes before the definition's load");
 }
 
-/// The hand-off: a computed flag that also has a value resolver is `NotRead` once its expression has answered.
+/// The hand-off (tail §1.5 item 1): a computed flag that also has a value resolver evaluates `EvaluationExpression`,
+/// hands the answer to `FlagDefinition.SetValue` (re-running `ContextResolverChain`), and updates the store.
 #[test]
-fn a_computed_flag_with_a_value_resolver_is_not_read() {
+fn a_computed_flag_with_a_value_resolver_hands_off_to_set_value() {
     let mut x = fx();
-    let pawn = x.obj("Engine.Pawn", "Pawn");
+    let mind = x.obj("GearboxFramework.GearboxMind", "Mind");
     let empty = x.evaluator(&[], 1);
     let f = x.computed(empty);
     let r = x.obj("GearboxFramework.RuleEngineFlagValueResolver", "StoreResolver");
     x.set(f, "ValueResolver", Value::Object(Some(r)));
+    x.set_time(4.0);
     let e = x.evaluator(&[(0, Some(f))], 1);
-    not_read(x.eval(e, Some(pawn)), "handing a computed answer to its value resolver");
+    assert!(x.eval(e, Some(mind)).unwrap());
+    assert_eq!(x.get(mind, "DynamicFlagDefinitions").elements().unwrap(), &[Value::Object(Some(f))]);
+    let entry = x.get(mind, "DynamicFlags").elements().unwrap()[0].clone();
+    assert_eq!(flag_get(&x.vm, &entry, "Value").unwrap(), Value::Byte(1));
+    assert_eq!(flag_get(&x.vm, &entry, "RaisedTime").unwrap(), Value::Float(4.0));
 }
 
 /// The context chain: a None entry is skipped; a resolver's answer is the new context, and `RuleEngineFlagValueResolver`
@@ -904,9 +947,13 @@ fn the_provider_refusal_comes_before_an_earlier_conditionals_resolver() {
     assert!(!text.starts_with("stopped after partial writes: "), "{text}");
     assert!(start.still(&x.vm), "no counter moved");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "the cold answer stays cold");
-    // A chain that refuses at its first conditional with no side effect (a timed test) reports that, not the provider.
+    // A timed test on `first` (ValueResolver == None) is proven false with zero writes (§1.1 item 4), so the Or chain
+    // reaches `second` and refuses missing `IFlagProvider` write-free.
     let timed = x.evaluator(&[(2, Some(first)), (0, Some(second))], 0);
-    not_read(x.eval(timed, Some(pawn)), "the timed flag tests");
+    let start2 = WriteCounters::of(&x.vm);
+    let text = not_read(x.eval(timed, Some(pawn)), "the interface class GearboxFramework.IFlagProvider is not loaded");
+    assert!(!text.starts_with("stopped after partial writes: "), "{text}");
+    assert!(start2.still(&x.vm), "no counter moved");
 }
 
 /// Review r1 of #630, item 2: on an Or chain, the first conditional's context resolver could set the second
@@ -990,8 +1037,8 @@ fn a_cold_receiver_waits_for_the_rule_engine_search() {
     assert!(x.vm.defs.is_unloaded(&x.vm.space, cold), "still not loaded");
 }
 
-/// Finding 3: a loaded computed definition with a known rule engine and no value resolver reports the rule engine's own
-/// store before the provider guard (`IFlagProvider` missing), write-free.
+/// Store path with missing `IFlagProvider`: an absent definition on `RuleEngine` returns `false` write-free without
+/// needing `IFlagProvider`; a present computed entry requires `IFlagProvider` write-free before evaluating.
 #[test]
 fn the_store_path_is_reported_before_the_provider_guard() {
     let mut x = fx_full(true, Some("GearboxFramework.IFlagProvider"));
@@ -1002,9 +1049,16 @@ fn the_store_path_is_reported_before_the_provider_guard() {
     let computed = x.computed(empty);
     let e = x.evaluator(&[(0, Some(computed))], 1);
     let start = WriteCounters::of(&x.vm);
-    let text = not_read(x.eval(e, Some(mind)), "a rule engine's own flag store");
-    assert!(!text.starts_with("stopped after partial writes: "), "{text}");
+    assert!(!x.eval(e, Some(mind)).unwrap(), "absent entry in RuleEngine answers false write-free");
     assert!(start.still(&x.vm), "write-free");
+    // Once present in RuleEngine, evaluating its Expression still requires IFlagProvider write-free.
+    let zero = x.vm.space.classes.struct_defaults(x.flag_entry).unwrap();
+    x.set(engine, "DynamicFlagDefinitions", Value::array(vec![Value::Object(Some(computed))]));
+    x.set(engine, "DynamicFlags", Value::array(vec![zero]));
+    let start2 = WriteCounters::of(&x.vm);
+    let text = not_read(x.eval(e, Some(mind)), "the interface class GearboxFramework.IFlagProvider is not loaded");
+    assert!(!text.starts_with("stopped after partial writes: "), "{text}");
+    assert!(start2.still(&x.vm), "write-free");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1142,4 +1196,291 @@ fn cold_receivers_and_definitions_are_not_preflighted() {
         assert!(!n.what.contains(OPEN), "{n}");
     }
     assert!(!x.vm.defs.is_unloaded(&x.vm.space, held), "the definition was reached and loaded, not preflighted");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// IMPL-MAYA-ACTION-SKILL-TAIL (Part 1, NATIVE_MAYA_ACTION_SKILL_TAIL.md §§1.1-1.6)
+// ---------------------------------------------------------------------------------------------------------------
+
+impl Fx {
+    fn timed_evaluator(&mut self, conditionals: &[(u8, Option<ObjRef>, f32)], operator: u8) -> ObjRef {
+        let e = self.obj("GearboxFramework.FlagExpressionEvaluator", "TimedEval");
+        let entries = conditionals
+            .iter()
+            .map(|&(kind, def, t)| {
+                let mut v = self.vm.space.classes.struct_defaults(self.conditional).unwrap();
+                *struct_field_mut(&self.vm, &mut v, "FlagEvalType").unwrap() = Value::Byte(kind);
+                *struct_field_mut(&self.vm, &mut v, "FlagDefinition").unwrap() = Value::Object(def);
+                *struct_field_mut(&self.vm, &mut v, "TimeSeconds").unwrap() = Value::Float(t);
+                v
+            })
+            .collect();
+        self.set(e, "FlagChain", Value::array(entries));
+        self.set(e, "FlagChainOperator", Value::Byte(operator));
+        e
+    }
+}
+
+/// §1.1: Timed tests (`FLAG_HasBeenTrueForXSeconds`, `FLAG_HasBeenFalseForXSeconds`) and opposite-timestamp zeroing
+/// (`false -> true` clears `LoweredTime = 0.0`, `true -> false` and expiry clear `RaisedTime = 0.0`).
+#[test]
+fn tail_timed_tests_and_opposite_timestamp_zeroing() {
+    let mut x = fx();
+    let mind = x.obj("GearboxFramework.GearboxMind", "Mind");
+    let f = x.store_flag(vec![]);
+    x.set_time(10.0);
+    // Initial lookup auto-creates false entry (RaisedTime = 0, LoweredTime = 0).
+    let e_init = x.evaluator(&[(0, Some(f))], 1);
+    assert!(!x.eval(e_init, Some(mind)).unwrap());
+
+    // Raise at t = 10.0 with prior LoweredTime = 4.0 -> LoweredTime must be cleared to 0.0.
+    x.set_entry(mind, 0, false, 0.0, 0.0);
+    {
+        let mut entry = x.get(mind, "DynamicFlags").elements().unwrap()[0].clone();
+        *struct_field_mut(&x.vm, struct_field_mut(&x.vm, &mut entry, "DynamicFlag").unwrap(), "LoweredTime").unwrap() =
+            Value::Float(4.0);
+        x.set(mind, "DynamicFlags", Value::array(vec![entry]));
+    }
+    set_flag(&mut x.vm, mind, 0, true, false).unwrap();
+    let entry = x.get(mind, "DynamicFlags").elements().unwrap()[0].clone();
+    assert_eq!(flag_get(&x.vm, &entry, "Value").unwrap(), Value::Byte(1));
+    assert_eq!(flag_get(&x.vm, &entry, "RaisedTime").unwrap(), Value::Float(10.0));
+    assert_eq!(flag_get(&x.vm, &entry, "LoweredTime").unwrap(), Value::Float(0.0));
+
+    // At t = 15.0: elapsed_true = 5.0 -> threshold 4.0 true, 5.0 true, 6.0 false; elapsed_false = 0.0 -> 0.0 true, 0.1 false.
+    x.set_time(15.0);
+    let e_t4 = x.timed_evaluator(&[(2, Some(f), 4.0)], 1);
+    let e_t5 = x.timed_evaluator(&[(2, Some(f), 5.0)], 1);
+    let e_t6 = x.timed_evaluator(&[(2, Some(f), 6.0)], 1);
+    let e_f0 = x.timed_evaluator(&[(3, Some(f), 0.0)], 1);
+    let e_f1 = x.timed_evaluator(&[(3, Some(f), 0.1)], 1);
+    assert!(x.eval(e_t4, Some(mind)).unwrap());
+    assert!(x.eval(e_t5, Some(mind)).unwrap());
+    assert!(!x.eval(e_t6, Some(mind)).unwrap());
+    assert!(x.eval(e_f0, Some(mind)).unwrap());
+    assert!(!x.eval(e_f1, Some(mind)).unwrap());
+
+    // Timed-flag expiry lowers the flag, sets LoweredTime = now (20.0), and clears RaisedTime = 0.0.
+    x.set_entry(mind, 0, true, 10.0, 5.0);
+    x.set_time(20.0);
+    let e_check_false = x.timed_evaluator(&[(3, Some(f), 0.0)], 1);
+    assert!(x.eval(e_check_false, Some(mind)).unwrap());
+    let entry = x.get(mind, "DynamicFlags").elements().unwrap()[0].clone();
+    assert_eq!(flag_get(&x.vm, &entry, "Value").unwrap(), Value::Byte(0));
+    assert_eq!(flag_get(&x.vm, &entry, "LoweredTime").unwrap(), Value::Float(20.0));
+    assert_eq!(flag_get(&x.vm, &entry, "RaisedTime").unwrap(), Value::Float(0.0));
+
+    // At t = 27.0: elapsed_false = 7.0 -> threshold 7.0 true, 8.0 false.
+    x.set_time(27.0);
+    let e_f7 = x.timed_evaluator(&[(3, Some(f), 7.0)], 1);
+    let e_f8 = x.timed_evaluator(&[(3, Some(f), 8.0)], 1);
+    assert!(x.eval(e_f7, Some(mind)).unwrap());
+    assert!(!x.eval(e_f8, Some(mind)).unwrap());
+}
+
+/// §1.3: `RuleEngine` / `GearboxRuleEngine` do NOT auto-create on miss, and refresh existing computed entries once per
+/// `TimeSeconds` with `None` (base `RuleEngine`) or `MyGearboxMind` (`GearboxRuleEngine`); `WillowPlayerController`
+/// auto-creates on miss and refreshes with itself as context.
+#[test]
+fn tail_all_three_flag_provider_stores_and_per_frame_refresh() {
+    let mut x = fx();
+    let seen_ctx: Rc<Cell<Option<ObjRef>>> = Rc::new(Cell::new(None));
+    let eval_calls: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+    let answer_flag: Rc<Cell<bool>> = Rc::new(Cell::new(true));
+
+    let expr_c = x.vm.space.classes.define("Toy.SpyExpr", Some(x.class("Engine.ExpressionEvaluator")), vec![]).unwrap();
+    let decl = FunctionDecl::native(ObjectPath::parse("Toy.SpyExpr.Evaluate").unwrap(), "SpyExpr.Evaluate(object)")
+        .with_owner(expr_c)
+        .with_params(vec![PropertyDecl::new(x.vm.space.names.intern("ContextObject"), PropKind::Object { class: x.class("Core.Object") })])
+        .with_result(PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Bool));
+    x.vm.declare_function(decl).unwrap();
+    let (s, c, a) = (seen_ctx.clone(), eval_calls.clone(), answer_flag.clone());
+    x.vm.register_native(
+        "SpyExpr.Evaluate(object)",
+        Rc::new(move |call| {
+            c.set(c.get() + 1);
+            let ctx = match call.arg(0)? {
+                Value::Object(o) => *o,
+                _ => None,
+            };
+            s.set(ctx);
+            Ok(Value::Bool(a.get()))
+        }),
+    )
+    .unwrap();
+
+    let spy = x.obj("Toy.SpyExpr", "Spy");
+    let flag_def = x.obj("GearboxFramework.FlagDefinition", "ComputedDef");
+    x.set(flag_def, "EvaluationExpression", Value::Object(Some(spy)));
+
+    // 1. Base RuleEngine: absent -> false for all 4 test types, zero writes.
+    let re = x.obj("GearboxFramework.RuleEngine", "BaseRE");
+    x.set_time(2.0);
+    for kind in 0u8..=3 {
+        let ev = x.timed_evaluator(&[(kind, Some(flag_def), 0.0)], 1);
+        let start = WriteCounters::of(&x.vm);
+        assert!(!x.eval(ev, Some(re)).unwrap(), "base RuleEngine miss kind={kind}");
+        assert!(start.still(&x.vm), "zero writes on RuleEngine miss");
+    }
+
+    // Seed entry on BaseRE -> refreshes once at t=2.0 with context = None, caches at t=2.0, re-evaluates at t=3.0.
+    let zero = x.vm.space.classes.struct_defaults(x.flag_entry).unwrap();
+    x.set(re, "DynamicFlagDefinitions", Value::array(vec![Value::Object(Some(flag_def))]));
+    x.set(re, "DynamicFlags", Value::array(vec![zero.clone()]));
+    let ev_true = x.evaluator(&[(0, Some(flag_def))], 1);
+    assert!(x.eval(ev_true, Some(re)).unwrap());
+    assert_eq!(eval_calls.get(), 1);
+    assert_eq!(seen_ctx.get(), None, "base RuleEngine refreshes with None");
+    // Same frame t=2.0: cached, does not re-call Evaluate.
+    answer_flag.set(false);
+    assert!(x.eval(ev_true, Some(re)).unwrap());
+    assert_eq!(eval_calls.get(), 1);
+    // Next frame t=3.0: refreshes again -> now false.
+    x.set_time(3.0);
+    assert!(!x.eval(ev_true, Some(re)).unwrap());
+    assert_eq!(eval_calls.get(), 2);
+
+    // 2. GearboxRuleEngine: refreshes with MyGearboxMind.
+    let mind = x.obj("GearboxFramework.GearboxMind", "OwnerMind");
+    let gre = x.obj("GearboxFramework.GearboxRuleEngine", "GbxRE");
+    x.set(gre, "MyGearboxMind", Value::Object(Some(mind)));
+    x.set(gre, "DynamicFlagDefinitions", Value::array(vec![Value::Object(Some(flag_def))]));
+    x.set(gre, "DynamicFlags", Value::array(vec![zero]));
+    answer_flag.set(true);
+    assert!(x.eval(ev_true, Some(gre)).unwrap());
+    assert_eq!(seen_ctx.get(), Some(mind), "GearboxRuleEngine refreshes with MyGearboxMind");
+
+    // 3. WillowPlayerController: auto-creates on miss and refreshes with WPC.
+    let wpc = x.obj("WillowGame.WillowPlayerController", "MayaWpc");
+    let r = x.obj("GearboxFramework.RuleEngineFlagValueResolver", "WpcStoreRes");
+    let wpc_flag = x.obj("GearboxFramework.FlagDefinition", "WpcFlag");
+    x.set(wpc_flag, "ValueResolver", Value::Object(Some(r)));
+    x.set(wpc_flag, "EvaluationExpression", Value::Object(Some(spy)));
+    let ev_wpc = x.evaluator(&[(0, Some(wpc_flag))], 1);
+    assert!(x.eval(ev_wpc, Some(wpc)).unwrap());
+    assert_eq!(seen_ctx.get(), Some(wpc));
+    assert_eq!(x.get(wpc, "DynamicFlagDefinitions").elements().unwrap(), &[Value::Object(Some(wpc_flag))]);
+}
+
+/// §1.4 & §1.5: All six `FlagValueResolver` subclasses (`ObjectFunction` rounding/missing/types, `ObjectProperty`
+/// copy-on-read + `SetValue`, `FromContext`, `Transformed`, `Multiple`, `RuleEngine`), plus missing `Evaluate` and
+/// `ParityMode::Reference` unbound.
+#[test]
+fn tail_all_six_value_resolvers_and_edge_cases() {
+    let mut x = fx();
+    let (answer, calls) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(0)));
+    let (pawn, mind) = x.pawn_with_mind(answer, calls);
+    let pawn_c = x.class("Engine.Pawn");
+
+    // 1. ObjectFunctionFlagValueResolver: missing function -> false (no error); round-to-nearest-even; non-Float/Int/Bool -> 0.0.
+    let missing_flag = x.function_flag("NoSuchFunction", 0.0);
+    x.set_time(1.0);
+    let e_miss = x.evaluator(&[(0, Some(missing_flag))], 1);
+    assert!(!x.eval(e_miss, Some(pawn)).unwrap(), "missing function yields 0.0 (false), no error");
+
+    let float_ret = Rc::new(Cell::new(0.5f32));
+    let decl_f = FunctionDecl::native(ObjectPath::parse("Engine.Pawn.ToyFloatFn").unwrap(), "Pawn.ToyFloatFn(int)")
+        .with_owner(pawn_c)
+        .with_params(vec![PropertyDecl::new(x.vm.space.names.intern("Arg0"), PropKind::Int)])
+        .with_result(PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Float));
+    x.vm.declare_function(decl_f).unwrap();
+    let fr = float_ret.clone();
+    x.vm.register_native("Pawn.ToyFloatFn(int)", Rc::new(move |_| Ok(Value::Float(fr.get())))).unwrap();
+    let f_float = x.function_flag("ToyFloatFn", 0.0);
+    let e_float = x.evaluator(&[(0, Some(f_float))], 1);
+    for (val, expected) in [(0.5f32, false), (0.51, true), (1.5, true), (-0.5, false), (-0.51, true)] {
+        float_ret.set(val);
+        assert_eq!(x.eval(e_float, Some(pawn)).unwrap(), expected, "round_ties_even({val})");
+    }
+
+    let decl_b = FunctionDecl::native(ObjectPath::parse("Engine.Pawn.ToyByteFn").unwrap(), "Pawn.ToyByteFn()")
+        .with_owner(pawn_c)
+        .with_result(PropertyDecl::new(x.vm.space.names.intern("ReturnValue"), PropKind::Byte { enum_: None }));
+    x.vm.declare_function(decl_b).unwrap();
+    x.vm.register_native("Pawn.ToyByteFn()", Rc::new(|_| Ok(Value::Byte(7)))).unwrap();
+    let f_byte = x.function_flag("ToyByteFn", 0.0);
+    let e_byte = x.evaluator(&[(0, Some(f_byte))], 1);
+    assert!(!x.eval(e_byte, Some(pawn)).unwrap(), "ByteProperty return yields 0.0 -> false");
+
+    // 2. ObjectPropertyFlagValueResolver: copy-on-read (expiry does NOT mutate object), wrong type -> false, SetValue mutates.
+    let holder = x.obj("Toy.FlagPropHolder", "Holder");
+    let mut flag_struct = x.vm.space.classes.struct_defaults(x.vm.space.classes.struct_by_path("Core.Object.Flag").unwrap()).unwrap();
+    *struct_field_mut(&x.vm, &mut flag_struct, "Value").unwrap() = Value::Byte(1);
+    *struct_field_mut(&x.vm, &mut flag_struct, "Raised").unwrap() = Value::Byte(1);
+    *struct_field_mut(&x.vm, &mut flag_struct, "RaisedTime").unwrap() = Value::Float(1.0);
+    *struct_field_mut(&x.vm, &mut flag_struct, "Duration").unwrap() = Value::Float(2.0);
+    x.set(holder, "MyFlag", flag_struct);
+    let prop_res = x.obj("GearboxFramework.ObjectPropertyFlagValueResolver", "PropRes");
+    let my_flag_name = x.vm.space.names.intern("MyFlag");
+    x.set(prop_res, "PropertyName", Value::Name(my_flag_name));
+    let f_prop = x.obj("GearboxFramework.FlagDefinition", "PropFlag");
+    x.set(f_prop, "ValueResolver", Value::Object(Some(prop_res)));
+    x.set_time(2.0);
+    let e_prop = x.evaluator(&[(0, Some(f_prop))], 1);
+    assert!(x.eval(e_prop, Some(holder)).unwrap(), "active before expiry");
+    // Past duration (t=5.0): copy expires to false, but holder.MyFlag is NOT mutated!
+    x.set_time(5.0);
+    let before = WriteCounters::of(&x.vm);
+    assert!(!x.eval(e_prop, Some(holder)).unwrap(), "expired on copy");
+    assert!(before.still(&x.vm), "copy-on-read must not write back on expiry");
+    assert_eq!(*struct_field(&x.vm, &x.get(holder, "MyFlag"), "Value").unwrap(), Value::Byte(1));
+    // Non-Flag property -> false.
+    let bad_name = x.vm.space.names.intern("NotAFlag");
+    x.set(prop_res, "PropertyName", Value::Name(bad_name));
+    assert!(!x.eval(e_prop, Some(holder)).unwrap());
+    // SetValue via computed hand-off mutates holder.MyFlag in place!
+    x.set(prop_res, "PropertyName", Value::Name(my_flag_name));
+    let empty_true = x.evaluator(&[], 1);
+    x.set(f_prop, "EvaluationExpression", Value::Object(Some(empty_true)));
+    assert!(x.eval(e_prop, Some(holder)).unwrap());
+    assert_eq!(*struct_field(&x.vm, &x.get(holder, "MyFlag"), "Duration").unwrap(), Value::Float(0.0));
+
+    // 3. TransformedFlagValueResolver: matches WillowAIPawn.TransformType == Transform; timed tests ignore duration.
+    let ai_pawn = x.obj("WillowGame.WillowAIPawn", "SlaggedBully");
+    x.set(ai_pawn, "TransformType", Value::Byte(4)); // EAIT_Slagged
+    let trans_res = x.obj("WillowGame.TransformedFlagValueResolver", "TransRes");
+    x.set(trans_res, "Transform", Value::Byte(4));
+    let f_trans = x.obj("GearboxFramework.FlagDefinition", "TransFlag");
+    x.set(f_trans, "ValueResolver", Value::Object(Some(trans_res)));
+    let e_t_true = x.timed_evaluator(&[(2, Some(f_trans), 999.0)], 1);
+    let e_t_false = x.timed_evaluator(&[(3, Some(f_trans), 999.0)], 1);
+    assert!(x.eval(e_t_true, Some(ai_pawn)).unwrap());
+    assert!(!x.eval(e_t_false, Some(ai_pawn)).unwrap());
+    assert!(!x.eval(e_t_true, Some(pawn)).unwrap(), "non-WillowAIPawn -> false");
+    assert!(x.eval(e_t_false, Some(pawn)).unwrap(), "non-WillowAIPawn IsFalse -> true");
+
+    // 4. FromContextFlagValueResolver: delegates to MyFlagDef; None -> false.
+    let from_res = x.obj("WillowGame.FromContextFlagValueResolver", "FromRes");
+    let f_from = x.obj("GearboxFramework.FlagDefinition", "FromFlag");
+    x.set(f_from, "ValueResolver", Value::Object(Some(from_res)));
+    let e_from = x.evaluator(&[(0, Some(f_from))], 1);
+    assert!(!x.eval(e_from, Some(ai_pawn)).unwrap(), "MyFlagDef == None -> false");
+    x.set(from_res, "MyFlagDef", Value::Object(Some(f_trans)));
+    assert!(x.eval(e_from, Some(ai_pawn)).unwrap(), "delegates to MyFlagDef");
+
+    // 5. MultipleFlagValueResolver: false on non-IFlagProviderGroup; NotRead on synthetic IFlagProviderGroup.
+    let mult_res = x.obj("GearboxFramework.MultipleFlagValueResolver", "MultRes");
+    let f_mult = x.obj("GearboxFramework.FlagDefinition", "MultFlag");
+    x.set(f_mult, "ValueResolver", Value::Object(Some(mult_res)));
+    let e_mult = x.evaluator(&[(0, Some(f_mult))], 1);
+    assert!(!x.eval(e_mult, Some(mind)).unwrap(), "non-group -> false");
+    let grp_obj = x.obj("Toy.FlagGroup", "Grp");
+    not_read(x.eval(e_mult, Some(grp_obj)), "IFlagProviderGroup member iterator");
+
+    // 6. Missing Evaluate on ExpressionEvaluator -> VmError::Script.
+    let no_eval_c = x.vm.space.classes.define("Toy.NoEvalExpr", Some(x.class("Engine.ExpressionEvaluator")), vec![]).unwrap();
+    let no_eval = x.vm.space.alloc(no_eval_c, "NoEval", None, Origin::Runtime).unwrap();
+    let f_bad = x.computed(no_eval);
+    let e_bad = x.evaluator(&[(0, Some(f_bad))], 1);
+    assert!(matches!(x.eval(e_bad, Some(mind)), Err(VmError::Script { .. })));
+
+    // 7. Reference mode binds nothing.
+    let mut ref_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Reference,
+    );
+    register(&mut ref_vm).unwrap();
+    assert!(ref_vm.find_function_if_any(EVALUATE).unwrap().is_none());
 }

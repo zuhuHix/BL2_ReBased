@@ -1,60 +1,38 @@
-//! Owner: lane IMPL-FLAG-EXPRESSION-EVALUATE. `FlagExpressionEvaluator.Evaluate(object)` in `ParityMode::Off`, coded
-//! from docs/verification/NATIVE_FLAG_EXPRESSION_EVALUATE.md alone (PR #527 at f28a8d1d; clean room: lane
-//! ANALYST-FLAG-EXPRESSION-EVALUATE read the native, this lane did not). AI-assisted (Claude Code). **Every rule here is
-//! UNVERIFIED in the running game.** Reference binds nothing (its stub policy stands).
+//! Owner: lane IMPL-FLAG-EXPRESSION-EVALUATE (extended by IMPL-MAYA-ACTION-SKILL-TAIL, decision `2026-12-05-17` /
+//! `NATIVE_MAYA_ACTION_SKILL_TAIL.md`). `FlagExpressionEvaluator.Evaluate(object)` in `ParityMode::Off`, coded from
+//! `docs/verification/NATIVE_FLAG_EXPRESSION_EVALUATE.md` and `docs/verification/NATIVE_MAYA_ACTION_SKILL_TAIL.md`
+//! alone (clean room). AI-assisted (Claude Code / Antigravity). **Every rule here is UNVERIFIED in the running game.**
+//! Reference binds nothing (its stub policy stands).
 //!
-//! **The rule** ([`evaluate`], note sections 3, 4 and 6 at the accepted head e2724bc9): the receiver and the
-//! `FlagChain` shape are checked up front; then each conditional when the chain reaches it, so a short-circuited branch
-//! is never checked:
+//! **The rule** ([`evaluate`]): the receiver and the `FlagChain` shape are checked up front; then each conditional when
+//! the chain reaches it, so a short-circuited branch is never checked:
 //! 1. a None `FlagDefinition` answers false, before the type check;
-//! 2. the timed tests (types 2 and 3) are `NotYet { NotRead }`;
-//! 3. the context's rule engine `R` (reads only, worked out once, before the first definition is loaded: the note's
-//!    order, so a refusal there is not marked because of the definition's load); with `R`, the store path (the definition lacking a context or a value
-//!    resolver) is `NotYet { NotRead }`, "a rule engine's own flag store";
-//! 4. the definition path (section 4.0): a None context answers false; the context passes through
-//!    `ContextResolverChain` (None entries skipped, a resolver answering None ends it and the context so far stays);
-//!    a computed flag is evaluated on the resolved context; else the value resolver answers through the mind's flag
-//!    store; with neither, `IsTrue` is false and `IsFalse` is `NotYet { NotRead }`.
+//! 2. `FlagEvalType` `0` (`IsTrue`), `1` (`IsFalse`), `2` (`HasBeenTrueForXSeconds`), `3` (`HasBeenFalseForXSeconds`);
+//!    any value `> 3` is `VmError::Script`. For `2` and `3`, `FlagEvalConditional.TimeSeconds` is evaluated with
+//!    `ContextSource` (`AttributeInitializationData`, or scalar float in minimal synthetic fixtures) before dispatching
+//!    to the store path or the definition path;
+//! 3. the context's rule engine `R` (reads only, worked out once, before the first definition is loaded): with `R`, the
+//!    store path (definition lacking a context resolver or a value resolver) queries `R`'s flag store without
+//!    auto-creating missing entries (`None` -> `false`, zero writes), refreshing computed entries per `TimeSeconds`
+//!    using `R.GetContextSource()` (`None` on base `RuleEngine`, `MyGearboxMind` on `GearboxRuleEngine`);
+//! 4. the definition path: a None context answers false; for timed tests (`2`/`3`), a None `ValueResolver` returns
+//!    false immediately with zero writes; otherwise the context passes through `ContextResolverChain` (None entries
+//!    skipped, a resolver answering None ends it and the context so far stays); a computed flag (`EvaluationExpression`)
+//!    is evaluated on the resolved context and, if `ValueResolver` is also set, hands the answer to
+//!    `FlagDefinition.SetValue` (re-running `ContextResolverChain` from the resolved context) before returning `ans` /
+//!    `!ans` or running the resolver's timed test; without `EvaluationExpression`, dispatches to any of the six
+//!    `FlagValueResolver` subclasses (`RuleEngine`, `ObjectFunction`, `ObjectProperty`, `Multiple`, `FromContext`,
+//!    `Transformed`); with neither field, `IsTrue` is false and `IsFalse` is `VmError::Script`.
 //!
 //! The chain combines by `FlagChainOperator` (`CEOP_Or` 0, `CEOP_And` 1, any other value false), with the early exits.
 //!
-//! **Loads are writes** (section 6): a reached handle (the receiver, a definition, its expression, its resolvers, the
-//! context resolvers' answers) is loaded when first used, through ow-attr's `ensure_loaded` (`LayerAbsent` with no
-//! definition store, `NotRead` for a stand-in). The rule engine search alone reads without loading (an unloaded
-//! object there is `NotRead`).
+//! **Loads are writes:** a reached handle (the receiver, a definition, its expression, its resolvers, the context
+//! resolvers' answers) is loaded when first used, through ow-attr's `ensure_loaded`. The rule engine search alone reads
+//! without loading (an unloaded object there is `NotRead`).
 //!
-//! **The interface classes** (lane FIX-FLAG-IMPLEMENTS-NOTYET, review r1 of #586): the rule asks objects for
-//! `IRuleEngineOwner` and `IFlagProvider` by their class tables, which only hold an interface class once it is
-//! loaded. An interface class that is not loaded is `NotYet { NotRead }`, "the interface class <path> is not loaded (a
-//! load is a write)", never a "no"; a loaded class that does not implement one still answers no. Each is required
-//! only where the remaining path may still ask for it, and before the next load, write or draw:
-//! - `IRuleEngineOwner` where it is asked, in the rule engine search (step 3), which reads only and comes before the
-//!   conditional's first load;
-//! - `IFlagProvider` before a reached definition is loaded, when the definition may still need a store: it is a
-//!   handle not loaded yet (its fields are unknown), or it has a `ValueResolver` (both read resolvers ask a store) or
-//!   an `EvaluationExpression` (a nested evaluator may ask either interface; the port's conservative choice);
-//! - both before a receiver handle is loaded, since its chain is unknown until then;
-//! - `IFlagProvider` before the chain's first side effect (`provider_first`, lane FIX-FLAG-PROVIDER-ORDER and review r1
-//!   of #630): the chain is read as the loop will reach it, following early exits on answers proven with nothing run,
-//!   up to the first conditional whose answer is not proven. That one is required to have the interface when it may
-//!   need a store, and also when it runs a context resolver, since a resolver may set a `ValueResolver` that would
-//!   then ask for a store after its writes (refused up front with [`MUTABLE_PATH`]).
-//!
-//! With no context no interface question is reached (step 4's None context answers false, and `R` is None), so
-//! nothing is required. An empty chain, a short-circuited branch, a None definition and a definition with neither
-//! field answer as before.
-//!
-//! **Also `NotYet { NotRead }`:** a value resolver class other than the two read; a computed flag that also has a value
-//! resolver (the hand-off); a flag store that is not a `GearboxMind`'s; a store whose two arrays are out of step. Two
-//! are the port's own choices, not questions of the note: a rule engine owner other than a `GearboxMind` (only the
-//! mind's `MyRuleEngine` is read), and a fractional function-call result (truncating and rounding disagree between 0.5
-//! and 1, so only an integral result is taken).
-//!
-//! **Writes** (note section 4.1): a lookup that adds a definition to the mind's store, a function call's flag update,
-//! a timed flag's expiry, and the loads. They are counted by #518's canonical counters (heap writes, generator draws,
-//! definition-store load transitions), snapshot when the native is entered, so writes by callees (a context resolver,
-//! a script `Evaluate` through `vm.call`) count too. A `NotYet` is marked "stopped after partial writes: " exactly when
-//! a counter moved, its kind and record kept; other errors are returned as they are.
+//! **Writes** are counted by #518's canonical counters (heap writes, generator draws, definition-store load
+//! transitions), snapshot when the native is entered. A `NotYet` is marked "stopped after partial writes: " exactly
+//! when a counter moved, its kind and record kept; other errors are returned as they are.
 
 use std::rc::Rc;
 
@@ -70,17 +48,30 @@ use ow_vm::error::VmError;
 pub const EVALUATE: &str = "GearboxFramework.FlagExpressionEvaluator.Evaluate";
 /// The record of the rule.
 pub const RECORD: &str = "NATIVE_FLAG_EXPRESSION_EVALUATE.md";
+/// The tail record covering timed tests, all 3 `IFlagProvider` stores, and all 6 `FlagValueResolver` subclasses.
+pub const RECORD_TAIL: &str = "NATIVE_MAYA_ACTION_SKILL_TAIL.md";
 const UNIT: &str = "FlagExpressionEvaluator.Evaluate";
 
 const EVALUATOR: &str = "GearboxFramework.FlagExpressionEvaluator";
+const EXPRESSION_EVALUATOR: &str = "Engine.ExpressionEvaluator";
 const MIND: &str = "GearboxFramework.GearboxMind";
 const RULE_ENGINE: &str = "GearboxFramework.RuleEngine";
+const GEARBOX_RULE_ENGINE: &str = "GearboxFramework.GearboxRuleEngine";
+const WILLOW_PC: &str = "WillowGame.WillowPlayerController";
 const RULE: &str = "GearboxFramework.Rule";
 const GEARBOX_PAWN: &str = "GearboxFramework.GearboxPawn";
+const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
 const RULE_ENGINE_OWNER: &str = "GearboxFramework.IRuleEngineOwner";
 const FLAG_PROVIDER: &str = "GearboxFramework.IFlagProvider";
+const FLAG_PROVIDER_GROUP: &str = "GearboxFramework.IFlagProviderGroup";
 const RULE_ENGINE_RESOLVER: &str = "GearboxFramework.RuleEngineFlagValueResolver";
 const FUNCTION_RESOLVER: &str = "GearboxFramework.ObjectFunctionFlagValueResolver";
+const PROPERTY_RESOLVER: &str = "GearboxFramework.ObjectPropertyFlagValueResolver";
+const MULTIPLE_RESOLVER: &str = "GearboxFramework.MultipleFlagValueResolver";
+const FROM_CONTEXT_RESOLVER: &str = "WillowGame.FromContextFlagValueResolver";
+const TRANSFORMED_RESOLVER: &str = "WillowGame.TransformedFlagValueResolver";
+const OBJECT_FLAG_STRUCT: &str = "Core.Object.Flag";
+const MAX_FLAG_DELEGATION_DEPTH: usize = 32;
 /// The context resolver whose script asks its source for [`AI_INTERFACE`] before anything else (read with
 /// `research/script_disasm.py`; lane PREFLIGHT-ORDER-LINK9-CAST).
 pub const AI_COMPONENT_RESOLVER: &str = "GearboxFramework.AIComponentAttributeContextResolver";
@@ -294,6 +285,56 @@ fn now(vm: &Vm) -> Result<f32, VmError> {
 struct Conditional {
     kind: u8,
     definition: Option<ObjRef>,
+    time_seconds: Option<Value>,
+}
+
+/// Which test to run on a flag (`Rule.EFlagEvalType`, `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.1).
+#[derive(Clone, Copy, Debug)]
+enum FlagTest {
+    IsTrue,
+    IsFalse,
+    HeldTrue(f32),
+    HeldFalse(f32),
+}
+
+impl FlagTest {
+    fn is_timed(self) -> bool {
+        matches!(self, FlagTest::HeldTrue(_) | FlagTest::HeldFalse(_))
+    }
+}
+
+/// The three cooked `IFlagProvider` store classes (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreKind {
+    Mind,
+    WillowPlayerController,
+    RuleEngine,
+    GearboxRuleEngine,
+}
+
+impl StoreKind {
+    fn auto_create(self) -> bool {
+        matches!(self, StoreKind::Mind | StoreKind::WillowPlayerController)
+    }
+}
+
+/// Evaluates `FlagEvalConditional.TimeSeconds` (`AttributeInitializationData` in cooked `GearboxFramework.upk`, or
+/// scalar `Float` in minimal synthetic fixtures) against `context` (`ContextSource`).
+fn eval_time_seconds(vm: &mut Vm, val: Option<&Value>, context: Option<ObjRef>) -> Result<f32, VmError> {
+    match val {
+        Some(Value::Struct(_)) => {
+            let v = val.expect("checked Some");
+            let data = ow_attr::eval::init_data(&vm.space, v).map_err(VmError::from)?;
+            let attrs = vm.attrs.clone();
+            attrs.evaluate_init(&data, context, None, &mut EvalCx::new(vm)).map_err(VmError::from)
+        }
+        Some(Value::Float(f)) => Ok(*f),
+        None => Err(script("FlagEvalConditional declares no TimeSeconds".to_string())),
+        Some(other) => Err(script(format!(
+            "TimeSeconds holds {}, not an AttributeInitializationData struct or float",
+            other.kind_name()
+        ))),
+    }
 }
 
 /// The receiver's chain and operator: the note's eager checks (section 6), the receiver loaded when it is a handle.
@@ -316,9 +357,11 @@ fn chain_of(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<
     let items = chain.elements().ok_or_else(|| script("FlagChain is not an array".to_string()))?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
+        let time_seconds = struct_field(vm, item, "TimeSeconds").ok().cloned();
         out.push(Conditional {
             kind: byte_of(struct_field(vm, item, "FlagEvalType")?, "FlagEvalType")?,
             definition: object_of(struct_field(vm, item, "FlagDefinition")?, "FlagDefinition")?,
+            time_seconds,
         });
     }
     let operator = byte_of(&field(vm, me, "FlagChainOperator")?, "FlagChainOperator")?;
@@ -337,7 +380,7 @@ fn rule_engine(vm: &Vm, context: Option<ObjRef>) -> Result<Option<ObjRef>, VmErr
         }
         loaded(vm, o, "rule engine owner")?;
         if !is_a(vm, o, MIND)? {
-            // The port's own choice: only a mind's `MyRuleEngine` is read.
+            // 9-UPK census (NATIVE_MAYA_ACTION_SKILL_TAIL.md §1.2): GearboxMind is the only cooked IRuleEngineOwner.
             return Err(not_read(format!("the rule engine of a {} (only GearboxMind's is read)", path_of(vm, o))));
         }
         Ok(Some(object_field(vm, o, "MyRuleEngine")?))
@@ -376,9 +419,8 @@ fn rule_engine(vm: &Vm, context: Option<ObjRef>) -> Result<Option<ObjRef>, VmErr
 }
 
 /// `FlagExpressionEvaluator.Evaluate(context)` on `me` (module documentation); the caller marks a `NotYet` after a
-/// write ([`WriteCounters::mark`]). Only the
-/// receiver and the chain's shape are checked up front; each conditional is checked when it is reached (note section
-/// 6, "Per conditional").
+/// write ([`WriteCounters::mark`]). Only the receiver and the chain's shape are checked up front; each conditional is
+/// checked when it is reached (note section 6, "Per conditional").
 pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<bool, VmError> {
     let (_, chain, operator) = chain_of(vm, me, context)?;
     let mut engine: Option<Option<ObjRef>> = None;
@@ -389,37 +431,50 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
             // Step 1: a None definition answers false, before the type check.
             None => false,
             Some(definition) => {
-                // Step 2: the type.
-                if c.kind == 2 || c.kind == 3 {
-                    return Err(not_read(
-                        "the timed flag tests (HasBeenTrueForXSeconds, HasBeenFalseForXSeconds)".to_string(),
-                    ));
-                }
-                if c.kind > 3 {
-                    return Err(script(format!("FlagEvalType {} is not a flag test", c.kind)));
-                }
+                // Step 2: the test type (and TimeSeconds threshold evaluation for timed tests 2/3, §1.1 step 1).
+                let test = match c.kind {
+                    0 => FlagTest::IsTrue,
+                    1 => FlagTest::IsFalse,
+                    2 => FlagTest::HeldTrue(eval_time_seconds(vm, c.time_seconds.as_ref(), context)?),
+                    3 => FlagTest::HeldFalse(eval_time_seconds(vm, c.time_seconds.as_ref(), context)?),
+                    other => return Err(script(format!("FlagEvalType {other} is not a flag test"))),
+                };
                 // Step 3: the context's rule engine, by reads only, before the definition is loaded (the note's
                 // order), so a refusal there is not marked because of the definition's load.
                 if engine.is_none() {
                     engine = Some(rule_engine(vm, context)?);
                 }
-                // Finding 3: a loaded definition that takes the store path reports that before the provider guard.
-                if !vm.defs.is_unloaded(&vm.space, definition) && takes_store_path(vm, definition, engine.flatten())? {
-                    return Err(not_read("a rule engine's own flag store".to_string()));
+                // Check whether a loaded definition takes the RuleEngine store path and misses cleanly (zero writes,
+                // no IFlagProvider needed).
+                let on_store_path = !vm.defs.is_unloaded(&vm.space, definition)
+                    && takes_store_path(vm, definition, engine.flatten())?;
+                if on_store_path {
+                    let re = engine.flatten().expect("takes_store_path requires engine");
+                    if !store_has_definition_ro(vm, re, definition)? {
+                        false
+                    } else {
+                        if context.is_some() && may_need_store(vm, definition)? {
+                            interface(vm, FLAG_PROVIDER)?;
+                        }
+                        store_path_answer(vm, re, definition, test)?
+                    }
+                } else {
+                    if context.is_some() && may_need_store(vm, definition)? {
+                        interface(vm, FLAG_PROVIDER)?;
+                    }
+                    if let Some(c_obj) = context
+                        && may_ask_ai_first(vm, definition)?
+                    {
+                        ai_question(vm, c_obj)?;
+                    }
+                    load(vm, definition)?;
+                    if takes_store_path(vm, definition, engine.flatten())? {
+                        let re = engine.flatten().expect("takes_store_path requires engine");
+                        store_path_answer(vm, re, definition, test)?
+                    } else {
+                        definition_answer(vm, definition, context, test, 0)?
+                    }
                 }
-                if context.is_some() && may_need_store(vm, definition)? {
-                    interface(vm, FLAG_PROVIDER)?;
-                }
-                if let Some(c) = context
-                    && may_ask_ai_first(vm, definition)?
-                {
-                    ai_question(vm, c)?;
-                }
-                load(vm, definition)?;
-                if takes_store_path(vm, definition, engine.flatten())? {
-                    return Err(not_read("a rule engine's own flag store".to_string()));
-                }
-                definition_answer(vm, definition, context, c.kind == 0)?
             }
         };
         result = if i == 0 {
@@ -438,30 +493,39 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
     Ok(result)
 }
 
+/// Checks read-only whether a resident `RuleEngine` store already contains `definition`. Returns `Ok(true)` if the
+/// store is unloaded or has out-of-step arrays so the main path handles its error cleanly.
+fn store_has_definition_ro(vm: &Vm, store: ObjRef, definition: ObjRef) -> Result<bool, VmError> {
+    if vm.defs.is_unloaded(&vm.space, store) {
+        return Ok(true);
+    }
+    let Ok(definitions) = field(vm, store, "DynamicFlagDefinitions") else {
+        return Ok(true);
+    };
+    let Ok(flags) = field(vm, store, "DynamicFlags") else {
+        return Ok(true);
+    };
+    let (Some(defs), Some(entries)) = (definitions.elements(), flags.elements()) else {
+        return Ok(true);
+    };
+    if defs.len() != entries.len() {
+        return Ok(true);
+    }
+    Ok(defs.iter().any(|v| matches!(v, Value::Object(Some(o)) if *o == definition)))
+}
+
+/// Evaluates `definition` on `re`'s own flag store (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.3): `RuleEngine` /
+/// `GearboxRuleEngine` never auto-creates missing entries (`None` -> `false`, zero writes).
+fn store_path_answer(vm: &mut Vm, re: ObjRef, definition: ObjRef, test: FlagTest) -> Result<bool, VmError> {
+    let kind = check_store(vm, re)?;
+    let Some(index) = lookup_in_store(vm, re, kind, definition, true)? else {
+        return Ok(false);
+    };
+    eval_flag_test_in_store(vm, re, index, test)
+}
+
 /// The `IFlagProvider` guard ahead of the chain's first side effect (lane FIX-FLAG-PROVIDER-ORDER, finding 1, and
-/// review r1 of #630). A conditional's context resolvers and loads are writes, so a missing-interface refusal met after
-/// them would come after writes. This reads the chain in order, as the loop will reach it, by reads only:
-/// - while every answer so far is **proven** without running anything, the loop's early exits are followed, so a
-///   conditional the chain cannot reach asks for nothing. Proven answers: a None definition (false), and `IsTrue` on a
-///   loaded definition off the store path with no `ValueResolver`, no `EvaluationExpression` and no context resolver
-///   (false, with nothing run: review r1 of #630, item 1);
-/// - the first conditional whose answer is not proven decides, and the scan ends there. A refusal of its own with no
-///   side effect (a timed test, a type past the tests, a loaded definition on the store path, `IsFalse` with neither
-///   field and no context resolver) is left to the loop. Otherwise it is certainly reached and it writes before it
-///   answers (a load, a store lookup, a nested evaluation or a context resolver), so `IFlagProvider` is required now:
-///   - when it may still need a store itself ([`may_need_store`]);
-///   - when it runs a context resolver, one bound by the attribute system or not loaded yet (a resident unbound one
-///     is the loop's own refusal, with nothing run: review r2 of #630, item 1), (review r1 of #630, item 2): a
-///     resolver may set any definition's
-///     `ValueResolver` or `EvaluationExpression`, its own or a later one's, so which stores the rest of the chain asks
-///     for is not known before that write. With `IFlagProvider` not loaded this is `NotYet { NotRead }` before the
-///     first write ([`MUTABLE_PATH`]), not a guarantee made at set-up.
-///
-///   Every later conditional is reached, if at all, only after those writes, and by then `IFlagProvider` is known to
-///   be loaded, so its per-conditional check cannot refuse on the interface.
-///
-/// The rule engine `R` this needs is worked out here (reads only) and kept for the loop. A field this cannot read
-/// leniently is left to the loop, which reports it when the conditional is reached.
+/// review r1 of #630). Reads the chain in order, as the loop will reach it, by reads only.
 fn provider_first(
     vm: &Vm,
     chain: &[Conditional],
@@ -477,7 +541,7 @@ fn provider_first(
         let answer = match c.definition {
             None => false,
             Some(definition) => {
-                if c.kind > 1 {
+                if c.kind > 3 {
                     return Ok(());
                 }
                 if engine.is_none() {
@@ -485,33 +549,52 @@ fn provider_first(
                 }
                 let resident = !vm.defs.is_unloaded(&vm.space, definition);
                 if resident && takes_store_path(vm, definition, engine.flatten()).unwrap_or(false) {
-                    return Ok(());
-                }
-                if may_need_store(vm, definition)? {
-                    interface(vm, FLAG_PROVIDER)?;
-                    return Ok(());
-                }
-                // Loaded, with neither field: its context resolvers decide whether anything runs first.
-                let Ok(first) = first_resolver(vm, definition) else {
-                    return Ok(());
-                };
-                if let Some(resolver) = first {
-                    // A resident resolver whose class the attribute system does not bind is the loop's own refusal,
-                    // met with nothing run or written (review r2 of #630, item 1).
-                    let resident = !vm.defs.is_unloaded(&vm.space, resolver) && !vm.defs.is_failed(&vm.space, resolver);
-                    if resident && vm.attrs.context_resolver(&vm.space, resolver).is_err() {
+                    let re = engine.flatten().expect("takes_store_path requires engine");
+                    if !store_has_definition_ro(vm, re, definition).unwrap_or(true) {
+                        // RuleEngine store miss: returns false with zero writes, no IFlagProvider needed.
+                        false
+                    } else {
+                        if may_need_store(vm, definition)? {
+                            interface(vm, FLAG_PROVIDER)?;
+                        }
                         return Ok(());
                     }
-                    if vm.space.classes.by_path(FLAG_PROVIDER).is_none() {
-                        return Err(not_read(MUTABLE_PATH.to_string()));
+                } else {
+                    if (c.kind == 2 || c.kind == 3)
+                        && resident
+                        && object_field(vm, definition, "ValueResolver").ok().flatten().is_none()
+                    {
+                        // Timed test on definition path with ValueResolver == None: returns false (§1.1 item 4).
+                        // If TimeSeconds is an AttributeInitializationData struct, leave evaluation to the loop.
+                        if matches!(c.time_seconds, Some(Value::Struct(_))) {
+                            return Ok(());
+                        }
+                        false
+                    } else if may_need_store(vm, definition)? {
+                        interface(vm, FLAG_PROVIDER)?;
+                        return Ok(());
+                    } else {
+                        // Loaded, with neither field: its context resolvers decide whether anything runs first.
+                        let Ok(first) = first_resolver(vm, definition) else {
+                            return Ok(());
+                        };
+                        if let Some(resolver) = first {
+                            let resident = !vm.defs.is_unloaded(&vm.space, resolver) && !vm.defs.is_failed(&vm.space, resolver);
+                            if resident && vm.attrs.context_resolver(&vm.space, resolver).is_err() {
+                                return Ok(());
+                            }
+                            if vm.space.classes.by_path(FLAG_PROVIDER).is_none() {
+                                return Err(not_read(MUTABLE_PATH.to_string()));
+                            }
+                            return Ok(());
+                        }
+                        if c.kind == 1 {
+                            // IsFalse with neither field: the loop's own VmError::Script, with nothing run.
+                            return Ok(());
+                        }
+                        false
                     }
-                    return Ok(());
                 }
-                if c.kind == 1 {
-                    // IsFalse with neither field: the loop's own refusal, with nothing run.
-                    return Ok(());
-                }
-                false
             }
         };
         result = if i == 0 {
@@ -572,9 +655,7 @@ fn may_need_store(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
 /// Whether a reached definition asks its context for [`AI_INTERFACE`] before anything changes that context (lane
 /// PREFLIGHT-ORDER-LINK9-CAST), by reads only: a resident definition whose chain's first set entry
 /// ([`first_resolver`], None entries skipped) is an [`AI_COMPONENT_RESOLVER`] (its script asks its source, the
-/// context, first). A definition not loaded yet, a later entry (it asks a context the earlier resolvers have changed),
-/// a chain that does not read, and a nested evaluator are left to the dispatch, so a refusal there stays marked
-/// (review r1 of #648, items 1 and 3).
+/// context, first).
 fn may_ask_ai_first(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
     if vm.defs.is_unloaded(&vm.space, definition) {
         return Ok(false);
@@ -585,13 +666,7 @@ fn may_ask_ai_first(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
     }
 }
 
-/// The preflight of the AI component resolver's first question (lane PREFLIGHT-ORDER-LINK9-CAST): the context's
-/// `QueryInterface(IAIInterface)` through the read-only dispatch ([`Vm::query_interface_read_only`]), before the next
-/// load, so a question with no bound answer refuses before the evaluator's first write rather than after it. Only a
-/// rule's own `NotYet` is returned, text and kind kept: one whose record is not the read-only dispatch's own
-/// ([`ow_vm::api::DISPATCH_RECORD`]; the rules keep their records, review r2 of #648). The dispatch's own refusals (an entry not resolved yet, an unloaded stand-in,
-/// no code layer, a rule with no read-only form) are where the ordinary path may load and answer, so they are left to
-/// it (review r1 of #648, item 2), as are an answer, any other error, and an interface class that is not loaded.
+/// The preflight of the AI component resolver's first question (lane PREFLIGHT-ORDER-LINK9-CAST).
 fn ai_question(vm: &Vm, context: ObjRef) -> Result<(), VmError> {
     let Some(iface) = vm.space.classes.by_path(AI_INTERFACE) else {
         return Ok(());
@@ -612,25 +687,79 @@ fn takes_store_path(vm: &Vm, definition: ObjRef, engine: Option<ObjRef>) -> Resu
     Ok(!has_context || object_field(vm, definition, "ValueResolver")?.is_none())
 }
 
-/// A flag definition's answer on the definition path (note section 4.0): `IsTrue` when `is_true`, else `IsFalse`.
+/// Returns whether `r` is one of the six concrete cooked `FlagValueResolver` subclasses (`§1.4`).
+fn is_known_value_resolver(vm: &Vm, r: ObjRef) -> Result<bool, VmError> {
+    for path in [
+        RULE_ENGINE_RESOLVER,
+        FUNCTION_RESOLVER,
+        PROPERTY_RESOLVER,
+        MULTIPLE_RESOLVER,
+        FROM_CONTEXT_RESOLVER,
+        TRANSFORMED_RESOLVER,
+    ] {
+        if is_a(vm, r, path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `FlagDefinition.SetValue(context, value)` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.5 item 1):
+/// - If `ValueResolver == None`: returns `false` without touching `ContextResolverChain` or any store.
+/// - Otherwise re-runs `ContextResolverChain` from `context` and dispatches to `ValueResolver.SetValue`.
+fn definition_set_value(
+    vm: &mut Vm,
+    definition: ObjRef,
+    context: ObjRef,
+    answer: bool,
+    depth: usize,
+) -> Result<bool, VmError> {
+    if depth > MAX_FLAG_DELEGATION_DEPTH {
+        return Err(script("FlagDefinition delegation depth exceeded (possible cycle)".to_string()));
+    }
+    let Some(resolver) = object_field(vm, definition, "ValueResolver")? else {
+        return Ok(false);
+    };
+    load(vm, resolver)?;
+    if !is_known_value_resolver(vm, resolver)? {
+        return Err(NotYet::not_read(
+            format!("FlagDefinition: the value resolver class {} is not read", path_of(vm, resolver)),
+            RECORD_TAIL,
+        )
+        .into());
+    }
+    let re_resolved = resolve(vm, definition, context)?;
+    resolver_set_value(vm, resolver, definition, re_resolved, answer, depth + 1)
+}
+
+/// A flag definition's answer on the definition path (`NATIVE_FLAG_EXPRESSION_EVALUATE.md` §4.0 &
+/// `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §§1.1, 1.4, 1.5).
 fn definition_answer(
     vm: &mut Vm,
     definition: ObjRef,
     context: Option<ObjRef>,
-    is_true: bool,
+    test: FlagTest,
+    depth: usize,
 ) -> Result<bool, VmError> {
+    if depth > MAX_FLAG_DELEGATION_DEPTH {
+        return Err(script("FlagDefinition delegation depth exceeded (possible cycle)".to_string()));
+    }
     // Step 1: a None context answers false, and nothing else runs.
     let Some(context) = context else {
         return Ok(false);
     };
+    // Timed tests (§1.1 item 4): None ValueResolver returns false immediately with zero writes.
+    if test.is_timed() && object_field(vm, definition, "ValueResolver")?.is_none() {
+        return Ok(false);
+    }
     let resolved = resolve(vm, definition, context)?;
     let resolver = object_field(vm, definition, "ValueResolver")?;
     if let Some(r) = resolver {
         load(vm, r)?;
-        if !is_a(vm, r, RULE_ENGINE_RESOLVER)? && !is_a(vm, r, FUNCTION_RESOLVER)? {
+        if !is_known_value_resolver(vm, r)? {
             return Err(NotYet::not_read(
                 format!("FlagDefinition: the value resolver class {} is not read", path_of(vm, r)),
-                RECORD,
+                RECORD_TAIL,
             )
             .into());
         }
@@ -639,37 +768,212 @@ fn definition_answer(
         load(vm, expression)?;
         let answer = call_evaluate(vm, expression, Some(resolved))?;
         if resolver.is_some() {
-            return Err(NotYet::not_read("FlagDefinition: handing a computed answer to its value resolver", RECORD).into());
+            let _ = definition_set_value(vm, definition, resolved, answer, depth + 1)?;
         }
-        return Ok(answer == is_true);
+        return match test {
+            FlagTest::IsTrue => Ok(answer),
+            FlagTest::IsFalse => Ok(!answer),
+            FlagTest::HeldTrue(_) | FlagTest::HeldFalse(_) => {
+                let r = resolver.expect("timed test checked resolver.is_some()");
+                resolver_test(vm, r, definition, resolved, test, depth + 1, false)
+            }
+        };
     }
     let Some(resolver) = resolver else {
-        // Neither: IsTrue is false; IsFalse is not defined (section 4.0, step 4).
-        if is_true {
-            return Ok(false);
-        }
-        return Err(NotYet::not_read(
-            "FlagDefinition: IsFalse with neither an EvaluationExpression nor a ValueResolver",
-            RECORD,
-        )
-        .into());
+        // Neither EvaluationExpression nor ValueResolver (§1.5 item 2):
+        // IsTrue is false; IsFalse dereferences null ValueResolver in the executable -> VmError::Script in Off.
+        return match test {
+            FlagTest::IsTrue => Ok(false),
+            FlagTest::IsFalse => Err(script(
+                "FlagDefinition: IsFalse with neither an EvaluationExpression nor a ValueResolver".to_string(),
+            )),
+            FlagTest::HeldTrue(_) | FlagTest::HeldFalse(_) => Ok(false),
+        };
     };
-    let value = if is_a(vm, resolver, RULE_ENGINE_RESOLVER)? {
-        let Some(store) = rule_engine_store(vm, resolved)? else {
+    resolver_test(vm, resolver, definition, resolved, test, depth + 1, true)
+}
+
+/// Dispatches `IsTrue` / `IsFalse` / `HasBeenTrueForXSeconds` / `HasBeenFalseForXSeconds` across all six
+/// `FlagValueResolver` subclasses (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.4).
+fn resolver_test(
+    vm: &mut Vm,
+    resolver: ObjRef,
+    definition: ObjRef,
+    resolved: ObjRef,
+    test: FlagTest,
+    depth: usize,
+    allow_refresh: bool,
+) -> Result<bool, VmError> {
+    if is_a(vm, resolver, RULE_ENGINE_RESOLVER)? {
+        let Some((store, kind)) = rule_engine_store(vm, resolved)? else {
             return Ok(false);
         };
-        let entry = lookup(vm, store, definition)?;
-        read_flag(vm, store, entry)?
-    } else {
+        let Some(entry) = lookup_in_store(vm, store, kind, definition, allow_refresh)? else {
+            return Ok(false);
+        };
+        return eval_flag_test_in_store(vm, store, entry, test);
+    }
+    if is_a(vm, resolver, FUNCTION_RESOLVER)? {
         let Some(store) = vm.query_interface(resolved, interface(vm, FLAG_PROVIDER)?)? else {
             return Ok(false);
         };
-        check_store(vm, store)?;
-        let entry = lookup(vm, store, definition)?;
+        let kind = check_store(vm, store)?;
+        let Some(entry) = lookup_in_store(vm, store, kind, definition, allow_refresh)? else {
+            return Ok(false);
+        };
         function_update(vm, store, entry, resolver, resolved)?;
-        read_flag(vm, store, entry)?
+        return eval_flag_test_in_store(vm, store, entry, test);
+    }
+    if is_a(vm, resolver, PROPERTY_RESOLVER)? {
+        let Some(prop_id) = resolve_flag_property(vm, resolver, resolved)? else {
+            return Ok(false);
+        };
+        // Copy-on-read (§1.4 item 3): timed-flag expiry on the copy must NOT write back to the object's property.
+        let mut copy = vm.space.read(resolved, PropAddr::scalar(prop_id))?.clone();
+        let (answer, _) = eval_flag_test_on_value(vm, &mut copy, test)?;
+        return Ok(answer);
+    }
+    if is_a(vm, resolver, MULTIPLE_RESOLVER)? {
+        // 9-UPK census (§1.4 item 4): zero stock classes implement IFlagProviderGroup.
+        if let Some(grp_iface) = vm.space.classes.by_path(FLAG_PROVIDER_GROUP)
+            && vm.query_interface(resolved, grp_iface)?.is_some()
+        {
+            return Err(NotYet::not_read(
+                format!(
+                    "MultipleFlagValueResolver: IFlagProviderGroup member iterator on {} is not read",
+                    path_of(vm, resolved)
+                ),
+                RECORD_TAIL,
+            )
+            .into());
+        }
+        return Ok(false);
+    }
+    if is_a(vm, resolver, FROM_CONTEXT_RESOLVER)? {
+        let Some(sub_def) = object_field(vm, resolver, "MyFlagDef")? else {
+            return Ok(false);
+        };
+        load(vm, sub_def)?;
+        return definition_answer(vm, sub_def, Some(resolved), test, depth + 1);
+    }
+    if is_a(vm, resolver, TRANSFORMED_RESOLVER)? {
+        let wanted = byte_of(&field(vm, resolver, "Transform")?, "TransformedFlagValueResolver.Transform")?;
+        let matched = if is_a(vm, resolved, WILLOW_AI_PAWN)? {
+            load(vm, resolved)?;
+            byte_of(&field(vm, resolved, "TransformType")?, "WillowAIPawn.TransformType")? == wanted
+        } else {
+            false
+        };
+        return Ok(match test {
+            FlagTest::IsTrue | FlagTest::HeldTrue(_) => matched,
+            FlagTest::IsFalse | FlagTest::HeldFalse(_) => !matched,
+        });
+    }
+    Err(NotYet::not_read(
+        format!("FlagDefinition: the value resolver class {} is not read", path_of(vm, resolver)),
+        RECORD_TAIL,
+    )
+    .into())
+}
+
+/// Dispatches `ValueResolver.SetValue(FlagDef, Context, Value)` across all six `FlagValueResolver` subclasses
+/// (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.4).
+fn resolver_set_value(
+    vm: &mut Vm,
+    resolver: ObjRef,
+    definition: ObjRef,
+    resolved: ObjRef,
+    answer: bool,
+    depth: usize,
+) -> Result<bool, VmError> {
+    if is_a(vm, resolver, RULE_ENGINE_RESOLVER)? {
+        let Some((store, kind)) = rule_engine_store(vm, resolved)? else {
+            return Ok(false);
+        };
+        let Some(entry) = lookup_in_store(vm, store, kind, definition, false)? else {
+            return Ok(false);
+        };
+        set_flag(vm, store, entry, answer, false)?;
+        return Ok(true);
+    }
+    if is_a(vm, resolver, FUNCTION_RESOLVER)? {
+        let Some(store) = vm.query_interface(resolved, interface(vm, FLAG_PROVIDER)?)? else {
+            return Ok(false);
+        };
+        let kind = check_store(vm, store)?;
+        let Some(entry) = lookup_in_store(vm, store, kind, definition, false)? else {
+            return Ok(false);
+        };
+        // SetValue updates the flag entry directly (refresh = false) without calling FunctionCall (§1.4 item 2).
+        set_flag(vm, store, entry, answer, false)?;
+        return Ok(true);
+    }
+    if is_a(vm, resolver, PROPERTY_RESOLVER)? {
+        let Some(prop_id) = resolve_flag_property(vm, resolver, resolved)? else {
+            return Ok(false);
+        };
+        let time = now(vm)?;
+        let mut flag_val = vm.space.read(resolved, PropAddr::scalar(prop_id))?.clone();
+        apply_set_flag_value(vm, &mut flag_val, answer, false, time)?;
+        vm.space.write(resolved, PropAddr::scalar(prop_id), flag_val)?;
+        return Ok(true);
+    }
+    if is_a(vm, resolver, MULTIPLE_RESOLVER)? || is_a(vm, resolver, TRANSFORMED_RESOLVER)? {
+        return Ok(false);
+    }
+    if is_a(vm, resolver, FROM_CONTEXT_RESOLVER)? {
+        let Some(sub_def) = object_field(vm, resolver, "MyFlagDef")? else {
+            return Ok(false);
+        };
+        load(vm, sub_def)?;
+        return definition_set_value(vm, sub_def, resolved, answer, depth + 1);
+    }
+    Err(NotYet::not_read(
+        format!("FlagDefinition: the value resolver class {} is not read", path_of(vm, resolver)),
+        RECORD_TAIL,
+    )
+    .into())
+}
+
+/// Resolves `ObjectPropertyFlagValueResolver.PropertyName` on `resolved`: returns `Some(PropId)` iff the class
+/// declares a scalar `StructProperty` of struct `Core.Object.Flag`, else `None` (`§1.4 item 3`).
+fn resolve_flag_property(
+    vm: &mut Vm,
+    resolver: ObjRef,
+    resolved: ObjRef,
+) -> Result<Option<ow_object::ids::PropId>, VmError> {
+    let prop_name = match field(vm, resolver, "PropertyName")? {
+        Value::Name(n) => vm.space.names.text(n).into_owned(),
+        other => {
+            return Err(script(format!(
+                "ObjectPropertyFlagValueResolver.PropertyName holds {}, not a name",
+                other.kind_name()
+            )));
+        }
     };
-    Ok(value == is_true)
+    if prop_name.is_empty() || prop_name.eq_ignore_ascii_case("None") {
+        return Ok(None);
+    }
+    load(vm, resolved)?;
+    let class = vm.space.heap.get(resolved)?.class;
+    let Some(prop_id) = vm.space.prop(class, &prop_name) else {
+        return Ok(None);
+    };
+    let Some(decl) = vm.space.classes.decl(prop_id) else {
+        return Ok(None);
+    };
+    if decl.array_dim != 1 {
+        return Ok(None);
+    }
+    let PropKind::Struct(sid) = decl.kind else {
+        return Ok(None);
+    };
+    let is_flag = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .is_some_and(|l| l.path().as_str().eq_ignore_ascii_case(OBJECT_FLAG_STRUCT));
+    Ok(is_flag.then_some(prop_id))
 }
 
 /// The interface class at `path`, which must be loaded: the class tables only answer for a loaded class, and loading
@@ -681,10 +985,7 @@ fn interface(vm: &Vm, path: &str) -> Result<ClassId, VmError> {
         .ok_or_else(|| not_read(format!("the interface class {path} is not loaded (a load is a write)")))
 }
 
-/// The context through the definition's `ContextResolverChain` (note section 4.0, step 2): a None entry is skipped; a
-/// resolver that answers None ends the chain and the context so far stays; an empty chain leaves the context as it
-/// is. Each resolver handle, and each answer, is loaded when reached (note section 6); a resolver class the attribute
-/// system does not bind is that system's own refusal.
+/// The context through the definition's `ContextResolverChain` (note section 4.0, step 2).
 fn resolve(vm: &mut Vm, definition: ObjRef, context: ObjRef) -> Result<ObjRef, VmError> {
     let chain = field(vm, definition, "ContextResolverChain")?;
     let entries = chain.elements().ok_or_else(|| script("ContextResolverChain is not an array".to_string()))?.to_vec();
@@ -707,43 +1008,55 @@ fn resolve(vm: &mut Vm, definition: ObjRef, context: ObjRef) -> Result<ObjRef, V
     Ok(current)
 }
 
-/// The store `RuleEngineFlagValueResolver` reads for `context`: the context when it answers `IFlagProvider` (by its
-/// class); a `RuleEngine` context, or a pawn's controller's rule engine, is a rule engine's own store (not read).
-fn rule_engine_store(vm: &mut Vm, context: ObjRef) -> Result<Option<ObjRef>, VmError> {
+/// The store `RuleEngineFlagValueResolver` reads for `context` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.4 item 1):
+/// `RuleEngine` or any `IFlagProvider` directly; else an `Engine.Pawn` with a non-None `Controller` whose rule engine
+/// is non-None; else `None`.
+fn rule_engine_store(vm: &mut Vm, context: ObjRef) -> Result<Option<(ObjRef, StoreKind)>, VmError> {
     if is_a(vm, context, RULE_ENGINE)? {
-        return Err(not_read("a rule engine's own flag store".to_string()));
+        let kind = check_store(vm, context)?;
+        return Ok(Some((context, kind)));
     }
     if implements(vm, context, FLAG_PROVIDER)? {
-        check_store(vm, context)?;
-        return Ok(Some(context));
+        let kind = check_store(vm, context)?;
+        return Ok(Some((context, kind)));
     }
     if is_a(vm, context, "Engine.Pawn")? {
         load(vm, context)?;
         if let Some(controller) = object_field(vm, context, "Controller")?
-            && rule_engine(vm, Some(controller))?.is_some()
+            && let Some(re) = rule_engine(vm, Some(controller))?
         {
-            return Err(not_read("a rule engine's own flag store".to_string()));
+            let kind = check_store(vm, re)?;
+            return Ok(Some((re, kind)));
         }
     }
     Ok(None)
 }
 
-/// Only a `GearboxMind`'s flag store is read (note section 4.1). The store is loaded when reached (an
-/// `IFlagProvider` answer, or the resolved context).
-fn check_store(vm: &mut Vm, store: ObjRef) -> Result<(), VmError> {
+/// Validates and classifies one of the three cooked `IFlagProvider` stores (`GearboxMind`, `WillowPlayerController`,
+/// `RuleEngine`/`GearboxRuleEngine`; `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.3).
+fn check_store(vm: &mut Vm, store: ObjRef) -> Result<StoreKind, VmError> {
     load(vm, store)?;
-    if !is_a(vm, store, MIND)? {
-        return Err(NotYet::not_read(
-            format!("FlagDefinition: the flag store of a {} is not read", path_of(vm, store)),
-            RECORD,
-        )
-        .into());
+    if is_a(vm, store, MIND)? {
+        return Ok(StoreKind::Mind);
     }
-    Ok(())
+    if is_a(vm, store, WILLOW_PC)? {
+        return Ok(StoreKind::WillowPlayerController);
+    }
+    if is_a(vm, store, GEARBOX_RULE_ENGINE)? {
+        return Ok(StoreKind::GearboxRuleEngine);
+    }
+    if is_a(vm, store, RULE_ENGINE)? {
+        return Ok(StoreKind::RuleEngine);
+    }
+    Err(NotYet::not_read(
+        format!("FlagDefinition: the flag store of a {} is not read", path_of(vm, store)),
+        RECORD_TAIL,
+    )
+    .into())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The mind's flag store (note sections 4.1 and 4.2)
+// Flag stores (GearboxMind, WillowPlayerController, RuleEngine / GearboxRuleEngine)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// The `DynamicFlags` element struct of `store`'s class.
@@ -766,8 +1079,18 @@ fn write_field(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmErr
     Ok(())
 }
 
-/// The index of `definition`'s entry in `store`, adding it (definition and zeroed entry) when absent: a write.
-fn lookup(vm: &mut Vm, store: ObjRef, definition: ObjRef) -> Result<usize, VmError> {
+/// Looks up `definition` in `store` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.3):
+/// - `RuleEngine` / `GearboxRuleEngine`: does NOT auto-create on miss (`Ok(None)`, zero writes).
+/// - `GearboxMind` / `WillowPlayerController`: auto-creates on miss.
+/// - When an entry is found and `allow_refresh` is true, refreshes `EvaluationExpression` once per `TimeSeconds` using
+///   `store` (Mind/WPC), `None` (base `RuleEngine`), or `MyGearboxMind` (`GearboxRuleEngine`).
+fn lookup_in_store(
+    vm: &mut Vm,
+    store: ObjRef,
+    kind: StoreKind,
+    definition: ObjRef,
+    allow_refresh: bool,
+) -> Result<Option<usize>, VmError> {
     let definitions = field(vm, store, "DynamicFlagDefinitions")?;
     let flags = field(vm, store, "DynamicFlags")?;
     let (Some(defs), Some(entries)) = (definitions.elements(), flags.elements()) else {
@@ -779,6 +1102,9 @@ fn lookup(vm: &mut Vm, store: ObjRef, definition: ObjRef) -> Result<usize, VmErr
     let index = match defs.iter().position(|v| matches!(v, Value::Object(Some(o)) if *o == definition)) {
         Some(i) => i,
         None => {
+            if !kind.auto_create() {
+                return Ok(None);
+            }
             let s = flags_struct(vm, store)?;
             let zero = vm.space.classes.struct_defaults(s).map_err(|e| script(e.to_string()))?;
             let mut defs = defs.to_vec();
@@ -791,7 +1117,32 @@ fn lookup(vm: &mut Vm, store: ObjRef, definition: ObjRef) -> Result<usize, VmErr
             i
         }
     };
-    Ok(index)
+    if allow_refresh && let Some(expr) = object_field(vm, definition, "EvaluationExpression")? {
+        let entry = entry_value(vm, store, index)?;
+        let last_eval = float_of(struct_field(vm, &entry, "LastEvaluatedExpressionTime")?, "LastEvaluatedExpressionTime")?;
+        let current_time = now(vm)?;
+        if last_eval != current_time {
+            let refresh_ctx = match kind {
+                StoreKind::Mind | StoreKind::WillowPlayerController => Some(store),
+                StoreKind::RuleEngine => None,
+                StoreKind::GearboxRuleEngine => {
+                    let mind = object_field(vm, store, "MyGearboxMind")?;
+                    if let Some(m) = mind {
+                        load(vm, m)?;
+                    }
+                    mind
+                }
+            };
+            load(vm, expr)?;
+            let ans = call_evaluate(vm, expr, refresh_ctx)?;
+            set_flag(vm, store, index, ans, false)?;
+            update_entry(vm, store, index, |vm, e| {
+                *struct_field_mut(vm, e, "LastEvaluatedExpressionTime")? = Value::Float(current_time);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(Some(index))
 }
 
 fn entry_value(vm: &Vm, store: ObjRef, index: usize) -> Result<Value, VmError> {
@@ -816,46 +1167,100 @@ fn flag_get(vm: &Vm, entry: &Value, name: &str) -> Result<Value, VmError> {
     Ok(struct_field(vm, struct_field(vm, entry, "DynamicFlag")?, name)?.clone())
 }
 
-fn flag_set(vm: &Vm, entry: &mut Value, name: &str, v: Value) -> Result<(), VmError> {
-    *struct_field_mut(vm, struct_field_mut(vm, entry, "DynamicFlag")?, name)? = v;
+/// Applies `Object.Flag.SetValue(value, refresh)` in place on a `Core.Object.Flag` struct value
+/// (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.1 item 2): transitions clear the opposite timestamp (`LoweredTime = 0.0` on
+/// raise, `RaisedTime = 0.0` on lower) and always clear `Duration = 0.0`.
+fn apply_set_flag_value(vm: &Vm, flag_val: &mut Value, value: bool, refresh: bool, time: f32) -> Result<(), VmError> {
+    let was = byte_of(struct_field(vm, flag_val, "Value")?, "Flag.Value")? != 0;
+    if value != was {
+        *struct_field_mut(vm, flag_val, "Value")? = Value::Byte(u8::from(value));
+        *struct_field_mut(vm, flag_val, "Raised")? = Value::Byte(u8::from(value));
+        *struct_field_mut(vm, flag_val, "Lowered")? = Value::Byte(u8::from(!value));
+        if value {
+            *struct_field_mut(vm, flag_val, "RaisedTime")? = Value::Float(time);
+            *struct_field_mut(vm, flag_val, "LoweredTime")? = Value::Float(0.0);
+        } else {
+            *struct_field_mut(vm, flag_val, "LoweredTime")? = Value::Float(time);
+            *struct_field_mut(vm, flag_val, "RaisedTime")? = Value::Float(0.0);
+        }
+    } else if refresh {
+        *struct_field_mut(vm, flag_val, if value { "RaisedTime" } else { "LoweredTime" })? = Value::Float(time);
+    }
+    *struct_field_mut(vm, flag_val, "Duration")? = Value::Float(0.0);
     Ok(())
 }
 
-/// Sets the flag (note section 4.2); `refresh` stamps the time again when the value does not change.
+/// Sets the flag in `store.DynamicFlags[index]`; `refresh` stamps the time again when the value does not change.
 fn set_flag(vm: &mut Vm, store: ObjRef, index: usize, value: bool, refresh: bool) -> Result<(), VmError> {
     let time = now(vm)?;
     update_entry(vm, store, index, |vm, e| {
-        let was = byte_of(&flag_get(vm, e, "Value")?, "Flag.Value")? != 0;
-        if value != was {
-            flag_set(vm, e, "Value", Value::Byte(u8::from(value)))?;
-            flag_set(vm, e, "Raised", Value::Byte(u8::from(value)))?;
-            flag_set(vm, e, "Lowered", Value::Byte(u8::from(!value)))?;
-            flag_set(vm, e, if value { "RaisedTime" } else { "LoweredTime" }, Value::Float(time))?;
-        } else if refresh {
-            flag_set(vm, e, if value { "RaisedTime" } else { "LoweredTime" }, Value::Float(time))?;
-        }
-        flag_set(vm, e, "Duration", Value::Float(0.0))
+        let flag_val = struct_field_mut(vm, e, "DynamicFlag")?;
+        apply_set_flag_value(vm, flag_val, value, refresh, time)
     })
 }
 
-/// Reads the flag, after a timed flag's expiry (a write).
-fn read_flag(vm: &mut Vm, store: ObjRef, index: usize) -> Result<bool, VmError> {
-    let entry = entry_value(vm, store, index)?;
-    let value = byte_of(&flag_get(vm, &entry, "Value")?, "Flag.Value")? != 0;
-    let duration = float_of(&flag_get(vm, &entry, "Duration")?, "Flag.Duration")?;
+/// Evaluates `test` on a `Core.Object.Flag` struct value after running timed-flag expiry (`§1.1 items 2-3`).
+/// Returns `(answer, expired)` where `expired` is true iff the struct value was mutated by expiry.
+fn eval_flag_test_on_value(vm: &Vm, flag_val: &mut Value, test: FlagTest) -> Result<(bool, bool), VmError> {
+    let mut value = byte_of(struct_field(vm, flag_val, "Value")?, "Flag.Value")? != 0;
+    let duration = float_of(struct_field(vm, flag_val, "Duration")?, "Flag.Duration")?;
+    let need_time = test.is_timed() || (value && duration > 0.0001);
+    let time = if need_time { Some(now(vm)?) } else { None };
+    let mut expired = false;
     if value && duration > 0.0001 {
-        let time = now(vm)?;
-        let raised = float_of(&flag_get(vm, &entry, "RaisedTime")?, "Flag.RaisedTime")?;
-        if time < raised || time - raised > duration {
-            set_flag(vm, store, index, false, false)?;
-            return Ok(false);
+        let t = time.expect("need_time set");
+        let raised = float_of(struct_field(vm, flag_val, "RaisedTime")?, "Flag.RaisedTime")?;
+        if t < raised || t - raised > duration {
+            apply_set_flag_value(vm, flag_val, false, false, t)?;
+            value = false;
+            expired = true;
         }
     }
-    Ok(value)
+    let answer = match test {
+        FlagTest::IsTrue => value,
+        FlagTest::IsFalse => !value,
+        FlagTest::HeldTrue(threshold) => {
+            let t = time.expect("need_time set");
+            let elapsed = if value {
+                let raised = float_of(struct_field(vm, flag_val, "RaisedTime")?, "Flag.RaisedTime")?;
+                if t > raised { t - raised } else { 0.0 }
+            } else {
+                0.0
+            };
+            threshold <= elapsed
+        }
+        FlagTest::HeldFalse(threshold) => {
+            let t = time.expect("need_time set");
+            let elapsed = if value {
+                0.0
+            } else {
+                let lowered = float_of(struct_field(vm, flag_val, "LoweredTime")?, "Flag.LoweredTime")?;
+                if t > lowered { t - lowered } else { 0.0 }
+            };
+            threshold <= elapsed
+        }
+    };
+    Ok((answer, expired))
 }
 
-/// `ObjectFunctionFlagValueResolver`: when the time since the flag last changed is at least `CheckRate`, the script
-/// function `FunctionCall` on the resolved context, with no arguments, sets the flag from its rounded result.
+/// Evaluates `test` on `store.DynamicFlags[index].DynamicFlag`, writing back on timed-flag expiry.
+fn eval_flag_test_in_store(vm: &mut Vm, store: ObjRef, index: usize, test: FlagTest) -> Result<bool, VmError> {
+    let entry = entry_value(vm, store, index)?;
+    let mut flag_val = struct_field(vm, &entry, "DynamicFlag")?.clone();
+    let (answer, expired) = eval_flag_test_on_value(vm, &mut flag_val, test)?;
+    if expired {
+        update_entry(vm, store, index, |vm, e| {
+            *struct_field_mut(vm, e, "DynamicFlag")? = flag_val;
+            Ok(())
+        })?;
+    }
+    Ok(answer)
+}
+
+/// `ObjectFunctionFlagValueResolver` (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.4 item 2):
+/// when `now - last_changed >= CheckRate`, parses the function name from `FunctionCall`, calls it with zero-filled
+/// arguments (returning `0.0` without error if missing/empty), converts only `Float`/`Int`/`Bool` returns (else `0.0`),
+/// rounds with round-to-nearest-even (`f32::round_ties_even()`), and updates the flag with `refresh = true`.
 fn function_update(
     vm: &mut Vm,
     store: ObjRef,
@@ -864,7 +1269,7 @@ fn function_update(
     context: ObjRef,
 ) -> Result<(), VmError> {
     let rate = float_of(&field(vm, resolver, "CheckRate")?, "CheckRate")?;
-    let name = match field(vm, resolver, "FunctionCall")? {
+    let raw_call = match field(vm, resolver, "FunctionCall")? {
         Value::Str(s) => s.to_string(),
         other => return Err(script(format!("FunctionCall holds {}, not a string", other.kind_name()))),
     };
@@ -874,37 +1279,52 @@ fn function_update(
     if now(vm)? - changed < rate {
         return Ok(());
     }
-    let Some(f) = crate::action_skill::method_of(vm, context, &name)? else {
-        return Err(not_read(format!("the function {name} on {} (its class declares no such function)", path_of(vm, context))));
-    };
-    let number = match vm.call(f, Some(context), Vec::new())?.ret {
-        Value::Bool(b) => i64::from(b),
-        Value::Byte(b) => i64::from(b),
-        Value::Int(i) => i64::from(i),
-        // The port's own choice: only an integral value is taken, since truncating and rounding disagree between 0.5
-        // and 1.
-        Value::Float(x) if x.fract() == 0.0 => x as i64,
-        Value::Float(_) => {
-            return Err(not_read(
-                "a fractional function-call flag result (the port takes only an integral one: truncating and rounding \
-                 disagree between 0.5 and 1)"
-                    .to_string(),
-            ));
+    let fn_name = raw_call
+        .trim()
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()
+        .unwrap_or("");
+    let numeric: f32 = if fn_name.is_empty() {
+        0.0
+    } else if let Some(f) = crate::action_skill::method_of(vm, context, fn_name)? {
+        let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+        let mut args = Vec::with_capacity(params.len());
+        for p in &params {
+            args.push(vm.space.classes.zero_value(&p.kind));
         }
-        other => return Err(not_read(format!("a function-call flag result of kind {}", other.kind_name()))),
+        match vm.call(f, Some(context), args)?.ret {
+            Value::Float(x) => x,
+            Value::Int(i) => i as f32,
+            Value::Bool(b) => if b { 1.0 } else { 0.0 },
+            // Only FloatProperty, IntProperty, and BoolProperty convert; all other types yield 0.0 (§1.4 item 2).
+            _ => 0.0,
+        }
+    } else {
+        // Non-throwing FindFunction miss yields 0.0 without error (§1.4 item 2).
+        0.0
     };
-    set_flag(vm, store, index, number != 0, true)
+    let rounded = numeric.round_ties_even();
+    set_flag(vm, store, index, rounded != 0.0 && !rounded.is_nan(), true)
 }
 
 /// An expression's `Evaluate(context)` through the VM; a nested flag evaluator goes through this rule directly. The
-/// counters see the writes of either.
+/// counters see the writes of either (`NATIVE_MAYA_ACTION_SKILL_TAIL.md` §1.5 item 3).
 fn call_evaluate(vm: &mut Vm, expression: ObjRef, context: Option<ObjRef>) -> Result<bool, VmError> {
     if is_a(vm, expression, EVALUATOR)? {
         return evaluate(vm, Some(expression), context);
     }
     load(vm, expression)?;
+    if !is_a(vm, expression, EXPRESSION_EVALUATOR)? {
+        return Err(script(format!(
+            "EvaluationExpression {} is not an Engine.ExpressionEvaluator",
+            path_of(vm, expression)
+        )));
+    }
     let Some(f) = crate::action_skill::method_of(vm, expression, "Evaluate")? else {
-        return Err(not_read(format!("Evaluate on {} (its class declares no such function)", path_of(vm, expression))));
+        return Err(script(format!(
+            "Evaluate on {} (its class declares no such function)",
+            path_of(vm, expression)
+        )));
     };
     match vm.call(f, Some(expression), vec![Value::Object(context)])?.ret {
         Value::Bool(b) => Ok(b),
