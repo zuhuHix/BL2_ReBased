@@ -1,7 +1,7 @@
-## 2026-12-05: Close the remaining animation tree copy and initialisation `NotRead` gaps
+## 2026-12-05: Native contracts for recorded animation tree copy and initialisation `NotRead` gaps
 
 AI-assisted (Antigravity). Clean-room native analysis (`ANALYST-ANIM-TREE-COPY-GAPS`) supplying behavioural contracts
-for a follow-up implementation lane to close all behavioural `NotRead` stops in
+for a follow-up implementation lane to address the nine recorded behavioural `NotRead` stops in
 `crates/ow-world/src/world/anim_tree_copy.rs` via `docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md`. No runtime code
 changed in this branch (runtime refusals remain on `main` until implemented); implementation belongs to a separate
 clean-room lane.
@@ -18,7 +18,7 @@ fresh-copy and owner-event path needed for Maya's `AnimTree_Player`, leaving nin
 ### Decision
 
 Adopt the own-words `ParityMode::Off` specification in `docs/verification/NATIVE_ANIM_TREE_COPY_GAPS.md` for a
-follow-up implementation lane to close all nine behavioural `NotRead` stops:
+follow-up implementation lane to address the nine recorded behavioural `NotRead` stops:
 
 1. **`fix_up` (all 59 `AnimNode` classes):** only three `PostAnimNodeInstance` implementations exist in
    `Borderlands2.exe`: empty no-op (54 classes), the aim-offset fix-up (3 classes: `Engine.AnimNodeAimOffset`,
