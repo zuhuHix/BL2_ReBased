@@ -18,19 +18,15 @@ fn load_transitions(cx: &mut EvalCx<'_>) -> u64 {
         .map_or(0, ow_defs::DefStore::load_transitions)
 }
 
-/// Dispatches `EngineQuery::ResourcePool` for `resource` on `source`. In `ParityMode::Off`, if `DefStore` loaded any
-/// definition earlier in the outer resolver (`load_transitions(cx) != loads_before`), marks any `NotYet` returned by
-/// `query_pool` with `after_partial_writes` so no refusal ever hides a prior store load. When everything was already
-/// resident (`loads_before == loads_after`), `query_pool`'s refusal stays unmarked (write-free).
-fn query_pool_tracked(
+/// In `ParityMode::Off`, if `DefStore` loaded any definition during this resolver call
+/// (`load_transitions(cx) != loads_before`), marks any `NotYet` error with `after_partial_writes` so no refusal ever
+/// hides a prior store load. When everything was already resident (`loads_before == loads_after`), the refusal stays
+/// unmarked (write-free).
+fn track_partial_writes<T>(
     cx: &mut EvalCx<'_>,
-    resource: ObjRef,
-    source: ObjRef,
     loads_before: u64,
-) -> Result<Option<ObjRef>, AttrError> {
-    let res = cx
-        .world
-        .engine_query(EngineQuery::ResourcePool { resource }, source);
+    res: Result<T, AttrError>,
+) -> Result<T, AttrError> {
     if crate::eval::parity(cx) == ParityMode::Off
         && load_transitions(cx) != loads_before
         && let Err(AttrError::NotYet(n)) = res
@@ -40,33 +36,58 @@ fn query_pool_tracked(
     res
 }
 
+/// Dispatches `EngineQuery::ResourcePool` for `resource` on `source`, tracking prior `DefStore` loads via
+/// [`track_partial_writes`].
+fn query_pool_tracked(
+    cx: &mut EvalCx<'_>,
+    resource: ObjRef,
+    source: ObjRef,
+    loads_before: u64,
+) -> Result<Option<ObjRef>, AttrError> {
+    let res = cx
+        .world
+        .engine_query(EngineQuery::ResourcePool { resource }, source);
+    track_partial_writes(cx, loads_before, res)
+}
+
 /// The resource the resolver object names in property `name`: `Ok(None)` for a None reference, `NotYet { NotRead }`
 /// when the resolver's class declares no such property.
 ///
-/// Uses [`ensure_loaded`] so normal attribute evaluation loads cooked resolver and selected `Resource` assets
-/// (matching every other resolver in `ow-attr/src/context_resolvers/`), while an active [`crate::eval::load_free`]
-/// scope refuses unloaded handles write-free with `NotYet { NotRead }`. `ParityMode::Reference` preserves the prior
-/// `ensure_loaded(cx, resolver)`-only behaviour.
+/// Uses [`ensure_loaded`] so normal attribute evaluation loads cooked resolver, selected `Resource`, and
+/// `Resource.ResourceContextResolver` assets (matching every other resolver in `ow-attr/src/context_resolvers/`),
+/// while an active [`crate::eval::load_free`] scope refuses unloaded handles write-free with `NotYet { NotRead }`.
+/// `ParityMode::Reference` preserves the prior `ensure_loaded(cx, resolver)`-only behaviour.
 fn resource_of(
     cx: &mut EvalCx<'_>,
     resolver: ObjRef,
     name: &str,
     who: &'static str,
+    loads_before: u64,
 ) -> Result<Option<ObjRef>, AttrError> {
-    ensure_loaded(cx, resolver)?;
-    let res = {
-        let parts = cx.world.parts();
-        match object_prop(parts.space, resolver, name)? {
-            Some(r) => r,
-            None => return Err(not_declared(parts.space, resolver, name, who)),
+    let res = (|| -> Result<Option<ObjRef>, AttrError> {
+        ensure_loaded(cx, resolver)?;
+        let res = {
+            let parts = cx.world.parts();
+            match object_prop(parts.space, resolver, name)? {
+                Some(r) => r,
+                None => return Err(not_declared(parts.space, resolver, name, who)),
+            }
+        };
+        if crate::eval::parity(cx) == ParityMode::Off
+            && let Some(r) = res
+        {
+            ensure_loaded(cx, r)?;
+            let owner_res = {
+                let parts = cx.world.parts();
+                object_prop(parts.space, r, "ResourceContextResolver")?.flatten()
+            };
+            if let Some(owner_res) = owner_res {
+                ensure_loaded(cx, owner_res)?;
+            }
         }
-    };
-    if crate::eval::parity(cx) == ParityMode::Off
-        && let Some(r) = res
-    {
-        ensure_loaded(cx, r)?;
-    }
-    Ok(res)
+        Ok(res)
+    })();
+    track_partial_writes(cx, loads_before, res)
 }
 
 /// `ResourcePoolAttributeContextResolver`: the source's pool for the resolver's `Resource`
@@ -87,7 +108,7 @@ impl ContextResolver for ResourcePool {
         let Some(s) = source else { return Ok(None) };
         let who = "ResourcePoolAttributeContextResolver";
         let loads_before = load_transitions(cx);
-        match resource_of(cx, resolver, "Resource", who)? {
+        match resource_of(cx, resolver, "Resource", who, loads_before)? {
             Some(resource) => query_pool_tracked(cx, resource, s, loads_before),
             None => Ok(None),
         }
@@ -152,7 +173,7 @@ impl ContextResolver for WeaponResourcePool {
         } else {
             "PrimaryHandResource"
         };
-        match resource_of(cx, resolver, field, WHO)? {
+        match resource_of(cx, resolver, field, WHO, loads_before)? {
             Some(resource) => query_pool_tracked(cx, resource, s, loads_before),
             None => Ok(None),
         }

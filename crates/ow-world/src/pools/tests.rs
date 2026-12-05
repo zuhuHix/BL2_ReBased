@@ -3959,7 +3959,10 @@ mod resource_pool_gaps {
             let pool_def = read_ref(&vm, res_ok, "DefaultResourcePoolDefinition");
             let ctrl_res_obj = read_ref(&vm, res_ok, "ResourceContextResolver");
             vm.defs.ensure_loaded(&mut vm.space, pool_def).unwrap();
-            vm.defs.ensure_loaded(&mut vm.space, ctrl_res_obj).unwrap();
+            assert!(
+                vm.defs.is_unloaded(&vm.space, ctrl_res_obj),
+                "Resource.ResourceContextResolver starts unloaded (matching L8 equip_gun)"
+            );
             set_f(&mut vm, pool_def, "Resource", Value::Object(Some(res_ok)));
             set_f(&mut vm, pool, "Definition", Value::Object(Some(pool_def)));
             set_f(&mut vm, ctrl, "Role", Value::Byte(3));
@@ -3972,7 +3975,7 @@ mod resource_pool_gaps {
             vm.space.write(mgr, PropAddr::element(pools_prop, 0), Value::Object(Some(pool))).unwrap();
             vm.service::<PoolMaps>().unwrap().borrow_mut().set(mgr, res_ok, 0);
 
-            // (b) Inside load_free: unloaded WeaponResourcePoolAttributeContextResolver refuses write-free (0 loads).
+            // (b1) Inside load_free: unloaded WeaponResourcePoolAttributeContextResolver refuses write-free (0 loads).
             set_f(&mut vm, attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(wrp_handle))]));
             let loads_before = vm.defs.load_transitions();
             let err = ow_attr::eval::load_free("test_scope", || {
@@ -3990,13 +3993,37 @@ mod resource_pool_gaps {
             assert_eq!(vm.defs.load_transitions(), loads_before, "0 loads inside load_free");
             assert!(vm.defs.is_unloaded(&vm.space, wrp_handle));
 
-            // (c1) Outside load_free: unloaded WeaponResourcePoolAttributeContextResolver loads cleanly and resolves
-            //      the weapon's pool (matching L8 equip_gun).
+            // (b2) Inside load_free: even with a resident outer resolver and resident Resource, an unloaded
+            //      Resource.ResourceContextResolver refuses write-free with 0 loads and no after_partial_writes.
+            let rp_cls_id = vm.find_class("Engine.ResourcePoolAttributeContextResolver").unwrap();
+            let rp_res_only = vm.space.alloc(rp_cls_id, "RP_Resident", None, Origin::Runtime).unwrap();
+            set_f(&mut vm, rp_res_only, "Resource", Value::Object(Some(res_ok)));
+            set_f(&mut vm, attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(rp_res_only))]));
+            let loads_before = vm.defs.load_transitions();
+            let err = ow_attr::eval::load_free("test_scope", || {
+                attrs.resolve_context(attr, Some(ctrl), &mut EvalCx::new(&mut vm))
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ow_attr::api::AttrError::NotYet(ref n)
+                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "load_free refuses unloaded Resource.ResourceContextResolver write-free: {err:?}"
+            );
+            assert_eq!(vm.defs.load_transitions(), loads_before, "0 loads inside load_free");
+            assert!(vm.defs.is_unloaded(&vm.space, ctrl_res_obj));
+
+            // (c1) Outside load_free: unloaded WeaponResourcePoolAttributeContextResolver + unloaded
+            //      Resource.ResourceContextResolver load cleanly and resolve the weapon's pool (matching L8 equip_gun).
+            set_f(&mut vm, attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(wrp_handle))]));
             let resolved = attrs
                 .resolve_context(attr, Some(weap), &mut EvalCx::new(&mut vm))
                 .unwrap();
-            assert_eq!(resolved, Some(pool), "outside load_free loads cooked resolver and finds weapon pool");
+            assert_eq!(resolved, Some(pool), "outside load_free loads cooked resolver + owner resolver and finds weapon pool");
             assert!(!vm.defs.is_unloaded(&vm.space, wrp_handle));
+            assert!(!vm.defs.is_unloaded(&vm.space, ctrl_res_obj));
 
             // (c2) Outside load_free: unloaded ResourcePoolAttributeContextResolver whose resource has no pool loads
             //      resolver + resource and then marks query_pool's LayerAbsent refusal with after_partial_writes.
