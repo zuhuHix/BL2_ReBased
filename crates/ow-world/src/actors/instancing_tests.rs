@@ -373,3 +373,40 @@ fn a_component_stand_in_is_refused() {
     set(&mut x.vm, x.template, "Components", components);
     refused_ported(plan_components(&mut x.vm, x.template).unwrap_err(), "not loaded");
 }
+
+#[test]
+fn collect_holder_refs_and_needs_repoint_propagate_layout_and_stale_errors() {
+    let mut x = fx(true);
+
+    // 1. collect_holder_refs on a holder whose class is declared-only (no layout) propagates VmError::Script.
+    let undeclared_cls = x.vm.space.classes.declare("Test.DeclaredOnlyHolder").unwrap();
+    let holder = make(&mut x.vm, "Core.Object", "Holder_0", None);
+    x.vm.space.heap.get_mut(holder).unwrap().class = undeclared_cls;
+    let mut out = Vec::new();
+    let err = super::collect_holder_refs(&x.vm, holder, &mut out).unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("class layout missing")),
+        "expected class layout missing Script error, got {err:?}"
+    );
+
+    // 2. needs_repoint & repoint on a delegate referencing a freed (stale) object propagate HeapError::Stale.
+    let actor = x.actor();
+    let actor_cls = x.vm.space.heap.get(actor).unwrap().class;
+    let target = make(&mut x.vm, "Core.Object", "StaleTarget", None);
+    let fn_name = x.vm.space.names.intern("OnEvent");
+    x.vm.space.free(target).unwrap();
+    let stale_del = Value::Delegate(Some(DelegateValue {
+        object: Some(target),
+        function: fn_name,
+    }));
+    let err = super::needs_repoint(&x.vm, &stale_del, &[], actor_cls, actor_cls).unwrap_err();
+    assert!(
+        matches!(err, VmError::Heap(ow_object::heap::HeapError::Stale(o)) if o == target),
+        "expected HeapError::Stale from needs_repoint, got {err:?}"
+    );
+    let err = super::repoint(&x.vm, &stale_del, &[], actor, actor_cls, actor, actor_cls).unwrap_err();
+    assert!(
+        matches!(err, VmError::Heap(ow_object::heap::HeapError::Stale(o)) if o == target),
+        "expected HeapError::Stale from repoint, got {err:?}"
+    );
+}

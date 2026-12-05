@@ -447,24 +447,21 @@ pub fn apply_plan(vm: &mut Vm, plan: &Plan, actor: ObjRef) -> Result<Vec<(ObjRef
         let actor_class = vm.space.heap.get(actor)?.class;
         for o in std::iter::once(actor).chain(pairs.iter().map(|p| p.1)) {
             let o_class = vm.space.heap.get(o)?.class;
-            let needs_any = vm
-                .space
-                .heap
-                .get(o)?
-                .slots
-                .iter()
-                .any(|v| needs_repoint(vm, v, &swaps, actor_class, o_class));
+            let mut needs_any = false;
+            for v in &vm.space.heap.get(o)?.slots {
+                if needs_repoint(vm, v, &swaps, actor_class, o_class)? {
+                    needs_any = true;
+                    break;
+                }
+            }
             if !needs_any {
                 continue;
             }
-            let slots: Vec<Value> = vm
-                .space
-                .heap
-                .get(o)?
-                .slots
-                .iter()
-                .map(|v| repoint(vm, v, &swaps, actor, actor_class, o, o_class))
-                .collect();
+            let slot_count = vm.space.heap.get(o)?.slots.len();
+            let mut slots = Vec::with_capacity(slot_count);
+            for v in &vm.space.heap.get(o)?.slots {
+                slots.push(repoint(vm, v, &swaps, actor, actor_class, o, o_class)?);
+            }
             vm.space.heap.get_mut(o)?.slots = slots;
         }
         Ok(())
@@ -564,11 +561,8 @@ fn is_default(vm: &Vm, a: &(Option<ObjRef>, Option<(u32, i32)>)) -> bool {
     name.is_some_and(|n| n.starts_with("Default__"))
 }
 
-/// Whether `target` is a class default object (`Origin::Default` or `Default__<Class>`).
-fn is_cdo_target(vm: &Vm, target: ObjRef) -> bool {
-    let Ok(obj) = vm.space.heap.get(target) else {
-        return false;
-    };
+/// Whether `obj` is a class default object (`Origin::Default` or `Default__<Class>`).
+fn is_cdo_obj(vm: &Vm, obj: &ow_object::heap::Object) -> bool {
     matches!(obj.origin, Origin::Default { .. }) || vm.space.names.text(obj.name).starts_with("Default__")
 }
 
@@ -577,26 +571,24 @@ fn is_cdo_target(vm: &Vm, target: ObjRef) -> bool {
 fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -> Result<(), VmError> {
     let obj = vm.space.heap.get(holder)?;
     let class = obj.class;
-    if let Ok(props) = vm.space.classes.props(class) {
-        let mut covered = vec![false; obj.slots.len()];
-        for (prop_id, decl) in props {
-            let start = prop_id.slot as usize;
-            let dim = usize::try_from(decl.array_dim).unwrap_or(0);
-            let ctor_link = (decl.flags & CPF_NEED_CTOR_LINK) != 0;
-            for idx in start..start.saturating_add(dim) {
-                if let Some(v) = obj.slots.get(idx) {
-                    covered[idx] = true;
-                    collect_value_refs(vm, v, &decl.kind, ctor_link, out);
-                }
+    let props = vm.space.classes.props(class).map_err(|e| VmError::Script {
+        function: "Spawn".to_string(),
+        message: format!("Spawn: class layout missing for {}: {e}", describe(vm, holder)),
+    })?;
+    let mut covered = vec![false; obj.slots.len()];
+    for (prop_id, decl) in props {
+        let start = prop_id.slot as usize;
+        let dim = usize::try_from(decl.array_dim).unwrap_or(0);
+        let ctor_link = (decl.flags & CPF_NEED_CTOR_LINK) != 0;
+        for idx in start..start.saturating_add(dim) {
+            if let Some(v) = obj.slots.get(idx) {
+                covered[idx] = true;
+                collect_value_refs(vm, v, &decl.kind, ctor_link, out);
             }
         }
-        for (idx, v) in obj.slots.iter().enumerate() {
-            if !covered[idx] {
-                collect_untyped_refs(v, false, out);
-            }
-        }
-    } else {
-        for v in &obj.slots {
+    }
+    for (idx, v) in obj.slots.iter().enumerate() {
+        if !covered[idx] {
             collect_untyped_refs(v, false, out);
         }
     }
@@ -665,22 +657,23 @@ fn repoint_delegate_target(
     actor_class: ClassId,
     holder: ObjRef,
     holder_class: ClassId,
-) -> Option<ObjRef> {
-    let t = target?;
+) -> Result<Option<ObjRef>, VmError> {
+    let Some(t) = target else {
+        return Ok(None);
+    };
     if let Some(&(_, copy)) = pairs.iter().find(|p| p.0 == t) {
-        return Some(copy);
+        return Ok(Some(copy));
     }
-    if is_cdo_target(vm, t)
-        && let Ok(obj) = vm.space.heap.get(t)
-    {
+    let obj = vm.space.heap.get(t)?;
+    if is_cdo_obj(vm, obj) {
         if vm.space.classes.is_child_of(actor_class, obj.class) {
-            return Some(actor);
+            return Ok(Some(actor));
         }
         if vm.space.classes.is_child_of(holder_class, obj.class) {
-            return Some(holder);
+            return Ok(Some(holder));
         }
     }
-    Some(t)
+    Ok(Some(t))
 }
 
 /// `v` with every reference to a copied sub-object replaced by its copy, and every CDO delegate re-pointed to `actor`
@@ -693,37 +686,53 @@ fn repoint(
     actor_class: ClassId,
     holder: ObjRef,
     holder_class: ClassId,
-) -> Value {
+) -> Result<Value, VmError> {
     let swap = |r: &Option<ObjRef>| match r {
         Some(x) => Some(pairs.iter().find(|p| p.0 == *x).map_or(*x, |p| p.1)),
         None => None,
     };
     match v {
-        Value::Object(r) => Value::Object(swap(r)),
-        Value::Interface(r) => Value::Interface(swap(r)),
-        Value::Delegate(Some(d)) => Value::Delegate(Some(DelegateValue {
-            object: repoint_delegate_target(vm, d.object, pairs, actor, actor_class, holder, holder_class),
+        Value::Object(r) => Ok(Value::Object(swap(r))),
+        Value::Interface(r) => Ok(Value::Interface(swap(r))),
+        Value::Delegate(Some(d)) => Ok(Value::Delegate(Some(DelegateValue {
+            object: repoint_delegate_target(vm, d.object, pairs, actor, actor_class, holder, holder_class)?,
             function: d.function,
-        })),
-        Value::Array(items) if items.iter().any(|i| needs_repoint(vm, i, pairs, actor_class, holder_class)) => {
-            Value::Array(Rc::new(
-                items
-                    .iter()
-                    .map(|i| repoint(vm, i, pairs, actor, actor_class, holder, holder_class))
-                    .collect(),
-            ))
+        }))),
+        Value::Array(items) => {
+            let mut any = false;
+            for i in items.iter() {
+                if needs_repoint(vm, i, pairs, actor_class, holder_class)? {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                return Ok(v.clone());
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for i in items.iter() {
+                out.push(repoint(vm, i, pairs, actor, actor_class, holder, holder_class)?);
+            }
+            Ok(Value::Array(Rc::new(out)))
         }
-        Value::Struct(s) if s.fields.iter().any(|f| needs_repoint(vm, f, pairs, actor_class, holder_class)) => {
-            Value::Struct(Rc::new(StructValue {
-                ty: s.ty,
-                fields: s
-                    .fields
-                    .iter()
-                    .map(|f| repoint(vm, f, pairs, actor, actor_class, holder, holder_class))
-                    .collect(),
-            }))
+        Value::Struct(s) => {
+            let mut any = false;
+            for f in s.fields.iter() {
+                if needs_repoint(vm, f, pairs, actor_class, holder_class)? {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                return Ok(v.clone());
+            }
+            let mut fields = Vec::with_capacity(s.fields.len());
+            for f in s.fields.iter() {
+                fields.push(repoint(vm, f, pairs, actor, actor_class, holder, holder_class)?);
+            }
+            Ok(Value::Struct(Rc::new(StructValue { ty: s.ty, fields })))
         }
-        other => other.clone(),
+        other => Ok(other.clone()),
     }
 }
 
@@ -734,20 +743,35 @@ fn needs_repoint(
     pairs: &[(ObjRef, ObjRef)],
     actor_class: ClassId,
     holder_class: ClassId,
-) -> bool {
+) -> Result<bool, VmError> {
     match v {
-        Value::Object(Some(r)) | Value::Interface(Some(r)) => pairs.iter().any(|p| p.0 == *r),
+        Value::Object(Some(r)) | Value::Interface(Some(r)) => Ok(pairs.iter().any(|p| p.0 == *r)),
         Value::Delegate(Some(DelegateValue { object: Some(r), .. })) => {
-            pairs.iter().any(|p| p.0 == *r)
-                || (is_cdo_target(vm, *r)
-                    && vm.space.heap.get(*r).ok().is_some_and(|obj| {
-                        vm.space.classes.is_child_of(actor_class, obj.class)
-                            || vm.space.classes.is_child_of(holder_class, obj.class)
-                    }))
+            if pairs.iter().any(|p| p.0 == *r) {
+                return Ok(true);
+            }
+            let obj = vm.space.heap.get(*r)?;
+            Ok(is_cdo_obj(vm, obj)
+                && (vm.space.classes.is_child_of(actor_class, obj.class)
+                    || vm.space.classes.is_child_of(holder_class, obj.class)))
         }
-        Value::Array(items) => items.iter().any(|i| needs_repoint(vm, i, pairs, actor_class, holder_class)),
-        Value::Struct(s) => s.fields.iter().any(|f| needs_repoint(vm, f, pairs, actor_class, holder_class)),
-        _ => false,
+        Value::Array(items) => {
+            for i in items.iter() {
+                if needs_repoint(vm, i, pairs, actor_class, holder_class)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::Struct(s) => {
+            for f in s.fields.iter() {
+                if needs_repoint(vm, f, pairs, actor_class, holder_class)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
