@@ -12,7 +12,7 @@ use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{FuncId, ObjRef, PropAddr};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
-use ow_vm::api::{FunctionDecl, NativePack, Vm};
+use ow_vm::api::{FunctionDecl, NativeFn, NativePack, Vm, audit_new_vms};
 use ow_vm::error::VmError;
 
 use super::*;
@@ -28,16 +28,38 @@ fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
     PropertyDecl::new(vm.space.names.intern(name), kind)
 }
 
+fn param_decl(vm: &mut Vm, name: &str, kind: PropKind, extra_flags: u64) -> PropertyDecl {
+    decl(vm, name, kind).with_flags(PropertyDecl::PARAM | extra_flags)
+}
+
 fn opt_decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
-    let mut d = decl(vm, name, kind);
-    d.flags |= PropertyDecl::OPTIONAL;
-    d
+    param_decl(vm, name, kind, PropertyDecl::OPTIONAL)
 }
 
 fn fx_in(mode: ParityMode) -> Fx {
     let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
     let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
     let o = PropKind::Object { class: object };
+
+    // Exact cooked parameter / return classes of GearboxFramework.GearboxDialogComponent.TriggerEvent:
+    // EventTag: GearboxDialogEventTag, Other: Engine.Actor, ObjectParameter: Core.Object,
+    // TemplateEventData: GearboxDialogEventData -> GearboxDialogEventData.
+    let event_tag_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let event_tag_cls = vm
+        .space
+        .classes
+        .define("GearboxFramework.GearboxDialogEventTag", Some(object), event_tag_props)
+        .unwrap();
+    let actor_cls = vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.WillowAIPawn", Some(actor_cls), vec![]).unwrap();
+    let event_data_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let event_data_cls = vm
+        .space
+        .classes
+        .define("GearboxFramework.GearboxDialogEventData", Some(object), event_data_props)
+        .unwrap();
+    let unrelated_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    vm.space.classes.define("Test.Unrelated", Some(object), unrelated_props).unwrap();
 
     let dmg_props = vec![decl(&mut vm, "DefaultTemplateGroup", o.clone())];
     let dlg_globals = vm.space.classes.define(DIALOG_GLOBALS_CLASS, Some(object), dmg_props).unwrap();
@@ -100,13 +122,21 @@ fn fx_in(mode: ParityMode) -> Fx {
     let instance_fn = vm.declare_function(i_decl).unwrap();
     vm.declare_method(dlg_globals, "TriggerTemplateEvent", None, instance_fn).unwrap();
 
+    // Cooked GearboxFramework.upk signature:
+    // TriggerEvent(GearboxDialogEventTag EventTag, optional Actor Other, optional Object ObjectParameter,
+    //              optional GearboxDialogEventData TemplateEventData) -> GearboxDialogEventData
     let t_params = vec![
-        decl(&mut vm, "EventTag", o.clone()),
-        opt_decl(&mut vm, "Other", o.clone()),
-        opt_decl(&mut vm, "ObjectParameter", o.clone()),
-        opt_decl(&mut vm, "Reuse", o.clone()),
+        param_decl(&mut vm, "EventTag", PropKind::Object { class: event_tag_cls }, 0),
+        opt_decl(&mut vm, "Other", PropKind::Object { class: actor_cls }),
+        opt_decl(&mut vm, "ObjectParameter", o),
+        opt_decl(&mut vm, "TemplateEventData", PropKind::Object { class: event_data_cls }),
     ];
-    let t_ret = decl(&mut vm, "ReturnValue", o);
+    let t_ret = param_decl(
+        &mut vm,
+        "ReturnValue",
+        PropKind::Object { class: event_data_cls },
+        PropertyDecl::OUT | PropertyDecl::RETURN,
+    );
     let t_decl = FunctionDecl::native(
         ObjectPath::parse(COMPONENT_TRIGGER_EVENT).unwrap(),
         "GearboxDialogComponent.TriggerEvent(object,object,object,object)",
@@ -302,13 +332,15 @@ fn live_dialog_manager_and_unloaded_objects_refuse_and_malformed_decls_are_scrip
 }
 
 #[test]
-fn component_trigger_event_no_ops_refusals_and_keep_existing() {
+fn component_trigger_event_no_ops_refusals_and_class_validation() {
     let mut x = fx();
     let comp = x.make(DIALOG_COMPONENT_CLASS);
-    let tag = x.make("Core.Object");
+    let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+    let pawn = x.make("WillowGame.WillowAIPawn");
     let other_obj = x.make("Core.Object");
+    let ev_data = x.make("GearboxFramework.GearboxDialogEventData");
 
-    // 1. EventTag = None (or Value::None) with valid optional object args -> exact no-op returning Object(None).
+    // 1. EventTag = None (or Value::None) with valid cooked optional args -> exact no-op returning Object(None).
     let before = x.marks();
     let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None)]).unwrap();
     assert_eq!(r.ret, Value::Object(None));
@@ -317,7 +349,52 @@ fn component_trigger_event_no_ops_refusals_and_keep_existing() {
         .call(
             x.trigger_event_fn,
             Some(comp),
-            vec![Value::None, Value::Object(Some(other_obj)), Value::None, Value::Object(None)],
+            vec![
+                Value::None,
+                Value::Object(Some(pawn)),
+                Value::Object(Some(other_obj)),
+                Value::Object(Some(ev_data)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    // 1b. Reflected parameter class mismatches -> VmError::Script without loading (PR #862 r1 finding 2).
+    let cold_unrelated = x.lazy("Test.Unrelated");
+    let cold_tag = x.lazy("GearboxFramework.GearboxDialogEventTag");
+    let cold_ev_data = x.lazy("GearboxFramework.GearboxDialogEventData");
+    let before = x.marks();
+    // Unrelated Core.Object / Actor / cold unrelated object for EventTag:
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(other_obj))]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(pawn))]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(cold_unrelated))]));
+    // Unrelated Core.Object / EventTag for Other (expects Engine.Actor):
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None), Value::Object(Some(other_obj))]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag)), Value::Object(Some(tag))]));
+    // Unrelated Core.Object / Actor / EventTag / cold unrelated for TemplateEventData (expects GearboxDialogEventData):
+    script(x.vm.call(
+        x.trigger_event_fn,
+        Some(comp),
+        vec![Value::Object(None), Value::None, Value::None, Value::Object(Some(other_obj))],
+    ));
+    script(x.vm.call(
+        x.trigger_event_fn,
+        Some(comp),
+        vec![Value::Object(Some(tag)), Value::None, Value::None, Value::Object(Some(pawn))],
+    ));
+    script(x.vm.call(
+        x.trigger_event_fn,
+        Some(comp),
+        vec![Value::Object(Some(tag)), Value::None, Value::None, Value::Object(Some(cold_unrelated))],
+    ));
+    // Cold unloaded valid-class EventTag & TemplateEventData pass class checks with zero loads!
+    let r = x
+        .vm
+        .call(
+            x.trigger_event_fn,
+            Some(comp),
+            vec![Value::Object(Some(cold_tag)), Value::None, Value::None, Value::Object(Some(cold_ev_data))],
         )
         .unwrap();
     assert_eq!(r.ret, Value::Object(None));
@@ -438,6 +515,121 @@ fn component_trigger_event_no_ops_refusals_and_keep_existing() {
     assert!(!pack_fx.vm.is_bound(pack_fx.trigger_event_fn));
     crate::hit::Pack.register(&mut pack_fx.vm).unwrap();
     assert!(pack_fx.vm.is_bound(pack_fx.trigger_event_fn));
+}
+
+/// Shared registration / routing for `GearboxFramework.GearboxDialogComponent.TriggerEvent` (PR #862 r1 finding 1):
+/// in `Off`, both registration orders (`combat -> mission` and `mission -> combat`) register with zero errors and zero
+/// shadows, dispatch the director's component to `ow-mission`'s handler, and dispatch non-director components to
+/// `ow-combat`'s `bEnabled`/absent-manager gate. In `Reference`, `ow-combat` binds nothing and `ow-mission`'s route
+/// handles every receiver unchanged.
+#[test]
+fn component_trigger_event_shared_routing_both_orders_and_reference() {
+    let make_mission_route = |director_comp: ObjRef, sentinel: ObjRef| -> (Rc<dyn Fn(ObjRef) -> bool>, NativeFn) {
+        let pred: Rc<dyn Fn(ObjRef) -> bool> = Rc::new(move |r| r == director_comp);
+        let body: NativeFn = Rc::new(move |_| Ok(Value::Object(Some(sentinel))));
+        (pred, body)
+    };
+
+    // Both registration orders in Off under shadow audit: zero errors, zero shadows.
+    for (label, combat_first) in [("combat_first", true), ("mission_first", false)] {
+        audit_new_vms(true);
+        let mut x = fx_in(ParityMode::Off);
+        audit_new_vms(false);
+        let director_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let other_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
+        let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+        let unrelated = x.make("Core.Object");
+        let (pred, body) = make_mission_route(director_comp, sentinel);
+
+        if combat_first {
+            register(&mut x.vm).unwrap();
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+        } else {
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+            register(&mut x.vm).unwrap();
+        }
+        assert!(x.vm.native_shadows().is_empty(), "{label}: unexpected shadows: {:?}", x.vm.native_shadows());
+
+        // Duplicate mission route is refused cleanly.
+        let (dup_pred, dup_body) = make_mission_route(director_comp, sentinel);
+        assert!(matches!(
+            route_component_trigger_event(&mut x.vm, dup_pred, dup_body),
+            Err(VmError::Registration { .. })
+        ));
+
+        // Director's component routes to mission handler.
+        let r_dir = x
+            .vm
+            .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))])
+            .unwrap();
+        assert_eq!(r_dir.ret, Value::Object(Some(sentinel)), "{label}: director must reach mission handler");
+
+        // Non-director component routes to combat gate (absent manager -> Object(None), wrong class -> Script,
+        // live manager bEnabled == true -> NotRead).
+        let r_other = x
+            .vm
+            .call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))])
+            .unwrap();
+        assert_eq!(r_other.ret, Value::Object(None), "{label}: non-director absent manager -> Object(None)");
+        script(x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(unrelated))]));
+
+        let q = ow_world::query::install(&mut x.vm).unwrap();
+        let globals = x.make("WillowGame.WillowGlobals");
+        let mgr = x.make(DIALOG_MANAGER_CLASS);
+        x.set(mgr, "bEnabled", Value::Bool(true));
+        x.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+        q.borrow_mut().set_globals(globals);
+        assert_eq!(
+            not_read(x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))])),
+            LIVE_COMPONENT_TRIGGER_EVENT,
+            "{label}: non-director live manager -> NotRead"
+        );
+        // Director's component still routes to mission handler even with bEnabled == true!
+        let r_dir2 = x
+            .vm
+            .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))])
+            .unwrap();
+        assert_eq!(r_dir2.ret, Value::Object(Some(sentinel)), "{label}: director stays on mission handler");
+    }
+
+    // Reference mode (both orders): combat register is a no-op; mission handler answers BOTH director and non-director.
+    for (label, combat_first) in [("ref_combat_first", true), ("ref_mission_first", false)] {
+        let mut x = fx_in(ParityMode::Reference);
+        let director_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let other_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
+        let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+        let (pred, body) = make_mission_route(director_comp, sentinel);
+        if combat_first {
+            register(&mut x.vm).unwrap();
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+        } else {
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+            register(&mut x.vm).unwrap();
+        }
+        assert_eq!(
+            x.vm.call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))]).unwrap().ret,
+            Value::Object(Some(sentinel)),
+            "{label}: director"
+        );
+        assert_eq!(
+            x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))]).unwrap().ret,
+            Value::Object(Some(sentinel)),
+            "{label}: non-director stays on mission handler in Reference"
+        );
+    }
+
+    // Another third owner pre-bound TriggerEvent: route_component_trigger_event refuses with Registration error.
+    let mut foreign = fx_in(ParityMode::Off);
+    let sentinel = foreign.make("GearboxFramework.GearboxDialogEventData");
+    let comp = foreign.make(DIALOG_COMPONENT_CLASS);
+    bind_fn(&mut foreign.vm, COMPONENT_TRIGGER_EVENT, move |_| Ok(Value::Object(Some(sentinel)))).unwrap();
+    let (pred, body) = make_mission_route(comp, sentinel);
+    assert!(matches!(
+        route_component_trigger_event(&mut foreign.vm, pred, body),
+        Err(VmError::Registration { .. })
+    ));
 }
 
 #[test]

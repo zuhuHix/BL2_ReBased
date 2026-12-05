@@ -20,21 +20,31 @@
 //!   `TheDialogManager` (absent, None, or not a `WillowDialogManager` -> exact no-op; non-resident -> `NotRead`);
 //! - when both `DefaultTemplateGroup` and a resident `WillowDialogManager` are non-None -> typed `NotRead`
 //!   ([`LIVE_DIALOG_MANAGER`], per hub ruling `2026-12-04-11`: no headless stand-in over a live dialog manager);
-//! - `GearboxDialogComponent.TriggerEvent(EventTag, Other, ObjectParameter, Reuse)` (keep-existing so `ow-mission`'s
-//!   `MissionScript` binding stays intact when registered first): receiver resident (`NotRead`) and a
-//!   `GearboxFramework.GearboxDialogComponent` (`VmError::Script`); `EventTag` (`arg(0)`) and any supplied optional
-//!   args `1..=3` must be `None` or object (`VmError::Script` otherwise); `EventTag == None` -> exact no-op returning
-//!   `Value::Object(None)`; otherwise resolves `WorldQuery::globals()` -> scalar `TheDialogManager` (absent `WorldQuery`,
-//!   `globals() == None`, or `TheDialogManager == None` -> exact no-op returning `Value::Object(None)`; non-resident
-//!   globals or manager -> `NotRead`; resident `TheDialogManager` must be a `GearboxFramework.GearboxDialogManager`
-//!   declaring scalar bool `bEnabled` with `array_dim == 1`: `bEnabled == false` -> exact no-op returning
-//!   `Value::Object(None)`; `bEnabled == true` -> typed `NotRead` [`LIVE_COMPONENT_TRIGGER_EVENT`]).
+//! - `GearboxDialogComponent.TriggerEvent(EventTag, optional Other, optional ObjectParameter, optional TemplateEventData)`
+//!   (single shared binding owned by `ow-combat`, with `ow-mission`'s director route registered via
+//!   [`route_component_trigger_event`] so both packs compose in either registration order with zero shadows):
+//!   - in `ParityMode::Reference`, [`register`] binds nothing and a routed `ow-mission` body handles every call as before;
+//!   - in `ParityMode::Off`, calls whose receiver matches the routed mission director's component dispatch to the mission
+//!     body; all other receivers run the combat gate below:
+//!   - receiver resident (`NotRead`) and a `GearboxFramework.GearboxDialogComponent` (`VmError::Script`);
+//!   - `EventTag` (`arg(0)`) is required and any supplied optional args `1..=3` (`Other`, `ObjectParameter`,
+//!     `TemplateEventData`) must be `None` or an object whose class is a subclass of the reflected parameter class
+//!     (`GearboxDialogEventTag`, `Engine.Actor`, `Core.Object`, `GearboxDialogEventData` in cooked `GearboxFramework.upk`),
+//!     checked load-free on the object's class (`VmError::Script` on mismatch);
+//!   - `EventTag == None` -> exact no-op returning `Value::Object(None)`;
+//!   - otherwise resolves `WorldQuery::globals()` -> scalar `TheDialogManager` (absent `WorldQuery`, `globals() == None`,
+//!     or `TheDialogManager == None` -> exact no-op returning `Value::Object(None)`; non-resident globals or manager ->
+//!     `NotRead`; resident `TheDialogManager` must be a `GearboxFramework.GearboxDialogManager` declaring scalar bool
+//!     `bEnabled` with `array_dim == 1`: `bEnabled == false` -> exact no-op returning `Value::Object(None)`;
+//!     `bEnabled == true` -> typed `NotRead` [`LIVE_COMPONENT_TRIGGER_EVENT`]).
+
+use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{ClassId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
-use ow_vm::api::{NativeCall, Vm};
+use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 use ow_world::query::WorldQuery;
 
@@ -209,8 +219,175 @@ pub fn component_trigger_event(
     Err(NotYet::not_read(LIVE_COMPONENT_TRIGGER_EVENT, RECORD_DIALOG).into())
 }
 
+fn is_subclass(vm: &Vm, actual: ClassId, expected: ClassId) -> bool {
+    let mut cursor = Some(actual);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        if c == expected {
+            return true;
+        }
+        steps += 1;
+        cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+    }
+    false
+}
+
+/// Validates a supplied non-None object argument `i` against the reflected parameter's declared `Object` class
+/// without loading `obj` (PR #862 r1 finding 2).
+fn check_reflected_object_arg(c: &NativeCall<'_>, i: usize, obj: ObjRef, what: &str) -> Result<(), VmError> {
+    let decl = c
+        .vm
+        .function(c.function)
+        .and_then(|f| f.params.get(i))
+        .ok_or_else(|| bad(what, format!("no reflected declaration for parameter {i}")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(what, format!("parameter {i} is a fixed-size array of {}", decl.array_dim)));
+    }
+    let PropKind::Object { class: expected } = decl.kind else {
+        return Err(bad(what, format!("parameter {i} is declared as {:?}, not an object", decl.kind)));
+    };
+    let actual = c.vm.space.heap.get(obj)?.class;
+    if !is_subclass(c.vm, actual, expected) {
+        let param_name = c.vm.space.names.text(decl.name);
+        let expected_path = c
+            .vm
+            .space
+            .classes
+            .get_layout(expected)
+            .map_or("<unknown>", |l| l.path().as_str());
+        let actual_path = c
+            .vm
+            .space
+            .classes
+            .get_layout(actual)
+            .map_or("<unknown>", |l| l.path().as_str());
+        return Err(bad(
+            what,
+            format!("argument {i} ({param_name}) has class {actual_path}, expected {expected_path}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Shared routing service for `GearboxFramework.GearboxDialogComponent.TriggerEvent` so `ow-combat` and `ow-mission`
+/// share one binding regardless of registration order with zero shadows (PR #862 r1 finding 1).
+#[derive(Default)]
+struct DialogTriggerRoute {
+    mission: Option<MissionTriggerRoute>,
+}
+
+#[derive(Clone)]
+struct MissionTriggerRoute {
+    matches_receiver: Rc<dyn Fn(ObjRef) -> bool>,
+    body: NativeFn,
+}
+
+impl std::fmt::Debug for DialogTriggerRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialogTriggerRoute")
+            .field("mission", &self.mission.is_some())
+            .finish()
+    }
+}
+
+fn combat_trigger_event_call(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let receiver = c.this.ok_or_else(|| bad(WHAT_COMPONENT_TRIGGER, "called without a receiver"))?;
+    resident(c.vm, receiver, RECORD_DIALOG)?;
+    if !is_a(c.vm, receiver, DIALOG_COMPONENT_CLASS)? {
+        return Err(bad(WHAT_COMPONENT_TRIGGER, "receiver is not a GearboxDialogComponent"));
+    }
+    let tag = arg_event_tag(c, WHAT_COMPONENT_TRIGGER)?;
+    if let Some(tag_obj) = tag {
+        check_reflected_object_arg(c, 0, tag_obj, WHAT_COMPONENT_TRIGGER)?;
+    }
+    for i in 1..=3 {
+        if let Some(obj) = arg_optional_object(c, i, WHAT_COMPONENT_TRIGGER)? {
+            check_reflected_object_arg(c, i, obj, WHAT_COMPONENT_TRIGGER)?;
+        }
+    }
+    Ok(Value::Object(component_trigger_event(c.vm, receiver, tag)?))
+}
+
+fn component_trigger_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let mission = match c.vm.service::<DialogTriggerRoute>() {
+        Some(s) => s
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("DialogTriggerRoute"))?
+            .mission
+            .clone(),
+        None => None,
+    };
+    if c.vm.parity != ParityMode::Off {
+        return match mission {
+            Some(m) => (m.body)(c),
+            None => Err(NotYet::layer_absent(
+                "GearboxDialogComponent.TriggerEvent in Reference without the mission bridge's body",
+                "ow-mission bridge (route_component_trigger_event)",
+                RECORD_DIALOG,
+            )
+            .into()),
+        };
+    }
+    if let Some(m) = mission
+        && let Some(receiver) = c.this
+        && (m.matches_receiver)(receiver)
+    {
+        return (m.body)(c);
+    }
+    combat_trigger_event_call(c)
+}
+
+/// Makes [`component_trigger_event_native`] the binding of `GearboxDialogComponent.TriggerEvent` when nothing else
+/// owns it: `Ok(true)` when owned (now or already), `Ok(false)` when not declared or bound by another owner.
+fn own_component_trigger_event(vm: &mut Vm) -> Result<bool, VmError> {
+    if vm.service::<DialogTriggerRoute>().is_some() {
+        return Ok(true);
+    }
+    let Ok(id) = vm.find_function(COMPONENT_TRIGGER_EVENT) else {
+        return Ok(false);
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) || vm.is_bound(id) {
+        return Ok(false);
+    }
+    vm.register_native_for(id, Rc::new(component_trigger_event_native))?;
+    vm.add_service(DialogTriggerRoute::default())?;
+    Ok(true)
+}
+
+/// Routes `ow-mission`'s `GearboxFramework.GearboxDialogComponent.TriggerEvent` handler through `ow-combat`'s single
+/// binding (PR #862 r1 finding 1): in `Off`, calls whose receiver satisfies `matches_receiver` dispatch to `body` and
+/// non-matching receivers run the combat `bEnabled`/absent-manager gate, regardless of registration order; in
+/// `Reference`, `body` handles every call unchanged. Refuses if the function is undeclared, bound by another owner, or
+/// already routed by `ow-mission`.
+pub fn route_component_trigger_event(
+    vm: &mut Vm,
+    matches_receiver: Rc<dyn Fn(ObjRef) -> bool>,
+    body: NativeFn,
+) -> Result<(), VmError> {
+    if !own_component_trigger_event(vm)? {
+        return Err(VmError::Registration {
+            key: COMPONENT_TRIGGER_EVENT.to_string(),
+            reason: "not declared, or bound by another owner",
+        });
+    }
+    let service = vm
+        .service::<DialogTriggerRoute>()
+        .ok_or_else(|| bad("route_component_trigger_event", "no DialogTriggerRoute service"))?;
+    let mut slot = service
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("DialogTriggerRoute"))?;
+    if slot.mission.is_some() {
+        return Err(VmError::Registration {
+            key: COMPONENT_TRIGGER_EVENT.to_string(),
+            reason: "duplicate mission dialog trigger route",
+        });
+    }
+    slot.mission = Some(MissionTriggerRoute { matches_receiver, body });
+    Ok(())
+}
+
 /// Binds `StaticTriggerTemplateEvent`, `TriggerTemplateEvent`, and `GearboxDialogComponent.TriggerEvent` in Off
-/// (keep-existing). Reference binds nothing.
+/// (shared owner with `ow-mission`'s [`route_component_trigger_event`]). Reference binds nothing.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
@@ -226,18 +403,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         trigger_template_event(c.vm, receiver, tag)?;
         Ok(Value::None)
     })?;
-    bind_fn(vm, COMPONENT_TRIGGER_EVENT, |c| {
-        let receiver = c.this.ok_or_else(|| bad(WHAT_COMPONENT_TRIGGER, "called without a receiver"))?;
-        resident(c.vm, receiver, RECORD_DIALOG)?;
-        if !is_a(c.vm, receiver, DIALOG_COMPONENT_CLASS)? {
-            return Err(bad(WHAT_COMPONENT_TRIGGER, "receiver is not a GearboxDialogComponent"));
-        }
-        let tag = arg_event_tag(c, WHAT_COMPONENT_TRIGGER)?;
-        for i in 1..=3 {
-            let _ = arg_optional_object(c, i, WHAT_COMPONENT_TRIGGER)?;
-        }
-        Ok(Value::Object(component_trigger_event(c.vm, receiver, tag)?))
-    })
+    let _ = own_component_trigger_event(vm)?;
+    Ok(())
 }
 
 #[cfg(test)]

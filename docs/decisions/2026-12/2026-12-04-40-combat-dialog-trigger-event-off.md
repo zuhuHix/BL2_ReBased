@@ -12,14 +12,23 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-COMBAT-DIALOG-TRIGGER-EVENT
   event natives.
 - **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
   - Bound `"GearboxFramework.GearboxDialogComponent.TriggerEvent"` in `crates/ow-combat/src/dialog_templates.rs`
-    (`dialog_templates::register`, wired by `ow_combat::go_down::register` / `ow_combat::hit::Pack`) using keep-existing
-    `bind_fn`, so `ow-mission`'s `MissionScript` binding stays intact when registered first.
+    (`dialog_templates::register`, wired by `ow_combat::go_down::register` / `ow_combat::hit::Pack`) through one shared
+    VM routing service (`DialogTriggerRoute`) with `ow_combat::dialog_templates::route_component_trigger_event`, and
+    routed `ow-mission`'s `MissionScript::bind_use` (`crates/ow-mission/src/bridge.rs`) through it:
+    - in `ParityMode::Off`, both registration orders (`combat -> mission` and `mission -> combat`) register with zero
+      duplicate-registration errors and zero shadows; receivers matching the mission director's `dialog_component`
+      dispatch to `MissionScript::n_trigger_event`, and all other receivers run the combat `bEnabled`/absent-manager
+      gate (instead of returning `UnboundNative`);
+    - in `ParityMode::Reference`, `dialog_templates::register` binds nothing and a routed `MissionScript` handles every
+      call unchanged.
   - Added read-only, load-free, write-free `component_trigger_event` preflight:
     1. Receiver must be resident (`NotYet { NotRead }`) and a `GearboxFramework.GearboxDialogComponent`
        (`VmError::Script` otherwise).
-    2. `EventTag` (`arg(0)`) is required and must be `Value::None` or `Value::Object(...)`, and any supplied optional
-       arguments `1..=3` (`Other`, `ObjectParameter`, `Reuse`) must be `Value::None` or `Value::Object(...)`
-       (`VmError::Script` otherwise); `EventTag == None` is an exact no-op returning `Value::Object(None)`.
+    2. `EventTag` (`arg(0)`) is required and any supplied optional arguments `1..=3` (`Other`, `ObjectParameter`,
+       `TemplateEventData`) must be `None` or an object whose class is a subclass of the reflected parameter class
+       (`GearboxFramework.GearboxDialogEventTag`, `Engine.Actor`, `Core.Object`,
+       `GearboxFramework.GearboxDialogEventData` in cooked `GearboxFramework.upk`), checked load-free on the object's
+       class (`VmError::Script` on mismatch); `EventTag == None` is an exact no-op returning `Value::Object(None)`.
     3. Resolves `WorldQuery::globals()` -> scalar `TheDialogManager` (`array_dim == 1`, object property): absent
        `WorldQuery`, `globals() == None`, or `TheDialogManager == None` is an exact no-op returning `Value::Object(None)`
        with zero writes and zero loads; non-resident globals or `TheDialogManager` refuses with typed `NotRead`.
@@ -28,13 +37,16 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-COMBAT-DIALOG-TRIGGER-EVENT
        `VmError::Script` otherwise): `bEnabled == false` is an exact no-op returning `Value::Object(None)`;
        `bEnabled == true` refuses with typed `NotRead` (`LIVE_COMPONENT_TRIGGER_EVENT`) with zero writes.
 - **Tests (synthetic fixtures):**
-  - Extended `crates/ow-combat/src/dialog_templates_tests.rs` (4 tests total in module, adding
-    `component_trigger_event_no_ops_refusals_and_keep_existing` and covering `TriggerEvent` in `reference_binds_nothing`):
-    covers `EventTag == None`, absent `WorldQuery`, `globals == None`, `TheDialogManager == None`, `bEnabled == false`
-    (base and `WillowDialogManager`), `bEnabled == true` (`NotRead`), non-resident receiver/globals/manager (`NotRead`),
-    malformed receiver/arguments/manager/declarations (`VmError::Script`), keep-existing behavior, `ow_combat::hit::Pack`
-    production wiring, zero writes/loads/draws/name-table mutations on every no-op and refusal, and
+  - `crates/ow-combat/src/dialog_templates_tests.rs` (5 tests total): models the exact cooked `GearboxFramework.upk`
+    parameter classes, optional flags, and return type (`GearboxDialogEventTag`, `Engine.Actor`, `Core.Object`,
+    `GearboxDialogEventData`), tests negative class mismatches (including cold unloaded objects with zero loads),
+    `EventTag == None`, absent `WorldQuery`/`globals`/`TheDialogManager`, `bEnabled == false`/`true`, non-resident
+    receiver/globals/manager, malformed declarations, shared routing in both registration orders with zero shadows under
+    `audit_new_vms(true)`, duplicate route & foreign-owner refusals, `ow_combat::hit::Pack` wiring, and
     `ParityMode::Reference` invariance.
+  - `crates/ow-mission/src/bridge/tests.rs` (`combat_and_mission_dialog_trigger_event_compose_in_either_order`):
+    verifies `ow_combat::hit::Pack` + `MissionScript::bind_use` composition in both orders in `Off` and `Reference`
+    with zero shadows.
 - **Verified:** automated workspace build (0 warnings), workspace tests, `tests/crate_edges_test.py`, and
   `tools/leak_gate.py` (0 errors, 0 warnings); exact counts reported in the lane hand-back.
 - **Not verified:** every rule remains UNVERIFIED in the running game; live `GearboxDialogManager` dispatch when
