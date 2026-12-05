@@ -252,8 +252,40 @@ fn balanced_actor_delegates_via_query_interface_and_guards_cycles() {
     };
     let sys = AttributeSystem::standard().unwrap();
 
-    // Controller -> Pawn -> balanced implementer.
+    // Controller -> Pawn -> balanced implementer (both mutable resolve and resolve_read_only match).
     assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(Some(balanced_pawn)));
+    struct RoWorld<'a>(&'a ObjectSpace, Option<&'a DefStore>);
+    impl crate::api::ReadOnlyAttrWorld for RoWorld<'_> {
+        fn space(&self) -> &ObjectSpace {
+            self.0
+        }
+        fn defs(&self) -> Option<&DefStore> {
+            self.1
+        }
+        fn globals(&self) -> Result<ObjRef, AttrError> {
+            Err(AttrError::World("no globals".into()))
+        }
+        fn game_info(&self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn engine_query(&self, _q: crate::api::EngineQuery, _source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+    }
+    {
+        let ro = RoWorld(&w.space, w.defs.as_ref());
+        use crate::api::ContextResolver;
+        assert_eq!(
+            BalancedActor.resolve_read_only(&sys, r, attr, Some(ctrl), &ro),
+            Ok(Some(balanced_pawn)),
+            "resolve_read_only must match resolve() on Controller -> Pawn QueryInterface delegation"
+        );
+        assert_eq!(
+            BalancedActor.resolve_read_only(&sys, r, attr, Some(comp), &ro),
+            Ok(Some(balanced_pawn)),
+            "resolve_read_only must match resolve() on ActorComponent -> Owner QueryInterface delegation"
+        );
+    }
     // ActorComponent -> Owner -> balanced implementer.
     assert_eq!(walk(&sys, &[Some(r)], Some(comp), &mut w), Ok(Some(balanced_pawn)));
     // Controller -> None Pawn, PRI -> balanced implementer.

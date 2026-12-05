@@ -5,9 +5,9 @@
 //! (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md section 2; NATIVE_ATTRIBUTES.md section 5). AI-assisted (Claude Code /
 //! Antigravity). **UNVERIFIED** in the running game.
 
-use ow_core::NotYet;
+use ow_core::{NotYet, PackageName};
 use ow_defs::store::{DefError, DefStore};
-use ow_object::heap::ObjectSpace;
+use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::reflect::ReflectError;
@@ -70,28 +70,31 @@ impl ContextResolver for BalancedActor {
         world: &dyn ReadOnlyAttrWorld,
     ) -> Result<Option<ObjRef>, AttrError> {
         let Some(s) = source else { return Ok(None) };
-        let implements = implements_interface_read_only(
-            world.space(),
-            world.defs(),
-            s,
-            BALANCED_ACTOR_INTERFACE,
-            WHO,
-        )?;
-        Ok(implements.then_some(s))
+        let mut visited = Vec::new();
+        query_balanced_actor_read_only(world.space(), world.defs(), s, &mut visited)
     }
 }
 
+/// Maximum delegation hops for `QueryInterface(IBalancedActor)`.
+const MAX_DELEGATION_HOPS: usize = 256;
+
 /// Reads an optional scalar object/interface property `name` on `o` without loading. Returns `Ok(None)` if the class
-/// does not declare `name`, or an error if `o` is stale/unloaded or `name` is declared with `array_dim != 1` or a
-/// non-object kind.
+/// does not declare `name`, or an error if `o` is stale/unloaded/slotless or `name` is declared with `array_dim != 1`
+/// or a non-object kind.
 fn scalar_object_prop(
-    parts: &WorldParts<'_>,
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
     o: ObjRef,
     name: &str,
 ) -> Result<Option<ObjRef>, AttrError> {
-    let space = &*parts.space;
-    let class = space.heap.get(o)?.class;
-    if parts.defs.as_deref().is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)) {
+    let entry = space.heap.get(o)?;
+    let class = entry.class;
+    let slotless = !matches!(entry.origin, Origin::Runtime)
+        && space
+            .classes
+            .get_layout(class)
+            .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if slotless || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)) {
         return Err(NotYet::layer_absent(
             format!("{WHO}: delegated target {} is an unloaded handle (a load is a write)", crate::eval::object_path(space, o)),
             "ow-defs",
@@ -118,20 +121,19 @@ fn scalar_object_prop(
     }
 }
 
-fn is_class_or_subclass(parts: &WorldParts<'_>, o: ObjRef, base_path: &str) -> Result<bool, AttrError> {
-    let space = &*parts.space;
+fn is_class_or_subclass(space: &ObjectSpace, o: ObjRef, base_path: &str) -> Result<bool, AttrError> {
     let class = space.heap.get(o)?.class;
     Ok(space.classes.by_path(base_path).is_some_and(|base| space.classes.is_child_of(class, base)))
 }
 
 /// Virtual `Object.QueryInterface(Engine.IBalancedActor)` dispatch (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md
-/// section 2.1, UNVERIFIED in game), guarded against reference cycles.
+/// section 2.1, UNVERIFIED in game), guarded against reference cycles and excessive depth.
 fn query_balanced_actor(
     mut parts: WorldParts<'_>,
     o: ObjRef,
     visited: &mut Vec<ObjRef>,
 ) -> Result<Option<ObjRef>, AttrError> {
-    if visited.contains(&o) {
+    if visited.len() >= MAX_DELEGATION_HOPS || visited.contains(&o) {
         return Ok(None);
     }
     visited.push(o);
@@ -145,14 +147,14 @@ fn query_balanced_actor(
         return Ok(Some(o));
     }
     // Delegating QueryInterface overrides (ActorComponent, Controller, Pawn).
-    if is_class_or_subclass(&parts, o, "Engine.ActorComponent")? {
-        if let Some(owner) = scalar_object_prop(&parts, o, "Owner")? {
+    if is_class_or_subclass(&parts.space, o, "Engine.ActorComponent")? {
+        if let Some(owner) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "Owner")? {
             return query_balanced_actor(parts, owner, visited);
         }
         return Ok(None);
     }
-    if is_class_or_subclass(&parts, o, "Engine.Controller")? {
-        if let Some(pawn) = scalar_object_prop(&parts, o, "Pawn")?
+    if is_class_or_subclass(&parts.space, o, "Engine.Controller")? {
+        if let Some(pawn) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "Pawn")?
             && let Some(hit) = query_balanced_actor(
                 WorldParts::new(&mut *parts.space, parts.defs.as_deref_mut()),
                 pawn,
@@ -161,16 +163,16 @@ fn query_balanced_actor(
         {
             return Ok(Some(hit));
         }
-        if let Some(pri) = scalar_object_prop(&parts, o, "PlayerReplicationInfo")? {
+        if let Some(pri) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "PlayerReplicationInfo")? {
             return query_balanced_actor(parts, pri, visited);
         }
         return Ok(None);
     }
-    if is_class_or_subclass(&parts, o, "Engine.Pawn")? {
-        let controller = match scalar_object_prop(&parts, o, "Controller")? {
+    if is_class_or_subclass(&parts.space, o, "Engine.Pawn")? {
+        let controller = match scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "Controller")? {
             Some(c) => Some(c),
-            None => match scalar_object_prop(&parts, o, "DrivenVehicle")? {
-                Some(v) => scalar_object_prop(&parts, v, "Controller")?,
+            None => match scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "DrivenVehicle")? {
+                Some(v) => scalar_object_prop(&parts.space, parts.defs.as_deref(), v, "Controller")?,
                 None => None,
             },
         };
@@ -183,8 +185,59 @@ fn query_balanced_actor(
         {
             return Ok(Some(hit));
         }
-        if let Some(mesh) = scalar_object_prop(&parts, o, "Mesh")? {
+        if let Some(mesh) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "Mesh")? {
             return query_balanced_actor(parts, mesh, visited);
+        }
+    }
+    Ok(None)
+}
+
+/// Strictly read-only, load-free counterpart to [`query_balanced_actor`].
+fn query_balanced_actor_read_only(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    o: ObjRef,
+    visited: &mut Vec<ObjRef>,
+) -> Result<Option<ObjRef>, AttrError> {
+    if visited.len() >= MAX_DELEGATION_HOPS || visited.contains(&o) {
+        return Ok(None);
+    }
+    visited.push(o);
+    if implements_interface_read_only(space, defs, o, BALANCED_ACTOR_INTERFACE, WHO)? {
+        return Ok(Some(o));
+    }
+    if is_class_or_subclass(space, o, "Engine.ActorComponent")? {
+        if let Some(owner) = scalar_object_prop(space, defs, o, "Owner")? {
+            return query_balanced_actor_read_only(space, defs, owner, visited);
+        }
+        return Ok(None);
+    }
+    if is_class_or_subclass(space, o, "Engine.Controller")? {
+        if let Some(pawn) = scalar_object_prop(space, defs, o, "Pawn")?
+            && let Some(hit) = query_balanced_actor_read_only(space, defs, pawn, visited)?
+        {
+            return Ok(Some(hit));
+        }
+        if let Some(pri) = scalar_object_prop(space, defs, o, "PlayerReplicationInfo")? {
+            return query_balanced_actor_read_only(space, defs, pri, visited);
+        }
+        return Ok(None);
+    }
+    if is_class_or_subclass(space, o, "Engine.Pawn")? {
+        let controller = match scalar_object_prop(space, defs, o, "Controller")? {
+            Some(c) => Some(c),
+            None => match scalar_object_prop(space, defs, o, "DrivenVehicle")? {
+                Some(v) => scalar_object_prop(space, defs, v, "Controller")?,
+                None => None,
+            },
+        };
+        if let Some(ctrl) = controller
+            && let Some(hit) = query_balanced_actor_read_only(space, defs, ctrl, visited)?
+        {
+            return Ok(Some(hit));
+        }
+        if let Some(mesh) = scalar_object_prop(space, defs, o, "Mesh")? {
+            return query_balanced_actor_read_only(space, defs, mesh, visited);
         }
     }
     Ok(None)
@@ -272,9 +325,9 @@ pub fn implements_interface(
 }
 
 /// Strictly read-only, load-free counterpart to [`implements_interface`]: inspects only resident classes and resolved
-/// interface-table entries in `DefStore::code()` without loading packages or mutating `DefStore`. Refuses `NotRead`
-/// when `interface` is not resident in a non-empty store or when the source's class chain has an unresolved or missing
-/// interface-table entry.
+/// interface-table entries in `DefStore::code()` without loading packages or mutating `DefStore`. Refuses
+/// `LayerAbsent("ow-defs")` when `interface` or a stand-in's package is not resident in a non-empty store, or when the
+/// source's class chain has an unresolved or missing interface-table entry.
 pub fn implements_interface_read_only(
     space: &ObjectSpace,
     defs: Option<&DefStore>,
@@ -300,11 +353,12 @@ pub fn implements_interface_read_only(
         Some(k) => Some(k),
         None if defs.packages().indexed_package_count() == 0 => None,
         None => {
-            return Err(NotYet::not_read(
+            return Err(NotYet::layer_absent(
                 format!(
                     "{who}: interface {interface} is not resident in the code index (read-only query cannot load it)"
                 ),
-                RECORD,
+                "ow-defs",
+                RECORD_GAPS,
             )
             .into());
         }
@@ -314,24 +368,26 @@ pub fn implements_interface_read_only(
             Ok(true) => true,
             Ok(false) => {
                 if let Some(at) = code.interface_target_missing(class_k) {
-                    return Err(NotYet::not_read(
+                    return Err(NotYet::layer_absent(
                         format!(
                             "{who}: the interface table of {} has a missing target entry (cannot settle {interface} read-only)",
                             code.class(at).path
                         ),
-                        RECORD,
+                        "ow-defs",
+                        RECORD_GAPS,
                     )
                     .into());
                 }
                 false
             }
             Err(at) => {
-                return Err(NotYet::not_read(
+                return Err(NotYet::layer_absent(
                     format!(
                         "{who}: the interface table of {} has an unresolved entry (read-only query cannot resolve {interface})",
                         code.class(at).path
                     ),
-                    RECORD,
+                    "ow-defs",
+                    RECORD_GAPS,
                 )
                 .into());
             }
@@ -341,12 +397,32 @@ pub fn implements_interface_read_only(
     if implements {
         return Ok(true);
     }
-    match native_stand_in(space, class) {
-        Some(path) => Err(NotYet::not_read(
-            format!("{who}: whether an object of the native stand-in class {path} implements {interface}"),
-            RECORD,
-        )
-        .into()),
-        None => Ok(false),
+    if let Some(path) = native_stand_in(space, class)
+        && defs.packages().indexed_package_count() > 0
+    {
+        let pkg = path.split('.').next().unwrap_or("");
+        if defs.packages().paths_named(pkg).is_empty() {
+            return Err(NotYet::layer_absent(
+                format!("{who}: the package {pkg} for native stand-in class {path} is not in the store"),
+                "ow-defs",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        let loaded = PackageName::parse(pkg).is_ok_and(|n| defs.packages().is_loaded(&n));
+        if !loaded {
+            return Err(NotYet::layer_absent(
+                format!(
+                    "{who}: the package {pkg} for native stand-in class {path} is not loaded in the code index (read-only query cannot load it)"
+                ),
+                "ow-defs",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        // Genuine native-only stand-in (not exported by its already-loaded code package) implements no UnrealScript
+        // interface (9-package census, NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md §2.2, UNVERIFIED in game).
+        return Ok(false);
     }
+    Ok(false)
 }

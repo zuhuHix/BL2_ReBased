@@ -239,10 +239,10 @@ fn collision_size_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 /// `SetHardAttach(value)` on `actor` (module documentation); `None` is an omitted argument.
 pub fn set_hard_attach(vm: &mut Vm, actor: ObjRef, value: Option<bool>) -> Result<(), VmError> {
-    resident(vm, actor)?;
     if !is_a(vm, actor, "Engine.Actor")? {
         return Err(bad(HARD, format!("{} is not an Engine.Actor", ow_attr::eval::class_path(&vm.space, actor))));
     }
+    resident(vm, actor)?;
     let current = boolean(vm, actor, "bHardAttach", HARD)?;
     let new = value.unwrap_or(current);
     if new == current {
