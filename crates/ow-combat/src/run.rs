@@ -453,13 +453,21 @@ fn run_script_behavior(
 }
 
 /// A provider over `definition`, with the handlers of `which` (module documentation) and registered on its consumer.
+/// When `preflight` is `Some((event, payload))` in `ParityMode::Off`, validates the payload binding BEFORE registering
+/// a consumer PID so a preflight `NotYet` leaves neither a new PID in `Kernel` nor a cached provider entry.
 fn make_provider(
     vm: &mut Vm,
     definition: ObjRef,
     pawn: ObjRef,
     which: Which,
+    preflight: Option<(&str, &[PayloadElement])>,
 ) -> Result<Provider, VmError> {
     let mut p = Provider::new(vm, definition).map_err(provider_error)?;
+    if vm.parity == ParityMode::Off
+        && let Some((event_name, elems)) = preflight
+    {
+        p.check_payload(event_name, elems).map_err(provider_error)?;
+    }
     let script = move |vm: &mut Vm, p: &mut Provider, id: BehaviorId, _: &str| {
         run_script_behavior(vm, p, id, pawn, which).map_err(BehaviorError::Vm)
     };
@@ -626,6 +634,7 @@ fn with_provider<T>(
     pawn: ObjRef,
     which: Which,
     death: Option<ObjRef>,
+    preflight: Option<(&str, &[PayloadElement])>,
     f: impl FnOnce(&mut Vm, &mut Provider, &mut usize) -> Result<T, VmError>,
 ) -> Result<Option<T>, VmError> {
     let service = providers(vm)?;
@@ -650,7 +659,7 @@ fn with_provider<T>(
         Some(pair) => pair,
         None => {
             let made = definition_of(vm, pawn, which, death)
-                .and_then(|d| make_provider(vm, d, pawn, which));
+                .and_then(|d| make_provider(vm, d, pawn, which, preflight));
             match made {
                 Ok(p) => {
                     let reported = p.trace.len();
@@ -831,22 +840,25 @@ fn fire_or_defer(
     outputs: &DetMap<String, String>,
     payload: Option<&[PayloadElement]>,
 ) -> Result<bool, VmError> {
-    let done = with_provider(vm, pawn, which, death, |vm, p, reported| {
+    let preflight = payload.map(|elems| (name, elems));
+    let done = with_provider(vm, pawn, which, death, preflight, |vm, p, reported| {
         if let Some(elems) = payload {
             p.check_payload(name, elems).map_err(provider_error)?;
-            let p_before = p.state_snapshot();
-            if let Err(e) = p.fire_event_with(vm, name, outputs, 0, Some(elems)) {
-                let err = provider_error(e);
-                return Err(match err {
-                    VmError::NotYet(n) if p.state_snapshot() != p_before => {
-                        n.after_partial_writes().into()
-                    }
-                    other => other,
-                });
-            }
+        }
+        let p_before = p.state_snapshot();
+        let fire_res = if let Some(elems) = payload {
+            p.fire_event_with(vm, name, outputs, 0, Some(elems))
         } else {
             p.fire_event(vm, name, outputs, -1, &[])
-                .map_err(provider_error)?;
+        };
+        if let Err(e) = fire_res {
+            let err = provider_error(e);
+            return Err(match err {
+                VmError::NotYet(n) if vm.parity == ParityMode::Off && p.state_snapshot() != p_before => {
+                    n.after_partial_writes().into()
+                }
+                other => other,
+            });
         }
         report_lines(vm, p, reported)
     })?;
@@ -980,7 +992,7 @@ fn set_sequence(vm: &mut Vm, pawn: ObjRef, name: &str, on: bool) -> Result<bool,
     let mut changed = false;
     as_raise(vm, |vm| {
         // As the C++ step, the lines its events add are not listed here (a later raise of the provider lists them).
-        changed = with_provider(vm, pawn, Which::Class, None, |vm, p, _| {
+        changed = with_provider(vm, pawn, Which::Class, None, None, |vm, p, _| {
             p.set_sequence_enabled(vm, name, on).map_err(provider_error)
         })?
         .unwrap_or(false);

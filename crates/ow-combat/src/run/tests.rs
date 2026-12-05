@@ -4335,3 +4335,216 @@ fn sol_r1_combat_owned_ai_event_routes_to_ai_provider_with_killed_payload_despit
         .unwrap();
     assert_eq!(death_kill_count, 0, "cached Which::Death provider must not receive AI events");
 }
+
+/// Cross-lane pre-Sol #889 audit regressions:
+/// 1. Med: `fire_or_defer`'s `payload: None` branch (`WillowAIDefinition.OnRevivedPlayerMaster` via `Owner::Crate`)
+///    must snapshot `Provider::state_snapshot()` and mark an escaping `NotYet` with `after_partial_writes` when
+///    provider-only state mutated (even with 0 VM heap writes).
+/// 2. Low: a cold `Which::Ai(ai_def)` whose `check_payload` refuses with `NotYet` must NOT allocate a consumer PID
+///    in `Kernel` or leave a cached entry in `Providers::held`.
+#[test]
+fn combat_owned_ai_none_payload_marks_provider_partial_writes_and_cold_payload_preflight_leaves_no_cache() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    // 1. Provider for OnRevivedPlayerMaster (payload: None) whose behavior refuses with NotYet (0 heap writes).
+    let revive_seq = Seq {
+        name: "ReviveSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnRevivedPlayerMaster", (0, 1))],
+        behaviors: vec![beh("ReviveRefuse", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, -1, 0.0)],
+        ..Seq::default()
+    };
+    // 2. Provider for OnKilledPawn binding `BVAR_NamedKismetVariable` so `check_payload` returns `NotYet::not_read`.
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let bad_seq = Seq {
+        name: "BadPayloadSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_ev],
+        behaviors: vec![beh("NeverRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyAiPawn2", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let holder_cls = d.cls("ToyHolder2", object);
+    d.prop("Object", holder_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyReviveFail", provider_package(&Spec::new("ToyReviveFail", vec![revive_seq], vec![]))),
+        ("ToyBadPayload", provider_package(&Spec::new("ToyBadPayload", vec![bad_seq], vec![]))),
+    ]);
+    files.push(("AuditAiFixes.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-audit889-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.on_behavior_event = Some(Rc::new(raise_behavior_event));
+    })
+    .unwrap();
+
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    let holder_id = vm.find_class("AuditAiFixes.ToyHolder2").unwrap();
+    let n_pid = vm.space.names.intern("PID");
+    let handle_st = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(n_pid, PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle_out = PropertyDecl::new(
+        vm.space.names.intern("ConsumerHandle"),
+        PropKind::Struct(handle_st),
+    )
+    .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(
+        vm.space.names.intern("Killed"),
+        PropKind::Object { class: obj_cls },
+    );
+    let f_on_revived = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_REVIVED_PLAYER_MASTER).unwrap(),
+                "WillowAIDefinition.OnRevivedPlayerMaster(out BehaviorConsumerHandle)",
+            )
+            .with_owner(holder_id)
+            .with_params(vec![p_handle_out.clone()]),
+        )
+        .unwrap();
+    let f_on_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(holder_id)
+            .with_params(vec![p_handle_out, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let pawn = make(&mut vm, "AuditAiFixes.ToyAiPawn2");
+    let victim = make(&mut vm, "AuditAiFixes.ToyAiPawn2");
+    let revive_bpd = def(&mut vm, "ToyReviveFail");
+    let bad_bpd = def(&mut vm, "ToyBadPayload");
+    let revive_holder = make(&mut vm, "AuditAiFixes.ToyHolder2");
+    let bad_holder = make(&mut vm, "AuditAiFixes.ToyHolder2");
+    crate::hit::access::set(&mut vm, revive_holder, "BehaviorProviderDefinition", Value::Object(Some(revive_bpd)))
+        .unwrap();
+    crate::hit::access::set(&mut vm, bad_holder, "BehaviorProviderDefinition", Value::Object(Some(bad_bpd))).unwrap();
+
+    // Claim PID 200 for the combat-owned consumer; PID 1 remains free so we can detect any unwanted register_consumer.
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 200).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_st,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(|_vm, _p, _id, _ev| {
+            Err(BehaviorError::Vm(
+                ow_core::NotYet::not_read("revive handler refusal", "NATIVE_L3_L5_TAIL.md").into(),
+            ))
+        }),
+    )
+    .unwrap();
+
+    // Pre-decode both BPDs so their subobjects are resident while both Which::Ai providers stay cold in Providers.
+    let _ = ow_behavior::provider::decode(&mut vm, bad_bpd).unwrap();
+    let _ = ow_behavior::provider::decode(&mut vm, revive_bpd).unwrap();
+
+    // Case 1 (Low): Cold Which::Ai(bad_holder) fails check_payload BEFORE register_consumer or caching in Providers.
+    assert!(kernel_natives::owner_of(&vm, 1).unwrap().is_none(), "PID 1 must start free");
+    let err_pre = vm
+        .call(
+            f_on_killed,
+            Some(bad_holder),
+            vec![handle_val.clone(), Value::Object(Some(victim))],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err_pre, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "cold check_payload refusal must stay unmarked NotYet: {err_pre:?}"
+    );
+    assert!(
+        kernel_natives::owner_of(&vm, 1).unwrap().is_none(),
+        "cold check_payload refusal must not allocate a consumer PID in Kernel"
+    );
+    assert!(
+        !providers(&vm)
+            .unwrap()
+            .borrow()
+            .held
+            .contains_key(&(pawn, Which::Ai(bad_holder))),
+        "cold check_payload refusal must not leave a cached provider in Providers::held"
+    );
+
+    // Case 2 (Med): OnRevivedPlayerMaster (payload: None) mutates provider trigger_count before handler refuses with
+    // NotYet (0 heap writes, 0 loads, 0 draws) -> fire_or_defer must mark the escaping NotYet with after_partial_writes.
+    let vm_marks = |vm: &Vm| {
+        (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        )
+    };
+    let marks_before = vm_marks(&vm);
+    let err_revive = vm
+        .call(f_on_revived, Some(revive_holder), vec![handle_val])
+        .unwrap_err();
+    assert_eq!(vm_marks(&vm), marks_before, "0 VM writes/draws/loads occurred — only provider state moved");
+    assert!(
+        matches!(&err_revive, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what)),
+        "OnRevivedPlayerMaster provider-only mutation before NotYet must carry after_partial_writes: {err_revive:?}"
+    );
+    let revive_triggers = providers(&vm)
+        .unwrap()
+        .borrow()
+        .held
+        .get(&(pawn, Which::Ai(revive_holder)))
+        .and_then(|h| h.provider.as_ref())
+        .map(|p| p.event_trigger_count("OnRevivedPlayerMaster"))
+        .unwrap();
+    assert_eq!(revive_triggers, 1, "provider trigger_count moved before handler refused");
+}
