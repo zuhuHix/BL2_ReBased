@@ -568,3 +568,225 @@ fn a_bad_default_grade_and_an_unknown_branch_are_refused() {
     assert_eq!(tree.unlocked(99, 0), None);
     assert_eq!(tree.unlocked(0, 0), Some(true));
 }
+
+/// Helper: declares `AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` on `WillowGame.PlayerSkillTree`.
+fn declare_query_natives(vm: &mut Vm) -> (ow_object::ids::FuncId, ow_object::ids::FuncId, ow_object::ids::FuncId) {
+    let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let object = vm.find_class("Core.Object").unwrap();
+    let obj_kind = PropKind::Object { class: object };
+    let byte_kind = PropKind::Byte { enum_: None };
+
+    let p_type = PropertyDecl::new(vm.space.names.intern("SkillType"), byte_kind.clone()).with_flags(PropertyDecl::PARAM);
+    let p_out = PropertyDecl::new(vm.space.names.intern("SkillDef"), obj_kind.clone())
+        .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT);
+    let all_of_type = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse(ALL_SKILLS_OF_TYPE).unwrap(),
+                "PlayerSkillTree.AllSkillsOfType(byte,object)",
+            )
+            .with_owner(class)
+            .with_params(vec![p_type, p_out]),
+        )
+        .unwrap();
+
+    let p_out_all = PropertyDecl::new(vm.space.names.intern("SkillDef"), obj_kind)
+        .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT);
+    let all_skills = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse(ALL_SKILLS).unwrap(),
+                "PlayerSkillTree.AllSkills(object)",
+            )
+            .with_owner(class)
+            .with_params(vec![p_out_all]),
+        )
+        .unwrap();
+
+    let trained = declare(vm, HAS_TRAINED_OF_TYPE, vec![byte_kind], Some(PropKind::Bool));
+    (all_of_type, all_skills, trained)
+}
+
+/// NATIVE_L3_L5_TAIL.md §3: a freshly allocated, uninitialized `PlayerSkillTree` yields 0 iterations (`OutSkill = None`)
+/// for `AllSkillsOfType` and `AllSkills` and returns `false` for `HasTrainedASkillOfType` across all 5 `ESkillType`
+/// values including `Proficiency`, while `UpgradeSkill`/`GetActionSkill`/etc. still refuse with `NotRead`.
+#[test]
+fn uninitialized_tree_iterators_and_has_trained_yield_empty_and_false() {
+    use ow_vm::api::{Arg, NativeCall, audit_new_vms};
+
+    let mut t = build();
+    let space = std::mem::take(&mut t.fx.w.space);
+    audit_new_vms(true);
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    audit_new_vms(false);
+
+    let (all_of_type, all_skills, trained) = declare_query_natives(&mut vm);
+    let object = vm.find_class("Core.Object").unwrap();
+    let up = declare(
+        &mut vm,
+        "WillowGame.PlayerSkillTree.UpgradeSkill",
+        vec![PropKind::Object { class: object }],
+        Some(PropKind::Bool),
+    );
+    let init_fn = declare(
+        &mut vm,
+        "WillowGame.PlayerSkillTree.Initialize",
+        vec![PropKind::Object { class: object }],
+        None,
+    );
+
+    // Register BOTH init::Pack (as combat-run does) and tree::Pack: idempotent, zero duplicate iterators, zero shadows.
+    init::Pack.register(&mut vm).unwrap();
+    Pack.register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty(), "shadows: {:?}", vm.native_shadows());
+
+    let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let tree_obj = vm.instantiate(class, "FreshTree").unwrap();
+
+    let writes_before = vm.space.heap.committed_writes();
+
+    // Every ESkillType 0..=4 including Proficiency (4) yields 0 items and false with 0 heap writes.
+    let it_of_type = vm.iterator_for(all_of_type).expect("AllSkillsOfType bound");
+    for skill_type in 0u8..=4u8 {
+        let mut call = NativeCall::new(
+            &mut vm,
+            all_of_type,
+            Some(tree_obj),
+            vec![Arg::new(Value::Byte(skill_type), false, true), Arg::new(Value::None, true, true)],
+        );
+        let res = it_of_type(&mut call).unwrap();
+        assert_eq!(res.out_param, 1);
+        assert!(res.items.is_empty(), "skill_type={skill_type}");
+
+        assert_eq!(
+            vm.call(trained, Some(tree_obj), vec![Value::Byte(skill_type)]).unwrap().ret,
+            Value::Bool(false),
+            "skill_type={skill_type}"
+        );
+    }
+
+    let it_all = vm.iterator_for(all_skills).expect("AllSkills bound");
+    let mut call = NativeCall::new(
+        &mut vm,
+        all_skills,
+        Some(tree_obj),
+        vec![Arg::new(Value::None, true, true)],
+    );
+    let res = it_all(&mut call).unwrap();
+    assert_eq!(res.out_param, 0);
+    assert!(res.items.is_empty());
+
+    // Out-of-bounds SkillType byte -> VmError::Script.
+    let mut bad_call = NativeCall::new(
+        &mut vm,
+        all_of_type,
+        Some(tree_obj),
+        vec![Arg::new(Value::Byte(5), false, true), Arg::new(Value::None, true, true)],
+    );
+    assert!(matches!(it_of_type(&mut bad_call), Err(VmError::Script { .. })));
+    assert!(matches!(
+        vm.call(trained, Some(tree_obj), vec![Value::Byte(5)]),
+        Err(VmError::Script { .. })
+    ));
+
+    // Uninitialized UpgradeSkill still refuses with NotRead.
+    assert!(matches!(
+        vm.call(up, Some(tree_obj), vec![Value::Object(Some(t.action))]),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+
+    assert_eq!(vm.space.heap.committed_writes(), writes_before, "preflight & empty queries wrote nothing");
+
+    // Once initialized: AllSkillsOfType yields skills of that type (and Proficiency still NotRead without proficiencies).
+    vm.call(init_fn, Some(tree_obj), vec![Value::Object(Some(t.tree))]).unwrap();
+    let mut call_action = NativeCall::new(
+        &mut vm,
+        all_of_type,
+        Some(tree_obj),
+        vec![Arg::new(Value::Byte(1), false, true), Arg::new(Value::None, true, true)],
+    );
+    let action_items = it_of_type(&mut call_action).unwrap().items;
+    assert_eq!(action_items, vec![Value::Object(Some(t.action))]);
+
+    let mut call_prof = NativeCall::new(
+        &mut vm,
+        all_of_type,
+        Some(tree_obj),
+        vec![Arg::new(Value::Byte(4), false, true), Arg::new(Value::None, true, true)],
+    );
+    assert!(matches!(
+        it_of_type(&mut call_prof),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+}
+
+/// NATIVE_L3_L5_TAIL.md §3: unloaded `PlayerSkillTree` refuses with `NotRead` before writing, and `ParityMode::Reference`
+/// binds none of `AllSkillsOfType`, `AllSkills`, or `HasTrainedASkillOfType`.
+#[test]
+fn uninitialized_tree_unloaded_not_read_and_reference_unchanged() {
+    use ow_vm::api::{Arg, NativeCall};
+
+    let mut t = build();
+    let space = std::mem::take(&mut t.fx.w.space);
+    let mut vm_ref = Vm::new(
+        space.clone(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Reference,
+    );
+    let (all_of_type_r, all_skills_r, trained_r) = declare_query_natives(&mut vm_ref);
+    init::Pack.register(&mut vm_ref).unwrap();
+    Pack.register(&mut vm_ref).unwrap();
+    assert!(vm_ref.iterator_for(all_of_type_r).is_none(), "Reference leaves AllSkillsOfType unbound");
+    assert!(vm_ref.iterator_for(all_skills_r).is_none(), "Reference leaves AllSkills unbound");
+    assert!(!vm_ref.is_bound(trained_r), "Reference leaves HasTrainedASkillOfType unbound");
+
+    // Short-slot (unloaded stand-in) receiver in Off -> NotRead.
+    let mut vm = Vm::new(
+        space,
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let (all_of_type, all_skills, trained) = declare_query_natives(&mut vm);
+    init::Pack.register(&mut vm).unwrap();
+    let class = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let unloaded = vm.instantiate(class, "UnloadedTree").unwrap();
+    // Simulate a slotless unloaded stand-in by adding a property or using a subclass with slots then truncating.
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    let sub_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.ToyPlayerSkillTree",
+            Some(class),
+            vec![PropertyDecl::new(vm.space.names.intern("Extra"), PropKind::Object { class: obj_cls })],
+        )
+        .unwrap();
+    let standin = vm.instantiate(sub_cls, "Standin").unwrap();
+    vm.space.heap.get_mut(standin).unwrap().slots.clear();
+    let _ = unloaded;
+
+    let it_of_type = vm.iterator_for(all_of_type).unwrap();
+    let mut c1 = NativeCall::new(
+        &mut vm,
+        all_of_type,
+        Some(standin),
+        vec![Arg::new(Value::Byte(0), false, true), Arg::new(Value::None, true, true)],
+    );
+    assert!(matches!(it_of_type(&mut c1), Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead));
+
+    let it_all = vm.iterator_for(all_skills).unwrap();
+    let mut c2 = NativeCall::new(&mut vm, all_skills, Some(standin), vec![Arg::new(Value::None, true, true)]);
+    assert!(matches!(it_all(&mut c2), Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead));
+
+    assert!(matches!(
+        vm.call(trained, Some(standin), vec![Value::Byte(0)]),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+}

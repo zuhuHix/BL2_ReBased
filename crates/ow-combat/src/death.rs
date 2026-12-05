@@ -87,6 +87,11 @@ pub(crate) fn bind_presentation_no_ops(vm: &mut Vm) -> Result<(), VmError> {
         if path == crate::bleed_natives::STOP_SOUNDS && vm.parity == ow_core::ParityMode::Off {
             continue;
         }
+        // In Off, SetVehicleRBActorEnabled has its own rule (crate::l3_l5_tail, NATIVE_L3_L5_TAIL.md §4.5; lane
+        // IMPL-L3-L5-TAIL-AND-UNINIT-SKILL-TREE); Reference keeps this no-op.
+        if path == crate::l3_l5_tail::SET_VEHICLE_RB_ACTOR_ENABLED && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     Ok(())
