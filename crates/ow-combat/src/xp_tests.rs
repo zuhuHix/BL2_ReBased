@@ -1416,3 +1416,48 @@ fn apply_exp_level_up_wraps_mid_loop_not_yet_with_after_partial_writes() {
     }
     assert_eq!(calls.get(), 2);
 }
+
+/// Pre-Sol audit (#852):
+/// 1. `award_combat_experience_to_party_off` propagates `resolve_exp_pool_off` errors in preflight (no `.ok()`
+///    swallowing), so a cold `ExpPool` on player 2 refuses write-free BEFORE player 1 receives any XP.
+/// 2. `apply_exp_points_to_exp_level_off` checks `PRI.LevelUpCount` overflow in preflight (when not suppressed)
+///    BEFORE invoking `ExpLevelUp`, keeping heap writes at 0 on overflow.
+#[test]
+fn pre_sol_preflight_propagates_party_exp_pool_error_and_level_up_count_overflow_write_free() {
+    let mut x = fx();
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let (wpc1, pri1, _pawn1, pool1) = x.player(1, 0);
+    let (wpc2, pri2, _pawn2, _pool2) = x.player(1, 1);
+    let enemy = x.enemy(1);
+    // Replace player 2's pool slot (index 1) with a cold (unloaded) ExpPool handle.
+    let cold_pool = x.lazy("WillowGame.ExperienceResourcePool");
+    let mgr = x.pool_mgr;
+    x.set_at(mgr, "ResourcePools", 1, Value::Object(Some(cold_pool)));
+    let _ = wpc2;
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri1)), Value::Object(Some(pri2))]));
+
+    let before_party = x.marks();
+    let err = x
+        .vm
+        .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc1)), Value::Object(Some(enemy))])
+        .unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert!(!n.what.starts_with("stopped after partial writes: "), "must fail in preflight: {n}");
+        }
+        other => panic!("expected NotYet for cold ExpPool on player 2, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before_party, "player 1 must receive zero writes when player 2 has cold ExpPool");
+    assert_eq!(x.get(pool1, "CurrentValue"), Value::Float(0.0));
+
+    // Case 2: PRI.LevelUpCount == i32::MAX must fail write-free in preflight before ExpLevelUp runs.
+    x.set(pri1, "LevelUpCount", Value::Int(i32::MAX));
+    x.set(pri1, "ExpLevel", Value::Int(1));
+    x.set(pri1, "ExpPointsNextLevelAt", Value::Int(100));
+    x.set(pool1, "CurrentValue", Value::Float(250.0));
+    let before_ovf = x.marks();
+    let err = apply_exp_points_to_exp_level_off(&mut x.vm, pool1, false).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("LevelUpCount overflow")), "{err:?}");
+    assert_eq!(x.marks(), before_ovf, "LevelUpCount overflow must refuse write-free before calling ExpLevelUp");
+    assert_eq!(x.get(pri1, "ExpLevel"), Value::Int(1));
+}

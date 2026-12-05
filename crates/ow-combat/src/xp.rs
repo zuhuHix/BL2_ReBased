@@ -1059,11 +1059,17 @@ pub fn award_combat_experience_to_party_off(
         targets.push(PartyTarget { wpc: owner, base_share, player_level, pt_mult, balanced_fn, earn_fn });
     }
 
-    // Preflight headless presentation opt-in before crediting any player when telemetry or ExpEarn will run.
+    // Preflight headless presentation opt-in and every target's ExpPool before crediting any player.
     if !targets.is_empty() && enemy_level_fn.is_some() {
         require_headless_presentation(vm)?;
     }
-    if targets.iter().any(|t| resolve_exp_pool_off(vm, t.wpc).ok().flatten().is_some()) {
+    let mut any_exp_pool = false;
+    for t in &targets {
+        if resolve_exp_pool_off(vm, t.wpc)?.is_some() {
+            any_exp_pool = true;
+        }
+    }
+    if any_exp_pool {
         require_headless_presentation(vm)?;
     }
 
@@ -1402,7 +1408,7 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     // Write-free preflight of all required pool, controller, and PRI fields before any mutation.
     preflight_snapshot_exp_pool_off(vm, pool)?;
     // Fitted guard flag (reconciled #848 §2.4 step 5, UNVERIFIED (fitted)): WillowPlayerController.bSuppressCoopLevelUpDing.
-    let _ = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
+    let suppress_before = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
     let _ = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
 
     let current = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
@@ -1432,7 +1438,10 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
                 .prop(pri_class, "LevelUpCount")
                 .ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
             let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
-            if let Some(next_count) = count.checked_add(1) {
+            if !suppress_before {
+                let next_count = count
+                    .checked_add(1)
+                    .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
                 vm.space
                     .heap
                     .check_write_in(&vm.space.classes, pri, PropAddr::scalar(p_lvl_cnt), &[], &Value::Int(next_count))
