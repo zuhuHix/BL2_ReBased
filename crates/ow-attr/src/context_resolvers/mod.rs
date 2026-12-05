@@ -31,7 +31,7 @@ mod tests;
 
 pub use actors::{
     Actor, Controller, GameInfo, NoContextNeeded, OffHandWeapon, Pawn, PlayerController,
-    PlayerReplicationInfo, Weapon, WillowMind, controller_of,
+    PlayerReplicationInfo, Weapon, WillowMind, controller_of, controller_of_read_only,
 };
 pub use balanced::{
     BALANCED_ACTOR_INTERFACE, BalancedActor, implements_interface, implements_interface_read_only,

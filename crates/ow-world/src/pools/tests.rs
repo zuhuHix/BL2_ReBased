@@ -4893,4 +4893,257 @@ mod resource_pool_gaps {
             }
         });
     }
+
+    #[test]
+    fn sol_r3_set_health_reference_caches_pool_before_world_time_failure() {
+        run(|| {
+            for mode in [ParityMode::Reference, ParityMode::Off] {
+                let mut x = fx_mode(mode);
+                let (ctrl, mgr) = x.controller_with_manager("Controller");
+                let pool = x.pool("ResourcePool");
+                x.setf(pool, "MaxValue", 100.0);
+                x.setf(pool, "CurrentValue", 50.0);
+                x.set(pool, "PoolGUID", Value::Byte(7));
+                set_slot(&mut x.vm().space, mgr, 0, Some(pool)).unwrap();
+
+                let pawn = x.new_obj("Pawn");
+                x.set(pawn, "Controller", Value::Object(Some(ctrl)));
+                let uncached = x.ref_value(PoolRef::new(Some(mgr), 0, 7, None));
+                x.set(pawn, "HealthPool", uncached);
+
+                // Break WorldInfo.TimeSeconds so world_time(vm) fails when reading it.
+                let wi = x.wi;
+                x.vm().space.heap.get_mut(wi).unwrap().slots.clear();
+
+                let before_writes = x.vm().space.heap.committed_writes();
+                let err = x
+                    .call("Pawn.SetHealth", Some(pawn), vec![Value::Float(42.0)])
+                    .unwrap_err();
+                assert!(matches!(err, VmError::Heap(_)), "{mode:?}: expected TimeSeconds read error, got {err:?}");
+                if mode == ParityMode::Reference {
+                    assert_eq!(
+                        x.read(&x.get(pawn, "HealthPool")).data,
+                        Some(pool),
+                        "ParityMode::Reference must preserve cache-first order (HealthPool.Data populated before TimeSeconds failure)"
+                    );
+                } else {
+                    assert_eq!(
+                        x.read(&x.get(pawn, "HealthPool")).data,
+                        None,
+                        "ParityMode::Off must leave HealthPool.Data uncached when prepare_set_current fails on TimeSeconds"
+                    );
+                    assert_eq!(x.vm().space.heap.committed_writes(), before_writes);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn sol_r3_read_only_property_hops_check_residency_and_preserve_class_exits() {
+        use ow_object::heap::Origin;
+        run(|| {
+            let mut x = fx_mode_with_attrs(ParityMode::Off, Rc::new(AttributeSystem::standard().unwrap()));
+            let obj_cls = x.vm().find_class("Engine.Object").unwrap();
+            let pawn_cls = x.vm().find_class("Engine.Pawn").unwrap();
+            let actor_cls = x.vm().find_class("Engine.Actor").unwrap();
+            let weapon_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Engine.Weapon", Some(actor_cls), Vec::new())
+                .unwrap();
+            let weapon_res_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Engine.WeaponAttributeContextResolver", Some(obj_cls), Vec::new())
+                .unwrap();
+            let offhand_res_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Engine.OffHandWeaponAttributeContextResolver", Some(obj_cls), Vec::new())
+                .unwrap();
+            let ctrl_res_cls = x.vm().find_class("Engine.ControllerAttributeContextResolver").unwrap();
+
+            let weapon_res = x.vm().space.alloc(weapon_res_cls, "WeaponRes", None, Origin::Runtime).unwrap();
+            let offhand_res = x.vm().space.alloc(offhand_res_cls, "OffHandRes", None, Origin::Runtime).unwrap();
+            let ctrl_res = x.vm().space.alloc(ctrl_res_cls, "CtrlRes", None, Origin::Runtime).unwrap();
+
+            // 1. Resident controller pointing to an unloaded/slotless Pawn via Controller.Pawn:
+            //    Weapon & OffHandWeapon resolvers must refuse load-free with NotRead (NOT HeapError::SlotMissing).
+            let (ctrl, _mgr) = x.controller_with_manager("Controller");
+            let slotless_pawn = x
+                .vm()
+                .space
+                .alloc_stand_in(pawn_cls, "UnloadedPawn", Origin::Default { class: pawn_cls })
+                .unwrap();
+            x.set(ctrl, "Pawn", Value::Object(Some(slotless_pawn)));
+
+            for (label, resolver_obj) in [("Weapon", weapon_res), ("OffHandWeapon", offhand_res)] {
+                let res = x.new_obj("ResourceDefinition");
+                x.set(res, "ResourceContextResolver", Value::Object(Some(resolver_obj)));
+                let before = Counters::read(x.vm());
+                let err = x
+                    .vm()
+                    .engine_query(EngineQuery::ResourcePool { resource: res }, ctrl)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unloaded or slotless")),
+                    "{label}: expected load-free NotRead on unloaded intermediate Pawn, got {err:?}"
+                );
+                assert_eq!(Counters::read(x.vm()), before, "{label}: 0 writes and 0 loads on refusal");
+            }
+
+            // 2. Resident Actor pointing to an unloaded/slotless Instigator via Actor.Instigator:
+            //    ControllerAttributeContextResolver must refuse load-free with NotRead (NOT SlotMissing).
+            let actor = x.new_obj("Actor");
+            x.set(actor, "Instigator", Value::Object(Some(slotless_pawn)));
+            let res_ctrl = x.new_obj("ResourceDefinition");
+            x.set(res_ctrl, "ResourceContextResolver", Value::Object(Some(ctrl_res)));
+            let before = Counters::read(x.vm());
+            let err = x
+                .vm()
+                .engine_query(EngineQuery::ResourcePool { resource: res_ctrl }, actor)
+                .unwrap_err();
+            assert!(
+                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unloaded or slotless")),
+                "Controller hop: expected load-free NotRead on unloaded Instigator, got {err:?}"
+            );
+            assert_eq!(Counters::read(x.vm()), before, "Controller hop: 0 writes and 0 loads");
+
+            // 3. Class-only early exits preserved without touching slots:
+            //    (a) unloaded/slotless Weapon under WeaponAttributeContextResolver resolves to itself (then non-provider -> Ok(None));
+            //    (b) unloaded/slotless non-Actor under ControllerAttributeContextResolver returns Ok(None).
+            let slotless_weapon = x
+                .vm()
+                .space
+                .alloc_stand_in(weapon_cls, "UnloadedWeapon", Origin::Default { class: weapon_cls })
+                .unwrap();
+            let res_wpn = x.new_obj("ResourceDefinition");
+            x.set(res_wpn, "ResourceContextResolver", Value::Object(Some(weapon_res)));
+            let before_w = Counters::read(x.vm());
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_wpn }, slotless_weapon).unwrap(),
+                None,
+                "Weapon class-only early exit must not fail on slotless Weapon"
+            );
+            assert_eq!(Counters::read(x.vm()), before_w);
+
+            let slotless_obj = x
+                .vm()
+                .space
+                .alloc_stand_in(obj_cls, "UnloadedThing", Origin::Default { class: obj_cls })
+                .unwrap();
+            let before_o = Counters::read(x.vm());
+            assert_eq!(
+                x.vm().engine_query(EngineQuery::ResourcePool { resource: res_ctrl }, slotless_obj).unwrap(),
+                None,
+                "Controller non-Actor class-only exit must return Ok(None) without failing on slotless Object"
+            );
+            assert_eq!(Counters::read(x.vm()), before_o);
+        });
+    }
+
+    #[test]
+    fn sol_r3_read_only_player_controller_dispatches_explicit_handler_and_refuses_unpaired() {
+        use ow_object::heap::Origin;
+        run(|| {
+            // Helper: build a World with a registered PlayerControllerAttributeContextResolver, a mapped controller
+            // holding a pool, and custom WorldQuery PlayerController registration.
+            let build_world = |with_read_only: bool| {
+                let dir = std::env::temp_dir().join(format!(
+                    "ow-pools-sol-r3-pc-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let bytes = package();
+                let willow = willow_package();
+                let defs = DefStore::from_synthetic(
+                    &dir,
+                    &[("Engine.upk", &bytes), ("WillowGame.upk", &willow)],
+                    IdentityPolicy::FirstInScanOrder,
+                    ParityMode::Off,
+                )
+                .unwrap();
+                let attrs = Rc::new(AttributeSystem::standard().unwrap());
+                let mut vm = Vm::new(ObjectSpace::new(), defs, attrs, ParityMode::Off);
+                let obj_cls = vm.find_class("Engine.Object").unwrap();
+                let pc_res_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.PlayerControllerAttributeContextResolver", Some(obj_cls), Vec::new())
+                    .unwrap();
+                let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+                let mgr_cls = vm.find_class("Engine.ResourcePoolManager").unwrap();
+                let pool_cls = vm.find_class("Engine.ResourcePool").unwrap();
+                let res_cls = vm.find_class("Engine.ResourceDefinition").unwrap();
+
+                let query = crate::query::install(&mut vm).unwrap();
+                let actor_cls = vm.find_class("Engine.Actor").unwrap();
+                let _actors = vm.add_service(Actors::new(actor_cls)).unwrap();
+                super::Pack.register(&mut vm).unwrap();
+
+                let source = vm.space.alloc(obj_cls, "Source", None, Origin::Runtime).unwrap();
+                let mapped_ctrl = vm.space.alloc(ctrl_cls, "MappedCtrl", None, Origin::Runtime).unwrap();
+                let mgr = vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
+                let pool = vm.space.alloc(pool_cls, "Pool", None, Origin::Runtime).unwrap();
+                let res = vm.space.alloc(res_cls, "Res", None, Origin::Runtime).unwrap();
+                let pc_res = vm.space.alloc(pc_res_cls, "PcRes", None, Origin::Runtime).unwrap();
+
+                set_field(&mut vm.space, mapped_ctrl, "ResourcePoolManager", Value::Object(Some(mgr))).unwrap();
+                set_field(&mut vm.space, res, "ResourceContextResolver", Value::Object(Some(pc_res))).unwrap();
+                set_slot(&mut vm.space, mgr, 0, Some(pool)).unwrap();
+                vm.service::<PoolMaps>().unwrap().borrow_mut().set(mgr, res, 0);
+
+                let ord: crate::query::QueryFn = Rc::new(move |_, s, _| {
+                    Ok((s == source).then_some(mapped_ctrl))
+                });
+                if with_read_only {
+                    let ro: crate::query::ReadOnlyQueryFn = Rc::new(move |_, s, _, _| {
+                        Ok((s == source).then_some(mapped_ctrl))
+                    });
+                    query
+                        .borrow_mut()
+                        .register_with_read_only(QueryKind::PlayerController, ord, ro)
+                        .unwrap();
+                } else {
+                    query.borrow_mut().register(QueryKind::PlayerController, ord).unwrap();
+                }
+                (vm, dir, source, res, pool)
+            };
+
+            // Part A: custom handler registered WITH read-only counterpart honors the mapped controller's pool.
+            {
+                let (mut vm, dir, source, res, pool) = build_world(true);
+                let before = Counters::read(&vm);
+                let found = vm
+                    .engine_query(EngineQuery::ResourcePool { resource: res }, source)
+                    .unwrap();
+                assert_eq!(
+                    found,
+                    Some(pool),
+                    "nested read-only PlayerController query must dispatch explicit read-only handler"
+                );
+                assert_eq!(Counters::read(&vm), before, "0 writes / 0 loads");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // Part B: custom handler registered WITHOUT read-only counterpart returns typed NotPorted refusal.
+            {
+                let (mut vm, dir, source, res, _pool) = build_world(false);
+                let before = Counters::read(&vm);
+                let err = vm
+                    .engine_query(EngineQuery::ResourcePool { resource: res }, source)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("no read-only implementation")),
+                    "unpaired PlayerController handler must refuse NotPorted, got {err:?}"
+                );
+                assert_eq!(Counters::read(&vm), before, "0 writes / 0 loads");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+    }
 }

@@ -1434,6 +1434,15 @@ pub fn set_health(vm: &mut Vm, pawn: ObjRef, v: f32) -> Result<(), VmError> {
     } else {
         v
     };
+    if vm.parity == ParityMode::Reference {
+        if let Some(pool) = health_pool(&vm.space, pawn)? {
+            current_hook_refusal(vm, pool)?;
+        }
+        return match health_pool_cached(&mut vm.space, pawn)? {
+            Some(pool) => set_current(vm, pool, v),
+            None => set_field(&mut vm.space, pawn, "HealthVar", Value::Float(v)),
+        };
+    }
     // Prepare the pool update ONCE (prospective clamped value, shield preflight, and world time) BEFORE writing
     // the pawn's HealthPool cache, so caching never triggers a second preflight or an unmarked post-write refusal.
     let prepared = match health_pool(&vm.space, pawn)? {
@@ -1518,7 +1527,11 @@ struct ReadOnlyQueryWorld<'a> {
     actors: Option<&'a Rc<RefCell<Actors>>>,
 }
 
-fn world_gri(space: &ObjectSpace, actors: Option<&Rc<RefCell<Actors>>>) -> Result<Option<ObjRef>, AttrError> {
+fn world_gri(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    actors: Option<&Rc<RefCell<Actors>>>,
+) -> Result<Option<ObjRef>, AttrError> {
     let Some(a) = actors else {
         return Ok(None);
     };
@@ -1529,6 +1542,7 @@ fn world_gri(space: &ObjectSpace, actors: Option<&Rc<RefCell<Actors>>>) -> Resul
     let Some(wi) = wi else {
         return Ok(None);
     };
+    require_resident_in(space, defs, wi, "EngineQuery::ResourcePool(WorldInfo)")?;
     let cls = space.heap.get(wi).map_err(VmError::from)?.class;
     if space.prop(cls, "GRI").is_none() {
         return Ok(None);
@@ -1584,6 +1598,7 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
             None => None,
         };
         if let Some(info) = wi {
+            require_resident_in(self.space, self.defs, info, "EngineQuery::ResourcePool(WorldInfo)")?;
             let cls = self.space.heap.get(info).map_err(VmError::from)?.class;
             if self.space.prop(cls, "Game").is_some()
                 && let Some(game) = object(self.space, info, "Game")?
@@ -1607,16 +1622,21 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
 
     fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
         match q {
-            EngineQuery::GameReplicationInfo => world_gri(self.space, self.actors),
+            EngineQuery::GameReplicationInfo => world_gri(self.space, self.defs, self.actors),
             EngineQuery::PlayerController => {
                 let query = self
                     .query
                     .upgrade()
                     .ok_or_else(|| AttrError::World("the world query service was dropped".into()))?;
-                let has_handler = query
-                    .try_borrow()
-                    .map_err(|_| AttrError::World("the world query service is borrowed".into()))?
-                    .has_handler(QueryKind::PlayerController);
+                let (has_handler, ro_handler) = {
+                    let q_ref = query
+                        .try_borrow()
+                        .map_err(|_| AttrError::World("the world query service is borrowed".into()))?;
+                    (
+                        q_ref.has_handler(QueryKind::PlayerController),
+                        q_ref.read_only_handler(QueryKind::PlayerController),
+                    )
+                };
                 if !has_handler {
                     return Err(NotYet::layer_absent(
                         format!("engine query {q:?} from {source:?}"),
@@ -1625,9 +1645,14 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
                     )
                     .into());
                 }
-                ow_attr::context_resolvers::player_controller_of_read_only(
-                    self.space, self.defs, source,
-                )
+                let Some(ro) = ro_handler else {
+                    return Err(NotYet::not_ported(
+                        "read-only engine query PlayerController (registered handler has no read-only implementation)",
+                        GAPS_RECORD,
+                    )
+                    .into());
+                };
+                ro(q, source, self.space, self.defs)
             }
             other => Err(NotYet::not_ported(
                 format!("read-only engine query {other:?} inside EngineQuery::ResourcePool"),
@@ -1764,8 +1789,7 @@ fn resolve_resource_owner(
     let defs_ro = defs.as_deref();
     let resolver_path = ow_attr::eval::class_path(space, resolver);
     if resolver_path.eq_ignore_ascii_case("Engine.ControllerAttributeContextResolver") {
-        require_resident_in(space, defs_ro, source, "EngineQuery::ResourcePool(Source)")?;
-        return ow_attr::context_resolvers::controller_of(space, source);
+        return ow_attr::context_resolvers::controller_of_read_only(space, defs_ro, source);
     }
     // NATIVE_RESOURCE_POOL_GAPS.md section 3.2: resolves an Actor source to its WorldInfo's GRI (or world GRI),
     // returning None for non-Actor sources.
@@ -1784,7 +1808,7 @@ fn resolve_resource_owner(
                 return Ok(object(space, wi, "GRI")?);
             }
         }
-        return world_gri(space, actors);
+        return world_gri(space, defs_ro, actors);
     }
     // NATIVE_RESOURCE_POOL_GAPS.md section 3.2: resolves a Vehicle source to itself, or a Controller source whose
     // Pawn is a Vehicle to that Pawn; all other sources return None.
