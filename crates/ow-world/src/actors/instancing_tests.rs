@@ -410,3 +410,89 @@ fn collect_holder_refs_and_needs_repoint_propagate_layout_and_stale_errors() {
         "expected HeapError::Stale from repoint, got {err:?}"
     );
 }
+
+/// Hardening:
+/// 1. `ArrayProperty` carrying outer `CPF_NEED_CTOR_LINK` (as every cooked UE3 `TArray` does) with `inner_flags == 0`
+///    leaves non-component sub-objects shared, while `inner_flags` carrying `CPF_NEED_CTOR_LINK` instances them.
+/// 2. `apply_plan` stages all repoints before writing any slot, so a stale delegate on a copied component frees the
+///    copies without leaving `actor` holding dangling references to the freed copies.
+#[test]
+fn array_property_uses_inner_flags_and_apply_plan_repoints_atomically() {
+    let mut x = fx(true);
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let actor_cls = x.vm.space.classes.by_path("Test.ToyActor").unwrap();
+    let arr_holder_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.ArrayFlagActor",
+            Some(actor_cls),
+            vec![
+                PropertyDecl::new(
+                    x.vm.space.names.intern("PlainObjArray"),
+                    PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+                )
+                .with_flags(CPF_NEED_CTOR_LINK),
+                PropertyDecl::new(
+                    x.vm.space.names.intern("InstancedObjArray"),
+                    PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+                )
+                .with_flags(CPF_NEED_CTOR_LINK)
+                .with_inner_flags(CPF_NEED_CTOR_LINK),
+            ],
+        )
+        .unwrap();
+    let tmpl = x.vm.space.alloc(arr_holder_cls, "ArrTmpl", None, Origin::Runtime).unwrap();
+    let plain_sub = make(&mut x.vm, "Core.Object", "PlainSub", Some(tmpl));
+    let inst_sub = make(&mut x.vm, "Core.Object", "InstSub", Some(tmpl));
+    set(&mut x.vm, tmpl, "PlainObjArray", Value::Array(Rc::new(vec![obj(plain_sub)])));
+    set(&mut x.vm, tmpl, "InstancedObjArray", Value::Array(Rc::new(vec![obj(inst_sub)])));
+
+    let spawned = x.vm.space.alloc(arr_holder_cls, "ArrSpawned", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(spawned).unwrap().slots = x.vm.space.heap.get(tmpl).unwrap().slots.clone();
+    let pairs = instance_components(&mut x.vm, tmpl, spawned).unwrap();
+    assert_eq!(pairs.len(), 1, "only inner_flags CPF_NEED_CTOR_LINK sub-object is copied");
+    assert_eq!(pairs[0].0, inst_sub);
+    assert_eq!(get(&x.vm, spawned, "PlainObjArray"), Value::Array(Rc::new(vec![obj(plain_sub)])));
+    assert_eq!(get(&x.vm, spawned, "InstancedObjArray"), Value::Array(Rc::new(vec![obj(pairs[0].1)])));
+
+    // 2. Atomic repoint failure in apply_plan leaves actor slots untouched when a copy holds a stale delegate.
+    let mut x = fx(true);
+    let comp_cls = x.vm.space.classes.by_path("Test.ToyComponent").unwrap();
+    let stale_comp_cls = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.StaleDelComponent",
+            Some(comp_cls),
+            vec![PropertyDecl::new(x.vm.space.names.intern("BadCb"), PropKind::Delegate)],
+        )
+        .unwrap();
+    let bad_comp = x.vm.space.alloc(stale_comp_cls, "BadComp", Some(x.template), Origin::Runtime).unwrap();
+    let victim = make(&mut x.vm, "Core.Object", "Victim", None);
+    let fn_name = x.vm.space.names.intern("OnBad");
+    set(&mut x.vm, x.template, "Components", Value::Array(Rc::new(vec![obj(x.a), obj(bad_comp)])));
+    let plan = plan_components(&mut x.vm, x.template).unwrap();
+    // Free `victim` first, then plant the stale delegate directly in `bad_comp`'s slot (bypassing free's ref-scrub).
+    x.vm.space.free(victim).unwrap();
+    let bad_cb_prop = x.vm.space.prop(stale_comp_cls, "BadCb").unwrap();
+    x.vm.space.heap.get_mut(bad_comp).unwrap().slots[bad_cb_prop.slot as usize] =
+        Value::Delegate(Some(DelegateValue { object: Some(victim), function: fn_name }));
+
+    let actor = x.actor();
+    let before_slots = x.vm.space.heap.get(actor).unwrap().slots.clone();
+    let before_len = x.vm.space.heap.len();
+    let err = super::apply_plan(&mut x.vm, &plan, actor).unwrap_err();
+    assert!(
+        matches!(err, VmError::Heap(ow_object::heap::HeapError::Stale(o)) if o == victim),
+        "expected HeapError::Stale, got {err:?}"
+    );
+    assert_eq!(x.vm.space.heap.len(), before_len, "copies freed on repoint failure");
+    assert_eq!(
+        x.vm.space.heap.get(actor).unwrap().slots,
+        before_slots,
+        "actor slots must remain untouched on repoint failure"
+    );
+}

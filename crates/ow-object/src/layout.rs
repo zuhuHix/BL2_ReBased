@@ -150,6 +150,9 @@ pub struct PropertyDecl {
     pub kind: PropKind,
     /// The property flags, low word then high word (`src/vm.cpp` `readProperty`).
     pub flags: u64,
+    /// For `PropKind::Array(_)`, the inner element property's flags (0 for non-arrays or synthetic declarations that
+    /// did not set them). Keeps an `ArrayProperty`'s own `CPF_NeedCtorLink` distinct from its inner element's flags.
+    pub inner_flags: u64,
     /// 1 for a scalar, the element count for a static array. Below 1 is refused by the table (the reader of the
     /// package turns the stored 0 into 1, as the C++ does).
     pub array_dim: i32,
@@ -187,6 +190,7 @@ impl PropertyDecl {
             name,
             kind,
             flags: 0,
+            inner_flags: 0,
             array_dim: 1,
             attr: None,
             source: None,
@@ -196,6 +200,12 @@ impl PropertyDecl {
     /// The same declaration with `flags` set.
     pub fn with_flags(mut self, flags: u64) -> Self {
         self.flags = flags;
+        self
+    }
+
+    /// The same declaration with `inner_flags` set (for `PropKind::Array(_)`).
+    pub fn with_inner_flags(mut self, inner_flags: u64) -> Self {
+        self.inner_flags = inner_flags;
         self
     }
 

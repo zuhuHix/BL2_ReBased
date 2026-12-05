@@ -2161,3 +2161,57 @@ fn notify_weapon_bone_control_rejects_non_finite_floats_and_overflow_write_free(
     assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("CurrentRotationRate")), "{err:?}");
     assert_eq!(marks(&fx.vm), m2);
 }
+
+#[test]
+fn class_checks_precede_residency_and_control_name_lookup() {
+    let mut fx = define_fixture(ParityMode::Off);
+
+    // 1. GetUniqueID: slotless Engine.Weapon returns 0 (reads no properties); slotless non-inventory fails as Script;
+    //    slotless WillowWeapon refuses NotPorted.
+    let unloaded_engine_wpn = alloc_unloaded(&mut fx.vm, fx.engine_weapon_c, "UnloadedEngineWpn");
+    assert_eq!(
+        call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(unloaded_engine_wpn), vec![]).unwrap().ret,
+        Value::Int(0)
+    );
+    let unloaded_actor = alloc_unloaded(&mut fx.vm, fx.actor_c, "UnloadedActor");
+    assert!(matches!(
+        call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(unloaded_actor), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    let unloaded_wpn = alloc_unloaded(&mut fx.vm, fx.weapon_c, "UnloadedWillowWpn");
+    let ny = expect_not_yet(call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(unloaded_wpn), vec![]));
+    assert_eq!(ny.missing, Missing::NotPorted);
+
+    // 2. NotifyWeaponBoneControl: unknown controller class without ControlName still refuses NotPorted even when
+    //    BoneControlName != None, and slotless non-WillowWeapon receiver fails as Script.
+    let wpn = alloc(&mut fx.vm, fx.weapon_c, "WpnOrder");
+    let unknown_ctrl = alloc(&mut fx.vm, fx.object_c, "UnknownNoControlName");
+    let named = fx.vm.space.names.intern("BarrelSpin");
+    let entry_s = fx.bone_ctrl_entry_s;
+    write_prop(
+        &mut fx.vm,
+        wpn,
+        "WeaponPartBoneControllers",
+        make_array(vec![make_struct(
+            entry_s,
+            vec![Value::Object(Some(unknown_ctrl)), Value::Byte(0), Value::Byte(1)],
+        )]),
+    );
+    let ny = expect_not_yet(call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(named), Value::Byte(0)],
+    ));
+    assert_eq!(ny.missing, Missing::NotPorted);
+
+    assert!(matches!(
+        call(
+            &mut fx.vm,
+            WEAPON_NOTIFY_BONE_CONTROL,
+            Some(unloaded_actor),
+            vec![Value::Name(named), Value::Byte(0)],
+        ),
+        Err(VmError::Script { .. })
+    ));
+}

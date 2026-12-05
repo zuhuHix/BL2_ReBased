@@ -172,6 +172,14 @@ fn resolve_nested(
                             describe(vm, leaf)
                         )));
                     };
+                    let canonical = export_of(vm, h).map(|(p, i)| (vm.defs.code().filed_id(p), i));
+                    if canonical != Some((filed, idx)) {
+                        return Err(not_ported(&format!(
+                            "a nested sub-object whose intermediate outer resolves to another export (another file \
+                             holds that path): {}",
+                            describe(vm, h)
+                        )));
+                    }
                     h
                 }
             };
@@ -442,9 +450,11 @@ pub fn apply_plan(vm: &mut Vm, plan: &Plan, actor: ObjRef) -> Result<Vec<(ObjRef
             swaps.push((reference, copy));
         }
     }
-    // A failure while re-pointing frees the copies too (review r1 of #528, item 2); the caller frees the actor.
-    let repointed = (|| -> Result<(), VmError> {
+    // Stage every repointed slot vector before mutating any object so a failure (e.g. a stale delegate on a later
+    // copy) leaves `actor` untouched before freeing the copies (review r1 of #528, item 2).
+    let staged = (|| -> Result<Vec<(ObjRef, Vec<Value>)>, VmError> {
         let actor_class = vm.space.heap.get(actor)?.class;
+        let mut updates = Vec::new();
         for o in std::iter::once(actor).chain(pairs.iter().map(|p| p.1)) {
             let o_class = vm.space.heap.get(o)?.class;
             let mut needs_any = false;
@@ -462,14 +472,20 @@ pub fn apply_plan(vm: &mut Vm, plan: &Plan, actor: ObjRef) -> Result<Vec<(ObjRef
             for v in &vm.space.heap.get(o)?.slots {
                 slots.push(repoint(vm, v, &swaps, actor, actor_class, o, o_class)?);
             }
-            vm.space.heap.get_mut(o)?.slots = slots;
+            updates.push((o, slots));
         }
-        Ok(())
+        Ok(updates)
     })();
-    if let Err(e) = repointed {
-        let copies: Vec<ObjRef> = pairs.iter().map(|p| p.1).collect();
-        let _ = vm.space.free_many(&copies);
-        return Err(e);
+    let updates = match staged {
+        Ok(u) => u,
+        Err(e) => {
+            let copies: Vec<ObjRef> = pairs.iter().map(|p| p.1).collect();
+            let _ = vm.space.free_many(&copies);
+            return Err(e);
+        }
+    };
+    for (o, slots) in updates {
+        vm.space.heap.get_mut(o)?.slots = slots;
     }
     Ok(pairs)
 }
@@ -580,10 +596,11 @@ fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -
         let start = prop_id.slot as usize;
         let dim = usize::try_from(decl.array_dim).unwrap_or(0);
         let ctor_link = (decl.flags & CPF_NEED_CTOR_LINK) != 0;
+        let inner_ctor_link = (decl.inner_flags & CPF_NEED_CTOR_LINK) != 0;
         for idx in start..start.saturating_add(dim) {
             if let Some(v) = obj.slots.get(idx) {
                 covered[idx] = true;
-                collect_value_refs(vm, v, &decl.kind, ctor_link, out);
+                collect_value_refs(vm, v, &decl.kind, ctor_link, inner_ctor_link, out);
             }
         }
     }
@@ -595,18 +612,27 @@ fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -
     Ok(())
 }
 
-fn collect_value_refs(vm: &Vm, v: &Value, kind: &PropKind, ctor_link: bool, out: &mut Vec<(ObjRef, bool)>) {
+fn collect_value_refs(
+    vm: &Vm,
+    v: &Value,
+    kind: &PropKind,
+    ctor_link: bool,
+    inner_ctor_link: bool,
+    out: &mut Vec<(ObjRef, bool)>,
+) {
     match v {
         Value::Object(Some(r)) | Value::Interface(Some(r)) => out.push((*r, ctor_link)),
         Value::Delegate(Some(DelegateValue { object: Some(r), .. })) => out.push((*r, false)),
         Value::Array(items) => {
+            // An ArrayProperty always carries CPF_NEED_CTOR_LINK for the array itself; only its inner ObjectProperty's
+            // flags (`inner_ctor_link`) determine whether non-component object elements are instanced (gaps 2.4).
             if let PropKind::Array(inner) = kind {
                 for i in items.iter() {
-                    collect_value_refs(vm, i, inner, ctor_link, out);
+                    collect_value_refs(vm, i, inner, inner_ctor_link, false, out);
                 }
             } else {
                 for i in items.iter() {
-                    collect_untyped_refs(i, ctor_link, out);
+                    collect_untyped_refs(i, inner_ctor_link, out);
                 }
             }
         }
@@ -617,10 +643,11 @@ fn collect_value_refs(vm: &Vm, v: &Value, kind: &PropKind, ctor_link: bool, out:
                     let start = slot as usize;
                     let dim = usize::try_from(field_decl.array_dim).unwrap_or(0);
                     let field_ctor = (field_decl.flags & CPF_NEED_CTOR_LINK) != 0;
+                    let field_inner_ctor = (field_decl.inner_flags & CPF_NEED_CTOR_LINK) != 0;
                     for idx in start..start.saturating_add(dim) {
                         if let Some(fv) = s.fields.get(idx) {
                             covered[idx] = true;
-                            collect_value_refs(vm, fv, &field_decl.kind, field_ctor, out);
+                            collect_value_refs(vm, fv, &field_decl.kind, field_ctor, field_inner_ctor, out);
                         }
                     }
                 }
@@ -661,9 +688,6 @@ fn repoint_delegate_target(
     let Some(t) = target else {
         return Ok(None);
     };
-    if let Some(&(_, copy)) = pairs.iter().find(|p| p.0 == t) {
-        return Ok(Some(copy));
-    }
     let obj = vm.space.heap.get(t)?;
     if is_cdo_obj(vm, obj) {
         if vm.space.classes.is_child_of(actor_class, obj.class) {
@@ -672,6 +696,9 @@ fn repoint_delegate_target(
         if vm.space.classes.is_child_of(holder_class, obj.class) {
             return Ok(Some(holder));
         }
+    }
+    if let Some(&(_, copy)) = pairs.iter().find(|p| p.0 == t) {
+        return Ok(Some(copy));
     }
     Ok(Some(t))
 }

@@ -542,8 +542,8 @@ fn record_item_spawned_player_native(c: &mut NativeCall<'_>) -> Result<Value, Vm
 /// missing/mistyped fields. Load-free, write-free.
 pub fn get_unique_id(vm: &Vm, inv: ObjRef) -> Result<i32, VmError> {
     const WHAT: &str = "WillowInventory.GetUniqueID";
-    resident(vm, inv, WHAT)?;
     if is_a(vm, inv, WILLOW_WEAPON_CLASS)? || is_a(vm, inv, WILLOW_ITEM_CLASS)? {
+        resident(vm, inv, WHAT)?;
         let (p_def, kind) = scalar_prop(vm, inv, "DefinitionData", WHAT)?;
         let PropKind::Struct(expected_ty) = kind else {
             return Err(bad(WHAT, format!("DefinitionData is declared as {kind:?}, not a struct")));
@@ -1232,10 +1232,10 @@ pub fn notify_weapon_bone_control(
     filter: u8,
 ) -> Result<(), VmError> {
     const WHAT: &str = "WillowWeapon.NotifyWeaponBoneControl";
-    resident(vm, weapon, WHAT)?;
     if !is_a(vm, weapon, WILLOW_WEAPON_CLASS)? {
         return Err(bad(WHAT, "receiver is not a WillowGame.WillowWeapon"));
     }
+    resident(vm, weapon, WHAT)?;
     let (p_ctrls, kind) = scalar_prop(vm, weapon, "WeaponPartBoneControllers", WHAT)?;
     let PropKind::Array(elem_kind) = kind else {
         return Err(bad(
@@ -1305,13 +1305,6 @@ pub fn notify_weapon_bone_control(
         if filter != 255 && src_part != filter {
             continue;
         }
-        resident(vm, ctrl, WHAT)?;
-        if check_name {
-            let (_, ctrl_name) = read_name(vm, ctrl, "ControlName", WHAT)?;
-            if !vm.space.names.text(ctrl_name).eq_ignore_ascii_case(&wanted_name_text) {
-                continue;
-            }
-        }
         let Some(ctrl_kind) = classify_bone_controller(vm, ctrl)? else {
             return Err(NotYet::not_ported(
                 format!("{WEAPON_BONE_CONTROL_NON_EMPTY}: {}", path_of(vm, ctrl)),
@@ -1319,6 +1312,13 @@ pub fn notify_weapon_bone_control(
             )
             .into());
         };
+        resident(vm, ctrl, WHAT)?;
+        if check_name {
+            let (_, ctrl_name) = read_name(vm, ctrl, "ControlName", WHAT)?;
+            if !vm.space.names.text(ctrl_name).eq_ignore_ascii_case(&wanted_name_text) {
+                continue;
+            }
+        }
         match (ctrl_kind, action) {
             (BoneControllerKind::LerpSingleBone, 0) => {
                 let fire_interval = match cached_fire_interval {

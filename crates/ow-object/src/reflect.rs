@@ -1745,10 +1745,15 @@ impl CodeIndex {
         raw: &RawProperty,
     ) -> Result<PropertyDecl, ReflectError> {
         let kind = self.kind(store, names, classes, raw, true)?;
-        Ok(PropertyDecl::new(names.intern(&raw.name), kind)
+        let mut decl = PropertyDecl::new(names.intern(&raw.name), kind)
             .with_flags(raw.flags)
             .with_array_dim(raw.array_dim)
-            .with_source(raw.package, raw.index))
+            .with_source(raw.package, raw.index);
+        if raw.class == "ArrayProperty" {
+            let inner = self.referenced_property(store, raw, raw.refs[0], "inner property")?;
+            decl = decl.with_inner_flags(inner.flags);
+        }
+        Ok(decl)
     }
 
     /// The kind a property class and its references give. `by_value` is false inside an array, where a struct that
