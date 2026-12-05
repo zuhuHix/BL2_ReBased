@@ -67,13 +67,12 @@ NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTRO
 (`AActor::PostScriptDestroyed` -> `WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals` `NotifyActorDestroyed`
 across `TheEffectsCoordinator`, `ThePopulationMaster`, `TheGFxManager` for `IGFxActorMovie`, and `TheTargetableList`
 for `ITargetable` — exact no-op when managers are absent/empty or interfaces do not match, resolving open question 6
-uniformly across all actors, with proposed Hub ruling R1 for live visual/GFx managers); (2) `LOOKUPS_NOT_READ`
+uniformly across all actors, with approved Hub ruling R1 in `2026-12-05-07` for live visual/GFx managers); (2) `LOOKUPS_NOT_READ`
 (`GearboxMind` calls `GetGearboxEngineGlobals` + `TheAIFactory` and discards the return value — exact no-op); (3)
 `RULE_ENGINE_NOT_READ` (`RuleEngine` stops/clears `RunningRules`, releases `CurRuleSet`/`RuleSetStack` to
 `TheAIFactory` when set, clears `MyRuleEngine`); plus world-drop class coverage across all L3/L5 actor classes and
 `AActor::EndTouch(Other, bNoNotifySelf = true)` / `SetBase(None)` unbasing in `UWorld::DestroyActor`. No code
-changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-NNN` (placeholder pending hub
-numbering).
+changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-07`.
 
 **ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
 docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /

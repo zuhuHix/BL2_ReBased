@@ -1,7 +1,7 @@
 # Actor.Destroy engine notification, GearboxMind destroy tail, and EndTouch (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION`, analyst only (decision
-`2026-12-05-NNN`, placeholder pending hub numbering).
+`2026-12-05-07`).
 
 - **Scope.** Link 3 (`kill_enemy`) cleared `GearboxDialogComponent.TriggerEvent` into `WillowMind.Destroy()` and
   stopped at `crates/ow-world/src/actors.rs` (`NOTIFICATION_NOT_READ`: `"the actor step's engine notification at
@@ -103,14 +103,15 @@ non-controller special case (resolving `NATIVE_ACTOR_DESTROY_CONTROLLER.md` open
 2. If a resident `WillowGlobals` (or `GearboxGlobals` / `GearboxEngineGlobals`) is present, inspect the four manager
    references (each must be resident if non-None, else typed `NotRead`):
    - `TheEffectsCoordinator`: if `None`, ok; if non-None and `Processes` is empty, ok; if `Processes` is non-empty,
-     return typed `NotRead` (`"Actor.Destroy: WillowEffectCoordinator.PopAllEffects on non-empty Processes"`) unless
-     **Proposed Hub Ruling R1** (§5) is enabled.
+     emit a headless presentation diagnostic log and skip under **Approved Hub Ruling R1** (§5, `HeadlessPresentation`
+     enabled), or refuse write-free with typed `NotPorted` (`"Actor.Destroy: WillowEffectCoordinator.PopAllEffects on non-empty Processes"`) when disabled.
    - `ThePopulationMaster`: if `None`, ok; if non-None and `OpportunityList` is empty (and, on
      `WillowPopulationMaster`, both `VehicleSpawnStationSlots` lists are empty), ok; otherwise return typed `NotRead`
      (`"Actor.Destroy: PopulationMaster actor-destroyed tracking on non-empty OpportunityList / VehicleSpawnStationSlots"`).
    - `TheGFxManager`: if `None`, or `Actor` does not implement `IGFxActorMovie`, or `MoviePools` is empty, ok;
-     otherwise return typed `NotRead` (`"Actor.Destroy: GFxMovieManager.UnregisterTarget on non-empty MoviePools"`)
-     unless **Proposed Hub Ruling R1** (§5) is enabled.
+     otherwise emit a headless presentation diagnostic log and skip under **Approved Hub Ruling R1** (§5,
+     `HeadlessPresentation` enabled), or refuse write-free with typed `NotPorted`
+     (`"Actor.Destroy: GFxMovieManager.UnregisterTarget on non-empty MoviePools"`) when disabled.
    - `TheTargetableList`: if `None`, or `Actor` does not implement `ITargetable`, ok; if non-None on an `ITargetable`
      actor and `FullTargetableList` is empty (with no tracked targetables), ok; otherwise return typed `NotRead`
      (`"Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty TargetableList"`).
@@ -256,22 +257,22 @@ nested destroys (`WillowMind` destroying its `ResourcePoolManager` or `Interacti
 
 ---
 
-## 5. Proposed Hub Ruling (extending `2026-12-04-05`, pending hub approval)
+## 5. Approved Hub Ruling (`2026-12-05-07`, extending `2026-12-04-05`)
 
 - **No stand-in is needed for L3/L5 headless worlds where the four `WillowGlobals` managers are absent or empty!**
-  Under §§1–2 above, `NOTIFICATION_NOT_READ` and `LOOKUPS_NOT_READ` clear cleanly with **exact native parity**, and
-  `RULE_ENGINE_NOT_READ` clears cleanly whenever `MyRuleEngine` is `None` or idle.
-- **Proposed Ruling R1 (Headless presentation managers during `Actor.Destroy` — Off only, gated by an explicit
-  headless presentation setting extending `2026-12-04-05`, logged as harness inputs, Reference unchanged,
+  Under §§1–2 above, `NOTIFICATION_NOT_READ` and `LOOKUPS_NOT_READ` clear cleanly on the documented `UNVERIFIED` branch,
+  and `RULE_ENGINE_NOT_READ` clears cleanly whenever `MyRuleEngine` is `None` or idle.
+- **Approved Ruling R1 (Headless presentation managers during `Actor.Destroy` — `ParityMode::Off` only, gated by
+  `HeadlessPresentation` extending `2026-12-04-05`, logged as harness inputs, `ParityMode::Reference` unchanged,
   UNVERIFIED):**
   - If a future headless world populates `WillowGlobals.TheEffectsCoordinator` with non-empty `Processes`, or
-    `GearboxGlobals.TheGFxManager` with non-empty `MoviePools` when destroying an `IGFxActorMovie` actor, allow
-    `Actor.Destroy` to skip those two pure visual/UI manager cleanups (logging a harness input line) when no
-    rendering/GFx host is attached.
+    `GearboxGlobals.TheGFxManager` with non-empty `MoviePools` when destroying an `IGFxActorMovie` actor, `Actor.Destroy`
+    logs a headless presentation diagnostic line and skips those two pure visual/UI manager cleanups when
+    `HeadlessPresentation` is enabled, or refuses write-free with typed `NotPorted` when disabled.
   - Keep `GearboxGlobals.ThePopulationMaster` (non-empty `OpportunityList` / `VehicleSpawnStationSlots`) and
     `GearboxEngineGlobals.TheTargetableList` (non-empty `FullTargetableList` on an `ITargetable` actor) as typed
-    `NotRead` until those gameplay managers are ported (matching `2026-12-04-05`'s rule that gameplay-affecting
-    managers are never silently skipped).
+    `NotRead` (under either setting) until those gameplay managers are ported (matching `2026-12-04-05`'s rule that
+    gameplay-affecting managers are never silently skipped).
 
 ---
 

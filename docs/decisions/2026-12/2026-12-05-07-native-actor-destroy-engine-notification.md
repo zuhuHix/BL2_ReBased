@@ -51,11 +51,12 @@ no code, no dependency, and no bounds check changed.
     self `UnTouch`, removes `Other` from `this.Touching`, checks `Engine.SeqEvent_Touch` in `GeneratedEvents`,
     dispatches `Other.UnTouch(this)` and removes `this` from `Other.Touching`); `Base`/`Attached` delegate to
     `SetBase(None, (0, 0, 1), None, 'None')` (`NATIVE_ACTOR_SETBASE.md`); re-entrant destroy stays typed `NotRead`.
-- **Needs the hub (proposed ruling extending `2026-12-04-05`, Off only, gated by an explicit headless presentation
-  setting, logged as harness inputs, Reference unchanged, UNVERIFIED):**
+- **Approved Hub Ruling (`2026-12-05-07`, extending `2026-12-04-05`, `ParityMode::Off` only, gated by explicit
+  `HeadlessPresentation` setting, logged as harness inputs, `ParityMode::Reference` unchanged, UNVERIFIED):**
   - **No stand-in is needed for current L3/L5 headless worlds** where the four `WillowGlobals` managers are
     absent/empty.
-  - **R1:** if a future headless world populates `TheEffectsCoordinator.Processes` or `TheGFxManager.MoviePools` (on
-    an `IGFxActorMovie` actor), allow `Actor.Destroy` to skip those two pure visual/UI manager cleanups with a logged
-    harness input line under the headless presentation setting, while keeping `ThePopulationMaster` and
-    `TheTargetableList` as typed `NotRead` whenever non-empty on matching actors.
+  - **R1 (approved):** if a future headless world populates `TheEffectsCoordinator.Processes` or
+    `TheGFxManager.MoviePools` (on an `IGFxActorMovie` actor), `Actor.Destroy` emits a headless presentation diagnostic
+    log and skips those two pure visual/UI manager cleanups when `HeadlessPresentation` is enabled (or refuses
+    write-free with typed `NotPorted` when disabled), while keeping `ThePopulationMaster` and `TheTargetableList` as
+    typed `NotRead` whenever non-empty on matching actors (regardless of `HeadlessPresentation`).
