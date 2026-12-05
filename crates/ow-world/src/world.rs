@@ -104,11 +104,70 @@ pub fn add_tick_hook(vm: &mut Vm, key: &'static str, hook: WorldTickHook) -> Res
     Ok(())
 }
 
+/// An Off-only stop check registered by a higher crate (e.g. `ow-combat`'s `CombatState::partial_commit_stop`),
+/// consulted by [`run_tick_hooks`] and [`crate::timers::update_pass`] after each callback so a latched sticky stop
+/// halts the batch immediately before any subsequent callback runs. No-op in `ParityMode::Reference`.
+pub type CallbackStopCheck = Rc<dyn Fn(&Vm) -> Option<VmError>>;
+
+#[derive(Default)]
+struct CallbackStopChecks {
+    checks: Vec<(&'static str, CallbackStopCheck)>,
+}
+
+/// Registers a named Off-only callback stop check (deduplicated by `key`). No-op in `ParityMode::Reference`.
+pub fn add_callback_stop_check(
+    vm: &mut Vm,
+    key: &'static str,
+    check: CallbackStopCheck,
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let svc = match vm.service::<CallbackStopChecks>() {
+        Some(s) => s,
+        None => vm.add_service(CallbackStopChecks::default())?,
+    };
+    let mut guard = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::CallbackStopChecks"))?;
+    if !guard.checks.iter().any(|(k, _)| *k == key) {
+        guard.checks.push((key, check));
+    }
+    Ok(())
+}
+
+/// Checks all registered [`CallbackStopChecks`] on `vm`, returning the first latched stop error.
+/// No-op in `ParityMode::Reference` or when none are registered.
+pub fn check_callback_stop(vm: &Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let Some(svc) = vm.service::<CallbackStopChecks>() else {
+        return Ok(());
+    };
+    let checks: Vec<CallbackStopCheck> = svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::CallbackStopChecks"))?
+        .checks
+        .iter()
+        .map(|(_, c)| Rc::clone(c))
+        .collect();
+    for check in checks {
+        if let Some(err) = check(vm) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// Runs all registered [`WorldTickHooks`] on `vm` for `dt` seconds (no-op in `Reference` or when none registered).
+/// Checks [`check_callback_stop`] before the batch and after each hook, preserving `after_partial_writes` if any VM
+/// counter moved before the stop.
 pub fn run_tick_hooks(vm: &mut Vm, dt: f32) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
+    check_callback_stop(vm)?;
     let Some(svc) = vm.service::<WorldTickHooks>() else {
         return Ok(());
     };
@@ -119,8 +178,19 @@ pub fn run_tick_hooks(vm: &mut Vm, dt: f32) -> Result<(), VmError> {
         .iter()
         .map(|(_, h)| Rc::clone(h))
         .collect();
+    let before = crate::pools::Counters::read(vm);
     for hook in hooks {
         hook(vm, dt)?;
+        if let Err(err) = check_callback_stop(vm) {
+            return Err(if crate::pools::Counters::read(vm) != before {
+                match err {
+                    VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+                    other => other,
+                }
+            } else {
+                err
+            });
+        }
     }
     Ok(())
 }

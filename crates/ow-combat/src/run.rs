@@ -1297,15 +1297,7 @@ impl Run {
 
     /// Returns the latched Off-mode post-commit failure recorded on `CombatState`, if any.
     fn partial_commit_stop(&self) -> Option<VmError> {
-        if self.world.vm.parity != ParityMode::Off {
-            return None;
-        }
-        if self.world.vm.service::<crate::hit::CombatState>().is_none() {
-            return None;
-        }
-        crate::hit::with_state(&self.world.vm, |s| s.partial_commit_stop.clone())
-            .ok()
-            .flatten()
+        crate::hit::partial_commit_stop(&self.world.vm)
     }
 
     /// Returns `Err(stop)` immediately if an Off-mode post-commit failure is latched on `CombatState`.
@@ -2223,6 +2215,7 @@ impl Run {
             self.check_partial_commit_stop()?;
         }
         b.update_experience_pool(&mut self.world.vm)?;
+        self.check_partial_commit_stop()?;
         let gains: Vec<String> = b
             .take_gains()
             .iter()

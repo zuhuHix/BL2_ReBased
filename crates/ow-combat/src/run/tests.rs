@@ -4627,11 +4627,15 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
     use ow_vm::api::FunctionDecl;
 
     // Part A: bridged `hit` returns `Ok(HitReport)` after latching `partial_commit_stop` inside `TakeDamage`.
+    // Also proves (Sol r4 Med 2) zero post-damage victim getters (`GetHealth`/`IsDemigodMode`) dispatch and the
+    // damage pipeline is cleanly released.
     {
         let (mut run, _fake, _dir) = bridged(ParityMode::Off, false);
         run.apply("spawn:ToyPawns/Pawn_Toy:4");
         assert!(run.errors().is_empty(), "setup errors: {:?}", run.errors());
 
+        let demigod_calls = Rc::new(std::cell::Cell::new(0u32));
+        let demigod_in = Rc::clone(&demigod_calls);
         let pawn = {
             let vm = &mut run.world.vm;
             let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
@@ -4650,11 +4654,21 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
                 )
                 .unwrap();
             vm.declare_method(sub, "TakeDamage", None, td).unwrap();
+            let dg = vm
+                .declare_function(
+                    FunctionDecl::native(
+                        ow_core::ObjectPath::parse("Test.OkLatchHitPawn.IsDemigodMode").unwrap(),
+                        "Test.OkLatchHitPawn.IsDemigodMode()",
+                    )
+                    .with_owner(sub),
+                )
+                .unwrap();
+            vm.declare_method(sub, "IsDemigodMode", None, dg).unwrap();
             let p = vm.space.alloc(sub, "OkLatchHitTarget", None, Origin::Runtime).unwrap();
             vm.register_native(
                 "Test.OkLatchHitPawn.TakeDamage()",
                 Rc::new(move |c| {
-                    // Record a pending kill and latch partial_commit_stop, then return Ok so hit::hit_with returns Ok.
+                    // Record a pending kill and latch partial_commit_stop, then return Ok so TakeDamage returns Ok.
                     crate::hit::with_state(c.vm, |s| {
                         s.kills.push(crate::xp::Kill {
                             killed: Some(p),
@@ -4668,16 +4682,49 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
                 }),
             )
             .unwrap();
+            vm.register_native(
+                "Test.OkLatchHitPawn.IsDemigodMode()",
+                Rc::new(move |_| {
+                    demigod_in.set(demigod_in.get() + 1);
+                    Ok(Value::Bool(false))
+                }),
+            )
+            .unwrap();
             p
         };
         run.pawns[0].enemy.pawn = pawn;
 
         let rows_before = run.rows.clone();
+        run.world.vm.census = Some(ow_vm::api::CallCensus::default());
         run.apply("hit:0:10::Bullet");
+        let census = run.world.vm.census.take().unwrap();
+        let get_health_calls: u64 = census
+            .native_calls
+            .iter()
+            .chain(census.script_calls.iter())
+            .chain(census.stub_calls.iter())
+            .filter(|(k, _)| k.contains("GetHealth"))
+            .map(|(_, v)| *v)
+            .sum();
         assert!(
             matches!(run.sticky_stop(), Some(VmError::StepLimit)),
             "bridged Ok-return hit must latch StepLimit, got {:?}",
             run.sticky_stop()
+        );
+        assert_eq!(
+            get_health_calls,
+            1,
+            "hit_with must not call victim GetHealth after TakeDamage latches partial_commit_stop (census={census:?})"
+        );
+        assert_eq!(
+            demigod_calls.get(),
+            1,
+            "hit_with must not call victim IsDemigodMode after TakeDamage latches partial_commit_stop"
+        );
+        assert_eq!(
+            crate::hit::pipeline_counts(&run.world.vm).unwrap().1,
+            0,
+            "hit_with must release the damage pipeline before returning the latched stop"
         );
         assert!(run.hit_counts.is_empty(), "hit must not increment hit_counts after partial_commit_stop");
         assert!(run.kill_rows.is_empty(), "hit must not record kill_rows after partial_commit_stop");
@@ -4691,6 +4738,8 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
     }
 
     // Part B: bridged `swing` returns `Ok(Swing)` after latching `partial_commit_stop` inside player `TakeDamage`.
+    // Also proves (Sol r4 Med 2) zero post-damage victim getters (`GetHealth`/`IsDemigodMode`) dispatch and the
+    // damage pipeline is cleanly released.
     {
         struct CountingBridge {
             inner: Rc<FakeBridge>,
@@ -4735,6 +4784,8 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
         run.apply("spawn:ToyPawns/Pawn_Toy:4");
         assert!(run.errors().is_empty(), "setup errors: {:?}", run.errors());
 
+        let demigod_calls = Rc::new(std::cell::Cell::new(0u32));
+        let demigod_in = Rc::clone(&demigod_calls);
         let victim = {
             let vm = &mut run.world.vm;
             let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
@@ -4753,6 +4804,16 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
                 )
                 .unwrap();
             vm.declare_method(sub, "TakeDamage", None, td).unwrap();
+            let dg = vm
+                .declare_function(
+                    FunctionDecl::native(
+                        ow_core::ObjectPath::parse("Test.OkLatchSwingPlayer.IsDemigodMode").unwrap(),
+                        "Test.OkLatchSwingPlayer.IsDemigodMode()",
+                    )
+                    .with_owner(sub),
+                )
+                .unwrap();
+            vm.declare_method(sub, "IsDemigodMode", None, dg).unwrap();
             vm.register_native(
                 "Test.OkLatchSwingPlayer.TakeDamage()",
                 Rc::new(move |c| {
@@ -4760,6 +4821,14 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
                         s.partial_commit_stop = Some(VmError::StepLimit);
                     })?;
                     Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.register_native(
+                "Test.OkLatchSwingPlayer.IsDemigodMode()",
+                Rc::new(move |_| {
+                    demigod_in.set(demigod_in.get() + 1);
+                    Ok(Value::Bool(false))
                 }),
             )
             .unwrap();
@@ -4775,11 +4844,36 @@ fn bridged_ok_return_with_latched_partial_commit_stop_halts_hit_swing_and_bleed(
         }));
 
         let rows_before = run.rows.clone();
+        run.world.vm.census = Some(ow_vm::api::CallCensus::default());
         run.apply("swing:0:Melee_Toy");
+        let census = run.world.vm.census.take().unwrap();
+        let get_health_calls: u64 = census
+            .native_calls
+            .iter()
+            .chain(census.script_calls.iter())
+            .chain(census.stub_calls.iter())
+            .filter(|(k, _)| k.contains("GetHealth"))
+            .map(|(_, v)| *v)
+            .sum();
         assert!(
             matches!(run.sticky_stop(), Some(VmError::StepLimit)),
             "bridged Ok-return swing must latch StepLimit, got {:?}",
             run.sticky_stop()
+        );
+        assert_eq!(
+            get_health_calls,
+            1,
+            "swing hit_with must not call victim GetHealth after TakeDamage latches partial_commit_stop (census={census:?})"
+        );
+        assert_eq!(
+            demigod_calls.get(),
+            1,
+            "swing hit_with must not call victim IsDemigodMode after TakeDamage latches partial_commit_stop"
+        );
+        assert_eq!(
+            crate::hit::pipeline_counts(&run.world.vm).unwrap().1,
+            0,
+            "swing hit_with must release the damage pipeline before returning the latched stop"
         );
         assert_eq!(run.rows, rows_before, "swing must not record arrival/ratio rows after partial_commit_stop");
         assert_eq!(
@@ -4891,16 +4985,23 @@ fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_t
         }
     }
 
-    // Part A: armed `ShowRespawnDialog` timer latches `partial_commit_stop` while returning `Ok(())` during `tick`.
-    // Must halt inside `update_bridge_timers` before clearing `respawn_at`, pushing `Fee`, running tick hooks, or
-    // invoking `update_experience_pool` / `player_json()`.
+    // Part A (Sol r4 High): armed looping `ShowRespawnDialog` timer (3 firings in 1.0 s at rate 0.3 s) PLUS a second
+    // due timer (`SecondTimerCallback`) on the same actor. First firing latches `partial_commit_stop` while returning
+    // `Ok(())`: must halt inside `ow_world::timers::update_pass` immediately — no 2nd/3rd looping firing, no second
+    // timer callback, no `respawn_at` clear / `Fee` push, no tick hooks, no `update_experience_pool` / `player_json()`.
     {
+        use ow_vm::api::FunctionDecl;
+
         let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
         let pawn = fake.pawn;
         let exp_updates = Rc::new(std::cell::Cell::new(0u32));
         let level_calls = Rc::new(std::cell::Cell::new(0u32));
         let tick_hook_calls = Rc::new(std::cell::Cell::new(0u32));
         let tick_hook_calls_in = Rc::clone(&tick_hook_calls);
+        let first_timer_calls = Rc::new(std::cell::Cell::new(0u32));
+        let first_timer_in = Rc::clone(&first_timer_calls);
+        let second_timer_calls = Rc::new(std::cell::Cell::new(0u32));
+        let second_timer_in = Rc::clone(&second_timer_calls);
         run.bridge = Some(Rc::new(CountingTickBridge {
             inner: fake,
             exp_updates: Rc::clone(&exp_updates),
@@ -4909,14 +5010,47 @@ fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_t
         run.respawn_at = 5.0;
         {
             let vm = &mut run.world.vm;
-            let cb = vm.space.names.intern("ShowRespawnDialog");
-            ow_world::timers::timers_of(vm)
-                .unwrap()
-                .borrow_mut()
-                .set(pawn, 0.5, false, cb, pawn);
+            let obj_cls = vm.find_class("Engine.Object").unwrap();
+            let target_cls = vm
+                .space
+                .classes
+                .define("Test.SecondTimerTarget", Some(obj_cls), vec![])
+                .unwrap();
+            let cb1 = vm.space.names.intern("ShowRespawnDialog");
+            let cb2 = vm.space.names.intern("SecondTimerCallback");
+            let f2 = vm
+                .declare_function(
+                    FunctionDecl::native(
+                        ow_core::ObjectPath::parse("Test.SecondTimerTarget.SecondTimerCallback").unwrap(),
+                        "Test.SecondTimerTarget.SecondTimerCallback()",
+                    )
+                    .with_owner(target_cls),
+                )
+                .unwrap();
+            vm.declare_method(target_cls, "SecondTimerCallback", None, f2).unwrap();
+            vm.register_native(
+                "Test.SecondTimerTarget.SecondTimerCallback()",
+                Rc::new(move |_| {
+                    second_timer_in.set(second_timer_in.get() + 1);
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let second_target = vm
+                .space
+                .alloc(target_cls, "SecondTimerObj", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            {
+                let timers = ow_world::timers::timers_of(vm).unwrap();
+                let mut guard = timers.borrow_mut();
+                // Looping timer (rate 0.3 s -> 3 firings on tick:1.0) followed by a second due timer (rate 0.5 s).
+                guard.set(pawn, 0.3, true, cb1, pawn);
+                guard.set(pawn, 0.5, false, cb2, second_target);
+            }
             vm.override_script(
                 "ToyInjured.ToyInjuredPawn.ShowRespawnDialog",
                 Rc::new(move |c| {
+                    first_timer_in.set(first_timer_in.get() + 1);
                     crate::hit::with_state(c.vm, |s| {
                         s.partial_commit_stop = Some(VmError::StepLimit);
                     })?;
@@ -4941,6 +5075,16 @@ fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_t
             "timer Ok-return latch must stop tick with StepLimit, got {:?}",
             run.sticky_stop()
         );
+        assert_eq!(
+            first_timer_calls.get(),
+            1,
+            "looping timer must halt after firing #1 when partial_commit_stop latches"
+        );
+        assert_eq!(
+            second_timer_calls.get(),
+            0,
+            "second due timer must not run after first timer latches partial_commit_stop"
+        );
         assert!(run.fee_rows.is_empty(), "update_bridge_timers must not push Fee rows: {:?}", run.fee_rows);
         assert_eq!(run.respawn_at, 5.0, "update_bridge_timers must not clear respawn_at after latch");
         assert_eq!(tick_hook_calls.get(), 0, "tick must not run tick hooks after timer latch");
@@ -4948,12 +5092,17 @@ fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_t
         assert_eq!(level_calls.get(), 0, "tick must not call player_json() after timer latch");
     }
 
-    // Part B: `run_tick_hooks` latches `partial_commit_stop` while returning `Ok(())` during `tick`.
-    // Must halt before `update_experience_pool` and `player_json()`.
+    // Part B (Sol r4 High): first tick hook in `run_tick_hooks` latches `partial_commit_stop` while returning
+    // `Ok(())` during `tick`. Must halt immediately before a second tick hook, `update_experience_pool`, and
+    // `player_json()`.
     {
         let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
         let exp_updates = Rc::new(std::cell::Cell::new(0u32));
         let level_calls = Rc::new(std::cell::Cell::new(0u32));
+        let first_hook_calls = Rc::new(std::cell::Cell::new(0u32));
+        let first_hook_in = Rc::clone(&first_hook_calls);
+        let second_hook_calls = Rc::new(std::cell::Cell::new(0u32));
+        let second_hook_in = Rc::clone(&second_hook_calls);
         run.bridge = Some(Rc::new(CountingTickBridge {
             inner: fake,
             exp_updates: Rc::clone(&exp_updates),
@@ -4963,9 +5112,19 @@ fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_t
             &mut run.world.vm,
             "test_tick_hook_latches_ok",
             Rc::new(move |vm, _dt| {
+                first_hook_in.set(first_hook_in.get() + 1);
                 crate::hit::with_state(vm, |s| {
                     s.partial_commit_stop = Some(VmError::StepLimit);
                 })?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        ow_world::world::add_tick_hook(
+            &mut run.world.vm,
+            "test_second_tick_hook_must_not_run",
+            Rc::new(move |_vm, _dt| {
+                second_hook_in.set(second_hook_in.get() + 1);
                 Ok(())
             }),
         )
@@ -4977,7 +5136,137 @@ fn timer_or_tick_hook_ok_return_with_latched_partial_commit_stop_halts_fee_and_t
             "tick hook Ok-return latch must stop tick with StepLimit, got {:?}",
             run.sticky_stop()
         );
+        assert_eq!(first_hook_calls.get(), 1, "first tick hook ran once");
+        assert_eq!(
+            second_hook_calls.get(),
+            0,
+            "second tick hook must not run after first tick hook latches partial_commit_stop"
+        );
         assert_eq!(exp_updates.get(), 0, "tick must not update experience pool after tick-hook latch");
         assert_eq!(level_calls.get(), 0, "tick must not call player_json() after tick-hook latch");
+    }
+
+    // Part C (Sol r4 Med 3): `b.update_experience_pool(&mut self.world.vm)` latches `partial_commit_stop` while
+    // returning `Ok(())` during `tick`. Must halt immediately before draining `b.take_gains()` or running
+    // `self.player_json()` getters (`player_level`, `GetHealth`, `GetMaxHealth`).
+    {
+        struct LatchExpPoolBridge {
+            inner: Rc<FakeBridge>,
+            pending_gains: Rc<std::cell::RefCell<Vec<BridgeGain>>>,
+            take_gains_calls: Rc<std::cell::Cell<u32>>,
+            level_calls: Rc<std::cell::Cell<u32>>,
+        }
+        impl PlayerBridge for LatchExpPoolBridge {
+            fn player_controller(&self) -> ObjRef {
+                self.inner.player_controller()
+            }
+            fn player_pawn(&self, vm: &mut Vm) -> Result<ObjRef, VmError> {
+                self.inner.player_pawn(vm)
+            }
+            fn set_player_experience(&self, vm: &mut Vm, level: i32, exp: i64) -> Result<(), VmError> {
+                self.inner.set_player_experience(vm, level, exp)
+            }
+            fn update_experience_pool(&self, vm: &mut Vm) -> Result<(), VmError> {
+                crate::hit::with_state(vm, |s| {
+                    s.partial_commit_stop = Some(VmError::StepLimit);
+                })?;
+                Ok(())
+            }
+            fn take_gains(&self) -> Vec<BridgeGain> {
+                self.take_gains_calls.set(self.take_gains_calls.get() + 1);
+                std::mem::take(&mut *self.pending_gains.borrow_mut())
+            }
+            fn player_level(&self, vm: &Vm) -> Result<i32, VmError> {
+                self.level_calls.set(self.level_calls.get() + 1);
+                self.inner.player_level(vm)
+            }
+            fn experience_pool(&self) -> f32 {
+                self.inner.experience_pool()
+            }
+            fn errors(&self) -> Vec<String> {
+                self.inner.errors()
+            }
+            fn player_class(&self, vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
+                self.inner.player_class(vm)
+            }
+            fn select_player_class(&self, vm: &mut Vm) -> Result<(), VmError> {
+                self.inner.select_player_class(vm)
+            }
+        }
+
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let pending_gains = Rc::new(std::cell::RefCell::new(vec![BridgeGain {
+            kind: "xp",
+            amount: 50,
+            health: 100.0,
+            maximum: 100.0,
+        }]));
+        let take_gains_calls = Rc::new(std::cell::Cell::new(0u32));
+        let level_calls = Rc::new(std::cell::Cell::new(0u32));
+        run.bridge = Some(Rc::new(LatchExpPoolBridge {
+            inner: fake,
+            pending_gains: Rc::clone(&pending_gains),
+            take_gains_calls: Rc::clone(&take_gains_calls),
+            level_calls: Rc::clone(&level_calls),
+        }));
+
+        run.world.vm.census = Some(ow_vm::api::CallCensus::default());
+        run.apply("tick:1.0");
+        let census = run.world.vm.census.take().unwrap();
+        let getter_calls: u64 = census
+            .native_calls
+            .iter()
+            .chain(census.script_calls.iter())
+            .chain(census.stub_calls.iter())
+            .filter(|(k, _)| k.contains("GetHealth") || k.contains("GetMaxHealth"))
+            .map(|(_, v)| *v)
+            .sum();
+        assert!(
+            matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+            "update_experience_pool Ok-return latch must stop tick with StepLimit, got {:?}",
+            run.sticky_stop()
+        );
+        assert_eq!(take_gains_calls.get(), 0, "tick must not drain take_gains() after update_experience_pool latch");
+        assert_eq!(pending_gains.borrow().len(), 1, "pending gains must remain queued after latch");
+        assert_eq!(level_calls.get(), 0, "tick must not call player_level() after latch");
+        assert_eq!(
+            getter_calls,
+            0,
+            "tick must not call GetHealth/GetMaxHealth after update_experience_pool latch (census={census:?})"
+        );
+        assert!(
+            !run.results.last().unwrap().contains("\"state\":"),
+            "no post-step snapshot after update_experience_pool latch: {:?}",
+            run.results.last()
+        );
+    }
+
+    // Part D (Sol r4 High): unmarked `NotYet` latched after VM state writes inside a timer callback or tick hook
+    // preserves `after_partial_writes` when returned by `update_pass` / `run_tick_hooks`.
+    {
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let pawn = fake.pawn;
+        ow_world::world::add_tick_hook(
+            &mut run.world.vm,
+            "test_tick_hook_writes_and_latches_not_yet",
+            Rc::new(move |vm, _dt| {
+                set(vm, pawn, "InjuredDeadState", Value::Byte(2))?;
+                crate::hit::with_state(vm, |s| {
+                    s.partial_commit_stop = Some(ow_core::NotYet::not_ported("toy post-write stop", "TEST").into());
+                })?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let err = ow_world::world::run_tick_hooks(&mut run.world.vm, 0.1).unwrap_err();
+        match err {
+            VmError::NotYet(n) => {
+                assert!(
+                    ow_core::notyet::is_partial_writes(&n.what),
+                    "tick hook post-write NotYet stop must be marked after_partial_writes: {n}"
+                );
+            }
+            other => panic!("expected marked NotYet, got {other:?}"),
+        }
     }
 }
