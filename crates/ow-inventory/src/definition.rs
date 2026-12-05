@@ -338,7 +338,7 @@ fn hydrate_if_unloaded(vm: &mut Vm, obj: ObjRef) -> Result<bool, VmError> {
     let r = vm.defs.ensure_loaded(&mut vm.space, obj);
     let log = vm.defs.take_log();
     vm.log.extend(log);
-    r.map_err(VmError::Def)?;
+    r?;
     Ok(true)
 }
 
@@ -516,6 +516,14 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
     let monetary_prop = require_monetary_value_prop(vm, definition, NATIVE)?;
     let currency_prop = require_form_of_currency_prop(vm, definition, NATIVE)?;
 
+    let marks = |vm: &Vm| {
+        (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+        )
+    };
+    let before = marks(vm);
     let hydrated = hydrate_if_unloaded(vm, definition)?;
     let raw = vm
         .space
@@ -543,7 +551,10 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
             } else {
                 require_inventory_definition_class(vm, cur_def, NATIVE)?;
                 let p = require_form_of_currency_prop(vm, cur_def, NATIVE)?;
-                let _ = hydrate_if_unloaded(vm, cur_def)?;
+                let _ = hydrate_if_unloaded(vm, cur_def).map_err(|e| match e {
+                    VmError::NotYet(n) if marks(vm) != before => n.after_partial_writes().into(),
+                    other => other,
+                })?;
                 p
             };
             match vm.space.read(cur_def, PropAddr::scalar(prop))? {
