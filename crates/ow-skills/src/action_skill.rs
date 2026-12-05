@@ -20,9 +20,10 @@
 //! and the first binding of a key wins, so this pack and `ow-combat`'s evaluator natives never collide.
 //!
 //! **Not here, and why.** `Skill.AddSkillEffect` and `Skill.AdjustModifiers` (the record struct of an applied
-//! effect is not named in the record), the manager's per-frame skill refresh, `NotifySkillEvent`, the `ActionSkill`
+//! effect is not named in the record), `NotifySkillEvent`, the `ActionSkill`
 //! event natives other than the two below, `GetActionSkillDuration` and `SetActionSkillTime` (how a controller reaches its skill manager is not read). Each
-//! stays unbound, so a gameplay run refuses at it (`StubPolicy::Refuse`).
+//! stays unbound, so a gameplay run refuses at it (`StubPolicy::Refuse`). `Skill.Refresh` and `Skill.ForceRefresh` are
+//! bound in `ParityMode::Off` only ([`refresh`], `#835` section 4, UNVERIFIED in the running game).
 //!
 //! **The `ActionSkill` event natives** `OnActionSkillActivated` and `OnActionSkillDeactivated` (section 9; lane
 //! FIX-PHASELOCK-CAST part B, decision 2026-11-19-12): Off only, through the behavior kernel's consumer table
@@ -700,7 +701,7 @@ impl NativePack for Pack {
         )?;
         evaluators::register(vm)?;
         register_events(vm)?;
-        register_sm_component(vm)?;
+        register_get_sm_component(vm)?;
         special_move::register(vm)?;
         flag_expression::register(vm)?;
         provider_definition::register(vm)?;
@@ -710,7 +711,8 @@ impl NativePack for Pack {
         register_attach_component(vm)?;
         register_cast_trace(vm)?;
         register_cast_class_achievement(vm)?;
-        register_cast_add_modifier(vm)
+        register_cast_add_modifier(vm)?;
+        refresh::register(vm)
     }
 }
 
@@ -811,7 +813,15 @@ pub const GET_SM_COMPONENT: &str = "GearboxPawn.GetSMComponent()";
 /// The record of the special-move component native.
 pub const RECORD_SM_COMPONENT: &str = "NATIVE_SPECIAL_MOVE_COMPONENT.md";
 
-/// `GearboxPawn.GetSMComponent()`, coded from NATIVE_SPECIAL_MOVE_COMPONENT.md alone (UNVERIFIED in the running game):
+/// Marker service: [`register_get_sm_component`] already bound [`GET_SM_COMPONENT`] on this VM, so repeat calls (for
+/// example `ow_skills::action_skill::Pack` after the combat world's Off set-up, or vice versa) reuse it without a
+/// duplicate-native error. Any external binding of the key still hits `Vm::register_native`'s duplicate error.
+struct GetSmComponentBound;
+
+/// Binds `GearboxPawn.GetSMComponent()` in `ParityMode::Off`; Reference binds nothing (R3). Idempotent across repeat
+/// calls on the same VM (`GetSmComponentBound` marker).
+///
+/// Coded from NATIVE_SPECIAL_MOVE_COMPONENT.md alone (UNVERIFIED in the running game):
 /// the pawn's `SMComponent` as it is, nothing created, checked or registered; None when the field is None.
 ///
 /// The game's pawn is expected to hold its own instance of the component: a default sub-object, copied per actor at
@@ -825,11 +835,16 @@ pub const RECORD_SM_COMPONENT: &str = "NATIVE_SPECIAL_MOVE_COMPONENT.md";
 /// holding a non-object, is a typed error.
 ///
 /// Reference: unbound. The C++ has no stand-in, so the VM's stub policy answers, as before (R3).
-fn register_sm_component(vm: &mut Vm) -> Result<(), VmError> {
+pub fn register_get_sm_component(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off {
         return Ok(());
     }
-    vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))
+    if vm.service::<GetSmComponentBound>().is_some() {
+        return Ok(());
+    }
+    vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))?;
+    vm.add_service(GetSmComponentBound)?;
+    Ok(())
 }
 
 fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -1238,6 +1253,9 @@ pub mod flag_expression;
 
 /// `ActionSkill.GetBehaviorProviderDefinition` in Off (lane IMPL-GET-BEHAVIOR-PROVIDER-DEFINITION).
 pub mod provider_definition;
+
+/// `Skill.Refresh` / `Skill.ForceRefresh` and `ActionSkillArchetype` completion in Off (`#835` section 4).
+pub mod refresh;
 
 #[cfg(test)]
 mod tests;

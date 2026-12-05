@@ -239,10 +239,10 @@ Each takes the context from the previous step (or the source) and returns an obj
 | `ResourcePoolAttributeContextResolver` | runs the `Resource` definition's own owner resolver on the source to find the owner, then returns that owner's pool for the resource (None when no pool) | medium |
 | `WeaponResourcePoolAttributeContextResolver` | as above with `PrimaryHandResource`, or `OffHandResource` when the source weapon has `bOffHand` set | medium |
 | `GameInfoAttributeContextResolver` | the game info (when the engine globals exist) | medium |
-| `BalancedActorAttributeContextResolver`, `CurrentProficiencySkillAttributeContextResolver`, `StatusEffectChanceModifierResolver` | native implementations; the script-callable `GetAttributeContext` of these three shares one thunk that calls the virtual. BalancedActor: the source if it implements the balanced-actor interface, else None. Status-effect resolver: the source if it is a status-effect proxy, otherwise through the proxy's interface; not read in detail | medium-low |
+| `BalancedActorAttributeContextResolver`, `CurrentProficiencySkillAttributeContextResolver`, `StatusEffectChanceModifierResolver` | native implementations; the script-callable `GetAttributeContext` of these three shares one thunk that calls the virtual. BalancedActor: the source if it implements the balanced-actor interface, else None. Status-effect resolver and proficiency resolver read in full since (2026-12-04): [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) sections 3.3 and 3.4 | high |
 | `InventoryAttributeContextResolver` | script, not native. A controller source: the first `WillowItem` on its pawn's `ItemChain` whose `ItemDefinition` is `InventoryDefinition`, and readied too when `bOnlyConsiderEquippedItems` is set. Otherwise a `WillowInventory` source is returned itself, and anything else gives None. Corrected 2026-11-19: [NATIVE_INVENTORY_CONTEXT.md](NATIVE_INVENTORY_CONTEXT.md) section 2 | medium-high (script) |
 | `EquippedInventoryAttributeContextResolver` | a `WillowEquipAbleItem` source is returned itself; otherwise the source's `IBodyPawn` pawn's `EquippedItems[EquipmentLocation]`, the pawn's slots and not the inventory manager's. Corrected 2026-11-19: [NATIVE_INVENTORY_CONTEXT.md](NATIVE_INVENTORY_CONTEXT.md) section 4 | medium |
-| `SkillAttributeContextResolver` (script-only), `DesignerAttributeContextResolver`, `DesignerAttributeContextResolverByName` (script) | Designer: asks the source (or its owner) for its `IDesignerAttributeProvider` and returns that provider's `InstancedDesignerAttribute` for the definition's `ValueName`; the ByName form first checks `HasDesignerAttribute` | medium |
+| `SkillAttributeContextResolver` (native C++ override; corrected 2026-12-04), `DesignerAttributeContextResolver`, `DesignerAttributeContextResolverByName` (script) | `SkillAttributeContextResolver` (non-`Controller` passthrough, else `SkillEffectManager` lookup) and Designer script bodies read in full since (2026-12-04): [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) sections 3.1 and 3.5 | high |
 
 The designer object (`InstancedDesignerAttribute`) holds three triples (float `Value`, int `IntValue`, bool-as-int
 `BoolValue`) each with base and stack; its `SetBaseValue` evaluates the initialization data into the float base and copies
@@ -440,6 +440,11 @@ Currency, Random, AmmoDropWeight and Constraint are now read in
   first, then min (section 9); the one remaining unread piece (`ComputedModifierValue`) is native and not script-assigned.
 - **PHASELOCK_STOCK_DATA ("`(base + PreAdd) * (1 + Scale) + PostAdd` is UNVERIFIED")**: the engine rule is the one read here;
   still not confirmed in game.
+- **NATIVE_ATTRIBUTES section 5 (`SkillAttributeContextResolver` labeled script-only, corrected 2026-12-04):**
+  `WillowGame.SkillAttributeContextResolver` declares zero UnrealScript functions in `WillowGame.upk` and overrides
+  context resolution natively in C++ (non-`Controller` passthrough, else `SkillEffectManager` lookup by
+  `AssociatedSkill` or `AssociatedSkillPathName.PathComponentNames[5]`; see
+  [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) section 3.1, UNVERIFIED).
 
 ## Open
 - Whether `ObjectPropertyAttributeValueResolver`'s property lookup walks superclasses (the data relies on inherited properties

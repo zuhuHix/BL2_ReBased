@@ -76,7 +76,9 @@ same `Skill::Refresh` routine. Its exact order is:
 2. Gathers source objects for context resolution:
    - **Skill-attribute shortcut:** inspects the first entry of `AttributeToModify.ContextResolverChain`; when its class
      is `WillowGame.SkillAttributeContextResolver`, uses only the `Skill` object itself as the source list and bypasses
-     general target gathering.
+     general target gathering. *(Note, 2026-12-04: `SkillAttributeContextResolver` itself is a native C++ override —
+     not script-only — that passes non-`Controller` sources such as a `Skill` through unchanged; see
+     [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) section 3.1.)*
    - **General target gathering (`GatherEffectTargets`):**
      - Includes the effect instigator (resolved through `TargetInstanceDataName` when set) whenever
        `EffectData.bIncludeSelfAsTarget` is true or `EffectData.EffectTarget` is `TARGET_Self` (1).

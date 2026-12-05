@@ -619,15 +619,13 @@ pub fn bind_resolve_context(vm: &mut Vm) -> Result<(), VmError> {
     })
 }
 
-/// Binds the natives of sections 4, 7 and 8 in Off (keep-existing).
+/// Binds the natives of sections 7 and 8 in Off (keep-existing). `StatusEffectsComponent.ClearDenStats` moved to
+/// `crate::reset_ai::register` (`NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §4) so it is never shadowed by the old
+/// empty-list stub.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    bind_fn(vm, CLEAR_DEN_STATS, |c| {
-        clear_den_stats(c.vm, this(c, "ClearDenStats")?)?;
-        Ok(Value::None)
-    })?;
     for key in IDENTIFIER_KEYS {
         bind_fn(vm, key, |c| {
             let id = balanced_actor_type_identifier(c.vm, this(c, "GetBalancedActorTypeIdentifier")?)?;

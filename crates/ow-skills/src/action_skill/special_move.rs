@@ -123,7 +123,6 @@
 
 use std::rc::Rc;
 
-use ow_combat::hit::bind;
 use ow_core::NotYet;
 use ow_object::ids::{FuncId, ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
@@ -264,15 +263,7 @@ fn interface(owner: ObjRef) -> Value {
 // The small natives
 // ---------------------------------------------------------------------------------------------------------------
 
-fn is_alive_and_well(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "Pawn.IsAliveAndWell";
-    let pawn = this(c, WHAT)?;
-    let mut alive = true;
-    for name in ["bDeleteMe", "bIsInjured", "bIsDead"] {
-        alive &= !flag(c.vm, pawn, name, WHAT)?;
-    }
-    Ok(Value::Bool(alive))
-}
+// `Pawn.IsAliveAndWell` is owned by `ow_combat::phaselock_target::alive_native` (strict, load-free; review r1 of #842).
 
 fn is_local_authority_of(vm: &mut Vm, definition: ObjRef, smi: &Value) -> Result<bool, VmError> {
     const WHAT: &str = "SpecialMoveDefinition.IsLocalAuthority";
@@ -1070,7 +1061,17 @@ fn queue(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-/// Binds the module's natives in `ParityMode::Off`; Reference binds nothing (module documentation).
+/// Tracks which special-move native paths [`register`] has already handled on this VM, so repeat calls (for example
+/// `ow_skills::action_skill::Pack` after the combat world's Off set-up, or vice versa) skip already-resolved paths
+/// with zero extra shadow records, while retrying any path that was not yet declared on an earlier call. Any external
+/// binding present when a path is first resolved still runs through `bind` and surfaces in the shadow audit.
+#[derive(Default)]
+struct SpecialMoveBound {
+    resolved: std::collections::BTreeSet<&'static str>,
+}
+
+/// Binds the module's natives in `ParityMode::Off`; Reference binds nothing (module documentation). Idempotent per
+/// resolved path across repeat calls on the same VM (`SpecialMoveBound`).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off {
         return Ok(());
@@ -1078,9 +1079,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.service::<Deferred>().is_none() {
         vm.add_service(Deferred::default())?;
     }
+    let marker = match vm.service::<SpecialMoveBound>() {
+        Some(m) => m,
+        None => vm.add_service(SpecialMoveBound::default())?,
+    };
     let [alive, to_play_path, local, playing, node, play_path, local_play, queue_path] = PATHS;
-    let natives: [(&str, NativeFn); 8] = [
-        (alive, Rc::new(is_alive_and_well)),
+    let natives: [(&'static str, NativeFn); 8] = [
+        (alive, Rc::new(ow_combat::phaselock_target::alive_native)),
         (to_play_path, Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Object(Some(this(c, "GetSMDToPlay")?))))),
         (
             local,
@@ -1097,7 +1102,28 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         (queue_path, Rc::new(queue)),
     ];
     for (path, f) in natives {
-        bind(vm, path, f)?;
+        if marker
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("SpecialMoveBound"))?
+            .resolved
+            .contains(path)
+        {
+            continue;
+        }
+        let Ok(id) = vm.find_function(path) else {
+            continue;
+        };
+        if !vm.function(id).is_some_and(|d| d.is_native()) {
+            continue;
+        }
+        if !vm.is_bound(id) {
+            vm.register_native_for(id, f)?;
+        }
+        marker
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("SpecialMoveBound"))?
+            .resolved
+            .insert(path);
     }
     Ok(())
 }

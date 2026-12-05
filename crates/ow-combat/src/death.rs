@@ -473,7 +473,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             },
         )?;
     }
-    // GetItemTossVelocity, Off: NotYet before any draw (toss module documentation).
+    // WillowPawn/WillowAIPawn.GetItemTossVelocity and WillowAIPawn.GetClosestTossTarget in Off (toss module documentation).
     toss::register(vm)
 }
 
