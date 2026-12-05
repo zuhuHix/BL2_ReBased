@@ -415,8 +415,8 @@ pub fn tick_mind(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjRef
     result
 }
 
-/// Load-free, write-free scalar object property read (`array_dim == 1`) with residency check, for Off preflight guards.
-fn scalar_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+/// Load-free residency check for Off preflight guards (neither unloaded, failed, nor short-slotted).
+fn require_resident_no_load(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(o)?;
     let slotless = vm
         .space
@@ -425,11 +425,18 @@ fn scalar_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef
         .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
-            format!("WillowMind.NotifyAttackedBy: unloaded object ({name})"),
+            format!("WillowMind.NotifyAttackedBy: unloaded object ({label})"),
             RECORD_AWARENESS,
         )
         .into());
     }
+    Ok(())
+}
+
+/// Load-free, write-free scalar object property read (`array_dim == 1`) with residency check, for Off preflight guards.
+fn scalar_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    require_resident_no_load(vm, o, name)?;
+    let entry = vm.space.heap.get(o)?;
     let Some(prop) = vm.space.prop(entry.class, name) else {
         return Err(missing(vm, o, name));
     };
@@ -450,6 +457,27 @@ fn scalar_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef
             message: format!("{name} holds {}, not an object", other.kind_name()),
         }),
     }
+}
+
+/// Load-free check of whether a world exists for `mind` (`NATIVE_AI_AWARENESS.md` "WillowMind.NotifyAttackedBy").
+fn world_exists_no_load(vm: &Vm, mind: ObjRef) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(mind)?.class;
+    if vm.space.prop(class, "WorldInfo").is_some() {
+        return Ok(scalar_object_no_load(vm, mind, "WorldInfo")?.is_some());
+    }
+    if let Some(actors) = vm.service::<ow_world::actors::Actors>() {
+        let a = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        return Ok(a.world_info().is_some());
+    }
+    if let Some(combat) = vm.service::<ow_combat::hit::CombatState>() {
+        let s = combat
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("CombatState"))?;
+        return Ok(s.world.is_some());
+    }
+    Ok(true)
 }
 
 /// Load-free check of whether `o`'s class chain contains `wanted` (never loads a missing class).
@@ -477,31 +505,45 @@ pub fn mind_attacked_by(
     attacker: Option<ObjRef>,
     damaged: bool,
 ) -> Result<(), VmError> {
-    // NATIVE_AI_AWARENESS.md ("WillowMind.NotifyAttackedBy", UNVERIFIED): requires the mind to have a pawn and a
-    // Willow AI component (`WillowGame.WillowAIComponent`); when either is absent (e.g. `WillowAIPawn.TakeDamage`
-    // calling `MyWillowMind.NotifyAttackedBy` after `PawnDied -> UnPossess` clears `mind.Pawn = None`), it is a
-    // no-op. Strictly load-free and write-free; Off only (`ParityMode::Reference` is unchanged).
+    // NATIVE_AI_AWARENESS.md ("WillowMind.NotifyAttackedBy", UNVERIFIED): requires the mind to have a pawn, a
+    // Willow AI component (`WillowGame.WillowAIComponent`), and a world; when any is absent (e.g.
+    // `WillowAIPawn.TakeDamage` calling `MyWillowMind.NotifyAttackedBy` after `PawnDied -> UnPossess` clears
+    // `mind.Pawn = None`), it is a no-op. Strictly load-free and write-free; Off only (`ParityMode::Reference` is
+    // unchanged).
     if vm.parity == ParityMode::Off {
-        if scalar_object_no_load(vm, mind, "Pawn")?.is_none() {
+        let Some(pawn) = scalar_object_no_load(vm, mind, "Pawn")? else {
             return Ok(());
-        }
+        };
+        require_resident_no_load(vm, pawn, "Pawn")?;
         let Some(component) = scalar_object_no_load(vm, mind, "AIComponent")? else {
             return Ok(());
         };
+        require_resident_no_load(vm, component, "AIComponent")?;
         if !is_class_no_load(vm, component, "WillowGame.WillowAIComponent")? {
             return Ok(());
         }
+        if !world_exists_no_load(vm, mind)? {
+            return Ok(());
+        }
     }
+    let had_state = state(vm, mind).is_some();
     let mut c = take(vm, mind, globals)?;
     let now = vm.clock.time_seconds();
     let result = threat::mind_attacked_by(&mut c, &mut VmSenses { vm: &mut *vm, host }, now, attacker, damaged);
+    if let Err(e) = result {
+        if had_state {
+            let m = minds(vm)?;
+            borrow(&m)?.minds.insert(mind, c);
+        }
+        return Err(e);
+    }
     let (attacked, hurt, last) = (c.last_attacked_time, c.last_hurt_time, c.last_attacker);
     put(vm, mind, c, &[])?;
     let component = object(vm, mind, "AIComponent")?.ok_or_else(|| missing(vm, mind, "AIComponent"))?;
     set(vm, component, "LastAttackedTime", Value::Float(attacked))?;
     set(vm, component, "LastHurtTime", Value::Float(hurt))?;
     set(vm, component, "LastAttacker", Value::Object(last))?;
-    result
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -582,6 +624,9 @@ fn n_notify_attacked_by(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn n_is_aware(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let mind = this(c)?;
     let target = arg_object(c, 0)?;
+    if c.vm.parity == ParityMode::Off && target.is_some() {
+        let _ = host_and_globals(c.vm)?;
+    }
     let now = c.vm.clock.time_seconds();
     let aware = match (state(c.vm, mind), target) {
         (Some(s), Some(t)) => threat::is_aware(&s, now, t)?,

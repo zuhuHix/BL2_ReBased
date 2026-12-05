@@ -673,6 +673,7 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
     w.prop("Object", mind_cls, "ResourcePoolManager", 0, obj);
     empty_script(&mut w, mind_cls, "InitializeCharacterClass", &[]);
     let comp_cls = w.class("WillowAIComponent", obj);
+    w.prop("Object", comp_cls, "MyWillowMind", 0, obj);
     w.prop("Object", comp_cls, "AIDef", 0, obj);
     w.prop("Object", comp_cls, "TargetingDef", 0, obj);
     let ai_class_def = w.class("AIClassDefinition", obj);
@@ -740,6 +741,7 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
 
         let enemy = adopt(&mut vm, pawn, 4, 4).unwrap();
         let comp = access::object(&mut vm, enemy.mind, "AIComponent").unwrap().unwrap();
+        let back_mind = access::object(&mut vm, comp, "MyWillowMind").unwrap();
         let aidef = access::object(&mut vm, comp, "AIDef").unwrap();
         let targeting = access::object(&mut vm, comp, "TargetingDef").unwrap();
         let raw_obj = |vm: &Vm, o: ObjRef, name: &str| -> Option<ObjRef> {
@@ -752,6 +754,11 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
         };
         match mode {
             ParityMode::Off => {
+                assert_eq!(
+                    back_mind,
+                    Some(enemy.mind),
+                    "Off adopt binds AIComponent.MyWillowMind reverse link for GetThreatLevel"
+                );
                 let aidef = aidef.expect("Off binds AIComponent.AIDef");
                 let targeting = targeting.expect("Off binds AIComponent.TargetingDef");
                 let prov = raw_obj(&vm, aidef, "BehaviorProviderDefinition")
@@ -794,6 +801,7 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
                 );
             }
             ParityMode::Reference => {
+                assert_eq!(back_mind, None, "Reference leaves AIComponent.MyWillowMind None");
                 assert_eq!(aidef, None, "Reference leaves AIComponent.AIDef None");
                 assert_eq!(targeting, None, "Reference leaves AIComponent.TargetingDef None");
                 let raw_aidef = raw_obj(&vm, ai_cls_obj, "AIDef").expect("AIClass.AIDef handle");
@@ -807,4 +815,133 @@ fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// PR #909 r1 MED 6: optional Off definition loads (`AIClass.AIDef` / `TargetingDef` / providers) run BEFORE
+/// `harness_join_controller`, so a failed definition load never leaves an orphan controller in `WorldInfo.ControllerList`.
+#[test]
+fn adopt_off_failed_aidef_load_does_not_leave_orphan_controller() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_attr::registry::AttributeSystem;
+    use ow_core::ObjectPath;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+    use ow_world::actors::Actors;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    let empty_script = |t: &mut ScriptToy, owner: i32, name: &str, params: &[Param]| {
+        t.function(owner, name, params, None, &[], &FunctionSpec::new(SCRIPT, name), |_| {
+            let mut a = Asm::new();
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        });
+    };
+
+    let mut w = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "ByteProperty", "IntProperty", "BoolProperty"]);
+    let obj = w.class("Object", 0);
+    let actor = w.class("Actor", obj);
+    w.prop("Byte", actor, "Role", 0, 0);
+    w.prop("Object", actor, "WorldInfo", 0, obj);
+    w.prop("Bool", actor, "bDeleteMe", 0, 0);
+    let wi_cls = w.class("WorldInfo", actor);
+    w.prop("Object", wi_cls, "ControllerList", 0, obj);
+    let pawn_cls = w.class("WillowAIPawn", actor);
+    w.prop("Int", pawn_cls, "ExpLevel", 0, 0);
+    w.prop("Int", pawn_cls, "GameStage", 0, 0);
+    w.prop("Object", pawn_cls, "AIClass", 0, obj);
+    w.prop("Object", pawn_cls, "Controller", 0, obj);
+    w.prop("Object", pawn_cls, "MyWillowMind", 0, obj);
+    let mind_cls = w.class("WillowMind", actor);
+    w.prop("Object", mind_cls, "NextController", 0, obj);
+    w.prop("Object", mind_cls, "AIClass", 0, obj);
+    w.prop("Object", mind_cls, "Pawn", 0, obj);
+    w.prop("Object", mind_cls, "AIComponent", 0, obj);
+    w.prop("Object", mind_cls, "MyWillowPawn", 0, obj);
+    w.prop("Object", mind_cls, "CharacterClass", 0, obj);
+    empty_script(&mut w, mind_cls, "InitializeCharacterClass", &[]);
+    let comp_cls = w.class("WillowAIComponent", obj);
+    w.prop("Object", comp_cls, "MyWillowMind", 0, obj);
+    w.prop("Object", comp_cls, "AIDef", 0, obj);
+    let ai_class_def = w.class("AIClassDefinition", obj);
+    w.prop("Object", ai_class_def, "HealthPoolDefinition", 0, obj);
+    w.prop("Object", ai_class_def, "AIDef", 0, obj);
+    let ai_def_cls = w.class("WillowAIDefinition", obj);
+    let hp_def_cls = w.class("ResourcePoolDefinition", obj);
+
+    let none = w.none;
+    let mut empty = ints(&[0]);
+    empty.extend_from_slice(&none);
+    let hp_exp = w.p.add_export(hp_def_cls, "HP_0", empty.clone());
+    let good_aidef_exp = w.p.add_export(ai_def_cls, "AIDef_Good", empty);
+    // Cut short without the None terminator so `DefStore::ensure_loaded` fails when `adopt` loads it.
+    let broken_aidef_exp = w.p.add_export(ai_def_cls, "AIDef_Broken", ints(&[0]));
+    let mut broken_cls_bytes = ints(&[0]);
+    broken_cls_bytes.extend(w.p.object_tag("HealthPoolDefinition", hp_exp));
+    broken_cls_bytes.extend(w.p.object_tag("AIDef", broken_aidef_exp));
+    broken_cls_bytes.extend_from_slice(&none);
+    w.p.add_export(ai_class_def, "BrokenAIClass", broken_cls_bytes);
+    let mut good_cls_bytes = ints(&[0]);
+    good_cls_bytes.extend(w.p.object_tag("HealthPoolDefinition", hp_exp));
+    good_cls_bytes.extend(w.p.object_tag("AIDef", good_aidef_exp));
+    good_cls_bytes.extend_from_slice(&none);
+    w.p.add_export(ai_class_def, "GoodAIClass", good_cls_bytes);
+    let wg_bytes = w.p.build();
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-adopt-orphan-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files: [(&str, &[u8]); 1] = [("WillowGame.upk", &wg_bytes)];
+    let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_id = vm.find_class("WillowGame.Actor").unwrap();
+    let wi_id = vm.find_class("WillowGame.WorldInfo").unwrap();
+    let world_info = vm.space.alloc(wi_id, "WorldInfo_0", None, Origin::Runtime).unwrap();
+    let actors = vm.add_service(Actors::new(actor_id)).unwrap();
+    actors.borrow_mut().place_world_info(world_info).unwrap();
+    let cs = vm.add_service(CombatState::default()).unwrap();
+    cs.borrow_mut().world = Some(world_info);
+
+    let pawn_id = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let broken_pawn = vm.space.alloc(pawn_id, "ToyAI_Broken", None, Origin::Runtime).unwrap();
+    let broken_cls = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.BrokenAIClass").unwrap())
+        .unwrap()
+        .unwrap();
+    access::set(&mut vm, broken_pawn, "AIClass", Value::Object(Some(broken_cls))).unwrap();
+
+    let err = adopt(&mut vm, broken_pawn, 4, 4).unwrap_err();
+    assert!(
+        matches!(err, VmError::Def(_)),
+        "expected failed AIDef load error, got {err:?}"
+    );
+    assert_eq!(
+        access::object(&mut vm, world_info, "ControllerList").unwrap(),
+        None,
+        "failed AIDef load must not leave an orphan WillowMind in WorldInfo.ControllerList"
+    );
+
+    // Control: a valid AIDef joins WorldInfo.ControllerList in this exact fixture.
+    let good_pawn = vm.space.alloc(pawn_id, "ToyAI_Good", None, Origin::Runtime).unwrap();
+    let good_cls = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.GoodAIClass").unwrap())
+        .unwrap()
+        .unwrap();
+    access::set(&mut vm, good_pawn, "AIClass", Value::Object(Some(good_cls))).unwrap();
+    let enemy = adopt(&mut vm, good_pawn, 4, 4).unwrap();
+    assert_eq!(
+        access::object(&mut vm, world_info, "ControllerList").unwrap(),
+        Some(enemy.mind),
+        "valid AIDef must join WorldInfo.ControllerList"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1493,6 +1493,50 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     };
 
     let mind_class = vm.find_class("WillowGame.WillowMind")?;
+    // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): resolve optional `AIClass.AIDef`,
+    // `AIDef.TargetingDef`, and `AIDef`'s behavior-provider definitions BEFORE joining `mind` to `ControllerList`
+    // so a failed definition load never leaves an orphan controller in the world list. `ParityMode::Reference` is
+    // unchanged.
+    let mut off_aidef: Option<(ObjRef, String)> = None;
+    let mut off_targeting: Option<(ObjRef, String)> = None;
+    let mut off_providers: Vec<(&'static str, String)> = Vec::new();
+    let off_component_class = if vm.parity == ParityMode::Off && vm.space.prop(mind_class, "AIComponent").is_some() {
+        vm.find_class("WillowGame.WillowAIComponent").ok()
+    } else {
+        None
+    };
+    if let Some(component_class) = off_component_class
+        && vm.space.prop(component_class, "AIDef").is_some()
+        && let Some(aidef) = object(vm, class, "AIDef")?
+    {
+        let aidef = loaded(vm, aidef)?;
+        let aidef_path = vm
+            .defs
+            .handle_path(aidef)
+            .unwrap_or_else(|| access::name_of(vm, aidef));
+        off_aidef = Some((aidef, aidef_path));
+        if vm.space.prop(component_class, "TargetingDef").is_some()
+            && let Some(targeting) = object(vm, aidef, "TargetingDef")?
+        {
+            let targeting = loaded(vm, targeting)?;
+            let targeting_path = vm
+                .defs
+                .handle_path(targeting)
+                .unwrap_or_else(|| access::name_of(vm, targeting));
+            off_targeting = Some((targeting, targeting_path));
+        }
+        for field in ["BehaviorProviderDefinition", "AIBehaviorProviderDefinition"] {
+            if let Some(provider) = object(vm, aidef, field)? {
+                let provider = loaded(vm, provider)?;
+                let provider_path = vm
+                    .defs
+                    .handle_path(provider)
+                    .unwrap_or_else(|| access::name_of(vm, provider));
+                off_providers.push((field, provider_path));
+            }
+        }
+    }
+
     let mind = instantiate_from_defaults(vm, mind_class)?;
     set_required(vm, mind, "Role", Value::Byte(authority), unit)?;
     set_required(vm, mind, "WorldInfo", Value::Object(world), unit)?;
@@ -1507,47 +1551,28 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     {
         let component = instantiate_from_defaults(vm, component_class)?;
         set(vm, mind, "AIComponent", Value::Object(Some(component)))?;
-        // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): bind `AIComponent.AIDef` from `AIClass.AIDef`
-        // and `AIComponent.TargetingDef` from `AIDef.TargetingDef` when declared and present, matching live game
-        // AI start-up (`ow_ai::awareness::vm` module docs). `ParityMode::Reference` is unchanged.
-        if vm.parity == ParityMode::Off
-            && vm.space.prop(component_class, "AIDef").is_some()
-            && let Some(aidef) = object(vm, class, "AIDef")?
-        {
-            let aidef = loaded(vm, aidef)?;
+        // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): bind `AIComponent.MyWillowMind` reverse link
+        // so `WillowAIComponent.GetThreatLevel` resolves before the first tick or attack notification, plus bind
+        // `AIDef` and `TargetingDef` preloaded above. `ParityMode::Reference` is unchanged.
+        if vm.parity == ParityMode::Off && vm.space.prop(component_class, "MyWillowMind").is_some() {
+            set(vm, component, "MyWillowMind", Value::Object(Some(mind)))?;
+        }
+        if let Some((aidef, aidef_path)) = off_aidef {
             set(vm, component, "AIDef", Value::Object(Some(aidef)))?;
-            let aidef_path = vm
-                .defs
-                .handle_path(aidef)
-                .unwrap_or_else(|| access::name_of(vm, aidef));
             vm.log.push(format!(
                 "harness input: adopt bound AIComponent.AIDef = {aidef_path} from AIClass (UNVERIFIED)"
             ));
-            if vm.space.prop(component_class, "TargetingDef").is_some()
-                && let Some(targeting) = object(vm, aidef, "TargetingDef")?
-            {
-                let targeting = loaded(vm, targeting)?;
-                set(vm, component, "TargetingDef", Value::Object(Some(targeting)))?;
-                let targeting_path = vm
-                    .defs
-                    .handle_path(targeting)
-                    .unwrap_or_else(|| access::name_of(vm, targeting));
-                vm.log.push(format!(
-                    "harness input: adopt bound AIComponent.TargetingDef = {targeting_path} from AIDef (UNVERIFIED)"
-                ));
-            }
-            for field in ["BehaviorProviderDefinition", "AIBehaviorProviderDefinition"] {
-                if let Some(provider) = object(vm, aidef, field)? {
-                    let provider = loaded(vm, provider)?;
-                    let provider_path = vm
-                        .defs
-                        .handle_path(provider)
-                        .unwrap_or_else(|| access::name_of(vm, provider));
-                    vm.log.push(format!(
-                        "harness input: adopt preloaded AIDef.{field} = {provider_path} (UNVERIFIED)"
-                    ));
-                }
-            }
+        }
+        if let Some((targeting, targeting_path)) = off_targeting {
+            set(vm, component, "TargetingDef", Value::Object(Some(targeting)))?;
+            vm.log.push(format!(
+                "harness input: adopt bound AIComponent.TargetingDef = {targeting_path} from AIDef (UNVERIFIED)"
+            ));
+        }
+        for (field, provider_path) in off_providers {
+            vm.log.push(format!(
+                "harness input: adopt preloaded AIDef.{field} = {provider_path} (UNVERIFIED)"
+            ));
         }
     }
     set_required(vm, pawn, "Controller", Value::Object(Some(mind)), unit)?;

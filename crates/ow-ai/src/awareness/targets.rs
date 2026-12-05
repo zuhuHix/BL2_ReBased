@@ -113,7 +113,10 @@ pub fn add_target(
     }
     c.records.push(Record::new(actor));
     let index = c.records.len() - 1;
-    calc_target_info(c, senses, now, index)?;
+    if let Err(e) = calc_target_info(c, senses, now, index) {
+        c.records.pop();
+        return Err(e);
+    }
     Ok(Some((index, true)))
 }
 
