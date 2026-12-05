@@ -3732,8 +3732,9 @@ mod resource_pool_gaps {
             );
             assert_ne!(pool_offhand.data, pool_primary.data);
 
-            // Outer ResourcePoolAttributeContextResolver with missing pool on authoritative manager -> LayerAbsent with
-            // zero heap writes and zero DefStore load transitions.
+            // Outer ResourcePoolAttributeContextResolver with resident resolver + resource and missing pool on
+            // authoritative manager -> LayerAbsent with zero heap writes, zero DefStore loads, and NO partial-writes
+            // prefix.
             let rp_miss = x
                 .vm()
                 .space
@@ -3753,13 +3754,16 @@ mod resource_pool_gaps {
             assert!(
                 matches!(
                     err,
-                    ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::LayerAbsent(CREATION_LAYER)
+                    ow_attr::api::AttrError::NotYet(ref n)
+                        if n.missing == ow_core::Missing::LayerAbsent(CREATION_LAYER)
+                            && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "{err:?}"
             );
             assert_eq!(Counters::read(x.vm()), before);
 
-            // Outer ResourcePoolAttributeContextResolver holding an unloaded/slotless resolver -> NotRead, 0 loads.
+            // Inside an `ow_attr::eval::load_free` scope, an unloaded resolver handle refuses write-free with NotRead
+            // and 0 loads.
             let lazy_rp = x
                 .vm()
                 .space
@@ -3767,14 +3771,252 @@ mod resource_pool_gaps {
                 .unwrap();
             x.set(attr_rp, "ContextResolverChain", Value::array(vec![Value::Object(Some(lazy_rp))]));
             let before = Counters::read(x.vm());
-            let err = sys
-                .resolve_context(attr_rp, Some(ctrl), &mut EvalCx::new(x.vm()))
-                .unwrap_err();
+            let err = ow_attr::eval::load_free("pools::tests", || {
+                sys.resolve_context(attr_rp, Some(ctrl), &mut EvalCx::new(x.vm()))
+            })
+            .unwrap_err();
             assert!(
-                matches!(err, ow_attr::api::AttrError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                matches!(
+                    err,
+                    ow_attr::api::AttrError::NotYet(ref n)
+                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                ),
                 "{err:?}"
             );
             assert_eq!(Counters::read(x.vm()), before);
+        });
+    }
+
+    #[test]
+    fn outer_pool_resolvers_load_cooked_assets_outside_load_free_and_mark_partial_writes() {
+        run(|| {
+            use ow_defs::DefStore;
+            use ow_defs::identity::IdentityPolicy;
+            use ow_object::heap::{ObjectSpace, Origin};
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            const CREATION_LAYER: &str = "mutable world/pool creation inside EngineQuery::ResourcePool";
+
+            // Build a synthetic Engine.upk with an unloaded WeaponResourcePoolAttributeContextResolver and
+            // ResourcePoolAttributeContextResolver holding cooked ResourceDefinition exports, so we exercise real
+            // DefStore lazy loading outside `load_free` (L8 equip_gun path) vs refusal inside `load_free`.
+            let mut t = ScriptToy::with_imports(&[
+                "Class",
+                "Function",
+                "State",
+                "ObjectProperty",
+                "ByteProperty",
+                "IntProperty",
+                "FloatProperty",
+                "BoolProperty",
+                "StructProperty",
+                "ArrayProperty",
+            ]);
+            let obj = t.class("Object", 0);
+            let actor = t.class("Actor", obj);
+            t.prop("Byte", actor, "Role", 0, 0);
+            let wi = t.class("WorldInfo", actor);
+            t.prop("Float", wi, "TimeSeconds", 0, 0);
+            let ctrl_cls = t.class("Controller", actor);
+            t.prop("Object", ctrl_cls, "ResourcePoolManager", 0, obj);
+            let pawn_cls = t.class("Pawn", actor);
+            t.prop("Object", pawn_cls, "Controller", 0, ctrl_cls);
+            let weap_cls = t.class("Weapon", actor);
+            t.prop("Object", weap_cls, "Instigator", 0, pawn_cls);
+            t.prop("Byte", weap_cls, "bOffHand", 0, 0);
+            let pool_def_cls = t.class("ResourcePoolDefinition", obj);
+            t.prop("Object", pool_def_cls, "Resource", 0, obj);
+            let res_def_cls = t.class("ResourceDefinition", obj);
+            t.prop("Object", res_def_cls, "DefaultResourcePoolDefinition", 0, pool_def_cls);
+            t.prop("Object", res_def_cls, "ResourceContextResolver", 0, obj);
+            let pool_cls = t.class("ResourcePool", obj);
+            t.prop("Object", pool_cls, "Definition", 0, pool_def_cls);
+            let pool_mgr_cls = t.class("ResourcePoolManager", actor);
+            prop_dim(&mut t, "Object", pool_mgr_cls, "ResourcePools", 16, pool_cls);
+            let ctrl_res_cls = t.class("ControllerAttributeContextResolver", obj);
+            let wrp_cls = t.class("WeaponResourcePoolAttributeContextResolver", obj);
+            t.prop("Object", wrp_cls, "PrimaryHandResource", 0, res_def_cls);
+            t.prop("Object", wrp_cls, "OffHandResource", 0, res_def_cls);
+            let rp_cls = t.class("ResourcePoolAttributeContextResolver", obj);
+            t.prop("Object", rp_cls, "Resource", 0, res_def_cls);
+            let attr_holder_cls = t.class("ToyAttrHolder", obj);
+            t.prop("Object", attr_holder_cls, "WeaponResolver", 0, wrp_cls);
+            t.prop("Object", attr_holder_cls, "MissResolver", 0, rp_cls);
+
+            let none = t.none;
+            let mut empty = ints(&[0]);
+            empty.extend_from_slice(&none);
+            let ctrl_res_exp = t.p.add_export(ctrl_res_cls, "CtrlRes_Cooked", empty.clone());
+            let pool_def_exp = t.p.add_export(pool_def_cls, "PoolDef_Cooked", empty.clone());
+            let mut res_ok_bytes = ints(&[0]);
+            res_ok_bytes.extend(t.p.object_tag("DefaultResourcePoolDefinition", pool_def_exp));
+            res_ok_bytes.extend(t.p.object_tag("ResourceContextResolver", ctrl_res_exp));
+            res_ok_bytes.extend_from_slice(&none);
+            let res_ok_exp = t.p.add_export(res_def_cls, "Res_Primary_Cooked", res_ok_bytes);
+            let mut res_miss_bytes = ints(&[0]);
+            res_miss_bytes.extend(t.p.object_tag("DefaultResourcePoolDefinition", pool_def_exp));
+            res_miss_bytes.extend(t.p.object_tag("ResourceContextResolver", ctrl_res_exp));
+            res_miss_bytes.extend_from_slice(&none);
+            let res_miss_exp = t.p.add_export(res_def_cls, "Res_Miss_Cooked", res_miss_bytes);
+
+            let mut wrp_bytes = ints(&[0]);
+            wrp_bytes.extend(t.p.object_tag("PrimaryHandResource", res_ok_exp));
+            wrp_bytes.extend_from_slice(&none);
+            let wrp_exp = t.p.add_export(wrp_cls, "WRP_Cooked", wrp_bytes);
+
+            let mut rp_miss_bytes = ints(&[0]);
+            rp_miss_bytes.extend(t.p.object_tag("Resource", res_miss_exp));
+            rp_miss_bytes.extend_from_slice(&none);
+            let rp_miss_exp = t.p.add_export(rp_cls, "RP_Miss_Cooked", rp_miss_bytes);
+
+            let mut holder_bytes = ints(&[0]);
+            holder_bytes.extend(t.p.object_tag("WeaponResolver", wrp_exp));
+            holder_bytes.extend(t.p.object_tag("MissResolver", rp_miss_exp));
+            holder_bytes.extend_from_slice(&none);
+            t.p.add_export(attr_holder_cls, "Holder", holder_bytes);
+            let bytes = t.p.build();
+
+            let dir = std::env::temp_dir().join(format!(
+                "ow-world-pools-outer-load-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let defs = DefStore::from_synthetic(
+                &dir,
+                &[("Engine.upk", &bytes)],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .unwrap();
+            let attrs = Rc::new(ow_attr::registry::AttributeSystem::standard().unwrap());
+            let mut vm = Vm::new(ObjectSpace::new(), defs, attrs.clone(), ParityMode::Off);
+            let actor_id = vm.find_class("Engine.Actor").unwrap();
+            let wi_id = vm.find_class("Engine.WorldInfo").unwrap();
+            let world_info = vm.space.alloc(wi_id, "WorldInfo_0", None, Origin::Runtime).unwrap();
+            let actors = vm.add_service(crate::actors::Actors::new(actor_id)).unwrap();
+            actors.borrow_mut().place_world_info(world_info).unwrap();
+            crate::query::install(&mut vm).unwrap();
+            Pack.register(&mut vm).unwrap();
+
+            // Load Holder so its two resolver fields are unloaded Origin::Resource stand-in handles.
+            let holder = vm
+                .defs
+                .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Holder").unwrap())
+                .unwrap()
+                .unwrap();
+            let read_ref = |vm: &Vm, o: ObjRef, name: &str| -> ObjRef {
+                let c = vm.space.heap.get(o).unwrap().class;
+                let p = vm.space.prop(c, name).unwrap();
+                match vm.space.read(o, PropAddr::scalar(p)).unwrap() {
+                    Value::Object(Some(r)) => *r,
+                    other => panic!("{name}: {other:?}"),
+                }
+            };
+            let wrp_handle = read_ref(&vm, holder, "WeaponResolver");
+            let rp_miss_handle = read_ref(&vm, holder, "MissResolver");
+            assert!(vm.defs.is_unloaded(&vm.space, wrp_handle), "WeaponResolver starts unloaded");
+            assert!(vm.defs.is_unloaded(&vm.space, rp_miss_handle), "MissResolver starts unloaded");
+
+            // Create authoritative controller + weapon + pool manager with a pool registered for Res_Primary_Cooked.
+            let obj_id = vm.find_class("Engine.Object").unwrap();
+            let ctrl_id = vm.find_class("Engine.Controller").unwrap();
+            let pawn_id = vm.find_class("Engine.Pawn").unwrap();
+            let weap_id = vm.find_class("Engine.Weapon").unwrap();
+            let mgr_id = vm.find_class("Engine.ResourcePoolManager").unwrap();
+            let pool_id = vm.find_class("Engine.ResourcePool").unwrap();
+            let n_chain = vm.space.names.intern("ContextResolverChain");
+            let attr_id = vm
+                .space
+                .classes
+                .define(
+                    "Engine.AttributeDefinition",
+                    Some(obj_id),
+                    vec![ow_object::layout::PropertyDecl::new(
+                        n_chain,
+                        PropKind::Array(Box::new(PropKind::Object { class: obj_id })),
+                    )],
+                )
+                .unwrap();
+
+            let ctrl = vm.space.alloc(ctrl_id, "Ctrl_0", None, Origin::Runtime).unwrap();
+            let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, Origin::Runtime).unwrap();
+            let weap = vm.space.alloc(weap_id, "Weap_0", None, Origin::Runtime).unwrap();
+            let mgr = vm.space.alloc(mgr_id, "Mgr_0", None, Origin::Runtime).unwrap();
+            let pool = vm.space.alloc(pool_id, "Pool_0", None, Origin::Runtime).unwrap();
+            let attr = vm.space.alloc(attr_id, "Attr_0", None, Origin::Runtime).unwrap();
+            let set_f = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+                let c = vm.space.heap.get(o).unwrap().class;
+                let p = vm.space.prop(c, name).unwrap();
+                vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+            };
+            let res_ok = vm
+                .defs
+                .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Res_Primary_Cooked").unwrap())
+                .unwrap()
+                .unwrap();
+            let pool_def = read_ref(&vm, res_ok, "DefaultResourcePoolDefinition");
+            let ctrl_res_obj = read_ref(&vm, res_ok, "ResourceContextResolver");
+            vm.defs.ensure_loaded(&mut vm.space, pool_def).unwrap();
+            vm.defs.ensure_loaded(&mut vm.space, ctrl_res_obj).unwrap();
+            set_f(&mut vm, pool_def, "Resource", Value::Object(Some(res_ok)));
+            set_f(&mut vm, pool, "Definition", Value::Object(Some(pool_def)));
+            set_f(&mut vm, ctrl, "Role", Value::Byte(3));
+            set_f(&mut vm, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+            set_f(&mut vm, mgr, "Role", Value::Byte(3));
+            set_f(&mut vm, pawn, "Controller", Value::Object(Some(ctrl)));
+            set_f(&mut vm, weap, "Instigator", Value::Object(Some(pawn)));
+            set_f(&mut vm, weap, "bOffHand", Value::Byte(0));
+            let pools_prop = vm.space.prop(mgr_id, "ResourcePools").unwrap();
+            vm.space.write(mgr, PropAddr::element(pools_prop, 0), Value::Object(Some(pool))).unwrap();
+            vm.service::<PoolMaps>().unwrap().borrow_mut().set(mgr, res_ok, 0);
+
+            // (b) Inside load_free: unloaded WeaponResourcePoolAttributeContextResolver refuses write-free (0 loads).
+            set_f(&mut vm, attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(wrp_handle))]));
+            let loads_before = vm.defs.load_transitions();
+            let err = ow_attr::eval::load_free("test_scope", || {
+                attrs.resolve_context(attr, Some(weap), &mut EvalCx::new(&mut vm))
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ow_attr::api::AttrError::NotYet(ref n)
+                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "load_free refuses unloaded resolver write-free: {err:?}"
+            );
+            assert_eq!(vm.defs.load_transitions(), loads_before, "0 loads inside load_free");
+            assert!(vm.defs.is_unloaded(&vm.space, wrp_handle));
+
+            // (c1) Outside load_free: unloaded WeaponResourcePoolAttributeContextResolver loads cleanly and resolves
+            //      the weapon's pool (matching L8 equip_gun).
+            let resolved = attrs
+                .resolve_context(attr, Some(weap), &mut EvalCx::new(&mut vm))
+                .unwrap();
+            assert_eq!(resolved, Some(pool), "outside load_free loads cooked resolver and finds weapon pool");
+            assert!(!vm.defs.is_unloaded(&vm.space, wrp_handle));
+
+            // (c2) Outside load_free: unloaded ResourcePoolAttributeContextResolver whose resource has no pool loads
+            //      resolver + resource and then marks query_pool's LayerAbsent refusal with after_partial_writes.
+            set_f(&mut vm, attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(rp_miss_handle))]));
+            let loads_before = vm.defs.load_transitions();
+            let err = attrs
+                .resolve_context(attr, Some(ctrl), &mut EvalCx::new(&mut vm))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ow_attr::api::AttrError::NotYet(ref n)
+                        if n.missing == ow_core::Missing::LayerAbsent(CREATION_LAYER)
+                            && ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "LayerAbsent after loading unloaded resolver/resource carries after_partial_writes: {err:?}"
+            );
+            assert!(vm.defs.load_transitions() > loads_before, "cooked resolver + resource loaded");
+
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }
