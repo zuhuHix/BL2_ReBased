@@ -190,6 +190,30 @@ fn build_synthetic_packages() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             |_| None,
         );
 
+        let aspect_zero_param = toy.class("TestZeroParamAspect", obj_t);
+        toy.prop("Int", aspect_zero_param, "Marker", 0, 0);
+        toy.function(
+            aspect_zero_param,
+            "DenStatRemoved",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "DenStatRemoved"),
+            |_| None,
+        );
+
+        let aspect_mutating = toy.class("TestMutatingAspect", obj_t);
+        toy.prop("Int", aspect_mutating, "Marker", 0, 0);
+        toy.function(
+            aspect_mutating,
+            "DenStatRemoved",
+            std::slice::from_ref(&pawn_param),
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "DenStatRemoved"),
+            |_| None,
+        );
+
         toy.build()
     };
 
@@ -231,7 +255,12 @@ struct Fx {
     aspect_stopping: ClassId,
     aspect_quiet: ClassId,
     aspect_unbound: ClassId,
+    aspect_zero_param: ClassId,
+    aspect_mutating: ClassId,
     aspect_calls: Rc<RefCell<Vec<(ObjRef, Option<ObjRef>)>>>,
+    /// Optional mutation applied by `TestMutatingAspect.DenStatRemoved`:
+    /// `(den_to_match, new_tracked_stat, den_for_new_aspect, replacement_aspect)`.
+    aspect_mutations: Rc<RefCell<Vec<(ObjRef, Option<u8>, Option<ObjRef>)>>>,
     // Structs
     pool_ref_sid: StructId,
     hit_region_sid: StructId,
@@ -338,11 +367,15 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let aspect_stopping = vm.find_class("TestAspectPkg.TestStoppingAspect").unwrap();
     let aspect_quiet = vm.find_class("TestAspectPkg.TestQuietAspect").unwrap();
     let aspect_unbound = vm.find_class("TestAspectPkg.TestUnboundAspect").unwrap();
+    let aspect_zero_param = vm.find_class("TestAspectPkg.TestZeroParamAspect").unwrap();
+    let aspect_mutating = vm.find_class("TestAspectPkg.TestMutatingAspect").unwrap();
     let _ = vm
         .find_method(aspect_unbound, "DenStatRemoved", None)
         .unwrap()
         .expect("TestUnboundAspect.DenStatRemoved");
     let aspect_calls: Rc<RefCell<Vec<(ObjRef, Option<ObjRef>)>>> = Rc::new(RefCell::new(Vec::new()));
+    let aspect_mutations: Rc<RefCell<Vec<(ObjRef, Option<u8>, Option<ObjRef>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
     {
         let calls = aspect_calls.clone();
         let _ = vm
@@ -371,6 +404,45 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
             &mut vm,
             "TestAspectPkg.TestStoppingAspect.DenStatRemoved",
             |_| Err(NotYet::not_ported("synthetic aspect stop", RECORD).into()),
+        )
+        .unwrap();
+        let _ = vm
+            .find_method(aspect_zero_param, "DenStatRemoved", None)
+            .unwrap()
+            .expect("TestZeroParamAspect.DenStatRemoved");
+        bind_fn(
+            &mut vm,
+            "TestAspectPkg.TestZeroParamAspect.DenStatRemoved",
+            |_| Ok(Value::None),
+        )
+        .unwrap();
+        let muts = aspect_mutations.clone();
+        let calls_m = aspect_calls.clone();
+        let _ = vm
+            .find_method(aspect_mutating, "DenStatRemoved", None)
+            .unwrap()
+            .expect("TestMutatingAspect.DenStatRemoved");
+        bind_fn(
+            &mut vm,
+            "TestAspectPkg.TestMutatingAspect.DenStatRemoved",
+            move |c| {
+                let me = c.this.unwrap();
+                let pawn = match c.arg(0)? {
+                    Value::Object(o) => *o,
+                    _ => None,
+                };
+                calls_m.borrow_mut().push((me, pawn));
+                let ops: Vec<_> = muts.borrow_mut().drain(..).collect();
+                for (den, new_stat, new_aspect) in ops {
+                    if let Some(st) = new_stat {
+                        set(c.vm, den, "TrackedStat", Value::Byte(st))?;
+                    }
+                    if let Some(asp) = new_aspect {
+                        set(c.vm, den, "Aspect", Value::Object(Some(asp)))?;
+                    }
+                }
+                Ok(Value::None)
+            },
         )
         .unwrap();
     }
@@ -640,7 +712,10 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         aspect_stopping,
         aspect_quiet,
         aspect_unbound,
+        aspect_zero_param,
+        aspect_mutating,
         aspect_calls,
+        aspect_mutations,
         pool_ref_sid,
         hit_region_sid,
         active_effect_sid,
@@ -1843,4 +1918,102 @@ fn clear_den_stats_unbound_event_and_malformed_first_hop_shared_dens_refuse_writ
     assert_eq!(get(&mut x.vm, shared, "StatValue").unwrap(), Some(Value::Int(4)));
     assert_eq!(get(&mut x.vm, bad_shared, "StatValue").unwrap(), Some(Value::Int(9)));
     assert_eq!(get(&mut x.vm, primary, "StatValue").unwrap(), Some(Value::Int(6)));
+}
+
+/// Review r2 (#836, findings 1 & 2):
+/// 1. A loaded, bound `DenStatRemoved` with zero parameters (malformed signature rejecting the pawn argument) is
+///    caught in preflight by `Vm::check_call` with unchanged `Counters::read` and untouched den `StatValue`s.
+/// 2. Live execution order re-reads later dens' `TrackedStat` and `Aspect` after earlier shared-den callbacks run,
+///    so a callback mutating an initially nonmatching den to match and replacing a later den's `Aspect` decrements
+///    the newly matching den and invokes the replacement aspects without calling stale targets.
+#[test]
+fn clear_den_stats_malformed_signature_preflight_and_live_callback_mutations() {
+    let mut x = fx(ParityMode::Off);
+    let ai = make(&mut x.vm, x.willow_ai_pawn, "DenAI");
+    let mind = make(&mut x.vm, x.willow_mind, "DenMind");
+    let sc = make(&mut x.vm, x.status_comp, "DenSC");
+    let ignite = make(&mut x.vm, x.status_effect_def, "Ignite");
+    set(&mut x.vm, ignite, "StatusEffectType", Value::Byte(1)).unwrap(); // DenStat_OnFire (2)
+    set(&mut x.vm, mind, "PopulationOpportunityIndex", Value::Int(6)).unwrap();
+    set(&mut x.vm, ai, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut x.vm, sc, "Owner", Value::Object(Some(ai))).unwrap();
+    let eff_row = make_active_effect(&mut x, Some(ignite));
+    set(&mut x.vm, sc, "ActiveStatusEffects", Value::array(vec![eff_row])).unwrap();
+
+    // 1. Loaded, bound `DenStatRemoved` with 0 parameters -> rejected in preflight by `Vm::check_call`!
+    let primary = make(&mut x.vm, x.pop_den, "PrimaryDen");
+    let shared = make(&mut x.vm, x.pop_den, "SharedDen");
+    let zero_param_aspect = make(&mut x.vm, x.aspect_zero_param, "ZeroParamAspect");
+    set(&mut x.vm, shared, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, shared, "StatValue", Value::Int(4)).unwrap();
+    set(&mut x.vm, primary, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, primary, "StatValue", Value::Int(6)).unwrap();
+    set(&mut x.vm, primary, "Aspect", Value::Object(Some(zero_param_aspect))).unwrap();
+    set(&mut x.vm, primary, "SharedThreatDens", Value::array(vec![Value::Object(Some(shared))])).unwrap();
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(6, primary);
+
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_den_stats, Some(sc), vec![]),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(counters(&x.vm), before, "malformed 0-param DenStatRemoved must refuse write-free in preflight");
+    assert_eq!(get(&mut x.vm, shared, "StatValue").unwrap(), Some(Value::Int(4)));
+    assert_eq!(get(&mut x.vm, primary, "StatValue").unwrap(), Some(Value::Int(6)));
+
+    // 2. Shared-den callback mutates a later initially nonmatching den's TrackedStat to match AND replaces
+    //    both that den's Aspect and the primary den's Aspect!
+    let shared_1 = make(&mut x.vm, x.pop_den, "SharedMutator");
+    let shared_2 = make(&mut x.vm, x.pop_den, "SharedLaterNonMatch");
+    let primary_2 = make(&mut x.vm, x.pop_den, "PrimaryLive");
+    let mut_aspect = make(&mut x.vm, x.aspect_mutating, "MutAspect");
+    let stale_aspect = make(&mut x.vm, x.aspect_recording, "StaleAspect");
+    let fresh_shared2_aspect = make(&mut x.vm, x.aspect_recording, "FreshShared2Aspect");
+    let fresh_primary_aspect = make(&mut x.vm, x.aspect_recording, "FreshPrimaryAspect");
+
+    set(&mut x.vm, shared_1, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, shared_1, "StatValue", Value::Int(5)).unwrap();
+    set(&mut x.vm, shared_1, "Aspect", Value::Object(Some(mut_aspect))).unwrap();
+
+    // Initially nonmatching (TrackedStat = 99 != 2) with stale aspect.
+    set(&mut x.vm, shared_2, "TrackedStat", Value::Byte(99)).unwrap();
+    set(&mut x.vm, shared_2, "StatValue", Value::Int(10)).unwrap();
+    set(&mut x.vm, shared_2, "Aspect", Value::Object(Some(stale_aspect))).unwrap();
+
+    // Initially matching primary den with stale aspect that shared_1's callback will replace.
+    set(&mut x.vm, primary_2, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, primary_2, "StatValue", Value::Int(7)).unwrap();
+    set(&mut x.vm, primary_2, "Aspect", Value::Object(Some(stale_aspect))).unwrap();
+    set(
+        &mut x.vm,
+        primary_2,
+        "SharedThreatDens",
+        Value::array(vec![Value::Object(Some(shared_1)), Value::Object(Some(shared_2))]),
+    )
+    .unwrap();
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(6, primary_2);
+
+    x.aspect_calls.borrow_mut().clear();
+    *x.aspect_mutations.borrow_mut() = vec![
+        (shared_2, Some(2), Some(fresh_shared2_aspect)),
+        (primary_2, None, Some(fresh_primary_aspect)),
+    ];
+
+    x.vm.call(x.f_clear_den_stats, Some(sc), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, shared_1, "StatValue").unwrap(), Some(Value::Int(4)));
+    assert_eq!(
+        get(&mut x.vm, shared_2, "StatValue").unwrap(),
+        Some(Value::Int(9)),
+        "later den mutated to matching TrackedStat by earlier callback must be decremented"
+    );
+    assert_eq!(get(&mut x.vm, primary_2, "StatValue").unwrap(), Some(Value::Int(6)));
+    assert_eq!(
+        *x.aspect_calls.borrow(),
+        vec![
+            (mut_aspect, Some(ai)),
+            (fresh_shared2_aspect, Some(ai)),
+            (fresh_primary_aspect, Some(ai)),
+        ],
+        "callbacks must dispatch to live replacement aspects in order, never stale aspects"
+    );
 }

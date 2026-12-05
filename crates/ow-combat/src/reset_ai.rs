@@ -1263,24 +1263,53 @@ struct DenFields {
     aspects: Vec<ObjRef>,
 }
 
-struct DenStep {
-    den: ObjRef,
-    stat: u8,
-    p_stat_value: PropId,
-    aspects: Vec<(ObjRef, FuncId)>,
-}
-
-/// Calls an already-resolved, preflight-checked event `FuncId` on `target`, zero-padding any omitted parameters.
-fn call_event_with_zeros(vm: &mut Vm, func: FuncId, target: ObjRef, mut given: Vec<Value>) -> Result<(), VmError> {
-    let kinds: Vec<PropKind> = vm
-        .function(func)
-        .map(|d| d.params.iter().map(|p| p.kind.clone()).collect())
-        .unwrap_or_default();
-    for k in kinds.iter().skip(given.len()) {
-        given.push(vm.space.classes.zero_value(k));
+/// Resolves, zero-pads, and `Vm::check_call`-validates `DenStatRemoved(pawn, ...)` on `aspect`.
+/// Returns `Ok(None)` when `aspect` declares no `DenStatRemoved` event, `Err(NotRead)` when class code
+/// is unloaded, `Err(NotPorted)` when the event cannot prepare/run (e.g. unbound native), or `Err(Script)`
+/// when the declared signature rejects `(pawn, ...)` (e.g. zero parameters or wrong parameter type).
+fn prepare_den_stat_removed(
+    vm: &mut Vm,
+    aspect: ObjRef,
+    pawn: ObjRef,
+    what: &str,
+) -> Result<Option<(FuncId, Vec<Value>)>, VmError> {
+    resident(vm, aspect)?;
+    match ow_vm::states::find_loaded_event(vm, aspect, "DenStatRemoved")? {
+        Some(Some(func_id)) => {
+            if let Err(e) = vm.check_prepared(func_id) {
+                return Err(NotYet::not_ported(
+                    format!(
+                        "PopulationOpportunityDen.RemoveStat: PopulationAspect.DenStatRemoved cannot run ({e})"
+                    ),
+                    RECORD,
+                )
+                .into());
+            }
+            let kinds: Vec<PropKind> = vm
+                .function(func_id)
+                .map(|d| d.params.iter().map(|p| p.kind.clone()).collect())
+                .unwrap_or_default();
+            let mut args = Vec::with_capacity(kinds.len().max(1));
+            args.push(Value::Object(Some(pawn)));
+            for k in kinds.iter().skip(1) {
+                args.push(vm.space.classes.zero_value(k));
+            }
+            vm.check_call(func_id, args.clone()).map_err(|e| match e {
+                VmError::NotYet(n) => VmError::NotYet(n),
+                other => bad(
+                    what,
+                    format!("PopulationAspect.DenStatRemoved call check failed: {other}"),
+                ),
+            })?;
+            Ok(Some((func_id, args)))
+        }
+        Some(None) => Ok(None),
+        None => Err(NotYet::not_read(
+            "PopulationOpportunityDen.RemoveStat: the code of DenStatRemoved is not loaded",
+            RECORD,
+        )
+        .into()),
     }
-    vm.call(func, Some(target), given)?;
-    Ok(())
 }
 
 fn read_den_fields(vm: &Vm, den: ObjRef, what: &str) -> Result<DenFields, VmError> {
@@ -1305,8 +1334,8 @@ fn read_den_fields(vm: &Vm, den: ObjRef, what: &str) -> Result<DenFields, VmErro
     })
 }
 
-/// Shared write-free/load-free/dispatch-free preflight + commit for removing one or more `EDenStat` values on a
-/// resident `WillowAIPawn` (§4.1–§4.2).
+/// Shared write-free/load-free/dispatch-free preflight + live-order commit for removing one or more `EDenStat`
+/// values on a resident `WillowAIPawn` (§4.1–§4.2).
 fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &str) -> Result<(), VmError> {
     if stats.is_empty() {
         return Ok(());
@@ -1365,11 +1394,9 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
         shared_order.push(candidate);
     }
 
-    // Build exact per-stat execution plan (one-hop shared dens in order, then primary den), check underflow,
-    // dry-run final StatValue writes, and preflight DenStatRemoved (resolved + prepared) on all matching dens' aspects.
+    // Preflight all initially matching dens (underflow, StatValue writability, and full padded `Vm::check_call` on
+    // every matching den's aspects) BEFORE any write.
     let mut running_values: DetMap<ObjRef, (PropId, i32)> = DetMap::new();
-    let mut steps: Vec<DenStep> = Vec::new();
-
     for &stat in stats {
         if stat == 0 {
             continue;
@@ -1388,39 +1415,10 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
                     format!("PopulationOpportunityDen.StatValue underflow on {}", path_of(vm, target_den)),
                 )
             })?;
-
-            let mut checked_aspects: Vec<(ObjRef, FuncId)> = Vec::with_capacity(fields.aspects.len());
-            for &aspect in &fields.aspects {
-                match ow_vm::states::find_loaded_event(vm, aspect, "DenStatRemoved")? {
-                    Some(Some(func_id)) => {
-                        if let Err(e) = vm.check_prepared(func_id) {
-                            return Err(NotYet::not_ported(
-                                format!(
-                                    "PopulationOpportunityDen.RemoveStat: PopulationAspect.DenStatRemoved cannot run \
-                                     ({e})"
-                                ),
-                                RECORD,
-                            )
-                            .into());
-                        }
-                        checked_aspects.push((aspect, func_id));
-                    }
-                    Some(None) => {}
-                    None => {
-                        return Err(NotYet::not_read(
-                            "PopulationOpportunityDen.RemoveStat: the code of DenStatRemoved is not loaded",
-                            RECORD,
-                        )
-                        .into());
-                    }
-                }
+            let aspects = fields.aspects.clone();
+            for aspect in aspects {
+                let _ = prepare_den_stat_removed(vm, aspect, pawn, what)?;
             }
-            steps.push(DenStep {
-                den: target_den,
-                stat,
-                p_stat_value: fields.p_stat_value,
-                aspects: checked_aspects,
-            });
         }
     }
 
@@ -1428,34 +1426,39 @@ fn remove_den_stats_for_ai_pawn(vm: &mut Vm, pawn: ObjRef, stats: &[u8], what: &
         check_write(vm, den, p_val, &Value::Int(final_val), what)?;
     }
 
-    // Commit in exact engine order, invoking the exact preflight-checked event FuncId and re-checking live TrackedStat
-    // and StatValue in case an earlier callback mutated later den state.
+    // Commit in exact live engine order (one-hop shared dens in order, then primary den): re-evaluate live
+    // TrackedStat, StatValue, Aspect/Aspects, and state-resolved DenStatRemoved on each den so a shared-den
+    // callback mutating a later den's TrackedStat or aspects takes effect cleanly without stale targets.
     let entry_marks = marks(vm);
     let outcome = (|| -> Result<(), VmError> {
-        for step in steps {
-            let (_, cur_tracked) = read_byte(vm, step.den, "TrackedStat", what)?;
-            if cur_tracked != step.stat {
+        for &stat in stats {
+            if stat == 0 {
                 continue;
             }
-            let cur = match vm.space.read(step.den, PropAddr::scalar(step.p_stat_value))? {
-                Value::Int(n) => *n,
-                other => {
-                    return Err(bad(
-                        what,
-                        format!("StatValue holds {}, not an int", other.kind_name()),
-                    ));
+            for target_den in shared_order.iter().copied().chain(std::iter::once(primary_den)) {
+                resident(vm, target_den)?;
+                let live = read_den_fields(vm, target_den, what)?;
+                if live.tracked_stat != stat {
+                    continue;
                 }
-            };
-            let next = cur.checked_sub(1).ok_or_else(|| {
-                bad(
-                    what,
-                    format!("PopulationOpportunityDen.StatValue underflow on {}", path_of(vm, step.den)),
-                )
-            })?;
-            vm.space
-                .write(step.den, PropAddr::scalar(step.p_stat_value), Value::Int(next))?;
-            for (aspect, func_id) in step.aspects {
-                call_event_with_zeros(vm, func_id, aspect, vec![Value::Object(Some(pawn))])?;
+                let next = live.stat_value.checked_sub(1).ok_or_else(|| {
+                    bad(
+                        what,
+                        format!("PopulationOpportunityDen.StatValue underflow on {}", path_of(vm, target_den)),
+                    )
+                })?;
+                let mut prepared_calls: Vec<(ObjRef, FuncId, Vec<Value>)> =
+                    Vec::with_capacity(live.aspects.len());
+                for aspect in live.aspects {
+                    if let Some((func_id, args)) = prepare_den_stat_removed(vm, aspect, pawn, what)? {
+                        prepared_calls.push((aspect, func_id, args));
+                    }
+                }
+                vm.space
+                    .write(target_den, PropAddr::scalar(live.p_stat_value), Value::Int(next))?;
+                for (aspect, func_id, args) in prepared_calls {
+                    vm.call(func_id, Some(aspect), args)?;
+                }
             }
         }
         Ok(())
