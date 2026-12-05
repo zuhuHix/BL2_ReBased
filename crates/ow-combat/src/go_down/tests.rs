@@ -673,3 +673,128 @@ fn the_shared_telemetry_answers_nothing_for_every_player() {
         }
     }
 }
+
+/// Review r1 of #873 (items 1 & 2):
+/// 1. A cold non-primitive component (`Engine.ActorComponent`) with `BodyCompositionIndex != 0` is skipped cleanly as a
+///    no-op (ancestry checked read-only before residency).
+/// 2. When `Engine.PrimitiveComponent` has a reflected layout whose class code is still cold, `SetShadowCasting`
+///    refuses `NotPorted` (with `HeadlessPresentation` OFF) without loading class code (`vm.class_code_loads()` unchanged).
+#[test]
+fn shadow_casting_skips_cold_non_primitive_and_loads_no_class_code_on_refusal() {
+    use ow_package::testkit::script::{Asm, FunctionSpec, ScriptToy};
+    use ow_vm::api::NativePack;
+
+    // 1. Cold/slotless non-primitive component with BodyCompositionIndex != 0 -> clean no-op (no NotRead).
+    let mut e = env(ParityMode::Off);
+    let f = native(
+        &mut e.vm,
+        "WillowGame.WillowPlayerPawn.SetShadowCasting",
+        e.player_pawn,
+        &[("Value", PropKind::Bool, 0)],
+        None,
+    );
+    crate::hit::Pack.register(&mut e.vm).unwrap();
+    let p = make(&mut e.vm, e.player_pawn, "Maya_ColdNonPrim");
+    let non_prim_cls = class(&mut e.vm, "Engine.ActorComponent", e.object, &[("Dummy", PropKind::Int)]);
+    let cold_non_prim = e
+        .vm
+        .space
+        .alloc_stand_in(non_prim_cls, "ColdActorComp", Origin::Default { class: non_prim_cls })
+        .unwrap();
+    let cd = Value::structure(e.comp_data_sid, vec![Value::Object(Some(cold_non_prim))]);
+    let entry = Value::structure(e.union_sid, vec![Value::Int(1), cd]);
+    let state = Value::structure(e.data_set, vec![Value::array(vec![entry])]);
+    set(&mut e.vm, p, "InstanceDataState", state).unwrap();
+    let w0 = e.vm.space.heap.committed_writes();
+    assert_eq!(e.vm.call(f, Some(p), vec![Value::Bool(false)]).unwrap().ret, Value::None);
+    assert_eq!(e.vm.space.heap.committed_writes(), w0);
+
+    // 2. Reflected Engine.PrimitiveComponent whose class code is still cold -> refusal loads 0 class code!
+    let mut s = ScriptToy::with_imports(&["Class", "Function", "BoolProperty"]);
+    let obj_exp = s.class("Object", 0);
+    let prim_exp = s.class("PrimitiveComponent", obj_exp);
+    s.prop("Bool", prim_exp, "CastShadow", 0, 0);
+    s.prop("Bool", prim_exp, "bCastDynamicShadow", 0, 0);
+    let spec = FunctionSpec::new(0x1 | 0x2 | 0x20000, "ToyColdMethod");
+    s.function(prim_exp, "ToyColdMethod", &[], None, &[], &spec, |_| {
+        let mut a = Asm::new();
+        a.stmt().return_nothing();
+        a.end();
+        Some(a)
+    });
+    let bytes = s.build();
+    let dir = std::env::temp_dir().join(format!("ow-combat-shadow-cold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = ow_defs::DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", &bytes)],
+        ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    // Reflect Engine.PrimitiveComponent layout ONLY (no ensure_class_code -> class code stays cold!).
+    let prim_cls = {
+        let (code, store) = vm.defs.code_mut();
+        let key = code.find_class(store, "Engine.PrimitiveComponent").unwrap();
+        code.define_layout(store, &mut vm.space.names, &mut vm.space.classes, key).unwrap()
+    };
+    let obj_cls = vm.space.classes.by_path("Engine.Object").unwrap();
+    let o = PropKind::Object { class: obj_cls };
+    let comp_f = decl(&mut vm, "Component", o.clone());
+    let comp_data_sid = vm
+        .space
+        .classes
+        .define_struct("Engine.IInstanceData.ComponentInstanceData", None, vec![comp_f])
+        .unwrap();
+    let union_fs = vec![
+        decl(&mut vm, "BodyCompositionIndex", PropKind::Int),
+        decl(&mut vm, "ComponentData", PropKind::Struct(comp_data_sid)),
+    ];
+    let union_sid = vm
+        .space
+        .classes
+        .define_struct("Engine.IInstanceData.InstanceDataUnion", None, union_fs)
+        .unwrap();
+    let data_f = decl(&mut vm, "Data", PropKind::Array(Box::new(PropKind::Struct(union_sid))));
+    let data_set = vm
+        .space
+        .classes
+        .define_struct("Engine.IInstanceData.InstanceDataSet", None, vec![data_f])
+        .unwrap();
+    let pawn_cls = class(&mut vm, "WillowGame.WillowPlayerPawn", obj_cls, &[("InstanceDataState", PropKind::Struct(data_set))]);
+    let f_cold = native(
+        &mut vm,
+        "WillowGame.WillowPlayerPawn.SetShadowCasting",
+        pawn_cls,
+        &[("Value", PropKind::Bool, 0)],
+        None,
+    );
+    crate::hit::Pack.register(&mut vm).unwrap();
+
+    let prim_obj = make(&mut vm, prim_cls, "ColdCodePrim");
+    set(&mut vm, prim_obj, "CastShadow", Value::Bool(true)).unwrap();
+    set(&mut vm, prim_obj, "bCastDynamicShadow", Value::Bool(true)).unwrap();
+    let pawn_obj = make(&mut vm, pawn_cls, "Maya_ColdCode");
+    let cd = Value::structure(comp_data_sid, vec![Value::Object(Some(prim_obj))]);
+    let entry = Value::structure(union_sid, vec![Value::Int(1), cd]);
+    set(&mut vm, pawn_obj, "InstanceDataState", Value::structure(data_set, vec![Value::array(vec![entry])])).unwrap();
+
+    let loads_before = vm.class_code_loads();
+    let writes_before = vm.space.heap.committed_writes();
+    match vm.call(f_cold, Some(pawn_obj), vec![Value::Bool(false)]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what, super::SET_SHADOW_CASTING_REATTACH);
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
+    assert_eq!(vm.class_code_loads(), loads_before, "refusal must not load class code");
+    assert_eq!(vm.space.heap.committed_writes(), writes_before, "refusal must not write heap");
+    let _ = std::fs::remove_dir_all(&dir);
+}

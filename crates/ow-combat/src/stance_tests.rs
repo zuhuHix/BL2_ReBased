@@ -743,3 +743,44 @@ fn willow_ai_pawn_set_default_stance_priority_early_exits_refusals_and_reference
         assert_eq!(vm.is_bound(f_wap), want, "AI_SET_DEFAULT_STANCE in {mode:?}");
     }
 }
+
+/// Review r1 of #873 (item 3): `WillowPawn.SetDefaultStance` dispatches via read-only class metadata so a cold plain
+/// `WillowPawn` (outside `WillowPlayerPawn` / `WillowAIPawn`) returns clean no-op, while cold `WillowPlayerPawn` and
+/// cold `WillowAIPawn` receivers still enforce residency inside their handlers.
+#[test]
+fn pawn_set_default_stance_skips_cold_plain_pawn_and_checks_residency_for_player_and_ai() {
+    let mut e = env();
+    let plain_pawn_cls = e.vm.space.classes.by_path("WillowGame.WillowPawn").unwrap();
+    let cold_plain = e
+        .vm
+        .space
+        .alloc_stand_in(plain_pawn_cls, "ColdPlainPawn", Origin::Default { class: plain_pawn_cls })
+        .unwrap();
+    let w0 = e.writes();
+    assert_eq!(
+        e.vm.call(e.pawn_default, Some(cold_plain), vec![]).unwrap().ret,
+        Value::None,
+        "cold plain WillowPawn must be a clean no-op"
+    );
+    assert_eq!(e.writes(), w0);
+
+    let cold_player = e
+        .vm
+        .space
+        .alloc_stand_in(e.pawn, "ColdPlayerPawn", Origin::Default { class: e.pawn })
+        .unwrap();
+    match e.vm.call(e.pawn_default, Some(cold_player), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, NOT_LOADED)),
+        other => panic!("expected NotRead for cold WillowPlayerPawn, got {other:?}"),
+    }
+
+    let cold_ai = e
+        .vm
+        .space
+        .alloc_stand_in(e.ai, "ColdAIPawn", Origin::Default { class: e.ai })
+        .unwrap();
+    match e.vm.call(e.pawn_default, Some(cold_ai), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, NOT_LOADED)),
+        other => panic!("expected NotRead for cold WillowAIPawn, got {other:?}"),
+    }
+}

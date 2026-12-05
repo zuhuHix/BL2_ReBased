@@ -629,12 +629,11 @@ pub fn ai_set_default_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Err(NotYet::not_read(AI_STANCE_POST_BASE_HOOKS, RECORD_STAGE15).into())
 }
 
-/// `WillowPawn.SetDefaultStance()`, dispatched on the receiver's class (the hub's ruling on review of #781, item 3):
-/// a `WillowPlayerPawn` gets the player body's rule, a `WillowAIPawn` gets the AI body's rule (§5), any other pawn
-/// nothing.
+/// `WillowPawn.SetDefaultStance()`, dispatched on the receiver's class metadata (read-only superclass walk;
+/// the hub's ruling on review of #781, item 3): a `WillowPlayerPawn` gets the player body's rule (which checks
+/// residency), a `WillowAIPawn` gets the AI body's rule (§5, which checks residency), any other pawn nothing.
 pub fn pawn_set_default_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| bad("called without a pawn"))?;
-    resident(c.vm, pawn)?;
     if is_a(c.vm, pawn, "WillowGame.WillowPlayerPawn")? {
         return set_default_stance(c);
     }

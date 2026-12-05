@@ -288,6 +288,23 @@ fn globals_field(c: &mut NativeCall<'_>, function: &str, field: &str) -> Result<
     required(c.vm, me, field, &what)
 }
 
+/// Read-only superclass check on reflected class layouts (never loads class code or definitions).
+fn is_a_readonly(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
 fn resident_stage15(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm
@@ -487,10 +504,10 @@ fn set_shadow_casting(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let Some(comp) = comp_opt else {
             continue;
         };
-        resident_stage15(c.vm, comp)?;
-        if !is_a(c.vm, comp, "Engine.PrimitiveComponent")? {
+        if !is_a_readonly(c.vm, comp, "Engine.PrimitiveComponent")? {
             continue;
         }
+        resident_stage15(c.vm, comp)?;
 
         // Fitted shadow flags (UNVERIFIED, fitted by declaration order from bits 20 and 22, #841 §4).
         let (p_cast, d_cast) = scalar_decl(c.vm, comp, "CastShadow", WHAT)?;
