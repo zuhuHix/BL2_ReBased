@@ -408,10 +408,11 @@ struct Providers {
     /// Where the running provider's own final report of lines began in the events list ([`report_lines`]), for the
     /// innermost [`with_provider`].
     report_at: Option<usize>,
-    /// True once any provider's internal state (trigger counts, live variables, enabled sequences, etc.) has mutated
-    /// anywhere inside the outermost [`as_raise`] (including across nested raises and deferred `drain`), so any
-    /// `VmError::NotYet` escaping afterwards in `ParityMode::Off` is marked `after_partial_writes`.
-    mutated: bool,
+    /// Monotonic counter bumped whenever any provider's internal state (trigger counts, live variables, enabled
+    /// sequences, etc.) mutates during a [`with_provider`] call (including on panic unwind via `CheckoutGuard::drop`),
+    /// so every [`as_raise`] frame (outer or nested) can detect provider mutations since its own entry and mark any
+    /// escaping `VmError::NotYet` as `after_partial_writes` in `ParityMode::Off`.
+    mutation_seq: u64,
     /// Behaviors whose provider is lent back right now ([`lent`]), outermost first.
     lent: u32,
 }
@@ -918,6 +919,7 @@ fn with_provider<T>(
         pawn: ObjRef,
         which: Which,
         p: Option<Box<Provider>>,
+        p_before: Option<ow_behavior::kernel::ProviderStateSnapshot>,
         schema: Option<Rc<ow_behavior::kernel::PayloadSchema>>,
         restore_report: Option<Option<usize>>,
         remove_if_empty: bool,
@@ -930,6 +932,13 @@ fn with_provider<T>(
             }
             if let Ok(mut s) = self.service.try_borrow_mut() {
                 if let Some(p) = self.p.take() {
+                    if self
+                        .p_before
+                        .as_ref()
+                        .is_none_or(|before| p.state_snapshot() != *before)
+                    {
+                        s.mutation_seq = s.mutation_seq.wrapping_add(1);
+                    }
                     match s.held.get_mut(&(self.pawn, self.which)) {
                         Some(held) => {
                             held.provider = Some(p);
@@ -989,19 +998,19 @@ fn with_provider<T>(
         Some((p, schema)) => (Some(p), schema),
         None => (None, None),
     };
+    let p_before = taken_p.as_ref().map(|p| p.state_snapshot());
     let mut guard = CheckoutGuard {
         service: Rc::clone(&service),
         pawn,
         which,
         p: taken_p,
+        p_before,
         schema: taken_schema,
         restore_report: None,
         remove_if_empty: false,
         disarmed: false,
     };
-    let p_before = if let Some(p) = guard.p.as_ref() {
-        p.state_snapshot()
-    } else {
+    if guard.p.is_none() {
         guard.remove_if_empty = true;
         let made = definition_of(vm, pawn, which, death)
             .and_then(|d| make_provider(vm, d, pawn, which, preflight));
@@ -1012,9 +1021,9 @@ fn with_provider<T>(
                     held.schema = Some(Rc::clone(&schema));
                 }
                 guard.p = Some(Box::new(p));
+                guard.p_before = Some(pre_reg);
                 guard.schema = Some(schema);
                 guard.remove_if_empty = false;
-                pre_reg
             }
             Err(e) => {
                 guard.disarmed = true;
@@ -1022,7 +1031,7 @@ fn with_provider<T>(
                 return Err(e);
             }
         }
-    };
+    }
     // The order tripwire looks at what is deferred from here on: a raise made while the provider was being made
     // (`make_provider` above, its consumer registration) falls before `before` and is not checked.
     let (start, before, outer_report) = {
@@ -1034,12 +1043,15 @@ fn with_provider<T>(
     let result = f(vm, guard.p.as_deref_mut().expect("provider checked out"));
     guard.disarmed = true;
     let p = guard.p.take().expect("provider checked out");
-    let p_mutated = p.state_snapshot() != p_before;
+    let p_mutated = guard
+        .p_before
+        .as_ref()
+        .is_none_or(|before| p.state_snapshot() != *before);
     let end = p.trace.len();
     let own_report = {
         let mut s = borrow(&service)?;
         if p_mutated {
-            s.mutated = true;
+            s.mutation_seq = s.mutation_seq.wrapping_add(1);
         }
         match s.held.get_mut(&(pawn, which)) {
             Some(held) => {
@@ -1196,7 +1208,6 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
                     if self.depth == 1 {
                         dropped_committed = s.deferred.iter().any(|d| d.8);
                         s.deferred.clear();
-                        s.mutated = false;
                     } else {
                         dropped_committed = s
                             .deferred
@@ -1218,15 +1229,12 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     }
 
     let service = providers(vm)?;
-    let (depth, deferred_len) = {
+    let (depth, deferred_len, entry_mutation_seq) = {
         let mut s = service
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
-        if s.depth == 0 {
-            s.mutated = false;
-        }
         s.depth = s.depth.saturating_add(1);
-        (s.depth, s.deferred.len())
+        (s.depth, s.deferred.len(), s.mutation_seq)
     };
     let mut guard = RaiseGuard {
         service: Rc::clone(&service),
@@ -1240,14 +1248,10 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     if result.is_ok() && depth == 1 {
         result = drain(vm, &service);
     }
-    let mutated_in_raise = if depth == 1 {
-        service
-            .try_borrow_mut()
-            .map(|mut s| std::mem::take(&mut s.mutated))
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let mutated_in_raise = service
+        .try_borrow()
+        .map(|s| s.mutation_seq != entry_mutation_seq)
+        .unwrap_or(false);
     if let Err(e) = result {
         let mut dropped_committed = false;
         if let Ok(mut s) = service.try_borrow_mut() {
@@ -1262,9 +1266,11 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
                 s.deferred.truncate(deferred_len);
             }
         }
-        let e = if depth == 1 && mutated_in_raise && vm.parity == ParityMode::Off {
+        let e = if mutated_in_raise && vm.parity == ParityMode::Off {
             match e {
-                VmError::NotYet(n) => n.after_partial_writes().into(),
+                VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what) => {
+                    n.after_partial_writes().into()
+                }
                 other => other,
             }
         } else {

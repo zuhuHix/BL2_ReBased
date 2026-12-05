@@ -9271,3 +9271,470 @@ fn sol_r6_enum_names_read_only_matches_unique_indexed_gearbox_framework() {
         );
     }
 }
+
+/// PR #889 merge review finding 1 (Medium): a nested AI raise (`depth > 1`) that re-enters a lent provider and
+/// consumes a `MaxTriggerCount = 1` event before hitting a provider-only `NotYet` while registering a cold sibling
+/// MUST mark its inner refusal `after_partial_writes` (without double-prefixing if it also escapes the outer raise),
+/// while a write-free nested preflight refusal stays unmarked.
+#[test]
+fn nested_ai_raise_marks_partial_writes_after_lent_provider_mutation_and_keeps_preflight_unmarked() {
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut inner_step_ev = ev("OnInnerStep", (1, 1));
+    inner_step_ev.max = Some(1);
+    let mut killed_ok_ev = ev("OnKilledPawn", (2, 1));
+    killed_ok_ev.vars = (0, 1);
+    let seq_a = Seq {
+        name: "NestASeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnOuterStart", (0, 1)), inner_step_ev, killed_ok_ev],
+        behaviors: vec![
+            beh("OuterLend", "Behavior_ToySame", (0, 0)),
+            beh("InnerNoop", "Behavior_ToySame", (0, 0)),
+            beh("KilledNoop", "Behavior_ToySame", (0, 0)),
+        ],
+        links: vec![(0, 0, 0.0), (1, 0, 0.0), (2, 0, 0.0)],
+        variables: vec![("OkKilled", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let seq_cold_b = Seq {
+        name: "NestColdBSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnBehaviorSequenceEnabled", (0, 1))],
+        behaviors: vec![beh("ColdBFail", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, -1, 0.0)],
+        ..Seq::default()
+    };
+    let mut bad_preflight_ev = ev("OnKilledPawn", (0, 1));
+    bad_preflight_ev.vars = (0, 1);
+    let seq_bad_preflight = Seq {
+        name: "NestBadPreflightSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_preflight_ev],
+        behaviors: vec![beh("NeverRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, -1, 0.0)],
+        variables: vec![("KismetKilled", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyNestPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    let ai_cls = d.cls("ToyNestAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+    d.prop("Object", ai_cls, "AIBehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyNestA", provider_package(&Spec::new("ToyNestA", vec![seq_a], vec![]))),
+        (
+            "ToyNestColdB",
+            provider_package(&Spec::new("ToyNestColdB", vec![seq_cold_b], vec![])),
+        ),
+        (
+            "ToyNestBadPreflight",
+            provider_package(&Spec::new("ToyNestBadPreflight", vec![seq_bad_preflight], vec![])),
+        ),
+    ]);
+    files.push(("SolMergeNest.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-merge-nest-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+
+    let pawn_id = vm.find_class("SolMergeNest.ToyNestPawn").unwrap();
+    let ai_id = vm.find_class("SolMergeNest.ToyNestAiDef").unwrap();
+    let a_bpd = def(&mut vm, "ToyNestA");
+    let cold_b_bpd = def(&mut vm, "ToyNestColdB");
+    let bad_preflight_bpd = def(&mut vm, "ToyNestBadPreflight");
+    // Pre-decode all provider definitions so VM load transitions stay 0-delta during the nested raises.
+    let _ = ow_behavior::provider::decode(&mut vm, a_bpd).unwrap();
+    let _ = ow_behavior::provider::decode(&mut vm, cold_b_bpd).unwrap();
+    let _ = ow_behavior::provider::decode(&mut vm, bad_preflight_bpd).unwrap();
+
+    let pawn = vm
+        .space
+        .alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let victim = vm
+        .space
+        .alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let ai_outer = vm
+        .space
+        .alloc(ai_id, "AiOuter", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    set(&mut vm, ai_outer, "BehaviorProviderDefinition", Value::Object(Some(a_bpd))).unwrap();
+    let ai_mut_then_fail = vm
+        .space
+        .alloc(ai_id, "AiMutThenFail", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    set(&mut vm, ai_mut_then_fail, "BehaviorProviderDefinition", Value::Object(Some(a_bpd))).unwrap();
+    set(
+        &mut vm,
+        ai_mut_then_fail,
+        "AIBehaviorProviderDefinition",
+        Value::Object(Some(cold_b_bpd)),
+    )
+    .unwrap();
+    let ai_preflight_fail = vm
+        .space
+        .alloc(ai_id, "AiPreflightFail", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    set(&mut vm, ai_preflight_fail, "BehaviorProviderDefinition", Value::Object(Some(a_bpd))).unwrap();
+    set(
+        &mut vm,
+        ai_preflight_fail,
+        "AIBehaviorProviderDefinition",
+        Value::Object(Some(bad_preflight_bpd)),
+    )
+    .unwrap();
+
+    let inner_preflight_out: Rc<RefCell<Option<VmError>>> = Rc::new(RefCell::new(None));
+    let inner_mut_out: Rc<RefCell<Option<VmError>>> = Rc::new(RefCell::new(None));
+    let preflight_slot = Rc::clone(&inner_preflight_out);
+    let mut_slot = Rc::clone(&inner_mut_out);
+
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |vm, p, id, _| match p.behavior(id).name.as_str() {
+            "OuterLend" => {
+                lent(vm, pawn, Which::Ai(a_bpd), p, |vm| {
+                    // (a) Write-free nested preflight refusal at depth 2 must remain UNMARKED.
+                    let preflight_err = raise_behavior_event(
+                        vm,
+                        &BehaviorEvent {
+                            pawn,
+                            definition: Some(ai_preflight_fail),
+                            killer: Some(victim),
+                            name: "OnKilledPawn".into(),
+                            broadcast: false,
+                            target: BehaviorTarget::AiDefinition,
+                            payload: Some(vec![ow_behavior::kernel::PayloadElement::object(Some(victim))]),
+                        },
+                    )
+                    .unwrap_err();
+                    *preflight_slot.borrow_mut() = Some(preflight_err);
+
+                    // (b) Nested raise at depth 2 mutates lent provider A (consumes MaxTriggerCount=1 on OnInnerStep),
+                    // then hits a provider-only NotYet while registering cold sibling B: MUST be marked partial writes.
+                    let mut_err = raise_behavior_event(
+                        vm,
+                        &BehaviorEvent {
+                            pawn,
+                            definition: Some(ai_mut_then_fail),
+                            killer: None,
+                            name: "OnInnerStep".into(),
+                            broadcast: false,
+                            target: BehaviorTarget::AiDefinition,
+                            payload: None,
+                        },
+                    )
+                    .unwrap_err();
+                    *mut_slot.borrow_mut() = Some(mut_err.clone());
+                    // Also propagate out through the outer depth-1 raise to verify no double-prefixing.
+                    Err(mut_err)
+                })
+                .map_err(ow_behavior::provider::BehaviorError::Vm)?;
+                Ok(Vec::new())
+            }
+            "ColdBFail" => Err(ow_behavior::provider::BehaviorError::Vm(
+                ow_core::NotYet::not_read("toy cold sibling refusal", "test").into(),
+            )),
+            _ => Ok(Vec::new()),
+        }),
+    )
+    .unwrap();
+
+    // Warm provider A first (so A is already cached before the outer raise).
+    raise_behavior_event(
+        &mut vm,
+        &BehaviorEvent {
+            pawn,
+            definition: Some(ai_outer),
+            killer: None,
+            name: "OnWarmupNoop".into(),
+            broadcast: false,
+            target: BehaviorTarget::AiDefinition,
+            payload: None,
+        },
+    )
+    .unwrap();
+
+    let marks_before = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    );
+    let outer_err = raise_behavior_event(
+        &mut vm,
+        &BehaviorEvent {
+            pawn,
+            definition: Some(ai_outer),
+            killer: None,
+            name: "OnOuterStart".into(),
+            broadcast: false,
+            target: BehaviorTarget::AiDefinition,
+            payload: None,
+        },
+    )
+    .unwrap_err();
+    let marks_after = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    );
+    assert_eq!(marks_after, marks_before, "zero VM heap/RNG/load writes occurred");
+
+    let preflight_err = inner_preflight_out.borrow_mut().take().expect("preflight ran");
+    assert!(
+        matches!(&preflight_err, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "write-free nested preflight refusal at depth > 1 must stay unmarked: {preflight_err:?}"
+    );
+
+    let inner_mut_err = inner_mut_out.borrow_mut().take().expect("nested mutating raise ran");
+    assert!(
+        matches!(
+            &inner_mut_err,
+            VmError::NotYet(n)
+                if matches!(n.missing, ow_core::Missing::NotRead)
+                    && ow_core::notyet::is_partial_writes(&n.what)
+        ),
+        "inner depth > 1 refusal after consuming MaxTriggerCount=1 on lent provider A must carry after_partial_writes: {inner_mut_err:?}"
+    );
+    assert_eq!(
+        outer_err, inner_mut_err,
+        "propagating an already-marked inner NotYet through outer depth 1 must not double-prefix it"
+    );
+
+    let inner_triggers = providers(&vm)
+        .unwrap()
+        .borrow()
+        .held
+        .get(&(pawn, Which::Ai(a_bpd)))
+        .and_then(|h| h.provider.as_ref())
+        .map(|p| p.event_trigger_count("OnInnerStep"));
+    assert_eq!(inner_triggers, Some(1), "lent provider A consumed OnInnerStep MaxTriggerCount=1");
+}
+
+/// PR #889 merge review finding 2 (Medium): when a warm provider B mutates (consumes a `MaxTriggerCount = 1` trigger)
+/// and panics, and a cold provider A's registration callback catches the panic and returns a provider-only `NotYet`
+/// with zero VM writes, `CheckoutGuard::drop` restores B AND bumps `mutation_seq`, so the escaping refusal is marked
+/// `after_partial_writes` in `ParityMode::Off` while `ParityMode::Reference` remains untouched.
+#[test]
+fn checkout_guard_drop_records_mutation_on_caught_panic_for_off_and_leaves_reference_untouched() {
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use packages::{Seq, Spec, beh, ev, install, provider_package};
+
+    let mut panic_ev = ev("OnConsumeAndPanic", (0, 1));
+    panic_ev.max = Some(1);
+    let seq_b = Seq {
+        name: "PanicBSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![panic_ev],
+        behaviors: vec![beh("TriggerPanic", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, -1, 0.0)],
+        ..Seq::default()
+    };
+    let seq_a = Seq {
+        name: "ColdCatchASeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnBehaviorSequenceEnabled", (0, 1))],
+        behaviors: vec![beh("CatchAndRefuse", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, -1, 0.0)],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyCatchPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let holder_cls = d.cls("ToyCatchHolder", object);
+    d.prop("Object", holder_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyPanicB", provider_package(&Spec::new("ToyPanicB", vec![seq_b], vec![]))),
+        ("ToyColdA", provider_package(&Spec::new("ToyColdA", vec![seq_a], vec![]))),
+    ]);
+    files.push(("SolMergeCatch.upk".into(), d.build()));
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-merge-catch-{mode:?}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::new_empty()),
+            mode,
+        );
+        let _guard = Dir(dir);
+
+        ow_vm::natives_core::register(&mut vm).unwrap();
+        crate::hit::Pack.register(&mut vm).unwrap();
+        vm.add_service(Providers::default()).unwrap();
+
+        let pawn_id = vm.find_class("SolMergeCatch.ToyCatchPawn").unwrap();
+        let holder_id = vm.find_class("SolMergeCatch.ToyCatchHolder").unwrap();
+        let b_bpd = def(&mut vm, "ToyPanicB");
+        let a_bpd = def(&mut vm, "ToyColdA");
+        // Pre-decode both provider definitions so VM load transitions stay 0-delta during the raise.
+        let _ = ow_behavior::provider::decode(&mut vm, b_bpd).unwrap();
+        let _ = ow_behavior::provider::decode(&mut vm, a_bpd).unwrap();
+
+        let pawn = vm
+            .space
+            .alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let death_holder = vm
+            .space
+            .alloc(holder_id, "DeathHolder_0", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        set(&mut vm, death_holder, "BehaviorProviderDefinition", Value::Object(Some(b_bpd))).unwrap();
+        set(&mut vm, pawn, "MyDeathDef", Value::Object(Some(death_holder))).unwrap();
+        let class_holder = vm
+            .space
+            .alloc(holder_id, "ClassHolder_0", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        set(&mut vm, class_holder, "BehaviorProviderDefinition", Value::Object(Some(a_bpd))).unwrap();
+        set(&mut vm, pawn, "AIClass", Value::Object(Some(class_holder))).unwrap();
+
+        register_behavior(
+            &mut vm,
+            "WillowGame.Behavior_ToySame",
+            Handler::run(move |vm, p, id, _| match p.behavior(id).name.as_str() {
+                "TriggerPanic" => panic!("toy panic after warm provider B consumed MaxTriggerCount=1"),
+                "CatchAndRefuse" => {
+                    let fire_b = BehaviorEvent {
+                        pawn,
+                        definition: Some(death_holder),
+                        killer: None,
+                        name: "OnConsumeAndPanic".into(),
+                        broadcast: false,
+                        target: BehaviorTarget::Death,
+                        payload: None,
+                    };
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = raise_behavior_event(vm, &fire_b);
+                    }));
+                    assert!(caught.is_err(), "warm provider B panic must unwind to catch_unwind");
+                    Err(ow_behavior::provider::BehaviorError::Vm(
+                        ow_core::NotYet::not_read("toy post-catch refusal", "test").into(),
+                    ))
+                }
+                _ => Ok(Vec::new()),
+            }),
+        )
+        .unwrap();
+
+        // Warm provider B in Providers::held before the outer raise.
+        raise_behavior_event(
+            &mut vm,
+            &BehaviorEvent {
+                pawn,
+                definition: Some(death_holder),
+                killer: None,
+                name: "OnWarmupNoop".into(),
+                broadcast: false,
+                target: BehaviorTarget::Death,
+                payload: None,
+            },
+        )
+        .unwrap();
+
+        let marks_before = (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        );
+        // Outer raise registers cold provider A -> catches warm provider B's panic -> returns NotYet (A never cached).
+        let err = raise_behavior_event(
+            &mut vm,
+            &BehaviorEvent {
+                pawn,
+                definition: Some(class_holder),
+                killer: None,
+                name: "OnOuterClass".into(),
+                broadcast: false,
+                target: BehaviorTarget::AiDefinition,
+                payload: None,
+            },
+        )
+        .unwrap_err();
+        let marks_after = (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        );
+        assert_eq!(marks_after, marks_before, "zero VM heap/RNG/load writes occurred in {mode:?}");
+
+        // Warm provider B was restored by CheckoutGuard::drop with trigger count 1, while failed cold A was removed.
+        settled(&vm, 1);
+        let b_triggers = providers(&vm)
+            .unwrap()
+            .borrow()
+            .held
+            .get(&(pawn, Which::Death))
+            .and_then(|h| h.provider.as_ref())
+            .map(|p| p.event_trigger_count("OnConsumeAndPanic"));
+        assert_eq!(
+            b_triggers,
+            Some(1),
+            "CheckoutGuard::drop must restore warm provider B with its consumed trigger count in {mode:?}"
+        );
+
+        match mode {
+            ParityMode::Off => assert!(
+                matches!(
+                    &err,
+                    VmError::NotYet(n)
+                        if matches!(n.missing, ow_core::Missing::NotRead)
+                            && ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "Off must mark escaping NotYet after caught panic mutated warm provider B: {err:?}"
+            ),
+            ParityMode::Reference => assert!(
+                matches!(
+                    &err,
+                    VmError::NotYet(n)
+                        if matches!(n.missing, ow_core::Missing::NotRead)
+                            && !ow_core::notyet::is_partial_writes(&n.what)
+                ),
+                "Reference mode must remain untouched (unmarked NotYet): {err:?}"
+            ),
+        }
+    }
+}
