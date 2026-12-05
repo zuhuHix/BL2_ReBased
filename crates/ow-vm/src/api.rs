@@ -529,6 +529,20 @@ impl<'a> NativeCall<'a> {
         }
     }
 
+    /// Whether out arguments `i` and `j` both carry script aliases where one is a strict ancestor of the other
+    /// (for example, a local array/struct and one of its elements/fields, where writing the ancestor would invalidate
+    /// the descendant before the second `set_out`). Equal locations (such as two outs aliasing the same scalar float)
+    /// and disjoint locations return `false`.
+    pub fn out_aliases_strictly_overlap(&self, i: usize, j: usize) -> bool {
+        match (self.args.get(i), self.args.get(j)) {
+            (Some(a), Some(b)) if a.out && b.out => match (&a.alias, &b.alias) {
+                (Some(a), Some(b)) => crate::interp::aliases_strictly_overlap(a, b),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether argument `i` exists and was supplied (C++ `NativeCall::has`).
     pub fn has(&self, i: usize) -> bool {
         self.args.get(i).is_some_and(|a| a.supplied)
@@ -1416,9 +1430,8 @@ impl Vm {
         }
         let bound = self.bind_args(f, args)?;
         self.active_calls += 1;
-        let result = self.invoke(f, this, bound);
-        self.active_calls -= 1;
-        result
+        let guard = ActiveCallGuard(self);
+        guard.0.invoke(f, this, bound)
     }
 
     /// [`Vm::call`] with arguments the interpreter bound itself (W3-INTERP): an omitted parameter may sit before a
@@ -1435,15 +1448,24 @@ impl Vm {
             self.steps = 0;
         }
         self.active_calls += 1;
-        let result = self.invoke(f, this, args);
-        self.active_calls -= 1;
-        result
+        let guard = ActiveCallGuard(self);
+        guard.0.invoke(f, this, args)
     }
 
     /// The steps the running (or the last) top-level call used, as the C++ `Runtime::steps` the `--run` output
     /// prints. A new top-level call starts it at 0.
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_calls(&self) -> u32 {
+        self.active_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn script_depth(&self) -> u32 {
+        self.script_depth
     }
 
     /// Whether [`Vm::call`] of `f` with `args` would be refused at the call's entry, without making the call or
@@ -1591,9 +1613,8 @@ impl Vm {
         crate::interp::prepare(self, f)?;
         self.check_depth(f)?;
         self.script_depth += 1;
-        let result = self.run_frame(f, this, args);
-        self.script_depth -= 1;
-        result
+        let guard = ScriptDepthGuard(self);
+        guard.0.run_frame(f, this, args)
     }
 
     /// The call depth refusal of a new bytecode frame of `f`, read only: shared by [`Vm::run_bytecode`] and the
@@ -1878,6 +1899,22 @@ impl AttrWorld for Vm {
     /// The VM's `GameRng` C-`rand()` stream `s` (the VM always has one).
     fn rng(&mut self, s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
         Ok(self.rng.crt(s))
+    }
+}
+
+/// RAII drop guard decrementing `Vm::active_calls` on normal return, error, or panic unwind.
+struct ActiveCallGuard<'a>(&'a mut Vm);
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_calls -= 1;
+    }
+}
+
+/// RAII drop guard decrementing `Vm::script_depth` on normal return, error, or panic unwind.
+struct ScriptDepthGuard<'a>(&'a mut Vm);
+impl Drop for ScriptDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.script_depth -= 1;
     }
 }
 
