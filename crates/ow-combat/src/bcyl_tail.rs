@@ -1000,6 +1000,8 @@ pub(crate) fn try_full_body_gib(
                     killer: instigated_by,
                     name: "OnDeathGib".to_string(),
                     broadcast: false,
+                    target: crate::death::BehaviorTarget::Death,
+                    payload: None,
                 },
             )
             .map_err(|e| wrap(vm, before, e))?;

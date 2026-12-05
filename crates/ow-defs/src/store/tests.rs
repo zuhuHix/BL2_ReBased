@@ -1966,3 +1966,168 @@ fn real_pawn_archetypes() {
     }
     std::fs::write(out.join("pawns-summary.txt"), summary).unwrap();
 }
+
+/// PR #889 Sol r5 finding 2 (Med): `with_definition_preview` runs ordinary `ensure_loaded` on an isolated clone, so
+/// each archetype layer keeps its own per-layer `resolve_budget` (matching real loading) instead of sharing one
+/// budget across layers under an inflated `load_depth`.
+#[test]
+fn sol_r5_preview_matches_per_layer_archetype_resolve_budget() {
+    let arch_pkg = {
+        let mut p = PackageBuilder::new_empty();
+        let (thing, _, _, _, _) = class_imports(&mut p);
+        let gd = p.add_import("Core", "Package", 0, "GD_Test");
+        let target_a = p.add_import("Core", "Thing", gd, "Part_A");
+        let target_b = p.add_import("Core", "Thing", gd, "Part_B");
+        let target_c = p.add_import("Core", "Thing", gd, "Part_C");
+        let none = p.none();
+
+        let mut root_payload = ints(&[0]);
+        root_payload.extend(p.int_tag("ClipSize", 77));
+        root_payload.extend(p.object_tag("Next", target_a));
+        root_payload.extend_from_slice(&none);
+        let root_ref = p.add_export(thing, "RootArch", root_payload);
+
+        let mut mid_payload = ints(&[0]);
+        mid_payload.extend(p.object_tag("Next", target_b));
+        mid_payload.extend_from_slice(&none);
+        let mut mid = ow_package::testkit::Export::new(thing, "MidArch", mid_payload);
+        mid.archetype = root_ref;
+        let mid_ref = p.add_export_with(mid);
+
+        let mut leaf_payload = ints(&[0]);
+        leaf_payload.extend(p.object_tag("Next", target_c));
+        leaf_payload.extend_from_slice(&none);
+        let mut leaf = ow_package::testkit::Export::new(thing, "LeafObj", leaf_payload);
+        leaf.archetype = mid_ref;
+        p.add_export_with(leaf);
+        p.build()
+    };
+
+    let mut world = World::with_extra(
+        "solr5-budget",
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+        vec![("ArchBudget.upk", arch_pkg)],
+    );
+    // Each of the 3 layers resolves exactly 1 object reference (`Next`), for 3 total resolves across the chain.
+    // With `resolve_budget = 1`, each layer fits individually (ordinary `ensure_loaded` succeeds), while a shared
+    // budget across layers would fail on layer 2.
+    world.defs.state.resolve_budget = 1;
+
+    let pkg_id = world
+        .defs
+        .packages
+        .load(&PackageName::parse("ArchBudget").unwrap())
+        .unwrap();
+    let leaf_idx = world
+        .defs
+        .packages
+        .get(pkg_id)
+        .find_export("LeafObj")
+        .unwrap()
+        .unwrap();
+    let leaf = world
+        .defs
+        .handle_of_ref(&mut world.w, pkg_id, leaf_idx)
+        .unwrap();
+    assert!(world.defs.is_unloaded(&world.w, leaf));
+
+    let preview_clip = world
+        .defs
+        .with_definition_preview(&world.w, leaf, |space, _defs, o| {
+            let cls = space.heap.get(o).unwrap().class;
+            let p = space.prop(cls, "ClipSize").unwrap();
+            space.read(o, PropAddr::scalar(p)).unwrap().clone()
+        })
+        .expect("per-layer resolve_budget = 1 must succeed in preview just like real ensure_loaded");
+    assert_eq!(preview_clip, Value::Int(77));
+    assert!(world.defs.is_unloaded(&world.w, leaf));
+    assert_eq!(world.defs.load_transitions(), 0);
+
+    // Confirm ordinary `ensure_loaded` agrees identically on the live store.
+    world.defs.ensure_loaded(&mut world.w, leaf).unwrap();
+    let cls = world.w.heap.get(leaf).unwrap().class;
+    let p = world.w.prop(cls, "ClipSize").unwrap();
+    assert_eq!(world.w.read(leaf, PropAddr::scalar(p)).unwrap(), &Value::Int(77));
+}
+
+/// PR #889 Sol r5 finding 3 (Med): a panic inside the `with_definition_preview` callback unwinds cleanly, dropping
+/// the isolated clone without leaking temporary objects, struct defaults, packages, heap generations, or `load_depth`,
+/// and a subsequent ordinary `ensure_loaded` succeeds on the untouched live store.
+#[test]
+fn sol_r5_preview_panic_unwind_leaves_live_store_and_heap_untouched() {
+    let mut world = World::off("solr5-panic");
+    let pkg_id = world
+        .defs
+        .packages
+        .load(&PackageName::parse("GD_Test").unwrap())
+        .unwrap();
+    let part_a_idx = world
+        .defs
+        .packages
+        .get(pkg_id)
+        .find_export("Part_A")
+        .unwrap()
+        .unwrap();
+    let cold = world
+        .defs
+        .handle_of_ref(&mut world.w, pkg_id, part_a_idx)
+        .unwrap();
+    assert!(world.defs.is_unloaded(&world.w, cold));
+
+    let thing_cls = world.w.heap.get(cold).unwrap().class;
+    let expected_next = world
+        .w
+        .clone()
+        .alloc(thing_cls, "GenProbe", None, Origin::Runtime)
+        .unwrap();
+    let before = (
+        world.defs.load_transitions(),
+        world.defs.packages.loaded_count(),
+        world.w.heap.len(),
+        world.w.heap.committed_writes(),
+        format!("{:?}", world.defs.state),
+        format!("{:?}", world.w.classes),
+        format!("{:?}", world.w.names),
+        format!("{:?}", world.w.heap),
+    );
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = world
+            .defs
+            .with_definition_preview(&world.w, cold, |_space, _defs, _o| -> () {
+                panic!("intentional preview callback panic");
+            });
+    }));
+    assert!(caught.is_err(), "callback panic must propagate");
+
+    let after = (
+        world.defs.load_transitions(),
+        world.defs.packages.loaded_count(),
+        world.w.heap.len(),
+        world.w.heap.committed_writes(),
+        format!("{:?}", world.defs.state),
+        format!("{:?}", world.w.classes),
+        format!("{:?}", world.w.names),
+        format!("{:?}", world.w.heap),
+    );
+    assert_eq!(after, before, "panic unwind must leave live store, classes, names, and heap untouched");
+    assert!(
+        after.4.contains("load_depth: 0"),
+        "live DecodeState must remain at load_depth 0: {}",
+        after.4
+    );
+    assert!(world.defs.is_unloaded(&world.w, cold));
+
+    let actual_next = world
+        .w
+        .alloc(thing_cls, "GenProbe", None, Origin::Runtime)
+        .unwrap();
+    assert_eq!(actual_next, expected_next, "heap handle index & generation must be untouched after panic unwind");
+
+    // Live store remains completely healthy for ordinary loading afterwards.
+    world.defs.ensure_loaded(&mut world.w, cold).unwrap();
+    assert!(world.defs.is_loaded(&world.w, cold));
+    let p_clip = world.w.prop(thing_cls, "ClipSize").unwrap();
+    assert_eq!(world.w.read(cold, PropAddr::scalar(p_clip)).unwrap(), &Value::Int(7));
+}

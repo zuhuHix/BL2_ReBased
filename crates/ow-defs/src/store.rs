@@ -482,7 +482,7 @@ enum Entry {
 }
 
 /// The identity map: object paths and holder exports to the store's objects, and what each object is.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Handles {
     /// How many handles went from unloaded to loaded or to failed ([`DefStore::load_transitions`]).
     transitions: u64,
@@ -1024,7 +1024,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 }
 
 /// One installed overlay.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Installed {
     overlay: Overlay,
     paths: Vec<PropertyPath>,
@@ -1033,7 +1033,7 @@ struct Installed {
 
 /// The overlay layers: the installed overlays, the patches waiting for their object to load, and which overlay wrote
 /// each element last.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Overlays {
     installed: Vec<Installed>,
     pending: FixedHashMap<(PackageId, i32), Vec<(usize, usize)>>,
@@ -2714,6 +2714,59 @@ impl DefStore {
         handles.no_holder_logged = logged;
         self.state.log.truncate(log_len);
         out
+    }
+
+    /// Isolated throwaway clone for [`DefStore::with_definition_preview`]: shares loaded `Arc<Package>` buffers while
+    /// keeping every subsequent load, package open, class/name registration, overlay application, and cache update off
+    /// the live store.
+    fn preview_clone(&self) -> Self {
+        DefStore {
+            packages: self.packages.preview_clone(),
+            code: self.code.clone(),
+            state: self.state.clone(),
+            policy: self.policy.clone(),
+            mode: self.mode,
+            handles: RefCell::new(self.handles.borrow().clone()),
+            overlays: self.overlays.clone(),
+            keys: self.keys.clone(),
+            tails: self.tails.clone(),
+            class_props: self.class_props.clone(),
+            classes_of_paths: None,
+        }
+    }
+
+    /// `read` of the effective properties of definition `obj` without mutating `self` or `w` (takes shared `&self` and
+    /// `&ObjectSpace`):
+    /// - if `obj` is already loaded or a runtime object, calls `read(w, self, obj)` directly in O(1) with zero cloning;
+    /// - if `obj` is a failed handle, returns its cached error with zero cloning;
+    /// - if `obj` is a stand-in that stays one (`Entry::Stays`), returns `DefError::NotADefinition`;
+    /// - if `obj` is an unloaded handle (`Entry::Unloaded`), clones `(w, self)` into an isolated throwaway preview,
+    ///   runs ordinary [`DefStore::ensure_loaded`] on that clone (preserving exact per-layer resolve budgets, class and
+    ///   struct defaults, archetype chains, pending overlays, and exact `(PackageId, export_index)`), passes
+    ///   `(&preview_space, &preview_defs, obj)` to `read`, and drops the clone on return or panic unwind so the live
+    ///   store, package store, class/name tables, and heap remain untouched.
+    pub fn with_definition_preview<R>(
+        &self,
+        w: &ObjectSpace,
+        obj: ObjRef,
+        read: impl FnOnce(&ObjectSpace, &DefStore, ObjRef) -> R,
+    ) -> Result<R, DefError> {
+        w.heap.get(obj)?;
+        let entry = self.handles.borrow().entries.get(&obj).cloned();
+        match entry {
+            Some(Entry::Loaded { .. }) | None => Ok(read(w, self, obj)),
+            Some(Entry::Failed { error, .. }) => Err(error),
+            Some(Entry::Stays { path, why }) => Err(DefError::NotADefinition(format!(
+                "{path}: {}",
+                why.reason()
+            ))),
+            Some(Entry::Unloaded { .. }) => {
+                let mut preview_space = w.clone();
+                let mut preview_defs = self.preview_clone();
+                preview_defs.ensure_loaded(&mut preview_space, obj)?;
+                Ok(read(&preview_space, &preview_defs, obj))
+            }
+        }
     }
 }
 

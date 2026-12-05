@@ -41,7 +41,7 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::Instant;
 
-use ow_behavior::kernel::{BehaviorId, Provider};
+use ow_behavior::kernel::{BehaviorId, PayloadElement, Provider};
 use ow_behavior::provider::BehaviorError;
 use ow_behavior::registry::Handler;
 use ow_core::fmt::{fmt_g, json_quote};
@@ -53,7 +53,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 use ow_world::world::World;
 
-use crate::death::BehaviorEvent;
+use crate::death::{BehaviorEvent, BehaviorTarget};
 use crate::hit::access::{
     class_name, error, error_text, field, get, integer, loaded, number, object, object_of, path_of,
     set, truth,
@@ -290,27 +290,82 @@ enum Which {
     Class,
     /// Its death definition's.
     Death,
+    /// An AI definition's behavior provider, keyed by the resolved provider definition handle (`BehaviorProviderDefinition`,
+    /// `AIBehaviorProviderDefinition`, or the AI definition itself) so multiple providers on one AI definition never
+    /// collide with each other or with a cached death provider.
+    Ai(ObjRef),
 }
 
 /// One provider and how many of its trace lines the events already list. `provider` is `None` while it runs (and
 /// while it is being made), so a raise that reaches it then is deferred, not run on a second copy; a script behavior
-/// of that run puts it back here while its script runs ([`lent`]), so a raise then runs on it. `active` counts the
+/// of that run puts it back here while its script runs ([`lent`]), so a raise then runs on it. `schema` retains the
+/// cached provider's immutable decoded payload schema even while `provider` is lent out, so re-entrant preflight
+/// checks the cached provider's own schema rather than a potentially edited heap definition. `active` counts the
 /// enclosing [`with_provider`] calls independently of whether `provider` is lent back, so [`held_mark`] still
 /// recognizes an active lent provider when a broadcast queues a share behind a deferred provider (review r1 of #826).
 /// `reported` stays here while the provider runs, shared by the run and any raise that re-enters it (the C++
 /// `reported_` map).
 struct Held {
     provider: Option<Box<Provider>>,
+    schema: Option<Rc<ow_behavior::kernel::PayloadSchema>>,
     reported: usize,
     active: u32,
 }
 
+/// Event payload carried on a deferred raise or `fire_or_defer` call, preserving the distinction between `#893`'s
+/// object-payload route (`Provider::fire_event`, e.g. `OnDeathGib`) and `#889`'s typed script `Parameters` route
+/// (`Provider::fire_event_with`, e.g. `OnKilledPawn`).
+#[derive(Debug, Clone)]
+enum DeferredPayload {
+    None,
+    Objects(Vec<Option<ObjRef>>),
+    Typed(Vec<PayloadElement>),
+}
+
+#[derive(Clone, Copy)]
+enum FirePayload<'a> {
+    None,
+    Objects(&'a [Option<ObjRef>]),
+    Typed(&'a [PayloadElement]),
+}
+
+impl DeferredPayload {
+    fn as_fire(&self) -> FirePayload<'_> {
+        match self {
+            DeferredPayload::None => FirePayload::None,
+            DeferredPayload::Objects(v) => FirePayload::Objects(v),
+            DeferredPayload::Typed(v) => FirePayload::Typed(v),
+        }
+    }
+}
+
+impl FirePayload<'_> {
+    fn to_deferred(self) -> DeferredPayload {
+        match self {
+            FirePayload::None => DeferredPayload::None,
+            FirePayload::Objects(v) => DeferredPayload::Objects(v.to_vec()),
+            FirePayload::Typed(v) => DeferredPayload::Typed(v.to_vec()),
+        }
+    }
+}
+
 /// One deferred raise: the pawn, which provider, the event, its output values, whether a pawn whose class has no
 /// provider is skipped (a broadcast's class target, as the C++ catches that error), where the target provider
-/// stood when the event was deferred ([`Mark`]), the event's object payload, and whether the event belongs to a
-/// committed `TryFullBodyGib` (so any failure delivering or dropping it in `ParityMode::Off` latches
+/// stood when the event was deferred ([`Mark`]), the event link filter (`0` for AI provider events, `-1` for legacy
+/// death/class events), the event's payload (none, object payload, or typed script payload), and whether the event
+/// belongs to a committed `TryFullBodyGib` (so any failure delivering or dropping it in `ParityMode::Off` latches
 /// `CombatState::partial_commit_stop`).
-type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark, Vec<Option<ObjRef>>, bool);
+type Deferred = (
+    ObjRef,
+    Which,
+    String,
+    DetMap<String, String>,
+    bool,
+    Mark,
+    i32,
+    DeferredPayload,
+    bool,
+);
 
 /// Where a provider that was running stood when an event was deferred onto it (the order tripwire, [`with_provider`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +408,11 @@ struct Providers {
     /// Where the running provider's own final report of lines began in the events list ([`report_lines`]), for the
     /// innermost [`with_provider`].
     report_at: Option<usize>,
+    /// Monotonic counter bumped whenever any provider's internal state (trigger counts, live variables, enabled
+    /// sequences, etc.) mutates during a [`with_provider`] call (including on panic unwind via `CheckoutGuard::drop`),
+    /// so every [`as_raise`] frame (outer or nested) can detect provider mutations since its own entry and mark any
+    /// escaping `VmError::NotYet` as `after_partial_writes` in `ParityMode::Off`.
+    mutation_seq: u64,
     /// Behaviors whose provider is lent back right now ([`lent`]), outermost first.
     lent: u32,
 }
@@ -593,13 +653,40 @@ fn run_script_behavior(
 }
 
 /// A provider over `definition`, with the handlers of `which` (module documentation) and registered on its consumer.
+/// When `preflight` is `Some((event, payload))` in `ParityMode::Off`, validates the payload binding load-free BEFORE
+/// `Provider::new` or registering a consumer PID so a preflight `NotYet` leaves VM residency, `Kernel`, and
+/// `Providers::held` unchanged. Returns the provider alongside its pre-registration [`ProviderStateSnapshot`] so
+/// `with_provider` tracks any state committed by `register_consumer` (`OnBehaviorSequenceEnabled`).
 fn make_provider(
     vm: &mut Vm,
     definition: ObjRef,
     pawn: ObjRef,
     which: Which,
-) -> Result<Provider, VmError> {
+    preflight: Option<(&str, &[PayloadElement])>,
+) -> Result<
+    (
+        Provider,
+        ow_behavior::kernel::ProviderStateSnapshot,
+        Rc<ow_behavior::kernel::PayloadSchema>,
+    ),
+    VmError,
+> {
+    if vm.parity == ParityMode::Off
+        && let Some((event_name, elems)) = preflight
+    {
+        ow_behavior::kernel::check_payload_definition(vm, definition, event_name, elems)
+            .map_err(provider_error)?;
+    }
     let mut p = Provider::new(vm, definition).map_err(provider_error)?;
+    if vm.parity == ParityMode::Off
+        && let Some((event_name, elems)) = preflight
+    {
+        p.check_payload(event_name, elems).map_err(provider_error)?;
+    }
+    let schema = Rc::new(p.payload_schema());
+    if let Some(held) = borrow(&providers(vm)?)?.held.get_mut(&(pawn, which)) {
+        held.schema = Some(Rc::clone(&schema));
+    }
     let script = move |vm: &mut Vm, p: &mut Provider, id: BehaviorId, _: &str| {
         run_script_behavior(vm, p, id, pawn, which).map_err(BehaviorError::Vm)
     };
@@ -684,9 +771,95 @@ fn make_provider(
                 p.report_at_boundary(class, None, Vec::new());
             }
         }
+        Which::Ai(_) => {
+            for class in [
+                "GearboxFramework.Behavior_CustomEvent",
+                "GearboxFramework.Behavior_CompareBool",
+                "WillowGame.Behavior_Conditional",
+            ] {
+                p.handle(class, Handler::run(script));
+            }
+        }
     }
+    let pre_reg = p.state_snapshot();
     p.register_consumer(vm).map_err(provider_error)?;
-    Ok(p)
+    Ok((p, pre_reg, schema))
+}
+
+/// Resolves all applicable behavior provider definitions on an `AIDefinition` / `WillowAIDefinition` (both
+/// `BehaviorProviderDefinition` and `AIBehaviorProviderDefinition` when distinct, plus `ai_def` itself if it is a
+/// `*BehaviorProviderDefinition`), matching the kernel-owned dispatch route in `l3_l5_tail.rs`.
+fn ai_provider_definitions(vm: &mut Vm, ai_def: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let mut defs = Vec::new();
+    let class = vm.space.heap.get(ai_def)?.class;
+    for field_name in ["BehaviorProviderDefinition", "AIBehaviorProviderDefinition"] {
+        if vm.space.prop(class, field_name).is_some()
+            && let Some(prov) = object(vm, ai_def, field_name)?
+            && !defs.contains(&prov)
+        {
+            defs.push(prov);
+        }
+    }
+    if vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_some_and(|l| l.path().as_str().ends_with("BehaviorProviderDefinition"))
+        && !defs.contains(&ai_def)
+    {
+        defs.push(ai_def);
+    }
+    Ok(defs)
+}
+
+/// Preflights `check_payload` across every applicable AI provider definition before firing or registering any new
+/// consumer PID: warm idle providers are checked directly, lent-out providers (`provider: None, schema: Some(_)`) are
+/// checked against their own cached immutable [`ow_behavior::kernel::PayloadSchema`], and cold (`None`) providers are
+/// checked load-free via [`ow_behavior::kernel::check_payload_definition`] without mutating VM residency or calling
+/// `register_consumer`.
+fn preflight_ai_providers(
+    vm: &Vm,
+    pawn: ObjRef,
+    prov_defs: &[ObjRef],
+    event_name: &str,
+    elems: &[PayloadElement],
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let service = providers(vm)?;
+    for &prov_def in prov_defs {
+        let needs_def_check = {
+            let s = borrow(&service)?;
+            match s.held.get(&(pawn, Which::Ai(prov_def))) {
+                Some(Held { provider: Some(p), .. }) => {
+                    p.check_payload(event_name, elems).map_err(provider_error)?;
+                    false
+                }
+                Some(Held {
+                    provider: None,
+                    schema: Some(schema),
+                    ..
+                }) => {
+                    schema.check_payload(event_name, elems).map_err(provider_error)?;
+                    false
+                }
+                // Cold provider (or pre-Provider::new placeholder): preview effective definition load-free before
+                // firing any sibling provider or loading any export.
+                Some(Held {
+                    provider: None,
+                    schema: None,
+                    ..
+                })
+                | None => true,
+            }
+        };
+        if needs_def_check {
+            ow_behavior::kernel::check_payload_definition(vm, prov_def, event_name, elems)
+                .map_err(provider_error)?;
+        }
+    }
+    Ok(())
 }
 
 /// The definition the provider of `which` of `pawn` is made over.
@@ -705,11 +878,13 @@ fn definition_of(
             Some(d) => object(vm, d, "BehaviorProviderDefinition")?,
             None => None,
         },
+        Which::Ai(prov_def) => Some(prov_def),
     };
     found.ok_or_else(|| {
         error(match which {
             Which::Class => "combat-run: the pawn's AI class has no behavior provider",
             Which::Death => "combat-run: the death definition has no behavior provider",
+            Which::Ai(_) => "combat-run: the AI definition has no behavior provider",
         })
     })
 }
@@ -736,6 +911,7 @@ fn with_provider<T>(
     pawn: ObjRef,
     which: Which,
     death: Option<ObjRef>,
+    preflight: Option<(&str, &[PayloadElement])>,
     f: impl FnOnce(&mut Vm, &mut Provider) -> Result<T, VmError>,
 ) -> Result<Option<T>, VmError> {
     struct CheckoutGuard {
@@ -743,6 +919,8 @@ fn with_provider<T>(
         pawn: ObjRef,
         which: Which,
         p: Option<Box<Provider>>,
+        p_before: Option<ow_behavior::kernel::ProviderStateSnapshot>,
+        schema: Option<Rc<ow_behavior::kernel::PayloadSchema>>,
         restore_report: Option<Option<usize>>,
         remove_if_empty: bool,
         disarmed: bool,
@@ -754,6 +932,13 @@ fn with_provider<T>(
             }
             if let Ok(mut s) = self.service.try_borrow_mut() {
                 if let Some(p) = self.p.take() {
+                    if self
+                        .p_before
+                        .as_ref()
+                        .is_none_or(|before| p.state_snapshot() != *before)
+                    {
+                        s.mutation_seq = s.mutation_seq.wrapping_add(1);
+                    }
                     match s.held.get_mut(&(self.pawn, self.which)) {
                         Some(held) => {
                             held.provider = Some(p);
@@ -761,10 +946,15 @@ fn with_provider<T>(
                         }
                         None => {
                             let reported = p.trace.len();
+                            let schema = self
+                                .schema
+                                .take()
+                                .or_else(|| Some(Rc::new(p.payload_schema())));
                             s.held.insert(
                                 (self.pawn, self.which),
                                 Held {
                                     provider: Some(p),
+                                    schema,
                                     reported,
                                     active: 0,
                                 },
@@ -788,13 +978,14 @@ fn with_provider<T>(
             Some(held) => match held.provider.take() {
                 Some(p) => {
                     held.active = held.active.saturating_add(1);
-                    Some(p)
+                    Some((p, held.schema.clone()))
                 }
                 None => return Ok(None),
             },
             None => {
                 let placeholder = Held {
                     provider: None,
+                    schema: None,
                     reported: 0,
                     active: 1,
                 };
@@ -803,11 +994,18 @@ fn with_provider<T>(
             }
         }
     };
+    let (taken_p, taken_schema) = match taken {
+        Some((p, schema)) => (Some(p), schema),
+        None => (None, None),
+    };
+    let p_before = taken_p.as_ref().map(|p| p.state_snapshot());
     let mut guard = CheckoutGuard {
         service: Rc::clone(&service),
         pawn,
         which,
-        p: taken,
+        p: taken_p,
+        p_before,
+        schema: taken_schema,
         restore_report: None,
         remove_if_empty: false,
         disarmed: false,
@@ -815,13 +1013,23 @@ fn with_provider<T>(
     if guard.p.is_none() {
         guard.remove_if_empty = true;
         let made = definition_of(vm, pawn, which, death)
-            .and_then(|d| make_provider(vm, d, pawn, which));
+            .and_then(|d| make_provider(vm, d, pawn, which, preflight));
         match made {
-            Ok(p) => {
-                if let Some(held) = borrow(&service)?.held.get_mut(&(pawn, which)) {
-                    held.reported = p.trace.len();
+            Ok((p, pre_reg, schema)) => {
+                {
+                    let mut s = borrow(&service)?;
+                    // Cold registration committed a new provider to retention in `s.held` (and registered it with
+                    // `Kernel`), so count it as a provider mutation even if its `ProviderStateSnapshot` is otherwise
+                    // unchanged.
+                    s.mutation_seq = s.mutation_seq.wrapping_add(1);
+                    if let Some(held) = s.held.get_mut(&(pawn, which)) {
+                        held.reported = p.trace.len();
+                        held.schema = Some(Rc::clone(&schema));
+                    }
                 }
                 guard.p = Some(Box::new(p));
+                guard.p_before = Some(pre_reg);
+                guard.schema = Some(schema);
                 guard.remove_if_empty = false;
             }
             Err(e) => {
@@ -842,9 +1050,16 @@ fn with_provider<T>(
     let result = f(vm, guard.p.as_deref_mut().expect("provider checked out"));
     guard.disarmed = true;
     let p = guard.p.take().expect("provider checked out");
+    let p_mutated = guard
+        .p_before
+        .as_ref()
+        .is_none_or(|before| p.state_snapshot() != *before);
     let end = p.trace.len();
     let own_report = {
         let mut s = borrow(&service)?;
+        if p_mutated {
+            s.mutation_seq = s.mutation_seq.wrapping_add(1);
+        }
         match s.held.get_mut(&(pawn, which)) {
             Some(held) => {
                 held.provider = Some(p);
@@ -852,10 +1067,15 @@ fn with_provider<T>(
             }
             None => {
                 let reported = p.trace.len();
+                let schema = guard
+                    .schema
+                    .take()
+                    .or_else(|| Some(Rc::new(p.payload_schema())));
                 s.held.insert(
                     (pawn, which),
                     Held {
                         provider: Some(p),
+                        schema,
                         reported,
                         active: 0,
                     },
@@ -955,7 +1175,7 @@ fn latch_partial_commit_error(vm: &Vm, err: VmError) -> VmError {
 }
 
 /// Latches `CombatState::partial_commit_stop` (first error wins, never panics) when a panic unwinds while a committed
-/// deferred behavior event (`d.7 == true`) is queued or in flight in `ParityMode::Off`.
+/// deferred behavior event (`d.8 == true`) is queued or in flight in `ParityMode::Off`.
 fn latch_partial_commit_on_unwind(
     combat_state: &Option<Rc<RefCell<crate::hit::CombatState>>>,
     parity: ParityMode,
@@ -993,13 +1213,13 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
                 let mut dropped_committed = false;
                 if let Ok(mut s) = self.service.try_borrow_mut() {
                     if self.depth == 1 {
-                        dropped_committed = s.deferred.iter().any(|d| d.7);
+                        dropped_committed = s.deferred.iter().any(|d| d.8);
                         s.deferred.clear();
                     } else {
                         dropped_committed = s
                             .deferred
                             .get(self.deferred_len..)
-                            .is_some_and(|slice| slice.iter().any(|d| d.7));
+                            .is_some_and(|slice| slice.iter().any(|d| d.8));
                         s.deferred.truncate(self.deferred_len);
                     }
                     s.depth = s.depth.saturating_sub(1);
@@ -1016,12 +1236,12 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     }
 
     let service = providers(vm)?;
-    let (depth, deferred_len) = {
+    let (depth, deferred_len, entry_mutation_seq) = {
         let mut s = service
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
         s.depth = s.depth.saturating_add(1);
-        (s.depth, s.deferred.len())
+        (s.depth, s.deferred.len(), s.mutation_seq)
     };
     let mut guard = RaiseGuard {
         service: Rc::clone(&service),
@@ -1035,17 +1255,34 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     if result.is_ok() && depth == 1 {
         result = drain(vm, &service);
     }
+    let mutated_in_raise = service
+        .try_borrow()
+        .map(|s| s.mutation_seq != entry_mutation_seq)
+        .unwrap_or(false);
     if let Err(e) = result {
         let mut dropped_committed = false;
         if let Ok(mut s) = service.try_borrow_mut() {
             if depth == 1 {
-                dropped_committed = s.deferred.iter().any(|d| d.7);
+                dropped_committed = s.deferred.iter().any(|d| d.8);
                 s.deferred.clear();
             } else {
-                dropped_committed = s.deferred.get(deferred_len..).is_some_and(|slice| slice.iter().any(|d| d.7));
+                dropped_committed = s
+                    .deferred
+                    .get(deferred_len..)
+                    .is_some_and(|slice| slice.iter().any(|d| d.8));
                 s.deferred.truncate(deferred_len);
             }
         }
+        let e = if mutated_in_raise && vm.parity == ParityMode::Off {
+            match e {
+                VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what) => {
+                    n.after_partial_writes().into()
+                }
+                other => other,
+            }
+        } else {
+            e
+        };
         result = Err(if dropped_committed {
             latch_partial_commit_error(vm, e)
         } else {
@@ -1093,7 +1330,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Some((item, s.deferred.len()))
             }
         };
-        let Some(((pawn, which, name, outputs, skip_missing, _, payload, latch_partial_commit), rest)) = next else {
+        let Some(((pawn, which, name, outputs, skip_missing, _, link_id, payload, latch_partial_commit), rest)) = next else {
             return Ok(());
         };
         let mut in_flight = InFlightCommitGuard {
@@ -1112,16 +1349,16 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 e
             }
         };
-        let death = if which == Which::Death {
-            match object(vm, pawn, "MyDeathDef") {
+        let death = match which {
+            Which::Death => match object(vm, pawn, "MyDeathDef") {
                 Ok(d) => d,
                 Err(e) => {
                     in_flight.disarmed = true;
                     return Err(wrap_err(vm, e));
                 }
-            }
-        } else {
-            None
+            },
+            Which::Ai(prov_def) => Some(prov_def),
+            Which::Class => None,
         };
         let run_one = if skip_missing {
             match has_class_provider(vm, pawn) {
@@ -1133,7 +1370,8 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                     death,
                     &name,
                     &outputs,
-                    &payload,
+                    link_id,
+                    payload.as_fire(),
                     latch_partial_commit,
                 ),
                 Err(e) => Err(e),
@@ -1146,7 +1384,8 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 death,
                 &name,
                 &outputs,
-                &payload,
+                link_id,
+                payload.as_fire(),
                 latch_partial_commit,
             )
         };
@@ -1169,6 +1408,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
             let which = match which {
                 Which::Class => "class",
                 Which::Death => "death",
+                Which::Ai(_) => "AI definition",
             };
             let err = error(format!(
                 "combat-run: {name} was raised on the {which} provider of a pawn while that provider is held outside the raise"
@@ -1185,8 +1425,9 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
     )))
 }
 
-/// Fires `name` with `outputs` on the provider of `which` of `pawn` and lists what ran, or defers it when that
-/// provider is running. True when it was deferred.
+/// Fires `name` with `outputs`, explicit `link_id` filter (`0` for AI provider events matching the kernel-owned route,
+/// `-1` for legacy death/class events), and optional object or typed `payload` on the provider of `which` of `pawn`
+/// and lists what ran, or defers it when that provider is running. True when it was deferred.
 #[allow(clippy::too_many_arguments)]
 fn fire_or_defer(
     vm: &mut Vm,
@@ -1195,12 +1436,33 @@ fn fire_or_defer(
     death: Option<ObjRef>,
     name: &str,
     outputs: &DetMap<String, String>,
-    payload: &[Option<ObjRef>],
+    link_id: i32,
+    payload: FirePayload<'_>,
     latch_partial_commit: bool,
 ) -> Result<bool, VmError> {
-    let done = with_provider(vm, pawn, which, death, |vm, p| {
-        p.fire_event(vm, name, outputs, -1, payload)
-            .map_err(provider_error)?;
+    let preflight = match payload {
+        FirePayload::Typed(elems) => Some((name, elems)),
+        FirePayload::None | FirePayload::Objects(_) => None,
+    };
+    let done = with_provider(vm, pawn, which, death, preflight, |vm, p| {
+        if let FirePayload::Typed(elems) = payload {
+            p.check_payload(name, elems).map_err(provider_error)?;
+        }
+        let p_before = p.state_snapshot();
+        let fire_res = match payload {
+            FirePayload::None => p.fire_event_with(vm, name, outputs, link_id, None),
+            FirePayload::Objects(objs) => p.fire_event(vm, name, outputs, link_id, objs),
+            FirePayload::Typed(elems) => p.fire_event_with(vm, name, outputs, link_id, Some(elems)),
+        };
+        if let Err(e) = fire_res {
+            let err = provider_error(e);
+            return Err(match err {
+                VmError::NotYet(n) if vm.parity == ParityMode::Off && p.state_snapshot() != p_before => {
+                    n.after_partial_writes().into()
+                }
+                other => other,
+            });
+        }
         report_lines(vm, p, pawn, which)
     })?;
     if done.is_none() {
@@ -1214,7 +1476,8 @@ fn fire_or_defer(
                 outputs.clone(),
                 false,
                 mark,
-                payload.to_vec(),
+                link_id,
+                payload.to_deferred(),
                 latch_partial_commit,
             ),
         )?;
@@ -1259,6 +1522,34 @@ fn report_lines(vm: &Vm, p: &mut Provider, pawn: ObjRef, which: Which) -> Result
 /// own event ([`as_raise`]).
 pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
     as_raise(vm, |vm| {
+        if event.target == BehaviorTarget::AiDefinition {
+            let Some(ai_def) = event.definition else {
+                return Ok(());
+            };
+            let prov_defs = ai_provider_definitions(vm, ai_def)?;
+            if prov_defs.is_empty() {
+                return Ok(());
+            }
+            if let Some(elems) = event.payload.as_deref() {
+                preflight_ai_providers(vm, event.pawn, &prov_defs, &event.name, elems)?;
+            }
+            let empty = DetMap::new();
+            let ai_payload = event.payload.as_deref().map_or(FirePayload::None, FirePayload::Typed);
+            for prov_def in prov_defs {
+                fire_or_defer(
+                    vm,
+                    event.pawn,
+                    Which::Ai(prov_def),
+                    Some(prov_def),
+                    &event.name,
+                    &empty,
+                    0,
+                    ai_payload,
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
         let definition = match event.definition {
             Some(d) => Some(d),
             None => object(vm, event.pawn, "MyDeathDef")?,
@@ -1266,10 +1557,15 @@ pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result
         let none = DetMap::new();
         let on_death_gib_payload = [event.killer];
         let is_off_gib = vm.parity == ParityMode::Off && event.name.eq_ignore_ascii_case("OnDeathGib");
-        let payload: &[Option<ObjRef>] = if is_off_gib {
-            &on_death_gib_payload
+        let death_payload = if is_off_gib {
+            FirePayload::Objects(&on_death_gib_payload)
         } else {
-            &[]
+            event.payload.as_deref().map_or(FirePayload::None, FirePayload::Typed)
+        };
+        let class_payload = if is_off_gib {
+            FirePayload::None
+        } else {
+            event.payload.as_deref().map_or(FirePayload::None, FirePayload::Typed)
         };
         let mut death_deferred = false;
         if definition.is_some() {
@@ -1280,7 +1576,8 @@ pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result
                 definition,
                 &event.name,
                 &none,
-                payload,
+                -1,
+                death_payload,
                 is_off_gib,
             )?;
         }
@@ -1300,14 +1597,25 @@ pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result
                         none,
                         true,
                         mark,
-                        Vec::new(),
+                        -1,
+                        class_payload.to_deferred(),
                         is_off_gib,
                     ),
                 )?;
                 return Ok(());
             }
             if has_class_provider(vm, event.pawn)? {
-                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none, &[], is_off_gib)?;
+                fire_or_defer(
+                    vm,
+                    event.pawn,
+                    Which::Class,
+                    None,
+                    &event.name,
+                    &none,
+                    -1,
+                    class_payload,
+                    is_off_gib,
+                )?;
             }
         }
         Ok(())
@@ -1347,7 +1655,7 @@ fn set_sequence(vm: &mut Vm, pawn: ObjRef, name: &str, on: bool) -> Result<bool,
     let mut changed = false;
     let outcome = as_raise(vm, |vm| {
         // As the C++ step, the lines its events add are not listed here (a later raise of the provider lists them).
-        changed = with_provider(vm, pawn, Which::Class, None, |vm, p| {
+        changed = with_provider(vm, pawn, Which::Class, None, None, |vm, p| {
             p.set_sequence_enabled(vm, name, on).map_err(provider_error)
         })?
         .unwrap_or(false);
@@ -1421,7 +1729,18 @@ fn raise_take_damage(vm: &mut Vm, event: &TakeDamageEvent) -> Result<(), VmError
     outputs.insert("DamageSource".to_string(), source);
     let pawn = event.pawn;
     as_raise(vm, |vm| {
-        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs, &[], false).map(|_| ())
+        fire_or_defer(
+            vm,
+            pawn,
+            Which::Class,
+            None,
+            "OnTakeDamage",
+            &outputs,
+            -1,
+            FirePayload::None,
+            false,
+        )
+        .map(|_| ())
     })
 }
 
