@@ -488,9 +488,12 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
         }
         None => None,
     };
-    let Some(game) = game.filter(|g| is_a(&vm.space, *g, "WillowGameInfo").unwrap_or(false)) else {
+    let Some(game) = game else {
         return Ok(());
     };
+    if !is_a(&vm.space, game, "WillowGameInfo")? {
+        return Ok(());
+    }
     mind_resident(vm, game)?;
     let f = vm.find_function("WillowGame.WillowGameInfo.GetSkillManager")?;
     vm.check_call(f, Vec::new())?;

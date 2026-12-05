@@ -893,25 +893,27 @@ fn has_compatibility_data(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Bool(any))
 }
 
-fn outermost_package_name(vm: &Vm, o: ObjRef) -> Option<String> {
-    let entry = vm.space.heap.get(o).ok()?;
+fn outermost_package_name(vm: &Vm, o: ObjRef, unit: &str) -> Result<String, VmError> {
+    let entry = vm.space.heap.get(o)?;
     match entry.origin {
         Origin::Export { package, .. } | Origin::Resource { package, .. } => {
-            Some(vm.defs.packages().get(package).name.clone())
+            Ok(vm.defs.packages().get(package).name.clone())
         }
         _ => {
             let mut cur = o;
             let mut last = o;
-            for _ in 0..64 {
-                let obj = vm.space.heap.get(cur).ok()?;
+            let mut seen = ow_core::DetSet::new();
+            while seen.insert(cur) {
+                let obj = vm.space.heap.get(cur)?;
                 last = cur;
                 match obj.outer {
                     Some(parent) => cur = parent,
-                    None => break,
+                    None => {
+                        return Ok(vm.space.names.text(obj.name).into_owned());
+                    }
                 }
             }
-            let obj = vm.space.heap.get(last).ok()?;
-            Some(vm.space.names.text(obj.name).into_owned())
+            Err(fill_error(unit, format!("cyclic outer chain starting from object {o:?} (at {last:?})")))
         }
     }
 }
@@ -953,9 +955,7 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
     require_resident(c.vm, wi, UNIT)?;
 
     // 2. Current map name: outermost package name of WorldInfo.
-    let Some(map_name) = outermost_package_name(c.vm, wi) else {
-        return make_id(c.vm, 0, 0);
-    };
+    let map_name = outermost_package_name(c.vm, wi, UNIT)?;
 
     // 3. FakeEntry substitution.
     if use_first_if_fake && map_name.eq_ignore_ascii_case("FakeEntry") {
@@ -984,17 +984,23 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
         }
         None => None,
     };
-    let dlc_mgr = engine_dlc.or_else(|| {
-        c.this.filter(|&o| {
-            c.vm.space.heap.get(o).ok().is_some_and(|obj| {
-                c.vm.space
+    let dlc_mgr = match engine_dlc {
+        Some(mgr) => Some(mgr),
+        None => match c.this {
+            Some(o) => {
+                let obj = c.vm.space.heap.get(o)?;
+                let is_live_dlc = c
+                    .vm
+                    .space
                     .classes
                     .by_path(WILLOW_DLC_MANAGER_CLASS)
                     .is_some_and(|w| c.vm.space.classes.is_child_of(obj.class, w))
-                    && !matches!(obj.origin, Origin::Default { .. })
-            })
-        })
-    });
+                    && !matches!(obj.origin, Origin::Default { .. });
+                is_live_dlc.then_some(o)
+            }
+            None => None,
+        },
+    };
     let Some(dlc_mgr) = dlc_mgr else {
         return make_id(c.vm, 0, 0);
     };
@@ -1128,7 +1134,10 @@ fn bind_provider_instance_impl(
         return Ok(false);
     };
     let inst_class = vm.space.heap.get(inst)?.class;
-    let p_cls = vm.space.heap.get(provider)?.class;
+    let (p_cls, p_state) = {
+        let obj = vm.space.heap.get(provider)?;
+        (obj.class, obj.state)
+    };
     if vm.space.prop(p_cls, "DataClass").is_some()
         && let Value::Class(Some(want_cls)) = read_field(&vm.space, provider, "DataClass", unit)?
         && !vm.space.classes.is_child_of(inst_class, want_cls)
@@ -1140,7 +1149,16 @@ fn bind_provider_instance_impl(
     vm.space
         .heap
         .check_write_in(&vm.space.classes, provider, PropAddr::scalar(ds_prop), &[], &val)?;
-    let bound_event = vm.find_loaded_method(p_cls, "ProviderInstanceBound", None).flatten();
+    let bound_event = match vm.find_loaded_method(p_cls, "ProviderInstanceBound", p_state) {
+        Some(ev) => ev,
+        None => {
+            return Err(NotYet::not_ported(
+                format!("{unit}: provider class code for ProviderInstanceBound is not loaded (a load is a write)"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+    };
     if let Some(ev) = bound_event {
         vm.check_call(ev, vec![val.clone()])?;
     }
@@ -1176,11 +1194,23 @@ fn unbind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         ref other => return Err(fill_error(UNIT, format!("DataSource holds {}, not an object", other.kind_name()))),
     };
     if let Some(prev_obj) = prev {
-        let p_cls = c.vm.space.heap.get(me)?.class;
+        let (p_cls, p_state) = {
+            let obj = c.vm.space.heap.get(me)?;
+            (obj.class, obj.state)
+        };
         c.vm.space
             .heap
             .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(ds_prop), &[], &Value::Object(None))?;
-        let unbound_event = c.vm.find_loaded_method(p_cls, "ProviderInstanceUnbound", None).flatten();
+        let unbound_event = match c.vm.find_loaded_method(p_cls, "ProviderInstanceUnbound", p_state) {
+            Some(ev) => ev,
+            None => {
+                return Err(NotYet::not_ported(
+                    format!("{UNIT}: provider class code for ProviderInstanceUnbound is not loaded (a load is a write)"),
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+        };
         if let Some(ev) = unbound_event {
             c.vm.check_call(ev, vec![Value::Object(Some(prev_obj))])?;
         }

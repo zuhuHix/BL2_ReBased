@@ -427,15 +427,18 @@ pub fn level_list_pairs(vm: &Vm, level: ObjRef) -> Result<LevelLists, VmError> {
         if r == 0 {
             return Ok(None);
         }
-        let found = vm.space.heap.handles().into_iter().find(|&o| {
-            vm.space.heap.get(o).ok().is_some_and(|obj| {
-                matches!(
-                    obj.origin,
-                    Origin::Export { package: p, index: i } | Origin::Resource { package: p, index: i }
-                        if p == package && i == r
-                )
-            })
-        });
+        let mut found = None;
+        for o in vm.space.heap.handles() {
+            let obj = vm.space.heap.get(o)?;
+            if matches!(
+                obj.origin,
+                Origin::Export { package: p, index: i } | Origin::Resource { package: p, index: i }
+                    if p == package && i == r
+            ) {
+                found = Some(o);
+                break;
+            }
+        }
         let Some(handle) = found else {
             return Err(not_ported(None, &format!("{label} export {r} is not placed in the heap")));
         };
