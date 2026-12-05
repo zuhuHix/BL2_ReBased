@@ -1578,12 +1578,13 @@ fn spawn_from_pool_off(
                     awesome,
                     source,
                     picked.drop && may_drop,
-                )? {
-                    Some(pair) => {
+                ) {
+                    Ok(Some(pair)) => {
                         out.push(pair);
                         Ok(true)
                     }
-                    None => Ok(false),
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e),
                 }
             } else {
                 Ok(false)
@@ -1640,6 +1641,7 @@ fn spawn_from_pool_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         } else {
             1.0
         };
+        c.check_out(4, &Value::array(spawned.clone()))?;
         let mut made: Vec<(ObjRef, LootItem)> = Vec::new();
         let ok = spawn_from_pool_off(
             c.vm,
@@ -1657,7 +1659,22 @@ fn spawn_from_pool_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         for (actor, _) in &made {
             spawned.push(Value::Object(Some(*actor)));
         }
-        c.set_out(4, Value::array(spawned))?;
+        if let Err(e) = c.set_out(4, Value::array(spawned)) {
+            let mut failures = Vec::new();
+            for (actor, _) in made {
+                if let Err(why) = destroy_spawned(c.vm, actor) {
+                    failures.push(why);
+                }
+            }
+            if failures.is_empty() {
+                return Err(e);
+            }
+            return Err(error(format!(
+                "{UNIT}: {} (cleanup also failed: {})",
+                error_text(&e),
+                failures.join("; ")
+            )));
+        }
         if let Some(state) = c.vm.service::<LootState>() {
             let mut guard = state
                 .try_borrow_mut()

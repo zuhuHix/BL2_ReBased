@@ -1092,6 +1092,8 @@ impl OffPoolFixture {
             add_array(&mut t, actor, "Attached", obj);
             add_array(&mut t, actor, "Components", obj);
             add_array(&mut t, actor, "AllComponents", obj);
+            add_array(&mut t, actor, "Touching", obj);
+            add_array(&mut t, actor, "GeneratedEvents", obj);
             let inv = t.class("WillowInventory", actor);
             t.prop("Name", inv, "SourceDefinitionName", 0, 0);
             t.prop("Bool", inv, "bDropOnDeath", 0, 0);
@@ -1274,6 +1276,7 @@ impl OffPoolFixture {
                 let me = c.this.unwrap();
                 let s = c.arg(0)?.clone();
                 crate::hit::access::set(c.vm, me, "GameStage", s)?;
+                crate::hit::access::set(c.vm, me, "Role", Value::Byte(3))?;
                 Ok(Value::None)
             }),
         );
@@ -1792,4 +1795,66 @@ fn off_observe_drop_emits_rows_for_zero_drop_and_nonzero_drop_kills_and_leaves_r
     crate::hit::access::set(&mut fx_ref.vm, p_ref, "GameStageForSpawnedInventory", Value::Int(6)).unwrap();
     crate::hit::access::set(&mut fx_ref.vm, p_ref, "bIsDead", Value::Bool(true)).unwrap();
     assert!(observe_off_drop(&mut fx_ref.vm, p_ref).unwrap().is_none());
+}
+
+#[test]
+fn off_spawn_from_pool_rolls_back_earlier_picks_when_later_pick_fails() {
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    // A WillowWeapon subclass absent from DefStore causes pick 2's `spawn_one_pool_off` to error after pick 1 spawns.
+    let broken_cls = fx
+        .vm
+        .space
+        .classes
+        .define("WillowGame.ToyBrokenWeapon", Some(fx.weapon_cls), vec![])
+        .unwrap();
+
+    let (bal_ok, _) = fx.make_balance("Bal_RollbackOk", fx.weapon_cls, false, 1, 50);
+    let (bal_fail, _) = fx.make_balance("Bal_RollbackFail", broken_cls, false, 1, 50);
+    // Explicitly seed `OFF_STREAM` with 0: draw 1 is 38/32767 (~0.0012 -> picks bal_ok in [0.0, 0.1]),
+    // draw 2 is 7719/32767 (~0.2356 -> picks bal_fail in [0.1, 1.0]).
+    *fx.vm.rng.crt(OFF_STREAM) = CrtRand::new(0);
+    let e_ok = fx.pool_entry(None, Some(bal_ok), fx.init_data(0.1, None, None, 1.0), true);
+    let e_fail = fx.pool_entry(None, Some(bal_fail), fx.init_data(0.9, None, None, 1.0), true);
+    let pool = fx.make_pool("Pool_Rollback", fx.init_data(2.0, None, None, 1.0), vec![e_ok, e_fail], true);
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_Rollback");
+
+    let live_weapons = |vm: &mut Vm| -> Vec<ObjRef> {
+        let all: Vec<ObjRef> = vm.space.heap.live(&vm.space.classes, fx.weapon_cls).collect();
+        all.into_iter()
+            .filter(|&o| !flag(vm, o, "bDeleteMe").unwrap_or(false))
+            .collect()
+    };
+    assert!(live_weapons(&mut fx.vm).is_empty());
+
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Def(_)),
+        "expected pick 2 spawn failure on unregistered subclass, got {err:?}"
+    );
+    assert_eq!(
+        fx.vm.rng.crt(OFF_STREAM).draws(),
+        2,
+        "pick 1 must have completed (spawning WillowWeapon) and pick 2 must have been drawn before failing"
+    );
+    assert!(
+        live_weapons(&mut fx.vm).is_empty(),
+        "pick 1's spawned WillowWeapon must be destroyed on rollback when pick 2 fails"
+    );
+    assert!(
+        observe_off_drop(&mut fx.vm, pawn).unwrap().is_none(),
+        "rolled-back call must not record an OffPoolCall"
+    );
 }
