@@ -1,6 +1,7 @@
-//! NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md sections 3.3, 3.4, 3.5 and 3.7 on invented classes (AGENTS.md rule 9:
-//! invented objects and values, the class and field names the packages'). Every refusal before a write leaves #518's
-//! counters, `class_code_loads` and the name table unchanged.
+//! NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md sections 3.3, 3.4, 3.5 and 3.7 and
+//! NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md section 3 on invented classes (AGENTS.md rule 9: invented objects and values,
+//! the class and field names the packages'). Every refusal before a write leaves #518's counters, `class_code_loads`
+//! and the name table unchanged. AI-assisted (Claude Code / Antigravity).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,8 +27,10 @@ struct Fx {
     noise: FuncId,
     vehicle: FuncId,
     set_owner: FuncId,
-    /// What the toy owner's `GainedChild` does: flip this component's `bOwnerNoSee` on, or move the owner on.
+    /// What the toy owner's `GainedChild` does: flip a component's `bOwnerNoSee`, append a component to
+    /// `AllComponents`, or move the owner on.
     flip: Rc<Cell<Option<ObjRef>>>,
+    append: Rc<Cell<Option<ObjRef>>>,
     reown: Rc<Cell<Option<ObjRef>>>,
 }
 
@@ -47,6 +50,8 @@ fn fx_in(mode: ParityMode) -> Fx {
     let objects = PropKind::Array(Box::new(o.clone()));
     let props = vec![
         decl(&mut vm, "Owner", o.clone()),
+        decl(&mut vm, "bStatic", PropKind::Bool),
+        decl(&mut vm, "bTickIsDisabled", PropKind::Bool),
         decl(&mut vm, "bDeleteMe", PropKind::Bool),
         decl(&mut vm, "Components", objects.clone()),
         decl(&mut vm, "AllComponents", objects),
@@ -59,17 +64,23 @@ fn fx_in(mode: ParityMode) -> Fx {
     let controller = vm.space.classes.define("Engine.Controller", Some(actor), props).unwrap();
     let props = vec![decl(&mut vm, "DrivenVehicle", o.clone())];
     let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), props).unwrap();
+    let scout = vm.space.classes.define("Engine.Scout", Some(pawn), vec![]).unwrap();
     let willow = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn), vec![]).unwrap();
+    let ai_pawn = vm.space.classes.define("WillowGame.WillowAIPawn", Some(willow), vec![]).unwrap();
+    let turret_actor = vm.space.classes.define("WillowGame.DeployableTurretActor", Some(willow), vec![]).unwrap();
     vm.space.classes.define("Test.ToyScriptPawn", Some(willow), vec![]).unwrap();
     let vehicle = vm.space.classes.define("Engine.Vehicle", Some(pawn), vec![]).unwrap();
-    for c in [pawn, willow, vehicle] {
+    let svehicle = vm.space.classes.define("Engine.SVehicle", Some(vehicle), vec![]).unwrap();
+    let wvb = vm.space.classes.define("WillowGame.WillowVehicleBase", Some(svehicle), vec![]).unwrap();
+    let wv = vm.space.classes.define("WillowGame.WillowVehicle", Some(wvb), vec![]).unwrap();
+    let wv_wheeled = vm.space.classes.define("WillowGame.WillowVehicle_WheeledVehicle", Some(wv), vec![]).unwrap();
+    // Script-only vehicle subclass (matches WillowVehicle_Turret in cooked WillowGame.upk).
+    vm.space.classes.define("WillowGame.WillowVehicle_Turret", Some(wv), vec![]).unwrap();
+    for c in [pawn, scout, willow, ai_pawn, turret_actor, vehicle, svehicle, wvb, wv, wv_wheeled] {
         vm.space.classes.mark_native(c).unwrap();
     }
-    let dummy = vec![decl(&mut vm, "Dummy", PropKind::Int)];
-    let scene = vm.space.classes.define_struct("Engine.ActorComponent.ToyScene", None, dummy).unwrap();
     let props = vec![
         decl(&mut vm, "Owner", PropKind::Object { class: actor }),
-        decl(&mut vm, "Scene", PropKind::Struct(scene)),
         decl(&mut vm, "bNeedsReattach", PropKind::Bool),
     ];
     let base = vm.space.classes.define("Engine.ActorComponent", Some(object), props).unwrap();
@@ -97,10 +108,14 @@ fn fx_in(mode: ParityMode) -> Fx {
     let p = vec![param(&mut vm, "Other", PropKind::Object { class: actor })];
     let gained = declare(&mut vm, "Test.ToyOwner.GainedChild", GAINED_CHILD, owner_class, p, None);
     vm.declare_method(owner_class, "GainedChild", None, gained).unwrap();
-    let (flip, reown) = (Rc::new(Cell::new(None::<ObjRef>)), Rc::new(Cell::new(None::<ObjRef>)));
+    let (flip, append, reown) = (
+        Rc::new(Cell::new(None::<ObjRef>)),
+        Rc::new(Cell::new(None::<ObjRef>)),
+        Rc::new(Cell::new(None::<ObjRef>)),
+    );
     if mode == ParityMode::Off {
         register(&mut vm).unwrap();
-        let (f, r) = (flip.clone(), reown.clone());
+        let (f, a, r) = (flip.clone(), append.clone(), reown.clone());
         vm.register_native(
             GAINED_CHILD,
             Rc::new(move |c: &mut NativeCall<'_>| {
@@ -108,6 +123,12 @@ fn fx_in(mode: ParityMode) -> Fx {
                 if let Some(component) = f.get() {
                     let p = c.vm.space.prop(c.vm.space.heap.get(component)?.class, "bOwnerNoSee").unwrap();
                     c.vm.space.write(component, PropAddr::scalar(p), Value::Bool(true))?;
+                }
+                if let Some(added) = a.get() {
+                    let p = c.vm.space.prop(c.vm.space.heap.get(child)?.class, "AllComponents").unwrap();
+                    let mut items = c.vm.space.read(child, PropAddr::scalar(p))?.elements().unwrap().to_vec();
+                    items.push(Value::Object(Some(added)));
+                    c.vm.space.write(child, PropAddr::scalar(p), Value::array(items))?;
                 }
                 if let Some(other) = r.get() {
                     let p = c.vm.space.prop(c.vm.space.heap.get(child)?.class, "Owner").unwrap();
@@ -118,7 +139,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         )
         .unwrap();
     }
-    Fx { vm, list, noise, vehicle: vehicle_fn, set_owner, flip, reown }
+    Fx { vm, list, noise, vehicle: vehicle_fn, set_owner, flip, append, reown }
 }
 
 fn fx() -> Fx {
@@ -174,22 +195,23 @@ impl Fx {
         self.vm.call(self.set_owner, Some(actor), vec![Value::Object(owner)]).map(|_| ())
     }
 
-    /// A primitive component with its two owner-visibility flags.
-    fn primitive(&mut self, only_owner: bool, owner_no: bool) -> ObjRef {
+    /// A primitive component owned by `comp_owner` (or ownerless when `None`) with its two owner-visibility flags.
+    fn primitive(&mut self, comp_owner: Option<ObjRef>, only_owner: bool, owner_no: bool) -> ObjRef {
         let c = self.make("Engine.SkeletalMeshComponent");
+        self.set(c, "Owner", Value::Object(comp_owner));
         self.set(c, "bOnlyOwnerSee", Value::Bool(only_owner));
         self.set(c, "bOwnerNoSee", Value::Bool(owner_no));
         c
     }
 }
 
-fn not_read(e: VmError) -> (String, bool) {
+fn not_ported(e: VmError) -> (String, bool) {
     match e {
         VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
             (n.what.to_string(), ow_core::notyet::is_partial_writes(&n.what))
         }
-        other => panic!("expected NotYet, got {other:?}"),
+        other => panic!("expected NotYet(NotPorted), got {other:?}"),
     }
 }
 
@@ -203,7 +225,11 @@ fn not_read(e: VmError) -> (String, bool) {
 fn component_list_filters_components_by_class_in_order() {
     let mut x = fx();
     let actor = x.make("Engine.Actor");
-    let (a, light, b) = (x.primitive(false, false), x.make("Engine.ToyLightComponent"), x.primitive(false, false));
+    let (a, light, b) = (
+        x.primitive(Some(actor), false, false),
+        x.make("Engine.ToyLightComponent"),
+        x.primitive(Some(actor), false, false),
+    );
     x.list_of(actor, "Components", &[Some(a), None, Some(light), Some(b)]);
     assert!(x.component_list(actor, None).items.is_empty());
     let items = x.component_list(actor, Some("Engine.PrimitiveComponent")).items;
@@ -212,20 +238,19 @@ fn component_list_filters_components_by_class_in_order() {
     assert_eq!(items, vec![Value::Object(Some(a)), Value::Object(Some(light)), Value::Object(Some(b))]);
 }
 
-/// The hub's correction on #785: the guard passes while `Components` is unchanged; a body that changed it is the
-/// prefixed `NotRead`.
+/// AT1: the guard passes while `Components` is unchanged; a body that changed it stops with prefixed `NotPorted`.
 #[test]
-fn component_list_s_guard_refuses_a_changed_array() {
+fn component_list_s_guard_refuses_a_changed_array_with_not_ported() {
     let mut x = fx();
     let actor = x.make("Engine.Actor");
-    let a = x.primitive(false, false);
+    let a = x.primitive(Some(actor), false, false);
     x.list_of(actor, "Components", &[Some(a)]);
     let r = x.component_list(actor, Some("Engine.PrimitiveComponent"));
     let guard = r.guard.clone().expect("a guard");
     guard(&x.vm).unwrap();
-    let b = x.primitive(false, false);
+    let b = x.primitive(Some(actor), false, false);
     x.list_of(actor, "Components", &[Some(a), Some(b)]);
-    let (what, marked) = not_read(guard(&x.vm).unwrap_err());
+    let (what, marked) = not_ported(guard(&x.vm).unwrap_err());
     assert!(marked, "the body wrote");
     assert!(what.ends_with(COMPONENTS_CHANGED), "{what}");
 }
@@ -242,33 +267,74 @@ fn make_noise_is_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// IsUsingVehicle
+// IsUsingVehicle (AT2–AT4)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// 3.5: no pawn: false; an on-foot pawn (a script subclass too): false, unless the flag is set with a driven vehicle;
-/// another first native class names it; an unloaded pawn is its `NotRead`.
+/// AT2–AT4: exhaustive 21-subclass `Engine.Vehicle` rule across `Pawn` and `DrivenVehicle`; unloaded `Pawn` is
+/// `NotPorted`.
 #[test]
-fn is_using_vehicle_s_cases() {
+fn is_using_vehicle_exhaustive_vehicle_rule_and_not_ported_residency() {
     let mut x = fx();
     let pc = x.make("Engine.Controller");
     assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(false), "no pawn");
+
+    // Non-Vehicle Pawn subclasses (including WillowAIPawn, Scout, DeployableTurretActor, script subclass) -> false.
+    for cls in [
+        "Engine.Pawn",
+        "Engine.Scout",
+        "WillowGame.WillowPawn",
+        "WillowGame.WillowAIPawn",
+        "WillowGame.DeployableTurretActor",
+        "Test.ToyScriptPawn",
+    ] {
+        let p = x.make(cls);
+        x.set(pc, "Pawn", Value::Object(Some(p)));
+        assert_eq!(x.vehicle(pc, false).unwrap(), Value::Bool(false), "{cls} (check=false)");
+        assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(false), "{cls} (check=true, no DrivenVehicle)");
+    }
+
+    // DrivenVehicle check (AT4): Engine.Vehicle subclass -> true when bCheckDrivenVehicle=true, false when false;
+    // non-Vehicle object in DrivenVehicle -> false even when bCheckDrivenVehicle=true; no slot load on DrivenVehicle.
     let pawn = x.make("Test.ToyScriptPawn");
     x.set(pc, "Pawn", Value::Object(Some(pawn)));
-    assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(false));
-    let car = x.make("Engine.Vehicle");
-    x.set(pawn, "DrivenVehicle", Value::Object(Some(car)));
-    assert_eq!(x.vehicle(pc, false).unwrap(), Value::Bool(false), "the flag clear");
-    assert_eq!(not_read(x.vehicle(pc, true).unwrap_err()).0, VEHICLE_ANSWER);
-    x.set(pc, "Pawn", Value::Object(Some(car)));
-    assert_eq!(not_read(x.vehicle(pc, false).unwrap_err()).0, format!("{PAWN_ANSWER} Engine.Vehicle"));
+    let runner = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    x.set(pawn, "DrivenVehicle", Value::Object(Some(runner)));
+    assert_eq!(x.vehicle(pc, false).unwrap(), Value::Bool(false), "flag clear ignores DrivenVehicle");
+    assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(true), "flag set with Vehicle DrivenVehicle -> true");
+
+    let non_veh = x.make("WillowGame.WillowAIPawn");
+    x.set(pawn, "DrivenVehicle", Value::Object(Some(non_veh)));
+    assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(false), "non-Vehicle DrivenVehicle -> false");
+
+    // DrivenVehicle as an unloaded stand-in still resolves via heap class chain without loading.
+    let veh_cls = x.vm.space.classes.by_path("WillowGame.WillowVehicle_Turret").unwrap();
+    let lazy_veh = x.vm.space.alloc_stand_in(veh_cls, "LazyVeh", Origin::Default { class: veh_cls }).unwrap();
+    x.set(pawn, "DrivenVehicle", Value::Object(Some(lazy_veh)));
+    assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(true), "DrivenVehicle judged by class chain");
+
+    // Pawn itself is an Engine.Vehicle subclass (including script-only WillowVehicle_Turret) -> true (AT3).
+    for cls in [
+        "Engine.Vehicle",
+        "Engine.SVehicle",
+        "WillowGame.WillowVehicle",
+        "WillowGame.WillowVehicle_WheeledVehicle",
+        "WillowGame.WillowVehicle_Turret",
+    ] {
+        let car = x.make(cls);
+        x.set(pc, "Pawn", Value::Object(Some(car)));
+        assert_eq!(x.vehicle(pc, false).unwrap(), Value::Bool(true), "{cls} (check=false)");
+        assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(true), "{cls} (check=true)");
+    }
+
+    // Unloaded / slotless Pawn -> NotPorted(NOT_LOADED) (AT2).
     let class = x.vm.space.classes.by_path("WillowGame.WillowPawn").unwrap();
     let lazy = x.vm.space.alloc_stand_in(class, "LazyPawn", Origin::Default { class }).unwrap();
     x.set(pc, "Pawn", Value::Object(Some(lazy)));
-    assert_eq!(not_read(x.vehicle(pc, false).unwrap_err()).0, NOT_LOADED);
+    assert_eq!(not_ported(x.vehicle(pc, false).unwrap_err()).0, NOT_LOADED);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// SetOwner
+// SetOwner (AT5–AT6)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// 3.7: the owner set, `bNetDirty` set, and the owner-visibility refresh: a primitive with `bOwnerNoSee` or
@@ -277,7 +343,11 @@ fn is_using_vehicle_s_cases() {
 fn set_owner_refreshes_owner_visibility_and_marks_the_actor_dirty() {
     let mut x = fx();
     let actor = x.make("Engine.Actor");
-    let (plain, no_see, only) = (x.primitive(false, false), x.primitive(false, true), x.primitive(true, false));
+    let (plain, no_see, only) = (
+        x.primitive(Some(actor), false, false),
+        x.primitive(Some(actor), false, true),
+        x.primitive(Some(actor), true, false),
+    );
     let light = x.make("Engine.ToyLightComponent");
     x.list_of(actor, "AllComponents", &[Some(plain), Some(no_see), None, Some(only), Some(light)]);
     let owner = x.make("Engine.Actor");
@@ -288,7 +358,7 @@ fn set_owner_refreshes_owner_visibility_and_marks_the_actor_dirty() {
     assert_eq!(marked, [false, true, true, false].map(Value::Bool));
     // The actor's own bOnlyOwnerSee: every primitive.
     let actor = x.make("Engine.Actor");
-    let plain = x.primitive(false, false);
+    let plain = x.primitive(Some(actor), false, false);
     x.list_of(actor, "AllComponents", &[Some(plain)]);
     x.set(actor, "bOnlyOwnerSee", Value::Bool(true));
     x.set_owner(actor, Some(owner)).unwrap();
@@ -314,7 +384,7 @@ fn a_set_owner_that_changes_nothing_writes_nothing() {
 fn an_owner_event_that_reowns_stops_the_native() {
     let mut x = fx();
     let actor = x.make("Engine.Actor");
-    let no_see = x.primitive(false, true);
+    let no_see = x.primitive(Some(actor), false, true);
     x.list_of(actor, "AllComponents", &[Some(no_see)]);
     let (owner, other) = (x.make("Test.ToyOwner"), x.make("Engine.Actor"));
     x.reown.set(Some(other));
@@ -324,33 +394,77 @@ fn an_owner_event_that_reowns_stops_the_native() {
     assert_eq!(x.get(no_see, "bNeedsReattach"), Value::Bool(false));
 }
 
-/// The hub's correction on #785: a `GainedChild` that changes which components the refresh reattaches is the
-/// prefixed `NotRead` (the owner was written); a reattach refusal planned up front writes nothing.
+/// AT5: `LostChild`/`GainedChild` mutating visibility flags or appending to `AllComponents` is applied live after
+/// the event (no `REFRESH_CHANGED` refusal).
 #[test]
-fn a_refresh_the_owner_events_changed_is_refused() {
+fn set_owner_applies_live_post_event_visibility_and_all_components_changes() {
     let mut x = fx();
     let actor = x.make("Engine.Actor");
-    let plain = x.primitive(false, false);
+    let plain = x.primitive(Some(actor), false, false);
+    let added = x.primitive(Some(actor), true, false);
     x.list_of(actor, "AllComponents", &[Some(plain)]);
     let owner = x.make("Test.ToyOwner");
     x.flip.set(Some(plain));
-    let (what, marked) = not_read(x.set_owner(actor, Some(owner)).unwrap_err());
-    assert!(what.ends_with(REFRESH_CHANGED), "{what}");
-    assert!(marked, "the owner was written");
-    assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(false));
-    // Up front: a component in a scene with no owner is the reattach's refusal, before any write.
+    x.append.set(Some(added));
+    x.set_owner(actor, Some(owner)).unwrap();
+    assert_eq!(x.get(actor, "Owner"), Value::Object(Some(owner)));
+    assert_eq!(x.get(plain, "bNeedsReattach"), Value::Bool(true), "flipped during GainedChild");
+    assert_eq!(x.get(added, "bNeedsReattach"), Value::Bool(true), "appended during GainedChild");
+    assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(true));
+}
+
+/// AT6: inline `BeginDeferredReattach` unported boundaries stop with `NotPorted` before any write:
+/// ownerless component (`DEFERRED_REATTACH_QUEUE`, never reading `Scene`), live `bStatic` or `bTickIsDisabled`
+/// component owner (`REATTACH_OWNER`, bypassed when `bDeleteMe` is set), and unloaded component owner
+/// (`REATTACH_OWNER_NOT_LOADED`).
+#[test]
+fn set_owner_reattach_unported_boundaries_are_not_ported_and_write_free() {
+    // 1. Ownerless component -> NotPorted(DEFERRED_REATTACH_QUEUE) with zero writes (no Scene property needed).
     let mut x = fx();
     let actor = x.make("Engine.Actor");
-    let c = x.primitive(false, true);
-    let scene = x.vm.space.classes.struct_by_path("Engine.ActorComponent.ToyScene").unwrap();
-    x.set(c, "Scene", Value::structure(scene, vec![Value::Int(1)]));
-    x.list_of(actor, "AllComponents", &[Some(c)]);
-    let owner = x.make("Engine.Actor");
+    let ownerless = x.primitive(None, false, true);
+    x.list_of(actor, "AllComponents", &[Some(ownerless)]);
+    let new_owner = x.make("Engine.Actor");
     let before = x.marks();
-    let (_, marked) = not_read(x.set_owner(actor, Some(owner)).unwrap_err());
+    let (what, marked) = not_ported(x.set_owner(actor, Some(new_owner)).unwrap_err());
     assert!(!marked);
-    assert_eq!(x.marks(), before, "nothing written");
-    assert_eq!(x.get(actor, "Owner"), Value::Object(None));
+    assert_eq!(what, DEFERRED_REATTACH_QUEUE);
+    assert_eq!(x.marks(), before);
+
+    // 2. Static or tick-disabled live component owner -> NotPorted(REATTACH_OWNER); bDeleteMe bypasses.
+    for flag in ["bStatic", "bTickIsDisabled"] {
+        let mut x = fx();
+        let actor = x.make("Engine.Actor");
+        let comp_owner = x.make("Engine.Actor");
+        x.set(comp_owner, flag, Value::Bool(true));
+        let c = x.primitive(Some(comp_owner), false, true);
+        x.list_of(actor, "AllComponents", &[Some(c)]);
+        let new_owner = x.make("Engine.Actor");
+        let before = x.marks();
+        let (what, marked) = not_ported(x.set_owner(actor, Some(new_owner)).unwrap_err());
+        assert!(!marked, "{flag}");
+        assert_eq!(what, REATTACH_OWNER, "{flag}");
+        assert_eq!(x.marks(), before, "{flag}");
+        // With bDeleteMe set, UpdateComponentsInternal is not invoked so SetOwner succeeds.
+        x.set(comp_owner, "bDeleteMe", Value::Bool(true));
+        x.set_owner(actor, Some(new_owner)).unwrap();
+        assert_eq!(x.get(c, "bNeedsReattach"), Value::Bool(true), "{flag} + bDeleteMe");
+        assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(true));
+    }
+
+    // 3. Unloaded / slotless component owner -> NotPorted(REATTACH_OWNER_NOT_LOADED).
+    let mut x = fx();
+    let actor = x.make("Engine.Actor");
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let lazy_owner = x.vm.space.alloc_stand_in(actor_cls, "LazyOwner", Origin::Default { class: actor_cls }).unwrap();
+    let c = x.primitive(Some(lazy_owner), false, true);
+    x.list_of(actor, "AllComponents", &[Some(c)]);
+    let new_owner = x.make("Engine.Actor");
+    let before = x.marks();
+    let (what, marked) = not_ported(x.set_owner(actor, Some(new_owner)).unwrap_err());
+    assert!(!marked);
+    assert_eq!(what, REATTACH_OWNER_NOT_LOADED);
+    assert_eq!(x.marks(), before);
 }
 
 /// Reference binds none of the four keys.
