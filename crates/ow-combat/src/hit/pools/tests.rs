@@ -835,4 +835,50 @@ mod shield_hook_tests {
         assert_eq!(vm.space.read(pool, ow_object::ids::PropAddr::scalar(p_cur)).unwrap(), &Value::Float(50.0));
         assert_eq!(vm.space.read(shield, ow_object::ids::PropAddr::scalar(p_primed)).unwrap(), &Value::Bool(false));
     }
+
+    #[test]
+    fn fixed_array_properties_rejected_in_shield_stagger_and_perch() {
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_vm::api::Vm;
+        let mut vm = Vm::new(
+            ow_object::heap::ObjectSpace::new(),
+            ow_defs::DefStore::new_empty(),
+            Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: obj_c };
+        let b = PropKind::Byte { enum_: None };
+        let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+        let stagger_fields = vec![decl(&mut vm, "bIsStaggered", PropKind::Bool)];
+        let stagger_sid = vm
+            .space
+            .classes
+            .define_struct("WillowGame.WillowAIPawn.StaggerStateData", None, stagger_fields)
+            .unwrap();
+        let wp_c = vm.space.classes.define("WillowGame.WillowPawn", Some(obj_c), vec![]).unwrap();
+        let ai_props = vec![
+            decl(&mut vm, "StaggerState", PropKind::Struct(stagger_sid)).with_array_dim(2),
+            decl(&mut vm, "Role", b.clone()),
+            decl(&mut vm, "PerchProjectile", o.clone()),
+            decl(&mut vm, "bPerchAttached", PropKind::Bool).with_array_dim(2),
+        ];
+        let ai_c = vm.space.classes.define("WillowGame.WillowAIPawn", Some(wp_c), ai_props).unwrap();
+        let pawn = vm.instantiate(ai_c, "BadArrAI").unwrap();
+        let err_stagger = is_staggered(&vm, pawn).unwrap_err();
+        assert!(matches!(err_stagger, VmError::Script { .. }), "expected Script on array_dim=2 StaggerState: {err_stagger:?}");
+        let err_perch = drop_combat_perch(&vm, pawn).unwrap_err();
+        assert!(matches!(err_perch, VmError::Script { .. }), "expected Script on array_dim=2 bPerchAttached: {err_perch:?}");
+
+        let pool_props = vec![
+            decl(&mut vm, "CurrentValue", PropKind::Float).with_array_dim(2),
+            decl(&mut vm, "MinValue", PropKind::Float),
+            decl(&mut vm, "MaxValue", PropKind::Float),
+            decl(&mut vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool),
+        ];
+        let pool_c = vm.space.classes.define("WillowGame.ShieldResourcePool", Some(obj_c), pool_props).unwrap();
+        let pool = vm.instantiate(pool_c, "BadArrPool").unwrap();
+        let err_shield = shield_hook_preflight(&vm, pool, None).unwrap_err();
+        assert!(matches!(err_shield, VmError::Script { .. }), "expected Script on array_dim=2 CurrentValue: {err_shield:?}");
+    }
 }

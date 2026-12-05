@@ -59,6 +59,10 @@ fn apply_shield_plan(vm: &mut Vm, plan: Option<(ObjRef, bool)>) -> Result<(), Vm
     match plan {
         Some((shield, primed)) => {
             let p = vm.space.prop(vm.space.heap.get(shield)?.class, "bPrimed").ok_or_else(|| shield_bad("no bPrimed"))?;
+            let d = vm.space.classes.decl(p).ok_or_else(|| shield_bad("bPrimed undeclared"))?;
+            if d.array_dim != 1 || !matches!(d.kind, PropKind::Bool) {
+                return Err(shield_bad("bPrimed is not declared as a scalar bool"));
+            }
             vm.space.write(shield, ow_object::ids::PropAddr::scalar(p), Value::Bool(primed))?;
             super::call_method(vm, shield, SHIELD_EVENT, Vec::new())
                 .map(|_| ())
@@ -118,7 +122,11 @@ fn shield_bad(message: impl Into<String>) -> VmError {
 fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(shield_bad(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let kind = decl.kind.clone();
     Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
 
@@ -235,6 +243,14 @@ fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Resul
             .space
             .prop(shield_entry.class, "bPrimed")
             .ok_or_else(|| shield_bad("no bPrimed"))?;
+        let d_primed = vm
+            .space
+            .classes
+            .decl(p_primed)
+            .ok_or_else(|| shield_bad("bPrimed undeclared"))?;
+        if d_primed.array_dim != 1 || !matches!(d_primed.kind, PropKind::Bool) {
+            return Err(shield_bad("bPrimed is not declared as a scalar bool"));
+        }
         vm.space
             .heap
             .check_write_in(
@@ -914,10 +930,16 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool
         }
         let bad = |why: &str| super::access::error(format!("WillowAIPawn.IsStaggered: {path}.StaggerState {why}"));
         let p = space.prop(class, "StaggerState").ok_or_else(|| bad("is not declared"))?;
-        let Some(PropKind::Struct(sid)) = space.classes.decl(p).map(|d| &d.kind) else {
+        let Some(decl) = space.classes.decl(p) else {
             return Err(bad("is not a struct"));
         };
-        let typed = space.classes.struct_layout(*sid).is_some_and(|l| l.path().as_str().eq_ignore_ascii_case(STAGGER_STATE_DATA));
+        if decl.array_dim != 1 {
+            return Err(bad("is not a scalar struct"));
+        }
+        let PropKind::Struct(sid) = decl.kind else {
+            return Err(bad("is not a struct"));
+        };
+        let typed = space.classes.struct_layout(sid).is_some_and(|l| l.path().as_str().eq_ignore_ascii_case(STAGGER_STATE_DATA));
         if !typed {
             return Err(bad(&format!("is not a {STAGGER_STATE_DATA}")));
         }
@@ -978,8 +1000,9 @@ pub fn drop_combat_perch_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result
     let decl = |name: &str, want: &str, ok: fn(&PropKind) -> bool| -> Result<_, VmError> {
         let bad = |why: String| super::access::error(format!("{WHAT}: {path}.{name} {why}"));
         let p = space.prop(class, name).ok_or_else(|| bad("is not declared".to_string()))?;
-        match space.classes.decl(p).map(|d| &d.kind) {
-            Some(k) if ok(k) => Ok(p),
+        match space.classes.decl(p) {
+            Some(d) if d.array_dim == 1 && ok(&d.kind) => Ok(p),
+            Some(d) if d.array_dim != 1 => Err(bad(format!("has array_dim {}, expected scalar (1)", d.array_dim))),
             _ => Err(bad(format!("is not {want}"))),
         }
     };
