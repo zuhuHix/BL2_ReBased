@@ -40,8 +40,8 @@ Record the clean-room analysis and `ParityMode::Off` implementer contracts in
    `WillowGame.IDamageSurface.GetDamageSurfaceTypeFromHit` (else 0); `GetImpactResponseIndex` matches the first
    `ImpactResponses` entry by `DamageSurfaceType`; `ProcessInstantHitBullet` skips `TakeDamage` when
    `bDisableRegularBulletDamage` is true, then always calls `RunBehaviorsForImpact`, which packs `"ImpactData"` into
-   cooked `Engine.BehaviorBase.BehaviorParameters.Parameters` (`BehaviorParameterUnion.{ParameterName,
-   ImpactInfoData}`), brackets `WillowGame.Behavior_Explode` entries with `FiringModeDef.ExplosionOverrideDefinition`
+   cooked `Engine.BehaviorBase.BehaviorParameters.Parameters` (`BehaviorParameterUnion` fields `ParameterName` and
+   `ImpactInfoData`), brackets `WillowGame.Behavior_Explode` entries with `FiringModeDef.ExplosionOverrideDefinition`
    (kept write-free `NotRead` in Off when non-None since cooked `Behavior_Explode` declares no override UProperty), and
    runs `OnAnyImpact` then `ImpactResponses[idx].Behaviors` via `BehaviorBase.RunBehaviors` (gameplay-capable, not
    presentation-only).
@@ -62,6 +62,6 @@ Record the clean-room analysis and `ParityMode::Off` implementer contracts in
 - **Pre-review hygiene (#845):** rebased onto `origin/main` (`ef0b55b3e3`), settled the approved Hub ruling directly in
   `NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md`, `NATIVE_INDEX.md`, `NATIVE_DIALOG.md`, and `GATES.md`, removed low-level
   implementation and draft wording across all touched notes, aligned cooked UPK names (`WillowGame.IDamageSurface`,
-  `Engine.BehaviorBase.BehaviorParameters.Parameters` / `BehaviorParameterUnion.{ParameterName, ImpactInfoData}`,
-  `WillowGame.Behavior_Explode` non-UProperty override note, `WillowWeapon.ShotCost`), and tightened static-read
-  phrasing so every rule remains explicitly `UNVERIFIED` in game.
+  `Engine.BehaviorBase.BehaviorParameters.Parameters` (`BehaviorParameterUnion` fields `ParameterName` and
+  `ImpactInfoData`), `WillowGame.Behavior_Explode` non-UProperty override note, `WillowWeapon.ShotCost`), and tightened
+  static-read phrasing so every rule remains explicitly `UNVERIFIED` in game.
