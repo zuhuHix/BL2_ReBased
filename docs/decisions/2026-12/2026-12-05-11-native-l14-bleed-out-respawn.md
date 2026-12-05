@@ -22,20 +22,25 @@ dependency, and no bounds check changed.
   `WillowGame.upk`, `tools/ghidra/class_layout.py` reflected property layouts, and read-only Ghidra 12.1.4 readings
   under `tools/ue_lock.ps1`. Raw output stays under ignored `local/analysis/l14_respawn/`.
 - **Findings (all UNVERIFIED in the running game):**
-  - **Pure bookkeeping (no stand-in required):** `Skill.GetSkillState` returns `SkillState`;
+  - **Pure bookkeeping (no stand-in required for 9 of 10; `NotifySetCinematicMode` needs `HeadlessPresentation` only on
+    changing vehicles with non-empty `Components`):** `Skill.GetSkillState` returns `SkillState`;
     `Skill.IsSkillForInstigator` compares `SkillInstigator` by reference; `Object.NotEqual_InterfaceInterface` compares
-    object and null-normalized interface pointers; `WillowPlayerController.GetInjuredDefinition` resolves
-    `PlayerClass.CharacterInjuredDefinition` (or `CharacterInjuredDefinitionOverride` / lazy `InjuredDefOverridePath`
-    load when `UseInjuredDefinitionOverride > 0`, `UNVERIFIED (fitted)`); `WillowHUD.GetHUDMovie` returns `HUDMovie`;
-    `WillowHUD.StartFade` is pure reflected state bookkeeping (`ScreenFadeStartOpacity`, `ScreenFadeOpacity`,
-    `ScreenFadeDuration`, `ScreenFadeStartTime`, `ScreenFadeColor`); `Pawn.SetAnchor` is completed with exact reflected
-    fields (`Anchor`, `LastAnchor`, `LastValidAnchorTime`, `Controller` / `DrivenVehicle.Controller`, `bIsHumanPlayer`,
-    `NavigationPoint.AnchoredPawn` / `LastAnchoredPawnTime`); `WillowGlobals.GetVehicleLifetimeManager` lazily spawns
-    and initializes `VehicleLifetimeManager` (`Initialized`, `bNetDirty`) when `NetMode != NM_Client`;
-    `VehicleLifetimeManager.NotifySetCinematicMode` updates `bHidden` via `SetHidden` for entries in `AllVehicles`
-    (no-op when empty); `WorldInfo.GetStreamingPersistentMapName` resolves `CommittedPersistentLevel`, else the first
-    `Engine.LevelStreamingPersistent` entry's `LoadedLevel`, else the world's `PersistentLevel`, returning its
-    outermost package name.
+    object and null-normalized interface pointers (in `Off`, `None`-vs-`None`, `None`-vs-object, and distinct-object
+    comparisons are representable on `Value::Interface(Option<ObjRef>)`, while same-object non-`None` pairs refuse
+    write-free with `NotPorted` until `Value::Interface` carries interface identity);
+    `WillowPlayerController.GetInjuredDefinition` resolves `PlayerClass.CharacterInjuredDefinition` (or
+    `CharacterInjuredDefinitionOverride` / lazy `InjuredDefOverridePath` load when `UseInjuredDefinitionOverride > 0`,
+    `UNVERIFIED (fitted)`); `WillowHUD.GetHUDMovie` returns `HUDMovie`; `WillowHUD.StartFade` is pure reflected state
+    bookkeeping (`ScreenFadeStartOpacity`, `ScreenFadeOpacity`, `ScreenFadeDuration`, `ScreenFadeStartTime`,
+    `ScreenFadeColor`); `Pawn.SetAnchor` is completed with exact reflected fields (`Anchor`, `LastAnchor`,
+    `LastValidAnchorTime`, `Controller` / `DrivenVehicle.Controller`, `bIsHumanPlayer`, `NavigationPoint.AnchoredPawn`
+    / `LastAnchoredPawnTime`); `WillowGlobals.GetVehicleLifetimeManager` lazily spawns and initializes
+    `VehicleLifetimeManager` (`Initialized`, `bNetDirty`) when `NetMode != NM_Client`;
+    `VehicleLifetimeManager.NotifySetCinematicMode` updates `bHidden` and `bNetDirty` via `SetHidden` for entries in
+    `AllVehicles` (no-op when empty; requires `HeadlessPresentation` only when a changing vehicle has non-empty
+    `Components`, matching `NATIVE_L14_BLEED_OUT_RESPAWN.md` section 2.9); `WorldInfo.GetStreamingPersistentMapName`
+    resolves `CommittedPersistentLevel`, else the first `Engine.LevelStreamingPersistent` entry's `LoadedLevel`, else
+    the world's `PersistentLevel`, returning its outermost package name.
   - **Physics, skeleton, and trace:** `WillowPlayerPawn`'s `Actor.Trace` source virtual is the same shared return-null
     stub as `WillowAIPawn` (with no native subclasses), so `WillowPlayerPawn` traces as itself (`T3` analysis closed;
     runtime refusal remains on `origin/main` awaiting implementation); `SkeletalMeshComponent.GetBoneLocation` returns
@@ -73,8 +78,12 @@ dependency, and no bounds check changed.
     keeps its unconditional `false` return when `Processes` has no matching entry for `Target` even with
     `HeadlessPresentation` off), preserving all reflected property writes and returning `NotPorted` before any write on
     active presentation branches when off.
-  - **L14-R3 (approved, Option A):** narrow `HeadlessNoGeometryTeleport` (`2026-12-04-05`) for `Actor.SetLocation`
-    strictly to the collision refusals when no collision geometry is held (`Base == None`, `Attached` empty), preserving
-    non-colliding moves, the static/immovable actor guard, and `Base`/`Attached` refusals, preflighting both
-    `bJustTeleported` and `Location` before logging a `harness input:` line or mutating either field, and keeping
-    collision refusals whenever collision geometry is held or the setting is off.
+  - **L14-R3 (approved, Option A, aligned with `2026-12-04-09` / `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section
+    3.2):** allow `Actor.SetLocation` under `HeadlessNoGeometryTeleport` (`2026-12-04-05`) only when no collision
+    geometry is held (`collision_model` is `None` or `Some(NoLevel)` with `holds_no_geometry() == true`) and
+    `Base == None`, `Attached` is empty, **and `Touching` is empty**, preflighting both `bJustTeleported` and
+    `Location` via `Heap::check_write_in` before committing and logging one `harness input:` line (noting no level
+    geometry and skipped collision / `FindTouchingActors` / `SetZone`). Preserve the static/immovable actor guard, the
+    write-free `Base`/`Attached`/`Touching` `NotRead` refusals, and (outside the headless no-geometry teleport
+    exception — when the setting is off or collision geometry is held) the exact `2026-12-04-09` write-free refusals
+    including `NotRead` for unread `SetZone` on non-colliding moves.

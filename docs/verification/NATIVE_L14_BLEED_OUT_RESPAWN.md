@@ -68,14 +68,15 @@ Link 14 (`crates/ow-combat/src/run.rs`, `bleed_step` -> `bleed` -> `bleed_frame`
 
 | Native | Status on `origin/main` | Documentation Source |
 |---|---|---|
-| `StatusEffectsComponent.ClearAllStatusEffects`, `ClearPostProcessOverlayQueue`, `PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`, `SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`, `SetLocation`, `NoFailSetPawnLocation`, `SetRotation`, `ResetAI`, `MarkDLEsForUpdate`, `RefreshPawnGearLikenessComponents`, `SetHidden` | Bound in `ow-combat/src/bleed_natives.rs` (`SetLocation` stops on collision checks; see Section 5) | `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` |
+| `StatusEffectsComponent.ClearAllStatusEffects`, `ClearPostProcessOverlayQueue`, `PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`, `SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`, `SetLocation`, `NoFailSetPawnLocation`, `SetRotation`, `MarkDLEsForUpdate`, `RefreshPawnGearLikenessComponents`, `SetHidden` | Bound in `crates/ow-combat/src/bleed_natives.rs` (`SetLocation` stops on collision checks / `SetZone`; see Section 5) | `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` |
+| `WillowGameInfo.ResetAI` | Bound in `crates/ow-combat/src/reset_ai.rs` (`reset_ai::register`, line 195) | `NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` (decision `2026-12-04-07`) |
 | `InitRagdoll`, `SetShadowCasting`, `GetCurrentWorldInfo`, `IsSplitScreen`, `GetEffectCoordinator`, `GetCustomizationManager`, `RecordCharacterKilledEventForPlayer`, `RecordCharacterRevivedEventForPlayer`, `StopTalking` | Bound in `ow-combat/src/go_down.rs` | `NATIVE_GO_DOWN_PATH.md`, `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` |
 | `Actor.SpawnForMap`, `ActorComponent.DetachFromAny` | Bound in `ow-combat/src/l5_pickup_spawn.rs` | `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` |
 | `StaticTriggerTemplateEvent`, `NotifySkillEvent` | Bound in `ow-combat` (`dialog_templates.rs`, `links5_13_14.rs`) | `NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md`, `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` |
 | `WorldInfo.AllControllers`, `Actor.SetPhysics` | Bound in `ow-world` (`all_controllers.rs`, `set_physics.rs`) | `NATIVE_LINK6_AFTER_TAKE.md`, `NATIVE_ACTOR_SET_PHYSICS.md`, `NATIVE_FLOOR_TRACE_FLAGS.md` |
-| `SetInjuredDeadState`, `SetupInjuredInteraction`, `ShowScreenParticle`/`HideScreenParticle` helpers | Documented in sibling analyst PR (`#879`) | `NATIVE_L13_INJURED_TAIL.md` |
+| `SetInjuredDeadState`, `SetupInjuredInteraction`, `ShowScreenParticle`/`HideScreenParticle` helpers | Bound in `crates/ow-combat/src/l13_injured_tail.rs` (decision `2026-12-05-06`) | `NATIVE_L13_INJURED_TAIL.md` (`#879`) |
 | `Actor.SetCanTarget` | Documented in sibling analyst PR (`#851`) | `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` |
-| `ParticleSystemComponent.SetTemplate`, `ActivateSystem` | Documented (awaiting Link 14 wiring) | `NATIVE_PARTICLE_ACTIVATION.md` |
+| `ParticleSystemComponent.SetTemplate`, `ActivateSystem` | Bound in `crates/ow-combat/src/l13_injured_tail.rs` (`l13_injured_tail::register`, lines 2009–2011); Link 13–14 slice engine flags (`ParticleEngineFlags::SLICE`) supplied in `crates/ow-cli/src/cmd/slice_gate.rs` (lines 738–754) | `NATIVE_PARTICLE_ACTIVATION.md` |
 | `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`; `SetRBCollidesWithChannel` | `SetRBChannel` / `SetBlockRigidBody` have Off rules in `crates/ow-world/src/world/collision_setters.rs` (verify Link 14 harness registration); `SetRBCollidesWithChannel` has a presentation no-op in `crates/ow-combat/src/death.rs` | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.E + Section 3.3 below |
 | `WillowEffectCoordinator.HasEffect` | Documented (`PopEffect` was partial) | `NATIVE_RESPAWN_STATIONS.md` + Section 4.6 below |
 | **19 newly read / completed native functions + `Actor.Trace` `WillowPlayerPawn` source virtual** | **Unread / partial / `NotPorted` on `origin/main`** | **Sections 2–4 below** |
@@ -112,11 +113,19 @@ writes before committing, and marks any error raised after a committed mutation 
   object reference and an interface descriptor/pointer). When an interface value's object reference is `None`, its
   interface pointer component is treated as null during comparison. Returns `false` when both the object reference and
   the null-normalized interface pointer match; returns `true` otherwise. No side effects.
-- **Off contract:** Compare the two interface arguments using the VM's interface value representation (treating any
-  null-object interface as equal to any other null-object interface regardless of stale interface metadata); return
-  `true` when unequal and `false` when equal. No object loads or writes.
+- **Off contract (representation boundary for `Value::Interface`):** On `origin/main`, `Value::Interface(Option<ObjRef>)`
+  (`crates/ow-object/src/value.rs:56`) stores only the implementing object reference and does not carry interface
+  identity (the interface descriptor/pointer component). Therefore, with zero object loads and zero writes:
+  - Both `None` (`Interface(None)` vs `Interface(None)`): returns `false` (null-normalized interface pointers are both
+    null).
+  - One `None` and one non-`None`: returns `true` (covers Link 14's comparison against `None`).
+  - Both non-`None` referencing **distinct** objects (`a != b`): returns `true` (distinct object identities cannot be
+    equal regardless of interface descriptor).
+  - Both non-`None` referencing the **same** object (`a == b`): object identity alone cannot determine whether the two
+    interface values hold the same or distinct interface descriptors/pointers, so refuse write-free with typed
+    `NotPorted` until `Value::Interface` carries interface identity.
 - **Link 14 caller:** `WillowPlayerController.ResetFocusCam` (called from `NotifyTeleported`) compares a focus-camera
-  interface reference against `None`.
+  interface reference against `None` (fully representable without interface identity).
 
 ### 2.4 `WillowGame.WillowPlayerController.GetInjuredDefinition()`
 - **Signature:** `InjuredDefinition GetInjuredDefinition()`.
@@ -526,22 +535,24 @@ restricted `HeadlessNoGeometryTeleport` strictly to `NoFailSetPawnLocation` and 
 aborts script execution inside `SetLocation` rather than returning `false`, so `ResurrectAtLocation` can never reach its
 `NoFailSetPawnLocation` fallback or proceed to `NotifyTeleported`. Decision `2026-12-05-11` settles this:
 
-- **Approved Hub Ruling L14-R3 (`Actor.SetLocation` under `HeadlessNoGeometryTeleport`, Option A selected in `2026-12-05-11`):**
-  - **Option A (Approved — narrow collision-only headless no-geometry teleport):** Narrow the exception strictly to the
-    collision refusals (spot search, encroachment check, and collision touch update when `bCollideWorld`, non-client
-    `bCollideWhenPlacing`, unset `bNoEncroachCheck`, or `bCollideActors` would otherwise refuse):
-    - Preserve moves that need no collision work (continuing to succeed without `HeadlessNoGeometryTeleport` and without
-      logging a `harness input:` line).
+- **Approved Hub Ruling L14-R3 (`Actor.SetLocation` under `HeadlessNoGeometryTeleport`, Option A selected in `2026-12-05-11`, aligned with `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3.2 / decision `2026-12-04-09`):**
+  - **Option A (Approved — headless no-geometry teleport exception aligned with decision `2026-12-04-09`):** Cover
+    geometry-free `Actor.SetLocation` moves strictly under `HeadlessNoGeometryTeleport` without contradicting
+    `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3.2 (`origin/main` `221bff2`):
     - Preserve the static/immovable actor guard (`bStatic` or `!bMovable` after `BegunPlay` continues to return `false`
-      with zero writes and no `harness input:` log line).
-    - Keep the `NotRead` refusals unchanged whenever `Base` is non-`None` or `Attached` is non-empty.
-    - Keep the collision refusals unchanged whenever any collision geometry is held or `HeadlessNoGeometryTeleport` is
-      off.
-    - When a collision refusal would otherwise fire, `HeadlessNoGeometryTeleport` is enabled, no collision geometry is
-      held (`collision_model` is `None` or `holds_no_geometry()`), `Base` is `None`, and `Attached` is empty: preflight
-      both writes (`bJustTeleported` and `Location`) via `check_write` **before** logging or mutating either field,
-      then log one `harness input:` line noting that spot search, encroachment check, and collision touch update were
-      skipped in the geometry-free headless world, commit `bJustTeleported = true` and `Location = NewLocation`, and
+      with zero writes and no `harness input:` log line in all modes).
+    - Keep the write-free `NotRead` refusals unchanged whenever `Base` is non-`None`, `Attached` is non-empty, **or
+      `Touching` is non-empty** (matching `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md:209`).
+    - Outside the headless no-geometry teleport exception (whenever `HeadlessNoGeometryTeleport` is off **or** any level
+      geometry is held, i.e., `collision_model` is `Some(m)` with `m.holds_no_geometry() == false`), preserve the exact
+      `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3.2 contract: colliding moves refuse write-free (or return
+      `false` when geometry-bearing `FindSpot` reports a blocked spot), and **non-colliding moves also refuse write-free
+      with typed `NotRead` for the unread `SetZone` physics-zone update** rather than committing silently.
+    - When `HeadlessNoGeometryTeleport` is enabled, no level geometry is held (`collision_model` is `None` or
+      `Some(NoLevel)` with `holds_no_geometry() == true`), and **`Base` is `None`, `Attached` is empty, and `Touching`
+      is empty**: preflight both writes (`bJustTeleported` and `Location`) via `Heap::check_write_in` **before**
+      logging or mutating either field, commit `bJustTeleported = true` and `Location = NewLocation`, log one
+      `harness input:` line noting no level geometry and skipped collision / `FindTouchingActors` / `SetZone`, and
       return `true`.
   - **Option B (Rejected):** Returning `false` from `Actor.SetLocation` under `HeadlessNoGeometryTeleport` to force
     `NoFailSetPawnLocation` would always route clear relocations through the fallback path rather than letting
@@ -600,8 +611,9 @@ verify load-free/write-free preflight on every refusal:
    - Returns stored `SkillState` byte; returns `true` when `SkillInstigator` matches argument (including both `None`),
      `false` when different; unloaded receiver -> `NotRead` with zero writes.
 2. **`Object.NotEqual_InterfaceInterface`:**
-   - Equal object + interface -> `false`; both `None` object (even with differing interface slots) -> `false`; one
-     `None` and one non-`None` -> `true`; distinct objects -> `true`.
+   - Both `None` -> `false`; one `None` and one non-`None` -> `true` (Link 14 `ResetFocusCam` shape); two non-`None`
+     interface values referencing distinct objects -> `true`; two non-`None` interface values referencing the **same**
+     object -> write-free `NotPorted` (since `Value::Interface` does not yet carry interface identity).
 3. **`WillowPlayerController.GetInjuredDefinition`:**
    - `PlayerClass == None` -> `None`.
    - `PlayerClass` set, `UseInjuredDefinitionOverride == 0` -> returns `PlayerClass.CharacterInjuredDefinition`.
@@ -687,19 +699,22 @@ verify load-free/write-free preflight on every refusal:
       logs when no slot matches `TheDefinition` and `EffectOwner`; late destination-write preflight failure on
       `DeactivateSystem` (`LastRenderTime`) or `Emitter.SetTemplate` (`TickGroup`) -> fails write-free leaving earlier
       fields untouched.
-13. **`Actor.SetLocation` (approved L14-R3 Option A):**
-    - Non-colliding moves succeed with zero `harness input:` logs **both** with `HeadlessNoGeometryTeleport` off and
-      with `HeadlessNoGeometryTeleport` enabled; static or immovable actor after `BegunPlay` still returns `false` with
-      zero writes and zero `harness input:` logs even when `HeadlessNoGeometryTeleport` is enabled.
-    - For a move that would otherwise hit a collision refusal (`bCollideWorld`, non-client `bCollideWhenPlacing`, unset
-      `bNoEncroachCheck`, or `bCollideActors`): refuses without `HeadlessNoGeometryTeleport` or when collision geometry
-      is held; commits `Location` and `bJustTeleported` + logs one `harness input:` line when
-      `HeadlessNoGeometryTeleport` is enabled and no geometry is held, with `Base == None` and `Attached` empty
-      (preflighting both writes before logging or mutating either field).
-    - **Write-free boundary refusals under `HeadlessNoGeometryTeleport`:** non-empty `Base` (`Base != None`) refuses
-      with exact `NotRead`, zero writes to `Location` and `bJustTeleported`, and zero `harness input:` logs; non-empty
-      `Attached` refuses with exact `NotRead`, zero writes to `Location` and `bJustTeleported`, and zero `harness
-      input:` logs.
+13. **`Actor.SetLocation` (approved L14-R3 Option A, aligned with `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3.2 / decision `2026-12-04-09`):**
+    - Static or immovable actor after `BegunPlay` returns `false` with zero writes and zero `harness input:` logs both
+      with `HeadlessNoGeometryTeleport` off and with `HeadlessNoGeometryTeleport` enabled.
+    - Outside the headless no-geometry teleport exception (when `HeadlessNoGeometryTeleport` is off, or when level
+      geometry is held with `holds_no_geometry() == false`): non-colliding moves refuse write-free with typed `NotRead`
+      for unread `SetZone` (zero writes to `Location` and `bJustTeleported`, zero `harness input:` logs), and colliding
+      moves refuse write-free (`NotRead` for `FindTouchingActors`/`SetZone`, or `false` when geometry-bearing `FindSpot`
+      reports a blocked spot).
+    - When `HeadlessNoGeometryTeleport` is enabled and no level geometry is held (`collision_model` is `None` or
+      `Some(NoLevel)` with `holds_no_geometry() == true`), with `Base == None`, `Attached` empty, and `Touching` empty:
+      preflights both writes via `Heap::check_write_in` before logging or mutating either field, commits
+      `bJustTeleported = true` and `Location = NewLocation`, logs one `harness input:` line (noting no level geometry
+      and skipped collision / `FindTouchingActors` / `SetZone`), and returns `true`.
+    - **Write-free boundary refusals under `HeadlessNoGeometryTeleport`:** non-`None` `Base`, non-empty `Attached`, **or
+      non-empty `Touching`** each refuse with exact `NotRead`, zero writes to `Location` and `bJustTeleported`, and zero
+      `harness input:` logs.
 
 ---
 
