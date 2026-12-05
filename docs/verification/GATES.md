@@ -60,6 +60,24 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ATTR-RESOLVER-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-attr-resolver-gaps from main 0c70b77e,
+merged with main 36afe723):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_ATTR_RESOLVER_GAPS.md supplies
+clean-room evidence and contracts for the six remaining `NotRead` native gaps in `crates/ow-attr/`: (1)
+`EquippedInventoryAttributeContextResolver` (`IBodyPawn.GetAWillowPawn` and `WillowPawn` / `WillowVehicleBase`
+implementations); (2) `AttributeSlotEffectAttributeValueResolver` and `IAttributeSlotEffectProvider`
+(`GetInventoryDefinition` across `WillowWeapon` / `WillowItem` subclasses, `AttributeSlotMaxActivated` limit, first
+activated `SlotName` match); (3) `ResourcePoolStateAttributeValueResolver` and `ResourcePool.IsResourcePoolInState`
+(shared across all five pool classes; `bIntegerOnlyUpdates` truncation on `RPS_Filled`, double-precision `0.0001`
+tolerance, `CurrentValue < MaxValue` on `RPS_Depleted`, `IsRegenerating != 0` on `RPS_Regenerating`); (4)
+`TargetableAttributeValueResolver` (write virtuals all false; `IsChampion` across every native `ITargetable` class and
+`DoesSpawnChampion` across all nine balance classes); (5) `INounAttributeProvider` open step 3 (`WillowMind` matches
+`GearboxMind`; remaining pawn/weapon subclasses match their bases); and (6) `ObjectPropertyAttributeValueResolver` /
+`ReadOnlyObjectPropertyAttributeValueResolver` (superclass lookup proven, missing properties return `0.0` / `false`,
+plain non-attribute properties return `0.0` on `ObjectProperty` and read `Float`/`Int`/`Byte` on
+`ReadOnlyObjectProperty`), and records approved Hub rulings R1-R2 (Off only: `0.0` for out-of-range enum bytes in
+`AttributeSlotEffect`/`ResourcePoolState`, `false` for base/inventory `DoesSpawnChampion`). No code changed, so no
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-38.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
