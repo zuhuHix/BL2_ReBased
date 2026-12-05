@@ -15,13 +15,15 @@
 //! - **`Pawn.RecentDamage` shield-stage update** ([`plan_pawn_recent_damage`]): validates scalar `RecentDamage` struct
 //!   of exact type `Engine.DamageTypeDefinition.RecentDamageTracker`, finite sums (`TotalDamage += dealt`,
 //!   `ShieldDamage += dealt`), and `Heap::check_write_in` before any write.
-//! - **`Controller.NotifyRecentDamage` dispatch** ([`plan_notify_recent_damage`], [`commit_notify_recent_damage`]):
-//!   None -> no-op; non-resident -> typed `NotRead` (never loaded); `WillowMind` checks `MyWillowPawn` (or `Pawn`) ->
-//!   `WillowAIPawn.PlayerMaster` (None -> no-op, `WillowPlayerController` -> player case); non-player `Controller` ->
-//!   no-op; `WillowPlayerController` -> logged no-op when [`HeadlessRecentDamageHudNoOp`] is explicitly enabled (hub
-//!   ruling `2026-12-04-05`), else typed `NotRead` ([`HUD_FEEDBACK`]).
+//! - **`Controller.NotifyRecentDamage` dispatch** ([`plan_notify_recent_damage`], [`commit_notify_recent_damage`],
+//!   `NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` section 2, UNVERIFIED in game): None -> no-op; non-resident ->
+//!   refused without loading; `WillowMind` reads `MyWillowPawn` -> `WillowAIPawn.PlayerMaster` in a cycle-guarded loop
+//!   (None -> no-op, forwarding to `PlayerMaster`); any other `Engine.Controller` (including non-Willow
+//!   `PlayerController`) -> no-op; non-`Controller` -> `VmError::Script`; `WillowPlayerController` -> logged no-op
+//!   when [`HeadlessRecentDamageHudNoOp`] is explicitly enabled (hub ruling `2026-12-04-05`), else
+//!   `NotYet { LayerAbsent }` ([`HUD_FEEDBACK`] on [`HUD_LAYER`]).
 
-use ow_core::{NotYet, ObjectPath, ParityMode};
+use ow_core::{DetSet, NotYet, ObjectPath, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -34,6 +36,10 @@ use crate::links34_tail::resident;
 
 /// The record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md (section 3)";
+/// The follow-up analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md";
+/// Missing presentation layer named when `WillowPlayerController.NotifyRecentDamage` runs with headless HUD off.
+pub const HUD_LAYER: &str = "HUD / floating damage-number presentation";
 /// The script native path for `RecordRecentDamage`.
 pub const RECORD_RECENT_DAMAGE: &str = "Engine.DamageTypeDefinition.RecordRecentDamage";
 /// Exact struct path of `RecentDamageTracker`.
@@ -251,67 +257,43 @@ fn check_player_controller_notify(vm: &Vm) -> Result<NotifyAction, VmError> {
     if vm.service::<HeadlessRecentDamageHudNoOp>().is_some() {
         Ok(NotifyAction::HeadlessHudNoOp)
     } else {
-        Err(NotYet::not_read(HUD_FEEDBACK, RECORD).into())
+        Err(NotYet::layer_absent(HUD_FEEDBACK, HUD_LAYER, RECORD_GAPS).into())
     }
 }
 
-/// Write-free, load-free preflight for `Controller.NotifyRecentDamage` (section 3.2).
+/// Write-free, load-free preflight for `Controller.NotifyRecentDamage` (`NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md`
+/// section 2, UNVERIFIED in game).
 pub fn plan_notify_recent_damage(vm: &Vm, instigator: Option<ObjRef>, what: &str) -> Result<NotifyAction, VmError> {
-    let Some(inst) = instigator else {
-        return Ok(NotifyAction::None);
-    };
-    resident(vm, inst)?;
-    if is_a(vm, inst, "WillowGame.WillowPlayerController")? {
-        return check_player_controller_notify(vm);
-    }
-    if is_a(vm, inst, "WillowGame.WillowMind")? {
-        let class = vm.space.heap.get(inst)?.class;
-        let has_my_pawn = vm.space.prop(class, "MyWillowPawn").is_some();
-        let has_pawn = vm.space.prop(class, "Pawn").is_some();
-        if !has_my_pawn && !has_pawn {
-            return Err(bad(what, "WillowMind declares neither MyWillowPawn nor Pawn"));
+    let mut seen = DetSet::new();
+    let mut current = instigator;
+    while let Some(ctrl) = current {
+        if !seen.insert(ctrl) {
+            return Err(bad(what, "cyclic Controller.NotifyRecentDamage PlayerMaster chain"));
         }
-        let ai_pawn = if has_my_pawn {
-            let p = scalar_object(vm, inst, "MyWillowPawn", what)?;
-            if p.is_some() {
-                p
-            } else if has_pawn {
-                scalar_object(vm, inst, "Pawn", what)?
-            } else {
-                None
-            }
-        } else {
-            scalar_object(vm, inst, "Pawn", what)?
-        };
-        let Some(ai_pawn) = ai_pawn else {
-            return Ok(NotifyAction::None);
-        };
-        resident(vm, ai_pawn)?;
-        if !is_a(vm, ai_pawn, "WillowGame.WillowAIPawn")? {
-            return Ok(NotifyAction::None);
-        }
-        let Some(master) = scalar_object(vm, ai_pawn, "PlayerMaster", what)? else {
-            return Ok(NotifyAction::None);
-        };
-        resident(vm, master)?;
-        if is_a(vm, master, "WillowGame.WillowPlayerController")? {
+        resident(vm, ctrl)?;
+        if is_a(vm, ctrl, "WillowGame.WillowPlayerController")? {
             return check_player_controller_notify(vm);
         }
-        if is_a(vm, master, "Engine.PlayerController")? || is_a(vm, master, "WillowGame.WillowMind")? {
-            return Err(NotYet::not_read(NOTIFY_OTHER_CONTROLLER, RECORD).into());
+        if is_a(vm, ctrl, "WillowGame.WillowMind")? {
+            // Section 2.2: WillowMind reads MyWillowPawn directly (not Controller.Pawn), casts to WillowAIPawn, and
+            // forwards to PlayerMaster if non-None.
+            let Some(ai_pawn) = scalar_object(vm, ctrl, "MyWillowPawn", what)? else {
+                return Ok(NotifyAction::None);
+            };
+            resident(vm, ai_pawn)?;
+            if !is_a(vm, ai_pawn, "WillowGame.WillowAIPawn")? {
+                return Ok(NotifyAction::None);
+            }
+            current = scalar_object(vm, ai_pawn, "PlayerMaster", what)?;
+            continue;
         }
-        if is_a(vm, master, "Engine.Controller")? {
+        if is_a(vm, ctrl, "Engine.Controller")? {
+            // Section 2.2: all 8 other native Controller classes (including non-Willow PlayerController) are no-ops.
             return Ok(NotifyAction::None);
         }
-        return Err(NotYet::not_read(NOTIFY_OTHER_CONTROLLER, RECORD).into());
+        return Err(bad(what, NOTIFY_OTHER_CONTROLLER));
     }
-    if is_a(vm, inst, "Engine.PlayerController")? {
-        return Err(NotYet::not_read(NOTIFY_OTHER_CONTROLLER, RECORD).into());
-    }
-    if is_a(vm, inst, "Engine.Controller")? {
-        return Ok(NotifyAction::None);
-    }
-    Err(NotYet::not_read(NOTIFY_OTHER_CONTROLLER, RECORD).into())
+    Ok(NotifyAction::None)
 }
 
 /// Commits the resist-flag [`NotifyAction`]: logs [`HEADLESS_RESIST_NOTIFY_LINE`] when [`NotifyAction::HeadlessHudNoOp`].

@@ -1356,30 +1356,50 @@ fn callbacks_get_zeroed_parameters_and_static_actors_ignore_set_timer() {
     });
 }
 
+/// Gaps section 3.1-3.2 (UNVERIFIED in game): native `Actor.UpdateTimers` handles negative rates and `>= 2^31`
+/// looping overflow via signed `CVTTSS2SI` (`trunc_i32`) + signed `CallCount > 0`.
 #[test]
 fn a_due_timer_with_a_negative_rate_is_not_yet() {
     run(|| {
+        // 1. Non-loop negative rate with delta > 0: fires once and is removed (Count != 0.0).
         let mut x = fx();
         let p = x.spawn("Probe");
         x.set_timer(p, 0.05, false, "Pong", None);
         x.set_timer(p, -1.0, false, "Ping", None);
         assert_eq!(x.timer_rate(p, "Ping"), -1.0, "stored as given");
-        assert!(matches!(
-            missing(x.w.tick(0.1).unwrap_err()),
-            Missing::NotRead
-        ));
-        // Refused before the pass changed anything: Pong (first, due) neither grew nor fired.
-        assert_eq!(x.noted(p), Vec::<i32>::new());
-        assert_eq!(x.timer_count(p, "Pong"), 0.0);
-        // The same before step 1 for a loop that would come due more than i32::MAX times.
+        x.w.tick(0.1).unwrap();
+        assert_eq!(x.noted(p), vec![2, 1], "Pong and negative-rate non-loop Ping both fired once");
+        assert!(x.w.timers().borrow().of(p).is_empty(), "both non-loop timers removed");
+
+        // 2. Non-loop negative rate with delta == 0 (Count == 0.0 > -1.0): fires once and STAYS because Count == 0.0.
+        let mut x0 = fx();
+        let p0 = x0.spawn("Probe");
+        x0.set_timer(p0, -1.0, false, "Ping", None);
+        x0.w.tick(0.0).unwrap();
+        assert_eq!(x0.noted(p0), vec![1]);
+        assert_eq!(x0.timer_rate(p0, "Ping"), -1.0, "Count == 0.0 keeps the non-loop entry");
+        assert_eq!(x0.timer_count(p0, "Ping"), 0.0);
+
+        // 3. Looping negative rate (Count = 5.0, Rate = -2.0): CallCount = trunc_i32(-2.5) = -2 <= 0 -> 0 callbacks,
+        //    Count updated to 5.0 - (-2.0) * (-2.0) = 1.0, entry stays.
+        let mut xl = fx();
+        let pl = xl.spawn("Probe");
+        xl.set_timer(pl, -2.0, true, "Ping", None);
+        xl.w.tick(5.0).unwrap();
+        assert_eq!(xl.noted(pl), Vec::<i32>::new(), "negative-rate loop fires 0 callbacks");
+        assert_eq!(xl.timer_count(pl, "Ping"), 1.0);
+        assert_eq!(xl.timer_rate(pl, "Ping"), -2.0);
+
+        // 4. Looping positive rate with Count / Rate >= 2^31: CVTTSS2SI returns i32::MIN <= 0 -> 0 callbacks (no hang),
+        //    Count updated by `Count - (i32::MIN as f32) * Rate`, entry stays.
         let mut y = fx();
         let q = y.spawn("Probe");
         y.set_timer(q, 1e-30, true, "Ping", None);
-        assert!(matches!(
-            missing(y.w.tick(0.1).unwrap_err()),
-            Missing::NotRead
-        ));
-        assert_eq!(y.timer_count(q, "Ping"), 0.0);
+        y.w.tick(0.1).unwrap();
+        assert_eq!(y.noted(q), Vec::<i32>::new(), "CVTTSS2SI i32::MIN fires 0 callbacks without hanging");
+        let expected = 0.1f32 - (i32::MIN as f32) * 1e-30f32;
+        assert_eq!(y.timer_count(q, "Ping"), expected);
+        assert_eq!(y.timer_rate(q, "Ping"), 1e-30);
     });
 }
 
