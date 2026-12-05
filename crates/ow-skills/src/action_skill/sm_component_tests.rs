@@ -116,3 +116,26 @@ fn get_sm_component_registration_is_idempotent_in_both_orders_and_rejects_extern
     register_get_sm_component(&mut vm_ref).unwrap();
     assert!(!vm_ref.has_native(GET_SM_COMPONENT));
 }
+
+#[test]
+fn get_sm_component_rejects_static_array_declaration_write_free() {
+    let (mut vm, f) = vm_off();
+    let obj_cls = vm.space.classes.by_path("Core.Object").unwrap();
+    let mut sm_decl = PropertyDecl::new(
+        vm.space.names.intern("SMComponent"),
+        PropKind::Object { class: obj_cls },
+    );
+    sm_decl.array_dim = 2;
+    let bad_cls = vm
+        .space
+        .classes
+        .define("Test.StaticSMPawn", Some(obj_cls), vec![sm_decl])
+        .unwrap();
+    let pawn = vm.space.alloc(bad_cls, "BadPawn", None, Origin::Runtime).unwrap();
+    let before = vm.space.heap.committed_writes();
+    match vm.call(f, Some(pawn), vec![]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("SMComponent"), "{message}"),
+        other => panic!("expected VmError::Script for static-array SMComponent, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+}

@@ -929,6 +929,9 @@ fn preflight_tree_resident(vm: &Vm, tree_def: ObjRef) -> Result<(), VmError> {
     let Some(root_prop) = vm.space.prop(class, "Root") else {
         return Ok(());
     };
+    if !vm.space.classes.decl(root_prop).is_some_and(|d| d.array_dim == 1) {
+        return Err(SkillError::bad("SkillTreeDefinition.Root is not a scalar property (array_dim != 1)").into());
+    }
     if let Value::Object(Some(root)) = vm.space.read(tree_def, PropAddr::scalar(root_prop))? {
         let mut visited = Vec::new();
         preflight_branch_resident(vm, *root, &mut visited, 0)?;
@@ -948,37 +951,48 @@ fn preflight_branch_resident(
     visited.push(branch);
     require_resident(vm, branch, "PlayerSkillTree.Initialize: SkillTreeBranchDefinition")?;
     let class = vm.space.heap.get(branch)?.class;
-    if let Some(layout_prop) = vm.space.prop(class, "Layout")
-        && let Value::Object(Some(layout)) = vm.space.read(branch, PropAddr::scalar(layout_prop))?
-    {
-        require_resident(
-            vm,
-            *layout,
-            "PlayerSkillTree.Initialize: SkillTreeBranchLayoutDefinition",
-        )?;
+    if let Some(layout_prop) = vm.space.prop(class, "Layout") {
+        if !vm.space.classes.decl(layout_prop).is_some_and(|d| d.array_dim == 1) {
+            return Err(SkillError::bad("SkillTreeBranchDefinition.Layout is not a scalar property (array_dim != 1)").into());
+        }
+        if let Value::Object(Some(layout)) = vm.space.read(branch, PropAddr::scalar(layout_prop))? {
+            require_resident(
+                vm,
+                *layout,
+                "PlayerSkillTree.Initialize: SkillTreeBranchLayoutDefinition",
+            )?;
+        }
     }
-    if let Some(tiers_prop) = vm.space.prop(class, "Tiers")
-        && let Value::Array(tiers) = vm.space.read(branch, PropAddr::scalar(tiers_prop))?
-    {
-        for tier in tiers.iter() {
-            if let Ok(Value::Array(skills)) = field(&vm.space, tier, "Skills") {
-                for s in skills.iter() {
-                    if let Value::Object(Some(skill_ref)) = s {
-                        require_resident(vm, *skill_ref, "PlayerSkillTree.Initialize: tier SkillDefinition")?;
+    if let Some(tiers_prop) = vm.space.prop(class, "Tiers") {
+        if !vm.space.classes.decl(tiers_prop).is_some_and(|d| d.array_dim == 1) {
+            return Err(SkillError::bad("SkillTreeBranchDefinition.Tiers is not a scalar property (array_dim != 1)").into());
+        }
+        if let Value::Array(tiers) = vm.space.read(branch, PropAddr::scalar(tiers_prop))? {
+            for tier in tiers.iter() {
+                if let Ok(Value::Array(skills)) = field(&vm.space, tier, "Skills") {
+                    for s in skills.iter() {
+                        if let Value::Object(Some(skill_ref)) = s {
+                            require_resident(vm, *skill_ref, "PlayerSkillTree.Initialize: tier SkillDefinition")?;
+                        }
                     }
                 }
             }
         }
     }
-    let children: Vec<ObjRef> = if let Some(children_prop) = vm.space.prop(class, "Children")
-        && let Value::Array(arr) = vm.space.read(branch, PropAddr::scalar(children_prop))?
-    {
-        arr.iter()
-            .filter_map(|v| match v {
-                Value::Object(Some(o)) => Some(*o),
-                _ => None,
-            })
-            .collect()
+    let children: Vec<ObjRef> = if let Some(children_prop) = vm.space.prop(class, "Children") {
+        if !vm.space.classes.decl(children_prop).is_some_and(|d| d.array_dim == 1) {
+            return Err(SkillError::bad("SkillTreeBranchDefinition.Children is not a scalar property (array_dim != 1)").into());
+        }
+        if let Value::Array(arr) = vm.space.read(branch, PropAddr::scalar(children_prop))? {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -1002,11 +1016,11 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
         .prop(g_class, "TheGlobalsDefinition")
         .ok_or_else(|| script_err(key, "engine globals class declares no TheGlobalsDefinition"))?;
     match vm.space.classes.decl(gd_prop) {
-        Some(d) if matches!(d.kind, PropKind::Object { .. }) => {}
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         _ => {
             return Err(script_err(
                 key,
-                "TheGlobalsDefinition is not declared as an object property",
+                "TheGlobalsDefinition is not declared as a scalar object property",
             ));
         }
     }
@@ -1030,11 +1044,11 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
         .prop(gd_class, "WeaponProficiencySkills")
         .ok_or_else(|| script_err(key, "GlobalsDefinition declares no WeaponProficiencySkills"))?;
     match vm.space.classes.decl(prof_prop) {
-        Some(d) if matches!(&d.kind, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Object { .. })) => {}
+        Some(d) if d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Object { .. })) => {}
         _ => {
             return Err(script_err(
                 key,
-                "WeaponProficiencySkills is not declared as an object array property",
+                "WeaponProficiencySkills is not declared as a scalar object array property",
             ));
         }
     }
@@ -1093,11 +1107,11 @@ fn preflight_upgrade_player_stats(vm: &Vm, tree_obj: ObjRef, key: &str) -> Resul
         .prop(class, "PlayerStats")
         .ok_or_else(|| script_err(key, "WillowPlayerController declares no PlayerStats"))?;
     match vm.space.classes.decl(stats_prop) {
-        Some(d) if matches!(d.kind, PropKind::Object { .. }) => {}
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         _ => {
             return Err(script_err(
                 key,
-                "PlayerStats is not declared as an object property",
+                "PlayerStats is not declared as a scalar object property",
             ));
         }
     }

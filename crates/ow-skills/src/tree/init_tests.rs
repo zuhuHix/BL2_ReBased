@@ -942,3 +942,56 @@ fn reset_skill_tree_preflights_listener_delegate_and_update_skills_via_check_cal
     let spent2 = install(&mut x.vm).unwrap().borrow().get(tree_obj).unwrap().points_spent().unwrap();
     assert_eq!(spent2, 3, "skill tree must stay unmutated after delegate check_call refusal");
 }
+
+#[test]
+fn static_array_declarations_fail_write_free_across_init_and_preflight() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::PropertyDecl;
+    let mut x = fx();
+    let obj_cls = x.vm.find_class("WillowGame.Object").unwrap();
+
+    // 1. Static-array bDeleteMe rejected by is_pending_kill write-free.
+    let mut del_decl = PropertyDecl::new(x.vm.space.names.intern("bDeleteMe"), PropKind::Bool);
+    del_decl.array_dim = 2;
+    let bad_del_cls = x.vm.space.classes.define("Test.StaticDel", Some(obj_cls), vec![del_decl]).unwrap();
+    let bad_del = x.vm.space.alloc(bad_del_cls, "BadDel", None, Origin::Runtime).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    assert!(matches!(is_pending_kill(&x.vm, bad_del), Err(VmError::Script { .. })));
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 2. Static-array __OnSkillTreeReset__Delegate rejected by read_reset_delegate write-free.
+    let mut dlg_decl = PropertyDecl::new(
+        x.vm.space.names.intern("__OnSkillTreeReset__Delegate"),
+        PropKind::Delegate,
+    );
+    dlg_decl.array_dim = 2;
+    let bad_dlg_cls = x.vm.space.classes.define("Test.StaticDlg", Some(obj_cls), vec![dlg_decl]).unwrap();
+    let bad_dlg = x.vm.space.alloc(bad_dlg_cls, "BadDlg", None, Origin::Runtime).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    assert!(matches!(read_reset_delegate(&x.vm, bad_dlg), Err(VmError::Script { .. })));
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 3. Static-array PlayerSkillTree rejected by declared() / init_player_skill_tree write-free.
+    let mut pst_decl = PropertyDecl::new(
+        x.vm.space.names.intern("PlayerSkillTree"),
+        PropKind::Object { class: obj_cls },
+    );
+    pst_decl.array_dim = 2;
+    let bad_ctrl_cls = x.vm.space.classes.define("Test.StaticCtrl", Some(obj_cls), vec![pst_decl]).unwrap();
+    let bad_ctrl = x.vm.space.alloc(bad_ctrl_cls, "BadCtrl", None, Origin::Runtime).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    assert!(matches!(init_player_skill_tree(&mut x.vm, bad_ctrl), Err(VmError::Script { .. })));
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // 4. Static-array Root on SkillTreeDefinition rejected by preflight_tree_resident write-free.
+    let mut root_decl = PropertyDecl::new(
+        x.vm.space.names.intern("Root"),
+        PropKind::Object { class: obj_cls },
+    );
+    root_decl.array_dim = 2;
+    let bad_td_cls = x.vm.space.classes.define("Test.StaticTreeDef", Some(obj_cls), vec![root_decl]).unwrap();
+    let bad_td = x.vm.space.alloc(bad_td_cls, "BadTD", None, Origin::Runtime).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    assert!(crate::tree::preflight_tree_resident(&x.vm, bad_td).is_err());
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}

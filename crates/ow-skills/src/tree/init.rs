@@ -126,8 +126,8 @@ fn declared(vm: &Vm, o: ObjRef, name: &str, want: &str, ok: fn(&PropKind) -> boo
         .prop(class, name)
         .ok_or_else(|| bad(format!("{} declares no {name}", class_path(vm, o))))?;
     match vm.space.classes.decl(p) {
-        Some(d) if ok(&d.kind) => Ok(p),
-        _ => Err(bad(format!("{} declares {name} as something other than {want}", class_path(vm, o)))),
+        Some(d) if d.array_dim == 1 && ok(&d.kind) => Ok(p),
+        _ => Err(bad(format!("{} declares {name} as something other than scalar {want}", class_path(vm, o)))),
     }
 }
 
@@ -187,10 +187,19 @@ fn is_pending_kill(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
         Err(e) => return Err(e.into()),
     };
     for name in ["bPendingDelete", "bDeleteMe"] {
-        if let Some(p) = vm.space.prop(class, name)
-            && let Value::Bool(true) = vm.space.read(obj, PropAddr::scalar(p))?
-        {
-            return Ok(true);
+        if let Some(p) = vm.space.prop(class, name) {
+            match vm.space.classes.decl(p) {
+                Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
+                _ => {
+                    return Err(bad_reset(format!(
+                        "{} declares {name} as something other than a scalar bool",
+                        class_path(vm, obj)
+                    )));
+                }
+            }
+            if let Value::Bool(true) = vm.space.read(obj, PropAddr::scalar(p))? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -204,10 +213,10 @@ fn read_reset_delegate(vm: &Vm, listener: ObjRef) -> Result<Option<(ObjRef, Stri
         return Ok(None);
     };
     match vm.space.classes.decl(p) {
-        Some(d) if is_delegate(&d.kind) => {}
+        Some(d) if d.array_dim == 1 && is_delegate(&d.kind) => {}
         _ => {
             return Err(bad_reset(format!(
-                "{} declares __OnSkillTreeReset__Delegate as something other than a delegate property",
+                "{} declares __OnSkillTreeReset__Delegate as something other than a scalar delegate property",
                 class_path(vm, listener)
             )));
         }

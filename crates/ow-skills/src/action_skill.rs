@@ -854,11 +854,11 @@ fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .prop(class, "SMComponent")
         .ok_or_else(|| script_error(GET_SM_COMPONENT, "the pawn's class declares no SMComponent"))?;
     match c.vm.space.classes.decl(prop) {
-        Some(d) if matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
+        Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
         _ => {
             return Err(script_error(
                 GET_SM_COMPONENT,
-                "SMComponent is not declared as an object property",
+                "SMComponent is not declared as a scalar object property",
             ));
         }
     }
@@ -940,11 +940,11 @@ fn fire_action_skill_event(
             )
         })?;
     match c.vm.space.classes.decl(bpd_prop) {
-        Some(d) if matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
+        Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
         _ => {
             return Err(script_error(
                 path,
-                "BehaviorProviderDefinition is not declared as an object property",
+                "BehaviorProviderDefinition is not declared as a scalar object property",
             ));
         }
     }
