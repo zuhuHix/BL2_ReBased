@@ -444,10 +444,33 @@ fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Value::Float(float_param),
     ];
     for p in &params[5..] {
-        args.push(c.vm.space.classes.zero_value(&p.kind));
+        args.push(checked_zero_value(c.vm, &p.kind, LOAD_ASYNC)?);
     }
     c.vm.call(f, Some(target), args)?;
     Ok(Value::None)
+}
+
+fn check_struct_defined(
+    classes: &ow_object::layout::ClassTable,
+    sid: ow_object::ids::StructId,
+) -> Result<(), String> {
+    let Some(layout) = classes.struct_layout(sid) else {
+        return Err("struct layout is not defined".to_string());
+    };
+    for (_, decl) in layout.fields() {
+        if let PropKind::Struct(nested) = decl.kind {
+            check_struct_defined(classes, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn checked_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined(&vm.space.classes, *sid)
+            .map_err(|e| bad(what, format!("RunStreamingDataEvent trailing parameter: {e}")))?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
 }
 
 #[cfg(test)]

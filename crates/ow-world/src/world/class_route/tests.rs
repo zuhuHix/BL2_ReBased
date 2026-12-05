@@ -829,3 +829,64 @@ fn load_async_non_scalar_callback_param_is_script_error() {
         "array_dim != 1 callback param must be VmError::Script, got {r:?}"
     );
 }
+
+/// Fleet hardening: a trailing `RunStreamingDataEvent` parameter (`&params[5..]`) whose struct layout is only
+/// forward-declared (undefined) returns `VmError::Script` write-free instead of panicking inside `zero_value`.
+#[test]
+fn run_streaming_data_event_rejects_undefined_trailing_struct_param_write_free() {
+    let mut x = fx(ParityMode::Off);
+    let manager = x.make("WillowPlayerPawnDataManager");
+    x.load("GearboxFramework.ToyPawn");
+    let obj_cls = x.class("Object");
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Toy.ForwardTrailingCallback", Some(obj_cls), vec![])
+        .unwrap();
+    x.vm.register_interface_rule(
+        bad_cls,
+        Rc::new(|_vm, this, _iface| Ok(Some(this))),
+    )
+    .unwrap();
+    let forward_sid = x
+        .vm
+        .space
+        .classes
+        .declare_struct("Toy.ForwardTrailingParamStruct")
+        .unwrap();
+    let mk_p = |vm: &mut Vm, n: &str, k: PropKind| {
+        PropertyDecl::new(vm.space.names.intern(n), k).with_flags(PropertyDecl::PARAM)
+    };
+    let params = vec![
+        mk_p(&mut x.vm, "EventName", PropKind::Name),
+        mk_p(&mut x.vm, "EventInstigator", PropKind::Object { class: obj_cls }),
+        mk_p(&mut x.vm, "OtherEventParticipant", PropKind::Object { class: obj_cls }),
+        mk_p(&mut x.vm, "IntParam", PropKind::Int),
+        mk_p(&mut x.vm, "FloatParam", PropKind::Float),
+        mk_p(&mut x.vm, "ExtraForwardStruct", PropKind::Struct(forward_sid)),
+    ];
+    let decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("Toy.ForwardTrailingCallback.RunStreamingDataEvent").unwrap(),
+        "ForwardTrailingCallback.RunStreamingDataEvent",
+    )
+    .with_owner(bad_cls)
+    .with_params(params);
+    let f = x.vm.declare_function(decl).unwrap();
+    x.vm.declare_method(bad_cls, "RunStreamingDataEvent", None, f)
+        .unwrap();
+    x.vm.register_native_for(f, Rc::new(|_| Ok(Value::None)))
+        .unwrap();
+    let bad_obj = x
+        .vm
+        .space
+        .alloc(bad_cls, "BadTrailing", None, Origin::Runtime)
+        .unwrap();
+    let before_writes = x.vm.space.heap.committed_writes();
+    let r = x.load_async(manager, "GearboxFramework.ToyPawn", Some(bad_obj), None);
+    assert!(
+        matches!(&r, Err(VmError::Script { message, .. }) if message.contains("not defined")),
+        "forward-declared trailing struct param must fail with VmError::Script, got {r:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before_writes);
+}
