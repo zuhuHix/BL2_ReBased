@@ -37,7 +37,7 @@
 //!   `ParentSequence`.
 //! - [`step_action`]: rule-engine state step (`ow_vm::states::process_action_sequence`); when state code runs out on an
 //!   action with `ParentSequence`, runs child-finished cleanup (`ChildSequence.ParentSequence = None`, `StopSequence()`,
-//!   `parent.ChildSequence = None`, `AttachedRule.CurrentSequence = parent`, and `parent.EndLatentAction()` ending poll
+//!   `parent.ChildSequence = None`, `AttachedRule.MyActionSequence = parent`, and `parent.EndLatentAction()` ending poll
 //!   1001; non-empty `FlagValuesToSetOnEnd` with `MyRuleEngine` stays `NotYet { NotPorted }`).
 //!
 //! **Target records** (`AIComponent.GetTargetRecord(optional bParent)`, `GetTargetRecordFor(A, optional bParent)`):
@@ -530,7 +530,7 @@ fn end_latent_action(vm: &mut Vm, action: ObjRef) -> Result<(), VmError> {
 /// 1. If `parent.ChildSequence` is set: clears `child.ParentSequence = None`, runs child stop cleanup
 ///    (clears `child.ChildSequence = None`, checks `FlagValuesToSetOnEnd`, raises `StopSequence()`, calls
 ///    `EndLatentAction()`, and repeats up any remaining `ParentSequence` link), and clears `parent.ChildSequence = None`.
-/// 2. Restores `parent.AttachedRule.CurrentSequence = parent` when present.
+/// 2. Restores `parent.AttachedRule.MyActionSequence = parent` when present.
 /// 3. Calls `parent.EndLatentAction()` (clearing `LatentAction` and `LatentFloat`, ending poll 1001 wait).
 fn notify_parent_child_finished(vm: &mut Vm, parent: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "ActionSequence.ChildFinished";
@@ -542,7 +542,7 @@ fn notify_parent_child_finished(vm: &mut Vm, parent: ObjRef) -> Result<(), VmErr
     let attached_rule = read_opt_obj(vm, parent, "AttachedRule", WHAT)?.and_then(|(_, r)| r);
     if let Some(rule) = attached_rule {
         resident(vm, rule)?;
-        let _ = read_opt_obj(vm, rule, "CurrentSequence", WHAT)?;
+        let _ = read_opt_obj(vm, rule, "MyActionSequence", WHAT)?;
     }
     if has_prop(vm, parent, "LatentFloat")? {
         let _ = read_finite_float(vm, parent, "LatentFloat", WHAT)?;
@@ -594,7 +594,7 @@ fn notify_parent_child_finished(vm: &mut Vm, parent: ObjRef) -> Result<(), VmErr
     }
 
     if let Some(rule) = attached_rule
-        && let Some((cur_seq_prop, _)) = read_opt_obj(vm, rule, "CurrentSequence", WHAT)?
+        && let Some((cur_seq_prop, _)) = read_opt_obj(vm, rule, "MyActionSequence", WHAT)?
     {
         vm.space.write(rule, PropAddr::scalar(cur_seq_prop), Value::Object(Some(parent)))?;
     }

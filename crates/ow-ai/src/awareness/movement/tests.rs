@@ -1164,13 +1164,13 @@ fn check_for_perch_filters_and_selects_closest() {
 
 /// Section 6.2 & 6.3: `IsActionReadyToFinish` on real state code (false while `StateFrame.Code != None` both
 /// mid-state with no latent action and paused at a latent wait; true once code runs out) and rule-engine
-/// `StopSequence()` + `AttachedRule.CurrentSequence` restoration.
+/// `StopSequence()` + `AttachedRule.MyActionSequence` restoration.
 #[test]
 fn real_state_code_ready_to_finish_and_rule_engine_stop_sequence() {
     let mut r = start();
     let obj = r.vm.find_class("Core.Object").unwrap();
     let o = PropKind::Object { class: obj };
-    let rule_cls = def_cls(&mut r.vm, "Toy.AttachedRule", obj, &[("CurrentSequence", o.clone())]);
+    let rule_cls = def_cls(&mut r.vm, "Toy.AttachedRule", obj, &[("MyActionSequence", o.clone())]);
     let toy_act = r.vm.find_class("Core.ToyAction").unwrap();
     let sub_cls = def_cls(&mut r.vm, "WillowGame.WillowActionSequencePawn", toy_act, &[
         ("AttachedRule", o.clone()),
@@ -1220,14 +1220,14 @@ fn real_state_code_ready_to_finish_and_rule_engine_stop_sequence() {
     r.step(a).unwrap();
     assert_eq!(r.vm.call(ready_f, Some(a), vec![]).unwrap().ret, Value::Bool(true), "state code ran out");
 
-    // 2. Rule-engine child finishing invokes child.StopSequence() and restores parent.AttachedRule.CurrentSequence.
+    // 2. Rule-engine child finishing invokes child.StopSequence() and restores parent.AttachedRule.MyActionSequence.
     let rule = mk(&mut r.vm, rule_cls, "Rule_0");
     let parent = mk(&mut r.vm, sub_cls, "RuleParent");
     let child = mk(&mut r.vm, sub_cls, "RuleChild");
     r.set(parent, "bInitialized", Value::Bool(true));
     r.set(parent, "AttachedRule", Value::Object(Some(rule)));
     r.set(parent, "ChildSequence", Value::Object(Some(child)));
-    r.set(rule, "CurrentSequence", Value::Object(Some(child)));
+    r.set(rule, "MyActionSequence", Value::Object(Some(child)));
     r.set(child, "bInitialized", Value::Bool(true));
     r.set(child, "ParentSequence", Value::Object(Some(parent)));
     r.goto(child, "Uninit");
@@ -1235,7 +1235,7 @@ fn real_state_code_ready_to_finish_and_rule_engine_stop_sequence() {
     r.set(child, "bInitialized", Value::Bool(true));
     r.step(child).unwrap();
     assert_eq!(*stop_calls.borrow(), vec![child], "StopSequence() called on child");
-    assert_eq!(r.read(rule, "CurrentSequence"), Value::Object(Some(parent)), "AttachedRule.CurrentSequence restored");
+    assert_eq!(r.read(rule, "MyActionSequence"), Value::Object(Some(parent)), "AttachedRule.MyActionSequence restored");
 }
 
 /// `register` binds the stock paths in Off and nothing under Reference (its list, [`bodies`]).

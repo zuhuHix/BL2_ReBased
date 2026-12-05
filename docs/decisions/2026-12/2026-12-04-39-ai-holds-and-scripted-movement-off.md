@@ -1,7 +1,7 @@
 ## 2026-12-04: AI holds, action-sequence lifecycle, and scripted movement in Off
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-AI-HOLDS-AND-SCRIPTED-MOVEMENT, rebased onto `origin/main`
-(`5ecc6d82e`). Clean room: implemented solely from `docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md`
+AI-assisted (Antigravity / Gemini 4 Neon & Claude Opus 5.5). Lane IMPL-AI-HOLDS-AND-SCRIPTED-MOVEMENT, rebased onto
+`origin/main` (`ef0b55b3e`). Clean room: implemented solely from `docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md`
 (PR #857, decision `2026-12-04-35`, sections 1, 2, 5, and 6) and the already-tracked `docs/verification/NATIVE_AI_MOVEMENT.md`;
 this lane did not read `Borderlands2.exe`, `local/analysis/`, Ghidra, or REA. No real-game session was run. **Every
 rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
@@ -59,7 +59,7 @@ rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
        `tick_brain_with_delta` in Off runs `Update()` then `step_tree_action` with raw `DeltaTime`, gated on
        `bInitialized && !bDoWorkFinished`, never notifying `ParentSequence`; `step_action` runs `ParentSequence`
        child-finished cleanup (`ChildSequence.ParentSequence = None`, `StopSequence()`, `parent.ChildSequence = None`,
-       `AttachedRule.CurrentSequence = parent`, and `parent.EndLatentAction()` ending poll 1001 wait and zeroing
+       `AttachedRule.MyActionSequence = parent`, and `parent.EndLatentAction()` ending poll 1001 wait and zeroing
        `LatentFloat`; non-empty `FlagValuesToSetOnEnd` with `MyRuleEngine` stays `NotPorted`).
     4. `WillowMind.IsInScriptedMovement`: clears `FollowActor = None` only when it is a resident `Engine.Pawn` with
        `bDeleteMe || bIsDead` (never clears non-`Pawn` actors even with `bDeleteMe`).
@@ -82,7 +82,8 @@ rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
     invariance (98 `ow-ai` lib tests passing).
 - **Verified:** automated `cargo build --workspace -j 8` (0 warnings), `cargo test --workspace -j 8 --no-fail-fast`,
   `python tests/crate_edges_test.py`, `python -I -S tools/leak_gate.py --range origin/main..HEAD`, and
-  `python tools/decisions_index.py --check --baseline origin/main` (exact counts reported in hand-back).
+  `python tools/decisions_index.py --check --baseline origin/main` (CTest and `tools/verify_packages.py` not run for
+  Rust-only `crates/ow-ai/` change; visual N/A; `--slice-gate` not run).
 - **Not verified:** every rule and fitted field remains UNVERIFIED in the running game; `FollowPath` / `FinishPath`
   nav-mesh waits, `WillowPawn.GetParent` `DrivenVehicle` live-driver virtuals, `bArbitraryOrientation &&
   bUseLikeHeadLookAt` skeletal socket transforms, `!bFoundPerches` spatial actor query, and non-empty
