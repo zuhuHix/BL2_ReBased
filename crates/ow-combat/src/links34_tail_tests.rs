@@ -472,17 +472,18 @@ fn notify_killed_enemy_stages_one_two_and_three() {
     assert_eq!(x.get(controller, "CurrKillingSpree"), Value::Int(1));
 
     // Kill 2 (t=14.0, gap 4.0 < 5.0): triggers AUT_ActionSkillKill (total 2 >= 2), WITHOUT HeadlessPresentation ->
-    // refuses with NotPorted BEFORE any write (zero partial writes!).
+    // refuses with LayerAbsent BEFORE any write (zero partial writes!).
     x.set(info, "TimeSeconds", Value::Float(14.0));
     let before = x.marks();
     match notify_killed_enemy_named(&mut x.vm, controller, "skag").unwrap_err() {
         VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.missing, Missing::LayerAbsent("online achievement subsystem"), "{n}");
             assert_eq!(n.what, ACHIEVEMENT_UNLOCK_NOT_PORTED);
         }
-        other => panic!("expected NotPorted without HeadlessPresentation, got {other:?}"),
+        other => panic!("expected LayerAbsent without HeadlessPresentation, got {other:?}"),
     }
     assert_eq!(x.marks(), before, "achievement refusal wrote nothing");
+    assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
 
     // Enable HeadlessPresentation (Approved Hub Ruling R2) and retry Kill 2: commits stats, spree=2, logs ach 11.
     crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();

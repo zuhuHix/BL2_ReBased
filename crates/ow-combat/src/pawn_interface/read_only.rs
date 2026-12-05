@@ -241,8 +241,10 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
 /// Object field `name` of `o`, read-only: an unloaded `o` is `NotYet { NotRead }`; a field its class does not
 /// declare, or that holds something else than an object, is `VmError::Script` (a malformed class).
 pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let class = entry.class;
+    let slotless = vm.space.classes.get_layout(class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
             format!("{who}'s QueryInterface reads {name} of an unloaded {}: reading it is a load", class_path(vm, class)),
             // A read-only-only refusal: the dispatch's record (review r2 of #648).

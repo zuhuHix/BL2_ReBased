@@ -788,10 +788,10 @@ pub fn notify_killed_enemy_named(vm: &mut Vm, controller: ObjRef, enemy_name: &s
     let skill_manager = if vm.space.prop(wi_class, "Game").is_some()
         && let Some(game) = scalar_object(vm, world_info, "Game", WHAT)?
     {
-        resident(vm, game)?;
         if is_a(vm, game, "WillowGame.WillowGameInfo")?
             && vm.space.prop(vm.space.heap.get(game)?.class, "GlobalSkillManager").is_some()
         {
+            resident(vm, game)?;
             if let Some(mgr) = scalar_object(vm, game, "GlobalSkillManager", WHAT)? {
                 resident(vm, mgr)?;
                 Some(mgr)
@@ -914,7 +914,7 @@ pub fn notify_killed_enemy_named(vm: &mut Vm, controller: ObjRef, enemy_name: &s
         let valid_unlocks: Vec<u8> = achievements_to_unlock.into_iter().filter(|&id| id > 0 && id < 100).collect();
         let headless_ok = vm.parity == ParityMode::Off && vm.service::<crate::bleed_natives::HeadlessPresentation>().is_some();
         if !valid_unlocks.is_empty() && !headless_ok {
-            return Err(NotYet::not_ported(ACHIEVEMENT_UNLOCK_NOT_PORTED, RECORD_GAPS).into());
+            return Err(NotYet::layer_absent(ACHIEVEMENT_UNLOCK_NOT_PORTED, "online achievement subsystem", RECORD_GAPS).into());
         }
 
         // Apply stat mutations into stat_storage before commit.

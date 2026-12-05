@@ -197,14 +197,16 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
 /// is an unloaded definition handle is `NotYet { NotRead }` naming the read.
 fn field(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     const UNIT: &str = "the pawn QueryInterface rule";
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let class = entry.class;
+    let slotless = vm.space.classes.get_layout(class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
             format!("{UNIT}: reading {name} of {}, an unloaded definition handle", object_path(vm, o)),
             RECORD,
         )
         .into());
     }
-    let class = vm.space.heap.get(o)?.class;
     let Some(p) = vm.space.prop(class, name) else {
         return Err(crate::hit::access::error(format!(
             "{UNIT}: {} has no property {name}",

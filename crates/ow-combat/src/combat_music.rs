@@ -243,15 +243,15 @@ pub enum GradePlan {
 /// [`GradePlan`] for `balance` and the `Pawn` argument (module documentation). Reads only.
 pub fn grade_plan(vm: &Vm, balance: ObjRef, pawn: Option<ObjRef>) -> Result<GradePlan, VmError> {
     const WHAT: &str = "AIPawnBalanceDefinition.ApplyGradeCustomizations";
-    resident(vm, balance)?;
     if !is_a(vm, balance, AI_BALANCE)? {
         return Ok(GradePlan::Answer { answer: false, base_error: true });
     }
     let Some(actor) = pawn else { return Ok(GradePlan::Answer { answer: false, base_error: false }) };
-    resident(vm, actor)?;
     if !is_a(vm, actor, "Engine.Pawn")? {
         return Ok(GradePlan::Answer { answer: false, base_error: false });
     }
+    resident(vm, balance)?;
+    resident(vm, actor)?;
     let Some(entry) = playthrough_entry(vm, balance, WHAT)? else {
         return Ok(GradePlan::Answer { answer: false, base_error: false });
     };
@@ -291,7 +291,7 @@ fn apply_grade(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 /// `UpdatePlayThroughMaterial()` (module documentation, Approved Hub Ruling R1): silent `Ok(())` when any gate fails
 /// or `MeshMaterial == None`; when `MeshMaterial != None`, emits [`UPDATE_MATERIAL_HEADLESS_LINE`] under
-/// [`crate::bleed_natives::HeadlessPresentation`], else refuses with typed `NotPorted`.
+/// [`crate::bleed_natives::HeadlessPresentation`], else refuses with typed `LayerAbsent`.
 pub fn update_material(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowAIPawn.UpdatePlayThroughMaterial";
     resident(vm, pawn)?;
@@ -303,10 +303,10 @@ pub fn update_material(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     }
     let balance = member_object(vm, &state, "BalanceDefinition", WHAT)?;
     let (Some(_), Some(balance)) = (mesh, balance) else { return Ok(()) };
-    resident(vm, balance)?;
     if !is_a(vm, balance, AI_BALANCE)? {
         return Ok(());
     }
+    resident(vm, balance)?;
     let Some(entry) = playthrough_entry(vm, balance, WHAT)? else { return Ok(()) };
     match member_object(vm, &entry, "MeshMaterial", WHAT)? {
         None => Ok(()),
@@ -315,7 +315,7 @@ pub fn update_material(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
                 vm.log.push(UPDATE_MATERIAL_HEADLESS_LINE.to_string());
                 Ok(())
             } else {
-                Err(NotYet::not_ported(MATERIAL_SLOTS, RECORD_GAPS).into())
+                Err(NotYet::layer_absent(MATERIAL_SLOTS, "rendering (skeletal mesh material slots)", RECORD_GAPS).into())
             }
         }
     }

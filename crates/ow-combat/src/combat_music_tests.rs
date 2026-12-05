@@ -340,16 +340,21 @@ fn update_play_through_material_s_gates() {
     let set = x.entry(vec![], Some(material));
     let painted = x.balance(vec![set]);
     x.set(pawn, "BalanceDefinitionState", state(&x, Some(painted)));
-    // Without HeadlessPresentation: typed NotPorted (not NotRead), zero writes.
+    // Without HeadlessPresentation: typed LayerAbsent (not NotRead), zero writes.
     let before = x.marks();
     match update_material(&mut x.vm, pawn).unwrap_err() {
         VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.missing, Missing::LayerAbsent("rendering (skeletal mesh material slots)"), "{n}");
             assert_eq!(n.what, MATERIAL_SLOTS);
         }
-        other => panic!("expected NotPorted, got {other:?}"),
+        other => panic!("expected LayerAbsent, got {other:?}"),
     }
     assert_eq!(x.marks(), before, "nothing written");
+    // Non-AIPawnBalanceDefinition stand-in is never dereferenced (residency-only-on-dereference).
+    let lazy_other = x.lazy("Core.Object");
+    x.set(pawn, "BalanceDefinitionState", state(&x, Some(lazy_other)));
+    update_material(&mut x.vm, pawn).unwrap();
+    x.set(pawn, "BalanceDefinitionState", state(&x, Some(painted)));
     // With HeadlessPresentation (Approved Hub Ruling R1): one diagnostic log line, Ok(()).
     crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
     let logged = x.vm.log.len();
@@ -357,6 +362,7 @@ fn update_play_through_material_s_gates() {
     update_material(&mut x.vm, pawn).unwrap();
     assert_eq!(x.marks(), before, "headless presentation writes no heap slots");
     assert_eq!(&x.vm.log[logged..], [UPDATE_MATERIAL_HEADLESS_LINE.to_string()]);
+    assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
 }
 
 /// Test 3: `GetCombatMusicManager`.
