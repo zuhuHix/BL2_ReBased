@@ -465,6 +465,34 @@ fn set_owner_reattach_unported_boundaries_are_not_ported_and_write_free() {
     assert!(!marked);
     assert_eq!(what, REATTACH_OWNER_NOT_LOADED);
     assert_eq!(x.marks(), before);
+
+    // 4. Unloaded NewOwner, unloaded link in NewOwner's Owner chain, or unloaded OldOwner -> NotPorted(ACTOR_NOT_LOADED)
+    // write-free before set_owner_is_noop / LostChild touches slots.
+    let mut x = fx();
+    let actor = x.make("Engine.Actor");
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let lazy_new = x.vm.space.alloc_stand_in(actor_cls, "LazyNewOwner", Origin::Default { class: actor_cls }).unwrap();
+    let before = x.marks();
+    let (what, marked) = not_ported(x.set_owner(actor, Some(lazy_new)).unwrap_err());
+    assert!(!marked);
+    assert_eq!(what, ACTOR_NOT_LOADED);
+    assert_eq!(x.marks(), before);
+
+    let mid = x.make("Engine.Actor");
+    x.set(mid, "Owner", Value::Object(Some(lazy_new)));
+    let before = x.marks();
+    let (what, marked) = not_ported(x.set_owner(actor, Some(mid)).unwrap_err());
+    assert!(!marked);
+    assert_eq!(what, ACTOR_NOT_LOADED);
+    assert_eq!(x.marks(), before);
+
+    x.set(actor, "Owner", Value::Object(Some(lazy_new)));
+    let live_new = x.make("Engine.Actor");
+    let before = x.marks();
+    let (what, marked) = not_ported(x.set_owner(actor, Some(live_new)).unwrap_err());
+    assert!(!marked);
+    assert_eq!(what, ACTOR_NOT_LOADED);
+    assert_eq!(x.marks(), before);
 }
 
 /// Reference binds none of the four keys.

@@ -33,7 +33,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{DetSet, NotYet};
 use ow_object::heap::Origin;
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
@@ -255,6 +255,27 @@ fn set_owner_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let actor = c.this.ok_or_else(|| bad(WHAT, "called without an actor"))?;
     let owner = object_of(c.arg(0)?, WHAT)?;
     resident(c.vm, actor, ACTOR_NOT_LOADED)?;
+    let old = object_scalar(c.vm, actor, "Owner", WHAT)?;
+    if old == owner || crate::actors::is_destroyed(&c.vm.space, actor)? {
+        return Ok(Value::None);
+    }
+    if let Some(new) = owner {
+        let mut seen = DetSet::new();
+        let mut cursor = Some(new);
+        while let Some(cur) = cursor {
+            if cur == actor {
+                return Ok(Value::None);
+            }
+            if !seen.insert(cur) {
+                break;
+            }
+            resident(c.vm, cur, ACTOR_NOT_LOADED)?;
+            cursor = object_scalar(c.vm, cur, "Owner", WHAT)?;
+        }
+    }
+    if let Some(prev) = old {
+        resident(c.vm, prev, ACTOR_NOT_LOADED)?;
+    }
     if crate::actors::set_owner_is_noop(c.vm, actor, owner)? {
         return Ok(Value::None);
     }
