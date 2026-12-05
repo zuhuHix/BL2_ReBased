@@ -2805,8 +2805,19 @@ impl MissionScript {
             // combat world registered first keeps working and this body answers.
             let path = "WillowGame.WillowDialogGlobalsDefinition.Get";
             ow_combat::links34_tail::route_dialog_globals(vm, self.native(path, MissionScript::n_dialog_globals))?;
+            // `TriggerEvent` has one owner, ow-combat's (review r1 of #862, item 1): the bridge routes the director's
+            // component there so combat and mission compose in either registration order with zero shadows, while
+            // non-director components in Off run the combat gate and Reference stays unchanged.
             let path = "GearboxFramework.GearboxDialogComponent.TriggerEvent";
-            bind(vm, path, self.native(path, MissionScript::n_trigger_event))?;
+            let w = self.weak();
+            ow_combat::dialog_templates::route_component_trigger_event(
+                vm,
+                Rc::new(move |receiver| {
+                    w.upgrade()
+                        .is_some_and(|inner| inner.state.borrow().dialog_component == Some(receiver))
+                }),
+                self.native(path, MissionScript::n_trigger_event),
+            )?;
         }
         // The client RPC that opens a movie is presentation: not run, reported (the host answers it).
         let path = "WillowGame.WillowPlayerController.ClientGFxPlayMovie";

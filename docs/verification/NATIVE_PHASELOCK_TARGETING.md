@@ -122,6 +122,10 @@ virtual across `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and `Wil
 putting away / not holstered / no melee in progress (reload allowed), healthy = alive and not injured, and a per-tick
 while-active check that ends a running Phaselock when Maya goes down.
 
+*(Read since, 2026-12-04: [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md) section 4
+resolves the remaining edge branches for `WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`,
+and `VehiclePassengerExpressionEvaluator`, plus `PostureStateExpressionEvaluator` and `SkillExpressionEvaluator`.)*
+
 **Confirmation:** in the game, press the action-skill key during a reload (the reading says it casts), during weapon
 swap put-away (should not), and get downed while a target is held (the reading says the lock ends immediately).
 

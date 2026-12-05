@@ -77,6 +77,38 @@ reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `Update
 `PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-06`.
 
+**ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
+docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
+/ Gemini 4 Neon). NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md supplies the evidence for future Off implementations of
+(1) `MissionTracker.NotifyPawnDied` kill-stat multimap registration/unregistration and full `KillRestrictions`
+(`DamageCauserType` classifier with swapped SMG/AssaultRifle table and Melee/minion overrides, plus `bMissionWeapon`);
+(2) `ow-mission` `NotRead` closures (`CanStartMission` and `SetMissionStatus` for `Complete` missions with
+`bRepeatable`, `SetActiveMission` plot-critical `PendingMissionKickoff` overwrite, `GetObjectivesProgress`
+`bAllOrNothing` reset via `IsMissionObjectiveComplete`, `TranslateObjectiveCount` popcount,
+`ShouldGrantAlternateReward`, and `GetItemRewardsForPlayer`'s max-level cap and Leviathan telemetry); and (3) FFYL
+Second Wind exit and kill-skill trigger (`Actor.SetCanTarget`, `WillowPawn` / `WillowPlayerPawn` / `WillowAIPawn`
+`SetRevivePct` and `GetRevivePct`, `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)`,
+`WillowPlayerStats.IncrementPlayerSecondWindStat`, and pure presentation hooks `DisplaySecondWind`,
+`DisplayGenericRevive`, `SetInstanceDataOwnerVisibility`, and `UpdateInjuredOverrideAnimNode`). No code changed, so no
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-29.
+
+**ANALYST-KILL-XP-AND-MAYA-RESOLVERS (2026-12-04, pc-hummer, docs only, on docs/native-kill-xp-and-maya-resolvers from
+main 4995de80, rebased onto 75ea2cdd):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md
+supplies evidence for future Off extensions of (1) kill XP deltas over `NATIVE_COMBAT_GROUNDWORK.md` §5,
+`NATIVE_MISSION_SCRIPT_BRIDGE.md`, and `COMBAT_KILL_XP.md` (`CalculateExperiencePointsForKill` vehicle /
+`DamageTypeExpModifiers`, `AwardCombatExperienceToParty` `IBalancedActor.GetExpLevel()` +
+`PlayThroughBasedBalanceModifiers` at `PlaythroughToBalance - 1`, `ExpEarn(int, Source, optional ExpType)`,
+`GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `GetExpPoints` (correcting `NATIVE_SAVE_LOAD.md:325`),
+`ApplyExpPointsToExpLevel(optional bool bCheated)` with `WPC.PlayerClass`, `bSuppressCoopLevelUpDing`, and `Last*Value`
+snapshot without `MaxValue` writes); (2) Maya's unread context resolvers (`SkillAttributeContextResolver` native C++
+override with `AssociatedSkillPathName.PathComponentNames[5]`, `WillowMindAttributeContextResolver`,
+`StatusEffectChanceModifierResolver`, `CurrentProficiencySkillAttributeContextResolver`, plus scripted
+`DesignerAttributeContextResolver*` and `AIComponentAttributeContextResolver`); and (3) all remaining `NotRead`
+branches in Maya's evaluators (`WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`,
+`VehiclePassengerExpressionEvaluator`, `PostureStateExpressionEvaluator`, `SkillExpressionEvaluator`). No code changed,
+so no measured number moved. UNVERIFIED in game (resulting XP for 7 on-foot lower-level kills `d = 1..4` already
+verified in `COMBAT_KILL_XP.md`; getter identity and remaining deltas UNVERIFIED). Decision 2026-12-04-26.
+
 **ANALYST-SKILL-EVENT-DISPATCH-AND-STATUS-CLEAR (2026-12-04, pc-hummer, on
 docs/native-skill-event-dispatch-and-status-clear, base 8bda5b94f, rebased onto 876a303):** AI-assisted (Antigravity /
 Gemini 4 Neon). Docs only: no code, no test and no measured number changed. Evidence for future Off implementation in
