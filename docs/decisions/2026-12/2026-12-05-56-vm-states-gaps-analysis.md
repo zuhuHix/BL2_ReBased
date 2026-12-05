@@ -31,7 +31,7 @@ Record clean-room native rules retiring all nine remaining `NotRead` call sites 
    - Retires the `authority()` `NotRead` refusal. Across all 166 cooked `State` exports in the nine script
      packages, only flags `0` (129), `2` (11), `4` (25), and `6` (1) occur; `Actor.ENetRole` in `Engine.upk` puts
      `ROLE_Authority` at byte `3`.
-   - At entry to `AActor::ProcessState` (before polling latent actions and before running state code), if an
+   - At entry to `Engine.Actor.ProcessState` (before polling latent actions and before running state code), if an
      actor's `Role` byte is strictly below `3` and the active state node lacks the simulated flag (value `4`),
      the step returns immediately as a silent no-op (zero writes). Otherwise execution proceeds normally; the gate
      runs once at step entry rather than between mid-step restarts.

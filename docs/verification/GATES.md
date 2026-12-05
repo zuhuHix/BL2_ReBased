@@ -70,7 +70,7 @@ refusals (testing the class's own auto flag value `2` first to short-circuit to 
 `State` exports in engine `first_child` through `next_field` order — verified identical to descending export-index
 order across 36 of 36 multi-state classes in `Engine.upk` and `WillowGame.upk` — falling back to no state when none
 is found, returning `VmError::Decode` for unreadable class bodies, and treating synthetic classes without a package
-export as having the own flag clear); (3) settles non-authority actor state code (`AActor::ProcessState` skips both
+export as having the own flag clear); (3) settles non-authority actor state code (`Engine.Actor.ProcessState` skips both
 latent polling and state code as a silent no-op at step entry when `Role` is below `3` and the active state node
 lacks `STATE_Simulated` value `4`; all 166 cooked states carry only flag values `0`, `2`, `4`, or `6`); and
 (4) settles `PushState`, `bInitialized` gate clear, and latent calls inside `foreach` of state code (native

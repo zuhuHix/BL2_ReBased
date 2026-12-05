@@ -29,7 +29,7 @@ state code. This note settles all four areas, leaving **zero** `NotRead` stops i
 |---|---|---|---|
 | Probe event table (ids `300` through `331`) | All 32 hardcoded probe names in `Borderlands2.exe` match the public UE3 table verbatim; `Enable` and `Disable` treat every id `300` through `331` uniformly as one mask position (`All` at `331` has no wildcard behavior) | high | UNVERIFIED |
 | `GotoState('Auto')` resolution | Tests the class's own auto flag (value `2`) first (short-circuiting to no state without walking states); otherwise walks each class in field-list order (verified equal to descending export-index order on 36 of 36 cooked multi-state classes) and selects the first state with flag value `2`, or no state if none; unreadable class body is a decode error; synthetic class with no package export treats its own auto flag as clear and walks ancestors | high | UNVERIFIED |
-| Non-authority actor state code (`AActor::ProcessState`) | When an actor's `Role` byte is strictly below `3` (`ROLE_Authority`) and the active state node lacks the simulated flag (value `4`), the step is a silent no-op skipping both the latent poll and state code; checked once at step entry | high | UNVERIFIED |
+| Non-authority actor state code (`Engine.Actor.ProcessState`) | When an actor's `Role` byte is strictly below `3` (`ROLE_Authority`) and the active state node lacks the simulated flag (value `4`), the step is a silent no-op skipping both the latent poll and state code; checked once at step entry | high | UNVERIFIED |
 | `PushState`, `bInitialized` gate clear, or latent call inside `foreach` of state code | Both native engine iterators and `DynArrayIterator` execute the entire `foreach` loop synchronously inside one top-level `ProcessState` statement without checking latent actions, state changes, destruction, or gate flags mid-loop; at outermost `IteratorPop`, `ProcessState` patches `StateStack[orig_stack_len].code` to the post-loop statement if a push occurred, commits the post-loop position if unmoved, and then applies stop/restart checks | high | UNVERIFIED |
 
 ## 1. Complete 32-entry probe event table (`300` through `331`)
@@ -67,7 +67,7 @@ hardcoded names begin at `398` `PoppedState` and `399` `PushedState`):
 
 ## 2. Total `GotoState('Auto')` resolution
 
-In `Borderlands2.exe`, `UObject::GotoState`'s `Auto` target-resolution rule is completely total and contains no
+In `Borderlands2.exe`, `Core.Object.GotoState`'s `Auto` target-resolution rule is completely total and contains no
 oracle-disagreement or duplicate-auto-state refusal.
 
 ### Behavioral contract
@@ -115,7 +115,7 @@ Across all 166 cooked `State` exports in the nine script packages (`Core.upk`, `
 `WillowGame.upk`), state flags take only four values: `0` (129 states), `2` (auto only, 11 states), `4` (simulated
 only, 25 states), and `6` (both auto and simulated, 1 state: `WillowWeapon.Inactive`).
 
-### Behavioral contract for `AActor::ProcessState` authority gating
+### Behavioral contract for `Engine.Actor.ProcessState` authority gating
 
 - **Applies only to objects declaring `Role`:** non-actor objects (such as `GearboxFramework.ActionSequence`,
   which extends `Core.Object` and declares no `Role` property) bypass this gate. If a class declares `Role` as
@@ -130,10 +130,10 @@ only, 25 states), and `6` (both auto and simulated, 1 state: `WillowWeapon.Inact
   - When `Role` is `3` or above (`ROLE_Authority`) **or** the active state node has the simulated flag (value `4`)
     set: proceed normally to poll any pending latent action and execute state code.
 - **Checked once at step entry:** in `Borderlands2.exe`, the `Role` and simulated-flag gate runs once at entry to
-  `AActor::ProcessState`, not between mid-step state-change restarts. If a non-authority actor enters a step in a
+  `Engine.Actor.ProcessState`, not between mid-step state-change restarts. If a non-authority actor enters a step in a
   simulated state and transitions to a non-simulated state during that step, the current step finishes its restart
   loop and the gate skips execution starting on the next tick.
-- **Actor destruction check:** `AActor::ProcessState` checks both `bDeleteMe` and object pending-kill/destroyed
+- **Actor destruction check:** `Engine.Actor.ProcessState` checks both `bDeleteMe` and object pending-kill/destroyed
   status at entry and after each statement.
 - **Action-sequence gate observation:** `GearboxFramework.ActionSequence`'s `ProcessState` has no `Role` check; it
   gates on `bInitialized` being true and `bDoWorkFinished` being false at entry (before the latent poll) and before
@@ -143,8 +143,8 @@ only, 25 states), and `6` (both auto and simulated, 1 state: `WillowWeapon.Inact
 
 ## 4. `PushState`, action-gate clear, and latent calls inside `foreach` of state code
 
-Inspection of `AActor::ProcessState`, `UActionSequence::ProcessState`, native engine iterators (such as
-`AActor::AllActors`), and `DynArrayIterator` settles all three `foreach` `NotRead` stops in `yields()`.
+Inspection of `Engine.Actor.ProcessState`, `GearboxFramework.ActionSequence.ProcessState`, native engine iterators
+(such as `Engine.Actor.AllActors`), and `DynArrayIterator` settles all three `foreach` `NotRead` stops in `yields()`.
 
 ### Why the loop never needs to "survive" across a yield
 
