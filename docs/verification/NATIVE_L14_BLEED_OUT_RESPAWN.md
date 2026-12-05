@@ -75,7 +75,8 @@ Link 14 (`crates/ow-combat/src/run.rs`, `bleed_step` -> `bleed` -> `bleed_frame`
 | `WorldInfo.AllControllers`, `Actor.SetPhysics` | Bound in `ow-world` (`all_controllers.rs`, `set_physics.rs`) | `NATIVE_LINK6_AFTER_TAKE.md`, `NATIVE_ACTOR_SET_PHYSICS.md`, `NATIVE_FLOOR_TRACE_FLAGS.md` |
 | `SetInjuredDeadState`, `SetupInjuredInteraction`, `ShowScreenParticle`/`HideScreenParticle` helpers | Documented in sibling analyst PR (`#879`) | `NATIVE_L13_INJURED_TAIL.md` |
 | `Actor.SetCanTarget` | Documented in sibling analyst PR (`#851`) | `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` |
-| `ParticleSystemComponent.SetTemplate`, `ActivateSystem`, `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody` | Documented (not yet wired for Link 14) | `NATIVE_PARTICLE_ACTIVATION.md`, `NATIVE_LINK1_TAIL_SETTERS.md` |
+| `ParticleSystemComponent.SetTemplate`, `ActivateSystem` | Documented (awaiting Link 14 wiring) | `NATIVE_PARTICLE_ACTIVATION.md` |
+| `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`; `SetRBCollidesWithChannel` | `SetRBChannel` / `SetBlockRigidBody` have Off rules in `crates/ow-world/src/world/collision_setters.rs` (verify Link 14 harness registration); `SetRBCollidesWithChannel` has a presentation no-op in `crates/ow-combat/src/death.rs` | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.E + Section 3.3 below |
 | `WillowEffectCoordinator.HasEffect` | Documented (`PopEffect` was partial) | `NATIVE_RESPAWN_STATIONS.md` + Section 4.6 below |
 | **18 newly read / completed natives + `Actor.Trace` `WillowPlayerPawn` source virtual** | **Unread / partial / `NotPorted` on `origin/main`** | **Sections 2–4 below** |
 
@@ -84,9 +85,10 @@ Link 14 (`crates/ow-combat/src/run.rs`, `bleed_step` -> `bleed` -> `bleed_frame`
 ## 2. Group A — Pure Gameplay and State Bookkeeping Natives
 
 None of the ten natives in Group A require a headless presentation stand-in. Every `ParityMode::Off` contract below
-checks receiver and referenced object residency without loading (any unloaded object returns typed `NotRead` before any
-write), validates reflected property declarations and argument kinds (`VmError::Script` on mismatch), and dry-runs all
-heap/output writes before committing. `ParityMode::Reference` remains unchanged.
+checks residency only for objects whose fields are actually read on the path taken (any unloaded dereferenced object
+returns typed `NotRead` before any write), validates reflected property declarations and argument kinds (`VmError::Script`
+on mismatch), dry-runs all heap/output writes before committing, and marks any error raised after a committed mutation
+with `after_partial_writes`. `ParityMode::Reference` remains unchanged.
 
 ### 2.1 `WillowGame.Skill.GetSkillState()`
 - **Signature:** `ESkillState GetSkillState()` (returns `ByteProperty` with enum `SkillDefinition.ESkillState`).
@@ -116,32 +118,26 @@ heap/output writes before committing. `ParityMode::Reference` remains unchanged.
 
 ### 2.4 `WillowGame.WillowPlayerController.GetInjuredDefinition()`
 - **Signature:** `InjuredDefinition GetInjuredDefinition()`.
-- **Native behavior (`UNVERIFIED`):**
-  1. Reads `PlayerClass` (`PlayerClassDefinition`) on the `WillowPlayerController`. If `PlayerClass` is `None`, returns
-     `None`.
-  2. Checks the controller's `Pawn`. If `Pawn` is non-`None` and represents a vehicle (determined through the pawn's
-     vehicle-accessor virtual, which returns `None` for `WillowPlayerPawn` and returns the vehicle for vehicle pawns),
-     substitutes the vehicle's `Driver` pawn.
-  3. Checks whether the resolved pawn is a `WillowPlayerPawn` and whether its `UseInjuredDefinitionOverride` integer
-     counter is strictly greater than zero (`UNVERIFIED (fitted)` — matched across a small native subclass shift).
-  4. When that override counter is positive, requests the override definition from `PlayerClass`:
-     - If `PlayerClass.CharacterInjuredDefinitionOverride` is already non-`None`, returns it.
-     - Otherwise formats `PlayerClass.InjuredDefOverridePath` (`NameBasedObjectPath`); if the resulting path is
-       non-empty, synchronously loads that `InjuredDefinition` object, caches it in
-       `PlayerClass.CharacterInjuredDefinitionOverride`, and returns it (falling through if the load yields `None`).
-  5. Otherwise (override counter not positive, resolved pawn not a `WillowPlayerPawn`, or override resolution returned
-     `None`), returns `PlayerClass.CharacterInjuredDefinition`.
+- **Native behavior (`UNVERIFIED`):** Returns `None` when `WillowPlayerController.PlayerClass` is absent. Otherwise
+  inspects the controller's active pawn (unwrapping `Vehicle.Driver` when `Controller.Pawn` is a vehicle, whereas
+  `WillowPlayerPawn` uses itself directly). When that resolved pawn is a `WillowPlayerPawn` whose
+  `UseInjuredDefinitionOverride` counter (`UNVERIFIED (fitted)` across a small native subclass shift) is strictly
+  positive, native selects `PlayerClass.CharacterInjuredDefinitionOverride` if already populated, or otherwise formats
+  `PlayerClass.InjuredDefOverridePath` (`NameBasedObjectPath`) and—when non-empty—synchronously loads, caches into
+  `CharacterInjuredDefinitionOverride`, and returns that `InjuredDefinition`. Whenever the override counter is
+  non-positive, the resolved pawn is not a `WillowPlayerPawn`, or override resolution yields `None`, native returns
+  `PlayerClass.CharacterInjuredDefinition`.
 - **Off contract:**
-  - Require resident `WillowPlayerController`; read `PlayerClass`. If `None`, return `None`.
-  - Require resident `PlayerClass`. If `Controller.Pawn` is non-`None`, require it to be resident; if it is a `Vehicle`
-    subclass, read `Vehicle.Driver` and require a non-`None` driver to be resident.
-  - If the resolved pawn is a `WillowPlayerPawn`, read `UseInjuredDefinitionOverride`. If it is positive:
-    - Read `PlayerClass.CharacterInjuredDefinitionOverride`. If non-`None`, return it (resident check not required to
-      return the reference, or verify consistency with existing getter conventions).
-    - If `CharacterInjuredDefinitionOverride` is `None`, inspect `PlayerClass.InjuredDefOverridePath`: if empty, fall
-      through to `PlayerClass.CharacterInjuredDefinition`; if non-empty, refuse with typed `NotRead` (synchronous asset
-      load is a write) before mutating anything.
-  - Otherwise return `PlayerClass.CharacterInjuredDefinition`.
+  - Require a resident `WillowPlayerController` receiver and read `PlayerClass`. When `PlayerClass` is `None`, return
+    `None` immediately without inspecting `Controller.Pawn`.
+  - Require `PlayerClass` to be resident. When `Controller.Pawn` is non-`None`, require it to be resident; if it is a
+    `Vehicle` subclass, read `Vehicle.Driver` and require a non-`None` driver to be resident.
+  - When the resolved pawn is a `WillowPlayerPawn` with positive `UseInjuredDefinitionOverride`: return
+    `PlayerClass.CharacterInjuredDefinitionOverride` directly if non-`None` (merely returning the reference does not
+    dereference it, so residency is not required on the returned definition); if it is `None`, inspect
+    `PlayerClass.InjuredDefOverridePath`—fall through to `PlayerClass.CharacterInjuredDefinition` when empty, or refuse
+    write-free with typed `NotRead` (synchronous asset loading is a write) when non-empty.
+  - Otherwise return `PlayerClass.CharacterInjuredDefinition` (reference return only; zero writes).
 
 ### 2.5 `WillowGame.WillowHUD.GetHUDMovie()`
 - **Signature:** `WillowHUDGFxMovie GetHUDMovie()`.
@@ -152,101 +148,88 @@ heap/output writes before committing. `ParityMode::Reference` remains unchanged.
 
 ### 2.6 `WillowGame.WillowHUD.StartFade(float InOpacity, float InFadeDuration, optional Color InColor)`
 - **Signature:** `void StartFade(float InOpacity, float InFadeDuration, optional Color InColor)`.
-- **Native behavior (`UNVERIFIED`):** Pure reflected HUD fade state update (no render or GFx calls inside the native):
-  1. Copies the current `ScreenFadeOpacity` into `ScreenFadeStartOpacity`.
-  2. Writes `ScreenFadeOpacity` to `InOpacity`.
-  3. Writes `ScreenFadeDuration` to `InFadeDuration`.
-  4. Writes `ScreenFadeStartTime` to the current world's `WorldInfo.TimeSeconds`.
-  5. Writes `ScreenFadeColor` to `InColor` (defaulting to a zeroed `Object.Color` when omitted).
+- **Native behavior (`UNVERIFIED`):** Pure reflected HUD fade state update with no render or GFx calls: snapshots the
+  prior `ScreenFadeOpacity` into `ScreenFadeStartOpacity`, sets `ScreenFadeOpacity` to `InOpacity`,
+  `ScreenFadeDuration` to `InFadeDuration`, `ScreenFadeStartTime` to `WorldInfo.TimeSeconds`, and `ScreenFadeColor` to
+  `InColor` (defaulting to a zeroed `Core.Object.Color` when omitted).
 - **Off contract:**
   - Require resident `WillowHUD` receiver and resident `WorldInfo` (resolved from `Actor.WorldInfo` or the world
-    service; `LayerAbsent` if no world is present).
+    service; typed `LayerAbsent` if no world is present).
   - Validate `InOpacity` and `InFadeDuration` as finite floats (`VmError::Script` on type mismatch) and optional
     `InColor` as `Core.Object.Color` (default zeroed `Color` when omitted).
   - Preflight all five property writes (`ScreenFadeStartOpacity`, `ScreenFadeOpacity`, `ScreenFadeDuration`,
-    `ScreenFadeStartTime`, `ScreenFadeColor`) via `check_write_in` before committing all five.
+    `ScreenFadeStartTime`, `ScreenFadeColor`) via `check_write_in` before committing all five atomically.
 
 ### 2.7 `Engine.Pawn.SetAnchor(NavigationPoint NewAnchor)` (Completes `NATIVE_DOWN_TIMERS.md`)
 - **Signature:** `final native function SetAnchor(NavigationPoint NewAnchor)`.
 - **Native behavior (`UNVERIFIED`):** Completes the prose description in `NATIVE_DOWN_TIMERS.md` with exact reflected
-  property names to replace the `NotPorted` placeholder at `crates/ow-combat/src/go_down.rs:144`:
-  1. Reads the pawn's current `Anchor`. If `Anchor` is non-`None` and `Anchor.AnchoredPawn` equals the receiver pawn,
-     clears `Anchor.AnchoredPawn` to `None` and writes `Anchor.LastAnchoredPawnTime` to `WorldInfo.TimeSeconds`.
-  2. Writes the pawn's `Anchor` to `NewAnchor`.
-  3. If `NewAnchor` is non-`None`:
-     - Writes `Pawn.LastValidAnchorTime` to `WorldInfo.TimeSeconds`.
-     - Writes `Pawn.LastAnchor` to `NewAnchor`.
-     - Determines the effective controller: uses `Pawn.Controller` if non-`None`; otherwise, if `Pawn.DrivenVehicle` is
-       non-`None`, uses `DrivenVehicle.Controller`.
-     - If an effective controller exists and its `Controller.bIsHumanPlayer` flag is `true`, stops without modifying
-       `NewAnchor.AnchoredPawn`.
-     - Otherwise writes `NewAnchor.AnchoredPawn` to the receiver pawn.
+  property names for replacing the `NotPorted` placeholder in `crates/ow-combat/src/go_down.rs`:
+  - **Old-anchor release:** When the pawn's previous `Anchor` is non-`None` and its `AnchoredPawn` points back to this
+    pawn, clears `OldAnchor.AnchoredPawn` to `None` and records `WorldInfo.TimeSeconds` in
+    `OldAnchor.LastAnchoredPawnTime`.
+  - **New-anchor assignment:** Always writes `Pawn.Anchor = NewAnchor`. When `NewAnchor` is non-`None`, also records
+    `WorldInfo.TimeSeconds` in `Pawn.LastValidAnchorTime` and `NewAnchor` in `Pawn.LastAnchor`, and writes
+    `NewAnchor.AnchoredPawn = Pawn` unless the pawn's effective controller (`Pawn.Controller`, or `DrivenVehicle.Controller`
+    when `Pawn.Controller` is absent and `Pawn.DrivenVehicle` is present) exists with `Controller.bIsHumanPlayer` true.
 - **Off contract:**
-  - Require resident `Pawn` receiver, resident `WorldInfo` (for `TimeSeconds`), resident current `Anchor` if non-`None`,
-    resident `NewAnchor` if non-`None` (validating it is `Engine.NavigationPoint` or `None`), and resident effective
-    controller (and `DrivenVehicle` when `Pawn.Controller` is `None` and `DrivenVehicle` is non-`None`) before any
+  - Require resident `Pawn` receiver, resident `WorldInfo` (when `OldAnchor` or `NewAnchor` requires `TimeSeconds`),
+    resident previous `Anchor` if non-`None`, resident `NewAnchor` if non-`None` (validating `Engine.NavigationPoint`
+    or `None`), and resident `DrivenVehicle` / effective controller whenever inspected for `bIsHumanPlayer` before any
     write.
   - Preflight every affected property write (`OldAnchor.AnchoredPawn`, `OldAnchor.LastAnchoredPawnTime`, `Pawn.Anchor`,
     `Pawn.LastValidAnchorTime`, `Pawn.LastAnchor`, and `NewAnchor.AnchoredPawn` when applicable) via `check_write_in`,
-    then commit in order.
+    then commit in order (marking any post-write failure `after_partial_writes`).
 
 ### 2.8 `WillowGame.WillowGlobals.GetVehicleLifetimeManager()` (Completes `NATIVE_GO_DOWN_PATH.md`)
 - **Signature:** `VehicleLifetimeManager GetVehicleLifetimeManager()`.
-- **Native behavior (`UNVERIFIED`):** Resolves the unread lazy creation noted at `crates/ow-combat/src/go_down.rs:163`:
-  1. Reads `WillowGlobals.TheVehicleLifetimeManager`.
-  2. If `TheVehicleLifetimeManager` is `None`, a live world exists, and the world's `NetMode` is not `NM_Client`:
-     - Spawns a `WillowGame.VehicleLifetimeManager` actor at zero location and zero rotation with no owner, no template,
-       and default collision flags.
-     - Stores the spawned actor in `WillowGlobals.TheVehicleLifetimeManager`.
-     - Initializes the new manager: sets its `Initialized` flag to `true` and its `Actor.bNetDirty` flag to `true`.
-  3. Returns `WillowGlobals.TheVehicleLifetimeManager` (which remains `None` on a client when unset).
+- **Native behavior (`UNVERIFIED`):** Resolves the unread lazy creation noted in `crates/ow-combat/src/go_down.rs`:
+  returns `WillowGlobals.TheVehicleLifetimeManager` directly when already populated. When it is `None`, a live world
+  exists, and `WorldInfo.NetMode` is not `NM_Client`, native spawns a `WillowGame.VehicleLifetimeManager` actor at the
+  origin with zero rotation and default collision, stores it in `WillowGlobals.TheVehicleLifetimeManager`, marks
+  `Initialized` and `Actor.bNetDirty` true, and returns it; on `NM_Client` (or without a world), it remains `None`.
 - **Off contract:**
   - Require resident `WillowGlobals` receiver; read `TheVehicleLifetimeManager`. If already non-`None`, return it
-    immediately.
-  - When `None`, require resident `WorldInfo` and read `NetMode` (by enum name `NM_Client`, never a hardcoded integer).
-    If `NM_Client`, return `None` with no write.
-  - Otherwise require the actor spawning service (`ow-world::actors`, `LayerAbsent` if absent), confirm the
-    `WillowGame.VehicleLifetimeManager` class is registered and load-free to spawn, preflight the write to
-    `WillowGlobals.TheVehicleLifetimeManager`, spawn the actor through `ow_world::actors::spawn`, set `Initialized` and
-    `bNetDirty` to `true`, store it in `TheVehicleLifetimeManager`, and return it.
+    immediately without inspecting `WorldInfo`.
+  - When `None`, require resident `WorldInfo` and check `NetMode` by enum name `NM_Client` (never a hardcoded integer);
+    on `NM_Client`, return `None` with zero writes.
+  - Otherwise require the actor spawning service (`ow-world::actors`, typed `LayerAbsent` if absent), confirm
+    `WillowGame.VehicleLifetimeManager` is registered and load-free to spawn, preflight the write to
+    `WillowGlobals.TheVehicleLifetimeManager`, spawn via `ow_world::actors::spawn`, set `Initialized` and `bNetDirty` to
+    `true`, store it in `TheVehicleLifetimeManager`, and return it (marking any error after actor creation
+    `after_partial_writes`).
   - Note: in Link 14 (`WillowPlayerController.SetCinematicMode(false)` -> `NotifySetCinematicMode(false)`), the newly
     created manager has an empty `AllVehicles` array, so `NotifySetCinematicMode` immediately completes as a pure no-op.
 
 ### 2.9 `WillowGame.VehicleLifetimeManager.NotifySetCinematicMode(bool bInCinematicMode)`
 - **Signature:** `void NotifySetCinematicMode(bool bInCinematicMode)`.
-- **Native behavior (`UNVERIFIED`):** Iterates every entry in `VehicleLifetimeManager.AllVehicles` in index order. For
-  each non-`None` vehicle whose `Actor.bHidden` differs from `bInCinematicMode`, invokes the actor's `SetHidden` virtual
-  with `bInCinematicMode`. When `AllVehicles` is empty, does nothing.
+- **Native behavior (`UNVERIFIED`):** For each non-`None` entry in `VehicleLifetimeManager.AllVehicles` (in index order)
+  whose `Actor.bHidden` differs from `bInCinematicMode`, invokes `SetHidden(bInCinematicMode)`. Does nothing when
+  `AllVehicles` has no non-`None` entries or all entries already match.
 - **Off contract:**
   - Require resident `VehicleLifetimeManager` receiver and validate `bInCinematicMode` as a bool and `AllVehicles` as an
     array of object references.
-  - If `AllVehicles` has no non-`None` entries, return `None` cleanly with zero writes.
-  - If any non-`None` vehicle entry exists, require every non-`None` vehicle to be resident and read its `bHidden`
-    before mutating anything. If every vehicle already matches `bInCinematicMode`, return `None`. Otherwise apply the
-    existing `Actor.SetHidden` Off contract (including `HeadlessPresentation` gating when component refresh is needed;
-    refuse with `NotPorted` before any write if `HeadlessPresentation` is off and any vehicle requires a change).
+  - If `AllVehicles` has no non-`None` entries, return cleanly with zero writes.
+  - Otherwise require every non-`None` vehicle to be resident and preflight `Actor.SetHidden(bInCinematicMode)` (including
+    `HeadlessPresentation` gating when component refresh is needed) across every vehicle whose `bHidden` differs before
+    mutating any vehicle; refuse with `NotPorted` write-free if `HeadlessPresentation` is off and any vehicle requires a
+    change. Once preflight succeeds, commit in order (marking any unexpected post-write error `after_partial_writes`).
 
 ### 2.10 `Engine.WorldInfo.GetStreamingPersistentMapName()`
 - **Signature:** `name GetStreamingPersistentMapName()`.
-- **Native behavior (`UNVERIFIED`):**
-  1. Resolves the persistent level object via `WorldInfo`'s persistent-level helper:
-     - If `WorldInfo.CommittedPersistentLevel` is non-`None`, uses it.
-     - Otherwise scans `WorldInfo.StreamingLevels` in order for the first non-`None` entry that is an
-       `Engine.LevelStreamingPersistent` and uses its `LoadedLevel` object.
-     - Otherwise falls back to the world's `PersistentLevel`.
-  2. Walks the outer chain of that level object to its outermost object (the map package) and returns that outermost
-     object's `FName` (or the literal name `'<uninitialized>'` if the outermost object is uninitialized).
+- **Native behavior (`UNVERIFIED`):** Resolves the persistent level in priority order: `WorldInfo.CommittedPersistentLevel`
+  when non-`None`; otherwise the `LoadedLevel` of the first non-`None` `Engine.LevelStreamingPersistent` entry in
+  `WorldInfo.StreamingLevels`; otherwise the world's `PersistentLevel`. Walks that level's outer chain to its outermost
+  package object and returns that object's `FName` (or `'<uninitialized>'` if uninitialized).
 - **Link 14 caller:** `WillowPlayerPawn.NotifyTeleported` calls `WillowGameReplicationInfo.InColiseumGameplayMap`, which
   compares `WorldInfo.GetStreamingPersistentMapName()` against Coliseum map names.
 - **Off contract:**
   - Require resident `WorldInfo` receiver.
-  - If `CommittedPersistentLevel` is non-`None`, require it resident and walk its outer chain to return the outermost
-    name.
-  - Else scan `StreamingLevels` (requiring each non-`None` entry to be resident): if an
-    `Engine.LevelStreamingPersistent` entry is found, require its `LoadedLevel` to be non-`None` and resident and return
-    its outermost object name (refusing with typed `NotRead` if `LoadedLevel` is `None`).
-  - Else use the world's persistent level / map package outermost name (from the world service or `WorldInfo`'s
-    outermost object name; if the headless world has no persistent map name configured, return typed `LayerAbsent`).
+  - If `CommittedPersistentLevel` is non-`None`, require it resident and return its outermost object name.
+  - Otherwise scan `StreamingLevels` (requiring each non-`None` entry to be resident): on the first
+    `Engine.LevelStreamingPersistent` entry, require its `LoadedLevel` to be non-`None` and resident and return its
+    outermost name (refusing write-free with typed `NotRead` if `LoadedLevel` is `None` or unloaded).
+  - Otherwise return the world's persistent level / map package outermost name (from the world service or `WorldInfo`'s
+    outermost object; typed `LayerAbsent` if no persistent map name is configured).
 
 ---
 
@@ -272,49 +255,38 @@ heap/output writes before committing. `ParityMode::Reference` remains unchanged.
 ### 3.2 `Engine.SkeletalMeshComponent.GetBoneLocation(name BoneName, optional int Space)`
 - **Signature:** `vector GetBoneLocation(name BoneName, optional int Space)` (`Space` defaults to `0` = world space;
   `1` = component space).
-- **Native behavior (`UNVERIFIED`):**
-  1. If `BoneName` is `None` or `SkeletalMesh` (`UNVERIFIED (fitted)` across `PrimitiveComponent` native shift) is
-     `None`, returns the zero vector `(0, 0, 0)`.
-  2. Looks up `BoneName` in `SkeletalMesh`'s reference-skeleton bone-name map. If not found, returns `(0, 0, 0)`.
-  3. When `Space` equals `1` (component space):
-     - If `ParentAnimComponent` is `None`: returns the translation component of the resolved bone entry in `SpaceBases`.
-     - If `ParentAnimComponent` is non-`None`: maps the resolved bone index through `ParentBoneMap`; if the mapped index
-       is in range and not `-1`, returns the translation component of that entry in `ParentAnimComponent.SpaceBases`,
-       else returns `(0, 0, 0)`.
-  4. When `Space` does not equal `1` (world space, including default `0`):
-     - Builds the bone's component-space transform from `SpaceBases` (or via `ParentAnimComponent` and `ParentBoneMap`
-       when `ParentAnimComponent` is set), multiplies it by the component's `LocalToWorld` matrix, and returns the
-       resulting world-space translation.
-     - If `SpaceBases` is empty or the resolved bone index is out of bounds, the bone-matrix helper returns the identity
-       matrix, whose translation is `(0, 0, 0)`.
+- **Native behavior (`UNVERIFIED`):** Returns `(0, 0, 0)` whenever `BoneName` is `None`, `SkeletalMesh`
+  (`UNVERIFIED (fitted)` across `PrimitiveComponent` native shift) is `None`, or `BoneName` is absent from
+  `SkeletalMesh`'s reference-skeleton bone map. Otherwise resolves the bone transform from `SpaceBases` (or via
+  `ParentAnimComponent` and `ParentBoneMap` when `ParentAnimComponent` is set, returning `(0, 0, 0)` if the mapped index
+  is out of range or `-1`; returning the identity transform / `(0, 0, 0)` translation when `SpaceBases` is empty or the
+  index is out of bounds). For `Space == 1`, returns that component-space translation directly; for any other `Space`
+  (including default `0`), transforms the bone matrix by `LocalToWorld` and returns its world-space translation.
 - **Link 14 callers:** `WillowPlayerPawn.GetInjuredDeadCameraView` and `GetInjuredDeadCameraValues` call
   `Mesh.GetBoneLocation('Hips')` (with default `Space = 0`).
 - **Off contract:**
   - Require resident `SkeletalMeshComponent` receiver; validate `BoneName` as a name and optional `Space` as an int
     (default `0`).
   - If `BoneName` is `None` or `SkeletalMesh` is `None`, return the zero `Core.Object.Vector` `(0, 0, 0)` cleanly.
-  - When `SkeletalMesh` is non-`None`: require it resident. If `SpaceBases` is empty (no skeletal animation pose has been
-    evaluated in the headless world), either:
-    - **Strict default (without a headless pose stand-in):** refuse with typed `LayerAbsent` (layer: skeletal animation /
-      bone pose evaluation) so the headless world never silently pretends a skeletal mesh is posed at the world origin;
-      **or**
-    - **Under approved Hub ruling L14-R1 (Section 5, `2026-12-05-11`):** allow `GetBoneLocation` on a headless pawn with unpopulated
-      `SpaceBases` to return the component's owner `Location` (or `(0, 0, 0)` matching native's unpopulated-`SpaceBases`
-      fallback) with an explicit `harness input:` log line when `HeadlessPresentation` is enabled, since Link 14 uses
-      `GetBoneLocation` solely to place the death camera.
+  - When `SkeletalMesh` is non-`None`: require it resident. When `SpaceBases` is empty (no skeletal animation pose has
+    been evaluated in the headless world):
+    - **With `HeadlessPresentation` off:** refuse with typed `LayerAbsent` (layer: skeletal animation / bone pose
+      evaluation) so the headless world never silently pretends a skeletal mesh is posed at the world origin.
+    - **Under approved Hub ruling L14-R1 (Section 5, `2026-12-05-11`, `HeadlessPresentation` enabled):** return
+      `(0, 0, 0)` (matching native's unpopulated-`SpaceBases` fallback) and log one `harness input:` line.
 
 ### 3.3 `Engine.PrimitiveComponent.SetRBCollidesWithChannel(ERBCollisionChannel Channel, bool bNewCollides)`
 - **Signature:** `final native function SetRBCollidesWithChannel(ERBCollisionChannel Channel, bool bNewCollides)`.
-- **Native behavior (`UNVERIFIED`):**
-  1. Updates the channel flag corresponding to `Channel` inside `RBCollideWithChannels`
-     (`PrimitiveComponent.RBCollisionChannelContainer`): sets that channel flag when `bNewCollides` is `true`, clears
-     it when `false`.
-  2. Invokes the component's rigid-body collision-channel update virtual (the same post-write physics-scene sync step as
-     `SetRBChannel` and `SetBlockRigidBody` in `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.E, which pushes the updated
-     channel flags to live PhysX bodies if a rigid-body instance exists and does nothing when no physics body exists).
+- **Native behavior (`UNVERIFIED`):** Updates the channel flag corresponding to `Channel` inside `RBCollideWithChannels`
+  (`PrimitiveComponent.RBCollisionChannelContainer`) to `bNewCollides`, then invokes the component's rigid-body
+  collision-channel sync virtual (pushing updated flags to any live PhysX body, and doing nothing when no physics body
+  exists — the same post-write sync pattern as `SetRBChannel` and `SetBlockRigidBody` in
+  `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.E).
 - **Link 14 callers:** `InjuredDeadInitRagdoll` (`SetRBCollidesWithChannel(RBCC_Default, true)` and
   `SetRBCollidesWithChannel(RBCC_Pawn, true)`) and `InjuredDeadTermRagdoll` (clears channels `0`, `2`, `3`).
 - **Off contract:**
+  - Replaces the blanket presentation no-op in `crates/ow-combat/src/death.rs` in `ParityMode::Off` (leaving
+    `ParityMode::Reference` unchanged).
   - Require resident `PrimitiveComponent` receiver; validate `Channel` as a byte within the declared
     `ERBCollisionChannel` range (mapped to the declared bool field in `RBCollisionChannelContainer`) and `bNewCollides`
     as a bool.
@@ -333,115 +305,97 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
 
 ### 4.1 `Engine.MaterialInterface.GetMaterial()`
 - **Signature:** `Material GetMaterial()`.
-- **Native behavior (`UNVERIFIED`):**
-  - Dispatches through `MaterialInterface`'s virtual `GetMaterial` slot.
-  - On `Engine.MaterialInstance` and `Engine.MaterialInstanceConstant` (which share the same implementation):
-    1. Checks `ReentrantFlag` on the material instance (cycle guard). If already set, returns `GEngine.DefaultMaterial`
-       (or `None` if no `Engine` object exists).
-    2. Sets `ReentrantFlag` to `true`.
-    3. If `Parent` is `None`, resolves to `GEngine.DefaultMaterial` (or `None` if no `Engine` object exists);
-       otherwise recursively calls `Parent.GetMaterial()`.
-    4. Clears `ReentrantFlag` back to `false` and returns the resolved `Material`.
-  - On `Engine.Material` itself, the base `Material` class returns `Self` (standard UE3 `UMaterial::GetMaterial`; base
-    `UMaterial` virtual address was not separately decompiled and stays `UNVERIFIED`).
+- **Native behavior (`UNVERIFIED`):** Dispatches through `MaterialInterface`'s virtual `GetMaterial` method. On
+  `Engine.MaterialInstance` and `Engine.MaterialInstanceConstant` (shared implementation), resolves the base `Material`
+  by walking `Parent` while guarding against cycles via `ReentrantFlag` (restoring `ReentrantFlag` to `false` before
+  returning): when `Parent` is `None` or a cycle is encountered, returns `GEngine.DefaultMaterial` (or `None` when no
+  `Engine` exists). On `Engine.Material`, returns `Self` (standard UE3 behavior; base `UMaterial` virtual was not
+  separately decompiled and remains `UNVERIFIED`).
 - **Link 14 caller:** `WillowPlayerPawn.ShowScreenParticle` (via `SwitchToSidearm` when entering injured state).
 - **Off contract:**
   - Require resident receiver.
-  - On `Engine.Material` (when receiver is `Engine.Material`): return the receiver object with no writes.
-  - On `Engine.MaterialInstance` (and subclasses whose `GetMaterial` is inherited, including `MaterialInstanceConstant`):
-    walk `Parent` iteratively with an explicit visited-set cycle check (never mutating `ReentrantFlag` on the heap,
-    since the flag is strictly restored before return). Require each visited `MaterialInstance` to be resident; stop and
-    return the reached `Engine.Material` object. If `Parent` is `None` or a cycle is detected, return
-    `Engine.DefaultMaterial` if an `Engine` object with a resident `DefaultMaterial` is available, else refuse with
-    typed `NotRead` (or return `None` when `DefaultMaterial` is explicitly `None`). On any other `MaterialInterface`
-    subclass whose virtual was not read, refuse with typed `NotRead`.
+  - On `Engine.Material`: return the receiver with zero writes.
+  - On `Engine.MaterialInstance` (and subclasses inheriting it, including `MaterialInstanceConstant`): walk `Parent`
+    iteratively with a visited-set cycle check (never mutating `ReentrantFlag` on the heap, since native restores it
+    before return), requiring each visited `MaterialInstance` to be resident and returning the reached `Engine.Material`.
+    When `Parent` is `None` or a cycle is detected, return `Engine.DefaultMaterial` if an `Engine` with a resident
+    `DefaultMaterial` (or explicit `None`) is available, else refuse with typed `NotRead`. On any other
+    `MaterialInterface` subclass whose virtual was not read, refuse with typed `NotRead`.
 
 ### 4.2 `Engine.ParticleSystemComponent.DeactivateSystem()`
 - **Signature:** `native function DeactivateSystem()`.
-- **Native behavior (`UNVERIFIED`):**
-  1. If the component is a class default or archetype template object, returns immediately with no writes.
-  2. Sets `bSuppressSpawning` to `true`, sets `bWasDeactivated` to `true`, and clears `bCheckForKillWhileIdle` to
-     `false` (`UNVERIFIED (fitted)` across `PrimitiveComponent` native shift).
-  3. Iterates live native `EmitterInstances`: stops or tears down each emitter instance (destroying instances flagged
-     for immediate removal and clearing their slot).
-  4. Runs the template stop-audio helper (posting `StopAudioEvent` / `StopLoopingAudioEvent` when `AudioEnabled` is
-     set, clearing `bStartEventPlayed` and `LoopingAkPlayingInfo`, as in `NATIVE_PARTICLE_ACTIVATION.md` §3 step 4).
-  5. Updates `PrimitiveComponent.LastRenderTime` (`UNVERIFIED (fitted)` across `PrimitiveComponent` native shift) to
-     `WorldInfo.TimeSeconds`.
+- **Native behavior (`UNVERIFIED`):** Does nothing on a class-default or archetype template object. On a live instance,
+  sets `bSuppressSpawning` and `bWasDeactivated` to `true`, clears `bCheckForKillWhileIdle` to `false`
+  (`UNVERIFIED (fitted)` across `PrimitiveComponent` native shift), stops or tears down live native `EmitterInstances`,
+  runs the template stop-audio helper (posting `StopAudioEvent` / `StopLoopingAudioEvent` when `AudioEnabled` is set,
+  clearing `bStartEventPlayed` and `LoopingAkPlayingInfo`, as in `NATIVE_PARTICLE_ACTIVATION.md` §3), and updates
+  `PrimitiveComponent.LastRenderTime` (`UNVERIFIED (fitted)`) to `WorldInfo.TimeSeconds`.
 - **Link 14 caller:** `WillowPlayerPawn.HideScreenParticle` (called from `ClearInjuredState` during
   `StartInjuredDeathSequence` and `ResurrectPlayer`).
 - **Off contract:**
-  - Require resident `ParticleSystemComponent` receiver and resident `WorldInfo` (for `TimeSeconds`), and validate
-    `bSuppressSpawning`, `bWasDeactivated`, `bCheckForKillWhileIdle`, `LastRenderTime`, and `EmitterInstances`.
-  - If the component is a template/default object, return cleanly with zero writes.
-  - Preflight writes to `bSuppressSpawning` (`true`), `bWasDeactivated` (`true`), `bCheckForKillWhileIdle` (`false`),
-    and `LastRenderTime` (`WorldInfo.TimeSeconds`).
-  - If `HeadlessPresentation` is **off**, refuse with typed `NotPorted` (particle emitter teardown and audio stop)
-    before writing anything.
-  - Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), commit those four reflected property writes,
-    skip native emitter-instance teardown and Wwise particle stop-audio, and log one `harness input:` line.
+  - Require resident `ParticleSystemComponent` receiver and validate `bSuppressSpawning`, `bWasDeactivated`,
+    `bCheckForKillWhileIdle`, `LastRenderTime`, and `EmitterInstances`. When the component is a template/default object,
+    return cleanly with zero writes.
+  - Otherwise require resident `WorldInfo` (for `TimeSeconds`), preflight writes to `bSuppressSpawning` (`true`),
+    `bWasDeactivated` (`true`), `bCheckForKillWhileIdle` (`false`), and `LastRenderTime` (`WorldInfo.TimeSeconds`), and
+    refuse with typed `NotPorted` write-free when `HeadlessPresentation` is off.
+  - Under approved Hub ruling **L14-R2** (`2026-12-05-11`, `HeadlessPresentation` enabled), commit those four reflected
+    writes atomically, skip native emitter-instance teardown and Wwise particle stop-audio, and log one `harness input:`
+    line.
 
 ### 4.3 `Engine.Emitter.SetTemplate(ParticleSystem NewTemplate, optional bool bDestroyOnFinish)`
 - **Signature:** `final native function SetTemplate(ParticleSystem NewTemplate, optional bool bDestroyOnFinish)`.
-- **Native behavior (`UNVERIFIED`):**
-  1. Reads `Emitter.ParticleSystemComponent`. If non-`None`:
-     - Invokes `ParticleSystemComponent.SetTemplate(NewTemplate)` wrapped in a component reattach context.
-     - If `Emitter.bPostUpdateTickGroup` is `true`, sets the `ParticleSystemComponent`'s tick group to
-       `TG_PostUpdateWork`.
-  2. Writes `Emitter.bDestroyOnSystemFinish` to `bDestroyOnFinish` (defaults to `false` when omitted).
+- **Native behavior (`UNVERIFIED`):** When `Emitter.ParticleSystemComponent` is non-`None`, invokes
+  `ParticleSystemComponent.SetTemplate(NewTemplate)` inside a component reattach context and, when
+  `Emitter.bPostUpdateTickGroup` is true, sets the component's `TickGroup` to `TG_PostUpdateWork`. Always updates
+  `Emitter.bDestroyOnSystemFinish` to `bDestroyOnFinish` (default `false`).
 - **Link 14 caller:** `WillowPlayerPawn.SpawnTeleportEffectAtCurrentLocation` -> `SpawnTeleportEffect` spawns a
   `WillowReplicatedEmitter` via `Actor.SpawnForMap` and calls `WillowReplicatedEmitter.SetTemplate`, which updates
   `EmitterTemplate` fields in UnrealScript and calls `Super.SetTemplate` (`Engine.Emitter.SetTemplate`).
 - **Off contract:**
   - Require resident `Emitter` receiver; validate `NewTemplate` (object or `None`), optional `bDestroyOnFinish` (bool,
     default `false`), `ParticleSystemComponent`, `bPostUpdateTickGroup`, and `bDestroyOnSystemFinish`.
-  - Preflight write to `bDestroyOnSystemFinish`.
-  - If `ParticleSystemComponent` is `None`: commit `bDestroyOnSystemFinish` and return cleanly (no stand-in needed).
-  - If `ParticleSystemComponent` is non-`None`: require it resident. If `HeadlessPresentation` is **off**, refuse with
-    typed `NotPorted` (delegating to `ParticleSystemComponent.SetTemplate` / reattach context) before writing anything.
-    Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), write `bDestroyOnSystemFinish`, update
-    `ParticleSystemComponent.Template` to `NewTemplate` (preflighted first), skip particle activation / render reattach,
-    and log one `harness input:` line.
+  - Preflight the write to `bDestroyOnSystemFinish`. When `ParticleSystemComponent` is `None`, commit
+    `bDestroyOnSystemFinish` and return cleanly with no stand-in needed.
+  - When `ParticleSystemComponent` is non-`None`, require it resident. With `HeadlessPresentation` off, refuse with
+    typed `NotPorted` before any write. Under approved Hub ruling **L14-R2** (`2026-12-05-11`, `HeadlessPresentation`
+    enabled), preflight and commit `ParticleSystemComponent.Template = NewTemplate`, `ParticleSystemComponent.TickGroup
+    = TG_PostUpdateWork` (when `bPostUpdateTickGroup` is true), and `Emitter.bDestroyOnSystemFinish`, skip particle
+    activation and render reattach, and log one `harness input:` line.
 
 ### 4.4 `Engine.EmitterPool.SpawnEmitter(...)`
 - **Signature:** `ParticleSystemComponent SpawnEmitter(ParticleSystem EmitterTemplate, vector SpawnLocation, optional
   rotator SpawnRotation, optional Actor AttachToActor, optional Actor InInstigator, optional int MaxDLEPooledReuses,
   optional bool bInheritScaleFromBase, optional bool bCanBeReclaimed)` (`bCanBeReclaimed` defaults to `true`;
   `bInheritScaleFromBase` defaults to `false`; `SpawnRotation` defaults to zero).
-- **Native behavior (`UNVERIFIED`):**
-  1. If `EmitterTemplate` is `None`, returns `None` immediately with no side effects.
-  2. If `AttachToActor` is non-`None`, checks whether `AttachToActor` is `bStatic` or lacks `bMovable`; if so, ignores
-     the attachment (`AttachToActor` treated as `None`).
-  3. Acquires a pooled `ParticleSystemComponent` (or creates one from `PSCTemplate`), optionally appends an
-     `EmitterBaseInfo` entry to `EmitterPool.RelativePSCs` storing the relative location/rotation offset and
-     `bInheritScaleFromBase` when `AttachToActor` is valid, sets `LightEnvironmentSharedInstigator` and
-     `MaxLightEnvironmentPooledReuses` (falling back to the class default when `<= 0`), applies transform, attaches and
-     activates the component, sets `bCheckForKillWhileIdle` and `OnSystemFinished` bookkeeping, and returns the
-     component.
+- **Native behavior (`UNVERIFIED`):** Returns `None` with no side effects when `EmitterTemplate` is `None`. Otherwise
+  acquires or creates a pooled `ParticleSystemComponent` from `PSCTemplate`, ignores `AttachToActor` if it is `bStatic`
+  or lacks `bMovable` (otherwise recording a `RelativePSCs` entry with relative offset and `bInheritScaleFromBase`),
+  configures `LightEnvironmentSharedInstigator` and `MaxLightEnvironmentPooledReuses` (falling back to the class default
+  when non-positive), attaches and activates the component, updates `bCheckForKillWhileIdle` / `OnSystemFinished`, and
+  returns the component.
 - **Off contract:**
   - Require resident `EmitterPool` receiver; validate argument types and defaults.
-  - If `EmitterTemplate` is `None`, return `None` cleanly with zero writes (no stand-in needed).
-  - If `EmitterTemplate` is non-`None`: when `HeadlessPresentation` is **off**, refuse with typed `NotPorted` before
-    writing anything. Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), return `None` with zero
-    heap writes and log one `harness input:` line (callers guard the returned `ParticleSystemComponent` against `None`).
+  - When `EmitterTemplate` is `None`, return `None` cleanly with zero writes (no stand-in needed).
+  - When `EmitterTemplate` is non-`None`, refuse with typed `NotPorted` write-free if `HeadlessPresentation` is off;
+    under approved Hub ruling **L14-R2** (`2026-12-05-11`, `HeadlessPresentation` enabled), return `None` with zero heap
+    writes and log one `harness input:` line (callers guard the return value against `None`).
 
 ### 4.5 `Engine.WorldSoundManager.StaticPlayWorldAkEvent(...)`
 - **Signature:** `static final native function AkPlayingInfo StaticPlayWorldAkEvent(AkEvent InSoundCue, vector
   SoundLocation, optional bool bNotReplicated, optional bool bNoRepToOwner, optional bool bNoRepToRelevant, optional
   AkSwitch InSwitch)`.
-- **Native behavior (`UNVERIFIED`):**
-  1. If `InSoundCue` is `None`, returns a zeroed `AkPlayingInfo` immediately with no side effects.
-  2. Obtains the world's `WorldSoundManager` singleton actor (spawning it from `WorldSoundManagerClassName` if absent
-     and audio is active). If unavailable or pending kill, returns a zeroed `AkPlayingInfo`.
-  3. Delegates directly to the same Wwise audio playback and replication routine used by `Actor.PlayAkEvent` at
-     `SoundLocation` and returns its `AkPlayingInfo`.
+- **Native behavior (`UNVERIFIED`):** Returns a zeroed `AkPlayingInfo` with no side effects when `InSoundCue` is `None`
+  or when the world's `WorldSoundManager` singleton is unavailable or pending kill (spawning from
+  `WorldSoundManagerClassName` if absent and audio is active). Otherwise delegates to the same Wwise playback and
+  replication path as `Actor.PlayAkEvent` at `SoundLocation` and returns its `AkPlayingInfo`.
 - **Link 14 caller:** `WillowPlayerPawn.NotifyTeleported` -> `SetCinematicMode` / teleport audio cue.
 - **Off contract:**
   - Validate argument types and `AkPlayingInfo` return struct layout.
-  - If `InSoundCue` is `None`, return a zeroed `AkPlayingInfo` with zero writes (no stand-in needed).
-  - If `InSoundCue` is non-`None`: when `HeadlessPresentation` is **off**, refuse with typed `NotPorted` (Wwise audio
-    playback) before any write. Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), return a zeroed
-    `AkPlayingInfo` and log one `harness input:` line (mirroring `WillowPawn.StopSounds` and `Actor.PlayAkEvent`).
+  - When `InSoundCue` is `None`, return a zeroed `AkPlayingInfo` with zero writes (no stand-in needed).
+  - When `InSoundCue` is non-`None`, refuse with typed `NotPorted` write-free if `HeadlessPresentation` is off; under
+    approved Hub ruling **L14-R2** (`2026-12-05-11`, `HeadlessPresentation` enabled), return a zeroed `AkPlayingInfo`
+    and log one `harness input:` line (mirroring `WillowPawn.StopSounds` and `Actor.PlayAkEvent`).
 
 ### 4.6 `WillowGame.WillowEffectCoordinator.PushEffect` and `PopEffect` (Completes `NATIVE_RESPAWN_STATIONS.md` §3.4)
 - **Signatures:**
@@ -450,30 +404,21 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
     EffectCompleteDelegate)`
   - `bool PopEffect(Object Target, CoordinatedEffectDefinition TheDefinition, Object EffectOwner, optional bool
     IncludeChainedEffects)` (`IncludeChainedEffects` defaults to `true`).
-- **Native behavior of `PopEffect` (`UNVERIFIED`):**
-  1. If `Target` implements the coordinator target-proxy interface, unwraps it to the underlying target object.
-  2. Looks up `Target` in `WillowEffectCoordinator.Processes` without creating an entry.
-  3. If `TheDefinition` is non-`None` and `Target` has a process entry, resolves `TheDefinition`'s slot index in
-     `WillowEffectCoordinator.SupportedEffects` by name and searches the target's active effect list for a matching
-     `(SupportedEffects index, EffectOwner)` entry.
-  4. When found, sets the entry's popping/ending flag (`UNVERIFIED (fitted)`) and returns `true`. Otherwise returns
-     `false` with no writes. Note: the fourth parameter `IncludeChainedEffects` is parsed from the script stack and
-     forwarded to the native helper, which does not branch on it in the examined path (chained cleanup happens on tick).
-- **Native behavior of `PushEffect` (`UNVERIFIED`):**
-  1. Unwraps `Target` if it implements the coordinator target-proxy interface.
-  2. Returns `0.0` immediately with no side effects if `Target` is `None`, `TheDefinition` is `None`, `Target` is
-     pending kill, an active (non-popping) entry for `(Target, TheDefinition, EffectOwner)` already exists (via the
-     same check as `HasEffect`), `TheDefinition.bCensored` is set while censoring is enabled, or the resolved actor is
-     an authority/role-filtered non-replicated call (`bReplicated` set with `bViaReplication == false` on a simulated
-     proxy).
-  3. Ensures a `Processes` entry for `Target`, pops any mutually exclusive effect matching `TheDefinition.MutexName`,
-     inserts or replaces an effect slot sorted by `SupportedEffects` index, copies `EffectDuration`, flags
-     (`bHideInstanceDataParticles`, `bHidePawnWeaponParticleAttachments`), `IgnoreInstanceData`, and
-     `EffectCompleteDelegate`.
-  4. Attaches and activates particle effects (`ManagedParticles`), registers `ExternalComponents` and audio effects,
-     applies `OverrideMaterial` when set, triggers weapon-particle hide if `bHidePawnWeaponParticleAttachments` is set,
-     advances the effect to `EffectDuration * StartingPercent`, and returns the remaining duration
-     `EffectDuration * (1.0 - StartingPercent)` (clamped/advanced by the step helper).
+- **Native behavior of `PopEffect` (`UNVERIFIED`):** Unwraps `Target` when it implements the coordinator target-proxy
+  interface, looks up `Target` in `WillowEffectCoordinator.Processes` without creating an entry, and—when
+  `TheDefinition` is non-`None` and a process entry exists—searches for an active effect slot matching
+  `TheDefinition`'s index in `SupportedEffects` and `EffectOwner`. When found, sets the slot's popping/ending flag
+  (`UNVERIFIED (fitted)`) and returns `true`; otherwise returns `false` with zero writes. `IncludeChainedEffects` is
+  parsed and forwarded without branching on this path (chained cleanup occurs on tick).
+- **Native behavior of `PushEffect` (`UNVERIFIED`):** Unwraps `Target` through the target-proxy interface if
+  applicable. Returns `0.0` with zero side effects when `Target` or `TheDefinition` is `None`, `Target` is pending kill,
+  an active non-popping entry for `(Target, TheDefinition, EffectOwner)` already exists, `TheDefinition.bCensored` is
+  set while censoring is active, or role/replication filtering suppresses a non-replicated call on a simulated proxy.
+  Otherwise ensures a `Processes` entry for `Target`, pops any mutually exclusive effect matching
+  `TheDefinition.MutexName`, inserts or replaces the sorted effect slot (copying `EffectDuration`, flags,
+  `IgnoreInstanceData`, and `EffectCompleteDelegate`), attaches/activates managed particles, external components, audio,
+  and override material, advances the effect to `EffectDuration * StartingPercent`, and returns the remaining duration
+  `EffectDuration * (1.0 - StartingPercent)`.
 - **Link 14 callers:**
   - `CalcInjuredDeadCamera` (`PushEffect(Self, DigistructCoordinatedEffect, Self)`)
   - `PlayDeRezEffect` / `PlayRezEffect` (`PushEffect` on weapon/gear)
@@ -487,14 +432,16 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
     - `PopEffect`: when `Target` is `None`, `TheDefinition` is `None`, or `Processes` has no matching entry for
       `Target`, return `false` with zero writes.
   - **Active presentation paths (non-`None` `Target` and `TheDefinition`):**
-    - When `HeadlessPresentation` is **off**: `PushEffect` refuses with typed `NotPorted` (coordinated VFX/material/audio
-      stack) before writing; `PopEffect` refuses with typed `NotPorted` when a matching process entry exists (or returns
-      `false` when `Processes` is empty, consistent with `HasEffect` returning `false` on an empty `Processes` list).
-    - Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled): `PushEffect` validates resident `Target`
-      and `TheDefinition`, reads `TheDefinition.EffectDuration`, returns `EffectDuration * (1.0 - StartingPercent)`
-      (clamped at `0.0` if `StartingPercent >= 1.0`, or `0.0` if `EffectDuration <= 0.0`) without spawning managed
-      particles/audio/override materials, and logs one `harness input:` line; `PopEffect` returns `false` on an empty
-      `Processes` list (or clears a tracked headless marker if tracked) and logs one `harness input:` line.
+    - When `HeadlessPresentation` is off: `PushEffect` refuses with typed `NotPorted` before any write; `PopEffect`
+      returns `false` when `Processes` has no matching entry and refuses with typed `NotPorted` when a matching process
+      entry exists.
+    - Under approved Hub ruling **L14-R2** (`2026-12-05-11`, `HeadlessPresentation` enabled): `PushEffect` validates
+      resident `Target` and `TheDefinition`, reads `TheDefinition.EffectDuration`, returns
+      `max(0.0, EffectDuration * (1.0 - StartingPercent))` (clamped to `0.0` whenever `EffectDuration <= 0.0` or
+      `StartingPercent >= 1.0`) without spawning managed particles, audio, or override materials, and logs one
+      `harness input:` line; `PopEffect` returns `false` on an empty `Processes` list (consistent with `HasEffect`) and
+      refuses with typed `NotRead` if a pre-populated `Processes` entry is ever present without tracked slot metadata,
+      logging one `harness input:` line on headless presentation skips.
 
 ---
 
@@ -511,11 +458,13 @@ In `WillowPlayerPawn.ResurrectAtLocation`, UnrealScript calls:
 2. Immediately afterwards, `ResurrectAtLocation` runs `SetLocation(SpawnLoc)`, and **only if `SetLocation` returns
    `false`** does it fall back to `WPC.NoFailSetPawnLocation(Self, SpawnLoc)`.
 
-On `origin/main`, `crates/ow-combat/src/bleed_natives.rs:859` refuses `Actor.SetLocation` with `LayerAbsent` (when no
-collision model is installed) or `NotRead` (even when a no-geometry collision model is installed) whenever
-`bCollideWorld || (bCollideWhenPlacing && !is_client) || !bNoEncroachCheck`, because Hub ruling `2026-12-04-05`
-restricted `HeadlessNoGeometryTeleport` strictly to `NoFailSetPawnLocation` and `Actor.SetRotation`. Consequently,
-Link 14 would stop inside `Actor.SetLocation` and never reach `NoFailSetPawnLocation` or `NotifyTeleported`. Decision `2026-12-05-11` settles this:
+On `origin/main`, `crates/ow-combat/src/bleed_natives.rs` refuses `Actor.SetLocation` with `LayerAbsent` (when no
+collision model is installed) or `NotRead` (even when a no-geometry collision model is installed) whenever world
+collision, non-client placement collision, or encroachment checking is active (`bCollideWorld`, non-client
+`bCollideWhenPlacing`, or `bNoEncroachCheck` clear), because Hub ruling `2026-12-04-05` restricted
+`HeadlessNoGeometryTeleport` strictly to `NoFailSetPawnLocation` and `Actor.SetRotation`. Consequently, Link 14 would
+stop inside `Actor.SetLocation` and never reach `NoFailSetPawnLocation` or `NotifyTeleported`. Decision `2026-12-05-11`
+settles this:
 
 - **Approved Hub Ruling L14-R3 (`Actor.SetLocation` under `HeadlessNoGeometryTeleport`, Option A selected in `2026-12-05-11`):**
   - **Option A (Approved — headless no-geometry teleport):** When `HeadlessNoGeometryTeleport` is enabled **and** no
