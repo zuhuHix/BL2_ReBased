@@ -3838,3 +3838,76 @@ fn copy_gaps_rebuild_slot_with_multiple_non_slot_children_preserves_tail_and_fol
         vec![Some(new_root), Some(map[&blend]), Some(new_slot), Some(new_sibling)]
     );
 }
+
+/// Pre-Sol audit (#914): a node reachable through both `root.Children[0]` (copied) and unmapped `root.Children[1]`
+/// (external template) with `bParentNodeArrayBuilt = false` keeps distinct `Copy` vs `External` entries in
+/// `Plan::order_is_external`, so `build_tick_list` and step replay match without a post-write mismatch.
+#[test]
+fn copy_gaps_shared_node_in_root_slot_zero_and_extra_slot_matches_tick_list() {
+    let mut x = Fx::new();
+    let root = x.obj(TREE);
+    let a = x.obj(BLEND);
+    let b = x.obj(NODE);
+    x.children(root, &[Some(a), Some(b)]);
+    x.children(a, &[Some(b)]);
+    x.set(root, "bParentNodeArrayBuilt", Value::Bool(false));
+
+    let comp = x.component();
+    let (new_root, map) = instance_with_map(&mut x.vm, comp, root).unwrap();
+    assert_eq!(
+        Fx::list(&x.get(comp, "AnimTickArray")),
+        vec![Some(new_root), Some(map[&a]), Some(map[&b]), Some(b)],
+        "copy_b and external template b stay distinct in AnimTickArray"
+    );
+    assert_eq!(x.get(map[&b], "SkelComponent"), Value::Object(Some(comp)));
+    assert_eq!(x.get(b, "SkelComponent"), Value::Object(Some(comp)));
+}
+
+/// Pre-Sol audit (#914): when `bRebuildAnimTickArray == true`, `REBUILD` clears `AnimNodeSlot.Children[1..]` before
+/// `InitAnim` runs, so a dead child in `Children[1]` with `bCallScriptEventOnInit = true` (or a cycle back to the
+/// slot) must not falsely refuse or error in preflight.
+#[test]
+fn copy_gaps_rebuild_ignores_dead_slot_extra_children_in_anim_node_init_plan() {
+    let mut x = Fx::new();
+    let root = x.obj(TREE);
+    let slot = x.obj(SLOT);
+    let kept = x.obj(NODE);
+    let dead_on_init = x.obj(NODE);
+    x.set(dead_on_init, "bCallScriptEventOnInit", Value::Bool(true));
+    x.children(root, &[Some(slot)]);
+    // Slot 1 has a dead node with bCallScriptEventOnInit = true; slot 2 loops back to `slot` itself.
+    slots_of(
+        &mut x,
+        slot,
+        &[(Some(kept), 1.0, false, 1.0), (Some(dead_on_init), 0.0, false, 1.0), (Some(slot), 0.0, false, 1.0)],
+    );
+    x.set(root, "bRebuildAnimTickArray", Value::Bool(true));
+
+    let comp = x.component();
+    let (new_root, map) = instance_with_map(&mut x.vm, comp, root).unwrap();
+    assert_eq!(x.get(new_root, "bRebuildAnimTickArray"), Value::Bool(false));
+    assert_eq!(slot_field(&x, map[&slot], 0, "Anim"), Value::Object(Some(map[&kept])));
+    assert_eq!(slot_field(&x, map[&slot], 1, "Anim"), Value::Object(None));
+    assert_eq!(slot_field(&x, map[&slot], 2, "Anim"), Value::Object(None));
+}
+
+/// Pre-Sol audit (#914): mistyped `MorphNodePose.Target` (declared as int instead of scalar object) fails write-free
+/// in preflight rather than after copy writes inside `init_morph_nodes`.
+#[test]
+fn copy_gaps_mistyped_morph_target_refuses_write_free_in_preflight() {
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let mb_base = x.vm.space.classes.by_path(MORPH_BASE).unwrap();
+    let bad_pose_cls = class(
+        &mut x.vm,
+        MORPH_POSE,
+        mb_base,
+        &[("SkelComponent", o), ("Target", PropKind::Int), ("MorphName", PropKind::Name)],
+    );
+    let pose = x.vm.space.alloc(bad_pose_cls, "BadPose", None, Origin::Runtime).unwrap();
+    let t = diamond(&mut x);
+    x.set(t.root, "RootMorphNodes", Fx::objects(&[pose]));
+    let comp = x.component();
+    let err = refused_clean(&mut x, comp, t.root);
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error write-free, got {err:?}");
+}

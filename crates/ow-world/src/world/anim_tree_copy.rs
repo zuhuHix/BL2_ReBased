@@ -315,8 +315,10 @@ pub struct Plan {
     pub steps: Vec<crate::world::anim_node_init::Step>,
     /// The planned tick list, on template nodes.
     pub order: Vec<ObjRef>,
-    /// Nodes in `order` reached through unmapped `root.Children[1..]` (kept as external template refs in `build_tick_list`).
-    external_in_order: DetSet<ObjRef>,
+    /// Parallel to [`Plan::order`]: `true` when that tick-list position refers to an uncopied external/template node
+    /// (for example reached through unmapped `root.Children[1..]`), distinguishing it cleanly from a copied occurrence
+    /// of the same template node reached through `root.Children[0]`.
+    order_is_external: Vec<bool>,
     /// The F heads' planned builds, which their steps index.
     pub builds: Vec<crate::world::per_bone_weights::Build>,
     /// Step 5's planned arrays, on template controls.
@@ -477,40 +479,42 @@ fn planned_children(
     Ok(out)
 }
 
-/// Pure in-memory `BuildParentNodesArray` over the planned post-copy graph (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5).
+/// Pure in-memory `BuildParentNodesArray` over the planned post-copy graph (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5),
+/// iterative to match the rest of this module without Rust call-stack depth risk.
 fn planned_build_parents(
     vm: &Vm,
     template_root: ObjRef,
     tree: &DetSet<ObjRef>,
     rebuild: bool,
 ) -> Result<DetMap<PlannedNode, Vec<PlannedNode>>, VmError> {
+    enum Frame {
+        Enter(PlannedNode),
+        Attach { parent: PlannedNode, child: PlannedNode },
+    }
     let mut seen: DetSet<PlannedNode> = DetSet::new();
     let mut parents: DetMap<PlannedNode, Vec<PlannedNode>> = DetMap::new();
-    fn visit(
-        vm: &Vm,
-        cur: PlannedNode,
-        template_root: ObjRef,
-        tree: &DetSet<ObjRef>,
-        rebuild: bool,
-        seen: &mut DetSet<PlannedNode>,
-        parents: &mut DetMap<PlannedNode, Vec<PlannedNode>>,
-    ) -> Result<(), VmError> {
-        if !seen.insert(cur) {
-            return Ok(());
-        }
-        parents.insert(cur, Vec::new());
-        for child in planned_children(vm, cur, template_root, tree, rebuild)? {
-            if !seen.contains(&child) {
-                visit(vm, child, template_root, tree, rebuild, seen, parents)?;
+    let mut stack = vec![Frame::Enter(PlannedNode::Copy(template_root))];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(cur) => {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                parents.insert(cur, Vec::new());
+                let kids = planned_children(vm, cur, template_root, tree, rebuild)?;
+                for child in kids.into_iter().rev() {
+                    stack.push(Frame::Attach { parent: cur, child });
+                    stack.push(Frame::Enter(child));
+                }
             }
-            let list = parents.entry(child).or_default();
-            if !list.contains(&cur) {
-                list.push(cur);
+            Frame::Attach { parent, child } => {
+                let list = parents.entry(child).or_default();
+                if !list.contains(&parent) {
+                    list.push(parent);
+                }
             }
         }
-        Ok(())
     }
-    visit(vm, PlannedNode::Copy(template_root), template_root, tree, rebuild, &mut seen, &mut parents)?;
     Ok(parents)
 }
 
@@ -522,7 +526,7 @@ fn planned_tick_order(
     next_tag: i32,
     rebuild: bool,
     build_parents: bool,
-) -> Result<(Vec<ObjRef>, DetSet<ObjRef>), VmError> {
+) -> Result<(Vec<ObjRef>, Vec<bool>), VmError> {
     let rebuilt = if build_parents {
         Some(planned_build_parents(vm, template_root, tree, rebuild)?)
     } else {
@@ -530,7 +534,7 @@ fn planned_tick_order(
     };
     let root_node = PlannedNode::Copy(template_root);
     let mut list = vec![template_root];
-    let mut external_in_order = DetSet::new();
+    let mut order_is_external = vec![false];
     let mut listed: DetSet<PlannedNode> = DetSet::new();
     listed.insert(root_node);
     // Section 6 (`TAG_COLLISION`): any copied node whose NodeTickTag already equals next_tag counts as already tagged.
@@ -588,58 +592,10 @@ fn planned_tick_order(
         }
         listed.insert(c);
         list.push(c.raw());
-        if let PlannedNode::External(o) = c {
-            external_in_order.insert(o);
-        }
+        order_is_external.push(matches!(c, PlannedNode::External(_)));
         stack.push(planned_children(vm, c, template_root, tree, rebuild)?.into_iter());
     }
-    Ok((list, external_in_order))
-}
-
-/// Strips `Step::Child` sub-steps emitted between `Head(slot)` and `Tail(slot)` when `REBUILD` clears
-/// `AnimNodeSlot.Children[1..]` before `InitAnim` runs, preserving `Tail(slot)` and all subsequent nodes.
-fn strip_rebuilt_slot_children(
-    vm: &Vm,
-    steps: Vec<crate::world::anim_node_init::Step>,
-    builds: Vec<crate::world::per_bone_weights::Build>,
-) -> Result<(Vec<crate::world::anim_node_init::Step>, Vec<crate::world::per_bone_weights::Build>), VmError> {
-    use crate::world::anim_node_init::Step;
-    let mut out_steps = Vec::with_capacity(steps.len());
-    let mut out_builds = Vec::new();
-    let mut last_head: Option<ObjRef> = None;
-    let mut skipping_until_tail: Option<ObjRef> = None;
-    for step in steps {
-        if let Some(slot) = skipping_until_tail {
-            if matches!(step, Step::Tail(n) if n == slot) {
-                skipping_until_tail = None;
-                out_steps.push(step);
-            }
-            continue;
-        }
-        match step {
-            Step::Child(_) if last_head.is_some_and(|h| class_of(vm, h).is_ok_and(|c| is_a(vm, c, SLOT))) => {
-                skipping_until_tail = last_head;
-            }
-            Step::Child(c) => out_steps.push(Step::Child(c)),
-            Step::Tail(n) => out_steps.push(Step::Tail(n)),
-            Step::Head(n, b) => {
-                last_head = Some(n);
-                let mapped_b = match b {
-                    Some(i) => {
-                        let build = builds
-                            .get(i)
-                            .ok_or_else(|| script(format!("planned per-bone build index {i} out of bounds")))?;
-                        out_builds.push(build.clone());
-                        Some(out_builds.len() - 1)
-                    }
-                    None => None,
-                };
-                out_steps.push(Step::Head(n, mapped_b));
-            }
-            Step::Tick(n) => out_steps.push(Step::Tick(n)),
-        }
-    }
-    Ok((out_steps, out_builds))
+    Ok((list, order_is_external))
 }
 
 /// The preflight (module documentation) for copying `template` onto `component` and initialising it; the event goes to
@@ -705,6 +661,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         read(vm, c, "NextControl")?;
     }
     // Section 2 (`RootMorphNodes`): gather and validate all 7 MorphNodeBase classes.
+    object_array_field(vm, template, "RootMorphNodes")?;
     let morph_nodes = gather_morph_nodes(vm, template)?;
     let rebuild = truth(&read(vm, template, "bRebuildAnimTickArray")?);
     let build_parents = rebuild || !truth(&read(vm, template, "bParentNodeArrayBuilt")?);
@@ -713,17 +670,17 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         for &m in &morph_nodes {
             let mc = class_of(vm, m)?;
             if has_prop(vm, m, "SkelComponent")? {
-                read(vm, m, "SkelComponent")?;
+                object_field(vm, m, "SkelComponent")?;
             }
             if is_a(vm, mc, MORPH_POSE) {
-                read(vm, m, "Target")?;
+                object_field(vm, m, "Target")?;
                 let mn = name_of(vm, m, "MorphName")?;
                 if mn != NameId::NONE {
                     // Preflight `FindMorphTarget` load-free so unloaded `MorphSets`/`Targets` refuse write-free.
                     let _ = find_morph_target(vm, component, mn)?;
                 }
             } else if is_a(vm, mc, MORPH_MULTI_POSE) {
-                elements(&read(vm, m, "Targets")?, "Targets")?;
+                object_array_field(vm, m, "Targets")?;
                 for nv in elements(&read(vm, m, "MorphNames")?, "MorphNames")? {
                     match nv {
                         Value::Name(mn) if mn != NameId::NONE => {
@@ -742,7 +699,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         }
     }
     let mut order = Vec::new();
-    let mut external_in_order = DetSet::new();
+    let mut order_is_external = Vec::new();
     let mut steps = Vec::new();
     let mut builds = Vec::new();
     let mut arrays = crate::world::control_arrays::Arrays::default();
@@ -755,15 +712,10 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
             EventOwner::Component => object_of(&read(vm, component, "Owner")?),
             EventOwner::Given(o) => o,
         };
-        let (raw_steps, raw_builds) =
-            crate::world::anim_node_init::plan(vm, component, &planned_order, h_owner)?;
-        let (planned_steps, planned_builds) = if rebuild {
-            strip_rebuilt_slot_children(vm, raw_steps, raw_builds)?
-        } else {
-            (raw_steps, raw_builds)
-        };
+        let (planned_steps, planned_builds) =
+            crate::world::anim_node_init::plan_with_rebuild(vm, component, &planned_order, h_owner, rebuild)?;
         order = planned_order;
-        external_in_order = ext;
+        order_is_external = ext;
         steps = planned_steps;
         builds = planned_builds;
         let tick_tag = int(&read(vm, component, "TickTag")?);
@@ -780,7 +732,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         initialise,
         steps,
         order,
-        external_in_order,
+        order_is_external,
         builds,
         arrays,
         event,
@@ -798,6 +750,21 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmErro
     match declared {
         Some((PropKind::Object { .. }, 1)) => Ok(object_of(&read(vm, o, name)?)),
         other => Err(script(format!("{} declares {name} as {other:?}, not a scalar object reference", class_path(vm, class)))),
+    }
+}
+
+/// `name` declared on `o` as a scalar dynamic array of object references, else a `VmError::Script` naming it.
+fn object_array_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Vec<Value>, VmError> {
+    let class = class_of(vm, o)?;
+    let declared = vm.space.prop(class, name).and_then(|p| vm.space.classes.decl(p)).map(|d| (d.kind.clone(), d.array_dim));
+    match declared {
+        Some((PropKind::Array(inner), 1)) if matches!(*inner, PropKind::Object { .. }) => {
+            elements(&read(vm, o, name)?, name)
+        }
+        other => Err(script(format!(
+            "{} declares {name} as {other:?}, not a scalar array of object references",
+            class_path(vm, class)
+        ))),
     }
 }
 
@@ -820,7 +787,7 @@ fn check_pawn_own_mesh(vm: &Vm, owner: ObjRef) -> Result<(), VmError> {
     if !vm.is_bound_in(pkg, CACHE_ANIM_NODES) {
         return Err(NotYet::not_ported(CACHE_ANIM_NODES_UNBOUND, RECORD_GAPS).into());
     }
-    elements(&read(vm, owner, "SlotNodes")?, "SlotNodes")?;
+    object_array_field(vm, owner, "SlotNodes")?;
     let slot_defined = vm
         .space
         .classes
@@ -873,7 +840,7 @@ fn owner_event(
     // 5b. SkeletalMeshActorMAT.PostInitAnimTree (§7.2): validates fields and AllAnimNodes iterator binding.
     if *read_path == MAT_EVENT {
         object_field(vm, owner, "SkeletalMeshComponent")?;
-        elements(&read(vm, owner, "SlotNodes")?, "SlotNodes")?;
+        object_array_field(vm, owner, "SlotNodes")?;
         let iter_bound = vm
             .space
             .classes
@@ -911,7 +878,7 @@ fn owner_event(
                 .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
                 .ok_or_else(|| event_not_read(cast_undefined(SKEL_CONTROL_WHEEL)))?;
             let tree_is_tree = is_a(vm, class_of(vm, template)?, TREE);
-            for w_val in elements(&read(vm, owner, "Wheels")?, "Wheels")? {
+            for w_val in object_array_field(vm, owner, "Wheels")? {
                 let Some(w) = object_of(&w_val) else { continue };
                 unloaded(vm, w)?;
                 let cname = name_of(vm, w, "SkelControlName")?;
@@ -1232,30 +1199,39 @@ fn init_morph_nodes(
     Ok(())
 }
 
-/// `AnimNode::BuildParentNodesArray()` on runtime tree `root` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5).
+/// `AnimNode::BuildParentNodesArray()` on runtime tree `root` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5), iterative.
 fn build_parent_nodes_array(vm: &mut Vm, root: ObjRef) -> Result<(), VmError> {
+    enum Frame {
+        Enter(ObjRef),
+        Attach { parent: ObjRef, child: ObjRef },
+    }
     let mut seen: DetSet<ObjRef> = DetSet::new();
-    fn visit(vm: &mut Vm, cur: ObjRef, seen: &mut DetSet<ObjRef>) -> Result<(), VmError> {
-        if !seen.insert(cur) {
-            return Ok(());
-        }
-        write(vm, cur, "ParentNodes", Value::array(Vec::new()))?;
-        if is_a(vm, class_of(vm, cur)?, BLEND) {
-            for child in children(vm, cur)? {
-                if !seen.contains(&child) {
-                    visit(vm, child, seen)?;
+    let mut stack = vec![Frame::Enter(root)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(cur) => {
+                if !seen.insert(cur) {
+                    continue;
                 }
+                write(vm, cur, "ParentNodes", Value::array(Vec::new()))?;
+                if is_a(vm, class_of(vm, cur)?, BLEND) {
+                    let kids = children(vm, cur)?;
+                    for child in kids.into_iter().rev() {
+                        stack.push(Frame::Attach { parent: cur, child });
+                        stack.push(Frame::Enter(child));
+                    }
+                }
+            }
+            Frame::Attach { parent, child } => {
                 let mut parents = elements(&read(vm, child, "ParentNodes")?, "ParentNodes")?;
-                let cur_val = Value::Object(Some(cur));
-                if !parents.contains(&cur_val) {
-                    parents.push(cur_val);
+                let parent_val = Value::Object(Some(parent));
+                if !parents.contains(&parent_val) {
+                    parents.push(parent_val);
                     write(vm, child, "ParentNodes", Value::array(parents))?;
                 }
             }
         }
-        Ok(())
     }
-    visit(vm, root, &mut seen)?;
     write(vm, root, "bParentNodeArrayBuilt", Value::Bool(true))
 }
 
@@ -1336,14 +1312,19 @@ fn initialise(
     let values: Vec<Value> = list.iter().map(|o| Value::Object(Some(*o))).collect();
     write(vm, root, "AnimTickArray", Value::array(values.clone()))?;
     write(vm, component, "AnimTickArray", Value::array(values))?;
-    let copy_of = |t: &ObjRef| {
-        if plan.external_in_order.contains(t) {
-            *t
+    let resolve = |t: ObjRef, external: bool| {
+        if external {
+            t
         } else {
-            map.get(t).copied().unwrap_or(*t)
+            map.get(&t).copied().unwrap_or(t)
         }
     };
-    let planned: Vec<ObjRef> = plan.order.iter().map(copy_of).collect();
+    let planned: Vec<ObjRef> = plan
+        .order
+        .iter()
+        .zip(&plan.order_is_external)
+        .map(|(&t, &ext)| resolve(t, ext))
+        .collect();
     if planned != list {
         return Err(script("the built tick list differs from the planned one".into()));
     }
@@ -1351,16 +1332,20 @@ fn initialise(
     crate::world::control_arrays::write_init(vm, component, &plan.arrays)?;
     // Step 4, the planned steps replayed in order, iteratively.
     use crate::world::anim_node_init::{Step, write_head, write_tail};
+    let mut tick_idx = 0usize;
+    let mut cur_ext = false;
     for step in &plan.steps {
         match *step {
             Step::Tick(t) => {
-                let n = copy_of(&t);
+                cur_ext = plan.order_is_external.get(tick_idx).copied().unwrap_or(false);
+                tick_idx += 1;
+                let n = resolve(t, cur_ext);
                 write(vm, n, "SkelComponent", Value::Object(Some(component)))?;
                 write(vm, n, "NodeTickTag", Value::Int(tag))?;
             }
-            Step::Child(t) => write(vm, copy_of(&t), "SkelComponent", Value::Object(Some(component)))?,
-            Step::Head(t, b) => write_head(vm, component, copy_of(&t), b.map(|i| &plan.builds[i]))?,
-            Step::Tail(t) => write_tail(vm, component, copy_of(&t))?,
+            Step::Child(t) => write(vm, resolve(t, cur_ext), "SkelComponent", Value::Object(Some(component)))?,
+            Step::Head(t, b) => write_head(vm, component, resolve(t, cur_ext), b.map(|i| &plan.builds[i]))?,
+            Step::Tail(t) => write_tail(vm, component, resolve(t, cur_ext))?,
         }
     }
     // Step 4.5 (`InitMorphNodes`, §2 item 3): after InitAnim and before per-bone control arrays.

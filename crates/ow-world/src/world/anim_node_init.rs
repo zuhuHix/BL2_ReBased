@@ -537,7 +537,7 @@ const MAX_STEPS: usize = 1 << 16;
 /// The steps of `node`'s initialisation (after its tick-list writes, or after H's child step), iteratively: a slot's
 /// children past the first are initialised again, in slot order, between its head and its tail. A child already on
 /// the active slot call path is a loop the writes would never leave: a `VmError::Script` (review r1 of #575, item 3).
-fn expand(vm: &Vm, node: ObjRef, out: &mut Vec<Step>) -> Result<(), VmError> {
+fn expand(vm: &Vm, node: ObjRef, skip_slot_extra_children: bool, out: &mut Vec<Step>) -> Result<(), VmError> {
     enum Frame {
         Enter(ObjRef),
         Child(ObjRef),
@@ -565,16 +565,18 @@ fn expand(vm: &Vm, node: ObjRef, out: &mut Vec<Step>) -> Result<(), VmError> {
                     }
                     path.push(n);
                     stack.push(Frame::Leave(n));
-                    let again: Vec<ObjRef> = slots(vm, n)?
-                        .iter()
-                        .skip(1)
-                        .map(|s| field(vm, s, "Anim", "AnimBlendChild").map(|v| object_of(&v)))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    for c in again.into_iter().rev() {
-                        stack.push(Frame::Child(c));
+                    if !skip_slot_extra_children {
+                        let again: Vec<ObjRef> = slots(vm, n)?
+                            .iter()
+                            .skip(1)
+                            .map(|s| field(vm, s, "Anim", "AnimBlendChild").map(|v| object_of(&v)))
+                            .collect::<Result<Vec<_>, _>>()?
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        for c in again.into_iter().rev() {
+                            stack.push(Frame::Child(c));
+                        }
                     }
                 }
             }
@@ -592,10 +594,22 @@ fn expand(vm: &Vm, node: ObjRef, out: &mut Vec<Step>) -> Result<(), VmError> {
 /// tick list (review r1 of #575, item 1). `owner` is the owner the instance's component will have, which H's owner test
 /// asks (rule 7): the component's own `Owner` for a copy, the actor attached to for an attach (review r1 of #667).
 pub fn plan(vm: &Vm, component: ObjRef, order: &[ObjRef], owner: Option<ObjRef>) -> Result<(Vec<Step>, Vec<Build>), VmError> {
+    plan_with_rebuild(vm, component, order, owner, false)
+}
+
+/// Like [`plan`], but when `skip_slot_extra_children` is true (`REBUILD` clears `AnimNodeSlot.Children[1..].Anim` to
+/// `None` before `InitAnim` runs), slot nodes do not expand or check their cleared `Children[1..]` slots.
+pub fn plan_with_rebuild(
+    vm: &Vm,
+    component: ObjRef,
+    order: &[ObjRef],
+    owner: Option<ObjRef>,
+    skip_slot_extra_children: bool,
+) -> Result<(Vec<Step>, Vec<Build>), VmError> {
     let mut steps = Vec::new();
     for &n in order {
         steps.push(Step::Tick(n));
-        expand(vm, n, &mut steps)?;
+        expand(vm, n, skip_slot_extra_children, &mut steps)?;
     }
     let mut checked = ow_core::DetSet::new();
     let mut builds = Vec::new();
