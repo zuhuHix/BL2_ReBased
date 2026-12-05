@@ -60,6 +60,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-MAPLOAD-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mapload-gaps from main ef0b55b):**
+AI-assisted (Antigravity). NATIVE_MAPLOAD_GAPS.md audits all 30 `NotRead` / `not_read` mentions (23 runtime sites) across
+`crates/ow-world/src/world/mapload/game_info.rs`, `player.rs`, `bringup.rs`, and `mapload.rs`: closes `UWorld::SetGameInfo`
+(`NM_Client`/demo-client gate, `GAME=` + `GameInfoClassAliases` -> `DefaultGameType` -> `DefaultGame`/`DefaultServerGame` ->
+`Engine.GameInfo`, `SetGameType` receiver = candidate `GameClass` CDO, zero subclass overrides in cooked UPKs),
+`FConfigFile` INI rules (`BaseGame.ini` -> `DefaultGame.ini` -> `WillowGame.ini` override, quotes/escapes, `+`/`-`/`.`/`!`
+operators, last-wins duplicates, `ResolveName` `game-ini:`), `ULocalPlayer::SpawnPlayActor` / `UWorld::SpawnPlayActor`
+(`ROLE_SimulatedProxy`, `NM_Client` branch, overwrite existing `Actor`, empty-error `Login == None`, scripted
+`LocalPlayer.GetUniqueNetId`), `UWorld::BeginPlay` / `ULevel::InitializeActorsForPlay` / `ULevel::RouteActorInitialization`
+(`bResetTime = true`, `bSkipStatic = false`, `NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter,
+`RF_PendingKill` + `DefaultPhysicsVolume`, `WillowGameInfo.PreBeginPlay` `Hardcore` no-op, `ULevel::SortActorList`, and
+`ULevel::Serialize` tail order through `NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader
+pending items from `NotRead` to `LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-NNN`.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
