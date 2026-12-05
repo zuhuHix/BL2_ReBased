@@ -42,6 +42,7 @@ struct Fx {
     st_inst_union: StructId,
     st_comp_data: StructId,
     st_weapon_def_data: StructId,
+    st_kill_skill_duration: StructId,
     has_kill_skill: Rc<Cell<bool>>,
     update_kill_calls: Rc<RefCell<Vec<bool>>>,
     update_kill_return: Rc<Cell<bool>>,
@@ -198,10 +199,19 @@ fn fx_in(mode: ParityMode) -> Fx {
     let gi_props = vec![decl(&mut vm, "EffectiveNumPlayers", PropKind::Int)];
     vm.space.classes.define("Engine.GameInfo", Some(actor), gi_props).unwrap();
 
+    let ksd_fields = vec![
+        decl(&mut vm, "Players", PropKind::Int),
+        decl(&mut vm, "Duration", PropKind::Float),
+    ];
+    let st_kill_skill_duration = vm
+        .space
+        .classes
+        .define_struct("WillowGame.GlobalsDefinition.KillSkillDuration", None, ksd_fields)
+        .unwrap();
     let gdef_props = vec![decl(
         &mut vm,
         "KillSkillDurationsPerPlayers",
-        PropKind::Array(Box::new(PropKind::Float)),
+        PropKind::Array(Box::new(PropKind::Struct(st_kill_skill_duration))),
     )];
     vm.space
         .classes
@@ -589,6 +599,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         st_inst_union,
         st_comp_data,
         st_weapon_def_data,
+        st_kill_skill_duration,
         has_kill_skill,
         update_kill_calls,
         update_kill_return,
@@ -642,7 +653,16 @@ impl Fx {
     fn install_globals(&mut self, durations: Vec<f32>) -> (ObjRef, ObjRef) {
         let globals = self.make("WillowGame.WillowGlobals");
         let gdef = self.make("WillowGame.GlobalsDefinition");
-        let arr: Vec<Value> = durations.into_iter().map(Value::Float).collect();
+        let arr: Vec<Value> = durations
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| {
+                Value::Struct(Rc::new(StructValue {
+                    ty: self.st_kill_skill_duration,
+                    fields: vec![Value::Int((i + 1) as i32), Value::Float(d)],
+                }))
+            })
+            .collect();
         self.set(gdef, "KillSkillDurationsPerPlayers", Value::Array(Rc::new(arr)));
         self.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
         let mut q = WorldQuery::new();
@@ -1539,4 +1559,14 @@ fn oracle8_notify_instinct_worldinfo_and_globals_fallbacks() {
     assert_eq!(y.get(pc2, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
     assert_eq!(y.get(pc2, "bNetDirty"), Value::Bool(true));
     assert_eq!(*y.update_kill_calls.borrow(), vec![true]);
+}
+
+#[test]
+fn hit_pack_off_registration_has_zero_native_shadows() {
+    use ow_vm::api::NativePack;
+    let mut x = fx_in(ParityMode::Off);
+    x.vm.audit_native_shadows();
+    crate::hit::Pack.register(&mut x.vm).unwrap();
+    let shadows = x.vm.native_shadows();
+    assert!(shadows.is_empty(), "expected zero native shadows, got {shadows:?}");
 }

@@ -733,8 +733,9 @@ fn effective_num_players(vm: &Vm, controller: ObjRef, what: &str) -> Result<i32,
     Ok(count)
 }
 
-/// Reads `GlobalsDefinition.KillSkillDurationsPerPlayers[effective_players - 1]` (or `0.0` if globals/definition
-/// are absent or `effective_players - 1` is out of range). Load-free, read-only.
+/// Reads `GlobalsDefinition.KillSkillDurationsPerPlayers[effective_players - 1].Duration` (cooked `WillowGame.upk`
+/// declares `ArrayProperty<StructProperty(GlobalsDefinition.KillSkillDuration { Players: Int, Duration: Float })>`),
+/// or `0.0` if globals/definition are absent or `effective_players - 1` is out of range. Load-free, read-only.
 fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Result<f32, VmError> {
     let Some(globals) = world_globals(vm)? else {
         return Ok(0.0);
@@ -752,12 +753,41 @@ fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Resu
             format!("KillSkillDurationsPerPlayers is declared as {kind:?}, not an array"),
         ));
     };
-    if !matches!(*elem_kind, PropKind::Float) {
+    let PropKind::Struct(elem_sid) = *elem_kind else {
         return Err(bad(
             what,
-            format!("KillSkillDurationsPerPlayers element is {elem_kind:?}, not a float"),
+            format!("KillSkillDurationsPerPlayers element is {elem_kind:?}, not a KillSkillDuration struct"),
         ));
+    };
+    // Validate the cooked KillSkillDuration struct schema (Players: Int, Duration: Float) even when the array is empty.
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(elem_sid)
+        .ok_or_else(|| bad(what, "KillSkillDuration struct layout missing"))?;
+    let dur_name = vm
+        .space
+        .names
+        .find("Duration")
+        .ok_or_else(|| bad(what, "KillSkillDuration declares no Duration field"))?;
+    let (_, dur_decl) = layout
+        .field(dur_name)
+        .ok_or_else(|| bad(what, "KillSkillDuration declares no Duration field"))?;
+    if dur_decl.array_dim != 1 || !matches!(dur_decl.kind, PropKind::Float) {
+        return Err(bad(what, "KillSkillDuration.Duration is not a scalar float"));
     }
+    let players_name = vm
+        .space
+        .names
+        .find("Players")
+        .ok_or_else(|| bad(what, "KillSkillDuration declares no Players field"))?;
+    let (_, players_decl) = layout
+        .field(players_name)
+        .ok_or_else(|| bad(what, "KillSkillDuration declares no Players field"))?;
+    if players_decl.array_dim != 1 || !matches!(players_decl.kind, PropKind::Int) {
+        return Err(bad(what, "KillSkillDuration.Players is not a scalar int"));
+    }
+
     let val = vm.space.read(gdef, PropAddr::scalar(prop))?;
     let elems = val
         .elements()
@@ -768,15 +798,16 @@ fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Resu
     let Some(entry) = elems.get(idx) else {
         return Ok(0.0);
     };
-    match entry {
+    let (dur_val, _) = struct_field(vm, entry, "Duration", what)?;
+    match dur_val {
         Value::Float(d) if d.is_finite() => Ok(*d),
         Value::Float(d) => Err(bad(
             what,
-            format!("KillSkillDurationsPerPlayers[{idx}] holds non-finite float ({d})"),
+            format!("KillSkillDurationsPerPlayers[{idx}].Duration holds non-finite float ({d})"),
         )),
         other => Err(bad(
             what,
-            format!("KillSkillDurationsPerPlayers[{idx}] holds {}, not a float", other.kind_name()),
+            format!("KillSkillDurationsPerPlayers[{idx}].Duration holds {}, not a float", other.kind_name()),
         )),
     }
 }
