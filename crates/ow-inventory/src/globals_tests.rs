@@ -855,3 +855,110 @@ fn declared_only_name_based_object_path_returns_script_error_not_panic() {
         other => panic!("expected VmError::Script, got {other:?}"),
     }
 }
+
+#[test]
+fn remove_spawned_actor_rejects_mismatched_or_truncated_structs_write_free() {
+    use ow_object::layout::PropertyDecl;
+    let mut x = fx(ParityMode::Off);
+    let obj_cls = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let o_kind = PropKind::Object { class: obj_cls };
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+
+    // 1. Mismatched / truncated VehicleSpawnStationSlot on WillowPopulationMaster.
+    let pv_fields = vec![d(&mut x.vm, "SpawnedVehicle", o_kind.clone())];
+    let pv_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleSpawnStationPooledVehicle", None, pv_fields)
+        .unwrap();
+    let slot_fields = vec![
+        d(&mut x.vm, "PooledVehicles", PropKind::Array(Box::new(PropKind::Struct(pv_ty)))),
+        d(&mut x.vm, "PooledVehicleIndex", PropKind::Int),
+    ];
+    let slot_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleSpawnStationSlot", None, slot_fields)
+        .unwrap();
+    let wrong_fields = vec![d(&mut x.vm, "X", PropKind::Int)];
+    let wrong_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("Test.WrongSlot", None, wrong_fields)
+        .unwrap();
+    let mut slots_decl = d(&mut x.vm, "VehicleSpawnStationSlots", PropKind::Struct(slot_ty));
+    slots_decl.array_dim = 2;
+    let wpm_cls = x.vm.find_class("WillowGame.WillowPopulationMaster").unwrap();
+    let sub_wpm = x.vm.space.classes.define("Test.BadSlotWPM", Some(wpm_cls), vec![slots_decl]).unwrap();
+    let wpm = x.vm.space.alloc(sub_wpm, "BadWPM", None, Origin::Runtime).unwrap();
+    let veh = make(&mut x.vm, "Engine.Object");
+    let p_slots = x.vm.space.prop(sub_wpm, "VehicleSpawnStationSlots").unwrap();
+
+    // Truncated slot: holds PooledVehicles at slot 0 (matches veh) but omits PooledVehicleIndex at slot 1!
+    let slot_idx = x.vm.space.classes.resolve(sub_wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
+    x.vm.space.heap.get_mut(wpm).unwrap().slots[slot_idx] = Value::structure(
+        slot_ty,
+        vec![Value::array(vec![Value::structure(pv_ty, vec![Value::Object(Some(veh))])])],
+    );
+    let f_wpm = x.vm.find_function(REMOVE_SPAWNED_ACTOR[1]).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    match x.vm.call(f_wpm, Some(wpm), vec![Value::Object(Some(veh))]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("PooledVehicleIndex"), "{message}"),
+        other => panic!("expected VmError::Script for truncated slot, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "truncated slot error must be write-free");
+
+    // Mismatched struct type in VehicleSpawnStationSlots[0].
+    x.vm.space.heap.get_mut(wpm).unwrap().slots[slot_idx] = Value::structure(wrong_ty, vec![Value::Int(0)]);
+    let before = x.vm.space.heap.committed_writes();
+    match x.vm.call(f_wpm, Some(wpm), vec![Value::Object(Some(veh))]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("unexpected struct type"), "{message}"),
+        other => panic!("expected VmError::Script for mismatched slot type, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "mismatched slot type error must be write-free");
+
+    // 2. Truncated SpawnedActors entry inside OpportunityList (holds only up to SpawnedActor, missing later fields).
+    let pm = make(&mut x.vm, "GearboxFramework.PopulationMaster");
+    let pm_cls = x.vm.space.heap.get(pm).unwrap().class;
+    let p_opp = x.vm.space.prop(pm_cls, "OpportunityList").unwrap();
+    let PropKind::Array(inner) = &x.vm.space.classes.decl(p_opp).unwrap().kind else { panic!() };
+    let PropKind::Struct(tr_ty) = **inner else { panic!() };
+    let (sa_arr_idx, sa_ty) = {
+        let (i, k) = struct_scalar_field(&x.vm, tr_ty, "SpawnedActors", "arr", |_| true, "t").unwrap();
+        let PropKind::Array(inner_sa) = k else { panic!() };
+        let PropKind::Struct(t) = *inner_sa else { panic!() };
+        (i, t)
+    };
+    let (sa_actor_idx, _) = struct_scalar_field(&x.vm, sa_ty, "SpawnedActor", "obj", |_| true, "t").unwrap();
+    let actor = make(&mut x.vm, "Engine.Object");
+    let opp_slot = x.vm.space.classes.resolve(pm_cls, PropAddr::scalar(p_opp)).unwrap();
+
+    // Build a truncated tracker containing only slots 0..=sa_arr_idx and a truncated entry containing only 0..=sa_actor_idx.
+    let mut trunc_entry_fields = vec![Value::None; sa_actor_idx + 1];
+    trunc_entry_fields[sa_actor_idx] = Value::Object(Some(actor));
+    let trunc_entry = Value::structure(sa_ty, trunc_entry_fields);
+    let mut trunc_tracker_fields = vec![Value::None; sa_arr_idx + 1];
+    trunc_tracker_fields[sa_arr_idx] = Value::array(vec![trunc_entry]);
+    let trunc_tracker = Value::structure(tr_ty, trunc_tracker_fields);
+    x.vm.space.heap.get_mut(pm).unwrap().slots[opp_slot] = Value::array(vec![trunc_tracker]);
+
+    let f_pm = x.vm.find_function(REMOVE_SPAWNED_ACTOR[0]).unwrap();
+    let before = x.vm.space.heap.committed_writes();
+    match x.vm.call(f_pm, Some(pm), vec![Value::Object(Some(actor))]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("field missing") || message.contains("is not"), "{message}"),
+        other => panic!("expected VmError::Script for truncated tracker/entry, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "truncated tracker error must be write-free");
+
+    // Mismatched struct type inside OpportunityList.
+    x.vm.space.heap.get_mut(pm).unwrap().slots[opp_slot] = Value::array(vec![Value::structure(wrong_ty, vec![Value::Int(0)])]);
+    let before = x.vm.space.heap.committed_writes();
+    match x.vm.call(f_pm, Some(pm), vec![Value::Object(Some(actor))]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("unexpected struct type"), "{message}"),
+        other => panic!("expected VmError::Script for mismatched tracker type, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "mismatched tracker error must be write-free");
+}

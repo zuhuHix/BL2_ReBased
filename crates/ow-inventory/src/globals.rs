@@ -739,6 +739,50 @@ fn build_name_based_object_path(vm: &Vm, ty: StructId, obj: Option<ObjRef>, what
     Ok(val)
 }
 
+fn struct_ref_checked<'a>(
+    val: &'a Value,
+    expected_ty: StructId,
+    label: &str,
+    what: &str,
+) -> Result<&'a ow_object::value::StructValue, VmError> {
+    let st = val.as_struct().ok_or_else(|| bad(what, format!("{label} is not a struct")))?;
+    if st.ty != expected_ty {
+        return Err(bad(what, format!("{label} has unexpected struct type")));
+    }
+    Ok(st)
+}
+
+fn struct_mut_checked<'a>(
+    val: &'a mut Value,
+    expected_ty: StructId,
+    label: &str,
+    what: &str,
+) -> Result<&'a mut ow_object::value::StructValue, VmError> {
+    let st = val.struct_mut().ok_or_else(|| bad(what, format!("{label} is not a struct")))?;
+    if st.ty != expected_ty {
+        return Err(bad(what, format!("{label} has unexpected struct type")));
+    }
+    Ok(st)
+}
+
+fn field_ref<'a>(
+    st: &'a ow_object::value::StructValue,
+    idx: usize,
+    name: &str,
+    what: &str,
+) -> Result<&'a Value, VmError> {
+    st.fields.get(idx).ok_or_else(|| bad(what, format!("{name} field missing")))
+}
+
+fn field_mut<'a>(
+    st: &'a mut ow_object::value::StructValue,
+    idx: usize,
+    name: &str,
+    what: &str,
+) -> Result<&'a mut Value, VmError> {
+    st.fields.get_mut(idx).ok_or_else(|| bad(what, format!("{name} field missing")))
+}
+
 /// `GearboxFramework.PopulationMaster.RemoveSpawnedActor` and `WillowGame.WillowPopulationMaster.RemoveSpawnedActor`
 /// (`NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md` §2.3, **UNVERIFIED**).
 fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -840,21 +884,13 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             ];
             let mut found: Option<(usize, usize)> = None;
             'scan_slots: for (slot_i, sv) in slot_vals.iter().enumerate() {
-                let st = sv.as_struct().ok_or_else(|| bad(WHAT, "VehicleSpawnStationSlot is not a struct"))?;
-                let Value::Array(pvs) = st
-                    .fields
-                    .get(pv_arr_idx)
-                    .ok_or_else(|| bad(WHAT, "PooledVehicles field missing"))?
-                else {
+                let st = struct_ref_checked(sv, slot_ty, "VehicleSpawnStationSlot", WHAT)?;
+                let Value::Array(pvs) = field_ref(st, pv_arr_idx, "PooledVehicles", WHAT)? else {
                     return Err(bad(WHAT, "PooledVehicles is not an array"));
                 };
                 for (pv_i, entry) in pvs.iter().enumerate() {
-                    let es = entry.as_struct().ok_or_else(|| bad(WHAT, "PooledVehicles entry is not a struct"))?;
-                    let Value::Object(veh_ref) = es
-                        .fields
-                        .get(sv_field)
-                        .ok_or_else(|| bad(WHAT, "SpawnedVehicle field missing"))?
-                    else {
+                    let es = struct_ref_checked(entry, pv_ty, "PooledVehicles entry", WHAT)?;
+                    let Value::Object(veh_ref) = field_ref(es, sv_field, "SpawnedVehicle", WHAT)? else {
                         return Err(bad(WHAT, "SpawnedVehicle is not an object"));
                     };
                     if *veh_ref == the_actor {
@@ -867,12 +903,17 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             if let Some((slot_i, matched_idx)) = found {
                 // Mutate cloned slot_vals[slot_i] in memory first.
                 {
-                    let st = slot_vals[slot_i].struct_mut().expect("checked as struct");
-                    let pvs = st.fields[pv_arr_idx].array_mut().expect("checked as array");
-                    pvs.remove(matched_idx);
-                    let Value::Int(cur_idx) = st.fields[pv_idx_field] else {
+                    let st = struct_mut_checked(&mut slot_vals[slot_i], slot_ty, "VehicleSpawnStationSlot", WHAT)?;
+                    let Value::Int(cur_idx) = *field_ref(st, pv_idx_field, "PooledVehicleIndex", WHAT)? else {
                         return Err(bad(WHAT, "PooledVehicleIndex is not an int"));
                     };
+                    let pvs = field_mut(st, pv_arr_idx, "PooledVehicles", WHAT)?
+                        .array_mut()
+                        .ok_or_else(|| bad(WHAT, "PooledVehicles is not an array"))?;
+                    if matched_idx >= pvs.len() {
+                        return Err(bad(WHAT, "PooledVehicles match index out of bounds"));
+                    }
+                    pvs.remove(matched_idx);
                     let m = matched_idx as i32;
                     let new_idx = if cur_idx == m {
                         -1
@@ -881,7 +922,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     } else {
                         cur_idx
                     };
-                    st.fields[pv_idx_field] = Value::Int(new_idx);
+                    *field_mut(st, pv_idx_field, "PooledVehicleIndex", WHAT)? = Value::Int(new_idx);
                 }
                 c.vm.space
                     .heap
@@ -897,18 +938,18 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 // Compute desired current vehicle per slot for GRI sync.
                 let mut desired_vehicles: [Option<ObjRef>; 2] = [None, None];
                 for (i, sv) in slot_vals.iter().enumerate() {
-                    let st = sv.as_struct().ok_or_else(|| bad(WHAT, "VehicleSpawnStationSlot is not a struct"))?;
-                    let Value::Int(idx) = st.fields[pv_idx_field] else {
+                    let st = struct_ref_checked(sv, slot_ty, "VehicleSpawnStationSlot", WHAT)?;
+                    let Value::Int(idx) = *field_ref(st, pv_idx_field, "PooledVehicleIndex", WHAT)? else {
                         return Err(bad(WHAT, "PooledVehicleIndex is not an int"));
                     };
-                    let Value::Array(pvs) = &st.fields[pv_arr_idx] else {
+                    let Value::Array(pvs) = field_ref(st, pv_arr_idx, "PooledVehicles", WHAT)? else {
                         return Err(bad(WHAT, "PooledVehicles is not an array"));
                     };
                     if let Ok(u) = usize::try_from(idx)
                         && let Some(entry) = pvs.get(u)
                     {
-                        let es = entry.as_struct().ok_or_else(|| bad(WHAT, "PooledVehicles entry is not a struct"))?;
-                        if let Some(Value::Object(v)) = es.fields.get(sv_field) {
+                        let es = struct_ref_checked(entry, pv_ty, "PooledVehicles entry", WHAT)?;
+                        if let Value::Object(v) = field_ref(es, sv_field, "SpawnedVehicle", WHAT)? {
                             desired_vehicles[i] = *v;
                         }
                     }
@@ -1041,21 +1082,13 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         // First scan: find matches per tracker.
         let mut matches: Vec<(usize, usize)> = Vec::new();
         for (opp_i, tracker_val) in opps.iter().enumerate() {
-            let ts = tracker_val.as_struct().ok_or_else(|| bad(WHAT, "OpportunityList entry is not a struct"))?;
-            let Value::Array(spawned) = ts
-                .fields
-                .get(sa_arr_idx)
-                .ok_or_else(|| bad(WHAT, "SpawnedActors field missing"))?
-            else {
+            let ts = struct_ref_checked(tracker_val, tracker_ty, "OpportunityList entry", WHAT)?;
+            let Value::Array(spawned) = field_ref(ts, sa_arr_idx, "SpawnedActors", WHAT)? else {
                 return Err(bad(WHAT, "SpawnedActors is not an array"));
             };
             for (s_i, entry) in spawned.iter().enumerate() {
-                let es = entry.as_struct().ok_or_else(|| bad(WHAT, "SpawnedActors entry is not a struct"))?;
-                let Value::Object(a_ref) = es
-                    .fields
-                    .get(sa_actor_idx)
-                    .ok_or_else(|| bad(WHAT, "SpawnedActor field missing"))?
-                else {
+                let es = struct_ref_checked(entry, sa_ty, "SpawnedActors entry", WHAT)?;
+                let Value::Object(a_ref) = field_ref(es, sa_actor_idx, "SpawnedActor", WHAT)? else {
                     return Err(bad(WHAT, "SpawnedActor is not an object"));
                 };
                 if *a_ref == the_actor {
@@ -1104,28 +1137,38 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
             for &(opp_i, s_i) in &matches {
                 let (was_dead, spawn_cost, cflags, reuse, spawn_factory, loaded_opp, outermost_name) = {
-                    let ts = opps[opp_i].as_struct().expect("checked");
-                    let Value::Object(loaded_opp) = ts.fields[loaded_opp_idx] else {
+                    let opp_val = opps
+                        .get(opp_i)
+                        .ok_or_else(|| bad(WHAT, "OpportunityList match index out of bounds"))?;
+                    let ts = struct_ref_checked(opp_val, tracker_ty, "OpportunityList entry", WHAT)?;
+                    let Value::Object(loaded_opp) = *field_ref(ts, loaded_opp_idx, "LoadedOpportunity", WHAT)? else {
                         return Err(bad(WHAT, "LoadedOpportunity is not an object"));
                     };
-                    let Value::Name(outermost_name) = ts.fields[outermost_name_idx] else {
+                    let Value::Name(outermost_name) =
+                        *field_ref(ts, outermost_name_idx, "OpportunityOutermostName", WHAT)?
+                    else {
                         return Err(bad(WHAT, "OpportunityOutermostName is not a name"));
                     };
-                    let Value::Array(spawned) = &ts.fields[sa_arr_idx] else { unreachable!() };
-                    let es = spawned[s_i].as_struct().expect("checked");
-                    let Value::Bool(was_dead) = es.fields[is_dead_idx] else {
+                    let Value::Array(spawned) = field_ref(ts, sa_arr_idx, "SpawnedActors", WHAT)? else {
+                        return Err(bad(WHAT, "SpawnedActors is not an array"));
+                    };
+                    let entry_val = spawned
+                        .get(s_i)
+                        .ok_or_else(|| bad(WHAT, "SpawnedActors match index out of bounds"))?;
+                    let es = struct_ref_checked(entry_val, sa_ty, "SpawnedActors entry", WHAT)?;
+                    let Value::Bool(was_dead) = *field_ref(es, is_dead_idx, "bIsDead", WHAT)? else {
                         return Err(bad(WHAT, "bIsDead is not a bool"));
                     };
-                    let Value::Int(spawn_cost) = es.fields[spawn_cost_idx] else {
+                    let Value::Int(spawn_cost) = *field_ref(es, spawn_cost_idx, "SpawnCost", WHAT)? else {
                         return Err(bad(WHAT, "SpawnCost is not an int"));
                     };
-                    let Value::Int(cflags) = es.fields[cflags_idx] else {
+                    let Value::Int(cflags) = *field_ref(es, cflags_idx, "CreationFlags", WHAT)? else {
                         return Err(bad(WHAT, "CreationFlags is not an int"));
                     };
-                    let Value::Bool(reuse) = es.fields[reuse_idx] else {
+                    let Value::Bool(reuse) = *field_ref(es, reuse_idx, "Reuse", WHAT)? else {
                         return Err(bad(WHAT, "Reuse is not a bool"));
                     };
-                    let Value::Object(spawn_factory) = es.fields[factory_idx] else {
+                    let Value::Object(spawn_factory) = *field_ref(es, factory_idx, "SpawnFactory", WHAT)? else {
                         return Err(bad(WHAT, "SpawnFactory is not an object"));
                     };
                     (was_dead, spawn_cost, cflags, reuse, spawn_factory, loaded_opp, outermost_name)
@@ -1208,15 +1251,16 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         let mut rem_val = c.vm.space.classes.zero_value(&PropKind::Struct(rem_ty));
                         let fp_val = build_name_based_object_path(c.vm, fp_ty, spawn_factory, WHAT)?;
                         {
-                            let Some(rem_st) = rem_val.struct_mut() else {
-                                return Err(bad(WHAT, "RemovedPopulationActor zero_value is not a struct"));
-                            };
-                            rem_st.fields[r_reuse_idx] = Value::Bool(reuse);
-                            rem_st.fields[r_cflags_idx] = Value::Int(cflags);
-                            rem_st.fields[r_fp_idx] = fp_val;
+                            let rem_st = struct_mut_checked(&mut rem_val, rem_ty, "RemovedPopulationActor", WHAT)?;
+                            *field_mut(rem_st, r_reuse_idx, "bReuseActor", WHAT)? = Value::Bool(reuse);
+                            *field_mut(rem_st, r_cflags_idx, "CreationFlags", WHAT)? = Value::Int(cflags);
+                            *field_mut(rem_st, r_fp_idx, "FactoryPath", WHAT)? = fp_val;
                         }
-                        let ts_mut = opps[opp_i].struct_mut().expect("checked");
-                        let rem_arr = ts_mut.fields[rem_arr_idx]
+                        let opp_val = opps
+                            .get_mut(opp_i)
+                            .ok_or_else(|| bad(WHAT, "OpportunityList match index out of bounds"))?;
+                        let ts_mut = struct_mut_checked(opp_val, tracker_ty, "OpportunityList entry", WHAT)?;
+                        let rem_arr = field_mut(ts_mut, rem_arr_idx, "ActorsRemovedWhileUnloaded", WHAT)?
                             .array_mut()
                             .ok_or_else(|| bad(WHAT, "ActorsRemovedWhileUnloaded is not an array"))?;
                         rem_arr.push(rem_val);
@@ -1224,14 +1268,22 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 }
 
                 // Entry disposition (runs even if bIsDead was already true).
-                let ts_mut = opps[opp_i].struct_mut().expect("checked");
-                let sa_arr = ts_mut.fields[sa_arr_idx].array_mut().expect("checked");
-                let es_mut = sa_arr[s_i].struct_mut().expect("checked");
+                let opp_val = opps
+                    .get_mut(opp_i)
+                    .ok_or_else(|| bad(WHAT, "OpportunityList match index out of bounds"))?;
+                let ts_mut = struct_mut_checked(opp_val, tracker_ty, "OpportunityList entry", WHAT)?;
+                let sa_arr = field_mut(ts_mut, sa_arr_idx, "SpawnedActors", WHAT)?
+                    .array_mut()
+                    .ok_or_else(|| bad(WHAT, "SpawnedActors is not an array"))?;
+                let entry_val = sa_arr
+                    .get_mut(s_i)
+                    .ok_or_else(|| bad(WHAT, "SpawnedActors match index out of bounds"))?;
+                let es_mut = struct_mut_checked(entry_val, sa_ty, "SpawnedActors entry", WHAT)?;
                 if !keep_body {
-                    es_mut.fields[should_rem_idx] = Value::Bool(true);
+                    *field_mut(es_mut, should_rem_idx, "bShouldRemove", WHAT)? = Value::Bool(true);
                     mark_compaction = true;
                 } else {
-                    es_mut.fields[is_dead_idx] = Value::Bool(true);
+                    *field_mut(es_mut, is_dead_idx, "bIsDead", WHAT)? = Value::Bool(true);
                 }
             }
         }
@@ -1245,8 +1297,8 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             let (should_rem_idx, _) =
                 struct_scalar_field(c.vm, sa_ty, "bShouldRemove", "bool", |k| matches!(k, PropKind::Bool), WHAT)?;
             for tracker_val in &mut opps {
-                let ts_mut = tracker_val.struct_mut().expect("checked");
-                let sa_arr = ts_mut.fields[sa_arr_idx]
+                let ts_mut = struct_mut_checked(tracker_val, tracker_ty, "OpportunityList entry", WHAT)?;
+                let sa_arr = field_mut(ts_mut, sa_arr_idx, "SpawnedActors", WHAT)?
                     .array_mut()
                     .ok_or_else(|| bad(WHAT, "SpawnedActors is not an array"))?;
                 sa_arr.retain(|entry| {
