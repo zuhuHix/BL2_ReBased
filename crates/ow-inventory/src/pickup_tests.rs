@@ -678,3 +678,29 @@ fn get_pawn_inventory_manager_handles_vehicles_and_refuses_cold_or_non_pawn() {
     }
     assert_eq!(marks(&x.vm), before_cold);
 }
+
+#[test]
+fn pickupable_is_enabled_rejects_fixed_array_b_pickupable() {
+    let mut x = fx(ParityMode::Off);
+    let base_cls = x.vm.find_class(WILLOW_PICKUP).unwrap();
+    let p_bad = ow_object::layout::PropertyDecl::new(
+        x.vm.space.names.intern("bPickupable"),
+        ow_object::layout::PropKind::Bool,
+    )
+    .with_array_dim(2);
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.BadArrayPickup", Some(base_cls), vec![p_bad])
+        .unwrap();
+    let pickup = x
+        .vm
+        .space
+        .alloc(bad_cls, "BadPickup", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let before = marks(&x.vm);
+    let err = x.call(PICKUPABLE_IS_ENABLED[0], pickup, vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for array_dim=2 bPickupable, got {err:?}");
+    assert_eq!(marks(&x.vm), before);
+}

@@ -247,6 +247,12 @@ fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let declared = c.vm.space.prop(class, "bPickupable").and_then(|p| c.vm.space.classes.decl(p));
         match declared {
             None => return Err(bad(WHAT, "the pickup's class declares no bPickupable")),
+            Some(d) if d.array_dim != 1 => {
+                return Err(bad(
+                    WHAT,
+                    format!("bPickupable has array_dim {}, expected scalar (1)", d.array_dim),
+                ));
+            }
             Some(d) if !matches!(d.kind, PropKind::Bool) => {
                 return Err(bad(WHAT, format!("bPickupable is declared as {:?}, not a bool", d.kind)));
             }
