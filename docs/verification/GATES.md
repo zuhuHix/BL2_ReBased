@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-RESOURCE-POOL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-resource-pool-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_RESOURCE_POOL_GAPS.md supplies clean-room evidence for a follow-up Off
+implementation closing all 16 behavioural `NotRead` gaps across `crates/ow-combat/src/hit/pools.rs` (14 total; 5
+loader/residency guards kept) and `crates/ow-world/src/pools.rs` (8 total; 1 service-wiring guard kept; runtime refusals
+remain on `main` awaiting implementation): (1) shared `ResourcePool` post-stamp hook across all 5 subclasses (4 empty
+no-ops; `ShieldResourcePool` runs the shield-primed hook on **both** `ResetIdleTimer` and `SetCurrentValue`,
+correcting `ow-world`'s `SetCurrentValue` assumption, and unchecked `ShieldDef` maps to `VmError::Script`); (2)
+`ResourcePoolManager.CreatePoolAtIndex` spawning when `Mgr` is `None` and `PoolDef` is non-`None`, cross-manager
+`DeletePool` deleting `PoolRef`'s `Resource` from `Mgr`, and `ApplyCharacterClassStartingValues` passing
+`bReinitializeExistingPool = false` with no upfront non-authority/unspawned-manager refusal (closing
+`NATIVE_CLASS_STARTING_VALUES.md` open question 3); (3) complete 3-tree `IResourcePoolProvider` census (`Controller`,
+`GameReplicationInfo`, `WillowVehicleBase`/`WillowVehicle`), generic `ResourceContextResolver` dispatch and `None` on
+non-providers in `query_pool`, and `Controller.GetResourcePoolForResourceDefinition` driven-`WillowVehicle` fallback;
+(4) complete 5-class `WillowPawn` census for `GetExpLevel`, `IsStaggered`, and 3-class `DropCombatPerch` (full drop
+body read; projectile init boundary maps to `LayerAbsent`). No code changed, so no measured number moved. UNVERIFIED in
+game. Decision `2026-12-05-44`.
+
 **ANALYST-L14-BLEED-OUT-RESPAWN (2026-12-05, pc-hummer, docs only, on docs/native-l14-bleed-out-respawn from main
 c4e7c3cd1):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L14_BLEED_OUT_RESPAWN.md](NATIVE_L14_BLEED_OUT_RESPAWN.md)
 traces the full Link 14 (`bleed_out_respawn`, `bleed:50`) UnrealScript call graph and supplies clean-room evidence for
