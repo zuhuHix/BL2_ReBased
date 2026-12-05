@@ -1862,6 +1862,9 @@ impl Run {
     /// The death roll(s) a hit on `pawn` made since the last report (C++ `lootAfter`): rows `loot.<key>.*` and the
     /// last roll as JSON.
     fn loot_after(&mut self, pawn: ObjRef, key: &str) -> Result<Option<String>, VmError> {
+        if self.world.vm.parity == ow_core::ParityMode::Off {
+            let _ = crate::loot::observe_off_drop(&mut self.world.vm, pawn)?;
+        }
         let drops = crate::loot::drops_from(&self.world.vm, self.drops_seen)?;
         self.drops_seen += drops.len();
         let mut text = None;
