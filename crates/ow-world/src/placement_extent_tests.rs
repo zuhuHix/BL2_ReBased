@@ -654,3 +654,124 @@ fn find_touching_actors_rejects_unsound_actor_region_and_static_arrays() {
     ));
     assert_eq!(x.vm.space.heap.committed_writes(), before_static);
 }
+
+#[test]
+fn find_touching_actors_base_direction_live_location_and_live_pawn_extent() {
+    let mut s = ObjectSpace::new();
+    let object = s.classes.define("Core.Object", None, vec![]).unwrap();
+    let obj = PropKind::Object { class: object };
+    let d = |s: &mut ObjectSpace, n: &str, k: PropKind| PropertyDecl::new(s.names.intern(n), k);
+    let vec_fields = vec![
+        d(&mut s, "X", PropKind::Float),
+        d(&mut s, "Y", PropKind::Float),
+        d(&mut s, "Z", PropKind::Float),
+    ];
+    let vec_id = s.classes.define_struct("Core.Object.Vector", None, vec_fields).unwrap();
+    let prim_decls = vec![
+        d(&mut s, "bAttached", PropKind::Bool),
+        d(&mut s, "CollideActors", PropKind::Bool),
+    ];
+    let primitive = s.classes.define("Engine.PrimitiveComponent", Some(object), prim_decls).unwrap();
+    let cyl_decls = vec![
+        d(&mut s, "CollisionRadius", PropKind::Float),
+        d(&mut s, "CollisionHeight", PropKind::Float),
+    ];
+    let cylinder = s.classes.define("Engine.CylinderComponent", Some(primitive), cyl_decls).unwrap();
+    let actor_decls = vec![
+        d(&mut s, "bDeleteMe", PropKind::Bool),
+        d(&mut s, "bCollideActors", PropKind::Bool),
+        d(&mut s, "Location", PropKind::Struct(vec_id)),
+        d(&mut s, "Base", obj.clone()),
+        d(&mut s, "CollisionComponent", obj.clone()),
+        d(&mut s, "Components", PropKind::Array(Box::new(obj.clone()))),
+        d(&mut s, "Touching", PropKind::Array(Box::new(obj.clone()))),
+    ];
+    let actor_cls = s.classes.define("Engine.Actor", Some(object), actor_decls).unwrap();
+    let pawn_decls = vec![d(&mut s, "CylinderComponent", obj)];
+    let _pawn_cls = s.classes.define("Engine.Pawn", Some(actor_cls), pawn_decls).unwrap();
+
+    let mut x = Fx { vm: vm_of(s) };
+    x.vm.add_service(crate::actors::Actors::new(actor_cls)).unwrap();
+    super::install_collision(
+        &mut x.vm,
+        Rc::new(OneBounds(Some(Bounds { min: [500.0; 3], max: [510.0; 3] }))),
+    )
+    .unwrap();
+    let vec_val = |vx: f32, vy: f32, vz: f32| {
+        Value::Struct(Rc::new(ow_object::value::StructValue {
+            ty: vec_id,
+            fields: vec![Value::Float(vx), Value::Float(vy), Value::Float(vz)],
+        }))
+    };
+
+    let wi = x.obj("Engine.Actor");
+    let a = x.obj("Engine.Actor");
+    let cyl = x.vm.space.alloc(cylinder, "Cyl", None, Origin::Runtime).unwrap();
+    x.set(cyl, "CollisionRadius", Value::Float(10.0));
+    x.set(cyl, "CollisionHeight", Value::Float(20.0));
+    x.set(a, "CollisionComponent", Value::Object(Some(cyl)));
+    x.set(a, "Location", vec_val(505.0, 505.0, 505.0));
+
+    let other = x.obj("Engine.Actor");
+    let p = x.vm.space.alloc(primitive, "P", None, Origin::Runtime).unwrap();
+    x.set(p, "CollideActors", Value::Bool(true));
+    x.set(other, "bCollideActors", Value::Bool(true));
+    x.set(other, "CollisionComponent", Value::Object(Some(p)));
+
+    let list = crate::actors::actors_of(&x.vm).unwrap();
+    list.borrow_mut().place_world_info(wi).unwrap();
+    list.borrow_mut().place(a).unwrap();
+    list.borrow_mut().place(other).unwrap();
+
+    // 1. Live `actor.Location` (505,505,505) overrides stale spawn location arg (0,0,0) -> overlap refused.
+    let VmError::NotYet(overlap) =
+        super::after_pre_begin_play(&x.vm, a, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap_err()
+    else {
+        panic!("expected overlap refusal from live actor.Location");
+    };
+    assert_eq!((overlap.missing, overlap.record), (Missing::NotPorted, super::RECORD_GAPS));
+
+    // 2. `Base` skip is one-directional: `actor.Base == other` is NOT skipped (still overlaps and refuses).
+    x.set(a, "Base", Value::Object(Some(other)));
+    let VmError::NotYet(base_dir) =
+        super::after_pre_begin_play(&x.vm, a, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap_err()
+    else {
+        panic!("expected overlap refusal when actor is based on other");
+    };
+    assert_eq!((base_dir.missing, base_dir.record), (Missing::NotPorted, super::RECORD_GAPS));
+
+    // When `other.Base == actor`, `other` IS skipped (returns Ok(())).
+    x.set(a, "Base", Value::Object(None));
+    x.set(other, "Base", Value::Object(Some(a)));
+    super::after_pre_begin_play(&x.vm, a, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap();
+    x.set(other, "Base", Value::Object(None));
+
+    // 3. Live `Engine.Pawn` does NOT use the template-only `CylinderComponent` fallback.
+    let pawn = x.obj("Engine.Pawn");
+    let huge_cyl = x.vm.space.alloc(cylinder, "HugeCyl", None, Origin::Runtime).unwrap();
+    x.set(huge_cyl, "CollisionRadius", Value::Float(1000.0));
+    x.set(huge_cyl, "CollisionHeight", Value::Float(1000.0));
+    x.set(pawn, "CylinderComponent", Value::Object(Some(huge_cyl)));
+    x.set(pawn, "Location", vec_val(0.0, 0.0, 0.0));
+    list.borrow_mut().place(pawn).unwrap();
+    // Template extent uses Pawn.CylinderComponent -> [1000, 1000, 1000].
+    assert_eq!(super::extent(&x.vm, pawn).unwrap(), [1000.0, 1000.0, 1000.0]);
+    // Live actor extent falls through to Actor's default rule -> [0, 0, 0], so (0,0,0) does not overlap [500..510].
+    super::after_pre_begin_play(&x.vm, pawn, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap();
+
+    // 4. Slotless/unloaded component on a live actor returns NotYet::NotPorted (not VmError::Script) write-free.
+    let unloaded_prim = x
+        .vm
+        .space
+        .alloc_stand_in(primitive, "UnloadedP", Origin::Resource { package: 0, index: -1 })
+        .unwrap();
+    x.set(pawn, "Components", Value::array(vec![Value::Object(Some(unloaded_prim))]));
+    let before = x.vm.space.heap.committed_writes();
+    let VmError::NotYet(unloaded_err) =
+        super::after_pre_begin_play(&x.vm, pawn, true, &vec_val(0.0, 0.0, 0.0), &Value::None).unwrap_err()
+    else {
+        panic!("expected NotYet::NotPorted for unloaded component on live actor");
+    };
+    assert_eq!((unloaded_err.missing, unloaded_err.record), (Missing::NotPorted, super::RECORD_GAPS));
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}

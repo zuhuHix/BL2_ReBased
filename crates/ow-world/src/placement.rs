@@ -312,29 +312,44 @@ fn scalar_float_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<f32,
     float(space, o, field)
 }
 
-/// Which rule answers the template's extent (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section 1, **UNVERIFIED**),
-/// decided from object handles and class inheritance alone: nothing is loaded for it.
+fn scalar_struct_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Value, VmError> {
+    let class = space.heap.get(o)?.class;
+    if let Some(p) = space.prop(class, field) {
+        let decl = space.classes.decl(p);
+        if decl.is_none_or(|d| !matches!(d.kind, PropKind::Struct { .. }) || d.array_dim != 1) {
+            return Err(VmError::Script {
+                function: field.to_string(),
+                message: format!("{}.{field} must be a scalar struct property", class_path(space, o)?),
+            });
+        }
+    }
+    crate::actors::field(space, o, field)
+}
+
+/// Which rule answers an actor's extent (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section 1, **UNVERIFIED**),
+/// decided from object handles and class inheritance alone: nothing is loaded for it. `is_template` selects the
+/// template-only `Engine.Pawn` `CylinderComponent` fallback (live pawns fall through to `Actor`'s default rule).
 enum Rule {
     /// A cylinder component whose radius and height are the extent.
     Cylinder(ObjRef),
-    /// `Actor`'s default rule, for a template of the class named.
+    /// `Actor`'s default rule, for an actor or template of the class named.
     Actor(String),
     /// A class outside `Engine.Actor` or with an engine-native stand-in on its super chain.
     NotPorted(String),
 }
 
-fn rule(space: &ObjectSpace, template: ObjRef) -> Result<Rule, VmError> {
-    let collision = scalar_object_prop(space, template, "CollisionComponent")?;
+fn rule(space: &ObjectSpace, actor: ObjRef, is_template: bool) -> Result<Rule, VmError> {
+    let collision = scalar_object_prop(space, actor, "CollisionComponent")?;
     if let Some(c) = collision
         && is_cylinder(space, c)?
     {
         return Ok(Rule::Cylinder(c));
     }
-    let start_class = space.heap.get(template)?.class;
-    let path = class_path(space, template)?;
+    let start_class = space.heap.get(actor)?.class;
+    let path = class_path(space, actor)?;
     let nav = space.classes.by_path("Engine.NavigationPoint");
     let pawn = space.classes.by_path("Engine.Pawn");
-    let actor = space.classes.by_path("Engine.Actor");
+    let actor_cls = space.classes.by_path("Engine.Actor");
 
     let mut cur = Some(start_class);
     for _ in 0..256 {
@@ -342,13 +357,14 @@ fn rule(space: &ObjectSpace, template: ObjRef) -> Result<Rule, VmError> {
             return Ok(Rule::NotPorted(path));
         };
         if nav == Some(cid) {
-            if let Some(c) = scalar_object_prop(space, template, "CylinderComponent")? {
+            if let Some(c) = scalar_object_prop(space, actor, "CylinderComponent")? {
                 return Ok(Rule::Cylinder(c));
             }
             return Ok(Rule::Actor(path));
         }
         if pawn == Some(cid) {
-            if let Some(c) = scalar_object_prop(space, template, "CylinderComponent")?
+            if is_template
+                && let Some(c) = scalar_object_prop(space, actor, "CylinderComponent")?
                 && Some(c) != collision
                 && is_cylinder(space, c)?
             {
@@ -356,7 +372,7 @@ fn rule(space: &ObjectSpace, template: ObjRef) -> Result<Rule, VmError> {
             }
             return Ok(Rule::Actor(path));
         }
-        if actor == Some(cid) {
+        if actor_cls == Some(cid) {
             return Ok(Rule::Actor(path));
         }
         if space.classes.is_native(cid) {
@@ -381,7 +397,7 @@ pub fn load_extent_components(vm: &mut Vm, template: ObjRef) -> Result<bool, VmE
     if collision_model(vm)?.is_none() {
         return Ok(false);
     }
-    if !matches!(rule(&vm.space, template)?, Rule::Actor(_)) {
+    if !matches!(rule(&vm.space, template, true)?, Rule::Actor(_)) {
         return Ok(false);
     }
     let mut wrote = false;
@@ -434,10 +450,14 @@ fn cylinder_extent(vm: &Vm, component: ObjRef, class: &str) -> Result<[f32; 3], 
 ///
 /// A field the classes do not declare (or declare with the wrong kind) is a `VmError::Script` naming it.
 pub fn extent(vm: &Vm, template: ObjRef) -> Result<[f32; 3], VmError> {
-    let class = class_path(&vm.space, template)?;
-    match rule(&vm.space, template)? {
+    extent_for(vm, template, true)
+}
+
+fn extent_for(vm: &Vm, actor: ObjRef, is_template: bool) -> Result<[f32; 3], VmError> {
+    let class = class_path(&vm.space, actor)?;
+    match rule(&vm.space, actor, is_template)? {
         Rule::Cylinder(c) => cylinder_extent(vm, c, &class),
-        Rule::Actor(path) => actor_rule(vm, template, &path),
+        Rule::Actor(path) => actor_rule(vm, actor, &path, is_template),
         Rule::NotPorted(path) => Err(NotYet::not_ported(format!("{BOUNDING_CYLINDER_OF} {path}"), RECORD_GAPS).into()),
     }
 }
@@ -460,10 +480,10 @@ pub fn extent(vm: &Vm, template: ObjRef) -> Result<[f32; 3], VmError> {
 ///
 /// No qualifying entry gives (0, 0, 0). For the installed class defaults every loaded entry is expected unattached,
 /// so none reaches step 6 (UNVERIFIED, note section 4).
-fn actor_rule(vm: &Vm, template: ObjRef, class: &str) -> Result<[f32; 3], VmError> {
+fn actor_rule(vm: &Vm, actor: ObjRef, class: &str, is_template: bool) -> Result<[f32; 3], VmError> {
     let space = &vm.space;
     let primitive = space.classes.by_path("Engine.PrimitiveComponent");
-    for c in objects(space, template, "Components")?.into_iter().flatten() {
+    for c in objects(space, actor, "Components")?.into_iter().flatten() {
         // A chain through an engine-native stand-in is refused, not skipped (lane UNDECLARED-COMPONENT-CLASS), also
         // when the table has no PrimitiveComponent (review r1 of #681).
         let prefix = format!("{BOUNDING_CYLINDER_OF} {class}");
@@ -471,6 +491,16 @@ fn actor_rule(vm: &Vm, template: ObjRef, class: &str) -> Result<[f32; 3], VmErro
             continue;
         }
         if vm.defs.is_unloaded(space, c) {
+            if !is_template {
+                return Err(NotYet::not_ported(
+                    format!(
+                        "{BOUNDING_CYLINDER_OF} {class}: a Components entry the store has not loaded: {}",
+                        class_path(space, c)?
+                    ),
+                    RECORD_GAPS,
+                )
+                .into());
+            }
             return Err(VmError::Script {
                 message: format!(
                     "{BOUNDING_CYLINDER_OF} {class}: the Components entry {} was not loaded before the spot search \
@@ -1026,7 +1056,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
         {
             continue;
         }
-        if is_based_on(vm, other, actor)? || is_based_on(vm, actor, other)? {
+        if is_based_on(vm, other, actor)? {
             continue;
         }
 
@@ -1076,8 +1106,13 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
                 let region = match cached_actor_region {
                     Some(r) => r,
                     None => {
-                        let loc = vector(space, location)?;
-                        let e = extent(vm, actor)?;
+                        let loc = if space.prop(actor_class, "Location").is_some() {
+                            let v = missing_data(scalar_struct_prop(space, actor, "Location"), &actor_named, RECORD_GAPS)?;
+                            vector(space, &v)?
+                        } else {
+                            vector(space, location)?
+                        };
+                        let e = extent_for(vm, actor, false)?;
                         let r = swept(e, loc, loc);
                         if !r.is_sound() {
                             return Err(NotYet::not_ported(
