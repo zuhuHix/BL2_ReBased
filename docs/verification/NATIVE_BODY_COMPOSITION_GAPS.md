@@ -37,7 +37,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`mesh_rest`, `REATTAC
   - Across all nine cooked code packages (`Core`, `Engine`, `GameFramework`, `GearboxFramework`, `GFxUI`, `IpDrv`,
     `OnlineSubsystemSteamworks`, `WillowGame`, `AkAudio`), `WillowGame.WillowPawn.ReattachWeapons` is the **only**
     definition of `ReattachWeapons` (no subclass and no state defines an override).
-  - `WillowPawn::PostInitBodyComposition` raises `ReattachWeapons` with no arguments through standard actor event
+  - `WillowPawn.PostInitBodyComposition` raises `ReattachWeapons` with no arguments through standard actor event
     dispatch (active state, parent states, then class chain) at the end of the `Mesh` branch in modes `EBCAM_Game (0)`
     and `EBCAM_EditorPreview (3)` — whether or not the made object is a `SkeletalMeshComponent`. If no function exists
     for `ReattachWeapons` on a synthetic actor class, native event dispatch is a clean no-op.
@@ -94,11 +94,11 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`mesh_rest`, `REATTAC
 Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKET_DETACH`, `SOCKET_PARENT_ANIM`,
 `SOCKET_DECAL`, `ACTOR_SOCKETS`, `other_target`), extending `NATIVE_BODYCOMP_SOCKET_BONE_TABLES.md`.
 
-### 2.1 `SOCKET_DETACH` — `UActorComponent::DetachFromAny` before socket attach
+### 2.1 `SOCKET_DETACH` — `Engine.ActorComponent.DetachFromAny` before socket attach
 
-- **Read behavior (`USkeletalMeshComponent::AttachComponent` -> `UActorComponent::DetachFromAny`):**
-  - Before checking `ParentAnimComponent` or modifying `Attachments`, `USkeletalMeshComponent::AttachComponent` calls
-    `Component->DetachFromAny()`:
+- **Read behavior (`Engine.SkeletalMeshComponent.AttachComponent`, calling `Engine.ActorComponent.DetachFromAny`):**
+  - Before checking `ParentAnimComponent` or modifying `Attachments`, `Engine.SkeletalMeshComponent.AttachComponent` calls
+    `Component.DetachFromAny()`:
     1. If `Component.bAttached` is `false`: exact no-op.
     2. If `Component.bAttached` is `true` and `Component.Owner == None`: invokes the component's virtual scene
        `Detach(false)` and clears `Component.Scene = None` and `Component.Owner = None`.
@@ -109,7 +109,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
        - If `Component.bAttached` is still `true` after `Owner.DetachComponent` (meaning `Component` was attached inside
          a skeletal attachment tree under `Owner` rather than directly in `Owner.Components`), scans `Owner.Components`
          for `SkeletalMeshComponent` instances and recursively searches their `Attachments` trees via
-         `SkeletalMeshComponent::DetachComponent`: removes the matching `Attachments` entry, sends the streaming notice,
+         `Engine.SkeletalMeshComponent.DetachComponent`: removes the matching `Attachments` entry, sends the streaming notice,
          runs virtual `Detach(false)` and clears `Owner`/`Scene`, and clears `Component.AttachedToSkelComponent = None`
          if `Component` is a `SkeletalMeshComponent`, stopping at the first match that cleared `bAttached`.
 - **`ParityMode::Off` contract:**
@@ -123,13 +123,13 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 2.2 `SOCKET_PARENT_ANIM` — parent `SkeletalMeshComponent.ParentAnimComponent != None`
 
-- **Read behavior (`USkeletalMeshComponent::AttachComponent`):**
-  - Confirmed against `SkeletalMeshComponent` layout (`UNVERIFIED (fitted)`): right after `Component->DetachFromAny()`,
-    `USkeletalMeshComponent::AttachComponent` checks whether `this.ParentAnimComponent != None`.
+- **Read behavior (`Engine.SkeletalMeshComponent.AttachComponent`):**
+  - Confirmed against `SkeletalMeshComponent` layout (`UNVERIFIED (fitted)`): right after `Component.DetachFromAny()`,
+    `Engine.SkeletalMeshComponent.AttachComponent` checks whether `this.ParentAnimComponent != None`.
   - When `ParentAnimComponent != None`, `AttachComponent` **returns immediately** without appending or overwriting any
     `Attachments` entry, without setting `AttachedToSkelComponent`, without placing the component, and without sending
     the streaming notice.
-  - Crucially, `USkeletalMeshComponent::WorldBodyAttachComponent` **still returns `true`**, so
+  - Crucially, `Engine.SkeletalMeshComponent.WorldBodyAttachComponent` **still returns `true`**, so
     `InitializeBodyComposition` does **not** fall back to the owner retry (`attach_to_actor`).
   - Note: in native execution, the `Engine.DecalComponent` flag/reattach step (§2.3) runs in `WorldBodyAttachComponent`
     **before** `AttachComponent`, and `DetachFromAny` (§2.1) runs **before** the `ParentAnimComponent` early return.
@@ -142,13 +142,13 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 2.3 `SOCKET_DECAL` — exact `Engine.DecalComponent` when `parent.bAcceptsDynamicDecals` is clear
 
-- **Read behavior (`USkeletalMeshComponent::WorldBodyAttachComponent` -> `UActorComponent::BeginDeferredReattach`):**
+- **Read behavior (`Engine.SkeletalMeshComponent.WorldBodyAttachComponent`, calling `Engine.ActorComponent.BeginDeferredReattach`):**
   - When the attached component's exact class is `Engine.DecalComponent` (subclasses excluded) and the skeletal parent's
     `bAcceptsDynamicDecals` is `false`, native sets `parent.bAcceptsDynamicDecals = true`, triggers
     `parent.BeginDeferredReattach()` (setting `parent.bNeedsReattach = true`, invoking `Owner.ForceUpdateComponents(false)`
     when `parent.Owner` is non-`None`, static or tick-disabled, and not deleting, pending-kill, or a template, and
     reattaching on `parent.Scene` when `Owner` is `None` and `Scene` is non-`None`), and then proceeds into
-    `USkeletalMeshComponent::AttachComponent`.
+    `Engine.SkeletalMeshComponent.AttachComponent`.
 - **`ParityMode::Off` contract:**
   - Retire `SOCKET_DECAL` (`NotRead`).
   - Delegate directly to the existing shared deferred-reattach planner and setter in
@@ -160,9 +160,9 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
       `parent.bAcceptsDynamicDecals = true` and `parent.bNeedsReattach = true`, then continue with the normal socket
       attach (respecting §2.2 if `ParentAnimComponent != None`).
 
-### 2.4 `ACTOR_SOCKETS` — `AActor::WorldBodyAttachComponent` with non-`None` `MeshSocketName`
+### 2.4 `ACTOR_SOCKETS` — `Engine.Actor.WorldBodyAttachComponent` with non-`None` `MeshSocketName`
 
-- **Read behavior (`AActor::WorldBodyAttachComponent` and `AActor::FindSocket`):**
+- **Read behavior (`Engine.Actor.WorldBodyAttachComponent` and `Engine.Actor.FindSocket`):**
   1. **Cycle guard:** tracks active `(Actor, SocketName)` calls on an internal stack and returns `false` if the same
      `(Actor, SocketName)` pair is already active.
   2. If `Component == None`, returns `false`.
@@ -195,7 +195,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
          `write_socket_attach`; on `None`, fall back to the owner retry (`attach_to_actor`).
        - If any other non-skeletal component, delegate via §2.5 below.
 
-### 2.5 `other_target` — `IWorldBody::WorldBodyAttachComponent` on non-`SkeletalMeshComponent` parents
+### 2.5 `other_target` — `Engine.IWorldBody.WorldBodyAttachComponent` on non-`SkeletalMeshComponent` parents
 
 - **Complete constructor census (`Borderlands2.exe`):**
   - Across all native `ActorComponent` subclasses registered in `Borderlands2.exe`, **only `Engine.SkeletalMeshComponent`
@@ -204,8 +204,8 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
     `WillowPreviewComponent`) implement skeletal socket/bone attachment.
   - **Every other `ActorComponent` subclass** (130+ classes, including `StaticMeshComponent`, `PrimitiveComponent`,
     `CylinderComponent`, `ParticleSystemComponent`, `SocketComponent`, `LightComponent`, `AudioComponent`, etc.)
-    inherits **`UActorComponent::WorldBodyAttachComponent`** unchanged.
-- **Read behavior (`UActorComponent::WorldBodyAttachComponent`):**
+    inherits **`Engine.ActorComponent.WorldBodyAttachComponent`** unchanged.
+- **Read behavior (`Engine.ActorComponent.WorldBodyAttachComponent`):**
   - Reads `this.Owner` and queries it for `Engine.IWorldBody`. If `Owner == None` or does not implement `IWorldBody`,
     returns **`false`** (which triggers `InitializeBodyComposition`'s owner retry).
   - Otherwise computes `(this.GetWorldBodyLocation() - Owner.GetWorldBodyLocation()) + LocationOffset` and
@@ -220,7 +220,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
       Add that offset onto `made.Translation` / `made.Rotation` (when `made` is a `PrimitiveComponent`) and perform
       `attach_to_actor(owner, made)` (since `SocketName` is dropped to `None`).
     - If the parent component was **socket-attached to a skeletal bone**: computing its world location/rotation delta
-      requires bone transforms -> refuse with `NotYet::layer_absent` (`BONE_TRANSFORM_LAYER`), no longer `NotRead`.
+      requires bone transforms, so refuse with `NotYet::layer_absent` (`BONE_TRANSFORM_LAYER`), no longer `NotRead`.
 
 ---
 
@@ -228,7 +228,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 3.1 `REBUILD` — non-empty `InstanceDataState.Data` on entry
 
-- **Read behavior (`UInstanceDataHelper::InitializeBodyComposition` step 2):**
+- **Read behavior (`Engine.InstanceDataHelper.InitializeBodyComposition` step 2):**
   1. Copies `InstanceDataState.Data` into a temporary list.
   2. Iterates the temporary list **in reverse order** (from last index down to 0) and tears down each entry by
      `Entry.Type`:
@@ -236,13 +236,14 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
        - If the component is a `ParticleSystemComponent` with `DeleteByOwner == false` and not yet completed:
          deactivates the emitter and binds `OnSystemFinished` to `InstanceDataHelper.ForceDetachDelegate` so it detaches
          asynchronously when particles finish.
-       - Otherwise: stops/deactivates the component and calls `Component->DetachFromAny()` (§2.1).
+       - Otherwise: stops/deactivates the component and calls `Component.DetachFromAny()` (§2.1).
        - Clears `ComponentData.Component = None` and removes the entry from the temporary list.
      - **`IDT_Object (4)`:** casts `Entry.Object` to `Engine.SkelControlBase`; if non-`None` with a non-`None` outer,
-       calls `SkeletalMeshComponent::RemoveSkelControl(ComponentData.MeshSocketName, obj)` to unlink it from
+       calls `Engine.SkeletalMeshComponent.RemoveSkelControl(ComponentData.MeshSocketName, obj)` to unlink it from
        `AnimTree.SkelControlLists` and refresh the control map; clears `Object = None` and removes the entry.
      - **`IDT_Actor (6)`:** casts `Entry.Object` to `Engine.Actor`; if non-`None` and the world is live:
-       - When `DeleteByOwner == true` and the actor is not pending-kill: calls `UWorld::DestroyActor(actor, false, true)`.
+       - When `DeleteByOwner == true` and the actor is not pending-kill: destroys the actor via world actor destruction
+         (non-net-force, with modification allowed).
        - When `DeleteByOwner == false`: unbases the actor (`SetBase(None)`) and sets `SetPhysics(PHYS_Falling)`.
        - Clears `Object = None` and removes the entry.
      - **`IDT_Switch (9)`, `IDT_CustomHead (11)`, `IDT_CustomSkin (12)`:** removes the entry with no external teardown.
@@ -257,18 +258,18 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
     or parent `SkeletalMeshComponent.Attachments` and clearing `Owner` / `AttachedToSkelComponent`), empty
     `InstanceDataState.Data`, and proceed with the fresh build.
   - **Typed non-`NotRead` boundaries:**
-    - Attached component (`bAttached == true`) requiring scene `Detach(false)` -> `NotYet::layer_absent` (scene layer,
+    - Attached component (`bAttached == true`) requiring scene `Detach(false)`: `NotYet::layer_absent` (scene layer,
       matching §2.1 and `releasing_old`);
-    - Active `ParticleSystemComponent` with `DeleteByOwner == false` needing async `ForceDetachDelegate` ->
+    - Active `ParticleSystemComponent` with `DeleteByOwner == false` needing async `ForceDetachDelegate`:
       `NotYet::not_ported` (particle presentation);
-    - `IDT_Actor (6)` -> delegate to existing `actors::destroy` (when `DeleteByOwner == true`) or `set_base(None)` +
+    - `IDT_Actor (6)`: delegate to existing `actors::destroy` (when `DeleteByOwner == true`) or `set_base(None)` +
       `set_physics(PHYS_Falling)` (when `DeleteByOwner == false`);
-    - `IDT_Object (4)` (`SkelControlBase`) -> unlink from `AnimTree.SkelControlLists` when modeled, else
+    - `IDT_Object (4)` (`SkelControlBase`): unlink from `AnimTree.SkelControlLists` when modeled, else
       `NotYet::layer_absent` (`ANIM_LAYER`).
 
 ### 3.2 `CLIENT_APPLY` — non-authoritative owner with `ReplicatedInstanceDataState.bNeedToApplyThisState` true
 
-- **Read behavior (`UInstanceDataHelper::ApplyReplicatedInstanceDataState`):**
+- **Read behavior (`Engine.InstanceDataHelper.ApplyReplicatedInstanceDataState`):**
   - **Switch unpack and application:** walking `BodyComposition.Attachments` in order (tracking switch index `k` up to
     32 switches and packed bit offset `bit_off` starting at 0), for each `IDT_Switch (9)` attachment whose bit `k` is
     set in `ReplicatedState.SwitchStateBitField`, native finds the first `IDT_Switch (9)` entry in
@@ -280,7 +281,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
     `val <= MaxSwitchValue`:
     - For zero-transition switches (`template.Float < 1e-8` or `BitsRequiredForMaxSwitchValue == 0`), dependent children
       are recursively torn down in reverse order (unregistering hit-region behavior providers, calling
-      `IBodyCompositionInstance::PreDestroyBodyComposition`, and running single-entry teardown), `entry.Int` is set to
+      `Engine.IBodyCompositionInstance.PreDestroyBodyComposition`, and running single-entry teardown), `entry.Int` is set to
       `val`, and the walk creates children for the new switch value.
     - For timed transitions (`template.Float >= 1e-8` and `BitsRequiredForMaxSwitchValue != 0`), `entry.Float` is set to
       `template.Float`, dependent children are torn down unless there is a single `PrimitiveComponent` child (in which
@@ -323,17 +324,17 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
     field (`DepthPriorityGroup`, `bOnlyOwnerSee`, `HiddenGame`) only when the value changes, and calls
     `BeginDeferredReattach()` (`bNeedsReattach = true` plus the owner/scene rule in `component_setters.rs`).
 - **`PostInitBodyComposition` mode gating:**
-  - `WillowPawn::PostInitBodyComposition` runs the `Mesh`, `CylinderComponent`, and gear-likeness steps only in modes
+  - `WillowPawn.PostInitBodyComposition` runs the `Mesh`, `CylinderComponent`, and gear-likeness steps only in modes
     `EBCAM_Game (0)` and `EBCAM_EditorPreview (3)`, runs hook 2 (`owner_no_see`) only in mode `EBCAM_Game (0)`, and runs
     `CustomHead` (`HeadMesh`) and `LightEnvironment` in all modes.
-  - `WillowPlayerPawn::PostInitBodyComposition` in modes `EBCAM_BackMenu (1)` and `EBCAM_BackMenuInspection (2)` adds a
+  - `WillowPlayerPawn.PostInitBodyComposition` in modes `EBCAM_BackMenu (1)` and `EBCAM_BackMenuInspection (2)` adds a
     menu foot-IK step (`bOverrideAttachmentOwnerVisibility` and `WillowFootIK` controls; presentation/menu-only).
 - **`ParityMode::Off` contract:**
   - Retire `MENU_MODES` (`NotRead`).
   - For modes `3`, `4`, `5` (and mode `1`/`2` on non-`WillowPlayerPawn` owners): apply the exact `PrimitiveComponent`
     reflected-state writes (`DepthPriorityGroup`, `bOnlyOwnerSee`, `HiddenGame`, `TranslucencySortPriority`, and
     `bNeedsReattach` via `component_setters::reattach_check`) and mode-gated `PostInitBodyComposition` steps.
-  - For modes `1` and `2` on a `WillowPlayerPawn`: the extra menu foot-IK step is menu/animation presentation ->
+  - For modes `1` and `2` on a `WillowPlayerPawn`: the extra menu foot-IK step is menu/animation presentation, yielding
     `NotYet::not_ported` (no longer `NotRead`).
 
 ### 3.4 `OBJECT_TEMPLATES` (`IDT_Object`, `IDT_ActorTemplate`, `IDT_PickupTemplate`) and `unknown_type`
@@ -345,7 +346,7 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
   - **`IDT_Object (4)` — `SkelControlBase` attachment to a skeletal parent's `AnimTree`:**
     - If `Data.Object == None`, or the parent is not a `SkeletalMeshComponent`, or `Data.Object` is not an
       `Engine.SkelControlBase`: nothing is made (record stays not made).
-    - Otherwise calls `SkeletalMeshComponent::AddSkelControl(ComponentData.MeshSocketName, template)`: requires
+    - Otherwise calls `Engine.SkeletalMeshComponent.AddSkelControl(ComponentData.MeshSocketName, template)`: requires
       `parent.SkeletalMesh != None` and `parent.Animations` (`AnimTree`) non-`None`; constructs a copy of the
       `SkelControlBase` template (outer = `AnimTree`), initializes it, links `SkelComponent = parent`, appends it to
       `AnimTree.SkelControlLists` for the bone name (appending a new `SkelControlListHead` or chaining via
@@ -373,14 +374,14 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
     - The creation switch handles only `{4, 5, 7, 9, 10, 11, 12}`; every other value falls out returning no object (no
       entry appended, record stays not made, zero writes).
 - **`ParityMode::Off` contract:**
-  - Retire `unknown_type(n)` (`NotRead`) -> treat as `Made::No` (exact no-op, matching `Kind::Plain`).
+  - Retire `unknown_type(n)` (`NotRead`) and treat as `Made::No` (exact no-op, matching `Kind::Plain`).
   - Retire `OBJECT_TEMPLATES` (`NotRead`):
     - `IDT_Object (4)` when `Data.Object` is `None`, parent is not a `SkeletalMeshComponent`, or `Data.Object` is not a
-      `SkelControlBase` -> exact `Made::No`. When a `SkelControlBase` attaches to a `SkeletalMeshComponent` with an
-      `AnimTree` -> `NotYet::layer_absent` (`ANIM_LAYER`, skeletal control instancing) until `AnimTree.SkelControlLists`
+      `SkelControlBase`: exact `Made::No`. When a `SkelControlBase` attaches to a `SkeletalMeshComponent` with an
+      `AnimTree`: `NotYet::layer_absent` (`ANIM_LAYER`, skeletal control instancing) until `AnimTree.SkelControlLists`
       runtime insertion is ported.
     - `IDT_ActorTemplate (7)` and `IDT_PickupTemplate (10)` when skipped by `None` template or `IDR_Server` on
-      `NM_Client` -> exact `Made::No`; otherwise -> `NotYet::not_ported` (actor/pickup body-composition spawn and
+      `NM_Client`: exact `Made::No`; otherwise `NotYet::not_ported` (actor/pickup body-composition spawn and
       `WorldBodyAttachActor` wiring, no longer `NotRead`).
 
 ### 3.5 `HIT_REGION` — `ComponentData.HitRegionDefinition != None`
@@ -394,8 +395,8 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
      - Requires `ComponentData.HitRegionDefinition != None`, `Owner` implementing `GearboxFramework.IBehaviorConsumer`,
        a live `BehaviorKernel` singleton, and `ComponentData.HitRegionDefinition` being a
        `WillowGame.BodyHitRegionDefinition`.
-     - Reads `BodyHitRegionDefinition.BehaviorProviderDefinition` and calls
-       `BehaviorKernel::InitializeBehaviorProviderForConsumer` with `Owner`'s behavior-consumer handle.
+     - Reads `BodyHitRegionDefinition.BehaviorProviderDefinition` and registers the provider for `Owner`'s
+       behavior-consumer handle in `BehaviorKernel` (`InitializeBehaviorProviderForConsumer`).
      - **Exact no-op condition:** `BodyHitRegionDefinition.BehaviorProviderDefinition == None`, OR
        `BehaviorProviderDefinition.BehaviorSequences` is empty, OR `Owner` does not implement `IBehaviorConsumer`, OR no
        `BehaviorKernel` is active.
@@ -438,15 +439,15 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 | `REATTACH_UNREAD` / `REATTACH_OVERRIDE` | Single definition (`WillowPawn.ReattachWeapons`) in all 9 UPKs; `Some(None)` is no-op; overrides dispatch via VM in write phase | Pure reflected state / normal VM event dispatch |
 | `HELD_WEAPON` | `WillowWeapon.AttachThirdPersonMeshToComponent`: sets `Instigator` if `None`, returns immediately if `ThirdPersonMesh == None`; else third-person visual mesh/anim attach | `ThirdPersonMesh == None`: pure reflected state; `ThirdPersonMesh != None`: `NotPorted` (third-person visual presentation) |
 | `MESH_NOT_SKELETAL` | `Pawn.Mesh = None`, skip skeletal writes, apply `bUseMeshForCollision` (`CollisionComponent = None`), still dispatch `ReattachWeapons` | Pure reflected state |
-| `SOCKET_DETACH` | `UActorComponent::DetachFromAny` (`Owner.DetachComponent` then recursive `SkeletalMeshComponent.DetachComponent`) | `bAttached == false`: no-op; `bAttached == true`: reflected-state unlink + `LayerAbsent` (scene `Detach(false)`) |
+| `SOCKET_DETACH` | `Engine.ActorComponent.DetachFromAny` (`Owner.DetachComponent` then recursive `SkeletalMeshComponent.DetachComponent`) | `bAttached == false`: no-op; `bAttached == true`: reflected-state unlink + `LayerAbsent` (scene `Detach(false)`) |
 | `SOCKET_PARENT_ANIM` | `ParentAnimComponent != None` returns early from `AttachComponent` (no `Attachments`/`AttachedToSkelComponent` write) while `WorldBodyAttachComponent` still returns `true` | Pure reflected state (exact no-op returning `true`) |
 | `SOCKET_DECAL` | Sets `parent.bAcceptsDynamicDecals = true` and calls `BeginDeferredReattach()` before `AttachComponent` | Pure reflected state via existing `component_setters::reattach_check` + `apply_flag` |
 | `ACTOR_SOCKETS` | Searches `Actor.Components` for `Engine.SocketComponent` matching `SocketName` (adds local `Translation`/`Rotation`, attaches to actor); on miss delegates to `GetWorldBodyAttachmentBase()` (`Pawn.Mesh`) | Pure reflected state (delegates to `socket_plan` on `Pawn.Mesh` miss, else owner retry) |
-| `other_target` | All 130+ non-`SkeletalMeshComponent` classes inherit `UActorComponent::WorldBodyAttachComponent`: delegates to `Owner.WorldBodyAttachComponent(..., None)` with relative transform delta | Actor-attached parent: pure reflected state; bone-attached parent: `LayerAbsent` (`BONE_TRANSFORM_LAYER`) |
-| `REBUILD` | Copies `Data`, tears down entries in reverse (`IDT_ActorComponent`, `IDT_Object`, `IDT_Actor`, switches/customs), empties `Data`, runs fresh build | Unattached components/switches/customs: pure reflected state; attached scene detach -> `LayerAbsent`; async particle `ForceDetachDelegate` -> `NotPorted` |
-| `CLIENT_APPLY` | `ApplyReplicatedInstanceDataState`: unpacks `SwitchStateBitField`/`ActiveSwitchValues`, runs zero-time switch rebuilds, applies `RemovedBodyCompositionPartsBitField`, updates `bNeedToApplyThisState` | Zero-time switches + removals: pure reflected state; timed switch transition timers -> `NotPorted` |
-| `MENU_MODES` | Modes `1, 2, 4, 5` call `SetDepthPriorityGroup`, `SetOnlyOwnerSee`, `SetHidden`, and (`1, 2`) `TranslucencySortPriority = 255`; `PostInitBodyComposition` skips `Mesh`/`Cylinder`/gear-likeness outside modes `0, 3` | Modes `3, 4, 5` (and `1, 2` on non-`WillowPlayerPawn`): pure reflected state via `component_setters`; modes `1, 2` `WillowPlayerPawn` foot-IK -> `NotPorted` |
-| `OBJECT_TEMPLATES` | `IDT_Object` attaches `SkelControlBase` to `AnimTree.SkelControlLists`; `IDT_ActorTemplate`/`IDT_PickupTemplate` spawn actors as `IDT_Actor (6)` entries and call `WorldBodyAttachActor` | Non-matching/client-skipped cases: `Made::No`; `SkelControlBase` -> `LayerAbsent` (`ANIM_LAYER`); actor/pickup spawn -> `NotPorted` |
+| `other_target` | All 130+ non-`SkeletalMeshComponent` classes inherit `Engine.ActorComponent.WorldBodyAttachComponent`: delegates to `Owner.WorldBodyAttachComponent(..., None)` with relative transform delta | Actor-attached parent: pure reflected state; bone-attached parent: `LayerAbsent` (`BONE_TRANSFORM_LAYER`) |
+| `REBUILD` | Copies `Data`, tears down entries in reverse (`IDT_ActorComponent`, `IDT_Object`, `IDT_Actor`, switches/customs), empties `Data`, runs fresh build | Unattached components/switches/customs: pure reflected state; attached scene detach: `LayerAbsent`; async particle `ForceDetachDelegate`: `NotPorted` |
+| `CLIENT_APPLY` | `ApplyReplicatedInstanceDataState`: unpacks `SwitchStateBitField`/`ActiveSwitchValues`, runs zero-time switch rebuilds, applies `RemovedBodyCompositionPartsBitField`, updates `bNeedToApplyThisState` | Zero-time switches + removals: pure reflected state; timed switch transition timers: `NotPorted` |
+| `MENU_MODES` | Modes `1, 2, 4, 5` call `SetDepthPriorityGroup`, `SetOnlyOwnerSee`, `SetHidden`, and (`1, 2`) `TranslucencySortPriority = 255`; `PostInitBodyComposition` skips `Mesh`/`Cylinder`/gear-likeness outside modes `0, 3` | Modes `3, 4, 5` (and `1, 2` on non-`WillowPlayerPawn`): pure reflected state via `component_setters`; modes `1, 2` `WillowPlayerPawn` foot-IK: `NotPorted` |
+| `OBJECT_TEMPLATES` | `IDT_Object` attaches `SkelControlBase` to `AnimTree.SkelControlLists`; `IDT_ActorTemplate`/`IDT_PickupTemplate` spawn actors as `IDT_Actor (6)` entries and call `WorldBodyAttachActor` | Non-matching/client-skipped cases: `Made::No`; `SkelControlBase`: `LayerAbsent` (`ANIM_LAYER`); actor/pickup spawn: `NotPorted` |
 | `unknown_type` | Any enum byte outside `{4, 5, 7, 9, 10, 11, 12}` is ignored (`Made::No`) | Pure reflected state (`Made::No`) |
 | `HIT_REGION` | Visual gore replay (no-op if no active gore record) + `BodyHitRegionDefinition.BehaviorProviderDefinition` registration in `BehaviorKernel` (no-op if `None` or empty `BehaviorSequences`) | Empty/`None` provider: pure reflected state (exact no-op); active provider: `BehaviorKernel` register (`NotPorted` until wired) |
 | `releasing_old` | Cross-ref `NATIVE_POSTINIT_BODYCOMP_SLOTNODE.md` §§2, 4 (`Actor.DetachComponent`) | Unattached: pure reflected state; `bAttached == true`: `LayerAbsent` (scene layer) |
@@ -461,37 +462,37 @@ state and explicit `LayerAbsent` / `NotPorted` boundaries for unported presentat
 All tests use invented classes and objects built with existing synthetic test helpers, zero game payloads:
 
 1. **`ReattachWeapons` and `MESH_NOT_SKELETAL`:**
-   - Held `WillowWeapon` with `ThirdPersonMesh == None` and `Instigator == None` -> sets `Instigator = owner` and
-     succeeds; with `ThirdPersonMesh != None` -> refuses with `NotYet::NotPorted` (not `NotRead`).
-   - Synthetic pawn class without `ReattachWeapons` (`Some(None)`) -> no-op; synthetic override of `ReattachWeapons` ->
+   - Held `WillowWeapon` with `ThirdPersonMesh == None` and `Instigator == None`: sets `Instigator = owner` and
+     succeeds; with `ThirdPersonMesh != None`: refuses with `NotYet::NotPorted` (not `NotRead`).
+   - Synthetic pawn class without `ReattachWeapons` (`Some(None)`): no-op; synthetic override of `ReattachWeapons`:
      runs in write phase.
-   - `ParentAttachmentIdentifier == 'Mesh'` on a non-skeletal component -> sets `Pawn.Mesh = None`, sets
+   - `ParentAttachmentIdentifier == 'Mesh'` on a non-skeletal component: sets `Pawn.Mesh = None`, sets
      `CollisionComponent = None` when `bUseMeshForCollision == true`, skips skeletal writes, still runs `ReattachWeapons`.
 2. **Socket and actor attachment (`SOCKET_PARENT_ANIM`, `SOCKET_DECAL`, `SOCKET_DETACH`, `ACTOR_SOCKETS`, `other_target`):**
-   - `ParentAnimComponent != None` on skeletal parent -> skips `Attachments` and `AttachedToSkelComponent` writes, does
+   - `ParentAnimComponent != None` on skeletal parent: skips `Attachments` and `AttachedToSkelComponent` writes, does
      **not** fall back to `attach_to_actor`, and returns success.
-   - Exact `Engine.DecalComponent` on skeletal parent with `bAcceptsDynamicDecals == false` -> sets
+   - Exact `Engine.DecalComponent` on skeletal parent with `bAcceptsDynamicDecals == false`: sets
      `bAcceptsDynamicDecals = true` and `bNeedsReattach = true` before writing the `Attachments` entry; decal subclass
      leaves `bAcceptsDynamicDecals` false.
-   - `Parent::Owner` with `MeshSocketName` matching an `Engine.SocketComponent` in `Owner.Components` -> adds
+   - `Parent::Owner` with `MeshSocketName` matching an `Engine.SocketComponent` in `Owner.Components`: adds
      `SocketComp.Translation` / `Rotation` to the made `PrimitiveComponent` and attaches to `Owner`; missing socket
      delegates to `Pawn.Mesh` (if set) or falls back to `attach_to_actor`.
-   - Non-skeletal actor-attached parent component (`StaticMeshComponent` / `CylinderComponent`) -> delegates to `Owner`
+   - Non-skeletal actor-attached parent component (`StaticMeshComponent` / `CylinderComponent`): delegates to `Owner`
      with `SocketName = None` and parent's local `Translation`/`Rotation`.
-   - `bAttached == true` on new component -> refuses with `NotYet::LayerAbsent` (scene layer), not `NotRead`.
+   - `bAttached == true` on new component: refuses with `NotYet::LayerAbsent` (scene layer), not `NotRead`.
 3. **`REBUILD`, `CLIENT_APPLY`, `MENU_MODES`, `OBJECT_TEMPLATES`, `unknown_type`, `HIT_REGION`:**
-   - Non-empty `InstanceDataState.Data` with switches, customs, and unattached components -> tears down in reverse
+   - Non-empty `InstanceDataState.Data` with switches, customs, and unattached components: tears down in reverse
      (removing old components from `Owner.Components` and clearing `Owner`), empties `Data`, and rebuilds cleanly.
-   - Non-authority owner with `bNeedToApplyThisState == true` and `SwitchStateBitField != 0` -> unpacks
+   - Non-authority owner with `bNeedToApplyThisState == true` and `SwitchStateBitField != 0`: unpacks
      `ActiveSwitchValues`, updates switch `Int`, tears down old branch children, builds new branch children, and clears
      `bNeedToApplyThisState = false`.
-   - Modes `1, 2, 4, 5` on a synthetic non-`WillowPlayerPawn` owner -> verifies `DepthPriorityGroup`, `bOnlyOwnerSee`,
+   - Modes `1, 2, 4, 5` on a synthetic non-`WillowPlayerPawn` owner: verifies `DepthPriorityGroup`, `bOnlyOwnerSee`,
      `HiddenGame`, `TranslucencySortPriority`, and `bNeedsReattach` match §3.3, and verifies `Mesh`/`CylinderComponent`
      hooks are skipped outside modes `0` and `3`.
-   - Unknown `EInstanceDataType` byte (e.g., `13` / `99`) -> `Made::No`, zero writes; `IDT_Object` with non-`SkelControlBase`
-     object -> `Made::No`; `IDT_ActorTemplate` with `IDR_Server` on `NM_Client` -> `Made::No`.
+   - Unknown `EInstanceDataType` byte (e.g., `13` / `99`): `Made::No`, zero writes; `IDT_Object` with non-`SkelControlBase`
+     object: `Made::No`; `IDT_ActorTemplate` with `IDR_Server` on `NM_Client`: `Made::No`.
    - `ComponentData.HitRegionDefinition` pointing to a synthetic `BodyHitRegionDefinition` with
-     `BehaviorProviderDefinition == None` (or empty `BehaviorSequences`) -> exact no-op, entry keeps
+     `BehaviorProviderDefinition == None` (or empty `BehaviorSequences`): exact no-op, entry keeps
      `HitRegionDefinition` intact.
 
 ---
