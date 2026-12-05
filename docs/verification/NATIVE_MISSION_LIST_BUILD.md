@@ -191,6 +191,12 @@ round-1 review (#493 r1); the rules below follow that ruling.
 4. The second pass's edge with a dependency after its mission (section 3, step 6).
 5. What the tracker is spawned by (no script or placed actor makes it).
 
+**Read since (2026-12-05, decision `2026-12-05-105`):** [NATIVE_MISSION_AND_EQUIP_GAPS.md](NATIVE_MISSION_AND_EQUIP_GAPS.md)
+section 1 settles open questions 1 and 4 from `Borderlands2.exe` (`Actor.Spawned` invokes `BuildMissionList` once on
+non-editor `World.SpawnActor` after `InitExecution` and before `PreBeginPlay`, with no clear on a second call; step 6
+removes the unadjusted `cand` index, confirming the native defect when `cand > target`) and documents the `TObjectIterator`
+non-loading contract and reverse `GUObjectArray` equal-key order (all `UNVERIFIED` in the running game).
+
 ## Live checks that would confirm these rules (bl-sdk, the RTSE way)
 
 1. **The set.** After Sanctuary loads, read `MissionTracker.MissionList` (its length and each `MissionDef`) and list
