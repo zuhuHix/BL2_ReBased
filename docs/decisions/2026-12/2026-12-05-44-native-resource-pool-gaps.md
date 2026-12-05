@@ -41,9 +41,9 @@ Record clean-room native behavioural specifications for all 16 behavioural `NotR
    `GameReplicationInfo`, and `WillowVehicleBase` (`WillowVehicle` owns a manager; `WillowVehicleBase` /
    `WillowWeaponPawn` return invalid) implement `IResourcePoolProvider`. `ResourcePoolAttributeContextResolver` and
    `WeaponResourcePoolAttributeContextResolver` handle off-hand selection in the outer `ow-attr` resolvers, load cooked
-   resolver and selected `Resource` definitions via `ensure_loaded` outside `ow_attr::eval::load_free` (marking any
-   downstream `query_pool` `NotYet` after a load `after_partial_writes`, and refusing write-free `NotRead` inside
-   `load_free`), while `query_pool` itself stays strictly load-free: it dispatches `Resource.ResourceContextResolver`
+   resolver, selected `Resource`, and `Resource.ResourceContextResolver` definitions via `ensure_loaded` outside
+   `ow_attr::eval::load_free` (marking any `NotYet` after a load `after_partial_writes`, and refusing write-free
+   `NotRead` inside `load_free`), while `query_pool` itself stays strictly load-free: it dispatches `Resource.ResourceContextResolver`
    generically, returns `None` for non-providers, non-creating misses, or full 16-slot managers, refuses `NotRead` on
    unloaded `DefaultResourcePoolDefinition` handles, and refuses write-free with `LayerAbsent` when entering a mutable
    manager or pool creation boundary. `Controller.GetResourcePoolForResourceDefinition` (both preflight
