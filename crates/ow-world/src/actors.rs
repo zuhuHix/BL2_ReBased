@@ -1446,13 +1446,125 @@ fn finish_destroy_teardown(
     Ok(())
 }
 
+/// Whether `actor` still requires rollback teardown: true when `actor` is still registered in `Actors` (`list` or
+/// `destroying`) or its heap slot is still live and not marked `destroyed`.
+///
+/// Unlike [`is_destroyed`], a bare `bDeleteMe = true` write without running [`destroy`] still returns `true` so
+/// rollback cannot be bypassed by setting the flag alone.
+pub fn needs_rollback_teardown(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
+    let actors = actors_of(vm)?;
+    let in_actors = {
+        let a = actors.try_borrow().map_err(borrow_err)?;
+        a.list.contains(&actor) || a.destroying.contains(&actor)
+    };
+    let live_not_destroyed = match vm.space.heap.get(actor) {
+        Ok(o) => !o.destroyed,
+        Err(_) => false,
+    };
+    Ok(in_actors || live_not_destroyed)
+}
+
+/// Script-free cleanup of both sides of the `Base` / `Attached` relationship for `actor` during rollback teardown:
+/// removes `actor` from its surviving `Base`'s `Attached` array and clears `actor.Base`, and clears `child.Base` for
+/// every live child in `actor.Attached` before emptying `actor.Attached`.
+fn unlink_base_and_attached_for_rollback(space: &mut ObjectSpace, actor: ObjRef) -> Result<(), VmError> {
+    let class = space.heap.get(actor)?.class;
+    if let Some(base_p) = space.prop(class, "Base")
+        && space
+            .classes
+            .decl(base_p)
+            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+        && let Ok(Value::Object(Some(base))) = space.read(actor, PropAddr::scalar(base_p)).cloned()
+    {
+        if let Ok(base_obj) = space.heap.get(base) {
+            let base_class = base_obj.class;
+            if let Some(att_p) = space.prop(base_class, "Attached")
+                && space
+                    .classes
+                    .decl(att_p)
+                    .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+                && let Ok(Value::Array(items)) = space.read(base, PropAddr::scalar(att_p))
+                && items.iter().any(|v| *v == Value::Object(Some(actor)))
+            {
+                let kept: Vec<Value> = items
+                    .iter()
+                    .filter(|v| **v != Value::Object(Some(actor)))
+                    .cloned()
+                    .collect();
+                space.write(base, PropAddr::scalar(att_p), Value::array(kept))?;
+            }
+        }
+        space.write(actor, PropAddr::scalar(base_p), Value::Object(None))?;
+    }
+    if let Some(att_p) = space.prop(class, "Attached")
+        && space
+            .classes
+            .decl(att_p)
+            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Array(_)))
+        && let Ok(Value::Array(items)) = space.read(actor, PropAddr::scalar(att_p))
+        && !items.is_empty()
+    {
+        let children: Vec<ObjRef> = items
+            .iter()
+            .filter_map(|v| match v {
+                Value::Object(Some(o)) => Some(*o),
+                _ => None,
+            })
+            .collect();
+        for child in children {
+            if let Ok(child_obj) = space.heap.get(child) {
+                let child_class = child_obj.class;
+                if let Some(child_base_p) = space.prop(child_class, "Base")
+                    && space
+                        .classes
+                        .decl(child_base_p)
+                        .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+                    && matches!(
+                        space.read(child, PropAddr::scalar(child_base_p)),
+                        Ok(Value::Object(Some(b))) if *b == actor
+                    )
+                {
+                    space.write(child, PropAddr::scalar(child_base_p), Value::Object(None))?;
+                }
+            }
+        }
+        space.write(actor, PropAddr::scalar(att_p), Value::array(Vec::new()))?;
+    }
+    Ok(())
+}
+
 /// Script-free world teardown used by rollback paths when [`destroy`] cannot finish (for example when `Destroyed()`
-/// hits `VmError::StepLimit` or `Actor.Destroy` refuses on a modified flag): unlinks `actor` from `PawnList` /
-/// `ControllerList`, clears `Owner` without firing `LostChild`, removes `actor` from `Actors`, marks `bPendingDelete`
-/// and `bDeleteMe`, destroys its heap slot, and forgets its state frame, `SceneLayer`, and `Timers` entries.
+/// hits `VmError::StepLimit`, `Actor.Destroy` refuses on a modified flag or `Base`/`Attached` link, or a callback set
+/// `bDeleteMe = true` without completing `Actor.Destroy`): unlinks `actor` from `PawnList` / `ControllerList`, cleans
+/// both sides of `Base` / `Attached`, clears `Owner` without firing `LostChild`, removes `actor` from `Actors`, marks
+/// `bPendingDelete` and `bDeleteMe`, destroys its heap slot, and forgets its state frame, `SceneLayer`, and `Timers`
+/// entries.
 pub fn teardown_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
     let actors = actors_of(vm)?;
     let off = vm.parity == ParityMode::Off;
+    if vm.space.heap.get(actor).is_err() {
+        {
+            let mut a = actors.try_borrow_mut().map_err(borrow_mut_err)?;
+            a.destroying.retain(|&o| o != actor);
+            a.remove(actor);
+        }
+        if off {
+            ow_vm::states::forget(vm, actor)?;
+        }
+        if let Some(layer) = vm.service::<SceneLayer>() {
+            layer
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
+                .forget(actor);
+        }
+        if let Some(timers) = vm.service::<crate::timers::Timers>() {
+            timers
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("Timers"))?
+                .forget(actor);
+        }
+        return Ok(());
+    }
     if let Some(list) = WorldList::of(&vm.space, actor)? {
         let holder = {
             let a = actors.try_borrow().map_err(borrow_err)?;
@@ -1465,6 +1577,7 @@ pub fn teardown_for_rollback(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> 
             }
         }
     }
+    unlink_base_and_attached_for_rollback(&mut vm.space, actor)?;
     let class = vm.space.heap.get(actor)?.class;
     if vm.space.prop(class, "Owner").is_some() {
         set_field(&mut vm.space, actor, "Owner", Value::Object(None))?;

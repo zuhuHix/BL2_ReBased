@@ -1429,7 +1429,14 @@ fn call_inventory_method(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -
 /// guaranteed unregistered from `Actors` and world services.
 fn destroy_spawned(vm: &mut Vm, item: ObjRef) -> Result<(), String> {
     let err = match ow_world::actors::destroy(vm, item) {
-        Ok(true) => return Ok(()),
+        Ok(true) => match ow_world::actors::needs_rollback_teardown(vm, item) {
+            Ok(false) => return Ok(()),
+            Ok(true) => format!(
+                "the spawned {} had bDeleteMe set without completing Actor.Destroy",
+                ow_attr::eval::class_path(&vm.space, item)
+            ),
+            Err(e) => format!("checking teardown state of the spawned actor: {}", error_text(&e)),
+        },
         Ok(false) => format!(
             "the world refused to destroy the spawned {}",
             ow_attr::eval::class_path(&vm.space, item)
@@ -1523,11 +1530,22 @@ fn spawn_one_pool_off(
         Err((Some(actor), e)) => {
             // `ow_world::actors::spawn_tracking_inserted` returns the exact actor handle inserted before failure;
             // roll back ONLY that handle (never slice `Actors.list` from a saved offset, since callbacks may destroy
-            // earlier actors or spawn unrelated actors before failing).
-            if !flag(vm, actor, "bDeleteMe").unwrap_or(false)
-                && let Err(why) = destroy_spawned(vm, actor)
-            {
-                return Err(with_cleanup_failure(e, why));
+            // earlier actors or spawn unrelated actors before failing). Check actual registry/heap teardown state
+            // rather than `bDeleteMe` alone so a callback setting `bDeleteMe = true` without destroying cannot bypass
+            // rollback.
+            match ow_world::actors::needs_rollback_teardown(vm, actor) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Err(why) = destroy_spawned(vm, actor) {
+                        return Err(with_cleanup_failure(e, why));
+                    }
+                }
+                Err(check_err) => {
+                    return Err(with_cleanup_failure(
+                        e,
+                        format!("checking rollback teardown state: {}", error_text(&check_err)),
+                    ));
+                }
             }
             return Err(e);
         }

@@ -3373,3 +3373,195 @@ fn observe_off_drop_preserves_completed_scopes_on_borrowed_combat_state_for_retr
         "second observation after successful drain returns None"
     );
 }
+
+#[test]
+fn off_spawn_from_pool_rollback_cleans_base_and_attached_links_on_surviving_actors() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r4 MED 1: if `InitializeInventory` bases a spawned item on a surviving live actor (and/or attaches a
+    // surviving child actor to the item) and pick-budget exhaustion rolls it back, `Actor.Destroy` refuses on `Base`
+    // and `teardown_for_rollback` must clean BOTH sides of the `Base`/`Attached` links before destroying the item.
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let (bal_weapon, _) = fx.make_balance("Bal_BasedRollback", fx.weapon_cls, false, 1, 50);
+    let (bal_noop, _) = fx.make_balance("Bal_BasedNoOp", fx.non_inv_cls, false, 1, 50);
+    let burn_pool = fx.make_pool(
+        "Pool_BasedBurn",
+        fx.init_data(2_000.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_noop), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let root_pool = fx.make_pool(
+        "Pool_BasedRoot",
+        fx.init_data(20.0, None, None, 1.0),
+        vec![
+            fx.pool_entry(None, Some(bal_weapon), fx.init_data(1.0, None, None, 1.0), true),
+            fx.pool_entry(Some(burn_pool), None, fx.init_data(1.0, None, None, 1.0), true),
+        ],
+        true,
+    );
+    let base_pawn = fx.alloc(fx.pawn_cls, "Pawn_LiveBase");
+    let attached_child = fx.alloc(fx.pawn_cls, "Pawn_AttachedChild");
+
+    let spawned_actors: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
+    let spawned_ref = spawned_actors.clone();
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let item = c.this.unwrap();
+        let first = spawned_ref.borrow().is_empty();
+        spawned_ref.borrow_mut().push(item);
+        // Base `item` on `base_pawn` (mirroring `SetBase`: `item.Base = base_pawn`, `base_pawn.Attached.push(item)`).
+        crate::hit::access::set(c.vm, item, "Base", Value::Object(Some(base_pawn)))?;
+        let mut att = match get(c.vm, base_pawn, "Attached")? {
+            Some(Value::Array(a)) => (*a).clone(),
+            _ => Vec::new(),
+        };
+        att.push(Value::Object(Some(item)));
+        crate::hit::access::set(c.vm, base_pawn, "Attached", Value::array(att))?;
+        // On the first spawned item, also attach `attached_child` to `item`.
+        if first {
+            crate::hit::access::set(c.vm, attached_child, "Base", Value::Object(Some(item)))?;
+            crate::hit::access::set(c.vm, item, "Attached", Value::array(vec![Value::Object(Some(attached_child))]))?;
+        }
+        Ok(Value::None)
+    }));
+
+    *fx.vm.rng.crt(OFF_STREAM) = CrtRand::new(0);
+    let actors_before = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    let err = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(root_pool)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(base_pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
+
+    let spawned = spawned_actors.borrow().clone();
+    assert!(!spawned.is_empty(), "at least one weapon must have spawned before pick budget exhaustion");
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("budget") && message.contains("cleanup also failed")),
+        "expected budget exhaustion with cleanup failure when Base blocked Actor.Destroy, got {err:?}"
+    );
+    let actors_after = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    assert_eq!(actors_after, actors_before, "every rolled-back actor must be unregistered from Actors");
+    assert_eq!(
+        get(&mut fx.vm, base_pawn, "Attached").unwrap(),
+        Some(Value::array(vec![])),
+        "surviving base's Attached array must be empty after rollback teardown"
+    );
+    assert_eq!(
+        get(&mut fx.vm, attached_child, "Base").unwrap(),
+        Some(Value::Object(None)),
+        "surviving child's Base must be cleared after rollback teardown"
+    );
+    for actor in spawned {
+        assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, actor).unwrap());
+        assert_eq!(get(&mut fx.vm, actor, "Base").unwrap(), Some(Value::Object(None)));
+        assert_eq!(get(&mut fx.vm, actor, "Attached").unwrap(), Some(Value::array(vec![])));
+        assert!(flag(&mut fx.vm, actor, "bDeleteMe").unwrap());
+        assert!(fx.vm.space.heap.get(actor).unwrap().destroyed);
+    }
+}
+
+#[test]
+fn off_spawn_from_pool_b_delete_me_only_cannot_bypass_rollback_teardown() {
+    use ow_vm::api::NativeCall;
+
+    // Sol r4 MED 2 (path 1 — destroy_spawned after InitializeInventory sets bDeleteMe = true without Actor.Destroy,
+    // and path 2 — failed spawn after PostBeginPlay sets bDeleteMe = true without Actor.Destroy).
+    let mut fx = OffPoolFixture::new(ParityMode::Off);
+    let pawn = fx.alloc(fx.pawn_cls, "Pawn_DeleteMeBypass");
+
+    // Path 1: `InitializeInventory` sets `bDeleteMe = true` (without destroying/unregistering) and fails.
+    let (bal_weapon, _) = fx.make_balance("Bal_InitDeleteMe", fx.weapon_cls, false, 1, 50);
+    let pool1 = fx.make_pool(
+        "Pool_InitDeleteMe",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_weapon), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let init_spawned: Rc<RefCell<Option<ObjRef>>> = Rc::new(RefCell::new(None));
+    let init_spawned_ref = init_spawned.clone();
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let item = c.this.unwrap();
+        *init_spawned_ref.borrow_mut() = Some(item);
+        crate::hit::access::set(c.vm, item, "bDeleteMe", Value::Bool(true))?;
+        Err(error("synthetic InitializeInventory failure after setting bDeleteMe"))
+    }));
+    let actors_before = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    let err1 = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool1)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.init_inv_hook.borrow_mut() = None;
+
+    let item1 = init_spawned.borrow().expect("weapon spawned before InitializeInventory failed");
+    assert!(
+        matches!(err1, VmError::Script { ref message, .. } if message.contains("bDeleteMe")),
+        "expected InitializeInventory failure with bDeleteMe teardown diagnostic, got {err1:?}"
+    );
+    let actors_after1 = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    assert_eq!(actors_after1, actors_before, "path 1: actor must be unregistered from Actors");
+    assert!(fx.vm.space.heap.get(item1).unwrap().destroyed, "path 1: actor must be heap-destroyed");
+    assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, item1).unwrap());
+
+    // Path 2: `PostBeginPlay` sets `bDeleteMe = true` (without destroying/unregistering) and fails during spawn.
+    ow_world::actors::actors_of(&fx.vm).unwrap().borrow_mut().begin_play();
+    let (bal_fail_pbp, _) = fx.make_balance("Bal_PbpDeleteMe", fx.fail_post_begin_weapon_cls, false, 1, 50);
+    let pool2 = fx.make_pool(
+        "Pool_PbpDeleteMe",
+        fx.init_data(1.0, None, None, 1.0),
+        vec![fx.pool_entry(None, Some(bal_fail_pbp), fx.init_data(1.0, None, None, 1.0), true)],
+        true,
+    );
+    let pbp_spawned: Rc<RefCell<Option<ObjRef>>> = Rc::new(RefCell::new(None));
+    let pbp_spawned_ref = pbp_spawned.clone();
+    *fx.post_begin_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let actor = c.this.unwrap();
+        *pbp_spawned_ref.borrow_mut() = Some(actor);
+        crate::hit::access::set(c.vm, actor, "Role", Value::Byte(3))?;
+        crate::hit::access::set(c.vm, actor, "bDeleteMe", Value::Bool(true))?;
+        Err(error("synthetic PostBeginPlay failure after setting bDeleteMe"))
+    }));
+    let err2 = fx
+        .vm
+        .call(
+            fx.from_pool_fn,
+            None,
+            vec![
+                Value::Object(Some(pool2)),
+                Value::Int(6),
+                Value::Int(0),
+                Value::Object(Some(pawn)),
+                Value::array(vec![]),
+            ],
+        )
+        .unwrap_err();
+    *fx.post_begin_hook.borrow_mut() = None;
+
+    let item2 = pbp_spawned.borrow().expect("weapon inserted before PostBeginPlay failed");
+    assert!(
+        matches!(err2, VmError::Script { ref message, .. } if message.contains("bDeleteMe")),
+        "expected PostBeginPlay failure with bDeleteMe teardown diagnostic, got {err2:?}"
+    );
+    let actors_after2 = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
+    assert_eq!(actors_after2, actors_before, "path 2: failed-spawn actor must be unregistered from Actors");
+    assert!(fx.vm.space.heap.get(item2).unwrap().destroyed, "path 2: failed-spawn actor must be heap-destroyed");
+    assert!(!ow_world::actors::needs_rollback_teardown(&fx.vm, item2).unwrap());
+}
