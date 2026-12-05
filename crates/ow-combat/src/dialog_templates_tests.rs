@@ -1,35 +1,45 @@
-//! NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md (#833) section 1.3 tests for
-//! `WillowDialogGlobalsDefinition.TriggerTemplateEvent` and `StaticTriggerTemplateEvent` on invented classes
-//! (AGENTS.md rule 9). AI-assisted (Antigravity / Gemini 4 Neon).
+//! NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md (#833) section 1.3 and NATIVE_DIALOG.md (lines 265, 280) tests for
+//! `WillowDialogGlobalsDefinition.TriggerTemplateEvent`, `StaticTriggerTemplateEvent`, and
+//! `GearboxFramework.GearboxDialogComponent.TriggerEvent` on invented classes (AGENTS.md rule 9).
+//! AI-assisted (Antigravity / Gemini 4 Neon).
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
 use ow_core::{Missing, ObjectPath, ParityMode};
 use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{FuncId, ObjRef, PropAddr};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
-use ow_vm::api::{FunctionDecl, Vm};
+use ow_package::testkit::script::ScriptToy;
+use ow_vm::api::{FunctionDecl, NativeFn, NativePack, Vm, audit_new_vms};
 use ow_vm::error::VmError;
 
 use super::*;
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
 struct Fx {
     vm: Vm,
     static_fn: FuncId,
     instance_fn: FuncId,
+    trigger_event_fn: FuncId,
 }
 
 fn decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
     PropertyDecl::new(vm.space.names.intern(name), kind)
 }
 
+fn param_decl(vm: &mut Vm, name: &str, kind: PropKind, extra_flags: u64) -> PropertyDecl {
+    decl(vm, name, kind).with_flags(PropertyDecl::PARAM | extra_flags)
+}
+
 fn opt_decl(vm: &mut Vm, name: &str, kind: PropKind) -> PropertyDecl {
-    let mut d = decl(vm, name, kind);
-    d.flags |= PropertyDecl::OPTIONAL;
-    d
+    param_decl(vm, name, kind, PropertyDecl::OPTIONAL)
 }
 
 fn fx_in(mode: ParityMode) -> Fx {
@@ -37,12 +47,36 @@ fn fx_in(mode: ParityMode) -> Fx {
     let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
     let o = PropKind::Object { class: object };
 
+    // Exact cooked parameter / return classes of GearboxFramework.GearboxDialogComponent.TriggerEvent:
+    // EventTag: GearboxDialogEventTag, Other: Engine.Actor, ObjectParameter: Core.Object,
+    // TemplateEventData: GearboxDialogEventData -> GearboxDialogEventData.
+    let event_tag_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let event_tag_cls = vm
+        .space
+        .classes
+        .define("GearboxFramework.GearboxDialogEventTag", Some(object), event_tag_props)
+        .unwrap();
+    let actor_cls = vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
+    vm.space.classes.define("WillowGame.WillowAIPawn", Some(actor_cls), vec![]).unwrap();
+    let event_data_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let event_data_cls = vm
+        .space
+        .classes
+        .define("GearboxFramework.GearboxDialogEventData", Some(object), event_data_props)
+        .unwrap();
+    let unrelated_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    vm.space.classes.define("Test.Unrelated", Some(object), unrelated_props).unwrap();
+
     let dmg_props = vec![decl(&mut vm, "DefaultTemplateGroup", o.clone())];
     let dlg_globals = vm.space.classes.define(DIALOG_GLOBALS_CLASS, Some(object), dmg_props).unwrap();
-    // Give WillowDialogManager a declared slot so alloc_stand_in has short slots and residency rejects it as cold
-    // (review r1 of #837, item 4).
+    // Base GearboxDialogManager declares scalar bool bEnabled; WillowDialogManager inherits it and adds a slot so
+    // alloc_stand_in has short slots and residency rejects it as cold (review r1 of #837, item 4).
+    let base_mgr_props = vec![decl(&mut vm, "bEnabled", PropKind::Bool)];
+    let base_mgr = vm.space.classes.define(BASE_DIALOG_MANAGER_CLASS, Some(object), base_mgr_props).unwrap();
     let mgr_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
-    vm.space.classes.define(DIALOG_MANAGER_CLASS, Some(object), mgr_props).unwrap();
+    vm.space.classes.define(DIALOG_MANAGER_CLASS, Some(base_mgr), mgr_props).unwrap();
+    let comp_props = vec![decl(&mut vm, "ToySlot", PropKind::Int)];
+    let dlg_comp = vm.space.classes.define(DIALOG_COMPONENT_CLASS, Some(object), comp_props).unwrap();
     let gdef_props = vec![decl(&mut vm, "Dialog", o.clone())];
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), gdef_props).unwrap();
     let globals_props = vec![
@@ -60,6 +94,10 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("Test.ArrayDialogDef", Some(object), arr_dialog).unwrap();
     let arr_group = vec![decl(&mut vm, "DefaultTemplateGroup", o.clone()).with_array_dim(2)];
     vm.space.classes.define("Test.ArrayGroupDialogGlobals", Some(dlg_globals), arr_group).unwrap();
+    let arr_enabled = vec![decl(&mut vm, "bEnabled", PropKind::Bool).with_array_dim(2)];
+    vm.space.classes.define("Test.ArrayEnabledDialogManager", Some(base_mgr), arr_enabled).unwrap();
+    let int_enabled = vec![decl(&mut vm, "bEnabled", PropKind::Int)];
+    vm.space.classes.define("Test.IntEnabledDialogManager", Some(base_mgr), int_enabled).unwrap();
 
     let params = |vm: &mut Vm| {
         vec![
@@ -90,7 +128,32 @@ fn fx_in(mode: ParityMode) -> Fx {
     let instance_fn = vm.declare_function(i_decl).unwrap();
     vm.declare_method(dlg_globals, "TriggerTemplateEvent", None, instance_fn).unwrap();
 
-    Fx { vm, static_fn, instance_fn }
+    // Cooked GearboxFramework.upk signature:
+    // TriggerEvent(GearboxDialogEventTag EventTag, optional Actor Other, optional Object ObjectParameter,
+    //              optional GearboxDialogEventData TemplateEventData) -> GearboxDialogEventData
+    let t_params = vec![
+        param_decl(&mut vm, "EventTag", PropKind::Object { class: event_tag_cls }, 0),
+        opt_decl(&mut vm, "Other", PropKind::Object { class: actor_cls }),
+        opt_decl(&mut vm, "ObjectParameter", o),
+        opt_decl(&mut vm, "TemplateEventData", PropKind::Object { class: event_data_cls }),
+    ];
+    let t_ret = param_decl(
+        &mut vm,
+        "ReturnValue",
+        PropKind::Object { class: event_data_cls },
+        PropertyDecl::OUT | PropertyDecl::RETURN,
+    );
+    let t_decl = FunctionDecl::native(
+        ObjectPath::parse(COMPONENT_TRIGGER_EVENT).unwrap(),
+        "GearboxDialogComponent.TriggerEvent(object,object,object,object)",
+    )
+    .with_owner(dlg_comp)
+    .with_params(t_params)
+    .with_result(t_ret);
+    let trigger_event_fn = vm.declare_function(t_decl).unwrap();
+    vm.declare_method(dlg_comp, "TriggerEvent", None, trigger_event_fn).unwrap();
+
+    Fx { vm, static_fn, instance_fn, trigger_event_fn }
 }
 
 fn fx() -> Fx {
@@ -113,9 +176,15 @@ impl Fx {
         let p = self.vm.space.prop(class, name).unwrap();
         self.vm.space.write(o, PropAddr::scalar(p), v).unwrap();
     }
-    fn marks(&self) -> (u64, u64, u64, u64) {
+    fn marks(&self) -> (u64, u64, u64, u64, usize) {
         let vm = &self.vm;
-        (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads())
+        (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+            vm.space.names.len(),
+        )
     }
 }
 
@@ -269,9 +338,493 @@ fn live_dialog_manager_and_unloaded_objects_refuse_and_malformed_decls_are_scrip
 }
 
 #[test]
+fn component_trigger_event_no_ops_refusals_and_class_validation() {
+    let mut x = fx();
+    let comp = x.make(DIALOG_COMPONENT_CLASS);
+    let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+    let pawn = x.make("WillowGame.WillowAIPawn");
+    let other_obj = x.make("Core.Object");
+    let ev_data = x.make("GearboxFramework.GearboxDialogEventData");
+
+    // 1. EventTag = None (or Value::None) with valid cooked optional args -> exact no-op returning Object(None).
+    let before = x.marks();
+    let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None)]).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    let r = x
+        .vm
+        .call(
+            x.trigger_event_fn,
+            Some(comp),
+            vec![
+                Value::None,
+                Value::Object(Some(pawn)),
+                Value::Object(Some(other_obj)),
+                Value::Object(Some(ev_data)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    // 1b. Reflected parameter class mismatches -> VmError::Script without loading (PR #862 r1 finding 2).
+    let cold_unrelated = x.lazy("Test.Unrelated");
+    let cold_tag = x.lazy("GearboxFramework.GearboxDialogEventTag");
+    let cold_ev_data = x.lazy("GearboxFramework.GearboxDialogEventData");
+    let before = x.marks();
+    // Unrelated Core.Object / Actor / cold unrelated object for EventTag:
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(other_obj))]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(pawn))]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(cold_unrelated))]));
+    // Unrelated Core.Object / EventTag for Other (expects Engine.Actor):
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None), Value::Object(Some(other_obj))]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag)), Value::Object(Some(tag))]));
+    // Unrelated Core.Object / Actor / EventTag / cold unrelated for TemplateEventData (expects GearboxDialogEventData):
+    script(x.vm.call(
+        x.trigger_event_fn,
+        Some(comp),
+        vec![Value::Object(None), Value::None, Value::None, Value::Object(Some(other_obj))],
+    ));
+    script(x.vm.call(
+        x.trigger_event_fn,
+        Some(comp),
+        vec![Value::Object(Some(tag)), Value::None, Value::None, Value::Object(Some(pawn))],
+    ));
+    script(x.vm.call(
+        x.trigger_event_fn,
+        Some(comp),
+        vec![Value::Object(Some(tag)), Value::None, Value::None, Value::Object(Some(cold_unrelated))],
+    ));
+    // Cold unloaded valid-class EventTag & TemplateEventData pass class checks with zero loads!
+    let r = x
+        .vm
+        .call(
+            x.trigger_event_fn,
+            Some(comp),
+            vec![Value::Object(Some(cold_tag)), Value::None, Value::None, Value::Object(Some(cold_ev_data))],
+        )
+        .unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    // 2. Absent WorldQuery -> exact no-op returning Object(None), zero writes/loads/draws/names.
+    let before = x.marks();
+    let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    // 3. WorldQuery with globals() == None, or TheDialogManager == None -> exact no-op returning Object(None).
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    let before = x.marks();
+    let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    let globals = x.make("WillowGame.WillowGlobals");
+    q.borrow_mut().set_globals(globals);
+    let before = x.marks();
+    let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    // 4. Resident GearboxDialogManager / WillowDialogManager with bEnabled == false -> exact no-op returning Object(None).
+    let base_mgr = x.make(BASE_DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(base_mgr)));
+    let before = x.marks();
+    let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    let willow_mgr = x.make(DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(willow_mgr)));
+    let before = x.marks();
+    let r = x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(r.ret, Value::Object(None));
+    assert_eq!(x.marks(), before);
+
+    // 5. Resident manager with bEnabled == true -> typed NotRead naming live GearboxDialogManager dispatch, zero writes.
+    x.set(willow_mgr, "bEnabled", Value::Bool(true));
+    let before = x.marks();
+    assert_eq!(
+        not_read(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))])),
+        LIVE_COMPONENT_TRIGGER_EVENT
+    );
+    assert_eq!(x.marks(), before);
+
+    // 6. Non-resident receiver, globals, or TheDialogManager -> typed NotRead (not LIVE_COMPONENT_TRIGGER_EVENT).
+    let cold_comp = x.lazy(DIALOG_COMPONENT_CLASS);
+    let before = x.marks();
+    let msg = not_read(x.vm.call(x.trigger_event_fn, Some(cold_comp), vec![Value::Object(None)]));
+    assert!(msg.contains("an object the store has not loaded"), "{msg}");
+    assert_ne!(msg, LIVE_COMPONENT_TRIGGER_EVENT);
+    assert_eq!(x.marks(), before);
+
+    let cold_mgr = x.lazy(DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(cold_mgr)));
+    let before = x.marks();
+    let msg = not_read(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]));
+    assert!(msg.contains("an object the store has not loaded"), "{msg}");
+    assert_ne!(msg, LIVE_COMPONENT_TRIGGER_EVENT);
+    assert_eq!(x.marks(), before);
+
+    let cold_globals = x.lazy("WillowGame.WillowGlobals");
+    q.borrow_mut().set_globals(cold_globals);
+    let before = x.marks();
+    let msg = not_read(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]));
+    assert!(msg.contains("an object the store has not loaded"), "{msg}");
+    assert_eq!(x.marks(), before);
+
+    // 7. Malformed receiver, arguments, TheDialogManager class, or bEnabled declarations -> VmError::Script, zero writes.
+    q.borrow_mut().set_globals(globals);
+    x.set(globals, "TheDialogManager", Value::Object(Some(other_obj)));
+    let before = x.marks();
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]));
+    script(x.vm.call(x.trigger_event_fn, Some(other_obj), vec![Value::Object(None)]));
+    script(x.vm.call(x.trigger_event_fn, None, vec![Value::Object(None)]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Int(7)]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None), Value::Int(1)]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None), Value::None, Value::Float(1.0)]));
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(None), Value::None, Value::None, Value::Bool(true)]));
+    assert_eq!(x.marks(), before);
+
+    let arr_mgr = x.make("Test.ArrayEnabledDialogManager");
+    x.set(globals, "TheDialogManager", Value::Object(Some(arr_mgr)));
+    let before = x.marks();
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]));
+    assert_eq!(x.marks(), before);
+
+    let int_mgr = x.make("Test.IntEnabledDialogManager");
+    x.set(globals, "TheDialogManager", Value::Object(Some(int_mgr)));
+    let before = x.marks();
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]));
+    assert_eq!(x.marks(), before);
+
+    let bad_mgr_g = x.make("Test.IntDialogMgrGlobals");
+    q.borrow_mut().set_globals(bad_mgr_g);
+    let before = x.marks();
+    script(x.vm.call(x.trigger_event_fn, Some(comp), vec![Value::Object(Some(tag))]));
+    assert_eq!(x.marks(), before);
+
+    // 8. Keep-existing: an earlier binding (such as ow-mission's MissionScript) is preserved by register().
+    let mut pre = fx_in(ParityMode::Off);
+    let sentinel = pre.make("Core.Object");
+    bind_fn(&mut pre.vm, COMPONENT_TRIGGER_EVENT, move |_| Ok(Value::Object(Some(sentinel)))).unwrap();
+    register(&mut pre.vm).unwrap();
+    let pre_comp = pre.make(DIALOG_COMPONENT_CLASS);
+    let r = pre
+        .vm
+        .call(pre.trigger_event_fn, Some(pre_comp), vec![Value::Object(None)])
+        .unwrap();
+    assert_eq!(r.ret, Value::Object(Some(sentinel)));
+
+    // 9. Production wiring: ow_combat::hit::Pack binds TriggerEvent in Off without direct register().
+    let mut pack_fx = fx_in(ParityMode::Off);
+    assert!(!pack_fx.vm.is_bound(pack_fx.trigger_event_fn));
+    crate::hit::Pack.register(&mut pack_fx.vm).unwrap();
+    assert!(pack_fx.vm.is_bound(pack_fx.trigger_event_fn));
+}
+
+/// Shared registration / routing for `GearboxFramework.GearboxDialogComponent.TriggerEvent` (PR #862 r1 finding 1):
+/// in `Off`, both registration orders (`combat -> mission` and `mission -> combat`) register with zero errors and zero
+/// shadows, dispatch the director's component to `ow-mission`'s handler, and dispatch non-director components to
+/// `ow-combat`'s `bEnabled`/absent-manager gate. In `Reference`, `ow-combat` binds nothing and `ow-mission`'s route
+/// handles every receiver unchanged.
+#[test]
+fn component_trigger_event_shared_routing_both_orders_and_reference() {
+    let make_mission_route =
+        |director_comp: ObjRef, sentinel: ObjRef, calls: Rc<Cell<usize>>| -> (Rc<dyn Fn(ObjRef) -> bool>, NativeFn) {
+            let pred: Rc<dyn Fn(ObjRef) -> bool> = Rc::new(move |r| r == director_comp);
+            let body: NativeFn = Rc::new(move |_| {
+                calls.set(calls.get() + 1);
+                Ok(Value::Object(Some(sentinel)))
+            });
+            (pred, body)
+        };
+
+    // Both registration orders in Off under shadow audit: zero errors, zero shadows.
+    for (label, combat_first) in [("combat_first", true), ("mission_first", false)] {
+        audit_new_vms(true);
+        let mut x = fx_in(ParityMode::Off);
+        audit_new_vms(false);
+        let director_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let other_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
+        let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+        let unrelated = x.make("Core.Object");
+        let calls = Rc::new(Cell::new(0usize));
+        let (pred, body) = make_mission_route(director_comp, sentinel, calls.clone());
+
+        if combat_first {
+            register(&mut x.vm).unwrap();
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+        } else {
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+            register(&mut x.vm).unwrap();
+        }
+        assert!(x.vm.native_shadows().is_empty(), "{label}: unexpected shadows: {:?}", x.vm.native_shadows());
+
+        // Duplicate mission route is refused cleanly.
+        let (dup_pred, dup_body) = make_mission_route(director_comp, sentinel, calls.clone());
+        assert!(matches!(
+            route_component_trigger_event(&mut x.vm, dup_pred, dup_body),
+            Err(VmError::Registration { .. })
+        ));
+
+        // PR #862 r2 finding 1: malformed director calls in Off fail validation BEFORE reaching mission handler!
+        let before = x.marks();
+        script(x.vm.call(
+            x.trigger_event_fn,
+            Some(director_comp),
+            vec![Value::Object(Some(tag)), Value::Object(Some(unrelated))],
+        ));
+        script(x.vm.call(
+            x.trigger_event_fn,
+            Some(director_comp),
+            vec![Value::Object(Some(tag)), Value::None, Value::Int(5)],
+        ));
+        script(x.vm.call(
+            x.trigger_event_fn,
+            Some(director_comp),
+            vec![Value::Object(Some(tag)), Value::None, Value::None, Value::Object(Some(unrelated))],
+        ));
+        assert_eq!(calls.get(), 0, "{label}: malformed director call must never invoke mission handler");
+        assert_eq!(x.marks(), before);
+
+        // Valid director call routes to mission handler.
+        let r_dir = x
+            .vm
+            .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))])
+            .unwrap();
+        assert_eq!(r_dir.ret, Value::Object(Some(sentinel)), "{label}: director must reach mission handler");
+        assert_eq!(calls.get(), 1);
+
+        // Non-director component routes to combat gate (absent manager -> Object(None), wrong class -> Script,
+        // live manager bEnabled == true -> NotRead).
+        let r_other = x
+            .vm
+            .call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))])
+            .unwrap();
+        assert_eq!(r_other.ret, Value::Object(None), "{label}: non-director absent manager -> Object(None)");
+        script(x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(unrelated))]));
+
+        let q = ow_world::query::install(&mut x.vm).unwrap();
+        let globals = x.make("WillowGame.WillowGlobals");
+        let mgr = x.make(DIALOG_MANAGER_CLASS);
+        x.set(mgr, "bEnabled", Value::Bool(true));
+        x.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+        q.borrow_mut().set_globals(globals);
+        assert_eq!(
+            not_read(x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))])),
+            LIVE_COMPONENT_TRIGGER_EVENT,
+            "{label}: non-director live manager -> NotRead"
+        );
+        // Director's component still routes to mission handler even with bEnabled == true!
+        let r_dir2 = x
+            .vm
+            .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag))])
+            .unwrap();
+        assert_eq!(r_dir2.ret, Value::Object(Some(sentinel)), "{label}: director stays on mission handler");
+        assert_eq!(calls.get(), 2);
+    }
+
+    // Cold unloaded director component in Off refuses with NotRead BEFORE invoking mission handler.
+    {
+        let mut x = fx_in(ParityMode::Off);
+        let cold_dir = x.lazy(DIALOG_COMPONENT_CLASS);
+        let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
+        let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+        let calls = Rc::new(Cell::new(0usize));
+        let (pred, body) = make_mission_route(cold_dir, sentinel, calls.clone());
+        route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+        let msg = not_read(x.vm.call(x.trigger_event_fn, Some(cold_dir), vec![Value::Object(Some(tag))]));
+        assert!(msg.contains("an object the store has not loaded"), "{msg}");
+        assert_eq!(calls.get(), 0, "cold director receiver must refuse before invoking mission handler");
+    }
+
+    // Reference mode (both orders): combat register is a no-op; mission handler answers BOTH director (even with
+    // unvalidated optional args) and non-director unchanged.
+    for (label, combat_first) in [("ref_combat_first", true), ("ref_mission_first", false)] {
+        let mut x = fx_in(ParityMode::Reference);
+        let director_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let other_comp = x.make(DIALOG_COMPONENT_CLASS);
+        let sentinel = x.make("GearboxFramework.GearboxDialogEventData");
+        let tag = x.make("GearboxFramework.GearboxDialogEventTag");
+        let unrelated = x.make("Core.Object");
+        let calls = Rc::new(Cell::new(0usize));
+        let (pred, body) = make_mission_route(director_comp, sentinel, calls.clone());
+        if combat_first {
+            register(&mut x.vm).unwrap();
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+        } else {
+            route_component_trigger_event(&mut x.vm, pred, body).unwrap();
+            register(&mut x.vm).unwrap();
+        }
+        assert_eq!(
+            x.vm
+                .call(x.trigger_event_fn, Some(director_comp), vec![Value::Object(Some(tag)), Value::Object(Some(unrelated))])
+                .unwrap()
+                .ret,
+            Value::Object(Some(sentinel)),
+            "{label}: Reference dispatch unchanged"
+        );
+        assert_eq!(
+            x.vm.call(x.trigger_event_fn, Some(other_comp), vec![Value::Object(Some(tag))]).unwrap().ret,
+            Value::Object(Some(sentinel)),
+            "{label}: non-director stays on mission handler in Reference"
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    // Another third owner pre-bound TriggerEvent: route_component_trigger_event refuses with distinct Registration reason.
+    let mut foreign = fx_in(ParityMode::Off);
+    let sentinel = foreign.make("GearboxFramework.GearboxDialogEventData");
+    let comp = foreign.make(DIALOG_COMPONENT_CLASS);
+    bind_fn(&mut foreign.vm, COMPONENT_TRIGGER_EVENT, move |_| Ok(Value::Object(Some(sentinel)))).unwrap();
+    let (pred, body) = make_mission_route(comp, sentinel, Rc::new(Cell::new(0)));
+    match route_component_trigger_event(&mut foreign.vm, pred, body) {
+        Err(VmError::Registration { reason, .. }) => assert_eq!(reason, "already bound by another owner"),
+        other => panic!("expected foreign-owner Registration error, got {other:?}"),
+    }
+}
+
+/// PR #862 r2 finding 2: real `find_function` lookup/load errors are preserved verbatim (never collapsed into
+/// "not declared, or bound by another owner" or silently swallowed by combat `register`), while confirmed absence
+/// skips cleanly in `register` and preserves the original `find_function` error in `route_component_trigger_event`.
+#[test]
+fn registration_preserves_real_find_function_lookup_failures() {
+    let dummy_pred: Rc<dyn Fn(ObjRef) -> bool> = Rc::new(|_| false);
+    let dummy_body: NativeFn = Rc::new(|_| Ok(Value::Object(None)));
+
+    // 1. Confirmed absence (empty store, TriggerEvent not declared): combat register skips cleanly;
+    //    mission route preserves original LayerAbsent from Vm::find_function in both Off and Reference.
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
+        register(&mut vm).unwrap();
+        match route_component_trigger_event(&mut vm, dummy_pred.clone(), dummy_body.clone()) {
+            Err(VmError::NotYet(n)) => assert!(matches!(n.missing, Missing::LayerAbsent(_)), "got {n}"),
+            other => panic!("{mode:?}: expected original LayerAbsent from find_function, got {other:?}"),
+        }
+    }
+
+    // 2. Real lookup failure: GearboxFramework.upk defines GearboxDialogComponent with a non-Function export
+    //    named TriggerEvent (an IntProperty). Both combat register() and route_component_trigger_event() must
+    //    propagate the exact original VmError::Script("not a function: ...").
+    let mut t = ScriptToy::with_imports(&["Class", "IntProperty"]);
+    let obj = t.class("Object", 0);
+    let comp = t.class("GearboxDialogComponent", obj);
+    t.prop("Int", comp, "TriggerEvent", 0, 0);
+    let bad_upk = t.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-dialog-trigger-bad-fn-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("GearboxFramework.upk", &bad_upk)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_off = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    match register(&mut vm_off) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not a function"), "{message}"),
+        other => panic!("expected preserved not-a-function error from register(), got {other:?}"),
+    }
+    match route_component_trigger_event(&mut vm_off, dummy_pred.clone(), dummy_body.clone()) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not a function"), "{message}"),
+        other => panic!("expected preserved not-a-function error from route_component_trigger_event(), got {other:?}"),
+    }
+    let defs_ref = DefStore::from_synthetic(&dir, &[("GearboxFramework.upk", &bad_upk)], IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm_ref = Vm::new(ObjectSpace::new(), defs_ref, Rc::new(AttributeSystem::new_empty()), ParityMode::Reference);
+    match route_component_trigger_event(&mut vm_ref, dummy_pred.clone(), dummy_body.clone()) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not a function"), "{message}"),
+        other => panic!("Reference: expected preserved not-a-function error, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Corrupt GearboxFramework.upk on disk: real package load failure is propagated by BOTH register() and
+    //    route_component_trigger_event(), never silently skipped or collapsed.
+    let dir2 = std::env::temp_dir().join(format!(
+        "ow-combat-dialog-trigger-corrupt-upk-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let defs_corrupt = DefStore::from_synthetic(
+        &dir2,
+        &[("GearboxFramework.upk", b"NOT_A_VALID_UPK")],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm_corrupt = Vm::new(ObjectSpace::new(), defs_corrupt, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    match register(&mut vm_corrupt) {
+        Err(VmError::Script { .. }) => {}
+        other => panic!("expected corrupt-package error from register(), got {other:?}"),
+    }
+    match route_component_trigger_event(&mut vm_corrupt, dummy_pred, dummy_body) {
+        Err(VmError::Script { .. }) => {}
+        other => panic!("expected corrupt-package error from route_component_trigger_event(), got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// PR #862 r2 finding 3: reflected parameter declarations (`array_dim == 1`, `PropKind::Object`) are validated for
+/// every supplied argument even when the argument value is `None` / `Value::Object(None)`.
+#[test]
+fn malformed_reflected_param_declarations_fail_even_for_none() {
+    let build_with = |make_params: fn(&mut Vm, ow_object::ids::ClassId) -> Vec<PropertyDecl>| -> (Vm, ObjRef, FuncId) {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let object = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let dlg_comp = vm.space.classes.define(DIALOG_COMPONENT_CLASS, Some(object), vec![]).unwrap();
+        let params = make_params(&mut vm, object);
+        let ret = param_decl(&mut vm, "ReturnValue", PropKind::Object { class: object }, PropertyDecl::OUT | PropertyDecl::RETURN);
+        let f_decl = FunctionDecl::native(
+            ObjectPath::parse(COMPONENT_TRIGGER_EVENT).unwrap(),
+            "GearboxDialogComponent.TriggerEvent(object,object,object,object)",
+        )
+        .with_owner(dlg_comp)
+        .with_params(params)
+        .with_result(ret);
+        let f = vm.declare_function(f_decl).unwrap();
+        register(&mut vm).unwrap();
+        let comp = vm.space.alloc(dlg_comp, "Comp", None, Origin::Runtime).unwrap();
+        (vm, comp, f)
+    };
+
+    // Case A: EventTag declared as fixed-size array (array_dim = 2) -> fails even for Value::Object(None).
+    let (mut vm, comp, f) = build_with(|vm, obj| {
+        vec![param_decl(vm, "EventTag", PropKind::Object { class: obj }, 0).with_array_dim(2)]
+    });
+    script(vm.call(f, Some(comp), vec![Value::Object(None)]));
+
+    // Case B: optional Other declared as Int instead of Object -> fails even when supplied as Value::Object(None).
+    let (mut vm, comp, f) = build_with(|vm, obj| {
+        vec![
+            param_decl(vm, "EventTag", PropKind::Object { class: obj }, 0),
+            opt_decl(vm, "Other", PropKind::Int),
+        ]
+    });
+    script(vm.call(f, Some(comp), vec![Value::Object(None), Value::Object(None)]));
+
+    // Case C: optional TemplateEventData declared with array_dim = 2 -> fails even for Value::Object(None).
+    let (mut vm, comp, f) = build_with(|vm, obj| {
+        let o = PropKind::Object { class: obj };
+        vec![
+            param_decl(vm, "EventTag", o.clone(), 0),
+            opt_decl(vm, "Other", o.clone()),
+            opt_decl(vm, "ObjectParameter", o.clone()),
+            opt_decl(vm, "TemplateEventData", o).with_array_dim(2),
+        ]
+    });
+    script(vm.call(f, Some(comp), vec![Value::Object(None), Value::None, Value::None, Value::Object(None)]));
+}
+
+#[test]
 fn reference_binds_nothing() {
     let mut x = fx_in(ParityMode::Reference);
     register(&mut x.vm).unwrap();
     assert!(!x.vm.is_bound(x.static_fn));
     assert!(!x.vm.is_bound(x.instance_fn));
+    assert!(!x.vm.is_bound(x.trigger_event_fn));
+
+    crate::hit::Pack.register(&mut x.vm).unwrap();
+    assert!(!x.vm.is_bound(x.static_fn));
+    assert!(!x.vm.is_bound(x.instance_fn));
+    assert!(!x.vm.is_bound(x.trigger_event_fn));
 }
